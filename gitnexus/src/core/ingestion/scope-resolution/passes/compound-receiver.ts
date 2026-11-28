@@ -158,7 +158,9 @@ interface ResolveCompoundReceiverOptions {
    * `x as T`), which changes the type the checker sees and never the runtime object.
    * So the target is looked up in the type namespace (`import type` counts), a receiver
    * already known to be constructed as `A` stays `A`, and a target that names no class
-   * resolves nothing rather than guessing from the operand's declared type. The
+   * resolves nothing rather than guessing from the operand's declared type. A field or
+   * call-chain operand whose own class differs from the target also resolves nothing,
+   * because how its value was built is not recorded. The
    * classifier handles recognized but unsupported outer targets separately.
    * Default `false`.
    */
@@ -1309,7 +1311,23 @@ export function resolveCompoundReceiverClass(
         position: options.lookupPosition,
         purpose: assertionCasts ? 'type' : 'value',
       });
-      if (cls !== undefined) return cls;
+      if (cls !== undefined) {
+        // A field or call-chain operand carries no record of how its value was built,
+        // so a constructed `A` asserted as `B` would otherwise resolve to `B`. When the
+        // operand's own class is known and differs, the evidence conflicts: resolve nothing.
+        if (assertionCasts && (workingText.includes('.') || workingText.includes('('))) {
+          const operandClass = resolveCompoundReceiverClass(
+            workingText,
+            inScope,
+            scopes,
+            index,
+            options,
+            depth + 1,
+          );
+          if (operandClass !== undefined && operandClass.nodeId !== cls.nodeId) return undefined;
+        }
+        return cls;
+      }
       if (assertionCasts) return undefined;
     }
   }

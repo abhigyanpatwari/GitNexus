@@ -1763,6 +1763,12 @@ describe('TypeScript cast receivers', () => {
   it('keeps a receiver known to be constructed as User when asserted as Repo', () => {
     expect(saveTarget('knownConstruction')).toBe('src/user.ts');
   });
+  it('resolves nothing when a field constructed as User is asserted as Repo', () => {
+    expect(saveTarget('knownField')).toBeUndefined();
+  });
+  it('still resolves a cast on a field of unknown type to the cast target', () => {
+    expect(saveTarget('unknownField')).toBe('src/repo.ts');
+  });
   it('resolves a cast target imported with `import type` when the name is duplicated', () => {
     const edge = getRelationships(result, 'CALLS').find(
       (c) => c.source === 'viaTypeOnlyImport' && c.target === 'run',
