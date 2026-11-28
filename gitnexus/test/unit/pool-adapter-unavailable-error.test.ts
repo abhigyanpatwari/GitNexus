@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
-import { ladybugUnavailableError } from '../../src/core/lbug/pool-adapter.js';
+import {
+  isRetryableInitLockError,
+  ladybugUnavailableError,
+} from '../../src/core/lbug/pool-adapter.js';
 
 describe('ladybugUnavailableError', () => {
   it('keeps the rebuild wording for real engine lock errors and preserves inner message', () => {
@@ -205,5 +208,29 @@ describe('ladybugUnavailableError', () => {
       expect(err.message).toBe(`LadybugDB unavailable for my-repo: ${inner}`);
       expect(err.message).not.toContain('Another process may be rebuilding');
     }
+  });
+
+  it('preserves old retry-loop coverage in isRetryableInitLockError without loosening formatter', () => {
+    for (const msg of [
+      'IO exception: Could not set lock on file',
+      'Could not acquire lock on file',
+      'Only one write transaction at a time is allowed in the system.',
+      'Database is locked',
+      'lock timeout',
+      'file is locked',
+      'locking failed',
+    ]) {
+      expect(isRetryableInitLockError(new Error(msg))).toBe(true);
+    }
+    expect(isRetryableInitLockError(new Error('Permission denied'))).toBe(false);
+    // Formatter still rejects bare single-word lock/locked in non-engine text or spaced paths
+    expect(
+      ladybugUnavailableError(
+        'my-repo',
+        new Error('C:\\Users\\A B\\locked\\file'),
+        undefined,
+        'win32',
+      ).message,
+    ).not.toContain('Another process may be rebuilding');
   });
 });

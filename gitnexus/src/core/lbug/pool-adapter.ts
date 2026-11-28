@@ -820,6 +820,19 @@ export const isLbugLockContentionError = (
   return LOCK_CONTENTION_RE.test(messageWithoutPath);
 };
 
+export const isRetryableInitLockError = (
+  err: Error | undefined,
+  dbPath?: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean => {
+  if (!err) return false;
+  return (
+    isLbugLockContentionError(err, dbPath, platform) ||
+    err.message.includes('Could not set lock') ||
+    /\block(\b|ed|ing)/i.test(err.message)
+  );
+};
+
 export function ladybugUnavailableError(
   repoId: string,
   err: Error | undefined,
@@ -1056,7 +1069,7 @@ async function doInitLbug(
     // This allows multiple MCP server instances to read concurrently, and
     // avoids lock conflicts when `gitnexus analyze` is writing. This attempt
     // is one native open; lock-retry backoff lives in initLbug.
-    const effectiveDbPath = artifactOptions ? dbPath : toNativeSafePath(dbPath);
+    const effectiveDbPath = toNativeSafePath(dbPath);
     try {
       const db = artifactOptions
         ? await openVectorReadOnlyDatabase(dbPath, artifactOptions)
@@ -1107,7 +1120,7 @@ async function doInitLbug(
         ) {
           throw lastError;
         }
-        if (isLbugLockContentionError(lastError, effectiveDbPath)) {
+        if (isRetryableInitLockError(lastError, effectiveDbPath)) {
           return { status: 'retry', error: lastError, effectiveDbPath };
         }
         throw ladybugUnavailableError(repoId, lastError, effectiveDbPath);
