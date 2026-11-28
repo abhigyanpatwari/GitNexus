@@ -2056,6 +2056,48 @@ export async function literalSentinelSegment() {
       ).toBeDefined();
     });
 
+    it('keeps URI-template variables in absolute consumer URLs as {param}', async () => {
+      const dir = path.join(tmpDir, 'absolute-uri-template');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src/customers.ts'),
+        `
+export async function getOwner() {
+  return fetch('http://customers-service/owners/{ownerId}');
+}
+export async function getPet() {
+  return fetch('http://customers-service/owners/{ownerId}/pets/{petId}');
+}
+`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
+
+      expect(consumers.map((c) => c.contractId).sort()).toEqual([
+        'http::GET::/owners/{param}',
+        'http::GET::/owners/{param}/pets/{param}',
+      ]);
+    });
+
+    it('keeps absolute consumer URLs without variables unchanged', async () => {
+      const dir = path.join(tmpDir, 'absolute-no-template');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src/customers.ts'),
+        `
+export async function listOwners() {
+  return fetch('http://customers-service/owners/all');
+}
+`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
+
+      expect(consumers.map((c) => c.contractId)).toEqual(['http::GET::/owners/all']);
+    });
+
     it('does not mint HTTP consumers for ungated .request({ url }) helpers', async () => {
       const dir = path.join(tmpDir, 'wrapped-request-negative');
       fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
