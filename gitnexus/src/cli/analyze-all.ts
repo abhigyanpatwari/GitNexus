@@ -2,6 +2,7 @@ import { spawn, type ChildProcess } from 'node:child_process';
 import { stat } from 'node:fs/promises';
 import { isAbsolute } from 'node:path';
 import type { Command } from 'commander';
+import { hasGitDir } from '../storage/git.js';
 import { readRegistryStrict } from '../storage/repo-manager.js';
 import { STORAGE_PATH_ENV, STORAGE_ROOT_ENV } from '../storage/storage-slot.js';
 
@@ -117,10 +118,12 @@ export async function analyzeAllCommand(
       console.log(`\n  Analyzing ${repo.name} (${repo.path})`);
       // Each analyze can re-exec for heap sizing and exits after publishing the
       // graph. A separate process also isolates each repo's native DB handles.
-      // Legacy registry entries can omit lastCommit. An empty commit is also
-      // used by non-Git folders and checkouts without a HEAD.
-      // --skip-git still detects Git at an explicit path when it is present.
-      const repoArgs = (repo.lastCommit ?? '') === '' && !options.skipGit ? ['--skip-git'] : [];
+      // Legacy non-Git entries and checkouts registered before their first commit
+      // can both lack lastCommit. Keep Git behavior when the checkout now has .git.
+      const repoArgs =
+        !options.skipGit && (repo.lastCommit ?? '') === '' && !hasGitDir(repo.path)
+          ? ['--skip-git']
+          : [];
       if (!options.allowDuplicateName && (aliases.get(repo.name.toLowerCase()) ?? 0) > 1) {
         repoArgs.push('--allow-duplicate-name');
       }
