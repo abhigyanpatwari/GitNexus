@@ -1,0 +1,19 @@
+RUNBOOK.md
+  s_4bf2786e4a8c76::t_4c9d17c30924da 284-295
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "42b6da3247ddab4bde5cf376d4fc15759e2a9726",
+  "prompts": {},
+  "sessions": {
+    "s_4bf2786e4a8c76": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a22209-88e9-73d0-88d3-e89c2c96ea83",
+        "model": "unknown"
+      },
+      "human_author": "Abhinav Pandey <abhinavpandey1230@gmail.com>"
+    }
+  }
+}
