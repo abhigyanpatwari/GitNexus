@@ -16,8 +16,11 @@ type Value =
   | { kind: 'next'; range: Range; iterator: Value }
   | { kind: 'unknown' };
 
+type Name = Extract<Value, { kind: 'name' }>;
+const mutators = new Set(['setattr', 'delattr']);
+
 export interface CleanupWrites {
-  writes: { method: string; receiver: Value }[];
+  writes: { method: string; receiver: Value; callee?: Name }[];
   assignments: { declarationRange: Range; value: Value }[];
 }
 
@@ -56,14 +59,47 @@ function value(node: SyntaxNode | null): Value {
   return { kind: 'unknown' };
 }
 
+/** A syntax prefilter keeps ordinary calls out of the durable side channel.
+ * Lexical lookup below decides whether a candidate actually denotes the builtin. */
+function mutationNames(bindings: readonly SyntaxNode[]): Set<string> {
+  const names = new Set(mutators);
+  const aliases = new Map<string, string[]>();
+  for (const node of bindings) {
+    if (node.type === 'aliased_import') {
+      const imported = node.childForFieldName('name');
+      const alias = node.childForFieldName('alias');
+      if (alias && imported && mutators.has(imported.text)) names.add(alias.text);
+      continue;
+    }
+    const name = node.childForFieldName('left');
+    if (name?.type !== 'identifier') continue;
+    const rhs = node.childForFieldName('right');
+    if (rhs?.type === 'attribute') {
+      const member = rhs.childForFieldName('attribute');
+      if (member && mutators.has(member.text)) names.add(name.text);
+    } else if (rhs?.type === 'identifier') {
+      const existing = aliases.get(rhs.text);
+      if (existing) existing.push(name.text);
+      else aliases.set(rhs.text, [name.text]);
+    }
+  }
+  // Set iteration also visits newly inserted alias names, once each.
+  for (const name of names) {
+    for (const alias of aliases.get(name) ?? []) names.add(alias);
+  }
+  return names;
+}
+
 /** Preserve the receiver expression. A spelling alone cannot identify the
  * class a write changes, and a write through opaque code can reach any owner. */
 export function pythonCleanupWrites(root: SyntaxNode): CleanupWrites | undefined {
   const writes: CleanupWrites['writes'] = [];
-  function record(receiver: SyntaxNode | null, attribute: string | undefined) {
+  const bindings = root.descendantsOfType(['aliased_import', 'assignment']);
+  const names = mutationNames(bindings);
+  function record(receiver: SyntaxNode | null, attribute: string | undefined, callee?: Name) {
     const method = attribute === undefined || special.has(attribute) ? '*' : attribute;
     if (method === '*' || method === 'close' || method === 'aclose')
-      writes.push({ method, receiver: value(receiver) });
+      writes.push({ method, receiver: value(receiver), ...(callee && { callee }) });
   }
   for (const node of root.descendantsOfType(['attribute', 'call'])) {
     if (node.type === 'attribute') {
@@ -75,16 +111,21 @@ export function pythonCleanupWrites(root: SyntaxNode): CleanupWrites | undefined
         record(node.childForFieldName('object'), member);
       continue;
     }
-    const fn = node.childForFieldName('function');
-    if (fn?.type !== 'identifier' || (fn.text !== 'setattr' && fn.text !== 'delattr')) continue;
+    const callee = value(node.childForFieldName('function'));
+    if (
+      callee.kind !== 'name' ||
+      !(callee.member ? mutators.has(callee.member) : names.has(callee.name))
+    )
+      continue;
     const args = node
       .childForFieldName('arguments')
       ?.namedChildren.filter((arg) => arg.type !== 'comment');
-    if (args?.[0] && args[1]) record(args[0], pythonStringLiteral(args[1]));
+    if (args?.[0] && args[1]) record(args[0], pythonStringLiteral(args[1]), callee);
   }
   if (!writes.length) return;
   const assignments: CleanupWrites['assignments'] = [];
-  for (const assignment of root.descendantsOfType('assignment')) {
+  for (const assignment of bindings) {
+    if (assignment.type !== 'assignment') continue;
     const name = assignment.childForFieldName('left');
     if (name?.type !== 'identifier') continue;
     const rhs = value(assignment.childForFieldName('right'));
@@ -116,6 +157,45 @@ export function cleanupWriteTargets(
   const assignments = new Map(
     writes.assignments.map((a) => [sourceRangeKey(a.declarationRange), a.value]),
   );
+  // Builtins come from the interpreter and have no in-project definition.
+  // Match the selected lexical import to its parsed provenance by exact span.
+  const builtinImports = new Map<string, string>();
+  for (const imp of file.parsedImports) {
+    if (imp.targetRaw !== 'builtins' || !imp.atRange) continue;
+    if (
+      imp.kind === 'namespace' ||
+      ((imp.kind === 'alias' || imp.kind === 'named') && mutators.has(imp.importedName))
+    ) {
+      builtinImports.set(imp.localName + '\0' + sourceRangeKey(imp.atRange), imp.importedName);
+    }
+  }
+  function isMutationBuiltin(start: Name): boolean {
+    let current = start;
+    let member = start.member;
+    const seen = new Set<Name>();
+    while (!seen.has(current)) {
+      seen.add(current);
+      const position = current.range;
+      const scope = positions.atPosition(file.filePath, position.startLine, position.startCol);
+      if (!scope) return false;
+      const claim = lookupNameClaim(scope, current.name, indexes, { position, purpose: 'value' });
+      if (claim.status === 'absent') return !member && mutators.has(current.name);
+      const selected = claim.claims.length === 1 ? claim.claims[0] : undefined;
+      if (!selected || claim.scope?.filePath !== file.filePath) return false;
+      const key = sourceRangeKey(selected.range);
+      if (selected.kind === 'import') {
+        const imported = builtinImports.get(current.name + '\0' + key);
+        return member
+          ? imported === 'builtins' && mutators.has(member)
+          : imported !== undefined && mutators.has(imported);
+      }
+      const rhs = assignments.get(key);
+      if (rhs?.kind !== 'name' || (member && rhs.member)) return false;
+      member ??= rhs.member;
+      current = rhs;
+    }
+    return false;
+  }
   function resolve(start: Value): SymbolDefinition | undefined {
     let current = start;
     let yielded = false;
@@ -178,5 +258,7 @@ export function cleanupWriteTargets(
       current = rhs;
     }
   }
-  return writes.writes.map((w) => ({ method: w.method, receiver: resolve(w.receiver) }));
+  return writes.writes
+    .filter((w) => !w.callee || isMutationBuiltin(w.callee))
+    .map((w) => ({ method: w.method, receiver: resolve(w.receiver) }));
 }

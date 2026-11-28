@@ -45,6 +45,17 @@ it('rewrites the unchanged provider when an unconnected Python module changes it
         'def replace(value):\n    value.close = lambda: None\n',
         'CONTAINS',
       ],
+      ['remove the unconnected replacement', '', 'OWNS_RESOURCE'],
+      [
+        'bind the imported builtin',
+        'from builtins import setattr as install\nfrom resource import Resource\ninstall(Resource, "close", lambda self: None)\n',
+        'CONTAINS',
+      ],
+      [
+        'shadow the imported builtin at the call',
+        'from builtins import setattr as install\nfrom resource import Resource\ndef install(*args): pass\ninstall(Resource, "close", lambda self: None)\n',
+        'OWNS_RESOURCE',
+      ],
       ['remove the replacement', '', 'OWNS_RESOURCE'],
     ] as const;
     for (const [phase, [description, source, relation]] of phases.entries()) {
@@ -336,7 +347,21 @@ it.each(['memory', 'streaming', 'replay'])(
   async (mode) => {
     const repo = await mkdtemp(join(tmpdir(), 'gitnexus-replaced-cleanup-'));
     try {
-      const names = ['Control', 'Direct', 'Alias', 'Qualified', 'Dynamic', 'Yielded'];
+      const names = [
+        'Control',
+        'Direct',
+        'Alias',
+        'Qualified',
+        'Dynamic',
+        'Yielded',
+        'ModuleSet',
+        'ImportedSet',
+        'AssignedSet',
+        'ModuleDel',
+        'ImportedDel',
+        'Shadow',
+        'ShadowModule',
+      ];
       const source = names.map(
         (name) => `class ${name}:\n    def close(self):\n        self.closed = True\n`,
       );
@@ -361,7 +386,9 @@ it.each(['memory', 'streaming', 'replay'])(
       await writeFile(
         join(repo, 'patches.py'),
         [
-          'from resources import Direct, Alias as Imported, Dynamic',
+          'from resources import Direct, Alias as Imported, Dynamic, ModuleSet, ImportedSet, AssignedSet, ModuleDel, ImportedDel, Shadow, ShadowModule',
+          'import builtins as b',
+          'from builtins import setattr as install, delattr as remove',
           'import resources as lib',
           'from dependencies import owner_Yielded',
           'async def deferred(self):',
@@ -371,6 +398,22 @@ it.each(['memory', 'streaming', 'replay'])(
           'local.close = deferred',
           'lib.Qualified.close = deferred',
           'setattr(Dynamic, "close", deferred)',
+          'b.setattr(ModuleSet, "close", deferred)',
+          'install(ImportedSet, "close", deferred)',
+          'saved = b.setattr',
+          'saved(AssignedSet, "close", deferred)',
+          'b.delattr(ModuleDel, "close")',
+          'remove(ImportedDel, "close")',
+          'def shadowed():',
+          '    def setattr(*args): pass',
+          '    setattr(Shadow, "close", deferred)',
+          'shadowed()',
+          'class Unrelated:',
+          '    @staticmethod',
+          '    def delattr(*args): pass',
+          'def shadow_module(b):',
+          '    b.delattr(ShadowModule, "close")',
+          'shadow_module(Unrelated)',
           'generator = owner_Yielded()',
           'received = next(generator)',
           'received.close = lambda: None',
@@ -392,7 +435,7 @@ it.each(['memory', 'streaming', 'replay'])(
         ));
       for (const name of owners) {
         const id = graph.nodes.find((node) => node.properties.name === 'owner_' + name)!.id;
-        const positive = name === 'Control' || name === 'OtherDirect';
+        const positive = ['Control', 'OtherDirect', 'Shadow', 'ShadowModule'].includes(name);
         const edges = csv
           ? csv
               .split('\n')
