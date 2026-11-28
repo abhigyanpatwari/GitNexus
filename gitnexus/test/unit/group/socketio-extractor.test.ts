@@ -48,6 +48,10 @@ it('recognizes a Python Socket.IO client emitting a named event', async () => {
       'async def send_progress():',
       '    await sio.emit("question.progress", {"percent": 50})',
       '',
+      'async def log_debug():',
+      '    sio = LocalEmitter()',
+      '    await sio.emit("local.only", {})',
+      '',
       'async def log_locally(sio):',
       '    await sio.emit("local.debug", {})',
     ].join('\n'));
@@ -100,6 +104,35 @@ it('resolves nested listeners to their client binding across callbacks and block
     });
     expect(contracts.map(contract => contract.contractId).sort()).toEqual([
       'socketio::inner', 'socketio::outer',
+    ]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it.each([
+  ['import socketio', 'socketio.AsyncClient()'],
+  ['from socketio import AsyncClient', 'AsyncClient()'],
+])('recognizes a function-local Python client using %s', async (importLine, constructor) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'sender.py'), [
+      importLine,
+      '',
+      'async def send():',
+      `    client = ${constructor}`,
+      '    await client.emit("upload.finished", {})',
+    ].join('\n'));
+
+    const contracts = await new SocketIOExtractor().extract(null, dir, {
+      id: 'backend',
+      path: 'backend',
+      repoPath: dir,
+      storagePath: path.join(dir, '.gitnexus'),
+    });
+
+    expect(contracts.map(contract => [contract.role, contract.contractId])).toEqual([
+      ['provider', 'socketio::upload.finished'],
     ]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });

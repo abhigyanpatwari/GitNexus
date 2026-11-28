@@ -1,3 +1,5 @@
+import { buildPositionIndex, buildScopeTree, lookupLexicalName } from 'gitnexus-shared';
+import { pythonProvider } from '../../ingestion/languages/python.js';
 import { glob } from 'glob';
 import Parser from 'tree-sitter';
 import TypeScript from 'tree-sitter-typescript';
@@ -6,7 +8,7 @@ import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
 import { getTreeSitterBufferSize } from '../../ingestion/constants.js';
 import { typescriptProvider } from '../../ingestion/languages/typescript.js';
-import { createLexicalBindings, importBindingKey } from '../../ingestion/route-extractors/lexical-bindings.js';
+import { bindingKey, createLexicalBindings, importBindingKey } from '../../ingestion/route-extractors/lexical-bindings.js';
 import { extractParsedFile } from '../../ingestion/scope-extractor-bridge.js';
 import { readSafe } from './fs-utils.js';
 import type { CypherExecutor } from '../contract-extractor.js';
@@ -37,7 +39,7 @@ export class SocketIOExtractor {
       parser.setLanguage(isPython ? Python : grammar);
       const tree = parser.parse(content, undefined, { bufferSize: getTreeSitterBufferSize(content) });
       const events = isPython
-        ? findPythonSenderEvents(tree.rootNode)
+        ? findPythonSenderEvents(tree, content, filePath)
         : findSocketIoListenerEvents(tree, content, filePath);
       const symbolName = isPython ? 'emit' : 'socket.on';
 
@@ -117,65 +119,51 @@ function findSocketIoListenerEvents(tree: Parser.Tree, content: string, filePath
   return events;
 }
 
-function findPythonSocketIoClients(root: import('tree-sitter').SyntaxNode): Set<string> {
+function findPythonSenderEvents(tree: Parser.Tree, source: string, filePath: string): Set<string> {
+  const root = tree.rootNode;
+  const events = new Set<string>();
+  if (!source.includes('socketio')) return events;
+
+  const parsed = extractParsedFile(pythonProvider, source, filePath, undefined, tree);
+  if (!parsed) return events;
+  const scopes = buildScopeTree(parsed.scopes);
+  const positions = buildPositionIndex(parsed.scopes);
+
   const modules = new Set<string>();
-  const clients = new Set<string>();
-
-  for (const statement of root.namedChildren) {
-    if (statement.type === 'import_statement') {
-      for (const item of statement.namedChildren) {
-        if (item.text === 'socketio') modules.add('socketio');
-        if (item.type === 'aliased_import' && item.childForFieldName('name')?.text === 'socketio') {
-          const alias = item.childForFieldName('alias');
-          if (alias) modules.add(alias.text);
-        }
-      }
-      continue;
+  const constructors = new Set<string>();
+  const clientTypes = new Set(['Client', 'AsyncClient']);
+  for (const entry of parsed.parsedImports) {
+    if (entry.targetRaw !== 'socketio') continue;
+    if (entry.kind === 'namespace') modules.add(importBindingKey(parsed, entry));
+    if ((entry.kind === 'named' || entry.kind === 'alias') && clientTypes.has(entry.importedName)) {
+      constructors.add(importBindingKey(parsed, entry));
     }
+  }
 
-    const assignment = statement.firstNamedChild;
-    if (statement.type !== 'expression_statement' || assignment?.type !== 'assignment') continue;
-
+  const assignments = new Set<string>();
+  for (const assignment of root.descendantsOfType('assignment')) {
     const target = assignment.childForFieldName('left');
     const value = assignment.childForFieldName('right');
-    if (target?.type !== 'identifier') continue;
+    if (target?.type !== 'identifier' || value?.type !== 'call') continue;
 
-    clients.delete(target.text);
-    if (value?.type !== 'call') continue;
+    const ctor = value.childForFieldName('function');
+    const qualified = ctor?.type === 'attribute';
+    if (qualified && !clientTypes.has(ctor.childForFieldName('attribute')?.text ?? '')) continue;
+    const ref = qualified ? ctor.childForFieldName('object') : ctor;
+    if (ref?.type !== 'identifier') continue;
 
-    const constructor = value.childForFieldName('function');
-    if (constructor?.type !== 'attribute') continue;
-
-    const moduleName = constructor.childForFieldName('object')?.text;
-    const className = constructor.childForFieldName('attribute')?.text;
-    if (moduleName && modules.has(moduleName) && (className === 'AsyncClient' || className === 'Client')) {
-      clients.add(target.text);
-    }
+    const { row, column } = ref.startPosition;
+    const scope = positions.atPosition(filePath, row + 1, column);
+    if (!scope) continue;
+    const owner = lookupLexicalName(scope, ref.text, { scopes }, {
+      purpose: 'value', position: { startLine: row + 1, startCol: column },
+    });
+    if (!owner.scope || !owner.claims.length || !owner.claims.every(c => c.kind === 'import')) continue;
+    const imports = qualified ? modules : constructors;
+    if (!imports.has(bindingKey(owner.scope.id, ref.text))) continue;
+    const start = assignment.startPosition;
+    assignments.add(`${start.row + 1}:${start.column}`);
   }
-
-  return clients;
-}
-
-
-function isPythonParameter(node: import('tree-sitter').SyntaxNode, name: string): boolean {
-  for (let child = node; child.parent; child = child.parent) {
-    const scope = child.parent;
-    if (scope.type !== 'function_definition' && scope.type !== 'lambda') continue;
-    if (scope.childForFieldName('body')?.id !== child.id) continue;
-
-    const parameters = scope.childForFieldName('parameters');
-    for (const parameter of parameters?.namedChildren ?? []) {
-      const binding = parameter.childForFieldName('name') ?? parameter.firstNamedChild ?? parameter;
-      const identifier = binding.type === 'identifier' ? binding : binding.firstNamedChild;
-      if (identifier?.type === 'identifier' && identifier.text === name) return true;
-    }
-  }
-  return false;
-}
-
-function findPythonSenderEvents(root: import('tree-sitter').SyntaxNode): Set<string> {
-  const clients = findPythonSocketIoClients(root);
-  const events = new Set<string>();
 
   for (const call of root.descendantsOfType('call')) {
     const method = call.childForFieldName('function');
@@ -183,8 +171,17 @@ function findPythonSenderEvents(root: import('tree-sitter').SyntaxNode): Set<str
     if (method.childForFieldName('attribute')?.text !== 'emit') continue;
 
     const receiver = method.childForFieldName('object');
-    if (receiver?.type !== 'identifier' || !clients.has(receiver.text)) continue;
-    if (isPythonParameter(call, receiver.text)) continue;
+    if (receiver?.type !== 'identifier') continue;
+    const { row, column } = receiver.startPosition;
+    const scope = positions.atPosition(filePath, row + 1, column);
+    if (!scope) continue;
+    const owner = lookupLexicalName(scope, receiver.text, { scopes }, {
+      purpose: 'value', position: { startLine: row + 1, startCol: column },
+    });
+    const isKnownClient = owner.claims.length > 0 && owner.claims.every(claim =>
+      claim.kind === 'binding' && assignments.has(`${claim.range.startLine}:${claim.range.startCol}`)
+    );
+    if (!isKnownClient) continue;
 
     const event = call.childForFieldName('arguments')?.firstNamedChild;
     if (event?.type !== 'string' || event.namedChildCount !== 3) continue;
