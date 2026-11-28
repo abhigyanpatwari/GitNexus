@@ -477,6 +477,15 @@ const GENERATED_MCP_EXAMPLES = [
   ],
 ] as const;
 
+const STANDALONE_COMPARE_ARGUMENTS = [
+  'to `detect_changes({scope: "compare", base_ref: "<merge-base SHA>"',
+];
+
+function generatedMcpArguments(line: string): readonly string[] {
+  const example = GENERATED_MCP_EXAMPLES.find(([prefix]) => line.startsWith(prefix));
+  return example?.[1] ?? (GENERATED_REVIEW_LINE.test(line) ? STANDALONE_COMPARE_ARGUMENTS : []);
+}
+
 /** Visit source lines that can contain a generated instruction, retaining original Markdown bytes. */
 function mapInstructionProse(
   section: string,
@@ -643,13 +652,7 @@ function headerProject(source: string, initial: string, section: string) {
   };
   mapInstructionProse(section, (line) => {
     consider(LEGACY_MCP_INTRO.exec(line)?.[1]);
-    const example = GENERATED_MCP_EXAMPLES.find(([prefix]) => line.startsWith(prefix));
-    const argumentsToCheck =
-      example?.[1] ??
-      (GENERATED_REVIEW_LINE.test(line)
-        ? ['to `detect_changes({scope: "compare", base_ref: "<merge-base SHA>"']
-        : []);
-    for (const args of argumentsToCheck) {
+    for (const args of generatedMcpArguments(line)) {
       const start = line.indexOf(args);
       if (start !== -1) consider(MCP_CALL_TAIL.exec(line.slice(start + args.length))?.[1]);
     }
@@ -731,14 +734,14 @@ function refreshKeptMcpSelectors(section: string, previousName: string | undefin
     return line;
   });
 
-  return mapInstructionProse(section, (line) => {
+  let hasStandalone = false;
+  const migrated = mapInstructionProse(section, (line) => {
     if (isGeneratedIntroduction(line)) {
       return line.replace(LEGACY_MCP_INTRO, () => MCP_CHECKOUT_GUIDANCE);
     }
-    const example = GENERATED_MCP_EXAMPLES.find(([prefix]) => line.startsWith(prefix));
-    if (!example) return line;
     let hasStockCall = false;
-    for (const args of example[1]) {
+    const argumentsToCheck = generatedMcpArguments(line);
+    for (const args of argumentsToCheck) {
       const callStart = line.indexOf(args);
       if (callStart < 0) continue;
       const tailStart = callStart + args.length;
@@ -748,10 +751,22 @@ function refreshKeptMcpSelectors(section: string, previousName: string | undefin
       line = `${line.slice(0, tailStart)}, repo: ${MCP_REPO_SELECTOR}})\`${line.slice(tailStart + tail[0].length)}`;
     }
     if (!hasStockCall || !needsGuidance) return line;
+    if (argumentsToCheck === STANDALONE_COMPARE_ARGUMENTS) {
+      hasStandalone = true;
+      return line;
+    }
     needsGuidance = false;
     const eol = section.includes('\r\n') ? '\r\n' : '\n';
     return [MCP_CHECKOUT_GUIDANCE, '', line].join(eol);
   });
+  return hasStandalone && needsGuidance ? prependCheckoutGuidance(migrated) : migrated;
+}
+
+function prependCheckoutGuidance(section: string): string {
+  return section.replace(
+    /^(<!-- gitnexus:start -->)(\r?\n)/,
+    (_match, marker, eol) => `${marker}${eol}${MCP_CHECKOUT_GUIDANCE}${eol}`,
+  );
 }
 
 // Only generated review line shapes can replace the stock sentence. Prose in
@@ -1296,10 +1311,7 @@ export async function refreshBaseRefLine(
       block;
     if (previousName !== undefined) newBlock = refreshKeptMcpSelectors(newBlock, previousName);
     if (needsCheckoutGuidance && !hasCheckoutGuidance(newBlock)) {
-      newBlock = newBlock.replace(
-        /^(<!-- gitnexus:start -->)(\r?\n)/,
-        (_match, marker, eol) => `${marker}${eol}${MCP_CHECKOUT_GUIDANCE}${eol}`,
-      );
+      newBlock = prependCheckoutGuidance(newBlock);
     }
     if (header?.remember && previousName !== undefined)
       newBlock = rememberHeaderName(newBlock, previousName);

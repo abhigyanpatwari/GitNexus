@@ -388,6 +388,34 @@ describe('kept instruction ownership', () => {
     });
   });
 
+  it('migrates a standalone generated comparison during full refresh', async () => {
+    const sibling = keptReview('release', 'Sibling');
+    const live = keptReview('release', 'Old');
+    const quoted = '> Example only: ' + live;
+    await withKeptInstructions(
+      ['Indexed as **Old**.', sibling, live, quoted].join('\n\n'),
+      async (directory, file) => {
+        await generateAIContextFiles(
+          directory,
+          path.join(directory, '.gitnexus'),
+          'New',
+          {},
+          undefined,
+          {
+            noStats: true,
+            skipSkills: true,
+            instructionFile: 'AGENTS.md',
+          },
+        );
+        const actual = await fs.readFile(file, 'utf8');
+        expect(actual).toContain(keptReview('release', '<path>'));
+        expect(actual).toContain(sibling);
+        expect(actual).toContain(quoted);
+        expect(actual).toContain(checkoutGuidance);
+      },
+    );
+  });
+
   it('refreshes a lone starred header before a custom bold note', async () => {
     const note = ' and keep **this exact note**.';
     await withKeptInstructions('Indexed as **Ops** Tools**' + note, async (directory, file) => {
