@@ -6173,9 +6173,12 @@ async function runFullAnalysisInner(
       schemaFingerprint:
         options.graphPublication || hasGitDir(repoPath) ? SCHEMA_FINGERPRINT : undefined,
       unresolvedReceiverMembers: summarizeUnresolvedReceivers(resolutionOutcomes),
-      competingBindingDrops: summarizeCompetingBindingDrops(resolutionOutcomes),
-      // Resolution runs again on warm parse-cache hits. Replace the receipt,
+      // Resolution runs again on warm parse-cache hits. Replace each receipt,
       // including complete-empty, so corrected/deleted source clears old gaps.
+      competingBindingDrops: summarizeCompetingBindingDrops(
+        resolutionOutcomes,
+        pipelineResult.resolutionOutcomes !== undefined,
+      ),
       unresolvedOverloads: summarizeUnresolvedOverloads(
         resolutionOutcomes,
         pipelineResult.resolutionOutcomes !== undefined,

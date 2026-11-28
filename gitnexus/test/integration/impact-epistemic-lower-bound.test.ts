@@ -74,6 +74,12 @@ const SEED = [
   `MATCH (a:Function {id:'Function:src/page.ts:renderHeader'}), (b:Function {id:'Function:src/util.ts:formatDate'}) CREATE (a)-[:CodeRelation {type:'CALLS', confidence:0.9, reason:'direct', step:0}]->(b)`,
   // The competing-binding barrier leaves the real `speedy` with no caller.
   `CREATE (:Function {id: 'Function:pkg/fast.py:speedy', name: 'speedy', filePath: 'pkg/fast.py', startLine: 1, endLine: 2, isExported: true, content: '', description: ''})`,
+  // A resolved caller of `hop_leaf` whose own caller the barrier dropped.
+  ...['hop_leaf', 'hop_run'].map(
+    (name) =>
+      `CREATE (:Function {id: 'Function:pkg/${name}.py:${name}', name: '${name}', filePath: 'pkg/${name}.py', startLine: 1, endLine: 2, isExported: true, content: '', description: ''})`,
+  ),
+  `MATCH (a:Function {id:'Function:pkg/hop_run.py:hop_run'}), (b:Function {id:'Function:pkg/hop_leaf.py:hop_leaf'}) CREATE (a)-[:CodeRelation {type:'CALLS', confidence:0.9, reason:'import-resolved', step:0}]->(b)`,
   ...['noKnownCallers', 'constructor', 'toString', '__proto__'].map(
     (name) =>
       `CREATE (:Function {id: 'Function:src/util.ts:${name}', name: '${name}', filePath: 'src/util.ts', startLine: 5, endLine: 7, isExported: true, content: '', description: ''})`,
@@ -108,6 +114,7 @@ withTestLbugDB(
       vi.mocked(loadMeta).mockResolvedValue({
         scopeExtractionReceipt: 1,
         unresolvedOverloads: summarizeUnresolvedOverloads([]),
+        competingBindingDrops: summarizeCompetingBindingDrops([]),
       } as Awaited<ReturnType<typeof loadMeta>>);
     });
 
@@ -138,6 +145,7 @@ withTestLbugDB(
         indexedAt: '',
         scopeExtractionReceipt: 1 as const,
         unresolvedOverloads: summarizeUnresolvedOverloads(outcomes),
+        competingBindingDrops: summarizeCompetingBindingDrops(outcomes),
       });
       const impact = (uid: string, params: Record<string, unknown> = {}) =>
         backend.callTool('impact', { target_uid: uid, direction: 'upstream', ...params });
@@ -344,6 +352,7 @@ withTestLbugDB(
           indexedAt: '',
           scopeExtractionReceipt: 1,
           unresolvedOverloads: summarizeUnresolvedOverloads([]),
+          competingBindingDrops: summarizeCompetingBindingDrops([]),
           unresolvedReceiverMembers: {
             counts: { anotherMember: 3 },
             totalSites: 10,
@@ -375,6 +384,7 @@ withTestLbugDB(
           indexedAt: '',
           scopeExtractionReceipt: 1,
           unresolvedOverloads: summarizeUnresolvedOverloads([]),
+          competingBindingDrops: summarizeCompetingBindingDrops([]),
           unresolvedReceiverMembers: {
             counts: { formatDate: 3 },
             totalSites: 10,
@@ -412,6 +422,7 @@ withTestLbugDB(
           indexedAt: '',
           scopeExtractionReceipt: 1,
           unresolvedOverloads: summarizeUnresolvedOverloads([]),
+          competingBindingDrops: summarizeCompetingBindingDrops([]),
           unresolvedReceiverMembers: summary,
         } as Awaited<ReturnType<typeof loadMeta>>);
 
@@ -455,6 +466,7 @@ withTestLbugDB(
           vi.mocked(loadMeta).mockResolvedValue({
             scopeExtractionReceipt: 1,
             unresolvedOverloads: summarizeUnresolvedOverloads(outcomes),
+            competingBindingDrops: summarizeCompetingBindingDrops(outcomes),
             unresolvedReceiverMembers: summary,
           } as Awaited<ReturnType<typeof loadMeta>>);
 
@@ -474,6 +486,7 @@ withTestLbugDB(
           vi.mocked(loadMeta).mockResolvedValue({
             scopeExtractionReceipt: 1,
             unresolvedOverloads: summarizeUnresolvedOverloads([]),
+            competingBindingDrops: summarizeCompetingBindingDrops([]),
             unresolvedReceiverMembers: { counts: {}, totalSites: 0, omittedNames },
           } as Awaited<ReturnType<typeof loadMeta>>);
 
@@ -491,6 +504,7 @@ withTestLbugDB(
           vi.mocked(loadMeta).mockResolvedValue({
             scopeExtractionReceipt: 1,
             unresolvedOverloads: summarizeUnresolvedOverloads([]),
+            competingBindingDrops: summarizeCompetingBindingDrops([]),
             unresolvedReceiverMembers: { counts: {}, totalSites: 3, omittedNames: 2 },
           } as Awaited<ReturnType<typeof loadMeta>>);
 
@@ -509,6 +523,7 @@ withTestLbugDB(
           vi.mocked(loadMeta).mockResolvedValue({
             scopeExtractionReceipt: 1,
             unresolvedOverloads: summarizeUnresolvedOverloads([]),
+            competingBindingDrops: summarizeCompetingBindingDrops([]),
             unresolvedReceiverMembers: JSON.parse(
               JSON.stringify({ counts: { [name]: 3 }, totalSites: 5, omittedNames: 2 }),
             ),
@@ -562,6 +577,7 @@ withTestLbugDB(
           vi.mocked(loadMeta).mockResolvedValue({
             scopeExtractionReceipt: 1,
             unresolvedOverloads: summarizeUnresolvedOverloads(analysed.resolutionOutcomes),
+            competingBindingDrops: summarizeCompetingBindingDrops(analysed.resolutionOutcomes),
             unresolvedReceiverMembers: summary,
           } as Awaited<ReturnType<typeof loadMeta>>);
 
@@ -616,7 +632,7 @@ withTestLbugDB(
             unresolvedOverloads: summarizeUnresolvedOverloads(analysed.resolutionOutcomes),
             unresolvedReceiverMembers: summarizeUnresolvedReceivers(analysed.resolutionOutcomes),
             // Round-tripped like the persisted metadata the backend reads.
-            competingBindingDrops: drops && JSON.parse(JSON.stringify(drops)),
+            competingBindingDrops: JSON.parse(JSON.stringify(drops)),
           } as Awaited<ReturnType<typeof loadMeta>>);
 
           const result = await backend.callTool('impact', {
@@ -658,6 +674,130 @@ withTestLbugDB(
       60000,
     );
 
+    // The barrier can sit anywhere on the walk, not only at the target. Here
+    // `hop_leaf` has a resolved caller, `hop_run`, and it is `hop_run` whose own
+    // caller was dropped: `main` imports it behind a try/except fallback.
+    it('impact() reports a drop at a traversed caller beyond the target', async () => {
+      const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-epistemic-barrier-hop-'));
+      try {
+        fs.mkdirSync(path.join(repoDir, 'pkg'), { recursive: true });
+        fs.writeFileSync(path.join(repoDir, 'pkg', '__init__.py'), '', 'utf8');
+        fs.writeFileSync(
+          path.join(repoDir, 'pkg', 'hop_leaf.py'),
+          'def hop_leaf():\n    return 1\n',
+        );
+        fs.writeFileSync(
+          path.join(repoDir, 'pkg', 'hop_run.py'),
+          'from pkg.hop_leaf import hop_leaf\n\ndef hop_run():\n    return hop_leaf()\n',
+        );
+        fs.writeFileSync(
+          path.join(repoDir, 'app.py'),
+          'try:\n    from pkg.hop_run import hop_run\nexcept ImportError:\n    hop_run = None\n\n' +
+            'def main():\n    return hop_run()\n',
+          'utf8',
+        );
+        const analysed = await runPipelineFromRepo(repoDir, () => {}, {});
+        const drops = summarizeCompetingBindingDrops(analysed.resolutionOutcomes);
+        // The barrier sits one hop above the target, not at it.
+        expect(drops.counts).toEqual({ hop_run: 1 });
+        vi.mocked(loadMeta).mockResolvedValue({
+          scopeExtractionReceipt: 1,
+          unresolvedOverloads: summarizeUnresolvedOverloads(analysed.resolutionOutcomes),
+          unresolvedReceiverMembers: summarizeUnresolvedReceivers(analysed.resolutionOutcomes),
+          competingBindingDrops: JSON.parse(JSON.stringify(drops)),
+        } as Awaited<ReturnType<typeof loadMeta>>);
+
+        const walk = await backend.callTool('impact', {
+          target: 'hop_leaf',
+          file_path: 'pkg/hop_leaf.py',
+          direction: 'upstream',
+        });
+        expect(walk).not.toHaveProperty('error');
+        expect(walk.impactedCount).toBe(1);
+        expect(walk.epistemic).toBe('lower-bound');
+        expect(walk.causes).toMatchObject({ competingBindings: 1, receiverTyping: 0 });
+        expect(walk.boundaries).toEqual([
+          expect.stringContaining(
+            '1 call site invoking `hop_run` was dropped because the name has competing bindings',
+          ),
+        ]);
+
+        // A walk that stops at `hop_run` never asks for its callers, so the
+        // drop above it cannot shorten this answer.
+        const oneHop = await backend.callTool('impact', {
+          target: 'hop_leaf',
+          file_path: 'pkg/hop_leaf.py',
+          direction: 'upstream',
+          maxDepth: 1,
+        });
+        expect(oneHop.impactedCount).toBe(1);
+        expect(oneHop.epistemic).toBe('exact');
+        // context() reads one hop of the target itself, which lost nothing.
+        const context = await backend.callTool('context', {
+          name: 'hop_leaf',
+          file_path: 'pkg/hop_leaf.py',
+        });
+        expect(context.epistemic).toBe('exact');
+      } finally {
+        fs.rmSync(repoDir, { recursive: true, force: true });
+      }
+    }, 60000);
+
+    // Only a complete receipt certifies that nothing was dropped. An index
+    // written before the receipt existed, metadata that fails validation, and
+    // a run that could not inspect its outcomes all report a lower bound.
+    it.each([
+      ['a complete empty receipt', 'exact', summarizeCompetingBindingDrops([]), undefined],
+      ['an older index with no receipt', 'lower-bound', undefined, 'was not recorded'],
+      [
+        'an invalid receipt',
+        'lower-bound',
+        { counts: { formatDate: 'one' }, totalSites: 1 },
+        'metadata is invalid',
+      ],
+      [
+        'a receipt without resolution outcomes',
+        'lower-bound',
+        summarizeCompetingBindingDrops([], false),
+        'coverage is partial',
+      ],
+    ] as const)('impact() and context() with %s are %s', async (_label, epistemic, drops, note) => {
+      vi.mocked(loadMeta).mockResolvedValue({
+        scopeExtractionReceipt: 1,
+        unresolvedOverloads: summarizeUnresolvedOverloads([]),
+        ...(drops === undefined
+          ? {}
+          : { competingBindingDrops: JSON.parse(JSON.stringify(drops)) }),
+      } as Awaited<ReturnType<typeof loadMeta>>);
+
+      const result = await backend.callTool('impact', {
+        target: 'formatDate',
+        file_path: 'src/util.ts',
+        direction: 'upstream',
+      });
+      const context = await backend.callTool('context', {
+        name: 'formatDate',
+        file_path: 'src/util.ts',
+      });
+      expect(result.impactedCount).toBe(1);
+      for (const answer of [result, context]) {
+        expect(answer.epistemic).toBe(epistemic);
+        if (note === undefined) {
+          expect(answer.boundaries).toBeUndefined();
+        } else {
+          expect(answer.boundaries).toEqual([expect.stringContaining(note)]);
+          expect(answer.causes).toMatchObject({ competingBindings: 0 });
+        }
+      }
+      // Dropped callers never bear on what a symbol reaches.
+      const downstream = await backend.callTool('impact', {
+        target: 'formatDate',
+        file_path: 'src/util.ts',
+        direction: 'downstream',
+      });
+      expect(downstream.epistemic).toBe('exact');
+    });
+
     it('marks impact as a lower bound when scope extraction omitted files', async () => {
       vi.mocked(loadMeta).mockResolvedValue({
         repoPath: '/test/repo',
@@ -665,6 +805,7 @@ withTestLbugDB(
         indexedAt: new Date().toISOString(),
         scopeExtractionReceipt: 1,
         unresolvedOverloads: summarizeUnresolvedOverloads([]),
+        competingBindingDrops: summarizeCompetingBindingDrops([]),
         scopeExtractionFailures: {
           total: 2,
           paths: ['src/broken-a.ts', 'src/broken-b.ts'],
@@ -688,6 +829,7 @@ withTestLbugDB(
         indexedAt: new Date().toISOString(),
         scopeExtractionReceipt: 1,
         unresolvedOverloads: summarizeUnresolvedOverloads([]),
+        competingBindingDrops: summarizeCompetingBindingDrops([]),
         scopeExtractionFailures: {
           total: 1,
           paths: ['src/`break`\n\u001b[31m\u202e\u200binject.ts'],
@@ -788,6 +930,7 @@ withTestLbugDB(
         indexedAt: new Date().toISOString(),
         scopeExtractionReceipt: 1,
         unresolvedOverloads: summarizeUnresolvedOverloads([]),
+        competingBindingDrops: summarizeCompetingBindingDrops([]),
         scopeExtractionFailures: {
           total: 2,
           paths: ['src/broken-a.ts', 'src/broken-b.ts'],

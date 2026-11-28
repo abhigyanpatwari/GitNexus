@@ -399,11 +399,15 @@ export interface RepoMeta {
    * (e.g. an import with a `try/except ImportError` fallback) and the provider
    * declined to pick one. The missing edge is intended; this record is what
    * lets `impact()` / `context()` report `epistemic: 'lower-bound'` instead of
-   * an exact zero when the queried symbol's name appears here.
+   * an exact zero when the queried symbol's name — or, for an upstream
+   * `impact()` walk, the name of any node whose callers it expanded — appears
+   * here.
    *
    * Keyed by name for the same reason as `unresolvedReceiverMembers`, and kept
-   * separate from it because the cause, and so the note, differs. Absent when a
-   * run dropped nothing. Type-only import, as above.
+   * separate from it because the cause, and so the note, differs. Every run
+   * writes it: a complete empty summary certifies that nothing was dropped,
+   * while absence (an older index), invalid metadata, or `complete: false`
+   * reads as unverified. Type-only import, as above.
    */
   competingBindingDrops?: CompetingBindingDropSummary;
   /**

@@ -193,8 +193,8 @@ import {
 } from '../../core/ingestion/scope-resolution/unresolved-receivers.js';
 import type { UnresolvedReceiverSummary } from '../../core/ingestion/scope-resolution/unresolved-receivers.js';
 import {
-  lookupCompetingBindingDropCount,
-  type CompetingBindingDropSummary,
+  probeCompetingBindingBoundaries,
+  type CompetingBindingBoundary,
 } from '../../core/ingestion/scope-resolution/competing-binding-drops.js';
 import {
   probeOverloadBoundaries,
@@ -997,6 +997,30 @@ function mergeOverloadBoundary(
   };
 }
 
+/** Fold competing-binding drops found along an impact walk into its result. */
+function mergeCompetingBindingBoundary(
+  existing: EpistemicBoundary,
+  drops: CompetingBindingBoundary,
+): EpistemicBoundary {
+  if (drops.notes.length === 0) return existing;
+  const causes: EpistemicCauses = {
+    scopeExtractionFiles: 0,
+    receiverTyping: 0,
+    competingBindings: 0,
+    dispatchBoundary: 0,
+    externalBoundary: 0,
+    undecidedSatisfaction: 0,
+    callableValueReferences: 0,
+    ...existing.causes,
+  };
+  return {
+    ...existing,
+    epistemic: 'lower-bound',
+    boundaries: [...(existing.boundaries ?? []), ...drops.notes],
+    causes: { ...causes, competingBindings: causes.competingBindings + drops.competing },
+  };
+}
+
 function epistemicFrom(dropped: {
   notes: readonly string[];
   sites: number;
@@ -1111,44 +1135,6 @@ function unresolvedReceiverBoundaries(
     ],
     sites,
     external,
-  };
-}
-
-/**
- * Boundary notes for free calls dropped at a competing-binding barrier, when
- * the queried symbol's name is among them. A sibling of
- * `unresolvedReceiverBoundaries` rather than a branch of it: the receiver was
- * never the problem here, so that note's wording would misstate the cause.
- * Truncation is handled the same way.
- */
-function competingBindingBoundaries(
-  summary: CompetingBindingDropSummary | undefined,
-  symName: string,
-): { notes: string[]; competing: number } {
-  if (symName.length === 0) return { notes: [], competing: 0 };
-  const sites = lookupCompetingBindingDropCount(summary, symName);
-  if (sites === undefined) {
-    const omittedNames = summary?.omittedNames ?? 0;
-    return {
-      notes:
-        Number.isSafeInteger(omittedNames) && omittedNames > 0
-          ? [
-              `The competing-binding drop summary was truncated, so the dropped-call count ` +
-                `for \`${symName}\` cannot be determined. Actual impact may be higher.`,
-            ]
-          : [],
-      competing: 0,
-    };
-  }
-  return {
-    notes: [
-      `${sites} call ${sites === 1 ? 'site' : 'sites'} invoking \`${symName}\` ${
-        sites === 1 ? 'was' : 'were'
-      } dropped because the name has competing bindings (e.g. a try/except ` +
-        `ImportError fallback), so no single target could be chosen. Those ` +
-        `callers are absent from this result — actual impact may be higher.`,
-    ],
-    competing: sites,
   };
 }
 
@@ -8661,7 +8647,7 @@ export class LocalBackend {
     symType: string,
     symName: string,
     direction?: 'upstream' | 'downstream',
-    includeOverloads = true,
+    includeTraversalProbes = true,
   ): Promise<EpistemicBoundary> {
     const HERITAGE_TYPES = EPISTEMIC_HERITAGE_RELATION_TYPES;
     const CONSUMER_TYPES = EPISTEMIC_CONSUMER_RELATION_TYPES;
@@ -8685,11 +8671,13 @@ export class LocalBackend {
     const receiverDrops = unresolvedReceiverBoundaries(meta?.unresolvedReceiverMembers, symName);
     // Free calls a competing-binding barrier dropped. Upstream only, like the
     // value-reference probe below: a lost CALLER of this name says nothing
-    // about what this symbol itself reaches.
-    const competingDrops =
-      direction === 'downstream'
-        ? { notes: [] as string[], competing: 0 }
-        : competingBindingBoundaries(meta?.competingBindingDrops, symName);
+    // about what this symbol itself reaches. Impact defers this probe, like the
+    // overload probe below, until it knows every node whose callers it
+    // expanded: a drop at an intermediate caller shortens the walk too.
+    const competingDrops: CompetingBindingBoundary =
+      direction === 'downstream' || !includeTraversalProbes
+        ? { notes: [], competing: 0 }
+        : probeCompetingBindingBoundaries(meta?.competingBindingDrops, [symName]);
     // Declined property references affect incoming completeness in BOTH tools.
     // The stable id covers older DBs whose label probe returns an empty string;
     // a same-named callable must not inherit a property's warning.
@@ -8710,7 +8698,7 @@ export class LocalBackend {
           };
     // Context has both incoming and outgoing references. Impact defers this
     // probe until its expanded frontier is known, avoiding root double-counts.
-    const overloadDrops = includeOverloads
+    const overloadDrops = includeTraversalProbes
       ? probeOverloadBoundaries(meta?.unresolvedOverloads, new Set([symId]), direction ?? 'both')
       : { notes: [], sites: 0 };
     const scopeExtractionDrops = scopeExtractionBoundaries(
@@ -9020,12 +9008,13 @@ export class LocalBackend {
           false,
         );
     const checkOverloads = !opts.skipEpistemic && relationTypes.includes('CALLS');
+    // Dropped callers matter only to an upstream walk, and only through CALLS.
+    const checkCompetingBindings = checkOverloads && direction === 'upstream';
     // readToolMetadata is request-cached: this shares the existing probe's
     // metadata read and needs no graph queries for individual frontier nodes.
-    const overloadMetadataPromise = checkOverloads
+    const traversalMetadataPromise = checkOverloads
       ? Promise.resolve()
           .then(() => this.readToolMetadata(repo))
-          .then((meta) => meta?.unresolvedOverloads)
           .catch(() => undefined)
       : Promise.resolve(undefined);
     const expandedOverloadIds = new Set<string>();
@@ -9927,25 +9916,51 @@ export class LocalBackend {
 
     // #1858 — await the epistemic boundary probe kicked off alongside the BFS
     // above. Additive: leaves impactedCount and every existing field untouched.
-    const [targetEpistemic, beanMetadata, aopMetadata, overloadSummary] = await Promise.all([
+    const [targetEpistemic, beanMetadata, aopMetadata, traversalMetadata] = await Promise.all([
       epistemicPromise,
       beanMetadataPromise,
       aopMetadataPromise,
-      overloadMetadataPromise,
+      traversalMetadataPromise,
     ]);
-    const epistemic =
-      checkOverloads && targetEpistemic.epistemic !== undefined
-        ? mergeOverloadBoundary(
+    // Every node whose callers this walk asked for: the target, then each
+    // node it expanded. A barrier that dropped a call to any of them hid
+    // callers this result would otherwise contain.
+    const expandedNames = new Set<string>();
+    if (checkCompetingBindings) {
+      const nameById = new Map<string, string>([[symId, String(sym.name || sym[1] || '')]]);
+      for (const item of impacted) {
+        const id = String(item.id);
+        if (!nameById.has(id)) nameById.set(id, String(item.name ?? ''));
+      }
+      for (const id of expandedOverloadIds) {
+        const name = nameById.get(id);
+        if (name) expandedNames.add(name);
+      }
+    }
+    const withCompetingBindings =
+      checkCompetingBindings && targetEpistemic.epistemic !== undefined
+        ? mergeCompetingBindingBoundary(
             { ...targetEpistemic, epistemic: targetEpistemic.epistemic },
+            probeCompetingBindingBoundaries(
+              traversalMetadata?.competingBindingDrops,
+              expandedNames,
+              traversalComplete,
+            ),
+          )
+        : targetEpistemic;
+    const epistemic =
+      checkOverloads && withCompetingBindings.epistemic !== undefined
+        ? mergeOverloadBoundary(
+            { ...withCompetingBindings, epistemic: withCompetingBindings.epistemic },
             probeOverloadBoundaries(
-              overloadSummary,
+              traversalMetadata?.unresolvedOverloads,
               expandedOverloadIds,
               direction,
               (site) => direction !== 'upstream' || includeTests || !isTestFilePath(site.filePath),
               traversalComplete,
             ),
           )
-        : targetEpistemic;
+        : withCompetingBindings;
 
     const base = {
       target: {
