@@ -459,8 +459,8 @@ const namespaceAtLine = (namespaces: readonly SpanNode[], line: number): string 
 const shortName = (qualified: string): string => qualified.slice(qualified.lastIndexOf('\\') + 1);
 
 /** Lookup key for a function: its language, then its lowercase qualified name. */
-const functionKey = (language: unknown, qualified: string): string =>
-  `${String(language)}:${qualified.toLowerCase()}`;
+const functionKey = (language: string | undefined, qualified: string): string =>
+  `${language ?? ''}:${qualified.toLowerCase()}`;
 
 /**
  * Whether a file is a third-party dependency (Composer's `vendor/`). Laravel's

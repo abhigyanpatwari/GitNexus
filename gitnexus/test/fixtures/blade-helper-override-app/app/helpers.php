@@ -4,7 +4,7 @@
 // the framework's helpers.php, whose function_exists guard then skips it).
 // Calls to view() anywhere in the app run this, not a Blade render.
 
-function view(string $name)
+function view($view = null, $data = [], $mergeData = [])
 {
-    return $name;
+    return [$view, $data, $mergeData];
 }
