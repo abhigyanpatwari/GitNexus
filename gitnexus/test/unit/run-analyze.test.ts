@@ -413,12 +413,18 @@ describe('run-analyze module', () => {
       await analyze({ embeddings: true }, (message) => discardLogs.push(message));
       expect(fetchMock).not.toHaveBeenCalled();
       expect(
-        discardLogs.some((message) => message.includes('Discarding the embedding checkpoint')),
+        discardLogs.some(
+          (message) =>
+            message.includes('Discarding the embedding checkpoint') &&
+            message.includes('eligible cached embeddings may still be reused'),
+        ),
       ).toBe(true);
       expect((await loadMeta(storagePath))?.embeddingCheckpoint).toBeUndefined();
 
       // 3. A legacy checkpoint with no stamp at all is discarded the same way.
       const afterDiscard = await loadMeta(storagePath);
+      // The cached vector survives the discard: it was reused, not dropped.
+      expect(afterDiscard?.stats?.embeddings).toBeGreaterThan(0);
       if (!afterDiscard) throw new Error('expected metadata after discard');
       await saveMeta(storagePath, {
         ...afterDiscard,
@@ -438,9 +444,15 @@ describe('run-analyze module', () => {
       await analyze({ embeddings: true }, (message) => legacyLogs.push(message));
       expect(fetchMock).not.toHaveBeenCalled();
       expect(
-        legacyLogs.some((message) => message.includes('Discarding the embedding checkpoint')),
+        legacyLogs.some(
+          (message) =>
+            message.includes('Discarding the embedding checkpoint') &&
+            message.includes('eligible cached embeddings may still be reused'),
+        ),
       ).toBe(true);
       expect((await loadMeta(storagePath))?.embeddingCheckpoint).toBeUndefined();
+      // Same reuse as the changed-fingerprint case: the vector is retained.
+      expect((await loadMeta(storagePath))?.stats?.embeddings).toBeGreaterThan(0);
     } finally {
       vi.unstubAllGlobals();
       const restore = (key: string, value: string | undefined) => {

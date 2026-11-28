@@ -1400,9 +1400,12 @@ async function runFullAnalysisInner(
   // so a compiler change underneath it was invisible: the reuse gate above
   // forces a full graph rebuild, and the embedding resume must follow it
   // instead of reusing progress from the old compiler's graph. Discard the
-  // checkpoint (a full re-embed follows) rather than throwing: the run is
-  // already rebuilding, so no --drop-embeddings round-trip is needed. A
-  // checkpoint with no stamp at all (written before this fix, or by the
+  // checkpoint rather than throwing: the run is already rebuilding, so no
+  // --drop-embeddings round-trip is needed. Only the checkpoint's pending
+  // work is dropped — cached vectors are still reused by the normal
+  // cache-restore rules (vectors are content-addressed, not
+  // compiler-addressed), so the message must not promise a full re-embed.
+  // A checkpoint with no stamp at all (written before this fix, or by the
   // embed endpoint before it stamped) is treated the same way on a Move
   // repo, mirroring the reuse gate's missing-identity policy. Skipped when
   // the compiler is unavailable: the run preserves the previous Move facts,
@@ -1418,8 +1421,8 @@ async function runFullAnalysisInner(
   ) {
     log(
       'Discarding the embedding checkpoint: it was written under a different ' +
-        'Move compiler (or before compiler stamping); embeddings will be ' +
-        'regenerated from scratch.',
+        'Move compiler (or before compiler stamping); eligible cached ' +
+        'embeddings may still be reused.',
     );
     resumeEmbeddingCheckpoint = false;
     pendingEmbeddingNodeIds = new Set();
