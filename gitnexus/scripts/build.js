@@ -135,6 +135,35 @@ function walk(dir, extensions, cb) {
 
 walk(DIST, ['.js', '.d.ts'], rewriteFile);
 
+// ── 4b. Bundle worker entries ───────────────────────────────────────
+// Node worker threads share no ESM module cache: every worker isolate
+// re-loads the whole unbundled module graph (measured ~2.0s per worker).
+// Bundling the parse worker into a single file cuts that to ~0.25s.
+console.log('[build] bundling worker entries…');
+const esbuildJs = path.join(ROOT, 'node_modules', 'esbuild', 'bin', 'esbuild');
+const parseWorkerIn = path.join(DIST, 'core', 'ingestion', 'workers', 'parse-worker.js');
+const parseWorkerOut = path.join(DIST, 'core', 'ingestion', 'workers', 'parse-worker.bundled.js');
+if (fs.existsSync(esbuildJs) && fs.existsSync(parseWorkerIn)) {
+  execFileSync(
+    process.execPath,
+    [
+      esbuildJs,
+      parseWorkerIn,
+      '--bundle',
+      '--platform=node',
+      '--format=esm',
+      '--outfile=' + parseWorkerOut,
+      '--external:tree-sitter',
+      '--external:tree-sitter-*',
+      '--banner:js=import{createRequire as __createRequire}from\'node:module\';const require=__createRequire(import.meta.url);',
+      '--log-level=error',
+    ],
+    { cwd: ROOT, stdio: 'inherit', timeout: BUILD_TIMEOUT_MS },
+  );
+} else {
+  console.warn('[build] esbuild or parse-worker.js missing — skipping worker bundle');
+}
+
 // ── 5. Make CLI entry executable ────────────────────────────────────
 const cliEntry = path.join(DIST, 'cli', 'index.js');
 if (process.platform !== 'win32' && fs.existsSync(cliEntry)) {
