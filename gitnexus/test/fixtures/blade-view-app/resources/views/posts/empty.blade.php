@@ -1,1 +1,1 @@
-<li>No posts yet.</li>
+<p>No posts yet.</p>

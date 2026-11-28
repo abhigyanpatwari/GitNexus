@@ -1,1 +1,1 @@
-<li>{{ $post->title }}</li>
+<article>{{ $post->title }}</article>
