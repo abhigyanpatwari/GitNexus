@@ -18,6 +18,10 @@ beforeEach(() => {
 afterEach(() => rmSync(root, { recursive: true, force: true }));
 
 function runAnalyze(...args: string[]) {
+  return runAnalyzeWithEnv({}, ...args);
+}
+
+function runAnalyzeWithEnv(overrides: NodeJS.ProcessEnv, ...args: string[]) {
   return spawnSync(process.execPath, [...CLI_SPAWN_PREFIX, 'analyze', ...args], {
     cwd: root,
     encoding: 'utf8',
@@ -26,12 +30,42 @@ function runAnalyze(...args: string[]) {
       GITNEXUS_HOME: root,
       GITNEXUS_STORAGE_PATH: undefined,
       GITNEXUS_STORAGE_ROOT: undefined,
+      ...overrides,
     }),
   });
 }
 
 function analyzeAll(...args: string[]) {
   return runAnalyze('--all', ...args);
+}
+
+function createGitCheckout(name: string) {
+  const repoPath = path.join(root, name);
+  const options = { cwd: repoPath };
+  mkdirSync(repoPath);
+  execFileSync('git', ['init', '--quiet'], options);
+  writeFileSync(path.join(repoPath, 'main.ts'), 'export function answer() { return 42; }');
+  execFileSync('git', ['add', 'main.ts'], options);
+  execFileSync(
+    'git',
+    [
+      '-c',
+      'user.name=Test',
+      '-c',
+      'user.email=test@example.invalid',
+      'commit',
+      '--quiet',
+      '-m',
+      name,
+    ],
+    options,
+  );
+  return {
+    name,
+    path: repoPath,
+    storagePath: path.join(repoPath, '.gitnexus'),
+    lastCommit: execFileSync('git', ['rev-parse', 'HEAD'], { ...options, encoding: 'utf8' }).trim(),
+  };
 }
 
 describe('analyze --all', () => {
@@ -99,6 +133,30 @@ describe('analyze --all', () => {
       lastCommit: '',
     });
   }, 100_000);
+  it('uses each checkout’s commit when launched with a Git hook environment', () => {
+    const first = createGitCheckout('first');
+    const second = createGitCheckout('second');
+    expect(first.lastCommit).not.toBe(second.lastCommit);
+    writeFileSync(registryPath, JSON.stringify([first, second]));
+
+    const result = runAnalyzeWithEnv(
+      { GIT_DIR: path.join(first.path, '.git'), GITNEXUS_CONTENT_RETENTION: 'symbol' },
+      '--all',
+      '--index-only',
+      '--skip-fts',
+    );
+
+    expect(result.status, result.stderr).toBe(0);
+    for (const repo of [first, second]) {
+      expect(
+        JSON.parse(readFileSync(path.join(repo.storagePath, 'meta.json'), 'utf8')),
+      ).toMatchObject({
+        lastCommit: repo.lastCommit,
+        contentRetention: 'symbol',
+      });
+    }
+  }, 100_000);
+
   it('refreshes registered checkouts with an existing duplicate alias', () => {
     const flags = ['--index-only', '--skip-fts'];
     const repos = ['first', 'second'].map((name) => path.join(root, name));
