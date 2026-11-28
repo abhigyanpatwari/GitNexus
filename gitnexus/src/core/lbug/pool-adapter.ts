@@ -787,7 +787,7 @@ const WINDOWS_CODE_PAGE_ERROR_RE =
 const LOCK_CONTENTION_RE =
   /could not set lock|could not acquire lock|only one write transaction at a time|database is locked/i;
 const ABSOLUTE_PATH_TOKEN_RE = /(?:[A-Za-z]:[\\/]|\\\\)[^\s"')]+|(?<=^|[\s"'(:])\/[^\s"')]+/g;
-const QUOTED_SEGMENT_RE = /"[^"]*"|'[^']*'/g;
+const QUOTED_SEGMENT_RE = /"(?:[A-Za-z]:[\\/]|\\\\|\/)[^"]*"|'(?:[A-Za-z]:[\\/]|\\\\|\/)[^']*'/g;
 
 const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 

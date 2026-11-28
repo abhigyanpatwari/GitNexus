@@ -261,4 +261,15 @@ describe('ladybugUnavailableError', () => {
       expect(err.message).toContain(msg);
     }
   });
+
+  it('still matches lock phrases inside quotes when the quoted text is not a path', () => {
+    for (const msg of [
+      'IO exception: "Could not set lock on file"',
+      "Error: 'database is locked'",
+    ]) {
+      const err = ladybugUnavailableError('my-repo', new Error(msg), undefined, 'win32');
+      expect(err.message).toContain('Another process may be rebuilding the index');
+      expect(err.message).toContain(msg);
+    }
+  });
 });
