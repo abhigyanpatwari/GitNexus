@@ -31,25 +31,32 @@ const BLADE_EXTENSION = '.blade.php';
 const VIEW_DIRECTIVE_RE =
   /(?<!@)@(extends|includeIf|includeWhen|includeUnless|includeFirst|include|component|each)\s*\(/g;
 /**
- * Which argument holds the view name. `@includeWhen` / `@includeUnless` take a
+ * Which arguments hold view names. `@includeWhen` / `@includeUnless` take a
  * condition first. `@includeFirst` takes an array, and every listed view is a
- * dependency because whichever exists first is rendered.
+ * dependency because whichever exists first is rendered. `@each` names the
+ * item view first and, optionally, the view rendered for an empty collection
+ * fourth (a `raw|…` fallback is text, and fails the static-name check).
  */
-const VIEW_ARGUMENT_INDEX: Readonly<Record<string, number>> = {
-  extends: 0,
-  include: 0,
-  includeIf: 0,
-  includeFirst: 0,
-  component: 0,
-  each: 0,
-  includeWhen: 1,
-  includeUnless: 1,
+const VIEW_ARGUMENT_INDEXES: Readonly<Record<string, readonly number[]>> = {
+  extends: [0],
+  include: [0],
+  includeIf: [0],
+  includeFirst: [0],
+  component: [0],
+  each: [0, 3],
+  includeWhen: [1],
+  includeUnless: [1],
 };
 const STRING_LITERAL_RE = /^(['"])([^'"]*)\1$/;
 const OPENERS = '([{';
 const CLOSERS = ')]}';
-/** Anonymous component tags. `x-slot` and `x-dynamic-component` are Blade built-ins, not files. */
-const COMPONENT_TAG_RE = /<x-([a-z0-9][\w.-]*)/gi;
+/**
+ * Anonymous component tags. The name runs to the end of the tag name, so a
+ * namespaced `<x-mail::message>` is read whole (and skipped below) rather
+ * than cut to `mail`.
+ */
+const COMPONENT_TAG_RE = /<x-([a-z0-9][\w.:-]*)(?=[\s/>])/gi;
+/** `x-slot` (also `x-slot:name`) and `x-dynamic-component` are Blade built-ins, not files. */
 const BUILT_IN_COMPONENT_TAGS = new Set(['slot', 'dynamic-component']);
 /** `{{-- … --}}` comments are never rendered, so references inside them are not dependencies. */
 const BLADE_COMMENT_RE = /\{\{--[\s\S]*?--\}\}/g;
@@ -59,6 +66,13 @@ const BLADE_COMMENT_RE = /\{\{--[\s\S]*?--\}\}/g;
  * before it strips comments, and they are removed here in the same order.
  */
 const BLADE_VERBATIM_RE = /(?<!@)@verbatim\b[\s\S]*?@endverbatim\b/g;
+/**
+ * `@php … @endphp` blocks and raw `<?php … ?>` sections hold PHP, not Blade,
+ * so directive-like text inside them is not a dependency. The `@php` pattern
+ * matches Blade's own (stored with `@verbatim`, before comments are removed).
+ */
+const BLADE_PHP_BLOCK_RE = /(?<!@)@php[\s\S]*?@endphp\b/g;
+const RAW_PHP_RE = /<\?(?:php\b|=)[\s\S]*?(?:\?>|$)/g;
 /** Letters, digits, `_`, `-`, `.` and `/` only: rejects `$var`, `{$x}` and `namespace::name`. */
 const STATIC_VIEW_NAME_RE = /^[\w\-./]+$/;
 
@@ -68,9 +82,29 @@ interface BladeFile {
 }
 
 /**
+ * Index just past a PHP comment starting at `i` (`//` or `#` to the end of
+ * the line, `/* … *\/` to its close), or -1 when no comment starts there.
+ * `#[` opens a PHP 8 attribute, not a comment.
+ */
+const skipPhpComment = (text: string, i: number): number => {
+  const ch = text[i];
+  const next = text[i + 1];
+  if ((ch === '/' && next === '/') || (ch === '#' && next !== '[')) {
+    const end = text.indexOf('\n', i);
+    return end === -1 ? text.length : end;
+  }
+  if (ch === '/' && next === '*') {
+    const end = text.indexOf('*/', i + 2);
+    return end === -1 ? text.length : end + 2;
+  }
+  return -1;
+};
+
+/**
  * Split a directive's arguments, starting just after its `(`, on the commas
- * that are not inside brackets or quotes, so `in_array($a, $b)` stays one
- * argument. Returns null when the closing `)` is missing.
+ * that are not inside brackets, quotes or PHP comments, so `in_array($a, $b)`
+ * stays one argument and a commented-out `, 'x'` adds none. Returns null when
+ * the closing `)` is missing.
  */
 export const splitDirectiveArguments = (text: string, start: number): string[] | null => {
   const args: string[] = [];
@@ -87,6 +121,8 @@ export const splitDirectiveArguments = (text: string, start: number): string[] |
     } else if (ch === "'" || ch === '"') {
       quote = ch;
       current += ch;
+    } else if (skipPhpComment(text, i) !== -1) {
+      i = skipPhpComment(text, i) - 1;
     } else if (OPENERS.includes(ch)) {
       depth++;
       current += ch;
@@ -151,23 +187,36 @@ const arrayLiteralStrings = (arg: string): string[] => {
 export const extractBladeViewReferences = (
   content: string,
 ): { views: string[]; components: string[] } => {
-  const text = content.replace(BLADE_VERBATIM_RE, '').replace(BLADE_COMMENT_RE, '');
+  // Blade's own order: verbatim and @php blocks are stored before comments go.
+  const text = content
+    .replace(BLADE_VERBATIM_RE, '')
+    .replace(BLADE_PHP_BLOCK_RE, '')
+    .replace(BLADE_COMMENT_RE, '')
+    .replace(RAW_PHP_RE, '');
   const views: string[] = [];
   const components: string[] = [];
 
   for (const match of text.matchAll(VIEW_DIRECTIVE_RE)) {
     const args = splitDirectiveArguments(text, match.index + match[0].length);
-    const arg = args?.[VIEW_ARGUMENT_INDEX[match[1]]];
-    if (arg === undefined) continue;
-    if (match[1] === 'includeFirst') {
-      views.push(...arrayLiteralStrings(arg));
-    } else {
-      const literal = STRING_LITERAL_RE.exec(arg);
-      if (literal) views.push(literal[2]);
+    if (args === null) continue;
+    for (const index of VIEW_ARGUMENT_INDEXES[match[1]]) {
+      const arg = args[index];
+      if (arg === undefined) continue;
+      if (match[1] === 'includeFirst') {
+        views.push(...arrayLiteralStrings(arg));
+      } else {
+        const literal = STRING_LITERAL_RE.exec(arg);
+        if (literal) views.push(literal[2]);
+      }
     }
   }
   for (const match of text.matchAll(COMPONENT_TAG_RE)) {
-    if (!BUILT_IN_COMPONENT_TAGS.has(match[1].toLowerCase())) components.push(match[1]);
+    const name = match[1];
+    const lower = name.toLowerCase();
+    // `x-slot:title` is a named slot; `x-package::name` is a package component.
+    if (BUILT_IN_COMPONENT_TAGS.has(lower) || lower.startsWith('slot:')) continue;
+    if (name.includes(':')) continue;
+    components.push(name);
   }
 
   return {
@@ -206,17 +255,24 @@ const resolveView = (
   return null;
 };
 
-/** `<x-forms.input>` → `components/forms/input.blade.php`, or `components/forms/input/index.blade.php`. */
+/**
+ * `<x-forms.input>` → `components/forms/input.blade.php`, else
+ * `components/forms/input/index.blade.php`, else
+ * `components/forms/input/input.blade.php`: Laravel's anonymous-component
+ * lookup order, including the folder holding a same-named file.
+ */
 const resolveComponent = (
   tag: string,
   roots: string[],
   allPathSet: ReadonlySet<string>,
 ): string | null => {
   const base = `components/${viewNameToPath(tag)}`;
+  const last = base.slice(base.lastIndexOf('/') + 1);
   for (const root of roots) {
     for (const candidate of [
       `${root}${base}${BLADE_EXTENSION}`,
       `${root}${base}/index${BLADE_EXTENSION}`,
+      `${root}${base}/${last}${BLADE_EXTENSION}`,
     ]) {
       if (allPathSet.has(candidate)) return candidate;
     }
