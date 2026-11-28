@@ -2256,11 +2256,12 @@ export interface ScopeResolver {
   readonly stripReceiverCastExpressions?: boolean;
 
   /**
-   * Optional: with `stripReceiverCastExpressions`, a cast whose target type names no
-   * class resolves nothing, rather than the operand's own declared type. Default
-   * `false`.
+   * Optional: with `stripReceiverCastExpressions`, the cast is a static type assertion
+   * (TypeScript `x as T`): the target is looked up in the type namespace, a receiver
+   * known to be constructed as `A` stays `A`, and a target that names no class
+   * resolves nothing, rather than the operand's own declared type. Default `false`.
    */
-  readonly unresolvedCastTargetResolvesNothing?: boolean;
+  readonly castsAreTypeAssertions?: boolean;
 
   /**
    * Optional: detect structural (duck-typing) interface implementations.

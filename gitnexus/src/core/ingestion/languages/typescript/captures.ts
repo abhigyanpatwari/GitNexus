@@ -423,25 +423,48 @@ function findSelfOrAncestorOfType(node: SyntaxNode | undefined, type: string): S
   return null;
 }
 
+/** Named children that are not comments: a comment inside a cast is a named child too. */
+function codeChildren(node: SyntaxNode): SyntaxNode[] {
+  return node.namedChildren.filter(
+    (c): c is SyntaxNode => c !== null && !c.type.includes('comment'),
+  );
+}
+
+/** The expression a cast, assertion or `satisfies` is applied to, or `undefined`. */
+function castOperand(node: SyntaxNode): SyntaxNode | undefined {
+  if (node.type === 'as_expression' || node.type === 'satisfies_expression') {
+    return codeChildren(node)[0];
+  }
+  if (node.type === 'type_assertion') return codeChildren(node).at(-1);
+  return undefined;
+}
+
+/** Bound on stacked casts such as `x as unknown as Svc`; nothing real nests deeper. */
+const MAX_CAST_DEPTH = 8;
+
 /**
- * Receiver text in the `(Type) operand` shape for a TypeScript cast whose target is
- * a plain type name: `x as Svc` and `<Svc>x`. `undefined` for anything else
- * (`as const`, `as unknown`, generic, qualified or array targets, `satisfies`).
+ * Receiver text in the `(Type) operand` shape for a TypeScript cast whose outermost
+ * target is a plain type name: `x as Svc` and `<Svc>x`. The operand is the value
+ * underneath every stacked cast, so `u as unknown as Svc` reads as `(Svc) u` and the
+ * resolver can see what `u` is. `undefined` for anything else (`as const`, generic,
+ * qualified or array targets, a non-cast).
  */
 function castReceiverText(node: SyntaxNode): string | undefined {
-  let typeNode: SyntaxNode | undefined | null;
-  let operand: SyntaxNode | undefined | null;
-  if (node.type === 'as_expression') {
-    operand = node.namedChildren.find((c) => c !== null);
-    typeNode = node.namedChildren[node.namedChildren.length - 1];
-  } else if (node.type === 'type_assertion') {
-    typeNode = node.namedChildren.find((c) => c?.type === 'type_arguments')?.namedChildren[0];
-    operand = node.namedChildren[node.namedChildren.length - 1];
-  } else {
-    return undefined;
+  let typeNode: SyntaxNode | undefined;
+  if (node.type === 'as_expression') typeNode = codeChildren(node).at(-1);
+  else if (node.type === 'type_assertion') {
+    const typeArguments = node.namedChildren.find((c) => c?.type === 'type_arguments');
+    typeNode = typeArguments ? codeChildren(typeArguments)[0] : undefined;
+  } else return undefined;
+  if (typeNode?.type !== 'type_identifier') return undefined;
+  let operand = castOperand(node);
+  for (let i = 0; operand !== undefined && i < MAX_CAST_DEPTH; i++) {
+    operand = unwrapTransparentReceiver(operand);
+    const inner = castOperand(operand);
+    if (inner === undefined) break;
+    operand = inner;
   }
-  if (!operand || !typeNode || typeNode.type !== 'type_identifier') return undefined;
-  return `(${typeNode.text}) ${unwrapTransparentReceiver(operand).text}`;
+  return operand === undefined ? undefined : `(${typeNode.text}) ${operand.text}`;
 }
 
 /** Walks the parent chain from `node` (inclusive), returning the first node

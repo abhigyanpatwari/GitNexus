@@ -1760,6 +1760,15 @@ describe('TypeScript cast receivers', () => {
   it('resolves to the cast type rather than the declared type of the operand', () => {
     expect(saveTarget('narrowed')).toBe('src/repo.ts');
   });
+  it('keeps a receiver known to be constructed as User when asserted as Repo', () => {
+    expect(saveTarget('knownConstruction')).toBe('src/user.ts');
+  });
+  it('resolves a cast target imported with `import type` when the name is duplicated', () => {
+    const edge = getRelationships(result, 'CALLS').find(
+      (c) => c.source === 'viaTypeOnlyImport' && c.target === 'run',
+    );
+    expect(edge?.targetFilePath).toBe('src/a/service.ts');
+  });
   it('resolves nothing for a cast to a type the index cannot find', () => {
     expect(saveTarget('unresolvedTarget')).toBeUndefined();
     expect(saveTarget('typeParameter')).toBeUndefined();

@@ -196,8 +196,9 @@ const typescriptScopeResolver: ScopeResolver = {
   // boundaries and resolve chained member calls).
   fieldFallbackOnMethodLookup: false,
   // `(x as Svc).run()` reaches the resolver as `(Svc) x`; peel it to the cast type.
+  // A TypeScript cast is a type assertion, so the resolver treats it as one.
   stripReceiverCastExpressions: true,
-  unresolvedCastTargetResolvesNothing: true,
+  castsAreTypeAssertions: true,
   propagatesReturnTypesAcrossImports: true,
 
   // ECMAScript: `export * from './a'; export * from './b'` with a name declared

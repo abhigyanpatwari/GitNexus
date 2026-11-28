@@ -154,11 +154,14 @@ interface ResolveCompoundReceiverOptions {
    *  classifier grammar and per-language opt-in rules. */
   readonly stripReceiverCastExpressions?: boolean;
   /**
-   * With `stripReceiverCastExpressions`: when a cast's target type names no class,
-   * resolve nothing instead of falling back to the operand's own declared type.
-   * The cast replaces that type, so the fallback would guess. Default `false`.
+   * With `stripReceiverCastExpressions`: the cast is a static type assertion (TypeScript
+   * `x as T`), which changes the type the checker sees and never the runtime object.
+   * So the target is looked up in the type namespace (`import type` counts), a receiver
+   * already known to be constructed as `A` stays `A`, and a target that names no class
+   * resolves nothing rather than guessing from the operand's declared type.
+   * Default `false`.
    */
-  readonly unresolvedCastTargetResolvesNothing?: boolean;
+  readonly castsAreTypeAssertions?: boolean;
   /** Surface syntax this language uses to construct a value, so an
    *  inline constructor receiver can be typed. Derived from the contract
    *  rather than re-declared, so a future sub-field cannot be added there
@@ -1290,14 +1293,23 @@ export function resolveCompoundReceiverClass(
     // A captured cast type names the exact receiver type for method
     // resolution — the cast narrows the receiver's declared type, so
     // resolve to the CAST type, not the underlying expression's type.
-    if (stripped.castType !== undefined) {
+    const assertionCasts = options.castsAreTypeAssertions === true;
+    // A type assertion cannot change what a value was constructed as. Keep the
+    // construction evidence and ignore the conflicting assertion.
+    const constructedAs =
+      assertionCasts && stripped.castType !== undefined && SIMPLE_CAST_TYPE_RE.test(workingText)
+        ? findReceiverTypeBinding(inScope, workingText, scopes, {
+            position: options.lookupPosition,
+          })
+        : undefined;
+    if (stripped.castType !== undefined && constructedAs?.source !== 'constructor-inferred') {
       const cls = findClassBindingInScope(inScope, stripped.castType, scopes, undefined, {
         onNameFallback: options.onNameFallback,
         position: options.lookupPosition,
-        purpose: 'value',
+        purpose: assertionCasts ? 'type' : 'value',
       });
       if (cls !== undefined) return cls;
-      if (options.unresolvedCastTargetResolvesNothing === true) return undefined;
+      if (assertionCasts) return undefined;
     }
   }
 

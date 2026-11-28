@@ -28,3 +28,9 @@ export function unresolvedTarget(u: User): boolean {
 export function typeParameter<T>(u: User): boolean {
   return (u as T).save();
 }
+// A receiver known to be constructed as User stays a User: the assertion does not
+// change the runtime object.
+export function knownConstruction(): boolean {
+  const u = new User();
+  return (u as unknown as Repo).save();
+}
