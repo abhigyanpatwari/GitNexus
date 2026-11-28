@@ -1,0 +1,29 @@
+gitnexus/src/core/group/extractors/thrift-patterns/java.ts
+  s_7082cb463d6a38::t_60db148f69847d 144-146
+gitnexus/test/unit/group/thrift-extractor.test.ts
+  s_93ee8e19c3dc97::t_f7415dd0c47786 288-304
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "12bbffddd26e2868a4b5964c077be922252bca2d",
+  "prompts": {},
+  "sessions": {
+    "s_7082cb463d6a38": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2228a-678c-7823-af20-87412f662fe2",
+        "model": "unknown"
+      },
+      "human_author": "Abhinav Pandey <abhinavpandey1230@gmail.com>"
+    },
+    "s_93ee8e19c3dc97": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a22283-8cfa-7022-9458-6a471fce3f38",
+        "model": "unknown"
+      },
+      "human_author": "Abhinav Pandey <abhinavpandey1230@gmail.com>"
+    }
+  }
+}
