@@ -66,26 +66,25 @@ describe('Blade view imports — ingestion pipeline (#1853)', () => {
   function renderLinks(): string[] {
     const links: string[] = [];
     result.graph.forEachRelationship((rel) => {
-      if (rel.type !== 'IMPORTS' || !rel.reason?.startsWith(BLADE_VIEW_RENDER_REASON)) return;
-      const source = result.graph.getNode(rel.sourceId)?.properties.filePath;
+      if (rel.type !== 'IMPORTS' || rel.reason !== BLADE_VIEW_RENDER_REASON) return;
+      const source = result.graph.getNode(rel.sourceId);
       const target = result.graph.getNode(rel.targetId)?.properties.filePath;
-      const via = [...rel.reason.matchAll(/\|via:([^|]+)/g)]
-        .map((m) => result.graph.getNode(m[1])?.properties.name)
-        .sort();
-      links.push(`${source} -> ${target} via [${via.join(', ')}]`);
+      links.push(
+        `${source?.label}:${source?.properties.filePath}:${source?.properties.name} -> ${target}`,
+      );
     });
     return links.sort();
   }
 
-  it('links PHP code to the views it renders, naming the rendering methods', () => {
+  it('links the rendering method (or the file, outside any method) to the view', () => {
     const controller = 'app/Http/Controllers/PostController.php';
     expect(renderLinks()).toEqual(
       [
         // view() and View::make(); errors.404 has no file and view($name) is dynamic.
-        `${controller} -> ${VIEWS}/posts/index.blade.php via [index]`,
-        `${controller} -> ${VIEWS}/posts/show.blade.php via [show]`,
-        // Route::view at file scope: no enclosing callable to name.
-        `routes/web.php -> ${VIEWS}/partials/promo.blade.php via []`,
+        `Method:${controller}:index -> ${VIEWS}/posts/index.blade.php`,
+        `Method:${controller}:show -> ${VIEWS}/posts/show.blade.php`,
+        // Route::view at file scope: no enclosing method, so the file renders it.
+        `File:routes/web.php:web.php -> ${VIEWS}/partials/promo.blade.php`,
       ].sort(),
     );
   });

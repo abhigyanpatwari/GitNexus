@@ -341,12 +341,12 @@ const viewRootsForCaller = (filePath: string): string[] => {
 };
 
 /**
- * Link PHP files to the Blade views they render. One IMPORTS edge per
- * (calling file, view file); its reason names each callable that holds a call
- * with a `|via:<id>` field, under the same attribution as FETCHES edges (the
- * parser's enclosing callable, else the innermost span). A call outside any
- * callable (a route file's `Route::view`) adds no field. An id containing the
- * field separator cannot be carried and is left out rather than split.
+ * Link PHP code to the Blade views it renders: one IMPORTS edge per
+ * (renderer, view file). The renderer is the callable that holds the call,
+ * under the same attribution as FETCHES edges (the parser's enclosing
+ * callable, else the innermost span), so `impact` on a view reaches the
+ * rendering method and only the routes that method handles. A call outside
+ * any callable (a routes file's `Route::view`) is attributed to its file.
  */
 export const processBladeViewRenders = (
   graph: KnowledgeGraph,
@@ -355,41 +355,31 @@ export const processBladeViewRenders = (
 ): { links: number } => {
   if (calls.length === 0) return { links: 0 };
   const callables = new EnclosingCallableIndex(graph, new Set(calls.map((c) => c.filePath)));
-  const edges = new Map<string, { sourceId: string; targetId: string; via: Set<string> }>();
+  const seen = new Set<string>();
 
   for (const call of calls) {
     if (!STATIC_VIEW_NAME_RE.test(call.viewName)) continue;
     const targetPath = resolveView(call.viewName, viewRootsForCaller(call.filePath), allPathSet);
     if (targetPath === null || targetPath === call.filePath) continue;
 
-    const sourceId = generateId('File', call.filePath);
     const targetId = generateId('File', targetPath);
+    const sourceId = callables.of(call) ?? generateId('File', call.filePath);
     if (!graph.getNode(sourceId) || !graph.getNode(targetId)) continue;
 
     const id = generateId('IMPORTS', `${sourceId}->${targetId}`);
-    let edge = edges.get(id);
-    if (edge === undefined) {
-      edge = { sourceId, targetId, via: new Set<string>() };
-      edges.set(id, edge);
-    }
-    const callable = callables.of(call);
-    if (callable !== undefined && !callable.includes('|')) edge.via.add(callable);
-  }
-
-  for (const [id, edge] of edges) {
-    let reason = BLADE_VIEW_RENDER_REASON;
-    for (const via of edge.via) reason = `${reason}|via:${via}`;
+    if (seen.has(id)) continue;
+    seen.add(id);
     graph.addRelationship({
       id,
       type: 'IMPORTS',
-      sourceId: edge.sourceId,
-      targetId: edge.targetId,
+      sourceId,
+      targetId,
       // Below 1.0 for the same reason as view-to-view links: `config/view.php`
       // can add view paths this scan does not read.
       confidence: 0.9,
-      reason,
+      reason: BLADE_VIEW_RENDER_REASON,
     });
   }
 
-  return { links: edges.size };
+  return { links: seen.size };
 };
