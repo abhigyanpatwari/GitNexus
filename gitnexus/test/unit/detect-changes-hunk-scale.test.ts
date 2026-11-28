@@ -18,8 +18,8 @@
  * the symbols come out in, and the label they carry.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { execFileSync } from 'child_process';
-import { mkdirSync, writeFileSync } from 'fs';
+import { execFileSync, spawn } from 'child_process';
+import { mkdirSync, rmSync, writeFileSync } from 'fs';
 import path from 'path';
 
 const { lbugMocks } = vi.hoisted(() => ({
@@ -35,6 +35,12 @@ const { lbugMocks } = vi.hoisted(() => ({
 vi.mock('../../src/core/lbug/pool-adapter.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/core/lbug/pool-adapter.js')>();
   return { ...actual, ...lbugMocks };
+});
+
+// Pass-through, so a test can make one Git subprocess fail.
+vi.mock('child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('child_process')>();
+  return { ...actual, spawn: vi.fn(actual.spawn) };
 });
 
 vi.mock('../../src/storage/repo-manager.js', async (importOriginal) => {
@@ -598,6 +604,139 @@ describe('#2915 detect_changes hunk scaling', () => {
     expect(result.summary.risk_level).toBe('unknown');
     expect(result.partial).toBe(true);
     expect(result).toHaveProperty('unmapped_files', ['code.py']);
+  });
+
+  it('withholds a clean verdict for an unmapped edit to a shebang script (#2707)', async () => {
+    const repoDir = makeRepo(['scripts/deploy', 'scripts/notes'], 3);
+    writeFileSync(path.join(repoDir, 'scripts/deploy'), '#!/usr/bin/env python3\nline 2\nline 3\n');
+    writeFileSync(path.join(repoDir, 'scripts/notes'), 'line 1\nline 2 changed\nline 3\n');
+    registerRepo(repoDir);
+    mockSymbolRows([]);
+    const result = await runDetectChanges();
+    expect(result.partial).toBe(true);
+    expect(result).toHaveProperty('unmapped_files', ['scripts/deploy']);
+  });
+
+  it.each([
+    ['flags a staged script whose working copy dropped the shebang', 'script', 'plain', true],
+    [
+      'does not flag a staged plain file whose working copy has a shebang',
+      'plain',
+      'script',
+      false,
+    ],
+  ])('%s (#2707)', async (_, staged, working, flagged) => {
+    const contents = {
+      script: '#!/usr/bin/env python3\nline 2\n',
+      plain: 'line 1\nline 2 changed\n',
+    };
+    const repoDir = makeRepo(['scripts/deploy'], 2);
+    const file = path.join(repoDir, 'scripts/deploy');
+    writeFileSync(file, contents[staged as 'script' | 'plain']);
+    execFileSync('git', ['add', 'scripts/deploy'], { cwd: repoDir });
+    writeFileSync(file, contents[working as 'script' | 'plain'] + 'line 3\n');
+    registerRepo(repoDir);
+    mockSymbolRows([]);
+    const result = await runDetectChanges('staged');
+    if (flagged) expect(result).toHaveProperty('unmapped_files', ['scripts/deploy']);
+    else expect(result).not.toHaveProperty('unmapped_files');
+  });
+
+  it.each(['HEAD~1..HEAD', 'HEAD~1...HEAD', 'HEAD^!'])(
+    'classifies compare %s from its commits, not the working tree (#2707)',
+    async (baseRef) => {
+      const repoDir = makeRepo(['scripts/deploy'], 2);
+      writeFileSync(path.join(repoDir, 'scripts/deploy'), '#!/usr/bin/env python3\nline 2\n');
+      commitAll(repoDir, 'make it a script');
+      writeFileSync(path.join(repoDir, 'scripts/deploy'), 'line 1\nline 2\n');
+      registerRepo(repoDir);
+      mockSymbolRows([]);
+      const backend = new LocalBackend();
+      await backend.init();
+      const result = (await backend.callTool('detect_changes', {
+        scope: 'compare',
+        base_ref: baseRef,
+        repo: 'hunk-scale-repo',
+      })) as DetectChangesResult;
+      expect(result).toHaveProperty('unmapped_files', ['scripts/deploy']);
+    },
+  );
+
+  it('flags a shebang script renamed to a non-source name (#2707)', async () => {
+    const repoDir = makeRepo(['scripts/deploy'], 2);
+    writeFileSync(path.join(repoDir, 'scripts/deploy'), '#!/usr/bin/env python3\nline 2\nline 3\n');
+    commitAll(repoDir, 'make it a script');
+    execFileSync('git', ['mv', 'scripts/deploy', 'scripts/deploy.txt'], { cwd: repoDir });
+    writeFileSync(
+      path.join(repoDir, 'scripts/deploy.txt'),
+      '#!/usr/bin/env python3\nline 2\nline 3 changed\n',
+    );
+    execFileSync('git', ['add', '-A'], { cwd: repoDir });
+    registerRepo(repoDir);
+    mockSymbolRows([]);
+    const result = await runDetectChanges('staged');
+    expect(result).toHaveProperty('unmapped_files', ['scripts/deploy.txt']);
+  });
+
+  it('reads large staged blobs in one batch and keeps their order (#2707)', async () => {
+    const repoDir = makeRepo(['README.md'], 1);
+    const filler = 'x'.repeat(200_000) + '\n';
+    writeFileSync(path.join(repoDir, 'big data'), 'plain\n' + filler);
+    writeFileSync(path.join(repoDir, 'my deploy'), '#!/usr/bin/env python3\n' + filler);
+    writeFileSync(path.join(repoDir, 'more data'), 'plain\n' + filler);
+    execFileSync('git', ['add', '-A'], { cwd: repoDir });
+    registerRepo(repoDir);
+    mockSymbolRows([]);
+    const result = await runDetectChanges('staged');
+    expect(result).toHaveProperty('unmapped_files', ['my deploy']);
+  });
+
+  it('does not report a staged script clean when the Git batch read fails (#2707)', async () => {
+    const repoDir = makeRepo(['README.md'], 1);
+    writeFileSync(path.join(repoDir, 'deploy'), '#!/usr/bin/env python3\nline 2\n');
+    execFileSync('git', ['add', '-A'], { cwd: repoDir });
+    registerRepo(repoDir);
+    mockSymbolRows([]);
+    const realSpawn = vi.mocked(spawn).getMockImplementation()!;
+    vi.mocked(spawn).mockImplementation(((command: string, args: string[], options: object) =>
+      args[1] === '--batch'
+        ? realSpawn('git', ['cat-file', '--no-such-option'], options)
+        : realSpawn(command, args, options)) as typeof spawn);
+    try {
+      const result = await runDetectChanges('staged');
+      expect(result.partial).toBe(true);
+      expect(result).toHaveProperty('unmapped_files', ['deploy']);
+    } finally {
+      vi.mocked(spawn).mockImplementation(realSpawn);
+    }
+  });
+
+  it('does not flag a staged submodule bump (#2707)', async () => {
+    const repoDir = makeRepo(['README.md'], 1);
+    const commit = (args: string[]) =>
+      execFileSync('git', args, { cwd: repoDir, encoding: 'utf8' });
+    const first = commit(['rev-parse', 'HEAD']).trim();
+    commit(['update-index', '--add', '--cacheinfo', `160000,${first},vendor/sub`]);
+    commit(['commit', '-q', '-m', 'add submodule']);
+    const second = commit(['rev-parse', 'HEAD']).trim();
+    commit(['update-index', '--cacheinfo', `160000,${second},vendor/sub`]);
+    registerRepo(repoDir);
+    mockSymbolRows([]);
+    const result = await runDetectChanges('staged');
+    expect(result.summary.changed_files).toBe(1);
+    expect(result).not.toHaveProperty('unmapped_files');
+  });
+
+  it('withholds a clean verdict when a shebang script is deleted (#2707)', async () => {
+    const repoDir = makeRepo(['scripts/deploy'], 2);
+    writeFileSync(path.join(repoDir, 'scripts/deploy'), '#!/usr/bin/env python3\nline 2\n');
+    commitAll(repoDir, 'make it a script');
+    rmSync(path.join(repoDir, 'scripts/deploy'));
+    registerRepo(repoDir);
+    mockSymbolRows([]);
+    const result = await runDetectChanges();
+    expect(result.partial).toBe(true);
+    expect(result).toHaveProperty('unmapped_files', ['scripts/deploy']);
   });
 
   it('keeps Markdown sections in docs-only reviews and counts them separately beside code', async () => {

@@ -9,7 +9,12 @@ import {
   type RenamePlan,
   type RenameSymbol,
 } from 'gitnexus-shared';
-import { walkRepositoryPaths } from '../../../core/ingestion/filesystem-walker.js';
+import {
+  READ_CONCURRENCY,
+  walkRepositoryPaths,
+} from '../../../core/ingestion/filesystem-walker.js';
+import { readFileHead } from '../../../core/ingestion/utils/shebang.js';
+import { mapConcurrent } from '../../../lib/utils.js';
 import { validateRenameResolution, type RenameResolutionVersion } from './resolution-version.js';
 
 const MAX_BYTES = 64 * 1024 * 1024;
@@ -63,20 +68,35 @@ export async function readRenameSourceVersion(file: string): Promise<RenameSourc
 /** Include untracked and oversized sources; a size filter must not hide new targets. */
 export async function renameSourceInventory(root: string): Promise<string[]> {
   // Provider modules belong to rename execution, never MCP server startup.
-  const { getProviderForFile, needsContentLanguageClassification } =
+  const { getLanguageForFileContent, getProviderForFile, needsContentLanguageClassification } =
     await import('../../../core/ingestion/languages/index.js');
   let sources: string[] = [];
   await walkRepositoryPaths(root, undefined, {
     quiet: true,
     onPathsDiscovered: async (files) => {
-      sources = files
-        .filter(
-          (file) =>
-            getLanguageFromFilename(file) ||
-            getProviderForFile(file) ||
-            needsContentLanguageClassification(file),
-        )
-        .sort();
+      const byPath = files.filter(
+        (file) => getLanguageFromFilename(file) || getProviderForFile(file),
+      );
+      // Extensionless files are sources only if their first line says so (shebang
+      // scripts); a LICENSE or a directory symlink must not join the inventory.
+      // Read just the head: this runs before the walker's size cap applies.
+      const known = new Set(byPath);
+      const candidates = files.filter(
+        (file) => !known.has(file) && needsContentLanguageClassification(file),
+      );
+      // An unreadable file cannot be classified, so it stays out like any other
+      // extensionless file: failing here would block renames in every language
+      // over one unrelated unreadable file. If it later becomes readable and
+      // classifies, the source set changes and apply rejects the stale preview.
+      const heads = await mapConcurrent(
+        candidates,
+        (file) => readFileHead(path.join(root, file)).catch(() => ''),
+        { concurrency: READ_CONCURRENCY },
+      );
+      const scripts = candidates.filter(
+        (file, i) => getLanguageForFileContent(file, heads[i] ?? '') !== null,
+      );
+      sources = [...byPath, ...scripts].sort((a, b) => Number(a > b) - Number(a < b));
     },
   });
   return sources;

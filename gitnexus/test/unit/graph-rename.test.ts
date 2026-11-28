@@ -146,6 +146,136 @@ describe('graph and SemanticModel rename', () => {
     },
   );
 
+  it('renames despite an extensionless binary file in the index (#2707)', async () => {
+    const file = 'model.py';
+    const source = 'def target(): pass\ntarget()\n';
+    const binary = Buffer.from([0xcf, 0xfa, 0xed, 0xfe, 0xff, 0x80, 0x00]);
+    await fs.writeFile(path.join(root, 'tool'), binary);
+    const nodes = await fixture(file, source, [
+      { id: 'File:tool', label: 'File', properties: { name: 'tool', filePath: 'tool' } },
+    ] as GraphNode[]);
+    nodes[1]!.properties.startLine = 0;
+    await expectSupportedPreviewAndApply(
+      file,
+      source,
+      { uid: nodes[1]!.id, name: 'target', filePath: file, startLine: 1 },
+      nodes,
+      'def Renamed(): pass\nRenamed()\n',
+    );
+    expect(await fs.readFile(path.join(root, 'tool'))).toEqual(binary);
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'renames despite an unreadable extensionless file in the index (#2707)',
+    async () => {
+      const file = 'model.py';
+      const source = 'def target(): pass\ntarget()\n';
+      const locked = path.join(root, 'PG_DATA');
+      await fs.writeFile(locked, 'data\n');
+      await fs.chmod(locked, 0o000);
+      try {
+        const nodes = await fixture(file, source, [
+          {
+            id: 'File:PG_DATA',
+            label: 'File',
+            properties: { name: 'PG_DATA', filePath: 'PG_DATA' },
+          },
+        ] as GraphNode[]);
+        nodes[1]!.properties.startLine = 0;
+        await expectSupportedPreviewAndApply(
+          file,
+          source,
+          { uid: nodes[1]!.id, name: 'target', filePath: file, startLine: 1 },
+          nodes,
+          'def Renamed(): pass\nRenamed()\n',
+        );
+      } finally {
+        await fs.chmod(locked, 0o644);
+      }
+    },
+  );
+
+  it('renames despite an extensionless symlink to a non-script outside the repo (#2707)', async () => {
+    const file = 'model.py';
+    const source = 'def target(): pass\ntarget()\n';
+    const outside = await fs.mkdtemp(path.join(os.tmpdir(), 'graph-rename-outside-'));
+    try {
+      await fs.writeFile(path.join(outside, 'notes'), 'target notes\n');
+      await fs.symlink(path.join(outside, 'notes'), path.join(root, 'notes'));
+      const nodes = await fixture(file, source, [
+        { id: 'File:notes', label: 'File', properties: { name: 'notes', filePath: 'notes' } },
+      ] as GraphNode[]);
+      nodes[1]!.properties.startLine = 0;
+      await expectSupportedPreviewAndApply(
+        file,
+        source,
+        { uid: nodes[1]!.id, name: 'target', filePath: file, startLine: 1 },
+        nodes,
+        'def Renamed(): pass\nRenamed()\n',
+      );
+    } finally {
+      await fs.rm(outside, { recursive: true, force: true });
+    }
+  });
+
+  it('renames references inside an extensionless script (#2707)', async () => {
+    const file = 'model.py';
+    const source = 'def target(): pass\ntarget()\n';
+    await fs.writeFile(
+      path.join(root, 'deploy'),
+      '#!/usr/bin/env python3\nfrom model import target\ntarget()\n',
+    );
+    const nodes = await fixture(file, source, [
+      { id: 'File:deploy', label: 'File', properties: { name: 'deploy', filePath: 'deploy' } },
+    ] as GraphNode[]);
+    nodes[1]!.properties.startLine = 0;
+    await expectSupportedPreviewAndApply(
+      file,
+      source,
+      { uid: nodes[1]!.id, name: 'target', filePath: file, startLine: 1 },
+      nodes,
+      'def Renamed(): pass\nRenamed()\n',
+    );
+    expect(await fs.readFile(path.join(root, 'deploy'), 'utf8')).toBe(
+      '#!/usr/bin/env python3\nfrom model import Renamed\nRenamed()\n',
+    );
+  });
+
+  it.each([
+    ['a non-UTF-8 script', 'unsupported_encoding', false],
+    ['a script outside the repo', 'outside_repository', true],
+  ])('blocks a rename when %s may reference the target (#2707)', async (_, code, outside) => {
+    const file = 'model.py';
+    const source = 'def target(): pass\ntarget()\n';
+    const script = Buffer.concat([
+      Buffer.from('#!/usr/bin/env python3\n# -*- coding: latin-1 -*-\nfrom model import target\n'),
+      Buffer.from(outside ? '' : '# caf\xe9\n', 'latin1'),
+      Buffer.from('target()\n'),
+    ]);
+    const elsewhere = await fs.mkdtemp(path.join(os.tmpdir(), 'graph-rename-outside-'));
+    try {
+      if (outside) {
+        await fs.writeFile(path.join(elsewhere, 'tool'), script);
+        await fs.symlink(path.join(elsewhere, 'tool'), path.join(root, 'tool'));
+      } else {
+        await fs.writeFile(path.join(root, 'tool'), script);
+      }
+      const nodes = await fixture(file, source, [
+        { id: 'File:tool', label: 'File', properties: { name: 'tool', filePath: 'tool' } },
+      ] as GraphNode[]);
+      nodes[1]!.properties.startLine = 0;
+      await expectBlockedPreviewAndApply(
+        file,
+        source,
+        { uid: nodes[1]!.id, name: 'target', filePath: file, startLine: 1 },
+        nodes,
+        code,
+      );
+    } finally {
+      await fs.rm(elsewhere, { recursive: true, force: true });
+    }
+  });
+
   it('refuses a collision with a provider-canonical escaped declaration', async () => {
     const file = 'model.ts';
     const source = 'function target() {}\nconst Re\\u006eamed = 1;\ntarget();\n';

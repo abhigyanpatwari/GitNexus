@@ -43,6 +43,7 @@ import {
   rangeKey,
 } from '../../../core/ingestion/languages/rename-tree-sitter.js';
 import { lookupNameClaim } from '../../../core/ingestion/scope-resolution/scope/walkers.js';
+import { readFileHead } from '../../../core/ingestion/utils/shebang.js';
 import { definitionIdPosition } from '../../../core/ingestion/scope-resolution/utils/definition-id.js';
 import {
   RenameFailure,
@@ -172,6 +173,18 @@ export async function planGraphRename(
         (filenameProvider.id !== language &&
           !provider.acceptsSourceProvider?.(filenameProvider, node.properties.filePath) &&
           !provider.interoperatesWithSourceProvider?.(filenameProvider, node.properties.filePath)))
+    )
+      continue;
+    // Only content can claim a file with no filename language (an extensionless
+    // script). Decide from its head, so binaries and data files are never read
+    // in full; a claimed file is then read like any other source. An unreadable
+    // head cannot be classified and is left out, as in the source inventory.
+    if (
+      !filenameProvider &&
+      !getProviderForFileContent(
+        node.properties.filePath,
+        await readFileHead(repositoryPath(repoPath, node.properties.filePath)).catch(() => ''),
+      )
     )
       continue;
     const sourceProvider = getProviderForFileContent(

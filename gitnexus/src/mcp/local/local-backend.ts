@@ -74,6 +74,11 @@ import type {
 import { toOneBasedLine } from '../../core/ingestion/utils/line-base.js';
 import { isIndexedDocumentationPath } from '../../core/ingestion/utils/documentation-path.js';
 import { isTestFilePath } from '../../core/ingestion/utils/test-file-path.js';
+import {
+  isShebangCandidate,
+  readFileHead,
+  SHEBANG_HEAD_BYTES,
+} from '../../core/ingestion/utils/shebang.js';
 import { isWalCorruptionError, WAL_RECOVERY_SUGGESTION } from '../../core/lbug/lbug-config.js';
 // Embedding imports are lazy (dynamic import) to avoid loading onnxruntime-node
 // at MCP server startup — crashes on unsupported Node ABI versions (#89)
@@ -1446,6 +1451,110 @@ function detectChangesDiffArgs(selection: DetectChangesSelection): string[] {
     case 'unstaged':
       return [...args, '-U0'];
   }
+}
+
+/**
+ * The two sides of a detect_changes diff as Git object prefixes (`HEAD`, `:0`
+ * for the index, a commit), where `undefined` is the working tree. Compare
+ * ranges are resolved by Git itself, so `A..B`, `A...B` and `C^!` all match
+ * the diff it produced.
+ */
+function detectChangesImages(
+  selection: DetectChangesSelection,
+  cwd: string,
+  execFileSync: typeof import('child_process').execFileSync,
+): { before?: string; after?: string } {
+  switch (selection.scope) {
+    case 'unstaged':
+      return { before: ':0', after: undefined };
+    case 'staged':
+      return { before: 'HEAD', after: ':0' };
+    case 'all':
+      return { before: 'HEAD', after: undefined };
+    case 'compare': {
+      // `base_ref` never starts with `-` (resolveDetectChangesScope).
+      const revs = execFileSync('git', ['rev-parse', selection.baseRef], {
+        cwd,
+        encoding: 'utf-8',
+        maxBuffer: 1024 * 1024,
+        timeout: 15_000,
+        windowsHide: true,
+        stdio: ['ignore', 'pipe', 'ignore'],
+      })
+        .split('\n')
+        .filter(Boolean);
+      const negative = revs.find((rev) => rev.startsWith('^'));
+      const positive = revs.find((rev) => !rev.startsWith('^'));
+      return negative ? { before: negative.slice(1), after: positive } : { before: positive };
+    }
+  }
+}
+
+/**
+ * The first SHEBANG_HEAD_BYTES of each Git blob (`HEAD:path`, `:0:path`), read
+ * through one `git cat-file --batch`. `undefined` means Git reported no file
+ * there (an added or deleted side, a submodule); `null` means there was no
+ * answer (Git failed or was cut off), so the side is unknown.
+ */
+async function readGitBlobHeads(
+  cwd: string,
+  objects: readonly string[],
+): Promise<(string | null | undefined)[]> {
+  const heads: (string | null | undefined)[] = objects.map(() => null);
+  // The batch protocol is line-based; a name with a newline cannot be asked for.
+  const asked = objects.flatMap((object, i) => (object.includes('\n') ? [] : [i]));
+  if (asked.length === 0) return heads;
+  const { spawn } = await import('child_process');
+  return new Promise((resolve) => {
+    const git = spawn('git', ['cat-file', '--batch'], {
+      cwd,
+      stdio: ['pipe', 'pipe', 'ignore'],
+      windowsHide: true,
+      timeout: 60_000,
+    });
+    let pending = Buffer.alloc(0);
+    let next = 0; // position in `asked` of the reply being read
+    let body: { blob: boolean; left: number; head: Buffer[]; limit: number } | undefined;
+    git.stdout.on('data', (chunk: Buffer) => {
+      pending = Buffer.concat([pending, chunk]);
+      while (next < asked.length) {
+        if (!body) {
+          const end = pending.indexOf(0x0a);
+          if (end < 0) return;
+          // A present object is `<sha> <type> <size>`; anything else (`<name> missing`) has no body.
+          const header = /^[0-9a-f]{40,64} (\S+) (\d+)$/.exec(pending.subarray(0, end).toString());
+          pending = pending.subarray(end + 1);
+          if (!header) {
+            heads[asked[next++]] = undefined;
+            continue;
+          }
+          const size = Number(header[2]);
+          // The body is followed by a newline that is not part of the content.
+          body = {
+            blob: header[1] === 'blob',
+            left: size + 1,
+            head: [],
+            limit: Math.min(size, SHEBANG_HEAD_BYTES),
+          };
+        }
+        const take = Math.min(body.left, pending.length);
+        const kept = body.head.reduce((n, part) => n + part.length, 0);
+        if (body.blob && kept < body.limit) {
+          body.head.push(pending.subarray(0, Math.min(take, body.limit - kept)));
+        }
+        pending = pending.subarray(take);
+        body.left -= take;
+        if (body.left > 0) return;
+        heads[asked[next]] = body.blob ? Buffer.concat(body.head).toString('utf8') : undefined;
+        body = undefined;
+        next++;
+      }
+    });
+    git.on('error', () => resolve(heads));
+    git.on('close', () => resolve(heads));
+    git.stdin.on('error', () => {});
+    git.stdin.end(asked.map((i) => objects[i]).join('\n') + '\n');
+  });
 }
 
 /**
@@ -7360,6 +7469,75 @@ export class LocalBackend {
       }
     }
 
+    // Extensionless scripts are source by content, not path (#2707), so an
+    // unmapped edit to one must not be reported clean. Either side of the diff
+    // may be the script: a deletion has only its old image, a rename may drop
+    // the shebang path, and a staged diff's new image is the index.
+    const isContentCandidate = (file: string | undefined) =>
+      file !== undefined && !isIndexedSourceFile(file) && isShebangCandidate(file);
+    const contentCandidates = fileDiffs.filter(
+      ({ filePath, oldFilePath }) =>
+        !mappedPaths.has(filePath) &&
+        (isContentCandidate(filePath) || isContentCandidate(oldFilePath)),
+    );
+    const contentSourcePaths = new Set<string>();
+    if (contentCandidates.length > 0) {
+      const { getLanguageForFileContent } = await import('../../core/ingestion/languages/index.js');
+      let images: { before?: string; after?: string };
+      let root: string;
+      try {
+        images = detectChangesImages(selection, diffCwd, execFileSync);
+        root = execFileSync('git', ['rev-parse', '--show-toplevel'], {
+          cwd: diffCwd,
+          encoding: 'utf-8',
+          maxBuffer: 1024 * 1024,
+          timeout: 15_000,
+          windowsHide: true,
+          stdio: ['ignore', 'pipe', 'ignore'],
+        }).trim();
+      } catch {
+        // Without the diff's images nothing can be proven clean.
+        images = {};
+        root = '';
+      }
+      const isScript = (file: string, head: string | null | undefined) =>
+        typeof head === 'string' && getLanguageForFileContent(file, head) !== null;
+      if (!root) {
+        for (const { filePath } of contentCandidates) contentSourcePaths.add(filePath);
+      } else {
+        // Classify the new side first; only files it does not claim need the old side.
+        // A null side (unreadable, or Git gave no answer) cannot prove a file is not source.
+        const after =
+          images.after !== undefined
+            ? await readGitBlobHeads(
+                diffCwd,
+                contentCandidates.map(({ filePath }) => `${images.after}:${filePath}`),
+              )
+            : await mapConcurrent(
+                contentCandidates,
+                ({ filePath }) => readFileHead(path.join(root, filePath)).catch(() => null),
+                { concurrency: 16 },
+              );
+        const undecided = contentCandidates.filter(({ filePath }, i) => {
+          if (after[i] === null || isScript(filePath, after[i])) {
+            contentSourcePaths.add(filePath);
+            return false;
+          }
+          return images.before !== undefined;
+        });
+        const before = await readGitBlobHeads(
+          diffCwd,
+          undecided.map(
+            ({ filePath, oldFilePath }) => `${images.before}:${oldFilePath ?? filePath}`,
+          ),
+        );
+        undecided.forEach(({ filePath, oldFilePath }, i) => {
+          if (before[i] === null || isScript(oldFilePath ?? filePath, before[i])) {
+            contentSourcePaths.add(filePath);
+          }
+        });
+      }
+    }
     // An empty successful query cannot prove a source diff is safe: its rows
     // may be missing, outside indexed spans, or not yet indexed. Keep ordinary
     // docs/config diffs measurable, but withhold a ranked source-risk verdict.
@@ -7370,6 +7548,7 @@ export class LocalBackend {
             ({ filePath, oldFilePath }) =>
               !mappedPaths.has(filePath) &&
               (isIndexedSourceFile(filePath) ||
+                contentSourcePaths.has(filePath) ||
                 (oldFilePath !== undefined && isIndexedSourceFile(oldFilePath))),
           )
           .map(({ filePath }) => filePath),
