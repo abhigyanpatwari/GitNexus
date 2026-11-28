@@ -3248,7 +3248,7 @@ export class LocalBackend {
       typeof p.repo === 'string' &&
       p.repo.startsWith('@')
     ) {
-      return this.callToolAtGroupRepo(method, p);
+      return this.callToolAtGroupRepo(method, p, context);
     }
 
     // These tools read the checkout, not a pinned index. `branch` would still
@@ -10200,6 +10200,7 @@ export class LocalBackend {
   private async callToolAtGroupRepo(
     method: string,
     params: Record<string, unknown>,
+    context: McpToolCallContext,
   ): Promise<unknown> {
     await this.refreshRepos();
 
@@ -10316,7 +10317,9 @@ export class LocalBackend {
         queryArgs.subgroup = memberRest;
         queryArgs.subgroupExact = true;
       }
-      return svc.groupQuery(queryArgs);
+      return context.onIndexRead
+        ? svc.groupQuery(queryArgs, context.onIndexRead)
+        : svc.groupQuery(queryArgs);
     }
     if (method === 'context') {
       const targetSym =

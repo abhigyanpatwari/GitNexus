@@ -109,6 +109,16 @@ repos:
     );
   });
 
+  it('forwards the per-call index observer to the selected group query', async () => {
+    const backend = new LocalBackend();
+    const onIndexRead = vi.fn();
+    await backend.callTool('query', { repo: '@g1', search_query: 'auth' }, { onIndexRead });
+    expect(groupSpyQuery).toHaveBeenCalledWith(
+      expect.objectContaining({ name: 'g1', query: 'auth' }),
+      onIndexRead,
+    );
+  });
+
   it('routes impact to groupImpact with resolved repo member path', async () => {
     const backend = new LocalBackend();
     const out = await backend.callTool('impact', {

@@ -113,7 +113,7 @@ function needsProbe(result: unknown): boolean {
   // An error payload already fails the command; a payload that states its
   // freshness was judged by `applyStalePolicy`.
   return (
-    !Array.isArray(fields.per_repo) &&
+    (!Array.isArray(fields.per_repo) || fields.per_repo.some(needsProbe)) &&
     fields.staleness === undefined &&
     fields.error === undefined &&
     fields.partial !== true
@@ -128,19 +128,21 @@ function needsProbe(result: unknown): boolean {
 export async function applyStalePolicyProbed<T>(
   result: T,
   policy: StalePolicy = DEFAULT_STALE_POLICY,
-  indexed?: IndexedRepo,
+  indexes: readonly IndexedRepo[] = [],
 ): Promise<StalePolicyOutcome<T>> {
   const outcome = applyStalePolicy(result, policy);
-  if (policy !== 'error' || !needsProbe(result) || !indexed?.lastCommit) return outcome;
-  try {
-    const staleness = stalenessPayload(
-      await checkStalenessAsync(indexed.repoPath, indexed.lastCommit),
-    );
-    const { failure } = applyStalePolicy({ staleness }, 'error');
-    return failure ? { result, failure } : outcome;
-  } catch {
-    return outcome;
+  if (policy !== 'error' || outcome.failure || !needsProbe(result)) return outcome;
+  for (const { repoPath, lastCommit } of indexes) {
+    if (!lastCommit) continue;
+    try {
+      const staleness = stalenessPayload(await checkStalenessAsync(repoPath, lastCommit));
+      const { failure } = applyStalePolicy({ staleness }, 'error');
+      if (failure) return { result, failure };
+    } catch {
+      // One unavailable checkout leaves the other member indexes measurable.
+    }
   }
+  return outcome;
 }
 
 /**

@@ -578,6 +578,35 @@ describe('direct CLI tool commands', () => {
       });
     };
 
+    it('fails a group query when one measured member is stale and preserves the result', async () => {
+      const result = {
+        group: 'platform',
+        per_repo: [
+          { repo: 'api', count: 1 },
+          { repo: 'web', count: 0 },
+        ],
+      };
+      callToolMock.mockImplementation((_tool, _params, context) => {
+        context?.onIndexRead?.({ repoPath: '/checkouts/one', lastCommit: 'unknown' });
+        context?.onIndexRead?.({ repoPath: '/checkouts/two', lastCommit: 'behind' });
+        return result;
+      });
+      checkStalenessAsyncMock.mockRejectedValueOnce(new Error('unavailable'));
+      checkStalenessAsyncMock.mockResolvedValueOnce({
+        isStale: true,
+        commitsBehind: 1,
+        status: 'behind',
+      });
+      const { queryCommand } = await import('../../src/cli/tool.js');
+      await queryCommand('auth', { repo: '@platform', stalePolicy: 'error' });
+      expect(checkStalenessAsyncMock.mock.calls).toEqual([
+        ['/checkouts/one', 'unknown'],
+        ['/checkouts/two', 'behind'],
+      ]);
+      expect(JSON.parse(writeSyncMock.mock.calls[0][1])).toEqual(result);
+      expect(process.exitCode).toBe(1);
+    });
+
     it('checks the generation trace read even when the index is refreshed during the call', async () => {
       const indexed = { repoPath: '/repo', lastCommit: 'old' };
       selectToolRepositoryMock.mockResolvedValue(indexed);

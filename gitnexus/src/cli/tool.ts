@@ -46,10 +46,10 @@ async function stalePolicy(
   if (options?.stalePolicy !== 'error') {
     return applyStalePolicy(await backend.callTool(method, params), options?.stalePolicy);
   }
-  let indexed: IndexedRepo | undefined;
+  const indexed: IndexedRepo[] = [];
   const result = await backend.callTool(method, params, {
     onIndexRead({ repoPath, lastCommit }) {
-      indexed = { repoPath, lastCommit };
+      indexed.push({ repoPath, lastCommit });
     },
   });
   return applyStalePolicyProbed(result, 'error', indexed);

@@ -293,6 +293,44 @@ describe('GroupService', () => {
   });
 
   describe('groupQuery', () => {
+    it('reports the index generation used by each successful query without changing member summaries', async () => {
+      const { cleanup, tmpDir } = makeTmpGroup();
+      try {
+        vi.stubEnv('GITNEXUS_HOME', tmpDir);
+        const port = makePort({
+          resolveRepo: async (name) => ({
+            id: name!,
+            name: name!,
+            repoPath: '/checkout/' + name,
+            storagePath: '/store/' + name,
+            lastCommit: 'original',
+          }),
+          query: async (repo) => {
+            if (repo.name === 'test-frontend') throw new Error('unavailable');
+            repo.lastCommit = 'refreshed';
+            return { processes: [] };
+          },
+        });
+        const read = vi.fn();
+        const result = await new GroupService(port).groupQuery(
+          { name: 'test-group', query: 'auth' },
+          read,
+        );
+        expect(read.mock.calls).toEqual([
+          [{ repoPath: '/checkout/test-backend', lastCommit: 'original' }],
+        ]);
+        expect(result).toMatchObject({
+          per_repo: [
+            { repo: expect.any(String), count: 0 },
+            { repo: expect.any(String), count: 0 },
+          ],
+        });
+      } finally {
+        vi.unstubAllEnvs();
+        cleanup();
+      }
+    });
+
     it('test_groupQuery_returns_error_when_params_missing', async () => {
       const svc = new GroupService(makePort());
       const result = (await svc.groupQuery({})) as { error: string };
