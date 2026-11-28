@@ -524,6 +524,37 @@ extension Handler {
   });
 });
 
+describe.skipIf(!swiftAvailable)('Swift package member fallback across targets', () => {
+  const result = useFixture('swift-package-extension-access', {
+    'Package.swift': `
+// swift-tools-version: 5.9
+import PackageDescription
+let package = Package(name: "Demo", targets: [
+    .target(name: "Core"),
+    .target(name: "App", dependencies: ["Core"]),
+])
+`,
+    'Sources/Core/Handler.swift': `
+public struct Handler {
+    package static func helper() -> Int { 1 }
+}
+`,
+    'Sources/App/Caller.swift': `
+import Core
+extension Handler {
+    static func runPackage() -> Int { helper() }
+}
+`,
+  });
+
+  it('retains the fallback edge for an imported package member', () => {
+    const calls = getRelationships(result(), 'CALLS').filter(
+      (call) => call.source === 'runPackage' && call.target === 'helper',
+    );
+    expect(calls.map((call) => call.targetFilePath)).toEqual(['Sources/Core/Handler.swift']);
+  });
+});
+
 describe.skipIf(!swiftAvailable)('Swift Xcode extension call visibility (#3426)', () => {
   const result = useFixture('swift-xcode-extension-visibility', {
     'Demo.xcodeproj/project.pbxproj': `
