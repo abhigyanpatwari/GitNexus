@@ -2,6 +2,7 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import {
   acquireIndexLock,
+  canonicalizeLockDir,
   requireExclusiveIndexLock,
   type AcquireOptions,
   type IndexLockHandle,
@@ -26,10 +27,9 @@ export function sharedMemberGatePath(storeRoot: string, member: string): string 
 
 /** Persistent per-branch-slot gate that outlives slot directory removal. */
 export function branchSlotGatePath(storagePath: string, slug: string): string {
-  const storeKey = createHash('sha256')
-    .update(path.resolve(storagePath))
-    .digest('hex')
-    .slice(0, 16);
+  const canonical = canonicalizeLockDir(storagePath);
+  const normalized = process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+  const storeKey = createHash('sha256').update(normalized).digest('hex').slice(0, 16);
   return path.join(getGlobalDir(), 'locks', 'branch-slots', storeKey, slug);
 }
 

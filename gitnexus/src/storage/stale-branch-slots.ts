@@ -460,14 +460,29 @@ const removeValidatedSlotDir = async (
         // Atomically move the slot out of branches/ before recursive deletion so a
         // file-backed analyze.lock inside `dir` is never unlinked while `dir` still exists.
         const tomb = path.join(storagePath, `.pruning-${path.basename(dir)}-${randomUUID()}`);
-        let movedToTomb = false;
         try {
           await fs.rename(dir, tomb);
-          movedToTomb = true;
         } catch (err) {
           if (isMissingFilesystemError(err)) return null;
+          // Fail closed: never fall back to in-place recursive removal of `dir`.
+          return keepRegistryFailure(toError(err));
         }
-        await fs.rm(movedToTomb ? tomb : dir, { recursive: true, force: true });
+        try {
+          await fs.rm(tomb, { recursive: true, force: true });
+        } catch (err) {
+          deleteError = toError(err);
+          // Best-effort restore so a subsequent prune/clean can still discover and retry it.
+          try {
+            await fs.rename(tomb, dir);
+          } catch {
+            /* keep failure and registry row even if restore fails */
+          }
+        }
+        if (await slotPathExists(tomb)) {
+          return keepRegistryFailure(
+            deleteError ?? new Error(`Could not remove branch index: ${tomb}`),
+          );
+        }
       } else {
         await fs.unlink(dir);
       }

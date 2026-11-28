@@ -3,7 +3,10 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pruneBranchesCommand, type PruneBranchesResult } from '../../src/cli/registry-prune.js';
-import { branchSlotGatePath } from '../../src/storage/analysis-slot-lock.js';
+import {
+  acquireAnalysisSlotLock,
+  branchSlotGatePath,
+} from '../../src/storage/analysis-slot-lock.js';
 import { branchSlug } from '../../src/storage/branch-index.js';
 import * as gitModule from '../../src/storage/git.js';
 import { acquireIndexLock } from '../../src/storage/index-lock.js';
@@ -576,5 +579,119 @@ describe('registry prune-branches (#3332)', () => {
     } finally {
       await otherHandle.cleanup();
     }
+  });
+
+  it('shares the same branch gate across a symlink alias of the repo', async () => {
+    const { repo, dirs } = await seedBranches({
+      deleted: ['feat/symlink-alias'],
+      live: [],
+    });
+    const linkParent = await createTempDir('gitnexus-reg-prune-link-');
+    const symlinkRepo = path.join(linkParent.dbPath, 'repo-alias');
+    try {
+      await fs.symlink(repo, symlinkRepo, 'dir');
+      const symlinkSlot = path.join(
+        symlinkRepo,
+        '.gitnexus',
+        'branches',
+        branchSlug('feat/symlink-alias'),
+      );
+      const lock = await acquireAnalysisSlotLock(symlinkSlot, { timeoutMs: 100, sweep: false });
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+      try {
+        const result = await pruneBranchesCommand({ repo, json: true });
+        expect(result.pruned).toEqual([]);
+        expect(result.skippedBusy).toEqual(['feat/symlink-alias']);
+        expect(process.exitCode).toBe(1);
+        await expect(fs.access(dirs['feat/symlink-alias'])).resolves.toBeUndefined();
+      } finally {
+        lock.release();
+      }
+    } finally {
+      await linkParent.cleanup();
+    }
+  });
+
+  it('case-folds Windows storage paths in branchSlotGatePath', () => {
+    const origPlatform = process.platform;
+    Object.defineProperty(process, 'platform', { value: 'win32', configurable: true });
+    try {
+      const upper = branchSlotGatePath('C:\\Repo\\Project\\.gitnexus', 'feat-slug');
+      const lower = branchSlotGatePath('c:\\repo\\project\\.gitnexus', 'feat-slug');
+      expect(upper).toBe(lower);
+    } finally {
+      Object.defineProperty(process, 'platform', { value: origPlatform, configurable: true });
+    }
+  });
+
+  it('preserves pre-upgrade detached labels without the detached flag and explains them in dry-run plain output', async () => {
+    const { repo, storagePath, dirs } = await seedBranches({
+      deleted: ['feat/stale-before-upgrade'],
+      live: [],
+    });
+    execFileSync('git', ['checkout', '--detach', 'HEAD'], {
+      cwd: repo,
+      stdio: 'ignore',
+      windowsHide: true,
+    });
+    const headCommit = execFileSync('git', ['rev-parse', 'HEAD'], {
+      cwd: repo,
+      encoding: 'utf8',
+      windowsHide: true,
+    }).trim();
+
+    const preUpgradeLabel = 'release/pre-upgrade-detached';
+    const preUpgradeDir = path.join(storagePath, 'branches', branchSlug(preUpgradeLabel));
+    const preUpgradeMeta: RepoMeta = {
+      repoPath: repo,
+      lastCommit: headCommit,
+      indexedAt: new Date().toISOString(),
+      branch: preUpgradeLabel,
+    };
+    await saveMeta(preUpgradeDir, preUpgradeMeta);
+    await registerRepo(repo, preUpgradeMeta, { branch: preUpgradeLabel });
+
+    const logs: string[] = [];
+    vi.spyOn(console, 'log').mockImplementation((msg?: unknown) => {
+      logs.push(String(msg ?? ''));
+    });
+
+    const dryResult = await pruneBranchesCommand({ repo, dryRun: true });
+    expect(dryResult.pruned).toEqual(['feat/stale-before-upgrade']);
+    expect(dryResult.skippedDetached).toEqual([preUpgradeLabel]);
+    expect(logs.some((line) => line.includes(preUpgradeLabel))).toBe(true);
+
+    const realResult = await pruneBranchesCommand({ repo, json: true });
+    expect(realResult.pruned).toEqual(['feat/stale-before-upgrade']);
+    expect(realResult.skippedDetached).toEqual([preUpgradeLabel]);
+    expect(process.exitCode).toBeUndefined();
+    await expect(fs.access(dirs['feat/stale-before-upgrade'])).rejects.toThrow();
+    await expect(fs.access(preUpgradeDir)).resolves.toBeUndefined();
+  });
+
+  it('preserves the registry summary and reports failure when removing a renamed tombstone fails', async () => {
+    const { repo, dirs } = await seedBranches({
+      deleted: ['feat/tomb-rm-fail'],
+      live: [],
+    });
+    const origRm = fs.rm.bind(fs);
+    vi.spyOn(fs, 'rm').mockImplementation(async (target, opts) => {
+      if (path.basename(String(target)).startsWith('.pruning-')) {
+        throw new Error('simulated EBUSY on tombstone');
+      }
+      return origRm(target, opts);
+    });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    const result = await pruneBranchesCommand({ repo, json: true });
+
+    expect(result.pruned).toEqual([]);
+    expect(result.failed).toHaveLength(1);
+    expect(result.failed[0]?.branch).toBe('feat/tomb-rm-fail');
+    expect(process.exitCode).toBe(1);
+    // Restored into branches/ and retained in registry.json so a retry can recover it.
+    await expect(fs.access(dirs['feat/tomb-rm-fail'])).resolves.toBeUndefined();
+    const entries = await listRegisteredRepos();
+    expect(entries[0]?.branches?.map((b) => b.branch)).toContain('feat/tomb-rm-fail');
   });
 });

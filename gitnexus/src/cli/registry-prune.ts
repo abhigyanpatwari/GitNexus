@@ -11,7 +11,7 @@ import path from 'node:path';
 import { logger } from '../core/logger.js';
 import { branchSlotGatePath } from '../storage/analysis-slot-lock.js';
 import { BRANCHES_DIR, branchSlug } from '../storage/branch-index.js';
-import { getGitRoot, listLocalHeads } from '../storage/git.js';
+import { getCurrentCheckout, getGitRoot, listLocalHeads } from '../storage/git.js';
 import { acquireIndexLock } from '../storage/index-lock.js';
 import {
   canonicalizePath,
@@ -110,6 +110,11 @@ function emitResult(result: PruneBranchesResult, asJson: boolean): void {
     if (result.pruned.length > 0) {
       console.log(
         `Dry run: would prune ${result.pruned.length} branch index(es): ${result.pruned.join(', ')}`,
+      );
+    }
+    if (result.skippedDetached && result.skippedDetached.length > 0) {
+      console.log(
+        `Dry run: would skip ${result.skippedDetached.length} persisted detached branch label(s): ${result.skippedDetached.join(', ')}`,
       );
     }
     if (result.probeFailed.length > 0) {
@@ -330,13 +335,34 @@ export const pruneBranchesCommand = async (
   let incomplete = false;
   let error: string | undefined;
 
-  const isDetachedEntry = (targetEntry: RegistryEntry | undefined, branch: string): boolean =>
-    Boolean(targetEntry?.branches?.some((b) => b.branch === branch && b.detached === true));
+  const isDetachedSlot = (
+    targetEntry: RegistryEntry | undefined,
+    branch: string,
+    slotMeta: Awaited<ReturnType<typeof loadMeta>>,
+    checkout: { commit: string; branch: string | null },
+  ): boolean => {
+    const entryBranch = targetEntry?.branches?.find((b) => b.branch === branch);
+    if (entryBranch?.detached === true || slotMeta?.detached === true) return true;
+    // Conservative fallback for pre-upgrade slots that predate the `detached` flag:
+    // if HEAD is detached and the slot's recorded commit matches the detached HEAD commit,
+    // preserve the label instead of treating it as a deleted branch ref.
+    if (
+      entryBranch?.detached === undefined &&
+      slotMeta?.detached === undefined &&
+      checkout.branch === null &&
+      checkout.commit !== '' &&
+      (slotMeta?.lastCommit === checkout.commit || entryBranch?.lastCommit === checkout.commit)
+    ) {
+      return true;
+    }
+    return false;
+  };
 
   if (dryRun) {
+    const checkout = getCurrentCheckout(resolvedRepoPath, { scrubLocalEnv: true });
     for (const slot of candidates) {
       const slotMeta = slot.dir !== null ? await loadMeta(slot.dir) : null;
-      if (isDetachedEntry(entry, slot.branch) || slotMeta?.detached === true) {
+      if (isDetachedSlot(entry, slot.branch, slotMeta, checkout)) {
         skippedDetached.push(slot.branch);
         continue;
       }
@@ -418,7 +444,8 @@ export const pruneBranchesCommand = async (
           error = `Slot metadata repoPath (${slotMeta.repoPath}) does not match checkout (${resolvedRepoPath}).`;
           break;
         }
-        if (isDetachedEntry(freshEntry, slot.branch) || slotMeta?.detached === true) {
+        const checkout = getCurrentCheckout(resolvedRepoPath, { scrubLocalEnv: true });
+        if (isDetachedSlot(freshEntry, slot.branch, slotMeta, checkout)) {
           skippedDetached.push(slot.branch);
           continue;
         }
