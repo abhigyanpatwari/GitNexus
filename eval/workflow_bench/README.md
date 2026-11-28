@@ -1241,9 +1241,9 @@ incomplete source; every match remains present. Use `context` for a full symbol
 or `read_file` for a bounded file range. This applies to CLI, HTTP, and MCP
 queries; group queries already request no source content.
 
-MCP query guidance lives in the JSON `next` field. Explicit `maxTokens` retains
-its existing final text cap, which can truncate JSON; it does not change the
-query preview allowance. Payload reductions alone do not establish agent cost
+MCP query guidance lives in the JSON `next` field. Explicit `maxTokens` trims
+list items (see `trimmedForBudget`) and keeps the JSON valid; it does not change
+the query preview allowance. Payload reductions alone do not establish agent cost
 or completion-time improvements: previews can require follow-up reads.
 
 MCP tool schemas expose the configured default repository name and path. The
