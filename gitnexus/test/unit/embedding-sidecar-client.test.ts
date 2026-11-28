@@ -682,6 +682,51 @@ describe('embedding sidecar client', () => {
     expect(client.getSidecarDevice()).toBeNull();
   });
 
+  it.each([true, false])(
+    'requires confirmed sidecar exit after failed validation (closes: %s)',
+    async (closes) => {
+      vi.useFakeTimers();
+      const client = await import('../../src/core/embeddings/embedding-sidecar-client.js');
+      forkMock.mockImplementationOnce(() => {
+        const child = new FakeChild();
+        children.push(child);
+        child.respond = (msg) => ({
+          id: msg.id,
+          type: 'error',
+          message: 'Embedding validation probe timed out',
+        });
+        child.kill.mockImplementation(() => true);
+        return child as unknown as ChildProcess;
+      });
+      const pending = client.ensureEmbeddingSidecar({ forceDevice: 'dml' });
+      const assertion = expect(pending).rejects.toThrow(
+        closes ? 'probe timed out' : 'has not released',
+      );
+      await vi.advanceTimersByTimeAsync(0);
+      expect(children[0].kill).toHaveBeenCalledWith('SIGKILL');
+      expect(client.getSidecarDevice()).toBeNull();
+      if (closes) {
+        const otherWaiter = expect(
+          client.ensureEmbeddingSidecar({ forceDevice: 'cpu' }),
+        ).rejects.toThrow('probe timed out');
+        expect(forkMock).toHaveBeenCalledOnce();
+        children[0].emit('close', null, 'SIGKILL');
+        await assertion;
+        await otherWaiter;
+        await expect(client.ensureEmbeddingSidecar({ forceDevice: 'cpu' })).resolves.toEqual({
+          device: 'cpu',
+        });
+        expect(forkMock).toHaveBeenCalledTimes(2);
+      } else {
+        await vi.advanceTimersByTimeAsync(5_001);
+        await assertion;
+        await expect(client.ensureEmbeddingSidecar({ forceDevice: 'cpu' })).rejects.toThrow();
+        expect(forkMock).toHaveBeenCalledOnce();
+        children[0].emit('close', null, 'SIGKILL');
+      }
+    },
+  );
+
   it('clears the reap wait timeout once the child closes', async () => {
     vi.useFakeTimers();
     const { ensureEmbeddingSidecar, reapEmbeddingSidecarAndWait } =

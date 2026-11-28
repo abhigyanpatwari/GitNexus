@@ -56,22 +56,38 @@ afterEach(() => {
 });
 
 describe('local DirectML initialization', () => {
-  it('bounds a stalled GPU validation probe and retains the CPU reference', async () => {
-    vi.useFakeTimers();
-    const dml = embedder().mockImplementation(() => new Promise(() => {}));
-    const cpu = embedder();
-    pipeline.mockResolvedValueOnce(dml).mockResolvedValueOnce(cpu);
-    const local = await import('../../src/core/embeddings/embedding-local-init.js');
-    const { EMBEDDING_PROBE_TIMEOUT_MS } =
-      await import('../../src/core/embeddings/embedding-probe-timeout.js');
-    const pending = local.initLocalEmbedder(undefined, {}, 'dml');
-    await vi.advanceTimersByTimeAsync(EMBEDDING_PROBE_TIMEOUT_MS + 1);
-    await expect(pending).resolves.toBe(cpu);
-    expect(local.getCurrentDevice()).toBe('cpu');
-    expect(dml.dispose).toHaveBeenCalledOnce();
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('probe timed out'));
-    expect(vi.getTimerCount()).toBe(0);
-  });
+  it.each(
+    (['dml', 'cuda'] as const).flatMap((device) =>
+      (['gpu', 'cpu'] as const).map((stalled) => ({ device, stalled })),
+    ),
+  )(
+    'retires $device initialization when its $stalled probe stalls',
+    async ({ device, stalled }) => {
+      pipeline.mockReset();
+      vi.useFakeTimers();
+      const gpu = embedder();
+      const cpu = embedder();
+      (stalled === 'gpu' ? gpu : cpu).mockImplementation(() => new Promise(() => {}));
+      pipeline.mockResolvedValueOnce(gpu).mockResolvedValueOnce(cpu);
+      const local = await import('../../src/core/embeddings/embedding-local-init.js');
+      const { EMBEDDING_PROBE_TIMEOUT_MS } =
+        await import('../../src/core/embeddings/embedding-probe-timeout.js');
+      const pending = local.initLocalEmbedder(undefined, {}, device);
+      const rejected = expect(pending).rejects.toThrow('probe timed out');
+      await vi.advanceTimersByTimeAsync(EMBEDDING_PROBE_TIMEOUT_MS + 1);
+      await rejected;
+      expect(local.getCurrentDevice()).toBeNull();
+      expect(gpu.dispose).not.toHaveBeenCalled();
+      expect(cpu.dispose).not.toHaveBeenCalled();
+      await expect(local.localEmbedBatch(['not ready'])).rejects.toThrow('not initialized');
+      await expect(local.initLocalEmbedder(undefined, {}, 'cpu')).rejects.toThrow(
+        'probe timed out',
+      );
+      expect(pipeline).toHaveBeenCalledTimes(2);
+      expect(warn).toHaveBeenCalledWith(expect.stringContaining('probe timed out'));
+      expect(vi.getTimerCount()).toBe(0);
+    },
+  );
   it('checks the same texts/options on both backends, retains DML and releases the CPU reference', async () => {
     const dml = embedder();
     const cpu = embedder();

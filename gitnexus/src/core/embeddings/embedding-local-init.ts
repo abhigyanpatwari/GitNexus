@@ -32,12 +32,16 @@ import {
 } from './onnxruntime-node-resolver.js';
 import { logger } from '../logger.js';
 import { assertEmbeddingDeviceParity } from './embedding-device-parity.js';
-import { withEmbeddingProbeTimeout } from './embedding-probe-timeout.js';
+import {
+  EmbeddingProbeTimeoutError,
+  withEmbeddingProbeTimeout,
+} from './embedding-probe-timeout.js';
 
 let embedderInstance: FeatureExtractionPipeline | null = null;
 let initPromise: Promise<FeatureExtractionPipeline> | null = null;
 let currentDevice: EmbeddingSidecarDevice | null = null;
 let activeDimensions = DEFAULT_EMBEDDING_CONFIG.dimensions;
+let fatalInitializationError: EmbeddingProbeTimeoutError | undefined;
 
 const DEVICE_PROBE_TEXTS = [
   'function add(a, b) { return a + b; }',
@@ -52,6 +56,7 @@ const checkGpuParity = async (
 ): Promise<{ embedder: FeatureExtractionPipeline; device: 'dml' | 'cuda' | 'cpu' }> => {
   let cpu: FeatureExtractionPipeline | undefined;
   let selected: FeatureExtractionPipeline | undefined;
+  let inferenceStillRunning = false;
   try {
     cpu = await createCpu();
     const referenceEmbedder = cpu;
@@ -63,6 +68,7 @@ const checkGpuParity = async (
       const result = await withEmbeddingProbeTimeout(() => candidate(DEVICE_PROBE_TEXTS, options));
       assertEmbeddingDeviceParity(result, reference, DEVICE_PROBE_TEXTS.length, device);
     } catch (error) {
+      if (error instanceof EmbeddingProbeTimeoutError) throw error;
       warn((error instanceof Error ? error.message : String(error)) + '; falling back to CPU');
       selected = cpu;
       return { embedder: cpu, device: 'cpu' };
@@ -70,13 +76,20 @@ const checkGpuParity = async (
     selected = candidate;
     return { embedder: candidate, device };
   } catch (error) {
+    if (error instanceof EmbeddingProbeTimeoutError) {
+      inferenceStillRunning = true;
+      fatalInitializationError = error;
+      warn('probe timed out; retiring the sidecar instead of reusing an active native session');
+      throw error;
+    }
     // An unchecked CUDA session cannot be published in the same vector space
     // as CPU. Retire both sessions and let the outer loop try a fresh CPU.
     warn('could not complete the CPU reference probe; falling back to CPU');
     throw error;
   } finally {
-    // Keep only the selected session; never expose the candidate before validation.
-    for (const unused of [candidate, cpu]) {
+    // Do not dispose concurrently with timed-out native inference. The parent
+    // retires this process; no session from it can become queryable.
+    for (const unused of inferenceStillRunning ? [] : [candidate, cpu]) {
       if (unused && unused !== selected) {
         try {
           await unused.dispose?.();
@@ -107,6 +120,7 @@ export const initLocalEmbedder = async (
   forceDevice?: EmbeddingSidecarDevice,
   onWarning?: (message: string) => void,
 ): Promise<FeatureExtractionPipeline> => {
+  if (fatalInitializationError) throw fatalInitializationError;
   const runtimeBlocker = getLocalEmbeddingRuntimeBlocker();
   if (runtimeBlocker) {
     throw new Error(runtimeBlocker);
@@ -231,6 +245,7 @@ export const initLocalEmbedder = async (
 
           return selected.embedder;
         } catch (deviceError) {
+          if (deviceError instanceof EmbeddingProbeTimeoutError) throw deviceError;
           const errMsg = deviceError instanceof Error ? deviceError.message : String(deviceError);
           if (isHfDownloadFailure(errMsg)) {
             const endpointHint = process.env.HF_ENDPOINT

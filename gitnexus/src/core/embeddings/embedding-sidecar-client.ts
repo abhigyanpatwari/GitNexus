@@ -405,7 +405,17 @@ const spawnAndInit = async (options?: EnsureSidecarOptions): Promise<void> => {
       },
       sidecarInitTimeoutMs(persisted.forceDevice ?? persisted.embeddingConfig.device),
     );
-    if (response.type === 'error') throw new Error(response.message);
+    if (response.type === 'error') {
+      // A failed probe may still be inside ONNX. Confirm process exit before
+      // rejecting init, so a subsequent attempt cannot overlap that session.
+      try {
+        await reapEmbeddingSidecarAndWait(5_000, { requireExit: true });
+      } catch (cleanupError) {
+        localUnavailable = true;
+        throw cleanupError;
+      }
+      throw new Error(response.message);
+    }
     if (response.type !== 'ready') {
       throw new Error(`Unexpected sidecar response: ${response.type}`);
     }

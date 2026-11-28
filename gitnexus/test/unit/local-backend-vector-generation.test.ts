@@ -1,4 +1,5 @@
 import path from 'node:path';
+import { createHash } from 'node:crypto';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RepoMeta } from '../../src/storage/repo-meta.js';
 import { LOCAL_EMBEDDING_VALIDATION_VERSION } from '../../src/core/embeddings/embedding-job-identity.js';
@@ -8,12 +9,19 @@ const mocks = vi.hoisted(() => ({
   parameterized: vi.fn(),
   embed: vi.fn(),
   metadata: vi.fn(),
+  init: vi.fn(),
+  owned: vi.fn(),
 }));
 vi.mock('../../src/core/lbug/pool-adapter.js', async (original) => ({
   ...(await original<typeof import('../../src/core/lbug/pool-adapter.js')>()),
   executeQuery: mocks.query,
   executeParameterized: mocks.parameterized,
+  initLbug: mocks.init,
   ensureVectorExtension: vi.fn().mockResolvedValue(false),
+}));
+vi.mock('../../src/storage/vector-generation.js', async (original) => ({
+  ...(await original<typeof import('../../src/storage/vector-generation.js')>()),
+  assertOwnedVectorGeneration: mocks.owned,
 }));
 vi.mock('../../src/storage/repo-manager.js', async (original) => ({
   ...(await original<typeof import('../../src/storage/repo-manager.js')>()),
@@ -58,9 +66,43 @@ beforeEach(() => {
   mocks.query.mockReset().mockResolvedValue([]);
   mocks.parameterized.mockResolvedValue([]);
   mocks.metadata.mockResolvedValue(metadata);
+  mocks.init.mockResolvedValue(undefined);
+  mocks.owned.mockResolvedValue(undefined);
 });
 
 describe('MCP generation gate', () => {
+  it('routes a ready pre-validation publication through the shared identity gate before inference', async () => {
+    const backend = new LocalBackend() as unknown as Reader;
+    const oldVectorIdentity = createHash('sha256')
+      .update(JSON.stringify(['local', 'model', 4]))
+      .digest('hex');
+    const ready: RepoMeta = {
+      ...metadata,
+      embeddingJob: undefined,
+      vectorGeneration: {
+        version: 1,
+        identity: 'a'.repeat(64),
+        graphGeneration: generation,
+        vectorIdentity: oldVectorIdentity,
+        inputIdentity: 'c'.repeat(64),
+        dimensions: 4,
+        nodes: 1,
+        chunks: 1,
+        indexKind: 'exact',
+      },
+    };
+    vi.spyOn(backend, 'readToolMetadata').mockResolvedValue(ready);
+    const { selectVectorGeneration } = await import('../../src/storage/vector-generation.js');
+    expect(selectVectorGeneration(path.dirname(graphPath), ready, graphPath, 100).kind).toBe(
+      'ready',
+    );
+    expect(await backend.semanticSearch({ lbugPath: graphPath }, 'hello', 5)).toEqual([]);
+    expect(mocks.embed).not.toHaveBeenCalled();
+    expect(mocks.query).not.toHaveBeenCalled();
+    expect(mocks.parameterized).not.toHaveBeenCalled();
+    expect(mocks.init).not.toHaveBeenCalled();
+    expect(mocks.owned).not.toHaveBeenCalled();
+  });
   it('rejects an unchecked legacy local index before embedding a CPU-fallback query', async () => {
     const backend = new LocalBackend() as unknown as Reader;
     const legacy: RepoMeta = {
