@@ -1,3 +1,4 @@
+import crypto from 'node:crypto';
 import fs from 'fs';
 import fsp, { type FileHandle } from 'fs/promises';
 import path from 'path';
@@ -865,13 +866,99 @@ export const requireDeletableStoragePath = async (entry: {
   return actualStoragePath;
 };
 
+export class StorageNotWritableError extends Error {
+  readonly targetDir: string;
+  readonly osCode?: string;
+
+  constructor(targetDir: string, cause: unknown) {
+    const osCode =
+      cause && typeof cause === 'object' && 'code' in cause && typeof cause.code === 'string'
+        ? cause.code
+        : undefined;
+    const codeTag = osCode ? ` (${osCode})` : '';
+    super(
+      `Index storage directory is not writable: ${targetDir}${codeTag}. ` +
+        `Check directory permissions or set GITNEXUS_HOME / storagePath to a writable location.`,
+      { cause },
+    );
+    this.name = 'StorageNotWritableError';
+    this.targetDir = targetDir;
+    this.osCode = osCode;
+  }
+}
+
+const probeExistingDirWritable = async (dir: string): Promise<void> => {
+  const probePath = path.join(dir, `.gitnexus-write-probe-${process.pid}-${crypto.randomUUID()}`);
+  let handle: FileHandle | undefined;
+  try {
+    handle = await fsp.open(probePath, 'wx');
+  } catch (err) {
+    throw new StorageNotWritableError(dir, err);
+  } finally {
+    if (handle) await handle.close().catch(() => undefined);
+    await fsp.unlink(probePath).catch(() => undefined);
+  }
+};
+
+const findNearestExistingDir = async (startDir: string): Promise<string> => {
+  let current = path.resolve(startDir);
+  while (true) {
+    try {
+      const stat = await fsp.stat(current);
+      if (!stat.isDirectory()) {
+        throw new InvalidStoragePathError(`Index storage ancestor is not a directory: ${current}`);
+      }
+      return current;
+    } catch (err) {
+      if (!isMissingFilesystemError(err)) throw err;
+      const parent = path.dirname(current);
+      if (parent === current) {
+        throw new StorageNotWritableError(startDir, err);
+      }
+      current = parent;
+    }
+  }
+};
+
+/**
+ * Probe whether `storagePath` is writable without creating the directory if it
+ * does not exist yet (probes the nearest existing ancestor with `mkdtemp`).
+ */
+export const probeStoragePathWritable = async (storagePath: string): Promise<void> => {
+  const resolved = validateConfiguredStoragePath(storagePath);
+  try {
+    const stat = await fsp.stat(resolved);
+    if (!stat.isDirectory()) {
+      throw new InvalidStoragePathError(`Index storage path is not a directory: ${resolved}`);
+    }
+    await probeExistingDirWritable(resolved);
+  } catch (err) {
+    if (!isMissingFilesystemError(err)) throw err;
+    const ancestor = await findNearestExistingDir(path.dirname(resolved));
+    let tempDir: string | undefined;
+    try {
+      tempDir = await fsp.mkdtemp(path.join(ancestor, '.gitnexus-write-probe-'));
+    } catch (mkErr) {
+      throw new StorageNotWritableError(ancestor, mkErr);
+    } finally {
+      if (tempDir) {
+        await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
+      }
+    }
+  }
+};
+
 /** Ensure a selected index directory is usable before an analysis takes its lock. */
 export const ensureStoragePathWritable = async (storagePath: string): Promise<void> => {
   const resolved = validateConfiguredStoragePath(storagePath);
-  await fsp.mkdir(resolved, { recursive: true });
+  try {
+    await fsp.mkdir(resolved, { recursive: true });
+  } catch (err) {
+    throw new StorageNotWritableError(resolved, err);
+  }
   const stat = await fsp.stat(resolved);
   if (!stat.isDirectory()) {
     throw new InvalidStoragePathError(`Index storage path is not a directory: ${resolved}`);
   }
-  await fsp.access(resolved, fs.constants.R_OK | fs.constants.W_OK);
+  await probeExistingDirWritable(resolved);
 };

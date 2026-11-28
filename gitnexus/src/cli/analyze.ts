@@ -30,12 +30,25 @@ import {
 } from '../core/lbug/lbug-config.js';
 import {
   getGlobalRegistryPath,
+  getStoragePaths,
+  InvalidStoragePathError,
+  loadMeta,
+  probeStoragePathWritable,
   RegistryNameCollisionError,
   AnalysisNotFinalizedError,
   assertAnalysisFinalized,
+  StorageNotWritableError,
   type AnalyzerRunnerIdentity,
 } from '../storage/repo-manager.js';
+import { defaultStoragePath, resolveStoragePath } from '../storage/storage-resolver.js';
 import {
+  isSharedStoreDisabled,
+  resolveSharedStore,
+  storeRootOfCheckoutSlot,
+} from '../storage/shared-store.js';
+import { resolveOptedInStore } from '../core/shared-store-analyze.js';
+import {
+  getCurrentCommit,
   getGitRoot,
   hasGitDir,
   getDefaultBranch,
@@ -1258,6 +1271,49 @@ const analyzeCommandImpl = async (
     process.env.GITNEXUS_WAL_CHECKPOINT_THRESHOLD = String(parsed);
   }
 
+  // Preflight storage writability before heap respawn, globbing, and pipeline
+  // work. Skip only when an existing readable index looks up-to-date at HEAD
+  // so read-only up-to-date runs still reach the `Already up to date` fast path.
+  if (process.env.GITNEXUS_ANALYSIS_CONTINUATION !== '1') {
+    try {
+      const sharingOff = options.share === false || isSharedStoreDisabled();
+      const sharedStore = sharingOff
+        ? undefined
+        : (resolveSharedStore(repoPath) ??
+          (await resolveOptedInStore(repoPath, options.shareWith)));
+      const previousStorage = resolveStoragePath(repoPath);
+      const leavingStore = !sharedStore && storeRootOfCheckoutSlot(previousStorage) !== null;
+      const storagePath =
+        sharedStore?.checkoutSlot ??
+        (leavingStore ? defaultStoragePath(repoPath) : previousStorage);
+      const metaDir = options.branch
+        ? path.dirname(getStoragePaths(repoPath, options.branch, storagePath).metaPath)
+        : storagePath;
+      const existingMeta = await loadMeta(metaDir).catch(() => null);
+      const mightBeUpToDate =
+        Boolean(existingMeta) &&
+        !options.force &&
+        !options.skills &&
+        !options.repairFts &&
+        options.parseCache !== false &&
+        Boolean(existingMeta?.lastCommit) &&
+        existingMeta?.lastCommit === (repoHasGit ? getCurrentCommit(repoPath) : '');
+      if (!mightBeUpToDate) {
+        await probeStoragePathWritable(storagePath);
+        if (metaDir !== storagePath) {
+          await probeStoragePathWritable(metaDir);
+        }
+      }
+    } catch (err) {
+      if (err instanceof StorageNotWritableError || err instanceof InvalidStoragePathError) {
+        cliError(`  ${err.message}\n`);
+        process.exitCode = 1;
+        return;
+      }
+      throw err;
+    }
+  }
+
   // `--workers` is threaded through `runFullAnalysis` options → PipelineOptions
   // → createWorkerPool, intentionally bypassing the GITNEXUS_WORKER_POOL_SIZE
   // env channel so this CLI surface never mutates `process.env` for pool size.
@@ -2388,6 +2444,12 @@ const analyzeCommandImpl = async (
       cliError(`  ${msg.replace(/\n/g, '\n  ')}\n`, {
         recoveryHint: 'embedding-dims-invalid',
       });
+      process.exitCode = 1;
+      return;
+    }
+
+    if (err instanceof StorageNotWritableError || err instanceof InvalidStoragePathError) {
+      cliError(`  ${err.message}\n`);
       process.exitCode = 1;
       return;
     }
