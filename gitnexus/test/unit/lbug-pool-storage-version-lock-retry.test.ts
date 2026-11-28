@@ -159,4 +159,33 @@ describe('pool-adapter storage-version fail-fast and lock-retry backoff', () => 
     await lockedRejection;
     expect(createLbugDatabaseMock).toHaveBeenCalledTimes(4);
   });
+
+  it.each(['lock timeout', 'file is locked'])(
+    'retries %j in initLbug and surfaces rebuild/retry guidance after the final attempt',
+    async (msg) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const repoId = `retry-${msg.replace(/\s+/g, '-')}`;
+      touched.add(repoId);
+      const dbPath = dbPathFor(repoId);
+
+      createLbugDatabaseMock.mockImplementation(() => {
+        throw new Error(msg);
+      });
+
+      const rejection = expect(initLbug(repoId, dbPath)).rejects.toThrow(
+        /Another process may be rebuilding the index\. Retry later\./,
+      );
+      await vi.waitFor(() => {
+        expect(createLbugDatabaseMock).toHaveBeenCalledTimes(1);
+      });
+      await vi.advanceTimersByTimeAsync(2000);
+      await vi.waitFor(() => {
+        expect(createLbugDatabaseMock).toHaveBeenCalledTimes(2);
+      });
+      await vi.advanceTimersByTimeAsync(4000);
+      await new Promise<void>((resolve) => setImmediate(resolve));
+      await rejection;
+      expect(createLbugDatabaseMock).toHaveBeenCalledTimes(3);
+    },
+  );
 });

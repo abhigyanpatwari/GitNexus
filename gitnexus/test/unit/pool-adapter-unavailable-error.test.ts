@@ -1,6 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
-  isRetryableInitLockError,
+  isLbugLockContentionError,
   ladybugUnavailableError,
 } from '../../src/core/lbug/pool-adapter.js';
 
@@ -210,28 +210,37 @@ describe('ladybugUnavailableError', () => {
     }
   });
 
-  it('preserves old retry-loop coverage in isRetryableInitLockError without loosening formatter', () => {
-    for (const msg of [
+  it('classifies every evidence-backed lock contention phrase identically for retry and formatting', () => {
+    const retryAndFormatMessages = [
       'IO exception: Could not set lock on file',
       'Could not acquire lock on file',
       'Only one write transaction at a time is allowed in the system.',
       'Database is locked',
       'lock timeout',
       'file is locked',
-      'locking failed',
-    ]) {
-      expect(isRetryableInitLockError(new Error(msg))).toBe(true);
+      'EBUSY: resource busy or locked, open C:\\work\\repo\\.gitnexus\\lbug',
+      'Cannot open file - Error 32: The process cannot access the file because it is being used by another process.',
+      'WAL checkpoint failed: lock is held by another process',
+    ];
+    for (const msg of retryAndFormatMessages) {
+      const err = new Error(msg);
+      expect(isLbugLockContentionError(err)).toBe(true);
+      const formatted = ladybugUnavailableError('my-repo', err);
+      expect(formatted.message).toContain('Another process may be rebuilding the index');
+      expect(formatted.message).toContain('Retry later.');
     }
-    expect(isRetryableInitLockError(new Error('Permission denied'))).toBe(false);
-    // Formatter still rejects bare single-word lock/locked in non-engine text or spaced paths
-    expect(
-      ladybugUnavailableError(
-        'my-repo',
-        new Error('C:\\Users\\A B\\locked\\file'),
-        undefined,
-        'win32',
-      ).message,
-    ).not.toContain('Another process may be rebuilding');
+
+    for (const msg of [
+      'Permission denied',
+      'C:\\Users\\A B\\locked\\file',
+      'Permission denied: cannot open /home/my locked dir/file',
+    ]) {
+      const err = new Error(msg);
+      expect(isLbugLockContentionError(err)).toBe(false);
+      expect(ladybugUnavailableError('my-repo', err, undefined, 'win32').message).not.toContain(
+        'Another process may be rebuilding',
+      );
+    }
   });
 
   it('does not trigger rebuild wording when engine lock phrases appear inside quoted paths', () => {

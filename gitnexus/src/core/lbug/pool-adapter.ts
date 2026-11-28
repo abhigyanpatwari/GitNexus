@@ -785,7 +785,7 @@ const NON_ASCII_PATH_RE = /[^\x00-\x7F]/;
 const WINDOWS_CODE_PAGE_ERROR_RE =
   /no mapping for the unicode character|ERROR_NO_UNICODE_TRANSLATION|target multi-byte code page/i;
 const LOCK_CONTENTION_RE =
-  /could not set lock|could not acquire lock|only one write transaction at a time|database is locked/i;
+  /could not set lock|could not acquire lock|only one write transaction at a time|database is locked|lock timeout|file is locked|resource busy or locked|being used by another process|lock is held/i;
 const ABSOLUTE_PATH_TOKEN_RE = /(?:[A-Za-z]:[\\/]|\\\\)[^\s"')]+|(?<=^|[\s"'(:])\/[^\s"')]+/g;
 const QUOTED_SEGMENT_RE = /"(?:[A-Za-z]:[\\/]|\\\\|\/)[^"]*"|'(?:[A-Za-z]:[\\/]|\\\\|\/)[^']*'/g;
 
@@ -819,19 +819,6 @@ export const isLbugLockContentionError = (
   if (!err) return false;
   const messageWithoutPath = stripDbPathVariants(err.message || '', dbPath, platform);
   return LOCK_CONTENTION_RE.test(messageWithoutPath);
-};
-
-export const isRetryableInitLockError = (
-  err: Error | undefined,
-  dbPath?: string,
-  platform: NodeJS.Platform = process.platform,
-): boolean => {
-  if (!err) return false;
-  return (
-    isLbugLockContentionError(err, dbPath, platform) ||
-    err.message.includes('Could not set lock') ||
-    /\block(\b|ed|ing)/i.test(err.message)
-  );
 };
 
 export function ladybugUnavailableError(
@@ -1121,7 +1108,7 @@ async function doInitLbug(
         ) {
           throw lastError;
         }
-        if (isRetryableInitLockError(lastError, effectiveDbPath)) {
+        if (isLbugLockContentionError(lastError, effectiveDbPath)) {
           return { status: 'retry', error: lastError, effectiveDbPath };
         }
         throw ladybugUnavailableError(repoId, lastError, effectiveDbPath);
