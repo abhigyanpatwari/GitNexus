@@ -6,6 +6,7 @@ import path from 'node:path';
 import { pathToFileURL } from 'node:url';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
 import { cliAnalysisEnv, CLI_SPAWN_PREFIX } from '../helpers/cli-entry.js';
+import { commitAll, initGitRepo } from '../helpers/temp-git-repo.js';
 
 let root: string;
 let registryPath: string;
@@ -154,6 +155,37 @@ describe('analyze --all', () => {
         lastCommit: repo.lastCommit,
         contentRetention: 'symbol',
       });
+    }
+  }, 100_000);
+
+  it('detects the default branch in a Git checkout with no recorded lastCommit', () => {
+    const repoPath = path.join(root, 'legacy-checkout');
+    mkdirSync(repoPath);
+    initGitRepo(repoPath);
+    writeFileSync(path.join(repoPath, 'main.ts'), 'export function answer() { return 42; }');
+    commitAll(repoPath, 'initial commit');
+    execFileSync('git', ['update-ref', 'refs/remotes/origin/develop', 'HEAD'], { cwd: repoPath });
+    execFileSync(
+      'git',
+      ['symbolic-ref', 'refs/remotes/origin/HEAD', 'refs/remotes/origin/develop'],
+      {
+        cwd: repoPath,
+      },
+    );
+    writeFileSync(
+      registryPath,
+      JSON.stringify([
+        { name: 'legacy-checkout', path: repoPath, storagePath: path.join(repoPath, '.gitnexus') },
+      ]),
+    );
+
+    const result = analyzeAll('--skip-fts', '--skip-skills');
+
+    expect(result.status, result.stderr).toBe(0);
+    for (const name of ['AGENTS.md', 'CLAUDE.md']) {
+      expect(readFileSync(path.join(repoPath, name), 'utf8')).toContain(
+        'fetch target branch "develop" from its remote',
+      );
     }
   }, 100_000);
 
