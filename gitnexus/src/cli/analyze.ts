@@ -1126,6 +1126,19 @@ export async function analyzeOrWatchCommandWithRunnerIdentity(
   await analyzeCommandWithRunnerIdentity(runnerIdentityAtBootstrap, inputPath, options);
 }
 
+export const shouldSkipWritablePreflight = (
+  existingMeta: { lastCommit?: string } | null,
+  currentCommit: string,
+  options: Pick<AnalyzeOptions, 'force' | 'skills' | 'repairFts' | 'parseCache'>,
+): boolean =>
+  Boolean(existingMeta) &&
+  !options.force &&
+  !options.skills &&
+  !options.repairFts &&
+  options.parseCache !== false &&
+  Boolean(existingMeta?.lastCommit) &&
+  existingMeta?.lastCommit === currentCommit;
+
 const analyzeCommandImpl = async (
   inputPath?: string,
   cliOptions?: AnalyzeOptions,
@@ -1290,15 +1303,8 @@ const analyzeCommandImpl = async (
         ? path.dirname(getStoragePaths(repoPath, options.branch, storagePath).metaPath)
         : storagePath;
       const existingMeta = await loadMeta(metaDir).catch(() => null);
-      const mightBeUpToDate =
-        Boolean(existingMeta) &&
-        !options.force &&
-        !options.skills &&
-        !options.repairFts &&
-        options.parseCache !== false &&
-        Boolean(existingMeta?.lastCommit) &&
-        existingMeta?.lastCommit === (repoHasGit ? getCurrentCommit(repoPath) : '');
-      if (!mightBeUpToDate) {
+      const currentCommit = repoHasGit ? getCurrentCommit(repoPath) : '';
+      if (!shouldSkipWritablePreflight(existingMeta, currentCommit, options)) {
         await probeStoragePathWritable(storagePath);
         if (metaDir !== storagePath) {
           await probeStoragePathWritable(metaDir);
