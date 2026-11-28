@@ -148,13 +148,19 @@ export function summarizeCompetingBindingDrops(
  * skips a language only when it has no parsed files; files whose grammar was
  * unavailable are counted in `unavailableScopeLanguageFiles`. When that count
  * is zero, a phase that did not run had nothing to inspect, and an empty
- * summary is true.
+ * summary is true. A file whose scope extraction failed was omitted from
+ * resolution too, so any such failure also leaves coverage partial.
  */
 export function competingBindingCoverageComplete(run: {
   readonly resolutionOutcomes?: readonly unknown[];
   readonly unavailableScopeLanguageFiles: number;
+  readonly scopeExtractionFailures: readonly string[];
 }): boolean {
-  return run.resolutionOutcomes !== undefined && run.unavailableScopeLanguageFiles === 0;
+  return (
+    run.resolutionOutcomes !== undefined &&
+    run.unavailableScopeLanguageFiles === 0 &&
+    run.scopeExtractionFailures.length === 0
+  );
 }
 
 function record(value: unknown): value is Record<string, unknown> {

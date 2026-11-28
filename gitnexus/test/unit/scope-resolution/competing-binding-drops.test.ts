@@ -278,6 +278,7 @@ describe('competingBindingCoverageComplete', () => {
       competingBindingCoverageComplete({
         resolutionOutcomes: [],
         unavailableScopeLanguageFiles: 0,
+        scopeExtractionFailures: [],
       }),
     ).toBe(true);
   });
@@ -289,11 +290,27 @@ describe('competingBindingCoverageComplete', () => {
       competingBindingCoverageComplete({
         resolutionOutcomes: [],
         unavailableScopeLanguageFiles: 3,
+        scopeExtractionFailures: [],
+      }),
+    ).toBe(false);
+  });
+
+  it('does not certify a run that omitted a file after a failed extraction', () => {
+    expect(
+      competingBindingCoverageComplete({
+        resolutionOutcomes: [],
+        unavailableScopeLanguageFiles: 0,
+        scopeExtractionFailures: ['app.py'],
       }),
     ).toBe(false);
   });
 
   it('does not certify a run without resolution outcomes', () => {
-    expect(competingBindingCoverageComplete({ unavailableScopeLanguageFiles: 0 })).toBe(false);
+    expect(
+      competingBindingCoverageComplete({
+        unavailableScopeLanguageFiles: 0,
+        scopeExtractionFailures: [],
+      }),
+    ).toBe(false);
   });
 });
