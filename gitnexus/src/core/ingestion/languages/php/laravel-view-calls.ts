@@ -17,7 +17,7 @@
 import type Parser from 'tree-sitter';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { normalizeQualifiedName } from '../../utils/qualified-name.js';
-import { buildUseAliasMap } from '../../route-extractors/laravel.js';
+import { splitNamespaceUseDeclaration } from './import-decomposer.js';
 
 export type LaravelViewCallKind = 'helper' | 'facade' | 'response' | 'route';
 
@@ -42,50 +42,130 @@ const STATIC_VIEW_NAME_RE = /^[\w\-./]+$/;
  */
 const normalize = (text: string): string => normalizeQualifiedName(text).toLowerCase();
 
-/** `view()` or `\view()`; a namespaced `App\view()` is some other function. */
-const isGlobalFunction = (node: SyntaxNode | null, name: string): boolean =>
-  node !== null && normalize(node.text) === name;
-
-/** Local class name (lowercase) → its imported class (normalized), from the file's `use` statements. */
-type UseAliases = ReadonlyMap<string, string>;
-
 /**
- * Whether `node` sits in a named namespace: inside a braced
- * `namespace App { … }`, or after a statement-form `namespace App;`. The
- * unnamed `namespace { … }` block is the global namespace.
+ * What one namespace block says about names: whether it is a named
+ * namespace, its `use` imports (classes and functions apart, as PHP keeps
+ * them), and the functions it declares itself. `use` imports and unqualified
+ * names are scoped to their namespace block, so each block gets its own.
  */
-const inNamedNamespace = (node: SyntaxNode): boolean => {
-  for (let up = node.parent; up !== null; up = up.parent) {
-    if (up.type === 'namespace_definition') return up.childForFieldName('name') !== null;
-    if (up.type !== 'program') continue;
-    // Statement form: the last `namespace X;` before the node governs it.
-    let named = false;
-    for (const child of up.namedChildren) {
-      if (child.startIndex >= node.startIndex) break;
-      if (child.type === 'namespace_definition' && child.childForFieldName('body') === null) {
-        named = child.childForFieldName('name') !== null;
-      }
-    }
-    return named;
+interface NamespaceScope {
+  /** Byte range of the block's statements. */
+  start: number;
+  end: number;
+  named: boolean;
+  /** Local class alias (lowercase) → imported class (normalized). */
+  classes: Map<string, string>;
+  /** Local function alias (lowercase) → imported function (normalized). */
+  functions: Map<string, string>;
+  /** Functions declared at the top of this block (lowercase). */
+  declaredFunctions: Set<string>;
+}
+
+const newScope = (start: number, end: number, named: boolean): NamespaceScope => ({
+  start,
+  end,
+  named,
+  classes: new Map(),
+  functions: new Map(),
+  declaredFunctions: new Set(),
+});
+
+/** Record a block-level statement's imports and function declarations. */
+const recordStatement = (scope: NamespaceScope, statement: SyntaxNode): void => {
+  if (statement.type === 'function_definition') {
+    const name = statement.childForFieldName('name')?.text;
+    if (name) scope.declaredFunctions.add(name.toLowerCase());
+    return;
   }
-  return false;
+  if (statement.type !== 'namespace_use_declaration') return;
+  for (const match of splitNamespaceUseDeclaration(statement)) {
+    const source = match['@import.source']?.text;
+    const local = match['@import.alias']?.text ?? match['@import.name']?.text;
+    if (!source || !local) continue;
+    const kind = match['@import.kind']?.text;
+    if (kind === 'const') continue;
+    const target = kind === 'function' ? scope.functions : scope.classes;
+    target.set(local.toLowerCase(), normalize(source));
+  }
 };
 
 /**
- * Whether `scope` names Laravel's facade `name` (`view`, `route`): its full
- * name `Illuminate\Support\Facades\View`, or a short name that the file
- * imports from there (or from the global `View` alias Laravel registers). A
- * short name with no import is the global alias only outside a named
- * namespace; inside one, PHP resolves it to that namespace's own class. Any
- * other class, such as `App\View`, is not the facade.
+ * The file's namespace blocks: braced `namespace X { … }` bodies, the stretch
+ * after each statement-form `namespace X;`, and the global code before any.
  */
-const isFacade = (scope: SyntaxNode, name: string, aliases: UseAliases): boolean => {
+const namespaceScopes = (root: SyntaxNode): NamespaceScope[] => {
+  const scopes: NamespaceScope[] = [];
+  let current = newScope(root.startIndex, root.endIndex, false);
+  scopes.push(current);
+  for (const statement of root.namedChildren) {
+    if (statement.type !== 'namespace_definition') {
+      recordStatement(current, statement);
+      continue;
+    }
+    const named = statement.childForFieldName('name') !== null;
+    const body = statement.childForFieldName('body');
+    if (body) {
+      const block = newScope(body.startIndex, body.endIndex, named);
+      for (const inner of body.namedChildren) recordStatement(block, inner);
+      scopes.push(block);
+    } else {
+      current.end = statement.startIndex;
+      current = newScope(statement.endIndex, root.endIndex, named);
+      scopes.push(current);
+    }
+  }
+  return scopes;
+};
+
+/** The innermost namespace block holding `node`. */
+const scopeAt = (scopes: readonly NamespaceScope[], node: SyntaxNode): NamespaceScope => {
+  let found: NamespaceScope | undefined;
+  for (const scope of scopes) {
+    if (node.startIndex < scope.start || node.startIndex >= scope.end) continue;
+    if (found === undefined || scope.end - scope.start < found.end - found.start) found = scope;
+  }
+  return found ?? scopes[0];
+};
+
+/**
+ * Whether a function call names the global function `name` (`view`,
+ * `response`). `\view()` is global. `App\view()` is not. An unqualified
+ * `view()` is global unless the block imports another `view` with
+ * `use function`, or declares its own.
+ */
+const isGlobalFunction = (fn: SyntaxNode | null, name: string, scope: NamespaceScope): boolean => {
+  if (fn === null) return false;
+  const raw = fn.text.trim();
+  if (normalize(raw) !== name) return false;
+  if (raw.startsWith('\\')) return true;
+  const imported = scope.functions.get(name);
+  if (imported !== undefined) return imported === name;
+  return !scope.declaredFunctions.has(name);
+};
+
+/**
+ * Whether a class reference names Laravel's facade `name` (`view`, `route`),
+ * resolved the way PHP resolves class names:
+ *  - fully qualified (`\Illuminate\Support\Facades\View`, or `\View`, the
+ *    global alias Laravel registers) is taken as written;
+ *  - a qualified relative name resolves its first segment through the
+ *    block's `use` imports, else against the current namespace;
+ *  - a short name resolves through the block's imports, else to the current
+ *    namespace (the global alias only applies outside a named namespace).
+ */
+const isFacade = (ref: SyntaxNode, name: string, scope: NamespaceScope): boolean => {
   const facade = `illuminate.support.facades.${name}`;
-  const scopeName = normalize(scope.text);
-  if (scopeName.includes('.')) return scopeName === facade;
-  const imported = aliases.get(scopeName);
-  if (imported === undefined) return scopeName === name && !inNamedNamespace(scope);
-  return imported === facade || imported === name;
+  const raw = ref.text.trim();
+  const written = normalize(raw);
+  if (raw.startsWith('\\')) return written === facade || written === name;
+  const [first, ...rest] = written.split('.');
+  const imported = scope.classes.get(first);
+  if (imported !== undefined) {
+    const resolved = [imported, ...rest].join('.');
+    return resolved === facade || resolved === name;
+  }
+  if (scope.named) return false;
+  return written === facade || written === name;
 };
 
 /** The positional arguments of a call, or null when any argument is named or unpacked. */
@@ -117,67 +197,70 @@ const staticString = (node: SyntaxNode | undefined): string | null => {
 };
 
 /** Which argument names the view for this call, and what kind of call it is. */
-const classify = (
-  node: SyntaxNode,
-  aliases: UseAliases,
-): { kind: LaravelViewCallKind; argIndex: number } | null => {
+type CallMatch = { kind: LaravelViewCallKind; argIndex: number } | null;
+
+const classifyStaticCall = (node: SyntaxNode, scope: NamespaceScope): CallMatch => {
+  const ref = node.childForFieldName('scope');
+  const name = node.childForFieldName('name')?.text.toLowerCase();
+  if (!ref) return null;
+  if (name === 'make' && isFacade(ref, 'view', scope)) return { kind: 'facade', argIndex: 0 };
+  if (name === 'view' && isFacade(ref, 'route', scope)) return { kind: 'route', argIndex: 1 };
+  return null;
+};
+
+/**
+ * Only `response()->view(...)`: `->view()` on an arbitrary object is not
+ * known to render a Blade template, so it is not guessed at.
+ */
+const classifyMemberCall = (node: SyntaxNode, scope: NamespaceScope): CallMatch => {
+  if (node.childForFieldName('name')?.text.toLowerCase() !== 'view') return null;
+  const object = node.childForFieldName('object');
+  if (object?.type !== 'function_call_expression') return null;
+  return isGlobalFunction(object.childForFieldName('function'), 'response', scope)
+    ? { kind: 'response', argIndex: 0 }
+    : null;
+};
+
+const classify = (node: SyntaxNode, scope: NamespaceScope): CallMatch => {
   switch (node.type) {
     case 'function_call_expression':
-      return isGlobalFunction(node.childForFieldName('function'), 'view')
+      return isGlobalFunction(node.childForFieldName('function'), 'view', scope)
         ? { kind: 'helper', argIndex: 0 }
         : null;
-    case 'scoped_call_expression': {
-      const scope = node.childForFieldName('scope');
-      const name = node.childForFieldName('name')?.text.toLowerCase();
-      if (!scope) return null;
-      if (name === 'make' && isFacade(scope, 'view', aliases)) {
-        return { kind: 'facade', argIndex: 0 };
-      }
-      if (name === 'view' && isFacade(scope, 'route', aliases)) {
-        return { kind: 'route', argIndex: 1 };
-      }
-      return null;
-    }
-    case 'member_call_expression': {
-      // Only `response()->view(...)`: `->view()` on an arbitrary object is not
-      // known to render a Blade template, so it is not guessed at.
-      if (node.childForFieldName('name')?.text.toLowerCase() !== 'view') return null;
-      const object = node.childForFieldName('object');
-      if (object?.type !== 'function_call_expression') return null;
-      return isGlobalFunction(object.childForFieldName('function'), 'response')
-        ? { kind: 'response', argIndex: 0 }
-        : null;
-    }
+    case 'scoped_call_expression':
+      return classifyStaticCall(node, scope);
+    case 'member_call_expression':
+      return classifyMemberCall(node, scope);
     default:
       return null;
   }
 };
 
+/** The view a call renders, when it is a view-render call naming a static view. */
+const viewCallAt = (
+  node: SyntaxNode,
+  scopes: readonly NamespaceScope[],
+): LaravelViewCall | null => {
+  const match = classify(node, scopeAt(scopes, node));
+  if (!match) return null;
+  const viewName = staticString(positionalArguments(node)?.[match.argIndex]);
+  if (!viewName || !STATIC_VIEW_NAME_RE.test(viewName)) return null;
+  return { viewName, lineNumber: node.startPosition.row, kind: match.kind, node };
+};
+
 /** Every view-render call in a PHP file, in source order. */
 export const extractLaravelViewCalls = (tree: Parser.Tree): LaravelViewCall[] => {
   const calls: LaravelViewCall[] = [];
-  const aliases: UseAliases = new Map(
-    [...buildUseAliasMap(tree.rootNode)].map(([local, target]) => [
-      local.toLowerCase(),
-      target.toLowerCase(),
-    ]),
-  );
+  const scopes = namespaceScopes(tree.rootNode);
   const stack: SyntaxNode[] = [tree.rootNode];
-
   for (let node = stack.pop(); node !== undefined; node = stack.pop()) {
-    const match = classify(node, aliases);
-    if (match) {
-      const viewName = staticString(positionalArguments(node)?.[match.argIndex]);
-      if (viewName && STATIC_VIEW_NAME_RE.test(viewName)) {
-        calls.push({ viewName, lineNumber: node.startPosition.row, kind: match.kind, node });
-      }
-    }
+    const call = viewCallAt(node, scopes);
+    if (call) calls.push(call);
     // Push in reverse so children are visited first-to-last.
     for (let i = node.namedChildCount - 1; i >= 0; i--) {
       const child = node.namedChild(i);
       if (child) stack.push(child);
     }
   }
-
   return calls;
 };

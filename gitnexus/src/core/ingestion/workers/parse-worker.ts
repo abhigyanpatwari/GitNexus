@@ -3142,8 +3142,9 @@ const processFileGroupFiles = (
     }
 
     if (provider.extractViewRenderCalls) {
+      result.viewRenderCalls ??= [];
       for (const site of provider.extractViewRenderCalls(tree)) {
-        (result.viewRenderCalls ??= []).push({
+        result.viewRenderCalls.push({
           filePath: file.path,
           viewName: site.viewName,
           lineNumber: site.lineNumber + lineOffset,

@@ -353,7 +353,7 @@ function parseArrayGroupArgs(argsNode: SyntaxNode | null): RouteGroupContext {
  * `use` statements are file-/namespace-scoped, so a shallow walk over the
  * routes file's structural nodes finds them all.
  */
-export function buildUseAliasMap(root: SyntaxNode): Map<string, string> {
+function buildUseAliasMap(root: SyntaxNode): Map<string, string> {
   const aliasMap = new Map<string, string>();
   const stack: SyntaxNode[] = [root];
   while (stack.length > 0) {

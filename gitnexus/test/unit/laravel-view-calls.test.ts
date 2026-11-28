@@ -91,6 +91,70 @@ App\\response()->view('a.five');
     expect(extract(`<?php\nnamespace App { Route::view('/x', 'a.two'); }\n`)).toEqual([]);
   });
 
+  it('resolves fully qualified and relative facade names as PHP does', () => {
+    const names = (source: string) => extract(source).map((c) => c.viewName);
+    // Fully qualified, inside a namespace: the global alias and the facade.
+    expect(
+      names(`<?php
+namespace App\\Http;
+\\View::make('a.one');
+\\Illuminate\\Support\\Facades\\Route::view('/x', 'a.two');
+`),
+    ).toEqual(['a.one', 'a.two']);
+    // Relative long name inside a namespace means App\Illuminate\…, not the facade.
+    expect(
+      names(`<?php
+namespace App;
+Illuminate\\Support\\Facades\\View::make('a.three');
+`),
+    ).toEqual([]);
+    // In the global namespace the same relative name is the facade.
+    expect(names(`<?php\nIlluminate\\Support\\Facades\\View::make('a.four');\n`)).toEqual([
+      'a.four',
+    ]);
+    // A relative name through an imported namespace prefix.
+    expect(
+      names(`<?php
+namespace App;
+use Illuminate\\Support\\Facades;
+Facades\\View::make('a.five');
+`),
+    ).toEqual(['a.five']);
+  });
+
+  it('scopes use imports to their own namespace block', () => {
+    expect(
+      extract(`<?php
+namespace App\\Web {
+    use Illuminate\\Support\\Facades\\View;
+    View::make('a.facade');
+}
+namespace App\\Mail {
+    use App\\Mail\\View;
+    View::make('a.not-facade');
+}
+`).map((c) => c.viewName),
+    ).toEqual(['a.facade']);
+  });
+
+  it('skips view() and response() when the block imports or declares its own', () => {
+    expect(
+      extract(`<?php
+namespace App\\Http;
+use function App\\Support\\view;
+view('a.imported');
+`),
+    ).toEqual([]);
+    expect(
+      extract(`<?php
+namespace App\\Http;
+function response() { return new Responder(); }
+response()->view('a.declared');
+view('a.global-helper');
+`).map((c) => c.viewName),
+    ).toEqual(['a.global-helper']);
+  });
+
   it('skips names built at runtime and package views', () => {
     expect(
       extract(`<?php
