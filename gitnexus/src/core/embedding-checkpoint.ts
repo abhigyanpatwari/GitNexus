@@ -28,7 +28,18 @@ export interface EmbeddingRunIdentity {
   model: string;
   dimensions: number;
   provider: string;
+  runtimeVersion?: string;
 }
+
+/** Copy historical identity without inventing provenance or persisting checkpoint state. */
+export const embeddingCheckpointIdentity = (
+  identity: EmbeddingRunIdentity,
+): EmbeddingRunIdentity => ({
+  model: identity.model,
+  dimensions: identity.dimensions,
+  provider: identity.provider,
+  ...(identity.runtimeVersion === undefined ? {} : { runtimeVersion: identity.runtimeVersion }),
+});
 
 export interface EmbeddingCheckpointProgress {
   nodesProcessed: number;
@@ -100,9 +111,7 @@ export const mintInterruptedCheckpoint = (
 ): EmbeddingCheckpoint => ({
   at,
   ...progress,
-  model: identity.model,
-  dimensions: identity.dimensions,
-  provider: identity.provider,
+  ...embeddingCheckpointIdentity(identity),
   kind: 'interrupted',
   pendingNodeIds,
 });
@@ -124,9 +133,7 @@ export const mintPartialCheckpoint = (
   nodesProcessed: result.nodesProcessed,
   totalNodes: result.nodesProcessed + result.failedNodeIds.length,
   chunksProcessed: result.chunksProcessed,
-  model: identity.model,
-  dimensions: identity.dimensions,
-  provider: identity.provider,
+  ...embeddingCheckpointIdentity(identity),
   kind: 'partial',
   attempts: nextAttemptCount(resumedFrom, result.failedNodeIds),
   pendingNodeIds: result.failedNodeIds,
@@ -151,9 +158,7 @@ export const mintUnverifiedCountCheckpoint = (
 ): EmbeddingCheckpoint => ({
   at,
   ...progress,
-  model: identity.model,
-  dimensions: identity.dimensions,
-  provider: identity.provider,
+  ...embeddingCheckpointIdentity(identity),
   kind: 'unverified-count',
   pendingNodeIds: [],
 });
@@ -246,8 +251,11 @@ export const decideEmbeddingResume = (
   }
 
   const providerDiffers = checkpoint.provider !== identity.provider;
+  const runtimeDiffers =
+    identity.provider === 'local' && checkpoint.runtimeVersion !== identity.runtimeVersion;
   const identityDiffers =
     providerDiffers ||
+    runtimeDiffers ||
     checkpoint.model !== identity.model ||
     checkpoint.dimensions !== identity.dimensions;
 
@@ -272,6 +280,15 @@ export const decideEmbeddingResume = (
       error:
         'Cannot resume embedding checkpoint: the embedding provider configuration differs. ' +
         'Restore the matching endpoint configuration or pass --drop-embeddings to rebuild without it.',
+    };
+  }
+  if (runtimeDiffers) {
+    return {
+      action: 'abort',
+      error:
+        'Cannot resume embedding checkpoint: local runtime validation differs. ' +
+        'Restore the matching embedding configuration or run gitnexus analyze --force --embeddings ' +
+        'to rebuild while retaining existing vector artifacts.',
     };
   }
   if (identityDiffers) {

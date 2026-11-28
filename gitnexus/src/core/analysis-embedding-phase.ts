@@ -24,6 +24,7 @@ import { deriveEmbeddingCap } from './embedding-mode.js';
 import { embeddingProgressFromState, type EmbeddingJobProgress } from './analysis-progress.js';
 import { ANALYZER_RUNNER_IDENTITY_SCHEMA_VERSION } from './analyzer-identity.js';
 import { resolveGraphPath } from '../storage/shared-store.js';
+import { embeddingCheckpointIdentity } from './embedding-checkpoint.js';
 
 export function canPromoteLegacyGraph(metadata: RepoMeta): boolean {
   return (
@@ -88,14 +89,7 @@ export async function promoteLegacyGraph(
           schemaFingerprint: metadata.schemaFingerprint!,
           ...(historical
             ? {
-                recordedIdentity: {
-                  provider: historical.provider,
-                  model: historical.model,
-                  dimensions: historical.dimensions,
-                  ...(historical.runtimeVersion === undefined
-                    ? {}
-                    : { runtimeVersion: historical.runtimeVersion }),
-                },
+                recordedIdentity: embeddingCheckpointIdentity(historical),
               }
             : {}),
         },

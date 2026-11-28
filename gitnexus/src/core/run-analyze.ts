@@ -360,6 +360,7 @@ import {
 import {
   EMBEDDING_RESUME_MAX_ATTEMPTS,
   decideEmbeddingResume,
+  embeddingCheckpointIdentity,
   mintInterruptedCheckpoint,
   mintPartialCheckpoint,
   mintUnverifiedCountCheckpoint,
@@ -3528,11 +3529,7 @@ async function runFullAnalysisInner(
             schemaFingerprint: existingMeta.schemaFingerprint ?? SCHEMA_FINGERPRINT,
             ...(historical
               ? {
-                  recordedIdentity: {
-                    provider: historical.provider,
-                    model: historical.model,
-                    dimensions: historical.dimensions,
-                  },
+                  recordedIdentity: embeddingCheckpointIdentity(historical),
                 }
               : {}),
           },
@@ -3621,7 +3618,9 @@ async function runFullAnalysisInner(
     const matchesIdentity =
       marker.model === embeddingIdentityForRun.model &&
       marker.dimensions === embeddingIdentityForRun.dimensions &&
-      marker.provider === embeddingIdentityForRun.provider;
+      marker.provider === embeddingIdentityForRun.provider &&
+      (embeddingIdentityForRun.provider !== 'local' ||
+        marker.runtimeVersion === embeddingIdentityForRun.runtimeVersion);
     if (matchesIdentity && stagedRecovery.schemaFingerprint === SCHEMA_FINGERPRINT) {
       // A force-discarded pending decision must not turn a known incomplete
       // inherited group into a reusable cache merely because its hash matches.
@@ -6336,11 +6335,7 @@ async function runFullAnalysisInner(
             schemaFingerprint: existingMeta?.schemaFingerprint ?? SCHEMA_FINGERPRINT,
             ...(historical
               ? {
-                  recordedIdentity: {
-                    provider: historical.provider,
-                    model: historical.model,
-                    dimensions: historical.dimensions,
-                  },
+                  recordedIdentity: embeddingCheckpointIdentity(historical),
                 }
               : {}),
           },
