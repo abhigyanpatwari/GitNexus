@@ -3663,7 +3663,7 @@ export const deleteSpringAutoConfigurationDeclarations = async (): Promise<{
 /** These edge sets are always recomputed together. Scan CodeRelation once. */
 export const deleteGlobalResolutionEdges = () =>
   deleteRelationshipsWhere(
-    `r.type IN ['INJECTS', 'ADVISED_BY'] OR (r.type = 'CALLS' AND r.reason = '${GLOBAL_NAME_FALLBACK_REASON}')`,
+    `r.type IN ['INJECTS', 'ADVISED_BY', 'FETCHES'] OR (r.type = 'CALLS' AND r.reason = '${GLOBAL_NAME_FALLBACK_REASON}')`,
     'global resolution',
     'incremental',
     'duplicate resolution edges',

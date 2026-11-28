@@ -3,6 +3,7 @@ import PerfSequencer from './test/helpers/perf-sequencer.js';
 
 // Keep the native suite's serial include and parallel exclude in sync.
 const multiRepoQueryTest = 'test/integration/mcp-multi-repo-query.test.ts';
+const incrementalFetchRoutesTest = 'test/integration/incremental-fetch-routes.test.ts';
 
 // Keep native tests in exactly one project (TESTING.md).
 const RESUMABLE_ANALYSIS_NATIVE_TESTS = [
@@ -117,6 +118,7 @@ export default defineConfig({
             'test/integration/incremental-worktree-context.test.ts',
             'test/integration/incremental-method-integrity.test.ts',
             'test/integration/go-incremental-method-owners.test.ts',
+            incrementalFetchRoutesTest,
             'test/integration/r-namespace-edit-incremental.test.ts',
             'test/integration/r-virtual-placeholder-incremental.test.ts',
             'test/integration/server-route-hook-config.test.ts',
@@ -235,6 +237,7 @@ export default defineConfig({
             'test/integration/incremental-worktree-context.test.ts',
             'test/integration/incremental-method-integrity.test.ts',
             'test/integration/go-incremental-method-owners.test.ts',
+            incrementalFetchRoutesTest,
             'test/integration/r-namespace-edit-incremental.test.ts',
             'test/integration/r-virtual-placeholder-incremental.test.ts',
             'test/integration/server-route-hook-config.test.ts',
