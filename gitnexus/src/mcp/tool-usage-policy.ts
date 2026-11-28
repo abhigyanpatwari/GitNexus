@@ -26,6 +26,7 @@ export function markdownSafeBranch(branch: string): string {
 export function regressionReviewGuidance(
   defaultBranch: string | undefined,
   runner?: string,
+  repoArgument = '',
 ): string {
   const fetchTarget =
     defaultBranch === undefined
@@ -34,12 +35,14 @@ export function regressionReviewGuidance(
   const cliFallback = runner
     ? ` or \`${runner} detect-changes --scope compare --base-ref "<merge-base SHA>" --repo .\``
     : '';
-  return `For regression review, ${fetchTarget} from its remote; compute its merge base with the reviewed HEAD and pass that SHA to \`detect_changes({scope: "compare", base_ref: "<merge-base SHA>"})\`${cliFallback}.`;
+  return `For regression review, ${fetchTarget} from its remote; compute its merge base with the reviewed HEAD and pass that SHA to \`detect_changes({scope: "compare", base_ref: "<merge-base SHA>"${repoArgument}})\`${cliFallback}.`;
 }
 
 export interface ToolUsagePolicyOptions {
   /** CLI prefix, for example `node .gitnexus/run.cjs`. */
   runner: string;
+  /** Show the explicit checkout selector in server-wide examples. */
+  showRepoSelector?: boolean;
   defaultBranch?: string;
   /** Render preview-only rename guidance for a read-only MCP server. */
   readOnly?: boolean;
@@ -55,27 +58,28 @@ export interface ToolUsagePolicyOptions {
  */
 export function renderToolUsagePolicy(opts: ToolUsagePolicyOptions): string {
   const { runner, defaultBranch, readOnly, hasPdg = false, hasSpringActuator = false } = opts;
+  const repoArgument = opts.showRepoSelector ? ', repo: "<checkout path>"' : '';
   const renameGuidance = readOnly
     ? 'use `rename` with `dry_run: true` to review semantic spans and coverage. Rename is preview-only in read-only mode.'
     : 'use `rename` with `dry_run: true`, review semantic spans and coverage, then apply with `dry_run: false` and its `plan_token`.';
   return `## Always Do
 
-- **MUST run impact before code/config/test edits.** Use \`impact({target: "symbolName", direction: "upstream"})\` or \`${runner} impact "symbolName" --direction upstream --repo .\`; report callers/processes/risk. Never substitute grep for graph analysis. Docs-only exempt.${
+- **MUST run impact before code/config/test edits.** Use \`impact({target: "symbolName", direction: "upstream"${repoArgument}})\` or \`${runner} impact "symbolName" --direction upstream --repo .\`; report callers/processes/risk. Never substitute grep for graph analysis. Docs-only exempt.${
     hasPdg
       ? ` For unified PDG impact, add \`mode: "pdg"\` with optional \`line: <N>\` — it returns statement-level \`affectedStatements\` over CDG + REACHING_DEF and inter-procedural symbols in \`interproceduralByDepth\`/\`byDepth\`; no-layer/degraded PDG results are UNKNOWN-risk notes (\`--pdg\` layer). CLI equivalent: \`${runner} impact "symbolName" --direction upstream --mode pdg --line <N> --repo .\`.`
       : ''
   }
-- **MUST analyze changes before commit.** Run \`detect_changes({scope: "all"})\` or \`${runner} detect-changes --scope all --repo .\`. \`partial: true\` or \`truncated: true\` is not a clean check — a zero means unseen, not unaffected; re-run it. ${regressionReviewGuidance(defaultBranch, runner)}
+- **MUST analyze changes before commit.** Run \`detect_changes({scope: "all"${repoArgument}})\` or \`${runner} detect-changes --scope all --repo .\`. \`partial: true\` or \`truncated: true\` is not a clean check — a zero means unseen, not unaffected; re-run it. ${regressionReviewGuidance(defaultBranch, runner, repoArgument)}
 - MUST warn on HIGH/CRITICAL \`risk\` pre-edit; never use \`riskSharedAxes\` to waive a HIGH/CRITICAL \`risk\` warning. Compare File/symbol: MCP File omits axes; Graph-RAG expands File.
 - **MUST treat \`risk: UNKNOWN\` as unresolved, not as low.** An empty caller set is not evidence the symbol is unused — it can also mean the callers are not resolvable by the index (plain-object property access, dynamic dispatch, cross-language calls). \`impact\` pairs \`UNKNOWN\` with a \`riskNote\` saying so. Confirm with a text search before treating the symbol as safe to change or delete; do not proceed on the strength of a zero.
-- **MUST use \`query({search_query: "concept"})\` for concepts/flows, \`context({name: "symbolName"})\` for a named symbol, or \`impact\` for blast radius, on read-only callers, dependencies, imports, or execution flow.** Graph first; text search only for empty/\`UNKNOWN\`/literals.${
+- **MUST use \`query({search_query: "concept"${repoArgument}})\` for concepts/flows, \`context({name: "symbolName"${repoArgument}})\` for a named symbol, or \`impact\` for blast radius, on read-only callers, dependencies, imports, or execution flow.** Graph first; text search only for empty/\`UNKNOWN\`/literals.${
     hasSpringActuator
       ? '\n- Spring Actuator runtime evidence is enabled. A Route is authoritative only when `runtimeConfirmed === true`; `runtimeSource` is provenance and may also describe conflicts. Snapshot values are never persisted.'
       : ''
   }
-- For security review, \`explain({target: "fileOrSymbol"})\` lists taint findings (source→sink flows; needs \`analyze --pdg\`).${
+- For security review, \`explain({target: "fileOrSymbol"${repoArgument}})\` lists taint findings (source→sink flows; needs \`analyze --pdg\`).${
     hasPdg
-      ? `\n- For control/data dependence, \`pdg_query({mode: "controls", target: "fileOrSymbol"})\` answers "under what condition does X run?" (CDG, incl. guard clauses) and \`pdg_query({mode: "flows", target, variable})\` traces "where does variable Y flow?" (REACHING_DEF). \`--pdg\` layer.`
+      ? `\n- For control/data dependence, \`pdg_query({mode: "controls", target: "fileOrSymbol"${repoArgument}})\` answers "under what condition does X run?" (CDG, incl. guard clauses) and \`pdg_query({mode: "flows", target, variable${repoArgument}})\` traces "where does variable Y flow?" (REACHING_DEF). \`--pdg\` layer.`
       : ''
   }
 
@@ -87,7 +91,8 @@ export function renderToolUsagePolicy(opts: ToolUsagePolicyOptions): string {
 - NEVER commit before MCP/CLI graph change analysis.`;
 }
 
-const SERVER_INSTRUCTIONS_PREAMBLE = 'Follow this GitNexus tool-usage policy.';
+const SERVER_INSTRUCTIONS_PREAMBLE =
+  'Call `list_repos` and replace `<checkout path>` with the selected repository path. Run the CLI examples from that checkout.';
 
 /**
  * `instructions` for the MCP initialize result.
@@ -99,6 +104,7 @@ const SERVER_INSTRUCTIONS_PREAMBLE = 'Follow this GitNexus tool-usage policy.';
 export function mcpServerInstructions(readOnly = false): string {
   return `${SERVER_INSTRUCTIONS_PREAMBLE}\n\n${renderToolUsagePolicy({
     runner: DEFAULT_POLICY_RUNNER,
+    showRepoSelector: true,
     readOnly,
   })}`;
 }

@@ -102,14 +102,34 @@ describe('tool-usage policy source', () => {
       defaultBranch: 'main',
     });
     expect(policySection(GOLDEN.default)).toBe(baseline);
-    const serverPolicy = renderToolUsagePolicy({ runner: DEFAULT_POLICY_RUNNER });
-    expect(mcpServerInstructions()).toBe(
-      `Follow this GitNexus tool-usage policy.\n\n${serverPolicy}`,
-    );
+    const serverPolicy = renderToolUsagePolicy({
+      runner: DEFAULT_POLICY_RUNNER,
+      showRepoSelector: true,
+    });
+    expect(mcpServerInstructions().endsWith(`\n\n${serverPolicy}`)).toBe(true);
     expect(mcpServerInstructions()).not.toContain('## Resources');
     expect(mcpServerInstructions()).not.toContain('## CLI');
     expect(mcpServerInstructions()).not.toContain('pdg_query');
     expect(mcpServerInstructions()).not.toContain('Spring Actuator');
+  });
+
+  it('shows the selected checkout in every repository-scoped server example', () => {
+    const instructions = mcpServerInstructions();
+    expect(instructions).toContain('list_repos');
+    const examples = [
+      ...instructions.matchAll(/`(impact|detect_changes|query|context|explain)\(\{([^}]+)\}\)`/g),
+    ];
+    expect(examples.map(([, tool]) => tool)).toEqual([
+      'impact',
+      'detect_changes',
+      'detect_changes',
+      'query',
+      'context',
+      'explain',
+    ]);
+    for (const [, tool, args] of examples) {
+      expect(args, tool).toContain('repo: "<checkout path>"');
+    }
   });
 
   it('keeps the policy bullets in the shared module only', () => {
