@@ -299,7 +299,11 @@ describe('move-flow installer', () => {
     },
   );
 
-  it.skipIf(process.platform === 'win32')('rejects a symlinked cached binary', async () => {
+  // Runs on Windows too: the rejection happens at the lstat gate, before
+  // the binary is executed, so this covers the Windows fallback path that
+  // has no O_NOFOLLOW flag (#4244 review). Symlink creation is already
+  // used unguarded elsewhere in the suite (index-lock, evidence-provenance).
+  it('rejects a symlinked cached binary', async () => {
     const root = mkdtempSync(path.join(tmpdir(), 'gitnexus-move-flow-symlink-cache-'));
     tempRoots.push(root);
     const env = { ...process.env, GITNEXUS_HOME: root, GITNEXUS_SKIP_MOVE_FLOW: '0' };
