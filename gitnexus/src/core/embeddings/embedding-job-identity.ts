@@ -16,6 +16,24 @@ export interface EmbeddingGraphIdentity {
 const digest = (value: unknown): string =>
   createHash('sha256').update(JSON.stringify(value)).digest('hex');
 
+// A model/dimension match cannot establish that old, unchecked GPU vectors
+// belong to the CPU-compatible space selected by the startup probe.
+export const LOCAL_EMBEDDING_VALIDATION_VERSION = 'cpu-parity-v1';
+
+export function isEmbeddingRuntimeCompatible(
+  recorded: Partial<EmbeddingIdentity> | undefined,
+  expected: EmbeddingIdentity,
+): boolean {
+  return expected.provider !== 'local' || recorded?.runtimeVersion === expected.runtimeVersion;
+}
+
+export function embeddingVectorIdentity(vector: EmbeddingIdentity): string {
+  const fields: (string | number)[] = [vector.provider, vector.model, vector.dimensions];
+  if (vector.provider === 'local' && vector.runtimeVersion !== undefined)
+    fields.push(vector.runtimeVersion);
+  return digest(fields);
+}
+
 /** Explicit fields exclude credentials and scheduling settings from persisted identity. */
 export function embeddingJobIdentity(
   graph: EmbeddingGraphIdentity,
@@ -43,6 +61,10 @@ export function embeddingJobIdentity(
     !/^(local|http:[a-f0-9]{64})$/.test(vector.provider) ||
     !Number.isSafeInteger(vector.dimensions) ||
     vector.dimensions < 1 ||
+    (vector.runtimeVersion !== undefined &&
+      (typeof vector.runtimeVersion !== 'string' ||
+        !vector.runtimeVersion ||
+        vector.runtimeVersion.length > 128)) ||
     !textVersion ||
     ![
       config.chunkSize,
@@ -59,7 +81,7 @@ export function embeddingJobIdentity(
   )
     throw new Error('Incomplete embedding job identity');
   const sourceIdentity = digest(source);
-  const vectorIdentity = digest([vector.provider, vector.model, vector.dimensions]);
+  const vectorIdentity = embeddingVectorIdentity(vector);
   const inputIdentity = digest([
     'source-aware-ast-inputs:v1',
     textVersion,

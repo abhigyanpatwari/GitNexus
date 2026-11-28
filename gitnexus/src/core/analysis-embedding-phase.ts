@@ -92,6 +92,9 @@ export async function promoteLegacyGraph(
                   provider: historical.provider,
                   model: historical.model,
                   dimensions: historical.dimensions,
+                  ...(historical.runtimeVersion === undefined
+                    ? {}
+                    : { runtimeVersion: historical.runtimeVersion }),
                 },
               }
             : {}),

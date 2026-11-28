@@ -1,6 +1,7 @@
 import path from 'node:path';
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import type { RepoMeta } from '../../src/storage/repo-meta.js';
+import { LOCAL_EMBEDDING_VALIDATION_VERSION } from '../../src/core/embeddings/embedding-job-identity.js';
 
 const mocks = vi.hoisted(() => ({
   query: vi.fn(),
@@ -21,6 +22,14 @@ vi.mock('../../src/storage/repo-manager.js', async (original) => ({
 vi.mock('../../src/mcp/core/embedder.js', () => ({
   embedQuery: mocks.embed,
   getEmbeddingDims: () => 4,
+}));
+vi.mock('../../src/core/embeddings/embedding-identity.js', () => ({
+  resolveEmbeddingIdentity: () => ({
+    provider: 'local',
+    model: 'model',
+    dimensions: 4,
+    runtimeVersion: LOCAL_EMBEDDING_VALIDATION_VERSION,
+  }),
 }));
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 
@@ -52,6 +61,29 @@ beforeEach(() => {
 });
 
 describe('MCP generation gate', () => {
+  it('rejects an unchecked legacy local index before embedding a CPU-fallback query', async () => {
+    const backend = new LocalBackend() as unknown as Reader;
+    const legacy: RepoMeta = {
+      repoPath: '/repo',
+      lastCommit: 'abc',
+      indexedAt: 'now',
+      stats: { embeddings: 1 },
+      embeddingDims: 4,
+    };
+    vi.spyOn(backend, 'readToolMetadata').mockResolvedValue(legacy);
+    const degraded: { reason?: string } = {};
+    expect(
+      await backend.semanticSearch(
+        { lbugPath: path.join('/repo/.gitnexus', 'lbug') },
+        'hello',
+        5,
+        degraded,
+      ),
+    ).toEqual([]);
+    expect(degraded.reason).toContain('validation changed');
+    expect(mocks.embed).not.toHaveBeenCalled();
+    expect(mocks.query).not.toHaveBeenCalled();
+  });
   it.each([undefined, 'interrupted', 'partial'] as const)(
     'retains bounded legacy checkpoint %s metadata and skips query embedding',
     async (kind) => {
@@ -106,6 +138,7 @@ describe('MCP generation gate', () => {
           model: 'model',
           provider: 'local',
           dimensions: 4,
+          runtimeVersion: LOCAL_EMBEDDING_VALIDATION_VERSION,
           kind: 'unverified-count',
           pendingNodeIds: [],
         },

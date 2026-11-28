@@ -4685,6 +4685,20 @@ export class LocalBackend {
           degraded.reason = `Semantic search is unavailable (${selection.reason}). Run gitnexus analyze; graph and keyword search remain available.`;
         return [];
       }
+      if (selection.kind === 'legacy') {
+        const { resolveEmbeddingIdentity } =
+          await import('../../core/embeddings/embedding-identity.js');
+        const { isEmbeddingRuntimeCompatible } =
+          await import('../../core/embeddings/embedding-job-identity.js');
+        if (
+          !isEmbeddingRuntimeCompatible(metadata.embeddingCheckpoint, resolveEmbeddingIdentity())
+        ) {
+          if (degraded)
+            degraded.reason =
+              'Semantic search is unavailable because local embedding validation changed. Run gitnexus analyze --embeddings to rebuild; existing vectors are retained.';
+          return [];
+        }
+      }
       let bestChunks = new Map<
         string,
         { distance: number; chunkIndex: number; startLine: number; endLine: number }

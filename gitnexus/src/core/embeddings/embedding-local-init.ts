@@ -32,6 +32,7 @@ import {
 } from './onnxruntime-node-resolver.js';
 import { logger } from '../logger.js';
 import { assertEmbeddingDeviceParity } from './embedding-device-parity.js';
+import { withEmbeddingProbeTimeout } from './embedding-probe-timeout.js';
 
 let embedderInstance: FeatureExtractionPipeline | null = null;
 let initPromise: Promise<FeatureExtractionPipeline> | null = null;
@@ -53,10 +54,13 @@ const checkGpuParity = async (
   let selected: FeatureExtractionPipeline | undefined;
   try {
     cpu = await createCpu();
+    const referenceEmbedder = cpu;
     const options = { pooling: 'mean', normalize: true };
-    const reference = await cpu(DEVICE_PROBE_TEXTS, options);
+    const reference = await withEmbeddingProbeTimeout(() =>
+      referenceEmbedder(DEVICE_PROBE_TEXTS, options),
+    );
     try {
-      const result = await candidate(DEVICE_PROBE_TEXTS, options);
+      const result = await withEmbeddingProbeTimeout(() => candidate(DEVICE_PROBE_TEXTS, options));
       assertEmbeddingDeviceParity(result, reference, DEVICE_PROBE_TEXTS.length, device);
     } catch (error) {
       warn((error instanceof Error ? error.message : String(error)) + '; falling back to CPU');
@@ -66,11 +70,8 @@ const checkGpuParity = async (
     selected = candidate;
     return { embedder: candidate, device };
   } catch (error) {
-    if (device === 'cuda') {
-      warn('could not complete the CPU reference probe; keeping CUDA');
-      selected = candidate;
-      return { embedder: candidate, device };
-    }
+    // An unchecked CUDA session cannot be published in the same vector space
+    // as CPU. Retire both sessions and let the outer loop try a fresh CPU.
     warn('could not complete the CPU reference probe; falling back to CPU');
     throw error;
   } finally {

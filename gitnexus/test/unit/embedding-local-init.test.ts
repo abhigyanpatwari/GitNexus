@@ -51,10 +51,27 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  vi.useRealTimers();
   Object.defineProperty(process, 'platform', { value: hostPlatform, configurable: true });
 });
 
 describe('local DirectML initialization', () => {
+  it('bounds a stalled GPU validation probe and retains the CPU reference', async () => {
+    vi.useFakeTimers();
+    const dml = embedder().mockImplementation(() => new Promise(() => {}));
+    const cpu = embedder();
+    pipeline.mockResolvedValueOnce(dml).mockResolvedValueOnce(cpu);
+    const local = await import('../../src/core/embeddings/embedding-local-init.js');
+    const { EMBEDDING_PROBE_TIMEOUT_MS } =
+      await import('../../src/core/embeddings/embedding-probe-timeout.js');
+    const pending = local.initLocalEmbedder(undefined, {}, 'dml');
+    await vi.advanceTimersByTimeAsync(EMBEDDING_PROBE_TIMEOUT_MS + 1);
+    await expect(pending).resolves.toBe(cpu);
+    expect(local.getCurrentDevice()).toBe('cpu');
+    expect(dml.dispose).toHaveBeenCalledOnce();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('probe timed out'));
+    expect(vi.getTimerCount()).toBe(0);
+  });
   it('checks the same texts/options on both backends, retains DML and releases the CPU reference', async () => {
     const dml = embedder();
     const cpu = embedder();
@@ -178,15 +195,38 @@ describe('local DirectML initialization', () => {
     expect(warn).toHaveBeenCalledWith(expect.stringContaining('CUDA embedding validation failed'));
   });
 
-  it('keeps CUDA with a warning when the CPU reference is unavailable', async () => {
+  it('does not retain unchecked CUDA when the CPU reference is unavailable', async () => {
     const gpu = embedder();
-    pipeline.mockResolvedValueOnce(gpu).mockRejectedValueOnce(new Error('CPU unavailable'));
+    const fallback = embedder();
+    pipeline
+      .mockResolvedValueOnce(gpu)
+      .mockRejectedValueOnce(new Error('CPU unavailable'))
+      .mockResolvedValueOnce(fallback);
     const local = await import('../../src/core/embeddings/embedding-local-init.js');
-    await expect(local.initLocalEmbedder(undefined, {}, 'cuda')).resolves.toBe(gpu);
-    expect(local.getCurrentDevice()).toBe('cuda');
-    expect(gpu.dispose).not.toHaveBeenCalled();
-    expect(warn).toHaveBeenCalledWith(expect.stringContaining('keeping CUDA'));
+    await expect(local.initLocalEmbedder(undefined, {}, 'cuda')).resolves.toBe(fallback);
+    expect(local.getCurrentDevice()).toBe('cpu');
+    expect(gpu.dispose).toHaveBeenCalledOnce();
+    expect(fallback.dispose).not.toHaveBeenCalled();
+    expect(warn).toHaveBeenCalledWith(expect.stringContaining('falling back to CPU'));
   });
+
+  it.each(['dml', 'cuda'] as const)(
+    'fails initialization when neither %s validation nor CPU fallback can run',
+    async (device) => {
+      const gpu = embedder();
+      pipeline
+        .mockResolvedValueOnce(gpu)
+        .mockRejectedValueOnce(new Error('CPU reference unavailable'))
+        .mockRejectedValueOnce(new Error('CPU fallback unavailable'));
+      const local = await import('../../src/core/embeddings/embedding-local-init.js');
+      await expect(local.initLocalEmbedder(undefined, {}, device)).rejects.toThrow(
+        'CPU fallback unavailable',
+      );
+      expect(local.getCurrentDevice()).toBeNull();
+      expect(gpu.dispose).toHaveBeenCalledOnce();
+      await expect(local.localEmbedBatch(['query'])).rejects.toThrow('not initialized');
+    },
+  );
 
   it.each(['cpu', 'wasm'] as const)('does not add CPU reference work for %s', async (device) => {
     const selected = embedder();
