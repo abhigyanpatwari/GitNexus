@@ -141,7 +141,9 @@ export function serviceFromAnnotatedClient(
   const isThriftClient =
     /Thrift(?:Rpc)?Client$/.test(annotationSimpleName) ||
     (annotationSimpleName.endsWith('RpcClient') && qualifiers.includes('thrift'));
-  const isNegating = /^(?:Not|Non|Disable|Skip|Ignore)(?=[A-Z_])/.test(annotationSimpleName);
+  const isNegating = /^(?:Not|Non|Disabled?|Skip(?:ped)?|Ignored?)(?=[A-Z_])/.test(
+    annotationSimpleName,
+  );
   if (!isThriftClient || isNegating) {
     return null;
   }

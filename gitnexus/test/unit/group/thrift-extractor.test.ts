@@ -285,6 +285,23 @@ service LeakedService {
       expect(result).toBeNull();
     });
 
+    it.each(['DisabledThriftClient', 'SkippedThriftClient', 'IgnoredThriftClient'])(
+      'returns null for the negating annotation %s',
+      (annotation) => {
+        expect(serviceFromAnnotatedClient('OrderClient', annotation)).toBeNull();
+      },
+    );
+
+    it.each(['NotificationThriftClient', 'NonprofitThriftClient'])(
+      'extracts a service for the positive annotation %s',
+      (annotation) => {
+        expect(serviceFromAnnotatedClient('OrderClient', annotation)).toEqual({
+          serviceName: 'Order',
+          usesGeneratedServiceMember: true,
+        });
+      },
+    );
+
     it('returns null for non-Client type patterns', () => {
       const result = serviceFromAnnotatedClient('OrderService', 'OrderThriftClient');
       expect(result).toBeNull();
