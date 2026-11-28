@@ -2,8 +2,8 @@
  * The `--stale-policy` values (#3127).
  *
  * Kept free of imports on purpose: `index.ts` builds the option from these at
- * startup, and pulling in `stale-policy.ts` there would load the logger (via
- * `cli-message.ts`) before any command runs.
+ * startup. Importing `stale-policy.ts` would also load the repository manager
+ * and its logger before any command runs.
  */
 export const STALE_POLICIES = ['warn', 'ignore', 'error'] as const;
 
