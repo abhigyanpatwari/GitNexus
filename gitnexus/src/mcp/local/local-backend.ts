@@ -4691,7 +4691,7 @@ export class LocalBackend {
         const { isEmbeddingRuntimeCompatible } =
           await import('../../core/embeddings/embedding-job-identity.js');
         if (
-          !isEmbeddingRuntimeCompatible(metadata.embeddingCheckpoint, resolveEmbeddingIdentity())
+          !isEmbeddingRuntimeCompatible(metadata?.embeddingCheckpoint, resolveEmbeddingIdentity())
         ) {
           if (degraded)
             degraded.reason =

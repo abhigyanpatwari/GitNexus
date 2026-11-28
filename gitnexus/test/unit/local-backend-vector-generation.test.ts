@@ -59,7 +59,7 @@ interface Reader {
     degraded?: { reason?: string; embeddingDims?: number },
   ): Promise<unknown[]>;
   lastObservedPoolState: Map<string, { metadata: RepoMeta }>;
-  readToolMetadata(repo: { generationUnknown?: boolean }): Promise<RepoMeta>;
+  readToolMetadata(repo: { generationUnknown?: boolean }): Promise<RepoMeta | null>;
 }
 beforeEach(() => {
   vi.clearAllMocks();
@@ -103,29 +103,35 @@ describe('MCP generation gate', () => {
     expect(mocks.init).not.toHaveBeenCalled();
     expect(mocks.owned).not.toHaveBeenCalled();
   });
-  it('rejects an unchecked legacy local index before embedding a CPU-fallback query', async () => {
-    const backend = new LocalBackend() as unknown as Reader;
-    const legacy: RepoMeta = {
-      repoPath: '/repo',
-      lastCommit: 'abc',
-      indexedAt: 'now',
-      stats: { embeddings: 1 },
-      embeddingDims: 4,
-    };
-    vi.spyOn(backend, 'readToolMetadata').mockResolvedValue(legacy);
-    const degraded: { reason?: string } = {};
-    expect(
-      await backend.semanticSearch(
-        { lbugPath: path.join('/repo/.gitnexus', 'lbug') },
-        'hello',
-        5,
-        degraded,
-      ),
-    ).toEqual([]);
-    expect(degraded.reason).toContain('validation changed');
-    expect(mocks.embed).not.toHaveBeenCalled();
-    expect(mocks.query).not.toHaveBeenCalled();
-  });
+  it.each(['missing', 'unvalidated'] as const)(
+    'explains rejected %s legacy metadata before embedding a CPU-fallback query',
+    async (kind) => {
+      const backend = new LocalBackend() as unknown as Reader;
+      const legacy: RepoMeta | null =
+        kind === 'missing'
+          ? null
+          : {
+              repoPath: '/repo',
+              lastCommit: 'abc',
+              indexedAt: 'now',
+              stats: { embeddings: 1 },
+              embeddingDims: 4,
+            };
+      vi.spyOn(backend, 'readToolMetadata').mockResolvedValue(legacy);
+      const degraded: { reason?: string } = {};
+      expect(
+        await backend.semanticSearch(
+          { lbugPath: path.join('/repo/.gitnexus', 'lbug') },
+          'hello',
+          5,
+          degraded,
+        ),
+      ).toEqual([]);
+      expect(degraded.reason).toContain('validation changed');
+      expect(mocks.embed).not.toHaveBeenCalled();
+      expect(mocks.query).not.toHaveBeenCalled();
+    },
+  );
   it.each([undefined, 'interrupted', 'partial'] as const)(
     'retains bounded legacy checkpoint %s metadata and skips query embedding',
     async (kind) => {
@@ -152,9 +158,9 @@ describe('MCP generation gate', () => {
       });
       const repo = { lbugPath: path.join('/repo/.gitnexus', 'lbug'), generationUnknown: false };
       const snapshot = await backend.readToolMetadata(repo);
-      expect(snapshot.embeddingCheckpoint).toMatchObject({ model: 'model', dimensions: 4, kind });
-      expect(snapshot.embeddingCheckpoint?.pendingNodeIds).toBeUndefined();
-      expect(snapshot.embeddingCheckpoint?.recovery).toBeUndefined();
+      expect(snapshot?.embeddingCheckpoint).toMatchObject({ model: 'model', dimensions: 4, kind });
+      expect(snapshot?.embeddingCheckpoint?.pendingNodeIds).toBeUndefined();
+      expect(snapshot?.embeddingCheckpoint?.recovery).toBeUndefined();
       const degraded: { reason?: string; embeddingDims?: number } = {};
       expect(await backend.semanticSearch(repo, 'hello', 5, degraded)).toEqual([]);
       expect(degraded.reason).toContain('embeddings are pending');
@@ -195,8 +201,8 @@ describe('MCP generation gate', () => {
       mocks.parameterized.mockResolvedValue([{ name: 'hello', filePath: 'src/example.ts' }]);
       const repo = { lbugPath: path.join('/repo/.gitnexus', 'lbug'), generationUnknown: false };
       const snapshot = await backend.readToolMetadata(repo);
-      expect(snapshot.embeddingCheckpoint?.kind).toBe('unverified-count');
-      expect(snapshot.embeddingCheckpoint?.pendingNodeIds).toBeUndefined();
+      expect(snapshot?.embeddingCheckpoint?.kind).toBe('unverified-count');
+      expect(snapshot?.embeddingCheckpoint?.pendingNodeIds).toBeUndefined();
       const results = await backend.semanticSearch(repo, 'hello', 5);
       expect(mocks.query.mock.calls[0][1]).toContain('COUNT(*)');
       if (count === 'present') {
