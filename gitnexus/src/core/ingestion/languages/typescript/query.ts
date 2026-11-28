@@ -1384,6 +1384,14 @@ ${unboundCallableQuery('declaration.function')}
 (object
   (shorthand_property_identifier) @reference.name @reference.property-key @reference.value-ref)
 
+;; Same registration through property assignment (#70): \`api.getUser = getUser\`.
+;; The write.member rule still records the write; this adds the key so
+;; \`api.getUser()\` in another file dispatches to \`getUser\`.
+(assignment_expression
+  left: (member_expression
+    property: (property_identifier) @reference.property-key)
+  right: (identifier) @reference.name @reference.value-ref)
+
 ;; Bare-identifier reads (A2), VALUE POSITIONS ONLY — a blanket \`(identifier)\`
 ;; rule would mint a site for every token in the file.
 ;;

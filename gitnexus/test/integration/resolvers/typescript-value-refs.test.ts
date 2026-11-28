@@ -350,3 +350,78 @@ export const arrowRegistry = { onEvent: handler };
     expect(edge!.rel.reason).toBe(VALUE_REF_REASON);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Registration through property assignment (#70): `api.getUser = getUser`
+// registers the key the same way `{ getUser }` does, so `api.getUser()` in
+// another file dispatches to it.
+// ---------------------------------------------------------------------------
+
+describe('value-position reference through property assignment (#70)', () => {
+  let repoDir: string;
+  let calls: RelEdge[];
+  let uses: RelEdge[];
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-ts-value-refs-assign-'));
+    writeFixtureRepo(repoDir, {
+      'src/impl.ts': `
+export function getImported(id: number): number { return id; }
+`,
+      'src/api.ts': `
+import { getImported } from './impl';
+function getLocal(id: number): number { return id; }
+export const DEFAULT_ID = 1;
+export const api: Record<string, unknown> = {};
+api.getLocal = getLocal;
+api.getImported = getImported;
+api.defaultId = DEFAULT_ID;
+`,
+      'src/use.ts': `
+import { api } from './api';
+export function useLocal() { return (api as any).getLocal(1); }
+export function useImported() { return (api as any).getImported(1); }
+`,
+      'src/js/api.js': `
+function getJsLocal(id) { return id; }
+export const jsApi = {};
+jsApi.getJsLocal = getJsLocal;
+`,
+      'src/js/use.js': `
+import { jsApi } from './api';
+export function useJsLocal() { return jsApi.getJsLocal(1); }
+`,
+    });
+    const result = await runPipelineFromRepo(repoDir, () => {}, {});
+    calls = getRelationships(result, 'CALLS');
+    uses = getRelationships(result, 'USES');
+  }, 120000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('emits USES at the assignment for local and imported functions', () => {
+    for (const target of ['getLocal', 'getImported']) {
+      const edge = edgesFrom(uses, 'src/api.ts').find((c) => c.target === target);
+      expect(edge, target).toBeDefined();
+      expect(edge!.rel.reason).toBe(VALUE_REF_REASON);
+    }
+  });
+
+  it('dispatches cross-file calls to assigned functions', () => {
+    const pairs = calls
+      .filter((c) => c.rel.reason === DISPATCH_REASON)
+      .map((c) => `${c.source}->${c.target}`)
+      .sort();
+    expect(pairs).toEqual([
+      'useImported->getImported',
+      'useJsLocal->getJsLocal',
+      'useLocal->getLocal',
+    ]);
+  });
+
+  it('emits nothing for a non-callable assigned value', () => {
+    expect(uses.find((c) => c.target === 'DEFAULT_ID')).toBe(undefined);
+  });
+});
