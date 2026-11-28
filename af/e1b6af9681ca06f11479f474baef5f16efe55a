@@ -1,0 +1,19 @@
+.github/workflows/codeql.yml
+  s_49b0db064966f4::t_24cf312f49fcef 6-7
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "afe1b6af9681ca06f11479f474baef5f16efe55a",
+  "prompts": {},
+  "sessions": {
+    "s_49b0db064966f4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a0d397-6e31-7cc0-883c-144c09687cea",
+        "model": "unknown"
+      },
+      "human_author": "Abhinav Pandey <abhinavpandey1230@gmail.com>"
+    }
+  }
+}
