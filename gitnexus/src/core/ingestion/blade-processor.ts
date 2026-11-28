@@ -68,13 +68,15 @@ const BLADE_COMMENT_RE = /\{\{--[\s\S]*?--\}\}/g;
 const BLADE_VERBATIM_RE = /(?<!@)@verbatim\b[\s\S]*?@endverbatim\b/g;
 /**
  * `@php … @endphp` blocks and raw `<?php … ?>` sections hold PHP, not Blade,
- * so directive-like text inside them is not a dependency. The `@php` pattern
- * matches Blade's own (stored with `@verbatim`, before comments are removed).
+ * so directive-like text inside them is not a dependency. The block pattern
+ * skips the inline form `@php(…)`, so an inline expression followed later by
+ * a block cannot swallow the markup between them.
  */
-const BLADE_PHP_BLOCK_RE = /(?<!@)@php[\s\S]*?@endphp\b/g;
+const BLADE_PHP_BLOCK_RE = /(?<!@)@php(?!\s*\()[\s\S]*?@endphp\b/g;
 /** An inline `@php(…)` expression; removed through its matching `)`. */
 const INLINE_PHP_RE = /(?<!@)@php\s*\(/g;
-const RAW_PHP_RE = /<\?(?:php\b|=)[\s\S]*?(?:\?>|$)/g;
+/** Opens a raw PHP section; it is removed through its closing `?>` (see `rawPhpEnd`). */
+const RAW_PHP_OPEN_RE = /<\?(?:php\b|=)/g;
 /** Letters, digits, `_`, `-`, `.` and `/` only: rejects `$var`, `{$x}` and `namespace::name`. */
 const STATIC_VIEW_NAME_RE = /^[\w\-./]+$/;
 
@@ -208,6 +210,41 @@ const arrayLiteralStrings = (arg: string): string[] => {
   return strings;
 };
 
+/**
+ * Index just past the `?>` that closes a raw PHP section whose code starts
+ * at `start`, or the end of the text. A `?>` inside a quoted string or a
+ * block comment does not close it; PHP ends line comments at `?>` too.
+ */
+const rawPhpEnd = (text: string, start: number): number => {
+  let i = start;
+  while (i < text.length) {
+    const quoted = skipQuoted(text, i);
+    if (quoted !== -1) {
+      i = quoted;
+    } else if (text.startsWith('/*', i)) {
+      const close = text.indexOf('*/', i + 2);
+      i = close === -1 ? text.length : close + 2;
+    } else if (text.startsWith('?>', i)) {
+      return i + 2;
+    } else {
+      i++;
+    }
+  }
+  return text.length;
+};
+
+/** Remove raw `<?php … ?>` / `<?= … ?>` sections; their contents are PHP, not Blade. */
+const removeRawPhp = (text: string): string => {
+  let out = '';
+  let last = 0;
+  for (const match of text.matchAll(RAW_PHP_OPEN_RE)) {
+    if (match.index < last) continue;
+    out += text.slice(last, match.index);
+    last = rawPhpEnd(text, match.index + match[0].length);
+  }
+  return out + text.slice(last);
+};
+
 /** Remove each inline `@php(…)` expression; its contents are PHP, not Blade. */
 const removeInlinePhp = (text: string): string => {
   let out = '';
@@ -227,12 +264,13 @@ const removeInlinePhp = (text: string): string => {
  * own order: verbatim and `@php` blocks are stored before comments go.
  */
 const bladeMarkupOnly = (content: string): string =>
-  removeInlinePhp(
-    content
-      .replace(BLADE_VERBATIM_RE, '')
-      .replace(BLADE_PHP_BLOCK_RE, '')
-      .replace(BLADE_COMMENT_RE, '')
-      .replace(RAW_PHP_RE, ''),
+  removeRawPhp(
+    removeInlinePhp(
+      content
+        .replace(BLADE_VERBATIM_RE, '')
+        .replace(BLADE_PHP_BLOCK_RE, '')
+        .replace(BLADE_COMMENT_RE, ''),
+    ),
   );
 
 /** The static view names in one directive's arguments. */

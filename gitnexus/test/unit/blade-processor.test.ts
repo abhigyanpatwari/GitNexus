@@ -83,6 +83,25 @@ describe('extractBladeViewReferences', () => {
     expect(components).toEqual([]);
   });
 
+  it('keeps markup between an inline @php(...) and a later @php block', () => {
+    const { views } = extractBladeViewReferences(`
+@php($count = 1)
+@include('partials.between')
+@php
+  // @include('partials.in-block')
+@endphp
+`);
+    expect(views).toEqual(['partials.between']);
+  });
+
+  it('does not end a raw PHP section at ?> inside a string or block comment', () => {
+    const { views } = extractBladeViewReferences(`
+<?php $s = "?> @include('partials.in-string')"; /* ?> @include('partials.in-comment') */ ?>
+@include('partials.after-raw')
+`);
+    expect(views).toEqual(['partials.after-raw']);
+  });
+
   it('ignores commas and brackets inside PHP comments in directive arguments', () => {
     const { views } = extractBladeViewReferences(`
 @includeWhen($show /* , 'partials.commented' */, 'partials.real')
