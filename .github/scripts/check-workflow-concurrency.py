@@ -13,12 +13,13 @@ Rules:
   3. The `concurrency.group` expression MUST reference either
      `${{ github.workflow }}` or one of the approved hardcoded literal prefixes
      for workflows that are simultaneously entry-points AND reusable (on: push/
-     workflow_call). Two such exceptions are currently approved:
+     workflow_call). The approved prefixes are:
        - `CI-` for ci.yml (the original canonical form)
        - `docker-build-push-` for docker.yml
+       - `java-static-analysis-` for java-static-analysis.yml
      This is checked by substring containment rather than prefix match because
-     the group value is a conditional expression that resolves to a `CI-…` or
-     `docker-build-push-…` literal at runtime.
+     the group value can be a conditional expression that resolves to the
+     literal at runtime.
      The two dedicated EC2 workflows instead share the exact resource lock
      `gitnexus-evolution-runner`, including their hosted cleanup jobs.
 
@@ -34,7 +35,11 @@ import re
 import sys
 
 
-REQUIRED_TOKENS = ("${{ github.workflow }}", "CI-", "docker-build-push-")
+WORKFLOW_PREFIXES = {
+    "ci.yml": "CI-",
+    "docker.yml": "docker-build-push-",
+    "java-static-analysis.yml": "java-static-analysis-",
+}
 EC2_WORKFLOWS = {"gitnexus-skill-evolution.yml", "release-evaluation.yml"}
 
 
@@ -155,10 +160,13 @@ def check(workflows_dir: pathlib.Path) -> int:
             continue
 
         shared_ec2_lock = path.name in EC2_WORKFLOWS and group == "gitnexus-evolution-runner"
-        if not shared_ec2_lock and not any(token in group for token in REQUIRED_TOKENS):
+        allowed_tokens = ["${{ github.workflow }}"]
+        if path.name in WORKFLOW_PREFIXES:
+            allowed_tokens.append(WORKFLOW_PREFIXES[path.name])
+        if not shared_ec2_lock and not any(token in group for token in allowed_tokens):
             print(
                 f"::error file={path}::concurrency.group `{group}` must "
-                f"reference one of {REQUIRED_TOKENS} (use ${{{{ github.workflow }}}} "
+                f"reference one of {allowed_tokens} (use ${{{{ github.workflow }}}} "
                 "for normal entry-point workflows; use an approved literal prefix "
                 "only for workflows that are both entry-points AND reusable — "
                 "see CONTRIBUTING.md -> GitHub Actions — Concurrency Convention)."

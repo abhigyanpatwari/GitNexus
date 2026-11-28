@@ -551,6 +551,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          # Compare the tested PR merge tree with its actual base (first parent).
+          fetch-depth: 2
       - name: Require selected CLI suites
         env:
           RUN_CLI: ${{ fromJSON(inputs.plan).run.cli }}
@@ -611,6 +613,11 @@ jobs:
           --coverage.reporter=lcovonly
           --coverage.thresholds.autoUpdate=false
         working-directory: gitnexus
+      - name: Preserve Vitest CLI LCOV for changed-code coverage
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && fromJSON(inputs.plan).run.conformance }}
+        # c8 remaps compiler runs differently from Vitest, so keep the original
+        # line and branch identities for the gate before appending c8 evidence.
+        run: install -D -m 644 gitnexus/coverage/lcov.info "$RUNNER_TEMP/lcov/gitnexus/coverage/vitest-lcov.info"
       - name: Download Java conformance LCOV
         id: java-lcov-download
         if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
@@ -698,18 +705,34 @@ jobs:
       - name: Stage LCOV reports
         id: stage-lcov
         if: >-
-          !cancelled() && fromJSON(inputs.plan).coverage &&
-          (!fromJSON(inputs.plan).run.conformance || steps.conformance-lcov.outcome == 'success')
+          !cancelled() && github.event_name == 'pull_request' && fromJSON(inputs.plan).coverage
         env:
           CLI: ${{ contains(fromJSON(inputs.plan).packages, 'cli') }}
           WEB: ${{ contains(fromJSON(inputs.plan).packages, 'web') }}
-        run: bash .github/scripts/copy-ci-reports.sh . "$RUNNER_TEMP/lcov" lcov
+        run: |
+          # Keep surviving reports even when another selected suite failed.
+          [[ -s gitnexus/coverage/lcov.info ]] || CLI=false
+          [[ -s gitnexus-web/coverage/lcov.info ]] || WEB=false
+          if [[ "$CLI" != true && "$WEB" != true ]]; then
+            echo "::error::No selected package produced an LCOV report."
+            exit 1
+          fi
+          bash .github/scripts/copy-ci-reports.sh . "$RUNNER_TEMP/lcov" lcov
       - name: Upload LCOV reports
         if: ${{ !cancelled() && steps.stage-lcov.outcome == 'success' }}
         uses: ./.github/actions/upload-test-artifact
         with:
           name: lcov
           path: ${{ runner.temp }}/lcov/
+      - name: Require 80% coverage on changed code
+        if: ${{ !cancelled() && steps.stage-lcov.outcome == 'success' }}
+        env:
+          CLI: ${{ contains(fromJSON(inputs.plan).packages, 'cli') }}
+          WEB: ${{ contains(fromJSON(inputs.plan).packages, 'web') }}
+          CLI_REPORT: ${{ fromJSON(inputs.plan).run.conformance && 'vitest-lcov.info' || 'lcov.info' }}
+        run: >-
+          node .github/scripts/changed-coverage.cjs
+          "$RUNNER_TEMP/lcov/gitnexus/coverage/$CLI_REPORT" "$RUNNER_TEMP/lcov/gitnexus-web/coverage/lcov.info"
 
   # Single source of truth for the platform-sensitive shard count. TOTAL below
   # generates both the shard index list (the matrix) and the /N denominator (job
