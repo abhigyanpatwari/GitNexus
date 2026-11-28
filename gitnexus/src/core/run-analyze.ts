@@ -2166,8 +2166,16 @@ async function runFullAnalysisInner(
   // (#2658). `storagePath` is ALWAYS the flat `.gitnexus`; `placement.branch`
   // selects a `branches/<slug>/` sub-slot only for an explicit `--branch` that
   // does not own the flat slot. See resolveWriteTarget for the full contract.
-  const { storagePath, repoHasGit, currentCommit, branchLabel, placement, lbugPath, metaDir } =
-    writeTarget;
+  const {
+    storagePath,
+    repoHasGit,
+    currentCommit,
+    checkedOutBranch,
+    branchLabel,
+    placement,
+    lbugPath,
+    metaDir,
+  } = writeTarget;
   // Content-addressed caches live once per shared store (#3352), else in the
   // flat slot shared by its branch slots (#2106 KTD7).
   const cacheRoot = writeTarget.sharedStore?.cachesDir ?? storagePath;
@@ -6081,6 +6089,7 @@ async function runFullAnalysisInner(
       // flat slot and let the next branch analyze overwrite the primary index.
       // Stays absent only when never stamped (fresh detached/non-git repo).
       branch: branchLabel ?? existingMeta?.branch,
+      ...(placement.branch && checkedOutBranch === null ? { detached: true as const } : {}),
       // Captured here (not at registration) so it travels with the
       // on-disk meta.json — sibling-clone fingerprinting works for
       // out-of-tree consumers (group-status, future tooling) without

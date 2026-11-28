@@ -628,6 +628,12 @@ export interface RepoMeta {
    */
   branch?: string;
   /**
+   * True when this slot was intentionally indexed with an explicit `--branch`
+   * label on a detached HEAD / non-git checkout so branch-ref pruning does
+   * not treat the label as a deleted branch ref.
+   */
+  detached?: true;
+  /**
    * The parse-cache chunk keys this branch's index needs (#2106 R6). The
    * parse-cache and durable parsedfile store live ONCE at the repo root and are
    * shared across branches; recording each branch's live chunk keys lets the

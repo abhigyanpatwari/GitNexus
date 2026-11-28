@@ -7,6 +7,7 @@
  * registry drop; a failed rm keeps the summary so a later clean can retry.
  */
 
+import { randomUUID } from 'crypto';
 import fs from 'fs/promises';
 import path from 'path';
 import { BRANCHES_DIR, branchSlug } from './branch-index.js';
@@ -456,7 +457,17 @@ const removeValidatedSlotDir = async (
       const preRmSlot = await classifySlotRoot(dir, preRmGate.realBranches);
       if (preRmSlot.kind === 'missing') return null;
       if (preRmSlot.kind === 'dir') {
-        await fs.rm(dir, { recursive: true, force: true });
+        // Atomically move the slot out of branches/ before recursive deletion so a
+        // file-backed analyze.lock inside `dir` is never unlinked while `dir` still exists.
+        const tomb = path.join(storagePath, `.pruning-${path.basename(dir)}-${randomUUID()}`);
+        let movedToTomb = false;
+        try {
+          await fs.rename(dir, tomb);
+          movedToTomb = true;
+        } catch (err) {
+          if (isMissingFilesystemError(err)) return null;
+        }
+        await fs.rm(movedToTomb ? tomb : dir, { recursive: true, force: true });
       } else {
         await fs.unlink(dir);
       }
@@ -491,6 +502,10 @@ export interface RemoveBranchSlotInput {
   branch: string;
   /** Slot directory to remove, or `null` for a registry-only row. */
   dir: string | null;
+  /** Fail closed on corrupt/unreadable registry.json during the locked update. */
+  strictRegistry?: boolean;
+  /** Verify the registry entry's storagePath still matches before mutating. */
+  expectedStoragePath?: string;
 }
 
 export interface RemoveBranchSlotResult {
@@ -512,7 +527,7 @@ const rmdirEmptyBranches = async (storagePath: string): Promise<boolean> => {
 export const removeBranchSlot = async (
   input: RemoveBranchSlotInput,
 ): Promise<RemoveBranchSlotResult> => {
-  const { repoPath, storagePath, branch, dir } = input;
+  const { repoPath, storagePath, branch, dir, strictRegistry, expectedStoragePath } = input;
   if (dir !== null) {
     const slotDirError = await removeValidatedSlotDir(storagePath, dir);
     if (slotDirError) return slotDirError;
@@ -522,7 +537,10 @@ export const removeBranchSlot = async (
     dir === null || isSameNormalizedPath(dir, slotDirForBranch(storagePath, branch));
   if (dropRegistry) {
     try {
-      await removeBranchIndex(repoPath, branch);
+      await removeBranchIndex(repoPath, branch, {
+        strict: strictRegistry,
+        expectedStoragePath,
+      });
     } catch (err) {
       return keepRegistryFailure(toError(err));
     }

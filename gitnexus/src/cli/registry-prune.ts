@@ -6,8 +6,11 @@
  * protocol.
  */
 
+import fs from 'node:fs/promises';
 import path from 'node:path';
 import { logger } from '../core/logger.js';
+import { branchSlotGatePath } from '../storage/analysis-slot-lock.js';
+import { BRANCHES_DIR, branchSlug } from '../storage/branch-index.js';
 import { getGitRoot, listLocalHeads } from '../storage/git.js';
 import { acquireIndexLock } from '../storage/index-lock.js';
 import {
@@ -18,7 +21,7 @@ import {
   registryPathEquals,
   type RegistryEntry,
 } from '../storage/repo-manager.js';
-import { loadMeta } from '../storage/repo-meta.js';
+import { isMissingFilesystemError, loadMeta } from '../storage/repo-meta.js';
 import {
   isDeleteCandidate,
   listStaleBranchSlots,
@@ -44,6 +47,7 @@ export interface PruneBranchesResult {
   dryRun: boolean;
   pruned: string[];
   skippedLive: string[];
+  skippedDetached?: string[];
   skippedBusy?: string[];
   failed: PruneBranchesFailure[];
   probeFailed: string[];
@@ -73,12 +77,14 @@ function emitResult(result: PruneBranchesResult, asJson: boolean): void {
   }
 
   const busyCount = result.skippedBusy?.length ?? 0;
+  const detachedCount = result.skippedDetached?.length ?? 0;
 
   if (
     !result.registered &&
     !result.error &&
     result.pruned.length === 0 &&
     result.skippedLive.length === 0 &&
+    detachedCount === 0 &&
     busyCount === 0 &&
     result.failed.length === 0 &&
     result.probeFailed.length === 0
@@ -91,6 +97,7 @@ function emitResult(result: PruneBranchesResult, asJson: boolean): void {
     !result.error &&
     result.pruned.length === 0 &&
     result.skippedLive.length === 0 &&
+    detachedCount === 0 &&
     busyCount === 0 &&
     result.failed.length === 0 &&
     result.probeFailed.length === 0
@@ -124,6 +131,11 @@ function emitResult(result: PruneBranchesResult, asJson: boolean): void {
   if (result.skippedLive.length > 0) {
     console.log(
       `Skipped ${result.skippedLive.length} live branch(es): ${result.skippedLive.join(', ')}`,
+    );
+  }
+  if (result.skippedDetached && result.skippedDetached.length > 0) {
+    console.log(
+      `Skipped ${result.skippedDetached.length} persisted detached branch label(s): ${result.skippedDetached.join(', ')}`,
     );
   }
   if (result.skippedBusy && result.skippedBusy.length > 0) {
@@ -312,54 +324,137 @@ export const pruneBranchesCommand = async (
 
   const pruned: string[] = [];
   const skippedLive: string[] = [];
+  const skippedDetached: string[] = [];
   const skippedBusy: string[] = [];
   const failed: PruneBranchesFailure[] = [];
   let incomplete = false;
   let error: string | undefined;
 
+  const isDetachedEntry = (targetEntry: RegistryEntry | undefined, branch: string): boolean =>
+    Boolean(targetEntry?.branches?.some((b) => b.branch === branch && b.detached === true));
+
   if (dryRun) {
     for (const slot of candidates) {
+      const slotMeta = slot.dir !== null ? await loadMeta(slot.dir) : null;
+      if (isDetachedEntry(entry, slot.branch) || slotMeta?.detached === true) {
+        skippedDetached.push(slot.branch);
+        continue;
+      }
       pruned.push(slot.branch);
     }
   } else {
     for (const slot of candidates) {
-      const heads = listLocalHeads(resolvedRepoPath, { scrubLocalEnv: true });
-      if (heads === null) {
-        incomplete = true;
-        error = 'heads-unavailable';
-        break;
-      }
-      if (heads.includes(slot.branch)) {
-        skippedLive.push(slot.branch);
+      const gatePath = branchSlotGatePath(storagePath, branchSlug(slot.branch));
+      const branchGate = await acquireSlotLockForPrune(gatePath);
+      if (branchGate === null) {
+        skippedBusy.push(slot.branch);
         continue;
       }
-      let slotLock: Awaited<ReturnType<typeof acquireIndexLock>> | null = null;
-      if (slot.dir !== null) {
-        slotLock = await acquireSlotLockForPrune(slot.dir);
-        if (slotLock === null) {
-          skippedBusy.push(slot.branch);
+      try {
+        // Revalidate branch existence and storage identity inside the persistent gate.
+        const heads = listLocalHeads(resolvedRepoPath, { scrubLocalEnv: true });
+        if (heads === null) {
+          incomplete = true;
+          error = 'heads-unavailable';
+          break;
+        }
+        if (heads.includes(slot.branch)) {
+          skippedLive.push(slot.branch);
           continue;
         }
-      }
-      let removed: Awaited<ReturnType<typeof removeBranchSlot>>;
-      try {
-        removed = await removeBranchSlot({
-          repoPath: resolvedRepoPath,
-          storagePath,
-          branch: slot.branch,
-          dir: slot.dir,
-        });
+
+        let freshEntries: RegistryEntry[] | null;
+        try {
+          freshEntries = await readRegistryStrictIfPresent();
+        } catch (err) {
+          incomplete = true;
+          error = err instanceof Error ? err.message : String(err);
+          break;
+        }
+        const freshEntry = findRegistryEntryByRepoPath(freshEntries ?? [], resolvedRepoPath);
+        const freshRepo = await loadRepo(resolvedRepoPath);
+        if (
+          (freshEntry &&
+            !registryPathEquals(
+              canonicalizePath(freshEntry.storagePath),
+              canonicalizePath(storagePath),
+            )) ||
+          (freshRepo &&
+            !registryPathEquals(
+              canonicalizePath(freshRepo.storagePath),
+              canonicalizePath(storagePath),
+            ))
+        ) {
+          incomplete = true;
+          error = `Storage identity changed for ${resolvedRepoPath} during prune.`;
+          break;
+        }
+
+        const expectedSlotDir =
+          slot.dir ?? path.join(storagePath, BRANCHES_DIR, branchSlug(slot.branch));
+        let dirExists = false;
+        try {
+          await fs.lstat(expectedSlotDir);
+          dirExists = true;
+        } catch (err) {
+          if (!isMissingFilesystemError(err)) {
+            failed.push({
+              branch: slot.branch,
+              error: err instanceof Error ? err.message : String(err),
+            });
+            continue;
+          }
+        }
+
+        const slotMeta = dirExists ? await loadMeta(expectedSlotDir) : null;
+        if (
+          slotMeta?.repoPath &&
+          !registryPathEquals(
+            canonicalizePath(slotMeta.repoPath),
+            canonicalizePath(resolvedRepoPath),
+          )
+        ) {
+          incomplete = true;
+          error = `Slot metadata repoPath (${slotMeta.repoPath}) does not match checkout (${resolvedRepoPath}).`;
+          break;
+        }
+        if (isDetachedEntry(freshEntry, slot.branch) || slotMeta?.detached === true) {
+          skippedDetached.push(slot.branch);
+          continue;
+        }
+
+        let slotLock: Awaited<ReturnType<typeof acquireIndexLock>> | null = null;
+        if (dirExists) {
+          slotLock = await acquireSlotLockForPrune(expectedSlotDir);
+          if (slotLock === null) {
+            skippedBusy.push(slot.branch);
+            continue;
+          }
+        }
+        let removed: Awaited<ReturnType<typeof removeBranchSlot>>;
+        try {
+          removed = await removeBranchSlot({
+            repoPath: resolvedRepoPath,
+            storagePath,
+            branch: slot.branch,
+            dir: dirExists ? expectedSlotDir : null,
+            strictRegistry: true,
+            expectedStoragePath: storagePath,
+          });
+        } finally {
+          slotLock?.release();
+        }
+        if (!removed.ok) {
+          failed.push({
+            branch: slot.branch,
+            error: removed.error?.message ?? 'Unknown error removing branch slot',
+          });
+          continue;
+        }
+        pruned.push(slot.branch);
       } finally {
-        slotLock?.release();
+        branchGate.release();
       }
-      if (!removed.ok) {
-        failed.push({
-          branch: slot.branch,
-          error: removed.error?.message ?? 'Unknown error removing branch slot',
-        });
-        continue;
-      }
-      pruned.push(slot.branch);
     }
   }
 
@@ -369,6 +464,7 @@ export const pruneBranchesCommand = async (
     dryRun,
     pruned,
     skippedLive,
+    ...(skippedDetached.length > 0 ? { skippedDetached } : {}),
     ...(skippedBusy.length > 0 ? { skippedBusy } : {}),
     failed,
     probeFailed,

@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { pruneBranchesCommand, type PruneBranchesResult } from '../../src/cli/registry-prune.js';
+import { branchSlotGatePath } from '../../src/storage/analysis-slot-lock.js';
 import { branchSlug } from '../../src/storage/branch-index.js';
 import * as gitModule from '../../src/storage/git.js';
 import { acquireIndexLock } from '../../src/storage/index-lock.js';
@@ -23,6 +24,10 @@ describe('registry prune-branches (#3332)', () => {
   let fixture: TestDBHandle;
   let savedHome: string | undefined;
   let savedGitDir: string | undefined;
+  let savedGitWorkTree: string | undefined;
+  let savedGitIndexFile: string | undefined;
+  let savedGitCommonDir: string | undefined;
+  let savedLockBackend: string | undefined;
   let savedExitCode: typeof process.exitCode;
 
   beforeEach(async () => {
@@ -30,8 +35,16 @@ describe('registry prune-branches (#3332)', () => {
     fixture = await createTempDir('gitnexus-reg-prune-repo-');
     savedHome = process.env.GITNEXUS_HOME;
     savedGitDir = process.env.GIT_DIR;
+    savedGitWorkTree = process.env.GIT_WORK_TREE;
+    savedGitIndexFile = process.env.GIT_INDEX_FILE;
+    savedGitCommonDir = process.env.GIT_COMMON_DIR;
+    savedLockBackend = process.env.GITNEXUS_INDEX_LOCK_BACKEND;
     savedExitCode = process.exitCode;
     process.env.GITNEXUS_HOME = home.dbPath;
+    delete process.env.GIT_DIR;
+    delete process.env.GIT_WORK_TREE;
+    delete process.env.GIT_INDEX_FILE;
+    delete process.env.GIT_COMMON_DIR;
     process.exitCode = undefined;
   });
 
@@ -41,6 +54,14 @@ describe('registry prune-branches (#3332)', () => {
     else process.env.GITNEXUS_HOME = savedHome;
     if (savedGitDir === undefined) delete process.env.GIT_DIR;
     else process.env.GIT_DIR = savedGitDir;
+    if (savedGitWorkTree === undefined) delete process.env.GIT_WORK_TREE;
+    else process.env.GIT_WORK_TREE = savedGitWorkTree;
+    if (savedGitIndexFile === undefined) delete process.env.GIT_INDEX_FILE;
+    else process.env.GIT_INDEX_FILE = savedGitIndexFile;
+    if (savedGitCommonDir === undefined) delete process.env.GIT_COMMON_DIR;
+    else process.env.GIT_COMMON_DIR = savedGitCommonDir;
+    if (savedLockBackend === undefined) delete process.env.GITNEXUS_INDEX_LOCK_BACKEND;
+    else process.env.GITNEXUS_INDEX_LOCK_BACKEND = savedLockBackend;
     process.exitCode = savedExitCode;
     await fixture.cleanup();
     await home.cleanup();
@@ -426,28 +447,134 @@ describe('registry prune-branches (#3332)', () => {
     }
   });
 
-  it('holds the slot index lock across removeBranchSlot until deletion completes', async () => {
+  it('holds the slot index lock across atomic slot rename before recursive removal', async () => {
+    process.env.GITNEXUS_INDEX_LOCK_BACKEND = 'file';
     const { repo, dirs } = await seedBranches({
       deleted: ['feat/held'],
       live: [],
     });
     const slotDir = dirs['feat/held'];
     let observedLockContention = false;
-    const origRm = fs.rm.bind(fs);
-    vi.spyOn(fs, 'rm').mockImplementation(async (target, opts) => {
-      if (path.resolve(String(target)) === path.resolve(slotDir)) {
+    let renamedTomb: string | null = null;
+    const origRename = fs.rename.bind(fs);
+    vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (path.resolve(String(from)) === path.resolve(slotDir)) {
         await expect(acquireIndexLock(slotDir, { timeoutMs: 1, sweep: false })).rejects.toThrow();
         observedLockContention = true;
+        renamedTomb = String(to);
       }
-      return origRm(target, opts);
+      return origRename(from, to);
     });
     vi.spyOn(console, 'log').mockImplementation(() => {});
 
     const result = await pruneBranchesCommand({ repo, json: true });
 
     expect(observedLockContention).toBe(true);
+    expect(renamedTomb).not.toBeNull();
     expect(result.pruned).toEqual(['feat/held']);
     expect(process.exitCode).toBeUndefined();
     await expect(fs.access(slotDir)).rejects.toThrow();
+    if (renamedTomb) {
+      await expect(fs.access(renamedTomb)).rejects.toThrow();
+    }
+  });
+
+  it('skips intentionally persisted detached labels while pruning stale branch refs', async () => {
+    const { repo, storagePath, dirs } = await seedBranches({
+      deleted: ['feat/stale-ref'],
+      live: [],
+    });
+    const detachedLabel = 'release/detached-snapshot';
+    const detachedDir = path.join(storagePath, 'branches', branchSlug(detachedLabel));
+    const detachedMeta: RepoMeta = {
+      repoPath: repo,
+      lastCommit: 'bbb',
+      indexedAt: new Date().toISOString(),
+      branch: detachedLabel,
+      detached: true,
+    };
+    await saveMeta(detachedDir, detachedMeta);
+    await registerRepo(repo, detachedMeta, { branch: detachedLabel });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    const result = await pruneBranchesCommand({ repo, json: true });
+
+    expect(result.pruned).toEqual(['feat/stale-ref']);
+    expect(result.skippedDetached).toEqual([detachedLabel]);
+    expect(process.exitCode).toBeUndefined();
+    await expect(fs.access(dirs['feat/stale-ref'])).rejects.toThrow();
+    await expect(fs.access(detachedDir)).resolves.toBeUndefined();
+    const entries = await listRegisteredRepos();
+    expect(entries[0]?.branches?.map((b) => b.branch)).toEqual([detachedLabel]);
+  });
+
+  it('skips a registry-only slot when its persistent branch gate lock is held', async () => {
+    const { repo, storagePath, dirs } = await seedBranches({
+      deleted: ['feat/reg-only-busy'],
+      live: [],
+    });
+    await fs.rm(dirs['feat/reg-only-busy'], { recursive: true, force: true });
+    const gatePath = branchSlotGatePath(storagePath, branchSlug('feat/reg-only-busy'));
+    const gateLock = await acquireIndexLock(gatePath, { timeoutMs: 100, sweep: false });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+    try {
+      const result = await pruneBranchesCommand({ repo, json: true });
+
+      expect(result.pruned).toEqual([]);
+      expect(result.skippedBusy).toEqual(['feat/reg-only-busy']);
+      expect(process.exitCode).toBe(1);
+      const entries = await listRegisteredRepos();
+      expect(entries[0]?.branches?.map((b) => b.branch)).toContain('feat/reg-only-busy');
+    } finally {
+      gateLock.release();
+    }
+  });
+
+  it('fails closed during locked registry update if registry.json is corrupted concurrently', async () => {
+    const { repo, dirs } = await seedBranches({
+      deleted: ['feat/concurrent-corrupt'],
+      live: [],
+    });
+    const registryFile = path.join(home.dbPath, 'registry.json');
+    const origRename = fs.rename.bind(fs);
+    vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      const res = await origRename(from, to);
+      if (path.resolve(String(from)) === path.resolve(dirs['feat/concurrent-corrupt'])) {
+        await fs.writeFile(registryFile, '{corrupt-concurrent', 'utf8');
+      }
+      return res;
+    });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    const result = await pruneBranchesCommand({ repo, json: true });
+
+    expect(result.pruned).toEqual([]);
+    expect(result.failed).toHaveLength(1);
+    expect(result.failed[0]?.branch).toBe('feat/concurrent-corrupt');
+    expect(process.exitCode).toBe(1);
+  });
+
+  it('prunes the target repo even when process.env.GIT_DIR points to another repository', async () => {
+    const otherHandle = await createTempDir('gitnexus-reg-prune-other-');
+    try {
+      initGitRepo(otherHandle.dbPath);
+      await fs.writeFile(path.join(otherHandle.dbPath, 'other.ts'), 'export const o = 1;\n');
+      commitAll(otherHandle.dbPath, 'other-init');
+      const { repo, dirs } = await seedBranches({
+        deleted: ['feat/env-isolated'],
+        live: [],
+      });
+      process.env.GIT_DIR = path.join(otherHandle.dbPath, '.git');
+      vi.spyOn(console, 'log').mockImplementation(() => {});
+
+      const result = await pruneBranchesCommand({ repo, json: true });
+
+      expect(result.pruned).toEqual(['feat/env-isolated']);
+      expect(result.skippedLive).toEqual([]);
+      expect(process.exitCode).toBeUndefined();
+      await expect(fs.access(dirs['feat/env-isolated'])).rejects.toThrow();
+    } finally {
+      await otherHandle.cleanup();
+    }
   });
 });
