@@ -70,6 +70,18 @@ function createGitCheckout(name: string) {
 }
 
 describe('analyze --all', () => {
+  it.each([
+    ['GITNEXUS_STORAGE_PATH', ''],
+    ['GITNEXUS_STORAGE_PATH', '   '],
+    ['GITNEXUS_STORAGE_ROOT', ''],
+    ['GITNEXUS_STORAGE_ROOT', '   '],
+  ])('rejects a blank %s override (%j) before reading the registry', (variable, value) => {
+    const result = runAnalyzeWithEnv({ [variable]: value }, '--all');
+    expect(result.status).toBe(1);
+    expect(result.stderr).toContain('Omit the path and unset');
+    expect(result.stderr).toContain(variable);
+  });
+
   it('reports an empty registry', () => {
     const result = analyzeAll();
     expect(result.status).toBe(0);
