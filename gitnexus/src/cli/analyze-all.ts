@@ -48,8 +48,8 @@ export async function analyzeAllCommand(
   }
   if (
     inputPath !== undefined ||
-    process.env[STORAGE_PATH_ENV]?.trim() ||
-    process.env[STORAGE_ROOT_ENV]?.trim()
+    process.env[STORAGE_PATH_ENV] !== undefined ||
+    process.env[STORAGE_ROOT_ENV] !== undefined
   ) {
     process.stderr.write(
       `  --all uses registered repository paths and storage. Omit the path and unset ${STORAGE_PATH_ENV} and ${STORAGE_ROOT_ENV}.\n`,
