@@ -377,6 +377,12 @@ export function applyPythonCaptureSideChannel(parsed: ParsedFile): void {
     return;
   }
   applyPythonSubtypeDispatchSideChannel({ ...parsed, captureSideChannel: data.subtypeDispatch });
+  if (Array.isArray(data.resourceLifetimes))
+    lifetimesByFile.set(parsed.filePath, [...data.resourceLifetimes]);
+  if (Array.isArray(data.cleanupDeclarations))
+    cleanupDeclarationsByFile.set(parsed.filePath, [...data.cleanupDeclarations]);
+  if (Array.isArray(data.cleanupWrites?.writes) && Array.isArray(data.cleanupWrites?.assignments))
+    cleanupWritesByFile.set(parsed.filePath, data.cleanupWrites);
 
   const facts = new Map<string, PythonModuleAccessorFact>();
   for (const fact of Array.isArray(data.moduleAccessors) ? data.moduleAccessors : []) {

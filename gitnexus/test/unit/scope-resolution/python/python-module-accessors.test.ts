@@ -255,6 +255,36 @@ describe('Python module accessor capture facts', () => {
     expect(collectPythonSubtypeDispatchSideChannel('accessors.py')).toBeUndefined();
   });
 
+  it('round-trips cleanup declarations, generator sites, and writes independently of later captures', () => {
+    const filePath = 'lifetime.py';
+    capture(
+      [
+        'class Resource:',
+        '    def close(self):',
+        '        self.closed = True',
+        'def dependency():',
+        '    resource = Resource()',
+        '    try:',
+        '        yield resource',
+        '    finally:',
+        '        resource.close()',
+        'Resource.close = replacement',
+      ].join('\n'),
+      filePath,
+    );
+    const saved = structuredClone(snapshot(filePath)!);
+    expect(saved.cleanupDeclarations?.length).toBeGreaterThan(0);
+    expect(saved.resourceLifetimes).toHaveLength(1);
+    expect(saved.cleanupWrites?.writes).toHaveLength(1);
+    emitPythonScopeCaptures('', filePath);
+    expect(snapshot(filePath)).toBeUndefined();
+    pythonScopeResolver.applyCaptureSideChannel!({
+      filePath,
+      captureSideChannel: saved,
+    } as ParsedFile);
+    expect(snapshot(filePath)).toEqual(saved);
+  });
+
   it.each([
     undefined,
     null,
