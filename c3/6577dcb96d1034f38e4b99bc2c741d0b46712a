@@ -1,0 +1,29 @@
+gitnexus/src/cli/tool.ts
+  s_ed262e75b4642e::t_51c904a29e86b4 254-256
+gitnexus/test/unit/trace-cli.test.ts
+  s_93ee8e19c3dc97::t_ea9c45a9b189c0 151,169-177
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "c36577dcb96d1034f38e4b99bc2c741d0b46712a",
+  "prompts": {},
+  "sessions": {
+    "s_93ee8e19c3dc97": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a22283-8cfa-7022-9458-6a471fce3f38",
+        "model": "unknown"
+      },
+      "human_author": "Abhinav Pandey <abhinavpandey1230@gmail.com>"
+    },
+    "s_ed262e75b4642e": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a2227e-3529-72d1-abb7-403d8bcf32f0",
+        "model": "unknown"
+      },
+      "human_author": "Abhinav Pandey <abhinavpandey1230@gmail.com>"
+    }
+  }
+}
