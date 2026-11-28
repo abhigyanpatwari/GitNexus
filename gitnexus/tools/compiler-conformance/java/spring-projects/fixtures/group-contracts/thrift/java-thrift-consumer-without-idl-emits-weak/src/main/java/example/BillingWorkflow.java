@@ -21,4 +21,44 @@ class BillingWorkflow {
     orderClient.wait(1L, 0);
     donations.toString("verbose");
   }
+
+  void iterate() {
+    for (LocalConnection orderClient : orderClient.Items()) {
+      orderClient.LocalClose();
+    }
+  }
+
+  void openResources() {
+    try (LocalConnection orderClient = connect(); LocalConnection next = orderClient.LocalNext()) {
+      orderClient.LocalExchange();
+    } catch (Exception failure) {
+      orderClient.Recover();
+    } finally {
+      orderClient.AfterTry();
+    }
+  }
+
+  void catchFailure() {
+    try {
+      connect();
+    } catch (Exception orderClient) {
+      orderClient.getMessage();
+    }
+    orderClient.AfterCatch();
+  }
+
+  void registerHandlers() {
+    handlers.forEach(orderClient -> {
+      orderClient.LocalReset();
+      this.orderClient.LambdaRpc();
+    });
+    pairs.forEach((id, orderClient) -> orderClient.LocalPair());
+  }
+
+  void useLocalRecord() {
+    record Audit(AuditService.Client orderClient) {
+      void run() { this.orderClient.Inspect(); }
+    }
+    orderClient.AfterRecord();
+  }
 }

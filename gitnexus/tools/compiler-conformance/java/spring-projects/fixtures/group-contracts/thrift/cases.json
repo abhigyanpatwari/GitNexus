@@ -579,6 +579,132 @@
           "source": "java_thrift_consumer_weak",
           "extractionStrategy": "source_scan"
         }
+      },
+      {
+        "contractId": "thrift::OrderService/Items",
+        "type": "thrift",
+        "role": "consumer",
+        "symbolUid": "source-scan::thrift::consumer::OrderService/Items::src/main/java/example/BillingWorkflow.java::orderClient.Items",
+        "symbolRef": {
+          "filePath": "src/main/java/example/BillingWorkflow.java",
+          "name": "orderClient.Items"
+        },
+        "symbolName": "orderClient.Items",
+        "confidence": 0.45,
+        "meta": {
+          "service": "OrderService",
+          "method": "Items",
+          "source": "java_thrift_consumer_weak",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
+        "contractId": "thrift::OrderService/Recover",
+        "type": "thrift",
+        "role": "consumer",
+        "symbolUid": "source-scan::thrift::consumer::OrderService/Recover::src/main/java/example/BillingWorkflow.java::orderClient.Recover",
+        "symbolRef": {
+          "filePath": "src/main/java/example/BillingWorkflow.java",
+          "name": "orderClient.Recover"
+        },
+        "symbolName": "orderClient.Recover",
+        "confidence": 0.45,
+        "meta": {
+          "service": "OrderService",
+          "method": "Recover",
+          "source": "java_thrift_consumer_weak",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
+        "contractId": "thrift::OrderService/AfterTry",
+        "type": "thrift",
+        "role": "consumer",
+        "symbolUid": "source-scan::thrift::consumer::OrderService/AfterTry::src/main/java/example/BillingWorkflow.java::orderClient.AfterTry",
+        "symbolRef": {
+          "filePath": "src/main/java/example/BillingWorkflow.java",
+          "name": "orderClient.AfterTry"
+        },
+        "symbolName": "orderClient.AfterTry",
+        "confidence": 0.45,
+        "meta": {
+          "service": "OrderService",
+          "method": "AfterTry",
+          "source": "java_thrift_consumer_weak",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
+        "contractId": "thrift::OrderService/AfterCatch",
+        "type": "thrift",
+        "role": "consumer",
+        "symbolUid": "source-scan::thrift::consumer::OrderService/AfterCatch::src/main/java/example/BillingWorkflow.java::orderClient.AfterCatch",
+        "symbolRef": {
+          "filePath": "src/main/java/example/BillingWorkflow.java",
+          "name": "orderClient.AfterCatch"
+        },
+        "symbolName": "orderClient.AfterCatch",
+        "confidence": 0.45,
+        "meta": {
+          "service": "OrderService",
+          "method": "AfterCatch",
+          "source": "java_thrift_consumer_weak",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
+        "contractId": "thrift::OrderService/LambdaRpc",
+        "type": "thrift",
+        "role": "consumer",
+        "symbolUid": "source-scan::thrift::consumer::OrderService/LambdaRpc::src/main/java/example/BillingWorkflow.java::orderClient.LambdaRpc",
+        "symbolRef": {
+          "filePath": "src/main/java/example/BillingWorkflow.java",
+          "name": "orderClient.LambdaRpc"
+        },
+        "symbolName": "orderClient.LambdaRpc",
+        "confidence": 0.45,
+        "meta": {
+          "service": "OrderService",
+          "method": "LambdaRpc",
+          "source": "java_thrift_consumer_weak",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
+        "contractId": "thrift::OrderService/AfterRecord",
+        "type": "thrift",
+        "role": "consumer",
+        "symbolUid": "source-scan::thrift::consumer::OrderService/AfterRecord::src/main/java/example/BillingWorkflow.java::orderClient.AfterRecord",
+        "symbolRef": {
+          "filePath": "src/main/java/example/BillingWorkflow.java",
+          "name": "orderClient.AfterRecord"
+        },
+        "symbolName": "orderClient.AfterRecord",
+        "confidence": 0.45,
+        "meta": {
+          "service": "OrderService",
+          "method": "AfterRecord",
+          "source": "java_thrift_consumer_weak",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
+        "contractId": "thrift::AuditService/Inspect",
+        "type": "thrift",
+        "role": "consumer",
+        "symbolUid": "source-scan::thrift::consumer::AuditService/Inspect::src/main/java/example/BillingWorkflow.java::orderClient.Inspect",
+        "symbolRef": {
+          "filePath": "src/main/java/example/BillingWorkflow.java",
+          "name": "orderClient.Inspect"
+        },
+        "symbolName": "orderClient.Inspect",
+        "confidence": 0.45,
+        "meta": {
+          "service": "AuditService",
+          "method": "Inspect",
+          "source": "java_thrift_consumer_weak",
+          "extractionStrategy": "source_scan"
+        }
       }
     ]
   },

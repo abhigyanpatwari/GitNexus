@@ -15,6 +15,12 @@ const JAVA_TYPE_BODIES = new Set([
   'interface_body',
   'annotation_type_body',
 ]);
+const LOCAL_VARIABLE_SCOPES = new Set([
+  'block',
+  'constructor_body',
+  'for_statement',
+  'switch_block',
+]);
 const OBJECT_METHOD_ARITIES = new Map([
   ['clone', [0]],
   ['equals', [1]],
@@ -30,7 +36,7 @@ const OBJECT_METHOD_ARITIES = new Map([
 interface VariableBinding {
   service: ServiceTypeMatch | null;
   scope: Parser.SyntaxNode;
-  declarationEnd: number;
+  visibleFrom: number;
 }
 
 interface ServiceTypeMatch {
@@ -45,27 +51,25 @@ const VARIABLE_PATTERNS = compilePatterns({
     {
       meta: {},
       query: `
-        (field_declaration
-          type: (_) @type
-          declarator: (variable_declarator
-            name: (identifier) @var))
-      `,
-    },
-    {
-      meta: {},
-      query: `
-        (local_variable_declaration
-          type: (_) @type
-          declarator: (variable_declarator
-            name: (identifier) @var))
-      `,
-    },
-    {
-      meta: {},
-      query: `
-        (formal_parameter
-          type: (_) @type
-          name: (identifier) @var)
+        [
+          (field_declaration
+            type: (_) @type
+            declarator: (variable_declarator name: (identifier) @var))
+          (local_variable_declaration
+            type: (_) @type
+            declarator: (variable_declarator name: (identifier) @var))
+          (formal_parameter type: (_) @type name: (identifier) @var)
+          (spread_parameter (variable_declarator name: (identifier) @var))
+          (enhanced_for_statement type: (_) @type name: (identifier) @var)
+          (try_with_resources_statement
+            resources: (resource_specification
+              (resource type: (_) @type name: (identifier) @var)))
+          (catch_clause (catch_formal_parameter name: (identifier) @var))
+          (lambda_expression parameters: [
+            (identifier) @var
+            (inferred_parameters (identifier) @var)
+          ])
+        ] @declaration
       `,
     },
   ],
@@ -174,28 +178,31 @@ function bindingScope(
   nameEnd: number,
 ): {
   scope: Parser.SyntaxNode;
-  declarationEnd: number;
+  visibleFrom: number;
 } | null {
-  if (declaration.type === 'field_declaration') {
-    const body = nearestAncestor(declaration, JAVA_TYPE_BODIES);
-    return body ? { scope: body, declarationEnd: 0 } : null;
+  const parent = declaration.parent;
+  const owner = parent?.type === 'formal_parameters' ? parent.parent : declaration;
+  let scope: Parser.SyntaxNode | null | undefined;
+  switch (declaration.type) {
+    case 'field_declaration':
+      scope = nearestAncestor(declaration, JAVA_TYPE_BODIES);
+      break;
+    case 'local_variable_declaration':
+      scope = nearestAncestor(declaration, LOCAL_VARIABLE_SCOPES);
+      break;
+    default:
+      // This also selects the record class body for its component fields.
+      scope = owner?.childForFieldName('body');
+      break;
   }
-
-  if (declaration.type === 'formal_parameter') {
-    const callable = nearestAncestor(
-      declaration,
-      new Set(['method_declaration', 'constructor_declaration', 'lambda_expression']),
-    );
-    if (!callable) return null;
-    return { scope: callable, declarationEnd: 0 };
-  }
-
-  const block = nearestAncestor(
-    declaration,
-    new Set(['block', 'constructor_body', 'for_statement', 'switch_block']),
-  );
-  if (!block) return null;
-  return { scope: block, declarationEnd: nameEnd };
+  if (!scope) return null;
+  // Resources are visible in later resource initializers, but never in catch or finally.
+  const visibleFrom =
+    declaration.type === 'local_variable_declaration' ||
+    declaration.type === 'try_with_resources_statement'
+      ? nameEnd
+      : scope.startIndex;
+  return { scope, visibleFrom };
 }
 
 function serviceFromFieldAnnotations(
@@ -227,17 +234,16 @@ function collectVariableBindings(tree: Parser.Tree): ReadonlyMap<string, Variabl
 
   const bindings = new Map<string, VariableBinding[]>();
   for (const match of runCompiledPatterns(VARIABLE_PATTERNS, tree)) {
-    const typeNode = match.captures.type;
-    const varNode = match.captures.var;
-    const declaration = typeNode?.parent;
+    const { declaration, type: typeNode, var: varNode } = match.captures;
     if (!declaration || !varNode) continue;
     const scope = bindingScope(declaration, varNode.endIndex);
     if (!scope) continue;
     // Keep unrecognized declarations so they can shadow an outer client.
+    const typeText = typeNode?.text ?? '';
     const service =
-      serviceFromType(typeNode.text) ??
+      serviceFromType(typeText) ??
       (declaration.type === 'field_declaration'
-        ? serviceFromFieldAnnotations(declaration, typeNode.text, imports)
+        ? serviceFromFieldAnnotations(declaration, typeText, imports)
         : null);
     const name = varNode.text;
     const binding = { ...scope, service };
@@ -258,14 +264,13 @@ function resolveServiceForReceiver(
   const candidates = bindings.filter(
     (binding) =>
       (!explicitThis || binding.scope.id === receiverBody?.id) &&
-      binding.scope.startIndex <= callStart &&
-      callStart < binding.scope.endIndex &&
-      binding.declarationEnd <= callStart,
+      binding.visibleFrom <= callStart &&
+      callStart < binding.scope.endIndex,
   );
   candidates.sort((a, b) => {
-    const aSize = a.scope.endIndex - a.scope.startIndex;
-    const bSize = b.scope.endIndex - b.scope.startIndex;
-    return aSize - bSize || b.declarationEnd - a.declarationEnd;
+    const aSize = a.scope.endIndex - a.visibleFrom;
+    const bSize = b.scope.endIndex - b.visibleFrom;
+    return aSize - bSize || b.visibleFrom - a.visibleFrom;
   });
   return candidates[0]?.service ?? null;
 }
