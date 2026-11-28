@@ -150,6 +150,59 @@ freshness still has its runner-identity receipt. Intentional wire-format
 versions, including the V8 envelope and receiver-chain codec, retain their
 own compatibility rules. Preserve those checks when changing a format.
 
+## SonarQube Cloud and test coverage
+
+SonarQube Cloud Automatic Analysis scans pushes to `main` and pull requests, including forks and documentation changes. Sonar's GitHub App publishes **SonarCloud Code Analysis** as soon as it finishes. CI Gate requires a successful result for the PR's current commit. The verification job uses only GitHub's read-only Checks permission. PR jobs need no Sonar credential.
+
+GitHub Actions enforces the Vitest thresholds for each package selected by the CI plan. The coverage merge job publishes the package-relative reports in the **lcov** artifact, including when Vitest produces reports for a failed threshold.
+
+To migrate the project, a SonarQube Cloud project administrator should apply the scope settings below and enable **Automatic Analysis** in the project. Push a commit to the migration PR and verify the app's check before merging. Analyses from the old CI scanner will fail while both methods are enabled. [GitNexus analysis settings](https://sonarcloud.io/project/analysis_method?id=abhigyanpatwari_GitNexus) · [Automatic Analysis documentation](https://docs.sonarsource.com/sonarqube-cloud/analyzing-source-code/automatic-analysis)
+
+After the first successful check, a GitHub repository administrator can require **SonarCloud Code Analysis** on `main` with **SonarQube Cloud** as its expected GitHub App. This enforces the app's result even for PRs that edit CI Gate.
+
+After cutover, revoke any retired GitNexus analysis tokens in SonarQube Cloud and remove their copies from GitHub. If GitNexus was the last project using **Secretless analysis for GitHub Actions**, turn it off in the Sonar organization settings to close the old OIDC exchange. [SonarSource authentication prerequisites](https://github.com/SonarSource/sonarqube-auth-action#1-prerequisites)
+
+<details>
+<summary>Project settings for file and duplication exclusions</summary>
+
+Under **Administration → General Settings → Analysis Scope**, enter each pattern separately. The source exclusions keep grammar loaders and build definitions in scope while omitting generated and vendored code.
+
+**Source File Exclusions**
+
+```text
+**/fixtures/**
+**/__snapshots__/**
+gitnexus/vendor/tree-sitter-*/src/**
+gitnexus/vendor/tree-sitter-*/grammar.js
+gitnexus/vendor/tree-sitter-*/bindings/node/binding.cc
+gitnexus/vendor/**/prebuilds/**
+gitnexus/vendor/**/*.wasm
+gitnexus/prebuilds/**
+gitnexus/vendor/leiden/**
+gitnexus-web/src/vendor/leiden/*.js
+gitnexus/bench/**/results/**
+Documentation/docs-asset/*.png
+.history/**
+```
+
+**Duplication Exclusions**
+
+```text
+**/test/**
+**/tests/**
+gitnexus-web/e2e/**
+**/*.test.*
+**/*.spec.*
+**/test_*.py
+gitnexus-cursor-integration/hooks/hook-lock.cjs
+gitnexus-cursor-integration/hooks/registry-query.cjs
+gitnexus-factory-plugin/hooks/hook-lock.js
+gitnexus-factory-plugin/hooks/registry-query.cjs
+gitnexus-factory-plugin/hooks/hook-db-lock-probe.cjs
+```
+
+</details>
+
 ## GitHub Actions — Concurrency Convention
 
 Every workflow under `.github/workflows/` MUST declare a top-level `concurrency:` block using this convention:

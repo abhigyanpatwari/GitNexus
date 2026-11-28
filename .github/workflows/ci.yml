@@ -68,20 +68,6 @@ jobs:
       contents: read
       actions: read
 
-  sonar:
-    name: SonarQube
-    needs: [plan, tests]
-    if: >-
-      !cancelled() && github.event_name == 'pull_request' &&
-      github.event.pull_request.head.repo.full_name == github.repository && fromJSON(needs.plan.outputs.checks || '{}').run.quality
-    uses: ./.github/workflows/sonarqube.yml
-    with:
-      packages: ${{ toJSON(fromJSON(needs.plan.outputs.checks).packages) }}
-    permissions:
-      actions: read
-      contents: read
-      id-token: write
-
   e2e:
     needs: plan
     uses: ./.github/workflows/ci-e2e.yml
@@ -171,10 +157,12 @@ jobs:
   # Single required check for branch protection.
   ci-status:
     name: CI Gate
-    needs: [plan, quality, tests, e2e, sonar]
+    needs: [plan, quality, tests, e2e]
     if: always()
     runs-on: ubuntu-latest
-    timeout-minutes: 5
+    timeout-minutes: 50
+    permissions:
+      checks: read
     steps:
       - name: Check all jobs passed
         shell: bash
@@ -191,22 +179,15 @@ jobs:
           TESTS: ${{ needs.tests.result }}
           E2E: ${{ needs.e2e.result }}
           E2E_REQUIRED: ${{ fromJSON(needs.plan.outputs.checks || '{}').run.browser }}
-          SONAR: ${{ needs.sonar.result }}
           PLAN_RESULT: ${{ needs.plan.result }}
           PLAN_AVAILABLE: ${{ needs.plan.outputs.checks != '' }}
           QUALITY_REQUIRED: ${{ fromJSON(needs.plan.outputs.checks || '{}').run.quality || fromJSON(needs.plan.outputs.checks || '{}').run.cli || fromJSON(needs.plan.outputs.checks || '{}').run.web || fromJSON(needs.plan.outputs.checks || '{}').run.workflows }}
-          SONAR_REQUIRED: ${{ github.event_name == 'pull_request' && github.event.pull_request.head.repo.full_name == github.repository && fromJSON(needs.plan.outputs.checks || '{}').run.quality }}
         run: |
           echo "Quality:        $QUALITY"
           echo "Tests:          $TESTS"
           echo "E2E:            $E2E"
-          echo "SonarQube:      $SONAR"
           if [[ "$PLAN_RESULT" != success || "$PLAN_AVAILABLE" != true ]]; then
             echo "::error::Select CI checks finished with $PLAN_RESULT (plan available: $PLAN_AVAILABLE)."
-            exit 1
-          fi
-          if [[ "$SONAR_REQUIRED" == true && "$SONAR" != success ]]; then
-            echo "::error::SonarQube analysis was required and finished with $SONAR"
             exit 1
           fi
           # A failed `abi-assert` job (#1922) inside the tests reusable
@@ -221,3 +202,36 @@ jobs:
             echo "::error::E2E job failed"
             exit 1
           fi
+      - name: Require SonarQube Cloud quality gate
+        if: github.event_name == 'pull_request'
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9.0.0
+        with:
+          retries: 2
+          script: |
+            const { head, number } = context.payload.pull_request;
+            const appId = 12526; // SonarQube Cloud's GitHub App
+            const checkName = 'SonarCloud Code Analysis';
+            const project = 'abhigyanpatwari_GitNexus';
+            const deadline = Date.now() + 45 * 60_000;
+            core.info(`Waiting for ${checkName} on PR #${number} at ${head.sha}.`);
+            do {
+              const runs = await github.paginate(github.rest.checks.listForRef, {
+                ...context.repo, ref: head.sha, app_id: appId, check_name: checkName,
+                filter: 'all', per_page: 100,
+              });
+              for (const run of runs.sort((a, b) => b.id - a.id)) {
+                if (run.app?.id !== appId || run.name !== checkName || run.head_sha !== head.sha) continue;
+                const url = URL.parse(run.details_url);
+                const params = url?.origin === 'https://sonarcloud.io' ? url.searchParams : null;
+                const key = params?.get('id');
+                const pr = params?.get('pullRequest');
+                if ((key && key !== project) || (pr && pr !== String(number))) continue;
+                // A new run may acquire its PR link later. Never fall back to an older success.
+                if (!key || !pr || run.status !== 'completed') break;
+                core.info(`SonarQube Cloud reported ${run.conclusion} for PR #${number}.`);
+                if (run.conclusion !== 'success') core.setFailed(`SonarQube Cloud reported ${run.conclusion}.`);
+                return;
+              }
+              await new Promise(resolve => setTimeout(resolve, 30_000));
+            } while (Date.now() < deadline);
+            core.setFailed(`No completed SonarQube Cloud check for PR #${number} at ${head.sha}. Verify Automatic Analysis in the project's Analysis Method settings.`);
