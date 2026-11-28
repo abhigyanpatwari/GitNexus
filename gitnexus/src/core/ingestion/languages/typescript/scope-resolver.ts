@@ -22,7 +22,7 @@ import { canonicalizeEcmaWorkspaceBindings } from './canonicalize-bindings.js';
 import { tsQualifiedTypeLookupSpelling } from './interpret.js';
 import { simpleKey } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { typescriptProvider } from '../typescript.js';
+import { typescriptProvider, javascriptProvider } from '../typescript.js';
 import {
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
   typescriptModuleExports,
@@ -122,6 +122,7 @@ const typescriptScopeResolver: ScopeResolver = {
     collectJsFamilyScopeContextPaths({
       resolveImportTarget: typescriptScopeResolver.resolveImportTarget,
       provider: typescriptProvider,
+      siblingProvider: javascriptProvider,
       siblingLanguage: SupportedLanguages.JavaScript,
       ...options,
     }),

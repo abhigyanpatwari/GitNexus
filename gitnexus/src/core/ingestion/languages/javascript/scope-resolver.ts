@@ -39,7 +39,7 @@ import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js
 import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { canonicalizeEcmaWorkspaceBindings } from '../typescript/canonicalize-bindings.js';
-import { javascriptProvider } from '../typescript.js';
+import { javascriptProvider, typescriptProvider } from '../typescript.js';
 import { jsMergeBindings } from './merge-bindings.js';
 import { jsArityCompatibility } from './arity.js';
 import { makeJsResolveImportTarget } from './import-target.js';
@@ -85,6 +85,7 @@ const javascriptScopeResolver: ScopeResolver = {
     collectJsFamilyScopeContextPaths({
       resolveImportTarget: javascriptScopeResolver.resolveImportTarget,
       provider: javascriptProvider,
+      siblingProvider: typescriptProvider,
       siblingLanguage: SupportedLanguages.TypeScript,
       ...options,
     }),

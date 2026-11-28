@@ -30,8 +30,16 @@ import type { ScopeResolver } from '../scope-resolution/contract/scope-resolver.
 export interface JsFamilyScopeContextOptions {
   /** The provider's own `resolveImportTarget` (memoized per pass). */
   readonly resolveImportTarget: ScopeResolver['resolveImportTarget'];
-  /** The provider's language provider, for fallback extraction. */
+  /** The pass's own language provider, for fallback extraction of primary-language files. */
   readonly provider: LanguageProvider;
+  /**
+   * The sibling language's provider, for fallback extraction of sibling
+   * files. A queued barrel must be extracted with its own language's
+   * provider: the pass's provider parses the primary language, and
+   * extracting a sibling file with it misparses typed syntax (or fails
+   * outright), so the barrel's re-export targets never surface (#4252).
+   */
+  readonly siblingProvider: LanguageProvider;
   /** The sibling language to pull in (TypeScript pulls JavaScript and vice versa). */
   readonly siblingLanguage: SupportedLanguages.TypeScript | SupportedLanguages.JavaScript;
   readonly primaryFilePaths: readonly string[];
@@ -53,6 +61,7 @@ export function collectJsFamilyScopeContextPaths(
   const {
     resolveImportTarget,
     provider,
+    siblingProvider,
     siblingLanguage,
     primaryFilePaths,
     preExtractedByPath,
@@ -79,7 +88,12 @@ export function collectJsFamilyScopeContextPaths(
     if (parsed === undefined) {
       const source = entryFileContents.get(current);
       if (source !== undefined) {
-        parsed = extractParsedFile(provider, source, current);
+        // Extract with the file's own language's provider: a sibling file
+        // (e.g. a JS barrel reached from the TS pass) must not be parsed
+        // with the pass's provider.
+        const fileProvider =
+          getLanguageFromFilename(current) === siblingLanguage ? siblingProvider : provider;
+        parsed = extractParsedFile(fileProvider, source, current);
         if (parsed !== undefined) fallbackParsed.set(current, parsed);
       }
     }

@@ -432,7 +432,7 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
           await loadStoreFor(new Set(primaryFilePaths));
           // Context-expanding providers (e.g. Vue) need every primary file's
           // source up front for the closure hook, so load it all.
-          const entryFileContents = await readFileContents(ctx.repoPath, primaryFilePaths);
+          let entryFileContents = await readFileContents(ctx.repoPath, primaryFilePaths);
           scopeFilePaths = provider.collectScopeContextPaths({
             primaryFilePaths,
             preExtractedByPath,
@@ -440,11 +440,48 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
             allScannedPaths,
             resolutionConfig,
           });
-          // Read only the extra context files (TS/JS etc.) not already loaded.
-          const extraPaths = [...scopeFilePaths].filter((p) => !entryFileContents.has(p));
-          const extraContents = await readFileContents(ctx.repoPath, extraPaths);
-          contents = new Map([...entryFileContents, ...extraContents]);
-          await loadStoreFor(new Set(extraPaths));
+          // The hook can only trace through files it can read — a ParsedFile
+          // in `preExtractedByPath` or source in `entryFileContents`. A file
+          // the hook just discovered (e.g. a re-export barrel in the sibling
+          // language) satisfies neither yet: its disk record has not been
+          // loaded and its source has not been read, so the closure would
+          // stop at the barrel and never reach the file it re-exports
+          // (#4252). Re-run the hook with each round's discoveries fed back
+          // in — their contents read, their disk records loaded — until the
+          // set stops growing. Each non-terminal round reads at least one
+          // previously-unread file, so the loop is bounded by the scanned
+          // file count, and it only ever reads/loads files the closure
+          // actually reached (a huge repo pays for its reachable closure,
+          // not the whole sibling language). The hook stays a pure function
+          // of its inputs, so re-invocation is safe.
+          for (;;) {
+            const extraPaths = [...scopeFilePaths].filter((p) => !entryFileContents.has(p));
+            if (extraPaths.length === 0) break;
+            const extraContents = await readFileContents(ctx.repoPath, extraPaths);
+            await loadStoreFor(new Set(extraPaths));
+            entryFileContents = new Map([...entryFileContents, ...extraContents]);
+            const nextPaths = provider.collectScopeContextPaths({
+              primaryFilePaths,
+              preExtractedByPath,
+              entryFileContents,
+              allScannedPaths,
+              resolutionConfig,
+            });
+            // Stop only when the set itself is unchanged (not merely the
+            // same size — a hook could swap members); the next round would
+            // find no unread paths and break anyway.
+            if (
+              nextPaths.size === scopeFilePaths.size &&
+              [...nextPaths].every((p) => scopeFilePaths.has(p))
+            ) {
+              break;
+            }
+            scopeFilePaths = nextPaths;
+          }
+          // `entryFileContents` now holds every context file's source
+          // (primaries plus each round's discoveries); reuse it as the
+          // pass's contents map instead of re-reading.
+          contents = entryFileContents;
         } else {
           scopeFilePaths = new Set(primaryFilePaths);
           await loadStoreFor(scopeFilePaths);

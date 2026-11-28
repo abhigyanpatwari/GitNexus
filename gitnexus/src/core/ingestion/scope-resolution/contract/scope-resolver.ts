@@ -2265,6 +2265,15 @@ export interface ScopeResolver {
    * Return value: the full set of paths to include in the scope-resolution
    * run.  May be a superset of `primaryFilePaths`.
    *
+   * The orchestrator may call the hook again with progressively enriched
+   * inputs — newly discovered files' source in `entryFileContents` and
+   * their disk-store records in `preExtractedByPath` — until the returned
+   * set stops growing, so the hook can trace transitively through files it
+   * pulls in (e.g. a re-export barrel whose own targets only become
+   * readable after the barrel itself is discovered, #4252). Hooks must
+   * therefore be pure functions of their inputs: no I/O, no retained state
+   * across calls.
+   *
    * Vue uses this hook to collect the transitive TS/JS import closure of
    * every `.vue` file so that cross-file imports (`import { fn } from './api'`)
    * resolve correctly within a single Vue scope-resolution pass.
