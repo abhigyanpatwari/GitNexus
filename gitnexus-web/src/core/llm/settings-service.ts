@@ -45,6 +45,16 @@ const mergeMiniMaxSettings = (
   return merged;
 };
 
+// Former defaults that are saved in existing browsers and no longer served.
+const RETIRED_GEMINI_DEFAULT = 'gemini-2.0-flash';
+const RETIRED_ANTHROPIC_DEFAULT = 'claude-sonnet-4-20250514';
+
+const replaceRetiredModel = <T extends { model?: string }>(
+  settings: T,
+  retired: string,
+  replacement?: string,
+): T => (settings.model === retired ? { ...settings, model: replacement } : settings);
+
 const mergeWithDefaults = (parsed?: Partial<LLMSettings> | null): LLMSettings => ({
   ...DEFAULT_LLM_SETTINGS,
   ...parsed,
@@ -56,14 +66,22 @@ const mergeWithDefaults = (parsed?: Partial<LLMSettings> | null): LLMSettings =>
     ...DEFAULT_LLM_SETTINGS.azureOpenAI,
     ...parsed?.azureOpenAI,
   },
-  gemini: {
-    ...DEFAULT_LLM_SETTINGS.gemini,
-    ...parsed?.gemini,
-  },
-  anthropic: {
-    ...DEFAULT_LLM_SETTINGS.anthropic,
-    ...parsed?.anthropic,
-  },
+  gemini: replaceRetiredModel(
+    {
+      ...DEFAULT_LLM_SETTINGS.gemini,
+      ...parsed?.gemini,
+    },
+    RETIRED_GEMINI_DEFAULT,
+    DEFAULT_LLM_SETTINGS.gemini?.model,
+  ),
+  anthropic: replaceRetiredModel(
+    {
+      ...DEFAULT_LLM_SETTINGS.anthropic,
+      ...parsed?.anthropic,
+    },
+    RETIRED_ANTHROPIC_DEFAULT,
+    DEFAULT_LLM_SETTINGS.anthropic?.model,
+  ),
   ollama: {
     ...DEFAULT_LLM_SETTINGS.ollama,
     ...parsed?.ollama,

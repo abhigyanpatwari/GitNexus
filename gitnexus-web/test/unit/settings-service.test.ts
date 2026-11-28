@@ -11,6 +11,7 @@ import {
   getProviderCapabilities,
 } from '../../src/core/llm/settings-service';
 import {
+  DEFAULT_LLM_SETTINGS,
   getMiniMaxModelCapabilities,
   MINIMAX_ANTHROPIC_BASE_URLS,
   MINIMAX_MODEL_IDS,
@@ -89,6 +90,40 @@ describe('loadSettings', () => {
     expect(settings.ollama.model).toBe('migrated-model');
     expect(sessionStorage.getItem('gitnexus-llm-settings')).not.toBeNull();
     expect(localStorage.getItem('gitnexus-llm-settings')).toBeNull();
+  });
+});
+
+describe('loadSettings retired default models', () => {
+  const RETIRED = {
+    gemini: { apiKey: 'g-key', model: 'gemini-2.0-flash' },
+    anthropic: { apiKey: 'a-key', model: 'claude-sonnet-4-20250514' },
+  };
+
+  it.each([
+    ['sessionStorage', () => sessionStorage],
+    ['legacy localStorage', () => localStorage],
+  ])('migrates saved retired defaults from %s', (_name, storage) => {
+    storage().setItem('gitnexus-llm-settings', JSON.stringify(RETIRED));
+
+    const settings = loadSettings();
+    expect(settings.gemini?.model).toBe(DEFAULT_LLM_SETTINGS.gemini?.model);
+    expect(settings.anthropic?.model).toBe(DEFAULT_LLM_SETTINGS.anthropic?.model);
+    expect(settings.gemini?.apiKey).toBe('g-key');
+    expect(settings.anthropic?.apiKey).toBe('a-key');
+  });
+
+  it('keeps custom model selections', () => {
+    sessionStorage.setItem(
+      'gitnexus-llm-settings',
+      JSON.stringify({
+        gemini: { model: 'gemini-3.8-flash' },
+        anthropic: { model: 'claude-haiku-4-5' },
+      }),
+    );
+
+    const settings = loadSettings();
+    expect(settings.gemini?.model).toBe('gemini-3.8-flash');
+    expect(settings.anthropic?.model).toBe('claude-haiku-4-5');
   });
 });
 
