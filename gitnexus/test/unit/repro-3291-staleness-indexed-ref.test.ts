@@ -248,11 +248,19 @@ describe('#3291 — tool staleness names the indexed ref', () => {
       'impact',
     ).mockResolvedValue(IMPACT_RESULT as never);
 
-    const result = (await backend.callTool('impact', {
-      target: 'doWork',
-      repo: 'repro-3291',
-    })) as { staleness: ToolStaleness };
+    const onIndexRead = vi.fn();
+    const result = (await backend.callTool(
+      'impact',
+      {
+        target: 'doWork',
+        repo: 'repro-3291',
+      },
+      { onIndexRead },
+    )) as { staleness: ToolStaleness };
 
+    expect(onIndexRead).toHaveBeenCalledWith(
+      expect.objectContaining({ repoPath: mainClone, lastCommit: twoBack }),
+    );
     expect(result.staleness).toMatchObject({
       status: 'behind',
       commitsBehind: 2,

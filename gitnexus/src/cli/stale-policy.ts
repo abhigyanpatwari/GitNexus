@@ -122,21 +122,20 @@ function needsProbe(result: unknown): boolean {
 
 /**
  * {@link applyStalePolicy}, plus a git check under `error` for a result that
- * does not say how fresh its index is. `locate` resolves the repository the
- * same way the tool call did. Any failure to locate or measure leaves the
- * outcome as it was (fail-open).
+ * does not say how fresh its index is. The caller captures the index generation
+ * at dispatch. An unavailable generation or probe leaves the outcome as it was.
  */
 export async function applyStalePolicyProbed<T>(
   result: T,
   policy: StalePolicy = DEFAULT_STALE_POLICY,
-  locate: () => Promise<IndexedRepo>,
+  indexed?: IndexedRepo,
 ): Promise<StalePolicyOutcome<T>> {
   const outcome = applyStalePolicy(result, policy);
-  if (policy !== 'error' || !needsProbe(result)) return outcome;
+  if (policy !== 'error' || !needsProbe(result) || !indexed?.lastCommit) return outcome;
   try {
-    const repo = await locate();
-    if (!repo.lastCommit) return outcome;
-    const staleness = stalenessPayload(await checkStalenessAsync(repo.repoPath, repo.lastCommit));
+    const staleness = stalenessPayload(
+      await checkStalenessAsync(indexed.repoPath, indexed.lastCommit),
+    );
     const { failure } = applyStalePolicy({ staleness }, 'error');
     return failure ? { result, failure } : outcome;
   } catch {

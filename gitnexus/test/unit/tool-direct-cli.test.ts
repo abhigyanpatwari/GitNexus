@@ -563,8 +563,13 @@ describe('direct CLI tool commands', () => {
 
     // The backend attaches no staleness field to check, detect_changes or trace,
     // so `error` measures the index itself — and only under `error`.
+    const returnsFromIndex = (result: unknown, lastCommit = 'abc123') => {
+      callToolMock.mockImplementation((_method, _params, context) => {
+        context?.onIndexRead?.({ repoPath: '/repo', lastCommit });
+        return result;
+      });
+    };
     const probeBehind = (commits: number) => {
-      selectToolRepositoryMock.mockResolvedValue({ repoPath: '/repo', lastCommit: 'abc123' });
       checkStalenessAsyncMock.mockResolvedValue({
         isStale: true,
         commitsBehind: commits,
@@ -573,17 +578,34 @@ describe('direct CLI tool commands', () => {
       });
     };
 
+    it('checks the generation trace read even when the index is refreshed during the call', async () => {
+      const indexed = { repoPath: '/repo', lastCommit: 'old' };
+      selectToolRepositoryMock.mockResolvedValue(indexed);
+      callToolMock.mockImplementation((_tool, _params, context) => {
+        context?.onIndexRead?.(indexed);
+        indexed.lastCommit = 'new';
+        return { status: 'found', path: [] };
+      });
+      checkStalenessAsyncMock.mockImplementation(async (_path, commit) =>
+        commit === 'old'
+          ? { isStale: true, commitsBehind: 1, status: 'behind' }
+          : { isStale: false, commitsBehind: 0, status: 'current' },
+      );
+      const { traceCommand } = await import('../../src/cli/tool.js');
+      await traceCommand('a', 'b', { stalePolicy: 'error' });
+      expect(checkStalenessAsyncMock).toHaveBeenCalledWith('/repo', 'old');
+      expect(process.exitCode).toBe(1);
+    });
+
     it('error covers check in prose mode, after the prose is printed', async () => {
       probeBehind(2);
-      callToolMock.mockResolvedValue({ status: 'clean', cycleCount: 0, cycles: [] });
+      returnsFromIndex({ status: 'clean', cycleCount: 0, cycles: [] });
       const { checkCommand } = await import('../../src/cli/tool.js');
 
       await checkCommand({ cycles: true, repo: 'gitnexus', stalePolicy: 'error' });
 
       expect(writeSyncMock).toHaveBeenCalledWith(1, 'No circular imports found.\n');
-      expect(selectToolRepositoryMock).toHaveBeenCalledWith('gitnexus', undefined, {
-        allowCwdDefault: true,
-      });
+      expect(selectToolRepositoryMock).not.toHaveBeenCalled();
       expect(checkStalenessAsyncMock).toHaveBeenCalledWith('/repo', 'abc123');
       expect(stderrText()).toBe('Index is 2 commits behind HEAD\n');
       expect(process.exitCode).toBe(1);
@@ -591,7 +613,7 @@ describe('direct CLI tool commands', () => {
 
     it('error covers detect-changes and trace, which carry no staleness field', async () => {
       probeBehind(4);
-      callToolMock.mockResolvedValue({
+      returnsFromIndex({
         summary: { changed_files: 0, changed_count: 0, affected_count: 0, risk_level: 'LOW' },
         changed_symbols: [],
         affected_processes: [],
@@ -601,7 +623,7 @@ describe('direct CLI tool commands', () => {
       expect(process.exitCode).toBe(1);
 
       process.exitCode = undefined;
-      callToolMock.mockResolvedValue({ status: 'found', path: [] });
+      returnsFromIndex({ status: 'found', path: [] });
       await traceCommand('a', 'b', { stalePolicy: 'error' });
       expect(process.exitCode).toBe(1);
       expect(stderrText().match(/Index is 4 commits behind HEAD/g)).toHaveLength(2);
@@ -609,7 +631,7 @@ describe('direct CLI tool commands', () => {
 
     it('error measures a raw-row cypher result too', async () => {
       probeBehind(1);
-      callToolMock.mockResolvedValue([{ n: 1 }]);
+      returnsFromIndex([{ n: 1 }]);
       const { cypherCommand } = await import('../../src/cli/tool.js');
 
       await cypherCommand('MATCH (n) RETURN n', { stalePolicy: 'error' });
@@ -620,7 +642,7 @@ describe('direct CLI tool commands', () => {
 
     it('warn and ignore never spawn the git check', async () => {
       probeBehind(3);
-      callToolMock.mockResolvedValue({ status: 'clean', cycleCount: 0, cycles: [] });
+      returnsFromIndex({ status: 'clean', cycleCount: 0, cycles: [] });
       const { checkCommand } = await import('../../src/cli/tool.js');
 
       await checkCommand({ cycles: true });
@@ -634,7 +656,7 @@ describe('direct CLI tool commands', () => {
 
     it('error does not measure a result that already states its freshness', async () => {
       probeBehind(3);
-      callToolMock.mockResolvedValue({
+      returnsFromIndex({
         definitions: [],
         staleness: { status: 'current', lastCommit: 'abc123', indexedAt: 'x' },
       });
@@ -647,10 +669,9 @@ describe('direct CLI tool commands', () => {
     });
 
     it('error stays fail-open when the git check is unknown or cannot run', async () => {
-      callToolMock.mockResolvedValue({ status: 'clean', cycleCount: 0, cycles: [] });
+      returnsFromIndex({ status: 'clean', cycleCount: 0, cycles: [] });
       const { checkCommand } = await import('../../src/cli/tool.js');
 
-      selectToolRepositoryMock.mockResolvedValue({ repoPath: '/repo', lastCommit: 'abc123' });
       checkStalenessAsyncMock.mockResolvedValue({
         isStale: false,
         commitsBehind: 0,
@@ -659,10 +680,10 @@ describe('direct CLI tool commands', () => {
       await checkCommand({ cycles: true, stalePolicy: 'error' });
 
       // A --skip-git index records no commit: nothing to measure.
-      selectToolRepositoryMock.mockResolvedValue({ repoPath: '/plain', lastCommit: '' });
+      returnsFromIndex({ cycles: [] }, '');
       await checkCommand({ cycles: true, stalePolicy: 'error' });
 
-      selectToolRepositoryMock.mockRejectedValue(new Error('ambiguous repo'));
+      callToolMock.mockResolvedValue({ cycles: [] });
       await checkCommand({ cycles: true, stalePolicy: 'error' });
 
       expect(checkStalenessAsyncMock).toHaveBeenCalledOnce();

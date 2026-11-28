@@ -1257,6 +1257,8 @@ async function callableValueReferenceBoundaries(
 
 /** Per-call extras the MCP server hands to {@link LocalBackend.callTool}. */
 export interface McpToolCallContext {
+  /** Index selected for this call. A direct CLI command can check the generation it read. */
+  onIndexRead?: (repo: Pick<RepoHandle, 'repoPath' | 'lastCommit'>) => void;
   /** `refresh_index` progress, as the analyze worker reports it (percent 0-100). */
   onProgress?: (percent: number, message: string) => void;
 }
@@ -3274,6 +3276,7 @@ export class LocalBackend {
             : method !== 'rename' || p.dry_run === undefined || p.dry_run === true,
       },
     );
+    context.onIndexRead?.(repo);
 
     switch (method) {
       case 'query':

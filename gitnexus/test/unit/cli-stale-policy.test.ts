@@ -101,25 +101,19 @@ describe('multi-repository results', () => {
   const group = { per_repo: [unknown, behind, diverged] };
 
   it('fails on a confirmed stale member and preserves the complete result', async () => {
-    const locate = vi.fn();
-    const outcome = await applyStalePolicyProbed(group, 'error', locate);
+    const outcome = await applyStalePolicyProbed(group, 'error');
     expect(outcome.result).toBe(group);
     expect(outcome.failure).toEqual({ commitsBehind: 1 });
-    expect(locate).not.toHaveBeenCalled();
   });
 
   it('keeps an existing partial-result failure without issuing another repository probe', async () => {
     const result = { partial: true, warnings: ['Only part of the result was available'] };
-    const locate = vi.fn();
-    expect(await applyStalePolicyProbed(result, 'error', locate)).toEqual({ result });
-    expect(locate).not.toHaveBeenCalled();
+    expect(await applyStalePolicyProbed(result, 'error')).toEqual({ result });
   });
 
   it('keeps unknown or missing member freshness non-blocking', async () => {
-    const locate = vi.fn();
     const result = { per_repo: [unknown, noField, current] };
-    expect(await applyStalePolicyProbed(result, 'error', locate)).toEqual({ result });
-    expect(locate).not.toHaveBeenCalled();
+    expect(await applyStalePolicyProbed(result, 'error')).toEqual({ result });
   });
 
   it('suppresses member warnings while retaining the repository and index metadata', () => {

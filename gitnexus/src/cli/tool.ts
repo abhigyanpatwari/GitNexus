@@ -26,23 +26,33 @@ import {
   withImpactAgentDefaults,
 } from '../mcp/impact-agent-output.js';
 import { resolveMcpMaxTokens } from '../mcp/output-budget.js';
-import { applyStalePolicyProbed, reportStalePolicy } from './stale-policy.js';
+import {
+  applyStalePolicy,
+  applyStalePolicyProbed,
+  reportStalePolicy,
+  type IndexedRepo,
+} from './stale-policy.js';
 import type { StalePolicy } from './stale-policy-choices.js';
 
 let _backend: LocalBackend | null = null;
 
-/**
- * `--stale-policy` (#3127) on a tool result, right after `callTool`. The repo is
- * resolved exactly as `callTool` resolved it, for results that need a git check.
- */
-function stalePolicy<T>(
+/** Apply the CLI policy to the index generation selected during this call. */
+async function stalePolicy(
   backend: LocalBackend,
-  result: T,
-  options: { stalePolicy?: StalePolicy; repo?: string; branch?: string } | undefined,
+  method: string,
+  params: Record<string, unknown>,
+  options: { stalePolicy?: StalePolicy } | undefined,
 ) {
-  return applyStalePolicyProbed(result, options?.stalePolicy, () =>
-    backend.selectToolRepository(options?.repo, options?.branch, { allowCwdDefault: true }),
-  );
+  if (options?.stalePolicy !== 'error') {
+    return applyStalePolicy(await backend.callTool(method, params), options?.stalePolicy);
+  }
+  let indexed: IndexedRepo | undefined;
+  const result = await backend.callTool(method, params, {
+    onIndexRead({ repoPath, lastCommit }) {
+      indexed = { repoPath, lastCommit };
+    },
+  });
+  return applyStalePolicyProbed(result, 'error', indexed);
 }
 
 /** `output()` sleeps on this while stdout is full; nothing notifies it. */
@@ -190,7 +200,8 @@ export async function queryCommand(
   try {
     const staled = await stalePolicy(
       backend,
-      await backend.callTool('query', {
+      'query',
+      {
         // #2175: canonical param is search_query; the backend still accepts legacy "query".
         search_query: resolvedQuery,
         task_context: options?.context,
@@ -199,7 +210,7 @@ export async function queryCommand(
         include_content: options?.content ?? false,
         repo: options?.repo,
         branch: options?.branch,
-      }),
+      },
       options,
     );
     output(staled.result);
@@ -242,14 +253,15 @@ export async function contextCommand(
   const backend = await getBackend();
   const staled = await stalePolicy(
     backend,
-    await backend.callTool('context', {
+    'context',
+    {
       name: name || undefined,
       uid: options?.uid,
       file_path: options?.file,
       include_content: options?.content ?? false,
       repo: options?.repo,
       branch: options?.branch,
-    }),
+    },
     options,
   );
   const result = staled.result;
@@ -345,11 +357,7 @@ export async function impactCommand(
       offset: parsedOffset,
       summaryOnly: options?.summaryOnly ?? undefined,
     });
-    const staled = await stalePolicy(
-      backend,
-      await backend.callTool('impact', impactArgs),
-      options,
-    );
+    const staled = await stalePolicy(backend, 'impact', impactArgs, options);
     const result = staled.result;
     // Client-side cap of the affected-list payload to --limit (parity with the
     // other tool commands). The backend already paginates byDepth per level to
@@ -403,12 +411,13 @@ export async function cypherCommand(
   const backend = await getBackend();
   const staled = await stalePolicy(
     backend,
-    await backend.callTool('cypher', {
+    'cypher',
+    {
       // #2175: canonical param is statement; the backend still accepts legacy "query".
       statement: query,
       repo: options?.repo,
       branch: options?.branch,
-    }),
+    },
     options,
   );
   const result = staled.result;
@@ -452,12 +461,13 @@ export async function detectChangesCommand(options?: {
   const backend = await getBackend();
   const staled = await stalePolicy(
     backend,
-    await backend.callTool('detect_changes', {
+    'detect_changes',
+    {
       scope: selection.scope,
       base_ref: options?.baseRef,
       repo: options?.repo,
       branch: options?.branch,
-    }),
+    },
     options,
   );
   const result = staled.result;
@@ -490,11 +500,12 @@ export async function checkCommand(options?: {
     const backend = await getBackend();
     const staled = await stalePolicy(
       backend,
-      await backend.callTool('check', {
+      'check',
+      {
         cycles: true,
         repo: options.repo,
         branch: options.branch,
-      }),
+      },
       options,
     );
     const result = staled.result;
@@ -592,7 +603,8 @@ export async function traceCommand(
     const fromFile = options?.fromFile ?? options?.file;
     const staled = await stalePolicy(
       backend,
-      await backend.callTool('trace', {
+      'trace',
+      {
         from: from || undefined,
         from_uid: options?.fromUid,
         from_file: fromFile,
@@ -603,7 +615,7 @@ export async function traceCommand(
         includeTests: options?.includeTests ?? false,
         repo: options?.repo,
         branch: options?.branch,
-      }),
+      },
       options,
     );
     output(staled.result);
