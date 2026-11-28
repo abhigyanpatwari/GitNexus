@@ -2,11 +2,11 @@ import { describe, expect, it } from 'vitest';
 import { ladybugUnavailableError } from '../../src/core/lbug/pool-adapter.js';
 
 describe('ladybugUnavailableError', () => {
-  it('keeps the rebuild wording for real lock/busy errors and preserves inner message', () => {
+  it('keeps the rebuild wording for real engine lock errors and preserves inner message', () => {
     for (const msg of [
       'IO exception: Could not set lock on file',
       'Only one write transaction at a time is allowed in the system.',
-      'database busy',
+      'Database is locked',
     ]) {
       const err = ladybugUnavailableError(
         'my-repo',
@@ -113,16 +113,13 @@ describe('ladybugUnavailableError', () => {
     expect(err.message).not.toContain('Another process may be rebuilding');
   });
 
-  it('still uses rebuild wording for real lock/contention messages even when dbPath contains busy/lock', () => {
+  it('still uses rebuild wording for real engine lock messages even when dbPath contains busy/lock or spaces', () => {
     const dbPath = 'C:\\work\\busy-repo\\locked\\.gitnexus\\lbug';
     for (const msg of [
       `IO exception: Could not set lock on file : ${dbPath}`,
       `Only one write transaction at a time is allowed in the system (${dbPath}).`,
       `Error opening ${dbPath}: database is locked`,
-      `Error opening ${dbPath}: file already in use`,
-      `lock contention on ${dbPath}`,
-      `deadlock while opening ${dbPath}`,
-      `database busy: ${dbPath}`,
+      'IO exception: Could not set lock on file : C:\\Program Files\\busy tools\\repo\\.gitnexus\\lbug',
     ]) {
       const err = ladybugUnavailableError('my-repo', new Error(msg), dbPath, 'win32');
       expect(err.message).toContain('Another process may be rebuilding the index');
@@ -168,6 +165,21 @@ describe('ladybugUnavailableError', () => {
       const err = ladybugUnavailableError('my-repo', new Error(msg), pathArg, plat);
       expect(err.message).toContain('Another process may be rebuilding the index');
       expect(err.message).toContain(msg);
+    }
+  });
+
+  it('does not trigger rebuild wording when unrelated paths with spaces contain busy/locked/deadlock/already in use', () => {
+    const dbPath = 'C:\\work\\repo\\.gitnexus\\lbug';
+    for (const [inner, plat] of [
+      ['Permission denied: cannot open C:\\Program Files\\busy tools\\x.db', 'win32'],
+      ['Permission denied: cannot open /home/my locked dir/file', 'linux'],
+      ['C:\\Users\\A B\\locked\\file', 'win32'],
+      ['Permission denied: cannot open C:\\Users\\A B\\deadlock\\file', 'win32'],
+      ['Permission denied: cannot open C:\\Users\\A B\\already in use\\file', 'win32'],
+    ] as const) {
+      const err = ladybugUnavailableError('my-repo', new Error(inner), dbPath, plat);
+      expect(err.message).toBe(`LadybugDB unavailable for my-repo: ${inner}`);
+      expect(err.message).not.toContain('Another process may be rebuilding');
     }
   });
 });

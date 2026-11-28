@@ -780,7 +780,7 @@ const NON_ASCII_PATH_RE = /[^\x00-\x7F]/;
 const WINDOWS_CODE_PAGE_ERROR_RE =
   /no mapping for the unicode character|ERROR_NO_UNICODE_TRANSLATION|target multi-byte code page|no file found that matches the pattern|cannot open file/i;
 const LOCK_CONTENTION_RE =
-  /could not set lock|only one write transaction at a time|database is locked|already in use|lock contention|\bdeadlock\b|\block(?:ed|ing)?\b|\bbusy\b/i;
+  /could not set lock|only one write transaction at a time|database is locked/i;
 const ABSOLUTE_PATH_TOKEN_RE = /(?:[A-Za-z]:[\\/]|\\\\)[^\s"')]+|(?<=^|[\s"'(:])\/[^\s"')]+/g;
 
 const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
