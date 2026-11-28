@@ -143,11 +143,8 @@ export interface GitNexusContentOptions {
   runnerPath?: string;
   /** Default target branch for the regression-review guidance (#243, #3509).
    *  This is a target hint only: compare scope must receive the exact merge-base
-   *  SHA, never the moving branch tip. The value is embedded inside a
-   *  Markdown inline-code span: validateBranchName rejects backticks upstream,
-   *  and `markdownSafeBranch` strips any remaining backtick in the shared policy
-   *  text as defense in depth, so JSON.stringify's quote/escape handling is
-   *  sufficient and the branch cannot break out of the span (#1996 tri-review P1). */
+   *  SHA, never the moving branch tip. The shared policy quotes the branch
+   *  name in prose after removing backticks with `markdownSafeBranch`. */
   defaultBranch?: string;
   /** Whether the index was built with `--pdg` (#2086 M6). Gates the `pdg_query`
    *  line in the shared policy — false (default) omits it, so a non-pdg index

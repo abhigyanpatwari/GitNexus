@@ -13,10 +13,8 @@ export const DEFAULT_POLICY_RUNNER_PATH = '.gitnexus/run.cjs';
 export const DEFAULT_POLICY_RUNNER = `node ${DEFAULT_POLICY_RUNNER_PATH}`;
 
 /**
- * Strip backticks from a branch name before it is embedded in a Markdown
- * inline-code span (#1996 tri-review P1). validateBranchName already rejects
- * backticks for CLI/config/auto-detect inputs; this is the last-line defense at
- * the generation sink so the embedding is provably safe regardless of caller.
+ * Strip backticks before quoting a branch name in regression-review prose.
+ * Direct callers can supply a name that has not passed validateBranchName.
  */
 export function markdownSafeBranch(branch: string): string {
   return branch.replace(/`/g, '');
