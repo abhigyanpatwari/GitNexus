@@ -950,12 +950,6 @@ export function runScopeResolution(
   const resolutionOutcomes: ResolutionOutcome[] = [];
   const referenceBindings =
     input.onResolved === undefined ? undefined : new Map<ReferenceSite, SourceBindingResolution>();
-  const recordSourceBinding: SourceBindingRecorder | undefined =
-    referenceBindings === undefined
-      ? undefined
-      : (site, binding) => {
-          referenceBindings.set(site, binding);
-        };
   const undecidedSatisfaction: UndecidedSatisfaction[] = [];
   const recordResolutionOutcome: ResolutionOutcomeRecorder = (outcome) => {
     resolutionOutcomes.push(outcome);
@@ -1068,6 +1062,19 @@ export function runScopeResolution(
       );
     }
   }
+  const requestedSites = provider.postResolutionBindingSites
+    ? new Set(provider.postResolutionBindingSites(parsedFiles))
+    : undefined;
+  const providerBindings = requestedSites?.size
+    ? new Map<ReferenceSite, SourceBindingResolution>()
+    : undefined;
+  const recordSourceBinding: SourceBindingRecorder | undefined =
+    referenceBindings === undefined && providerBindings === undefined
+      ? undefined
+      : (site, binding) => {
+          referenceBindings?.set(site, binding);
+          if (providerBindings && requestedSites?.has(site)) providerBindings.set(site, binding);
+        };
   if (PROF && preExtracted !== undefined) {
     logger.warn(`[scope-resolution prof] pre-extracted hits: ${preExtractedHits}/${files.length}`);
   }
@@ -2214,6 +2221,7 @@ export function runScopeResolution(
       fileContents: getFileContents(),
       resolutionConfig,
       recordSourceBinding,
+      sourceBindings: providerBindings,
     });
   }
   probeEmit('provider-end');

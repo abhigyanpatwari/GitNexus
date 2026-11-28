@@ -54,6 +54,7 @@ import {
   beginPythonModuleAccessorCapture,
   recordPythonLiteralAll,
   recordPythonModuleAccessor,
+  recordPythonCleanupDeclaration,
   recordPythonResourceLifetime,
   synthesizePythonCallResultAssignment,
 } from './module-accessors.js';
@@ -234,6 +235,8 @@ export function emitPythonScopeCaptures(
     }
 
     if (grouped['@scope.class'] !== undefined) {
+      if (notebookSegments === undefined)
+        recordPythonCleanupDeclaration(filePath, nodeMap['@scope.class']!);
       out.push(
         grouped,
         ...synthesizePythonInstanceFieldCaptures(nodeMap['@scope.class']!, filePath),
@@ -256,6 +259,7 @@ export function emitPythonScopeCaptures(
       const fnNode = scopeNode.type === 'function_definition' ? scopeNode : null;
       if (fnNode !== null) {
         recordPythonModuleAccessor(filePath, fnNode, subtypeLineMapper);
+        if (notebookSegments === undefined) recordPythonCleanupDeclaration(filePath, fnNode);
         if (captureLifetimes) {
           const lifetime = pythonResourceLifetime(fnNode);
           if (lifetime) recordPythonResourceLifetime(filePath, lifetime);

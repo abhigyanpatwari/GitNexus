@@ -1,4 +1,4 @@
-import { mkdtemp, rm, writeFile } from 'node:fs/promises';
+import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -65,53 +65,169 @@ describe('Python dependency resource lifetimes', () => {
     expect(targets('unrelated_cleanup', 'OWNS_RESOURCE')).toEqual([]);
     expect(targets('studies', 'OWNS_RESOURCE')).toEqual([]);
     expect(targets('conditional_cleanup', 'OWNS_RESOURCE')).toEqual([]);
+    expect(targets('discarded_session_close', 'OWNS_RESOURCE')).toEqual([]);
+    expect(
+      targets('discarded_session_close', 'CONTAINS').map((node) => node.properties.name),
+    ).toContain('close call');
   });
 });
 
-it('records asynchronous close only when the coroutine is awaited', async () => {
-  const repo = await mkdtemp(join(tmpdir(), 'gitnexus-async-cleanup-'));
-  try {
-    await writeFile(
-      join(repo, 'connection.py'),
-      [
-        'async def unawaited_cleanup():',
-        '    connection = connect()',
-        '    try:',
-        '        yield connection',
-        '    finally:',
-        '        connection.aclose()',
-        '',
-        'async def awaited_cleanup():',
-        '    connection = connect()',
-        '    try:',
-        '        yield connection',
-        '    finally:',
-        '        await connection.aclose()',
-        '',
-        'async def unawaited_close():',
-        '    connection = connect()',
-        '    try:',
-        '        yield connection',
-        '    finally:',
-        '        connection.close()',
-        '',
-        'def sync_cleanup():',
-        '    connection = connect_sync()',
-        '    try:',
-        '        yield connection',
-        '    finally:',
-        '        connection.close()',
-      ].join('\n'),
-    );
-    const { graph } = await runPipelineFromRepo(repo, () => {}, {});
-    const owners = graph.relationships
-      .filter((edge) => edge.type === 'OWNS_RESOURCE')
-      .map((edge) => graph.getNode(edge.sourceId)?.properties.name);
-    expect(owners.sort()).toEqual(['awaited_cleanup', 'sync_cleanup']);
-  } finally {
-    await rm(repo, { recursive: true, force: true });
-  }
-});
+it.each([false, true])(
+  'resolves the cleanup on the yielded receiver (streaming=%s)',
+  async (streamGraphEmit) => {
+    const repo = await mkdtemp(join(tmpdir(), 'gitnexus-resolved-cleanup-'));
+    try {
+      await writeFile(
+        join(repo, 'sessions.py'),
+        [
+          'class Immediate:',
+          '    def close(self):',
+          '        self.closed = True',
+          'class Deferred:',
+          '    async def close(self):',
+          '        self.closed = True',
+          'class Wrapped:',
+          '    def close(self):',
+          '        return Deferred.close(self)',
+          'class Lazy:',
+          '    def close(self):',
+          '        yield self',
+          'class Stub:',
+          '    def close(self):',
+          '        pass',
+          'class Inherited(Immediate):',
+          '    pass',
+          'class Unrelated:',
+          '    def close(self):',
+          '        self.attempted = True',
+          'class Conditional:',
+          '    def close(self):',
+          '        if False:',
+          '            self.closed = True',
+          'class Discarded:',
+          '    def close(self):',
+          '        Deferred.close(self)',
+          'class AsyncDiscarded:',
+          '    async def close(self):',
+          '        Deferred.close(self)',
+          'class AsyncOverride(Immediate):',
+          '    async def close(self):',
+          '        self.closed = True',
+          'class New(Immediate):',
+          '    def __new__(cls):',
+          '        return AsyncOverride()',
+          'class ChildNew(New):',
+          '    pass',
+          'class Meta(type):',
+          '    def __call__(cls):',
+          '        return AsyncOverride()',
+          'class MetaImmediate(Immediate, metaclass=Meta):',
+          '    pass',
+          'class ChildMeta(MetaImmediate):',
+          '    pass',
+          'class Acloser:',
+          '    async def aclose(self):',
+          '        self.closed = True',
+          'def make() -> Immediate:',
+          '    return AsyncOverride()',
+          'def open_immediate() -> Immediate:',
+          '    return Immediate()',
+        ].join('\n'),
+      );
+      const cases = [
+        ['sync', 'ImmediateAlias', false, false],
+        ['sync_in_async_generator', 'ImmediateAlias', true, false],
+        ['inherited_sync', 'Inherited', false, false],
+        ['unawaited', 'Deferred', false, false],
+        ['awaited', 'Deferred', true, true],
+        ['wrapped', 'Wrapped', false, false],
+        ['lazy', 'Lazy', false, false],
+        ['stub', 'Stub', false, false],
+        ['unrelated', 'Unrelated', false, false],
+        ['conditional', 'Conditional', false, false],
+        ['discarded', 'Discarded', false, false],
+        ['async_discarded', 'AsyncDiscarded', true, true],
+        ['annotation_only', 'make', false, false],
+        ['replaced_by_new', 'ChildNew', false, false],
+        ['replaced_by_meta', 'ChildMeta', false, false],
+        ['simple_factory', 'open_immediate', false, false],
+        ['bare_aclose', 'Acloser', false, false],
+        ['awaited_aclose', 'Acloser', true, true],
+        ['opaque', 'unknown_factory', false, false],
+        ['opaque_awaited', 'unknown_factory', true, true],
+      ] as const;
+      const source = cases.map(([owner, receiver, asyncGenerator, awaited]) =>
+        [
+          `${asyncGenerator ? 'async ' : ''}def ${owner}():`,
+          `    resource = ${receiver}()`,
+          '    try:',
+          '        yield resource',
+          '    finally:',
+          `        ${awaited ? 'await ' : ''}resource.${receiver === 'Acloser' ? 'aclose' : 'close'}()`,
+        ].join('\n'),
+      );
+      await writeFile(
+        join(repo, 'dependencies.py'),
+        [
+          'from sessions import (Immediate as ImmediateAlias, Inherited, Deferred, Wrapped, Lazy, Stub,',
+          '                      Unrelated, Conditional, Discarded, AsyncDiscarded, make, ChildNew, ChildMeta, open_immediate, Acloser)',
+          ...source,
+        ].join('\n\n'),
+      );
+      const { graph, graphEmitManifest } = await runPipelineFromRepo(repo, () => {}, {
+        streamGraphEmit,
+        graphEmitCsvDir: join(repo, '.gitnexus', 'csv'),
+      });
+      const owners = graph.relationships
+        .filter((edge) => edge.type === 'OWNS_RESOURCE')
+        .map((edge) => graph.getNode(edge.sourceId)?.properties.name);
+      const expected = [
+        'awaited',
+        'awaited_aclose',
+        'inherited_sync',
+        'simple_factory',
+        'sync',
+        'sync_in_async_generator',
+      ];
+      const unknown = cases.map(([name]) => name).filter((name) => !expected.includes(name));
+      if (streamGraphEmit) {
+        const csv = await readFile(
+          graphEmitManifest!.relsByPair.get('Function|CodeElement')!.csvPath,
+          'utf8',
+        );
+        const lines = csv.split('\n');
+        for (const name of expected) {
+          const id = graph.nodes.find(
+            (node) => node.label === 'Function' && node.properties.name === name,
+          )!.id;
+          expect(
+            lines.some((line) => line.includes(id + '"') && line.includes('OWNS_RESOURCE')),
+            name,
+          ).toBe(true);
+        }
+        expect(lines.filter((line) => line.includes('OWNS_RESOURCE'))).toHaveLength(
+          expected.length,
+        );
+        expect(lines.filter((line) => line.includes('ownership unknown'))).toHaveLength(
+          unknown.length,
+        );
+      } else {
+        expect(owners.sort()).toEqual(expected);
+        const markers = graph.relationships.filter(
+          (edge) => edge.type === 'CONTAINS' && edge.reason.includes('ownership unknown'),
+        );
+        expect(markers.map((edge) => graph.getNode(edge.sourceId)?.properties.name).sort()).toEqual(
+          unknown.sort(),
+        );
+        expect(graph.relationships.filter((edge) => edge.type === 'CLEANUP_AT')).toHaveLength(
+          expected.length,
+        );
+      }
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  },
+);
 
 it('recovers the same lifetime facts from the durable parse cache', async () => {
   const dir = await mkdtemp(join(tmpdir(), 'gitnexus-resource-lifetime-'));
@@ -137,10 +253,14 @@ it('recovers the same lifetime facts from the durable parse cache', async () => 
     expect(warm.usedWorkerPool).toBe(false);
     const facts = (result: typeof cold) =>
       result.graph.relationships
-        .filter((r) => ['OWNS_RESOURCE', 'MANAGES_CONTEXT', 'CLEANUP_AT'].includes(r.type))
+        .filter(
+          (r) =>
+            ['OWNS_RESOURCE', 'MANAGES_CONTEXT', 'CLEANUP_AT'].includes(r.type) ||
+            (r.type === 'CONTAINS' && r.reason.includes('ownership unknown')),
+        )
         .map((r) => r.id)
         .sort();
-    expect(facts(cold)).toHaveLength(4);
+    expect(facts(cold)).toHaveLength(5);
     expect(facts(warm)).toEqual(facts(cold));
   } finally {
     await rm(dir, { recursive: true, force: true });

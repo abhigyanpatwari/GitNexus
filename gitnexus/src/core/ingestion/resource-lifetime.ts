@@ -21,6 +21,7 @@ export function emitResourceLifetime(
   language: SupportedLanguages,
   ownerId: string,
   fact: ResourceLifetime,
+  ownershipEvidence?: string,
 ): void {
   const resourceId = `CodeElement:${filePath}:<resource@${fact.acquisition.startLine}:${fact.name}>`;
   const cleanupId = `${resourceId}:cleanup`;
@@ -42,7 +43,7 @@ export function emitResourceLifetime(
     targetId: resourceId,
     type: relation,
     confidence: 1,
-    reason: fact.cleanupKind,
+    reason: ownershipEvidence ?? fact.cleanupKind,
   });
   graph.addRelationship({
     id: `CLEANUP_AT:${resourceId}->${cleanupId}`,

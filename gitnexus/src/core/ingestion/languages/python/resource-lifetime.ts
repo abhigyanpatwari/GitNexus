@@ -1,9 +1,117 @@
-import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import type { Range } from 'gitnexus-shared';
+import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import type { ResourceLifetime } from '../../resource-lifetime.js';
 
 export interface PythonResourceLifetime extends ResourceLifetime {
   ownerName: string;
   ownerLine: number;
+  closeCall?: {
+    readonly acquisitionRange: Range;
+    readonly range: Range;
+    readonly awaited: boolean;
+    readonly method: string;
+  };
+}
+
+export type PythonCleanupDeclaration =
+  | { kind: 'class'; range: Range; hasBase: boolean; members: readonly string[] }
+  | { kind: 'factory'; range: Range; constructs: Range }
+  | { kind: 'method'; range: Range; execution: 'immediate' | 'coroutine'; closedField: string };
+
+const range = (node: SyntaxNode): Range => syntheticCapture('', node, '').range;
+
+function bodyStatements(node: SyntaxNode): SyntaxNode[] {
+  const body = statements(node.childForFieldName('body'));
+  if (body[0]?.type === 'expression_statement' && body[0].firstNamedChild?.type === 'string')
+    body.shift();
+  return body;
+}
+
+/** Inspect a direct assignment to the receiver without evaluating user code. */
+function instanceWrite(statement: SyntaxNode, receiver: string | undefined) {
+  const assignment = statement.type === 'expression_statement' ? statement.firstNamedChild : null;
+  if (assignment?.type !== 'assignment') return;
+  const left = assignment.childForFieldName('left');
+  const value = assignment.childForFieldName('right');
+  if (
+    left?.type !== 'attribute' ||
+    left.childForFieldName('object')?.text !== receiver ||
+    !value ||
+    !['true', 'false', 'none', 'integer', 'string'].includes(value.type)
+  )
+    return;
+  return { field: left.childForFieldName('attribute')?.text, value: value.type };
+}
+
+/** Retain declarations by source identity. The caller still has to resolve the
+ * acquisition, the returned constructor, and dispatch on the resulting class. */
+export function pythonCleanupDeclaration(node: SyntaxNode): PythonCleanupDeclaration | undefined {
+  if (node.hasError || node.parent?.type === 'decorated_definition') return;
+  if (node.type === 'class_definition') {
+    const bases = statements(node.childForFieldName('superclasses'));
+    if (bases.length > 1 || bases.some((base) => base.type !== 'identifier')) return;
+    const members = new Set<string>();
+    for (const child of bodyStatements(node)) {
+      if (child.type === 'pass_statement') continue;
+      if (child.type !== 'function_definition') return;
+      const name = child.childForFieldName('name')?.text;
+      if (
+        !name ||
+        members.has(name) ||
+        [
+          '__new__',
+          '__getattribute__',
+          '__getattr__',
+          '__setattr__',
+          '__init_subclass__',
+          '__delattr__',
+        ].includes(name)
+      )
+        return;
+      members.add(name);
+      if (name === '__init__') {
+        const receiver = child.childForFieldName('parameters')?.firstNamedChild?.text;
+        for (const statement of bodyStatements(child)) {
+          if (statement.type === 'pass_statement') continue;
+          const write = instanceWrite(statement, receiver);
+          if (!write?.field || ['close', 'aclose', '__class__', '__dict__'].includes(write.field))
+            return;
+        }
+      }
+    }
+    return {
+      kind: 'class',
+      range: range(node),
+      hasBase: bases.length === 1,
+      members: [...members].filter((name) => name === 'close' || name === 'aclose'),
+    };
+  }
+  if (node.type !== 'function_definition') return;
+  const name = node.childForFieldName('name')?.text;
+  const body = bodyStatements(node);
+  if (body.length !== 1) return;
+  const statement = body[0]!;
+  if (name === 'close' || name === 'aclose') {
+    const parameters = statements(node.childForFieldName('parameters'));
+    if (parameters.length !== 1 || parameters[0]?.type !== 'identifier') return;
+    const receiver = parameters[0].text;
+    const write = instanceWrite(statement, receiver);
+    if (write?.value !== 'true' || (write.field !== 'closed' && write.field !== '_closed')) return;
+    return {
+      kind: 'method',
+      range: range(node),
+      execution: node.firstChild?.type === 'async' ? 'coroutine' : 'immediate',
+      closedField: write.field,
+    };
+  }
+  const returned = statement.type === 'return_statement' ? statement.firstNamedChild : null;
+  if (
+    node.firstChild?.type !== 'async' &&
+    returned?.type === 'call' &&
+    returned.childForFieldName('function')?.type === 'identifier'
+  ) {
+    return { kind: 'factory', range: range(node), constructs: range(returned) };
+  }
 }
 
 const statements = (node: SyntaxNode | null) =>
@@ -31,8 +139,7 @@ function yieldsBinding(block: SyntaxNode | null, name: string): boolean {
 function cleanupCall(
   statement: SyntaxNode | undefined,
   name: string,
-  isAsyncGenerator: boolean,
-): SyntaxNode | undefined {
+): { call: SyntaxNode; awaited: boolean; method: string } | undefined {
   if (statement?.type !== 'expression_statement') return;
   const expression = statement.firstNamedChild;
   const awaited = expression?.type === 'await';
@@ -45,10 +152,9 @@ function cleanupCall(
   if (
     object?.type === 'identifier' &&
     object.text === name &&
-    (attribute === 'close' || attribute === 'aclose') &&
-    (awaited || (attribute === 'close' && !isAsyncGenerator))
+    (attribute === 'close' || attribute === 'aclose')
   )
-    return call;
+    return { call, awaited, method: attribute };
 }
 
 /** Prove only straight-line generator patterns. A method name alone cannot prove ownership. */
@@ -104,16 +210,19 @@ export function pythonResourceLifetime(fn: SyntaxNode): PythonResourceLifetime |
   )
     return;
   const teardown = statements(guarded[1].lastNamedChild);
-  // A bare close in an async generator may only create a coroutine.
-  const isAsyncGenerator = fn.firstChild?.type === 'async';
-  const close =
-    teardown.length === 1 ? cleanupCall(teardown[0], binding.text, isAsyncGenerator) : undefined;
+  const close = teardown.length === 1 ? cleanupCall(teardown[0], binding.text) : undefined;
   if (close)
     return {
       ...owner,
       name: binding.text,
       acquisition: site(assignment),
-      cleanup: site(close),
+      cleanup: site(close.call),
       cleanupKind: 'explicit close',
+      closeCall: {
+        acquisitionRange: range(assignment.childForFieldName('right')!),
+        range: range(close.call),
+        awaited: close.awaited,
+        method: close.method,
+      },
     };
 }

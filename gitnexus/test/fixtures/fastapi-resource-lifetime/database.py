@@ -33,3 +33,11 @@ def conditional_cleanup(enabled):
     finally:
         if enabled:
             session.close()
+
+
+def discarded_session_close():
+    session = open_session()
+    try:
+        yield session
+    finally:
+        session.close()

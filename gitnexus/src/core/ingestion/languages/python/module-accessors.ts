@@ -1,4 +1,8 @@
-import type { PythonResourceLifetime } from './resource-lifetime.js';
+import {
+  pythonCleanupDeclaration,
+  type PythonCleanupDeclaration,
+  type PythonResourceLifetime,
+} from './resource-lifetime.js';
 import type { CaptureMatch, ParsedFile } from 'gitnexus-shared';
 import { nodeToCapture, walkNamedTree, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { splitImportStatement } from './import-decomposer.js';
@@ -37,6 +41,7 @@ export interface PythonCallResultAssignmentFact {
 export interface PythonCaptureSideChannel {
   readonly kind: 'python-capture';
   readonly resourceLifetimes?: readonly PythonResourceLifetime[];
+  readonly cleanupDeclarations?: readonly PythonCleanupDeclaration[];
   readonly subtypeDispatch?: PythonSubtypeDispatchSideChannel;
   readonly moduleAccessors: readonly PythonModuleAccessorFact[];
   readonly callResultAssignments: readonly PythonCallResultAssignmentFact[];
@@ -45,6 +50,15 @@ export interface PythonCaptureSideChannel {
 }
 
 const lifetimesByFile = new Map<string, PythonResourceLifetime[]>();
+const cleanupDeclarationsByFile = new Map<string, PythonCleanupDeclaration[]>();
+
+export function recordPythonCleanupDeclaration(filePath: string, node: SyntaxNode): void {
+  const declaration = pythonCleanupDeclaration(node);
+  if (!declaration) return;
+  const declarations = cleanupDeclarationsByFile.get(filePath);
+  if (declarations) declarations.push(declaration);
+  else cleanupDeclarationsByFile.set(filePath, [declaration]);
+}
 
 export function recordPythonResourceLifetime(filePath: string, fact: PythonResourceLifetime): void {
   const existing = lifetimesByFile.get(filePath);
@@ -58,6 +72,7 @@ const literalAllByFile = new Map<string, readonly string[]>();
 
 export function beginPythonModuleAccessorCapture(filePath: string): void {
   lifetimesByFile.delete(filePath);
+  cleanupDeclarationsByFile.delete(filePath);
   accessorsByFile.delete(filePath);
   assignmentsByFile.delete(filePath);
   literalAllByFile.delete(filePath);
@@ -294,18 +309,21 @@ export function collectPythonCaptureSideChannel(
   const moduleAccessors = [...(accessorsByFile.get(filePath)?.values() ?? [])];
   const callResultAssignments = [...(assignmentsByFile.get(filePath)?.values() ?? [])];
   const resourceLifetimes = lifetimesByFile.get(filePath);
+  const cleanupDeclarations = cleanupDeclarationsByFile.get(filePath);
   const literalAll = literalAllByFile.get(filePath);
   if (
     subtypeDispatch === undefined &&
     moduleAccessors.length === 0 &&
     callResultAssignments.length === 0 &&
     literalAll === undefined &&
-    resourceLifetimes === undefined
+    resourceLifetimes === undefined &&
+    cleanupDeclarations === undefined
   )
     return undefined;
   return {
     kind: 'python-capture',
     ...(resourceLifetimes && { resourceLifetimes }),
+    ...(cleanupDeclarations && { cleanupDeclarations }),
     ...(subtypeDispatch === undefined ? {} : { subtypeDispatch }),
     moduleAccessors,
     callResultAssignments,
