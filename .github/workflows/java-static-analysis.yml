@@ -30,7 +30,7 @@ jobs:
         working-directory: ${{ runner.temp }}
         shell: bash
         run: |
-          curl --fail --silent --show-error --location --retry 3 \
+          curl --proto '=https' --proto-redir '=https' --fail --silent --show-error --location --retry 3 \
             https://github.com/spotbugs/spotbugs/releases/download/4.10.5/spotbugs-4.10.5.tgz -o spotbugs.tgz
           echo 'cce3244900cc215ccd9f5a8db29ed9468fc47824faf662f4fad005343d96007e  spotbugs.tgz' | sha256sum --check
           tar -xzf spotbugs.tgz

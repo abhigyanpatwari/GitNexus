@@ -121,6 +121,25 @@ def has_top_level_concurrency(lines: list[str]) -> bool:
     return any(CONCURRENCY_RE.match(raw) for raw in lines)
 
 
+def group_error(path: pathlib.Path, group: str | None) -> str | None:
+    if group is None:
+        return "concurrency block is missing a `group:` key."
+    if path.name in EC2_WORKFLOWS and group == "gitnexus-evolution-runner":
+        return None
+    allowed_tokens = ["${{ github.workflow }}"]
+    if path.name in WORKFLOW_PREFIXES:
+        allowed_tokens.append(WORKFLOW_PREFIXES[path.name])
+    if any(token in group for token in allowed_tokens):
+        return None
+    return (
+        f"concurrency.group `{group}` must "
+        f"reference one of {allowed_tokens} (use ${{{{ github.workflow }}}} "
+        "for normal entry-point workflows; use an approved literal prefix "
+        "only for workflows that are both entry-points AND reusable — "
+        "see CONTRIBUTING.md -> GitHub Actions — Concurrency Convention)."
+    )
+
+
 def check(workflows_dir: pathlib.Path) -> int:
     fail = 0
     files = sorted(
@@ -150,27 +169,9 @@ def check(workflows_dir: pathlib.Path) -> int:
             fail = 1
             continue
 
-        group = extract_group_key(lines)
-        if group is None:
-            print(
-                f"::error file={path}::concurrency block is missing a "
-                "`group:` key."
-            )
-            fail = 1
-            continue
-
-        shared_ec2_lock = path.name in EC2_WORKFLOWS and group == "gitnexus-evolution-runner"
-        allowed_tokens = ["${{ github.workflow }}"]
-        if path.name in WORKFLOW_PREFIXES:
-            allowed_tokens.append(WORKFLOW_PREFIXES[path.name])
-        if not shared_ec2_lock and not any(token in group for token in allowed_tokens):
-            print(
-                f"::error file={path}::concurrency.group `{group}` must "
-                f"reference one of {allowed_tokens} (use ${{{{ github.workflow }}}} "
-                "for normal entry-point workflows; use an approved literal prefix "
-                "only for workflows that are both entry-points AND reusable — "
-                "see CONTRIBUTING.md -> GitHub Actions — Concurrency Convention)."
-            )
+        error = group_error(path, extract_group_key(lines))
+        if error:
+            print(f"::error file={path}::{error}")
             fail = 1
 
     return fail

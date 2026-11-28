@@ -29,6 +29,16 @@ function git(...args) {
   });
 }
 
+function changedLineNumbers(diff) {
+  const changed = new Set();
+  for (const hunk of diff.matchAll(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm)) {
+    const start = Number(hunk[1]);
+    const count = Number(hunk[2] ?? 1);
+    for (let offset = 0; offset < count; offset++) changed.add(start + offset);
+  }
+  return changed;
+}
+
 function changedSources() {
   const files = new Map();
   // -z preserves arbitrary path names. Score the post-image of each hunk in
@@ -71,11 +81,7 @@ function changedSources() {
       '--inter-hunk-context=0',
       ...revisions,
     );
-    const changed = new Set();
-    for (const hunk of diff.matchAll(/^@@ -\d+(?:,\d+)? \+(\d+)(?:,(\d+))? @@/gm)) {
-      const start = Number(hunk[1]);
-      for (let offset = 0; offset < Number(hunk[2] ?? 1); offset++) changed.add(start + offset);
-    }
+    const changed = changedLineNumbers(diff);
     if (changed.size)
       files.set(file, { changed, seen: false, lines: new Map(), branches: new Map() });
   }
@@ -99,11 +105,13 @@ function readEntry(record, text) {
     }
   } else if (/^(LF|BRF):/.test(text)) {
     const [key, value] = text.split(':');
-    record[key] = /^\d+$/.test(value) ? Number(value) : NaN;
+    record[key] = /^\d+$/.test(value) ? Number(value) : Number.NaN;
   }
 }
 
 function finishRecord(record, report) {
+  if (!record) throw new Error(`Unexpected end_of_record in ${report}`);
+  if (!record.file) return;
   // These reporters emit totals even for type-only files with LF:0.
   if (record.lines !== record.LF || record.branches !== record.BRF) {
     throw new Error(`Incomplete LCOV totals for ${record.source} in ${report}`);
@@ -124,8 +132,7 @@ async function readReport(report, pkg, files) {
       if (file?.seen) throw new Error(`Expected a single Vitest LCOV record for ${source}`);
       record = { source, file, lines: 0, branches: 0 };
     } else if (text === 'end_of_record') {
-      if (!record) throw new Error(`Unexpected end_of_record in ${report}`);
-      if (record.file) finishRecord(record, report);
+      finishRecord(record, report);
       records++;
       record = undefined;
     } else if (record?.file) {
