@@ -35,6 +35,7 @@ const DEFAULT_DETECT = {
   grpc: true,
   thrift: true,
   topics: true,
+  socketio: false,
   includes: false,
   workspace_deps: false,
 };

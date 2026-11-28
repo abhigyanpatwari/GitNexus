@@ -1,0 +1,73 @@
+import { expect, it } from 'vitest';
+import * as fs from 'node:fs';
+import * as os from 'node:os';
+import * as path from 'node:path';
+import { SocketIOExtractor } from '../../../src/core/group/extractors/socketio-extractor.js';
+
+it('recognizes a Socket.IO client listening for a named event', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'client.ts'), `
+      import { io } from 'socket.io-client';
+      const socket = io();
+      socket.on('question.progress', () => {});
+    `);
+
+    fs.writeFileSync(path.join(dir, 'local-events.ts'), `
+      import { EventEmitter } from 'node:events';
+      const socket = new EventEmitter();
+      socket.on('question.progress', () => {});
+    `);
+
+    const repo = {
+      id: 'test-client',
+      path: 'test/client',
+      repoPath: dir,
+      storagePath: path.join(dir, '.gitnexus'),
+    };
+    const contracts = await new SocketIOExtractor().extract(null, dir, repo);
+
+    expect(contracts).toHaveLength(1);
+    expect(contracts[0]).toMatchObject({
+      contractId: 'socketio::question.progress',
+      role: 'consumer',
+      symbolRef: { filePath: 'client.ts' },
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('recognizes a Python Socket.IO client emitting a named event', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'sender.py'), [
+      'import socketio',
+      'sio = socketio.AsyncClient()',
+      '',
+      'async def send_progress():',
+      '    await sio.emit("question.progress", {"percent": 50})',
+      '',
+      'async def log_locally(sio):',
+      '    await sio.emit("local.debug", {})',
+    ].join('\n'));
+
+    const repo = {
+      id: 'test-sender',
+      path: 'test/backend',
+      repoPath: dir,
+      storagePath: path.join(dir, '.gitnexus'),
+    };
+    const contracts = await new SocketIOExtractor().extract(null, dir, repo);
+
+    expect(contracts).toHaveLength(1);
+    expect(contracts[0]).toMatchObject({
+      contractId: 'socketio::question.progress',
+      type: 'socketio',
+      role: 'provider',
+      symbolRef: { filePath: 'sender.py' },
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
