@@ -236,12 +236,19 @@ service LeakedService {
       });
     });
 
-    it('extracts service from ServiceClient pattern with RpcClient annotation', () => {
-      const result = serviceFromAnnotatedClient('OrderServiceClient', 'OrderRpcClient');
+    it('extracts service from ServiceClient pattern with a Thrift-qualified RpcClient annotation', () => {
+      const result = serviceFromAnnotatedClient(
+        'OrderServiceClient',
+        'com.example.thrift.OrderRpcClient',
+      );
       expect(result).toEqual({
         serviceName: 'OrderService',
         usesGeneratedServiceMember: true,
       });
+    });
+
+    it('rejects an unqualified RpcClient alias', () => {
+      expect(serviceFromAnnotatedClient('OrderServiceClient', 'OrderRpcClient')).toBeNull();
     });
 
     it('extracts service from IClient pattern', () => {

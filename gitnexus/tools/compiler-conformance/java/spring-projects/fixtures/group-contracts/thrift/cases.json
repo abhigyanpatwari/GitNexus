@@ -525,6 +525,60 @@
           "source": "java_thrift_consumer_weak",
           "extractionStrategy": "source_scan"
         }
+      },
+      {
+        "contractId": "thrift::Notification/Send",
+        "type": "thrift",
+        "role": "consumer",
+        "symbolUid": "source-scan::thrift::consumer::Notification/Send::src/main/java/example/BillingWorkflow.java::notifications.Send",
+        "symbolRef": {
+          "filePath": "src/main/java/example/BillingWorkflow.java",
+          "name": "notifications.Send"
+        },
+        "symbolName": "notifications.Send",
+        "confidence": 0.45,
+        "meta": {
+          "service": "Notification",
+          "method": "Send",
+          "source": "java_thrift_consumer_weak",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
+        "contractId": "thrift::Nonprofit/Send",
+        "type": "thrift",
+        "role": "consumer",
+        "symbolUid": "source-scan::thrift::consumer::Nonprofit/Send::src/main/java/example/BillingWorkflow.java::donations.Send",
+        "symbolRef": {
+          "filePath": "src/main/java/example/BillingWorkflow.java",
+          "name": "donations.Send"
+        },
+        "symbolName": "donations.Send",
+        "confidence": 0.45,
+        "meta": {
+          "service": "Nonprofit",
+          "method": "Send",
+          "source": "java_thrift_consumer_weak",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
+        "contractId": "thrift::Nonprofit/toString",
+        "type": "thrift",
+        "role": "consumer",
+        "symbolUid": "source-scan::thrift::consumer::Nonprofit/toString::src/main/java/example/BillingWorkflow.java::donations.toString",
+        "symbolRef": {
+          "filePath": "src/main/java/example/BillingWorkflow.java",
+          "name": "donations.toString"
+        },
+        "symbolName": "donations.toString",
+        "confidence": 0.45,
+        "meta": {
+          "service": "Nonprofit",
+          "method": "toString",
+          "source": "java_thrift_consumer_weak",
+          "extractionStrategy": "source_scan"
+        }
       }
     ]
   },
@@ -572,6 +626,157 @@
           "service": "OrderService",
           "method": "PlaceOrder",
           "source": "java_thrift_consumer",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
+        "contractId": "thrift::billing.v1.OrderService/toString",
+        "type": "thrift",
+        "role": "provider",
+        "symbolUid": "source-scan::thrift::provider::billing.v1.OrderService/toString::idl/order.thrift::OrderService.toString",
+        "symbolRef": {
+          "filePath": "idl/order.thrift",
+          "name": "OrderService.toString"
+        },
+        "symbolName": "OrderService.toString",
+        "confidence": 0.85,
+        "meta": {
+          "namespace": "billing.v1",
+          "service": "OrderService",
+          "method": "toString",
+          "source": "thrift_idl",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
+        "contractId": "thrift::billing.v1.OrderService/PlaceOrder",
+        "type": "thrift",
+        "role": "consumer",
+        "symbolUid": "source-scan::thrift::consumer::billing.v1.OrderService/PlaceOrder::src/main/java/example/BillingWorkflow.java::importedClient.PlaceOrder",
+        "symbolRef": {
+          "filePath": "src/main/java/example/BillingWorkflow.java",
+          "name": "importedClient.PlaceOrder"
+        },
+        "symbolName": "importedClient.PlaceOrder",
+        "confidence": 0.75,
+        "meta": {
+          "namespace": "billing.v1",
+          "service": "OrderService",
+          "method": "PlaceOrder",
+          "source": "java_thrift_consumer",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
+        "contractId": "thrift::billing.v1.OrderService/PlaceOrder",
+        "type": "thrift",
+        "role": "consumer",
+        "symbolUid": "source-scan::thrift::consumer::billing.v1.OrderService/PlaceOrder::src/main/java/example/BillingWorkflow.java::qualifiedClient.PlaceOrder",
+        "symbolRef": {
+          "filePath": "src/main/java/example/BillingWorkflow.java",
+          "name": "qualifiedClient.PlaceOrder"
+        },
+        "symbolName": "qualifiedClient.PlaceOrder",
+        "confidence": 0.75,
+        "meta": {
+          "namespace": "billing.v1",
+          "service": "OrderService",
+          "method": "PlaceOrder",
+          "source": "java_thrift_consumer",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
+        "contractId": "thrift::billing.v1.OrderService/PlaceOrder",
+        "type": "thrift",
+        "role": "consumer",
+        "symbolUid": "source-scan::thrift::consumer::billing.v1.OrderService/PlaceOrder::src/main/java/example/BillingWorkflow.java::nestedClient.PlaceOrder",
+        "symbolRef": {
+          "filePath": "src/main/java/example/BillingWorkflow.java",
+          "name": "nestedClient.PlaceOrder"
+        },
+        "symbolName": "nestedClient.PlaceOrder",
+        "confidence": 0.75,
+        "meta": {
+          "namespace": "billing.v1",
+          "service": "OrderService",
+          "method": "PlaceOrder",
+          "source": "java_thrift_consumer",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
+        "contractId": "thrift::billing.v1.OrderService/PlaceOrder",
+        "type": "thrift",
+        "role": "consumer",
+        "symbolUid": "source-scan::thrift::consumer::billing.v1.OrderService/PlaceOrder::src/main/java/example/BillingWorkflow.java::topLevelClient.PlaceOrder",
+        "symbolRef": {
+          "filePath": "src/main/java/example/BillingWorkflow.java",
+          "name": "topLevelClient.PlaceOrder"
+        },
+        "symbolName": "topLevelClient.PlaceOrder",
+        "confidence": 0.75,
+        "meta": {
+          "namespace": "billing.v1",
+          "service": "OrderService",
+          "method": "PlaceOrder",
+          "source": "java_thrift_consumer",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
+        "contractId": "thrift::billing.v1.OrderService/toString",
+        "type": "thrift",
+        "role": "consumer",
+        "symbolUid": "source-scan::thrift::consumer::billing.v1.OrderService/toString::src/main/java/example/BillingWorkflow.java::orderClient.toString",
+        "symbolRef": {
+          "filePath": "src/main/java/example/BillingWorkflow.java",
+          "name": "orderClient.toString"
+        },
+        "symbolName": "orderClient.toString",
+        "confidence": 0.75,
+        "meta": {
+          "namespace": "billing.v1",
+          "service": "OrderService",
+          "method": "toString",
+          "source": "java_thrift_consumer",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
+        "contractId": "thrift::billing.v1.OrderService/toString",
+        "type": "thrift",
+        "role": "consumer",
+        "symbolUid": "source-scan::thrift::consumer::billing.v1.OrderService/toString::src/main/java/example/BillingWorkflow.java::shadowedClient.toString",
+        "symbolRef": {
+          "filePath": "src/main/java/example/BillingWorkflow.java",
+          "name": "shadowedClient.toString"
+        },
+        "symbolName": "shadowedClient.toString",
+        "confidence": 0.75,
+        "meta": {
+          "namespace": "billing.v1",
+          "service": "OrderService",
+          "method": "toString",
+          "source": "java_thrift_consumer",
+          "extractionStrategy": "source_scan"
+        }
+      },
+      {
+        "contractId": "thrift::OtherService/Ping",
+        "type": "thrift",
+        "role": "consumer",
+        "symbolUid": "source-scan::thrift::consumer::OtherService/Ping::src/main/java/example/BillingWorkflow.java::orderClient.Ping",
+        "symbolRef": {
+          "filePath": "src/main/java/example/BillingWorkflow.java",
+          "name": "orderClient.Ping"
+        },
+        "symbolName": "orderClient.Ping",
+        "confidence": 0.45,
+        "meta": {
+          "service": "OtherService",
+          "method": "Ping",
+          "source": "java_thrift_consumer_weak",
           "extractionStrategy": "source_scan"
         }
       }
