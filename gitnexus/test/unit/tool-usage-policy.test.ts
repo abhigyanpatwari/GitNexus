@@ -116,6 +116,12 @@ describe('tool-usage policy source', () => {
   it('shows the selected checkout in every repository-scoped server example', () => {
     const instructions = mcpServerInstructions();
     expect(instructions).toContain('list_repos');
+    expect(instructions).toContain(
+      'Apply the following policy only when the current checkout appears in the result.',
+    );
+    expect(instructions.indexOf('only when the current checkout')).toBeLessThan(
+      instructions.indexOf('## Always Do'),
+    );
     const examples = [
       ...instructions.matchAll(/`(impact|detect_changes|query|context|explain)\(\{([^}]+)\}\)`/g),
     ];

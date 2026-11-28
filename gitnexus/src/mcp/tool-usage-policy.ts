@@ -92,7 +92,7 @@ export function renderToolUsagePolicy(opts: ToolUsagePolicyOptions): string {
 }
 
 const SERVER_INSTRUCTIONS_PREAMBLE =
-  'Call `list_repos` and replace `<checkout path>` with the selected repository path. Run the CLI examples from that checkout.';
+  'Call `list_repos`. Apply the following policy only when the current checkout appears in the result. Replace `<checkout path>` with its listed path. Run the CLI examples from that checkout.';
 
 /**
  * `instructions` for the MCP initialize result.
