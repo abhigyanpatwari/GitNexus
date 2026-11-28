@@ -23,10 +23,10 @@ class PostController
         return response()->view('errors.404', [], 404);
     }
 
-    public function aliased()
+    public function aliased(object $post)
     {
         // Laravel's global view() under an imported alias.
-        return render('posts.row');
+        return render('posts.row', ['post' => $post]);
     }
 
     public function dynamic(string $name)
