@@ -15,7 +15,7 @@
  */
 
 import fs from 'fs/promises';
-import { realpathSync } from 'fs';
+import { type Dirent, realpathSync } from 'fs';
 import path from 'path';
 import {
   getGitRoot,
@@ -973,16 +973,34 @@ const recoverBranchSummaries = async (
   flatBranch: string | undefined,
 ): Promise<BranchSummary[]> => {
   const root = path.join(storagePath, BRANCHES_DIR);
-  const dirs = await fs.readdir(root, { withFileTypes: true }).catch((err: unknown) => {
+  let dirs: Dirent[];
+  try {
+    if (!(await fs.lstat(root)).isDirectory()) {
+      throw new Error('Pinned branch root must be a directory in the index');
+    }
+    dirs = await fs.readdir(root, { withFileTypes: true });
+  } catch (err) {
     if (!isMissingFilesystemError(err)) {
       logger.warn({ dir: root, err }, 'Could not list pinned branches; registering the flat index');
     }
     return [];
-  });
+  }
+  const canonicalRoot = path.join(canonicalizePath(storagePath), BRANCHES_DIR);
   const summaries: BranchSummary[] = [];
   for (const dir of dirs) {
     if (!dir.isDirectory()) continue;
     const slot = path.join(root, dir.name);
+    try {
+      const canonicalSlot = stripWindowsLongPathPrefix(await fs.realpath(slot));
+      if (!registryPathEquals(canonicalSlot, path.join(canonicalRoot, dir.name))) {
+        throw new Error('Pinned branch directory is outside its index slot');
+      }
+    } catch (err) {
+      if (!isMissingFilesystemError(err)) {
+        logger.warn({ dir: slot, err }, 'Skipping unreadable pinned branch directory');
+      }
+      continue;
+    }
     let receipt = await readReconcileMetadata(slot, INDEX_METADATA_FILE);
     if (receipt.state === 'absent') {
       receipt = await readReconcileMetadata(slot, LEGACY_METADATA_FILE);
@@ -1010,7 +1028,11 @@ const recoverBranchSummaries = async (
       continue;
     }
     try {
-      await fs.access(resolveGraphPath(slot, meta));
+      const graph = resolveGraphPath(slot, meta);
+      if (!(await fs.lstat(graph)).isFile()) {
+        throw new Error('Pinned branch database must be a regular file in its slot');
+      }
+      await fs.access(graph);
     } catch (err) {
       if (!isMissingFilesystemError(err)) {
         logger.warn({ dir: slot, err }, 'Skipping unreadable pinned branch database');

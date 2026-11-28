@@ -1318,6 +1318,17 @@ describe('registerRepo branch nesting (#2106)', () => {
     expect(await recover(storage)).toEqual([branch]);
   });
 
+  it('skips an incomplete pin with a directory in place of its database', async () => {
+    const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+    const slot = await writePin(storage, 'incomplete');
+    const graph = path.join(slot, 'lbug');
+    await fs.unlink(graph);
+    await fs.mkdir(graph);
+    await writePin(storage, 'ready');
+
+    expect(await recover(storage)).toEqual(['ready']);
+  });
+
   it.each(['directory', 'metadata', 'database'] as const)(
     'registers the flat index and warns when branch %s is unreadable',
     async (failure) => {
