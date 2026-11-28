@@ -23,7 +23,6 @@ import { warnIfQueryTextUnbounded } from './query-batch.js';
 import { queryMemoryGuard } from './query-memory-guard.js';
 import {
   createLbugDatabase,
-  isDbBusyError,
   isWalCorruptionError,
   sleep,
   throwIfStorageVersionMismatch,
@@ -780,6 +779,29 @@ type InitLbugAttempt = { status: 'done'; reopened: boolean } | { status: 'retry'
 const NON_ASCII_PATH_RE = /[^\x00-\x7F]/;
 const WINDOWS_CODE_PAGE_ERROR_RE =
   /no mapping for the unicode character|ERROR_NO_UNICODE_TRANSLATION|target multi-byte code page|no file found that matches the pattern|cannot open file/i;
+const LOCK_CONTENTION_RE =
+  /could not set lock|only one write transaction at a time|database is locked|already in use|lock contention|\bdeadlock\b|\block(?:ed|ing)?\b|\bbusy\b/i;
+
+const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+
+const stripDbPathVariants = (
+  message: string,
+  dbPath: string | undefined,
+  platform: NodeJS.Platform,
+): string => {
+  if (!dbPath) return message;
+  const variants = Array.from(
+    new Set([dbPath, dbPath.replace(/\\/g, '/'), dbPath.replace(/\\/g, '\\\\')]),
+  )
+    .filter((v) => v.length > 0)
+    .sort((a, b) => b.length - a.length);
+  const flags = platform === 'win32' ? 'gi' : 'g';
+  let stripped = message;
+  for (const variant of variants) {
+    stripped = stripped.replace(new RegExp(escapeRegExp(variant), flags), ' ');
+  }
+  return stripped;
+};
 
 export function ladybugUnavailableError(
   repoId: string,
@@ -788,7 +810,8 @@ export function ladybugUnavailableError(
   platform: NodeJS.Platform = process.platform,
 ): Error {
   const innerMessage = err?.message || 'unknown error';
-  if (err && isDbBusyError(err)) {
+  const messageWithoutPath = stripDbPathVariants(innerMessage, dbPath, platform);
+  if (err && LOCK_CONTENTION_RE.test(messageWithoutPath)) {
     return new Error(
       `LadybugDB unavailable for ${repoId}. Another process may be rebuilding the index. ` +
         `Retry later. (${innerMessage})`,

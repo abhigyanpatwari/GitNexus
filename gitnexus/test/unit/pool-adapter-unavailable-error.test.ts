@@ -81,4 +81,52 @@ describe('ladybugUnavailableError', () => {
     expect(asciiWinErr.message).toBe(`LadybugDB unavailable for my-repo: ${inner}`);
     expect(asciiWinErr.message).not.toContain('Windows ANSI code page');
   });
+
+  it('does not trigger rebuild wording when dbPath contains busy-repo or lock-like segments on unrelated errors', () => {
+    for (const dirName of ['busy-repo', 'lock', 'locked', 'block', 'clock', 'busy']) {
+      const dbPath = `C:\\work\\${dirName}\\.gitnexus\\lbug`;
+      const inner = `Permission denied: cannot open ${dbPath}`;
+      const err = ladybugUnavailableError('my-repo', new Error(inner), dbPath, 'win32');
+      expect(err.message).toBe(`LadybugDB unavailable for my-repo: ${inner}`);
+      expect(err.message).not.toContain('Another process may be rebuilding');
+    }
+  });
+
+  it('preserves the Windows non-ASCII code-page hint when dbPath also contains busy-repo', () => {
+    const dbPath = 'C:\\work\\busy-repo\\한글\\.gitnexus\\lbug';
+    const inner = `Permission denied: cannot open file ${dbPath}`;
+    const err = ladybugUnavailableError('my-repo', new Error(inner), dbPath, 'win32');
+    expect(err.message).toContain(`LadybugDB unavailable for my-repo: ${inner}`);
+    expect(err.message).toContain(
+      'may be caused by a non-ASCII path under the Windows ANSI code page',
+    );
+    expect(err.message).not.toContain('Another process may be rebuilding');
+  });
+
+  it('strips dbPath variants (forward slashes, doubled backslashes, quoted, repeated, case-insensitive on win32)', () => {
+    const dbPath = 'C:\\Work\\Busy-Repo\\.gitnexus\\lbug';
+    const fwd = 'c:/work/busy-repo/.gitnexus/lbug';
+    const dbl = 'C:\\\\Work\\\\Busy-Repo\\\\.gitnexus\\\\lbug';
+    const inner = `Permission denied opening "${fwd}" and '${dbl}' and ${dbPath.toLowerCase()}`;
+    const err = ladybugUnavailableError('my-repo', new Error(inner), dbPath, 'win32');
+    expect(err.message).toBe(`LadybugDB unavailable for my-repo: ${inner}`);
+    expect(err.message).not.toContain('Another process may be rebuilding');
+  });
+
+  it('still uses rebuild wording for real lock/contention messages even when dbPath contains busy/lock', () => {
+    const dbPath = 'C:\\work\\busy-repo\\locked\\.gitnexus\\lbug';
+    for (const msg of [
+      `IO exception: Could not set lock on file : ${dbPath}`,
+      `Only one write transaction at a time is allowed in the system (${dbPath}).`,
+      `Error opening ${dbPath}: database is locked`,
+      `Error opening ${dbPath}: file already in use`,
+      `lock contention on ${dbPath}`,
+      `deadlock while opening ${dbPath}`,
+      `database busy: ${dbPath}`,
+    ]) {
+      const err = ladybugUnavailableError('my-repo', new Error(msg), dbPath, 'win32');
+      expect(err.message).toContain('Another process may be rebuilding the index');
+      expect(err.message).toContain(msg);
+    }
+  });
 });
