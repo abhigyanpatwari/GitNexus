@@ -157,4 +157,62 @@ describe('probeStoragePathWritable (mocked fs)', () => {
     expect(err).toBe(enospc);
     expect(err).not.toBeInstanceOf(StorageNotWritableError);
   });
+
+  it('throws StorageNotWritableError when fsp.stat rejects with EACCES on a target ancestor during walk', async () => {
+    // Target is missing (ENOENT); when findNearestExistingDir walks up and
+    // stat-s the ancestor, the ancestor dir is not traversable (EACCES).
+    const ancestor = path.resolve('/restricted');
+    const target = path.join(ancestor, '.gitnexus');
+    const eacces = Object.assign(new Error('EACCES: permission denied, stat'), { code: 'EACCES' });
+    // First stat call: target path itself → ENOENT (triggers ancestor walk)
+    // Second stat call: ancestor → EACCES
+    fsMocks.stat.mockRejectedValueOnce(enoent()).mockRejectedValueOnce(eacces);
+
+    const err = await probeStoragePathWritable(target).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StorageNotWritableError);
+    expect((err as Error).message).toContain(ancestor);
+    expect((err as StorageNotWritableError).osCode).toBe('EACCES');
+    expect((err as Error).message).toMatch(/GITNEXUS_HOME|storagePath/i);
+  });
+
+  it('throws StorageNotWritableError when fsp.stat rejects with EPERM on a target ancestor during walk', async () => {
+    const ancestor = path.resolve('/restricted');
+    const target = path.join(ancestor, '.gitnexus');
+    const epermErr = Object.assign(new Error('EPERM: operation not permitted, stat'), {
+      code: 'EPERM',
+    });
+    fsMocks.stat.mockRejectedValueOnce(enoent()).mockRejectedValueOnce(epermErr);
+
+    const err = await probeStoragePathWritable(target).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StorageNotWritableError);
+    expect((err as Error).message).toContain(ancestor);
+    expect((err as StorageNotWritableError).osCode).toBe('EPERM');
+    expect((err as Error).message).toMatch(/GITNEXUS_HOME|storagePath/i);
+  });
+
+  it('throws StorageNotWritableError when fsp.stat rejects with EACCES on the target path itself', async () => {
+    const target = path.resolve('/restricted/.gitnexus');
+    const eacces = Object.assign(new Error('EACCES: permission denied, stat'), { code: 'EACCES' });
+    fsMocks.stat.mockRejectedValueOnce(eacces);
+
+    const err = await probeStoragePathWritable(target).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StorageNotWritableError);
+    expect((err as Error).message).toContain(target);
+    expect((err as StorageNotWritableError).osCode).toBe('EACCES');
+    expect((err as Error).message).toMatch(/GITNEXUS_HOME|storagePath/i);
+  });
+
+  it('rethrows non-permission stat errors (ENOSPC) raw from findNearestExistingDir during walk', async () => {
+    // A disk error during the ancestor walk should propagate as-is — not
+    // wrapped as StorageNotWritableError, since we don't know the dir is
+    // actually non-writable.
+    const ancestor = path.resolve('/full');
+    const target = path.join(ancestor, '.gitnexus');
+    const enospc = Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+    fsMocks.stat.mockRejectedValueOnce(enoent()).mockRejectedValueOnce(enospc);
+
+    const err = await probeStoragePathWritable(target).catch((e: unknown) => e);
+    expect(err).toBe(enospc);
+    expect(err).not.toBeInstanceOf(StorageNotWritableError);
+  });
 });

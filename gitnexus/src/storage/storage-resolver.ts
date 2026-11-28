@@ -922,6 +922,9 @@ const findNearestExistingDir = async (startDir: string): Promise<string> => {
       }
       return current;
     } catch (err) {
+      if (isNonWritableFsError(err)) {
+        throw new StorageNotWritableError(current, err);
+      }
       if (!isMissingFilesystemError(err)) throw err;
       const parent = path.dirname(current);
       if (parent === current) {
@@ -942,6 +945,9 @@ export const probeStoragePathWritable = async (storagePath: string): Promise<voi
   try {
     stat = await fsp.stat(resolved);
   } catch (err) {
+    if (isNonWritableFsError(err)) {
+      throw new StorageNotWritableError(resolved, err);
+    }
     if (!isMissingFilesystemError(err)) throw err;
     const ancestor = await findNearestExistingDir(path.dirname(resolved));
     let tempDir: string | undefined;
