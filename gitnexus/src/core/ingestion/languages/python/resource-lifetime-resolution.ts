@@ -15,6 +15,9 @@ function data(file: ParsedFile) {
 const key = (file: string, span: Range) => file + '\0' + sourceRangeKey(span);
 
 export function* pythonLifetimeBindingSites(files: readonly ParsedFile[]): Iterable<ReferenceSite> {
+  // Only explicit close calls need resolved bindings: the acquisition, factory
+  // and cleanup method must be traced to a class. A context-manager exit is
+  // emitted from its syntax alone, so those lifetimes request no sites.
   if (!files.some((file) => data(file)?.resourceLifetimes?.some((fact) => fact.closeCall))) return;
   for (const file of files) {
     const ranges = new Set<string>();

@@ -514,3 +514,84 @@ it.each([
   },
   120_000,
 );
+
+it('records context-manager exits in a workspace without explicit cleanup calls', async () => {
+  const repo = await mkdtemp(join(tmpdir(), 'gitnexus-context-only-'));
+  try {
+    await writeFile(
+      join(repo, 'dependencies.py'),
+      [
+        'def managed():',
+        '    with open_session() as session:',
+        '        yield session',
+        'async def async_managed():',
+        '    async with open_async_session() as session:',
+        '        yield session',
+      ].join('\n'),
+    );
+    const { graph } = await runPipelineFromRepo(repo, () => {}, {});
+    const managed = graph.relationships.filter((edge) => edge.type === 'MANAGES_CONTEXT');
+    expect(managed.map((edge) => graph.getNode(edge.sourceId)?.properties.name).sort()).toEqual([
+      'async_managed',
+      'managed',
+    ]);
+    for (const edge of managed) {
+      const exit = graph.relationships.find(
+        (rel) => rel.sourceId === edge.targetId && rel.type === 'CLEANUP_AT',
+      );
+      expect(exit?.reason).toBe('context-manager exit');
+    }
+    expect(graph.relationships.filter((edge) => edge.type === 'OWNS_RESOURCE')).toEqual([]);
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+  }
+}, 120_000);
+
+it('leaves ownership unknown when a cached factory returns a shared instance', async () => {
+  const repo = await mkdtemp(join(tmpdir(), 'gitnexus-shared-factory-'));
+  try {
+    await writeFile(
+      join(repo, 'sessions.py'),
+      [
+        'from functools import lru_cache',
+        'class Session:',
+        '    def close(self):',
+        '        self.closed = True',
+        '@lru_cache',
+        'def shared() -> Session:',
+        '    return Session()',
+        'def fresh() -> Session:',
+        '    return Session()',
+      ].join('\n'),
+    );
+    await writeFile(
+      join(repo, 'dependencies.py'),
+      [
+        'from sessions import shared, fresh',
+        ...['borrowed', 'owned'].map((owner) =>
+          [
+            `def ${owner}():`,
+            `    session = ${owner === 'borrowed' ? 'shared' : 'fresh'}()`,
+            '    try:',
+            '        yield session',
+            '    finally:',
+            '        session.close()',
+          ].join('\n'),
+        ),
+      ].join('\n\n'),
+    );
+    const { graph } = await runPipelineFromRepo(repo, () => {}, {});
+    const owners = graph.relationships
+      .filter((edge) => edge.type === 'OWNS_RESOURCE')
+      .map((edge) => graph.getNode(edge.sourceId)?.properties.name);
+    expect(owners).toEqual(['owned']);
+    const unknown = graph.relationships.filter(
+      (edge) => edge.type === 'CONTAINS' && edge.reason.includes('ownership unknown'),
+    );
+    expect(unknown.map((edge) => graph.getNode(edge.sourceId)?.properties.name)).toEqual([
+      'borrowed',
+    ]);
+  } finally {
+    await rm(repo, { recursive: true, force: true });
+  }
+}, 120_000);
