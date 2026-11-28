@@ -1,7 +1,8 @@
 import { act, fireEvent, render, screen } from '@testing-library/react';
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryFAB } from '../../src/components/QueryFAB';
 import { StatusBar } from '../../src/components/StatusBar';
+import { QUERY_READINESS_RETRY_MS } from '../../src/config/ui-constants';
 import { createKnowledgeGraph } from '../../src/core/graph/graph';
 import { AppStateProvider, useAppState } from '../../src/hooks/useAppState';
 import i18n, { i18nReady } from '../../src/i18n';
@@ -189,5 +190,98 @@ describe('query readiness', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
     expect(await screen.findByTestId('status-ready')).toBeInTheDocument();
     expect(run).toBeEnabled();
+  });
+});
+
+describe('automatic re-check', () => {
+  afterEach(() => {
+    vi.useRealTimers();
+  });
+
+  it('recovers on the same connection after one failed probe', async () => {
+    vi.useFakeTimers();
+    vi.mocked(probeQueryService).mockResolvedValueOnce(false).mockResolvedValue(true);
+    start();
+    const { run } = openQuery();
+
+    await act(async () => {});
+
+    expect(screen.getByTestId('status-query-unavailable')).toBeInTheDocument();
+    expect(run).toBeDisabled();
+    expect(probeQueryService).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QUERY_READINESS_RETRY_MS);
+    });
+
+    expect(screen.getByTestId('status-ready')).toBeInTheDocument();
+    expect(run).toBeEnabled();
+    expect(probeQueryService).toHaveBeenCalledTimes(2);
+  });
+
+  it('does not retry a failed automatic re-check', async () => {
+    vi.useFakeTimers();
+    vi.mocked(probeQueryService).mockResolvedValue(false);
+    start();
+    const { run } = openQuery();
+
+    await act(async () => {});
+
+    expect(screen.getByTestId('status-query-unavailable')).toBeInTheDocument();
+    expect(run).toBeDisabled();
+    expect(probeQueryService).toHaveBeenCalledTimes(1);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QUERY_READINESS_RETRY_MS * 3);
+    });
+
+    expect(screen.getByTestId('status-query-unavailable')).toBeInTheDocument();
+    expect(probeQueryService).toHaveBeenCalledTimes(2);
+  });
+
+  it('cancels the automatic re-check on disconnect', async () => {
+    vi.useFakeTimers();
+    vi.mocked(probeQueryService).mockResolvedValueOnce(false).mockResolvedValue(true);
+    start();
+    openQuery();
+
+    await act(async () => {});
+
+    expect(screen.getByTestId('status-query-unavailable')).toBeInTheDocument();
+    expect(probeQueryService).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Disconnect' }));
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QUERY_READINESS_RETRY_MS);
+    });
+
+    expect(screen.getByTestId('status-query-unavailable')).toBeInTheDocument();
+    expect(probeQueryService).toHaveBeenCalledTimes(1);
+  });
+
+  it('cancels the automatic re-check when switching repos', async () => {
+    vi.useFakeTimers();
+    vi.mocked(probeQueryService).mockResolvedValueOnce(false).mockResolvedValue(true);
+    start();
+    openQuery();
+
+    await act(async () => {});
+
+    expect(screen.getByTestId('status-query-unavailable')).toBeInTheDocument();
+    expect(probeQueryService).toHaveBeenCalledTimes(1);
+    fireEvent.click(screen.getByRole('button', { name: 'Switch repo' }));
+
+    await act(async () => {});
+
+    expect(screen.getByTestId('status-ready')).toBeInTheDocument();
+    expect(probeQueryService).toHaveBeenCalledTimes(2);
+    expect(probeQueryService).toHaveBeenLastCalledWith('repo-b');
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QUERY_READINESS_RETRY_MS);
+    });
+
+    expect(screen.getByTestId('status-ready')).toBeInTheDocument();
+    expect(probeQueryService).toHaveBeenCalledTimes(2);
   });
 });

@@ -1,6 +1,8 @@
 // Centralized UI and provider defaults to reduce magic numbers and duplicated URLs.
 export const ERROR_RESET_DELAY_MS = 3000;
 export const BACKEND_URL_DEBOUNCE_MS = 500;
+/** One automatic re-check after a failed query-readiness probe. */
+export const QUERY_READINESS_RETRY_MS = 3000;
 
 /**
  * A root-relative injected backend (`/`, or `/prefix`) resolved against the
