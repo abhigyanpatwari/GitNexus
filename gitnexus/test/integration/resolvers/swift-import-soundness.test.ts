@@ -17,7 +17,11 @@
  *   their type, and a value of inferred type is a documented drop. A name the
  *   importer writes that a `typealias` of a candidate file declares stands
  *   for the names on the alias's right, through chains of aliases, and an
- *   alias in a type body only once the importer also writes the type.
+ *   alias in a type body only once the importer also writes the type. An
+ *   overload of a standard operator counts when the importer uses its token
+ *   and has an operand of one of its types: a name it reaches, a literal's
+ *   default type, or the declared type of a top-level function or variable
+ *   it names.
  *
  * The first property sees only uses that leave a resolved edge; the second
  * also sees many that leave none (enum cases, implicit statics, operators,
@@ -31,6 +35,7 @@ import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from './helpers.js';
 import {
   ALIASES_FIXTURE,
+  OPERATORS_FIXTURE,
   DROPS_FIXTURE,
   FANOUT_LAYOUTS,
   fanoutFixture,
@@ -83,6 +88,7 @@ const FIXTURES: readonly { readonly name: string; readonly files: () => Record<s
     { name: 'fanout: negatives', files: () => NEGATIVES_FIXTURE },
     { name: 'fanout: documented drops', files: () => DROPS_FIXTURE },
     { name: 'fanout: aliases', files: () => ALIASES_FIXTURE },
+    { name: 'fanout: operators', files: () => OPERATORS_FIXTURE },
     { name: 'fanout: matrix', files: () => matrixFixture('Kit') },
     {
       name: 'fanout: matrix beside same-named types',
@@ -190,6 +196,25 @@ function isStatic(node: SyntaxNode): boolean {
   );
 }
 
+/** Type names written under `node`, with `[T]`, `[K: V]` and `T?` as the
+ *  standard types they spell. */
+function typesIn(node: SyntaxNode): Set<string> {
+  const names = new Set<string>();
+  const sugar: Record<string, string> = {
+    array_type: 'Array',
+    dictionary_type: 'Dictionary',
+    optional_type: 'Optional',
+  };
+  const pending = [node];
+  while (pending.length > 0) {
+    const next = pending.pop()!;
+    if (next.type === 'type_identifier') names.add(strip(next.text));
+    if (sugar[next.type] !== undefined) names.add(sugar[next.type]!);
+    for (const child of next.namedChildren) if (child !== null) pending.push(child);
+  }
+  return names;
+}
+
 /** Names a file declares: `named` (reached by writing the name anywhere),
  *  `implicit` (statics and enum cases, reached as `.name`), `ops`. */
 function declaredNames(source: string) {
@@ -197,7 +222,10 @@ function declaredNames(source: string) {
   const implicit = new Set<string>();
   const ops = new Set<string>();
   type Context = 'top' | 'type' | 'extension';
-  const stack: { node: SyntaxNode; context: Context }[] = parse(source)
+  // Standard-operator overloads: token -> operand types (parameter types
+  // and the enclosing type).
+  const stdOps = new Map<string, Set<string>>();
+  const stack: { node: SyntaxNode; context: Context; owner?: string }[] = parse(source)
     .namedChildren.filter((child): child is SyntaxNode => child !== null)
     .map((node) => ({ node, context: 'top' as Context }));
   const bindings = (node: SyntaxNode) => {
@@ -211,7 +239,7 @@ function declaredNames(source: string) {
     return out;
   };
   while (stack.length > 0) {
-    const { node, context } = stack.pop()!;
+    const { node, context, owner } = stack.pop()!;
     if (node.type === 'operator_declaration') {
       for (const token of node.children)
         if (token !== null && isOperator(token)) ops.add(operatorText(token));
@@ -233,7 +261,13 @@ function declaredNames(source: string) {
         const body = node.childForFieldName('body');
         for (const member of body?.namedChildren ?? [])
           if (member !== null)
-            stack.push({ node: member, context: isExtension ? 'extension' : 'type' });
+            stack.push({
+              node: member,
+              context: isExtension ? 'extension' : 'type',
+              ...(name?.type === 'type_identifier' || name?.type === 'user_type'
+                ? { owner: strip(name.text.split('.').pop() ?? '') }
+                : {}),
+            });
         break;
       }
       case 'typealias_declaration': {
@@ -251,7 +285,15 @@ function declaredNames(source: string) {
         const name = node.childForFieldName('name');
         if (name === null) break;
         if (isOperator(name)) {
-          if (!STANDARD_OPERATORS.has(operatorText(name))) ops.add(operatorText(name));
+          const token = operatorText(name);
+          if (!STANDARD_OPERATORS.has(token)) ops.add(token);
+          else {
+            const types = stdOps.get(token) ?? new Set<string>();
+            if (owner !== undefined) types.add(owner);
+            for (const parameter of node.namedChildren)
+              if (parameter?.type === 'parameter') for (const t of typesIn(parameter)) types.add(t);
+            stdOps.set(token, types);
+          }
         } else memberName(strip(name.text));
         break;
       }
@@ -272,7 +314,7 @@ function declaredNames(source: string) {
         break;
     }
   }
-  return { named, implicit, ops };
+  return { named, implicit, ops, stdOps };
 }
 
 /** Names a file writes, outside its imports. */
@@ -280,10 +322,21 @@ function writtenNames(source: string) {
   const ids = new Set<string>();
   const implicit = new Set<string>();
   const ops = new Set<string>();
+  // The standard type each kind of literal has by default.
+  const literals = new Set<string>();
+  const literalType: Record<string, string> = {
+    line_string_literal: 'String',
+    integer_literal: 'Int',
+    real_literal: 'Double',
+    boolean_literal: 'Bool',
+    nil: 'Optional',
+    key_path_expression: 'KeyPath',
+  };
   const stack: SyntaxNode[] = [parse(source)];
   while (stack.length > 0) {
     const node = stack.pop()!;
     if (node.type === 'import_declaration') continue;
+    if (literalType[node.type] !== undefined) literals.add(literalType[node.type]!);
     if (node.type === 'simple_identifier' || node.type === 'type_identifier')
       ids.add(strip(node.text));
     else if (isOperator(node)) ops.add(operatorText(node));
@@ -301,7 +354,38 @@ function writtenNames(source: string) {
     }
     for (const child of node.children) if (child !== null) stack.push(child);
   }
-  return { ids, implicit, ops };
+  return { ids, implicit, ops, literals };
+}
+
+/** The declared types of a file's top-level functions (after `->`) and
+ *  variables (annotation, or the callee of a constructor call), by name. */
+function resultTypesIn(source: string): Map<string, Set<string>> {
+  const results = new Map<string, Set<string>>();
+  for (const node of parse(source).namedChildren) {
+    if (node === null || hidden(node)) continue;
+    const types = new Set<string>();
+    let names: string[] = [];
+    if (node.type === 'function_declaration') {
+      const name = node.childForFieldName('name');
+      if (name?.type !== 'simple_identifier') continue;
+      names = [strip(name.text)];
+      let afterArrow = false;
+      for (const child of node.children) {
+        if (child?.type === '->') afterArrow = true;
+        else if (afterArrow && child !== null && child.isNamed && child.type !== 'function_body')
+          for (const t of typesIn(child)) types.add(t);
+      }
+    } else if (node.type === 'property_declaration') {
+      names = node.childrenForFieldName('name').map((pattern) => strip(pattern.text));
+      for (const child of node.namedChildren)
+        if (child?.type === 'type_annotation') for (const t of typesIn(child)) types.add(t);
+      const value = node.childForFieldName('value');
+      const callee = value?.type === 'call_expression' ? value.namedChildren[0] : null;
+      if (callee?.type === 'simple_identifier') types.add(strip(callee.text));
+    }
+    for (const name of names) results.set(name, types);
+  }
+  return results;
 }
 
 interface Alias {
@@ -397,6 +481,7 @@ describe.skipIf(!swiftAvailable)('Swift import X narrowing is sound on every fix
       const declaredOf = memo(declaredNames);
       const writtenOf = memo(writtenNames);
       const aliasesOf = memo(aliasesIn);
+      const resultsOf = memo(resultTypesIn);
       const candidatesOf = new Map<string, string[]>();
       for (const pair of analysis.all) {
         const [from, file] = pair.split('|') as [string, string];
@@ -426,6 +511,17 @@ describe.skipIf(!swiftAvailable)('Swift import X narrowing is sound on every fix
         aliasTargets.set(importer, names);
         return names;
       };
+      // Operand types the importer has: names it reaches, its literals' types,
+      // and the declared types of top-level functions and variables of its
+      // candidate files that it names.
+      const operandsOf = (importer: string) => {
+        const reached = new Set([...writtenOf(importer).ids, ...throughAlias(importer)]);
+        const operands = new Set([...reached, ...writtenOf(importer).literals]);
+        for (const file of candidatesOf.get(importer) ?? [])
+          for (const [fn, types] of resultsOf(file))
+            if (reached.has(fn)) for (const t of types) operands.add(t);
+        return operands;
+      };
       for (const pair of analysis.all) {
         if (analysis.kept.has(pair) || DOCUMENTED_DROPS.has(`${name}|${pair}`)) continue;
         const [importer, target] = pair.split('|') as [string, string];
@@ -436,6 +532,12 @@ describe.skipIf(!swiftAvailable)('Swift import X narrowing is sound on every fix
           ...intersect(declared.implicit, written.implicit),
           ...intersect(declared.ops, written.ops),
           ...intersect(declared.named, throughAlias(importer)).map((n) => `${n} (alias)`),
+          ...[...declared.stdOps]
+            .filter(
+              ([op, types]) =>
+                written.ops.has(op) && intersect(types, operandsOf(importer)).length > 0,
+            )
+            .map(([op]) => `${op} (operator)`),
         ];
         if (shared.length > 0) violations.push(`${pair}: ${shared.sort().join(', ')}`);
       }

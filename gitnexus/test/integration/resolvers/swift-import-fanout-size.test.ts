@@ -11,6 +11,10 @@
  * names as implicit members. Type-body instance members are never part of it. An
  * importer that writes `.none` or `.default` therefore keeps every file that
  * declares a static or enum case of that name, on top of the files it names.
+ * An importer that writes `==`, `<` or `+` keeps a file overloading that
+ * token only when it has an operand of one of the overload's types, so
+ * comparing integers next to one Equatable model keeps that model's file
+ * alone, however many models declare their own `==`.
  */
 import { describe, expect, it } from 'vitest';
 import { useFixture } from './helpers.js';
@@ -21,6 +25,7 @@ import { collectSwiftCaptureSideChannel } from '../../../src/core/ingestion/lang
 import {
   SIZE_COMMON_EXTENSIONS,
   SIZE_DTO_FILES,
+  SIZE_EQUATABLE,
   SIZE_IMPORTERS,
   SIZE_SDK_EXTENSIONS,
   SIZE_TYPES,
@@ -32,6 +37,12 @@ const swiftAvailable = isLanguageAvailable(SupportedLanguages.Swift);
 
 describe.skipIf(!swiftAvailable)('Swift import X: kept edges are bounded by use', () => {
   const result = useFixture('swift-fanout-size', sizeFixture(), undefined, 120000);
+
+  it('keeps, for an importer that compares an Equatable model and integers, only that model', () => {
+    const targets = importTargets(result());
+    for (let k = 0; k < SIZE_IMPORTERS; k++)
+      expect(targets.get(`App/Compares${k}.swift`)).toEqual([`Eq/Eq${k % SIZE_EQUATABLE}.swift`]);
+  });
 
   it('keeps, for an importer that spells what it uses, only the files it reaches', () => {
     const targets = importTargets(result());

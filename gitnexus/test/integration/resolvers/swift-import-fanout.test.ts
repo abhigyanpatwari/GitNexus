@@ -15,6 +15,7 @@ import { SupportedLanguages } from '../../../src/config/supported-languages.js';
 import { MODULE_MEMBERSHIP_REASON } from '../../../src/core/graph/edge-reasons.js';
 import {
   ALIASES_FIXTURE,
+  OPERATORS_FIXTURE,
   DROPS_FIXTURE,
   FANOUT_LAYOUTS,
   fanoutFixture,
@@ -252,12 +253,59 @@ describe.skipIf(!swiftAvailable)('Swift import X: uses only through a typealias'
 });
 
 /**
+ * An importer that uses a type only through an overload of a standard
+ * operator keeps an edge to the file declaring the overload once it uses the
+ * token on an operand of one of the overload's types. No CALLS or ACCESSES
+ * edge records an operator use, so the IMPORTS edge is the only graph
+ * evidence of the dependency.
+ */
+describe.skipIf(!swiftAvailable)('Swift import X: uses only through a standard operator', () => {
+  const result = useFixture('swift-fanout-operators', OPERATORS_FIXTURE);
+  const resolvedInto = (from: string) =>
+    ['CALLS', 'ACCESSES'].flatMap((type) =>
+      getRelationships(result(), type)
+        .filter((e) => e.sourceFilePath === from)
+        .map((e) => e.targetFilePath),
+    );
+
+  it.each([
+    [
+      'a top-level overload on a type it spells',
+      'StdOp',
+      ['Op/Tok.swift', 'Op/TokEq.swift'],
+      ['Op/TokEq.swift'],
+    ],
+    [
+      'an extension overload on literals',
+      'LiteralOp',
+      ['Op/StringPlus.swift'],
+      ['Op/StringPlus.swift'],
+    ],
+    [
+      "a type-body overload on a function's result",
+      'TypeBodyOp',
+      ['Op/MakeVec.swift', 'Op/Vec.swift'],
+      ['Op/Vec.swift'],
+    ],
+  ])('keeps the file of %s', (_shape, importer, kept, onlyThroughOperator) => {
+    const file = `App/${importer}.swift`;
+    expect(importTargets(result()).get(file)).toEqual(kept);
+    expect(resolvedInto(file).filter((target) => onlyThroughOperator.includes(target))).toEqual([]);
+  });
+
+  it('keeps no overload for an importer that uses its token only on other types', () => {
+    expect(importTargets(result()).get('App/IntsOnly.swift')).toBeUndefined();
+  });
+});
+
+/**
  * Uses the facts cannot tie to a file without resolving names across files.
  * The persisted edge is dropped for them; these tests record which other
  * edge, if any, still links the importer to the file.
  */
 describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
   const result = useFixture('swift-fanout-drops', DROPS_FIXTURE);
+  const operators = useFixture('swift-fanout-operator-drops', OPERATORS_FIXTURE);
   const edges = (type: string, from: string) =>
     getRelationships(result(), type)
       .filter((e) => e.sourceFilePath === from)
@@ -293,9 +341,14 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
     expect(edges('CALLS', 'App/UnlabelledSubscript.swift')).toEqual(['label@Drop/Label.swift']);
   });
 
-  it('drops a standard-operator overload declared in a type body, used on inferred values', () => {
-    expect(importTargets(result()).get('App/TypeBodyOp.swift')).toEqual(['Drop/MakeVec.swift']);
-    expect(edges('CALLS', 'App/TypeBodyOp.swift')).toEqual(['makeVec@Drop/MakeVec.swift']);
+  it("drops an overload used on a member's results; no edge records the overload's file", () => {
+    const targets = importTargets(operators()).get('App/MemberOp.swift');
+    expect(targets).toEqual(['Op/Factory.swift']);
+    expect(
+      getRelationships(operators(), 'CALLS')
+        .filter((e) => e.sourceFilePath === 'App/MemberOp.swift')
+        .map((e) => e.targetFilePath),
+    ).not.toContain('Op/Vec2.swift');
   });
 
   it('drops a protocol-extension default taken only through a conformance; IMPLEMENTS remains', () => {
@@ -306,16 +359,6 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
   it('drops the type of an implicit `.init(...)`; no edge records it', () => {
     expect(importTargets(result()).get('App/ImplicitInit.swift')).toEqual(['Drop/Setup.swift']);
     expect(edges('CALLS', 'App/ImplicitInit.swift')).toEqual(['setup@Drop/Setup.swift']);
-  });
-
-  it('drops a standard-operator overload used through a literal; no edge records it', () => {
-    expect(importTargets(result()).get('App/LiteralOp.swift')).toBeUndefined();
-    expect(edges('CALLS', 'App/LiteralOp.swift')).toEqual([]);
-  });
-
-  it('drops a top-level standard-operator overload; no edge records it', () => {
-    expect(importTargets(result()).get('App/StdOp.swift')).toEqual(['Drop/Tok.swift']);
-    expect(edges('CALLS', 'App/StdOp.swift')).toEqual([]);
   });
 });
 

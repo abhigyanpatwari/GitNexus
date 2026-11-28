@@ -13,6 +13,11 @@
  *   - a static member or enum case of a type body, by an implicit member
  *     (`.primary`, `case .large:`, `if case .large = size`, `.true`);
  *   - a custom operator, by using its token;
+ *   - an overload of a standard operator (top level, in a type body or in an
+ *     extension), by using its token on an operand of one of its types: a
+ *     type the importer reaches by name or through an alias, the standard
+ *     type of a literal it writes, or the declared type of a top-level
+ *     function or variable it reaches (`makeVec() + makeVec()`);
  *   - an extension that adds a conformance, an initializer, a subscript,
  *     `callAsFunction` or a standard-operator overload (or nothing), by
  *     spelling the extended type;
@@ -42,7 +47,12 @@
  *     files declaring the implicit names the importer writes, which is every
  *     file of a module that declares such a name in each file;
  *   - an importer that writes a name `name` keeps every extension file of the
- *     module that declares a member `name`.
+ *     module that declares a member `name`;
+ *   - an importer that uses an operator token on an operand of a common type
+ *     (`Optional`, `String`, `Int`) keeps every file of the module that
+ *     overloads the token for that type, generic overloads included (a
+ *     protocol extension's `==` over `(KeyPath<Root, V>, V?)` matches any
+ *     importer that compares with `==` and writes an optional).
  * Known drops (the edge is dropped while resolution still sees the file); a
  * CALLS or ACCESSES edge into the file remains only where noted:
  *   - a type-body instance member reached through a value of an inferred type
@@ -53,8 +63,11 @@
  *   - a protocol-extension default the importer never names, taken through a
  *     conformance (IMPLEMENTS to the protocol remains);
  *   - an implicit `.init(...)` of an inferred type;
- *   - an overload of a standard operator used on a literal or a value of
- *     inferred type, declared at the top level, or declared in a type body;
+ *   - an overload of a standard operator whose operands the importer has
+ *     only through inference the facts do not follow: a member's or a
+ *     closure's result (`Factory().make() + Factory().make()`), or a
+ *     literal of a module type that conforms to an `ExpressibleBy…Literal`
+ *     protocol and that the importer never names;
  *   - an extension subscript without a label, used through a value whose type
  *     the importer never writes;
  *   - names the compiler synthesizes or calls on the importer's behalf: `$x`
@@ -85,8 +98,10 @@ function meets(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   return false;
 }
 
-/** Does a file with `uses` reach anything a file with `declares` declares?
- *  The rule the list index below answers for many files at once. */
+/** Does a file with `uses` reach anything a file with `declares` declares,
+ *  by the names it writes itself? `swiftOnDemandImportTargets` answers the
+ *  same rule for many files at once, and adds what aliases stand for and the
+ *  declared types of the functions and variables the importer reaches. */
 export function swiftReaches(
   uses: NonNullable<SwiftNameFacts['uses']>,
   declares: NonNullable<SwiftNameFacts['declares']>,
@@ -96,8 +111,23 @@ export function swiftReaches(
     meets(declares.extTypes, uses.ids) ||
     meets(declares.ext, uses.ids) ||
     meets(declares.statics, uses.implicit) ||
-    meets(declares.ops, uses.ops)
+    meets(declares.ops, uses.ops) ||
+    overloadReached(declares.stdOps, uses, uses.ids)
   );
+}
+
+/** A standard-operator overload is reached by an importer that uses its token
+ *  on an operand of one of its types (a parameter type, or the type that
+ *  declares it): a type the importer reaches by name, or a standard type one
+ *  of its literals can have. */
+function overloadReached(
+  stdOps: ReadonlyMap<string, ReadonlySet<string>>,
+  uses: NonNullable<SwiftNameFacts['uses']>,
+  reached: ReadonlySet<string>,
+): boolean {
+  for (const [op, types] of stdOps)
+    if (uses.ops.has(op) && (meets(types, reached) || meets(types, uses.literals))) return true;
+  return false;
 }
 
 type FilesByName = Map<string, string[]>;
@@ -113,6 +143,10 @@ interface ListIndex {
   readonly byImplicit: FilesByName;
   /** Reached by an operator token: custom operators. */
   readonly byOp: FilesByName;
+  /** Standard-operator overloads, by operand type: the token and the file. */
+  readonly byOperand: Map<string, [string, string][]>;
+  /** Declared types of top-level functions and variables, by name. */
+  readonly results: Map<string, ReadonlySet<string>[]>;
   /** The aliases of the list's files, by alias name. */
   readonly aliases: ReadonlyMap<string, readonly SwiftAlias[]>;
 }
@@ -133,6 +167,8 @@ function indexList(
   const byId: FilesByName = new Map();
   const byImplicit: FilesByName = new Map();
   const byOp: FilesByName = new Map();
+  const byOperand = new Map<string, [string, string][]>();
+  const results = new Map<string, ReadonlySet<string>[]>();
   const aliases = new Map<string, SwiftAlias[]>();
   for (const file of new Set(list)) {
     const facts = factsOf(file);
@@ -151,8 +187,20 @@ function indexList(
     addAll(byId, declares.ext, file);
     addAll(byImplicit, declares.statics, file);
     addAll(byOp, declares.ops, file);
+    for (const [name, types] of declares.results) {
+      const known = results.get(name);
+      if (known === undefined) results.set(name, [types]);
+      else known.push(types);
+    }
+    for (const [op, types] of declares.stdOps) {
+      for (const type of types) {
+        const entries = byOperand.get(type);
+        if (entries === undefined) byOperand.set(type, [[op, file]]);
+        else entries.push([op, file]);
+      }
+    }
   }
-  return { unknown, byId, byImplicit, byOp, aliases };
+  return { unknown, byId, byImplicit, byOp, byOperand, results, aliases };
 }
 
 // A grouped list is the same array for every importer of a module: index it
@@ -226,5 +274,17 @@ export function swiftOnDemandImportTargets(
       for (const of of released) of.forEach(reach);
     }
   }
+  // A standard-operator overload counts once its token is used on an operand
+  // of one of its types: a type reached above, a standard type of a literal,
+  // or the declared type of a top-level function or variable reached above.
+  const operands = new Set<string>(uses.literals);
+  for (const name of reached)
+    for (const index of lists)
+      for (const types of index.results.get(name) ?? []) for (const t of types) operands.add(t);
+  for (const index of lists)
+    for (const names of [reached, operands])
+      for (const name of names)
+        for (const [op, file] of index.byOperand.get(name) ?? [])
+          if (uses.ops.has(op)) kept.add(file);
   return kept;
 }

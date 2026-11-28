@@ -29,7 +29,15 @@
  *       initializer, a subscript, `callAsFunction`, a standard-operator
  *       overload, a conformance, or nothing at all, reached by spelling the
  *       type (`[T]`, `[K: V]` and `T?` spell `Array`, `Dictionary` and
- *       `Optional`).
+ *       `Optional`);
+ *     - `stdOps`: overloads of standard operators (`==`, `<`, `+`, top
+ *       level, in a type body or in an extension), each token with its
+ *       operand types: the parameter types and the type that declares it;
+ *       reached by using the token on an operand of one of those types;
+ *     - `results`: the declared types of top-level functions (the result)
+ *       and variables (the annotation, or the type a value is constructed
+ *       from), so an importer that reaches the name also has operands of
+ *       those types.
  *   Instance members of a type body are not listed: they are reached through
  *   the type, whose name is in `top`. `private` and `fileprivate`
  *   declarations are not listed: no other file can name them.
@@ -52,9 +60,11 @@
  *   parse error.
  * - What a file USES: every distinct identifier outside `import`
  *   declarations (`ids`, words error recovery left as bare `ERROR` leaves
- *   included), the subset written as implicit members (`implicit`), and the
- *   operator tokens it uses (`ops`). Recorded only for files with at least
- *   one `import`.
+ *   included), the subset written as implicit members (`implicit`), the
+ *   operator tokens it uses (`ops`, `~=` for every `case` pattern, which
+ *   matches through it unwritten), and the standard types its literals can
+ *   have (`literals`: `"a"` String, `1` Int or Double, `\.id` KeyPath, `nil`
+ *   Optional). Recorded only for files with at least one `import`.
  *
  * Names are compared without their backticks: `` `default` `` declares
  * `default`.
@@ -71,6 +81,10 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 export interface SwiftDeclaredNames {
   readonly top?: readonly string[];
   readonly ops?: readonly string[];
+  /** Overloaded standard operators: the token, then its operand types. */
+  readonly stdOps?: readonly (readonly string[])[];
+  /** Top-level functions and variables: the name, then its declared types. */
+  readonly results?: readonly (readonly string[])[];
   readonly ext?: readonly string[];
   readonly statics?: readonly string[];
   readonly extTypes?: readonly string[];
@@ -89,6 +103,8 @@ export interface SwiftUsedNames {
   readonly ids: readonly string[];
   readonly implicit?: readonly number[];
   readonly ops?: readonly string[];
+  /** Standard types a literal the file writes can have. */
+  readonly literals?: readonly string[];
 }
 
 /** Why a file's declarations are unknown. */
@@ -120,6 +136,8 @@ export interface SwiftNameFacts {
   readonly declares?: {
     readonly top: ReadonlySet<string>;
     readonly ops: ReadonlySet<string>;
+    readonly stdOps: ReadonlyMap<string, ReadonlySet<string>>;
+    readonly results: ReadonlyMap<string, ReadonlySet<string>>;
     readonly ext: ReadonlySet<string>;
     readonly statics: ReadonlySet<string>;
     readonly extTypes: ReadonlySet<string>;
@@ -129,6 +147,7 @@ export interface SwiftNameFacts {
     readonly ids: ReadonlySet<string>;
     readonly implicit: ReadonlySet<string>;
     readonly ops: ReadonlySet<string>;
+    readonly literals: ReadonlySet<string>;
   };
 }
 
@@ -161,6 +180,31 @@ const OPERATOR_TOKEN = /^[-+*/%=<>!&|^~?.]+$/;
 const isOperatorToken = (node: SyntaxNode): boolean =>
   node.type === 'custom_operator' ||
   (!node.isNamed && node.type !== '.' && OPERATOR_TOKEN.test(node.type));
+
+/** Standard types a literal can have without a conformance in the module. */
+const INTEGER_TYPES = ['Int', 'Int8', 'Int16', 'Int32', 'Int64', 'UInt', 'UInt8', 'UInt16'];
+const FLOAT_TYPES = ['Double', 'Float', 'Float80', 'CGFloat', 'Decimal'];
+const LITERAL_TYPES: Readonly<Record<string, readonly string[]>> = {
+  integer_literal: [...INTEGER_TYPES, 'UInt32', 'UInt64', ...FLOAT_TYPES],
+  hex_literal: [...INTEGER_TYPES, 'UInt32', 'UInt64'],
+  oct_literal: [...INTEGER_TYPES, 'UInt32', 'UInt64'],
+  bin_literal: [...INTEGER_TYPES, 'UInt32', 'UInt64'],
+  real_literal: FLOAT_TYPES,
+  line_string_literal: ['String', 'Substring', 'Character', 'StaticString', 'Unicode'],
+  multi_line_string_literal: ['String', 'Substring', 'StaticString'],
+  raw_string_literal: ['String', 'Substring', 'StaticString'],
+  boolean_literal: ['Bool'],
+  array_literal: ['Array', 'Set', 'ContiguousArray'],
+  dictionary_literal: ['Dictionary'],
+  nil: ['Optional'],
+  key_path_expression: [
+    'KeyPath',
+    'WritableKeyPath',
+    'ReferenceWritableKeyPath',
+    'PartialKeyPath',
+    'AnyKeyPath',
+  ],
+};
 
 /** Sugar-spelled types, by the standard type they spell. */
 const SUGAR_TYPES: Readonly<Record<string, string>> = {
@@ -234,6 +278,74 @@ function functionName(decl: SyntaxNode): SyntaxNode | null {
   return decl.childForFieldName('name');
 }
 
+/** An operator function's token, when it overloads a standard operator. */
+function standardOperatorOf(name: SyntaxNode | null): string | undefined {
+  if (name === null || !isOperatorToken(name)) return undefined;
+  const token = name.type === 'custom_operator' ? name.text : name.type;
+  return STANDARD_OPERATORS.has(token) ? token : undefined;
+}
+
+/** The type names a declaration's parameters are spelled with, sugar forms
+ *  as the types they spell. */
+function parameterTypes(decl: SyntaxNode, into: Set<string>): void {
+  const stack = decl.namedChildren.filter(
+    (child): child is SyntaxNode => child?.type === 'parameter',
+  );
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.type === 'type_identifier') into.add(identifierText(node.text));
+    const sugar = SUGAR_TYPES[node.type];
+    if (sugar !== undefined) into.add(sugar);
+    for (const child of node.namedChildren) if (child !== null) stack.push(child);
+  }
+}
+
+/** Record a standard-operator overload with its operand types; the type that
+ *  declares it (`owner`) is an operand type too (`Self`). */
+function recordStandardOperator(
+  facts: DeclCollector,
+  decl: SyntaxNode,
+  token: string,
+  owner?: string,
+): void {
+  let types = facts.stdOps.get(token);
+  if (types === undefined) facts.stdOps.set(token, (types = new Set()));
+  parameterTypes(decl, types);
+  if (owner !== undefined && owner !== '') types.add(owner);
+}
+
+/** Type names under `node`, sugar forms as the types they spell. */
+function typeNames(node: SyntaxNode, into: Set<string>): void {
+  const stack = [node];
+  while (stack.length > 0) {
+    const next = stack.pop()!;
+    if (next.type === 'type_identifier') into.add(identifierText(next.text));
+    const sugar = SUGAR_TYPES[next.type];
+    if (sugar !== undefined) into.add(sugar);
+    for (const child of next.namedChildren) if (child !== null) stack.push(child);
+  }
+}
+
+/** The declared type of a top-level function (its result) or variable (its
+ *  annotation, or the type it is constructed from). */
+function recordResult(facts: DeclCollector, name: string, decl: SyntaxNode): void {
+  const types = new Set<string>();
+  let afterArrow = false;
+  for (const child of decl.children) {
+    if (child === null) continue;
+    if (child.type === '->') afterArrow = true;
+    else if (afterArrow && child.isNamed && child.type !== 'function_body') typeNames(child, types);
+    else if (child.type === 'type_annotation') typeNames(child, types);
+  }
+  const value = decl.childForFieldName('value');
+  const callee = value?.type === 'call_expression' ? value.namedChildren[0] : undefined;
+  if (callee?.type === 'simple_identifier') types.add(identifierText(callee.text));
+  if (types.size === 0) return;
+  let known = facts.results.get(name);
+  if (known === undefined) facts.results.set(name, (known = new Set()));
+  for (const type of types) known.add(type);
+}
+
 /** An operator function's token, when it names a custom operator. */
 function customOperatorOf(name: SyntaxNode | null): string | undefined {
   if (name === null || !isOperatorToken(name)) return undefined;
@@ -244,6 +356,10 @@ function customOperatorOf(name: SyntaxNode | null): string | undefined {
 interface DeclCollector {
   readonly top: Set<string>;
   readonly ops: Set<string>;
+  /** Overloaded standard operators, by token: the operand types. */
+  readonly stdOps: Map<string, Set<string>>;
+  /** Top-level functions and variables, by name: their declared types. */
+  readonly results: Map<string, Set<string>>;
   readonly ext: Set<string>;
   readonly statics: Set<string>;
   readonly extTypes: Set<string>;
@@ -302,7 +418,9 @@ function collectTypeBody(body: SyntaxNode | null, facts: DeclCollector, owner: s
         case 'function_declaration': {
           const name = functionName(member);
           const op = customOperatorOf(name);
+          const std = standardOperatorOf(name);
           if (op !== undefined) facts.ops.add(op);
+          else if (std !== undefined) recordStandardOperator(facts, member, std, owner);
           else if (name?.type === 'simple_identifier' && isStaticMember(member))
             facts.statics.add(identifierText(name.text));
           break;
@@ -361,8 +479,12 @@ function collectExtension(decl: SyntaxNode, facts: DeclCollector): void {
           // `t()` calls it through a value of T without writing its name.
           if (identifierText(name.text) === 'callAsFunction') reachedThroughType = true;
         } else if (op !== undefined) facts.ops.add(op);
-        // A standard-operator overload is used through values of T.
-        else reachedThroughType = true;
+        else {
+          // A standard-operator overload is used through values of T.
+          reachedThroughType = true;
+          const std = standardOperatorOf(name);
+          if (std !== undefined) recordStandardOperator(facts, member, std, typeName);
+        }
         break;
       }
       case 'property_declaration':
@@ -464,6 +586,8 @@ export const SWIFT_TOP_LEVEL_UNKNOWN: ReadonlySet<string> = new Set([
 const emptyCollector = (): DeclCollector => ({
   top: new Set(),
   ops: new Set(),
+  stdOps: new Map(),
+  results: new Map(),
   ext: new Set(),
   statics: new Set(),
   extTypes: new Set(),
@@ -631,13 +755,23 @@ function collectDeclarations(root: SyntaxNode): {
         case 'function_declaration': {
           const name = functionName(decl);
           const op = customOperatorOf(name);
-          if (name?.type === 'simple_identifier') facts.top.add(identifierText(name.text));
-          else if (op !== undefined) facts.ops.add(op);
+          const std = standardOperatorOf(name);
+          if (name?.type === 'simple_identifier') {
+            facts.top.add(identifierText(name.text));
+            recordResult(facts, identifierText(name.text), decl);
+          } else if (op !== undefined) facts.ops.add(op);
+          else if (std !== undefined) recordStandardOperator(facts, decl, std);
           break;
         }
-        case 'property_declaration':
-          boundNames(decl, facts.top);
+        case 'property_declaration': {
+          const names = new Set<string>();
+          boundNames(decl, names);
+          for (const name of names) {
+            facts.top.add(name);
+            recordResult(facts, name, decl);
+          }
           break;
+        }
       }
     }
     assertNothingHidden(root);
@@ -651,6 +785,20 @@ function collectDeclarations(root: SyntaxNode): {
     declares: {
       ...(facts.top.size ? { top: sorted(facts.top) } : {}),
       ...(facts.ops.size ? { ops: sorted(facts.ops) } : {}),
+      ...(facts.results.size
+        ? {
+            results: [...facts.results]
+              .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+              .map(([name, types]) => [name, ...[...types].sort()]),
+          }
+        : {}),
+      ...(facts.stdOps.size
+        ? {
+            stdOps: [...facts.stdOps]
+              .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
+              .map(([op, types]) => [op, ...[...types].sort()]),
+          }
+        : {}),
       ...(facts.ext.size ? { ext: sorted(facts.ext) } : {}),
       ...(facts.statics.size ? { statics: sorted(facts.statics) } : {}),
       ...(facts.extTypes.size ? { extTypes: sorted(facts.extTypes) } : {}),
@@ -679,6 +827,7 @@ function collectUses(root: SyntaxNode): SwiftUsedNames {
   const ids = new Set<string>();
   const implicit = new Set<string>();
   const ops = new Set<string>();
+  const literals = new Set<string>();
   const parents: string[] = [];
   // After an implicit `.`, the first leaf of the next node names the member.
   let member: 'next' | 'leaf' | undefined;
@@ -703,7 +852,12 @@ function collectUses(root: SyntaxNode): SwiftUsedNames {
         // `case let .some(v):`, `for case .x in xs`.
         dot = !QUALIFYING_DOT_PARENTS.has(parents[parents.length - 1] ?? '');
         break;
+      case 'case':
+        // A `case` pattern matches an expression through `~=`, unwritten.
+        ops.add('~=');
+        break;
       default: {
+        for (const literal of LITERAL_TYPES[type] ?? []) literals.add(literal);
         const sugar = SUGAR_TYPES[type];
         if (sugar !== undefined) ids.add(sugar);
         else if (isOperatorToken(cursor.currentNode)) {
@@ -743,10 +897,12 @@ function collectUses(root: SyntaxNode): SwiftUsedNames {
       ? undefined
       : [...implicit].map((name) => index.get(name)!).sort((a, b) => a - b);
   const opList = sorted(ops);
+  const literalList = sorted(literals);
   return {
     ids: idList,
     ...(implicitIndices ? { implicit: implicitIndices } : {}),
     ...(opList ? { ops: opList } : {}),
+    ...(literalList ? { literals: literalList } : {}),
   };
 }
 
@@ -829,6 +985,16 @@ export function readSwiftNameFacts(parsed: ParsedFile): SwiftNameFacts | undefin
     (declares === null ||
       (isNameList(declares.top) &&
         isNameList(declares.ops) &&
+        (declares.results === undefined ||
+          (Array.isArray(declares.results) &&
+            declares.results.every(
+              (entry) => Array.isArray(entry) && entry.length > 0 && isNameList(entry),
+            ))) &&
+        (declares.stdOps === undefined ||
+          (Array.isArray(declares.stdOps) &&
+            declares.stdOps.every(
+              (entry) => Array.isArray(entry) && entry.length > 0 && isNameList(entry),
+            ))) &&
         isNameList(declares.ext) &&
         isNameList(declares.statics) &&
         isNameList(declares.extTypes))) &&
@@ -839,7 +1005,8 @@ export function readSwiftNameFacts(parsed: ParsedFile): SwiftNameFacts | undefin
         Array.isArray(uses.ids) &&
         isNameList(uses.ids) &&
         isIndexList(uses.implicit, uses.ids.length) &&
-        isNameList(uses.ops)))
+        isNameList(uses.ops) &&
+        isNameList(uses.literals)))
   ) {
     const set = (names: readonly string[] | undefined) => new Set(names ?? []);
     read = {
@@ -849,6 +1016,12 @@ export function readSwiftNameFacts(parsed: ParsedFile): SwiftNameFacts | undefin
             declares: {
               top: set(declares.top),
               ops: set(declares.ops),
+              stdOps: new Map(
+                (declares.stdOps ?? []).map(([op, ...types]) => [op!, new Set(types)]),
+              ),
+              results: new Map(
+                (declares.results ?? []).map(([name, ...types]) => [name!, new Set(types)]),
+              ),
               ext: set(declares.ext),
               statics: set(declares.statics),
               extTypes: set(declares.extTypes),
@@ -862,6 +1035,7 @@ export function readSwiftNameFacts(parsed: ParsedFile): SwiftNameFacts | undefin
               ids: set(uses.ids),
               implicit: new Set((uses.implicit ?? []).map((i) => uses.ids[i]!)),
               ops: set(uses.ops),
+              literals: set(uses.literals),
             },
           }),
     };

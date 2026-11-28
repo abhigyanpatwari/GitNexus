@@ -150,16 +150,9 @@ export const DROPS_FIXTURE: Record<string, string> = {
   'Drop/Runner.swift':
     'public struct Runner {\n    public init() {}\n    public func run() {}\n    public var state = 0\n}\n',
   'Drop/Make.swift': 'public func makeRunner() -> Runner { Runner() }\n',
-  'Drop/Tok.swift': 'public struct Tok {}\n',
-  'Drop/TokEq.swift': 'public func == (a: Tok, b: Tok) -> Bool { true }\n',
-  'Drop/StringPlus.swift':
-    'extension String {\n    public static func + (a: String, b: Int) -> String { a }\n}\n',
   'Drop/Label.swift': 'public func label() -> String { "" }\n',
   'Drop/StringIndex.swift':
     'extension String {\n    public subscript(i: Int) -> Character { first! }\n}\n',
-  'Drop/Vec.swift':
-    'public struct Vec {\n    public init() {}\n    public static func + (a: Vec, b: Vec) -> Vec { a }\n}\n',
-  'Drop/MakeVec.swift': 'public func makeVec() -> Vec { Vec() }\n',
   'App/Inherited.swift': 'import Drop\n\nfunc use() {\n    Sub().configure()\n}\n',
   'App/InheritedLocal.swift':
     'import Drop\n\nfunc use() {\n    let s = Sub()\n    s.configure()\n}\n',
@@ -167,13 +160,10 @@ export const DROPS_FIXTURE: Record<string, string> = {
   'App/InheritedInside.swift':
     'import Drop\n\nfinal class Mine: Sub {\n    func use() {\n        configure()\n    }\n}\n',
   'App/UnlabelledSubscript.swift': 'import Drop\n\nfunc use() -> Character {\n    label()[0]\n}\n',
-  'App/TypeBodyOp.swift': 'import Drop\n\nfunc use() {\n    _ = makeVec() + makeVec()\n}\n',
   'App/Conforms.swift': 'import Drop\n\nstruct S: P {}\n',
   'App/ImplicitInit.swift': 'import Drop\n\nfunc use() {\n    setup(.init(x: 1))\n}\n',
   'App/Inferred.swift':
     'import Drop\n\nfunc use() {\n    let r = makeRunner()\n    r.run()\n    _ = r.state\n}\n',
-  'App/StdOp.swift': 'import Drop\n\nfunc use(_ a: Tok, _ b: Tok) -> Bool {\n    a == b\n}\n',
-  'App/LiteralOp.swift': 'import Drop\n\nfunc use() -> Int {\n    ("a" + 1).count\n}\n',
 };
 
 /** A type the importer uses only through a `typealias`, in every shape the
@@ -224,6 +214,35 @@ export const ALIASES_FIXTURE: Record<string, string> = {
   'Facade/Cash.swift': 'import Core\n\npublic typealias Cash = Money\n',
   'App/CrossImportAlias.swift':
     'import Core\nimport Facade\n\nfunc use() {\n    _ = Cash.zero\n}\n',
+};
+
+/** An importer that uses a type of the module only through an overload of a
+ *  standard operator, in each place the overload can be declared, and the
+ *  one way of reaching operands the facts do not follow. No CALLS or ACCESSES
+ *  edge records an operator use. */
+export const OPERATORS_FIXTURE: Record<string, string> = {
+  // A top-level overload on a type the importer spells.
+  'Op/Tok.swift': 'public struct Tok {}\n',
+  'Op/TokEq.swift': 'public func == (a: Tok, b: Tok) -> Bool { true }\n',
+  'App/StdOp.swift': 'import Op\n\nfunc use(_ a: Tok, _ b: Tok) -> Bool {\n    a == b\n}\n',
+  // An extension overload of an SDK type, used on literals.
+  'Op/StringPlus.swift':
+    'extension String {\n    public static func + (a: String, b: Int) -> String { a }\n}\n',
+  'App/LiteralOp.swift': 'import Op\n\nfunc use() -> Int {\n    ("a" + 1).count\n}\n',
+  // A type-body overload, on values of a top-level function's result type.
+  'Op/Vec.swift':
+    'public struct Vec {\n    public init() {}\n    public static func + (a: Vec, b: Vec) -> Vec { a }\n}\n',
+  'Op/MakeVec.swift': 'public func makeVec() -> Vec { Vec() }\n',
+  'App/TypeBodyOp.swift': 'import Op\n\nfunc use() {\n    _ = makeVec() + makeVec()\n}\n',
+  // `==` on operands of a type no `==` overload here takes.
+  'App/IntsOnly.swift': 'import Op\n\nfunc use(_ x: Int) -> Bool {\n    x - 1 == 2\n}\n',
+  // Operands that are a member's result: not followed.
+  'Op/Vec2.swift':
+    'public struct Vec2 {\n    public init() {}\n    public static func + (a: Vec2, b: Vec2) -> Vec2 { a }\n}\n',
+  'Op/Factory.swift':
+    'public struct Factory {\n    public init() {}\n    public func make() -> Vec2 { Vec2() }\n}\n',
+  'App/MemberOp.swift':
+    'import Op\n\nfunc use() {\n    _ = Factory().make() + Factory().make()\n}\n',
 };
 
 /** One declaration per target file, next to an unrelated `struct Keep_k`, and an
@@ -502,6 +521,8 @@ export const SIZE_SDK_EXTENSIONS = 50;
 export const SIZE_COMMON_EXTENSIONS = 5;
 export const SIZE_DTO_FILES = 20;
 export const SIZE_IMPORTERS = 30;
+/** Model files that each conform to `Equatable` with their own `==`. */
+export const SIZE_EQUATABLE = 40;
 
 export function sizeFixture(): Record<string, string> {
   const files: Record<string, string> = {};
@@ -568,6 +589,25 @@ export function sizeFixture(): Record<string, string> {
       '}',
       '',
     ].join('\n');
+    // An importer that spells one Equatable model, compares two of its
+    // values, and compares and adds plain integers.
+    const q = k % SIZE_EQUATABLE;
+    files[`App/Compares${k}.swift`] = [
+      'import Eq',
+      '',
+      `func compares${k}(_ a: Eq${q}, _ b: Eq${q}, _ x: Int) -> Bool {`,
+      '    a == b && x + 1 == 2 && x < 3',
+      '}',
+      '',
+    ].join('\n');
   }
+  for (let q = 0; q < SIZE_EQUATABLE; q++)
+    files[`Eq/Eq${q}.swift`] = [
+      `public struct Eq${q}: Equatable {`,
+      '    public var id = 0',
+      `    public static func == (lhs: Eq${q}, rhs: Eq${q}) -> Bool { lhs.id == rhs.id }`,
+      '}',
+      '',
+    ].join('\n');
   return files;
 }

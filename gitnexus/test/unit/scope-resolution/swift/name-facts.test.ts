@@ -278,6 +278,36 @@ describe.skipIf(!swiftAvailable)('swiftReaches', () => {
       'let m: Model? = nil',
       true,
     ],
+    [
+      'a top-level standard-operator overload on a type it spells',
+      'public func == (a: Tok, b: Tok) -> Bool { true }',
+      'func f(_ a: Tok, _ b: Tok) -> Bool { a == b }',
+      true,
+    ],
+    [
+      'a top-level standard-operator overload on types it never reaches',
+      'public func == (a: Tok, b: Tok) -> Bool { true }',
+      'func f(_ a: Int) -> Bool { a == 1 }',
+      false,
+    ],
+    [
+      'a standard-operator overload on a type it spells, unused token',
+      'public func == (a: Tok, b: Tok) -> Bool { true }',
+      'let t: Tok? = nil',
+      false,
+    ],
+    [
+      'an extension overload on the type of a literal it writes',
+      'extension String {\n    public static func + (a: String, b: Int) -> String { a }\n}',
+      'let s = ("a" + 1).count',
+      true,
+    ],
+    [
+      'a type-body overload on its own type',
+      'public struct Vec {\n    public static func + (a: Vec, b: Vec) -> Vec { a }\n}',
+      'func f(_ a: Vec) -> Vec { a + a }',
+      true,
+    ],
     ['nothing at all', '// nothing\n', 'let m: Model? = nil', false],
   ])('%s: %s', (_what, target, use, expected) => {
     expect(swiftReaches(importer(use), declares(target))).toBe(expected);
@@ -334,6 +364,67 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
 
   it('records a backticked identifier without its backticks', () => {
     expect(importer('let v = `guard`()').ids).toContain('guard');
+  });
+
+  it.each([
+    ['public func == (a: Tok, b: Tok) -> Bool { true }', [['==', 'Tok']]],
+    [
+      'public struct Vec {\n    public static func + (a: Vec, b: Vec) -> Vec { a }\n    static func < (a: Vec, b: [Int]) -> Bool { true }\n}',
+      [
+        ['+', 'Vec'],
+        ['<', 'Array', 'Int', 'Vec'],
+      ],
+    ],
+    [
+      'extension String {\n    public static func + (a: String, b: Int?) -> String { a }\n}',
+      [['+', 'Int', 'Optional', 'String']],
+    ],
+    ['private func == (a: Tok, b: Tok) -> Bool { true }', undefined],
+  ])('lists the standard-operator overloads of `%s` with their operand types', (source, ops) => {
+    emitSwiftScopeCaptures(source, 'Mod/Ops.swift');
+    expect(collectSwiftCaptureSideChannel('Mod/Ops.swift')?.nameFacts.declares?.stdOps).toEqual(
+      ops,
+    );
+  });
+
+  it('lists the declared types of top-level functions and variables', () => {
+    emitSwiftScopeCaptures(
+      [
+        'public func makeVec(a: Int) -> Vec { Vec() }',
+        'public var current: Box<Item>? = nil',
+        'public let made = Vec()',
+        'public func nothing() {}',
+      ].join('\n'),
+      'Mod/Results.swift',
+    );
+    expect(
+      collectSwiftCaptureSideChannel('Mod/Results.swift')?.nameFacts.declares?.results,
+    ).toEqual([
+      ['current', 'Box', 'Item', 'Optional'],
+      ['made', 'Vec'],
+      ['makeVec', 'Vec'],
+    ]);
+  });
+
+  it.each([
+    ['let s = "a" + "b"', ['String', 'Character']],
+    ['let n = 1 + 2', ['Int', 'Double']],
+    ['let d = 1.5 * 2.0', ['Double']],
+    ['let b = true && false', ['Bool']],
+    ['let o: Int? = nil', ['Optional']],
+  ])('records the standard types the literals of `%s` can have', (statement, types) => {
+    expect([...importer(`func f() {\n    ${statement}\n}`).literals]).toEqual(
+      expect.arrayContaining(types),
+    );
+  });
+
+  it('records `~=` for a `case` pattern, which matches through it unwritten', () => {
+    expect(
+      importer(
+        'func f(_ x: Int) {\n    switch x {\n    case 1: break\n    default: break\n    }\n}',
+      ).ops,
+    ).toContain('~=');
+    expect(importer('func f(_ x: Int) {\n    if case 1 = x {}\n}').ops).toContain('~=');
   });
 
   it.each([
