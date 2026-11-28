@@ -781,6 +781,7 @@ const WINDOWS_CODE_PAGE_ERROR_RE =
   /no mapping for the unicode character|ERROR_NO_UNICODE_TRANSLATION|target multi-byte code page|no file found that matches the pattern|cannot open file/i;
 const LOCK_CONTENTION_RE =
   /could not set lock|only one write transaction at a time|database is locked|already in use|lock contention|\bdeadlock\b|\block(?:ed|ing)?\b|\bbusy\b/i;
+const ABSOLUTE_PATH_TOKEN_RE = /(?:[A-Za-z]:[\\/]|\\\\)[^\s"')]+|(?<=^|[\s"'(:])\/[^\s"')]+/g;
 
 const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -789,18 +790,19 @@ const stripDbPathVariants = (
   dbPath: string | undefined,
   platform: NodeJS.Platform,
 ): string => {
-  if (!dbPath) return message;
-  const variants = Array.from(
-    new Set([dbPath, dbPath.replace(/\\/g, '/'), dbPath.replace(/\\/g, '\\\\')]),
-  )
-    .filter((v) => v.length > 0)
-    .sort((a, b) => b.length - a.length);
-  const flags = platform === 'win32' ? 'gi' : 'g';
   let stripped = message;
-  for (const variant of variants) {
-    stripped = stripped.replace(new RegExp(escapeRegExp(variant), flags), ' ');
+  if (dbPath) {
+    const variants = Array.from(
+      new Set([dbPath, dbPath.replace(/\\/g, '/'), dbPath.replace(/\\/g, '\\\\')]),
+    )
+      .filter((v) => v.length > 0)
+      .sort((a, b) => b.length - a.length);
+    const flags = platform === 'win32' ? 'gi' : 'g';
+    for (const variant of variants) {
+      stripped = stripped.replace(new RegExp(escapeRegExp(variant), flags), ' ');
+    }
   }
-  return stripped;
+  return stripped.replace(ABSOLUTE_PATH_TOKEN_RE, ' ');
 };
 
 export function ladybugUnavailableError(

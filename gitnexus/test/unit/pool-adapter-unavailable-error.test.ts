@@ -129,4 +129,45 @@ describe('ladybugUnavailableError', () => {
       expect(err.message).toContain(msg);
     }
   });
+
+  it('does not trigger rebuild wording for sibling, UNC, or POSIX paths containing busy/locked', () => {
+    const dbPath = 'C:\\work\\busy-repo\\.gitnexus\\lbug';
+    for (const [inner, pathArg, plat] of [
+      ['Permission denied: cannot open C:\\work\\busy-repo\\.gitnexus\\lbug.wal', dbPath, 'win32'],
+      ['Permission denied: cannot open C:/work/busy-repo/other/file', dbPath, 'win32'],
+      [
+        'Permission denied: cannot open \\\\server\\busy-share\\repo\\.gitnexus\\lbug',
+        dbPath,
+        'win32',
+      ],
+      [
+        'Permission denied: cannot open /home/locked/repo/.gitnexus/lbug',
+        '/other/repo/lbug',
+        'linux',
+      ],
+    ] as const) {
+      const err = ladybugUnavailableError('my-repo', new Error(inner), pathArg, plat);
+      expect(err.message).toBe(`LadybugDB unavailable for my-repo: ${inner}`);
+      expect(err.message).not.toContain('Another process may be rebuilding');
+    }
+  });
+
+  it('still matches real lock messages that include an absolute path', () => {
+    for (const [msg, pathArg, plat] of [
+      [
+        'Could not set lock on file : /home/locked/repo/.gitnexus/lbug',
+        '/home/locked/repo/.gitnexus/lbug',
+        'linux',
+      ],
+      [
+        'Could not set lock on file C:\\work\\busy-repo\\.gitnexus\\lbug',
+        'C:\\work\\busy-repo\\.gitnexus\\lbug',
+        'win32',
+      ],
+    ] as const) {
+      const err = ladybugUnavailableError('my-repo', new Error(msg), pathArg, plat);
+      expect(err.message).toContain('Another process may be rebuilding the index');
+      expect(err.message).toContain(msg);
+    }
+  });
 });
