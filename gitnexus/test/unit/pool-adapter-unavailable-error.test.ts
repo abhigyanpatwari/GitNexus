@@ -5,6 +5,7 @@ describe('ladybugUnavailableError', () => {
   it('keeps the rebuild wording for real engine lock errors and preserves inner message', () => {
     for (const msg of [
       'IO exception: Could not set lock on file',
+      'Could not acquire lock on file C:\\Program Files\\busy tools\\repo\\.gitnexus\\lbug',
       'Only one write transaction at a time is allowed in the system.',
       'Database is locked',
     ]) {
@@ -42,13 +43,11 @@ describe('ladybugUnavailableError', () => {
     expect(err.message).not.toContain('Another process may be rebuilding');
   });
 
-  it('adds an actionable non-ASCII hint on win32 with non-ASCII path and code-page/open error', () => {
+  it('adds an actionable non-ASCII hint on win32 with non-ASCII effective path and explicit code-page error', () => {
     const nonAsciiPath = 'C:\\Users\\한글사용자\\repo\\.gitnexus\\lbug';
     for (const inner of [
       'No mapping for the Unicode character exists in the target multi-byte code page.',
       'ERROR_NO_UNICODE_TRANSLATION',
-      'Binder exception: No file found that matches the pattern: C:/Users/한글사용자/repo/.gitnexus/lbug.',
-      'IO exception: Cannot open file',
     ]) {
       const err = ladybugUnavailableError('my-repo', new Error(inner), nonAsciiPath, 'win32');
       expect(err.message).toContain(`LadybugDB unavailable for my-repo: ${inner}`);
@@ -59,6 +58,31 @@ describe('ladybugUnavailableError', () => {
       expect(err.message).not.toContain('fsutil');
       expect(err.message).not.toContain('Another process may be rebuilding');
     }
+  });
+
+  it('omits the Windows code-page hint for generic open errors even on a non-ASCII effective path, and when effective path is ASCII', () => {
+    const nonAsciiPath = 'C:\\Users\\한글사용자\\repo\\.gitnexus\\lbug';
+    const genericOpenErr = ladybugUnavailableError(
+      'my-repo',
+      new Error('IO exception: Cannot open file'),
+      nonAsciiPath,
+      'win32',
+    );
+    expect(genericOpenErr.message).toBe(
+      'LadybugDB unavailable for my-repo: IO exception: Cannot open file',
+    );
+    expect(genericOpenErr.message).not.toContain('Windows ANSI code page');
+
+    const convertedAsciiErr = ladybugUnavailableError(
+      'my-repo',
+      new Error('IO exception: Cannot open file'),
+      'C:\\Users\\JAGADE~1\\repo\\.gitnexus\\lbug',
+      'win32',
+    );
+    expect(convertedAsciiErr.message).toBe(
+      'LadybugDB unavailable for my-repo: IO exception: Cannot open file',
+    );
+    expect(convertedAsciiErr.message).not.toContain('Windows ANSI code page');
   });
 
   it('omits the Windows code-page hint on POSIX or when the win32 path is ASCII', () => {
@@ -94,7 +118,7 @@ describe('ladybugUnavailableError', () => {
 
   it('preserves the Windows non-ASCII code-page hint when dbPath also contains busy-repo', () => {
     const dbPath = 'C:\\work\\busy-repo\\한글\\.gitnexus\\lbug';
-    const inner = `Permission denied: cannot open file ${dbPath}`;
+    const inner = `No mapping for the Unicode character exists in the target multi-byte code page: ${dbPath}`;
     const err = ladybugUnavailableError('my-repo', new Error(inner), dbPath, 'win32');
     expect(err.message).toContain(`LadybugDB unavailable for my-repo: ${inner}`);
     expect(err.message).toContain(
