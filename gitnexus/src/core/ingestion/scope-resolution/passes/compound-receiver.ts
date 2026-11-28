@@ -158,7 +158,8 @@ interface ResolveCompoundReceiverOptions {
    * `x as T`), which changes the type the checker sees and never the runtime object.
    * So the target is looked up in the type namespace (`import type` counts), a receiver
    * already known to be constructed as `A` stays `A`, and a target that names no class
-   * resolves nothing rather than guessing from the operand's declared type.
+   * resolves nothing rather than guessing from the operand's declared type. The
+   * classifier handles recognized but unsupported outer targets separately.
    * Default `false`.
    */
   readonly castsAreTypeAssertions?: boolean;
