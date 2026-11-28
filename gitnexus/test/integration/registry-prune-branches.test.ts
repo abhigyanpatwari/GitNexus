@@ -425,4 +425,29 @@ describe('registry prune-branches (#3332)', () => {
       await wtHandle.cleanup();
     }
   });
+
+  it('holds the slot index lock across removeBranchSlot until deletion completes', async () => {
+    const { repo, dirs } = await seedBranches({
+      deleted: ['feat/held'],
+      live: [],
+    });
+    const slotDir = dirs['feat/held'];
+    let observedLockContention = false;
+    const origRm = fs.rm.bind(fs);
+    vi.spyOn(fs, 'rm').mockImplementation(async (target, opts) => {
+      if (path.resolve(String(target)) === path.resolve(slotDir)) {
+        await expect(acquireIndexLock(slotDir, { timeoutMs: 1, sweep: false })).rejects.toThrow();
+        observedLockContention = true;
+      }
+      return origRm(target, opts);
+    });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    const result = await pruneBranchesCommand({ repo, json: true });
+
+    expect(observedLockContention).toBe(true);
+    expect(result.pruned).toEqual(['feat/held']);
+    expect(process.exitCode).toBeUndefined();
+    await expect(fs.access(slotDir)).rejects.toThrow();
+  });
 });

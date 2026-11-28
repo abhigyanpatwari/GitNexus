@@ -51,15 +51,18 @@ export interface PruneBranchesResult {
   error?: string;
 }
 
-const isSlotBusy = async (slotDir: string): Promise<boolean> => {
-  let lock: Awaited<ReturnType<typeof acquireIndexLock>> | undefined;
+const acquireSlotLockForPrune = async (
+  slotDir: string,
+): Promise<Awaited<ReturnType<typeof acquireIndexLock>> | null> => {
   try {
-    lock = await acquireIndexLock(slotDir, { timeoutMs: 1, sweep: false });
-    return lock.lockFree;
+    const lock = await acquireIndexLock(slotDir, { timeoutMs: 1, sweep: false });
+    if (lock.lockFree) {
+      lock.release();
+      return null;
+    }
+    return lock;
   } catch {
-    return true;
-  } finally {
-    lock?.release();
+    return null;
   }
 };
 
@@ -330,16 +333,25 @@ export const pruneBranchesCommand = async (
         skippedLive.push(slot.branch);
         continue;
       }
-      if (slot.dir !== null && (await isSlotBusy(slot.dir))) {
-        skippedBusy.push(slot.branch);
-        continue;
+      let slotLock: Awaited<ReturnType<typeof acquireIndexLock>> | null = null;
+      if (slot.dir !== null) {
+        slotLock = await acquireSlotLockForPrune(slot.dir);
+        if (slotLock === null) {
+          skippedBusy.push(slot.branch);
+          continue;
+        }
       }
-      const removed = await removeBranchSlot({
-        repoPath: resolvedRepoPath,
-        storagePath,
-        branch: slot.branch,
-        dir: slot.dir,
-      });
+      let removed: Awaited<ReturnType<typeof removeBranchSlot>>;
+      try {
+        removed = await removeBranchSlot({
+          repoPath: resolvedRepoPath,
+          storagePath,
+          branch: slot.branch,
+          dir: slot.dir,
+        });
+      } finally {
+        slotLock?.release();
+      }
       if (!removed.ok) {
         failed.push({
           branch: slot.branch,
