@@ -694,7 +694,8 @@ interface LanguageProviderConfig {
 
   /** Calls that render a template by name (e.g. Laravel `view('posts.show')`).
    *  The parse worker records each with its enclosing callable; the blade
-   *  phase links the calling file to the template. Default: undefined. */
+   *  phase links that callable (or the file, outside any callable) to the
+   *  template. Default: undefined. */
   readonly extractViewRenderCalls?: (tree: Parser.Tree) => ViewRenderSite[];
 
   /** Extract tool registrations after captures, using only emitted callable identities.
