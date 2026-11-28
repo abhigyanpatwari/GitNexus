@@ -1,4 +1,5 @@
 import { describe, expect, it, vi } from 'vitest';
+import { escapeCypherString } from 'gitnexus-shared';
 import { createGraphRAGTools, type GraphRAGBackend } from '../../src/core/llm/tools';
 
 const noOpBackend: GraphRAGBackend = {
@@ -371,5 +372,47 @@ describe('Graph-RAG impact risk contract', () => {
 
     expect(output).toContain('AMBIGUOUS TARGET');
     expect(output).toContain('Could not uniquely match');
+  });
+
+  it('escapes Cypher string literals with backslash escapes rather than SQL quote doubling', async () => {
+    expect(escapeCypherString("we'ird\\path")).toBe("we\\'ird\\\\path");
+
+    const executeQuery = vi.fn(async (query: string) => {
+      if (query.includes('LIMIT 10')) {
+        return [{ id: "Function:src/a'b\\c.ts:fn", nodeType: 'Function', filePath: "src/a'b\\c.ts" }];
+      }
+      if (query.includes('LIMIT 5')) {
+        return [
+          {
+            id: "Function:src/sym'bol\\name.ts:fn",
+            name: "sym'bol\\name",
+            filePath: "src/sym'bol\\name.ts",
+            nodeType: 'Function',
+          },
+        ];
+      }
+      return [];
+    });
+
+    await impactTool({ ...noOpBackend, executeQuery }).invoke({
+      target: "a'b\\c",
+      direction: 'upstream',
+      maxDepth: 1,
+    });
+
+    const queries = executeQuery.mock.calls.map(([sql]) => sql);
+    expect(queries.some((sql) => sql.includes("a\\'b\\\\c"))).toBe(true);
+    expect(queries.some((sql) => sql.includes("Function:src/a\\'b\\\\c.ts:fn"))).toBe(true);
+    expect(queries.some((sql) => sql.includes("''"))).toBe(false);
+
+    const explore = createGraphRAGTools({ ...noOpBackend, executeQuery }).find(
+      (candidate) => candidate.name === 'explore',
+    )!;
+    executeQuery.mockClear();
+    await explore.invoke({ target: "sym'bol\\name", type: 'symbol' });
+
+    const exploreQueries = executeQuery.mock.calls.map(([sql]) => sql);
+    expect(exploreQueries.some((sql) => sql.includes("sym\\'bol\\\\name"))).toBe(true);
+    expect(exploreQueries.some((sql) => sql.includes("''"))).toBe(false);
   });
 });

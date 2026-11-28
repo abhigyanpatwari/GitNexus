@@ -17,5 +17,4 @@
  * LadybugDB's CSV reader (`ESCAPE='"'`), a different grammar with its own
  * rules — its `''` usages are not this bug.
  */
-export const escapeCypherString = (value: string): string =>
-  value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+export { escapeCypherString } from 'gitnexus-shared';
