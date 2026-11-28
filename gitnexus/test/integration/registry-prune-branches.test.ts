@@ -34,8 +34,8 @@ describe('registry prune-branches (#3332)', () => {
   let savedExitCode: typeof process.exitCode;
 
   beforeEach(async () => {
-    home = await createTempDir('gitnexus-reg-prune-home-');
-    fixture = await createTempDir('gitnexus-reg-prune-repo-');
+    home = await createTempDir('gitnexus-test-reg-prune-home-');
+    fixture = await createTempDir('gitnexus-test-reg-prune-repo-');
     savedHome = process.env.GITNEXUS_HOME;
     savedGitDir = process.env.GIT_DIR;
     savedGitWorkTree = process.env.GIT_WORK_TREE;
@@ -191,7 +191,7 @@ describe('registry prune-branches (#3332)', () => {
   });
 
   it('ignores inherited GIT_DIR from another repository so live branches in --repo survive', async () => {
-    const repoA = await createTempDir('gitnexus-reg-prune-other-');
+    const repoA = await createTempDir('gitnexus-test-reg-prune-other-');
     try {
       await seedBranches({ deleted: [], live: [] }, repoA.dbPath);
       const { repo: repoB, dirs: dirsB } = await seedBranches({
@@ -411,7 +411,7 @@ describe('registry prune-branches (#3332)', () => {
       deleted: ['feat/main-gone'],
       live: [],
     });
-    const wtHandle = await createTempDir('gitnexus-reg-prune-wt-');
+    const wtHandle = await createTempDir('gitnexus-test-reg-prune-wt-');
     try {
       const wtDir = path.join(wtHandle.dbPath, 'wt');
       execFileSync('git', ['worktree', 'add', wtDir, '-b', 'wt-base'], {
@@ -560,7 +560,7 @@ describe('registry prune-branches (#3332)', () => {
   });
 
   it('prunes the target repo even when process.env.GIT_DIR points to another repository', async () => {
-    const otherHandle = await createTempDir('gitnexus-reg-prune-other-');
+    const otherHandle = await createTempDir('gitnexus-test-reg-prune-other-');
     try {
       initGitRepo(otherHandle.dbPath);
       await fs.writeFile(path.join(otherHandle.dbPath, 'other.ts'), 'export const o = 1;\n');
@@ -588,10 +588,10 @@ describe('registry prune-branches (#3332)', () => {
       deleted: ['feat/symlink-alias'],
       live: [],
     });
-    const linkParent = await createTempDir('gitnexus-reg-prune-link-');
+    const linkParent = await createTempDir('gitnexus-test-reg-prune-link-');
     const symlinkRepo = path.join(linkParent.dbPath, 'repo-alias');
     try {
-      await fs.symlink(repo, symlinkRepo, 'dir');
+      await fs.symlink(repo, symlinkRepo, process.platform === 'win32' ? 'junction' : 'dir');
       const symlinkSlot = path.join(
         symlinkRepo,
         '.gitnexus',
@@ -709,7 +709,13 @@ describe('registry prune-branches (#3332)', () => {
       'feat/two-run-tomb',
     );
 
-    // Run 2: normal fs ops -> reconciles tombstone in storagePath before dropping registry row.
+    // Run 2: normal fs ops -> reconciles tombstone in storagePath before dropping registry row,
+    // without touching non-UUID files that happen to share the prefix.
+    const decoyPath = path.join(
+      storagePath,
+      `.pruning-${branchSlug('feat/two-run-tomb')}-not-a-uuid`,
+    );
+    await fs.writeFile(decoyPath, 'keep-me', 'utf8');
     rmSpy.mockRestore();
     renameSpy.mockRestore();
     process.exitCode = undefined;
@@ -721,13 +727,18 @@ describe('registry prune-branches (#3332)', () => {
     if (capturedTomb) {
       await expect(fs.access(capturedTomb)).rejects.toThrow();
     }
-    expect((await fs.readdir(storagePath)).some((n) => n.startsWith('.pruning-'))).toBe(false);
+    await expect(fs.access(decoyPath)).resolves.toBeUndefined();
+    expect(
+      (await fs.readdir(storagePath)).some(
+        (n) => n.startsWith('.pruning-') && !n.endsWith('not-a-uuid'),
+      ),
+    ).toBe(false);
     expect((await listRegisteredRepos())[0]?.branches ?? []).toEqual([]);
   });
 
   it('scrubs GIT_DIR on the getCurrentCheckout fallback path for unborn repositories', async () => {
-    const committedHandle = await createTempDir('gitnexus-reg-prune-committed-');
-    const unbornHandle = await createTempDir('gitnexus-reg-prune-unborn-');
+    const committedHandle = await createTempDir('gitnexus-test-reg-prune-committed-');
+    const unbornHandle = await createTempDir('gitnexus-test-reg-prune-unborn-');
     try {
       initGitRepo(committedHandle.dbPath);
       await fs.writeFile(path.join(committedHandle.dbPath, 'c.ts'), 'export const c = 1;\n');
@@ -767,5 +778,30 @@ describe('registry prune-branches (#3332)', () => {
     await expect(fs.access(dirs['feat/tomb-rm-fail'])).resolves.toBeUndefined();
     const entries = await listRegisteredRepos();
     expect(entries[0]?.branches?.map((b) => b.branch)).toContain('feat/tomb-rm-fail');
+  });
+
+  it('retains the registry summary when tombstone rm fails and restore succeeds (single-failure)', async () => {
+    const { repo, dirs } = await seedBranches({
+      deleted: ['feat/restore-ok-fail'],
+      live: [],
+    });
+    const origRm = fs.rm.bind(fs);
+    vi.spyOn(fs, 'rm').mockImplementation(async (target, opts) => {
+      if (path.basename(String(target)).startsWith('.pruning-')) {
+        throw new Error('simulated EPERM on tombstone rm');
+      }
+      return origRm(target, opts);
+    });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    const result = await pruneBranchesCommand({ repo, json: true });
+
+    expect(result.pruned).toEqual([]);
+    expect(result.failed).toHaveLength(1);
+    expect(result.failed[0]?.branch).toBe('feat/restore-ok-fail');
+    expect(process.exitCode).toBe(1);
+    await expect(fs.access(dirs['feat/restore-ok-fail'])).resolves.toBeUndefined();
+    const entries = await listRegisteredRepos();
+    expect(entries[0]?.branches?.map((b) => b.branch)).toContain('feat/restore-ok-fail');
   });
 });

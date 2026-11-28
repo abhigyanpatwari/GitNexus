@@ -628,9 +628,10 @@ export interface RepoMeta {
    */
   branch?: string;
   /**
-   * `true` when intentionally indexed with an explicit `--branch` label on a
-   * detached HEAD / non-git checkout, `false` when indexed on an attached
-   * branch ref, or `undefined` for pre-upgrade metadata.
+   * Provenance for a per-branch sub-index under `branches/<slug>/` (absent on
+   * flat workspace slots): `true` when intentionally indexed with an explicit
+   * `--branch` label on a detached HEAD or non-git checkout, `false` when indexed
+   * on an attached branch ref, or `undefined` for pre-upgrade metadata.
    */
   detached?: boolean;
   /**

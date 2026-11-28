@@ -27,8 +27,10 @@ export interface BranchSummary {
   /** Git branch name this sub-index represents. */
   branch: string;
   /**
-   * `true` when indexed with an explicit `--branch` label on a detached HEAD,
-   * `false` when indexed on an attached branch ref, or `undefined` for pre-upgrade metadata.
+   * Provenance for a per-branch sub-index under `branches/<slug>/`:
+   * `true` when indexed with an explicit `--branch` label on a detached HEAD or
+   * non-git checkout, `false` when indexed on an attached branch ref, or `undefined`
+   * for pre-upgrade metadata.
    */
   detached?: boolean;
   indexedAt: string;

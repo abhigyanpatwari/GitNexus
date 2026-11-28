@@ -477,11 +477,10 @@ const removeValidatedSlotDir = async (
           } catch {
             /* keep failure and registry row even if restore fails */
           }
+          return keepRegistryFailure(deleteError);
         }
         if (await slotPathExists(tomb)) {
-          return keepRegistryFailure(
-            deleteError ?? new Error(`Could not remove branch index: ${tomb}`),
-          );
+          return keepRegistryFailure(new Error(`Could not remove branch index: ${tomb}`));
         }
       } else {
         await fs.unlink(dir);
@@ -539,11 +538,17 @@ const rmdirEmptyBranches = async (storagePath: string): Promise<boolean> => {
   }
 };
 
+const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const TOMB_UUID_PATTERN = '[0-9a-f]{8}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{4}-[0-9a-f]{12}';
+
 const reconcileSlotTombstones = async (
   storagePath: string,
   slotDir: string,
 ): Promise<RemoveBranchSlotResult | null> => {
-  const prefix = `.pruning-${path.basename(slotDir)}-`;
+  const tombPattern = new RegExp(
+    `^\\.pruning-${escapeRegExp(path.basename(slotDir))}-${TOMB_UUID_PATTERN}$`,
+    'i',
+  );
   let entries: string[];
   try {
     entries = await fs.readdir(storagePath);
@@ -552,7 +557,7 @@ const reconcileSlotTombstones = async (
     return keepRegistryFailure(toError(err));
   }
   for (const name of entries) {
-    if (!name.startsWith(prefix)) continue;
+    if (!tombPattern.test(name)) continue;
     const tombPath = path.join(storagePath, name);
     let rmError: Error | undefined;
     try {
