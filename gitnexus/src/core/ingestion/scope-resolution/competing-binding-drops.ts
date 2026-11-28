@@ -30,8 +30,23 @@ import type { ResolutionOutcome } from './resolution-outcome.js';
  *  is reported through `omittedNames`, never silent. */
 export const MAX_COMPETING_BINDING_NAMES = 500;
 
+/** Cap on persisted groups of names that share one dropped site. */
+export const MAX_COMPETING_BINDING_SHARED_GROUPS = 500;
+
+/** A site recorded under more names than this is not kept as a group. */
+export const MAX_COMPETING_BINDING_GROUP_NAMES = 64;
+
 /** Names quoted in one boundary note; the rest are counted, not listed. */
 const MAX_NOTE_NAMES = 5;
+
+/** Names that one dropped call site was recorded under, and how many sites
+ *  share exactly that set — an aliased import's local spelling and its
+ *  source name(s). Lets a query over several names count each site once. */
+export interface CompetingBindingSharedSites {
+  /** Two or more distinct names, in code-unit order. */
+  readonly names: readonly string[];
+  readonly sites: number;
+}
 
 export interface CompetingBindingDropSummary {
   readonly schemaVersion: 1;
@@ -46,6 +61,11 @@ export interface CompetingBindingDropSummary {
   /** Distinct names beyond the cap, omitted from `counts`. Absent when nothing
    *  was dropped from the map. */
   readonly omittedNames?: number;
+  /** Sites recorded under several names, grouped by name set. Absent when
+   *  every dropped site was recorded under one name. */
+  readonly sharedSites?: readonly CompetingBindingSharedSites[];
+  /** Name-set groups beyond the cap, omitted from `sharedSites`. */
+  readonly omittedSharedGroups?: number;
 }
 
 export interface CompetingBindingBoundary {
@@ -63,10 +83,10 @@ export function summarizeCompetingBindingDrops(
   outcomes: readonly ResolutionOutcome[],
   inputComplete = true,
 ): CompetingBindingDropSummary {
-  const counts = new Map<string, number>();
   // One site can be recorded under several names (an aliased import's local
-  // spelling and its source name), so sites are counted by position.
-  const sites = new Set<string>();
+  // spelling and its source name), so sites are keyed by position and each
+  // name counts a site once.
+  const namesBySite = new Map<string, Set<string>>();
   for (const outcome of outcomes) {
     if (
       outcome.kind !== 'suppressed' ||
@@ -76,16 +96,45 @@ export function summarizeCompetingBindingDrops(
     )
       continue;
     const { startLine, startCol, endLine, endCol } = outcome.range;
-    sites.add(`${outcome.filePath}:${startLine}:${startCol}:${endLine}:${endCol}`);
-    counts.set(outcome.name, (counts.get(outcome.name) ?? 0) + 1);
+    const site = `${outcome.filePath}:${startLine}:${startCol}:${endLine}:${endCol}`;
+    let names = namesBySite.get(site);
+    if (names === undefined) namesBySite.set(site, (names = new Set()));
+    names.add(outcome.name);
+  }
+  const counts = new Map<string, number>();
+  const groups = new Map<string, number>();
+  let oversizedGroups = 0;
+  for (const names of namesBySite.values()) {
+    for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
+    if (names.size < 2) continue;
+    if (names.size > MAX_COMPETING_BINDING_GROUP_NAMES) {
+      oversizedGroups++;
+      continue;
+    }
+    const key = JSON.stringify([...names].sort(compareCodeUnits));
+    groups.set(key, (groups.get(key) ?? 0) + 1);
   }
   const { kept, omitted: omittedNames } = rankAndCap(counts, MAX_COMPETING_BINDING_NAMES);
+  const { kept: keptGroups, omitted: cappedGroups } = rankAndCap(
+    groups,
+    MAX_COMPETING_BINDING_SHARED_GROUPS,
+  );
+  const omittedSharedGroups = cappedGroups + oversizedGroups;
   return {
     schemaVersion: 1,
     complete: inputComplete,
     counts: Object.fromEntries(kept),
-    totalSites: sites.size,
+    totalSites: namesBySite.size,
     ...(omittedNames > 0 ? { omittedNames } : {}),
+    ...(keptGroups.length > 0
+      ? {
+          sharedSites: keptGroups.map(([key, sites]) => ({
+            names: JSON.parse(key) as string[],
+            sites,
+          })),
+        }
+      : {}),
+    ...(omittedSharedGroups > 0 ? { omittedSharedGroups } : {}),
   };
 }
 
@@ -127,13 +176,62 @@ export function readCompetingBindingDropSummary(
   // Every recorded name stands for at least one recorded site, and a site
   // counted under several names is still one site.
   if ((names.length > 0 || omittedNames !== undefined) !== value.totalSites > 0) return undefined;
+  const sharedSites = readSharedSites(value.sharedSites, value.totalSites);
+  if (sharedSites === null) return undefined;
+  const rawOmittedGroups = value.omittedSharedGroups;
+  if (rawOmittedGroups !== undefined && !(count(rawOmittedGroups) && rawOmittedGroups > 0)) {
+    return undefined;
+  }
+  const omittedSharedGroups = rawOmittedGroups as number | undefined;
   return {
     schemaVersion: 1,
     complete: value.complete,
     counts: value.counts as Readonly<Record<string, number>>,
     totalSites: value.totalSites,
     ...(omittedNames !== undefined ? { omittedNames } : {}),
+    ...(sharedSites !== undefined ? { sharedSites } : {}),
+    ...(omittedSharedGroups !== undefined ? { omittedSharedGroups } : {}),
   };
+}
+
+/** `undefined` when absent, `null` when present but malformed. */
+function readSharedSites(
+  value: unknown,
+  totalSites: number,
+): CompetingBindingSharedSites[] | undefined | null {
+  if (value === undefined) return undefined;
+  if (
+    !Array.isArray(value) ||
+    value.length === 0 ||
+    value.length > MAX_COMPETING_BINDING_SHARED_GROUPS
+  ) {
+    return null;
+  }
+  const seen = new Set<string>();
+  const groups: CompetingBindingSharedSites[] = [];
+  let sharedTotal = 0;
+  for (const group of value) {
+    if (!record(group) || !count(group.sites) || group.sites === 0) return null;
+    const names = group.names;
+    if (
+      !Array.isArray(names) ||
+      names.length < 2 ||
+      names.length > MAX_COMPETING_BINDING_GROUP_NAMES ||
+      !names.every((name) => typeof name === 'string' && name.length > 0)
+    ) {
+      return null;
+    }
+    const sorted = [...(names as string[])].sort(compareCodeUnits);
+    if (new Set(sorted).size !== sorted.length || sorted.some((name, i) => name !== names[i])) {
+      return null;
+    }
+    const key = JSON.stringify(sorted);
+    if (seen.has(key)) return null;
+    seen.add(key);
+    sharedTotal += group.sites;
+    groups.push({ names: sorted, sites: group.sites });
+  }
+  return sharedTotal <= totalSites ? groups : null;
 }
 
 /** Prototype-safe dropped-call count for a name; see `lookupCount`. */
@@ -142,6 +240,29 @@ export function lookupCompetingBindingDropCount(
   symName: string,
 ): number | undefined {
   return lookupCount(summary?.counts, symName);
+}
+
+/**
+ * Distinct dropped sites behind the matched names. A site recorded under k
+ * matched names appears in k per-name counts, so each shared group takes back
+ * the k - 1 extra copies. If some groups were not persisted, the overlap is
+ * not fully known; the largest single-name count is then the figure that
+ * cannot overstate.
+ */
+function distinctMatchedSites(
+  summary: CompetingBindingDropSummary,
+  matched: readonly (readonly [string, number])[],
+): number {
+  if (matched.length === 0) return 0;
+  if (matched.length === 1) return matched[0][1];
+  if (summary.omittedSharedGroups !== undefined) return matched[0][1];
+  const matchedNames = new Set(matched.map(([name]) => name));
+  let sites = matched.reduce((total, [, count]) => total + count, 0);
+  for (const group of summary.sharedSites ?? []) {
+    const shared = group.names.filter((name) => matchedNames.has(name)).length;
+    if (shared > 1) sites -= (shared - 1) * group.sites;
+  }
+  return Math.max(matched[0][1], Math.min(sites, summary.totalSites));
 }
 
 const quoted = (names: readonly string[]): string => names.map((name) => `\`${name}\``).join(', ');
@@ -180,12 +301,7 @@ export function probeCompetingBindingBoundaries(
     if (sites !== undefined) matched.push([name, sites]);
   }
   matched.sort(([a, aSites], [b, bSites]) => bSites - aSites || compareCodeUnits(a, b));
-  // Per-name counts can share a site (an alias and its source name), so the
-  // sum is capped by the number of distinct sites the run dropped.
-  const competing = Math.min(
-    matched.reduce((total, [, sites]) => total + sites, 0),
-    summary.totalSites,
-  );
+  const competing = distinctMatchedSites(summary, matched);
   const notes: string[] = [];
   if (matched.length > 0) {
     const shown = matched.slice(0, MAX_NOTE_NAMES).map(([name]) => name);

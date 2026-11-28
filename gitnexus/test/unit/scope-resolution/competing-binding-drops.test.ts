@@ -79,6 +79,20 @@ describe('summarizeCompetingBindingDrops', () => {
       complete: true,
       counts: { fast_impl: 1, speedy: 1 },
       totalSites: 1,
+      sharedSites: [{ names: ['fast_impl', 'speedy'], sites: 1 }],
+    });
+  });
+
+  it('counts a site recorded twice under one name once', () => {
+    const summary = summarizeCompetingBindingDrops([
+      dropped('speedy', 'competing-binding-barrier', 'call', 901),
+      dropped('speedy', 'competing-binding-barrier', 'call', 901),
+    ]);
+    expect(summary).toEqual({
+      schemaVersion: 1,
+      complete: true,
+      counts: { speedy: 1 },
+      totalSites: 1,
     });
   });
 
@@ -97,6 +111,37 @@ describe('summarizeCompetingBindingDrops', () => {
     expect(lookupCompetingBindingDropCount(summary, 'speedy')).toBe(1);
     expect(lookupCompetingBindingDropCount(summary, 'constructor')).toBeUndefined();
     expect(lookupCompetingBindingDropCount(undefined, 'speedy')).toBeUndefined();
+  });
+});
+
+describe('shared-site groups', () => {
+  const persisted = (outcomes: ResolutionOutcome[]) =>
+    JSON.parse(JSON.stringify(summarizeCompetingBindingDrops(outcomes)));
+
+  it('counts each site once across a three-name group', () => {
+    const summary = persisted([
+      dropped('fast_impl', 'competing-binding-barrier', 'call', 960),
+      dropped('speedy', 'competing-binding-barrier', 'call', 960),
+      dropped('slowpoke', 'competing-binding-barrier', 'call', 960),
+      dropped('other', 'competing-binding-barrier', 'call', 961),
+    ]);
+    expect(summary.sharedSites).toEqual([{ names: ['fast_impl', 'slowpoke', 'speedy'], sites: 1 }]);
+    const all = probeCompetingBindingBoundaries(summary, ['fast_impl', 'speedy', 'slowpoke']);
+    expect(all.competing).toBe(1);
+    expect(all.notes[0]).toContain('1 call site invoking');
+    expect(probeCompetingBindingBoundaries(summary, ['speedy', 'other']).competing).toBe(2);
+  });
+
+  it('never overstates when shared groups were not all kept', () => {
+    const summary = {
+      ...persisted([
+        dropped('fast_impl', 'competing-binding-barrier', 'call', 970),
+        dropped('speedy', 'competing-binding-barrier', 'call', 970),
+        dropped('other', 'competing-binding-barrier', 'call', 971),
+      ]),
+      omittedSharedGroups: 1,
+    };
+    expect(probeCompetingBindingBoundaries(summary, ['fast_impl', 'speedy']).competing).toBe(1);
   });
 });
 
@@ -123,6 +168,17 @@ describe('readCompetingBindingDropSummary', () => {
     ['sites without names', { ...valid(), counts: {} }],
     ['an omitted-name count below the cap', { ...valid(), omittedNames: 3 }],
     ['an array', []],
+    ['an empty shared-site list', { ...valid(), sharedSites: [] }],
+    ['a one-name shared group', { ...valid(), sharedSites: [{ names: ['speedy'], sites: 1 }] }],
+    [
+      'unsorted shared names',
+      { ...valid(), sharedSites: [{ names: ['speedy', 'fast_impl'], sites: 1 }] },
+    ],
+    [
+      'more shared sites than sites',
+      { ...valid(), sharedSites: [{ names: ['fast_impl', 'speedy'], sites: 2 }] },
+    ],
+    ['a zero omitted-group count', { ...valid(), omittedSharedGroups: 0 }],
   ])('rejects %s', (_label, value) => {
     expect(readCompetingBindingDropSummary(value)).toBeUndefined();
   });
@@ -164,12 +220,17 @@ describe('probeCompetingBindingBoundaries', () => {
     ]);
   });
 
-  it('sums several matched names without exceeding the distinct sites dropped', () => {
+  it('counts a site shared by several matched names once', () => {
+    // Unrelated drops elsewhere keep the repository-wide total above the
+    // matched figure, so only the shared-site groups can correct the sum.
     const summary = persisted([
       dropped('fast_impl', 'competing-binding-barrier', 'call', 950),
       dropped('speedy', 'competing-binding-barrier', 'call', 950),
       dropped('run', 'competing-binding-barrier', 'call', 951),
+      dropped('elsewhere', 'competing-binding-barrier', 'call', 952),
+      dropped('elsewhere', 'competing-binding-barrier', 'call', 953),
     ]);
+    expect(summary.totalSites).toBe(4);
     const result = probeCompetingBindingBoundaries(summary, ['speedy', 'fast_impl', 'run']);
     expect(result.competing).toBe(2);
     expect(result.notes[0]).toContain('invoking `fast_impl`, `run`, `speedy` were dropped');
