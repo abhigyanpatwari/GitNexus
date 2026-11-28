@@ -1684,7 +1684,12 @@ Additional output sections:
         const endsWithNewline = lines.length > 1 && lines[lines.length - 1] === '';
         if (endsWithNewline) lines.pop();
         if (startLine < 1 || endLine < startLine || endLine > lines.length) {
-          return `Invalid line range ${startLine}-${endLine}: "${filePath}" has ${lines.length} lines. Use read to check line numbers.`;
+          // read counts the empty string after a trailing newline as a line, so say why that line is rejected
+          const note =
+            endsWithNewline && endLine === lines.length + 1
+              ? ' (a trailing newline is not a line)'
+              : '';
+          return `Invalid line range ${startLine}-${endLine}: "${filePath}" has ${lines.length} lines${note}. Use read to check line numbers.`;
         }
         const eol = content.includes('\r\n') ? '\r' : '';
         const removed = lines.slice(startLine - 1, endLine);

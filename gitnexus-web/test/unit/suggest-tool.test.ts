@@ -115,6 +115,14 @@ describe('suggest tool (read-only diff proposals)', () => {
     );
   });
 
+  it('explains the trailing newline when a range counts it as a line', async () => {
+    const { backend } = makeBackend(vi.fn(async () => 'a\nb\n'));
+    const output = await suggest({ startLine: 1, endLine: 3, replacement: 'x' }, backend);
+    expect(output).toBe(
+      'Invalid line range 1-3: "src/auth.ts" has 2 lines (a trailing newline is not a line). Use read to check line numbers.',
+    );
+  });
+
   it('only reads the file: no other backend call is made', async () => {
     const { backend, readFile } = makeBackend();
     await suggest({ startLine: 1, endLine: 1, replacement: 'x' }, backend);
@@ -125,14 +133,19 @@ describe('suggest tool (read-only diff proposals)', () => {
   });
 
   it.each([
-    { name: 'past the end of the file', startLine: 4, endLine: 99 },
-    { name: 'onto the phantom line after a trailing newline', startLine: 6, endLine: 6 },
-    { name: 'starting before line 1', startLine: 0, endLine: 2 },
-    { name: 'ending before it starts', startLine: 3, endLine: 2 },
-  ])('rejects a range $name without throwing', async (c) => {
+    { name: 'past the end of the file', startLine: 4, endLine: 99, note: '' },
+    {
+      name: 'onto the phantom line after a trailing newline',
+      startLine: 6,
+      endLine: 6,
+      note: ' (a trailing newline is not a line)',
+    },
+    { name: 'starting before line 1', startLine: 0, endLine: 2, note: '' },
+    { name: 'ending before it starts', startLine: 3, endLine: 2, note: '' },
+  ])('rejects a range $name without throwing', async ({ note, ...c }) => {
     const output = await suggest({ ...c, replacement: 'x' });
     expect(output).toBe(
-      `Invalid line range ${c.startLine}-${c.endLine}: "src/auth.ts" has 5 lines. Use read to check line numbers.`,
+      `Invalid line range ${c.startLine}-${c.endLine}: "src/auth.ts" has 5 lines${note}. Use read to check line numbers.`,
     );
   });
 
