@@ -1029,10 +1029,29 @@ const recoverBranchSummaries = async (
     }
     try {
       const graph = resolveGraphPath(slot, meta);
-      if (!(await fs.lstat(graph)).isFile()) {
+      const entry = await fs.lstat(graph, { bigint: true });
+      if (!entry.isFile()) {
         throw new Error('Pinned branch database must be a regular file in its slot');
       }
-      await fs.access(graph);
+      const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+      const file = await fs.open(
+        graph,
+        fs.constants.O_RDONLY | noFollow | (fs.constants.O_NONBLOCK ?? 0),
+      );
+      try {
+        const opened = await file.stat({ bigint: true });
+        const current = noFollow ? entry : await fs.lstat(graph, { bigint: true });
+        if (
+          !current.isFile() ||
+          !opened.isFile() ||
+          current.dev !== opened.dev ||
+          current.ino !== opened.ino
+        ) {
+          throw new Error('Pinned branch database changed while opening');
+        }
+      } finally {
+        await file.close();
+      }
     } catch (err) {
       if (!isMissingFilesystemError(err)) {
         logger.warn({ dir: slot, err }, 'Skipping unreadable pinned branch database');

@@ -1347,10 +1347,10 @@ describe('registerRepo branch nesting (#2106)', () => {
             return readFile(file, opts);
           });
         } else {
-          const access = fs.access.bind(fs);
-          vi.spyOn(fs, 'access').mockImplementation((file, mode) => {
+          const open = fs.open.bind(fs);
+          vi.spyOn(fs, 'open').mockImplementation((file, flags, mode) => {
             if (file === path.join(dir, 'lbug')) return Promise.reject(denied);
-            return access(file, mode);
+            return open(file, flags, mode);
           });
         }
         expect(await recover(storage)).toEqual(failure === 'directory' ? [] : ['readable']);
