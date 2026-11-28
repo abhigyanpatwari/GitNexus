@@ -10,7 +10,11 @@ class PostController
 {
     public function index()
     {
-        return view('posts.index', ['posts' => []]);
+        return view('posts.index', [
+            'posts' => [],
+            'showPromo' => true,
+            'dynamicView' => 'partials.promo',
+        ]);
     }
 
     public function show(int $id)

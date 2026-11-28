@@ -19,6 +19,6 @@ class ReportController
     public function legacy()
     {
         // Fully qualified: Laravel's global helper, still a render.
-        return \view('posts.archive');
+        return \view('posts.archive', ['archived' => true, 'posts' => []]);
     }
 }
