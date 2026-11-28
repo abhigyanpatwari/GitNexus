@@ -250,7 +250,7 @@ export const getStoragePaths = (
     storagePath,
     // Private generations also work in branch slots. Only a flat shared-store
     // slot may resolve to an immutable commit graph (#3352).
-    lbugPath: resolveGraphPath(baseDir),
+    lbugPath: resolveGraphPath(baseDir, undefined, { allowLegacyMirror: Boolean(branch) }),
     metaPath: path.join(baseDir, INDEX_METADATA_FILE), // Branch-specific metadata file
   };
 };

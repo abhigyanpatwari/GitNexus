@@ -1329,6 +1329,39 @@ describe('registerRepo branch nesting (#2106)', () => {
     expect(await recover(storage)).toEqual(['ready']);
   });
 
+  it('reads the recorded generation of a pin recovered from its legacy metadata mirror', async () => {
+    const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+    const branch = 'feature/mirror';
+    const slot = await writePin(storage, branch);
+    const graphPath = `lbug.generation.${'b'.repeat(32)}`;
+    const meta = { ...metaFor(branch, 'bbb2222'), repoPath: tmpRepo.dbPath, storagePath: storage };
+    await saveMeta(slot, { ...meta, graphPath });
+    await fs.writeFile(path.join(slot, graphPath), 'current generation');
+    const primary = path.join(slot, INDEX_METADATA_FILE);
+    await fs.writeFile(primary, JSON.stringify(meta));
+    const graph = () => getStoragePaths(tmpRepo.dbPath, branch, storage).lbugPath;
+    expect(await fs.readFile(graph(), 'utf-8')).toBe('graph');
+
+    await fs.unlink(primary);
+    expect(await recover(storage)).toEqual([branch]);
+    expect(await fs.readFile(graph(), 'utf-8')).toBe('current generation');
+
+    await fs.writeFile(primary, '{invalid');
+    expect(await fs.readFile(graph(), 'utf-8')).toBe('graph');
+  });
+
+  it('keeps the flat database when only its metadata mirror names a generation', async () => {
+    const storage = path.join(tmpRepo.dbPath, '.gitnexus');
+    const graphPath = `lbug.generation.${'c'.repeat(32)}`;
+    await saveMeta(storage, { ...metaFor('main', 'aaa1111'), graphPath });
+    await fs.writeFile(path.join(storage, graphPath), 'mirror generation');
+    await fs.unlink(path.join(storage, INDEX_METADATA_FILE));
+
+    expect(getStoragePaths(tmpRepo.dbPath, undefined, storage).lbugPath).toBe(
+      path.join(storage, 'lbug'),
+    );
+  });
+
   it.each(['directory', 'metadata', 'database'] as const)(
     'registers the flat index and warns when branch %s is unreadable',
     async (failure) => {
