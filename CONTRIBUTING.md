@@ -171,9 +171,28 @@ gh api repos/abhigyanpatwari/GitNexus/rules/branches/main --paginate --slurp |
 To finish retiring GitHub Actions access to Sonar, revoke the old GitNexus analysis tokens in SonarQube Cloud and remove their GitHub copies. Ask the Sonar organization administrator to disable **Secretless analysis for GitHub Actions**. If other projects use this organization-wide exchange, coordinate their migration first. Until the administrator closes the exchange, removing the scanner from this repository does not revoke its eligibility to request an analysis token. [SonarSource authentication prerequisites](https://github.com/SonarSource/sonarqube-auth-action#1-prerequisites)
 
 <details>
-<summary>Project settings for file and duplication exclusions</summary>
+<summary>Project settings for source files, tests and duplication</summary>
 
-Under **Administration → General Settings → Analysis Scope**, enter each pattern separately. The source exclusions keep grammar loaders and build definitions in scope while omitting generated and vendored code.
+Automatic Analysis reads `.sonarcloud.properties` from the default branch. Both roots are `.` because GitNexus has dedicated test directories and also keeps tests beside production code. The file sets UTF-8 encoding. Set the patterns below in **Administration → General Settings → Analysis Scope** before merging the file into the default branch. Enter each pattern separately. Sonar automatically subtracts files matching **Test File Inclusions** from the source scope. [SonarQube Cloud analysis scope](https://docs.sonarsource.com/sonarqube-cloud/managing-your-projects/project-analysis/setting-analysis-scope/excluding-files-based-on-patterns)
+
+**Test File Inclusions**
+
+```text
+**/test/**
+**/tests/**
+gitnexus-web/e2e/**
+**/*.test.*
+**/*.spec.*
+**/test_*.py
+```
+
+**Test File Exclusions**
+
+```text
+**/fixtures/**
+**/__snapshots__/**
+.history/**
+```
 
 **Source File Exclusions**
 
