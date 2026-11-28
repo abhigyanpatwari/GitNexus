@@ -58,7 +58,10 @@ import {
   logUnresolvedReceiverFiles,
   summarizeUnresolvedReceivers,
 } from './ingestion/scope-resolution/unresolved-receivers.js';
-import { summarizeCompetingBindingDrops } from './ingestion/scope-resolution/competing-binding-drops.js';
+import {
+  competingBindingCoverageComplete,
+  summarizeCompetingBindingDrops,
+} from './ingestion/scope-resolution/competing-binding-drops.js';
 import { summarizeUndecidedSatisfaction } from './ingestion/scope-resolution/undecided-satisfaction.js';
 import { summarizeScopeExtractionFailures } from './ingestion/scope-resolution/scope-extraction-failures.js';
 import { summarizeUnresolvedOverloads } from './ingestion/scope-resolution/unresolved-overloads.js';
@@ -6177,7 +6180,7 @@ async function runFullAnalysisInner(
       // including complete-empty, so corrected/deleted source clears old gaps.
       competingBindingDrops: summarizeCompetingBindingDrops(
         resolutionOutcomes,
-        pipelineResult.resolutionOutcomes !== undefined,
+        competingBindingCoverageComplete(pipelineResult),
       ),
       unresolvedOverloads: summarizeUnresolvedOverloads(
         resolutionOutcomes,

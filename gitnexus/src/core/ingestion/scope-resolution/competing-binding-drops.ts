@@ -138,6 +138,25 @@ export function summarizeCompetingBindingDrops(
   };
 }
 
+/**
+ * Whether a run's resolution outcomes cover every file that could have
+ * produced a competing-binding drop, so an empty summary means "nothing was
+ * dropped" rather than "nothing was inspected".
+ *
+ * Resolution outcomes are always present on a pipeline result, even when the
+ * scope phase did not run, so their presence alone proves nothing. The phase
+ * skips a language only when it has no parsed files; files whose grammar was
+ * unavailable are counted in `unavailableScopeLanguageFiles`. When that count
+ * is zero, a phase that did not run had nothing to inspect, and an empty
+ * summary is true.
+ */
+export function competingBindingCoverageComplete(run: {
+  readonly resolutionOutcomes?: readonly unknown[];
+  readonly unavailableScopeLanguageFiles: number;
+}): boolean {
+  return run.resolutionOutcomes !== undefined && run.unavailableScopeLanguageFiles === 0;
+}
+
 function record(value: unknown): value is Record<string, unknown> {
   return value !== null && typeof value === 'object' && !Array.isArray(value);
 }

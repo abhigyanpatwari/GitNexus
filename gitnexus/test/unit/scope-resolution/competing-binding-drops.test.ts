@@ -8,6 +8,7 @@
 import { describe, it, expect } from 'vitest';
 import {
   MAX_COMPETING_BINDING_NAMES,
+  competingBindingCoverageComplete,
   lookupCompetingBindingDropCount,
   probeCompetingBindingBoundaries,
   readCompetingBindingDropSummary,
@@ -268,5 +269,31 @@ describe('probeCompetingBindingBoundaries', () => {
 
   it('asks nothing of an empty name set', () => {
     expect(probeCompetingBindingBoundaries(undefined, [''])).toEqual({ notes: [], competing: 0 });
+  });
+});
+
+describe('competingBindingCoverageComplete', () => {
+  it('certifies a run that inspected every scope-capable file', () => {
+    expect(
+      competingBindingCoverageComplete({
+        resolutionOutcomes: [],
+        unavailableScopeLanguageFiles: 0,
+      }),
+    ).toBe(true);
+  });
+
+  it('does not certify a run that skipped files for want of a grammar', () => {
+    // The scope phase reports `resolutionOutcomes: []` even when it did not
+    // run, so an empty list must not stand in for coverage.
+    expect(
+      competingBindingCoverageComplete({
+        resolutionOutcomes: [],
+        unavailableScopeLanguageFiles: 3,
+      }),
+    ).toBe(false);
+  });
+
+  it('does not certify a run without resolution outcomes', () => {
+    expect(competingBindingCoverageComplete({ unavailableScopeLanguageFiles: 0 })).toBe(false);
   });
 });
