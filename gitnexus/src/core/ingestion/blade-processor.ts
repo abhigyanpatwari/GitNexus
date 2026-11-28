@@ -16,7 +16,7 @@
  * matching file is skipped rather than guessed.
  */
 
-import { isBladeTemplateFilename } from 'gitnexus-shared';
+import { isBladeTemplateFilename, type GraphNode } from 'gitnexus-shared';
 import { BLADE_VIEW_REFERENCE_REASON, BLADE_VIEW_RENDER_REASON } from '../graph/edge-reasons.js';
 import { EnclosingCallableIndex } from './enclosing-callable.js';
 import type { ExtractedViewRenderCall } from './workers/parse-worker.js';
@@ -433,6 +433,75 @@ const viewRootsForCaller = (filePath: string): string[] => {
   }
 };
 
+/** Namespace and Function nodes, both carrying a name, file and line span. */
+type SpanNode = Pick<GraphNode, 'properties'>;
+
+/**
+ * The namespace a declaration on `line` belongs to: the last namespace
+ * declared at or before it, unless that one is a braced block
+ * (`namespace A { … }`, spanning several lines) that has already closed.
+ */
+const namespaceAtLine = (namespaces: readonly SpanNode[], line: number): string | undefined => {
+  let owner: SpanNode | undefined;
+  for (const ns of namespaces) {
+    const start = ns.properties.startLine ?? -1;
+    if (start <= line && (owner === undefined || start > (owner.properties.startLine ?? -1))) {
+      owner = ns;
+    }
+  }
+  if (owner === undefined) return undefined;
+  const start = owner.properties.startLine ?? -1;
+  const end = owner.properties.endLine ?? start;
+  return end > start && line > end ? undefined : owner.properties.name;
+};
+
+/** The last `\`-separated segment of a qualified name. */
+const shortName = (qualified: string): string => qualified.slice(qualified.lastIndexOf('\\') + 1);
+
+/**
+ * Lowercase `<namespace>\<name>` of every namespaced Function node whose
+ * short name is in `names`. Function nodes do not store their namespace, so
+ * it is read off the Namespace nodes of the same file.
+ */
+const namespacedFunctionNames = (
+  graph: KnowledgeGraph,
+  names: ReadonlySet<string>,
+): Set<string> => {
+  const namespacesByFile = new Map<string, SpanNode[]>();
+  const functions: SpanNode[] = [];
+  graph.forEachNode((node) => {
+    if (node.label === 'Namespace') {
+      const list = namespacesByFile.get(node.properties.filePath) ?? [];
+      list.push(node);
+      namespacesByFile.set(node.properties.filePath, list);
+    } else if (node.label === 'Function' && names.has(node.properties.name.toLowerCase())) {
+      functions.push(node);
+    }
+  });
+  const declared = new Set<string>();
+  for (const fn of functions) {
+    const namespaces = namespacesByFile.get(fn.properties.filePath) ?? [];
+    const ns = namespaceAtLine(namespaces, fn.properties.startLine ?? -1);
+    if (ns) declared.add(`${ns}\\${fn.properties.name}`.toLowerCase());
+  }
+  return declared;
+};
+
+/**
+ * Qualified names of the project functions that shadow a framework helper
+ * at some call site (see `ExtractedViewRenderCall.shadowedBy`).
+ */
+const shadowingFunctions = (
+  graph: KnowledgeGraph,
+  calls: readonly ExtractedViewRenderCall[],
+): ReadonlySet<string> => {
+  const names = new Set<string>();
+  for (const call of calls) {
+    if (call.shadowedBy !== undefined) names.add(shortName(call.shadowedBy).toLowerCase());
+  }
+  return names.size === 0 ? names : namespacedFunctionNames(graph, names);
+};
+
 /**
  * Link PHP code to the Blade views it renders: one IMPORTS edge per
  * (renderer, view file). The renderer is the callable that holds the call,
@@ -449,9 +518,12 @@ export const processBladeViewRenders = (
   if (calls.length === 0) return { links: 0 };
   const callables = new EnclosingCallableIndex(graph, new Set(calls.map((c) => c.filePath)));
   const seen = new Set<string>();
+  const shadowed = shadowingFunctions(graph, calls);
 
   for (const call of calls) {
     if (!STATIC_VIEW_NAME_RE.test(call.viewName)) continue;
+    // `view()` in `namespace App\Http` calls `App\Http\view` when the project declares it.
+    if (call.shadowedBy !== undefined && shadowed.has(call.shadowedBy.toLowerCase())) continue;
     const targetPath = resolveView(call.viewName, viewRootsForCaller(call.filePath), allPathSet);
     if (targetPath === null || targetPath === call.filePath) continue;
 

@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   extractBladeViewReferences,
   processBlade,
+  processBladeViewRenders,
 } from '../../src/core/ingestion/blade-processor.js';
 import { BLADE_VIEW_REFERENCE_REASON } from '../../src/core/graph/edge-reasons.js';
 import { createKnowledgeGraph } from '../../src/core/graph/graph.js';
@@ -263,5 +264,77 @@ describe('processBlade', () => {
     );
 
     expect(result.links).toBe(0);
+  });
+});
+
+describe('processBladeViewRenders', () => {
+  const VIEW = 'resources/views/home.blade.php';
+  const CONTROLLER = 'app/Http/HomeController.php';
+
+  /** A graph with the view, the controller, and `helpers.php` holding `nodes`. */
+  const graphWith = (
+    nodes: Array<{ label: 'Namespace' | 'Function'; name: string; start: number; end: number }>,
+  ) => {
+    const graph = createKnowledgeGraph();
+    for (const filePath of [VIEW, CONTROLLER, 'app/helpers.php']) {
+      graph.addNode({
+        id: generateId('File', filePath),
+        label: 'File',
+        properties: { name: filePath, filePath },
+      });
+    }
+    for (const node of nodes) {
+      graph.addNode({
+        id: generateId(node.label, `app/helpers.php:${node.name}:${node.start}`),
+        label: node.label,
+        properties: {
+          name: node.name,
+          filePath: 'app/helpers.php',
+          startLine: node.start,
+          endLine: node.end,
+        },
+      });
+    }
+    return graph;
+  };
+
+  const render = (graph: ReturnType<typeof createKnowledgeGraph>, shadowedBy?: string) =>
+    processBladeViewRenders(
+      graph,
+      [{ filePath: CONTROLLER, viewName: 'home', lineNumber: 5, enclosingId: null, shadowedBy }],
+      new Set([VIEW, CONTROLLER]),
+    ).links;
+
+  it('skips a render whose helper a namespaced project function shadows', () => {
+    const graph = graphWith([
+      { label: 'Namespace', name: 'App\\Http', start: 2, end: 2 },
+      { label: 'Function', name: 'view', start: 4, end: 6 },
+    ]);
+    // PHP names are case-insensitive: `View()` in the controller calls it too.
+    expect(render(graph, 'App\\HTTP\\View')).toBe(0);
+  });
+
+  it('keeps the render when no function with that qualified name exists', () => {
+    const graph = graphWith([
+      { label: 'Namespace', name: 'App\\Support', start: 2, end: 2 },
+      { label: 'Function', name: 'view', start: 4, end: 6 },
+    ]);
+    expect(render(graph, 'App\\Http\\view')).toBe(1);
+    // A call with no candidate (global namespace, or `\\view()`) always links.
+    expect(render(graph)).toBe(1);
+  });
+
+  it('reads the namespace of a function from the braced block around it', () => {
+    // namespace App\\Http { … } on lines 2-4, then `namespace { function view() }`.
+    const closed = graphWith([
+      { label: 'Namespace', name: 'App\\Http', start: 2, end: 4 },
+      { label: 'Function', name: 'view', start: 7, end: 7 },
+    ]);
+    expect(render(closed, 'App\\Http\\view')).toBe(1);
+    const inside = graphWith([
+      { label: 'Namespace', name: 'App\\Http', start: 2, end: 4 },
+      { label: 'Function', name: 'view', start: 3, end: 3 },
+    ]);
+    expect(render(inside, 'App\\Http\\view')).toBe(0);
   });
 });

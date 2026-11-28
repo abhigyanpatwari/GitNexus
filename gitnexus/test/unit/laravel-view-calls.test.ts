@@ -155,6 +155,49 @@ view('a.global-helper');
     ).toEqual(['a.global-helper']);
   });
 
+  it('names the namespaced function that could shadow an unqualified helper', () => {
+    const shadows = (source: string) =>
+      extractLaravelViewCalls(parser.parse(source)).map(({ viewName, shadowedBy }) => ({
+        viewName,
+        shadowedBy,
+      }));
+    // In a named namespace PHP tries `App\Http\view` before the global helper,
+    // and another file may declare it: the candidate goes to the graph step.
+    expect(
+      shadows(`<?php
+namespace App\\Http;
+\\view('a.fully-qualified');
+View('a.unqualified');
+response()->view('a.response');
+`),
+    ).toEqual([
+      { viewName: 'a.fully-qualified', shadowedBy: undefined },
+      { viewName: 'a.unqualified', shadowedBy: 'App\\Http\\View' },
+      { viewName: 'a.response', shadowedBy: 'App\\Http\\response' },
+    ]);
+    // `use function view;` imports the global helper by name: nothing to shadow it.
+    expect(
+      shadows(`<?php\nnamespace App\\Http;\nuse function view;\nview('a.imported');\n`),
+    ).toEqual([{ viewName: 'a.imported', shadowedBy: undefined }]);
+    // Outside a named namespace the unqualified name is already the global helper.
+    expect(shadows(`<?php\nview('a.global');\n`)).toEqual([
+      { viewName: 'a.global', shadowedBy: undefined },
+    ]);
+    expect(shadows(`<?php\nnamespace {\n    view('a.braced-global');\n}\n`)).toEqual([
+      { viewName: 'a.braced-global', shadowedBy: undefined },
+    ]);
+    expect(
+      shadows(`<?php
+namespace App\\One {
+    view('a.one');
+}
+namespace App\\Two {
+    view('a.two');
+}
+`).map((c) => c.shadowedBy),
+    ).toEqual(['App\\One\\view', 'App\\Two\\view']);
+  });
+
   it('treats an aliased function import as a function, not a class', () => {
     expect(
       extract(`<?php

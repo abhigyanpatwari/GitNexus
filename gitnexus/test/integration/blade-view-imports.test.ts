@@ -85,8 +85,19 @@ describe('Blade view imports — ingestion pipeline (#1853)', () => {
         `Method:${controller}:show -> ${VIEWS}/posts/show.blade.php`,
         // Route::view at file scope: no enclosing method, so the file renders it.
         `File:routes/web.php:web.php -> ${VIEWS}/partials/promo.blade.php`,
+        // ReportController: only the fully qualified \view(); its unqualified
+        // view() and response() call App\Http\Admin functions (helpers.php).
+        `Method:app/Http/Admin/ReportController.php:legacy -> ${VIEWS}/posts/archive.blade.php`,
       ].sort(),
     );
+  });
+
+  it('adds no render edge when a project function in the namespace shadows the helper', () => {
+    // app/Support/helpers.php declares App\Http\Admin\view and \response, so PHP
+    // calls those from ReportController instead of Laravel's global helpers.
+    const report = renderLinks().filter((l) => l.includes('ReportController.php'));
+    expect(report.some((l) => l.includes(':index ->'))).toBe(false);
+    expect(report.some((l) => l.includes(':show ->'))).toBe(false);
   });
 
   it('adds no edge for package components, PHP blocks, or commented-out arguments', () => {

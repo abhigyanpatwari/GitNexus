@@ -302,6 +302,8 @@ export interface ExtractedViewRenderCall {
   lineNumber: number;
   /** As for {@link ExtractedFetchCall.enclosingId}. */
   enclosingId?: string | null;
+  /** As for `ViewRenderSite.shadowedBy` in language-provider.ts. */
+  shadowedBy?: string;
 }
 
 export interface FetchWrapperDef extends FetchWrapperFacts {
@@ -3144,12 +3146,14 @@ const processFileGroupFiles = (
     if (provider.extractViewRenderCalls) {
       result.viewRenderCalls ??= [];
       for (const site of provider.extractViewRenderCalls(tree)) {
-        result.viewRenderCalls.push({
+        const call: ExtractedViewRenderCall = {
           filePath: file.path,
           viewName: site.viewName,
           lineNumber: site.lineNumber + lineOffset,
           enclosingId: requestEnclosingId(site.node),
-        });
+        };
+        if (site.shadowedBy !== undefined) call.shadowedBy = site.shadowedBy;
+        result.viewRenderCalls.push(call);
       }
     }
 

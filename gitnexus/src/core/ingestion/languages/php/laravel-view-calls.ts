@@ -30,6 +30,14 @@ export interface LaravelViewCall {
   kind: LaravelViewCallKind;
   /** The call expression, so the caller can attribute it to its enclosing callable. */
   node: SyntaxNode;
+  /**
+   * Set when an unqualified `view()` / `response()` sits in a named namespace
+   * that neither imports nor declares that function: the namespaced function
+   * PHP would call instead of Laravel's global helper if another file declares
+   * it, e.g. `App\Http\view`. The graph-level step skips the call when that
+   * function exists.
+   */
+  shadowedBy?: string;
 }
 
 /** Letters, digits, `_`, `-`, `.` and `/` only: rejects `namespace::name` and anything dynamic. */
@@ -52,7 +60,8 @@ interface NamespaceScope {
   /** Byte range of the block's statements. */
   start: number;
   end: number;
-  named: boolean;
+  /** The block's namespace as written (`App\Http`), `''` for the global namespace. */
+  name: string;
   /** Local class alias (lowercase) → imported class (normalized). */
   classes: Map<string, string>;
   /** Local function alias (lowercase) → imported function (normalized). */
@@ -61,10 +70,10 @@ interface NamespaceScope {
   declaredFunctions: Set<string>;
 }
 
-const newScope = (start: number, end: number, named: boolean): NamespaceScope => ({
+const newScope = (start: number, end: number, name: string): NamespaceScope => ({
   start,
   end,
-  named,
+  name,
   classes: new Map(),
   functions: new Map(),
   declaredFunctions: new Set(),
@@ -97,22 +106,22 @@ const recordStatement = (scope: NamespaceScope, statement: SyntaxNode): void => 
  */
 const namespaceScopes = (root: SyntaxNode): NamespaceScope[] => {
   const scopes: NamespaceScope[] = [];
-  let current = newScope(root.startIndex, root.endIndex, false);
+  let current = newScope(root.startIndex, root.endIndex, '');
   scopes.push(current);
   for (const statement of root.namedChildren) {
     if (statement.type !== 'namespace_definition') {
       recordStatement(current, statement);
       continue;
     }
-    const named = statement.childForFieldName('name') !== null;
+    const name = statement.childForFieldName('name')?.text.trim() ?? '';
     const body = statement.childForFieldName('body');
     if (body) {
-      const block = newScope(body.startIndex, body.endIndex, named);
+      const block = newScope(body.startIndex, body.endIndex, name);
       for (const inner of body.namedChildren) recordStatement(block, inner);
       scopes.push(block);
     } else {
       current.end = statement.startIndex;
-      current = newScope(statement.endIndex, root.endIndex, named);
+      current = newScope(statement.endIndex, root.endIndex, name);
       scopes.push(current);
     }
   }
@@ -129,20 +138,30 @@ const scopeAt = (scopes: readonly NamespaceScope[], node: SyntaxNode): Namespace
   return found ?? scopes[0];
 };
 
+/** A call taken for the global function, with the namespaced function that could shadow it. */
+type GlobalFunctionMatch = { shadowedBy?: string } | null;
+
 /**
  * Whether a function call names the global function `name` (`view`,
  * `response`). `\view()` is global. `App\view()` is not. An unqualified
  * `view()` is global unless the block imports another `view` with
- * `use function`, or declares its own.
+ * `use function`, or declares its own. In a named namespace with neither,
+ * PHP still tries `<namespace>\view` first, which another file may declare,
+ * so that name comes back as `shadowedBy` for the graph-level check.
  */
-const isGlobalFunction = (fn: SyntaxNode | null, name: string, scope: NamespaceScope): boolean => {
-  if (fn === null) return false;
+const globalFunctionMatch = (
+  fn: SyntaxNode | null,
+  name: string,
+  scope: NamespaceScope,
+): GlobalFunctionMatch => {
+  if (fn === null) return null;
   const raw = fn.text.trim();
-  if (normalize(raw) !== name) return false;
-  if (raw.startsWith('\\')) return true;
+  if (normalize(raw) !== name) return null;
+  if (raw.startsWith('\\')) return {};
   const imported = scope.functions.get(name);
-  if (imported !== undefined) return imported === name;
-  return !scope.declaredFunctions.has(name);
+  if (imported !== undefined) return imported === name ? {} : null;
+  if (scope.declaredFunctions.has(name)) return null;
+  return scope.name === '' ? {} : { shadowedBy: `${scope.name}\\${raw}` };
 };
 
 /**
@@ -166,7 +185,7 @@ const isFacade = (ref: SyntaxNode, name: string, scope: NamespaceScope): boolean
     const resolved = [imported, ...rest].join('.');
     return resolved === facade || resolved === name;
   }
-  if (scope.named) return false;
+  if (scope.name !== '') return false;
   return written === facade || written === name;
 };
 
@@ -199,7 +218,7 @@ const staticString = (node: SyntaxNode | undefined): string | null => {
 };
 
 /** Which argument names the view for this call, and what kind of call it is. */
-type CallMatch = { kind: LaravelViewCallKind; argIndex: number } | null;
+type CallMatch = { kind: LaravelViewCallKind; argIndex: number; shadowedBy?: string } | null;
 
 const classifyStaticCall = (node: SyntaxNode, scope: NamespaceScope): CallMatch => {
   const ref = node.childForFieldName('scope');
@@ -218,17 +237,16 @@ const classifyMemberCall = (node: SyntaxNode, scope: NamespaceScope): CallMatch 
   if (node.childForFieldName('name')?.text.toLowerCase() !== 'view') return null;
   const object = node.childForFieldName('object');
   if (object?.type !== 'function_call_expression') return null;
-  return isGlobalFunction(object.childForFieldName('function'), 'response', scope)
-    ? { kind: 'response', argIndex: 0 }
-    : null;
+  const match = globalFunctionMatch(object.childForFieldName('function'), 'response', scope);
+  return match && { kind: 'response', argIndex: 0, ...match };
 };
 
 const classify = (node: SyntaxNode, scope: NamespaceScope): CallMatch => {
   switch (node.type) {
-    case 'function_call_expression':
-      return isGlobalFunction(node.childForFieldName('function'), 'view', scope)
-        ? { kind: 'helper', argIndex: 0 }
-        : null;
+    case 'function_call_expression': {
+      const match = globalFunctionMatch(node.childForFieldName('function'), 'view', scope);
+      return match && { kind: 'helper', argIndex: 0, ...match };
+    }
     case 'scoped_call_expression':
       return classifyStaticCall(node, scope);
     case 'member_call_expression':
@@ -247,7 +265,14 @@ const viewCallAt = (
   if (!match) return null;
   const viewName = staticString(positionalArguments(node)?.[match.argIndex]);
   if (!viewName || !STATIC_VIEW_NAME_RE.test(viewName)) return null;
-  return { viewName, lineNumber: node.startPosition.row, kind: match.kind, node };
+  const call: LaravelViewCall = {
+    viewName,
+    lineNumber: node.startPosition.row,
+    kind: match.kind,
+    node,
+  };
+  if (match.shadowedBy !== undefined) call.shadowedBy = match.shadowedBy;
+  return call;
 };
 
 /** Every view-render call in a PHP file, in source order. */
