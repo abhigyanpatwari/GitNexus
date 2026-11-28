@@ -10,7 +10,7 @@
 
     @includeWhen($archived /* , 'partials.promo' */, 'partials.nav')
 
-    <ul>
+    <section>
         @each('posts.row', $posts, 'post', 'posts.empty')
-    </ul>
+    </section>
 @endsection

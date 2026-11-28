@@ -70,6 +70,8 @@ const BLADE_VERBATIM_RE = /(?<!@)@verbatim\b[\s\S]*?@endverbatim\b/g;
  * matches Blade's own (stored with `@verbatim`, before comments are removed).
  */
 const BLADE_PHP_BLOCK_RE = /(?<!@)@php[\s\S]*?@endphp\b/g;
+/** An inline `@php(…)` expression; removed through its matching `)`. */
+const INLINE_PHP_RE = /(?<!@)@php\s*\(/g;
 const RAW_PHP_RE = /<\?(?:php\b|=)[\s\S]*?(?:\?>|$)/g;
 /** Letters, digits, `_`, `-`, `.` and `/` only: rejects `$var`, `{$x}` and `namespace::name`. */
 const STATIC_VIEW_NAME_RE = /^[\w\-./]+$/;
@@ -98,48 +100,56 @@ const skipPhpComment = (text: string, i: number): number => {
   return -1;
 };
 
+/** Index just past a quoted string starting at `i`, or -1 when no quote starts there. */
+const skipQuoted = (text: string, i: number): number => {
+  const quote = text[i];
+  if (quote !== "'" && quote !== '"') return -1;
+  let j = i + 1;
+  while (j < text.length && text[j] !== quote) j += text[j] === '\\' ? 2 : 1;
+  return Math.min(j + 1, text.length);
+};
+
 /**
- * Split a directive's arguments, starting just after its `(`, on the commas
- * that are not inside brackets, quotes or PHP comments, so `in_array($a, $b)`
- * stays one argument and a commented-out `, 'x'` adds none. Returns null when
- * the closing `)` is missing.
+ * Walk a directive's arguments, starting just after its `(`, splitting on
+ * the commas that are not inside brackets, quotes or PHP comments, so
+ * `in_array($a, $b)` stays one argument and a commented-out `, 'x'` adds
+ * none. Returns the arguments and the index just past the closing `)`, or
+ * null when it is missing.
  */
-export const splitDirectiveArguments = (text: string, start: number): string[] | null => {
+const scanArguments = (text: string, start: number): { args: string[]; end: number } | null => {
   const args: string[] = [];
   let depth = 0;
-  let quote: string | null = null;
   let current = '';
-
-  for (let i = start; i < text.length; i++) {
+  let i = start;
+  while (i < text.length) {
     const ch = text[i];
-    if (quote !== null) {
-      current += ch;
-      if (ch === '\\') current += text[++i] ?? '';
-      else if (ch === quote) quote = null;
-    } else if (ch === "'" || ch === '"') {
-      quote = ch;
-      current += ch;
-    } else if (skipPhpComment(text, i) !== -1) {
-      i = skipPhpComment(text, i) - 1;
-    } else if (OPENERS.includes(ch)) {
-      depth++;
-      current += ch;
-    } else if (CLOSERS.includes(ch)) {
-      if (depth === 0) {
-        args.push(current.trim());
-        return args;
-      }
-      depth--;
-      current += ch;
-    } else if (ch === ',' && depth === 0) {
+    const quoted = skipQuoted(text, i);
+    const comment = quoted === -1 ? skipPhpComment(text, i) : -1;
+    if (quoted !== -1 || comment !== -1) {
+      if (quoted !== -1) current += text.slice(i, quoted);
+      i = Math.max(quoted, comment);
+      continue;
+    }
+    if (CLOSERS.includes(ch) && depth === 0) {
+      args.push(current.trim());
+      return { args, end: i + 1 };
+    }
+    if (ch === ',' && depth === 0) {
       args.push(current.trim());
       current = '';
     } else {
+      if (OPENERS.includes(ch)) depth++;
+      else if (CLOSERS.includes(ch)) depth--;
       current += ch;
     }
+    i++;
   }
   return null;
 };
+
+/** The arguments of a directive whose `(` ends just before `start`. Exported for unit tests. */
+export const splitDirectiveArguments = (text: string, start: number): string[] | null =>
+  scanArguments(text, start)?.args ?? null;
 
 /**
  * The value of one array element: `'k' => 'v'` → `'v'`, `'v'` → `'v'`. The
@@ -148,18 +158,20 @@ export const splitDirectiveArguments = (text: string, start: number): string[] |
  */
 const arrayElementValue = (element: string): string => {
   let depth = 0;
-  let quote: string | null = null;
-  for (let i = 0; i < element.length - 1; i++) {
+  let i = 0;
+  while (i < element.length - 1) {
+    const quoted = skipQuoted(element, i);
+    if (quoted !== -1) {
+      i = quoted;
+      continue;
+    }
     const ch = element[i];
-    if (quote !== null) {
-      if (ch === '\\') i++;
-      else if (ch === quote) quote = null;
-    } else if (ch === "'" || ch === '"') quote = ch;
-    else if (OPENERS.includes(ch)) depth++;
+    if (OPENERS.includes(ch)) depth++;
     else if (CLOSERS.includes(ch)) depth--;
     else if (depth === 0 && ch === '=' && element[i + 1] === '>') {
       return element.slice(i + 2).trim();
     }
+    i++;
   }
   return element;
 };
@@ -181,45 +193,75 @@ const arrayLiteralStrings = (arg: string): string[] => {
   return strings;
 };
 
-/** Every view name the template names. Exported for unit tests. */
-export const extractBladeViewReferences = (
-  content: string,
-): { views: string[]; components: string[] } => {
-  // Blade's own order: verbatim and @php blocks are stored before comments go.
-  const text = content
-    .replace(BLADE_VERBATIM_RE, '')
-    .replace(BLADE_PHP_BLOCK_RE, '')
-    .replace(BLADE_COMMENT_RE, '')
-    .replace(RAW_PHP_RE, '');
-  const views: string[] = [];
-  const components: string[] = [];
-
-  for (const match of text.matchAll(VIEW_DIRECTIVE_RE)) {
-    const args = splitDirectiveArguments(text, match.index + match[0].length);
-    if (args === null) continue;
-    for (const index of VIEW_ARGUMENT_INDEXES[match[1]]) {
-      const arg = args[index];
-      if (arg === undefined) continue;
-      if (match[1] === 'includeFirst') {
-        views.push(...arrayLiteralStrings(arg));
-      } else {
-        const literal = STRING_LITERAL_RE.exec(arg);
-        if (literal) views.push(literal[2]);
-      }
-    }
+/** Remove each inline `@php(…)` expression; its contents are PHP, not Blade. */
+const removeInlinePhp = (text: string): string => {
+  let out = '';
+  let last = 0;
+  for (const match of text.matchAll(INLINE_PHP_RE)) {
+    if (match.index < last) continue;
+    const scanned = scanArguments(text, match.index + match[0].length);
+    if (scanned === null) continue;
+    out += text.slice(last, match.index);
+    last = scanned.end;
   }
+  return out + text.slice(last);
+};
+
+/**
+ * The template with everything that is not Blade markup removed, in Blade's
+ * own order: verbatim and `@php` blocks are stored before comments go.
+ */
+const bladeMarkupOnly = (content: string): string =>
+  removeInlinePhp(
+    content
+      .replace(BLADE_VERBATIM_RE, '')
+      .replace(BLADE_PHP_BLOCK_RE, '')
+      .replace(BLADE_COMMENT_RE, '')
+      .replace(RAW_PHP_RE, ''),
+  );
+
+/** The static view names in one directive's arguments. */
+const directiveViews = (directive: string, args: readonly string[]): string[] => {
+  const views: string[] = [];
+  for (const index of VIEW_ARGUMENT_INDEXES[directive]) {
+    const arg = args[index];
+    if (arg === undefined) continue;
+    if (directive === 'includeFirst') {
+      views.push(...arrayLiteralStrings(arg));
+      continue;
+    }
+    const literal = STRING_LITERAL_RE.exec(arg);
+    if (literal) views.push(literal[2]);
+  }
+  return views;
+};
+
+/** Anonymous component names; named slots and package components are skipped. */
+const componentNames = (text: string): string[] => {
+  const components: string[] = [];
   for (const match of text.matchAll(COMPONENT_TAG_RE)) {
     const name = match[1];
     const lower = name.toLowerCase();
     // `x-slot:title` is a named slot; `x-package::name` is a package component.
-    if (BUILT_IN_COMPONENT_TAGS.has(lower) || lower.startsWith('slot:')) continue;
-    if (name.includes(':')) continue;
+    if (BUILT_IN_COMPONENT_TAGS.has(lower) || name.includes(':')) continue;
     components.push(name);
   }
+  return components;
+};
 
+/** Every view name the template names. Exported for unit tests. */
+export const extractBladeViewReferences = (
+  content: string,
+): { views: string[]; components: string[] } => {
+  const text = bladeMarkupOnly(content);
+  const views: string[] = [];
+  for (const match of text.matchAll(VIEW_DIRECTIVE_RE)) {
+    const args = splitDirectiveArguments(text, match.index + match[0].length);
+    if (args !== null) views.push(...directiveViews(match[1], args));
+  }
   return {
     views: views.filter((name) => STATIC_VIEW_NAME_RE.test(name)),
-    components,
+    components: componentNames(text),
   };
 };
 
@@ -239,7 +281,7 @@ const viewRootsFor = (filePath: string): string[] => {
 };
 
 /** `layouts.app` → `layouts/app`. Laravel accepts both separators. */
-const viewNameToPath = (name: string): string => name.replace(/\./g, '/');
+const viewNameToPath = (name: string): string => name.replaceAll('.', '/');
 
 const resolveView = (
   name: string,

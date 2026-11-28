@@ -13,7 +13,7 @@
     @@include('partials.nav')
     {{-- @include('partials.old') --}}
 
-    <ul>
+    <section>
         @each('posts.row', $posts, 'post')
-    </ul>
+    </section>
 @endsection

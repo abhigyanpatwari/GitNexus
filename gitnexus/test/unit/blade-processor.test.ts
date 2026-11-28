@@ -73,6 +73,16 @@ describe('extractBladeViewReferences', () => {
     expect(views).toEqual(['partials.after']);
   });
 
+  it('ignores directive-like text inside inline @php(...) expressions', () => {
+    const { views, components } = extractBladeViewReferences(`
+@php($text = "@include('partials.in-inline-php') <x-fake />")
+@php ($nested = f('a', ['b' => ")"]))
+@include('partials.after-inline')
+`);
+    expect(views).toEqual(['partials.after-inline']);
+    expect(components).toEqual([]);
+  });
+
   it('ignores commas and brackets inside PHP comments in directive arguments', () => {
     const { views } = extractBladeViewReferences(`
 @includeWhen($show /* , 'partials.commented' */, 'partials.real')
