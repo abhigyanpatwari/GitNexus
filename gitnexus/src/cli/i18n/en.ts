@@ -449,6 +449,8 @@ export const en = {
   'help.option.registry.pruneBranches.repo': 'Path to the git repository',
   'help.option.registry.pruneBranches.dryRun':
     'Report stale branches without deleting slots or modifying registry.json',
+  'help.option.registry.pruneBranches.reclaimUnknown':
+    'Also reclaim pre-upgrade branch slots with unknown provenance',
   'help.option.group.contracts.unmatched': 'Show only unmatched contracts',
   'help.identityCache.environment':
     '\nAnalyzer identity cache:\n  GITNEXUS_ANALYZER_IDENTITY_CACHE_DIR=/absolute/protected/dir\n    Operator-trusted persistent cache for warm cross-process status. The directory must pre-exist, be outside the GitNexus package/build roots, and contain no symlink or junction components. Defaults remain fail-closed on platforms without POSIX ownership APIs.',

@@ -539,6 +539,36 @@ const rmdirEmptyBranches = async (storagePath: string): Promise<boolean> => {
   }
 };
 
+const reconcileSlotTombstones = async (
+  storagePath: string,
+  slotDir: string,
+): Promise<RemoveBranchSlotResult | null> => {
+  const prefix = `.pruning-${path.basename(slotDir)}-`;
+  let entries: string[];
+  try {
+    entries = await fs.readdir(storagePath);
+  } catch (err) {
+    if (isMissingFilesystemError(err)) return null;
+    return keepRegistryFailure(toError(err));
+  }
+  for (const name of entries) {
+    if (!name.startsWith(prefix)) continue;
+    const tombPath = path.join(storagePath, name);
+    let rmError: Error | undefined;
+    try {
+      await fs.rm(tombPath, { recursive: true, force: true });
+    } catch (err) {
+      rmError = toError(err);
+    }
+    if (await slotPathExists(tombPath)) {
+      return keepRegistryFailure(
+        rmError ?? new Error(`Could not remove branch index tombstone: ${tombPath}`),
+      );
+    }
+  }
+  return null;
+};
+
 export const removeBranchSlot = async (
   input: RemoveBranchSlotInput,
 ): Promise<RemoveBranchSlotResult> => {
@@ -548,8 +578,11 @@ export const removeBranchSlot = async (
     if (slotDirError) return slotDirError;
   }
 
-  const dropRegistry =
-    dir === null || isSameNormalizedPath(dir, slotDirForBranch(storagePath, branch));
+  const canonicalSlotDir = slotDirForBranch(storagePath, branch);
+  const tombError = await reconcileSlotTombstones(storagePath, canonicalSlotDir);
+  if (tombError) return tombError;
+
+  const dropRegistry = dir === null || isSameNormalizedPath(dir, canonicalSlotDir);
   if (dropRegistry) {
     try {
       await removeBranchIndex(repoPath, branch, {

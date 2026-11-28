@@ -1120,7 +1120,7 @@ const registerRepoUnlocked = async (
   const summary: BranchSummary | null = opts?.branch
     ? {
         branch: opts.branch,
-        ...(meta.detached ? { detached: true as const } : {}),
+        ...(meta.detached !== undefined ? { detached: meta.detached } : {}),
         indexedAt: meta.indexedAt,
         lastCommit: meta.lastCommit,
         stats: meta.stats,

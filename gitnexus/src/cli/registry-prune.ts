@@ -11,7 +11,7 @@ import path from 'node:path';
 import { logger } from '../core/logger.js';
 import { branchSlotGatePath } from '../storage/analysis-slot-lock.js';
 import { BRANCHES_DIR, branchSlug } from '../storage/branch-index.js';
-import { getCurrentCheckout, getGitRoot, listLocalHeads } from '../storage/git.js';
+import { getGitRoot, listLocalHeads } from '../storage/git.js';
 import { acquireIndexLock } from '../storage/index-lock.js';
 import {
   canonicalizePath,
@@ -34,6 +34,7 @@ export interface PruneBranchesOptions {
   repo?: string;
   dryRun?: boolean;
   json?: boolean;
+  reclaimUnknown?: boolean;
 }
 
 export interface PruneBranchesFailure {
@@ -167,6 +168,7 @@ export const pruneBranchesCommand = async (
   const targetDir = path.resolve(options?.repo ?? '.');
   const dryRun = Boolean(options?.dryRun);
   const asJson = Boolean(options?.json);
+  const reclaimUnknown = Boolean(options?.reclaimUnknown);
 
   // Fail closed when registry.json exists but is corrupt or unreadable so it
   // is never treated as an empty successful prune.
@@ -335,34 +337,23 @@ export const pruneBranchesCommand = async (
   let incomplete = false;
   let error: string | undefined;
 
-  const isDetachedSlot = (
+  const shouldPreserveDetachedOrUnknown = (
     targetEntry: RegistryEntry | undefined,
     branch: string,
     slotMeta: Awaited<ReturnType<typeof loadMeta>>,
-    checkout: { commit: string; branch: string | null },
   ): boolean => {
     const entryBranch = targetEntry?.branches?.find((b) => b.branch === branch);
     if (entryBranch?.detached === true || slotMeta?.detached === true) return true;
-    // Conservative fallback for pre-upgrade slots that predate the `detached` flag:
-    // if HEAD is detached and the slot's recorded commit matches the detached HEAD commit,
-    // preserve the label instead of treating it as a deleted branch ref.
-    if (
-      entryBranch?.detached === undefined &&
-      slotMeta?.detached === undefined &&
-      checkout.branch === null &&
-      checkout.commit !== '' &&
-      (slotMeta?.lastCommit === checkout.commit || entryBranch?.lastCommit === checkout.commit)
-    ) {
-      return true;
-    }
-    return false;
+    if (entryBranch?.detached === false || slotMeta?.detached === false) return false;
+    // Unknown pre-upgrade provenance (`detached === undefined`): preserve unless
+    // the caller explicitly opts in to reclaiming unknown historical slots.
+    return !reclaimUnknown;
   };
 
   if (dryRun) {
-    const checkout = getCurrentCheckout(resolvedRepoPath, { scrubLocalEnv: true });
     for (const slot of candidates) {
       const slotMeta = slot.dir !== null ? await loadMeta(slot.dir) : null;
-      if (isDetachedSlot(entry, slot.branch, slotMeta, checkout)) {
+      if (shouldPreserveDetachedOrUnknown(entry, slot.branch, slotMeta)) {
         skippedDetached.push(slot.branch);
         continue;
       }
@@ -444,8 +435,7 @@ export const pruneBranchesCommand = async (
           error = `Slot metadata repoPath (${slotMeta.repoPath}) does not match checkout (${resolvedRepoPath}).`;
           break;
         }
-        const checkout = getCurrentCheckout(resolvedRepoPath, { scrubLocalEnv: true });
-        if (isDetachedSlot(freshEntry, slot.branch, slotMeta, checkout)) {
+        if (shouldPreserveDetachedOrUnknown(freshEntry, slot.branch, slotMeta)) {
           skippedDetached.push(slot.branch);
           continue;
         }

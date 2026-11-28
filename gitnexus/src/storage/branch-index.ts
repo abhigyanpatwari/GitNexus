@@ -26,8 +26,11 @@ import { getStoragePath, loadMeta, type RepoMeta } from './repo-meta.js';
 export interface BranchSummary {
   /** Git branch name this sub-index represents. */
   branch: string;
-  /** True when indexed with an explicit `--branch` label on a detached HEAD. */
-  detached?: true;
+  /**
+   * `true` when indexed with an explicit `--branch` label on a detached HEAD,
+   * `false` when indexed on an attached branch ref, or `undefined` for pre-upgrade metadata.
+   */
+  detached?: boolean;
   indexedAt: string;
   lastCommit: string;
   stats?: RepoMeta['stats'];

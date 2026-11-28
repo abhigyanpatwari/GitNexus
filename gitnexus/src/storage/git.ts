@@ -305,7 +305,10 @@ export const commitDistanceToHead = (repoPath: string, ancestor: string): number
   }
 };
 
-export const getCurrentCommit = (repoPath: string): string => {
+export const getCurrentCommit = (
+  repoPath: string,
+  options?: { scrubLocalEnv?: boolean },
+): string => {
   try {
     return execSync('git rev-parse HEAD', {
       cwd: repoPath,
@@ -316,6 +319,7 @@ export const getCurrentCommit = (repoPath: string): string => {
       // terminal even though the error is caught here (#1172).
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
+      ...(options?.scrubLocalEnv ? { env: scrubbedGitEnv() } : {}),
     })
       .toString()
       .trim();
@@ -721,13 +725,17 @@ export const getDefaultBranch = (repoPath: string): string | null => {
  * flat/default index rather than ever creating a branch literally named
  * "HEAD" (#2106).
  */
-export const getCurrentBranch = (repoPath: string): string | null => {
+export const getCurrentBranch = (
+  repoPath: string,
+  options?: { scrubLocalEnv?: boolean },
+): string | null => {
   try {
     const branch = execSync('git rev-parse --abbrev-ref HEAD', {
       cwd: repoPath,
       // Suppress stderr -- see getCurrentCommit comment and #1172.
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
+      ...(options?.scrubLocalEnv ? { env: scrubbedGitEnv() } : {}),
     })
       .toString()
       .trim();
@@ -760,7 +768,10 @@ export const getCurrentCheckout = (
   } catch {
     // Preserve independent results if Git can resolve only one of the values.
   }
-  return { commit: getCurrentCommit(repoPath), branch: getCurrentBranch(repoPath) };
+  return {
+    commit: getCurrentCommit(repoPath, options),
+    branch: getCurrentBranch(repoPath, options),
+  };
 };
 
 const GIT_LOCAL_ENV_VARS = [

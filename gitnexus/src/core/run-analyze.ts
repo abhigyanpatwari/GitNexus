@@ -3273,8 +3273,15 @@ async function runFullAnalysisInner(
       // later read on a host where it loads — which is a legitimate, common
       // state, and the invariant `analyzer-identity-cli.test.ts` pins.
       if (((!dirty && !indexedContentChanged) || dirtySnapshotMatches) && !healUnregistered) {
-        if (isDetachedExplicitBranch && !existingMeta.detached) {
-          existingMeta.detached = true;
+        const desiredDetached = placement.branch
+          ? isDetachedExplicitBranch
+            ? true
+            : checkedOutBranch !== null
+              ? false
+              : existingMeta.detached
+          : existingMeta.detached;
+        if (desiredDetached !== undefined && existingMeta.detached !== desiredDetached) {
+          existingMeta.detached = desiredDetached;
           await saveMeta(metaDir, existingMeta);
           await registerRepo(repoPath, existingMeta, {
             name: options.registryName,
@@ -6103,7 +6110,13 @@ async function runFullAnalysisInner(
       // flat slot and let the next branch analyze overwrite the primary index.
       // Stays absent only when never stamped (fresh detached/non-git repo).
       branch: branchLabel ?? existingMeta?.branch,
-      ...(isDetachedExplicitBranch ? { detached: true as const } : {}),
+      ...(isDetachedExplicitBranch
+        ? { detached: true }
+        : checkedOutBranch !== null
+          ? { detached: false }
+          : existingMeta?.detached !== undefined
+            ? { detached: existingMeta.detached }
+            : {}),
       // Captured here (not at registration) so it travels with the
       // on-disk meta.json — sibling-clone fingerprinting works for
       // out-of-tree consumers (group-status, future tooling) without

@@ -84,11 +84,12 @@ describe('registry prune-branches (#3332)', () => {
     });
 
     const storagePath = path.join(repoDir, '.gitnexus');
-    const meta = (branch: string): RepoMeta => ({
+    const meta = (branch: string, detached: boolean | undefined = false): RepoMeta => ({
       repoPath: repoDir,
       lastCommit: 'aaa',
       indexedAt: '2026-10-01T00:00:00.000Z',
       branch,
+      ...(detached !== undefined ? { detached } : {}),
       stats: { files: 1, nodes: 1 },
     });
 
@@ -424,6 +425,7 @@ describe('registry prune-branches (#3332)', () => {
         lastCommit: 'bbb',
         indexedAt: '2026-10-01T00:00:00.000Z',
         branch,
+        detached: false,
         stats: { files: 1, nodes: 1 },
       });
       await saveMeta(wtStorage, wtMeta('wt-base'));
@@ -624,27 +626,20 @@ describe('registry prune-branches (#3332)', () => {
     }
   });
 
-  it('preserves pre-upgrade detached labels without the detached flag and explains them in dry-run plain output', async () => {
+  it('preserves pre-upgrade unknown-provenance slots even after switching back to a branch, unless reclaimUnknown is set', async () => {
     const { repo, storagePath, dirs } = await seedBranches({
       deleted: ['feat/stale-before-upgrade'],
       live: [],
     });
-    execFileSync('git', ['checkout', '--detach', 'HEAD'], {
-      cwd: repo,
-      stdio: 'ignore',
-      windowsHide: true,
-    });
-    const headCommit = execFileSync('git', ['rev-parse', 'HEAD'], {
-      cwd: repo,
-      encoding: 'utf8',
-      windowsHide: true,
-    }).trim();
+    // Switch back to main with a new commit so HEAD is neither detached nor at the slot's commit.
+    await fs.writeFile(path.join(repo, 'b.ts'), 'export const b = 2;\n');
+    commitAll(repo, 'advance-main');
 
     const preUpgradeLabel = 'release/pre-upgrade-detached';
     const preUpgradeDir = path.join(storagePath, 'branches', branchSlug(preUpgradeLabel));
     const preUpgradeMeta: RepoMeta = {
       repoPath: repo,
-      lastCommit: headCommit,
+      lastCommit: 'older-commit-sha',
       indexedAt: new Date().toISOString(),
       branch: preUpgradeLabel,
     };
@@ -667,6 +662,85 @@ describe('registry prune-branches (#3332)', () => {
     expect(process.exitCode).toBeUndefined();
     await expect(fs.access(dirs['feat/stale-before-upgrade'])).rejects.toThrow();
     await expect(fs.access(preUpgradeDir)).resolves.toBeUndefined();
+
+    // Explicit opt-in reclaims unknown pre-upgrade provenance slots.
+    const optInResult = await pruneBranchesCommand({ repo, json: true, reclaimUnknown: true });
+    expect(optInResult.pruned).toEqual([preUpgradeLabel]);
+    await expect(fs.access(preUpgradeDir)).rejects.toThrow();
+  });
+
+  it('reconciles a leftover tombstone across two runs when both rm and restore fail on the first run', async () => {
+    const { repo, storagePath, dirs } = await seedBranches({
+      deleted: ['feat/two-run-tomb'],
+      live: [],
+    });
+    const slotDir = dirs['feat/two-run-tomb'];
+    const origRm = fs.rm.bind(fs);
+    const origRename = fs.rename.bind(fs);
+    let capturedTomb: string | null = null;
+
+    const rmSpy = vi.spyOn(fs, 'rm').mockImplementation(async (target, opts) => {
+      if (path.basename(String(target)).startsWith('.pruning-')) {
+        capturedTomb = String(target);
+        throw new Error('simulated EBUSY on tombstone');
+      }
+      return origRm(target, opts);
+    });
+    const renameSpy = vi.spyOn(fs, 'rename').mockImplementation(async (from, to) => {
+      if (path.basename(String(from)).startsWith('.pruning-') && String(to) === slotDir) {
+        throw new Error('simulated EACCES on restore');
+      }
+      return origRename(from, to);
+    });
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+
+    // Run 1: rename out succeeds, rm fails, restore fails -> registry summary preserved.
+    const run1 = await pruneBranchesCommand({ repo, json: true });
+    expect(run1.pruned).toEqual([]);
+    expect(run1.failed).toHaveLength(1);
+    expect(run1.failed[0]?.branch).toBe('feat/two-run-tomb');
+    expect(process.exitCode).toBe(1);
+    expect(capturedTomb).not.toBeNull();
+    if (capturedTomb) {
+      await expect(fs.access(capturedTomb)).resolves.toBeUndefined();
+    }
+    await expect(fs.access(slotDir)).rejects.toThrow();
+    expect((await listRegisteredRepos())[0]?.branches?.map((b) => b.branch)).toContain(
+      'feat/two-run-tomb',
+    );
+
+    // Run 2: normal fs ops -> reconciles tombstone in storagePath before dropping registry row.
+    rmSpy.mockRestore();
+    renameSpy.mockRestore();
+    process.exitCode = undefined;
+
+    const run2 = await pruneBranchesCommand({ repo, json: true });
+    expect(run2.pruned).toEqual(['feat/two-run-tomb']);
+    expect(run2.failed).toEqual([]);
+    expect(process.exitCode).toBeUndefined();
+    if (capturedTomb) {
+      await expect(fs.access(capturedTomb)).rejects.toThrow();
+    }
+    expect((await fs.readdir(storagePath)).some((n) => n.startsWith('.pruning-'))).toBe(false);
+    expect((await listRegisteredRepos())[0]?.branches ?? []).toEqual([]);
+  });
+
+  it('scrubs GIT_DIR on the getCurrentCheckout fallback path for unborn repositories', async () => {
+    const committedHandle = await createTempDir('gitnexus-reg-prune-committed-');
+    const unbornHandle = await createTempDir('gitnexus-reg-prune-unborn-');
+    try {
+      initGitRepo(committedHandle.dbPath);
+      await fs.writeFile(path.join(committedHandle.dbPath, 'c.ts'), 'export const c = 1;\n');
+      commitAll(committedHandle.dbPath, 'committed');
+      initGitRepo(unbornHandle.dbPath);
+      process.env.GIT_DIR = path.join(committedHandle.dbPath, '.git');
+
+      const checkout = gitModule.getCurrentCheckout(unbornHandle.dbPath, { scrubLocalEnv: true });
+      expect(checkout).toEqual({ commit: '', branch: null });
+    } finally {
+      await committedHandle.cleanup();
+      await unbornHandle.cleanup();
+    }
   });
 
   it('preserves the registry summary and reports failure when removing a renamed tombstone fails', async () => {

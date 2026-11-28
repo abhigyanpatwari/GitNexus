@@ -407,6 +407,7 @@ export const zhCN = {
   'help.option.group.contracts.repo': '按仓库过滤',
   'help.option.registry.pruneBranches.repo': 'Git 仓库路径',
   'help.option.registry.pruneBranches.dryRun': '仅报告过期分支，不删除槽位或修改 registry.json',
+  'help.option.registry.pruneBranches.reclaimUnknown': '同时回收来源未知的升级前分支槽位',
   'help.option.group.contracts.unmatched': '仅显示未匹配契约',
   'help.identityCache.environment':
     '\n分析器身份缓存：\n  GITNEXUS_ANALYZER_IDENTITY_CACHE_DIR=/absolute/protected/dir\n    由操作员明确信任的持久缓存，用于跨进程快速查询状态。目录必须预先存在、位于 GitNexus 包/构建根目录之外，且路径中不得包含符号链接或 junction。缺少 POSIX 所有权 API 的平台默认保持故障关闭。',
