@@ -210,6 +210,27 @@ response()->view('a.aliased-response');
     ).toEqual([]);
   });
 
+  it('follows an alias of the global helpers to Laravel', () => {
+    expect(
+      extract(`<?php
+namespace App\\Http;
+use function view as render, response as reply;
+use function \\View as Page;
+render('a.render');
+page('a.page');
+reply()->view('a.reply');
+App\\render('a.qualified');
+view('a.unaliased');
+`),
+    ).toEqual([
+      { viewName: 'a.render', lineNumber: 4, kind: 'helper' },
+      { viewName: 'a.page', lineNumber: 5, kind: 'helper' },
+      { viewName: 'a.reply', lineNumber: 6, kind: 'response' },
+      // Not imported under this name, so still the global helper here.
+      { viewName: 'a.unaliased', lineNumber: 8, kind: 'helper' },
+    ]);
+  });
+
   it('skips names built at runtime and package views', () => {
     expect(
       extract(`<?php

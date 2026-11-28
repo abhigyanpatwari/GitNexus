@@ -144,10 +144,13 @@ type GlobalFunctionMatch = { shadowedBy?: string } | null;
 /**
  * Whether a function call names the global function `name` (`view`,
  * `response`). `\view()` is global. `App\view()` is not. An unqualified
- * `view()` is global unless the block imports another `view` with
- * `use function`, or declares its own. In a named namespace with neither,
- * PHP still tries `<namespace>\view` first, which another file may declare,
- * so that name comes back as `shadowedBy` for the graph-level check.
+ * call goes through the block's `use function` imports under the name as
+ * written, so `use function view as render;` makes `render()` the global
+ * helper and `use function App\view;` makes `view()` something else.
+ * Otherwise an unqualified `view()` is global unless the block declares its
+ * own. In a named namespace PHP still tries `<namespace>\view` first, which
+ * another file may declare, so that name comes back as `shadowedBy` for the
+ * graph-level check.
  */
 const globalFunctionMatch = (
   fn: SyntaxNode | null,
@@ -156,11 +159,12 @@ const globalFunctionMatch = (
 ): GlobalFunctionMatch => {
   if (fn === null) return null;
   const raw = fn.text.trim();
-  if (normalize(raw) !== name) return null;
-  if (raw.startsWith('\\')) return {};
-  const imported = scope.functions.get(name);
+  const written = normalize(raw);
+  if (raw.startsWith('\\')) return written === name ? {} : null;
+  // Aliases are single labels, so a qualified `App\render` never matches one.
+  const imported = scope.functions.get(written);
   if (imported !== undefined) return imported === name ? {} : null;
-  if (scope.declaredFunctions.has(name)) return null;
+  if (written !== name || scope.declaredFunctions.has(name)) return null;
   return scope.name === '' ? {} : { shadowedBy: `${scope.name}\\${raw}` };
 };
 

@@ -83,6 +83,8 @@ describe('Blade view imports — ingestion pipeline (#1853)', () => {
         // view() and View::make(); errors.404 has no file and view($name) is dynamic.
         `Method:${controller}:index -> ${VIEWS}/posts/index.blade.php`,
         `Method:${controller}:show -> ${VIEWS}/posts/show.blade.php`,
+        // render() is `use function view as render`: the global helper.
+        `Method:${controller}:aliased -> ${VIEWS}/posts/row.blade.php`,
         // Route::view at file scope: no enclosing method, so the file renders it.
         `File:routes/web.php:web.php -> ${VIEWS}/partials/promo.blade.php`,
         // ReportController: only the fully qualified \view(); its unqualified

@@ -4,6 +4,8 @@ namespace App\Http\Controllers;
 
 use Illuminate\Support\Facades\View;
 
+use function view as render;
+
 class PostController
 {
     public function index()
@@ -19,6 +21,12 @@ class PostController
     public function missing()
     {
         return response()->view('errors.404', [], 404);
+    }
+
+    public function aliased()
+    {
+        // Laravel's global view() under an imported alias.
+        return render('posts.row');
     }
 
     public function dynamic(string $name)
