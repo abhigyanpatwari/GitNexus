@@ -1,0 +1,267 @@
+/**
+ * The pure half of `symbols-for-ranges` (#1901): request validation, path
+ * resolution, the own-lines rule and the 1-based ⇄ 0-based line
+ * conversion. The engine half is `test/integration/symbols-for-ranges.test.ts`.
+ */
+import { describe, expect, it } from 'vitest';
+import {
+  MAX_INPUT_RANGES,
+  MAX_PATH_CANDIDATES,
+  commitMatches,
+  matchRangesToSymbols,
+  parseSymbolsForRangesRequest,
+  resolveRequestedPaths,
+  type PathResolution,
+  type RangeRequest,
+  type SymbolRow,
+} from '../../src/mcp/local/symbols-for-ranges.js';
+
+const range = (index: number, filePath: string, startLine: number, endLine: number) =>
+  ({ index, filePath, startLine, endLine }) as RangeRequest;
+
+/** Rows carry 0-based lines, as the graph stores them. */
+const row = (id: string, filePath: string, startLine: number, endLine: number): SymbolRow => ({
+  id,
+  name: id.slice(id.lastIndexOf(':') + 1),
+  type: 'Function',
+  filePath,
+  startLine,
+  endLine,
+});
+
+describe('parseSymbolsForRangesRequest', () => {
+  it('requires a side for the run', () => {
+    expect(parseSymbolsForRangesRequest({ ranges: [] }, undefined)).toHaveProperty('error');
+    expect(parseSymbolsForRangesRequest({ ranges: [] }, 'both')).toHaveProperty('error');
+  });
+
+  it('rejects a request without a ranges array', () => {
+    expect(parseSymbolsForRangesRequest(null, 'new')).toHaveProperty('error');
+    expect(parseSymbolsForRangesRequest({ ranges: {} }, 'new')).toHaveProperty('error');
+  });
+
+  it('rejects more ranges than the cap instead of cutting them', () => {
+    const ranges = Array.from({ length: MAX_INPUT_RANGES + 1 }, () => ({
+      filePath: 'a.ts',
+      startLine: 1,
+      endLine: 1,
+    }));
+    expect(parseSymbolsForRangesRequest({ ranges }, 'new')).toEqual({
+      error: expect.stringContaining('Too many ranges'),
+    });
+  });
+
+  it('rejects a non-string expectedCommit', () => {
+    expect(parseSymbolsForRangesRequest({ ranges: [], expectedCommit: 7 }, 'new')).toHaveProperty(
+      'error',
+    );
+  });
+
+  it('marks bad entries invalid-range and keeps the rest', () => {
+    const parsed = parseSymbolsForRangesRequest(
+      {
+        ranges: [
+          { filePath: '', startLine: 1, endLine: 1 },
+          { filePath: 'a.ts', startLine: 0, endLine: 1 },
+          { filePath: 'a.ts', startLine: 5, endLine: 4 },
+          { filePath: 'a.ts', startLine: 1.5, endLine: 2 },
+          { filePath: 'a.ts', startLine: 1, endLine: 1e300 },
+          { filePath: 'a.ts', side: 'mid', startLine: 1, endLine: 1 },
+          'not an object',
+          { filePath: 'a.ts', startLine: 3, endLine: 4 },
+        ],
+      },
+      'new',
+    );
+    if ('error' in parsed) throw new Error(parsed.error);
+    expect(parsed.unmatched.map((u) => [u.index, u.reason])).toEqual([
+      [0, 'invalid-range'],
+      [1, 'invalid-range'],
+      [2, 'invalid-range'],
+      [3, 'invalid-range'],
+      [4, 'invalid-range'],
+      [5, 'invalid-range'],
+      [6, 'invalid-range'],
+    ]);
+    expect(parsed.ranges).toEqual([range(7, 'a.ts', 3, 4)]);
+  });
+
+  it('returns ranges for the other side as other-side, and takes a missing side as this one', () => {
+    const parsed = parseSymbolsForRangesRequest(
+      {
+        expectedCommit: 'abc1234',
+        ranges: [
+          { filePath: 'a.ts', side: 'old', startLine: 1, endLine: 2 },
+          { filePath: 'b.ts', side: 'new', startLine: 1, endLine: 2 },
+          { filePath: 'c.ts', startLine: 1, endLine: 2 },
+        ],
+      },
+      'new',
+    );
+    if ('error' in parsed) throw new Error(parsed.error);
+    expect(parsed.expectedCommit).toBe('abc1234');
+    expect(parsed.unmatched).toEqual([
+      { index: 0, filePath: 'a.ts', side: 'old', startLine: 1, endLine: 2, reason: 'other-side' },
+    ]);
+    expect(parsed.ranges.map((r) => r.filePath)).toEqual(['b.ts', 'c.ts']);
+  });
+});
+
+describe('resolveRequestedPaths', () => {
+  const indexed = ['src/lib/a.ts', 'lib/b.ts', 'pkg/lib/b.ts', 'src/mylib/c.ts'];
+
+  it('prefers the exact path over a suffix match', () => {
+    expect(resolveRequestedPaths(['lib/b.ts'], indexed).get('lib/b.ts')).toEqual({
+      indexedPath: 'lib/b.ts',
+    });
+  });
+
+  it('resolves a unique segment-anchored suffix', () => {
+    expect(resolveRequestedPaths(['lib/a.ts'], indexed).get('lib/a.ts')).toEqual({
+      indexedPath: 'src/lib/a.ts',
+    });
+  });
+
+  it('does not match a plain string suffix', () => {
+    // 'src/mylib/c.ts' ends with 'lib/c.ts' but not with '/lib/c.ts'.
+    expect(resolveRequestedPaths(['lib/c.ts'], indexed).get('lib/c.ts')).toEqual({
+      reason: 'file-not-indexed',
+    });
+  });
+
+  it('reports an ambiguous suffix instead of guessing', () => {
+    expect(resolveRequestedPaths(['b.ts'], indexed).get('b.ts')).toEqual({
+      reason: 'ambiguous-path',
+      candidates: ['lib/b.ts', 'pkg/lib/b.ts'],
+      candidateCount: 2,
+    });
+  });
+
+  it('caps the candidate list and keeps the full count', () => {
+    const many = Array.from({ length: MAX_PATH_CANDIDATES + 3 }, (_, i) => `p${i}/index.ts`);
+    const resolution = resolveRequestedPaths(['index.ts'], many).get('index.ts');
+    expect(resolution).toMatchObject({
+      reason: 'ambiguous-path',
+      candidateCount: MAX_PATH_CANDIDATES + 3,
+    });
+    expect((resolution as { candidates: string[] }).candidates).toHaveLength(MAX_PATH_CANDIDATES);
+  });
+});
+
+describe('matchRangesToSymbols', () => {
+  const file = 'src/a.ts';
+  const resolved = new Map([[file, { indexedPath: file }]]);
+  // 0-based: class spans source lines 1-30, its methods 3-10 and 12-20.
+  const cls = row('Class:src/a.ts:C', file, 0, 29);
+  const m1 = row('Method:src/a.ts:C.m1', file, 2, 9);
+  const m2 = row('Method:src/a.ts:C.m2', file, 11, 19);
+
+  it('returns the symbol whose own lines the range touches, with its enclosing symbols as parents', () => {
+    const { symbols, unmatched } = matchRangesToSymbols([range(0, file, 5, 6)], resolved, [
+      cls,
+      m1,
+      m2,
+    ]);
+    expect(unmatched).toEqual([]);
+    expect(symbols).toEqual([
+      {
+        id: m1.id,
+        name: 'C.m1',
+        type: 'Function',
+        filePath: file,
+        startLine: 3,
+        endLine: 10,
+        matchedRanges: [{ index: 0, startLine: 5, endLine: 6, overlapLines: 2 }],
+        parents: [{ id: cls.id, name: 'C', type: 'Function', startLine: 1, endLine: 30 }],
+      },
+    ]);
+  });
+
+  it('reports every sibling a range spans as primary', () => {
+    const { symbols } = matchRangesToSymbols([range(0, file, 8, 10)], resolved, [cls, m1, m2]);
+    expect(symbols.map((s) => s.id)).toEqual([m1.id]);
+    // Lines 8-14 reach both methods and line 11 between them, which only the
+    // class covers, so the class is reported too.
+    const across = matchRangesToSymbols([range(0, file, 8, 14)], resolved, [cls, m1, m2]);
+    expect(across.symbols.map((s) => s.id)).toEqual([cls.id, m1.id, m2.id]);
+    expect(across.symbols.map((s) => s.matchedRanges[0].overlapLines)).toEqual([7, 3, 3]);
+  });
+
+  it('reports the container itself when the range touches only its own lines', () => {
+    const { symbols } = matchRangesToSymbols([range(0, file, 1, 1)], resolved, [cls, m1, m2]);
+    expect(symbols.map((s) => [s.id, s.parents.length])).toEqual([[cls.id, 0]]);
+  });
+
+  it('keeps the method primary when the range also touches its own lines', () => {
+    // A shorthand `{ id, total }` on source line 8 is indexed as Property nodes.
+    const prop = row('Property:src/a.ts:C.m1.id@7:10', file, 7, 7);
+    const spans = (start: number, end: number) =>
+      matchRangesToSymbols([range(0, file, start, end)], resolved, [cls, m1, prop]).symbols.map(
+        (s) => [s.id, s.parents.map((p) => p.id)],
+      );
+    expect(spans(6, 8)).toEqual([
+      [m1.id, [cls.id]],
+      [prop.id, [cls.id, m1.id]],
+    ]);
+    // Only the property's line: the property is primary, the method a parent.
+    expect(spans(8, 8)).toEqual([[prop.id, [cls.id, m1.id]]]);
+  });
+
+  it('keeps both symbols when two share an identical span', () => {
+    const twin = row('Variable:src/a.ts:alias', file, 2, 9);
+    const { symbols } = matchRangesToSymbols([range(0, file, 4, 4)], resolved, [m1, twin]);
+    expect(symbols.map((s) => s.id).sort()).toEqual([m1.id, twin.id].sort());
+  });
+
+  it('lists a symbol once with every range that matched it', () => {
+    const { symbols } = matchRangesToSymbols(
+      [range(0, file, 3, 3), range(1, file, 10, 10)],
+      resolved,
+      [m1],
+    );
+    expect(symbols).toHaveLength(1);
+    expect(symbols[0].matchedRanges.map((m) => m.index)).toEqual([0, 1]);
+  });
+
+  it('pins the line base: first line, last line, and one past it', () => {
+    // m1 is 0-based [2, 9], so 1-based lines 3..10.
+    const hit = (line: number) =>
+      matchRangesToSymbols([range(0, file, line, line)], resolved, [m1]).symbols.length;
+    expect(hit(2)).toBe(0);
+    expect(hit(3)).toBe(1);
+    expect(hit(10)).toBe(1);
+    expect(hit(11)).toBe(0);
+  });
+
+  it('separates a file the index lacks from a range that misses every symbol', () => {
+    const resolutions = new Map<string, PathResolution>([
+      [file, { indexedPath: file }],
+      ['gone.ts', { reason: 'file-not-indexed' }],
+      ['x.ts', { reason: 'ambiguous-path', candidates: ['a/x.ts', 'b/x.ts'], candidateCount: 2 }],
+    ]);
+    const { unmatched } = matchRangesToSymbols(
+      [range(0, file, 50, 60), range(1, 'gone.ts', 1, 1), range(2, 'x.ts', 1, 1)],
+      resolutions,
+      [cls],
+    );
+    expect(unmatched.map((u) => [u.index, u.reason, u.candidates])).toEqual([
+      [0, 'no-symbol-in-range', undefined],
+      [1, 'file-not-indexed', undefined],
+      [2, 'ambiguous-path', ['a/x.ts', 'b/x.ts']],
+    ]);
+  });
+});
+
+describe('commitMatches', () => {
+  const sha = '0123456789abcdef0123456789abcdef01234567';
+  it('accepts the full hash or a 7+ character prefix', () => {
+    expect(commitMatches(sha, sha)).toBe(true);
+    expect(commitMatches('0123456', sha)).toBe(true);
+    expect(commitMatches('0123456789ABCDEF', sha)).toBe(true);
+  });
+  it('rejects a short prefix, a different commit, or an unknown index commit', () => {
+    expect(commitMatches('0123', sha)).toBe(false);
+    expect(commitMatches('fedcba9', sha)).toBe(false);
+    expect(commitMatches('0123456', undefined)).toBe(false);
+  });
+});

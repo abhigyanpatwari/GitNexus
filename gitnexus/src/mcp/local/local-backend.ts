@@ -67,6 +67,16 @@ import { LBUG_ID_PROBE_BATCH_SIZE, LBUG_QUERY_BATCH_SIZE } from '../../core/lbug
 import type { BM25SearchResult } from '../../core/search/bm25-index.js';
 import { chunk, mapConcurrent } from '../../lib/utils.js';
 import { pathSuffixOf } from './path-predicate.js';
+import { toZeroBasedLine } from '../../core/ingestion/utils/line-base.js';
+import {
+  MAX_OUTPUT_SYMBOLS,
+  SYMBOLS_FOR_RANGES_SCHEMA_VERSION,
+  commitMatches,
+  matchRangesToSymbols,
+  parseSymbolsForRangesRequest,
+  resolveRequestedPaths,
+  type SymbolRow,
+} from './symbols-for-ranges.js';
 import type {
   CallCompatibilityProvider,
   CallCompatibilityTarget,
@@ -3296,6 +3306,8 @@ export class LocalBackend {
         );
       case 'detect_changes':
         return this.detectChanges(repo, p);
+      case 'symbols_for_ranges':
+        return this.symbolsForRanges(repo, p);
       case 'check':
         return this.check(repo, p);
       case 'rename':
@@ -6986,6 +6998,134 @@ export class LocalBackend {
    * Detect changes — git-diff based impact analysis.
    * Maps changed lines to indexed symbols, then finds affected processes.
    */
+  /**
+   * `symbols-for-ranges` (#1901): map caller-supplied line ranges to the
+   * indexed symbols they overlap. The contract, line-base conversion and
+   * matching rules live in `symbols-for-ranges.ts`; this method does the two
+   * graph reads.
+   *
+   * Paths resolve against `File` nodes first, NOT against the symbol rows the
+   * overlap query returns: those rows cannot tell a file the index never saw
+   * from a range that misses every symbol, and they hide an ambiguous suffix
+   * when only one of the matching files has a symbol in range.
+   *
+   * A failed read sets `partial: true` instead of returning an empty result
+   * that a caller would take for "nothing touched".
+   */
+  private async symbolsForRanges(
+    repo: RepoHandle,
+    params: { ranges?: unknown; side?: unknown },
+  ): Promise<Record<string, unknown>> {
+    const parsed = parseSymbolsForRangesRequest(params.ranges, params.side);
+    if ('error' in parsed) return parsed;
+    await this.ensureInitialized(repo);
+
+    let partial = false;
+    const warnings: { code: string; message: string; [key: string]: unknown }[] = [];
+    if (parsed.expectedCommit && !commitMatches(parsed.expectedCommit, repo.lastCommit)) {
+      warnings.push({
+        code: 'index-commit-mismatch',
+        message: 'The index was built from a different commit than expectedCommit.',
+        expectedCommit: parsed.expectedCommit,
+        indexedCommit: repo.lastCommit ?? null,
+      });
+    }
+
+    const requestedPaths = [...new Set(parsed.ranges.map((r) => r.filePath))];
+    const fileBatches = await mapConcurrent(
+      chunk(requestedPaths, LBUG_QUERY_BATCH_SIZE),
+      (paths) =>
+        executeParameterized(
+          repo.lbugPath,
+          `MATCH (f:File)
+           WHERE f.filePath IN $paths OR ANY(s IN $suffixes WHERE f.filePath ENDS WITH s)
+           RETURN DISTINCT f.filePath AS filePath`,
+          { paths, suffixes: paths.map(pathSuffixOf) },
+        ),
+      { onError: (error) => logQueryError('symbols-for-ranges:files', error) },
+    );
+    if (fileBatches.includes(undefined)) partial = true;
+    const resolutions = resolveRequestedPaths(
+      requestedPaths,
+      fileBatches.flatMap((rows) =>
+        (rows ?? []).map((row: { filePath: unknown }) => String(row.filePath)),
+      ),
+    );
+
+    // One bound per resolved file: the [lo, hi] span of every range asked of
+    // it, in the graph's 0-based space. The per-range test runs in JS.
+    const spans = new Map<string, { path: string; lo: number; hi: number }>();
+    for (const range of parsed.ranges) {
+      const resolution = resolutions.get(range.filePath);
+      if (!resolution || !('indexedPath' in resolution)) continue;
+      const path = resolution.indexedPath;
+      const lo = toZeroBasedLine(range.startLine);
+      const hi = toZeroBasedLine(range.endLine);
+      const span = spans.get(path);
+      if (span) {
+        span.lo = Math.min(span.lo, lo);
+        span.hi = Math.max(span.hi, hi);
+      } else spans.set(path, { path, lo, hi });
+    }
+    // `n.filePath IN $paths` is the batch-wide prefilter `detectChanges`
+    // documents: redundant with `= b.path`, but it keeps the engine from
+    // materialising the whole node table under the UNWIND cross product.
+    const symbolBatches = await mapConcurrent(
+      chunk([...spans.values()], LBUG_QUERY_BATCH_SIZE),
+      (bounds) =>
+        executeParameterized(
+          repo.lbugPath,
+          `UNWIND $bounds AS b
+           MATCH (n) WHERE n.filePath IN $paths
+             AND n.filePath = b.path
+             AND NOT n.id STARTS WITH 'BasicBlock:'
+             AND n.startLine IS NOT NULL AND n.endLine IS NOT NULL
+             AND n.startLine <= b.hi AND n.endLine >= b.lo
+           RETURN n.id AS id, n.name AS name, labels(n) AS type,
+                  n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine`,
+          { bounds, paths: bounds.map((b) => b.path) },
+        ),
+      { onError: (error) => logQueryError('symbols-for-ranges:symbols', error) },
+    );
+    if (symbolBatches.includes(undefined)) partial = true;
+
+    // A row without a usable id cannot be named to any later graph lookup
+    // (#3931). Skip it, and say so: the range it sat in may now look empty.
+    const rows: SymbolRow[] = [];
+    let unusable = 0;
+    for (const row of symbolBatches.flatMap((batch) => (batch ?? []) as SymbolRow[])) {
+      if (hasSymbolIdentity(row.id)) rows.push(row);
+      else unusable++;
+    }
+    if (unusable > 0) {
+      partial = true;
+      logQueryError('symbols-for-ranges:symbol-identity', new SymbolIdentityError());
+      warnings.push({
+        code: 'unusable-symbol-id',
+        message: 'Symbols without a usable id were skipped. Re-run analyze to rebuild the index.',
+        count: unusable,
+      });
+    }
+
+    const matched = matchRangesToSymbols(parsed.ranges, resolutions, rows);
+    const total = matched.symbols.length;
+    const unmatchedRanges = [...parsed.unmatched, ...matched.unmatched].sort(
+      (a, b) => a.index - b.index,
+    );
+    return {
+      schemaVersion: SYMBOLS_FOR_RANGES_SCHEMA_VERSION,
+      repo: repo.name,
+      indexedCommit: repo.lastCommit ?? null,
+      side: parsed.side,
+      symbols: matched.symbols.slice(0, MAX_OUTPUT_SYMBOLS),
+      unmatchedRanges,
+      warnings,
+      truncation:
+        total > MAX_OUTPUT_SYMBOLS ? { symbols: { returned: MAX_OUTPUT_SYMBOLS, total } } : null,
+      ...(partial && { partial: true }),
+    };
+  }
+
   private async detectChanges(
     repo: RepoHandle,
     params: {

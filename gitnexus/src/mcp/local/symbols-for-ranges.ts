@@ -1,0 +1,345 @@
+/**
+ * `symbols-for-ranges` (#1901): map caller-supplied file line ranges onto the
+ * indexed symbols they touch.
+ *
+ * An integration computes its own diff (PR provider, explicit commits, ignored
+ * commits, renames) and hands GitNexus only paths and line ranges. This module
+ * owns the pure part of that contract — input validation, path resolution, the
+ * own-lines rule and the output shape — so it can be tested without an
+ * engine. `LocalBackend.symbolsForRanges` owns the two graph reads.
+ *
+ * Line numbers on both sides of the contract are 1-based and inclusive, like a
+ * unified diff. The graph stores 0-based lines, so ranges convert on the way in
+ * and symbol spans convert back on the way out.
+ *
+ * One run answers one side. A single index holds one snapshot, so an `old`
+ * range matched against the head graph would map onto whatever moved into those
+ * lines. The caller runs once with `side: 'old'` against the base index and once
+ * with `side: 'new'` against the head index; ranges for the other side come back
+ * as `other-side` instead of being dropped.
+ */
+import { compareCodeUnits } from '../../lib/utils.js';
+import { toOneBasedLine, toZeroBasedLine } from '../../core/ingestion/utils/line-base.js';
+
+export const SYMBOLS_FOR_RANGES_SCHEMA_VERSION = 1;
+/** Input cap. Larger requests are rejected, not silently cut. */
+export const MAX_INPUT_RANGES = 10_000;
+/** Output cap. A cut is reported in `truncation`. */
+export const MAX_OUTPUT_SYMBOLS = 10_000;
+/** `ambiguous-path` lists at most this many candidates; `candidateCount` has the total. */
+export const MAX_PATH_CANDIDATES = 10;
+
+export type RangeSide = 'old' | 'new';
+
+export type UnmatchedReason =
+  | 'file-not-indexed'
+  | 'no-symbol-in-range'
+  | 'invalid-range'
+  | 'ambiguous-path'
+  | 'other-side';
+
+/** A validated range for the requested side, still in the caller's 1-based space. */
+export interface RangeRequest {
+  /** Position in the input `ranges` array, so callers can correlate results. */
+  index: number;
+  filePath: string;
+  /** As given; absent means the side this run answers. */
+  side?: RangeSide;
+  startLine: number;
+  endLine: number;
+}
+
+export interface UnmatchedRange {
+  index: number;
+  /** The input fields, echoed as given (an invalid range may hold any JSON value). */
+  filePath: unknown;
+  side: unknown;
+  startLine: unknown;
+  endLine: unknown;
+  reason: UnmatchedReason;
+  detail?: string;
+  /** `ambiguous-path` only: indexed files the path's suffix matched, first {@link MAX_PATH_CANDIDATES}. */
+  candidates?: string[];
+  /** `ambiguous-path` only: how many indexed files the suffix matched. */
+  candidateCount?: number;
+}
+
+export interface ParsedRequest {
+  side: RangeSide;
+  expectedCommit?: string;
+  ranges: RangeRequest[];
+  /** `invalid-range` and `other-side` entries, decided before any graph read. */
+  unmatched: UnmatchedRange[];
+}
+
+/** A row as the symbol query returns it; lines are 0-based. */
+export interface SymbolRow {
+  id: string;
+  name: string | null;
+  type: string;
+  filePath: string;
+  startLine: number;
+  endLine: number;
+}
+
+export interface SymbolRef {
+  id: string;
+  name: string | null;
+  type: string;
+  startLine: number;
+  endLine: number;
+}
+
+export interface MatchedSymbol extends SymbolRef {
+  filePath: string;
+  matchedRanges: { index: number; startLine: number; endLine: number; overlapLines: number }[];
+  /** Matched symbols that enclose this one, outermost first. */
+  parents: SymbolRef[];
+}
+
+export type PathResolution =
+  | { indexedPath: string }
+  | { reason: 'file-not-indexed' }
+  | { reason: 'ambiguous-path'; candidates: string[]; candidateCount: number };
+
+// Safe integers only: a value like 1e300 is an integer to JS but not an INT64 to the engine.
+const isPositiveInt = (v: unknown): v is number => Number.isSafeInteger(v) && (v as number) >= 1;
+
+/**
+ * Validate a request. Returns `{ error }` for a problem with the request as a
+ * whole; a bad entry only marks that entry `invalid-range`.
+ */
+export function parseSymbolsForRangesRequest(
+  input: unknown,
+  side: unknown,
+): ParsedRequest | { error: string } {
+  if (side !== 'old' && side !== 'new') {
+    return { error: 'side is required and must be "old" or "new".' };
+  }
+  if (
+    typeof input !== 'object' ||
+    input === null ||
+    !Array.isArray((input as { ranges?: unknown }).ranges)
+  ) {
+    return { error: 'Input must be a JSON object with a "ranges" array.' };
+  }
+  const { ranges, expectedCommit } = input as { ranges: unknown[]; expectedCommit?: unknown };
+  if (ranges.length > MAX_INPUT_RANGES) {
+    return { error: `Too many ranges: ${ranges.length} (limit ${MAX_INPUT_RANGES}).` };
+  }
+  if (expectedCommit !== undefined && (typeof expectedCommit !== 'string' || !expectedCommit)) {
+    return { error: 'expectedCommit must be a non-empty string when present.' };
+  }
+
+  const parsed: ParsedRequest = { side, ranges: [], unmatched: [] };
+  if (typeof expectedCommit === 'string') parsed.expectedCommit = expectedCommit;
+  ranges.forEach((raw, index) => {
+    const r = (typeof raw === 'object' && raw !== null ? raw : {}) as Record<string, unknown>;
+    const echo = {
+      index,
+      filePath: r.filePath,
+      side: r.side,
+      startLine: r.startLine,
+      endLine: r.endLine,
+    };
+    const invalid = (detail: string) =>
+      parsed.unmatched.push({ ...echo, reason: 'invalid-range', detail });
+
+    // An empty path would become the suffix '/', which every indexed path ends with.
+    if (typeof r.filePath !== 'string' || r.filePath.length === 0) {
+      return invalid('filePath must be a non-empty string.');
+    }
+    if (r.side !== undefined && r.side !== 'old' && r.side !== 'new') {
+      return invalid('side must be "old" or "new" when present.');
+    }
+    if (!isPositiveInt(r.startLine) || !isPositiveInt(r.endLine)) {
+      return invalid('startLine and endLine must be integers >= 1.');
+    }
+    if (r.endLine < r.startLine) return invalid('endLine must not be less than startLine.');
+    // A range without a side belongs to the side this run answers.
+    if (r.side !== undefined && r.side !== side) {
+      parsed.unmatched.push({ ...echo, reason: 'other-side' });
+      return;
+    }
+    parsed.ranges.push({
+      index,
+      filePath: r.filePath,
+      ...(r.side !== undefined && { side: r.side as RangeSide }),
+      startLine: r.startLine,
+      endLine: r.endLine,
+    });
+  });
+  return parsed;
+}
+
+/**
+ * Resolve each requested path against the indexed file paths: the exact path
+ * wins; otherwise a segment-anchored suffix (see `path-predicate.ts`) must name
+ * exactly one indexed file. Two or more is `ambiguous-path` rather than a guess.
+ */
+export function resolveRequestedPaths(
+  requested: Iterable<string>,
+  indexedPaths: Iterable<string>,
+): Map<string, PathResolution> {
+  const indexed = [...new Set(indexedPaths)].sort(compareCodeUnits);
+  const exact = new Set(indexed);
+  const out = new Map<string, PathResolution>();
+  for (const path of requested) {
+    if (out.has(path)) continue;
+    if (exact.has(path)) {
+      out.set(path, { indexedPath: path });
+      continue;
+    }
+    const suffix = `/${path}`;
+    const candidates = indexed.filter((p) => p.endsWith(suffix));
+    if (candidates.length === 1) out.set(path, { indexedPath: candidates[0] });
+    else if (candidates.length === 0) out.set(path, { reason: 'file-not-indexed' });
+    else
+      out.set(path, {
+        reason: 'ambiguous-path',
+        candidates: candidates.slice(0, MAX_PATH_CANDIDATES),
+        candidateCount: candidates.length,
+      });
+  }
+  return out;
+}
+
+const toRef = (row: SymbolRow): SymbolRef => ({
+  id: row.id,
+  name: row.name,
+  type: row.type,
+  startLine: toOneBasedLine(row.startLine),
+  endLine: toOneBasedLine(row.endLine),
+});
+
+const strictlyInside = (inner: SymbolRow, outer: SymbolRow) =>
+  inner.startLine >= outer.startLine &&
+  inner.endLine <= outer.endLine &&
+  (inner.startLine > outer.startLine || inner.endLine < outer.endLine);
+
+/**
+ * Does the range [lo, hi] touch a line of `symbol` that no smaller symbol in
+ * `hits` covers? Lines are 0-based.
+ */
+function touchesOwnLines(symbol: SymbolRow, hits: SymbolRow[], lo: number, hi: number): boolean {
+  const from = Math.max(lo, symbol.startLine);
+  const to = Math.min(hi, symbol.endLine);
+  const nested = hits
+    .filter((other) => strictlyInside(other, symbol))
+    .map((other) => [Math.max(from, other.startLine), Math.min(to, other.endLine)] as const)
+    .filter(([start, end]) => start <= end)
+    .sort((a, b) => a[0] - b[0]);
+  let next = from;
+  for (const [start, end] of nested) {
+    if (start > next) return true;
+    next = Math.max(next, end + 1);
+  }
+  return next <= to;
+}
+
+/**
+ * Map each range onto the symbols it overlaps.
+ *
+ * A symbol is primary for a range when the range touches one of its own lines:
+ * a line that no smaller overlapping symbol covers. An edit inside a method
+ * body reports the method even when the index also holds small symbols on
+ * other lines of that body (a TypeScript object-literal shorthand becomes a
+ * `Property` node, for one); an edit on such a line alone reports the small
+ * symbol, with the method as its parent. Sibling functions under one range are
+ * all primary, and so are two symbols with the identical span. Every other
+ * overlapping symbol encloses a primary one and is reported as that symbol's
+ * parent. A symbol matched by several ranges appears once, with every range
+ * in `matchedRanges`.
+ *
+ * `rows` must already exclude unusable ids; their lines are 0-based.
+ */
+export function matchRangesToSymbols(
+  ranges: RangeRequest[],
+  resolutions: Map<string, PathResolution>,
+  rows: SymbolRow[],
+): { symbols: MatchedSymbol[]; unmatched: UnmatchedRange[] } {
+  const rowsByPath = new Map<string, SymbolRow[]>();
+  for (const row of rows) {
+    const list = rowsByPath.get(row.filePath) ?? [];
+    list.push(row);
+    rowsByPath.set(row.filePath, list);
+  }
+
+  const matches = new Map<string, { symbol: MatchedSymbol; parents: Map<string, SymbolRow> }>();
+  const unmatched: UnmatchedRange[] = [];
+  for (const range of ranges) {
+    const echo = {
+      index: range.index,
+      filePath: range.filePath,
+      side: range.side,
+      startLine: range.startLine,
+      endLine: range.endLine,
+    };
+    const resolution = resolutions.get(range.filePath) ?? { reason: 'file-not-indexed' };
+    if (!('indexedPath' in resolution)) {
+      unmatched.push({
+        ...echo,
+        reason: resolution.reason,
+        ...('candidates' in resolution && {
+          candidates: resolution.candidates,
+          candidateCount: resolution.candidateCount,
+        }),
+      });
+      continue;
+    }
+    const lo = toZeroBasedLine(range.startLine);
+    const hi = toZeroBasedLine(range.endLine);
+    const hits = (rowsByPath.get(resolution.indexedPath) ?? []).filter(
+      (row) => row.startLine <= hi && row.endLine >= lo,
+    );
+    if (hits.length === 0) {
+      unmatched.push({ ...echo, reason: 'no-symbol-in-range' });
+      continue;
+    }
+    const primary = hits.filter((row) => touchesOwnLines(row, hits, lo, hi));
+    for (const row of primary) {
+      let match = matches.get(row.id);
+      if (!match) {
+        const symbol = { ...toRef(row), filePath: row.filePath, matchedRanges: [], parents: [] };
+        match = { symbol, parents: new Map() };
+        matches.set(row.id, match);
+      }
+      match.symbol.matchedRanges.push({
+        index: range.index,
+        startLine: range.startLine,
+        endLine: range.endLine,
+        overlapLines: Math.min(hi, row.endLine) - Math.max(lo, row.startLine) + 1,
+      });
+      for (const outer of hits) if (strictlyInside(row, outer)) match.parents.set(outer.id, outer);
+    }
+  }
+
+  for (const { symbol, parents } of matches.values()) {
+    symbol.parents = [...parents.values()]
+      .sort(
+        (a, b) =>
+          a.startLine - b.startLine || b.endLine - a.endLine || compareCodeUnits(a.id, b.id),
+      )
+      .map(toRef);
+  }
+  const sorted = [...matches.values()]
+    .map((m) => m.symbol)
+    .sort(
+      (a, b) =>
+        compareCodeUnits(a.filePath, b.filePath) ||
+        a.startLine - b.startLine ||
+        compareCodeUnits(a.id, b.id),
+    );
+  return { symbols: sorted, unmatched };
+}
+
+/**
+ * Does the index commit satisfy the caller's `expectedCommit`? An abbreviated
+ * hash (7+ characters) matches as a prefix, as git itself accepts one.
+ */
+export function commitMatches(expected: string, indexed: string | undefined): boolean {
+  if (!indexed) return false;
+  const e = expected.toLowerCase();
+  const i = indexed.toLowerCase();
+  return e === i || (e.length >= 7 && i.startsWith(e));
+}
