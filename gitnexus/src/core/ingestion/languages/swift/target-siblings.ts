@@ -28,6 +28,7 @@ import {
   DEFAULT_SWIFT_MODULE,
   groupSwiftFilesByModule,
   swiftModuleKeysOf,
+  swiftModuleSpecs,
 } from './target-grouping.js';
 
 /** Namespace-channel key of a Swift module. */
@@ -38,24 +39,27 @@ export function swiftModuleNamespace(moduleKey: string): string {
 // A target with one source file has membership but needs no sibling namespace table.
 const workspaceConfigByIndex = new WeakMap<ScopeResolutionIndexes, unknown>();
 
-/** Module and import visibility for owner-scoped lookups. Unknown membership
- * leaves the decision to the ordinary resolver rules. */
+/** Module and import visibility for owner-scoped lookups. */
 export function swiftCanAccessFile(
   callerFile: string,
   targetFile: string,
   indexes: ScopeResolutionIndexes,
+  sameModuleOnly = false,
 ): boolean {
   if (callerFile === targetFile) return true;
   const config = workspaceConfigByIndex.get(indexes);
   const callerModules = swiftModuleKeysOf(callerFile, config);
   const targetModules = swiftModuleKeysOf(targetFile, config);
+  const callerUnknown = callerModules.includes(DEFAULT_SWIFT_MODULE);
+  const targetUnknown = targetModules.includes(DEFAULT_SWIFT_MODULE);
+  const sameModule =
+    callerUnknown || targetUnknown
+      ? callerUnknown && targetUnknown && (swiftModuleSpecs(config)?.length ?? 0) === 0
+      : targetModules.some((module) => callerModules.includes(module));
+  if (sameModule) return true;
+  if (sameModuleOnly) return false;
   const callerScope = indexes.moduleScopes.byFilePath.get(callerFile);
-  return (
-    callerModules.includes(DEFAULT_SWIFT_MODULE) ||
-    targetModules.includes(DEFAULT_SWIFT_MODULE) ||
-    targetModules.some((module) => callerModules.includes(module)) ||
-    (callerScope !== undefined && indexes.imports.reaches(callerScope, targetFile))
-  );
+  return callerScope !== undefined && indexes.imports.reaches(callerScope, targetFile);
 }
 
 /**

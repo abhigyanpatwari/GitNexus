@@ -1,5 +1,6 @@
 import {
   buildDefIndex,
+  buildModuleScopeIndex,
   createEagerImportVisibility,
   type ImportEdge,
   type ParsedFile,
@@ -60,6 +61,80 @@ function parsedFile(
 }
 
 describe('Swift target sibling visibility', () => {
+  it.each([
+    ['Known.swift', 'Unknown.swift', false],
+    ['Unknown.swift', 'Known.swift', false],
+    ['Unknown.swift', 'Other.swift', false],
+    ['Known.swift', 'Known.swift', true],
+  ])(
+    'does not treat unknown membership as a known target: %s -> %s',
+    (caller, target, expected) => {
+      const files = [
+        parsedFile('Known.swift', [], new Map(), []),
+        parsedFile('Unknown.swift', [], new Map(), []),
+        parsedFile('Other.swift', [], new Map(), []),
+      ];
+      const indexes = {
+        ...makeIndexes([], new Map()),
+        imports: createEagerImportVisibility(new Map()),
+      };
+      populateSwiftTargetSiblings(files, indexes, {
+        fileContents: new Map(),
+        resolutionConfig: {
+          moduleNamesComplete: false,
+          modules: [{ key: 'Known', name: 'Known', files: ['Known.swift'], importable: true }],
+        },
+      });
+      expect(swiftCanAccessFile(caller, target, indexes)).toBe(expected);
+    },
+  );
+
+  it('retains the single-module fallback when no target metadata exists', () => {
+    const caller = parsedFile('Caller.swift', [], new Map(), []);
+    const target = parsedFile('Target.swift', [], new Map(), []);
+    const indexes = {
+      ...makeIndexes([], new Map()),
+      imports: createEagerImportVisibility(new Map()),
+    };
+    populateSwiftTargetSiblings([caller, target], indexes, { fileContents: new Map() });
+    expect(swiftCanAccessFile(caller.filePath, target.filePath, indexes, true)).toBe(true);
+  });
+
+  it('allows a resolved import from an unknown target without assuming same-module access', () => {
+    const caller = parsedFile('Unknown.swift', [], new Map(), []);
+    const target = parsedFile('Known.swift', [], new Map(), []);
+    const imports = new Map<ScopeId, readonly ImportEdge[]>([
+      [
+        caller.moduleScope,
+        [
+          {
+            kind: 'namespace',
+            localName: 'Known',
+            targetExportedName: '*',
+            targetFile: target.filePath,
+          },
+        ],
+      ],
+    ]);
+    const indexes = {
+      ...makeIndexes([], new Map()),
+      moduleScopes: buildModuleScopeIndex([
+        { filePath: caller.filePath, moduleScopeId: caller.moduleScope },
+        { filePath: target.filePath, moduleScopeId: target.moduleScope },
+      ]),
+      imports: createEagerImportVisibility(imports),
+    };
+    populateSwiftTargetSiblings([caller, target], indexes, {
+      fileContents: new Map(),
+      resolutionConfig: {
+        moduleNamesComplete: false,
+        modules: [{ key: 'Known', name: 'Known', files: [target.filePath], importable: true }],
+      },
+    });
+    expect(swiftCanAccessFile(caller.filePath, target.filePath, indexes)).toBe(true);
+    expect(swiftCanAccessFile(caller.filePath, target.filePath, indexes, true)).toBe(false);
+  });
+
   it.each([false, true])('honors import visibility between singleton targets (%s)', (imported) => {
     const caller = parsedFile('Builder.swift', [], new Map(), []);
     const target = parsedFile('Types.swift', [], new Map(), []);
@@ -90,6 +165,7 @@ describe('Swift target sibling visibility', () => {
     });
 
     expect(swiftCanAccessFile(caller.filePath, target.filePath, indexes)).toBe(imported);
+    expect(swiftCanAccessFile(caller.filePath, target.filePath, indexes, true)).toBe(false);
   });
 
   it('binds a nested type into a same-target extension fragment', () => {

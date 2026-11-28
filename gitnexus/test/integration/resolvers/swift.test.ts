@@ -473,6 +473,57 @@ enum Unrelated {
   });
 });
 
+describe.skipIf(!swiftAvailable)('Swift extension member access control', () => {
+  const result = useFixture('swift-extension-member-access', {
+    'Handler.swift': `
+struct Handler {
+    private static func privateHelper() -> Int { 1 }
+    fileprivate static func fileHelper() -> Int { 2 }
+    static func internalHelper() -> Int { 3 }
+    private static func sameFileHelper() -> Int { 4 }
+    private static func privateOnly() -> Int { 9 }
+}
+extension Handler {
+    static func callSameFile() -> Int { sameFileHelper() }
+}
+private extension Handler {
+    static func privateExtensionHelper() -> Int { 5 }
+}
+`,
+    'Caller.swift': `
+func privateHelper() -> Int { 6 }
+func fileHelper() -> Int { 7 }
+func privateExtensionHelper() -> Int { 8 }
+extension Handler {
+    static func callPrivate() -> Int { privateHelper() }
+    static func callFilePrivate() -> Int { fileHelper() }
+    static func callPrivateExtension() -> Int { privateExtensionHelper() }
+    static func callInternal() -> Int { internalHelper() }
+    static func callPrivateOnly() -> Int { privateOnly() }
+}
+`,
+  });
+
+  it.each([
+    ['callPrivate', 'privateHelper', 'Caller.swift'],
+    ['callFilePrivate', 'fileHelper', 'Caller.swift'],
+    ['callPrivateExtension', 'privateExtensionHelper', 'Caller.swift'],
+    ['callInternal', 'internalHelper', 'Handler.swift'],
+    ['callSameFile', 'sameFileHelper', 'Handler.swift'],
+  ])('resolves %s to the visible %s in %s', (caller, callee, targetPath) => {
+    const calls = getRelationships(result(), 'CALLS').filter(
+      (call) => call.source === caller && call.target === callee,
+    );
+    expect(calls.map((call) => call.targetFilePath)).toEqual([targetPath]);
+  });
+
+  it('does not fall back to an inaccessible member when no free function exists', () => {
+    expect(
+      getRelationships(result(), 'CALLS').filter((call) => call.source === 'callPrivateOnly'),
+    ).toEqual([]);
+  });
+});
+
 describe.skipIf(!swiftAvailable)('Swift Xcode extension call visibility (#3426)', () => {
   const result = useFixture('swift-xcode-extension-visibility', {
     'Demo.xcodeproj/project.pbxproj': `

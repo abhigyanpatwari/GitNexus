@@ -8,6 +8,30 @@ import { isLanguageAvailable } from '../../../../src/core/tree-sitter/parser-loa
 const swiftAvailable = isLanguageAvailable(SupportedLanguages.Swift);
 
 describe.skipIf(!swiftAvailable)('Swift overload-label capture with the vendored grammar', () => {
+  it('retains member access evidence through serialization, including extension defaults', () => {
+    const source = `
+struct Handler {
+    private static func one() {}
+    fileprivate static func two() {}
+    static func three() {}
+}
+private extension Handler { static func four() {} }
+public extension Handler { static func five() {} }
+`;
+    const tree = getSwiftParser().parse(source);
+    expect(tree.rootNode.hasError).toBe(false);
+    const declarations = tree.rootNode.descendantsOfType('function_declaration');
+    emitSwiftScopeCaptures(source, 'Access.swift', tree);
+    const captured = collectSwiftOverloadLabels('Access.swift');
+    const hydrated = JSON.parse(JSON.stringify(captured));
+    expect(
+      declarations.map((node) => {
+        const key = `${node.startPosition.row + 1}:${node.startPosition.column}`;
+        return hydrated.memberAccessByPosition[key];
+      }),
+    ).toEqual(['private', 'fileprivate', 'internal', 'private', 'public']);
+  });
+
   it('captures direct parameter nodes with external names and unlabeled parameters', () => {
     const source = `
 extension Handler {

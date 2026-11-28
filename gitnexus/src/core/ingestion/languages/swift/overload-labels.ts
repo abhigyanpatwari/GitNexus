@@ -6,14 +6,17 @@ import { canonicalName } from './identifiers.js';
 interface SwiftOverloadLabels {
   readonly argumentsByPosition: Record<string, readonly string[]>;
   readonly parametersByPosition: Record<string, readonly string[]>;
+  readonly memberAccessByPosition?: Record<string, SwiftMemberAccess>;
 }
+
+type SwiftMemberAccess = 'private' | 'fileprivate' | 'internal' | 'package' | 'public' | 'open';
 
 // The scope extractor and its side-channel collector run synchronously for
 // one file. Keep only that capture until the collector attaches it to ParsedFile.
 let currentCapture: { filePath: string; labels: SwiftOverloadLabels } | undefined;
 
 export function beginSwiftOverloadLabelCapture(filePath: string): SwiftOverloadLabels {
-  const labels = { argumentsByPosition: {}, parametersByPosition: {} };
+  const labels = { argumentsByPosition: {}, parametersByPosition: {}, memberAccessByPosition: {} };
   currentCapture = { filePath, labels };
   return labels;
 }
@@ -25,7 +28,8 @@ export function collectSwiftOverloadLabels(filePath: string): SwiftOverloadLabel
   const { labels } = captured;
   if (
     Object.keys(labels.argumentsByPosition).length > 0 ||
-    Object.keys(labels.parametersByPosition).length > 0
+    Object.keys(labels.parametersByPosition).length > 0 ||
+    Object.keys(labels.memberAccessByPosition ?? {}).length > 0
   )
     return labels;
   return undefined;
@@ -36,6 +40,10 @@ export function captureSwiftParameterLabels(
   declaration: SyntaxNode,
   range: Range,
 ): void {
+  const access = swiftMemberAccess(declaration);
+  if (access !== undefined && labels.memberAccessByPosition !== undefined) {
+    labels.memberAccessByPosition[positionKey(range)] = access;
+  }
   const parameters: string[] = [];
   for (const node of declaration.namedChildren) {
     if (node.type !== 'parameter') continue;
@@ -45,6 +53,39 @@ export function captureSwiftParameterLabels(
     parameters.push(label === '_' ? '' : label);
   }
   if (parameters.length > 0) labels.parametersByPosition[positionKey(range)] = parameters;
+}
+
+function swiftMemberAccess(declaration: SyntaxNode): SwiftMemberAccess | undefined {
+  if (declaration.hasError) return undefined;
+  const enclosing = declaration.parent?.parent;
+  if (enclosing?.type !== 'class_declaration') return undefined;
+  const memberAccess = explicitSwiftAccess(declaration);
+  const enclosingAccess = explicitSwiftAccess(enclosing);
+  const isExtension = enclosing.children.some((child) => child.type === 'extension');
+  if (memberAccess !== undefined) return memberAccess;
+  if (isExtension && enclosingAccess !== undefined) return enclosingAccess;
+  if (enclosingAccess === 'private' || enclosingAccess === 'fileprivate') return enclosingAccess;
+  // Members of public types are internal by default; public extensions can
+  // supply a different default as handled above.
+  return 'internal';
+}
+
+function explicitSwiftAccess(node: SyntaxNode): SwiftMemberAccess | undefined {
+  const modifiers = node.namedChildren.find((child) => child.type === 'modifiers');
+  const access = modifiers?.namedChildren.find(
+    (child) => child.type === 'visibility_modifier',
+  )?.text;
+  switch (access) {
+    case 'private':
+    case 'fileprivate':
+    case 'internal':
+    case 'package':
+    case 'public':
+    case 'open':
+      return access;
+    default:
+      return undefined;
+  }
 }
 
 export function captureSwiftArgumentLabels(
@@ -86,6 +127,16 @@ export function swiftArgumentLabels(
   range: Range,
 ): readonly string[] | undefined {
   return labelsByIndex.get(indexes)?.get(filePath)?.argumentsByPosition[positionKey(range)];
+}
+
+export function swiftMemberAccessOf(
+  indexes: ScopeResolutionIndexes,
+  candidate: SymbolDefinition,
+): SwiftMemberAccess | undefined {
+  if (candidate.declarationRange === undefined) return undefined;
+  return labelsByIndex.get(indexes)?.get(candidate.filePath)?.memberAccessByPosition?.[
+    positionKey(candidate.declarationRange)
+  ];
 }
 
 export function swiftLabelsMatch(

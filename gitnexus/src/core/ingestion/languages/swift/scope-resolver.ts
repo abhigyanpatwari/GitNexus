@@ -90,6 +90,7 @@ import {
   indexSwiftOverloadLabels,
   swiftArgumentLabels,
   swiftLabelsMatch,
+  swiftMemberAccessOf,
 } from './overload-labels.js';
 
 const ZERO_RANGE = { startLine: 0, startCol: 0, endLine: 0, endCol: 0 } as const;
@@ -378,9 +379,21 @@ function resolveSwiftExtensionCall(
       const labels = swiftArgumentLabels(indexes, scope.filePath, site.atRange);
       const matchingReceiver: SymbolDefinition[] = [];
       const rejectedLabels: string[] = [];
+      const rejectedVisibility: string[] = [];
       for (const candidate of model.methods.lookupAllByOwner(member.ownerId, site.name)) {
-        if (candidate.isExported === false && candidate.filePath !== scope.filePath) continue;
-        if (!swiftCanAccessFile(scope.filePath, candidate.filePath, indexes)) continue;
+        if (candidate.filePath !== scope.filePath) {
+          const access = swiftMemberAccessOf(indexes, candidate);
+          const sameModuleOnly = access !== 'public' && access !== 'open';
+          if (
+            access === undefined ||
+            access === 'private' ||
+            access === 'fileprivate' ||
+            !swiftCanAccessFile(scope.filePath, candidate.filePath, indexes, sameModuleOnly)
+          ) {
+            rejectedVisibility.push(candidate.nodeId);
+            continue;
+          }
+        }
         const range = candidate.declarationRange;
         if (range === undefined) return undefined;
         const targetScope = scopeTree.getScope(
@@ -395,17 +408,27 @@ function resolveSwiftExtensionCall(
         }
         matchingReceiver.push(candidate);
       }
-      if (matchingReceiver.length === 0 && rejectedLabels.length > 0) {
+      const rejected = [...rejectedLabels, ...rejectedVisibility];
+      if (matchingReceiver.length === 0 && rejected.length > 0) {
         // The ordinary namespace lookup can see these same members. Only
         // defer to it when a file-level function could answer the call.
         const moduleScope = indexes.moduleScopes.byFilePath.get(scope.filePath);
         if (
-          moduleScope !== undefined &&
+          moduleScope === undefined ||
           !lookupBindingsAt(moduleScope, site.name, indexes).some(
-            ({ def }) => def.type === 'Function' && def.ownerId === undefined,
+            ({ def }) =>
+              (def.type === 'Function' || def.type === 'Method') &&
+              def.ownerId === undefined &&
+              (def.qualifiedName === undefined || def.qualifiedName === site.name),
           )
         ) {
-          return { kind: 'inapplicable', candidateIds: rejectedLabels };
+          return rejectedVisibility.length > 0
+            ? {
+                kind: 'unknown',
+                candidateIds: rejected,
+                detail: 'Swift member visibility is inaccessible or could not be established',
+              }
+            : { kind: 'inapplicable', candidateIds: rejected };
         }
       }
       const candidates = narrowOverloadCandidates(
