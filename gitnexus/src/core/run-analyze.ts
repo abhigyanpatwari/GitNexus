@@ -4453,7 +4453,11 @@ async function runFullAnalysisInner(
       const deletedFiles = new Set(hashDiff.deleted);
       const persistedRoutes = await executeQuery(
         'MATCH (r:Route) RETURN r.id AS id, r.filePath AS filePath',
-      );
+      ).catch(async (error: unknown) => {
+        // This read can trip a blocked checkpoint before write-set expansion is complete.
+        await saveIncrementalDirtyState('effective-write-set', { importerExpansion });
+        throw error;
+      });
       for (const { id, filePath } of persistedRoutes) {
         if (typeof id !== 'string' || typeof filePath !== 'string') continue;
         if (freshRouteOwners.get(id) === filePath) {
