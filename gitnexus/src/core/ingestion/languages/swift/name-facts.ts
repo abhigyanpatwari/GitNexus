@@ -5,9 +5,9 @@
  * `import X` makes every declaration of module X visible without naming one.
  * Whether an importer depends on a file of X is decided from syntactic facts
  * read from one file each: the importer's uses and the target's declarations,
- * plus one alias hop (`aliasOf`, `on-demand-imports.ts`). An incremental run
- * sees the same answer as a full one because the importer keeps an edge to
- * every file the answer read:
+ * plus the aliases of candidate files (`aliases`, `on-demand-imports.ts`). An
+ * incremental run sees the same answer as a full one because the importer
+ * keeps an edge to every file the answer read:
  *
  * - What a file DECLARES that another file can reach without naming its
  *   owner, by how it is reached:
@@ -29,9 +29,7 @@
  *       initializer, a subscript, `callAsFunction`, a standard-operator
  *       overload, a conformance, or nothing at all, reached by spelling the
  *       type (`[T]`, `[K: V]` and `T?` spell `Array`, `Dictionary` and
- *       `Optional`);
- *     - `aliasOf`: the type names on the right of a top-level `typealias`,
- *       so a kept alias keeps the files declaring what it stands for.
+ *       `Optional`).
  *   Instance members of a type body are not listed: they are reached through
  *   the type, whose name is in `top`. `private` and `fileprivate`
  *   declarations are not listed: no other file can name them.
@@ -42,8 +40,16 @@
  *   holding a declaration; an unterminated string or error running to the end
  *   of the file; a node it does not know there (a freestanding macro other
  *   than `#Preview` and `#_sourceLocation`, by name); an extension of a type
- *   it cannot name; or a failure while gathering. Its uses are still
- *   recorded.
+ *   it cannot name; or a failure while gathering. Its uses and aliases are
+ *   still recorded.
+ * - The file's `typealias`es (`aliases`): each alias's name and the type
+ *   names on its right, so an importer that writes the name also reaches
+ *   what it stands for. An alias in a type body records the name the file is
+ *   reached by (`owner`: the top-level type, or a type nested in an
+ *   extension); it stands for its right side only for an importer that
+ *   reaches the owner too. In a file whose declarations are unknown, every
+ *   alias is listed, without an owner, also when it is written inside a
+ *   parse error.
  * - What a file USES: every distinct identifier outside `import`
  *   declarations (`ids`, words error recovery left as bare `ERROR` leaves
  *   included), the subset written as implicit members (`implicit`), and the
@@ -68,8 +74,14 @@ export interface SwiftDeclaredNames {
   readonly ext?: readonly string[];
   readonly statics?: readonly string[];
   readonly extTypes?: readonly string[];
-  /** The nominal names on the right of the file's top-level `typealias`es. */
-  readonly aliasOf?: readonly string[];
+}
+
+/** A `typealias`: its name, the type names on its right, and, for one in a
+ *  type body, the name its file is reached by. */
+export interface SwiftAlias {
+  readonly name: string;
+  readonly owner?: string;
+  readonly of: readonly string[];
 }
 
 /** What a file uses. `implicit` indexes into `ids`. */
@@ -91,10 +103,12 @@ export type SwiftUnknownDeclarations =
 export interface SwiftCaptureSideChannel {
   readonly kind: 'swift';
   readonly nameFacts: {
-    readonly version: 5;
+    readonly version: 6;
     /** Null when the file holds a form the facts do not model (`unknown`). */
     readonly declares: SwiftDeclaredNames | null;
     readonly unknown?: SwiftUnknownDeclarations;
+    /** Absent when the file has none, or when gathering failed. */
+    readonly aliases?: readonly SwiftAlias[];
     /** Absent for a file with no `import`, or when gathering failed. */
     readonly uses?: SwiftUsedNames;
   };
@@ -109,8 +123,8 @@ export interface SwiftNameFacts {
     readonly ext: ReadonlySet<string>;
     readonly statics: ReadonlySet<string>;
     readonly extTypes: ReadonlySet<string>;
-    readonly aliasOf: ReadonlySet<string>;
   };
+  readonly aliases: readonly SwiftAlias[];
   readonly uses?: {
     readonly ids: ReadonlySet<string>;
     readonly implicit: ReadonlySet<string>;
@@ -233,7 +247,7 @@ interface DeclCollector {
   readonly ext: Set<string>;
   readonly statics: Set<string>;
   readonly extTypes: Set<string>;
-  readonly aliasOf: Set<string>;
+  readonly aliases: SwiftAlias[];
 }
 
 /** Declaration kind of a `class_declaration`: class, struct, enum, actor or extension. */
@@ -262,9 +276,10 @@ const PLAIN_BODY_MEMBERS: ReadonlySet<string> = new Set([
   'class_declaration',
 ]);
 
-/** Statics, enum cases and custom operators of a type body, nested types
- *  included. Iterative: nesting depth is input-controlled. */
-function collectTypeBody(body: SyntaxNode | null, facts: DeclCollector): void {
+/** Statics, enum cases, custom operators and aliases of a type body, nested
+ *  types included; `owner` is the name the file is reached by for this body.
+ *  Iterative: nesting depth is input-controlled. */
+function collectTypeBody(body: SyntaxNode | null, facts: DeclCollector, owner: string): void {
   const bodies: SyntaxNode[] = body === null ? [] : [body];
   while (bodies.length > 0) {
     const current = bodies.pop()!;
@@ -280,6 +295,9 @@ function collectTypeBody(body: SyntaxNode | null, facts: DeclCollector): void {
           break;
         case 'property_declaration':
           if (isStaticMember(member)) boundNames(member, facts.statics);
+          break;
+        case 'typealias_declaration':
+          recordAlias(member, facts, owner);
           break;
         case 'function_declaration': {
           const name = functionName(member);
@@ -322,7 +340,7 @@ function collectExtension(decl: SyntaxNode, facts: DeclCollector): void {
   if (isFilePrivate(decl)) {
     for (const member of body?.namedChildren ?? [])
       if (member?.type === 'class_declaration')
-        collectTypeBody(member.childForFieldName('body'), emptyCollector());
+        collectTypeBody(member.childForFieldName('body'), emptyCollector(), '');
     return;
   }
   let reachedThroughType = decl.namedChildren.some(
@@ -358,9 +376,14 @@ function collectExtension(decl: SyntaxNode, facts: DeclCollector): void {
         if (isFilePrivate(member)) break;
         assertParsed(member);
         const name = member.childForFieldName('name');
-        if (name?.type === 'type_identifier') facts.ext.add(identifierText(name.text));
+        if (name?.type !== 'type_identifier') break;
+        const nested = identifierText(name.text);
+        facts.ext.add(nested);
+        // Reached by its name, like any extension member.
+        if (member.type === 'typealias_declaration') recordAlias(member, facts);
+        // A body nested in an extension is reached by the nested type's name.
         if (member.type === 'class_declaration')
-          collectTypeBody(member.childForFieldName('body'), facts);
+          collectTypeBody(member.childForFieldName('body'), facts, nested);
         break;
       }
       case 'subscript_declaration':
@@ -444,7 +467,7 @@ const emptyCollector = (): DeclCollector => ({
   ext: new Set(),
   statics: new Set(),
   extTypes: new Set(),
-  aliasOf: new Set(),
+  aliases: [],
 });
 
 /** A node that declares something; under an `ERROR` it may be hidden. */
@@ -490,14 +513,55 @@ function assertNothingHidden(root: SyntaxNode): void {
   }
 }
 
-/** The nominal names a `typealias` stands for: every type name on its right. */
-function aliasedNames(decl: SyntaxNode, into: Set<string>): void {
-  const stack = decl.childrenForFieldName('name').slice(1);
+/** A non-private `typealias`: its name and every type name on its right;
+ *  `owner` when it is declared in a type body. */
+function recordAlias(decl: SyntaxNode, facts: DeclCollector, owner?: string): void {
+  if (isFilePrivate(decl)) return;
+  const [name, ...right] = decl.childrenForFieldName('name');
+  if (name?.type !== 'type_identifier') return;
+  const of = new Set<string>();
+  const stack = [...right];
   while (stack.length > 0) {
     const node = stack.pop()!;
-    if (node.type === 'type_identifier') into.add(identifierText(node.text));
+    if (node.type === 'type_identifier') of.add(identifierText(node.text));
     else for (const child of node.namedChildren) if (child !== null) stack.push(child);
   }
+  if (of.size === 0) return;
+  facts.aliases.push({
+    name: identifierText(name.text),
+    ...(owner === undefined ? {} : { owner }),
+    of: [...of].sort(),
+  });
+}
+
+const WORD = /[A-Za-z_][A-Za-z0-9_]*/g;
+/** `typealias Name = Right`, up to the end of the right side's first line. */
+const ALIAS_TEXT = /\btypealias\s+`?([A-Za-z_][A-Za-z0-9_]*)`?[^=\n]*=[ \t]*\n?([^\n]*)/g;
+
+/** Every alias of a file whose declarations are unknown, without owners: a
+ *  `typealias` at any depth, and one written inside a parse error, read from
+ *  the error's text. Its file is kept for every importer, so an alias can
+ *  stand for its right side for any importer that writes its name. */
+function collectAnyAliases(root: SyntaxNode): SwiftAlias[] {
+  const facts = emptyCollector();
+  const cursor = root.walk();
+  for (;;) {
+    const node = cursor.currentNode;
+    if (node.type === 'typealias_declaration') recordAlias(node, facts);
+    let descend = true;
+    if (node.isError && node.text.includes('typealias')) {
+      for (const [, name, right] of node.text.matchAll(ALIAS_TEXT)) {
+        const of = [...new Set(right!.match(WORD) ?? [])].sort();
+        if (of.length > 0) facts.aliases.push({ name: name!, of });
+      }
+      descend = false;
+    }
+    if (descend && cursor.gotoFirstChild()) continue;
+    let moved = cursor.gotoNextSibling();
+    while (!moved && cursor.gotoParent()) moved = cursor.gotoNextSibling();
+    if (!moved) break;
+  }
+  return facts.aliases;
 }
 
 /** What `root` declares, by how another file reaches it; null with the
@@ -505,6 +569,7 @@ function aliasedNames(decl: SyntaxNode, into: Set<string>): void {
 function collectDeclarations(root: SyntaxNode): {
   readonly declares: SwiftDeclaredNames | null;
   readonly unknown?: SwiftUnknownDeclarations;
+  readonly aliases?: readonly SwiftAlias[];
 } {
   const facts = emptyCollector();
   try {
@@ -534,7 +599,7 @@ function collectDeclarations(root: SyntaxNode): {
         // Nothing in it is reachable, but a parse error in its body can hide
         // the declarations after it.
         if (decl.type === 'class_declaration')
-          collectTypeBody(decl.childForFieldName('body'), emptyCollector());
+          collectTypeBody(decl.childForFieldName('body'), emptyCollector(), '');
         const body = decl.childForFieldName('body');
         if (decl.type === 'protocol_declaration' && body !== null) assertParsed(body);
         continue;
@@ -542,15 +607,17 @@ function collectDeclarations(root: SyntaxNode): {
       switch (decl.type) {
         case 'class_declaration': {
           const name = decl.childForFieldName('name');
-          if (name?.type === 'type_identifier') facts.top.add(identifierText(name.text));
-          collectTypeBody(decl.childForFieldName('body'), facts);
+          if (name?.type !== 'type_identifier') break;
+          const owner = identifierText(name.text);
+          facts.top.add(owner);
+          collectTypeBody(decl.childForFieldName('body'), facts, owner);
           break;
         }
         case 'protocol_declaration':
         case 'typealias_declaration': {
           const name = decl.childForFieldName('name');
           if (name?.type === 'type_identifier') facts.top.add(identifierText(name.text));
-          if (decl.type === 'typealias_declaration') aliasedNames(decl, facts.aliasOf);
+          if (decl.type === 'typealias_declaration') recordAlias(decl, facts);
           const body = decl.childForFieldName('body');
           if (body !== null) assertParsed(body);
           break;
@@ -575,17 +642,18 @@ function collectDeclarations(root: SyntaxNode): {
     }
     assertNothingHidden(root);
   } catch (error) {
-    if (error instanceof UnmodelledForm) return { declares: null, unknown: error.reason };
+    if (error instanceof UnmodelledForm)
+      return { declares: null, unknown: error.reason, aliases: collectAnyAliases(root) };
     throw error;
   }
   return {
+    aliases: facts.aliases,
     declares: {
       ...(facts.top.size ? { top: sorted(facts.top) } : {}),
       ...(facts.ops.size ? { ops: sorted(facts.ops) } : {}),
       ...(facts.ext.size ? { ext: sorted(facts.ext) } : {}),
       ...(facts.statics.size ? { statics: sorted(facts.statics) } : {}),
       ...(facts.extTypes.size ? { extTypes: sorted(facts.extTypes) } : {}),
-      ...(facts.aliasOf.size ? { aliasOf: sorted(facts.aliasOf) } : {}),
     },
   };
 }
@@ -705,9 +773,10 @@ export function recordSwiftNameFacts(filePath: string, root: SyntaxNode): void {
     facts: {
       kind: 'swift',
       nameFacts: {
-        version: 5,
+        version: 6,
         declares: declared.declares,
         ...(declared.unknown === undefined ? {} : { unknown: declared.unknown }),
+        ...(declared.aliases?.length ? { aliases: declared.aliases } : {}),
         ...(uses === undefined ? {} : { uses }),
       },
     },
@@ -728,6 +797,19 @@ const isIndexList = (value: unknown, size: number): value is readonly number[] =
   value === undefined ||
   (Array.isArray(value) && value.every((v) => Number.isInteger(v) && v >= 0 && v < size));
 
+const isAliasList = (value: unknown): value is readonly SwiftAlias[] =>
+  value === undefined ||
+  (Array.isArray(value) &&
+    value.every(
+      (alias) =>
+        typeof alias === 'object' &&
+        alias !== null &&
+        typeof alias.name === 'string' &&
+        (alias.owner === undefined || typeof alias.owner === 'string') &&
+        isNameList(alias.of) &&
+        alias.of !== undefined,
+    ));
+
 const factsByPayload = new WeakMap<object, SwiftNameFacts | null>();
 
 /** The name facts of `parsed`, or undefined when they are missing or not
@@ -742,15 +824,15 @@ export function readSwiftNameFacts(parsed: ParsedFile): SwiftNameFacts | undefin
   const uses = facts?.uses;
   let read: SwiftNameFacts | null = null;
   if (
-    facts?.version === 5 &&
+    facts?.version === 6 &&
     typeof declares === 'object' &&
     (declares === null ||
       (isNameList(declares.top) &&
         isNameList(declares.ops) &&
         isNameList(declares.ext) &&
         isNameList(declares.statics) &&
-        isNameList(declares.extTypes) &&
-        isNameList(declares.aliasOf))) &&
+        isNameList(declares.extTypes))) &&
+    isAliasList(facts.aliases) &&
     (uses === undefined ||
       (typeof uses === 'object' &&
         uses !== null &&
@@ -770,9 +852,9 @@ export function readSwiftNameFacts(parsed: ParsedFile): SwiftNameFacts | undefin
               ext: set(declares.ext),
               statics: set(declares.statics),
               extTypes: set(declares.extTypes),
-              aliasOf: set(declares.aliasOf),
             },
           }),
+      aliases: facts.aliases ?? [],
       ...(uses === undefined
         ? {}
         : {

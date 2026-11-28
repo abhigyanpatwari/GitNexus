@@ -16,19 +16,22 @@
  *   - an extension that adds a conformance, an initializer, a subscript,
  *     `callAsFunction` or a standard-operator overload (or nothing), by
  *     spelling the extended type;
- *   - a type the importer reaches through a top-level `typealias` of another
- *     candidate file: once the alias's file is kept, every candidate file of
- *     the importer (of any of its `import` statements) declaring a type the
- *     alias names at top level is kept too.
- * The answer for a pair depends on the importer and the target, and, through
- * that one alias hop, on the alias's file; nothing else. Each grouped module
- * list is indexed by name once per run and shared by its importers, so an
- * importer costs one lookup per name it uses and list, not one test per
- * candidate file. A target without
+ *   - what a `typealias` of a candidate file stands for, once the importer
+ *     writes the alias's name: the names on the alias's right count as
+ *     written by the importer, through chains of aliases in any of its
+ *     candidate files, of any of its `import` statements. That reaches the
+ *     aliased type's file, a type nested in an extension, and the extension
+ *     files of the aliased type. An alias in a type body counts once the
+ *     importer also reaches the type; an alias in a file whose declarations
+ *     are unknown counts by its name alone.
+ * The answer for a pair depends on the importer, the target, and the alias
+ * files the importer reaches, which it keeps; nothing else. A target without
  * facts, or whose declarations the facts do not fully model (a parse error
  * that can hide declarations, an unknown declaration form, a failure while
  * gathering), is kept for every importer. Finalized imports, and so name
- * resolution, are unchanged.
+ * resolution, are unchanged. Each grouped module list is indexed by name once
+ * per run and shared by its importers, so an importer costs one lookup per
+ * name it reaches and list, not one test per candidate file.
  *
  * The match is by name, not by resolution, so it can keep a file the importer
  * does not use:
@@ -57,14 +60,11 @@
  *   - names the compiler synthesizes or calls on the importer's behalf: `$x`
  *     and `_x` of a wrapped global, peers of attached macros, result-builder
  *     `build*` statics in an extension;
- *   - a type reached through an alias the one hop does not follow: an alias
- *     of an alias in yet another file; a `typealias` declared inside a type
- *     body or an extension (`struct Svc { typealias Model = User }` used as
- *     `Svc.Model.shared`); an alias in a file whose declarations are unknown;
- *     an alias to a type nested in an extension in another file
- *     (`typealias Bar = Outer.Inner`, `Inner` declared in `extension Outer`);
- *     and the extension files of the aliased type (`Bar(x: 1)` with
- *     `init(x:)` declared in `extension Foo`);
+ *   - a type reached through an alias declared in the importer's own module
+ *     rather than in an imported one (the alias's file keeps its own edge to
+ *     the type, and shares a module with the importer), in a file whose
+ *     gathering failed, or written over several lines inside a parse error
+ *     (only the first line of its right side is read);
  *   - a name the importer writes only inside a parse error the grammar keeps
  *     as structure (bare words left as error leaves are recorded);
  *   - the same name spelled in different Unicode normal forms (NFC/NFD).
@@ -73,7 +73,7 @@
 import type { ImportEdge, ParsedFile } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { onDemandTargetLists } from '../../scope-resolution/graph-bridge/on-demand-targets.js';
-import { readSwiftNameFacts, type SwiftNameFacts } from './name-facts.js';
+import { readSwiftNameFacts, type SwiftAlias, type SwiftNameFacts } from './name-facts.js';
 
 /** The edge kind of `import X`; `import struct X.Y` is `named` and always kept. */
 export const SWIFT_ON_DEMAND_IMPORT_KINDS: readonly ImportEdge['kind'][] = ['namespace'];
@@ -113,10 +113,8 @@ interface ListIndex {
   readonly byImplicit: FilesByName;
   /** Reached by an operator token: custom operators. */
   readonly byOp: FilesByName;
-  /** Top-level names only, for the alias hop. */
-  readonly byTop: FilesByName;
-  /** The names each alias file's top-level `typealias`es stand for. */
-  readonly aliasOf: ReadonlyMap<string, ReadonlySet<string>>;
+  /** The aliases of the list's files, by alias name. */
+  readonly aliases: ReadonlyMap<string, readonly SwiftAlias[]>;
 }
 
 function addAll(index: FilesByName, names: ReadonlySet<string>, file: string): void {
@@ -129,16 +127,21 @@ function addAll(index: FilesByName, names: ReadonlySet<string>, file: string): v
 
 function indexList(
   list: readonly string[],
-  declaresOf: (file: string) => SwiftNameFacts['declares'],
+  factsOf: (file: string) => SwiftNameFacts | undefined,
 ): ListIndex {
   const unknown: string[] = [];
   const byId: FilesByName = new Map();
   const byImplicit: FilesByName = new Map();
   const byOp: FilesByName = new Map();
-  const byTop: FilesByName = new Map();
-  const aliasOf = new Map<string, ReadonlySet<string>>();
+  const aliases = new Map<string, SwiftAlias[]>();
   for (const file of new Set(list)) {
-    const declares = declaresOf(file);
+    const facts = factsOf(file);
+    for (const alias of facts?.aliases ?? []) {
+      const named = aliases.get(alias.name);
+      if (named === undefined) aliases.set(alias.name, [alias]);
+      else named.push(alias);
+    }
+    const declares = facts?.declares;
     if (declares === undefined) {
       unknown.push(file);
       continue;
@@ -148,10 +151,8 @@ function indexList(
     addAll(byId, declares.ext, file);
     addAll(byImplicit, declares.statics, file);
     addAll(byOp, declares.ops, file);
-    addAll(byTop, declares.top, file);
-    if (declares.aliasOf.size > 0) aliasOf.set(file, declares.aliasOf);
   }
-  return { unknown, byId, byImplicit, byOp, byTop, aliasOf };
+  return { unknown, byId, byImplicit, byOp, aliases };
 }
 
 // A grouped list is the same array for every importer of a module: index it
@@ -162,14 +163,14 @@ function keepAll(kept: Set<string>, files: readonly string[] | undefined): void 
   if (files !== undefined) for (const file of files) kept.add(file);
 }
 
-function lookUp(kept: Set<string>, index: FilesByName, names: ReadonlySet<string>): void {
-  for (const name of names) keepAll(kept, index.get(name));
-}
-
 /** `ScopeResolver.onDemandImportTargets` for Swift. Undefined (keep every
- * edge) when the importer carries no usable name facts. The cost per
- * importer is one lookup per name it uses and candidate list, not one test
- * per candidate file. */
+ * edge) when the importer carries no usable name facts.
+ *
+ * The names the importer writes are followed through the aliases of its
+ * candidate files, in all its lists, until no new name appears; each name is
+ * looked up once per list (a visited set), so a chain or a cycle of aliases
+ * ends. The cost per importer is one lookup per name it reaches and list,
+ * not one test per candidate file. */
 export function swiftOnDemandImportTargets(
   parsed: ParsedFile,
   indexes: ScopeResolutionIndexes,
@@ -179,31 +180,51 @@ export function swiftOnDemandImportTargets(
   if (uses === undefined) return undefined;
   let byList = listIndexes.get(indexes);
   if (byList === undefined) listIndexes.set(indexes, (byList = new WeakMap()));
-  const declaresOf = (file: string) => {
+  const factsOf = (file: string) => {
     const target = parsedFileOf(file);
-    return target === undefined ? undefined : readSwiftNameFacts(target)?.declares;
+    return target === undefined ? undefined : readSwiftNameFacts(target);
   };
   const lists = onDemandTargetLists(parsed, indexes, KINDS).map((list) => {
     let index = byList.get(list);
-    if (index === undefined) byList.set(list, (index = indexList(list, declaresOf)));
+    if (index === undefined) byList.set(list, (index = indexList(list, factsOf)));
     return index;
   });
   const kept = new Set<string>();
   for (const index of lists) {
     keepAll(kept, index.unknown);
-    lookUp(kept, index.byId, uses.ids);
-    lookUp(kept, index.byImplicit, uses.implicit);
-    lookUp(kept, index.byOp, uses.ops);
+    for (const name of uses.implicit) keepAll(kept, index.byImplicit.get(name));
+    for (const op of uses.ops) keepAll(kept, index.byOp.get(op));
   }
-  // One alias hop: a kept file's `typealias Bar = Foo` also keeps the
-  // candidate files that declare `Foo` at top level, in any of the
-  // importer's lists. Files kept this way are not followed again.
-  const extra = new Set<string>();
-  for (const file of kept)
-    for (const aliased of lists) {
-      const names = aliased.aliasOf.get(file);
-      if (names !== undefined) for (const index of lists) lookUp(extra, index.byTop, names);
+  // Every name the importer writes, and every name an alias it reaches stands
+  // for. An alias in a type body stands for its right side only once its
+  // owner is reached too; until then it waits on the owner's name.
+  const reached = new Set<string>();
+  const pending: string[] = [];
+  const waiting = new Map<string, (readonly string[])[]>();
+  const reach = (name: string) => {
+    if (reached.has(name)) return;
+    reached.add(name);
+    pending.push(name);
+  };
+  for (const name of uses.ids) reach(name);
+  while (pending.length > 0) {
+    const name = pending.pop()!;
+    for (const index of lists) {
+      keepAll(kept, index.byId.get(name));
+      for (const alias of index.aliases.get(name) ?? []) {
+        if (alias.owner === undefined || reached.has(alias.owner)) alias.of.forEach(reach);
+        else {
+          const queued = waiting.get(alias.owner);
+          if (queued === undefined) waiting.set(alias.owner, [alias.of]);
+          else queued.push(alias.of);
+        }
+      }
     }
-  for (const file of extra) kept.add(file);
+    const released = waiting.get(name);
+    if (released !== undefined) {
+      waiting.delete(name);
+      for (const of of released) of.forEach(reach);
+    }
+  }
   return kept;
 }

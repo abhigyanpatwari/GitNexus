@@ -160,15 +160,6 @@ export const DROPS_FIXTURE: Record<string, string> = {
   'Drop/Vec.swift':
     'public struct Vec {\n    public init() {}\n    public static func + (a: Vec, b: Vec) -> Vec { a }\n}\n',
   'Drop/MakeVec.swift': 'public func makeVec() -> Vec { Vec() }\n',
-  'Drop/Svc.swift': 'public struct Svc {\n    public typealias Model = User\n}\n',
-  'Drop/User.swift':
-    'public struct User {\n    public static let shared = User()\n    public init() {}\n    public func run() {}\n}\n',
-  'Core/Money.swift':
-    'public struct Money {\n    public static let zero = Money()\n    public init() {}\n    public func run() {}\n}\n',
-  'Facade/Cash.swift': 'import Core\n\npublic typealias Cash = Money\n',
-  'App/NestedAlias.swift': 'import Drop\n\nfunc use() {\n    Svc.Model.shared.run()\n}\n',
-  'App/CrossImportAlias.swift':
-    'import Core\nimport Facade\n\nfunc use() {\n    Cash.zero.run()\n}\n',
   'App/Inherited.swift': 'import Drop\n\nfunc use() {\n    Sub().configure()\n}\n',
   'App/InheritedLocal.swift':
     'import Drop\n\nfunc use() {\n    let s = Sub()\n    s.configure()\n}\n',
@@ -183,6 +174,56 @@ export const DROPS_FIXTURE: Record<string, string> = {
     'import Drop\n\nfunc use() {\n    let r = makeRunner()\n    r.run()\n    _ = r.state\n}\n',
   'App/StdOp.swift': 'import Drop\n\nfunc use(_ a: Tok, _ b: Tok) -> Bool {\n    a == b\n}\n',
   'App/LiteralOp.swift': 'import Drop\n\nfunc use() -> Int {\n    ("a" + 1).count\n}\n',
+};
+
+/** A type the importer uses only through a `typealias`, in every shape the
+ *  alias can take: each importer names the alias and nothing it stands for,
+ *  and no CALLS or ACCESSES edge records the use, so the persisted IMPORTS
+ *  edge is the only evidence of the dependency. */
+export const ALIASES_FIXTURE: Record<string, string> = {
+  // A chain of aliases across files, and a cycle.
+  'Lib/Outer1.swift': 'public typealias Outer1 = Middle1\n',
+  'Lib/Middle1.swift': 'public typealias Middle1 = Deep1\n',
+  'Lib/Deep1.swift': 'public struct Deep1 {\n    public static let shared = Deep1()\n}\n',
+  'Lib/Ping.swift': 'public typealias Ping = Pong\n',
+  'Lib/Pong.swift': 'public typealias Pong = Ping\n',
+  'App/Chain.swift': 'import Lib\n\nfunc use() {\n    _ = Outer1.shared\n}\n',
+  'App/Cycle.swift': 'import Lib\n\nlet p: Ping? = nil\n',
+  // An alias in a type body, reached through the type.
+  'Lib/Svc.swift': 'public struct Svc {\n    public typealias Model = User\n}\n',
+  'Lib/User.swift': 'public struct User {\n    public static let shared = User()\n}\n',
+  'App/NestedAlias.swift': 'import Lib\n\nfunc use() {\n    _ = Svc.Model.shared\n}\n',
+  // Its name alone, written for another type, is not the alias.
+  'Other/ModelOnly.swift': 'import Lib\n\nstruct Model {}\nlet m: Model? = nil\n',
+  // An alias in an extension, and one in a type nested in an extension.
+  'Lib/Outer.swift': 'public struct Outer {}\n',
+  'Lib/Outer+Alias.swift':
+    'extension Outer {\n    public typealias Item = Payload\n    public struct Inner {\n        public typealias Row = Cell\n    }\n}\n',
+  'Lib/Payload.swift': 'public struct Payload {\n    public static let empty = Payload()\n}\n',
+  'Lib/Cell.swift': 'public struct Cell {\n    public static let blank = Cell()\n}\n',
+  'App/ExtensionAlias.swift': 'import Lib\n\nfunc use() {\n    _ = Outer.Item.empty\n}\n',
+  'App/ExtensionNestedAlias.swift':
+    'import Lib\n\nfunc use() {\n    _ = Outer.Inner.Row.blank\n}\n',
+  // An alias in a file whose declarations are unknown.
+  'Lib/Broken.swift': 'public typealias Handle = Resource\nstruct Oops { func f( }\n',
+  'Lib/Resource.swift': 'public struct Resource {\n    public static let main = Resource()\n}\n',
+  'App/UnknownAlias.swift': 'import Lib\n\nfunc use() {\n    _ = Handle.main\n}\n',
+  // An alias to a type nested in an extension in another file.
+  'Lib/Holder.swift': 'public struct Holder {}\n',
+  'Lib/Holder+Nested.swift':
+    'extension Holder {\n    public struct Nested {\n        public static let one = Nested()\n    }\n}\n',
+  'Lib/NestedTarget.swift': 'public typealias Bar = Holder.Nested\n',
+  'App/AliasToNested.swift': 'import Lib\n\nfunc use() {\n    _ = Bar.one\n}\n',
+  // The extension files of the aliased type.
+  'Lib/Foo.swift': 'public struct Foo {\n    public init() {}\n}\n',
+  'Lib/Foo+Init.swift': 'extension Foo {\n    public init(x: Int) { self.init() }\n}\n',
+  'Lib/FooAlias.swift': 'public typealias FooBar = Foo\n',
+  'App/AliasInit.swift': 'import Lib\n\nfunc use() {\n    _ = FooBar(x: 1)\n}\n',
+  // An alias to a type of another import statement.
+  'Core/Money.swift': 'public struct Money {\n    public static let zero = Money()\n}\n',
+  'Facade/Cash.swift': 'import Core\n\npublic typealias Cash = Money\n',
+  'App/CrossImportAlias.swift':
+    'import Core\nimport Facade\n\nfunc use() {\n    _ = Cash.zero\n}\n',
 };
 
 /** One declaration per target file, next to an unrelated `struct Keep_k`, and an

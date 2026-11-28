@@ -15,8 +15,9 @@
  *   among its implicit members, a custom operator among its operator tokens.
  *   Instance members of type bodies are not counted: they are reached through
  *   their type, and a value of inferred type is a documented drop. A name the
- *   importer writes that a top-level `typealias` of another candidate file
- *   declares stands, one hop on, for the names on the alias's right.
+ *   importer writes that a `typealias` of a candidate file declares stands
+ *   for the names on the alias's right, through chains of aliases, and an
+ *   alias in a type body only once the importer also writes the type.
  *
  * The first property sees only uses that leave a resolved edge; the second
  * also sees many that leave none (enum cases, implicit statics, operators,
@@ -29,6 +30,7 @@ import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it } from 'vitest';
 import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from './helpers.js';
 import {
+  ALIASES_FIXTURE,
   DROPS_FIXTURE,
   FANOUT_LAYOUTS,
   fanoutFixture,
@@ -80,6 +82,7 @@ const FIXTURES: readonly { readonly name: string; readonly files: () => Record<s
     { name: 'fanout: unknown declarations', files: () => UNKNOWN_FIXTURE },
     { name: 'fanout: negatives', files: () => NEGATIVES_FIXTURE },
     { name: 'fanout: documented drops', files: () => DROPS_FIXTURE },
+    { name: 'fanout: aliases', files: () => ALIASES_FIXTURE },
     { name: 'fanout: matrix', files: () => matrixFixture('Kit') },
     {
       name: 'fanout: matrix beside same-named types',
@@ -301,35 +304,53 @@ function writtenNames(source: string) {
   return { ids, implicit, ops };
 }
 
-/** The names each top-level, non-private `typealias` of a file stands for. */
-function aliasesIn(source: string): Map<string, Set<string>> {
-  const aliases = new Map<string, Set<string>>();
-  for (const node of parse(source).namedChildren) {
-    if (node?.type !== 'typealias_declaration' || hidden(node)) continue;
-    const [name, ...right] = node.childrenForFieldName('name');
-    if (name === undefined) continue;
-    const names = new Set<string>();
-    const stack = [...right];
-    while (stack.length > 0) {
-      const next = stack.pop()!;
-      if (next.type === 'type_identifier') names.add(strip(next.text));
-      for (const child of next.namedChildren) if (child !== null) stack.push(child);
-    }
-    aliases.set(strip(name.text), names);
-  }
-  return aliases;
+interface Alias {
+  readonly name: string;
+  /** For an alias in a type body: the type name the importer must write. */
+  readonly owner?: string;
+  readonly right: ReadonlySet<string>;
 }
 
-/** The top-level type and value names a file declares. */
-function topLevelNames(source: string): Set<string> {
-  const names = new Set<string>();
-  for (const node of parse(source).namedChildren) {
-    if (node === null || hidden(node)) continue;
-    if (node.childForFieldName('declaration_kind')?.type === 'extension') continue;
+/** Every non-private `typealias` of a file. One in a type body needs the
+ *  outermost type the importer can name: the top-level type, or a type
+ *  declared directly in an extension. */
+function aliasesIn(source: string): Alias[] {
+  const aliases: Alias[] = [];
+  const stack: { node: SyntaxNode; owner?: string }[] = parse(source)
+    .namedChildren.filter((child): child is SyntaxNode => child !== null)
+    .map((node) => ({ node }));
+  while (stack.length > 0) {
+    const { node, owner } = stack.pop()!;
+    if (hidden(node)) continue;
+    if (node.type === 'typealias_declaration') {
+      const [name, ...right] = node.childrenForFieldName('name');
+      if (name === undefined) continue;
+      const names = new Set<string>();
+      const pending = [...right];
+      while (pending.length > 0) {
+        const next = pending.pop()!;
+        if (next.type === 'type_identifier') names.add(strip(next.text));
+        for (const child of next.namedChildren) if (child !== null) pending.push(child);
+      }
+      aliases.push({
+        name: strip(name.text),
+        ...(owner === undefined ? {} : { owner }),
+        right: names,
+      });
+      continue;
+    }
+    if (node.type !== 'class_declaration') continue;
+    const isExtension = node.childForFieldName('declaration_kind')?.type === 'extension';
     const name = node.childForFieldName('name');
-    if (name !== null && /identifier$/.test(name.type)) names.add(strip(name.text));
+    const ownName = name?.type === 'type_identifier' ? strip(name.text) : undefined;
+    // Members of an extension are reached by their own names; a type body
+    // by its outermost nameable type.
+    const bodyOwner = isExtension ? undefined : (owner ?? ownName);
+    for (const member of node.childForFieldName('body')?.namedChildren ?? [])
+      if (member !== null)
+        stack.push({ node: member, ...(bodyOwner === undefined ? {} : { owner: bodyOwner }) });
   }
-  return names;
+  return aliases;
 }
 
 const intersect = (a: ReadonlySet<string>, b: ReadonlySet<string>) =>
@@ -376,22 +397,32 @@ describe.skipIf(!swiftAvailable)('Swift import X narrowing is sound on every fix
       const declaredOf = memo(declaredNames);
       const writtenOf = memo(writtenNames);
       const aliasesOf = memo(aliasesIn);
-      const topOf = memo(topLevelNames);
       const candidatesOf = new Map<string, string[]>();
       for (const pair of analysis.all) {
         const [from, file] = pair.split('|') as [string, string];
         candidatesOf.set(from, [...(candidatesOf.get(from) ?? []), file]);
       }
-      // One alias hop: names the importer reaches through an alias that a
-      // candidate file of the importer declares.
+      // Names the importer reaches through the aliases of its candidate
+      // files, to a fixed point.
       const aliasTargets = new Map<string, Set<string>>();
       const throughAlias = (importer: string) => {
         let names = aliasTargets.get(importer);
         if (names !== undefined) return names;
-        names = new Set<string>();
-        for (const file of candidatesOf.get(importer) ?? [])
-          for (const [alias, right] of aliasesOf(file))
-            if (writtenOf(importer).ids.has(alias)) for (const n of right) names.add(n);
+        const reached = new Set(writtenOf(importer).ids);
+        const aliases = (candidatesOf.get(importer) ?? []).flatMap((file) => aliasesOf(file));
+        for (let grew = true; grew; ) {
+          grew = false;
+          for (const alias of aliases) {
+            if (!reached.has(alias.name)) continue;
+            if (alias.owner !== undefined && !reached.has(alias.owner)) continue;
+            for (const n of alias.right)
+              if (!reached.has(n)) {
+                reached.add(n);
+                grew = true;
+              }
+          }
+        }
+        names = new Set([...reached].filter((n) => !writtenOf(importer).ids.has(n)));
         aliasTargets.set(importer, names);
         return names;
       };
@@ -404,7 +435,7 @@ describe.skipIf(!swiftAvailable)('Swift import X narrowing is sound on every fix
           ...intersect(declared.named, written.ids),
           ...intersect(declared.implicit, written.implicit),
           ...intersect(declared.ops, written.ops),
-          ...intersect(topOf(target), throughAlias(importer)).map((n) => `${n} (alias)`),
+          ...intersect(declared.named, throughAlias(importer)).map((n) => `${n} (alias)`),
         ];
         if (shared.length > 0) violations.push(`${pair}: ${shared.sort().join(', ')}`);
       }

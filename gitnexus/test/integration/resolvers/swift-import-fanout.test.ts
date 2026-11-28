@@ -14,6 +14,7 @@ import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader
 import { SupportedLanguages } from '../../../src/config/supported-languages.js';
 import { MODULE_MEMBERSHIP_REASON } from '../../../src/core/graph/edge-reasons.js';
 import {
+  ALIASES_FIXTURE,
   DROPS_FIXTURE,
   FANOUT_LAYOUTS,
   fanoutFixture,
@@ -179,6 +180,78 @@ describe.skipIf(!swiftAvailable)('Swift import X: names that do not reach a file
 });
 
 /**
+ * An importer that uses a type only through a `typealias` keeps an edge to
+ * the alias's file and to every file declaring what the alias stands for. No
+ * CALLS or ACCESSES edge records these uses, so the IMPORTS edge is the only
+ * graph evidence of the dependency.
+ */
+describe.skipIf(!swiftAvailable)('Swift import X: uses only through a typealias', () => {
+  const result = useFixture('swift-fanout-aliases', ALIASES_FIXTURE);
+  const resolvedInto = (from: string) =>
+    ['CALLS', 'ACCESSES'].flatMap((type) =>
+      getRelationships(result(), type)
+        .filter((e) => e.sourceFilePath === from)
+        .map((e) => e.targetFilePath),
+    );
+  // `Lib/Broken.swift` has unknown declarations: every importer of `Lib`
+  // keeps it.
+  it.each([
+    ['a chain of aliases', 'Chain', ['Lib/Middle1.swift', 'Lib/Outer1.swift'], ['Lib/Deep1.swift']],
+    ['a cycle of aliases', 'Cycle', ['Lib/Ping.swift'], ['Lib/Pong.swift']],
+    ['an alias in a type body', 'NestedAlias', ['Lib/Svc.swift'], ['Lib/User.swift']],
+    [
+      'an alias in an extension',
+      'ExtensionAlias',
+      ['Lib/Outer+Alias.swift', 'Lib/Outer.swift'],
+      ['Lib/Payload.swift'],
+    ],
+    [
+      'an alias in a type nested in an extension',
+      'ExtensionNestedAlias',
+      ['Lib/Outer+Alias.swift', 'Lib/Outer.swift'],
+      ['Lib/Cell.swift'],
+    ],
+    [
+      'an alias in a file with unknown declarations',
+      'UnknownAlias',
+      ['Lib/Broken.swift'],
+      ['Lib/Resource.swift'],
+    ],
+    [
+      'an alias to a type nested in an extension',
+      'AliasToNested',
+      ['Lib/NestedTarget.swift'],
+      ['Lib/Holder+Nested.swift', 'Lib/Holder.swift'],
+    ],
+    [
+      "the aliased type's extension files",
+      'AliasInit',
+      ['Lib/FooAlias.swift'],
+      ['Lib/Foo+Init.swift', 'Lib/Foo.swift'],
+    ],
+    [
+      'an alias to a type of another import',
+      'CrossImportAlias',
+      ['Facade/Cash.swift'],
+      ['Core/Money.swift'],
+    ],
+  ])('keeps the files behind %s', (_shape, importer, named, throughAlias) => {
+    const file = `App/${importer}.swift`;
+    const unknown = file === 'App/CrossImportAlias.swift' ? [] : ['Lib/Broken.swift'];
+    expect(importTargets(result()).get(file)).toEqual(
+      [...new Set([...named, ...throughAlias, ...unknown])].sort(),
+    );
+    // No resolved edge reaches the files the importer uses only through the
+    // alias: the IMPORTS edge is the only graph evidence of that dependency.
+    expect(resolvedInto(file).filter((target) => throughAlias.includes(target))).toEqual([]);
+  });
+
+  it('follows an alias in a type body only for an importer that reaches the type', () => {
+    expect(importTargets(result()).get('Other/ModelOnly.swift')).toEqual(['Lib/Broken.swift']);
+  });
+});
+
+/**
  * Uses the facts cannot tie to a file without resolving names across files.
  * The persisted edge is dropped for them; these tests record which other
  * edge, if any, still links the importer to the file.
@@ -213,12 +286,6 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
     }
   });
 
-  it('drops the type behind a typealias declared in a type body; no edge records it', () => {
-    expect(importTargets(result()).get('App/NestedAlias.swift')).toEqual(['Drop/Svc.swift']);
-    expect(edges('CALLS', 'App/NestedAlias.swift')).toEqual([]);
-    expect(edges('ACCESSES', 'App/NestedAlias.swift')).toEqual([]);
-  });
-
   it('drops an unlabelled extension subscript used through a type the importer never writes', () => {
     expect(importTargets(result()).get('App/UnlabelledSubscript.swift')).toEqual([
       'Drop/Label.swift',
@@ -244,17 +311,6 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
   it('drops a standard-operator overload used through a literal; no edge records it', () => {
     expect(importTargets(result()).get('App/LiteralOp.swift')).toBeUndefined();
     expect(edges('CALLS', 'App/LiteralOp.swift')).toEqual([]);
-  });
-
-  it('keeps the type behind a typealias to a type of another import', () => {
-    // No CALLS or ACCESSES edge records the use: the IMPORTS edge is the
-    // only graph evidence that the importer depends on `Money`.
-    expect(importTargets(result()).get('App/CrossImportAlias.swift')).toEqual([
-      'Core/Money.swift',
-      'Facade/Cash.swift',
-    ]);
-    expect(edges('CALLS', 'App/CrossImportAlias.swift')).toEqual([]);
-    expect(edges('ACCESSES', 'App/CrossImportAlias.swift')).toEqual([]);
   });
 
   it('drops a top-level standard-operator overload; no edge records it', () => {

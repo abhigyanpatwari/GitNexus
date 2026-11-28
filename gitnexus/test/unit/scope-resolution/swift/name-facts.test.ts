@@ -206,16 +206,21 @@ describe.skipIf(!swiftAvailable)('Swift name facts payload', () => {
       undefined,
       null,
       'swift',
-      { kind: 'java', nameFacts: { version: 5, declares: {} } },
-      { kind: 'swift', nameFacts: { version: 4, declares: {} } },
-      { kind: 'swift', nameFacts: { version: 5 } },
-      { kind: 'swift', nameFacts: { version: 5, declares: { top: [1] } } },
-      { kind: 'swift', nameFacts: { version: 5, declares: { aliasOf: [1] } } },
+      { kind: 'java', nameFacts: { version: 6, declares: {} } },
+      { kind: 'swift', nameFacts: { version: 5, declares: {} } },
+      { kind: 'swift', nameFacts: { version: 6 } },
+      { kind: 'swift', nameFacts: { version: 6, declares: { top: [1] } } },
+      { kind: 'swift', nameFacts: { version: 6, declares: {}, aliases: [{ name: 'A' }] } },
+      { kind: 'swift', nameFacts: { version: 6, declares: {}, aliases: [{ name: 1, of: [] }] } },
       {
         kind: 'swift',
-        nameFacts: { version: 5, declares: {}, uses: { ids: ['a'], implicit: [3] } },
+        nameFacts: { version: 6, declares: {}, aliases: [{ name: 'A', owner: 2, of: ['B'] }] },
       },
-      { kind: 'swift', nameFacts: { version: 5, declares: {}, uses: { implicit: [] } } },
+      {
+        kind: 'swift',
+        nameFacts: { version: 6, declares: {}, uses: { ids: ['a'], implicit: [3] } },
+      },
+      { kind: 'swift', nameFacts: { version: 6, declares: {}, uses: { implicit: [] } } },
     ])
       expect(readSwiftNameFacts({ captureSideChannel } as ParsedFile)).toBeUndefined();
   });
@@ -356,14 +361,50 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
   });
 
   it.each([
-    ['public typealias Bar = Foo', ['Foo']],
+    ['public typealias Bar = Foo', [{ name: 'Bar', of: ['Foo'] }]],
     [
       'public typealias Handler = (Mod.Foo, [Kind]) -> Other<Item>?',
-      ['Foo', 'Item', 'Kind', 'Mod', 'Other'],
+      [{ name: 'Handler', of: ['Foo', 'Item', 'Kind', 'Mod', 'Other'] }],
     ],
     ['private typealias Hidden = Foo', []],
-  ])('lists the names `%s` stands for', (source, names) => {
-    expect(list(declares(source).aliasOf)).toEqual(names);
+    [
+      'public struct Svc {\n    public typealias Model = User\n    struct Deep {\n        typealias Row = Cell\n    }\n    private typealias Hidden = Foo\n}',
+      [
+        { name: 'Model', owner: 'Svc', of: ['User'] },
+        { name: 'Row', owner: 'Svc', of: ['Cell'] },
+      ],
+    ],
+    [
+      'extension Outer {\n    public typealias Item = Payload\n    public struct Inner {\n        public typealias Row = Cell\n    }\n}',
+      [
+        { name: 'Item', of: ['Payload'] },
+        { name: 'Row', owner: 'Inner', of: ['Cell'] },
+      ],
+    ],
+  ])('lists the aliases of `%s`, with the owner of one in a type body', (source, aliases) => {
+    const facts = factsOf(source);
+    expect(facts.declares).toBeDefined();
+    expect([...facts.aliases].sort((a, b) => a.name.localeCompare(b.name))).toEqual(aliases);
+  });
+
+  it('lists every alias of a file whose declarations are unknown, also one inside a parse error', () => {
+    const facts = factsOf(
+      [
+        'public typealias Handle = Resource',
+        'struct Box {',
+        '    typealias Row = Cell',
+        '}',
+        'struct Oops { func f( }',
+        'typealias Lost = Gone<Thing>',
+        '',
+      ].join('\n'),
+    );
+    expect(facts.declares).toBeUndefined();
+    expect([...facts.aliases].sort((a, b) => a.name.localeCompare(b.name))).toEqual([
+      { name: 'Handle', of: ['Resource'] },
+      { name: 'Lost', of: ['Gone', 'Thing'] },
+      { name: 'Row', of: ['Cell'] },
+    ]);
   });
 
   it('lists a typealias declared in an extension as an extension member', () => {
@@ -806,12 +847,14 @@ describe.skipIf(!swiftAvailable)('swiftOnDemandImportTargets fails open', () => 
     ]);
   });
 
-  it('follows one alias hop to the file declaring the aliased type, and no further', () => {
+  it('follows a chain of aliases to the file declaring the aliased type, and ends on a cycle', () => {
     const files = new Map<string, ParsedFile>([
       ['Mod/Foo.swift', parsedOf('Mod/Foo.swift', 'public struct Foo {}\n')],
       ['Mod/Bar.swift', parsedOf('Mod/Bar.swift', 'public typealias Bar = Foo\n')],
       ['Mod/Baz.swift', parsedOf('Mod/Baz.swift', 'public typealias Baz = Bar\n')],
       ['Mod/Other.swift', parsedOf('Mod/Other.swift', 'public struct Other {}\n')],
+      ['Mod/Ping.swift', parsedOf('Mod/Ping.swift', 'public typealias Ping = Pong\n')],
+      ['Mod/Pong.swift', parsedOf('Mod/Pong.swift', 'public typealias Pong = Ping\n')],
     ]);
     const keptFor = (use: string) =>
       [
@@ -822,7 +865,28 @@ describe.skipIf(!swiftAvailable)('swiftOnDemandImportTargets fails open', () => 
         ) ?? []),
       ].sort();
     expect(keptFor('let b = Bar()')).toEqual(['Mod/Bar.swift', 'Mod/Foo.swift']);
-    // A chain of aliases is followed one hop only: a documented drop.
-    expect(keptFor('let b = Baz()')).toEqual(['Mod/Bar.swift', 'Mod/Baz.swift']);
+    expect(keptFor('let b = Baz()')).toEqual(['Mod/Bar.swift', 'Mod/Baz.swift', 'Mod/Foo.swift']);
+    expect(keptFor('let p: Ping? = nil')).toEqual(['Mod/Ping.swift', 'Mod/Pong.swift']);
+  });
+
+  it('follows an alias in a type body only for an importer that reaches the type', () => {
+    const files = new Map<string, ParsedFile>([
+      [
+        'Mod/Svc.swift',
+        parsedOf('Mod/Svc.swift', 'public struct Svc {\n    public typealias Model = User\n}\n'),
+      ],
+      ['Mod/User.swift', parsedOf('Mod/User.swift', 'public struct User {}\n')],
+    ]);
+    const keptFor = (use: string) =>
+      [
+        ...(swiftOnDemandImportTargets(
+          parsedOf('App/U.swift', `import Mod\n\n${use}\n`),
+          indexesFor([...files.keys()]),
+          (file) => files.get(file),
+        ) ?? []),
+      ].sort();
+    expect(keptFor('let m: Svc.Model? = nil')).toEqual(['Mod/Svc.swift', 'Mod/User.swift']);
+    // `Model` alone is another type's name: the owner is not reached.
+    expect(keptFor('struct Model {}\nlet m: Model? = nil')).toEqual([]);
   });
 });
