@@ -859,6 +859,14 @@
     "captureGroups": 11,
     "digest": "c5e443c94c5b3f544d0ecf9f56654b8424466fc5709b8205c9a11f7e5b24c224"
   },
+  "python-self-return-type/app.py": {
+    "captureGroups": 51,
+    "digest": "92370e15c35a6635fb3f35cf807132fd75d9853f56b491811c0a8845fafd5de9"
+  },
+  "python-self-return-type/builder.py": {
+    "captureGroups": 45,
+    "digest": "756399409e6a52f51d72940f31b06742cd21367af3bb283de1e6402dbe67e1f0"
+  },
   "python-self-this-resolution/models/repo.py": {
     "captureGroups": 8,
     "digest": "d1e23831dcae38034b278bfefa2b8c4e21ca722ab2c79bfb3126744338a2a401"
