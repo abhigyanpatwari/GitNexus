@@ -52,6 +52,39 @@ describe('extractBladeViewReferences', () => {
     expect(views).toEqual(['partials.nav', 'partials.menu', 'custom.header', 'partials.header']);
   });
 
+  it('reads the empty-collection view of @each, but not a raw| fallback', () => {
+    const { views } = extractBladeViewReferences(`
+@each('posts.row', $posts, 'post', 'posts.empty')
+@each('posts.row', $posts, 'post', 'raw|<p>None</p>')
+@each('posts.row', $posts, 'post', $emptyView)
+`);
+    expect(views).toEqual(['posts.row', 'posts.empty', 'posts.row', 'posts.row']);
+  });
+
+  it('ignores directive-like text inside @php blocks and raw PHP', () => {
+    const { views } = extractBladeViewReferences(`
+@php
+  // @include('partials.in-php-block')
+  $label = "@include('partials.in-php-string')";
+@endphp
+<?php /* @include('partials.in-raw-php') */ ?>
+@include('partials.after')
+`);
+    expect(views).toEqual(['partials.after']);
+  });
+
+  it('ignores commas and brackets inside PHP comments in directive arguments', () => {
+    const { views } = extractBladeViewReferences(`
+@includeWhen($show /* , 'partials.commented' */, 'partials.real')
+@includeUnless(
+  $hidden, // skip it, 'partials.line-comment'
+  'partials.kept'
+)
+@include('partials.styled', ['color' => '#fff'])
+`);
+    expect(views).toEqual(['partials.real', 'partials.kept', 'partials.styled']);
+  });
+
   it('ignores directives and component tags inside @verbatim blocks', () => {
     const result = extractBladeViewReferences(`
 @verbatim
@@ -70,6 +103,13 @@ describe('extractBladeViewReferences', () => {
 <x-forms.input name="q" /><x-user-card /><x-dynamic-component :component="$c" />`,
     );
     expect(components).toEqual(['alert', 'forms.input', 'user-card']);
+  });
+
+  it('keeps namespaced component tags whole and skips them, along with named slots', () => {
+    const { components } = extractBladeViewReferences(
+      `<x-mail::message /><x-admin::alert>Hi</x-admin::alert><x-slot:title>T</x-slot:title><x-card>`,
+    );
+    expect(components).toEqual(['card']);
   });
 
   it('skips dynamic, namespaced, escaped, and commented-out references', () => {
@@ -133,6 +173,35 @@ describe('processBlade', () => {
     ]);
     const reasons = [...graph.iterRelationshipsByType('IMPORTS')].map((r) => r.reason);
     expect(reasons).toEqual([BLADE_VIEW_REFERENCE_REASON, BLADE_VIEW_REFERENCE_REASON]);
+  });
+
+  it('resolves components in Laravel order and never links a namespaced tag locally', () => {
+    const paths = [
+      'resources/views/home.blade.php',
+      'resources/views/components/card/card.blade.php',
+      'resources/views/components/panel/index.blade.php',
+      'resources/views/components/panel/panel.blade.php',
+      'resources/views/components/mail.blade.php',
+    ];
+    const graph = graphWithFiles(paths);
+
+    processBlade(
+      graph,
+      [
+        {
+          path: 'resources/views/home.blade.php',
+          content: `<x-card /><x-panel /><x-mail::message />`,
+        },
+      ],
+      new Set(paths),
+    );
+
+    expect(importsFrom(graph, 'resources/views/home.blade.php')).toEqual([
+      // card/card.blade.php: the repeated-name file.
+      'resources/views/components/card/card.blade.php',
+      // index.blade.php wins over panel/panel.blade.php, as in Laravel.
+      'resources/views/components/panel/index.blade.php',
+    ]);
   });
 
   it('resolves names against the views folder of an app in a subfolder first', () => {
