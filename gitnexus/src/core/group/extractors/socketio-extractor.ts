@@ -1,3 +1,4 @@
+import { decodeStringLiteral } from '../../ingestion/utils/ecmascript-literals.js';
 import { buildPositionIndex, buildScopeTree, lookupLexicalName } from 'gitnexus-shared';
 import { pythonProvider } from '../../ingestion/languages/python.js';
 import { glob } from 'glob';
@@ -110,10 +111,8 @@ function findSocketIoListenerEvents(tree: Parser.Tree, content: string, filePath
     const event = args?.firstNamedChild;
     if (event?.type !== 'string' || !event.nextNamedSibling) continue;
 
-    const literal = event.firstNamedChild;
-    if (event.namedChildCount === 1 && literal?.type === 'string_fragment') {
-      events.add(literal.text);
-    }
+    const eventName = decodeStringLiteral(event.text);
+    if (eventName !== null) events.add(eventName);
   }
 
   return events;

@@ -138,3 +138,27 @@ it.each([
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it('decodes an escaped TypeScript event name', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'client.ts'), String.raw`
+      import { io } from 'socket.io-client';
+      const socket = io();
+      socket.on('task\u002ecomplete', () => {});
+    `);
+
+    const contracts = await new SocketIOExtractor().extract(null, dir, {
+      id: 'frontend',
+      path: 'frontend',
+      repoPath: dir,
+      storagePath: path.join(dir, '.gitnexus'),
+    });
+
+    expect(contracts.map(contract => contract.contractId)).toEqual([
+      'socketio::task.complete',
+    ]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
