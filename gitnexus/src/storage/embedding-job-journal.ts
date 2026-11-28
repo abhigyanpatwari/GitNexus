@@ -61,6 +61,17 @@ const integer = (value: unknown): value is number =>
 const filename = (unit: number): string => `failed-${String(unit).padStart(16, '0')}.json`;
 const clone = <T>(value: T): T => structuredClone(value);
 
+/** True when a record was removed, false when none existed. */
+async function removeRecord(file: string): Promise<boolean> {
+  try {
+    await fs.unlink(file);
+    return true;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return false;
+    throw error;
+  }
+}
+
 export const embeddingInputFailureKey = (nodeId: string): string =>
   createHash('sha256').update(nodeId).digest('hex');
 
@@ -360,8 +371,11 @@ export class EmbeddingJobJournal {
         throw new Error('Invalid embedding unit acknowledgement');
       // If the process dies after unlink, the still-active intent owns replay.
       this.uncertain = true;
-      await fs.rm(path.join(this.directory, filename(active.start.unit)), { force: true });
-      await syncEmbeddingJobDirectory(this.directory);
+      // Only a failed-unit record needs removing: a retried unit's own record, or
+      // one left by a crash inside fail(). A plain manifest unit has none, and an
+      // unchanged directory needs no fsync.
+      if (await removeRecord(path.join(this.directory, filename(active.start.unit))))
+        await syncEmbeddingJobDirectory(this.directory);
       if (result.reusedNodes === active.nodes) next.reusedUnits++;
       else next.completedUnits++;
       next.reusedNodes += result.reusedNodes;
