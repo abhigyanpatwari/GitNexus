@@ -31,7 +31,7 @@ import {
 const swiftAvailable = isLanguageAvailable(SupportedLanguages.Swift);
 
 describe.skipIf(!swiftAvailable)('Swift import X: kept edges are bounded by use', () => {
-  const result = useFixture('swift-fanout-size', sizeFixture(), 120000);
+  const result = useFixture('swift-fanout-size', sizeFixture(), undefined, 120000);
 
   it('keeps, for an importer that spells what it uses, only the files it reaches', () => {
     const targets = importTargets(result());
