@@ -324,13 +324,21 @@ const validCachedInstall = async (
       await metadataHandle.readFile({ encoding: 'utf8' }),
     ) as MoveFlowCacheMetadata;
     const expected = expectedMetadata(config);
+    // Preserve the base symlink-rejection policy: lstat the cache entry
+    // before opening it. lstat does not follow the final component, so a
+    // symlinked entry is rejected here on Windows, where open() has no
+    // O_NOFOLLOW flag; on POSIX the O_NOFOLLOW open below rejects links
+    // atomically as well. (The fstat gate alone would validate the opened
+    // target, not the cache entry.)
+    const binaryLstat = await lstat(config.binaryPath);
+    if (!binaryLstat.isFile() || binaryLstat.size <= 0 || binaryLstat.size > MAX_BINARY_BYTES) {
+      return null;
+    }
     // Open the binary once and gate + hash through the handle, so a swap of
     // the cache entry between the checks and the read cannot substitute
     // unverified bytes (CodeQL js/file-system-race; residual from #2622,
     // which did the same for the metadata file). O_NOFOLLOW makes the
-    // kernel reject a symlinked final component atomically on POSIX;
-    // Windows has no such flag (0 fallback) — there the fstat isFile()
-    // gate plus the downstream hash validation carry the threat model.
+    // kernel reject a symlinked final component atomically on POSIX.
     // The executable gate reads the mode bits through the handle instead
     // of access() by path, which would reintroduce the same race.
     binaryHandle = await open(
