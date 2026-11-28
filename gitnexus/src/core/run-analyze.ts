@@ -3842,6 +3842,7 @@ async function runFullAnalysisInner(
   // Used both to drive the incremental DB writeback (when eligible) and to
   // populate meta.json.fileHashes for the next run.
   const allFilePaths: string[] = [];
+  const freshRouteOwners = new Map<string, string>();
   let descriptionBytes = 0;
   pipelineResult.graph.forEachNode((n) => {
     const description = n.properties?.description;
@@ -3849,6 +3850,8 @@ async function runFullAnalysisInner(
     if (n.label === 'File') {
       const fp = n.properties?.filePath as string | undefined;
       if (fp) allFilePaths.push(fp);
+    } else if (n.label === 'Route' && typeof n.properties.filePath === 'string') {
+      freshRouteOwners.set(n.id, n.properties.filePath);
     }
   });
   const newFileHashes = inputFileHashes
@@ -4453,12 +4456,15 @@ async function runFullAnalysisInner(
       );
       for (const { id, filePath } of persistedRoutes) {
         if (typeof id !== 'string' || typeof filePath !== 'string') continue;
-        const currentOwner = pipelineResult.graph.getNode(id)?.properties.filePath;
-        if (currentOwner === filePath) continue;
+        if (freshRouteOwners.get(id) === filePath) {
+          freshRouteOwners.delete(id);
+          continue;
+        }
 
         if (!deletedFiles.has(filePath)) effectiveWriteSet.add(filePath);
-        if (typeof currentOwner === 'string') effectiveWriteSet.add(currentOwner);
       }
+      // Includes newly distinct routes that previously shared an ID with a different owner.
+      for (const owner of freshRouteOwners.values()) effectiveWriteSet.add(owner);
 
       const springConfigChanged =
         hashDiff.toWrite.some((filePath) => classifySpringConfigFile(filePath) !== null) ||

@@ -32,9 +32,15 @@ async function readRoutes(repo: string) {
 it.each([
   { change: 'remove the mount and import', nested: false, after: '/list' },
   { change: 'delete the file mounting a nested router', nested: true, after: '/users/list' },
+  {
+    change: 'delete two mounts with the same route ID',
+    nested: false,
+    after: '/list',
+    overlap: true,
+  },
 ])(
   'keeps the incremental routes in sync when we $change',
-  async ({ nested, after }) => {
+  async ({ nested, after, overlap }) => {
     const temp = await createTempDir();
     try {
       const root = await fs.realpath(temp.dbPath);
@@ -73,19 +79,33 @@ it.each([
       const mount = nested
         ? "import { api } from './api';\napp.use('/api', api);\n"
         : "import { users } from './users';\napp.use('/api/users', users);\n";
-      await write('app.ts', base + mount);
+      let otherMount = '';
+      if (overlap) {
+        await write(
+          'alpha.ts',
+          "import { Router } from 'express';\n" +
+            'export const alpha = Router();\n' +
+            "alpha.get('/users/list', (_req, res) => res.json([]));\n",
+        );
+        otherMount = "import { alpha } from './alpha';\napp.use('/api', alpha);\n";
+      }
+      await write('app.ts', base + otherMount + mount);
       initGitRepo(repo);
       gitCommitAll(repo, 'mount the users router');
       await runFullAnalysis(repo, options, callbacks);
 
-      const expectRoutes = (url: string) =>
-        [control, { id: 'Route:GET ' + url, filePath: 'users.ts' }].sort((a, b) =>
-          a.id.localeCompare(b.id),
-        );
-      const initial = expectRoutes('/api/users/list');
-      expect(await readRoutes(repo)).toEqual({ rows: initial, handlers: initial });
+      const routes = (url: string) => [control, { id: 'Route:GET ' + url, filePath: 'users.ts' }];
+      const initial = routes('/api/users/list');
+      const stored = await readRoutes(repo);
+      if (overlap) {
+        const winner = stored.rows.find((row) => row.id === 'Route:GET /api/users/list');
+        expect(['alpha.ts', 'users.ts']).toContain(winner?.filePath);
+        initial[1].filePath = String(winner?.filePath);
+      }
+      initial.sort((a, b) => a.id.localeCompare(b.id));
+      expect(stored).toEqual({ rows: initial, handlers: initial });
 
-      if (nested) await fs.unlink(path.join(repo, 'app.ts'));
+      if (nested || overlap) await fs.unlink(path.join(repo, 'app.ts'));
       else await write('app.ts', base);
       gitCommitAll(repo, 'remove the outer mount');
 
@@ -95,7 +115,9 @@ it.each([
         writeMode: 'incremental',
       });
       const incremental = await readRoutes(repo);
-      const expected = expectRoutes(after);
+      const expected = routes(after);
+      if (overlap) expected.push({ id: 'Route:GET /users/list', filePath: 'alpha.ts' });
+      expected.sort((a, b) => a.id.localeCompare(b.id));
       expect(incremental).toEqual({ rows: expected, handlers: expected });
 
       await runFullAnalysis(repo, { ...options, force: true, useParseCache: false }, callbacks);
