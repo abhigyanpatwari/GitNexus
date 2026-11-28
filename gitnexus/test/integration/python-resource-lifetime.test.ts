@@ -1,8 +1,12 @@
-import { mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
+import { mkdir, mkdtemp, readFile, rm, writeFile } from 'node:fs/promises';
 import { tmpdir } from 'node:os';
 import { join } from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { beforeAll, describe, expect, it } from 'vitest';
+import { beforeAll, describe, expect, it, vi } from 'vitest';
+import { commitAll, initGitRepo } from '../helpers/temp-git-repo.js';
+import { runFullAnalysis } from '../../src/core/run-analyze.js';
+import { closeLbug, executeQuery, initLbug } from '../../src/core/lbug/lbug-adapter.js';
+import { getStoragePaths } from '../../src/storage/repo-manager.js';
 import { loadParseCache, pruneCache, saveParseCache } from '../../src/storage/parse-cache.js';
 import {
   getDurableParsedFileDir,
@@ -12,6 +16,61 @@ import { runtimeParseIdentity } from '../helpers/runtime-parse-identity.js';
 import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
 
 const fixture = fileURLToPath(new URL('../fixtures/fastapi-resource-lifetime/', import.meta.url));
+
+it('rewrites the unchanged provider when an unconnected Python module changes its cleanup', async () => {
+  const dir = await mkdtemp(join(tmpdir(), 'gitnexus-incremental-cleanup-'));
+  try {
+    vi.stubEnv('GITNEXUS_HOME', join(dir, 'home'));
+    vi.stubEnv('GITNEXUS_STORAGE_PATH', undefined);
+    vi.stubEnv('GITNEXUS_STORAGE_ROOT', undefined);
+    vi.stubEnv('GITNEXUS_SHARED_STORE', 'off');
+    vi.stubEnv('GITNEXUS_LBUG_EXTENSION_INSTALL', 'load-only');
+    const repo = join(dir, 'repo');
+    await mkdir(repo);
+    initGitRepo(repo);
+    await writeFile(join(repo, '.gitignore'), '.gitnexus/\n');
+    await writeFile(
+      join(repo, 'resource.py'),
+      'class Resource:\n    def close(self):\n        self.closed = True\n',
+    );
+    await writeFile(
+      join(repo, 'dependency.py'),
+      'from resource import Resource\ndef provide():\n    resource = Resource()\n    try:\n        yield resource\n    finally:\n        resource.close()\n',
+    );
+    const hook = join(repo, 'plugin.py');
+    const phases = [
+      ['resource with a resolved cleanup', '', 'OWNS_RESOURCE'],
+      [
+        'replace the method on an unknown receiver',
+        'def replace(value):\n    value.close = lambda: None\n',
+        'CONTAINS',
+      ],
+      ['remove the replacement', '', 'OWNS_RESOURCE'],
+    ] as const;
+    for (const [phase, [description, source, relation]] of phases.entries()) {
+      await writeFile(hook, source);
+      commitAll(repo, description);
+      const run = await runFullAnalysis(
+        repo,
+        { skipAgentsMd: true, skipSkills: true, skipFts: true },
+        { onProgress: () => {} },
+      );
+      if (phase > 0) expect(run.incrementalStats?.writeMode).toBe('incremental');
+      await initLbug(getStoragePaths(repo).lbugPath, { skipFts: true });
+      try {
+        const rows = await executeQuery(
+          "MATCH (f:Function)-[r:CodeRelation]->(c:CodeElement) WHERE f.name='provide' AND r.type IN ['OWNS_RESOURCE','CONTAINS'] RETURN r.type AS relation",
+        );
+        expect(rows).toEqual([{ relation }]);
+      } finally {
+        await closeLbug();
+      }
+    }
+  } finally {
+    vi.unstubAllEnvs();
+    await rm(dir, { recursive: true, force: true });
+  }
+}, 120_000);
 
 describe('Python dependency resource lifetimes', () => {
   let graph: Awaited<ReturnType<typeof runPipelineFromRepo>>['graph'];
@@ -229,12 +288,12 @@ it.each([false, true])(
   },
 );
 
-it('recovers the same lifetime facts from the durable parse cache', async () => {
+async function replayFromCache(repo: string) {
   const dir = await mkdtemp(join(tmpdir(), 'gitnexus-resource-lifetime-'));
   try {
     const identity = await runtimeParseIdentity();
     const cache = await loadParseCache(dir, identity, dir);
-    const cold = await runPipelineFromRepo(fixture, () => {}, {
+    const cold = await runPipelineFromRepo(repo, () => {}, {
       parseCache: cache,
       workerPoolSize: 1,
     });
@@ -246,23 +305,169 @@ it('recovers the same lifetime facts from the durable parse cache', async () => 
       identity.base,
       new Set(keys),
     );
-    const warm = await runPipelineFromRepo(fixture, () => {}, {
+    const warm = await runPipelineFromRepo(repo, () => {}, {
       parseCache: await loadParseCache(dir, identity, dir),
       workerPoolSize: 1,
     });
     expect(warm.usedWorkerPool).toBe(false);
-    const facts = (result: typeof cold) =>
-      result.graph.relationships
-        .filter(
-          (r) =>
-            ['OWNS_RESOURCE', 'MANAGES_CONTEXT', 'CLEANUP_AT'].includes(r.type) ||
-            (r.type === 'CONTAINS' && r.reason.includes('ownership unknown')),
-        )
-        .map((r) => r.id)
-        .sort();
-    expect(facts(cold)).toHaveLength(5);
-    expect(facts(warm)).toEqual(facts(cold));
+    return { cold, warm };
   } finally {
     await rm(dir, { recursive: true, force: true });
   }
+}
+
+it('recovers the same lifetime facts from the durable parse cache', async () => {
+  const { cold, warm } = await replayFromCache(fixture);
+  const facts = (result: typeof cold) =>
+    result.graph.relationships
+      .filter(
+        (r) =>
+          ['OWNS_RESOURCE', 'MANAGES_CONTEXT', 'CLEANUP_AT'].includes(r.type) ||
+          (r.type === 'CONTAINS' && r.reason.includes('ownership unknown')),
+      )
+      .map((r) => r.id)
+      .sort();
+  expect(facts(cold)).toHaveLength(5);
+  expect(facts(warm)).toEqual(facts(cold));
 }, 120_000);
+
+it.each(['memory', 'streaming', 'replay'])(
+  'honors cleanup replacement in a different module (%s)',
+  async (mode) => {
+    const repo = await mkdtemp(join(tmpdir(), 'gitnexus-replaced-cleanup-'));
+    try {
+      const names = ['Control', 'Direct', 'Alias', 'Qualified', 'Dynamic', 'Yielded'];
+      const source = names.map(
+        (name) => `class ${name}:\n    def close(self):\n        self.closed = True\n`,
+      );
+      await writeFile(join(repo, 'resources.py'), source.join('\n'));
+      await writeFile(
+        join(repo, 'other.py'),
+        'class Direct:\n    def close(self):\n        self.closed = True\n',
+      );
+      const owners = [...names, 'OtherDirect'];
+      const providers = owners.map(
+        (name) =>
+          `def owner_${name}():\n    resource = ${name}()\n    try:\n        yield resource\n    finally:\n        resource.close()\n`,
+      );
+      await writeFile(
+        join(repo, 'dependencies.py'),
+        [
+          'from resources import ' + names.join(', '),
+          'from other import Direct as OtherDirect',
+          ...providers,
+        ].join('\n'),
+      );
+      await writeFile(
+        join(repo, 'patches.py'),
+        [
+          'from resources import Direct, Alias as Imported, Dynamic',
+          'import resources as lib',
+          'from dependencies import owner_Yielded',
+          'async def deferred(self):',
+          '    self.closed = True',
+          'Direct.close = deferred',
+          'local = Imported',
+          'local.close = deferred',
+          'lib.Qualified.close = deferred',
+          'setattr(Dynamic, "close", deferred)',
+          'generator = owner_Yielded()',
+          'received = next(generator)',
+          'received.close = lambda: None',
+        ].join('\n'),
+      );
+      const streamGraphEmit = mode === 'streaming';
+      const { graph, graphEmitManifest } =
+        mode === 'replay'
+          ? (await replayFromCache(repo)).warm
+          : await runPipelineFromRepo(repo, () => {}, {
+              streamGraphEmit,
+              graphEmitCsvDir: join(repo, '.gitnexus', 'csv'),
+            });
+      const csv =
+        streamGraphEmit &&
+        (await readFile(
+          graphEmitManifest!.relsByPair.get('Function|CodeElement')!.csvPath,
+          'utf8',
+        ));
+      for (const name of owners) {
+        const id = graph.nodes.find((node) => node.properties.name === 'owner_' + name)!.id;
+        const positive = name === 'Control' || name === 'OtherDirect';
+        const edges = csv
+          ? csv
+              .split('\n')
+              .filter((line) => line.includes(id + '"'))
+              .join('\n')
+          : graph.relationships
+              .filter((edge) => edge.sourceId === id)
+              .map((edge) => edge.type + ' ' + edge.reason)
+              .join('\n');
+        expect(edges.includes('OWNS_RESOURCE'), name).toBe(positive);
+        expect(edges.includes('ownership unknown'), name).toBe(!positive);
+        if (!positive) expect(edges, name).toContain('indexed code can replace the cleanup method');
+        if (positive && !streamGraphEmit) {
+          const confidence = graph.relationships.find(
+            (edge) => edge.sourceId === id && edge.type === 'OWNS_RESOURCE',
+          )!.confidence;
+          expect(confidence).toBe(0.85);
+        }
+      }
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  },
+  120_000,
+);
+
+it.each([
+  ['an untyped parameter', 'def replace(unknown):\n    unknown.close = lambda: None\n'],
+  [
+    'a forwarded iterator',
+    'from resource import dependency\ndef forwarded():\n    return dependency()\nvalue = next(forwarded())\nvalue.close = lambda: None\n',
+  ],
+])(
+  'reports an unresolved write through %s while preserving other method names',
+  async (_label, source) => {
+    const repo = await mkdtemp(join(tmpdir(), 'gitnexus-opaque-cleanup-write-'));
+    try {
+      await writeFile(
+        join(repo, 'resource.py'),
+        [
+          'class R:',
+          '    def close(self):',
+          '        self.closed = True',
+          '    async def aclose(self):',
+          '        self.closed = True',
+          'def dependency():',
+          '    resource = R()',
+          '    try:',
+          '        yield resource',
+          '    finally:',
+          '        resource.close()',
+          'async def async_dependency():',
+          '    resource = R()',
+          '    try:',
+          '        yield resource',
+          '    finally:',
+          '        await resource.aclose()',
+        ].join('\n'),
+      );
+      await writeFile(join(repo, 'consumer.py'), source);
+      const { graph } = await runPipelineFromRepo(repo, () => {}, {});
+      const owned = graph.relationships.filter((edge) => edge.type === 'OWNS_RESOURCE');
+      expect(owned.map((edge) => graph.getNode(edge.sourceId)?.properties.name)).toEqual([
+        'async_dependency',
+      ]);
+      const unknown = graph.relationships.filter(
+        (edge) =>
+          edge.type === 'CONTAINS' && edge.reason.includes('through an unresolved receiver'),
+      );
+      expect(unknown.map((edge) => graph.getNode(edge.sourceId)?.properties.name)).toEqual([
+        'dependency',
+      ]);
+    } finally {
+      await rm(repo, { recursive: true, force: true });
+    }
+  },
+  120_000,
+);

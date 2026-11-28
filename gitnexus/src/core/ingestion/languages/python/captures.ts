@@ -55,6 +55,7 @@ import {
   recordPythonLiteralAll,
   recordPythonModuleAccessor,
   recordPythonCleanupDeclaration,
+  recordPythonCleanupWrites,
   recordPythonResourceLifetime,
   synthesizePythonCallResultAssignment,
 } from './module-accessors.js';
@@ -136,6 +137,8 @@ export function emitPythonScopeCaptures(
     recordCacheHit();
   }
   if (parseText.includes('__all__')) recordPythonLiteralAll(filePath, tree.rootNode);
+  if (/close|setattr|delattr|\.\s*__/.test(parseText))
+    recordPythonCleanupWrites(filePath, tree.rootNode);
 
   let rawMatches: ReturnType<typeof pythonScopeQueryMatches>;
   try {
