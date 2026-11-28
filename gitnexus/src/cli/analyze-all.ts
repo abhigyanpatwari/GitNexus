@@ -5,6 +5,26 @@ import type { Command } from 'commander';
 import { readRegistryStrict } from '../storage/repo-manager.js';
 import { STORAGE_PATH_ENV, STORAGE_ROOT_ENV } from '../storage/storage-slot.js';
 
+// Git's repository-local names (`git rev-parse --local-env-vars`) can point
+// an analyzer at the launching checkout, even with an explicit target path.
+const REPO_GIT_ENV = new Set([
+  'GIT_ALTERNATE_OBJECT_DIRECTORIES',
+  'GIT_COMMON_DIR',
+  'GIT_CONFIG',
+  'GIT_CONFIG_COUNT',
+  'GIT_CONFIG_PARAMETERS',
+  'GIT_DIR',
+  'GIT_GRAFT_FILE',
+  'GIT_IMPLICIT_WORK_TREE',
+  'GIT_INDEX_FILE',
+  'GIT_NO_REPLACE_OBJECTS',
+  'GIT_OBJECT_DIRECTORY',
+  'GIT_PREFIX',
+  'GIT_REPLACE_REF_BASE',
+  'GIT_SHALLOW_FILE',
+  'GIT_WORK_TREE',
+]);
+
 export async function analyzeAllCommand(
   inputPath: string | undefined,
   command: Command,
@@ -51,6 +71,10 @@ export async function analyzeAllCommand(
     const alias = repo.name.toLowerCase();
     aliases.set(alias, (aliases.get(alias) ?? 0) + 1);
   }
+
+  const childEnv = Object.fromEntries(
+    Object.entries(process.env).filter(([name]) => !REPO_GIT_ENV.has(name.toUpperCase())),
+  );
 
   let activeChild: ChildProcess | undefined;
   let cancellation: NodeJS.Signals | undefined;
@@ -103,7 +127,7 @@ export async function analyzeAllCommand(
       const child = spawn(
         process.execPath,
         [...process.execArgv, process.argv[1], 'analyze', ...args, ...repoArgs, '--', repo.path],
-        { stdio: 'inherit', windowsHide: true },
+        { env: childEnv, stdio: 'inherit', windowsHide: true },
       );
       activeChild = child;
       let spawnError: Error | undefined;
