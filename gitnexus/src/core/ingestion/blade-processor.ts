@@ -433,7 +433,7 @@ const viewRootsForCaller = (filePath: string): string[] => {
   }
 };
 
-/** Namespace and Function nodes, both carrying a name, file and line span. */
+/** A Namespace node: a name, file and line span. */
 type SpanNode = Pick<GraphNode, 'properties'>;
 
 /**
@@ -458,23 +458,39 @@ const namespaceAtLine = (namespaces: readonly SpanNode[], line: number): string 
 /** The last `\`-separated segment of a qualified name. */
 const shortName = (qualified: string): string => qualified.slice(qualified.lastIndexOf('\\') + 1);
 
+/** Lookup key for a function: its language, then its lowercase qualified name. */
+const functionKey = (language: unknown, qualified: string): string =>
+  `${String(language)}:${qualified.toLowerCase()}`;
+
 /**
- * Lowercase `<namespace>\<name>` of every namespaced Function node whose
- * short name is in `names`. Function nodes do not store their namespace, so
- * it is read off the Namespace nodes of the same file.
+ * Whether a file is a third-party dependency (Composer's `vendor/`). Laravel's
+ * own `helpers.php` declares the global `view()` there, behind
+ * `function_exists`, so it is the helper itself, never a project override.
  */
-const namespacedFunctionNames = (
-  graph: KnowledgeGraph,
-  names: ReadonlySet<string>,
-): Set<string> => {
+const isDependencyPath = (filePath: string): boolean =>
+  filePath.startsWith('vendor/') || filePath.includes('/vendor/');
+
+/** A project Function node whose short name is one of `names`. */
+const isCandidateFunction = (node: GraphNode, names: ReadonlySet<string>): boolean =>
+  node.label === 'Function' &&
+  names.has(node.properties.name.toLowerCase()) &&
+  !isDependencyPath(node.properties.filePath);
+
+/**
+ * {@link functionKey} of every project Function node whose short name is in
+ * `names`: `<namespace>\<name>`, or just `<name>` in the global namespace.
+ * Function nodes do not store their namespace, so it is read off the
+ * Namespace nodes of the same file.
+ */
+const declaredFunctionKeys = (graph: KnowledgeGraph, names: ReadonlySet<string>): Set<string> => {
   const namespacesByFile = new Map<string, SpanNode[]>();
-  const functions: SpanNode[] = [];
+  const functions: GraphNode[] = [];
   graph.forEachNode((node) => {
     if (node.label === 'Namespace') {
       const list = namespacesByFile.get(node.properties.filePath) ?? [];
       list.push(node);
       namespacesByFile.set(node.properties.filePath, list);
-    } else if (node.label === 'Function' && names.has(node.properties.name.toLowerCase())) {
+    } else if (isCandidateFunction(node, names)) {
       functions.push(node);
     }
   });
@@ -482,14 +498,15 @@ const namespacedFunctionNames = (
   for (const fn of functions) {
     const namespaces = namespacesByFile.get(fn.properties.filePath) ?? [];
     const ns = namespaceAtLine(namespaces, fn.properties.startLine ?? -1);
-    if (ns) declared.add(`${ns}\\${fn.properties.name}`.toLowerCase());
+    const qualified = ns ? `${ns}\\${fn.properties.name}` : fn.properties.name;
+    declared.add(functionKey(fn.properties.language, qualified));
   }
   return declared;
 };
 
 /**
- * Qualified names of the project functions that shadow a framework helper
- * at some call site (see `ExtractedViewRenderCall.shadowedBy`).
+ * Keys of the project functions that shadow a framework helper at some call
+ * site (see `ExtractedViewRenderCall.shadowedBy`).
  */
 const shadowingFunctions = (
   graph: KnowledgeGraph,
@@ -497,10 +514,15 @@ const shadowingFunctions = (
 ): ReadonlySet<string> => {
   const names = new Set<string>();
   for (const call of calls) {
-    if (call.shadowedBy !== undefined) names.add(shortName(call.shadowedBy).toLowerCase());
+    for (const candidate of call.shadowedBy ?? []) names.add(shortName(candidate).toLowerCase());
   }
-  return names.size === 0 ? names : namespacedFunctionNames(graph, names);
+  return names.size === 0 ? names : declaredFunctionKeys(graph, names);
 };
+
+/** Whether the project declares a function that PHP calls instead of the helper. */
+const isShadowed = (call: ExtractedViewRenderCall, shadowed: ReadonlySet<string>): boolean =>
+  call.shadowedBy?.some((candidate) => shadowed.has(functionKey(call.language, candidate))) ??
+  false;
 
 /**
  * Link PHP code to the Blade views it renders: one IMPORTS edge per
@@ -522,8 +544,8 @@ export const processBladeViewRenders = (
 
   for (const call of calls) {
     if (!STATIC_VIEW_NAME_RE.test(call.viewName)) continue;
-    // `view()` in `namespace App\Http` calls `App\Http\view` when the project declares it.
-    if (call.shadowedBy !== undefined && shadowed.has(call.shadowedBy.toLowerCase())) continue;
+    // `view()` calls the project's own `view` (namespaced or global) when it declares one.
+    if (isShadowed(call, shadowed)) continue;
     const targetPath = resolveView(call.viewName, viewRootsForCaller(call.filePath), allPathSet);
     if (targetPath === null || targetPath === call.filePath) continue;
 

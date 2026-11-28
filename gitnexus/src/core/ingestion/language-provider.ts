@@ -1479,11 +1479,13 @@ export interface ViewRenderSite {
   /** The call node, so the worker can attribute it to its enclosing callable. */
   node: SyntaxNode;
   /**
-   * Qualified name of a function that, if declared anywhere in the project,
-   * is called instead of the framework helper (PHP tries `App\Http\view`
-   * before the global `view`). The site is dropped when the graph holds it.
+   * Qualified names of functions that, if the project declares any of them,
+   * are called instead of the framework helper, most specific first (PHP
+   * tries `App\Http\view`, then the global `view`, which the project may
+   * redeclare). The site is dropped when the graph holds one of them in the
+   * same language.
    */
-  shadowedBy?: string;
+  shadowedBy?: string[];
 }
 
 /** Runtime type — same as LanguageProviderConfig but with defaults guaranteed present. */

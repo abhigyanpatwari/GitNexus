@@ -31,13 +31,15 @@ export interface LaravelViewCall {
   /** The call expression, so the caller can attribute it to its enclosing callable. */
   node: SyntaxNode;
   /**
-   * Set when an unqualified `view()` / `response()` sits in a named namespace
-   * that neither imports nor declares that function: the namespaced function
-   * PHP would call instead of Laravel's global helper if another file declares
-   * it, e.g. `App\Http\view`. The graph-level step skips the call when that
-   * function exists.
+   * For the helper forms (`view()`, `response()->view()`): the functions PHP
+   * would call instead of Laravel's helper if the project declares them,
+   * most specific first. Always the global function itself (`view`), which a
+   * project may redeclare; before it, for an unqualified call in a named
+   * namespace with no import or local declaration, the namespaced function
+   * PHP tries first (`App\Http\view`), which another file may declare. The
+   * graph-level step skips the call when any of them exists.
    */
-  shadowedBy?: string;
+  shadowedBy?: string[];
 }
 
 /** Letters, digits, `_`, `-`, `.` and `/` only: rejects `namespace::name` and anything dynamic. */
@@ -138,8 +140,8 @@ const scopeAt = (scopes: readonly NamespaceScope[], node: SyntaxNode): Namespace
   return found ?? scopes[0];
 };
 
-/** A call taken for the global function, with the namespaced function that could shadow it. */
-type GlobalFunctionMatch = { shadowedBy?: string } | null;
+/** A call taken for the global function, with the project functions that could shadow it. */
+type GlobalFunctionMatch = { shadowedBy: string[] } | null;
 
 /**
  * Whether a function call names the global function `name` (`view`,
@@ -148,8 +150,9 @@ type GlobalFunctionMatch = { shadowedBy?: string } | null;
  * written, so `use function view as render;` makes `render()` the global
  * helper and `use function App\view;` makes `view()` something else.
  * Otherwise an unqualified `view()` is global unless the block declares its
- * own. In a named namespace PHP still tries `<namespace>\view` first, which
- * another file may declare, so that name comes back as `shadowedBy` for the
+ * own. Whatever the spelling, the project may declare the global `view`
+ * itself, and in a named namespace PHP tries `<namespace>\view` first, which
+ * another file may declare: those names come back as `shadowedBy` for the
  * graph-level check.
  */
 const globalFunctionMatch = (
@@ -160,12 +163,13 @@ const globalFunctionMatch = (
   if (fn === null) return null;
   const raw = fn.text.trim();
   const written = normalize(raw);
-  if (raw.startsWith('\\')) return written === name ? {} : null;
+  const helperOnly = { shadowedBy: [name] };
+  if (raw.startsWith('\\')) return written === name ? helperOnly : null;
   // Aliases are single labels, so a qualified `App\render` never matches one.
   const imported = scope.functions.get(written);
-  if (imported !== undefined) return imported === name ? {} : null;
+  if (imported !== undefined) return imported === name ? helperOnly : null;
   if (written !== name || scope.declaredFunctions.has(name)) return null;
-  return scope.name === '' ? {} : { shadowedBy: `${scope.name}\\${raw}` };
+  return scope.name === '' ? helperOnly : { shadowedBy: [`${scope.name}\\${raw}`, name] };
 };
 
 /**
@@ -222,7 +226,7 @@ const staticString = (node: SyntaxNode | undefined): string | null => {
 };
 
 /** Which argument names the view for this call, and what kind of call it is. */
-type CallMatch = { kind: LaravelViewCallKind; argIndex: number; shadowedBy?: string } | null;
+type CallMatch = { kind: LaravelViewCallKind; argIndex: number; shadowedBy?: string[] } | null;
 
 const classifyStaticCall = (node: SyntaxNode, scope: NamespaceScope): CallMatch => {
   const ref = node.childForFieldName('scope');

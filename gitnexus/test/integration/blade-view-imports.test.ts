@@ -119,3 +119,49 @@ describe('Blade view imports — ingestion pipeline (#1853)', () => {
     expect(bladeSymbols).toEqual([]);
   });
 });
+
+/** Render edges of a whole pipeline run, as `<source label>:<file> -> <view file>`. */
+const renderEdges = (result: PipelineResult): string[] => {
+  const links: string[] = [];
+  result.graph.forEachRelationship((rel) => {
+    if (rel.type !== 'IMPORTS' || rel.reason !== BLADE_VIEW_RENDER_REASON) return;
+    const source = result.graph.getNode(rel.sourceId);
+    const target = result.graph.getNode(rel.targetId)?.properties.filePath;
+    links.push(`${source?.label}:${source?.properties.filePath} -> ${target}`);
+  });
+  return links.sort();
+};
+
+/** Files that declare a Function node named `name`. */
+const functionFiles = (result: PipelineResult, name: string): string[] => {
+  const files: string[] = [];
+  result.graph.forEachNode((node) => {
+    if (node.label === 'Function' && node.properties.name === name) {
+      files.push(String(node.properties.filePath));
+    }
+  });
+  return files.sort();
+};
+
+describe('Blade render links and global view() declarations', () => {
+  const fixture = (name: string) => path.resolve(__dirname, '..', 'fixtures', name);
+
+  it('adds no render edge when the project redeclares the global view()', async () => {
+    // app/helpers.php declares a global view(), so HomeController's view('home') calls it.
+    const result = await runPipelineFromRepo(fixture('blade-helper-override-app'), () => {}, {});
+    expect(functionFiles(result, 'view')).toEqual(['app/helpers.php']);
+    expect(renderEdges(result)).toEqual([]);
+  }, 60_000);
+
+  it("keeps the render edge despite Laravel's own helper and a JavaScript view()", async () => {
+    // .gitnexusignore un-ignores vendor/, so Laravel's helpers.php is indexed too.
+    const result = await runPipelineFromRepo(fixture('blade-vendor-helpers-app'), () => {}, {});
+    expect(functionFiles(result, 'view')).toEqual([
+      'resources/js/app.js',
+      'vendor/laravel/framework/src/Illuminate/Foundation/helpers.php',
+    ]);
+    expect(renderEdges(result)).toEqual([
+      `Method:app/Http/Controllers/HomeController.php -> ${VIEWS}/home.blade.php`,
+    ]);
+  }, 60_000);
+});

@@ -7,6 +7,7 @@ import {
 import { BLADE_VIEW_REFERENCE_REASON } from '../../src/core/graph/edge-reasons.js';
 import { createKnowledgeGraph } from '../../src/core/graph/graph.js';
 import { generateId } from '../../src/lib/utils.js';
+import { SupportedLanguages } from 'gitnexus-shared';
 
 describe('extractBladeViewReferences', () => {
   it('reads the view name from each directive', () => {
@@ -270,13 +271,21 @@ describe('processBlade', () => {
 describe('processBladeViewRenders', () => {
   const VIEW = 'resources/views/home.blade.php';
   const CONTROLLER = 'app/Http/HomeController.php';
+  const HELPERS = 'app/helpers.php';
 
-  /** A graph with the view, the controller, and `helpers.php` holding `nodes`. */
-  const graphWith = (
-    nodes: Array<{ label: 'Namespace' | 'Function'; name: string; start: number; end: number }>,
-  ) => {
+  interface DeclNode {
+    label: 'Namespace' | 'Function';
+    name: string;
+    start: number;
+    end: number;
+    filePath?: string;
+    language?: string;
+  }
+
+  /** A graph with the view, the controller, and `nodes` (in `helpers.php` unless stated). */
+  const graphWith = (nodes: DeclNode[]) => {
     const graph = createKnowledgeGraph();
-    for (const filePath of [VIEW, CONTROLLER, 'app/helpers.php']) {
+    for (const filePath of [VIEW, CONTROLLER]) {
       graph.addNode({
         id: generateId('File', filePath),
         label: 'File',
@@ -284,24 +293,35 @@ describe('processBladeViewRenders', () => {
       });
     }
     for (const node of nodes) {
+      const filePath = node.filePath ?? HELPERS;
       graph.addNode({
-        id: generateId(node.label, `app/helpers.php:${node.name}:${node.start}`),
+        id: generateId(node.label, `${filePath}:${node.name}:${node.start}`),
         label: node.label,
         properties: {
           name: node.name,
-          filePath: 'app/helpers.php',
+          filePath,
           startLine: node.start,
           endLine: node.end,
+          language: node.language ?? SupportedLanguages.PHP,
         },
       });
     }
     return graph;
   };
 
-  const render = (graph: ReturnType<typeof createKnowledgeGraph>, shadowedBy?: string) =>
+  const render = (graph: ReturnType<typeof createKnowledgeGraph>, shadowedBy?: string[]) =>
     processBladeViewRenders(
       graph,
-      [{ filePath: CONTROLLER, viewName: 'home', lineNumber: 5, enclosingId: null, shadowedBy }],
+      [
+        {
+          filePath: CONTROLLER,
+          viewName: 'home',
+          lineNumber: 5,
+          enclosingId: null,
+          language: SupportedLanguages.PHP,
+          shadowedBy,
+        },
+      ],
       new Set([VIEW, CONTROLLER]),
     ).links;
 
@@ -311,7 +331,7 @@ describe('processBladeViewRenders', () => {
       { label: 'Function', name: 'view', start: 4, end: 6 },
     ]);
     // PHP names are case-insensitive: `View()` in the controller calls it too.
-    expect(render(graph, 'App\\HTTP\\View')).toBe(0);
+    expect(render(graph, ['App\\HTTP\\View', 'view'])).toBe(0);
   });
 
   it('keeps the render when no function with that qualified name exists', () => {
@@ -319,9 +339,36 @@ describe('processBladeViewRenders', () => {
       { label: 'Namespace', name: 'App\\Support', start: 2, end: 2 },
       { label: 'Function', name: 'view', start: 4, end: 6 },
     ]);
-    expect(render(graph, 'App\\Http\\view')).toBe(1);
-    // A call with no candidate (global namespace, or `\\view()`) always links.
+    expect(render(graph, ['App\\Http\\view', 'view'])).toBe(1);
+    // A facade or `Route::view` call has no candidate and always links.
     expect(render(graph)).toBe(1);
+  });
+
+  it('skips a render when the project redeclares the global helper', () => {
+    const graph = graphWith([{ label: 'Function', name: 'view', start: 4, end: 6 }]);
+    expect(render(graph, ['view'])).toBe(0);
+    expect(render(graph, ['App\\Http\\view', 'view'])).toBe(0);
+  });
+
+  it("ignores Laravel's own helper under vendor/ and functions in other languages", () => {
+    const graph = graphWith([
+      {
+        label: 'Function',
+        name: 'view',
+        start: 9,
+        end: 12,
+        filePath: 'vendor/laravel/framework/src/Illuminate/Foundation/helpers.php',
+      },
+      {
+        label: 'Function',
+        name: 'view',
+        start: 0,
+        end: 2,
+        filePath: 'resources/js/app.js',
+        language: SupportedLanguages.JavaScript,
+      },
+    ]);
+    expect(render(graph, ['App\\Http\\view', 'view'])).toBe(1);
   });
 
   it('reads the namespace of a function from the braced block around it', () => {
@@ -330,11 +377,13 @@ describe('processBladeViewRenders', () => {
       { label: 'Namespace', name: 'App\\Http', start: 2, end: 4 },
       { label: 'Function', name: 'view', start: 7, end: 7 },
     ]);
-    expect(render(closed, 'App\\Http\\view')).toBe(1);
+    expect(render(closed, ['App\\Http\\view'])).toBe(1);
+    expect(render(closed, ['view'])).toBe(0);
     const inside = graphWith([
       { label: 'Namespace', name: 'App\\Http', start: 2, end: 4 },
       { label: 'Function', name: 'view', start: 3, end: 3 },
     ]);
-    expect(render(inside, 'App\\Http\\view')).toBe(0);
+    expect(render(inside, ['App\\Http\\view'])).toBe(0);
+    expect(render(inside, ['view'])).toBe(1);
   });
 });

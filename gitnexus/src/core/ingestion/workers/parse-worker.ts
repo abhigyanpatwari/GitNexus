@@ -302,8 +302,10 @@ export interface ExtractedViewRenderCall {
   lineNumber: number;
   /** As for {@link ExtractedFetchCall.enclosingId}. */
   enclosingId?: string | null;
+  /** Language of the calling file; only its own functions can shadow the helper. */
+  language: SupportedLanguages;
   /** As for `ViewRenderSite.shadowedBy` in language-provider.ts. */
-  shadowedBy?: string;
+  shadowedBy?: string[];
 }
 
 export interface FetchWrapperDef extends FetchWrapperFacts {
@@ -3151,6 +3153,7 @@ const processFileGroupFiles = (
           viewName: site.viewName,
           lineNumber: site.lineNumber + lineOffset,
           enclosingId: requestEnclosingId(site.node),
+          language,
         };
         if (site.shadowedBy !== undefined) call.shadowedBy = site.shadowedBy;
         result.viewRenderCalls.push(call);
