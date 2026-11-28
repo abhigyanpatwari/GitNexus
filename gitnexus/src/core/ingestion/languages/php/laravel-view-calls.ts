@@ -82,9 +82,11 @@ const recordStatement = (scope: NamespaceScope, statement: SyntaxNode): void => 
     const source = match['@import.source']?.text;
     const local = match['@import.alias']?.text ?? match['@import.name']?.text;
     if (!source || !local) continue;
-    const kind = match['@import.kind']?.text;
-    if (kind === 'const') continue;
-    const target = kind === 'function' ? scope.functions : scope.classes;
+    // `symbol-kind` survives aliasing (`use function X\view as v` has kind
+    // `alias` but symbol-kind `function`), so it decides the table.
+    const symbolKind = match['@import.symbol-kind']?.text;
+    if (symbolKind === 'const') continue;
+    const target = symbolKind === 'function' ? scope.functions : scope.classes;
     target.set(local.toLowerCase(), normalize(source));
   }
 };

@@ -155,6 +155,18 @@ view('a.global-helper');
     ).toEqual(['a.global-helper']);
   });
 
+  it('treats an aliased function import as a function, not a class', () => {
+    expect(
+      extract(`<?php
+namespace App\\Http;
+use function App\\Support\\render as view;
+use function App\\Support\\reply as response;
+view('a.aliased');
+response()->view('a.aliased-response');
+`),
+    ).toEqual([]);
+  });
+
   it('skips names built at runtime and package views', () => {
     expect(
       extract(`<?php
