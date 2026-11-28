@@ -1,4 +1,4 @@
-import { describe, expect, it, vi } from 'vitest';
+import { describe, expect, it } from 'vitest';
 import {
   createEagerImportVisibility,
   createGroupedImportVisibility,
@@ -6,10 +6,11 @@ import {
   type ParsedFile,
   type ScopeId,
 } from 'gitnexus-shared';
-import { onDemandTargets } from '../../../src/core/ingestion/scope-resolution/graph-bridge/on-demand-targets.js';
+import { onDemandTargetLists } from '../../../src/core/ingestion/scope-resolution/graph-bridge/on-demand-targets.js';
 import type { ScopeResolutionIndexes } from '../../../src/core/ingestion/model/scope-resolution-indexes.js';
 
 const MODULE = 'module:App/View.swift' as ScopeId;
+const OTHER = 'module:App/Other.swift' as ScopeId;
 const importer = { filePath: 'App/View.swift', moduleScope: MODULE } as ParsedFile;
 const edge = (kind: ImportEdge['kind'], targetFile: string): ImportEdge => ({
   kind,
@@ -20,69 +21,45 @@ const edge = (kind: ImportEdge['kind'], targetFile: string): ImportEdge => ({
 const NAMESPACE = new Set<ImportEdge['kind']>(['namespace']);
 const indexesWith = (imports: ScopeResolutionIndexes['imports']) =>
   ({ imports }) as unknown as ScopeResolutionIndexes;
+const via: ImportEdge = {
+  kind: 'namespace',
+  localName: 'Mod',
+  targetExportedName: 'Mod',
+  targetFile: null,
+  groupsFiles: true,
+};
 
-describe('onDemandTargets', () => {
-  it('follows one hop among the candidates of the same import statement, and no further', () => {
-    const at = (line: number) => ({ startLine: line, startCol: 0, endLine: line, endCol: 10 });
-    const statement = (localName: string, line: number, targetFile: string): ImportEdge => ({
-      ...edge('namespace', targetFile),
-      localName,
-      atRange: at(line),
-    });
+describe('onDemandTargetLists', () => {
+  it('lists each grouped statement by its shared array, then the per-file targets once', () => {
+    const modList = ['Mod/A.swift', 'Mod/B.swift'];
+    const restList = ['Mod/C.swift', 'Mod/D.swift'];
     const indexes = indexesWith(
-      createEagerImportVisibility(
+      createGroupedImportVisibility(
         new Map([
           [
             MODULE,
             [
-              statement('Mod', 1, 'Mod/Alias.swift'),
-              statement('Mod', 1, 'Mod/Target.swift'),
-              statement('Mod', 1, 'Mod/Further.swift'),
-              statement('Other', 2, 'Other/Elsewhere.swift'),
+              { via, targetFiles: modList },
+              edge('namespace', 'Mod/Mod.swift'),
+              { via: { ...via }, targetFiles: restList },
+              edge('namespace', 'Mod/Mod.swift'),
+              edge('named', 'Mod/Named.swift'),
             ],
           ],
+          [OTHER, [{ via: { ...via }, targetFiles: modList }]],
         ]),
       ),
     );
-    const follow = vi.fn((kept: string) =>
-      kept === 'Mod/Alias.swift'
-        ? (candidate: string) => candidate !== 'Mod/Alias.swift'
-        : kept === 'Mod/Target.swift'
-          ? () => true
-          : undefined,
-    );
-    const kept = onDemandTargets(
-      importer,
-      indexes,
-      NAMESPACE,
-      (file) => file === 'Mod/Alias.swift',
-      follow,
-    );
-    // Alias.swift's predicate accepts every other file of its own statement,
-    // not the other statement's; Target.swift, added by the hop, is not
-    // followed again.
-    expect([...kept].sort()).toEqual(['Mod/Alias.swift', 'Mod/Further.swift', 'Mod/Target.swift']);
-    expect(follow.mock.calls.map(([file]) => file)).toEqual(['Mod/Alias.swift']);
+    const lists = onDemandTargetLists(importer, indexes, NAMESPACE);
+    expect(lists).toEqual([modList, restList, ['Mod/Mod.swift']]);
+    // The same array for every importer of the list: a provider can index it
+    // once.
+    expect(lists[0]).toBe(modList);
+    const other = { filePath: 'App/Other.swift', moduleScope: OTHER } as ParsedFile;
+    expect(onDemandTargetLists(other, indexes, NAMESPACE)[0]).toBe(lists[0]);
   });
 
-  it('walks the statements once when no kept target asks to be followed', () => {
-    const forEachTarget = vi.fn(
-      (scope: ScopeId, visit: (file: string, via: ImportEdge) => void) => {
-        if (scope === MODULE) visit('Mod/A.swift', edge('namespace', 'Mod/A.swift'));
-      },
-    );
-    const kept = onDemandTargets(
-      importer,
-      { imports: { forEachTarget } } as unknown as ScopeResolutionIndexes,
-      NAMESPACE,
-      () => true,
-      () => undefined,
-    );
-    expect([...kept]).toEqual(['Mod/A.swift']);
-    expect(forEachTarget).toHaveBeenCalledTimes(1);
-  });
-
-  it('keeps the targets the predicate selects, of the given kinds only', () => {
+  it('lists per-file targets of the given kinds only, without repeats', () => {
     const indexes = indexesWith(
       createEagerImportVisibility(
         new Map([
@@ -92,46 +69,32 @@ describe('onDemandTargets', () => {
               edge('namespace', 'Mod/A.swift'),
               edge('namespace', 'Mod/B.swift'),
               edge('named', 'Mod/C.swift'),
+              edge('namespace', 'Mod/A.swift'),
             ],
           ],
         ]),
       ),
     );
-    expect(onDemandTargets(importer, indexes, NAMESPACE, (file) => file !== 'Mod/B.swift')).toEqual(
-      new Set(['Mod/A.swift']),
-    );
+    expect(onDemandTargetLists(importer, indexes, NAMESPACE)).toEqual([
+      ['Mod/A.swift', 'Mod/B.swift'],
+    ]);
   });
 
-  it('asks the predicate once per distinct target, also across statements and groups', () => {
-    const via: ImportEdge = {
-      kind: 'namespace',
-      localName: 'Mod',
-      targetExportedName: 'Mod',
+  it('reads nameless wildcard targets file by file: they are never a statement', () => {
+    const wildcard: ImportEdge = {
+      kind: 'wildcard-expanded',
+      localName: '',
+      targetExportedName: '',
       targetFile: null,
-      groupsFiles: true,
     };
     const indexes = indexesWith(
       createGroupedImportVisibility(
-        new Map([
-          [
-            MODULE,
-            [
-              { via, targetFiles: ['Mod/A.swift', 'Mod/B.swift'] },
-              edge('namespace', 'Mod/A.swift'),
-              { via: { ...via }, targetFiles: ['Mod/B.swift', 'Mod/C.swift'] },
-            ],
-          ],
-        ]),
+        new Map([[MODULE, [{ via: wildcard, targetFiles: ['Pkg/A.java', 'Pkg/B.java'] }]]]),
       ),
     );
-    const keep = vi.fn((_file: string) => true);
-    expect(onDemandTargets(importer, indexes, NAMESPACE, keep)).toEqual(
-      new Set(['Mod/A.swift', 'Mod/B.swift', 'Mod/C.swift']),
-    );
-    expect(keep.mock.calls.map(([file]) => file)).toEqual([
-      'Mod/A.swift',
-      'Mod/B.swift',
-      'Mod/C.swift',
-    ]);
+    expect(
+      onDemandTargetLists(importer, indexes, new Set<ImportEdge['kind']>(['wildcard-expanded'])),
+    ).toEqual([['Pkg/A.java', 'Pkg/B.java']]);
+    expect(onDemandTargetLists(importer, indexes, NAMESPACE)).toEqual([]);
   });
 });

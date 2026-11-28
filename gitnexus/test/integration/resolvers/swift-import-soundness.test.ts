@@ -96,10 +96,6 @@ const DOCUMENTED_DROPS: ReadonlyMap<string, string> = new Map([
     'fanout: documented drops|App/Inferred.swift|Drop/Runner.swift',
     'type-body member reached through a value of inferred type',
   ],
-  [
-    'fanout: documented drops|App/CrossImportAlias.swift|Core/Money.swift',
-    'alias to a type of another import statement; the hop stays within one statement',
-  ],
   ...['InheritedLocal', 'InheritedParam', 'InheritedInside'].map(
     (importer) =>
       [

@@ -760,9 +760,8 @@ describe.skipIf(!swiftAvailable)('swiftOnDemandImportTargets fails open', () => 
   const indexesFor = (targets: readonly string[]) =>
     ({
       imports: {
-        forEachTarget: (_scope: string, visit: (file: string, via: { kind: string }) => void) => {
-          for (const file of targets) visit(file, { kind: 'namespace' });
-        },
+        statementsAt: () => targets.map((file) => ({ kind: 'namespace', targetFile: file })),
+        groupTargets: () => undefined,
       },
     }) as unknown as ScopeResolutionIndexes;
 

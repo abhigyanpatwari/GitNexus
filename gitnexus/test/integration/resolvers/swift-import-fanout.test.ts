@@ -219,14 +219,6 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
     expect(edges('ACCESSES', 'App/NestedAlias.swift')).toEqual([]);
   });
 
-  it('drops the type behind a typealias to a type of another import; no edge records it', () => {
-    expect(importTargets(result()).get('App/CrossImportAlias.swift')).toEqual([
-      'Facade/Cash.swift',
-    ]);
-    expect(edges('CALLS', 'App/CrossImportAlias.swift')).toEqual([]);
-    expect(edges('ACCESSES', 'App/CrossImportAlias.swift')).toEqual([]);
-  });
-
   it('drops an unlabelled extension subscript used through a type the importer never writes', () => {
     expect(importTargets(result()).get('App/UnlabelledSubscript.swift')).toEqual([
       'Drop/Label.swift',
@@ -252,6 +244,17 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
   it('drops a standard-operator overload used through a literal; no edge records it', () => {
     expect(importTargets(result()).get('App/LiteralOp.swift')).toBeUndefined();
     expect(edges('CALLS', 'App/LiteralOp.swift')).toEqual([]);
+  });
+
+  it('keeps the type behind a typealias to a type of another import', () => {
+    // No CALLS or ACCESSES edge records the use: the IMPORTS edge is the
+    // only graph evidence that the importer depends on `Money`.
+    expect(importTargets(result()).get('App/CrossImportAlias.swift')).toEqual([
+      'Core/Money.swift',
+      'Facade/Cash.swift',
+    ]);
+    expect(edges('CALLS', 'App/CrossImportAlias.swift')).toEqual([]);
+    expect(edges('ACCESSES', 'App/CrossImportAlias.swift')).toEqual([]);
   });
 
   it('drops a top-level standard-operator overload; no edge records it', () => {

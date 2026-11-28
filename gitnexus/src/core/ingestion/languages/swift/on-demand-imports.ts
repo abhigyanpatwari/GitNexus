@@ -17,10 +17,14 @@
  *     `callAsFunction` or a standard-operator overload (or nothing), by
  *     spelling the extended type;
  *   - a type the importer reaches through a top-level `typealias` of another
- *     file of the same import: once the alias's file is kept, every file of
- *     that import declaring a type the alias names at top level is kept too.
+ *     candidate file: once the alias's file is kept, every candidate file of
+ *     the importer (of any of its `import` statements) declaring a type the
+ *     alias names at top level is kept too.
  * The answer for a pair depends on the importer and the target, and, through
- * that one alias hop, on the alias's file; nothing else. A target without
+ * that one alias hop, on the alias's file; nothing else. Each grouped module
+ * list is indexed by name once per run and shared by its importers, so an
+ * importer costs one lookup per name it uses and list, not one test per
+ * candidate file. A target without
  * facts, or whose declarations the facts do not fully model (a parse error
  * that can hide declarations, an unknown declaration form, a failure while
  * gathering), is kept for every importer. Finalized imports, and so name
@@ -59,8 +63,6 @@
  *     `Svc.Model.shared`); an alias in a file whose declarations are unknown;
  *     an alias to a type nested in an extension in another file
  *     (`typealias Bar = Outer.Inner`, `Inner` declared in `extension Outer`);
- *     an alias to a type of another imported module or another import
- *     statement (`typealias Cash = Money` in `Facade`, `Money` in `Core`);
  *     and the extension files of the aliased type (`Bar(x: 1)` with
  *     `init(x:)` declared in `extension Foo`);
  *   - a name the importer writes only inside a parse error the grammar keeps
@@ -70,7 +72,7 @@
 
 import type { ImportEdge, ParsedFile } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { onDemandTargets } from '../../scope-resolution/graph-bridge/on-demand-targets.js';
+import { onDemandTargetLists } from '../../scope-resolution/graph-bridge/on-demand-targets.js';
 import { readSwiftNameFacts, type SwiftNameFacts } from './name-facts.js';
 
 /** The edge kind of `import X`; `import struct X.Y` is `named` and always kept. */
@@ -83,7 +85,8 @@ function meets(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
   return false;
 }
 
-/** Does a file with `uses` reach anything a file with `declares` declares? */
+/** Does a file with `uses` reach anything a file with `declares` declares?
+ *  The rule the list index below answers for many files at once. */
 export function swiftReaches(
   uses: NonNullable<SwiftNameFacts['uses']>,
   declares: NonNullable<SwiftNameFacts['declares']>,
@@ -97,8 +100,76 @@ export function swiftReaches(
   );
 }
 
+type FilesByName = Map<string, string[]>;
+
+/** One candidate list, indexed by the names that reach its files. */
+interface ListIndex {
+  /** Files without known declarations: kept for every importer. */
+  readonly unknown: readonly string[];
+  /** Reached by an identifier: top-level names, extended types, extension
+   *  members. */
+  readonly byId: FilesByName;
+  /** Reached by an implicit member: statics and enum cases. */
+  readonly byImplicit: FilesByName;
+  /** Reached by an operator token: custom operators. */
+  readonly byOp: FilesByName;
+  /** Top-level names only, for the alias hop. */
+  readonly byTop: FilesByName;
+  /** The names each alias file's top-level `typealias`es stand for. */
+  readonly aliasOf: ReadonlyMap<string, ReadonlySet<string>>;
+}
+
+function addAll(index: FilesByName, names: ReadonlySet<string>, file: string): void {
+  for (const name of names) {
+    const files = index.get(name);
+    if (files === undefined) index.set(name, [file]);
+    else if (files[files.length - 1] !== file) files.push(file);
+  }
+}
+
+function indexList(
+  list: readonly string[],
+  declaresOf: (file: string) => SwiftNameFacts['declares'],
+): ListIndex {
+  const unknown: string[] = [];
+  const byId: FilesByName = new Map();
+  const byImplicit: FilesByName = new Map();
+  const byOp: FilesByName = new Map();
+  const byTop: FilesByName = new Map();
+  const aliasOf = new Map<string, ReadonlySet<string>>();
+  for (const file of new Set(list)) {
+    const declares = declaresOf(file);
+    if (declares === undefined) {
+      unknown.push(file);
+      continue;
+    }
+    addAll(byId, declares.top, file);
+    addAll(byId, declares.extTypes, file);
+    addAll(byId, declares.ext, file);
+    addAll(byImplicit, declares.statics, file);
+    addAll(byOp, declares.ops, file);
+    addAll(byTop, declares.top, file);
+    if (declares.aliasOf.size > 0) aliasOf.set(file, declares.aliasOf);
+  }
+  return { unknown, byId, byImplicit, byOp, byTop, aliasOf };
+}
+
+// A grouped list is the same array for every importer of a module: index it
+// once per run (one `indexes` per run), and only while that run is alive.
+const listIndexes = new WeakMap<object, WeakMap<readonly string[], ListIndex>>();
+
+function keepAll(kept: Set<string>, files: readonly string[] | undefined): void {
+  if (files !== undefined) for (const file of files) kept.add(file);
+}
+
+function lookUp(kept: Set<string>, index: FilesByName, names: ReadonlySet<string>): void {
+  for (const name of names) keepAll(kept, index.get(name));
+}
+
 /** `ScopeResolver.onDemandImportTargets` for Swift. Undefined (keep every
- * edge) when the importer carries no usable name facts. */
+ * edge) when the importer carries no usable name facts. The cost per
+ * importer is one lookup per name it uses and candidate list, not one test
+ * per candidate file. */
 export function swiftOnDemandImportTargets(
   parsed: ParsedFile,
   indexes: ScopeResolutionIndexes,
@@ -106,27 +177,33 @@ export function swiftOnDemandImportTargets(
 ): ReadonlySet<string> | undefined {
   const uses = readSwiftNameFacts(parsed)?.uses;
   if (uses === undefined) return undefined;
+  let byList = listIndexes.get(indexes);
+  if (byList === undefined) listIndexes.set(indexes, (byList = new WeakMap()));
   const declaresOf = (file: string) => {
     const target = parsedFileOf(file);
     return target === undefined ? undefined : readSwiftNameFacts(target)?.declares;
   };
-  return onDemandTargets(
-    parsed,
-    indexes,
-    KINDS,
-    (targetFile) => {
-      const declares = declaresOf(targetFile);
-      return declares === undefined || swiftReaches(uses, declares);
-    },
-    // One alias hop: a kept file's `typealias Bar = Foo` also keeps the files
-    // of the same import that declare `Foo` at top level.
-    (keptFile) => {
-      const aliasOf = declaresOf(keptFile)?.aliasOf;
-      if (aliasOf === undefined || aliasOf.size === 0) return undefined;
-      return (candidate) => {
-        const top = declaresOf(candidate)?.top;
-        return top !== undefined && meets(top, aliasOf);
-      };
-    },
-  );
+  const lists = onDemandTargetLists(parsed, indexes, KINDS).map((list) => {
+    let index = byList.get(list);
+    if (index === undefined) byList.set(list, (index = indexList(list, declaresOf)));
+    return index;
+  });
+  const kept = new Set<string>();
+  for (const index of lists) {
+    keepAll(kept, index.unknown);
+    lookUp(kept, index.byId, uses.ids);
+    lookUp(kept, index.byImplicit, uses.implicit);
+    lookUp(kept, index.byOp, uses.ops);
+  }
+  // One alias hop: a kept file's `typealias Bar = Foo` also keeps the
+  // candidate files that declare `Foo` at top level, in any of the
+  // importer's lists. Files kept this way are not followed again.
+  const extra = new Set<string>();
+  for (const file of kept)
+    for (const aliased of lists) {
+      const names = aliased.aliasOf.get(file);
+      if (names !== undefined) for (const index of lists) lookUp(extra, index.byTop, names);
+    }
+  for (const file of extra) kept.add(file);
+  return kept;
 }
