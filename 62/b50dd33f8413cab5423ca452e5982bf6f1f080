@@ -1,0 +1,39 @@
+gitnexus/src/core/group/extractors/thrift-extractor.ts
+  s_93ee8e19c3dc97::t_7823a1ac2cf231 358-359
+gitnexus/src/core/group/extractors/thrift-patterns/java.ts
+  s_49b0db064966f4::t_71157d399ca215 12-28,31-32,83-84,92,94-95,135-136,138-140,145-149,172-175,180-181,187,193-196,198-248,254-255,257,260-262,266-268,270,278,283-295,298,303-304
+gitnexus/test/unit/group/thrift-extractor.test.ts
+  s_93ee8e19c3dc97::t_8a4068b845aea0 239-243,250-253
+gitnexus/tools/compiler-conformance/java/spring-projects/fixtures/group-contracts/thrift/cases.json
+  s_93ee8e19c3dc97::t_3467e128aab4ce 528-581,631-781
+gitnexus/tools/compiler-conformance/java/spring-projects/fixtures/group-contracts/thrift/java-thrift-consumer-without-idl-emits-weak/src/main/java/example/BillingWorkflow.java
+  s_93ee8e19c3dc97::t_5ec9746dd74519 5-8,13-24
+gitnexus/tools/compiler-conformance/java/spring-projects/fixtures/group-contracts/thrift/java-thrift-consumers-from-annotated-client-fields/idl/order.thrift
+  s_93ee8e19c3dc97::t_e8e18cf6b16c39 5
+gitnexus/tools/compiler-conformance/java/spring-projects/fixtures/group-contracts/thrift/java-thrift-consumers-from-annotated-client-fields/src/main/java/example/BillingWorkflow.java
+  s_93ee8e19c3dc97::t_6778ca3960ecf6 3-4,12-19,24-67
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "62b50dd33f8413cab5423ca452e5982bf6f1f080",
+  "prompts": {},
+  "sessions": {
+    "s_49b0db064966f4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a0d397-6e31-7cc0-883c-144c09687cea",
+        "model": "unknown"
+      },
+      "human_author": "Abhinav Pandey <abhinavpandey1230@gmail.com>"
+    },
+    "s_93ee8e19c3dc97": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a22283-8cfa-7022-9458-6a471fce3f38",
+        "model": "unknown"
+      },
+      "human_author": "Abhinav Pandey <abhinavpandey1230@gmail.com>"
+    }
+  }
+}
