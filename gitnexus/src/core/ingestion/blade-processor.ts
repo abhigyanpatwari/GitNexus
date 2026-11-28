@@ -109,6 +109,29 @@ const skipQuoted = (text: string, i: number): number => {
   return Math.min(j + 1, text.length);
 };
 
+interface ArgumentScan {
+  args: string[];
+  current: string;
+  depth: number;
+}
+
+/** Feed one code character to the scan; true when it closes the argument list. */
+const stepArgument = (scan: ArgumentScan, ch: string): boolean => {
+  if (scan.depth === 0 && CLOSERS.includes(ch)) {
+    scan.args.push(scan.current.trim());
+    return true;
+  }
+  if (scan.depth === 0 && ch === ',') {
+    scan.args.push(scan.current.trim());
+    scan.current = '';
+    return false;
+  }
+  if (OPENERS.includes(ch)) scan.depth++;
+  else if (CLOSERS.includes(ch)) scan.depth--;
+  scan.current += ch;
+  return false;
+};
+
 /**
  * Walk a directive's arguments, starting just after its `(`, splitting on
  * the commas that are not inside brackets, quotes or PHP comments, so
@@ -117,31 +140,21 @@ const skipQuoted = (text: string, i: number): number => {
  * null when it is missing.
  */
 const scanArguments = (text: string, start: number): { args: string[]; end: number } | null => {
-  const args: string[] = [];
-  let depth = 0;
-  let current = '';
+  const scan: ArgumentScan = { args: [], current: '', depth: 0 };
   let i = start;
   while (i < text.length) {
-    const ch = text[i];
     const quoted = skipQuoted(text, i);
-    const comment = quoted === -1 ? skipPhpComment(text, i) : -1;
-    if (quoted !== -1 || comment !== -1) {
-      if (quoted !== -1) current += text.slice(i, quoted);
-      i = Math.max(quoted, comment);
+    if (quoted !== -1) {
+      scan.current += text.slice(i, quoted);
+      i = quoted;
       continue;
     }
-    if (CLOSERS.includes(ch) && depth === 0) {
-      args.push(current.trim());
-      return { args, end: i + 1 };
+    const comment = skipPhpComment(text, i);
+    if (comment !== -1) {
+      i = comment;
+      continue;
     }
-    if (ch === ',' && depth === 0) {
-      args.push(current.trim());
-      current = '';
-    } else {
-      if (OPENERS.includes(ch)) depth++;
-      else if (CLOSERS.includes(ch)) depth--;
-      current += ch;
-    }
+    if (stepArgument(scan, text[i])) return { args: scan.args, end: i + 1 };
     i++;
   }
   return null;
