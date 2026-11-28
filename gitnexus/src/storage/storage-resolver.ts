@@ -866,15 +866,24 @@ export const requireDeletableStoragePath = async (entry: {
   return actualStoragePath;
 };
 
+const NON_WRITABLE_ERRNO_CODES = new Set(['EPERM', 'EACCES', 'EROFS']);
+
+const getErrnoCode = (err: unknown): string | undefined =>
+  err && typeof err === 'object' && 'code' in err && typeof err.code === 'string'
+    ? err.code
+    : undefined;
+
+const isNonWritableFsError = (err: unknown): boolean => {
+  const code = getErrnoCode(err);
+  return code !== undefined && NON_WRITABLE_ERRNO_CODES.has(code);
+};
+
 export class StorageNotWritableError extends Error {
   readonly targetDir: string;
   readonly osCode?: string;
 
   constructor(targetDir: string, cause: unknown) {
-    const osCode =
-      cause && typeof cause === 'object' && 'code' in cause && typeof cause.code === 'string'
-        ? cause.code
-        : undefined;
+    const osCode = getErrnoCode(cause);
     const codeTag = osCode ? ` (${osCode})` : '';
     super(
       `Index storage directory is not writable: ${targetDir}${codeTag}. ` +
@@ -893,7 +902,10 @@ const probeExistingDirWritable = async (dir: string): Promise<void> => {
   try {
     handle = await fsp.open(probePath, 'wx');
   } catch (err) {
-    throw new StorageNotWritableError(dir, err);
+    if (isNonWritableFsError(err)) {
+      throw new StorageNotWritableError(dir, err);
+    }
+    throw err;
   } finally {
     if (handle) await handle.close().catch(() => undefined);
     await fsp.unlink(probePath).catch(() => undefined);
@@ -913,7 +925,7 @@ const findNearestExistingDir = async (startDir: string): Promise<string> => {
       if (!isMissingFilesystemError(err)) throw err;
       const parent = path.dirname(current);
       if (parent === current) {
-        throw new StorageNotWritableError(startDir, err);
+        throw err;
       }
       current = parent;
     }
@@ -926,12 +938,9 @@ const findNearestExistingDir = async (startDir: string): Promise<string> => {
  */
 export const probeStoragePathWritable = async (storagePath: string): Promise<void> => {
   const resolved = validateConfiguredStoragePath(storagePath);
+  let stat: fs.Stats;
   try {
-    const stat = await fsp.stat(resolved);
-    if (!stat.isDirectory()) {
-      throw new InvalidStoragePathError(`Index storage path is not a directory: ${resolved}`);
-    }
-    await probeExistingDirWritable(resolved);
+    stat = await fsp.stat(resolved);
   } catch (err) {
     if (!isMissingFilesystemError(err)) throw err;
     const ancestor = await findNearestExistingDir(path.dirname(resolved));
@@ -939,13 +948,21 @@ export const probeStoragePathWritable = async (storagePath: string): Promise<voi
     try {
       tempDir = await fsp.mkdtemp(path.join(ancestor, '.gitnexus-write-probe-'));
     } catch (mkErr) {
-      throw new StorageNotWritableError(ancestor, mkErr);
+      if (isNonWritableFsError(mkErr)) {
+        throw new StorageNotWritableError(ancestor, mkErr);
+      }
+      throw mkErr;
     } finally {
       if (tempDir) {
         await fsp.rm(tempDir, { recursive: true, force: true }).catch(() => undefined);
       }
     }
+    return;
   }
+  if (!stat.isDirectory()) {
+    throw new InvalidStoragePathError(`Index storage path is not a directory: ${resolved}`);
+  }
+  await probeExistingDirWritable(resolved);
 };
 
 /** Ensure a selected index directory is usable before an analysis takes its lock. */
@@ -954,7 +971,10 @@ export const ensureStoragePathWritable = async (storagePath: string): Promise<vo
   try {
     await fsp.mkdir(resolved, { recursive: true });
   } catch (err) {
-    throw new StorageNotWritableError(resolved, err);
+    if (isNonWritableFsError(err)) {
+      throw new StorageNotWritableError(resolved, err);
+    }
+    throw err;
   }
   const stat = await fsp.stat(resolved);
   if (!stat.isDirectory()) {

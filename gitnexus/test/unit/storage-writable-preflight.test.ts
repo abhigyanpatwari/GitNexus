@@ -116,4 +116,45 @@ describe('probeStoragePathWritable (mocked fs)', () => {
 
     await expect(probeStoragePathWritable(target)).resolves.toBeUndefined();
   });
+
+  it('treats EROFS as StorageNotWritableError', async () => {
+    const target = path.resolve('/repo/.gitnexus');
+    const erofs = Object.assign(new Error('EROFS: read-only file system'), { code: 'EROFS' });
+    fsMocks.stat.mockResolvedValueOnce({ isDirectory: () => true });
+    fsMocks.open.mockRejectedValueOnce(erofs);
+
+    const err = await probeStoragePathWritable(target).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StorageNotWritableError);
+    expect((err as StorageNotWritableError).osCode).toBe('EROFS');
+  });
+
+  it.each([
+    ['ENOSPC', Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' })],
+    ['ENOENT', Object.assign(new Error('ENOENT: dir removed concurrently'), { code: 'ENOENT' })],
+    ['EEXIST', Object.assign(new Error('EEXIST: file already exists'), { code: 'EEXIST' })],
+    ['no-code EPERM text', new Error('EPERM in message only without errno code')],
+  ])(
+    'rethrows %s from open instead of wrapping as StorageNotWritableError',
+    async (_label, rawErr) => {
+      const target = path.resolve('/repo/.gitnexus');
+      fsMocks.stat.mockResolvedValueOnce({ isDirectory: () => true });
+      fsMocks.open.mockRejectedValueOnce(rawErr);
+
+      const err = await probeStoragePathWritable(target).catch((e: unknown) => e);
+      expect(err).toBe(rawErr);
+      expect(err).not.toBeInstanceOf(StorageNotWritableError);
+    },
+  );
+
+  it('rethrows ENOSPC from mkdtemp on missing target instead of wrapping as StorageNotWritableError', async () => {
+    const ancestor = path.resolve('/repo');
+    const target = path.join(ancestor, '.gitnexus');
+    const enospc = Object.assign(new Error('ENOSPC: no space left on device'), { code: 'ENOSPC' });
+    fsMocks.stat.mockRejectedValueOnce(enoent()).mockResolvedValueOnce({ isDirectory: () => true });
+    fsMocks.mkdtemp.mockRejectedValueOnce(enospc);
+
+    const err = await probeStoragePathWritable(target).catch((e: unknown) => e);
+    expect(err).toBe(enospc);
+    expect(err).not.toBeInstanceOf(StorageNotWritableError);
+  });
 });
