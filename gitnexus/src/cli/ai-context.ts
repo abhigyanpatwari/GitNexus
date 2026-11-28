@@ -567,10 +567,33 @@ function mapInstructionProse(
   );
 }
 
+// A kept header can spell a checkout name and an author note in exactly the same
+// Markdown bytes. Save the witnessed name only when a portable selector would
+// remove the evidence needed to distinguish them on a subsequent refresh.
+const RETAINED_HEADER_NAME =
+  /\r?\n<!-- gitnexus:header-name ([A-Za-z0-9+/]+={0,2}) -->(?=\r?\n<!-- gitnexus:end -->$)/;
+
+function rememberHeaderName(section: string, name: string): string {
+  const encoded = Buffer.from(name, 'utf8').toString('base64');
+  return section
+    .replace(RETAINED_HEADER_NAME, '')
+    .replace(
+      /(\r?\n)(<!-- gitnexus:end -->)$/,
+      (_match, eol, end) => `${eol}<!-- gitnexus:header-name ${encoded} -->${eol}${end}`,
+    );
+}
+
 /** Old headers wrote registry names literally between stars, including names containing **. */
-function headerProject(source: string, initial: string, section: string): string {
-  if (!source.slice(initial.length).includes('**')) return initial;
+function headerProject(source: string, initial: string, section: string) {
+  if (!source.slice(initial.length).includes('**')) return { project: initial, remember: false };
   const boundary = /^(?:[ \t(]|[.!?;:](?:\s|$)|$)/u;
+  const matchesHeader = (candidate: string) =>
+    source.startsWith(candidate) && boundary.test(source.slice(candidate.length));
+  const recorded = RETAINED_HEADER_NAME.exec(section)?.[1];
+  if (recorded) {
+    const project = '**' + Buffer.from(recorded, 'base64').toString('utf8') + '**';
+    if (matchesHeader(project)) return { project, remember: true };
+  }
   let project = initial;
   // An unmatched closing delimiter belongs to the literal name. An opening
   // delimiter, e.g. "and keep **this note**", belongs to the user's prose.
@@ -591,7 +614,7 @@ function headerProject(source: string, initial: string, section: string): string
         const end = at + stars[0].length;
         if (
           at >= project.length &&
-          /[^\s\\]/u.test(source[at - 1]) &&
+          /[^\s\\/]/u.test(source[at - 1]) &&
           boundary.test(source.slice(end))
         )
           project = source.slice(0, end);
@@ -601,17 +624,19 @@ function headerProject(source: string, initial: string, section: string): string
   // A serialized stock selector retains the exact spelling even if the
   // name contains balanced emphasis. An explicit sibling only qualifies if
   // its complete literal also matches the header, including its boundary.
+  let witnessed: string | undefined;
+  let hasPortable = false;
   const consider = (literal: string | undefined) => {
     if (!literal) return;
     try {
       const name = JSON.parse(literal) as string;
+      if (name === '<path>') {
+        hasPortable = true;
+        return;
+      }
       const candidate = '**' + name + '**';
-      if (
-        candidate.length > project.length &&
-        source.startsWith(candidate) &&
-        boundary.test(source.slice(candidate.length))
-      )
-        project = candidate;
+      if (matchesHeader(candidate) && candidate.length > (witnessed?.length ?? 0))
+        witnessed = candidate;
     } catch {
       // A manually edited non-JSON value cannot establish the previous alias.
     }
@@ -630,23 +655,35 @@ function headerProject(source: string, initial: string, section: string): string
     }
     return line;
   });
-  return project;
+  // A portable example has already lost its old name. Any shorter literal
+  // still present can be an explicitly selected sibling of that checkout.
+  if (hasPortable && witnessed === initial && project !== initial) witnessed = undefined;
+  return {
+    project: witnessed ?? project,
+    remember: witnessed !== undefined && (witnessed !== initial || witnessed !== project),
+  };
 }
 
 /** The counts can wrap; match their original spelling starting at the first live header. */
 function instructionHeader(section: string) {
   let header:
-    | { match: [string, string, string, string | undefined]; before: string; after: string }
+    | {
+        match: [string, string, string, string | undefined];
+        before: string;
+        after: string;
+        remember: boolean;
+      }
     | undefined;
   mapInstructionProse(section, (line, offset) => {
     const match = !header && STATS_LINE_PATTERN.exec(line);
     if (match) {
       const prefix = match[1];
-      const project = headerProject(line.slice(prefix.length + 1), match[2], section);
+      const { project, remember } = headerProject(line.slice(prefix.length + 1), match[2], section);
       const projectEnd = offset + prefix.length + 1 + project.length;
       const counts = STATS_COUNTS_PATTERN.exec(section.slice(projectEnd))?.[0];
       const end = projectEnd + (counts?.length ?? 0);
       header = {
+        remember,
         match: [section.slice(offset, end), prefix, project, counts],
         before: section.slice(0, offset),
         after: section.slice(end),
@@ -845,6 +882,7 @@ async function upsertGitNexusSection(
       }
       const previousName = header?.match[2].slice(2, -2);
       updatedSection = refreshKeptMcpSelectors(updatedSection, previousName);
+      if (header?.remember) updatedSection = rememberHeaderName(updatedSection, projectName);
       // Background refreshes preserve count-only changes in lean blocks (#2907).
       if (comparable(updatedSection) === comparable(existingSection)) {
         return repairLineEndings();
@@ -1229,7 +1267,8 @@ export async function refreshBaseRefLine(
     const block = content.substring(startIdx, blockEnd);
     // Use the managed header as evidence of the former generated alias.
     // Explicit cross-repo references and blocks without a header stay scoped as written.
-    const previousName = instructionHeader(block)?.match[2].slice(2, -2);
+    const header = instructionHeader(block);
+    const previousName = header?.match[2].slice(2, -2);
     let needsCheckoutGuidance = false;
     const reviewSelector = (selector?: string) => {
       if (previousName === undefined) return selector;
@@ -1262,6 +1301,8 @@ export async function refreshBaseRefLine(
         (_match, marker, eol) => `${marker}${eol}${MCP_CHECKOUT_GUIDANCE}${eol}`,
       );
     }
+    if (header?.remember && previousName !== undefined)
+      newBlock = rememberHeaderName(newBlock, previousName);
     if (newBlock === block) continue;
     const newContent = content.substring(0, startIdx) + newBlock + content.substring(blockEnd);
     try {

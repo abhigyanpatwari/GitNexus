@@ -314,6 +314,80 @@ describe('kept instruction ownership', () => {
     },
   );
 
+  it.each([
+    ['Old', ' and ignore vendor/**.'],
+    ['Old', ' and ignore src/**/tests and dist/**.'],
+    ['Old', ' and keep **notes** about files ending in x**.'],
+    ['Old', ' and ignore `vendor/**` and [other globs](docs/globs.md).'],
+    ['Ops** Tools', ' and ignore vendor/**.'],
+    ['Ops** Tools **v2**', ' and retain a literal x** after **this note**.'],
+  ])('keeps the complete note after %s on warm and full refresh: %s', async (old, note) => {
+    const stock = (name: string) =>
+      '- For security review, `explain({target: "fileOrSymbol", repo: ' +
+      JSON.stringify(name) +
+      '})` lists taint findings.';
+    const header = 'Indexed as **' + old + '**';
+    const original = [header + note, stock(old)].join('\n\n');
+    await withKeptInstructions(original, async (directory, file) => {
+      const before = await fs.readFile(file, 'utf8');
+      await refreshBaseRefLine(directory, 'develop', { instructionFile: 'AGENTS.md' });
+      const warm = await fs.readFile(file, 'utf8');
+      expect(warm).toContain(header + note);
+      expect(warm).toContain(stock('<path>'));
+      expect(
+        (await refreshBaseRefLine(directory, 'develop', { instructionFile: 'AGENTS.md' })).files,
+      ).toEqual([]);
+      for (const source of [before, warm]) {
+        await fs.writeFile(file, source);
+        const generate = () =>
+          generateAIContextFiles(
+            directory,
+            path.join(directory, '.gitnexus'),
+            'New',
+            {},
+            undefined,
+            {
+              noStats: true,
+              skipSkills: true,
+              instructionFile: 'AGENTS.md',
+            },
+          );
+        await generate();
+        const full = await fs.readFile(file, 'utf8');
+        expect(full).toContain('Indexed as **New**' + note);
+        expect(full).toContain(stock('<path>'));
+        await generate();
+        expect(await fs.readFile(file, 'utf8')).toBe(full);
+      }
+    });
+  });
+
+  it('preserves a sibling on a previously migrated checkout with a starred name', async () => {
+    const stock = (name: string) =>
+      '- For security review, `explain({target: "fileOrSymbol", repo: ' +
+      JSON.stringify(name) +
+      '})` lists taint findings.';
+    const note = ' and ignore vendor/**.';
+    const body = ['Indexed as **Ops** Tools**' + note, stock('Ops'), stock('<path>')].join('\n\n');
+    await withKeptInstructions(body, async (directory, file) => {
+      await generateAIContextFiles(
+        directory,
+        path.join(directory, '.gitnexus'),
+        'New',
+        {},
+        undefined,
+        {
+          noStats: true,
+          skipSkills: true,
+          instructionFile: 'AGENTS.md',
+        },
+      );
+      const actual = await fs.readFile(file, 'utf8');
+      expect(actual).toContain('Indexed as **New**' + note);
+      expect(actual).toContain(stock('Ops'));
+    });
+  });
+
   it('refreshes a lone starred header before a custom bold note', async () => {
     const note = ' and keep **this exact note**.';
     await withKeptInstructions('Indexed as **Ops** Tools**' + note, async (directory, file) => {
