@@ -11,6 +11,9 @@ class Session:
     async def __aexit__(self, exc_type, exc_value, traceback):
         await self.close()
 
+    def add_listener(self, listener):
+        self.listener = listener
+
 
 def open_session() -> Session:
     return Session()
