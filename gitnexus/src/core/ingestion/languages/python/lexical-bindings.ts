@@ -11,6 +11,7 @@ import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/as
 import { splitImportStatement } from './import-decomposer.js';
 import { interpretPythonImport } from './interpret.js';
 import { reconcilePythonImportClaims, type PythonImportClaim } from './import-claims.js';
+import { pythonSelfReturnClassName } from './receiver-binding.js';
 
 const COMPREHENSIONS = new Set([
   'list_comprehension',
@@ -481,8 +482,19 @@ export function applyPythonLexicalBindings(
           node,
           id(ownerFor(owner, typeName)),
         );
+        // `-> Self` names the enclosing class. Bind that class directly and
+        // look it up from the method's own scope, the way `self` is typed:
+        // the class name is not bound yet where the `def` appears.
+        const selfClass =
+          match['@type-binding.return'] && node.type === 'function_definition'
+            ? pythonSelfReturnClassName(node)
+            : null;
+        if (selfClass !== null)
+          extra['@type-binding.type'] = syntheticCapture('@type-binding.type', node, selfClass);
         const lookupEnv =
-          (match['@type-binding.parameter'] || match['@type-binding.return']) && env.parent
+          selfClass === null &&
+          (match['@type-binding.parameter'] || match['@type-binding.return']) &&
+          env.parent
             ? env.parent
             : env;
         extra['@type.lookup-scope'] = syntheticCapture('@type.lookup-scope', node, id(lookupEnv));

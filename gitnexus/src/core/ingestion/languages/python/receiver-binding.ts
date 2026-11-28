@@ -219,6 +219,23 @@ function classifyPythonExplicitNewReceiver(fnNode: SyntaxNode): PythonBoundRecei
   return { kind: 'class', parameter, name, className };
 }
 
+/** The spellings of PEP 673 `Self` that name the enclosing class. */
+const SELF_TYPE_SPELLINGS = new Set(['Self', 'typing.Self', 'typing_extensions.Self']);
+
+/**
+ * The enclosing class name when `fnNode` is a method annotated `-> Self`, or
+ * `null` otherwise. `Self` is the class the method is defined in, so callers
+ * type the result exactly as they type `self`.
+ */
+export function pythonSelfReturnClassName(fnNode: SyntaxNode): string | null {
+  const written = fnNode.childForFieldName('return_type')?.text.trim();
+  if (written === undefined) return null;
+  const unquoted = /^(["'])(.*)\1$/.exec(written)?.[2]?.trim() ?? written;
+  if (!SELF_TYPE_SPELLINGS.has(unquoted)) return null;
+  const enclosingClass = findEnclosingClassDefinition(fnNode);
+  return enclosingClass === null ? null : classDefinitionName(enclosingClass);
+}
+
 /**
  * Build a `@type-binding.self` (instance method) or `@type-binding.cls`
  * (`@classmethod`) match for `fnNode`, or `null` if `fnNode` is not a

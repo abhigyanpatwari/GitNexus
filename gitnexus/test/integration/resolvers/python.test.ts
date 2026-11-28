@@ -5061,3 +5061,36 @@ def uses_root():
     ]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// PEP 673 `-> Self`: the result of a method annotated `Self` is typed as the
+// class the method is defined in, so calls on it get a CALLS edge.
+// ---------------------------------------------------------------------------
+
+describe('Python `-> Self` return annotations', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'python-self-return-type'), () => {});
+  }, 60000);
+
+  const buildCallers = (): string[] =>
+    getRelationships(result, 'CALLS')
+      .filter((c) => c.sourceFilePath === 'app.py' && c.target === 'build')
+      .map((c) => `${c.source}->${c.rel.targetId}`)
+      .sort();
+
+  it('types the result of `Self`, `typing.Self`, quoted `"Self"`, classmethod and chained calls', () => {
+    expect(buildCallers()).toEqual([
+      'use_chain->Method:builder.py:Builder.build#0',
+      'use_classmethod->Method:builder.py:Builder.build#0',
+      'use_instance->Method:builder.py:Builder.build#0',
+      'use_qualified->Method:builder.py:Builder.build#0',
+      'use_quoted->Method:builder.py:Builder.build#0',
+    ]);
+  });
+
+  it('does not bind `Self` outside a class', () => {
+    expect(buildCallers().some((edge) => edge.startsWith('use_outside_class->'))).toBe(false);
+  });
+});
