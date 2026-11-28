@@ -787,6 +787,7 @@ const WINDOWS_CODE_PAGE_ERROR_RE =
 const LOCK_CONTENTION_RE =
   /could not set lock|could not acquire lock|only one write transaction at a time|database is locked/i;
 const ABSOLUTE_PATH_TOKEN_RE = /(?:[A-Za-z]:[\\/]|\\\\)[^\s"')]+|(?<=^|[\s"'(:])\/[^\s"')]+/g;
+const QUOTED_SEGMENT_RE = /"[^"]*"|'[^']*'/g;
 
 const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
 
@@ -807,7 +808,7 @@ const stripDbPathVariants = (
       stripped = stripped.replace(new RegExp(escapeRegExp(variant), flags), ' ');
     }
   }
-  return stripped.replace(ABSOLUTE_PATH_TOKEN_RE, ' ');
+  return stripped.replace(QUOTED_SEGMENT_RE, ' ').replace(ABSOLUTE_PATH_TOKEN_RE, ' ');
 };
 
 export const isLbugLockContentionError = (

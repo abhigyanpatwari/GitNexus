@@ -233,4 +233,32 @@ describe('ladybugUnavailableError', () => {
       ).message,
     ).not.toContain('Another process may be rebuilding');
   });
+
+  it('does not trigger rebuild wording when engine lock phrases appear inside quoted paths', () => {
+    const dbPath = 'C:\\work\\repo\\.gitnexus\\lbug';
+    for (const phrase of [
+      'database is locked',
+      'could not set lock',
+      'could not acquire lock',
+      'only one write transaction at a time',
+    ]) {
+      for (const quote of ['"', "'"]) {
+        const inner = `Permission denied: cannot open ${quote}C:\\Users\\A B\\${phrase}\\x.db${quote}`;
+        const err = ladybugUnavailableError('my-repo', new Error(inner), dbPath, 'win32');
+        expect(err.message).toBe(`LadybugDB unavailable for my-repo: ${inner}`);
+        expect(err.message).not.toContain('Another process may be rebuilding');
+      }
+    }
+  });
+
+  it('still matches real lock messages when the path is quoted and contains spaces', () => {
+    for (const msg of [
+      'IO exception: Could not set lock on file : "C:\\Users\\A B\\repo\\.gitnexus\\lbug"',
+      "IO exception: Could not set lock on file : 'C:\\Users\\A B\\repo\\.gitnexus\\lbug'",
+    ]) {
+      const err = ladybugUnavailableError('my-repo', new Error(msg), undefined, 'win32');
+      expect(err.message).toContain('Another process may be rebuilding the index');
+      expect(err.message).toContain(msg);
+    }
+  });
 });
