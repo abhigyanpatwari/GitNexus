@@ -39,8 +39,8 @@ export function regressionReviewGuidance(
 }
 
 export interface ToolUsagePolicyOptions {
-  /** CLI prefix, for example `node .gitnexus/run.cjs`. */
-  runner: string;
+  /** CLI prefix recorded for a specific checkout, when available. */
+  runner?: string;
   /** Show the explicit checkout selector in server-wide examples. */
   showRepoSelector?: boolean;
   defaultBranch?: string;
@@ -59,17 +59,18 @@ export interface ToolUsagePolicyOptions {
 export function renderToolUsagePolicy(opts: ToolUsagePolicyOptions): string {
   const { runner, defaultBranch, readOnly, hasPdg = false, hasSpringActuator = false } = opts;
   const repoArgument = opts.showRepoSelector ? ', repo: "<checkout path>"' : '';
+  const cliAlternative = (args: string) => (runner ? ` or \`${runner} ${args} --repo .\`` : '');
   const renameGuidance = readOnly
     ? 'use `rename` with `dry_run: true` to review semantic spans and coverage. Rename is preview-only in read-only mode.'
     : 'use `rename` with `dry_run: true`, review semantic spans and coverage, then apply with `dry_run: false` and its `plan_token`.';
   return `## Always Do
 
-- **MUST run impact before code/config/test edits.** Use \`impact({target: "symbolName", direction: "upstream"${repoArgument}})\` or \`${runner} impact "symbolName" --direction upstream --repo .\`; report callers/processes/risk. Never substitute grep for graph analysis. Docs-only exempt.${
+- **MUST run impact before code/config/test edits.** Use \`impact({target: "symbolName", direction: "upstream"${repoArgument}})\`${cliAlternative('impact "symbolName" --direction upstream')}; report callers/processes/risk. Never substitute grep for graph analysis. Docs-only exempt.${
     hasPdg
-      ? ` For unified PDG impact, add \`mode: "pdg"\` with optional \`line: <N>\` — it returns statement-level \`affectedStatements\` over CDG + REACHING_DEF and inter-procedural symbols in \`interproceduralByDepth\`/\`byDepth\`; no-layer/degraded PDG results are UNKNOWN-risk notes (\`--pdg\` layer). CLI equivalent: \`${runner} impact "symbolName" --direction upstream --mode pdg --line <N> --repo .\`.`
+      ? ` For unified PDG impact, add \`mode: "pdg"\` with optional \`line: <N>\` — it returns statement-level \`affectedStatements\` over CDG + REACHING_DEF and inter-procedural symbols in \`interproceduralByDepth\`/\`byDepth\`; no-layer/degraded PDG results are UNKNOWN-risk notes (\`--pdg\` layer).${runner ? ` CLI equivalent: \`${runner} impact "symbolName" --direction upstream --mode pdg --line <N> --repo .\`.` : ''}`
       : ''
   }
-- **MUST analyze changes before commit.** Run \`detect_changes({scope: "all"${repoArgument}})\` or \`${runner} detect-changes --scope all --repo .\`. \`partial: true\` or \`truncated: true\` is not a clean check — a zero means unseen, not unaffected; re-run it. ${regressionReviewGuidance(defaultBranch, runner, repoArgument)}
+- **MUST analyze changes before commit.** Run \`detect_changes({scope: "all"${repoArgument}})\`${cliAlternative('detect-changes --scope all')}. \`partial: true\` or \`truncated: true\` is not a clean check — a zero means unseen, not unaffected; re-run it. ${regressionReviewGuidance(defaultBranch, runner, repoArgument)}
 - MUST warn on HIGH/CRITICAL \`risk\` pre-edit; never use \`riskSharedAxes\` to waive a HIGH/CRITICAL \`risk\` warning. Compare File/symbol: MCP File omits axes; Graph-RAG expands File.
 - **MUST treat \`risk: UNKNOWN\` as unresolved, not as low.** An empty caller set is not evidence the symbol is unused — it can also mean the callers are not resolvable by the index (plain-object property access, dynamic dispatch, cross-language calls). \`impact\` pairs \`UNKNOWN\` with a \`riskNote\` saying so. Confirm with a text search before treating the symbol as safe to change or delete; do not proceed on the strength of a zero.
 - **MUST use \`query({search_query: "concept"${repoArgument}})\` for concepts/flows, \`context({name: "symbolName"${repoArgument}})\` for a named symbol, or \`impact\` for blast radius, on read-only callers, dependencies, imports, or execution flow.** Graph first; text search only for empty/\`UNKNOWN\`/literals.${
@@ -92,18 +93,17 @@ export function renderToolUsagePolicy(opts: ToolUsagePolicyOptions): string {
 }
 
 const SERVER_INSTRUCTIONS_PREAMBLE =
-  'Call `list_repos`. Apply the following policy only when the current checkout appears in the result. Replace `<checkout path>` with its listed path. Run the CLI examples from that checkout.';
+  'Call `list_repos`. Apply the following policy only when the current checkout appears in the result. Replace `<checkout path>` with its listed path. Use these MCP examples through this connection.';
 
 /**
  * `instructions` for the MCP initialize result.
  *
- * Uses {@link DEFAULT_POLICY_RUNNER} and asks callers to determine the selected
- * repo's target branch. The file block passes its index-specific options to
+ * The server supplies MCP examples for the selected checkout. The file block
+ * passes its checkout-specific CLI runner and index options to
  * {@link renderToolUsagePolicy}.
  */
 export function mcpServerInstructions(readOnly = false): string {
   return `${SERVER_INSTRUCTIONS_PREAMBLE}\n\n${renderToolUsagePolicy({
-    runner: DEFAULT_POLICY_RUNNER,
     showRepoSelector: true,
     readOnly,
   })}`;

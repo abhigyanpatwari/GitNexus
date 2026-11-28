@@ -103,7 +103,6 @@ describe('tool-usage policy source', () => {
     });
     expect(policySection(GOLDEN.default)).toBe(baseline);
     const serverPolicy = renderToolUsagePolicy({
-      runner: DEFAULT_POLICY_RUNNER,
       showRepoSelector: true,
     });
     expect(mcpServerInstructions().endsWith(`\n\n${serverPolicy}`)).toBe(true);
@@ -136,6 +135,15 @@ describe('tool-usage policy source', () => {
     for (const [, tool, args] of examples) {
       expect(args, tool).toContain('repo: "<checkout path>"');
     }
+  });
+
+  it('keeps local CLI commands tied to the runner recorded for the checkout', () => {
+    const policy = mcpServerInstructions();
+    expect(policy).not.toContain('.gitnexus/run.cjs');
+    expect(policy).not.toContain('--repo .');
+    const external = renderToolUsagePolicy({ runner: 'node ../index/run.cjs' });
+    expect(external).toContain('node ../index/run.cjs impact');
+    expect(external).toContain('node ../index/run.cjs detect-changes --scope compare');
   });
 
   it('keeps the policy bullets in the shared module only', () => {
