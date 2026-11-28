@@ -71,3 +71,37 @@ it('recognizes a Python Socket.IO client emitting a named event', async () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it('resolves nested listeners to their client binding across callbacks and blocks', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'client.ts'), `
+      import { io as connect } from 'socket.io-client';
+      const socket = connect();
+      function setup() {
+        const nested = connect();
+        useEffect(() => {
+          socket.on('outer', handler);
+          nested.on('inner', handler);
+        }, []);
+        {
+          const socket = new EventEmitter();
+          socket.on('block-shadow', handler);
+        }
+      }
+      function unrelated(socket: EventEmitter) { socket.on('param-shadow', handler); }
+      function other(connect: Function) {
+        const local = connect();
+        local.on('factory-shadow', handler);
+      }
+    `);
+    const contracts = await new SocketIOExtractor().extract(null, dir, {
+      id: 'client', path: 'client', repoPath: dir, storagePath: path.join(dir, '.gitnexus'),
+    });
+    expect(contracts.map(contract => contract.contractId).sort()).toEqual([
+      'socketio::inner', 'socketio::outer',
+    ]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

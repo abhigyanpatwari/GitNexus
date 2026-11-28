@@ -49,11 +49,14 @@ detect:
       },
       {
         repo: 'frontend',
-        file: 'client.ts',
+        file: 'client.tsx',
         code: [
           "import { io } from 'socket.io-client';",
           'const socket = io();',
-          "socket.on('question.progress', () => {});",
+          "function Progress() {",
+          "  useEffect(() => { socket.on('question.progress', () => {}); }, []);",
+          "  return <progress />;",
+          "}",
         ].join('\n'),
       },
     ];
@@ -88,7 +91,7 @@ detect:
       type: 'socketio',
       contractId: 'socketio::question.progress',
       matchType: 'exact',
-      from: { repo: 'frontend', symbolRef: { filePath: 'client.ts' } },
+      from: { repo: 'frontend', symbolRef: { filePath: 'client.tsx' } },
       to: { repo: 'backend', symbolRef: { filePath: 'sender.py' } },
     });
   } finally {

@@ -4,6 +4,10 @@ import TypeScript from 'tree-sitter-typescript';
 import Python from 'tree-sitter-python';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
+import { getTreeSitterBufferSize } from '../../ingestion/constants.js';
+import { typescriptProvider } from '../../ingestion/languages/typescript.js';
+import { createLexicalBindings, importBindingKey } from '../../ingestion/route-extractors/lexical-bindings.js';
+import { extractParsedFile } from '../../ingestion/scope-extractor-bridge.js';
 import { readSafe } from './fs-utils.js';
 import type { CypherExecutor } from '../contract-extractor.js';
 import type { ExtractedContract, RepoHandle } from '../types.js';
@@ -14,7 +18,7 @@ export class SocketIOExtractor {
     repoPath: string,
     _repo: RepoHandle,
   ): Promise<ExtractedContract[]> {
-    const files = await glob('**/*.{ts,py}', {
+    const files = await glob('**/*.{ts,tsx,py}', {
       cwd: repoPath,
       nodir: true,
       ignore: await createIgnoreFilter(repoPath),
@@ -29,11 +33,12 @@ export class SocketIOExtractor {
 
       await releaseTrees();
       const isPython = filePath.endsWith('.py');
-      parser.setLanguage(isPython ? Python : TypeScript.typescript);
-      const tree = parser.parse(content);
+      const grammar = filePath.endsWith('.tsx') ? TypeScript.tsx : TypeScript.typescript;
+      parser.setLanguage(isPython ? Python : grammar);
+      const tree = parser.parse(content, undefined, { bufferSize: getTreeSitterBufferSize(content) });
       const events = isPython
         ? findPythonSenderEvents(tree.rootNode)
-        : findSocketIoListenerEvents(tree.rootNode);
+        : findSocketIoListenerEvents(tree, content, filePath);
       const symbolName = isPython ? 'emit' : 'socket.on';
 
       for (const eventName of events) {
@@ -54,67 +59,50 @@ export class SocketIOExtractor {
   }
 }
 
-function findSocketIoFactories(root: import('tree-sitter').SyntaxNode): Set<string> {
-  const names = new Set<string>();
-
-  for (const statement of root.namedChildren) {
-    if (statement.type !== 'import_statement') continue;
-
-    const source = statement.childForFieldName('source');
-    if (source?.text !== "'socket.io-client'" && source?.text !== '"socket.io-client"') continue;
-
-    for (const specifier of statement.descendantsOfType('import_specifier')) {
-      if (specifier.childForFieldName('name')?.text !== 'io') continue;
-
-      const alias = specifier.childForFieldName('alias');
-      names.add(alias?.text ?? 'io');
-    }
-  }
-
-  return names;
-}
-
-function findSocketIoClients(root: import('tree-sitter').SyntaxNode): Set<string> {
-  const factories = findSocketIoFactories(root);
-  const clients = new Set<string>();
-
-  for (const statement of root.namedChildren) {
-    if (statement.type !== 'lexical_declaration') continue;
-    if (statement.firstChild?.text !== 'const') continue;
-
-    for (const declaration of statement.namedChildren) {
-      if (declaration.type !== 'variable_declarator') continue;
-
-      const name = declaration.childForFieldName('name');
-      const value = declaration.childForFieldName('value');
-      if (name?.type !== 'identifier' || value?.type !== 'call_expression') continue;
-
-      const factory = value.childForFieldName('function');
-      if (factory?.type === 'identifier' && factories.has(factory.text)) {
-        clients.add(name.text);
-      }
-    }
-  }
-
-  return clients;
-}
-
-function findSocketIoListenerEvents(root: import('tree-sitter').SyntaxNode): Set<string> {
-  const clients = findSocketIoClients(root);
+function findSocketIoListenerEvents(tree: Parser.Tree, content: string, filePath: string): Set<string> {
   const events = new Set<string>();
+  if (!content.includes('socket.io-client')) return events;
 
-  for (const statement of root.namedChildren) {
-    if (statement.type !== 'expression_statement') continue;
+  const parsed = extractParsedFile(typescriptProvider, content, filePath, undefined, tree);
+  if (!parsed) return events;
+  const factories = new Set<string>();
+  for (const imported of parsed.parsedImports) {
+    if (
+      'importedName' in imported &&
+      'localName' in imported &&
+      imported.kind !== 'reexport' &&
+      imported.targetRaw === 'socket.io-client' &&
+      imported.importedName === 'io' &&
+      !('typeOnly' in imported && imported.typeOnly)
+    ) {
+      factories.add(importBindingKey(parsed, imported));
+    }
+  }
+  if (!factories.size) return events;
 
-    const call = statement.firstNamedChild;
-    if (call?.type !== 'call_expression') continue;
+  const bindings = createLexicalBindings(parsed, 0, tree.rootNode);
+  const clients = new Set<string>();
+  for (const declaration of tree.rootNode.descendantsOfType('variable_declarator')) {
+    if (declaration.parent?.firstChild?.text !== 'const') continue;
+    const name = declaration.childForFieldName('name');
+    const value = declaration.childForFieldName('value');
+    if (name?.type !== 'identifier' || value?.type !== 'call_expression') continue;
+    const factory = value.childForFieldName('function');
+    if (factory?.type !== 'identifier') continue;
+    const factoryId = bindings.bindingId(factory, factory.text, true);
+    if (!factoryId || !factories.has(factoryId)) continue;
+    const clientId = bindings.bindingId(name);
+    if (clientId && !bindings.ambiguous(clientId)) clients.add(clientId);
+  }
 
+  for (const call of tree.rootNode.descendantsOfType('call_expression')) {
     const method = call.childForFieldName('function');
     if (method?.type !== 'member_expression') continue;
     if (method.childForFieldName('property')?.text !== 'on') continue;
-
     const receiver = method.childForFieldName('object');
-    if (receiver?.type !== 'identifier' || !clients.has(receiver.text)) continue;
+    if (receiver?.type !== 'identifier') continue;
+    const clientId = bindings.bindingId(receiver, receiver.text, true);
+    if (!clientId || !clients.has(clientId)) continue;
 
     const args = call.childForFieldName('arguments');
     const event = args?.firstNamedChild;
