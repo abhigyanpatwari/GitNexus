@@ -16,6 +16,7 @@ import { readNodeSizeFlag } from '../lib/node-size-flag.js';
 import cliProgress from 'cli-progress';
 import { formatAnalyzeFtsSkipSummary } from '../core/search/fts-policy.js';
 import { isLbugReady, LbugWipeError } from '../core/lbug/lbug-adapter.js';
+import { schemaFingerprintMismatch } from '../core/lbug/schema.js';
 import { findUndeclaredRelationPairError } from '../core/lbug/rel-pair-routing.js';
 import { causeChain } from '../lib/utils.js';
 import {
@@ -1127,7 +1128,7 @@ export async function analyzeOrWatchCommandWithRunnerIdentity(
 }
 
 export const shouldSkipWritablePreflight = (
-  existingMeta: { lastCommit?: string } | null,
+  existingMeta: { lastCommit?: string; schemaFingerprint?: string } | null,
   currentCommit: string,
   options: Pick<AnalyzeOptions, 'force' | 'skills' | 'repairFts' | 'parseCache'>,
 ): boolean =>
@@ -1137,7 +1138,8 @@ export const shouldSkipWritablePreflight = (
   !options.repairFts &&
   options.parseCache !== false &&
   Boolean(existingMeta?.lastCommit) &&
-  existingMeta?.lastCommit === currentCommit;
+  existingMeta?.lastCommit === currentCommit &&
+  !schemaFingerprintMismatch(existingMeta?.schemaFingerprint);
 
 const analyzeCommandImpl = async (
   inputPath?: string,
