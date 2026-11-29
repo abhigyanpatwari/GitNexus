@@ -91,7 +91,22 @@ async function readRoutes(repo: string): Promise<string[]> {
   }
 }
 
-it('keeps inherited NestJS routes equal to a rebuild as either file changes', async () => {
+/** What a test does to the two copies of its tree, stage after stage. */
+interface Stages {
+  /** Writes a file in both copies, or deletes it when `source` is null. */
+  write(file: string, source: string | null): Promise<void>;
+  /** Commits both copies; the first call creates the repositories. */
+  commit(message: string): void;
+  /** Analyzes the incremental copy for the first time. */
+  analyze(): Promise<void>;
+  /** Analyzes the incremental copy again, and expects an incremental write. */
+  expectIncremental(): Promise<void>;
+  /** Rebuilds the other copy and expects both to hold exactly `expected`. */
+  expectColdParity(expected: string[]): Promise<void>;
+}
+
+/** Runs `run` on two copies of one tree: one analyzed incrementally, one rebuilt at each stage. */
+async function withTwoCopies(run: (stages: Stages) => Promise<void>): Promise<void> {
   const temp = await createTempDir();
   try {
     const root = await fs.realpath(temp.dbPath);
@@ -103,53 +118,74 @@ it('keeps inherited NestJS routes equal to a rebuild as either file changes', as
     const repo = path.join(root, 'incremental');
     const coldRepo = path.join(root, 'cold');
     const targets = [repo, coldRepo];
-    const write = async (file: string, source: string | null): Promise<void> => {
-      for (const target of targets) {
-        const filePath = path.join(target, file);
-        if (source === null) {
-          await fs.unlink(filePath);
-        } else {
-          await fs.mkdir(path.dirname(filePath), { recursive: true });
-          await fs.writeFile(filePath, source);
-        }
-      }
-    };
-    const commit = (message: string): void => {
-      for (const target of targets) commitAll(target, message);
-    };
+    const options = { skipAgentsMd: true, skipSkills: true, skipFts: true };
+    const callbacks = { onProgress: () => {} };
+    let created = false;
 
+    await run({
+      async write(file, source) {
+        for (const target of targets) {
+          const filePath = path.join(target, file);
+          if (source === null) {
+            await fs.unlink(filePath);
+          } else {
+            await fs.mkdir(path.dirname(filePath), { recursive: true });
+            await fs.writeFile(filePath, source);
+          }
+        }
+      },
+      commit(message) {
+        for (const target of targets) {
+          if (!created) {
+            initGitRepo(target);
+            execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: target });
+          }
+          commitAll(target, message);
+        }
+        created = true;
+      },
+      async analyze() {
+        await runFullAnalysis(repo, options, callbacks);
+      },
+      async expectIncremental() {
+        const analysis = await runFullAnalysis(repo, options, callbacks);
+        expect(analysis.incrementalStats).toMatchObject({ writeMode: 'incremental' });
+      },
+      async expectColdParity(expected) {
+        await runFullAnalysis(
+          coldRepo,
+          { ...options, force: true, useParseCache: false },
+          callbacks,
+        );
+        const cold = await readRoutes(coldRepo);
+        expect(cold).toEqual(expected);
+        expect(await readRoutes(repo)).toEqual(cold);
+      },
+    });
+  } finally {
+    await closeLbug();
+    vi.unstubAllEnvs();
+    await temp.cleanup();
+  }
+}
+
+// A route line: the route, the controller file that owns it, the file's own
+// edge and the method that handles it.
+const route = (id: string, filePath: string, handler: string): string =>
+  `Route:${id} in ${filePath} <- File:${filePath} + ${handler}`;
+const inBase = (name: string): string => `Method:${BASE_FILE}:CrudController.${name}#0`;
+const MINE = `Method:${ORGS_FILE}:OrgsController.mine#0`;
+
+it('keeps inherited NestJS routes equal to a rebuild as either file changes', async () => {
+  await withTwoCopies(async ({ write, commit, analyze, expectIncremental, expectColdParity }) => {
     await write('.gitignore', '.gitnexus/\n');
     await write(BASE_FILE, BASE_SOURCE);
     await write('src/shared/index.ts', "export * from './crud.controller';\n");
     await write(USERS_FILE, USERS_SOURCE);
     await write(ORGS_FILE, ORGS_SOURCE);
-    for (const target of targets) {
-      initGitRepo(target);
-      execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: target });
-    }
     commit('controllers that inherit their routes');
 
-    const options = { skipAgentsMd: true, skipSkills: true, skipFts: true };
-    const callbacks = { onProgress: () => {} };
-    const expectColdParity = async (expected: string[]): Promise<void> => {
-      await runFullAnalysis(coldRepo, { ...options, force: true, useParseCache: false }, callbacks);
-      const cold = await readRoutes(coldRepo);
-      expect(cold).toEqual(expected);
-      expect(await readRoutes(repo)).toEqual(cold);
-    };
-    const expectIncremental = async (): Promise<void> => {
-      const run = await runFullAnalysis(repo, options, callbacks);
-      expect(run.incrementalStats).toMatchObject({ writeMode: 'incremental' });
-    };
-
-    // A route line: the route, the controller file that owns it, the file's own
-    // edge and the method that handles it.
-    const route = (id: string, filePath: string, handler: string): string =>
-      `Route:${id} in ${filePath} <- File:${filePath} + ${handler}`;
-    const inBase = (name: string): string => `Method:${BASE_FILE}:CrudController.${name}#0`;
-    const MINE = `Method:${ORGS_FILE}:OrgsController.mine#0`;
-
-    await runFullAnalysis(repo, options, callbacks);
+    await analyze();
     await expectColdParity([
       route('GET /orgs', ORGS_FILE, inBase('findAll')),
       route('GET /orgs/:id', ORGS_FILE, inBase('findOne')),
@@ -204,9 +240,35 @@ it('keeps inherited NestJS routes equal to a rebuild as either file changes', as
     commit('the other controller is deleted');
     await expectIncremental();
     await expectColdParity([]);
-  } finally {
-    await closeLbug();
-    vi.unstubAllEnvs();
-    await temp.cleanup();
-  }
+  });
+}, 240_000);
+
+it('keeps them equal when the base class is renamed behind a long chain of barrels', async () => {
+  await withTwoCopies(async ({ write, commit, analyze, expectIncremental, expectColdParity }) => {
+    // The controller imports from `./shared`, and seven files re-export the
+    // class before the one that declares it: index, then six more.
+    const chain = ['index', 'one', 'two', 'three', 'four', 'five', 'six', 'crud.controller'];
+    await write('.gitignore', '.gitnexus/\n');
+    await write(BASE_FILE, BASE_SOURCE);
+    for (const [hop, file] of chain.slice(0, -1).entries()) {
+      await write(`src/shared/${file}.ts`, `export * from './${chain[hop + 1]}';\n`);
+    }
+    await write(ORGS_FILE, ORGS_SOURCE);
+    commit('a controller that reaches its base class through barrels');
+
+    await analyze();
+    await expectColdParity([
+      route('GET /orgs', ORGS_FILE, inBase('findAll')),
+      route('GET /orgs/:id', ORGS_FILE, inBase('findOne')),
+      route('GET /orgs/mine', ORGS_FILE, MINE),
+    ]);
+
+    // Only the base class file changes: the name the controller imports is no
+    // longer exported, so the controller keeps its own route and loses the
+    // inherited ones. Its file is far from the changed one in the import graph.
+    await write(BASE_FILE, BASE_SOURCE.replace('CrudController', 'BaseController'));
+    commit('the base class is renamed');
+    await expectIncremental();
+    await expectColdParity([route('GET /orgs/mine', ORGS_FILE, MINE)]);
+  });
 }, 240_000);
