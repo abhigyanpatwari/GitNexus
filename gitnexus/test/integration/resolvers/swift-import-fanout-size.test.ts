@@ -32,6 +32,7 @@ import {
   sizeFixture,
   swiftImportTargets as importTargets,
 } from './swift-fanout-fixtures.js';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 
 const swiftAvailable = isLanguageAvailable(SupportedLanguages.Swift);
 
@@ -69,7 +70,7 @@ describe.skipIf(!swiftAvailable)('Swift import X: kept edges are bounded by use'
             'DTO/DTO.swift',
             `DTO/Model${k % SIZE_DTO_FILES}.swift`,
           ]),
-        ].sort(),
+        ].sort(compareCodeUnits),
       );
     }
   });
@@ -88,7 +89,7 @@ describe.skipIf(!swiftAvailable)('Swift import X: kept edges are bounded by use'
     for (let k = 0; k < SIZE_IMPORTERS; k++) {
       const spelled = `Core/Type${k % SIZE_TYPES}.swift`;
       expect(targets.get(`App/Implicit${k}.swift`)).toEqual(
-        [...new Set([spelled, ...declaringImplicitNames])].sort(),
+        [...new Set([spelled, ...declaringImplicitNames])].sort(compareCodeUnits),
       );
     }
   });

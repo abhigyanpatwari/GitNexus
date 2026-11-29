@@ -6,6 +6,7 @@
  */
 
 import { getRelationships, type PipelineResult } from './helpers.js';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 
 export const SWIFT_IMPORT_REASON = 'swift-scope: import';
 
@@ -18,7 +19,7 @@ export function swiftImportTargets(result: PipelineResult): Map<string, string[]
     targets.push(edge.targetFilePath);
     bySource.set(edge.sourceFilePath, targets);
   }
-  for (const targets of bySource.values()) targets.sort();
+  for (const targets of bySource.values()) targets.sort(compareCodeUnits);
   return bySource;
 }
 

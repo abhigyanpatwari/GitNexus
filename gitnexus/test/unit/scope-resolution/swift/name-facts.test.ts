@@ -4,6 +4,7 @@ import { describe, expect, it } from 'vitest';
 import type { ParsedFile } from 'gitnexus-shared';
 import { emitSwiftScopeCaptures } from '../../../../src/core/ingestion/languages/swift/captures.js';
 import {
+  aliasesInText,
   collectSwiftCaptureSideChannel,
   readSwiftNameFacts,
   recordSwiftNameFacts,
@@ -22,6 +23,7 @@ import { getSwiftParser } from '../../../../src/core/ingestion/languages/swift/q
 import { assertCloneable } from '../../../../src/core/ingestion/workers/clone-safety.js';
 import { isLanguageAvailable } from '../../../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../../../src/config/supported-languages.js';
+import { compareCodeUnits } from '../../../../src/lib/utils.js';
 
 const swiftAvailable = isLanguageAvailable(SupportedLanguages.Swift);
 
@@ -37,7 +39,7 @@ function declares(source: string): NonNullable<SwiftNameFacts['declares']> {
   if (declared === undefined) throw new Error('declarations unknown');
   return declared;
 }
-const list = (names: ReadonlySet<string>) => [...names].sort();
+const list = (names: ReadonlySet<string>) => [...names].sort(compareCodeUnits);
 
 /** Does an importer writing `use` keep the one file `target` of the module it
  *  imports? Decided by the production selection. */
@@ -409,7 +411,11 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
       // a key path by its concrete root and value types, or as a key path
       // when both are generic.
       'public func == <Root, V: Equatable>(lhs: KeyPath<Root, V>, rhs: V?) -> Bool { true }\npublic func < (lhs: KeyPath<Model, Int>, rhs: Int) -> Bool { true }\npublic func + (a: [K: Item], b: Set<Item>?) -> Bool { true }',
-      [['+', 'Item', 'K'], ['<', 'Int', 'Model'], ['==', 'KeyPath']],
+      [
+        ['+', 'Item', 'K'],
+        ['<', 'Int', 'Model'],
+        ['==', 'KeyPath'],
+      ],
     ],
   ])('lists the standard-operator overloads of `%s` with their operand types', (source, ops) => {
     emitSwiftScopeCaptures(source, 'Mod/Ops.swift');
@@ -507,6 +513,52 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
     const facts = factsOf(source);
     expect(facts.declares).toBeDefined();
     expect([...facts.aliases].sort((a, b) => a.name.localeCompare(b.name))).toEqual(aliases);
+  });
+
+  it("reads the aliases of a parse error's text with a bounded number of reads per character", () => {
+    // Count every character read: by index, and by the spans `indexOf`,
+    // `lastIndexOf` and `slice` scan.
+    const scan = (text: string) => {
+      let reads = 0;
+      const counted = new Proxy(new String(text), {
+        get(target, key) {
+          if (typeof key === 'string' && /^\d+$/.test(key)) {
+            reads++;
+            return text[Number(key)];
+          }
+          if (key === 'indexOf')
+            return (needle: string, from = 0) => {
+              const at = text.indexOf(needle, from);
+              reads += (at < 0 ? text.length : at + needle.length) - from;
+              return at;
+            };
+          if (key === 'lastIndexOf')
+            return (needle: string, from = text.length) => {
+              const at = text.lastIndexOf(needle, from);
+              reads += from + needle.length - Math.max(at, 0);
+              return at;
+            };
+          if (key === 'slice')
+            return (start: number, end = text.length) => {
+              reads += end - start;
+              return text.slice(start, end);
+            };
+          if (key === 'length') return text.length;
+          return Reflect.get(target, key);
+        },
+      }) as unknown as string;
+      return { found: aliasesInText(counted), reads };
+    };
+    const lines = 'typealias A\n'.repeat(80_000);
+    const { found, reads } = scan(lines);
+    expect(found).toEqual([]);
+    expect(reads).toBeLessThan(4 * lines.length);
+    // A line's last keyword can still name an alias on the next line.
+    expect(scan('typealias A typealias\nB = C\n').found).toEqual([{ name: 'B', right: 'C' }]);
+    expect(scan('typealias A = B\ntypealias C =\n    D\n').found).toEqual([
+      { name: 'A', right: 'B' },
+      { name: 'C', right: '    D' },
+    ]);
   });
 
   it('lists every alias of a file whose declarations are unknown, also one inside a parse error', () => {
@@ -762,7 +814,7 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms they do not model are 
     expect(unclassified).toEqual([]);
     // A freestanding macro is unknown unless named in SWIFT_PLAIN_MACROS.
     expect(SWIFT_TOP_LEVEL_UNKNOWN.has('macro_invocation')).toBe(true);
-    expect([...SWIFT_PLAIN_MACROS].sort()).toEqual(['Preview', '_sourceLocation']);
+    expect([...SWIFT_PLAIN_MACROS].sort(compareCodeUnits)).toEqual(['Preview', '_sourceLocation']);
   });
 
   it.each([
@@ -868,7 +920,11 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms they do not model are 
     const facts = readSwiftNameFacts({
       captureSideChannel: collectSwiftCaptureSideChannel('Mod/Deep.swift'),
     } as ParsedFile);
-    expect([...(facts?.uses?.implicit ?? [])].sort()).toEqual(['a', 'repeat', 'true']);
+    expect([...(facts?.uses?.implicit ?? [])].sort(compareCodeUnits)).toEqual([
+      'a',
+      'repeat',
+      'true',
+    ]);
     expect(reads).toBe(0);
   });
 
@@ -957,7 +1013,7 @@ describe.skipIf(!swiftAvailable)('swiftOnDemandImportTargets fails open', () => 
     const kept = swiftOnDemandImportTargets(importer, indexesFor([...files.keys()]), (file) =>
       files.get(file),
     );
-    expect([...(kept ?? [])].sort()).toEqual([
+    expect([...(kept ?? [])].sort(compareCodeUnits)).toEqual([
       'Mod/Broken.swift',
       'Mod/NoFacts.swift',
       'Mod/Threw.swift',
@@ -981,7 +1037,7 @@ describe.skipIf(!swiftAvailable)('swiftOnDemandImportTargets fails open', () => 
           indexesFor([...files.keys()]),
           (file) => files.get(file),
         ) ?? []),
-      ].sort();
+      ].sort(compareCodeUnits);
     expect(keptFor('let b = Bar()')).toEqual(['Mod/Bar.swift', 'Mod/Foo.swift']);
     expect(keptFor('let b = Baz()')).toEqual(['Mod/Bar.swift', 'Mod/Baz.swift', 'Mod/Foo.swift']);
     expect(keptFor('let p: Ping? = nil')).toEqual(['Mod/Ping.swift', 'Mod/Pong.swift']);
@@ -1002,7 +1058,7 @@ describe.skipIf(!swiftAvailable)('swiftOnDemandImportTargets fails open', () => 
           indexesFor([...files.keys()]),
           (file) => files.get(file),
         ) ?? []),
-      ].sort();
+      ].sort(compareCodeUnits);
     expect(keptFor('let m: Svc.Model? = nil')).toEqual(['Mod/Svc.swift', 'Mod/User.swift']);
     // `Model` alone is another type's name: the owner is not reached.
     expect(keptFor('struct Model {}\nlet m: Model? = nil')).toEqual([]);

@@ -24,6 +24,7 @@ import { isLanguageAvailable } from '../../src/core/tree-sitter/parser-loader.js
 import { SupportedLanguages } from '../../src/config/supported-languages.js';
 import { commitAll, initGitRepo } from '../helpers/temp-git-repo.js';
 import { createTempDir } from '../helpers/test-db.js';
+import { compareCodeUnits } from '../../src/lib/utils.js';
 
 const VIEW = 'Sources/App/View.swift';
 const MODEL = 'Sources/DTO/Model.swift';
@@ -134,7 +135,7 @@ it.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
             (row) => row.source === `File:${file}` && String(row.reason) === 'swift-scope: import',
           )
           .map((row) => String(row.target))
-          .sort();
+          .sort(compareCodeUnits);
       const viewImports = (state: Awaited<ReturnType<typeof read>>) => importsOf(state, VIEW);
       /** Analyze the incremental repository, rebuild the cold one from scratch,
        * and require the same persisted rows in both. */

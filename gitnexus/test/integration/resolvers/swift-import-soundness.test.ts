@@ -53,6 +53,7 @@ import { preprocessSwiftConditionalDirectives } from '../../../src/core/ingestio
 import type { SyntaxNode } from '../../../src/core/ingestion/utils/ast-helpers.js';
 import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../../src/config/supported-languages.js';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 
 const swiftAvailable = isLanguageAvailable(SupportedLanguages.Swift);
 const IMPORT_REASON = 'swift-scope: import';
@@ -77,7 +78,7 @@ const FIXTURES: readonly { readonly name: string; readonly files: () => Record<s
     ...fs
       .readdirSync(FIXTURE_ROOT)
       .filter((name) => name.startsWith('swift-'))
-      .sort()
+      .sort(compareCodeUnits)
       .map((name) => ({ name, files: () => readTree(path.join(FIXTURE_ROOT, name)) })),
     ...FANOUT_LAYOUTS.map((layout) => ({
       name: `fanout: ${layout.name}`,
@@ -586,7 +587,8 @@ describe.skipIf(!swiftAvailable)('Swift import X narrowing is sound on every fix
             )
             .map(([op]) => `${op} (operator)`),
         ];
-        if (shared.length > 0) violations.push(`${pair}: ${shared.sort().join(', ')}`);
+        if (shared.length > 0)
+          violations.push(`${pair}: ${shared.sort(compareCodeUnits).join(', ')}`);
       }
       expect(violations).toEqual([]);
     },

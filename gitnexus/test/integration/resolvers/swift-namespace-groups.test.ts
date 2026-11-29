@@ -22,6 +22,7 @@ import { emitReferencesToGraph } from '../../../src/core/ingestion/emit-referenc
 import { swiftScopeResolver } from '../../../src/core/ingestion/languages/swift/scope-resolver.js';
 import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../../src/config/supported-languages.js';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 
 const swiftAvailable = isLanguageAvailable(SupportedLanguages.Swift);
 
@@ -146,7 +147,7 @@ describe.skipIf(!swiftAvailable)('Swift module imports: grouped and per-file for
         getRelationships(result, type)
           .filter((edge) => edge.sourceFilePath === 'App/Use.swift')
           .map((edge) => `${edge.target}@${edge.targetFilePath}`)
-          .sort();
+          .sort(compareCodeUnits);
       expect(fromUse('CALLS')).toContain('makeModel@DTO/Model.swift');
       expect(fromUse('ACCESSES')).toContain('id@DTO/Model.swift');
     } finally {
@@ -199,7 +200,7 @@ describe.skipIf(!swiftAvailable)('Swift module imports are stored as groups', ()
       const targets = scopeImports
         .filter((rel) => rel.sourceId === view)
         .map((rel) => rel.targetId);
-      expect(targets.sort()).toEqual([...mod0Scopes].sort());
+      expect(targets.sort(compareCodeUnits)).toEqual([...mod0Scopes].sort(compareCodeUnits));
     }
     vi.stubEnv('GITNEXUS_DISABLE_IMPORT_GROUPS', '1');
     expect(graphIdentity(resolve(moduleFixture(), true).graph)).toEqual(
@@ -262,8 +263,8 @@ describe.skipIf(!swiftAvailable)('Swift module imports are stored as groups', ()
         if (grouped !== undefined) lists.add(grouped);
       }
     }
-    expect([...lists].flat().sort()).toEqual(
-      Array.from({ length: 20 }, (_, d) => `DTO/Model${d}.swift`).sort(),
+    expect([...lists].flat().sort(compareCodeUnits)).toEqual(
+      Array.from({ length: 20 }, (_, d) => `DTO/Model${d}.swift`).sort(compareCodeUnits),
     );
   });
 

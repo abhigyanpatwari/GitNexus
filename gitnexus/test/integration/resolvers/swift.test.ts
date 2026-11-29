@@ -28,6 +28,7 @@ import { loadSwiftWorkspaceConfig } from '../../../src/core/ingestion/languages/
 import { runScopeResolution } from '../../../src/core/ingestion/scope-resolution/pipeline/run.js';
 import { createKnowledgeGraph } from '../../../src/core/graph/graph.js';
 import { createSemanticModel } from '../../../src/core/ingestion/model/semantic-model.js';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 
 const swiftAvailable = isLanguageAvailable(SupportedLanguages.Swift);
 
@@ -1220,7 +1221,7 @@ describe.skipIf(!swiftAvailable)('Swift nested packages (no root Package.swift)'
       await loadSwiftWorkspaceConfig(fixtureRoot),
       { parsedFiles: [] },
     );
-    expect([resolved ?? []].flat().sort()).toEqual([
+    expect([resolved ?? []].flat().sort(compareCodeUnits)).toEqual([
       `${coreNet}/Client.swift`,
       `${coreNet}/Session.swift`,
       `${otherNet}/Config.swift`,
@@ -1255,7 +1256,7 @@ describe.skipIf(!swiftAvailable)('Swift nested packages (no root Package.swift)'
       },
       swiftScopeResolver,
     );
-    reached = [...new Set(reached)].sort();
+    reached = [...new Set(reached)].sort(compareCodeUnits);
     expect(reached).toEqual([
       `${coreNet}/Client.swift`,
       `${coreNet}/Session.swift`,
@@ -1270,7 +1271,7 @@ describe.skipIf(!swiftAvailable)('Swift nested packages (no root Package.swift)'
     const imported = getRelationships(result, 'IMPORTS')
       .filter((c) => c.sourceFilePath === `${login}/Connect.swift` && c.targetLabel === 'File')
       .map((c) => c.targetFilePath)
-      .sort();
+      .sort(compareCodeUnits);
     expect(imported).toEqual([`${coreNet}/Client.swift`]);
     expect(imported).not.toContain('Docs/Net/Snippet.swift');
   });

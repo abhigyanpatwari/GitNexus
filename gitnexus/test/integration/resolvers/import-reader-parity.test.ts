@@ -47,6 +47,7 @@ import {
 import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../../src/config/supported-languages.js';
 import { prng } from '../../helpers/import-visibility-contract.js';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 
 const swiftAvailable = isLanguageAvailable(SupportedLanguages.Swift);
 const MODULES = ['M0', 'M1', 'M2', 'M3'];
@@ -254,7 +255,9 @@ function scopesOf(indexes: ScopeResolutionIndexes, parsed: ParsedFile): ScopeId[
 }
 
 const files = (edges: readonly ImportEdge[], indexes: ScopeResolutionIndexes) =>
-  [...new Set(edges.flatMap((edge) => importEdgeFiles(edge, indexes.imports)))].sort();
+  [...new Set(edges.flatMap((edge) => importEdgeFiles(edge, indexes.imports)))].sort(
+    compareCodeUnits,
+  );
 
 /** Every reader's answer, without and with the pass's name-lookup cache. */
 function answers(indexes: ScopeResolutionIndexes, resolved: Resolved): Record<string, unknown> {
@@ -298,7 +301,7 @@ function readerAnswers(
           out[`claim/${purpose} ${at} ${name}`] = {
             status: claim.status,
             files: files(claim.imports, indexes),
-            bindings: claim.bindings.map((b) => b.def.nodeId).sort(),
+            bindings: claim.bindings.map((b) => b.def.nodeId).sort(compareCodeUnits),
           };
         }
         out[`shadowed ${at} ${name}`] = isNamespaceNameShadowed(name, scope, indexes);

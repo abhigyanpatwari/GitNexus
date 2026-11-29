@@ -13,6 +13,7 @@ import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
 import { renameSymbol } from '../../src/mcp/local/rename/rename-plan.js';
 import { isLanguageAvailable } from '../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../src/config/supported-languages.js';
+import { compareCodeUnits } from '../../src/lib/utils.js';
 
 const swiftAvailable = isLanguageAvailable(SupportedLanguages.Swift);
 const roots: string[] = [];
@@ -89,7 +90,7 @@ describe.skipIf(!swiftAvailable)('Swift semantic rename beside a grouped module 
         plan as { changes: { file_path: string; edits: { line: number }[] }[] }
       ).changes
         .flatMap((change) => change.edits.map((edit) => `${change.file_path}:${edit.line}`))
-        .sort();
+        .sort(compareCodeUnits);
       expect(edits).toEqual(['App/Mod.swift:1', 'App/Use.swift:4']);
     }
     expect(grouped).toEqual(perFile);

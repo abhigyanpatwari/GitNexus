@@ -79,6 +79,7 @@
  */
 
 import type { ParsedFile } from 'gitnexus-shared';
+import { compareCodeUnits } from '../../../../lib/utils.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
 /** What a file declares, by how another file reaches it. Sorted, distinct;
@@ -160,8 +161,18 @@ export interface SwiftNameFacts {
 // capture (`LanguageProvider.collectCaptureSideChannel`).
 let latest: { readonly filePath: string; readonly facts: SwiftCaptureSideChannel } | null = null;
 
+/** Names in code-unit order: host-independent, so the recorded facts (and
+ *  the parse cache entries that hold them) are byte-stable. */
+const sortedNames = (names: Iterable<string>): string[] => [...names].sort(compareCodeUnits);
+
 const sorted = (names: ReadonlySet<string>): string[] | undefined =>
-  names.size === 0 ? undefined : [...names].sort();
+  names.size === 0 ? undefined : sortedNames(names);
+
+/** Map entries as `[key, ...names]` rows, both in code-unit order. */
+const sortedRows = (entries: ReadonlyMap<string, ReadonlySet<string>>): string[][] =>
+  [...entries]
+    .sort(([a], [b]) => compareCodeUnits(a, b))
+    .map(([key, names]) => [key, ...sortedNames(names)]);
 
 /** A name as Swift compares it: `` `default` `` is `default`. */
 export const identifierText = (text: string): string =>
@@ -738,7 +749,7 @@ function recordAlias(decl: SyntaxNode, facts: DeclCollector, owner?: string): vo
   facts.aliases.push({
     name: identifierText(name.text),
     ...(owner === undefined ? {} : { owner }),
-    of: [...of].sort(),
+    of: sortedNames(of),
   });
 }
 
@@ -750,9 +761,55 @@ function protocolAliases(decl: SyntaxNode, facts: DeclCollector, owner: string):
     if (member?.type === 'typealias_declaration') recordAlias(member, facts, owner);
 }
 
-const WORD = /[A-Za-z_][A-Za-z0-9_]*/g;
-/** `typealias Name = Right`, up to the end of the right side's first line. */
-const ALIAS_TEXT = /\btypealias\s+`?([A-Za-z_][A-Za-z0-9_]*)`?[^=\n]*=[ \t]*\n?([^\n]*)/g;
+const WORD = /[A-Za-z_]\w*/g;
+const isWordChar = (char: string | undefined): boolean => char !== undefined && /\w/.test(char);
+const isSpace = (char: string | undefined): boolean => char !== undefined && /\s/.test(char);
+
+/** Every `typealias Name = Right` written in `text`, with the right side up
+ *  to the end of its first line (the next line when `=` ends a line). A
+ *  linear scan: each character is read a bounded number of times. */
+export function aliasesInText(text: string): { name: string; right: string }[] {
+  const found: { name: string; right: string }[] = [];
+  let at = text.indexOf(ALIAS_KEYWORD);
+  while (at >= 0) {
+    const next = isWordChar(text[at - 1]) ? { resume: at + 1 } : aliasAt(text, at);
+    if (next.alias !== undefined) found.push(next.alias);
+    at = text.indexOf(ALIAS_KEYWORD, next.resume);
+  }
+  return found;
+}
+
+const ALIAS_KEYWORD = 'typealias';
+
+/** The alias of the `typealias` keyword at `at`, and where the search for
+ *  the next keyword resumes. */
+function aliasAt(
+  text: string,
+  at: number,
+): { readonly alias?: { name: string; right: string }; readonly resume: number } {
+  let i = at + ALIAS_KEYWORD.length;
+  if (!isSpace(text[i])) return { resume: at + 1 };
+  while (isSpace(text[i])) i++;
+  if (text[i] === '`') i++;
+  const start = i;
+  if (!/[A-Za-z_]/.test(text[i] ?? '')) return { resume: at + 1 };
+  while (isWordChar(text[i])) i++;
+  const name = text.slice(start, i);
+  // `=` must follow on the name's line.
+  while (i < text.length && text[i] !== '=' && text[i] !== '\n') i++;
+  if (text[i] !== '=') {
+    // No later keyword of this line can match either, but the line's last
+    // one, whose name may follow on the next line.
+    const last = text.lastIndexOf(ALIAS_KEYWORD, i - 1);
+    return { resume: last > at ? last : i };
+  }
+  i++;
+  while (text[i] === ' ' || text[i] === '\t') i++;
+  if (text[i] === '\n') i++;
+  const rightEnd = text.indexOf('\n', i);
+  const end = rightEnd < 0 ? text.length : rightEnd;
+  return { alias: { name, right: text.slice(i, end) }, resume: end };
+}
 
 /** Every alias of a file whose declarations are unknown, without owners: a
  *  `typealias` at any depth, and one written inside a parse error, read from
@@ -766,9 +823,9 @@ function collectAnyAliases(root: SyntaxNode): SwiftAlias[] {
     if (node.type === 'typealias_declaration') recordAlias(node, facts);
     let descend = true;
     if (node.isError && node.text.includes('typealias')) {
-      for (const [, name, right] of node.text.matchAll(ALIAS_TEXT)) {
-        const of = [...new Set(right!.match(WORD) ?? [])].sort();
-        if (of.length > 0) facts.aliases.push({ name: name!, of });
+      for (const { name, right } of aliasesInText(node.text)) {
+        const of = sortedNames(new Set(right.match(WORD) ?? []));
+        if (of.length > 0) facts.aliases.push({ name, of });
       }
       descend = false;
     }
@@ -879,20 +936,8 @@ function collectDeclarations(root: SyntaxNode): {
     declares: {
       ...(facts.top.size ? { top: sorted(facts.top) } : {}),
       ...(facts.ops.size ? { ops: sorted(facts.ops) } : {}),
-      ...(facts.results.size
-        ? {
-            results: [...facts.results]
-              .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-              .map(([name, types]) => [name, ...[...types].sort()]),
-          }
-        : {}),
-      ...(facts.stdOps.size
-        ? {
-            stdOps: [...facts.stdOps]
-              .sort(([a], [b]) => (a < b ? -1 : a > b ? 1 : 0))
-              .map(([op, types]) => [op, ...[...types].sort()]),
-          }
-        : {}),
+      ...(facts.results.size ? { results: sortedRows(facts.results) } : {}),
+      ...(facts.stdOps.size ? { stdOps: sortedRows(facts.stdOps) } : {}),
       ...(facts.ext.size ? { ext: sorted(facts.ext) } : {}),
       ...(facts.statics.size ? { statics: sorted(facts.statics) } : {}),
       ...(facts.extTypes.size ? { extTypes: sorted(facts.extTypes) } : {}),
@@ -911,7 +956,7 @@ const QUALIFYING_DOT_PARENTS: ReadonlySet<string> = new Set([
 
 /** A word that can name a member: an identifier, or a keyword written as one
  *  (`.true`, `.nil`, `.self`, `.repeat(1)`). */
-const IDENTIFIER_WORD = /^[A-Za-z_][A-Za-z0-9_]*$/;
+const IDENTIFIER_WORD = /^[A-Za-z_]\w*$/;
 
 /** What `root` uses, outside `import` declarations. One cursor pass, linear in
  *  the tree: parent types come from a stack, and the member after an implicit
@@ -973,8 +1018,7 @@ function collectUses(root: SyntaxNode): SwiftUsedNames {
       member = undefined;
     }
     // A name error recovery left as a bare `ERROR` leaf (`consume x`).
-    if (type === 'ERROR')
-      for (const word of cursor.nodeText.match(/[A-Za-z_][A-Za-z0-9_]*/g) ?? []) ids.add(word);
+    if (type === 'ERROR') for (const word of cursor.nodeText.match(WORD) ?? []) ids.add(word);
     let moved = cursor.gotoNextSibling();
     if (moved && dot) member = 'next';
     while (!moved && cursor.gotoParent()) {
@@ -984,7 +1028,7 @@ function collectUses(root: SyntaxNode): SwiftUsedNames {
     }
     if (!moved) break;
   }
-  const idList = [...ids].sort();
+  const idList = sortedNames(ids);
   const index = new Map(idList.map((name, i) => [name, i]));
   const implicitIndices =
     implicit.size === 0

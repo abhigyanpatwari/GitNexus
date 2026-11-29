@@ -33,6 +33,7 @@ import {
   typeFor,
   UNKNOWN_FIXTURE,
 } from './swift-fanout-fixtures.js';
+import { compareCodeUnits } from '../../../src/lib/utils.js';
 
 const swiftAvailable = isLanguageAvailable(SupportedLanguages.Swift);
 
@@ -52,7 +53,7 @@ function rowsFromImporters(result: PipelineResult, type: string): string[] {
   return getRelationships(result, type)
     .filter((e) => e.sourceFilePath.includes('/View'))
     .map((e) => `${e.source}@${e.sourceFilePath}->${e.target}@${e.targetFilePath}`)
-    .sort();
+    .sort(compareCodeUnits);
 }
 
 /** Name resolution is the same before and after the narrowing: these counts
@@ -69,7 +70,7 @@ function expectedRows(modulePath: (m: string) => string, member: string): string
     ),
   )
     .flat()
-    .sort();
+    .sort(compareCodeUnits);
 }
 
 for (const layout of FANOUT_LAYOUTS) {
@@ -87,7 +88,9 @@ for (const layout of FANOUT_LAYOUTS) {
         const targets = importTargets(result());
         for (let i = 0; i < IMPORTERS; i++) {
           expect(targets.get(`${layout.modulePath('App')}/View${i}.swift`)).toEqual(
-            [0, 1, 2].map((m) => `${layout.modulePath(`Mod${m}`)}/${typeFor(m, i)}.swift`).sort(),
+            [0, 1, 2]
+              .map((m) => `${layout.modulePath(`Mod${m}`)}/${typeFor(m, i)}.swift`)
+              .sort(compareCodeUnits),
           );
         }
       });
@@ -241,7 +244,7 @@ describe.skipIf(!swiftAvailable)('Swift import X: uses only through a typealias'
     const file = `App/${importer}.swift`;
     const unknown = file === 'App/CrossImportAlias.swift' ? [] : ['Lib/Broken.swift'];
     expect(importTargets(result()).get(file)).toEqual(
-      [...new Set([...named, ...throughAlias, ...unknown])].sort(),
+      [...new Set([...named, ...throughAlias, ...unknown])].sort(compareCodeUnits),
     );
     // No resolved edge reaches the files the importer uses only through the
     // alias: the IMPORTS edge is the only graph evidence of that dependency.
@@ -329,7 +332,7 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
     getRelationships(result(), type)
       .filter((e) => e.sourceFilePath === from)
       .map((e) => `${e.target}@${e.targetFilePath}`)
-      .sort();
+      .sort(compareCodeUnits);
 
   it('drops a type-body member reached through a value of inferred type; CALLS and ACCESSES remain', () => {
     expect(importTargets(result()).get('App/Inferred.swift')).toEqual(['Drop/Make.swift']);
@@ -429,7 +432,9 @@ for (const variant of [
       'keeps the file of a $kind for the importer that uses only it',
       ({ k, alsoKept }) => {
         expect(importTargets(result()).get(`App/U${k}.swift`)).toEqual(
-          [`K${k}.swift`, ...(alsoKept ?? [])].map((file) => `${variant.module}/${file}`).sort(),
+          [`K${k}.swift`, ...(alsoKept ?? [])]
+            .map((file) => `${variant.module}/${file}`)
+            .sort(compareCodeUnits),
         );
       },
     );
@@ -438,7 +443,7 @@ for (const variant of [
         getRelationships(result(), 'CALLS')
           .filter((e) => e.sourceFilePath.startsWith('App/'))
           .map((e) => `${e.source}@${e.sourceFilePath}->${e.target}@${e.targetFilePath}`)
-          .sort(),
+          .sort(compareCodeUnits),
       ).toEqual(variant.calls);
     });
   });
