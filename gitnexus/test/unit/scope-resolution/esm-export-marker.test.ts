@@ -539,6 +539,35 @@ describe('@declaration.is-default-export (#3956)', () => {
     }
   });
 
+  it('does not declare a parenthesized timer handle as a function (#323 review)', () => {
+    const fnNames = (src: string) =>
+      emitTsScopeCaptures(src, 'x.ts')
+        .filter((m) => m['@declaration.function'] !== undefined)
+        .map((m) => m['@declaration.name']?.text);
+    expect(fnNames('const t = (setTimeout(() => 1, 100));')).not.toContain('t');
+    expect(fnNames('const t = (queueMicrotask(() => 1));')).not.toContain('t');
+    expect(fnNames('const t = (wrapTimer(() => 1));')).toContain('t');
+  });
+
+  it('exports nothing through a reassigned alias (#323 review)', () => {
+    for (const [emit, file] of BOTH_EMITTERS) {
+      expect(
+        defaultExports(
+          emit,
+          'function Bar() {}\nfunction Other() {}\nlet Card = memo(Bar);\nCard = memo(Other);\nexport default memo(Card);',
+          file,
+        ),
+      ).toEqual([]);
+      expect(
+        defaultExports(
+          emit,
+          'function Bar() {}\nlet Card = memo(Bar);\nexport default memo(Card);',
+          file,
+        ),
+      ).toEqual(['Bar']);
+    }
+  });
+
   it('declares non-null-asserted callable initializers as functions (#323)', () => {
     const functionNames = (src: string) =>
       [

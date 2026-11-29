@@ -147,7 +147,14 @@ export function wrappedCallableDeclarationQueries(
   const fn = `[(arrow_function) (function_expression)]${captures.fn}`;
   const values: { value: string; predicate?: string }[] = [
     { value: `[(arrow_function) (function_expression) (generator_function)]${captures.fn}` },
-    { value: `(call_expression function: (identifier) arguments: (arguments ${fn}))` },
+    {
+      // Timer callees return a handle, not a component: `setTimeout(() => …)`
+      // is not a Function, so the wrapped form must not become one either.
+      value: `(call_expression function: (identifier) @wrap.callee arguments: (arguments ${fn}))`,
+      predicate: DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST.map(
+        (name) => `(#not-eq? @wrap.callee "${name}")`,
+      ).join(' '),
+    },
     {
       value: `(call_expression function: (member_expression property: (property_identifier) @callee) arguments: (arguments ${fn}))`,
       predicate: ARRAY_METHOD_NOT_ANY_OF_PREDICATE,
@@ -290,6 +297,17 @@ const CALLABLE_VALUES: ReadonlySet<string> = new Set([
   'class',
 ]);
 
+/** Is `name` the target of any assignment in the file (`x = …`, `x += …`)? */
+function isReassigned(root: SyntaxNode, name: string): boolean {
+  return [
+    ...root.descendantsOfType('assignment_expression'),
+    ...root.descendantsOfType('augmented_assignment_expression'),
+  ].some((assignment) => {
+    const left = assignment.childForFieldName('left');
+    return left?.type === 'identifier' && decodeIdentifierEscapes(left.text) === name;
+  });
+}
+
 /**
  * The top-level function or class `name` stands for: one declared directly,
  * bound to a function or class expression (bare or inside component wrappers:
@@ -305,6 +323,9 @@ function resolveLocalComponent(
 ): string | undefined {
   if (seen.has(name)) return undefined;
   seen.add(name);
+  // A reassigned binding has no single component: its value at the export is
+  // not its initializer. Refuse it rather than guess (`let C = memo(A); C = memo(B)`).
+  if (isReassigned(root, name)) return undefined;
   for (const stmt of root.namedChildren) {
     const declaration =
       stmt.type === 'export_statement' ? stmt.childForFieldName('declaration') : stmt;
