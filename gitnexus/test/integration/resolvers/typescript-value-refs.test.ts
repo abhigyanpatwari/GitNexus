@@ -426,6 +426,22 @@ jsApi.getJsLocal = getJsLocal;
 import { jsApi } from './api';
 export function useJsLocal() { return jsApi.getJsLocal(1); }
 `,
+      // One object with more functions under one key than the fan-out cap.
+      'src/bulk.ts': [
+        ...Array.from(
+          { length: MAX_PROPERTY_DISPATCH_FANOUT + 1 },
+          (_, i) => `function bulk${i}(): void {}`,
+        ),
+        'export const bulk: any = {};',
+        ...Array.from(
+          { length: MAX_PROPERTY_DISPATCH_FANOUT + 1 },
+          (_, i) => `bulk.common = bulk${i};`,
+        ),
+      ].join('\n'),
+      'src/bulk-use.ts': `
+import { bulk } from './bulk';
+export function callBulk() { bulk.common(); }
+`,
     });
     const result = await runPipelineFromRepo(repoDir, () => {}, {});
     calls = getRelationships(result, 'CALLS');
@@ -458,6 +474,10 @@ export function useJsLocal() { return jsApi.getJsLocal(1); }
       'useJsLocal->getJsLocal',
       'useLocal->getLocal',
     ]);
+  });
+
+  it('applies the fan-out cap to one owner with too many functions under a key', () => {
+    expect(calls.filter((c) => c.source === 'callBulk')).toEqual([]);
   });
 
   it('emits nothing for a non-callable assigned value', () => {

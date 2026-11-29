@@ -500,6 +500,18 @@ export function emitPropertyDispatchCalls(
       if (skippedKeyNames.length < 20) skippedKeyNames.push(key);
     }
   }
+  // Owned registrations fan out only to one owner's functions, so the same cap
+  // applies per owner and key: many objects may share a key, but one object
+  // with too many functions under it is dropped like a promiscuous key.
+  for (const [key, byOwner] of ownedRegistrations) {
+    for (const [ownerId, defs] of byOwner) {
+      if (defs.size <= MAX_PROPERTY_DISPATCH_FANOUT) continue;
+      byOwner.delete(ownerId);
+      skippedKeys++;
+      if (skippedKeyNames.length < 20) skippedKeyNames.push(key);
+    }
+    if (byOwner.size === 0) ownedRegistrations.delete(key);
+  }
 
   // Sweep 2 — synthesize CALLS from member-call sites through registered keys.
   let callsEmitted = 0;
