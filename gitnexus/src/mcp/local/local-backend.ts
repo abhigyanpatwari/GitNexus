@@ -67,10 +67,10 @@ import { LBUG_ID_PROBE_BATCH_SIZE, LBUG_QUERY_BATCH_SIZE } from '../../core/lbug
 import type { BM25SearchResult } from '../../core/search/bm25-index.js';
 import { chunk, mapConcurrent } from '../../lib/utils.js';
 import { pathSuffixOf } from './path-predicate.js';
-import { toZeroBasedLine } from '../../core/ingestion/utils/line-base.js';
 import {
   MAX_OUTPUT_SYMBOLS,
   SYMBOLS_FOR_RANGES_SCHEMA_VERSION,
+  boundsPerFile,
   commitMatches,
   matchRangesToSymbols,
   parseSymbolsForRangesRequest,
@@ -7047,32 +7047,16 @@ export class LocalBackend {
     if (fileBatches.includes(undefined)) partial = true;
     const resolutions = resolveRequestedPaths(
       requestedPaths,
-      fileBatches.flatMap((rows) =>
-        (rows ?? []).map((row: { filePath: unknown }) => String(row.filePath)),
-      ),
+      fileBatches.flatMap((rows) => (rows ?? []).map((row: { filePath: string }) => row.filePath)),
     );
 
-    // One bound per resolved file: the [lo, hi] span of every range asked of
-    // it, in the graph's 0-based space. The per-range test runs in JS.
-    const spans = new Map<string, { path: string; lo: number; hi: number }>();
-    for (const range of parsed.ranges) {
-      const resolution = resolutions.get(range.filePath);
-      if (!resolution || !('indexedPath' in resolution)) continue;
-      const path = resolution.indexedPath;
-      const lo = toZeroBasedLine(range.startLine);
-      const hi = toZeroBasedLine(range.endLine);
-      const span = spans.get(path);
-      if (span) {
-        span.lo = Math.min(span.lo, lo);
-        span.hi = Math.max(span.hi, hi);
-      } else spans.set(path, { path, lo, hi });
-    }
+    const bounds = boundsPerFile(parsed.ranges, resolutions);
     // `n.filePath IN $paths` is the batch-wide prefilter `detectChanges`
     // documents: redundant with `= b.path`, but it keeps the engine from
     // materialising the whole node table under the UNWIND cross product.
     const symbolBatches = await mapConcurrent(
-      chunk([...spans.values()], LBUG_QUERY_BATCH_SIZE),
-      (bounds) =>
+      chunk(bounds, LBUG_QUERY_BATCH_SIZE),
+      (batch) =>
         executeParameterized(
           repo.lbugPath,
           `UNWIND $bounds AS b
@@ -7083,7 +7067,7 @@ export class LocalBackend {
              AND n.startLine <= b.hi AND n.endLine >= b.lo
            RETURN n.id AS id, n.name AS name, labels(n) AS type,
                   n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine`,
-          { bounds, paths: bounds.map((b) => b.path) },
+          { bounds: batch, paths: batch.map((b) => b.path) },
         ),
       { onError: (error) => logQueryError('symbols-for-ranges:symbols', error) },
     );

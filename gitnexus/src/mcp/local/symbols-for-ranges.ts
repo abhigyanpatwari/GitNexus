@@ -257,6 +257,67 @@ function startsAfter(sorted: SymbolRow[], line: number): number {
 }
 
 /**
+ * The hits of one range [lo, hi] that are primary for it, each with the hits
+ * that enclose it. One sweep in position order: `open` holds the hits that
+ * have not ended before the current one starts, which is every symbol that can
+ * enclose it and only as many as the nesting is deep.
+ */
+function primaryHits(
+  hits: SymbolRow[],
+  lo: number,
+  hi: number,
+): { row: SymbolRow; enclosing: SymbolRow[] }[] {
+  const primary: { row: SymbolRow; enclosing: SymbolRow[] }[] = [];
+  let open: SymbolRow[] = [];
+  for (let i = 0; i < hits.length; i++) {
+    const row = hits[i];
+    open = open.filter((outer) => outer.endLine >= row.startLine);
+    const enclosing = open.filter((outer) => strictlyInside(row, outer));
+    open.push(row);
+    if (touchesOwnLines(hits, i, lo, hi)) primary.push({ row, enclosing });
+  }
+  return primary;
+}
+
+type Match = { symbol: MatchedSymbol; parents: Map<string, SymbolRow> };
+
+/** The entry for `row`, created on its first match. */
+function matchFor(matches: Map<string, Match>, row: SymbolRow): Match {
+  let match = matches.get(row.id);
+  if (!match) {
+    const symbol = { ...toRef(row), filePath: row.filePath, matchedRanges: [], parents: [] };
+    match = { symbol, parents: new Map() };
+    matches.set(row.id, match);
+  }
+  return match;
+}
+
+/**
+ * One 0-based [lo, hi] bound per resolved file, covering every range asked of
+ * it. The graph query fetches each file's rows once; the per-range test runs
+ * in `matchRangesToSymbols`.
+ */
+export function boundsPerFile(
+  ranges: RangeRequest[],
+  resolutions: Map<string, PathResolution>,
+): { path: string; lo: number; hi: number }[] {
+  const spans = new Map<string, { path: string; lo: number; hi: number }>();
+  for (const range of ranges) {
+    const resolution = resolutions.get(range.filePath);
+    if (!resolution || !('indexedPath' in resolution)) continue;
+    const path = resolution.indexedPath;
+    const lo = toZeroBasedLine(range.startLine);
+    const hi = toZeroBasedLine(range.endLine);
+    const span = spans.get(path);
+    if (span) {
+      span.lo = Math.min(span.lo, lo);
+      span.hi = Math.max(span.hi, hi);
+    } else spans.set(path, { path, lo, hi });
+  }
+  return [...spans.values()];
+}
+
+/**
  * Map each range onto the symbols it overlaps.
  *
  * A symbol is primary for a range when the range touches one of its own lines:
@@ -285,7 +346,7 @@ export function matchRangesToSymbols(
   }
   for (const list of rowsByPath.values()) list.sort(byPosition);
 
-  const matches = new Map<string, { symbol: MatchedSymbol; parents: Map<string, SymbolRow> }>();
+  const matches = new Map<string, Match>();
   const unmatched: UnmatchedRange[] = [];
   for (const range of ranges) {
     const echo = {
@@ -317,22 +378,8 @@ export function matchRangesToSymbols(
       unmatched.push({ ...echo, reason: 'no-symbol-in-range' });
       continue;
     }
-    // One sweep in position order. `open` holds the hits that have not ended
-    // before the current one starts: every symbol that can enclose it, and
-    // only as many as the nesting is deep.
-    let open: SymbolRow[] = [];
-    for (let i = 0; i < hits.length; i++) {
-      const row = hits[i];
-      open = open.filter((outer) => outer.endLine >= row.startLine);
-      const enclosing = open.filter((outer) => strictlyInside(row, outer));
-      open.push(row);
-      if (!touchesOwnLines(hits, i, lo, hi)) continue;
-      let match = matches.get(row.id);
-      if (!match) {
-        const symbol = { ...toRef(row), filePath: row.filePath, matchedRanges: [], parents: [] };
-        match = { symbol, parents: new Map() };
-        matches.set(row.id, match);
-      }
+    for (const { row, enclosing } of primaryHits(hits, lo, hi)) {
+      const match = matchFor(matches, row);
       match.symbol.matchedRanges.push({
         index: range.index,
         startLine: range.startLine,
