@@ -20,7 +20,7 @@ const unitCost = (code: number): number => (code < 0x80 ? 1 : THIRDS_PER_TOKEN);
 
 function costInThirds(text: string): number {
   let cost = 0;
-  for (let i = 0; i < text.length; i++) cost += unitCost(text.charCodeAt(i));
+  for (let i = 0; i < text.length; i++) cost += unitCost(text.codePointAt(i) ?? 0);
   return cost;
 }
 
@@ -29,13 +29,13 @@ function prefixWithin(text: string, limit: number): string {
   let cost = 0;
   let end = 0;
   while (end < text.length) {
-    const next = cost + unitCost(text.charCodeAt(end));
+    const next = cost + unitCost(text.codePointAt(end) ?? 0);
     if (next > limit) break;
     cost = next;
     end++;
   }
-  const last = text.charCodeAt(end - 1);
-  if (end < text.length && last >= 0xd800 && last <= 0xdbff) end--;
+  // A code point above U+FFFF starting at end - 1 is a surrogate pair cut in half.
+  if (end > 0 && end < text.length && (text.codePointAt(end - 1) ?? 0) > 0xffff) end--;
   return text.slice(0, end);
 }
 /** Tokens held back for tokenizer variance and request framing. */
@@ -194,13 +194,21 @@ function keepLines(lines: string[], maxTokens: number, max: number): string {
 export type PromptPart = string | { sections: string[] } | { lines: string[]; max?: number };
 
 /** Tokens a part needs to come through whole, including the per-section join reserve. */
-const partTokens = (part: PromptPart): number =>
-  typeof part === 'string'
-    ? estimateTokensSafe(part)
-    : 'sections' in part
-      ? part.sections.reduce((sum, section) => sum + estimateTokensSafe(section) + 1, 0)
-      : estimateTokensSafe(part.lines.slice(0, part.max ?? part.lines.length).join('\n')) +
-        (part.lines.length > (part.max ?? part.lines.length) ? OMITTED_NOTE_TOKENS : 0);
+function partTokens(part: PromptPart): number {
+  if (typeof part === 'string') return estimateTokensSafe(part);
+  if ('sections' in part)
+    return part.sections.reduce((sum, section) => sum + estimateTokensSafe(section) + 1, 0);
+  const max = part.max ?? part.lines.length;
+  const note = part.lines.length > max ? OMITTED_NOTE_TOKENS : 0;
+  return estimateTokensSafe(part.lines.slice(0, max).join('\n')) + note;
+}
+
+/** Fit one part into `limit` tokens. */
+function fitPart(part: PromptPart, limit: number): string {
+  if (typeof part === 'string') return clipToTokens(part, limit);
+  if ('sections' in part) return joinSectionsToBudget(part.sections, limit);
+  return keepLines(part.lines, limit, part.max ?? part.lines.length);
+}
 
 /**
  * Fill `template` so the complete prompt stays within `budget` tokens. The
@@ -223,14 +231,8 @@ export function fillTemplateWithinBudget(
   const shares = shareBudget(wanted, room);
   const vars: Record<string, string> = {};
   keys.forEach((key, i) => {
-    const part = parts[key];
     const limit = uses[i] ? Math.floor(shares[i] / uses[i]) : 0;
-    vars[key] =
-      typeof part === 'string'
-        ? clipToTokens(part, limit)
-        : 'sections' in part
-          ? joinSectionsToBudget(part.sections, limit)
-          : keepLines(part.lines, limit, part.max ?? part.lines.length);
+    vars[key] = fitPart(parts[key], limit);
   });
   return fillTemplate(template, vars);
 }
