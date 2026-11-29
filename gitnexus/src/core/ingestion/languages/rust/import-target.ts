@@ -356,8 +356,8 @@ function cargoNamedTarget(
                 { parsedFiles: context.parsedFiles, parsedImport: glob },
                 visited,
               );
-              return (target === null ? [] : typeof target === 'string' ? [target] : target).some(
-                (file) => workspace.definitionsByFile.get(file)?.has(imported.importedName),
+              return targetFiles(target).some((file) =>
+                workspace.definitionsByFile.get(file)?.has(imported.importedName),
               );
             })
           )
@@ -465,6 +465,12 @@ function moduleHomonymTargets(
   const defs = workspace.definitionsByFile.get(parent)?.get(name) ?? [];
   const homonym = defs.some((def) => def.type !== 'Namespace') && onlyModuleItems(defs, workspace);
   return homonym ? [target, parent] : null;
+}
+
+/** The files an import target names. */
+function targetFiles(target: string | readonly string[] | null): readonly string[] {
+  if (target === null) return [];
+  return typeof target === 'string' ? [target] : target;
 }
 
 /**

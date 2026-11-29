@@ -147,18 +147,25 @@ function literalPath(text: string): string | undefined {
  * undefined; with it, the construct is reported and skipped, so the result is
  * the modules this file provably declares — possibly not all of them.
  */
+export interface RustModuleWalk {
+  /** Receives `mod` files the layout names but `files` lacks. */
+  readonly missingFiles?: Set<string>;
+  readonly isCrateRoot?: boolean;
+  readonly moduleLinks?: RustModuleLink[];
+  /** Makes an unknown construct skip instead of failing the whole walk. */
+  readonly onUncertain?: () => void;
+  /** Receives `name → crates` for each `extern crate crate [as name];` at a Cargo root. */
+  readonly externAliases?: Map<string, Set<string>>;
+}
+
 export function rustModuleFiles(
   root: Parser.SyntaxNode,
   file: string,
   ownsDirectory: boolean,
   files: ReadonlySet<string>,
-  missingFiles?: Set<string>,
-  isCrateRoot = false,
-  moduleLinks?: RustModuleLink[],
-  onUncertain?: () => void,
-  /** Receives `name → crates` for each `extern crate crate [as name];` at a Cargo root. */
-  externAliases?: Map<string, Set<string>>,
+  walk: RustModuleWalk = {},
 ): readonly { file: string; ownsDirectory: boolean }[] | undefined {
+  const { missingFiles, isCrateRoot = false, moduleLinks, onUncertain, externAliases } = walk;
   /** True when the caller wants the strict all-or-nothing answer. */
   const abort = (): boolean => {
     if (onUncertain === undefined) return true;
@@ -247,6 +254,8 @@ export function rustModuleFiles(
   while (pending.length) {
     const context = pending.pop()!;
     let attributes: Parser.SyntaxNode[] = [];
+    // An unknown outer attribute may be a macro that rewrites or drops its item.
+    let expandingAttribute = false;
     for (const node of context.node.namedChildren) {
       if (node.type === 'line_comment' || node.type === 'block_comment') continue;
       if (node.type === 'attribute_item' || node.type === 'inner_attribute_item') {
@@ -266,12 +275,18 @@ export function rustModuleFiles(
               ['(', ')', ',', 'identifier', 'line_comment', 'block_comment'].includes(item.type),
             );
           if (!builtinDerive && abort()) return undefined;
-        } else if ((!name || !NON_EXPANDING_ATTRIBUTES.has(name)) && abort()) return undefined;
+        } else if (!name || !NON_EXPANDING_ATTRIBUTES.has(name)) {
+          if (abort()) return undefined;
+          // `#[macro_use]` imports macros the walk cannot see, but keeps its item.
+          if (node.type === 'attribute_item' && name !== 'macro_use') expandingAttribute = true;
+        }
         if (node.type === 'attribute_item') attributes.push(node);
         continue;
       }
       const attrs = attributes;
+      const expanded = expandingAttribute;
       attributes = [];
+      expandingAttribute = false;
       // At a Cargo root, `extern crate X as Y;` binds `Y` in the root module and
       // adds it to the extern prelude; the loader maps it like a dependency
       // name. Elsewhere an alias binds a module-local name the scope captures
@@ -280,11 +295,13 @@ export function rustModuleFiles(
       if (node.type === 'extern_crate_declaration') {
         const crate = node.childForFieldName('name')?.text;
         const alias = node.childForFieldName('alias')?.text ?? crate;
-        if (isCrateRoot && context.node === root && crate && alias && externAliases) {
+        // Under an attribute macro the declaration may not survive expansion;
+        // that attribute already made the file opaque.
+        if (isCrateRoot && context.node === root && crate && alias && externAliases && !expanded) {
           // Two declarations of one alias are `#[cfg]` alternatives: keep both.
-          let crates = externAliases.get(alias);
-          if (!crates) externAliases.set(alias, (crates = new Set()));
+          const crates = externAliases.get(alias) ?? new Set<string>();
           crates.add(crate);
+          externAliases.set(alias, crates);
         } else if (node.childForFieldName('alias') !== null && abort()) return undefined;
         continue;
       }

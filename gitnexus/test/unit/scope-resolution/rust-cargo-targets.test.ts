@@ -623,6 +623,29 @@ describe('Rust module membership', () => {
     expect(rustFilesShareCargoTarget(config, 'app/src/lib.rs', 'app/tests/helper.rs')).toBe(false);
   });
 
+  it('takes no alias from under an attribute macro', async () => {
+    const dir = fixture({
+      'Cargo.toml': '[workspace]\nmembers = ["dep", "app"]\n',
+      'dep/Cargo.toml': '[package]\nname = "dep"\nversion = "0.1.0"\nedition = "2021"\n',
+      'dep/src/lib.rs': '',
+      'app/Cargo.toml':
+        '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\ndep = { path = "../dep" }\n',
+      'app/src/lib.rs':
+        '#[custom_macro]\nextern crate dep as renamed;\n#[cfg(unix)]\nextern crate dep as kept;\n#[macro_use]\nextern crate dep as imported;\n',
+      'app/tests/helper.rs': '',
+    });
+    const config = await loadRustCargoTargets(dir);
+    // The macro may rewrite or drop the declaration it decorates.
+    expect(rustCargoExternRoots(config, 'app/src/lib.rs', 'renamed')).toEqual([]);
+    // Built-in attributes keep the declaration.
+    for (const alias of ['kept', 'imported']) {
+      expect(rustCargoExternRoots(config, 'app/src/lib.rs', alias)).toEqual(['dep/src/lib.rs']);
+    }
+    expect(
+      rustFilesShareCargoTarget(config, 'app/src/lib.rs', 'app/tests/helper.rs'),
+    ).toBeUndefined();
+  });
+
   it('ignores module-like text in strings and comments', async () => {
     const dir = fixture({
       'Cargo.toml': PACKAGE,

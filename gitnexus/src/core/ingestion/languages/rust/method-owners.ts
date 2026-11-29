@@ -5,6 +5,7 @@ import {
   tagNamespacePrefixes,
 } from '../../scope-resolution/scope/walkers.js';
 import { rustFilesKnownToShareTarget } from './cargo-targets.js';
+import { withoutTypeArguments } from './simple-hooks.js';
 
 /**
  * Populate `ownerId` on Rust method defs.
@@ -55,39 +56,70 @@ export function populateRustWorkspaceOwners(
   parsedFiles: readonly ParsedFile[],
   ctx: { readonly resolutionConfig?: unknown },
 ): void {
-  const config = ctx.resolutionConfig;
-  const typesByName = new Map<string, { readonly nodeId: string; readonly file: string }[]>();
+  const typesByName = new Map<string, WorkspaceType[]>();
   for (const parsed of parsedFiles) {
     for (const scope of parsed.scopes) {
-      if (scope.kind !== 'Module' && scope.kind !== 'Namespace') continue;
-      for (const [name, bindings] of scope.bindings) {
-        for (const binding of bindings) {
-          if (binding.origin !== 'local' || !IMPL_TARGET_TYPES.has(binding.def.type)) continue;
-          const entries = typesByName.get(name) ?? [];
-          entries.push({ nodeId: binding.def.nodeId, file: parsed.filePath });
-          typesByName.set(name, entries);
-        }
-      }
+      if (scope.kind === 'Module' || scope.kind === 'Namespace')
+        addModuleLevelTypes(scope, parsed.filePath, typesByName);
     }
   }
   for (const parsed of parsedFiles) {
     for (const scope of parsed.scopes) {
-      if (scope.kind !== 'Function') continue;
-      const methods = scope.ownedDefs.filter((d) => d.type === 'Method' && d.ownerId === undefined);
-      if (methods.length === 0) continue;
-      const receiver = [...scope.typeBindings.values()].find((tb) => tb.source === 'self')?.rawName;
-      const name = receiver?.replace(/<.*$/s, '').split('::').pop()?.trim();
-      if (!name) continue;
-      const owners = new Set(
-        (typesByName.get(name) ?? [])
-          .filter((type) => rustFilesKnownToShareTarget(config, parsed.filePath, type.file))
-          .map((type) => type.nodeId),
-      );
-      if (owners.size !== 1) continue;
-      const [ownerId] = owners;
-      for (const def of methods) (def as { ownerId?: string }).ownerId = ownerId;
+      if (scope.kind === 'Function')
+        attachWorkspaceOwner(scope, parsed.filePath, typesByName, ctx.resolutionConfig);
     }
   }
+}
+
+interface WorkspaceType {
+  readonly nodeId: string;
+  readonly file: string;
+}
+
+type RustScope = ParsedFile['scopes'][number];
+
+/** A module scope's own structs, enums and unions, by simple name. */
+function addModuleLevelTypes(
+  scope: RustScope,
+  file: string,
+  typesByName: Map<string, WorkspaceType[]>,
+): void {
+  for (const [name, bindings] of scope.bindings) {
+    for (const binding of bindings) {
+      if (binding.origin !== 'local' || !IMPL_TARGET_TYPES.has(binding.def.type)) continue;
+      const entries = typesByName.get(name) ?? [];
+      entries.push({ nodeId: binding.def.nodeId, file });
+      typesByName.set(name, entries);
+    }
+  }
+}
+
+/** Gives a method scope's ownerless methods the one workspace type its impl names. */
+function attachWorkspaceOwner(
+  scope: RustScope,
+  file: string,
+  typesByName: ReadonlyMap<string, readonly WorkspaceType[]>,
+  config: unknown,
+): void {
+  const methods = scope.ownedDefs.filter((d) => d.type === 'Method' && d.ownerId === undefined);
+  const name = methods.length === 0 ? undefined : implTypeName(scope);
+  if (!name) return;
+  const owners = new Set(
+    (typesByName.get(name) ?? [])
+      .filter((type) => rustFilesKnownToShareTarget(config, file, type.file))
+      .map((type) => type.nodeId),
+  );
+  if (owners.size !== 1) return;
+  const [ownerId] = owners;
+  for (const def of methods) (def as { ownerId?: string }).ownerId = ownerId;
+}
+
+/** The simple type name of a method scope's `self` receiver (`a::Foo<T>` → `Foo`). */
+function implTypeName(scope: RustScope): string | undefined {
+  const receiver = [...scope.typeBindings.values()].find((tb) => tb.source === 'self')?.rawName;
+  return receiver === undefined
+    ? undefined
+    : withoutTypeArguments(receiver).split('::').pop()?.trim();
 }
 
 function populateRustImplOwners(parsed: ParsedFile): void {

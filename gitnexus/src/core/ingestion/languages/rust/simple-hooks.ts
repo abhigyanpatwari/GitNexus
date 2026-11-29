@@ -111,3 +111,9 @@ export function rustReceiverBinding(functionScope: Scope): TypeRef | null {
   }
   return null;
 }
+
+/** A type's text without its type arguments: `Vec<T>` → `Vec`. */
+export function withoutTypeArguments(type: string): string {
+  const open = type.indexOf('<');
+  return open === -1 ? type : type.slice(0, open);
+}

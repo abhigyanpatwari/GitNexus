@@ -664,32 +664,21 @@ export async function loadRustCargoTargets(repoPath: string): Promise<unknown> {
           const missing = new Set<string>();
           const moduleLinks: RustModuleLink[] = [];
           const externAliases = new Map<string, Set<string>>();
-          let result = rustModuleFiles(
-            tree.rootNode,
-            file,
-            ownsDirectory,
-            files,
-            missing,
-            file === target,
+          const walk = {
+            isCrateRoot: file === target,
             moduleLinks,
-            () => opaqueFiles.add(file),
+            onUncertain: () => opaqueFiles.add(file),
             externAliases,
-          );
+          };
+          let result = rustModuleFiles(tree.rootNode, file, ownsDirectory, files, {
+            ...walk,
+            missingFiles: missing,
+          });
           if (result === undefined && missing.size > 0) {
             await discover(missing);
             moduleLinks.length = 0;
             externAliases.clear();
-            result = rustModuleFiles(
-              tree.rootNode,
-              file,
-              ownsDirectory,
-              files,
-              undefined,
-              file === target,
-              moduleLinks,
-              () => opaqueFiles.add(file),
-              externAliases,
-            );
+            result = rustModuleFiles(tree.rootNode, file, ownsDirectory, files, walk);
           }
           if (result === undefined) return undefined;
           if (file === target) externAliasesByTarget.set(target, externAliases);
@@ -718,8 +707,8 @@ export async function loadRustCargoTargets(repoPath: string): Promise<unknown> {
     // of the root module (`crate::Y::…`). A crate outside the workspace maps to
     // nothing, like that crate's own name.
     for (const [target, aliases] of externAliasesByTarget) {
-      let imports = rootImports.get(target);
-      if (!imports) rootImports.set(target, (imports = new Map()));
+      const imports = rootImports.get(target) ?? new Map<string, Set<string>>();
+      rootImports.set(target, imports);
       const named = new Map(
         [...aliases].map(([alias, crates]) => [
           alias,

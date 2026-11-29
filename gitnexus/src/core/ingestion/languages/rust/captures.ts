@@ -11,6 +11,7 @@ import { getRustParser, getRustScopeQuery } from './query.js';
 import { recordRustCacheHit, recordRustCacheMiss } from './cache-stats.js';
 import { splitRustUseDeclaration } from './import-decomposer.js';
 import { synthesizeRustReceiverBinding } from './receiver-binding.js';
+import { withoutTypeArguments } from './simple-hooks.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
@@ -294,13 +295,11 @@ export function emitRustScopeCaptures(
       if (callNode !== null) {
         const arity = computeRustCallArity(callNode);
         grouped['@reference.arity'] = syntheticCapture('@reference.arity', callNode, String(arity));
-        const argumentTypes =
-          callNode.type === 'call_expression'
-            ? computeRustArgumentTypes(
-                callNode,
-                (typeFacts ??= collectRustFileTypeFacts(tree.rootNode)),
-              )
-            : undefined;
+        let argumentTypes: readonly string[] | undefined;
+        if (callNode.type === 'call_expression') {
+          typeFacts ??= collectRustFileTypeFacts(tree.rootNode);
+          argumentTypes = computeRustArgumentTypes(callNode, typeFacts);
+        }
         if (argumentTypes !== undefined) {
           grouped['@reference.parameter-types'] = syntheticCapture(
             '@reference.parameter-types',
@@ -530,7 +529,7 @@ function computeRustParameterTypes(
     if (child.type !== 'parameter') continue;
     types.push(rustSlotType(child.childForFieldName('type')?.text ?? '', selfType, generics));
   }
-  return types.length > 0 && types.some((type) => type !== '') ? types : undefined;
+  return types.some((type) => type !== '') ? types : undefined;
 }
 
 /**
@@ -551,40 +550,51 @@ function collectRustFileTypeFacts(root: SyntaxNode): RustFileTypeFacts {
   // Items live at the file level and in `mod` bodies.
   const scan = [root];
   for (let node = scan.pop(); node !== undefined; node = scan.pop()) {
-    if (node.type === 'enum_item' && node.childForFieldName('type_parameters') === null) {
-      const name = node.childForFieldName('name')?.text;
-      const names = new Set<string>();
-      for (const variant of node.childForFieldName('body')?.namedChildren ?? []) {
-        const variantName =
-          variant.type === 'enum_variant' ? variant.childForFieldName('name')?.text : undefined;
-        if (variantName !== undefined) names.add(variantName);
-      }
-      if (name !== undefined) variants.set(name, variants.has(name) ? null : names);
-    }
-    const selfType =
-      node.type === 'impl_item' &&
-      node.childForFieldName('trait') === null &&
-      node.childForFieldName('type_parameters') === null
-        ? node.childForFieldName('type')
-        : null;
-    if (selfType?.type === 'type_identifier') {
-      for (const item of node.childForFieldName('body')?.namedChildren ?? []) {
-        const name =
-          item.type === 'function_item' ? item.childForFieldName('name')?.text : undefined;
-        if (name === undefined) continue;
-        const declared = item.childForFieldName('return_type');
-        const type =
-          declared === null
-            ? ''
-            : rustSlotType(declared.text, selfType.text, rustTypeParameters(item, node));
-        const key = `${selfType.text}::${name}`;
-        returns.set(key, returns.has(key) && returns.get(key) !== type ? '' : type);
-      }
-    }
+    if (node.type === 'enum_item') recordEnumVariants(node, variants);
+    if (node.type === 'impl_item') recordAssociatedReturns(node, returns);
     if (node.type === 'source_file' || node.type === 'mod_item' || node.type === 'declaration_list')
       scan.push(...node.namedChildren);
   }
   return { variants, returns };
+}
+
+/** A non-generic enum's variant names; a second enum of the name records null. */
+function recordEnumVariants(
+  enumNode: SyntaxNode,
+  variants: Map<string, ReadonlySet<string> | null>,
+): void {
+  if (enumNode.childForFieldName('type_parameters') !== null) return;
+  const name = enumNode.childForFieldName('name')?.text;
+  if (name === undefined) return;
+  const names = new Set<string>();
+  for (const variant of enumNode.childForFieldName('body')?.namedChildren ?? []) {
+    const variantName =
+      variant.type === 'enum_variant' ? variant.childForFieldName('name')?.text : undefined;
+    if (variantName !== undefined) names.add(variantName);
+  }
+  variants.set(name, variants.has(name) ? null : names);
+}
+
+/** Declared returns of a non-generic inherent impl's associated fns, by `Type::fn`. */
+function recordAssociatedReturns(implNode: SyntaxNode, returns: Map<string, string>): void {
+  if (
+    implNode.childForFieldName('trait') !== null ||
+    implNode.childForFieldName('type_parameters') !== null
+  )
+    return;
+  const selfType = implNode.childForFieldName('type');
+  if (selfType?.type !== 'type_identifier') return;
+  for (const item of implNode.childForFieldName('body')?.namedChildren ?? []) {
+    const name = item.type === 'function_item' ? item.childForFieldName('name')?.text : undefined;
+    if (name === undefined) continue;
+    const declared = item.childForFieldName('return_type');
+    const type =
+      declared === null
+        ? ''
+        : rustSlotType(declared.text, selfType.text, rustTypeParameters(item, implNode));
+    const key = `${selfType.text}::${name}`;
+    returns.set(key, returns.has(key) && returns.get(key) !== type ? '' : type);
+  }
 }
 
 interface RustArgumentScope {
@@ -621,61 +631,66 @@ function rustExpressionSlotType(expr: SyntaxNode | null, scope: RustArgumentScop
         ? expr.childForFieldName('value')
         : (expr.namedChildren[0] ?? null);
   }
-  if (expr === null || expr === undefined) return '';
-  const typeName = (node: SyntaxNode | null): string | undefined =>
-    node?.text === 'Self'
-      ? scope.selfType?.replace(/<.*$/s, '')
-      : node?.type === 'identifier'
-        ? node.text
-        : undefined;
-  // `Type::Variant`: a variant of a same-file enum is a value of that enum.
-  const variantOf = (path: SyntaxNode | null): string => {
-    const owner = typeName(path?.childForFieldName('path') ?? null);
-    const name = path?.childForFieldName('name')?.text;
-    return owner !== undefined &&
-      name !== undefined &&
-      scope.facts.variants.get(owner)?.has(name) === true
-      ? owner
-      : '';
-  };
+  if (expr === null) return '';
   switch (expr.type) {
     case 'self':
       return scope.selfType ?? '';
     case 'identifier':
       return scope.declared.get(expr.text) ?? '';
     case 'scoped_identifier':
-      return variantOf(expr);
-    case 'struct_expression': {
-      const name = expr.childForFieldName('name');
-      if (name?.type === 'scoped_type_identifier') return variantOf(name);
-      return name?.type === 'type_identifier'
-        ? rustSlotType(name.text, scope.selfType, scope.generics)
-        : '';
-    }
-    case 'call_expression': {
-      const callee = expr.childForFieldName('function');
-      if (callee?.type === 'scoped_identifier') {
-        const owner = typeName(callee.childForFieldName('path'));
-        const name = callee.childForFieldName('name')?.text;
-        return (
-          variantOf(callee) ||
-          (owner === undefined || name === undefined
-            ? ''
-            : (scope.facts.returns.get(`${owner}::${name}`) ?? ''))
-        );
-      }
-      // `x.clone()` has `x`'s type.
-      if (
-        callee?.type === 'field_expression' &&
-        callee.childForFieldName('field')?.text === 'clone' &&
-        expr.childForFieldName('arguments')?.namedChildCount === 0
-      )
-        return rustExpressionSlotType(callee.childForFieldName('value'), scope);
-      return '';
-    }
+      return rustVariantOwner(expr, scope);
+    case 'struct_expression':
+      return rustStructSlotType(expr, scope);
+    case 'call_expression':
+      return rustCallSlotType(expr, scope);
     default:
       return '';
   }
+}
+
+/** The type a path head names: a plain identifier, or `Self` in an impl. */
+function rustTypeName(node: SyntaxNode | null, scope: RustArgumentScope): string | undefined {
+  if (node?.text === 'Self') {
+    return scope.selfType === undefined ? undefined : withoutTypeArguments(scope.selfType);
+  }
+  return node?.type === 'identifier' ? node.text : undefined;
+}
+
+/** `Type::Variant`: a variant of a same-file enum is a value of that enum. */
+function rustVariantOwner(path: SyntaxNode | null, scope: RustArgumentScope): string {
+  const owner = rustTypeName(path?.childForFieldName('path') ?? null, scope);
+  const name = path?.childForFieldName('name')?.text;
+  if (owner === undefined || name === undefined) return '';
+  return scope.facts.variants.get(owner)?.has(name) === true ? owner : '';
+}
+
+/** `Type { … }` is a `Type`; `Enum::Variant { … }` an `Enum`. */
+function rustStructSlotType(expr: SyntaxNode, scope: RustArgumentScope): string {
+  const name = expr.childForFieldName('name');
+  if (name?.type === 'scoped_type_identifier') return rustVariantOwner(name, scope);
+  return name?.type === 'type_identifier'
+    ? rustSlotType(name.text, scope.selfType, scope.generics)
+    : '';
+}
+
+/** `Enum::Variant(…)`, `Type::f(…)` with a same-file declared return, or `x.clone()`. */
+function rustCallSlotType(expr: SyntaxNode, scope: RustArgumentScope): string {
+  const callee = expr.childForFieldName('function');
+  if (callee?.type === 'scoped_identifier') {
+    const variant = rustVariantOwner(callee, scope);
+    const owner = rustTypeName(callee.childForFieldName('path'), scope);
+    const name = callee.childForFieldName('name')?.text;
+    if (variant !== '' || owner === undefined || name === undefined) return variant;
+    return scope.facts.returns.get(`${owner}::${name}`) ?? '';
+  }
+  // `x.clone()` has `x`'s type.
+  if (
+    callee?.type === 'field_expression' &&
+    callee.childForFieldName('field')?.text === 'clone' &&
+    expr.childForFieldName('arguments')?.namedChildCount === 0
+  )
+    return rustExpressionSlotType(callee.childForFieldName('value'), scope);
+  return '';
 }
 
 /**
@@ -702,93 +717,156 @@ function computeRustArgumentTypes(
     generics: rustTypeParameters(fnNode, implNode),
     declared: new Map(),
   };
-  const typed = (node: SyntaxNode | null): string =>
-    node === null ? '' : rustSlotType(node.text, scope.selfType, scope.generics);
-  const unknown = (pattern: SyntaxNode | null) => (): void => {
-    for (const name of rustPatternNames(pattern)) scope.declared.set(name, '');
-  };
   for (const param of fnNode.childForFieldName('parameters')?.namedChildren ?? []) {
     const pattern = param.childForFieldName('pattern');
     if (param.type === 'parameter' && pattern?.type === 'identifier') {
-      scope.declared.set(pattern.text, typed(param.childForFieldName('type')));
+      scope.declared.set(pattern.text, rustAnnotatedSlot(param.childForFieldName('type'), scope));
     }
   }
   // Bindings in scope at the call, applied in source order as shadowing does:
   // `let`s earlier in an enclosing block, and the binders around the call.
-  const bindings: { readonly at: number; readonly apply: () => void }[] = [];
-  const within = (node: SyntaxNode | null): boolean =>
-    node !== null && node.startIndex <= callNode.startIndex && callNode.endIndex <= node.endIndex;
+  const bindings: RustBinding[] = [];
   for (let node = callNode.parent; node !== null && node !== fnNode; node = node.parent) {
-    if (node.type === 'block') {
-      for (const statement of node.namedChildren) {
-        if (statement.type !== 'let_declaration' || statement.endIndex > callNode.startIndex)
-          continue;
-        const pattern = statement.childForFieldName('pattern');
-        const type = statement.childForFieldName('type');
-        bindings.push({
-          at: statement.startIndex,
-          apply:
-            pattern?.type === 'identifier'
-              ? () =>
-                  scope.declared.set(
-                    pattern.text,
-                    type !== null
-                      ? typed(type)
-                      : rustExpressionSlotType(statement.childForFieldName('value'), scope),
-                  )
-              : unknown(pattern),
-        });
-      }
-    } else if (node.type === 'closure_expression') {
-      for (const param of node.childForFieldName('parameters')?.namedChildren ?? []) {
-        const pattern = param.type === 'parameter' ? param.childForFieldName('pattern') : param;
-        const type = param.type === 'parameter' ? param.childForFieldName('type') : null;
-        bindings.push({
-          at: node.startIndex,
-          apply:
-            pattern?.type === 'identifier' && type !== null
-              ? () => scope.declared.set(pattern.text, typed(type))
-              : unknown(pattern),
-        });
-      }
-    } else if (node.type === 'for_expression' && within(node.childForFieldName('body'))) {
-      bindings.push({ at: node.startIndex, apply: unknown(node.childForFieldName('pattern')) });
-    } else if (node.type === 'match_arm') {
-      // `match x { y => … }`: a lone binding takes the scrutinee's type. A
-      // capitalized identifier is a unit variant or const by Rust convention.
-      const pattern = node.childForFieldName('pattern');
-      const guard = pattern?.childForFieldName('condition') ?? null;
-      const [binding, ...rest] = pattern?.namedChildren ?? [];
-      const scrutinee =
-        node.parent?.parent?.type === 'match_expression'
-          ? node.parent.parent.childForFieldName('value')
-          : null;
-      const whole =
-        binding?.type === 'identifier' &&
-        /^[a-z_]/.test(binding.text) &&
-        rest.every((part) => part.startIndex === guard?.startIndex) &&
-        scrutinee !== null;
-      bindings.push({
-        at: node.startIndex,
-        apply: whole
-          ? () => scope.declared.set(binding.text, rustExpressionSlotType(scrutinee, scope))
-          : unknown(pattern),
-      });
-    } else if (
-      (node.type === 'if_expression' && within(node.childForFieldName('consequence'))) ||
-      (node.type === 'while_expression' && within(node.childForFieldName('body')))
-    ) {
-      const scan = [node.childForFieldName('condition')];
-      for (let part = scan.pop(); part !== undefined && part !== null; part = scan.pop()) {
-        if (part.type === 'let_condition') {
-          bindings.push({ at: part.startIndex, apply: unknown(part.childForFieldName('pattern')) });
-        } else scan.push(...part.namedChildren);
-      }
-    }
+    bindings.push(...rustBindersAround(node, callNode, scope));
   }
   for (const binding of bindings.sort((a, b) => a.at - b.at)) binding.apply();
   const types = args.namedChildren.map((arg) => rustExpressionSlotType(arg, scope));
   return types.some((type) => type !== '') ? types : undefined;
+}
+
+/** A binder at source offset `at`; `apply` records its names' types in scope order. */
+interface RustBinding {
+  readonly at: number;
+  readonly apply: () => void;
+}
+
+/** The slot type a type annotation names; '' without one. */
+function rustAnnotatedSlot(type: SyntaxNode | null, scope: RustArgumentScope): string {
+  return type === null ? '' : rustSlotType(type.text, scope.selfType, scope.generics);
+}
+
+/** A binder this inference cannot type: its names shadow outer types as unknown. */
+function rustUnknownBinding(
+  at: number,
+  pattern: SyntaxNode | null,
+  scope: RustArgumentScope,
+): RustBinding {
+  return {
+    at,
+    apply: () => {
+      for (const name of rustPatternNames(pattern)) scope.declared.set(name, '');
+    },
+  };
+}
+
+/** What `node`, an ancestor of the call inside its fn, binds where the call is. */
+function rustBindersAround(
+  node: SyntaxNode,
+  callNode: SyntaxNode,
+  scope: RustArgumentScope,
+): readonly RustBinding[] {
+  const holdsCall = (part: SyntaxNode | null): boolean =>
+    part !== null && part.startIndex <= callNode.startIndex && callNode.endIndex <= part.endIndex;
+  switch (node.type) {
+    case 'block':
+      return rustLetBindings(node, callNode, scope);
+    case 'closure_expression':
+      return rustClosureBindings(node, scope);
+    case 'for_expression':
+      return holdsCall(node.childForFieldName('body'))
+        ? [rustUnknownBinding(node.startIndex, node.childForFieldName('pattern'), scope)]
+        : [];
+    case 'match_arm':
+      return [rustMatchArmBinding(node, scope)];
+    case 'if_expression':
+      return holdsCall(node.childForFieldName('consequence'))
+        ? rustConditionBindings(node, scope)
+        : [];
+    case 'while_expression':
+      return holdsCall(node.childForFieldName('body')) ? rustConditionBindings(node, scope) : [];
+    default:
+      return [];
+  }
+}
+
+/** `let`s of an enclosing block that end before the call. */
+function rustLetBindings(
+  block: SyntaxNode,
+  callNode: SyntaxNode,
+  scope: RustArgumentScope,
+): RustBinding[] {
+  const bindings: RustBinding[] = [];
+  for (const statement of block.namedChildren) {
+    if (statement.type !== 'let_declaration' || statement.endIndex > callNode.startIndex) continue;
+    const pattern = statement.childForFieldName('pattern');
+    if (pattern?.type !== 'identifier') {
+      bindings.push(rustUnknownBinding(statement.startIndex, pattern, scope));
+      continue;
+    }
+    // A `let` gets its annotation, else its value's type at that point.
+    const type = statement.childForFieldName('type');
+    const value = statement.childForFieldName('value');
+    bindings.push({
+      at: statement.startIndex,
+      apply: () =>
+        scope.declared.set(
+          pattern.text,
+          type === null ? rustExpressionSlotType(value, scope) : rustAnnotatedSlot(type, scope),
+        ),
+    });
+  }
+  return bindings;
+}
+
+/** A closure's parameters: typed when annotated, unknown otherwise. */
+function rustClosureBindings(closure: SyntaxNode, scope: RustArgumentScope): RustBinding[] {
+  return (closure.childForFieldName('parameters')?.namedChildren ?? []).map((param) => {
+    const pattern = param.type === 'parameter' ? param.childForFieldName('pattern') : param;
+    const type = param.type === 'parameter' ? param.childForFieldName('type') : null;
+    if (pattern?.type !== 'identifier' || type === null) {
+      return rustUnknownBinding(closure.startIndex, pattern, scope);
+    }
+    return {
+      at: closure.startIndex,
+      apply: () => scope.declared.set(pattern.text, rustAnnotatedSlot(type, scope)),
+    };
+  });
+}
+
+/**
+ * `match x { y => … }`: a lone binding takes the scrutinee's type. A
+ * capitalized identifier is a unit variant or const by Rust convention.
+ */
+function rustMatchArmBinding(arm: SyntaxNode, scope: RustArgumentScope): RustBinding {
+  const pattern = arm.childForFieldName('pattern');
+  const guard = pattern?.childForFieldName('condition') ?? null;
+  const [binding, ...rest] = pattern?.namedChildren ?? [];
+  const scrutinee =
+    arm.parent?.parent?.type === 'match_expression'
+      ? arm.parent.parent.childForFieldName('value')
+      : null;
+  const whole =
+    binding?.type === 'identifier' &&
+    /^[a-z_]/.test(binding.text) &&
+    rest.every((part) => part.startIndex === guard?.startIndex) &&
+    scrutinee !== null;
+  if (!whole) return rustUnknownBinding(arm.startIndex, pattern, scope);
+  return {
+    at: arm.startIndex,
+    apply: () => scope.declared.set(binding.text, rustExpressionSlotType(scrutinee, scope)),
+  };
+}
+
+/** The `let` patterns of an `if let` / `while let` condition. */
+function rustConditionBindings(node: SyntaxNode, scope: RustArgumentScope): RustBinding[] {
+  const bindings: RustBinding[] = [];
+  const scan = [node.childForFieldName('condition')];
+  for (let part = scan.pop(); part !== undefined && part !== null; part = scan.pop()) {
+    if (part.type === 'let_condition') {
+      bindings.push(rustUnknownBinding(part.startIndex, part.childForFieldName('pattern'), scope));
+    } else scan.push(...part.namedChildren);
+  }
+  return bindings;
 }
 
 function computeRustCallArity(callNode: SyntaxNode): number {

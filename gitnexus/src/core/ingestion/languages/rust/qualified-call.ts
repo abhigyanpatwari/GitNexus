@@ -190,13 +190,36 @@ export function resolveRustQualifiedFreeCall(
       findReexportedMember(targetModule, site.name, scopes, workspaceIndex, index, callerModule);
     if (hit !== undefined) return hit;
   }
-  const typed = resolveTypeQualifiedCall(site, qualifier, scopes);
-  if (typed !== undefined || qualifier.length < 2) return typed;
-  // `m::Type::assoc()`: the path before the type names its module.
+  return (
+    resolveTypeQualifiedCall(site, qualifier, scopes) ??
+    resolveModuleTypeCall(site, qualifier, {
+      callerModule,
+      callerParsed,
+      scopes,
+      workspaceIndex,
+      index,
+    })
+  );
+}
+
+/** `m::Type::assoc()`: the path before the type names its module. */
+function resolveModuleTypeCall(
+  site: Parameters<typeof resolveRustQualifiedFreeCall>[0],
+  qualifier: readonly string[],
+  context: {
+    readonly callerModule: RustModule;
+    readonly callerParsed: RustCaller;
+    readonly scopes: ScopeResolutionIndexes;
+    readonly workspaceIndex: WorkspaceResolutionIndex;
+    readonly index: RustModuleIndex;
+  },
+): SymbolDefinition | undefined {
+  const { callerModule, callerParsed, scopes, workspaceIndex, index } = context;
   const modulePath = qualifier.slice(0, -1);
   const typeName = qualifier.at(-1);
+  if (modulePath.length === 0 || typeName === undefined) return undefined;
   const anchoredModule = resolveAnchoredModulePath(modulePath, callerModule);
-  if (typeName === undefined || anchoredModule === undefined) return undefined;
+  if (anchoredModule === undefined) return undefined;
   for (const targetModule of candidateModules(
     anchoredModule,
     modulePath,
@@ -284,16 +307,29 @@ function typeInModule(
     const defModule = moduleOfDef(def.filePath, def.namespacePrefix, index);
     if (defModule !== undefined && sameModule(defModule, module)) found.set(def.nodeId, def);
   }
+  for (const def of typesUsedInModule(module, typeName, scopes, workspaceIndex, index)) {
+    found.set(def.nodeId, def);
+  }
+  const [only, ...rest] = found.values();
+  return rest.length === 0 ? only : undefined;
+}
+
+/** The types `module` binds under `typeName` through a `use … as` or `pub use`. */
+function* typesUsedInModule(
+  module: RustModule,
+  typeName: string,
+  scopes: ScopeResolutionIndexes,
+  workspaceIndex: WorkspaceResolutionIndex,
+  index: RustModuleIndex,
+): Generator<SymbolDefinition> {
   for (const moduleScope of moduleScopesFor(module, workspaceIndex, index, scopes)) {
     for (const edge of scopes.imports.edgesAt(moduleScope.id) ?? []) {
       if (edge.localName !== typeName || edge.targetDefId === undefined) continue;
       if (edge.kind !== 'reexport' && edge.kind !== 'alias') continue;
       const def = scopes.defs.get(edge.targetDefId);
-      if (def !== undefined && isClassLike(def.type)) found.set(def.nodeId, def);
+      if (def !== undefined && isClassLike(def.type)) yield def;
     }
   }
-  const [only, ...rest] = found.values();
-  return rest.length === 0 ? only : undefined;
 }
 
 /**
@@ -318,23 +354,26 @@ function resolveTypeQualifiedCall(
   scopes: ScopeResolutionIndexes,
 ): SymbolDefinition | undefined {
   if (qualifier.length !== 1) return undefined;
-  let typeName = qualifier[0];
-  if (typeName === 'Self') {
-    // Inside an impl, `Self` is the impl's type; the enclosing fn carries it.
-    typeName = undefined;
-    for (
-      let scope = scopes.scopeTree.getScope(site.inScope);
-      scope !== undefined && typeName === undefined;
-      scope = scope.parent === null ? undefined : scopes.scopeTree.getScope(scope.parent)
-    ) {
-      for (const binding of scope.typeBindings.values()) {
-        if (binding.source === 'self') typeName = binding.rawName;
-      }
-    }
-  }
+  const typeName = qualifier[0] === 'Self' ? selfTypeName(site.inScope, scopes) : qualifier[0];
   if (typeName === undefined) return undefined;
   const owner = findClassBindingInScope(site.inScope, typeName, scopes);
   return owner === undefined ? undefined : associatedMember(owner, site, scopes);
+}
+
+/** Inside an impl, `Self` is the impl's type; the enclosing fn carries it. */
+function selfTypeName(inScope: ScopeId, scopes: ScopeResolutionIndexes): string | undefined {
+  for (
+    let scope = scopes.scopeTree.getScope(inScope);
+    scope !== undefined;
+    scope = scope.parent === null ? undefined : scopes.scopeTree.getScope(scope.parent)
+  ) {
+    let typeName: string | undefined;
+    for (const binding of scope.typeBindings.values()) {
+      if (binding.source === 'self') typeName = binding.rawName;
+    }
+    if (typeName !== undefined) return typeName;
+  }
+  return undefined;
 }
 
 /** `owner`'s own callable named `site.name`, narrowed by arity and argument types. */
@@ -747,8 +786,7 @@ function findReexportedMember(
   // A private `use` binds its name for the module AND its descendants, so
   // `crate::helper()` from a child sees a crate-root `use x::helper;`.
   const insideTarget =
-    callerModule !== undefined &&
-    callerModule.crateRoot === targetModule.crateRoot &&
+    callerModule?.crateRoot === targetModule.crateRoot &&
     targetModule.segments.every((segment, i) => callerModule.segments[i] === segment);
   let unique: SymbolDefinition | undefined;
   let count = 0;
