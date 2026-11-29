@@ -101,12 +101,13 @@ function ensureDependencies(directory, { run = runNpm, force = false, runtime = 
   return true;
 }
 
-function runNpm(directory, args, options = { stdio: 'inherit' }) {
+function runNpm(directory, args, stdio = 'inherit') {
   const nodeBin = path.dirname(process.execPath);
   const npmCli = path.resolve(nodeBin, '../lib/node_modules/npm/bin/npm-cli.js');
   return execFileSync(process.execPath, [npmCli, ...args], {
     cwd: directory,
-    ...options,
+    encoding: 'utf8',
+    stdio,
     env: {
       ...process.env,
       PATH: [nodeBin, '/usr/local/bin', '/usr/bin', '/bin'].join(path.delimiter),
@@ -132,7 +133,7 @@ if (require.main === module) {
     versions: process.versions,
     platform: process.platform,
     arch: process.arch,
-    npmVersion: runNpm(root, ['--version'], { encoding: 'utf8' }).trim(),
+    npmVersion: runNpm(root, ['--version'], 'pipe').trim(),
   };
   const ensure = (directory) =>
     timed(`dependencies ${path.basename(directory)}`, () =>
