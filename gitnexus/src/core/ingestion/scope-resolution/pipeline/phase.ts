@@ -306,6 +306,7 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
     }
     const SCOPE_PCT_START = 90;
     const SCOPE_PCT_RANGE = 8; // 90-98 internal → 54-59% display
+    // The total counts primary files once. Context files can appear in multiple passes.
     let processedScopeFiles = 0;
     let currentLangIdx = 0;
 
@@ -409,25 +410,28 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
 
         // Load stored facts before applying the provider's source-read policy.
         // Cached files may need no source text, including during context discovery.
-        const loadBatch = async (paths: Set<string>): Promise<Map<string, string>> => {
+        const scopeFilePaths = new Set(primaryFilePaths);
+        const loadBatch = async (
+          paths: Set<string>,
+          previousContents?: Map<string, string>,
+        ): Promise<Map<string, string>> => {
           if (parsedFileStorePath && provider.languageProvider.parseStrategy !== 'standalone') {
             const fromDisk = await loadParsedFilesForPaths(parsedFileStorePath, paths);
             for (const [fp, pf] of fromDisk) preExtractedByPath.set(fp, pf);
           }
+          const batch = [...paths];
           const pathsToRead = selectScopeSourcePathsToRead(
             provider,
-            [...paths],
+            batch,
             preExtractedByPath,
             resolutionConfig,
           );
-          return readFileContents(ctx.repoPath, pathsToRead);
-        };
-
-        const scopeFilePaths = new Set(primaryFilePaths);
-        const contents = await loadBatch(scopeFilePaths);
-        let batch = primaryFilePaths;
-        let batchContents = contents;
-        while (provider.collectScopeContextPaths !== undefined) {
+          const batchContents = await readFileContents(ctx.repoPath, pathsToRead);
+          const contents = previousContents ?? batchContents;
+          if (previousContents !== undefined) {
+            for (const [fp, source] of batchContents) contents.set(fp, source);
+          }
+          if (provider.collectScopeContextPaths === undefined) return contents;
           // Expose only this batch's inputs. A cycle or a deep re-export chain
           // must not cause a provider to walk already expanded files again.
           const batchParsed = new Map<string, ParsedFile>();
@@ -442,12 +446,13 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
             allScannedPaths,
             resolutionConfig,
           });
-          batch = [...reachable].filter((fp) => !scopeFilePaths.has(fp));
-          if (batch.length === 0) break;
-          for (const fp of batch) scopeFilePaths.add(fp);
-          batchContents = await loadBatch(new Set(batch));
-          for (const [fp, source] of batchContents) contents.set(fp, source);
-        }
+          const nextBatch = [...reachable].filter((fp) => !scopeFilePaths.has(fp));
+          if (nextBatch.length === 0) return contents;
+          for (const fp of nextBatch) scopeFilePaths.add(fp);
+          // The next imports are unknown until their files or cached facts have loaded.
+          return loadBatch(new Set(nextBatch), contents);
+        };
+        const contents = await loadBatch(scopeFilePaths);
         const filePaths = [...scopeFilePaths];
         const files: { path: string; content: string }[] = [];
         for (const fp of filePaths) {
@@ -496,7 +501,7 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
             prebuiltFunctionNodeIndex: sharedFnNodeIndex,
             preExtractedParsedFiles: preExtractedByPath,
             sourceResolverForFile:
-              provider.collectScopeContextPaths === undefined
+              scopeFilePaths.size === primaryFilePaths.length
                 ? undefined
                 : (fp) => {
                     const sourceLanguage = fileLanguage(fp);
@@ -549,7 +554,7 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
                     }
                     const overallRatio = Math.min(
                       1,
-                      (processedScopeFiles + langRatio * langFileCount) / totalScopeFiles,
+                      (processedScopeFiles + langRatio * primaryFilePaths.length) / totalScopeFiles,
                     );
                     const pct = SCOPE_PCT_START + Math.round(overallRatio * SCOPE_PCT_RANGE);
                     ctx.onProgress({
@@ -601,7 +606,7 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
         logHeapProbe('lang-release-post-gc', `lang=${lang}`);
         logHeapProbe('scope-lang-end', `lang=${lang} filesProcessed=${stats.filesProcessed}`);
 
-        processedScopeFiles += langFileCount;
+        processedScopeFiles += primaryFilePaths.length;
         anyRan = true;
         functionSummaries.push(...stats.functionSummaries);
         undecidedSatisfaction.push(...stats.undecidedSatisfaction);
