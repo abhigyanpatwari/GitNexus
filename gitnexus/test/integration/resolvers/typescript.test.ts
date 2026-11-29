@@ -375,6 +375,59 @@ describe('TypeScript satisfies/parenthesized constructor inference', () => {
   it('resolves user.save() to User.save via (new User() satisfies Saveable)!', () => {
     expect(saveTargets('saveUserParenSatisfiesNonNull')).toEqual(['src/user.ts']);
   });
+
+  it('binds the as target, not the constructed class, through parentheses', () => {
+    expect(saveTargets('saveRepoViaParenCast')).toEqual(['src/repo.ts']);
+    expect(saveTargets('saveRepoViaParenDoubleCast')).toEqual(['src/repo.ts']);
+    expect(saveTargets('saveRepoViaParenCastNonNull')).toEqual(['src/repo.ts']);
+  });
+
+  it('falls back to the constructed class through a parenthesized as any', () => {
+    expect(saveTargets('saveUserViaParenAny')).toEqual(['src/user.ts']);
+  });
+
+  it('binds a qualified constructor through parentheses and a bare as any', () => {
+    expect(saveTargets('saveUserQualified')).toEqual(['src/user.ts']);
+    expect(saveTargets('saveUserQualifiedCast')).toEqual(['src/user.ts']);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Wrapped constructor initializers keep source order against rebindings
+// ---------------------------------------------------------------------------
+
+// The compiler keeps the declared type here (`User`), so these cases sit outside
+// the conformance fixture: they pin that a wrapped initializer resolves exactly
+// like its unwrapped form when a later binding of the same name competes.
+describe('TypeScript wrapped constructor initializers and rebinding order', () => {
+  const result = useFixture('ts-wrapped-constructor-rebinding', {
+    'user.ts': 'export class User { save() { return true; } }\n',
+    'repo.ts': 'export class Repo { save() { return true; } }\n',
+    'app.ts': `import { User } from './user';
+import { Repo } from './repo';
+
+export function reassignPlain() { let r = new User(); r = new Repo(); r.save(); }
+export function reassignWrapped() { let r = (new User()); r = new Repo(); r.save(); }
+export function redeclarePlain() { var r = new User(); var r = new Repo(); r.save(); }
+export function redeclareWrapped() { var r = (new User()); var r = (new Repo()); r.save(); }
+`,
+  });
+
+  const saveTargets = (caller: string) =>
+    getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === caller && c.target === 'save')
+      .map((c) => c.targetFilePath)
+      .sort();
+
+  it('lets a later reassignment win over a wrapped initializer, as over a plain one', () => {
+    expect(saveTargets('reassignPlain')).toEqual(['repo.ts']);
+    expect(saveTargets('reassignWrapped')).toEqual(saveTargets('reassignPlain'));
+  });
+
+  it('lets a later wrapped var redeclaration win, as a plain one does', () => {
+    expect(saveTargets('redeclarePlain')).toEqual(['repo.ts']);
+    expect(saveTargets('redeclareWrapped')).toEqual(saveTargets('redeclarePlain'));
+  });
 });
 
 // ---------------------------------------------------------------------------

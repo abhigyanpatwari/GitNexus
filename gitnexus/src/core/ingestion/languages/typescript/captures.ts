@@ -1308,9 +1308,11 @@ const CONSTRUCTOR_WRAPPER_TYPES: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * Wrapper stacks the query already binds as `@type-binding.constructor`:
- * `new X() as T`, `new X()!` and `new X() as unknown as T`. Emitting them
- * here as well would duplicate the binding.
+ * Wrapper stacks the query already binds as `@type-binding.constructor`
+ * when the constructor is a bare identifier: `new X() as T`, `new X()!` and
+ * `new X() as unknown as T`. Emitting them here as well would duplicate the
+ * binding. (The query has no member-expression form of these, so
+ * `new models.X() as T` is still bound here.)
  */
 const QUERY_BOUND_WRAPPER_STACKS: ReadonlySet<string> = new Set([
   'as_expression',
@@ -1318,42 +1320,111 @@ const QUERY_BOUND_WRAPPER_STACKS: ReadonlySet<string> = new Set([
   'as_expression>as_expression',
 ]);
 
+/** `as` targets the query's `@type-binding.assertion` patterns accept. */
+const ASSERTION_TARGET_TYPES: ReadonlySet<string> = new Set([
+  'type_identifier',
+  'nested_type_identifier',
+  'generic_type',
+]);
+
 /**
  * `const u = (new User())`, `((new User()))`, `new User() satisfies Shape`,
  * `(new User() satisfies Shape)!` — bind `u` to the constructed class.
  *
- * Parentheses and `satisfies` never change the value's type; `as` and `!`
- * are peeled on the same terms as the query's cast-wrapped constructor
- * patterns (a non-discriminating `as` target is dropped by
- * interpretTsTypeBinding, so the constructor binding survives). A query
- * pattern matches one fixed nesting depth, so arbitrary stacks are walked here.
+ * Parentheses, `satisfies` and `!` never change the value's type. An `as`
+ * does, so the stack is given the same two bindings the query gives an
+ * unwrapped `new X() as T`: the constructor (`constructor-inferred`) and,
+ * for the outermost `as`, its target (`@type-binding.assertion`, which
+ * outranks it). interpretTsTypeBinding drops a non-discriminating target
+ * (`any`, `unknown`), so `(new X() as any)` still binds X while
+ * `(new X() as Y)` binds Y. A query pattern matches one fixed nesting depth,
+ * so arbitrary stacks are walked here.
+ *
+ * The matches are merged into `out` in source order rather than appended:
+ * equal-strength bindings for one name resolve last-wins, so an appended
+ * `let x = (new A())` would override a later `x = new B()`.
  */
 function synthesizeWrappedConstructorBindings(root: SyntaxNode, out: CaptureMatch[]): void {
-  for (const node of relevantNodesRightFirst(root, ['variable_declarator'])) {
+  const additions: CaptureMatch[] = [];
+  for (const node of root.descendantsOfType('variable_declarator')) {
     const nameNode = node.childForFieldName('name');
     if (nameNode?.type !== 'identifier') continue;
     let value = node.childForFieldName('value');
     const stack: string[] = [];
+    let outermostAs: SyntaxNode | null = null;
     while (value !== null && CONSTRUCTOR_WRAPPER_TYPES.has(value.type)) {
       stack.push(value.type);
+      if (value.type === 'as_expression' && outermostAs === null) outermostAs = value;
       value = value.firstNamedChild;
     }
     if (stack.length === 0 || value?.type !== 'new_expression') continue;
-    if (QUERY_BOUND_WRAPPER_STACKS.has(stack.join('>'))) continue;
     const constructorNode = value.childForFieldName('constructor');
-    if (constructorNode?.type !== 'identifier' && constructorNode?.type !== 'member_expression') {
-      continue;
+    if (constructorNode === null) continue;
+    const constructorType = constructorNode.type;
+    if (constructorType !== 'identifier' && constructorType !== 'member_expression') continue;
+    const queryBound = QUERY_BOUND_WRAPPER_STACKS.has(stack.join('>'));
+    if (!(queryBound && constructorType === 'identifier')) {
+      additions.push({
+        '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, nameNode.text),
+        '@type-binding.type': syntheticCapture(
+          '@type-binding.type',
+          constructorNode,
+          constructorNode.text,
+        ),
+        '@type-binding.constructor': syntheticCapture('@type-binding.constructor', node, node.text),
+      });
     }
-    out.push({
+    // A directly `as`-valued declarator already gets its assertion from the query.
+    if (outermostAs === null || stack[0] === 'as_expression') continue;
+    const target = outermostAs.namedChild(outermostAs.namedChildCount - 1);
+    if (target === null || !ASSERTION_TARGET_TYPES.has(target.type)) continue;
+    additions.push({
       '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, nameNode.text),
-      '@type-binding.type': syntheticCapture(
-        '@type-binding.type',
-        constructorNode,
-        constructorNode.text,
-      ),
-      '@type-binding.constructor': syntheticCapture('@type-binding.constructor', node, node.text),
+      '@type-binding.type': syntheticCapture('@type-binding.type', target, target.text),
+      '@type-binding.assertion': syntheticCapture('@type-binding.assertion', node, node.text),
     });
   }
+  insertInSourceOrder(out, additions);
+}
+
+/** Earliest start of any capture in `match`, as a comparable [line, col]. */
+function matchStart(match: CaptureMatch): readonly [number, number] {
+  let line = Number.POSITIVE_INFINITY;
+  let col = Number.POSITIVE_INFINITY;
+  for (const capture of Object.values(match)) {
+    if (capture === undefined) continue;
+    const { startLine, startCol } = capture.range;
+    if (startLine < line || (startLine === line && startCol < col)) {
+      line = startLine;
+      col = startCol;
+    }
+  }
+  return [line, col];
+}
+
+function startsBefore(a: readonly [number, number], b: readonly [number, number]): boolean {
+  return a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]);
+}
+
+/**
+ * Insert source-ordered `additions` into `out`, each ahead of the first
+ * existing match that starts after it, leaving the relative order of the
+ * existing matches unchanged.
+ */
+function insertInSourceOrder(out: CaptureMatch[], additions: readonly CaptureMatch[]): void {
+  if (additions.length === 0) return;
+  const merged: CaptureMatch[] = [];
+  let next = 0;
+  for (const match of out) {
+    const start = matchStart(match);
+    while (next < additions.length && startsBefore(matchStart(additions[next]), start)) {
+      merged.push(additions[next++]);
+    }
+    merged.push(match);
+  }
+  while (next < additions.length) merged.push(additions[next++]);
+  out.length = 0;
+  for (const match of merged) out.push(match);
 }
 
 /**

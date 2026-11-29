@@ -1,5 +1,6 @@
 import { User } from './user';
 import { Repo } from './repo';
+import * as models from './user';
 
 interface Saveable {
   save(): boolean;
@@ -29,3 +30,34 @@ export function saveUserParenSatisfiesNonNull() {
   const user = (new User() satisfies Saveable)!;
   user.save();
 }
+
+export function saveRepoViaParenCast() {
+  const repo = (new User() as Repo);
+  repo.save();
+}
+
+export function saveRepoViaParenDoubleCast() {
+  const repo = (new User() as unknown as Repo);
+  repo.save();
+}
+
+export function saveRepoViaParenCastNonNull() {
+  const repo = (new User() as Repo)!;
+  repo.save();
+}
+
+export function saveUserViaParenAny() {
+  const user = (new User() as any);
+  user.save();
+}
+
+export function saveUserQualified() {
+  const user = (new models.User());
+  user.save();
+}
+
+export function saveUserQualifiedCast() {
+  const user = new models.User() as any;
+  user.save();
+}
+
