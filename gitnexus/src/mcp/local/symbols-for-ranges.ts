@@ -217,24 +217,43 @@ const strictlyInside = (inner: SymbolRow, outer: SymbolRow) =>
   inner.endLine <= outer.endLine &&
   (inner.startLine > outer.startLine || inner.endLine < outer.endLine);
 
+/** Start ascending, then the wider span first, so a container precedes what it holds. */
+const byPosition = (a: SymbolRow, b: SymbolRow) =>
+  a.startLine - b.startLine || b.endLine - a.endLine || compareCodeUnits(a.id, b.id);
+
 /**
- * Does the range [lo, hi] touch a line of `symbol` that no smaller symbol in
- * `hits` covers? Lines are 0-based.
+ * Does the range [lo, hi] touch a line of `sorted[i]` that no smaller symbol
+ * covers? `sorted` is in `byPosition` order, so every symbol strictly inside
+ * this one comes after it, and the scan stops at the first symbol that starts
+ * past the clipped range. Disjoint siblings therefore cost one comparison
+ * each instead of a pass over every hit. Lines are 0-based.
  */
-function touchesOwnLines(symbol: SymbolRow, hits: SymbolRow[], lo: number, hi: number): boolean {
+function touchesOwnLines(sorted: SymbolRow[], i: number, lo: number, hi: number): boolean {
+  const symbol = sorted[i];
   const from = Math.max(lo, symbol.startLine);
   const to = Math.min(hi, symbol.endLine);
-  const nested = hits
-    .filter((other) => strictlyInside(other, symbol))
-    .map((other) => [Math.max(from, other.startLine), Math.min(to, other.endLine)] as const)
-    .filter(([start, end]) => start <= end)
-    .sort((a, b) => a[0] - b[0]);
   let next = from;
-  for (const [start, end] of nested) {
-    if (start > next) return true;
-    next = Math.max(next, end + 1);
+  for (let j = i + 1; j < sorted.length && sorted[j].startLine <= to; j++) {
+    const other = sorted[j];
+    if (!strictlyInside(other, symbol)) continue;
+    // Starts only grow along `sorted`, so the clipped spans arrive in order.
+    if (Math.max(from, other.startLine) > next) return true;
+    next = Math.max(next, Math.min(to, other.endLine) + 1);
+    if (next > to) return false;
   }
   return next <= to;
+}
+
+/** Index of the first row in `sorted` that starts after `line`. */
+function startsAfter(sorted: SymbolRow[], line: number): number {
+  let low = 0;
+  let high = sorted.length;
+  while (low < high) {
+    const mid = (low + high) >>> 1;
+    if (sorted[mid].startLine <= line) low = mid + 1;
+    else high = mid;
+  }
+  return low;
 }
 
 /**
@@ -264,6 +283,7 @@ export function matchRangesToSymbols(
     list.push(row);
     rowsByPath.set(row.filePath, list);
   }
+  for (const list of rowsByPath.values()) list.sort(byPosition);
 
   const matches = new Map<string, { symbol: MatchedSymbol; parents: Map<string, SymbolRow> }>();
   const unmatched: UnmatchedRange[] = [];
@@ -289,15 +309,24 @@ export function matchRangesToSymbols(
     }
     const lo = toZeroBasedLine(range.startLine);
     const hi = toZeroBasedLine(range.endLine);
-    const hits = (rowsByPath.get(resolution.indexedPath) ?? []).filter(
-      (row) => row.startLine <= hi && row.endLine >= lo,
-    );
+    const rowsInFile = rowsByPath.get(resolution.indexedPath) ?? [];
+    const hits = rowsInFile
+      .slice(0, startsAfter(rowsInFile, hi))
+      .filter((row) => row.endLine >= lo);
     if (hits.length === 0) {
       unmatched.push({ ...echo, reason: 'no-symbol-in-range' });
       continue;
     }
-    const primary = hits.filter((row) => touchesOwnLines(row, hits, lo, hi));
-    for (const row of primary) {
+    // One sweep in position order. `open` holds the hits that have not ended
+    // before the current one starts: every symbol that can enclose it, and
+    // only as many as the nesting is deep.
+    let open: SymbolRow[] = [];
+    for (let i = 0; i < hits.length; i++) {
+      const row = hits[i];
+      open = open.filter((outer) => outer.endLine >= row.startLine);
+      const enclosing = open.filter((outer) => strictlyInside(row, outer));
+      open.push(row);
+      if (!touchesOwnLines(hits, i, lo, hi)) continue;
       let match = matches.get(row.id);
       if (!match) {
         const symbol = { ...toRef(row), filePath: row.filePath, matchedRanges: [], parents: [] };
@@ -310,17 +339,12 @@ export function matchRangesToSymbols(
         endLine: range.endLine,
         overlapLines: Math.min(hi, row.endLine) - Math.max(lo, row.startLine) + 1,
       });
-      for (const outer of hits) if (strictlyInside(row, outer)) match.parents.set(outer.id, outer);
+      for (const outer of enclosing) match.parents.set(outer.id, outer);
     }
   }
 
   for (const { symbol, parents } of matches.values()) {
-    symbol.parents = [...parents.values()]
-      .sort(
-        (a, b) =>
-          a.startLine - b.startLine || b.endLine - a.endLine || compareCodeUnits(a.id, b.id),
-      )
-      .map(toRef);
+    symbol.parents = [...parents.values()].sort(byPosition).map(toRef);
   }
   const sorted = [...matches.values()]
     .map((m) => m.symbol)

@@ -4,9 +4,9 @@
  * and turns a request it cannot read into an `error` payload with exit 1.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
-import { mkdtempSync, writeFileSync } from 'node:fs';
-import { tmpdir } from 'node:os';
+import { writeFileSync } from 'node:fs';
 import path from 'node:path';
+import { createTempDirPool } from '../helpers/temp-dir-pool.js';
 
 const { callToolMock, writeSyncMock } = vi.hoisted(() => ({
   callToolMock: vi.fn(),
@@ -25,6 +25,9 @@ vi.mock('node:fs', async (importOriginal) => ({
   writeSync: writeSyncMock,
 }));
 
+// Removed after the file finishes, so no ranges.json survives the run.
+const tempDirs = createTempDirPool('gnx-s4r-cli-');
+
 const printed = () => JSON.parse(String(writeSyncMock.mock.calls[0][1]));
 
 describe('symbolsForRangesCommand', () => {
@@ -39,7 +42,7 @@ describe('symbolsForRangesCommand', () => {
   });
 
   it('passes the parsed request and the side to the backend and prints its result', async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), 'gnx-s4r-cli-'));
+    const dir = tempDirs.dir();
     const input = path.join(dir, 'ranges.json');
     const request = { ranges: [{ filePath: 'a.ts', startLine: 1, endLine: 2 }] };
     writeFileSync(input, JSON.stringify(request));
@@ -59,7 +62,7 @@ describe('symbolsForRangesCommand', () => {
   });
 
   it('fails with an error payload when the input is not JSON', async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), 'gnx-s4r-cli-'));
+    const dir = tempDirs.dir();
     const input = path.join(dir, 'ranges.json');
     writeFileSync(input, '{ not json');
     const { symbolsForRangesCommand } = await import('../../src/cli/tool.js');
@@ -81,7 +84,7 @@ describe('symbolsForRangesCommand', () => {
   });
 
   it('exits non-zero on a partial result', async () => {
-    const dir = mkdtempSync(path.join(tmpdir(), 'gnx-s4r-cli-'));
+    const dir = tempDirs.dir();
     const input = path.join(dir, 'ranges.json');
     writeFileSync(input, '{"ranges":[]}');
     callToolMock.mockResolvedValue({ schemaVersion: 1, symbols: [], partial: true });

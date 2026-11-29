@@ -25,10 +25,17 @@ const answer = (files: () => unknown, symbols: () => unknown) =>
     return [];
   });
 
-async function run(ranges: unknown[]): Promise<Record<string, any>> {
-  const backend = new LocalBackend();
-  vi.spyOn(backend as any, 'ensureInitialized').mockResolvedValue(undefined);
-  return (backend as any).symbolsForRanges(handle, { side: 'new', ranges: { ranges } });
+type Result = { symbols: unknown[]; truncation: unknown; partial?: boolean };
+/** The private surface this file drives directly. */
+type Internals = {
+  ensureInitialized(): Promise<void>;
+  symbolsForRanges(repo: typeof handle, params: object): Promise<Result>;
+};
+
+async function run(ranges: unknown[]): Promise<Result> {
+  const backend = new LocalBackend() as unknown as Internals;
+  vi.spyOn(backend, 'ensureInitialized').mockResolvedValue(undefined);
+  return backend.symbolsForRanges(handle, { side: 'new', ranges: { ranges } });
 }
 
 describe('LocalBackend.symbolsForRanges', () => {

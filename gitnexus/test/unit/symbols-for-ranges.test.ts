@@ -252,6 +252,69 @@ describe('matchRangesToSymbols', () => {
   });
 });
 
+describe('matchRangesToSymbols cost and definition', () => {
+  const file = 'src/a.ts';
+  const resolved = new Map([[file, { indexedPath: file }]]);
+
+  it('reads each disjoint sibling a bounded number of times under one wide range', () => {
+    // A new file of 400 functions, one range over all of it (#4277 review):
+    // the pairwise scan read startLine 643,200 times here.
+    const count = 400;
+    let reads = 0;
+    const rows = Array.from({ length: count }, (_, i) => {
+      const base = row(`Function:src/a.ts:f${i}`, file, i * 3, i * 3 + 1);
+      let startLine = base.startLine;
+      return Object.defineProperty(base, 'startLine', {
+        get: () => (reads++, startLine),
+        set: (value: number) => (startLine = value),
+      });
+    });
+    const { symbols } = matchRangesToSymbols([range(0, file, 1, count * 3)], resolved, rows);
+    expect(symbols).toHaveLength(count);
+    expect(symbols.every((s) => s.parents.length === 0)).toBe(true);
+    expect(reads).toBeLessThan(count * 40);
+  });
+
+  it('agrees with the own-lines definition on random spans', () => {
+    // The definition, written out pairwise.
+    const inside = (a: SymbolRow, b: SymbolRow) =>
+      a.startLine >= b.startLine &&
+      a.endLine <= b.endLine &&
+      (a.startLine > b.startLine || a.endLine < b.endLine);
+    const reference = (rows: SymbolRow[], lo: number, hi: number) => {
+      const hits = rows.filter((r) => r.startLine <= hi && r.endLine >= lo);
+      return hits
+        .filter((r) => {
+          for (let line = Math.max(lo, r.startLine); line <= Math.min(hi, r.endLine); line++)
+            if (!hits.some((o) => inside(o, r) && o.startLine <= line && o.endLine >= line))
+              return true;
+          return false;
+        })
+        .map((r) => [
+          r.id,
+          hits
+            .filter((o) => inside(r, o))
+            .map((o) => o.id)
+            .sort(),
+        ])
+        .sort();
+    };
+    let seed = 7;
+    const next = (n: number) => ((seed = (seed * 1103515245 + 12345) % 2 ** 31), seed % n);
+    for (let trial = 0; trial < 300; trial++) {
+      const rows = Array.from({ length: 1 + next(12) }, (_, i) => {
+        const start = next(30);
+        return row(`Function:src/a.ts:s${i}`, file, start, start + next(12));
+      });
+      const lo = 1 + next(35);
+      const hi = lo + next(10);
+      const { symbols } = matchRangesToSymbols([range(0, file, lo, hi)], resolved, rows);
+      const actual = symbols.map((s) => [s.id, s.parents.map((p) => p.id).sort()]).sort();
+      expect(actual).toEqual(reference(rows, lo - 1, hi - 1));
+    }
+  });
+});
+
 describe('commitMatches', () => {
   const sha = '0123456789abcdef0123456789abcdef01234567';
   it('accepts the full hash or a 7+ character prefix', () => {
