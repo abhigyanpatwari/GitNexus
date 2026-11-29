@@ -531,6 +531,29 @@ describe('MCP output budgets', () => {
     expect(backend.callTool).toHaveBeenCalledWith('query', { search_query: 'auth' });
   });
 
+  it('returns a budgeted context result whose whole text parses as JSON', async () => {
+    const ref = (name: string) => ({ uid: `Function:src/${name}.ts:${name}`, name });
+    const result = {
+      status: 'found',
+      symbol: { uid: 'Function:src/auth.ts:auth', name: 'auth' },
+      incoming: { calls: Array.from({ length: 40 }, (_, i) => ref(`caller${i}`)) },
+      staleness: { status: 'current' },
+    };
+    const backend = createMockBackend({ callTool: vi.fn().mockResolvedValue(result) });
+    const { text, isError } = await callToolThroughServer(backend, 'context', {
+      name: 'auth',
+      maxTokens: 400,
+    });
+
+    expect(isError).toBe(false);
+    expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(400 * 4);
+    // The returned item itself must parse, with the next-step hint inside it.
+    const body = JSON.parse(text);
+    expect(body.symbol).toEqual(result.symbol);
+    expect(body.trimmedForBudget.lists['incoming.calls'].total).toBe(40);
+    expect(body.next).toContain('impact({target: "auth"');
+  });
+
   it('fits an over-budget context result by trimming every list, keeping valid JSON', async () => {
     const ref = (name: string) => ({ uid: `Function:src/${name}.ts:${name}`, name });
     const result = {
@@ -550,8 +573,8 @@ describe('MCP output budgets', () => {
 
     expect(isError).toBe(false);
     expect(Buffer.byteLength(text, 'utf8')).toBeLessThanOrEqual(400 * 4);
-    expect(text.endsWith(hint)).toBe(true);
-    const body = JSON.parse(text.slice(0, -hint.length));
+    const body = JSON.parse(text);
+    expect(body.next).toBe(hint);
     expect(body.symbol).toEqual(result.symbol);
     expect(body.staleness).toEqual(result.staleness);
     const kept = body.incoming.calls.length;
@@ -1111,7 +1134,9 @@ describe('MCP response filters', () => {
     const args = { uid: payload.symbol.uid };
     const { text, isError } = await callToolThroughServer(backend, 'context', args);
     expect(isError).toBe(false);
-    expect(text).toBe(JSON.stringify(payload) + getNextStepHint('context', args, false, payload));
+    expect(text).toBe(
+      JSON.stringify({ ...payload, next: getNextStepHint('context', args, false, payload) }),
+    );
     expect(backend.callTool).toHaveBeenCalledWith('context', args);
   });
   it('preserves source whitespace, Unicode, nested values and incomplete-evidence diagnostics', async () => {
@@ -1127,16 +1152,15 @@ describe('MCP response filters', () => {
     const { text, isError } = await callToolThroughServer(backend, 'context', args);
     const hint = getNextStepHint('context', args, false, result);
     expect(isError).toBe(false);
-    expect(text.endsWith(hint)).toBe(true);
-    expect(JSON.parse(text.slice(0, -hint.length))).toEqual(result);
+    expect(JSON.parse(text)).toEqual({ ...result, next: hint });
   });
   it('keeps complete evidence when compact JSON and its hint fit the requested budget', async () => {
     const backend = createMockBackend({ callTool: vi.fn().mockResolvedValue(payload) });
     const args = { uid: payload.symbol.uid };
     const hint = getNextStepHint('context', args, false, payload);
-    const complete = JSON.stringify(payload) + hint;
+    const complete = JSON.stringify({ ...payload, next: hint });
     const maxTokens = Math.ceil(Buffer.byteLength(complete) / 4);
-    expect(Buffer.byteLength(JSON.stringify(payload, null, 2) + hint)).toBeGreaterThan(
+    expect(Buffer.byteLength(JSON.stringify({ ...payload, next: hint }, null, 2))).toBeGreaterThan(
       maxTokens * 4,
     );
     const { text, isError } = await callToolThroughServer(backend, 'context', {
@@ -1145,7 +1169,7 @@ describe('MCP response filters', () => {
     });
     expect(isError).toBe(false);
     expect(text).toBe(complete);
-    expect(JSON.parse(text.slice(0, -hint.length))).toEqual(payload);
+    expect(JSON.parse(text)).toEqual({ ...payload, next: hint });
   });
   it('passes plain-text backend results through byte-for-byte before the hint', async () => {
     const result = 'name | count\n  雪 😀 | 1\t\n';
