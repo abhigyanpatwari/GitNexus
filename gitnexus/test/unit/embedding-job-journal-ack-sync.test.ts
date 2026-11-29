@@ -1,7 +1,7 @@
 /**
- * `acknowledge` syncs the job directory only when it removed a failed-unit
- * record (#3870). Record writes sync the directory themselves, so the counts
- * below are the journal's own extra syncs.
+ * `acknowledge` syncs the job directory after removing a failed-unit record and
+ * for every recovered active unit, since an earlier unlink may still need a sync.
+ * These counts exclude directory syncs performed by record writes (#3870).
  */
 import fs from 'node:fs/promises';
 import os from 'node:os';
