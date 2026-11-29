@@ -54,8 +54,10 @@ export function detectStatusCode(
   return undefined;
 }
 
-const IDENTIFIER_START = /[a-zA-Z_$]/;
-const IDENTIFIER_PART = /[a-zA-Z0-9_$]/;
+const IDENTIFIER_START = /[\p{ID_Start}$_]/u;
+const IDENTIFIER_PART = /[\p{ID_Continue}$\u200c\u200d]/u;
+/** Where a line ends: a line comment and a regular expression literal stop there. */
+const LINE_END = /[\n\r\u2028\u2029]/;
 
 /** Characters an operand cannot end with: after one, a slash opens a regular expression. */
 const BEFORE_REGEX = new Set('(,=:[!&|?{};+-*%<>~^');
@@ -64,6 +66,7 @@ const EXPRESSION_KEYWORDS = new Set([
   'return',
   'typeof',
   'case',
+  'do',
   'else',
   'in',
   'instanceof',
@@ -74,6 +77,8 @@ const EXPRESSION_KEYWORDS = new Set([
   'yield',
   'await',
 ]);
+/** Among them, the words a block follows, where the others take an object literal. */
+const BLOCK_KEYWORDS = new Set(['do', 'else']);
 /** Statements whose parenthesized head is followed by a statement, not by an operator. */
 const CONTROL_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 
@@ -93,8 +98,8 @@ const BRACES = '{o';
 function commentEnd(content: string, start: number): number {
   if (content[start] !== '/') return -1;
   if (content[start + 1] === '/') {
-    const lineEnd = content.indexOf('\n', start);
-    return lineEnd === -1 ? content.length - 1 : lineEnd;
+    const lineEnd = content.slice(start).search(LINE_END);
+    return lineEnd === -1 ? content.length - 1 : start + lineEnd;
   }
   if (content[start + 1] === '*') {
     const close = content.indexOf('*/', start + 2);
@@ -147,7 +152,7 @@ function stringEnd(content: string, open: number): number {
 function regexEnd(content: string, open: number): number {
   let inClass = false;
   let i = open + 1;
-  while (i < content.length && content[i] !== '\n') {
+  while (i < content.length && !LINE_END.test(content[i])) {
     const ch = content[i];
     if (ch === '/' && !inClass) return i;
     if (ch === '\\') i += 1;
@@ -182,8 +187,8 @@ function groupEnd(content: string, open: number): number {
 /**
  * Index of the last character of the piece of a type that starts at `at`: a
  * bracketed group, a string or the arrow of a function type, each read as a
- * whole. -1 for what no type holds outside a group: a closing bracket or a
- * spread.
+ * whole. -1 for what no type holds outside a group: a closing bracket, a
+ * spread, `??` or `?.`.
  */
 function typePieceEnd(content: string, at: number): number {
   const ch = content[at];
@@ -191,7 +196,7 @@ function typePieceEnd(content: string, at: number): number {
   if (ch === '"' || ch === "'" || ch === '`') return stringEnd(content, at);
   if (ch === '=' && content[at + 1] === '>') return at + 1;
   const spread = ch === '.' && content[at + 1] === '.';
-  return spread || CLOSING.has(ch) ? -1 : at;
+  return spread || ch === '?' || CLOSING.has(ch) ? -1 : at;
 }
 
 /**
@@ -209,8 +214,8 @@ function typeArgumentsEnd(content: string, open: number): number {
     const ch = content[i];
     depth += ANGLE_STEP.get(ch) ?? 0;
     if (ch === '>' && depth === 0) return i;
-    if (ch === '?') conditionals += 1;
-    else if (ch === ':') conditionals -= 1;
+    if (ch === ':') conditionals -= 1;
+    else if (ch === '?' && !'?.'.includes(content[i + 1])) conditionals += 1;
     else if (!ANGLE_STEP.has(ch)) i = typePieceEnd(content, i);
     if (i === -1 || conditionals < 0) return -1;
     i += 1;
@@ -270,14 +275,17 @@ function regexMayFollow(scan: ObjectScan): boolean {
   // The slash that closed a regular expression, against the one that divides.
   if (previous === '/') return !scan.afterRegex;
   if ((previous === '+' || previous === '-') && content[last - 1] === previous) return false;
-  return BEFORE_REGEX.has(previous) || EXPRESSION_KEYWORDS.has(wordEndingAt(content, last));
+  if (BEFORE_REGEX.has(previous)) return true;
+  const word = wordEndingAt(content, last);
+  // `of` is a word of its own in the head of a `for` only.
+  return EXPRESSION_KEYWORDS.has(word) || (word === 'of' && scan.opened.at(-1) === 'c');
 }
 
 /**
  * Whether the brace after the last significant character opens an object
  * literal. It does where an operand is expected. It opens a block at the start
  * of a statement, after a parameter list or a head, after `=>` and after
- * `else`.
+ * `else` or `do`.
  */
 function objectMayOpen(scan: ObjectScan): boolean {
   const { content, last } = scan;
@@ -289,7 +297,7 @@ function objectMayOpen(scan: ObjectScan): boolean {
   if (previous === '}' || previous === ';') return false;
   if (BEFORE_REGEX.has(previous)) return true;
   const word = wordEndingAt(content, last);
-  return EXPRESSION_KEYWORDS.has(word) && word !== 'else';
+  return EXPRESSION_KEYWORDS.has(word) && !BLOCK_KEYWORDS.has(word);
 }
 
 /**
@@ -372,10 +380,12 @@ function propertyToken(scan: ObjectScan, at: number): number {
   } else if (ch === '<') {
     const end = typeArgumentsEnd(content, at);
     if (end !== -1) return end;
-  } else if (scan.inKey && IDENTIFIER_START.test(ch)) {
+  } else if (scan.inKey && IDENTIFIER_PART.test(ch)) {
+    // A number is read whole, so that `1e3: x` leaves no `e3`, and names no key.
     const end = identifierEnd(content, at);
     const next = nextSignificant(content, end);
-    if (next === ':' || next === ',' || next === '}') scan.keys.push(content.slice(at, end));
+    const named = IDENTIFIER_START.test(ch) && (next === ':' || next === ',' || next === '}');
+    if (named) scan.keys.push(content.slice(at, end));
     return end - 1;
   }
   return at;

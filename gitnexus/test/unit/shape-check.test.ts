@@ -163,6 +163,11 @@ describe('extractResponseShapes: keys and values', () => {
     { label: 'the head of an if', body: 'if (x) /}/.test(x); return 1;' },
     { label: 'else', body: 'if (x) y(); else /}/.test(x); return 1;' },
     { label: 'a division', body: 'return x / /}/.source.length;' },
+    { label: 'do', body: 'do /}/.test(x); while (0); return 1;' },
+    {
+      label: 'of in the head of a for',
+      body: 'for (const m of /}/g[Symbol.matchAll](s)) y(m); return 1;',
+    },
   ])('reads a regular expression that follows $label', ({ body }) => {
     expect(keysAround(body)).toEqual(['a', 'b']);
   });
@@ -174,6 +179,10 @@ describe('extractResponseShapes: keys and values', () => {
     { label: 'another block', body: 'if (x) { y(); } { z(); } /}/.test(x); return 1;' },
     { label: 'a label', body: 'top: { break top; } /}/.test(x); return 1;' },
     { label: 'a case', body: 'switch (k) { case 1: { y(); } /}/.test(x); } return 1;' },
+    {
+      label: 'a label, in the block of a do',
+      body: 'do { top: { break top; } /}/.test(x); } while (0); return 1;',
+    },
   ])('reads a regular expression after the block that follows $label', ({ body }) => {
     expect(keysAround(body)).toEqual(['a', 'b']);
   });
@@ -199,6 +208,7 @@ describe('extractResponseShapes: keys and values', () => {
     { label: 'an increment', object: '{ a: n++ / m, b: k / 2, c }' },
     { label: 'an object literal', object: '{ a: {} / 2, b: {} / 2, c }' },
     { label: 'a regular expression', object: '{ a: /x/ / 2, b: /y/ / 2, c }' },
+    { label: 'a variable named of', object: '{ a: of / 2, b: of / 2, c }' },
   ])('takes a slash after $label for a division', ({ object }) => {
     expect(keysOf(object)).toEqual(['a', 'b', 'c']);
   });
@@ -245,6 +255,8 @@ describe('extractResponseShapes: keys and values', () => {
     { label: 'a spread', object: '{ a: x < y, b, ...z > w, c }' },
     { label: 'the end of the object', object: '{ a: x < y, b, c }' },
     { label: 'a shift', object: '{ a: x << 2, b: y >> 1, c }' },
+    { label: 'nullish coalescing', object: '{ a: x < y ?? z, b: w > (v), c }' },
+    { label: 'optional chaining', object: '{ a: x < y?.z, b: w > (v), c }' },
   ])('takes for comparisons the angle brackets around $label', ({ object }) => {
     expect(keysOf(object)).toEqual(['a', 'b', 'c']);
   });
@@ -252,6 +264,28 @@ describe('extractResponseShapes: keys and values', () => {
   it('does not look for type arguments past the end of the object', () => {
     const shapes = extractResponseShapes('[res.json({ a: n < 1, b, c }), y > 2];');
     expect(shapes.responseKeys).toEqual(['a', 'b', 'c']);
+  });
+
+  it.each([
+    { label: 'a carriage return', end: '\r' },
+    { label: 'a line separator', end: ' ' },
+    { label: 'a paragraph separator', end: ' ' },
+  ])('ends a line comment at $label', ({ end }) => {
+    expect(keysOf(`{ data, // note${end} total }`)).toEqual(['data', 'total']);
+  });
+
+  it('does not read a regular expression across the end of a line', () => {
+    // The slash of `</p>` could open one. `n / 2` is on the next line.
+    const object = '{ view: render(() => { return <p>x</p>;\r }), half: n / 2, name }';
+    expect(keysOf(object)).toEqual(['view', 'half', 'name']);
+  });
+
+  it('reads a key written with letters outside ASCII', () => {
+    expect(keysOf('{ données: rows, clé, 名前: n }')).toEqual(['données', 'clé', '名前']);
+  });
+
+  it('reads no key from a number', () => {
+    expect(keysOf("{ 1e3: x, 0x1f: y, 404: 'gone', id }")).toEqual(['id']);
   });
 
   it('reads a dollar and a brace in a plain string as text', () => {
