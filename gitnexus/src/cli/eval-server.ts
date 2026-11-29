@@ -309,18 +309,17 @@ function readBoundedBody(
       req.removeListener('error', onError);
       req.removeListener('aborted', onAborted);
     };
-    const fail = (error: Error, destroy = false) => {
+    const fail = (error: Error) => {
       if (settled) return;
       settled = true;
       cleanup();
-      if (destroy && !req.destroyed) req.destroy();
       reject(error);
     };
     const onData = (chunk: Buffer | string) => {
       const buffer = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
       size += buffer.length;
       if (size > maxBodyBytes) {
-        fail(new ReindexBodyReadError(413, 'Request body exceeds the allowed size.'), true);
+        fail(new ReindexBodyReadError(413, 'Request body exceeds the allowed size.'));
         return;
       }
       chunks.push(buffer);
@@ -334,13 +333,13 @@ function readBoundedBody(
     const onError = (error: Error) => fail(error);
     const onAborted = () => fail(new Error('Request body was interrupted.'));
     const timer = setTimeout(
-      () => fail(new ReindexBodyReadError(408, 'Timed out while reading request body.'), true),
+      () => fail(new ReindexBodyReadError(408, 'Timed out while reading request body.')),
       bodyTimeoutMs,
     );
 
     const contentLength = Number(req.headers['content-length']);
     if (Number.isFinite(contentLength) && contentLength > maxBodyBytes) {
-      fail(new ReindexBodyReadError(413, 'Request body exceeds the allowed size.'), true);
+      fail(new ReindexBodyReadError(413, 'Request body exceeds the allowed size.'));
       return;
     }
     req.on('data', onData);
@@ -357,7 +356,8 @@ interface ReindexRequestDeps {
   authToken?: string;
   refreshEnabled: boolean | (() => boolean);
   tracker: ReindexInFlightTracker;
-  onAuthorized?: () => void;
+  onAccepted?: () => void;
+  onSettled?: () => void;
   bodyTimeoutMs?: number;
   maxBodyBytes?: number;
 }
@@ -390,7 +390,6 @@ export async function handleReindexRequest(
     return;
   }
   if (rejectUnauthorizedRequest(req.headers.authorization, deps.authToken, res)) return;
-  deps.onAuthorized?.();
   let refreshEnabled: boolean;
   try {
     refreshEnabled =
@@ -408,27 +407,38 @@ export async function handleReindexRequest(
     return;
   }
 
-  let body: string;
+  const endWork = deps.tracker.begin();
   try {
-    body = await readBoundedBody(req, deps.bodyTimeoutMs, deps.maxBodyBytes);
-  } catch (error) {
-    if (error instanceof ReindexBodyReadError) {
-      sendReindexJson(res, error.statusCode, { error: error.message });
+    deps.onAccepted?.();
+
+    let body: string;
+    try {
+      body = await readBoundedBody(req, deps.bodyTimeoutMs, deps.maxBodyBytes);
+    } catch (error) {
+      if (error instanceof ReindexBodyReadError) {
+        if (error.statusCode === 408 || error.statusCode === 413) {
+          res.setHeader('Connection', 'close');
+        }
+        sendReindexJson(res, error.statusCode, { error: error.message });
+        return;
+      }
+      sendReindexJson(res, 400, {
+        error: error instanceof Error ? error.message : 'Unable to read request body.',
+      });
       return;
     }
-    sendReindexJson(res, 400, {
-      error: error instanceof Error ? error.message : 'Unable to read request body.',
-    });
-    return;
-  }
 
-  try {
-    const result = await reindexRepository(deps.backend, body, refreshEnabled, deps.tracker);
-    sendReindexJson(res, result.statusCode, result.payload);
-  } catch (error) {
-    sendReindexJson(res, 500, {
-      error: error instanceof Error ? error.message : 'Index refresh failed.',
-    });
+    try {
+      const result = await reindexRepository(deps.backend, body, refreshEnabled);
+      sendReindexJson(res, result.statusCode, result.payload);
+    } catch (error) {
+      sendReindexJson(res, 500, {
+        error: error instanceof Error ? error.message : 'Index refresh failed.',
+      });
+    }
+  } finally {
+    endWork();
+    deps.onSettled?.();
   }
 }
 
@@ -1137,17 +1147,14 @@ export async function evalServerCommand(options?: EvalServerOptions): Promise<vo
 
   const server = http.createServer(async (req, res) => {
     if (req.method === 'POST' && req.url === '/reindex') {
-      try {
-        await handleReindexRequest(req, res, {
-          backend,
-          authToken,
-          refreshEnabled: resolveMcpRefreshMode,
-          tracker: reindexTracker,
-          onAuthorized: resetIdleTimer,
-        });
-      } finally {
-        resetIdleTimer();
-      }
+      await handleReindexRequest(req, res, {
+        backend,
+        authToken,
+        refreshEnabled: resolveMcpRefreshMode,
+        tracker: reindexTracker,
+        onAccepted: resetIdleTimer,
+        onSettled: resetIdleTimer,
+      });
       return;
     }
 

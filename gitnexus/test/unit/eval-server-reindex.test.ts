@@ -164,8 +164,9 @@ describe('eval-server POST /reindex', () => {
     async (origin) => {
       const { stream, req } = requestMock({ origin });
       const response = responseMock();
-      const onAuthorized = vi.fn();
-      const deps = requestDeps({ onAuthorized });
+      const onAccepted = vi.fn();
+      const onSettled = vi.fn();
+      const deps = requestDeps({ onAccepted, onSettled });
 
       await handleReindexRequest(req, response, deps);
 
@@ -173,7 +174,9 @@ describe('eval-server POST /reindex', () => {
       expect(response.end.mock.calls[0]?.[0]).toContain('Browser requests are not allowed');
       expect(deps.backend.listRepos).not.toHaveBeenCalled();
       expect(deps.backend.callTool).not.toHaveBeenCalled();
-      expect(onAuthorized).not.toHaveBeenCalled();
+      expect(onAccepted).not.toHaveBeenCalled();
+      expect(onSettled).not.toHaveBeenCalled();
+      expect(deps.tracker.active).toBe(0);
       expect(stream.listenerCount('data')).toBe(0);
       expect(stream.readableFlowing).toBeNull();
     },
@@ -182,8 +185,9 @@ describe('eval-server POST /reindex', () => {
   it('rejects loopback no-auth mode before reading the body', async () => {
     const { stream, req } = requestMock();
     const response = responseMock();
-    const onAuthorized = vi.fn();
-    const deps = requestDeps({ authToken: undefined, onAuthorized });
+    const onAccepted = vi.fn();
+    const onSettled = vi.fn();
+    const deps = requestDeps({ authToken: undefined, onAccepted, onSettled });
 
     await handleReindexRequest(req, response, deps);
 
@@ -191,7 +195,9 @@ describe('eval-server POST /reindex', () => {
     expect(response.end.mock.calls[0]?.[0]).toContain('GITNEXUS_AUTH_TOKEN');
     expect(deps.backend.listRepos).not.toHaveBeenCalled();
     expect(deps.backend.callTool).not.toHaveBeenCalled();
-    expect(onAuthorized).not.toHaveBeenCalled();
+    expect(onAccepted).not.toHaveBeenCalled();
+    expect(onSettled).not.toHaveBeenCalled();
+    expect(deps.tracker.active).toBe(0);
     expect(stream.listenerCount('data')).toBe(0);
     expect(stream.readableFlowing).toBeNull();
   });
@@ -201,23 +207,31 @@ describe('eval-server POST /reindex', () => {
     async (authorization) => {
       const { req } = requestMock(authorization ? { authorization } : {});
       const response = responseMock();
-      const onAuthorized = vi.fn();
-      const deps = requestDeps({ onAuthorized });
+      const onAccepted = vi.fn();
+      const onSettled = vi.fn();
+      const deps = requestDeps({ onAccepted, onSettled });
 
       await handleReindexRequest(req, response, deps);
 
       expect(responseStatus(response)).toBe(401);
       expect(response.setHeader).toHaveBeenCalledWith('WWW-Authenticate', 'Bearer');
       expect(deps.backend.callTool).not.toHaveBeenCalled();
-      expect(onAuthorized).not.toHaveBeenCalled();
+      expect(onAccepted).not.toHaveBeenCalled();
+      expect(onSettled).not.toHaveBeenCalled();
+      expect(deps.tracker.active).toBe(0);
     },
   );
 
   it('accepts the intended authenticated client without Origin', async () => {
     const { stream, req } = requestMock({ authorization: 'Bearer secret' });
     const response = responseMock();
-    const onAuthorized = vi.fn(() => expect(stream.listenerCount('data')).toBe(0));
-    const deps = requestDeps({ onAuthorized });
+    const tracker = createReindexInFlightTracker();
+    const onAccepted = vi.fn(() => {
+      expect(stream.listenerCount('data')).toBe(0);
+      expect(tracker.active).toBe(1);
+    });
+    const onSettled = vi.fn(() => expect(tracker.active).toBe(0));
+    const deps = requestDeps({ tracker, onAccepted, onSettled });
     deps.backend.callTool.mockResolvedValue({
       status: 'refreshed',
       repo: 'GitNexus',
@@ -234,7 +248,8 @@ describe('eval-server POST /reindex', () => {
 
     expect(responseStatus(response)).toBe(200);
     expect(deps.backend.callTool).toHaveBeenCalledWith('refresh_index', { repo: 'GitNexus' });
-    expect(onAuthorized).toHaveBeenCalledTimes(1);
+    expect(onAccepted).toHaveBeenCalledTimes(1);
+    expect(onSettled).toHaveBeenCalledTimes(1);
   });
 
   it('resolves the refresh opt-in function per request', async () => {
@@ -262,7 +277,11 @@ describe('eval-server POST /reindex', () => {
   it('returns a JSON error when resolving the opt-in function throws before reading the body', async () => {
     const { stream, req } = requestMock({ authorization: 'Bearer secret' });
     const response = responseMock();
+    const onAccepted = vi.fn();
+    const onSettled = vi.fn();
     const deps = requestDeps({
+      onAccepted,
+      onSettled,
       refreshEnabled: () => {
         throw new Error('bad GITNEXUS_MCP_ENABLE_REFRESH value');
       },
@@ -277,13 +296,16 @@ describe('eval-server POST /reindex', () => {
     expect(deps.backend.listRepos).not.toHaveBeenCalled();
     expect(deps.backend.callTool).not.toHaveBeenCalled();
     expect(deps.tracker.active).toBe(0);
+    expect(onAccepted).not.toHaveBeenCalled();
+    expect(onSettled).not.toHaveBeenCalled();
   });
 
   it('checks the opt-in gate before attaching a body reader', async () => {
     const { stream, req } = requestMock({ authorization: 'Bearer secret' });
     const response = responseMock();
-    const onAuthorized = vi.fn(() => expect(stream.listenerCount('data')).toBe(0));
-    const deps = requestDeps({ refreshEnabled: false, onAuthorized });
+    const onAccepted = vi.fn();
+    const onSettled = vi.fn();
+    const deps = requestDeps({ refreshEnabled: false, onAccepted, onSettled });
 
     await handleReindexRequest(req, response, deps);
 
@@ -293,37 +315,117 @@ describe('eval-server POST /reindex', () => {
     expect(stream.listenerCount('data')).toBe(0);
     expect(stream.readableFlowing).toBeNull();
     expect(deps.tracker.active).toBe(0);
-    expect(onAuthorized).toHaveBeenCalledTimes(1);
+    expect(onAccepted).not.toHaveBeenCalled();
+    expect(onSettled).not.toHaveBeenCalled();
   });
 
-  it('times out an incomplete body, destroys the stream, and leaves the tracker idle', async () => {
+  it('times out an incomplete body without destroying the stream and settles tracked work', async () => {
     const { stream, req } = requestMock({ authorization: 'Bearer secret' });
     const response = responseMock();
-    const onAuthorized = vi.fn(() => expect(stream.listenerCount('data')).toBe(0));
-    const deps = requestDeps({ bodyTimeoutMs: 15, onAuthorized });
+    const tracker = createReindexInFlightTracker();
+    const onAccepted = vi.fn(() => {
+      expect(stream.listenerCount('data')).toBe(0);
+      expect(tracker.active).toBe(1);
+    });
+    const onSettled = vi.fn(() => expect(tracker.active).toBe(0));
+    const deps = requestDeps({ tracker, bodyTimeoutMs: 15, onAccepted, onSettled });
 
     const pending = handleReindexRequest(req, response, deps);
-    expect(deps.tracker.active).toBe(0);
+    expect(deps.tracker.active).toBe(1);
     await pending;
 
     expect(responseStatus(response)).toBe(408);
-    expect(stream.destroyed).toBe(true);
+    expect(response.setHeader).toHaveBeenCalledWith('Connection', 'close');
+    expect(stream.destroyed).toBe(false);
     expect(deps.tracker.active).toBe(0);
-    expect(onAuthorized).toHaveBeenCalledTimes(1);
+    expect(onAccepted).toHaveBeenCalledTimes(1);
+    expect(onSettled).toHaveBeenCalledTimes(1);
   });
 
-  it('rejects an oversized body, destroys the stream, and leaves the tracker idle', async () => {
+  it('rejects an oversized body without destroying the stream and settles tracked work', async () => {
     const { stream, req } = requestMock({ authorization: 'Bearer secret' });
     const response = responseMock();
-    const deps = requestDeps({ maxBodyBytes: 4 });
+    const tracker = createReindexInFlightTracker();
+    const onAccepted = vi.fn(() => expect(tracker.active).toBe(1));
+    const onSettled = vi.fn(() => expect(tracker.active).toBe(0));
+    const deps = requestDeps({ tracker, maxBodyBytes: 4, onAccepted, onSettled });
 
     const pending = handleReindexRequest(req, response, deps);
     stream.write('12345');
     await pending;
 
     expect(responseStatus(response)).toBe(413);
-    expect(stream.destroyed).toBe(true);
+    expect(response.setHeader).toHaveBeenCalledWith('Connection', 'close');
+    expect(stream.destroyed).toBe(false);
     expect(deps.tracker.active).toBe(0);
+    expect(onAccepted).toHaveBeenCalledTimes(1);
+    expect(onSettled).toHaveBeenCalledTimes(1);
+  });
+
+  it('keeps work tracked while listRepos is pending', async () => {
+    const { stream, req } = requestMock({ authorization: 'Bearer secret' });
+    const response = responseMock();
+    const backend = backendMock();
+    let resolveRepos!: (repos: { name: string }[]) => void;
+    backend.listRepos.mockReturnValueOnce(
+      new Promise((resolve) => {
+        resolveRepos = resolve;
+      }),
+    );
+    backend.callTool.mockResolvedValue({ status: 'refreshed', repo: 'GitNexus' });
+    const tracker = createReindexInFlightTracker();
+    const onAccepted = vi.fn(() => {
+      expect(tracker.active).toBe(1);
+      expect(stream.listenerCount('data')).toBe(0);
+    });
+    const onSettled = vi.fn(() => expect(tracker.active).toBe(0));
+    const deps = requestDeps({ backend, tracker, onAccepted, onSettled });
+
+    const pending = handleReindexRequest(req, response, deps);
+    stream.end('{"repo":"GitNexus"}');
+    await vi.waitFor(() => expect(backend.listRepos).toHaveBeenCalledTimes(1));
+    expect(tracker.active).toBe(1);
+    resolveRepos([{ name: 'GitNexus' }]);
+    await pending;
+
+    expect(responseStatus(response)).toBe(200);
+    expect(tracker.active).toBe(0);
+    expect(onAccepted).toHaveBeenCalledTimes(1);
+    expect(onSettled).toHaveBeenCalledTimes(1);
+  });
+
+  it('settles tracked work after invalid JSON and a thrown backend error', async () => {
+    const invalidRequest = requestMock({ authorization: 'Bearer secret' });
+    const invalidResponse = responseMock();
+    const invalidTracker = createReindexInFlightTracker();
+    const invalidSettled = vi.fn(() => expect(invalidTracker.active).toBe(0));
+    const invalidDeps = requestDeps({ tracker: invalidTracker, onSettled: invalidSettled });
+
+    const invalidPending = handleReindexRequest(invalidRequest.req, invalidResponse, invalidDeps);
+    invalidRequest.stream.end('{invalid');
+    await invalidPending;
+    expect(responseStatus(invalidResponse)).toBe(400);
+    expect(invalidTracker.active).toBe(0);
+    expect(invalidSettled).toHaveBeenCalledTimes(1);
+
+    const thrownRequest = requestMock({ authorization: 'Bearer secret' });
+    const thrownResponse = responseMock();
+    const thrownBackend = backendMock();
+    thrownBackend.callTool.mockRejectedValueOnce(new Error('refresh failed'));
+    const thrownTracker = createReindexInFlightTracker();
+    const thrownSettled = vi.fn(() => expect(thrownTracker.active).toBe(0));
+    const thrownDeps = requestDeps({
+      backend: thrownBackend,
+      tracker: thrownTracker,
+      onSettled: thrownSettled,
+    });
+
+    const thrownPending = handleReindexRequest(thrownRequest.req, thrownResponse, thrownDeps);
+    thrownRequest.stream.end('{"repo":"GitNexus"}');
+    await thrownPending;
+    expect(responseStatus(thrownResponse)).toBe(500);
+    expect(thrownTracker.active).toBe(0);
+    expect(thrownSettled).toHaveBeenCalledTimes(1);
   });
 
   it('tracks only the refresh call and decrements after success, result errors, and throws', async () => {
