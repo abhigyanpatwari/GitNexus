@@ -244,6 +244,21 @@ describe('fitListsToTokenBudget', () => {
     expect(fitted.process_symbols).toEqual([{ id: 's1', process_id: 'p1', _repo: 'a' }]);
   });
 
+  it('keys flows by value, not by default string conversion', () => {
+    // Non-string ids must not collapse into one key such as "[object Object]".
+    const query = {
+      processes: [{ id: { n: 1 } }, { id: { n: 2 } }],
+      process_symbols: [
+        { id: 's2', process_id: { n: 2 } },
+        { id: 's1', process_id: { n: 1 } },
+      ],
+      definitions: refs('def', 20),
+    };
+    const fitted = fit('query', query, 75);
+    expect(fitted.processes).toEqual([{ id: { n: 1 } }]);
+    expect(fitted.process_symbols).toEqual([{ id: 's1', process_id: { n: 1 } }]);
+  });
+
   it('throws when the result cannot fit even with every list empty', () => {
     expect(() => fitListsToTokenBudget('context', context, 10)).toThrow(McpBudgetExceededError);
     expect(() => fitListsToTokenBudget('query', { payload: 'x'.repeat(400) }, 10)).toThrow(

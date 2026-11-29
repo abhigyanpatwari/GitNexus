@@ -133,7 +133,7 @@ function cutLists(tool: BudgetedListTool, result: Json, n: number): Json {
   // order, so the steps kept for `n` flows are a prefix of those kept for `n + 1`.
   if (Array.isArray(out.processes) && Array.isArray(result.process_symbols)) {
     // Multi-repo results join on (_repo, id); a bare id can collide across repos.
-    const flowKey = (repo: unknown, id: unknown) => `${String(repo)}\0${String(id)}`;
+    const flowKey = (repo: unknown, id: unknown) => JSON.stringify([repo, id]);
     const kept = new Set(out.processes.map((p) => (isRecord(p) ? flowKey(p._repo, p.id) : '')));
     out.process_symbols = result.process_symbols
       .filter(
