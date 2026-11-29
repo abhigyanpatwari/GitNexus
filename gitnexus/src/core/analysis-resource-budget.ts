@@ -145,7 +145,11 @@ export function resolveAnalysisResourceBudget(
       : integer(request.graphPoolBytes, 'graph pool bytes', 8 * MIB);
   // Zero is the native engine's unbounded override, never a bounded allocation.
   const graphPoolMb = Math.ceil(graphPoolBytes / MIB);
-  const vectorPoolMb = Math.max(VECTOR_POOL_MB, Math.min(4096, Math.floor(totalMb / 8)));
+  // The HNSW index needs a buffer pool proportional to the embedding set, so
+  // the share of the budget must keep growing with --resource-budget. A fixed
+  // 4096 MiB ceiling made every explicit budget at or above 32768 MiB produce
+  // the same pool, which is exactly the regime where larger repos need more.
+  const vectorPoolMb = Math.max(VECTOR_POOL_MB, Math.floor(totalMb / 8));
   const modelMb = integer(request.modelMemoryMb, 'model reservation', 0);
   if (modelMb > 0 && modelMb < 512)
     throw new Error(

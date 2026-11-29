@@ -425,6 +425,27 @@ describe('analysis resource admission', () => {
   );
 });
 
+describe('vector pool budget scaling', () => {
+  const largeHost = {
+    effectiveMemoryBytes: 96_384 * MIB,
+    availableCpus: 24,
+    modelMemoryMb: 0,
+    includeParsing: false,
+  };
+
+  it('keeps the 4 GiB pool at the 32768 MiB boundary', () => {
+    const budget = resolveAnalysisResourceBudget({ ...largeHost, totalMb: 32768 });
+    expect(budget.embedding.vectorPoolBytes).toBe(4096 * MIB);
+  });
+
+  it('grows the vector pool when the budget grows past the boundary', () => {
+    const budget = resolveAnalysisResourceBudget({ ...largeHost, totalMb: 60000 });
+    expect(budget.embedding.vectorPoolBytes).toBe(7500 * MIB);
+    expect(budget.embedding.vectorPoolBytes).toBeGreaterThan(4096 * MIB);
+    expect(budget.embedding.reservedBytes).toBeLessThanOrEqual(budget.totalBytes);
+  });
+});
+
 describe('embedding payload accounting', () => {
   it('accounts an active payload and prefetch together, with a stable peak', () => {
     const budget = new EmbeddingByteBudget(1024);
