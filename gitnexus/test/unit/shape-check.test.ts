@@ -155,15 +155,44 @@ describe('extractResponseShapes: keys and values', () => {
     expect(keysOf(object)).toEqual(keys);
   });
 
-  it('takes a slash between two operands for a division', () => {
-    expect(keysOf('{ ratio: a / b, half: c / 2, id }')).toEqual(['ratio', 'half', 'id']);
+  it.each([
+    { label: 'return', body: 'return /}/.test(x);' },
+    { label: 'the head of an if', body: 'if (x) /}/.test(x); return 1;' },
+    { label: 'else', body: 'if (x) y(); else /}/.test(x); return 1;' },
+    { label: 'a block', body: 'if (x) { y(); } /}/.test(x); return 1;' },
+  ])('reads a regular expression that follows $label', ({ body }) => {
+    expect(keysOf(`{ a: (() => { ${body} })(), b }`)).toEqual(['a', 'b']);
   });
 
-  it('forgets a bracket left open inside a nested block', () => {
-    // `return` is a word, so the slash after it is not read as a regular
-    // expression and `[(` stays open until the function body closes.
-    expect(keysOf('{ valid: check((v) => { return /[(]/.test(v); }), name }')).toEqual([
-      'valid',
+  it.each([
+    { label: 'an operand', object: '{ a: x / y, b: z / 2, c }' },
+    { label: 'a closing parenthesis', object: '{ a: (x + y) / 2, b: (x - y) / 2, c }' },
+    {
+      label: 'a property named like a keyword',
+      object: '{ a: stats.in / stats.out, b: n / 2, c }',
+    },
+    { label: 'an increment', object: '{ a: n++ / m, b: k / 2, c }' },
+  ])('takes a slash after $label for a division', ({ object }) => {
+    expect(keysOf(object)).toEqual(['a', 'b', 'c']);
+  });
+
+  it.each([
+    { label: 'a closing brace', object: '{ a: `${ `}` }`, b }' },
+    { label: 'another template', object: '{ a: `x ${ `${y}, z: ` } w`, b }' },
+    { label: 'an object', object: '{ a: `${ { c: 1 }.c }, d: `, b }' },
+  ])('reads past a template substitution that holds $label', ({ object }) => {
+    expect(keysOf(object)).toEqual(['a', 'b']);
+  });
+
+  it('reads a dollar and a brace in a plain string as text', () => {
+    expect(keysOf("{ open: '${', id }")).toEqual(['open', 'id']);
+  });
+
+  it('closes a nested block over what it cannot read inside', () => {
+    // JSX is not parsed: the `)` and the `(` of its text are read as code.
+    // Neither closes the call around the function nor stays open after it.
+    expect(keysOf('{ view: render(() => { return <p>:) (</p>; }), name }')).toEqual([
+      'view',
       'name',
     ]);
   });

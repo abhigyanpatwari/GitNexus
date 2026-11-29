@@ -57,18 +57,45 @@ export function detectStatusCode(
 const IDENTIFIER_START = /[a-zA-Z_$]/;
 const IDENTIFIER_PART = /[a-zA-Z0-9_$]/;
 
-/**
- * Characters a regular expression literal can follow. After anything else,
- * an operand or a closing bracket, a slash divides.
- */
-const BEFORE_REGEX = new Set('(,=:[!&|?{;+-*%<>~^');
+/** Characters an operand cannot end with: after one, a slash opens a regular expression. */
+const BEFORE_REGEX = new Set('(,=:[!&|?{};+-*%<>~^');
+/** Words that take an expression. They are never an operand, so the same holds after them. */
+const EXPRESSION_KEYWORDS = new Set([
+  'return',
+  'typeof',
+  'case',
+  'do',
+  'else',
+  'in',
+  'instanceof',
+  'new',
+  'delete',
+  'void',
+  'throw',
+  'yield',
+  'await',
+]);
+/** Statements whose parenthesized head is followed by a statement, not by an operator. */
+const CONTROL_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 
-/** Index of the quote that closes the string opened at `open`, or -1. */
+/**
+ * Index of the quote that closes the string or the template literal opened at
+ * `open`, or -1. A `${ … }` substitution is code, with braces and literals of
+ * its own, and is skipped as such.
+ */
 function stringEnd(content: string, open: number): number {
   const quote = content[open];
   for (let i = open + 1; i < content.length; i++) {
-    if (content[i] === '\\') i++;
-    else if (content[i] === quote) return i;
+    const ch = content[i];
+    if (ch === '\\') {
+      i++;
+    } else if (ch === quote) {
+      return i;
+    } else if (quote === '`' && ch === '$' && content[i + 1] === '{') {
+      const close = objectLiteralKeys(content, i + 1).close;
+      if (close === -1) return -1;
+      i = close;
+    }
   }
   return -1;
 }
@@ -112,6 +139,27 @@ function nextSignificant(content: string, from: number): string {
   return '';
 }
 
+/** The word that ends at `last`; empty for a property name, which follows a dot. */
+function wordEndingAt(content: string, last: number): string {
+  let start = last + 1;
+  while (start > 0 && IDENTIFIER_PART.test(content[start - 1])) start--;
+  return content[start - 1] === '.' ? '' : content.slice(start, last + 1);
+}
+
+/**
+ * Whether a slash opens a regular expression after the character at `last`,
+ * the last significant one. After an operand it divides: a name, a number, a
+ * literal, a closing bracket, `x++`. After an operator, an opening bracket, a
+ * block or a word such as `return`, no operand is there to divide.
+ */
+function regexMayFollow(content: string, last: number, afterControlHead: boolean): boolean {
+  const previous = content[last];
+  // `if (ready) /x/.test(name)`, against `(a + b) / 2`.
+  if (previous === ')') return afterControlHead;
+  if ((previous === '+' || previous === '-') && content[last - 1] === previous) return false;
+  return BEFORE_REGEX.has(previous) || EXPRESSION_KEYWORDS.has(wordEndingAt(content, last));
+}
+
 /**
  * Top-level keys of the object literal that opens at `open`, and the index of
  * its closing brace, -1 when it does not close.
@@ -125,14 +173,14 @@ function nextSignificant(content: string, from: number): string {
  */
 function objectLiteralKeys(content: string, open: number): { keys: string[]; close: number } {
   const keys: string[] = [];
-  // Parentheses and square brackets not closed yet, and the count each open
-  // brace was met at. A closing brace restores that count, so a bracket left
-  // unbalanced inside a nested block is forgotten when the block closes.
-  let brackets = 0;
-  const enclosing: number[] = [];
+  // Brackets opened inside the object and not closed yet: `{`, `[`, `(`, and
+  // `c` for the parenthesis of an `if`, `while`, `for` or `with` head.
+  const opened: string[] = [];
   let inKey = true;
-  // Last significant character, to tell a regular expression from a division.
-  let previous = '{';
+  // Index of the last significant character, and whether it is a `)` that
+  // closed such a head: both tell a regular expression from a division.
+  let last = open;
+  let afterControlHead = false;
   for (let j = open + 1; j < content.length; j++) {
     const ch = content[j];
     if (/\s/.test(ch)) continue;
@@ -141,7 +189,7 @@ function objectLiteralKeys(content: string, open: number): { keys: string[]; clo
       j = comment;
       continue;
     }
-    const atTopLevel = enclosing.length === 0 && brackets === 0;
+    const atTopLevel = opened.length === 0;
     if (ch === '"' || ch === "'" || ch === '`') {
       const end = stringEnd(content, j);
       if (end === -1) break;
@@ -149,19 +197,23 @@ function objectLiteralKeys(content: string, open: number): { keys: string[]; clo
         keys.push(content.slice(j + 1, end));
       }
       j = end;
-    } else if (ch === '/' && BEFORE_REGEX.has(previous)) {
+    } else if (ch === '/' && regexMayFollow(content, last, afterControlHead)) {
       const end = regexEnd(content, j);
       if (end !== -1) j = end;
-    } else if (ch === '{') {
-      enclosing.push(brackets);
+    } else if (ch === '{' || ch === '[') {
+      opened.push(ch);
+    } else if (ch === '(') {
+      opened.push(CONTROL_KEYWORDS.has(wordEndingAt(content, last)) ? 'c' : '(');
     } else if (ch === '}') {
-      const outer = enclosing.pop();
-      if (outer === undefined) return { keys, close: j };
-      brackets = outer;
-    } else if (ch === '(' || ch === '[') {
-      brackets++;
+      // Closes its block, and with it whatever text the scan could not read
+      // left open inside.
+      const block = opened.lastIndexOf('{');
+      if (block === -1) return { keys, close: j };
+      opened.length = block;
     } else if (ch === ')' || ch === ']') {
-      brackets--;
+      const top = opened[opened.length - 1];
+      if (ch === ']' ? top === '[' : top === '(' || top === 'c') opened.pop();
+      afterControlHead = ch === ')' && top === 'c';
     } else if (atTopLevel && ch === ',') {
       inKey = true;
     } else if (atTopLevel && inKey && (ch === ':' || ch === '.')) {
@@ -174,7 +226,7 @@ function objectLiteralKeys(content: string, open: number): { keys: string[]; clo
       if (next === ':' || next === ',' || next === '}') keys.push(content.slice(j, end));
       j = end - 1;
     }
-    previous = content[j];
+    last = j;
   }
   return { keys, close: -1 };
 }
