@@ -306,52 +306,59 @@ describe('checkLbugNative', () => {
     expect(glibcTooOldMessage(stderr)).toBeNull();
   });
 
-  it('does not prescribe a reinstall when a linked shared library is missing (#4280)', async () => {
-    // The generic failure text ("truncated / ABI mismatch / re-run install.js")
-    // is actively wrong for this class too: the reinstall re-downloads the
-    // identical prebuilt binary, which links the same missing library. Guard
-    // the whole assembled message, not just the helper, so the branch stays
-    // wired into checkLbugNative.
-    const message = missingSharedLibraryMessage(
-      'dlopen(/x/@ladybugdb/core/lbugjs.node, 0x0001): ' +
-        'Library not loaded: @rpath/libssl.3.dylib\n' +
-        '  Referenced from: <pkg>/node_modules/@ladybugdb/core/lbugjs.node\n' +
-        "  Reason: tried: '/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib' (no such file)",
-    );
+  it.each(['libssl.3.dylib', 'libcrypto.3.dylib'])(
+    'names %s and the macOS OpenSSL 3 install commands (#4280)',
+    (library) => {
+      const message = missingSharedLibraryMessage(
+        'dlopen(/x/@ladybugdb/core/lbugjs.node, 0x0001): ' +
+          `Library not loaded: @rpath/${library}\n` +
+          '  Referenced from: <pkg>/node_modules/@ladybugdb/core/lbugjs.node\n' +
+          `  Reason: tried: '/opt/homebrew/opt/openssl@3/lib/${library}' (no such file)`,
+      );
 
-    expect(message).toContain('libssl.3.dylib');
-    expect(message).toContain('will NOT help');
-    expect(message).toContain('brew install openssl@3');
-    expect(message).toContain('sudo port install openssl3');
-    expect(message).toContain('libssl3');
-    expect(message).not.toContain('install.js');
-    expect(message).not.toContain('trustedDependencies');
-    expect(message).not.toContain('--allow-build');
-  });
+      expect(message).toContain(`missing library:  ${library}\n`);
+      expect(message).toContain('will NOT help');
+      expect(message).toContain('brew install openssl@3');
+      expect(message).toContain('sudo port install openssl3');
+      expect(message).not.toContain('openssl-libs');
+    },
+  );
 
-  it('names a missing Linux shared library and its runtime package (#4280)', () => {
-    const message = missingSharedLibraryMessage(
-      'node: error while loading shared libraries: libssl.so.3: ' +
-        'cannot open shared object file: No such file or directory',
-    );
+  it.each(['libssl.so.3', 'libcrypto.so.3'])(
+    'names %s and the Linux OpenSSL 3 runtime packages',
+    (library) => {
+      const message = missingSharedLibraryMessage(
+        `node: error while loading shared libraries: ${library}: ` +
+          'cannot open shared object file: No such file or directory',
+      );
 
-    expect(message).toContain('libssl.so.3');
-    expect(message).toContain('will NOT help');
-    expect(message).toContain('OpenSSL 3');
-    expect(message).not.toContain('install.js');
-  });
+      expect(message).toContain(`missing library:  ${library}\n`);
+      expect(message).toContain('will NOT help');
+      expect(message).toContain('libssl3\n');
+      expect(message).toContain('libssl3t64');
+      expect(message).toContain('openssl-libs');
+      expect(message).not.toContain('brew install');
+    },
+  );
 
-  it('gives generic loader-path advice for a non-OpenSSL library (#4280)', () => {
-    const message = missingSharedLibraryMessage(
-      'node: error while loading shared libraries: libfoo.so.2: ' +
-        'cannot open shared object file: No such file or directory',
-    );
+  it.each([
+    [
+      'libfoo.so.2',
+      'Error: /usr/lib/libfoo.so.2: cannot open shared object file',
+      'LD_LIBRARY_PATH',
+    ],
+    ['libssl.so.30', 'Error: libssl.so.30: cannot open shared object file', 'LD_LIBRARY_PATH'],
+    [
+      'Widget Kit',
+      'Library not loaded: @rpath/Widget Kit.framework/Widget Kit',
+      'DYLD_LIBRARY_PATH',
+    ],
+  ])('gives generic package and loader-path advice for %s', (library, stderr, searchPath) => {
+    const message = missingSharedLibraryMessage(stderr);
 
-    expect(message).toContain('libfoo.so.2');
-    expect(message).toContain('will NOT help');
-    expect(message).toContain('LD_LIBRARY_PATH');
-    expect(message).not.toContain('openssl@3');
-    expect(message).not.toContain('install.js');
+    expect(message).toContain(`Install the package that provides ${library} on this host.`);
+    expect(message).toContain(`to ${searchPath}.`);
+    expect(message).not.toContain('OpenSSL');
   });
 
   const nonMissingLibraryCases: ReadonlyArray<readonly [string, string]> = [
@@ -361,6 +368,25 @@ describe('checkLbugNative', () => {
       'a glibc-too-old error (the other branch owns it)',
       "version `GLIBC_2.34' not found (required by /x/@ladybugdb/core/lbugjs.node)",
     ],
+    [
+      'the Linux loader naming the addon itself',
+      'Error: /x/lbugjs.node: cannot open shared object file: No such file or directory',
+    ],
+    ['dyld naming the addon itself', 'Library not loaded: /x/lbugjs.node'],
+    ['dyld missing a library name', 'Library not loaded:\n  Referenced from: /x/lbugjs.node'],
+    [
+      'dyld finding a library for another architecture',
+      'Library not loaded: @rpath/libssl.3.dylib\n' +
+        "  Reason: tried: '/usr/local/lib/libssl.3.dylib' (mach-o file, but is an incompatible architecture)",
+    ],
+    [
+      'a Linux permission error',
+      'Error: libssl.so.3: cannot open shared object file: Permission denied',
+    ],
+    [
+      'an unnamed Windows DLL',
+      'Error: The specified module could not be found.\r\nC:\\x\\lbugjs.node',
+    ],
   ];
 
   it.each(nonMissingLibraryCases)(
@@ -369,6 +395,15 @@ describe('checkLbugNative', () => {
       expect(missingSharedLibraryMessage(stderr)).toBeNull();
     },
   );
+
+  it('scans long loader output with or without a missing-library marker', () => {
+    // Retrying a library-name regex at each offset used to take quadratic time.
+    const prefix = 'a'.repeat(200_000);
+    expect(missingSharedLibraryMessage(prefix)).toBeNull();
+    expect(
+      missingSharedLibraryMessage(`${prefix} libssl.so.3: cannot open shared object file`),
+    ).toContain('missing library:  libssl.so.3');
+  });
 
   // POSIX-only: the fake "node" is a shebang script, which Windows cannot exec.
   it.skipIf(process.platform === 'win32')(
@@ -396,10 +431,13 @@ describe('checkLbugNative', () => {
 
         expect(result.ok).toBe(false);
         expect(result.kind).toBe('load_failed');
-        expect(result.message).toContain('libssl.3.dylib');
+        expect(result.message).toContain('Library not loaded: @rpath/libssl.3.dylib');
         expect(result.message).toContain('will NOT help');
         expect(result.message).toContain('brew install openssl@3');
+        expect(result.message).not.toContain('truncated file');
         expect(result.message).not.toContain('install.js');
+        expect(result.message).not.toContain('trustedDependencies');
+        expect(result.message).not.toContain('--allow-build');
       } finally {
         process.execPath = originalExecPath;
         await fs.rm(tmpDir, { recursive: true, force: true });
