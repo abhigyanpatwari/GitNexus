@@ -21,30 +21,26 @@
  * directions are covered here, in resident mode and in both scope-index
  * modes over a disk-backed parsed-file store.
  */
-import { describe, it, expect, beforeAll, afterAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll, vi } from 'vitest';
 import path from 'path';
 import fs from 'node:fs';
 import os from 'node:os';
-import { getRelationships, runPipelineFromRepo, type PipelineResult } from './helpers.js';
-
-function writeFixtureRepo(root: string, files: Record<string, string>): void {
-  for (const [relPath, content] of Object.entries(files)) {
-    const fullPath = path.join(root, relPath);
-    fs.mkdirSync(path.dirname(fullPath), { recursive: true });
-    fs.writeFileSync(fullPath, content, 'utf8');
-  }
-}
+import { typescriptScopeResolver } from '../../../src/core/ingestion/languages/typescript/scope-resolver.js';
+import {
+  getRelationships,
+  runPipelineFromRepo,
+  writeFixtureRepo,
+  type PipelineResult,
+} from './helpers.js';
 
 const FIXTURE_FILES: Record<string, string> = {
   'jslib/a.js': `
 export function fromJs() { return 1; }
 export const jsUtils = { fromJs };
+export function lookup() { return 10; }
 `,
-  // Barrel-only implementation files: nothing imports these directly, so the
-  // ONLY way they enter a pass's file universe is the closure tracing
-  // through the barrel that re-exports them. Sharing the direct-import
-  // targets (a.js / b.ts) with the barrel cases would mask the gap, since a
-  // direct import pulls the target into the pass on its own.
+  // The opposite-language caller can reach each barrel implementation only
+  // through its re-export. The direct-import controls use separate files.
   'jslib/barrel-impl.js': `
 export function fromJsBarrel() { return 11; }
 `,
@@ -54,22 +50,32 @@ export { fromJsBarrel } from './barrel-impl';
   'jslib/nested-barrel.js': `
 export { fromJsBarrel } from './barrel';
 `,
+  'jslib/mixed-barrel.js': `
+export { fromTsBarrel as mixed } from '../tslib/barrel';
+`,
   'tslib/b.ts': `
 export function fromTs(): number { return 2; }
+export const tsUtils = { fromTs };
+export function lookup(): number { return 20; }
 `,
   'tslib/barrel-impl.ts': `
-export function fromTsBarrel(): number { return 12; }
+export function fromTsBarrel<T>(value: T): T { return value; }
 `,
   'tslib/barrel.ts': `
 export { fromTsBarrel } from './barrel-impl';
 `,
   'app/t.ts': `
-import { fromJs } from '../jslib/a';
+import { fromJs, lookup as jsLookup } from '../jslib/a';
+import { lookup as tsLookup } from '../tslib/b';
 export function tDirect(): number { return fromJs(); }
+export function tLookups() { return [jsLookup(), tsLookup()]; }
 `,
   'app/j.js': `
-import { fromTs } from '../tslib/b';
+import { fromTs, tsUtils } from '../tslib/b';
+import { tLookups } from './t';
 export function jDirect() { return fromTs(); }
+export function jAgg() { return tsUtils.fromTs(); }
+export function jLookups() { return tLookups(); }
 `,
   'app/jj.js': `
 import { fromJs } from '../jslib/a';
@@ -85,11 +91,13 @@ export function tBarrel(): number { return fromJsBarrel(); }
 `,
   'app/tn.ts': `
 import { fromJsBarrel } from '../jslib/nested-barrel';
+import { mixed } from '../jslib/mixed-barrel';
 export function tNested(): number { return fromJsBarrel(); }
+export function tMixed(): number { return mixed(13); }
 `,
   'app/jb.js': `
 import { fromTsBarrel } from '../tslib/barrel';
-export function jBarrel() { return fromTsBarrel(); }
+export function jBarrel() { return fromTsBarrel(12); }
 `,
 };
 
@@ -98,9 +106,12 @@ type Mode = 'resident' | 'disk-memory' | 'disk-disk';
 describe('TypeScript <-> JavaScript cross-language imports', () => {
   const results = new Map<Mode, PipelineResult>();
   const tmpDirs: string[] = [];
+  const expandedFromDisk: string[] = [];
+  const storedFilesWithSource: string[] = [];
 
   beforeAll(async () => {
     const previousDiskScopeIndex = process.env.GITNEXUS_DISK_SCOPE_INDEX;
+    const collector = vi.spyOn(typescriptScopeResolver, 'collectScopeContextPaths');
     try {
       const modes: Array<{ mode: Mode; diskStore: boolean; diskScopeIndex?: string }> = [
         { mode: 'resident', diskStore: false },
@@ -108,6 +119,7 @@ describe('TypeScript <-> JavaScript cross-language imports', () => {
         { mode: 'disk-disk', diskStore: true, diskScopeIndex: '1' },
       ];
       for (const { mode, diskStore, diskScopeIndex } of modes) {
+        collector.mockClear();
         const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-ts-js-xlang-'));
         tmpDirs.push(repoDir);
         writeFixtureRepo(repoDir, FIXTURE_FILES);
@@ -126,8 +138,18 @@ describe('TypeScript <-> JavaScript cross-language imports', () => {
             storeDir === undefined ? undefined : { parsedFileStorePath: storeDir },
           ),
         );
+        if (mode === 'disk-memory') {
+          for (const [batch] of collector.mock.calls) {
+            for (const fp of batch.primaryFilePaths) {
+              if (!batch.preExtractedByPath.has(fp)) continue;
+              expandedFromDisk.push(fp);
+              if (batch.entryFileContents.has(fp)) storedFilesWithSource.push(fp);
+            }
+          }
+        }
       }
     } finally {
+      collector.mockRestore();
       if (previousDiskScopeIndex === undefined) delete process.env.GITNEXUS_DISK_SCOPE_INDEX;
       else process.env.GITNEXUS_DISK_SCOPE_INDEX = previousDiskScopeIndex;
     }
@@ -135,6 +157,12 @@ describe('TypeScript <-> JavaScript cross-language imports', () => {
 
   afterAll(() => {
     for (const dir of tmpDirs) fs.rmSync(dir, { recursive: true, force: true });
+  });
+
+  it('expands stored barrels once and reuses their parse facts without reading source', () => {
+    expect(expandedFromDisk).toContain('jslib/barrel-impl.js');
+    expect(expandedFromDisk).toEqual([...new Set(expandedFromDisk)]);
+    expect(storedFilesWithSource).toEqual([]);
   });
 
   describe.each(['resident', 'disk-memory', 'disk-disk'] as const)('mode: %s', (mode) => {
@@ -153,9 +181,21 @@ describe('TypeScript <-> JavaScript cross-language imports', () => {
       expect(has('jjDirect', 'fromJs')).toBe(true);
     });
 
-    it('emits CALLS edge for the aggregated-object call across the boundary', () => {
+    it('resolves aggregated-object calls in both directions', () => {
       const calls = getRelationships(getResult(), 'CALLS');
       expect(calls.some((c) => c.source === 'tAgg' && c.target === 'fromJs')).toBe(true);
+      expect(calls.some((c) => c.source === 'jAgg' && c.target === 'fromTs')).toBe(true);
+    });
+
+    it('binds each alias once to its defining module when both languages export the same name', () => {
+      const targets = getRelationships(getResult(), 'CALLS')
+        .filter((edge) => edge.sourceFilePath === 'app/t.ts' && edge.source === 'tLookups')
+        .map((edge) => [edge.targetFilePath, edge.target])
+        .sort();
+      expect(targets).toEqual([
+        ['jslib/a.js', 'lookup'],
+        ['tslib/b.ts', 'lookup'],
+      ]);
     });
 
     it('emits IMPORTS edges across the TS/JS boundary in both directions', () => {
@@ -186,6 +226,13 @@ describe('TypeScript <-> JavaScript cross-language imports', () => {
       // barrel-impl.js: the closure must converge transitively, not stop
       // after one extra level.
       expect(calls.some((c) => c.source === 'tNested' && c.target === 'fromJsBarrel')).toBe(true);
+    });
+
+    it('follows an aliased re-export from JavaScript back into TypeScript', () => {
+      const targets = getRelationships(getResult(), 'CALLS')
+        .filter((edge) => edge.source === 'tMixed')
+        .map((edge) => [edge.targetFilePath, edge.target]);
+      expect(targets).toEqual([['tslib/barrel-impl.ts', 'fromTsBarrel']]);
     });
 
     it('emits IMPORTS edges for barrel imports in both directions', () => {
