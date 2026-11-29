@@ -138,7 +138,11 @@ export function emitPythonScopeCaptures(
   }
   if (parseText.includes('__all__')) recordPythonLiteralAll(filePath, tree.rootNode);
   if (/close|setattr|delattr|\.\s*__/.test(parseText))
-    recordPythonCleanupWrites(filePath, tree.rootNode);
+    recordPythonCleanupWrites(
+      filePath,
+      tree.rootNode,
+      notebookSegments === undefined ? undefined : (range) => remapRange(range, notebookSegments),
+    );
 
   let rawMatches: ReturnType<typeof pythonScopeQueryMatches>;
   try {

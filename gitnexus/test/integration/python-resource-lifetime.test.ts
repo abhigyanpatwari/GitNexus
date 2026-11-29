@@ -595,3 +595,89 @@ it('leaves ownership unknown when a cached factory returns a shared instance', a
     await rm(repo, { recursive: true, force: true });
   }
 }, 120_000);
+
+describe('cleanup replacement the syntax cannot place', () => {
+  const resource = 'class Resource:\n    def close(self):\n        self.closed = True\n';
+  const dependency =
+    'from resource import Resource\ndef provide():\n    resource = Resource()\n    try:\n        yield resource\n    finally:\n        resource.close()\n';
+  const notebook = (cells: string[]) =>
+    JSON.stringify({
+      cells: [
+        { cell_type: 'markdown', metadata: {}, source: ['# Plugins\n', '\n', 'Patched below.\n'] },
+        ...cells.map((source) => ({
+          cell_type: 'code',
+          execution_count: null,
+          metadata: {},
+          outputs: [],
+          source: source.split(/(?<=\n)/),
+        })),
+      ],
+      metadata: { kernelspec: { language: 'python', name: 'python3' } },
+      nbformat: 4,
+      nbformat_minor: 5,
+    });
+  const aliased =
+    'from builtins import setattr as install\nfrom resource import Resource\ninstall(Resource, "close", lambda self: None)\n';
+
+  it.each([
+    ['no replacement', 'plugin.py', '', 'OWNS_RESOURCE'],
+    [
+      'an explicit setattr',
+      'plugin.py',
+      'from resource import Resource\nsetattr(Resource, "close", lambda self: None)\n',
+      'CONTAINS',
+    ],
+    [
+      'a splatted setattr',
+      'plugin.py',
+      'from resource import Resource\nargs = (Resource, "close", lambda self: None)\nsetattr(*args)\n',
+      'CONTAINS',
+    ],
+    [
+      'a setattr with a splatted name',
+      'plugin.py',
+      'from resource import Resource\nrest = ("close", lambda self: None)\nsetattr(Resource, *rest)\n',
+      'CONTAINS',
+    ],
+    ['an aliased setattr in a module', 'plugin.py', aliased, 'CONTAINS'],
+    [
+      'an aliased setattr in a notebook cell',
+      'plugin.ipynb',
+      notebook(['import os\n', aliased]),
+      'CONTAINS',
+    ],
+    [
+      'an unrelated notebook cell',
+      'plugin.ipynb',
+      notebook(['import os\n', 'from resource import Resource\nvalue = Resource()\n']),
+      'OWNS_RESOURCE',
+    ],
+  ])(
+    'records %s',
+    async (_label, name, source, relation) => {
+      const repo = await mkdtemp(join(tmpdir(), 'gitnexus-unplaced-cleanup-'));
+      try {
+        await writeFile(join(repo, 'resource.py'), resource);
+        await writeFile(join(repo, 'dependency.py'), dependency);
+        if (source) await writeFile(join(repo, name), source);
+        const { graph } = await runPipelineFromRepo(repo, () => {}, {});
+        const provide = graph.nodes.find(
+          (node) => node.label === 'Function' && node.properties.name === 'provide',
+        )!;
+        const edges = graph.relationships.filter(
+          (edge) =>
+            edge.sourceId === provide.id &&
+            (edge.type === 'OWNS_RESOURCE' ||
+              (edge.type === 'CONTAINS' && edge.reason.includes('ownership unknown'))),
+        );
+        expect(edges.map((edge) => edge.type)).toEqual([relation]);
+        expect(graph.relationships.some((edge) => edge.type === 'CLEANUP_AT')).toBe(
+          relation === 'OWNS_RESOURCE',
+        );
+      } finally {
+        await rm(repo, { recursive: true, force: true });
+      }
+    },
+    120_000,
+  );
+});

@@ -3,11 +3,15 @@ import {
   type PythonCleanupDeclaration,
   type PythonResourceLifetime,
 } from './resource-lifetime.js';
-import type { CaptureMatch, ParsedFile } from 'gitnexus-shared';
+import type { CaptureMatch, ParsedFile, Range } from 'gitnexus-shared';
 import { nodeToCapture, walkNamedTree, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { splitImportStatement } from './import-decomposer.js';
 import { pythonStringLiteral } from './string-literal.js';
-import { pythonCleanupWrites, type CleanupWrites } from './resource-lifetime-mutations.js';
+import {
+  mapCleanupWrites,
+  pythonCleanupWrites,
+  type CleanupWrites,
+} from './resource-lifetime-mutations.js';
 import {
   applyPythonSubtypeDispatchSideChannel,
   collectPythonSubtypeDispatchSideChannel,
@@ -55,9 +59,14 @@ const lifetimesByFile = new Map<string, PythonResourceLifetime[]>();
 const cleanupDeclarationsByFile = new Map<string, PythonCleanupDeclaration[]>();
 const cleanupWritesByFile = new Map<string, CleanupWrites>();
 
-export function recordPythonCleanupWrites(filePath: string, root: SyntaxNode): void {
+export function recordPythonCleanupWrites(
+  filePath: string,
+  root: SyntaxNode,
+  mapRange?: (range: Range) => Range,
+): void {
   const writes = pythonCleanupWrites(root);
-  if (writes) cleanupWritesByFile.set(filePath, writes);
+  if (writes)
+    cleanupWritesByFile.set(filePath, mapRange ? mapCleanupWrites(writes, mapRange) : writes);
 }
 
 export function recordPythonCleanupDeclaration(filePath: string, node: SyntaxNode): void {
