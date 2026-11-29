@@ -86,6 +86,11 @@ const CONTROL_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 const BRACKETS = new Set('{}[]()');
 const OPENING = new Set('{[(');
 const CLOSING = new Set('}])');
+/** What a bracket adds to the depth of a group. */
+const GROUP_STEP = new Map([
+  ...[...OPENING].map((bracket): [string, number] => [bracket, 1]),
+  ...[...CLOSING].map((bracket): [string, number] => [bracket, -1]),
+]);
 /** What an angle bracket adds to the depth of type arguments. */
 const ANGLE_STEP = new Map([
   ['<', 1],
@@ -163,40 +168,49 @@ function regexEnd(content: string, open: number): number {
   return -1;
 }
 
-/** Index of the bracket that closes the one opened at `open`, or -1. Strings inside are skipped. */
+/**
+ * Index of the last character of the string or the comment that starts at
+ * `at`, `at` itself for any other character, -1 for a string that does not
+ * close.
+ */
+function textEnd(content: string, at: number): number {
+  const ch = content[at];
+  if (ch === '"' || ch === "'" || ch === '`') return stringEnd(content, at);
+  const comment = commentEnd(content, at);
+  return comment === -1 ? at : comment;
+}
+
+/**
+ * Index of the bracket that closes the one opened at `open`, or -1. Strings
+ * and comments inside are skipped.
+ */
 function groupEnd(content: string, open: number): number {
   let depth = 0;
   let i = open;
   while (i < content.length) {
-    const ch = content[i];
-    if (ch === '"' || ch === "'" || ch === '`') {
-      const end = stringEnd(content, i);
-      if (end === -1) return -1;
-      i = end;
-    } else if (OPENING.has(ch)) {
-      depth += 1;
-    } else if (CLOSING.has(ch)) {
-      depth -= 1;
+    const end = textEnd(content, i);
+    if (end === -1) return -1;
+    if (end === i) {
+      depth += GROUP_STEP.get(content[i]) ?? 0;
       if (depth === 0) return i;
     }
-    i += 1;
+    i = end + 1;
   }
   return -1;
 }
 
 /**
  * Index of the last character of the piece of a type that starts at `at`: a
- * bracketed group, a string or the arrow of a function type, each read as a
- * whole. -1 for what no type holds outside a group: a closing bracket, a
+ * bracketed group, a string, a comment or the arrow of a function type, each
+ * read as a whole. -1 for what no type holds outside a group: a closing bracket, a
  * spread, `??` or `?.`.
  */
 function typePieceEnd(content: string, at: number): number {
   const ch = content[at];
   if (OPENING.has(ch)) return groupEnd(content, at);
-  if (ch === '"' || ch === "'" || ch === '`') return stringEnd(content, at);
   if (ch === '=' && content[at + 1] === '>') return at + 1;
   const spread = ch === '.' && content[at + 1] === '.';
-  return spread || ch === '?' || CLOSING.has(ch) ? -1 : at;
+  return spread || ch === '?' || CLOSING.has(ch) ? -1 : textEnd(content, at);
 }
 
 /**
@@ -223,18 +237,37 @@ function typeArgumentsEnd(content: string, open: number): number {
   return -1;
 }
 
+/** The character at `at`: both of its units when it lies outside the basic plane. */
+function characterAt(content: string, at: number): string {
+  return String.fromCodePoint(content.codePointAt(at) ?? 0);
+}
+
+/** The character that ends just before `end`, empty at the start of the content. */
+function characterBefore(content: string, end: number): string {
+  const pair = end > 1 && (content.codePointAt(end - 2) ?? 0) > 0xffff;
+  return content.slice(pair ? end - 2 : end - 1, end);
+}
+
 /** Index after the identifier that starts at `start`. */
 function identifierEnd(content: string, start: number): number {
-  let end = start + 1;
-  while (end < content.length && IDENTIFIER_PART.test(content[end])) end += 1;
+  let end = start;
+  let ch = characterAt(content, end);
+  while (end < content.length && IDENTIFIER_PART.test(ch)) {
+    end += ch.length;
+    ch = characterAt(content, end);
+  }
   return end;
 }
 
 /** The word that ends at `last`; empty for a property name, which follows a dot. */
 function wordEndingAt(content: string, last: number): string {
   let start = last + 1;
-  while (start > 0 && IDENTIFIER_PART.test(content[start - 1])) start -= 1;
-  return content[start - 1] === '.' ? '' : content.slice(start, last + 1);
+  let before = characterBefore(content, start);
+  while (before !== '' && IDENTIFIER_PART.test(before)) {
+    start -= before.length;
+    before = characterBefore(content, start);
+  }
+  return before === '.' ? '' : content.slice(start, last + 1);
 }
 
 /** A scan in progress over an object literal. */
@@ -380,11 +413,12 @@ function propertyToken(scan: ObjectScan, at: number): number {
   } else if (ch === '<') {
     const end = typeArgumentsEnd(content, at);
     if (end !== -1) return end;
-  } else if (scan.inKey && IDENTIFIER_PART.test(ch)) {
+  } else if (scan.inKey && IDENTIFIER_PART.test(characterAt(content, at))) {
     // A number is read whole, so that `1e3: x` leaves no `e3`, and names no key.
     const end = identifierEnd(content, at);
     const next = nextSignificant(content, end);
-    const named = IDENTIFIER_START.test(ch) && (next === ':' || next === ',' || next === '}');
+    const starts = IDENTIFIER_START.test(characterAt(content, at));
+    const named = starts && (next === ':' || next === ',' || next === '}');
     if (named) scan.keys.push(content.slice(at, end));
     return end - 1;
   }

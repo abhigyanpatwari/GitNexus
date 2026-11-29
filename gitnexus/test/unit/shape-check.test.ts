@@ -245,6 +245,14 @@ describe('extractResponseShapes: keys and values', () => {
       object: "{ a: x as Map<string, { k: ']' }> | undefined, b }",
     },
     { label: 'a generic function', object: '{ a: <T, U>(v: T, w: U) => v, b }' },
+    {
+      label: 'a comment in a function type',
+      object: '{ a: x as Triple<( /* ) */ v: string) => number, Foo, Bar>, b }',
+    },
+    {
+      label: 'a comment between the arguments',
+      object: '{ a: x as Map<string /* > */, Foo> | null, b }',
+    },
   ])('reads no key from the type arguments of $label', ({ object }) => {
     expect(keysOf(object)).toEqual(['a', 'b']);
   });
@@ -282,6 +290,15 @@ describe('extractResponseShapes: keys and values', () => {
 
   it('reads a key written with letters outside ASCII', () => {
     expect(keysOf('{ données: rows, clé, 名前: n }')).toEqual(['données', 'clé', '名前']);
+  });
+
+  it('reads a key written with letters outside the basic plane', () => {
+    expect(keysOf('{ 𐐀: 1, a𐐀b, c }')).toEqual(['𐐀', 'a𐐀b', 'c']);
+  });
+
+  it('reads a name that ends like a keyword as a name', () => {
+    // `𐐀return` is an operand: the slash after it divides.
+    expect(keysAround('return 𐐀return / 2 / /}/.source.length;')).toEqual(['a', 'b']);
   });
 
   it('reads no key from a number', () => {
