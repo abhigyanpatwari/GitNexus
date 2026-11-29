@@ -886,7 +886,7 @@ export class StorageNotWritableError extends Error {
     const osCode = getErrnoCode(cause);
     const codeTag = osCode ? ` (${osCode})` : '';
     super(
-      `Index storage directory is not writable: ${targetDir}${codeTag}. ` +
+      `Index storage directory is not writable or not readable: ${targetDir}${codeTag}. ` +
         `Check directory permissions or set GITNEXUS_HOME / storagePath to a writable location.`,
       { cause },
     );
@@ -909,6 +909,17 @@ const probeExistingDirWritable = async (dir: string): Promise<void> => {
   } finally {
     if (handle) await handle.close().catch(() => undefined);
     await fsp.unlink(probePath).catch(() => undefined);
+  }
+  let dirHandle: fs.Dir | undefined;
+  try {
+    dirHandle = await fsp.opendir(dir);
+  } catch (err) {
+    if (isNonWritableFsError(err)) {
+      throw new StorageNotWritableError(dir, err);
+    }
+    throw err;
+  } finally {
+    if (dirHandle) await dirHandle.close().catch(() => undefined);
   }
 };
 

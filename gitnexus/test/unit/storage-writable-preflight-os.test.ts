@@ -52,6 +52,21 @@ describe.runIf(isPosixNonRoot)('probeStoragePathWritable (POSIX chmod)', () => {
       await fs.chmod(repo, 0o755);
     }
   });
+
+  it('rejects chmod 0o300 directory (writable but unreadable) with StorageNotWritableError', async () => {
+    const repo = await makeTempDir('gx-posix-0300-');
+    const storagePath = path.join(repo, '.gitnexus');
+    await fs.mkdir(storagePath, { recursive: true });
+    await fs.chmod(storagePath, 0o300);
+    try {
+      const err = await probeStoragePathWritable(storagePath).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(StorageNotWritableError);
+      expect((err as StorageNotWritableError).osCode).toBe('EACCES');
+      expect((err as Error).message).toMatch(/not writable or not readable/i);
+    } finally {
+      await fs.chmod(storagePath, 0o755);
+    }
+  });
 });
 
 describe.runIf(process.platform === 'win32')('probeStoragePathWritable (Windows icacls)', () => {

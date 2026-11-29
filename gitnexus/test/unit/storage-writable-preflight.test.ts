@@ -5,6 +5,7 @@ const fsMocks = vi.hoisted(() => ({
   lstat: vi.fn(),
   stat: vi.fn(),
   open: vi.fn(),
+  opendir: vi.fn(),
   unlink: vi.fn(),
   mkdtemp: vi.fn(),
   rm: vi.fn(),
@@ -30,6 +31,7 @@ describe('probeStoragePathWritable (mocked fs)', () => {
   beforeEach(() => {
     fsMocks.unlink.mockResolvedValue(undefined);
     fsMocks.rm.mockResolvedValue(undefined);
+    fsMocks.opendir.mockResolvedValue({ close: vi.fn().mockResolvedValue(undefined) });
   });
 
   afterEach(() => {
@@ -200,6 +202,23 @@ describe('probeStoragePathWritable (mocked fs)', () => {
     expect((err as Error).message).toContain(target);
     expect((err as StorageNotWritableError).osCode).toBe('EACCES');
     expect((err as Error).message).toMatch(/GITNEXUS_HOME|storagePath/i);
+  });
+
+  it('throws StorageNotWritableError when an existing directory is writable (open wx) but unreadable (opendir EACCES, e.g. chmod 0300)', async () => {
+    const target = path.resolve('/repo/.gitnexus');
+    const close = vi.fn(async () => undefined);
+    const eacces = Object.assign(new Error('EACCES: permission denied, scandir'), {
+      code: 'EACCES',
+    });
+    fsMocks.stat.mockResolvedValueOnce({ isDirectory: () => true });
+    fsMocks.open.mockResolvedValueOnce({ close });
+    fsMocks.opendir.mockRejectedValueOnce(eacces);
+
+    const err = await probeStoragePathWritable(target).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StorageNotWritableError);
+    expect((err as StorageNotWritableError).osCode).toBe('EACCES');
+    expect((err as Error).message).toContain(target);
+    expect((err as Error).message).toMatch(/not writable or not readable/i);
   });
 
   it('rethrows non-permission stat errors (ENOSPC) raw from findNearestExistingDir during walk', async () => {
