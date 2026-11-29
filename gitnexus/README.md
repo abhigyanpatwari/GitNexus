@@ -592,6 +592,9 @@ Installed automatically by both `gitnexus analyze` (per-repo) and `gitnexus setu
   LadybugDB native binary ships as a prebuild against that floor, so on an older host it cannot
   load and reinstalling does not help — see
   [Linux: `GLIBC_2.34' not found`](#linux-glibc_234-not-found).
+- **macOS and Linux: OpenSSL 3** (`libssl.3.dylib` / `libssl.so.3`). The LadybugDB native binary
+  links it from the host — see
+  [macOS / Linux: OpenSSL 3 library not loaded](#macos--linux-openssl-3-library-not-loaded).
 - **Windows, for full-text search:** the Microsoft Visual C++ 2015-2022 Redistributable (x64) _and_
   OpenSSL 3 (`libssl-3-x64.dll`, `libcrypto-3-x64.dll`) resolvable on `PATH` — see
   [Windows: full-text search unavailable](#windows-full-text-search-unavailable).
@@ -733,6 +736,29 @@ newer C library:
 
 `gitnexus doctor` reports the required and detected glibc versions when this happens
 ([#2672](https://github.com/abhigyanpatwari/GitNexus/issues/2672)).
+
+### macOS / Linux: OpenSSL 3 library not loaded
+
+```
+LadybugDB native binary (lbugjs.node) exists but failed to load:
+  dlopen(.../lbugjs.node, 0x0001): Library not loaded: @rpath/libssl.3.dylib
+```
+
+or, on Linux, `libssl.so.3: cannot open shared object file`.
+
+The LadybugDB prebuilt binary links OpenSSL 3 from the host. On macOS it looks in the Homebrew
+(`/opt/homebrew/opt/openssl@3/lib`, `/usr/local/opt/openssl@3/lib`) and MacPorts (`/opt/local/lib`)
+locations. Homebrew's `openssl@4` does not provide `libssl.3.dylib`.
+
+**Reinstalling does not help** — every download delivers the same prebuilt binary. Install
+OpenSSL 3 instead:
+
+- macOS: `brew install openssl@3`, or `sudo port install openssl3` with MacPorts.
+- Linux: the OpenSSL 3 runtime package — `libssl3` (Debian 12, Ubuntu 22.04), `libssl3t64`
+  (Ubuntu 24.04+), or `openssl-libs` (RHEL/Rocky/Alma 9+, Fedora).
+
+`gitnexus doctor` names the missing library when this happens
+([#4280](https://github.com/abhigyanpatwari/GitNexus/issues/4280)).
 
 ### Windows: full-text search unavailable
 

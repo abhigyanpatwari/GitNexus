@@ -281,13 +281,16 @@ export function checkLbugNative(overridePkgDir?: string): NativeCheckResult {
     return { ok: true, binaryPath };
   }
 
-  // One failure class is NOT repairable by reinstalling: a host whose glibc is
-  // older than the prebuilt binary requires. Every download ships the same
-  // binary, so the generic advice below sends the user around a loop that always
-  // ends here (#2672). Branch before it, and only here — on the arm where the
-  // probe actually ran and failed, so an unrunnable probe still fails open above.
-  const glibcExplanation = glibcTooOldMessage(probe.stderr ?? '');
-  if (glibcExplanation !== null) {
+  // Two failure classes are NOT repairable by reinstalling: a host whose glibc is
+  // older than the prebuilt binary requires (#2672), and a host missing a shared
+  // library the binary links against, such as OpenSSL 3 (#4280). Every download
+  // ships the same binary, so the generic advice below sends the user around a
+  // loop that always ends here. Branch before it, and only here — on the arm
+  // where the probe actually ran and failed, so an unrunnable probe still fails
+  // open above.
+  const hostExplanation =
+    glibcTooOldMessage(probe.stderr ?? '') ?? missingSharedLibraryMessage(probe.stderr ?? '');
+  if (hostExplanation !== null) {
     return {
       ok: false,
       binaryPath,
@@ -296,7 +299,7 @@ export function checkLbugNative(overridePkgDir?: string): NativeCheckResult {
         'LadybugDB native binary (lbugjs.node) exists but failed to load:',
         `  ${describeNativeLoadFailure(probe)}`,
         '',
-        glibcExplanation,
+        hostExplanation,
       ].join('\n'),
     };
   }
@@ -415,6 +418,69 @@ export function glibcTooOldMessage(stderr: string): string | null {
     `  - Run GitNexus on a distribution with glibc ${required} or newer`,
     '    (Ubuntu 22.04+, RHEL/Rocky/Alma 9+, Debian 12+, Fedora 35+).',
     '  - Or use the GitNexus container image, which bundles a current glibc.',
+  ].join('\n');
+}
+
+/**
+ * The dynamic loader naming a dependency it could not find. Group 1 is the
+ * library as the loader spelled it:
+ *   macOS dyld:   `Library not loaded: @rpath/libssl.3.dylib`
+ *   glibc ld.so:  `libssl.so.3: cannot open shared object file: No such file …`
+ */
+const MISSING_SHARED_LIBRARY_PATTERNS: readonly RegExp[] = [
+  /Library not loaded:\s*(\S+)/,
+  /([^\s:]+): cannot open shared object file/,
+];
+
+/** `libssl.3.dylib`, `libcrypto.3.dylib`, `libssl.so.3`, `libcrypto.so.3`. */
+const OPENSSL_3_LIBRARY = /^lib(?:ssl|crypto)(?:\.3\.dylib|\.so\.3)$/;
+
+function installHint(library: string, platform: NodeJS.Platform): string[] {
+  if (!OPENSSL_3_LIBRARY.test(library)) {
+    return [`  Install the package that provides ${library} on this host.`];
+  }
+  if (platform === 'darwin') {
+    return [
+      '  OpenSSL 3 is required. Install it with one of:',
+      '    brew install openssl@3        (Homebrew; openssl@4 does not provide it)',
+      '    sudo port install openssl3    (MacPorts)',
+    ];
+  }
+  return [
+    '  OpenSSL 3 is required. Install the OpenSSL 3 runtime package, for example:',
+    '    libssl3 or libssl3t64         (Debian, Ubuntu)',
+    '    openssl-libs                  (RHEL, Rocky, Alma, Fedora)',
+  ];
+}
+
+/**
+ * Explain a native load failure caused by a missing shared library, or null when
+ * the probe's stderr describes something else.
+ *
+ * The prebuilt binary links some libraries from the host (OpenSSL 3 on macOS and
+ * Linux), so reinstalling cannot fix this class: every download ships the same
+ * binary (#4280). Exported for direct unit testing, like glibcTooOldMessage.
+ */
+export function missingSharedLibraryMessage(
+  stderr: string,
+  platform: NodeJS.Platform = process.platform,
+): string | null {
+  const library = MISSING_SHARED_LIBRARY_PATTERNS.map((pattern) => pattern.exec(stderr)?.[1])
+    .map((spelled) => (spelled === undefined ? undefined : path.posix.basename(spelled)))
+    .find((name) => name !== undefined);
+  // The addon itself being unopenable is a missing/corrupt binary, not a host
+  // dependency: leave that to the generic message.
+  if (library === undefined || library === 'lbugjs.node') return null;
+
+  return [
+    'This host is missing a shared library the prebuilt binary links against:',
+    `  ${library}`,
+    '',
+    'Reinstalling will NOT help — every download ships the same prebuilt binary.',
+    '',
+    ...installHint(library, platform),
+    '',
+    'Then re-run the command.',
   ].join('\n');
 }
 

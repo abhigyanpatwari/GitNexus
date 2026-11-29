@@ -5,6 +5,7 @@ import fs from 'fs/promises';
 import {
   checkLbugNative,
   glibcTooOldMessage,
+  missingSharedLibraryMessage,
   prepareLbugNativeBinary,
 } from '../../src/core/lbug/native-check.js';
 
@@ -304,6 +305,97 @@ describe('checkLbugNative', () => {
   it.each(nonGlibcCases)('returns null for %s, leaving the generic message', (_name, stderr) => {
     expect(glibcTooOldMessage(stderr)).toBeNull();
   });
+
+  // #4280: the prebuilt binary links OpenSSL 3 from the host on macOS and Linux.
+  // A host without it gets a loader error that reinstalling cannot fix.
+  const MACOS_MISSING_OPENSSL =
+    'Error: dlopen(/x/node_modules/@ladybugdb/core/lbugjs.node, 0x0001): ' +
+    "Library not loaded: @rpath/libssl.3.dylib\n  Referenced from: <UUID> /x/lbugjs.node\n  Reason: tried: '/opt/homebrew/opt/openssl@3/lib/libssl.3.dylib' (no such file)";
+  const LINUX_MISSING_OPENSSL =
+    'Error: libssl.so.3: cannot open shared object file: No such file or directory';
+
+  it('names the missing OpenSSL 3 dylib and the macOS install command, without reinstall advice', () => {
+    const message = missingSharedLibraryMessage(MACOS_MISSING_OPENSSL, 'darwin');
+
+    expect(message).toContain('  libssl.3.dylib');
+    expect(message).toContain('brew install openssl@3');
+    expect(message).toContain('sudo port install openssl3');
+    expect(message).toContain('will NOT help');
+    expect(message).not.toContain('install.js');
+    expect(message).not.toContain('--allow-build');
+  });
+
+  it('names the missing OpenSSL 3 shared object and the Linux runtime packages', () => {
+    const message = missingSharedLibraryMessage(LINUX_MISSING_OPENSSL, 'linux');
+
+    expect(message).toContain('  libssl.so.3');
+    expect(message).toContain('libssl3');
+    expect(message).toContain('openssl-libs');
+    expect(message).not.toContain('brew install');
+    expect(message).toContain('will NOT help');
+  });
+
+  it('names any other missing library without guessing a package', () => {
+    const message = missingSharedLibraryMessage(
+      'Error: libfoo.so.7: cannot open shared object file: No such file or directory',
+      'linux',
+    );
+
+    expect(message).toContain('Install the package that provides libfoo.so.7 on this host.');
+    expect(message).not.toContain('OpenSSL');
+  });
+
+  const notMissingLibraryCases: ReadonlyArray<readonly [string, string]> = [
+    ['an unrelated loader error', 'Error: invalid ELF header'],
+    ['empty stderr', ''],
+    ['a glibc version error', "Error: /lib64/libc.so.6: version `GLIBC_2.34' not found"],
+    [
+      'the addon itself being unopenable',
+      'Error: /x/lbugjs.node: cannot open shared object file: No such file or directory',
+    ],
+  ];
+
+  it.each(notMissingLibraryCases)(
+    'returns null for %s, leaving the other branches',
+    (_name, stderr) => {
+      expect(missingSharedLibraryMessage(stderr, 'linux')).toBeNull();
+    },
+  );
+
+  // POSIX-only for the same reason as the glibc wiring test: a shebang fake node.
+  it.skipIf(process.platform === 'win32')(
+    'checkLbugNative routes a missing shared library to that message, not the reinstall text',
+    async () => {
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbug-check-sharedlib-'));
+      const originalExecPath = process.execPath;
+      try {
+        await fs.writeFile(path.join(tmpDir, 'lbugjs.node'), Buffer.from('content-irrelevant'));
+        await fs.writeFile(path.join(tmpDir, 'install.js'), '');
+        const fakeNode = path.join(tmpDir, 'fake-node');
+        await fs.writeFile(
+          fakeNode,
+          '#!/bin/sh\n' +
+            'echo "Error: dlopen(/x/lbugjs.node, 0x0001): Library not loaded: @rpath/libssl.3.dylib" >&2\n' +
+            'exit 1\n',
+        );
+        await fs.chmod(fakeNode, 0o755);
+        process.execPath = fakeNode;
+
+        const result = checkLbugNative(tmpDir);
+
+        expect(result.ok).toBe(false);
+        expect(result.kind).toBe('load_failed');
+        expect(result.message).toContain('Library not loaded: @rpath/libssl.3.dylib');
+        expect(result.message).toContain('missing a shared library');
+        expect(result.message).toContain('will NOT help');
+        expect(result.message).not.toContain('truncated file');
+        expect(result.message).not.toContain('install.js');
+      } finally {
+        process.execPath = originalExecPath;
+        await fs.rm(tmpDir, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('returns ok:true when the load probe cannot be spawned (inconclusive, not a broken binary)', async () => {
     // The binary is present, but the child probe cannot launch — a sandbox that
