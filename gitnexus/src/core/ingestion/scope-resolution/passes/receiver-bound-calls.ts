@@ -149,6 +149,12 @@ import {
   type SourceBindingRecorder,
 } from '../source-binding-resolution.js';
 
+/** Reads and writes of a resolved member are receiver accesses; other kinds keep the baseline. */
+const receiverAccessConfidence = (kind: ReferenceSite['kind']): number =>
+  kind === 'write' || kind === 'read'
+    ? EdgeConfidence.resolvedReceiverMemberAccess
+    : EdgeConfidence.resolvedReference;
+
 /** Subset of `ScopeResolver` consumed by this pass. Accepting the
  *  subset rather than the full provider keeps tests and partial
  *  refactors lighter — callers only need to populate what we read. */
@@ -2378,10 +2384,7 @@ function emitReceiverBoundCallsInPass(
                 : memberDef.filePath !== parsed.filePath
                   ? 'import-resolved'
                   : 'global';
-            const confidence =
-              site.kind === 'write' || site.kind === 'read'
-                ? EdgeConfidence.resolvedReceiverMemberAccess
-                : EdgeConfidence.resolvedReference;
+            const confidence = receiverAccessConfidence(site.kind);
             recordMember(memberDef);
             const ok = tryEmitEdge(
               graph,
@@ -2490,10 +2493,7 @@ function emitReceiverBoundCallsInPass(
                 : memberDef.filePath !== parsed.filePath
                   ? 'import-resolved'
                   : 'global';
-            const confidence =
-              site.kind === 'write' || site.kind === 'read'
-                ? EdgeConfidence.resolvedReceiverMemberAccess
-                : EdgeConfidence.resolvedReference;
+            const confidence = receiverAccessConfidence(site.kind);
             recordMember(memberDef);
             const ok = tryEmitEdge(
               graph,
@@ -2895,10 +2895,7 @@ function emitReceiverBoundCallsInPass(
               : memberDef.filePath !== parsed.filePath
                 ? 'import-resolved'
                 : 'global';
-          const confidence =
-            site.kind === 'write' || site.kind === 'read'
-              ? EdgeConfidence.resolvedReceiverMemberAccess
-              : EdgeConfidence.resolvedReference;
+          const confidence = receiverAccessConfidence(site.kind);
           recordMember(memberDef);
           const ok = tryEmitEdge(
             graph,
@@ -3466,10 +3463,7 @@ function emitReceiverBoundCallsInPass(
                 : memberDef.filePath !== parsed.filePath
                   ? 'import-resolved'
                   : 'global';
-            const confidence =
-              site.kind === 'write' || site.kind === 'read'
-                ? EdgeConfidence.resolvedReceiverMemberAccess
-                : EdgeConfidence.resolvedReference;
+            const confidence = receiverAccessConfidence(site.kind);
             recordMember(memberDef);
             const ok = tryEmitEdge(
               graph,
@@ -3810,10 +3804,7 @@ function emitReceiverBoundCallsInPass(
               : picked.filePath !== parsed.filePath
                 ? 'import-resolved'
                 : 'global';
-          const confidence =
-            site.kind === 'write' || site.kind === 'read'
-              ? EdgeConfidence.resolvedReceiverMemberAccess
-              : EdgeConfidence.resolvedReference;
+          const confidence = receiverAccessConfidence(site.kind);
           recordMember(picked);
           const ok = tryEmitEdgeWithExplicitTargetId(
             graph,
@@ -4010,10 +4001,7 @@ function emitReceiverBoundCallsInPass(
                   : memberDef.filePath !== parsed.filePath
                     ? 'import-resolved'
                     : 'global';
-              const confidence =
-                site.kind === 'write' || site.kind === 'read'
-                  ? EdgeConfidence.resolvedReceiverMemberAccess
-                  : EdgeConfidence.resolvedReference;
+              const confidence = receiverAccessConfidence(site.kind);
               recordMember(memberDef);
               const ok = tryEmitEdge(
                 graph,
