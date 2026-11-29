@@ -864,10 +864,9 @@ export class VectorStore {
       throw new Error('Invalid vector receipt unit');
     return this.exclusive(async () => {
       const receipts = await this.receipts(ids);
-      for (const [id, receipt] of receipts) {
+      for (const [id, receipt] of receipts)
         if (!receipt.complete || receipt.chunks < 1) receipts.delete(id);
-        else await this.verify(receipt);
-      }
+      await this.verify([...receipts.values()]);
       return receipts;
     });
   }
