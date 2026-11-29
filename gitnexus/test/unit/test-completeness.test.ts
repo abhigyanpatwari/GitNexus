@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
 import {
   copyFileSync,
+  existsSync,
   mkdirSync,
   mkdtempSync,
   readFileSync,
@@ -215,32 +216,45 @@ describe('required test execution across CI jobs', () => {
   });
 
   // POSIX only: creating a directory symlink on Windows needs elevated rights.
-  it.skipIf(process.platform === 'win32')(
-    'runs its audit when started through a symlinked path',
-    () => {
-      // Node resolves the main module through symlinks, so a guard comparing
-      // import.meta.url with the unresolved argv[1] skipped the audit and
-      // exited 0 silently. Without arguments the audit must reach its usage error.
-      const temp = mkdtempSync(path.join(tmpdir(), 'gitnexus-completeness-link-'));
-      const packageRoot = fileURLToPath(new URL('../../', import.meta.url));
-      const linkedScripts = path.join(temp, 'scripts');
-      symlinkSync(path.join(packageRoot, 'scripts'), linkedScripts, 'dir');
-      try {
-        const result = spawnSync(
-          process.execPath,
-          ['--import', 'tsx', path.join(linkedScripts, 'test-completeness.ts')],
-          { cwd: packageRoot, encoding: 'utf8', timeout: 30_000 },
-        );
-        expect(result.error).toBeUndefined();
-        expect({ status: result.status, usage: result.stderr.includes('Usage:') }).toEqual({
-          status: 1,
-          usage: true,
-        });
-      } finally {
-        rmSync(temp, { recursive: true, force: true });
-      }
-    },
-  );
+  it.skipIf(process.platform === 'win32').each([
+    ['default', []],
+    ['--preserve-symlinks-main', ['--preserve-symlinks-main']],
+  ])('audits missing receipts when started through a symlinked path (%s)', (_mode, nodeFlags) => {
+    // A guard comparing a canonical path with a raw one skipped the audit and
+    // exited 0 silently: Node canonicalizes import.meta.url by default and
+    // keeps the symlink spelling under --preserve-symlinks-main. Either way
+    // an empty receipts directory must fail on the first missing receipt.
+    const temp = mkdtempSync(path.join(tmpdir(), 'gitnexus-completeness-link-'));
+    const packageRoot = fileURLToPath(new URL('../../', import.meta.url));
+    const linkedScripts = path.join(temp, 'scripts');
+    const receipts = path.join(temp, 'receipts');
+    const output = path.join(temp, 'completeness.json');
+    symlinkSync(path.join(packageRoot, 'scripts'), linkedScripts, 'dir');
+    mkdirSync(receipts);
+    try {
+      const result = spawnSync(
+        process.execPath,
+        [
+          ...nodeFlags,
+          '--import',
+          'tsx',
+          path.join(linkedScripts, 'test-completeness.ts'),
+          receipts,
+          output,
+          '1',
+        ],
+        { cwd: packageRoot, encoding: 'utf8', timeout: 30_000 },
+      );
+      expect(result.error).toBeUndefined();
+      expect({
+        status: result.status,
+        missingReceipt: result.stderr.includes('coverage.json'),
+        wroteOutput: existsSync(output),
+      }).toEqual({ status: 1, missingReceipt: true, wroteOutput: false });
+    } finally {
+      rmSync(temp, { recursive: true, force: true });
+    }
+  });
 
   it('rejects test files missing from the collected inventory', () => {
     expect(() =>

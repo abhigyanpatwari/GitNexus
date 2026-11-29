@@ -1,6 +1,6 @@
 import { globSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import type { TestRunEndReason } from 'vitest/node';
 
 type Assertion = {
@@ -188,25 +188,28 @@ function auditCliTests(root: string, [directory, output, shardsText]: string[]) 
   if (!result.report.success) process.exitCode = 1;
 }
 
-/**
- * Whether Node was started with this script. Node resolves the main module
- * through symlinks, so `import.meta.url` is the canonical path while argv[1]
- * keeps the spelling it was invoked with (macOS /var is a symlink to
- * /private/var). Compare canonical paths, or a symlinked invocation silently
- * skips the audit and exits 0.
- */
-function startedAsScript(): boolean {
-  const entry = process.argv[1];
-  if (!entry) return false;
+/** Canonical spelling of `file`, or its absolute form when it can't be resolved. */
+function canonicalPath(file: string): string {
   try {
-    return import.meta.url === pathToFileURL(realpathSync(entry)).href;
+    return realpathSync(file);
   } catch {
-    return import.meta.url === pathToFileURL(path.resolve(entry)).href;
+    return path.resolve(file);
   }
 }
 
-if (startedAsScript()) {
-  const root = fileURLToPath(new URL('../', import.meta.url));
+/**
+ * This module's canonical path. Node resolves the main module through
+ * symlinks by default, but `--preserve-symlinks-main` keeps the invoked
+ * spelling in `import.meta.url`, so canonicalize it as well as argv[1] (macOS
+ * /var is a symlink to /private/var). Comparing one canonical side with one
+ * raw side lets a symlinked invocation silently skip the audit and exit 0.
+ */
+const modulePath = canonicalPath(fileURLToPath(import.meta.url));
+
+if (process.argv[1] && canonicalPath(process.argv[1]) === modulePath) {
+  // Derive the package root from the canonical path too: a preserved
+  // symlink spelling would point the test inventory at the link's parent.
+  const root = path.dirname(path.dirname(modulePath));
   const args = process.argv.slice(2);
   const webOnly = args.length === 1 && args[0] === '--web-only';
   if (!webOnly) auditCliTests(root, args);
