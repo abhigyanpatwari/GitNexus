@@ -372,15 +372,50 @@ export function getImported(id: number): number { return id; }
 import { getImported } from './impl';
 function getLocal(id: number): number { return id; }
 export const DEFAULT_ID = 1;
-export const api: Record<string, unknown> = {};
+export const api: any = {};
 api.getLocal = getLocal;
 api.getImported = getImported;
 api.defaultId = DEFAULT_ID;
 `,
       'src/use.ts': `
 import { api } from './api';
-export function useLocal() { return (api as any).getLocal(1); }
-export function useImported() { return (api as any).getImported(1); }
+export function useLocal() { return api.getLocal(1); }
+export function useImported() { return api.getImported(1); }
+`,
+      // Same key on two objects: each call reaches only its own object's
+      // function, and a receiver that is neither object reaches neither.
+      'src/collide/first.ts': `
+function first(): void {}
+export const a: any = {};
+a.execute = first;
+`,
+      'src/collide/second.ts': `
+function second(): void {}
+export const b: any = {};
+b.execute = second;
+`,
+      'src/collide/use.ts': `
+import { a } from './first';
+import { b } from './second';
+export function callA() { a.execute(); }
+export function callB() { b.execute(); }
+export function callOther(x: any) { x.execute(); }
+`,
+      'src/collide-js/first.js': `
+function jsFirst() {}
+export const ja = {};
+ja.run = jsFirst;
+`,
+      'src/collide-js/second.js': `
+function jsSecond() {}
+export const jb = {};
+jb.run = jsSecond;
+`,
+      'src/collide-js/use.js': `
+import { ja } from './first';
+import { jb } from './second';
+export function callJa() { ja.run(); }
+export function callJb() { jb.run(); }
 `,
       'src/js/api.js': `
 function getJsLocal(id) { return id; }
@@ -409,12 +444,16 @@ export function useJsLocal() { return jsApi.getJsLocal(1); }
     }
   });
 
-  it('dispatches cross-file calls to assigned functions', () => {
+  it('dispatches each call only to the function assigned on its receiver', () => {
     const pairs = calls
       .filter((c) => c.rel.reason === DISPATCH_REASON)
       .map((c) => `${c.source}->${c.target}`)
       .sort();
     expect(pairs).toEqual([
+      'callA->first',
+      'callB->second',
+      'callJa->jsFirst',
+      'callJb->jsSecond',
       'useImported->getImported',
       'useJsLocal->getJsLocal',
       'useLocal->getLocal',

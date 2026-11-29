@@ -54,6 +54,7 @@ import {
   findAllCallableBindingCandidatesInScope,
   findClassBindingInScope,
   findOwnedMember,
+  findValueBindingInScope,
   isNamespaceNameShadowed,
   isOwnerNameShadowedBySomethingElse,
   lookupBindingsAt,
@@ -438,6 +439,10 @@ export function emitPropertyDispatchCalls(
   // Sweep 1 — resolve every value-ref site: emit the USES registration edge
   // and index dispatchable registrations by property key.
   const registrations = new Map<string, Map<string, SymbolDefinition>>();
+  // Assignment registrations (`api.k = fn`) know their object, so they are
+  // indexed by key AND owner declaration and only dispatch through a receiver
+  // that binds that same declaration. Two objects sharing a key stay apart.
+  const ownedRegistrations = new Map<string, Map<string, Map<string, SymbolDefinition>>>();
   for (const parsed of parsedFiles) {
     for (const site of parsed.referenceSites) {
       if (site.kind !== 'value-ref') continue;
@@ -456,6 +461,24 @@ export function emitPropertyDispatchCalls(
       if (ok) usesEmitted++;
 
       if (site.propertyKey === undefined) continue;
+      if (site.propertyOwner !== undefined) {
+        // An owner this index cannot name is ambiguous: keep the USES edge but
+        // do not dispatch, rather than fan out to every call of the key.
+        const owner = findValueBindingInScope(site.inScope, site.propertyOwner.name, scopes);
+        if (owner === undefined) continue;
+        let byOwner = ownedRegistrations.get(site.propertyKey);
+        if (byOwner === undefined) {
+          byOwner = new Map();
+          ownedRegistrations.set(site.propertyKey, byOwner);
+        }
+        let ownedDefs = byOwner.get(owner.nodeId);
+        if (ownedDefs === undefined) {
+          ownedDefs = new Map();
+          byOwner.set(owner.nodeId, ownedDefs);
+        }
+        ownedDefs.set(def.nodeId, def);
+        continue;
+      }
       let byDef = registrations.get(site.propertyKey);
       if (byDef === undefined) {
         byDef = new Map<string, SymbolDefinition>();
@@ -480,15 +503,20 @@ export function emitPropertyDispatchCalls(
 
   // Sweep 2 — synthesize CALLS from member-call sites through registered keys.
   let callsEmitted = 0;
-  if (registrations.size > 0) {
+  if (registrations.size > 0 || ownedRegistrations.size > 0) {
     for (const parsed of parsedFiles) {
       const calleeCapture: CalleeIdCaptureCtx | undefined =
         calleeIdSink !== undefined ? { sink: calleeIdSink, filePath: parsed.filePath } : undefined;
       for (const site of parsed.referenceSites) {
         if (site.kind !== 'call' || site.callForm !== 'member') continue;
-        const defs = registrations.get(site.name);
-        if (defs === undefined) continue;
-        for (const def of defs.values()) {
+        const targets: SymbolDefinition[] = [...(registrations.get(site.name)?.values() ?? [])];
+        const byOwner = ownedRegistrations.get(site.name);
+        if (byOwner !== undefined && site.explicitReceiver !== undefined) {
+          const receiver = findValueBindingInScope(site.inScope, site.explicitReceiver.name, scopes);
+          const owned = receiver !== undefined ? byOwner.get(receiver.nodeId) : undefined;
+          if (owned !== undefined) targets.push(...owned.values());
+        }
+        for (const def of targets) {
           const ok = tryEmitEdge(
             graph,
             scopes,

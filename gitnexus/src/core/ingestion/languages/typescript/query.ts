@@ -1353,9 +1353,11 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 
 ;; Same registration through property assignment (#70): \`api.getUser = getUser\`.
 ;; The write.member rule still records the write; this adds the key so
-;; \`api.getUser()\` in another file dispatches to \`getUser\`.
+;; \`api.getUser()\` in another file dispatches to \`getUser\`. The owner is
+;; captured so dispatch reaches only calls whose receiver binds that object.
 (assignment_expression
   left: (member_expression
+    object: (identifier) @reference.property-owner
     property: (property_identifier) @reference.property-key)
   right: (identifier) @reference.name @reference.value-ref)
 

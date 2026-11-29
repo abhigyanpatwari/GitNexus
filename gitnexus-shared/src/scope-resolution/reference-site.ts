@@ -144,6 +144,13 @@ export interface ReferenceSite {
    */
   readonly propertyKey?: string;
   /**
+   * Object a `value-ref` site is assigned onto, when the source names it
+   * (`api.getUser = getUser` → `{ name: 'api' }`). Property dispatch then
+   * connects `x.getUser()` only when `x` binds the same declaration, instead
+   * of every function registered under `getUser`. Absent for object literals.
+   */
+  readonly propertyOwner?: { readonly name: string };
+  /**
    * Inferred argument types at the call site, one per argument. An
    * empty-string entry means "unknown" — consumers narrowing overload
    * candidates treat unknown as any-match. Populated by languages

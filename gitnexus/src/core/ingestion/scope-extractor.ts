@@ -1429,6 +1429,8 @@ function pass5CollectReferences(
     // Object-literal key for value-ref sites (`{ key: fn }` / shorthand);
     // consumed by the property-dispatch pass (#2437).
     const propertyKeyCap = match['@reference.property-key'];
+    // Object written on the left of a property assignment (`api.k = fn`).
+    const propertyOwnerCap = match['@reference.property-owner'];
 
     // Compact receiver chain, when the emitter produced one. Validated HERE as
     // well as at the store boundary: bounds applied only on load are a
@@ -1482,6 +1484,9 @@ function pass5CollectReferences(
       ...(typeArguments !== undefined ? { typeArguments } : {}),
       ...(propertyKeyCap?.text !== undefined && propertyKeyCap.text.length > 0
         ? { propertyKey: propertyKeyCap.text }
+        : {}),
+      ...(propertyOwnerCap?.text !== undefined && propertyOwnerCap.text.length > 0
+        ? { propertyOwner: { name: propertyOwnerCap.text } }
         : {}),
       ...(callForm !== undefined ? { callForm } : {}),
       ...(explicitReceiver !== undefined ? { explicitReceiver } : {}),
@@ -2003,6 +2008,7 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   // usual reason: it spans a sibling node of the anchor, never the site itself.
   '@reference.type-arguments',
   '@reference.property-key',
+  '@reference.property-owner',
   '@reference.callee-position',
   '@reference.embedded-pointer',
   '@reference.static-gated',
