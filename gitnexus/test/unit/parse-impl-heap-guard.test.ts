@@ -12,7 +12,10 @@ import {
   projectParseHeapNeedBytes,
   shouldAbortForHeapPressure,
 } from '../../src/core/ingestion/pipeline-phases/parse-impl.js';
-import { heapPressureRemedy } from '../../src/core/ingestion/utils/effective-ram.js';
+import {
+  formatHeapSize,
+  heapPressureRemedy,
+} from '../../src/core/ingestion/utils/effective-ram.js';
 
 const GB = 1024 * 1024 * 1024;
 
@@ -28,13 +31,16 @@ const setConstrainedMemory = (value: number): (() => void) => {
 describe('#2649 parse-phase heap guardrails', () => {
   let initialGuard: string | undefined;
   let initialSource: string | undefined;
+  let initialPool: string | undefined;
   let restoreConstrained: (() => void) | undefined;
 
   beforeEach(() => {
     initialGuard = process.env.GITNEXUS_MEMORY;
     initialSource = process.env.GITNEXUS_HEAP_LIMIT_SOURCE;
+    initialPool = process.env.GITNEXUS_LBUG_BUFFER_POOL_SIZE;
     delete process.env.GITNEXUS_MEMORY;
     delete process.env.GITNEXUS_HEAP_LIMIT_SOURCE;
+    delete process.env.GITNEXUS_LBUG_BUFFER_POOL_SIZE;
     // Unconstrained by default so the mocked 32GB totalmem governs.
     restoreConstrained = setConstrainedMemory(0);
   });
@@ -44,6 +50,8 @@ describe('#2649 parse-phase heap guardrails', () => {
     else process.env.GITNEXUS_MEMORY = initialGuard;
     if (initialSource === undefined) delete process.env.GITNEXUS_HEAP_LIMIT_SOURCE;
     else process.env.GITNEXUS_HEAP_LIMIT_SOURCE = initialSource;
+    if (initialPool === undefined) delete process.env.GITNEXUS_LBUG_BUFFER_POOL_SIZE;
+    else process.env.GITNEXUS_LBUG_BUFFER_POOL_SIZE = initialPool;
     restoreConstrained?.();
     restoreConstrained = undefined;
   });
@@ -122,5 +130,65 @@ describe('#2649 parse-phase heap guardrails', () => {
     const budgetRemedy = heapPressureRemedy(23 * GB);
     delete process.env.GITNEXUS_HEAP_LIMIT_SOURCE;
     expect(budgetRemedy).toBe(heapPressureRemedy(23 * GB));
+  });
+
+  it('an admission-sized heap is never told to drop a --max-old-space-size pin (#4283)', () => {
+    // 4GB admitted heap on a 32GB machine (auto cap 24GB): admission, not a
+    // pin, set the limit — outside admission an `auto` heap IS the cap.
+    process.env.GITNEXUS_HEAP_LIMIT_SOURCE = 'auto';
+    const remedy = heapPressureRemedy(4 * GB);
+    expect({
+      mentionsPin: remedy.includes('--max-old-space-size'),
+      mentionsBudgetFlag: remedy.includes('--memory-budget'),
+      mentionsAdmission: remedy.includes('admission'),
+    }).toEqual({ mentionsPin: false, mentionsBudgetFlag: true, mentionsAdmission: true });
+  });
+
+  it('an admission-sized heap with an explicit buffer pool names the pool (#4283)', () => {
+    process.env.GITNEXUS_HEAP_LIMIT_SOURCE = 'auto';
+    process.env.GITNEXUS_LBUG_BUFFER_POOL_SIZE = String(8 * GB);
+    const remedy = heapPressureRemedy(4 * GB);
+    expect({
+      mentionsPin: remedy.includes('--max-old-space-size'),
+      mentionsPool: remedy.includes('GITNEXUS_LBUG_BUFFER_POOL_SIZE'),
+      mentionsBudgetFlag: remedy.includes('--memory-budget'),
+    }).toEqual({ mentionsPin: false, mentionsPool: true, mentionsBudgetFlag: true });
+  });
+
+  it('an admission-sized heap with pool=0 or an invalid pool falls back to the budget advice (#4283)', () => {
+    // 0 is LadybugDB's native-default sentinel, not an explicit reservation;
+    // an invalid value never reaches admission at all.
+    process.env.GITNEXUS_HEAP_LIMIT_SOURCE = 'auto';
+    process.env.GITNEXUS_LBUG_BUFFER_POOL_SIZE = '0';
+    const zeroRemedy = heapPressureRemedy(4 * GB);
+    process.env.GITNEXUS_LBUG_BUFFER_POOL_SIZE = 'not-a-number';
+    const invalidRemedy = heapPressureRemedy(4 * GB);
+    expect({
+      zeroMentionsPool: zeroRemedy.includes('GITNEXUS_LBUG_BUFFER_POOL_SIZE'),
+      zeroMentionsPin: zeroRemedy.includes('--max-old-space-size'),
+      invalidMentionsPool: invalidRemedy.includes('GITNEXUS_LBUG_BUFFER_POOL_SIZE'),
+      invalidMentionsBudget: invalidRemedy.includes('--memory-budget'),
+    }).toEqual({
+      zeroMentionsPool: false,
+      zeroMentionsPin: false,
+      invalidMentionsPool: false,
+      invalidMentionsBudget: true,
+    });
+  });
+
+  it('an admission-sized heap at the machine ceiling gets the scope-or-hardware advice (#4283)', () => {
+    process.env.GITNEXUS_HEAP_LIMIT_SOURCE = 'auto';
+    const autoRemedy = heapPressureRemedy(23 * GB);
+    delete process.env.GITNEXUS_HEAP_LIMIT_SOURCE;
+    expect(autoRemedy).toBe(heapPressureRemedy(23 * GB));
+  });
+
+  it('heap limits under 1 GiB print in MiB, not 0GB (#4283)', () => {
+    expect({
+      admittedHeap: formatHeapSize(0.4 * GB),
+      halfGib: formatHeapSize(512 * 1024 * 1024),
+      oneGib: formatHeapSize(1 * GB),
+      fourGib: formatHeapSize(4 * GB),
+    }).toEqual({ admittedHeap: '410MB', halfGib: '512MB', oneGib: '1GB', fourGib: '4GB' });
   });
 });

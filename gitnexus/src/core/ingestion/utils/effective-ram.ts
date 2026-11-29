@@ -78,12 +78,41 @@ export const HEAP_LIMIT_SOURCE_ENV = 'GITNEXUS_HEAP_LIMIT_SOURCE';
 export type HeapLimitSource = 'budget' | 'auto';
 
 /**
+ * Heap sizes under 1 GiB print in MiB: `Math.round(bytes / 1024 ** 3)` prints
+ * `0GB` for a 0.4 GiB admitted heap (#4283).
+ */
+export function formatHeapSize(bytes: number): string {
+  return bytes >= 1024 * 1024 * 1024
+    ? `${Math.round(bytes / (1024 * 1024 * 1024))}GB`
+    : `${Math.round(bytes / (1024 * 1024))}MB`;
+}
+
+/**
+ * The explicit `GITNEXUS_LBUG_BUFFER_POOL_SIZE` reservation in bytes, or
+ * undefined when unset, `0` (LadybugDB's native 80%-of-RAM default), or
+ * invalid (#4283). Admission charges the reservation against the same budget
+ * as the main heap (`analysis-resource-budget.ts`), so an explicit pool is
+ * the first suspect when admission sized the heap. Mirrors the
+ * `positiveEnvironment` reading in `analysis-host-resources.ts` without
+ * throwing — an invalid value never reaches admission (it errors there), and
+ * the remedy must still name the budget.
+ */
+function explicitBufferPoolBytes(): number | undefined {
+  const raw = process.env.GITNEXUS_LBUG_BUFFER_POOL_SIZE;
+  if (raw === undefined || raw.trim() === '') return undefined;
+  const value = Number(raw);
+  return Number.isSafeInteger(value) && value >= 1 ? value : undefined;
+}
+
+/**
  * The ONE action a user should take when this repository doesn't fit the
  * current heap (#2649). Users hitting memory limits are already frustrated —
  * a menu of env knobs at that moment is noise. Branch on whether the machine
  * itself has more memory to give: if this process's limit sits well below
  * what the RAM-aware auto-sizer would grant, the fix is whatever set the
  * smaller limit — raise `--memory-budget` when the budget set it (#3137),
+ * name the admission reservation when admission set it (`auto` below the cap
+ * always comes from admission — outside it an `auto` heap IS the cap, #4283),
  * otherwise drop the NODE_OPTIONS / node-flag pin so gitnexus sizes itself.
  * Otherwise the machine is the ceiling and only scope or hardware helps.
  * Escape hatches (GITNEXUS_MEMORY etc.) stay in the README env table.
@@ -107,6 +136,26 @@ export function heapPressureRemedy(
       return (
         `This machine has more memory available: GITNEXUS_MEMORY=off keeps Node's default ` +
         `heap — unset it, or pass --memory-budget <mb>.`
+      );
+    }
+    if (source === 'auto') {
+      // Admission-sized heap (#4283): `ensureHeap({ admittedHeapMb })`
+      // respawns with source 'auto', and no pin set this limit — naming one
+      // sends the operator chasing a flag they never passed. Name what
+      // actually constrained it: the explicit buffer-pool reservation when
+      // one is set, otherwise the admission budget itself.
+      if (explicitBufferPoolBytes() !== undefined) {
+        return (
+          `This machine has more memory available: resource admission sized the heap ` +
+          `below the machine cap — the explicit GITNEXUS_LBUG_BUFFER_POOL_SIZE ` +
+          `buffer-pool reservation counts against the admission budget. Unset or lower ` +
+          `it, or raise --memory-budget (and --resource-budget if set).`
+        );
+      }
+      return (
+        `This machine has more memory available: resource admission sized the heap ` +
+        `below the machine cap — raise --memory-budget (and --resource-budget if set), ` +
+        `or omit the limits so gitnexus sizes its heap to the machine automatically.`
       );
     }
     return (
