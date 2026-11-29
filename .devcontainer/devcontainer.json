@@ -19,10 +19,8 @@
       "id=NODE_EXTRA_CA_CERTS,src=${localEnv:NODE_EXTRA_CA_CERTS:,env=NODE_EXTRA_CA_CERTS}"
     ],
     "args": {
-      // Bun: pinned by version. Installed by the official bun.sh/install
-      // script, which accepts the release tag as its first positional arg
-      // (`bash -s bun-vX.Y.Z`). UNLIKE Cursor, the install path runs an
-      // unverified remote script — chosen at request time for simplicity.
+      // Bun: pinned by version. The verified bun.sh installer accepts
+      // the release tag as its first positional argument.
       // To bump: pick a tag from github.com/oven-sh/bun/releases and update
       // this value.
       "BUN_VERSION": "1.3.14",

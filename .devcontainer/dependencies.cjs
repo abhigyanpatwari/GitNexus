@@ -78,7 +78,20 @@ function ensureDependencies(directory, { run = runNpm, force = false, runtime = 
   }
   // Invalidate before installing: a failed attempt must never leave a reusable receipt.
   fs.rmSync(marker, { force: true });
-  run(directory, ['ci']);
+  if (
+    runtime.platform === 'linux' &&
+    runtime.arch === 'arm64' &&
+    fs.existsSync(path.join(directory, 'scripts/prepare-tree-sitter-bundle.cjs'))
+  ) {
+    // Install the corrected grammar binaries before dependency install hooks
+    // can reject the upstream ARM64 prebuilds and fall back to source builds.
+    run(directory, ['ci', '--ignore-scripts']);
+    run(directory, ['run', 'postinstall']);
+    run(directory, ['rebuild']);
+    run(directory, ['run', 'prepare']);
+  } else {
+    run(directory, ['ci']);
+  }
   fs.mkdirSync(path.dirname(marker), { recursive: true });
   const temporary = `${marker}.tmp`;
   fs.writeFileSync(temporary, JSON.stringify({ fingerprint: fingerprint(directory, runtime) }));

@@ -27,10 +27,8 @@ FROM mcr.microsoft.com/devcontainers/typescript-node@sha256:e17cfac65d32af8e488f
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-# Bun is installed via the official remote script (bun.sh/install), pinned by
-# version. Claude Code, Codex, and Cursor also use official install scripts.
-# To harden Bun: switch to a pinned tarball + per-arch sha256
-# (release artifacts at github.com/oven-sh/bun/releases).
+# Bun's release version is pinned. The four official installer scripts are
+# pinned by SHA-256 below.
 ARG BUN_VERSION
 ARG TZ=UTC
 ARG USERNAME=node
@@ -92,43 +90,34 @@ USER ${USERNAME}
 # Native CLI installers use this directory for their launchers.
 ENV PATH=/home/${USERNAME}/.local/bin:${BUN_INSTALL}/bin:${PATH}
 
-# Install Claude Code via the official native installer. Downloads the latest
-# self-contained binary for the running platform and places it at
-# ~/.local/bin/claude — no Node.js runtime dependency, no version to pin.
+# Verify the official installers before executing them. Claude Code, Codex,
+# and Cursor select the current native release. Bun receives its release tag.
+# Keep the standalone Codex package seed outside ~/.codex so post-create.sh
+# can restore it when the runtime config volume hides the image's package.
 RUN --mount=type=secret,id=NODE_EXTRA_CA_CERTS,uid=1000 \
     source /usr/local/share/gitnexus-devcontainer/build-ca.sh \
-    && curl -fsSL --retry 3 --max-time 120 https://claude.ai/install.sh | bash \
-    && /home/${USERNAME}/.local/bin/claude --version
-
-# Install standalone Codex without npm or interactive onboarding. Keep a seed
-# outside ~/.codex: its runtime config volume can hide image-installed packages
-# on rebuild. post-create.sh restores the seed only if Codex cannot run.
-RUN --mount=type=secret,id=NODE_EXTRA_CA_CERTS,uid=1000 \
-    source /usr/local/share/gitnexus-devcontainer/build-ca.sh \
-    && curl -fsSL --retry 3 --max-time 120 https://chatgpt.com/codex/install.sh -o /tmp/install-codex.sh \
-    && CODEX_NON_INTERACTIVE=1 sh /tmp/install-codex.sh \
+    && installer_dir=$(mktemp -d) \
+    && cd "$installer_dir" \
+    && curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 120 https://claude.ai/install.sh -o claude.sh \
+    && curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 120 https://chatgpt.com/codex/install.sh -o codex.sh \
+    && curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 120 https://cursor.com/install -o cursor.sh \
+    && curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 120 https://bun.sh/install -o bun.sh \
+    && printf '%s\n' \
+        '2c5506d110560bf618bbe88f678f2c2a0047c86a9c6585fc84976120b1de0b44  claude.sh' \
+        'b698d8eb50c0fbe0214ea57b5bf2af439054108404c6d2b872989db02f4bd574  codex.sh' \
+        'fb7f6ea92bbfad8bc40ffd705bd4d02f3ae378c93ffd143495d6a44e9d810647  cursor.sh' \
+        '04882bf41679d49d9af108657a1e5515bf04fdf2940d12c0d0b1e5d79dc53be8  bun.sh' \
+        | sha256sum --check --strict \
+    && bash ./claude.sh \
+    && /home/${USERNAME}/.local/bin/claude --version \
+    && CODEX_NON_INTERACTIVE=1 sh ./codex.sh \
     && /home/${USERNAME}/.local/bin/codex --version \
     && mkdir -p /home/${USERNAME}/.local/share \
     && mv /home/${USERNAME}/.codex/packages/standalone /home/${USERNAME}/.local/share/codex-standalone \
-    && rm /tmp/install-codex.sh
-
-# Install the Cursor agent CLI via the official install script. Downloads the
-# latest agent-cli-package for the running platform and places `cursor-agent`
-# and `agent` into ~/.local/bin — no version or hash to pin.
-RUN --mount=type=secret,id=NODE_EXTRA_CA_CERTS,uid=1000 \
-    source /usr/local/share/gitnexus-devcontainer/build-ca.sh \
-    && curl -fsSL --retry 3 --max-time 120 https://cursor.com/install | bash \
-    && /home/${USERNAME}/.local/bin/cursor-agent --version
-
-# Install Bun via the official remote installer, pinned by version. The first
-# positional arg to `bash` is the release tag (`bun-vX.Y.Z`), so a specific
-# version is fetched even though the install script itself is downloaded fresh
-# on every build. The installer script itself is not pinned. `BUN_INSTALL` is
-# set in ENV above so the binary lands at a known path regardless of rc-file edits
-# the installer makes (which we ignore — we own the shell rc files).
-RUN --mount=type=secret,id=NODE_EXTRA_CA_CERTS,uid=1000 \
-    set -eux; \
-    source /usr/local/share/gitnexus-devcontainer/build-ca.sh; \
-    curl -fsSL --retry 3 --max-time 120 https://bun.sh/install \
-        | bash -s "bun-v${BUN_VERSION}"; \
-    test -x "${BUN_INSTALL}/bin/bun"
+    && bash ./cursor.sh \
+    && /home/${USERNAME}/.local/bin/cursor-agent --version \
+    && bash ./bun.sh "bun-v${BUN_VERSION}" \
+    && [[ -x "${BUN_INSTALL}/bin/bun" ]] \
+    && rm claude.sh codex.sh cursor.sh bun.sh \
+    && cd / \
+    && rmdir "$installer_dir"

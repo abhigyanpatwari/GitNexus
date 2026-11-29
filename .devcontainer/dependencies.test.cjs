@@ -80,6 +80,31 @@ for (const group of ['dependencies', 'devDependencies', 'optionalDependencies'])
   });
 }
 
+test('Linux ARM64 prepares corrected grammar prebuilds before dependency hooks', (t) => {
+  const f = fixture(t);
+  fs.mkdirSync(path.join(f.root, 'scripts'));
+  fs.writeFileSync(path.join(f.root, 'scripts/prepare-tree-sitter-bundle.cjs'), '// fixture');
+  const runtime = {
+    version: 'v22.23.3',
+    versions: { modules: '127' },
+    platform: 'linux',
+    arch: 'arm64',
+  };
+  const commands = [];
+  const run = (_, args) => {
+    commands.push(args);
+    if (args[0] === 'ci') f.run();
+  };
+  assert.equal(ensureDependencies(f.root, { run, runtime }), true);
+  assert.equal(ensureDependencies(f.root, { run, runtime }), false);
+  assert.deepEqual(commands, [
+    ['ci', '--ignore-scripts'],
+    ['run', 'postinstall'],
+    ['rebuild'],
+    ['run', 'prepare'],
+  ]);
+});
+
 test('tracked native source and installer edits invalidate reuse', (t) => {
   const f = fixture(t);
   fs.mkdirSync(path.join(f.root, 'scripts'));
