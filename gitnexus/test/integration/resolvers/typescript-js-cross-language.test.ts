@@ -165,6 +165,22 @@ describe('TypeScript <-> JavaScript cross-language imports', () => {
     expect(storedFilesWithSource).toEqual([]);
   });
 
+  it('keeps scope progress monotonic when language passes share context files', async () => {
+    const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-ts-js-progress-'));
+    tmpDirs.push(repoDir);
+    writeFixtureRepo(repoDir, {
+      'a.ts': "import { b } from './b.js'; export function a() { return b(); }",
+      'b.js': "import { a } from './a.ts'; export function b() { return a(); }",
+      'later.rb': 'def later\n  1\nend\n',
+    });
+    const percents: number[] = [];
+    await runPipelineFromRepo(repoDir, (progress) => {
+      if (progress.phase === 'scopeResolution') percents.push(progress.percent);
+    });
+    expect(percents.length).toBeGreaterThan(2);
+    expect(percents).toEqual([...percents].sort((a, b) => a - b));
+  });
+
   describe.each(['resident', 'disk-memory', 'disk-disk'] as const)('mode: %s', (mode) => {
     const getResult = (): PipelineResult => {
       const result = results.get(mode);
