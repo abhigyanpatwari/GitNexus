@@ -186,6 +186,13 @@ function validateState(
 export class EmbeddingJobJournal {
   private busy = false;
   private uncertain = false;
+  /**
+   * True only while the active unit was begun by this instance. A unit found
+   * active by recover() may follow an acknowledgement whose unlink landed but
+   * whose directory fsync did not, so its retry cannot tell from ENOENT alone
+   * that no removal still needs a durability barrier.
+   */
+  private begunHere = false;
   /** Failed units are attempted at most once per invocation, even if readdir sees a replacement. */
   readonly attempt = randomUUID();
 
@@ -332,6 +339,7 @@ export class EmbeddingJobJournal {
 
   async begin(intent: EmbeddingUnitIntent): Promise<void> {
     const requested = clone(intent);
+    this.begunHere = false;
     await this.mutate(async (next) => {
       if (next.active || next.phase !== 'embedding')
         throw new Error('Embedding job already active or complete');
@@ -353,6 +361,7 @@ export class EmbeddingJobJournal {
       }
       next.active = requested;
     });
+    this.begunHere = true;
   }
 
   /** Call only after the vector store has verified this unit's committed receipts. */
@@ -372,10 +381,11 @@ export class EmbeddingJobJournal {
       // If the process dies after unlink, the still-active intent owns replay.
       this.uncertain = true;
       // Only a failed-unit record needs removing: a retried unit's own record, or
-      // one left by a crash inside fail(). A plain manifest unit has none, and an
-      // unchanged directory needs no fsync.
-      if (await removeRecord(path.join(this.directory, filename(active.start.unit))))
-        await syncEmbeddingJobDirectory(this.directory);
+      // one left by a crash inside fail(). A unit begun here with no record
+      // leaves the directory unchanged and needs no fsync. A recovered unit
+      // always syncs: an earlier attempt may have unlinked without one.
+      const removed = await removeRecord(path.join(this.directory, filename(active.start.unit)));
+      if (removed || !this.begunHere) await syncEmbeddingJobDirectory(this.directory);
       if (result.reusedNodes === active.nodes) next.reusedUnits++;
       else next.completedUnits++;
       next.reusedNodes += result.reusedNodes;

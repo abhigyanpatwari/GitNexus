@@ -8,14 +8,25 @@ import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
 
-const { syncEmbeddingJobDirectory } = vi.hoisted(() => ({
+const { syncEmbeddingJobDirectory, writeEmbeddingJobRecord, events } = vi.hoisted(() => ({
   syncEmbeddingJobDirectory: vi.fn(),
+  writeEmbeddingJobRecord: vi.fn(),
+  events: [] as string[],
 }));
 
 vi.mock('../../src/storage/embedding-job.js', async (importOriginal) => {
   const original = await importOriginal<typeof import('../../src/storage/embedding-job.js')>();
-  syncEmbeddingJobDirectory.mockImplementation(original.syncEmbeddingJobDirectory);
-  return { ...original, syncEmbeddingJobDirectory };
+  syncEmbeddingJobDirectory.mockImplementation(async (directory: string) => {
+    events.push('sync');
+    return original.syncEmbeddingJobDirectory(directory);
+  });
+  writeEmbeddingJobRecord.mockImplementation(
+    async (directory: string, name: string, payload: unknown) => {
+      events.push(`write ${name}`);
+      return original.writeEmbeddingJobRecord(directory, name, payload);
+    },
+  );
+  return { ...original, syncEmbeddingJobDirectory, writeEmbeddingJobRecord };
 });
 
 import {
@@ -96,6 +107,26 @@ describe('acknowledge directory sync', () => {
     await journal.acknowledge({ reusedNodes: 0, chunks: 2 });
     expect(syncEmbeddingJobDirectory).toHaveBeenCalledTimes(1);
     expect(await exists(path.join(journal.directory, record))).toBe(false);
+  });
+
+  it('syncs before publishing a recovered acknowledgement whose earlier unlink was never synced', async () => {
+    let journal = await job();
+    await journal.begin(unit(0));
+    await journal.fail('provider');
+    journal = await EmbeddingJobJournal.recover(journal.directory, identity, manifest);
+    await journal.begin(unit(0, 'failed'));
+    // The unlink lands, then the directory fsync fails.
+    syncEmbeddingJobDirectory.mockRejectedValueOnce(new Error('EIO'));
+    await expect(journal.acknowledge({ reusedNodes: 0, chunks: 2 })).rejects.toThrow('EIO');
+    expect(await exists(path.join(journal.directory, record))).toBe(false);
+
+    journal = await EmbeddingJobJournal.recover(journal.directory, identity, manifest);
+    expect(journal.snapshot().active).toEqual(unit(0, 'failed'));
+    events.length = 0;
+    await journal.acknowledge({ reusedNodes: 0, chunks: 2 });
+    // The retry's unlink finds nothing, but the earlier one still needs its barrier.
+    expect(events.slice(0, 2)).toEqual(['sync', 'write job.json']);
+    expect(journal.snapshot()).toMatchObject({ active: null, failedUnits: 0 });
   });
 
   it('still fails the acknowledgement when the record cannot be removed', async () => {
