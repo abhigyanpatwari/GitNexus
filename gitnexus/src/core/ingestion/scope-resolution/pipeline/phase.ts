@@ -393,11 +393,11 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
     let pdgEmitManifest: PdgEmitManifest | undefined;
     let pdgSinkSettled = false;
     try {
-      for (const [lang, provider] of SCOPE_RESOLVERS) {
-        const primaryLangFiles = filesByLang.get(lang) ?? [];
-        if (primaryLangFiles.length === 0) continue;
-        const primaryFilePaths = primaryLangFiles.map((f) => f.path);
-
+      const loadLanguageInputs = async (
+        lang: SupportedLanguages,
+        provider: ScopeResolver,
+        primaryFilePaths: readonly string[],
+      ) => {
         // Load per-language import-resolution config (tsconfig paths,
         // composer.json autoload, go.mod, ...). One I/O round trip per
         // workspace pass — cached implicitly by the result handed to
@@ -453,6 +453,22 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
           return loadBatch(new Set(nextBatch), contents);
         };
         const contents = await loadBatch(scopeFilePaths);
+        return { lang, provider, primaryFilePaths, resolutionConfig, scopeFilePaths, contents };
+      };
+
+      // Pull the next language's inputs only after the current pass releases its files.
+      async function* languageInputs() {
+        for (const [lang, provider] of SCOPE_RESOLVERS) {
+          const primaryFiles = filesByLang.get(lang);
+          if (primaryFiles?.length) {
+            yield loadLanguageInputs(lang, provider, primaryFiles.map((file) => file.path));
+          }
+        }
+      }
+
+      for await (const inputs of languageInputs()) {
+        const { lang, provider, primaryFilePaths, resolutionConfig, scopeFilePaths, contents } =
+          inputs;
         const filePaths = [...scopeFilePaths];
         const files: { path: string; content: string }[] = [];
         for (const fp of filePaths) {
