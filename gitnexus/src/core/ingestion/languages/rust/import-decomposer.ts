@@ -82,7 +82,20 @@ function decomposeUseArgument(
 
     case 'use_wildcard': {
       const wcPath = buildWildcardPath(node);
-      return [makeImportCapture(anchor, 'wildcard', joinPaths(prefixPath, wcPath), '*', undefined)];
+      const capture = makeImportCapture(
+        anchor,
+        'wildcard',
+        joinPaths(prefixPath, wcPath),
+        '*',
+        undefined,
+      );
+      // Kind stays `wildcard` for every glob (several readers match on it); only
+      // `pub use …::*` republishes its names, so that fact rides beside it.
+      return [
+        isReexport
+          ? { ...capture, '@import.reexport': syntheticCapture('@import.reexport', anchor, 'pub') }
+          : capture,
+      ];
     }
 
     case 'use_as_clause': {

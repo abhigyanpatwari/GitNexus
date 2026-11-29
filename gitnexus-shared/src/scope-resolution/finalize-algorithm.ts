@@ -180,6 +180,9 @@ export interface FinalizeHooks {
    * redeclaration of one function, or a per-file `init` — legal, and resolved
    * downstream by arity or by definition. Only a language that opts in has
    * its collisions refused and reported via `ambiguousWildcardExports`.
+   *
+   * The same rule holds inside one binding scope: two wildcards there that
+   * expand one name to different declarations bind neither (Rust's E0659).
    */
   readonly wildcardCollisionIsAmbiguous?: boolean;
 
@@ -606,7 +609,9 @@ export function finalize(input: FinalizeInput, hooks: FinalizeHooks): FinalizeOu
     }
     placeGroups();
     for (const [scopeId, edges] of finalizedByScope) {
-      const frozen = Object.freeze(edges);
+      const frozen = Object.freeze(
+        hooks.wildcardCollisionIsAmbiguous === true ? dropCollidingWildcardNames(edges) : edges,
+      );
       linkedByScope.set(scopeId, frozen);
       entriesByScope?.set(scopeId, Object.freeze(entriesHere?.get(scopeId) ?? frozen));
     }
@@ -2133,6 +2138,29 @@ function expandWildcard(
     });
   }
   return expanded;
+}
+
+/**
+ * One binding scope's edges without the names its wildcards collide on: two
+ * expanded edges binding one name to DIFFERENT declarations have no winner
+ * where wildcard collisions are ambiguous (Rust E0659), so neither binds. An
+ * explicit import or a local of that name is not a wildcard edge and still
+ * binds; the same declaration reached through two wildcards is no collision.
+ */
+function dropCollidingWildcardNames(edges: ImportEdge[]): ImportEdge[] {
+  const defsByName = new Map<string, Set<string>>();
+  for (const edge of edges) {
+    if (edge.kind !== 'wildcard-expanded' || edge.targetDefId === undefined) continue;
+    let defs = defsByName.get(edge.localName);
+    if (defs === undefined) defsByName.set(edge.localName, (defs = new Set()));
+    defs.add(edge.targetDefId);
+  }
+  const colliding = new Set<string>();
+  for (const [name, defs] of defsByName) if (defs.size > 1) colliding.add(name);
+  if (colliding.size === 0) return edges;
+  return edges.filter(
+    (edge) => edge.kind !== 'wildcard-expanded' || !colliding.has(edge.localName),
+  );
 }
 
 // ─── Internal: bindings materialization (phase 5) ───────────────────────────

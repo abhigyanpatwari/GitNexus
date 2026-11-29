@@ -2737,6 +2737,169 @@ describe('Rust import-disambiguated duplicate resolution (#2514 follow-up)', () 
       expect(edges[0]).toMatchObject({ source: 'drive', target: 'save', targetLabel: 'Function' });
       expect(edges[0].targetFilePath).toContain('main.rs');
     });
+
+    it('links the receiver-producing call to the local make, not the glob (#821)', () => {
+      const edges = getRelationships(result, 'CALLS').filter(
+        (c) => c.source === 'drive' && c.target === 'make',
+      );
+      expect(edges.map((c) => c.targetFilePath)).toEqual(['src/main.rs']);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #821 — glob imports and `pub use …::*` re-exports
+//
+// A glob bound no names at all: `use m::*` only produced a file-level IMPORTS
+// edge, so calls through it resolved by global-name guessing or not at all, and
+// a named `use crate::a::f` was refused outright when `a` only had `f` through
+// `pub use b::*`. Every positive caller below has a same-named decoy in
+// `src/other/mod.rs`, so a name-based fallback cannot pass these rows.
+// ---------------------------------------------------------------------------
+
+// Run with and without Cargo metadata: a workspace whose manifests GitNexus
+// cannot read resolves from the file layout alone, and must agree.
+describe.each([
+  ['with Cargo metadata', true],
+  ['from the file layout alone', false],
+])('Rust glob imports and glob re-exports (#821) %s', (_label, withCargo) => {
+  let result: PipelineResult;
+  let root: string;
+
+  beforeAll(async () => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-rust-glob-reexports-'));
+    writeFixtureRepo(root, {
+      ...(withCargo
+        ? { 'Cargo.toml': '[package]\nname = "globs"\nversion = "0.1.0"\nedition = "2021"\n' }
+        : {}),
+      // nushell's layout: the directory above holds a mod.rs republishing case::*.
+      'src/text/mod.rs': 'pub mod case;\npub use case::*;\n',
+      'src/text/case/mod.rs': 'pub mod upcase;\npub fn action() -> u32 { 10 }\n',
+      'src/text/case/upcase.rs': `pub fn action() -> u32 { 11 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn upcases() -> u32 { action() }
+}
+`,
+      'src/a/b/mod.rs': `pub fn deep_fn() -> u32 { 1 }
+pub fn named_fn() -> u32 { 2 }
+pub fn picked() -> u32 { 3 }
+pub struct Widget;
+impl Widget { pub fn spin(&self) -> u32 { 4 } }
+mod tests;
+`,
+      'src/a/mod.rs': `pub mod b;
+pub use self::b::picked;
+pub use b::*;
+`,
+      'src/hidden/inner.rs': 'pub fn hidden_fn() -> u32 { 5 }\n',
+      'src/hidden/mod.rs': 'pub mod inner;\nuse inner::*;\n',
+      'src/cyc/left.rs': 'pub use super::right::*;\npub fn left_fn() -> u32 { 6 }\n',
+      'src/cyc/right.rs': 'pub use super::left::*;\npub fn right_fn() -> u32 { 7 }\n',
+      'src/cyc/mod.rs': 'pub mod left;\npub mod right;\n',
+      'src/p.rs': 'pub fn both() -> u32 { 8 }\n',
+      'src/q.rs': 'pub fn both() -> u32 { 9 }\n',
+      'src/other/mod.rs': `pub fn deep_fn() -> u32 { 90 }
+pub fn named_fn() -> u32 { 91 }
+pub fn picked() -> u32 { 92 }
+pub fn hidden_fn() -> u32 { 93 }
+pub fn left_fn() -> u32 { 94 }
+pub fn right_fn() -> u32 { 95 }
+pub fn spin() -> u32 { 96 }
+pub fn shadowed() -> u32 { 97 }
+`,
+      'src/lib.rs': `pub mod a;
+pub mod cyc;
+pub mod text;
+pub mod hidden;
+pub mod other;
+pub mod p;
+pub mod q;
+pub mod users;
+pub use crate::a::named_fn;
+pub use crate::a::Widget as Gadget;
+`,
+      'src/users.rs': `use crate::a::deep_fn;
+use crate::named_fn;
+use crate::Gadget;
+use crate::hidden::hidden_fn;
+use crate::cyc::left::right_fn;
+use crate::cyc::right::left_fn;
+
+pub fn via_glob_reexport() -> u32 { deep_fn() }
+pub fn via_chain() -> u32 { named_fn() }
+pub fn via_alias_type() -> u32 { let g = Gadget; g.spin() }
+pub fn via_private_glob() -> u32 { hidden_fn() }
+pub fn via_cycle_right() -> u32 { right_fn() }
+pub fn via_cycle_left() -> u32 { left_fn() }
+
+pub mod globbed {
+    use crate::a::*;
+    pub fn glob_of_glob() -> u32 { deep_fn() }
+    pub fn glob_of_named() -> u32 { picked() }
+}
+
+pub mod no_methods {
+    use crate::a::b::*;
+    pub fn bare_method_name() -> u32 { spin() }
+}
+
+pub mod ambiguous {
+    use crate::p::*;
+    use crate::q::*;
+    pub fn two_globs() -> u32 { both() }
+}
+
+pub mod shadowing {
+    use crate::other::*;
+    fn shadowed() -> u32 { 0 }
+    pub fn local_wins() -> u32 { shadowed() }
+}
+`,
+      'src/a/b/tests.rs': 'use super::*;\npub fn from_child_file() -> u32 { deep_fn() }\n',
+    });
+    result = await runPipelineFromRepo(root, () => {});
+  }, 60000);
+
+  afterAll(() => {
+    if (root) fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const targetsOf = (source: string): string[] =>
+    getRelationships(result, 'CALLS')
+      .filter((c) => c.source === source)
+      .map((c) => `${c.targetFilePath}:${c.target}`)
+      .sort();
+
+  it.each([
+    ['via_glob_reexport', 'src/a/b/mod.rs:deep_fn'],
+    ['via_chain', 'src/a/b/mod.rs:named_fn'],
+    ['via_alias_type', 'src/a/b/mod.rs:spin'],
+    ['via_cycle_right', 'src/cyc/right.rs:right_fn'],
+    ['via_cycle_left', 'src/cyc/left.rs:left_fn'],
+    ['glob_of_glob', 'src/a/b/mod.rs:deep_fn'],
+    ['glob_of_named', 'src/a/b/mod.rs:picked'],
+    ['from_child_file', 'src/a/b/mod.rs:deep_fn'],
+    // `super` of an inline `mod tests` is its own file, not the file's parent.
+    ['upcases', 'src/text/case/upcase.rs:action'],
+    ['local_wins', 'src/users.rs:shadowed'],
+  ])('%s resolves to %s', (source, target) => {
+    expect(targetsOf(source)).toEqual([target]);
+  });
+
+  it('does not republish names through a private `use m::*`', () => {
+    expect(targetsOf('via_private_glob')).not.toContain('src/hidden/inner.rs:hidden_fn');
+  });
+
+  it('does not bind an impl method through a glob', () => {
+    expect(targetsOf('bare_method_name')).not.toContain('src/a/b/mod.rs:spin');
+  });
+
+  it('refuses a name two globs supply', () => {
+    expect(
+      targetsOf('two_globs').filter((t) => t === 'src/p.rs:both' || t === 'src/q.rs:both'),
+    ).toEqual([]);
   });
 });
 
