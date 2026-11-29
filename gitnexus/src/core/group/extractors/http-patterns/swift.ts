@@ -1,6 +1,6 @@
 import type Parser from 'tree-sitter';
 import { requireVendoredGrammar } from '../../../tree-sitter/vendored-grammars.js';
-import { compilePatterns, runCompiledPatterns } from '../tree-sitter-scanner.js';
+import { compilePatterns, runCompiledPatterns, type CaptureMap } from '../tree-sitter-scanner.js';
 import type { HttpDetection, HttpLanguagePlugin } from './types.js';
 
 /**
@@ -109,20 +109,20 @@ const HTTP_RECEIVER_RE = /client|api|http|network|session|alamofire|^AF$/i;
 
 /** Swift escapes other than `\u{...}`; a Map so no inherited keys match. */
 const SIMPLE_ESCAPES = new Map([
-  ['\\0', '\0'],
-  ['\\\\', '\\'],
-  ['\\t', '\t'],
-  ['\\n', '\n'],
-  ['\\r', '\r'],
-  ['\\"', '"'],
-  ["\\'", "'"],
+  [String.raw`\0`, '\0'],
+  [String.raw`\\`, '\\'],
+  [String.raw`\t`, '\t'],
+  [String.raw`\n`, '\n'],
+  [String.raw`\r`, '\r'],
+  [String.raw`\"`, '"'],
+  [String.raw`\'`, "'"],
 ]);
 
 /** The character a `str_escaped_char` denotes, or null if it is not valid Swift. */
 function decodeSwiftEscape(text: string): string | null {
   const unicode = /^\\u\{([0-9a-fA-F]{1,8})\}$/.exec(text);
   if (unicode) {
-    const codePoint = parseInt(unicode[1], 16);
+    const codePoint = Number.parseInt(unicode[1], 16);
     return codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : null;
   }
   return SIMPLE_ESCAPES.get(text) ?? null;
@@ -159,7 +159,7 @@ function argLabel(arg: Parser.SyntaxNode): string | null {
  * strings) or that holds an invalid escape.
  */
 function swiftStringLiteral(node: Parser.SyntaxNode | null | undefined): string | null {
-  if (!node || node.type !== 'line_string_literal') return null;
+  if (node?.type !== 'line_string_literal') return null;
   let out = '';
   for (const part of node.namedChildren) {
     if (part.type === 'interpolated_expression') {
@@ -196,6 +196,59 @@ function readMethodArg(value: Parser.SyntaxNode | null | undefined): string {
   return upper && METHOD_ARG_VERBS.has(upper) ? upper : '*';
 }
 
+/**
+ * Verb of a `request(...)` call. GET is Alamofire's default only; a custom
+ * `request` wrapper's default verb is unknown, so it stays a wildcard.
+ */
+function requestMethod(args: Parser.SyntaxNode[], receiver: string): string {
+  const methodArg = args.find((a) => argLabel(a) === 'method');
+  if (methodArg) return readMethodArg(methodArg.childForFieldName('value'));
+  return ALAMOFIRE_RECEIVERS.has(receiver) ? 'GET' : '*';
+}
+
+/** HTTP verb and framework label for a call, or null when `fn` is not an HTTP call. */
+function callVerb(
+  fn: string,
+  args: Parser.SyntaxNode[],
+  receiver: string,
+): { method: string; framework: string } | null {
+  if (fn === 'request') {
+    return { method: requestMethod(args, receiver), framework: 'swift-request' };
+  }
+  const verb = VERB_TO_HTTP.get(fn);
+  return verb ? { method: verb, framework: 'swift-wrapper' } : null;
+}
+
+/** The path argument's value: first positional argument, else the first `path:` / `url:` one. */
+function pathArgument(args: Parser.SyntaxNode[]): Parser.SyntaxNode | null {
+  const arg =
+    argLabel(args[0]) === null ? args[0] : args.find((a) => PATH_LABELS.has(argLabel(a) ?? ''));
+  return arg?.childForFieldName('value') ?? null;
+}
+
+function detectCall(captures: CaptureMap): HttpDetection | null {
+  const fn = captures.fn?.text;
+  const receiver = captures.recv?.text ?? '';
+  const args = captures.args?.namedChildren.filter((n) => n.type === 'value_argument') ?? [];
+  if (!fn || args.length === 0 || !HTTP_RECEIVER_RE.test(receiver)) return null;
+
+  const verb = callVerb(fn, args, receiver);
+  const pathNode = pathArgument(args);
+  const path = swiftStringLiteral(pathNode);
+  if (!verb || !pathNode || path === null || !looksLikeUrlPath(path)) return null;
+
+  return {
+    role: 'consumer',
+    ...verb,
+    path,
+    name: null,
+    // Call site, per the HttpDetection.line contract; differs from the
+    // path literal's line when arguments wrap onto later lines.
+    line: (captures.call ?? pathNode).startPosition.row + 1,
+    confidence: 0.7,
+  };
+}
+
 export const SWIFT_HTTP_PLUGIN: HttpLanguagePlugin | null =
   Swift && CALL_PATTERNS
     ? {
@@ -204,53 +257,8 @@ export const SWIFT_HTTP_PLUGIN: HttpLanguagePlugin | null =
         scan(tree) {
           const out: HttpDetection[] = [];
           for (const match of runCompiledPatterns(CALL_PATTERNS, tree)) {
-            const fn = match.captures.fn?.text;
-            const argsNode = match.captures.args;
-            if (!fn || !argsNode) continue;
-            const args = argsNode.namedChildren.filter((n) => n.type === 'value_argument');
-            if (args.length === 0) continue;
-            if (!HTTP_RECEIVER_RE.test(match.captures.recv?.text ?? '')) continue;
-
-            let method: string;
-            let framework: string;
-            if (fn === 'request') {
-              const methodArg = args.find((a) => argLabel(a) === 'method');
-              // GET is Alamofire's default only; a custom `request` wrapper's
-              // default verb is unknown, so it stays a wildcard.
-              const isAlamofire = ALAMOFIRE_RECEIVERS.has(match.captures.recv?.text ?? '');
-              method = methodArg
-                ? readMethodArg(methodArg.childForFieldName('value'))
-                : isAlamofire
-                  ? 'GET'
-                  : '*';
-              framework = 'swift-request';
-            } else {
-              const verb = VERB_TO_HTTP.get(fn);
-              if (!verb) continue;
-              method = verb;
-              framework = 'swift-wrapper';
-            }
-
-            // First positional argument, else the first `path:` / `url:` one.
-            const pathArg =
-              argLabel(args[0]) === null
-                ? args[0]
-                : args.find((a) => PATH_LABELS.has(argLabel(a) ?? ''));
-            const pathNode = pathArg?.childForFieldName('value');
-            const path = swiftStringLiteral(pathNode);
-            if (!pathNode || path === null || !looksLikeUrlPath(path)) continue;
-
-            out.push({
-              role: 'consumer',
-              framework,
-              method,
-              path,
-              name: null,
-              // Call site, per the HttpDetection.line contract; differs from the
-              // path literal's line when arguments wrap onto later lines.
-              line: (match.captures.call ?? pathNode).startPosition.row + 1,
-              confidence: 0.7,
-            });
+            const detection = detectCall(match.captures);
+            if (detection) out.push(detection);
           }
           return out;
         },
