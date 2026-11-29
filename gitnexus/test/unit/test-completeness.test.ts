@@ -1,6 +1,14 @@
 import { describe, expect, it } from 'vitest';
 import { spawnSync } from 'node:child_process';
-import { copyFileSync, mkdirSync, mkdtempSync, readFileSync, rmSync, writeFileSync } from 'node:fs';
+import {
+  copyFileSync,
+  mkdirSync,
+  mkdtempSync,
+  readFileSync,
+  rmSync,
+  symlinkSync,
+  writeFileSync,
+} from 'node:fs';
 import { tmpdir } from 'node:os';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
@@ -205,6 +213,34 @@ describe('required test execution across CI jobs', () => {
       rmSync(temp, { recursive: true, force: true });
     }
   });
+
+  // POSIX only: creating a directory symlink on Windows needs elevated rights.
+  it.skipIf(process.platform === 'win32')(
+    'runs its audit when started through a symlinked path',
+    () => {
+      // Node resolves the main module through symlinks, so a guard comparing
+      // import.meta.url with the unresolved argv[1] skipped the audit and
+      // exited 0 silently. Without arguments the audit must reach its usage error.
+      const temp = mkdtempSync(path.join(tmpdir(), 'gitnexus-completeness-link-'));
+      const packageRoot = fileURLToPath(new URL('../../', import.meta.url));
+      const linkedScripts = path.join(temp, 'scripts');
+      symlinkSync(path.join(packageRoot, 'scripts'), linkedScripts, 'dir');
+      try {
+        const result = spawnSync(
+          process.execPath,
+          ['--import', 'tsx', path.join(linkedScripts, 'test-completeness.ts')],
+          { cwd: packageRoot, encoding: 'utf8', timeout: 30_000 },
+        );
+        expect(result.error).toBeUndefined();
+        expect({ status: result.status, usage: result.stderr.includes('Usage:') }).toEqual({
+          status: 1,
+          usage: true,
+        });
+      } finally {
+        rmSync(temp, { recursive: true, force: true });
+      }
+    },
+  );
 
   it('rejects test files missing from the collected inventory', () => {
     expect(() =>

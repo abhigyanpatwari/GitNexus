@@ -1,4 +1,4 @@
-import { globSync, readFileSync, writeFileSync } from 'node:fs';
+import { globSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath, pathToFileURL } from 'node:url';
 import type { TestRunEndReason } from 'vitest/node';
@@ -188,7 +188,24 @@ function auditCliTests(root: string, [directory, output, shardsText]: string[]) 
   if (!result.report.success) process.exitCode = 1;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
+/**
+ * Whether Node was started with this script. Node resolves the main module
+ * through symlinks, so `import.meta.url` is the canonical path while argv[1]
+ * keeps the spelling it was invoked with (macOS /var is a symlink to
+ * /private/var). Compare canonical paths, or a symlinked invocation silently
+ * skips the audit and exits 0.
+ */
+function startedAsScript(): boolean {
+  const entry = process.argv[1];
+  if (!entry) return false;
+  try {
+    return import.meta.url === pathToFileURL(realpathSync(entry)).href;
+  } catch {
+    return import.meta.url === pathToFileURL(path.resolve(entry)).href;
+  }
+}
+
+if (startedAsScript()) {
   const root = fileURLToPath(new URL('../', import.meta.url));
   const args = process.argv.slice(2);
   const webOnly = args.length === 1 && args[0] === '--web-only';
