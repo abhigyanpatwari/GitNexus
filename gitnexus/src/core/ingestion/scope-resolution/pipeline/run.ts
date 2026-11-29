@@ -828,7 +828,7 @@ interface RunScopeResolutionInput {
    * Cache miss is safe — falls back to fresh extract.
    */
   readonly preExtractedParsedFiles?: ReadonlyMap<string, ParsedFile>;
-  /** Parser for a file pulled into another resolver's pass on a cache miss. */
+  /** Owning resolver for parsing and scope-sensitive fallback in a mixed-language pass. */
   readonly sourceResolverForFile?: (filePath: string) => ScopeResolver | undefined;
   /**
    * Out-of-core scope index. Under PDG heap pressure for eligible providers,
@@ -1375,8 +1375,18 @@ export function runScopeResolution(
   // finalized result through an `as` cast — every member is written here,
   // once, and downstream passes get an object whose readonly guarantees
   // match the type system.
+  const sourceResolverForFile = input.sourceResolverForFile;
   const indexes: ScopeResolutionIndexes = {
     ...finalized,
+    // Keep all files available through lexical and import bindings. Name-only
+    // guesses see the same file universe as the pass's own language.
+    nameFallbackFiles:
+      sourceResolverForFile &&
+      new Set(
+        parsedFiles
+          .filter((file) => (sourceResolverForFile(file.filePath) ?? provider) === provider)
+          .map((file) => file.filePath),
+      ),
     methodDispatch,
     ...(workspaceIndex.namespaceExportsByFile === undefined
       ? {}
