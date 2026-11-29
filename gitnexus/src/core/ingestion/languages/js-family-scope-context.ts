@@ -77,26 +77,30 @@ export function collectJsFamilyScopeContextPaths(
     return resolved;
   };
 
+  const fallbackParsed = new Map<string, ParsedFile>();
+  const getParsed = (filePath: string): ParsedFile | undefined => {
+    const cached = preExtractedByPath.get(filePath) ?? fallbackParsed.get(filePath);
+    if (cached !== undefined) return cached;
+    const source = entryFileContents.get(filePath);
+    if (source === undefined) return undefined;
+    // Extract with the file's own language's provider: a sibling file
+    // (e.g. a JS barrel reached from the TS pass) must not be parsed
+    // with the pass's provider.
+    const fileProvider =
+      getLanguageFromFilename(filePath) === siblingLanguage ? siblingProvider : provider;
+    const parsed = extractParsedFile(fileProvider, source, filePath);
+    if (parsed !== undefined) fallbackParsed.set(filePath, parsed);
+    return parsed;
+  };
+
   const visited = new Set<string>(primaryFilePaths);
   const queue = [...primaryFilePaths];
-  const fallbackParsed = new Map<string, ParsedFile>();
-
-  while (queue.length > 0) {
-    const current = queue.shift();
-    if (current === undefined) break;
-    let parsed = preExtractedByPath.get(current) ?? fallbackParsed.get(current) ?? undefined;
-    if (parsed === undefined) {
-      const source = entryFileContents.get(current);
-      if (source !== undefined) {
-        // Extract with the file's own language's provider: a sibling file
-        // (e.g. a JS barrel reached from the TS pass) must not be parsed
-        // with the pass's provider.
-        const fileProvider =
-          getLanguageFromFilename(current) === siblingLanguage ? siblingProvider : provider;
-        parsed = extractParsedFile(fileProvider, source, current);
-        if (parsed !== undefined) fallbackParsed.set(current, parsed);
-      }
-    }
+  // Index traversal instead of shift(): the queue only grows, so the head
+  // index converges once every reachable file has been visited.
+  for (let head = 0; head < queue.length; head++) {
+    const current = queue[head];
+    if (current === undefined) continue;
+    const parsed = getParsed(current);
     if (parsed === undefined) continue;
 
     for (const parsedImport of parsed.parsedImports) {
