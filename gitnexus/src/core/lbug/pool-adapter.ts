@@ -786,11 +786,16 @@ const WINDOWS_CODE_PAGE_ERROR_RE =
   /no mapping for the unicode character|ERROR_NO_UNICODE_TRANSLATION|target multi-byte code page/i;
 const LOCK_CONTENTION_RE =
   /could not set lock|could not acquire lock|only one write transaction at a time|database is locked|lock timeout|file is locked|resource busy|being used by another process|another process has locked a portion of the file|lock is held|lock contention|lock conflict|database is busy|already in use by|deadlock detected/i;
-const ABSOLUTE_PATH_START_RE = /(?:[A-Za-z]:[\\/]|\\\\|(?<=^|[\s"'(:])\/)/;
+const LOCK_CONTENTION_GLOBAL_RE = new RegExp(LOCK_CONTENTION_RE.source, 'gi');
 const QUOTED_SEGMENT_RE = /"(?:[A-Za-z]:[\\/]|\\\\|\/)[^"]*"|'(?:[A-Za-z]:[\\/]|\\\\|\/)[^']*'/g;
+const URL_RE = /[a-z][a-z0-9+.-]*:\/\/[^\s"')]+/gi;
+const PATH_START_RE = /(?:[A-Za-z]:[\\/]|\\\\|(?<=^|[\s"'(:])\/(?!\/))/;
+const PROSE_BOUNDARY_RE = /(?:\r?\n|[:.;)]\s|[()])/g;
 
 const escapeRegExp = (value: string): string =>
   value.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
+
+const isPathSep = (ch: string | undefined): boolean => ch === '/' || ch === '\\';
 
 const stripDbPathVariants = (
   message: string,
@@ -809,12 +814,39 @@ const stripDbPathVariants = (
       stripped = stripped.replace(new RegExp(escapeRegExp(variant), flags), ' ');
     }
   }
-  const withoutQuoted = stripped.replace(QUOTED_SEGMENT_RE, ' ');
-  const startMatch = ABSOLUTE_PATH_START_RE.exec(withoutQuoted);
-  if (!startMatch) return withoutQuoted;
-  const lastSep = Math.max(withoutQuoted.lastIndexOf('/'), withoutQuoted.lastIndexOf('\\'));
-  if (lastSep < startMatch.index) return withoutQuoted;
-  return `${withoutQuoted.slice(0, startMatch.index)} ${withoutQuoted.slice(lastSep + 1)}`;
+  return stripped.replace(QUOTED_SEGMENT_RE, ' ').replace(URL_RE, ' ');
+};
+
+const lastProseBoundaryEnd = (text: string, limit: number): number => {
+  const prefix = text.slice(0, limit);
+  PROSE_BOUNDARY_RE.lastIndex = 0;
+  let lastEnd = 0;
+  let match = PROSE_BOUNDARY_RE.exec(prefix);
+  while (match !== null) {
+    lastEnd = match.index + match[0].length;
+    match = PROSE_BOUNDARY_RE.exec(prefix);
+  }
+  return lastEnd;
+};
+
+const nextProseBoundaryStart = (text: string, from: number): number => {
+  PROSE_BOUNDARY_RE.lastIndex = from;
+  const match = PROSE_BOUNDARY_RE.exec(text);
+  return match ? match.index : text.length;
+};
+
+const isMatchInsidePath = (text: string, start: number, end: number): boolean => {
+  if (isPathSep(text[start - 1]) && isPathSep(text[end])) {
+    return true;
+  }
+  const boundaryStart = lastProseBoundaryEnd(text, start);
+  const beforeMatch = text.slice(boundaryStart, start);
+  if (!PATH_START_RE.test(beforeMatch)) {
+    return false;
+  }
+  const boundaryEnd = nextProseBoundaryStart(text, end);
+  const afterMatch = text.slice(end, boundaryEnd);
+  return afterMatch.includes('/') || afterMatch.includes('\\');
 };
 
 export const isLbugLockContentionError = (
@@ -823,8 +855,18 @@ export const isLbugLockContentionError = (
   platform: NodeJS.Platform = process.platform,
 ): boolean => {
   if (!err) return false;
-  const messageWithoutPath = stripDbPathVariants(err.message || '', dbPath, platform);
-  return LOCK_CONTENTION_RE.test(messageWithoutPath);
+  const candidate = stripDbPathVariants(err.message || '', dbPath, platform);
+  LOCK_CONTENTION_GLOBAL_RE.lastIndex = 0;
+  let match = LOCK_CONTENTION_GLOBAL_RE.exec(candidate);
+  while (match !== null) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (!isMatchInsidePath(candidate, start, end)) {
+      return true;
+    }
+    match = LOCK_CONTENTION_GLOBAL_RE.exec(candidate);
+  }
+  return false;
 };
 
 export function ladybugUnavailableError(

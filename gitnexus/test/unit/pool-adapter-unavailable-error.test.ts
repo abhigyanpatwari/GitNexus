@@ -224,6 +224,16 @@ describe('ladybugUnavailableError', () => {
       'The process cannot access the file because another process has locked a portion of the file.',
       'Cannot open file - Error 33: The process cannot access the file because another process has locked a portion of the file. (C:\\Users\\A B\\repo\\.gitnexus\\lbug)',
       'Error opening C:\\other\\path\\lbug: database is locked',
+      'Error opening C:\\x\\lbug: Could not set lock (see https://docs.ladybugdb.com/concurrency)',
+      'Error copying C:\\src\\x.db (database is locked) to C:\\dst\\y.db',
+      'IO exception: Could not set lock on file : C:\\Users\\A B\\repo\\.gitnexus\\lbug (Error: 33)\nSee the docs: https://docs.ladybugdb.com/concurrency for more information.',
+      'IO exception: Could not set lock on file : C:\\work\\repo\\.gitnexus\\lbug (Error: 33)\nSee the docs: https://docs.ladybugdb.com/concurrency for more information.',
+      'The process cannot access the file because another process has locked a portion of the file.\nSee the docs: https://docs.ladybugdb.com/concurrency',
+      'Cannot open file C:\\Users\\A B\\repo\\.gitnexus\\lbug: The process cannot access the file because another process has locked a portion of the file.\nSee the docs: https://docs.ladybugdb.com/concurrency',
+      'The process cannot access the file because it is being used by another process.\nSee the docs: https://docs.ladybugdb.com/concurrency',
+      'Cannot open file C:\\Users\\A B\\repo\\.gitnexus\\lbug: The process cannot access the file because it is being used by another process.\nSee the docs: https://docs.ladybugdb.com/concurrency',
+      'C:\\Users\\A B\\repo\\.gitnexus\\lbug: Lock contention',
+      'C:\\Users\\A B\\repo\\.gitnexus\\lbug\nlock conflict',
       'IO exception: Could not set lock on file : C:\\Users\\A B\\repo\\.gitnexus\\lbug',
       'WAL checkpoint failed: lock is held by another process',
       'Lock contention',
@@ -249,15 +259,21 @@ describe('ladybugUnavailableError', () => {
       'Permission denied: cannot open /Users/A B/Shared Cache/lock contention/x.db',
       'C:\\Program Files\\busy tools\\x.db',
       'C:\\Users\\A B\\database is locked\\x.db',
+      'Permission denied: cannot open C:\\Users\\A B\\database is locked\\x.db',
+      'Permission denied: cannot open C:\\Users\\A B\\database is locked\\x.db\nSee the docs: https://example.com/a/b',
       'Permission denied: cannot open "C:\\Users\\A B\\Shared Cache\\lock contention\\x.db"',
       "Permission denied: cannot open 'C:\\Users\\A B\\Shared Cache\\lock contention\\x.db'",
+      'Permission denied: cannot open "C:\\Users\\A B\\database is locked\\x.db"\nSee the docs: https://example.com/a/b',
+      'Permission denied: cannot open C:\\Users\\A B\\being used by another process\\x.db',
+      'Permission denied: cannot open C:\\Users\\A B\\lock timeout\\x.db',
+      'Permission denied: cannot open C:\\Users\\A B\\file is locked\\x.db',
+      'Permission denied: cannot open C:\\Users\\A B\\resource busy\\x.db',
     ]) {
-      const plat: NodeJS.Platform = msg.startsWith('Permission denied: cannot open /')
-        ? 'linux'
-        : 'win32';
+      const dbPath = 'C:\\work\\repo\\.gitnexus\\lbug';
+      const plat: NodeJS.Platform = msg.includes(' /') ? 'linux' : 'win32';
       const err = new Error(msg);
-      expect(isLbugLockContentionError(err, undefined, plat)).toBe(false);
-      expect(ladybugUnavailableError('my-repo', err, undefined, plat).message).not.toContain(
+      expect(isLbugLockContentionError(err, dbPath, plat)).toBe(false);
+      expect(ladybugUnavailableError('my-repo', err, dbPath, plat).message).not.toContain(
         'Another process may be rebuilding',
       );
     }

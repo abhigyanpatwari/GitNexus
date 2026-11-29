@@ -194,9 +194,10 @@ describe('pool-adapter storage-version fail-fast and lock-retry backoff', () => 
     'lock conflict',
     'The process cannot access the file because another process has locked a portion of the file.',
     'Cannot open file - Error 32: The process cannot access the file because it is being used by another process.',
+    'Error opening C:\\x\\lbug: Could not set lock (see https://docs.ladybugdb.com/concurrency)',
   ])('retries when first open fails with %j and succeeds on the second attempt', async (msg) => {
     vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-    const repoId = `recover-${msg.replace(/\s+/g, '-')}`;
+    const repoId = `recover-${msg.replace(/[^a-zA-Z0-9]+/g, '-').slice(0, 40)}`;
     touched.add(repoId);
     const dbPath = dbPathFor(repoId);
 
