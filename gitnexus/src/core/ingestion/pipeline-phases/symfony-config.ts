@@ -86,10 +86,10 @@ const SERVICES_BASE_XML_RE = /(?:^|\/)config\/services\.xml$/i;
 const SERVICES_ENV_PHP_RE = /(?:^|\/)config\/services_([a-zA-Z0-9]+)\.php$/i;
 const SERVICES_ENV_XML_RE = /(?:^|\/)config\/services_([a-zA-Z0-9]+)\.xml$/i;
 
+/** Packages that imply a Symfony DI container — not `symfony/runtime`. */
 const SYMFONY_COMPOSER_PACKAGES: ReadonlySet<string> = new Set([
   'symfony/framework-bundle',
   'symfony/dependency-injection',
-  'symfony/runtime',
 ]);
 
 function matchesSelectedEnv(fileEnv: string, selectedEnv: string | undefined): boolean {
@@ -260,6 +260,14 @@ export function classMatchesName(
   return namesEqual(nodeName, target) || namesEqual(nodeName, targetSimple);
 }
 
+/** Base services.yaml first, then services/**, then env-suffixed (env overrides). */
+function servicesYamlLoadRank(filePath: string): number {
+  const normalized = filePath.replace(/\\/g, '/');
+  if (SERVICES_ENV_YAML_RE.test(normalized)) return 2;
+  if (SERVICES_DIR_YAML_RE.test(normalized)) return 1;
+  return 0;
+}
+
 async function collectServiceYamlPaths(
   repoPath: string,
   allPaths: readonly string[],
@@ -278,6 +286,11 @@ async function collectServiceYamlPaths(
       // missing
     }
   }
+  existing.sort((a, b) => {
+    const rank = servicesYamlLoadRank(a) - servicesYamlLoadRank(b);
+    if (rank !== 0) return rank;
+    return a.localeCompare(b);
+  });
   return existing;
 }
 
@@ -367,7 +380,8 @@ export const symfonyConfigPhase: PipelinePhase<SymfonyConfigOutput> = {
 
     stampPhpDiMetadata(ctx);
 
-    const aliases: SymfonyServiceAlias[] = [];
+    // Later files (env-suffixed) override earlier aliases for the same interface.
+    const aliasesByInterface = new Map<string, SymfonyServiceAlias>();
     const serviceIdToClass = new Map<string, string>();
     for (const yamlPath of yamlPaths) {
       try {
@@ -375,7 +389,10 @@ export const symfonyConfigPhase: PipelinePhase<SymfonyConfigOutput> = {
         if (Buffer.byteLength(content, 'utf8') > MAX_CONFIG_FILE_BYTES) continue;
         const rel = path.relative(ctx.repoPath, yamlPath) || yamlPath;
         const parsed = parseSymfonyServicesDocument(content, rel);
-        aliases.push(...parsed.aliases);
+        for (const alias of parsed.aliases) {
+          const key = typeKey(alias.interfaceName) || alias.interfaceName.toLowerCase();
+          aliasesByInterface.set(key, alias);
+        }
         for (const [serviceId, className] of parsed.serviceIdToClass) {
           serviceIdToClass.set(serviceId, className);
         }
@@ -383,6 +400,7 @@ export const symfonyConfigPhase: PipelinePhase<SymfonyConfigOutput> = {
         // unreadable
       }
     }
+    const aliases = [...aliasesByInterface.values()];
 
     let aliasesApplied = 0;
     for (const alias of aliases) {

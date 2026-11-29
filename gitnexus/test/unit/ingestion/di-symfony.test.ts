@@ -498,6 +498,45 @@ describe('di phase — Symfony constructor autowiring (#1857)', () => {
     await fs.rm(repoPath, { recursive: true, force: true });
   });
 
+  it('does not enable PHP DI when composer only requires symfony/runtime', async () => {
+    const repoPath = await fs.mkdtemp(path.join(os.tmpdir(), 'symfony-runtime-only-'));
+    await fs.writeFile(
+      path.join(repoPath, 'composer.json'),
+      JSON.stringify({
+        require: { 'symfony/runtime': '^7.0' },
+      }),
+      'utf8',
+    );
+
+    const graph = createKnowledgeGraph();
+    const orderId = addNode(graph, 'Class', 'OrderService');
+    const ctorId = addNode(graph, 'Method', 'OrderService.__construct', {
+      name: '__construct',
+      parameterTypes: ['Logger'],
+      parameterCount: 1,
+      filePath: 'src/OrderService.php',
+    });
+    addHasMethod(graph, orderId, ctorId);
+
+    const deps = new Map<string, PhaseResult<unknown>>([
+      [
+        'parse',
+        {
+          phaseName: 'parse',
+          output: { allPaths: ['composer.json', 'src/OrderService.php'] },
+          durationMs: 0,
+        },
+      ],
+    ]);
+
+    const output = await symfonyConfigPhase.execute(makeCtx(graph, repoPath), deps);
+    expect(output.aliasesFound).toBe(0);
+    expect(graph.getNode(ctorId)!.properties[SYMFONY_DI_CONSTRUCTOR_ENABLED_PROPERTY]).toBeUndefined();
+    expect(graph.getNode(orderId)!.properties[SYMFONY_DI_PROVIDER_PROPERTY]).toBeUndefined();
+
+    await fs.rm(repoPath, { recursive: true, force: true });
+  });
+
   it('skips unqualified aliases that match multiple same-named classes', async () => {
     const repoPath = await fs.mkdtemp(path.join(os.tmpdir(), 'symfony-di-'));
     await fs.mkdir(path.join(repoPath, 'config'), { recursive: true });
@@ -684,6 +723,93 @@ services:
         )
       ).aliasesFound,
     ).toBe(1);
+
+    await fs.rm(repoPath, { recursive: true, force: true });
+  });
+
+  it('lets services_dev.yaml override base aliases for the same interface', async () => {
+    const repoPath = await fs.mkdtemp(path.join(os.tmpdir(), 'symfony-env-override-'));
+    await fs.mkdir(path.join(repoPath, 'config'), { recursive: true });
+    await fs.writeFile(
+      path.join(repoPath, 'config', 'services.yaml'),
+      `
+services:
+  App\\Log\\Logger: '@App\\Log\\FileLogger'
+`,
+      'utf8',
+    );
+    await fs.writeFile(
+      path.join(repoPath, 'config', 'services_dev.yaml'),
+      `
+services:
+  App\\Log\\Logger: '@App\\Log\\SyslogLogger'
+`,
+      'utf8',
+    );
+
+    const graph = createKnowledgeGraph();
+    const orderId = addNode(graph, 'Class', 'OrderService', {
+      qualifiedName: 'App.Service.OrderService',
+    });
+    const loggerId = addNode(graph, 'Interface', 'Logger', {
+      qualifiedName: 'App.Log.Logger',
+    });
+    const fileLoggerId = addNode(graph, 'Class', 'FileLogger', {
+      qualifiedName: 'App.Log.FileLogger',
+    });
+    const syslogId = addNode(graph, 'Class', 'SyslogLogger', {
+      qualifiedName: 'App.Log.SyslogLogger',
+    });
+    addImplements(graph, fileLoggerId, loggerId);
+    addImplements(graph, syslogId, loggerId);
+    const ctorId = addNode(graph, 'Method', 'OrderService.__construct', {
+      name: '__construct',
+      parameterTypes: ['Logger'],
+      parameterCount: 1,
+      filePath: 'src/OrderService.php',
+    });
+    addHasMethod(graph, orderId, ctorId);
+
+    const deps = new Map<string, PhaseResult<unknown>>([
+      [
+        'parse',
+        {
+          phaseName: 'parse',
+          output: { allPaths: ['config/services.yaml', 'config/services_dev.yaml'] },
+          durationMs: 0,
+        },
+      ],
+    ]);
+
+    const stamped = await symfonyConfigPhase.execute(
+      { ...makeCtx(graph, repoPath), options: { symfonyEnv: 'dev' } },
+      deps,
+    );
+    expect(stamped.aliasesFound).toBe(1);
+    expect(stamped.aliasesApplied).toBe(1);
+
+    const filePrefs = (
+      graph.getNode(fileLoggerId)!.properties[SYMFONY_DI_PROVIDER_PROPERTY] as {
+        preferenceByType?: Record<string, string>;
+      }
+    ).preferenceByType;
+    const syslogPrefs = (
+      graph.getNode(syslogId)!.properties[SYMFONY_DI_PROVIDER_PROPERTY] as {
+        preferenceByType?: Record<string, string>;
+      }
+    ).preferenceByType;
+    expect(filePrefs).toBeUndefined();
+    expect(syslogPrefs?.['App.Log.Logger']).toMatch(/SyslogLogger/);
+
+    await diPhase.execute(
+      { ...makeCtx(graph, repoPath), options: { symfonyEnv: 'dev' } },
+      new Map(),
+    );
+    const injects = [...graph.iterRelationshipsByType('INJECTS')].filter(
+      (e) => e.sourceId === orderId,
+    );
+    expect(injects.some((e) => e.targetId === syslogId && e.confidence >= 0.9)).toBe(true);
+    expect(injects.some((e) => e.targetId === fileLoggerId && e.confidence >= 0.9)).toBe(false);
 
     await fs.rm(repoPath, { recursive: true, force: true });
   });
