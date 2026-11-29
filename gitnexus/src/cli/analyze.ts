@@ -16,7 +16,10 @@ import { readNodeSizeFlag } from '../lib/node-size-flag.js';
 import cliProgress from 'cli-progress';
 import { formatAnalyzeFtsSkipSummary } from '../core/search/fts-policy.js';
 import { isLbugReady, LbugWipeError } from '../core/lbug/lbug-adapter.js';
-import { schemaFingerprintMismatch } from '../core/lbug/schema.js';
+import {
+  evaluateAnalyzeWriteNeed,
+  resolveAnalyzePreflightDirs,
+} from '../core/analyze-write-preflight.js';
 import { findUndeclaredRelationPairError } from '../core/lbug/rel-pair-routing.js';
 import { causeChain } from '../lib/utils.js';
 import {
@@ -31,7 +34,6 @@ import {
 } from '../core/lbug/lbug-config.js';
 import {
   getGlobalRegistryPath,
-  getStoragePaths,
   InvalidStoragePathError,
   loadMeta,
   probeStoragePathWritable,
@@ -40,14 +42,8 @@ import {
   assertAnalysisFinalized,
   StorageNotWritableError,
   type AnalyzerRunnerIdentity,
+  type RepoMeta,
 } from '../storage/repo-manager.js';
-import { defaultStoragePath, resolveStoragePath } from '../storage/storage-resolver.js';
-import {
-  isSharedStoreDisabled,
-  resolveSharedStore,
-  storeRootOfCheckoutSlot,
-} from '../storage/shared-store.js';
-import { resolveOptedInStore } from '../core/shared-store-analyze.js';
 import {
   getCurrentCommit,
   getGitRoot,
@@ -1128,18 +1124,24 @@ export async function analyzeOrWatchCommandWithRunnerIdentity(
 }
 
 export const shouldSkipWritablePreflight = (
-  existingMeta: { lastCommit?: string; schemaFingerprint?: string } | null,
+  existingMeta: Partial<RepoMeta> | null,
   currentCommit: string,
-  options: Pick<AnalyzeOptions, 'force' | 'skills' | 'repairFts' | 'parseCache'>,
+  options: Pick<AnalyzeOptions, 'force' | 'skills' | 'repairFts' | 'parseCache' | 'pdg'> & {
+    storagePath?: string;
+  },
 ): boolean =>
-  Boolean(existingMeta) &&
-  !options.force &&
-  !options.skills &&
-  !options.repairFts &&
-  options.parseCache !== false &&
-  Boolean(existingMeta?.lastCommit) &&
-  existingMeta?.lastCommit === currentCommit &&
-  !schemaFingerprintMismatch(existingMeta?.schemaFingerprint);
+  evaluateAnalyzeWriteNeed({
+    existingMeta,
+    currentCommit,
+    storagePath: options.storagePath ?? '',
+    options: {
+      force: options.force,
+      skills: options.skills,
+      repairFts: options.repairFts,
+      useParseCache: options.parseCache !== false,
+      pdg: options.pdg,
+    },
+  }).needsWrite !== true;
 
 const analyzeCommandImpl = async (
   inputPath?: string,
@@ -1291,22 +1293,35 @@ const analyzeCommandImpl = async (
   // so read-only up-to-date runs still reach the `Already up to date` fast path.
   if (process.env.GITNEXUS_ANALYSIS_CONTINUATION !== '1') {
     try {
-      const sharingOff = options.share === false || isSharedStoreDisabled();
-      const sharedStore = sharingOff
-        ? undefined
-        : (resolveSharedStore(repoPath) ??
-          (await resolveOptedInStore(repoPath, options.shareWith)));
-      const previousStorage = resolveStoragePath(repoPath);
-      const leavingStore = !sharedStore && storeRootOfCheckoutSlot(previousStorage) !== null;
-      const storagePath =
-        sharedStore?.checkoutSlot ??
-        (leavingStore ? defaultStoragePath(repoPath) : previousStorage);
-      const metaDir = options.branch
-        ? path.dirname(getStoragePaths(repoPath, options.branch, storagePath).metaPath)
-        : storagePath;
+      const { storagePath, metaDir } = await resolveAnalyzePreflightDirs(repoPath, {
+        force: options.force,
+        skills: options.skills,
+        useParseCache: options.parseCache !== false,
+        noShare: options.share === false,
+        shareWith: options.shareWith,
+        branch: cliOptions?.branch,
+      });
       const existingMeta = await loadMeta(metaDir).catch(() => null);
       const currentCommit = repoHasGit ? getCurrentCommit(repoPath) : '';
-      if (!shouldSkipWritablePreflight(existingMeta, currentCommit, options)) {
+      const verdict = evaluateAnalyzeWriteNeed({
+        existingMeta,
+        currentCommit,
+        storagePath,
+        options: {
+          force: options.force,
+          skills: options.skills,
+          repairFts: options.repairFts,
+          useParseCache: options.parseCache !== false,
+          pdg: options.pdg,
+          routeHookConfig: {
+            routeFrameworkAliases: options.routeFrameworkAliases,
+            routeHandlerWrappers: options.routeHandlerWrappers,
+          },
+          springActuatorPath: options.springActuator,
+          asyncApiSpecPath: options.asyncapiSpec,
+        },
+      });
+      if (verdict.needsWrite === true) {
         await probeStoragePathWritable(storagePath);
         if (metaDir !== storagePath) {
           await probeStoragePathWritable(metaDir);
