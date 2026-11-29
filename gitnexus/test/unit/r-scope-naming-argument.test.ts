@@ -97,9 +97,17 @@ describe('R scope query: setClass declares only its naming argument', () => {
     expect(classNames('setRefClass("R", contains = "Base")')).toEqual(['R']);
   });
 
-  it('leaves an abbreviated class unresolved in either argument order', () => {
-    expect(classNames('setClass(Cl = "A", "B")')).toEqual([]);
-    expect(classNames('setRefClass("B", `Cla` = "A")')).toEqual([]);
+  it('declares the class an unambiguous abbreviation of Class names, in either argument order', () => {
+    expect(classNames('setClass(Cl = "A", "B")')).toEqual(['A']);
+    expect(classNames('setRefClass("B", `Cla` = "A")')).toEqual(['A']);
+    expect(classNames('setClass(Cla = "A")')).toEqual(['A']);
+  });
+
+  it('declares no class from an ambiguous or foreign abbreviation', () => {
+    expect(classNames('setClass(p = "A")')).toEqual([]);
+    expect(classNames('setClass(c = "A")')).toEqual([]);
+    expect(classNames('setClass(co = "A")')).toEqual([]);
+    expect(classNames('setClass(Cla = "A", Cl = "B")')).toEqual([]);
   });
 
   it('declares a lowercase class name (positive controls)', () => {
@@ -129,6 +137,34 @@ describe('R scope query: setClass declares only its naming argument', () => {
     expect(classNames('setClass(representation = representation(x = "numeric"), "A")')).toEqual([
       'A',
     ]);
+  });
+});
+
+describe('R scope query: methods:: and base:: qualified calls', () => {
+  it('declares the class of a qualified setClass or setRefClass like the bare call', () => {
+    expect(classNames('methods::setClass("A", contains = "VIRTUAL")')).toEqual(['A']);
+    expect(classNames('methods::setRefClass("A")')).toEqual(['A']);
+    expect(classNames('methods::setClass(Class = "A", contains = "B")')).toEqual(['A']);
+  });
+
+  it('imports the package of a qualified library or require like the bare call', () => {
+    expect(importSources('base::library(pkg)')).toEqual(['pkg']);
+    expect(importSources('base::require("pkg")')).toEqual(['"pkg"']);
+    expect(importSources('base::source("a.R")')).toEqual(['"a.R"']);
+    expect(importSources('base::library(pkg, exclude = f)')).toEqual([]);
+  });
+
+  it('does not read a call of another package of the same name', () => {
+    expect(classNames('mypkg::setClass("A")')).toEqual([]);
+    expect(classNames('mypkg::setRefClass("A")')).toEqual([]);
+    expect(importSources('mypkg::library(pkg)')).toEqual([]);
+    expect(importSources('mypkg::require(pkg)')).toEqual([]);
+    expect(classNames('methods:::setClass("A")')).toEqual([]);
+  });
+
+  it('keeps the quoted and backticked Class formal', () => {
+    expect(classNames('methods::setClass(`Class` = "A")')).toEqual(['A']);
+    expect(classNames('methods::setClass("Class" = "A")')).toEqual(['A']);
   });
 });
 

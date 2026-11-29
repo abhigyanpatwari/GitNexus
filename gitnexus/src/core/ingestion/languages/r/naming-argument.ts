@@ -23,7 +23,10 @@
  *
  * A formal may be spelled bare, in backticks or in quotes (`Class`, `` `Class` ``,
  * `"Class"`); all name the same argument. Partial matching of an abbreviated
- * name (`Cl = "A"`) is not modelled, so a possible abbreviation also rules out a positional guess.
+ * name (`Cl = "A"`) is modelled for the methods-package calls (`setClass`, `setRefClass`,
+ * `setGeneric`, `setMethod`, `new`; see {@link getRMatchedArgument}); for `library`, `require`
+ * and `source` a possible abbreviation rules out a positional guess. All of these calls are matched
+ * bare or qualified with `methods::` / `base::` ({@link rBaseCalleeName}).
  *
  * The same matching decides which unnamed argument carries a class's members by position:
  * `setClass("A", representation(x = "numeric"))` (the second formal, `representation`),
@@ -103,21 +106,45 @@ function namingUnnamedArgumentId(argumentList: SyntaxNode, formal: string): numb
   return found;
 }
 
+/** Per tree, per (argument list, formals): what each formal is bound to, or null when ambiguous. */
+const matchedArguments = new WeakMap<object, Map<string, ReadonlyMap<string, SyntaxNode> | null>>();
+const formalsIds = new WeakMap<readonly string[], number>();
+let formalsIdCount = 0;
+
+function formalsId(formals: readonly string[]): number {
+  let id = formalsIds.get(formals);
+  if (id === undefined) {
+    id = formalsIdCount++;
+    formalsIds.set(formals, id);
+  }
+  return id;
+}
+
 /**
- * The argument R would match to `target` in a call to a function whose formals are
- * `formals`, in order. R matches named arguments first (a name that spells a formal
- * binds it) and then fills the formals that remain from the unnamed arguments, in
- * order. Partial matching of abbreviated names (`sig =`) is not modelled. Returns
- * null when no argument reaches `target`. Linear in the argument count; meant for
- * the one call a definition hook is looking at, not for every call in a file.
+ * Which argument R binds to each formal of a function whose formals are `formals`, in order.
+ * R matches in three passes: a name that spells a formal binds it; then a name that is a prefix
+ * of exactly one still-free formal ahead of `...` binds that one (`Cla = "A"` is `Class`); then
+ * the unnamed arguments fill the free formals in order, up to `...`. A name that is a prefix of
+ * several free formals, or two names abbreviating one formal, is an error in R: the answer is
+ * null and no argument is bound. A name that matches no formal goes to `...` and binds nothing.
+ * Computed once per argument list and cached, so asking for several formals stays linear.
  */
-export function getRMatchedArgument(
+function matchRArguments(
   argumentList: SyntaxNode,
   formals: readonly string[],
-  target: string,
-): SyntaxNode | null {
+): ReadonlyMap<string, SyntaxNode> | null {
+  let perTree = matchedArguments.get(argumentList.tree);
+  if (perTree === undefined) {
+    perTree = new Map();
+    matchedArguments.set(argumentList.tree, perTree);
+  }
+  const key = `${argumentList.id}:${formalsId(formals)}`;
+  const cached = perTree.get(key);
+  if (cached !== undefined) return cached;
+
+  const bound = new Map<string, SyntaxNode>();
+  const named: { node: SyntaxNode; text: string }[] = [];
   const unnamed: SyntaxNode[] = [];
-  const named = new Set<string>();
   for (const child of argumentList.namedChildren) {
     if (child.type !== 'argument') continue; // comment, comma
     const name = child.childForFieldName('name');
@@ -126,25 +153,58 @@ export function getRMatchedArgument(
       continue;
     }
     const text = argumentNameText(name);
-    if (text === target) return child;
-    named.add(text);
-  }
-  const remaining = formals.filter((formal) => !named.has(formal));
-  const index = remaining.indexOf(target);
-  const positional = unnamed[index];
-  if (positional === undefined) return null;
-  // An abbreviation may consume this formal or shift an earlier positional argument into it.
-  const throughTarget = remaining.slice(0, index + 1);
-  for (const name of named) {
-    if (
-      name &&
-      !formals.includes(name) &&
-      throughTarget.some((formal) => formal.startsWith(name))
-    ) {
-      return null;
+    if (text !== '...' && formals.includes(text)) {
+      if (!bound.has(text)) bound.set(text, child);
+    } else {
+      named.push({ node: child, text });
     }
   }
-  return positional;
+
+  const dots = formals.indexOf('...');
+  const partial = formals.slice(0, dots === -1 ? formals.length : dots);
+  const claimed = new Map<string, SyntaxNode>();
+  let ambiguous = false;
+  for (const { node, text } of named) {
+    if (text.length === 0) continue;
+    const candidates = partial.filter((formal) => !bound.has(formal) && formal.startsWith(text));
+    if (candidates.length === 0) continue;
+    const [only] = candidates;
+    if (candidates.length > 1 || only === undefined || claimed.has(only)) {
+      ambiguous = true;
+      break;
+    }
+    claimed.set(only, node);
+  }
+
+  let result: Map<string, SyntaxNode> | null = null;
+  if (!ambiguous) {
+    for (const [formal, node] of claimed) bound.set(formal, node);
+    let next = 0;
+    for (const formal of formals) {
+      if (formal === '...') break;
+      if (bound.has(formal)) continue;
+      const node = unnamed[next++];
+      if (node === undefined) break;
+      bound.set(formal, node);
+    }
+    result = bound;
+  }
+  perTree.set(key, result);
+  return result;
+}
+
+/**
+ * The argument R would match to `target` in a call to a function whose formals are
+ * `formals`, in order (`matchRArguments`): by exact name, by a unique abbreviation of it, else
+ * by position. Returns null when no argument reaches `target`, or when an ambiguous
+ * abbreviation makes the call an error in R. Linear in the argument count.
+ */
+export function getRMatchedArgument(
+  argumentList: SyntaxNode,
+  formals: readonly string[],
+  target: string,
+): SyntaxNode | null {
+  return matchRArguments(argumentList, formals)?.get(target) ?? null;
 }
 
 /** `setClass`'s formals, in order (methods package). */
@@ -190,6 +250,85 @@ export const R6_CLASS_FORMALS: readonly string[] = [
   'lock',
 ];
 
+/** `setGeneric`'s formals, in order (methods package). */
+export const SET_GENERIC_FORMALS: readonly string[] = [
+  'name',
+  'def',
+  'where',
+  'package',
+  'valueClass',
+  'useAsDefault',
+  'genericFunction',
+  'simpleInheritanceOnly',
+  'signature',
+];
+
+/** `setMethod`'s formals, in order (methods package). */
+export const SET_METHOD_FORMALS: readonly string[] = [
+  'f',
+  'signature',
+  'definition',
+  'where',
+  'valueClass',
+  'sealed',
+];
+
+/** `new`'s formals (methods package). */
+const NEW_FORMALS: readonly string[] = ['Class', '...'];
+
+/**
+ * The methods-package calls whose naming argument is matched the way R matches it, abbreviated
+ * names included. The import calls (`library`, `require`, `source`) keep the conservative rule
+ * of {@link namingUnnamedArgumentId}: an abbreviation that could take the position rules it out.
+ */
+const CLASS_CALL_FORMALS: Readonly<Record<string, readonly string[]>> = {
+  setClass: SET_CLASS_FORMALS,
+  setRefClass: SET_REF_CLASS_FORMALS,
+  setGeneric: SET_GENERIC_FORMALS,
+  setMethod: SET_METHOD_FORMALS,
+  new: NEW_FORMALS,
+};
+
+/**
+ * The name of the function `call` calls when it is written bare (`setClass(...)`) or qualified
+ * with the base package that owns it (`methods::setClass(...)`, `base::library(...)`), else null.
+ * `mypkg::setClass(...)` is a function of that package, not the methods one, and `:::` is not
+ * read.
+ */
+export function rBaseCalleeName(call: SyntaxNode): string | null {
+  if (call.type !== 'call') return null;
+  const callee = call.childForFieldName('function');
+  if (callee?.type === 'identifier') return callee.text;
+  if (callee?.type !== 'namespace_operator') return null;
+  const qualifier = callee.childForFieldName('lhs');
+  const name = callee.childForFieldName('rhs');
+  if (qualifier?.type !== 'identifier' || name?.type !== 'identifier') return null;
+  if (callee.children.some((child) => child.type === ':::')) return null;
+  return qualifier.text === 'methods' || qualifier.text === 'base' ? name.text : null;
+}
+
+/**
+ * The callee of a call-matching query pattern, bare or qualified with `::`: the capture `@name`
+ * is the function's own name in both. The qualifier is captured as `@_qual` and is NOT tested in
+ * the query (a predicate on a capture that a bare callee leaves unset never passes);
+ * {@link isRForeignQualifier} drops the matches whose qualifier is not `methods` or `base`.
+ * The caller adds the `#match?` on the capture.
+ */
+export function rCalleePattern(capture: string): string {
+  return `[
+    (identifier) @${capture}
+    (namespace_operator
+      lhs: (identifier) @_qual
+      operator: "::"
+      rhs: (identifier) @${capture})
+  ]`;
+}
+
+/** Whether a match's `@_qual` capture names a package other than `methods` or `base`. */
+function isRForeignQualifier(qualifier: { readonly text: string } | undefined): boolean {
+  return qualifier !== undefined && qualifier.text !== 'methods' && qualifier.text !== 'base';
+}
+
 /** The formal whose value lists a class's members, and the formals of the call that has it. */
 interface MemberFormal {
   readonly formals: readonly string[];
@@ -203,11 +342,9 @@ const MEMBER_FORMAL: Readonly<Record<string, MemberFormal>> = {
   setRefClass: { formals: SET_REF_CLASS_FORMALS, members: 'fields' },
 };
 
-/** The name of a class-declaring call: its bare callee, or `R6::R6Class`. */
+/** The name of a class-declaring call: its bare or `methods::` callee, or `R6::R6Class`. */
 function memberCallName(call: SyntaxNode): string | null {
-  if (call.type !== 'call') return null;
-  const callee = call.childForFieldName('function');
-  if (callee?.type === 'identifier') return callee.text;
+  const callee = call.type === 'call' ? call.childForFieldName('function') : null;
   if (
     callee?.type === 'namespace_operator' &&
     callee.childForFieldName('lhs')?.text === 'R6' &&
@@ -215,7 +352,7 @@ function memberCallName(call: SyntaxNode): string | null {
   ) {
     return 'R6Class';
   }
-  return null;
+  return rBaseCalleeName(call);
 }
 
 /** The unnamed argument of a class-declaring call that carries its member list, and its formal. */
@@ -239,7 +376,10 @@ function positionalMemberArgument(argumentList: SyntaxNode): PositionalMembers |
 
   let found: PositionalMembers | null = null;
   const callName = argumentList.parent ? memberCallName(argumentList.parent) : null;
-  const shape = callName === null ? undefined : MEMBER_FORMAL[callName];
+  const shape =
+    callName === null || !Object.hasOwn(MEMBER_FORMAL, callName)
+      ? undefined
+      : MEMBER_FORMAL[callName];
   if (shape !== undefined) {
     const matched = getRMatchedArgument(argumentList, shape.formals, shape.members);
     // A named argument that spells the formal is the named form, read where it always was.
@@ -314,10 +454,20 @@ function spellsAttachChangingArgument(argumentList: SyntaxNode): boolean {
  * definition, given the call's first `formal`.
  */
 export function isRNamingArgument(argument: SyntaxNode, formal: string): boolean {
-  const ownName = argument.childForFieldName('name');
-  if (ownName !== null) return argumentNameText(ownName) === formal;
   const argumentList = argument.parent;
   if (argumentList === null) return false;
+  // The methods-package calls are matched as R matches them, abbreviated names included.
+  const call = argumentList.type === 'arguments' ? argumentList.parent : null;
+  const callee = call === null ? null : rBaseCalleeName(call);
+  const formals =
+    callee === null || !Object.hasOwn(CLASS_CALL_FORMALS, callee)
+      ? undefined
+      : CLASS_CALL_FORMALS[callee];
+  if (formals !== undefined && formals[0] === formal) {
+    return getRMatchedArgument(argumentList, formals, formal)?.id === argument.id;
+  }
+  const ownName = argument.childForFieldName('name');
+  if (ownName !== null) return argumentNameText(ownName) === formal;
   return namingUnnamedArgumentId(argumentList, formal) === argument.id;
 }
 
@@ -329,6 +479,8 @@ export function isRNamingArgument(argument: SyntaxNode, formal: string): boolean
  * they are not considered here.
  */
 export function isRNonNamingArgumentCapture(captureMap: CaptureMap): boolean {
+  // `mypkg::setClass(...)` is that package's own function, not the methods one.
+  if (isRForeignQualifier(captureMap['_qual'])) return true;
   // A member of a list passed by position: kept only when that argument is the member list.
   const positional = captureMap['_positional'];
   if (positional !== undefined) return rPositionalMemberFormal(positional) === null;
@@ -368,6 +520,7 @@ const SCOPE_CALLEE_CAPTURES: ReadonlySet<string> = new Set(['_s4_decl', '_srcfn'
  * every such argument; the emitter drops these matches.
  */
 export function isRNonNamingScopeMatch(captures: readonly RawCapture[]): boolean {
+  if (isRForeignQualifier(captures.find((c) => c.name === '_qual')?.node)) return true;
   // A method in a list passed by position: kept only when that argument is the member list.
   const positional = captures.find((c) => c.name === '_positional');
   if (positional !== undefined) return rPositionalMemberFormal(positional.node) === null;

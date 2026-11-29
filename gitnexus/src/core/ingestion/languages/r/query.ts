@@ -93,6 +93,7 @@
 import Parser from 'tree-sitter';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { getLanguageGrammar } from '../../../tree-sitter/parser-loader.js';
+import { rCalleePattern } from './naming-argument.js';
 
 /**
  * Exported for `value-ref-dispatchability.test.ts`-style whole-query readers.
@@ -128,7 +129,7 @@ export const R_SCOPE_QUERY = `
 
 ;; S4/R5 class (setClass(...) / setRefClass(...)) — scope spans the whole call.
 (call
-  function: (identifier) @_s4_scope
+  function: ${rCalleePattern('_s4_scope')}
   (#match? @_s4_scope "^(setClass|setRefClass)$")) @scope.class
 
 ;; Braces that R evaluates in an environment of their own (\`local({...})\`, \`with(data, {...})\`,
@@ -196,7 +197,7 @@ export const R_SCOPE_QUERY = `
     (#match? @_r6bare_decl "^R6Class$"))) @declaration.class
 
 (call
-  function: (identifier) @_s4_decl
+  function: ${rCalleePattern('_s4_decl')}
   (#match? @_s4_decl "^(setClass|setRefClass)$")
   arguments: (arguments
     (argument
@@ -290,7 +291,7 @@ export const R_SCOPE_QUERY = `
 ;; or not, so \`setRefClass("A", methods = list(...))\` defines them like
 ;; \`A <- setRefClass(...)\`.
 (call
-  function: (identifier) @_refFn_m
+  function: ${rCalleePattern('_refFn_m')}
   (#match? @_refFn_m "^setRefClass$")
   arguments: (arguments
     (argument
@@ -320,7 +321,7 @@ export const R_SCOPE_QUERY = `
 
 ;; source("path.R") — side-effect: establishes a file dependency, binds no name.
 (call
-  function: (identifier) @_srcfn
+  function: ${rCalleePattern('_srcfn')}
   (#match? @_srcfn "^source$")
   arguments: (arguments
     (argument
@@ -329,7 +330,7 @@ export const R_SCOPE_QUERY = `
 ;; library("pkg") / require("pkg") — wildcard: the exported names of the
 ;; named local package become visible (rScopeResolver.expandsWildcardTo).
 (call
-  function: (identifier) @_libfn
+  function: ${rCalleePattern('_libfn')}
   (#match? @_libfn "^(library|require)$")
   arguments: (arguments
     (argument
@@ -378,7 +379,7 @@ export const R_SCOPE_QUERY = `
 ;; ── References — heritage: S4 contains= (single parent, incl. "VIRTUAL") ──
 
 (call
-  function: (identifier) @_s4h1
+  function: ${rCalleePattern('_s4h1')}
   (#match? @_s4h1 "^(setClass|setRefClass)$")
   arguments: (arguments
     (argument
@@ -390,7 +391,7 @@ export const R_SCOPE_QUERY = `
 ;; ── References — heritage: S4 contains=c(...) (multiple parents) ──────────
 
 (call
-  function: (identifier) @_s4h2
+  function: ${rCalleePattern('_s4h2')}
   (#match? @_s4h2 "^(setClass|setRefClass)$")
   arguments: (arguments
     (argument

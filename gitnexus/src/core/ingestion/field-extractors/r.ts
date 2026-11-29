@@ -20,6 +20,7 @@ import { isR6ClassCall } from '../languages/r/r6-self.js';
 import {
   isRNamingArgument,
   rArgumentName,
+  rBaseCalleeName,
   rPositionalMemberFormal,
 } from '../languages/r/naming-argument.js';
 import type {
@@ -247,11 +248,10 @@ function isR6Class(node: SyntaxNode): boolean {
   return rhs !== null && isR6ClassCall(rhs);
 }
 
-/** Check if a call node is setClass() or setRefClass(). */
+/** Check if a call node is setClass() or setRefClass(), bare or `methods::`-qualified. */
 function isS4Class(node: SyntaxNode): boolean {
-  if (node.type !== 'call') return false;
-  const fn = node.childForFieldName('function');
-  return fn?.type === 'identifier' && (fn.text === 'setClass' || fn.text === 'setRefClass');
+  const callee = rBaseCalleeName(node);
+  return callee === 'setClass' || callee === 'setRefClass';
 }
 
 /** Infer a basic type from an R6 field default value. */

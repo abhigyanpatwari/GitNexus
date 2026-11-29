@@ -78,8 +78,18 @@ describe('R positional member formal', () => {
     ]);
   });
 
-  it('binds nothing when an abbreviation may take the formal', () => {
+  it('binds a member list to the position an abbreviated name leaves free', () => {
+    // `rep` abbreviates `representation` (named form, not read), so the list falls to `prototype`.
     expect(formals('setClass("A", rep = 1, list(y = 1))', 'setClass')).toEqual([null, null]);
+    // `proto` abbreviates `prototype`, so the list is the second formal, `representation`.
+    expect(formals('setClass("A", proto = 1, list(y = 1))', 'setClass')).toEqual([
+      null,
+      'representation',
+    ]);
+  });
+
+  it('binds nothing when an abbreviation fits two formals', () => {
+    expect(formals('setClass("A", p = 1, list(y = 1))', 'setClass')).toEqual([null, null]);
   });
 
   it('is null for other calls', () => {

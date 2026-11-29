@@ -333,17 +333,32 @@ describe('R naming argument: a later Class = retracts an earlier unnamed argumen
 });
 
 /**
- * docs/languages/r-provider.md, "Limits": argument matching does not model partial
- * argument names, and members are read from the named forms and from the second unnamed
- * argument only. These pin the documented gaps so a change in either direction is deliberate.
+ * docs/languages/r-provider.md, "Limits": a class-defining call is matched as R matches it, with
+ * an unambiguous abbreviation of a formal name taking the formal (`Cla = "D"` is `Class`), and
+ * members are read from the named forms and from the second unnamed argument only.
  */
-describe('R_QUERIES: documented argument-matching limits', () => {
+describe('R_QUERIES: argument matching of the class-defining calls', () => {
   it.each([
-    ['setClass', 'setClass(Cla = "D")'],
-    ['setRefClass', 'setRefClass(Cla = "A")'],
-    ['setClass with a positional argument', 'setClass(Cl = "A", "B")'],
-    ['setRefClass after a positional argument', 'setRefClass("B", `Cl` = "A")'],
-  ])('does not recognise a partial argument name in %s', (_label, source) => {
+    ['setClass', 'setClass(Cla = "D")', 'definition.class:D'],
+    ['setRefClass', 'setRefClass(Cla = "A")', 'definition.class:A'],
+    ['setClass with a positional argument', 'setClass(Cl = "A", "B")', 'definition.class:A'],
+    [
+      'setRefClass after a positional argument',
+      'setRefClass("B", `Cl` = "A")',
+      'definition.class:A',
+    ],
+    ['setClass with the capital alone', 'setClass(C = "A")', 'definition.class:A'],
+  ])('recognises an unambiguous abbreviation in %s', (_label, source, expected) => {
+    expect(definitions(source)).toEqual([expected]);
+  });
+
+  it.each([
+    ['a prefix of two formals (prototype, package)', 'setClass(p = "A")'],
+    ['a prefix of the contains formal alone', 'setClass(c = "A")'],
+    ['a prefix of another formal', 'setClass(co = "A")'],
+    ['two names abbreviating one formal', 'setClass(Cla = "A", Cl = "B")'],
+    ['a prefix of two formals with a positional name', 'setClass(s = "x", "A")'],
+  ])('names no class for %s', (_label, source) => {
     expect(definitions(source)).toEqual([]);
   });
 
@@ -392,14 +407,12 @@ describe('R_QUERIES: documented argument-matching limits', () => {
 });
 
 /**
- * Documented limit (docs/languages/r-provider.md, Known limitations): the S4 and
- * RefClass constructors and `setGeneric` / `setMethod` are recognised only as a bare
- * identifier callee. A namespace-qualified call (`methods::setClass(...)`) has a
- * `namespace_operator` callee, so it creates no class, slot, generic or method, in the
- * query and in the field and method extractors alike. `R6::R6Class` is supported.
- * Each case is paired with its unqualified positive control.
+ * The S4 and RefClass constructors and `setGeneric` / `setMethod` are recognised as a bare
+ * callee and as `methods::` / `base::` qualified, in the query and in the field and method
+ * extractors alike. A function of another package that shares a name (`mypkg::setClass`) is not
+ * the methods one. Each case is paired with its unqualified control.
  */
-describe('R_QUERIES: namespace-qualified S4 constructors are not recognised (documented)', () => {
+describe('R_QUERIES: namespace-qualified S4 constructors', () => {
   it.each([
     [
       'setClass',
@@ -417,26 +430,34 @@ describe('R_QUERIES: namespace-qualified S4 constructors are not recognised (doc
       ['definition.function:area'],
     ],
     ['setMethod', 'setMethod("area", "Circle", function(shape) 1)', ['definition.method:area']],
-  ])('%s: bare call is recognised, methods::-qualified call is not', (name, bare, expected) => {
+  ])('%s: a methods::-qualified call gives what the bare call gives', (name, bare, expected) => {
     expect(definitions(bare)).toEqual(expected);
-    const qualified = bare.replace(name, `methods::${name}`);
-    expect(definitions(qualified)).toEqual([]);
+    expect(definitions(bare.replace(name, `methods::${name}`))).toEqual(expected);
+    expect(definitions(bare.replace(name, `base::${name}`))).toEqual(expected);
   });
 
-  it('the field and method extractors also require a bare identifier callee', () => {
+  it.each(['setClass', 'setRefClass', 'setGeneric', 'setMethod'])(
+    '%s: a call qualified with another package, or with :::, is not recognised',
+    (name) => {
+      const call = `${name}("A", "B", function(x) 1)`;
+      expect(definitions(call)).not.toEqual([]);
+      expect(definitions(`mypkg::${call}`)).toEqual([]);
+      expect(definitions(`methods:::${call}`)).toEqual([]);
+    },
+  );
+
+  it('the field and method extractors recognise the methods:: callee only', () => {
     const callOf = (source: string): Parser.SyntaxNode =>
       parseR(source).rootNode.descendantsOfType('call')[0];
     const fields = new RFieldExtractor();
-    expect(fields.isTypeDeclaration(callOf('setClass("A", slots = list(x = "numeric"))'))).toBe(
-      true,
-    );
-    expect(
-      fields.isTypeDeclaration(callOf('methods::setClass("A", slots = list(x = "numeric"))')),
-    ).toBe(false);
-    expect(getRTopLevelMethodOwnerName(callOf('setMethod("f", "A", function(x) 1)'))).toBe('A');
-    expect(getRTopLevelMethodOwnerName(callOf('methods::setMethod("f", "A", function(x) 1)'))).toBe(
-      null,
-    );
+    const slots = 'setClass("A", slots = list(x = "numeric"))';
+    expect(fields.isTypeDeclaration(callOf(slots))).toBe(true);
+    expect(fields.isTypeDeclaration(callOf(`methods::${slots}`))).toBe(true);
+    expect(fields.isTypeDeclaration(callOf(`mypkg::${slots}`))).toBe(false);
+    const method = 'setMethod("f", "A", function(x) 1)';
+    expect(getRTopLevelMethodOwnerName(callOf(method))).toBe('A');
+    expect(getRTopLevelMethodOwnerName(callOf(`methods::${method}`))).toBe('A');
+    expect(getRTopLevelMethodOwnerName(callOf(`mypkg::${method}`))).toBe(null);
   });
 
   it('R6::R6Class, by contrast, is recognised', () => {
