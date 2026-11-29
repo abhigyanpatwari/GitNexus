@@ -50,6 +50,34 @@ export interface JsFamilyScopeContextOptions {
 }
 
 /**
+ * Enqueue every sibling-language file reachable from one parsed file's
+ * imports. A target is queued only when it is scanned, belongs to the
+ * sibling language, and has not been visited yet. Kept separate from
+ * `collectJsFamilyScopeContextPaths` so the closure traversal stays
+ * under the cognitive-complexity limit (S3776).
+ */
+function enqueueSiblingTargets(
+  parsed: ParsedFile,
+  current: string,
+  resolveTargets: (targetRaw: string, fromFile: string) => readonly string[],
+  allScannedPaths: ReadonlySet<string>,
+  siblingLanguage: SupportedLanguages.TypeScript | SupportedLanguages.JavaScript,
+  visited: Set<string>,
+  queue: string[],
+): void {
+  for (const parsedImport of parsed.parsedImports) {
+    if (parsedImport.targetRaw.trim().length === 0) continue;
+    for (const targetPath of resolveTargets(parsedImport.targetRaw, current)) {
+      if (!allScannedPaths.has(targetPath)) continue;
+      if (getLanguageFromFilename(targetPath) !== siblingLanguage) continue;
+      if (visited.has(targetPath)) continue;
+      visited.add(targetPath);
+      queue.push(targetPath);
+    }
+  }
+}
+
+/**
  * Transitive import closure from `primaryFilePaths`, adding every
  * reachable file whose language is `siblingLanguage`. Files of any
  * other language are never added (their own pass owns them), and files
@@ -92,24 +120,21 @@ export function collectJsFamilyScopeContextPaths(
 
   const visited = new Set<string>(primaryFilePaths);
   const queue = [...primaryFilePaths];
-  // Index traversal instead of shift(): the queue only grows, so the head
-  // index converges once every reachable file has been visited.
-  for (let head = 0; head < queue.length; head++) {
-    const current = queue[head];
-    if (current === undefined) continue;
+  // for...of reads the array length on every step, so files appended to
+  // the queue while traversing are visited in order — the same order
+  // the previous head-index loop visited them, without the O(n) shift().
+  for (const current of queue) {
     const parsed = getParsed(current);
     if (parsed === undefined) continue;
-
-    for (const parsedImport of parsed.parsedImports) {
-      if (parsedImport.targetRaw.trim().length === 0) continue;
-      for (const targetPath of resolveTargets(parsedImport.targetRaw, current)) {
-        if (!allScannedPaths.has(targetPath)) continue;
-        if (getLanguageFromFilename(targetPath) !== siblingLanguage) continue;
-        if (visited.has(targetPath)) continue;
-        visited.add(targetPath);
-        queue.push(targetPath);
-      }
-    }
+    enqueueSiblingTargets(
+      parsed,
+      current,
+      resolveTargets,
+      allScannedPaths,
+      siblingLanguage,
+      visited,
+      queue,
+    );
   }
 
   return visited;
