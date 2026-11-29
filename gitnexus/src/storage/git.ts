@@ -95,9 +95,16 @@ const listHiddenIndexPaths = (repoPath: string): string[] => {
  * Porcelain `??` only: modified/staged tracked paths are out of scope. Used by
  * `detect_changes` scope `all` so a tracked-vs-HEAD clean result can still name
  * untracked sources that Git's `diff HEAD` never sees (#4177).
+ *
+ * `repoPath` may be any directory inside the checkout (including a nested path
+ * accepted as `detect_changes.worktree`). Status `-- .` is cwd-relative, so
+ * this always runs from the worktree toplevel from {@link getGitRoot}; otherwise
+ * a root-level untracked source would be invisible from a nested cwd (#4183).
  */
 export const listUntrackedPaths = (repoPath: string): string[] | null => {
   try {
+    const root = getGitRoot(repoPath);
+    if (!root) return null;
     const out = execFileSync(
       'git',
       [
@@ -109,7 +116,7 @@ export const listUntrackedPaths = (repoPath: string): string[] | null => {
         '.',
         ...GITNEXUS_MANAGED_PATH_EXCLUDES,
       ],
-      { cwd: repoPath, windowsHide: true, ...gitPathListExec },
+      { cwd: root, windowsHide: true, ...gitPathListExec },
     );
     const paths = new Set<string>();
     for (const record of out.split('\0')) {

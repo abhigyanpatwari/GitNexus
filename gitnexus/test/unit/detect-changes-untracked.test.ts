@@ -107,4 +107,21 @@ describe('detect_changes scope all — untracked source omission (#4177)', () =>
     expect(result.omitted_untracked_sources).toBeUndefined();
     expect(result.summary.message).toMatch(/Could not list untracked sources/);
   });
+
+  it('still names root-level untracked sources when worktree is a nested path', async () => {
+    const nested = path.join(repoDir, 'src');
+    mkdirSync(nested, { recursive: true });
+    writeFileSync(path.join(repoDir, 'extra.ts'), 'export function added() { return 1; }\n');
+
+    const result = (await backend.callTool('detect_changes', {
+      ...params,
+      worktree: nested,
+    })) as {
+      summary: { message?: string };
+      omitted_untracked_sources?: string[];
+    };
+
+    expect(result.omitted_untracked_sources).toEqual(['extra.ts']);
+    expect(result.summary.message).toMatch(/No tracked changes vs HEAD/);
+  });
 });

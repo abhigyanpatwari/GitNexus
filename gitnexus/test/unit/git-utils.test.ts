@@ -999,6 +999,27 @@ describe('listUntrackedPaths', () => {
       fs.rmSync(dir, { recursive: true, force: true });
     }
   });
+
+  it('lists root-level untracked paths when called from a nested directory', async () => {
+    const { listUntrackedPaths } = await import('../../src/storage/git.js');
+    const repo = makeIsolatedGitRepo();
+    try {
+      fs.writeFileSync(path.join(repo, 'README.md'), 'hi');
+      execFileSync(gitExecutable, ['add', '--', 'README.md'], { cwd: repo, stdio: 'ignore' });
+      execFileSync(gitExecutable, ['commit', '-q', '-m', 'init'], {
+        cwd: repo,
+        stdio: 'ignore',
+      });
+      const nested = path.join(repo, 'pkg', 'inner');
+      fs.mkdirSync(nested, { recursive: true });
+      fs.writeFileSync(path.join(repo, 'extra.ts'), 'export const n = 1;\n');
+
+      // Status `-- .` from `nested` alone would miss `extra.ts` at the root.
+      expect(listUntrackedPaths(nested)).toEqual(['extra.ts']);
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('listWorkingTreeDirtyPaths', () => {
