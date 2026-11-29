@@ -150,6 +150,7 @@ export function selectScopeSourcePathsToRead(
   resolutionConfig?: unknown,
 ): string[] {
   const hasPostExtractHooks =
+    provider.collectScopeContextPaths !== undefined ||
     provider.populateWorkspaceOwners !== undefined ||
     provider.populateWorkspaceReferences !== undefined ||
     provider.populateNamespaceSiblings !== undefined ||
@@ -273,10 +274,12 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
       NonNullable<ReturnType<typeof getLanguageFromFilename>>,
       (typeof scannedFiles)[number][]
     >();
+    const fileLanguage = (filePath: string) =>
+      contentLanguageByPath.has(filePath)
+        ? (contentLanguageByPath.get(filePath) ?? null)
+        : getLanguageFromFilename(filePath);
     for (const f of scannedFiles) {
-      const fileLang = contentLanguageByPath.has(f.path)
-        ? (contentLanguageByPath.get(f.path) ?? null)
-        : getLanguageFromFilename(f.path);
+      const fileLang = fileLanguage(f.path);
       if (fileLang === null) continue;
       // Tree-sitter providers require an available grammar. Standalone regex
       // providers deliberately have none and re-extract on the main thread.
@@ -404,97 +407,46 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
             ? await provider.loadResolutionConfig(ctx.repoPath)
             : undefined;
 
-        // Some languages (e.g. Vue) expand their file universe beyond the
-        // primary-language files via the `collectScopeContextPaths` hook.
-        // The hook receives raw source contents of the primary files so it
-        // can trace import closures without a second tree-sitter parse.
-        //
-        // To avoid reading primary files twice (once for the hook, once for
-        // the resolution pass), we read them upfront and merge with the
-        // extra context paths the hook may add.
-        // Stream this language's pre-built ParsedFiles in from the disk store
-        // FIRST (huge-repo path). Doing it before reading source lets us skip
-        // loading content for files the store already covers — for a provider
-        // with no content-consuming hook that source is pure dead weight once
-        // extraction is served from the store (~1.5 GB on the kernel's C pass).
-        // Merged into `preExtractedByPath`; the per-language release block below
-        // evicts these again before the next language, so only one language's
-        // ParsedFiles are resident at a time.
-        const loadStoreFor = async (paths: ReadonlySet<string>): Promise<void> => {
-          if (!parsedFileStorePath || provider.languageProvider.parseStrategy === 'standalone')
-            return;
-          const fromDisk = await loadParsedFilesForPaths(parsedFileStorePath, paths);
-          for (const [fp, pf] of fromDisk) preExtractedByPath.set(fp, pf);
-        };
-
-        let scopeFilePaths: Set<string>;
-        let contents: Map<string, string>;
-        if (provider.collectScopeContextPaths !== undefined) {
-          // Context hooks consume worker facts too. Load primary records before
-          // the hook, or a disk-backed run needlessly re-extracts those files.
-          await loadStoreFor(new Set(primaryFilePaths));
-          // Context-expanding providers (e.g. Vue) need every primary file's
-          // source up front for the closure hook, so load it all.
-          let entryFileContents = await readFileContents(ctx.repoPath, primaryFilePaths);
-          scopeFilePaths = provider.collectScopeContextPaths({
-            primaryFilePaths,
-            preExtractedByPath,
-            entryFileContents,
-            allScannedPaths,
-            resolutionConfig,
-          });
-          // The hook can only trace through files it can read — a ParsedFile
-          // in `preExtractedByPath` or source in `entryFileContents`. A file
-          // the hook just discovered (e.g. a re-export barrel in the sibling
-          // language) satisfies neither yet: its disk record has not been
-          // loaded and its source has not been read, so the closure would
-          // stop at the barrel and never reach the file it re-exports
-          // (#4252). Re-run the hook with each round's discoveries fed back
-          // in — their contents read, their disk records loaded — until the
-          // set stops growing. Each non-terminal round reads at least one
-          // previously-unread file, so the loop is bounded by the scanned
-          // file count, and it only ever reads/loads files the closure
-          // actually reached (a huge repo pays for its reachable closure,
-          // not the whole sibling language). The hook stays a pure function
-          // of its inputs, so re-invocation is safe.
-          for (;;) {
-            const extraPaths = [...scopeFilePaths].filter((p) => !entryFileContents.has(p));
-            if (extraPaths.length === 0) break;
-            const extraContents = await readFileContents(ctx.repoPath, extraPaths);
-            await loadStoreFor(new Set(extraPaths));
-            entryFileContents = new Map([...entryFileContents, ...extraContents]);
-            const nextPaths = provider.collectScopeContextPaths({
-              primaryFilePaths,
-              preExtractedByPath,
-              entryFileContents,
-              allScannedPaths,
-              resolutionConfig,
-            });
-            // Stop only when the set itself is unchanged (not merely the
-            // same size — a hook could swap members); the next round would
-            // find no unread paths and break anyway.
-            if (
-              nextPaths.size === scopeFilePaths.size &&
-              [...nextPaths].every((p) => scopeFilePaths.has(p))
-            ) {
-              break;
-            }
-            scopeFilePaths = nextPaths;
+        // Load stored facts before applying the provider's source-read policy.
+        // Cached files may need no source text, including during context discovery.
+        const loadBatch = async (paths: Set<string>): Promise<Map<string, string>> => {
+          if (parsedFileStorePath && provider.languageProvider.parseStrategy !== 'standalone') {
+            const fromDisk = await loadParsedFilesForPaths(parsedFileStorePath, paths);
+            for (const [fp, pf] of fromDisk) preExtractedByPath.set(fp, pf);
           }
-          // `entryFileContents` now holds every context file's source
-          // (primaries plus each round's discoveries); reuse it as the
-          // pass's contents map instead of re-reading.
-          contents = entryFileContents;
-        } else {
-          scopeFilePaths = new Set(primaryFilePaths);
-          await loadStoreFor(scopeFilePaths);
           const pathsToRead = selectScopeSourcePathsToRead(
             provider,
-            primaryFilePaths,
+            [...paths],
             preExtractedByPath,
             resolutionConfig,
           );
-          contents = await readFileContents(ctx.repoPath, pathsToRead);
+          return readFileContents(ctx.repoPath, pathsToRead);
+        };
+
+        const scopeFilePaths = new Set(primaryFilePaths);
+        const contents = await loadBatch(scopeFilePaths);
+        let batch = primaryFilePaths;
+        let batchContents = contents;
+        while (provider.collectScopeContextPaths !== undefined) {
+          // Expose only this batch's inputs. A cycle or a deep re-export chain
+          // must not cause a provider to walk already expanded files again.
+          const batchParsed = new Map<string, ParsedFile>();
+          for (const fp of batch) {
+            const parsed = preExtractedByPath.get(fp);
+            if (parsed !== undefined) batchParsed.set(fp, parsed);
+          }
+          const reachable = provider.collectScopeContextPaths({
+            primaryFilePaths: batch,
+            preExtractedByPath: batchParsed,
+            entryFileContents: batchContents,
+            allScannedPaths,
+            resolutionConfig,
+          });
+          batch = [...reachable].filter((fp) => !scopeFilePaths.has(fp));
+          if (batch.length === 0) break;
+          for (const fp of batch) scopeFilePaths.add(fp);
+          batchContents = await loadBatch(new Set(batch));
+          for (const [fp, source] of batchContents) contents.set(fp, source);
         }
         const filePaths = [...scopeFilePaths];
         const files: { path: string; content: string }[] = [];
@@ -543,6 +495,13 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
             prebuiltPropertyNameIndex: sharedPropertyNameIndex,
             prebuiltFunctionNodeIndex: sharedFnNodeIndex,
             preExtractedParsedFiles: preExtractedByPath,
+            sourceResolverForFile:
+              provider.collectScopeContextPaths === undefined
+                ? undefined
+                : (fp) => {
+                    const sourceLanguage = fileLanguage(fp);
+                    return sourceLanguage === null ? undefined : SCOPE_RESOLVERS.get(sourceLanguage);
+                  },
             scopeIndexStorePath: parsedFileStorePath,
             // CFG/PDG emission (#2081 M1) — opt-in; off ⇒ byte-identical graph.
             pdg: ctx.options?.pdg === true,
