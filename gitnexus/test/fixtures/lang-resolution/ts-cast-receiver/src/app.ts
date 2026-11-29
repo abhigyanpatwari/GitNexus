@@ -1,3 +1,4 @@
+import { Other } from './other';
 import { User } from './user';
 import { Repo } from './repo';
 // `as` cast on an untyped value: the cast names the receiver's type.
@@ -33,4 +34,9 @@ export function typeParameter<T>(u: User): boolean {
 export function knownConstruction(): boolean {
   const u = new User();
   return (u as unknown as Repo).save();
+}
+// An inline construction stays what it was constructed as. Other.save is declared
+// so a wrong edge to it is visible.
+export function inlineConstruction(): boolean {
+  return (new Repo() as unknown as Other).save();
 }

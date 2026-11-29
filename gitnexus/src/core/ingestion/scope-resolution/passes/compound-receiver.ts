@@ -1297,6 +1297,25 @@ export function resolveCompoundReceiverClass(
     // resolution — the cast narrows the receiver's declared type, so
     // resolve to the CAST type, not the underlying expression's type.
     const assertionCasts = options.castsAreTypeAssertions === true;
+    // An inline construction (`new Repo() as unknown as Other`) is certain evidence of
+    // the runtime class, so the assertion never overrides it.
+    const keyword = options.constructionSyntax?.keyword;
+    if (
+      assertionCasts &&
+      stripped.castType !== undefined &&
+      keyword !== undefined &&
+      new RegExp(`^${escapeForRegExp(keyword)}\\s+`).test(workingText)
+    ) {
+      const built = resolveCompoundReceiverClass(
+        workingText,
+        inScope,
+        scopes,
+        index,
+        options,
+        depth + 1,
+      );
+      if (built !== undefined) return built;
+    }
     // A type assertion cannot change what a value was constructed as. Keep the
     // construction evidence and ignore the conflicting assertion.
     const constructedAs =

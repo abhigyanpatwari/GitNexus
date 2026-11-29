@@ -1750,6 +1750,12 @@ describe('TypeScript cast receivers', () => {
   it('keeps a receiver known to be constructed as User when asserted as Repo', () => {
     expect(saveTarget('knownConstruction')).toBe('src/user.ts');
   });
+  it('keeps an inline construction as Repo when asserted as Other', () => {
+    const saves = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'inlineConstruction' && c.target === 'save',
+    );
+    expect(saves.map((c) => c.targetFilePath)).toEqual(['src/repo.ts']);
+  });
   it('resolves nothing when a field constructed as User is asserted as Repo', () => {
     expect(saveTarget('knownField')).toBeUndefined();
   });
