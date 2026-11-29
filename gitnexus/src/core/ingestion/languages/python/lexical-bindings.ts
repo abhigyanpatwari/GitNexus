@@ -319,6 +319,7 @@ export function applyPythonLexicalBindings(
     }
     return env;
   };
+  const globalWrites = new Set<string>();
   for (const env of environments) {
     for (const [name, redirect] of env.directives)
       env.claims.push({
@@ -352,8 +353,15 @@ export function applyPythonLexicalBindings(
     const redirected = owner !== event.env;
     if (redirected)
       event.env.claims.push({ ...claim, redirect: event.env.directives.get(event.name) });
+    // A `global` write from a nested scope rebinds the module variable. Hoisting
+    // its blocked claim keeps an ordered module binding selectable (the write
+    // names the same variable) while a name only that write introduces stays
+    // blocked. Its inferred value type is withheld below.
     const ownerClaim: NameClaim =
-      redirected && !event.declaration ? { ...claim, kind: 'blocked' } : claim;
+      redirected && !event.declaration
+        ? { ...claim, kind: 'blocked', ...(owner === module ? { hoisted: true } : {}) }
+        : claim;
+    if (redirected && !event.declaration && owner === module) globalWrites.add(event.name);
     owner.claims.push(ownerClaim);
     if (event.declaration && !event.conditional) definiteDeclarations.add(ownerClaim);
     if (event.identity) {
@@ -396,6 +404,14 @@ export function applyPythonLexicalBindings(
   });
   const out = matches
     .filter((match) => {
+      // Any function may have rebound a `global`-written module variable, so
+      // no single assignment proves its value type. Annotations still apply.
+      const inferred = match['@type-binding.constructor'] ?? match['@type-binding.alias'];
+      const typeName = match['@type-binding.name']?.text;
+      if (inferred && typeName !== undefined && globalWrites.has(typeName)) {
+        const site = byRange.get(key(inferred.range));
+        if (site && ownerFor(environmentAt(site), typeName) === module) return false;
+      }
       const declaration = match['@declaration.variable'];
       const node = declaration && byRange.get(key(declaration.range));
       const name = match['@declaration.name']?.text;
