@@ -16,3 +16,7 @@ export function viaCommentedParens(user: User): boolean {
 export function viaTrailingComment(repo: Repo | null): boolean {
   return (repo! /* checked above */).save();
 }
+// A non-null assertion mixed with several levels of parentheses.
+export function viaNested(repo: Repo | null): boolean {
+  return ((((/* checked */ repo)!))).save();
+}
