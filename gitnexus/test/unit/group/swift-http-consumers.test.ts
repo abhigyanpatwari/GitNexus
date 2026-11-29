@@ -118,6 +118,39 @@ describeSwift('Swift HTTP consumer plugin (#1677)', () => {
     ).toEqual([{ method: '*', path: '/api/x', framework: 'swift-request' }]);
   });
 
+  it('decodes Swift escapes so an escaped static path is not a placeholder', () => {
+    expect(
+      scan(`
+        _ = try await client.get("/api/\\u{75}sers")
+        _ = try await client.get(path: "/api/users/\\(id)/\\u{6F}rders")
+        _ = try await client.get("/api/a\\\\b")
+        _ = try await client.get("/api/\\u{110000}")
+      `),
+    ).toEqual([
+      { method: 'GET', path: '/api/users', framework: 'swift-wrapper' },
+      { method: 'GET', path: '/api/users/${p}/orders', framework: 'swift-wrapper' },
+      { method: 'GET', path: '/api/a\\b', framework: 'swift-wrapper' },
+    ]);
+  });
+
+  it('requires an HTTP-client receiver, not just a verb-named method', () => {
+    expect(
+      scan(`
+        _ = cache.get("/api/users")
+        _ = store.post(path: "/api/users")
+        _ = queue.delete(url: "https://api.example.com/v1/items")
+        _ = dataLoader.request("/api/users", method: .get)
+        _ = try await self.apiClient.get("/api/users")
+        _ = try await NetworkManager.shared.put("/api/users")
+        _ = try await httpService.patch(path: "/api/users")
+      `),
+    ).toEqual([
+      { method: 'GET', path: '/api/users', framework: 'swift-wrapper' },
+      { method: 'PUT', path: '/api/users', framework: 'swift-wrapper' },
+      { method: 'PATCH', path: '/api/users', framework: 'swift-wrapper' },
+    ]);
+  });
+
   it('ignores calls whose literal is not a URL path, and non-literal paths', () => {
     expect(
       scan(`
@@ -135,7 +168,7 @@ describeSwift('Swift HTTP consumer plugin (#1677)', () => {
 
   it('reports the call-site line, not the line of a wrapped path argument', () => {
     const tree = parser.parse(
-      'func a() {}\nfunc b() async throws {\n  _ = try await c.post(\n    path: "/x",\n    body: d\n  )\n}\n',
+      'func a() {}\nfunc b() async throws {\n  _ = try await client.post(\n    path: "/x",\n    body: d\n  )\n}\n',
     );
     expect(plugin().scan(tree)[0].line).toBe(3);
   });

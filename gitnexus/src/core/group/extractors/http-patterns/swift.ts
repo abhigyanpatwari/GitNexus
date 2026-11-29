@@ -31,10 +31,17 @@ import type { HttpDetection, HttpLanguagePlugin } from './types.js';
  * form the orchestrator's consumer-path normalizer already folds into
  * `{param}` (and strips when it is a leading base-URL prefix).
  *
- * Because `get`/`post`/`request` are common method names, a detection is
- * emitted only when the literal looks like a URL path: it starts with
- * `/`, `http(s)://`, or an interpolated base followed by `/`. That keeps
- * `cache.get("userKey")` and similar out.
+ * Escapes (`\u{75}`, `\"`, `\\`, ...) are decoded to the characters they
+ * denote first, so `"/api/\u{75}sers"` is the static path `/api/users`
+ * rather than a `{param}`-looking segment.
+ *
+ * Because `get`/`post`/`request` are common method names, a detection needs
+ * two pieces of evidence:
+ *   - the receiver's name says HTTP client (`client`, `api`, `http`,
+ *     `network`, `session`, Alamofire / `AF`), so `cache.get("/api/users")`
+ *     is not mistaken for a request;
+ *   - the literal looks like a URL path: it starts with `/` (not `//`),
+ *     `http(s)://`, or an interpolated base followed by a single `/`.
  *
  * Out of scope (needs data-flow the source scan does not have):
  *   - `var request = URLRequest(url: ...); request.httpMethod = "POST"`
@@ -76,6 +83,32 @@ const PATH_LABELS = new Set(['path', 'url']);
 /** Receivers known to be Alamofire's global session, whose `request` defaults to GET. */
 const ALAMOFIRE_RECEIVERS = new Set(['AF', 'Alamofire.AF']);
 
+// ponytail: name heuristic, the source scan has no receiver types. A client
+// named off-pattern (`backend.get(...)`) is missed; resolving the receiver's
+// declared type through the graph would lift that ceiling.
+const HTTP_RECEIVER_RE = /client|api|http|network|session|alamofire|^AF$/i;
+
+/** Swift escapes other than `\u{...}`; a Map so no inherited keys match. */
+const SIMPLE_ESCAPES = new Map([
+  ['\\0', '\0'],
+  ['\\\\', '\\'],
+  ['\\t', '\t'],
+  ['\\n', '\n'],
+  ['\\r', '\r'],
+  ['\\"', '"'],
+  ["\\'", "'"],
+]);
+
+/** The character a `str_escaped_char` denotes, or null if it is not valid Swift. */
+function decodeSwiftEscape(text: string): string | null {
+  const unicode = /^\\u\{([0-9a-fA-F]{1,8})\}$/.exec(text);
+  if (unicode) {
+    const codePoint = parseInt(unicode[1], 16);
+    return codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : null;
+  }
+  return SIMPLE_ESCAPES.get(text) ?? null;
+}
+
 const CALL_PATTERNS = Swift
   ? compilePatterns({
       name: 'swift-http-calls',
@@ -101,16 +134,24 @@ function argLabel(arg: Parser.SyntaxNode): string | null {
 }
 
 /**
- * Text of a single-line string literal with each `\(expr)` replaced by a
- * `${expr}` placeholder. Null for anything that is not a plain
- * `line_string_literal` (variables, concatenations, multi-line strings).
+ * Value of a single-line string literal, with escapes decoded and each
+ * `\(expr)` replaced by a `${expr}` placeholder. Null for anything that is
+ * not a plain `line_string_literal` (variables, concatenations, multi-line
+ * strings) or that holds an invalid escape.
  */
 function swiftStringLiteral(node: Parser.SyntaxNode | null | undefined): string | null {
   if (!node || node.type !== 'line_string_literal') return null;
   let out = '';
   for (const part of node.namedChildren) {
-    if (part.type === 'interpolated_expression') out += '${p}';
-    else out += part.text;
+    if (part.type === 'interpolated_expression') {
+      out += '${p}';
+    } else if (part.type === 'str_escaped_char') {
+      const ch = decodeSwiftEscape(part.text);
+      if (ch === null) return null;
+      out += ch;
+    } else {
+      out += part.text;
+    }
   }
   return out;
 }
@@ -148,6 +189,7 @@ export const SWIFT_HTTP_PLUGIN: HttpLanguagePlugin | null =
             if (!fn || !argsNode) continue;
             const args = argsNode.namedChildren.filter((n) => n.type === 'value_argument');
             if (args.length === 0) continue;
+            if (!HTTP_RECEIVER_RE.test(match.captures.recv?.text ?? '')) continue;
 
             let method: string;
             let framework: string;
