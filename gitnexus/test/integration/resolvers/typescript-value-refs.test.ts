@@ -33,6 +33,7 @@ function edgesFrom(edges: RelEdge[], sourceFile: string): RelEdge[] {
 
 const VALUE_REF_REASON = 'scope-resolution: value-ref';
 const DISPATCH_REASON = 'property-dispatch';
+const HALF_CAP_PLUS_ONE = Math.floor(MAX_PROPERTY_DISPATCH_FANOUT / 2) + 1;
 
 describe('value-position function references (#2437)', () => {
   let repoDir: string;
@@ -442,6 +443,21 @@ export function useJsLocal() { return jsApi.getJsLocal(1); }
 import { bulk } from './bulk';
 export function callBulk() { bulk.common(); }
 `,
+      // Object-literal and owner registrations under one key, each under the
+      // cap but over it together at the call.
+      'src/mixed.ts': [
+        ...Array.from(
+          { length: HALF_CAP_PLUS_ONE },
+          (_, i) => `function lit${i}(): void {}\nexport const lit${i}Holder = { mixed: lit${i} };`,
+        ),
+        ...Array.from({ length: HALF_CAP_PLUS_ONE }, (_, i) => `function own${i}(): void {}`),
+        'export const combo: any = {};',
+        ...Array.from({ length: HALF_CAP_PLUS_ONE }, (_, i) => `combo.mixed = own${i};`),
+      ].join('\n'),
+      'src/mixed-use.ts': `
+import { combo } from './mixed';
+export function callMixed() { combo.mixed(); }
+`,
     });
     const result = await runPipelineFromRepo(repoDir, () => {}, {});
     calls = getRelationships(result, 'CALLS');
@@ -478,6 +494,10 @@ export function callBulk() { bulk.common(); }
 
   it('applies the fan-out cap to one owner with too many functions under a key', () => {
     expect(calls.filter((c) => c.source === 'callBulk')).toEqual([]);
+  });
+
+  it('applies the fan-out cap to object-literal and owner registrations combined', () => {
+    expect(calls.filter((c) => c.source === 'callMixed')).toEqual([]);
   });
 
   it('emits nothing for a non-callable assigned value', () => {

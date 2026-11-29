@@ -515,13 +515,14 @@ export function emitPropertyDispatchCalls(
 
   // Sweep 2 — synthesize CALLS from member-call sites through registered keys.
   let callsEmitted = 0;
+  const combinedOverCap = new Set<string>();
   if (registrations.size > 0 || ownedRegistrations.size > 0) {
     for (const parsed of parsedFiles) {
       const calleeCapture: CalleeIdCaptureCtx | undefined =
         calleeIdSink !== undefined ? { sink: calleeIdSink, filePath: parsed.filePath } : undefined;
       for (const site of parsed.referenceSites) {
         if (site.kind !== 'call' || site.callForm !== 'member') continue;
-        const targets: SymbolDefinition[] = [...(registrations.get(site.name)?.values() ?? [])];
+        const targets = new Map<string, SymbolDefinition>(registrations.get(site.name));
         const byOwner = ownedRegistrations.get(site.name);
         if (byOwner !== undefined && site.explicitReceiver !== undefined) {
           const receiver = findValueBindingInScope(
@@ -530,9 +531,19 @@ export function emitPropertyDispatchCalls(
             scopes,
           );
           const owned = receiver !== undefined ? byOwner.get(receiver.nodeId) : undefined;
-          if (owned !== undefined) targets.push(...owned.values());
+          if (owned !== undefined) for (const [id, def] of owned) targets.set(id, def);
         }
-        for (const def of targets) {
+        // Each set is capped above; together they can still pass the cap at
+        // one call, so the call is dropped like an over-cap key.
+        if (targets.size > MAX_PROPERTY_DISPATCH_FANOUT) {
+          if (!combinedOverCap.has(site.name)) {
+            combinedOverCap.add(site.name);
+            skippedKeys++;
+            if (skippedKeyNames.length < 20) skippedKeyNames.push(site.name);
+          }
+          continue;
+        }
+        for (const def of targets.values()) {
           const ok = tryEmitEdge(
             graph,
             scopes,
