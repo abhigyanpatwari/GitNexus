@@ -77,7 +77,10 @@ export const HEAP_LIMIT_SOURCE_ENV = 'GITNEXUS_HEAP_LIMIT_SOURCE';
 
 export type HeapLimitSource = 'budget' | 'auto';
 
-/** An explicit `GITNEXUS_LBUG_BUFFER_POOL_SIZE` in MiB, or null when unset or invalid. */
+/**
+ * The explicit `GITNEXUS_LBUG_BUFFER_POOL_SIZE` (a byte count, as the README and
+ * `parseBufferPoolSize` define it) converted to MiB, or null when unset or invalid.
+ */
 function explicitBufferPoolMb(): number | null {
   const bytes = Number(process.env.GITNEXUS_LBUG_BUFFER_POOL_SIZE);
   return Number.isFinite(bytes) && bytes > 0 ? Math.round(bytes / (1024 * 1024)) : null;
