@@ -117,10 +117,17 @@ export function pythonCleanupWrites(root: SyntaxNode): CleanupWrites | undefined
       !(callee.member ? mutators.has(callee.member) : names.has(callee.name))
     )
       continue;
-    const args = node
-      .childForFieldName('arguments')
-      ?.namedChildren.filter((arg) => arg.type !== 'comment');
-    if (args?.[0] && args[1]) record(args[0], pythonStringLiteral(args[1]), callee);
+    const args =
+      node.childForFieldName('arguments')?.namedChildren.filter((arg) => arg.type !== 'comment') ??
+      [];
+    // A splat can supply the object or the attribute name at runtime. Keep the
+    // write and leave each argument the syntax cannot place unknown.
+    const splat = args.findIndex(
+      (arg) => arg.type === 'list_splat' || arg.type === 'dictionary_splat',
+    );
+    if (splat === 0) record(null, undefined, callee);
+    else if (splat === 1) record(args[0] ?? null, undefined, callee);
+    else if (args[0] && args[1]) record(args[0], pythonStringLiteral(args[1]), callee);
   }
   if (!writes.length) return;
   const assignments: CleanupWrites['assignments'] = [];
@@ -133,6 +140,31 @@ export function pythonCleanupWrites(root: SyntaxNode): CleanupWrites | undefined
       assignments.push({ declarationRange: span(assignment), value: rhs });
   }
   return { writes, assignments };
+}
+
+/** Move every recorded range, e.g. from an extracted notebook buffer to the
+ * file's own lines, so lexical lookup sees the same positions as the scopes. */
+export function mapCleanupWrites(
+  writes: CleanupWrites,
+  map: (range: Range) => Range,
+): CleanupWrites {
+  const move = (item: Value): Value =>
+    item.kind === 'unknown'
+      ? item
+      : item.kind === 'next'
+        ? { ...item, range: map(item.range), iterator: move(item.iterator) }
+        : { ...item, range: map(item.range) };
+  return {
+    writes: writes.writes.map((write) => ({
+      ...write,
+      receiver: move(write.receiver),
+      ...(write.callee && { callee: { ...write.callee, range: map(write.callee.range) } }),
+    })),
+    assignments: writes.assignments.map((assignment) => ({
+      declarationRange: map(assignment.declarationRange),
+      value: move(assignment.value),
+    })),
+  };
 }
 
 export function* cleanupWriteCalls(writes: CleanupWrites): Iterable<Range> {
