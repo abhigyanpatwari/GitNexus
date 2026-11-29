@@ -889,8 +889,8 @@ export interface ScopeResolver {
   // ─── Optional toggles ──────────────────────────────────────────────────────
 
   /**
-   * Source-text retention policy for post-extraction hooks that receive a
-   * `fileContents` context (`populateWorkspaceOwners`,
+   * Source-text retention policy for scope-context discovery and
+   * post-extraction hooks that receive a `fileContents` context (`populateWorkspaceOwners`,
    * `populateNamespaceSiblings`, `populateRangeBindings`, and
    * `emitPostResolutionEdges`).
    *
@@ -2326,25 +2326,17 @@ export interface ScopeResolver {
    * Optional hook to expand the set of file paths handed to the scope-
    * resolution run for this language.
    *
-   * Called once per language with:
-   *   - `primaryFilePaths`      — files whose `getLanguageFromFilename` === this
-   *                               resolver's `language` (e.g. all `.vue` files).
-   *   - `preExtractedByPath`    — ParsedFile cache from the parse phase.
-   *   - `entryFileContents`     — raw source text of the primary files.
+   * Called first for the language's primary files, then for each batch of
+   * newly discovered paths until all reachable files have been expanded:
+   *   - `primaryFilePaths`      — the paths to expand in this batch.
+   *   - `preExtractedByPath`    — stored ParsedFiles for this batch.
+   *   - `entryFileContents`     — batch source selected by the resolver's
+   *                               `postExtractSourceTextPolicy`.
    *   - `allScannedPaths`       — complete set of paths in the repository.
    *   - `resolutionConfig`      — language-specific config (tsconfig paths, …).
    *
-   * Return value: the full set of paths to include in the scope-resolution
-   * run.  May be a superset of `primaryFilePaths`.
-   *
-   * The orchestrator may call the hook again with progressively enriched
-   * inputs — newly discovered files' source in `entryFileContents` and
-   * their disk-store records in `preExtractedByPath` — until the returned
-   * set stops growing, so the hook can trace transitively through files it
-   * pulls in (e.g. a re-export barrel whose own targets only become
-   * readable after the barrel itself is discovered, #4252). Hooks must
-   * therefore be pure functions of their inputs: no I/O, no retained state
-   * across calls.
+   * Return the paths to include. The orchestrator retains previously
+   * discovered paths and loads each new path's inputs before the next call.
    *
    * Vue uses this hook to collect the transitive TS/JS import closure of
    * every `.vue` file so that cross-file imports (`import { fn } from './api'`)
