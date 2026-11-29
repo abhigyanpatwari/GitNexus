@@ -78,6 +78,25 @@ const VERB_TO_HTTP = new Map([
   ['delete', 'DELETE'],
 ]);
 
+/**
+ * Verbs a `method:` argument may name: Alamofire's `HTTPMethod` cases. Wider
+ * than VERB_TO_HTTP on purpose: an explicit `.head` must stay HEAD, since `*`
+ * would link it to providers of every verb on the path. Wrapper method NAMES
+ * stay limited to the five above (`client.options(...)` is too ambiguous).
+ */
+const METHOD_ARG_VERBS = new Set([
+  'GET',
+  'POST',
+  'PUT',
+  'PATCH',
+  'DELETE',
+  'HEAD',
+  'OPTIONS',
+  'TRACE',
+  'CONNECT',
+  'QUERY',
+]);
+
 const PATH_LABELS = new Set(['path', 'url']);
 
 /** Receivers known to be Alamofire's global session, whose `request` defaults to GET. */
@@ -162,7 +181,7 @@ function looksLikeUrlPath(s: string): boolean {
   return /^(?:\/(?!\/)|https?:\/\/|(?:\$\{p\})+\/(?!\/))/i.test(s);
 }
 
-/** `.post` / `HTTPMethod.post` / `"POST"` → `POST`; anything else → `*`. */
+/** `.post` / `HTTPMethod.head` / `"POST"` → that verb; unreadable or unknown → `*`. */
 function readMethodArg(value: Parser.SyntaxNode | null | undefined): string {
   if (!value) return '*';
   let name: string | null | undefined = null;
@@ -173,7 +192,8 @@ function readMethodArg(value: Parser.SyntaxNode | null | undefined): string {
   } else {
     name = swiftStringLiteral(value);
   }
-  return (name ? VERB_TO_HTTP.get(name.toLowerCase()) : undefined) ?? '*';
+  const upper = name?.toUpperCase();
+  return upper && METHOD_ARG_VERBS.has(upper) ? upper : '*';
 }
 
 export const SWIFT_HTTP_PLUGIN: HttpLanguagePlugin | null =

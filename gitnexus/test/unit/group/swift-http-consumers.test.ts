@@ -81,6 +81,22 @@ describeSwift('Swift HTTP consumer plugin (#1677)', () => {
     ]);
   });
 
+  it('keeps every readable method: verb, including HEAD, instead of widening to *', () => {
+    expect(
+      scan(`
+        AF.request("/v1/items", method: .head)
+        AF.request("/v1/items", method: HTTPMethod.options)
+        _ = try await client.request(method: "trace", path: "/v1/items")
+        AF.request("/v1/items", method: .custom)
+      `),
+    ).toEqual([
+      { method: 'HEAD', path: '/v1/items', framework: 'swift-request' },
+      { method: 'OPTIONS', path: '/v1/items', framework: 'swift-request' },
+      { method: 'TRACE', path: '/v1/items', framework: 'swift-request' },
+      { method: '*', path: '/v1/items', framework: 'swift-request' },
+    ]);
+  });
+
   it('defaults request to GET only on Alamofire AF, not on arbitrary wrappers', () => {
     expect(
       scan(`
