@@ -239,6 +239,21 @@ view('a.unaliased');
     ]);
   });
 
+  it('decodes escaped static view names as PHP does, but not interpolation', () => {
+    expect(
+      extract(String.raw`<?php
+view("admin.users");
+view("admin\x2eusers");
+view("admin\056users");
+view("admin\u{2E}users");
+view('admin\x2eusers');
+view("admin\q");
+view("admin{$sep}users");
+view("admin$sep");
+`).map((c) => c.viewName),
+    ).toEqual(['admin.users', 'admin.users', 'admin.users', 'admin.users']);
+  });
+
   it('skips names built at runtime and package views', () => {
     expect(
       extract(`<?php

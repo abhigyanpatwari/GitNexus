@@ -33,6 +33,12 @@ class PostController
         return render('posts.row', ['post' => $post]);
     }
 
+    public function escaped()
+    {
+        // "\x2e" is ".": PHP evaluates this to the static name posts.empty.
+        return view("posts\x2eempty");
+    }
+
     public function dynamic(string $name)
     {
         return view($name);

@@ -41,6 +41,8 @@ export const bladePhase: PipelinePhase<BladeOutput> = {
     const { scannedFiles, allPathSet } = getPhaseOutput<StructureOutput>(deps, 'structure');
 
     const bladePaths = scannedFiles.map((f) => f.path).filter((p) => isBladeTemplateFilename(p));
+    // Render links also need a template: a view name only ever resolves to a
+    // scanned `.blade.php` file, so with none there is nothing to link.
     if (bladePaths.length === 0) return { links: 0, renderLinks: 0 };
 
     const contents = await readFileContents(ctx.repoPath, bladePaths);

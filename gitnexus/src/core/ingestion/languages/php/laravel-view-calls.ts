@@ -213,16 +213,64 @@ const positionalArguments = (call: SyntaxNode): SyntaxNode[] | null => {
   return values;
 };
 
+/** Single-character PHP escapes. Single-quoted strings only ever hold `\'` and `\\`. */
+const SIMPLE_ESCAPES = new Map([
+  ['n', '\n'],
+  ['t', '\t'],
+  ['r', '\r'],
+  ['v', '\v'],
+  ['e', '\x1b'],
+  ['f', '\f'],
+  ['\\', '\\'],
+  ['$', '$'],
+  ['"', '"'],
+  ["'", "'"],
+]);
+const OCTAL_ESCAPE_RE = /^[0-7]{1,3}$/;
+const HEX_ESCAPE_RE = /^x[0-9a-f]{1,2}$/i;
+const UNICODE_ESCAPE_RE = /^u\{([0-9a-f]+)\}$/i;
+
 /**
- * The text of a string literal with no interpolation, or null. `"{$x}.nav"`
- * has a variable child, and `'a' . $b` is a binary expression, so both fail.
+ * What a PHP escape sequence stands for (`\x2e` → `.`, `\056` → `.`,
+ * `\u{2E}` → `.`), or null for one this does not decode. Byte values above
+ * 0x7f come out as single characters; a view name rejects them either way.
+ */
+const decodeEscape = (sequence: string): string | null => {
+  const body = sequence.slice(1);
+  const simple = SIMPLE_ESCAPES.get(body);
+  if (simple !== undefined) return simple;
+  if (OCTAL_ESCAPE_RE.test(body)) return String.fromCodePoint(Number.parseInt(body, 8) & 0xff);
+  if (HEX_ESCAPE_RE.test(body)) return String.fromCodePoint(Number.parseInt(body.slice(1), 16));
+  const unicode = UNICODE_ESCAPE_RE.exec(body);
+  const codePoint = unicode ? Number.parseInt(unicode[1], 16) : Number.NaN;
+  return codePoint <= 0x10ffff ? String.fromCodePoint(codePoint) : null;
+};
+
+/**
+ * The value one part of a string literal contributes: its text, or its
+ * decoded escape. Null for interpolation (`$x`, `{$x}`), which stays unresolved.
+ */
+const stringPartValue = (part: SyntaxNode): string | null => {
+  if (part.type === 'string_content') return part.text;
+  if (part.type === 'escape_sequence') return decodeEscape(part.text);
+  return null;
+};
+
+/**
+ * The value of a string literal with no interpolation, with its escapes
+ * decoded as PHP does, so `"admin\x2eusers"` is `admin.users`; null otherwise.
+ * `"{$x}.nav"` has a variable part, and `'a' . $b` is a binary expression,
+ * so both fail. An unknown escape such as `\q` stays in the text, as in PHP.
  */
 const staticString = (node: SyntaxNode | undefined): string | null => {
   if (!node || (node.type !== 'string' && node.type !== 'encapsed_string')) return null;
-  const parts = node.namedChildren;
-  if (parts.length === 0) return '';
-  if (parts.length !== 1 || parts[0].type !== 'string_content') return null;
-  return parts[0].text;
+  let value = '';
+  for (const part of node.namedChildren) {
+    const text = stringPartValue(part);
+    if (text === null) return null;
+    value += text;
+  }
+  return value;
 };
 
 /** Which argument names the view for this call, and what kind of call it is. */
