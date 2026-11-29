@@ -10,7 +10,7 @@
      pagination: ListReposPagination;
    }> {
 @@ -2578,7 +2578,9 @@
- 
+
      // One consistent snapshot per call (listRepos refreshes the registry once),
      // sorted into a stable total order before slicing.
 -    const all = await this.listRepos();
