@@ -268,6 +268,10 @@ describe('ladybugUnavailableError', () => {
       'Permission denied: cannot open C:\\Users\\A B\\lock timeout\\x.db',
       'Permission denied: cannot open C:\\Users\\A B\\file is locked\\x.db',
       'Permission denied: cannot open C:\\Users\\A B\\resource busy\\x.db',
+      'Permission denied: cannot open C:\\My Project. Final\\lock contention\\x.db',
+      'Permission denied: cannot open C:\\Notes: 2024\\database is locked\\x.db',
+      'Permission denied: cannot open /home/My Project. Final/lock contention/x.db',
+      'Permission denied: cannot open /home/Notes: 2024/database is locked/x.db',
     ]) {
       const dbPath = 'C:\\work\\repo\\.gitnexus\\lbug';
       const plat: NodeJS.Platform = msg.includes(' /') ? 'linux' : 'win32';
