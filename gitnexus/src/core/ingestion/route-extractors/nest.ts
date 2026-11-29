@@ -377,7 +377,7 @@ function readController(
     // `@Controller([])` lands here too and needs no answer of its own: a
     // controller mounted at no path serves no route, so "emit nothing for this
     // class" is what both readings of it come to.
-    return { prefix: paths === null || paths.length !== 1 ? null : paths[0], decorator };
+    return { prefix: paths?.length === 1 ? paths[0] : null, decorator };
   }
   return undefined;
 }
@@ -430,7 +430,7 @@ export function extractNestRoutes(
  * declares a route, so a file with neither word is skipped before any walk.
  */
 const INHERITANCE_HINT = new RegExp(
-  `\\bextends\\b|@(?:${[...NEST_METHOD_DECORATORS.keys()].join('|')})\\b`,
+  String.raw`\bextends\b|@(?:${[...NEST_METHOD_DECORATORS.keys()].join('|')})\b`,
 );
 
 /** A base class's own names hide nothing from itself; only computed keys drop out. */
@@ -457,20 +457,7 @@ export function extractNestInheritanceFacts(
   parsedImports: readonly ParsedImport[],
   lineOffset = 0,
 ): NestInheritanceFacts | undefined {
-  const reexports: NestInheritanceFacts['reexports'][number][] = [];
-  const starExports: string[] = [];
-  for (const parsed of parsedImports) {
-    if ('typeOnly' in parsed && parsed.typeOnly) continue;
-    if (parsed.kind === 'reexport') {
-      reexports.push({
-        name: parsed.localName,
-        source: parsed.targetRaw,
-        imported: parsed.importedName,
-      });
-    } else if (parsed.kind === 'wildcard' && parsed.exportsOnly) {
-      starExports.push(parsed.targetRaw);
-    }
-  }
+  const { reexports, starExports } = runtimeReexports(parsedImports);
 
   let classes: NestClassFacts[] = [];
   let controllers: NestOpenController[] = [];
@@ -502,6 +489,27 @@ export function extractNestInheritanceFacts(
   };
 }
 
+/** The `export … from` statements of a module that survive to run time. */
+function runtimeReexports(
+  parsedImports: readonly ParsedImport[],
+): Pick<NestInheritanceFacts, 'reexports' | 'starExports'> {
+  const reexports: NestInheritanceFacts['reexports'][number][] = [];
+  const starExports: string[] = [];
+  for (const parsed of parsedImports) {
+    if ('typeOnly' in parsed && parsed.typeOnly) continue;
+    if (parsed.kind === 'reexport') {
+      reexports.push({
+        name: parsed.localName,
+        source: parsed.targetRaw,
+        imported: parsed.importedName,
+      });
+    } else if (parsed.kind === 'wildcard' && parsed.exportsOnly) {
+      starExports.push(parsed.targetRaw);
+    }
+  }
+  return { reexports, starExports };
+}
+
 /** Value exports that a star export cannot replace, including aliases of local bindings. */
 function barrelValueExports(
   root: Parser.SyntaxNode,
@@ -514,33 +522,47 @@ function barrelValueExports(
       exported.add(parsed.localName);
   }
   for (const statement of root.namedChildren) {
-    const isExport = statement.type === 'export_statement';
-    const declaration = isExport ? statement.childForFieldName('declaration') : statement;
-    if (!declaration) continue;
-    const names: Parser.SyntaxNode[] = [];
-    if (declaration.type === 'lexical_declaration' || declaration.type === 'variable_declaration') {
-      for (const binding of declaration.namedChildren) {
-        names.push(...patternBindingNames(binding.childForFieldName('name')));
-      }
-    } else if (
-      CLASS_DECLARATION_TYPES.has(declaration.type) ||
-      declaration.type === 'function_declaration' ||
-      declaration.type === 'generator_function_declaration' ||
-      declaration.type === 'enum_declaration' ||
-      declaration.type === 'internal_module'
-    ) {
-      const name = declaration.childForFieldName('name');
-      if (name) names.push(name);
-    }
-    const namedExport = isExport && !statement.children.some((child) => child.type === 'default');
-    for (const binding of names) {
-      const name = canonicalModuleExportName(binding.text);
-      if (name === null) continue;
-      if (namedExport) exported.add(name);
-      for (const alias of aliases.get(name) ?? []) exported.add(alias);
-    }
+    addStatementValueExports(statement, aliases, exported);
   }
   return [...exported];
+}
+
+/** Adds the value names one top-level statement declares and exports, with their aliases. */
+function addStatementValueExports(
+  statement: Parser.SyntaxNode,
+  aliases: ReadonlyMap<string, string[]>,
+  exported: Set<string>,
+): void {
+  const isExport = statement.type === 'export_statement';
+  const declaration = isExport ? statement.childForFieldName('declaration') : statement;
+  if (!declaration) return;
+  const namedExport = isExport && !statement.children.some((child) => child.type === 'default');
+  for (const binding of declaredValueNames(declaration)) {
+    const name = canonicalModuleExportName(binding.text);
+    if (name === null) continue;
+    if (namedExport) exported.add(name);
+    for (const alias of aliases.get(name) ?? []) exported.add(alias);
+  }
+}
+
+/** The name nodes a declaration binds to run-time values. */
+function declaredValueNames(declaration: Parser.SyntaxNode): Parser.SyntaxNode[] {
+  const names: Parser.SyntaxNode[] = [];
+  if (declaration.type === 'lexical_declaration' || declaration.type === 'variable_declaration') {
+    for (const binding of declaration.namedChildren) {
+      names.push(...patternBindingNames(binding.childForFieldName('name')));
+    }
+  } else if (
+    CLASS_DECLARATION_TYPES.has(declaration.type) ||
+    declaration.type === 'function_declaration' ||
+    declaration.type === 'generator_function_declaration' ||
+    declaration.type === 'enum_declaration' ||
+    declaration.type === 'internal_module'
+  ) {
+    const name = declaration.childForFieldName('name');
+    if (name) names.push(name);
+  }
+  return names;
 }
 
 /**
@@ -560,6 +582,10 @@ function classFacts(
   // Read on the first class that needs it: most files with classes have none
   // that extends anything or declares a route.
   let exportedAs: ReadonlyMap<string, string[]> | undefined;
+  const exportNames = (name: string): string[] => {
+    exportedAs ??= exportedClassNames(root);
+    return exportedAs.get(name) ?? [];
+  };
 
   const candidates: Iterable<readonly [string | undefined, Parser.SyntaxNode | null]> =
     anonymous === undefined ? byName : [...byName, [undefined, anonymous]];
@@ -575,10 +601,7 @@ function classFacts(
     const readable = addPrototypeNames(node, names);
     out.push({
       ...(name === undefined ? {} : { name }),
-      exportedAs:
-        name === undefined
-          ? ['default']
-          : ((exportedAs ??= exportedClassNames(root)).get(name) ?? []),
+      exportedAs: name === undefined ? ['default'] : exportNames(name),
       ...(base === undefined ? {} : { base }),
       names: readable ? [...names] : null,
       routes: routes.flatMap((route) => {
@@ -689,7 +712,7 @@ function importedClass(
  */
 function exportedClassNames(root: Parser.SyntaxNode): Map<string, string[]> {
   const exportedAs = new Map<string, string[]>();
-  const add = (className: string | undefined, exportName: string | undefined): void => {
+  const add: AddClassExport = (className, exportName) => {
     if (className === undefined || exportName === undefined) return;
     const names = exportedAs.get(className) ?? [];
     names.push(exportName);
@@ -699,29 +722,41 @@ function exportedClassNames(root: Parser.SyntaxNode): Map<string, string[]> {
   for (const statement of root.namedChildren) {
     if (statement.type !== 'export_statement') continue;
     if (statement.childForFieldName('source') !== null) continue;
-    const isDefault = statement.children.some((child) => child.type === 'default');
-
-    const declaration = statement.childForFieldName('declaration');
-    if (declaration !== null) {
-      if (!CLASS_DECLARATION_TYPES.has(declaration.type)) continue;
-      const name = declaration.childForFieldName('name')?.text;
-      add(name, isDefault ? 'default' : name);
-      continue;
-    }
-    const value = statement.childForFieldName('value');
-    if (isDefault && value?.type === 'identifier') {
-      add(value.text, 'default');
-      continue;
-    }
-    for (const clause of statement.namedChildren) {
-      if (clause.type !== 'export_clause') continue;
-      for (const specifier of localExportSpecifiers(statement, clause)) {
-        const name = canonicalModuleExportName(specifier.publicName.text);
-        if (!specifier.typeOnly && name !== null) add(specifier.name, name);
-      }
-    }
+    addStatementClassExports(statement, add);
   }
   return exportedAs;
+}
+
+type AddClassExport = (className: string | undefined, exportName: string | undefined) => void;
+
+/** Reads one local `export` statement: a declaration, a default identifier or a clause. */
+function addStatementClassExports(statement: Parser.SyntaxNode, add: AddClassExport): void {
+  const isDefault = statement.children.some((child) => child.type === 'default');
+
+  const declaration = statement.childForFieldName('declaration');
+  if (declaration !== null) {
+    if (!CLASS_DECLARATION_TYPES.has(declaration.type)) return;
+    const name = declaration.childForFieldName('name')?.text;
+    add(name, isDefault ? 'default' : name);
+    return;
+  }
+  const value = statement.childForFieldName('value');
+  if (isDefault && value?.type === 'identifier') {
+    add(value.text, 'default');
+    return;
+  }
+  addClauseClassExports(statement, add);
+}
+
+/** Reads the specifiers of `export { A, A as B }`. */
+function addClauseClassExports(statement: Parser.SyntaxNode, add: AddClassExport): void {
+  for (const clause of statement.namedChildren) {
+    if (clause.type !== 'export_clause') continue;
+    for (const specifier of localExportSpecifiers(statement, clause)) {
+      const name = canonicalModuleExportName(specifier.publicName.text);
+      if (!specifier.typeOnly && name !== null) add(specifier.name, name);
+    }
+  }
 }
 
 /**

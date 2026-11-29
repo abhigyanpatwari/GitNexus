@@ -170,7 +170,8 @@ function rangeContent(content: string | undefined, range: Range): string | undef
   const lines = content.split(/\r?\n/).slice(range.startLine - 1, range.endLine);
   if (lines.length === 0) return undefined;
   // The end first: on a single line both cuts apply to the same string.
-  lines[lines.length - 1] = lines[lines.length - 1].slice(0, range.endCol);
+  const last = lines.length - 1;
+  lines[last] = lines[last].slice(0, range.endCol);
   lines[0] = lines[0].slice(range.startCol);
   return lines.join('\n');
 }
