@@ -26,13 +26,13 @@ async def unrelated_cleanup(other):
         await other.close()
 
 
-def conditional_cleanup(enabled):
+async def conditional_cleanup(enabled):
     session = open_session()
     try:
         yield session
     finally:
         if enabled:
-            session.close()
+            await session.close()
 
 
 def discarded_session_close():
