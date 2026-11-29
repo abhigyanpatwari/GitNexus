@@ -512,7 +512,11 @@ export function emitPropertyDispatchCalls(
         const targets: SymbolDefinition[] = [...(registrations.get(site.name)?.values() ?? [])];
         const byOwner = ownedRegistrations.get(site.name);
         if (byOwner !== undefined && site.explicitReceiver !== undefined) {
-          const receiver = findValueBindingInScope(site.inScope, site.explicitReceiver.name, scopes);
+          const receiver = findValueBindingInScope(
+            site.inScope,
+            site.explicitReceiver.name,
+            scopes,
+          );
           const owned = receiver !== undefined ? byOwner.get(receiver.nodeId) : undefined;
           if (owned !== undefined) targets.push(...owned.values());
         }
