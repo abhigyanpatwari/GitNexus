@@ -130,7 +130,10 @@ function overloadReached(
   return false;
 }
 
-type FilesByName = Map<string, string[]>;
+/** Files by name; a name most files share with no other file is stored as
+ *  the file itself, which keeps an index of a large module small. */
+type Files = string | string[];
+type FilesByName = Map<string, Files>;
 
 /** One candidate list, indexed by the names that reach its files. */
 interface ListIndex {
@@ -143,20 +146,24 @@ interface ListIndex {
   readonly byImplicit: FilesByName;
   /** Reached by an operator token: custom operators. */
   readonly byOp: FilesByName;
-  /** Standard-operator overloads, by operand type: the token and the file. */
-  readonly byOperand: Map<string, [string, string][]>;
+  /** Standard-operator overloads, by operand type, then by token. */
+  readonly byOperand: Map<string, FilesByName>;
   /** Declared types of top-level functions and variables, by name. */
   readonly results: Map<string, ReadonlySet<string>[]>;
   /** The aliases of the list's files, by alias name. */
   readonly aliases: ReadonlyMap<string, readonly SwiftAlias[]>;
 }
 
+function addFile(index: FilesByName, name: string, file: string): void {
+  const files = index.get(name);
+  if (files === undefined) index.set(name, file);
+  else if (typeof files === 'string') {
+    if (files !== file) index.set(name, [files, file]);
+  } else if (files[files.length - 1] !== file) files.push(file);
+}
+
 function addAll(index: FilesByName, names: ReadonlySet<string>, file: string): void {
-  for (const name of names) {
-    const files = index.get(name);
-    if (files === undefined) index.set(name, [file]);
-    else if (files[files.length - 1] !== file) files.push(file);
-  }
+  for (const name of names) addFile(index, name, file);
 }
 
 function indexList(
@@ -167,7 +174,7 @@ function indexList(
   const byId: FilesByName = new Map();
   const byImplicit: FilesByName = new Map();
   const byOp: FilesByName = new Map();
-  const byOperand = new Map<string, [string, string][]>();
+  const byOperand = new Map<string, FilesByName>();
   const results = new Map<string, ReadonlySet<string>[]>();
   const aliases = new Map<string, SwiftAlias[]>();
   for (const file of new Set(list)) {
@@ -194,9 +201,9 @@ function indexList(
     }
     for (const [op, types] of declares.stdOps) {
       for (const type of types) {
-        const entries = byOperand.get(type);
-        if (entries === undefined) byOperand.set(type, [[op, file]]);
-        else entries.push([op, file]);
+        let byToken = byOperand.get(type);
+        if (byToken === undefined) byOperand.set(type, (byToken = new Map()));
+        addFile(byToken, op, file);
       }
     }
   }
@@ -207,8 +214,9 @@ function indexList(
 // once per run (one `indexes` per run), and only while that run is alive.
 const listIndexes = new WeakMap<object, WeakMap<readonly string[], ListIndex>>();
 
-function keepAll(kept: Set<string>, files: readonly string[] | undefined): void {
-  if (files !== undefined) for (const file of files) kept.add(file);
+function keepAll(kept: Set<string>, files: Files | readonly string[] | undefined): void {
+  if (typeof files === 'string') kept.add(files);
+  else if (files !== undefined) for (const file of files) kept.add(file);
 }
 
 /** `ScopeResolver.onDemandImportTargets` for Swift. Undefined (keep every
@@ -284,7 +292,7 @@ export function swiftOnDemandImportTargets(
   for (const index of lists)
     for (const names of [reached, operands])
       for (const name of names)
-        for (const [op, file] of index.byOperand.get(name) ?? [])
-          if (uses.ops.has(op)) kept.add(file);
+        for (const [op, files] of index.byOperand.get(name) ?? [])
+          if (uses.ops.has(op)) keepAll(kept, files);
   return kept;
 }
