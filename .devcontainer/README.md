@@ -322,6 +322,12 @@ Codex uses the [official standalone installer](https://developers.openai.com/cod
 
 ## Troubleshooting
 
+If an installer fails with `curl: (60) SSL certificate problem`, make sure the
+host VS Code process has `NODE_EXTRA_CA_CERTS` set to the path of your trusted
+PEM CA bundle. Restart VS Code if you changed its environment, then run
+**Dev Containers: Rebuild Container**. BuildKit mounts the bundle only during
+the download steps, which keep TLS verification enabled.
+
 If a native addon fails with `GLIBCXX_3.4.31 not found`, run **Dev Containers:
 Rebuild Container** after updating this checkout. The image uses Debian 13
 (Trixie) with a C++ runtime that supports the packaged tree-sitter binary, while

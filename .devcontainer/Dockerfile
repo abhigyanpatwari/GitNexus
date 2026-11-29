@@ -62,9 +62,12 @@ RUN apt-get update \
 
 # UI profile: install OS dependencies at image-build time as root. Runtime
 # browser downloads use the project's locked Playwright and a persistent volume.
+COPY build-ca.sh /usr/local/share/gitnexus-devcontainer/build-ca.sh
 RUN --mount=type=cache,target=/root/.npm \
+    --mount=type=secret,id=NODE_EXTRA_CA_CERTS,uid=1000 \
     if [ "${INSTALL_BROWSER_DEPS}" = true ]; then \
-        test -n "${PLAYWRIGHT_VERSION}" \
+        source /usr/local/share/gitnexus-devcontainer/build-ca.sh \
+        && test -n "${PLAYWRIGHT_VERSION}" \
         && npm exec --yes --package="@playwright/test@${PLAYWRIGHT_VERSION}" -- playwright install-deps chromium \
         && rm -rf /var/lib/apt/lists/*; \
     fi
@@ -92,13 +95,17 @@ ENV PATH=/home/${USERNAME}/.local/bin:${BUN_INSTALL}/bin:${PATH}
 # Install Claude Code via the official native installer. Downloads the latest
 # self-contained binary for the running platform and places it at
 # ~/.local/bin/claude — no Node.js runtime dependency, no version to pin.
-RUN curl -fsSL --retry 3 --max-time 120 https://claude.ai/install.sh | bash \
+RUN --mount=type=secret,id=NODE_EXTRA_CA_CERTS,uid=1000 \
+    source /usr/local/share/gitnexus-devcontainer/build-ca.sh \
+    && curl -fsSL --retry 3 --max-time 120 https://claude.ai/install.sh | bash \
     && /home/${USERNAME}/.local/bin/claude --version
 
 # Install standalone Codex without npm or interactive onboarding. Keep a seed
 # outside ~/.codex: its runtime config volume can hide image-installed packages
 # on rebuild. post-create.sh restores the seed only if Codex cannot run.
-RUN curl -fsSL --retry 3 --max-time 120 https://chatgpt.com/codex/install.sh -o /tmp/install-codex.sh \
+RUN --mount=type=secret,id=NODE_EXTRA_CA_CERTS,uid=1000 \
+    source /usr/local/share/gitnexus-devcontainer/build-ca.sh \
+    && curl -fsSL --retry 3 --max-time 120 https://chatgpt.com/codex/install.sh -o /tmp/install-codex.sh \
     && CODEX_NON_INTERACTIVE=1 sh /tmp/install-codex.sh \
     && /home/${USERNAME}/.local/bin/codex --version \
     && mkdir -p /home/${USERNAME}/.local/share \
@@ -108,7 +115,9 @@ RUN curl -fsSL --retry 3 --max-time 120 https://chatgpt.com/codex/install.sh -o 
 # Install the Cursor agent CLI via the official install script. Downloads the
 # latest agent-cli-package for the running platform and places `cursor-agent`
 # and `agent` into ~/.local/bin — no version or hash to pin.
-RUN curl -fsSL --retry 3 --max-time 120 https://cursor.com/install | bash \
+RUN --mount=type=secret,id=NODE_EXTRA_CA_CERTS,uid=1000 \
+    source /usr/local/share/gitnexus-devcontainer/build-ca.sh \
+    && curl -fsSL --retry 3 --max-time 120 https://cursor.com/install | bash \
     && /home/${USERNAME}/.local/bin/cursor-agent --version
 
 # Install Bun via the official remote installer, pinned by version. The first
@@ -117,7 +126,9 @@ RUN curl -fsSL --retry 3 --max-time 120 https://cursor.com/install | bash \
 # on every build. The installer script itself is not pinned. `BUN_INSTALL` is
 # set in ENV above so the binary lands at a known path regardless of rc-file edits
 # the installer makes (which we ignore — we own the shell rc files).
-RUN set -eux; \
+RUN --mount=type=secret,id=NODE_EXTRA_CA_CERTS,uid=1000 \
+    set -eux; \
+    source /usr/local/share/gitnexus-devcontainer/build-ca.sh; \
     curl -fsSL --retry 3 --max-time 120 https://bun.sh/install \
         | bash -s "bun-v${BUN_VERSION}"; \
     test -x "${BUN_INSTALL}/bin/bun"

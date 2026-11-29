@@ -12,6 +12,12 @@
   "build": {
     "dockerfile": "Dockerfile",
     "context": ".",
+    // Forward the host Node CA file to BuildKit when configured. With no
+    // path, the environment-backed secret is empty and the image defaults apply.
+    "options": [
+      "--secret",
+      "id=NODE_EXTRA_CA_CERTS,src=${localEnv:NODE_EXTRA_CA_CERTS:,env=NODE_EXTRA_CA_CERTS}"
+    ],
     "args": {
       // Bun: pinned by version. Installed by the official bun.sh/install
       // script, which accepts the release tag as its first positional arg
