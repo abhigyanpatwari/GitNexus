@@ -64,7 +64,6 @@ const EXPRESSION_KEYWORDS = new Set([
   'return',
   'typeof',
   'case',
-  'do',
   'else',
   'in',
   'instanceof',
@@ -80,6 +79,10 @@ const CONTROL_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 
 /** Characters that open or close a bracket. */
 const BRACKETS = new Set('{}[]()');
+const OPENING = new Set('{[(');
+const CLOSING = new Set('}])');
+/** What a closing brace closes: a block or an object literal. */
+const BRACES = '{o';
 
 /** Index of the last character of the comment that starts at `start`, or -1 when none does. */
 function commentEnd(content: string, start: number): number {
@@ -150,6 +153,74 @@ function regexEnd(content: string, open: number): number {
   return -1;
 }
 
+/** Index of the bracket that closes the one opened at `open`, or -1. Strings inside are skipped. */
+function groupEnd(content: string, open: number): number {
+  let depth = 0;
+  let i = open;
+  while (i < content.length) {
+    const ch = content[i];
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const end = stringEnd(content, i);
+      if (end === -1) return -1;
+      i = end;
+    } else if (OPENING.has(ch)) {
+      depth += 1;
+    } else if (CLOSING.has(ch)) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/**
+ * Index of the last character of the piece of a type that starts at `at`: a
+ * bracketed group, a string or the arrow of a function type, each read as a
+ * whole. -1 for what no type holds outside a group: a closing bracket or a
+ * spread.
+ */
+function typePieceEnd(content: string, at: number): number {
+  const ch = content[at];
+  if (OPENING.has(ch)) return groupEnd(content, at);
+  if (ch === '"' || ch === "'" || ch === '`') return stringEnd(content, at);
+  if (ch === '=' && content[at + 1] === '>') return at + 1;
+  const spread = ch === '.' && content[at + 1] === '.';
+  return spread || CLOSING.has(ch) ? -1 : at;
+}
+
+/**
+ * Index of the `>` that closes the type arguments opened at `open`, or -1 when
+ * that `<` compares. `x as Map<string, Row> | undefined` holds a comma that
+ * separates no property. Two comparisons around a top-level comma have the key
+ * of the next property between them, with its colon, or a spread: a type has
+ * neither outside a group, a conditional type apart.
+ */
+function typeArgumentsEnd(content: string, open: number): number {
+  let depth = 0;
+  let conditionals = 0;
+  let i = open;
+  while (i < content.length) {
+    const ch = content[i];
+    if (ch === '<') {
+      depth += 1;
+    } else if (ch === '>') {
+      depth -= 1;
+      if (depth === 0) return i;
+    } else if (ch === '?') {
+      conditionals += 1;
+    } else if (ch === ':') {
+      if (conditionals === 0) return -1;
+      conditionals -= 1;
+    } else {
+      i = typePieceEnd(content, i);
+      if (i === -1) return -1;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
 /** Index after the identifier that starts at `start`. */
 function identifierEnd(content: string, start: number): number {
   let end = start + 1;
@@ -164,85 +235,146 @@ function wordEndingAt(content: string, last: number): string {
   return content[start - 1] === '.' ? '' : content.slice(start, last + 1);
 }
 
-/**
- * Whether a slash opens a regular expression after the character at `last`,
- * the last significant one. After an operand it divides: a name, a number, a
- * literal, a closing bracket, `x++`. After an operator, an opening bracket, a
- * block or a word such as `return`, no operand is there to divide.
- */
-function regexMayFollow(content: string, last: number, afterControlHead: boolean): boolean {
-  const previous = content[last];
-  // `if (ready) /x/.test(name)`, against `(a + b) / 2`.
-  if (previous === ')') return afterControlHead;
-  if ((previous === '+' || previous === '-') && content[last - 1] === previous) return false;
-  return BEFORE_REGEX.has(previous) || EXPRESSION_KEYWORDS.has(wordEndingAt(content, last));
-}
-
 /** A scan in progress over an object literal. */
 interface ObjectScan {
   readonly content: string;
   readonly keys: string[];
   /**
-   * Brackets opened inside the object and not closed yet: `{`, `[`, `(`, and
-   * `c` for the parenthesis of an `if`, `while`, `for` or `with` head.
+   * What is open inside the object and not closed yet: `{` for a block, `o`
+   * for an object literal, `[`, `(`, `c` for the parenthesis of an `if`,
+   * `while`, `for` or `with` head, and `?` for a conditional waiting for its
+   * colon.
    */
   readonly opened: string[];
   /** Whether the scan stands where a property starts, before its colon. */
   inKey: boolean;
-  /**
-   * Index of the last significant character, and whether it is a `)` that
-   * closed such a head: both tell a regular expression from a division.
-   */
+  /** Index of the last significant character. */
   last: number;
+  /** What the last `)`, `}`, `:` and `/` were, when `last` is one of them. */
   afterControlHead: boolean;
+  afterObjectLiteral: boolean;
+  afterStatementColon: boolean;
+  afterRegex: boolean;
 }
 
-/** Reads the string at `at`, a key when a colon follows it where a property starts. */
+/**
+ * Whether a slash opens a regular expression after the last significant
+ * character. After an operand it divides: a name, a number, a literal, an
+ * object literal, a closing bracket, `x++`. After an operator, an opening
+ * bracket, a block, the head of an `if` or a word such as `return`, no operand
+ * is there to divide.
+ */
+function regexMayFollow(scan: ObjectScan): boolean {
+  const { content, last } = scan;
+  const previous = content[last];
+  // `if (ready) /x/.test(name)`, against `(a + b) / 2`.
+  if (previous === ')') return scan.afterControlHead;
+  if (previous === '}') return !scan.afterObjectLiteral;
+  // The slash that closed a regular expression, against the one that divides.
+  if (previous === '/') return !scan.afterRegex;
+  if ((previous === '+' || previous === '-') && content[last - 1] === previous) return false;
+  return BEFORE_REGEX.has(previous) || EXPRESSION_KEYWORDS.has(wordEndingAt(content, last));
+}
+
+/**
+ * Whether the brace after the last significant character opens an object
+ * literal. It does where an operand is expected. It opens a block at the start
+ * of a statement, after a parameter list or a head, after `=>` and after
+ * `else`.
+ */
+function objectMayOpen(scan: ObjectScan): boolean {
+  const { content, last } = scan;
+  const previous = content[last];
+  if (previous === ':') return !scan.afterStatementColon;
+  if (previous === '>') return content[last - 1] !== '=';
+  // A template substitution, `${`, holds an expression.
+  if (previous === '{') return content[last - 1] === '$';
+  if (previous === '}' || previous === ';') return false;
+  if (BEFORE_REGEX.has(previous)) return true;
+  const word = wordEndingAt(content, last);
+  return EXPRESSION_KEYWORDS.has(word) && word !== 'else';
+}
+
+/**
+ * Closes the nearest of `kinds` still open, with whatever is open above it,
+ * and returns it. A parenthesis or a square bracket is looked for in its own
+ * block only, so one that text the scan cannot read leaves behind closes
+ * nothing.
+ */
+function closeNearest(opened: string[], kinds: string): string | undefined {
+  for (let i = opened.length - 1; i >= 0; i -= 1) {
+    const entry = opened[i];
+    if (kinds.includes(entry)) {
+      opened.length = i;
+      return entry;
+    }
+    if (BRACES.includes(entry)) return undefined;
+  }
+  return undefined;
+}
+
+/** Opens or closes a bracket inside the object. */
+function bracketToken(scan: ObjectScan, ch: string): void {
+  const { opened } = scan;
+  if (ch === '{') {
+    opened.push(objectMayOpen(scan) ? 'o' : '{');
+  } else if (ch === '[') {
+    opened.push(ch);
+  } else if (ch === '(') {
+    const head = CONTROL_KEYWORDS.has(wordEndingAt(scan.content, scan.last));
+    opened.push(head ? 'c' : '(');
+  } else if (ch === ')') {
+    scan.afterControlHead = closeNearest(opened, '(c') === 'c';
+  } else if (ch === ']') {
+    closeNearest(opened, '[');
+  } else {
+    scan.afterObjectLiteral = closeNearest(opened, BRACES) === 'o';
+  }
+}
+
+/**
+ * Reads a question mark and returns the index of its last character. `?.` and
+ * `??` are operators of their own; any other one opens a conditional.
+ */
+function questionToken(scan: ObjectScan, at: number): number {
+  const { content } = scan;
+  if (content[at + 1] === '?') return at + 1;
+  const chained = content[at + 1] === '.' && !/\d/.test(content[at + 2] ?? '');
+  if (!chained) scan.opened.push('?');
+  return at;
+}
+
+/** Reads a colon: the end of a conditional, of a key, or of a `case` or a label. */
+function colonToken(scan: ObjectScan): void {
+  const top = scan.opened.at(-1);
+  if (top === '?') scan.opened.pop();
+  else if (top === undefined) scan.inKey = false;
+  scan.afterStatementColon = top === '{';
+}
+
+/** Reads the string at `at`, a key when a colon follows it at the top level. */
 function stringToken(scan: ObjectScan, at: number): number {
   const { content } = scan;
   const end = stringEnd(content, at);
   if (end === -1) return content.length;
-  if (scan.opened.length === 0 && scan.inKey && nextSignificant(content, end + 1) === ':') {
+  if (scan.opened.length === 0 && nextSignificant(content, end + 1) === ':') {
     scan.keys.push(content.slice(at + 1, end));
   }
   return end;
 }
 
-/** Closes a bracket inside the object. */
-function closeBracket(scan: ObjectScan, ch: string): void {
-  const { opened } = scan;
-  if (ch === '}') {
-    // Closes its block, and with it whatever text the scan could not read
-    // left open inside.
-    opened.length = opened.lastIndexOf('{');
-    return;
-  }
-  const top = opened.at(-1);
-  if (ch === ']' ? top === '[' : top === '(' || top === 'c') opened.pop();
-  scan.afterControlHead = ch === ')' && top === 'c';
-}
-
-/** Opens or closes a bracket inside the object. */
-function bracketToken(scan: ObjectScan, ch: string): void {
-  if (ch === '{' || ch === '[') {
-    scan.opened.push(ch);
-  } else if (ch === '(') {
-    const head = CONTROL_KEYWORDS.has(wordEndingAt(scan.content, scan.last));
-    scan.opened.push(head ? 'c' : '(');
-  } else {
-    closeBracket(scan, ch);
-  }
-}
-
-/** Reads a top-level token: the comma, the colon or the key of a property. */
+/** Reads a top-level token: the comma, the dots of a spread, type arguments or the key of a property. */
 function propertyToken(scan: ObjectScan, at: number): number {
   const { content } = scan;
   const ch = content[at];
   if (ch === ',') {
     scan.inKey = true;
-  } else if (scan.inKey && (ch === ':' || ch === '.')) {
-    // A colon ends the key. A dot opens a spread, which is all expression.
+  } else if (ch === '.') {
+    // A spread is all expression.
     scan.inKey = false;
+  } else if (ch === '<') {
+    const end = typeArgumentsEnd(content, at);
+    if (end !== -1) return end;
   } else if (scan.inKey && IDENTIFIER_START.test(ch)) {
     const end = identifierEnd(content, at);
     const next = nextSignificant(content, end);
@@ -257,15 +389,16 @@ function tokenEnd(scan: ObjectScan, at: number): number {
   const { content } = scan;
   const ch = content[at];
   if (ch === '"' || ch === "'" || ch === '`') return stringToken(scan, at);
-  if (ch === '/' && regexMayFollow(content, scan.last, scan.afterControlHead)) {
-    const end = regexEnd(content, at);
+  if (ch === '/') {
+    const end = regexMayFollow(scan) ? regexEnd(content, at) : -1;
+    scan.afterRegex = end !== -1;
     return end === -1 ? at : end;
   }
-  if (BRACKETS.has(ch)) {
-    bracketToken(scan, ch);
-    return at;
-  }
-  return scan.opened.length === 0 ? propertyToken(scan, at) : at;
+  if (ch === '?') return questionToken(scan, at);
+  if (ch === ':') colonToken(scan);
+  else if (BRACKETS.has(ch)) bracketToken(scan, ch);
+  else if (scan.opened.length === 0) return propertyToken(scan, at);
+  return at;
 }
 
 /**
@@ -287,13 +420,16 @@ function objectLiteralKeys(content: string, open: number): { keys: string[]; clo
     inKey: true,
     last: open,
     afterControlHead: false,
+    afterObjectLiteral: false,
+    afterStatementColon: false,
+    afterRegex: false,
   };
   let at = open + 1;
   while (at < content.length) {
     const trivia = triviaEnd(content, at);
     if (trivia !== -1) {
       at = trivia + 1;
-    } else if (content[at] === '}' && !scan.opened.includes('{')) {
+    } else if (content[at] === '}' && !scan.opened.some((entry) => BRACES.includes(entry))) {
       return { keys: scan.keys, close: at };
     } else {
       scan.last = tokenEnd(scan, at);

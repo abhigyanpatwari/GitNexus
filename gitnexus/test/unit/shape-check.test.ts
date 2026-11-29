@@ -155,13 +155,38 @@ describe('extractResponseShapes: keys and values', () => {
     expect(keysOf(object)).toEqual(keys);
   });
 
+  // Inside a function of the object, where statements stand.
+  const keysAround = (body: string): string[] => keysOf(`{ a: (() => { ${body} })(), b }`);
+
   it.each([
     { label: 'return', body: 'return /}/.test(x);' },
     { label: 'the head of an if', body: 'if (x) /}/.test(x); return 1;' },
     { label: 'else', body: 'if (x) y(); else /}/.test(x); return 1;' },
-    { label: 'a block', body: 'if (x) { y(); } /}/.test(x); return 1;' },
+    { label: 'a division', body: 'return x / /}/.source.length;' },
   ])('reads a regular expression that follows $label', ({ body }) => {
-    expect(keysOf(`{ a: (() => { ${body} })(), b }`)).toEqual(['a', 'b']);
+    expect(keysAround(body)).toEqual(['a', 'b']);
+  });
+
+  it.each([
+    { label: 'the head of an if', body: 'if (x) { y(); } /}/.test(x); return 1;' },
+    { label: 'else', body: 'if (x) y(); else { z(); } /}/.test(x); return 1;' },
+    { label: 'a statement', body: 'y(); { z(); } /}/.test(x); return 1;' },
+    { label: 'another block', body: 'if (x) { y(); } { z(); } /}/.test(x); return 1;' },
+    { label: 'a label', body: 'top: { break top; } /}/.test(x); return 1;' },
+    { label: 'a case', body: 'switch (k) { case 1: { y(); } /}/.test(x); } return 1;' },
+  ])('reads a regular expression after the block that follows $label', ({ body }) => {
+    expect(keysAround(body)).toEqual(['a', 'b']);
+  });
+
+  it.each([
+    { label: 'return', body: 'return {} / /}/.source.length;' },
+    { label: 'the colon of a conditional', body: 'return c ? 1 : {} / /}/.source.length;' },
+    { label: 'a decimal in a conditional', body: 'return c ?.5 : {} / /}/.source.length;' },
+    { label: 'an opening bracket', body: 'return [{} / /}/.source.length];' },
+    { label: 'the colon of a property', body: 'return { c: {} / /}/.source.length };' },
+    { label: 'a template substitution', body: "return `${ {} / /}/.test(s) ? '`' : 1 }`;" },
+  ])('divides the object literal that follows $label', ({ body }) => {
+    expect(keysAround(body)).toEqual(['a', 'b']);
   });
 
   it.each([
@@ -172,7 +197,17 @@ describe('extractResponseShapes: keys and values', () => {
       object: '{ a: stats.in / stats.out, b: n / 2, c }',
     },
     { label: 'an increment', object: '{ a: n++ / m, b: k / 2, c }' },
+    { label: 'an object literal', object: '{ a: {} / 2, b: {} / 2, c }' },
+    { label: 'a regular expression', object: '{ a: /x/ / 2, b: /y/ / 2, c }' },
   ])('takes a slash after $label for a division', ({ object }) => {
+    expect(keysOf(object)).toEqual(['a', 'b', 'c']);
+  });
+
+  it.each([
+    { label: 'optional chaining', object: '{ a: u?.name, b: u?.[0], c }' },
+    { label: 'nullish coalescing', object: '{ a: x ?? y, b: z ?? 1, c }' },
+    { label: 'an optional parameter', object: '{ a: (v?) => v, b: [1], c }' },
+  ])('does not wait for the colon of $label', ({ object }) => {
     expect(keysOf(object)).toEqual(['a', 'b', 'c']);
   });
 
@@ -182,6 +217,41 @@ describe('extractResponseShapes: keys and values', () => {
     { label: 'an object', object: '{ a: `${ { c: 1 }.c }, d: `, b }' },
   ])('reads past a template substitution that holds $label', ({ object }) => {
     expect(keysOf(object)).toEqual(['a', 'b']);
+  });
+
+  it.each([
+    { label: 'a type assertion', object: '{ a: x as Record<string, string> | undefined, b }' },
+    { label: 'satisfies', object: '{ a: y satisfies Config<any, Context, any>, b }' },
+    { label: 'a function type', object: '{ a: x as Map<(v: number) => void, string> | null, b }' },
+    { label: 'an object type', object: '{ a: x as Map<string, { k: number }> | undefined, b }' },
+    { label: 'string literal types', object: "{ a: x as Pick<T, 'k' | '>'> | undefined, b }" },
+    { label: 'a conditional type', object: '{ a: x as Pair<T extends U ? V : W, X> | null, b }' },
+    {
+      label: 'nested type arguments',
+      object: '{ a: x as Map<Set<number>, string> | undefined, b }',
+    },
+    {
+      label: 'a bracket in a string type',
+      object: "{ a: x as Map<string, { k: ']' }> | undefined, b }",
+    },
+    { label: 'a generic function', object: '{ a: <T, U>(v: T, w: U) => v, b }' },
+  ])('reads no key from the type arguments of $label', ({ object }) => {
+    expect(keysOf(object)).toEqual(['a', 'b']);
+  });
+
+  it.each([
+    { label: 'a key', object: '{ a: x < y, b: z > (w), c }' },
+    { label: 'a key after a conditional', object: '{ a: x < y ? 1 : 2, b: z > (w), c }' },
+    { label: 'a spread', object: '{ a: x < y, b, ...z > w, c }' },
+    { label: 'the end of the object', object: '{ a: x < y, b, c }' },
+    { label: 'a shift', object: '{ a: x << 2, b: y >> 1, c }' },
+  ])('takes for comparisons the angle brackets around $label', ({ object }) => {
+    expect(keysOf(object)).toEqual(['a', 'b', 'c']);
+  });
+
+  it('does not look for type arguments past the end of the object', () => {
+    const shapes = extractResponseShapes('[res.json({ a: n < 1, b, c }), y > 2];');
+    expect(shapes.responseKeys).toEqual(['a', 'b', 'c']);
   });
 
   it('reads a dollar and a brace in a plain string as text', () => {
