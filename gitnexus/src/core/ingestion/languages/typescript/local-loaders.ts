@@ -31,6 +31,7 @@ const FUNCTION_TYPES = new Set([
   'method_definition',
   'method_signature',
   'abstract_method_signature',
+  'class_static_block',
 ]);
 const SCOPE_TAGS: Readonly<Record<string, ScopeKind>> = {
   '@scope.module': 'Module',
