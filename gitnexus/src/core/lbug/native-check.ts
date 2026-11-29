@@ -421,16 +421,24 @@ export function glibcTooOldMessage(stderr: string): string | null {
   ].join('\n');
 }
 
+const DYLD_MISSING_LIBRARY = /Library not loaded:\s*(\S+)/;
+const LD_SO_MISSING_LIBRARY_MARKER = ': cannot open shared object file';
+
 /**
- * The dynamic loader naming a dependency it could not find. Group 1 is the
- * library as the loader spelled it:
+ * The dependency the dynamic loader could not find, as the loader spelled it:
  *   macOS dyld:   `Library not loaded: @rpath/libssl.3.dylib`
  *   glibc ld.so:  `libssl.so.3: cannot open shared object file: No such file …`
+ * The ld.so form is located by its marker and the token before it. A leading
+ * `[^\s:]+` regex would backtrack quadratically on long stderr without the marker.
  */
-const MISSING_SHARED_LIBRARY_PATTERNS: readonly RegExp[] = [
-  /Library not loaded:\s*(\S+)/,
-  /([^\s:]+): cannot open shared object file/,
-];
+function loaderNamedLibrary(stderr: string): string | undefined {
+  const dyld = DYLD_MISSING_LIBRARY.exec(stderr)?.[1];
+  if (dyld !== undefined) return dyld;
+  const marker = stderr.indexOf(LD_SO_MISSING_LIBRARY_MARKER);
+  if (marker <= 0) return undefined;
+  const token = stderr.slice(0, marker).split(/[\s:]/).at(-1);
+  return token === undefined || token === '' ? undefined : token;
+}
 
 /** `libssl.3.dylib`, `libcrypto.3.dylib`, `libssl.so.3`, `libcrypto.so.3`. */
 const OPENSSL_3_LIBRARY = /^lib(?:ssl|crypto)(?:\.3\.dylib|\.so\.3)$/;
@@ -465,9 +473,8 @@ export function missingSharedLibraryMessage(
   stderr: string,
   platform: NodeJS.Platform = process.platform,
 ): string | null {
-  const library = MISSING_SHARED_LIBRARY_PATTERNS.map((pattern) => pattern.exec(stderr)?.[1])
-    .map((spelled) => (spelled === undefined ? undefined : path.posix.basename(spelled)))
-    .find((name) => name !== undefined);
+  const spelled = loaderNamedLibrary(stderr);
+  const library = spelled === undefined ? undefined : path.posix.basename(spelled);
   // The addon itself being unopenable is a missing/corrupt binary, not a host
   // dependency: leave that to the generic message.
   if (library === undefined || library === 'lbugjs.node') return null;

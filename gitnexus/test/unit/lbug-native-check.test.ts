@@ -362,6 +362,18 @@ describe('checkLbugNative', () => {
     },
   );
 
+  it('scans long loader output without the marker in linear time', () => {
+    // A leading `[^\s:]+` regex retried from every offset took ~1.3s at 40k
+    // characters and quadruples per doubling; 200k would exceed the test timeout.
+    expect(missingSharedLibraryMessage('a'.repeat(200_000), 'linux')).toBeNull();
+    expect(
+      missingSharedLibraryMessage(
+        `${'a'.repeat(200_000)} libssl.so.3: cannot open shared object file`,
+        'linux',
+      ),
+    ).toContain('  libssl.so.3');
+  });
+
   // POSIX-only for the same reason as the glibc wiring test: a shebang fake node.
   it.skipIf(process.platform === 'win32')(
     'checkLbugNative routes a missing shared library to that message, not the reinstall text',
