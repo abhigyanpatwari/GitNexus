@@ -188,4 +188,31 @@ describe('pool-adapter storage-version fail-fast and lock-retry backoff', () => 
       expect(createLbugDatabaseMock).toHaveBeenCalledTimes(3);
     },
   );
+
+  it.each(['Lock contention', 'lock conflict'])(
+    'retries when first open fails with %j and succeeds on the second attempt',
+    async (msg) => {
+      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+      const repoId = `recover-${msg.replace(/\s+/g, '-')}`;
+      touched.add(repoId);
+      const dbPath = dbPathFor(repoId);
+
+      let calls = 0;
+      createLbugDatabaseMock.mockImplementation(() => {
+        calls++;
+        if (calls === 1) {
+          throw new Error(msg);
+        }
+        return goodDb();
+      });
+
+      const initPromise = initLbug(repoId, dbPath);
+      await vi.waitFor(() => {
+        expect(createLbugDatabaseMock).toHaveBeenCalledTimes(1);
+      });
+      await vi.advanceTimersByTimeAsync(2000);
+      await expect(initPromise).resolves.toBe(true);
+      expect(createLbugDatabaseMock).toHaveBeenCalledTimes(2);
+    },
+  );
 });

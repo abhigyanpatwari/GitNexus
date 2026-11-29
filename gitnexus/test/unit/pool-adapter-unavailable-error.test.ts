@@ -219,8 +219,14 @@ describe('ladybugUnavailableError', () => {
       'lock timeout',
       'file is locked',
       'EBUSY: resource busy or locked, open C:\\work\\repo\\.gitnexus\\lbug',
+      'EBUSY: resource busy, open C:\\work\\repo\\.gitnexus\\lbug',
       'Cannot open file - Error 32: The process cannot access the file because it is being used by another process.',
       'WAL checkpoint failed: lock is held by another process',
+      'Lock contention',
+      'lock conflict',
+      'database is busy',
+      'file already in use by another process',
+      'deadlock detected',
     ];
     for (const msg of retryAndFormatMessages) {
       const err = new Error(msg);
@@ -264,10 +270,17 @@ describe('ladybugUnavailableError', () => {
     for (const msg of [
       'IO exception: Could not set lock on file : "C:\\Users\\A B\\repo\\.gitnexus\\lbug"',
       "IO exception: Could not set lock on file : 'C:\\Users\\A B\\repo\\.gitnexus\\lbug'",
+      'Lock contention on "C:\\Users\\A B\\repo\\.gitnexus\\lbug"',
+      'lock conflict on "C:\\Users\\A B\\repo\\.gitnexus\\lbug"',
+      'database is busy: "C:\\Users\\A B\\repo\\.gitnexus\\lbug"',
+      'file already in use by another process: "C:\\Users\\A B\\repo\\.gitnexus\\lbug"',
     ]) {
-      const err = ladybugUnavailableError('my-repo', new Error(msg), undefined, 'win32');
-      expect(err.message).toContain('Another process may be rebuilding the index');
-      expect(err.message).toContain(msg);
+      const dbPath = 'C:\\Users\\A B\\repo\\.gitnexus\\lbug';
+      const err = new Error(msg);
+      expect(isLbugLockContentionError(err, dbPath, 'win32')).toBe(true);
+      const formatted = ladybugUnavailableError('my-repo', err, dbPath, 'win32');
+      expect(formatted.message).toContain('Another process may be rebuilding the index');
+      expect(formatted.message).toContain(msg);
     }
   });
 
