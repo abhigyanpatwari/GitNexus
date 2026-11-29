@@ -1711,29 +1711,16 @@ describe('TypeScript non-null and parenthesized receivers', () => {
     result = await runPipelineFromRepo(path.join(FIXTURES, 'ts-nonnull-receiver'), () => {});
   }, 60000);
 
-  it('resolves user!.save() to User.save', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const edge = calls.find((c) => c.source === 'viaNonNull' && c.target === 'save');
-    expect(edge).toBeDefined();
-    expect(edge!.targetFilePath).toBe('src/user.ts');
-  });
-
-  it('resolves (repo).save() to Repo.save', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const edge = calls.find((c) => c.source === 'viaParens' && c.target === 'save');
-    expect(edge).toBeDefined();
-    expect(edge!.targetFilePath).toBe('src/repo.ts');
-  });
-  it('resolves (/* comment */ user).save() to User.save', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const edge = calls.find((c) => c.source === 'viaCommentedParens' && c.target === 'save');
-    expect(edge).toBeDefined();
-    expect(edge!.targetFilePath).toBe('src/user.ts');
-  });
-  it('resolves (repo! /* comment */).save() to Repo.save', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const edge = calls.find((c) => c.source === 'viaTrailingComment' && c.target === 'save');
-    expect(edge).toBeDefined();
-    expect(edge!.targetFilePath).toBe('src/repo.ts');
+  it.each([
+    ['viaNonNull', 'src/user.ts'],
+    ['viaParens', 'src/repo.ts'],
+    ['viaCommentedParens', 'src/user.ts'],
+    ['viaTrailingComment', 'src/repo.ts'],
+    ['viaNested', 'src/repo.ts'],
+  ])('%s calls only the save method in %s', (caller, targetFile) => {
+    const targets = getRelationships(result, 'CALLS')
+      .filter((call) => call.source === caller && call.target === 'save')
+      .map((call) => call.targetFilePath);
+    expect(targets).toEqual([targetFile]);
   });
 });
