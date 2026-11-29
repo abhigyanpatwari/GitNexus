@@ -12,7 +12,12 @@ export { splitRustUseDeclaration } from './import-decomposer.js';
 export { synthesizeRustReceiverBinding } from './receiver-binding.js';
 export { rustArityCompatibility } from './arity.js';
 export { rustMergeBindings } from './merge-bindings.js';
-export { rustBindingScopeFor, rustImportOwningScope, rustReceiverBinding } from './simple-hooks.js';
+export {
+  rustBindingScopeFor,
+  rustImportOwningScope,
+  rustNamespaceOf,
+  rustReceiverBinding,
+} from './simple-hooks.js';
 export {
   resolveRustImportTarget,
   rustWildcardNames,

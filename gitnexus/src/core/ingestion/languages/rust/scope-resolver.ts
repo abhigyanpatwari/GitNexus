@@ -8,6 +8,7 @@ import {
   rustArityCompatibility,
   rustMergeBindings,
   resolveRustImportTarget,
+  rustNamespaceOf,
   rustWildcardNames,
 } from './index.js';
 import { populateRustOwners } from './method-owners.js';
@@ -169,9 +170,11 @@ export const rustScopeResolver: ScopeResolver = {
     resolveRustImportTarget(targetRaw, fromFile, allFilePaths, resolutionConfig, context),
 
   // `use m::*` binds m's items and everything m republishes (#821); a name two
-  // globs supply as different items is ambiguous (E0659) and binds neither.
+  // globs supply as different items of one namespace is ambiguous (E0659) and
+  // binds neither.
   filterWildcardNames: rustWildcardNames,
   exclusiveWildcardReexports: true,
+  wildcardCollisionNamespace: rustNamespaceOf,
 
   mergeBindings: (existing, incoming, scopeId) => rustMergeBindings(existing, incoming, scopeId),
 

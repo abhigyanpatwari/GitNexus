@@ -1066,6 +1066,15 @@ export interface ScopeResolver {
   readonly exclusiveWildcardReexports?: boolean;
 
   /**
+   * The namespace a declaration's name lives in, for the binding-scope
+   * collisions `exclusiveWildcardReexports` refuses: two wildcard bindings of
+   * one name in one scope collide only within one namespace (Rust's types,
+   * values and macros). Omitted, every declaration shares one namespace.
+   * Forwarded to `FinalizeHooks.wildcardCollisionNamespace`.
+   */
+  readonly wildcardCollisionNamespace?: (def: SymbolDefinition) => string;
+
+  /**
    * A named import or named re-export can only bind to a MODULE-LEVEL
    * declaration of the target file — ECMAScript semantics, where
    * `import { x }` never reaches a class member. Opt-in: languages that bind

@@ -2794,10 +2794,22 @@ pub use self::b::picked;
 pub use b::*;
 `,
       'src/hidden/inner.rs': 'pub fn hidden_fn() -> u32 { 5 }\n',
-      'src/hidden/mod.rs': 'pub mod inner;\nuse inner::*;\n',
+      'src/hidden/mod.rs': 'pub mod inner;\npub mod child;\nuse inner::*;\n',
+      // A private glob's names are visible to the module's descendants.
+      'src/hidden/child.rs':
+        'use super::hidden_fn;\npub fn from_descendant() -> u32 { hidden_fn() }\n',
+      'src/crated/inner.rs': 'pub fn crated_fn() -> u32 { 12 }\n',
+      'src/crated/mod.rs': 'pub mod inner;\npub(crate) use inner::*;\n',
+      // `lib` is an ordinary module name below the crate root.
+      'src/nest/mod.rs': 'pub mod lib;\npub fn nest_fn() -> u32 { 13 }\n',
+      'src/nest/lib.rs': 'use super::*;\npub fn from_nested_lib() -> u32 { nest_fn() }\n',
       'src/cyc/left.rs': 'pub use super::right::*;\npub fn left_fn() -> u32 { 6 }\n',
       'src/cyc/right.rs': 'pub use super::left::*;\npub fn right_fn() -> u32 { 7 }\n',
       'src/cyc/mod.rs': 'pub mod left;\npub mod right;\n',
+      // A module and a fn of one name live in different namespaces: no E0659.
+      'src/kinds/mod.rs': 'pub mod tools;\n',
+      'src/kinds/tools.rs': 'pub fn inner_tool() -> u32 { 15 }\n',
+      'src/funcs.rs': 'pub fn tools() -> u32 { 14 }\n',
       'src/p.rs': 'pub fn both() -> u32 { 8 }\n',
       'src/q.rs': 'pub fn both() -> u32 { 9 }\n',
       'src/other/mod.rs': `pub fn deep_fn() -> u32 { 90 }
@@ -2808,12 +2820,19 @@ pub fn left_fn() -> u32 { 94 }
 pub fn right_fn() -> u32 { 95 }
 pub fn spin() -> u32 { 96 }
 pub fn shadowed() -> u32 { 97 }
+pub fn crated_fn() -> u32 { 98 }
+pub fn nest_fn() -> u32 { 99 }
+pub fn tools() -> u32 { 100 }
 `,
       'src/lib.rs': `pub mod a;
 pub mod cyc;
 pub mod text;
 pub mod hidden;
+pub mod crated;
+pub mod nest;
 pub mod other;
+pub mod kinds;
+pub mod funcs;
 pub mod p;
 pub mod q;
 pub mod users;
@@ -2823,14 +2842,14 @@ pub use crate::a::Widget as Gadget;
       'src/users.rs': `use crate::a::deep_fn;
 use crate::named_fn;
 use crate::Gadget;
-use crate::hidden::hidden_fn;
+use crate::crated::crated_fn;
 use crate::cyc::left::right_fn;
 use crate::cyc::right::left_fn;
 
 pub fn via_glob_reexport() -> u32 { deep_fn() }
 pub fn via_chain() -> u32 { named_fn() }
 pub fn via_alias_type() -> u32 { let g = Gadget; g.spin() }
-pub fn via_private_glob() -> u32 { hidden_fn() }
+pub fn via_crate_glob() -> u32 { crated_fn() }
 pub fn via_cycle_right() -> u32 { right_fn() }
 pub fn via_cycle_left() -> u32 { left_fn() }
 
@@ -2838,6 +2857,19 @@ pub mod globbed {
     use crate::a::*;
     pub fn glob_of_glob() -> u32 { deep_fn() }
     pub fn glob_of_named() -> u32 { picked() }
+}
+
+// hidden's private glob is not visible here, so only other supplies the name.
+pub mod peek {
+    use crate::hidden::*;
+    use crate::other::*;
+    pub fn via_private_glob() -> u32 { hidden_fn() }
+}
+
+pub mod mixed {
+    use crate::kinds::*;
+    use crate::funcs::*;
+    pub fn two_namespaces() -> u32 { tools() }
 }
 
 pub mod no_methods {
@@ -2884,12 +2916,25 @@ pub mod shadowing {
     // `super` of an inline `mod tests` is its own file, not the file's parent.
     ['upcases', 'src/text/case/upcase.rs:action'],
     ['local_wins', 'src/users.rs:shadowed'],
+    ['from_nested_lib', 'src/nest/mod.rs:nest_fn'],
+    ['two_namespaces', 'src/funcs.rs:tools'],
   ])('%s resolves to %s', (source, target) => {
     expect(targetsOf(source)).toEqual([target]);
   });
 
+  // rustc accepts `crate::m::name` through a restricted glob only where that
+  // glob is visible; which crate a file belongs to needs Cargo metadata.
+  if (withCargo) {
+    it.each([
+      ['via_crate_glob', 'src/crated/inner.rs:crated_fn'],
+      ['from_descendant', 'src/hidden/inner.rs:hidden_fn'],
+    ])('%s resolves to %s through a restricted glob', (source, target) => {
+      expect(targetsOf(source)).toEqual([target]);
+    });
+  }
+
   it('does not republish names through a private `use m::*`', () => {
-    expect(targetsOf('via_private_glob')).not.toContain('src/hidden/inner.rs:hidden_fn');
+    expect(targetsOf('via_private_glob')).toEqual(['src/other/mod.rs:hidden_fn']);
   });
 
   it('does not bind an impl method through a glob', () => {

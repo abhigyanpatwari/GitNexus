@@ -187,6 +187,18 @@ export interface FinalizeHooks {
   readonly wildcardCollisionIsAmbiguous?: boolean;
 
   /**
+   * The namespace a declaration's name lives in, for the binding-scope rule of
+   * `wildcardCollisionIsAmbiguous`: two wildcard bindings of one name collide
+   * only when their declarations share a namespace. Rust keeps types, values
+   * and macros apart, so a `mod x` from one glob and a `fn x` from another
+   * bind side by side. Omitted, every declaration shares one namespace.
+   *
+   * The module export surface still refuses such a pair: its re-export
+   * closure holds one declaration per name, so it could only pick one.
+   */
+  readonly wildcardCollisionNamespace?: (def: SymbolDefinition) => string;
+
+  /**
    * Export names a wildcard re-export never carries into the re-exporting
    * module's closure, although the source module publishes them and a named
    * re-export may still forward them. ECMAScript: `export * from M` skips
@@ -532,6 +544,7 @@ export function finalize(input: FinalizeInput, hooks: FinalizeHooks): FinalizeOu
   // input order within each file, and wildcard-expand where applicable.
   const entriesByScope =
     groupIndex.size === 0 ? undefined : new Map<ScopeId, readonly ImportEntry[]>();
+  const namespaceOfEdge = edgeNamespaces(input.files, hooks.wildcardCollisionNamespace);
   for (const file of input.files) {
     const drafts = edgeIndex.get(file.filePath);
     if (drafts === undefined) continue;
@@ -610,7 +623,9 @@ export function finalize(input: FinalizeInput, hooks: FinalizeHooks): FinalizeOu
     placeGroups();
     for (const [scopeId, edges] of finalizedByScope) {
       const frozen = Object.freeze(
-        hooks.wildcardCollisionIsAmbiguous === true ? dropCollidingWildcardNames(edges) : edges,
+        hooks.wildcardCollisionIsAmbiguous === true
+          ? dropCollidingWildcardNames(edges, namespaceOfEdge)
+          : edges,
       );
       linkedByScope.set(scopeId, frozen);
       entriesByScope?.set(scopeId, Object.freeze(entriesHere?.get(scopeId) ?? frozen));
@@ -2145,22 +2160,72 @@ function expandWildcard(
  * expanded edges binding one name to DIFFERENT declarations have no winner
  * where wildcard collisions are ambiguous (Rust E0659), so neither binds. An
  * explicit import or a local of that name is not a wildcard edge and still
- * binds; the same declaration reached through two wildcards is no collision.
+ * binds; the same declaration reached through two wildcards is no collision,
+ * and neither are two declarations in different namespaces (`namespaceOf`).
  */
-function dropCollidingWildcardNames(edges: ImportEdge[]): ImportEdge[] {
-  const defsByName = new Map<string, Set<string>>();
+function dropCollidingWildcardNames(
+  edges: ImportEdge[],
+  namespaceOf: ((edge: ImportEdge) => string) | undefined,
+): ImportEdge[] {
+  const colliding = collidingWildcardKeys(edges, (edge) => edge.localName);
+  if (colliding.size === 0) return edges;
+  if (namespaceOf === undefined) {
+    return edges.filter(
+      (edge) => edge.kind !== 'wildcard-expanded' || !colliding.has(edge.localName),
+    );
+  }
+  // Rare, so namespaces are looked up only for the names that collide at all.
+  const keyOf = (edge: ImportEdge): string => `${edge.localName}\0${namespaceOf(edge)}`;
+  const ambiguous = collidingWildcardKeys(
+    edges.filter((edge) => colliding.has(edge.localName)),
+    keyOf,
+  );
+  return edges.filter(
+    (edge) =>
+      edge.kind !== 'wildcard-expanded' ||
+      !colliding.has(edge.localName) ||
+      !ambiguous.has(keyOf(edge)),
+  );
+}
+
+/** Keys that two wildcard-expanded edges bind to different declarations. */
+function collidingWildcardKeys(
+  edges: readonly ImportEdge[],
+  keyOf: (edge: ImportEdge) => string,
+): ReadonlySet<string> {
+  const defsByKey = new Map<string, Set<string>>();
   for (const edge of edges) {
     if (edge.kind !== 'wildcard-expanded' || edge.targetDefId === undefined) continue;
-    let defs = defsByName.get(edge.localName);
-    if (defs === undefined) defsByName.set(edge.localName, (defs = new Set()));
+    const key = keyOf(edge);
+    const defs = defsByKey.get(key) ?? new Set<string>();
     defs.add(edge.targetDefId);
+    defsByKey.set(key, defs);
   }
   const colliding = new Set<string>();
-  for (const [name, defs] of defsByName) if (defs.size > 1) colliding.add(name);
-  if (colliding.size === 0) return edges;
-  return edges.filter(
-    (edge) => edge.kind !== 'wildcard-expanded' || !colliding.has(edge.localName),
-  );
+  for (const [key, defs] of defsByKey) if (defs.size > 1) colliding.add(key);
+  return colliding;
+}
+
+/**
+ * An edge's namespace under the provider's `wildcardCollisionNamespace`. The
+ * def index is built on first use: a wildcard edge's def may come through a
+ * re-export closure from a file other than `targetFile`.
+ */
+function edgeNamespaces(
+  files: readonly FinalizeFile[],
+  namespaceOf: ((def: SymbolDefinition) => string) | undefined,
+): ((edge: ImportEdge) => string) | undefined {
+  if (namespaceOf === undefined) return undefined;
+  let defById: Map<string, SymbolDefinition> | undefined;
+  return (edge) => {
+    if (defById === undefined) {
+      defById = new Map(
+        files.flatMap((file) => file.localDefs.map((def) => [def.nodeId, def] as const)),
+      );
+    }
+    const def = edge.targetDefId === undefined ? undefined : defById.get(edge.targetDefId);
+    return def === undefined ? '' : namespaceOf(def);
+  };
 }
 
 // ─── Internal: bindings materialization (phase 5) ───────────────────────────
