@@ -239,7 +239,9 @@ export async function reindexRepository(
   let args: Record<string, unknown>;
   try {
     const parsed: unknown = JSON.parse(body);
-    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) throw new Error();
+    if (!parsed || typeof parsed !== 'object' || Array.isArray(parsed)) {
+      throw new Error('Request body must be a JSON object.');
+    }
     args = parsed as Record<string, unknown>;
   } catch {
     return { statusCode: 400, payload: { error: 'Invalid JSON body' } };
@@ -372,24 +374,27 @@ function sendReindexJson(
   res.end(JSON.stringify(payload));
 }
 
-export async function handleReindexRequest(
+function checkReindexGate(
   req: http.IncomingMessage,
   res: ReindexRequestResponse,
   deps: ReindexRequestDeps,
-): Promise<void> {
+): { allowed: true; refreshEnabled: boolean } | { allowed: false } {
   const headers = req.headers as NodeJS.Dict<string | string[]>;
   if (Object.hasOwn(headers, 'origin') || Object.hasOwn(headers, 'Origin')) {
     sendReindexJson(res, 403, { error: 'Browser requests are not allowed for /reindex.' });
-    return;
+    return { allowed: false };
   }
   if (!deps.authToken) {
     sendReindexJson(res, 403, {
       error:
         '/reindex requires an auth token. Configure GITNEXUS_AUTH_TOKEN in the environment, .env.local, or .env.',
     });
-    return;
+    return { allowed: false };
   }
-  if (rejectUnauthorizedRequest(req.headers.authorization, deps.authToken, res)) return;
+  if (rejectUnauthorizedRequest(req.headers.authorization, deps.authToken, res)) {
+    return { allowed: false };
+  }
+
   let refreshEnabled: boolean;
   try {
     refreshEnabled =
@@ -398,38 +403,56 @@ export async function handleReindexRequest(
     sendReindexJson(res, 500, {
       error: error instanceof Error ? error.message : 'Unable to resolve reindex opt-in setting.',
     });
-    return;
+    return { allowed: false };
   }
   if (!refreshEnabled) {
     sendReindexJson(res, 403, {
       error: 'Reindex is disabled. Set GITNEXUS_MCP_ENABLE_REFRESH=1 to enable it.',
     });
-    return;
+    return { allowed: false };
   }
+  return { allowed: true, refreshEnabled };
+}
+
+async function readReindexBodyOrRespond(
+  req: http.IncomingMessage,
+  res: ReindexRequestResponse,
+  deps: ReindexRequestDeps,
+): Promise<string | undefined> {
+  try {
+    return await readBoundedBody(req, deps.bodyTimeoutMs, deps.maxBodyBytes);
+  } catch (error) {
+    if (error instanceof ReindexBodyReadError) {
+      if (error.statusCode === 408 || error.statusCode === 413) {
+        res.setHeader('Connection', 'close');
+      }
+      sendReindexJson(res, error.statusCode, { error: error.message });
+      return undefined;
+    }
+    sendReindexJson(res, 400, {
+      error: error instanceof Error ? error.message : 'Unable to read request body.',
+    });
+    return undefined;
+  }
+}
+
+export async function handleReindexRequest(
+  req: http.IncomingMessage,
+  res: ReindexRequestResponse,
+  deps: ReindexRequestDeps,
+): Promise<void> {
+  const gate = checkReindexGate(req, res, deps);
+  if (!gate.allowed) return;
 
   const endWork = deps.tracker.begin();
   try {
     deps.onAccepted?.();
 
-    let body: string;
-    try {
-      body = await readBoundedBody(req, deps.bodyTimeoutMs, deps.maxBodyBytes);
-    } catch (error) {
-      if (error instanceof ReindexBodyReadError) {
-        if (error.statusCode === 408 || error.statusCode === 413) {
-          res.setHeader('Connection', 'close');
-        }
-        sendReindexJson(res, error.statusCode, { error: error.message });
-        return;
-      }
-      sendReindexJson(res, 400, {
-        error: error instanceof Error ? error.message : 'Unable to read request body.',
-      });
-      return;
-    }
+    const body = await readReindexBodyOrRespond(req, res, deps);
+    if (body === undefined) return;
 
     try {
-      const result = await reindexRepository(deps.backend, body, refreshEnabled);
+      const result = await reindexRepository(deps.backend, body, gate.refreshEnabled);
       sendReindexJson(res, result.statusCode, result.payload);
     } catch (error) {
       sendReindexJson(res, 500, {
