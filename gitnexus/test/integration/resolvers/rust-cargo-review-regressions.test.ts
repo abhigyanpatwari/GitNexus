@@ -6,6 +6,7 @@ import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from './helpe
 import {
   loadRustCargoTargets,
   rustFilesShareCargoTarget,
+  rustUsesRelativeImportPaths,
 } from '../../../src/core/ingestion/languages/rust/cargo-targets.js';
 
 const PACKAGE = '[package]\nname="demo"\nedition="2021"\n';
@@ -15,8 +16,15 @@ async function check(files: Record<string, string>, expectedCalls: number, compl
   try {
     writeFixtureRepo(dir, { 'Cargo.toml': PACKAGE, ...files });
     const config = await loadRustCargoTargets(dir);
-    if (complete) expect(config).toBeDefined();
-    else expect(config).toBeUndefined();
+    // A member file always shares its own target; only unproven membership says
+    // otherwise (no metadata, or a module tree an unknown expansion may extend).
+    const members = Object.keys(files).filter(
+      (file) => rustUsesRelativeImportPaths(config, file) !== undefined,
+    );
+    expect(
+      members.length > 0 &&
+        members.every((file) => rustFilesShareCargoTarget(config, file, file) === true),
+    ).toBe(complete);
     const result = await runPipelineFromRepo(dir, () => {});
     const candidates = [...result.graph.iterNodes()].filter(
       (node) => node.properties.name === 'helper',
@@ -167,11 +175,24 @@ describe('Cargo review regressions (#3294)', () => {
     expect(calls).toEqual([]);
   });
 
-  it('preserves a labeled guess for an unmodeled extern-crate alias, not an alias-resolution claim', async () => {
+  it('resolves a glob through a crate-root extern-crate alias like the crate name', async () => {
     const { calls } = await check(
       {
         'src/lib.rs': 'pub fn helper() {}',
         'tests/caller.rs': 'extern crate demo as api; use api::*; pub fn caller() { helper(); }',
+      },
+      1,
+    );
+    expect(calls[0]?.targetFilePath).toBe('src/lib.rs');
+    expect(calls[0]?.rel).toMatchObject({ reason: 'import-resolved' });
+  });
+
+  it('preserves a labeled guess for an unmodeled module-level extern-crate alias, not an alias-resolution claim', async () => {
+    const { calls } = await check(
+      {
+        'src/lib.rs': 'pub fn helper() {}',
+        'tests/caller.rs':
+          'mod m { extern crate demo as api; use api::*; pub fn caller() { helper(); } }',
       },
       1,
       false,

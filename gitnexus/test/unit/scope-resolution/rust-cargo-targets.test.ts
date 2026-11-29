@@ -5,8 +5,11 @@ import path from 'node:path';
 import {
   cargoTargetRoots,
   loadRustCargoTargets,
+  rustCargoExternRoots,
+  rustCargoImportedModules,
   rustFilesShareCargoTarget,
   rustImportNamesCargoRoot,
+  rustUsesRelativeImportPaths,
 } from '../../../src/core/ingestion/languages/rust/cargo-targets.js';
 import { emitRustScopeCaptures } from '../../../src/core/ingestion/languages/rust/captures.js';
 import { interpretRustImport } from '../../../src/core/ingestion/languages/rust/interpret.js';
@@ -288,7 +291,35 @@ describe('Rust module membership', () => {
     'println!("item position");',
   ])('does not mistake unknown or shadowed expansion for a builtin: %s', async (source) => {
     const dir = fixture({ 'Cargo.toml': PACKAGE, 'src/lib.rs': source, 'tests/helper.rs': '' });
-    expect(await loadRustCargoTargets(dir)).toBeUndefined();
+    expect(
+      rustFilesShareCargoTarget(await loadRustCargoTargets(dir), 'src/lib.rs', 'src/lib.rs'),
+    ).toBeUndefined();
+  });
+
+  // One unknown expansion used to discard the module tree of the whole repo, so
+  // ordinary crates (serde derives, tokio attributes, any non-std macro) never
+  // got Cargo-aware import resolution. The tree is kept; only proofs need it whole.
+  it('keeps module topology when an unknown expansion leaves membership unproven', async () => {
+    const dir = fixture({
+      'Cargo.toml': PACKAGE,
+      'src/lib.rs': '#[derive(serde::Serialize)] struct T; lazy_static! {} mod child;',
+      'src/child.rs': 'mod grand;',
+      'src/child/grand.rs': '',
+    });
+    const config = await loadRustCargoTargets(dir);
+    expect(rustFilesShareCargoTarget(config, 'src/lib.rs', 'src/child.rs')).toBeUndefined();
+    expect(rustUsesRelativeImportPaths(config, 'src/child/grand.rs')).toBe(true);
+    expect(
+      rustCargoImportedModules(config, 'src/lib.rs', ['crate', 'child', 'grand'], '', false),
+    ).toEqual([{ file: 'src/child/grand.rs', module: '' }]);
+    // lib.rs may declare `generated` through the macro it cannot read: unknown.
+    expect(
+      rustCargoImportedModules(config, 'src/lib.rs', ['crate', 'generated'], '', false),
+    ).toBeUndefined();
+    // child.rs holds no unknown expansion, so a module it lacks is absent.
+    expect(
+      rustCargoImportedModules(config, 'src/lib.rs', ['crate', 'child', 'absent'], '', false),
+    ).toEqual([]);
   });
 
   it('does not assume a child-module macro is std when its parent shadows that name', async () => {
@@ -298,7 +329,9 @@ describe('Rust module membership', () => {
       'src/child.rs': 'fn f() { println!(); }',
       'tests/helper.rs': '',
     });
-    expect(await loadRustCargoTargets(dir)).toBeUndefined();
+    expect(
+      rustFilesShareCargoTarget(await loadRustCargoTargets(dir), 'src/lib.rs', 'src/lib.rs'),
+    ).toBeUndefined();
   });
   it('keeps build dependencies separate while retaining unit-test dependencies', async () => {
     const dir = fixture({
@@ -541,7 +574,8 @@ describe('Rust module membership', () => {
 
   it.each([
     'include!("generated.rs");',
-    'extern crate self as api;',
+    // only a crate root's aliases enter the extern prelude
+    'mod m { extern crate self as api; }',
     '#[cfg_attr(feature="x", path="elsewhere.rs")] mod helper;',
     '#[custom_macro] mod helper;',
     'mod missing;',
@@ -551,6 +585,42 @@ describe('Rust module membership', () => {
     expect(
       rustFilesShareCargoTarget(await loadRustCargoTargets(dir), 'src/lib.rs', 'tests/helper.rs'),
     ).toBeUndefined();
+  });
+
+  it('maps a crate-root extern crate alias like the crate it names', async () => {
+    const dir = fixture({
+      'Cargo.toml': '[workspace]\nmembers = ["dep", "app"]\n',
+      'dep/Cargo.toml': '[package]\nname = "dep"\nversion = "0.1.0"\nedition = "2021"\n',
+      'dep/src/lib.rs': 'pub mod inner;',
+      'dep/src/inner.rs': '',
+      'app/Cargo.toml':
+        '[package]\nname = "app"\nversion = "0.1.0"\nedition = "2021"\n[dependencies]\ndep = { path = "../dep" }\n',
+      'app/src/lib.rs':
+        'extern crate dep as renamed;\nextern crate self as api;\nextern crate serde as ser;\nextern crate dep;\nmod child;\n',
+      'app/src/child.rs': '',
+      'app/tests/helper.rs': '',
+    });
+    const config = await loadRustCargoTargets(dir);
+    expect(rustCargoExternRoots(config, 'app/src/lib.rs', 'renamed')).toEqual(['dep/src/lib.rs']);
+    expect(rustCargoExternRoots(config, 'app/src/lib.rs', 'api')).toEqual(['app/src/lib.rs']);
+    // a crate outside the workspace maps to nothing, like its own name
+    expect(rustCargoExternRoots(config, 'app/src/lib.rs', 'ser')).toEqual([]);
+    // the alias belongs to the declaring target's prelude only
+    expect(rustCargoExternRoots(config, 'app/tests/helper.rs', 'renamed')).toEqual([]);
+    expect(
+      rustCargoImportedModules(config, 'app/src/lib.rs', ['renamed', 'inner'], '', false),
+    ).toEqual([{ file: 'dep/src/inner.rs', module: '' }]);
+    // the declaration is also an item of the root module: `crate::renamed::…`
+    for (const head of ['renamed', 'dep']) {
+      expect(
+        rustCargoImportedModules(config, 'app/src/child.rs', ['crate', head, 'inner'], '', false),
+      ).toEqual([{ file: 'dep/src/inner.rs', module: '' }]);
+    }
+    expect(
+      rustCargoImportedModules(config, 'app/src/child.rs', ['crate', 'api', 'child'], '', false),
+    ).toEqual([{ file: 'app/src/child.rs', module: '' }]);
+    // a modelled alias leaves the membership proof complete
+    expect(rustFilesShareCargoTarget(config, 'app/src/lib.rs', 'app/tests/helper.rs')).toBe(false);
   });
 
   it('ignores module-like text in strings and comments', async () => {

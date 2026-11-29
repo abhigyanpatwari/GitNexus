@@ -36,10 +36,12 @@ import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shar
 import { perFileSet } from '../../utils/per-file-set.js';
 import { isOverloadableCallable } from '../../utils/callable-labels.js';
 import {
+  findClassBindingInScope,
   isClassLike,
   lookupBindingsAt,
   lookupNameClaim,
 } from '../../scope-resolution/scope/walkers.js';
+import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { WorkspaceResolutionIndex } from '../../scope-resolution/workspace-index.js';
 import {
@@ -52,6 +54,7 @@ import {
   type RustModule,
   type RustModuleIndex,
 } from './module-path.js';
+import { rustCargoExternRoots } from './cargo-targets.js';
 
 /**
  * Per-run memo of the crate-root index, keyed by the file set it was built from.
@@ -98,11 +101,18 @@ export function resolveRustQualifiedCallee(
 }
 
 export function resolveRustQualifiedFreeCall(
-  site: { readonly name: string; readonly rawQualifiedName?: string; readonly inScope: ScopeId },
+  site: {
+    readonly name: string;
+    readonly rawQualifiedName?: string;
+    readonly inScope: ScopeId;
+    readonly arity?: number;
+    readonly argumentTypes?: readonly string[];
+  },
   callerParsed: RustCaller,
   scopes: ScopeResolutionIndexes,
   workspaceIndex: WorkspaceResolutionIndex,
   allFilePaths: ReadonlySet<string>,
+  resolutionConfig?: unknown,
 ): SymbolDefinition | undefined {
   const raw = site.rawQualifiedName;
   if (raw === undefined) return undefined;
@@ -137,6 +147,17 @@ export function resolveRustQualifiedFreeCall(
   // lookup. What the filter still buys is skipping the per-site candidate search,
   // which is the part that scales with the workspace.
   const index = moduleIndexFor(allFilePaths);
+  // `dep::f()`: a Cargo dependency name heads a path from its crate's root.
+  const crate = externCrateModule(
+    qualifier[0],
+    callerParsed,
+    site.inScope,
+    scopes,
+    index,
+    resolutionConfig,
+  );
+  if (crate !== undefined)
+    return resolveInCrate(site, crate, qualifier.slice(1), scopes, workspaceIndex, index);
   const pass = passIndexFor(workspaceIndex, index, scopes);
   // A `use crate::modx as rp;` alias is a module name only in this file, so the
   // workspace-wide filter cannot know it; candidate 2 resolves it.
@@ -145,7 +166,7 @@ export function resolveRustQualifiedFreeCall(
     importedModulesNamed(qualifier[0], scopes, workspaceIndex, index, site.inScope).next().done ===
       true
   ) {
-    return undefined;
+    return resolveTypeQualifiedCall(site, qualifier, scopes);
   }
 
   const callerModule = callerModuleOf(callerParsed, site.inScope, scopes, index);
@@ -166,10 +187,178 @@ export function resolveRustQualifiedFreeCall(
   )) {
     const hit =
       findMemberInModule(targetModule, site.name, scopes, workspaceIndex, index) ??
-      findReexportedMember(targetModule, site.name, scopes, workspaceIndex, index);
+      findReexportedMember(targetModule, site.name, scopes, workspaceIndex, index, callerModule);
     if (hit !== undefined) return hit;
   }
+  const typed = resolveTypeQualifiedCall(site, qualifier, scopes);
+  if (typed !== undefined || qualifier.length < 2) return typed;
+  // `m::Type::assoc()`: the path before the type names its module.
+  const modulePath = qualifier.slice(0, -1);
+  const typeName = qualifier.at(-1);
+  const anchoredModule = resolveAnchoredModulePath(modulePath, callerModule);
+  if (typeName === undefined || anchoredModule === undefined) return undefined;
+  for (const targetModule of candidateModules(
+    anchoredModule,
+    modulePath,
+    callerModule,
+    callerParsed,
+    scopes,
+    workspaceIndex,
+    index,
+    site.inScope,
+  )) {
+    const owner = typeInModule(targetModule, typeName, scopes, workspaceIndex, index);
+    if (owner !== undefined) return associatedMember(owner, site, scopes);
+  }
   return undefined;
+}
+
+/**
+ * The root module of the crate a path's first segment names through the
+ * caller's extern prelude — a Cargo dependency or a crate-root `extern crate …
+ * as` alias. Only when nothing in scope binds the name in the type namespace:
+ * local modules, types and imports outrank the prelude. Undefined unless the
+ * name selects exactly one crate whose root the file layout also places.
+ */
+function externCrateModule(
+  head: string | undefined,
+  callerParsed: RustCaller,
+  inScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  index: RustModuleIndex,
+  resolutionConfig: unknown,
+): RustModule | undefined {
+  if (head === undefined) return undefined;
+  const [root, ...others] = rustCargoExternRoots(resolutionConfig, callerParsed.filePath, head);
+  if (root === undefined || others.length > 0) return undefined;
+  if (lookupNameClaim(inScope, head, scopes, { purpose: 'type' }).status !== 'absent')
+    return undefined;
+  const module = moduleOfFile(root, index);
+  return module?.segments.length === 0 ? module : undefined;
+}
+
+/** `dep::m::f()` or `dep::m::Type::f()`, read below the dependency's root module. */
+function resolveInCrate(
+  site: {
+    readonly name: string;
+    readonly arity?: number;
+    readonly argumentTypes?: readonly string[];
+  },
+  crate: RustModule,
+  path: readonly string[],
+  scopes: ScopeResolutionIndexes,
+  workspaceIndex: WorkspaceResolutionIndex,
+  index: RustModuleIndex,
+): SymbolDefinition | undefined {
+  const module = { crateRoot: crate.crateRoot, segments: [...path] };
+  const member =
+    findMemberInModule(module, site.name, scopes, workspaceIndex, index) ??
+    findReexportedMember(module, site.name, scopes, workspaceIndex, index);
+  const typeName = path.at(-1);
+  if (member !== undefined || typeName === undefined) return member;
+  const owner = typeInModule(
+    { crateRoot: crate.crateRoot, segments: path.slice(0, -1) },
+    typeName,
+    scopes,
+    workspaceIndex,
+    index,
+  );
+  return owner === undefined ? undefined : associatedMember(owner, site, scopes);
+}
+
+/**
+ * The struct, enum or trait `module` declares or `pub use`s under `typeName`;
+ * undefined unless exactly one.
+ */
+function typeInModule(
+  module: RustModule,
+  typeName: string,
+  scopes: ScopeResolutionIndexes,
+  workspaceIndex: WorkspaceResolutionIndex,
+  index: RustModuleIndex,
+): SymbolDefinition | undefined {
+  const found = new Map<string, SymbolDefinition>();
+  for (const defId of scopes.qualifiedNames.get(typeName)) {
+    const def = scopes.defs.get(defId);
+    if (def === undefined || !isClassLike(def.type)) continue;
+    const defModule = moduleOfDef(def.filePath, def.namespacePrefix, index);
+    if (defModule !== undefined && sameModule(defModule, module)) found.set(def.nodeId, def);
+  }
+  for (const moduleScope of moduleScopesFor(module, workspaceIndex, index, scopes)) {
+    for (const edge of scopes.imports.edgesAt(moduleScope.id) ?? []) {
+      if (edge.localName !== typeName || edge.targetDefId === undefined) continue;
+      if (edge.kind !== 'reexport' && edge.kind !== 'alias') continue;
+      const def = scopes.defs.get(edge.targetDefId);
+      if (def !== undefined && isClassLike(def.type)) found.set(def.nodeId, def);
+    }
+  }
+  const [only, ...rest] = found.values();
+  return rest.length === 0 ? only : undefined;
+}
+
+/**
+ * `Type::assoc()` — the qualifier names a TYPE, not a module: an associated fn
+ * (`Foo::new()`, `Value::string(v, span)`, `Self::new_unchecked(buf)`) of the
+ * type the caller sees under that name, chosen among that type's own members
+ * by arity and argument types. Previously refused here, so these calls — the
+ * usual Rust constructor shape — reached only the global name guess, which
+ * cannot tell `A::from_path` from `B::from_path`.
+ *
+ * A one-segment qualifier (`Foo::`, `Self::`) names a type in scope; a
+ * path-qualified one (`m::Foo::`) is resolved by the caller over the module tree.
+ */
+function resolveTypeQualifiedCall(
+  site: {
+    readonly name: string;
+    readonly inScope: ScopeId;
+    readonly arity?: number;
+    readonly argumentTypes?: readonly string[];
+  },
+  qualifier: readonly string[],
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  if (qualifier.length !== 1) return undefined;
+  let typeName = qualifier[0];
+  if (typeName === 'Self') {
+    // Inside an impl, `Self` is the impl's type; the enclosing fn carries it.
+    typeName = undefined;
+    for (
+      let scope = scopes.scopeTree.getScope(site.inScope);
+      scope !== undefined && typeName === undefined;
+      scope = scope.parent === null ? undefined : scopes.scopeTree.getScope(scope.parent)
+    ) {
+      for (const binding of scope.typeBindings.values()) {
+        if (binding.source === 'self') typeName = binding.rawName;
+      }
+    }
+  }
+  if (typeName === undefined) return undefined;
+  const owner = findClassBindingInScope(site.inScope, typeName, scopes);
+  return owner === undefined ? undefined : associatedMember(owner, site, scopes);
+}
+
+/** `owner`'s own callable named `site.name`, narrowed by arity and argument types. */
+function associatedMember(
+  owner: SymbolDefinition,
+  site: {
+    readonly name: string;
+    readonly arity?: number;
+    readonly argumentTypes?: readonly string[];
+  },
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  const members: SymbolDefinition[] = [];
+  for (const defId of scopes.qualifiedNames.get(site.name)) {
+    const def = scopes.defs.get(defId);
+    if (def !== undefined && def.ownerId === owner.nodeId && isOverloadableCallable(def.type)) {
+      members.push(def);
+    }
+  }
+  const [only, ...rest] =
+    members.length > 1
+      ? narrowOverloadCandidates(members, site.arity, site.argumentTypes)
+      : members;
+  return rest.length === 0 ? only : undefined;
 }
 
 /**
@@ -553,7 +742,14 @@ function findReexportedMember(
   scopes: ScopeResolutionIndexes,
   workspaceIndex: WorkspaceResolutionIndex,
   index: RustModuleIndex,
+  callerModule?: RustModule,
 ): SymbolDefinition | undefined {
+  // A private `use` binds its name for the module AND its descendants, so
+  // `crate::helper()` from a child sees a crate-root `use x::helper;`.
+  const insideTarget =
+    callerModule !== undefined &&
+    callerModule.crateRoot === targetModule.crateRoot &&
+    targetModule.segments.every((segment, i) => callerModule.segments[i] === segment);
   let unique: SymbolDefinition | undefined;
   let count = 0;
 
@@ -563,8 +759,14 @@ function findReexportedMember(
       // Only a `pub use` re-exports. A private `use` (`named`) makes the name
       // visible INSIDE the module and does not put it on the module's public
       // surface, so treating one as a re-export resolved paths that do not
-      // compile. `alias` carries `pub use x::y as name`, which does re-export.
-      if (edge.kind !== 'reexport' && edge.kind !== 'alias') continue;
+      // compile — from outside; a caller inside the module sees it.
+      // `alias` carries `pub use x::y as name`, which does re-export.
+      if (
+        edge.kind !== 'reexport' &&
+        edge.kind !== 'alias' &&
+        !(insideTarget && edge.kind === 'named')
+      )
+        continue;
 
       const resolved = resolveReexportTarget(edge, name, scopes, workspaceIndex);
       if (resolved === undefined) continue;

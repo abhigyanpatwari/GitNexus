@@ -138,7 +138,15 @@ function literalPath(text: string): string | undefined {
   }
 }
 
-/** External modules reachable from one source file; undefined is incomplete. */
+/**
+ * External modules reachable from one source file; undefined is incomplete.
+ *
+ * A construct whose expansion is unknown (a non-builtin derive or attribute, a
+ * non-std macro call, a parse error, an unlocatable `mod` file) could add a
+ * `mod` this walk cannot see. Without `onUncertain` that makes the whole result
+ * undefined; with it, the construct is reported and skipped, so the result is
+ * the modules this file provably declares — possibly not all of them.
+ */
 export function rustModuleFiles(
   root: Parser.SyntaxNode,
   file: string,
@@ -147,8 +155,17 @@ export function rustModuleFiles(
   missingFiles?: Set<string>,
   isCrateRoot = false,
   moduleLinks?: RustModuleLink[],
+  onUncertain?: () => void,
+  /** Receives `name → crates` for each `extern crate crate [as name];` at a Cargo root. */
+  externAliases?: Map<string, Set<string>>,
 ): readonly { file: string; ownsDirectory: boolean }[] | undefined {
-  if (root.hasError) return undefined;
+  /** True when the caller wants the strict all-or-nothing answer. */
+  const abort = (): boolean => {
+    if (onUncertain === undefined) return true;
+    onUncertain();
+    return false;
+  };
+  if (root.hasError && abort()) return undefined;
   // Built-in spellings are not proof when an import/local macro can shadow
   // them. Cross-file macro_use/macro_export remain unknown attributes below.
   const shadowed = new Set<string>();
@@ -161,7 +178,8 @@ export function rustModuleFiles(
       if (name) shadowed.add(name);
       // macro_rules textual scope can extend into child module files. Without
       // expansion/scope receipts, do not assume their same-named calls are std.
-      if (node.type === 'macro_definition' && name && EXPRESSION_MACROS.has(name)) return undefined;
+      if (node.type === 'macro_definition' && name && EXPRESSION_MACROS.has(name) && abort())
+        return undefined;
     }
     if (node.type === 'use_declaration') {
       for (const capture of splitRustUseDeclaration(node)) {
@@ -236,32 +254,39 @@ export function rustModuleFiles(
         const name = attribute?.namedChildren[0]?.text;
         if (name === 'derive') {
           const argumentsNode = attribute?.childForFieldName('arguments');
-          if (
-            !argumentsNode ||
-            !builtin('derive') ||
-            argumentsNode.namedChildren.length === 0 ||
-            argumentsNode.namedChildren.some(
+          const builtinDerive =
+            argumentsNode !== null &&
+            builtin('derive') &&
+            argumentsNode.namedChildren.length > 0 &&
+            argumentsNode.namedChildren.every(
               (item) =>
-                item.type !== 'identifier' ||
-                !BUILTIN_DERIVES.has(item.text) ||
-                !builtin(item.text),
-            ) ||
-            argumentsNode.children.some(
-              (item) =>
-                !['(', ')', ',', 'identifier', 'line_comment', 'block_comment'].includes(item.type),
-            )
-          )
-            return undefined;
-        } else if (!name || !NON_EXPANDING_ATTRIBUTES.has(name)) return undefined;
+                item.type === 'identifier' && BUILTIN_DERIVES.has(item.text) && builtin(item.text),
+            ) &&
+            argumentsNode.children.every((item) =>
+              ['(', ')', ',', 'identifier', 'line_comment', 'block_comment'].includes(item.type),
+            );
+          if (!builtinDerive && abort()) return undefined;
+        } else if ((!name || !NON_EXPANDING_ATTRIBUTES.has(name)) && abort()) return undefined;
         if (node.type === 'attribute_item') attributes.push(node);
         continue;
       }
       const attrs = attributes;
       attributes = [];
-      // The current scope captures do not carry extern-crate aliases. Do not
-      // certify a negative import-root proof from an incomplete namespace view.
-      if (node.type === 'extern_crate_declaration' && node.childForFieldName('alias') !== null) {
-        return undefined;
+      // At a Cargo root, `extern crate X as Y;` binds `Y` in the root module and
+      // adds it to the extern prelude; the loader maps it like a dependency
+      // name. Elsewhere an alias binds a module-local name the scope captures
+      // do not carry, so a negative import-root proof would rest on an
+      // incomplete namespace view.
+      if (node.type === 'extern_crate_declaration') {
+        const crate = node.childForFieldName('name')?.text;
+        const alias = node.childForFieldName('alias')?.text ?? crate;
+        if (isCrateRoot && context.node === root && crate && alias && externAliases) {
+          // Two declarations of one alias are `#[cfg]` alternatives: keep both.
+          let crates = externAliases.get(alias);
+          if (!crates) externAliases.set(alias, (crates = new Set()));
+          crates.add(crate);
+        } else if (node.childForFieldName('alias') !== null && abort()) return undefined;
+        continue;
       }
       const macro =
         node.type === 'macro_invocation'
@@ -285,8 +310,9 @@ export function rustModuleFiles(
           hasExpandingArguments(tokens) ||
           context.node.type === 'source_file' ||
           context.node.type === 'declaration_list'
-        )
-          return undefined;
+        ) {
+          if (abort()) return undefined;
+        }
         continue;
       }
       if (node.type !== 'mod_item') {
@@ -309,16 +335,29 @@ export function rustModuleFiles(
         continue;
       }
       const name = node.childForFieldName('name')?.text;
-      if (!name) return undefined;
+      if (!name) {
+        if (abort()) return undefined;
+        continue;
+      }
       let override: string | undefined;
+      let unknownPath = false;
       for (const attr of attrs) {
         const attribute = attr.namedChildren[0]!;
         if (attribute.namedChildren[0]?.text !== 'path') continue;
         const value = attribute.childForFieldName('value');
-        if (!value || override !== undefined) return undefined;
+        if (!value || override !== undefined) {
+          unknownPath = true;
+          break;
+        }
         override = literalPath(value.text);
-        if (override === undefined || path.posix.isAbsolute(override) || override.includes('\\'))
-          return undefined;
+        if (override === undefined || path.posix.isAbsolute(override) || override.includes('\\')) {
+          unknownPath = true;
+          break;
+        }
+      }
+      if (unknownPath) {
+        if (abort()) return undefined;
+        continue;
       }
       const body = node.childForFieldName('body');
       const module = [context.module, name].filter(Boolean).join('::');
@@ -346,7 +385,10 @@ export function rustModuleFiles(
             ];
       const existing = candidates.filter((candidate) => files.has(candidate));
       if (existing.length === 0) {
-        if (!missingFiles) return undefined;
+        if (!missingFiles) {
+          if (abort()) return undefined;
+          continue;
+        }
         for (const candidate of candidates) missingFiles.add(candidate);
         unresolved = true;
         continue;

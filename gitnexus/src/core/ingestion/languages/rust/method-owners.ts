@@ -4,6 +4,7 @@ import {
   populateClassOwnedMembers,
   tagNamespacePrefixes,
 } from '../../scope-resolution/scope/walkers.js';
+import { rustFilesKnownToShareTarget } from './cargo-targets.js';
 
 /**
  * Populate `ownerId` on Rust method defs.
@@ -35,6 +36,58 @@ export function populateRustOwners(parsed: ParsedFile): void {
   // matched by coincidence and the member was left looking like it belonged to
   // the parent module (#2741 review).
   tagNamespacePrefixes(parsed, { qualifiedNamesCarryNamespace: false });
+}
+
+const IMPL_TARGET_TYPES: ReadonlySet<string> = new Set(['Struct', 'Enum', 'Union']);
+
+/**
+ * Attach methods of an `impl T` block to a `T` declared in another file.
+ *
+ * {@link populateRustImplOwners} only sees one file, so `impl ParsedMenu { … }`
+ * in `key_spec.rs` for a struct in `reedline.rs` left its methods ownerless,
+ * and a receiver typed `ParsedMenu` then found the same-named FIELD instead of
+ * the method. rustc requires an inherent impl to sit in the crate that declares
+ * the type (E0116), so a type is accepted only on positive evidence that it
+ * shares a Cargo target with the impl, and only when it is the crate's sole
+ * module-level struct, enum or union of that name. No metadata: no change.
+ */
+export function populateRustWorkspaceOwners(
+  parsedFiles: readonly ParsedFile[],
+  ctx: { readonly resolutionConfig?: unknown },
+): void {
+  const config = ctx.resolutionConfig;
+  const typesByName = new Map<string, { readonly nodeId: string; readonly file: string }[]>();
+  for (const parsed of parsedFiles) {
+    for (const scope of parsed.scopes) {
+      if (scope.kind !== 'Module' && scope.kind !== 'Namespace') continue;
+      for (const [name, bindings] of scope.bindings) {
+        for (const binding of bindings) {
+          if (binding.origin !== 'local' || !IMPL_TARGET_TYPES.has(binding.def.type)) continue;
+          const entries = typesByName.get(name) ?? [];
+          entries.push({ nodeId: binding.def.nodeId, file: parsed.filePath });
+          typesByName.set(name, entries);
+        }
+      }
+    }
+  }
+  for (const parsed of parsedFiles) {
+    for (const scope of parsed.scopes) {
+      if (scope.kind !== 'Function') continue;
+      const methods = scope.ownedDefs.filter((d) => d.type === 'Method' && d.ownerId === undefined);
+      if (methods.length === 0) continue;
+      const receiver = [...scope.typeBindings.values()].find((tb) => tb.source === 'self')?.rawName;
+      const name = receiver?.replace(/<.*$/s, '').split('::').pop()?.trim();
+      if (!name) continue;
+      const owners = new Set(
+        (typesByName.get(name) ?? [])
+          .filter((type) => rustFilesKnownToShareTarget(config, parsed.filePath, type.file))
+          .map((type) => type.nodeId),
+      );
+      if (owners.size !== 1) continue;
+      const [ownerId] = owners;
+      for (const def of methods) (def as { ownerId?: string }).ownerId = ownerId;
+    }
+  }
 }
 
 function populateRustImplOwners(parsed: ParsedFile): void {

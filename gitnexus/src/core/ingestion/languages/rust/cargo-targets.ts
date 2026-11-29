@@ -144,10 +144,25 @@ class RustCargoTargets {
     readonly relativeUseByFile: ReadonlyMap<string, boolean | null>,
     readonly moduleChildren: ReadonlyMap<string, readonly RustModuleLocation[]>,
     readonly moduleParents: ReadonlyMap<string, readonly RustModuleLocation[]>,
+    /** Files holding a construct whose expansion may declare modules unseen. */
+    readonly opaqueFiles: ReadonlySet<string> = new Set(),
   ) {}
 }
 
-/** Resolve only module topology proven by the already-loaded Cargo ASTs. */
+/**
+ * Membership is a proof only when no file can declare a module the walk did
+ * not see. Every negative answer (two files share no target, a file is the sole
+ * root of its target) needs that; an incomplete config answers as no config.
+ */
+function proven(config: unknown): config is RustCargoTargets {
+  return config instanceof RustCargoTargets && config.opaqueFiles.size === 0;
+}
+
+/**
+ * Resolve only module topology proven by the already-loaded Cargo ASTs. A step
+ * that finds no child below an opaque file is unknown (undefined), not absent:
+ * the module may come from a macro or attribute the loader could not read.
+ */
 export function rustCargoImportedModules(
   config: unknown,
   caller: string,
@@ -206,12 +221,15 @@ export function rustCargoImportedModules(
     }
   }
   for (const part of parts) {
-    locations = locations.flatMap(
+    const next = locations.flatMap(
       (location) =>
         config.moduleChildren.get(
           moduleKey(location.file, [location.module, part].filter(Boolean).join('::')),
         ) ?? [],
     );
+    if (next.length === 0 && locations.some((location) => config.opaqueFiles.has(location.file)))
+      return undefined;
+    locations = next;
   }
   return [
     ...new Map(
@@ -238,7 +256,7 @@ export function rustCargoPubliclyReexports(
   name: string,
 ): boolean {
   return (
-    config instanceof RustCargoTargets &&
+    proven(config) &&
     config.publicUsesByFile.get(file)?.has(JSON.stringify([module, target, kind, name])) === true
   );
 }
@@ -251,7 +269,7 @@ export function rustImportNamesCargoRoot(
   candidate: string,
   importedModule: string,
 ): boolean {
-  if (!(config instanceof RustCargoTargets)) return false;
+  if (!proven(config)) return false;
   const segments = importedModule.split('::').filter(Boolean);
   if (segments.length !== 1) return false;
   for (const target of config.targetsByFile.get(caller) ?? []) {
@@ -263,7 +281,7 @@ export function rustImportNamesCargoRoot(
 /** Every known membership must identify this file as the entry point. A file
  *  shared as a module in another target does not have a single root role. */
 export function rustIsExclusiveCargoRoot(config: unknown, file: string): boolean {
-  if (!(config instanceof RustCargoTargets)) return false;
+  if (!proven(config)) return false;
   const targets = config.targetsByFile.get(file);
   return targets?.size === 1 && targets.has(file);
 }
@@ -275,7 +293,7 @@ export function rustImportReachesCargoTarget(
   candidate: string,
   importedModule: string,
 ): boolean {
-  if (!(config instanceof RustCargoTargets)) return false;
+  if (!proven(config)) return false;
   const name = importedModule.split('::').filter(Boolean)[0];
   if (!name) return false;
   const candidates = config.targetsByFile.get(candidate);
@@ -374,13 +392,46 @@ function cargoRootImports(
   return result;
 }
 
+/**
+ * Positive membership only: both files were reached from one target root. Sound
+ * on an incomplete tree, where an unseen module can add membership but never
+ * take a reached file out of its target.
+ */
+export function rustFilesKnownToShareTarget(
+  config: unknown,
+  first: string,
+  second: string,
+): boolean {
+  if (!(config instanceof RustCargoTargets)) return false;
+  const targets = config.targetsByFile.get(second);
+  return [...(config.targetsByFile.get(first) ?? [])].some((root) => targets?.has(root) === true);
+}
+
+/**
+ * Crate roots `name` names in `file`'s extern prelude: a Cargo path dependency,
+ * the package's library, or a crate-root `extern crate … as name;`. Positive
+ * facts only, so sound on an incomplete config; empty when nothing is known.
+ */
+export function rustCargoExternRoots(
+  config: unknown,
+  file: string,
+  name: string,
+): readonly string[] {
+  if (!(config instanceof RustCargoTargets)) return [];
+  const roots = new Set<string>();
+  for (const target of config.targetsByFile.get(file) ?? []) {
+    for (const root of config.rootImports.get(target)?.get(name) ?? []) roots.add(root);
+  }
+  return [...roots];
+}
+
 /** Undefined means no complete membership proof; never interpret it as disjoint. */
 export function rustFilesShareCargoTarget(
   config: unknown,
   caller: string,
   candidate: string,
 ): boolean | undefined {
-  if (!(config instanceof RustCargoTargets)) return undefined;
+  if (!proven(config)) return undefined;
   const callers = config.targetsByFile.get(caller);
   const candidates = config.targetsByFile.get(candidate);
   if (!callers || !candidates) return undefined;
@@ -584,6 +635,10 @@ export async function loadRustCargoTargets(repoPath: string): Promise<unknown> {
     // A file may be reached conventionally AND through #[path]. Those have
     // different submodule bases, so cache and visit both contexts separately.
     const childrenByFile = new Map<string, NonNullable<ReturnType<typeof rustModuleFiles>>>();
+    // Files whose module list may be incomplete; import topology treats a miss
+    // below one as unknown, and the membership proofs require there be none.
+    const opaqueFiles = new Set<string>();
+    const externAliasesByTarget = new Map<string, Map<string, Set<string>>>();
     let visits = 0;
     for (const target of roots) {
       const pending = [{ file: target, ownsDirectory: true }];
@@ -608,6 +663,7 @@ export async function loadRustCargoTargets(repoPath: string): Promise<unknown> {
           const tree = parseSourceSafe(parser, await read(file));
           const missing = new Set<string>();
           const moduleLinks: RustModuleLink[] = [];
+          const externAliases = new Map<string, Set<string>>();
           let result = rustModuleFiles(
             tree.rootNode,
             file,
@@ -616,10 +672,13 @@ export async function loadRustCargoTargets(repoPath: string): Promise<unknown> {
             missing,
             file === target,
             moduleLinks,
+            () => opaqueFiles.add(file),
+            externAliases,
           );
           if (result === undefined && missing.size > 0) {
             await discover(missing);
             moduleLinks.length = 0;
+            externAliases.clear();
             result = rustModuleFiles(
               tree.rootNode,
               file,
@@ -628,9 +687,12 @@ export async function loadRustCargoTargets(repoPath: string): Promise<unknown> {
               undefined,
               file === target,
               moduleLinks,
+              () => opaqueFiles.add(file),
+              externAliases,
             );
           }
           if (result === undefined) return undefined;
+          if (file === target) externAliasesByTarget.set(target, externAliases);
           publicUsesByFile.set(file, rustPublicUses(tree.rootNode));
           children = result;
           childrenByFile.set(key, children);
@@ -650,13 +712,38 @@ export async function loadRustCargoTargets(repoPath: string): Promise<unknown> {
         pending.push(...children);
       }
     }
+    const rootImports = cargoRootImports(manifestData, targetsByManifest);
+    // `extern crate X as Y;` at a target root: `Y` names what `X` names there
+    // (`self` is the target's own crate), in the extern prelude and as an item
+    // of the root module (`crate::Y::…`). A crate outside the workspace maps to
+    // nothing, like that crate's own name.
+    for (const [target, aliases] of externAliasesByTarget) {
+      let imports = rootImports.get(target);
+      if (!imports) rootImports.set(target, (imports = new Map()));
+      const named = new Map(
+        [...aliases].map(([alias, crates]) => [
+          alias,
+          [...crates].flatMap((crate) =>
+            crate === 'self' ? [target] : [...(imports.get(crate) ?? [])],
+          ),
+        ]),
+      );
+      for (const [alias, files] of named) {
+        if (files.length === 0) continue;
+        imports.set(alias, new Set([...(imports.get(alias) ?? []), ...files]));
+        for (const file of files) {
+          addLocation(moduleChildren, moduleKey(target, alias), { file, module: '' });
+        }
+      }
+    }
     return new RustCargoTargets(
       targetsByFile,
-      cargoRootImports(manifestData, targetsByManifest),
+      rootImports,
       publicUsesByFile,
       relativeUseByFile,
       new Map([...moduleChildren].map(([key, entries]) => [key, [...entries.values()]])),
       new Map([...moduleParents].map(([key, entries]) => [key, [...entries.values()]])),
+      opaqueFiles,
     );
   } catch {
     // I/O, parse or containment failure cannot establish target separation.

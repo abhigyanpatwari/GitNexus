@@ -3,8 +3,11 @@ import { syntheticCapture } from '../../utils/ast-helpers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
 /**
- * Given a function_item node that is inside an impl_item, synthesize a
- * self-type-binding capture if the function has a `self_parameter`.
+ * Given a function_item node that is inside an impl_item, synthesize the
+ * binding that names its impl type: `self` for a method with a
+ * `self_parameter`, `Self` for an associated fn (`fn new() -> Self`), which
+ * has no receiver but belongs to the type all the same — `Foo::new()` names it
+ * through the type, and the owner pass reads this binding to attach it.
  *
  * The impl_item structure:
  *   impl [TraitName for] TypeName { fn method(&self) { ... } }
@@ -26,14 +29,14 @@ export function synthesizeRustReceiverBinding(
       break;
     }
   }
-  if (!hasSelf) return null;
 
   const implType = getImplTargetType(implNode);
   if (implType === null) return null;
 
+  const name = hasSelf ? 'self' : 'Self';
   return {
-    '@type-binding.self': syntheticCapture('@type-binding.self', fnNode, 'self'),
-    '@type-binding.name': syntheticCapture('@type-binding.name', fnNode, 'self'),
+    '@type-binding.self': syntheticCapture('@type-binding.self', fnNode, name),
+    '@type-binding.name': syntheticCapture('@type-binding.name', fnNode, name),
     '@type-binding.type': syntheticCapture('@type-binding.type', fnNode, implType),
   };
 }

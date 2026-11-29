@@ -12,7 +12,7 @@ import {
   rustModuleItemsNamed,
   rustWildcardNames,
 } from './index.js';
-import { populateRustOwners } from './method-owners.js';
+import { populateRustOwners, populateRustWorkspaceOwners } from './method-owners.js';
 import { resolveRustQualifiedCallee, resolveRustQualifiedFreeCall } from './qualified-call.js';
 import { populateRustRangeBindings } from './range-binding.js';
 import {
@@ -178,13 +178,29 @@ export const rustScopeResolver: ScopeResolver = {
   exclusiveWildcardReexports: true,
   wildcardCollisionNamespaces: rustWildcardCollisionNamespaces,
   moduleItemsNamed: rustModuleItemsNamed,
+  // `use m::f` names a module item; it never reaches a method of an `impl`.
+  namedImportsBindTopLevelOnly: true,
 
   mergeBindings: (existing, incoming, scopeId) => rustMergeBindings(existing, incoming, scopeId),
 
   arityCompatibility: (callsite, def) => rustArityCompatibility(def, callsite),
 
-  resolveQualifiedFreeCall: (site, callerParsed, scopes, workspaceIndex, allFilePaths) =>
-    resolveRustQualifiedFreeCall(site, callerParsed, scopes, workspaceIndex, allFilePaths),
+  resolveQualifiedFreeCall: (
+    site,
+    callerParsed,
+    scopes,
+    workspaceIndex,
+    allFilePaths,
+    resolutionConfig,
+  ) =>
+    resolveRustQualifiedFreeCall(
+      site,
+      callerParsed,
+      scopes,
+      workspaceIndex,
+      allFilePaths,
+      resolutionConfig,
+    ),
 
   resolveQualifiedCallee: resolveRustQualifiedCallee,
 
@@ -219,6 +235,7 @@ export const rustScopeResolver: ScopeResolver = {
     emitRustTraitImplEdges(graph, parsedFiles, nodeLookup, scopes, recordTypeArguments),
 
   populateOwners: (parsed: ParsedFile) => populateRustOwners(parsed),
+  populateWorkspaceOwners: (parsedFiles, ctx) => populateRustWorkspaceOwners(parsedFiles, ctx),
 
   isSuperReceiver: () => false,
 

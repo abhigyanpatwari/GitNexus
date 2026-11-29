@@ -3,7 +3,10 @@ import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from './helpers.js';
-import { loadRustCargoTargets } from '../../../src/core/ingestion/languages/rust/cargo-targets.js';
+import {
+  loadRustCargoTargets,
+  rustFilesShareCargoTarget,
+} from '../../../src/core/ingestion/languages/rust/cargo-targets.js';
 
 describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
   it.each([
@@ -426,9 +429,9 @@ describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
       'include!("generated.rs");',
     ],
     [
-      'unmodeled extern-crate alias',
+      'unmodeled module-level extern-crate alias',
       '[package]\nname="unknown"\nversion="0.1.0"\nedition="2021"\n',
-      'extern crate self as api;',
+      'mod m { extern crate self as api; }',
     ],
   ])('does not bypass an explicit unresolved import with %s', async (_name, manifest, prefix) => {
     const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rust-cargo-unknown-'));
@@ -438,7 +441,10 @@ describe('Rust Cargo target boundaries in name fallback (#3253)', () => {
         'src/lib.rs': `${prefix}\nuse crate::helper; pub fn caller() { helper(); }`,
         'tests/helper.rs': 'pub fn helper() {}',
       });
-      expect(await loadRustCargoTargets(dir)).toBeUndefined();
+      // No membership proof: absent, unreadable, or incomplete metadata alike.
+      expect(
+        rustFilesShareCargoTarget(await loadRustCargoTargets(dir), 'src/lib.rs', 'src/lib.rs'),
+      ).toBeUndefined();
       const result = await runPipelineFromRepo(dir, () => {});
       const calls = getRelationships(result, 'CALLS').filter(
         (edge) => edge.source === 'caller' && edge.target === 'helper',

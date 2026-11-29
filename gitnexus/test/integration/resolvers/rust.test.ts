@@ -3157,6 +3157,509 @@ pub mod shadowing {
 });
 
 // ---------------------------------------------------------------------------
+// Cargo-aware named imports on ordinary crate roots
+//
+// The Cargo module tree used to be discarded for any crate with a non-builtin
+// derive, attribute or macro, so its import rules only ever ran on fixtures.
+// Kept for such crates (the serde derive below), three crate-root shapes that
+// are everywhere in real code must resolve. `src/other.rs` holds a same-named
+// decoy for each, so a name-based fallback cannot pass these rows.
+// ---------------------------------------------------------------------------
+
+describe('Rust Cargo-aware imports on crates with unknown expansions', () => {
+  let result: PipelineResult;
+  let root: string;
+
+  beforeAll(async () => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-rust-cargo-crate-roots-'));
+    writeFixtureRepo(root, {
+      'Cargo.toml': '[package]\nname = "roots"\nversion = "0.1.0"\nedition = "2021"\n',
+      'src/lib.rs': `#[derive(serde::Serialize)]
+pub struct Marker;
+mod did_you_mean;
+pub use did_you_mean::did_you_mean;
+pub mod query;
+pub mod dsl {
+    pub use crate::query::select;
+}
+pub use crate::query::select;
+pub mod range;
+pub mod backend;
+pub mod empty;
+pub mod help;
+pub mod ir;
+pub mod menu;
+pub mod migrations;
+pub mod one_of;
+pub mod other;
+mod private_helpers;
+use private_helpers::secret;
+pub mod spec;
+pub mod table;
+pub mod types;
+pub mod users;
+`,
+      // two trait impls give one type two `is_sub`s; the argument type decides
+      'src/types.rs': `pub struct Type;
+pub struct OneOf;
+pub trait Cmp<R> {
+    fn is_sub(&self, other: &R) -> bool;
+}
+impl Cmp<Type> for Type {
+    fn is_sub(&self, _other: &Self) -> bool { true }
+}
+`,
+      'src/one_of.rs': `use crate::types::{Cmp, OneOf, Type};
+impl Cmp<OneOf> for Type {
+    fn is_sub(&self, _other: &OneOf) -> bool { false }
+}
+impl Type {
+    pub fn compare_types(&self, other: &OneOf) -> bool { self.is_sub(other) }
+}
+`,
+      // two types share an associated fn name; the qualifier picks the type
+      'src/migrations.rs': `pub struct FileBasedMigrations;
+impl FileBasedMigrations {
+    pub fn from_path(_p: &str) -> Self { FileBasedMigrations }
+    pub fn default_dir() -> Self { Self::from_path("migrations") }
+}
+pub struct SqlFileMigration;
+impl SqlFileMigration {
+    pub fn from_path(_p: &str) -> Self { SqlFileMigration }
+}
+`,
+      // a glob that cannot supply `ir` must not hide the module's own file
+      'src/ir/mod.rs':
+        'mod call;\npub use call::*;\npub struct DataSlice {\n    pub start: u32,\n}\n',
+      'src/ir/call.rs': 'pub struct Call;\n',
+      'src/private_helpers.rs': 'pub fn secret() -> u32 { 7 }\n',
+      // a method declared first must not outrank the module fn for `use`
+      'src/table.rs': `pub struct NuTable;
+impl NuTable {
+    pub fn total_width(&self) -> u32 { 7 }
+}
+pub(crate) fn total_width(xs: &[u32]) -> u32 { xs.len() as u32 }
+`,
+      'src/menu.rs': 'pub struct ParsedMenu {\n    pub input_mode: u32,\n}\n',
+      'src/spec.rs': `use crate::menu::ParsedMenu;
+impl ParsedMenu {
+    pub fn input_mode(&self) -> u32 { 1 }
+    pub fn validate(&self) -> u32 { self.input_mode() }
+}
+`,
+      // another crate's homonym must not compete for the impl
+      'tests/decoy.rs': 'pub struct ParsedMenu;\n',
+      'src/help/mod.rs': `mod help_modules;
+pub use help_modules::HelpModules;
+pub(crate) use help_modules::help_modules;
+`,
+      'src/help/help_modules.rs': 'pub struct HelpModules;\npub fn help_modules() -> u32 { 6 }\n',
+      // another crate: a restricted re-export is invisible here
+      'tests/outside.rs':
+        'use roots::help::help_modules;\npub fn outside() -> u32 { help_modules() }\npub fn outside_private() -> u32 { roots::secret() }\n',
+      'src/empty.rs': `pub fn empty(items: &[u32]) -> bool {
+    let empty = items.is_empty();
+    empty
+}
+`,
+      'src/backend.rs': `#[cfg(feature = "postgres")]
+pub fn connect() -> u32 { 4 }
+#[cfg(not(feature = "postgres"))]
+pub fn connect() -> u32 { 5 }
+`,
+      'src/did_you_mean.rs': 'pub fn did_you_mean() -> u32 { 1 }\n',
+      'src/query.rs': 'pub fn select() -> u32 { 2 }\n',
+      'src/range.rs': `mod int_range {
+    pub struct IntRange;
+    impl IntRange {
+        pub fn start(&self) -> u32 { 3 }
+    }
+}
+pub use int_range::IntRange;
+`,
+      'src/other.rs': `pub fn did_you_mean() -> u32 { 90 }
+pub fn select() -> u32 { 91 }
+pub fn connect() -> u32 { 93 }
+pub fn help_modules() -> u32 { 94 }
+pub fn total_width(_: &[u32]) -> u32 { 95 }
+pub fn secret() -> u32 { 96 }
+pub struct DataSlice {
+    pub start: u32,
+}
+pub fn empty(_: &[u32]) -> bool { false }
+pub struct IntRange;
+impl IntRange {
+    pub fn start(&self) -> u32 { 92 }
+}
+`,
+      'src/users.rs': `use crate::backend::connect;
+use crate::empty::empty;
+use crate::help::help_modules;
+use crate::ir;
+use crate::migrations::{FileBasedMigrations, SqlFileMigration};
+use crate::table::total_width;
+use crate::did_you_mean;
+use crate::range::IntRange;
+use crate::select;
+
+pub fn value_beside_module() -> u32 { did_you_mean() }
+pub fn duplicate_reexport() -> u32 { select() }
+pub fn inline_mod_reexport(r: &IntRange) -> u32 { r.start() }
+pub fn cfg_alternatives() -> u32 { connect() }
+pub fn shadowed_by_local(xs: &[u32]) -> bool { empty(xs) }
+pub fn restricted_reexport() -> u32 { help_modules() }
+pub fn free_beside_method(xs: &[u32]) -> u32 { total_width(xs) }
+pub fn module_import() -> u32 { ir::DataSlice { start: 1 }.start }
+pub fn type_qualified_a() -> FileBasedMigrations { FileBasedMigrations::from_path("a") }
+pub fn type_qualified_b() -> SqlFileMigration { SqlFileMigration::from_path("b") }
+pub fn path_qualified() -> SqlFileMigration { crate::migrations::SqlFileMigration::from_path("c") }
+pub fn via_crate_private_use() -> u32 { crate::secret() }
+`,
+    });
+    result = await runPipelineFromRepo(root, () => {});
+  }, 60000);
+
+  afterAll(() => {
+    if (root) fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each([
+    // `mod did_you_mean; pub use did_you_mean::did_you_mean;` — module and value
+    ['value_beside_module', 'src/did_you_mean.rs:did_you_mean'],
+    // the same `pub use` written at the root and inside `pub mod dsl`
+    ['duplicate_reexport', 'src/query.rs:select'],
+    // re-export of an item an inline `mod` declares
+    ['inline_mod_reexport', 'src/range.rs:start'],
+    // one fn per `#[cfg]` arm: alternatives of one item, not homonyms
+    ['cfg_alternatives', 'src/backend.rs:connect'],
+    // `let empty` inside `fn empty` is no rival to the item
+    ['shadowed_by_local', 'src/empty.rs:empty'],
+    // `pub(crate) use help_modules::help_modules;` beside `mod help_modules;`
+    ['restricted_reexport', 'src/help/help_modules.rs:help_modules'],
+    // `impl ParsedMenu` in another file than the struct: the method, not the field
+    ['validate', 'src/spec.rs:input_mode'],
+    // `use crate::ir;` then `ir::DataSlice { .. }`: the module's own file
+    ['module_import', 'src/ir/mod.rs:DataSlice'],
+    // `other: &OneOf` selects the `Cmp<OneOf>` impl's method
+    ['compare_types', 'src/one_of.rs:is_sub'],
+  ])('%s resolves to %s', (source, target) => {
+    expect([
+      ...new Set(
+        getRelationships(result, 'CALLS')
+          .filter((c) => c.source === source)
+          .map((c) => `${c.targetFilePath}:${c.target}`),
+      ),
+    ]).toEqual([target]);
+  });
+
+  it('binds a `use` to the module fn, not a same-named method declared first', () => {
+    expect(
+      getRelationships(result, 'CALLS')
+        .filter((c) => c.source === 'free_beside_method')
+        .map((c) => c.rel.targetId),
+    ).toEqual(['Function:src/table.rs:total_width']);
+  });
+
+  it.each([
+    ['type_qualified_a', 'Function:src/migrations.rs:FileBasedMigrations.from_path#1'],
+    ['type_qualified_b', 'Function:src/migrations.rs:SqlFileMigration.from_path#1'],
+    // `Self::from_path` inside `impl FileBasedMigrations`
+    ['default_dir', 'Function:src/migrations.rs:FileBasedMigrations.from_path#1'],
+    // `crate::migrations::SqlFileMigration::from_path`: module path, then type
+    ['path_qualified', 'Function:src/migrations.rs:SqlFileMigration.from_path#1'],
+    // `crate::secret()` from a child sees the crate root's private `use`
+    ['via_crate_private_use', 'Function:src/private_helpers.rs:secret'],
+  ])('resolves the qualified call in %s to %s', (source, target) => {
+    expect(
+      getRelationships(result, 'CALLS')
+        .filter((c) => c.source === source)
+        .map((c) => c.rel.targetId),
+    ).toEqual([target]);
+  });
+
+  it('does not follow a private crate-root `use` from another crate', () => {
+    expect(
+      getRelationships(result, 'CALLS')
+        .filter((c) => c.source === 'outside_private')
+        .map((c) => c.targetFilePath),
+    ).not.toContain('src/private_helpers.rs');
+  });
+
+  it('does not follow a restricted re-export from another crate', () => {
+    expect(
+      getRelationships(result, 'CALLS')
+        .filter((c) => c.source === 'outside')
+        .map((c) => c.targetFilePath),
+    ).not.toContain('src/help/help_modules.rs');
+  });
+});
+
+// Argument types inferred from same-file expressions pick between two
+// `compare_types` impls on one type (nushell's `Type: CompareTypes<Self>` and
+// `CompareTypes<OneOf>`), where the receiver alone ties.
+describe('Rust overloads narrowed by inferred argument types', () => {
+  let result: PipelineResult;
+  let root: string;
+
+  beforeAll(async () => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-rust-arg-types-'));
+    writeFixtureRepo(root, {
+      'Cargo.toml': '[package]\nname = "argtypes"\nversion = "0.1.0"\nedition = "2021"\n',
+      'src/lib.rs': `pub mod ty;
+pub mod one_of;
+pub trait CompareTypes<Rhs = Self> {
+    fn compare_types(&self, other: &Rhs) -> u32;
+}
+`,
+      'src/ty.rs': `use crate::CompareTypes;
+use crate::one_of::OneOf;
+pub enum Type {
+    Int,
+    Record(u32),
+    List(Box<Type>),
+}
+impl Type {
+    pub fn list(inner: Type) -> Self { Type::List(Box::new(inner)) }
+    pub fn one_of() -> Self { Type::Int }
+    pub fn is_int(&self) -> bool { true }
+}
+impl CompareTypes for Type {
+    fn compare_types(&self, _other: &Self) -> u32 { 1 }
+}
+pub fn variant_arg() -> u32 {
+    let t = Type::one_of();
+    t.compare_types(&Type::Int)
+}
+pub fn tuple_variant_let() -> u32 {
+    let single = Type::Record(1);
+    let union = Type::one_of();
+    union.compare_types(&single)
+}
+pub fn assoc_return_arg() -> u32 {
+    let u = Type::one_of();
+    u.compare_types(&Type::list(Type::Int))
+}
+pub fn clone_arg() -> u32 {
+    let s = Type::Int;
+    let u = Type::one_of();
+    u.compare_types(&s.clone())
+}
+pub fn chained_receiver() -> u32 {
+    let single = Type::Record(1);
+    Type::list(single.clone()).compare_types(&Type::list(single))
+}
+pub fn struct_literal_arg() -> u32 {
+    let u = Type::one_of();
+    u.compare_types(&OneOf { n: 1 })
+}
+pub fn shadowed_untyped() -> u32 {
+    let s: OneOf = OneOf { n: 1 };
+    let s = Type::Int;
+    let u = Type::one_of();
+    u.compare_types(&s)
+}
+pub fn out_of_block(s: Type) -> u32 {
+    {
+        let s = OneOf { n: 1 };
+        let _ = s.n;
+    }
+    let u = Type::one_of();
+    u.compare_types(&s)
+}
+pub fn guard_reads(s: Type, n: u32) -> u32 {
+    let u = Type::one_of();
+    match n {
+        _ if s.is_int() => u.compare_types(&s),
+        _ => 0,
+    }
+}
+pub fn for_iterator(s: Type) -> u32 {
+    let u = Type::one_of();
+    let mut total = 0;
+    for s in [u.compare_types(&s)] {
+        total += s;
+    }
+    total
+}
+pub fn arm_binding(s: Type) -> u32 {
+    let u = Type::one_of();
+    match s {
+        t => u.compare_types(&t),
+    }
+}
+pub fn unknown_arg(s: &dyn std::any::Any) -> u32 {
+    let u = Type::one_of();
+    u.compare_types(s)
+}
+`,
+      'src/one_of.rs': `use crate::CompareTypes;
+use crate::ty::Type;
+pub struct OneOf {
+    pub n: u32,
+}
+impl CompareTypes<OneOf> for Type {
+    fn compare_types(&self, _other: &OneOf) -> u32 { 2 }
+}
+`,
+    });
+    result = await runPipelineFromRepo(root, () => {});
+  }, 60000);
+
+  afterAll(() => {
+    if (root) fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const targets = (source: string) => [
+    ...new Set(
+      getRelationships(result, 'CALLS')
+        .filter((c) => c.source === source && c.target === 'compare_types')
+        .map((c) => c.targetFilePath),
+    ),
+  ];
+
+  it.each([
+    // `Type::Int`: a unit variant of a same-file enum
+    ['variant_arg', 'src/ty.rs'],
+    // `let single = Type::Record(1)`: a tuple variant
+    ['tuple_variant_let', 'src/ty.rs'],
+    // `Type::list(..)` returns `Self` in an inherent impl of this file
+    ['assoc_return_arg', 'src/ty.rs'],
+    // `.clone()` keeps its receiver's type
+    ['clone_arg', 'src/ty.rs'],
+    // the nushell shape: a call-result receiver and a call-result argument
+    ['chained_receiver', 'src/ty.rs'],
+    // `OneOf { .. }` selects the `CompareTypes<OneOf>` impl
+    ['struct_literal_arg', 'src/one_of.rs'],
+    // an untyped `let` shadows the annotated one before it
+    ['shadowed_untyped', 'src/ty.rs'],
+    // a `let` in a closed block does not reach the call
+    ['out_of_block', 'src/ty.rs'],
+    // a match guard reads `s`; it does not rebind it
+    ['guard_reads', 'src/ty.rs'],
+    // a `for` pattern binds in the body, not in the iterator expression
+    ['for_iterator', 'src/ty.rs'],
+    // `match s { t => … }` binds `t` to the scrutinee
+    ['arm_binding', 'src/ty.rs'],
+  ])('%s calls compare_types in %s', (source, file) => {
+    expect(targets(source)).toEqual([file]);
+  });
+
+  it('still refuses when the argument type is unknown', () => {
+    expect(targets('unknown_arg')).toEqual([]);
+  });
+});
+
+// Paths whose first segment is a Cargo dependency — or a crate-root
+// `extern crate X as Y;` alias of one — name that crate's root module
+// (diesel_bench/build.rs: `migrations::FileBasedMigrations::from_path`).
+describe('Rust qualified calls through extern crate names', () => {
+  let result: PipelineResult;
+  let root: string;
+  const library = (n: number) => `mod file_based;
+pub use crate::file_based::FileBasedMigrations;
+pub fn helper() -> u32 { ${n} }
+pub mod inner {
+    pub fn deep() -> u32 { ${n} }
+}
+`;
+  const fileBased = `pub struct FileBasedMigrations;
+impl FileBasedMigrations {
+    pub fn from_path(_p: &str) -> Self { FileBasedMigrations }
+}
+`;
+
+  beforeAll(async () => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-rust-extern-paths-'));
+    writeFixtureRepo(root, {
+      'Cargo.toml': '[workspace]\nmembers = ["migrations_lib", "decoy", "bench"]\n',
+      'migrations_lib/Cargo.toml':
+        '[package]\nname = "diesel_migrations"\nversion = "0.1.0"\nedition = "2021"\n',
+      'migrations_lib/src/lib.rs': library(1),
+      'migrations_lib/src/file_based.rs': fileBased,
+      'decoy/Cargo.toml': '[package]\nname = "decoy"\nversion = "0.1.0"\nedition = "2021"\n',
+      'decoy/src/lib.rs': library(2),
+      'decoy/src/file_based.rs': fileBased,
+      'bench/Cargo.toml': `[package]
+name = "bench"
+version = "0.1.0"
+edition = "2021"
+build = "build.rs"
+
+[dependencies]
+diesel_migrations = { path = "../migrations_lib" }
+
+[build-dependencies]
+diesel_migrations = { path = "../migrations_lib" }
+`,
+      'bench/build.rs': `extern crate diesel_migrations as migrations;
+fn build_alias_type() {
+    let migrations = migrations::FileBasedMigrations::from_path("m");
+    let _ = migrations;
+}
+fn build_alias_fn() -> u32 { migrations::helper() }
+fn build_alias_use() -> u32 {
+    use migrations::helper;
+    helper()
+}
+fn main() {
+    build_alias_type();
+    let _ = build_alias_fn() + build_alias_use();
+}
+`,
+      'bench/src/lib.rs': `extern crate self as api;
+pub mod local {
+    pub fn deep() -> u32 { 3 }
+}
+pub fn crate_type() {
+    let _m = diesel_migrations::FileBasedMigrations::from_path("x");
+}
+pub fn crate_fn() -> u32 { diesel_migrations::helper() }
+pub fn crate_module_fn() -> u32 { diesel_migrations::inner::deep() }
+pub fn self_alias() -> u32 { api::local::deep() }
+pub fn not_a_dependency() -> u32 { decoy::helper() }
+pub mod shadow;
+`,
+      'bench/src/shadow.rs': `pub mod diesel_migrations {
+    pub fn helper() -> u32 { 9 }
+}
+pub fn local_first() -> u32 { diesel_migrations::helper() }
+`,
+    });
+    result = await runPipelineFromRepo(root, () => {});
+  }, 60000);
+
+  afterAll(() => {
+    if (root) fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const calls = (source: string) =>
+    getRelationships(result, 'CALLS')
+      .filter((c) => c.source === source)
+      .map((c) => c.rel.targetId);
+
+  it.each([
+    [
+      'build_alias_type',
+      'Function:migrations_lib/src/file_based.rs:FileBasedMigrations.from_path#1',
+    ],
+    ['build_alias_fn', 'Function:migrations_lib/src/lib.rs:helper'],
+    ['build_alias_use', 'Function:migrations_lib/src/lib.rs:helper'],
+    ['crate_type', 'Function:migrations_lib/src/file_based.rs:FileBasedMigrations.from_path#1'],
+    ['crate_fn', 'Function:migrations_lib/src/lib.rs:helper'],
+    ['crate_module_fn', 'Function:migrations_lib/src/lib.rs:inner.deep'],
+    ['self_alias', 'Function:bench/src/lib.rs:local.deep'],
+    // a module in scope outranks the extern prelude
+    ['local_first', 'Function:bench/src/shadow.rs:diesel_migrations.helper'],
+  ])('resolves %s to %s', (source, target) => {
+    expect(calls(source)).toEqual([target]);
+  });
+
+  it('does not resolve a crate that is not a dependency', () => {
+    expect(calls('not_a_dependency')).not.toContain('Function:decoy/src/lib.rs:helper');
+  });
+});
+
+// ---------------------------------------------------------------------------
 // #2730 — a module-qualified call must not bind to a same-named local fn
 //
 // `tools::dispatch(...)` is captured as a FREE call named `dispatch`. Before
@@ -3374,8 +3877,15 @@ describe('Rust type-qualified calls are not treated as module paths (#2730 revie
     const edges = getRelationships(result, 'CALLS').filter(
       (c) => c.source === 'build' && c.target === 'new',
     );
-    const moduleLevel = edges.filter((c) => c.targetLabel === 'Function');
-    expect(moduleLevel).toEqual([]);
+    // Rust methods carry the Function label too, so compare node identity.
+    expect(edges.map((c) => c.rel.targetId)).not.toContain('Function:src/client/mod.rs:new');
+  });
+
+  it('binds ClientBuilder::new() to the associated fn through the type', () => {
+    const edges = getRelationships(result, 'CALLS').filter((c) => c.source === 'build');
+    expect(edges.map((c) => c.rel.targetId)).toEqual([
+      'Function:src/client/mod.rs:ClientBuilder.new#0',
+    ]);
   });
 
   it('still resolves a genuine module qualifier', () => {

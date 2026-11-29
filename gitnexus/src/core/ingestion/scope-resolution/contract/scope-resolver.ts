@@ -1645,6 +1645,9 @@ export interface ScopeResolver {
     scopes: ScopeResolutionIndexes,
     workspaceIndex: WorkspaceResolutionIndex,
     allFilePaths: ReadonlySet<string>,
+    /** Opaque workspace metadata from this provider's `loadResolutionConfig`,
+     *  for path heads only that metadata names (Rust Cargo dependency names). */
+    resolutionConfig?: unknown,
   ) => SymbolDefinition | undefined;
 
   /**

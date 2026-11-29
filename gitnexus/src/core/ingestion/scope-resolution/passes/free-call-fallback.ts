@@ -319,7 +319,14 @@ export function emitFreeCallFallback(
         options.qualifiedFreeCallOutranksNameClaim === true &&
         options.resolveQualifiedFreeCall !== undefined &&
         site.rawQualifiedName !== undefined
-          ? options.resolveQualifiedFreeCall(site, parsed, scopes, workspaceIndex, allFilePaths())
+          ? options.resolveQualifiedFreeCall(
+              site,
+              parsed,
+              scopes,
+              workspaceIndex,
+              allFilePaths(),
+              options.resolutionConfig,
+            )
           : undefined;
       if (blocksCall && qualifiedFnDef === undefined) {
         options.recordSourceBinding?.(site, {
@@ -516,6 +523,7 @@ export function emitFreeCallFallback(
             scopes,
             workspaceIndex,
             allFilePaths(),
+            options.resolutionConfig,
           );
         }
       }

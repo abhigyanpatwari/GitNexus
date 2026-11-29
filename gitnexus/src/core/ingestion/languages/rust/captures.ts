@@ -106,6 +106,7 @@ export function emitRustScopeCaptures(
   const rawMatches = getRustScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
   const nameClaims = collectRustNameClaims(tree.rootNode);
+  let typeFacts: RustFileTypeFacts | undefined;
 
   for (const m of rawMatches) {
     const grouped: Record<string, Capture> = {};
@@ -208,6 +209,17 @@ export function emitRustScopeCaptures(
             String(arity.requiredParameterCount),
           );
         }
+        // Rust has no overloading, but one receiver type can carry same-named
+        // methods from several trait impls (`impl Cmp<A> for T`, `impl Cmp<B>
+        // for T`); parameter types let narrowing tell them apart.
+        const parameterTypes = computeRustParameterTypes(fnNode, implNode);
+        if (parameterTypes !== undefined) {
+          grouped['@declaration.parameter-types'] = syntheticCapture(
+            '@declaration.parameter-types',
+            fnNode,
+            JSON.stringify(parameterTypes),
+          );
+        }
       }
     }
 
@@ -282,6 +294,20 @@ export function emitRustScopeCaptures(
       if (callNode !== null) {
         const arity = computeRustCallArity(callNode);
         grouped['@reference.arity'] = syntheticCapture('@reference.arity', callNode, String(arity));
+        const argumentTypes =
+          callNode.type === 'call_expression'
+            ? computeRustArgumentTypes(
+                callNode,
+                (typeFacts ??= collectRustFileTypeFacts(tree.rootNode)),
+              )
+            : undefined;
+        if (argumentTypes !== undefined) {
+          grouped['@reference.parameter-types'] = syntheticCapture(
+            '@reference.parameter-types',
+            callNode,
+            JSON.stringify(argumentTypes),
+          );
+        }
       }
     }
 
@@ -440,6 +466,329 @@ function computeRustDeclarationArity(fnNode: SyntaxNode): {
   }
   // Rust has no default parameters or overloading
   return { parameterCount: count, requiredParameterCount: count };
+}
+
+/**
+ * A parameter or argument type as an overload-narrowing slot: references and
+ * lifetimes stripped (`&'a mut OneOf` → `OneOf`), `Self` read as the impl's
+ * type, everything else kept exactly — unlike `normalizeRustTypeName`, which
+ * collapses `Vec<Foo>` and `Option<Foo>` to `Foo` for receiver typing and would
+ * make distinct signatures look equal here. `impl`/`dyn` types name no single
+ * type: unknown (`''`), which narrowing skips.
+ */
+function rustSlotType(
+  text: string,
+  selfType: string | undefined,
+  typeParameters: ReadonlySet<string>,
+): string {
+  let t = text.trim();
+  while (t.startsWith('&')) t = t.slice(1).replace(/^\s*('\w+\s*)?(mut\s+)?/, '');
+  // `impl Trait`, `dyn Trait` and a generic `T` each stand for many types.
+  if (/^(impl|dyn)\b/.test(t) || typeParameters.has(t)) return '';
+  t = t.replace(/\s+/g, '');
+  // `let x: _ = …` leaves the type to inference.
+  if (t.length === 0 || t === '_') return '';
+  if (/\bSelf\b/.test(t)) {
+    if (selfType === undefined) return '';
+    t = t.replace(/\bSelf\b/g, selfType);
+  }
+  return t;
+}
+
+/** Generic parameter names declared by a fn and its enclosing impl. */
+function rustTypeParameters(fnNode: SyntaxNode, implNode: SyntaxNode | null): Set<string> {
+  const names = new Set<string>();
+  for (const owner of [fnNode, implNode]) {
+    for (const param of owner?.childForFieldName('type_parameters')?.namedChildren ?? []) {
+      const name =
+        param.type === 'type_identifier'
+          ? param.text
+          : (param.childForFieldName('name')?.text ??
+            param.namedChildren.find((child) => child.type === 'type_identifier')?.text);
+      if (name !== undefined) names.add(name);
+    }
+  }
+  return names;
+}
+
+function implSelfType(implNode: SyntaxNode | null): string | undefined {
+  const type = implNode?.childForFieldName('type')?.text.replace(/\s+/g, '');
+  return type === undefined || type.length === 0 ? undefined : type;
+}
+
+/** Declared slot types of a fn's parameters (receiver excluded), or undefined. */
+function computeRustParameterTypes(
+  fnNode: SyntaxNode,
+  implNode: SyntaxNode | null,
+): readonly string[] | undefined {
+  const params = fnNode.childForFieldName('parameters');
+  if (params === null) return undefined;
+  const selfType = implSelfType(implNode);
+  const generics = rustTypeParameters(fnNode, implNode);
+  const types: string[] = [];
+  for (const child of params.namedChildren) {
+    if (child.type !== 'parameter') continue;
+    types.push(rustSlotType(child.childForFieldName('type')?.text ?? '', selfType, generics));
+  }
+  return types.length > 0 && types.some((type) => type !== '') ? types : undefined;
+}
+
+/**
+ * Same-file facts that type an argument expression: the variants of each
+ * non-generic enum, and the declared return of each associated fn of a
+ * non-generic inherent impl (`impl Type { fn list(..) -> Self }`).
+ */
+interface RustFileTypeFacts {
+  /** Enum name → its variant names; null when two enums share the name. */
+  readonly variants: ReadonlyMap<string, ReadonlySet<string> | null>;
+  /** `Type::fn` → return slot type; '' when unknown or two such fns disagree. */
+  readonly returns: ReadonlyMap<string, string>;
+}
+
+function collectRustFileTypeFacts(root: SyntaxNode): RustFileTypeFacts {
+  const variants = new Map<string, ReadonlySet<string> | null>();
+  const returns = new Map<string, string>();
+  // Items live at the file level and in `mod` bodies.
+  const scan = [root];
+  for (let node = scan.pop(); node !== undefined; node = scan.pop()) {
+    if (node.type === 'enum_item' && node.childForFieldName('type_parameters') === null) {
+      const name = node.childForFieldName('name')?.text;
+      const names = new Set<string>();
+      for (const variant of node.childForFieldName('body')?.namedChildren ?? []) {
+        const variantName =
+          variant.type === 'enum_variant' ? variant.childForFieldName('name')?.text : undefined;
+        if (variantName !== undefined) names.add(variantName);
+      }
+      if (name !== undefined) variants.set(name, variants.has(name) ? null : names);
+    }
+    const selfType =
+      node.type === 'impl_item' &&
+      node.childForFieldName('trait') === null &&
+      node.childForFieldName('type_parameters') === null
+        ? node.childForFieldName('type')
+        : null;
+    if (selfType?.type === 'type_identifier') {
+      for (const item of node.childForFieldName('body')?.namedChildren ?? []) {
+        const name =
+          item.type === 'function_item' ? item.childForFieldName('name')?.text : undefined;
+        if (name === undefined) continue;
+        const declared = item.childForFieldName('return_type');
+        const type =
+          declared === null
+            ? ''
+            : rustSlotType(declared.text, selfType.text, rustTypeParameters(item, node));
+        const key = `${selfType.text}::${name}`;
+        returns.set(key, returns.has(key) && returns.get(key) !== type ? '' : type);
+      }
+    }
+    if (node.type === 'source_file' || node.type === 'mod_item' || node.type === 'declaration_list')
+      scan.push(...node.namedChildren);
+  }
+  return { variants, returns };
+}
+
+interface RustArgumentScope {
+  readonly facts: RustFileTypeFacts;
+  readonly selfType: string | undefined;
+  readonly generics: ReadonlySet<string>;
+  /** Slot type of each binding visible at the call; '' when unknown. */
+  readonly declared: Map<string, string>;
+}
+
+/**
+ * Names a pattern binds (over-approximated: every identifier in it, except in
+ * a match arm's `if` guard, which only reads names).
+ */
+function rustPatternNames(pattern: SyntaxNode | null): string[] {
+  const names: string[] = [];
+  const scan = pattern === null ? [] : [pattern];
+  for (let node = scan.pop(); node !== undefined; node = scan.pop()) {
+    if (node.type === 'identifier' || node.type === 'shorthand_field_identifier')
+      names.push(node.text);
+    const guard = node.type === 'match_pattern' ? node.childForFieldName('condition') : null;
+    for (const child of node.namedChildren) {
+      if (guard === null || child.startIndex !== guard.startIndex) scan.push(child);
+    }
+  }
+  return names;
+}
+
+/** The slot type `expr` evaluates to, as far as this file shows; '' when unknown. */
+function rustExpressionSlotType(expr: SyntaxNode | null, scope: RustArgumentScope): string {
+  while (expr?.type === 'reference_expression' || expr?.type === 'parenthesized_expression') {
+    expr =
+      expr.type === 'reference_expression'
+        ? expr.childForFieldName('value')
+        : (expr.namedChildren[0] ?? null);
+  }
+  if (expr === null || expr === undefined) return '';
+  const typeName = (node: SyntaxNode | null): string | undefined =>
+    node?.text === 'Self'
+      ? scope.selfType?.replace(/<.*$/s, '')
+      : node?.type === 'identifier'
+        ? node.text
+        : undefined;
+  // `Type::Variant`: a variant of a same-file enum is a value of that enum.
+  const variantOf = (path: SyntaxNode | null): string => {
+    const owner = typeName(path?.childForFieldName('path') ?? null);
+    const name = path?.childForFieldName('name')?.text;
+    return owner !== undefined &&
+      name !== undefined &&
+      scope.facts.variants.get(owner)?.has(name) === true
+      ? owner
+      : '';
+  };
+  switch (expr.type) {
+    case 'self':
+      return scope.selfType ?? '';
+    case 'identifier':
+      return scope.declared.get(expr.text) ?? '';
+    case 'scoped_identifier':
+      return variantOf(expr);
+    case 'struct_expression': {
+      const name = expr.childForFieldName('name');
+      if (name?.type === 'scoped_type_identifier') return variantOf(name);
+      return name?.type === 'type_identifier'
+        ? rustSlotType(name.text, scope.selfType, scope.generics)
+        : '';
+    }
+    case 'call_expression': {
+      const callee = expr.childForFieldName('function');
+      if (callee?.type === 'scoped_identifier') {
+        const owner = typeName(callee.childForFieldName('path'));
+        const name = callee.childForFieldName('name')?.text;
+        return (
+          variantOf(callee) ||
+          (owner === undefined || name === undefined
+            ? ''
+            : (scope.facts.returns.get(`${owner}::${name}`) ?? ''))
+        );
+      }
+      // `x.clone()` has `x`'s type.
+      if (
+        callee?.type === 'field_expression' &&
+        callee.childForFieldName('field')?.text === 'clone' &&
+        expr.childForFieldName('arguments')?.namedChildCount === 0
+      )
+        return rustExpressionSlotType(callee.childForFieldName('value'), scope);
+      return '';
+    }
+    default:
+      return '';
+  }
+}
+
+/**
+ * Slot types of a call's arguments, as far as the enclosing fn and this file
+ * show: typed parameters, `self`, the bindings in scope at the call (a `let`
+ * annotation or its value's type; any other binder makes its names unknown),
+ * enum variants, struct literals, same-file associated fn returns and
+ * `.clone()`. Anything else is unknown (`''`). Undefined when no argument is
+ * known.
+ */
+function computeRustArgumentTypes(
+  callNode: SyntaxNode,
+  facts: RustFileTypeFacts,
+): readonly string[] | undefined {
+  const args = callNode.childForFieldName('arguments');
+  if (args === null || args.namedChildCount === 0) return undefined;
+  let fnNode: SyntaxNode | null = callNode.parent;
+  while (fnNode !== null && fnNode.type !== 'function_item') fnNode = fnNode.parent;
+  if (fnNode === null) return undefined;
+  const implNode = findEnclosingImpl(fnNode);
+  const scope: RustArgumentScope = {
+    facts,
+    selfType: implSelfType(implNode),
+    generics: rustTypeParameters(fnNode, implNode),
+    declared: new Map(),
+  };
+  const typed = (node: SyntaxNode | null): string =>
+    node === null ? '' : rustSlotType(node.text, scope.selfType, scope.generics);
+  const unknown = (pattern: SyntaxNode | null) => (): void => {
+    for (const name of rustPatternNames(pattern)) scope.declared.set(name, '');
+  };
+  for (const param of fnNode.childForFieldName('parameters')?.namedChildren ?? []) {
+    const pattern = param.childForFieldName('pattern');
+    if (param.type === 'parameter' && pattern?.type === 'identifier') {
+      scope.declared.set(pattern.text, typed(param.childForFieldName('type')));
+    }
+  }
+  // Bindings in scope at the call, applied in source order as shadowing does:
+  // `let`s earlier in an enclosing block, and the binders around the call.
+  const bindings: { readonly at: number; readonly apply: () => void }[] = [];
+  const within = (node: SyntaxNode | null): boolean =>
+    node !== null && node.startIndex <= callNode.startIndex && callNode.endIndex <= node.endIndex;
+  for (let node = callNode.parent; node !== null && node !== fnNode; node = node.parent) {
+    if (node.type === 'block') {
+      for (const statement of node.namedChildren) {
+        if (statement.type !== 'let_declaration' || statement.endIndex > callNode.startIndex)
+          continue;
+        const pattern = statement.childForFieldName('pattern');
+        const type = statement.childForFieldName('type');
+        bindings.push({
+          at: statement.startIndex,
+          apply:
+            pattern?.type === 'identifier'
+              ? () =>
+                  scope.declared.set(
+                    pattern.text,
+                    type !== null
+                      ? typed(type)
+                      : rustExpressionSlotType(statement.childForFieldName('value'), scope),
+                  )
+              : unknown(pattern),
+        });
+      }
+    } else if (node.type === 'closure_expression') {
+      for (const param of node.childForFieldName('parameters')?.namedChildren ?? []) {
+        const pattern = param.type === 'parameter' ? param.childForFieldName('pattern') : param;
+        const type = param.type === 'parameter' ? param.childForFieldName('type') : null;
+        bindings.push({
+          at: node.startIndex,
+          apply:
+            pattern?.type === 'identifier' && type !== null
+              ? () => scope.declared.set(pattern.text, typed(type))
+              : unknown(pattern),
+        });
+      }
+    } else if (node.type === 'for_expression' && within(node.childForFieldName('body'))) {
+      bindings.push({ at: node.startIndex, apply: unknown(node.childForFieldName('pattern')) });
+    } else if (node.type === 'match_arm') {
+      // `match x { y => … }`: a lone binding takes the scrutinee's type. A
+      // capitalized identifier is a unit variant or const by Rust convention.
+      const pattern = node.childForFieldName('pattern');
+      const guard = pattern?.childForFieldName('condition') ?? null;
+      const [binding, ...rest] = pattern?.namedChildren ?? [];
+      const scrutinee =
+        node.parent?.parent?.type === 'match_expression'
+          ? node.parent.parent.childForFieldName('value')
+          : null;
+      const whole =
+        binding?.type === 'identifier' &&
+        /^[a-z_]/.test(binding.text) &&
+        rest.every((part) => part.startIndex === guard?.startIndex) &&
+        scrutinee !== null;
+      bindings.push({
+        at: node.startIndex,
+        apply: whole
+          ? () => scope.declared.set(binding.text, rustExpressionSlotType(scrutinee, scope))
+          : unknown(pattern),
+      });
+    } else if (
+      (node.type === 'if_expression' && within(node.childForFieldName('consequence'))) ||
+      (node.type === 'while_expression' && within(node.childForFieldName('body')))
+    ) {
+      const scan = [node.childForFieldName('condition')];
+      for (let part = scan.pop(); part !== undefined && part !== null; part = scan.pop()) {
+        if (part.type === 'let_condition') {
+          bindings.push({ at: part.startIndex, apply: unknown(part.childForFieldName('pattern')) });
+        } else scan.push(...part.namedChildren);
+      }
+    }
+  }
+  for (const binding of bindings.sort((a, b) => a.at - b.at)) binding.apply();
+  const types = args.namedChildren.map((arg) => rustExpressionSlotType(arg, scope));
+  return types.some((type) => type !== '') ? types : undefined;
 }
 
 function computeRustCallArity(callNode: SyntaxNode): number {
