@@ -7086,22 +7086,28 @@ export class LocalBackend {
           untrackedProbeFailed = true;
         } else if (untracked.length > 0) {
           const { isIndexedSourceFile } = await loadQueryProviders();
-          const sources = untracked.filter(isIndexedSourceFile).sort();
+          const sources = untracked
+            .filter(isIndexedSourceFile)
+            .sort((a, b) => a.localeCompare(b));
           if (sources.length > 0) omittedUntrackedSources = sources;
         }
+      }
+      let emptyDiffMessage = 'No changes detected.';
+      if (parseFailed) {
+        emptyDiffMessage =
+          'Could not parse the git diff output — no file headers recognised.';
+      } else if (untrackedProbeFailed) {
+        emptyDiffMessage =
+          'No tracked changes vs HEAD. Could not list untracked sources (git status failed).';
+      } else if (omittedUntrackedSources) {
+        emptyDiffMessage = 'No tracked changes vs HEAD.';
       }
       return {
         summary: {
           changed_count: 0,
           affected_count: 0,
           risk_level: parseFailed || untrackedProbeFailed ? 'unknown' : 'none',
-          message: parseFailed
-            ? 'Could not parse the git diff output — no file headers recognised.'
-            : untrackedProbeFailed
-              ? 'No tracked changes vs HEAD. Could not list untracked sources (git status failed).'
-              : omittedUntrackedSources
-                ? 'No tracked changes vs HEAD.'
-                : 'No changes detected.',
+          message: emptyDiffMessage,
         },
         changed_symbols: [],
         affected_processes: [],

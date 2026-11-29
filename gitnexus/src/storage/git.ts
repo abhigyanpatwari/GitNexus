@@ -88,6 +88,53 @@ const listHiddenIndexPaths = (repoPath: string): string[] => {
 };
 
 /**
+ * Absolute `git` binary for spawns that Sonar flags when the executable is a
+ * bare PATH name (typescript:S4036). Resolved once via the platform `which` /
+ * `where` absolute path so PATH-installed git still works; `null` means the
+ * probe must fail closed.
+ */
+let resolvedGitExecutable: string | null | undefined;
+const gitExecutableAbsolute = (): string | null => {
+  if (resolvedGitExecutable !== undefined) return resolvedGitExecutable;
+  try {
+    if (process.platform === 'win32') {
+      const whereExe = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'where.exe');
+      if (!existsSync(whereExe)) {
+        resolvedGitExecutable = null;
+        return null;
+      }
+      const out = execFileSync(whereExe, ['git'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
+      });
+      const first = out
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find((line) => line.length > 0);
+      resolvedGitExecutable = first && existsSync(first) ? first : null;
+      return resolvedGitExecutable;
+    }
+    let whichBin: string | null = null;
+    if (existsSync('/usr/bin/which')) whichBin = '/usr/bin/which';
+    else if (existsSync('/bin/which')) whichBin = '/bin/which';
+    if (!whichBin) {
+      resolvedGitExecutable = null;
+      return null;
+    }
+    const resolved = execFileSync(whichBin, ['git'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    resolvedGitExecutable = resolved && existsSync(resolved) ? resolved : null;
+    return resolvedGitExecutable;
+  } catch {
+    resolvedGitExecutable = null;
+    return null;
+  }
+};
+
+/**
  * Repo-relative paths that are untracked (and not ignored), using the same
  * managed-path excludes as {@link isWorkingTreeDirty}. `null` means the status
  * query failed — callers must not treat that as an empty untracked set.
@@ -104,9 +151,10 @@ const listHiddenIndexPaths = (repoPath: string): string[] => {
 export const listUntrackedPaths = (repoPath: string): string[] | null => {
   try {
     const root = getGitRoot(repoPath);
-    if (!root) return null;
+    const gitBin = gitExecutableAbsolute();
+    if (!root || !gitBin) return null;
     const out = execFileSync(
-      'git',
+      gitBin,
       [
         'status',
         '--porcelain=v1',
