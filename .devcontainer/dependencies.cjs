@@ -50,7 +50,9 @@ function fingerprint(directory, runtime = process) {
       ['ls-files', '-s', '--', ...nativeInputs],
       ['diff', 'HEAD', '--', ...nativeInputs],
     ]) {
-      hash.update(execFileSync('git', args, { cwd: directory, maxBuffer: 32 * 1024 * 1024 }));
+      hash.update(
+        execFileSync('/usr/bin/git', args, { cwd: directory, maxBuffer: 32 * 1024 * 1024 }),
+      );
     }
   }
   return hash.digest('hex');
@@ -99,8 +101,17 @@ function ensureDependencies(directory, { run = runNpm, force = false, runtime = 
   return true;
 }
 
-function runNpm(directory, args) {
-  execFileSync('npm', args, { cwd: directory, stdio: 'inherit' });
+function runNpm(directory, args, options = { stdio: 'inherit' }) {
+  const nodeBin = path.dirname(process.execPath);
+  const npmCli = path.resolve(nodeBin, '../lib/node_modules/npm/bin/npm-cli.js');
+  return execFileSync(process.execPath, [npmCli, ...args], {
+    cwd: directory,
+    ...options,
+    env: {
+      ...process.env,
+      PATH: [nodeBin, '/usr/local/bin', '/usr/bin', '/bin'].join(path.delimiter),
+    },
+  });
 }
 
 function timed(label, action) {
@@ -121,7 +132,7 @@ if (require.main === module) {
     versions: process.versions,
     platform: process.platform,
     arch: process.arch,
-    npmVersion: execFileSync('npm', ['--version'], { encoding: 'utf8' }).trim(),
+    npmVersion: runNpm(root, ['--version'], { encoding: 'utf8' }).trim(),
   };
   const ensure = (directory) =>
     timed(`dependencies ${path.basename(directory)}`, () =>

@@ -98,10 +98,11 @@ RUN --mount=type=secret,id=NODE_EXTRA_CA_CERTS,uid=1000 \
     source /usr/local/share/gitnexus-devcontainer/build-ca.sh \
     && installer_dir=$(mktemp -d) \
     && cd "$installer_dir" \
-    && curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 120 https://claude.ai/install.sh -o claude.sh \
-    && curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 120 https://chatgpt.com/codex/install.sh -o codex.sh \
-    && curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 120 https://cursor.com/install -o cursor.sh \
-    && curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 120 https://bun.sh/install -o bun.sh \
+    && curl --proto '=https' --proto-redir '=https' --fail-early -fsSL --retry 3 --max-time 120 \
+        https://claude.ai/install.sh -o claude.sh \
+        https://chatgpt.com/codex/install.sh -o codex.sh \
+        https://cursor.com/install -o cursor.sh \
+        https://bun.sh/install -o bun.sh \
     && printf '%s\n' \
         '2c5506d110560bf618bbe88f678f2c2a0047c86a9c6585fc84976120b1de0b44  claude.sh' \
         'b698d8eb50c0fbe0214ea57b5bf2af439054108404c6d2b872989db02f4bd574  codex.sh' \
@@ -109,13 +110,13 @@ RUN --mount=type=secret,id=NODE_EXTRA_CA_CERTS,uid=1000 \
         '04882bf41679d49d9af108657a1e5515bf04fdf2940d12c0d0b1e5d79dc53be8  bun.sh' \
         | sha256sum --check --strict \
     && bash ./claude.sh \
-    && /home/${USERNAME}/.local/bin/claude --version \
+    && "/home/${USERNAME}/.local/bin/claude" --version \
     && CODEX_NON_INTERACTIVE=1 sh ./codex.sh \
-    && /home/${USERNAME}/.local/bin/codex --version \
-    && mkdir -p /home/${USERNAME}/.local/share \
-    && mv /home/${USERNAME}/.codex/packages/standalone /home/${USERNAME}/.local/share/codex-standalone \
+    && "/home/${USERNAME}/.local/bin/codex" --version \
+    && mkdir -p "/home/${USERNAME}/.local/share" \
+    && mv "/home/${USERNAME}/.codex/packages/standalone" "/home/${USERNAME}/.local/share/codex-standalone" \
     && bash ./cursor.sh \
-    && /home/${USERNAME}/.local/bin/cursor-agent --version \
+    && "/home/${USERNAME}/.local/bin/cursor-agent" --version \
     && bash ./bun.sh "bun-v${BUN_VERSION}" \
     && [[ -x "${BUN_INSTALL}/bin/bun" ]] \
     && rm claude.sh codex.sh cursor.sh bun.sh \
