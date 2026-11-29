@@ -13,6 +13,7 @@ import type { GraphNode } from 'gitnexus-shared';
  * streamed CSV row is left pointing at a node with no row.
  */
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { fileURLToPath } from 'node:url';
 
 import { resolveStreamGraphEmit } from '../../src/core/run-analyze.js';
 import { buildPhaseList } from '../../src/core/ingestion/pipeline.js';
@@ -152,7 +153,7 @@ describe('RETAINED_REL_TYPES tracks its readers', () => {
     // rather than a crash. So derive the required set from the source and
     // compare.
     const { execFileSync } = await import('node:child_process');
-    const srcDir = new URL('../../src/', import.meta.url).pathname;
+    const srcDir = fileURLToPath(new URL('../../src/', import.meta.url));
 
     // Every literal `iterRelationshipsByType('X')` reachable while streaming is
     // armed. `git grep -h` over src/ excluding tests; the sink itself is
