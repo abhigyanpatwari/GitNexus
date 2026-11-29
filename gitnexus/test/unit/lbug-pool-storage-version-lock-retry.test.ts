@@ -194,38 +194,36 @@ describe('pool-adapter storage-version fail-fast and lock-retry backoff', () => 
     'lock conflict',
     'The process cannot access the file because another process has locked a portion of the file.',
     'Cannot open file - Error 32: The process cannot access the file because it is being used by another process.',
-  ])(
-    'retries when first open fails with %j and succeeds on the second attempt',
-    async (msg) => {
-      vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
-      const repoId = `recover-${msg.replace(/\s+/g, '-')}`;
-      touched.add(repoId);
-      const dbPath = dbPathFor(repoId);
+  ])('retries when first open fails with %j and succeeds on the second attempt', async (msg) => {
+    vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
+    const repoId = `recover-${msg.replace(/\s+/g, '-')}`;
+    touched.add(repoId);
+    const dbPath = dbPathFor(repoId);
 
-      let calls = 0;
-      createLbugDatabaseMock.mockImplementation(() => {
-        calls++;
-        if (calls === 1) {
-          throw new Error(msg);
-        }
-        return goodDb();
-      });
+    let calls = 0;
+    createLbugDatabaseMock.mockImplementation(() => {
+      calls++;
+      if (calls === 1) {
+        throw new Error(msg);
+      }
+      return goodDb();
+    });
 
-      const initPromise = initLbug(repoId, dbPath);
-      await vi.waitFor(() => {
-        expect(createLbugDatabaseMock).toHaveBeenCalledTimes(1);
-      });
-      await vi.advanceTimersByTimeAsync(2000);
-      await expect(initPromise).resolves.toBe(true);
-      expect(createLbugDatabaseMock).toHaveBeenCalledTimes(2);
-    },
-  );
+    const initPromise = initLbug(repoId, dbPath);
+    await vi.waitFor(() => {
+      expect(createLbugDatabaseMock).toHaveBeenCalledTimes(1);
+    });
+    await vi.advanceTimersByTimeAsync(2000);
+    await expect(initPromise).resolves.toBe(true);
+    expect(createLbugDatabaseMock).toHaveBeenCalledTimes(2);
+  });
 
   it('does not retry and omits rebuild guidance for an unquoted spaced permission path containing a lock phrase', async () => {
     const repoId = 'perm-spaced-path';
     touched.add(repoId);
     const dbPath = dbPathFor(repoId);
-    const msg = 'Permission denied: cannot open C:\\Users\\A B\\Shared Cache\\lock contention\\x.db';
+    const msg =
+      'Permission denied: cannot open C:\\Users\\A B\\Shared Cache\\lock contention\\x.db';
 
     createLbugDatabaseMock.mockImplementation(() => {
       throw new Error(msg);

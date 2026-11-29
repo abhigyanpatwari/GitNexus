@@ -789,7 +789,8 @@ const LOCK_CONTENTION_RE =
 const ABSOLUTE_PATH_START_RE = /(?:[A-Za-z]:[\\/]|\\\\|(?<=^|[\s"'(:])\/)/;
 const QUOTED_SEGMENT_RE = /"(?:[A-Za-z]:[\\/]|\\\\|\/)[^"]*"|'(?:[A-Za-z]:[\\/]|\\\\|\/)[^']*'/g;
 
-const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+const escapeRegExp = (value: string): string =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
 
 const stripDbPathVariants = (
   message: string,
@@ -799,7 +800,7 @@ const stripDbPathVariants = (
   let stripped = message;
   if (dbPath) {
     const variants = Array.from(
-      new Set([dbPath, dbPath.replace(/\\/g, '/'), dbPath.replace(/\\/g, '\\\\')]),
+      new Set([dbPath, dbPath.replaceAll('\\', '/'), dbPath.replaceAll('\\', '\\\\')]),
     )
       .filter((v) => v.length > 0)
       .sort((a, b) => b.length - a.length);
