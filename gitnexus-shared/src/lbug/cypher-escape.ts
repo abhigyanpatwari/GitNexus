@@ -16,4 +16,4 @@
  * rules — its `''` usages are not this bug.
  */
 export const escapeCypherString = (value: string): string =>
-  value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  value.replaceAll('\\', '\\\\').replaceAll("'", String.raw`\'`);
