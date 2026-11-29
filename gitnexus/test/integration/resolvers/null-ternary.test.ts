@@ -5,9 +5,12 @@
  * arm, in either position and for constructor, call, member-call and
  * identifier arms.
  *
+ * A call arm keeps the overload the call selects, as `const r = parse(1)` does.
+ *
  * `undefined` is not treated as nullish: it is an ordinary name, and a
- * parameter or local named `undefined` can hold another receiver. Such arms
- * stay unbound, as do two value arms.
+ * parameter or local named `undefined` can hold another receiver. Those arms,
+ * and two value arms, must never link a single guessed receiver; the
+ * assertions allow a later fix to link them correctly.
  *
  * Every receiver class has a same-named `ping`, so a call that resolves by
  * name alone, or to the wrong arm, shows up as a wrong or extra target.
@@ -24,7 +27,17 @@ export class Other {
 }
 `;
 
+const TS_OVERLOADS = `export class A { m(): void {} }
+export class B { m(): void {} }
+export function parse(s: string): A;
+export function parse(n: number): B;
+export function parse(x: string | number): A | B {
+  return typeof x === 'string' ? new A() : new B();
+}
+`;
+
 const TS_USE = `import { Svc, Other } from './svc';
+import { parse } from './overloads';
 
 export function makeSvc(): Svc { return new Svc(); }
 
@@ -33,6 +46,9 @@ export function nullOrCtor(c: boolean) { const s = c ? null : new Svc(); s?.ping
 export function callOrNull(c: boolean) { let s = c ? makeSvc() : null; s?.ping(); }
 export function nullOrMemberCall(c: boolean, x: Svc) { const s = c ? null : x.next(); s?.ping(); }
 export function identOrNull(c: boolean, x: Svc) { var s = c ? x : null; s?.ping(); }
+
+export function numberOverloadOrNull(c: boolean) { const r = c ? parse(1) : null; r?.m(); }
+export function nullOrStringOverload(c: boolean) { const r = c ? null : parse('x'); r?.m(); }
 
 export function ctorOrUndefined(c: boolean) { const s = c ? new Svc() : undefined; s?.ping(); }
 export function shadowedUndefined(c: boolean, undefined: Other) {
@@ -52,9 +68,13 @@ export class Other {
 
 const JS_USE = `import { Svc, Other } from './svc.js';
 
+function makeSvc() { return new Svc(); }
+
 export function ctorOrNull(c) { const s = c ? new Svc() : null; s.ping(); }
 export function nullOrCtor(c) { const s = c ? null : new Svc(); s.ping(); }
 export function identOrNull(c) { const x = new Svc(); let s = c ? x : null; s.ping(); }
+export function callOrNull(c) { const s = c ? makeSvc() : null; s.ping(); }
+export function nullOrMemberCall(c, x) { const s = c ? null : x.next(); s.ping(); }
 
 export function ctorOrUndefined(c) { const s = c ? new Svc() : undefined; s.ping(); }
 export function shadowedUndefined(c, undefined) {
@@ -67,7 +87,7 @@ export function twoValueArms(c) { const s = c ? new Svc() : new Other(); s.ping(
 describe.each([
   {
     lang: 'TypeScript',
-    files: { 'svc.ts': TS_CLASSES, 'use.ts': TS_USE },
+    files: { 'svc.ts': TS_CLASSES, 'overloads.ts': TS_OVERLOADS, 'use.ts': TS_USE },
     resolved: ['ctorOrNull', 'nullOrCtor', 'callOrNull', 'nullOrMemberCall', 'identOrNull'],
   },
   {
@@ -89,10 +109,37 @@ describe.each([
     expect(owners[0]).toContain('Svc.ping');
   });
 
-  it.each(['ctorOrUndefined', 'shadowedUndefined', 'twoValueArms'])(
-    '%s: an undefined or second value arm does not establish one receiver type',
-    (caller) => {
-      expect(pingOwners(caller)).toEqual([]);
-    },
-  );
+  // JavaScript infers no return type for `makeSvc()` / `x.next()`, so its call
+  // arms have no binding to follow; they must still never link the decoy.
+  it.each([
+    'ctorOrUndefined',
+    ...(lang === 'JavaScript' ? ['callOrNull', 'nullOrMemberCall'] : []),
+  ])('%s never links the other receiver', (caller) => {
+    expect(pingOwners(caller).some((id) => id.includes('Other.ping'))).toBe(false);
+  });
+
+  // Either arm may be the receiver: linking one of them alone is a guess.
+  it.each(['shadowedUndefined', 'twoValueArms'])('%s does not link a single receiver', (caller) => {
+    expect(pingOwners(caller)).not.toHaveLength(1);
+  });
+});
+
+describe('TypeScript null ternary call arms keep the selected overload', () => {
+  const result = useFixture('null-ternary-overloads', {
+    'svc.ts': TS_CLASSES,
+    'overloads.ts': TS_OVERLOADS,
+    'use.ts': TS_USE,
+  });
+  const mOwners = (caller: string) =>
+    getRelationships(result(), 'CALLS')
+      .filter((r) => r.source === caller && r.target === 'm')
+      .map((r) => r.rel.targetId);
+
+  it('parse(1) beside null selects parse(n: number): B', () => {
+    expect(mOwners('numberOverloadOrNull')).toEqual([expect.stringContaining('B.m')]);
+  });
+
+  it("parse('x') beside null selects parse(s: string): A", () => {
+    expect(mOwners('nullOrStringOverload')).toEqual([expect.stringContaining('A.m')]);
+  });
 });

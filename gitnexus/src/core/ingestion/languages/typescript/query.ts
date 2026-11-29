@@ -869,6 +869,25 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
     !type
     value: (call_expression) @call-result-assignment.call))
 
+;; The same for a call arm beside a null arm: \`const u = c ? parse(1) : null\`.
+(lexical_declaration
+  kind: "const"
+  (variable_declarator
+    name: (identifier) @call-result-assignment.lhs
+    !type
+    value: (ternary_expression
+      consequence: (call_expression) @call-result-assignment.call
+      alternative: (null))))
+
+(lexical_declaration
+  kind: "const"
+  (variable_declarator
+    name: (identifier) @call-result-assignment.lhs
+    !type
+    value: (ternary_expression
+      consequence: (null)
+      alternative: (call_expression) @call-result-assignment.call)))
+
 ;; Qualified constructor: \`const u = new models.User()\`. Captures the
 ;; member_expression's text as the type — resolver's QualifiedNameIndex
 ;; handles the dotted lookup.
