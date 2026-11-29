@@ -189,7 +189,12 @@ describe('pool-adapter storage-version fail-fast and lock-retry backoff', () => 
     },
   );
 
-  it.each(['Lock contention', 'lock conflict'])(
+  it.each([
+    'Lock contention',
+    'lock conflict',
+    'The process cannot access the file because another process has locked a portion of the file.',
+    'Cannot open file - Error 32: The process cannot access the file because it is being used by another process.',
+  ])(
     'retries when first open fails with %j and succeeds on the second attempt',
     async (msg) => {
       vi.useFakeTimers({ toFake: ['setTimeout', 'clearTimeout'] });
@@ -215,4 +220,21 @@ describe('pool-adapter storage-version fail-fast and lock-retry backoff', () => 
       expect(createLbugDatabaseMock).toHaveBeenCalledTimes(2);
     },
   );
+
+  it('does not retry and omits rebuild guidance for an unquoted spaced permission path containing a lock phrase', async () => {
+    const repoId = 'perm-spaced-path';
+    touched.add(repoId);
+    const dbPath = dbPathFor(repoId);
+    const msg = 'Permission denied: cannot open C:\\Users\\A B\\Shared Cache\\lock contention\\x.db';
+
+    createLbugDatabaseMock.mockImplementation(() => {
+      throw new Error(msg);
+    });
+
+    const err = await initLbug(repoId, dbPath).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain(msg);
+    expect((err as Error).message).not.toContain('Another process may be rebuilding');
+    expect(createLbugDatabaseMock).toHaveBeenCalledTimes(1);
+  });
 });

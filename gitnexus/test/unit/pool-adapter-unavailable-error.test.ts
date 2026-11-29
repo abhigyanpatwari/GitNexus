@@ -221,6 +221,10 @@ describe('ladybugUnavailableError', () => {
       'EBUSY: resource busy or locked, open C:\\work\\repo\\.gitnexus\\lbug',
       'EBUSY: resource busy, open C:\\work\\repo\\.gitnexus\\lbug',
       'Cannot open file - Error 32: The process cannot access the file because it is being used by another process.',
+      'The process cannot access the file because another process has locked a portion of the file.',
+      'Cannot open file - Error 33: The process cannot access the file because another process has locked a portion of the file. (C:\\Users\\A B\\repo\\.gitnexus\\lbug)',
+      'Error opening C:\\other\\path\\lbug: database is locked',
+      'IO exception: Could not set lock on file : C:\\Users\\A B\\repo\\.gitnexus\\lbug',
       'WAL checkpoint failed: lock is held by another process',
       'Lock contention',
       'lock conflict',
@@ -240,10 +244,20 @@ describe('ladybugUnavailableError', () => {
       'Permission denied',
       'C:\\Users\\A B\\locked\\file',
       'Permission denied: cannot open /home/my locked dir/file',
+      'Permission denied: cannot open C:\\Users\\A B\\Shared Cache\\lock contention\\x.db',
+      'Permission denied: cannot open C:/Users/A B/Shared Cache/lock contention/x.db',
+      'Permission denied: cannot open /Users/A B/Shared Cache/lock contention/x.db',
+      'C:\\Program Files\\busy tools\\x.db',
+      'C:\\Users\\A B\\database is locked\\x.db',
+      'Permission denied: cannot open "C:\\Users\\A B\\Shared Cache\\lock contention\\x.db"',
+      "Permission denied: cannot open 'C:\\Users\\A B\\Shared Cache\\lock contention\\x.db'",
     ]) {
+      const plat: NodeJS.Platform = msg.startsWith('Permission denied: cannot open /')
+        ? 'linux'
+        : 'win32';
       const err = new Error(msg);
-      expect(isLbugLockContentionError(err)).toBe(false);
-      expect(ladybugUnavailableError('my-repo', err, undefined, 'win32').message).not.toContain(
+      expect(isLbugLockContentionError(err, undefined, plat)).toBe(false);
+      expect(ladybugUnavailableError('my-repo', err, undefined, plat).message).not.toContain(
         'Another process may be rebuilding',
       );
     }

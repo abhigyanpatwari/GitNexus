@@ -786,7 +786,7 @@ const WINDOWS_CODE_PAGE_ERROR_RE =
   /no mapping for the unicode character|ERROR_NO_UNICODE_TRANSLATION|target multi-byte code page/i;
 const LOCK_CONTENTION_RE =
   /could not set lock|could not acquire lock|only one write transaction at a time|database is locked|lock timeout|file is locked|resource busy|being used by another process|another process has locked a portion of the file|lock is held|lock contention|lock conflict|database is busy|already in use by|deadlock detected/i;
-const ABSOLUTE_PATH_TOKEN_RE = /(?:[A-Za-z]:[\\/]|\\\\)[^\s"')]+|(?<=^|[\s"'(:])\/[^\s"')]+/g;
+const ABSOLUTE_PATH_START_RE = /(?:[A-Za-z]:[\\/]|\\\\|(?<=^|[\s"'(:])\/)/;
 const QUOTED_SEGMENT_RE = /"(?:[A-Za-z]:[\\/]|\\\\|\/)[^"]*"|'(?:[A-Za-z]:[\\/]|\\\\|\/)[^']*'/g;
 
 const escapeRegExp = (value: string): string => value.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
@@ -808,7 +808,12 @@ const stripDbPathVariants = (
       stripped = stripped.replace(new RegExp(escapeRegExp(variant), flags), ' ');
     }
   }
-  return stripped.replace(QUOTED_SEGMENT_RE, ' ').replace(ABSOLUTE_PATH_TOKEN_RE, ' ');
+  const withoutQuoted = stripped.replace(QUOTED_SEGMENT_RE, ' ');
+  const startMatch = ABSOLUTE_PATH_START_RE.exec(withoutQuoted);
+  if (!startMatch) return withoutQuoted;
+  const lastSep = Math.max(withoutQuoted.lastIndexOf('/'), withoutQuoted.lastIndexOf('\\'));
+  if (lastSep < startMatch.index) return withoutQuoted;
+  return `${withoutQuoted.slice(0, startMatch.index)} ${withoutQuoted.slice(lastSep + 1)}`;
 };
 
 export const isLbugLockContentionError = (
