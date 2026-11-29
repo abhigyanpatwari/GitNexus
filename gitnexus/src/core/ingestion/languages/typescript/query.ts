@@ -893,21 +893,10 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
     (new_expression
       constructor: (identifier) @type-binding.type))) @type-binding.constructor
 
-;; \`const u = new User() satisfies Shape\` / \`const u = (new User())\`.
-;; Neither wrapper changes the value's type, so the constructor stays the
-;; binding. (\`satisfies\` only checks assignability; unlike \`as\`, it never
-;; narrows or widens what the declaration holds.)
-(variable_declarator
-  name: (identifier) @type-binding.name
-  value: (satisfies_expression
-    (new_expression
-      constructor: (identifier) @type-binding.type))) @type-binding.constructor
-
-(variable_declarator
-  name: (identifier) @type-binding.name
-  value: (parenthesized_expression
-    (new_expression
-      constructor: (identifier) @type-binding.type))) @type-binding.constructor
+;; Other wrapper stacks around \`new\` — \`(new User())\`, \`((new User()))\`,
+;; \`new User() satisfies Shape\`, \`(new User() satisfies Shape)\` — are peeled
+;; in captures.ts (synthesizeWrappedConstructorBindings): a query pattern
+;; can only match a fixed nesting depth.
 
 ;; Double-cast: \`const u = new User() as unknown as any\` — as_expression
 ;; nested inside as_expression, with new_expression at the core.

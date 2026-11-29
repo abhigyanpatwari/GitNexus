@@ -363,6 +363,18 @@ describe('TypeScript satisfies/parenthesized constructor inference', () => {
   it('resolves repo.save() to Repo.save via (new Repo())', () => {
     expect(saveTargets('saveRepo')).toEqual(['src/repo.ts']);
   });
+
+  it('resolves repo.save() to Repo.save via ((new Repo()))', () => {
+    expect(saveTargets('saveRepoNestedParens')).toEqual(['src/repo.ts']);
+  });
+
+  it('resolves repo.save() to Repo.save via (new Repo() satisfies Saveable)', () => {
+    expect(saveTargets('saveRepoParenSatisfies')).toEqual(['src/repo.ts']);
+  });
+
+  it('resolves user.save() to User.save via (new User() satisfies Saveable)!', () => {
+    expect(saveTargets('saveUserParenSatisfiesNonNull')).toEqual(['src/user.ts']);
+  });
 });
 
 // ---------------------------------------------------------------------------

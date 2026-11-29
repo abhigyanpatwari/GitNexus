@@ -965,6 +965,7 @@ export function emitTsScopeCaptures(
   // compound-receiver resolver's Case 3b then walks that path when the
   // destructured local is used as a receiver (e.g. `address.save()`).
   synthesizeDestructuringBindings(tree.rootNode, out);
+  synthesizeWrappedConstructorBindings(tree.rootNode, out);
   synthesizeForOfMapTupleBindings(tree.rootNode, out);
   synthesizeTsInheritanceReferences(tree.rootNode, out);
   const callableFlows = synthesizeCallableFlowCaptures(tree.rootNode, TS_CALLABLE_CAPTURE_OPTIONS);
@@ -1295,6 +1296,63 @@ function synthesizeDestructuringBindings(root: SyntaxNode, out: CaptureMatch[]):
         });
       }
     }
+  }
+}
+
+/** Expression wrappers peeled to reach the `new` expression of an initializer. */
+const CONSTRUCTOR_WRAPPER_TYPES: ReadonlySet<string> = new Set([
+  'parenthesized_expression',
+  'satisfies_expression',
+  'as_expression',
+  'non_null_expression',
+]);
+
+/**
+ * Wrapper stacks the query already binds as `@type-binding.constructor`:
+ * `new X() as T`, `new X()!` and `new X() as unknown as T`. Emitting them
+ * here as well would duplicate the binding.
+ */
+const QUERY_BOUND_WRAPPER_STACKS: ReadonlySet<string> = new Set([
+  'as_expression',
+  'non_null_expression',
+  'as_expression>as_expression',
+]);
+
+/**
+ * `const u = (new User())`, `((new User()))`, `new User() satisfies Shape`,
+ * `(new User() satisfies Shape)!` — bind `u` to the constructed class.
+ *
+ * Parentheses and `satisfies` never change the value's type; `as` and `!`
+ * are peeled on the same terms as the query's cast-wrapped constructor
+ * patterns (a non-discriminating `as` target is dropped by
+ * interpretTsTypeBinding, so the constructor binding survives). A query
+ * pattern matches one fixed nesting depth, so arbitrary stacks are walked here.
+ */
+function synthesizeWrappedConstructorBindings(root: SyntaxNode, out: CaptureMatch[]): void {
+  for (const node of relevantNodesRightFirst(root, ['variable_declarator'])) {
+    const nameNode = node.childForFieldName('name');
+    if (nameNode?.type !== 'identifier') continue;
+    let value = node.childForFieldName('value');
+    const stack: string[] = [];
+    while (value !== null && CONSTRUCTOR_WRAPPER_TYPES.has(value.type)) {
+      stack.push(value.type);
+      value = value.firstNamedChild;
+    }
+    if (stack.length === 0 || value?.type !== 'new_expression') continue;
+    if (QUERY_BOUND_WRAPPER_STACKS.has(stack.join('>'))) continue;
+    const constructorNode = value.childForFieldName('constructor');
+    if (constructorNode?.type !== 'identifier' && constructorNode?.type !== 'member_expression') {
+      continue;
+    }
+    out.push({
+      '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, nameNode.text),
+      '@type-binding.type': syntheticCapture(
+        '@type-binding.type',
+        constructorNode,
+        constructorNode.text,
+      ),
+      '@type-binding.constructor': syntheticCapture('@type-binding.constructor', node, node.text),
+    });
   }
 }
 
