@@ -32,4 +32,14 @@ describe('default chat models', () => {
   it.each(['claude-sonnet-4-5', 'claude-haiku-4-5'])('keeps temperature for %s', (model) => {
     expect(anthropicParams(model).temperature).toBe(0.1);
   });
+
+  it('defaults to 0.1 when temperature is omitted for claude-sonnet-4-5', () => {
+    const chat = createChatModel({
+      provider: 'anthropic',
+      apiKey: 'test-key',
+      model: 'claude-sonnet-4-5',
+    });
+    const anthropic = chat as unknown as { invocationParams(): Record<string, unknown> };
+    expect(anthropic.invocationParams().temperature).toBe(0.1);
+  });
 });
