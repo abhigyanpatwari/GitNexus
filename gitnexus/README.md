@@ -592,6 +592,10 @@ Installed automatically by both `gitnexus analyze` (per-repo) and `gitnexus setu
   LadybugDB native binary ships as a prebuild against that floor, so on an older host it cannot
   load and reinstalling does not help — see
   [Linux: `GLIBC_2.34' not found`](#linux-glibc_234-not-found).
+- **macOS and Linux: OpenSSL 3** (`libssl.3.dylib` / `libcrypto.3.dylib` on macOS,
+  `libssl.so.3` / `libcrypto.so.3` on Linux). The LadybugDB native binary loads these libraries
+  from the host. See
+  [macOS/Linux: missing shared library (OpenSSL 3)](#macoslinux-missing-shared-library-openssl-3).
 - **Windows, for full-text search:** the Microsoft Visual C++ 2015-2022 Redistributable (x64) _and_
   OpenSSL 3 (`libssl-3-x64.dll`, `libcrypto-3-x64.dll`) resolvable on `PATH` — see
   [Windows: full-text search unavailable](#windows-full-text-search-unavailable).
@@ -734,6 +738,33 @@ newer C library:
 `gitnexus doctor` reports the required and detected glibc versions when this happens
 ([#2672](https://github.com/abhigyanpatwari/GitNexus/issues/2672)).
 
+### macOS/Linux: missing shared library (OpenSSL 3)
+
+```
+LadybugDB native binary (lbugjs.node) exists but failed to load:
+  dlopen(.../lbugjs.node, 0x0001): Library not loaded: @rpath/libssl.3.dylib
+```
+
+On Linux the loader reports `libssl.so.3: cannot open shared object file: No such file or directory`.
+Either loader can also name the corresponding `libcrypto` library. The LadybugDB addon links both
+libraries from the host. On macOS it looks in the Homebrew (`/opt/homebrew/opt/openssl@3/lib`,
+`/usr/local/opt/openssl@3/lib`) and MacPorts (`/opt/local/lib`) locations. Homebrew's `openssl@4`
+does not supply the OpenSSL 3 libraries.
+
+**Reinstalling does not help** — every download delivers the same prebuilt binary. Install the
+runtime instead:
+
+- macOS (Homebrew): `brew install openssl@3`
+- macOS (MacPorts): `sudo port install openssl3`
+- Linux: install your distribution's OpenSSL 3 runtime package. Examples include `libssl3` on
+  Debian 12 and Ubuntu 22.04, `libssl3t64` on Ubuntu 24.04+, and `openssl-libs` on
+  RHEL/Rocky/Alma 9+ and Fedora.
+
+For other library names, install the package that supplies the named file. If it is already
+installed in a nonstandard directory, add that directory to `LD_LIBRARY_PATH` on Linux or
+`DYLD_LIBRARY_PATH` on macOS. `gitnexus doctor` reports the library named by the loader
+([#4280](https://github.com/abhigyanpatwari/GitNexus/issues/4280)).
+
 ### Windows: full-text search unavailable
 
 `analyze` completes, but keyword search is degraded and `doctor` shows the FTS extension failing
@@ -861,9 +892,12 @@ workers, not a worker bug (#2649).
 
 If analyze says the repository doesn't fit, do what the message says:
 
-- **The machine has more memory to give** (a `NODE_OPTIONS`
-  `--max-old-space-size` pin from your environment is holding analyze back):
-  re-run without the pin — no flags needed.
+- **Resource admission sized the main heap.** The warning reports any explicit
+  `GITNEXUS_LBUG_BUFFER_POOL_SIZE` reservation in whole MiB. Lower its value
+  in bytes or unset it for automatic pool sizing. To request a larger main
+  heap, use `--memory-budget` and raise `--resource-budget` if needed.
+- **A Node flag pins the heap.** Remove `--max-old-space-size` from
+  `NODE_OPTIONS` or the Node command line and rerun analyze.
 - **The machine is the ceiling**: shrink the scope (exclude generated or
   vendored directories, below) or use a machine with more RAM.
 
