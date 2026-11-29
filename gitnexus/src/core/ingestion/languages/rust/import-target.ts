@@ -374,7 +374,8 @@ function followGlobs(
       new Set([...visited, glob]),
     );
     if (target === null) continue;
-    const files = typeof target === 'string' ? [target] : [...target].sort();
+    const files =
+      typeof target === 'string' ? [target] : [...target].sort((a, b) => a.localeCompare(b));
     hits.set(files.join('\n'), files);
   }
   return hits;

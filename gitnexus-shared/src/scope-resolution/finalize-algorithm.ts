@@ -2218,11 +2218,9 @@ function edgeNamespaces(
   if (namespaceOf === undefined) return undefined;
   let defById: Map<string, SymbolDefinition> | undefined;
   return (edge) => {
-    if (defById === undefined) {
-      defById = new Map(
-        files.flatMap((file) => file.localDefs.map((def) => [def.nodeId, def] as const)),
-      );
-    }
+    defById ??= new Map(
+      files.flatMap((file) => file.localDefs.map((def) => [def.nodeId, def] as const)),
+    );
     const def = edge.targetDefId === undefined ? undefined : defById.get(edge.targetDefId);
     return def === undefined ? '' : namespaceOf(def);
   };
