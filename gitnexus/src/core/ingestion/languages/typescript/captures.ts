@@ -1348,43 +1348,69 @@ function synthesizeWrappedConstructorBindings(root: SyntaxNode, out: CaptureMatc
   const additions: CaptureMatch[] = [];
   for (const node of root.descendantsOfType('variable_declarator')) {
     const nameNode = node.childForFieldName('name');
-    if (nameNode?.type !== 'identifier') continue;
-    let value = node.childForFieldName('value');
-    const stack: string[] = [];
-    let outermostAs: SyntaxNode | null = null;
-    while (value !== null && CONSTRUCTOR_WRAPPER_TYPES.has(value.type)) {
-      stack.push(value.type);
-      if (value.type === 'as_expression' && outermostAs === null) outermostAs = value;
-      value = value.firstNamedChild;
-    }
-    if (stack.length === 0 || value?.type !== 'new_expression') continue;
-    const constructorNode = value.childForFieldName('constructor');
-    if (constructorNode === null) continue;
-    const constructorType = constructorNode.type;
-    if (constructorType !== 'identifier' && constructorType !== 'member_expression') continue;
-    const queryBound = QUERY_BOUND_WRAPPER_STACKS.has(stack.join('>'));
-    if (!(queryBound && constructorType === 'identifier')) {
-      additions.push({
-        '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, nameNode.text),
-        '@type-binding.type': syntheticCapture(
-          '@type-binding.type',
-          constructorNode,
-          constructorNode.text,
-        ),
-        '@type-binding.constructor': syntheticCapture('@type-binding.constructor', node, node.text),
-      });
+    const wrapped = nameNode?.type === 'identifier' ? peelConstructorWrappers(node) : null;
+    if (nameNode === null || wrapped === null) continue;
+    const { stack, constructorNode, outermostAs } = wrapped;
+    const queryBound =
+      constructorNode.type === 'identifier' && QUERY_BOUND_WRAPPER_STACKS.has(stack.join('>'));
+    if (!queryBound) {
+      additions.push(
+        typeBindingMatch(node, nameNode, constructorNode, '@type-binding.constructor'),
+      );
     }
     // A directly `as`-valued declarator already gets its assertion from the query.
-    if (outermostAs === null || stack[0] === 'as_expression') continue;
-    const target = outermostAs.namedChild(outermostAs.namedChildCount - 1);
-    if (target === null || !ASSERTION_TARGET_TYPES.has(target.type)) continue;
-    additions.push({
-      '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, nameNode.text),
-      '@type-binding.type': syntheticCapture('@type-binding.type', target, target.text),
-      '@type-binding.assertion': syntheticCapture('@type-binding.assertion', node, node.text),
-    });
+    const target = stack[0] === 'as_expression' ? null : assertionTarget(outermostAs);
+    if (target !== null) {
+      additions.push(typeBindingMatch(node, nameNode, target, '@type-binding.assertion'));
+    }
   }
   insertInSourceOrder(out, additions);
+}
+
+interface WrappedConstructor {
+  /** Wrapper node types from the declarator value inward. */
+  readonly stack: readonly string[];
+  /** The `new` expression's constructor: an identifier or member expression. */
+  readonly constructorNode: SyntaxNode;
+  readonly outermostAs: SyntaxNode | null;
+}
+
+/** Peel the declarator's value down to a wrapped `new X()`; null otherwise. */
+function peelConstructorWrappers(declarator: SyntaxNode): WrappedConstructor | null {
+  let value = declarator.childForFieldName('value');
+  const stack: string[] = [];
+  let outermostAs: SyntaxNode | null = null;
+  while (value !== null && CONSTRUCTOR_WRAPPER_TYPES.has(value.type)) {
+    stack.push(value.type);
+    if (value.type === 'as_expression') outermostAs ??= value;
+    value = value.firstNamedChild;
+  }
+  if (stack.length === 0 || value?.type !== 'new_expression') return null;
+  const constructorNode = value.childForFieldName('constructor');
+  if (constructorNode?.type !== 'identifier' && constructorNode?.type !== 'member_expression') {
+    return null;
+  }
+  return { stack, constructorNode, outermostAs };
+}
+
+/** The target type of `asNode` when the query's assertion patterns accept it. */
+function assertionTarget(asNode: SyntaxNode | null): SyntaxNode | null {
+  if (asNode === null) return null;
+  const target = asNode.namedChild(asNode.namedChildCount - 1);
+  return target !== null && ASSERTION_TARGET_TYPES.has(target.type) ? target : null;
+}
+
+function typeBindingMatch(
+  declarator: SyntaxNode,
+  nameNode: SyntaxNode,
+  typeNode: SyntaxNode,
+  anchor: '@type-binding.constructor' | '@type-binding.assertion',
+): CaptureMatch {
+  return {
+    '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, nameNode.text),
+    '@type-binding.type': syntheticCapture('@type-binding.type', typeNode, typeNode.text),
+    [anchor]: syntheticCapture(anchor, declarator, declarator.text),
+  };
 }
 
 /** Earliest start of any capture in `match`, as a comparable [line, col]. */
