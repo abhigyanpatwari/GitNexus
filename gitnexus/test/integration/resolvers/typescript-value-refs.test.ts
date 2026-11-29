@@ -422,6 +422,6 @@ export function useJsLocal() { return jsApi.getJsLocal(1); }
   });
 
   it('emits nothing for a non-callable assigned value', () => {
-    expect(uses.find((c) => c.target === 'DEFAULT_ID')).toBe(undefined);
+    expect(uses.find((c) => c.target === 'DEFAULT_ID')).toBeUndefined();
   });
 });
