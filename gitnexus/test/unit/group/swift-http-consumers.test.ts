@@ -88,11 +88,13 @@ describeSwift('Swift HTTP consumer plugin (#1677)', () => {
         AF.request("/v1/items", method: HTTPMethod.options)
         _ = try await client.request(method: "trace", path: "/v1/items")
         AF.request("/v1/items", method: .custom)
+        AF.request("/v1/items", method: .query)
       `),
     ).toEqual([
       { method: 'HEAD', path: '/v1/items', framework: 'swift-request' },
       { method: 'OPTIONS', path: '/v1/items', framework: 'swift-request' },
       { method: 'TRACE', path: '/v1/items', framework: 'swift-request' },
+      { method: '*', path: '/v1/items', framework: 'swift-request' },
       { method: '*', path: '/v1/items', framework: 'swift-request' },
     ]);
   });

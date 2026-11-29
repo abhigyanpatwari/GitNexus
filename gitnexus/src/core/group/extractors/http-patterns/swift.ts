@@ -1,5 +1,7 @@
 import type Parser from 'tree-sitter';
-import { requireVendoredGrammar } from '../../../tree-sitter/vendored-grammars.js';
+import { SupportedLanguages } from 'gitnexus-shared';
+import { getLanguageGrammar } from '../../../tree-sitter/parser-loader.js';
+import { normalizeRouteMethod } from '../../../ingestion/route-extractors/route-path.js';
 import { compilePatterns, runCompiledPatterns, type CaptureMap } from '../tree-sitter-scanner.js';
 import type { HttpDetection, HttpLanguagePlugin } from './types.js';
 
@@ -49,7 +51,8 @@ import type { HttpDetection, HttpLanguagePlugin } from './types.js';
  *   - paths held in variables or constants rather than literals.
  *
  * tree-sitter-swift is a vendored grammar; when its native binding is
- * unavailable the plugin exports `null` and `index.ts` skips `.swift`.
+ * unavailable, or Swift is skipped via `GITNEXUS_SKIP_OPTIONAL_GRAMMARS`,
+ * the plugin exports `null` and `index.ts` skips `.swift`.
  *
  * AST shape (tree-sitter-swift):
  *   call_expression
@@ -61,9 +64,12 @@ import type { HttpDetection, HttpLanguagePlugin } from './types.js';
  *         value_argument  (name: value_argument_label)?  value: line_string_literal
  */
 
+// Loaded through the shared parser loader, not `requireVendoredGrammar`, so the
+// runtime opt-out `GITNEXUS_SKIP_OPTIONAL_GRAMMARS=swift` disables this plugin
+// exactly as it disables Swift ingestion. Null when skipped or unavailable.
 let Swift: Parser.Language | null = null;
 try {
-  Swift = requireVendoredGrammar('tree-sitter-swift');
+  Swift = getLanguageGrammar(SupportedLanguages.Swift);
 } catch {
   Swift = null;
 }
@@ -76,25 +82,6 @@ const VERB_TO_HTTP = new Map([
   ['put', 'PUT'],
   ['patch', 'PATCH'],
   ['delete', 'DELETE'],
-]);
-
-/**
- * Verbs a `method:` argument may name: Alamofire's `HTTPMethod` cases. Wider
- * than VERB_TO_HTTP on purpose: an explicit `.head` must stay HEAD, since `*`
- * would link it to providers of every verb on the path. Wrapper method NAMES
- * stay limited to the five above (`client.options(...)` is too ambiguous).
- */
-const METHOD_ARG_VERBS = new Set([
-  'GET',
-  'POST',
-  'PUT',
-  'PATCH',
-  'DELETE',
-  'HEAD',
-  'OPTIONS',
-  'TRACE',
-  'CONNECT',
-  'QUERY',
 ]);
 
 const PATH_LABELS = new Set(['path', 'url']);
@@ -181,7 +168,7 @@ function looksLikeUrlPath(s: string): boolean {
   return /^(?:\/(?!\/)|https?:\/\/|(?:\$\{p\})+\/(?!\/))/i.test(s);
 }
 
-/** `.post` / `HTTPMethod.head` / `"POST"` → that verb; unreadable or unknown → `*`. */
+/** `.post` / `HTTPMethod.head` / `"POST"` → that verb; unreadable or not a standard verb → `*`. */
 function readMethodArg(value: Parser.SyntaxNode | null | undefined): string {
   if (!value) return '*';
   let name: string | null | undefined = null;
@@ -192,8 +179,10 @@ function readMethodArg(value: Parser.SyntaxNode | null | undefined): string {
   } else {
     name = swiftStringLiteral(value);
   }
-  const upper = name?.toUpperCase();
-  return upper && METHOD_ARG_VERBS.has(upper) ? upper : '*';
+  // The repo's canonical verb set, so a readable `.head` stays HEAD (a `*`
+  // would link it to every verb on the path) and a verb providers cannot
+  // carry (`.query`) is not emitted under a method nothing can match.
+  return normalizeRouteMethod(name) ?? '*';
 }
 
 /**
