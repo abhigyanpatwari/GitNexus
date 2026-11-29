@@ -892,9 +892,12 @@ workers, not a worker bug (#2649).
 
 If analyze says the repository doesn't fit, do what the message says:
 
-- **The machine has more memory to give** (a `NODE_OPTIONS`
-  `--max-old-space-size` pin from your environment is holding analyze back):
-  re-run without the pin — no flags needed.
+- **Resource admission sized the main heap.** The warning reports any explicit
+  `GITNEXUS_LBUG_BUFFER_POOL_SIZE` reservation in whole MiB. Lower its value
+  in bytes or unset it for automatic pool sizing. To request a larger main
+  heap, use `--memory-budget` and raise `--resource-budget` if needed.
+- **A Node flag pins the heap.** Remove `--max-old-space-size` from
+  `NODE_OPTIONS` or the Node command line and rerun analyze.
 - **The machine is the ceiling**: shrink the scope (exclude generated or
   vendored directories, below) or use a machine with more RAM.
 
