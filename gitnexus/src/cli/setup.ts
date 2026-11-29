@@ -1266,6 +1266,10 @@ async function codexHasHttpMcpEntry(configPath: string): Promise<boolean> {
   );
 }
 
+function getCodexErrorMessage(err: unknown): string {
+  return `Codex: ${err instanceof Error ? err.message : String(err)}`;
+}
+
 async function setupCodex(result: SetupResult): Promise<void> {
   const configPath = getEditorTargets().codex.configFile;
   const codexDir = path.dirname(configPath);
@@ -1283,7 +1287,7 @@ async function setupCodex(result: SetupResult): Promise<void> {
     result.errors.push(
       err instanceof TomlError
         ? `Codex: invalid config.toml (line ${err.line}, column ${err.column}); MCP entry unchanged`
-        : `Codex: ${err instanceof Error ? err.message : String(err)}`,
+        : getCodexErrorMessage(err),
     );
     return;
   }
@@ -1294,7 +1298,7 @@ async function setupCodex(result: SetupResult): Promise<void> {
   try {
     entry = getMcpEntry();
   } catch (err) {
-    result.errors.push(`Codex: ${err instanceof Error ? err.message : String(err)}`);
+    result.errors.push(getCodexErrorMessage(err));
     return;
   }
 
