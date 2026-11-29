@@ -281,13 +281,11 @@ export function checkLbugNative(overridePkgDir?: string): NativeCheckResult {
     return { ok: true, binaryPath };
   }
 
-  // One failure class is NOT repairable by reinstalling: a host whose glibc is
-  // older than the prebuilt binary requires. Every download ships the same
-  // binary, so the generic advice below sends the user around a loop that always
-  // ends here (#2672). Branch before it, and only here — on the arm where the
-  // probe actually ran and failed, so an unrunnable probe still fails open above.
-  const glibcExplanation = glibcTooOldMessage(probe.stderr ?? '');
-  if (glibcExplanation !== null) {
+  // A reinstall delivers the same prebuilt binary. Diagnose host prerequisites
+  // before offering the generic binary repair instructions (#2672, #4280).
+  const stderr = probe.stderr ?? '';
+  const hostExplanation = glibcTooOldMessage(stderr) ?? missingSharedLibraryMessage(stderr);
+  if (hostExplanation !== null) {
     return {
       ok: false,
       binaryPath,
@@ -296,7 +294,7 @@ export function checkLbugNative(overridePkgDir?: string): NativeCheckResult {
         'LadybugDB native binary (lbugjs.node) exists but failed to load:',
         `  ${describeNativeLoadFailure(probe)}`,
         '',
-        glibcExplanation,
+        hostExplanation,
       ].join('\n'),
     };
   }
@@ -416,6 +414,79 @@ export function glibcTooOldMessage(stderr: string): string | null {
     '    (Ubuntu 22.04+, RHEL/Rocky/Alma 9+, Debian 12+, Fedora 35+).',
     '  - Or use the GitNexus container image, which bundles a current glibc.',
   ].join('\n');
+}
+
+/**
+ * Explain a native load failure caused by a missing shared library the
+ * prebuilt binary links against, or null when the probe's stderr describes
+ * something else.
+ *
+ * The POSIX prebuilds of @ladybugdb/core link OpenSSL 3 dynamically (#4280).
+ */
+export function missingSharedLibraryMessage(stderr: string): string | null {
+  const missing = extractMissingSharedLibrary(stderr);
+  // When the loader names the addon itself, keep the existing binary diagnostic.
+  if (missing === null || missing.library === 'lbugjs.node') return null;
+  const { library, platform } = missing;
+
+  const lines = [
+    'A shared library the LadybugDB native binary links against is missing on this host.',
+    `  missing library:  ${library}`,
+    '',
+    'Reinstalling will NOT help — every download ships the same prebuilt binary.',
+    '',
+  ];
+  if (!isOpenSsl3Library(library)) {
+    const searchPath = platform === 'darwin' ? 'DYLD_LIBRARY_PATH' : 'LD_LIBRARY_PATH';
+    lines.push(
+      `Install the package that provides ${library} on this host.`,
+      `If it is already installed in a nonstandard directory, add that directory to ${searchPath}.`,
+    );
+  } else if (platform === 'darwin') {
+    lines.push(
+      'To fix, install OpenSSL 3 on this host:',
+      '  - Homebrew:  brew install openssl@3 (openssl@4 does not provide this library)',
+      '  - MacPorts:  sudo port install openssl3',
+    );
+  } else {
+    lines.push(
+      'To fix, install the OpenSSL 3 runtime package for your distribution:',
+      '  - Debian 12, Ubuntu 22.04:  libssl3',
+      '  - Ubuntu 24.04+:  libssl3t64',
+      '  - RHEL/Rocky/Alma 9+, Fedora:  openssl-libs',
+    );
+  }
+  return lines.join('\n');
+}
+
+/**
+ * dyld gives the dependency path on its own line. ld.so gives the library
+ * immediately before its error marker. Locate the marker first so long stderr
+ * without it takes a single scan.
+ */
+function extractMissingSharedLibrary(
+  stderr: string,
+): { library: string; platform: 'darwin' | 'linux' } | null {
+  const dylib = /Library not loaded:([^\r\n]*)/i.exec(stderr)?.[1].trim();
+  if (dylib) {
+    // dyld uses the same heading for a library it found but could not use.
+    const reason = /\bReason:([^\r\n]*)/i.exec(stderr)?.[1];
+    const unusable = /(?:incompatible|wrong) architecture|code signature|permission denied/i;
+    if (reason && unusable.test(reason)) return null;
+    return { library: path.posix.basename(dylib), platform: 'darwin' };
+  }
+
+  const marker = /: cannot open shared object file(?:$|[\r\n]|: no such file or directory\b)/i.exec(
+    stderr,
+  );
+  if (!marker) return null;
+  const token = stderr.slice(0, marker.index).split(/[\s:]/).at(-1);
+  return token ? { library: path.posix.basename(token), platform: 'linux' } : null;
+}
+
+/** The OpenSSL 3 library names shipped by the macOS and Linux runtime packages. */
+function isOpenSsl3Library(library: string): boolean {
+  return /^lib(?:ssl|crypto)(?:\.so\.3|\.3\.dylib)$/i.test(library);
 }
 
 export interface FtsProbeResult {
