@@ -34,8 +34,10 @@ function prefixWithin(text: string, limit: number): string {
     cost = next;
     end++;
   }
-  // A code point above U+FFFF starting at end - 1 is a surrogate pair cut in half.
-  if (end > 0 && end < text.length && (text.codePointAt(end - 1) ?? 0) > 0xffff) end--;
+  // Never end on a high surrogate: codePointAt(end - 1) is above U+FFFF when a
+  // pair is cut in half, and is the surrogate itself when it stands alone.
+  const last = end > 0 ? (text.codePointAt(end - 1) ?? 0) : 0;
+  if (end < text.length && (last > 0xffff || (last >= 0xd800 && last <= 0xdbff))) end--;
   return text.slice(0, end);
 }
 /** Tokens held back for tokenizer variance and request framing. */

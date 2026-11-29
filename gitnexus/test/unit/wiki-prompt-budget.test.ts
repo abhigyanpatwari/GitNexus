@@ -127,6 +127,15 @@ describe('CJK-aware estimate', () => {
     expect(estimateTokensSafe(clipped)).toBeLessThanOrEqual(15);
     expect(clipped.replace(TRUNCATION_NOTICE, '')).toMatch(/^(?:😀)*$/u);
   });
+
+  it('never ends clipped text on a lone high surrogate', () => {
+    const text = '\ud800a'.repeat(200);
+    for (let budget = 1; budget <= 60; budget++) {
+      const kept = clipToTokens(text, budget).replace(TRUNCATION_NOTICE, '');
+      const last = kept.codePointAt(kept.length - 1) ?? 0;
+      expect(last >= 0xd800 && last <= 0xdbff).toBe(false);
+    }
+  });
 });
 
 describe('fillTemplateWithinBudget', () => {
