@@ -28,7 +28,7 @@ import type { LanguageProvider } from '../language-provider.js';
 import type { ScopeResolver } from '../scope-resolution/contract/scope-resolver.js';
 
 export interface JsFamilyScopeContextOptions {
-  /** The provider's own `resolveImportTarget` (memoized per pass). */
+  /** The resolver used by the current language pass. */
   readonly resolveImportTarget: ScopeResolver['resolveImportTarget'];
   /** The pass's own language provider, for fallback extraction of primary-language files. */
   readonly provider: LanguageProvider;
@@ -77,9 +77,8 @@ export function collectJsFamilyScopeContextPaths(
     return resolved;
   };
 
-  const fallbackParsed = new Map<string, ParsedFile>();
   const getParsed = (filePath: string): ParsedFile | undefined => {
-    const cached = preExtractedByPath.get(filePath) ?? fallbackParsed.get(filePath);
+    const cached = preExtractedByPath.get(filePath);
     if (cached !== undefined) return cached;
     const source = entryFileContents.get(filePath);
     if (source === undefined) return undefined;
@@ -88,9 +87,7 @@ export function collectJsFamilyScopeContextPaths(
     // with the pass's provider.
     const fileProvider =
       getLanguageFromFilename(filePath) === siblingLanguage ? siblingProvider : provider;
-    const parsed = extractParsedFile(fileProvider, source, filePath);
-    if (parsed !== undefined) fallbackParsed.set(filePath, parsed);
-    return parsed;
+    return extractParsedFile(fileProvider, source, filePath);
   };
 
   const visited = new Set<string>(primaryFilePaths);
