@@ -432,7 +432,9 @@ export function emitFreeCallFallback(
             classDef !== undefined &&
             classDef.type !== 'Interface' &&
             site.rawQualifiedName === undefined &&
-            !isClassFileImportGrounded(site.inScope, classDef, scopes, site.name)
+            (scopes.nameFallbackFiles?.has(parsed.filePath) === false ||
+              scopes.nameFallbackFiles?.has(classDef.filePath) === false ||
+              !isClassFileImportGrounded(site.inScope, classDef, scopes, site.name))
           ) {
             fnDefFromGlobalNameFallback = true;
             globalFallbackVetoTarget = classDef;
@@ -893,6 +895,7 @@ export function emitFreeCallFallback(
           options.conversionRankFn,
           scopeDefsCache,
           options.conversionOnlyArgTypePrefixes,
+          scopes.nameFallbackFiles,
         );
         fnDefFromGlobalNameFallback = fnDef !== undefined;
         if (fnDef !== undefined) globalFallbackVetoTarget = fnDef;
@@ -913,6 +916,8 @@ export function emitFreeCallFallback(
               imported.localName === site.name,
           );
         if (
+          scopes.nameFallbackFiles?.has(parsed.filePath) === false ||
+          scopes.nameFallbackFiles?.has(vetoCandidate.filePath) === false ||
           importsPrivateDeclaration ||
           // Re-exports publish names without binding them in the barrel.
           scopes.moduleExports?.isReexported(parsed.filePath, site.name) ||
@@ -1296,6 +1301,7 @@ export function buildGlobalCallableIndex(
   const out = new Map<string, SymbolDefinition[]>();
   for (const def of scopes.defs.byId.values()) {
     if (def.type !== 'Function' && def.type !== 'Method' && def.type !== 'Constructor') continue;
+    if (scopes.nameFallbackFiles?.has(def.filePath) === false) continue;
     const qualified = def.qualifiedName;
     if (qualified === undefined || qualified.length === 0) continue;
     const dot = qualified.lastIndexOf('.');
@@ -1336,6 +1342,7 @@ export function buildGlobalClassIndex(
   const out = new Map<string, SymbolDefinition[]>();
   for (const def of scopes.defs.byId.values()) {
     if (def.type !== 'Class' && def.type !== 'Struct' && def.type !== 'Interface') continue;
+    if (scopes.nameFallbackFiles?.has(def.filePath) === false) continue;
     const qualified = def.qualifiedName;
     if (qualified === undefined || qualified.length === 0) continue;
     const dot = qualified.lastIndexOf('.');
@@ -1366,6 +1373,8 @@ export function pickUniqueGlobalCallable(
   conversionRankFn?: ConversionRankFn,
   scopeDefsCache?: Map<string, readonly SymbolDefinition[]>,
   conversionOnlyArgTypePrefixes?: readonly string[],
+  /** Restrict the model-side fallback to the same files as the prebuilt scope index. */
+  nameFallbackFiles?: ReadonlySet<string>,
 ): SymbolDefinition | undefined {
   // The scope-index candidate list is a pure function of (name, callerFilePath):
   // the same-name bucket is fixed for the pass, the file-local filter depends
@@ -1436,6 +1445,7 @@ export function pickUniqueGlobalCallable(
   const seen = new Set<string>();
   const push = (pool: readonly SymbolDefinition[]): void => {
     for (const def of pool) {
+      if (nameFallbackFiles?.has(def.filePath) === false) continue;
       // Apply the same file-local linkage filter as Phase 1 —
       // cross-file static defs must never leak through the
       // SemanticModel fallback path.
