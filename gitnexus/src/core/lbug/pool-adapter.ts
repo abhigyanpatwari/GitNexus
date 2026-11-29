@@ -785,7 +785,7 @@ const NON_ASCII_PATH_RE = /[^\x00-\x7F]/;
 const WINDOWS_CODE_PAGE_ERROR_RE =
   /no mapping for the unicode character|ERROR_NO_UNICODE_TRANSLATION|target multi-byte code page/i;
 const LOCK_CONTENTION_RE =
-  /could not set lock|could not acquire lock|only one write transaction at a time|database is locked|lock timeout|file is locked|resource busy|being used by another process|lock is held|lock contention|lock conflict|database is busy|already in use by|deadlock detected/i;
+  /could not set lock|could not acquire lock|only one write transaction at a time|database is locked|lock timeout|file is locked|resource busy|being used by another process|another process has locked a portion of the file|lock is held|lock contention|lock conflict|database is busy|already in use by|deadlock detected/i;
 const ABSOLUTE_PATH_TOKEN_RE = /(?:[A-Za-z]:[\\/]|\\\\)[^\s"')]+|(?<=^|[\s"'(:])\/[^\s"')]+/g;
 const QUOTED_SEGMENT_RE = /"(?:[A-Za-z]:[\\/]|\\\\|\/)[^"]*"|'(?:[A-Za-z]:[\\/]|\\\\|\/)[^']*'/g;
 
