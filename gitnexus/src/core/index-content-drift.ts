@@ -102,6 +102,9 @@ export const detectIndexContentDrift = async (
   try {
     const scanned = await walkRepositoryPaths(repoPath, undefined, {
       quiet: true,
+      // With a recorded policy, omissions are evidence of removed coverage
+      // only if the walk could enumerate every included directory.
+      failOnEnumerationError: coverage !== undefined,
       maxFileSizeBytes: coverage?.maxFileSizeBytes,
       // Replay the analyze-time list; an index without one covered no dot
       // directories, whatever the current environment says.

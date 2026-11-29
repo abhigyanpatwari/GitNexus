@@ -68,6 +68,8 @@ const warnLargeFileSkip = (message: string): void => {
 export interface WalkRepositoryOptions {
   /** Capture required metadata before stat/size filtering can omit its inputs. */
   onPathsDiscovered?: (paths: readonly string[]) => Promise<void>;
+  /** Reject incomplete directory enumeration instead of treating it as empty. */
+  failOnEnumerationError?: boolean;
   /**
    * Suppress the operator-facing large-file notice. Set by read-only callers
    * such as `status`, which reuse this scan purely to learn which files the
@@ -119,6 +121,8 @@ export const walkRepositoryPaths = async (
   const ignoreFilter = await createIgnoreFilter(repoPath);
   const maxFileSizeBytes = options.maxFileSizeBytes ?? getMaxFileSizeBytes();
   const includeDotDirs = normalizeIncludeDotDirs(options.includeDotDirs ?? getIncludeDotDirs());
+  const requireCompleteEnumeration =
+    options.failOnEnumerationError === true || options.onPathsDiscovered !== undefined;
   let enumerationError: NodeJS.ErrnoException | undefined;
 
   const patterns = indexableGlobPatterns(includeDotDirs);
@@ -137,19 +141,18 @@ export const walkRepositoryPaths = async (
       nodir: true,
       dot: false,
       ignore: includeDotDirs.length > 0 ? dotDirectoryIgnoreFilter(ignoreFilter) : ignoreFilter,
-      // glob treats unreadable directories as empty. Required metadata must
-      // not silently lose declarations, so retain the first enumeration error.
-      fs:
-        options.onPathsDiscovered === undefined
-          ? undefined
-          : {
-              readdir(directory, readOptions, callback) {
-                readdir(directory, readOptions, (error, entries) => {
-                  if (error && !isAbsentListedRoot(directory, error)) enumerationError ??= error;
-                  callback(error, entries);
-                });
-              },
+      // glob treats unreadable directories as empty. Callers that need complete
+      // enumeration must see the error instead of interpreting omitted paths.
+      fs: !requireCompleteEnumeration
+        ? undefined
+        : {
+            readdir(directory, readOptions, callback) {
+              readdir(directory, readOptions, (error, entries) => {
+                if (error && !isAbsentListedRoot(directory, error)) enumerationError ??= error;
+                callback(error, entries);
+              });
             },
+          },
     })
   ).map((filePath) => filePath.replace(/\\/g, '/'));
   if (enumerationError !== undefined) throw enumerationError;

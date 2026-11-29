@@ -413,7 +413,8 @@ Embedding thread settings are validated only when embeddings are requested or pe
 For a checkout with recorded scan settings, a previously indexed file that no
 longer matches the scan (for example, after adding it to `.gitnexusignore`)
 is reported in `contentDrift.deleted` and makes the index stale, even if the
-file is still on disk.
+file is still on disk. If the scan cannot list an included directory,
+`contentDrift` reports `unmeasurable` with reason `scan-failed` instead.
 
 Progress includes its phase, completed/reused/failed nodes and pending units;
 `excludedNodes` records permanently rejected inputs. Stored metadata separately
