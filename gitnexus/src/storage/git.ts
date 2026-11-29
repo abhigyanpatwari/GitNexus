@@ -98,7 +98,7 @@ const gitExecutableAbsolute = (): string | null => {
   if (resolvedGitExecutable !== undefined) return resolvedGitExecutable;
   try {
     if (process.platform === 'win32') {
-      const whereExe = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'where.exe');
+      const whereExe = path.join(process.env.SystemRoot ?? String.raw`C:\Windows`, 'System32', 'where.exe');
       if (!existsSync(whereExe)) {
         resolvedGitExecutable = null;
         return null;
