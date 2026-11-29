@@ -81,6 +81,11 @@ const CONTROL_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 const BRACKETS = new Set('{}[]()');
 const OPENING = new Set('{[(');
 const CLOSING = new Set('}])');
+/** What an angle bracket adds to the depth of type arguments. */
+const ANGLE_STEP = new Map([
+  ['<', 1],
+  ['>', -1],
+]);
 /** What a closing brace closes: a block or an object literal. */
 const BRACES = '{o';
 
@@ -202,20 +207,12 @@ function typeArgumentsEnd(content: string, open: number): number {
   let i = open;
   while (i < content.length) {
     const ch = content[i];
-    if (ch === '<') {
-      depth += 1;
-    } else if (ch === '>') {
-      depth -= 1;
-      if (depth === 0) return i;
-    } else if (ch === '?') {
-      conditionals += 1;
-    } else if (ch === ':') {
-      if (conditionals === 0) return -1;
-      conditionals -= 1;
-    } else {
-      i = typePieceEnd(content, i);
-      if (i === -1) return -1;
-    }
+    depth += ANGLE_STEP.get(ch) ?? 0;
+    if (ch === '>' && depth === 0) return i;
+    if (ch === '?') conditionals += 1;
+    else if (ch === ':') conditionals -= 1;
+    else if (!ANGLE_STEP.has(ch)) i = typePieceEnd(content, i);
+    if (i === -1 || conditionals < 0) return -1;
     i += 1;
   }
   return -1;
