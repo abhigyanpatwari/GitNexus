@@ -299,6 +299,46 @@ describe('setupCommand codex execution', () => {
     expect(await fs.readFile(configPath, 'utf-8')).toContain(token);
   });
 
+  it.each([
+    ['standard Error', new Error('EACCES'), 'Codex: EACCES'],
+    ['string', 'config read failed', 'Codex: config read failed'],
+    ['unexpected object', { secret: 'FAKE_CODEX_ERROR_SECRET' }, 'Codex: unexpected error'],
+  ])('reports a %s config read failure safely', async (_kind, failure, expected) => {
+    const configPath = path.join(tempHome, '.codex', 'config.toml');
+    const raw = '[mcp_servers.other]\ncommand = "other"\n';
+    const originalExitCode = process.exitCode;
+    process.exitCode = undefined;
+
+    await fs.writeFile(configPath, raw, 'utf-8');
+
+    const realReadFile = fs.readFile;
+    const readSpy = vi
+      .spyOn(fs, 'readFile')
+      .mockImplementation((...args: Parameters<typeof fs.readFile>) => {
+        if (args[0] === configPath) return Promise.reject(failure);
+        return realReadFile(...args);
+      });
+
+    try {
+      const { setupCommand } = await import('../../src/cli/setup.js');
+      await setupCommand({ codingAgent: 'codex' });
+
+      const output = JSON.stringify(vi.mocked(console.log).mock.calls);
+      expect(output).toContain(expected);
+      expect(output).not.toContain('[object Object]');
+      expect(output).not.toContain('FAKE_CODEX_ERROR_SECRET');
+      expect(output).not.toContain('MCP is ready!');
+      expect(execFileMock).not.toHaveBeenCalled();
+      expect(process.exitCode).toBe(1);
+
+      readSpy.mockRestore();
+      expect(await fs.readFile(configPath, 'utf-8')).toBe(raw);
+    } finally {
+      readSpy.mockRestore();
+      process.exitCode = originalExitCode;
+    }
+  });
+
   it('skips Codex setup entirely when ~/.codex is missing', async () => {
     await fs.rm(path.join(tempHome, '.codex'), { recursive: true, force: true });
 

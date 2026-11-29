@@ -1267,7 +1267,15 @@ async function codexHasHttpMcpEntry(configPath: string): Promise<boolean> {
 }
 
 function getCodexErrorMessage(err: unknown): string {
-  return `Codex: ${err instanceof Error ? err.message : String(err)}`;
+  if (err instanceof Error) {
+    return `Codex: ${err.message}`;
+  }
+
+  if (typeof err === 'string') {
+    return `Codex: ${err}`;
+  }
+
+  return 'Codex: unexpected error';
 }
 
 async function setupCodex(result: SetupResult): Promise<void> {
