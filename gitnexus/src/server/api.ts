@@ -1795,7 +1795,7 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
         }, EMBED_TIMEOUT_MS);
 
         // Run embedding pipeline asynchronously
-        (async () => {
+        void (async () => {
           try {
             const lbugPath = path.join(entry.storagePath, 'lbug');
             await withLbugDb(lbugPath, async () => {
