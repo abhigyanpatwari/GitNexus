@@ -595,6 +595,10 @@ Installed automatically by both `gitnexus analyze` (per-repo) and `gitnexus setu
 - **Windows, for full-text search:** the Microsoft Visual C++ 2015-2022 Redistributable (x64) _and_
   OpenSSL 3 (`libssl-3-x64.dll`, `libcrypto-3-x64.dll`) resolvable on `PATH` — see
   [Windows: full-text search unavailable](#windows-full-text-search-unavailable).
+- **macOS and Linux: OpenSSL 3** (`libssl.3.dylib` / `libcrypto.3.dylib` on macOS,
+  `libssl.so.3` / `libcrypto.so.3` on Linux). The LadybugDB native binary links it dynamically, so
+  on a host without it no GitNexus command can load and reinstalling does not help — see
+  [macOS/Linux: missing shared library (OpenSSL 3)](#macoslinux-missing-shared-library-openssl-3).
 
 ## Release candidates
 
@@ -733,6 +737,29 @@ newer C library:
 
 `gitnexus doctor` reports the required and detected glibc versions when this happens
 ([#2672](https://github.com/abhigyanpatwari/GitNexus/issues/2672)).
+
+### macOS/Linux: missing shared library (OpenSSL 3)
+
+```
+LadybugDB native binary (lbugjs.node) exists but failed to load:
+  dlopen(.../lbugjs.node, 0x0001): Library not loaded: @rpath/libssl.3.dylib
+```
+
+The LadybugDB addon links OpenSSL 3 dynamically, so on a host without it the binary cannot load
+at all — a Mac without Homebrew/MacPorts OpenSSL 3, or a Linux host without the OpenSSL 3
+runtime. (Recent Homebrew installs `openssl@4` by default, which does not provide
+`libssl.3.dylib`.)
+
+**Reinstalling does not help** — every download delivers the same prebuilt binary. Install the
+runtime instead:
+
+- macOS (Homebrew): `brew install openssl@3`
+- macOS (MacPorts): `sudo port install openssl3`
+- Linux: the OpenSSL 3 runtime package for your distribution — `libssl3` on Debian/Ubuntu,
+  `openssl-libs` on RHEL/Rocky/Alma/Fedora.
+
+`gitnexus doctor` names the missing library when this happens
+([#4280](https://github.com/abhigyanpatwari/GitNexus/issues/4280)).
 
 ### Windows: full-text search unavailable
 

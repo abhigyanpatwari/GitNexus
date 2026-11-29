@@ -301,6 +301,26 @@ export function checkLbugNative(overridePkgDir?: string): NativeCheckResult {
     };
   }
 
+  // Same shape as the glibc branch above: a shared library the prebuilt binary
+  // links against is missing on this host, and every download ships the same
+  // binary, so the generic reinstall advice below would send the user around a
+  // loop that always ends here (#4280). Branch before it, and only here — on
+  // the arm where the probe actually ran and failed.
+  const missingLibraryExplanation = missingSharedLibraryMessage(probe.stderr ?? '');
+  if (missingLibraryExplanation !== null) {
+    return {
+      ok: false,
+      binaryPath,
+      kind: 'load_failed',
+      message: [
+        'LadybugDB native binary (lbugjs.node) exists but failed to load:',
+        `  ${describeNativeLoadFailure(probe)}`,
+        '',
+        missingLibraryExplanation,
+      ].join('\n'),
+    };
+  }
+
   return {
     ok: false,
     binaryPath,
@@ -416,6 +436,76 @@ export function glibcTooOldMessage(stderr: string): string | null {
     '    (Ubuntu 22.04+, RHEL/Rocky/Alma 9+, Debian 12+, Fedora 35+).',
     '  - Or use the GitNexus container image, which bundles a current glibc.',
   ].join('\n');
+}
+
+/**
+ * Explain a native load failure caused by a missing shared library the
+ * prebuilt binary links against, or null when the probe's stderr describes
+ * something else.
+ *
+ * On current main the library is OpenSSL 3: all four POSIX prebuilds of
+ * @ladybugdb/core 0.22.0 link it dynamically, so a Mac without Homebrew/MacPorts
+ * OpenSSL 3, or a Linux host without the OpenSSL 3 runtime, cannot load the
+ * binary at all — and the generic "reinstall" advice is a loop, because every
+ * download ships the same prebuilt binary (#4280). Exported for direct unit
+ * testing: a real missing-library load cannot be provoked on a host that has
+ * the library installed.
+ */
+export function missingSharedLibraryMessage(stderr: string): string | null {
+  const library = extractMissingSharedLibrary(stderr);
+  if (library === null) return null;
+
+  const lines = [
+    'A shared library the LadybugDB native binary links against is missing on this host.',
+    `  missing library:  ${library}`,
+    '',
+    'Reinstalling will NOT help — every download ships the same prebuilt binary.',
+    '',
+  ];
+  if (isOpenSsl3Library(library)) {
+    lines.push(
+      'To fix, install OpenSSL 3 on this host:',
+      '  - macOS (Homebrew):  brew install openssl@3',
+      '    (Homebrew now installs openssl@4 by default, which does NOT provide libssl.3.)',
+      '  - macOS (MacPorts):  sudo port install openssl3',
+      '  - Linux:  install the OpenSSL 3 runtime package for your distribution',
+      '    (Debian/Ubuntu: libssl3; RHEL/Rocky/Alma/Fedora: openssl-libs).',
+    );
+  } else {
+    lines.push(
+      'To fix, install the package that provides that library on this host, or add the',
+      'directory containing it to your loader search path (LD_LIBRARY_PATH on Linux,',
+      'DYLD_LIBRARY_PATH on macOS).',
+    );
+  }
+  return lines.join('\n');
+}
+
+/**
+ * The library a loader named as missing, or null when the stderr names none.
+ *
+ * Keyed on the loader's own phrasing, not on the binary name: macOS dyld says
+ * `Library not loaded: <lib>` and Linux ld.so says `<lib>: cannot open shared
+ * object file`. A glibc-too-old error (`version 'GLIBC_2.34' not found`) matches
+ * neither, so the two branches cannot fire on each other's input.
+ */
+function extractMissingSharedLibrary(stderr: string): string | null {
+  const macOs = /Library not loaded:\s*(\S+)/i.exec(stderr);
+  if (macOs?.[1]) return basenameOfLibrary(macOs[1]);
+  const linux = /(\S+): cannot open shared object file/i.exec(stderr);
+  if (linux?.[1]) return basenameOfLibrary(linux[1]);
+  return null;
+}
+
+/** `@rpath/libssl.3.dylib` and `/usr/lib/libfoo.so.1` both display as their file name. */
+function basenameOfLibrary(token: string): string {
+  const base = token.split('/').at(-1) ?? token;
+  return base.length > 0 ? base : token;
+}
+
+/** libssl/libcrypto major version 3, in any of the macOS/Linux/Windows spellings. */
+function isOpenSsl3Library(library: string): boolean {
+  return /^lib(?:ssl|crypto)(?:\.so)?[.-]3(?!\d)/i.test(library);
 }
 
 export interface FtsProbeResult {
