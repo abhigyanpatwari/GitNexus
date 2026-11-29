@@ -77,6 +77,18 @@ export const HEAP_LIMIT_SOURCE_ENV = 'GITNEXUS_HEAP_LIMIT_SOURCE';
 
 export type HeapLimitSource = 'budget' | 'auto';
 
+/** An explicit `GITNEXUS_LBUG_BUFFER_POOL_SIZE` in MiB, or null when unset or invalid. */
+function explicitBufferPoolMb(): number | null {
+  const bytes = Number(process.env.GITNEXUS_LBUG_BUFFER_POOL_SIZE);
+  return Number.isFinite(bytes) && bytes > 0 ? Math.round(bytes / (1024 * 1024)) : null;
+}
+
+/** A heap size for messages: MB below 1GB, so a small limit never prints as `0GB`. */
+export function formatHeapSize(bytes: number): string {
+  const mb = bytes / (1024 * 1024);
+  return mb < 1024 ? `${Math.round(mb)}MB` : `${Math.round(mb / 1024)}GB`;
+}
+
 /**
  * The ONE action a user should take when this repository doesn't fit the
  * current heap (#2649). Users hitting memory limits are already frustrated —
@@ -84,6 +96,7 @@ export type HeapLimitSource = 'budget' | 'auto';
  * itself has more memory to give: if this process's limit sits well below
  * what the RAM-aware auto-sizer would grant, the fix is whatever set the
  * smaller limit — raise `--memory-budget` when the budget set it (#3137),
+ * name the reservation that squeezed it when admission set it (#4283),
  * otherwise drop the NODE_OPTIONS / node-flag pin so gitnexus sizes itself.
  * Otherwise the machine is the ceiling and only scope or hardware helps.
  * Escape hatches (GITNEXUS_MEMORY etc.) stay in the README env table.
@@ -101,6 +114,24 @@ export function heapPressureRemedy(
       return (
         `This machine has more memory available: raise --memory-budget (and --resource-budget if set), or omit the limits ` +
         `so gitnexus sizes its heap to the machine automatically.`
+      );
+    }
+    if (source === 'auto') {
+      // Resource admission sized this heap from what the budget left after its
+      // other reservations (#4283). Outside admission an `auto` heap sits at the
+      // auto cap and never reaches this branch, so there is no pin to drop.
+      const poolMb = explicitBufferPoolMb();
+      if (poolMb !== null) {
+        return (
+          `This machine has more memory available, but GITNEXUS_LBUG_BUFFER_POOL_SIZE reserves ` +
+          `${poolMb}MB for the graph buffer pool and the main heap gets what is left: unset it ` +
+          `for automatic sizing or lower it, or raise --resource-budget.`
+        );
+      }
+      return (
+        `This machine has more memory available, but the resource budget's other reservations ` +
+        `left the main heap this small: pass --memory-budget <MB> to reserve a larger main heap, ` +
+        `or raise --resource-budget.`
       );
     }
     if (source === undefined && memoryAutopilotDisabled()) {
