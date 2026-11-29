@@ -17,6 +17,7 @@
 import {
   isWindowsDirectoryPrivate,
   readWindowsDirectoryAccess,
+  readWindowsFileAccess,
 } from '../utils/windows-directory-privacy.js';
 import { pruneWindowsIdentityCache } from './windows-identity-cache-retention.js';
 import {
@@ -2131,6 +2132,16 @@ function isPrivateWindowsDirectory(directory: string, userSid: string): boolean 
   return sddl !== null && isPrivateWindowsDacl(sddl, userSid);
 }
 
+/**
+ * A cache file can keep an explicit ACE or a foreign owner from before its
+ * directory was locked, and Windows checks a file's own ACL when it is opened by
+ * path. Check the file's owner and every ACE it holds, not only its directory's.
+ */
+function isPrivateWindowsCacheFile(file: string): boolean {
+  const access = readWindowsFileAccess(file);
+  return access !== null && isWindowsDirectoryPrivate(access);
+}
+
 /** Remove inherited entries and allow only the user, SYSTEM and Administrators. */
 function restrictWindowsDirectory(directory: string, userSid: string): boolean {
   return (
@@ -2433,6 +2444,12 @@ function readCacheFile(target: string): string | null {
       stat.isSymbolicLink() ||
       stat.size > MAX_CACHE_FILE_BYTES ||
       (uid !== null && (stat.uid !== uid || (stat.mode & 0o077) !== 0))
+    ) {
+      return null;
+    }
+    if (
+      isWindowsProfileCacheDirectory(path.dirname(target)) &&
+      !isPrivateWindowsCacheFile(target)
     ) {
       return null;
     }

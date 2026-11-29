@@ -69,7 +69,8 @@ function acceptableWindowsSids(currentUser: string): Set<string> {
 }
 
 /**
- * Reports the owner and the allowing ACEs of a directory as JSON.
+ * Reports the owner and the allowing ACEs of a directory (or, with `FileInfo`,
+ * a file) as JSON.
  *
  * The script resolves every identity reference to its SID, so the result is
  * independent of the machine's UI language. It reports the access-control list
@@ -77,12 +78,12 @@ function acceptableWindowsSids(currentUser: string): Set<string> {
  * included — the cache files created inside the directory inherit it.
  *
  */
-const WINDOWS_ACCESS_FACTS = String.raw`
+const windowsAccessFacts = (infoType: 'DirectoryInfo' | 'FileInfo'): string => String.raw`
 $ErrorActionPreference = 'Stop'
 $dir = $env:GITNEXUS_INTERNAL_IDENTITY_CACHE_DIRECTORY
 if ([string]::IsNullOrEmpty($dir)) { exit 3 }
 $sidType = [System.Security.Principal.SecurityIdentifier]
-$dirInfo = [System.IO.DirectoryInfo]::new($dir)
+$dirInfo = [System.IO.${infoType}]::new($dir)
 if (-not $dirInfo.Exists) { exit 4 }
 if (($dirInfo.Attributes -band [System.IO.FileAttributes]::ReparsePoint) -ne 0) { exit 5 }
 $acl = $dirInfo.GetAccessControl()
@@ -150,6 +151,17 @@ function parseWindowsDirectoryAccess(stdout: string): WindowsDirectoryAccess | n
 
 /** Reads the access-control list of `directory`, or `null` when it cannot be read. */
 export function readWindowsDirectoryAccess(directory: string): WindowsDirectoryAccess | null {
-  const stdout = runWindowsScript(WINDOWS_ACCESS_FACTS, directory);
+  const stdout = runWindowsScript(windowsAccessFacts('DirectoryInfo'), directory);
+  return stdout === null ? null : parseWindowsDirectoryAccess(stdout);
+}
+
+/**
+ * Reads the owner and allowing ACEs of a regular file, or `null` when it cannot
+ * be read or is a reparse point. A file may carry explicit ACEs or a foreign
+ * owner that its directory's ACL does not show, so a private directory does not
+ * prove its files private.
+ */
+export function readWindowsFileAccess(file: string): WindowsDirectoryAccess | null {
+  const stdout = runWindowsScript(windowsAccessFacts('FileInfo'), file);
   return stdout === null ? null : parseWindowsDirectoryAccess(stdout);
 }

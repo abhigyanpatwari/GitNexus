@@ -125,6 +125,47 @@ describe('Windows analyzer identity cache', () => {
   );
 
   it.runIf(process.platform === 'win32')(
+    'trusts a cache file with only inherited entries but not one with an explicit entry for Users',
+    async () => {
+      const fixture = await createTempDir();
+      try {
+        const { modulePath, profile } = await createWindowsProfileFixture(fixture.dbPath);
+        const cacheDirectory = path.join(profile, '.gitnexus', 'analyzer-identity');
+        const saved = path.join(fixture.dbPath, 'acl.txt');
+        const fileSddl = async (): Promise<string> => {
+          const [name] = await readdir(cacheDirectory);
+          icacls([path.join(cacheDirectory, name), '/save', saved]);
+          return (await readFile(saved, 'utf16le')).split(/\r?\n/)[1];
+        };
+        await withWindowsProfile(profile, async () => {
+          expect(hashedAnalyzerBytes(modulePath)).toBeGreaterThanOrEqual(64 * 1024);
+          // Every entry on the written file is inherited from the locked directory.
+          const inherited = await fileSddl();
+          expect(
+            inherited.match(/\(A;[^)]*\)/g)?.every((ace) => /^\(A;[A-Z]*ID[A-Z]*;/.test(ace)),
+          ).toBe(true);
+          simulateNewProcess();
+          expect(hashedAnalyzerBytes(modulePath)).toBe(0);
+
+          // BUILTIN\Users (S-1-5-32-545) gets an explicit entry on the file; the directory is unchanged.
+          const [name] = await readdir(cacheDirectory);
+          icacls([path.join(cacheDirectory, name), '/grant', '*S-1-5-32-545:(R)']);
+          expect(await fileSddl()).toMatch(/\(A;;[^)]*;;;BU\)/);
+          simulateNewProcess();
+          expect(hashedAnalyzerBytes(modulePath)).toBeGreaterThanOrEqual(64 * 1024);
+
+          // The rejected file was replaced by a fresh one that inherits only the directory's entries.
+          expect(await fileSddl()).not.toMatch(/;BU\)/);
+          simulateNewProcess();
+          expect(hashedAnalyzerBytes(modulePath)).toBe(0);
+        });
+      } finally {
+        await fixture.cleanup();
+      }
+    },
+  );
+
+  it.runIf(process.platform === 'win32')(
     'discards a Windows default cache whose directory was opened to other users',
     async () => {
       const fixture = await createTempDir();
