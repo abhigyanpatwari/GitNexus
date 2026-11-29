@@ -149,6 +149,85 @@ describe('setupCommand codex execution', () => {
     ).toBeDefined();
   });
 
+  it('reports Windows-only launcher incompatibility under WSL with an existing Codex stdio entry', async () => {
+    setPlatform('linux');
+    const originalExitCode = process.exitCode;
+    process.exitCode = undefined;
+
+    vi.stubEnv('WSL_DISTRO_NAME', 'Ubuntu');
+    vi.stubEnv('WSL_INTEROP', undefined);
+    vi.stubEnv('GITNEXUS_HOME', path.join(tempHome, '.gitnexus'));
+
+    try {
+      const prefix = path.join(tempHome, 'windows-npm');
+      const launcher = path.join(prefix, 'gitnexus');
+      const cliDir = path.join(prefix, 'node_modules', 'gitnexus', 'dist', 'cli');
+      const nativeDir = path.join(
+        prefix,
+        'node_modules',
+        'gitnexus',
+        'node_modules',
+        '@ladybugdb',
+        'core',
+      );
+
+      await fs.mkdir(cliDir, { recursive: true });
+      await fs.mkdir(nativeDir, { recursive: true });
+
+      await fs.writeFile(
+        launcher,
+        '#!/bin/sh\nbasedir=$(dirname "$0")\n' +
+          'exec node "$basedir/node_modules/gitnexus/dist/cli/index.js" "$@"\n',
+        { mode: 0o755 },
+      );
+
+      await fs.writeFile(path.join(cliDir, 'index.js'), '');
+      await fs.writeFile(
+        path.join(nativeDir, 'package.json'),
+        JSON.stringify({ name: '@ladybugdb/core', main: 'index.js' }),
+      );
+      await fs.writeFile(path.join(nativeDir, 'index.js'), '');
+
+      const peBinary = Buffer.alloc(128);
+      peBinary.write('MZ', 0, 'ascii');
+      peBinary.writeUInt32LE(64, 60);
+      peBinary.write('PE\0\0', 64, 'ascii');
+      await fs.writeFile(path.join(nativeDir, 'lbugjs.node'), peBinary);
+
+      execFileSyncMock.mockReturnValue(`${launcher}\n`);
+
+      const configPath = path.join(tempHome, '.codex', 'config.toml');
+      const raw =
+        `[mcp_servers.gitnexus]\ncommand = ${JSON.stringify(launcher)}\n` + 'args = ["mcp"]\n';
+
+      await fs.writeFile(configPath, raw, 'utf-8');
+
+      const { setupCommand } = await import('../../src/cli/setup.js');
+      await setupCommand({ codingAgent: 'codex' });
+
+      expect(execFileSyncMock).toHaveBeenCalledWith(
+        'which',
+        ['-a', 'gitnexus'],
+        expect.any(Object),
+      );
+      expect(execFileMock).not.toHaveBeenCalled();
+      expect(await fs.readFile(configPath, 'utf-8')).toBe(raw);
+      expect(process.exitCode).toBe(1);
+      expect(console.log).toHaveBeenCalledWith(
+        expect.stringContaining('Codex: Only Windows-native GitNexus installations'),
+      );
+      expect(console.log).toHaveBeenCalledWith(expect.stringContaining('Linux npm'));
+      expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('MCP is ready!'));
+    } finally {
+      process.exitCode = originalExitCode;
+      execFileSyncMock.mockReset();
+      execFileSyncMock.mockImplementation(() => {
+        throw new Error('not found');
+      });
+      vi.unstubAllEnvs();
+    }
+  });
+
   it('does not mistake an HTTP entry in the default home for the active CODEX_HOME entry', async () => {
     const defaultConfig = path.join(tempHome, '.codex', 'config.toml');
     const activeHome = path.join(tempHome, 'active-codex');

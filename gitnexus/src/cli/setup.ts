@@ -1212,8 +1212,7 @@ async function installDroidSkills(result: SetupResult): Promise<void> {
 /**
  * Build a TOML section for Codex MCP config (~/.codex/config.toml).
  */
-function getCodexMcpTomlSection(): string {
-  const entry = getMcpEntry();
+function getCodexMcpTomlSection(entry: ReturnType<typeof getMcpEntry>): string {
   const command = JSON.stringify(entry.command);
   const args = `[${entry.args.map((arg) => JSON.stringify(arg)).join(', ')}]`;
   return `[${getEditorTargets().codex.tomlSection}]\ncommand = ${command}\nargs = ${args}\n`;
@@ -1222,7 +1221,10 @@ function getCodexMcpTomlSection(): string {
 /**
  * Append GitNexus MCP server config to Codex's config.toml if missing.
  */
-async function upsertCodexConfigToml(configPath: string): Promise<void> {
+async function upsertCodexConfigToml(
+  configPath: string,
+  entry: ReturnType<typeof getMcpEntry>,
+): Promise<void> {
   let existing = '';
   try {
     existing = await fs.readFile(configPath, 'utf-8');
@@ -1238,7 +1240,7 @@ async function upsertCodexConfigToml(configPath: string): Promise<void> {
     return;
   }
 
-  const section = getCodexMcpTomlSection();
+  const section = getCodexMcpTomlSection(entry);
   const nextContent = existing.trim().length > 0 ? `${existing.trimEnd()}\n\n${section}` : section;
 
   await fs.mkdir(path.dirname(configPath), { recursive: true });
@@ -1286,8 +1288,17 @@ async function setupCodex(result: SetupResult): Promise<void> {
     return;
   }
 
+  // Resolve the launcher before attempting the Codex CLI fallback.
+  // An incompatible local installation is not a missing Codex executable.
+  let entry: ReturnType<typeof getMcpEntry>;
   try {
-    const entry = getMcpEntry();
+    entry = getMcpEntry();
+  } catch (err) {
+    result.errors.push(`Codex: ${err instanceof Error ? err.message : String(err)}`);
+    return;
+  }
+
+  try {
     const codexArgs = ['mcp', 'add', 'gitnexus', '--', entry.command, ...entry.args];
     if (process.platform === 'win32') {
       // `codex` is a `.cmd` shim, so Windows needs a shell (CVE-2024-27980). With
@@ -1309,7 +1320,7 @@ async function setupCodex(result: SetupResult): Promise<void> {
   }
 
   try {
-    await upsertCodexConfigToml(configPath);
+    await upsertCodexConfigToml(configPath, entry);
     result.configured.push('Codex (MCP added to active config.toml)');
   } catch (err: any) {
     result.errors.push(`Codex: ${err.message}`);
