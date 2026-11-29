@@ -36,7 +36,10 @@
  * gathering), is kept for every importer. Finalized imports, and so name
  * resolution, are unchanged. Each grouped module list is indexed by name once
  * per run and shared by its importers, so an importer costs one lookup per
- * name it reaches and list, not one test per candidate file.
+ * name it reaches and list, not one test per candidate file. An importer
+ * inside the module it imports gets its own subset of the module's list and
+ * is answered from the shared index; a list no other importer shares is
+ * indexed, used and dropped.
  *
  * The match is by name, not by resolution, so it can keep a file the importer
  * does not use:
@@ -87,6 +90,7 @@ import type { ImportEdge, ParsedFile } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { onDemandTargetLists } from '../../scope-resolution/graph-bridge/on-demand-targets.js';
 import { readSwiftNameFacts, type SwiftAlias, type SwiftNameFacts } from './name-facts.js';
+import { swiftSharedModuleAnswer } from './import-target.js';
 
 /** The edge kind of `import X`; `import struct X.Y` is `named` and always kept. */
 export const SWIFT_ON_DEMAND_IMPORT_KINDS: readonly ImportEdge['kind'][] = ['namespace'];
@@ -210,9 +214,35 @@ function indexList(
   return { unknown, byId, byImplicit, byOp, byOperand, results, aliases };
 }
 
-// A grouped list is the same array for every importer of a module: index it
-// once per run (one `indexes` per run), and only while that run is alive.
-const listIndexes = new WeakMap<object, WeakMap<readonly string[], ListIndex>>();
+/** Per run (one `indexes` per run, so an index lives only while its run
+ *  does): the indexes kept for reuse, and the lists seen once. */
+interface RunIndexes {
+  readonly byList: WeakMap<readonly string[], ListIndex>;
+  readonly seen: WeakSet<readonly string[]>;
+}
+const runIndexes = new WeakMap<object, RunIndexes>();
+
+/** The index answering `list`. A module's shared answer is indexed once and
+ *  kept; an importer inside the module it imports, whose answer is its own
+ *  subset of the shared one, is answered from the shared index (the extra
+ *  files it may select are not its targets, so no edge follows from them).
+ *  Any other list is kept only once a second importer asks for it: a list
+ *  one importer owns is indexed, used and dropped, so nothing grows with the
+ *  number of such importers. */
+function indexFor(
+  run: RunIndexes,
+  list: readonly string[],
+  factsOf: (file: string) => SwiftNameFacts | undefined,
+): ListIndex {
+  const shared = swiftSharedModuleAnswer(list);
+  const key = shared ?? list;
+  const known = run.byList.get(key);
+  if (known !== undefined) return known;
+  const index = indexList(key, factsOf);
+  if (shared !== undefined || run.seen.has(key)) run.byList.set(key, index);
+  else run.seen.add(key);
+  return index;
+}
 
 function keepAll(kept: Set<string>, files: Files | readonly string[] | undefined): void {
   if (typeof files === 'string') kept.add(files);
@@ -234,17 +264,18 @@ export function swiftOnDemandImportTargets(
 ): ReadonlySet<string> | undefined {
   const uses = readSwiftNameFacts(parsed)?.uses;
   if (uses === undefined) return undefined;
-  let byList = listIndexes.get(indexes);
-  if (byList === undefined) listIndexes.set(indexes, (byList = new WeakMap()));
+  let run = runIndexes.get(indexes);
+  if (run === undefined)
+    runIndexes.set(indexes, (run = { byList: new WeakMap(), seen: new WeakSet() }));
   const factsOf = (file: string) => {
     const target = parsedFileOf(file);
     return target === undefined ? undefined : readSwiftNameFacts(target);
   };
-  const lists = onDemandTargetLists(parsed, indexes, KINDS).map((list) => {
-    let index = byList.get(list);
-    if (index === undefined) byList.set(list, (index = indexList(list, factsOf)));
-    return index;
-  });
+  const lists = [
+    ...new Set(
+      onDemandTargetLists(parsed, indexes, KINDS).map((list) => indexFor(run, list, factsOf)),
+    ),
+  ];
   const kept = new Set<string>();
   for (const index of lists) {
     keepAll(kept, index.unknown);
@@ -294,5 +325,7 @@ export function swiftOnDemandImportTargets(
       for (const name of names)
         for (const [op, files] of index.byOperand.get(name) ?? [])
           if (uses.ops.has(op)) keepAll(kept, files);
+  // An importer answered from its module's shared index never targets itself.
+  kept.delete(parsed.filePath);
   return kept;
 }

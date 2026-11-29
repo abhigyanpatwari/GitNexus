@@ -290,7 +290,24 @@ export function resolveSwiftImportTarget(
   const files = resolveSwiftModuleFiles(moduleName, ctx);
   if (files === null) return null;
   const expanded = expandSwiftReexportFiles(files, ctx, resolveSwiftModuleFiles);
-  return expanded.length > 0 ? expanded : null;
+  if (expanded.length === 0) return null;
+  // A subset of the shared answer: readers that index a module once per
+  // shared list can answer this importer from that index.
+  if (shared !== null) OWN_ANSWERS.set(expanded, shared.targets);
+  return expanded;
+}
+
+/** A per-importer answer, by the shared answer of the same module it is a
+ *  subset of. */
+const OWN_ANSWERS = new WeakMap<readonly string[], readonly string[]>();
+/** Every shared answer handed out: the same array for many importers. */
+const SHARED_ANSWERS = new WeakSet<readonly string[]>();
+
+/** For an array `resolveSwiftImportTarget` returned: the module's shared
+ *  answer when the array is that answer or a per-importer subset of it
+ *  (an importer inside the module it imports), undefined otherwise. */
+export function swiftSharedModuleAnswer(targets: readonly string[]): readonly string[] | undefined {
+  return SHARED_ANSWERS.has(targets) ? targets : OWN_ANSWERS.get(targets);
 }
 
 /** The re-export closure of a module's shared bucket, memoized per bucket. */
@@ -311,6 +328,7 @@ function sharedSwiftModuleTargets(
   const hit = SWIFT_SHARED_TARGETS.get(files);
   if (hit !== undefined && hit.parsedFiles === ctx.parsedFiles) return hit;
   const targets = expandSwiftReexportFiles(files, ctx, swiftModuleFilesOf);
+  SHARED_ANSWERS.add(targets);
   const shared = { parsedFiles: ctx.parsedFiles, targets, members: new Set(targets) };
   SWIFT_SHARED_TARGETS.set(files, shared);
   return shared;
