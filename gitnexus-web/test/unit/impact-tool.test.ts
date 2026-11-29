@@ -379,7 +379,17 @@ describe('Graph-RAG impact risk contract', () => {
 
     const executeQuery = vi.fn(async (query: string) => {
       if (query.includes('LIMIT 10')) {
-        return [{ id: "Function:src/a'b\\c.ts:fn", nodeType: 'Function', filePath: "src/a'b\\c.ts" }];
+        return [
+          { id: "Function:src/a'b\\c.ts:fn", nodeType: 'Function', filePath: "src/a'b\\c.ts" },
+        ];
+      }
+      if (query.includes('FROM Process') || query.includes('MATCH (p:Process)')) {
+        return [{ id: "proc'1\\a", label: 'Proc 1', type: 'cross_community', stepCount: 1 }];
+      }
+      if (query.includes('MATCH (c:Community)')) {
+        return [
+          { id: "comm'1\\a", label: 'Comm 1', cohesion: 0.9, symbolCount: 2, description: 'desc' },
+        ];
       }
       if (query.includes('LIMIT 5')) {
         return [
@@ -397,12 +407,18 @@ describe('Graph-RAG impact risk contract', () => {
     await impactTool({ ...noOpBackend, executeQuery }).invoke({
       target: "a'b\\c",
       direction: 'upstream',
-      maxDepth: 1,
+      maxDepth: 2,
+    });
+    await impactTool({ ...noOpBackend, executeQuery }).invoke({
+      target: "src/a'b\\c.ts",
+      direction: 'downstream',
+      maxDepth: 2,
     });
 
     const queries = executeQuery.mock.calls.map(([sql]) => sql);
     expect(queries.some((sql) => sql.includes("a\\'b\\\\c"))).toBe(true);
     expect(queries.some((sql) => sql.includes("Function:src/a\\'b\\\\c.ts:fn"))).toBe(true);
+    expect(queries.some((sql) => sql.includes("src/a\\'b\\\\c.ts"))).toBe(true);
     expect(queries.some((sql) => sql.includes("''"))).toBe(false);
 
     const explore = createGraphRAGTools({ ...noOpBackend, executeQuery }).find(
@@ -410,9 +426,13 @@ describe('Graph-RAG impact risk contract', () => {
     )!;
     executeQuery.mockClear();
     await explore.invoke({ target: "sym'bol\\name", type: 'symbol' });
+    await explore.invoke({ target: "proc'1\\a", type: 'process' });
+    await explore.invoke({ target: "comm'1\\a", type: 'cluster' });
 
     const exploreQueries = executeQuery.mock.calls.map(([sql]) => sql);
     expect(exploreQueries.some((sql) => sql.includes("sym\\'bol\\\\name"))).toBe(true);
+    expect(exploreQueries.some((sql) => sql.includes("proc\\'1\\\\a"))).toBe(true);
+    expect(exploreQueries.some((sql) => sql.includes("comm\\'1\\\\a"))).toBe(true);
     expect(exploreQueries.some((sql) => sql.includes("''"))).toBe(false);
   });
 });
