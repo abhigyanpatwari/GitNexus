@@ -59,29 +59,42 @@ function value(node: SyntaxNode | null): Value {
   return { kind: 'unknown' };
 }
 
+/** A mutator bound under another name, or a plain name copied from another. */
+function mutationBinding(
+  node: SyntaxNode,
+): { name: string; mutator: true } | { name: string; source: string } | undefined {
+  if (node.type === 'aliased_import') {
+    const imported = node.childForFieldName('name');
+    const alias = node.childForFieldName('alias');
+    return alias && imported && mutators.has(imported.text)
+      ? { name: alias.text, mutator: true }
+      : undefined;
+  }
+  const name = node.childForFieldName('left');
+  if (name?.type !== 'identifier') return;
+  const rhs = node.childForFieldName('right');
+  if (rhs?.type === 'attribute') {
+    const member = rhs.childForFieldName('attribute');
+    return member && mutators.has(member.text) ? { name: name.text, mutator: true } : undefined;
+  }
+  return rhs?.type === 'identifier' ? { name: name.text, source: rhs.text } : undefined;
+}
+
 /** A syntax prefilter keeps ordinary calls out of the durable side channel.
  * Lexical lookup below decides whether a candidate actually denotes the builtin. */
 function mutationNames(bindings: readonly SyntaxNode[]): Set<string> {
   const names = new Set(mutators);
   const aliases = new Map<string, string[]>();
   for (const node of bindings) {
-    if (node.type === 'aliased_import') {
-      const imported = node.childForFieldName('name');
-      const alias = node.childForFieldName('alias');
-      if (alias && imported && mutators.has(imported.text)) names.add(alias.text);
+    const binding = mutationBinding(node);
+    if (binding === undefined) continue;
+    if ('mutator' in binding) {
+      names.add(binding.name);
       continue;
     }
-    const name = node.childForFieldName('left');
-    if (name?.type !== 'identifier') continue;
-    const rhs = node.childForFieldName('right');
-    if (rhs?.type === 'attribute') {
-      const member = rhs.childForFieldName('attribute');
-      if (member && mutators.has(member.text)) names.add(name.text);
-    } else if (rhs?.type === 'identifier') {
-      const existing = aliases.get(rhs.text);
-      if (existing) existing.push(name.text);
-      else aliases.set(rhs.text, [name.text]);
-    }
+    const existing = aliases.get(binding.source);
+    if (existing) existing.push(binding.name);
+    else aliases.set(binding.source, [binding.name]);
   }
   // Set iteration also visits newly inserted alias names, once each.
   for (const name of names) {
@@ -90,46 +103,42 @@ function mutationNames(bindings: readonly SyntaxNode[]): Set<string> {
   return names;
 }
 
-/** Preserve the receiver expression. A spelling alone cannot identify the
- * class a write changes, and a write through opaque code can reach any owner. */
-export function pythonCleanupWrites(root: SyntaxNode): CleanupWrites | undefined {
-  const writes: CleanupWrites['writes'] = [];
-  const bindings = root.descendantsOfType(['aliased_import', 'assignment']);
-  const names = mutationNames(bindings);
-  function record(receiver: SyntaxNode | null, attribute: string | undefined, callee?: Name) {
-    const method = attribute === undefined || special.has(attribute) ? '*' : attribute;
-    if (method === '*' || method === 'close' || method === 'aclose')
-      writes.push({ method, receiver: value(receiver), ...(callee && { callee }) });
-  }
-  for (const node of root.descendantsOfType(['attribute', 'call'])) {
-    if (node.type === 'attribute') {
-      const member = node.childForFieldName('attribute')?.text;
-      if (
-        (member === 'close' || member === 'aclose' || (member && special.has(member))) &&
-        pythonAttributeAccessKinds(node).includes('write')
-      )
-        record(node.childForFieldName('object'), member);
-      continue;
-    }
-    const callee = value(node.childForFieldName('function'));
-    if (
-      callee.kind !== 'name' ||
-      !(callee.member ? mutators.has(callee.member) : names.has(callee.name))
-    )
-      continue;
-    const args =
-      node.childForFieldName('arguments')?.namedChildren.filter((arg) => arg.type !== 'comment') ??
-      [];
-    // A splat can supply the object or the attribute name at runtime. Keep the
-    // write and leave each argument the syntax cannot place unknown.
-    const splat = args.findIndex(
-      (arg) => arg.type === 'list_splat' || arg.type === 'dictionary_splat',
-    );
-    if (splat === 0) record(null, undefined, callee);
-    else if (splat === 1) record(args[0] ?? null, undefined, callee);
-    else if (args[0] && args[1]) record(args[0], pythonStringLiteral(args[1]), callee);
-  }
-  if (!writes.length) return;
+type RecordWrite = (
+  receiver: SyntaxNode | null,
+  attribute: string | undefined,
+  callee?: Name,
+) => void;
+
+function recordAttributeWrite(node: SyntaxNode, record: RecordWrite) {
+  const member = node.childForFieldName('attribute')?.text;
+  if (
+    (member === 'close' || member === 'aclose' || (member && special.has(member))) &&
+    pythonAttributeAccessKinds(node).includes('write')
+  )
+    record(node.childForFieldName('object'), member);
+}
+
+function recordMutatorCall(node: SyntaxNode, names: ReadonlySet<string>, record: RecordWrite) {
+  const callee = value(node.childForFieldName('function'));
+  if (
+    callee.kind !== 'name' ||
+    !(callee.member ? mutators.has(callee.member) : names.has(callee.name))
+  )
+    return;
+  const args =
+    node.childForFieldName('arguments')?.namedChildren.filter((arg) => arg.type !== 'comment') ??
+    [];
+  // A splat can supply the object or the attribute name at runtime. Keep the
+  // write and leave each argument the syntax cannot place unknown.
+  const splat = args.findIndex(
+    (arg) => arg.type === 'list_splat' || arg.type === 'dictionary_splat',
+  );
+  if (splat === 0) record(null, undefined, callee);
+  else if (splat === 1) record(args[0] ?? null, undefined, callee);
+  else if (args[0] && args[1]) record(args[0], pythonStringLiteral(args[1]), callee);
+}
+
+function valueAssignments(bindings: readonly SyntaxNode[]): CleanupWrites['assignments'] {
   const assignments: CleanupWrites['assignments'] = [];
   for (const assignment of bindings) {
     if (assignment.type !== 'assignment') continue;
@@ -139,7 +148,26 @@ export function pythonCleanupWrites(root: SyntaxNode): CleanupWrites | undefined
     if (rhs.kind !== 'unknown')
       assignments.push({ declarationRange: span(assignment), value: rhs });
   }
-  return { writes, assignments };
+  return assignments;
+}
+
+/** Preserve the receiver expression. A spelling alone cannot identify the
+ * class a write changes, and a write through opaque code can reach any owner. */
+export function pythonCleanupWrites(root: SyntaxNode): CleanupWrites | undefined {
+  const writes: CleanupWrites['writes'] = [];
+  const bindings = root.descendantsOfType(['aliased_import', 'assignment']);
+  const names = mutationNames(bindings);
+  const record: RecordWrite = (receiver, attribute, callee) => {
+    const method = attribute === undefined || special.has(attribute) ? '*' : attribute;
+    if (method === '*' || method === 'close' || method === 'aclose')
+      writes.push({ method, receiver: value(receiver), ...(callee && { callee }) });
+  };
+  for (const node of root.descendantsOfType(['attribute', 'call'])) {
+    if (node.type === 'attribute') recordAttributeWrite(node, record);
+    else recordMutatorCall(node, names, record);
+  }
+  if (!writes.length) return;
+  return { writes, assignments: valueAssignments(bindings) };
 }
 
 /** Move every recorded range, e.g. from an extracted notebook buffer to the
@@ -148,12 +176,12 @@ export function mapCleanupWrites(
   writes: CleanupWrites,
   map: (range: Range) => Range,
 ): CleanupWrites {
-  const move = (item: Value): Value =>
-    item.kind === 'unknown'
-      ? item
-      : item.kind === 'next'
-        ? { ...item, range: map(item.range), iterator: move(item.iterator) }
-        : { ...item, range: map(item.range) };
+  const move = (item: Value): Value => {
+    if (item.kind === 'unknown') return item;
+    if (item.kind === 'next')
+      return { ...item, range: map(item.range), iterator: move(item.iterator) };
+    return { ...item, range: map(item.range) };
+  };
   return {
     writes: writes.writes.map((write) => ({
       ...write,
@@ -177,20 +205,35 @@ export function* cleanupWriteCalls(writes: CleanupWrites): Iterable<Range> {
   }
 }
 
-/** Resolve a write to its class or to the generator that yielded this instance.
- * Missing, ambiguous and cyclic bindings retain an unknown receiver. */
-export function cleanupWriteTargets(
-  file: ParsedFile,
-  writes: CleanupWrites,
-  indexes: ScopeResolutionIndexes,
-  targetAt: (range: Range) => SymbolDefinition | null | undefined,
-) {
-  const positions = buildPositionIndex(file.scopes);
-  const assignments = new Map(
-    writes.assignments.map((a) => [sourceRangeKey(a.declarationRange), a.value]),
+type Scope = NonNullable<ReturnType<ReturnType<typeof buildPositionIndex>['atPosition']>>;
+type Claim = ReturnType<typeof lookupNameClaim>;
+
+interface WriteContext {
+  readonly file: ParsedFile;
+  readonly positions: ReturnType<typeof buildPositionIndex>;
+  readonly indexes: ScopeResolutionIndexes;
+  readonly assignments: ReadonlyMap<string, Value>;
+  readonly builtinImports: ReadonlyMap<string, string>;
+  readonly targetAt: (range: Range) => SymbolDefinition | null | undefined;
+}
+
+function scopeAt(context: WriteContext, range: Range): Scope | undefined {
+  return (
+    context.positions.atPosition(context.file.filePath, range.startLine, range.startCol) ??
+    undefined
   );
-  // Builtins come from the interpreter and have no in-project definition.
-  // Match the selected lexical import to its parsed provenance by exact span.
+}
+
+function claimAt(context: WriteContext, scope: Scope, name: Name): Claim {
+  return lookupNameClaim(scope, name.name, context.indexes, {
+    position: name.range,
+    purpose: 'value',
+  });
+}
+
+/** Builtins come from the interpreter and have no in-project definition.
+ * Match the selected lexical import to its parsed provenance by exact span. */
+function builtinMutationImports(file: ParsedFile): Map<string, string> {
   const builtinImports = new Map<string, string>();
   for (const imp of file.parsedImports) {
     if (imp.targetRaw !== 'builtins' || !imp.atRange) continue;
@@ -201,96 +244,140 @@ export function cleanupWriteTargets(
       builtinImports.set(imp.localName + '\0' + sourceRangeKey(imp.atRange), imp.importedName);
     }
   }
-  function isMutationBuiltin(start: Name): boolean {
-    let current = start;
-    let member = start.member;
-    const seen = new Set<Name>();
-    while (!seen.has(current)) {
-      seen.add(current);
-      const position = current.range;
-      const scope = positions.atPosition(file.filePath, position.startLine, position.startCol);
-      if (!scope) return false;
-      const claim = lookupNameClaim(scope, current.name, indexes, { position, purpose: 'value' });
-      if (claim.status === 'absent') return !member && mutators.has(current.name);
-      const selected = claim.claims.length === 1 ? claim.claims[0] : undefined;
-      if (!selected || claim.scope?.filePath !== file.filePath) return false;
-      const key = sourceRangeKey(selected.range);
-      if (selected.kind === 'import') {
-        const imported = builtinImports.get(current.name + '\0' + key);
-        return member
-          ? imported === 'builtins' && mutators.has(member)
-          : imported !== undefined && mutators.has(imported);
-      }
-      const rhs = assignments.get(key);
-      if (rhs?.kind !== 'name' || (member && rhs.member)) return false;
-      member ??= rhs.member;
-      current = rhs;
-    }
-    return false;
+  return builtinImports;
+}
+
+/** One step from a callee spelling: a verdict, or the name it was copied from. */
+function mutationStep(context: WriteContext, current: Name, member: string | undefined) {
+  const scope = scopeAt(context, current.range);
+  if (!scope) return false;
+  const claim = claimAt(context, scope, current);
+  if (claim.status === 'absent') return !member && mutators.has(current.name);
+  const selected = claim.claims.length === 1 ? claim.claims[0] : undefined;
+  if (!selected || claim.scope?.filePath !== context.file.filePath) return false;
+  const key = sourceRangeKey(selected.range);
+  if (selected.kind === 'import') {
+    const imported = context.builtinImports.get(current.name + '\0' + key);
+    return member
+      ? imported === 'builtins' && mutators.has(member)
+      : imported !== undefined && mutators.has(imported);
   }
-  function resolve(start: Value): SymbolDefinition | undefined {
-    let current = start;
-    let yielded = false;
-    const visited = new Set<Value>();
-    while (current.kind !== 'unknown' && !visited.has(current)) {
-      visited.add(current);
-      if (current.kind === 'call') {
-        const target = targetAt(current.range);
-        return target?.type === (yielded ? 'Function' : 'Class') ? target : undefined;
-      }
-      const position = current.range;
-      const scope = positions.atPosition(file.filePath, position.startLine, position.startCol);
-      if (!scope) return;
-      if (current.kind === 'next') {
-        if (
-          yielded ||
-          lookupNameClaim(scope, 'next', indexes, { position, purpose: 'value' }).status !==
-            'absent'
-        )
-          return;
-        yielded = true;
-        current = current.iterator;
-        continue;
-      }
-      const claim = lookupNameClaim(scope, current.name, indexes, { position, purpose: 'value' });
-      if (claim.status !== 'resolved') return;
-      if (current.member) {
-        const namespaces = claim.imports;
-        if (
-          yielded ||
-          namespaces.length !== 1 ||
-          namespaces[0]!.kind !== 'namespace' ||
-          !namespaces[0]!.targetModuleScope
-        )
-          return;
-        const targets = lookupNameClaim(
-          namespaces[0]!.targetModuleScope!,
-          current.member,
-          indexes,
-          { purpose: 'value' },
-        ).bindings;
-        const first = targets[0]?.def;
-        return first?.type === 'Class' && targets.every((b) => b.def.nodeId === first.nodeId)
-          ? first
-          : undefined;
-      }
-      const binding = claim.bindings[0]?.def;
+  const rhs = context.assignments.get(key);
+  if (rhs?.kind !== 'name' || (member && rhs.member)) return false;
+  return rhs;
+}
+
+function isMutationBuiltin(context: WriteContext, start: Name): boolean {
+  let current = start;
+  let member = start.member;
+  const seen = new Set<Name>();
+  while (!seen.has(current)) {
+    seen.add(current);
+    const step = mutationStep(context, current, member);
+    if (typeof step === 'boolean') return step;
+    member ??= step.member;
+    current = step;
+  }
+  return false;
+}
+
+/** A class exported once by the module a namespace import names. */
+function namespaceMemberClass(
+  context: WriteContext,
+  claim: Claim,
+  member: string,
+): SymbolDefinition | undefined {
+  const namespace = claim.imports.length === 1 ? claim.imports[0] : undefined;
+  if (namespace?.kind !== 'namespace' || !namespace.targetModuleScope) return;
+  const targets = lookupNameClaim(namespace.targetModuleScope, member, context.indexes, {
+    purpose: 'value',
+  }).bindings;
+  const first = targets[0]?.def;
+  return first?.type === 'Class' && targets.every((b) => b.def.nodeId === first.nodeId)
+    ? first
+    : undefined;
+}
+
+type ReceiverStep = { readonly done: SymbolDefinition | undefined } | { readonly next: Value };
+
+/** One step from a receiver name: the class it denotes, or the value it was assigned. */
+function receiverNameStep(
+  context: WriteContext,
+  scope: Scope,
+  current: Name,
+  yielded: boolean,
+): ReceiverStep {
+  const claim = claimAt(context, scope, current);
+  if (claim.status !== 'resolved') return { done: undefined };
+  if (current.member)
+    return { done: yielded ? undefined : namespaceMemberClass(context, claim, current.member) };
+  const binding = claim.bindings[0]?.def;
+  if (
+    binding?.type === 'Class' &&
+    !yielded &&
+    claim.bindings.every((b) => b.def.nodeId === binding.nodeId)
+  )
+    return { done: binding };
+  const local =
+    claim.claims.length === 1 && claim.scope?.filePath === context.file.filePath
+      ? claim.claims[0]
+      : undefined;
+  const rhs = local && context.assignments.get(sourceRangeKey(local.range));
+  return rhs ? { next: rhs } : { done: undefined };
+}
+
+function callTarget(context: WriteContext, range: Range, yielded: boolean) {
+  const target = context.targetAt(range);
+  const expected = yielded ? 'Function' : 'Class';
+  return target?.type === expected ? target : undefined;
+}
+
+function resolveWriteReceiver(context: WriteContext, start: Value): SymbolDefinition | undefined {
+  let current = start;
+  let yielded = false;
+  const visited = new Set<Value>();
+  while (current.kind !== 'unknown' && !visited.has(current)) {
+    visited.add(current);
+    if (current.kind === 'call') return callTarget(context, current.range, yielded);
+    const position = current.range;
+    const scope = scopeAt(context, position);
+    if (!scope) return;
+    if (current.kind === 'next') {
       if (
-        binding?.type === 'Class' &&
-        !yielded &&
-        claim.bindings.every((b) => b.def.nodeId === binding.nodeId)
+        yielded ||
+        lookupNameClaim(scope, 'next', context.indexes, { position, purpose: 'value' }).status !==
+          'absent'
       )
-        return binding;
-      const local =
-        claim.claims.length === 1 && claim.scope?.filePath === file.filePath
-          ? claim.claims[0]
-          : undefined;
-      const rhs = local && assignments.get(sourceRangeKey(local.range));
-      if (!rhs) return;
-      current = rhs;
+        return;
+      yielded = true;
+      current = current.iterator;
+      continue;
     }
+    const step = receiverNameStep(context, scope, current, yielded);
+    if ('done' in step) return step.done;
+    current = step.next;
   }
+}
+
+/** Resolve a write to its class or to the generator that yielded this instance.
+ * Missing, ambiguous and cyclic bindings retain an unknown receiver. */
+export function cleanupWriteTargets(
+  file: ParsedFile,
+  writes: CleanupWrites,
+  indexes: ScopeResolutionIndexes,
+  targetAt: (range: Range) => SymbolDefinition | null | undefined,
+) {
+  const context: WriteContext = {
+    file,
+    positions: buildPositionIndex(file.scopes),
+    indexes,
+    assignments: new Map(
+      writes.assignments.map((a) => [sourceRangeKey(a.declarationRange), a.value]),
+    ),
+    builtinImports: builtinMutationImports(file),
+    targetAt,
+  };
   return writes.writes
-    .filter((w) => !w.callee || isMutationBuiltin(w.callee))
-    .map((w) => ({ method: w.method, receiver: resolve(w.receiver) }));
+    .filter((w) => !w.callee || isMutationBuiltin(context, w.callee))
+    .map((w) => ({ method: w.method, receiver: resolveWriteReceiver(context, w.receiver) }));
 }

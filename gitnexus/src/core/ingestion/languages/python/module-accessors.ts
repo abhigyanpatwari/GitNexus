@@ -376,6 +376,16 @@ function isAccessorFact(value: unknown): value is PythonModuleAccessorFact {
   );
 }
 
+/** Restore the resource-lifetime stores from a well-formed side channel. */
+function restoreLifetimeFacts(filePath: string, data: Partial<PythonCaptureSideChannel>): void {
+  if (Array.isArray(data.resourceLifetimes))
+    lifetimesByFile.set(filePath, [...data.resourceLifetimes]);
+  if (Array.isArray(data.cleanupDeclarations))
+    cleanupDeclarationsByFile.set(filePath, [...data.cleanupDeclarations]);
+  if (Array.isArray(data.cleanupWrites?.writes) && Array.isArray(data.cleanupWrites?.assignments))
+    cleanupWritesByFile.set(filePath, data.cleanupWrites);
+}
+
 /** Worker/cache restore resets both stores, including when either is absent. */
 export function applyPythonCaptureSideChannel(parsed: ParsedFile): void {
   beginPythonModuleAccessorCapture(parsed.filePath);
@@ -386,12 +396,7 @@ export function applyPythonCaptureSideChannel(parsed: ParsedFile): void {
     return;
   }
   applyPythonSubtypeDispatchSideChannel({ ...parsed, captureSideChannel: data.subtypeDispatch });
-  if (Array.isArray(data.resourceLifetimes))
-    lifetimesByFile.set(parsed.filePath, [...data.resourceLifetimes]);
-  if (Array.isArray(data.cleanupDeclarations))
-    cleanupDeclarationsByFile.set(parsed.filePath, [...data.cleanupDeclarations]);
-  if (Array.isArray(data.cleanupWrites?.writes) && Array.isArray(data.cleanupWrites?.assignments))
-    cleanupWritesByFile.set(parsed.filePath, data.cleanupWrites);
+  restoreLifetimeFacts(parsed.filePath, data);
 
   const facts = new Map<string, PythonModuleAccessorFact>();
   for (const fact of Array.isArray(data.moduleAccessors) ? data.moduleAccessors : []) {
