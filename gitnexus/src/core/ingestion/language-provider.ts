@@ -1491,7 +1491,11 @@ interface LanguageProviderConfig {
 
 /** A call that renders a named view template, found by a provider's AST scan. */
 export interface ViewRenderSite {
-  /** Template name as written, e.g. `posts.show`. */
+  /**
+   * Template name as the call evaluates it, e.g. `posts.show`: a string
+   * literal's value with its escapes decoded (`"posts\x2eshow"` is
+   * `posts.show`), never a name built at runtime.
+   */
   viewName: string;
   /** 0-based line of the call within the parsed tree. */
   lineNumber: number;

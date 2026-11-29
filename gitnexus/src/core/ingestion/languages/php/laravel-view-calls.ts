@@ -22,7 +22,7 @@ import { splitNamespaceUseDeclaration } from './import-decomposer.js';
 export type LaravelViewCallKind = 'helper' | 'facade' | 'response' | 'route';
 
 export interface LaravelViewCall {
-  /** Dotted view name as written, e.g. `posts.show`. */
+  /** Dotted view name as PHP evaluates the literal, e.g. `posts.show` (escapes decoded). */
   viewName: string;
   /** 0-based line of the call, as tree-sitter and the graph store lines. */
   lineNumber: number;
@@ -249,6 +249,8 @@ const decodeEscape = (sequence: string): string | null => {
 /**
  * The value one part of a string literal contributes: its text, or its
  * decoded escape. Null for interpolation (`$x`, `{$x}`), which stays unresolved.
+ * Tree-sitter only marks `\'` and `\\` as escapes inside single quotes, so
+ * `'admin\x2eusers'` keeps its backslash, as in PHP.
  */
 const stringPartValue = (part: SyntaxNode): string | null => {
   if (part.type === 'string_content') return part.text;

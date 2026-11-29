@@ -356,12 +356,14 @@ export function buildPhaseList(options?: PipelineOptions): PipelinePhase[] {
       .register(structurePhase)
       .register(springConfigPhase)
       .register(markdownPhase)
-      .register(bladePhase)
       .register(cobolPhase)
       .register(parsePhase)
       .register(routesPhase)
       .register(toolsPhase)
       .register(ormPhase)
+      // Needs parse (render calls) as well as structure; the runner sorts by
+      // deps either way, but registering it after parse keeps the list honest.
+      .register(bladePhase)
       .register(crossFilePhase)
       .register(scopeResolutionPhase)
       .register(springAutoConfigurationPhase)
