@@ -1,4 +1,5 @@
 import os from 'node:os';
+import { MIN_GRAPH_POOL_BYTES } from '../../analysis-resource-budget.js';
 
 /**
  * Effective RAM in bytes: physical total, or a REAL smaller cgroup limit
@@ -68,7 +69,8 @@ export function autoHeapCapMb(): number {
 
 /**
  * Env var `ensureHeap` sets to record where the main-thread heap limit came
- * from (#3137): `budget` (`--memory-budget`) or `auto` (the RAM-aware cap).
+ * from (#3137): `budget` (`--memory-budget`) or `auto` (resource admission or
+ * the RAM-aware cap).
  * Unset means a `--max-old-space-size` pin or `GITNEXUS_MEMORY=off` without
  * a budget. A budget-respawned child inherits it, which is how it knows not
  * to log the heap decision a second time.
@@ -78,12 +80,14 @@ export const HEAP_LIMIT_SOURCE_ENV = 'GITNEXUS_HEAP_LIMIT_SOURCE';
 export type HeapLimitSource = 'budget' | 'auto';
 
 /**
- * The explicit `GITNEXUS_LBUG_BUFFER_POOL_SIZE` (a byte count, as the README and
- * `parseBufferPoolSize` define it) converted to MiB, or null when unset or invalid.
+ * Read the explicit pool size in bytes and report the whole MiB charged by
+ * admission. A missing or invalid byte count has no explicit reservation.
  */
 function explicitBufferPoolMb(): number | null {
   const bytes = Number(process.env.GITNEXUS_LBUG_BUFFER_POOL_SIZE);
-  return Number.isFinite(bytes) && bytes > 0 ? Math.round(bytes / (1024 * 1024)) : null;
+  return Number.isSafeInteger(bytes) && bytes >= MIN_GRAPH_POOL_BYTES
+    ? Math.ceil(bytes / (1024 * 1024))
+    : null;
 }
 
 /** A heap size for messages: MB below 1GB, so a small limit never prints as `0GB`. */
@@ -124,17 +128,17 @@ export function heapPressureRemedy(
       // other reservations (#4283). Outside admission an `auto` heap sits at the
       // auto cap and never reaches this branch, so there is no pin to drop.
       const poolMb = explicitBufferPoolMb();
-      if (poolMb !== null) {
-        return (
-          `This machine has more memory available, but GITNEXUS_LBUG_BUFFER_POOL_SIZE reserves ` +
-          `${poolMb}MB for the graph buffer pool and the main heap gets what is left: unset it ` +
-          `for automatic sizing or lower it, or raise --resource-budget.`
-        );
-      }
+      const poolAdvice =
+        poolMb === null
+          ? ''
+          : `GITNEXUS_LBUG_BUFFER_POOL_SIZE reserves ${poolMb}MB for the graph buffer pool. ` +
+            `If that reservation is too large, lower it or unset it for automatic pool sizing. `;
       return (
-        `This machine has more memory available, but the resource budget's other reservations ` +
-        `left the main heap this small: pass --memory-budget <MB> to reserve a larger main heap, ` +
-        `or raise --resource-budget.`
+        `This machine has more memory available. Resource admission sized the main heap ` +
+        `within the total budget after other reservations. ` +
+        poolAdvice +
+        `Use --memory-budget <MB> to request a larger heap. If needed, raise --resource-budget ` +
+        `or omit an explicit total limit for automatic sizing.`
       );
     }
     if (source === undefined && memoryAutopilotDisabled()) {
