@@ -8,6 +8,9 @@ export class Holder {
   knownField(): boolean {
     return (this.owner as unknown as Repo).save();
   }
+  bracketField(): boolean {
+    return (this['owner'] as unknown as Repo).save();
+  }
   unknownField(): boolean {
     return (this.anything as Repo).save();
   }

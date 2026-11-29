@@ -40,3 +40,7 @@ export function knownConstruction(): boolean {
 export function inlineConstruction(): boolean {
   return (new Repo() as unknown as Other).save();
 }
+// A comment inside the construction does not change what was constructed.
+export function commentedConstruction(): boolean {
+  return (new /* chosen */ Repo() as unknown as Other).save();
+}

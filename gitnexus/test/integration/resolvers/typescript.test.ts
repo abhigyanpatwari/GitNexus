@@ -1756,6 +1756,23 @@ describe('TypeScript cast receivers', () => {
     );
     expect(saves.map((c) => c.targetFilePath)).toEqual(['src/repo.ts']);
   });
+  it('keeps a construction as Repo when a comment sits inside it', () => {
+    const saves = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'commentedConstruction' && c.target === 'save',
+    );
+    expect(saves.map((c) => c.targetFilePath)).toEqual(['src/repo.ts']);
+  });
+  it('treats a grouped call as a call, not a cast to a type-only import', () => {
+    // `(Factory)()` calls the local function. It has no assertion, so the type-only
+    // `Factory` class must not supply the receiver's methods.
+    const saves = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'groupedCall' && c.target === 'save',
+    );
+    expect(saves.map((c) => c.targetFilePath)).not.toContain('src/factory.ts');
+  });
+  it('resolves nothing when a bracket-keyed field constructed as User is asserted as Repo', () => {
+    expect(saveTarget('bracketField')).toBeUndefined();
+  });
   it('resolves nothing when a field constructed as User is asserted as Repo', () => {
     expect(saveTarget('knownField')).toBeUndefined();
   });

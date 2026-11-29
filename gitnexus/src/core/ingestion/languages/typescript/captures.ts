@@ -464,7 +464,32 @@ function castReceiverText(node: SyntaxNode): string | undefined {
     if (inner === undefined) break;
     operand = inner;
   }
-  return operand === undefined ? undefined : `(${typeNode.text}) ${operand.text}`;
+  return operand === undefined ? undefined : `(${typeNode.text}) ${castOperandText(operand)}`;
+}
+
+/**
+ * Operand text for a rewritten cast receiver: no comments, and a static string key
+ * written as a dotted member, so `this['owner']` reads as `this.owner` and meets the
+ * same field evidence. Anything else keeps its source text.
+ */
+function castOperandText(node: SyntaxNode): string {
+  if (node.type === 'subscript_expression') {
+    const object = node.childForFieldName('object');
+    const index = node.childForFieldName('index');
+    const key = index?.type === 'string' ? index.text.slice(1, -1) : undefined;
+    if (object && key !== undefined && /^[A-Za-z_$][\w$]*$/.test(key)) {
+      return `${castOperandText(object)}.${key}`;
+    }
+  }
+  const comments = node.descendantsOfType('comment');
+  if (comments.length === 0) return node.text;
+  let text = '';
+  let at = node.startIndex;
+  for (const comment of comments) {
+    text += node.text.slice(at - node.startIndex, comment.startIndex - node.startIndex) + ' ';
+    at = comment.endIndex;
+  }
+  return text + node.text.slice(at - node.startIndex);
 }
 
 /** Walks the parent chain from `node` (inclusive), returning the first node

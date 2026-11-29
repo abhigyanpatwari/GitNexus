@@ -1286,7 +1286,7 @@ export function resolveCompoundReceiverClass(
   // cast logic runs.
   let workingText = text;
   if (options.stripReceiverCastExpressions === true && text.startsWith('(')) {
-    const stripped = stripCastWrappers(text);
+    const stripped = stripCastWrappers(text, options.castsAreTypeAssertions === true);
     // A recognized cast whose target type cannot be looked up here:
     // the only safe outcome is to resolve nothing — falling through
     // to the pre-cast expression's own declared type would emit a
@@ -2024,12 +2024,18 @@ const MAX_CAST_PEEL = 16;
  * `((…))` / `(foo)` is a redundant-paren unwrap: unwrap and re-scan
  * without capturing anything.
  *
+ * `operandIsNeverParenthesized` (default `false`): for a language whose emitter writes a
+ * cast operand without a leading `(`, a `(` after the group marks a call, not a cast.
+ *
  * Known limitation: the paren scan is not string-literal-aware — a
  * `)` inside a quoted call argument (e.g. `((T)f(")")).g`) mis-scans
  * the group boundary. Such shapes classify as not-a-cast and fall
  * through safely to the normal resolver.
  */
-export function stripCastWrappers(text: string): {
+export function stripCastWrappers(
+  text: string,
+  operandIsNeverParenthesized = false,
+): {
   workingText: string;
   castType: string | undefined;
   unresolvableCast: boolean;
@@ -2070,6 +2076,9 @@ export function stripCastWrappers(text: string): {
     // other remainder shape (e.g. `.member` access on the paren
     // group) means this group is not a cast — leave the text for the
     // normal resolver.
+    // A cast the TypeScript emitter writes never has a parenthesized operand, so there a
+    // `(` after the group is a call on a grouped callee, `(Factory)()`, and no cast.
+    if (operandIsNeverParenthesized && remainder.startsWith('(')) break;
     if (!remainder.startsWith('(') && !/^[a-zA-Z_]/.test(remainder)) break;
     if (SIMPLE_CAST_TYPE_RE.test(insideParens)) {
       // (a) Resolvable cast type — capture the FIRST (outermost) one.
