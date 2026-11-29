@@ -1,4 +1,5 @@
 import { PassThrough } from 'node:stream';
+import path from 'node:path';
 import { describe, expect, it, vi } from 'vitest';
 import {
   createReindexInFlightTracker,
@@ -10,10 +11,11 @@ import {
 } from '../../src/cli/eval-server.js';
 import type { LocalBackend } from '../../src/mcp/local/local-backend.js';
 import type http from 'node:http';
+import { RegistryAmbiguousTargetError } from '../../src/storage/repo-manager.js';
 
 function backendMock() {
   return {
-    listRepos: vi.fn().mockResolvedValue([{ name: 'GitNexus' }]),
+    listRepos: vi.fn().mockResolvedValue([{ name: 'GitNexus', path: path.resolve('GitNexus') }]),
     callTool: vi.fn(),
   } as unknown as LocalBackend & {
     listRepos: ReturnType<typeof vi.fn>;
@@ -49,6 +51,14 @@ function requestDeps(overrides: Partial<Parameters<typeof handleReindexRequest>[
 
 function responseStatus(response: ReturnType<typeof responseMock>): number | undefined {
   return response.writeHead.mock.calls[0]?.[0];
+}
+
+function duplicateRepoListings() {
+  return [
+    { name: 'app', path: path.resolve('work', 'a', 'app') },
+    { name: 'app', path: path.resolve('work', 'b', 'app') },
+    { name: 'unique', path: path.resolve('work', 'unique') },
+  ];
 }
 
 describe('eval-server POST /reindex', () => {
@@ -110,6 +120,122 @@ describe('eval-server POST /reindex', () => {
     expect(backend.callTool).not.toHaveBeenCalled();
   });
 
+  it('returns 409 with both checkout candidates for an ambiguous registered name', async () => {
+    const backend = backendMock();
+    const repos = duplicateRepoListings();
+    backend.listRepos.mockResolvedValue(repos);
+
+    const result = await reindexRepository(backend, '{"repo":"app"}', true);
+
+    expect(result).toEqual({
+      statusCode: 409,
+      payload: {
+        error:
+          'Multiple registered repositories are named "app". Pass the exact checkout path of one of them as "repo".',
+        candidates: [
+          { name: 'app', path: repos[0].path },
+          { name: 'app', path: repos[1].path },
+        ],
+      },
+    });
+    expect(backend.callTool).not.toHaveBeenCalled();
+  });
+
+  it('returns 409 for an ambiguous name through the HTTP handler', async () => {
+    const { stream, req } = requestMock({ authorization: 'Bearer secret' });
+    const response = responseMock();
+    const backend = backendMock();
+    const repos = duplicateRepoListings();
+    backend.listRepos.mockResolvedValue(repos);
+    const deps = requestDeps({ backend });
+
+    const pending = handleReindexRequest(req, response, deps);
+    stream.end('{"repo":"app"}');
+    await pending;
+
+    expect(responseStatus(response)).toBe(409);
+    expect(JSON.parse(response.end.mock.calls[0]?.[0])).toMatchObject({
+      candidates: [
+        { name: 'app', path: repos[0].path },
+        { name: 'app', path: repos[1].path },
+      ],
+    });
+    expect(backend.callTool).not.toHaveBeenCalled();
+  });
+
+  it('accepts an exact listed checkout path through the HTTP handler', async () => {
+    const { stream, req } = requestMock({ authorization: 'Bearer secret' });
+    const response = responseMock();
+    const backend = backendMock();
+    const repos = duplicateRepoListings();
+    backend.listRepos.mockResolvedValue(repos);
+    backend.callTool.mockResolvedValue({ status: 'refreshed', repo: 'app' });
+    const deps = requestDeps({ backend });
+
+    const pending = handleReindexRequest(req, response, deps);
+    stream.end(JSON.stringify({ repo: repos[0].path }));
+    await pending;
+
+    expect(responseStatus(response)).toBe(200);
+    expect(backend.callTool).toHaveBeenCalledWith('refresh_index', { repo: repos[0].path });
+  });
+
+  it.each([0, 1])('accepts listed checkout path %i and forwards the listed path', async (index) => {
+    const backend = backendMock();
+    const repos = duplicateRepoListings();
+    backend.listRepos.mockResolvedValue(repos);
+    backend.callTool.mockResolvedValue({ status: 'refreshed', repo: 'app' });
+
+    const result = await reindexRepository(
+      backend,
+      JSON.stringify({ repo: repos[index].path }),
+      true,
+    );
+
+    expect(result.statusCode).toBe(200);
+    expect(backend.callTool).toHaveBeenCalledWith('refresh_index', { repo: repos[index].path });
+  });
+
+  it('continues to accept a unique registered name', async () => {
+    const backend = backendMock();
+    backend.listRepos.mockResolvedValue(duplicateRepoListings());
+    backend.callTool.mockResolvedValue({ status: 'refreshed', repo: 'unique' });
+
+    const result = await reindexRepository(backend, '{"repo":"unique"}', true);
+
+    expect(result.statusCode).toBe(200);
+    expect(backend.callTool).toHaveBeenCalledWith('refresh_index', { repo: 'unique' });
+  });
+
+  it('rejects unknown names and unlisted absolute paths', async () => {
+    const backend = backendMock();
+    backend.listRepos.mockResolvedValue(duplicateRepoListings());
+
+    for (const repo of ['missing', path.resolve('outside', 'app')]) {
+      const result = await reindexRepository(backend, JSON.stringify({ repo }), true);
+      expect(result.statusCode).toBe(404);
+    }
+    expect(backend.callTool).not.toHaveBeenCalled();
+  });
+
+  it('normalizes a trailing separator and Windows path casing for listed checkouts', async () => {
+    const backend = backendMock();
+    const repos = duplicateRepoListings();
+    backend.listRepos.mockResolvedValue(repos);
+    backend.callTool.mockResolvedValue({ status: 'refreshed', repo: 'app' });
+    const variants = [`${repos[0].path}${path.sep}`];
+    if (process.platform === 'win32') variants.push(repos[1].path.toUpperCase());
+
+    for (const variant of variants) {
+      const result = await reindexRepository(backend, JSON.stringify({ repo: variant }), true);
+      expect(result.statusCode).toBe(200);
+    }
+    expect(backend.callTool).toHaveBeenNthCalledWith(1, 'refresh_index', { repo: repos[0].path });
+    if (process.platform === 'win32') {
+      expect(backend.callTool).toHaveBeenNthCalledWith(2, 'refresh_index', { repo: repos[1].path });
+    }
+  });
+
   it.each([
     ['force', false],
     ['dry_run', true],
@@ -136,6 +262,7 @@ describe('eval-server POST /reindex', () => {
 
   it('maps unknown repo errors and keeps refresh_index out of the HTTP tool allowlist', () => {
     expect(reindexErrorStatus('Unknown repository')).toBe(404);
+    expect(reindexErrorStatus('Multiple registered repos match "app"')).toBe(409);
     expect(EVAL_SERVER_TOOLS.has('refresh_index')).toBe(false);
   });
 
@@ -274,6 +401,41 @@ describe('eval-server POST /reindex', () => {
     expect(deps.backend.callTool).toHaveBeenCalledWith('refresh_index', { repo: 'GitNexus' });
   });
 
+  it('maps a thrown RegistryAmbiguousTargetError to 409 with candidates', async () => {
+    const { stream, req } = requestMock({ authorization: 'Bearer secret' });
+    const response = responseMock();
+    const backend = backendMock();
+    const candidates = [
+      {
+        name: 'app',
+        path: path.resolve('work', 'a', 'app'),
+        storagePath: '',
+        indexedAt: '',
+        lastCommit: '',
+      },
+      {
+        name: 'app',
+        path: path.resolve('work', 'b', 'app'),
+        storagePath: '',
+        indexedAt: '',
+        lastCommit: '',
+      },
+    ];
+    backend.listRepos.mockResolvedValue([{ name: 'app', path: candidates[0].path }]);
+    backend.callTool.mockRejectedValueOnce(new RegistryAmbiguousTargetError('app', candidates));
+    const deps = requestDeps({ backend });
+
+    const pending = handleReindexRequest(req, response, deps);
+    stream.end('{"repo":"app"}');
+    await pending;
+
+    expect(responseStatus(response)).toBe(409);
+    expect(JSON.parse(response.end.mock.calls[0]?.[0])).toMatchObject({
+      error: expect.stringContaining('Multiple registered repos match'),
+      candidates: candidates.map(({ name, path }) => ({ name, path })),
+    });
+  });
+
   it('returns a JSON error when resolving the opt-in function throws before reading the body', async () => {
     const { stream, req } = requestMock({ authorization: 'Bearer secret' });
     const response = responseMock();
@@ -366,7 +528,7 @@ describe('eval-server POST /reindex', () => {
     const { stream, req } = requestMock({ authorization: 'Bearer secret' });
     const response = responseMock();
     const backend = backendMock();
-    let resolveRepos!: (repos: { name: string }[]) => void;
+    let resolveRepos!: (repos: { name: string; path: string }[]) => void;
     backend.listRepos.mockReturnValueOnce(
       new Promise((resolve) => {
         resolveRepos = resolve;
@@ -385,7 +547,7 @@ describe('eval-server POST /reindex', () => {
     stream.end('{"repo":"GitNexus"}');
     await vi.waitFor(() => expect(backend.listRepos).toHaveBeenCalledTimes(1));
     expect(tracker.active).toBe(1);
-    resolveRepos([{ name: 'GitNexus' }]);
+    resolveRepos([{ name: 'GitNexus', path: path.resolve('GitNexus') }]);
     await pending;
 
     expect(responseStatus(response)).toBe(200);

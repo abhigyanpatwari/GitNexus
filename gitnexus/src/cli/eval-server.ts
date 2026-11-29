@@ -28,8 +28,9 @@
  *   POST /tool/:name   — Call a tool. Body is JSON arguments. Returns formatted text.
  *   POST /reindex      — Opt-in index refresh. Requires an auth token, rejects browser
  *                        (Origin) requests, and requires GITNEXUS_MCP_ENABLE_REFRESH=1.
- *                        Body: { repo }. Returns status, repo, duration_ms, indexedAt,
- *                        lastCommit, staleness, and stats.
+ *                        `repo` is a registered name or exact path of a listed checkout;
+ *                        ambiguous names return 409 with candidates. Returns status, repo,
+ *                        duration_ms, indexedAt, lastCommit, staleness, and stats.
  *   GET  /health       — Health check. Returns {"status":"ok","repos":[...]}
  *   POST /shutdown     — Graceful shutdown.
  */
@@ -51,6 +52,7 @@ import { cliInfo, cliWarn, cliError } from './cli-message.js';
 import { formatDetectChangesResult } from './detect-changes-format.js';
 import { formatSymbolLine } from './format-symbol.js';
 import { MCP_REFRESH_TOOL, resolveMcpRefreshMode } from '../mcp/refresh-policy.js';
+import { canonicalizePath, RegistryAmbiguousTargetError } from '../storage/repo-manager.js';
 
 export { formatDetectChangesResult } from './detect-changes-format.js';
 
@@ -216,9 +218,39 @@ export function createReindexInFlightTracker(): ReindexInFlightTracker {
 
 export function reindexErrorStatus(error: string): number {
   if (/already running/i.test(error)) return 409;
+  if (/multiple registered repos match/i.test(error)) return 409;
   if (/unknown repo|no repository found|repository .*not found/i.test(error)) return 404;
   if (/refresh limit|GITNEXUS_MCP_REFRESH_MAX_FILES/i.test(error)) return 422;
   return 500;
+}
+
+type ReindexTargetResolution =
+  | { kind: 'ok'; target: string }
+  | { kind: 'ambiguous'; candidates: { name: string; path: string }[] }
+  | { kind: 'unknown' };
+
+function resolveReindexTarget(repos: RepoListing[], repoParam: string): ReindexTargetResolution {
+  const isPath = path.isAbsolute(repoParam) || repoParam.includes('/') || repoParam.includes('\\');
+  if (isPath) {
+    const canonicalTarget = canonicalizePath(repoParam);
+    const pathMatch = repos.find((repo) => {
+      const canonicalRepoPath = canonicalizePath(repo.path);
+      return process.platform === 'win32'
+        ? canonicalRepoPath.toLowerCase() === canonicalTarget.toLowerCase()
+        : canonicalRepoPath === canonicalTarget;
+    });
+    if (pathMatch) return { kind: 'ok', target: pathMatch.path };
+  }
+
+  const namedMatches = repos.filter((repo) => repo.name === repoParam);
+  if (namedMatches.length === 1) return { kind: 'ok', target: namedMatches[0].name };
+  if (namedMatches.length > 1) {
+    return {
+      kind: 'ambiguous',
+      candidates: namedMatches.map(({ name, path }) => ({ name, path })),
+    };
+  }
+  return { kind: 'unknown' };
 }
 
 export async function reindexRepository(
@@ -258,14 +290,24 @@ export async function reindexRepository(
   }
 
   const repos = await backend.listRepos();
-  if (!repos.some((repo) => repo.name === args.repo)) {
+  const target = resolveReindexTarget(repos, args.repo);
+  if (target.kind === 'unknown') {
     return { statusCode: 404, payload: { error: `Unknown repository: ${args.repo}` } };
+  }
+  if (target.kind === 'ambiguous') {
+    return {
+      statusCode: 409,
+      payload: {
+        error: `Multiple registered repositories are named "${args.repo}". Pass the exact checkout path of one of them as "repo".`,
+        candidates: target.candidates,
+      },
+    };
   }
 
   const endRefresh = tracker.begin();
   let result: any;
   try {
-    result = await backend.callTool(MCP_REFRESH_TOOL, { repo: args.repo });
+    result = await backend.callTool(MCP_REFRESH_TOOL, { repo: target.target });
   } finally {
     endRefresh();
   }
@@ -455,6 +497,13 @@ export async function handleReindexRequest(
       const result = await reindexRepository(deps.backend, body, gate.refreshEnabled);
       sendReindexJson(res, result.statusCode, result.payload);
     } catch (error) {
+      if (error instanceof RegistryAmbiguousTargetError) {
+        sendReindexJson(res, 409, {
+          error: error.message,
+          candidates: error.matches.map(({ name, path }) => ({ name, path })),
+        });
+        return;
+      }
       sendReindexJson(res, 500, {
         error: error instanceof Error ? error.message : 'Index refresh failed.',
       });
