@@ -410,6 +410,11 @@ Embedding thread settings are validated only when embeddings are requested or pe
 
 `status --json` reports `index.graphStatus` for a checkout,
 `index.graphIncompleteReasons`, `index.embeddingProgress` and `index.capabilities`.
+For a checkout with recorded scan settings, a previously indexed file that no
+longer matches the scan (for example, after adding it to `.gitnexusignore`)
+is reported in `contentDrift.deleted` and makes the index stale, even if the
+file is still on disk.
+
 Progress includes its phase, completed/reused/failed nodes and pending units;
 `excludedNodes` records permanently rejected inputs. Stored metadata separately
 names `graphGeneration`, `vectorGeneration` and `embeddingJob`.

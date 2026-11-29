@@ -114,16 +114,20 @@ export const detectIndexContentDrift = async (
     // Legacy indexes have `fileHashes` but no `indexCoverage`. A later default
     // cap would omit a still-present hashed file and call it deleted. Recorded
     // paths that still exist stay in the coverage set even if this walk skipped
-    // them for size.
+    // them for size. When the recorded policy is available, the scan already
+    // uses the original cap. A readable path outside that scan has left the
+    // coverage set (for example because it now matches .gitnexusignore).
     const recovered = new Set<string>();
-    for (const rel of recordedSet) {
-      if (scannedSet.has(rel)) continue;
-      try {
-        await access(path.join(repoPath, rel), fsConstants.R_OK);
-        recovered.add(rel);
-        scannedSet.add(rel);
-      } catch {
-        // Missing or unreadable: stays deleted / changed below.
+    if (coverage === undefined) {
+      for (const rel of recordedSet) {
+        if (scannedSet.has(rel)) continue;
+        try {
+          await access(path.join(repoPath, rel), fsConstants.R_OK);
+          recovered.add(rel);
+          scannedSet.add(rel);
+        } catch {
+          // Missing or unreadable: stays deleted / changed below.
+        }
       }
     }
 
