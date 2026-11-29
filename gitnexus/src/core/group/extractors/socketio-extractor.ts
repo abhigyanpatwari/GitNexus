@@ -1,3 +1,4 @@
+import { pythonStringLiteral } from '../../ingestion/languages/python/string-literal.js';
 import { decodeStringLiteral } from '../../ingestion/utils/ecmascript-literals.js';
 import { buildPositionIndex, buildScopeTree, lookupLexicalName } from 'gitnexus-shared';
 import { pythonProvider } from '../../ingestion/languages/python.js';
@@ -183,14 +184,9 @@ function findPythonSenderEvents(tree: Parser.Tree, source: string, filePath: str
     if (!isKnownClient) continue;
 
     const event = call.childForFieldName('arguments')?.firstNamedChild;
-    if (event?.type !== 'string' || event.namedChildCount !== 3) continue;
-
-    const [start, content, end] = event.namedChildren;
-    if (start.type !== 'string_start' || end.type !== 'string_end') continue;
-    if (!['"', "'"].includes(start.text)) continue;
-    if (content.type !== 'string_content' || content.namedChildCount !== 0) continue;
-
-    events.add(content.text);
+    if (!event) continue;
+    const eventName = pythonStringLiteral(event);
+    if (eventName !== undefined) events.add(eventName);
   }
 
   return events;

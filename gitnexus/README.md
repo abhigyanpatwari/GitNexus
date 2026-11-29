@@ -400,7 +400,7 @@ To enable Socket.IO event matching, add this setting to the group’s `group.yam
     detect:
       socketio: true
 
-Run `gitnexus group sync <name>` to link Python Socket.IO senders to TypeScript listeners (including listeners inside functions and React effects) that use the same literal event name.
+Run `gitnexus group sync <name>` to link Python Socket.IO clients that emit events to TypeScript listeners (including listeners inside functions and React effects) that use the same literal event name.
 
 GraphQL contract matching is opt-in in the group's `group.yaml`:
 

@@ -162,3 +162,29 @@ it('decodes an escaped TypeScript event name', async () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it('decodes an escaped Python event name', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'sender.py'), String.raw`
+import socketio
+client = socketio.AsyncClient()
+
+async def send():
+    await client.emit("task\u002ecomplete", {})
+`);
+
+    const contracts = await new SocketIOExtractor().extract(null, dir, {
+      id: 'backend',
+      path: 'backend',
+      repoPath: dir,
+      storagePath: path.join(dir, '.gitnexus'),
+    });
+
+    expect(contracts.map(contract => contract.contractId)).toEqual([
+      'socketio::task.complete',
+    ]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
