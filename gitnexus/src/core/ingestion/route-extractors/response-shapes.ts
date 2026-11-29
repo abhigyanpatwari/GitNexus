@@ -78,27 +78,8 @@ const EXPRESSION_KEYWORDS = new Set([
 /** Statements whose parenthesized head is followed by a statement, not by an operator. */
 const CONTROL_KEYWORDS = new Set(['if', 'while', 'for', 'with']);
 
-/**
- * Index of the quote that closes the string or the template literal opened at
- * `open`, or -1. A `${ … }` substitution is code, with braces and literals of
- * its own, and is skipped as such.
- */
-function stringEnd(content: string, open: number): number {
-  const quote = content[open];
-  for (let i = open + 1; i < content.length; i++) {
-    const ch = content[i];
-    if (ch === '\\') {
-      i++;
-    } else if (ch === quote) {
-      return i;
-    } else if (quote === '`' && ch === '$' && content[i + 1] === '{') {
-      const close = objectLiteralKeys(content, i + 1).close;
-      if (close === -1) return -1;
-      i = close;
-    }
-  }
-  return -1;
-}
+/** Characters that open or close a bracket. */
+const BRACKETS = new Set('{}[]()');
 
 /** Index of the last character of the comment that starts at `start`, or -1 when none does. */
 function commentEnd(content: string, start: number): number {
@@ -114,35 +95,72 @@ function commentEnd(content: string, start: number): number {
   return -1;
 }
 
-/** Index of the slash that closes the regular expression literal opened at `open`, or -1. */
-function regexEnd(content: string, open: number): number {
-  let inClass = false;
-  for (let i = open + 1; i < content.length; i++) {
-    const ch = content[i];
-    if (ch === '\n') return -1;
-    if (ch === '\\') i++;
-    else if (ch === '[') inClass = true;
-    else if (ch === ']') inClass = false;
-    else if (ch === '/' && !inClass) return i;
-  }
-  return -1;
+/** Index of the white space at `start` or of the last character of the comment that starts there, or -1. */
+function triviaEnd(content: string, start: number): number {
+  return /\s/.test(content[start]) ? start : commentEnd(content, start);
 }
 
 /** The first character at or after `from` that is neither white space nor in a comment. */
 function nextSignificant(content: string, from: number): string {
-  for (let i = from; i < content.length; i++) {
-    if (/\s/.test(content[i])) continue;
-    const comment = commentEnd(content, i);
-    if (comment === -1) return content[i];
-    i = comment;
+  let i = from;
+  while (i < content.length) {
+    const trivia = triviaEnd(content, i);
+    if (trivia === -1) return content[i];
+    i = trivia + 1;
   }
   return '';
+}
+
+/**
+ * Index of the quote that closes the string or the template literal opened at
+ * `open`, or -1. A `${ … }` substitution is code, with braces and literals of
+ * its own, and is skipped as such.
+ */
+function stringEnd(content: string, open: number): number {
+  const quote = content[open];
+  let i = open + 1;
+  while (i < content.length) {
+    const ch = content[i];
+    if (ch === quote) return i;
+    if (ch === '\\') {
+      i += 2;
+    } else if (quote === '`' && ch === '$' && content[i + 1] === '{') {
+      const close = objectLiteralKeys(content, i + 1).close;
+      if (close === -1) return -1;
+      i = close + 1;
+    } else {
+      i += 1;
+    }
+  }
+  return -1;
+}
+
+/** Index of the slash that closes the regular expression literal opened at `open`, or -1. */
+function regexEnd(content: string, open: number): number {
+  let inClass = false;
+  let i = open + 1;
+  while (i < content.length && content[i] !== '\n') {
+    const ch = content[i];
+    if (ch === '/' && !inClass) return i;
+    if (ch === '\\') i += 1;
+    else if (ch === '[') inClass = true;
+    else if (ch === ']') inClass = false;
+    i += 1;
+  }
+  return -1;
+}
+
+/** Index after the identifier that starts at `start`. */
+function identifierEnd(content: string, start: number): number {
+  let end = start + 1;
+  while (end < content.length && IDENTIFIER_PART.test(content[end])) end += 1;
+  return end;
 }
 
 /** The word that ends at `last`; empty for a property name, which follows a dot. */
 function wordEndingAt(content: string, last: number): string {
   let start = last + 1;
-  while (start > 0 && IDENTIFIER_PART.test(content[start - 1])) start--;
+  while (start > 0 && IDENTIFIER_PART.test(content[start - 1])) start -= 1;
   return content[start - 1] === '.' ? '' : content.slice(start, last + 1);
 }
 
@@ -160,6 +178,96 @@ function regexMayFollow(content: string, last: number, afterControlHead: boolean
   return BEFORE_REGEX.has(previous) || EXPRESSION_KEYWORDS.has(wordEndingAt(content, last));
 }
 
+/** A scan in progress over an object literal. */
+interface ObjectScan {
+  readonly content: string;
+  readonly keys: string[];
+  /**
+   * Brackets opened inside the object and not closed yet: `{`, `[`, `(`, and
+   * `c` for the parenthesis of an `if`, `while`, `for` or `with` head.
+   */
+  readonly opened: string[];
+  /** Whether the scan stands where a property starts, before its colon. */
+  inKey: boolean;
+  /**
+   * Index of the last significant character, and whether it is a `)` that
+   * closed such a head: both tell a regular expression from a division.
+   */
+  last: number;
+  afterControlHead: boolean;
+}
+
+/** Reads the string at `at`, a key when a colon follows it where a property starts. */
+function stringToken(scan: ObjectScan, at: number): number {
+  const { content } = scan;
+  const end = stringEnd(content, at);
+  if (end === -1) return content.length;
+  if (scan.opened.length === 0 && scan.inKey && nextSignificant(content, end + 1) === ':') {
+    scan.keys.push(content.slice(at + 1, end));
+  }
+  return end;
+}
+
+/** Closes a bracket inside the object. */
+function closeBracket(scan: ObjectScan, ch: string): void {
+  const { opened } = scan;
+  if (ch === '}') {
+    // Closes its block, and with it whatever text the scan could not read
+    // left open inside.
+    opened.length = opened.lastIndexOf('{');
+    return;
+  }
+  const top = opened.at(-1);
+  if (ch === ']' ? top === '[' : top === '(' || top === 'c') opened.pop();
+  scan.afterControlHead = ch === ')' && top === 'c';
+}
+
+/** Opens or closes a bracket inside the object. */
+function bracketToken(scan: ObjectScan, ch: string): void {
+  if (ch === '{' || ch === '[') {
+    scan.opened.push(ch);
+  } else if (ch === '(') {
+    const head = CONTROL_KEYWORDS.has(wordEndingAt(scan.content, scan.last));
+    scan.opened.push(head ? 'c' : '(');
+  } else {
+    closeBracket(scan, ch);
+  }
+}
+
+/** Reads a top-level token: the comma, the colon or the key of a property. */
+function propertyToken(scan: ObjectScan, at: number): number {
+  const { content } = scan;
+  const ch = content[at];
+  if (ch === ',') {
+    scan.inKey = true;
+  } else if (scan.inKey && (ch === ':' || ch === '.')) {
+    // A colon ends the key. A dot opens a spread, which is all expression.
+    scan.inKey = false;
+  } else if (scan.inKey && IDENTIFIER_START.test(ch)) {
+    const end = identifierEnd(content, at);
+    const next = nextSignificant(content, end);
+    if (next === ':' || next === ',' || next === '}') scan.keys.push(content.slice(at, end));
+    return end - 1;
+  }
+  return at;
+}
+
+/** Reads the token that starts at `at` and returns the index of its last character. */
+function tokenEnd(scan: ObjectScan, at: number): number {
+  const { content } = scan;
+  const ch = content[at];
+  if (ch === '"' || ch === "'" || ch === '`') return stringToken(scan, at);
+  if (ch === '/' && regexMayFollow(content, scan.last, scan.afterControlHead)) {
+    const end = regexEnd(content, at);
+    return end === -1 ? at : end;
+  }
+  if (BRACKETS.has(ch)) {
+    bracketToken(scan, ch);
+    return at;
+  }
+  return scan.opened.length === 0 ? propertyToken(scan, at) : at;
+}
+
 /**
  * Top-level keys of the object literal that opens at `open`, and the index of
  * its closing brace, -1 when it does not close.
@@ -172,63 +280,27 @@ function regexMayFollow(content: string, last: number, afterControlHead: boolean
  * spread, a computed key and a method name no key either.
  */
 function objectLiteralKeys(content: string, open: number): { keys: string[]; close: number } {
-  const keys: string[] = [];
-  // Brackets opened inside the object and not closed yet: `{`, `[`, `(`, and
-  // `c` for the parenthesis of an `if`, `while`, `for` or `with` head.
-  const opened: string[] = [];
-  let inKey = true;
-  // Index of the last significant character, and whether it is a `)` that
-  // closed such a head: both tell a regular expression from a division.
-  let last = open;
-  let afterControlHead = false;
-  for (let j = open + 1; j < content.length; j++) {
-    const ch = content[j];
-    if (/\s/.test(ch)) continue;
-    const comment = commentEnd(content, j);
-    if (comment !== -1) {
-      j = comment;
-      continue;
+  const scan: ObjectScan = {
+    content,
+    keys: [],
+    opened: [],
+    inKey: true,
+    last: open,
+    afterControlHead: false,
+  };
+  let at = open + 1;
+  while (at < content.length) {
+    const trivia = triviaEnd(content, at);
+    if (trivia !== -1) {
+      at = trivia + 1;
+    } else if (content[at] === '}' && !scan.opened.includes('{')) {
+      return { keys: scan.keys, close: at };
+    } else {
+      scan.last = tokenEnd(scan, at);
+      at = scan.last + 1;
     }
-    const atTopLevel = opened.length === 0;
-    if (ch === '"' || ch === "'" || ch === '`') {
-      const end = stringEnd(content, j);
-      if (end === -1) break;
-      if (atTopLevel && inKey && nextSignificant(content, end + 1) === ':') {
-        keys.push(content.slice(j + 1, end));
-      }
-      j = end;
-    } else if (ch === '/' && regexMayFollow(content, last, afterControlHead)) {
-      const end = regexEnd(content, j);
-      if (end !== -1) j = end;
-    } else if (ch === '{' || ch === '[') {
-      opened.push(ch);
-    } else if (ch === '(') {
-      opened.push(CONTROL_KEYWORDS.has(wordEndingAt(content, last)) ? 'c' : '(');
-    } else if (ch === '}') {
-      // Closes its block, and with it whatever text the scan could not read
-      // left open inside.
-      const block = opened.lastIndexOf('{');
-      if (block === -1) return { keys, close: j };
-      opened.length = block;
-    } else if (ch === ')' || ch === ']') {
-      const top = opened[opened.length - 1];
-      if (ch === ']' ? top === '[' : top === '(' || top === 'c') opened.pop();
-      afterControlHead = ch === ')' && top === 'c';
-    } else if (atTopLevel && ch === ',') {
-      inKey = true;
-    } else if (atTopLevel && inKey && (ch === ':' || ch === '.')) {
-      // A colon ends the key. A dot opens a spread, which is all expression.
-      inKey = false;
-    } else if (atTopLevel && inKey && IDENTIFIER_START.test(ch)) {
-      let end = j + 1;
-      while (end < content.length && IDENTIFIER_PART.test(content[end])) end++;
-      const next = nextSignificant(content, end);
-      if (next === ':' || next === ',' || next === '}') keys.push(content.slice(j, end));
-      j = end - 1;
-    }
-    last = j;
   }
-  return { keys, close: -1 };
+  return { keys: scan.keys, close: -1 };
 }
 
 /**
