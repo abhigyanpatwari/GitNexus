@@ -152,6 +152,36 @@ export function interpretPythonTypeBinding(captures: CaptureMatch): ParsedTypeBi
   return { boundName: nameCap.text, rawTypeName: rawType, source };
 }
 
+/**
+ * The arms of a genuine union annotation: `A | B`, `A | B | None`,
+ * `Union[A, B]`, `typing.Union[A, B]`. `None` arms are dropped, since a
+ * member call on the value is a call on one of the others.
+ *
+ * Returns `undefined` unless at least two arms remain and every one is a
+ * plain or dotted name. A subscripted, quoted-with-spaces or otherwise
+ * decorated arm is not looked up by this route, so the whole union is
+ * declined instead of being answered from the arms that happen to parse.
+ * `Optional[X]` and the two-arm `X | None` never get here as a union:
+ * {@link stripNullable} already reduced them to `X`.
+ */
+export function pythonUnionMembers(typeSpelling: string): readonly string[] | undefined {
+  const text = stripForwardRefQuotes(typeSpelling.trim());
+  const subscripted = text.match(/^(?:[A-Za-z_][A-Za-z0-9_]*\.)?Union\[(.+)\]$/s);
+  const separator = subscripted === null ? '|' : ',';
+  const body = subscripted === null ? text : subscripted[1];
+  if (!body.includes(separator)) return undefined;
+  const arms: string[] = [];
+  for (const part of body.split(separator)) {
+    const arm = stripForwardRefQuotes(part.trim());
+    if (arm === 'None') continue;
+    if (!UNION_ARM_NAME_RE.test(arm)) return undefined;
+    if (!arms.includes(arm)) arms.push(arm);
+  }
+  return arms.length >= 2 ? arms : undefined;
+}
+
+const UNION_ARM_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/;
+
 function stripForwardRefQuotes(text: string): string {
   if (
     (text.startsWith('"') && text.endsWith('"')) ||

@@ -1,0 +1,38 @@
+from typing import Union
+
+from servers import AsyncServer, SyncServer, Unrelated
+
+
+class HttpServer:
+    def __init__(self, server: AsyncServer | SyncServer) -> None:
+        self._server = server
+
+    def field_shared(self) -> int:
+        return self._server.enrich()
+
+    def field_overridden(self) -> int:
+        return self._server.start()
+
+
+def param_shared(server: AsyncServer | SyncServer) -> int:
+    return server.enrich()
+
+
+def param_typing_union(server: Union[AsyncServer, SyncServer]) -> int:
+    return server.enrich()
+
+
+def param_nullable_union(server: AsyncServer | SyncServer | None) -> int:
+    return server.enrich()
+
+
+def param_overridden(server: AsyncServer | SyncServer) -> int:
+    return server.start()
+
+
+def param_different_owners(server: AsyncServer | Unrelated) -> int:
+    return server.enrich()
+
+
+def param_unknown_arm(server: AsyncServer | Missing) -> int:
+    return server.enrich()

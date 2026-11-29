@@ -891,6 +891,14 @@
     "captureGroups": 12,
     "digest": "5e2c847ee321e3837c2163429564ecbe48d7906031bcc8d811c69a7b52378701"
   },
+  "python-union-receiver/app.py": {
+    "captureGroups": 69,
+    "digest": "15ed3c35615a034eeb2ed419e44589f7be21b4776993f5a0d638884685b58b49"
+  },
+  "python-union-receiver/servers.py": {
+    "captureGroups": 31,
+    "digest": "714c0a52e33136ee829bf69b5939d11b2c56f53d87b61fbc92ea23e9ae81dc77"
+  },
   "python-variadic-resolution/app.py": {
     "captureGroups": 5,
     "digest": "a9a377bff2d2abea4bf2375401c9fe6b53c756b987ef81eab0569ae1ea58b9a7"
