@@ -13,10 +13,7 @@ import {
   SWIFT_TOP_LEVEL_UNKNOWN,
   type SwiftNameFacts,
 } from '../../../../src/core/ingestion/languages/swift/name-facts.js';
-import {
-  swiftOnDemandImportTargets,
-  swiftReaches,
-} from '../../../../src/core/ingestion/languages/swift/on-demand-imports.js';
+import { swiftOnDemandImportTargets } from '../../../../src/core/ingestion/languages/swift/on-demand-imports.js';
 import type { ScopeResolutionIndexes } from '../../../../src/core/ingestion/model/scope-resolution-indexes.js';
 import type { SyntaxNode } from '../../../../src/core/ingestion/utils/ast-helpers.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
@@ -41,6 +38,34 @@ function declares(source: string): NonNullable<SwiftNameFacts['declares']> {
   return declared;
 }
 const list = (names: ReadonlySet<string>) => [...names].sort();
+
+/** Does an importer writing `use` keep the one file `target` of the module it
+ *  imports? Decided by the production selection. */
+let reachCase = 0;
+function reaches(use: string, target: string): boolean {
+  const n = reachCase++;
+  const parsedOf = (filePath: string, source: string) => {
+    emitSwiftScopeCaptures(source, filePath);
+    return {
+      filePath,
+      moduleScope: `scope:${filePath}`,
+      captureSideChannel: collectSwiftCaptureSideChannel(filePath),
+    } as unknown as ParsedFile;
+  };
+  const targetFile = `Mod/Target${n}.swift`;
+  const targetParsed = parsedOf(targetFile, target);
+  const importer = parsedOf(`App/U${n}.swift`, `import Mod\n\n${use}`);
+  const indexes = {
+    imports: {
+      statementsAt: () => [{ kind: 'namespace', targetFile }],
+      groupTargets: () => undefined,
+    },
+  } as unknown as ScopeResolutionIndexes;
+  const kept = swiftOnDemandImportTargets(importer, indexes, (file) =>
+    file === targetFile ? targetParsed : undefined,
+  );
+  return kept?.has(targetFile) ?? false;
+}
 
 describe.skipIf(!swiftAvailable)('Swift declared names, by how another file reaches them', () => {
   it.each([
@@ -226,8 +251,7 @@ describe.skipIf(!swiftAvailable)('Swift name facts payload', () => {
   });
 });
 
-describe.skipIf(!swiftAvailable)('swiftReaches', () => {
-  const importer = (source: string) => factsOf(`import Mod\n\n${source}`, 'App/U.swift').uses!;
+describe.skipIf(!swiftAvailable)('Swift import X selection, one target at a time', () => {
   it.each([
     ['a top-level name it spells', 'public struct Model {}', 'let m: Model? = nil', true],
     [
@@ -310,7 +334,7 @@ describe.skipIf(!swiftAvailable)('swiftReaches', () => {
     ],
     ['nothing at all', '// nothing\n', 'let m: Model? = nil', false],
   ])('%s: %s', (_what, target, use, expected) => {
-    expect(swiftReaches(importer(use), declares(target))).toBe(expected);
+    expect(reaches(use, target)).toBe(expected);
   });
 });
 
@@ -514,11 +538,9 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
   it.each([['callAsFunction'], ['`callAsFunction`']])(
     'lists the extended type of an extension declaring %s',
     (name) => {
-      const facts = declares(`public extension Foo {\n    func ${name}() -> Int { 1 }\n}`);
-      expect(list(facts.extTypes)).toEqual(['Foo']);
-      expect(swiftReaches(importer('func f() {\n    let t = Foo()\n    _ = t()\n}'), facts)).toBe(
-        true,
-      );
+      const source = `public extension Foo {\n    func ${name}() -> Int { 1 }\n}`;
+      expect(list(declares(source).extTypes)).toEqual(['Foo']);
+      expect(reaches('func f() {\n    let t = Foo()\n    _ = t()\n}', source)).toBe(true);
     },
   );
 
@@ -622,9 +644,7 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
       'func f(_ o: Int?) {}',
     ],
   ])('reaches %s', (_form, target, use) => {
-    expect(swiftReaches(importer(`func g(_ e: E, _ xs: [E]) {}\n${use}`), declares(target))).toBe(
-      true,
-    );
+    expect(reaches(`func g(_ e: E, _ xs: [E]) {}\n${use}`, target)).toBe(true);
   });
 });
 

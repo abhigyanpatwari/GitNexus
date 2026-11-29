@@ -107,44 +107,6 @@ import { swiftSharedModuleAnswer } from './import-target.js';
 export const SWIFT_ON_DEMAND_IMPORT_KINDS: readonly ImportEdge['kind'][] = ['namespace'];
 const KINDS: ReadonlySet<ImportEdge['kind']> = new Set(SWIFT_ON_DEMAND_IMPORT_KINDS);
 
-function meets(a: ReadonlySet<string>, b: ReadonlySet<string>): boolean {
-  const [small, large] = a.size <= b.size ? [a, b] : [b, a];
-  for (const name of small) if (large.has(name)) return true;
-  return false;
-}
-
-/** Does a file with `uses` reach anything a file with `declares` declares,
- *  by the names it writes itself? `swiftOnDemandImportTargets` answers the
- *  same rule for many files at once, and adds what aliases stand for and the
- *  declared types of the functions and variables the importer reaches. */
-export function swiftReaches(
-  uses: NonNullable<SwiftNameFacts['uses']>,
-  declares: NonNullable<SwiftNameFacts['declares']>,
-): boolean {
-  return (
-    meets(declares.top, uses.ids) ||
-    meets(declares.extTypes, uses.ids) ||
-    meets(declares.ext, uses.ids) ||
-    meets(declares.statics, uses.implicit) ||
-    meets(declares.ops, uses.ops) ||
-    overloadReached(declares.stdOps, uses, uses.ids)
-  );
-}
-
-/** A standard-operator overload is reached by an importer that uses its token
- *  on an operand of one of its types (a parameter type, or the type that
- *  declares it): a type the importer reaches by name, or a standard type one
- *  of its literals can have. */
-function overloadReached(
-  stdOps: ReadonlyMap<string, ReadonlySet<string>>,
-  uses: NonNullable<SwiftNameFacts['uses']>,
-  reached: ReadonlySet<string>,
-): boolean {
-  for (const [op, types] of stdOps)
-    if (uses.ops.has(op) && (meets(types, reached) || meets(types, uses.literals))) return true;
-  return false;
-}
-
 /** Files by name; a name most files share with no other file is stored as
  *  the file itself, which keeps an index of a large module small. */
 type Files = string | string[];

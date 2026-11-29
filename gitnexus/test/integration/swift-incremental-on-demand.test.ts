@@ -3,13 +3,15 @@
  * declare something the importer reaches. Adding, removing or moving such a
  * declaration changes the importer's edges without touching the importer, so
  * an incremental run must still end equal to a full rebuild. Whether an
- * importer reaches a file depends on the importer and that file, and on one
- * more file only through a top-level `typealias` declared in a file the
- * importer keeps. A declaration in any other file must not change it: a second
- * type named like an extended type is itself kept when the importer spells
- * that name, but the extension file is kept or dropped exactly as before.
- * Retargeting the alias, or moving the type it names, must still end equal to
- * a full rebuild.
+ * importer reaches a file depends on the importer and that file, and on other
+ * files only through what the importer keeps: the files of the aliases it
+ * follows (a chain, or an alias in a type body) and of the top-level
+ * functions whose declared types it reaches. A declaration in any other file
+ * must not change it: a second type named like an extended type is itself
+ * kept when the importer spells that name, but the extension file is kept or
+ * dropped exactly as before. Retargeting an alias anywhere along a chain,
+ * moving the type it names, or retyping an operator overload's operands must
+ * still end equal to a full rebuild.
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
@@ -36,6 +38,11 @@ const SECOND = 'Sources/DTO/Second.swift';
 const MOVED = 'Sources/DTO/Moved/Second.swift';
 const ALIAS = 'Sources/DTO/Alias.swift';
 const ALIAS_USER = 'Sources/App/AliasUser.swift';
+const MID = 'Sources/DTO/Mid.swift';
+const BOX = 'Sources/DTO/Box.swift';
+const BOX_USER = 'Sources/App/BoxUser.swift';
+const OPS = 'Sources/DTO/Ops.swift';
+const OP_USER = 'Sources/App/OpUser.swift';
 
 const MANIFEST = `// swift-tools-version:5.7
 import PackageDescription
@@ -135,6 +142,7 @@ it.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
         expectedViewImports: readonly string[],
         expectedChainImports: readonly string[] = [EXTRAS, UTIL],
         expectedAliasUserImports: readonly string[] = [],
+        expectedOthers: Readonly<Record<string, readonly string[]>> = {},
       ) => {
         const result = await runFullAnalysis(repo, options, callbacks);
         await runFullAnalysis(
@@ -148,6 +156,8 @@ it.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
         expect(importsOf(cold, ALIAS_USER)).toEqual(
           expectedAliasUserImports.map((file) => `File:${file}`),
         );
+        for (const [importer, expected] of Object.entries(expectedOthers))
+          expect(importsOf(cold, importer)).toEqual(expected.map((file) => `File:${file}`));
         expect(await read(repo)).toEqual(cold);
         return result.incrementalStats;
       };
@@ -215,6 +225,65 @@ it.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       commit('move the aliased type');
       expect(await analyzeBoth([MODEL, OTHER], [EXTRAS, UTIL], [ALIAS, MOVED])).toMatchObject({
         writeMode: 'incremental',
+      });
+
+      // The alias now goes through a second alias; then only the second
+      // alias is retargeted, and the unchanged user follows it.
+      await write(MID, 'public typealias Mid = Second\n');
+      await write(ALIAS, 'public typealias Bar = Mid\n');
+      commit('alias through a second alias');
+      expect(await analyzeBoth([MODEL, OTHER], [EXTRAS, UTIL], [ALIAS, MID, MOVED])).toMatchObject({
+        writeMode: 'incremental',
+      });
+      await write(MID, 'public typealias Mid = Target\n');
+      commit('retarget the second alias');
+      expect(await analyzeBoth([MODEL, OTHER], [EXTRAS, UTIL], [ALIAS, MID, TARGET])).toMatchObject(
+        { writeMode: 'incremental' },
+      );
+
+      // An alias in a type body, reached through the type, is retargeted.
+      await write(BOX, 'public struct Box {\n    public typealias Item = Second\n}\n');
+      await write(BOX_USER, 'import DTO\n\nfunc useItem(_ i: Box.Item) {}\n');
+      commit('add a type-body alias and its user');
+      const aliasUser = [ALIAS, MID, TARGET];
+      expect(
+        await analyzeBoth([MODEL, OTHER], [EXTRAS, UTIL], aliasUser, { [BOX_USER]: [BOX, MOVED] }),
+      ).toMatchObject({ writeMode: 'incremental' });
+      await write(BOX, 'public struct Box {\n    public typealias Item = Target\n}\n');
+      commit('retarget the type-body alias');
+      expect(
+        await analyzeBoth([MODEL, OTHER], [EXTRAS, UTIL], aliasUser, { [BOX_USER]: [BOX, TARGET] }),
+      ).toMatchObject({ writeMode: 'incremental' });
+
+      // A new file overloads `+` for a type the unchanged user adds; then the
+      // overload's operands are retyped, and the user no longer reaches it.
+      await write(
+        OP_USER,
+        'import DTO\n\nfunc add(_ a: Second, _ b: Second) -> Second {\n    a + b\n}\n',
+      );
+      commit('add an operator user');
+      const others = { [BOX_USER]: [BOX, TARGET] };
+      expect(
+        await analyzeBoth([MODEL, OTHER], [EXTRAS, UTIL], aliasUser, {
+          ...others,
+          [OP_USER]: [MOVED],
+        }),
+      ).toMatchObject({ writeMode: 'incremental' });
+      await write(OPS, 'public func + (a: Second, b: Second) -> Second { a }\n');
+      commit('overload + for Second');
+      expect(
+        await analyzeBoth([MODEL, OTHER], [EXTRAS, UTIL], aliasUser, {
+          ...others,
+          [OP_USER]: [MOVED, OPS],
+        }),
+      ).toMatchObject({ writeMode: 'incremental' });
+      await write(OPS, 'public func + (a: Target, b: Target) -> Target { a }\n');
+      commit('retype the overload');
+      // Its dependents are most of this small repository, so the writeback
+      // may escalate to a full write; either way it equals the rebuild.
+      await analyzeBoth([MODEL, OTHER], [EXTRAS, UTIL], aliasUser, {
+        ...others,
+        [OP_USER]: [MOVED],
       });
     } finally {
       await closeLbug();

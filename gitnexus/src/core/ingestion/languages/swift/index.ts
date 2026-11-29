@@ -48,11 +48,7 @@ export {
   type SwiftCaptureSideChannel,
   type SwiftNameFacts,
 } from './name-facts.js';
-export {
-  SWIFT_ON_DEMAND_IMPORT_KINDS,
-  swiftOnDemandImportTargets,
-  swiftReaches,
-} from './on-demand-imports.js';
+export { SWIFT_ON_DEMAND_IMPORT_KINDS, swiftOnDemandImportTargets } from './on-demand-imports.js';
 export { mirrorSwiftSiblingTypeBindings } from './sibling-type-bindings.js';
 export {
   swiftBindingScopeFor,
