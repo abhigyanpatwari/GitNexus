@@ -282,6 +282,12 @@ describe.skipIf(!swiftAvailable)('Swift import X: uses only through a standard o
       ['Op/StringPlus.swift'],
     ],
     [
+      'a generic key-path comparison on a key-path literal',
+      'KeyPathUse',
+      ['Op/KeyPathEq.swift', 'Op/Model.swift'],
+      ['Op/KeyPathEq.swift'],
+    ],
+    [
       "a type-body overload on a function's result",
       'TypeBodyOp',
       ['Op/MakeVec.swift', 'Op/Vec.swift'],
@@ -295,6 +301,9 @@ describe.skipIf(!swiftAvailable)('Swift import X: uses only through a standard o
 
   it('keeps no overload for an importer that uses its token only on other types', () => {
     expect(importTargets(result()).get('App/IntsOnly.swift')).toBeUndefined();
+    // An optional operand is the wrapped type's: comparing a `String?` does
+    // not reach `==` over `Opt?`.
+    expect(importTargets(result()).get('App/OptionalsOnly.swift')).toBeUndefined();
   });
 });
 
@@ -349,6 +358,15 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
         .filter((e) => e.sourceFilePath === 'App/MemberOp.swift')
         .map((e) => e.targetFilePath),
     ).not.toContain('Op/Vec2.swift');
+  });
+
+  it('drops a generic overload used on values of a conforming type; no edge records it', () => {
+    expect(importTargets(operators()).get('App/GenericOp.swift')).toEqual(['Op/Circle.swift']);
+    expect(
+      getRelationships(operators(), 'CALLS')
+        .filter((e) => e.sourceFilePath === 'App/GenericOp.swift')
+        .map((e) => e.targetFilePath),
+    ).not.toContain('Op/ShapeEq.swift');
   });
 
   it('drops a protocol-extension default taken only through a conformance; IMPLEMENTS remains', () => {

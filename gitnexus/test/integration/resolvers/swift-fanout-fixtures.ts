@@ -236,6 +236,25 @@ export const OPERATORS_FIXTURE: Record<string, string> = {
   'App/TypeBodyOp.swift': 'import Op\n\nfunc use() {\n    _ = makeVec() + makeVec()\n}\n',
   // `==` on operands of a type no `==` overload here takes.
   'App/IntsOnly.swift': 'import Op\n\nfunc use(_ x: Int) -> Bool {\n    x - 1 == 2\n}\n',
+  // An overload over optionals of a module type, and an importer that
+  // compares only optionals and integers of other types.
+  'Op/Opt.swift': 'public struct Opt {\n    public var id = 0\n}\n',
+  'Op/Opt+Eq.swift':
+    'extension Opt: Equatable {\n    public static func == (lhs: Opt?, rhs: Opt?) -> Bool { true }\n}\n',
+  'App/OptionalsOnly.swift':
+    'import Op\n\nfunc use(_ a: Int, _ flag: Bool?) -> Bool {\n    a == 1 && flag == nil\n}\n',
+  // A generic key-path comparison, used on a key-path literal.
+  'Op/Model.swift': 'public struct Model {\n    public var id = 0\n}\n',
+  'Op/KeyPathEq.swift':
+    'public func == <Root, V: Equatable>(lhs: KeyPath<Root, V>, rhs: V) -> Bool { true }\n',
+  'App/KeyPathUse.swift': 'import Op\n\nfunc use() -> Bool {\n    \\Model.id == 5\n}\n',
+  // A generic overload, used on values of a conforming type: not followed.
+  'Op/Shape.swift': 'public protocol Shape {\n    var area: Double { get }\n}\n',
+  'Op/Circle.swift':
+    'public struct Circle: Shape {\n    public var area: Double { 3 }\n    public init() {}\n}\n',
+  'Op/ShapeEq.swift':
+    'public func == <T: Shape>(lhs: T, rhs: T) -> Bool { lhs.area == rhs.area }\n',
+  'App/GenericOp.swift': 'import Op\n\nfunc use() -> Bool {\n    Circle() == Circle()\n}\n',
   // Operands that are a member's result: not followed.
   'Op/Vec2.swift':
     'public struct Vec2 {\n    public init() {}\n    public static func + (a: Vec2, b: Vec2) -> Vec2 { a }\n}\n',
@@ -523,6 +542,9 @@ export const SIZE_DTO_FILES = 20;
 export const SIZE_IMPORTERS = 30;
 /** Model files that each conform to `Equatable` with their own `==`. */
 export const SIZE_EQUATABLE = 40;
+/** Models whose `==` takes optionals, and importers that compare only
+ *  optionals and integers of other types. */
+export const SIZE_OPTIONAL_MODELS = 40;
 
 export function sizeFixture(): Record<string, string> {
   const files: Record<string, string> = {};
@@ -595,17 +617,38 @@ export function sizeFixture(): Record<string, string> {
     files[`App/Compares${k}.swift`] = [
       'import Eq',
       '',
-      `func compares${k}(_ a: Eq${q}, _ b: Eq${q}, _ x: Int) -> Bool {`,
-      '    a == b && x + 1 == 2 && x < 3',
+      `func compares${k}(_ a: Eq${q}, _ b: Eq${q}, _ x: Int, _ s: String?) -> Bool {`,
+      '    a == b && x + 1 == 2 && x < 3 && s == nil',
       '}',
       '',
     ].join('\n');
   }
+  for (let m = 0; m < SIZE_OPTIONAL_MODELS; m++) {
+    files[`Opt/M${m}.swift`] = `public struct M${m} {\n    public var id = 0\n}\n`;
+    files[`Opt/M${m}+Equatable.swift`] = [
+      `extension M${m}: Equatable {`,
+      `    public static func == (lhs: M${m}?, rhs: M${m}?) -> Bool { lhs?.id == rhs?.id }`,
+      '}',
+      '',
+    ].join('\n');
+  }
+  for (let k = 0; k < SIZE_IMPORTERS; k++)
+    files[`App/Optionals${k}.swift`] = [
+      'import Opt',
+      '',
+      `func optionals${k}(_ a: Int, _ flag: Bool?) -> Bool {`,
+      '    a == 1 && flag == nil',
+      '}',
+      '',
+    ].join('\n');
   for (let q = 0; q < SIZE_EQUATABLE; q++)
     files[`Eq/Eq${q}.swift`] = [
       `public struct Eq${q}: Equatable {`,
       '    public var id = 0',
-      `    public static func == (lhs: Eq${q}, rhs: Eq${q}) -> Bool { lhs.id == rhs.id }`,
+      // Every other model compares optionals: `Eq?` is an `Eq` operand.
+      q % 2 === 0
+        ? `    public static func == (lhs: Eq${q}, rhs: Eq${q}) -> Bool { lhs.id == rhs.id }`
+        : `    public static func == (lhs: Eq${q}?, rhs: Eq${q}?) -> Bool { lhs?.id == rhs?.id }`,
       '}',
       '',
     ].join('\n');

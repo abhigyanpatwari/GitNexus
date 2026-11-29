@@ -17,7 +17,12 @@
  *     extension), by using its token on an operand of one of its types: a
  *     type the importer reaches by name or through an alias, the standard
  *     type of a literal it writes, or the declared type of a top-level
- *     function or variable it reaches (`makeVec() + makeVec()`);
+ *     function or variable it reaches (`makeVec() + makeVec()`). An operand
+ *     `M?`, `[M]`, `Set<M>` or `[K: M]` is an `M` (or `K`) operand: the
+ *     standard wrappers never count, since every importer has them. A key
+ *     path counts by its root and value types, or, for a comparison generic
+ *     over both (`KeyPath<Root, V>`), by a key-path literal the importer
+ *     writes;
  *   - an extension that adds a conformance, an initializer, a subscript,
  *     `callAsFunction` or a standard-operator overload (or nothing), by
  *     spelling the extended type;
@@ -52,10 +57,8 @@
  *   - an importer that writes a name `name` keeps every extension file of the
  *     module that declares a member `name`;
  *   - an importer that uses an operator token on an operand of a common type
- *     (`Optional`, `String`, `Int`) keeps every file of the module that
- *     overloads the token for that type, generic overloads included (a
- *     protocol extension's `==` over `(KeyPath<Root, V>, V?)` matches any
- *     importer that compares with `==` and writes an optional).
+ *     (`String`, `Int`) keeps every file of the module that overloads the
+ *     token for that type.
  * Known drops (the edge is dropped while resolution still sees the file); a
  * CALLS or ACCESSES edge into the file remains only where noted:
  *   - a type-body instance member reached through a value of an inferred type
@@ -71,6 +74,11 @@
  *     closure's result (`Factory().make() + Factory().make()`), or a
  *     literal of a module type that conforms to an `ExpressibleBy…Literal`
  *     protocol and that the importer never names;
+ *   - an overload of a standard operator whose operands are generic or
+ *     protocol-typed (`func == <T: Shape>(l: T, r: T)`, `extension Shape {
+ *     static func < (l: Self, r: Self) }`), used on values of a conforming
+ *     type: a generic parameter is no operand type, and the protocol is
+ *     reached only by an importer that names it;
  *   - an extension subscript without a label, used through a value whose type
  *     the importer never writes;
  *   - names the compiler synthesizes or calls on the importer's behalf: `$x`

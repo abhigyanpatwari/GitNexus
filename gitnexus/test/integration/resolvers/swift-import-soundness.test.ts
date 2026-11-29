@@ -215,6 +215,53 @@ function typesIn(node: SyntaxNode): Set<string> {
   return names;
 }
 
+/** Standard wrappers and key-path types: an operand `M?`, `[M]`, `Set<M>` or
+ *  `KeyPath<M, V>` reaches through its arguments, never through itself. */
+const WRAPPERS = new Set([
+  'Optional',
+  'ImplicitlyUnwrappedOptional',
+  'Array',
+  'ContiguousArray',
+  'ArraySlice',
+  'Set',
+  'Dictionary',
+  'KeyPath',
+  'WritableKeyPath',
+  'ReferenceWritableKeyPath',
+  'PartialKeyPath',
+  'AnyKeyPath',
+]);
+
+/** The operand types of an operator function: the type names in its
+ *  parameters, without wrappers, `Self` and its own generic parameters. */
+function operandTypesOf(fn: SyntaxNode): Set<string> {
+  const generic = new Set(['Self']);
+  for (const clause of fn.namedChildren)
+    if (clause?.type === 'type_parameters')
+      for (const parameter of clause.namedChildren) {
+        const name = parameter?.namedChildren.find((child) => child?.type === 'type_identifier');
+        if (name) generic.add(strip(name.text));
+      }
+  const types = new Set<string>();
+  const pending = fn.namedChildren.filter(
+    (child): child is SyntaxNode => child?.type === 'parameter',
+  );
+  while (pending.length > 0) {
+    const next = pending.pop()!;
+    if (next.type === 'type_identifier') {
+      const name = strip(next.text);
+      if (!WRAPPERS.has(name) && !generic.has(name)) types.add(name);
+    }
+    // A key path whose arguments are all generic is a key-path operand.
+    if (next.type === 'user_type' && /KeyPath$/.test(next.namedChildren[0]?.text ?? '')) {
+      const args = [...next.text.matchAll(/[A-Za-z_]\w*/g)].map(([w]) => w).slice(1);
+      if (args.every((arg) => generic.has(arg) || WRAPPERS.has(arg))) types.add('KeyPath');
+    }
+    for (const child of next.namedChildren) if (child !== null) pending.push(child);
+  }
+  return types;
+}
+
 /** Names a file declares: `named` (reached by writing the name anywhere),
  *  `implicit` (statics and enum cases, reached as `.name`), `ops`. */
 function declaredNames(source: string) {
@@ -289,9 +336,8 @@ function declaredNames(source: string) {
           if (!STANDARD_OPERATORS.has(token)) ops.add(token);
           else {
             const types = stdOps.get(token) ?? new Set<string>();
-            if (owner !== undefined) types.add(owner);
-            for (const parameter of node.namedChildren)
-              if (parameter?.type === 'parameter') for (const t of typesIn(parameter)) types.add(t);
+            if (owner !== undefined && !WRAPPERS.has(owner)) types.add(owner);
+            for (const t of operandTypesOf(node)) types.add(t);
             stdOps.set(token, types);
           }
         } else memberName(strip(name.text));

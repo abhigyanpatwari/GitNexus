@@ -32,8 +32,12 @@
  *       `Optional`);
  *     - `stdOps`: overloads of standard operators (`==`, `<`, `+`, top
  *       level, in a type body or in an extension), each token with its
- *       operand types: the parameter types and the type that declares it;
- *       reached by using the token on an operand of one of those types;
+ *       operand types: the parameter types and the type that declares it,
+ *       the arguments of a standard wrapper (`M?`, `[M]`, `Set<M>`,
+ *       `[K: M]`) rather than the wrapper, a key path's concrete root and
+ *       value types (`KeyPath` itself when both are generic), without the
+ *       declaration's own generic parameters and `Self`; reached by using the
+ *       token on an operand of one of those types;
  *     - `results`: the declared types of top-level functions (the result)
  *       and variables (the annotation, or the type a value is constructed
  *       from), so an importer that reaches the name also has operands of
@@ -287,17 +291,91 @@ function standardOperatorOf(name: SyntaxNode | null): string | undefined {
 
 /** The type names a declaration's parameters are spelled with, sugar forms
  *  as the types they spell. */
-function parameterTypes(decl: SyntaxNode, into: Set<string>): void {
-  const stack = decl.namedChildren.filter(
-    (child): child is SyntaxNode => child?.type === 'parameter',
-  );
-  while (stack.length > 0) {
-    const node = stack.pop()!;
-    if (node.type === 'type_identifier') into.add(identifierText(node.text));
-    const sugar = SUGAR_TYPES[node.type];
-    if (sugar !== undefined) into.add(sugar);
-    for (const child of node.namedChildren) if (child !== null) stack.push(child);
+/** Standard generic wrappers: an operand `M?`, `[M]`, `Set<M>` or `[K: M]`
+ *  is an `M` (or `K`) operand for reaching purposes. Every importer that
+ *  writes `?`, `nil` or `[...]` has the wrapper itself, so it never counts. */
+const WRAPPER_TYPES: ReadonlySet<string> = new Set([
+  'Optional',
+  'ImplicitlyUnwrappedOptional',
+  'Array',
+  'ContiguousArray',
+  'ArraySlice',
+  'Set',
+  'Dictionary',
+]);
+/** Key-path types: an operand `KeyPath<Root, Value>` is reached through its
+ *  concrete `Root` and `Value` types, or, when both are generic, through a
+ *  key-path literal. */
+const KEY_PATH_TYPES: ReadonlySet<string> = new Set([
+  'KeyPath',
+  'WritableKeyPath',
+  'ReferenceWritableKeyPath',
+  'PartialKeyPath',
+  'AnyKeyPath',
+]);
+
+/** The generic parameters a declaration introduces (`<Root, V: Equatable>`). */
+function genericParameters(decl: SyntaxNode): Set<string> {
+  const names = new Set<string>(['Self']);
+  for (const clause of decl.namedChildren) {
+    if (clause?.type !== 'type_parameters') continue;
+    for (const parameter of clause.namedChildren) {
+      const name = parameter?.namedChildren.find((child) => child?.type === 'type_identifier');
+      if (name) names.add(identifierText(name.text));
+    }
   }
+  return names;
+}
+
+/** The operand types of a type node: its nominal names, without the
+ *  standard wrappers (their arguments count instead) and without the
+ *  declaration's own generic parameters, which stand for any type.
+ *  Iterative: nesting depth is input-controlled. */
+function operandTypes(root: SyntaxNode, generic: ReadonlySet<string>, into: Set<string>): void {
+  // A key path's arguments are gathered apart, then added once they are read.
+  type Frame =
+    | { readonly node: SyntaxNode; readonly into: Set<string> }
+    | { readonly keyPath: string; readonly inner: Set<string>; readonly into: Set<string> };
+  const stack: Frame[] = [{ node: root, into }];
+  while (stack.length > 0) {
+    const frame = stack.pop()!;
+    if ('keyPath' in frame) {
+      for (const name of frame.inner) frame.into.add(name);
+      // A key path over generic types only (`KeyPath<Root, V>` of a generic
+      // comparison): reached by writing a key path (`\Model.id`).
+      if (frame.inner.size === 0) frame.into.add(frame.keyPath);
+      continue;
+    }
+    const { node } = frame;
+    if (node.type !== 'user_type') {
+      for (const child of node.namedChildren)
+        if (child !== null) stack.push({ node: child, into: frame.into });
+      continue;
+    }
+    const names = node.namedChildren.filter((child) => child?.type === 'type_identifier');
+    const last = names.length > 0 ? identifierText(names[names.length - 1]!.text) : undefined;
+    let target = frame.into;
+    if (last !== undefined && KEY_PATH_TYPES.has(last)) {
+      target = new Set();
+      stack.push({ keyPath: last, inner: target, into: frame.into });
+    } else
+      for (const name of names) {
+        const text = identifierText(name!.text);
+        if (!WRAPPER_TYPES.has(text) && !generic.has(text)) frame.into.add(text);
+      }
+    for (const child of node.namedChildren)
+      if (child?.type === 'type_arguments') stack.push({ node: child, into: target });
+  }
+}
+
+/** The operand types of an operator function's parameters. */
+function parameterTypes(decl: SyntaxNode, into: Set<string>): void {
+  const generic = genericParameters(decl);
+  for (const parameter of decl.namedChildren)
+    if (parameter?.type === 'parameter')
+      for (const child of parameter.namedChildren)
+        if (child !== null && child.type !== 'simple_identifier')
+          operandTypes(child, generic, into);
 }
 
 /** Record a standard-operator overload with its operand types; the type that
@@ -311,7 +389,7 @@ function recordStandardOperator(
   let types = facts.stdOps.get(token);
   if (types === undefined) facts.stdOps.set(token, (types = new Set()));
   parameterTypes(decl, types);
-  if (owner !== undefined && owner !== '') types.add(owner);
+  if (owner !== undefined && owner !== '' && !WRAPPER_TYPES.has(owner)) types.add(owner);
 }
 
 /** Type names under `node`, sugar forms as the types they spell. */

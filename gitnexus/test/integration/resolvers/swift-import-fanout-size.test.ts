@@ -38,6 +38,13 @@ const swiftAvailable = isLanguageAvailable(SupportedLanguages.Swift);
 describe.skipIf(!swiftAvailable)('Swift import X: kept edges are bounded by use', () => {
   const result = useFixture('swift-fanout-size', sizeFixture(), undefined, 120000);
 
+  it('keeps no overload over optionals of other types for an importer comparing optionals', () => {
+    // An `M?` operand is an `M` operand; the optional itself never counts.
+    const targets = importTargets(result());
+    for (let k = 0; k < SIZE_IMPORTERS; k++)
+      expect(targets.get(`App/Optionals${k}.swift`)).toBeUndefined();
+  });
+
   it('keeps, for an importer that compares an Equatable model and integers, only that model', () => {
     const targets = importTargets(result());
     for (let k = 0; k < SIZE_IMPORTERS; k++)

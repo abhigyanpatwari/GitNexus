@@ -372,14 +372,21 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
       'public struct Vec {\n    public static func + (a: Vec, b: Vec) -> Vec { a }\n    static func < (a: Vec, b: [Int]) -> Bool { true }\n}',
       [
         ['+', 'Vec'],
-        ['<', 'Array', 'Int', 'Vec'],
+        ['<', 'Int', 'Vec'],
       ],
     ],
     [
       'extension String {\n    public static func + (a: String, b: Int?) -> String { a }\n}',
-      [['+', 'Int', 'Optional', 'String']],
+      [['+', 'Int', 'String']],
     ],
     ['private func == (a: Tok, b: Tok) -> Bool { true }', undefined],
+    [
+      // Wrappers count by their arguments, generic parameters not at all, and
+      // a key path by its concrete root and value types, or as a key path
+      // when both are generic.
+      'public func == <Root, V: Equatable>(lhs: KeyPath<Root, V>, rhs: V?) -> Bool { true }\npublic func < (lhs: KeyPath<Model, Int>, rhs: Int) -> Bool { true }\npublic func + (a: [K: Item], b: Set<Item>?) -> Bool { true }',
+      [['+', 'Item', 'K'], ['<', 'Int', 'Model'], ['==', 'KeyPath']],
+    ],
   ])('lists the standard-operator overloads of `%s` with their operand types', (source, ops) => {
     emitSwiftScopeCaptures(source, 'Mod/Ops.swift');
     expect(collectSwiftCaptureSideChannel('Mod/Ops.swift')?.nameFacts.declares?.stdOps).toEqual(
