@@ -210,17 +210,83 @@ const arrayLiteralStrings = (arg: string): string[] => {
   return strings;
 };
 
+/** A heredoc (`<<<EOT`, `<<<"EOT"`) or nowdoc (`<<<'EOT'`) opener, matched at one position. */
+const HEREDOC_OPEN_RE = /<<<[ \t]*(['"]?)([A-Za-z_\x80-￿][\w\x80-￿]*)\1\r?\n/y;
+
+/** A character that can continue a PHP label. */
+const LABEL_CHAR_RE = /[\w\x80-￿]/;
+
+/**
+ * Index just past the first line, from `from` on, that starts (after spaces
+ * or tabs) with `label` not followed by another label character; the end of
+ * the text when there is none.
+ */
+const closingLabelEnd = (text: string, from: number, label: string): number => {
+  let line = from;
+  while (line < text.length) {
+    let j = line;
+    while (text[j] === ' ' || text[j] === '\t') j++;
+    const after = j + label.length;
+    if (text.startsWith(label, j) && !LABEL_CHAR_RE.test(text[after] ?? '')) return after;
+    const newline = text.indexOf('\n', j);
+    if (newline === -1) return text.length;
+    line = newline + 1;
+  }
+  return text.length;
+};
+
+/**
+ * Index just past a heredoc or nowdoc string starting at `i`, or -1 when none
+ * starts there. Its body is literal text, `?>` and quotes included, up to the
+ * line that starts with the closing label (indented since PHP 7.3); unclosed,
+ * it runs to the end of the text.
+ */
+const skipHeredoc = (text: string, i: number): number => {
+  HEREDOC_OPEN_RE.lastIndex = i;
+  const open = HEREDOC_OPEN_RE.exec(text);
+  if (open === null) return -1;
+  return closingLabelEnd(text, HEREDOC_OPEN_RE.lastIndex, open[2]);
+};
+
+/**
+ * Index of the end of a `//` or `#` line comment starting at `i` (its newline,
+ * or the `?>` that also ends it), or -1 when none starts there. `#[` opens a
+ * PHP 8 attribute, not a comment.
+ */
+const skipLineComment = (text: string, i: number): number => {
+  const isComment = text.startsWith('//', i) || (text[i] === '#' && text[i + 1] !== '[');
+  if (!isComment) return -1;
+  const newline = text.indexOf('\n', i);
+  const tag = text.indexOf('?>', i);
+  const ends = [newline, tag].filter((index) => index !== -1);
+  return ends.length === 0 ? text.length : Math.min(...ends);
+};
+
+/**
+ * Index just past the PHP literal or comment starting at `i` that can hold
+ * a `?>` which does not end the section (a quoted string, heredoc, nowdoc or
+ * block comment), or the end of a line comment; -1 when none starts there.
+ */
+const skipPhpLiteral = (text: string, i: number): number => {
+  const quoted = skipQuoted(text, i);
+  if (quoted !== -1) return quoted;
+  const heredoc = skipHeredoc(text, i);
+  if (heredoc !== -1) return heredoc;
+  return skipLineComment(text, i);
+};
+
 /**
  * Index just past the `?>` that closes a raw PHP section whose code starts
- * at `start`, or the end of the text. A `?>` inside a quoted string or a
- * block comment does not close it; PHP ends line comments at `?>` too.
+ * at `start`, or the end of the text. A `?>` inside a quoted string, a
+ * heredoc or nowdoc, or a block comment does not close it; PHP ends line
+ * comments at `?>` too.
  */
 const rawPhpEnd = (text: string, start: number): number => {
   let i = start;
   while (i < text.length) {
-    const quoted = skipQuoted(text, i);
-    if (quoted !== -1) {
-      i = quoted;
+    const literal = skipPhpLiteral(text, i);
+    if (literal !== -1) {
+      i = literal;
     } else if (text.startsWith('/*', i)) {
       const close = text.indexOf('*/', i + 2);
       i = close === -1 ? text.length : close + 2;

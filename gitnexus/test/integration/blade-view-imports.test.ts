@@ -59,6 +59,7 @@ describe('Blade view imports — ingestion pipeline (#1853)', () => {
         `${VIEWS}/posts/archive.blade.php -> ${VIEWS}/posts/row.blade.php`,
         `${VIEWS}/posts/show.blade.php -> ${VIEWS}/layouts/app.blade.php`,
         `${VIEWS}/posts/show.blade.php -> ${VIEWS}/partials/promo.blade.php`,
+        // Not linked: partials.nav inside show's nowdoc, after a literal ?>.
       ].sort(),
     );
   });

@@ -104,6 +104,41 @@ describe('extractBladeViewReferences', () => {
     expect(views).toEqual(['partials.after-raw']);
   });
 
+  it('does not end a raw PHP section at ?> inside a heredoc or nowdoc', () => {
+    const { views } = extractBladeViewReferences(`
+<?php
+$nowdoc = <<<'TXT'
+    Literal ?> @include('partials.in-nowdoc') here.
+    TXT;
+$heredoc = <<<"HTML"
+<p>?> @include('partials.in-heredoc')</p>
+HTML;
+$bare = <<<EOT
+?> @include('partials.in-bare-heredoc')
+EOT;
+?>
+@include('partials.after-raw')
+`);
+    expect(views).toEqual(['partials.after-raw']);
+  });
+
+  it('ends a line comment at its newline or ?>, even with a quote inside', () => {
+    const { views } = extractBladeViewReferences(`
+<?php // don't stop here ?>
+@include('partials.after-slash-comment')
+<?php # it's PHP
+$x = 1; ?>
+@include('partials.after-hash-comment')
+<?php #[Attribute] class A {} ?>
+@include('partials.after-attribute')
+`);
+    expect(views).toEqual([
+      'partials.after-slash-comment',
+      'partials.after-hash-comment',
+      'partials.after-attribute',
+    ]);
+  });
+
   it('ignores commas and brackets inside PHP comments in directive arguments', () => {
     const { views } = extractBladeViewReferences(`
 @includeWhen($show /* , 'partials.commented' */, 'partials.real')
