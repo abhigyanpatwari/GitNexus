@@ -24,6 +24,11 @@
  * A formal may be spelled bare, in backticks or in quotes (`Class`, `` `Class` ``,
  * `"Class"`); all name the same argument. Partial matching of an abbreviated
  * name (`Cl = "A"`) is not modelled, so a possible abbreviation also rules out a positional guess.
+ *
+ * The same matching decides which unnamed argument carries a class's members by position:
+ * `setClass("A", representation(x = "numeric"))` (the second formal, `representation`),
+ * `setRefClass("A", list(x = "numeric"))` (`fields`) and `R6Class("X", list(...))` (`public`).
+ * See {@link rPositionalMemberFormal}.
  */
 
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
@@ -142,6 +147,132 @@ export function getRMatchedArgument(
   return positional;
 }
 
+/** `setClass`'s formals, in order (methods package). */
+export const SET_CLASS_FORMALS: readonly string[] = [
+  'Class',
+  'representation',
+  'prototype',
+  'contains',
+  'validity',
+  'access',
+  'where',
+  'version',
+  'sealed',
+  'package',
+  'S3methods',
+  'slots',
+];
+
+/** `setRefClass`'s formals, in order (methods package). */
+export const SET_REF_CLASS_FORMALS: readonly string[] = [
+  'Class',
+  'fields',
+  'contains',
+  'methods',
+  'where',
+  'inheritPackage',
+  '...',
+];
+
+/** `R6Class`'s formals, in order (R6 package). */
+export const R6_CLASS_FORMALS: readonly string[] = [
+  'classname',
+  'public',
+  'private',
+  'active',
+  'inherit',
+  'lock_objects',
+  'class',
+  'portable',
+  'lock_class',
+  'cloneable',
+  'parent_env',
+  'lock',
+];
+
+/** The formal whose value lists a class's members, and the formals of the call that has it. */
+interface MemberFormal {
+  readonly formals: readonly string[];
+  readonly members: 'public' | 'representation' | 'fields';
+}
+
+/** Per class-declaring call: the formal a positional list of members is bound to. */
+const MEMBER_FORMAL: Readonly<Record<string, MemberFormal>> = {
+  R6Class: { formals: R6_CLASS_FORMALS, members: 'public' },
+  setClass: { formals: SET_CLASS_FORMALS, members: 'representation' },
+  setRefClass: { formals: SET_REF_CLASS_FORMALS, members: 'fields' },
+};
+
+/** The name of a class-declaring call: its bare callee, or `R6::R6Class`. */
+function memberCallName(call: SyntaxNode): string | null {
+  if (call.type !== 'call') return null;
+  const callee = call.childForFieldName('function');
+  if (callee?.type === 'identifier') return callee.text;
+  if (
+    callee?.type === 'namespace_operator' &&
+    callee.childForFieldName('lhs')?.text === 'R6' &&
+    callee.childForFieldName('rhs')?.text === 'R6Class'
+  ) {
+    return 'R6Class';
+  }
+  return null;
+}
+
+/** The unnamed argument of a class-declaring call that carries its member list, and its formal. */
+interface PositionalMembers {
+  readonly id: number;
+  readonly formal: string;
+}
+
+/** Per tree, per argument list id: the positional member argument of that list, or null. */
+const positionalMemberArguments = new WeakMap<object, Map<number, PositionalMembers | null>>();
+
+/** The one argument of `argumentList` that R matches to the call's member formal, by position. */
+function positionalMemberArgument(argumentList: SyntaxNode): PositionalMembers | null {
+  let perTree = positionalMemberArguments.get(argumentList.tree);
+  if (perTree === undefined) {
+    perTree = new Map();
+    positionalMemberArguments.set(argumentList.tree, perTree);
+  }
+  const cached = perTree.get(argumentList.id);
+  if (cached !== undefined) return cached;
+
+  let found: PositionalMembers | null = null;
+  const callName = argumentList.parent ? memberCallName(argumentList.parent) : null;
+  const shape = callName === null ? undefined : MEMBER_FORMAL[callName];
+  if (shape !== undefined) {
+    const matched = getRMatchedArgument(argumentList, shape.formals, shape.members);
+    // A named argument that spells the formal is the named form, read where it always was.
+    if (matched !== null && matched.childForFieldName('name') === null) {
+      found = { id: matched.id, formal: shape.members };
+    }
+  }
+  perTree.set(argumentList.id, found);
+  return found;
+}
+
+/**
+ * The formal a class's members are listed under (`public` of `R6Class`, `representation` of
+ * `setClass`, `fields` of `setRefClass`) when `argument` carries it by position, else null.
+ *
+ * `argument` must be unnamed and the one R matches to that formal: named arguments claim their
+ * formals first, then the unnamed ones fill the rest in order (`getRMatchedArgument`). The
+ * call's first unnamed argument names the class (`Class`, `classname`), so the second one is the
+ * member list, `setClass("A", representation(x = "numeric"))`; `setClass(Class = "A",
+ * representation(...))` shifts it to the first. A name that may be an abbreviation of a formal
+ * before the member formal (`setClass(rep = ..., "A", list(...))`) makes the answer null, as
+ * for the naming argument. The third and later positional arguments (`private`, `active`,
+ * `contains`, ...) are not read. The answer is computed once per argument list, so the work over
+ * a call with many arguments is linear.
+ */
+export function rPositionalMemberFormal(argument: SyntaxNode): string | null {
+  if (argument.type !== 'argument' || argument.childForFieldName('name') !== null) return null;
+  const argumentList = argument.parent;
+  if (argumentList === null || argumentList.type !== 'arguments') return null;
+  const member = positionalMemberArgument(argumentList);
+  return member !== null && member.id === argument.id ? member.formal : null;
+}
+
 /**
  * Arguments of `library()` / `require()` that change what the call attaches: `exclude` hides
  * names, `include.only` attaches only some, and `character.only` makes the first argument a
@@ -198,6 +329,14 @@ export function isRNamingArgument(argument: SyntaxNode, formal: string): boolean
  * they are not considered here.
  */
 export function isRNonNamingArgumentCapture(captureMap: CaptureMap): boolean {
+  // A member of a list passed by position: kept only when that argument is the member list.
+  const positional = captureMap['_positional'];
+  if (positional !== undefined) return rPositionalMemberFormal(positional) === null;
+  // An unnamed character vector names members only as `fields` (`setRefClass("A", c("a", "b"))`);
+  // in `representation` an unnamed string is a superclass.
+  const positionalVector = captureMap['_positionalVec'];
+  if (positionalVector !== undefined) return rPositionalMemberFormal(positionalVector) !== 'fields';
+
   const fn = captureMap['_fn'];
   if (fn === undefined) return false;
   const formal = NAMING_FORMAL[fn.text];
@@ -229,6 +368,10 @@ const SCOPE_CALLEE_CAPTURES: ReadonlySet<string> = new Set(['_s4_decl', '_srcfn'
  * every such argument; the emitter drops these matches.
  */
 export function isRNonNamingScopeMatch(captures: readonly RawCapture[]): boolean {
+  // A method in a list passed by position: kept only when that argument is the member list.
+  const positional = captures.find((c) => c.name === '_positional');
+  if (positional !== undefined) return rPositionalMemberFormal(positional.node) === null;
+
   const fn = captures.find((c) => SCOPE_CALLEE_CAPTURES.has(c.name));
   if (fn === undefined) return false;
   const formal = NAMING_FORMAL[fn.node.text];

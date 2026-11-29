@@ -20,6 +20,7 @@ import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolv
 import { definitionIdPosition } from '../../scope-resolution/utils/definition-id.js';
 import { assertCloneable } from '../../workers/clone-safety.js';
 import { isRLeftAssignment, rBoundName } from './assignment.js';
+import { rPositionalMemberFormal } from './naming-argument.js';
 
 type MemberResolver = NonNullable<ScopeResolver['resolveReceiverMember']>;
 type MemberParams = Parameters<MemberResolver>;
@@ -59,7 +60,7 @@ const callOf = (argument: SyntaxNode): SyntaxNode | null => {
  * The class a method's `self` is, or null when `argument` is not an R6 method.
  *
  * `argument` is a `name = function(...)` argument of `list(...)`, itself the value of a
- * `public`/`private`/`active` argument of an `R6Class(...)` call that is the right-hand side of
+ * `public`/`private`/`active` argument (or the positional `public` one) of an `R6Class(...)` call that is the right-hand side of
  * an assignment to a plain identifier. The name is returned as written, backticks included, as
  * the `Class` definition keeps it.
  */
@@ -83,7 +84,8 @@ export function rR6Method(
   const section = listCall.parent;
   if (section?.type !== 'argument') return null;
   if (section.childForFieldName('value')?.id !== listCall.id) return null;
-  const sectionName = argumentName(section);
+  // `R6Class("X", list(...))`: the second unnamed argument is `public`.
+  const sectionName = argumentName(section) ?? rPositionalMemberFormal(section);
   if (sectionName === null || !R6_SECTIONS.has(sectionName)) return null;
 
   const r6Call = callOf(section);

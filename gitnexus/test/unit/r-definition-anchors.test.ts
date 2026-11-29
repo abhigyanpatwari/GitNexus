@@ -79,6 +79,7 @@ describe('R_QUERIES: setClass / setRefClass name only their first argument', () 
   it('does not mint a Class from a string positional inside representation()', () => {
     expect(definitions('setClass("A", representation("VIRTUAL", x = "numeric"))')).toEqual([
       'definition.class:A',
+      'definition.property:x',
     ]);
   });
 
@@ -333,8 +334,8 @@ describe('R naming argument: a later Class = retracts an earlier unnamed argumen
 
 /**
  * docs/languages/r-provider.md, "Limits": argument matching does not model partial
- * argument names, and members are read only from the named forms. These pin the documented
- * gaps so a change in either direction is deliberate.
+ * argument names, and members are read from the named forms and from the second unnamed
+ * argument only. These pin the documented gaps so a change in either direction is deliberate.
  */
 describe('R_QUERIES: documented argument-matching limits', () => {
   it.each([
@@ -350,13 +351,31 @@ describe('R_QUERIES: documented argument-matching limits', () => {
     expect(definitions('setClass(Class = "D")')).toEqual(['definition.class:D']);
   });
 
-  it('creates no member from the positional second argument of setRefClass()', () => {
-    expect(definitions('setRefClass("A", list(x = "numeric"))')).toEqual(['definition.class:A']);
+  it('creates members from the positional second argument of setRefClass()', () => {
+    expect(definitions('setRefClass("A", list(x = "numeric"))')).toEqual([
+      'definition.class:A',
+      'definition.property:x',
+    ]);
   });
 
-  it('creates no member from the positional second argument of R6Class()', () => {
+  it('creates members from the positional second argument of R6Class()', () => {
     expect(definitions('X <- R6Class("X", list(m = function() 1, f = 2))')).toEqual([
       'definition.class:X',
+      'definition.method:m',
+      'definition.property:f',
+    ]);
+  });
+
+  it('creates no member from a later unnamed argument', () => {
+    expect(definitions('setRefClass("A", list(x = "numeric"), list(y = "numeric"))')).toEqual([
+      'definition.class:A',
+      'definition.property:x',
+    ]);
+    expect(definitions('X <- R6Class("X", list(), list(m = function() 1, f = 2))')).toEqual([
+      'definition.class:X',
+    ]);
+    expect(definitions('setClass("A", "numeric", list(x = "numeric"))')).toEqual([
+      'definition.class:A',
     ]);
   });
 

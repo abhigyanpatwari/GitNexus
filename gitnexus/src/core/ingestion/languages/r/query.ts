@@ -30,7 +30,8 @@
  *     graph node the legacy extractor already created.
  *
  *   - `@declaration.method` anchors on the `name = function(...)` ARGUMENT
- *     inside `public =`/`private =`/`active =`/`methods = list(...)`.
+ *     inside `public =`/`private =`/`active =`/`methods = list(...)`, or inside the second
+ *     unnamed argument of `R6Class("X", list(...))` (the positional `public`).
  *
  *   - A def is owned by the innermost scope whose range EQUALS its anchor
  *     range (`scope-extractor.ts` Pass 2), and `resolveCallerGraphId` walks
@@ -244,6 +245,46 @@ export const R_SCOPE_QUERY = `
             (argument
               name: (identifier) @declaration.name
               value: (function_definition)) @declaration.method))))))
+
+;; R6 methods by position: R6Class("X", list(...)) binds the second unnamed argument to \`public\`.
+;; Every unnamed list(...) argument is captured as @_positional; \`isRNonNamingScopeMatch\` keeps
+;; only the one R matches to that formal (\`rPositionalMemberFormal\`, naming-argument.ts).
+(binary_operator
+  lhs: (identifier) @_class3
+  operator: ["<-" "<<-" "="]
+  rhs: (call
+    function: (namespace_operator
+      lhs: (identifier) @_r6pkg
+      (#eq? @_r6pkg "R6")
+      rhs: (identifier) @_r6ns_m3
+      (#match? @_r6ns_m3 "^R6Class$"))
+    arguments: (arguments
+      (argument
+        !name
+        value: (call
+          function: (identifier) @_listfn4
+          (#match? @_listfn4 "^list$")
+          arguments: (arguments
+            (argument
+              name: (identifier) @declaration.name
+              value: (function_definition)) @declaration.method))) @_positional)))
+
+(binary_operator
+  lhs: (identifier) @_class4
+  operator: ["<-" "<<-" "="]
+  rhs: (call
+    function: (identifier) @_r6bare_m3
+    (#match? @_r6bare_m3 "^R6Class$")
+    arguments: (arguments
+      (argument
+        !name
+        value: (call
+          function: (identifier) @_listfn5
+          (#match? @_listfn5 "^list$")
+          arguments: (arguments
+            (argument
+              name: (identifier) @declaration.name
+              value: (function_definition)) @declaration.method))) @_positional)))
 
 ;; R5 methods (inside setRefClass(... methods = list(...))) — the call itself, assigned
 ;; or not, so \`setRefClass("A", methods = list(...))\` defines them like

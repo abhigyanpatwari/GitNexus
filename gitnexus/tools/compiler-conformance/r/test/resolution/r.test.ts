@@ -728,12 +728,14 @@ describe('R caller attribution', () => {
   });
 
   // ─── Invariance (named types; literal counts measured before the change) ───────────
+  // Property, DEFINES and HAS_PROPERTY include the two slots the fixture lists by position
+  // (`setClass("Sq", representation(side = ...))`), which were not read before.
   describe('graph structure is unchanged by attribution', () => {
     for (const [label, count] of [
       ['Function', 58],
       ['Method', 9],
       ['Class', 4],
-      ['Property', 1],
+      ['Property', 3],
       ['File', 6],
     ] as const) {
       it(`has ${count} ${label} nodes`, () => {
@@ -742,10 +744,10 @@ describe('R caller attribution', () => {
     }
 
     for (const [type, count] of [
-      ['DEFINES', 72],
+      ['DEFINES', 74],
       ['CONTAINS', 6],
       ['HAS_METHOD', 9],
-      ['HAS_PROPERTY', 1],
+      ['HAS_PROPERTY', 3],
       ['IMPORTS', 0],
       ['EXTENDS', 0],
     ] as const) {

@@ -14,7 +14,11 @@ import type { SyntaxNode } from '../utils/ast-helpers.js';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { isRLeftAssignment } from '../languages/r/assignment.js';
 import { isR6ClassCall } from '../languages/r/r6-self.js';
-import { getRMatchedArgument, rArgumentName } from '../languages/r/naming-argument.js';
+import {
+  getRMatchedArgument,
+  rArgumentName,
+  rPositionalMemberFormal,
+} from '../languages/r/naming-argument.js';
 import { getRClassNameArgument } from '../field-extractors/r.js';
 import type {
   MethodExtractor,
@@ -105,7 +109,7 @@ function extractR6Methods(
     if (!arg || arg.type !== 'argument') continue;
 
     const sectionNode = arg.childForFieldName('name');
-    const section = sectionNode ? rArgumentName(sectionNode) : undefined;
+    const section = sectionNode ? rArgumentName(sectionNode) : rPositionalMemberFormal(arg);
     if (section !== 'public' && section !== 'private' && section !== 'active') continue;
 
     const visibility: MethodVisibility = section === 'private' ? 'private' : 'public';

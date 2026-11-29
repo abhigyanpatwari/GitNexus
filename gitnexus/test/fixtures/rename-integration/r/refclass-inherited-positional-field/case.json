@@ -1,0 +1,18 @@
+{
+  "language": "r",
+  "description": "Refuse when a RefClass method calls the name bare and a parent class lists a field of that name by position, setRefClass(\"Base\", list(helper = ...)): the positional list is the fields, as in the named form.",
+  "categories": ["refclass", "inheritance", "negative", "unchanged-on-error"],
+  "target": {
+    "name": "helper",
+    "kind": "Function",
+    "file": "a.R",
+    "startLine": 0
+  },
+  "newName": "assist",
+  "expect": {
+    "status": "error",
+    "code": "ambiguous_reference",
+    "planningStatus": "blocked"
+  },
+  "edges": []
+}
