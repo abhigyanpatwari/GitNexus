@@ -31,6 +31,23 @@ export type SourceBindingRecorder = (
   resolution: SourceBindingResolution,
 ) => void;
 
+const indexSafeRecorders = new WeakSet<SourceBindingRecorder>();
+
+/** Mark a recorder that only copies bindings into storage its caller owns.
+ * It cannot write scope, binding, import or namespace indexes, so a pass that
+ * calls it may keep cached name lookups installed. */
+export function indexSafeSourceBindingRecorder(
+  record: SourceBindingRecorder,
+): SourceBindingRecorder {
+  indexSafeRecorders.add(record);
+  return record;
+}
+
+/** An unmarked recorder may change lookup indexes between sites. */
+export function canCacheLookupsWith(record: SourceBindingRecorder | undefined): boolean {
+  return record === undefined || indexSafeRecorders.has(record);
+}
+
 /** Keep the selected binding's provenance; an explicit alias may have the
  * same spelling as its export and still owns a distinct source name. */
 export function sourceBindingForDefinition(
