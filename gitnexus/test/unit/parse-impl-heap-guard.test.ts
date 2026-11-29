@@ -73,7 +73,7 @@ describe('#2649 parse-phase heap guardrails', () => {
     ]);
   });
 
-  it('GITNEXUS_MEMORY=0 disables the abort entirely', () => {
+  it('GITNEXUS_MEMORY=off disables the abort entirely', () => {
     process.env.GITNEXUS_MEMORY = 'off';
     const limit = 4 * GB;
     expect(shouldAbortForHeapPressure(limit * 0.99, limit)).toBe(false);
@@ -130,31 +130,58 @@ describe('#2649 parse-phase heap guardrails', () => {
     process.env.GITNEXUS_HEAP_LIMIT_SOURCE = 'auto';
     process.env.GITNEXUS_LBUG_BUFFER_POOL_SIZE = String(8 * GB);
     const remedy = heapPressureRemedy(0.4 * GB);
-    expect({
-      mentionsPin: remedy.includes('--max-old-space-size'),
-      namesPool: remedy.includes('GITNEXUS_LBUG_BUFFER_POOL_SIZE reserves 8192MB'),
-      mentionsResourceBudget: remedy.includes('--resource-budget'),
-    }).toEqual({ mentionsPin: false, namesPool: true, mentionsResourceBudget: true });
+    expect(remedy).toContain('admission');
+    expect(remedy).toContain('GITNEXUS_LBUG_BUFFER_POOL_SIZE reserves 8192MB');
+    expect(remedy).toContain('unset it for automatic pool sizing');
+    expect(remedy).toContain('--memory-budget');
+    expect(remedy).toContain('--resource-budget');
+    expect(remedy).not.toContain('--max-old-space-size');
   });
 
   it('an admission-sized heap without an explicit pool points at the budget flags, not a pin (#4283)', () => {
     process.env.GITNEXUS_HEAP_LIMIT_SOURCE = 'auto';
     const remedy = heapPressureRemedy(4 * GB);
-    expect({
-      mentionsPin: remedy.includes('--max-old-space-size'),
-      mentionsPool: remedy.includes('GITNEXUS_LBUG_BUFFER_POOL_SIZE'),
-      mentionsBudgetFlags:
-        remedy.includes('--memory-budget') && remedy.includes('--resource-budget'),
-    }).toEqual({ mentionsPin: false, mentionsPool: false, mentionsBudgetFlags: true });
+    expect(remedy).toContain('admission');
+    expect(remedy).toContain('--memory-budget');
+    expect(remedy).toContain('--resource-budget');
+    expect(remedy).not.toContain('GITNEXUS_LBUG_BUFFER_POOL_SIZE');
+    expect(remedy).not.toContain('--max-old-space-size');
+  });
+
+  it.each([
+    '0',
+    '  ',
+    'not-a-number',
+    String(8 * 1024 ** 2 - 1),
+    String(8 * 1024 ** 2 + 0.5),
+    String(Number.MAX_SAFE_INTEGER + 1),
+  ])('uses the same admission advice as an unset pool for %j', (value) => {
+    process.env.GITNEXUS_HEAP_LIMIT_SOURCE = 'auto';
+    const withoutPool = heapPressureRemedy(4 * GB);
+    process.env.GITNEXUS_LBUG_BUFFER_POOL_SIZE = value;
+    expect(heapPressureRemedy(4 * GB)).toBe(withoutPool);
+  });
+
+  it.each([
+    [8 * 1024 ** 2, 8],
+    [8 * 1024 ** 2 + 1, 9],
+  ])('reports a %i-byte pool reservation as %i whole MiB', (bytes, mb) => {
+    process.env.GITNEXUS_HEAP_LIMIT_SOURCE = 'auto';
+    process.env.GITNEXUS_LBUG_BUFFER_POOL_SIZE = String(bytes);
+    expect(heapPressureRemedy(4 * GB)).toContain(`GITNEXUS_LBUG_BUFFER_POOL_SIZE reserves ${mb}MB`);
   });
 
   it('an auto-sized heap at the machine ceiling still gets the scope-or-hardware advice', () => {
+    const ceilingRemedy = heapPressureRemedy(23 * GB);
     process.env.GITNEXUS_HEAP_LIMIT_SOURCE = 'auto';
-    expect(heapPressureRemedy(23 * GB)).toContain('.gitnexusignore');
+    process.env.GITNEXUS_LBUG_BUFFER_POOL_SIZE = String(8 * GB);
+    expect(heapPressureRemedy(23 * GB)).toBe(ceilingRemedy);
   });
 
   it.each([
     ['a sub-GB limit in MB instead of 0GB', 0.4 * GB, '410MB'],
+    ['half a GiB in MB', GB / 2, '512MB'],
+    ['one byte under a GiB in MB', GB - 1, '1024MB'],
     ['whole GB from 1GB up', 4 * GB, '4GB'],
     ['the boundary as 1GB', 1 * GB, '1GB'],
   ])('formats %s', (_name, bytes, expected) => {
