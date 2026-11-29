@@ -38,12 +38,15 @@ describe('analyzer runner identity', () => {
       await mkdir(path.dirname(modulePath), { recursive: true });
       await writeFile(manifest, '{"name":"fixture-analyzer","version":"1.0.0"}\n');
       await writeFile(modulePath, 'export const analyzer = 1;\n');
+      // The reported path comes off a realpath'd package root, so compare against
+      // the resolved manifest: on macOS the temp root is a symlink (/var -> /private/var).
+      const resolvedManifestPath = await realpath(manifest);
       const options = { cacheDirectory: path.join(fixture.dbPath, 'identity-cache') };
       let created = false;
       const identity = resolveAnalyzerRunnerIdentity(pathToFileURL(modulePath).href, {
         ...options,
         onCacheMissWork: (input) => {
-          if (input.kind === 'manifest-read' && input.path === manifest && !created) {
+          if (input.kind === 'manifest-read' && input.path === resolvedManifestPath && !created) {
             created = true;
             writeFileSync(path.join(fixture.dbPath, 'test-report.json'), '{}\n');
           }
