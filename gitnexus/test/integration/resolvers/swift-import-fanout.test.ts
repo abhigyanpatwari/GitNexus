@@ -230,6 +230,7 @@ describe.skipIf(!swiftAvailable)('Swift import X: uses only through a typealias'
       ['Lib/FooAlias.swift'],
       ['Lib/Foo+Init.swift', 'Lib/Foo.swift'],
     ],
+    ['an alias in a protocol body', 'ProtocolAlias', ['Lib/Service.swift'], ['Lib/Reply.swift']],
     [
       'an alias to a type of another import',
       'CrossImportAlias',
@@ -249,6 +250,15 @@ describe.skipIf(!swiftAvailable)('Swift import X: uses only through a typealias'
 
   it('follows an alias in a type body only for an importer that reaches the type', () => {
     expect(importTargets(result()).get('Other/ModelOnly.swift')).toEqual(['Lib/Broken.swift']);
+  });
+
+  it("follows an extension's alias only for an importer that reaches the extended type", () => {
+    // The extension file declares a member named `Item`, so it is kept by
+    // that name; what the alias stands for is not.
+    expect(importTargets(result()).get('Other/ItemOnly.swift')).toEqual([
+      'Lib/Broken.swift',
+      'Lib/Outer+Alias.swift',
+    ]);
   });
 });
 

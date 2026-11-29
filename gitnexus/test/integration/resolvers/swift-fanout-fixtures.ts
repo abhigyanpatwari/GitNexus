@@ -209,6 +209,13 @@ export const ALIASES_FIXTURE: Record<string, string> = {
   'Lib/Foo+Init.swift': 'extension Foo {\n    public init(x: Int) { self.init() }\n}\n',
   'Lib/FooAlias.swift': 'public typealias FooBar = Foo\n',
   'App/AliasInit.swift': 'import Lib\n\nfunc use() {\n    _ = FooBar(x: 1)\n}\n',
+  // An alias in a protocol body, reached through the protocol.
+  'Lib/Service.swift':
+    'public protocol Service {\n    typealias Completion = (Result<Reply, Error>) -> Void\n}\n',
+  'Lib/Reply.swift': 'public struct Reply {\n    public static let ok = Reply()\n}\n',
+  'App/ProtocolAlias.swift': 'import Lib\n\nfunc go(_ done: Service.Completion) {}\n',
+  // An extension's alias name alone, written for another type, is not it.
+  'Other/ItemOnly.swift': 'import Lib\n\nstruct Item {}\nlet i: Item? = nil\n',
   // An alias to a type of another import statement.
   'Core/Money.swift': 'public struct Money {\n    public static let zero = Money()\n}\n',
   'Facade/Cash.swift': 'import Core\n\npublic typealias Cash = Money\n',

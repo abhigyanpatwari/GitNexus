@@ -469,13 +469,14 @@ function aliasesIn(source: string): Alias[] {
       });
       continue;
     }
-    if (node.type !== 'class_declaration') continue;
+    if (node.type !== 'class_declaration' && node.type !== 'protocol_declaration') continue;
     const isExtension = node.childForFieldName('declaration_kind')?.type === 'extension';
     const name = node.childForFieldName('name');
-    const ownName = name?.type === 'type_identifier' ? strip(name.text) : undefined;
-    // Members of an extension are reached by their own names; a type body
-    // by its outermost nameable type.
-    const bodyOwner = isExtension ? undefined : (owner ?? ownName);
+    const ownName =
+      name === null ? undefined : strip(name.text.split('<')[0]!.split('.').pop()!.trim());
+    // Everything in a type, protocol or extension body needs its outermost
+    // nameable type (the extended type, for an extension).
+    const bodyOwner = owner ?? ownName;
     for (const member of node.childForFieldName('body')?.namedChildren ?? [])
       if (member !== null)
         stack.push({ node: member, ...(bodyOwner === undefined ? {} : { owner: bodyOwner }) });

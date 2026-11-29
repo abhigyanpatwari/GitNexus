@@ -31,11 +31,14 @@
  *     written by the importer, through chains of aliases in any of its
  *     candidate files, of any of its `import` statements. That reaches the
  *     aliased type's file, a type nested in an extension, and the extension
- *     files of the aliased type. An alias in a type body counts once the
- *     importer also reaches the type; an alias in a file whose declarations
- *     are unknown counts by its name alone.
- * The answer for a pair depends on the importer, the target, and the alias
- * files the importer reaches, which it keeps; nothing else. A target without
+ *     files of the aliased type. An alias in a type body, a protocol body or
+ *     an extension counts once the importer also reaches that type (the
+ *     extended type, for an extension); an alias in a file whose
+ *     declarations are unknown counts by its name alone.
+ * The answer for a pair depends on the importer, the target, the alias files
+ * the importer reaches, and the files of the top-level functions and
+ * variables whose declared types it reaches; it keeps all of those, and
+ * nothing else decides. A target without
  * facts, or whose declarations the facts do not fully model (a parse error
  * that can hide declarations, an unknown declaration form, a failure while
  * gathering), is kept for every importer. Finalized imports, and so name

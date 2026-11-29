@@ -475,7 +475,7 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
     [
       'extension Outer {\n    public typealias Item = Payload\n    public struct Inner {\n        public typealias Row = Cell\n    }\n}',
       [
-        { name: 'Item', of: ['Payload'] },
+        { name: 'Item', owner: 'Outer', of: ['Payload'] },
         { name: 'Row', owner: 'Inner', of: ['Cell'] },
       ],
     ],

@@ -56,9 +56,10 @@
  *   still recorded.
  * - The file's `typealias`es (`aliases`): each alias's name and the type
  *   names on its right, so an importer that writes the name also reaches
- *   what it stands for. An alias in a type body records the name the file is
- *   reached by (`owner`: the top-level type, or a type nested in an
- *   extension); it stands for its right side only for an importer that
+ *   what it stands for. An alias in a type body, a protocol body or an
+ *   extension records the name the file is reached by (`owner`: the
+ *   top-level type or protocol, a type nested in an extension, or the
+ *   extended type); it stands for its right side only for an importer that
  *   reaches the owner too. In a file whose declarations are unknown, every
  *   alias is listed, without an owner, also when it is written inside a
  *   parse error.
@@ -493,6 +494,9 @@ function collectTypeBody(body: SyntaxNode | null, facts: DeclCollector, owner: s
         case 'typealias_declaration':
           recordAlias(member, facts, owner);
           break;
+        case 'protocol_declaration':
+          protocolAliases(member, facts, owner);
+          break;
         case 'function_declaration': {
           const name = functionName(member);
           const op = customOperatorOf(name);
@@ -579,8 +583,10 @@ function collectExtension(decl: SyntaxNode, facts: DeclCollector): void {
         if (name?.type !== 'type_identifier') break;
         const nested = identifierText(name.text);
         facts.ext.add(nested);
-        // Reached by its name, like any extension member.
-        if (member.type === 'typealias_declaration') recordAlias(member, facts);
+        // An extension's alias stands for its right side once the extended
+        // type is reached too (`Host.Model`, or `Model` inside a `Host`).
+        if (member.type === 'typealias_declaration') recordAlias(member, facts, typeName);
+        if (member.type === 'protocol_declaration') protocolAliases(member, facts, nested);
         // A body nested in an extension is reached by the nested type's name.
         if (member.type === 'class_declaration')
           collectTypeBody(member.childForFieldName('body'), facts, nested);
@@ -736,6 +742,14 @@ function recordAlias(decl: SyntaxNode, facts: DeclCollector, owner?: string): vo
   });
 }
 
+/** The aliases of a protocol body (`P.Completion`, or `Completion` in a
+ *  conforming type), which stand for their right side once `owner` is
+ *  reached. */
+function protocolAliases(decl: SyntaxNode, facts: DeclCollector, owner: string): void {
+  for (const member of decl.childForFieldName('body')?.namedChildren ?? [])
+    if (member?.type === 'typealias_declaration') recordAlias(member, facts, owner);
+}
+
 const WORD = /[A-Za-z_][A-Za-z0-9_]*/g;
 /** `typealias Name = Right`, up to the end of the right side's first line. */
 const ALIAS_TEXT = /\btypealias\s+`?([A-Za-z_][A-Za-z0-9_]*)`?[^=\n]*=[ \t]*\n?([^\n]*)/g;
@@ -822,6 +836,8 @@ function collectDeclarations(root: SyntaxNode): {
           if (decl.type === 'typealias_declaration') recordAlias(decl, facts);
           const body = decl.childForFieldName('body');
           if (body !== null) assertParsed(body);
+          if (decl.type === 'protocol_declaration' && name?.type === 'type_identifier')
+            protocolAliases(decl, facts, identifierText(name.text));
           break;
         }
         case 'macro_declaration':
