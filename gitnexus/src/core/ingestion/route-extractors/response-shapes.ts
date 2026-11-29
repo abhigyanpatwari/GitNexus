@@ -54,6 +54,131 @@ export function detectStatusCode(
   return undefined;
 }
 
+const IDENTIFIER_START = /[a-zA-Z_$]/;
+const IDENTIFIER_PART = /[a-zA-Z0-9_$]/;
+
+/**
+ * Characters a regular expression literal can follow. After anything else,
+ * an operand or a closing bracket, a slash divides.
+ */
+const BEFORE_REGEX = new Set('(,=:[!&|?{;+-*%<>~^');
+
+/** Index of the quote that closes the string opened at `open`, or -1. */
+function stringEnd(content: string, open: number): number {
+  const quote = content[open];
+  for (let i = open + 1; i < content.length; i++) {
+    if (content[i] === '\\') i++;
+    else if (content[i] === quote) return i;
+  }
+  return -1;
+}
+
+/** Index of the last character of the comment that starts at `start`, or -1 when none does. */
+function commentEnd(content: string, start: number): number {
+  if (content[start] !== '/') return -1;
+  if (content[start + 1] === '/') {
+    const lineEnd = content.indexOf('\n', start);
+    return lineEnd === -1 ? content.length - 1 : lineEnd;
+  }
+  if (content[start + 1] === '*') {
+    const close = content.indexOf('*/', start + 2);
+    return close === -1 ? content.length - 1 : close + 1;
+  }
+  return -1;
+}
+
+/** Index of the slash that closes the regular expression literal opened at `open`, or -1. */
+function regexEnd(content: string, open: number): number {
+  let inClass = false;
+  for (let i = open + 1; i < content.length; i++) {
+    const ch = content[i];
+    if (ch === '\n') return -1;
+    if (ch === '\\') i++;
+    else if (ch === '[') inClass = true;
+    else if (ch === ']') inClass = false;
+    else if (ch === '/' && !inClass) return i;
+  }
+  return -1;
+}
+
+/** The first character at or after `from` that is neither white space nor in a comment. */
+function nextSignificant(content: string, from: number): string {
+  for (let i = from; i < content.length; i++) {
+    if (/\s/.test(content[i])) continue;
+    const comment = commentEnd(content, i);
+    if (comment === -1) return content[i];
+    i = comment;
+  }
+  return '';
+}
+
+/**
+ * Top-level keys of the object literal that opens at `open`, and the index of
+ * its closing brace, -1 when it does not close.
+ *
+ * A property starts at the opening brace and after each top-level comma. Its
+ * key is an identifier or a quoted string before a colon, or a shorthand
+ * identifier before a comma or the closing brace. What follows the colon is
+ * the value: it names no key, whatever identifiers it holds (`data: items`,
+ * `ok: true`, `count: list.length`, `state: done ? ready : pending`). A
+ * spread, a computed key and a method name no key either.
+ */
+function objectLiteralKeys(content: string, open: number): { keys: string[]; close: number } {
+  const keys: string[] = [];
+  // Parentheses and square brackets not closed yet, and the count each open
+  // brace was met at. A closing brace restores that count, so a bracket left
+  // unbalanced inside a nested block is forgotten when the block closes.
+  let brackets = 0;
+  const enclosing: number[] = [];
+  let inKey = true;
+  // Last significant character, to tell a regular expression from a division.
+  let previous = '{';
+  for (let j = open + 1; j < content.length; j++) {
+    const ch = content[j];
+    if (/\s/.test(ch)) continue;
+    const comment = commentEnd(content, j);
+    if (comment !== -1) {
+      j = comment;
+      continue;
+    }
+    const atTopLevel = enclosing.length === 0 && brackets === 0;
+    if (ch === '"' || ch === "'" || ch === '`') {
+      const end = stringEnd(content, j);
+      if (end === -1) break;
+      if (atTopLevel && inKey && nextSignificant(content, end + 1) === ':') {
+        keys.push(content.slice(j + 1, end));
+      }
+      j = end;
+    } else if (ch === '/' && BEFORE_REGEX.has(previous)) {
+      const end = regexEnd(content, j);
+      if (end !== -1) j = end;
+    } else if (ch === '{') {
+      enclosing.push(brackets);
+    } else if (ch === '}') {
+      const outer = enclosing.pop();
+      if (outer === undefined) return { keys, close: j };
+      brackets = outer;
+    } else if (ch === '(' || ch === '[') {
+      brackets++;
+    } else if (ch === ')' || ch === ']') {
+      brackets--;
+    } else if (atTopLevel && ch === ',') {
+      inKey = true;
+    } else if (atTopLevel && inKey && (ch === ':' || ch === '.')) {
+      // A colon ends the key. A dot opens a spread, which is all expression.
+      inKey = false;
+    } else if (atTopLevel && inKey && IDENTIFIER_START.test(ch)) {
+      let end = j + 1;
+      while (end < content.length && IDENTIFIER_PART.test(content[end])) end++;
+      const next = nextSignificant(content, end);
+      if (next === ':' || next === ',' || next === '}') keys.push(content.slice(j, end));
+      j = end - 1;
+    }
+    previous = content[j];
+  }
+  return { keys, close: -1 };
+}
+
 /**
  * Extract response shapes from JS/TS handler file content.
  */
@@ -71,83 +196,7 @@ export function extractResponseShapes(content: string): {
     let i = startIdx;
     while (i < content.length && content[i] !== '{' && content[i] !== ')') i++;
     if (i >= content.length || content[i] !== '{') continue;
-    const callKeys: string[] = [];
-    let depth = 0;
-    let keyStart = -1;
-    let inString: string | null = null;
-    let closingBracePos = -1;
-    for (let j = i; j < content.length; j++) {
-      const ch = content[j];
-      if (inString) {
-        if (ch === '\\') {
-          j++;
-          continue;
-        }
-        if (ch === inString) inString = null;
-        continue;
-      }
-      if (ch === '"' || ch === "'" || ch === '`') {
-        // Quoted string at depth 1 before ':' is a property key (e.g., { 'courses': data })
-        // The original parser only handled unquoted identifiers.
-        if (depth === 1 && keyStart === -1) {
-          const quote = ch;
-          const strStart = j + 1;
-          let strEnd = -1;
-          for (let s = strStart; s < content.length; s++) {
-            if (content[s] === '\\') {
-              s++;
-              continue;
-            }
-            if (content[s] === quote) {
-              strEnd = s;
-              break;
-            }
-          }
-          if (strEnd !== -1) {
-            // Scan forward for ':' without allocating a substring
-            let p = strEnd + 1;
-            while (
-              p < content.length &&
-              (content[p] === ' ' ||
-                content[p] === '\t' ||
-                content[p] === '\n' ||
-                content[p] === '\r')
-            )
-              p++;
-            if (content[p] === ':') {
-              callKeys.push(content.slice(strStart, strEnd));
-            }
-            j = strEnd;
-            continue;
-          }
-        }
-        inString = ch;
-        continue;
-      }
-      if (ch === '{') {
-        depth++;
-        continue;
-      }
-      if (ch === '}') {
-        depth--;
-        if (depth === 0) {
-          closingBracePos = j;
-          break;
-        }
-        continue;
-      }
-      if (depth !== 1) continue;
-      if (keyStart === -1 && /[a-zA-Z_$]/.test(ch)) {
-        keyStart = j;
-      } else if (keyStart !== -1 && !/[a-zA-Z0-9_$]/.test(ch)) {
-        const key = content.slice(keyStart, j);
-        const rest = content.slice(j).trimStart();
-        if (rest[0] === ':' || rest[0] === ',' || rest[0] === '}') {
-          callKeys.push(key);
-        }
-        keyStart = -1;
-      }
-    }
+    const { keys: callKeys, close: closingBracePos } = objectLiteralKeys(content, i);
     if (callKeys.length === 0) continue;
     const status = detectStatusCode(content, matchPos, closingBracePos);
     if (status !== undefined && status >= 400) {

@@ -55,6 +55,133 @@ describe('extractResponseShapes', () => {
   });
 });
 
+describe('extractResponseShapes: keys and values', () => {
+  const keysOf = (object: string): string[] =>
+    extractResponseShapes(`res.json(${object});`).responseKeys ?? [];
+
+  it.each([
+    { label: 'an identifier', object: '{ data: items }', keys: ['data'] },
+    { label: 'a literal', object: '{ ok: true, next: null }', keys: ['ok', 'next'] },
+    {
+      label: 'a member access',
+      object: '{ count: list.length, me: session.user }',
+      keys: ['count', 'me'],
+    },
+    {
+      label: 'a conditional',
+      object: '{ state: done ? ready : pending, id }',
+      keys: ['state', 'id'],
+    },
+    {
+      label: 'an array',
+      object: '{ items: [first, second, third], total }',
+      keys: ['items', 'total'],
+    },
+    { label: 'a call', object: '{ sum: add(a, b, c), n }', keys: ['sum', 'n'] },
+    {
+      label: 'an arrow function',
+      object: '{ pick: (a, b, c) => a + b, id }',
+      keys: ['pick', 'id'],
+    },
+    {
+      label: 'a conditional on strings',
+      object: "{ label: active ? 'on' : 'off', id }",
+      keys: ['label', 'id'],
+    },
+    {
+      label: 'a string with an escaped quote',
+      object: "{ msg: 'it\\'s, x: y', b }",
+      keys: ['msg', 'b'],
+    },
+    {
+      label: 'a type assertion',
+      object: '{ data: rows as Map<string, Row>, total }',
+      keys: ['data', 'total'],
+    },
+    {
+      label: 'next to a quoted key',
+      object: `{ 'courses': coursesData, "n": count }`,
+      keys: ['courses', 'n'],
+    },
+  ])('reads the keys and not the value when it is $label', ({ object, keys }) => {
+    expect(keysOf(object)).toEqual(keys);
+  });
+
+  it.each([
+    { label: 'a spread', object: '{ ...rest, id }' },
+    { label: 'a spread of a member', object: '{ ...user.profile, id }' },
+    { label: 'a computed key', object: '{ [key]: value, id }' },
+    { label: 'a method', object: "{ toJSON() { return { 'x': 1, y }; }, id }" },
+  ])('reads no key from $label', ({ object }) => {
+    expect(keysOf(object)).toEqual(['id']);
+  });
+
+  it.each([
+    {
+      label: 'a line comment with a comma',
+      object: '{\n  // the list, paginated\n  data,\n  total, // rows in all\n}',
+      keys: ['data', 'total'],
+    },
+    {
+      label: 'a line comment with a colon',
+      object: '{\n  // pagination: offset based\n  items,\n  total,\n}',
+      keys: ['items', 'total'],
+    },
+    {
+      label: 'a line comment with an apostrophe',
+      object: "{\n  // don't count drafts\n  total,\n}",
+      keys: ['total'],
+    },
+    { label: 'a block comment', object: '{ a: 1 /* x, y: 2 */, b /* last */ }', keys: ['a', 'b'] },
+  ])('reads no key from $label', ({ object, keys }) => {
+    expect(keysOf(object)).toEqual(keys);
+  });
+
+  it.each([
+    {
+      label: 'escaped slashes',
+      object: "{ path: url.replace(/\\/\\//g, '/'), id }",
+      keys: ['path', 'id'],
+    },
+    { label: 'a quote', object: `{ ok: /['"]/.test(s), id }`, keys: ['ok', 'id'] },
+    { label: 'a closing brace', object: '{ ok: /}/.test(s), id }', keys: ['ok', 'id'] },
+    { label: 'a comma', object: '{ re: /a,b/g.source, id }', keys: ['re', 'id'] },
+    {
+      label: 'a slash in a class',
+      object: `{ clean: name.replace(/[/'"]/g, ''), id }`,
+      keys: ['clean', 'id'],
+    },
+  ])('reads past a regular expression that holds $label', ({ object, keys }) => {
+    expect(keysOf(object)).toEqual(keys);
+  });
+
+  it('takes a slash between two operands for a division', () => {
+    expect(keysOf('{ ratio: a / b, half: c / 2, id }')).toEqual(['ratio', 'half', 'id']);
+  });
+
+  it('forgets a bracket left open inside a nested block', () => {
+    // `return` is a word, so the slash after it is not read as a regular
+    // expression and `[(` stays open until the function body closes.
+    expect(keysOf('{ valid: check((v) => { return /[(]/.test(v); }), name }')).toEqual([
+      'valid',
+      'name',
+    ]);
+  });
+
+  it('keeps a shorthand key written against the closing brace', () => {
+    expect(keysOf('{user}')).toEqual(['user']);
+    expect(keysOf('{data:items,total}')).toEqual(['data', 'total']);
+  });
+
+  it('reads error keys the same way', () => {
+    const shapes = extractResponseShapes(
+      "res.status(404).json({ error: 'nope', retry: false, code: err.code });",
+    );
+    expect(shapes.errorKeys).toEqual(['error', 'retry', 'code']);
+    expect(shapes.responseKeys).toBeUndefined();
+  });
+});
+
 describe('extractConsumerAccessedKeys', () => {
   it('extracts destructured keys from .json()', () => {
     const content = `const { data, pagination } = await res.json();`;
