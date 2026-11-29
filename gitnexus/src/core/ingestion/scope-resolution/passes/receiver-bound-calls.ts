@@ -1841,6 +1841,60 @@ function emitReceiverBoundCallsInPass(
         `${receiverName}.${memberName}`,
       );
 
+      // A suppressed site returns null. An unresolved member falls through to later receiver cases.
+      const selectFoldedReceiverMember = (
+        chain: readonly string[],
+        memberDef: SymbolDefinition | undefined,
+      ): SymbolDefinition | null | undefined => {
+        let ambiguousOwnerId: string | undefined;
+        for (const ownerId of memberDef === undefined ? chain : []) {
+          const picked =
+            site.kind === 'call'
+              ? pickFirstNonStaticOnly(ownerId, memberName, site, model, provider)
+              : findOwnedMember(ownerId, memberName, model);
+          if (picked === OVERLOAD_AMBIGUOUS) {
+            ambiguousOwnerId = ownerId;
+            break;
+          }
+          if (picked === STATIC_ONLY_FILTERED || picked === undefined) {
+            continue;
+          }
+          memberDef = picked;
+          break;
+        }
+        if (ambiguousOwnerId !== undefined) {
+          recordReceiverOverloadSuppression(
+            options.recordResolutionOutcome,
+            parsed.filePath,
+            site,
+            ambiguousOwnerId,
+            memberName,
+            model,
+            provider,
+            options.recordSourceBinding,
+            outcomeContext,
+          );
+          handledSites.add(siteKey);
+          return null;
+        }
+        if (memberDef !== undefined) {
+          if (
+            suppressDeletedCallTarget(
+              options.recordResolutionOutcome,
+              parsed.filePath,
+              site,
+              memberDef,
+              options.recordSourceBinding,
+            )
+          ) {
+            handledSites.add(siteKey);
+            return null;
+          }
+          recordMember(memberDef);
+        }
+        return memberDef;
+      };
+
       const baseName =
         decodeReceiverChain(site.receiverChain)?.baseReceiverName ??
         receiverName.split(/[.([\s]/, 1)[0];
@@ -2206,9 +2260,8 @@ function emitReceiverBoundCallsInPass(
           if (suppressProviderResult(languageResolution, site, parsed.filePath)) continue;
           providerSelectedMember = languageResolution?.kind === 'resolved';
           const chain = [currentClass.nodeId, ...scopes.methodDispatch.mroFor(currentClass.nodeId)];
-          let memberDef =
+          const providerMember =
             languageResolution?.kind === 'resolved' ? languageResolution.definition : undefined;
-          let ambiguousOwnerId: string | undefined;
           // Static-only filter (#1756 / U3): same shape as Case 4's
           // overload-aware chain walk (skip-and-walk-on). When
           // an owner's resolved candidate is static-only (Kotlin
@@ -2221,50 +2274,9 @@ function emitReceiverBoundCallsInPass(
           // reference index has no compound-receiver entry for
           // shapes like `Logger.create("a")`), so there's no wrong
           // target to suppress.
-          for (const ownerId of memberDef === undefined ? chain : []) {
-            const picked =
-              site.kind === 'call'
-                ? pickFirstNonStaticOnly(ownerId, memberName, site, model, provider)
-                : findOwnedMember(ownerId, memberName, model);
-            if (picked === OVERLOAD_AMBIGUOUS) {
-              ambiguousOwnerId = ownerId;
-              break;
-            }
-            if (picked === STATIC_ONLY_FILTERED || picked === undefined) {
-              continue;
-            }
-            memberDef = picked;
-            break;
-          }
-          if (ambiguousOwnerId !== undefined) {
-            recordReceiverOverloadSuppression(
-              options.recordResolutionOutcome,
-              parsed.filePath,
-              site,
-              ambiguousOwnerId,
-              memberName,
-              model,
-              provider,
-              options.recordSourceBinding,
-              outcomeContext,
-            );
-            handledSites.add(siteKey);
-            continue;
-          }
+          const memberDef = selectFoldedReceiverMember(chain, providerMember);
+          if (memberDef === null) continue;
           if (memberDef !== undefined) {
-            if (
-              suppressDeletedCallTarget(
-                options.recordResolutionOutcome,
-                parsed.filePath,
-                site,
-                memberDef,
-                options.recordSourceBinding,
-              )
-            ) {
-              handledSites.add(siteKey);
-              continue;
-            }
-            recordMember(memberDef);
             const ok = tryEmitEdge(
               graph,
               scopes,
@@ -3085,9 +3097,8 @@ function emitReceiverBoundCallsInPass(
           if (suppressProviderResult(languageResolution, site, parsed.filePath)) continue;
           providerSelectedMember = languageResolution?.kind === 'resolved';
           const chain = [ownerDef.nodeId, ...scopes.methodDispatch.mroFor(ownerDef.nodeId)];
-          let memberDef =
+          const providerMember =
             languageResolution?.kind === 'resolved' ? languageResolution.definition : undefined;
-          let ambiguousOwnerId: string | undefined;
           // Static-only filter (#1756 / U3): mirrors Case 0's
           // overload-aware chain walk. When
           // a static-only candidate is found at an ancestor, walk on
@@ -3096,50 +3107,9 @@ function emitReceiverBoundCallsInPass(
           // by chain-typebinding receivers, not pre-emitted by
           // `emitReferencesViaLookup` for compound shapes, so no
           // handled-site marker is needed for chain-only-static).
-          for (const ownerId of memberDef === undefined ? chain : []) {
-            const picked =
-              site.kind === 'call'
-                ? pickFirstNonStaticOnly(ownerId, memberName, site, model, provider)
-                : findOwnedMember(ownerId, memberName, model);
-            if (picked === OVERLOAD_AMBIGUOUS) {
-              ambiguousOwnerId = ownerId;
-              break;
-            }
-            if (picked === STATIC_ONLY_FILTERED || picked === undefined) {
-              continue;
-            }
-            memberDef = picked;
-            break;
-          }
-          if (ambiguousOwnerId !== undefined) {
-            recordReceiverOverloadSuppression(
-              options.recordResolutionOutcome,
-              parsed.filePath,
-              site,
-              ambiguousOwnerId,
-              memberName,
-              model,
-              provider,
-              options.recordSourceBinding,
-              outcomeContext,
-            );
-            handledSites.add(siteKey);
-            continue;
-          }
+          const memberDef = selectFoldedReceiverMember(chain, providerMember);
+          if (memberDef === null) continue;
           if (memberDef !== undefined) {
-            if (
-              suppressDeletedCallTarget(
-                options.recordResolutionOutcome,
-                parsed.filePath,
-                site,
-                memberDef,
-                options.recordSourceBinding,
-              )
-            ) {
-              handledSites.add(siteKey);
-              continue;
-            }
-            recordMember(memberDef);
             const ok = tryEmitEdge(
               graph,
               scopes,
