@@ -7,8 +7,37 @@
  * for the completion, the system prompt and a safety margin.
  */
 
-/** Pessimistic characters-per-token ratio for code, paths and identifiers. */
-const SAFE_CHARS_PER_TOKEN = 3;
+import { fillTemplate } from './prompts.js';
+
+/**
+ * Costs are counted in thirds of a token: an ASCII code unit (code, paths,
+ * identifiers) costs one third, and any other code unit a whole token, since
+ * tokenizers spend about a token per CJK character (`--lang` can ask for
+ * Chinese, and generated summaries are fed back into later prompts).
+ */
+const THIRDS_PER_TOKEN = 3;
+const unitCost = (code: number): number => (code < 0x80 ? 1 : THIRDS_PER_TOKEN);
+
+function costInThirds(text: string): number {
+  let cost = 0;
+  for (let i = 0; i < text.length; i++) cost += unitCost(text.charCodeAt(i));
+  return cost;
+}
+
+/** Longest prefix of `text` costing at most `limit` thirds, never splitting a surrogate pair. */
+function prefixWithin(text: string, limit: number): string {
+  let cost = 0;
+  let end = 0;
+  while (end < text.length) {
+    const next = cost + unitCost(text.charCodeAt(end));
+    if (next > limit) break;
+    cost = next;
+    end++;
+  }
+  const last = text.charCodeAt(end - 1);
+  if (end < text.length && last >= 0xd800 && last <= 0xdbff) end--;
+  return text.slice(0, end);
+}
 /** Tokens held back for tokenizer variance and request framing. */
 const SAFETY_MARGIN_TOKENS = 2_000;
 /** Smallest user-prompt budget wiki generation can work with. */
@@ -17,16 +46,25 @@ const MIN_PROMPT_TOKENS = 4_000;
 export const TRUNCATION_NOTICE = '\n\n... (truncated to fit the model context window)';
 
 export function estimateTokensSafe(text: string): number {
-  return Math.ceil(text.length / SAFE_CHARS_PER_TOKEN);
+  return Math.ceil(costInThirds(text) / THIRDS_PER_TOKEN);
 }
 
 /**
+ * Room held for a system prompt when checking the smallest window. Every wiki
+ * system prompt, with the longest `--lang` instruction appended, fits in it
+ * (pinned by a test), so a window `minContextWindow` accepts can always budget
+ * a prompt.
+ */
+export const SYSTEM_PROMPT_RESERVE_TOKENS = 500;
+
+/**
  * Smallest context window that leaves room for the completion, the safety
- * margin and a minimal prompt. System prompts come on top of this, and
- * `promptTokenBudget` rejects a window they push over the line.
+ * margin, a system prompt and a minimal user prompt.
  */
 export function minContextWindow(maxCompletionTokens: number): number {
-  return maxCompletionTokens + SAFETY_MARGIN_TOKENS + MIN_PROMPT_TOKENS;
+  return (
+    maxCompletionTokens + SAFETY_MARGIN_TOKENS + SYSTEM_PROMPT_RESERVE_TOKENS + MIN_PROMPT_TOKENS
+  );
 }
 
 /**
@@ -54,12 +92,32 @@ export function promptTokenBudget(
 
 /** Cut `text` to at most `maxTokens` (pessimistic estimate), marking the cut. */
 export function clipToTokens(text: string, maxTokens: number): string {
-  const maxChars = Math.max(0, maxTokens) * SAFE_CHARS_PER_TOKEN;
-  if (text.length <= maxChars) return text;
+  const limit = Math.max(0, maxTokens) * THIRDS_PER_TOKEN;
+  if (costInThirds(text) <= limit) return text;
+  const notice = costInThirds(TRUNCATION_NOTICE);
   // No room for the notice: a plain cut is the only way to stay within budget.
-  if (maxChars <= TRUNCATION_NOTICE.length) return text.slice(0, maxChars);
-  const keep = Math.max(0, maxChars - TRUNCATION_NOTICE.length);
-  return text.slice(0, keep) + TRUNCATION_NOTICE;
+  if (limit <= notice) return prefixWithin(text, limit);
+  return prefixWithin(text, limit - notice) + TRUNCATION_NOTICE;
+}
+
+/**
+ * Split `total` tokens among parts that want `wanted[i]` each. Parts under
+ * their equal share keep what they want, and the room they leave over is
+ * split among the larger ones, so a few large parts cannot starve the small.
+ */
+function shareBudget(wanted: number[], total: number): number[] {
+  const shares = [...wanted];
+  let remaining = Math.max(0, total);
+  let left = wanted.length;
+  const order = wanted
+    .map((tokens, index) => ({ index, tokens }))
+    .sort((a, b) => a.tokens - b.tokens);
+  for (const { index, tokens } of order) {
+    shares[index] = Math.min(tokens, Math.floor(remaining / left));
+    remaining -= shares[index];
+    left -= 1;
+  }
+  return shares;
 }
 
 /**
@@ -69,21 +127,11 @@ export function clipToTokens(text: string, maxTokens: number): string {
  */
 export function fitSectionsToBudget(sections: string[], maxTokens: number): string[] {
   const joinCost = 1; // newline-ish separators are cheap; keep one token each
-  let remaining = Math.max(0, maxTokens - sections.length * joinCost);
-  if (sections.reduce((sum, s) => sum + estimateTokensSafe(s), 0) <= remaining) return sections;
-
-  const order = sections
-    .map((text, index) => ({ index, tokens: estimateTokensSafe(text) }))
-    .sort((a, b) => a.tokens - b.tokens);
-  const result = [...sections];
-  let left = order.length;
-  for (const { index, tokens } of order) {
-    const share = Math.floor(remaining / left);
-    if (tokens > share) result[index] = clipToTokens(sections[index], share);
-    remaining -= Math.min(tokens, share);
-    left -= 1;
-  }
-  return result;
+  const remaining = Math.max(0, maxTokens - sections.length * joinCost);
+  const tokens = sections.map(estimateTokensSafe);
+  if (tokens.reduce((sum, t) => sum + t, 0) <= remaining) return sections;
+  const shares = shareBudget(tokens, remaining);
+  return sections.map((text, i) => (tokens[i] > shares[i] ? clipToTokens(text, shares[i]) : text));
 }
 
 /** Tokens held back for the "N more omitted" line in `joinSectionsToBudget`. */
@@ -115,4 +163,74 @@ export function capLines(text: string, maxLines: number): string {
   const lines = text.split('\n');
   if (lines.length <= maxLines) return text;
   return `${lines.slice(0, maxLines).join('\n')}\n... (${lines.length - maxLines} more omitted)`;
+}
+
+/**
+ * Keep whole lines from the start, at most `max` of them, within `maxTokens`,
+ * and say how many were left out.
+ */
+function keepLines(lines: string[], maxTokens: number, max: number): string {
+  const full = lines.join('\n');
+  if (lines.length <= max && estimateTokensSafe(full) <= maxTokens) return full;
+  if (maxTokens < OMITTED_NOTE_TOKENS) return '';
+  const room = (maxTokens - OMITTED_NOTE_TOKENS) * THIRDS_PER_TOKEN;
+  let cost = 0;
+  let kept = 0;
+  while (kept < Math.min(max, lines.length)) {
+    const next = cost + costInThirds(lines[kept]) + (kept ? 1 : 0);
+    if (next > room) break;
+    cost = next;
+    kept++;
+  }
+  const note = `... (${lines.length - kept} more omitted)`;
+  return [...lines.slice(0, kept), note].join('\n');
+}
+
+/**
+ * A variable in `fillTemplateWithinBudget`: plain text is clipped at the end;
+ * `sections` keeps every section and clips the long ones; `lines` keeps whole
+ * lines in order, at most `max` of them, and reports the rest as omitted.
+ */
+export type PromptPart = string | { sections: string[] } | { lines: string[]; max?: number };
+
+/** Tokens a part needs to come through whole, including the per-section join reserve. */
+const partTokens = (part: PromptPart): number =>
+  typeof part === 'string'
+    ? estimateTokensSafe(part)
+    : 'sections' in part
+      ? part.sections.reduce((sum, section) => sum + estimateTokensSafe(section) + 1, 0)
+      : estimateTokensSafe(part.lines.slice(0, part.max ?? part.lines.length).join('\n')) +
+        (part.lines.length > (part.max ?? part.lines.length) ? OMITTED_NOTE_TOKENS : 0);
+
+/**
+ * Fill `template` so the complete prompt stays within `budget` tokens. The
+ * template's own text is fixed; every variable shares what it leaves, so no
+ * single reference block (call edges, process lists, project info) can push
+ * the request past the window. Throws when the template alone does not fit.
+ */
+export function fillTemplateWithinBudget(
+  template: string,
+  parts: Record<string, PromptPart>,
+  budget: number,
+): string {
+  const keys = Object.keys(parts);
+  const empty = Object.fromEntries(keys.map((key) => [key, '']));
+  const room = budget - estimateTokensSafe(fillTemplate(template, empty));
+  if (room < 0) throw new Error('The prompt template alone exceeds its token budget');
+  // A variable used twice costs twice.
+  const uses = keys.map((key) => template.split(`{{${key}}}`).length - 1);
+  const wanted = keys.map((key, i) => partTokens(parts[key]) * uses[i]);
+  const shares = shareBudget(wanted, room);
+  const vars: Record<string, string> = {};
+  keys.forEach((key, i) => {
+    const part = parts[key];
+    const limit = uses[i] ? Math.floor(shares[i] / uses[i]) : 0;
+    vars[key] =
+      typeof part === 'string'
+        ? clipToTokens(part, limit)
+        : 'sections' in part
+          ? joinSectionsToBudget(part.sections, limit)
+          : keepLines(part.lines, limit, part.max ?? part.lines.length);
+  });
+  return fillTemplate(template, vars);
 }

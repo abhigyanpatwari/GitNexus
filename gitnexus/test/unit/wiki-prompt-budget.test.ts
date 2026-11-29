@@ -7,6 +7,8 @@ import {
   fitSectionsToBudget,
   joinSectionsToBudget,
   minContextWindow,
+  fillTemplateWithinBudget,
+  SYSTEM_PROMPT_RESERVE_TOKENS,
   promptTokenBudget,
 } from '../../src/core/wiki/prompt-budget.js';
 
@@ -24,8 +26,9 @@ describe('promptTokenBudget', () => {
     expect(() => promptTokenBudget(8_000, 2_000, 'x'.repeat(3_000))).toThrow('too small');
   });
 
-  it('accepts the smallest window minContextWindow allows', () => {
-    expect(promptTokenBudget(minContextWindow(16_384), 16_384)).toBe(4_000);
+  it('accepts the smallest window minContextWindow allows, even with a full-size system prompt', () => {
+    const systemPrompt = 'x'.repeat(SYSTEM_PROMPT_RESERVE_TOKENS * 3);
+    expect(promptTokenBudget(minContextWindow(16_384), 16_384, systemPrompt)).toBe(4_000);
   });
 });
 
@@ -103,5 +106,63 @@ describe('capLines', () => {
     const text = Array.from({ length: 10 }, (_, i) => `l${i}`).join('\n');
     expect(capLines(text, 3)).toBe('l0\nl1\nl2\n... (7 more omitted)');
     expect(capLines('a\nb', 3)).toBe('a\nb');
+  });
+});
+
+describe('CJK-aware estimate', () => {
+  it('counts a non-ASCII character as a whole token and ASCII as a third', () => {
+    expect(estimateTokensSafe('abc')).toBe(1);
+    expect(estimateTokensSafe('模組說明')).toBe(4);
+    expect(estimateTokensSafe('ab模')).toBe(2);
+  });
+
+  it('clips CJK text to its token budget', () => {
+    const clipped = clipToTokens('模'.repeat(1_000), 100);
+    expect(estimateTokensSafe(clipped)).toBeLessThanOrEqual(100);
+    expect(clipped).toContain('truncated');
+  });
+
+  it('never splits a surrogate pair', () => {
+    const clipped = clipToTokens('😀'.repeat(50), 15);
+    expect(estimateTokensSafe(clipped)).toBeLessThanOrEqual(15);
+    expect(clipped.replace(TRUNCATION_NOTICE, '')).toMatch(/^(?:😀)*$/u);
+  });
+});
+
+describe('fillTemplateWithinBudget', () => {
+  const template = 'Head {{A}}\nEdges:\n{{B}}\nDocs:\n{{C}}\nTail {{A}}';
+
+  it('leaves everything whole when it fits', () => {
+    expect(
+      fillTemplateWithinBudget(
+        template,
+        { A: 'x', B: { lines: ['1', '2'] }, C: { sections: ['d'] } },
+        1_000,
+      ),
+    ).toBe('Head x\nEdges:\n1\n2\nDocs:\nd\nTail x');
+  });
+
+  it('keeps the whole prompt within budget for random mixed-script parts', () => {
+    let seed = 11;
+    const next = (n: number) => ((seed = (seed * 1103515245 + 12345) % 2 ** 31), seed % n);
+    const text = (n: number) =>
+      Array.from({ length: n }, () => (next(3) === 0 ? '模' : 'ab ')).join('');
+    for (let trial = 0; trial < 200; trial++) {
+      const budget = 40 + next(400);
+      const prompt = fillTemplateWithinBudget(
+        template,
+        {
+          A: text(next(200)),
+          B: { lines: Array.from({ length: next(60) }, () => text(next(40))), max: 1 + next(50) },
+          C: { sections: Array.from({ length: next(30) }, () => text(next(300))) },
+        },
+        budget,
+      );
+      expect(estimateTokensSafe(prompt)).toBeLessThanOrEqual(budget);
+    }
+  });
+
+  it('throws when the template alone exceeds the budget', () => {
+    expect(() => fillTemplateWithinBudget('x'.repeat(300), {}, 50)).toThrow('template alone');
   });
 });

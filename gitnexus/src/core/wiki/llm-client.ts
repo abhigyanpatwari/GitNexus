@@ -156,12 +156,11 @@ export async function resolveLLMConfig(overrides?: Partial<LLMConfig>): Promise<
   if (configuredContextWindow !== undefined) {
     assertContextWindowFits(configuredContextWindow, maxTokens);
   }
-  // The default window assumes the default completion limit. When only the
-  // completion limit is raised, grow the default by the same amount so the
-  // prompt keeps the room it had.
-  const contextWindow =
-    configuredContextWindow ??
-    DEFAULT_CONTEXT_WINDOW + Math.max(0, maxTokens - DEFAULT_MAX_COMPLETION_TOKENS);
+  // The window is what the model accepts; asking for a longer completion
+  // takes room from the prompt and never adds capacity. A completion limit
+  // too large for the default window fails when the wiki budgets its first
+  // prompt, with the same advice to set the window.
+  const contextWindow = configuredContextWindow ?? DEFAULT_CONTEXT_WINDOW;
 
   return {
     apiKey,

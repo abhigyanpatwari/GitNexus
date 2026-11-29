@@ -1,4 +1,5 @@
 import { describe, it, expect, vi, afterEach } from 'vitest';
+import { promptTokenBudget } from '../../src/core/wiki/prompt-budget.js';
 
 // Import the function we'll add in the next step
 import {
@@ -232,12 +233,16 @@ describe('resolveLLMConfig max completion tokens', () => {
     });
   });
 
-  it('grows the default window when only the completion limit is raised', async () => {
+  it('keeps the default window when only the completion limit is raised', async () => {
     vi.stubEnv(LLM_CONTEXT_WINDOW_ENV, '');
     await mockSavedConfig({});
-    const config = await resolveLLMConfig({ maxTokens: 131072 });
-    expect(config.contextWindow).toBe(
-      DEFAULT_CONTEXT_WINDOW + 131072 - DEFAULT_MAX_COMPLETION_TOKENS,
+    // A longer completion takes room from the prompt; it adds no capacity.
+    for (const maxTokens of [16_384, 32_768, 131_072]) {
+      const config = await resolveLLMConfig({ maxTokens });
+      expect(config.contextWindow).toBe(DEFAULT_CONTEXT_WINDOW);
+    }
+    expect(() => promptTokenBudget(DEFAULT_CONTEXT_WINDOW, 131_072)).toThrow(
+      'Raise --context-window',
     );
   });
 

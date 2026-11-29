@@ -67,11 +67,10 @@ import {
 } from './prompts.js';
 
 import {
-  capLines,
   clipToTokens,
   estimateTokensSafe,
+  fillTemplateWithinBudget,
   fitSectionsToBudget,
-  joinSectionsToBudget,
   promptTokenBudget,
 } from './prompt-budget.js';
 import { splitModuleByDirectory } from './module-split.js';
@@ -1053,24 +1052,19 @@ export class WikiGenerator {
     const crossCalls = await getIntraModuleCallEdges(allChildFiles);
     const processes = await getProcessesForFiles(allChildFiles, 3);
 
-    const parentVars = {
-      MODULE_NAME: node.name,
-      CROSS_MODULE_CALLS: formatCallEdges(crossCalls),
-      CROSS_PROCESSES: formatProcesses(processes),
-    };
-    const parentRoom =
-      this.promptBudget(PARENT_SYSTEM_PROMPT) -
-      estimateTokensSafe(fillTemplate(PARENT_USER_PROMPT, { ...parentVars, CHILDREN_DOCS: '' }));
-    const prompt = fillTemplate(PARENT_USER_PROMPT, {
-      ...parentVars,
-      CHILDREN_DOCS: joinSectionsToBudget(childDocs, parentRoom),
-    });
-
-    const response = await this.invokeLLM(
-      prompt,
-      this.buildSystemPrompt(PARENT_SYSTEM_PROMPT),
-      this.streamOpts(node.name),
+    const systemPrompt = this.buildSystemPrompt(PARENT_SYSTEM_PROMPT);
+    const prompt = fillTemplateWithinBudget(
+      PARENT_USER_PROMPT,
+      {
+        MODULE_NAME: node.name,
+        CROSS_MODULE_CALLS: formatCallEdges(crossCalls),
+        CROSS_PROCESSES: formatProcesses(processes),
+        CHILDREN_DOCS: { sections: childDocs },
+      },
+      this.promptBudget(systemPrompt),
     );
+
+    const response = await this.invokeLLM(prompt, systemPrompt, this.streamOpts(node.name));
 
     const pageContent = sanitizeMermaidMarkdown(`# ${node.name}\n\n${response.content}`);
     await fs.writeFile(path.join(this.wikiDir, `${node.slug}.md`), pageContent, 'utf-8');
@@ -1105,32 +1099,28 @@ export class WikiGenerator {
     const projectInfo = await this.readProjectInfo();
 
     // Edges arrive sorted by call count, so the cap keeps the strongest ones.
-    const edgesText =
+    const edgeLines =
       moduleEdges.length > 0
-        ? capLines(
-            moduleEdges.map((e) => `${e.from} → ${e.to} (${e.count} calls)`).join('\n'),
-            OVERVIEW_EDGE_LIMIT,
-          )
-        : 'No inter-module call edges detected';
+        ? moduleEdges.map((e) => `${e.from} → ${e.to} (${e.count} calls)`)
+        : ['No inter-module call edges detected'];
 
-    const overviewVars = {
-      PROJECT_INFO: clipToTokens(projectInfo, OVERVIEW_PROJECT_INFO_TOKENS),
-      MODULE_EDGES: edgesText,
-      TOP_PROCESSES: formatProcesses(topProcesses),
-    };
-    const overviewRoom =
-      this.promptBudget(OVERVIEW_SYSTEM_PROMPT) -
-      estimateTokensSafe(
-        fillTemplate(OVERVIEW_USER_PROMPT, { ...overviewVars, MODULE_SUMMARIES: '' }),
-      );
-    const prompt = fillTemplate(OVERVIEW_USER_PROMPT, {
-      ...overviewVars,
-      MODULE_SUMMARIES: joinSectionsToBudget(moduleSummaries, overviewRoom),
-    });
+    // Every block shares one budget with the summaries, so a long edge list
+    // or project description cannot push the request past the window.
+    const systemPrompt = this.buildSystemPrompt(OVERVIEW_SYSTEM_PROMPT);
+    const prompt = fillTemplateWithinBudget(
+      OVERVIEW_USER_PROMPT,
+      {
+        PROJECT_INFO: clipToTokens(projectInfo, OVERVIEW_PROJECT_INFO_TOKENS),
+        MODULE_EDGES: { lines: edgeLines, max: OVERVIEW_EDGE_LIMIT },
+        TOP_PROCESSES: formatProcesses(topProcesses),
+        MODULE_SUMMARIES: { sections: moduleSummaries },
+      },
+      this.promptBudget(systemPrompt),
+    );
 
     const response = await this.invokeLLM(
       prompt,
-      this.buildSystemPrompt(OVERVIEW_SYSTEM_PROMPT),
+      systemPrompt,
       this.streamOpts('Generating overview', 88),
     );
 
