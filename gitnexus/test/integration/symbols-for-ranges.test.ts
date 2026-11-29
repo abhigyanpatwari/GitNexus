@@ -41,6 +41,7 @@ type Result = {
   side: string;
   symbols: {
     id: string;
+    type: string;
     filePath: string;
     startLine: number;
     endLine: number;
@@ -114,10 +115,11 @@ withTestLbugDB(
       expect(result.partial).toBeUndefined();
     });
 
-    it('maps ranges to symbols with 1-based spans, never a BasicBlock', () => {
+    it('maps ranges to symbols with their label as a string type and 1-based spans, never a BasicBlock', () => {
       expect(
         result.symbols.map((s) => ({
           id: s.id,
+          type: s.type,
           filePath: s.filePath,
           lines: [s.startLine, s.endLine],
           ranges: s.matchedRanges.map((m) => [m.index, m.overlapLines]),
@@ -126,6 +128,7 @@ withTestLbugDB(
       ).toEqual([
         {
           id: 'Class:src/lib/a.ts:C',
+          type: 'Class',
           filePath: 'src/lib/a.ts',
           lines: [1, 30],
           ranges: [[2, 1]],
@@ -133,6 +136,7 @@ withTestLbugDB(
         },
         {
           id: 'Method:src/lib/a.ts:C.run',
+          type: 'Method',
           filePath: 'src/lib/a.ts',
           lines: [3, 10],
           ranges: [
