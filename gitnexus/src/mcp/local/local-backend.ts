@@ -6995,10 +6995,6 @@ export class LocalBackend {
   }
 
   /**
-   * Detect changes — git-diff based impact analysis.
-   * Maps changed lines to indexed symbols, then finds affected processes.
-   */
-  /**
    * `symbols-for-ranges` (#1901): map caller-supplied line ranges to the
    * indexed symbols they overlap. The contract, line-base conversion and
    * matching rules live in `symbols-for-ranges.ts`; this method does the two
@@ -7110,6 +7106,10 @@ export class LocalBackend {
     };
   }
 
+  /**
+   * Detect changes — git-diff based impact analysis.
+   * Maps changed lines to indexed symbols, then finds affected processes.
+   */
   private async detectChanges(
     repo: RepoHandle,
     params: {
