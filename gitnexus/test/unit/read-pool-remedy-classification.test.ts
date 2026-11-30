@@ -80,7 +80,7 @@ import {
   maxDbSizeReachedRemedy,
   pastEofReadRemedy,
   keepPoolErrorAsIs,
-  readBufferPoolExhaustionRemedy,
+  getEffectiveBufferPoolSize,
   withReadBufferPoolRemedy,
   withWritableRecoveryPoolContext,
 } from '../../src/core/lbug/lbug-config.js';
@@ -597,15 +597,25 @@ describe('reader buffer-pool remedy keeps the error class', () => {
     vi.stubEnv('GITNEXUS_LBUG_BUFFER_POOL_SIZE', 'abc');
     const cap = _captureLogger();
     try {
-      expect(readBufferPoolExhaustionRemedy(ENGINE_TEXT)).toBeDefined();
-      const warnings = cap
-        .records()
-        .filter(
-          (r) =>
-            typeof r.msg === 'string' &&
-            r.msg.includes('Ignoring invalid GITNEXUS_LBUG_BUFFER_POOL_SIZE'),
-        );
-      expect(warnings).toHaveLength(0);
+      const invalidPoolWarnings = () =>
+        cap
+          .records()
+          .filter(
+            (record) =>
+              typeof record.msg === 'string' &&
+              record.msg.includes('Ignoring invalid GITNEXUS_LBUG_BUFFER_POOL_SIZE'),
+          );
+      getEffectiveBufferPoolSize('read');
+      expect(invalidPoolWarnings()).toHaveLength(1);
+
+      for (const operation of ['prepare', 'execute']) {
+        const cause = new Error(`${operation}: ${ENGINE_TEXT}`);
+        expect(withReadBufferPoolRemedy(cause)).toMatchObject({
+          cause,
+          message: expect.stringContaining('GITNEXUS_LBUG_BUFFER_POOL_SIZE'),
+        });
+      }
+      expect(invalidPoolWarnings()).toHaveLength(1);
     } finally {
       cap.restore();
     }
