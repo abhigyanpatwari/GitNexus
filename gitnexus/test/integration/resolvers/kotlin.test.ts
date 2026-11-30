@@ -3234,11 +3234,25 @@ describe('Kotlin same-package top-level function calls', () => {
     ]);
   });
 
-  it('uses the common import from Android build and test compilations', () => {
-    const shared = ['iosOnlyName → lib/src/commonMain/kotlin/fallback/Defaults.kt'];
-    expect(targetsOf('androidUnitLookup')).toEqual(shared);
-    expect(targetsOf('androidInstrumentedLookup')).toEqual(shared);
-    expect(targetsOf('androidDebugLookup')).toEqual(shared);
+  it.each([
+    ['androidUnitLookup', 'androidUnitTest'],
+    ['androidInstrumentedLookup', 'androidInstrumentedTest'],
+    ['androidDebugLookup', 'androidDebug'],
+  ])('resolves %s from %s to the public commonMain declaration', (caller, sourceSet) => {
+    const calls = getRelationships(result, 'CALLS').filter(({ source }) => source === caller);
+    expect(
+      calls.map(({ sourceFilePath, target, targetFilePath }) => [
+        sourceFilePath,
+        target,
+        targetFilePath,
+      ]),
+    ).toEqual([
+      [
+        `lib/src/${sourceSet}/kotlin/api/Lookup.kt`,
+        'iosOnlyName',
+        'lib/src/commonMain/kotlin/fallback/Defaults.kt',
+      ],
+    ]);
   });
 
   it('resolves internal functions only within their Gradle project', () => {
@@ -3378,5 +3392,76 @@ class WrongProjection : Mid<String>() {
         `Method:Valid.kt:Callbacks.select#2~Box<A>?,${callback}`,
       ]),
     ]);
+  });
+});
+
+describe('Kotlin constructor and same-named sibling functions', () => {
+  const fixture = useFixture('kotlin-type-function-arity', {
+    'src/main/kotlin/p/Types.kt': `package p
+class KotlinType
+class Configured(val key: String)
+class Variadic(val key: String)`,
+    'src/main/kotlin/p/Functions.kt': `package p
+fun KotlinType(required: Int): Int = required
+fun Configured(required: Int, optional: Int = 1): Int = required + optional
+fun Variadic(vararg values: Int): Int = values.size
+fun Positioned(prefix: String, vararg values: Int): Int = prefix.length + values.size
+fun NamedCase(vararg words: String): Int = words.size`,
+    'src/main/kotlin/p/Other.kt': `package p
+fun Variadic(text: String): Int = text.length
+fun Positioned(vararg values: Int): Int = values.size
+fun NamedCase(vararg values: Int): Int = values.size`,
+    'src/main/kotlin/p/Caller.kt': `package p
+fun emptyCtor() = KotlinType()
+fun oneArg() = KotlinType(2)
+fun useDefault() = Configured(1)
+fun useVararg() = Variadic(1, 2, 3)
+fun useSpread(xs: IntArray) = Variadic(*xs)
+fun useFixed() = Variadic("text")
+fun directSpread(xs: IntArray) = Positioned(*xs, 3)
+fun afterPrefix(xs: IntArray) = Positioned("x", *xs)
+fun namedSpread(xs: IntArray) = NamedCase(values = *xs)`,
+    'src/main/kotlin/stars/Caller.kt': `package stars
+import p.*
+fun starZero() = KotlinType()
+fun starOne() = KotlinType(2)`,
+    'src/main/kotlin/named/Caller.kt': `package named
+import p.KotlinType
+fun importedZero() = KotlinType()
+fun importedOne() = KotlinType(2)`,
+    'src/main/kotlin/alias/Caller.kt': `package alias
+import p.KotlinType as Factory
+fun aliasZero() = Factory()
+fun aliasOne() = Factory(2)`,
+  });
+
+  it('rejects an inapplicable package function and retains definite and optional-arity calls', () => {
+    const functions = getRelationships(fixture(), 'CALLS')
+      .filter(({ targetFilePath }) => targetFilePath === 'src/main/kotlin/p/Functions.kt')
+      .map(({ source, target }) => [source, target]);
+    const other = getRelationships(fixture(), 'CALLS')
+      .filter(({ targetFilePath }) => targetFilePath === 'src/main/kotlin/p/Other.kt')
+      .map(({ source, target }) => [source, target]);
+    expect(other).toHaveLength(3);
+    expect(other).toEqual(
+      expect.arrayContaining([
+        ['useFixed', 'Variadic'],
+        ['directSpread', 'Positioned'],
+        ['namedSpread', 'NamedCase'],
+      ]),
+    );
+    expect(functions).toHaveLength(8);
+    expect(functions).toEqual(
+      expect.arrayContaining([
+        ['oneArg', 'KotlinType'],
+        ['starOne', 'KotlinType'],
+        ['importedOne', 'KotlinType'],
+        ['aliasOne', 'KotlinType'],
+        ['useDefault', 'Configured'],
+        ['useVararg', 'Variadic'],
+        ['useSpread', 'Variadic'],
+        ['afterPrefix', 'Positioned'],
+      ]),
+    );
   });
 });
