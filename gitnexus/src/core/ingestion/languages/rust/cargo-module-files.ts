@@ -410,6 +410,12 @@ export function rustModuleFiles(
         unresolved = true;
         continue;
       }
+      // An unknown attribute (`expanded`) does not withdraw this membership:
+      // stable rustc refuses an attribute macro on an out-of-line `mod child;`
+      // (E0658, file modules in proc macro input are unstable), so what is left
+      // is `#[cfg_attr]`, tool or lint attributes, under which the file still
+      // belongs to the crate whenever the item exists. The attribute has
+      // already made this file opaque above.
       // Union conditional alternatives; shared membership must never be erased.
       // #[path] makes the loaded file own its containing directory, just like
       // a crate root; its children do NOT acquire the file stem as a prefix.

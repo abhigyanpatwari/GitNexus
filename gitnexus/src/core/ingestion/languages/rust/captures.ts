@@ -430,19 +430,35 @@ function bareTypeIdentifier(node: SyntaxNode): SyntaxNode | null {
 }
 
 function findEnclosingImpl(node: SyntaxNode): SyntaxNode | null {
-  let current: SyntaxNode | null = node.parent;
-  while (current !== null) {
-    if (current.type === 'impl_item') return current;
-    if (current.type === 'source_file' || current.type === 'mod_item') return null;
-    current = current.parent;
-  }
-  return null;
+  return findEnclosingAssociatedOwner(node, 'impl_item');
 }
 
 function findEnclosingTrait(node: SyntaxNode): SyntaxNode | null {
+  return findEnclosingAssociatedOwner(node, 'trait_item');
+}
+
+/**
+ * The `impl` or `trait` whose member holds `node`. An fn declared in another
+ * fn's body is an item of its own, not a member: it cannot name the outer
+ * `Self` (E0401), so it has no owner even inside an impl method.
+ */
+function findEnclosingAssociatedOwner(
+  node: SyntaxNode,
+  ownerType: 'impl_item' | 'trait_item',
+): SyntaxNode | null {
+  let fn: SyntaxNode | null = node.type === 'function_item' ? node : null;
   let current: SyntaxNode | null = node.parent;
   while (current !== null) {
-    if (current.type === 'trait_item') return current;
+    if (current.type === ownerType) {
+      const member = fn?.parent?.parent;
+      return fn === null || (member?.startIndex === current.startIndex && member.type === ownerType)
+        ? current
+        : null;
+    }
+    if (current.type === 'function_item') {
+      if (fn !== null) return null;
+      fn = current;
+    }
     if (current.type === 'source_file' || current.type === 'mod_item') return null;
     current = current.parent;
   }
@@ -484,12 +500,12 @@ function rustSlotType(
   while (t.startsWith('&')) t = t.slice(1).replace(/^\s*('\w+\s*)?(mut\s+)?/, '');
   // `impl Trait`, `dyn Trait` and a generic `T` each stand for many types.
   if (/^(impl|dyn)\b/.test(t) || typeParameters.has(t)) return '';
-  t = t.replace(/\s+/g, '');
+  t = t.replaceAll(/\s+/g, '');
   // `let x: _ = …` leaves the type to inference.
   if (t.length === 0 || t === '_') return '';
   if (/\bSelf\b/.test(t)) {
     if (selfType === undefined) return '';
-    t = t.replace(/\bSelf\b/g, selfType);
+    t = t.replaceAll(/\bSelf\b/g, selfType);
   }
   return t;
 }
@@ -511,7 +527,7 @@ function rustTypeParameters(fnNode: SyntaxNode, implNode: SyntaxNode | null): Se
 }
 
 function implSelfType(implNode: SyntaxNode | null): string | undefined {
-  const type = implNode?.childForFieldName('type')?.text.replace(/\s+/g, '');
+  const type = implNode?.childForFieldName('type')?.text.replaceAll(/\s+/g, '');
   return type === undefined || type.length === 0 ? undefined : type;
 }
 
@@ -542,6 +558,8 @@ interface RustFileTypeFacts {
   readonly variants: ReadonlyMap<string, ReadonlySet<string> | null>;
   /** `Type::fn` → return slot type; '' when unknown or two such fns disagree. */
   readonly returns: ReadonlyMap<string, string>;
+  /** Each block's `let` facts, by block start; filled on first use. */
+  readonly letsByBlock: Map<number, RustBlockLets>;
 }
 
 function collectRustFileTypeFacts(root: SyntaxNode): RustFileTypeFacts {
@@ -555,7 +573,7 @@ function collectRustFileTypeFacts(root: SyntaxNode): RustFileTypeFacts {
     if (node.type === 'source_file' || node.type === 'mod_item' || node.type === 'declaration_list')
       scan.push(...node.namedChildren);
   }
-  return { variants, returns };
+  return { variants, returns, letsByBlock: new Map() };
 }
 
 /** A non-generic enum's variant names; a second enum of the name records null. */
@@ -617,7 +635,7 @@ function rustPatternNames(pattern: SyntaxNode | null): string[] {
       names.push(node.text);
     const guard = node.type === 'match_pattern' ? node.childForFieldName('condition') : null;
     for (const child of node.namedChildren) {
-      if (guard === null || child.startIndex !== guard.startIndex) scan.push(child);
+      if (guard?.startIndex !== child.startIndex) scan.push(child);
     }
   }
   return names;
@@ -717,21 +735,56 @@ function computeRustArgumentTypes(
     generics: rustTypeParameters(fnNode, implNode),
     declared: new Map(),
   };
+  // Only names an argument reads need bindings: the `let`s that bind them,
+  // and those their values read in turn. Most calls read none.
+  const needed = new Set(args.namedChildren.flatMap(rustBindingReads));
+  if (needed.size > 0) declareBindingsAt(callNode, fnNode, scope, needed);
+  const types = args.namedChildren.map((arg) => rustExpressionSlotType(arg, scope));
+  return types.some((type) => type !== '') ? types : undefined;
+}
+
+/**
+ * Record in `scope` the types of the `needed` names at the call: the fn's
+ * typed parameters, then the bindings in scope, applied in source order as
+ * shadowing does (`let`s earlier in an enclosing block, binders around it).
+ */
+function declareBindingsAt(
+  callNode: SyntaxNode,
+  fnNode: SyntaxNode,
+  scope: RustArgumentScope,
+  needed: Set<string>,
+): void {
   for (const param of fnNode.childForFieldName('parameters')?.namedChildren ?? []) {
     const pattern = param.childForFieldName('pattern');
     if (param.type === 'parameter' && pattern?.type === 'identifier') {
       scope.declared.set(pattern.text, rustAnnotatedSlot(param.childForFieldName('type'), scope));
     }
   }
-  // Bindings in scope at the call, applied in source order as shadowing does:
-  // `let`s earlier in an enclosing block, and the binders around the call.
   const bindings: RustBinding[] = [];
   for (let node = callNode.parent; node !== null && node !== fnNode; node = node.parent) {
-    bindings.push(...rustBindersAround(node, callNode, scope));
+    bindings.push(...rustBindersAround(node, callNode, scope, needed));
   }
   for (const binding of bindings.sort((a, b) => a.at - b.at)) binding.apply();
-  const types = args.namedChildren.map((arg) => rustExpressionSlotType(arg, scope));
-  return types.some((type) => type !== '') ? types : undefined;
+}
+
+/**
+ * The binding `expr`'s slot type reads (`x`, `&x`, `x.clone()`), as
+ * {@link rustExpressionSlotType} does; none for any other expression.
+ */
+function rustBindingReads(expr: SyntaxNode | null): string[] {
+  while (expr?.type === 'reference_expression' || expr?.type === 'parenthesized_expression') {
+    expr =
+      expr.type === 'reference_expression'
+        ? expr.childForFieldName('value')
+        : (expr.namedChildren[0] ?? null);
+  }
+  if (expr?.type === 'identifier') return [expr.text];
+  const callee = expr?.type === 'call_expression' ? expr.childForFieldName('function') : null;
+  return callee?.type === 'field_expression' &&
+    callee.childForFieldName('field')?.text === 'clone' &&
+    expr?.childForFieldName('arguments')?.namedChildCount === 0
+    ? rustBindingReads(callee.childForFieldName('value'))
+    : [];
 }
 
 /** A binder at source offset `at`; `apply` records its names' types in scope order. */
@@ -764,12 +817,13 @@ function rustBindersAround(
   node: SyntaxNode,
   callNode: SyntaxNode,
   scope: RustArgumentScope,
+  needed: Set<string>,
 ): readonly RustBinding[] {
   const holdsCall = (part: SyntaxNode | null): boolean =>
     part !== null && part.startIndex <= callNode.startIndex && callNode.endIndex <= part.endIndex;
   switch (node.type) {
     case 'block':
-      return rustLetBindings(node, callNode, scope);
+      return rustLetBindings(node, callNode, scope, needed);
     case 'closure_expression':
       return rustClosureBindings(node, scope);
     case 'for_expression':
@@ -789,33 +843,93 @@ function rustBindersAround(
   }
 }
 
-/** `let`s of an enclosing block that end before the call. */
+/** A block's `let`s in source order, with what each binds and reads. */
+interface RustBlockLets {
+  readonly lets: readonly SyntaxNode[];
+  /** Name → ascending indices of the `let`s binding it. */
+  readonly byName: ReadonlyMap<string, readonly number[]>;
+  /** Per `let`: the bindings its type reads (none when annotated). */
+  readonly reads: readonly (readonly string[])[];
+}
+
+function rustBlockLets(block: SyntaxNode, facts: RustFileTypeFacts): RustBlockLets {
+  const cached = facts.letsByBlock.get(block.startIndex);
+  if (cached !== undefined) return cached;
+  const lets = block.namedChildren.filter((statement) => statement.type === 'let_declaration');
+  const byName = new Map<string, number[]>();
+  const reads = lets.map((statement, index) => {
+    for (const name of new Set(rustPatternNames(statement.childForFieldName('pattern')))) {
+      const indices = byName.get(name) ?? [];
+      indices.push(index);
+      byName.set(name, indices);
+    }
+    return statement.childForFieldName('type') === null
+      ? rustBindingReads(statement.childForFieldName('value'))
+      : [];
+  });
+  const entry = { lets, byName, reads };
+  facts.letsByBlock.set(block.startIndex, entry);
+  return entry;
+}
+
+/** How many of `values`, ascending by `key`, have a key below `limit`. */
+function countBelow<T>(values: readonly T[], limit: number, key: (value: T) => number): number {
+  let low = 0;
+  for (let high = values.length; low < high; ) {
+    const middle = (low + high) >>> 1;
+    if (key(values[middle]!) < limit) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+/**
+ * `let`s of an enclosing block that end before the call and bind a `needed`
+ * name, or a name one of those reads. Names no `let` here binds stay in
+ * `needed` for the enclosing blocks; the block's facts are collected once, so
+ * a block of n calls is no longer n² statement visits.
+ */
 function rustLetBindings(
   block: SyntaxNode,
   callNode: SyntaxNode,
   scope: RustArgumentScope,
+  needed: Set<string>,
 ): RustBinding[] {
-  const bindings: RustBinding[] = [];
-  for (const statement of block.namedChildren) {
-    if (statement.type !== 'let_declaration' || statement.endIndex > callNode.startIndex) continue;
-    const pattern = statement.childForFieldName('pattern');
-    if (pattern?.type !== 'identifier') {
-      bindings.push(rustUnknownBinding(statement.startIndex, pattern, scope));
+  const { lets, byName, reads } = rustBlockLets(block, scope.facts);
+  // Statements do not overlap, so the lets ending before the call are a prefix.
+  const before = countBelow(lets, callNode.startIndex + 1, (statement) => statement.endIndex);
+  const kept = new Set<number>();
+  const pending = [...needed].map((name) => ({ name, limit: before }));
+  needed.clear();
+  for (let item = pending.pop(); item !== undefined; item = pending.pop()) {
+    const indices = byName.get(item.name) ?? [];
+    const at = indices[countBelow(indices, item.limit, (index) => index) - 1];
+    if (at === undefined) {
+      needed.add(item.name);
       continue;
     }
-    // A `let` gets its annotation, else its value's type at that point.
-    const type = statement.childForFieldName('type');
-    const value = statement.childForFieldName('value');
-    bindings.push({
-      at: statement.startIndex,
-      apply: () =>
-        scope.declared.set(
-          pattern.text,
-          type === null ? rustExpressionSlotType(value, scope) : rustAnnotatedSlot(type, scope),
-        ),
-    });
+    if (kept.has(at)) continue;
+    kept.add(at);
+    for (const name of reads[at]!) pending.push({ name, limit: at });
   }
-  return bindings;
+  return [...kept].map((index) => rustLetBinding(lets[index]!, scope));
+}
+
+/** One `let`: its annotation, else its value's type at that point. */
+function rustLetBinding(statement: SyntaxNode, scope: RustArgumentScope): RustBinding {
+  const pattern = statement.childForFieldName('pattern');
+  if (pattern?.type !== 'identifier')
+    return rustUnknownBinding(statement.startIndex, pattern, scope);
+  const type = statement.childForFieldName('type');
+  const value = statement.childForFieldName('value');
+  return {
+    at: statement.startIndex,
+    apply: () =>
+      scope.declared.set(
+        pattern.text,
+        type === null ? rustExpressionSlotType(value, scope) : rustAnnotatedSlot(type, scope),
+      ),
+  };
 }
 
 /** A closure's parameters: typed when annotated, unknown otherwise. */

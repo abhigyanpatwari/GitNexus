@@ -3192,6 +3192,10 @@ pub mod menu;
 pub mod migrations;
 pub mod one_of;
 pub mod other;
+pub mod clock;
+pub mod describe;
+pub mod foreign;
+pub mod clock_user;
 mod private_helpers;
 use private_helpers::secret;
 pub mod spec;
@@ -3249,6 +3253,26 @@ impl ParsedMenu {
 `,
       // another crate's homonym must not compete for the impl
       'tests/decoy.rs': 'pub struct ParsedMenu;\n',
+      // a trait impl for a foreign type is not one for a local homonym
+      'src/clock.rs': `pub struct Duration;
+impl Duration { pub fn describe(&self) -> u32 { 0 } }
+pub struct PathBuf;
+impl PathBuf { pub fn describe(&self) -> u32 { 0 } }
+pub struct Gadget;
+`,
+      'src/describe.rs': 'pub trait Describe { fn describe(&self) -> u32; }\n',
+      'src/foreign.rs': `use std::time::Duration;
+use crate::describe::Describe;
+impl Describe for Duration { fn describe(&self) -> u32 { 1 } }
+impl Describe for std::path::PathBuf { fn describe(&self) -> u32 { 2 } }
+impl Describe for crate::clock::Gadget { fn describe(&self) -> u32 { 3 } }
+`,
+      'src/clock_user.rs': `use crate::clock::{Duration, Gadget, PathBuf};
+use crate::describe::Describe;
+pub fn local_duration(d: &Duration) -> u32 { d.describe() }
+pub fn local_path(p: &PathBuf) -> u32 { p.describe() }
+pub fn local_gadget(g: &Gadget) -> u32 { g.describe() }
+`,
       'src/help/mod.rs': `mod help_modules;
 pub use help_modules::HelpModules;
 pub(crate) use help_modules::help_modules;
@@ -3350,6 +3374,19 @@ pub fn via_crate_private_use() -> u32 { crate::secret() }
           .map((c) => `${c.targetFilePath}:${c.target}`),
       ),
     ]).toEqual([target]);
+  });
+
+  // `impl Describe for std::time::Duration` is not an impl for a local
+  // `Duration`: the local type's own method answers a call on it.
+  it.each([
+    ['local_duration', 'Function:src/clock.rs:Duration.describe#0'],
+    ['local_gadget', 'Function:src/foreign.rs:crate::clock::Gadget.describe#0'],
+  ])('gives a foreign-type impl no local owner: %s', (source, target) => {
+    expect(
+      getRelationships(result, 'CALLS')
+        .filter((c) => c.source === source)
+        .map((c) => c.rel.targetId),
+    ).toEqual([target]);
   });
 
   it('binds a `use` to the module fn, not a same-named method declared first', () => {
@@ -3574,7 +3611,16 @@ impl FileBasedMigrations {
       'Cargo.toml': '[workspace]\nmembers = ["migrations_lib", "decoy", "bench"]\n',
       'migrations_lib/Cargo.toml':
         '[package]\nname = "diesel_migrations"\nversion = "0.1.0"\nedition = "2021"\n',
-      'migrations_lib/src/lib.rs': library(1),
+      // Cargo records `api` in actual.rs; the undeclared api.rs is no module.
+      'migrations_lib/src/lib.rs': `${library(1)}#[path = "actual.rs"]\npub mod api;\n`,
+      'migrations_lib/src/actual.rs': `pub fn work() -> u32 { 1 }
+pub struct Thing;
+impl Thing { pub fn make() -> u32 { 1 } }
+`,
+      'migrations_lib/src/api.rs': `pub fn work() -> u32 { 2 }
+pub struct Thing;
+impl Thing { pub fn make() -> u32 { 2 } }
+`,
       'migrations_lib/src/file_based.rs': fileBased,
       'decoy/Cargo.toml': '[package]\nname = "decoy"\nversion = "0.1.0"\nedition = "2021"\n',
       'decoy/src/lib.rs': library(2),
@@ -3617,6 +3663,8 @@ pub fn crate_fn() -> u32 { diesel_migrations::helper() }
 pub fn crate_module_fn() -> u32 { diesel_migrations::inner::deep() }
 pub fn self_alias() -> u32 { api::local::deep() }
 pub fn not_a_dependency() -> u32 { decoy::helper() }
+pub fn path_module_fn() -> u32 { diesel_migrations::api::work() }
+pub fn path_module_type() -> u32 { diesel_migrations::api::Thing::make() }
 pub mod shadow;
 `,
       'bench/src/shadow.rs': `pub mod diesel_migrations {
@@ -3650,6 +3698,9 @@ pub fn local_first() -> u32 { diesel_migrations::helper() }
     ['self_alias', 'Function:bench/src/lib.rs:local.deep'],
     // a module in scope outranks the extern prelude
     ['local_first', 'Function:bench/src/shadow.rs:diesel_migrations.helper'],
+    // `#[path]` moves the module's file; the Cargo module tree knows where.
+    ['path_module_fn', 'Function:migrations_lib/src/actual.rs:work'],
+    ['path_module_type', 'Function:migrations_lib/src/actual.rs:Thing.make#0'],
   ])('resolves %s to %s', (source, target) => {
     expect(calls(source)).toEqual([target]);
   });

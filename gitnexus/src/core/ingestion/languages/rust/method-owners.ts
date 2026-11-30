@@ -5,6 +5,7 @@ import {
   tagNamespacePrefixes,
 } from '../../scope-resolution/scope/walkers.js';
 import { rustFilesKnownToShareTarget } from './cargo-targets.js';
+import { resolveRustImportTarget } from './import-target.js';
 import { withoutTypeArguments } from './simple-hooks.js';
 
 /**
@@ -63,12 +64,22 @@ export function populateRustWorkspaceOwners(
         addModuleLevelTypes(scope, parsed.filePath, typesByName);
     }
   }
+  const context: OwnerContext = {
+    config: ctx.resolutionConfig,
+    parsedFiles,
+    allFilePaths: new Set(parsedFiles.map((parsed) => parsed.filePath)),
+  };
   for (const parsed of parsedFiles) {
     for (const scope of parsed.scopes) {
-      if (scope.kind === 'Function')
-        attachWorkspaceOwner(scope, parsed.filePath, typesByName, ctx.resolutionConfig);
+      if (scope.kind === 'Function') attachWorkspaceOwner(scope, parsed, typesByName, context);
     }
   }
+}
+
+interface OwnerContext {
+  readonly config: unknown;
+  readonly parsedFiles: readonly ParsedFile[];
+  readonly allFilePaths: ReadonlySet<string>;
 }
 
 interface WorkspaceType {
@@ -97,16 +108,17 @@ function addModuleLevelTypes(
 /** Gives a method scope's ownerless methods the one workspace type its impl names. */
 function attachWorkspaceOwner(
   scope: RustScope,
-  file: string,
+  parsed: ParsedFile,
   typesByName: ReadonlyMap<string, readonly WorkspaceType[]>,
-  config: unknown,
+  context: OwnerContext,
 ): void {
   const methods = scope.ownedDefs.filter((d) => d.type === 'Method' && d.ownerId === undefined);
-  const name = methods.length === 0 ? undefined : implTypeName(scope);
-  if (!name) return;
+  const path = methods.length === 0 ? [] : implTypePath(scope);
+  const name = path.at(-1);
+  if (!name || !mayNameWorkspaceType(path, parsed, context)) return;
   const owners = new Set(
     (typesByName.get(name) ?? [])
-      .filter((type) => rustFilesKnownToShareTarget(config, file, type.file))
+      .filter((type) => rustFilesKnownToShareTarget(context.config, parsed.filePath, type.file))
       .map((type) => type.nodeId),
   );
   if (owners.size !== 1) return;
@@ -114,12 +126,53 @@ function attachWorkspaceOwner(
   for (const def of methods) (def as { ownerId?: string }).ownerId = ownerId;
 }
 
-/** The simple type name of a method scope's `self` receiver (`a::Foo<T>` → `Foo`). */
-function implTypeName(scope: RustScope): string | undefined {
-  const receiver = [...scope.typeBindings.values()].find((tb) => tb.source === 'self')?.rawName;
-  return receiver === undefined
-    ? undefined
-    : withoutTypeArguments(receiver).split('::').pop()?.trim();
+/** The path of a method scope's `self` receiver type (`a::Foo<T>` → `a`, `Foo`). */
+function implTypePath(scope: RustScope): readonly string[] {
+  const binding = [...scope.typeBindings.values()].find((tb) => tb.source === 'self');
+  // `rawName` keeps only the last segment; the written path says whose type it is.
+  const receiver = binding?.declaredSpelling ?? binding?.rawName;
+  if (receiver === undefined) return [];
+  return withoutTypeArguments(receiver)
+    .split('::')
+    .map((segment) => segment.trim())
+    .filter(Boolean);
+}
+
+/**
+ * Can an impl's receiver path name a type of this workspace? A trait impl may
+ * target a foreign type (`impl Local for std::time::Duration`), and a
+ * same-named local type must not collect its methods. A path's head is in
+ * scope as `crate`/`self`/`super`, a module declared in the file, a `use`, or
+ * else an extern crate; a bare name is local unless a `use` brings it in. A
+ * `use` that resolves to no workspace file names a foreign item.
+ */
+function mayNameWorkspaceType(
+  path: readonly string[],
+  parsed: ParsedFile,
+  context: OwnerContext,
+): boolean {
+  const head = path[0]!;
+  if (path.length > 1 && ['crate', 'self', 'super', '$crate'].includes(head)) return true;
+  const uses = parsed.parsedImports.filter(
+    (imported) =>
+      imported.kind !== 'wildcard' && 'localName' in imported && imported.localName === head,
+  );
+  if (uses.length > 0) {
+    return uses.some(
+      (imported) =>
+        resolveRustImportTarget(
+          imported.targetRaw ?? '',
+          parsed.filePath,
+          context.allFilePaths,
+          context.config,
+          { parsedFiles: context.parsedFiles, parsedImport: imported },
+        ) !== null,
+    );
+  }
+  if (path.length === 1) return true;
+  return parsed.localDefs.some(
+    (def) => def.type === 'Namespace' && def.qualifiedName?.split('.').pop() === head,
+  );
 }
 
 function populateRustImplOwners(parsed: ParsedFile): void {

@@ -54,7 +54,7 @@ import {
   type RustModule,
   type RustModuleIndex,
 } from './module-path.js';
-import { rustCargoExternRoots } from './cargo-targets.js';
+import { rustCargoExternRoots, rustCargoModuleLocations } from './cargo-targets.js';
 
 /**
  * Per-run memo of the crate-root index, keyed by the file set it was built from.
@@ -157,7 +157,12 @@ export function resolveRustQualifiedFreeCall(
     resolutionConfig,
   );
   if (crate !== undefined)
-    return resolveInCrate(site, crate, qualifier.slice(1), scopes, workspaceIndex, index);
+    return resolveInCrate(site, crate, qualifier.slice(1), {
+      scopes,
+      workspaceIndex,
+      index,
+      resolutionConfig,
+    });
   const pass = passIndexFor(workspaceIndex, index, scopes);
   // A `use crate::modx as rp;` alias is a module name only in this file, so the
   // workspace-wide filter cannot know it; candidate 2 resolves it.
@@ -250,14 +255,14 @@ function externCrateModule(
   scopes: ScopeResolutionIndexes,
   index: RustModuleIndex,
   resolutionConfig: unknown,
-): RustModule | undefined {
+): (RustModule & { readonly rootFile: string }) | undefined {
   if (head === undefined) return undefined;
   const [root, ...others] = rustCargoExternRoots(resolutionConfig, callerParsed.filePath, head);
   if (root === undefined || others.length > 0) return undefined;
   if (lookupNameClaim(inScope, head, scopes, { purpose: 'type' }).status !== 'absent')
     return undefined;
   const module = moduleOfFile(root, index);
-  return module?.segments.length === 0 ? module : undefined;
+  return module?.segments.length === 0 ? { ...module, rootFile: root } : undefined;
 }
 
 /** `dep::m::f()` or `dep::m::Type::f()`, read below the dependency's root module. */
@@ -267,26 +272,58 @@ function resolveInCrate(
     readonly arity?: number;
     readonly argumentTypes?: readonly string[];
   },
-  crate: RustModule,
+  crate: RustModule & { readonly rootFile: string },
   path: readonly string[],
-  scopes: ScopeResolutionIndexes,
-  workspaceIndex: WorkspaceResolutionIndex,
-  index: RustModuleIndex,
+  context: {
+    readonly scopes: ScopeResolutionIndexes;
+    readonly workspaceIndex: WorkspaceResolutionIndex;
+    readonly index: RustModuleIndex;
+    readonly resolutionConfig: unknown;
+  },
 ): SymbolDefinition | undefined {
-  const module = { crateRoot: crate.crateRoot, segments: [...path] };
-  const member =
-    findMemberInModule(module, site.name, scopes, workspaceIndex, index) ??
-    findReexportedMember(module, site.name, scopes, workspaceIndex, index);
+  const { scopes, workspaceIndex, index } = context;
+  const member = onlyOne(
+    crateModules(crate, path, context).map(
+      (module) =>
+        findMemberInModule(module, site.name, scopes, workspaceIndex, index) ??
+        findReexportedMember(module, site.name, scopes, workspaceIndex, index),
+    ),
+  );
   const typeName = path.at(-1);
   if (member !== undefined || typeName === undefined) return member;
-  const owner = typeInModule(
-    { crateRoot: crate.crateRoot, segments: path.slice(0, -1) },
-    typeName,
-    scopes,
-    workspaceIndex,
-    index,
+  const owner = onlyOne(
+    crateModules(crate, path.slice(0, -1), context).map((module) =>
+      typeInModule(module, typeName, scopes, workspaceIndex, index),
+    ),
   );
   return owner === undefined ? undefined : associatedMember(owner, site, scopes);
+}
+
+/**
+ * The modules `path` names below a dependency's root. Cargo's module tree
+ * decides where it records them (`#[path = "actual.rs"] pub mod api;` lives
+ * in `actual.rs`, not a stray `api.rs`); the file layout answers only where
+ * Cargo cannot.
+ */
+function crateModules(
+  crate: RustModule & { readonly rootFile: string },
+  path: readonly string[],
+  context: { readonly index: RustModuleIndex; readonly resolutionConfig: unknown },
+): readonly RustModule[] {
+  const located = rustCargoModuleLocations(context.resolutionConfig, crate.rootFile, path);
+  if (located === undefined) return [{ crateRoot: crate.crateRoot, segments: [...path] }];
+  return located.flatMap((location) => {
+    const fileModule = moduleOfFile(location.file, context.index);
+    if (fileModule === undefined) return [];
+    const inner = location.module === '' ? [] : location.module.split('::');
+    return [{ crateRoot: fileModule.crateRoot, segments: [...fileModule.segments, ...inner] }];
+  });
+}
+
+/** The one distinct answer among `hits`; undefined when none or several. */
+function onlyOne<T>(hits: readonly (T | undefined)[]): T | undefined {
+  const found = [...new Set(hits.filter((hit): hit is T => hit !== undefined))];
+  return found.length === 1 ? found[0] : undefined;
 }
 
 /**
@@ -389,7 +426,7 @@ function associatedMember(
   const members: SymbolDefinition[] = [];
   for (const defId of scopes.qualifiedNames.get(site.name)) {
     const def = scopes.defs.get(defId);
-    if (def !== undefined && def.ownerId === owner.nodeId && isOverloadableCallable(def.type)) {
+    if (def?.ownerId === owner.nodeId && isOverloadableCallable(def.type)) {
       members.push(def);
     }
   }

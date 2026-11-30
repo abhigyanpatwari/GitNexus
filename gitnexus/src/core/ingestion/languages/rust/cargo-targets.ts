@@ -220,15 +220,44 @@ export function rustCargoImportedModules(
       }
     }
   }
+  return walkCargoModules(config, locations, parts);
+}
+
+/**
+ * The modules `path` names below `rootFile`, a Cargo target root, as Cargo's
+ * module tree declares them (`#[path]` included); undefined without that proof.
+ */
+export function rustCargoModuleLocations(
+  config: unknown,
+  rootFile: string,
+  path: readonly string[],
+): readonly RustModuleLocation[] | undefined {
+  if (!(config instanceof RustCargoTargets)) return undefined;
+  if (config.targetsByFile.get(rootFile)?.has(rootFile) !== true) return undefined;
+  return walkCargoModules(config, [{ file: rootFile, module: '' }], path);
+}
+
+/**
+ * Follow `parts` down Cargo's module tree from `start`. A module whose file
+ * holds unknown expansions may declare children no parse sees, so a missing
+ * child there is unknown, not absent, even where another location has it.
+ */
+function walkCargoModules(
+  config: RustCargoTargets,
+  start: readonly RustModuleLocation[],
+  parts: readonly string[],
+): readonly RustModuleLocation[] | undefined {
+  let locations = start;
   for (const part of parts) {
-    const next = locations.flatMap(
-      (location) =>
+    const next: RustModuleLocation[] = [];
+    for (const location of locations) {
+      const children =
         config.moduleChildren.get(
           moduleKey(location.file, [location.module, part].filter(Boolean).join('::')),
-        ) ?? [],
-    );
-    if (next.length === 0 && locations.some((location) => config.opaqueFiles.has(location.file)))
-      return undefined;
+        ) ?? [];
+      if (children.length === 0 && config.opaqueFiles.has(location.file)) return undefined;
+      next.push(...children);
+    }
     locations = next;
   }
   return [

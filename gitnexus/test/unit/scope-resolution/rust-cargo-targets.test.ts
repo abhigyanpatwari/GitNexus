@@ -7,6 +7,7 @@ import {
   loadRustCargoTargets,
   rustCargoExternRoots,
   rustCargoImportedModules,
+  rustCargoModuleLocations,
   rustFilesShareCargoTarget,
   rustImportNamesCargoRoot,
   rustUsesRelativeImportPaths,
@@ -320,6 +321,40 @@ describe('Rust module membership', () => {
     expect(
       rustCargoImportedModules(config, 'src/lib.rs', ['crate', 'child', 'absent'], '', false),
     ).toEqual([]);
+  });
+
+  it('is unknown where any target holding the path may hide the module', async () => {
+    const dir = fixture({
+      'Cargo.toml': PACKAGE,
+      'src/lib.rs': 'mod shared; mod util;',
+      'src/main.rs': 'lazy_static! {} mod shared; fn main() {}',
+      'src/shared.rs': '',
+      'src/util.rs': '',
+    });
+    const config = await loadRustCargoTargets(dir);
+    // lib.rs declares util; main.rs may declare its own through the macro.
+    expect(
+      rustCargoImportedModules(config, 'src/shared.rs', ['crate', 'util'], '', false),
+    ).toBeUndefined();
+  });
+
+  it('locates a dependency module where Cargo records it, `#[path]` included', async () => {
+    const dir = fixture({
+      'Cargo.toml': PACKAGE,
+      'src/lib.rs': '#[path = "actual.rs"] pub mod api; pub mod plain { pub mod inner {} }',
+      'src/actual.rs': '',
+      'src/api.rs': '',
+    });
+    const config = await loadRustCargoTargets(dir);
+    expect(rustCargoModuleLocations(config, 'src/lib.rs', ['api'])).toEqual([
+      { file: 'src/actual.rs', module: '' },
+    ]);
+    expect(rustCargoModuleLocations(config, 'src/lib.rs', ['plain', 'inner'])).toEqual([
+      { file: 'src/lib.rs', module: 'plain::inner' },
+    ]);
+    expect(rustCargoModuleLocations(config, 'src/lib.rs', ['absent'])).toEqual([]);
+    // Only a target root anchors the walk.
+    expect(rustCargoModuleLocations(config, 'src/actual.rs', [])).toBeUndefined();
   });
 
   it('does not assume a child-module macro is std when its parent shadows that name', async () => {
