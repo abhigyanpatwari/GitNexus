@@ -1225,16 +1225,20 @@ function getCodexMcpTomlSection(entry: ReturnType<typeof getMcpEntry>): string {
 
 function isWindowsCodexLauncher(command: string): boolean {
   if (!runningUnderWsl()) return false;
-  let launcher = command;
-  if (command === 'gitnexus') {
+  if (command !== 'gitnexus') return path.isAbsolute(command) && hasWindowsNativeAddon(command);
+
+  // Inspect the first executable Codex would find, without running a PATH helper.
+  for (const directory of process.env.PATH?.split(path.delimiter) ?? []) {
+    const candidate = path.resolve(directory, command);
     try {
-      launcher = execFileSync('which', ['gitnexus'], { encoding: 'utf8', timeout: 5000 }).trim();
+      if (!fsSync.statSync(candidate).isFile()) continue;
+      fsSync.accessSync(candidate, fsSync.constants.X_OK);
     } catch {
-      // PATH can change between discovery and the CLI fallback.
-      return false;
+      continue;
     }
+    return hasWindowsNativeAddon(candidate);
   }
-  return path.isAbsolute(launcher) && hasWindowsNativeAddon(launcher);
+  return false;
 }
 
 /**
