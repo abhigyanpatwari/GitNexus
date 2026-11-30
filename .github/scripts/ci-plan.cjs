@@ -10,7 +10,7 @@ const checks = {
   eval: ['tests / eval / locked pytest'],
   docker: [coverage],
   browser: ['e2e / e2e (chromium)'],
-  abi: ['ubuntu-latest', 'windows-latest', 'macos-latest'].map(
+  abi: ['ubuntu-latest', 'windows-latest', 'macos-26'].map(
     (os) => `tests / tree-sitter ABI (${os})`,
   ),
   conformance: [
