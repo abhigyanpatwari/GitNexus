@@ -1,4 +1,5 @@
 import { describe, it, expect } from 'vitest';
+import { spawnSync } from 'child_process';
 import os from 'os';
 import path from 'path';
 import fs from 'fs/promises';
@@ -9,6 +10,14 @@ import {
   prepareLbugNativeBinary,
   windowsInstallShadowMessage,
 } from '../../src/core/lbug/native-check.js';
+
+// Checked on its own so a skip never depends on what checkLbugNative returned.
+// Same command shape and env as the load probe in native-check.ts.
+const canSpawnNodeChild =
+  spawnSync(process.execPath, ['-e', ''], {
+    stdio: 'ignore',
+    env: { ...process.env, ELECTRON_RUN_AS_NODE: '1' },
+  }).status === 0;
 
 describe('checkLbugNative', () => {
   it('returns ok:true when the real @ladybugdb/core binary is present', () => {
@@ -511,34 +520,35 @@ describe('checkLbugNative', () => {
     },
   );
 
-  it('checkLbugNative explains a Windows lbugjs.node instead of prescribing a reinstall', async (ctx) => {
-    // Real probe, real Node: a PE file fails dlopen ("invalid ELF header" on Linux),
-    // which is exactly what the shadowed Windows install hits under WSL.
-    const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbug-check-shadow-'));
-    try {
-      await fs.writeFile(path.join(tmpDir, 'lbugjs.node'), PE_BYTES);
-      await fs.writeFile(path.join(tmpDir, 'install.js'), '');
+  it.skipIf(!canSpawnNodeChild)(
+    'checkLbugNative explains a Windows lbugjs.node instead of prescribing a reinstall',
+    async () => {
+      // Real probe, real Node: a PE file fails dlopen ("invalid ELF header" on Linux),
+      // which is exactly what the shadowed Windows install hits under WSL.
+      const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbug-check-shadow-'));
+      try {
+        await fs.writeFile(path.join(tmpDir, 'lbugjs.node'), PE_BYTES);
+        await fs.writeFile(path.join(tmpDir, 'install.js'), '');
 
-      const result = checkLbugNative(tmpDir);
-      // A PE file never loads, so ok:true only means the probe could not spawn (sandbox).
-      if (result.ok) ctx.skip('load probe could not spawn a child process');
+        const result = checkLbugNative(tmpDir);
 
-      expect(result.ok).toBe(false);
-      expect(result.kind).toBe('load_failed');
-      expect(result.message).toContain('failed to load');
-      if (process.platform === 'linux') {
-        expect(result.message).toContain('is a Windows build');
-        expect(result.message).not.toContain('install.js');
-        expect(result.message).not.toContain('To repair:');
-      } else {
-        // Elsewhere a PE file is not this failure class: keep the generic advice.
-        expect(result.message).not.toContain('is a Windows build');
-        expect(result.message).toContain('install.js');
+        expect(result.ok).toBe(false);
+        expect(result.kind).toBe('load_failed');
+        expect(result.message).toContain('failed to load');
+        if (process.platform === 'linux') {
+          expect(result.message).toContain('is a Windows build');
+          expect(result.message).not.toContain('install.js');
+          expect(result.message).not.toContain('To repair:');
+        } else {
+          // Elsewhere a PE file is not this failure class: keep the generic advice.
+          expect(result.message).not.toContain('is a Windows build');
+          expect(result.message).toContain('install.js');
+        }
+      } finally {
+        await fs.rm(tmpDir, { recursive: true, force: true });
       }
-    } finally {
-      await fs.rm(tmpDir, { recursive: true, force: true });
-    }
-  });
+    },
+  );
 
   it('returns ok:true when the load probe cannot be spawned (inconclusive, not a broken binary)', async () => {
     // The binary is present, but the child probe cannot launch — a sandbox that
