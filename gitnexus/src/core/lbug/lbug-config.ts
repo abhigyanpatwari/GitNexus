@@ -723,6 +723,20 @@ export const keepPoolErrorAsIs = <T>(err: T): T => {
 export const isPoolErrorSettled = (err: unknown): boolean =>
   canMarkPoolError(err) && settledPoolErrors.has(err);
 
+/** Use an explicit formatter when an error has no diagnostic message of its own. */
+function customDiagnosticText(err: object): string {
+  const formatter = err.toString;
+  if (
+    typeof formatter !== 'function' ||
+    formatter === Object.prototype.toString ||
+    formatter === Function.prototype.toString
+  ) {
+    return '';
+  }
+  const formatted: unknown = Reflect.apply(formatter, err, []);
+  return typeof formatted === 'string' ? formatted : '';
+}
+
 /**
  * Message text of a thrown value: an Error's message, a plain object's string
  * `message`, a string itself, or a number, boolean or bigint as text. An object
@@ -738,15 +752,7 @@ export const thrownMessage = (err: unknown): string => {
   try {
     const { message } = err as { message?: unknown };
     if (typeof message === 'string') return message;
-    const formatter = err.toString;
-    if (
-      typeof formatter === 'function' &&
-      formatter !== Object.prototype.toString &&
-      formatter !== Function.prototype.toString
-    ) {
-      const formatted: unknown = Reflect.apply(formatter, err, []);
-      if (typeof formatted === 'string') return formatted;
-    }
+    return customDiagnosticText(err);
   } catch {
     // A diagnostic getter or formatter must not replace the original failure.
   }
@@ -1136,7 +1142,22 @@ export async function drainLbugResourceReleases(): Promise<void> {
 export const isDbBusyError = (err: unknown): boolean => {
   let msg: string;
   try {
-    msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+    const diagnostic = err instanceof Error ? err.message : err;
+    if (typeof diagnostic === 'string' || typeof diagnostic === 'symbol') {
+      msg = diagnostic.toString().toLowerCase();
+    } else if (canMarkPoolError(diagnostic)) {
+      // A plain object's message has never been evidence of lock contention.
+      // Only an explicit string conversion may describe a lock here.
+      const toPrimitive: unknown = Reflect.get(diagnostic, Symbol.toPrimitive);
+      const formatted: unknown =
+        typeof toPrimitive === 'function'
+          ? Reflect.apply(toPrimitive, diagnostic, ['string'])
+          : customDiagnosticText(diagnostic);
+      if (typeof formatted !== 'string') return false;
+      msg = formatted.toLowerCase();
+    } else {
+      return false;
+    }
   } catch {
     // A diagnostic that cannot be formatted provides no evidence to retry.
     return false;
