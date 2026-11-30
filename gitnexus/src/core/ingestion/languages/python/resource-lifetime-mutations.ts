@@ -7,7 +7,7 @@ import {
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
-import { pythonAttributeAccessKinds } from './attribute-references.js';
+import { isPythonSubscriptWrite, pythonAttributeAccessKinds } from './attribute-references.js';
 import { pythonStringLiteral } from './string-literal.js';
 
 type Value =
@@ -118,11 +118,48 @@ function recordAttributeWrite(node: SyntaxNode, record: RecordWrite) {
     record(node.childForFieldName('object'), member);
 }
 
-function unparenthesizedArgument(node: SyntaxNode | undefined): SyntaxNode | undefined {
+function unparenthesized(node: SyntaxNode | null | undefined): SyntaxNode | undefined {
   while (node?.type === 'parenthesized_expression' && !node.hasError) {
     node = node.namedChildren.find((child) => child.type !== 'comment');
   }
-  return node;
+  return node ?? undefined;
+}
+
+const nonStringKeys = new Set([
+  'integer',
+  'float',
+  'true',
+  'false',
+  'none',
+  'ellipsis',
+  'tuple',
+  'list',
+  'set',
+  'dictionary',
+  'slice',
+]);
+
+/** Instance dictionary entries shadow ordinary methods only under a matching string key. */
+function recordDictionaryWrite(node: SyntaxNode, record: RecordWrite) {
+  const dictionary = unparenthesized(node.childForFieldName('value'));
+  if (
+    dictionary?.type !== 'attribute' ||
+    dictionary.childForFieldName('attribute')?.text !== '__dict__'
+  )
+    return;
+  if (!isPythonSubscriptWrite(node)) return;
+  const key = unparenthesized(node.childForFieldName('subscript'));
+  // A comma in a subscription packs a tuple, even with a single key.
+  if (!key || nonStringKeys.has(key.type) || node.children.some((child) => child.type === ','))
+    return;
+  if (
+    (key.type === 'string' || key.type === 'concatenated_string') &&
+    /^(?:b|br|rb)['"]/i.test(key.text)
+  )
+    return;
+  const method = pythonStringLiteral(key);
+  if (method !== undefined && method !== 'close' && method !== 'aclose') return;
+  record(unparenthesized(dictionary.childForFieldName('object')) ?? null, method);
 }
 
 // A literal tuple/list unpacks positionally. An opaque star makes its own
@@ -139,12 +176,10 @@ function mutationArguments(args: SyntaxNode): (SyntaxNode | null)[] {
     )
       continue;
     if (arg.type !== 'list_splat') {
-      prefix.push(unparenthesizedArgument(arg) ?? null);
+      prefix.push(unparenthesized(arg) ?? null);
       continue;
     }
-    const unpacked = unparenthesizedArgument(
-      arg.namedChildren.find((child) => child.type !== 'comment'),
-    );
+    const unpacked = unparenthesized(arg.namedChildren.find((child) => child.type !== 'comment'));
     if (unpacked?.type !== 'tuple' && unpacked?.type !== 'list') {
       prefix.push(null);
       break;
@@ -194,8 +229,9 @@ export function pythonCleanupWrites(root: SyntaxNode): CleanupWrites | undefined
     if (method === '*' || method === 'close' || method === 'aclose')
       writes.push({ method, receiver: value(receiver), ...(callee && { callee }) });
   };
-  for (const node of root.descendantsOfType(['attribute', 'call'])) {
+  for (const node of root.descendantsOfType(['attribute', 'call', 'subscript'])) {
     if (node.type === 'attribute') recordAttributeWrite(node, record);
+    else if (node.type === 'subscript') recordDictionaryWrite(node, record);
     else recordMutatorCall(node, names, record);
   }
   if (!writes.length) return;
