@@ -347,8 +347,8 @@ const resolveCheckpointThreshold = (): number => {
  * RAM) bounds sub-2.5-GiB machines and containers. The 64 MiB floor only
  * keeps the bound from collapsing on tiny machines; it is not enough to open
  * a real index (measured on Linux and macOS: an 82 MiB index needs about
- * 96 MiB, a 1 GiB index about 192 MiB). The hintless read-only default is
- * further kept under the read query memory budget (defaultReadPoolBytes).
+ * 96 MiB, a 1 GiB index about 192 MiB). The hintless read-only default also
+ * accounts for the query memory budget, subject to the same 64 MiB floor.
  */
 const DEFAULT_BUFFER_POOL_CAP = 2 * 1024 * 1024 * 1024;
 const BUFFER_POOL_FLOOR = 64 * 1024 * 1024;
@@ -460,8 +460,8 @@ export type BufferPoolAccess = 'read' | 'write';
  * sized from effective RAM (a real cgroup limit when it is smaller than
  * physical RAM), so a process in a small container on a large node does not
  * get a pool sized for the node. Writable opens get the #2557 bound. Read-only
- * opens are further kept under the read query memory budget
- * (`GITNEXUS_QUERY_MAX_RSS_MB`). Deliberately UNSCALED (#2557): the pool grows
+ * pools reserve headroom in the read query budget (`GITNEXUS_QUERY_MAX_RSS_MB`)
+ * down to the 64 MiB pool floor. Deliberately UNSCALED (#2557): the pool grows
  * on demand up to its size, so a page-size-scaled default would let a
  * long-lived `gitnexus mcp` on a 16 KiB/64 KiB host grow to 80% of RAM — the
  * exact OOM exposure the 2 GiB cap was added to remove.
@@ -681,8 +681,8 @@ export const bufferPoolExhaustionRemedy = (
 /**
  * Remedy for buffer-pool exhaustion on a hintless read-only open or query, or
  * undefined when `message` is not that class. The pool also bounds the memory
- * one open or query can use, and the read-only default is kept under the read
- * query memory budget, so a large query can fill it. Concurrent reads share
+ * one open or query can use. A large query can fill the read-only pool,
+ * whose budget-based default has a 64 MiB floor. Concurrent reads share
  * the pool, so a retry can succeed once they finish. Callers with an explicit
  * pool reservation must not use it: the env knob it names does not resize
  * those pools.
@@ -707,37 +707,59 @@ export const readBufferPoolExhaustionRemedy = (message: string): string | undefi
 // wrapped and ones from another pool, such as a writable WAL recovery.
 const settledPoolErrors = new WeakSet<object>();
 
+const canMarkPoolError = (err: unknown): err is object =>
+  (typeof err === 'object' && err !== null) || typeof err === 'function';
+
 /**
  * Mark `err` so withReadBufferPoolRemedy leaves it as it is. Used for pools
  * with an explicit reservation, whose size the env knob in the remedy does not
  * change, so an outer read-only wrapper does not add the remedy either.
  */
 export const keepPoolErrorAsIs = <T>(err: T): T => {
-  if (typeof err === 'object' && err !== null) settledPoolErrors.add(err);
+  if (canMarkPoolError(err)) settledPoolErrors.add(err);
   return err;
 };
 
 export const isPoolErrorSettled = (err: unknown): boolean =>
-  typeof err === 'object' && err !== null && settledPoolErrors.has(err);
+  canMarkPoolError(err) && settledPoolErrors.has(err);
 
 /**
  * Message text of a thrown value: an Error's message, a plain object's string
  * `message`, a string itself, or a number, boolean or bigint as text. An object
- * without a string `message`, null, undefined and a symbol give '': none of
- * them can carry an exhaustion message, so they match no message classifier.
+ * may supply a diagnostic through its own formatter. Values without diagnostic
+ * text give '' and match no message classifier.
  */
-const thrownMessage = (err: unknown): string => {
-  if (err instanceof Error) return err.message;
+export const thrownMessage = (err: unknown): string => {
   if (typeof err === 'string') return err;
   if (typeof err === 'number' || typeof err === 'boolean' || typeof err === 'bigint') {
     return String(err);
   }
-  if ((typeof err === 'object' && err !== null) || typeof err === 'function') {
+  if (!canMarkPoolError(err)) return '';
+  try {
     const { message } = err as { message?: unknown };
-    return typeof message === 'string' ? message : '';
+    if (typeof message === 'string') return message;
+    const formatter = err.toString;
+    if (
+      typeof formatter === 'function' &&
+      formatter !== Object.prototype.toString &&
+      formatter !== Function.prototype.toString
+    ) {
+      const formatted: unknown = Reflect.apply(formatter, err, []);
+      if (typeof formatted === 'string') return formatted;
+    }
+  } catch {
+    // A diagnostic getter or formatter must not replace the original failure.
   }
   return '';
 };
+
+/** A primitive exhaustion diagnostic needs an object to carry its reservation marker. */
+export const withReservedPoolError = (err: unknown): unknown =>
+  keepPoolErrorAsIs(
+    typeof err === 'string' && BUFFER_POOL_EXHAUSTION_RE.test(err)
+      ? new Error(err, { cause: err })
+      : err,
+  );
 
 /** Preserve native exhaustion text and cause from the temporary writable WAL recovery. */
 export const withWritableRecoveryPoolContext = (err: unknown): unknown => {
@@ -1112,7 +1134,13 @@ export async function drainLbugResourceReleases(): Promise<void> {
  * import directly from this module — no re-export to keep in sync.
  */
 export const isDbBusyError = (err: unknown): boolean => {
-  const msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  let msg: string;
+  try {
+    msg = (err instanceof Error ? err.message : String(err)).toLowerCase();
+  } catch {
+    // A diagnostic that cannot be formatted provides no evidence to retry.
+    return false;
+  }
   // `lock` already subsumes `could not set lock`; the broader term is kept
   // because graph-DB transient errors include "deadlock", "lock contention",
   // and the LadybugDB native module's "could not set lock on file" — all of
