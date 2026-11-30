@@ -46,7 +46,7 @@ import {
   type JobProgress,
   type SearchOptions,
 } from '../services/backend-client';
-import { ERROR_RESET_DELAY_MS, QUERY_READINESS_RETRY_MS } from '../config/ui-constants';
+import { ERROR_RESET_DELAY_MS, QUERY_READINESS_RETRY_DELAYS_MS } from '../config/ui-constants';
 import i18n from '../i18n';
 import { normalizePath, resolveUniqueIndexedPath } from '../lib/path-resolution';
 import { FILE_REF_REGEX, NODE_REF_REGEX } from '../lib/grounding-patterns';
@@ -540,24 +540,24 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
   }, [cancelQueryRetry]);
 
   const isDatabaseReady = useCallback((): Promise<boolean> => {
-    const probe = async (retryOnFailure: boolean): Promise<boolean> => {
+    const probe = async (attempt: number): Promise<boolean> => {
       cancelQueryRetry();
       if (serverDisconnectedRef.current) return false;
       const probeId = ++queryProbeId.current;
-      setQueryReadiness('checking');
+      if (attempt === 0) setQueryReadiness('checking');
       const ready =
         (await probeBackendStatus()) === 'ok' && (await probeQueryService(repoRef.current));
       if (probeId !== queryProbeId.current) return false;
       setQueryReadiness(ready ? 'ready' : 'unavailable');
-      if (!ready && retryOnFailure) {
+      if (!ready && attempt < QUERY_READINESS_RETRY_DELAYS_MS.length) {
         queryRetryTimer.current = setTimeout(() => {
           queryRetryTimer.current = null;
-          void probe(false);
-        }, QUERY_READINESS_RETRY_MS);
+          void probe(attempt + 1);
+        }, QUERY_READINESS_RETRY_DELAYS_MS[attempt]);
       }
       return ready;
     };
-    return probe(true);
+    return probe(0);
   }, [cancelQueryRetry]);
 
   const setQueryServerConnected = useCallback(

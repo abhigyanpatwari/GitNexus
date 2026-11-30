@@ -2,7 +2,7 @@ import { act, fireEvent, render, screen } from '@testing-library/react';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { QueryFAB } from '../../src/components/QueryFAB';
 import { StatusBar } from '../../src/components/StatusBar';
-import { QUERY_READINESS_RETRY_MS } from '../../src/config/ui-constants';
+import { QUERY_READINESS_RETRY_DELAYS_MS } from '../../src/config/ui-constants';
 import { createKnowledgeGraph } from '../../src/core/graph/graph';
 import { AppStateProvider, useAppState } from '../../src/hooks/useAppState';
 import i18n, { i18nReady } from '../../src/i18n';
@@ -194,13 +194,18 @@ describe('query readiness', () => {
 });
 
 describe('automatic re-check', () => {
+  const retryWindowMs = QUERY_READINESS_RETRY_DELAYS_MS.reduce((total, delay) => total + delay, 0);
+
   afterEach(() => {
     vi.useRealTimers();
   });
 
-  it('recovers on the same connection after one failed probe', async () => {
+  it('recovers on the same connection after subsequent failed probes', async () => {
     vi.useFakeTimers();
-    vi.mocked(probeQueryService).mockResolvedValueOnce(false).mockResolvedValue(true);
+    vi.mocked(probeQueryService)
+      .mockResolvedValueOnce(false)
+      .mockResolvedValueOnce(false)
+      .mockResolvedValue(true);
     start();
     const { run } = openQuery();
 
@@ -211,15 +216,48 @@ describe('automatic re-check', () => {
     expect(probeQueryService).toHaveBeenCalledTimes(1);
 
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(QUERY_READINESS_RETRY_MS);
+      await vi.advanceTimersByTimeAsync(QUERY_READINESS_RETRY_DELAYS_MS[0]);
+    });
+
+    expect(screen.getByTestId('status-query-unavailable')).toBeInTheDocument();
+    expect(screen.queryByTestId('status-query-checking')).not.toBeInTheDocument();
+    expect(run).toBeDisabled();
+    expect(probeQueryService).toHaveBeenCalledTimes(2);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QUERY_READINESS_RETRY_DELAYS_MS[1]);
     });
 
     expect(screen.getByTestId('status-ready')).toBeInTheDocument();
     expect(run).toBeEnabled();
-    expect(probeQueryService).toHaveBeenCalledTimes(2);
+    expect(probeQueryService).toHaveBeenCalledTimes(3);
   });
 
-  it('does not retry a failed automatic re-check', async () => {
+  it('recovers on the last retry in the bounded window', async () => {
+    vi.useFakeTimers();
+    vi.mocked(probeQueryService).mockResolvedValue(false);
+    for (let attempt = 0; attempt < QUERY_READINESS_RETRY_DELAYS_MS.length; attempt += 1) {
+      vi.mocked(probeQueryService).mockResolvedValueOnce(false);
+    }
+    vi.mocked(probeQueryService).mockResolvedValueOnce(true);
+    start();
+    const { run } = openQuery();
+
+    await act(async () => {});
+
+    expect(screen.getByTestId('status-query-unavailable')).toBeInTheDocument();
+    expect(run).toBeDisabled();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(retryWindowMs);
+    });
+
+    expect(screen.getByTestId('status-ready')).toBeInTheDocument();
+    expect(run).toBeEnabled();
+    expect(probeQueryService).toHaveBeenCalledTimes(1 + QUERY_READINESS_RETRY_DELAYS_MS.length);
+  });
+
+  it('stops after the bounded retry window', async () => {
     vi.useFakeTimers();
     vi.mocked(probeQueryService).mockResolvedValue(false);
     start();
@@ -229,14 +267,20 @@ describe('automatic re-check', () => {
 
     expect(screen.getByTestId('status-query-unavailable')).toBeInTheDocument();
     expect(run).toBeDisabled();
-    expect(probeQueryService).toHaveBeenCalledTimes(1);
 
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(QUERY_READINESS_RETRY_MS * 3);
+      await vi.advanceTimersByTimeAsync(retryWindowMs);
     });
 
     expect(screen.getByTestId('status-query-unavailable')).toBeInTheDocument();
-    expect(probeQueryService).toHaveBeenCalledTimes(2);
+    expect(probeQueryService).toHaveBeenCalledTimes(1 + QUERY_READINESS_RETRY_DELAYS_MS.length);
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(10 * 60 * 1000);
+    });
+
+    expect(screen.getByTestId('status-query-unavailable')).toBeInTheDocument();
+    expect(probeQueryService).toHaveBeenCalledTimes(1 + QUERY_READINESS_RETRY_DELAYS_MS.length);
   });
 
   it('cancels the automatic re-check on disconnect', async () => {
@@ -252,7 +296,7 @@ describe('automatic re-check', () => {
     fireEvent.click(screen.getByRole('button', { name: 'Disconnect' }));
 
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(QUERY_READINESS_RETRY_MS);
+      await vi.advanceTimersByTimeAsync(retryWindowMs);
     });
 
     expect(screen.getByTestId('status-query-unavailable')).toBeInTheDocument();
@@ -278,10 +322,42 @@ describe('automatic re-check', () => {
     expect(probeQueryService).toHaveBeenLastCalledWith('repo-b');
 
     await act(async () => {
-      await vi.advanceTimersByTimeAsync(QUERY_READINESS_RETRY_MS);
+      await vi.advanceTimersByTimeAsync(retryWindowMs);
     });
 
     expect(screen.getByTestId('status-ready')).toBeInTheDocument();
     expect(probeQueryService).toHaveBeenCalledTimes(2);
+  });
+
+  it('restarts the bounded schedule after Check again', async () => {
+    vi.useFakeTimers();
+    vi.mocked(probeQueryService).mockResolvedValue(false);
+    start();
+    openQuery();
+
+    await act(async () => {});
+
+    expect(screen.getByTestId('status-query-unavailable')).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(retryWindowMs);
+    });
+
+    expect(probeQueryService).toHaveBeenCalledTimes(1 + QUERY_READINESS_RETRY_DELAYS_MS.length);
+    expect(screen.getByTestId('status-query-unavailable')).toBeInTheDocument();
+
+    fireEvent.click(screen.getByRole('button', { name: 'Check again' }));
+
+    await act(async () => {});
+
+    expect(probeQueryService).toHaveBeenCalledTimes(2 + QUERY_READINESS_RETRY_DELAYS_MS.length);
+    expect(screen.getByTestId('status-query-unavailable')).toBeInTheDocument();
+
+    await act(async () => {
+      await vi.advanceTimersByTimeAsync(QUERY_READINESS_RETRY_DELAYS_MS[0]);
+    });
+
+    expect(probeQueryService).toHaveBeenCalledTimes(3 + QUERY_READINESS_RETRY_DELAYS_MS.length);
+    expect(screen.getByTestId('status-query-unavailable')).toBeInTheDocument();
   });
 });
