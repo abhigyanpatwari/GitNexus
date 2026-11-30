@@ -1200,33 +1200,48 @@ describe.each([
   ['TypeScript', tsParser],
   ['JavaScript', jsParser],
 ] as const)('Nest extraction work in one %s file', (_language, parser) => {
-  it('reads a shared prototype body a bounded number of times and preserves method identity', () => {
-    const cases = Array.from({ length: 32 }, (_, i) => i);
-    const source = [
-      `class Root { @Get('original') 'action'() {} @Get('other') other() {} }`,
-      `class Middle extends Root {
+  it.each([16, 64])(
+    'bounds shared prototype body reads across %i controllers and preserves method identity',
+    (size) => {
+      const cases = Array.from({ length: size }, (_, i) => i);
+      const source = [
+        `class Root { @Get('original') 'action'() {} @Get('other') other() {} }`,
+        `class Middle extends Root {
           get action() { return 1 }
           ${cases.map((i) => `@Post('skip') static helper${i}() {}`).join('\n')}
         }`,
-      ...cases.map(
-        (i) => `export const C${i} = @Controller('c${i}') class N${i} extends Middle {
+        ...cases.map(
+          (i) => `export const C${i} = @Controller('c${i}') class N${i} extends Middle {
           @Get('own') own() {}
         };`,
-      ),
-    ].join('\n');
-    const tree = parser.parse(source);
-    const body = tree.rootNode.descendantsOfType('class_body')[1];
-    const bodyReads = vi.spyOn(body, 'namedChildren', 'get');
-    try {
-      expect(format(extractNestRoutes(tree, 'routes.ts'))).toEqual(
-        cases.flatMap((i) => [`GET /c${i}/own`, `GET /c${i}/other`]),
+        ),
+      ].join('\n');
+      const tree = parser.parse(source);
+      const middle = tree.rootNode.namedChildren.find(
+        (node) => node.childForFieldName('name')?.text === 'Middle',
       );
-      expect(extractNestInheritanceFacts(tree, 'routes.ts', [])?.controllers).toEqual([]);
-      expect(bodyReads.mock.calls.length).toBeLessThan(10);
-    } finally {
-      bodyReads.mockRestore();
-    }
-  });
+      const body = middle?.childForFieldName('body');
+      expect(body?.type).toBe('class_body');
+      const prototype: Parser.SyntaxNode = Object.getPrototypeOf(body);
+      // Different wrappers can represent this body. Count the native node across all of them.
+      const bodyReads = vi.spyOn(prototype, 'namedChildren', 'get');
+      const countReads = () =>
+        bodyReads.mock.contexts.filter((node: Parser.SyntaxNode) => node.id === body.id).length;
+      try {
+        expect(format(extractNestRoutes(tree, 'routes.ts'))).toEqual(
+          cases.flatMap((i) => [`GET /c${i}/own`, `GET /c${i}/other`]),
+        );
+        const routeReads = countReads();
+        expect(routeReads).toBeGreaterThan(0);
+        expect(extractNestInheritanceFacts(tree, 'routes.ts', [])?.controllers).toEqual([]);
+        const totalReads = countReads();
+        expect(totalReads).toBeGreaterThan(routeReads);
+        expect(totalReads).toBeLessThan(10);
+      } finally {
+        bodyReads.mockRestore();
+      }
+    },
+  );
 
   it('preserves controller order across shared ancestors declared at different depths', () => {
     const tree = parser.parse(`
