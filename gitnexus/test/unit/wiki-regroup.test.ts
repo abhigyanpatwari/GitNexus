@@ -566,6 +566,37 @@ describe('wiki runs that group the files again', () => {
     expect((await savedTree()).at(-1)?.files).toEqual(['api/health.ts']);
   });
 
+  it('retries a new catch-all page without overwriting an existing page', async () => {
+    await generate(API, { Api: API });
+    await fs.writeFile(path.join(wikiPath, 'other.md'), 'Existing page');
+    await commit('jobs/new.ts');
+
+    cutOffOverview = true;
+    await expect(run()).rejects.toThrow('completion token limit');
+    cutOffOverview = false;
+    await run();
+
+    expect(await pages()).toEqual(['api.md', 'other-2.md', 'other.md', 'overview.md']);
+    expect(await page('other')).toBe('Existing page');
+    expect((await savedTree()).at(-1)).toMatchObject({ slug: 'other-2', files: ['jobs/new.ts'] });
+  });
+
+  it('keeps new files and pending review edits when forcing regeneration', async () => {
+    await generate(API, { Api: API });
+    const tree = await savedTree();
+    tree[0].name = 'Reviewed API';
+    await fs.writeFile(path.join(wikiPath, 'module_tree.json'), JSON.stringify(tree));
+    await commit('jobs/new.ts');
+    await run();
+
+    requests = [];
+    await run({ force: true });
+
+    expect(requests).toEqual(['Reviewed API', 'Other', 'overview']);
+    expect(prompts.get('Other')).toContain('--- jobs/new.ts ---');
+    expect(names(await savedTree())).toEqual(['Reviewed API', 'Other']);
+  });
+
   it('keeps the updated Other page when a later regrouping assigns it the same files', async () => {
     await generate([...API, ...CORE, 'misc.ts'], { Api: API, Core: CORE, Other: ['misc.ts'] });
     await commit('a.ts', 'b.ts', 'c.ts');

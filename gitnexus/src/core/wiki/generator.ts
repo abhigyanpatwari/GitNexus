@@ -1169,28 +1169,48 @@ export class WikiGenerator {
     }
 
     const moduleTree = existingMeta.moduleTree;
+    let treeToSave: ModuleTreeNode[] | null = null;
+    let newOtherPage: string | undefined;
     if (newFiles.length > 0) {
-      // A tree edited on disk is input for the next reviewed or forced run.
-      const keepEditedTree = await this.keepsSavedTree(existingMeta);
-      let other = this.findModule(moduleTree, 'Other');
-      if (!other) {
-        let slug = 'other';
-        for (let n = 2; await this.fileExists(path.join(this.wikiDir, slug + '.md')); n++) {
-          slug = 'other-' + n;
+      const reviewedTree = (await this.keepsSavedTree(existingMeta))
+        ? await this.readSavedTree('module_tree.json')
+        : null;
+      const occupied = new Set(await fs.readdir(this.wikiDir));
+      const { leaves, parents } = this.flattenModuleTree([...moduleTree, ...(reviewedTree ?? [])]);
+      for (const { slug } of [...leaves, ...parents]) occupied.add(`${slug}.md`);
+
+      const addFiles = (tree: ModuleTreeNode[], files: string[]): ModuleTreeNode => {
+        let other = this.findModule(tree, 'Other');
+        if (!other) {
+          let slug = 'other';
+          let suffix = 2;
+          while (occupied.has(`${slug}.md`)) {
+            slug = `other-${suffix}`;
+            suffix++;
+          }
+          other = { name: 'Other', slug, files: [] };
+          tree.push(other);
         }
-        other = { name: 'Other', slug, files: [] };
-        moduleTree.push(other);
-      }
-      // Only leaves supply source to the page writer. A split catch-all also
-      // needs its parent summary refreshed after the leaf has been written.
-      const leaf = other.children?.at(-1) ?? other;
-      leaf.files.push(...newFiles);
+        const leaf = other.children?.at(-1) ?? other;
+        leaf.files.push(...files);
+        return leaf;
+      };
+
+      const hadOther = this.findModule(moduleTree, 'Other') !== null;
+      const leaf = addFiles(moduleTree, newFiles);
+      if (!hadOther) newOtherPage = path.join(this.wikiDir, `${leaf.slug}.md`);
       affectedModules.add(leaf.name);
       for (const parent of moduleTree) {
         if (parent.children?.includes(leaf)) affectedModules.add(parent.name);
       }
       existingMeta.moduleFiles = this.extractModuleFiles(moduleTree);
-      if (!keepEditedTree) await this.saveModuleTree(moduleTree);
+
+      if (reviewedTree) {
+        const reviewedFiles = new Set(Object.values(this.extractModuleFiles(reviewedTree)).flat());
+        const missing = newFiles.filter((file) => !reviewedFiles.has(file));
+        if (missing.length > 0) addFiles(reviewedTree, missing);
+      }
+      treeToSave = reviewedTree ?? moduleTree;
     }
 
     // Regenerate affected module pages (parallel)
@@ -1250,12 +1270,19 @@ export class WikiGenerator {
     // Regenerate overview if any pages changed
     if (pagesGenerated > 0) {
       this.onProgress('incremental', 85, 'Updating overview...');
-      await this.generateOverview(moduleTree);
+      try {
+        await this.generateOverview(moduleTree);
+      } catch (error) {
+        // The new page has no owner in the previous metadata until the update completes.
+        if (newOtherPage) await fs.rm(newOtherPage, { force: true });
+        throw error;
+      }
       pagesGenerated++;
     }
 
     // Save updated metadata
     this.onProgress('incremental', 95, 'Saving metadata...');
+    if (treeToSave) await this.saveModuleTree(treeToSave);
     await this.saveWikiMeta({
       ...existingMeta,
       fromCommit: currentCommit,
