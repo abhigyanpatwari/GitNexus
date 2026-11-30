@@ -1225,7 +1225,11 @@ function getCodexMcpTomlSection(entry: ReturnType<typeof getMcpEntry>): string {
 
 function isWindowsCodexLauncher(command: string): boolean {
   if (!runningUnderWsl()) return false;
-  if (command !== 'gitnexus') return path.isAbsolute(command) && hasWindowsNativeAddon(command);
+  if (command !== 'gitnexus') {
+    if (path.posix.isAbsolute(command)) return hasWindowsNativeAddon(command);
+    // WSL cannot run a drive-qualified or backslash-rooted command verbatim.
+    return path.win32.isAbsolute(command);
+  }
 
   // Inspect the first executable Codex would find, without running a PATH helper.
   for (const directory of process.env.PATH?.split(path.delimiter) ?? []) {
