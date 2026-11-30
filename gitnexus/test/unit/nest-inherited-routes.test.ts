@@ -117,6 +117,61 @@ const controller = (imports: string, heritage: string, body = '') => `
 `;
 
 describe('NestJS routes inherited across files', () => {
+  it.each(['js', 'ts'])('resolves imported Nest decorator aliases at their use in .%s', (ext) => {
+    const files = {
+      [`base.${ext}`]: `
+        import { Get as Read } from '@nestjs/common';
+        export class Base { @Read('base') inherited() {} }
+      `,
+      [`child.${ext}`]: `
+        import { Controller as Api, Post as Write } from '@nestjs/common';
+        import { Get as OtherGet, Custom as All } from './other';
+        import { Base } from './base';
+        @Api({ path: 'items' }) class Items extends Base {
+          @Write('own') own() {}
+          @OtherGet('other') other() {}
+          @All('foreign') foreign() {}
+        }
+        function factory(Write) {
+          @Api('nested') class Nested {
+            @Write('hidden') hidden() {}
+          }
+        }
+        function shadowed(Api) {
+          @Api('hidden') class Hidden { @Write('hidden') hidden() {} }
+        }
+      `,
+    };
+    expect(allUrls(files).sort()).toEqual(['GET /items/base', 'POST /items/own']);
+    expect(inherited(files).map((route) => [route.decoratorName, route.handlerName])).toEqual([
+      ['Get', 'inherited'],
+    ]);
+  });
+
+  it('ignores erased Nest decorator aliases', () => {
+    expect(
+      allUrls({
+        'routes.ts': `
+        import type { Controller as ErasedController } from '@nestjs/common';
+        import { Controller as Api, type Get as ErasedGet, Get as Read } from '@nestjs/common';
+        @ErasedController('erased') class Hidden { @Read('hidden') hidden() {} }
+        @Api('items') class Items { @ErasedGet('hidden') hidden() {} @Read('ok') ok() {} }
+      `,
+      }),
+    ).toEqual(['GET /items/ok']);
+  });
+
+  it('uses the imported verb when a Nest decorator alias spells another canonical verb', () => {
+    expect(
+      allUrls({
+        'routes.ts': `
+        import { Controller, Get as Post, type Delete as Put } from '@nestjs/common';
+        @Controller('items') class Items { @Post('live') live() {} @Put('erased') erased() {} }
+      `,
+      }),
+    ).toEqual(['GET /items/live']);
+  });
+
   it.each(['js', 'ts'])('preserves already decoded literal %s prototype keys', (ext) => {
     const source = String.raw`export class Base {
       @Get('quoted') "'read'"() {}
