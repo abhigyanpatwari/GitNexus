@@ -3,6 +3,7 @@
 import type { SyntaxNode } from '../utils/ast-helpers.js';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { BaseFieldExtractor } from '../field-extractor.js';
+import { literalMethodName } from '../languages/typescript/identifiers.js';
 import { constructedTypeOfFieldInitializer } from './configs/typescript-javascript.js';
 import type {
   FieldExtractorContext,
@@ -25,6 +26,7 @@ import type {
  */
 export class TypeScriptFieldExtractor extends BaseFieldExtractor {
   language = SupportedLanguages.TypeScript;
+  readonly extractLiteralName = literalMethodName;
 
   /**
    * Node types that represent type declarations with fields in TypeScript
@@ -229,15 +231,13 @@ export class TypeScriptFieldExtractor extends BaseFieldExtractor {
     for (let i = 0; i < bodyNode.namedChildCount; i++) {
       const child = bodyNode.namedChild(i);
       if (!child) continue;
-      const nameNode =
-        child.type === 'enum_assignment'
-          ? child.childForFieldName('name')
-          : child.type === 'property_identifier'
-            ? child
-            : null;
-      if (!nameNode || !nameNode.text) continue;
+      const isAssignment = child.type === 'enum_assignment';
+      if (!isAssignment && child.type !== 'property_identifier' && child.type !== 'string')
+        continue;
+      const nameNode = isAssignment ? child.childForFieldName('name') : child;
+      if (!nameNode?.text) continue;
       fields.push({
-        name: nameNode.text,
+        name: this.extractLiteralName(nameNode) ?? nameNode.text,
         type: null,
         visibility: 'public',
         isStatic: true,
