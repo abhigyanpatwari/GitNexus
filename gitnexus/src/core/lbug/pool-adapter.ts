@@ -25,8 +25,10 @@ import {
   createLbugDatabase,
   isWalCorruptionError,
   keepPoolErrorAsIs,
+  thrownMessage,
   readBufferPoolExhaustionRemedy,
   withReadBufferPoolRemedy,
+  withReservedPoolError,
   withWritableRecoveryPoolContext,
   isPoolErrorSettled,
   sleep,
@@ -781,14 +783,21 @@ function withPoolLock<T>(fn: () => Promise<T>): Promise<T> {
 
 type InitLbugAttempt = { status: 'done'; reopened: boolean } | { status: 'retry'; error: Error };
 
-function ladybugUnavailableError(repoId: string, err: Error | undefined): Error {
+function ladybugUnavailableError(
+  repoId: string,
+  err: Error | undefined,
+  originalError: unknown = err,
+): Error {
   // A pool too small to open this index is not a rebuild in progress.
   // (Opens with an explicit reservation rethrow raw before reaching here.)
-  const remedy = err ? readBufferPoolExhaustionRemedy(err.message) : undefined;
+  const message = err ? thrownMessage(err) : '';
+  const remedy = readBufferPoolExhaustionRemedy(message);
   if (remedy) {
     if (err && isPoolErrorSettled(err)) return err;
     return keepPoolErrorAsIs(
-      new Error(`LadybugDB could not open ${repoId}: ${err?.message} ${remedy}`, { cause: err }),
+      new Error(`LadybugDB could not open ${repoId}: ${message} ${remedy}`, {
+        cause: originalError,
+      }),
     );
   }
   return new Error(
@@ -1016,7 +1025,7 @@ async function doInitLbug(
       };
       dbCache.set(cacheKey, shared);
     } catch (err: unknown) {
-      const lastError = err instanceof Error ? err : new Error(String(err));
+      const lastError = err instanceof Error ? err : new Error(thrownMessage(err), { cause: err });
       // Marked like reserved-lane query errors: the env knob does not resize
       // the reservation, so an outer read-only wrapper must not blame it.
       if (artifactOptions) throw keepPoolErrorAsIs(lastError);
@@ -1061,7 +1070,9 @@ async function doInitLbug(
         ) {
           return { status: 'retry', error: lastError };
         }
-        throw ladybugUnavailableError(repoId, lastError);
+        // Preserve the thrown object for exhaustion diagnostics. The normalized
+        // Error above still drives the existing WAL, storage and lock handling.
+        throw ladybugUnavailableError(repoId, lastError, err);
       }
     }
   }
@@ -1499,9 +1510,9 @@ export const executeParameterized = async (
         });
       }
       // An explicit reservation (the vector lane) is not resized by the env
-      // knob the remedy names, so its errors pass through unchanged, also
-      // through an outer read-only withLbugDb.
-      throw entry.artifactOptions ? keepPoolErrorAsIs(err) : withReadBufferPoolRemedy(err);
+      // knob the remedy names. Mark its errors so an outer read-only withLbugDb
+      // leaves them alone too.
+      throw entry.artifactOptions ? withReservedPoolError(err) : withReadBufferPoolRemedy(err);
     } finally {
       // Close the native QueryResult cursor(s) before returning the connection —
       // getAll() drains rows but does not release the native cursor, so without
