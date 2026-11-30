@@ -227,53 +227,48 @@ function pickFirstNode(
   return undefined;
 }
 
-/**
- * A dot member or literal subscript can occur in any of these non-read positions:
- *
- *   1. The access is the `function:` of a `call_expression`
- *      (it's a call, already captured as `@reference.call.member`).
- *   2. The access is the `constructor:` of a `new_expression`
- *      (already captured as `@reference.call.constructor.qualified`).
- *   3. The access is the `left:` of an `assignment_expression` /
- *      `augmented_assignment_expression` (it's a write, already captured
- *      as `@reference.write.member`).
- *   4. The access is the awaited callee of `await obj.m<T>()`,
- *      which tree-sitter parses as
- *      `call_expression(function: await_expression(member_expression))`
- *      (already captured as `@reference.call.member`). An awaited member
- *      that is not called, `await obj.pending`, stays a read.
- *   5. The access is the `name:` of a `jsx_self_closing_element`
- *      or `jsx_opening_element` (it's a JSX component invocation, already
- *      captured as `@reference.call.member` by the TSX-only query suffix).
- *      Without this filter, `<Foo.Bar />` would emit a phantom ACCESSES
- *      edge to `Foo.Bar` IN ADDITION to the CALLS edge.
- *
- * Returns `true` when the capture should be kept as a read reference,
- * `false` when it should be dropped.
- */
-function shouldEmitReadMember(memberNode: SyntaxNode): boolean {
-  const parent = memberNode.parent;
-  if (parent === null) return true;
-  switch (parent.type) {
-    case 'call_expression':
-      return parent.childForFieldName('function')?.id !== memberNode.id;
-    case 'new_expression':
-      return parent.childForFieldName('constructor')?.id !== memberNode.id;
-    case 'assignment_expression':
-    case 'augmented_assignment_expression':
-      return parent.childForFieldName('left')?.id !== memberNode.id;
-    case 'await_expression': {
-      const call = parent.parent;
-      return !(
-        call?.type === 'call_expression' && call.childForFieldName('function')?.id === parent.id
-      );
-    }
-    case 'jsx_self_closing_element':
-    case 'jsx_opening_element':
-      return parent.childForFieldName('name')?.id !== memberNode.id;
-    default:
-      return true;
+// Qualified constructors and JSX names have their own query captures.
+const MEMBER_TARGETS = new Map<
+  string,
+  readonly [field: string, tag: '@reference.call.member' | '@reference.write.member' | null]
+>([
+  ['call_expression', ['function', '@reference.call.member']],
+  ['assignment_expression', ['left', '@reference.write.member']],
+  ['augmented_assignment_expression', ['left', '@reference.write.member']],
+  ['update_expression', ['argument', '@reference.write.member']],
+  ['new_expression', ['constructor', null]],
+  ['jsx_self_closing_element', ['name', null]],
+  ['jsx_opening_element', ['name', null]],
+]);
+
+/** Classify the access by the operation using its value. Grouping preserves a member reference. */
+function classifyMemberAccess(
+  grouped: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+): boolean {
+  let operand = nodes['@reference.read.member'];
+  if (!operand) return true;
+  let parent = operand.parent;
+  while (parent?.type === 'parenthesized_expression') {
+    operand = parent;
+    parent = parent.parent;
   }
+  // The TS grammar places await inside the callee of an explicit generic call.
+  if (parent?.type === 'await_expression') {
+    operand = parent;
+    parent = parent.parent;
+    if (parent?.type !== 'call_expression') return true;
+  }
+  if (!parent) return true;
+  const target = MEMBER_TARGETS.get(parent.type);
+  if (!target || parent.childForFieldName(target[0])?.id !== operand.id) return true;
+  const tag = target[1];
+  if (tag === null) return false;
+  delete grouped['@reference.read.member'];
+  delete nodes['@reference.read.member'];
+  grouped[tag] = nodeToCapture(tag, parent);
+  nodes[tag] = parent;
+  return true;
 }
 
 /**
@@ -502,7 +497,7 @@ export function emitTsScopeCaptures(
       grouped[tag] = nodeToCapture(tag, c.node);
       groupedNodes[tag] = c.node;
     }
-    if (Object.keys(grouped).length === 0) continue;
+    if (Object.keys(grouped).length === 0 || !classifyMemberAccess(grouped, groupedNodes)) continue;
     const enumeration = groupedNodes['@declaration.enum'];
     if (enumeration) {
       const values = enumConstants(enumeration);
@@ -602,21 +597,6 @@ export function emitTsScopeCaptures(
       const parentType = blockNode?.parent?.type;
       if (parentType !== undefined && FUNCTION_BODY_OWNER_TYPES.has(parentType)) continue;
       if (blockNode === undefined || !blockDeclaresBinding(blockNode)) continue;
-    }
-
-    // Both dot members and constant subscripts match the read query. Their
-    // parent identifies call and constructor targets, writes, and JSX component names.
-    if (grouped['@reference.read.member'] !== undefined) {
-      const anchor = grouped['@reference.read.member'];
-      const captured = groupedNodes['@reference.read.member'];
-      const memberNode =
-        captured?.type === 'subscript_expression'
-          ? captured
-          : (findSelfOrAncestorOfType(captured, 'member_expression') ??
-            findNodeAtRange(tree.rootNode, anchor.range, 'member_expression'));
-      if (memberNode === null || !shouldEmitReadMember(memberNode)) {
-        continue;
-      }
     }
 
     // `this.<field> = new …` inside a STATIC method types a static property,
