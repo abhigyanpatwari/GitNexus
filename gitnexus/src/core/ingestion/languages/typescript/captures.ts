@@ -1501,12 +1501,59 @@ function mergeWrappedBindings(
     slots.push(index);
     bindings.push(match);
   }
-  bindings.sort((left, right) => {
-    const a = left['@type-binding.name'].range;
-    const b = right['@type-binding.name'].range;
-    return a.startLine - b.startLine || a.startCol - b.startCol;
+  const ordered = bindingsInSourceOrder(bindings);
+  for (const [i, slot] of slots.entries()) out[slot] = ordered[i];
+}
+
+/** Stable byte passes on Tree-sitter's unsigned row and column preserve same-site capture order. */
+function bindingsInSourceOrder(bindings: CaptureMatch[]): CaptureMatch[] {
+  const rangeOf = (match: CaptureMatch) => match['@type-binding.name'].range;
+  const inOrder = bindings.every((match, index) => {
+    if (index === 0) return true;
+    const prev = rangeOf(bindings[index - 1]);
+    const next = rangeOf(match);
+    return (
+      prev.startLine < next.startLine ||
+      (prev.startLine === next.startLine && prev.startCol <= next.startCol)
+    );
   });
-  for (const [i, slot] of slots.entries()) out[slot] = bindings[i];
+  if (inOrder) return bindings;
+
+  let input = bindings;
+  let output = new Array<CaptureMatch>(bindings.length);
+  const offsets = new Uint32Array(256);
+  // Column is the secondary key. Each stable pass keeps all less-significant ordering.
+  for (const key of ['startCol', 'startLine'] as const) {
+    const first = rangeOf(input[0])[key];
+    let varyingBits = 0;
+    for (const match of input) varyingBits |= first ^ rangeOf(match)[key];
+    for (let shift = 0; shift < 32; shift += 8) {
+      if (((varyingBits >>> shift) & 255) === 0) continue;
+      scatterBindingByte(input, output, offsets, key, shift);
+      [input, output] = [output, input];
+    }
+  }
+  return input;
+}
+
+function scatterBindingByte(
+  input: readonly CaptureMatch[],
+  output: CaptureMatch[],
+  offsets: Uint32Array,
+  key: 'startCol' | 'startLine',
+  shift: number,
+): void {
+  const bucketOf = (match: CaptureMatch) =>
+    (match['@type-binding.name'].range[key] >>> shift) & 255;
+  offsets.fill(0);
+  for (const match of input) offsets[bucketOf(match)]++;
+  let next = 0;
+  for (let bucket = 0; bucket < offsets.length; bucket++) {
+    const count = offsets[bucket];
+    offsets[bucket] = next;
+    next += count;
+  }
+  for (const match of input) output[offsets[bucketOf(match)]++] = match;
 }
 
 /**
