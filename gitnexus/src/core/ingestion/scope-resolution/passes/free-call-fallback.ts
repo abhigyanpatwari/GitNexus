@@ -66,7 +66,30 @@ import {
   isOverloadAmbiguousAfterNormalization,
   narrowOverloadCandidates,
   type ConversionRankFn,
+  type OverloadNarrowingHookCtx,
 } from './overload-narrowing.js';
+
+/** Kotlin top-level overloads in sibling files are in the same package. A local
+ * declaration whose arguments cannot bind must not hide an applicable sibling. */
+function applicablePackageOverloads(
+  selected: SymbolDefinition | undefined,
+  site: ReferenceSite,
+  parsed: ParsedFile,
+  claim: NameClaimResult,
+  scopes: ScopeResolutionIndexes,
+  arity: OverloadNarrowingHookCtx['providerArity'],
+): readonly SymbolDefinition[] | undefined {
+  if (!selected || arity?.(selected) !== 'incompatible') return;
+  if (claim.scope?.id !== parsed.moduleScope || selected.filePath !== parsed.filePath) return [];
+  const bindings = scopes.bindingAugmentations.get(parsed.moduleScope)?.get(site.name) ?? [];
+  const candidates = bindings
+    .filter(({ origin, def }) => origin === 'namespace' && def.type === 'Function')
+    .map(({ def }) => def);
+  const narrowed = narrowOverloadCandidates(candidates, site.arity, site.argumentTypes, {
+    providerArity: arity,
+  });
+  return narrowed.length === 1 ? narrowed : [];
+}
 
 export function emitFreeCallFallback(
   graph: KnowledgeGraph,
@@ -607,12 +630,17 @@ export function emitFreeCallFallback(
               });
             }
           }
-          const arity = options.crossFileFunctionArity;
-          const crossFileArity =
-            arity &&
-            ((candidate: SymbolDefinition) =>
-              candidate.type === 'Function' && candidate.filePath !== parsed.filePath
-                ? arity(site, candidate)
+          const arityCompatibility = options.crossFileFunctionArity;
+          // Local declarations retain lexical precedence when their arguments
+          // can bind. Named arguments may rule out even a fixed-arity candidate.
+          const functionArity =
+            arityCompatibility &&
+            ((definition: SymbolDefinition) =>
+              definition.type === 'Function' &&
+              (definition.filePath !== parsed.filePath ||
+                definition.variadicParameter !== undefined ||
+                (site.namedArguments !== undefined && definition.parameterNames !== undefined))
+                ? arityCompatibility(site, definition)
                 : undefined);
           fnDef = sourceCandidates[0];
           if (
@@ -660,8 +688,7 @@ export function emitFreeCallFallback(
                 site.arity,
                 site.argumentTypes,
                 {
-                  providerArity: crossFileArity,
-                  hasSpreadArgument: site.spreadArguments !== undefined,
+                  providerArity: functionArity,
                   argumentTypeClasses: site.argumentTypeClasses,
                   conversionRankFn: options.conversionRankFn,
                   conversionOnlyArgTypePrefixes: options.conversionOnlyArgTypePrefixes,
@@ -694,7 +721,7 @@ export function emitFreeCallFallback(
                   handledSites.add(siteKey(parsed.filePath, site));
                   continue;
                 }
-                if (crossFileArity?.(fnDef) === 'incompatible') fnDef = narrowed[0];
+                if (functionArity?.(fnDef) === 'incompatible') fnDef = narrowed[0];
               }
               // narrowed.length === 0: keep the first-match fnDef —
               // preserves local-shadows-import.
@@ -704,7 +731,15 @@ export function emitFreeCallFallback(
           // Kotlin constructors are spelled like ordinary calls. When lexical
           // narrowing declined, the generic first-match fallback still needs
           // source-grounded arity before claiming a cross-file function.
-          if (fnDef && crossFileArity?.(fnDef) === 'incompatible') {
+          const alternatives = applicablePackageOverloads(
+            fnDef,
+            site,
+            parsed,
+            nameClaim,
+            scopes,
+            functionArity,
+          );
+          if (fnDef && alternatives?.length === 0) {
             options.recordSourceBinding?.(site, {
               status: 'unresolved',
               targetDefIds: [fnDef.nodeId],
@@ -713,6 +748,8 @@ export function emitFreeCallFallback(
             handledSites.add(siteKey(parsed.filePath, site));
             continue;
           }
+          fnDef = alternatives?.[0] ?? fnDef;
+          sourceCandidates = alternatives ?? sourceCandidates;
         } else {
           // The provider owns declaration normalization and lexical barriers
           // for its argument-dependent candidate tier.
