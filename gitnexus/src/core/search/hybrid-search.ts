@@ -80,17 +80,21 @@ export const mergeWithRRF = (
 
     const existing = merged.get(r.filePath);
     if (existing) {
-      // Found by both methods - add scores
+      // Found by both methods (or multiple semantic chunks in the same file) - add scores
       existing.score += rrfScore;
-      existing.sources.push('semantic');
-      existing.semanticScore = 1 - r.distance;
+      if (!existing.sources.includes('semantic')) {
+        existing.sources.push('semantic');
+      }
 
-      // Add semantic metadata
-      existing.nodeId = r.nodeId;
-      existing.name = r.name;
-      existing.label = r.label;
-      existing.startLine = r.startLine;
-      existing.endLine = r.endLine;
+      // Preserve metadata from the highest-ranked semantic hit for this file
+      if (existing.semanticScore === undefined) {
+        existing.semanticScore = 1 - r.distance;
+        existing.nodeId = r.nodeId;
+        existing.name = r.name;
+        existing.label = r.label;
+        existing.startLine = r.startLine;
+        existing.endLine = r.endLine;
+      }
     } else {
       // Only found by semantic
       merged.set(r.filePath, {
