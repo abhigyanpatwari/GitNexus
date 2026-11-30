@@ -117,17 +117,20 @@ const controller = (imports: string, heritage: string, body = '') => `
 `;
 
 describe('NestJS routes inherited across files', () => {
-  it.each(['js', 'ts'])('resolves imported Nest decorator aliases at their use in .%s', (ext) => {
+  it.each([
+    ['js', 'items'],
+    ['ts', '/items'],
+  ])('resolves imported Nest decorator aliases at their use in .%s', (ext, prefix) => {
     const files = {
       [`base.${ext}`]: `
         import { Get as Read } from '@nestjs/common';
-        export class Base { @Read('base') inherited() {} }
+        export class Base { @Read() root() {} @Read('base') inherited() {} }
       `,
       [`child.${ext}`]: `
         import { Controller as Api, Post as Write } from '@nestjs/common';
         import { Get as OtherGet, Custom as All } from './other';
         import { Base } from './base';
-        @Api({ path: 'items' }) class Items extends Base {
+        @Api({ path: '${prefix}' }) class Items extends Base {
           @Write('own') own() {}
           @OtherGet('other') other() {}
           @All('foreign') foreign() {}
@@ -142,8 +145,9 @@ describe('NestJS routes inherited across files', () => {
         }
       `,
     };
-    expect(allUrls(files).sort()).toEqual(['GET /items/base', 'POST /items/own']);
+    expect(allUrls(files).sort()).toEqual(['GET /items', 'GET /items/base', 'POST /items/own']);
     expect(inherited(files).map((route) => [route.decoratorName, route.handlerName])).toEqual([
+      ['Get', 'root'],
       ['Get', 'inherited'],
     ]);
   });
@@ -170,6 +174,50 @@ describe('NestJS routes inherited across files', () => {
       `,
       }),
     ).toEqual(['GET /items/live']);
+  });
+
+  it.each(['js', 'ts'])('checks the origin of unaliased decorator imports in .%s', (ext) => {
+    const files = {
+      [`foreign.${ext}`]: `
+        import { Controller, Get } from 'another-framework';
+        @Controller('foreign') class Foreign { @Get() wrong() {} }
+      `,
+      [`foreign-controller.${ext}`]: `
+        import { Controller } from 'another-framework';
+        import { Get } from '@nestjs/common';
+        @Controller('foreign') class Foreign { @Get() wrong() {} }
+      `,
+      [`base.${ext}`]: `
+        import { Get } from 'another-framework';
+        export class Base { @Get() wrong() {} }
+      `,
+      [`items.${ext}`]: `
+        import { Controller, Get } from '@nestjs/common';
+        import { Base } from './base';
+        @Controller('items') class Items extends Base { @Get('live') live() {} }
+        function factory(Get) {
+          @Controller('nested') class Nested { @Get() wrong() {} }
+        }
+      `,
+      [`legacy.${ext}`]: `@Controller('legacy') class Legacy { @Get() live() {} }`,
+    };
+    expect(allUrls(files).sort()).toEqual(['GET /items/live', 'GET /legacy']);
+  });
+
+  it('rejects canonical decorator names whose imports are erased', () => {
+    expect(
+      allUrls({
+        'controller.ts': `
+          import type { Controller } from '@nestjs/common';
+          import { Get } from '@nestjs/common';
+          @Controller('erased') class Hidden { @Get() wrong() {} }
+        `,
+        'method.ts': `
+          import { Controller, type Get, Post } from '@nestjs/common';
+          @Controller('items') class Items { @Get() wrong() {} @Post() live() {} }
+        `,
+      }),
+    ).toEqual(['POST /items']);
   });
 
   it.each(['js', 'ts'])('preserves already decoded literal %s prototype keys', (ext) => {
