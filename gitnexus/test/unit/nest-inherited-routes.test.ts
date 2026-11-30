@@ -272,6 +272,32 @@ describe('NestJS routes inherited across files', () => {
     ]);
   });
 
+  it.each(['js', 'ts'])('uses the outermost Nest request mapping on a %s method', (ext) => {
+    const imports = `
+      import { Controller, Get as Read, Post } from '@nestjs/common';
+      import { Get as Foreign } from './other';
+    `;
+    const base = `export class Base {
+      @Foreign('ignored') @Read(['live', 'alias']) @Post('stale') read() {}
+      @Post() @Read('hidden') root() {}
+      @Read(computedPath) @Post('fallback') computed() {}
+      @Read([]) @Post('empty-fallback') empty() {}
+    }`;
+    const child = "@Controller('x') class Child extends Base {}";
+    const expected = ['GET /x/alias', 'GET /x/live', 'POST /x'];
+    const file = 'base.' + ext;
+    for (const source of [imports + "@Controller('x') " + base, imports + base + child]) {
+      expect(allUrls({ [file]: source }).sort()).toEqual(expected);
+    }
+    const routes = inherited({
+      [file]: imports + base,
+      ['child.' + ext]: controller("import { Base } from './base';", 'Base'),
+    });
+    expect(format(routes).sort()).toEqual(expected);
+    expect(routes.every((route) => route.handlerFilePath === file)).toBe(true);
+    expect(routes.map((route) => route.handlerName).sort()).toEqual(['read', 'read', 'root']);
+  });
+
   it.each(['js', 'ts'])('uses the final prototype method for duplicate %s declarations', (ext) => {
     const base = [
       'export class Base {',
