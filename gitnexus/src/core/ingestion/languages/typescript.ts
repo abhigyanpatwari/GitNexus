@@ -130,7 +130,7 @@ import {
 } from './javascript/index.js';
 import { extractDispatchGuardRoutes } from '../route-extractors/dispatch-guard.js';
 import { extractDataRouteTableRoutes } from '../route-extractors/data-route-table.js';
-import { extractNestInheritanceFacts, extractNestRoutes } from '../route-extractors/nest.js';
+import { extractNestInheritanceFacts, extractNestRoutes } from './typescript/nest.js';
 import {
   resolveNestInheritedRoutes,
   type NestInheritanceFacts,
