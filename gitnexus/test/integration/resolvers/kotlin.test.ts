@@ -3219,6 +3219,61 @@ describe('Kotlin same-package top-level function calls', () => {
     expect(targetsOf('samples')).toEqual([]);
   });
 
+  it('prefers a production import over a same-package commonTest function', () => {
+    expect(targetsOf('productionLookup')).toEqual([
+      'testShadow → lib/src/commonMain/kotlin/fallback/Defaults.kt',
+    ]);
+  });
+
+  it('keeps JVM and iOS sibling declarations out of each other’s compilations', () => {
+    const shared = 'lib/src/commonMain/kotlin/fallback/Defaults.kt';
+    expect(targetsOf('jvmPlatformLookup')).toEqual([`iosOnlyName → ${shared}`]);
+    expect(targetsOf('iosPlatformLookup')).toEqual([`jvmOnlyName → ${shared}`]);
+    expect(targetsOf('jvmPlatformControl')).toEqual([
+      'jvmOnlyName → lib/src/jvmMain/kotlin/api/JvmBindings.kt',
+    ]);
+  });
+
+  it('uses the common import from Android build and test compilations', () => {
+    const shared = ['iosOnlyName → lib/src/commonMain/kotlin/fallback/Defaults.kt'];
+    expect(targetsOf('androidUnitLookup')).toEqual(shared);
+    expect(targetsOf('androidInstrumentedLookup')).toEqual(shared);
+    expect(targetsOf('androidDebugLookup')).toEqual(shared);
+  });
+
+  it('resolves internal functions only within their Gradle project', () => {
+    expect(targetsOf('foreignLookup')).toEqual([
+      'moduleScoped → lib/src/commonMain/kotlin/fallback/Defaults.kt',
+    ]);
+    expect(targetsOf('localLookup')).toEqual([
+      'localInternal → lib/src/commonMain/kotlin/api/Module.kt',
+    ]);
+    expect(targetsOf('testLookup')).toEqual([
+      'localInternal → lib/src/commonMain/kotlin/api/Module.kt',
+    ]);
+    expect(targetsOf('publicLookup')).toEqual([
+      'publicSibling → other/src/commonMain/kotlin/api/Sibling.kt',
+    ]);
+  });
+
+  it('limits package-star fallback to accessible functions of the imported package', () => {
+    expect(targetsOf('ownWildcardLookup')).toEqual([
+      'wildcardInternal → lib/src/commonMain/kotlin/fallback/Defaults.kt',
+    ]);
+    expect(targetsOf('privateWildcardLookup')).toEqual([]);
+    expect(targetsOf('foreignWildcardLookup')).toEqual([]);
+    expect(targetsOf('objectStarLookup')).toEqual([]);
+  });
+
+  it('recognizes commented generic functions and leaves extensions out of free calls', () => {
+    expect(targetsOf('genericLookup')).toEqual([
+      'identityOf → lib/src/commonMain/kotlin/api/Module.kt',
+    ]);
+    expect(targetsOf('dottedLookup')).toEqual([
+      'dottedName → lib/src/commonMain/kotlin/fallback/Defaults.kt',
+    ]);
+  });
+
   it('does not bind a call without a receiver to an extension function', () => {
     expect(targetsOf('label')).toEqual([]);
   });
