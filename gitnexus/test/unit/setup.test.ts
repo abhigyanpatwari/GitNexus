@@ -454,6 +454,8 @@ describe('setupClaudeCode', () => {
   it.each([
     ['only Windows is installed', false, 'windows', true],
     ['Codex is unavailable and its stdio command is still Windows-native', true, 'windows', true],
+    ['Codex saved a drive-qualified Windows path', true, 'windows-drive', true],
+    ['Codex saved a Windows UNC path', true, 'windows-unc', true],
     ['the bare PATH command still finds the Windows npm shim', true, 'bare-windows', true],
     ['the bare PATH command finds the compatible Linux shim first', true, 'bare-linux', false],
     ['Codex is unavailable and its current stdio entry is compatible', true, 'linux', false],
@@ -486,6 +488,8 @@ describe('setupClaudeCode', () => {
         const command = {
           'bare-windows': 'gitnexus',
           'bare-linux': 'gitnexus',
+          'windows-drive': 'C:\\Program Files\\GitNexus\\gitnexus.cmd',
+          'windows-unc': '\\\\server\\tools\\gitnexus.cmd',
           linux,
           windows,
           absent: '',
