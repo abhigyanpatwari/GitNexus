@@ -1062,14 +1062,17 @@ export const SWIFT_TOP_LEVEL_UNKNOWN: ReadonlySet<string> = new Set([
   'associatedtype_declaration',
 ]);
 
-const emptyCollector = (
-  topLevel: TopLevelTypes = { protocols: STANDARD_PROTOCOLS, concreteTypes: new Set() },
-): DeclCollector => ({
+const standardTopLevel = (): TopLevelTypes => ({
+  protocols: STANDARD_PROTOCOLS,
+  concreteTypes: new Set(),
+});
+
+const emptyCollector = (topLevel?: TopLevelTypes): DeclCollector => ({
   top: new Set(),
   ops: new Set(),
   stdOps: new Map(),
   anyOps: new Set(),
-  ...topLevel,
+  ...(topLevel ?? standardTopLevel()),
   results: new Map(),
   ext: new Set(),
   statics: new Set(),
