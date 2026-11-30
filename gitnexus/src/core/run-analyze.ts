@@ -115,7 +115,7 @@ import {
   isStorageVersionMismatchError,
   type StagedBuildMode,
 } from './lbug/lbug-config.js';
-import { escapeCypherString } from './lbug/cypher-escape.js';
+import { escapeCypherString } from 'gitnexus-shared';
 import { chunk } from '../lib/utils.js';
 import {
   buildSearchIndexesOrDegrade,
