@@ -247,7 +247,7 @@ export const zhCN = {
   'help.command.symbolsForRanges.description':
     '将 JSON 请求中的文件行范围映射到已索引符号（JSON 输出）',
   'help.command.impactForSymbols.description':
-    'Map symbol ids from a JSON request to the execution flows they belong to (JSON output)',
+    '将 JSON 请求中的符号 ID 映射到其所属的执行流程（JSON 输出）',
   'help.command.check.description': '对已索引图谱运行结构检查',
   'help.command.evalServer.description': '启动轻量 HTTP 服务器，用于评测期间的快速工具调用',
   'help.command.group.description': '管理仓库组，用于跨索引影响分析',
@@ -384,7 +384,7 @@ export const zhCN = {
   'help.option.cypher.limit': '最多返回的结果行数',
   'help.option.check.cycles': '检测循环导入，并在发现循环时失败',
   'help.option.symbolsForRanges.input': 'JSON 请求文件，或用 - 表示 stdin',
-  'help.option.impactForSymbols.input': 'JSON request file, or - for stdin',
+  'help.option.impactForSymbols.input': 'JSON 请求文件，或用 - 表示 stdin',
   'help.option.symbolsForRanges.side': '索引对应的快照：old 或 new',
   'help.option.evalServer.host':
     '绑定地址或可解析的主机名（默认：127.0.0.1；非回环绑定需要 GITNEXUS_AUTH_TOKEN；主机名解析为 IPv4）',
