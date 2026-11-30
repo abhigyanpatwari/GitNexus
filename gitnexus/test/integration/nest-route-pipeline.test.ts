@@ -511,7 +511,7 @@ describe('NestJS routes inherited from a base file written on one line', () => {
       '',
     ].join('\n'),
   };
-  let repo: string;
+  let repo: string | undefined;
   let result: PipelineResult;
 
   beforeAll(async () => {
@@ -524,7 +524,7 @@ describe('NestJS routes inherited from a base file written on one line', () => {
   }, 120_000);
 
   afterAll(async () => {
-    await fs.rm(repo, { recursive: true, force: true });
+    if (repo !== undefined) await fs.rm(repo, { recursive: true, force: true });
   });
 
   const route = (url: string) => {
