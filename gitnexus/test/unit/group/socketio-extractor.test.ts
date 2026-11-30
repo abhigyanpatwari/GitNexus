@@ -216,3 +216,30 @@ it('tracks unchanged let and var clients and excludes reassigned bindings', asyn
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it.each([
+  ['["/jobs"]', ['jobs']],
+  ['"/jobs"', ['jobs']],
+  ['("/", "/jobs")', ['default', 'jobs']],
+  ['[]', []],
+])('limits Python sends to the literal connect namespaces %s', async (namespaces, expected) => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'sender.py'), [
+      'import socketio',
+      'client = socketio.AsyncClient()',
+      'async def send():',
+      `    await client.connect("https://events.example", namespaces=${namespaces})`,
+      '    await client.emit("default", {})',
+      '    await client.emit("jobs", {}, namespace="/jobs")',
+      '    await client.emit("other", {}, namespace="/other")',
+    ].join('\n'));
+    const contracts = await new SocketIOExtractor().extract(null, dir, {
+      id: 'backend', path: 'backend', repoPath: dir, storagePath: dir,
+    });
+    expect(contracts.map(c => c.meta.eventName).sort()).toEqual(expected);
+    for (const contract of contracts) expect(contract.meta.origin).toBe('https://events.example');
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

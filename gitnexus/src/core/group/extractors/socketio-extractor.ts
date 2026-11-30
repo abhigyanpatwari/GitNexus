@@ -109,6 +109,20 @@ export class SocketIOExtractor {
   }
 }
 
+// Undefined means the explicitly supplied namespace selection is dynamic.
+function literalNamespaces(value: Node): Set<string> | undefined {
+  const entries = value.type === 'list' || value.type === 'tuple'
+    ? value.namedChildren.filter(child => child.type !== 'comment')
+    : [value];
+  const result = new Set<string>();
+  for (const entry of entries) {
+    const namespace = pythonStringLiteral(entry);
+    if (namespace === undefined) return undefined;
+    result.add(namespace);
+  }
+  return result;
+}
+
 function findPythonSenderEvents(tree: Parser.Tree, source: string, filePath: string): Endpoint[] {
   const root = tree.rootNode;
   const events: Endpoint[] = [];
@@ -187,7 +201,8 @@ function findPythonSenderEvents(tree: Parser.Tree, source: string, filePath: str
   }
 
   // A client that connects to multiple or dynamic origins has no exact deployment identity.
-  const origins = new Map<string, Set<string | undefined>>();
+  type Connection = { origin?: string; namespaces?: Set<string> };
+  const connections = new Map<string, Connection[]>();
   const sends: { client: string; eventName: string; namespace?: string }[] = [];
   for (const call of root.descendantsOfType('call')) {
     const method = call.childForFieldName('function');
@@ -207,9 +222,15 @@ function findPythonSenderEvents(tree: Parser.Tree, source: string, filePath: str
           (a) =>
             a.type === 'keyword_argument' && a.childForFieldName('name')?.text === 'namespaces',
         );
-      const known = origins.get(client) ?? new Set();
-      known.add(simple && url?.pathname === '/' ? url.origin : undefined);
-      origins.set(client, known);
+      const selection = args.find(a => a.type === 'keyword_argument' &&
+        a.childForFieldName('name')?.text === 'namespaces')?.childForFieldName('value');
+      const explicit = selection != null && selection.type !== 'none';
+      const namespaces = explicit ? literalNamespaces(selection) : undefined;
+      const origin = simple && url?.pathname === '/' && (!explicit || namespaces)
+        ? url.origin : undefined;
+      const known = connections.get(client) ?? [];
+      known.push({ origin, namespaces });
+      connections.set(client, known);
       continue;
     }
     const eventName = pythonStringLiteral(args[0]);
@@ -224,11 +245,18 @@ function findPythonSenderEvents(tree: Parser.Tree, source: string, filePath: str
       positional.length > 2
     )
       continue;
-    sends.push({ client, eventName, namespace: value ? pythonStringLiteral(value) : '/' });
+    const literal = value ? pythonStringLiteral(value) : undefined;
+    const namespace = !value || value.type === 'none' || literal === '' ? '/' : literal;
+    sends.push({ client, eventName, namespace });
   }
   for (const { client, eventName, namespace } of sends) {
-    const known = origins.get(client);
-    const origin = known?.size === 1 ? [...known][0] : undefined;
+    const known = connections.get(client) ?? [];
+    const possible = known.filter(c => !c.namespaces || namespace === undefined || c.namespaces.has(namespace));
+    if (known.length && !possible.length) continue;
+    // A reconnect may change the origin or the available namespaces. Assign an
+    // exact origin only when every observed connection supports this send.
+    const origins = new Set(possible.map(c => c.origin));
+    const origin = possible.length === known.length && origins.size === 1 ? possible[0].origin : undefined;
     events.push({ eventName, namespace, origin, operation: 'client.emit' });
   }
   return events;
