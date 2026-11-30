@@ -221,14 +221,19 @@ function hasWindowsNativeAddon(launcher: string): boolean {
   }
 }
 
+function runningUnderWsl(): boolean {
+  return (
+    process.platform === 'linux' && Boolean(process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP)
+  );
+}
+
 /**
  * Resolve the absolute path to the `gitnexus` binary if it's installed
  * globally (or via npm -g / yarn global). Returns null when not found.
  */
 function resolveGitnexusBin(): string | null {
   const isWin = process.platform === 'win32';
-  const isWsl =
-    process.platform === 'linux' && Boolean(process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP);
+  const isWsl = runningUnderWsl();
 
   let lines: string[];
 
@@ -1218,13 +1223,27 @@ function getCodexMcpTomlSection(entry: ReturnType<typeof getMcpEntry>): string {
   return `[${getEditorTargets().codex.tomlSection}]\ncommand = ${command}\nargs = ${args}\n`;
 }
 
+function isWindowsCodexLauncher(command: string): boolean {
+  if (!runningUnderWsl()) return false;
+  let launcher = command;
+  if (command === 'gitnexus') {
+    try {
+      launcher = execFileSync('which', ['gitnexus'], { encoding: 'utf8', timeout: 5000 }).trim();
+    } catch {
+      // PATH can change between discovery and the CLI fallback.
+      return false;
+    }
+  }
+  return path.isAbsolute(launcher) && hasWindowsNativeAddon(launcher);
+}
+
 /**
  * Append GitNexus MCP server config to Codex's config.toml if missing.
  */
 async function upsertCodexConfigToml(
   configPath: string,
   entry: ReturnType<typeof getMcpEntry>,
-): Promise<void> {
+): Promise<boolean> {
   let existing = '';
   try {
     existing = await fs.readFile(configPath, 'utf-8');
@@ -1236,15 +1255,47 @@ async function upsertCodexConfigToml(
     existing = '';
   }
 
-  if (existing.includes(`[${getEditorTargets().codex.tomlSection}]`)) {
-    return;
+  const server = codexMcpServer(existing);
+  const setLauncher = `Set command to ${JSON.stringify(entry.command)} and args to ${JSON.stringify(entry.args)} in ${configPath}.`;
+  if (server) {
+    const command = typeof server.command === 'string' ? server.command : '';
+    if (!command.trim() && !hasCodexHttpUrl(server)) {
+      throw new Error(`The existing gitnexus MCP entry has no command or URL. ${setLauncher}`);
+    }
+    if (command && command !== entry.command && isWindowsCodexLauncher(command)) {
+      throw new Error(
+        `The existing stdio configuration uses a Windows-native GitNexus launcher. ${setLauncher}`,
+      );
+    }
+    return false;
   }
 
   const section = getCodexMcpTomlSection(entry);
   const nextContent = existing.trim().length > 0 ? `${existing.trimEnd()}\n\n${section}` : section;
 
+  // TOML forbids extending an inline mcp_servers table with a new section.
+  try {
+    parseToml(nextContent);
+  } catch {
+    throw new Error(
+      `Could not append the gitnexus MCP entry to this TOML configuration. ${setLauncher}`,
+    );
+  }
+
   await fs.mkdir(path.dirname(configPath), { recursive: true });
   await fs.writeFile(configPath, `${nextContent.trimEnd()}\n`, 'utf-8');
+  return true;
+}
+
+function codexMcpServer(raw: string): Record<string, unknown> | undefined {
+  const servers = parseToml(raw).mcp_servers;
+  if (!servers || typeof servers !== 'object') return;
+  const entry = (servers as Record<string, unknown>).gitnexus;
+  if (entry && typeof entry === 'object') return entry as Record<string, unknown>;
+}
+
+function hasCodexHttpUrl(server: Record<string, unknown> | undefined): boolean {
+  return typeof server?.url === 'string' && server.url.trim().length > 0;
 }
 
 async function codexHasHttpMcpEntry(configPath: string): Promise<boolean> {
@@ -1255,15 +1306,7 @@ async function codexHasHttpMcpEntry(configPath: string): Promise<boolean> {
     if (isEnoent(err)) return false;
     throw err;
   }
-  const config = parseToml(raw);
-  const servers = config.mcp_servers;
-  if (servers === null || typeof servers !== 'object') return false;
-  const entry = (servers as Record<string, unknown>).gitnexus;
-  return (
-    entry !== null &&
-    typeof entry === 'object' &&
-    typeof (entry as Record<string, unknown>).url === 'string'
-  );
+  return hasCodexHttpUrl(codexMcpServer(raw));
 }
 
 function getCodexErrorMessage(err: unknown): string {
@@ -1332,10 +1375,12 @@ async function setupCodex(result: SetupResult): Promise<void> {
   }
 
   try {
-    await upsertCodexConfigToml(configPath, entry);
-    result.configured.push('Codex (MCP added to active config.toml)');
-  } catch (err: any) {
-    result.errors.push(`Codex: ${err.message}`);
+    const changed = await upsertCodexConfigToml(configPath, entry);
+    result.configured.push(
+      changed ? 'Codex (MCP added to active config.toml)' : 'Codex (existing MCP entry kept)',
+    );
+  } catch (err) {
+    result.errors.push(getCodexErrorMessage(err));
   }
 }
 
