@@ -374,6 +374,36 @@ describe('Graph-RAG impact risk contract', () => {
     expect(output).toContain('Could not uniquely match');
   });
 
+  it.each([
+    ['upstream', "src/a'b\\c.ts", "src/a\\'b\\\\c.ts"],
+    ['downstream', "src/a'b\\c.ts", "src/a\\'b\\\\c.ts"],
+    ['upstream', undefined, "a\\'b\\\\c.ts"],
+    ['downstream', undefined, "a\\'b\\\\c.ts"],
+  ] as const)(
+    'escapes %s File queries with stored path %s',
+    async (direction, filePath, escapedPath) => {
+      const executeQuery = vi.fn(async (query: string) => {
+        if (query.includes('LIMIT 10')) return [{ id: 'file-id', nodeType: 'File', filePath }];
+        if (query.includes('1 AS depth')) {
+          return [{ id: 'other-id', name: 'other', nodeType: 'Function', filePath: 'other.ts' }];
+        }
+        return [];
+      });
+
+      const output = await impactTool({ ...noOpBackend, executeQuery }).invoke({
+        target: "a'b\\c.ts",
+        direction,
+        maxDepth: 1,
+      });
+
+      const owner = direction === 'upstream' ? 'callee' : 'caller';
+      expect(executeQuery).toHaveBeenCalledWith(
+        expect.stringContaining(`WHERE ${owner}.filePath = '${escapedPath}'`),
+      );
+      expect(output).toContain('other.ts');
+    },
+  );
+
   it('escapes Cypher string literals with backslash escapes rather than SQL quote doubling', async () => {
     expect(escapeCypherString("we'ird\\path")).toBe("we\\'ird\\\\path");
 
