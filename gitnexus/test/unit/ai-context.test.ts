@@ -1342,7 +1342,9 @@ Resources: gitnexus://repo/TestProject/context
       expect(content).toContain(checkoutGuidance);
       expect(content).toContain(`${localNote}${eol}${eol}${fencedExample.replaceAll('\n', eol)}`);
       expect(content.startsWith(`${localNote}${eol}${eol}`)).toBe(true);
-      expect(content.split(previousRepo)).toHaveLength(4); // Only the three user-written calls.
+      expect(content).not.toContain(legacyIntroduction);
+      // The old generated introduction is gone. Both notes and the fenced example remain.
+      expect(content.split(previousRepo)).toHaveLength(4);
     }
 
     const repeated = await generateAIContextFiles(

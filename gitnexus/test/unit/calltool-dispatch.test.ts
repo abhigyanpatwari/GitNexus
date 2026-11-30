@@ -4296,21 +4296,27 @@ describe('LocalBackend.resolveRepo', () => {
   });
 
   it.each(['renamed-app', 'app'])(
-    'selects the intended checkout from generated MCP guidance when its local alias is %s',
+    'resolves the absolute path from list_repos when generated MCP guidance describes alias %s',
     async (localAlias) => {
-      const { dirA: checkout, entries } = makeSharedPrefixFixture(localAlias, 'app');
+      const { dirA: checkout, dirB, entries } = makeSharedPrefixFixture(localAlias, 'app');
       vi.mocked(listRegisteredRepos).mockResolvedValue(entries);
       vi.mocked(getGitRoot).mockReturnValue(null);
       const backend = new LocalBackend();
       await backend.init();
 
       const generated = generateGitNexusContent('app', {});
-      const literal = generated.match(/context\(\{name: "symbolName", repo: ("[^"\n]+")\}\)/)?.[1];
-      if (literal === undefined) throw new Error('Generated context example has no repo selector');
-      const selector = JSON.parse(literal);
-      const listed = (await backend.listRepos()).find((repo) => repo.path === checkout);
-      if (listed === undefined) throw new Error('The intended checkout is missing from list_repos');
-      const resolved = await backend.resolveRepo(selector === '<repo>' ? listed.path : selector);
+      expect(generated).toContain(
+        '> MCP `<repo>`: match the intended repo via active server `list_repos` (local absolute path;',
+      );
+      expect(generated).toContain('context({name: "symbolName", repo: "<repo>"})');
+
+      // A repo named "app" also exists at a different path. Neither the
+      // generated project label nor the registry alias identifies this checkout.
+      const repos = await backend.listRepos();
+      expect(repos.map((repo) => repo.path)).toContain(dirB);
+      const matches = repos.filter((repo) => repo.path === checkout);
+      expect(matches).toHaveLength(1);
+      const resolved = await backend.resolveRepo(matches[0].path);
       expect(resolved.repoPath).toBe(checkout);
     },
   );
