@@ -4310,7 +4310,7 @@ describe('LocalBackend.resolveRepo', () => {
       const selector = JSON.parse(literal);
       const listed = (await backend.listRepos()).find((repo) => repo.path === checkout);
       if (listed === undefined) throw new Error('The intended checkout is missing from list_repos');
-      const resolved = await backend.resolveRepo(selector === '<path>' ? listed.path : selector);
+      const resolved = await backend.resolveRepo(selector === '<repo>' ? listed.path : selector);
       expect(resolved.repoPath).toBe(checkout);
     },
   );

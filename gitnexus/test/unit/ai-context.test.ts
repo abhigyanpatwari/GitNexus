@@ -12,6 +12,8 @@ import {
 import { _captureLogger } from '../../src/core/logger.js';
 
 const checkoutGuidance =
+  '> MCP `<repo>`: match the intended repo via active server `list_repos` (local absolute path; Hub `owner/repo@branch` or ID). Local MCP/CLI only: scope and merge-base examples. Hub `detect_changes({changed_files: ["src/file.ts"], repo: "<repo>"})` uses listed files, not a Git diff.';
+const previousRepoGuidance =
   '> For MCP `<repo>`, find the intended repo via `list_repos` on the active server: absolute checkout path locally, `owner/repo@branch` or ID on Hub.';
 const legacyPathGuidance = "> MCP `<path>` is this checkout's absolute `list_repos` path.";
 
@@ -744,7 +746,7 @@ describe('generateAIContextFiles', () => {
     }
   });
 
-  it('routes generated MCP examples to the local checkout path (#1542)', async () => {
+  it('distinguishes local diff from Hub file-list analysis (#1542)', async () => {
     const repoName = 'workspace "$& `dev`"';
     const repo = '"<repo>"';
     await generateAIContextFiles(tmpDir, storagePath, repoName, {}, undefined, {
@@ -766,6 +768,9 @@ describe('generateAIContextFiles', () => {
     for (const file of ['AGENTS.md', 'CLAUDE.md']) {
       const content = await fs.readFile(path.join(tmpDir, file), 'utf8');
       expect(content).toContain(checkoutGuidance);
+      const hubCall = /^> .*Hub `(detect_changes\(.*?\))`/m.exec(content)?.[1];
+      expect(hubCall).toBe('detect_changes({changed_files: ["src/file.ts"], repo: "<repo>"})');
+      expect(hubCall).not.toMatch(/scope|base_ref/);
       expect(content).toContain(`indexed by GitNexus as **${repoName}**`);
       for (const call of expected) expect(content).toContain('`' + call + '`');
     }
@@ -785,7 +790,9 @@ describe('generateAIContextFiles', () => {
       const content = generateGitNexusContent('@team', {}, { hasPdg, skipSkills: true });
       expect(content).toContain('indexed by GitNexus as **@team**');
       expect(content).not.toContain('repo: "@team"');
-      expect(content.split('repo: "<repo>"')).toHaveLength(hasPdg ? 9 : 7);
+      expect(content.replace(checkoutGuidance, '').split('repo: "<repo>"')).toHaveLength(
+        hasPdg ? 9 : 7,
+      );
     },
   );
 
@@ -794,8 +801,8 @@ describe('generateAIContextFiles', () => {
     const localNote = 'Our group configuration uses `repo: "@team"`.';
     const legacyBlock = source
       .replace('**OldAlias**', '**@team**')
+      .replace(checkoutGuidance + '\n', '')
       .replaceAll('repo: "<repo>"', 'repo: "@team"')
-      .replace(`${checkoutGuidance}\n`, '')
       .replace(
         '<!-- gitnexus:start -->',
         `<!-- gitnexus:start -->\n<!-- gitnexus:keep -->\n${localNote}`,
@@ -808,14 +815,14 @@ describe('generateAIContextFiles', () => {
     expect(migrated).toContain('indexed by GitNexus as **@team**');
     expect(migrated).toContain(localNote);
     expect(migrated.split('repo: "@team"')).toHaveLength(2);
-    expect(migrated.split('repo: "<repo>"')).toHaveLength(7);
+    expect(migrated.replace(checkoutGuidance, '').split('repo: "<repo>"')).toHaveLength(7);
 
     await generateAIContextFiles(tmpDir, storagePath, 'NewAlias', {});
     const renamed = await fs.readFile(file, 'utf8');
     expect(renamed).toContain('indexed by GitNexus as **NewAlias**');
     expect(renamed).toContain(localNote);
     expect(renamed).toContain(checkoutGuidance);
-    expect(renamed.split('repo: "<repo>"')).toHaveLength(7);
+    expect(renamed.replace(checkoutGuidance, '').split('repo: "<repo>"')).toHaveLength(7);
     expect(renamed.split('repo: "@team"')).toHaveLength(2);
   });
 
@@ -1289,8 +1296,8 @@ Resources: gitnexus://repo/TestProject/context
     const options = { hasPdg: true, skipSkills: true };
     const stats = { nodes: 7, edges: 3, processes: 1 };
     const oldBlock = generateGitNexusContent(previousName, stats, options)
-      .replaceAll('repo: "<repo>"', () => `repo: ${previousRepo}`)
-      .replace(`${checkoutGuidance}\n`, '');
+      .replace(checkoutGuidance + '\n', '')
+      .replaceAll('repo: "<repo>"', () => `repo: ${previousRepo}`);
     const oldImpact = `impact({target: "symbolName", direction: "upstream", repo: ${previousRepo}})`;
     const fencedExample = [
       '~~~markdown',
@@ -1406,7 +1413,7 @@ Custom migration example: \`context({name: "symbolName"})\`.
       for (const file of ['AGENTS.md', 'CLAUDE.md']) {
         const content = await fs.readFile(path.join(tmpDir, file), 'utf8');
         expect(content).toContain(`indexed by GitNexus as **${name}**.`);
-        expect(content.split('repo: "<repo>"')).toHaveLength(9);
+        expect(content.replace(checkoutGuidance, '').split('repo: "<repo>"')).toHaveLength(9);
         expect(content).toContain(checkoutGuidance);
         expect(content).toContain('Custom migration example: `context({name: "symbolName"})`.');
       }
@@ -2614,67 +2621,73 @@ Before release, run \`detect_changes({scope: "compare", base_ref: "main"})\` and
     }
   });
 
-  it('refreshes the stock review sentence with its own selector and runner', async () => {
-    const options = { defaultBranch: 'main', runnerPath: '.external-index/run.cjs' };
-    const stock = generateGitNexusContent('IntendedCheckout', {}, options);
-    const stockLine =
-      stock.split('\n').find((line) => line.includes('fetch target branch "main"')) ?? '';
-    expect(stockLine).not.toBe('');
-    const retainedExamples = [
-      '<!-- gitnexus:keep -->',
-      '~~~markdown',
-      legacyPathGuidance,
-      'pass that SHA to `detect_changes({scope: "compare", base_ref: "<merge-base SHA>", repo: "ForeignCheckout"})` or `node .foreign/run.cjs detect-changes --scope compare --base-ref "<merge-base SHA>" --repo .`.',
-      '> ~~~',
-      'For regression review, fetch target branch "still-fenced" from its remote; compute its merge base with the reviewed HEAD and pass that SHA to `detect_changes({scope: "compare", base_ref: "<merge-base SHA>", repo: "StillFencedCheckout"})`.',
-      '~~~',
-      '<!--',
-      'For regression review, fetch target branch "docs" from its remote; compute its merge base with the reviewed HEAD and pass that SHA to `detect_changes({scope: "compare", base_ref: "<merge-base SHA>", repo: "CommentCheckout"})`.',
-      '-->',
-      '> ~~~markdown',
-      '> For regression review, fetch target branch "quoted" from its remote; compute its merge base with the reviewed HEAD and pass that SHA to `detect_changes({scope: "compare", base_ref: "<merge-base SHA>", repo: "QuotedCheckout"})`.',
-      '> ~~~',
-      '- ~~~markdown',
-      '  For regression review: `detect_changes({scope: "compare", base_ref: "other"})`.',
-      '  ~~~',
-    ].join('\n');
-    const introNote = ' Keep this adjacent note.';
-    const explicit = stockLine.replace('repo: "<repo>"', 'repo: "my-other-checkout"');
-    const withRetainedProse = (content: string) =>
-      content
-        .replace('## Always Do', () => `${retainedExamples}\n\n## Always Do`)
-        .replace('<!-- gitnexus:end -->', () => `${explicit}\n\n<!-- gitnexus:end -->`);
-    const seed = withRetainedProse(
-      stock
-        .replace(checkoutGuidance, legacyPathGuidance + introNote)
-        .replaceAll('repo: "<repo>"', 'repo: "<path>"'),
-    );
-    const expected = withRetainedProse(
-      stock
-        .replace(checkoutGuidance, checkoutGuidance + introNote)
-        .replace(stockLine, () => stockLine.replace('"main"', '"develop"')),
-    );
-    for (const [file, eol] of [
-      ['AGENTS.md', '\n'],
-      ['CLAUDE.md', '\r\n'],
-    ] as const) {
-      await fs.writeFile(path.join(tmpDir, file), seed.replaceAll('\n', eol));
-    }
-
-    expect((await refreshBaseRefLine(tmpDir, 'develop')).files.sort()).toEqual([
-      'AGENTS.md',
-      'CLAUDE.md',
-    ]);
-    for (const [file, eol] of [
-      ['AGENTS.md', '\n'],
-      ['CLAUDE.md', '\r\n'],
-    ] as const) {
-      expect(await fs.readFile(path.join(tmpDir, file), 'utf8')).toBe(
-        expected.replaceAll('\n', eol),
+  it.each([
+    [legacyPathGuidance, '<path>'],
+    [previousRepoGuidance, '<repo>'],
+  ])(
+    'refreshes the stock guidance and preserves local examples after %s',
+    async (legacy, selector) => {
+      const options = { defaultBranch: 'main', runnerPath: '.external-index/run.cjs' };
+      const stock = generateGitNexusContent('IntendedCheckout', {}, options);
+      const stockLine =
+        stock.split('\n').find((line) => line.includes('fetch target branch "main"')) ?? '';
+      expect(stockLine).not.toBe('');
+      const retainedExamples = [
+        '<!-- gitnexus:keep -->',
+        '~~~markdown',
+        legacyPathGuidance,
+        'pass that SHA to `detect_changes({scope: "compare", base_ref: "<merge-base SHA>", repo: "ForeignCheckout"})` or `node .foreign/run.cjs detect-changes --scope compare --base-ref "<merge-base SHA>" --repo .`.',
+        '> ~~~',
+        'For regression review, fetch target branch "still-fenced" from its remote; compute its merge base with the reviewed HEAD and pass that SHA to `detect_changes({scope: "compare", base_ref: "<merge-base SHA>", repo: "StillFencedCheckout"})`.',
+        '~~~',
+        '<!--',
+        'For regression review, fetch target branch "docs" from its remote; compute its merge base with the reviewed HEAD and pass that SHA to `detect_changes({scope: "compare", base_ref: "<merge-base SHA>", repo: "CommentCheckout"})`.',
+        '-->',
+        '> ~~~markdown',
+        '> For regression review, fetch target branch "quoted" from its remote; compute its merge base with the reviewed HEAD and pass that SHA to `detect_changes({scope: "compare", base_ref: "<merge-base SHA>", repo: "QuotedCheckout"})`.',
+        '> ~~~',
+        '- ~~~markdown',
+        '  For regression review: `detect_changes({scope: "compare", base_ref: "other"})`.',
+        '  ~~~',
+      ].join('\n');
+      const introNote = ' Keep this adjacent note.';
+      const explicit = stockLine.replace('repo: "<repo>"', 'repo: "my-other-checkout"');
+      const withRetainedProse = (content: string) =>
+        content
+          .replace('## Always Do', () => `${retainedExamples}\n\n## Always Do`)
+          .replace('<!-- gitnexus:end -->', () => `${explicit}\n\n<!-- gitnexus:end -->`);
+      const seed = withRetainedProse(
+        stock
+          .replace(checkoutGuidance, legacy + introNote)
+          .replaceAll('repo: "<repo>"', () => `repo: "${selector}"`),
       );
-    }
-    expect((await refreshBaseRefLine(tmpDir, 'develop')).files).toEqual([]);
-  });
+      const expected = withRetainedProse(
+        stock
+          .replace(checkoutGuidance, checkoutGuidance + introNote)
+          .replace(stockLine, () => stockLine.replace('"main"', '"develop"')),
+      );
+      for (const [file, eol] of [
+        ['AGENTS.md', '\n'],
+        ['CLAUDE.md', '\r\n'],
+      ] as const) {
+        await fs.writeFile(path.join(tmpDir, file), seed.replaceAll('\n', eol));
+      }
+
+      expect((await refreshBaseRefLine(tmpDir, 'develop')).files.sort()).toEqual([
+        'AGENTS.md',
+        'CLAUDE.md',
+      ]);
+      for (const [file, eol] of [
+        ['AGENTS.md', '\n'],
+        ['CLAUDE.md', '\r\n'],
+      ] as const) {
+        expect(await fs.readFile(path.join(tmpDir, file), 'utf8')).toBe(
+          expected.replaceAll('\n', eol),
+        );
+      }
+      expect((await refreshBaseRefLine(tmpDir, 'develop')).files).toEqual([]);
+    },
+  );
 
   it('refreshBaseRefLine updates current merge-base guidance idempotently (#3509)', async () => {
     const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-review-target-'));

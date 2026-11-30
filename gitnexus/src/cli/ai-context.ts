@@ -192,8 +192,10 @@ function retainedCommunitySkillRows(section: string, noStats?: boolean): string 
 const MCP_REPO_SELECTOR = '"<repo>"';
 const LEGACY_MCP_PATH_SELECTOR = '"<path>"';
 const LEGACY_MCP_PATH_GUIDANCE = "> MCP `<path>` is this checkout's absolute `list_repos` path.";
-const MCP_CHECKOUT_GUIDANCE =
+const LEGACY_MCP_REPO_GUIDANCE =
   '> For MCP `<repo>`, find the intended repo via `list_repos` on the active server: absolute checkout path locally, `owner/repo@branch` or ID on Hub.';
+const MCP_CHECKOUT_GUIDANCE =
+  '> MCP `<repo>`: match the intended repo via active server `list_repos` (local absolute path; Hub `owner/repo@branch` or ID). Local MCP/CLI only: scope and merge-base examples. Hub `detect_changes({changed_files: ["src/file.ts"], repo: "<repo>"})` uses listed files, not a Git diff.';
 
 export function generateGitNexusContent(
   projectName: string,
@@ -278,9 +280,9 @@ ${MCP_CHECKOUT_GUIDANCE}
       ? ` For unified PDG impact, add \`mode: "pdg"\` with optional \`line: <N>\` — it returns statement-level \`affectedStatements\` over CDG + REACHING_DEF and inter-procedural symbols in \`interproceduralByDepth\`/\`byDepth\`; no-layer/degraded PDG results are UNKNOWN-risk notes (\`--pdg\` layer). CLI equivalent: \`${runner} impact "symbolName" --direction upstream --mode pdg --line <N> --repo .\`.`
       : ''
   }
-- **MUST analyze changes before commit.** Run \`detect_changes({scope: "all", repo: ${mcpRepo}})\` or \`${runner} detect-changes --scope all --repo .\`. \`partial: true\` or \`truncated: true\` is not a clean check — a zero means unseen, not unaffected; re-run it. ${regressionReviewGuidance(defaultBranch, runner, mcpRepo)}
+- **MUST analyze changes before commit.** Run \`detect_changes({scope: "all", repo: ${mcpRepo}})\` or \`${runner} detect-changes --scope all --repo .\`. \`partial: true\` or \`truncated: true\` means incomplete; rerun even if zero. ${regressionReviewGuidance(defaultBranch, runner, mcpRepo)}
 - MUST warn on HIGH/CRITICAL \`risk\` pre-edit; never use \`riskSharedAxes\` to waive a HIGH/CRITICAL \`risk\` warning. MCP File omits axes; Graph-RAG expands File.
-- **MUST treat \`risk: UNKNOWN\` as unresolved, not as low.** An empty caller set can miss plain-object property access, dynamic dispatch, or cross-language calls. Read \`impact\`'s \`riskNote\` and confirm with text search before editing or deleting; never proceed on a zero alone.
+- **MUST treat \`risk: UNKNOWN\` as unresolved, not as low.** The index may miss plain-object property access, dynamic dispatch, or cross-language calls. Read \`impact\`'s \`riskNote\` and confirm with text search before edits/deletes; zero alone is inconclusive.
 - **MUST use \`query({search_query: "concept", repo: ${mcpRepo}})\` for concepts/flows, \`context({name: "symbolName", repo: ${mcpRepo}})\` for a named symbol, or \`impact\` for blast radius, on read-only callers, dependencies, imports, or execution flow.** Graph first; text search only for empty/\`UNKNOWN\`/literals.${
     hasSpringActuator
       ? '\n- Spring Actuator runtime evidence is enabled. A Route is authoritative only when `runtimeConfirmed === true`; `runtimeSource` is provenance and may also describe conflicts. Snapshot values are never persisted.'
@@ -295,7 +297,7 @@ ${MCP_CHECKOUT_GUIDANCE}
 ## Never Do
 
 - NEVER edit code/config/tests without MCP/CLI impact.
-- NEVER ignore HIGH or CRITICAL risk warnings from impact analysis, and never read \`UNKNOWN\` as an all-clear — it means the walk could not answer, which is the one verdict that requires confirming by other means.
+- NEVER ignore HIGH or CRITICAL risk warnings from impact analysis, and never read \`UNKNOWN\` as an all-clear: verify it by other means.
 - NEVER rename symbols with find-and-replace — use \`rename\` with \`dry_run: true\`, review semantic spans and coverage, then apply with \`dry_run: false\` and its \`plan_token\`.
 - NEVER commit before MCP/CLI graph change analysis.
 
@@ -489,14 +491,34 @@ function generatedMcpArguments(line: string): readonly string[] {
   return example?.[1] ?? (GENERATED_REVIEW_LINE.test(line) ? STANDALONE_COMPARE_ARGUMENTS : []);
 }
 
-/** Visit source lines that can contain a generated instruction, retaining original Markdown bytes. */
-function mapInstructionProse(
-  section: string,
-  update: (line: string, offset: number) => string,
-): string {
-  const tree = fromMarkdown(section);
-  type LineKind = 'prose' | 'list' | 'quote';
-  type MarkdownNode = typeof tree | (typeof tree.children)[number];
+type LineKind = 'prose' | 'list' | 'quote';
+type MarkdownRoot = ReturnType<typeof fromMarkdown>;
+type MarkdownNode = MarkdownRoot | MarkdownRoot['children'][number];
+
+type AllowInstructionParagraph = (node: MarkdownNode, kind: LineKind) => void;
+
+function visitQuoteParagraphs(
+  block: Extract<MarkdownNode, { type: 'blockquote' }>,
+  allow: AllowInstructionParagraph,
+): void {
+  for (const child of block.children) {
+    if (child.type === 'paragraph') allow(child, 'quote');
+  }
+}
+
+function visitListOpenings(
+  block: Extract<MarkdownNode, { type: 'list' }>,
+  allow: AllowInstructionParagraph,
+): void {
+  for (const item of block.children) {
+    const first = item.children[0];
+    if (first?.type === 'paragraph' && first.position?.start.line === item.position?.start.line) {
+      allow(first, 'list');
+    }
+  }
+}
+
+function instructionLineKinds(tree: MarkdownRoot): Map<number, LineKind> {
   const lines = new Map<number, LineKind>();
   function allowParagraph(node: MarkdownNode, kind: LineKind): void {
     const position = node.position;
@@ -509,74 +531,75 @@ function mapInstructionProse(
   // list or quotation retain that container even when their source has no marker.
   for (const block of tree.children) {
     if (block.type === 'paragraph') allowParagraph(block, 'prose');
-    if (block.type === 'blockquote') {
-      for (const child of block.children) {
-        if (child.type === 'paragraph') allowParagraph(child, 'quote');
-      }
-    }
-    if (block.type === 'list') {
-      for (const item of block.children) {
-        const first = item.children[0];
-        if (
-          first?.type === 'paragraph' &&
-          first.position?.start.line === item.position?.start.line
-        ) {
-          allowParagraph(first, 'list');
-        }
-      }
-    }
+    if (block.type === 'blockquote') visitQuoteParagraphs(block, allowParagraph);
+    if (block.type === 'list') visitListOpenings(block, allowParagraph);
   }
+  return lines;
+}
 
+function literalRangeEnd(node: MarkdownNode, section: string, end: number): number {
+  if (node.type !== 'html' || !node.value.startsWith('<!--')) return end;
+  // A CommonMark HTML block ends on the line containing the first close,
+  // but the raw HTML can start another comment on that line.
+  const close = node.value.lastIndexOf('-->');
+  if (close < 0 || !/^[^<]*<!--/.test(node.value.slice(close + 3))) return end;
+  const nextClose = section.indexOf('-->', end);
+  return nextClose === -1 ? section.length : nextClose + 3;
+}
+
+function instructionLiteralRanges(tree: MarkdownRoot, section: string) {
   const literals: { start: number; end: number }[] = [];
-  function collectLiterals(node: MarkdownNode, inline = false): void {
+  function collect(node: MarkdownNode, inline = false): void {
     const position = node.position;
-    if (
-      position?.start.offset !== undefined &&
-      position.end.offset !== undefined &&
-      (node.type === 'code' ||
-        node.type === 'html' ||
-        (inline && node.type !== 'text' && position.start.line !== position.end.line))
-    ) {
-      // Ordinary one-line code spans contain the stock MCP example itself.
-      let end = position.end.offset;
-      if (node.type === 'html' && node.value.startsWith('<!--')) {
-        // A CommonMark HTML block ends on the line containing the first close.
-        // Its raw HTML can open another comment on that very same line.
-        const close = node.value.lastIndexOf('-->');
-        if (close >= 0 && /^[^<]*<!--/.test(node.value.slice(close + 3))) {
-          const nextClose = section.indexOf('-->', end);
-          end = nextClose === -1 ? section.length : nextClose + 3;
-        }
-      }
-      literals.push({ start: position.start.offset, end });
-    } else if ('children' in node) {
-      for (const child of node.children)
-        collectLiterals(child, inline || node.type === 'paragraph');
+    const isLiteral =
+      node.type === 'code' ||
+      node.type === 'html' ||
+      (inline && node.type !== 'text' && position?.start.line !== position?.end.line);
+    const start = position?.start.offset;
+    const end = position?.end.offset;
+    if (isLiteral && start !== undefined && end !== undefined) {
+      literals.push({ start, end: literalRangeEnd(node, section, end) });
+      return;
+    }
+    // One-line code spans may contain the stock MCP example itself.
+    if ('children' in node) {
+      for (const child of node.children) collect(child, inline || node.type === 'paragraph');
     }
   }
-  collectLiterals(tree);
+  collect(tree);
+  return literals;
+}
 
+function canRewriteInstruction(kind: LineKind | undefined, line: string): boolean {
+  if (!line) return false;
+  if (kind === 'quote') return line.startsWith('> ');
+  if (kind === 'list') return line.startsWith('- ');
+  return kind === 'prose';
+}
+
+/** Visit generated instruction candidates without changing other Markdown bytes. */
+function mapInstructionProse(
+  section: string,
+  update: (line: string, offset: number) => string,
+): string {
+  const tree = fromMarkdown(section);
+  const lines = instructionLineKinds(tree);
+  const literals = instructionLiteralRanges(tree, section);
+  const parts = section.split(/(\r\n|[\r\n])/);
+  let offset = 0;
   let next = 0;
-  let row = 0;
-  return section.replace(
-    /([^\r\n]*)(\r\n|[\r\n]|$)/g,
-    (source, line: string, eol: string, offset: number) => {
-      const kind = lines.get(++row);
-      if (
-        !line ||
-        !kind ||
-        (kind === 'quote' && !line.startsWith('> ')) ||
-        (kind === 'list' && !line.startsWith('- '))
-      )
-        return source;
-      while (next < literals.length && literals[next].end <= offset) next++;
-      const literal = literals[next];
-      if (!literal || literal.start >= offset + line.length) return update(line, offset) + eol;
-      // A fragment after a literal on this line is never the start of a stock instruction.
-      const end = Math.max(0, literal.start - offset);
-      return end ? update(line.slice(0, end), offset) + line.slice(end) + eol : source;
-    },
-  );
+  for (let i = 0; i < parts.length; i += 2) {
+    const line = parts[i];
+    const start = offset;
+    offset += line.length + (parts[i + 1]?.length ?? 0);
+    if (!canRewriteInstruction(lines.get(i / 2 + 1), line)) continue;
+    while (next < literals.length && literals[next].end <= start) next++;
+    const literal = literals[next];
+    const editable = literal ? Math.max(0, literal.start - start) : line.length;
+    // A fragment after a literal never starts a stock instruction.
+    if (editable) parts[i] = update(line.slice(0, editable), start) + line.slice(editable);
+  }
+  return parts.join('');
 }
 
 // A kept header can spell a checkout name and an author note in exactly the same
@@ -595,6 +618,40 @@ function rememberHeaderName(section: string, name: string): string {
     );
 }
 
+function extendHeaderFromText(
+  source: string,
+  start: number,
+  stop: number,
+  initial: string,
+  boundary: RegExp,
+): string {
+  let project = initial;
+  for (const stars of source.slice(start, stop).matchAll(/\*{2,}/gu)) {
+    if (/^[.!?;:(]/u.test(source.slice(project.length).trimStart())) break;
+    const at = start + stars.index;
+    const end = at + stars[0].length;
+    if (at < project.length || !/[^\s\\/]/u.test(source[at - 1])) continue;
+    if (boundary.test(source.slice(end))) project = source.slice(0, end);
+  }
+  return project;
+}
+
+function unmatchedHeaderProject(source: string, initial: string, boundary: RegExp): string {
+  let project = initial;
+  // An unmatched closing delimiter belongs to the literal name. An opening
+  // delimiter, e.g. "and keep **this note**", belongs to the user's prose.
+  const paragraph = fromMarkdown(source).children[0];
+  if (paragraph?.type !== 'paragraph') return initial;
+  for (const child of paragraph.children) {
+    if (child.type !== 'text') continue;
+    const start = child.position?.start.offset;
+    const stop = child.position?.end.offset;
+    if (start === undefined || stop === undefined) continue;
+    project = extendHeaderFromText(source, start, stop, project, boundary);
+  }
+  return project;
+}
+
 /** Old headers wrote registry names literally between stars, including names containing **. */
 function headerProject(source: string, initial: string, section: string) {
   if (!source.slice(initial.length).includes('**')) return { project: initial, remember: false };
@@ -606,33 +663,7 @@ function headerProject(source: string, initial: string, section: string) {
     const project = '**' + Buffer.from(recorded, 'base64').toString('utf8') + '**';
     if (matchesHeader(project)) return { project, remember: true };
   }
-  let project = initial;
-  // An unmatched closing delimiter belongs to the literal name. An opening
-  // delimiter, e.g. "and keep **this note**", belongs to the user's prose.
-  const paragraph = fromMarkdown(source).children[0];
-  if (paragraph?.type === 'paragraph') {
-    for (const child of paragraph.children) {
-      if (
-        child.type !== 'text' ||
-        child.position?.start.offset === undefined ||
-        child.position.end.offset === undefined
-      )
-        continue;
-      const start = child.position.start.offset;
-      const text = source.slice(start, child.position.end.offset);
-      for (const stars of text.matchAll(/\*{2,}/gu)) {
-        if (/^[.!?;:(]/u.test(source.slice(project.length).trimStart())) break;
-        const at = start + stars.index;
-        const end = at + stars[0].length;
-        if (
-          at >= project.length &&
-          /[^\s\\/]/u.test(source[at - 1]) &&
-          boundary.test(source.slice(end))
-        )
-          project = source.slice(0, end);
-      }
-    }
-  }
+  const project = unmatchedHeaderProject(source, initial, boundary);
   // A serialized stock selector retains the exact spelling even if the
   // name contains balanced emphasis. An explicit sibling only qualifies if
   // its complete literal also matches the header, including its boundary.
@@ -723,19 +754,21 @@ function portableMcpSelector(
   }
 }
 
+/** Return only the stock prefix, leaving adjacent custom notes untouched. */
+function legacyMcpIntroduction(line: string, previousName: string | undefined): string | undefined {
+  if (line.startsWith(LEGACY_MCP_REPO_GUIDANCE)) return LEGACY_MCP_REPO_GUIDANCE;
+  if (line.startsWith(LEGACY_MCP_PATH_GUIDANCE)) return LEGACY_MCP_PATH_GUIDANCE;
+  const match = LEGACY_MCP_INTRO.exec(line);
+  return match && portableMcpSelector(match[1], previousName) === MCP_REPO_SELECTOR
+    ? match[0]
+    : undefined;
+}
+
 /** Upgrade stock examples without replacing the surrounding kept block. */
 function refreshKeptMcpSelectors(section: string, previousName: string | undefined): string {
-  const isGeneratedIntroduction = (line: string) => {
-    const match = LEGACY_MCP_INTRO.exec(line);
-    return match && portableMcpSelector(match[1], previousName) === MCP_REPO_SELECTOR;
-  };
   let needsGuidance = true;
   mapInstructionProse(section, (line) => {
-    if (
-      line.startsWith(MCP_CHECKOUT_GUIDANCE) ||
-      line.startsWith(LEGACY_MCP_PATH_GUIDANCE) ||
-      isGeneratedIntroduction(line)
-    ) {
+    if (line.startsWith(MCP_CHECKOUT_GUIDANCE) || legacyMcpIntroduction(line, previousName)) {
       needsGuidance = false;
     }
     return line;
@@ -743,12 +776,8 @@ function refreshKeptMcpSelectors(section: string, previousName: string | undefin
 
   let hasStandalone = false;
   const migrated = mapInstructionProse(section, (line) => {
-    if (line.startsWith(LEGACY_MCP_PATH_GUIDANCE)) {
-      return MCP_CHECKOUT_GUIDANCE + line.slice(LEGACY_MCP_PATH_GUIDANCE.length);
-    }
-    if (isGeneratedIntroduction(line)) {
-      return line.replace(LEGACY_MCP_INTRO, () => MCP_CHECKOUT_GUIDANCE);
-    }
+    const legacy = legacyMcpIntroduction(line, previousName);
+    if (legacy) return MCP_CHECKOUT_GUIDANCE + line.slice(legacy.length);
     let hasStockCall = false;
     const argumentsToCheck = generatedMcpArguments(line);
     for (const args of argumentsToCheck) {
@@ -783,6 +812,41 @@ function prependCheckoutGuidance(section: string): string {
 // quote/list containers and indented examples has a different line prefix.
 const GENERATED_REVIEW_LINE =
   /^(?:- \*\*MUST analyze changes before commit\.\*\*|For regression review\b|(?:For )?target branch\b|Regression base:|- run detect_changes\()/;
+
+const MERGE_BASE_INTROS = [
+  /(?:For (?:regression review of )?)?target branch "(?:[^"\\]|\\.)*": `git fetch origin -- [^`\n]+`; pass `git merge-base [^`\n]+ HEAD`'s SHA/,
+  /Regression base: (?:PR GitHub `baseRefOid`\/`headRefOid`|exact PR base\/head commits from host metadata); target branch "(?:[^"\\]|\\.)*" via tracking remote\. Fetch both; pass merge-base SHA/,
+  /For regression review, fetch target branch "(?:[^"\\]|\\.)*" from its remote; compute its merge base with the reviewed HEAD and pass that SHA/,
+];
+const MERGE_BASE_CALL =
+  /^ to `detect_changes\(\{scope: "compare", base_ref: "<merge-base SHA>"(?:, repo: ("(?:[^"\\`]|\\.)*"))?\}\)`/;
+const MERGE_BASE_CLI =
+  /^ or `([^`\n]+?) detect-changes --scope compare --base-ref "<merge-base SHA>" --repo \.`/;
+
+function replaceFirstMergeBaseReview(
+  block: string,
+  replacement: (selector?: string, runner?: string) => string,
+): string | undefined {
+  let found = false;
+  const updated = mapInstructionProse(block, (line) => {
+    if (found || !GENERATED_REVIEW_LINE.test(line)) return line;
+    for (const pattern of MERGE_BASE_INTROS) {
+      const intro = pattern.exec(line);
+      if (!intro) continue;
+      const introEnd = intro.index + intro[0].length;
+      const call = MERGE_BASE_CALL.exec(line.slice(introEnd));
+      if (!call) continue;
+      let end = introEnd + call[0].length;
+      const cli = MERGE_BASE_CLI.exec(line.slice(end));
+      end += cli?.[0].length ?? 0;
+      if (line[end] !== '.') continue;
+      found = true;
+      return line.slice(0, intro.index) + replacement(call[1], cli?.[1]) + line.slice(end + 1);
+    }
+    return line;
+  });
+  return found ? updated : undefined;
+}
 
 function replaceFirstInstructionLine(
   block: string,
@@ -1302,15 +1366,12 @@ export async function refreshBaseRefLine(
       return portable;
     };
     let newBlock =
-      replaceFirstInstructionLine(
-        block,
-        /(?:(?:For (?:regression review of )?)?target branch "(?:[^"\\]|\\.)*": `git fetch origin -- [^`\n]+`; pass `git merge-base [^`\n]+ HEAD`'s SHA|Regression base: (?:PR GitHub `baseRefOid`\/`headRefOid`|exact PR base\/head commits from host metadata); target branch "(?:[^"\\]|\\.)*" via tracking remote\. Fetch both; pass merge-base SHA|For regression review, fetch target branch "(?:[^"\\]|\\.)*" from its remote; compute its merge base with the reviewed HEAD and pass that SHA) to `detect_changes\(\{scope: "compare", base_ref: "<merge-base SHA>"(?:, repo: ("(?:[^"\\`]|\\.)*"))?\}\)`(?: or `([^`\n]+?) detect-changes --scope compare --base-ref "<merge-base SHA>" --repo \.\`)?\./,
-        (_sentence, selector, runner) =>
-          regressionReviewGuidance(defaultBranch, runner, reviewSelector(selector)),
+      replaceFirstMergeBaseReview(block, (selector, runner) =>
+        regressionReviewGuidance(defaultBranch, runner, reviewSelector(selector)),
       ) ??
       replaceFirstInstructionLine(
         block,
-        /For regression review: `detect_changes\(\{scope: "compare", base_ref: "(?:[^"\\]|\\.)*"\}\)`(?: or `([^`\n]+?) detect-changes --scope compare --base-ref "(?:[^"\\]|\\.)*" --repo \.\`)?\./,
+        /For regression review: `detect_changes\(\{scope: "compare", base_ref: "(?:[^"\\]|\\.)*"\}\)`(?: or `([^`\n]+?) detect-changes --scope compare --base-ref "(?:[^"\\]|\\.)*" --repo \.`)?\./,
         (_sentence, runner) => regressionReviewGuidance(defaultBranch, runner, reviewSelector()),
       ) ??
       replaceFirstInstructionLine(
@@ -1319,7 +1380,11 @@ export async function refreshBaseRefLine(
         () => `- ${regressionReviewGuidance(defaultBranch, undefined, reviewSelector())}`,
       ) ??
       block;
-    if (previousName !== undefined || hasCheckoutGuidance(newBlock, LEGACY_MCP_PATH_GUIDANCE))
+    if (
+      previousName !== undefined ||
+      hasCheckoutGuidance(newBlock, LEGACY_MCP_PATH_GUIDANCE) ||
+      hasCheckoutGuidance(newBlock, LEGACY_MCP_REPO_GUIDANCE)
+    )
       newBlock = refreshKeptMcpSelectors(newBlock, previousName);
     if (needsCheckoutGuidance && !hasCheckoutGuidance(newBlock)) {
       newBlock = prependCheckoutGuidance(newBlock);
