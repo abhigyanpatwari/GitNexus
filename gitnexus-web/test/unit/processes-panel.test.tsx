@@ -69,7 +69,7 @@ describe('ProcessesPanel Cypher queries', () => {
     });
   });
 
-  it('executes step, edge, and focus queries without SQL quote doubling', async () => {
+  it('uses the selected process and step IDs in the map, detail, and focus queries', async () => {
     render(<ProcessesPanel />);
 
     // View all processes (covers allStepsQuery + edgesQuery)
@@ -92,7 +92,16 @@ describe('ProcessesPanel Cypher queries', () => {
       expect(setHighlightedNodeIds).toHaveBeenCalledWith(new Set(['Function:src/auth.ts:verify']));
     });
 
-    const queries = runQuery.mock.calls.map(([sql]) => String(sql));
-    expect(queries.some((sql) => sql.includes("''"))).toBe(false);
+    expect(runQuery).toHaveBeenCalledWith(
+      expect.stringContaining("WHERE p.id IN ['proc:src/auth.ts:login']"),
+    );
+    const edgeQueries = runQuery.mock.calls
+      .map(([query]) => String(query))
+      .filter((query) => query.includes('CALLS'));
+    expect(edgeQueries).toHaveLength(2);
+    for (const query of edgeQueries) {
+      expect(query).toContain("WHERE from.id IN ['Function:src/auth.ts:verify']");
+      expect(query).toContain("AND to.id IN ['Function:src/auth.ts:verify']");
+    }
   });
 });
