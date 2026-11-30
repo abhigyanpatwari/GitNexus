@@ -75,17 +75,11 @@ export interface CompetingBindingBoundary {
 }
 
 /**
- * Build the summary. A run with no drops still gets one — the complete empty
- * receipt — so its readers can certify the result as exact. Pass
- * `inputComplete: false` when the run's resolution outcomes were unavailable.
+ * Names recorded at each call site the barrier dropped. One site can be
+ * recorded under several names (an aliased import's local spelling and its
+ * source name), so sites are keyed by position and each name counts a site once.
  */
-export function summarizeCompetingBindingDrops(
-  outcomes: readonly ResolutionOutcome[],
-  inputComplete = true,
-): CompetingBindingDropSummary {
-  // One site can be recorded under several names (an aliased import's local
-  // spelling and its source name), so sites are keyed by position and each
-  // name counts a site once.
+function droppedCallNamesBySite(outcomes: readonly ResolutionOutcome[]): Map<string, Set<string>> {
   const namesBySite = new Map<string, Set<string>>();
   for (const outcome of outcomes) {
     if (
@@ -98,28 +92,42 @@ export function summarizeCompetingBindingDrops(
     const { startLine, startCol, endLine, endCol } = outcome.range;
     const site = `${outcome.filePath}:${startLine}:${startCol}:${endLine}:${endCol}`;
     let names = namesBySite.get(site);
-    if (names === undefined) namesBySite.set(site, (names = new Set()));
+    if (names === undefined) {
+      names = new Set();
+      namesBySite.set(site, names);
+    }
     names.add(outcome.name);
   }
+  return namesBySite;
+}
+
+/**
+ * Build the summary. A run with no drops still gets one — the complete empty
+ * receipt — so its readers can certify the result as exact. Pass
+ * `inputComplete: false` when the run's resolution outcomes were unavailable.
+ */
+export function summarizeCompetingBindingDrops(
+  outcomes: readonly ResolutionOutcome[],
+  inputComplete = true,
+): CompetingBindingDropSummary {
+  const namesBySite = droppedCallNamesBySite(outcomes);
   const counts = new Map<string, number>();
   const groups = new Map<string, number>();
-  let oversizedGroups = 0;
+  // Distinct name sets too large to keep; several sites sharing one count once.
+  const oversizedGroups = new Set<string>();
   for (const names of namesBySite.values()) {
     for (const name of names) counts.set(name, (counts.get(name) ?? 0) + 1);
     if (names.size < 2) continue;
-    if (names.size > MAX_COMPETING_BINDING_GROUP_NAMES) {
-      oversizedGroups++;
-      continue;
-    }
     const key = JSON.stringify([...names].sort(compareCodeUnits));
-    groups.set(key, (groups.get(key) ?? 0) + 1);
+    if (names.size > MAX_COMPETING_BINDING_GROUP_NAMES) oversizedGroups.add(key);
+    else groups.set(key, (groups.get(key) ?? 0) + 1);
   }
   const { kept, omitted: omittedNames } = rankAndCap(counts, MAX_COMPETING_BINDING_NAMES);
   const { kept: keptGroups, omitted: cappedGroups } = rankAndCap(
     groups,
     MAX_COMPETING_BINDING_SHARED_GROUPS,
   );
-  const omittedSharedGroups = cappedGroups + oversizedGroups;
+  const omittedSharedGroups = cappedGroups + oversizedGroups.size;
   return {
     schemaVersion: 1,
     complete: inputComplete,
@@ -188,29 +196,13 @@ export function readCompetingBindingDropSummary(
   ) {
     return undefined;
   }
-  const rawOmitted = value.omittedNames;
-  if (rawOmitted !== undefined && !(count(rawOmitted) && rawOmitted > 0)) return undefined;
-  const omittedNames = rawOmitted as number | undefined;
-  const names = Object.keys(value.counts);
-  if (names.length > MAX_COMPETING_BINDING_NAMES) return undefined;
-  if (omittedNames !== undefined && names.length !== MAX_COMPETING_BINDING_NAMES) return undefined;
-  for (const name of names) {
-    const sites = value.counts[name];
-    // A name is counted at most once per site, so it cannot exceed the total.
-    if (name.length === 0 || !count(sites) || sites === 0 || sites > value.totalSites) {
-      return undefined;
-    }
-  }
-  // Every recorded name stands for at least one recorded site, and a site
-  // counted under several names is still one site.
-  if ((names.length > 0 || omittedNames !== undefined) !== value.totalSites > 0) return undefined;
+  const omittedNames = readOptionalPositive(value.omittedNames);
+  if (omittedNames === null) return undefined;
+  if (!validCounts(value.counts, value.totalSites, omittedNames)) return undefined;
   const sharedSites = readSharedSites(value.sharedSites, value.totalSites);
   if (sharedSites === null) return undefined;
-  const rawOmittedGroups = value.omittedSharedGroups;
-  if (rawOmittedGroups !== undefined && !(count(rawOmittedGroups) && rawOmittedGroups > 0)) {
-    return undefined;
-  }
-  const omittedSharedGroups = rawOmittedGroups as number | undefined;
+  const omittedSharedGroups = readOptionalPositive(value.omittedSharedGroups);
+  if (omittedSharedGroups === null) return undefined;
   return {
     schemaVersion: 1,
     complete: value.complete,
@@ -220,6 +212,33 @@ export function readCompetingBindingDropSummary(
     ...(sharedSites !== undefined ? { sharedSites } : {}),
     ...(omittedSharedGroups !== undefined ? { omittedSharedGroups } : {}),
   };
+}
+
+/** `undefined` when absent, `null` when present but not a positive integer. */
+function readOptionalPositive(value: unknown): number | undefined | null {
+  if (value === undefined) return undefined;
+  return count(value) && value > 0 ? value : null;
+}
+
+/**
+ * Per-name counts agree with the cap and the site total: each name stands for
+ * at least one site and at most every site (a name counts a site once), and
+ * any recorded name, or an omitted one, implies at least one site.
+ */
+function validCounts(
+  counts: Record<string, unknown>,
+  totalSites: number,
+  omittedNames: number | undefined,
+): boolean {
+  const names = Object.keys(counts);
+  if (names.length > MAX_COMPETING_BINDING_NAMES) return false;
+  if (omittedNames !== undefined && names.length !== MAX_COMPETING_BINDING_NAMES) return false;
+  const inRange = (name: string): boolean => {
+    const sites = counts[name];
+    return name.length > 0 && count(sites) && sites > 0 && sites <= totalSites;
+  };
+  if (!names.every(inRange)) return false;
+  return (names.length > 0 || omittedNames !== undefined) === totalSites > 0;
 }
 
 /** `undefined` when absent, `null` when present but malformed. */
@@ -295,6 +314,35 @@ function distinctMatchedSites(
 
 const quoted = (names: readonly string[]): string => names.map((name) => `\`${name}\``).join(', ');
 
+function droppedSitesNote(
+  matched: readonly (readonly [string, number])[],
+  competing: number,
+): string {
+  const shown = matched.slice(0, MAX_NOTE_NAMES).map(([name]) => name);
+  const more = matched.length - shown.length;
+  const suffix = more > 0 ? ` and ${more} more` : '';
+  const nameList = quoted(shown) + suffix;
+  const sites = competing === 1 ? 'site' : 'sites';
+  const verb = competing === 1 ? 'was' : 'were';
+  const subject =
+    matched.length === 1
+      ? 'the name has competing bindings'
+      : 'those names have competing bindings';
+  return (
+    `${competing} call ${sites} invoking ${nameList} ${verb} dropped because ${subject} ` +
+    `(e.g. a try/except ImportError fallback), so no single target could be chosen. Those ` +
+    `callers are absent from this result — actual impact may be higher.`
+  );
+}
+
+function truncationNote(queried: readonly string[]): string {
+  return queried.length === 1
+    ? `The competing-binding drop summary was truncated, so the dropped-call count ` +
+        `for \`${queried[0]}\` cannot be determined. Actual impact may be higher.`
+    : 'The competing-binding drop summary was truncated, so dropped-call counts for ' +
+        'some names in this query cannot be determined. Actual impact may be higher.';
+}
+
 /**
  * Boundary notes for calls dropped at a competing-binding barrier, matched
  * against every name whose callers the query examined — the target alone for
@@ -331,30 +379,9 @@ export function probeCompetingBindingBoundaries(
   matched.sort(([a, aSites], [b, bSites]) => bSites - aSites || compareCodeUnits(a, b));
   const competing = distinctMatchedSites(summary, matched);
   const notes: string[] = [];
-  if (matched.length > 0) {
-    const shown = matched.slice(0, MAX_NOTE_NAMES).map(([name]) => name);
-    const more = matched.length - shown.length;
-    const nameList = `${quoted(shown)}${more > 0 ? ` and ${more} more` : ''}`;
-    const subject =
-      matched.length === 1
-        ? 'the name has competing bindings'
-        : 'those names have competing bindings';
-    notes.push(
-      `${competing} call ${competing === 1 ? 'site' : 'sites'} invoking ${nameList} ${
-        competing === 1 ? 'was' : 'were'
-      } dropped because ${subject} (e.g. a try/except ` +
-        `ImportError fallback), so no single target could be chosen. Those ` +
-        `callers are absent from this result — actual impact may be higher.`,
-    );
-  }
+  if (matched.length > 0) notes.push(droppedSitesNote(matched, competing));
   if (summary.omittedNames !== undefined && matched.length < queried.length) {
-    notes.push(
-      queried.length === 1
-        ? `The competing-binding drop summary was truncated, so the dropped-call count ` +
-            `for \`${queried[0]}\` cannot be determined. Actual impact may be higher.`
-        : 'The competing-binding drop summary was truncated, so dropped-call counts for ' +
-            'some names in this query cannot be determined. Actual impact may be higher.',
-    );
+    notes.push(truncationNote(queried));
   }
   if (!summary.complete) {
     notes.push(

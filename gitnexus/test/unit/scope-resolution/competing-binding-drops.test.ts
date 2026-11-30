@@ -7,6 +7,7 @@
 
 import { describe, it, expect } from 'vitest';
 import {
+  MAX_COMPETING_BINDING_GROUP_NAMES,
   MAX_COMPETING_BINDING_NAMES,
   competingBindingCoverageComplete,
   lookupCompetingBindingDropCount,
@@ -144,6 +145,22 @@ describe('shared-site groups', () => {
     };
     expect(probeCompetingBindingBoundaries(summary, ['fast_impl', 'speedy']).competing).toBe(1);
   });
+
+  it('counts an oversized name set once however many sites share it', () => {
+    const names = Array.from(
+      { length: MAX_COMPETING_BINDING_GROUP_NAMES + 1 },
+      (_, i) => `name_${String(i).padStart(3, '0')}`,
+    );
+    const summary = persisted(
+      [980, 981].flatMap((line) =>
+        names.map((name) => dropped(name, 'competing-binding-barrier', 'call', line)),
+      ),
+    );
+    expect(summary.totalSites).toBe(2);
+    expect(summary.sharedSites).toBeUndefined();
+    expect(summary.omittedSharedGroups).toBe(1);
+    expect(readCompetingBindingDropSummary(summary)).toEqual(summary);
+  });
 });
 
 describe('readCompetingBindingDropSummary', () => {
@@ -169,6 +186,17 @@ describe('readCompetingBindingDropSummary', () => {
     ['a name counted more often than there are sites', { ...valid(), counts: { speedy: 2 } }],
     ['sites without names', { ...valid(), counts: {} }],
     ['an omitted-name count below the cap', { ...valid(), omittedNames: 3 }],
+    ['a zero omitted-name count', { ...valid(), omittedNames: 0 }],
+    [
+      'more names than the cap',
+      {
+        ...valid(),
+        counts: Object.fromEntries(
+          Array.from({ length: MAX_COMPETING_BINDING_NAMES + 1 }, (_, i) => [`n${i}`, 1]),
+        ),
+        totalSites: MAX_COMPETING_BINDING_NAMES + 1,
+      },
+    ],
     ['an array', []],
     ['an empty shared-site list', { ...valid(), sharedSites: [] }],
     ['a one-name shared group', { ...valid(), sharedSites: [{ names: ['speedy'], sites: 1 }] }],
@@ -179,6 +207,22 @@ describe('readCompetingBindingDropSummary', () => {
     [
       'more shared sites than sites',
       { ...valid(), sharedSites: [{ names: ['fast_impl', 'speedy'], sites: 2 }] },
+    ],
+    [
+      'a shared group with zero sites',
+      { ...valid(), sharedSites: [{ names: ['fast_impl', 'speedy'], sites: 0 }] },
+    ],
+    [
+      'a repeated shared group',
+      {
+        ...valid(),
+        counts: { speedy: 2 },
+        totalSites: 2,
+        sharedSites: [
+          { names: ['fast_impl', 'speedy'], sites: 1 },
+          { names: ['fast_impl', 'speedy'], sites: 1 },
+        ],
+      },
     ],
     ['a zero omitted-group count', { ...valid(), omittedSharedGroups: 0 }],
   ])('rejects %s', (_label, value) => {
@@ -258,6 +302,23 @@ describe('probeCompetingBindingBoundaries', () => {
     ]);
     const kept = Object.keys(summary.counts)[0];
     expect(probeCompetingBindingBoundaries(summary, [kept]).notes).toHaveLength(1);
+    expect(probeCompetingBindingBoundaries(summary, ['absent', 'gone']).notes).toEqual([
+      expect.stringContaining('dropped-call counts for some names in this query'),
+    ]);
+  });
+
+  it('sums unshared sites across names and shortens a long name list', () => {
+    const names = ['a1', 'a2', 'a3', 'a4', 'a5', 'a6', 'a7'];
+    const summary = persisted(names.map((name) => dropped(name)));
+    expect(summary.sharedSites).toBeUndefined();
+    const result = probeCompetingBindingBoundaries(summary, names);
+    expect(result.competing).toBe(7);
+    expect(result.notes).toEqual([
+      expect.stringContaining(
+        '7 call sites invoking `a1`, `a2`, `a3`, `a4`, `a5` and 2 more were dropped because ' +
+          'those names have competing bindings',
+      ),
+    ]);
   });
 
   it('flags drops beyond an incomplete traversal', () => {
