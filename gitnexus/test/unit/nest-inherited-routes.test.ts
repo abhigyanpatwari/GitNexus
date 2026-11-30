@@ -21,6 +21,7 @@ import {
   typescriptProvider,
 } from '../../src/core/ingestion/languages/typescript.js';
 import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
+import * as tsImports from '../../src/core/ingestion/languages/typescript/import-decomposer.js';
 import {
   extractNestInheritanceFacts,
   extractNestRoutes,
@@ -202,6 +203,41 @@ describe('NestJS routes inherited across files', () => {
       [`legacy.${ext}`]: `@Controller('legacy') class Legacy { @Get() live() {} }`,
     };
     expect(allUrls(files).sort()).toEqual(['GET /items/live', 'GET /legacy']);
+  });
+
+  it.each([
+    ['documentation', '/** @returns an ordinary value. */'],
+    ['unrelated escapes and names', String.raw`function Get() { return /\d+/.test('42'); }`],
+  ])('skips import decomposition for scoped packages with %s', (_, extraSource) => {
+    const imports = Array.from({ length: 128 }, (_, i) => `import { Value${i} } from '@acme/ui';`);
+    const tree = tsParser.parse([...imports, extraSource].join('\n'));
+    const splits = vi.spyOn(tsImports, 'splitImportStatement');
+    try {
+      expect(extractNestRoutes(tree, 'ui.ts')).toEqual([]);
+      expect(extractNestInheritanceFacts(tree, 'ui.ts', [])).toBeUndefined();
+      expect(splits).not.toHaveBeenCalled();
+    } finally {
+      splits.mockRestore();
+    }
+  });
+
+  it.each(['js', 'ts'])('recognizes escaped import and decorator names in .%s', (ext) => {
+    const source = String.raw`import { \u0043ontroller as A\u0070i, \u0047et as Read } from '\x40nestjs/common';
+      @A\u0070i('items') class Items { @Read() root() {} }
+      @Api('plain') class Plain { @R\u0065ad() root() {} }
+      function scoped(Ap\u0069) {
+        @Api('shadowed') class Shadowed { @Read() wrong() {} }
+      }
+      function scopedVerb(R\u0065ad) {
+        @Api('nested') class Nested { @Read() wrong() {} }
+      }`;
+    const foreign = String.raw`import { C\u006fntroller } from 'other-framework';
+      import { Get } from '@nestjs/common';
+      @Controller('foreign') class Foreign { @Get() wrong() {} }`;
+    expect(allUrls({ [`items.${ext}`]: source, [`foreign.${ext}`]: foreign }).sort()).toEqual([
+      'GET /items',
+      'GET /plain',
+    ]);
   });
 
   it('rejects canonical decorator names whose imports are erased', () => {
