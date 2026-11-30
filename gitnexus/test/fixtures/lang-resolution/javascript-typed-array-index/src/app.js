@@ -46,3 +46,17 @@ function mapIndex(byName) {
 function promiseIndex(pending) {
   pending[0].save();
 }
+
+/** @param {User[]} repos */
+function namedKey(repos) {
+  repos.extra = new Decoy();
+  repos['extra'].save();
+}
+
+/**
+ * @param {User[]} repos
+ * @param {number} k
+ */
+function variableKey(repos, k) {
+  repos[k].save();
+}

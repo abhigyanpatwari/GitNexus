@@ -75,6 +75,15 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+
+/**
+ * A JavaScript subscript selects an array element only with a numeric-literal
+ * key (`repos[0]`). A string key (`repos['extra']`) reads a named property, and
+ * any other key may hold either, so neither is typed as the element.
+ */
+function jsSubscriptSelectsElement(subscript: SyntaxNode): boolean {
+  return subscript.childForFieldName('index')?.type === 'number';
+}
 import {
   deriveDefaultExportHocName,
   isBlockedDefaultExportHoc,
@@ -1119,7 +1128,12 @@ export function emitJsScopeCaptures(
     // instead of re-parsing the receiver's source text. Self-gating: a
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(grouped, groupedNodes['@reference.receiver']);
+    synthesizeReceiverChainCapture(
+      grouped,
+      groupedNodes['@reference.receiver'],
+      undefined,
+      jsSubscriptSelectsElement,
+    );
     // `@declaration.is-exported`: a verdict for every declaration the file's
     // export surface can decide (see `ts-js-export-marker.ts`); nothing where
     // it cannot, because absence is the honest answer there.

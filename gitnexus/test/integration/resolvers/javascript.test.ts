@@ -1185,6 +1185,15 @@ describe('JavaScript indexed element of a JSDoc-typed array', () => {
     expect(saveTargets('untyped')).toEqual([]);
   });
 
+  it('leaves a named bracket property unresolved, not User#save', () => {
+    // `repos['extra']` reads a property the code set to a Decoy, not an element.
+    expect(saveTargets('namedKey')).toEqual([]);
+  });
+
+  it('leaves a non-literal key unresolved: it is not proven to select an element', () => {
+    expect(saveTargets('variableKey')).toEqual([]);
+  });
+
   it.each(['mapIndex', 'promiseIndex'])(
     'leaves %s unresolved: a non-array generic is not an indexed container',
     (caller) => {
