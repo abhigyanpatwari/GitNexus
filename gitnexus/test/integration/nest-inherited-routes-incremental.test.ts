@@ -243,7 +243,7 @@ it('keeps inherited NestJS routes equal to a rebuild as either file changes', as
   });
 }, 240_000);
 
-it('keeps them equal when the base class is renamed behind a long chain of barrels', async () => {
+it('removes and restores inherited routes through seven re-export files', async () => {
   await withTwoCopies(async ({ write, commit, analyze, expectIncremental, expectColdParity }) => {
     // The controller imports from `./shared`, and seven files re-export the
     // class before the one that declares it: index, then six more.
@@ -256,19 +256,25 @@ it('keeps them equal when the base class is renamed behind a long chain of barre
     await write(ORGS_FILE, ORGS_SOURCE);
     commit('a controller that reaches its base class through barrels');
 
-    await analyze();
-    await expectColdParity([
+    const ownRoute = route('GET /orgs/mine', ORGS_FILE, MINE);
+    const allRoutes = [
       route('GET /orgs', ORGS_FILE, inBase('findAll')),
       route('GET /orgs/:id', ORGS_FILE, inBase('findOne')),
-      route('GET /orgs/mine', ORGS_FILE, MINE),
-    ]);
+      ownRoute,
+    ];
+    await analyze();
+    await expectColdParity(allRoutes);
 
-    // Only the base class file changes: the name the controller imports is no
-    // longer exported, so the controller keeps its own route and loses the
-    // inherited ones. Its file is far from the changed one in the import graph.
+    // The importer walk stops before the controller. Writeback also compares
+    // persisted and fresh route owners when inherited routes disappear or return.
     await write(BASE_FILE, BASE_SOURCE.replace('CrudController', 'BaseController'));
     commit('the base class is renamed');
     await expectIncremental();
-    await expectColdParity([route('GET /orgs/mine', ORGS_FILE, MINE)]);
+    await expectColdParity([ownRoute]);
+
+    await write(BASE_FILE, BASE_SOURCE);
+    commit('the original base export is restored');
+    await expectIncremental();
+    await expectColdParity(allRoutes);
   });
 }, 240_000);
