@@ -4,6 +4,8 @@
  * Operates on the spellings `computeCsharpArityMetadata` records for
  * parameters and `inferArgType` records for arguments:
  *   - 0: identity
+ *   - 0.5: `T` to `T?` for a predefined value type `T` (see
+ *        `rankNullableTarget`; other lifted ranks add the same 0.5)
  *   - 1..10: implicit numeric conversion between predefined types (C# spec
  *        §10.2.3), plus the constant conversions every non-negative `int` or
  *        `long` literal satisfies (`5` → `ulong`). The rank is the target's
@@ -77,6 +79,7 @@ function isClosedPredefined(type: string): boolean {
 
 function rankCsharpConversion(argType: string, paramType: string): number | undefined {
   if (argType === paramType) return 0;
+  if (paramType.endsWith('?')) return rankNullableTarget(argType, paramType.slice(0, -1));
   if (!isClosedPredefined(argType) || !isClosedPredefined(paramType)) return undefined;
   if (
     IMPLICIT_NUMERIC.get(argType)?.has(paramType) === true ||
@@ -90,8 +93,23 @@ function rankCsharpConversion(argType: string, paramType: string): number | unde
   return Infinity;
 }
 
+/**
+ * Parameters keep their declared `T?` spelling. For a predefined value type
+ * `T?` is `Nullable<T>`: the lifted conversion ranks just after the one to
+ * `T`, so `bool` prefers `Pick(bool)` to `Pick(bool?)` and `int` still
+ * prefers `long?` to `float?`. Any other `T?` is read as a nullable reference
+ * annotation, the same type as `T`; a user struct `S?` is ranked like `S`,
+ * as it was when parameter spellings were erased.
+ */
+function rankNullableTarget(argType: string, underlying: string): number | undefined {
+  const rank = rankCsharpConversion(argType, underlying);
+  if (!IMPLICIT_NUMERIC.has(underlying) && underlying !== 'bool') return rank;
+  return rank === undefined || !Number.isFinite(rank) ? rank : rank + 0.5;
+}
+
 /** An untyped argument (a method call, an `int` variable) may be any type, so
  *  it cannot leave the overload choice to the arguments that are typed. */
 export const csharpConversionRank: ConversionRankFn = Object.assign(rankCsharpConversion, {
   unknownArgumentsAreOpaque: true,
+  ranksDeclaredParameterTypes: true,
 });

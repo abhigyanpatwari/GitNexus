@@ -74,6 +74,46 @@ public static class Pair
     public static int Take(Base b, long x) => 0;
     public static int Take(Other o, int x) => 1;
 }
+
+public static class Named
+{
+    public static int Pick(object x, int named) => 0;
+    public static int Pick(string x, int other) => 1;
+}
+
+public static class Lifted
+{
+    public static int Pick(bool? b, float f) => 0;
+    public static int Pick(bool b, long l) => 1;
+}
+
+public static class LiftedTie
+{
+    public static int Pick(bool? b, long l) => 0;
+    public static int Pick(bool b, float f) => 1;
+}
+
+public static class Qualified
+{
+    public static int Pick(Left.Item i, float f) => 0;
+    public static int Pick(Right.Item i, long l) => 1;
+}
+
+public static class Source
+{
+    public static string[] Collection(string s) => null;
+    public static string[] Collection(Right.Item i) => null;
+}
+
+public static class Ctor
+{
+    public static int Pick(string s) => 0;
+    public static int Pick(LogA a) => 1;
+}
+`;
+
+const ITEMS = `namespace Left { public class Item { } }
+namespace Right { public class Item { } }
 `;
 
 const CALLERS = `using System.Collections.Generic;
@@ -135,6 +175,31 @@ public static class Callers
     // neither class conversion is known, so the better int slot of
     // Take(Other, int) must not win. Before #4312 it did, on the int slot alone.
     public static int CallUnknownConversion(Derived d) => Pair.Take(d, 5);
+
+    // \`named:\` binds by name: only Pick(object, int named) applies, though
+    // \`s\` matches the string overload's first slot exactly.
+    public static int CallNamed(string s) => Named.Pick(s, named: 0);
+    // bool? does not convert to bool, so C# picks Pick(bool?, float).
+    public static int CallLifted(bool? b) => Lifted.Pick(b, 5);
+    // A bool argument prefers bool over bool?, and 5 prefers long over float.
+    public static int CallLiftedPlain(bool b) => Lifted.Pick(b, 5);
+    // bool prefers Pick(bool, float), 5 prefers Pick(bool?, long): ambiguous.
+    public static int CallLiftedTie(bool b) => LiftedTie.Pick(b, 5);
+    // Left.Item converts only to the Left.Item overload.
+    public static int CallQualified(Left.Item i) => Qualified.Pick(i, 5);
+    public static int CallNewString(char[] chars) => Ctor.Pick(new string(chars));
+}
+
+public class Fields
+{
+    private Right.Item item = new Right.Item();
+
+    // The iteration variable is in scope in the loop body only, so the
+    // argument is the Right.Item field, not the string being declared.
+    public void CallForeachCollection()
+    {
+        foreach (string item in Source.Collection(item)) { }
+    }
 }
 `;
 
@@ -167,6 +232,17 @@ const ROWS: readonly Row[] = [
   { source: 'CallIntVariable', member: 'Take', targets: [] },
   { source: 'CallMixedUnknown', member: 'Take', targets: [] },
   { source: 'CallUnknownConversion', member: 'Take', targets: [] },
+  { source: 'CallNamed', member: 'Pick', targets: [] },
+  { source: 'CallLifted', member: 'Pick', targets: [] },
+  {
+    source: 'CallLiftedPlain',
+    member: 'Pick',
+    targets: ['Method:Targets.cs:Lifted.Pick#2~bool,long'],
+  },
+  { source: 'CallLiftedTie', member: 'Pick', targets: [] },
+  { source: 'CallQualified', member: 'Pick', targets: [] },
+  { source: 'CallForeachCollection', member: 'Collection', targets: [] },
+  { source: 'CallNewString', member: 'Pick', targets: ['Method:Targets.cs:Ctor.Pick#1~string'] },
 ];
 
 describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(
@@ -175,6 +251,7 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(
     const result = useFixture('csharp-overload-argument-types', {
       'Targets.cs': TARGETS,
       'Callers.cs': CALLERS,
+      'Items.cs': ITEMS,
     });
 
     it.each(ROWS)('$member called from $source reaches $targets', ({ source, member, targets }) => {

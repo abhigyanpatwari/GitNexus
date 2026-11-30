@@ -290,11 +290,12 @@ export function emitCsharpScopeCaptures(
           String(args.length),
         );
 
-        // Infer argument types from literal nodes so overload
-        // disambiguation can narrow same-arity candidates by param
-        // type. Non-literal arguments emit empty string to indicate
-        // "unknown" — consumers treat unknown as any-match.
-        const argTypes = args.map((arg) => inferArgType(arg!));
+        // Infer argument types so overload disambiguation can narrow
+        // same-arity candidates by parameter type; `''` marks an unknown
+        // type. A named argument binds by parameter name, so once one is
+        // present no argument's slot is known and every type is unknown.
+        const named = args.some((arg) => arg!.childForFieldName('name') !== null);
+        const argTypes = args.map((arg) => (named ? '' : inferArgType(arg!)));
         grouped['@reference.parameter-types'] = syntheticCapture(
           '@reference.parameter-types',
           callNode,
@@ -604,9 +605,7 @@ type SyntaxNode = ReturnType<ReturnType<typeof getCsharpParser>['parse']>['rootN
  *  when the type is not derivable; consumers treat that as any-match.
  *  Spellings match `computeCsharpArityMetadata`'s parameter spellings. */
 function inferArgType(argNode: SyntaxNode): string {
-  // A named argument (`tick: 5`) need not sit in its parameter's slot, and a
-  // `ref`/`out`/`in` argument matches a mode-prefixed parameter spelling.
-  if (argNode.childForFieldName('name') !== null) return '';
+  // A `ref`/`out`/`in` argument matches a mode-prefixed parameter spelling.
   if (argNode.children.some((c) => !c.isNamed && ARGUMENT_MODES.has(c.type))) return '';
   // `argument > expression` — tree-sitter-c-sharp wraps the value.
   const expr = argNode.namedChild(0);
@@ -636,7 +635,12 @@ function inferExpressionType(expr: SyntaxNode): string {
       return 'null';
     case 'object_creation_expression': {
       const typeNode = expr.childForFieldName('type');
-      if (typeNode === null || typeNode.type === 'predefined_type') return '';
+      if (typeNode === null) return '';
+      // `new string(chars)` is a `string`; `new int()` is not a constant, so
+      // it gets no constant conversions and stays unknown like an `int` local.
+      if (typeNode.type === 'predefined_type') {
+        return UNTYPED_VARIABLE_SPELLINGS.has(typeNode.text) ? '' : typeNode.text;
+      }
       return csharpTypeSpelling(typeNode);
     }
     default:
@@ -688,14 +692,18 @@ function csharpTypeSpelling(typeNode: SyntaxNode): string {
 
 /** A variable's declared type as an argument spelling. `int` and `long`
  *  variables stay unknown: the constant conversions `csharpConversionRank`
- *  grants their literals (`5` → `ulong`) do not apply to variables. */
+ *  grants their literals (`5` → `ulong`) do not apply to variables. So do
+ *  types the erased spelling would merge with another (`bool?` with `bool`,
+ *  `Left.Item` with `Right.Item`, `List<A>` with `List<B>`). */
 function variableTypeSpelling(
   typeNode: SyntaxNode | null,
   value: SyntaxNode | null = null,
 ): string {
   if (typeNode === null) return '';
   let spelling: string;
-  if (typeNode.type !== 'implicit_type') spelling = csharpTypeSpelling(typeNode);
+  if (typeNode.type === 'identifier' || typeNode.type === 'predefined_type') {
+    spelling = csharpTypeSpelling(typeNode);
+  } else if (typeNode.type !== 'implicit_type') return '';
   // `var x = new T()` / `var s = "x"`; anything else needs inference.
   else spelling = value === null ? '' : inferExpressionType(value);
   return UNTYPED_VARIABLE_SPELLINGS.has(spelling) ? '' : spelling;
@@ -756,7 +764,9 @@ function statementVariableType(
     case 'for_statement':
       return declarationTypeOf(node.childForFieldName('initializer'), name);
     case 'foreach_statement':
-      return node.childForFieldName('left')?.text === name
+      // The iteration variable is in scope in the body, not the collection.
+      return use.id === node.childForFieldName('body')?.id &&
+        node.childForFieldName('left')?.text === name
         ? variableTypeSpelling(node.childForFieldName('type'))
         : undefined;
     case 'catch_clause': {
@@ -772,13 +782,46 @@ function statementVariableType(
 
 /** A local declared by a statement of `scope` that precedes `use`. */
 function localTypeBefore(scope: SyntaxNode, use: SyntaxNode, name: string): string | undefined {
-  for (const statement of scope.namedChildren) {
-    if (statement === null || statement.startIndex >= use.startIndex) return undefined;
-    if (statement.type !== 'local_declaration_statement') continue;
-    const found = declarationTypeOf(findNamedChild(statement, 'variable_declaration'), name);
-    if (found !== undefined) return found;
+  const local = scopeLocals(scope).get(name);
+  return local !== undefined && local.start < use.startIndex ? local.type : undefined;
+}
+
+interface ScopeLocal {
+  readonly start: number;
+  readonly type: string;
+}
+
+/** Locals per block, built once per block so each argument lookup is a map
+ *  read rather than a scan of the statements before it. */
+const scopeLocalsByTree = new WeakMap<object, Map<number, ReadonlyMap<string, ScopeLocal>>>();
+
+function scopeLocals(scope: SyntaxNode): ReadonlyMap<string, ScopeLocal> {
+  let byScope = scopeLocalsByTree.get(scope.tree);
+  if (byScope === undefined) {
+    byScope = new Map();
+    scopeLocalsByTree.set(scope.tree, byScope);
   }
-  return undefined;
+  let locals = byScope.get(scope.id);
+  if (locals !== undefined) return locals;
+  const built = new Map<string, ScopeLocal>();
+  for (const statement of scope.namedChildren) {
+    if (statement?.type !== 'local_declaration_statement') continue;
+    const declaration = findNamedChild(statement, 'variable_declaration');
+    if (declaration === null) continue;
+    for (const declarator of declaration.namedChildren) {
+      const name =
+        declarator?.type === 'variable_declarator'
+          ? declarator.childForFieldName('name')?.text
+          : undefined;
+      // C# forbids redeclaring a local in one block (CS0128): first wins.
+      if (name === undefined || built.has(name)) continue;
+      const type = declarationTypeOf(declaration, name);
+      if (type !== undefined) built.set(name, { start: statement.startIndex, type });
+    }
+  }
+  locals = built;
+  byScope.set(scope.id, locals);
+  return locals;
 }
 
 function declarationTypeOf(declaration: SyntaxNode | null, name: string): string | undefined {

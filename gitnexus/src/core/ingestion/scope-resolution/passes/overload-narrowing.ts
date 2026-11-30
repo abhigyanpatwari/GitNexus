@@ -81,6 +81,13 @@ export type ConversionRankFn = ((
    * argument rules out and does not pick one by the remaining slots.
    */
   readonly unknownArgumentsAreOpaque?: boolean;
+  /**
+   * When true, ranking reads a candidate's `declaredParameterTypes` (which
+   * keep nullability, qualification and generic arguments) instead of the
+   * erased `parameterTypes`, so `bool?` and `bool`, or `Left.Item` and
+   * `Right.Item`, are not ranked as the same parameter type.
+   */
+  readonly ranksDeclaredParameterTypes?: boolean;
 };
 
 /**
@@ -168,7 +175,7 @@ export function narrowOverloadCandidates(
   if (
     opaqueRankFn !== undefined &&
     argTypes !== undefined &&
-    hasDivergentUnknownSlot(candidates, argTypes)
+    hasDivergentUnknownSlot(candidates, argTypes, opaqueRankFn)
   ) {
     result = excludeIncompatible(candidates, argTypes, opaqueRankFn, hookCtx?.argumentTypeClasses);
   } else if (argTypes !== undefined && argTypes.length > 0) {
@@ -311,14 +318,16 @@ export function narrowOverloadCandidates(
 function hasDivergentUnknownSlot(
   candidates: readonly SymbolDefinition[],
   argTypes: readonly string[],
+  rankFn: ConversionRankFn,
 ): boolean {
   if (candidates.length < 2) return false;
   return argTypes.some((argType, index) => {
     if (argType !== '') return false;
     const slots = new Set(
-      candidates.map((d) =>
-        d.parameterTypes === undefined ? undefined : parameterTypeAt(d.parameterTypes, index),
-      ),
+      candidates.map((d) => {
+        const params = rankedParameterTypes(d, rankFn);
+        return params === undefined ? undefined : parameterTypeAt(params, index);
+      }),
     );
     return slots.size > 1 || slots.has(undefined);
   });
@@ -332,7 +341,7 @@ function excludeIncompatible(
   argTypeClasses?: readonly ParameterTypeClass[],
 ): readonly SymbolDefinition[] {
   const applicable = candidates.filter((d) => {
-    const params = d.parameterTypes;
+    const params = rankedParameterTypes(d, rankFn);
     if (params === undefined) return true;
     return argTypes.every((argType, index) => {
       const paramType = parameterTypeAt(params, index);
@@ -405,7 +414,7 @@ function rankByConversion(
   const viable: Array<{ def: SymbolDefinition; ranks: Array<number | undefined> }> = [];
   let anyUnranked = false;
   for (const d of candidates) {
-    const params = d.parameterTypes;
+    const params = rankedParameterTypes(d, rankFn);
     if (params === undefined) continue;
     const ranks: Array<number | undefined> = [];
     let ok = true;
@@ -485,6 +494,16 @@ function dominatesWithUnranked(
     else if (ai < bi) better = true;
   }
   return better;
+}
+
+function rankedParameterTypes(
+  def: SymbolDefinition,
+  rankFn: ConversionRankFn,
+): readonly string[] | undefined {
+  if (rankFn.ranksDeclaredParameterTypes === true) {
+    return def.declaredParameterTypes ?? def.parameterTypes;
+  }
+  return def.parameterTypes;
 }
 
 function parameterTypeAt(params: readonly string[], argIndex: number): string | undefined {
