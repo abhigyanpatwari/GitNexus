@@ -81,6 +81,7 @@ export function emitFreeCallFallback(
   workspaceIndex: WorkspaceResolutionIndex,
   options: {
     readonly allowGlobalFallback?: boolean;
+    readonly crossFileFunctionArity?: ScopeResolver['arityCompatibility'];
     /** Language whose pass this is, carried onto the fallback outcome records
      *  so the analyze summary can report guesses/refusals PER LANGUAGE. A
      *  repo-wide total hides which language's rules are the loose ones. */
@@ -576,7 +577,6 @@ export function emitFreeCallFallback(
               scopes,
               lookupOptions,
             );
-            fnDef = sourceCandidates[0];
           } else {
             eligibleBindingCandidates = bindingCandidates.filter((candidate) => {
               const def = candidate.def;
@@ -593,9 +593,8 @@ export function emitFreeCallFallback(
               );
               return ownerReachable || staticallyImported;
             });
-            fnDef = eligibleBindingCandidates[0]?.def;
             sourceCandidates = eligibleBindingCandidates.map((candidate) => candidate.def);
-            if (fnDef === undefined && bindingCandidates.length > 0) {
+            if (sourceCandidates.length === 0 && bindingCandidates.length > 0) {
               recordSuppressed({
                 recordSourceBinding: options.recordSourceBinding,
                 site,
@@ -608,6 +607,14 @@ export function emitFreeCallFallback(
               });
             }
           }
+          const arity = options.crossFileFunctionArity;
+          const crossFileArity =
+            arity &&
+            ((candidate: SymbolDefinition) =>
+              candidate.type === 'Function' && candidate.filePath !== parsed.filePath
+                ? arity(site, candidate)
+                : undefined);
+          fnDef = sourceCandidates[0];
           if (
             fnDef !== undefined &&
             options.isBuiltInName?.(site.name) === true &&
@@ -646,16 +653,15 @@ export function emitFreeCallFallback(
             fnDef !== undefined &&
             (options.conversionRankFn !== undefined || bindingCandidates !== undefined)
           ) {
-            const allCallables =
-              eligibleBindingCandidates === undefined
-                ? findAllCallableBindingsInScope(site.inScope, site.name, scopes, lookupOptions)
-                : eligibleBindingCandidates.map((candidate) => candidate.def);
+            const allCallables = sourceCandidates;
             if (allCallables.length > 1) {
               const narrowed = narrowOverloadCandidates(
                 allCallables,
                 site.arity,
                 site.argumentTypes,
                 {
+                  providerArity: crossFileArity,
+                  hasSpreadArgument: site.spreadArguments !== undefined,
                   argumentTypeClasses: site.argumentTypeClasses,
                   conversionRankFn: options.conversionRankFn,
                   conversionOnlyArgTypePrefixes: options.conversionOnlyArgTypePrefixes,
@@ -688,11 +694,24 @@ export function emitFreeCallFallback(
                   handledSites.add(siteKey(parsed.filePath, site));
                   continue;
                 }
+                if (crossFileArity?.(fnDef) === 'incompatible') fnDef = narrowed[0];
               }
               // narrowed.length === 0: keep the first-match fnDef —
               // preserves local-shadows-import.
               if (narrowed.length === 0) sourceCandidates = [];
             }
+          }
+          // Kotlin constructors are spelled like ordinary calls. When lexical
+          // narrowing declined, the generic first-match fallback still needs
+          // source-grounded arity before claiming a cross-file function.
+          if (fnDef && crossFileArity?.(fnDef) === 'incompatible') {
+            options.recordSourceBinding?.(site, {
+              status: 'unresolved',
+              targetDefIds: [fnDef.nodeId],
+              basis: 'free-call-incompatible',
+            });
+            handledSites.add(siteKey(parsed.filePath, site));
+            continue;
           }
         } else {
           // The provider owns declaration normalization and lexical barriers
