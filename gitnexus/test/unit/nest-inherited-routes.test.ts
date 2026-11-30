@@ -24,7 +24,7 @@ import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-brid
 import {
   extractNestInheritanceFacts,
   extractNestRoutes,
-} from '../../src/core/ingestion/route-extractors/nest.js';
+} from '../../src/core/ingestion/languages/typescript/nest.js';
 import { resolveNestInheritedRoutes } from '../../src/core/ingestion/route-extractors/nest-inherited-routes.js';
 import { normalizeExtractedRoutePath } from '../../src/core/ingestion/route-extractors/route-path.js';
 
