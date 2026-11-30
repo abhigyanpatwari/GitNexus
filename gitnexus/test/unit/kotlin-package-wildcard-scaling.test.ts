@@ -61,7 +61,11 @@ function importer(caller: Caller): ParsedFile {
   } as unknown as ParsedFile;
 }
 
-function resolve(targets: Target[], callers: Caller[]) {
+function resolve(
+  targets: Target[],
+  callers: Caller[],
+  augmented = new Map<string, Map<string, BindingRef[]>>(),
+) {
   const bindings = new Map(targets.map((target) => [target.id, indexTarget(target)]));
   const files = callers.map(importer);
   const edges = new Map(
@@ -74,7 +78,6 @@ function resolve(targets: Target[], callers: Caller[]) {
       })),
     ]),
   );
-  const augmented = new Map<string, Map<string, BindingRef[]>>();
   const indexes = {
     bindingAugmentations: augmented,
     bindings,
@@ -107,7 +110,12 @@ function names(prefix: string, count: number) {
 /** Each caller imports a different half of its own side's targets. Their
  * declarations are requested only on the opposite side. Shared helpers make the
  * import graph connected, while the expected bindings still come only from them. */
-function sparsePackages(size: number, sharedHelpers: number, helperNames: number) {
+function sparsePackages(
+  size: number,
+  sharedHelpers: number,
+  helperNames: number,
+  requestersPerName: number,
+) {
   const targets: Target[] = [];
   const callers: Caller[] = [];
   const helpers = names('shared', sharedHelpers);
@@ -124,12 +132,30 @@ function sparsePackages(size: number, sharedHelpers: number, helperNames: number
         index < 4 ? helpers.flatMap((id) => names(`lookup${id}_`, helperNames)) : [];
       callers.push({
         id: `call${side}_${index}`,
-        calls: [`lookup${side}_${index}`, ...helperCalls],
+        calls: [
+          ...Array.from(
+            { length: requestersPerName },
+            (_, offset) => `lookup${side}_${(index + offset) % size}`,
+          ),
+          ...helperCalls,
+        ],
         targets: [...visible, ...helpers],
       });
     }
   }
   return { targets, callers };
+}
+
+/** Different bit patterns select different overlapping subsets of targets and
+ * names, including many sets that share neither a prefix nor a spelling. */
+function overlaps(left: number, right: number): boolean {
+  let bits = left & right;
+  let odd = false;
+  while (bits) {
+    bits &= bits - 1;
+    odd = !odd;
+  }
+  return odd;
 }
 
 describe('Kotlin package-star request scaling', () => {
@@ -145,6 +171,22 @@ describe('Kotlin package-star request scaling', () => {
       ],
     );
     expect(augmented.size).toBe(0);
+  });
+
+  it('appends imported functions to the existing same-package bindings', () => {
+    const sibling = indexTarget({ id: 'sibling', names: ['lookupLocal'] }).get('lookupLocal')![0];
+    const local: BindingRef[] = [{ def: sibling.def, origin: 'namespace' }];
+    const existing = new Map([['lookupLocal', local]]);
+    const { augmented } = resolve(
+      [{ id: 'imported', names: ['lookupLocal', 'lookupRemote'] }],
+      [{ id: 'caller', targets: ['imported'], calls: ['lookupLocal', 'lookupRemote'] }],
+      new Map([['caller', existing]]),
+    );
+    expect(augmented.get('caller')).toBe(existing);
+    expect(existing.get('lookupLocal')).toBe(local);
+    expect(existing.get('lookupRemote')?.map(({ def, origin }) => [def.nodeId, origin])).toEqual([
+      ['imported/lookupRemote/1', 'wildcard'],
+    ]);
   });
 
   it('preserves import order and overloads when callers share the same set of targets', () => {
@@ -168,26 +210,77 @@ describe('Kotlin package-star request scaling', () => {
     }
   });
 
-  it.each([
-    ['independent packages', 0, 0],
-    ['a single shared declaration', 1, 1],
-    ['a pair of shared declarations', 1, 2],
-    ['a wide shared helper', 1, 8],
-    ['two overlapping wide shared helpers', 2, 8],
-  ] as const)('bounds unsuccessful name lookups with %s', (_label, helpers, helperNames) => {
-    const size = 32;
-    const { targets, callers } = sparsePackages(size, helpers, helperNames);
-    const { augmented, lookups } = resolve(targets, callers);
-    for (const caller of callers) {
-      const refs = augmented.get(caller.id) ?? new Map<string, BindingRef[]>();
-      const expected = caller.calls.filter((name) => name.startsWith('lookupshared'));
-      expect([...refs.keys()]).toEqual(expected);
-      for (const [name, bindings] of refs) {
-        const [id, line] = name.slice('lookup'.length).split('_');
-        expect(bindings.map(({ def }) => def.nodeId)).toEqual([`${id}/${name}/${line}`]);
+  it('preserves two common function spellings without searching unrelated packages per caller', () => {
+    const count = 32;
+    const targets: Target[] = [];
+    const callers: Caller[] = [];
+    const ids = Array.from({ length: count }, (_, i) => i);
+    for (const family of [0, 1, 2]) {
+      for (const id of ids) {
+        const localNames = ids
+          .filter((n) => id === n || overlaps(id, n))
+          .map((n) => `lookup${family}_${n}`);
+        const commonName = id % 2 === 0 ? 'lookupExecute' : 'lookupFlush';
+        targets.push({ id: `lib${family}_${id}`, names: [...localNames, commonName] });
+        const targetsOfCaller = [0, 1, 2]
+          .filter((other) => other !== family)
+          .flatMap((other) =>
+            ids.filter((n) => overlaps(id + 1, n)).map((n) => `lib${other}_${n}`),
+          );
+        if (id % 2) targetsOfCaller.reverse();
+        callers.push({
+          id: `caller${family}_${id}`,
+          targets: targetsOfCaller,
+          calls: [...localNames, 'lookupFlush', 'lookupExecute'],
+        });
       }
     }
-    // There are O(size²) declarations and import edges in this fixture.
-    expect(lookups).toBeLessThanOrEqual(6 * size * size);
+    const { augmented, lookups } = resolve(targets, callers);
+    const declarations = new Map(targets.map((target) => [target.id, target.names]));
+    for (const caller of callers) {
+      const expected = new Map<string, string[]>();
+      for (const id of caller.targets) {
+        const declared = declarations.get(id)!;
+        const name = declared[declared.length - 1];
+        const refs = expected.get(name) ?? [];
+        refs.push(`${id}/${name}/${declared.length - 1}`);
+        expected.set(name, refs);
+      }
+      const actual = augmented.get(caller.id) ?? new Map<string, BindingRef[]>();
+      expect([...actual].map(([name, refs]) => [name, refs.map(({ def }) => def.nodeId)])).toEqual([
+        ...expected,
+      ]);
+    }
+    const input =
+      targets.reduce((total, target) => total + target.names.length, 0) +
+      callers.reduce((total, caller) => total + caller.targets.length + caller.calls.length, 0);
+    expect(lookups).toBeLessThan(4 * input);
   });
+
+  it.each([
+    ['independent packages', 0, 0, 1],
+    ['a single shared declaration', 1, 1, 1],
+    ['a pair of shared declarations', 1, 2, 1],
+    ['a wide shared helper', 1, 8, 1],
+    ['two overlapping wide shared helpers', 2, 8, 1],
+    ['two shared helpers and three requesters per missing name', 2, 4, 3],
+  ] as const)(
+    'bounds unsuccessful name lookups with %s',
+    (_label, helpers, helperNames, requestersPerName) => {
+      const size = 32;
+      const { targets, callers } = sparsePackages(size, helpers, helperNames, requestersPerName);
+      const { augmented, lookups } = resolve(targets, callers);
+      for (const caller of callers) {
+        const refs = augmented.get(caller.id) ?? new Map<string, BindingRef[]>();
+        const expected = caller.calls.filter((name) => name.startsWith('lookupshared'));
+        expect([...refs.keys()]).toEqual(expected);
+        for (const [name, bindings] of refs) {
+          const [id, line] = name.slice('lookup'.length).split('_');
+          expect(bindings.map(({ def }) => def.nodeId)).toEqual([`${id}/${name}/${line}`]);
+        }
+      }
+      // There are O(size²) declarations and import edges in this fixture.
+      expect(lookups).toBeLessThanOrEqual(6 * size * size);
+    },
+  );
 });
