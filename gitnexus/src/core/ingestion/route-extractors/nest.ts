@@ -52,7 +52,7 @@
 
 import type Parser from 'tree-sitter';
 import type { ParsedImport, Range } from 'gitnexus-shared';
-import { canonicalModuleExportName } from '../utils/ecmascript-literals.js';
+import { canonicalModuleExportName, prototypePropertyKey } from '../utils/ecmascript-literals.js';
 import { localExportSpecifiers } from '../ts-js-export-marker.js';
 import { patternBindingNames } from './lexical-bindings.js';
 import type { ExtractedDecoratorRoute } from '../workers/parse-worker.js';
@@ -897,11 +897,6 @@ function nonHandlerModifier(member: Parser.SyntaxNode): string | undefined {
   return undefined;
 }
 
-/** Whether Nest could register this `method_definition` as a request handler. */
-function isRequestHandler(member: Parser.SyntaxNode): boolean {
-  return nonHandlerModifier(member) === undefined;
-}
-
 /**
  * Add the names `classNode` puts on its PROTOTYPE — its methods and accessors
  * — and report whether all of them could be read. A static member lives on the
@@ -918,7 +913,7 @@ function addPrototypeNames(classNode: Parser.SyntaxNode, names: Set<string>): bo
     if (nonHandlerModifier(member) === 'static') continue;
     const nameNode = member.childForFieldName('name');
     if (nameNode === null || nameNode.type === 'private_property_identifier') continue;
-    const name = propertyName(nameNode);
+    const name = prototypeName(nameNode);
     if (name === null) return false;
     names.add(name);
   }
@@ -1233,6 +1228,47 @@ interface MethodRoutes {
   routes: ExtractedDecoratorRoute[];
 }
 
+interface PrototypeMethod {
+  member?: Parser.SyntaxNode;
+  decorators: Parser.SyntaxNode[];
+}
+
+function prototypeName(name: Parser.SyntaxNode): string | null {
+  if (name.type === 'property_identifier' || name.type === 'identifier')
+    return prototypePropertyKey(name.text);
+  return propertyName(name);
+}
+
+function isRequestMapping(decorator: Parser.SyntaxNode): boolean {
+  return (
+    decorator.namedChild(0)?.type === 'call_expression' &&
+    NEST_METHOD_DECORATORS.has(decoratorName(decorator) ?? '')
+  );
+}
+
+/** Legacy request decorators attach metadata to the final prototype descriptor. */
+function recordPrototypeMethod(
+  methods: Map<string | number, PrototypeMethod>,
+  member: Parser.SyntaxNode,
+  pending: Parser.SyntaxNode[],
+) {
+  const modifier = nonHandlerModifier(member);
+  if (modifier === 'static') return;
+  const name = member.childForFieldName('name');
+  const key = (name && prototypeName(name)) ?? member.id;
+  const previous = methods.get(key);
+  const decorators = modifier === undefined ? [...pending, ...leadingDecorators(member)] : [];
+  // A later request decorator replaces the metadata. An undecorated method can
+  // still receive an earlier decorator, but its body and source range are the final one's.
+  methods.set(key, {
+    member: modifier === undefined ? member : undefined,
+    decorators:
+      previous?.decorators.length && !decorators.some(isRequestMapping)
+        ? previous.decorators
+        : decorators,
+  });
+}
+
 function* decoratedMethods(body: Parser.SyntaxNode) {
   // ONE forward pass over the body, accumulating the decorator run and flushing
   // it at each method. Calling `precedingDecorators` per method instead is
@@ -1243,6 +1279,7 @@ function* decoratedMethods(body: Parser.SyntaxNode) {
   // 42us/method at 50); a single pass is flat. `spring.ts` never had this
   // because a Java annotation is a child of the declaration it annotates.
   const pending: Parser.SyntaxNode[] = [];
+  const methods = new Map<string | number, PrototypeMethod>();
 
   for (const member of body.namedChildren) {
     if (member.type === 'decorator') {
@@ -1266,22 +1303,15 @@ function* decoratedMethods(body: Parser.SyntaxNode) {
     // every `.js` Nest controller emitted nothing. On TypeScript the first
     // named child is the method name, so `leadingDecorators` contributes
     // nothing there and no route is collected twice.
-    //
-    // A static member, a getter and a setter are decorated exactly like a
-    // handler and registered as none, so they contribute no decorators (see
-    // `isRequestHandler`). They still fall THROUGH to the `pending.length = 0`
-    // below rather than `continue` past it: skipping the clear would hand their
-    // decorator run to the next method, trading a phantom route for a
-    // misattributed one — the strictly worse of the two, since it corrupts a
-    // route that is otherwise correct.
-    if (member.type === 'method_definition' && isRequestHandler(member)) {
-      const decorators = [...pending, ...leadingDecorators(member)];
-      if (decorators.length) yield { member, decorators };
-    }
+    if (member.type === 'method_definition') recordPrototypeMethod(methods, member, pending);
     // Anything that is not a decorator or a comment ends the run — including
     // the method that just consumed it, so a decorated FIELD's stack is never
     // absorbed onto the method after it.
     pending.length = 0;
+  }
+  // Replacing a property preserves its original position in prototype-key order.
+  for (const { member, decorators } of methods.values()) {
+    if (member && decorators.length) yield { member, decorators };
   }
 }
 
@@ -1340,7 +1370,7 @@ function collectMethodRoutes(
   inherited?: InheritedMethods,
 ): void {
   const name = member.childForFieldName('name');
-  const key = inherited && name ? propertyName(name) : null;
+  const key = inherited && name ? prototypeName(name) : null;
   if (inherited && key === null) return;
   const handlerName = name?.text;
   const firstRoute = out.length;
