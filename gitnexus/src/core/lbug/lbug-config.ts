@@ -724,24 +724,18 @@ export const isPoolErrorSettled = (err: unknown): boolean =>
   canMarkPoolError(err) && settledPoolErrors.has(err);
 
 /** Use an explicit formatter when an error has no diagnostic message of its own. */
-function customDiagnosticText(err: object, useToPrimitive = false): string {
-  if (useToPrimitive) {
-    const toPrimitive: unknown = Reflect.get(err, Symbol.toPrimitive);
-    if (typeof toPrimitive === 'function') {
-      const formatted: unknown = Reflect.apply(toPrimitive, err, ['string']);
-      return typeof formatted === 'string' ? formatted : '';
-    }
-  }
+function customDiagnosticText(err: object, allowValueOf = false): string {
   const formatter = err.toString;
-  if (
-    typeof formatter !== 'function' ||
-    formatter === Object.prototype.toString ||
-    formatter === Function.prototype.toString
-  ) {
+  if (formatter === Object.prototype.toString || formatter === Function.prototype.toString)
     return '';
+  if (typeof formatter === 'function') {
+    const formatted: unknown = Reflect.apply(formatter, err, []);
+    if (!canMarkPoolError(formatted)) return typeof formatted === 'string' ? formatted : '';
   }
-  const formatted: unknown = Reflect.apply(formatter, err, []);
-  return typeof formatted === 'string' ? formatted : '';
+  if (!allowValueOf) return '';
+  // Ordinary string coercion tries valueOf if toString is missing or returns an object.
+  const fallback: unknown = err.valueOf?.();
+  return typeof fallback === 'string' ? fallback : '';
 }
 
 function objectDiagnosticMessage(err: object): string | undefined {
@@ -773,15 +767,31 @@ export const thrownMessage = (err: unknown): string => {
  * A pooled graph open uses native error text for retry and WAL recovery.
  * A plain object's message is supplemental text for the resulting diagnostic.
  */
-export function pooledOpenErrorText(err: unknown): { engine: string; diagnostic: string } {
-  if (!canMarkPoolError(err) || err instanceof Error) {
+export function pooledOpenErrorText(err: unknown): {
+  engine: string;
+  diagnostic: string;
+  nativeError?: Error;
+} {
+  if (err instanceof Error) {
+    try {
+      const message: unknown = err.message;
+      if (typeof message === 'string')
+        return { engine: message, diagnostic: message, nativeError: err };
+      const engine = String.prototype.valueOf.call(message);
+      return { engine, diagnostic: engine };
+    } catch {
+      // A malformed Error.message must not reach native string classifiers.
+      return { engine: '', diagnostic: '' };
+    }
+  }
+  if (!canMarkPoolError(err)) {
     const engine = typeof err === 'symbol' ? String(err) : thrownMessage(err);
     return { engine, diagnostic: engine };
   }
 
   let engine = '';
   try {
-    engine = customDiagnosticText(err, true);
+    engine = nativeDiagnosticText(err);
   } catch {
     // A failed conversion cannot classify the native failure.
   }
@@ -1161,6 +1171,20 @@ export async function drainLbugResourceReleases(): Promise<void> {
   }
 }
 
+// Only genuine engine text may trigger an operation retry or pooled-open recovery.
+function nativeDiagnosticText(err: unknown): string {
+  // Unbox genuine string messages without calling methods on an arbitrary object.
+  if (err instanceof Error) return String.prototype.valueOf.call(err.message);
+  if (typeof err === 'symbol') return err.toString();
+  if (!canMarkPoolError(err)) return typeof err === 'string' ? err : '';
+
+  const toPrimitive: unknown = Reflect.get(err, Symbol.toPrimitive);
+  if (toPrimitive == null) return customDiagnosticText(err, true);
+  if (typeof toPrimitive !== 'function') return '';
+  const value: unknown = Reflect.apply(toPrimitive, err, ['string']);
+  return typeof value === 'string' ? value : '';
+}
+
 /**
  * Return true when the error message indicates that a LadybugDB write
  * transaction could not proceed due to lock contention — either a file
@@ -1178,16 +1202,7 @@ export async function drainLbugResourceReleases(): Promise<void> {
 export const isDbBusyError = (err: unknown): boolean => {
   let msg: string;
   try {
-    const diagnostic = err instanceof Error ? err.message : err;
-    if (typeof diagnostic === 'string' || typeof diagnostic === 'symbol') {
-      msg = diagnostic.toString().toLowerCase();
-    } else if (canMarkPoolError(diagnostic)) {
-      // A plain object's message has never been evidence of lock contention.
-      // Only an explicit string conversion may describe a lock here.
-      msg = customDiagnosticText(diagnostic, true).toLowerCase();
-    } else {
-      return false;
-    }
+    msg = nativeDiagnosticText(err).toLowerCase();
   } catch {
     // A diagnostic that cannot be formatted provides no evidence to retry.
     return false;
