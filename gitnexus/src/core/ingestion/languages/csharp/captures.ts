@@ -616,6 +616,11 @@ function inferArgType(argNode: SyntaxNode): string {
 
 const ARGUMENT_MODES: ReadonlySet<string> = new Set(['ref', 'out', 'in']);
 
+const QUALIFIED_TYPE_NAMES: ReadonlySet<string> = new Set([
+  'qualified_name',
+  'alias_qualified_name',
+]);
+
 function inferExpressionType(expr: SyntaxNode): string {
   switch (expr.type) {
     case 'integer_literal':
@@ -641,6 +646,10 @@ function inferExpressionType(expr: SyntaxNode): string {
       if (typeNode.type === 'predefined_type') {
         return UNTYPED_VARIABLE_SPELLINGS.has(typeNode.text) ? '' : typeNode.text;
       }
+      // `new Right.Item()` keeps its qualifier: the erased `Item` would match
+      // an `Item` parameter that names a different type. Ranking compares it
+      // with the declared parameter spelling (`Right.Item`).
+      if (QUALIFIED_TYPE_NAMES.has(typeNode.type)) return typeNode.text.replaceAll(/\s/g, '');
       return csharpTypeSpelling(typeNode);
     }
     default:
@@ -743,7 +752,7 @@ function declaredIdentifierType(identifier: SyntaxNode): string {
       if (!CAPTURING_SCOPE_TYPES.has(node.type)) return '';
       continue;
     }
-    const found = statementVariableType(node, child, name);
+    const found = statementVariableType(node, child, name, identifier.startIndex);
     if (found !== undefined) return found;
   }
   return '';
@@ -754,11 +763,12 @@ function statementVariableType(
   node: SyntaxNode,
   use: SyntaxNode,
   name: string,
+  at: number,
 ): string | undefined {
   switch (node.type) {
     case 'block':
     case 'switch_section':
-      return localTypeBefore(node, use, name);
+      return localTypeBefore(node, name, at);
     case 'using_statement':
       return declarationTypeOf(findNamedChild(node, 'variable_declaration'), name);
     case 'for_statement':
@@ -780,14 +790,15 @@ function statementVariableType(
   }
 }
 
-/** A local declared by a statement of `scope` that precedes `use`. */
-function localTypeBefore(scope: SyntaxNode, use: SyntaxNode, name: string): string | undefined {
+/** A local of block `scope` whose declarator ends before offset `at`. An
+ *  earlier declarator of the same statement counts: `T a = x, b = F(a);`. */
+function localTypeBefore(scope: SyntaxNode, name: string, at: number): string | undefined {
   const local = scopeLocals(scope).get(name);
-  return local !== undefined && local.start < use.startIndex ? local.type : undefined;
+  return local !== undefined && local.end <= at ? local.type : undefined;
 }
 
 interface ScopeLocal {
-  readonly start: number;
+  readonly end: number;
   readonly type: string;
 }
 
@@ -802,26 +813,32 @@ function scopeLocals(scope: SyntaxNode): ReadonlyMap<string, ScopeLocal> {
     scopeLocalsByTree.set(scope.tree, byScope);
   }
   let locals = byScope.get(scope.id);
-  if (locals !== undefined) return locals;
-  const built = new Map<string, ScopeLocal>();
+  if (locals === undefined) {
+    locals = collectScopeLocals(scope);
+    byScope.set(scope.id, locals);
+  }
+  return locals;
+}
+
+function collectScopeLocals(scope: SyntaxNode): ReadonlyMap<string, ScopeLocal> {
+  const locals = new Map<string, ScopeLocal>();
   for (const statement of scope.namedChildren) {
     if (statement?.type !== 'local_declaration_statement') continue;
     const declaration = findNamedChild(statement, 'variable_declaration');
-    if (declaration === null) continue;
-    for (const declarator of declaration.namedChildren) {
-      const name =
-        declarator?.type === 'variable_declarator'
-          ? declarator.childForFieldName('name')?.text
-          : undefined;
-      // C# forbids redeclaring a local in one block (CS0128): first wins.
-      if (name === undefined || built.has(name)) continue;
-      const type = declarationTypeOf(declaration, name);
-      if (type !== undefined) built.set(name, { start: statement.startIndex, type });
-    }
+    if (declaration !== null) addDeclaredLocals(declaration, locals);
   }
-  locals = built;
-  byScope.set(scope.id, locals);
   return locals;
+}
+
+function addDeclaredLocals(declaration: SyntaxNode, locals: Map<string, ScopeLocal>): void {
+  for (const declarator of declaration.namedChildren) {
+    if (declarator?.type !== 'variable_declarator') continue;
+    const name = declarator.childForFieldName('name')?.text;
+    // C# forbids redeclaring a local in one block (CS0128): first wins.
+    if (name === undefined || locals.has(name)) continue;
+    const type = declarationTypeOf(declaration, name);
+    if (type !== undefined) locals.set(name, { end: declarator.endIndex, type });
+  }
 }
 
 function declarationTypeOf(declaration: SyntaxNode | null, name: string): string | undefined {

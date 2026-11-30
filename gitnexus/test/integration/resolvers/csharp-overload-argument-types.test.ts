@@ -110,6 +110,32 @@ public static class Ctor
     public static int Pick(string s) => 0;
     public static int Pick(LogA a) => 1;
 }
+
+public class Item { }
+
+public static class Exact
+{
+    public static int Pick(bool b) => 0;
+    public static int Pick(bool? b) => 1;
+}
+
+public static class Echo
+{
+    public static string Pick(string s) => s;
+    public static string Pick(LogA a) => null;
+}
+
+public static class QualifiedNew
+{
+    public static int Pick(Item i, long l) => 0;
+    public static int Pick(Right.Item i, float f) => 1;
+}
+
+public static class QualifiedOnly
+{
+    public static int Pick(Right.Item i) => 0;
+    public static int Pick(LogA a) => 1;
+}
 `;
 
 const ITEMS = `namespace Left { public class Item { } }
@@ -188,6 +214,19 @@ public static class Callers
     // Left.Item converts only to the Left.Item overload.
     public static int CallQualified(Left.Item i) => Qualified.Pick(i, 5);
     public static int CallNewString(char[] chars) => Ctor.Pick(new string(chars));
+
+    // Both overloads erase to Pick(bool); identity beats the lifted bool?.
+    public static int CallNullableExact(bool b) => Exact.Pick(b);
+    // An earlier declarator of the same statement is in scope.
+    public static string CallSameStatement()
+    {
+        string s = "x", t = Echo.Pick(s);
+        return t;
+    }
+    // Right.Item does not convert to Fx.Item, so C# picks Pick(Right.Item, float);
+    // an argument erased to \`Item\` would rank as Fx.Item and pick Pick(Item, long).
+    public static int CallQualifiedNew() => QualifiedNew.Pick(new Right.Item(), 5);
+    public static int CallQualifiedOnly() => QualifiedOnly.Pick(new Right.Item());
 }
 
 public class Fields
@@ -243,6 +282,18 @@ const ROWS: readonly Row[] = [
   { source: 'CallQualified', member: 'Pick', targets: [] },
   { source: 'CallForeachCollection', member: 'Collection', targets: [] },
   { source: 'CallNewString', member: 'Pick', targets: ['Method:Targets.cs:Ctor.Pick#1~string'] },
+  { source: 'CallNullableExact', member: 'Pick', targets: ['Method:Targets.cs:Exact.Pick#1~bool'] },
+  {
+    source: 'CallSameStatement',
+    member: 'Pick',
+    targets: ['Method:Targets.cs:Echo.Pick#1~string'],
+  },
+  { source: 'CallQualifiedNew', member: 'Pick', targets: [] },
+  {
+    source: 'CallQualifiedOnly',
+    member: 'Pick',
+    targets: ['Method:Targets.cs:QualifiedOnly.Pick#1~Right.Item'],
+  },
 ];
 
 describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(

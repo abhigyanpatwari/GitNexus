@@ -199,6 +199,13 @@ export function narrowOverloadCandidates(
     });
     if (typed.length > 0) {
       result = typed;
+      // Erased spellings can match several candidates exactly (`bool` for
+      // both `bool` and `bool?`); their declared spellings may still rank one.
+      const rankFn = hookCtx?.conversionRankFn;
+      if (typed.length > 1 && rankFn?.ranksDeclaredParameterTypes === true) {
+        const ranked = rankByConversion(typed, argTypes, rankFn, hookCtx?.argumentTypeClasses);
+        if (ranked.length > 0) result = ranked;
+      }
     } else if (hookCtx?.conversionRankFn !== undefined) {
       // ── Conversion-rank scoring (step 4b) ──────────────────────────
       // The exact-type filter rejected every candidate. Rank via
