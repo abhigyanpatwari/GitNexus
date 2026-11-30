@@ -377,6 +377,17 @@ describe('emitTsScopeCaptures — type bindings', () => {
     expect(binding?.['@type-binding.type'].text).toBe('models.User');
   });
 
+  it.each(['test.ts', 'test.tsx'])('keeps a direct cast on a member constructor in %s', (file) => {
+    const captures = emitTsScopeCaptures('const value = new models.User() as User;', file);
+    const targets = (tag: string) =>
+      captures
+        .filter((match) => match[tag] && match['@type-binding.name']?.text === 'value')
+        .map((match) => match['@type-binding.type'].text);
+
+    expect(targets('@type-binding.assertion')).toEqual(['User']);
+    expect(targets('@type-binding.constructor')).toEqual(['models.User']);
+  });
+
   it('captures parameter annotations (object types)', () => {
     // Primitive annotations (`x: number`) fire separately via the
     // predefined_type pattern; object-typed parameters are what the
