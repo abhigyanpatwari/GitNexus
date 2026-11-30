@@ -1231,7 +1231,7 @@ export function runScopeResolution(
         provider.mergeBindings(existing, incoming, scopeId),
       mergeBindingsAreAssociative: provider.mergeBindingsAreAssociative,
       wildcardCollisionIsAmbiguous: provider.exclusiveWildcardReexports === true,
-      wildcardCollisionNamespace: provider.wildcardCollisionNamespace,
+      wildcardCollisionNamespaces: provider.wildcardCollisionNamespaces,
       namedImportsBindTopLevelOnly: provider.namedImportsBindTopLevelOnly === true,
       wildcardReexportExcludedNames: provider.wildcardReexportExcludedNames,
     },

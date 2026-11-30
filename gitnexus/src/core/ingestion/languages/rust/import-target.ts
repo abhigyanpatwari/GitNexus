@@ -146,10 +146,10 @@ function workspaceFor(context: ImportResolutionContext): ImportWorkspace {
  * file, declared directly in its module scope; or no def at all, in which case
  * the name can only have come from the file's own `pub use` re-exports.
  *
- * ponytail: item visibility is not modelled (`SymbolDefinition` carries none),
- * so a private item is offered too. Valid code cannot call a private item of a
- * non-ancestor module, so this only misleads where a private item shadows a
- * name rustc would take from elsewhere; model `pub` on defs if that shows up.
+ * A private item is offered too, because this list is shared by every
+ * importer and a module's descendants do see it. Where it collides with a name
+ * another glob supplies, `rustWildcardCollisionNamespaces` drops it for an
+ * importer outside its module.
  */
 export function rustWildcardNames(
   targetModuleScope: string,
@@ -332,9 +332,19 @@ function globNamedTarget(
       ? follow(workspace.restrictedGlobsByFile.get(location.file)?.get(location.module) ?? [])
       : new Map<string, readonly string[]>();
   // File-level `pub use …::*` are edges of the shared re-export closure, which
-  // follows chains and cycles and refuses glob-vs-glob collisions.
+  // follows chains and cycles and refuses glob-vs-glob collisions. The module
+  // is the target only if one of them can supply `name`.
   if (hits.size === 0 && location.module === '') {
-    return published.length === 0 ? null : [location.file];
+    const opaque = (glob: ParsedImport) =>
+      resolveRustImportTarget(
+        glob.targetRaw,
+        location.file,
+        allFilePaths,
+        config,
+        { parsedFiles: context.parsedFiles, parsedImport: glob },
+        visited,
+      ) === null;
+    return globsSupply(published, follow, opaque) ? [location.file] : null;
   }
   // Inline `mod` globs stay out of that closure, and a restricted glob's
   // receipt must be weighed against the published ones: rustc rejects a name
@@ -342,6 +352,18 @@ function globNamedTarget(
   for (const [key, files] of follow(published)) hits.set(key, files);
   const [hit, ...others] = hits.values();
   return hit === undefined || others.length > 0 ? null : hit;
+}
+
+/**
+ * Can one of `globs` supply a name: following them reaches it, or one names a
+ * module outside the workspace, whose items are unknown.
+ */
+function globsSupply(
+  globs: readonly ParsedImport[],
+  follow: (globs: readonly ParsedImport[]) => ReadonlyMap<string, readonly string[]>,
+  opaque: (glob: ParsedImport) => boolean,
+): boolean {
+  return globs.length > 0 && (follow(globs).size > 0 || globs.some(opaque));
 }
 
 /** The files each glob's receipt for `name` resolves to, one entry per distinct result. */

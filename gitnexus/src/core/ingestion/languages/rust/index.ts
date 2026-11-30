@@ -15,7 +15,7 @@ export { rustMergeBindings } from './merge-bindings.js';
 export {
   rustBindingScopeFor,
   rustImportOwningScope,
-  rustNamespaceOf,
+  rustWildcardCollisionNamespaces,
   rustReceiverBinding,
 } from './simple-hooks.js';
 export {

@@ -2789,6 +2789,7 @@ pub struct Widget;
 impl Widget { pub fn spin(&self) -> u32 { 4 } }
 mod tests;
 `,
+      // Rust 2018 paths may start at a name declared in the module (`b`, `inner`).
       'src/a/mod.rs': `pub mod b;
 pub use self::b::picked;
 pub use b::*;
@@ -2810,6 +2811,27 @@ pub use b::*;
       'src/kinds/mod.rs': 'pub mod tools;\n',
       'src/kinds/tools.rs': 'pub fn inner_tool() -> u32 { 15 }\n',
       'src/funcs.rs': 'pub fn tools() -> u32 { 14 }\n',
+      // The same pair republished: the module's own scope binds both too.
+      'src/facade.rs':
+        'pub use crate::kinds::*;\npub use crate::funcs::*;\npub fn facade_calls() -> u32 { tools() }\n',
+      // A glob skips an item private to a module the importer is not inside.
+      'src/sib/mod.rs': 'pub mod pubside;\npub mod privside;\n',
+      'src/sib/pubside.rs': 'pub fn pick() -> u32 { 16 }\n',
+      'src/sib/privside.rs': 'fn pick() -> u32 { 17 }\npub fn own_pick() -> u32 { pick() }\n',
+      // An ancestor's private item is visible to its descendants: E0659.
+      'src/anc/mod.rs': 'pub mod kid;\nfn pick() -> u32 { 18 }\n',
+      'src/anc/kid.rs':
+        'use super::*;\nuse crate::sib::pubside::*;\npub fn ancestor_private() -> u32 { pick() }\n',
+      // A tuple struct names a value too, so it collides with a fn: E0659.
+      'src/shapes/mod.rs': 'pub mod ctor;\npub mod conv;\n',
+      'src/shapes/ctor.rs': 'pub struct Meters(pub u32);\n',
+      'src/shapes/conv.rs': '#[allow(non_snake_case)]\npub fn Meters(v: u32) -> u32 { v }\n',
+      'src/onlyglob.rs': 'pub use crate::p::*;\n',
+      'src/probe.rs': 'use crate::onlyglob::absent_fn;\n',
+      // A glob of a crate outside the workspace may supply any name.
+      'src/ext.rs': 'pub use std::collections::*;\n',
+      'src/extuser.rs':
+        'use crate::ext::HashMap;\npub fn make() -> usize { HashMap::<u32, u32>::new().len() }\n',
       'src/p.rs': 'pub fn both() -> u32 { 8 }\n',
       'src/q.rs': 'pub fn both() -> u32 { 9 }\n',
       'src/other/mod.rs': `pub fn deep_fn() -> u32 { 90 }
@@ -2833,6 +2855,14 @@ pub mod nest;
 pub mod other;
 pub mod kinds;
 pub mod funcs;
+pub mod facade;
+pub mod sib;
+pub mod anc;
+pub mod shapes;
+pub mod onlyglob;
+pub mod probe;
+pub mod ext;
+pub mod extuser;
 pub mod p;
 pub mod q;
 pub mod users;
@@ -2870,6 +2900,18 @@ pub mod mixed {
     use crate::kinds::*;
     use crate::funcs::*;
     pub fn two_namespaces() -> u32 { tools() }
+}
+
+pub mod siblings {
+    use crate::sib::pubside::*;
+    use crate::sib::privside::*;
+    pub fn via_visible_glob() -> u32 { pick() }
+}
+
+pub mod shaped {
+    use crate::shapes::ctor::*;
+    use crate::shapes::conv::*;
+    pub fn tuple_ctor() -> u32 { let _ = Meters(1); 0 }
 }
 
 pub mod no_methods {
@@ -2918,6 +2960,8 @@ pub mod shadowing {
     ['local_wins', 'src/users.rs:shadowed'],
     ['from_nested_lib', 'src/nest/mod.rs:nest_fn'],
     ['two_namespaces', 'src/funcs.rs:tools'],
+    ['facade_calls', 'src/funcs.rs:tools'],
+    ['via_visible_glob', 'src/sib/pubside.rs:pick'],
   ])('%s resolves to %s', (source, target) => {
     expect(targetsOf(source)).toEqual([target]);
   });
@@ -2930,6 +2974,11 @@ pub mod shadowing {
       ['from_descendant', 'src/hidden/inner.rs:hidden_fn'],
     ])('%s resolves to %s through a restricted glob', (source, target) => {
       expect(targetsOf(source)).toEqual([target]);
+    });
+
+    it('does not target a module whose globs cannot supply the name', () => {
+      expect(importsOf('src/probe.rs')).not.toContain('src/onlyglob.rs');
+      expect(importsOf('src/extuser.rs')).toContain('src/ext.rs');
     });
   }
 
@@ -2945,6 +2994,28 @@ pub mod shadowing {
     expect(
       targetsOf('two_globs').filter((t) => t === 'src/p.rs:both' || t === 'src/q.rs:both'),
     ).toEqual([]);
+  });
+
+  it('refuses an ancestor private item beside a glob-imported one', () => {
+    expect(targetsOf('ancestor_private').filter((t) => t.endsWith(':pick'))).toEqual([]);
+  });
+
+  it('refuses a tuple struct beside a glob-imported fn of its name', () => {
+    // Only the name guess, which ignores imports, may still pick the sole fn.
+    const bound = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'tuple_ctor' && c.rel.reason !== 'global-name-fallback',
+    );
+    expect(bound.map((c) => `${c.targetFilePath}:${c.target}`)).toEqual([]);
+  });
+
+  const importsOf = (file: string): string[] =>
+    getRelationships(result, 'IMPORTS')
+      .filter((r) => r.sourceFilePath === file)
+      .map((r) => r.targetFilePath)
+      .sort();
+
+  it('keeps the file dependency of globs whose every name collides', () => {
+    expect(importsOf('src/users.rs')).toEqual(expect.arrayContaining(['src/p.rs', 'src/q.rs']));
   });
 });
 

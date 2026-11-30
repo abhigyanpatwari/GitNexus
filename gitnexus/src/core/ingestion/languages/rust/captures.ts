@@ -29,6 +29,28 @@ const RUST_CALLABLE_CAPTURE_OPTIONS = {
   normalizeQualifiedName: (raw: string) => raw.replaceAll('::', '.'),
 } as const;
 
+/** Declaration tags that do not anchor an item. */
+const NON_ITEM_DECLARATION_TAGS: ReadonlySet<string> = new Set([
+  '@declaration.name',
+  '@declaration.field',
+  '@declaration.field-type',
+  '@declaration.type-parameters',
+]);
+
+/**
+ * The file-level item a declaration match anchors when it has no visibility
+ * modifier: private to the file's module and its descendants, so a glob in
+ * any other module does not import it.
+ */
+function rustModulePrivateItem(nodeMap: Readonly<Record<string, SyntaxNode>>): SyntaxNode | null {
+  for (const [tag, node] of Object.entries(nodeMap)) {
+    if (!tag.startsWith('@declaration.') || NON_ITEM_DECLARATION_TAGS.has(tag)) continue;
+    if (node.parent?.type !== 'source_file') return null;
+    return node.namedChildren.some((child) => child.type === 'visibility_modifier') ? null : node;
+  }
+  return null;
+}
+
 export function emitRustScopeCaptures(
   sourceText: string,
   _filePath: string,
@@ -87,6 +109,15 @@ export function emitRustScopeCaptures(
         out.push(...splitRustUseDeclaration(useNode));
         continue;
       }
+    }
+
+    const privateItem = rustModulePrivateItem(nodeMap);
+    if (privateItem !== null) {
+      grouped['@declaration.is-module-private'] = syntheticCapture(
+        '@declaration.is-module-private',
+        privateItem,
+        'true',
+      );
     }
 
     // Synthesize self receiver bindings for methods inside impl blocks

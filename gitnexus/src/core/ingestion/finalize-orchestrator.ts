@@ -246,7 +246,7 @@ function withDefaultHooks(partial: Partial<FinalizeHooks>): FinalizeHooks {
     resolveImportTarget: partial.resolveImportTarget ?? (() => null),
     isNamespaceImport: partial.isNamespaceImport,
     wildcardCollisionIsAmbiguous: partial.wildcardCollisionIsAmbiguous === true,
-    wildcardCollisionNamespace: partial.wildcardCollisionNamespace,
+    wildcardCollisionNamespaces: partial.wildcardCollisionNamespaces,
     namedImportsBindTopLevelOnly: partial.namedImportsBindTopLevelOnly === true,
     wildcardReexportExcludedNames: partial.wildcardReexportExcludedNames,
     expandsWildcardTo: partial.expandsWildcardTo ?? (() => []),

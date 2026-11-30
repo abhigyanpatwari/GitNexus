@@ -127,6 +127,10 @@ export interface SymbolDefinition {
    *  source (for example an anonymous class). Consumers may use this only as a
    *  conservative priority hint; it does not change graph-node identity. */
   isSynthetic?: boolean;
+  /** True when the declaration carries no visibility modifier in a language
+   *  where that makes it private to its module and the module's descendants
+   *  (a Rust `fn helper()` at file level). Absent says nothing. */
+  isModulePrivate?: boolean;
   /**
    * Whether the producing language saw EXPORT EVIDENCE on this declaration —
    * an `export` modifier, a later `export { name }` specifier, an `export
