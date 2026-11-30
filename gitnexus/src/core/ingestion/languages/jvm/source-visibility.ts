@@ -64,7 +64,7 @@ function isPlatformVisible(fromSet: string | undefined, candidateSet: string): b
 }
 
 function sourceLayout(file: string) {
-  const normalized = file.replace(/\\/g, '/');
+  const normalized = file.replaceAll('\\', '/');
   const layout = /^(?:(.*)\/)?src\/([^/]+)\/(?:java|kotlin)(?:\/|$)/.exec(normalized);
   return {
     sourceSet: layout?.[2],
