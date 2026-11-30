@@ -14,7 +14,6 @@ import { createHash } from 'node:crypto';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
 import { runWebBuild } from './build-web.js';
-import { workerBundleInputs } from './worker-bundle-inputs.js';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const ROOT = path.resolve(__dirname, '..');
@@ -146,6 +145,7 @@ const parseWorkerIn = path.join(DIST, 'core', 'ingestion', 'workers', 'parse-wor
 const parseWorkerOut = path.join(DIST, 'core', 'ingestion', 'workers', 'parse-worker.bundled.js');
 if (fs.existsSync(parseWorkerIn)) {
   const { build } = await import('esbuild');
+  const { workerBundleInputs } = await import('./worker-bundle-inputs.js');
   const digest = (bytes) => createHash('sha256').update(bytes).digest('hex');
   const inputs = new Map();
   const { outputFiles, metafile } = await build({
@@ -155,11 +155,11 @@ if (fs.existsSync(parseWorkerIn)) {
       {
         name: 'record-worker-inputs',
         setup(context) {
-          context.onLoad({ filter: /\.js$/ }, ({ path: input }) => {
+          context.onLoad({ filter: /.*/, namespace: 'file' }, ({ path: input }) => {
             const contents = fs.readFileSync(input);
             const relative = path.relative(DIST, input).split(path.sep).join('/');
             inputs.set(relative, digest(contents));
-            return { contents, loader: 'js', resolveDir: path.dirname(input) };
+            return { contents, loader: 'default', resolveDir: path.dirname(input) };
           });
         },
       },
