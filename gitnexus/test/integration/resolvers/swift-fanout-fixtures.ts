@@ -257,6 +257,38 @@ export const OPERATORS_FIXTURE: Record<string, string> = {
   'Op/KeyPathEq.swift':
     'public func == <Root, V: Equatable>(lhs: KeyPath<Root, V>, rhs: V) -> Bool { true }\n',
   'App/KeyPathUse.swift': 'import Op\n\nfunc use() -> Bool {\n    \\Model.id == 5\n}\n',
+  // Overloads in extensions of standard wrappers on `Self`, used on values a
+  // top-level function's result gives: `[Int]`, `Bool?`, `[Bool: Bool]`,
+  // `Set<Int>`. Each importer reaches only its wrapper's overload.
+  'Op/MakeInts.swift': 'public func makeInts() -> [Int] { [1] }\n',
+  'Op/ArrayMinus.swift':
+    'extension Array {\n    public static func - (lhs: Self, rhs: Self) -> Self { lhs }\n}\n',
+  'App/ArrayResultOp.swift': 'import Op\n\nfunc use() {\n    _ = makeInts() - makeInts()\n}\n',
+  'Op/MakeOptional.swift': 'public func makeOptional() -> Bool? { nil }\n',
+  'Op/OptionalPlus.swift':
+    'extension Optional {\n    public static func + (lhs: Self, rhs: Self) -> Self { lhs }\n}\n',
+  'App/OptionalResultOp.swift':
+    'import Op\n\nfunc use() {\n    _ = makeOptional() + makeOptional()\n}\n',
+  'Op/MakeTable.swift': 'public func makeTable() -> [Bool: Bool] { [:] }\n',
+  'Op/DictionaryPlus.swift':
+    'extension Dictionary {\n    public static func + (lhs: Self, rhs: Self) -> Self { lhs }\n}\n',
+  'App/DictionaryResultOp.swift':
+    'import Op\n\nfunc use() {\n    _ = makeTable() + makeTable()\n}\n',
+  'Op/MakeSet.swift': 'public func makeSet() -> Set<Int> { [] }\n',
+  'Op/SetMinus.swift':
+    'extension Set {\n    public static func - (lhs: Self, rhs: Self) -> Self { lhs }\n}\n',
+  'App/SetResultOp.swift': 'import Op\n\nfunc use() {\n    _ = makeSet() - makeSet()\n}\n',
+  // A declared result typed by an alias: of a wrapper, and of a concrete
+  // type that overloads `+` in its body.
+  'Op/Ints.swift': 'public typealias Ints = [Int]\n',
+  'Op/MakeAliasedInts.swift': 'public func makeAliasedInts() -> Ints { [1] }\n',
+  'App/AliasArrayResultOp.swift':
+    'import Op\n\nfunc use() {\n    _ = makeAliasedInts() - makeAliasedInts()\n}\n',
+  'Op/Distance.swift':
+    'public struct Distance {\n    public init() {}\n    public static func + (lhs: Distance, rhs: Distance) -> Distance { lhs }\n}\n',
+  'Op/Meters.swift': 'public typealias Meters = Distance\n',
+  'Op/MakeMeters.swift': 'public func makeMeters() -> Meters { Distance() }\n',
+  'App/AliasResultOp.swift': 'import Op\n\nfunc use() {\n    _ = makeMeters() + makeMeters()\n}\n',
   // A generic overload, used on values of a conforming type: not followed.
   'Op/Shape.swift': 'public protocol Shape {\n    var area: Double { get }\n}\n',
   'Op/Circle.swift':
@@ -554,6 +586,9 @@ export const SIZE_EQUATABLE = 40;
 /** Models whose `==` takes optionals, and importers that compare only
  *  optionals and integers of other types. */
 export const SIZE_OPTIONAL_MODELS = 40;
+/** Models with an `extension Optional where Wrapped == Model` that overloads
+ *  `==`, and importers comparing optionals that factories return. */
+export const SIZE_WRAPPED_MODELS = 20;
 
 export function sizeFixture(): Record<string, string> {
   const files: Record<string, string> = {};
@@ -640,6 +675,31 @@ export function sizeFixture(): Record<string, string> {
       '}',
       '',
     ].join('\n');
+  }
+  for (let m = 0; m < SIZE_WRAPPED_MODELS; m++) {
+    files[`Wrapped/W${m}.swift`] = `public struct W${m} {\n    public var id = 0\n}\n`;
+    files[`Wrapped/W${m}+Optional.swift`] = [
+      `extension Optional where Wrapped == W${m} {`,
+      '    public static func == (lhs: Self, rhs: Self) -> Bool { true }',
+      '}',
+      '',
+    ].join('\n');
+  }
+  files['Wrapped/Make.swift'] = [
+    'public func makeCount() -> Int? { nil }',
+    ...Array.from(
+      { length: SIZE_WRAPPED_MODELS },
+      (_, m) => `public func makeW${m}() -> W${m}? { nil }`,
+    ),
+    '',
+  ].join('\n');
+  for (let k = 0; k < SIZE_IMPORTERS; k++) {
+    // An importer whose only optional is a factory's `Int?`.
+    files[`App/CountOptional${k}.swift`] =
+      `import Wrapped\n\nfunc count${k}() -> Bool {\n    makeCount() == makeCount()\n}\n`;
+    const m = k % SIZE_WRAPPED_MODELS;
+    files[`App/WrappedOptional${k}.swift`] =
+      `import Wrapped\n\nfunc wrapped${k}() -> Bool {\n    makeW${m}() == makeW${m}()\n}\n`;
   }
   for (let k = 0; k < SIZE_IMPORTERS; k++)
     files[`App/Optionals${k}.swift`] = [

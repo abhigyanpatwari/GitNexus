@@ -17,12 +17,17 @@
  *     extension), by using its token on an operand of one of its types: a
  *     type the importer reaches by name or through an alias, the standard
  *     type of a literal it writes, or the declared type of a top-level
- *     function or variable it reaches (`makeVec() + makeVec()`). An operand
- *     `M?`, `[M]`, `Set<M>` or `[K: M]` is an `M` (or `K`) operand: the
- *     standard wrappers never count, since every importer has them. A key
- *     path counts by its root and value types, or, for a comparison generic
- *     over both (`KeyPath<Root, V>`), by a key-path literal the importer
- *     writes;
+ *     function or variable it reaches (`makeVec() + makeVec()`), followed
+ *     through aliases (`-> Ints` with `typealias Ints = [Int]`). An operand
+ *     `M?`, `[M]`, `Set<M>` or `[K: M]` is an `M` (or `K`) operand, since
+ *     every importer has optionals and arrays. An overload in an extension
+ *     of a wrapper on `Self`, or over a wrapper of generic types only, is an
+ *     operand of the wrapper (of its element when a `where Wrapped == M`
+ *     clause fixes one): an importer reaches it with a value of that
+ *     wrapper type (`make() - make()` with `make() -> [Int]`, a `[T]` it
+ *     writes, an array literal). A key path counts by its root and value
+ *     types, or, for a comparison generic over both (`KeyPath<Root, V>`), by
+ *     a key-path literal the importer writes;
  *   - an extension that adds a conformance, an initializer, a subscript,
  *     `callAsFunction` or a standard-operator overload (or nothing), by
  *     spelling the extended type;
@@ -112,6 +117,9 @@ const KINDS: ReadonlySet<ImportEdge['kind']> = new Set(SWIFT_ON_DEMAND_IMPORT_KI
 type Files = string | string[];
 type FilesByName = Map<string, Files>;
 
+/** An alias with the file that declares it. */
+type IndexedAlias = SwiftAlias & { readonly file: string };
+
 /** One candidate list, indexed by the names that reach its files. */
 interface ListIndex {
   /** Files without known declarations: kept for every importer. */
@@ -128,7 +136,7 @@ interface ListIndex {
   /** Declared types of top-level functions and variables, by name. */
   readonly results: Map<string, ReadonlySet<string>[]>;
   /** The aliases of the list's files, by alias name. */
-  readonly aliases: ReadonlyMap<string, readonly SwiftAlias[]>;
+  readonly aliases: ReadonlyMap<string, readonly IndexedAlias[]>;
 }
 
 function addFile(index: FilesByName, name: string, file: string): void {
@@ -161,11 +169,11 @@ function indexList(
     byOp: new Map() as FilesByName,
     byOperand: new Map<string, FilesByName>(),
     results: new Map<string, ReadonlySet<string>[]>(),
-    aliases: new Map<string, SwiftAlias[]>(),
+    aliases: new Map<string, IndexedAlias[]>(),
   };
   for (const file of new Set(list)) {
     const facts = factsOf(file);
-    for (const alias of facts?.aliases ?? []) pushTo(index.aliases, alias.name, alias);
+    for (const alias of facts?.aliases ?? []) pushTo(index.aliases, alias.name, { ...alias, file });
     const declares = facts?.declares;
     if (declares === undefined) index.unknown.push(file);
     else indexDeclarations(index, declares, file);
@@ -295,7 +303,7 @@ function reachNames(
 ): ReadonlySet<string> {
   const reached = new Set<string>();
   const pending: string[] = [];
-  const waiting = new Map<string, (readonly string[])[]>();
+  const waiting = new Map<string, IndexedAlias[]>();
   const reach = (name: string) => {
     if (reached.has(name)) return;
     reached.add(name);
@@ -306,12 +314,15 @@ function reachNames(
     const name = pending.pop()!;
     for (const index of lists) {
       keepAll(kept, index.byId.get(name));
-      expandAliases(index.aliases.get(name), reached, reach, waiting);
+      expandAliases(index.aliases.get(name), reached, reach, waiting, kept);
     }
     const released = waiting.get(name);
     if (released !== undefined) {
       waiting.delete(name);
-      for (const of of released) of.forEach(reach);
+      for (const alias of released) {
+        kept.add(alias.file);
+        alias.of.forEach(reach);
+      }
     }
   }
   return reached;
@@ -320,14 +331,20 @@ function reachNames(
 /** Expand the aliases named like a reached name; one in a type body waits
  *  until its owner is reached. */
 function expandAliases(
-  aliases: readonly SwiftAlias[] | undefined,
+  aliases: readonly IndexedAlias[] | undefined,
   reached: ReadonlySet<string>,
   reach: (name: string) => void,
-  waiting: Map<string, (readonly string[])[]>,
+  waiting: Map<string, IndexedAlias[]>,
+  kept: Set<string>,
 ): void {
   for (const alias of aliases ?? []) {
-    if (alias.owner === undefined || reached.has(alias.owner)) alias.of.forEach(reach);
-    else pushTo(waiting, alias.owner, alias.of);
+    if (alias.owner !== undefined && !reached.has(alias.owner)) {
+      pushTo(waiting, alias.owner, alias);
+      continue;
+    }
+    // The file whose alias is followed is kept: the answer read it.
+    kept.add(alias.file);
+    alias.of.forEach(reach);
   }
 }
 
@@ -343,9 +360,43 @@ function keepOverloads(
   const operands = new Set<string>(uses.literals);
   for (const name of reached)
     for (const index of lists) addResultTypes(index.results.get(name), operands);
+  followOperandAliases(lists, operands, reached, kept);
   for (const index of lists) {
     keepOverloadsOn(index, reached, uses.ops, kept);
     keepOverloadsOn(index, operands, uses.ops, kept);
+  }
+}
+
+/** A declared type that is an alias (`func make() -> Ints` with
+ *  `typealias Ints = [Int]`) is an operand of what the alias stands for,
+ *  through chains of aliases; an alias in a type body counts once its owner
+ *  is reached or is an operand. The file of each alias followed is kept. */
+function followOperandAliases(
+  lists: readonly ListIndex[],
+  operands: Set<string>,
+  reached: ReadonlySet<string>,
+  kept: Set<string>,
+): void {
+  const pending = [...operands];
+  const waiting = new Map<string, IndexedAlias[]>();
+  const known = (name: string) => reached.has(name) || operands.has(name);
+  const expand = (alias: IndexedAlias) => {
+    kept.add(alias.file);
+    for (const name of alias.of)
+      if (!operands.has(name)) {
+        operands.add(name);
+        pending.push(name);
+      }
+  };
+  while (pending.length > 0) {
+    const name = pending.pop()!;
+    for (const index of lists)
+      for (const alias of index.aliases.get(name) ?? []) {
+        if (alias.owner === undefined || known(alias.owner)) expand(alias);
+        else pushTo(waiting, alias.owner, alias);
+      }
+    for (const alias of waiting.get(name) ?? []) expand(alias);
+    waiting.delete(name);
   }
 }
 

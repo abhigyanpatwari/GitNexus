@@ -301,6 +301,42 @@ describe.skipIf(!swiftAvailable)('Swift import X: uses only through a standard o
       ['Op/KeyPathEq.swift'],
     ],
     [
+      "an `extension Array` overload on `Self`, on a function's `[Int]` result",
+      'ArrayResultOp',
+      ['Op/ArrayMinus.swift', 'Op/MakeInts.swift'],
+      ['Op/ArrayMinus.swift'],
+    ],
+    [
+      "an `extension Optional` overload on `Self`, on a function's `Bool?` result",
+      'OptionalResultOp',
+      ['Op/MakeOptional.swift', 'Op/OptionalPlus.swift'],
+      ['Op/OptionalPlus.swift'],
+    ],
+    [
+      "an `extension Dictionary` overload on `Self`, on a function's dictionary result",
+      'DictionaryResultOp',
+      ['Op/DictionaryPlus.swift', 'Op/MakeTable.swift'],
+      ['Op/DictionaryPlus.swift'],
+    ],
+    [
+      "an `extension Set` overload on `Self`, on a function's `Set<Int>` result",
+      'SetResultOp',
+      ['Op/MakeSet.swift', 'Op/SetMinus.swift'],
+      ['Op/SetMinus.swift'],
+    ],
+    [
+      "an `extension Array` overload on a function's result typed by an alias of `[Int]`",
+      'AliasArrayResultOp',
+      ['Op/ArrayMinus.swift', 'Op/Ints.swift', 'Op/MakeAliasedInts.swift'],
+      ['Op/ArrayMinus.swift'],
+    ],
+    [
+      "a type-body overload on a function's result typed by an alias",
+      'AliasResultOp',
+      ['Op/Distance.swift', 'Op/MakeMeters.swift', 'Op/Meters.swift'],
+      ['Op/Distance.swift'],
+    ],
+    [
       "a type-body overload on a function's result",
       'TypeBodyOp',
       ['Op/MakeVec.swift', 'Op/Vec.swift'],
@@ -312,11 +348,14 @@ describe.skipIf(!swiftAvailable)('Swift import X: uses only through a standard o
     expect(resolvedInto(file).filter((target) => onlyThroughOperator.includes(target))).toEqual([]);
   });
 
-  it('keeps no overload for an importer that uses its token only on other types', () => {
+  it('keeps no overload for an importer that uses its token only on operands of other types', () => {
     expect(importTargets(result()).get('App/IntsOnly.swift')).toBeUndefined();
-    // An optional operand is the wrapped type's: comparing a `String?` does
-    // not reach `==` over `Opt?`.
-    expect(importTargets(result()).get('App/OptionalsOnly.swift')).toBeUndefined();
+    // An optional operand is the wrapped type's: comparing a `Bool?` does
+    // not reach `==` over `Opt?`. (`Bool?` spells `Optional`, the type an
+    // extension adding an operator is kept by.)
+    expect(importTargets(result()).get('App/OptionalsOnly.swift')).toEqual([
+      'Op/OptionalPlus.swift',
+    ]);
   });
 });
 

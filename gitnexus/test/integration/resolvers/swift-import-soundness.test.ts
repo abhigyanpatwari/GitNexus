@@ -273,7 +273,9 @@ function declaredNames(source: string) {
   // Standard-operator overloads: token -> operand types (parameter types
   // and the enclosing type).
   const stdOps = new Map<string, Set<string>>();
-  const stack: { node: SyntaxNode; context: Context; owner?: string }[] = parse(source)
+  const stack: { node: SyntaxNode; context: Context; owner?: string; owners?: string[] }[] = parse(
+    source,
+  )
     .namedChildren.filter((child): child is SyntaxNode => child !== null)
     .map((node) => ({ node, context: 'top' as Context }));
   const bindings = (node: SyntaxNode) => {
@@ -287,7 +289,7 @@ function declaredNames(source: string) {
     return out;
   };
   while (stack.length > 0) {
-    const { node, context, owner } = stack.pop()!;
+    const { node, context, owner, owners } = stack.pop()!;
     if (node.type === 'operator_declaration') {
       for (const token of node.children)
         if (token !== null && isOperator(token)) ops.add(operatorText(token));
@@ -307,14 +309,25 @@ function declaredNames(source: string) {
         if (!isExtension && name?.type === 'type_identifier' && context !== 'type')
           named.add(strip(name.text));
         const body = node.childForFieldName('body');
+        // `extension Optional where Wrapped == M`: `Self` is an `M?`, so `M`
+        // is the operand; otherwise the extended type.
+        const constrained = node.namedChildren
+          .filter((child) => child?.type === 'type_constraints')
+          .flatMap((clause) => clause!.descendantsOfType('equality_constraint'))
+          .flatMap((equality) => equality!.namedChildren.slice(1))
+          .flatMap((side) => [...typesIn(side!)].filter((t) => !WRAPPERS.has(t)));
+        const owners =
+          constrained.length > 0
+            ? constrained
+            : name?.type === 'type_identifier' || name?.type === 'user_type'
+              ? [strip(name.text.split('.').pop() ?? '')]
+              : [];
         for (const member of body?.namedChildren ?? [])
           if (member !== null)
             stack.push({
               node: member,
               context: isExtension ? 'extension' : 'type',
-              ...(name?.type === 'type_identifier' || name?.type === 'user_type'
-                ? { owner: strip(name.text.split('.').pop() ?? '') }
-                : {}),
+              ...(owners.length > 0 ? { owner: owners[0], owners } : {}),
             });
         break;
       }
@@ -337,7 +350,8 @@ function declaredNames(source: string) {
           if (!STANDARD_OPERATORS.has(token)) ops.add(token);
           else {
             const types = stdOps.get(token) ?? new Set<string>();
-            if (owner !== undefined && !WRAPPERS.has(owner)) types.add(owner);
+            // The declaring type is the `Self` operand, a wrapper's too.
+            for (const o of owners ?? (owner === undefined ? [] : [owner])) types.add(o);
             for (const t of operandTypesOf(node)) types.add(t);
             stdOps.set(token, types);
           }

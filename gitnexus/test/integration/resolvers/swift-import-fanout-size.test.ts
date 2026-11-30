@@ -26,6 +26,7 @@ import {
   SIZE_COMMON_EXTENSIONS,
   SIZE_DTO_FILES,
   SIZE_EQUATABLE,
+  SIZE_WRAPPED_MODELS,
   SIZE_IMPORTERS,
   SIZE_SDK_EXTENSIONS,
   SIZE_TYPES,
@@ -40,10 +41,24 @@ describe.skipIf(!swiftAvailable)('Swift import X: kept edges are bounded by use'
   const result = useFixture('swift-fanout-size', sizeFixture(), undefined, 120000);
 
   it('keeps no overload over optionals of other types for an importer comparing optionals', () => {
-    // An `M?` operand is an `M` operand; the optional itself never counts.
+    // An `M?` operand is an `M` operand, not an optional one.
     const targets = importTargets(result());
     for (let k = 0; k < SIZE_IMPORTERS; k++)
       expect(targets.get(`App/Optionals${k}.swift`)).toBeUndefined();
+  });
+
+  it('keeps an `extension Optional where Wrapped == W` overload only for optionals of `W`', () => {
+    // The constraint, not the bare `Optional`, is the overload's operand: an
+    // importer whose only optional is a factory's `Int?` keeps none of them.
+    const targets = importTargets(result());
+    for (let k = 0; k < SIZE_IMPORTERS; k++) {
+      expect(targets.get(`App/CountOptional${k}.swift`)).toEqual(['Wrapped/Make.swift']);
+      const m = k % SIZE_WRAPPED_MODELS;
+      expect(targets.get(`App/WrappedOptional${k}.swift`)).toEqual([
+        'Wrapped/Make.swift',
+        `Wrapped/W${m}+Optional.swift`,
+      ]);
+    }
   });
 
   it('keeps, for an importer that compares an Equatable model and integers, only that model', () => {

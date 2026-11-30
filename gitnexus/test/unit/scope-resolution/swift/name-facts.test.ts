@@ -406,6 +406,35 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
       [['+', 'Int', 'String']],
     ],
     ['private func == (a: Tok, b: Tok) -> Bool { true }', undefined],
+    // An extension of a wrapper on `Self` is an operand of the wrapper, and
+    // so is a wrapper over generic types only.
+    [
+      'extension Array {\n    public static func - (lhs: Self, rhs: Self) -> Self { lhs }\n}',
+      [['-', 'Array']],
+    ],
+    [
+      'extension Dictionary {\n    public static func + (lhs: Self, rhs: Self) -> Self { lhs }\n}',
+      [['+', 'Dictionary']],
+    ],
+    ['public func - <T>(lhs: [T], rhs: [T]) -> [T] { lhs }', [['-', 'Array']]],
+    // A wrapper constrained to a concrete element is an operand of that
+    // element, on either side of `==`; its own parameters stay generic.
+    [
+      'extension Optional where Wrapped == Model3 {\n    public static func == (l: Self, r: Self) -> Bool { true }\n}',
+      [['==', 'Model3']],
+    ],
+    [
+      'extension Optional where Model3 == Wrapped {\n    public static func == (l: Self, r: Self) -> Bool { true }\n}',
+      [['==', 'Model3']],
+    ],
+    [
+      'extension Dictionary where Key == String, Value == [Item] {\n    public static func - (l: Self, r: Self) -> Self { l }\n}',
+      [['-', 'Item', 'String']],
+    ],
+    [
+      'extension Dictionary where Value == [Key] {\n    public static func + (l: Self, r: Self) -> Self { l }\n}',
+      [['+', 'Dictionary']],
+    ],
     [
       // Wrappers count by their arguments, generic parameters not at all, and
       // a key path by its concrete root and value types, or as a key path
@@ -492,7 +521,7 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
     ['public typealias Bar = Foo', [{ name: 'Bar', of: ['Foo'] }]],
     [
       'public typealias Handler = (Mod.Foo, [Kind]) -> Other<Item>?',
-      [{ name: 'Handler', of: ['Foo', 'Item', 'Kind', 'Mod', 'Other'] }],
+      [{ name: 'Handler', of: ['Array', 'Foo', 'Item', 'Kind', 'Mod', 'Optional', 'Other'] }],
     ],
     ['private typealias Hidden = Foo', []],
     [

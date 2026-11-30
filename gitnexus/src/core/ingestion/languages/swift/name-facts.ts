@@ -32,12 +32,15 @@
  *       `Optional`);
  *     - `stdOps`: overloads of standard operators (`==`, `<`, `+`, top
  *       level, in a type body or in an extension), each token with its
- *       operand types: the parameter types and the type that declares it,
- *       the arguments of a standard wrapper (`M?`, `[M]`, `Set<M>`,
- *       `[K: M]`) rather than the wrapper, a key path's concrete root and
- *       value types (`KeyPath` itself when both are generic), without the
- *       declaration's own generic parameters and `Self`; reached by using the
- *       token on an operand of one of those types;
+ *       operand types: the parameter types and the type that declares it
+ *       (`Self`, also of `extension Array`; of a wrapper constrained to an
+ *       element, `extension Optional where Wrapped == M`, that element), the
+ *       arguments of a standard wrapper (`M?`, `[M]`, `Set<M>`, `[K: M]`)
+ *       rather than the wrapper, the wrapper only when its arguments are
+ *       generic (`[Element]`), a key path's concrete root and value types
+ *       (`KeyPath` itself when both are generic), and never the
+ *       declaration's own generic parameters;
+ *       reached by using the token on an operand of one of those types;
  *     - `results`: the declared types of top-level functions (the result)
  *       and variables (the annotation, or the type a value is constructed
  *       from), so an importer that reaches the name also has operands of
@@ -55,7 +58,9 @@
  *   it cannot name; or a failure while gathering. Its uses and aliases are
  *   still recorded.
  * - The file's `typealias`es (`aliases`): each alias's name and the type
- *   names on its right, so an importer that writes the name also reaches
+ *   names on its right (`[T]`, `[K: V]` and `T?` also as `Array`,
+ *   `Dictionary` and `Optional`), so an importer that writes the name, or
+ *   has a value of the alias's type, also reaches
  *   what it stands for. An alias in a type body, a protocol body or an
  *   extension records the name the file is reached by (`owner`: the
  *   top-level type or protocol, a type nested in an extension, or the
@@ -125,7 +130,7 @@ export type SwiftUnknownDeclarations =
 export interface SwiftCaptureSideChannel {
   readonly kind: 'swift';
   readonly nameFacts: {
-    readonly version: 6;
+    readonly version: 7;
     /** Null when the file holds a form the facts do not model (`unknown`). */
     readonly declares: SwiftDeclaredNames | null;
     readonly unknown?: SwiftUnknownDeclarations;
@@ -364,11 +369,11 @@ function standardOperatorOf(name: SyntaxNode | null): string | undefined {
   return STANDARD_OPERATORS.has(token) ? token : undefined;
 }
 
-/** The type names a declaration's parameters are spelled with, sugar forms
- *  as the types they spell. */
 /** Standard generic wrappers: an operand `M?`, `[M]`, `Set<M>` or `[K: M]`
- *  is an `M` (or `K`) operand for reaching purposes. Every importer that
- *  writes `?`, `nil` or `[...]` has the wrapper itself, so it never counts. */
+ *  is an `M` (or `K`) operand for reaching purposes, since every importer
+ *  that writes `?`, `nil` or `[...]` has the wrapper itself; only a wrapper
+ *  over generic types (`[Element]`, `Self` of `extension Array`) is an
+ *  operand of the wrapper type. */
 const WRAPPER_TYPES: ReadonlySet<string> = new Set([
   'Optional',
   'ImplicitlyUnwrappedOptional',
@@ -402,38 +407,63 @@ function genericParameters(decl: SyntaxNode): Set<string> {
   return names;
 }
 
-/** A step of `operandTypes`: a type node to read, or a key path whose
- *  arguments were gathered apart and are added once they are read. */
+/** A step of `operandTypes`: a type node to read, or a wrapper (a standard
+ *  generic wrapper, its sugar form, or a key path) whose arguments were
+ *  gathered apart and are added once they are read. */
 type OperandFrame =
   | { readonly node: SyntaxNode; readonly into: Set<string> }
-  | { readonly keyPath: string; readonly inner: Set<string>; readonly into: Set<string> };
+  | { readonly wrapper: string; readonly inner: Set<string>; readonly into: Set<string> };
 
-/** The operand types of a type node: its nominal names, without the
- *  standard wrappers (their arguments count instead) and without the
- *  declaration's own generic parameters, which stand for any type.
- *  Iterative: nesting depth is input-controlled. */
-function operandTypes(root: SyntaxNode, generic: ReadonlySet<string>, into: Set<string>): void {
-  const stack: OperandFrame[] = [{ node: root, into }];
+/** An overload's operand types, by how specific they are: concrete types,
+ *  key paths over generic types only, and other wrappers over generic types
+ *  only (`[Element]`, `T?`). */
+interface OperandSink {
+  readonly concrete: Set<string>;
+  readonly keyPaths: Set<string>;
+  readonly wrappers: Set<string>;
+}
+
+/** The operand types of a type node: its nominal names, a wrapper by its
+ *  concrete arguments (or, when it has none, in the sink's key-path or
+ *  wrapper tier), and never the declaration's own generic parameters, which
+ *  stand for any type. Iterative: nesting depth is input-controlled. */
+function operandTypes(root: SyntaxNode, generic: ReadonlySet<string>, sink: OperandSink): void {
+  const stack: OperandFrame[] = [{ node: root, into: sink.concrete }];
   while (stack.length > 0) {
     const frame = stack.pop()!;
-    if ('keyPath' in frame) finishKeyPath(frame);
+    if ('wrapper' in frame) finishWrapper(frame, sink);
     else if (frame.node.type === 'user_type') readUserType(frame.node, frame.into, generic, stack);
-    else
-      for (const child of frame.node.namedChildren)
-        if (child !== null) stack.push({ node: child, into: frame.into });
+    else readOtherType(frame.node, frame.into, stack);
   }
 }
 
-/** Add a key path's argument types; a key path over generic types only
- *  (`KeyPath<Root, V>` of a generic comparison) is reached by writing a key
- *  path (`\Model.id`). */
-function finishKeyPath(frame: Extract<OperandFrame, { keyPath: string }>): void {
+/** A wrapper's operand types are its arguments' (`M?`, `[M]`, `Set<M>` and
+ *  `KeyPath<M, Int>` are `M` operands: every importer that writes `?`, `nil`
+ *  or `[...]` has the wrapper itself). A wrapper over generic types only
+ *  (`[Element]`, `KeyPath<Root, V>`) is an operand of the wrapper type,
+ *  in the sink's tier for it. */
+function finishWrapper(frame: Extract<OperandFrame, { wrapper: string }>, sink: OperandSink): void {
   for (const name of frame.inner) frame.into.add(name);
-  if (frame.inner.size === 0) frame.into.add(frame.keyPath);
+  if (frame.inner.size > 0) return;
+  if (KEY_PATH_TYPES.has(frame.wrapper)) sink.keyPaths.add(frame.wrapper);
+  else sink.wrappers.add(frame.wrapper);
 }
 
-/** A `user_type`: its names count unless they are wrappers or generic, and
- *  its type arguments are read next; a key path's arguments are read apart. */
+/** A node other than a `user_type`: a sugar-spelled wrapper (`[T]`,
+ *  `[K: V]`, `T?`) is read as a wrapper; any other node by its children. */
+function readOtherType(node: SyntaxNode, into: Set<string>, stack: OperandFrame[]): void {
+  const sugar = SUGAR_TYPES[node.type];
+  let target = into;
+  if (sugar !== undefined) {
+    target = new Set();
+    stack.push({ wrapper: sugar, inner: target, into });
+  }
+  for (const child of node.namedChildren)
+    if (child !== null) stack.push({ node: child, into: target });
+}
+
+/** A `user_type`: its names count unless they are generic, and its type
+ *  arguments are read next; a wrapper's arguments are read apart. */
 function readUserType(
   node: SyntaxNode,
   into: Set<string>,
@@ -444,9 +474,9 @@ function readUserType(
   const lastName = names.at(-1);
   const last = lastName ? identifierText(lastName.text) : undefined;
   let target = into;
-  if (last !== undefined && KEY_PATH_TYPES.has(last)) {
+  if (last !== undefined && (KEY_PATH_TYPES.has(last) || WRAPPER_TYPES.has(last))) {
     target = new Set();
-    stack.push({ keyPath: last, inner: target, into });
+    stack.push({ wrapper: last, inner: target, into });
   } else addOperandNames(names, generic, into);
   for (const child of node.namedChildren)
     if (child?.type === 'type_arguments') stack.push({ node: child, into: target });
@@ -464,13 +494,24 @@ function addOperandNames(
 }
 
 /** The operand types of an operator function's parameters. */
-function parameterTypes(decl: SyntaxNode, into: Set<string>): void {
+function parameterTypes(decl: SyntaxNode, sink: OperandSink): void {
   const generic = genericParameters(decl);
   for (const parameter of decl.namedChildren)
     if (parameter?.type === 'parameter')
       for (const child of parameter.namedChildren)
         if (child !== null && child.type !== 'simple_identifier')
-          operandTypes(child, generic, into);
+          operandTypes(child, generic, sink);
+}
+
+/** The operand types an overload is reached by: its concrete types; with
+ *  none, its key paths over generic types (`\Model.id == 5`); with neither,
+ *  its wrappers over generic types (`[T]`). A less specific tier never joins
+ *  a more specific one: `(KeyPath<Root, V>, V?)` is not an optional
+ *  operand. */
+function reachingOperands(sink: OperandSink): ReadonlySet<string> {
+  if (sink.concrete.size > 0) return sink.concrete;
+  if (sink.keyPaths.size > 0) return sink.keyPaths;
+  return sink.wrappers;
 }
 
 /** Record a standard-operator overload with its operand types; the type that
@@ -479,15 +520,19 @@ function recordStandardOperator(
   facts: DeclCollector,
   decl: SyntaxNode,
   token: string,
-  owner?: string,
+  owners: readonly string[] = [],
 ): void {
   let types = facts.stdOps.get(token);
   if (types === undefined) {
     types = new Set();
     facts.stdOps.set(token, types);
   }
-  parameterTypes(decl, types);
-  if (owner !== undefined && owner !== '' && !WRAPPER_TYPES.has(owner)) types.add(owner);
+  const sink: OperandSink = { concrete: new Set(), keyPaths: new Set(), wrappers: new Set() };
+  parameterTypes(decl, sink);
+  for (const type of reachingOperands(sink)) types.add(type);
+  // The declaring type is the `Self` operand, also a standard wrapper's
+  // (`extension Array { static func - (l: Self, r: Self) -> Self }`).
+  for (const owner of owners) if (owner !== '') types.add(owner);
 }
 
 /** Type names under `node`, sugar forms as the types they spell. */
@@ -627,7 +672,7 @@ function collectTypeFunction(member: SyntaxNode, facts: DeclCollector, owner: st
   const op = customOperatorOf(name);
   const std = standardOperatorOf(name);
   if (op !== undefined) facts.ops.add(op);
-  else if (std !== undefined) recordStandardOperator(facts, member, std, owner);
+  else if (std !== undefined) recordStandardOperator(facts, member, std, [owner]);
   else if (name?.type === 'simple_identifier' && isStaticMember(member))
     facts.statics.add(identifierText(name.text));
 }
@@ -658,6 +703,7 @@ function collectExtension(decl: SyntaxNode, facts: DeclCollector): void {
     checkPrivateExtension(body);
     return;
   }
+  const selfOperands = extensionSelfOperands(decl, typeName);
   let reachedThroughType = decl.namedChildren.some(
     (child) => child?.type === 'inheritance_specifier',
   );
@@ -665,13 +711,55 @@ function collectExtension(decl: SyntaxNode, facts: DeclCollector): void {
   for (const member of body?.namedChildren ?? []) {
     if (member === null) continue;
     if (!PLAIN_BODY_MEMBERS.has(member.type)) throw new UnmodelledForm('unknown-node');
-    const read = collectExtensionMember(member, facts, typeName);
+    const read = collectExtensionMember(member, facts, typeName, selfOperands);
     if (read === undefined) continue;
     members++;
     if (read.reachedThroughType) reachedThroughType = true;
   }
   if (reachedThroughType || members === 0) facts.extTypes.add(typeName);
 }
+
+/** The `Self` operand of an extension's operator overloads: the extended
+ *  type, or, for a standard wrapper constrained to a concrete element
+ *  (`extension Optional where Wrapped == Model`), that element, read as an
+ *  operand (`Wrapped == [Int]` is an `Int` operand). */
+function extensionSelfOperands(decl: SyntaxNode, typeName: string): readonly string[] {
+  if (!WRAPPER_TYPES.has(typeName)) return [typeName];
+  // Both sides of `==` (`Wrapped == M` or `M == Wrapped`); the wrapper's own
+  // parameters stand for any type, so only concrete types count.
+  const sink: OperandSink = { concrete: new Set(), keyPaths: new Set(), wrappers: new Set() };
+  for (const clause of decl.namedChildren) {
+    if (clause?.type !== 'type_constraints') continue;
+    for (const constraint of clause.namedChildren)
+      for (const equality of constraint?.namedChildren ?? [])
+        if (equality?.type === 'equality_constraint')
+          for (const side of equality.namedChildren) constraintSide(side, sink);
+  }
+  return sink.concrete.size > 0 ? [...sink.concrete] : [typeName];
+}
+
+/** One side of a `where A == B` clause: a type, or a name (the left side
+ *  parses as an identifier, `Wrapped` or `Wrapped.Element`). */
+function constraintSide(side: SyntaxNode | null, sink: OperandSink): void {
+  if (side === null) return;
+  if (side.type !== 'identifier') {
+    operandTypes(side, WRAPPER_PARAMETERS, sink);
+    return;
+  }
+  const last = side.namedChildren.filter((child) => child?.type === 'simple_identifier').at(-1);
+  const name = last ? identifierText(last.text) : undefined;
+  if (name !== undefined && !WRAPPER_PARAMETERS.has(name) && !WRAPPER_TYPES.has(name))
+    sink.concrete.add(name);
+}
+
+/** The generic parameters of the standard wrappers, and `Self`. */
+const WRAPPER_PARAMETERS: ReadonlySet<string> = new Set([
+  'Self',
+  'Wrapped',
+  'Element',
+  'Key',
+  'Value',
+]);
 
 /** A `private extension` declares nothing another file reaches, but a parse
  *  error in a nested type's body can hide what follows. */
@@ -688,10 +776,11 @@ function collectExtensionMember(
   member: SyntaxNode,
   facts: DeclCollector,
   typeName: string,
+  selfOperands: readonly string[],
 ): { readonly reachedThroughType: boolean } | undefined {
   switch (member.type) {
     case 'function_declaration':
-      return { reachedThroughType: collectExtensionFunction(member, facts, typeName) };
+      return { reachedThroughType: collectExtensionFunction(member, facts, selfOperands) };
     case 'property_declaration':
       if (!isFilePrivate(member)) boundNames(member, facts.ext);
       return { reachedThroughType: false };
@@ -718,7 +807,7 @@ function collectExtensionMember(
 function collectExtensionFunction(
   member: SyntaxNode,
   facts: DeclCollector,
-  typeName: string,
+  selfOperands: readonly string[],
 ): boolean {
   if (isFilePrivate(member)) return false;
   const name = functionName(member);
@@ -734,7 +823,7 @@ function collectExtensionFunction(
   }
   // A standard-operator overload is used through values of T.
   const std = standardOperatorOf(name);
-  if (std !== undefined) recordStandardOperator(facts, member, std, typeName);
+  if (std !== undefined) recordStandardOperator(facts, member, std, selfOperands);
   return true;
 }
 
@@ -949,7 +1038,13 @@ function recordAlias(decl: SyntaxNode, facts: DeclCollector, owner?: string): vo
   while (stack.length > 0) {
     const node = stack.pop()!;
     if (node.type === 'type_identifier') of.add(identifierText(node.text));
-    else for (const child of node.namedChildren) if (child !== null) stack.push(child);
+    else {
+      // `[Int]`, `[K: V]` and `T?` stand for `Array`, `Dictionary` and
+      // `Optional` too.
+      const sugar = SUGAR_TYPES[node.type];
+      if (sugar !== undefined) of.add(sugar);
+      for (const child of node.namedChildren) if (child !== null) stack.push(child);
+    }
   }
   if (of.size === 0) return;
   facts.aliases.push({
@@ -1356,7 +1451,7 @@ export function recordSwiftNameFacts(filePath: string, root: SyntaxNode): void {
     facts: {
       kind: 'swift',
       nameFacts: {
-        version: 6,
+        version: 7,
         declares: declared.declares,
         ...(declared.unknown === undefined ? {} : { unknown: declared.unknown }),
         ...(declared.aliases?.length ? { aliases: declared.aliases } : {}),
@@ -1407,7 +1502,7 @@ export function readSwiftNameFacts(parsed: ParsedFile): SwiftNameFacts | undefin
   const uses = facts?.uses;
   let read: SwiftNameFacts | null = null;
   if (
-    facts?.version === 6 &&
+    facts?.version === 7 &&
     typeof declares === 'object' &&
     (declares === null ||
       (isNameList(declares.top) &&
