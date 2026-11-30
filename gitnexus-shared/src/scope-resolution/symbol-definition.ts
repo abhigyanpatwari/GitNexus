@@ -83,7 +83,14 @@ export interface SymbolDefinition {
    *  Enables range-based arity filtering: argCount >= requiredParameterCount && argCount <= parameterCount. */
   requiredParameterCount?: number;
   /** Source position and spelling of a declared variadic parameter. */
-  variadicParameter?: { readonly index: number; readonly name: string };
+  variadicParameter?: {
+    readonly index: number;
+    readonly name: string;
+    /** A positional argument cannot bind any required parameter after the vararg. */
+    readonly requiredAfter?: readonly string[];
+    /** The final required parameter that may receive a lambda outside the argument list. */
+    readonly trailingLambdaName?: string;
+  };
   /** Per-parameter type names for overload disambiguation (e.g. ['int', 'String']).
    *  Populated when parameter types are resolvable from AST (any typed language). */
   parameterTypes?: string[];
