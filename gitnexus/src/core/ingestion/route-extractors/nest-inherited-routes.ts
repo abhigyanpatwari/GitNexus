@@ -31,6 +31,7 @@
 
 import type { Range } from 'gitnexus-shared';
 import type { ExtractedDecoratorRoute } from '../workers/parse-worker.js';
+import { indexNestStarChains } from './nest-star-chains.js';
 import { normalizeExtractedRoutePath } from './route-path.js';
 
 /** The class a declaration extends: one of the same file, or an imported one. */
@@ -54,8 +55,10 @@ export interface NestClassFacts {
   readonly name?: string;
   /** Names the module exports it under; `default` for a default export. */
   readonly exportedAs: readonly string[];
-  /** A directly exported immutable class expression; its name is a lexical binding. */
+  /** A class expression bound directly to a module-level const; its name is a lexical binding. */
   readonly constExpression?: boolean;
+  /** `export default Base` snapshots Base into a new module binding, unlike `export {Base as default}`. */
+  readonly defaultExpression?: true;
   readonly base?: NestBaseRef;
   /**
    * Method and accessor names on its prototype, which hide a base handler of
@@ -68,7 +71,7 @@ export interface NestClassFacts {
 /** A controller whose chain of same-file base classes ends at an import. */
 export interface NestOpenController {
   readonly prefix: string;
-  /** The unresolved extends reference is nested and could shadow an exported const. */
+  /** The unresolved extends reference is nested and could shadow a module-level const. */
   readonly nested?: boolean;
   /** Line of the class name, 1-based. */
   readonly lineNumber: number;
@@ -100,135 +103,766 @@ interface ResolvedClass {
   readonly facts: NestClassFacts;
 }
 
-/** What following an import or a re-export reads. */
-interface ExportLookup {
-  readonly byFile: ReadonlyMap<string, NestInheritanceFacts>;
-  /** The one file a module specifier resolves to, when it resolves to exactly one. */
-  readonly targetOf: (fromFile: string, source: string) => string | undefined;
-  /** Many controllers import the same base through the same barrel. */
-  readonly resolved: Map<string, ResolvedClass | undefined>;
+interface ExportBinding {
+  readonly declaration: ResolvedClass;
 }
 
-type InheritedRoute = ExtractedDecoratorRoute & { readonly url: string };
+type ExportResult = ExportBinding | null | undefined;
+type NamedExport = NestInheritanceFacts['reexports'][number];
+type InheritedRoute = ExtractedDecoratorRoute &
+  NestInheritableRoute & {
+    readonly handlerFilePath: string;
+    readonly url: string;
+    readonly controllerOrder: number;
+    readonly methodPriority: number;
+  };
 
-/**
- * The class `filePath` exports under `name`. `undefined` when it exports
- * none; `null` when the name is ambiguous or explicitly bound to an
- * unrecognized value.
+/** The fields that distinguish the transported handler declaration at one mount. */
+function originKey(row: InheritedRoute): string {
+  const range = row.handlerRange;
+  return JSON.stringify([
+    row.filePath,
+    row.lineNumber,
+    row.prefix ?? '',
+    row.handlerFilePath,
+    row.httpMethod,
+    row.routePath,
+    row.decoratorName,
+    row.handlerName,
+    range.startLine,
+    range.startCol,
+    range.endLine,
+    range.endCol,
+  ]);
+}
+
+function putUnique<T>(map: Map<string, T | null>, name: string, value: T): void {
+  map.set(name, map.has(name) ? null : value);
+}
+
+function indexClasses(filePath: string, facts: NestInheritanceFacts) {
+  const locals = new Map<string, ResolvedClass>();
+  const exports = new Map<string, ExportBinding | null>();
+  const named = new Map<string, NamedExport | null>();
+  for (const cls of facts.classes) {
+    const resolved = { filePath, facts: cls };
+    if (cls.name !== undefined && !locals.has(cls.name)) locals.set(cls.name, resolved);
+    const binding = { declaration: resolved };
+    // A snapshot default is a different ESM binding even if it has the same class value.
+    const defaultBinding = cls.defaultExpression ? { declaration: resolved } : binding;
+    for (const name of cls.exportedAs) {
+      const exported = name === 'default' ? defaultBinding : binding;
+      if (exports.get(name) !== exported) putUnique(exports, name, exported);
+    }
+  }
+  for (const entry of facts.reexports) putUnique(named, entry.name, entry);
+  const explicit = new Set(facts.explicitValueExports);
+  return {
+    locals,
+    exports,
+    named,
+    explicit,
+    stars: facts.starExports,
+    boundNames: new Set([...exports.keys(), ...named.keys(), ...explicit]),
+  };
+}
+
+type Unique<T> = T | null | undefined;
+
+interface Query<T> {
+  value: Unique<T>;
+  readonly dependents: Query<T>[];
+}
+
+function combine<T>(left: Unique<T>, right: Unique<T>): Unique<T> {
+  if (right === undefined || left === right) return left;
+  return left === undefined ? right : null;
+}
+
+/** Solve a re-export subgraph iteratively, including cycles with exits. Values
+ * progress from absent to one declaration to ambiguous, so each edge sends at
+ * most two updates. Only then are the results independent of the entry point.
  */
-function exportedClass(
-  lookup: ExportLookup,
-  filePath: string,
-  name: string,
-  seen: Set<string>,
-): ResolvedClass | null | undefined {
-  const key = `${filePath}\0${name}`;
-  // Barrels can re-export each other; each is asked for a name once.
-  if (seen.has(key)) return undefined;
-  seen.add(key);
-  const facts = lookup.byFile.get(filePath);
-  if (!facts) return undefined;
-
-  const declared = facts.classes.filter((cls) => cls.exportedAs.includes(name));
-  if (declared.length > 1) return null;
-  if (declared.length === 1) return { filePath, facts: declared[0] };
-
-  const named = facts.reexports.filter((reexport) => reexport.name === name);
-  if (named.length > 1) return null;
-  if (named.length === 1) {
-    const target = lookup.targetOf(filePath, named[0].source);
-    return target === undefined
-      ? undefined
-      : exportedClass(lookup, target, named[0].imported, seen);
+function uniqueReachable<T>(
+  cache: Map<string, Unique<T>>,
+  key: string,
+  expand: (key: string, follow: (dependency: string) => void) => Unique<T>,
+): Unique<T> {
+  if (cache.has(key)) return cache.get(key);
+  const requests = new Map<string, Query<T>>();
+  const request = (id: string) => {
+    let query = requests.get(id);
+    if (!query) {
+      query = { dependents: [], value: undefined };
+      requests.set(id, query);
+    }
+    return query;
+  };
+  request(key);
+  // Map iteration visits requests discovered while expanding an earlier one.
+  for (const [id, query] of requests) {
+    const direct = expand(id, (dependency) => {
+      if (cache.has(dependency)) query.value = combine(query.value, cache.get(dependency));
+      else request(dependency).dependents.push(query);
+    });
+    query.value = combine(query.value, direct);
   }
-
-  if (facts.explicitValueExports?.includes(name)) return null;
-  // `export *` forwards every name except `default`.
-  if (name === 'default') return undefined;
-  return starExportedClass(lookup, filePath, facts.starExports, name, seen);
+  const changed = [...requests.values()].filter((query) => query.value !== undefined);
+  for (let i = 0; i < changed.length; i++) {
+    const query = changed[i];
+    for (const dependent of query.dependents) {
+      const value = combine(dependent.value, query.value);
+      if (value === dependent.value) continue;
+      dependent.value = value;
+      changed.push(dependent);
+    }
+  }
+  for (const [id, query] of requests) cache.set(id, query.value);
+  return cache.get(key);
 }
 
-/** The one class the `export *` statements of `filePath` forward under `name`. */
-function starExportedClass(
-  lookup: ExportLookup,
-  filePath: string,
-  starExports: readonly string[],
-  name: string,
-  seen: Set<string>,
-): ResolvedClass | null | undefined {
-  let found: ResolvedClass | undefined;
-  for (const source of starExports) {
-    const target = lookup.targetOf(filePath, source);
-    if (target === undefined) continue;
-    const hit = exportedClass(lookup, target, name, seen);
-    if (hit === null) return null;
-    if (hit === undefined) continue;
-    if (found !== undefined && found.facts !== hit.facts) return null;
-    found = hit;
-  }
-  return found;
+interface NameSearch {
+  reached: Set<string>;
+  pending: string[];
+  file: number;
+  edge: number;
 }
 
-/** The class a base reference of `filePath` leads to. */
-function followBase(
-  lookup: ExportLookup,
-  filePath: string,
-  ref: NestBaseRef | undefined,
-): ResolvedClass | undefined {
-  if (ref === undefined) return undefined;
-  if ('local' in ref) {
-    const facts = lookup.byFile.get(filePath)?.classes.find((cls) => cls.name === ref.local);
-    return facts ? { filePath, facts } : undefined;
+class ClassLookup {
+  private readonly indexes = new Map<string, ReturnType<typeof indexClasses>>();
+  private readonly targets = new Map<string, string | undefined>();
+  private readonly exports = new Map<string, ExportResult>();
+  private readonly forwarded = new Map<string, Unique<string>>();
+  private firstBarrelName?: string;
+  private starChains?: Map<string, readonly string[]>;
+  private readonly stars = new Map<string, { byName: Map<string, string[]>; barrels: string[] }>();
+
+  private reverse?: { sources: Map<string, string[]>; importers: Map<string, string[]> };
+  private readonly searches = new Map<string, NameSearch>();
+
+  /** Explicit bindings (including aliases and unknown values) are the only
+   * origins of a name forwarded by stars. A bounded reverse search alongside
+   * forward resolution rules out unrelated names without walking every barrel. */
+  private possibleStarSource(file: string, name: string) {
+    if (!this.reverse) this.reverse = this.reverseStars();
+    let search = this.searches.get(name);
+    if (!search) {
+      const sources = this.reverse.sources.get(name) ?? [];
+      search = { reached: new Set(sources), pending: [...sources], file: 0, edge: 0 };
+      this.searches.set(name, search);
+    }
+    if (search.reached.has(file)) return true;
+    if (search.file >= search.pending.length) return false;
+    const incoming = this.reverse.importers.get(search.pending[search.file]);
+    if (!incoming || search.edge >= incoming.length) {
+      search.file++;
+      search.edge = 0;
+    } else {
+      const next = incoming[search.edge++];
+      if (!search.reached.has(next)) {
+        search.reached.add(next);
+        search.pending.push(next);
+      }
+    }
+    // Until the reverse search is exhausted, keep the ordinary forward proof.
+    return search.file < search.pending.length || search.reached.has(file);
   }
-  const target = lookup.targetOf(filePath, ref.source);
-  if (target === undefined) return undefined;
-  const key = `${target}\0${ref.name}`;
-  if (!lookup.resolved.has(key)) {
-    lookup.resolved.set(key, exportedClass(lookup, target, ref.name, new Set()) ?? undefined);
+
+  private reverseStars() {
+    const sources = new Map<string, string[]>();
+    const importers = new Map<string, string[]>();
+    for (const [file, facts] of this.files) {
+      this.addLeafNames(sources, file, this.index(file));
+      for (const source of facts.starExports) {
+        const target = this.target(file, source);
+        if (target === undefined) continue;
+        const incoming = importers.get(target);
+        if (incoming) incoming.push(file);
+        else importers.set(target, [file]);
+      }
+    }
+    return { sources, importers };
   }
-  return lookup.resolved.get(key);
+
+  constructor(
+    private readonly files: ReadonlyMap<string, NestInheritanceFacts>,
+    private readonly resolve: (file: string, source: string) => readonly string[],
+  ) {}
+
+  private index(file: string) {
+    const facts = this.files.get(file);
+    if (!facts) return undefined;
+    let index = this.indexes.get(file);
+    if (!index) {
+      index = indexClasses(file, facts);
+      this.indexes.set(file, index);
+    }
+    return index;
+  }
+
+  private target(file: string, source: string) {
+    const key = file + '\0' + source;
+    if (!this.targets.has(key)) {
+      const hits = this.resolve(file, source);
+      this.targets.set(key, hits.length === 1 ? hits[0] : undefined);
+    }
+    return this.targets.get(key);
+  }
+
+  /** Different imported names can share a whole diamond or cycle of plain
+   * barrels that point to one module. Find that module once for every name. */
+  private anchor(file: string, name: string): string | undefined {
+    if (name === 'default') return file;
+    if (this.files.get(file)?.starExports.length) {
+      this.firstBarrelName ??= name;
+      if (this.firstBarrelName !== name) {
+        this.starChains ??= indexNestStarChains(
+          this.files,
+          (from, source) => this.target(from, source),
+          (id) => this.index(id).boundNames,
+        );
+      }
+      const key = file + '\0' + name;
+      const sources = this.starChains?.get(key);
+      if (sources !== undefined) return sources.length < 2 ? sources[0] : file;
+    }
+    const target = uniqueReachable(this.forwarded, file, (id, follow) => {
+      const index = this.index(id);
+      if (!index) return undefined;
+      if (index.exports.size || index.named.size || index.explicit.size) return id;
+      for (const source of index.stars) {
+        const next = this.target(id, source);
+        if (next !== undefined) follow(next);
+      }
+      return undefined;
+    });
+    return target === null ? file : target;
+  }
+
+  private addLeafNames(
+    byName: Map<string, string[]>,
+    target: string,
+    index: ReturnType<typeof indexClasses>,
+  ) {
+    for (const name of index.boundNames) {
+      const files = byName.get(name);
+      if (files) files.push(target);
+      else byName.set(name, [target]);
+    }
+  }
+
+  /** A flat barrel can serve hundreds of different class names. Group its direct leaves once. */
+  private starTargets(file: string, sources: readonly string[]) {
+    let targets = this.stars.get(file);
+    if (targets) return targets;
+    targets = { byName: new Map(), barrels: [] };
+    const unique = new Set<string>();
+    const pending: string[] = [];
+    const appendSources = (from: string, edges: readonly string[]) => {
+      for (const edge of edges) {
+        const to = this.target(from, edge);
+        if (to !== undefined && !unique.has(to)) {
+          unique.add(to);
+          pending.push(to);
+        }
+      }
+    };
+    appendSources(file, sources);
+    for (let i = 0; i < pending.length; i++) {
+      const target = pending[i];
+      const index = this.index(target);
+      if (!index) continue;
+      if (index.stars.length === 0) {
+        this.addLeafNames(targets.byName, target, index);
+      } else if (index.exports.size || index.named.size || index.explicit.size)
+        targets.barrels.push(target);
+      else appendSources(target, index.stars);
+    }
+    this.stars.set(file, targets);
+    return targets;
+  }
+
+  private expand(
+    file: string,
+    name: string,
+    follow: (target: string, name: string) => void,
+  ): ExportResult {
+    const index = this.index(file);
+    if (!index) return undefined;
+    const direct = index.exports.get(name);
+    if (direct !== undefined) return direct;
+    const named = index.named.get(name);
+    if (named === null || (named === undefined && index.explicit.has(name))) return null;
+    if (named !== undefined) {
+      const target = this.target(file, named.source);
+      if (target !== undefined) follow(target, named.imported);
+    } else if (name !== 'default' && index.stars.length) {
+      const first = this.starChains?.get(file + '\0' + name);
+      if (first !== undefined && !(first.length === 1 && first[0] === file)) {
+        for (const target of first) follow(target, name);
+        return undefined;
+      }
+      if (!this.possibleStarSource(file, name)) return undefined;
+      const targets = this.starTargets(file, index.stars);
+      for (const target of targets.byName.get(name) ?? []) follow(target, name);
+      for (const target of targets.barrels) follow(target, name);
+    }
+    return undefined;
+  }
+
+  private exported(file: string, name: string) {
+    const anchor = this.anchor(file, name);
+    if (anchor === undefined) return undefined;
+    const result = uniqueReachable(this.exports, anchor + '\0' + name, (key, follow) => {
+      const split = key.indexOf('\0');
+      return this.expand(key.slice(0, split), key.slice(split + 1), (file, name) => {
+        const target = this.anchor(file, name);
+        if (target !== undefined) follow(target + '\0' + name);
+      });
+    });
+    return result?.declaration;
+  }
+
+  follow(file: string, ref: NestBaseRef | undefined): ResolvedClass | undefined {
+    if (ref === undefined) return undefined;
+    if ('local' in ref) return this.index(file)?.locals.get(ref.local);
+    const target = this.target(file, ref.source);
+    return target === undefined ? undefined : this.exported(target, ref.name);
+  }
 }
 
-/** Adds the routes one controller inherits, walking its base classes from the nearest up. */
-function addInheritedRoutes(
-  lookup: ExportLookup,
-  filePath: string,
-  controller: NestOpenController,
-  routes: Map<string, InheritedRoute>,
-): void {
-  const prefix = controller.prefix === '' ? null : controller.prefix;
-  const redeclared = new Set(controller.redeclared);
-  // Nest registers a controller's handlers from the controller up, and the
-  // first handler registered for a verb and URL is the one that answers.
-  const claimed = new Set(controller.claimed);
-  const walked = new Set<NestClassFacts>();
+interface MountedController {
+  readonly order: number;
+  readonly filePath: string;
+  readonly controller: NestOpenController;
+}
 
-  let base = followBase(lookup, filePath, controller.base);
-  while (base !== undefined && !walked.has(base.facts)) {
-    if (walked.size === 0 && controller.nested && base.facts.constExpression) break;
-    walked.add(base.facts);
-    const inherited = base.facts.routes.filter((route) => !redeclared.has(route.handlerName));
-    for (const route of inherited) {
-      const url = normalizeExtractedRoutePath(route.routePath, prefix);
-      const claim = `${route.httpMethod} ${url}`;
-      if (claimed.has(claim)) continue;
-      claimed.add(claim);
-      routes.set(`${filePath}\0${controller.lineNumber}\0${claim}`, {
+interface ClassNode {
+  readonly cls: ResolvedClass;
+  readonly children: ClassNode[];
+  readonly mounted: MountedController[];
+}
+
+interface ClassRoot {
+  readonly root: ClassNode;
+  readonly cycle: readonly ClassNode[];
+}
+
+/** Build the reachable inheritance forest, cutting one edge per class cycle. */
+function inheritanceForest(
+  files: readonly { readonly filePath: string; readonly facts: NestInheritanceFacts }[],
+  lookup: ClassLookup,
+) {
+  const nodes = new Map<ResolvedClass, ClassNode>();
+  const roots: ClassRoot[] = [];
+  const ensure = (start: ResolvedClass) => {
+    const path = new Map<ResolvedClass, ClassNode>();
+    let cls: ResolvedClass | undefined = start;
+    let child: ClassNode | undefined;
+    while (cls && !nodes.has(cls)) {
+      const node: ClassNode = { cls, children: child ? [child] : [], mounted: [] };
+      path.set(cls, node);
+      nodes.set(cls, node);
+      child = node;
+      cls = cls.facts.names === null ? undefined : lookup.follow(cls.filePath, cls.facts.base);
+    }
+    if (!child) return;
+    if (!cls) roots.push({ root: child, cycle: [] });
+    else if (!path.has(cls)) nodes.get(cls).children.push(child);
+    else {
+      // Parent-to-child evaluation starts after priming every member's own declarations.
+      const members = [...path.values()];
+      const cycle = members.slice(members.indexOf(nodes.get(cls))).reverse();
+      roots.push({ root: child, cycle });
+    }
+  };
+  let order = 0;
+  for (const { filePath, facts } of files) {
+    const mounts = new Set<string>();
+    for (const controller of facts.controllers) {
+      // Identical facts from same-line controllers expand to the same inherited origins.
+      const mount = JSON.stringify(controller);
+      if (mounts.has(mount)) continue;
+      mounts.add(mount);
+      const base = lookup.follow(filePath, controller.base);
+      if (!base || (controller.nested && base.facts.constExpression)) continue;
+      ensure(base);
+      nodes.get(base).mounted.push({ filePath, controller, order: order++ });
+    }
+  }
+  return roots;
+}
+
+interface RouteEntry {
+  readonly priority: number;
+  readonly filePath: string;
+  readonly route: NestInheritableRoute;
+  readonly claim: string;
+  readonly group: RouteEntry[];
+  readonly next?: RouteEntry;
+}
+
+type EmitRoute = (entry: RouteEntry) => void;
+
+interface ControllerGroup {
+  readonly masked: ReadonlySet<string>;
+  readonly mounts: EmitRoute[];
+  lastClaim?: string;
+}
+
+interface HandlerAudience {
+  readonly maskedCount: number;
+  allowed?: ControllerGroup[];
+}
+
+/** Methods overridden by the same groups have the same eligible controllers.
+ * Intern that membership incrementally: when adding one group, two masked
+ * methods share a new identity exactly when they shared the previous one. */
+function handlerAudiences(groups: readonly ControllerGroup[]) {
+  const byName = new Map<string, HandlerAudience>();
+  for (const group of groups) {
+    const extended = new Map<HandlerAudience | undefined, HandlerAudience>();
+    for (const name of group.masked) {
+      const previous = byName.get(name);
+      let current = extended.get(previous);
+      if (!current) {
+        current = { maskedCount: (previous?.maskedCount ?? 0) + 1 };
+        extended.set(previous, current);
+      }
+      byName.set(name, current);
+    }
+  }
+  return byName;
+}
+
+function publish(group: ControllerGroup, entry: RouteEntry) {
+  group.lastClaim = entry.claim;
+  for (const mount of group.mounts) mount(entry);
+}
+
+/** Sets on a mount site retain controller input order, including after intersection. */
+function firstUnmasked(mounts: ReadonlySet<EmitRoute>, hidden?: ReadonlySet<EmitRoute>) {
+  for (const emit of mounts) if (!hidden?.has(emit)) return emit;
+  return undefined;
+}
+
+function intersectMounts(left: Set<EmitRoute>, right: Set<EmitRoute>) {
+  const [smaller, other] = left.size <= right.size ? [left, right] : [right, left];
+  const intersection = new Set<EmitRoute>();
+  for (const emit of smaller) if (other.has(emit)) intersection.add(emit);
+  return intersection;
+}
+
+/** Walk one root-to-leaf path. Prototype overrides replace a method's whole
+ * group together, even when a single method publishes thousands of paths.
+ * Each URL list keeps nearest declarations first. Its group reference says
+ * whether the prototype currently exposes the entry or a nearer override. */
+class VisibleRoutes {
+  private sequence = 0;
+  private count = 0;
+  private readonly methods = new Map<string, RouteEntry[]>();
+  private readonly claims = new Map<string, RouteEntry>();
+
+  private remaining(masked: ReadonlySet<string>) {
+    let remaining = this.count;
+    for (const name of masked) remaining -= this.methods.get(name)?.length ?? 0;
+    return remaining;
+  }
+
+  private survivors(masked: ReadonlySet<string>): RouteEntry[] {
+    const entries: RouteEntry[] = [];
+    for (const [name, group] of this.methods) {
+      if (!masked.has(name)) for (const item of group) entries.push(item);
+    }
+    return entries;
+  }
+
+  enter({ filePath, facts }: ResolvedClass) {
+    const previousCount = this.count;
+    const hidden = new Map<string, RouteEntry[]>();
+    for (const name of facts.names ?? []) {
+      const group = this.methods.get(name);
+      if (!group) continue;
+      hidden.set(name, group);
+      this.methods.delete(name);
+      this.count -= group.length;
+    }
+    const added: RouteEntry[] = [];
+    // Reverse insertion puts the first-declared handler first within a class.
+    for (let i = facts.routes.length - 1; i >= 0; i--) {
+      const route = facts.routes[i];
+      const name = route.handlerName;
+      const claim = route.httpMethod + ' ' + normalizeExtractedRoutePath(route.routePath, null);
+      let group = this.methods.get(name);
+      if (!group) {
+        group = [];
+        this.methods.set(name, group);
+      }
+      const entry: RouteEntry = {
         filePath,
-        routePath: route.routePath,
-        httpMethod: route.httpMethod,
+        route,
+        claim,
+        group,
+        next: this.claims.get(claim),
+        priority: this.sequence++,
+      };
+      this.claims.set(claim, entry);
+      group.push(entry);
+      added.push(entry);
+      this.count++;
+    }
+    return () => {
+      this.count = previousCount;
+      for (let i = added.length - 1; i >= 0; i--) {
+        const entry = added[i];
+        if (entry.next) this.claims.set(entry.claim, entry.next);
+        else this.claims.delete(entry.claim);
+        entry.group.pop();
+        if (!entry.group.length) this.methods.delete(entry.route.handlerName);
+      }
+      for (const [name, group] of hidden) this.methods.set(name, group);
+    };
+  }
+
+  private visibleSurvivors(masked: ReadonlySet<string>) {
+    const winners = new Map<string, RouteEntry>();
+    for (const entry of this.survivors(masked)) {
+      if ((winners.get(entry.claim)?.priority ?? -1) < entry.priority)
+        winners.set(entry.claim, entry);
+    }
+    return winners.values();
+  }
+
+  private visible(masked: ReadonlySet<string>): Iterable<RouteEntry> {
+    const remaining = this.remaining(masked);
+    if (remaining === 0) return [];
+    if (remaining <= this.claims.size) return this.visibleSurvivors(masked);
+
+    // A URL can retain many shadowed declarations. Once probing those lists
+    // costs as much as visiting the live routes, select from the live set.
+    const winners: RouteEntry[] = [];
+    let probes = 0;
+    for (const first of this.claims.values()) {
+      for (let entry: RouteEntry | undefined = first; entry; entry = entry.next) {
+        if (++probes > remaining) return this.visibleSurvivors(masked);
+        const name = entry.route.handlerName;
+        if (!masked.has(name) && this.methods.get(name) === entry.group) {
+          winners.push(entry);
+          break;
+        }
+      }
+    }
+    return winners;
+  }
+
+  /** Walk a URL's live declarations in precedence order for all controller
+   * groups at once. After offering a handler to its audience, another handler
+   * with the same audience cannot win this claim for any remaining group. */
+  private selectClaim(
+    winner: RouteEntry,
+    groups: readonly ControllerGroup[],
+    audiences: ReadonlyMap<string, HandlerAudience>,
+  ) {
+    const offered = new Set<HandlerAudience>();
+    let pending: Set<ControllerGroup> | undefined;
+    let remaining = groups.length;
+    for (let entry: RouteEntry | undefined = winner; entry && remaining; entry = entry.next) {
+      const name = entry.route.handlerName;
+      if (this.methods.get(name) !== entry.group) continue;
+      const audience = audiences.get(name);
+      if (audience) {
+        if (offered.has(audience)) continue;
+        offered.add(audience);
+        if (audience.maskedCount === groups.length) continue;
+      }
+
+      // For a frequently overridden method, enumerate the few groups that
+      // inherit it. Building that complement once costs at most twice its
+      // override count. Otherwise enumerate only the groups still waiting.
+      const allowedCount = groups.length - (audience?.maskedCount ?? 0);
+      let candidates: Iterable<ControllerGroup>;
+      if (audience && allowedCount <= audience.maskedCount && allowedCount <= remaining) {
+        candidates = audience.allowed ??= groups.filter((group) => !group.masked.has(name));
+      } else {
+        pending ??= new Set(groups.filter((group) => group.lastClaim !== winner.claim));
+        candidates = pending;
+      }
+      for (const group of candidates) {
+        if (group.lastClaim === winner.claim || group.masked.has(name)) continue;
+        publish(group, entry);
+        pending?.delete(group);
+        remaining--;
+      }
+    }
+  }
+
+  private selectForClass(
+    groups: readonly ControllerGroup[],
+    winners = [...this.visible(new Set())],
+  ) {
+    const contested: ControllerGroup[] = [];
+    for (const group of groups) {
+      const remaining = this.remaining(group.masked);
+      if (remaining === 0) continue;
+      if (group.masked.size && remaining > winners.length) {
+        contested.push(group);
+        continue;
+      }
+      const entries = group.masked.size ? this.visibleSurvivors(group.masked) : winners;
+      for (const entry of entries) publish(group, entry);
+    }
+    if (!contested.length) return;
+    const audiences = handlerAudiences(contested);
+    for (const winner of winners) this.selectClaim(winner, contested, audiences);
+  }
+
+  /** An indistinguishable source site can have several real override masks.
+   * For each URL, the first eligible controller supplies an origin. Only mounts
+   * masking that handler can still choose a lower-priority declaration. */
+  private selectForSite(
+    site: ReadonlyMap<ControllerGroup, MountedController>,
+    winners: readonly RouteEntry[],
+    routes: Map<string, InheritedRoute>,
+  ) {
+    const all = new Set<EmitRoute>();
+    const hiddenByName = new Map<string, Set<EmitRoute>>();
+    for (const [group, mount] of site) {
+      const emit = this.mount(mount, routes);
+      all.add(emit);
+      for (const name of group.masked) {
+        const hidden = hiddenByName.get(name);
+        if (hidden) hidden.add(emit);
+        else hiddenByName.set(name, new Set([emit]));
+      }
+    }
+    for (const winner of winners) this.selectSiteClaim(winner, all, hiddenByName);
+  }
+
+  private selectSiteClaim(
+    winner: RouteEntry,
+    all: Set<EmitRoute>,
+    hiddenByName: ReadonlyMap<string, Set<EmitRoute>>,
+  ) {
+    let pending = all;
+    const offered = new Set<string>();
+    for (let entry: RouteEntry | undefined = winner; entry && pending.size; entry = entry.next) {
+      const name = entry.route.handlerName;
+      const hidden = hiddenByName.get(name);
+      if (this.methods.get(name) !== entry.group || hidden?.size === all.size || offered.has(name))
+        continue;
+      offered.add(name);
+      const emit = firstUnmasked(pending, hidden);
+      if (!emit) continue;
+      emit(entry);
+      if (!hidden || !entry.next) return;
+      pending = pending === all ? hidden : intersectMounts(pending, hidden);
+    }
+  }
+
+  private groupMounts(mounts: readonly MountedController[]) {
+    // Only overrides of currently visible handlers can change which route wins.
+    const groups = new Map<string, ControllerGroup>();
+    const sites = new Map<string, Map<ControllerGroup, MountedController>>();
+    for (const mount of mounts) {
+      const { controller, filePath } = mount;
+      const overrides = controller.redeclared.filter((name) => this.methods.has(name));
+      const key = JSON.stringify(overrides);
+      let group = groups.get(key);
+      if (!group) {
+        group = { masked: new Set(overrides), mounts: [] };
+        groups.set(key, group);
+      }
+      // A source site can contain several controllers on one line. Identical
+      // claims and effective overrides on this base produce the same origins.
+      const site = JSON.stringify([
+        filePath,
+        controller.lineNumber,
+        controller.prefix,
+        controller.claimed,
+      ]);
+      const choices = sites.get(site);
+      if (!choices) sites.set(site, new Map([[group, mount]]));
+      else if (!choices.has(group)) choices.set(group, mount);
+    }
+
+    return { groups, sites };
+  }
+
+  mountControllers(mounts: readonly MountedController[], routes: Map<string, InheritedRoute>) {
+    if (mounts.length <= 1) {
+      for (const mount of mounts) {
+        const emit = this.mount(mount, routes);
+        for (const entry of this.visible(new Set(mount.controller.redeclared))) emit(entry);
+      }
+      return;
+    }
+
+    const { groups, sites } = this.groupMounts(mounts);
+    let winners: RouteEntry[] | undefined;
+    for (const choices of sites.values()) {
+      if (choices.size === 1) {
+        const [[group, mount]] = choices;
+        group.mounts.push(this.mount(mount, routes));
+      } else {
+        winners ??= [...this.visible(new Set())];
+        this.selectForSite(choices, winners, routes);
+      }
+    }
+    const individual = [...groups.values()].filter((group) => group.mounts.length);
+    if (individual.length === 1) {
+      const [group] = individual;
+      for (const entry of this.visible(group.masked)) publish(group, entry);
+    } else if (individual.length > 1) this.selectForClass(individual, winners);
+  }
+
+  private mount(
+    { filePath, controller, order }: MountedController,
+    routes: Map<string, InheritedRoute>,
+  ) {
+    const prefix = controller.prefix === '' ? null : controller.prefix;
+    const claimed = new Set(controller.claimed);
+    return (entry: RouteEntry) => {
+      const { route } = entry;
+      const { httpMethod, routePath } = route;
+      const url = normalizeExtractedRoutePath(routePath, prefix);
+      const claim = httpMethod + ' ' + url;
+      if (claimed.has(claim)) return;
+      claimed.add(claim);
+      const row: InheritedRoute = {
+        controllerOrder: order,
+        methodPriority: entry.priority,
+        filePath,
+        routePath,
+        httpMethod,
         decoratorName: route.decoratorName,
         lineNumber: controller.lineNumber,
         prefix,
         handlerName: route.handlerName,
-        handlerFilePath: base.filePath,
+        handlerFilePath: entry.filePath,
         handlerRange: route.handlerRange,
         url,
-      });
+      };
+      const key = originKey(row);
+      // Forest traversal may visit an identical origin from a later controller first.
+      const previous = routes.get(key);
+      if (previous && previous.controllerOrder <= order) return;
+      routes.set(key, row);
+    };
+  }
+}
+
+function mountTree({ root, cycle }: ClassRoot, routes: Map<string, InheritedRoute>) {
+  const visible = new VisibleRoutes();
+  for (const node of cycle) visible.enter(node.cls);
+  const stack: (ClassNode | (() => void))[] = [root];
+  while (stack.length) {
+    const visit = stack.pop();
+    if (typeof visit === 'function') visit();
+    else {
+      stack.push(visible.enter(visit.cls));
+      visible.mountControllers(visit.mounted, routes);
+      for (const child of visit.children) stack.push(child);
     }
-    if (base.facts.names === null) break;
-    for (const name of base.facts.names) redeclared.add(name);
-    base = followBase(lookup, base.filePath, base.facts.base);
   }
 }
 
@@ -236,30 +870,23 @@ export function resolveNestInheritedRoutes(
   files: readonly { readonly filePath: string; readonly facts: NestInheritanceFacts }[],
   resolveImportTargets: (fromFile: string, moduleSpecifier: string) => readonly string[],
 ): ExtractedDecoratorRoute[] {
-  const lookup: ExportLookup = {
-    byFile: new Map(files.map((file) => [file.filePath, file.facts])),
-    targetOf: (fromFile, source) => {
-      const targets = resolveImportTargets(fromFile, source);
-      return targets.length === 1 ? targets[0] : undefined;
-    },
-    resolved: new Map(),
-  };
-
+  const lookup = new ClassLookup(
+    new Map(files.map((file) => [file.filePath, file.facts])),
+    resolveImportTargets,
+  );
   const routes = new Map<string, InheritedRoute>();
-  for (const { filePath, facts } of files) {
-    for (const controller of facts.controllers) {
-      addInheritedRoutes(lookup, filePath, controller, routes);
-    }
-  }
-
-  // Fact order follows worker scheduling; the output must not.
+  for (const root of inheritanceForest(files, lookup)) mountTree(root, routes);
+  // Keep distinct declarations through route selection, including controllers on
+  // one line. Equal collation keys retain controller and method declaration order.
   return [...routes.values()]
     .sort(
       (left, right) =>
         left.filePath.localeCompare(right.filePath) ||
         left.lineNumber - right.lineNumber ||
         left.url.localeCompare(right.url) ||
-        left.httpMethod.localeCompare(right.httpMethod),
+        left.httpMethod.localeCompare(right.httpMethod) ||
+        left.controllerOrder - right.controllerOrder ||
+        right.methodPriority - left.methodPriority,
     )
-    .map(({ url: _url, ...route }) => route);
+    .map(({ url: _url, controllerOrder: _order, methodPriority: _priority, ...route }) => route);
 }
