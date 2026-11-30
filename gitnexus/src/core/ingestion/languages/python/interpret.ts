@@ -157,22 +157,27 @@ export function interpretPythonTypeBinding(captures: CaptureMatch): ParsedTypeBi
  * `Union[A, B]`, `typing.Union[A, B]`. `None` arms are dropped, since a
  * member call on the value is a call on one of the others.
  *
+ * Forward-reference quotes may wrap the whole annotation (`"A | B"`) or each
+ * arm (`"A" | "B"`). {@link interpretPythonTypeBinding} strips one outer pair
+ * before this is asked, which leaves the per-arm form as `A" | "B`, so quotes
+ * are removed arm by arm instead of trusting the ends of the text.
+ *
  * Returns `undefined` unless at least two arms remain and every one is a
- * plain or dotted name. A subscripted, quoted-with-spaces or otherwise
- * decorated arm is not looked up by this route, so the whole union is
- * declined instead of being answered from the arms that happen to parse.
- * `Optional[X]` and the two-arm `X | None` never get here as a union:
- * {@link stripNullable} already reduced them to `X`.
+ * plain or dotted name. A subscripted or otherwise decorated arm is not
+ * looked up by this route, so the whole union is declined instead of being
+ * answered from the arms that happen to parse. `Optional[X]` and the
+ * two-arm `X | None` never get here as a union: {@link stripNullable}
+ * already reduced them to `X`.
  */
 export function pythonUnionMembers(typeSpelling: string): readonly string[] | undefined {
-  const text = stripForwardRefQuotes(typeSpelling.trim());
-  const subscripted = text.match(/^(?:[A-Za-z_][A-Za-z0-9_]*\.)?Union\[(.+)\]$/s);
+  const text = stripArmQuotes(typeSpelling);
+  const subscripted = UNION_SUBSCRIPT_RE.exec(text);
   const separator = subscripted === null ? '|' : ',';
   const body = subscripted === null ? text : subscripted[1];
   if (!body.includes(separator)) return undefined;
   const arms: string[] = [];
   for (const part of body.split(separator)) {
-    const arm = stripForwardRefQuotes(part.trim());
+    const arm = stripArmQuotes(part);
     if (arm === 'None') continue;
     if (!UNION_ARM_NAME_RE.test(arm)) return undefined;
     if (!arms.includes(arm)) arms.push(arm);
@@ -180,7 +185,16 @@ export function pythonUnionMembers(typeSpelling: string): readonly string[] | un
   return arms.length >= 2 ? arms : undefined;
 }
 
-const UNION_ARM_NAME_RE = /^[A-Za-z_][A-Za-z0-9_]*(?:\.[A-Za-z_][A-Za-z0-9_]*)*$/;
+const UNION_SUBSCRIPT_RE = /^(?:[A-Za-z_]\w*\.)?Union\[(.+)\]$/s;
+const UNION_ARM_NAME_RE = /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/;
+
+/** Trim whitespace and any forward-reference quote left on either end. */
+function stripArmQuotes(text: string): string {
+  return text
+    .trim()
+    .replace(/^["']\s*/, '')
+    .replace(/\s*["']$/, '');
+}
 
 function stripForwardRefQuotes(text: string): string {
   if (

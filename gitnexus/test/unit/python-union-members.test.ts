@@ -10,6 +10,12 @@ describe('pythonUnionMembers', () => {
     ['"AsyncServer | SyncServer"', ['AsyncServer', 'SyncServer']],
     ['Union["AsyncServer", "SyncServer"]', ['AsyncServer', 'SyncServer']],
     ['models.User | models.Admin', ['models.User', 'models.Admin']],
+    ['"AsyncServer" | "SyncServer"', ['AsyncServer', 'SyncServer']],
+    ["'AsyncServer' | 'SyncServer'", ['AsyncServer', 'SyncServer']],
+    // What `interpretPythonTypeBinding` hands over after stripping one outer pair.
+    ['AsyncServer" | "SyncServer', ['AsyncServer', 'SyncServer']],
+    ['"models.User" | "models.Admin"', ['models.User', 'models.Admin']],
+    ['t.Union[models.User, models.Admin]', ['models.User', 'models.Admin']],
   ])('splits %s into its arms', (spelling, arms) => {
     expect(pythonUnionMembers(spelling)).toEqual(arms);
   });

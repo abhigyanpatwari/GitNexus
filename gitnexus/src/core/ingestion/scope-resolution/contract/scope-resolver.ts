@@ -1002,8 +1002,11 @@ export interface ScopeResolver {
    * exactly one possible target whichever arm the value is, and that target is
    * bound. Arms that declare or override the member separately stay unbound.
    *
-   * Handed `TypeRef.rawName`. Arms must come back as names the class lookup
-   * can use; a provider that cannot reduce an arm declines the whole union.
+   * Handed the receiver's type spelling: `TypeRef.rawName` for a typed
+   * parameter or local, and the declared spelling (`declaredSpelling ??
+   * rawName`) for the position a receiver chain folds to, so an implementation
+   * must accept both. Arms must come back as names the class lookup can use; a
+   * provider that cannot reduce an arm declines the whole union.
    */
   readonly unionMembersOf?: (typeSpelling: string) => readonly string[] | undefined;
 

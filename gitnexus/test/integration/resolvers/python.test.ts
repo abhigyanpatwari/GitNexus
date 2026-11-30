@@ -3087,16 +3087,23 @@ describe('Python union receiver resolution', () => {
   const callsFrom = (source: string) =>
     getRelationships(result, 'CALLS').filter((c) => c.source === source);
 
-  it.each(['param_shared', 'param_typing_union', 'param_nullable_union', 'field_shared'])(
-    'binds %s to the one declaration both arms inherit',
-    (source) => {
-      const calls = callsFrom(source);
-      expect(calls.length).toBe(1);
-      expect(calls[0].target).toBe('enrich');
-      expect(calls[0].targetFilePath).toBe('servers.py');
-      expect(calls[0].rel.targetId).toContain('ServerBase.enrich');
-    },
-  );
+  it.each([
+    'param_shared',
+    'param_typing_union',
+    'param_qualified_typing_union',
+    'param_nullable_union',
+    'param_qualified_arms',
+    'param_quoted_arms',
+    'param_quoted_union',
+    'field_shared',
+    'field_qualified_arms',
+  ])('binds %s to the one declaration both arms inherit', (source) => {
+    const calls = callsFrom(source);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].target).toBe('enrich');
+    expect(calls[0].targetFilePath).toBe('servers.py');
+    expect(calls[0].rel.targetId).toContain('ServerBase.enrich');
+  });
 
   it.each(['param_overridden', 'field_overridden'])(
     'leaves %s unbound when each arm declares the member itself',

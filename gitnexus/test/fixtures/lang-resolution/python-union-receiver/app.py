@@ -1,4 +1,9 @@
+from __future__ import annotations
+
+import typing
 from typing import Union
+
+import servers
 
 from servers import AsyncServer, SyncServer, Unrelated
 
@@ -14,11 +19,35 @@ class HttpServer:
         return self._server.start()
 
 
+class QualifiedHttpServer:
+    def __init__(self, server: servers.AsyncServer | servers.SyncServer) -> None:
+        self._server = server
+
+    def field_qualified_arms(self) -> int:
+        return self._server.enrich()
+
+
 def param_shared(server: AsyncServer | SyncServer) -> int:
     return server.enrich()
 
 
 def param_typing_union(server: Union[AsyncServer, SyncServer]) -> int:
+    return server.enrich()
+
+
+def param_qualified_typing_union(server: typing.Union[AsyncServer, SyncServer]) -> int:
+    return server.enrich()
+
+
+def param_qualified_arms(server: servers.AsyncServer | servers.SyncServer) -> int:
+    return server.enrich()
+
+
+def param_quoted_arms(server: "AsyncServer" | "SyncServer") -> int:
+    return server.enrich()
+
+
+def param_quoted_union(server: "AsyncServer | SyncServer") -> int:
     return server.enrich()
 
 

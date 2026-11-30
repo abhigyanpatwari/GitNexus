@@ -2952,7 +2952,28 @@ function emitReceiverBoundCallsInPass(
       const typeRef = findReceiverTypeBinding(site.inScope, receiverName, scopes, {
         position: site.atRange,
       });
-      if (typeRef !== undefined && typeRef.rawName.includes('.')) {
+      // A union (`server: AsyncServer | SyncServer`) names no single class, so
+      // none of the cases below can type it and no arm is ever picked. When
+      // every arm reaches one declaration of the member, the receiver is typed
+      // as the class declaring it and takes Case 4 from there; a dotted arm
+      // (`models.A | models.B`, `typing.Union[A, B]`) must not be read as a
+      // namespace chain by Case 3 / 3b first.
+      const unionOwner =
+        typeRef === undefined
+          ? undefined
+          : sharedMemberOwnerOfUnion(
+              provider.unionMembersOf?.(typeRef.rawName),
+              (arm) =>
+                resolveClassBindingForName(typeRef.declaredAtScope, arm, scopes, undefined, {
+                  position: typeRef.lookupPosition,
+                  purpose: typeRef.lookupPurpose ?? 'type',
+                  onNameFallback,
+                  qualifiedTypeSpellings: provider.resolveQualifiedTypeSpellings === true,
+                }),
+              (ownerId) => pickFirstNonStaticOnly(ownerId, memberName, site, model, provider),
+              scopes,
+            );
+      if (typeRef !== undefined && unionOwner === undefined && typeRef.rawName.includes('.')) {
         sourceBindingGrounded = true;
         const [nsName, ...classNameParts] = typeRef.rawName.split('.');
         const className = classNameParts.join('.');
@@ -3078,7 +3099,7 @@ function emitReceiverBoundCallsInPass(
       // where the rawName includes both `.` and `()` — Ruby's
       // member-call-return captures produce this shape.
       const chainHead =
-        typeRef !== undefined && typeRef.rawName.includes('.')
+        typeRef !== undefined && unionOwner === undefined && typeRef.rawName.includes('.')
           ? (typeRef.rawName.split('.', 1)[0] ?? '')
           : undefined;
       if (typeRef !== undefined && chainHead !== undefined && !namespaceTargets.has(chainHead)) {
@@ -3244,7 +3265,7 @@ function emitReceiverBoundCallsInPass(
       }
 
       // ── Case 4: simple typeBinding (`u: U`) ──────────────────────
-      if (typeRef !== undefined && !typeRef.rawName.includes('.')) {
+      if (typeRef !== undefined && (unionOwner !== undefined || !typeRef.rawName.includes('.'))) {
         sourceBindingGrounded = true;
         // An awaitable WRAPPER spelling (`Future<User>`, kept whole by the
         // language so the un-awaited value is not typed as its result) names
@@ -3300,9 +3321,10 @@ function emitReceiverBoundCallsInPass(
                 namespaceMemberVisible,
               ));
         let ownerDef =
-          qualifiedOwner === undefined
+          unionOwner ??
+          (qualifiedOwner === undefined
             ? classBindingOfSimpleType(typeRef, typeApplication ?? typeRef.rawName, typeLookup)
-            : (qualifiedOwner ?? undefined);
+            : (qualifiedOwner ?? undefined));
         // `findClassBindingInScope(..., typeRef.rawName)` only works when
         // rawName is itself a class symbol reachable through scope bindings.
         // For languages with namespace-style imports (Go), imported types
@@ -3332,29 +3354,6 @@ function emitReceiverBoundCallsInPass(
               }
             }
           }
-        }
-        // A union (`server: AsyncServer | SyncServer`) names no single class,
-        // so the lookups above find nothing. One arm is never picked: the
-        // receiver is typed as the class that declares the member only when
-        // every arm reaches that same declaration.
-        if (
-          ownerDef === undefined &&
-          qualifiedOwner === undefined &&
-          typeApplication === undefined
-        ) {
-          ownerDef = sharedMemberOwnerOfUnion(
-            provider.unionMembersOf?.(typeRef.rawName),
-            (arm) =>
-              resolveClassBindingForName(
-                typeRef.declaredAtScope,
-                arm,
-                scopes,
-                undefined,
-                typeLookup,
-              ),
-            (ownerId) => pickFirstNonStaticOnly(ownerId, memberName, site, model, provider),
-            scopes,
-          );
         }
         // Map for-of tuple bindings (`__MAP_TUPLE_i__:mapId`), callable
         // aliases (`getUser` → User), and other compound-friendly shapes
@@ -4406,6 +4405,12 @@ function pickFirstNonStaticOnly(
   return candidates[0] ?? overloads[0];
 }
 
+type UnionArmMember =
+  | SymbolDefinition
+  | typeof OVERLOAD_AMBIGUOUS
+  | typeof STATIC_ONLY_FILTERED
+  | undefined;
+
 /**
  * The class that declares a member for EVERY arm of a union receiver type.
  *
@@ -4419,31 +4424,35 @@ function pickFirstNonStaticOnly(
 function sharedMemberOwnerOfUnion(
   arms: readonly string[] | undefined,
   classOfArm: (arm: string) => SymbolDefinition | undefined,
-  memberOnOwner: (
-    ownerId: string,
-  ) => SymbolDefinition | typeof OVERLOAD_AMBIGUOUS | typeof STATIC_ONLY_FILTERED | undefined,
+  memberOnOwner: (ownerId: string) => UnionArmMember,
   scopes: ScopeResolutionIndexes,
 ): SymbolDefinition | undefined {
   if (arms === undefined || arms.length < 2) return undefined;
-  let sharedOwnerId: string | undefined;
-  let sharedMemberId: string | undefined;
+  let shared: { ownerId: string; memberId: string } | undefined;
   for (const arm of arms) {
     const armDef = classOfArm(arm);
-    if (armDef === undefined) return undefined;
-    let found: { ownerId: string; memberId: string } | undefined;
-    for (const ownerId of [armDef.nodeId, ...scopes.methodDispatch.mroFor(armDef.nodeId)]) {
-      const picked = memberOnOwner(ownerId);
-      if (picked === OVERLOAD_AMBIGUOUS) return undefined;
-      if (picked === STATIC_ONLY_FILTERED || picked === undefined) continue;
-      found = { ownerId, memberId: picked.nodeId };
-      break;
-    }
+    const found =
+      armDef === undefined ? undefined : memberDeclarationOnArm(armDef, memberOnOwner, scopes);
     if (found === undefined) return undefined;
-    if (sharedMemberId !== undefined && sharedMemberId !== found.memberId) return undefined;
-    sharedOwnerId = found.ownerId;
-    sharedMemberId = found.memberId;
+    if (shared !== undefined && shared.memberId !== found.memberId) return undefined;
+    shared = found;
   }
-  return sharedOwnerId === undefined ? undefined : scopes.defs.get(sharedOwnerId);
+  return shared === undefined ? undefined : scopes.defs.get(shared.ownerId);
+}
+
+/** The first declaration of the member on one arm's MRO, with its owner. */
+function memberDeclarationOnArm(
+  armDef: SymbolDefinition,
+  memberOnOwner: (ownerId: string) => UnionArmMember,
+  scopes: ScopeResolutionIndexes,
+): { ownerId: string; memberId: string } | undefined {
+  for (const ownerId of [armDef.nodeId, ...scopes.methodDispatch.mroFor(armDef.nodeId)]) {
+    const picked = memberOnOwner(ownerId);
+    if (picked === OVERLOAD_AMBIGUOUS) return undefined;
+    if (picked === STATIC_ONLY_FILTERED || picked === undefined) continue;
+    return { ownerId, memberId: picked.nodeId };
+  }
+  return undefined;
 }
 
 function suppressDeletedCallTarget(
