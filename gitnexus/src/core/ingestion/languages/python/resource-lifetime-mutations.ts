@@ -118,6 +118,42 @@ function recordAttributeWrite(node: SyntaxNode, record: RecordWrite) {
     record(node.childForFieldName('object'), member);
 }
 
+function unparenthesizedArgument(node: SyntaxNode | undefined): SyntaxNode | undefined {
+  while (node?.type === 'parenthesized_expression' && !node.hasError) {
+    node = node.namedChildren.find((child) => child.type !== 'comment');
+  }
+  return node;
+}
+
+// A literal tuple/list unpacks positionally. An opaque star makes its own
+// position and everything after it uncertain, including a trailing literal.
+function mutationArguments(args: SyntaxNode): (SyntaxNode | null)[] {
+  const prefix: (SyntaxNode | null)[] = [];
+  const pending = [...args.namedChildren].reverse();
+  while (pending.length && prefix.length < 2) {
+    const arg = pending.pop()!;
+    if (
+      arg.type === 'comment' ||
+      arg.type === 'keyword_argument' ||
+      arg.type === 'dictionary_splat'
+    )
+      continue;
+    if (arg.type !== 'list_splat') {
+      prefix.push(unparenthesizedArgument(arg) ?? null);
+      continue;
+    }
+    const unpacked = unparenthesizedArgument(
+      arg.namedChildren.find((child) => child.type !== 'comment'),
+    );
+    if (unpacked?.type !== 'tuple' && unpacked?.type !== 'list') {
+      prefix.push(null);
+      break;
+    }
+    for (let i = unpacked.namedChildCount - 1; i >= 0; i--) pending.push(unpacked.namedChild(i)!);
+  }
+  return prefix;
+}
+
 function recordMutatorCall(node: SyntaxNode, names: ReadonlySet<string>, record: RecordWrite) {
   const callee = value(node.childForFieldName('function'));
   if (
@@ -125,17 +161,13 @@ function recordMutatorCall(node: SyntaxNode, names: ReadonlySet<string>, record:
     !(callee.member ? mutators.has(callee.member) : names.has(callee.name))
   )
     return;
-  const args =
-    node.childForFieldName('arguments')?.namedChildren.filter((arg) => arg.type !== 'comment') ??
-    [];
-  // A splat can supply the object or the attribute name at runtime. Keep the
-  // write and leave each argument the syntax cannot place unknown.
-  const splat = args.findIndex(
-    (arg) => arg.type === 'list_splat' || arg.type === 'dictionary_splat',
-  );
-  if (splat === 0) record(null, undefined, callee);
-  else if (splat === 1) record(args[0] ?? null, undefined, callee);
-  else if (args[0] && args[1]) record(args[0], pythonStringLiteral(args[1]), callee);
+  const args = node.childForFieldName('arguments');
+  if (!args) return;
+  const [receiver, method] = mutationArguments(args);
+  if (receiver === null) record(null, undefined, callee);
+  else if (receiver && method !== undefined) {
+    record(receiver, method === null ? undefined : pythonStringLiteral(method), callee);
+  }
 }
 
 function valueAssignments(bindings: readonly SyntaxNode[]): CleanupWrites['assignments'] {
