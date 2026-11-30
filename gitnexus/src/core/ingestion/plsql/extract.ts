@@ -20,6 +20,9 @@ import {
 } from 'antlr4ng';
 import { PlSqlParser as P } from './generated/PlSqlParser.js';
 import { PlSqlLexer } from './generated/PlSqlLexer.js';
+import type { FunctionCfg } from '../cfg/types.js';
+import { CfgNestingDepthError } from '../cfg/cfg-builder.js';
+import { buildPlSqlSubprogramCfg } from './flow.js';
 import { parsePlSqlSource, type PlSqlSegment } from './parse.js';
 import { normaliseIdentifier } from './names.js';
 import type { ScriptInclude, SqlPlusCommand } from './preprocess.js';
@@ -125,6 +128,32 @@ export interface PlSqlDynamicSqlSite {
   readonly literal?: string;
 }
 
+/** Control-flow graph of one definition; `cfg.filePath` is empty until a caller binds it. */
+export interface PlSqlFlow {
+  /** Index into `definitions` of the subprogram or trigger the graph belongs to. */
+  readonly definitionIndex: number;
+  readonly cfg: FunctionCfg;
+}
+
+/** Control-flow graphs of a source, present only when extraction was asked for them. */
+export interface PlSqlFlowFacts {
+  readonly flows: readonly PlSqlFlow[];
+  readonly tooDeeplyNested: number;
+  /**
+   * Bodies with no graph: a build failure, or — in a segment with syntax
+   * errors — a subprogram whose body the tree lost or only the regex fallback
+   * recovered.
+   */
+  readonly buildError: number;
+}
+
+export interface PlSqlExtractOptions {
+  /** `segmentDeadlineMs` replaces the size-scaled budget (tests). */
+  readonly segmentDeadlineMs?: number;
+  /** Also build control-flow graphs (`--pdg`). */
+  readonly cfgs?: boolean;
+}
+
 export interface PlSqlFileFacts {
   readonly scriptIncludes: readonly ScriptInclude[];
   /**
@@ -147,6 +176,8 @@ export interface PlSqlFileFacts {
   readonly segmentsWithErrors: number;
   readonly segmentsTimedOut: number;
   readonly firstError?: string;
+  /** Present only when extraction ran with `cfgs`. */
+  readonly flowFacts?: PlSqlFlowFacts;
 }
 
 // ─── helpers ──────────────────────────────────────────────────────────────
@@ -346,6 +377,7 @@ function extractSegment(
     dynamicSql: PlSqlDynamicSqlSite[];
     expressionNames: PlSqlNameToken[];
   },
+  flowOut?: { flows: PlSqlFlow[]; tooDeeplyNested: number; buildError: number },
 ): void {
   if (!segment.tree) return;
   const scope: string[] = [];
@@ -390,6 +422,20 @@ function extractSegment(
       triggerTable: extra.triggerTable,
       fromFallback: false,
     });
+    if (flowOut && kind !== 'package' && extra.declarationOnly !== true) {
+      // Isolated per definition: one body the walk cannot model never drops
+      // the other graphs of the file.
+      try {
+        const cfg = buildPlSqlSubprogramCfg(ctx);
+        if (cfg) flowOut.flows.push({ definitionIndex: out.definitions.length - 1, cfg });
+        // In a segment with syntax errors a missing body is damage, not a
+        // call specification.
+        else if (segment.syntaxErrors > 0) flowOut.buildError++;
+      } catch (error) {
+        if (error instanceof CfgNestingDepthError) flowOut.tooDeeplyNested++;
+        else flowOut.buildError++;
+      }
+    }
     if (extra.push !== false) {
       scope.push(name);
       owners.push(out.definitions.length - 1);
@@ -685,9 +731,12 @@ function makeFallback(
 
 export function extractPlSqlFacts(
   source: string,
-  options: { segmentDeadlineMs?: number } = {},
+  options: PlSqlExtractOptions = {},
 ): PlSqlFileFacts {
-  const parsed = parsePlSqlSource(source, options);
+  const parsed = parsePlSqlSource(source, { segmentDeadlineMs: options.segmentDeadlineMs });
+  const flowOut = options.cfgs
+    ? { flows: [] as PlSqlFlow[], tooDeeplyNested: 0, buildError: 0 }
+    : undefined;
   const out = {
     definitions: [] as PlSqlDefinition[],
     calls: [] as PlSqlCallSite[],
@@ -700,7 +749,7 @@ export function extractPlSqlFacts(
   let firstError: string | undefined;
   for (const segment of parsed.segments) {
     const before = out.definitions.length;
-    extractSegment(segment, out);
+    extractSegment(segment, out, flowOut);
     if (segment.syntaxErrors > 0) {
       segmentsWithErrors++;
       if (segment.mode === 'timeout') segmentsTimedOut++;
@@ -708,7 +757,12 @@ export function extractPlSqlFacts(
       const known = new Set(
         out.definitions.slice(before).map((d) => `${d.ownerPath.join('\0')}|${d.name}`),
       );
-      out.definitions.push(...fallbackDefinitions(segment, known));
+      const recovered = fallbackDefinitions(segment, known);
+      out.definitions.push(...recovered);
+      if (flowOut)
+        flowOut.buildError += recovered.filter(
+          (d) => d.kind !== 'package' && !d.declarationOnly,
+        ).length;
     }
   }
   return {
@@ -719,6 +773,7 @@ export function extractPlSqlFacts(
     segmentsWithErrors,
     segmentsTimedOut,
     firstError,
+    ...(flowOut ? { flowFacts: flowOut } : {}),
   };
 }
 

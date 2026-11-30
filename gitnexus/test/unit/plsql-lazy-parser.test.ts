@@ -38,12 +38,12 @@ const LIGHT_MODULES = [
   'plsql/script-include.ts',
 ];
 
-/** The ANTLR runtime, or (resolved from `file`) the PL/SQL extractor, parse module or generated parser. */
+/** The ANTLR runtime, or (resolved from `file`) the PL/SQL extractor, parse module, CFG walk or generated parser. */
 function isHeavy(file: string, spec: string): boolean {
   if (spec === 'antlr4ng') return true;
   if (!spec.startsWith('.')) return false;
   const target = path.posix.join(path.posix.dirname(file), spec);
-  return /^plsql\/(?:extract|parse)\.js$|^plsql\/generated\//.test(target);
+  return /^plsql\/(?:extract|parse|flow)\.js$|^plsql\/generated\//.test(target);
 }
 
 /**
@@ -103,6 +103,8 @@ describe('PL/SQL parser loads lazily', () => {
     expect(isHeavy('languages/index.ts', '../plsql/extract.js')).toBe(true);
     expect(isHeavy('plsql/facts-store.ts', './generated/PlSqlParser.js')).toBe(true);
     expect(isHeavy('plsql/resolve.ts', './names.js')).toBe(false);
+    expect(isHeavy('plsql/facts-store.ts', './flow.js')).toBe(true);
+    expect(isHeavy('languages/plsql.ts', './plsql/flow.js')).toBe(false);
     expect(isHeavy('pipeline.ts', 'antlr4ng')).toBe(true);
   });
 

@@ -18,7 +18,7 @@
 import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import type * as ExtractModule from './extract.js';
-import type { PlSqlFileFacts, PlSqlLexedToken } from './extract.js';
+import type { PlSqlFileFacts, PlSqlFlowFacts, PlSqlLexedToken } from './extract.js';
 
 type Extractor = typeof ExtractModule;
 
@@ -57,15 +57,39 @@ export function resetPlSqlFactsStore(fileCount: number): void {
   capacity = fileCount + EXTRA_ENTRIES;
 }
 
-/** Facts for `content` at `filePath`, extracted at most once per run. */
-export function plsqlFactsForFile(filePath: string, content: string): PlSqlFileFacts {
+/**
+ * Facts for `content` at `filePath`, extracted at most once per run. With
+ * `cfgs` the facts also carry control-flow graphs; a cached entry without them
+ * is extracted again.
+ */
+export function plsqlFactsForFile(
+  filePath: string,
+  content: string,
+  options: { cfgs?: boolean } = {},
+): PlSqlFileFacts {
   const key = keyOf(filePath, content);
   const cached = store.get(key);
-  if (cached) return cached;
-  const facts = loadedExtractor().extractPlSqlFacts(content);
-  if (store.size >= capacity) store.delete(store.keys().next().value!);
+  if (cached && (options.cfgs !== true || cached.flowFacts)) return cached;
+  const facts = loadedExtractor().extractPlSqlFacts(content, { cfgs: options.cfgs === true });
+  if (!cached && store.size >= capacity) store.delete(store.keys().next().value!);
   store.set(key, facts);
   return facts;
+}
+
+/**
+ * Control-flow graphs of `content`, with the facts their definition indices
+ * refer to. The graphs leave the store with this call: each source is asked
+ * once per run, and holding every graph for the rest of the run would only
+ * cost memory.
+ */
+export function takePlSqlFlows(
+  filePath: string,
+  content: string,
+): { facts: PlSqlFileFacts; flowFacts: PlSqlFlowFacts } {
+  const facts = plsqlFactsForFile(filePath, content, { cfgs: true });
+  const { flowFacts, ...rest } = facts;
+  store.set(keyOf(filePath, content), rest);
+  return { facts: rest, flowFacts: flowFacts! };
 }
 
 /** Identifier-candidate tokens of pre-processed text, for rename. */

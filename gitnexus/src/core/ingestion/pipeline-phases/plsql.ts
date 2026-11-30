@@ -86,7 +86,10 @@ export const plsqlPhase: PipelinePhase<PlSqlOutput> = {
 
     // The ANTLR parser is loaded only now that the repository is known to hold PL/SQL.
     await loadPlSqlParser();
-    const result = processPlSql(ctx.graph, files, allPathSet);
+    // On a `--pdg` run the control-flow graphs are built from this same parse.
+    const result = processPlSql(ctx.graph, files, allPathSet, {
+      cfgs: ctx.options?.pdg === true,
+    });
 
     if (isDev) {
       logger.info(

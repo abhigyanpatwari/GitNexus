@@ -90,6 +90,21 @@ export function plsqlSubprogramNodeId(
   );
 }
 
+/**
+ * Graph node of a definition that has a body, from its own file's facts: a
+ * package member carries its package's schema, a standalone subprogram its own.
+ */
+export function plsqlBodyNodeId(
+  filePath: string,
+  def: PlSqlDefinition,
+  definitions: readonly PlSqlDefinition[],
+): string {
+  const schema =
+    rootPackageOf(def, definitions)?.schema ??
+    (def.ownerPath.length === 0 ? def.schema : undefined);
+  return plsqlSubprogramNodeId(filePath, def, schema);
+}
+
 export function plsqlTableNodeId(tableName: string): string {
   return generateId('Record', `plsql-table:${tableName}`);
 }
@@ -105,10 +120,13 @@ export function processPlSql(
   graph: KnowledgeGraph,
   files: readonly PlSqlFile[],
   allPaths: ReadonlySet<string> = new Set(files.map((f) => f.path)),
+  /** `cfgs`: also build control-flow graphs, for a later `collectSourceCfgs` call. */
+  options: { cfgs?: boolean } = {},
 ): PlSqlProcessResult {
   resetPlSqlFactsStore(files.length);
   const facts = new Map<string, PlSqlFileFacts>();
-  for (const file of files) facts.set(file.path, plsqlFactsForFile(file.path, file.content));
+  for (const file of files)
+    facts.set(file.path, plsqlFactsForFile(file.path, file.content, options));
 
   const index = new PlSqlNameIndex<Entry>();
   const entryOf = new Map<PlSqlDefinition, Entry>();
