@@ -5,7 +5,7 @@ import JavaScript from 'tree-sitter-javascript';
 import {
   extractNestInheritanceFacts,
   extractNestRoutes,
-} from '../../src/core/ingestion/route-extractors/nest.js';
+} from '../../src/core/ingestion/languages/typescript/nest.js';
 import { normalizeExtractedRoutePath } from '../../src/core/ingestion/route-extractors/route-path.js';
 
 const tsParser = new Parser();
@@ -991,6 +991,34 @@ describe('NestJS decorator routes', () => {
     `),
     ).toEqual(['GET /visible/ping']);
   });
+
+  it.each([
+    ['JavaScript', JavaScript, 'misleading.ts'],
+    ['TypeScript', TypeScript.typescript, ''],
+    ['TSX', TypeScript.tsx, 'embedded.vue'],
+  ] as const)(
+    'reuses the parsed %s tree for standalone inheritance',
+    (_name, grammar, filePath) => {
+      const parser = new Parser();
+      parser.setLanguage(grammar);
+      const source = String.raw`
+      class Base { @Get('ping') ['p\u0069ng']() {} }
+      function visible() { @Controller('visible') class Good extends Base {} }
+      function shadowed(Base) { @Controller('shadowed') class Hidden extends Base {} }
+    `;
+      const tree = parser.parse(source);
+      expect(tree.rootNode.hasError).toBe(false);
+      const parse = vi.spyOn(Parser.prototype, 'parse');
+      try {
+        const routes = extractNestRoutes(tree, filePath);
+        expect(format(routes)).toEqual(['GET /visible/ping']);
+        expect(routes.map((route) => route.handlerName)).toEqual(['ping']);
+        expect(parse).not.toHaveBeenCalled();
+      } finally {
+        parse.mockRestore();
+      }
+    },
+  );
 
   it('does not inherit a decorated static method or accessor of the base', () => {
     expect(
