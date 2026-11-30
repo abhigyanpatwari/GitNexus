@@ -339,6 +339,36 @@ describe('setupCommand codex execution', () => {
     }
   });
 
+  it.each([
+    [null, 'Codex: unexpected error'],
+    ['config write failed', 'Codex: config write failed'],
+  ])('reports fallback config write failure %j safely', async (failure, expected) => {
+    const configPath = path.join(tempHome, '.codex', 'config.toml');
+    const raw = '[mcp_servers.other]\ncommand = "other"\n';
+    await fs.writeFile(configPath, raw);
+    execFileMock.mockImplementationOnce((...args: unknown[]) => {
+      const callback = args.at(-1);
+      if (typeof callback === 'function') callback(new Error('codex unavailable'));
+    });
+    const realWriteFile = fs.writeFile;
+    vi.spyOn(fs, 'writeFile').mockImplementation((...args: Parameters<typeof fs.writeFile>) => {
+      if (args[0] === configPath) return Promise.reject(failure);
+      return realWriteFile(...args);
+    });
+    const previousExitCode = process.exitCode;
+    process.exitCode = undefined;
+    try {
+      const { setupCommand } = await import('../../src/cli/setup.js');
+      await setupCommand({ codingAgent: 'codex' });
+      expect(console.log).toHaveBeenCalledWith(expect.stringContaining(expected));
+      expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('MCP is ready!'));
+      expect(process.exitCode).toBe(1);
+      expect(await fs.readFile(configPath, 'utf-8')).toBe(raw);
+    } finally {
+      process.exitCode = previousExitCode;
+    }
+  });
+
   it('skips Codex setup entirely when ~/.codex is missing', async () => {
     await fs.rm(path.join(tempHome, '.codex'), { recursive: true, force: true });
 
