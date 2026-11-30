@@ -70,7 +70,7 @@ export interface WalkRepositoryOptions {
   onPathsDiscovered?: (paths: readonly string[]) => Promise<void>;
   /** Reject incomplete directory enumeration instead of treating it as empty. */
   failOnEnumerationError?: boolean;
-  /** Reject failed stats for these previously indexed repository-relative paths. */
+  /** Reject failed stats for these previously indexed paths, except verified dangling links. */
   failStatForPaths?: ReadonlySet<string>;
   /**
    * Suppress the operator-facing large-file notice. Set by read-only callers
@@ -111,6 +111,18 @@ const assertWalkRootIsDirectory = async (repoPath: string): Promise<void> => {
   }
   if (!st.isDirectory()) {
     throw new Error(`walkRepositoryPaths: not a directory: ${repoPath}`);
+  }
+};
+
+// ENOENT from stat alone cannot establish why a discovered entry vanished.
+// A successful lstat confirms the link still exists but stat could not resolve
+// its target. Other errors (or failure to confirm the link) remain incomplete.
+const isDanglingSymlink = async (filePath: string, error: unknown): Promise<boolean> => {
+  if ((error as NodeJS.ErrnoException | undefined)?.code !== 'ENOENT') return false;
+  try {
+    return (await fs.lstat(filePath)).isSymbolicLink();
+  } catch {
+    return false;
   }
 };
 
@@ -192,8 +204,12 @@ export const walkRepositoryPaths = async (
     );
 
     for (const [index, result] of results.entries()) {
-      if (result.status === 'rejected' && options.failStatForPaths?.has(batch[index])) {
-        // A failed stat is not evidence that a discovered path left coverage.
+      if (
+        result.status === 'rejected' &&
+        options.failStatForPaths?.has(batch[index]) &&
+        !(await isDanglingSymlink(path.join(repoPath, batch[index]), result.reason))
+      ) {
+        // A failed stat is not evidence that an unverified path left coverage.
         throw result.reason;
       }
       processed++;

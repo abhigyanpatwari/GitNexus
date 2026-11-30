@@ -98,6 +98,29 @@ describe('unchanged dirty snapshot analysis', () => {
         await analyze();
         expect(await indexedFiles()).toEqual([{ filePath: file }]);
         expect((await analyze()).alreadyUpToDate).toBe(true);
+
+        if (failureStage === 'before parsing' && process.platform !== 'win32') {
+          // Only the target disappears: the tracked link and Git status stay unchanged.
+          const linkTarget = path.join(repo.dbPath, '.git', 'formatter-target.ts');
+          const movedTarget = path.join(repo.dbPath, '.git', 'formatter-target-moved.ts');
+          await rename(linkTarget, movedTarget);
+          expect((await fs.lstat(absoluteFile)).isSymbolicLink()).toBe(true);
+          await expect(fs.stat(absoluteFile)).rejects.toMatchObject({ code: 'ENOENT' });
+          expect(git('status', '--porcelain')).toBe('');
+          const indexed = await loadMeta(storagePath);
+          expect(
+            await detectIndexContentDrift(repo.dbPath, indexed?.fileHashes, indexed?.indexCoverage),
+          ).toMatchObject({ kind: 'drifted', deleted: [file] });
+          expect((await analyze()).alreadyUpToDate).not.toBe(true);
+          expect(await indexedFiles()).toEqual([]);
+          expect((await loadMeta(storagePath))?.fileHashes).not.toHaveProperty([file]);
+          expect((await analyze()).alreadyUpToDate).toBe(true);
+
+          await rename(movedTarget, linkTarget);
+          expect(git('status', '--porcelain')).toBe('');
+          expect((await analyze()).alreadyUpToDate).not.toBe(true);
+          expect(await indexedFiles()).toEqual([{ filePath: file }]);
+        }
       } finally {
         await repo.cleanup();
       }
@@ -186,6 +209,13 @@ describe('unchanged dirty snapshot analysis', () => {
         expect(await drift()).toMatchObject({ kind: 'current' });
         await writeFile(ignore, '# Does not change the set of indexed files\n');
         expect((await analyze()).alreadyUpToDate).toBe(true);
+        if (legacyReceipt === 'missing digest') {
+          vi.stubEnv('GITNEXUS_MAX_FILE_SIZE', '128');
+          expect(await drift()).toMatchObject({ kind: 'current' });
+          expect((await analyze()).alreadyUpToDate).not.toBe(true);
+          expect((await loadMeta(storagePath))?.fileHashes).toHaveProperty([oversized]);
+          expect((await analyze()).alreadyUpToDate).toBe(true);
+        }
         expect(git('rev-parse', 'HEAD')).toBe(head);
       } finally {
         await repo.cleanup();

@@ -2038,6 +2038,8 @@ async function matchesCleanIndexCoverage(repoPath: string, meta: RepoMeta): Prom
   const recorded =
     meta.indexCoverage?.scannedPathDigest ?? scannedPathDigest(Object.keys(meta.fileHashes));
   try {
+    // Unlike status, analyze must honor the current scan settings so an
+    // explicit policy change that admits or excludes files triggers a refresh.
     const inputs = await walkRepositoryPaths(repoPath, undefined, {
       quiet: true,
       failOnEnumerationError: true,
