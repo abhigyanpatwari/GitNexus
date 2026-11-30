@@ -189,8 +189,11 @@ function retainedCommunitySkillRows(section: string, noStats?: boolean): string 
     .join('\n');
 }
 
-const MCP_REPO_SELECTOR = '"<path>"';
-const MCP_CHECKOUT_GUIDANCE = "> MCP `<path>` is this checkout's absolute `list_repos` path.";
+const MCP_REPO_SELECTOR = '"<repo>"';
+const LEGACY_MCP_PATH_SELECTOR = '"<path>"';
+const LEGACY_MCP_PATH_GUIDANCE = "> MCP `<path>` is this checkout's absolute `list_repos` path.";
+const MCP_CHECKOUT_GUIDANCE =
+  '> For MCP `<repo>`, find the intended repo via `list_repos` on the active server: absolute checkout path locally, `owner/repo@branch` or ID on Hub.';
 
 export function generateGitNexusContent(
   projectName: string,
@@ -277,7 +280,7 @@ ${MCP_CHECKOUT_GUIDANCE}
   }
 - **MUST analyze changes before commit.** Run \`detect_changes({scope: "all", repo: ${mcpRepo}})\` or \`${runner} detect-changes --scope all --repo .\`. \`partial: true\` or \`truncated: true\` is not a clean check — a zero means unseen, not unaffected; re-run it. ${regressionReviewGuidance(defaultBranch, runner, mcpRepo)}
 - MUST warn on HIGH/CRITICAL \`risk\` pre-edit; never use \`riskSharedAxes\` to waive a HIGH/CRITICAL \`risk\` warning. MCP File omits axes; Graph-RAG expands File.
-- **MUST treat \`risk: UNKNOWN\` as unresolved, not as low.** An empty caller set is not evidence the symbol is unused — it can also mean the callers are not resolvable by the index (plain-object property access, dynamic dispatch, cross-language calls). \`impact\` pairs \`UNKNOWN\` with a \`riskNote\` saying so. Confirm with a text search before treating the symbol as safe to change or delete; do not proceed on the strength of a zero.
+- **MUST treat \`risk: UNKNOWN\` as unresolved, not as low.** An empty caller set can miss plain-object property access, dynamic dispatch, or cross-language calls. Read \`impact\`'s \`riskNote\` and confirm with text search before editing or deleting; never proceed on a zero alone.
 - **MUST use \`query({search_query: "concept", repo: ${mcpRepo}})\` for concepts/flows, \`context({name: "symbolName", repo: ${mcpRepo}})\` for a named symbol, or \`impact\` for blast radius, on read-only callers, dependencies, imports, or execution flow.** Graph first; text search only for empty/\`UNKNOWN\`/literals.${
     hasSpringActuator
       ? '\n- Spring Actuator runtime evidence is enabled. A Route is authoritative only when `runtimeConfirmed === true`; `runtimeSource` is provenance and may also describe conflicts. Snapshot values are never persisted.'
@@ -639,7 +642,7 @@ function headerProject(source: string, initial: string, section: string) {
     if (!literal) return;
     try {
       const name = JSON.parse(literal) as string;
-      if (name === '<path>') {
+      if (literal === LEGACY_MCP_PATH_SELECTOR || literal === MCP_REPO_SELECTOR) {
         hasPortable = true;
         return;
       }
@@ -697,10 +700,10 @@ function instructionHeader(section: string) {
   return header;
 }
 
-function hasCheckoutGuidance(section: string): boolean {
+function hasCheckoutGuidance(section: string, guidance = MCP_CHECKOUT_GUIDANCE): boolean {
   let found = false;
   mapInstructionProse(section, (line) => {
-    found ||= line.startsWith(MCP_CHECKOUT_GUIDANCE);
+    found ||= line.startsWith(guidance);
     return line;
   });
   return found;
@@ -711,7 +714,7 @@ function portableMcpSelector(
   selector: string | undefined,
   previousName: string | undefined,
 ): string {
-  if (selector === undefined) return MCP_REPO_SELECTOR;
+  if (selector === undefined || selector === LEGACY_MCP_PATH_SELECTOR) return MCP_REPO_SELECTOR;
   if (previousName === undefined) return selector;
   try {
     return JSON.parse(selector) === previousName ? MCP_REPO_SELECTOR : selector;
@@ -728,7 +731,11 @@ function refreshKeptMcpSelectors(section: string, previousName: string | undefin
   };
   let needsGuidance = true;
   mapInstructionProse(section, (line) => {
-    if (line.startsWith(MCP_CHECKOUT_GUIDANCE) || isGeneratedIntroduction(line)) {
+    if (
+      line.startsWith(MCP_CHECKOUT_GUIDANCE) ||
+      line.startsWith(LEGACY_MCP_PATH_GUIDANCE) ||
+      isGeneratedIntroduction(line)
+    ) {
       needsGuidance = false;
     }
     return line;
@@ -736,6 +743,9 @@ function refreshKeptMcpSelectors(section: string, previousName: string | undefin
 
   let hasStandalone = false;
   const migrated = mapInstructionProse(section, (line) => {
+    if (line.startsWith(LEGACY_MCP_PATH_GUIDANCE)) {
+      return MCP_CHECKOUT_GUIDANCE + line.slice(LEGACY_MCP_PATH_GUIDANCE.length);
+    }
     if (isGeneratedIntroduction(line)) {
       return line.replace(LEGACY_MCP_INTRO, () => MCP_CHECKOUT_GUIDANCE);
     }
@@ -1309,7 +1319,8 @@ export async function refreshBaseRefLine(
         () => `- ${regressionReviewGuidance(defaultBranch, undefined, reviewSelector())}`,
       ) ??
       block;
-    if (previousName !== undefined) newBlock = refreshKeptMcpSelectors(newBlock, previousName);
+    if (previousName !== undefined || hasCheckoutGuidance(newBlock, LEGACY_MCP_PATH_GUIDANCE))
+      newBlock = refreshKeptMcpSelectors(newBlock, previousName);
     if (needsCheckoutGuidance && !hasCheckoutGuidance(newBlock)) {
       newBlock = prependCheckoutGuidance(newBlock);
     }
