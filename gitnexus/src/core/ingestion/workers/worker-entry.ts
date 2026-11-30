@@ -18,7 +18,7 @@ function currentBundle(bundle: URL): boolean {
 
     const dist = path.resolve(path.dirname(fileURLToPath(bundle)), '../../..');
     return Object.entries(receipt.inputs).every(([name, hash]) => {
-      if (!name.endsWith('.js') || name.includes('\\') || path.isAbsolute(name)) return false;
+      if (name.includes('\\') || path.isAbsolute(name)) return false;
       if (name.split('/').some((part) => !part || part === '.' || part === '..')) return false;
       return digest(readFileSync(path.join(dist, name))) === hash;
     });
