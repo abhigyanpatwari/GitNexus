@@ -9,6 +9,12 @@
  * the grouped visibility the pipeline built, and through a per-file visibility
  * whose edges are the groups written out. The written-out form is first
  * checked against a run with `GITNEXUS_DISABLE_IMPORT_GROUPS=1`.
+ *
+ * Parity alone cannot see a reader that is wrong in both forms the same way
+ * (a module import taken as evidence for a class named like the module, in
+ * a module the importer never imports). Every workspace therefore also holds
+ * such an unrelated module, `Other`, and every reader is checked against it
+ * directly: no answer may point into it.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -82,6 +88,13 @@ function workspace(seed: number): Record<string, string> {
       files[`${module}/F${f}.swift`] = lines.join('\n') + '\n';
     }
   });
+  // An unrelated module no importer imports: a class named after each
+  // imported module, and a type named like one of that module's types.
+  files['Other/Other.swift'] =
+    MODULES.map(
+      (module, m) =>
+        `public class ${module} {\n    public init() {}\n}\npublic struct ${types[m]![0]!}Twin {}\n`,
+    ).join('') + `public struct ${types[0]![0]!} {}\n`;
   const importers = 3 + pick(4);
   for (let i = 0; i < importers; i++) {
     const imported = MODULES.filter(() => pick(2) === 0);
@@ -428,6 +441,86 @@ describe.skipIf(!swiftAvailable)('ImportVisibility readers: grouped and per-file
       expect(answers(groupedForm, resolved)).toEqual(answers(perFileForm, resolved));
     },
     120_000,
+  );
+
+  it.each(SEEDS)(
+    'seed %i: no reader answers with a module the importer does not import',
+    (seed) => {
+      const source = workspace(seed);
+      const grouped = resolve(source);
+      const perFile = {
+        ...grouped.indexes,
+        imports: createEagerImportVisibility(
+          writtenOut(entriesOf(grouped.indexes), grouped.indexes),
+        ),
+      };
+      const other = (file: string | null | undefined) => file?.startsWith('Other/') === true;
+      const otherClasses = grouped.parsedFiles
+        .filter((parsed) => other(parsed.filePath))
+        .flatMap((parsed) => parsed.localDefs)
+        .filter((def) => isClassLike(def.type));
+      expect(otherClasses.length).toBeGreaterThanOrEqual(MODULES.length);
+      let grounded = 0;
+      for (const indexes of [grouped.indexes, perFile]) {
+        for (const parsed of grouped.parsedFiles.filter((p) => p.filePath.startsWith('App/'))) {
+          for (const scope of scopesOf(indexes, parsed)) {
+            for (const def of otherClasses)
+              expect(
+                isClassFileImportGrounded(scope, def, indexes, def.qualifiedName ?? ''),
+                `${parsed.filePath} grounds ${def.nodeId}`,
+              ).toBe(false);
+            // Positive control: a class of a module the file imports.
+            for (const module of MODULES) {
+              if (!namespaceImportTargets(parsed.moduleScope, module, indexes).length) continue;
+              const inModule = grouped.parsedFiles
+                .filter((p) => p.filePath.startsWith(`${module}/`))
+                .flatMap((p) => p.localDefs)
+                .find((def) => isClassLike(def.type));
+              if (inModule === undefined) continue;
+              expect(
+                isClassFileImportGrounded(scope, inModule, indexes, inModule.qualifiedName ?? ''),
+              ).toBe(true);
+              grounded++;
+            }
+            for (const module of MODULES) {
+              expect(
+                namespaceImportTargets(parsed.moduleScope, module, indexes).filter(other),
+              ).toEqual([]);
+              const claim = lookupNameClaim(scope, module, indexes, { purpose: 'type' });
+              expect(files(claim.imports, indexes).filter(other)).toEqual([]);
+              for (const def of otherClasses)
+                expect(
+                  other(
+                    findClassBindingInScope(scope, `${module}.${def.qualifiedName}`, indexes)
+                      ?.filePath,
+                  ),
+                ).toBe(false);
+            }
+            expect(
+              [...collectNamespaceTargets(parsed, indexes, { inScope: scope })].filter((target) =>
+                JSON.stringify(target).includes('"Other/'),
+              ),
+            ).toEqual([]);
+            // A module the file does not import answers like a name nothing
+            // declares: shadowing, and the module-scope readers behind
+            // qualified yields and namespace call returns.
+            expect(isNamespaceNameShadowed('Other', scope, indexes)).toBe(
+              isNamespaceNameShadowed('Missing', scope, indexes),
+            );
+            for (const def of otherClasses) {
+              const type = def.qualifiedName ?? '';
+              expect(qualifiedYieldAt(`Other.${type}`, scope, indexes)).toEqual(
+                qualifiedYieldAt(`Missing.${type}`, scope, indexes),
+              );
+              expect(namespaceCallReturnType(`Other.make${type}`, scope, indexes)).toEqual(
+                namespaceCallReturnType(`Missing.make${type}`, scope, indexes),
+              );
+            }
+          }
+        }
+      }
+      expect(grounded).toBeGreaterThan(0);
+    },
   );
 
   it('exercises grouped statements and statements split by a module-named type, top-level or nested', () => {

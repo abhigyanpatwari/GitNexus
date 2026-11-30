@@ -32,6 +32,7 @@ import type {
   NameLookupOptions,
   NameClaimResult,
   BindingRef,
+  ImportEdge,
   ParsedFile,
   Scope,
   ScopeId,
@@ -1987,10 +1988,15 @@ export function resolveSameNamespaceInheritanceBase(
  *
  * Exact imported file (`#include "user.h"`) and a finalize-resolved
  * `targetDefId` (named `use` / `pub use` followed to the def) are
- * precise. An import that *names* this class (`targetExportedName`)
- * is also precise — a barrel's `targetFile` is the re-exporting module,
- * not the defining file. A sibling-file import of a *different* name
- * is not: `use crate::a::bar` does not make `Foo` in `a/foo.rs` visible.
+ * precise, and a linked import grounds only the definition it links. An
+ * unlinked import that *names* this class (`targetExportedName`) is also
+ * precise — a barrel's `targetFile` is the re-exporting module, not the
+ * defining file — except a namespace import, whose exported name is the
+ * module's: it grounds only through the files it reaches or the definition
+ * it binds, so a class of an unrelated module that shares the module's name
+ * (or the name a linked import binds) is not grounded. A sibling-file
+ * import of a *different* name is not: `use crate::a::bar` does not make
+ * `Foo` in `a/foo.rs` visible.
  *
  * Directory-only matching is intentionally omitted. The same-directory
  * tier on `resolveAmbiguousInheritanceBaseViaImports` is for picking
@@ -2008,16 +2014,37 @@ export function isClassFileImportGrounded(
   if (callerFile !== undefined && classDef.filePath === callerFile) return true;
   if (callerModule === null) return false;
   if (scopes.imports.reaches(callerModule, classDef.filePath)) return true;
-  for (const edge of scopes.imports.statementsAt(callerModule) ?? []) {
-    if (edge.targetDefId !== undefined && edge.targetDefId === classDef.nodeId) return true;
+  const statements = scopes.imports.statementsAt(callerModule) ?? [];
+  // A statement linked through any of its files names that definition: it
+  // is evidence for it, and for no other class of the same name, also
+  // through the statement's other (unresolved) files.
+  const linked = new Set<string>();
+  for (const edge of statements) {
+    if (edge.targetDefId === undefined) continue;
+    if (edge.targetDefId === classDef.nodeId) return true;
+    linked.add(importStatementKey(edge));
+  }
+  for (const edge of statements) {
+    if (edge.targetDefId !== undefined || linked.has(importStatementKey(edge))) continue;
+    // A namespace import names a module, not a definition: a class named like
+    // the module is not evidence (a grouped statement binds no name at all).
+    // It grounds a class only through a file it reaches (above) or the
+    // definition it binds (`targetDefId`).
     if (
-      importEdgeNamesFiles(edge) &&
+      edge.kind !== 'namespace' &&
+      edge.targetFile !== null &&
       importedName.length > 0 &&
       edge.targetExportedName === importedName
     )
       return true;
   }
   return false;
+}
+
+/** One import statement: its local name at its position. The per-file edges
+ *  and groups of one statement share both. */
+function importStatementKey(edge: ImportEdge): string {
+  return `${edge.localName}\u0000${edge.atRange?.startLine ?? ''}:${edge.atRange?.startCol ?? ''}`;
 }
 
 /**
