@@ -99,6 +99,11 @@ describe('joinSectionsToBudget', () => {
       );
     }
   });
+
+  it('takes no separator argument, so every join stays covered by the one-token reserve', () => {
+    // @ts-expect-error a caller-chosen separator would not be budgeted
+    expect(joinSectionsToBudget(['a', 'b'], 1_000, 'x'.repeat(100))).toBe('a\n\nb');
+  });
 });
 
 describe('capLines', () => {

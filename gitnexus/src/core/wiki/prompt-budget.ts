@@ -139,28 +139,32 @@ export function fitSectionsToBudget(sections: string[], maxTokens: number): stri
 /** Tokens held back for the "N more omitted" line in `joinSectionsToBudget`. */
 const OMITTED_NOTE_TOKENS = 10;
 
+/** Separator `joinSectionsToBudget` puts between sections (reserved at one token per join). */
+const SECTION_SEPARATOR = '\n\n';
+
 /**
- * Join sections with `separator` and keep the whole string within
- * `maxTokens`. Every separator costs up to a token, so when there is less
- * than about two tokens per section, only the first sections are kept and a
- * final line says how many were left out.
+ * Join sections with a blank line and keep the whole string within
+ * `maxTokens`. Each join is budgeted at one token, which holds for the fixed
+ * `'\n\n'` separator. When there is less than about two tokens per section,
+ * only the first sections are kept and a final line says how many were left out.
+ * Returns '' when that is the case and `maxTokens` is below the 10-token
+ * reserve for the omission note.
  */
-export function joinSectionsToBudget(
-  sections: string[],
-  maxTokens: number,
-  separator = '\n\n',
-): string {
+export function joinSectionsToBudget(sections: string[], maxTokens: number): string {
   if (sections.length * 2 <= maxTokens) {
-    return fitSectionsToBudget(sections, maxTokens).join(separator);
+    return fitSectionsToBudget(sections, maxTokens).join(SECTION_SEPARATOR);
   }
   if (maxTokens < OMITTED_NOTE_TOKENS) return '';
   const room = maxTokens - OMITTED_NOTE_TOKENS;
   const keep = Math.floor(room / 2);
   const note = `... (${sections.length - keep} more omitted)`;
-  return [...fitSectionsToBudget(sections.slice(0, keep), room), note].join(separator);
+  return [...fitSectionsToBudget(sections.slice(0, keep), room), note].join(SECTION_SEPARATOR);
 }
 
-/** Keep at most `maxLines` lines of a newline-separated block. */
+/**
+ * Return the first `maxLines` lines of a newline-separated block. When lines
+ * were dropped, the kept lines are followed by one "... (N more omitted)" line.
+ */
 export function capLines(text: string, maxLines: number): string {
   const lines = text.split('\n');
   if (lines.length <= maxLines) return text;
