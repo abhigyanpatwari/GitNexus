@@ -444,6 +444,34 @@ describe('vector pool budget scaling', () => {
     expect(budget.embedding.vectorPoolBytes).toBeGreaterThan(4096 * MIB);
     expect(budget.embedding.reservedBytes).toBeLessThanOrEqual(budget.totalBytes);
   });
+
+  it('leaves automatic pool sizing unchanged on a large host', () => {
+    // Automatic admission must not change when no --resource-budget is given:
+    // a 64 GiB host still caps the pool at 4096 MiB, as on the base commit.
+    const host = {
+      effectiveMemoryBytes: 65_536 * MIB,
+      availableCpus: 24,
+      modelMemoryMb: 0,
+      includeParsing: false,
+    };
+    const automatic = resolveAnalysisResourceBudget(host);
+    expect(automatic.automatic).toBe(true);
+    expect(automatic.embedding.vectorPoolBytes).toBe(4096 * MIB);
+  });
+
+  it('admits a pinned 33000 MiB main heap without embeddings, as on the base', () => {
+    // The first version of the explicit-scaling fix removed the 4096 MiB pool
+    // ceiling from automatic sizing too, pushing the fixed allocations past
+    // the pinned main heap. Automatic sizing must stay out of admission.
+    expect(() =>
+      resolveAnalysisResourceBudget({
+        effectiveMemoryBytes: 65_536 * MIB,
+        availableCpus: 24,
+        mainHeapMb: 33000,
+        modelMemoryMb: 0,
+      }),
+    ).not.toThrow();
+  });
 });
 
 describe('embedding payload accounting', () => {
