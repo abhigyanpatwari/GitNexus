@@ -270,7 +270,7 @@ const reindexBatches = new WeakMap<
 
 function getReindexTargets(backend: LocalBackend): ReindexTargetBatch {
   const batches = reindexBatches.get(backend) ?? { tail: Promise.resolve(), queued: undefined };
-  if (batches.queued) return batches.queued;
+  if (batches.queued !== undefined) return batches.queued;
 
   const next = batches.tail.then(async () => {
     batches.queued = undefined;
@@ -278,7 +278,7 @@ function getReindexTargets(backend: LocalBackend): ReindexTargetBatch {
   });
   batches.queued = next;
   const finish = () => {
-    if (!batches.queued && batches.tail === settled) reindexBatches.delete(backend);
+    if (batches.queued === undefined && batches.tail === settled) reindexBatches.delete(backend);
   };
   const settled = next.then(finish, finish);
   batches.tail = settled;
@@ -322,35 +322,38 @@ export async function reindexRepository(
     return { statusCode: 400, payload: { error: 'A string "repo" is required.' } };
   }
 
-  let snapshot = await getReindexTargets(backend);
-  const target = snapshot.resolve(args.repo);
-  if (target.kind === 'unknown') {
-    return { statusCode: 404, payload: { error: `Unknown repository: ${args.repo}` } };
-  }
-  if (target.kind === 'ambiguous') {
-    return {
-      statusCode: 409,
-      payload: {
-        error: `Multiple registered repositories are named "${args.repo}". Pass the exact checkout path of one of them as "repo".`,
-        candidates: target.candidates,
-      },
-    };
-  }
-
-  const endRefresh = tracker.begin();
-  let result: any;
+  const repo = args.repo;
+  let endRefresh: (() => void) | undefined;
   try {
-    const running = backend.callTool(
-      MCP_REFRESH_TOOL,
-      { repo: target.target },
-      { reindexTargets: snapshot.repos },
-    );
-    // Release large discovery results while the independent indexing job runs.
-    snapshot = undefined;
-    result = await running;
+    // This callback releases the discovery snapshot as soon as dispatch returns.
+    return await getReindexTargets(backend).then((snapshot) => {
+      const target = snapshot.resolve(repo);
+      if (target.kind === 'unknown') {
+        return { statusCode: 404, payload: { error: `Unknown repository: ${repo}` } };
+      }
+      if (target.kind === 'ambiguous') {
+        return {
+          statusCode: 409,
+          payload: {
+            error: `Multiple registered repositories are named "${repo}". Pass the exact checkout path of one of them as "repo".`,
+            candidates: target.candidates,
+          },
+        };
+      }
+      endRefresh = tracker.begin();
+      return backend
+        .callTool(MCP_REFRESH_TOOL, { repo: target.target }, { reindexTargets: snapshot.repos })
+        .then(formatReindexResult);
+    });
   } finally {
-    endRefresh();
+    endRefresh?.();
   }
+}
+
+function formatReindexResult(result: any): {
+  statusCode: number;
+  payload: Record<string, unknown>;
+} {
   if (result && typeof result === 'object' && typeof result.error === 'string') {
     return { statusCode: reindexErrorStatus(result.error), payload: { error: result.error } };
   }
