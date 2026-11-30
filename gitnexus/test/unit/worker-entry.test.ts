@@ -62,6 +62,7 @@ it('uses a bundle only while its built inputs and output match byte for byte', (
   const adjacent = pathToFileURL(path.join(workers, 'parse-worker.js'));
   const bundle = pathToFileURL(path.join(workers, 'parse-worker.bundled.js'));
   const helper = path.join(workers, 'callable-id.js');
+  const metadata = path.join(workers, 'worker-data.json');
   const hash = (text: string) => createHash('sha256').update(text).digest('hex');
   const code = 'export const worker = true;\n';
   const receipt = {
@@ -69,6 +70,7 @@ it('uses a bundle only while its built inputs and output match byte for byte', (
     inputs: {
       'core/ingestion/workers/parse-worker.js': hash('entry'),
       'core/ingestion/workers/callable-id.js': hash('first'),
+      'core/ingestion/workers/worker-data.json': hash('[]'),
     },
   };
   const output = code + '// gitnexus-worker-receipt ' + JSON.stringify(receipt) + '\n';
@@ -76,7 +78,12 @@ it('uses a bundle only while its built inputs and output match byte for byte', (
     mkdirSync(workers, { recursive: true });
     writeFileSync(adjacent, 'entry');
     writeFileSync(helper, 'first');
+    writeFileSync(metadata, '[]');
     writeFileSync(bundle, output);
+    expect(resolveParseWorkerUrl(entry.href)).toEqual(bundle);
+    writeFileSync(metadata, '{}');
+    expect(resolveParseWorkerUrl(entry.href)).toEqual(adjacent);
+    writeFileSync(metadata, '[]');
     expect(resolveParseWorkerUrl(entry.href)).toEqual(bundle);
     writeFileSync(helper, 'other');
     expect(resolveParseWorkerUrl(entry.href)).toEqual(adjacent);
