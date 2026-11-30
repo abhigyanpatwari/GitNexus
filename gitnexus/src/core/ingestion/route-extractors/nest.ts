@@ -1149,7 +1149,7 @@ function inheritedRoutesInFile(
         addVisible(visible, saved.routes, saved.external && saved.names);
         parent = saved.external;
       } else {
-        addVisible(visible, parent.routes, parent.parent && namesOf(parent.node)!);
+        addVisible(visible, parent.routes, parent.parent && namesOf(parent.node));
         parent = parent.parent;
       }
     }
@@ -1186,7 +1186,7 @@ function inheritedRoutesInFile(
   return (controller: Parser.SyntaxNode, prefix: string, out: ExtractedDecoratorRoute[]) => {
     const parent = roots.get(controller.id);
     if (!parent) return undefined;
-    const names = namesOf(controller)!;
+    const names = namesOf(controller);
     if ('base' in parent) return { ...parent, redeclared: names };
     const visible = visibleFrom(parent);
     for (const method of visible.routes) {
@@ -1344,6 +1344,6 @@ function collectMethodRoutes(
     inherited?.ranges?.set(route, rangeOf());
   }
   if (inherited?.methods && firstRoute < out.length) {
-    inherited.methods.push({ key: key!, routes: out.slice(firstRoute) });
+    inherited.methods.push({ key: key, routes: out.slice(firstRoute) });
   }
 }
