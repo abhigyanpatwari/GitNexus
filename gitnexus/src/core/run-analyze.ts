@@ -97,6 +97,7 @@ import {
   deleteAllInterprocTaintPaths,
   deleteAllCallSummaries,
   deleteGlobalResolutionEdges,
+  updateRouteConsumerCounts,
   deleteAllDestinations,
   deleteSpringAopEvidenceNodes,
   deleteSpringAutoConfigurationDeclarations,
@@ -119,7 +120,7 @@ import {
   isStorageVersionMismatchError,
   type StagedBuildMode,
 } from './lbug/lbug-config.js';
-import { escapeCypherString } from './lbug/cypher-escape.js';
+import { escapeCypherString } from 'gitnexus-shared';
 import { chunk } from '../lib/utils.js';
 import {
   buildSearchIndexesOrDegrade,
@@ -3846,6 +3847,7 @@ async function runFullAnalysisInner(
   // Used both to drive the incremental DB writeback (when eligible) and to
   // populate meta.json.fileHashes for the next run.
   const allFilePaths: string[] = [];
+  const freshRoutes = new Map<string, { owner: string; unverifiedConsumers: number }>();
   let descriptionBytes = 0;
   pipelineResult.graph.forEachNode((n) => {
     const description = n.properties?.description;
@@ -3853,6 +3855,11 @@ async function runFullAnalysisInner(
     if (n.label === 'File') {
       const fp = n.properties?.filePath as string | undefined;
       if (fp) allFilePaths.push(fp);
+    } else if (n.label === 'Route' && typeof n.properties.filePath === 'string') {
+      freshRoutes.set(n.id, {
+        owner: n.properties.filePath,
+        unverifiedConsumers: n.properties.unverifiedConsumers ?? 0,
+      });
     }
   });
   const newFileHashes = inputFileHashes
@@ -4449,6 +4456,35 @@ async function runFullAnalysisInner(
       //    leave stale rows or PK-conflict at COPY time.
       const effectiveWriteSet = computeEffectiveWriteSet(pipelineResult.graph, writableFiles);
 
+      // A mount can disappear along with its import while the route's handler file
+      // stays unchanged. The new graph has no boundary edge to that old route.
+      const deletedFiles = new Set(hashDiff.deleted);
+      const routeCountChanges: { id: string; count: number }[] = [];
+      const persistedRoutes = await executeQuery(
+        'MATCH (r:Route) RETURN r.id AS id, r.filePath AS filePath, ' +
+          'r.unverifiedConsumers AS unverifiedConsumers',
+      ).catch(async (error: unknown) => {
+        // This read can trip a blocked checkpoint before write-set expansion is complete.
+        await saveIncrementalDirtyState('effective-write-set', { importerExpansion });
+        throw error;
+      });
+      for (const { id, filePath, unverifiedConsumers } of persistedRoutes) {
+        if (typeof id !== 'string' || typeof filePath !== 'string') continue;
+        const fresh = freshRoutes.get(id);
+        // Matching a client elsewhere can change the count on an unchanged route.
+        if (fresh?.owner === filePath) {
+          if (fresh.unverifiedConsumers !== Number(unverifiedConsumers ?? 0)) {
+            routeCountChanges.push({ id, count: fresh.unverifiedConsumers });
+          }
+          freshRoutes.delete(id);
+          continue;
+        }
+
+        if (!deletedFiles.has(filePath)) effectiveWriteSet.add(filePath);
+      }
+      // Includes newly distinct routes that previously shared an ID with a different owner.
+      for (const { owner } of freshRoutes.values()) effectiveWriteSet.add(owner);
+
       const springConfigChanged =
         hashDiff.toWrite.some((filePath) => classifySpringConfigFile(filePath) !== null) ||
         hashDiff.deleted.some((filePath) => classifySpringConfigFile(filePath) !== null);
@@ -4965,6 +5001,9 @@ async function runFullAnalysisInner(
         //     must surface instead of silently skipping (that silent skip was
         //     how #2409 hid its root cause).
         progress('lbug', 62, `Removing rows for changed files (0/${filesToDelete.length})...`);
+        // A count belongs to the Route row. Update it before owned nodes are
+        // removed; any owner already selected for replacement gets its fresh graph row.
+        if (routeCountChanges.length > 0) await updateRouteConsumerCounts(routeCountChanges);
         await deleteNodesForFiles(filesToDelete, {
           onChunk: (done, total) =>
             progress('lbug', 62, `Removing rows for changed files (${done}/${total})...`),
