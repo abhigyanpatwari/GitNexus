@@ -2,7 +2,7 @@
  * Parity guard for the two NestJS route layers.
  *
  * GitNexus reads `@Controller` / `@Get` decorators for two consumers: the
- * indexer's `route-extractors/nest.ts` (which mints graph `Route` nodes) and
+ * indexer's `languages/typescript/nest.ts` (which mints graph `Route` nodes) and
  * the group layer's `http-patterns/node.ts` (which mints cross-repo HTTP
  * contracts). They used to be two independent tree-sitter scans, and that is
  * the shape #2265 already showed to be a slow leak: there the group query
@@ -30,7 +30,7 @@ import {
   TYPESCRIPT_HTTP_PLUGIN,
 } from '../../../src/core/group/extractors/http-patterns/node.js';
 import type { HttpLanguagePlugin } from '../../../src/core/group/extractors/http-patterns/types.js';
-import { extractNestRoutes } from '../../../src/core/ingestion/route-extractors/nest.js';
+import { extractNestRoutes } from '../../../src/core/ingestion/languages/typescript/nest.js';
 import { normalizeExtractedRoutePath } from '../../../src/core/ingestion/route-extractors/route-path.js';
 
 // Compiled tree-sitter queries are grammar-bound, so a plugin must be driven
