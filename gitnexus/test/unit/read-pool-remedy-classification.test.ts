@@ -197,6 +197,48 @@ describe('reader buffer-pool remedy keeps the error class', () => {
     expect(bufferPoolExhaustionRemedy(err.message)).toBeDefined();
   });
 
+  it('reports reader-open exhaustion with the original plain-object cause', async () => {
+    const native = { message: ENGINE_TEXT };
+    createDb.mockImplementation(() => {
+      throw native;
+    });
+
+    const err = await initLbug('structured-open', dbPath).catch((e) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect(err.message).toContain('LadybugDB could not open structured-open');
+    expect(err.message).toContain(ENGINE_TEXT);
+    expect(err.message).toContain('GITNEXUS_LBUG_BUFFER_POOL_SIZE');
+    expect(err.cause).toBe(native);
+    expect(otherClasses(err)).toEqual(noOtherClass);
+  });
+
+  it('recognizes a pooled open error without a prototype', async () => {
+    const native = Object.assign(Object.create(null), { message: ENGINE_TEXT });
+    createDb.mockImplementation(() => {
+      throw native;
+    });
+    const err = await initLbug('null-prototype', dbPath).catch((e) => e);
+    expect(err.message).toContain(ENGINE_TEXT);
+    expect(err.cause).toBe(native);
+  });
+
+  it('formats a pooled open error only once', async () => {
+    const format = vi
+      .fn()
+      .mockReturnValueOnce(ENGINE_TEXT)
+      .mockImplementation(() => {
+        throw new Error('formatted twice');
+      });
+    const native = { toString: format };
+    createDb.mockImplementation(() => {
+      throw native;
+    });
+    const err = await initLbug('format-once', dbPath).catch((e) => e);
+    expect(err.message).toContain(ENGINE_TEXT);
+    expect(err.cause).toBe(native);
+    expect(format).toHaveBeenCalledTimes(1);
+  });
+
   it('the remedy text alone matches no classifier, including the intended one', () => {
     const wrapped = withReadBufferPoolRemedy(new Error(ENGINE_TEXT)) as Error;
     const remedyOnly = new Error(wrapped.message.slice(ENGINE_TEXT.length));
@@ -241,13 +283,16 @@ describe('reader buffer-pool remedy keeps the error class', () => {
     await expect(executeParameterized('pass-through', 'RETURN 1', {})).rejects.toBe(native);
   });
 
-  it('leaves vector-lane errors unchanged: the env knob does not resize its reservation', async () => {
+  it.each([
+    ['Error', new Error(ENGINE_TEXT)],
+    ['plain object', { message: ENGINE_TEXT }],
+    ['unrelated string', 'Parameter missing'],
+  ])('passes through a vector-lane failure unchanged (%s)', async (_label, native) => {
     await initLbug('vector-lane', dbPath, {
       kind: 'vector',
       bufferPoolBytes: 64 * 1024 * 1024,
       threads: 1,
     });
-    const native = new Error(ENGINE_TEXT);
     execute.mockRejectedValueOnce(native);
     await expect(executeParameterized('vector-lane', 'RETURN 1', {})).rejects.toBe(native);
   });
@@ -256,17 +301,45 @@ describe('reader buffer-pool remedy keeps the error class', () => {
       throw err;
     };
 
-    it('adds the remedy and keeps the cause for a read-only failure', async () => {
-      const native = new Error(ENGINE_TEXT);
-      const err = await withLbugDb(dbPath, fail(native), { readOnly: true }).catch((e) => e);
-      expect(err.message).toContain(ENGINE_TEXT);
-      expect(err.message).toContain('GITNEXUS_LBUG_BUFFER_POOL_SIZE');
-      expect(err.cause).toBe(native);
-    });
+    it.each([
+      ['Error', new Error(ENGINE_TEXT)],
+      ['plain object', { message: ENGINE_TEXT }],
+      ['string', ENGINE_TEXT],
+      ['object with custom stringification', { toString: () => ENGINE_TEXT }],
+    ])(
+      'adds the remedy and keeps the cause for a read-only failure (%s)',
+      async (_label, native) => {
+        const err = await withLbugDb(dbPath, fail(native), { readOnly: true }).catch((e) => e);
+        expect(err.message).toContain(ENGINE_TEXT);
+        expect(err.message).toContain('GITNEXUS_LBUG_BUFFER_POOL_SIZE');
+        expect(err.cause).toBe(native);
+        expect(otherClasses(err)).toEqual(noOtherClass);
+      },
+    );
 
     it('leaves a writable failure as the same object', async () => {
       const native = new Error(ENGINE_TEXT);
       await expect(withLbugDb(dbPath, fail(native))).rejects.toBe(native);
+    });
+
+    it('invokes the custom error formatter it selected with its original receiver', async () => {
+      let formatterSelected = false;
+      const native = {
+        diagnostic: ENGINE_TEXT,
+        get toString() {
+          if (formatterSelected) return Object.prototype.toString;
+          formatterSelected = true;
+          return function (this: { diagnostic: string }) {
+            formatterSelected = false;
+            return this.diagnostic;
+          };
+        },
+      };
+      const err = await withLbugDb(dbPath, fail(native), { readOnly: true }).catch((e) => e);
+      expect(err.message).toContain(ENGINE_TEXT);
+      expect(err.message).toContain('GITNEXUS_LBUG_BUFFER_POOL_SIZE');
+      expect(err.cause).toBe(native);
+      expect(formatterSelected).toBe(false);
     });
 
     it('leaves a reserved-lane failure from inside a read-only operation as the same object', async () => {
@@ -282,6 +355,24 @@ describe('reader buffer-pool remedy keeps the error class', () => {
           readOnly: true,
         }),
       ).rejects.toBe(native);
+    });
+
+    it('keeps a reserved-lane exhaustion string free of the reader remedy', async () => {
+      await initLbug('vector-string-in-rest', dbPath, {
+        kind: 'vector',
+        bufferPoolBytes: 64 * 1024 * 1024,
+        threads: 1,
+      });
+      execute.mockRejectedValueOnce(ENGINE_TEXT);
+      const err = await withLbugDb(
+        dbPath,
+        () => executeParameterized('vector-string-in-rest', 'RETURN 1', {}),
+        { readOnly: true },
+      ).catch((e) => e);
+
+      expect(err).toBeInstanceOf(Error);
+      expect(err.message).toBe(ENGINE_TEXT);
+      expect(err.cause).toBe(ENGINE_TEXT);
     });
 
     it('leaves a reserved-lane open failure from inside a read-only operation as the same object', async () => {
@@ -313,6 +404,50 @@ describe('reader buffer-pool remedy keeps the error class', () => {
       expect(err.message).toContain('LadybugDB could not open nested-open');
       expect(err.message.split('GITNEXUS_LBUG_BUFFER_POOL_SIZE')).toHaveLength(2);
     });
+  });
+
+  it('leaves the original failure in place when its custom formatter throws', () => {
+    const native = {
+      code: 'EIO',
+      toString() {
+        throw new Error('formatter failed');
+      },
+    };
+    expect(withReadBufferPoolRemedy(native)).toBe(native);
+    expect(withWritableRecoveryPoolContext(native)).toBe(native);
+  });
+
+  it('keeps the original read-only callback error when its diagnostic conversion fails', async () => {
+    const native = {
+      code: 'EIO',
+      toString() {
+        throw new Error('formatter failed');
+      },
+    };
+    await expect(
+      withLbugDb(
+        dbPath,
+        async () => {
+          throw native;
+        },
+        { readOnly: true },
+      ),
+    ).rejects.toBe(native);
+  });
+
+  it('retains the reservation on a callable error with a diagnostic message', async () => {
+    const native = Object.assign(() => undefined, { message: ENGINE_TEXT });
+    await initLbug('vector-callable', dbPath, {
+      kind: 'vector',
+      bufferPoolBytes: 64 * 1024 * 1024,
+      threads: 1,
+    });
+    execute.mockRejectedValueOnce(native);
+    await expect(
+      withLbugDb(dbPath, () => executeParameterized('vector-callable', 'RETURN 1', {}), {
+        readOnly: true,
+      }),
+    ).rejects.toBe(native);
   });
 
   it('wraps once: a wrapped or marked error comes back unchanged', () => {
