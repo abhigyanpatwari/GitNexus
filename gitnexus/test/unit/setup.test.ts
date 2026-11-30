@@ -644,6 +644,65 @@ args = ["mcp"]
     },
   );
 
+  it.skipIf(path.sep !== '/').each([
+    ['absolute', true],
+    ['name', true],
+    ['missing absolute', false],
+    ['missing name', false],
+  ] as const)(
+    'checks a saved Codex stdio command under a Windows-only WSL PATH (%s)',
+    async (reference, available) => {
+      setPlatform('linux');
+      vi.stubEnv('WSL_DISTRO_NAME', 'Ubuntu');
+      const previousExitCode = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        const windows = await createWslInstallation('windows-npm', windowsHeader());
+        const linux = await createWslInstallation(
+          'private-npm',
+          Buffer.from([0x7f, 0x45, 0x4c, 0x46]),
+        );
+        const directory = path.dirname(linux);
+        const privateName = 'private-gitnexus';
+        const pinned = path.join(directory, privateName);
+        await fs.rename(linux, pinned);
+        const search =
+          reference === 'name' ? [path.dirname(windows), directory] : [path.dirname(windows)];
+        vi.stubEnv('PATH', search.join(path.delimiter));
+        const command = {
+          absolute: pinned,
+          name: privateName,
+          'missing absolute': path.join(directory, 'missing'),
+          'missing name': 'missing',
+        }[reference];
+        const codexDir = path.join(tempHome, 'active-codex');
+        vi.stubEnv('CODEX_HOME', codexDir);
+        await fs.mkdir(codexDir);
+        const config = path.join(codexDir, 'config.toml');
+        const saved = `[mcp_servers.gitnexus]\ncommand = ${JSON.stringify(command)}\nargs = ["mcp"]\nenv = { KEEP = "yes" }\n`;
+        await fs.writeFile(config, saved);
+        const stat = vi.spyOn(fsSync, 'statSync');
+
+        const { setupCommand } = await import('../../src/cli/setup.js');
+        await setupCommand({ codingAgent: 'codex' });
+
+        expect(process.exitCode).toBe(available ? undefined : 1);
+        expect(await fs.readFile(config, 'utf8')).toBe(saved);
+        expect(execFileMock).not.toHaveBeenCalled();
+        if (available) {
+          expect(stat.mock.calls.map(([file]) => file)).not.toContain(windows);
+          expect(logLines()).toContain('Codex (existing MCP entry kept)');
+        } else {
+          expect(logLines()).toContain('Only Windows-native GitNexus installations');
+          expect(logLines()).not.toContain('MCP is ready!');
+        }
+      } finally {
+        process.exitCode = previousExitCode;
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
   it('preserves HTTP MCP entries without local executable discovery under WSL', async () => {
     setPlatform('linux');
     vi.stubEnv('WSL_DISTRO_NAME', 'Ubuntu');
