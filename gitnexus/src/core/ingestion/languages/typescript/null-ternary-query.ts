@@ -16,7 +16,7 @@
  * `undefined` is an ordinary name that a parameter, declaration, import or
  * class can bind, and then the arm may hold another receiver.
  */
-export function nullTernaryQuery(): string {
+export function nullTernaryQuery(language: 'typescript' | 'javascript'): string {
   const nullArm = '(null)';
   const arms = [
     [
@@ -39,8 +39,11 @@ export function nullTernaryQuery(): string {
         [value, nullArm],
         [nullArm, value],
       ].map(([consequence, alternative]) => {
+        // Annotated TypeScript locals already skip overload-aware call capture.
+        // Skip the generic alias too, or it can select the first overload.
+        const annotationGuard = constOnly && language === 'typescript' ? '\n  !type' : '';
         const declarator = `(variable_declarator
-  name: (identifier) @type-binding.name
+  name: (identifier) @type-binding.name${annotationGuard}
   value: (ternary_expression
     consequence: ${consequence}
     alternative: ${alternative})) @type-binding.${anchor}`;
