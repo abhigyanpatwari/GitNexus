@@ -13,7 +13,7 @@ import {
   resolveSameNamespaceInheritanceBase,
 } from '../../scope-resolution/scope/walkers.js';
 import type { JvmPackageFact } from './package-facts.js';
-import { isJvmSourceVisible } from './source-visibility.js';
+import { isJvmSourceVisible, type JvmFunctionVisibility } from './source-visibility.js';
 
 /** Packages larger than this get no implicit sibling visibility at all — every
  *  file in them is marked incomplete. `GITNEXUS_MAX_INJECTED_SIBLINGS` bounds
@@ -43,7 +43,9 @@ export interface JvmPackageSiblingOptions {
   /** Also make the top-level functions this accepts visible to the package's
    *  other files. Functions get an injection budget of their own, after the
    *  classes, and a name's overloads are injected together or not at all. */
-  readonly includeTopLevelFunction?: (def: SymbolDefinition) => boolean;
+  readonly topLevelFunctionVisibility?: (
+    def: SymbolDefinition,
+  ) => JvmFunctionVisibility | undefined;
 }
 
 export interface JvmPackageSiblingVisibility {
@@ -82,6 +84,7 @@ interface PackageBucket {
 interface SiblingCandidate {
   readonly def: BindingRef['def'];
   readonly filePath: string;
+  readonly functionVisibility?: JvmFunctionVisibility;
 }
 
 interface DirectoryRanking {
@@ -208,17 +211,21 @@ export function createJvmPackageSiblingVisibility(
           );
           if (def !== undefined) classDefs.push({ def, filePath: parsed.filePath });
         }
-        if (options.includeTopLevelFunction !== undefined) {
+        if (options.topLevelFunctionVisibility !== undefined) {
           const moduleScope = parsed.scopes.find((scope) => scope.id === moduleScopeId);
           for (const refs of moduleScope?.bindings.values() ?? []) {
             for (const { def, origin } of refs) {
               if (
-                origin === 'local' &&
-                def.type === 'Function' &&
-                def.filePath === parsed.filePath &&
-                options.includeTopLevelFunction(def)
-              )
-                functionDefs.push({ def, filePath: parsed.filePath });
+                origin !== 'local' ||
+                def.type !== 'Function' ||
+                def.filePath !== parsed.filePath
+              ) {
+                continue;
+              }
+              const functionVisibility = options.topLevelFunctionVisibility(def);
+              if (functionVisibility) {
+                functionDefs.push({ def, filePath: parsed.filePath, functionVisibility });
+              }
             }
           }
         }
@@ -318,7 +325,8 @@ export function createJvmPackageSiblingVisibility(
           for (const candidate of rankFor(functionDefs, functionRankingByDirectory)) {
             const name = candidate.def.qualifiedName;
             if (candidate.filePath === filePath || name === undefined) continue;
-            if (!isJvmSourceVisible(filePath, candidate.filePath)) continue;
+            if (!isJvmSourceVisible(filePath, candidate.filePath, candidate.functionVisibility))
+              continue;
             const group = overloads.get(name);
             if (group === undefined) overloads.set(name, [candidate]);
             else group.push(candidate);
