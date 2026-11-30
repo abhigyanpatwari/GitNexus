@@ -1216,6 +1216,41 @@ describe('separate durable vector artifacts', () => {
     await store.checkpointUnit(receipts);
   });
 
+  it('verifies complete receipts on resume with bounded native queries, and still catches a missing chunk', async () => {
+    const options = await setup();
+    const nodes = Array.from({ length: 64 }, (_, i) => ({
+      nodeId: `Function:a:resume${i}`,
+      contentHash: `hash${i}`,
+    }));
+    const ids = nodes.map((node) => node.nodeId);
+    await store.beginNodes(nodes);
+    await store.appendBatch(nodes.map((node) => ({ ...node, ...chunk(0) })));
+    await store.checkpointUnit(
+      await store.finishNodes(nodes.map((node) => ({ ...node, chunks: 1 }))),
+    );
+    const execute = vi.spyOn(lbug.Connection.prototype, 'execute');
+    expect((await store.completedNodes(ids)).size).toBe(64);
+    // One receipts read and one chunk read, not one chunk read per node.
+    expect(execute.mock.calls.length).toBeLessThanOrEqual(2);
+    execute.mockRestore();
+    await store.close();
+    store = undefined;
+    const handle = await openLbugConnection(lbug, path.join(options.directory, 'vectors'), {
+      bufferPoolBytes: options.bufferPoolBytes,
+      threads: 1,
+    });
+    try {
+      const result = await handle.conn.query(
+        "MATCH (e:CodeEmbedding {id:'Function:a:resume40:0'}) DELETE e",
+      );
+      for (const part of Array.isArray(result) ? result : [result]) part.close();
+    } finally {
+      await closeLbugConnection(handle);
+    }
+    store = await VectorStore.open({ ...options, mode: 'resume' });
+    await expect(store.completedNodes(ids)).rejects.toThrow('missing chunks');
+  });
+
   it('wraps only a unit that both updates and creates receipts in a transaction', async () => {
     await setup();
     const node = (i: number) => ({ nodeId: `Function:a:mixed${i}`, contentHash: `hash${i}` });

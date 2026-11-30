@@ -115,7 +115,7 @@ import {
   isStorageVersionMismatchError,
   type StagedBuildMode,
 } from './lbug/lbug-config.js';
-import { escapeCypherString } from './lbug/cypher-escape.js';
+import { escapeCypherString } from 'gitnexus-shared';
 import { chunk } from '../lib/utils.js';
 import {
   buildSearchIndexesOrDegrade,
@@ -3842,6 +3842,7 @@ async function runFullAnalysisInner(
   // Used both to drive the incremental DB writeback (when eligible) and to
   // populate meta.json.fileHashes for the next run.
   const allFilePaths: string[] = [];
+  const freshRouteOwners = new Map<string, string>();
   let descriptionBytes = 0;
   pipelineResult.graph.forEachNode((n) => {
     const description = n.properties?.description;
@@ -3849,6 +3850,8 @@ async function runFullAnalysisInner(
     if (n.label === 'File') {
       const fp = n.properties?.filePath as string | undefined;
       if (fp) allFilePaths.push(fp);
+    } else if (n.label === 'Route' && typeof n.properties.filePath === 'string') {
+      freshRouteOwners.set(n.id, n.properties.filePath);
     }
   });
   const newFileHashes = inputFileHashes
@@ -4444,6 +4447,28 @@ async function runFullAnalysisInner(
       //    and extractChangedSubgraph — asymmetry between the two would
       //    leave stale rows or PK-conflict at COPY time.
       const effectiveWriteSet = computeEffectiveWriteSet(pipelineResult.graph, writableFiles);
+
+      // A mount can disappear along with its import while the route's handler file
+      // stays unchanged. The new graph has no boundary edge to that old route.
+      const deletedFiles = new Set(hashDiff.deleted);
+      const persistedRoutes = await executeQuery(
+        'MATCH (r:Route) RETURN r.id AS id, r.filePath AS filePath',
+      ).catch(async (error: unknown) => {
+        // This read can trip a blocked checkpoint before write-set expansion is complete.
+        await saveIncrementalDirtyState('effective-write-set', { importerExpansion });
+        throw error;
+      });
+      for (const { id, filePath } of persistedRoutes) {
+        if (typeof id !== 'string' || typeof filePath !== 'string') continue;
+        if (freshRouteOwners.get(id) === filePath) {
+          freshRouteOwners.delete(id);
+          continue;
+        }
+
+        if (!deletedFiles.has(filePath)) effectiveWriteSet.add(filePath);
+      }
+      // Includes newly distinct routes that previously shared an ID with a different owner.
+      for (const owner of freshRouteOwners.values()) effectiveWriteSet.add(owner);
 
       const springConfigChanged =
         hashDiff.toWrite.some((filePath) => classifySpringConfigFile(filePath) !== null) ||
