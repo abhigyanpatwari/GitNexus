@@ -93,7 +93,7 @@ describe('RepoAnalyzer branch selector', () => {
     expect(updatedBranchInput.value).toBe('');
   });
 
-  it('surfaces backend 400 validation error when startAnalyze rejects', async () => {
+  it('shows a backend validation error when Enter submits from the branch field', async () => {
     vi.mocked(startAnalyze).mockRejectedValueOnce(
       new BackendError('branch name contains control characters', 400, 'client'),
     );
@@ -107,7 +107,7 @@ describe('RepoAnalyzer branch selector', () => {
     fireEvent.change(branchInput, { target: { value: 'bad\u0000branch' } });
 
     await act(async () => {
-      fireEvent.click(screen.getByRole('button', { name: /Analyze Repository/i }));
+      fireEvent.keyDown(branchInput, { key: 'Enter' });
     });
 
     const errorMessage = await screen.findByText(/branch name contains control characters/i);
