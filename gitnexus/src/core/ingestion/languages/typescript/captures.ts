@@ -118,9 +118,10 @@ function namespaceExportEvidence(body: SyntaxNode, filePath: string) {
   return { implicit, aliases };
 }
 
-function methodNameCaptureTag(grouped: CaptureMatch) {
-  if (grouped['@declaration.method']) return '@declaration.name';
-  if (grouped['@reference.call.member']) return '@reference.name';
+function memberNameCaptureTag(grouped: CaptureMatch) {
+  if (grouped['@declaration.method'] || grouped['@enum.member']) return '@declaration.name';
+  if (grouped['@reference.call.member'] || grouped['@reference.literal-key'])
+    return '@reference.name';
   if (grouped['@type-binding.return']) return '@type-binding.name';
 }
 
@@ -228,54 +229,48 @@ function pickFirstNode(
   return undefined;
 }
 
-/**
- * Drop `@reference.read.member` matches whose underlying `member_expression`
- * is NOT actually a read context:
- *
- *   1. The member_expression is the `function:` of a `call_expression`
- *      (it's a call, already captured as `@reference.call.member`).
- *   2. The member_expression is the `constructor:` of a `new_expression`
- *      (already captured as `@reference.call.constructor.qualified`).
- *   3. The member_expression is the `left:` of an `assignment_expression` /
- *      `augmented_assignment_expression` (it's a write, already captured
- *      as `@reference.write.member`).
- *   4. The member_expression is the awaited callee of `await obj.m<T>()`,
- *      which tree-sitter parses as
- *      `call_expression(function: await_expression(member_expression))`
- *      (already captured as `@reference.call.member`). An awaited member
- *      that is not called, `await obj.pending`, stays a read.
- *   5. The member_expression is the `name:` of a `jsx_self_closing_element`
- *      or `jsx_opening_element` (it's a JSX component invocation, already
- *      captured as `@reference.call.member` by the TSX-only query suffix).
- *      Without this filter, `<Foo.Bar />` would emit a phantom ACCESSES
- *      edge to `Foo.Bar` IN ADDITION to the CALLS edge.
- *
- * Returns `true` when the capture should be kept as a read reference,
- * `false` when it should be dropped.
- */
-function shouldEmitReadMember(memberNode: SyntaxNode): boolean {
-  const parent = memberNode.parent;
-  if (parent === null) return true;
-  switch (parent.type) {
-    case 'call_expression':
-      return parent.childForFieldName('function')?.id !== memberNode.id;
-    case 'new_expression':
-      return parent.childForFieldName('constructor')?.id !== memberNode.id;
-    case 'assignment_expression':
-    case 'augmented_assignment_expression':
-      return parent.childForFieldName('left')?.id !== memberNode.id;
-    case 'await_expression': {
-      const call = parent.parent;
-      return !(
-        call?.type === 'call_expression' && call.childForFieldName('function')?.id === parent.id
-      );
-    }
-    case 'jsx_self_closing_element':
-    case 'jsx_opening_element':
-      return parent.childForFieldName('name')?.id !== memberNode.id;
-    default:
-      return true;
+// Qualified constructors and JSX names have their own query captures.
+const MEMBER_TARGETS = new Map<
+  string,
+  readonly [field: string, tag: '@reference.call.member' | '@reference.write.member' | null]
+>([
+  ['call_expression', ['function', '@reference.call.member']],
+  ['assignment_expression', ['left', '@reference.write.member']],
+  ['augmented_assignment_expression', ['left', '@reference.write.member']],
+  ['update_expression', ['argument', '@reference.write.member']],
+  ['new_expression', ['constructor', null]],
+  ['jsx_self_closing_element', ['name', null]],
+  ['jsx_opening_element', ['name', null]],
+]);
+
+/** Classify the access by the operation using its value. Grouping preserves a member reference. */
+function classifyMemberAccess(
+  grouped: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+): boolean {
+  let operand = nodes['@reference.read.member'];
+  if (!operand) return true;
+  let parent = operand.parent;
+  while (parent?.type === 'parenthesized_expression') {
+    operand = parent;
+    parent = parent.parent;
   }
+  // The TS grammar places await inside the callee of an explicit generic call.
+  if (parent?.type === 'await_expression') {
+    operand = parent;
+    parent = parent.parent;
+    if (parent?.type !== 'call_expression') return true;
+  }
+  if (!parent) return true;
+  const target = MEMBER_TARGETS.get(parent.type);
+  if (!target || parent.childForFieldName(target[0])?.id !== operand.id) return true;
+  const tag = target[1];
+  if (tag === null) return false;
+  delete grouped['@reference.read.member'];
+  delete nodes['@reference.read.member'];
+  grouped[tag] = nodeToCapture(tag, parent);
+  nodes[tag] = parent;
+  return true;
 }
 
 /**
@@ -504,7 +499,7 @@ export function emitTsScopeCaptures(
       grouped[tag] = nodeToCapture(tag, c.node);
       groupedNodes[tag] = c.node;
     }
-    if (Object.keys(grouped).length === 0) continue;
+    if (Object.keys(grouped).length === 0 || !classifyMemberAccess(grouped, groupedNodes)) continue;
     const enumeration = groupedNodes['@declaration.enum'];
     if (enumeration) {
       const values = enumConstants(enumeration);
@@ -514,10 +509,10 @@ export function emitTsScopeCaptures(
           values;
       }
     }
-    const methodKey = methodNameCaptureTag(grouped);
-    const nameNode = methodKey && groupedNodes[methodKey];
+    const nameTag = memberNameCaptureTag(grouped);
+    const nameNode = nameTag && groupedNodes[nameTag];
     if (
-      methodKey &&
+      nameTag &&
       nameNode &&
       nameNode.type !== 'identifier' &&
       nameNode.type !== 'property_identifier' &&
@@ -525,17 +520,17 @@ export function emitTsScopeCaptures(
     ) {
       const key = literalMethodName(nameNode);
       if (key === undefined) continue;
-      grouped[methodKey] = { ...grouped[methodKey], text: key };
-      if (methodKey === '@type-binding.name') {
+      grouped[nameTag] = { ...grouped[nameTag], text: key };
+      if (nameTag === '@type-binding.name') {
         // Same-named methods on different owners may return different types.
         grouped['@type.member-return'] = syntheticCapture('@type.member-return', nameNode, key);
-      } else if (methodKey === '@reference.name') {
+      } else if (nameTag === '@reference.name' && grouped['@reference.call.member']) {
         bracketReceivers ??= new Map();
         bracketReceivers.set(
           callRangeKey(grouped['@reference.call.member'].range),
           callRangeKey(grouped['@reference.receiver'].range),
         );
-      } else if (key.includes('.')) {
+      } else if (nameTag === '@declaration.name' && key.includes('.')) {
         // A dot inside the property key cannot be recovered by splitting its qualified name.
         grouped['@declaration.literal-member-name'] = syntheticCapture(
           '@declaration.literal-member-name',
@@ -604,20 +599,6 @@ export function emitTsScopeCaptures(
       const parentType = blockNode?.parent?.type;
       if (parentType !== undefined && FUNCTION_BODY_OWNER_TYPES.has(parentType)) continue;
       if (blockNode === undefined || !blockDeclaresBinding(blockNode)) continue;
-    }
-
-    // Filter out `@reference.read.member` matches whose AST parent tells
-    // us they are actually calls / writes / constructor invocations. The
-    // tree-sitter pattern is context-free and matches every member_expression;
-    // we rely on this emit-side filter so the query stays simple.
-    if (grouped['@reference.read.member'] !== undefined) {
-      const anchor = grouped['@reference.read.member'];
-      const memberNode =
-        findSelfOrAncestorOfType(groupedNodes['@reference.read.member'], 'member_expression') ??
-        findNodeAtRange(tree.rootNode, anchor.range, 'member_expression');
-      if (memberNode === null || !shouldEmitReadMember(memberNode)) {
-        continue;
-      }
     }
 
     // `this.<field> = new …` inside a STATIC method types a static property,
