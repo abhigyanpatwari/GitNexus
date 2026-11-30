@@ -69,9 +69,9 @@ describe('parseImpactForSymbolsRequest', () => {
     expect(codeOf(parseImpactForSymbolsRequest({ symbolIds: ids(MAX_INPUT_SYMBOL_IDS + 1) }))).toBe(
       'too-many-symbol-ids',
     );
-    expect(codeOf(parseImpactForSymbolsRequest({ symbolIds: ids(MAX_INPUT_SYMBOL_IDS) }))).toBe(
-      undefined,
-    );
+    expect(
+      codeOf(parseImpactForSymbolsRequest({ symbolIds: ids(MAX_INPUT_SYMBOL_IDS) })),
+    ).toBeUndefined();
   });
 });
 
