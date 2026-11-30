@@ -8,16 +8,43 @@ import { declarationParameterTypes } from '../../method-extractors/declaration-f
 
 export interface KotlinArityMetadata {
   readonly variadicParameter?: NonNullable<SymbolDefinition['variadicParameter']>;
+  readonly parameterNames?: readonly string[];
   readonly parameterCount: number | undefined;
   readonly requiredParameterCount: number | undefined;
   readonly parameterTypes: readonly string[] | undefined;
   readonly declaredParameterTypes?: readonly string[];
 }
 
-// A named type may be a function type alias or a SAM interface. Only rule out
-// a trailing lambda for final built-in value types that cannot accept one.
-const nonCallableValueType =
-  /^(?:kotlin\.)?(?:String|Char|Boolean|U?(?:Byte|Short|Int|Long)|Float|Double|Unit|Nothing)\??$/u;
+const primitiveTypes = [
+  'Boolean',
+  'Byte',
+  'Short',
+  'Int',
+  'Long',
+  'Char',
+  'Float',
+  'Double',
+  'UByte',
+  'UShort',
+  'UInt',
+  'ULong',
+];
+const nonCallableValueTypes = new Set([
+  'String',
+  'Unit',
+  'Nothing',
+  'Array',
+  ...primitiveTypes,
+  ...primitiveTypes.map((type) => type + 'Array'),
+]);
+
+function acceptsTrailingLambda(rawType: string): boolean {
+  // Inspect the outer type. For example, an Array of callbacks is still an
+  // Array. An unclassified name may accept a lambda through a type alias or
+  // SAM conversion. Kotlin also accepts a function value at a parameter of type Any.
+  const outerType = rawType.split('<', 1)[0].trim().replace(/\?$/u, '').trim();
+  return !nonCallableValueTypes.has(outerType.replace(/^kotlin\./u, ''));
+}
 
 function variadicParameter(
   params: readonly Readonly<ParameterInfo>[],
@@ -28,7 +55,7 @@ function variadicParameter(
   const last = requiredAfter.at(-1);
   if (!last) return parameter;
   const trailingLambdaName =
-    last === params.at(-1) && !nonCallableValueType.test(last.rawType ?? '')
+    last === params.at(-1) && acceptsTrailingLambda(last.rawType ?? '')
       ? canonicalName(last.name)
       : undefined;
   return {
@@ -55,6 +82,10 @@ export function computeKotlinArityMetadata(fnNode: SyntaxNode): KotlinArityMetad
       : undefined;
   return {
     declaredParameterTypes,
+    parameterNames:
+      params.length && params.every((part) => part.name)
+        ? params.map((part) => canonicalName(part.name))
+        : undefined,
     ...(hasVararg ? { variadicParameter: variadicParameter(params, variadicIndex) } : {}),
     parameterCount: hasVararg ? undefined : params.length,
     requiredParameterCount: required,
