@@ -340,6 +340,8 @@ export function streamSSE<T = unknown>(
 
         const decoder = new TextDecoder();
         let buffer = '';
+        // A network chunk can end between an event's type and its data.
+        let eventType = 'message';
 
         while (true) {
           const { done, value } = await reader.read();
@@ -349,8 +351,11 @@ export function streamSSE<T = unknown>(
           const lines = buffer.split('\n');
           buffer = lines.pop() || '';
 
-          let eventType = 'message';
           for (const line of lines) {
+            if (line === '' || line === '\r') {
+              eventType = 'message';
+              continue;
+            }
             if (line.startsWith('id: ')) {
               lastEventId = line.slice(4).trim();
               continue;

@@ -1703,3 +1703,24 @@ export function known(undefined: string) { const value = pick({ text: undefined 
     expect(callers).toEqual(['Function:use.ts:known']);
   });
 });
+
+describe('TypeScript non-null and parenthesized receivers', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'ts-nonnull-receiver'), () => {});
+  }, 60000);
+
+  it.each([
+    ['viaNonNull', 'src/user.ts'],
+    ['viaParens', 'src/repo.ts'],
+    ['viaCommentedParens', 'src/user.ts'],
+    ['viaTrailingComment', 'src/repo.ts'],
+    ['viaNested', 'src/repo.ts'],
+  ])('%s calls only the save method in %s', (caller, targetFile) => {
+    const targets = getRelationships(result, 'CALLS')
+      .filter((call) => call.source === caller && call.target === 'save')
+      .map((call) => call.targetFilePath);
+    expect(targets).toEqual([targetFile]);
+  });
+});

@@ -789,6 +789,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       let assistantHistoryMessages: ChatMessage['historyMessages'];
       let messageUsage: TokenUsage | undefined;
       let estimatedCostUsd: number | null | undefined;
+      let usageUnavailable = false;
 
       // Helper to update the message with current steps
       const updateMessage = () => {
@@ -812,6 +813,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
             toolCalls: [...toolCallsForMessage],
             tokenUsage: messageUsage,
             estimatedCostUsd,
+            usageUnavailable,
             timestamp: existing?.timestamp ?? Date.now(),
           };
           if (existing) {
@@ -1170,6 +1172,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
                 );
               }
               if (chunk.usageUnavailable) {
+                usageUnavailable = true;
                 stepsForMessage.push({
                   id: `step-${++stepCounter}`,
                   type: 'reasoning',

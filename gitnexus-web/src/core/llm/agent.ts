@@ -173,6 +173,9 @@ BAD:  A[User's Data] --> B(Process & Save)
 GOOD: A["User Data"] --> B["Process and Save"]
 `;
 
+// These Claude models reject a non-default temperature, and saved settings carry 0.1.
+const CLAUDE_WITHOUT_TEMPERATURE = /^claude-(opus-4-[78]|opus-5|sonnet-5|haiku-5|fable-5|mythos)/;
+
 export const createChatModel = (config: ProviderConfig): BaseChatModel => {
   switch (config.provider) {
     case 'openai': {
@@ -223,7 +226,9 @@ export const createChatModel = (config: ProviderConfig): BaseChatModel => {
       return new ChatAnthropic({
         anthropicApiKey: anthropicConfig.apiKey,
         model: anthropicConfig.model,
-        temperature: anthropicConfig.temperature ?? 0.1,
+        ...(CLAUDE_WITHOUT_TEMPERATURE.test(anthropicConfig.model)
+          ? {}
+          : { temperature: anthropicConfig.temperature ?? 0.1 }),
         maxTokens: anthropicConfig.maxTokens ?? 8192,
         streaming: true,
       });
@@ -787,8 +792,20 @@ export async function* streamAgentResponse(
             }
           }
 
-          const rawContent = msg.content;
           const toolCalls = msg.tool_calls || [];
+
+          // A tool call hands control back to the graph after this event. Abort before
+          // yielding it when the just-completed model step exhausted the budget: an
+          // async consumer may otherwise pause here while LangGraph starts the next
+          // model node.
+          const exhaustsBudgetBeforeToolCall =
+            toolCalls.length > 0 && tokenBudget > 0 && cumulativeUsage.totalTokens >= tokenBudget;
+          if (exhaustsBudgetBeforeToolCall) {
+            budgetExceeded = true;
+            budgetAbortController?.abort();
+          }
+
+          const rawContent = msg.content;
 
           // Handle content that can be string or array of content blocks
           let content: string = '';
@@ -850,6 +867,16 @@ export async function* streamAgentResponse(
                   },
                 };
               }
+            }
+            if (exhaustsBudgetBeforeToolCall) {
+              budgetExceededYielded = true;
+              yield {
+                type: 'budget_exceeded',
+                reason: 'token_budget',
+                limit: tokenBudget,
+                usage: cumulativeUsage,
+              };
+              return;
             }
           }
         }
@@ -1013,10 +1040,13 @@ export async function* streamAgentResponse(
     debugLog('stream', 'stream completed normally, yielding done');
 
     const hasMissingStepUsage =
-      allModelStepKeys.size === 0 ||
+      allModelStepKeys.size > 0 &&
       Array.from(allModelStepKeys).some((key) => !usageByMsgKey.has(key));
 
-    const usageUnavailable = tokenBudget > 0 && hasMissingStepUsage;
+    // Usage completeness affects what the UI may truthfully call a total, even
+    // when the budget is disabled. A zero budget disables enforcement, not this
+    // provider capability check.
+    const usageUnavailable = hasMissingStepUsage;
 
     yield {
       type: 'done',

@@ -155,4 +155,23 @@ describe('RightPanel token usage and cost display', () => {
     expect(conversationBadge.textContent).not.toContain('chat:usage.localCost');
     expect(conversationBadge.textContent).not.toContain('$0.00');
   });
+
+  it('does not present partial token usage or cost as a complete conversation total', () => {
+    mockChatMessages = [
+      {
+        id: 'assistant-partial',
+        role: 'assistant',
+        content: 'Partially metered answer',
+        tokenUsage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 },
+        estimatedCostUsd: 0.001,
+        usageUnavailable: true,
+        timestamp: 1004,
+      },
+    ];
+
+    render(<RightPanel />);
+
+    expect(screen.queryByTestId('conversation-token-usage')).toBeNull();
+    expect(screen.queryByTestId('message-token-usage')).toBeNull();
+  });
 });

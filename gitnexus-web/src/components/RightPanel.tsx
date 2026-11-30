@@ -55,6 +55,10 @@ export const RightPanel = () => {
         acc.outputTokens += msg.tokenUsage.outputTokens;
         acc.totalTokens += msg.tokenUsage.totalTokens;
       }
+      if (msg.usageUnavailable) {
+        acc.hasIncompleteUsage = true;
+        acc.hasUnknownCost = true;
+      }
       if (typeof msg.estimatedCostUsd === 'number') {
         acc.estimatedCostUsd = (acc.estimatedCostUsd ?? 0) + msg.estimatedCostUsd;
         if (msg.estimatedCostUsd === 0) {
@@ -72,6 +76,7 @@ export const RightPanel = () => {
       estimatedCostUsd: null as number | null,
       hasLocalCost: false,
       hasUnknownCost: false,
+      hasIncompleteUsage: false,
     },
   );
 
@@ -301,7 +306,7 @@ export const RightPanel = () => {
         <div className="relative flex flex-1 flex-col overflow-hidden">
           {/* Status bar */}
           <div className="flex items-center gap-2.5 border-b border-border-subtle bg-elevated/50 px-4 py-3">
-            {conversationUsage.totalTokens > 0 && (
+            {conversationUsage.totalTokens > 0 && !conversationUsage.hasIncompleteUsage && (
               <span
                 data-testid="conversation-token-usage"
                 title={t('chat:usage.conversationTitle', {
@@ -451,40 +456,42 @@ export const RightPanel = () => {
                               showCopyButton={true}
                             />
                           )}
-                          {message.tokenUsage && message.tokenUsage.totalTokens > 0 && (
-                            <div
-                              data-testid="message-token-usage"
-                              title={t('chat:usage.turnBreakdown', {
-                                input: formatTokenCount(message.tokenUsage.inputTokens),
-                                output: formatTokenCount(message.tokenUsage.outputTokens),
-                              })}
-                              className="mt-2 flex items-center gap-1.5 font-mono text-[11px] text-text-muted"
-                            >
-                              <span>
-                                {t('chat:usage.tokensCount', {
-                                  count: formatTokenCount(message.tokenUsage.totalTokens),
-                                })}
-                              </span>
-                              <span>
-                                (
-                                {t('chat:usage.turnBreakdown', {
+                          {message.tokenUsage &&
+                            message.tokenUsage.totalTokens > 0 &&
+                            !message.usageUnavailable && (
+                              <div
+                                data-testid="message-token-usage"
+                                title={t('chat:usage.turnBreakdown', {
                                   input: formatTokenCount(message.tokenUsage.inputTokens),
                                   output: formatTokenCount(message.tokenUsage.outputTokens),
                                 })}
-                                )
-                              </span>
-                              {typeof message.estimatedCostUsd === 'number' && (
-                                <>
-                                  <span>•</span>
-                                  <span>
-                                    {message.estimatedCostUsd === 0
-                                      ? t('chat:usage.localCost')
-                                      : formatCostUsd(message.estimatedCostUsd)}
-                                  </span>
-                                </>
-                              )}
-                            </div>
-                          )}
+                                className="mt-2 flex items-center gap-1.5 font-mono text-[11px] text-text-muted"
+                              >
+                                <span>
+                                  {t('chat:usage.tokensCount', {
+                                    count: formatTokenCount(message.tokenUsage.totalTokens),
+                                  })}
+                                </span>
+                                <span>
+                                  (
+                                  {t('chat:usage.turnBreakdown', {
+                                    input: formatTokenCount(message.tokenUsage.inputTokens),
+                                    output: formatTokenCount(message.tokenUsage.outputTokens),
+                                  })}
+                                  )
+                                </span>
+                                {typeof message.estimatedCostUsd === 'number' && (
+                                  <>
+                                    <span>•</span>
+                                    <span>
+                                      {message.estimatedCostUsd === 0
+                                        ? t('chat:usage.localCost')
+                                        : formatCostUsd(message.estimatedCostUsd)}
+                                    </span>
+                                  </>
+                                )}
+                              </div>
+                            )}
                         </div>
                       </div>
                     )}

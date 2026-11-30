@@ -110,7 +110,11 @@ describe('streamAgentResponse limits and token tracking', () => {
     }
 
     expect(capturedConfig?.recursionLimit).toBe(25);
-    expect(chunks.at(-1)).toEqual({ type: 'done', historyMessages: undefined });
+    expect(chunks.at(-1)).toEqual({
+      type: 'done',
+      historyMessages: undefined,
+      usageUnavailable: true,
+    });
   });
 
   it('deduplicates usage between messages and values snapshots and sums across turns', async () => {
@@ -582,9 +586,10 @@ describe('streamAgentResponse limits and token tracking', () => {
     }
 
     expect(capturedSignal?.aborted).toBe(true);
-    // Verified that tool call and tool result are processed before transition halts
+    // The tool call is visible, but the budget gate runs before the consumer can
+    // pause and allow LangGraph to schedule tool work or another model invocation.
     expect(chunks.some((c) => c.type === 'tool_call')).toBe(true);
-    expect(chunks.some((c) => c.type === 'tool_result')).toBe(true);
+    expect(chunks.some((c) => c.type === 'tool_result')).toBe(false);
     // Verified that it yields budget_exceeded at exact equality and does not process ai-turn-2
     expect(chunks.some((c) => c.type === 'reasoning' && c.reasoning.includes('Continuing'))).toBe(
       false,
@@ -705,8 +710,9 @@ describe('streamAgentResponse limits and token tracking', () => {
       { tokenBudget: 100 },
     )) {
       chunks.push(chunk);
-      if (chunk.type === 'tool_result') {
-        // Consumer handles tool result asynchronously while at exact budget limit
+      if (chunk.type === 'tool_call') {
+        // A real UI can pause while it renders this event. The graph must already
+        // be gated, rather than relying on a later tool_result event.
         await new Promise((resolve) => setTimeout(resolve, 50));
       }
     }
@@ -714,7 +720,7 @@ describe('streamAgentResponse limits and token tracking', () => {
     // Model invocation counter must strictly be 1 — never invoked a second time
     expect(model.modelCallCount).toBe(1);
     expect(chunks.some((c) => c.type === 'tool_call')).toBe(true);
-    expect(chunks.some((c) => c.type === 'tool_result')).toBe(true);
+    expect(chunks.some((c) => c.type === 'tool_result')).toBe(false);
     expect(chunks.some((c) => c.type === 'content' && c.content.includes('Unwanted'))).toBe(false);
     expect(chunks.at(-1)).toEqual({
       type: 'budget_exceeded',
@@ -852,6 +858,30 @@ describe('streamAgentResponse limits and token tracking', () => {
         outputTokens: 20,
         totalTokens: 50,
       },
+      usageUnavailable: true,
+    });
+  });
+
+  it('flags partial usage even when the token budget is disabled', async () => {
+    const fakeAgent = {
+      stream: vi.fn(async () => {
+        return (async function* () {
+          yield [
+            'messages',
+            [makeAiChunk({ id: 'ai-known', usage_metadata: { total_tokens: 10 } }), {}],
+          ];
+          yield ['messages', [makeAiChunk({ id: 'ai-missing', content: 'final answer' }), {}]];
+        })();
+      }),
+    } as unknown as MockAgent;
+
+    const chunks: AgentStreamChunk[] = [];
+    for await (const chunk of streamAgentResponse(fakeAgent, [{ role: 'user', content: 'hi' }])) {
+      chunks.push(chunk);
+    }
+
+    expect(chunks.find((chunk) => chunk.type === 'done')).toMatchObject({
+      usage: { totalTokens: 10 },
       usageUnavailable: true,
     });
   });
