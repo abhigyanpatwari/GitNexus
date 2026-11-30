@@ -194,7 +194,7 @@ describe('setupCommand codex execution', () => {
       peBinary.write('PE\0\0', 64, 'ascii');
       await fs.writeFile(path.join(nativeDir, 'lbugjs.node'), peBinary);
 
-      execFileSyncMock.mockReturnValue(`${launcher}\n`);
+      vi.stubEnv('PATH', prefix);
 
       const configPath = path.join(tempHome, '.codex', 'config.toml');
       const raw =
@@ -205,11 +205,7 @@ describe('setupCommand codex execution', () => {
       const { setupCommand } = await import('../../src/cli/setup.js');
       await setupCommand({ codingAgent: 'codex' });
 
-      expect(execFileSyncMock).toHaveBeenCalledWith(
-        'which',
-        ['-a', 'gitnexus'],
-        expect.any(Object),
-      );
+      expect(execFileSyncMock).not.toHaveBeenCalled();
       expect(execFileMock).not.toHaveBeenCalled();
       expect(await fs.readFile(configPath, 'utf-8')).toBe(raw);
       expect(process.exitCode).toBe(1);
