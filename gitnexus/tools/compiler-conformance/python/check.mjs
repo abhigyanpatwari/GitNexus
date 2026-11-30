@@ -37,6 +37,28 @@ function runCPythonReport(dir, entry, names) {
   return JSON.parse(stdout);
 }
 
+async function checkFixture(name, config, runPipelineFromRepo) {
+  const dir = path.join(fixturesRoot, name);
+  try {
+    const expected = runCPythonReport(dir, config.entry, config.names);
+    const pipeline = await runPipelineFromRepo(dir, () => {});
+    const actual = gitNexusCallReport(pipeline, { names: config.names });
+    compareReports(expected, actual);
+    console.log(`PASS ${name} (${expected.sites.length} sites, ${expected.edges.length} edges)`);
+    return expected.sites.length;
+  } catch (error) {
+    console.error(`FAIL ${name}\n${error instanceof Error ? error.message : String(error)}`);
+    return null;
+  }
+}
+
+async function* checkFixtures(entries, runPipelineFromRepo) {
+  // Start the next pipeline only after the current fixture has been checked.
+  for (const [name, config] of entries) {
+    yield checkFixture(name, config, runPipelineFromRepo);
+  }
+}
+
 async function main() {
   const manifest = JSON.parse(readFileSync(new URL('./fixtures.json', import.meta.url), 'utf8'));
   const entries = fixtureEntries(manifest);
@@ -44,18 +66,11 @@ async function main() {
   let failures = 0;
   let totalSites = 0;
 
-  for (const [name, config] of entries) {
-    const dir = path.join(fixturesRoot, name);
-    try {
-      const expected = runCPythonReport(dir, config.entry, config.names);
-      const pipeline = await runPipelineFromRepo(dir, () => {});
-      const actual = gitNexusCallReport(pipeline, { names: config.names });
-      compareReports(expected, actual);
-      totalSites += expected.sites.length;
-      console.log(`PASS ${name} (${expected.sites.length} sites, ${expected.edges.length} edges)`);
-    } catch (error) {
+  for await (const siteCount of checkFixtures(entries, runPipelineFromRepo)) {
+    if (siteCount === null) {
       failures += 1;
-      console.error(`FAIL ${name}\n${error instanceof Error ? error.message : String(error)}`);
+    } else {
+      totalSites += siteCount;
     }
   }
 
