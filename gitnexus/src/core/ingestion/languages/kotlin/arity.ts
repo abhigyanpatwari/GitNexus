@@ -10,6 +10,17 @@ function acceptsSpread(
   return !names?.length || (names.length === 1 && names[0] === parameter.name);
 }
 
+function bindsNamedArguments(def: SymbolDefinition, callsite: Callsite): boolean {
+  const declared = def.parameterNames;
+  if (declared && callsite.namedArguments?.some((name) => !declared.includes(name))) return false;
+  const parameter = def.variadicParameter;
+  return !parameter?.requiredAfter?.some(
+    (name) =>
+      !callsite.namedArguments?.includes(name) &&
+      !(callsite.hasTrailingLambda && parameter.trailingLambdaName === name),
+  );
+}
+
 export function kotlinArityCompatibility(
   def: SymbolDefinition,
   callsite: Callsite,
@@ -21,16 +32,8 @@ export function kotlinArityCompatibility(
   const argCount = callsite.arity;
   if (!Number.isFinite(argCount) || argCount < 0) return 'unknown';
 
+  if (!bindsNamedArguments(def, callsite)) return 'incompatible';
   const parameter = def.variadicParameter;
-  if (
-    parameter?.requiredAfter?.some(
-      (name) =>
-        !callsite.namedArguments?.includes(name) &&
-        !(callsite.hasTrailingLambda && parameter.trailingLambdaName === name),
-    )
-  )
-    return 'incompatible';
-
   const spread = callsite.spreadArguments;
   if (min !== undefined && argCount - (spread?.count ?? 0) < min) return 'incompatible';
   if (spread && parameter) {
