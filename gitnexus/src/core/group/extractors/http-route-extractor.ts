@@ -431,10 +431,12 @@ function restoreConsumerParamSentinel(pathOnly: string): string {
 function normalizeConsumerPath(url: string): string | null {
   const stripped = stripLeadingTemplatePrefix(url.trim());
   if (stripped === null) return null;
-  const templated = stripped
-    .replace(/\$\{[^}]+\}/g, CONSUMER_PARAM_SENTINEL)
-    .replace(/\{[^{}/]+\}/g, CONSUMER_PARAM_SENTINEL)
-    .trim();
+  const withExpressions = stripped.replace(/\$\{[^}]+\}/g, CONSUMER_PARAM_SENTINEL).trim();
+  // Path variables only. A sentinel in the host makes `new URL` throw.
+  const authority = /^https?:\/\/[^/]*/i.exec(withExpressions)?.[0] ?? '';
+  const templated =
+    authority +
+    withExpressions.slice(authority.length).replace(/\{[^{}/]+\}/g, CONSUMER_PARAM_SENTINEL);
   let pathOnly = templated;
   if (/^https?:\/\//i.test(templated)) {
     try {

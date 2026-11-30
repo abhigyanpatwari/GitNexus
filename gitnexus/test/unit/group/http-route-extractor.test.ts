@@ -2098,6 +2098,42 @@ export async function listOwners() {
       expect(consumers.map((c) => c.contractId)).toEqual(['http::GET::/owners/all']);
     });
 
+    it('removes dot segments when the authority has a URI-template variable', async () => {
+      const dir = path.join(tmpDir, 'absolute-templated-authority-dot-segments');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src/customers.ts'),
+        `
+export async function listOwners() {
+  return fetch('http://{tenant}.example/prefix/../owners');
+}
+`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
+
+      expect(consumers.map((c) => c.contractId)).toEqual(['http::GET::/owners']);
+    });
+
+    it('keeps path variables as {param} when the authority has a URI-template variable', async () => {
+      const dir = path.join(tmpDir, 'absolute-templated-authority-path-vars');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src/customers.ts'),
+        `
+export async function getOwner() {
+  return fetch('http://{tenant}.example/owners/{ownerId}');
+}
+`,
+      );
+
+      const contracts = await extractor.extract(null, dir, makeRepo(dir));
+      const consumers = contracts.filter((c) => c.role === 'consumer');
+
+      expect(consumers.map((c) => c.contractId)).toEqual(['http::GET::/owners/{param}']);
+    });
+
     it('does not mint HTTP consumers for ungated .request({ url }) helpers', async () => {
       const dir = path.join(tmpDir, 'wrapped-request-negative');
       fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
