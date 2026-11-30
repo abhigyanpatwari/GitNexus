@@ -231,6 +231,69 @@ describe('backend-client access token', () => {
       expect(retryHeaders.get('Last-Event-ID')).toBe('42');
     });
 
+    it('handles a complete event when its type and data arrive in different chunks', async () => {
+      const result = { repoId: 'r1' };
+      const fetchMock = vi.fn(async () =>
+        sseResponse([
+          'data: {"percent":90}\n\nid: 43\nevent: com',
+          'plete\n',
+          'data: {"repo',
+          'Id":"r1"}\n\n',
+        ]),
+      );
+      vi.stubGlobal('fetch', fetchMock);
+      const onComplete = vi.fn();
+      const onMessage = vi.fn();
+      const onError = vi.fn();
+
+      streamSSE(
+        `${BASE}/api/analyze/j1/progress`,
+        { onComplete, onMessage, onError },
+        { maxRetries: 0 },
+      );
+
+      await vi.waitFor(() => expect(onComplete).toHaveBeenCalledExactlyOnceWith(result));
+      expect(onMessage).toHaveBeenCalledExactlyOnceWith({ percent: 90 });
+      expect(onError).not.toHaveBeenCalled();
+      expect(fetchMock).toHaveBeenCalledOnce();
+    });
+
+    it('reports the job error rather than a disconnect for a split failed event', async () => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () =>
+          sseResponse(['event: failed\r\n', 'data: {"error":"Index failed"}\r\n\r\n']),
+        ),
+      );
+      const onError = vi.fn();
+      const onMessage = vi.fn();
+
+      streamSSE(`${BASE}/api/analyze/j1/progress`, { onError, onMessage }, { maxRetries: 0 });
+
+      await vi.waitFor(() => expect(onError).toHaveBeenCalledExactlyOnceWith('Index failed'));
+      expect(onMessage).not.toHaveBeenCalled();
+    });
+
+    it('does not carry an empty event type into the next event', async () => {
+      vi.stubGlobal(
+        'fetch',
+        vi.fn(async () => sseResponse(['event: complete\n', '\ndata: {"percent":50}\n\n'])),
+      );
+      const onComplete = vi.fn();
+      const onMessage = vi.fn();
+      const onError = vi.fn();
+
+      streamSSE(
+        `${BASE}/api/analyze/j1/progress`,
+        { onComplete, onMessage, onError },
+        { maxRetries: 0 },
+      );
+
+      await vi.waitFor(() => expect(onError).toHaveBeenCalledExactlyOnceWith('Stream ended'));
+      expect(onMessage).toHaveBeenCalledExactlyOnceWith({ percent: 50 });
+      expect(onComplete).not.toHaveBeenCalled();
+    });
+
     it('sends no Authorization header when no token is set', async () => {
       const fetchMock = vi.fn(async () => sseResponse(['data: {"percent":10}\n\n']));
       vi.stubGlobal('fetch', fetchMock);
