@@ -688,7 +688,7 @@ export const RepoAnalyzer = ({ variant, onComplete, onCancel }: RepoAnalyzerProp
                 onKeyDown={(e) => {
                   if (e.key === 'Enter' && canSubmit && !isLoading) {
                     e.preventDefault();
-                    handleAnalyze();
+                    void handleAnalyze();
                   }
                 }}
                 disabled={isLoading}
