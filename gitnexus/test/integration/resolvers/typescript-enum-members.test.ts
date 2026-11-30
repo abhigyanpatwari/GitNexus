@@ -167,7 +167,11 @@ export function callCount() { return Cfg.count(); }
 export function readQuoted() { return Mode["quoted-key"]; }
 export function readDot() { return Mode["dot.key"]; }
 export function readAuto() { return Mode["auto-key"]; }
+export function readTemplate() { return Mode[\`quoted-key\`]; }
+export function readGrouped() { return Mode[(("dot.key"))]; }
 export function dynamic(key: keyof typeof Mode) { return Mode[key]; }
+export function groupedDynamic(key: keyof typeof Mode) { return Mode[(key)]; }
+export function interpolated(key: keyof typeof Mode) { return Mode[\`\${key}\`]; }
 `,
   });
 
@@ -209,12 +213,16 @@ export function dynamic(key: keyof typeof Mode) { return Mode[key]; }
       ['readQuoted', 'quoted-key'],
       ['readDot', 'dot.key'],
       ['readAuto', 'auto-key'],
+      ['readTemplate', 'quoted-key'],
+      ['readGrouped', 'dot.key'],
     ]) {
       expect(
         accesses.filter((e) => e.source === source).map((e) => [e.target, e.targetLabel]),
       ).toEqual([[target, 'Property']]);
     }
-    expect(accesses.filter((e) => e.source === 'dynamic')).toEqual([]);
+    for (const source of ['dynamic', 'groupedDynamic', 'interpolated']) {
+      expect(accesses.filter((e) => e.source === source)).toEqual([]);
+    }
   });
 });
 
