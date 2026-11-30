@@ -7,6 +7,7 @@ import pytest
 from workflow_bench.oracle_assets import OracleFileSnapshot, TaskOracleSnapshot
 from workflow_bench.review_scoring import (
     ExpectedFinding,
+    REVIEW_SCORING_POLICY,
     ReviewFinding,
     expected_findings,
     parse_review_output,
@@ -444,3 +445,8 @@ def test_span_statistics_are_empty_without_findings():
     assert score["finding_span_median"] is None
     assert score["finding_span_max"] is None
     assert score["overbroad_findings"] == 0
+
+
+def test_every_score_is_stamped_with_the_scoring_policy():
+    assert score_review("approve", (), ())["scoring_policy"] == REVIEW_SCORING_POLICY
+    assert score_review("comment", (located(),), (expected(),))["scoring_policy"] == REVIEW_SCORING_POLICY

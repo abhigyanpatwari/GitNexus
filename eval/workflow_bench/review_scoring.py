@@ -22,6 +22,12 @@ MAX_FINDINGS = 100
 SEVERITIES = ("critical", "high", "medium", "low")
 BLOCKING_SEVERITIES = frozenset({"critical", "high"})
 SEVERITY_WEIGHT = {"critical": 8.0, "high": 5.0, "medium": 2.0, "low": 1.0}
+# Identifies the matching rule a score was produced under. Bump it whenever a
+# change alters which findings match which labels (or how a match is weighted),
+# so rows scored under the old rule are re-run instead of compared against rows
+# scored under the new one. Rows that predate the stamp carry no value and fail
+# the comparator-reuse gate.
+REVIEW_SCORING_POLICY = "span-cap-v1"
 # A finding only counts as locating a label if it is about as narrow as the
 # label. Without this, one finding spanning a whole file overlaps every label in
 # it and is scored like a precise review. The floor keeps a function-sized
@@ -349,6 +355,7 @@ def score_review(
         "severity_accuracy": rounded(severity_accuracy),
         "category_accuracy": rounded(category_accuracy),
         "grounded_evidence": rounded(grounded),
+        "scoring_policy": REVIEW_SCORING_POLICY,
         "finding_span_median": float(statistics.median(spans)) if spans else None,
         "finding_span_max": spans[-1] if spans else None,
         "overbroad_findings": overbroad,
