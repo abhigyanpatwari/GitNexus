@@ -139,17 +139,15 @@ function workspaceFor(context: ImportResolutionContext): ImportWorkspace {
  * `targetModuleScope`, out of the shared finalizer's candidates (the file's
  * defs plus its re-export closure).
  *
- * Finalize binds a wildcard name to the file-wide simple-name winner, which for
- * Rust also holds impl methods and items of inline `mod` blocks — neither is
- * nameable through `m::*`. So a name passes only on the same identity evidence
- * a named `use` needs (`cargoNamedTarget`): exactly one def of that name in the
- * file, declared directly in its module scope; or no def at all, in which case
- * the name can only have come from the file's own `pub use` re-exports.
+ * A file's defs of a name also hold impl methods and items of inline `mod`
+ * blocks, neither nameable through `m::*`. So a name passes when the file's
+ * module declares it itself, and then binds those items alone
+ * (`rustModuleItemsNamed`); or when the file has no def of it, in which case
+ * it can only have come from the file's own `pub use` re-exports.
  *
- * A private item is offered too, because this list is shared by every
- * importer and a module's descendants do see it. Where it collides with a name
- * another glob supplies, `rustWildcardCollisionNamespaces` drops it for an
- * importer outside its module.
+ * A restricted item is offered too, because this list is shared by every
+ * importer and the modules its visibility reaches do see it; for any other
+ * importer `rustWildcardCollisionNamespaces` leaves it out.
  */
 export function rustWildcardNames(
   targetModuleScope: string,
@@ -161,9 +159,26 @@ export function rustWildcardNames(
   if (file === undefined) return [];
   const definitions = workspace.definitionsByFile.get(file.filePath);
   return availableNames.filter((name) => {
-    const [only, ...rest] = definitions?.get(name) ?? [];
-    return only === undefined || (rest.length === 0 && workspace.fileModuleItems.has(only.nodeId));
+    const defs = definitions?.get(name);
+    return defs === undefined || defs.some((def) => workspace.fileModuleItems.has(def.nodeId));
   });
+}
+
+/**
+ * The items a file's module declares under `name`: a `mod x` and a `fn x` of
+ * one file are both `m::x`. Impl methods and an inline module's items share
+ * the simple name but are not the module's.
+ */
+export function rustModuleItemsNamed(
+  targetModuleScope: string,
+  name: string,
+  parsedFiles: readonly ParsedFile[],
+): readonly SymbolDefinition[] {
+  const workspace = workspaceFor({ parsedFiles });
+  const file = workspace.filesByModuleScope.get(targetModuleScope);
+  if (file === undefined) return [];
+  const defs = workspace.definitionsByFile.get(file.filePath)?.get(name) ?? [];
+  return defs.filter((def) => workspace.fileModuleItems.has(def.nodeId));
 }
 
 /** Named imports can use Cargo's exact root and #[path] topology. */
@@ -247,7 +262,15 @@ function cargoNamedTarget(
       workspace.definitionsByFile.get(location.file)?.get(imported.importedName) ?? [];
     // The shared finalizer matches a file-wide simple name. A precise module
     // receipt must not let it pick a different namespace or a same-file homonym.
-    if (definitions.length > 1) return { target: null };
+    // File-level items alone (`pub mod x;` beside `pub fn x()`) are one name
+    // it binds whole (`rustModuleItemsNamed`).
+    if (definitions.length > 1) {
+      if (location.module !== '' || !onlyModuleItems(definitions, workspace)) {
+        return { target: null };
+      }
+      candidates.add(location.file);
+      continue;
+    }
     if (
       definitions.length === 1 &&
       (!workspace.moduleDefinitions.has(definitions[0]!.nodeId) ||
@@ -305,6 +328,38 @@ function cargoNamedTarget(
   }
   const files = [...candidates];
   return { target: files.length === 0 ? null : files.length === 1 ? files[0] : files };
+}
+
+function onlyModuleItems(
+  definitions: readonly SymbolDefinition[],
+  workspace: ImportWorkspace,
+): boolean {
+  return definitions.every((def) => workspace.fileModuleItems.has(def.nodeId));
+}
+
+/**
+ * `use m::x` of a module `x` that `m` also gives an item, `pub mod x;` beside
+ * `pub fn x()`: the module's file and `m`'s file, whose items of the name the
+ * finalizer binds whole; null for any other target. Only a named import, and
+ * only when every def of `x` in `m`'s file is such an item.
+ */
+function moduleHomonymTargets(
+  target: string | readonly string[] | null,
+  parent: string | readonly string[] | null,
+  name: string | undefined,
+  context: ImportResolutionContext | undefined,
+): readonly string[] | null {
+  const imported = context?.parsedImport;
+  if (typeof target !== 'string' || typeof parent !== 'string' || name === undefined) return null;
+  if (imported === undefined || !['named', 'alias', 'reexport'].includes(imported.kind)) {
+    return null;
+  }
+  // The module's own file, not a prefix `resolveModulePath` fell back to.
+  if (!target.endsWith(`/${name}.rs`) && !target.endsWith(`/${name}/mod.rs`)) return null;
+  const workspace = workspaceFor(context!);
+  const defs = workspace.definitionsByFile.get(parent)?.get(name) ?? [];
+  const homonym = defs.some((def) => def.type !== 'Namespace') && onlyModuleItems(defs, workspace);
+  return homonym ? [target, parent] : null;
 }
 
 /**
@@ -703,21 +758,30 @@ export function resolveRustImportTarget(
     const cratePath = segments.slice(1);
     const srcRoot = findSrcRoot(fromNormalized);
     const target = resolveModulePath(cratePath, srcRoot, allFilePaths);
+    const root = firstExisting(
+      [joinPath(srcRoot, 'lib.rs'), joinPath(srcRoot, 'main.rs')],
+      allFilePaths,
+    );
     // `crate::X` with no module file for X names an item the crate root
     // declares or re-exports (`pub use a::X;` in lib.rs) — #821.
-    if (target !== null || cratePath.length !== 1) return target;
-    return firstExisting([joinPath(srcRoot, 'lib.rs'), joinPath(srcRoot, 'main.rs')], allFilePaths);
+    if (target === null && cratePath.length === 1) return root;
+    const parent =
+      cratePath.length === 1
+        ? root
+        : resolveModulePath(cratePath.slice(0, -1), srcRoot, allFilePaths);
+    return moduleHomonymTargets(target, parent, cratePath.at(-1), context) ?? target;
   }
 
-  if (segments[0] === 'super') {
-    const parentDir = fromDir.includes('/') ? fromDir.slice(0, fromDir.lastIndexOf('/')) : '';
+  if (segments[0] === 'super' || segments[0] === 'self') {
+    let baseDir = fromDir;
+    if (segments[0] === 'super') {
+      baseDir = fromDir.includes('/') ? fromDir.slice(0, fromDir.lastIndexOf('/')) : '';
+    }
     const restPath = segments.slice(1);
-    return resolveModulePath(restPath, parentDir, allFilePaths);
-  }
-
-  if (segments[0] === 'self') {
-    const restPath = segments.slice(1);
-    return resolveModulePath(restPath, fromDir, allFilePaths);
+    const target = resolveModulePath(restPath, baseDir, allFilePaths);
+    const parent =
+      restPath.length > 1 ? resolveModulePath(restPath.slice(0, -1), baseDir, allFilePaths) : null;
+    return moduleHomonymTargets(target, parent, restPath.at(-1), context) ?? target;
   }
 
   const relativeMode = rustUsesRelativeImportPaths(resolutionConfig, fromFile);

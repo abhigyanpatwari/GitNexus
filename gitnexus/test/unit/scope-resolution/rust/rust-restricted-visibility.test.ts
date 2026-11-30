@@ -1,0 +1,61 @@
+/**
+ * The module a Rust item's visibility reaches, relative to its file's module
+ * (`SymbolDefinition.restrictedVisibility`): a glob outside it skips the item.
+ */
+import { describe, it, expect } from 'vitest';
+import { emitRustScopeCaptures } from '../../../../src/core/ingestion/languages/rust/index.js';
+
+const SOURCE = `fn private() {}
+pub fn public() {}
+pub(crate) fn crate_wide() {}
+pub(self) fn own() {}
+pub(super) fn parent() {}
+pub(in super::super) fn grandparent() {}
+pub(in crate::a) fn absolute() {}
+pub mod m {
+    fn inner_private() {}
+    pub fn inner_public() {}
+    pub(super) fn inner_parent() {}
+    pub mod n {
+        pub(in super::super) fn two_up() {}
+        pub(in super::super::super) fn three_up() {}
+    }
+}
+pub struct Widget;
+impl Widget {
+    fn method() {}
+}
+`;
+
+describe('Rust restricted visibility', () => {
+  const restriction = new Map(
+    emitRustScopeCaptures(SOURCE, 'src/a/b.rs')
+      .filter((match) => match['@declaration.name'] !== undefined)
+      .map((match) => [
+        match['@declaration.name']!.text,
+        match['@declaration.restricted-visibility']?.text,
+      ]),
+  );
+
+  it.each([
+    ['private', 'self'],
+    ['public', undefined],
+    ['crate_wide', undefined],
+    ['own', 'self'],
+    ['parent', 'super'],
+    ['grandparent', 'super::super'],
+    ['absolute', 'crate::a'],
+    ['m', undefined],
+    ['inner_private', 'self::m'],
+    ['inner_public', undefined],
+    ['inner_parent', 'self'],
+    ['two_up', 'self'],
+    ['three_up', 'super'],
+    ['Widget', undefined],
+    // A method is no module item: impls decide where it is reachable.
+    ['method', undefined],
+  ])('%s is visible within %s', (name, expected) => {
+    expect(restriction.has(name)).toBe(true);
+    expect(restriction.get(name)).toBe(expected);
+  });
+});

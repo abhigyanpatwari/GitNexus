@@ -38,17 +38,54 @@ const NON_ITEM_DECLARATION_TAGS: ReadonlySet<string> = new Set([
 ]);
 
 /**
- * The file-level item a declaration match anchors when it has no visibility
- * modifier: private to the file's module and its descendants, so a glob in
- * any other module does not import it.
+ * The module item a declaration match anchors, with the module its visibility
+ * restricts it to (`SymbolDefinition.restrictedVisibility`), relative to the
+ * file's module: a glob in a module outside that one does not import it.
+ * Null for an unrestricted item (`pub`, `pub(crate)`) and for a declaration
+ * that is no module item (a method, a fn in a body).
  */
-function rustModulePrivateItem(nodeMap: Readonly<Record<string, SyntaxNode>>): SyntaxNode | null {
+function rustRestrictedItem(
+  nodeMap: Readonly<Record<string, SyntaxNode>>,
+): { readonly node: SyntaxNode; readonly restriction: string } | null {
   for (const [tag, node] of Object.entries(nodeMap)) {
     if (!tag.startsWith('@declaration.') || NON_ITEM_DECLARATION_TAGS.has(tag)) continue;
-    if (node.parent?.type !== 'source_file') return null;
-    return node.namedChildren.some((child) => child.type === 'visibility_modifier') ? null : node;
+    const inline = rustInlineModulePath(node);
+    if (inline === null) return null;
+    const restriction = rustVisibilityRestriction(node, inline);
+    return restriction === null ? null : { node, restriction };
   }
   return null;
+}
+
+/** The inline modules (`mod a { mod b { … } }`) an item sits in; null if no module item. */
+function rustInlineModulePath(node: SyntaxNode): readonly string[] | null {
+  const parent = node.parent;
+  if (parent?.type === 'source_file') return [];
+  const module = parent?.type === 'declaration_list' ? parent.parent : null;
+  if (module?.type !== 'mod_item') return null;
+  const outer = rustInlineModulePath(module);
+  const name = module.childForFieldName('name')?.text;
+  return outer === null || name === undefined ? null : [...outer, name];
+}
+
+/**
+ * `self`, `self::m…`, `super…` or `crate::…`: the module an item's visibility
+ * reaches, relative to its file's module. Null where it reaches the crate.
+ */
+function rustVisibilityRestriction(item: SyntaxNode, inline: readonly string[]): string | null {
+  const modifier = item.namedChildren.find((child) => child.type === 'visibility_modifier');
+  const written = modifier?.text.replaceAll(/\s+/g, '');
+  let ups: number;
+  if (written === undefined || written === 'pub(self)' || written === 'pub(inself)') ups = 0;
+  else if (written === 'pub(super)') ups = 1;
+  else if (written.startsWith('pub(insuper')) ups = written.split('super').length - 1;
+  else if (written.startsWith('pub(incrate::')) return written.slice('pub(in'.length, -1);
+  else return null; // `pub`, `pub(crate)`, `pub(in crate)`
+  if (ups > inline.length)
+    return Array(ups - inline.length)
+      .fill('super')
+      .join('::');
+  return ['self', ...inline.slice(0, inline.length - ups)].join('::');
 }
 
 export function emitRustScopeCaptures(
@@ -111,12 +148,12 @@ export function emitRustScopeCaptures(
       }
     }
 
-    const privateItem = rustModulePrivateItem(nodeMap);
-    if (privateItem !== null) {
-      grouped['@declaration.is-module-private'] = syntheticCapture(
-        '@declaration.is-module-private',
-        privateItem,
-        'true',
+    const restricted = rustRestrictedItem(nodeMap);
+    if (restricted !== null) {
+      grouped['@declaration.restricted-visibility'] = syntheticCapture(
+        '@declaration.restricted-visibility',
+        restricted.node,
+        restricted.restriction,
       );
     }
 

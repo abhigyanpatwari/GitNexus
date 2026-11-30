@@ -2856,6 +2856,27 @@ pub fn tools() -> u32 { 100 }
 #[allow(non_snake_case)]
 pub fn Level() -> u32 { 101 }
 `,
+      // Restricted visibility: a glob skips what the importer cannot see.
+      'src/vis/mod.rs':
+        'pub mod inner;\npub mod inner2;\nuse self::inner::*;\npub fn parent_sees() -> u32 { pick2() }\n',
+      'src/vis/inner.rs': 'pub(super) fn pick2() -> u32 { 1 }\n',
+      'src/vis/inner2.rs': 'pub(in crate::vis) fn pick4() -> u32 { 1 }\n',
+      'src/visible.rs': 'pub fn pick2() -> u32 { 2 }\npub fn pick4() -> u32 { 2 }\n',
+      'src/secret.rs': 'fn helper9() -> u32 { 1 }\npub fn uses_helper() -> u32 { helper9() }\n',
+      // One file giving one name to a module and a fn.
+      'src/both.rs': 'pub mod gear;\npub fn gear() -> u32 { 1 }\n',
+      'src/both/gear.rs': 'pub fn cog() -> u32 { 2 }\n',
+      // A local fn beside a glob-imported module of its name.
+      'src/cogs.rs': 'pub mod wheel;\n',
+      'src/cogs/wheel.rs': 'pub fn spoke() -> u32 { 3 }\n',
+      'src/mixed.rs': 'pub use crate::cogs::*;\npub fn wheel() -> u32 { 4 }\n',
+      'src/decoy.rs':
+        'pub fn gear() -> u32 { 9 }\npub fn cog() -> u32 { 9 }\npub fn wheel() -> u32 { 9 }\npub fn spoke() -> u32 { 9 }\npub fn helper9() -> u32 { 9 }\n',
+      // An inline module's items are not the file's; a barrel republishes neither.
+      'src/inl.rs':
+        'pub mod m {\n    pub fn pick5() -> u32 { 1 }\n    fn pick6() -> u32 { 1 }\n}\n',
+      'src/vis5.rs': 'pub fn pick5() -> u32 { 2 }\npub fn pick6() -> u32 { 2 }\n',
+      'src/bar5.rs': 'pub use crate::inl::*;\npub use crate::vis5::*;\npub use crate::secret::*;\n',
       'src/lib.rs': `pub mod a;
 pub mod cyc;
 pub mod text;
@@ -2880,6 +2901,16 @@ pub mod extuser;
 pub mod p;
 pub mod q;
 pub mod users;
+pub mod vis;
+pub mod visible;
+pub mod secret;
+pub mod both;
+pub mod cogs;
+pub mod mixed;
+pub mod decoy;
+pub mod inl;
+pub mod vis5;
+pub mod bar5;
 pub use crate::a::named_fn;
 pub use crate::a::Widget as Gadget;
 `,
@@ -2896,6 +2927,40 @@ pub fn via_alias_type() -> u32 { let g = Gadget; g.spin() }
 pub fn via_crate_glob() -> u32 { crated_fn() }
 pub fn via_cycle_right() -> u32 { right_fn() }
 pub fn via_cycle_left() -> u32 { left_fn() }
+
+pub mod restricted {
+    use crate::vis::inner::*;
+    use crate::vis::inner2::*;
+    use crate::visible::*;
+    pub fn via_pub_super() -> u32 { pick2() }
+    pub fn via_pub_in() -> u32 { pick4() }
+}
+pub mod private_only {
+    use crate::secret::*;
+    pub fn via_private_only() -> u32 { helper9() }
+    pub fn via_private_barrel() -> u32 {
+        use crate::bar5::helper9;
+        helper9()
+    }
+}
+pub mod same_file {
+    pub fn named_same_file() -> u32 {
+        use crate::both::gear;
+        gear() + gear::cog()
+    }
+    pub fn glob_same_file() -> u32 {
+        use crate::both::*;
+        gear() + gear::cog()
+    }
+    pub fn local_and_glob() -> u32 {
+        use crate::mixed::*;
+        wheel() + wheel::spoke()
+    }
+}
+pub mod inline_barrel {
+    use crate::bar5::*;
+    pub fn via_inline_barrel() -> u32 { pick5() + pick6() }
+}
 
 pub mod globbed {
     use crate::a::*;
@@ -3007,6 +3072,9 @@ pub mod shadowing {
     ['via_named_barrel_glob', 'src/funcs.rs:tools'],
     ['via_barrel_chain', 'src/funcs.rs:tools'],
     ['via_level', 'src/levels/ctor.rs:Level'],
+    ['parent_sees', 'src/vis/inner.rs:pick2'],
+    ['via_pub_super', 'src/visible.rs:pick2'],
+    ['via_pub_in', 'src/visible.rs:pick4'],
   ])('%s resolves to %s', (source, target) => {
     expect(targetsOf(source)).toEqual([target]);
   });
@@ -3016,6 +3084,22 @@ pub mod shadowing {
     '%s calls both the fn and the module behind one re-exported name',
     (source) => {
       expect(targetsOf(source)).toEqual(['src/funcs.rs:tools', 'src/kinds/tools.rs:inner_tool']);
+    },
+  );
+
+  it.each([
+    ['named_same_file', ['src/both.rs:gear', 'src/both/gear.rs:cog']],
+    ['glob_same_file', ['src/both.rs:gear', 'src/both/gear.rs:cog']],
+    ['local_and_glob', ['src/cogs/wheel.rs:spoke', 'src/mixed.rs:wheel']],
+    ['via_inline_barrel', ['src/vis5.rs:pick5', 'src/vis5.rs:pick6']],
+  ])('%s binds every namespace of the name it imports', (source, targets) => {
+    expect(targetsOf(source)).toEqual(targets);
+  });
+
+  it.each(['via_private_only', 'via_private_barrel'])(
+    '%s does not import a private item through a glob outside its module',
+    (source) => {
+      expect(targetsOf(source)).not.toContain('src/secret.rs:helper9');
     },
   );
 

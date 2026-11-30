@@ -20,6 +20,7 @@ export {
 } from './simple-hooks.js';
 export {
   resolveRustImportTarget,
+  rustModuleItemsNamed,
   rustWildcardNames,
   type RustResolveContext,
 } from './import-target.js';

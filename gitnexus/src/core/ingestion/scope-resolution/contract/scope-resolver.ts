@@ -1070,14 +1070,26 @@ export interface ScopeResolver {
    * for the binding-scope collisions `exclusiveWildcardReexports` refuses: two
    * wildcard bindings of one name in one scope collide only within a shared
    * namespace (Rust's types, values and macros), and a declaration the
-   * importer cannot see (`[]`) takes no part. Omitted, every declaration is
-   * visible and shares one namespace. Forwarded to
+   * importer cannot see (`[]`) is not brought in by a wildcard, so it takes no
+   * part. Omitted, every declaration is visible and shares one namespace.
+   * Forwarded to
    * `FinalizeHooks.wildcardCollisionNamespaces`.
    */
   readonly wildcardCollisionNamespaces?: (
     def: SymbolDefinition,
     importingFile: string,
   ) => readonly string[];
+
+  /**
+   * The declarations the module scope publishes under `name` by itself, one
+   * per namespace it keeps apart (Rust's `pub mod x;` beside `pub fn x()`).
+   * Forwarded to `FinalizeHooks.moduleItemsNamed`.
+   */
+  readonly moduleItemsNamed?: (
+    targetModuleScope: ScopeId,
+    name: string,
+    parsedFiles: readonly ParsedFile[],
+  ) => readonly SymbolDefinition[];
 
   /**
    * A named import or named re-export can only bind to a MODULE-LEVEL
