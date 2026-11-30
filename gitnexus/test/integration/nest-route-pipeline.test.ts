@@ -481,7 +481,22 @@ describe('NestJS routes inherited from a base file written on one line', () => {
   // The sources are written here and not kept as fixture files, so the shape
   // under test sits next to its assertions. On one line a method is told from
   // its neighbours by its column only.
+  const redeclared = [
+    "@Get('distinct') action(@Res() res: any, extra: unknown) { res.json({ stale: 1 }); }",
+    'action(@Res() res: any) { res.json({ active: 1 }); }',
+    "@Get('collapsed') tie(@Res() res: any) { res.json({ oldTie: 1 }); }",
+    'tie(@Res() res: any) { res.json({ newTie: 1 }); }',
+  ].join('\n');
   const SOURCES: Record<string, string> = {
+    'src/direct-duplicates.ts': [
+      "import { Controller, Get, Res } from '@nestjs/common';",
+      `@Controller('direct-duplicates') export class DirectDuplicates { ${redeclared} }`,
+    ].join('\n'),
+    'src/local-duplicates.ts': [
+      "import { Controller, Get, Res } from '@nestjs/common';",
+      `class LocalDuplicates { ${redeclared} }`,
+      "@Controller('local-duplicates') export class LocalChild extends LocalDuplicates {}",
+    ].join('\n'),
     'src/numbered-base.ts': [
       "import { Get, Res } from '@nestjs/common';",
       'export class NumberedBase {',
@@ -674,6 +689,18 @@ describe('NestJS routes inherited from a base file written on one line', () => {
   it('links each literal method to its own declaration when several classes use the key', () => {
     expect(handlingMethods(result, '/local/winning')).toEqual(['LocalBase.2']);
     expect(handlingMethods(result, '/direct/winning')).toEqual(['Direct.2']);
+  });
+
+  it.each([
+    ['direct-duplicates', 'DirectDuplicates'],
+    ['local-duplicates', 'LocalDuplicates'],
+  ])('points %s routes at the final implementation of a decorated property', (prefix, owner) => {
+    const distinct = `/${prefix}/distinct`;
+    expect(route(distinct)).toEqual({ handledBy: [`${owner}.action`], responseKeys: ['active'] });
+    expect(result.graph.getNode(`Route:GET ${distinct}`)?.properties.handlerSymbolId).toMatch(
+      /action#1$/,
+    );
+    expect(route(`/${prefix}/collapsed`)).toEqual({ handledBy: [], responseKeys: ['newTie'] });
   });
 
   it('inherits only a module binding visible at the nested controller', () => {
