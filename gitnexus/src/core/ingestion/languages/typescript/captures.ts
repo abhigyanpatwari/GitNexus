@@ -983,7 +983,6 @@ export function emitTsScopeCaptures(
   // compound-receiver resolver's Case 3b then walks that path when the
   // destructured local is used as a receiver (e.g. `address.save()`).
   synthesizeDestructuringBindings(tree.rootNode, out);
-  const declaredCastSites = synthesizeWrappedConstructorBindings(tree.rootNode, out);
   synthesizeForOfMapTupleBindings(tree.rootNode, out);
   synthesizeTsInheritanceReferences(tree.rootNode, out);
   const callableFlows = synthesizeCallableFlowCaptures(tree.rootNode, TS_CALLABLE_CAPTURE_OPTIONS);
@@ -1052,6 +1051,7 @@ export function emitTsScopeCaptures(
   synthesizeCjsModuleExports(tree.rootNode, filePath, out, localImports);
 
   recordConditionalEsmExports(filePath, exportEvidence?.conditionalEsmExports, out);
+  const declaredCastSites = synthesizeWrappedConstructorBindings(tree.rootNode, out);
   return preferDeclaredTypesInConstructorCasts(out, declaredCastSites);
 }
 
@@ -1365,11 +1365,13 @@ const ASSERTION_TARGET_TYPES: ReadonlySet<string> = new Set([
  */
 function synthesizeWrappedConstructorBindings(root: SyntaxNode, out: CaptureMatch[]): Set<string> {
   const additions: CaptureMatch[] = [];
+  const wrappedNames = new Set<string>();
   const declaredCastSites = new Set<string>();
   for (const node of root.descendantsOfType('variable_declarator')) {
     const nameNode = node.childForFieldName('name');
     const wrapped = nameNode?.type === 'identifier' ? peelConstructorWrappers(node) : null;
     if (nameNode === null || wrapped === null) continue;
+    wrappedNames.add(canonicalTypeScriptName(nameNode.text));
     const { stack, constructorNode, outermostAs } = wrapped;
     const queryBound =
       constructorNode.type === 'identifier' && QUERY_BOUND_WRAPPER_STACKS.has(stack.join('>'));
@@ -1393,7 +1395,7 @@ function synthesizeWrappedConstructorBindings(root: SyntaxNode, out: CaptureMatc
       declaredCastSites.add(sourceRangeKey(nodeToCapture('@type-binding.name', nameNode).range));
     }
   }
-  insertInSourceOrder(out, additions);
+  mergeWrappedBindings(out, additions, wrappedNames);
   return declaredCastSites;
 }
 
@@ -1467,44 +1469,38 @@ function typeBindingMatch(
   };
 }
 
-/** Earliest start of any capture in `match`, as a comparable [line, col]. */
-function matchStart(match: CaptureMatch): readonly [number, number] {
-  let line = Number.POSITIVE_INFINITY;
-  let col = Number.POSITIVE_INFINITY;
-  for (const capture of Object.values(match)) {
-    if (capture === undefined) continue;
-    const { startLine, startCol } = capture.range;
-    if (startLine < line || (startLine === line && startCol < col)) {
-      line = startLine;
-      col = startCol;
-    }
-  }
-  return [line, col];
-}
-
-function startsBefore(a: readonly [number, number], b: readonly [number, number]): boolean {
-  return a[0] < b[0] || (a[0] === b[0] && a[1] < b[1]);
-}
-
 /**
- * Insert source-ordered `additions` into `out`, each ahead of the first
- * existing match that starts after it, leaving the relative order of the
- * existing matches unchanged.
+ * The extractor takes the last equally strong binding for each name. Query
+ * matches and independently synthesized matches can arrive in different
+ * orders, so sort the competing bindings by their identifier positions.
  */
-function insertInSourceOrder(out: CaptureMatch[], additions: readonly CaptureMatch[]): void {
-  if (additions.length === 0) return;
-  const merged: CaptureMatch[] = [];
-  let next = 0;
-  for (const match of out) {
-    const start = matchStart(match);
-    while (next < additions.length && startsBefore(matchStart(additions[next]), start)) {
-      merged.push(additions[next++]);
-    }
-    merged.push(match);
+function mergeWrappedBindings(
+  out: CaptureMatch[],
+  additions: readonly CaptureMatch[],
+  wrappedNames: ReadonlySet<string>,
+): void {
+  if (wrappedNames.size === 0) return;
+  for (const addition of additions) out.push(addition);
+
+  const slots: number[] = [];
+  const bindings: CaptureMatch[] = [];
+  for (const [index, match] of out.entries()) {
+    const name = match['@type-binding.name'];
+    if (
+      !name ||
+      !match['@type-binding.type'] ||
+      !wrappedNames.has(canonicalTypeScriptName(name.text))
+    )
+      continue;
+    slots.push(index);
+    bindings.push(match);
   }
-  while (next < additions.length) merged.push(additions[next++]);
-  out.length = 0;
-  for (const match of merged) out.push(match);
+  bindings.sort((left, right) => {
+    const a = left['@type-binding.name'].range;
+    const b = right['@type-binding.name'].range;
+    return a.startLine - b.startLine || a.startCol - b.startCol;
+  });
+  for (const [i, slot] of slots.entries()) out[slot] = bindings[i];
 }
 
 /**
