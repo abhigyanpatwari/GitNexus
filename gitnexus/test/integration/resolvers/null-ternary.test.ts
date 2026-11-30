@@ -6,6 +6,8 @@
  * identifier arms.
  *
  * A call arm keeps the overload the call selects, as `const r = parse(1)` does.
+ * A `let` or `var` call arm is not bound: only a constant keeps the selected
+ * overload, so a binding there would fall back to the first overload.
  *
  * `undefined` is not treated as nullish: it is an ordinary name, and a
  * parameter or local named `undefined` can hold another receiver. Those arms,
@@ -43,12 +45,13 @@ export function makeSvc(): Svc { return new Svc(); }
 
 export function ctorOrNull(c: boolean) { const s = c ? new Svc() : null; s?.ping(); }
 export function nullOrCtor(c: boolean) { const s = c ? null : new Svc(); s?.ping(); }
-export function callOrNull(c: boolean) { let s = c ? makeSvc() : null; s?.ping(); }
+export function callOrNull(c: boolean) { const s = c ? makeSvc() : null; s?.ping(); }
 export function nullOrMemberCall(c: boolean, x: Svc) { const s = c ? null : x.next(); s?.ping(); }
 export function identOrNull(c: boolean, x: Svc) { var s = c ? x : null; s?.ping(); }
 
 export function numberOverloadOrNull(c: boolean) { const r = c ? parse(1) : null; r?.m(); }
 export function nullOrStringOverload(c: boolean) { const r = c ? null : parse('x'); r?.m(); }
+export function mutableNumberOverloadOrNull(c: boolean) { let r = c ? parse(1) : null; r?.m(); }
 
 export function ctorOrUndefined(c: boolean) { const s = c ? new Svc() : undefined; s?.ping(); }
 export function shadowedUndefined(c: boolean, undefined: Other) {
@@ -141,5 +144,9 @@ describe('TypeScript null ternary call arms keep the selected overload', () => {
 
   it("parse('x') beside null selects parse(s: string): A", () => {
     expect(mOwners('nullOrStringOverload')).toEqual([expect.stringContaining('A.m')]);
+  });
+
+  it('a let parse(1) beside null never links the first overload A.m', () => {
+    expect(mOwners('mutableNumberOverloadOrNull').some((id) => id.includes('A.m'))).toBe(false);
   });
 });

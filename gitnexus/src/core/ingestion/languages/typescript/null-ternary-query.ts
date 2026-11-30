@@ -7,6 +7,11 @@
  * the value arm's binding holds. Two value arms do not establish one receiver
  * type, so they are not matched.
  *
+ * A call arm binds only in a `const`: the returned type belongs to the selected
+ * overload, and the overload-aware call-result capture covers only a constant.
+ * A `let` or `var` call arm is not matched, so it cannot fall back to the first
+ * overload.
+ *
  * Only `null`, never `undefined`: `null` is a reserved literal, while
  * `undefined` is an ordinary name that a parameter, declaration, import or
  * class can bind, and then the arm may hold another receiver.
@@ -18,28 +23,31 @@ export function nullTernaryQuery(): string {
       `(new_expression
       constructor: [(identifier) (member_expression)] @type-binding.type)`,
       'constructor',
+      false,
     ],
     [
       `(call_expression
       function: [(identifier) (member_expression)] @type-binding.type)`,
       'alias',
+      true,
     ],
-    ['(identifier) @type-binding.type', 'alias'],
+    ['(identifier) @type-binding.type', 'alias', false],
   ] as const;
   return arms
-    .flatMap(([value, anchor]) =>
+    .flatMap(([value, anchor, constOnly]) =>
       [
         [value, nullArm],
         [nullArm, value],
-      ].map(
-        ([consequence, alternative]) => `
-(variable_declarator
+      ].map(([consequence, alternative]) => {
+        const declarator = `(variable_declarator
   name: (identifier) @type-binding.name
   value: (ternary_expression
     consequence: ${consequence}
-    alternative: ${alternative})) @type-binding.${anchor}
-`,
-      ),
+    alternative: ${alternative})) @type-binding.${anchor}`;
+        return constOnly
+          ? `\n(lexical_declaration\n  kind: "const"\n  ${declarator})\n`
+          : `\n${declarator}\n`;
+      }),
     )
     .join('');
 }
