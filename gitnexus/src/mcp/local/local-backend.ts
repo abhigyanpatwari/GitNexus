@@ -1255,8 +1255,44 @@ async function callableValueReferenceBoundaries(
   };
 }
 
+export function reindexCheckoutKey(value: string): string {
+  const canonical = canonicalizePath(value);
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
+// Match the stable UTF-16 path order used for registry IDs. The reindex endpoint
+// needs this order even for a one-row response, so avoid repeated whole-path comparisons.
+function orderReindexRegistrations(entries: DiscoveredRegistryEntry[]): DiscoveredRegistryEntry[] {
+  const keyed = entries.map((entry) => ({ entry, path: path.resolve(entry.path) }));
+  const ordered: DiscoveredRegistryEntry[] = [];
+  const stack = [{ rows: keyed, byte: 0 }];
+  while (stack.length) {
+    const { rows, byte } = stack.pop()!;
+    if (rows.length < 2 || byte < 0) {
+      for (const row of rows) ordered.push(row.entry);
+      continue;
+    }
+    const buckets = new Map<number, typeof keyed>();
+    for (const row of rows) {
+      const position = Math.floor(byte / 2);
+      const code = row.path.charCodeAt(position);
+      const digit = position === row.path.length ? -1 : byte % 2 ? code & 255 : code >>> 8;
+      const bucket = buckets.get(digit);
+      if (bucket) bucket.push(row);
+      else buckets.set(digit, [row]);
+    }
+    // At most 256 byte values and one end marker. Pop the smallest first.
+    for (const digit of [...buckets.keys()].sort((a, b) => b - a)) {
+      stack.push({ rows: buckets.get(digit)!, byte: digit < 0 ? -1 : byte + 1 });
+    }
+  }
+  return ordered;
+}
+
 /** Per-call extras the MCP server hands to {@link LocalBackend.callTool}. */
 export interface McpToolCallContext {
+  /** The validated, request-scoped list used by the eval server to select this checkout. */
+  reindexTargets?: ReadonlyArray<Pick<RepoListing, 'name' | 'path'>>;
   /** `refresh_index` progress, as the analyze worker reports it (percent 0-100). */
   onProgress?: (percent: number, message: string) => void;
 }
@@ -2164,6 +2200,7 @@ export class LocalBackend {
    */
   private async refreshRepos(
     discovery?: DiscoveryMetadataCache,
+    reindexOrder = false,
   ): Promise<Map<string, DiscoveryHandle>> {
     const sequence = ++this.registryRefreshSequence;
     const entries: DiscoveredRegistryEntry[] = discovery
@@ -2190,11 +2227,13 @@ export class LocalBackend {
     // each path-derived suffix become a pure function of the resolved-path set,
     // not of iteration order, so a memorized id can't drift to a different
     // clone after a registry reorder (#2067 follow-up).
-    const ordered = [...entries].sort((a, b) => {
-      const ra = path.resolve(a.path);
-      const rb = path.resolve(b.path);
-      return ra < rb ? -1 : ra > rb ? 1 : 0;
-    });
+    const ordered = reindexOrder
+      ? orderReindexRegistrations(entries)
+      : [...entries].sort((a, b) => {
+          const ra = path.resolve(a.path);
+          const rb = path.resolve(b.path);
+          return ra < rb ? -1 : ra > rb ? 1 : 0;
+        });
 
     for (const entry of ordered) {
       // path.resolve (not canonicalizePath) matches the pre-#2054 collision
@@ -2382,7 +2421,11 @@ export class LocalBackend {
   async selectToolRepository(
     repoParam?: string,
     branch?: string,
-    options: { allowCwdDefault?: boolean; refreshRegistry?: boolean } = {},
+    options: {
+      allowCwdDefault?: boolean;
+      refreshRegistry?: boolean;
+      reindexTargets?: McpToolCallContext['reindexTargets'];
+    } = {},
   ): Promise<RepoHandle> {
     const allowCwdDefault = options.allowCwdDefault === true;
     const mayRefresh = options.refreshRegistry !== false;
@@ -2396,9 +2439,14 @@ export class LocalBackend {
       refreshed = true;
     }
 
+    const lookup = options.reindexTargets
+      ? this.reindexLookups.get(options.reindexTargets)
+      : undefined;
     let result: RepoHandle | null;
     try {
-      result = this.resolveRepoFromCache(repoParam, allowCwdDefault);
+      const fromReindex =
+        repoParam && lookup?.snapshot === this.repos ? lookup.resolve(repoParam) : undefined;
+      result = fromReindex ?? this.resolveRepoFromCache(repoParam, allowCwdDefault);
     } catch (err) {
       if (!(err instanceof RegistryAmbiguousTargetError)) throw err;
       if (!mayRefresh || refreshed) throw err;
@@ -2424,7 +2472,10 @@ export class LocalBackend {
       // (repo, cwd) pair on stderr. We do not fail or refuse to
       // serve — the index is still the best answer we have — but
       // the operator/agent has to know the answer may be stale.
-      this.maybeWarnSiblingDrift(result).catch(() => {
+      this.maybeWarnSiblingDrift(
+        result,
+        lookup?.snapshot === this.repos ? lookup.cwdMatches : undefined,
+      ).catch(() => {
         /* best-effort; never throw from resolveRepo */
       });
       const repo = { ...(await this.applyBranchScope(this.followSharedGraph(result), branch)) };
@@ -2895,6 +2946,42 @@ export class LocalBackend {
     return (await this.discoverRepos(visible)).repositories;
   }
 
+  // Only arrays issued by this backend can identify a registry snapshot.
+  private readonly reindexLookups = new WeakMap<
+    NonNullable<McpToolCallContext['reindexTargets']>,
+    {
+      snapshot: Map<string, DiscoveryHandle>;
+      resolve: (checkout: string) => RepoHandle | undefined;
+      cwdMatches: Map<string, ReturnType<typeof checkCwdMatch>>;
+    }
+  >();
+
+  /** Refresh routing before selecting a checkout, without formatting display-only sibling lists. */
+  async listReindexTargets(): Promise<Array<Pick<RepoListing, 'name' | 'path'>>> {
+    const snapshot = await this.refreshRepos(this.discoveryMetadata, true);
+    const targets = Array.from(snapshot.values(), ({ name, repoPath }) => ({
+      name,
+      path: repoPath,
+    }));
+    let byPath: Map<string, RepoHandle> | undefined;
+    this.reindexLookups.set(targets, {
+      snapshot,
+      cwdMatches: new Map(),
+      resolve: (checkout) => {
+        if (!path.isAbsolute(checkout)) return undefined;
+        if (!byPath) {
+          byPath = new Map();
+          for (const handle of snapshot.values()) {
+            const key = reindexCheckoutKey(handle.repoPath);
+            if (!byPath.has(key)) byPath.set(key, handle);
+          }
+        }
+        return byPath.get(reindexCheckoutKey(checkout));
+      },
+    });
+    return targets;
+  }
+
   private async discoverRepos(
     visible?: (repoPath: string) => boolean,
     page?: { limit: number; offset: number },
@@ -3047,7 +3134,10 @@ export class LocalBackend {
    * result is cached so subsequent `resolveRepo()` calls don't
    * re-shell-out to git.
    */
-  private async maybeWarnSiblingDrift(handle: RepoHandle): Promise<void> {
+  private async maybeWarnSiblingDrift(
+    handle: RepoHandle,
+    cwdMatches?: Map<string, ReturnType<typeof checkCwdMatch>>,
+  ): Promise<void> {
     if (!handle.remoteUrl) return;
     let cwd: string;
     try {
@@ -3063,7 +3153,12 @@ export class LocalBackend {
     const cacheKey = `${handle.id}|${cwd}`;
     if (this.warnedSiblingDrift.has(cacheKey)) return;
 
-    const match = await checkCwdMatch(cwd);
+    let pending = cwdMatches?.get(cwd);
+    if (!pending) {
+      pending = checkCwdMatch(cwd);
+      cwdMatches?.set(cwd, pending);
+    }
+    const match = await pending;
     if (
       match.match !== 'sibling-by-remote' ||
       !match.entry ||
@@ -3268,6 +3363,7 @@ export class LocalBackend {
       p.repo as string | undefined,
       p.branch as string | undefined,
       {
+        reindexTargets: method === MCP_REFRESH_TOOL ? context.reindexTargets : undefined,
         allowCwdDefault:
           method === MCP_REFRESH_TOOL
             ? false
@@ -3325,7 +3421,8 @@ export class LocalBackend {
       case 'grep':
         return this.withToolStaleness(repo, await this.grep(repo, p));
       case MCP_REFRESH_TOOL:
-        return this.refreshIndex(repo, p, context);
+        // The long-running worker needs only the progress callback, not the selection snapshot.
+        return this.refreshIndex(repo, p, { onProgress: context.onProgress });
       default:
         throw new Error(`Unknown tool: ${method}`);
     }
