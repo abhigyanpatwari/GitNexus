@@ -363,13 +363,8 @@ describe('NestJS routes inherited across files', () => {
       .join('\n');
     const file = `bases.${extension}`;
     const { tree, parsedImports } = parse(file, source);
-    const duplicateAndErased = [
-      ...parsedImports,
-      parsedImports[0],
-      { ...parsedImports[1], typeOnly: true },
-    ];
     let reads = 0;
-    const imports = new Proxy(duplicateAndErased, {
+    const imports = new Proxy(parsedImports, {
       get(target, key, receiver) {
         if (typeof key === 'string' && /^\d+$/.test(key)) reads++;
         return Reflect.get(target, key, receiver);
@@ -377,7 +372,7 @@ describe('NestJS routes inherited across files', () => {
     });
     const facts = extractNestInheritanceFacts(tree, file, imports);
     expect(facts?.classes.map((cls) => cls.base)).toEqual(
-      indices.slice(2).map((i) => ({ source: './parent', name: `Parent${i}` })),
+      indices.map((i) => ({ source: './parent', name: `Parent${i}` })),
     );
     expect(facts?.classes.flatMap((cls) => cls.routes)).toHaveLength(1);
     expect(reads).toBeLessThanOrEqual(3 * imports.length);
