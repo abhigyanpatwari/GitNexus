@@ -1,5 +1,5 @@
 /** Real filesystem, graph and native FTS coverage for unchanged dirty analysis. */
-import { execSync } from 'node:child_process';
+import { execFileSync, execSync } from 'node:child_process';
 import { writeFile, readFile, rm } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, it, expect, vi } from 'vitest';
@@ -18,8 +18,8 @@ describe('unchanged dirty snapshot analysis', () => {
     const repo = await setupMiniRepo();
     vi.stubEnv('GITNEXUS_SHARED_STORE', 'off');
     try {
-      const git = (command: string) =>
-        execSync(`git ${command}`, { cwd: repo.dbPath, encoding: 'utf8', stdio: 'pipe' }).trim();
+      const git = (...args: string[]) =>
+        execFileSync('git', args, { cwd: repo.dbPath, encoding: 'utf8', stdio: 'pipe' }).trim();
       const ignore = path.join(repo.dbPath, '.gitnexusignore');
       await writeFile(path.join(repo.dbPath, '.git', 'info', 'exclude'), '.gitnexusignore\n', {
         flag: 'a',
@@ -48,7 +48,7 @@ describe('unchanged dirty snapshot analysis', () => {
       await analyze();
       expect(await indexedFiles()).toEqual([{ filePath: file }]);
       expect((await analyze()).alreadyUpToDate).toBe(true);
-      const head = git('rev-parse HEAD');
+      const head = git('rev-parse', 'HEAD');
       // The first run after upgrading must also refresh a stale existing index.
       const prior = (await loadMeta(storagePath))!;
       await saveMeta(storagePath, {
@@ -57,7 +57,7 @@ describe('unchanged dirty snapshot analysis', () => {
       });
 
       await writeFile(ignore, `${file}\n`);
-      expect(git('status --porcelain')).toBe('');
+      expect(git('status', '--porcelain')).toBe('');
       expect(await drift()).toMatchObject({ kind: 'drifted', deleted: [file] });
       expect((await analyze()).alreadyUpToDate).not.toBe(true);
       expect(await indexedFiles()).toEqual([]);
@@ -65,14 +65,14 @@ describe('unchanged dirty snapshot analysis', () => {
       expect((await analyze()).alreadyUpToDate).toBe(true);
 
       await rm(ignore);
-      expect(git('status --porcelain')).toBe('');
+      expect(git('status', '--porcelain')).toBe('');
       expect(await drift()).toMatchObject({ kind: 'drifted', added: [file] });
       expect((await analyze()).alreadyUpToDate).not.toBe(true);
       expect(await indexedFiles()).toEqual([{ filePath: file }]);
       expect(await drift()).toMatchObject({ kind: 'current' });
       await writeFile(ignore, '# Does not change the set of indexed files\n');
       expect((await analyze()).alreadyUpToDate).toBe(true);
-      expect(git('rev-parse HEAD')).toBe(head);
+      expect(git('rev-parse', 'HEAD')).toBe(head);
     } finally {
       await repo.cleanup();
     }
