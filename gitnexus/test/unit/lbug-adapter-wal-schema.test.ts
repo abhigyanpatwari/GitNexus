@@ -13,9 +13,19 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import path from 'node:path';
-import { STORAGE_VERSION_MISMATCH_SUGGESTION } from '../../src/core/lbug/lbug-config.js';
+import {
+  STORAGE_VERSION_MISMATCH_SUGGESTION,
+  withWritableRecoveryPoolContext,
+} from '../../src/core/lbug/lbug-config.js';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+
+const poolRemedyMocks = {
+  readBufferPoolExhaustionRemedy: () => undefined,
+  withReadBufferPoolRemedy: (err: unknown) => err,
+  keepPoolErrorAsIs: (err: unknown) => err,
+  withWritableRecoveryPoolContext,
+};
 
 const makeOpenMock = () =>
   vi.fn(async () => ({
@@ -190,9 +200,7 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
     vi.doMock('fs/promises', () => makeFsMock(dbPath));
     vi.doMock('../../src/core/lbug/schema.js', schemaMockFactory);
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
-      readBufferPoolExhaustionRemedy: () => undefined,
-      withReadBufferPoolRemedy: (err: unknown) => err,
-      keepPoolErrorAsIs: (err: unknown) => err,
+      ...poolRemedyMocks,
       openLbugConnection: vi.fn(async () => ({ db, conn })),
       closeLbugConnection: vi.fn(async () => {}),
       isDbBusyError: vi.fn(() => false),
@@ -251,9 +259,7 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
     vi.doMock('fs/promises', () => makeFsMock(dbPath));
     vi.doMock('../../src/core/lbug/schema.js', schemaMockFactory);
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
-      readBufferPoolExhaustionRemedy: () => undefined,
-      withReadBufferPoolRemedy: (err: unknown) => err,
-      keepPoolErrorAsIs: (err: unknown) => err,
+      ...poolRemedyMocks,
       openLbugConnection: vi.fn(async () => ({ db, conn })),
       closeLbugConnection: vi.fn(async () => {}),
       isDbBusyError: vi.fn(() => false),
@@ -315,9 +321,7 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
     vi.doMock('fs/promises', () => fsMock);
     vi.doMock('../../src/core/lbug/schema.js', schemaMockFactory);
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
-      readBufferPoolExhaustionRemedy: () => undefined,
-      withReadBufferPoolRemedy: (err: unknown) => err,
-      keepPoolErrorAsIs: (err: unknown) => err,
+      ...poolRemedyMocks,
       openLbugConnection: openLbugConnectionMock,
       closeLbugConnection: async (handle: { conn: typeof firstConn; db: typeof firstDb }) => {
         await handle.conn.close();
@@ -376,9 +380,7 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
     vi.doMock('fs/promises', () => makeFsMock(dbPath));
     vi.doMock('../../src/core/lbug/schema.js', schemaMockFactory);
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
-      readBufferPoolExhaustionRemedy: () => undefined,
-      withReadBufferPoolRemedy: (err: unknown) => err,
-      keepPoolErrorAsIs: (err: unknown) => err,
+      ...poolRemedyMocks,
       openLbugConnection: openLbugConnectionMock,
       closeLbugConnection: vi.fn(async () => {}),
       isDbBusyError: vi.fn(() => false),
@@ -563,9 +565,7 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
     vi.doMock('fs/promises', () => fsMock);
     vi.doMock('../../src/core/lbug/schema.js', schemaMockFactory);
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
-      readBufferPoolExhaustionRemedy: () => undefined,
-      withReadBufferPoolRemedy: (err: unknown) => err,
-      keepPoolErrorAsIs: (err: unknown) => err,
+      ...poolRemedyMocks,
       openLbugConnection: openLbugConnectionMock,
       closeLbugConnection: async (handle: { conn: typeof readOnlyConn; db: typeof readOnlyDb }) => {
         await handle.conn.close();
@@ -623,9 +623,7 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
     vi.doMock('fs/promises', () => makeFsMock(dbPath));
     vi.doMock('../../src/core/lbug/schema.js', schemaMockFactory);
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
-      readBufferPoolExhaustionRemedy: () => undefined,
-      withReadBufferPoolRemedy: (err: unknown) => err,
-      keepPoolErrorAsIs: (err: unknown) => err,
+      ...poolRemedyMocks,
       openLbugConnection: vi.fn(async () => ({ db, conn })),
       closeLbugConnection: vi.fn(async () => {}),
       isDbBusyError: vi.fn(() => false),
@@ -754,9 +752,7 @@ describe('Symmetric WAL-size gate during missing-shadow recovery (PR #1747 D2)',
     vi.doMock('fs/promises', () => fsMock);
     vi.doMock('../../src/core/lbug/schema.js', schemaMockFactory);
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
-      readBufferPoolExhaustionRemedy: () => undefined,
-      withReadBufferPoolRemedy: (err: unknown) => err,
-      keepPoolErrorAsIs: (err: unknown) => err,
+      ...poolRemedyMocks,
       openLbugConnection: openLbugConnectionMock,
       closeLbugConnection: async (handle: { conn: typeof firstConn; db: typeof firstDb }) => {
         await handle.conn.close();
