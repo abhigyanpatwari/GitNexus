@@ -21,7 +21,12 @@
  *   overload of a standard operator counts when the importer uses its token
  *   and has an operand of one of its types: a name it reaches, a literal's
  *   default type, or the declared type of a top-level function or variable
- *   it names.
+ *   it names. An overload that takes any operand (parameters typed only by
+ *   its generic parameters, `Self`, `some`/`any` or a protocol of its file;
+ *   at the top level or in an extension of a type its file does not declare
+ *   as a struct, class, enum or actor) counts when the
+ *   importer uses its token, and every overload of a token counts when the
+ *   importer applies the token only to members' results.
  *
  * The first property sees only uses that leave a resolved edge; the second
  * also sees many that leave none (enum cases, implicit statics, operators,
@@ -263,19 +268,67 @@ function operandTypesOf(fn: SyntaxNode): Set<string> {
   return types;
 }
 
+/** Whether an operator function takes any operand: every type its
+ *  parameters write is one of its generic parameters, `Self`, a protocol the
+ *  file declares, or under `some`/`any`, with no wrapper sugar. */
+function takesAnyOperand(fn: SyntaxNode, protocols: ReadonlySet<string>): boolean {
+  const open = new Set(['Self', ...protocols]);
+  for (const clause of fn.namedChildren)
+    if (clause?.type === 'type_parameters')
+      for (const parameter of clause.namedChildren) {
+        const name = parameter?.namedChildren.find((child) => child?.type === 'type_identifier');
+        if (name) open.add(strip(name.text));
+      }
+  const pending = fn.namedChildren.filter(
+    (child): child is SyntaxNode => child?.type === 'parameter',
+  );
+  while (pending.length > 0) {
+    const next = pending.pop()!;
+    if (next.type === 'opaque_type' || next.type === 'existential_type') continue;
+    if (['array_type', 'dictionary_type', 'optional_type'].includes(next.type)) return false;
+    if (next.type === 'type_identifier' && !open.has(strip(next.text))) return false;
+    for (const child of next.namedChildren) if (child !== null) pending.push(child);
+  }
+  return true;
+}
+
 /** Names a file declares: `named` (reached by writing the name anywhere),
- *  `implicit` (statics and enum cases, reached as `.name`), `ops`. */
+ *  `implicit` (statics and enum cases, reached as `.name`), `ops`, and
+ *  `anyOps` (standard operators overloaded for any operand). */
 function declaredNames(source: string) {
   const named = new Set<string>();
   const implicit = new Set<string>();
   const ops = new Set<string>();
+  const anyOps = new Set<string>();
+  const topLevel = parse(source).namedChildren.filter(
+    (child): child is SyntaxNode => child !== null,
+  );
+  const nameOf = (decl: SyntaxNode) => strip(decl.childForFieldName('name')?.text ?? '');
+  const protocols = new Set(
+    topLevel.filter((decl) => decl.type === 'protocol_declaration').map(nameOf),
+  );
+  // Types the file declares, not extends: an extension of any other type
+  // may extend a protocol of another file.
+  const concrete = new Set(
+    topLevel
+      .filter(
+        (decl) =>
+          decl.type === 'class_declaration' &&
+          decl.childForFieldName('declaration_kind')?.type !== 'extension',
+      )
+      .map(nameOf),
+  );
   type Context = 'top' | 'type' | 'extension';
   // Standard-operator overloads: token -> operand types (parameter types
   // and the enclosing type).
   const stdOps = new Map<string, Set<string>>();
-  const stack: { node: SyntaxNode; context: Context; owner?: string; owners?: string[] }[] = parse(
-    source,
-  )
+  const stack: {
+    node: SyntaxNode;
+    context: Context;
+    owner?: string;
+    owners?: string[];
+    extended?: string;
+  }[] = parse(source)
     .namedChildren.filter((child): child is SyntaxNode => child !== null)
     .map((node) => ({ node, context: 'top' as Context }));
   const bindings = (node: SyntaxNode) => {
@@ -289,7 +342,7 @@ function declaredNames(source: string) {
     return out;
   };
   while (stack.length > 0) {
-    const { node, context, owner, owners } = stack.pop()!;
+    const { node, context, owner, owners, extended } = stack.pop()!;
     if (node.type === 'operator_declaration') {
       for (const token of node.children)
         if (token !== null && isOperator(token)) ops.add(operatorText(token));
@@ -328,6 +381,9 @@ function declaredNames(source: string) {
               node: member,
               context: isExtension ? 'extension' : 'type',
               ...(owners.length > 0 ? { owner: owners[0], owners } : {}),
+              ...(isExtension && name !== null
+                ? { extended: strip(name.text.split('<')[0]!.split('.').pop()!.trim()) }
+                : {}),
             });
         break;
       }
@@ -354,6 +410,10 @@ function declaredNames(source: string) {
             for (const o of owners ?? (owner === undefined ? [] : [owner])) types.add(o);
             for (const t of operandTypesOf(node)) types.add(t);
             stdOps.set(token, types);
+            const ownerIsOpen =
+              owner === undefined ||
+              (extended !== undefined && !concrete.has(extended) && !WRAPPERS.has(extended));
+            if (ownerIsOpen && takesAnyOperand(node, protocols)) anyOps.add(token);
           }
         } else memberName(strip(name.text));
         break;
@@ -375,7 +435,61 @@ function declaredNames(source: string) {
         break;
     }
   }
-  return { named, implicit, ops, stdOps };
+  return { named, implicit, ops, stdOps, anyOps };
+}
+
+/** A standard operator's operand the importer has only as a member's
+ *  result: a member access or call (`f.make()`), an implicit member, or a
+ *  local bound to one without a written type. */
+function isMemberResult(node: SyntaxNode | null, locals: ReadonlySet<string>): boolean {
+  if (node === null) return false;
+  if (node.type === 'navigation_expression') return true;
+  if (node.type === 'call_expression')
+    return node.namedChildren[0]?.type === 'navigation_expression';
+  if (node.type === 'prefix_expression') return node.child(0)?.type === '.';
+  return node.type === 'simple_identifier' && locals.has(strip(node.text));
+}
+
+/** The tokens of the standard operators a file applies only to members'
+ *  results. The grammar parses `a + b.c()` as `(a + b).c()`: the right
+ *  operand of an application heading a member access is one too. */
+function memberResultOps(root: SyntaxNode): Set<string> {
+  const locals = new Set<string>();
+  const all: SyntaxNode[] = [];
+  const pending = [root];
+  while (pending.length > 0) {
+    const node = pending.pop()!;
+    all.push(node);
+    for (const child of node.children) if (child !== null) pending.push(child);
+  }
+  for (const node of all)
+    if (
+      node.type === 'property_declaration' &&
+      !node.namedChildren.some((child) => child?.type === 'type_annotation') &&
+      isMemberResult(node.childForFieldName('value'), new Set())
+    )
+      for (const pattern of node.childrenForFieldName('name')) locals.add(strip(pattern.text));
+  const tokens = new Set<string>();
+  for (const node of all) {
+    const token = node.children.find((child) => child !== null && isOperator(child));
+    const text = token ? operatorText(token) : undefined;
+    if (text === undefined || text === '=' || !STANDARD_OPERATORS.has(text)) continue;
+    const operands = node.namedChildren.filter((child): child is SyntaxNode => child !== null);
+    let head: SyntaxNode = node;
+    let headsMember = false;
+    while (
+      head.parent !== null &&
+      ['call_expression', 'navigation_expression'].includes(head.parent.type) &&
+      head.parent.namedChildren[0]?.id === head.id
+    ) {
+      head = head.parent;
+      if (head.type === 'navigation_expression') headsMember = true;
+    }
+    const member = (operand: SyntaxNode, i: number) =>
+      (headsMember && i === operands.length - 1) || isMemberResult(operand, locals);
+    if (operands.length > 0 && operands.every(member)) tokens.add(text);
+  }
+  return tokens;
 }
 
 /** Names a file writes, outside its imports. */
@@ -415,7 +529,7 @@ function writtenNames(source: string) {
     }
     for (const child of node.children) if (child !== null) stack.push(child);
   }
-  return { ids, implicit, ops, literals };
+  return { ids, implicit, ops, literals, memberResultOps: memberResultOps(parse(source)) };
 }
 
 /** The declared types of a file's top-level functions (after `->`) and
@@ -600,6 +714,10 @@ describe.skipIf(!swiftAvailable)('Swift import X narrowing is sound on every fix
                 written.ops.has(op) && intersect(types, operandsOf(importer)).length > 0,
             )
             .map(([op]) => `${op} (operator)`),
+          ...intersect(declared.anyOps, written.ops).map((op) => `${op} (any operand)`),
+          ...[...declared.stdOps.keys()]
+            .filter((op) => written.memberResultOps.has(op))
+            .map((op) => `${op} (member result)`),
         ];
         if (shared.length > 0)
           violations.push(`${pair}: ${shared.sort(compareCodeUnits).join(', ')}`);

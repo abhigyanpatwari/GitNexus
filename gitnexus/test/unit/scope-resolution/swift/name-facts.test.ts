@@ -453,6 +453,102 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
     );
   });
 
+  it.each([
+    ['public func == <T: Shape>(lhs: T, rhs: T) -> Bool { true }', ['==']],
+    ['public func + (lhs: some Shape, rhs: any Shape) -> Int { 0 }', ['+']],
+    [
+      'public protocol Shape {}\nextension Shape {\n    public static func < (l: Self, r: Self) -> Bool { true }\n}',
+      ['<'],
+    ],
+    ['public protocol Shape {}\npublic func == (l: Shape, r: Shape) -> Bool { true }', ['==']],
+    [
+      'extension Equatable {\n    public static func ~= (l: Self, r: Self) -> Bool { true }\n}',
+      ['~='],
+    ],
+    // A type the file does not declare may be a protocol of another file.
+    ['extension Shape {\n    public static func < (l: Self, r: Self) -> Bool { true }\n}', ['<']],
+    // A concrete operand, a wrapper of generic types, or a type's own `Self`
+    // is no open operand.
+    ['public func == <T: Shape>(lhs: T, rhs: Int) -> Bool { true }', []],
+    ['public func == <T>(lhs: [T], rhs: [T]) -> Bool { true }', []],
+    ['public struct V {\n    public static func + (l: Self, r: Self) -> Self { l }\n}', []],
+    [
+      'public struct V {}\nextension V {\n    public static func + (l: Self, r: Self) -> Self { l }\n}',
+      [],
+    ],
+    [
+      'public protocol Shape {}\nextension Shape {\n    public static func + (l: Self, r: Int) -> Self { l }\n}',
+      [],
+    ],
+  ])('lists the overloads of `%s` that take any operand', (source, ops) => {
+    expect(list(declares(source).anyOps)).toEqual(ops);
+  });
+
+  const untypedOps = (statement: string) => {
+    const uses = importer(`func f(_ p: Vec2, _ ps: [Vec2]) {\n    ${statement}\n}`);
+    return [...uses.untypedOps].map(([op, names]) => [op, ...list(names)]);
+  };
+
+  it.each([
+    // The grammar reads this as `(Factory().make() + Factory).make()`.
+    ['_ = Factory().make() + Factory().make()', [['+']]],
+    ['_ = a.b == .loading', [['==']]],
+    ['_ = -Factory().make()', [['-']]],
+    ['_ = (try Factory().make()) * Factory().make()', [['*']]],
+    // A local, a global or a function result: typed when the module declares
+    // the name with a type.
+    ['let v = Factory().make()\n    _ = v + v', [['+', 'v']]],
+    ['_ = make() < make()', [['<', 'make']]],
+    ['_ = xs[0] < Factory().make()', [['<', 'xs']]],
+    ['total += item.amount', [['+=', 'total']]],
+    // A chain is regrouped by precedence: `==` binds tighter than `&&`, whose
+    // operands are then `Bool`s.
+    ['_ = a.x == b.y && p == p', [['==']]],
+    ['_ = v * w + 2 == p', [['*', 'v', 'w']]],
+  ])('records `%s` as an operator applied to operands of untold types', (statement, rows) => {
+    expect(untypedOps(statement)).toEqual(rows);
+  });
+
+  it.each([
+    '_ = Factory().make() + 1',
+    '_ = Vec2() + Factory().make()',
+    '_ = p + Factory().make()',
+    '_ = ps[0] + Factory().make()',
+    'let w: Vec2 = Factory().make()\n    _ = w + w',
+    '_ = (Factory().make() as Vec2) + Factory().make()',
+    '_ = .zero + p',
+    '_ = p == p && 1 < 2 && ps[0] == p',
+    '_ = a.x * 2 + b.y',
+    'x = Factory().make()',
+  ])('records no untyped application for `%s`', (statement) => {
+    expect(untypedOps(statement)).toEqual([]);
+  });
+
+  it.each([
+    [
+      'func f() -> Bool { Circle() == Circle() }',
+      'public func == <T: Shape>(lhs: T, rhs: T) -> Bool { true }',
+      true,
+    ],
+    [
+      'func f() -> Bool { 1 < 2 }',
+      'public func == <T: Shape>(lhs: T, rhs: T) -> Bool { true }',
+      false,
+    ],
+    [
+      'func f() { _ = Factory().make() + Factory().make() }',
+      'public struct Vec2 {\n    public static func + (a: Vec2, b: Vec2) -> Vec2 { a }\n}',
+      true,
+    ],
+    [
+      'func f() { _ = Factory().make() - Factory().make() }',
+      'public struct Vec2 {\n    public static func + (a: Vec2, b: Vec2) -> Vec2 { a }\n}',
+      false,
+    ],
+  ])('an importer writing `%s` keeps `%s`: %s', (use, target, expected) => {
+    expect(reaches(use, target)).toBe(expected);
+  });
+
   it('lists the declared types of top-level functions and variables', () => {
     emitSwiftScopeCaptures(
       [

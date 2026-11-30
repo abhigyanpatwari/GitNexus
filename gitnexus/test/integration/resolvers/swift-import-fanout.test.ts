@@ -342,6 +342,42 @@ describe.skipIf(!swiftAvailable)('Swift import X: uses only through a standard o
       ['Op/MakeVec.swift', 'Op/Vec.swift'],
       ['Op/Vec.swift'],
     ],
+    [
+      'a generic overload on values of a conforming type',
+      'GenericOp',
+      ['Gen/Circle.swift', 'Gen/ShapeEq.swift'],
+      ['Gen/ShapeEq.swift'],
+    ],
+    [
+      'a protocol-extension overload on values of a conforming type',
+      'ProtocolOp',
+      ['Gen/Circle.swift', 'Gen/Shape.swift'],
+      ['Gen/Shape.swift'],
+    ],
+    [
+      'a protocol-extension overload in another file than the protocol',
+      'OtherFileProtocolOp',
+      ['Gen/Circle.swift', 'Gen/Shape+Compare.swift'],
+      ['Gen/Shape+Compare.swift'],
+    ],
+    [
+      "every overload of the token used on a member's results",
+      'MemberOp',
+      ['Mem/Factory.swift', 'Mem/Vec2.swift', 'Mem/Vec3.swift'],
+      ['Mem/Vec2.swift', 'Mem/Vec3.swift'],
+    ],
+    [
+      'every overload of the token used on a local of inferred type',
+      'InferredLocalOp',
+      ['Mem/Factory.swift', 'Mem/Vec2.swift', 'Mem/Vec3.swift'],
+      ['Mem/Vec2.swift', 'Mem/Vec3.swift'],
+    ],
+    [
+      "only the overloads on a function's declared result type",
+      'ResultOp',
+      ['Mem/MakeVec2.swift', 'Mem/Vec2.swift'],
+      ['Mem/Vec2.swift'],
+    ],
   ])('keeps the file of %s', (_shape, importer, kept, onlyThroughOperator) => {
     const file = `App/${importer}.swift`;
     expect(importTargets(result()).get(file)).toEqual(kept);
@@ -366,7 +402,6 @@ describe.skipIf(!swiftAvailable)('Swift import X: uses only through a standard o
  */
 describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
   const result = useFixture('swift-fanout-drops', DROPS_FIXTURE);
-  const operators = useFixture('swift-fanout-operator-drops', OPERATORS_FIXTURE);
   const edges = (type: string, from: string) =>
     getRelationships(result(), type)
       .filter((e) => e.sourceFilePath === from)
@@ -400,25 +435,6 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
       'Drop/Label.swift',
     ]);
     expect(edges('CALLS', 'App/UnlabelledSubscript.swift')).toEqual(['label@Drop/Label.swift']);
-  });
-
-  it("drops an overload used on a member's results; no edge records the overload's file", () => {
-    const targets = importTargets(operators()).get('App/MemberOp.swift');
-    expect(targets).toEqual(['Op/Factory.swift']);
-    expect(
-      getRelationships(operators(), 'CALLS')
-        .filter((e) => e.sourceFilePath === 'App/MemberOp.swift')
-        .map((e) => e.targetFilePath),
-    ).not.toContain('Op/Vec2.swift');
-  });
-
-  it('drops a generic overload used on values of a conforming type; no edge records it', () => {
-    expect(importTargets(operators()).get('App/GenericOp.swift')).toEqual(['Op/Circle.swift']);
-    expect(
-      getRelationships(operators(), 'CALLS')
-        .filter((e) => e.sourceFilePath === 'App/GenericOp.swift')
-        .map((e) => e.targetFilePath),
-    ).not.toContain('Op/ShapeEq.swift');
   });
 
   it('drops a protocol-extension default taken only through a conformance; IMPLEMENTS remains', () => {

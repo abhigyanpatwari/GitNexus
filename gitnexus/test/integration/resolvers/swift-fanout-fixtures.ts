@@ -226,9 +226,11 @@ export const ALIASES_FIXTURE: Record<string, string> = {
 };
 
 /** An importer that uses a type of the module only through an overload of a
- *  standard operator, in each place the overload can be declared, and the
- *  one way of reaching operands the facts do not follow. No CALLS or ACCESSES
- *  edge records an operator use. */
+ *  standard operator, in each place the overload can be declared: on
+ *  operand types the importer has, for any operand (generic or protocol
+ *  typed, module `Gen`), and on operands whose types the facts cannot tell
+ *  (a member's result, module `Mem`). No CALLS or ACCESSES edge records an
+ *  operator use. */
 export const OPERATORS_FIXTURE: Record<string, string> = {
   // A top-level overload on a type the importer spells.
   'Op/Tok.swift': 'public struct Tok {}\n',
@@ -289,20 +291,38 @@ export const OPERATORS_FIXTURE: Record<string, string> = {
   'Op/Meters.swift': 'public typealias Meters = Distance\n',
   'Op/MakeMeters.swift': 'public func makeMeters() -> Meters { Distance() }\n',
   'App/AliasResultOp.swift': 'import Op\n\nfunc use() {\n    _ = makeMeters() + makeMeters()\n}\n',
-  // A generic overload, used on values of a conforming type: not followed.
-  'Op/Shape.swift': 'public protocol Shape {\n    var area: Double { get }\n}\n',
-  'Op/Circle.swift':
+  // A generic overload and protocol-extension overloads (in the protocol's
+  // file and in another), used on values of a conforming type: kept for
+  // every importer that uses the token.
+  'Gen/Shape.swift':
+    'public protocol Shape {\n    var area: Double { get }\n}\n\nextension Shape {\n    public static func < (lhs: Self, rhs: Self) -> Bool { lhs.area < rhs.area }\n}\n',
+  'Gen/Circle.swift':
     'public struct Circle: Shape {\n    public var area: Double { 3 }\n    public init() {}\n}\n',
-  'Op/ShapeEq.swift':
+  'Gen/Shape+Compare.swift':
+    'extension Shape {\n    public static func > (lhs: Self, rhs: Self) -> Bool { lhs.area > rhs.area }\n}\n',
+  'Gen/ShapeEq.swift':
     'public func == <T: Shape>(lhs: T, rhs: T) -> Bool { lhs.area == rhs.area }\n',
-  'App/GenericOp.swift': 'import Op\n\nfunc use() -> Bool {\n    Circle() == Circle()\n}\n',
-  // Operands that are a member's result: not followed.
-  'Op/Vec2.swift':
+  'App/GenericOp.swift': 'import Gen\n\nfunc use() -> Bool {\n    Circle() == Circle()\n}\n',
+  'App/OtherFileProtocolOp.swift':
+    'import Gen\n\nfunc use() -> Bool {\n    Circle() > Circle()\n}\n',
+  'App/ProtocolOp.swift': 'import Gen\n\nfunc use() -> Bool {\n    Circle() < Circle()\n}\n',
+  // Operands that are a member's result, directly or through a local of
+  // inferred type: every overload of the token is kept, of no other token.
+  'Mem/Vec2.swift':
     'public struct Vec2 {\n    public init() {}\n    public static func + (a: Vec2, b: Vec2) -> Vec2 { a }\n}\n',
-  'Op/Factory.swift':
+  'Mem/Factory.swift':
     'public struct Factory {\n    public init() {}\n    public func make() -> Vec2 { Vec2() }\n}\n',
+  'Mem/Vec3.swift':
+    'public struct Vec3 {\n    public static func + (a: Vec3, b: Vec3) -> Vec3 { a }\n}\n',
+  'Mem/MakeVec2.swift': 'public func makeVec2() -> Vec2 { Vec2() }\n',
+  'Mem/Tag.swift':
+    'public struct Tag {\n    public static func - (a: Tag, b: Tag) -> Tag { a }\n}\n',
   'App/MemberOp.swift':
-    'import Op\n\nfunc use() {\n    _ = Factory().make() + Factory().make()\n}\n',
+    'import Mem\n\nfunc use() {\n    _ = Factory().make() + Factory().make()\n}\n',
+  // Operands of a function's declared result type: only its overloads.
+  'App/ResultOp.swift': 'import Mem\n\nfunc use() {\n    _ = makeVec2() + makeVec2()\n}\n',
+  'App/InferredLocalOp.swift':
+    'import Mem\n\nfunc use() {\n    let v = Factory().make()\n    _ = v + v\n}\n',
 };
 
 /** One declaration per target file, next to an unrelated `struct Keep_k`, and an

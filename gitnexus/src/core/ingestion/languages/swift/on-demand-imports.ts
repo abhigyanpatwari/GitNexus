@@ -28,6 +28,24 @@
  *     writes, an array literal). A key path counts by its root and value
  *     types, or, for a comparison generic over both (`KeyPath<Root, V>`), by
  *     a key-path literal the importer writes;
+ *   - an overload of a standard operator that takes any operand (its
+ *     parameters typed only by its generic parameters, `Self`, `some P`,
+ *     `any P` or a protocol its file declares; at the top level, or in an
+ *     extension of a protocol: one its file declares, a standard one such
+ *     as `Equatable`, or any type its file does not declare as a struct,
+ *     class, enum or actor, since a protocol of another file cannot be told
+ *     from a type of another file), by using its token at all;
+ *   - every overload of a standard operator, by applying its token to
+ *     operands whose types the facts cannot tell: a member's, a subscript's
+ *     or a closure's result, a local of inferred type, or an implicit member
+ *     next to one of those (`Factory().make() + Factory().make()`,
+ *     `state.phase == .done`). A name (`v + v`, `make() + make()`) tells its
+ *     type when the importer writes it with a type, or when a top-level
+ *     function or variable of a candidate file declares it with one; a
+ *     literal, a cast, `self` or an initializer (`Model()`) tells it from the
+ *     syntax. A chain of operators is regrouped by the standard precedence
+ *     groups, so `a.id == b.id && done` applies `==` to members' results and
+ *     `&&` to `Bool`s;
  *   - an extension that adds a conformance, an initializer, a subscript,
  *     `callAsFunction` or a standard-operator overload (or nothing), by
  *     spelling the extended type;
@@ -66,7 +84,13 @@
  *     module that declares a member `name`;
  *   - an importer that uses an operator token on an operand of a common type
  *     (`String`, `Int`) keeps every file of the module that overloads the
- *     token for that type.
+ *     token for that type;
+ *   - an importer that uses an operator token keeps every file of the module
+ *     that overloads it for any operand, and one that applies it to an
+ *     operand of a type the facts cannot tell keeps every file of the module
+ *     that overloads it. A file overloading a common token (`==`, `+`) in a
+ *     widely imported module is then kept by most of its importers: the
+ *     price of keeping candidates for operands the facts cannot type.
  * Known drops (the edge is dropped while resolution still sees the file); a
  * CALLS or ACCESSES edge into the file remains only where noted:
  *   - a type-body instance member reached through a value of an inferred type
@@ -77,16 +101,11 @@
  *   - a protocol-extension default the importer never names, taken through a
  *     conformance (IMPLEMENTS to the protocol remains);
  *   - an implicit `.init(...)` of an inferred type;
- *   - an overload of a standard operator whose operands the importer has
- *     only through inference the facts do not follow: a member's or a
- *     closure's result (`Factory().make() + Factory().make()`), or a
- *     literal of a module type that conforms to an `ExpressibleBy…Literal`
- *     protocol and that the importer never names;
- *   - an overload of a standard operator whose operands are generic or
- *     protocol-typed (`func == <T: Shape>(l: T, r: T)`, `extension Shape {
- *     static func < (l: Self, r: Self) }`), used on values of a conforming
- *     type: a generic parameter is no operand type, and the protocol is
- *     reached only by an importer that names it;
+ *   - an overload of a standard operator on a supertype of an operand whose
+ *     type the facts tell (`sub + other.value`, `sub: Sub`, an overload
+ *     `+ (Base, Base)`), or on a module type the importer has only through a
+ *     literal of it (a type conforming to an `ExpressibleBy…Literal`
+ *     protocol that the importer never names);
  *   - an extension subscript without a label, used through a value whose type
  *     the importer never writes;
  *   - names the compiler synthesizes or calls on the importer's behalf: `$x`
@@ -133,6 +152,10 @@ interface ListIndex {
   readonly byOp: FilesByName;
   /** Standard-operator overloads, by operand type, then by token. */
   readonly byOperand: Map<string, FilesByName>;
+  /** Standard-operator overloads for any operand, by token. */
+  readonly anyOperand: FilesByName;
+  /** Every standard-operator overload, by token. */
+  readonly byToken: FilesByName;
   /** Declared types of top-level functions and variables, by name. */
   readonly results: Map<string, ReadonlySet<string>[]>;
   /** The aliases of the list's files, by alias name. */
@@ -168,6 +191,8 @@ function indexList(
     byImplicit: new Map() as FilesByName,
     byOp: new Map() as FilesByName,
     byOperand: new Map<string, FilesByName>(),
+    anyOperand: new Map() as FilesByName,
+    byToken: new Map() as FilesByName,
     results: new Map<string, ReadonlySet<string>[]>(),
     aliases: new Map<string, IndexedAlias[]>(),
   };
@@ -188,6 +213,8 @@ function indexDeclarations(
     readonly byImplicit: FilesByName;
     readonly byOp: FilesByName;
     readonly byOperand: Map<string, FilesByName>;
+    readonly anyOperand: FilesByName;
+    readonly byToken: FilesByName;
     readonly results: Map<string, ReadonlySet<string>[]>;
   },
   declares: NonNullable<SwiftNameFacts['declares']>,
@@ -199,7 +226,10 @@ function indexDeclarations(
   addAll(index.byImplicit, declares.statics, file);
   addAll(index.byOp, declares.ops, file);
   for (const [name, types] of declares.results) pushTo(index.results, name, types);
-  for (const [op, types] of declares.stdOps)
+  addAll(index.anyOperand, declares.anyOps, file);
+  addAll(index.byToken, declares.anyOps, file);
+  for (const [op, types] of declares.stdOps) {
+    addFile(index.byToken, op, file);
     for (const type of types) {
       let byToken = index.byOperand.get(type);
       if (byToken === undefined) {
@@ -208,6 +238,7 @@ function indexDeclarations(
       }
       addFile(byToken, op, file);
     }
+  }
 }
 
 /** Per run (one `indexes` per run, so an index lives only while its run
@@ -364,6 +395,23 @@ function keepOverloads(
   for (const index of lists) {
     keepOverloadsOn(index, reached, uses.ops, kept);
     keepOverloadsOn(index, operands, uses.ops, kept);
+    for (const op of uses.ops) keepAll(kept, index.anyOperand.get(op));
+  }
+  keepUntypedOverloads(lists, uses.untypedOps, kept);
+}
+
+/** A token applied to operands whose types the facts cannot tell keeps
+ *  every overload of the token, unless each name that could tell them is a
+ *  top-level function or variable whose declared types are followed. */
+function keepUntypedOverloads(
+  lists: readonly ListIndex[],
+  untypedOps: ReadonlyMap<string, ReadonlySet<string>>,
+  kept: Set<string>,
+): void {
+  for (const [op, names] of untypedOps) {
+    if (names.size > 0 && [...names].every((name) => lists.some((i) => i.results.has(name))))
+      continue;
+    for (const index of lists) keepAll(kept, index.byToken.get(op));
   }
 }
 
