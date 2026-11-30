@@ -893,6 +893,11 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
     (new_expression
       constructor: (identifier) @type-binding.type))) @type-binding.constructor
 
+;; Other wrapper stacks around \`new\` — \`(new User())\`, \`((new User()))\`,
+;; \`new User() satisfies Shape\`, \`(new User() satisfies Shape)\` — are peeled
+;; in captures.ts (synthesizeWrappedConstructorBindings): a query pattern
+;; can only match a fixed nesting depth.
+
 ;; Double-cast: \`const u = new User() as unknown as any\` — as_expression
 ;; nested inside as_expression, with new_expression at the core.
 (variable_declarator
