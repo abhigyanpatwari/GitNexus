@@ -760,6 +760,7 @@ type ClassImports = ReadonlyMap<string, ImportedBase | undefined>;
 function importedClasses(parsedImports: readonly ParsedImport[]): ClassImports {
   const bindings = new Map<string, ImportedBase | undefined>();
   for (const parsed of parsedImports) {
+    // interpretTsImport maps a default import to an alias whose importedName is 'default'.
     if ((parsed.kind !== 'named' && parsed.kind !== 'alias') || parsed.exportsOnly) continue;
     const base =
       bindings.has(parsed.localName) || parsed.typeOnly
