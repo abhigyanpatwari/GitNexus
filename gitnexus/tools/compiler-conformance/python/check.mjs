@@ -1,14 +1,32 @@
+import assert from 'node:assert/strict';
 import { execFileSync } from 'node:child_process';
 import { readFileSync } from 'node:fs';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
-import { runPipelineFromRepo } from '../../../dist/core/ingestion/pipeline.js';
 import { compareCodeUnits, compareReports } from '../compare.mjs';
 import { gitNexusCallReport } from '../gitnexus-report.mjs';
 
 const fixturesRoot = fileURLToPath(new URL('../../../test/fixtures/', import.meta.url));
 const pythonReportScript = fileURLToPath(new URL('./python-report.py', import.meta.url));
-const manifest = JSON.parse(readFileSync(new URL('./fixtures.json', import.meta.url), 'utf8'));
+
+export function fixtureEntries(manifest) {
+  assert.ok(
+    manifest && typeof manifest === 'object' && !Array.isArray(manifest),
+    'Expected a Python conformance manifest object',
+  );
+  const entries = Object.entries(manifest);
+  assert.ok(entries.length > 0, 'Python conformance manifest must contain at least one fixture');
+  for (const [name, config] of entries) {
+    assert.ok(typeof config?.entry === 'string' && config.entry.trim(), `${name} needs an entry`);
+    assert.ok(
+      Array.isArray(config.names) &&
+        config.names.length > 0 &&
+        config.names.every((selector) => typeof selector === 'string' && selector.trim()),
+      `${name} needs at least one selected name and no empty selectors`,
+    );
+  }
+  return entries.sort(([a], [b]) => compareCodeUnits(a, b));
+}
 
 function runCPythonReport(dir, entry, names) {
   const stdout = execFileSync(
@@ -19,29 +37,37 @@ function runCPythonReport(dir, entry, names) {
   return JSON.parse(stdout);
 }
 
-const entries = Object.entries(manifest).sort(([a], [b]) => compareCodeUnits(a, b));
-const failures = [];
-let totalSites = 0;
+async function main() {
+  const manifest = JSON.parse(readFileSync(new URL('./fixtures.json', import.meta.url), 'utf8'));
+  const entries = fixtureEntries(manifest);
+  const { runPipelineFromRepo } = await import('../../../dist/core/ingestion/pipeline.js');
+  let failures = 0;
+  let totalSites = 0;
 
-for (const [name, config] of entries) {
-  const dir = path.join(fixturesRoot, name);
-  try {
-    const expected = runCPythonReport(dir, config.entry, config.names);
-    const pipeline = await runPipelineFromRepo(dir, () => {});
-    const actual = gitNexusCallReport(pipeline, { names: config.names });
-    compareReports(expected, actual);
-    totalSites += expected.sites.length;
-    console.log(`PASS ${name} (${expected.sites.length} sites, ${expected.edges.length} edges)`);
-  } catch (error) {
-    failures.push({ name, error: error instanceof Error ? error.message : String(error) });
-    console.error(`FAIL ${name}\n${failures[failures.length - 1].error}`);
+  for (const [name, config] of entries) {
+    const dir = path.join(fixturesRoot, name);
+    try {
+      const expected = runCPythonReport(dir, config.entry, config.names);
+      const pipeline = await runPipelineFromRepo(dir, () => {});
+      const actual = gitNexusCallReport(pipeline, { names: config.names });
+      compareReports(expected, actual);
+      totalSites += expected.sites.length;
+      console.log(`PASS ${name} (${expected.sites.length} sites, ${expected.edges.length} edges)`);
+    } catch (error) {
+      failures += 1;
+      console.error(`FAIL ${name}\n${error instanceof Error ? error.message : String(error)}`);
+    }
+  }
+
+  console.log(
+    `\nPython conformance: ${entries.length - failures}/${entries.length} fixtures passed (${totalSites} sites).`,
+  );
+
+  if (failures > 0) {
+    process.exitCode = 1;
   }
 }
 
-console.log(
-  `\nPython conformance: ${entries.length - failures.length}/${entries.length} fixtures passed (${totalSites} sites).`,
-);
-
-if (failures.length > 0) {
-  process.exitCode = 1;
+if (import.meta.main) {
+  await main();
 }

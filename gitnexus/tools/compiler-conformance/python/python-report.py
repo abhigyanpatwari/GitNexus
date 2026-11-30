@@ -2,7 +2,7 @@
 """CPython runtime + AST call-resolution reporter for compiler conformance.
 
 Executes a fixture's configured Python entrypoint under `sys.setprofile`,
-maps each observed in-repo call via PEP 657 bytecode positions (`co_positions`)
+maps selected in-fixture calls via PEP 657 bytecode positions
 and AST spans to UTF-16 source coordinates, and emits a conformance JSON report
 compatible with `tools/compiler-conformance/compare.mjs`.
 """
@@ -11,14 +11,20 @@ from __future__ import annotations
 
 import ast
 import contextlib
+import dis
+import inspect
 import io
 import json
 import os
 import sys
+import tokenize
+from functools import cache
 from pathlib import Path
+from types import CodeType, FrameType
 from typing import Any
 
 sys.dont_write_bytecode = True
+SUSPENDED_CODE_FLAGS = inspect.CO_GENERATOR | inspect.CO_COROUTINE | inspect.CO_ASYNC_GENERATOR
 
 
 def utf8_col_to_utf16(line_text: str, utf8_byte_col: int) -> int:
@@ -27,13 +33,26 @@ def utf8_col_to_utf16(line_text: str, utf8_byte_col: int) -> int:
     return len(prefix.encode("utf-16-le")) // 2
 
 
+@cache
+def call_positions(code: CodeType) -> dict[int, dis.Positions]:
+    """Find the positions of explicit call instructions and their inline caches."""
+    instructions = list(dis.get_instructions(code))
+    positions: dict[int, dis.Positions] = {}
+    for instruction, following in zip(instructions, instructions[1:]):
+        if instruction.opname in {"CALL", "CALL_KW", "CALL_FUNCTION_EX"}:
+            # CPython 3.11 can leave f_lasti on a CALL's last inline-cache slot.
+            for offset in range(instruction.offset, following.offset, 2):
+                positions[offset] = instruction.positions
+    return positions
+
+
 class FixtureIndex:
     """AST-derived declarations and call spans for all .py files in a fixture."""
 
     def __init__(self, fixture_dir: Path) -> None:
         self.fixture_dir = fixture_dir.resolve()
-        self.decls: dict[tuple[str, int], str] = {}
-        self.calls: dict[str, list[tuple[int, int, int, int, str, str]]] = {}
+        self.decls: dict[tuple[str, int, str], str] = {}
+        self.calls: dict[str, dict[dis.Positions, tuple[str, str, str]]] = {}
         self._index_all()
 
     def _rel(self, abs_path: Path) -> str:
@@ -43,44 +62,59 @@ class FixtureIndex:
         for py_file in sorted(self.fixture_dir.rglob("*.py")):
             abs_resolved = py_file.resolve()
             rel = self._rel(abs_resolved)
-            source = abs_resolved.read_text(encoding="utf-8")
-            lines = source.splitlines(keepends=True)
+            with tokenize.open(abs_resolved) as source_file:
+                source = source_file.read()
+            # Universal newline handling normalizes CRLF/CR. Unicode separators
+            # inside strings do not start a new physical Python source line.
+            lines = source.split("\n")
             tree = ast.parse(source, filename=str(abs_resolved))
 
-            file_calls: list[tuple[int, int, int, int, str, str]] = []
+            file_calls: dict[dis.Positions, tuple[str, str, str]] = {}
             for node in ast.walk(tree):
                 if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef, ast.ClassDef)):
-                    line_idx = node.lineno - 1
-                    line_str = lines[line_idx] if 0 <= line_idx < len(lines) else ""
-                    col_u16 = utf8_col_to_utf16(line_str, node.col_offset)
+                    col_u16 = utf8_col_to_utf16(lines[node.lineno - 1], node.col_offset)
                     decl = f"{rel}#{node.lineno}:{col_u16}"
-                    self.decls[(str(abs_resolved), node.lineno)] = decl
-                    if node.decorator_list:
-                        self.decls[(str(abs_resolved), node.decorator_list[0].lineno)] = decl
+                    first_line = (
+                        node.decorator_list[0].lineno if node.decorator_list else node.lineno
+                    )
+                    self.decls[(str(abs_resolved), first_line, node.name)] = decl
                 elif isinstance(node, ast.Call):
                     if node.end_lineno is None or node.end_col_offset is None:
                         continue
-                    s_line = lines[node.lineno - 1] if 0 <= node.lineno - 1 < len(lines) else ""
-                    e_line = (
-                        lines[node.end_lineno - 1]
-                        if 0 <= node.end_lineno - 1 < len(lines)
-                        else ""
+                    if isinstance(node.func, ast.Name):
+                        name = node.func.id
+                    elif isinstance(node.func, ast.Attribute):
+                        name = node.func.attr
+                    else:
+                        continue
+                    start = utf8_col_to_utf16(lines[node.lineno - 1], node.col_offset)
+                    end = utf8_col_to_utf16(lines[node.end_lineno - 1], node.end_col_offset)
+                    position = dis.Positions(
+                        node.lineno, node.end_lineno, node.col_offset, node.end_col_offset
                     )
-                    s_u16 = utf8_col_to_utf16(s_line, node.col_offset)
-                    e_u16 = utf8_col_to_utf16(e_line, node.end_col_offset)
-                    file_calls.append(
-                        (
-                            node.lineno,
-                            node.col_offset,
-                            node.end_lineno,
-                            node.end_col_offset,
-                            f"{node.lineno}:{s_u16}",
-                            f"{node.end_lineno}:{e_u16}",
+                    call = (
+                        name, f"{node.lineno}:{start}", f"{node.end_lineno}:{end}"
+                    )
+                    file_calls[position] = call
+                    method = node.func
+                    if (
+                        isinstance(method, ast.Attribute)
+                        and method.end_lineno is not None
+                        and method.end_lineno != node.lineno
+                        and method.end_col_offset is not None
+                    ):
+                        # CPython can shift an optimized method CALL to the attribute line.
+                        # It subtracts the attribute's Unicode length from the AST byte offset.
+                        method_start = method.end_col_offset - len(name)
+                        shifted = dis.Positions(
+                            method.end_lineno, node.end_lineno, method_start, node.end_col_offset
                         )
-                    )
+                        file_calls[shifted] = call
             self.calls[str(abs_resolved)] = file_calls
 
     def in_fixture(self, filename: str) -> str | None:
+        if filename.startswith("<"):
+            return None
         try:
             resolved = str(Path(filename).resolve())
         except OSError:
@@ -91,25 +125,13 @@ class FixtureIndex:
         return None
 
     def find_call_span(
-        self, abs_file: str, pos: tuple[int | None, int | None, int | None, int | None]
+        self, abs_file: str, frame: FrameType, callee_name: str
     ) -> tuple[str, str] | None:
-        lineno, end_lineno, col_offset, end_col_offset = pos
-        if lineno is None or end_lineno is None or col_offset is None or end_col_offset is None:
-            return None
-        candidates = self.calls.get(abs_file, [])
-        exact: list[tuple[int, str, str]] = []
-        enclosing: list[tuple[int, str, str]] = []
-        for s_l, s_c, e_l, e_c, start_u16, end_u16 in candidates:
-            if (s_l, s_c, e_l, e_c) == (lineno, col_offset, end_lineno, end_col_offset):
-                exact.append((0, start_u16, end_u16))
-            elif (s_l, s_c) <= (lineno, col_offset) and (end_lineno, end_col_offset) <= (e_l, e_c):
-                span_size = (e_l - s_l) * 10000 + (e_c - s_c)
-                enclosing.append((span_size, start_u16, end_u16))
-        if exact:
-            return exact[0][1], exact[0][2]
-        if enclosing:
-            enclosing.sort(key=lambda item: item[0])
-            return enclosing[0][1], enclosing[0][2]
+        position = call_positions(frame.f_code).get(frame.f_lasti)
+        if position is not None:
+            call = self.calls.get(abs_file, {}).get(position)
+            if call is not None and call[0] == callee_name:
+                return call[1], call[2]
         return None
 
 
@@ -119,55 +141,68 @@ def run_report(fixture_dir: Path, entry_code: str, names: set[str]) -> dict[str,
     edges_seen: set[tuple[str, str]] = set()
     sites: list[dict[str, str]] = []
     edges: list[dict[str, str]] = []
+    errors: set[str] = set()
+    observed_names: set[str] = set()
 
-    def profiler(frame: Any, event: str, arg: Any) -> None:
+    def profiler(frame: FrameType, event: str, arg: Any) -> None:
+        if event == "c_call" and arg.__module__ == "_thread" and arg.__name__ in {
+            "start_new", "start_new_thread", "start_joinable_thread",
+        }:
+            errors.add("Fixture-created threads are unsupported")
         if event != "call":
             return
         callee_code = frame.f_code
-        callee_file = index.in_fixture(callee_code.co_filename)
-        if callee_file is None:
-            return
         callee_name = callee_code.co_name
-        if names and callee_name not in names:
+        if callee_name.startswith("<") or (names and callee_name not in names):
             return
-        callee_decl = index.decls.get((callee_file, callee_code.co_firstlineno))
-        if callee_decl is None:
-            return
-
+        callee_file = index.in_fixture(callee_code.co_filename)
         caller_frame = frame.f_back
-        if caller_frame is None:
+        if callee_file is None or caller_frame is None:
             return
         caller_code = caller_frame.f_code
         caller_file = index.in_fixture(caller_code.co_filename)
         if caller_file is None:
             return
-        caller_decl = index.decls.get((caller_file, caller_code.co_firstlineno))
+
+        rel_caller = index._rel(Path(caller_file))
+        location = f"{rel_caller}:{caller_frame.f_lineno}"
+        if callee_code.co_flags & SUSPENDED_CODE_FLAGS:
+            errors.add(f"{location}: Unsupported selected generator or coroutine {callee_name!r}")
+            return
+        callee_decl = index.decls.get((callee_file, callee_code.co_firstlineno, callee_name))
+        if callee_decl is None:
+            errors.add(f"{location}: No source declaration for selected callee {callee_name!r}")
+            return
+        caller_decl = rel_caller if caller_code.co_name == "<module>" else index.decls.get(
+            (caller_file, caller_code.co_firstlineno, caller_code.co_name)
+        )
         if caller_decl is None:
+            errors.add(f"{location}: Unsupported caller {caller_code.co_name} for {callee_name!r}")
+            return
+        span = index.find_call_span(caller_file, caller_frame, callee_name)
+        if span is None:
+            errors.add(f"{location}: No explicit call site for {callee_name!r}")
             return
 
+        observed_names.add(callee_name)
         edge_key = (caller_decl, callee_decl)
         if edge_key not in edges_seen:
             edges_seen.add(edge_key)
             edges.append({"from": caller_decl, "to": callee_decl})
 
-        positions = list(caller_code.co_positions())
-        inst_idx = caller_frame.f_lasti // 2
-        if 0 <= inst_idx < len(positions):
-            span = index.find_call_span(caller_file, positions[inst_idx])
-            if span is not None:
-                rel_caller = index._rel(Path(caller_file))
-                site_key = (rel_caller, span[0], span[1], callee_decl)
-                if site_key not in sites_seen:
-                    sites_seen.add(site_key)
-                    sites.append(
-                        {
-                            "file": rel_caller,
-                            "start": span[0],
-                            "end": span[1],
-                            "status": "resolved",
-                            "target": callee_decl,
-                        }
-                    )
+        start, end = span
+        site_key = (rel_caller, start, end, callee_decl)
+        if site_key not in sites_seen:
+            sites_seen.add(site_key)
+            sites.append(
+                {
+                    "file": rel_caller,
+                    "start": start,
+                    "end": end,
+                    "status": "resolved",
+                    "target": callee_decl,
+                }
+            )
 
     sys.path.insert(0, str(index.fixture_dir))
     ns: dict[str, Any] = {}
@@ -182,6 +217,14 @@ def run_report(fixture_dir: Path, entry_code: str, names: set[str]) -> dict[str,
         if sys.path and sys.path[0] == str(index.fixture_dir):
             sys.path.pop(0)
 
+    missing = names - observed_names
+    if missing:
+        errors.add(f"No in-fixture call sites for selected names: {', '.join(sorted(missing))}")
+    if errors:
+        raise RuntimeError("\n".join(sorted(errors)))
+    if not sites:
+        raise RuntimeError("No in-fixture call sites found")
+
     return {"producer": "CPython", "sites": sites, "edges": edges}
 
 
@@ -192,6 +235,8 @@ def main() -> None:
             file=sys.stderr,
         )
         sys.exit(2)
+    if sys.implementation.name != "cpython" or sys.version_info < (3, 11):
+        sys.exit("Python conformance requires CPython 3.11 or newer")
     fixture_dir = Path(sys.argv[1])
     entry_code = sys.argv[2]
     names = set(sys.argv[3:])
