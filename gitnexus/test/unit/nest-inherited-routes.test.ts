@@ -117,6 +117,22 @@ const controller = (imports: string, heritage: string, body = '') => `
 `;
 
 describe('NestJS routes inherited across files', () => {
+  it.each(['js', 'ts'])('preserves already decoded literal %s prototype keys', (ext) => {
+    const source = String.raw`export class Base {
+      @Get('quoted') "'read'"() {}
+      @Get('backslash') "\\u0061"() {}
+      @Get('plain') read() {}
+    }`;
+    const routes = inherited({
+      [`base.${ext}`]: source,
+      [`child.${ext}`]: controller("import { Base } from './base';", 'Base', 'read() {} a() {}'),
+    });
+    expect(routes.map((route) => [route.routePath, route.handlerName])).toEqual([
+      ['backslash', String.raw`\u0061`],
+      ['quoted', "'read'"],
+    ]);
+  });
+
   it.each(['js', 'ts'])('uses the final prototype method for duplicate %s declarations', (ext) => {
     const base = [
       'export class Base {',
@@ -146,7 +162,7 @@ describe('NestJS routes inherited across files', () => {
       [file, 4],
       [file, 4],
     ]);
-    expect(aliases.map((route) => route.handlerName)).toEqual(["'action'", "'action'"]);
+    expect(aliases.map((route) => route.handlerName)).toEqual(['action', 'action']);
     const overridden = {
       ...sources,
       ['controller.' + ext]: controller(
@@ -1013,6 +1029,34 @@ export class Alpha { @Get('ping') ping() {} } export class Beta { @Get('ping') p
       }),
     ).toEqual(expected);
   });
+
+  it.each(['js', 'ts'])(
+    'a local export of an imported %s binding takes precedence over a star',
+    (ext) => {
+      const fromBarrel = (source: string) =>
+        inheritedUrls({
+          [`up.${ext}`]: "export class Base { @Get('star') star() {} }",
+          [`values.${ext}`]:
+            "export const value = 1; export default class Selected { @Get('selected') selected() {} }",
+          [`barrel.${ext}`]: `${source}\nexport * from './up';`,
+          [`controller.${ext}`]: controller("import { Base } from './barrel';", 'Base'),
+        });
+
+      expect(fromBarrel("import { value } from './values'; export { value as Base };")).toEqual([]);
+      expect(fromBarrel("import Selected from './values'; export { Selected as Base };")).toEqual([
+        'GET /x/selected',
+      ]);
+      expect(fromBarrel("import * as values from './values'; export { values as Base };")).toEqual(
+        [],
+      );
+      expect(fromBarrel("import { value as Base } from './values';")).toEqual(['GET /x/star']);
+      if (ext === 'ts') {
+        expect(
+          fromBarrel("import type Selected from './values'; export type { Selected as Base };"),
+        ).toEqual(['GET /x/star']);
+      }
+    },
+  );
 
   it('inherits nothing when two star exports provide the name', () => {
     expect(
