@@ -23,7 +23,7 @@ function indexTarget(target: Target): Map<string, BindingRef[]> {
   setKotlinPackageFact(filePath, { status: 'known', packageName: target.id });
   setKotlinPackageFunctions(
     filePath,
-    target.names.map((_, line) => [`${line}:0`, 'public']),
+    target.names.map((_, line) => [`${line}:0`, 'public'] as const),
   );
   const bindings = new Map<string, BindingRef[]>();
   target.names.forEach((name, line) => {
