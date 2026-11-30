@@ -1451,7 +1451,13 @@ function peelConstructorWrappers(declarator: SyntaxNode): WrappedConstructor | n
 function assertionTarget(asNode: SyntaxNode | null): SyntaxNode | null {
   if (asNode === null) return null;
   let target = asNode.lastNamedChild;
-  while (target?.isExtra) target = target.previousNamedSibling;
+  if (target?.isExtra) {
+    // A previous-sibling lookup scans from the start of the parent in Tree-sitter.
+    const children = asNode.namedChildren;
+    let i = children.length - 1;
+    while (i >= 0 && children[i].isExtra) i--;
+    target = children[i] ?? null;
+  }
   return target && ASSERTION_TARGET_TYPES.has(target.type) ? target : null;
 }
 
