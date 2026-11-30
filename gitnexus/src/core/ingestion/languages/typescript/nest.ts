@@ -52,21 +52,46 @@
 
 import type Parser from 'tree-sitter';
 import type { ParsedImport, Range } from 'gitnexus-shared';
-import { literalMethodName } from '../languages/typescript/identifiers.js';
-import { canonicalModuleExportName, prototypePropertyKey } from '../utils/ecmascript-literals.js';
-import { localExportSpecifiers } from '../ts-js-export-marker.js';
-import { isModuleValueBinding, patternBindingNames } from './lexical-bindings.js';
-import type { ExtractedDecoratorRoute } from '../workers/parse-worker.js';
-import { plainString, propertyName } from './data-route-table.js';
+import { literalMethodName } from './identifiers.js';
+import {
+  canonicalModuleExportName,
+  prototypePropertyKey,
+} from '../../utils/ecmascript-literals.js';
+import { localExportSpecifiers } from '../../ts-js-export-marker.js';
+import { emitJsScopeCaptures } from '../javascript/captures.js';
+import { jsCachedTreeMatchesGrammar } from '../javascript/query.js';
+import { emitTsScopeCaptures } from './captures.js';
+import { tsCachedTreeMatchesGrammar } from './query.js';
+import { extract as extractScopes } from '../../scope-extractor.js';
+import {
+  createLexicalBindings,
+  isModuleValueBinding,
+  patternBindingNames,
+  type LexicalBindings,
+} from '../../route-extractors/lexical-bindings.js';
+import type { ExtractedDecoratorRoute } from '../../workers/parse-worker.js';
+import { plainString, propertyName } from '../../route-extractors/data-route-table.js';
 import type {
   NestBaseRef,
   NestClassFacts,
   NestInheritanceFacts,
   NestOpenController,
-} from './nest-inherited-routes.js';
-import { normalizeExtractedRoutePath } from './route-path.js';
-import { isDev } from '../utils/env.js';
-import { logger } from '../../logger.js';
+} from '../../route-extractors/nest-inherited-routes.js';
+import { normalizeExtractedRoutePath } from '../../route-extractors/route-path.js';
+import { isDev } from '../../utils/env.js';
+import { logger } from '../../../logger.js';
+
+function standaloneOwnership(tree: Parser.Tree, filePath: string): LexicalBindings['ownership'] {
+  const source = tree.rootNode.text;
+  const scriptLanguage = tsCachedTreeMatchesGrammar(tree, 'file.tsx') ? 'tsx' : 'ts';
+  const captures = jsCachedTreeMatchesGrammar(tree)
+    ? emitJsScopeCaptures(source, filePath, tree)
+    : emitTsScopeCaptures(source, filePath, tree, { scriptLanguage });
+  // The JS/TS captures already carry the declaring scope and name space of
+  // each runtime name claim. This lookup needs no type or call interpretation.
+  const parsed = extractScopes(captures, filePath, {});
+  return createLexicalBindings(parsed, 0, tree.rootNode).ownership;
+}
 
 /**
  * NestJS method decorators → HTTP verb. A Map rather than an object literal
@@ -1088,7 +1113,7 @@ function inheritedRoutesInFile(
     if (!target || !namesOf(node)) return undefined;
     const name = target.text;
     const nested = !isTopLevelClass(node);
-    if (nested && !isModuleValueBinding(target, filePath)) return undefined;
+    if (nested && !isModuleValueBinding(target, filePath, standaloneOwnership)) return undefined;
     const base = classes().get(name);
     if (base === undefined) {
       const imported = imports?.get(name);
