@@ -76,6 +76,7 @@ describe('shebang language classification (#2707)', () => {
     ['#!/usr/bin/python3.12 -u\n', SupportedLanguages.Python],
     ['#!/usr/bin/env pypy3\n', SupportedLanguages.Python],
     ['#!/usr/bin/env pypy3.10\n', SupportedLanguages.Python],
+    ['#!/usr/bin/env python3.13t\n', SupportedLanguages.Python],
     ['#!/usr/bin/env -S "python3 -u"\n', SupportedLanguages.Python],
     ['#!/usr/local/bin/ruby -w\n', SupportedLanguages.Ruby],
     ['#!/usr/bin/env jruby\n', SupportedLanguages.Ruby],
@@ -117,6 +118,8 @@ describe('shebang language classification (#2707)', () => {
     ]) {
       expect(getLanguageForFileContent('Rakefile', shebang)).toBe(SupportedLanguages.Ruby);
       expect(getLanguageForFileContent('scripts/Gemfile', shebang)).toBe(SupportedLanguages.Ruby);
+      // Windows separators name the same known file.
+      expect(getLanguageForFileContent('tools\\Rakefile', shebang)).toBe(SupportedLanguages.Ruby);
     }
   });
 

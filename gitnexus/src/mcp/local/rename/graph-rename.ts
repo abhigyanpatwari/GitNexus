@@ -43,7 +43,8 @@ import {
   rangeKey,
 } from '../../../core/ingestion/languages/rename-tree-sitter.js';
 import { lookupNameClaim } from '../../../core/ingestion/scope-resolution/scope/walkers.js';
-import { readFileHead } from '../../../core/ingestion/utils/shebang.js';
+import { READ_CONCURRENCY } from '../../../core/ingestion/filesystem-walker.js';
+import { mapConcurrent } from '../../../lib/utils.js';
 import { definitionIdPosition } from '../../../core/ingestion/scope-resolution/utils/definition-id.js';
 import {
   RenameFailure,
@@ -53,6 +54,7 @@ import {
   type RenameSymbol,
   type OccurrenceEdit,
 } from './rename-plan.js';
+import { extensionlessHead } from './preview-plans.js';
 import { renameResolutionVersion, type RenameResolutionVersion } from './resolution-version.js';
 
 interface GraphRenamePlan extends RenamePlan {
@@ -162,6 +164,39 @@ export async function planGraphRename(
     throw new RenameFailure('invalid_name', 'Choose a different, nonempty identifier.');
   }
   reject(provider.validateName?.(options.new_name));
+  // Only content can claim a file with no filename language (an extensionless
+  // script), so its first bytes decide; binaries and data files are never read in
+  // full. A file that cannot be checked or opened is classified by its indexed
+  // text, and fails the plan unless that shows it is not a source.
+  const headFiles = graphNodes.filter(
+    ({ label, properties: { filePath } }) =>
+      label === 'File' &&
+      !getProviderForFile(filePath) &&
+      needsContentLanguageClassification(filePath),
+  );
+  let readError: unknown;
+  const heads = await mapConcurrent(
+    headFiles.map(({ properties: { filePath, indexedHead } }) => ({
+      filePath,
+      indexedHead,
+      absolute: repositoryPath(repoPath, filePath),
+    })),
+    ({ filePath, indexedHead, absolute }) => extensionlessHead(absolute, filePath, indexedHead),
+    {
+      concurrency: READ_CONCURRENCY,
+      onError: (error) => {
+        readError ??= error;
+      },
+    },
+  );
+  if (readError !== undefined) throw readError;
+  const claimedByContent = new Set(
+    headFiles
+      .filter(({ properties: { filePath } }, i) =>
+        getProviderForFileContent(filePath, heads[i] ?? ''),
+      )
+      .map((node) => node.properties.filePath),
+  );
   const sourceResolvers = new Map<string, ScopeResolver>();
   const boundarySnapshots = new Map<string, string>();
   for (const node of graphNodes) {
@@ -175,18 +210,7 @@ export async function planGraphRename(
           !provider.interoperatesWithSourceProvider?.(filenameProvider, node.properties.filePath)))
     )
       continue;
-    // Only content can claim a file with no filename language (an extensionless
-    // script). Decide from its head, so binaries and data files are never read
-    // in full; a claimed file is then read like any other source. An unreadable
-    // head cannot be classified and is left out, as in the source inventory.
-    if (
-      !filenameProvider &&
-      !getProviderForFileContent(
-        node.properties.filePath,
-        await readFileHead(repositoryPath(repoPath, node.properties.filePath)).catch(() => ''),
-      )
-    )
-      continue;
+    if (!filenameProvider && !claimedByContent.has(node.properties.filePath)) continue;
     const sourceProvider = getProviderForFileContent(
       node.properties.filePath,
       await readSource(node.properties.filePath),

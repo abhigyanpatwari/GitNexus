@@ -1462,7 +1462,7 @@ function detectChangesDiffArgs(selection: DetectChangesSelection): string[] {
 function detectChangesImages(
   selection: DetectChangesSelection,
   cwd: string,
-  execFileSync: typeof import('child_process').execFileSync,
+  execFileSync: typeof import('node:child_process').execFileSync,
 ): { before?: string; after?: string } {
   switch (selection.scope) {
     case 'unstaged':
@@ -1490,6 +1490,45 @@ function detectChangesImages(
   }
 }
 
+/** `<sha> <type> <size>` of a present object; undefined for `<name> missing` and the like. */
+function batchHeader(line: string): { blob: boolean; size: number } | undefined {
+  const header = /^[0-9a-f]{40,64} (\S+) (\d+)$/.exec(line);
+  return header ? { blob: header[1] === 'blob', size: Number(header[2]) } : undefined;
+}
+
+/** One `git cat-file --batch` reply body; keeps only the first SHEBANG_HEAD_BYTES of a blob. */
+class BatchBody {
+  /** The body is followed by a newline that is not part of the content. */
+  left: number;
+  private readonly parts: Buffer[] = [];
+  private kept = 0;
+  private readonly limit: number;
+
+  constructor(
+    private readonly blob: boolean,
+    size: number,
+  ) {
+    this.left = size + 1;
+    this.limit = Math.min(size, SHEBANG_HEAD_BYTES);
+  }
+
+  /** Consumes this body's bytes from the start of `data` and returns the rest. */
+  consume(data: Buffer): Buffer {
+    const take = Math.min(this.left, data.length);
+    if (this.blob && this.kept < this.limit) {
+      const part = data.subarray(0, Math.min(take, this.limit - this.kept));
+      this.parts.push(part);
+      this.kept += part.length;
+    }
+    this.left -= take;
+    return data.subarray(take);
+  }
+
+  head(): string | undefined {
+    return this.blob ? Buffer.concat(this.parts).toString('utf8') : undefined;
+  }
+}
+
 /**
  * The first SHEBANG_HEAD_BYTES of each Git blob (`HEAD:path`, `:0:path`), read
  * through one `git cat-file --batch`. `undefined` means Git reported no file
@@ -1504,7 +1543,7 @@ async function readGitBlobHeads(
   // The batch protocol is line-based; a name with a newline cannot be asked for.
   const asked = objects.flatMap((object, i) => (object.includes('\n') ? [] : [i]));
   if (asked.length === 0) return heads;
-  const { spawn } = await import('child_process');
+  const { spawn } = await import('node:child_process');
   return new Promise((resolve) => {
     const git = spawn('git', ['cat-file', '--batch'], {
       cwd,
@@ -1512,42 +1551,27 @@ async function readGitBlobHeads(
       windowsHide: true,
       timeout: 60_000,
     });
-    let pending = Buffer.alloc(0);
+    let pending: Buffer = Buffer.alloc(0);
     let next = 0; // position in `asked` of the reply being read
-    let body: { blob: boolean; left: number; head: Buffer[]; limit: number } | undefined;
+    let body: BatchBody | undefined;
     git.stdout.on('data', (chunk: Buffer) => {
       pending = Buffer.concat([pending, chunk]);
       while (next < asked.length) {
         if (!body) {
           const end = pending.indexOf(0x0a);
           if (end < 0) return;
-          // A present object is `<sha> <type> <size>`; anything else (`<name> missing`) has no body.
-          const header = /^[0-9a-f]{40,64} (\S+) (\d+)$/.exec(pending.subarray(0, end).toString());
+          const header = batchHeader(pending.subarray(0, end).toString());
           pending = pending.subarray(end + 1);
           if (!header) {
             heads[asked[next++]] = undefined;
             continue;
           }
-          const size = Number(header[2]);
-          // The body is followed by a newline that is not part of the content.
-          body = {
-            blob: header[1] === 'blob',
-            left: size + 1,
-            head: [],
-            limit: Math.min(size, SHEBANG_HEAD_BYTES),
-          };
+          body = new BatchBody(header.blob, header.size);
         }
-        const take = Math.min(body.left, pending.length);
-        const kept = body.head.reduce((n, part) => n + part.length, 0);
-        if (body.blob && kept < body.limit) {
-          body.head.push(pending.subarray(0, Math.min(take, body.limit - kept)));
-        }
-        pending = pending.subarray(take);
-        body.left -= take;
+        pending = body.consume(pending);
         if (body.left > 0) return;
-        heads[asked[next]] = body.blob ? Buffer.concat(body.head).toString('utf8') : undefined;
+        heads[asked[next++]] = body.head();
         body = undefined;
-        next++;
       }
     });
     git.on('error', () => resolve(heads));
@@ -7744,13 +7768,17 @@ export class LocalBackend {
     // the consumed labels, so a definition label added later still reaches the
     // planner. labels(n) is the node's single label as a string on LadybugDB
     // (labels(n)[0] is unreliable); it also tolerates an index with no BasicBlock table.
+    // An extensionless File also carries the start of its indexed text, which
+    // classifies it if it cannot be read at rename time (#2707).
     const rows = await executeQuery(
       repo.lbugPath,
       `MATCH (n) WHERE n.filePath IS NOT NULL AND n.filePath <> ''
          AND labels(n) <> 'BasicBlock'
        RETURN n.id AS id, n.name AS name, n.filePath AS filePath,
               n.startLine AS startLine, n.endLine AS endLine,
-              n.isExported AS isExported`,
+              n.isExported AS isExported,
+              CASE WHEN n.id STARTS WITH 'File:' AND NOT n.name CONTAINS '.'
+                THEN substring(n.content, 1, ${SHEBANG_HEAD_BYTES}) END AS indexedHead`,
     );
     const graphNodes: GraphNode[] = rows.map((row: any) => ({
       id: row.id,
@@ -7764,6 +7792,7 @@ export class LocalBackend {
         // The indexed export verdict, read by providers whose refinement lives outside the
         // indexed sources (R rename's second privacy check). Absent on tables without the column.
         ...(typeof row.isExported === 'boolean' ? { isExported: row.isExported } : {}),
+        ...(typeof row.indexedHead === 'string' ? { indexedHead: row.indexedHead } : {}),
       },
     }));
     const referenceRows = await executeParameterized(

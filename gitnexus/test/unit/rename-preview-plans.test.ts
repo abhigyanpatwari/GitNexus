@@ -233,15 +233,69 @@ describe('immutable rename preview capabilities', () => {
     expect(await renameSourceInventory(root)).toEqual(['a.ts', 'deploy']);
   });
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
-    'leaves an unreadable extensionless file out instead of failing every rename (#2707)',
+    'fails the inventory when an extensionless file cannot be opened (#2707)',
     async () => {
-      const locked = path.join(root, 'PG_DATA');
+      const locked = path.join(root, 'deploy');
       await fs.writeFile(locked, '#!/usr/bin/env python3\n');
       await fs.chmod(locked, 0o000);
       try {
-        expect(await renameSourceInventory(root)).toEqual(['a.ts']);
+        await expect(renameSourceInventory(root)).rejects.toMatchObject({
+          code: 'incomplete_semantics',
+          message: expect.stringContaining('deploy'),
+        });
       } finally {
         await fs.chmod(locked, 0o644);
+      }
+    },
+  );
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'classifies an unreadable file by the text the index stored for it (#2707)',
+    async () => {
+      const indexed = (filePath: string, indexedHead: string) =>
+        ({
+          id: `File:${filePath}`,
+          label: 'File',
+          properties: { name: filePath, filePath, indexedHead },
+        }) as GraphNode;
+      const lock = async (file: string, source: string) => {
+        await fs.writeFile(path.join(root, file), source);
+        await fs.chmod(path.join(root, file), 0o000);
+      };
+      try {
+        // Stored as data at analyze time: not a source, so it stays out.
+        await lock('PG_DATA', 'data\n');
+        expect(await renameSourceInventory(root, [indexed('PG_DATA', 'data ')])).toEqual(['a.ts']);
+        // Stored as a script, or not stored at all: it cannot be left out.
+        await lock('deploy', '#!/usr/bin/env python3\n');
+        for (const stored of ['#!/usr/bin/env python3 ', '']) {
+          await expect(
+            renameSourceInventory(root, [indexed('PG_DATA', 'data '), indexed('deploy', stored)]),
+          ).rejects.toMatchObject({
+            code: 'incomplete_semantics',
+            message: expect.stringContaining('deploy'),
+          });
+        }
+      } finally {
+        for (const file of ['PG_DATA', 'deploy'])
+          await fs.chmod(path.join(root, file), 0o644).catch(() => {});
+      }
+    },
+  );
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'fails the inventory when a script sits in a directory it cannot enter (#2707)',
+    async () => {
+      // Listed by the walker, but its type cannot be checked: not proven to be data.
+      const scripts = path.join(root, 'scripts');
+      await fs.mkdir(scripts);
+      await fs.writeFile(path.join(scripts, 'run'), '#!/usr/bin/env python3\n');
+      await fs.chmod(scripts, 0o644);
+      try {
+        await expect(renameSourceInventory(root)).rejects.toMatchObject({
+          code: 'incomplete_semantics',
+          message: expect.stringContaining('scripts/run'),
+        });
+      } finally {
+        await fs.chmod(scripts, 0o755);
       }
     },
   );

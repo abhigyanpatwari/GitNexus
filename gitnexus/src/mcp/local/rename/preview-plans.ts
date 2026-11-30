@@ -65,8 +65,42 @@ export async function readRenameSourceVersion(file: string): Promise<RenameSourc
   return { real, hash: digest.digest('hex') };
 }
 
-/** Include untracked and oversized sources; a size filter must not hide new targets. */
-export async function renameSourceInventory(root: string): Promise<string[]> {
+/**
+ * The first bytes of an extensionless file (#2707). A file that cannot be checked
+ * or read might be a script referring to the symbol, so it fails, unless the
+ * text the index stored for it (`indexedHead`) shows it is not a source: then it
+ * reads as '' and stays out of scope, like a readable data file.
+ */
+export async function extensionlessHead(
+  absolutePath: string,
+  filePath: string,
+  indexedHead: unknown,
+): Promise<string> {
+  try {
+    return await readFileHead(absolutePath);
+  } catch (error) {
+    if (typeof indexedHead === 'string' && indexedHead !== '') {
+      const { getLanguageForFileContent } =
+        await import('../../../core/ingestion/languages/index.js');
+      if (getLanguageForFileContent(filePath, indexedHead) === null) return '';
+    }
+    const code = (error as NodeJS.ErrnoException | undefined)?.code;
+    const reason = code ? ` (${code})` : '';
+    throw new RenameFailure(
+      'incomplete_semantics',
+      `Cannot read ${filePath}${reason}, which may be a script that refers to this symbol, so rename coverage is incomplete. Make it readable, or exclude it in .gitnexusignore and re-analyze, then preview again.`,
+    );
+  }
+}
+
+/**
+ * Include untracked and oversized sources; a size filter must not hide new targets.
+ * `nodes` supplies the indexed text of files that cannot be read.
+ */
+export async function renameSourceInventory(
+  root: string,
+  nodes: readonly GraphNode[] = [],
+): Promise<string[]> {
   // Provider modules belong to rename execution, never MCP server startup.
   const { getLanguageForFileContent, getProviderForFile, needsContentLanguageClassification } =
     await import('../../../core/ingestion/languages/index.js');
@@ -84,15 +118,26 @@ export async function renameSourceInventory(root: string): Promise<string[]> {
       const candidates = files.filter(
         (file) => !known.has(file) && needsContentLanguageClassification(file),
       );
-      // An unreadable file cannot be classified, so it stays out like any other
-      // extensionless file: failing here would block renames in every language
-      // over one unrelated unreadable file. If it later becomes readable and
-      // classifies, the source set changes and apply rejects the stale preview.
+      // A file that cannot be checked or opened might be a script, so the
+      // inventory fails unless its indexed text shows it is not one; vanished
+      // and non-regular entries read as ''.
+      const indexedHeads = new Map(
+        nodes
+          .filter((node) => node.label === 'File')
+          .map((node) => [node.properties.filePath, node.properties.indexedHead]),
+      );
+      let readError: unknown;
       const heads = await mapConcurrent(
         candidates,
-        (file) => readFileHead(path.join(root, file)).catch(() => ''),
-        { concurrency: READ_CONCURRENCY },
+        (file) => extensionlessHead(path.join(root, file), file, indexedHeads.get(file)),
+        {
+          concurrency: READ_CONCURRENCY,
+          onError: (error) => {
+            readError ??= error;
+          },
+        },
       );
+      if (readError !== undefined) throw readError;
       const scripts = candidates.filter(
         (file, i) => getLanguageForFileContent(file, heads[i] ?? '') !== null,
       );
@@ -235,7 +280,9 @@ export class RenamePreviewPlans {
         'stale_graph',
         'The indexed target set changed after preview. Review a fresh preview.',
       );
-    if (JSON.stringify(preview.sources) !== JSON.stringify(await renameSourceInventory(root)))
+    if (
+      JSON.stringify(preview.sources) !== JSON.stringify(await renameSourceInventory(root, nodes))
+    )
       throw new RenameFailure(
         'source_set_changed',
         'The repository source-file set changed after preview, including untracked files. Re-analyze and review a fresh preview.',

@@ -166,7 +166,37 @@ describe('graph and SemanticModel rename', () => {
   });
 
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
-    'renames despite an unreadable extensionless file in the index (#2707)',
+    'plans nothing when an extensionless file in the index cannot be opened (#2707)',
+    async () => {
+      const file = 'model.py';
+      const locked = path.join(root, 'deploy');
+      await fs.writeFile(locked, '#!/usr/bin/env python3\nfrom model import target\n');
+      await fs.chmod(locked, 0o000);
+      try {
+        const nodes = await fixture(file, 'def target(): pass\ntarget()\n', [
+          { id: 'File:deploy', label: 'File', properties: { name: 'deploy', filePath: 'deploy' } },
+        ] as GraphNode[]);
+        nodes[1]!.properties.startLine = 0;
+        // The planner itself refuses, not just the source inventory before it.
+        await expect(
+          planGraphRename(
+            root,
+            { uid: nodes[1]!.id, name: 'target', filePath: file, startLine: 1 },
+            { new_name: 'Renamed' },
+            nodes,
+          ),
+        ).rejects.toMatchObject({
+          code: 'incomplete_semantics',
+          message: expect.stringContaining('deploy'),
+        });
+      } finally {
+        await fs.chmod(locked, 0o644);
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'blocks a rename when an extensionless file in the index cannot be opened (#2707)',
     async () => {
       const file = 'model.py';
       const source = 'def target(): pass\ntarget()\n';
@@ -182,16 +212,135 @@ describe('graph and SemanticModel rename', () => {
           },
         ] as GraphNode[]);
         nodes[1]!.properties.startLine = 0;
-        await expectSupportedPreviewAndApply(
+        // It might be a script referring to `target`; nothing proves it is not.
+        await expectBlockedPreviewAndApply(
           file,
           source,
           { uid: nodes[1]!.id, name: 'target', filePath: file, startLine: 1 },
           nodes,
+          'incomplete_semantics',
+        );
+      } finally {
+        await fs.chmod(locked, 0o644);
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'renames despite an unreadable file the index stored as data (#2707)',
+    async () => {
+      const file = 'model.py';
+      const source = 'def target(): pass\ntarget()\n';
+      const locked = path.join(root, 'PG_DATA');
+      await fs.writeFile(locked, 'data\n');
+      await fs.chmod(locked, 0o000);
+      try {
+        const nodes = await fixture(file, source, [
+          {
+            id: 'File:PG_DATA',
+            label: 'File',
+            properties: { name: 'PG_DATA', filePath: 'PG_DATA', indexedHead: 'data ' },
+          },
+        ] as GraphNode[]);
+        nodes[1]!.properties.startLine = 0;
+        const symbol = { uid: nodes[1]!.id, name: 'target', filePath: file, startLine: 1 };
+        const preview = await renameSymbol(
+          root,
+          symbol,
+          { new_name: 'Renamed', dry_run: true },
+          nodes,
+        );
+        expect(preview).toMatchObject({ status: 'success', files_affected: 1 });
+        // Applying the reviewed plan re-checks the source set the same way.
+        const applied = await renameSymbol(
+          root,
+          symbol,
+          { new_name: 'Renamed', dry_run: false, plan_token: preview.plan_token },
+          nodes,
+        );
+        expect(applied).toMatchObject({ status: 'success', applied: true });
+        expect(await fs.readFile(path.join(root, file), 'utf8')).toBe(
           'def Renamed(): pass\nRenamed()\n',
         );
       } finally {
         await fs.chmod(locked, 0o644);
       }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'plans nothing for an unreadable file the index stored as a script (#2707)',
+    async () => {
+      const file = 'model.py';
+      const locked = path.join(root, 'deploy');
+      await fs.writeFile(locked, '#!/usr/bin/env python3\nfrom model import target\n');
+      await fs.chmod(locked, 0o000);
+      try {
+        const nodes = await fixture(file, 'def target(): pass\ntarget()\n', [
+          {
+            id: 'File:deploy',
+            label: 'File',
+            properties: {
+              name: 'deploy',
+              filePath: 'deploy',
+              indexedHead: '#!/usr/bin/env python3 from model import target ',
+            },
+          },
+        ] as GraphNode[]);
+        nodes[1]!.properties.startLine = 0;
+        await expect(
+          planGraphRename(
+            root,
+            { uid: nodes[1]!.id, name: 'target', filePath: file, startLine: 1 },
+            { new_name: 'Renamed' },
+            nodes,
+          ),
+        ).rejects.toMatchObject({
+          code: 'incomplete_semantics',
+          message: expect.stringContaining('deploy'),
+        });
+      } finally {
+        await fs.chmod(locked, 0o644);
+      }
+    },
+  );
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'refuses to apply when a previewed script becomes unreadable (#2707)',
+    async () => {
+      const file = 'model.py';
+      const source = 'def target(): pass\ntarget()\n';
+      const script = path.join(root, 'deploy');
+      await fs.writeFile(script, '#!/usr/bin/env python3\nfrom model import target\n');
+      const nodes = await fixture(file, source, [
+        { id: 'File:deploy', label: 'File', properties: { name: 'deploy', filePath: 'deploy' } },
+      ] as GraphNode[]);
+      nodes[1]!.properties.startLine = 0;
+      const symbol = { uid: nodes[1]!.id, name: 'target', filePath: file, startLine: 1 };
+      const preview = await renameSymbol(
+        root,
+        symbol,
+        { new_name: 'Renamed', dry_run: true },
+        nodes,
+      );
+      expect(preview).toMatchObject({ status: 'success', files_affected: 2 });
+      await fs.chmod(script, 0o000);
+      try {
+        const applied = await renameSymbol(
+          root,
+          symbol,
+          { new_name: 'Renamed', dry_run: false, plan_token: preview.plan_token },
+          nodes,
+        );
+        expect(applied).toMatchObject({
+          status: 'error',
+          applied: false,
+          code: 'incomplete_semantics',
+        });
+      } finally {
+        await fs.chmod(script, 0o644);
+      }
+      expect(await fs.readFile(path.join(root, file), 'utf8')).toBe(source);
     },
   );
 

@@ -18,7 +18,7 @@
  * the symbols come out in, and the label they carry.
  */
 import { describe, it, expect, vi, beforeEach } from 'vitest';
-import { execFileSync, spawn } from 'child_process';
+import { execFileSync, spawn } from 'node:child_process';
 import { mkdirSync, rmSync, writeFileSync } from 'fs';
 import path from 'path';
 
@@ -38,8 +38,8 @@ vi.mock('../../src/core/lbug/pool-adapter.js', async (importOriginal) => {
 });
 
 // Pass-through, so a test can make one Git subprocess fail.
-vi.mock('child_process', async (importOriginal) => {
-  const actual = await importOriginal<typeof import('child_process')>();
+vi.mock('node:child_process', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:child_process')>();
   return { ...actual, spawn: vi.fn(actual.spawn) };
 });
 

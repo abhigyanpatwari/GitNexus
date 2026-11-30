@@ -225,7 +225,8 @@ export const pythonProvider = defineLanguage({
   // Notebook captures map JSON rows but retain extracted Python columns.
   referenceSourceText: (_text, filePath) => (isNotebookFilename(filePath) ? null : undefined),
   extensions: ['.py', '.ipynb'],
-  ...shebangClassifier(/^(python|pypy)[\d.]*$/),
+  // `t` is the free-threaded build (python3.13t).
+  ...shebangClassifier(/^(python|pypy)[\d.]*t?$/),
   entryPointPatterns: [/^app$/, /^(get|post|put|delete|patch)_/i, /^api_/, /^view_/],
   astFrameworkPatterns: [
     {
