@@ -405,7 +405,7 @@ export function extractNestRoutes(
   const classes = () => (classIndex ??= indexClassesByName(tree.rootNode));
 
   const visit = (node: Parser.SyntaxNode): void => {
-    if (CLASS_DECLARATION_TYPES.has(node.type) || isAnonymousDefaultClass(node)) {
+    if (isControllerClass(node)) {
       const prefix = controllerPrefix(node, filePath);
       // `undefined` — not a controller at all. `null` — a controller whose
       // prefix could not be read, so its routes' URLs are unknowable.
@@ -470,7 +470,7 @@ export function extractNestInheritanceFacts(
       classes = classFacts(root, byName, anonymous, filePath, parsedImports, lineOffset);
     }
     if ((byName.size > 0 || anonymous !== undefined) && text.includes(CONTROLLER_HINT)) {
-      controllers = openControllers(root, byName, anonymous, filePath, parsedImports, lineOffset);
+      controllers = openControllers(root, byName, filePath, parsedImports, lineOffset);
     }
   }
 
@@ -582,9 +582,14 @@ function classFacts(
   // Read on the first class that needs it: most files with classes have none
   // that extends anything or declares a route.
   let exportedAs: ReadonlyMap<string, string[]> | undefined;
-  const exportNames = (name: string): string[] => {
+  const exportIdentity = (name: string | undefined, node: Parser.SyntaxNode) => {
+    if (name === undefined) return { exportedAs: ['default'] };
     exportedAs ??= exportedClassNames(root);
-    return exportedAs.get(name) ?? [];
+    const aliases = exportedAs.get(name) ?? [];
+    if (exportedConstClassName(node) !== undefined) {
+      return { name, constExpression: true, exportedAs: [...new Set([name, ...aliases])] };
+    }
+    return { name, exportedAs: aliases };
   };
 
   const candidates: Iterable<readonly [string | undefined, Parser.SyntaxNode | null]> =
@@ -600,8 +605,7 @@ function classFacts(
     const names = new Set<string>();
     const readable = addPrototypeNames(node, names);
     out.push({
-      ...(name === undefined ? {} : { name }),
-      exportedAs: name === undefined ? ['default'] : exportNames(name),
+      ...exportIdentity(name, node),
       ...(base === undefined ? {} : { base }),
       names: readable ? [...names] : null,
       routes: routes.flatMap((route) => {
@@ -625,20 +629,19 @@ function classFacts(
 
 /**
  * The controllers of a file whose chain of same-file base classes ends at an
- * import. `anonymous` is the class of `export default class { … }`, which can
- * be a controller like any other.
+ * import.
  */
 function openControllers(
   root: Parser.SyntaxNode,
   byName: ReadonlyMap<string, Parser.SyntaxNode | null>,
-  anonymous: Parser.SyntaxNode | undefined,
   filePath: string,
   parsedImports: readonly ParsedImport[],
   lineOffset: number,
 ): NestOpenController[] {
   const out: NestOpenController[] = [];
-  const declared = root.descendantsOfType([...CLASS_DECLARATION_TYPES]);
-  for (const node of anonymous === undefined ? declared : [...declared, anonymous]) {
+  const declared = root.descendantsOfType([...CLASS_DECLARATION_TYPES, 'class']);
+  for (const node of declared) {
+    if (!isControllerClass(node)) continue;
     // Most controllers extend nothing; they are settled before any decorator is read.
     if (extendedClassName(node) === null) continue;
     const prefix = readController(node)?.prefix;
@@ -655,6 +658,7 @@ function openControllers(
       // The name, not the node: a decorator belongs to the class node unless
       // the class is exported, so the node does not start on a fixed line.
       lineNumber: (node.childForFieldName('name') ?? node).startPosition.row + 1 + lineOffset,
+      ...(open.nested ? { nested: true } : {}),
       redeclared: [...open.redeclared],
       claimed: [
         ...new Set(
@@ -895,6 +899,42 @@ function isAnonymousDefaultClass(node: Parser.SyntaxNode): boolean {
   );
 }
 
+/** SWC legacy decorators can register this shape; tsc experimentalDecorators rejects it (TS1206). */
+function exportedConstClassName(node: Parser.SyntaxNode): string | undefined {
+  if (node.type !== 'class') return undefined;
+  const binding = node.parent;
+  if (binding?.type !== 'variable_declarator' || binding.childForFieldName('value')?.id !== node.id)
+    return undefined;
+  const declaration = binding.parent;
+  const statement = declaration?.parent;
+  if (
+    declaration?.type !== 'lexical_declaration' ||
+    declaration.firstChild?.type !== 'const' ||
+    statement?.type !== 'export_statement' ||
+    statement.parent?.type !== 'program'
+  )
+    return undefined;
+  const name = binding.childForFieldName('name');
+  return name?.type === 'identifier' ? name.text : undefined;
+}
+
+function isControllerClass(node: Parser.SyntaxNode): boolean {
+  return (
+    CLASS_DECLARATION_TYPES.has(node.type) ||
+    isAnonymousDefaultClass(node) ||
+    exportedConstClassName(node) !== undefined
+  );
+}
+
+function isTopLevelClass(node: Parser.SyntaxNode): boolean {
+  const parent = node.parent;
+  return (
+    parent?.type === 'program' ||
+    (parent?.type === 'export_statement' && parent.parent?.type === 'program') ||
+    exportedConstClassName(node) !== undefined
+  );
+}
+
 /**
  * The file's top-level classes by name. A name maps to `null` when a class of
  * that name is declared more than once, or only inside a function or
@@ -904,14 +944,12 @@ function isAnonymousDefaultClass(node: Parser.SyntaxNode): boolean {
  */
 function indexClassesByName(root: Parser.SyntaxNode): Map<string, Parser.SyntaxNode | null> {
   const byName = new Map<string, Parser.SyntaxNode | null>();
-  for (const node of root.descendantsOfType([...CLASS_DECLARATION_TYPES])) {
-    const name = node.childForFieldName('name')?.text;
-    if (name === undefined) continue;
-    const parent = node.parent;
-    const topLevel =
-      parent?.type === 'program' ||
-      (parent?.type === 'export_statement' && parent.parent?.type === 'program');
-    byName.set(name, byName.has(name) || !topLevel ? null : node);
+  for (const node of root.descendantsOfType([...CLASS_DECLARATION_TYPES, 'class'])) {
+    const name =
+      node.type === 'class' ? exportedConstClassName(node) : node.childForFieldName('name')?.text;
+    if (name === undefined || (node.type === 'class' && readController(node) === undefined))
+      continue;
+    byName.set(name, byName.has(name) || !isTopLevelClass(node) ? null : node);
   }
   return byName;
 }
@@ -939,7 +977,7 @@ function collectInheritedRoutes(
   lineOffset: number,
   out: ExtractedDecoratorRoute[],
   classes: () => ReadonlyMap<string, Parser.SyntaxNode | null>,
-): { baseName: string; redeclared: ReadonlySet<string> } | undefined {
+): { baseName: string; redeclared: ReadonlySet<string>; nested: boolean } | undefined {
   const redeclared = new Set<string>();
   // A chain that loops (`A extends B`, `B extends A`) cannot run, but the
   // indexer still has to finish on it. Classes are told apart by position.
@@ -951,9 +989,12 @@ function collectInheritedRoutes(
     if (baseName === null) return undefined;
     const base = classes().get(baseName);
     if (base === null || (base !== undefined && walked.has(base.startIndex))) return undefined;
+    // Without lexical resolution, a nested class may extend a shadowing local binding.
+    if (base && exportedConstClassName(base) !== undefined && !isTopLevelClass(current))
+      return undefined;
 
     if (!addPrototypeNames(current, redeclared)) return undefined;
-    if (base === undefined) return { baseName, redeclared };
+    if (base === undefined) return { baseName, redeclared, nested: !isTopLevelClass(current) };
     walked.add(base.startIndex);
     collectClassRoutes(base, prefix, filePath, lineOffset, out, redeclared);
     current = base;
@@ -999,6 +1040,9 @@ function collectClassRoutes(
 ): void {
   const body = classNode.childForFieldName('body');
   if (!body) return;
+  const isConstExpression = exportedConstClassName(classNode) !== undefined;
+  const expressionHandlerRange = (member: Parser.SyntaxNode) =>
+    isConstExpression ? { handlerRange: methodRange(member, lineOffset) } : {};
 
   // ONE forward pass over the body, accumulating the decorator run and flushing
   // it at each method. Calling `precedingDecorators` per method instead is
@@ -1076,6 +1120,7 @@ function collectClassRoutes(
           lineNumber: member.startPosition.row + 1 + lineOffset,
           prefix: prefix === '' ? null : prefix,
           ...(handlerName === undefined ? {} : { handlerName }),
+          ...expressionHandlerRange(member),
         };
         out.push(route);
         handlerRanges?.set(route, methodRange(member, lineOffset));
