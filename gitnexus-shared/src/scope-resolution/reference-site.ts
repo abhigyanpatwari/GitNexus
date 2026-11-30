@@ -135,6 +135,9 @@ export interface ReferenceSite {
   readonly explicitReceiver?: { readonly name: string };
   /** Argument count at the call site; used by `provider.arityCompatibility`. */
   readonly arity?: number;
+  /** Explicitly named arguments and an outside-parentheses lambda, when present. */
+  readonly namedArguments?: readonly string[];
+  readonly hasTrailingLambda?: true;
   /** Placement of array spreads in the call's direct argument list. */
   readonly spreadArguments?: NonNullable<Callsite['spreadArguments']>;
   /**
