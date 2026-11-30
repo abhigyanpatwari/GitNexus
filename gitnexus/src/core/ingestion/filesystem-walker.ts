@@ -185,7 +185,16 @@ export const walkRepositoryPaths = async (
     const results = await Promise.allSettled(
       batch.map(async (relativePath) => {
         const fullPath = path.join(repoPath, relativePath);
-        const stat = await fs.stat(fullPath);
+        const stat = await fs.stat(fullPath).catch(async (error: unknown) => {
+          if (
+            options.failStatForPaths?.has(relativePath) &&
+            (await isDanglingSymlink(fullPath, error))
+          ) {
+            return null;
+          }
+          throw error;
+        });
+        if (stat === null) return null;
         // glob's nodir still returns symlinks to directories. Follow the same
         // target that hashing reads, retaining file symlinks but no directories
         // or special files that cannot belong to the indexed coverage set.
@@ -204,11 +213,7 @@ export const walkRepositoryPaths = async (
     );
 
     for (const [index, result] of results.entries()) {
-      if (
-        result.status === 'rejected' &&
-        options.failStatForPaths?.has(batch[index]) &&
-        !(await isDanglingSymlink(path.join(repoPath, batch[index]), result.reason))
-      ) {
+      if (result.status === 'rejected' && options.failStatForPaths?.has(batch[index])) {
         // A failed stat is not evidence that an unverified path left coverage.
         throw result.reason;
       }
