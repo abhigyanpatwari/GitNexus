@@ -119,6 +119,7 @@ export const kotlinScopeResolver: ScopeResolver = {
 
   mergeBindings: (existing, incoming) => [...kotlinMergeBindings([...existing, ...incoming])],
 
+  checkCrossFileFunctionArity: true,
   arityCompatibility: (callsite, def) => kotlinArityCompatibility(def, callsite),
 
   buildMro: (graph, parsedFiles, nodeLookup) => buildKotlinMro(graph, parsedFiles, nodeLookup),
