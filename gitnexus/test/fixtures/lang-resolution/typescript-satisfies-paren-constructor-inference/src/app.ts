@@ -61,3 +61,22 @@ export function saveUserQualifiedCast() {
   user.save();
 }
 
+export function saveCommentedUser() {
+  const user = (/* before value */ ((new User()) satisfies Saveable));
+  user.save();
+}
+
+export function saveQualifiedTrivia() {
+  const user = new models /* namespace */ .User()!;
+  user.save();
+}
+
+export function saveDeclaredPlainCast() {
+  const repo: Repo = new User() as User;
+  repo.save();
+}
+
+export function saveDeclaredWrappedCast() {
+  const repo: Repo = (new User() as User);
+  repo.save();
+}
