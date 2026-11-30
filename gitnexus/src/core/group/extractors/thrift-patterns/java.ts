@@ -231,6 +231,11 @@ function serviceFromFieldAnnotations(
   return null;
 }
 
+function simpleImportName(qualifiedName: string): string {
+  const lastDot = qualifiedName.lastIndexOf('.');
+  return lastDot === -1 ? qualifiedName : qualifiedName.slice(lastDot + 1).trimStart();
+}
+
 function collectVariableBindings(tree: Parser.Tree): ReadonlyMap<string, VariableBinding[]> {
   const imports = new Map<string, string>();
   for (const node of tree.rootNode.namedChildren) {
@@ -238,10 +243,7 @@ function collectVariableBindings(tree: Parser.Tree): ReadonlyMap<string, Variabl
     const [name, wildcard] = node.namedChildren.filter((child) => !child.isExtra);
     if (wildcard || name?.type !== 'scoped_identifier') continue;
     const qualifiedName = name.text;
-    const lastDot = qualifiedName.lastIndexOf('.');
-    const simpleName =
-      lastDot === -1 ? qualifiedName : qualifiedName.slice(lastDot + 1).trimStart();
-    imports.set(simpleName, qualifiedName);
+    imports.set(simpleImportName(qualifiedName), qualifiedName);
   }
 
   const bindings = new Map<string, VariableBinding[]>();
