@@ -3,6 +3,12 @@ import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { RightPanel } from '../../src/components/RightPanel';
 import type { ChatMessage } from '../../src/core/llm/types';
 
+vi.mock('react-i18next', () => ({
+  useTranslation: () => ({
+    t: (key: string) => (key === 'chat:usage.localCost' ? 'Local (free)' : key),
+  }),
+}));
+
 let mockChatMessages: ChatMessage[] = [];
 
 vi.mock('../../src/hooks/useAppState', () => ({
@@ -97,10 +103,10 @@ describe('RightPanel token usage and cost display', () => {
     render(<RightPanel />);
 
     const conversationBadge = screen.getByTestId('conversation-token-usage');
-    expect(conversationBadge.textContent).toContain('chat:usage.localCost');
+    expect(conversationBadge.textContent).toContain('Local (free)');
 
     const messageUsage = screen.getByTestId('message-token-usage');
-    expect(messageUsage.textContent).toContain('chat:usage.localCost');
+    expect(messageUsage.textContent).toContain('Local (free)');
   });
 
   it('does not label mixed local and unknown-cost turns as Local (free)', () => {
@@ -119,15 +125,14 @@ describe('RightPanel token usage and cost display', () => {
         content: 'Unknown cloud model answer',
         tokenUsage: { inputTokens: 600, outputTokens: 200, totalTokens: 800 },
         estimatedCostUsd: null,
+        usageIncomplete: true,
         timestamp: 1003,
       },
     ];
 
     render(<RightPanel />);
 
-    const conversationBadge = screen.getByTestId('conversation-token-usage');
-    expect(conversationBadge.textContent).not.toContain('chat:usage.localCost');
-    expect(conversationBadge.textContent).not.toContain('$0.00');
+    expect(screen.queryByTestId('conversation-token-usage')).toBeNull();
   });
 
   it('does not label conversation as Local (free) when cloud assistant turn has no usage metadata', () => {
@@ -145,15 +150,14 @@ describe('RightPanel token usage and cost display', () => {
         role: 'assistant',
         content: 'Cloud answer with missing/free usage metadata',
         estimatedCostUsd: null,
+        usageIncomplete: true,
         timestamp: 1003,
       },
     ];
 
     render(<RightPanel />);
 
-    const conversationBadge = screen.getByTestId('conversation-token-usage');
-    expect(conversationBadge.textContent).not.toContain('chat:usage.localCost');
-    expect(conversationBadge.textContent).not.toContain('$0.00');
+    expect(screen.queryByTestId('conversation-token-usage')).toBeNull();
   });
 
   it('does not present partial token usage or cost as a complete conversation total', () => {

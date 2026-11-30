@@ -1115,6 +1115,9 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
               break;
 
             case 'budget_exceeded': {
+              // A stopped run may have omitted usage in an earlier model step;
+              // conservatively never present its accumulated usage as complete.
+              usageIncomplete = true;
               if (chunk.usage) {
                 messageUsage = chunk.usage;
                 estimatedCostUsd = estimateCostUsd(

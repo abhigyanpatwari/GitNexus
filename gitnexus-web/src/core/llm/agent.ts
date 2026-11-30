@@ -1047,9 +1047,8 @@ export async function* streamAgentResponse(
       allModelStepKeys.size > 0 &&
       Array.from(allModelStepKeys).some((key) => !usageByMsgKey.has(key));
 
-    // Usage completeness affects what the UI may truthfully call a total, even
-    // when the budget is disabled. A zero budget disables enforcement, not this
-    // provider capability check.
+    // Budget enforcement is unavailable only for budgeted turns. Usage
+    // completeness is separately reported below for honest UI totals.
     const usageUnavailable = tokenBudget > 0 && hasMissingStepUsage;
 
     yield {
