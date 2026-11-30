@@ -312,14 +312,14 @@ export class WikiGenerator {
   }
 
   /**
-   * Grouping prompt limit in `estimateTokens` units: the fixed cap, lowered
-   * when the model's window leaves less room (chars/4 undershoots, so the
-   * window-derived limit is scaled by 3/4 to match the safer 3 chars/token).
+   * Grouping prompt limit in `estimateTokensSafe` units: the window's room
+   * for the grouping system prompt, capped at the same 400,000 ASCII
+   * characters that GROUPING_TOKEN_BUDGET allowed at chars / 4.
    */
   private groupingBudget(): number {
     return Math.min(
-      GROUPING_TOKEN_BUDGET,
-      Math.floor(this.promptBudget(GROUPING_SYSTEM_PROMPT) * 0.75),
+      Math.floor((GROUPING_TOKEN_BUDGET * 4) / 3),
+      this.promptBudget(GROUPING_SYSTEM_PROMPT),
     );
   }
 
@@ -642,7 +642,7 @@ export class WikiGenerator {
 
     let grouping: Record<string, string[]>;
 
-    if (estimateTokens(prompt) <= this.groupingBudget()) {
+    if (estimateTokensSafe(prompt) <= this.groupingBudget()) {
       // Grouping is a structured-data phase (JSON output), not documentation.
       // Do NOT apply buildSystemPrompt here — a language instruction would risk
       // translating module-name keys, breaking slug stability and JSON parsing.
@@ -834,7 +834,7 @@ export class WikiGenerator {
       FILE_LIST: fileList,
       DIRECTORY_TREE: dirTree,
     });
-    return estimateTokens(prompt);
+    return estimateTokensSafe(prompt);
   }
 
   private trimSymbolsToFit(file: FileWithExports): FileWithExports {

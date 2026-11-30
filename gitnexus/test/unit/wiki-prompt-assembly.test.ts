@@ -11,6 +11,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { WikiGenerator, type ModuleTreeNode } from '../../src/core/wiki/generator.js';
 import type { LLMConfig } from '../../src/core/wiki/llm-client.js';
+import { fillTemplate } from '../../src/core/wiki/prompts.js';
 import {
   estimateTokensSafe,
   minContextWindow,
@@ -163,6 +164,42 @@ describe('wiki prompt assembly within the context window', () => {
     ).generateOverview(tree);
     expectEveryRequestWithin(8_000, 1_000);
     expect(estimateTokensSafe('模組')).toBe(2);
+  });
+
+  it('keeps every grouping request within budget when exports are CJK', async () => {
+    const files = Array.from({ length: 120 }, (_, i) => ({
+      filePath: `src/模組${i}/處理器${i}.ts`,
+      symbols: Array.from({ length: 8 }, (_, j) => ({
+        name: `處理請求與回應的函式${i}之${j}`,
+        type: 'Function',
+      })),
+    }));
+    await (
+      generator(8_000, 1_000) as never as {
+        buildModuleTree(f: typeof files, groupAgain: boolean): Promise<ModuleTreeNode[]>;
+      }
+    ).buildModuleTree(files, true);
+    expectEveryRequestWithin(8_000, 1_000);
+  });
+
+  it('inserts a README that contains a template placeholder only once', async () => {
+    await writePages((i) => `Module ${i} handles requests. `.repeat(60));
+    await fs.writeFile(
+      path.join(repo, 'README.md'),
+      `# Project\n\nUses {{MODULE_SUMMARIES}} and {{MODULE_EDGES}} in its own docs.\n`,
+    );
+    await (
+      generator(8_000, 1_000) as never as { generateOverview(t: ModuleTreeNode[]): Promise<void> }
+    ).generateOverview(tree);
+    expectEveryRequestWithin(8_000, 1_000);
+    const prompt = callLLMMock.mock.calls[0][0] as string;
+    expect(prompt).toContain('Uses {{MODULE_SUMMARIES}} and {{MODULE_EDGES}}');
+    expect(prompt.split('module-0.md').length - 1).toBe(1);
+  });
+
+  it('inserts a value that contains replacement patterns literally', () => {
+    const value = "a $' b $` c $& d $$ e";
+    expect(fillTemplate('[{{A}}] tail [{{B}}]', { A: value, B: 'x' })).toBe(`[${value}] tail [x]`);
   });
 
   it('generates at the smallest window the configuration accepts, with the longest --lang', async () => {
