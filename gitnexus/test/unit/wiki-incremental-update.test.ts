@@ -367,5 +367,6 @@ describe('incremental wiki update of a module with sub-modules', () => {
     expect(await run()).toEqual({ pagesGenerated: 2, mode: 'incremental', failedModules: [] });
 
     expect(requests.map((r) => r.page)).toEqual(['Misc', 'overview']);
+    expect(requests[0].prompt).toContain('--- todo.ts ---');
   });
 });
