@@ -80,6 +80,10 @@ export type ConversionRankFn = (
  * undefined preserves the legacy arity + exact-type behavior.
  */
 export interface OverloadNarrowingHookCtx {
+  /** Provider evidence for a spread argument or a count above the fixed list.
+   * Undefined retains the generic variadic check. */
+  readonly providerArity?: (definition: SymbolDefinition) => ArityVerdict | undefined;
+  readonly hasSpreadArgument?: boolean;
   /** Shape-preserving per-argument sidecar aligned with `argTypes`. */
   readonly argumentTypeClasses?: ConstraintContext['argumentTypeClasses'];
   /** Conversion-rank scoring fallback (step 4b). Engages when the
@@ -117,6 +121,10 @@ export function narrowOverloadCandidates(
       : overloads.filter((d) => {
           const max = d.parameterCount;
           const min = d.requiredParameterCount;
+          if (hookCtx?.hasSpreadArgument || (max !== undefined && argCount > max)) {
+            const verdict = hookCtx?.providerArity?.(d);
+            if (verdict !== undefined) return verdict !== 'incompatible';
+          }
           if (max !== undefined && argCount > max) {
             // Variadic marker check is C#-specific (the 'params' keyword).
             // Other languages use their own marker — PHP uses '...' (see
