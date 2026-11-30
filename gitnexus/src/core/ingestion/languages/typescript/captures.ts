@@ -37,7 +37,9 @@ import {
   nodeToCapture,
   syntheticCapture,
   type SyntaxNode,
+  sourceRangeKey,
 } from '../../utils/ast-helpers.js';
+import { interpretTsTypeBinding } from './interpret.js';
 import {
   collectEsmExportEvidence,
   localExportSpecifiers,
@@ -981,7 +983,7 @@ export function emitTsScopeCaptures(
   // compound-receiver resolver's Case 3b then walks that path when the
   // destructured local is used as a receiver (e.g. `address.save()`).
   synthesizeDestructuringBindings(tree.rootNode, out);
-  synthesizeWrappedConstructorBindings(tree.rootNode, out);
+  const declaredCastSites = synthesizeWrappedConstructorBindings(tree.rootNode, out);
   synthesizeForOfMapTupleBindings(tree.rootNode, out);
   synthesizeTsInheritanceReferences(tree.rootNode, out);
   const callableFlows = synthesizeCallableFlowCaptures(tree.rootNode, TS_CALLABLE_CAPTURE_OPTIONS);
@@ -1050,7 +1052,7 @@ export function emitTsScopeCaptures(
   synthesizeCjsModuleExports(tree.rootNode, filePath, out, localImports);
 
   recordConditionalEsmExports(filePath, exportEvidence?.conditionalEsmExports, out);
-  return out;
+  return preferDeclaredTypesInConstructorCasts(out, declaredCastSites);
 }
 
 /** Select matching nodes in the existing parent-first, right-to-left order. */
@@ -1209,12 +1211,12 @@ function qualifiedHeritageName(node: SyntaxNode): string | undefined {
     const member = current.childForFieldName('property') ?? current.childForFieldName('name');
     if (!member || !['type_identifier', 'property_identifier', 'identifier'].includes(member.type))
       return undefined;
-    parts.unshift(canonicalTypeScriptName(member.text));
+    parts.push(canonicalTypeScriptName(member.text));
     current = current.childForFieldName('object') ?? current.childForFieldName('module');
   }
-  return current && ['identifier', 'type_identifier'].includes(current.type)
-    ? [canonicalTypeScriptName(current.text), ...parts].join('.')
-    : undefined;
+  if (!current || !['identifier', 'type_identifier'].includes(current.type)) return undefined;
+  parts.push(canonicalTypeScriptName(current.text));
+  return parts.reverse().join('.');
 }
 
 /** Resolve a TypeScript heritage base node to its bare simple-identifier node.
@@ -1360,8 +1362,9 @@ const ASSERTION_TARGET_TYPES: ReadonlySet<string> = new Set([
  * equal-strength bindings for one name resolve last-wins, so an appended
  * `let x = (new A())` would override a later `x = new B()`.
  */
-function synthesizeWrappedConstructorBindings(root: SyntaxNode, out: CaptureMatch[]): void {
+function synthesizeWrappedConstructorBindings(root: SyntaxNode, out: CaptureMatch[]): Set<string> {
   const additions: CaptureMatch[] = [];
+  const declaredCastSites = new Set<string>();
   for (const node of root.descendantsOfType('variable_declarator')) {
     const nameNode = node.childForFieldName('name');
     const wrapped = nameNode?.type === 'identifier' ? peelConstructorWrappers(node) : null;
@@ -1371,7 +1374,13 @@ function synthesizeWrappedConstructorBindings(root: SyntaxNode, out: CaptureMatc
       constructorNode.type === 'identifier' && QUERY_BOUND_WRAPPER_STACKS.has(stack.join('>'));
     if (!queryBound) {
       additions.push(
-        typeBindingMatch(node, nameNode, constructorNode, '@type-binding.constructor'),
+        typeBindingMatch(
+          node,
+          nameNode,
+          constructorNode,
+          '@type-binding.constructor',
+          wrapped.typeName,
+        ),
       );
     }
     // A directly `as`-valued declarator already gets its assertion from the query.
@@ -1379,8 +1388,31 @@ function synthesizeWrappedConstructorBindings(root: SyntaxNode, out: CaptureMatc
     if (target !== null) {
       additions.push(typeBindingMatch(node, nameNode, target, '@type-binding.assertion'));
     }
+    if (outermostAs && node.childForFieldName('type')) {
+      declaredCastSites.add(sourceRangeKey(nodeToCapture('@type-binding.name', nameNode).range));
+    }
   }
   insertInSourceOrder(out, additions);
+  return declaredCastSites;
+}
+
+/** Distinguish a written variable type from an equally strong cast on its initializer. */
+function preferDeclaredTypesInConstructorCasts(
+  matches: CaptureMatch[],
+  sites: ReadonlySet<string>,
+): CaptureMatch[] {
+  if (sites.size === 0) return matches;
+  const informative = new Set<string>();
+  for (const match of matches) {
+    const name = match['@type-binding.name'];
+    if (!name || !match['@type-binding.annotation']) continue;
+    const site = sourceRangeKey(name.range);
+    if (sites.has(site) && interpretTsTypeBinding(match)) informative.add(site);
+  }
+  return matches.filter((match) => {
+    const name = match['@type-binding.assertion'] && match['@type-binding.name'];
+    return !name || !informative.has(sourceRangeKey(name.range));
+  });
 }
 
 interface WrappedConstructor {
@@ -1388,6 +1420,7 @@ interface WrappedConstructor {
   readonly stack: readonly string[];
   /** The `new` expression's constructor: an identifier or member expression. */
   readonly constructorNode: SyntaxNode;
+  readonly typeName: string;
   readonly outermostAs: SyntaxNode | null;
 }
 
@@ -1399,21 +1432,23 @@ function peelConstructorWrappers(declarator: SyntaxNode): WrappedConstructor | n
   while (value !== null && CONSTRUCTOR_WRAPPER_TYPES.has(value.type)) {
     stack.push(value.type);
     if (value.type === 'as_expression') outermostAs ??= value;
-    value = value.firstNamedChild;
+    value = value.namedChildren.find((child) => !child.isExtra) ?? null;
   }
   if (stack.length === 0 || value?.type !== 'new_expression') return null;
   const constructorNode = value.childForFieldName('constructor');
-  if (constructorNode?.type !== 'identifier' && constructorNode?.type !== 'member_expression') {
-    return null;
-  }
-  return { stack, constructorNode, outermostAs };
+  if (!constructorNode) return null;
+  const typeName =
+    constructorNode.type === 'identifier'
+      ? constructorNode.text
+      : qualifiedHeritageName(constructorNode);
+  return typeName ? { stack, constructorNode, typeName, outermostAs } : null;
 }
 
 /** The target type of `asNode` when the query's assertion patterns accept it. */
 function assertionTarget(asNode: SyntaxNode | null): SyntaxNode | null {
   if (asNode === null) return null;
-  const target = asNode.namedChild(asNode.namedChildCount - 1);
-  return target !== null && ASSERTION_TARGET_TYPES.has(target.type) ? target : null;
+  const target = asNode.namedChildren.filter((child) => !child.isExtra).at(-1);
+  return target && ASSERTION_TARGET_TYPES.has(target.type) ? target : null;
 }
 
 function typeBindingMatch(
@@ -1421,10 +1456,11 @@ function typeBindingMatch(
   nameNode: SyntaxNode,
   typeNode: SyntaxNode,
   anchor: '@type-binding.constructor' | '@type-binding.assertion',
+  typeText = typeNode.text,
 ): CaptureMatch {
   return {
     '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, nameNode.text),
-    '@type-binding.type': syntheticCapture('@type-binding.type', typeNode, typeNode.text),
+    '@type-binding.type': syntheticCapture('@type-binding.type', typeNode, typeText),
     [anchor]: syntheticCapture(anchor, declarator, declarator.text),
   };
 }
