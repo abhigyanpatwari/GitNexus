@@ -11,6 +11,7 @@ import {
 } from '../../utils/ast-helpers.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
+import { canonicalName } from './identifiers.js';
 import { computeKotlinArityMetadata } from './arity-metadata.js';
 import { splitKotlinImportHeader } from './import-decomposer.js';
 import { recordKotlinCacheHit, recordKotlinCacheMiss } from './cache-stats.js';
@@ -452,6 +453,18 @@ export function emitKotlinScopeCaptures(
           }
         }
         const arity = computeKotlinArityMetadata(fnNode);
+        if (arity.variadicParameter) {
+          grouped['@declaration.variadic-index'] = syntheticCapture(
+            '@declaration.variadic-index',
+            fnNode,
+            String(arity.variadicParameter.index),
+          );
+          grouped['@declaration.variadic-name'] = syntheticCapture(
+            '@declaration.variadic-name',
+            fnNode,
+            arity.variadicParameter.name,
+          );
+        }
         if (arity.parameterCount !== undefined) {
           grouped['@declaration.parameter-count'] = syntheticCapture(
             '@declaration.parameter-count',
@@ -490,6 +503,7 @@ export function emitKotlinScopeCaptures(
       const callNode = nodeIfType(groupedNodes[callTag], 'call_expression');
       if (callNode !== null) {
         const args = callArguments(callNode);
+        captureSpreadArguments(grouped, callNode, args);
         grouped['@reference.arity'] = syntheticCapture(
           '@reference.arity',
           callNode,
@@ -1656,6 +1670,43 @@ function callArguments(callNode: SyntaxNode): SyntaxNode[] {
   return [...args, ...trailingLambdas];
 }
 
+function captureSpreadArguments(
+  grouped: Record<string, Capture>,
+  call: SyntaxNode,
+  args: readonly SyntaxNode[],
+): void {
+  let count = 0;
+  let firstPositional: number | undefined;
+  const names: string[] = [];
+  for (const [index, arg] of args.entries()) {
+    if (arg.type !== 'value_argument') continue;
+    const parts = arg.namedChildren;
+    if (!parts.some((part) => part.type === 'spread_expression')) continue;
+    count++;
+    const label = parts[0];
+    if (label.type === 'simple_identifier') names.push(canonicalName(label.text));
+    else firstPositional ??= index;
+  }
+  if (count === 0) return;
+  grouped['@reference.spread-count'] = syntheticCapture(
+    '@reference.spread-count',
+    call,
+    String(count),
+  );
+  if (firstPositional !== undefined)
+    grouped['@reference.first-positional-spread'] = syntheticCapture(
+      '@reference.first-positional-spread',
+      call,
+      String(firstPositional),
+    );
+  if (names.length)
+    grouped['@reference.named-spreads'] = syntheticCapture(
+      '@reference.named-spreads',
+      call,
+      JSON.stringify(names),
+    );
+}
+
 function inferArgType(argNode: SyntaxNode): string {
   const value = argNode.namedChild(0) ?? argNode;
   switch (value.type) {
@@ -1702,6 +1753,13 @@ function extensionFreeCallFallback(
     '@reference.call.free': syntheticCapture('@reference.call.free', callNode, callNode.text),
     '@reference.name': syntheticCapture('@reference.name', callNode, name.text),
   };
+  for (const marker of [
+    '@reference.spread-count',
+    '@reference.first-positional-spread',
+    '@reference.named-spreads',
+  ]) {
+    if (grouped[marker]) out[marker] = grouped[marker];
+  }
   if (grouped['@reference.arity'] !== undefined)
     out['@reference.arity'] = grouped['@reference.arity'];
   if (grouped['@reference.parameter-types'] !== undefined) {
