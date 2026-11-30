@@ -53,6 +53,8 @@
 import type Parser from 'tree-sitter';
 import type { ParsedImport, Range } from 'gitnexus-shared';
 import { literalMethodName } from './identifiers.js';
+import { splitImportStatement } from './import-decomposer.js';
+import { interpretTsImport } from './interpret.js';
 import {
   canonicalModuleExportName,
   prototypePropertyKey,
@@ -127,25 +129,68 @@ const CLASS_DECLARATION_TYPES: ReadonlySet<string> = new Set([
   'abstract_class_declaration',
 ]);
 
-/**
- * Cheap parse-free gate. Every JS/TS file in every repo reaches this hook, so
- * skip the walk unless the file could plausibly declare a controller. A file
- * without the substring cannot produce a route here, because a `@Controller`
- * decorator is REQUIRED before any method decorator is believed (see below).
- */
+/** Literal spelling used to skip files without a controller or a matching named import. */
 const CONTROLLER_HINT = '@Controller';
+
+interface DecoratorAliases {
+  filePath: string;
+  names: Map<string, string | null>;
+  hasController: boolean;
+  hasMethod: boolean;
+}
+
+const aliasesByTree = new WeakMap<Parser.Tree, DecoratorAliases>();
+
+/** Both extraction passes use the same runtime imports from the original parsed tree. */
+function decoratorAliases(tree: Parser.Tree, filePath: string, source: string) {
+  const cached = aliasesByTree.get(tree);
+  if (cached) return cached;
+  if (
+    !source.includes('@') ||
+    !/\bas\b/.test(source) ||
+    (!source.includes('@nestjs/common') && !source.includes('\\'))
+  )
+    return undefined;
+
+  const aliases: DecoratorAliases = {
+    filePath,
+    names: new Map(),
+    hasController: false,
+    hasMethod: false,
+  };
+  for (const statement of tree.rootNode.namedChildren) {
+    if (statement.type !== 'import_statement') continue;
+    const target = statement.childForFieldName('source');
+    const nest = target !== null && plainString(target) === '@nestjs/common';
+    for (const capture of splitImportStatement(statement)) {
+      const entry = interpretTsImport(capture);
+      if (entry?.kind !== 'alias') continue;
+      const name = entry.importedName;
+      const runtimeNest = nest && !entry.typeOnly;
+      const controller = runtimeNest && name === 'Controller';
+      const method = runtimeNest && NEST_METHOD_DECORATORS.has(name);
+      aliases.names.set(entry.localName, controller || method ? name : null);
+      aliases.hasController ||= controller;
+      aliases.hasMethod ||= method;
+    }
+  }
+  aliasesByTree.set(tree, aliases);
+  return aliases;
+}
 
 /** The decorator's name — `Controller` for `@Controller('x')`, `Get` for `@Get()`. */
 function decoratorName(decorator: Parser.SyntaxNode): string | null {
   const inner = decorator.namedChild(0);
-  if (!inner) return null;
-  // `@Get()` is a call_expression; a bare `@Injectable` is a plain identifier.
-  if (inner.type === 'identifier') return inner.text;
-  if (inner.type === 'call_expression') {
-    const fn = inner.childForFieldName('function');
-    return fn?.type === 'identifier' ? fn.text : null;
-  }
-  return null;
+  const identifier =
+    inner?.type === 'call_expression' ? inner.childForFieldName('function') : inner;
+  if (identifier?.type !== 'identifier') return null;
+  const local = identifier.text;
+  const aliases = aliasesByTree.get(decorator.tree);
+  const imported = aliases?.names.get(local);
+  if (imported === undefined || !aliases) return local;
+  return imported && isModuleValueBinding(identifier, aliases.filePath, standaloneOwnership)
+    ? imported
+    : null;
 }
 
 /**
@@ -423,7 +468,9 @@ export function extractNestRoutes(
   filePath: string,
   lineOffset = 0,
 ): ExtractedDecoratorRoute[] {
-  if (!tree.rootNode.text.includes(CONTROLLER_HINT)) return [];
+  const source = tree.rootNode.text;
+  const aliases = decoratorAliases(tree, filePath, source);
+  if (!source.includes(CONTROLLER_HINT) && !aliases?.hasController) return [];
 
   const out: ExtractedDecoratorRoute[] = [];
 
@@ -457,9 +504,8 @@ export function extractNestRoutes(
 }
 
 /**
- * Parse-free gate for {@link extractNestInheritanceFacts}, which every JS/TS
- * file reaches. A class matters there only when it extends something or
- * declares a route, so a file with neither word is skipped before any walk.
+ * Cheap candidate gate for classes with a base or a canonical method decorator.
+ * Named imports contribute their aliases separately.
  */
 const INHERITANCE_HINT = new RegExp(
   String.raw`\bextends\b|@(?:${[...NEST_METHOD_DECORATORS.keys()].join('|')})\b`,
@@ -494,14 +540,15 @@ export function extractNestInheritanceFacts(
   let classes: NestClassFacts[] = [];
   let controllers: NestOpenController[] = [];
   const text = tree.rootNode.text;
-  if (INHERITANCE_HINT.test(text)) {
+  const aliases = decoratorAliases(tree, filePath, text);
+  if (INHERITANCE_HINT.test(text) || aliases?.hasMethod) {
     const root = tree.rootNode;
     const byName = indexClassesByName(root);
     const anonymous = text.includes('default') ? anonymousDefaultClass(root) : undefined;
     if (byName.size > 0 || anonymous !== undefined) {
       const imports = importedClasses(parsedImports);
       classes = classFacts(exportsOf, byName, anonymous, filePath, imports, lineOffset);
-      if (imports.size && text.includes(CONTROLLER_HINT)) {
+      if (imports.size && (text.includes(CONTROLLER_HINT) || aliases?.hasController)) {
         controllers = openControllers(root, byName, filePath, imports, lineOffset);
       }
     }
