@@ -70,6 +70,8 @@ export interface WalkRepositoryOptions {
   onPathsDiscovered?: (paths: readonly string[]) => Promise<void>;
   /** Reject incomplete directory enumeration instead of treating it as empty. */
   failOnEnumerationError?: boolean;
+  /** Reject failed stats for these previously indexed repository-relative paths. */
+  failStatForPaths?: ReadonlySet<string>;
   /**
    * Suppress the operator-facing large-file notice. Set by read-only callers
    * such as `status`, which reuse this scan purely to learn which files the
@@ -189,13 +191,17 @@ export const walkRepositoryPaths = async (
       }),
     );
 
-    for (const result of results) {
+    for (const [index, result] of results.entries()) {
+      if (result.status === 'rejected' && options.failStatForPaths?.has(batch[index])) {
+        // A failed stat is not evidence that a discovered path left coverage.
+        throw result.reason;
+      }
       processed++;
       if (result.status === 'fulfilled' && result.value !== null) {
         entries.push(result.value);
         onProgress?.(processed, filtered.length, result.value.path);
       } else {
-        onProgress?.(processed, filtered.length, batch[results.indexOf(result)]);
+        onProgress?.(processed, filtered.length, batch[index]);
       }
     }
   }

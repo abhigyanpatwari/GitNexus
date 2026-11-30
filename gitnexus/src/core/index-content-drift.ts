@@ -105,6 +105,7 @@ export const detectIndexContentDrift = async (
       // With a recorded policy, omissions are evidence of removed coverage
       // only if the walk could enumerate every included directory.
       failOnEnumerationError: coverage !== undefined,
+      failStatForPaths: coverage === undefined ? undefined : new Set(Object.keys(recorded)),
       maxFileSizeBytes: coverage?.maxFileSizeBytes,
       // Replay the analyze-time list; an index without one covered no dot
       // directories, whatever the current environment says.

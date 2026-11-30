@@ -2041,6 +2041,7 @@ async function matchesCleanIndexCoverage(repoPath: string, meta: RepoMeta): Prom
     const inputs = await walkRepositoryPaths(repoPath, undefined, {
       quiet: true,
       failOnEnumerationError: true,
+      failStatForPaths: new Set(Object.keys(meta.fileHashes)),
     });
     return scannedPathDigest(inputs.map((file) => file.path)) === recorded;
   } catch {
@@ -2086,7 +2087,8 @@ async function matchesIndexedDirtyWorktree(repoPath: string, meta: RepoMeta): Pr
       quiet: true,
       // Enable the walker's enumeration-error reporting: an unreadable subtree
       // must not be mistaken for an unchanged input set.
-      onPathsDiscovered: async () => {},
+      failOnEnumerationError: true,
+      failStatForPaths: new Set(Object.keys(fileHashes)),
     });
     const currentPaths = files
       .map((file) => file.path)
@@ -3769,6 +3771,9 @@ async function runFullAnalysisInner(
   let pipelineResult;
   let inputFileHashes: Map<string, string> | undefined;
   let inputScannedPathDigest: string | undefined;
+  const previouslyIndexedPaths = existingMeta?.fileHashes
+    ? new Set(Object.keys(existingMeta.fileHashes))
+    : undefined;
   try {
     if (repoHasGit) {
       // Capture freshness before parsing. Hashing afterward can certify an edit
@@ -3777,6 +3782,7 @@ async function runFullAnalysisInner(
       const inputs = await walkRepositoryPaths(repoPath, undefined, {
         quiet: true,
         failOnEnumerationError: true,
+        failStatForPaths: previouslyIndexedPaths,
       });
       // Use the returned paths after size filtering, just like the clean check.
       const inputPaths = inputs.map((file) => file.path);
@@ -3842,6 +3848,7 @@ async function runFullAnalysisInner(
         fetchWrappers: options.fetchWrappers,
         routeHookConfig: options.routeHookConfig,
         skipDerivedGraphPhases,
+        previouslyIndexedPaths,
         springActuatorPath: options.springActuatorPath,
         asyncApiSpecPath: options.asyncApiSpecPath,
         springActuatorScanExclusions,

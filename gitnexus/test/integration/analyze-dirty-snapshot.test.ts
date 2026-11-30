@@ -1,6 +1,6 @@
 /** Real filesystem, graph and native FTS coverage for unchanged dirty analysis. */
 import { execFileSync, execSync } from 'node:child_process';
-import { writeFile, readFile, rm } from 'node:fs/promises';
+import fs, { writeFile, readFile, rename, rm, symlink } from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, describe, it, expect, vi } from 'vitest';
 import { detectIndexContentDrift } from '../../src/core/index-content-drift.js';
@@ -13,6 +13,97 @@ describe('unchanged dirty snapshot analysis', () => {
   afterEach(() => {
     vi.unstubAllEnvs();
   });
+
+  it.each(['before parsing', 'during the pipeline scan'])(
+    'preserves the saved graph when an indexed path cannot be statted (%s)',
+    async (failureStage) => {
+      const repo = await setupMiniRepo();
+      vi.stubEnv('GITNEXUS_SHARED_STORE', 'off');
+      try {
+        const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
+        const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+        const { storagePath, lbugPath } = getStoragePaths(repo.dbPath);
+        const options = { skipAgentsMd: true, skipSkills: true, skipFts: true };
+        const analyze = () => runFullAnalysis(repo.dbPath, options, { onProgress: () => {} });
+        const file = 'src/formatter.ts';
+        const absoluteFile = path.join(repo.dbPath, file);
+        const git = (...args: string[]) =>
+          execFileSync('git', args, { cwd: repo.dbPath, encoding: 'utf8', stdio: 'pipe' }).trim();
+        // Keep the target outside the index. POSIX exercises a tracked
+        // symlink; Windows uses the tracked file so no link privilege is needed.
+        if (process.platform !== 'win32') {
+          await rename(absoluteFile, path.join(repo.dbPath, '.git', 'formatter-target.ts'));
+          await symlink('../.git/formatter-target.ts', absoluteFile);
+          git('add', '--', file);
+          git(
+            '-c',
+            'user.name=test',
+            '-c',
+            'user.email=t@t',
+            '-c',
+            'commit.gpgsign=false',
+            'commit',
+            '-m',
+            'Track formatter symlink',
+          );
+        }
+        const indexedFiles = async () => {
+          await adapter.initLbug(lbugPath);
+          try {
+            return await adapter.executeQuery(
+              "MATCH (f:File {filePath: 'src/formatter.ts'}) RETURN f.filePath AS filePath",
+            );
+          } finally {
+            await adapter.closeLbug();
+          }
+        };
+
+        await analyze();
+        expect(await indexedFiles()).toEqual([{ filePath: file }]);
+        const before = await loadMeta(storagePath);
+        // Force a rebuild without touching Git's working tree: a local ignore
+        // rule can change the scan, while an unrelated previously indexed file
+        // can temporarily be inaccessible.
+        await writeFile(path.join(repo.dbPath, '.git', 'info', 'exclude'), '.gitnexusignore\n', {
+          flag: 'a',
+        });
+        await writeFile(path.join(repo.dbPath, '.gitnexusignore'), 'src/logger.ts\n');
+        expect(git('status', '--porcelain')).toBe('');
+
+        const stat = fs.stat;
+        let scans = 0;
+        const inaccessible = Object.assign(new Error('fixture target temporarily inaccessible'), {
+          code: 'EACCES',
+        });
+        // Inject only the failed stat so this also runs on Windows runners
+        // without symlink privileges. The graph, walks, and Git status are real.
+        const statSpy = vi.spyOn(fs, 'stat').mockImplementation((target, options) => {
+          if (target === absoluteFile && ++scans >= (failureStage === 'before parsing' ? 1 : 3)) {
+            return Promise.reject(inaccessible);
+          }
+          return stat(target, options);
+        });
+        try {
+          if (failureStage === 'before parsing') {
+            expect(
+              await detectIndexContentDrift(repo.dbPath, before?.fileHashes, before?.indexCoverage),
+            ).toMatchObject({ kind: 'unmeasurable', reason: 'scan-failed' });
+          }
+          await expect(analyze()).rejects.toThrow('fixture target temporarily inaccessible');
+        } finally {
+          statSpy.mockRestore();
+        }
+        expect(await indexedFiles()).toEqual([{ filePath: file }]);
+        expect(await loadMeta(storagePath)).toEqual(before);
+        await analyze();
+        expect(await indexedFiles()).toEqual([{ filePath: file }]);
+        expect((await analyze()).alreadyUpToDate).toBe(true);
+      } finally {
+        await repo.cleanup();
+      }
+    },
+    300_000,
+  );
 
   it.each(['missing digest', 'missing coverage receipt'])(
     'refreshes a clean index after ignore rules change (%s)',
