@@ -45,7 +45,8 @@ ${anonymousDefaultClassQuery}
 
 (enum_declaration name: (identifier) @name) @definition.enum
 (enum_body (property_identifier) @name @definition.property)
-(enum_assignment name: (_) @name) @definition.property
+(enum_body (string) @name @name.literal @definition.property)
+(enum_assignment name: (_) @name @name.literal) @definition.property
 
 ; Type aliases (A4). TypeScript was the only language whose aliases minted no
 ; node: Rust (type_item), Kotlin (type_alias), Swift (typealias_declaration)
