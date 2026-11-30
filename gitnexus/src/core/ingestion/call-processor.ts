@@ -437,11 +437,13 @@ export function resolveRouteHandlerSymbols(
     const startColumn = routeContext?.nodeStartColumn;
     if (startLine === undefined || startColumn === undefined) return undefined;
     const line = toZeroBasedLine(range.startLine);
-    return uniqueById(
-      defs.filter(
-        (def) => startLine(def.nodeId) === line && startColumn(def.nodeId) === range.startCol,
-      ),
-    )?.nodeId;
+    const matches = defs.filter(
+      (def) => startLine(def.nodeId) === line && startColumn(def.nodeId) === range.startCol,
+    );
+    // Two declarations can collapse onto one graph id and share its surviving position.
+    if (matches.length > 1 && matches.some((def) => def.type === 'Method' && !def.ownerId))
+      return undefined;
+    return uniqueById(matches)?.nodeId;
   };
 
   const routeCallables = (defs: readonly SymbolDefinition[]): readonly SymbolDefinition[] =>
