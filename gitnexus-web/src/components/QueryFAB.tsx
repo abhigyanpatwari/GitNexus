@@ -59,12 +59,9 @@ export const QueryFAB = () => {
   const textareaRef = useRef<HTMLTextAreaElement>(null);
   const panelRef = useRef<HTMLDivElement>(null);
   const readinessMessageId = useId();
-  const readinessMessage =
-    queryReadiness === 'checking'
-      ? t('graph:queryFab.checkingReadiness')
-      : queryReadiness === 'unavailable'
-        ? t('graph:queryFab.dbNotReady')
-        : null;
+  let readinessMessage: string | null = null;
+  if (queryReadiness === 'checking') readinessMessage = t('graph:queryFab.checkingReadiness');
+  else if (queryReadiness === 'unavailable') readinessMessage = t('graph:queryFab.dbNotReady');
 
   useEffect(() => {
     if (isExpanded && textareaRef.current) {
@@ -309,9 +306,7 @@ export const QueryFAB = () => {
         </div>
         {readinessMessage && (
           <div className="mt-2 flex items-center justify-between gap-2 text-xs text-amber-400">
-            <p id={readinessMessageId} role="status">
-              {readinessMessage}
-            </p>
+            <output id={readinessMessageId}>{readinessMessage}</output>
             {queryReadiness === 'unavailable' && !serverDisconnected && (
               <button onClick={() => void isDatabaseReady()} className="shrink-0 underline">
                 {t('graph:queryFab.checkAgain')}
@@ -367,7 +362,7 @@ export const QueryFAB = () => {
           </div>
 
           {showResults && queryResult.rows.length > 0 && (
-            <div className="scrollbar-thin max-h-48 overflow-auto border-t border-border-subtle">
+            <div className="max-h-48 scrollbar-thin overflow-auto border-t border-border-subtle">
               <table className="w-full text-xs">
                 <thead className="sticky top-0 bg-surface">
                   <tr>

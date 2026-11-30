@@ -7,7 +7,7 @@ export const QUERY_READINESS_RETRY_DELAYS_MS: readonly number[] = [
   6_000,
   12_000,
   24_000,
-  ...Array<number>(9).fill(30_000),
+  ...new Array<number>(9).fill(30_000),
 ];
 
 /**
