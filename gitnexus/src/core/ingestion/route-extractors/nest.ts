@@ -486,10 +486,7 @@ export function extractNestInheritanceFacts(
   const exported = text.includes('export')
     ? valueExportNames(tree.rootNode, parsedImports, exportsOf())
     : new Set<string>();
-  if (!starExports.length) {
-    for (const cls of classes) for (const name of cls.exportedAs) exported.delete(name);
-    for (const entry of reexports) exported.delete(entry.name);
-  }
+  if (!starExports.length) removeClassAndReexportNames(exported, classes, reexports);
   if (
     classes.length + controllers.length + reexports.length + starExports.length + exported.size ===
     0
@@ -502,6 +499,17 @@ export function extractNestInheritanceFacts(
     starExports,
     ...(exported.size ? { explicitValueExports: [...exported] } : {}),
   };
+}
+
+function removeClassAndReexportNames(
+  exported: Set<string>,
+  classes: readonly NestClassFacts[],
+  reexports: NestInheritanceFacts['reexports'],
+): void {
+  for (const cls of classes) {
+    for (const name of cls.exportedAs) exported.delete(name);
+  }
+  for (const entry of reexports) exported.delete(entry.name);
 }
 
 /** The `export … from` statements of a module that survive to run time. */
@@ -568,13 +576,20 @@ function addStatementValueExports(
     const name = canonicalModuleExportName(binding.text);
     if (name === null) continue;
     if (isExport) exported.add(isDefault ? 'default' : name);
-    const aliases = remainingAliases.get(name);
-    if (aliases) {
-      for (const alias of aliases) exported.add(alias);
-      // Multiple var declarations can share one binding and its public names.
-      remainingAliases.delete(name);
-    }
+    addBindingAliases(exported, name, remainingAliases);
   }
+}
+
+function addBindingAliases(
+  exported: Set<string>,
+  name: string,
+  remainingAliases: Map<string, string[]>,
+): void {
+  const aliases = remainingAliases.get(name);
+  if (!aliases) return;
+  for (const alias of aliases) exported.add(alias);
+  // Multiple var declarations can share one binding and its public names.
+  remainingAliases.delete(name);
 }
 
 /** The name nodes a declaration binds to run-time values. */
