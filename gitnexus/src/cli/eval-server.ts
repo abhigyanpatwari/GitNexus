@@ -232,12 +232,19 @@ type ReindexTargetResolution =
 
 type ReindexTarget = Pick<RepoListing, 'name' | 'path'>;
 
+function addReindexName(index: Map<string, ReindexTarget[]>, name: string, repo: ReindexTarget) {
+  const named = index.get(name);
+  if (named) named.push(repo);
+  else index.set(name, [repo]);
+}
+
 function indexReindexTargets(repos: ReindexTarget[]) {
   const byName = new Map<string, ReindexTarget[]>();
+  const byFoldedName = new Map<string, ReindexTarget[]>();
   for (const repo of repos) {
-    const named = byName.get(repo.name);
-    if (named) named.push(repo);
-    else byName.set(repo.name, [repo]);
+    const name = repo.name;
+    addReindexName(byName, name, repo);
+    addReindexName(byFoldedName, name.toLowerCase(), repo);
   }
   let byPath: Map<string, ReindexTarget> | undefined;
   const resolve = (repoParam: string): ReindexTargetResolution => {
@@ -252,7 +259,7 @@ function indexReindexTargets(repos: ReindexTarget[]) {
       const match = byPath.get(reindexCheckoutKey(repoParam));
       if (match) return { kind: 'ok', target: match.path };
     }
-    const named = byName.get(repoParam);
+    const named = byName.get(repoParam) ?? byFoldedName.get(repoParam.toLowerCase());
     if (!named) return { kind: 'unknown' };
     if (named.length === 1) return { kind: 'ok', target: named[0].path };
     return { kind: 'ambiguous', candidates: named.map(({ name, path }) => ({ name, path })) };
@@ -326,7 +333,7 @@ export async function reindexRepository(
   let endRefresh: (() => void) | undefined;
   try {
     // This callback releases the discovery snapshot as soon as dispatch returns.
-    return await getReindexTargets(backend).then((snapshot) => {
+    const dispatch = await getReindexTargets(backend).then((snapshot) => {
       const target = snapshot.resolve(repo);
       if (target.kind === 'unknown') {
         return { statusCode: 404, payload: { error: `Unknown repository: ${repo}` } };
@@ -341,10 +348,15 @@ export async function reindexRepository(
         };
       }
       endRefresh = tracker.begin();
-      return backend
-        .callTool(MCP_REFRESH_TOOL, { repo: target.target }, { reindexTargets: snapshot.repos })
-        .then(formatReindexResult);
+      const running = backend.callTool(
+        MCP_REFRESH_TOOL,
+        { repo: target.target },
+        { reindexTargets: snapshot.repos },
+      );
+      return { running };
     });
+    if ('running' in dispatch) return formatReindexResult(await dispatch.running);
+    return dispatch;
   } finally {
     endRefresh?.();
   }
