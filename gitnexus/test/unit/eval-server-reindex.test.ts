@@ -319,12 +319,12 @@ describe('eval-server POST /reindex', () => {
     );
   });
 
-  it('continues to accept a unique registered name', async () => {
+  it.each(['unique', 'UnIqUe'])('resolves the unique registered name %s', async (repo) => {
     const backend = backendMock();
     backend.listReindexTargets.mockResolvedValue(duplicateRepoListings());
     backend.callTool.mockResolvedValue({ status: 'refreshed', repo: 'unique' });
 
-    const result = await reindexRepository(backend, '{"repo":"unique"}', true);
+    const result = await reindexRepository(backend, JSON.stringify({ repo }), true);
 
     expect(result.statusCode).toBe(200);
     expect(backend.callTool).toHaveBeenCalledWith(
@@ -336,7 +336,7 @@ describe('eval-server POST /reindex', () => {
     );
   });
 
-  it('pins an exact name to its checkout when another name differs only in case', async () => {
+  it('prefers exact case and reports a conflict for a third spelling of the same name', async () => {
     const backend = backendMock();
     const repos = [
       { name: 'Api', path: path.resolve('work', 'a', 'Api') },
@@ -354,6 +354,10 @@ describe('eval-server POST /reindex', () => {
         { reindexTargets: expect.any(Array) },
       );
     }
+    const ambiguous = await reindexRepository(backend, '{"repo":"API"}', true);
+    expect(ambiguous.statusCode).toBe(409);
+    expect(ambiguous.payload.candidates).toEqual(repos);
+    expect(backend.callTool).toHaveBeenCalledTimes(2);
   });
 
   it('rejects unknown names and unlisted absolute paths', async () => {
