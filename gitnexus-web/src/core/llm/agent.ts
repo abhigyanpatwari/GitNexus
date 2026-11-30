@@ -652,7 +652,7 @@ export async function* streamAgentResponse(
     let outputTokens: number;
     let totalTokens: number;
 
-    if (options.isSnapshot) {
+    if (options.isSnapshot || !deltaStreamKeys.has(msgKey)) {
       // Reconcile once with final aggregate usage snapshot from 'values' mode
       inputTokens = Math.max(prev?.inputTokens ?? 0, nextUsage.inputTokens);
       outputTokens = Math.max(prev?.outputTokens ?? 0, nextUsage.outputTokens);
@@ -661,7 +661,7 @@ export async function* streamAgentResponse(
         nextUsage.totalTokens,
         inputTokens + outputTokens,
       );
-    } else if (deltaStreamKeys.has(msgKey)) {
+    } else {
       // Accumulate deltas for streaming chunks (e.g. Gemini provider adapter)
       inputTokens = (prev?.inputTokens ?? 0) + nextUsage.inputTokens;
       outputTokens = (prev?.outputTokens ?? 0) + nextUsage.outputTokens;
@@ -669,15 +669,6 @@ export async function* streamAgentResponse(
         inputTokens + outputTokens,
         (prev?.totalTokens ?? 0) +
           (nextUsage.totalTokens || nextUsage.inputTokens + nextUsage.outputTokens),
-      );
-    } else {
-      // Cumulative snapshot chunks (e.g. providers that emit running totals in each chunk)
-      inputTokens = Math.max(prev?.inputTokens ?? 0, nextUsage.inputTokens);
-      outputTokens = Math.max(prev?.outputTokens ?? 0, nextUsage.outputTokens);
-      totalTokens = Math.max(
-        prev?.totalTokens ?? 0,
-        nextUsage.totalTokens,
-        inputTokens + outputTokens,
       );
     }
 
@@ -962,6 +953,22 @@ export async function* streamAgentResponse(
           // Catch tool calls from values mode (backup)
           if ((msgType === 'ai' || msgType === 'AIMessage') && !yieldedToolCalls.size) {
             const toolCalls = msg.tool_calls || [];
+            if (
+              toolCalls.length > 0 &&
+              tokenBudget > 0 &&
+              cumulativeUsage.totalTokens >= tokenBudget
+            ) {
+              budgetExceeded = true;
+              budgetAbortController?.abort();
+              budgetExceededYielded = true;
+              yield {
+                type: 'budget_exceeded',
+                reason: 'token_budget',
+                limit: tokenBudget,
+                usage: cumulativeUsage,
+              };
+              return;
+            }
             for (const tc of toolCalls) {
               const toolId = tc.id || `tool-${Date.now()}`;
               if (!yieldedToolCalls.has(toolId)) {
