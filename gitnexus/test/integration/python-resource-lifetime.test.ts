@@ -639,6 +639,42 @@ describe('cleanup replacement the syntax cannot place', () => {
       'from resource import Resource\nrest = ("close", lambda self: None)\nsetattr(Resource, *rest)\n',
       'CONTAINS',
     ],
+    [
+      'a literal unrelated attribute',
+      'plugin.py',
+      'from resource import Resource\nsetattr(*((Resource, "note", True)))\n',
+      'OWNS_RESOURCE',
+    ],
+    [
+      'a nested list for unrelated receiver',
+      'plugin.py',
+      'from resource import Resource\nclass Other: pass\nsetattr(*([(Other), ("close"), None]))\n',
+      'OWNS_RESOURCE',
+    ],
+    [
+      'an empty splat before known arguments',
+      'plugin.py',
+      'from resource import Resource\nsetattr(*(), Resource, "note", True)\n',
+      'OWNS_RESOURCE',
+    ],
+    [
+      'a literal cleanup replacement',
+      'plugin.py',
+      'from resource import Resource\nsetattr(*((Resource, "close", None)))\n',
+      'CONTAINS',
+    ],
+    [
+      'an opaque splat before a literal',
+      'plugin.py',
+      'from resource import Resource\nargs = (Resource, "close")\nsetattr(*args, None)\n',
+      'CONTAINS',
+    ],
+    [
+      'two known splats before a replacement',
+      'plugin.py',
+      'from resource import Resource\nsetattr(*(Resource,), *("close", None))\n',
+      'CONTAINS',
+    ],
     ['an aliased setattr in a module', 'plugin.py', aliased, 'CONTAINS'],
     [
       'an aliased setattr in a notebook cell',
