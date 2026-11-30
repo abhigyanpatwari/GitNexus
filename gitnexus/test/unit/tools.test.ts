@@ -23,14 +23,14 @@ const MUTATING_TOOLS = new Set(['rename', 'group_sync']);
 const OPEN_WORLD_READ_ONLY_TOOLS = new Set(['query']);
 
 describe('GITNEXUS_TOOLS', () => {
-  it('keeps the complete tool catalog below 72 KB of recurring agent context', () => {
+  it('keeps the complete tool catalog below 70 KB of recurring agent context', () => {
     // Every exposed tool is sent before the agent chooses one. This is a byte
     // budget, not a tokenizer estimate or a claim about end-to-end dollar cost.
-    expect(Buffer.byteLength(JSON.stringify(GITNEXUS_TOOLS), 'utf8')).toBeLessThanOrEqual(72_000);
+    expect(Buffer.byteLength(JSON.stringify(GITNEXUS_TOOLS), 'utf8')).toBeLessThanOrEqual(70_000);
   });
 
-  it('exports all tools (8 base + 1 impact_for_symbols + 1 explain + 1 pdg_query + 3 route/tool/shape + 1 api_impact + 1 trace + 2 group + read_file + grep)', () => {
-    expect(GITNEXUS_TOOLS).toHaveLength(20);
+  it('exports all tools (8 base + 1 explain + 1 pdg_query + 3 route/tool/shape + 1 api_impact + 1 trace + 2 group + read_file + grep)', () => {
+    expect(GITNEXUS_TOOLS).toHaveLength(19);
   });
 
   it('exposes one rename tool; there is no separate rename_preview (use dry_run)', () => {
@@ -55,7 +55,6 @@ describe('GITNEXUS_TOOLS', () => {
         'cypher',
         'context',
         'detect_changes',
-        'impact_for_symbols',
         'check',
         'rename',
         'impact',
@@ -311,16 +310,6 @@ describe('GITNEXUS_TOOLS', () => {
     expect(traceTool.description).toMatch(/CROSS-REPO/i);
     expect(traceTool.description).toContain('ContractLink');
     expect(traceTool.description).toContain('crossings');
-  });
-
-  it('impact_for_symbols requires symbolIds and only offers the direct mode', () => {
-    const tool = GITNEXUS_TOOLS.find((t) => t.name === 'impact_for_symbols')!;
-    expect(tool.inputSchema.required).toEqual(['symbolIds']);
-    expect(tool.inputSchema.properties.symbolIds).toMatchObject({
-      type: 'array',
-      items: { type: 'string' },
-    });
-    expect(tool.inputSchema.properties.mode).toMatchObject({ enum: ['direct'] });
   });
 
   it('detect_changes tool has no required parameters', () => {

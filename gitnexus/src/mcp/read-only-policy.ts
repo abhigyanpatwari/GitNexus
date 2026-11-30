@@ -9,7 +9,6 @@ export const MCP_READ_ONLY_TOOLS = new Set([
   'read_file',
   'grep',
   'detect_changes',
-  'impact_for_symbols',
   'check',
   // Listed with a preview-only schema (see toolForReadOnlyMcp) and gated by
   // assertMcpReadOnlyToolCall, which rejects every dry_run except omitted/true.
