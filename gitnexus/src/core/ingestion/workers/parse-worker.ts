@@ -111,7 +111,7 @@ import {
   runDefinitionPropertiesExtractor,
   shouldHarvestModuleConstants,
 } from '../language-provider.js';
-import type { ParsedFile } from 'gitnexus-shared';
+import type { ParsedFile, Range } from 'gitnexus-shared';
 import { setTreeParseContext } from '../file-parse-context.js';
 import { extractParsedFile, type ScopeCaptureSourceKind } from '../scope-extractor-bridge.js';
 import {
@@ -346,12 +346,28 @@ export interface ExtractedDecoratorRoute {
    * Name of the handler the route decorator sits on (the decorated
    * method/function — e.g. `create` for `@PostMapping("/orders") Order create()`).
    * Captured at extraction where the decorated definition node is in hand, so
-   * the routes phase can resolve it to a real handler symbol UID via the
-   * SemanticModel (same `(filePath, name) → nodeId` lookup Laravel routes use).
+   * the routes phase can resolve it to a symbol in the declaring file. It looks
+   * up `(handlerFilePath ?? filePath, handlerName)` and uses `handlerRange`
+   * to distinguish declarations that share a name.
    * Absent when the extractor could not identify the decorated definition;
    * resolution then falls back (the Route node simply carries no handlerSymbolId).
    */
   handlerName?: string;
+  /**
+   * File that declares {@link handlerName}, when it is not the route's own
+   * file: a NestJS controller serves, under its own prefix, the handlers of a
+   * base class another file declares. The route stays in `filePath`, the file
+   * that mounts it; only the name lookup moves. Absent ⇒ `filePath`.
+   */
+  handlerFilePath?: string;
+  /**
+   * Source range of the declaration of {@link handlerName}, in the file that
+   * declares it. Set when the extractor has singled that declaration out: a
+   * file may hold two methods of that name, on two classes or on one line,
+   * and the controller inherits only one of them. Absent ⇒ the name resolves
+   * only when the file declares it once.
+   */
+  handlerRange?: Range;
   /**
    * Static hint for what the receiver of a qualified {@link handlerName}
    * (`h.Method`, `pkg.Func`) is, read from the registering file's own syntax.
@@ -2315,11 +2331,15 @@ const processFileGroupFiles = (
       )
         continue;
 
+      const literalProperty = nodeLabel === 'Property' ? captureMap['name.literal'] : undefined;
+      const propertyName =
+        literalProperty && provider.fieldExtractor?.extractLiteralName?.(literalProperty);
       const nodeName =
         extractedClassSymbol?.name ??
         defaultExportHocName ??
         cjsDefaultExportName ??
         inferredFunctionName ??
+        propertyName ??
         (nameNode ? nameNode.text : 'init');
       // Dedup: variable captures (Const/Static/Variable) may overlap with higher-priority
       // captures (e.g. `const fn = () => {}` matches both @definition.function and @definition.const).

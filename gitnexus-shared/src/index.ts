@@ -15,6 +15,7 @@ export {
   EMBEDDING_TABLE_NAME,
 } from './lbug/schema-constants.js';
 export type { NodeTableName, RelType } from './lbug/schema-constants.js';
+export { escapeCypherString } from './lbug/cypher-escape.js';
 
 // Language support
 export { SupportedLanguages } from './languages.js';
