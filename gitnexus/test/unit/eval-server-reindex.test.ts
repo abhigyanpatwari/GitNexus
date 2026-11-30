@@ -336,7 +336,7 @@ describe('eval-server POST /reindex', () => {
     );
   });
 
-  it('prefers exact case and reports a conflict for a third spelling of the same name', async () => {
+  it.each(['Api', 'api', 'API'])('rejects the ambiguous registered name %s', async (repo) => {
     const backend = backendMock();
     const repos = [
       { name: 'Api', path: path.resolve('work', 'a', 'Api') },
@@ -345,19 +345,11 @@ describe('eval-server POST /reindex', () => {
     backend.listReindexTargets.mockResolvedValue(repos);
     backend.callTool.mockResolvedValue({ status: 'refreshed' });
 
-    for (const repo of repos) {
-      const result = await reindexRepository(backend, JSON.stringify({ repo: repo.name }), true);
-      expect(result.statusCode).toBe(200);
-      expect(backend.callTool).toHaveBeenLastCalledWith(
-        'refresh_index',
-        { repo: repo.path },
-        { reindexTargets: expect.any(Array) },
-      );
-    }
-    const ambiguous = await reindexRepository(backend, '{"repo":"API"}', true);
-    expect(ambiguous.statusCode).toBe(409);
-    expect(ambiguous.payload.candidates).toEqual(repos);
-    expect(backend.callTool).toHaveBeenCalledTimes(2);
+    const result = await reindexRepository(backend, JSON.stringify({ repo }), true);
+
+    expect(result.statusCode).toBe(409);
+    expect(result.payload.candidates).toEqual(repos);
+    expect(backend.callTool).not.toHaveBeenCalled();
   });
 
   it('rejects unknown names and unlisted absolute paths', async () => {
