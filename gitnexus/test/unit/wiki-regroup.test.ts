@@ -557,13 +557,16 @@ describe('wiki runs that group the files again', () => {
     await commit(...tests, 'api/health.ts');
     grouping = { Api: API, Core: CORE, Tests: tests };
 
-    expect(await run()).toEqual({ pagesGenerated: 0, mode: 'incremental', failedModules: [] });
+    expect(await run()).toEqual({ pagesGenerated: 2, mode: 'incremental', failedModules: [] });
 
-    expect(requests).toEqual([]);
-    expect(await pages()).toEqual(['api.md', 'overview.md', 'storage.md']);
+    expect(requests).toEqual(['Other', 'overview']);
+    expect(await pages()).toEqual(['api.md', 'other.md', 'overview.md', 'storage.md']);
+    expect(prompts.get('Other')).toContain('--- api/health.ts ---');
+    expect((await meta()).moduleFiles.Other).toEqual(['api/health.ts']);
+    expect((await savedTree()).at(-1)?.files).toEqual(['api/health.ts']);
   });
 
-  it('rewrites the Other page on a regrouping after files were added to it', async () => {
+  it('keeps the updated Other page when a later regrouping assigns it the same files', async () => {
     await generate([...API, ...CORE, 'misc.ts'], { Api: API, Core: CORE, Other: ['misc.ts'] });
     await commit('a.ts', 'b.ts', 'c.ts');
     await run();
@@ -575,7 +578,7 @@ describe('wiki runs that group the files again', () => {
 
     await run();
 
-    expect(requests).toEqual(['grouping', 'Other', 'Jobs', 'overview']);
+    expect(requests).toEqual(['grouping', 'Jobs', 'overview']);
     expect(prompts.get('Other')).toContain('--- a.ts ---');
   });
 

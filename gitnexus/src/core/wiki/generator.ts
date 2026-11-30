@@ -1168,18 +1168,33 @@ export class WikiGenerator {
       return { ...fullResult, mode: 'incremental' };
     }
 
-    // Add new files to nearest module or "Other"
+    const moduleTree = existingMeta.moduleTree;
     if (newFiles.length > 0) {
-      if (!existingMeta.moduleFiles['Other']) {
-        existingMeta.moduleFiles['Other'] = [];
+      // A tree edited on disk is input for the next reviewed or forced run.
+      const keepEditedTree = await this.keepsSavedTree(existingMeta);
+      let other = this.findModule(moduleTree, 'Other');
+      if (!other) {
+        let slug = 'other';
+        for (let n = 2; await this.fileExists(path.join(this.wikiDir, slug + '.md')); n++) {
+          slug = 'other-' + n;
+        }
+        other = { name: 'Other', slug, files: [] };
+        moduleTree.push(other);
       }
-      existingMeta.moduleFiles['Other'].push(...newFiles);
-      affectedModules.add('Other');
+      // Only leaves supply source to the page writer. A split catch-all also
+      // needs its parent summary refreshed after the leaf has been written.
+      const leaf = other.children?.at(-1) ?? other;
+      leaf.files.push(...newFiles);
+      affectedModules.add(leaf.name);
+      for (const parent of moduleTree) {
+        if (parent.children?.includes(leaf)) affectedModules.add(parent.name);
+      }
+      existingMeta.moduleFiles = this.extractModuleFiles(moduleTree);
+      if (!keepEditedTree) await this.saveModuleTree(moduleTree);
     }
 
     // Regenerate affected module pages (parallel)
     let pagesGenerated = 0;
-    const moduleTree = existingMeta.moduleTree;
     const affectedArray = Array.from(affectedModules);
 
     this.onProgress('incremental', 20, `Regenerating ${affectedArray.length} module(s)...`);
