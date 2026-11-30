@@ -8,7 +8,7 @@ import path from 'path';
 import lbug from '@ladybugdb/core';
 import { closeQueryResults } from './query-result-utils.js';
 import { chunk } from '../../lib/utils.js';
-import { warnIfQueryTextUnbounded } from './query-batch.js';
+import { LBUG_QUERY_BATCH_SIZE, warnIfQueryTextUnbounded } from './query-batch.js';
 import { escapeCypherString } from './cypher-escape.js';
 import { GLOBAL_NAME_FALLBACK_REASON, MODULE_MEMBERSHIP_REASON } from '../graph/edge-reasons.js';
 import { withConnLock } from './conn-lock.js';
@@ -3659,6 +3659,20 @@ export const deleteSpringAutoConfigurationDeclarations = async (): Promise<{
     'duplicate auto-configuration declarations',
     SPRING_AUTO_CONFIGURATION_REASONS,
   );
+
+/** A route count can change while all the other rows owned by its file stay current. */
+export async function updateRouteConsumerCounts(changes: readonly { id: string; count: number }[]) {
+  for (const batch of chunk(changes, LBUG_QUERY_BATCH_SIZE)) {
+    const [updated] = await executePrepared(
+      'UNWIND range(1, size($ids)) AS i WITH $ids[i] AS id, $counts[i] AS value ' +
+        'MATCH (r:Route {id: id}) SET r.unverifiedConsumers = value RETURN count(r) AS n',
+      { ids: batch.map((row) => row.id), counts: batch.map((row) => row.count) },
+    );
+    if (Number(updated?.n) !== batch.length) {
+      throw new Error('A stored Route disappeared while updating its consumer count');
+    }
+  }
+}
 
 /** These edge sets are always recomputed together. Scan CodeRelation once. */
 export const deleteGlobalResolutionEdges = () =>
