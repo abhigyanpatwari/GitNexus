@@ -52,6 +52,7 @@ import {
   getCompanionScopesWithoutSupertypesForFile,
   markCompanionScope,
 } from './companion-scopes.js';
+import type { JvmFunctionVisibility } from '../jvm/source-visibility.js';
 import { getKotlinPackageFact, setKotlinPackageFact } from './package-facts.js';
 import type { SpringDynamicLookupFact } from '../../frameworks/spring/dynamic-lookups.js';
 import type { SpringMessageProducerFact } from '../../frameworks/spring/message-producers.js';
@@ -69,7 +70,8 @@ const springDynamicLookupFacts = new Map<string, readonly SpringDynamicLookupFac
 const springNonHttpHandlerFacts = new Map<string, readonly KotlinSpringNonHttpHandlerFact[]>();
 const springConfigConsumerFacts = new Map<string, readonly KotlinSpringConfigConsumerFact[]>();
 const springMessageProducerFacts = new Map<string, readonly SpringMessageProducerFact[]>();
-const packageFunctions = new Map<string, ReadonlySet<string>>();
+type PackageFunctionEntry = readonly [position: string, visibility: JvmFunctionVisibility];
+const packageFunctions = new Map<string, ReadonlyMap<string, JvmFunctionVisibility>>();
 
 /**
  * Plain JSON-serializable snapshot of the per-file Kotlin capture-time
@@ -103,8 +105,8 @@ export interface KotlinCaptureSideChannel {
   readonly springMessageProducerFacts?: readonly SpringMessageProducerFact[];
   /** Name positions (`line:col`) of the top-level functions other files of the
    *  package may call without a receiver: neither `private` nor extensions.
-   *  Absent in older carriers, which offer no functions to sibling files. */
-  readonly packageFunctions?: readonly string[];
+   *  Legacy position-only entries do not prove public visibility. */
+  readonly packageFunctions?: readonly (PackageFunctionEntry | string)[];
 }
 
 export function clearKotlinClassAnnotationFacts(): void {
@@ -224,19 +226,33 @@ export function getKotlinSpringMessageProducerFacts(
   return springMessageProducerFacts.get(filePath) ?? [];
 }
 
-export function setKotlinPackageFunctions(filePath: string, positions: readonly string[]): void {
-  if (positions.length === 0) packageFunctions.delete(filePath);
-  else packageFunctions.set(filePath, new Set(positions));
+export function setKotlinPackageFunctions(
+  filePath: string,
+  entries: readonly (PackageFunctionEntry | string)[],
+): void {
+  if (entries.length === 0) {
+    packageFunctions.delete(filePath);
+    return;
+  }
+  const byPosition = new Map<string, JvmFunctionVisibility>();
+  for (const entry of entries) {
+    if (typeof entry === 'string') byPosition.set(entry, 'internal');
+    else if (
+      Array.isArray(entry) &&
+      typeof entry[0] === 'string' &&
+      (entry[1] === 'public' || entry[1] === 'internal')
+    )
+      byPosition.set(entry[0], entry[1]);
+  }
+  packageFunctions.set(filePath, byPosition);
 }
 
-/** Whether `def` is a top-level function that other files of its package may
- *  call without a receiver. */
-export function isKotlinPackageFunction(def: SymbolDefinition): boolean {
+export function kotlinPackageFunctionVisibility(
+  def: SymbolDefinition,
+): JvmFunctionVisibility | undefined {
   const range = def.nameRange;
-  return (
-    range !== undefined &&
-    packageFunctions.get(def.filePath)?.has(`${range.startLine}:${range.startCol}`) === true
-  );
+  if (range === undefined) return;
+  return packageFunctions.get(def.filePath)?.get(`${range.startLine}:${range.startCol}`);
 }
 
 /**
@@ -257,7 +273,7 @@ export function collectKotlinCaptureSideChannel(
   const configConsumerFacts = springConfigConsumerFacts.get(filePath) ?? [];
   const messageProducerFacts = springMessageProducerFacts.get(filePath) ?? [];
   const packageFact = getKotlinPackageFact(filePath);
-  const functionPositions = [...(packageFunctions.get(filePath) ?? [])];
+  const functionEntries = [...(packageFunctions.get(filePath) ?? [])];
   if (
     companionScopes.length === 0 &&
     annotationFacts.length === 0 &&
@@ -268,7 +284,7 @@ export function collectKotlinCaptureSideChannel(
     nonHttpHandlerFacts.length === 0 &&
     configConsumerFacts.length === 0 &&
     messageProducerFacts.length === 0 &&
-    functionPositions.length === 0 &&
+    functionEntries.length === 0 &&
     packageFact === undefined
   ) {
     return undefined;
@@ -290,7 +306,7 @@ export function collectKotlinCaptureSideChannel(
     ...(messageProducerFacts.length > 0
       ? { springMessageProducerFacts: messageProducerFacts }
       : {}),
-    ...(functionPositions.length > 0 ? { packageFunctions: functionPositions } : {}),
+    ...(functionEntries.length > 0 ? { packageFunctions: functionEntries } : {}),
   };
 }
 
