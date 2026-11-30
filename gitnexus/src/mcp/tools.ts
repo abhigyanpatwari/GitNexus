@@ -482,6 +482,38 @@ Mixed diffs count Markdown sections separately. incompatible_calls lists call si
     },
   },
   {
+    name: 'impact_for_symbols',
+    description: `List the processes that already-resolved graph node ids (e.g. as the symbols-for-ranges CLI command returns them) are steps of. Only mode "direct" (the default); upstream is rejected as unsupported-mode.
+Unmatched ids are in unknownSymbolIds, never "no impact". partial:true means a read failed, so a zero is inconclusive. truncation.processes.total is the full count when the list is capped.`,
+    annotations: READ_ONLY_TOOL_ANNOTATIONS,
+    inputSchema: {
+      type: 'object',
+      properties: {
+        symbolIds: {
+          type: 'array',
+          items: { type: 'string' },
+          description: 'Opaque graph ids (1-5000, non-blank, up to 4096 characters each).',
+        },
+        mode: {
+          type: 'string',
+          description: 'Only "direct" is supported.',
+          enum: ['direct'],
+          default: 'direct',
+        },
+        expectedCommit: {
+          type: 'string',
+          description:
+            'Warns (index-commit-mismatch) when the index was built from another commit.',
+        },
+        repo: {
+          type: 'string',
+          description: `Repository name or path. ${CWD_AWARE_REPO_OMISSION}`,
+        },
+      },
+      required: ['symbolIds'],
+    },
+  },
+  {
     name: 'check',
     description: `Run read-only structural checks against the indexed graph.
 
@@ -1200,6 +1232,7 @@ export const REPO_SCOPED_TOOLS = new Set([
   'cypher',
   'context',
   'detect_changes',
+  'impact_for_symbols',
   'explain',
   'pdg_query',
   'check',

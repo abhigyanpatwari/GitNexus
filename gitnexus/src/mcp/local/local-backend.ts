@@ -77,6 +77,12 @@ import {
   resolveRequestedPaths,
   type SymbolRow,
 } from './symbols-for-ranges.js';
+import {
+  IMPACT_FOR_SYMBOLS_SCHEMA_VERSION,
+  MAX_OUTPUT_PROCESSES,
+  groupProcessRows,
+  parseImpactForSymbolsRequest,
+} from './impact-for-symbols.js';
 import type {
   CallCompatibilityProvider,
   CallCompatibilityTarget,
@@ -789,6 +795,20 @@ function isBenignMissingTableError(err: unknown): boolean {
   return /does not exist|no such (table|label|rel)|unknown (table|label)|(table|label|rel|column|property)[^\n]*\bnot (defined|found)\b/i.test(
     msg,
   );
+}
+
+/**
+ * A missing `Process` TABLE specifically: a repo analyzed without processes
+ * (LadybugDB: `Binder exception: Table Process does not exist.`). Narrower than
+ * `isBenignMissingTableError`, which also matches any other missing table or a
+ * missing column or property (for example `stepCount` on Process); those are
+ * real index problems, not "no processes".
+ */
+function isMissingProcessTableError(err: unknown): boolean {
+  let msg = '';
+  if (err instanceof Error) msg = err.message;
+  else if (typeof err === 'string') msg = err;
+  return /\bTable Process does not exist\b/i.test(msg);
 }
 
 const isReadOnlyDbError = (err: unknown): boolean => {
@@ -3308,6 +3328,8 @@ export class LocalBackend {
         return this.detectChanges(repo, p);
       case 'symbols_for_ranges':
         return this.symbolsForRanges(repo, p);
+      case 'impact_for_symbols':
+        return this.impactForSymbols(repo, p);
       case 'check':
         return this.check(repo, p);
       case 'rename':
@@ -7107,6 +7129,134 @@ export class LocalBackend {
   }
 
   /**
+   * `STEP_IN_PROCESS` membership rows for a list of node ids, shared by
+   * `detectChanges` and `impactForSymbols`.
+   *
+   * Chunked, like every other caller-sized id list: this one is bound (not
+   * spliced), but a bound list is still materialised per query — a repo-wide
+   * diff measured 1,238 MB at 100k ids and 4,002 MB at 500k (#2915). Callers
+   * merge rows by process id, so a process reached from two chunks simply
+   * accumulates its steps.
+   * `LBUG_ID_PROBE_BATCH_SIZE`, not the hunk query's size: this is a pure
+   * `id IN $ids` probe with no scan to amortise, so it wants a batch an
+   * order of magnitude larger — 20k ids measured 617ms at 100 against 266ms
+   * at 1,000. The contrast is documented on both constants.
+   *
+   * `failed` is true when any chunk failed (its rows are missing). `onlyMissingTable`
+   * is true when every failure was a missing `Process` table, a repo analyzed
+   * without processes; any other failure is a real error.
+   */
+  private async processMembershipRows(
+    repo: RepoHandle,
+    ids: string[],
+    logContext: string,
+  ): Promise<{ rows: ProcessRow[]; failed: boolean; onlyMissingTable: boolean }> {
+    const processQuery = `
+          MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
+          WHERE n.id IN $ids
+          RETURN n.id AS nodeId, p.id AS pid, p.heuristicLabel AS label,
+                 p.processType AS processType, p.stepCount AS stepCount, r.step AS step
+        `;
+    let onlyMissingTable = true;
+    const batches = await mapConcurrent(
+      chunk(ids, LBUG_ID_PROBE_BATCH_SIZE),
+      (batch) => executeParameterized(repo.lbugPath, processQuery, { ids: batch }),
+      {
+        onError: (error) => {
+          if (!isMissingProcessTableError(error)) onlyMissingTable = false;
+          logQueryError(logContext, error);
+        },
+      },
+    );
+    const failed = batches.includes(undefined);
+    return {
+      rows: batches.flatMap((batch) => (batch ?? []) as ProcessRow[]),
+      failed,
+      onlyMissingTable: failed && onlyMissingTable,
+    };
+  }
+
+  /**
+   * `impact-for-symbols` (#1901): the processes a caller-supplied list of
+   * symbol ids take part in (`direct` mode). The contract and ordering live in
+   * `impact-for-symbols.ts`; this method does the graph reads.
+   *
+   * An id that is no node in the index is reported as unknown, never as "no
+   * impact". A failed read sets `partial: true`; a repo without a Process table
+   * is a normal configuration and only adds a warning.
+   */
+  private async impactForSymbols(
+    repo: RepoHandle,
+    params: { symbolIds?: unknown; mode?: unknown; expectedCommit?: unknown },
+  ): Promise<Record<string, unknown>> {
+    const parsed = parseImpactForSymbolsRequest(params);
+    if ('error' in parsed) return { error: parsed.error };
+    await this.ensureInitialized(repo);
+
+    let partial = false;
+    const warnings: { code: string; message: string; [key: string]: unknown }[] = [];
+    if (parsed.expectedCommit && !commitMatches(parsed.expectedCommit, repo.lastCommit)) {
+      warnings.push({
+        code: 'index-commit-mismatch',
+        message: 'The index was built from a different commit than expectedCommit.',
+        expectedCommit: parsed.expectedCommit,
+        indexedCommit: repo.lastCommit ?? null,
+      });
+    }
+
+    const idChunks = chunk(parsed.symbolIds, LBUG_ID_PROBE_BATCH_SIZE);
+    const probeBatches = await mapConcurrent(
+      idChunks,
+      (ids) =>
+        executeParameterized(
+          repo.lbugPath,
+          'MATCH (n) WHERE n.id IN $ids RETURN n.id AS id, n.name AS name',
+          { ids },
+        ),
+      { onError: (error) => logQueryError('impact-for-symbols:probe', error) },
+    );
+    if (probeBatches.includes(undefined)) partial = true;
+    const nameById = new Map<string, string | null>();
+    for (const row of probeBatches.flatMap(
+      (b) => (b ?? []) as { id: string; name: string | null }[],
+    )) {
+      nameById.set(row.id, row.name ?? null);
+    }
+    // Ids of a failed probe chunk are neither known nor unknown: `partial` says so.
+    const unknownSymbolIds = parsed.symbolIds.filter(
+      (id, i) => probeBatches[Math.floor(i / LBUG_ID_PROBE_BATCH_SIZE)] && !nameById.has(id),
+    );
+
+    const membership = await this.processMembershipRows(
+      repo,
+      [...nameById.keys()],
+      'impact-for-symbols:process-lookup',
+    );
+    if (membership.onlyMissingTable) {
+      warnings.push({
+        code: 'processes-not-indexed',
+        message: 'The index has no processes, so no process membership could be reported.',
+      });
+    } else if (membership.failed) {
+      partial = true;
+    }
+
+    const { processes, total } = groupProcessRows(membership.rows, nameById, MAX_OUTPUT_PROCESSES);
+    return {
+      schemaVersion: IMPACT_FOR_SYMBOLS_SCHEMA_VERSION,
+      repo: repo.name,
+      indexedCommit: repo.lastCommit ?? null,
+      mode: parsed.mode,
+      processes,
+      unknownSymbolIds,
+      warnings,
+      truncation:
+        total > MAX_OUTPUT_PROCESSES ? { processes: { returned: processes.length, total } } : null,
+      ...(partial && { partial: true }),
+    };
+  }
+
+  /**
    * Detect changes — git-diff based impact analysis.
    * Maps changed lines to indexed symbols, then finds affected processes.
    */
@@ -7521,53 +7671,36 @@ export class LocalBackend {
     // Find affected processes -- batched queries instead of N+1
     const affectedProcesses = new Map<string, any>();
     if (changedSymbols.size > 0) {
-      const processQuery = `
-          MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
-          WHERE n.id IN $ids
-          RETURN n.id AS nodeId, p.id AS pid, p.heuristicLabel AS label,
-                 p.processType AS processType, p.stepCount AS stepCount, r.step AS step
-        `;
-      // Chunked, like every other caller-sized id list: this one is bound (not
-      // spliced), but a bound list is still materialised per query — a repo-wide
-      // diff measured 1,238 MB at 100k ids and 4,002 MB at 500k (#2915). The
-      // merge below is a Map upsert keyed by process id, so a process reached
-      // from two chunks simply accumulates its steps.
-      // `LBUG_ID_PROBE_BATCH_SIZE`, not the hunk query's size: this is a pure
-      // `id IN $ids` probe with no scan to amortise, so it wants a batch an
-      // order of magnitude larger — 20k ids measured 617ms at 100 against 266ms
-      // at 1,000. The contrast is documented on both constants.
-      const processBatches = await mapConcurrent(
-        chunk(Array.from(changedSymbols.keys()), LBUG_ID_PROBE_BATCH_SIZE),
-        (ids) => executeParameterized(repo.lbugPath, processQuery, { ids }),
-        { onError: (error) => logQueryError('detect-changes:process-lookup', error) },
+      const membership = await this.processMembershipRows(
+        repo,
+        Array.from(changedSymbols.keys()),
+        'detect-changes:process-lookup',
       );
       // Same reasoning as the symbol query above: a failed chunk drops processes
       // from the result, so it is `partial` — not the clean "nothing to worry
       // about" it would otherwise look like.
-      if (processBatches.includes(undefined)) queryDegraded = true;
+      if (membership.failed) queryDegraded = true;
       // Read by alias only. The rows are `getAll()` records (`pool-adapter.ts`),
       // so the `proc.label || proc[2]` positional fallbacks this loop used to
       // carry could never fire — and where a column IS legitimately falsy they
       // turned it into `undefined`: an empty heuristicLabel or a step numbered
       // 0 lost its own value. Same reason `graph-queries.ts` moved these
       // defaults from `||` to `??`; here there is nothing left to default to.
-      for (const procs of processBatches) {
-        for (const proc of (procs ?? []) as ProcessRow[]) {
-          const pid = proc.pid;
-          if (!affectedProcesses.has(pid)) {
-            affectedProcesses.set(pid, {
-              id: pid,
-              name: proc.label,
-              process_type: proc.processType,
-              step_count: proc.stepCount,
-              changed_steps: [],
-            });
-          }
-          affectedProcesses.get(pid)!.changed_steps.push({
-            symbol: changedSymbols.get(proc.nodeId)?.name ?? proc.nodeId,
-            step: proc.step,
+      for (const proc of membership.rows) {
+        const pid = proc.pid;
+        if (!affectedProcesses.has(pid)) {
+          affectedProcesses.set(pid, {
+            id: pid,
+            name: proc.label,
+            process_type: proc.processType,
+            step_count: proc.stepCount,
+            changed_steps: [],
           });
         }
+        affectedProcesses.get(pid)!.changed_steps.push({
+          symbol: changedSymbols.get(proc.nodeId)?.name ?? proc.nodeId,
+          step: proc.step,
+        });
       }
     }
 

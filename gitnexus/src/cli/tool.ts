@@ -44,6 +44,15 @@ async function getBackend(): Promise<LocalBackend> {
 }
 
 /**
+ * Does a result's `error` field mark a failure? A non-blank string, or the
+ * `{ code, message }` object `impact-for-symbols` returns for input errors.
+ */
+function hasErrorPayload(error: unknown): boolean {
+  if (typeof error === 'string') return error.trim().length > 0;
+  return typeof error === 'object' && error !== null;
+}
+
+/**
  * Write tool output to stdout using low-level fd write.
  *
  * LadybugDB's native module captures Node.js process.stdout during init,
@@ -99,7 +108,7 @@ function output<T>(data: T, render?: (data: T) => string): void {
   // did not complete. Two shapes say so, and both exit non-zero:
   //
   //   • `error` — a backend failure, returned as a payload rather than thrown
-  //     (#2469).
+  //     (#2469), as a message string or a `{ code, message }` object.
   //   • `partial` — a step failed and was SWALLOWED (#2915), so the counts and
   //     risk level are lower bounds a caller would otherwise read as clean. It
   //     is cross-tool vocabulary, not detect_changes' private flag: `query`
@@ -117,10 +126,7 @@ function output<T>(data: T, render?: (data: T) => string): void {
   // per-candidate flag on ambiguous impact targets.
   if (data && typeof data === 'object') {
     const payload = data as { error?: unknown; partial?: unknown };
-    const failed =
-      (typeof payload.error === 'string' && payload.error.trim().length > 0) ||
-      payload.partial === true;
-    if (failed) process.exitCode = 1;
+    if (hasErrorPayload(payload.error) || payload.partial === true) process.exitCode = 1;
   }
 }
 
@@ -424,6 +430,30 @@ export async function detectChangesCommand(options?: {
 }
 
 /**
+ * Read the JSON request behind `--input` (a file, or `-` for stdin). On a
+ * missing or unreadable input, prints the `error` payload (exit 1) and returns
+ * `undefined`.
+ */
+function readJsonInput(input: string | undefined): { value: unknown } | undefined {
+  if (!input) {
+    output({ error: '--input <file|-> is required.' });
+    return undefined;
+  }
+  try {
+    return { value: JSON.parse(readFileSync(input === '-' ? 0 : input, 'utf8')) };
+  } catch (err) {
+    // A JSON.parse message can quote the input, so it is not echoed.
+    output({
+      error:
+        err instanceof SyntaxError
+          ? 'Could not read --input: it is not valid JSON.'
+          : `Could not read --input: ${(err as Error).message}`,
+    });
+    return undefined;
+  }
+}
+
+/**
  * `symbols-for-ranges` (#1901): read a ranges request from `--input` (a file, or
  * `-` for stdin) and print the mapping as JSON. JSON is the only output, so
  * there is no formatter; `--json` is accepted for the invocation in the issue.
@@ -436,22 +466,43 @@ export async function symbolsForRangesCommand(options?: {
   repo?: string;
   branch?: string;
 }): Promise<void> {
-  if (!options?.input) {
-    output({ error: '--input <file|-> is required.' });
-    return;
-  }
-  let ranges: unknown;
-  try {
-    const text = readFileSync(options.input === '-' ? 0 : options.input, 'utf8');
-    ranges = JSON.parse(text);
-  } catch (err) {
-    output({ error: `Could not read --input: ${(err as Error).message}` });
-    return;
-  }
+  const request = readJsonInput(options?.input);
+  if (!request || !options) return;
   const backend = await getBackend();
   const result = await backend.callTool('symbols_for_ranges', {
-    ranges,
+    ranges: request.value,
     side: options.side,
+    repo: options.repo,
+    branch: options.branch,
+  });
+  output(result);
+}
+
+/**
+ * `impact-for-symbols` (#1901): read a `{ symbolIds, mode?, expectedCommit? }`
+ * request from `--input` (a file, or `-` for stdin) and print the processes
+ * those symbols belong to as JSON. Same input and exit-code handling as
+ * `symbolsForRangesCommand`.
+ */
+export async function impactForSymbolsCommand(options?: {
+  input?: string;
+  repo?: string;
+  branch?: string;
+}): Promise<void> {
+  const parsed = readJsonInput(options?.input);
+  if (!parsed || !options) return;
+  const request = parsed.value;
+  // Pick the known fields, so the request can never override --repo/--branch.
+  const fields = (typeof request === 'object' && request !== null ? request : {}) as {
+    symbolIds?: unknown;
+    mode?: unknown;
+    expectedCommit?: unknown;
+  };
+  const backend = await getBackend();
+  const result = await backend.callTool('impact_for_symbols', {
+    symbolIds: fields.symbolIds,
+    mode: fields.mode,
+    expectedCommit: fields.expectedCommit,
     repo: options.repo,
     branch: options.branch,
   });

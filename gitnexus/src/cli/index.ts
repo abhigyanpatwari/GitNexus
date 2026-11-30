@@ -619,6 +619,17 @@ program
   .action(createLbugLazyAction(() => import('./tool.js'), 'symbolsForRangesCommand'));
 
 program
+  .command('impact-for-symbols')
+  .description(
+    'Map symbol ids from a JSON request to the execution flows they belong to (JSON output)',
+  )
+  .requiredOption('-i, --input <file>', 'JSON request file, or - for stdin')
+  .option('-r, --repo <name>', 'Target repository')
+  .option('--branch <name>', 'Scope to a specific branch index (multi-branch repos)')
+  .option('--json', 'JSON output')
+  .action(createLbugLazyAction(() => import('./tool.js'), 'impactForSymbolsCommand'));
+
+program
   .command('check')
   .description('Run structural checks against the indexed graph')
   .option('--cycles', 'Detect circular imports and fail when any are found')
