@@ -723,6 +723,14 @@ function pass2AttachDeclarations(
   }
 }
 
+function variadicParameterCapture(
+  match: CaptureMatch,
+): Pick<SymbolDefinition, 'variadicParameter'> {
+  const index = parseIntCapture(match['@declaration.variadic-index']);
+  const name = match['@declaration.variadic-name']?.text;
+  return index !== undefined && name ? { variadicParameter: { index, name } } : {};
+}
+
 function buildDefFromDeclarationMatch(
   match: CaptureMatch,
   anchor: { readonly name: string; readonly range: Range; readonly text: string },
@@ -794,6 +802,7 @@ function buildDefFromDeclarationMatch(
     ...(literalMemberName !== undefined ? { literalMemberName } : {}),
     ...(parameterCount !== undefined ? { parameterCount } : {}),
     ...(requiredParameterCount !== undefined ? { requiredParameterCount } : {}),
+    ...variadicParameterCapture(match),
     ...(parameterTypes !== undefined ? { parameterTypes } : {}),
     ...(declaredParameterTypes !== undefined ? { declaredParameterTypes } : {}),
     ...(parameterTypeClasses !== undefined ? { parameterTypeClasses } : {}),
@@ -1421,6 +1430,7 @@ function pass5CollectReferences(
         : undefined;
     const explicitReceiver = extractExplicitReceiver(match);
     const arity = extractArity(match);
+    const spreadCount = parseIntCapture(match['@reference.spread-count']);
     const argumentTypes = extractArgumentTypes(match);
     const argumentTypeClasses = parseJsonParameterTypeClassesCapture(
       match['@reference.parameter-type-classes'],
@@ -1486,6 +1496,15 @@ function pass5CollectReferences(
       ...(callForm !== undefined ? { callForm } : {}),
       ...(explicitReceiver !== undefined ? { explicitReceiver } : {}),
       ...(arity !== undefined ? { arity } : {}),
+      ...(spreadCount
+        ? {
+            spreadArguments: {
+              count: spreadCount,
+              firstPositional: parseIntCapture(match['@reference.first-positional-spread']),
+              names: parseJsonStringArrayCapture(match['@reference.named-spreads']),
+            },
+          }
+        : {}),
       ...(argumentTypes !== undefined ? { argumentTypes } : {}),
       ...(argumentTypeClasses !== undefined ? { argumentTypeClasses } : {}),
       ...(receiverChain !== undefined ? { receiverChain } : {}),
@@ -2010,6 +2029,11 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@reference.operator',
   '@reference.arity',
   '@reference.parameter-types',
+  '@reference.spread-count',
+  '@reference.first-positional-spread',
+  '@reference.named-spreads',
+  '@declaration.variadic-index',
+  '@declaration.variadic-name',
   '@reference.parameter-type-classes',
   '@declaration.parameter-count',
   '@declaration.required-parameter-count',
