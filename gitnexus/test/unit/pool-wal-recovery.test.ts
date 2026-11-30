@@ -69,10 +69,9 @@ import { createLbugDatabase } from '../../src/core/lbug/lbug-config.js';
 const { closeLbug } = await import('../../src/core/lbug/pool-adapter.js');
 
 const mockInit = vi.fn().mockResolvedValue(undefined);
-const mockClose = vi.fn().mockResolvedValue(undefined);
 
 function makeMockDb() {
-  return { init: mockInit, close: mockClose, _isClosed: false } as any;
+  return { init: mockInit, close: vi.fn().mockResolvedValue(undefined), _isClosed: false } as any;
 }
 
 // Path-aware default sidecar state for the pool tests: `.shadow` absent,
@@ -103,14 +102,12 @@ describe('WAL corruption recovery in doInitLbug (#1402)', () => {
       throw ENOENT_STAT;
     });
     mockInit.mockReset();
-    mockClose.mockReset();
     connectionQueryMock.mockReset();
     connectionQueryMock.mockResolvedValue({
       getAll: vi.fn().mockResolvedValue([]),
       close: vi.fn(),
     });
     mockInit.mockResolvedValue(undefined);
-    mockClose.mockResolvedValue(undefined);
     (fs.stat as any).mockImplementation(async (p: string) => statTinyOrphanWal(p));
     (fs.rename as any).mockResolvedValue(undefined);
   });
@@ -360,14 +357,12 @@ describe('Pool-adapter missing-shadow quarantine: TOCTOU + permission classifica
       throw ENOENT_STAT;
     });
     mockInit.mockReset();
-    mockClose.mockReset();
     connectionQueryMock.mockReset();
     connectionQueryMock.mockResolvedValue({
       getAll: vi.fn().mockResolvedValue([]),
       close: vi.fn(),
     });
     mockInit.mockResolvedValue(undefined);
-    mockClose.mockResolvedValue(undefined);
     (fs.stat as any).mockImplementation(async (p: string) => statTinyOrphanWal(p));
     (fs.rename as any).mockResolvedValue(undefined);
   });
