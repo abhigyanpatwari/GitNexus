@@ -855,6 +855,44 @@ export class Alpha { @Get('ping') ping() {} } export class Beta { @Get('ping') p
     ).toEqual(['GET /x/kept', 'GET /x/mid', 'POST /x/moved']);
   });
 
+  it('shares selection for distinct overrides after a wide handler is hidden', () => {
+    const size = 64;
+    const names = Array.from({ length: size }, (_, i) => 'h' + i);
+    const paths = names.map((_, i) => 'bulk' + i);
+    const sources: Sources = {
+      'base.ts': `export class Base {
+        @Get(${JSON.stringify(paths)}) bulk() {}
+        ${names.map((name) => `@Get('common') ${name}() {}`).join('\n')}
+      }`,
+    };
+    for (const [i, name] of names.entries()) {
+      sources['c' + i + '.ts'] = `import { Base } from './base';
+        @Controller('c${i}') export class C extends Base { bulk() {} ${name}() {} }`;
+    }
+    const facts = Object.entries(sources).flatMap(([filePath, source]) => {
+      const entry = factsOf(filePath, source);
+      return entry ? [{ filePath, facts: entry }] : [];
+    });
+    const has = Set.prototype.has;
+    let handlerProbes = 0;
+    let rows: ReturnType<typeof resolveNestInheritedRoutes>;
+    try {
+      Set.prototype.has = function (key) {
+        if (typeof key === 'string' && /^h\d+$/.test(key)) handlerProbes++;
+        return has.call(this, key);
+      };
+      rows = resolveNestInheritedRoutes(facts, resolverFor(sources));
+    } finally {
+      Set.prototype.has = has;
+    }
+    expect(rows).toHaveLength(size);
+    for (const row of rows) {
+      expect(row.routePath).toBe('common');
+      expect(row.handlerName).toBe(row.prefix === 'c0' ? 'h1' : 'h0');
+    }
+    expect(handlerProbes).toBeLessThan(size * 12);
+  });
+
   it('leaves a URL to the handler the controller declares for it', () => {
     // NestJS registers the controller's own handler first, and the first one
     // registered for a verb and URL answers: a request to `/x/same` gets `own`.
