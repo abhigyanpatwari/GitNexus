@@ -3660,18 +3660,28 @@ export const deleteSpringAutoConfigurationDeclarations = async (): Promise<{
     SPRING_AUTO_CONFIGURATION_REASONS,
   );
 
-/** A route count can change while all the other rows owned by its file stay current. */
-export async function updateRouteConsumerCounts(changes: readonly { id: string; count: number }[]) {
-  for (const batch of chunk(changes, LBUG_QUERY_BATCH_SIZE)) {
-    const [updated] = await executePrepared(
-      'UNWIND range(1, size($ids)) AS i WITH $ids[i] AS id, $counts[i] AS value ' +
-        'MATCH (r:Route {id: id}) SET r.unverifiedConsumers = value RETURN count(r) AS n',
-      { ids: batch.map((row) => row.id), counts: batch.map((row) => row.count) },
-    );
-    if (Number(updated?.n) !== batch.length) {
-      throw new Error('A stored Route disappeared while updating its consumer count');
-    }
+type RouteConsumerCount = { id: string; count: number };
+
+async function updateRouteConsumerCountBatch(batch: readonly RouteConsumerCount[]): Promise<void> {
+  const [updated] = await executePrepared(
+    'UNWIND range(1, size($ids)) AS i WITH $ids[i] AS id, $counts[i] AS value ' +
+      'MATCH (r:Route {id: id}) SET r.unverifiedConsumers = value RETURN count(r) AS n',
+    { ids: batch.map((row) => row.id), counts: batch.map((row) => row.count) },
+  );
+  if (Number(updated?.n) !== batch.length) {
+    throw new Error('A stored Route disappeared while updating its consumer count');
   }
+}
+
+/** A route count can change while all the other rows owned by its file stay current. */
+export async function updateRouteConsumerCounts(
+  changes: readonly RouteConsumerCount[],
+): Promise<void> {
+  let completed = Promise.resolve();
+  for (const batch of chunk(changes, LBUG_QUERY_BATCH_SIZE)) {
+    completed = completed.then(() => updateRouteConsumerCountBatch(batch));
+  }
+  await completed;
 }
 
 /** These edge sets are always recomputed together. Scan CodeRelation once. */
