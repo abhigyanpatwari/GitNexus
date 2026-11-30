@@ -212,6 +212,20 @@ describe('reader buffer-pool remedy keeps the error class', () => {
     expect(otherClasses(err)).toEqual(noOtherClass);
   });
 
+  it.each(['Could not set lock', 'corrupted wal', 'database file with a different version'])(
+    'does not use a plain object message to classify an open failure: %s',
+    async (message) => {
+      createDb.mockImplementationOnce(() => {
+        throw { message };
+      });
+
+      const err = await initLbug('structured-open', dbPath).catch((error) => error);
+      expect(createDb).toHaveBeenCalledTimes(1);
+      expect(err.message).toContain('LadybugDB unavailable for structured-open');
+      expect(otherClasses(err)).toEqual(noOtherClass);
+    },
+  );
+
   it('recognizes a pooled open error without a prototype', async () => {
     const native = Object.assign(Object.create(null), { message: ENGINE_TEXT });
     createDb.mockImplementation(() => {

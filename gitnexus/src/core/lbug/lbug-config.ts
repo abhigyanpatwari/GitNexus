@@ -724,7 +724,14 @@ export const isPoolErrorSettled = (err: unknown): boolean =>
   canMarkPoolError(err) && settledPoolErrors.has(err);
 
 /** Use an explicit formatter when an error has no diagnostic message of its own. */
-function customDiagnosticText(err: object): string {
+function customDiagnosticText(err: object, useToPrimitive = false): string {
+  if (useToPrimitive) {
+    const toPrimitive: unknown = Reflect.get(err, Symbol.toPrimitive);
+    if (typeof toPrimitive === 'function') {
+      const formatted: unknown = Reflect.apply(toPrimitive, err, ['string']);
+      return typeof formatted === 'string' ? formatted : '';
+    }
+  }
   const formatter = err.toString;
   if (
     typeof formatter !== 'function' ||
@@ -735,6 +742,11 @@ function customDiagnosticText(err: object): string {
   }
   const formatted: unknown = Reflect.apply(formatter, err, []);
   return typeof formatted === 'string' ? formatted : '';
+}
+
+function objectDiagnosticMessage(err: object): string | undefined {
+  const { message } = err as { message?: unknown };
+  return typeof message === 'string' ? message : undefined;
 }
 
 /**
@@ -750,14 +762,38 @@ export const thrownMessage = (err: unknown): string => {
   }
   if (!canMarkPoolError(err)) return '';
   try {
-    const { message } = err as { message?: unknown };
-    if (typeof message === 'string') return message;
-    return customDiagnosticText(err);
+    return objectDiagnosticMessage(err) ?? customDiagnosticText(err);
   } catch {
     // A diagnostic getter or formatter must not replace the original failure.
   }
   return '';
 };
+
+/**
+ * A pooled graph open uses native error text for retry and WAL recovery.
+ * A plain object's message is supplemental text for the resulting diagnostic.
+ */
+export function pooledOpenErrorText(err: unknown): { engine: string; diagnostic: string } {
+  if (!canMarkPoolError(err) || err instanceof Error) {
+    const engine = typeof err === 'symbol' ? String(err) : thrownMessage(err);
+    return { engine, diagnostic: engine };
+  }
+
+  let engine = '';
+  try {
+    engine = customDiagnosticText(err, true);
+  } catch {
+    // A failed conversion cannot classify the native failure.
+  }
+
+  let diagnostic = engine;
+  try {
+    diagnostic = objectDiagnosticMessage(err) ?? engine;
+  } catch {
+    // A diagnostic getter cannot replace the native failure.
+  }
+  return { engine, diagnostic };
+}
 
 /** A primitive exhaustion diagnostic needs an object to carry its reservation marker. */
 export const withReservedPoolError = (err: unknown): unknown =>
@@ -1148,13 +1184,7 @@ export const isDbBusyError = (err: unknown): boolean => {
     } else if (canMarkPoolError(diagnostic)) {
       // A plain object's message has never been evidence of lock contention.
       // Only an explicit string conversion may describe a lock here.
-      const toPrimitive: unknown = Reflect.get(diagnostic, Symbol.toPrimitive);
-      const formatted: unknown =
-        typeof toPrimitive === 'function'
-          ? Reflect.apply(toPrimitive, diagnostic, ['string'])
-          : customDiagnosticText(diagnostic);
-      if (typeof formatted !== 'string') return false;
-      msg = formatted.toLowerCase();
+      msg = customDiagnosticText(diagnostic, true).toLowerCase();
     } else {
       return false;
     }

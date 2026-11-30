@@ -25,6 +25,7 @@ import {
   createLbugDatabase,
   isWalCorruptionError,
   keepPoolErrorAsIs,
+  pooledOpenErrorText,
   thrownMessage,
   readBufferPoolExhaustionRemedy,
   withReadBufferPoolRemedy,
@@ -787,10 +788,10 @@ function ladybugUnavailableError(
   repoId: string,
   err: Error | undefined,
   originalError: unknown = err,
+  message = err ? thrownMessage(err) : '',
 ): Error {
   // A pool too small to open this index is not a rebuild in progress.
   // (Opens with an explicit reservation rethrow raw before reaching here.)
-  const message = err ? thrownMessage(err) : '';
   const remedy = readBufferPoolExhaustionRemedy(message);
   if (remedy) {
     if (err && isPoolErrorSettled(err)) return err;
@@ -1025,10 +1026,15 @@ async function doInitLbug(
       };
       dbCache.set(cacheKey, shared);
     } catch (err: unknown) {
-      const lastError = err instanceof Error ? err : new Error(thrownMessage(err), { cause: err });
       // Marked like reserved-lane query errors: the env knob does not resize
       // the reservation, so an outer read-only wrapper must not blame it.
-      if (artifactOptions) throw keepPoolErrorAsIs(lastError);
+      if (artifactOptions) {
+        const reservedError =
+          err instanceof Error ? err : new Error(thrownMessage(err), { cause: err });
+        throw keepPoolErrorAsIs(reservedError);
+      }
+      const { engine, diagnostic } = pooledOpenErrorText(err);
+      const lastError = err instanceof Error ? err : new Error(engine, { cause: err });
 
       // Not retryable: the on-disk file's storage version doesn't change
       // on its own. Fail immediately with an actionable message.
@@ -1070,9 +1076,7 @@ async function doInitLbug(
         ) {
           return { status: 'retry', error: lastError };
         }
-        // Preserve the thrown object for exhaustion diagnostics. The normalized
-        // Error above still drives the existing WAL, storage and lock handling.
-        throw ladybugUnavailableError(repoId, lastError, err);
+        throw ladybugUnavailableError(repoId, lastError, err, diagnostic);
       }
     }
   }
