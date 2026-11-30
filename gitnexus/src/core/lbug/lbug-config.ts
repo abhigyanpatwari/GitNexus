@@ -722,18 +722,21 @@ export const isPoolErrorSettled = (err: unknown): boolean =>
 
 /**
  * Message text of a thrown value: an Error's message, a plain object's string
- * `message`, a string itself, or another primitive as text. An object without
- * a string `message` gives '', so it matches no message classifier instead of
- * being read as "[object Object]".
+ * `message`, a string itself, or a number, boolean or bigint as text. An object
+ * without a string `message`, null, undefined and a symbol give '': none of
+ * them can carry an exhaustion message, so they match no message classifier.
  */
 const thrownMessage = (err: unknown): string => {
   if (err instanceof Error) return err.message;
   if (typeof err === 'string') return err;
+  if (typeof err === 'number' || typeof err === 'boolean' || typeof err === 'bigint') {
+    return String(err);
+  }
   if ((typeof err === 'object' && err !== null) || typeof err === 'function') {
     const { message } = err as { message?: unknown };
     return typeof message === 'string' ? message : '';
   }
-  return String(err);
+  return '';
 };
 
 /** Preserve native exhaustion text and cause from the temporary writable WAL recovery. */

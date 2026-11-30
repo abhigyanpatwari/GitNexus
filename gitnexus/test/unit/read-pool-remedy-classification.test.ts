@@ -4,8 +4,9 @@
  * change the class of the error it wraps: a pool-exhausted read is not a
  * forbidden write, a busy lock, a missing table, a WAL or version problem.
  * Runs the real pool adapter, direct adapter (withLbugDb), LocalBackend and
- * classifiers; only the native Database constructor, connections and the
- * direct adapter's open helper are faked.
+ * classifiers. Faked: the native Database and Connection, the database open
+ * helpers (createLbugDatabase, openLbugConnection), the FTS and vector
+ * extension loaders, the repository registry and the git staleness checks.
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
@@ -363,6 +364,14 @@ describe('pool diagnostics read the message of any thrown value', () => {
     (_label, wrap) => {
       const thrown = { code: 'ELBUG' };
       expect(wrap(thrown)).toBe(thrown);
+    },
+  );
+
+  it.each(wrappers)(
+    'the %s passes a thrown number, null, undefined or symbol through unchanged',
+    (_label, wrap) => {
+      const symbol = Symbol('thrown');
+      for (const thrown of [42, null, undefined, symbol]) expect(wrap(thrown)).toBe(thrown);
     },
   );
 
