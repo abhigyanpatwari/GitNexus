@@ -3,7 +3,7 @@ import Parser from 'tree-sitter';
 import TypeScript from 'tree-sitter-typescript';
 import JavaScript from 'tree-sitter-javascript';
 import { logger } from '../../src/core/logger.js';
-import { extractNestRoutes } from '../../src/core/ingestion/route-extractors/nest.js';
+import { extractNestRoutes } from '../../src/core/ingestion/languages/typescript/nest.js';
 
 vi.mock('../../src/core/ingestion/utils/env.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/core/ingestion/utils/env.js')>()),
