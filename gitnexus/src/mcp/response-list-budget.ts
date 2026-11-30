@@ -105,6 +105,32 @@ function cutContext(result: Json, n: number): Json {
   return out;
 }
 
+/** Multi-repo results join on (_repo, id); a bare id can collide across repos. */
+const flowKey = (repo: unknown, id: unknown) => JSON.stringify([repo, id]);
+
+function trimQueryProcessSymbols(processes: unknown[], processSymbols: unknown[], n: number) {
+  const kept = new Set(processes.map((p) => (isRecord(p) ? flowKey(p._repo, p.id) : '')));
+  const rows = processSymbols
+    .filter(
+      (s) => !isRecord(s) || s.process_id === undefined || kept.has(flowKey(s._repo, s.process_id)),
+    )
+    .slice(0, n);
+  const counts = new Map<string, number>();
+  for (const s of rows) {
+    if (!isRecord(s) || s.process_id === undefined) continue;
+    const key = flowKey(s._repo, s.process_id);
+    counts.set(key, (counts.get(key) ?? 0) + 1);
+  }
+  return {
+    process_symbols: rows,
+    processes: processes.map((p) =>
+      isRecord(p) && typeof p.symbol_count === 'number'
+        ? { ...p, symbol_count: counts.get(flowKey(p._repo, p.id)) ?? 0 }
+        : p,
+    ),
+  };
+}
+
 function cutLists(tool: BudgetedListTool, result: Json, n: number): Json {
   if (tool === 'context') {
     const out = cutContext(result, n);
@@ -132,29 +158,9 @@ function cutLists(tool: BudgetedListTool, result: Json, n: number): Json {
   // Don't list steps of a flow that was trimmed away. Steps arrive in ranked-flow
   // order, so the steps kept for `n` flows are a prefix of those kept for `n + 1`.
   if (Array.isArray(out.processes) && Array.isArray(result.process_symbols)) {
-    // Multi-repo results join on (_repo, id); a bare id can collide across repos.
-    const flowKey = (repo: unknown, id: unknown) => JSON.stringify([repo, id]);
-    const kept = new Set(out.processes.map((p) => (isRecord(p) ? flowKey(p._repo, p.id) : '')));
-    const rows = result.process_symbols
-      .filter(
-        (s) =>
-          !isRecord(s) || s.process_id === undefined || kept.has(flowKey(s._repo, s.process_id)),
-      )
-      .slice(0, n);
-    out.process_symbols = rows;
-    // `symbol_count` is the number of a flow's rows in the result, so count the
-    // rows that are still there.
-    const counts = new Map<string, number>();
-    for (const s of rows) {
-      if (!isRecord(s) || s.process_id === undefined) continue;
-      const key = flowKey(s._repo, s.process_id);
-      counts.set(key, (counts.get(key) ?? 0) + 1);
-    }
-    out.processes = out.processes.map((p) =>
-      isRecord(p) && typeof p.symbol_count === 'number'
-        ? { ...p, symbol_count: counts.get(flowKey(p._repo, p.id)) ?? 0 }
-        : p,
-    );
+    const trimmed = trimQueryProcessSymbols(out.processes, result.process_symbols, n);
+    out.process_symbols = trimmed.process_symbols;
+    out.processes = trimmed.processes;
   }
   return out;
 }
