@@ -228,6 +228,38 @@ export function interpolated(key: keyof typeof Mode) { return Mode[\`\${key}\`];
 
 const script = (body: string) => `<script lang="ts">\n${body}export default {};\n</script>\n`;
 
+describe('TypeScript enum members in property-inference diagnostics', () => {
+  const result = useFixture('typescript-enum-fallback-diagnostics', {
+    'mode.ts': 'export enum Mode { Off, Shared, Mixed }',
+    'model.ts': 'export class Model { Shared = 1; Ambiguous = 2; }',
+    'other.ts': 'export class Other { Ambiguous = 3; }',
+    'foreign.js': 'export class Foreign { Mixed = 1; ForeignOnly = 2; }',
+    'read.ts':
+      'export function readUnknown(x: any) { return [x.Off, x.Shared, x.Mixed, x.Ambiguous, x.ForeignOnly]; }',
+    'direct.ts': "import { Mode } from './mode'; export function readMode() { return Mode.Off; }",
+  });
+
+  it('keeps precise enum reads and emits no fallback edges for unknown TypeScript receivers', () => {
+    const accesses = getRelationships(result(), 'ACCESSES').map(edge);
+    expect(accesses).toContain('readMode → mode.ts:Off');
+    expect(accesses.filter((item) => item.startsWith('readUnknown →'))).toEqual([]);
+  });
+
+  it('keeps enum-only candidates out of ambiguity and cross-language diagnostics', () => {
+    const inference = result().propertyInference;
+    expect(inference?.ambiguousNames).toContain('Ambiguous');
+    expect(inference?.crossLanguageNames).toContainEqual({
+      name: 'ForeignOnly',
+      languages: ['javascript'],
+    });
+    expect(inference?.ambiguousNames).not.toContain('Shared');
+    expect(inference?.crossLanguageNames).toContainEqual({
+      name: 'Mixed',
+      languages: ['javascript'],
+    });
+  });
+});
+
 describe('Vue enum members and the unique-name property fallback (#4216)', () => {
   const result = useFixture('vue-enum-members', {
     'src/Mode.vue': script("export enum Mode { Off = 'off', Lvl = 'lvl' }\n"),
