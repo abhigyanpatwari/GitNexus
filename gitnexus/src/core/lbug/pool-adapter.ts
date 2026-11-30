@@ -1039,8 +1039,8 @@ async function doInitLbug(
       // Not retryable: the on-disk file's storage version doesn't change
       // on its own. Fail immediately with an actionable message.
       throwIfStorageVersionMismatch(lastError);
-      if (lastError instanceof FtsReaderUnrepairableError) {
-        throw lastError;
+      if (err instanceof FtsReaderUnrepairableError) {
+        throw err;
       }
 
       if (isWalCorruptionError(lastError)) {
