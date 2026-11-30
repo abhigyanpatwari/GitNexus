@@ -491,5 +491,16 @@ for (const [name, grammar, provider] of grammars.slice(1)) {
       `).map((call) => call.functionName),
       ).toEqual(['makeLoader']);
     });
+
+    it('unwraps void fn<T>(...) calls and normalizes query strings to routes', () => {
+      const calls = extract(`
+        void readJson<{ ok?: boolean }>('/api/stories?from=0&n=60', '/api/stories');
+        void readJson<{ ok?: boolean }>(\`/api/for?t=\${x}\`, '/api/for');
+      `);
+      expect(calls.map((call) => [call.functionName, normalizeFetchURL(call.fetchURL)])).toEqual([
+        ['readJson', '/api/stories'],
+        ['readJson', '/api/for'],
+      ]);
+    });
   });
 }

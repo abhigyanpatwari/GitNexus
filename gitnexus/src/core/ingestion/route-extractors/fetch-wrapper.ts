@@ -77,9 +77,12 @@ export interface FetchWrapperContext {
 const firstNamed = (node: Node | null | undefined): Node | null =>
   node ? transparentInner(node) : null;
 
+const isVoidUnary = (node: Node | null | undefined): boolean =>
+  node?.type === 'unary_expression' && node.childForFieldName('operator')?.text === 'void';
+
 function calleeName(node: Parser.SyntaxNode | null): string | undefined {
-  // The TS grammar puts `await f<T>(...)` inside the call's function field.
-  while (node?.type === 'await_expression') node = firstNamed(node);
+  // The TS grammar puts `await f<T>(...)` and `void f<T>(...)` inside the call's function field.
+  while (node?.type === 'await_expression' || isVoidUnary(node)) node = firstNamed(node);
   // Unlike constant names, configured wrapper names may start with this/super.
   const parts: string[] = [];
   while (node?.type === 'member_expression') {
@@ -98,7 +101,7 @@ const UNWRAPPED_TYPES: ReadonlySet<string> = new Set([
   'await_expression',
 ]);
 function unwrap(node: Node | null): Node | null {
-  while (node && UNWRAPPED_TYPES.has(node.type)) node = firstNamed(node);
+  while (node && (UNWRAPPED_TYPES.has(node.type) || isVoidUnary(node))) node = firstNamed(node);
   return node;
 }
 /** Argument forms that can carry a parameter's value into a call. */
