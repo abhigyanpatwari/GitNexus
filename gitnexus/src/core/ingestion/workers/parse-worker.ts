@@ -2331,11 +2331,15 @@ const processFileGroupFiles = (
       )
         continue;
 
+      const literalProperty = nodeLabel === 'Property' ? captureMap['name.literal'] : undefined;
+      const propertyName =
+        literalProperty && provider.fieldExtractor?.extractLiteralName?.(literalProperty);
       const nodeName =
         extractedClassSymbol?.name ??
         defaultExportHocName ??
         cjsDefaultExportName ??
         inferredFunctionName ??
+        propertyName ??
         (nameNode ? nameNode.text : 'init');
       // Dedup: variable captures (Const/Static/Variable) may overlap with higher-priority
       // captures (e.g. `const fn = () => {}` matches both @definition.function and @definition.const).
