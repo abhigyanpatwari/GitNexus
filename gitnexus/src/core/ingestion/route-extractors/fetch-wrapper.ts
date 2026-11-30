@@ -936,7 +936,11 @@ export function createFetchWrapperContext(
     calls: () => {
       const calls: FetchWrapperCall[] = [];
       for (const call of allCalls) {
-        const argument = firstNamed(call.childForFieldName('arguments'));
+        let argument = firstNamed(call.childForFieldName('arguments'));
+        if (argument?.type === 'identifier') {
+          const id = stableBinding(argument, !deferredCalls.has(call));
+          if (id && !invalid.has(id)) argument = unwrap(bindingValues.get(id) ?? null);
+        }
         if (argument?.type !== 'string' && argument?.type !== 'template_string') continue;
         const fetchURL = argument.text.slice(1, -1);
         if (!stripLeadingTemplatePrefix(fetchURL)?.startsWith('/')) continue;

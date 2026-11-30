@@ -502,5 +502,20 @@ for (const [name, grammar, provider] of grammars.slice(1)) {
         ['readJson', '/api/for'],
       ]);
     });
+
+    it('resolves single-init local const string/template URL arguments while ignoring reassigned bindings', () => {
+      const calls = extract(`
+        function load(q: string) {
+          const what = \`/api/family-summary?\${q}\`;
+          let reassigned = '/api/first';
+          reassigned = '/api/second';
+          readJson(reassigned);
+          return readJson(what, what);
+        }
+      `);
+      expect(calls.map((call) => [call.functionName, normalizeFetchURL(call.fetchURL)])).toEqual([
+        ['readJson', '/api/family-summary'],
+      ]);
+    });
   });
 }
