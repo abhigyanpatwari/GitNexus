@@ -64,6 +64,7 @@
  */
 
 import type { ImportVisibility, ParsedFile, ReferenceSite, ScopeId } from 'gitnexus-shared';
+import { compareCodeUnits } from '../../../../lib/utils.js';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
@@ -147,11 +148,12 @@ function firstReportedNames(names: Iterable<string>): string[] {
     sample.push(name);
     // A name outside the first 25 in this batch cannot enter the global first 25.
     if (sample.length === 2 * MAX_REPORTED_AMBIGUOUS_NAMES) {
-      sample.sort();
+      sample.sort(compareCodeUnits);
       sample.length = MAX_REPORTED_AMBIGUOUS_NAMES;
     }
   }
-  return sample.sort().slice(0, MAX_REPORTED_AMBIGUOUS_NAMES);
+  sample.sort(compareCodeUnits);
+  return sample.slice(0, MAX_REPORTED_AMBIGUOUS_NAMES);
 }
 
 export interface UniqueNamePropertyStats {
@@ -608,7 +610,7 @@ export function emitUniqueNamePropertyAccesses(
     crossLanguageOnly,
     crossLanguageOnlyNames: firstReportedNames(crossLanguageAnchors.keys()).map((name) => ({
       name,
-      languages: Array.from(crossLanguageAnchors.get(name)!).sort(),
+      languages: Array.from(crossLanguageAnchors.get(name)!).sort(compareCodeUnits),
     })),
   };
 }
