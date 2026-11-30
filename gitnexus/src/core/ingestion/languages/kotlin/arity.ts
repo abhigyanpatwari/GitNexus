@@ -21,10 +21,20 @@ export function kotlinArityCompatibility(
   const argCount = callsite.arity;
   if (!Number.isFinite(argCount) || argCount < 0) return 'unknown';
 
+  const parameter = def.variadicParameter;
+  if (
+    parameter?.requiredAfter?.some(
+      (name) =>
+        !callsite.namedArguments?.includes(name) &&
+        !(callsite.hasTrailingLambda && parameter.trailingLambdaName === name),
+    )
+  )
+    return 'incompatible';
+
   const spread = callsite.spreadArguments;
   if (min !== undefined && argCount - (spread?.count ?? 0) < min) return 'incompatible';
-  if (spread && def.variadicParameter) {
-    return acceptsSpread(spread, def.variadicParameter) ? 'compatible' : 'incompatible';
+  if (spread && parameter) {
+    return acceptsSpread(spread, parameter) ? 'compatible' : 'incompatible';
   }
   if (!spread && (max === undefined || argCount <= max)) return 'compatible';
   if (def.parameterTypes === undefined && max === undefined) return 'unknown';
