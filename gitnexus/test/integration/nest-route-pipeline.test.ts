@@ -488,6 +488,28 @@ describe('NestJS routes inherited from a base file written on one line', () => {
       "export class PairBase { @Get('ping') ping(@Res() res: any) { res.json({ pairKey: 1 }); } } export class PairOther { ping(@Res() res: any) { res.json({ otherKey: 2 }); } }",
       '',
     ].join('\n'),
+    'src/expression.ts': [
+      "import { Controller, Get } from '@nestjs/common';",
+      "import { PairBase } from './shared/pair';",
+      "export const Built = @Controller('x') class extends PairBase { @Get('own') own() {} };",
+      "export const Again = @Controller('y') class { @Get('own') own() {} };",
+    ].join('\n'),
+    'src/expression-child.ts': [
+      "import { Controller } from '@nestjs/common';",
+      "import { Built } from './expression';",
+      "@Controller('child') export class Child extends Built { own() {} }",
+      "function factory() { const Built = class {}; @Controller('shadow') class Hidden extends Built {} return Hidden; }",
+    ].join('\n'),
+    'src/named-expression.ts': [
+      "import { Controller, Get } from '@nestjs/common';",
+      "export const Named = @Controller('named-expression') class Inner { @Get('single') single() {} };",
+    ].join('\n'),
+    'src/distinct-methods.ts': [
+      "import { Controller, Get } from '@nestjs/common';",
+      'class Unrelated { run() {} }',
+      "export const Zero = @Controller('zero') class { @Get() run() {} };",
+      "export const One = @Controller('one') class { @Get() run(request: unknown) {} };",
+    ].join('\n'),
     'src/pair.controller.ts': [
       "import { Controller } from '@nestjs/common';",
       "import { PairBase } from './shared/pair';",
@@ -536,6 +558,44 @@ describe('NestJS routes inherited from a base file written on one line', () => {
     });
     return { handledBy: handlingMethods(result, url), responseKeys };
   };
+
+  it('retains each expression route without attaching a collapsed anonymous method', () => {
+    for (const url of ['/x/own', '/y/own']) {
+      let routeId: string | undefined;
+      result.graph.forEachNode((node) => {
+        if (node.label === 'Route' && node.properties.name === url) {
+          routeId = node.id;
+          expect(node.properties.handlerSymbolId).toBeUndefined();
+        }
+      });
+      expect(routeId).toBeDefined();
+      const sources: string[] = [];
+      result.graph.forEachRelationship((edge) => {
+        if (edge.type === 'HANDLES_ROUTE' && edge.targetId === routeId) sources.push(edge.sourceId);
+      });
+      expect(sources).toEqual(['File:src/expression.ts']);
+    }
+    expect(route('/named-expression/single').handledBy).toEqual(['Inner.single']);
+  });
+
+  it('attributes same-named methods with distinct graph identities to the exact expression', () => {
+    const handlers = new Map<string, unknown>();
+    result.graph.forEachNode((node) => {
+      if (node.label === 'Route')
+        handlers.set(String(node.properties.name), node.properties.handlerSymbolId);
+    });
+    expect(handlers.get('/zero')).toBe('Method:src/distinct-methods.ts:run#0');
+    expect(handlers.get('/one')).toBe('Method:src/distinct-methods.ts:run#1');
+  });
+
+  it('inherits ordinary base handlers through the exported binding and respects overrides and shadowing', () => {
+    for (const url of ['/x/ping', '/child/ping']) {
+      expect(route(url)).toEqual({ handledBy: ['PairBase.ping'], responseKeys: ['pairKey'] });
+    }
+    for (const url of ['/child/own', '/shadow/own', '/shadow/ping']) {
+      expect(route(url).responseKeys).toBe('no route');
+    }
+  });
 
   it('hands the route to the base method when another class on the line shares its name', () => {
     expect(route('/pair/ping')).toEqual({
