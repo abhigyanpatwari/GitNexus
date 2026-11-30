@@ -176,12 +176,14 @@ export async function planGraphRename(
   );
   let readError: unknown;
   const heads = await mapConcurrent(
-    headFiles.map(({ properties: { filePath, indexedHead } }) => ({
+    headFiles.map(({ properties: { filePath, indexedHead, indexedContentBytes } }) => ({
       filePath,
       indexedHead,
+      indexedContentBytes,
       absolute: repositoryPath(repoPath, filePath),
     })),
-    ({ filePath, indexedHead, absolute }) => extensionlessHead(absolute, filePath, indexedHead),
+    ({ filePath, indexedHead, indexedContentBytes, absolute }) =>
+      extensionlessHead(absolute, filePath, indexedHead, indexedContentBytes),
     {
       concurrency: READ_CONCURRENCY,
       onError: (error) => {

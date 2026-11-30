@@ -1,8 +1,9 @@
 /**
  * #2707: an extensionless file that cannot be read may be a shebang script that
  * refers to the renamed symbol, so a rename must not silently plan without it.
- * Data and binary files stay out of scope: from their first bytes when readable,
- * else from the text the index stored for them.
+ * Data and binary files stay out of scope when readable, or when unreadable and
+ * the index still matches (stored head and body size, or a binary snapshot).
+ * A data file that became a script since analyze must fail closed if unreadable.
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
@@ -140,6 +141,27 @@ it.skipIf(skipUnlessPermissionsApply)(
       status: 'error',
       code: 'incomplete_semantics',
       error: expect.stringContaining('scripts/run (EACCES)'),
+      total_edits: 0,
+    });
+  },
+  120_000,
+);
+
+it.skipIf(skipUnlessPermissionsApply)(
+  'fails when a data file became a script since analyze and is unreadable (#2707)',
+  async () => {
+    const app = await indexedRepo({
+      'model.py': 'def target():\n    return 1\n',
+      'scripts/run': 'unrelated data\n',
+    });
+    const uid = await app.symbolId('target', 'model.py');
+
+    await app.write('scripts/run', '#!/usr/bin/env python3\nfrom model import target\n');
+    await app.lock('scripts/run');
+    expect(await app.preview(uid)).toMatchObject({
+      status: 'error',
+      code: 'incomplete_semantics',
+      error: expect.stringContaining('scripts/run'),
       total_edits: 0,
     });
   },

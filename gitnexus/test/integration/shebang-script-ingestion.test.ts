@@ -100,10 +100,12 @@ describe('extensionless shebang scripts (#2707)', () => {
       .map((node) => node.id.split(filePath).join('<file>'))
       .sort();
 
+  const callEdgeLabel = (id: string) => id.replace(/scripts\/[^:\s]+/g, '<file>');
+
   const callsIn = (filePath: string): string[] =>
     getRelationships(result, 'CALLS')
       .filter((edge) => edge.sourceFilePath === filePath)
-      .map((edge) => `${edge.source}->${edge.target}`)
+      .map((edge) => `${callEdgeLabel(edge.source)}->${callEdgeLabel(edge.target)}`)
       .sort();
 
   it.each(SCRIPTS)('indexes the $shebang script like its $ext twin', ({ name, ext }) => {

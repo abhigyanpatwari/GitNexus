@@ -17,6 +17,46 @@ import { readFileHead } from '../../../core/ingestion/utils/shebang.js';
 import { mapConcurrent } from '../../../lib/utils.js';
 import { validateRenameResolution, type RenameResolutionVersion } from './resolution-version.js';
 
+const BINARY_INDEXED_CONTENT = '[Binary file - content not stored]';
+const UNREADABLE_CHANGED =
+  ', and it changed since the last analyze, so rename coverage is incomplete. Make it readable, re-analyze, then preview again.';
+const UNREADABLE_SCRIPT_RISK =
+  ', which may be a script that refers to this symbol, so rename coverage is incomplete. Make it readable, or exclude it in .gitnexusignore and re-analyze, then preview again.';
+
+const readErrorSuffix = (error: unknown): string => {
+  const code = (error as NodeJS.ErrnoException | undefined)?.code;
+  return code ? ` (${code})` : '';
+};
+
+function unreadableChangedSinceAnalyze(filePath: string, error: unknown): never {
+  throw new RenameFailure(
+    'incomplete_semantics',
+    `Cannot read ${filePath}${readErrorSuffix(error)}${UNREADABLE_CHANGED}`,
+  );
+}
+
+function unreadableScriptRisk(filePath: string, error: unknown): never {
+  throw new RenameFailure(
+    'incomplete_semantics',
+    `Cannot read ${filePath}${readErrorSuffix(error)}${UNREADABLE_SCRIPT_RISK}`,
+  );
+}
+
+async function unreadableIndexedDataFallback(
+  filePath: string,
+  indexedHead: string,
+  indexedContentBytes: number | undefined,
+  error: unknown,
+): Promise<string> {
+  const { getLanguageForFileContent } = await import('../../../core/ingestion/languages/index.js');
+  if (getLanguageForFileContent(filePath, indexedHead) !== null) {
+    unreadableScriptRisk(filePath, error);
+  }
+  if (indexedHead.startsWith(BINARY_INDEXED_CONTENT)) return '';
+  if (typeof indexedContentBytes !== 'number') unreadableScriptRisk(filePath, error);
+  return '';
+}
+
 const MAX_BYTES = 64 * 1024 * 1024;
 const MAX_PLANS = 16;
 const LIFETIME_MS = 15 * 60 * 1000;
@@ -68,28 +108,30 @@ export async function readRenameSourceVersion(file: string): Promise<RenameSourc
 /**
  * The first bytes of an extensionless file (#2707). A file that cannot be checked
  * or read might be a script referring to the symbol, so it fails, unless the
- * text the index stored for it (`indexedHead`) shows it is not a source: then it
- * reads as '' and stays out of scope, like a readable data file.
+ * index shows it was plain data at analyze time and the on-disk size still
+ * matches that snapshot: then it reads as '' and stays out of scope.
  */
 export async function extensionlessHead(
   absolutePath: string,
   filePath: string,
   indexedHead: unknown,
+  indexedContentBytes?: number,
 ): Promise<string> {
   try {
     return await readFileHead(absolutePath);
   } catch (error) {
-    if (typeof indexedHead === 'string' && indexedHead !== '') {
-      const { getLanguageForFileContent } =
-        await import('../../../core/ingestion/languages/index.js');
-      if (getLanguageForFileContent(filePath, indexedHead) === null) return '';
+    const stat = await fs.stat(absolutePath).catch(() => undefined);
+    if (
+      stat?.isFile() &&
+      typeof indexedContentBytes === 'number' &&
+      stat.size !== indexedContentBytes
+    ) {
+      unreadableChangedSinceAnalyze(filePath, error);
     }
-    const code = (error as NodeJS.ErrnoException | undefined)?.code;
-    const reason = code ? ` (${code})` : '';
-    throw new RenameFailure(
-      'incomplete_semantics',
-      `Cannot read ${filePath}${reason}, which may be a script that refers to this symbol, so rename coverage is incomplete. Make it readable, or exclude it in .gitnexusignore and re-analyze, then preview again.`,
-    );
+    if (typeof indexedHead === 'string' && indexedHead !== '') {
+      return unreadableIndexedDataFallback(filePath, indexedHead, indexedContentBytes, error);
+    }
+    unreadableScriptRisk(filePath, error);
   }
 }
 
@@ -121,15 +163,23 @@ export async function renameSourceInventory(
       // A file that cannot be checked or opened might be a script, so the
       // inventory fails unless its indexed text shows it is not one; vanished
       // and non-regular entries read as ''.
-      const indexedHeads = new Map(
+      const indexedByPath = new Map(
         nodes
           .filter((node) => node.label === 'File')
-          .map((node) => [node.properties.filePath, node.properties.indexedHead]),
+          .map((node) => [node.properties.filePath, node.properties]),
       );
       let readError: unknown;
       const heads = await mapConcurrent(
         candidates,
-        (file) => extensionlessHead(path.join(root, file), file, indexedHeads.get(file)),
+        (file) => {
+          const props = indexedByPath.get(file);
+          return extensionlessHead(
+            path.join(root, file),
+            file,
+            props?.indexedHead,
+            props?.indexedContentBytes,
+          );
+        },
         {
           concurrency: READ_CONCURRENCY,
           onError: (error) => {

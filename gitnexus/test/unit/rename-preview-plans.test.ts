@@ -251,26 +251,46 @@ describe('immutable rename preview capabilities', () => {
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
     'classifies an unreadable file by the text the index stored for it (#2707)',
     async () => {
-      const indexed = (filePath: string, indexedHead: string) =>
+      const indexed = (filePath: string, indexedHead: string, indexedContentBytes: number) =>
         ({
           id: `File:${filePath}`,
           label: 'File',
-          properties: { name: filePath, filePath, indexedHead },
+          properties: { name: filePath, filePath, indexedHead, indexedContentBytes },
         }) as GraphNode;
       const lock = async (file: string, source: string) => {
         await fs.writeFile(path.join(root, file), source);
         await fs.chmod(path.join(root, file), 0o000);
       };
       try {
-        // Stored as data at analyze time: not a source, so it stays out.
-        await lock('PG_DATA', 'data\n');
-        expect(await renameSourceInventory(root, [indexed('PG_DATA', 'data ')])).toEqual(['a.ts']);
+        // Stored as data at analyze time, same size on disk: not a source, so it stays out.
+        const data = 'data\n';
+        await lock('PG_DATA', data);
+        expect(
+          await renameSourceInventory(root, [
+            indexed('PG_DATA', data.slice(0, 256), Buffer.byteLength(data)),
+          ]),
+        ).toEqual(['a.ts']);
+        const stale = 'plain data\n';
+        const mutated = '#!/usr/bin/env python3\nfrom x import y\n';
+        await fs.writeFile(path.join(root, 'mutated'), mutated);
+        await fs.chmod(path.join(root, 'mutated'), 0o000);
+        await expect(
+          renameSourceInventory(root, [
+            indexed('mutated', stale.slice(0, 256), Buffer.byteLength(stale)),
+          ]),
+        ).rejects.toMatchObject({
+          code: 'incomplete_semantics',
+          message: expect.stringMatching(/mutated|changed since/),
+        });
+        await fs.chmod(path.join(root, 'mutated'), 0o644);
         // Stored as a script, or not stored at all: it cannot be left out.
         await lock('deploy', '#!/usr/bin/env python3\n');
         for (const stored of ['#!/usr/bin/env python3 ', '']) {
-          await expect(
-            renameSourceInventory(root, [indexed('PG_DATA', 'data '), indexed('deploy', stored)]),
-          ).rejects.toMatchObject({
+          const nodes = [
+            indexed('PG_DATA', data.slice(0, 256), Buffer.byteLength(data)),
+            ...(stored ? [indexed('deploy', stored, Buffer.byteLength(stored))] : []),
+          ];
+          await expect(renameSourceInventory(root, nodes)).rejects.toMatchObject({
             code: 'incomplete_semantics',
             message: expect.stringContaining('deploy'),
           });

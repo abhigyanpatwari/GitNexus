@@ -7778,7 +7778,10 @@ export class LocalBackend {
               n.startLine AS startLine, n.endLine AS endLine,
               n.isExported AS isExported,
               CASE WHEN n.id STARTS WITH 'File:' AND NOT n.name CONTAINS '.'
-                THEN substring(n.content, 1, ${SHEBANG_HEAD_BYTES}) END AS indexedHead`,
+                THEN substring(n.content, 1, ${SHEBANG_HEAD_BYTES}) END AS indexedHead,
+              CASE WHEN n.id STARTS WITH 'File:' AND NOT n.name CONTAINS '.'
+                AND n.content <> '[Binary file - content not stored]'
+                THEN size(n.content) END AS indexedContentBytes`,
     );
     const graphNodes: GraphNode[] = rows.map((row: any) => ({
       id: row.id,
@@ -7793,6 +7796,9 @@ export class LocalBackend {
         // indexed sources (R rename's second privacy check). Absent on tables without the column.
         ...(typeof row.isExported === 'boolean' ? { isExported: row.isExported } : {}),
         ...(typeof row.indexedHead === 'string' ? { indexedHead: row.indexedHead } : {}),
+        ...(typeof row.indexedContentBytes === 'number'
+          ? { indexedContentBytes: row.indexedContentBytes }
+          : {}),
       },
     }));
     const referenceRows = await executeParameterized(

@@ -231,15 +231,21 @@ describe('graph and SemanticModel rename', () => {
     async () => {
       const file = 'model.py';
       const source = 'def target(): pass\ntarget()\n';
+      const data = 'data\n';
       const locked = path.join(root, 'PG_DATA');
-      await fs.writeFile(locked, 'data\n');
+      await fs.writeFile(locked, data);
       await fs.chmod(locked, 0o000);
       try {
         const nodes = await fixture(file, source, [
           {
             id: 'File:PG_DATA',
             label: 'File',
-            properties: { name: 'PG_DATA', filePath: 'PG_DATA', indexedHead: 'data ' },
+            properties: {
+              name: 'PG_DATA',
+              filePath: 'PG_DATA',
+              indexedHead: data.slice(0, 256),
+              indexedContentBytes: Buffer.byteLength(data),
+            },
           },
         ] as GraphNode[]);
         nodes[1]!.properties.startLine = 0;
