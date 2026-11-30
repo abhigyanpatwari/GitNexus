@@ -12,7 +12,7 @@ import {
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { canonicalName } from './identifiers.js';
-import { computeKotlinArityMetadata } from './arity-metadata.js';
+import { computeKotlinArityMetadata, type KotlinArityMetadata } from './arity-metadata.js';
 import { splitKotlinImportHeader } from './import-decomposer.js';
 import { recordKotlinCacheHit, recordKotlinCacheMiss } from './cache-stats.js';
 import { KOTLIN_QUALIFIED_CALLEE_TAG, normalizeKotlinType } from './interpret.js';
@@ -453,18 +453,7 @@ export function emitKotlinScopeCaptures(
           }
         }
         const arity = computeKotlinArityMetadata(fnNode);
-        if (arity.variadicParameter) {
-          grouped['@declaration.variadic-index'] = syntheticCapture(
-            '@declaration.variadic-index',
-            fnNode,
-            String(arity.variadicParameter.index),
-          );
-          grouped['@declaration.variadic-name'] = syntheticCapture(
-            '@declaration.variadic-name',
-            fnNode,
-            arity.variadicParameter.name,
-          );
-        }
+        captureVariadicParameter(grouped, fnNode, arity.variadicParameter);
         if (arity.parameterCount !== undefined) {
           grouped['@declaration.parameter-count'] = syntheticCapture(
             '@declaration.parameter-count',
@@ -503,7 +492,7 @@ export function emitKotlinScopeCaptures(
       const callNode = nodeIfType(groupedNodes[callTag], 'call_expression');
       if (callNode !== null) {
         const args = callArguments(callNode);
-        captureSpreadArguments(grouped, callNode, args);
+        captureArgumentBinding(grouped, callNode, args);
         grouped['@reference.arity'] = syntheticCapture(
           '@reference.arity',
           callNode,
@@ -1670,7 +1659,49 @@ function callArguments(callNode: SyntaxNode): SyntaxNode[] {
   return [...args, ...trailingLambdas];
 }
 
-function captureSpreadArguments(
+function captureVariadicParameter(
+  grouped: Record<string, Capture>,
+  fnNode: SyntaxNode,
+  parameter: KotlinArityMetadata['variadicParameter'],
+): void {
+  if (!parameter) return;
+  grouped['@declaration.variadic-index'] = syntheticCapture(
+    '@declaration.variadic-index',
+    fnNode,
+    String(parameter.index),
+  );
+  grouped['@declaration.variadic-name'] = syntheticCapture(
+    '@declaration.variadic-name',
+    fnNode,
+    parameter.name,
+  );
+  if (parameter.requiredAfter) {
+    grouped['@declaration.required-after-vararg'] = syntheticCapture(
+      '@declaration.required-after-vararg',
+      fnNode,
+      JSON.stringify(parameter.requiredAfter),
+    );
+  }
+  if (parameter.trailingLambdaName) {
+    grouped['@declaration.trailing-lambda-name'] = syntheticCapture(
+      '@declaration.trailing-lambda-name',
+      fnNode,
+      parameter.trailingLambdaName,
+    );
+  }
+}
+
+function argumentLabel(arg: SyntaxNode): string | undefined {
+  if (arg.childCount < 3) return undefined;
+  let name: SyntaxNode | undefined;
+  for (const child of arg.children) {
+    if (child.type === '=') return name && canonicalName(name.text);
+    if (child.type === 'simple_identifier') name = child;
+  }
+  return undefined;
+}
+
+function captureArgumentBinding(
   grouped: Record<string, Capture>,
   call: SyntaxNode,
   args: readonly SyntaxNode[],
@@ -1678,14 +1709,30 @@ function captureSpreadArguments(
   let count = 0;
   let firstPositional: number | undefined;
   const names: string[] = [];
+  const namedArguments: string[] = [];
   for (const [index, arg] of args.entries()) {
     if (arg.type !== 'value_argument') continue;
     const parts = arg.namedChildren;
+    const label = argumentLabel(arg);
+    if (label) namedArguments.push(label);
     if (!parts.some((part) => part.type === 'spread_expression')) continue;
     count++;
-    const label = parts[0];
-    if (label.type === 'simple_identifier') names.push(canonicalName(label.text));
+    if (label) names.push(label);
     else firstPositional ??= index;
+  }
+  if (namedArguments.length) {
+    grouped['@reference.named-arguments'] = syntheticCapture(
+      '@reference.named-arguments',
+      call,
+      JSON.stringify(namedArguments),
+    );
+  }
+  if (args.at(-1)?.type === 'annotated_lambda') {
+    grouped['@reference.trailing-lambda'] = syntheticCapture(
+      '@reference.trailing-lambda',
+      call,
+      'true',
+    );
   }
   if (count === 0) return;
   grouped['@reference.spread-count'] = syntheticCapture(
@@ -1757,6 +1804,8 @@ function extensionFreeCallFallback(
     '@reference.spread-count',
     '@reference.first-positional-spread',
     '@reference.named-spreads',
+    '@reference.named-arguments',
+    '@reference.trailing-lambda',
   ]) {
     if (grouped[marker]) out[marker] = grouped[marker];
   }
