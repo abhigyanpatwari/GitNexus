@@ -412,6 +412,35 @@ describe('emitTsScopeCaptures — type bindings', () => {
     }
   });
 
+  it.each(['order.ts', 'order.tsx'])(
+    'orders reversed blocks of destructured bindings in %s',
+    (file) => {
+      const fields = Array.from({ length: 64 }, (_, i) => `field${i}:a`).join(',');
+      const source = [
+        'var a = (new User());',
+        'var {' + fields + '} = left;',
+        '\n'.repeat(255),
+        'var {' + fields + '} = right;',
+      ].join('\n');
+      const sort = vi.spyOn(Array.prototype, 'sort');
+      try {
+        const captures = emitTsScopeCaptures(source, file);
+        const bindings = captures.filter(
+          (match) => match['@type-binding.name']?.text === 'a' && match['@type-binding.type'],
+        );
+        expect(bindings.map((match) => match['@type-binding.type'].text)).toEqual([
+          'User',
+          ...['left', 'right'].flatMap((receiver) =>
+            Array.from({ length: 64 }, (_, i) => `${receiver}.field${i}`),
+          ),
+        ]);
+        expect(sort.mock.contexts.some((array) => array[0]?.['@type-binding.name'])).toBe(false);
+      } finally {
+        sort.mockRestore();
+      }
+    },
+  );
+
   it('captures parameter annotations (object types)', () => {
     // Primitive annotations (`x: number`) fire separately via the
     // predefined_type pattern; object-typed parameters are what the
