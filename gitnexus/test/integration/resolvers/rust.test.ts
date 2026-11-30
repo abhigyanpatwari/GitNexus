@@ -2814,6 +2814,14 @@ pub use b::*;
       // The same pair republished: the module's own scope binds both too.
       'src/facade.rs':
         'pub use crate::kinds::*;\npub use crate::funcs::*;\npub fn facade_calls() -> u32 { tools() }\n',
+      'src/facade2.rs': 'pub use crate::facade::*;\n',
+      // An enum names a type only, so a glob barrel republishes it beside a fn.
+      'src/levels/mod.rs': 'pub mod kind;\npub mod ctor;\n',
+      'src/levels/kind.rs': 'pub enum Level { Low }\n',
+      'src/levels/ctor.rs': '#[allow(non_snake_case)]\npub fn Level() -> u32 { 19 }\n',
+      'src/lvl.rs': 'pub use crate::levels::kind::*;\npub use crate::levels::ctor::*;\n',
+      // Named re-exports may also give one name to a module and a fn.
+      'src/named.rs': 'pub use crate::kinds::tools;\npub use crate::funcs::tools;\n',
       // A glob skips an item private to a module the importer is not inside.
       'src/sib/mod.rs': 'pub mod pubside;\npub mod privside;\n',
       'src/sib/pubside.rs': 'pub fn pick() -> u32 { 16 }\n',
@@ -2845,6 +2853,8 @@ pub fn shadowed() -> u32 { 97 }
 pub fn crated_fn() -> u32 { 98 }
 pub fn nest_fn() -> u32 { 99 }
 pub fn tools() -> u32 { 100 }
+#[allow(non_snake_case)]
+pub fn Level() -> u32 { 101 }
 `,
       'src/lib.rs': `pub mod a;
 pub mod cyc;
@@ -2856,6 +2866,10 @@ pub mod other;
 pub mod kinds;
 pub mod funcs;
 pub mod facade;
+pub mod facade2;
+pub mod levels;
+pub mod lvl;
+pub mod named;
 pub mod sib;
 pub mod anc;
 pub mod shapes;
@@ -2900,6 +2914,34 @@ pub mod mixed {
     use crate::kinds::*;
     use crate::funcs::*;
     pub fn two_namespaces() -> u32 { tools() }
+}
+
+// Consumers of barrels that give one name to a module and a fn.
+pub mod barrels {
+    pub mod glob_of_facade {
+        use crate::facade::*;
+        pub fn via_barrel_glob() -> u32 { tools() + tools::inner_tool() }
+    }
+    pub mod named_from_facade {
+        use crate::facade::tools;
+        pub fn via_barrel_named() -> u32 { tools() + tools::inner_tool() }
+    }
+    pub mod named_from_named {
+        use crate::named::tools;
+        pub fn via_named_barrel() -> u32 { tools() + tools::inner_tool() }
+    }
+    pub mod barrel_of_barrel {
+        use crate::facade2::tools;
+        pub fn via_barrel_chain() -> u32 { tools() }
+    }
+    pub mod type_beside_fn {
+        use crate::lvl::Level;
+        pub fn via_level() -> u32 { Level() }
+    }
+    pub mod glob_of_named {
+        use crate::named::*;
+        pub fn via_named_barrel_glob() -> u32 { tools() }
+    }
 }
 
 pub mod siblings {
@@ -2962,9 +3004,20 @@ pub mod shadowing {
     ['two_namespaces', 'src/funcs.rs:tools'],
     ['facade_calls', 'src/funcs.rs:tools'],
     ['via_visible_glob', 'src/sib/pubside.rs:pick'],
+    ['via_named_barrel_glob', 'src/funcs.rs:tools'],
+    ['via_barrel_chain', 'src/funcs.rs:tools'],
+    ['via_level', 'src/levels/ctor.rs:Level'],
   ])('%s resolves to %s', (source, target) => {
     expect(targetsOf(source)).toEqual([target]);
   });
+
+  // A barrel that gives one name to a module and a fn republishes both.
+  it.each(['via_barrel_glob', 'via_barrel_named', 'via_named_barrel'])(
+    '%s calls both the fn and the module behind one re-exported name',
+    (source) => {
+      expect(targetsOf(source)).toEqual(['src/funcs.rs:tools', 'src/kinds/tools.rs:inner_tool']);
+    },
+  );
 
   // rustc accepts `crate::m::name` through a restricted glob only where that
   // glob is visible; which crate a file belongs to needs Cargo metadata.

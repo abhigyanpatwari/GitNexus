@@ -273,27 +273,31 @@ function cargoNamedTarget(
         for (const file of files) candidates.add(file);
         continue;
       }
-      // The closure is file-wide too. A sole explicit re-export in the named
-      // module is the identity evidence it needs; other namespaces or competing
-      // re-exports cannot safely be collapsed to one file-wide name.
-      if (reexports.length !== 1) return { target: null };
-      const reexport = reexports[0]!;
-      if (reexport.module !== location.module) continue;
+      // The closure is file-wide too. Explicit re-exports in the named module
+      // are the identity evidence it needs; same-name re-exports in other
+      // modules of the file cannot safely be collapsed to one file-wide name.
+      // rustc admits two in one module only in different namespaces (E0252),
+      // which the closure and the receipts below keep apart.
+      const here = reexports.filter((reexport) => reexport.module === location.module);
+      if (here.length === 0) continue;
+      if (here.length !== reexports.length) return { target: null };
       if (location.module !== '') {
         // Namespace-scoped exports deliberately do not enter the shared
-        // file-level closure. Follow this exact receipt instead. A file-only
+        // file-level closure. Follow these exact receipts instead. A file-only
         // target cannot communicate an alias's changed symbol spelling.
-        if (reexport.imported.importedName !== imported.importedName) return { target: null };
-        const target = resolveRustImportTarget(
-          reexport.imported.targetRaw,
-          location.file,
-          allFilePaths,
-          config,
-          { parsedFiles: context.parsedFiles, parsedImport: reexport.imported },
-          visited,
-        );
-        if (target === null) return { target: null };
-        for (const file of typeof target === 'string' ? [target] : target) candidates.add(file);
+        for (const reexport of here) {
+          if (reexport.imported.importedName !== imported.importedName) return { target: null };
+          const target = resolveRustImportTarget(
+            reexport.imported.targetRaw,
+            location.file,
+            allFilePaths,
+            config,
+            { parsedFiles: context.parsedFiles, parsedImport: reexport.imported },
+            visited,
+          );
+          if (target === null) return { target: null };
+          for (const file of typeof target === 'string' ? [target] : target) candidates.add(file);
+        }
         continue;
       }
     }
