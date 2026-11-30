@@ -42,21 +42,6 @@ function unreadableScriptRisk(filePath: string, error: unknown): never {
   );
 }
 
-async function unreadableIndexedDataFallback(
-  filePath: string,
-  indexedHead: string,
-  indexedContentBytes: number | undefined,
-  error: unknown,
-): Promise<string> {
-  const { getLanguageForFileContent } = await import('../../../core/ingestion/languages/index.js');
-  if (getLanguageForFileContent(filePath, indexedHead) !== null) {
-    unreadableScriptRisk(filePath, error);
-  }
-  if (indexedHead.startsWith(BINARY_INDEXED_CONTENT)) return '';
-  if (typeof indexedContentBytes !== 'number') unreadableScriptRisk(filePath, error);
-  return '';
-}
-
 const MAX_BYTES = 64 * 1024 * 1024;
 const MAX_PLANS = 16;
 const LIFETIME_MS = 15 * 60 * 1000;
@@ -129,7 +114,18 @@ export async function extensionlessHead(
       unreadableChangedSinceAnalyze(filePath, error);
     }
     if (typeof indexedHead === 'string' && indexedHead !== '') {
-      return unreadableIndexedDataFallback(filePath, indexedHead, indexedContentBytes, error);
+      const { getLanguageForFileContent } =
+        await import('../../../core/ingestion/languages/index.js');
+      if (getLanguageForFileContent(filePath, indexedHead) !== null) {
+        unreadableScriptRisk(filePath, error);
+      }
+      if (
+        !indexedHead.startsWith(BINARY_INDEXED_CONTENT) &&
+        typeof indexedContentBytes !== 'number'
+      ) {
+        unreadableScriptRisk(filePath, error);
+      }
+      return '';
     }
     unreadableScriptRisk(filePath, error);
   }
