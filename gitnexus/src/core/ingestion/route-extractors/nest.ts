@@ -52,9 +52,10 @@
 
 import type Parser from 'tree-sitter';
 import type { ParsedImport, Range } from 'gitnexus-shared';
+import { literalMethodName } from '../languages/typescript/identifiers.js';
 import { canonicalModuleExportName, prototypePropertyKey } from '../utils/ecmascript-literals.js';
 import { localExportSpecifiers } from '../ts-js-export-marker.js';
-import { patternBindingNames } from './lexical-bindings.js';
+import { isModuleValueBinding, patternBindingNames } from './lexical-bindings.js';
 import type { ExtractedDecoratorRoute } from '../workers/parse-worker.js';
 import { plainString, propertyName } from './data-route-table.js';
 import type {
@@ -652,8 +653,8 @@ function classFacts(
   for (const [name, node] of candidates) {
     if (node === null) continue;
     const routes: ExtractedDecoratorRoute[] = [];
-    const handlerRanges = new Map<ExtractedDecoratorRoute, Range>();
-    collectClassRoutes(node, '', filePath, lineOffset, routes, { ranges: handlerRanges });
+    const handlers = new Map<ExtractedDecoratorRoute, HandlerDeclaration>();
+    collectClassRoutes(node, '', filePath, lineOffset, routes, { handlers });
     const base = baseRef(node, byName, imports);
     if (routes.length === 0 && base === undefined) continue;
 
@@ -664,13 +665,16 @@ function classFacts(
       ...(base === undefined ? {} : { base }),
       names: readable ? [...names] : null,
       routes: routes.flatMap((route) => {
-        const handlerRange = handlerRanges.get(route);
-        return route.handlerName === undefined || handlerRange === undefined
+        const handler = handlers.get(route);
+        return route.handlerName === undefined || handler === undefined
           ? []
           : [
               {
                 handlerName: route.handlerName,
-                handlerRange,
+                handlerRange: handler.range,
+                ...(handler.key === prototypePropertyKey(route.handlerName)
+                  ? {}
+                  : { prototypeKey: handler.key }),
                 httpMethod: route.httpMethod,
                 decoratorName: route.decoratorName,
                 routePath: route.routePath,
@@ -699,7 +703,7 @@ function openControllers(
   for (const node of declared) {
     if (!isControllerClass(node)) continue;
     // Most controllers extend nothing; they are settled before any decorator is read.
-    if (extendedClassName(node) === null) continue;
+    if (extendedClassIdentifier(node) === null) continue;
     const paths = readController(node)?.paths;
     if (paths?.length === 1) controllers.push({ node, prefix: paths[0] });
   }
@@ -737,8 +741,8 @@ function baseRef(
   byName: ReadonlyMap<string, Parser.SyntaxNode | null>,
   imports: ClassImports,
 ): NestBaseRef | undefined {
-  const baseName = extendedClassName(classNode);
-  if (baseName === null) return undefined;
+  const baseName = extendedClassIdentifier(classNode)?.text;
+  if (baseName === undefined) return undefined;
   const local = byName.get(baseName);
   if (local === undefined) return imports.get(baseName);
   // `null` is a name this file declares twice or only in a nested scope.
@@ -925,14 +929,14 @@ function addPrototypeNames(classNode: Parser.SyntaxNode, names: Set<string>): bo
  * `extends ns.Base` and `extends Mixin(Base)` return `null`: neither names a
  * class this file declares.
  */
-function extendedClassName(classNode: Parser.SyntaxNode): string | null {
+function extendedClassIdentifier(classNode: Parser.SyntaxNode): Parser.SyntaxNode | null {
   for (const child of classNode.namedChildren) {
     if (child.type !== 'class_heritage') continue;
     // tree-sitter-typescript wraps the expression in an `extends_clause`;
     // tree-sitter-javascript puts it directly under `class_heritage`.
     const first = child.namedChild(0);
     const target = first?.type === 'extends_clause' ? first.namedChild(0) : first;
-    return target?.type === 'identifier' ? target.text : null;
+    return target?.type === 'identifier' ? target : null;
   }
   return null;
 }
@@ -1079,15 +1083,17 @@ function inheritedRoutesInFile(
   }
 
   function directBase(node: Parser.SyntaxNode): Parser.SyntaxNode | External | undefined {
-    const name = extendedClassName(node);
-    if (!name || !namesOf(node)) return undefined;
+    const target = extendedClassIdentifier(node);
+    if (!target || !namesOf(node)) return undefined;
+    const name = target.text;
+    const nested = !isTopLevelClass(node);
+    if (nested && !isModuleValueBinding(target, filePath)) return undefined;
     const base = classes().get(name);
     if (base === undefined) {
       const imported = imports?.get(name);
-      return imported && { base: imported, nested: !isTopLevelClass(node) };
+      return imported && { base: imported, nested };
     }
-    if (!base || (topLevelConstClass(base) !== undefined && !isTopLevelClass(node)))
-      return undefined;
+    if (!base || (nested && topLevelConstClass(base) !== undefined)) return undefined;
     return base;
   }
 
@@ -1236,7 +1242,7 @@ interface PrototypeMethod {
 function prototypeName(name: Parser.SyntaxNode): string | null {
   if (name.type === 'property_identifier' || name.type === 'identifier')
     return prototypePropertyKey(name.text);
-  return propertyName(name);
+  return literalMethodName(name) ?? null;
 }
 
 function isRequestMapping(decorator: Parser.SyntaxNode): boolean {
@@ -1309,10 +1315,24 @@ function* decoratedMethods(body: Parser.SyntaxNode) {
     // absorbed onto the method after it.
     pending.length = 0;
   }
-  // Replacing a property preserves its original position in prototype-key order.
-  for (const { member, decorators } of methods.values()) {
+  for (const { member, decorators } of prototypeOrder(methods)) {
     if (member && decorators.length) yield { member, decorators };
   }
+}
+
+/** Nest scans Object.getOwnPropertyNames on each prototype, with array indices first. */
+function* prototypeOrder(methods: ReadonlyMap<string | number, PrototypeMethod>) {
+  const indices: Record<string, PrototypeMethod> = Object.create(null);
+  const others: PrototypeMethod[] = [];
+  for (const [key, method] of methods) {
+    // Unknown computed keys use numeric tree-sitter IDs internally. Only a
+    // known string name can be an ECMAScript array index.
+    if (typeof key === 'string' && /^(?:0|[1-9]\d*)$/.test(key) && Number(key) < 0xffff_ffff)
+      indices[key] = method;
+    else others.push(method);
+  }
+  yield* Object.values(indices);
+  yield* others;
 }
 
 function* methodMounts(decorators: Parser.SyntaxNode[]) {
@@ -1329,9 +1349,14 @@ function* methodMounts(decorators: Parser.SyntaxNode[]) {
   }
 }
 
+interface HandlerDeclaration {
+  key: string;
+  range: Range;
+}
+
 type InheritedMethods = {
   methods?: MethodRoutes[];
-  ranges?: Map<ExtractedDecoratorRoute, Range>;
+  handlers?: Map<ExtractedDecoratorRoute, HandlerDeclaration>;
 };
 
 interface ClassRouteContext {
@@ -1370,9 +1395,11 @@ function collectMethodRoutes(
   inherited?: InheritedMethods,
 ): void {
   const name = member.childForFieldName('name');
-  const key = inherited && name ? prototypeName(name) : null;
+  const literal = name && literalMethodName(name);
+  const key = inherited && name ? (literal ?? prototypeName(name)) : null;
   if (inherited && key === null) return;
-  const handlerName = name?.text;
+  // Literal methods are indexed by their value. Identifier symbols retain their spelling.
+  const handlerName = literal ?? name?.text;
   const firstRoute = out.length;
   let range: Range | undefined;
   const rangeOf = () => (range ??= methodRange(member, lineOffset));
@@ -1383,10 +1410,11 @@ function collectMethodRoutes(
       lineNumber: member.startPosition.row + 1 + lineOffset,
       prefix,
       ...(handlerName === undefined ? {} : { handlerName }),
-      ...(expression ? { handlerRange: rangeOf() } : {}),
+      ...(expression || literal != null ? { handlerRange: rangeOf() } : {}),
     };
     out.push(route);
-    inherited?.ranges?.set(route, rangeOf());
+    if (inherited?.handlers && key !== null)
+      inherited.handlers.set(route, { key, range: rangeOf() });
   }
   if (inherited?.methods && firstRoute < out.length) {
     inherited.methods.push({ key: key, routes: out.slice(firstRoute) });
