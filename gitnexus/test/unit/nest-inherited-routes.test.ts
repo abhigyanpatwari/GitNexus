@@ -11,7 +11,7 @@
  * candidates for one name, files that extend each other, a class the grammar
  * does not parse — pin what the join does with input it cannot prove.
  */
-import { describe, expect, it } from 'vitest';
+import { describe, expect, it, vi } from 'vitest';
 import path from 'node:path';
 import Parser from 'tree-sitter';
 import TypeScript from 'tree-sitter-typescript';
@@ -117,6 +117,133 @@ const controller = (imports: string, heritage: string, body = '') => `
 `;
 
 describe('NestJS routes inherited across files', () => {
+  it.each([
+    { fallbackCount: 2, maskWinner: false },
+    { fallbackCount: 64, maskWinner: false },
+    { fallbackCount: 64, maskWinner: true },
+  ])(
+    'skips shared shadowed declarations with $fallbackCount alternatives, maskWinner=$maskWinner',
+    ({ fallbackCount, maskWinner }) => {
+      const size = 64;
+      const indices = Array.from({ length: size }, (_, i) => i);
+      const fallbackMethods = Array.from(
+        { length: fallbackCount },
+        (_, i) => `@Get('x') fallback${i}() {}`,
+      ).join(' ');
+      // Exercise both unique exporting classes and many mounts on one class.
+      const mounts = indices.map((i) => (fallbackCount === 2 ? 'M' + i : 'Final'));
+      const wrappers =
+        fallbackCount === 2 ? mounts.map((name) => `export class ${name} extends Final {}`) : [];
+      const base = factsOf(
+        'base.ts',
+        [
+          `class Base { ${fallbackMethods} @Get('a') other() {} }`,
+          ...indices.map(
+            (i) =>
+              `class Layer${i} extends ${i === 0 ? 'Base' : 'Layer' + (i - 1)} { @Get('x') replace() {} }`,
+          ),
+          `export class Final extends Layer${size - 1} { replace() {} }`,
+          ...wrappers,
+        ].join('\n'),
+      );
+      const mounted = factsOf(
+        'controllers.ts',
+        [
+          `import { ${[...new Set(mounts)].join(', ')} } from './base';`,
+          ...mounts.map((baseName, i) => {
+            const extra =
+              fallbackCount > 2 ? 'fallback' + (2 + (i % (fallbackCount - 2))) : 'local' + i;
+            const overrides = (maskWinner ? 'fallback0() {} ' : '') + extra + '() {}';
+            return `@Controller('c${i}') class C${i} extends ${baseName} { ${overrides} }`;
+          }),
+        ].join('\n'),
+      );
+
+      let handlerReads = 0;
+      const classes = base.classes.map((cls) => ({
+        ...cls,
+        routes: cls.routes.map((route) => ({
+          ...route,
+          get handlerName() {
+            handlerReads++;
+            return route.handlerName;
+          },
+        })),
+      }));
+      const routes = resolveNestInheritedRoutes(
+        [
+          { filePath: 'base.ts', facts: { ...base, classes } },
+          { filePath: 'controllers.ts', facts: mounted },
+        ],
+        () => ['base.ts'],
+      );
+
+      expect(routes.map((route) => [route.prefix, route.handlerName])).toEqual(
+        indices.flatMap((i) => [
+          [`c${i}`, 'other'],
+          [`c${i}`, maskWinner ? 'fallback1' : 'fallback0'],
+        ]),
+      );
+      expect(handlerReads).toBeLessThanOrEqual(16 * size);
+    },
+  );
+
+  it.each(['ts', 'js'])(
+    'indexes independently imported expression bases once per .%s file',
+    (ext) => {
+      for (const size of [8, 32, 128]) {
+        const names = Array.from({ length: size }, (_, i) => `Base${i}`);
+        const basePath = `bases.${ext}`;
+        const controllerPath = `controllers.${ext}`;
+        const base = factsOf(
+          basePath,
+          names.map((name) => `export const ${name} = class { @Get() get() {} };`).join('\n'),
+        );
+        const mounts = factsOf(
+          controllerPath,
+          names
+            .map(
+              (name, i) =>
+                `import { ${name} } from './bases'; @Controller('r${i}') export class C${i} extends ${name} {}`,
+            )
+            .join('\n'),
+        );
+        let reads = 0;
+        const classes = new Proxy(base.classes, {
+          get(target, key, receiver) {
+            if (typeof key === 'string' && /^\d+$/.test(key)) reads++;
+            return Reflect.get(target, key, receiver);
+          },
+        });
+        const routes = resolveNestInheritedRoutes(
+          [
+            { filePath: basePath, facts: { ...base, classes } },
+            { filePath: controllerPath, facts: mounts },
+          ],
+          () => [basePath],
+        );
+        expect(new Set(routes.map((route) => route.prefix)).size).toBe(size);
+        expect(reads).toBe(size);
+      }
+    },
+  );
+
+  it.each(['ts', 'js'])('keeps a local const controller private unless exported in .%s', (ext) => {
+    const sources = {
+      [`base.${ext}`]: "export class Base { @Get('base') parent() {} }",
+      [`local.${ext}`]:
+        "import { Base } from './base';\nconst Built = @Controller('local') class Inner extends Base { @Get('own') own() {} };\nexport { Built as Public };",
+    };
+    const routesFor = (name: string) =>
+      inherited({
+        ...sources,
+        [`consumer.${ext}`]: controller(`import { ${name} } from './local';`, name),
+      });
+    expect(format(routesFor('Public'))).toEqual(['GET /x/base', 'GET /x/own', 'GET /local/base']);
+    for (const name of ['Built', 'Inner'])
+      expect(format(routesFor(name))).toEqual(['GET /local/base']);
+  });
+
   it('mounts the routes of an imported base class under the controller prefix', () => {
     const routes = inherited({
       'crud.ts': CRUD,
@@ -148,6 +275,76 @@ describe('NestJS routes inherited across files', () => {
       'GET /users/:id',
     ]);
   });
+
+  it.each(['ts', 'js'])('inherits a routed exported const class expression in .%s', (extension) => {
+    const baseFile = `base.${extension}`;
+    const sources = {
+      [baseFile]: "export const Base = class { @Get('ping') ping() {} };",
+      [`controller.${extension}`]: controller("import { Base } from './base';", 'Base'),
+    };
+    const routes = inherited(sources);
+    expect(format(routes)).toEqual(['GET /x/ping']);
+    expect(routes[0]).toMatchObject({ handlerFilePath: baseFile, handlerName: 'ping' });
+    expect(allUrls(sources)).toEqual(['GET /x/ping']);
+  });
+
+  it.each(['ts', 'js'])('indexes a file of exported expression bases once in .%s', (extension) => {
+    const indices = Array.from({ length: 32 }, (_, i) => i);
+    const source = indices
+      .map(
+        (i) => `import {Parent${i} as P${i}} from './parent';
+      export const Base${i} = class extends P${i} { ${i === 2 ? "@Get('ping') ping() {}" : ''} };`,
+      )
+      .join('\n');
+    const file = `bases.${extension}`;
+    const { tree, parsedImports } = parse(file, source);
+    const duplicateAndErased = [
+      ...parsedImports,
+      parsedImports[0],
+      { ...parsedImports[1], typeOnly: true },
+    ];
+    let reads = 0;
+    const imports = new Proxy(duplicateAndErased, {
+      get(target, key, receiver) {
+        if (typeof key === 'string' && /^\d+$/.test(key)) reads++;
+        return Reflect.get(target, key, receiver);
+      },
+    });
+    const facts = extractNestInheritanceFacts(tree, file, imports);
+    expect(facts?.classes.map((cls) => cls.base)).toEqual(
+      indices.slice(2).map((i) => ({ source: './parent', name: `Parent${i}` })),
+    );
+    expect(facts?.classes.flatMap((cls) => cls.routes)).toHaveLength(1);
+    expect(reads).toBeLessThanOrEqual(3 * imports.length);
+  });
+
+  it.each(['ts', 'js'])(
+    'shares a local exported expression base between controllers in .%s',
+    (extension) => {
+      const indices = Array.from({ length: 32 }, (_, i) => i);
+      const file = `controllers.${extension}`;
+      const base = `export const Base = class { @Get('ping') ping() {}
+      ${indices.map((i) => `helper${i}() {}`).join(' ')} };`;
+      const source = [
+        base,
+        ...indices.map(
+          (i) =>
+            `@Controller('c${i}') export class C${i} extends Base { ${i === 0 ? 'ping() {}' : ''} }`,
+        ),
+      ].join('\n');
+      const { tree } = parse(file, source);
+      const body = tree.rootNode.descendantsOfType('class_body')[0];
+      const reads = vi.spyOn(body, 'namedChildren', 'get');
+      try {
+        expect(format(extractNestRoutes(tree, file))).toEqual(
+          indices.slice(1).map((i) => `GET /c${i}/ping`),
+        );
+        expect(reads.mock.calls.length).toBeLessThan(10);
+      } finally {
+        reads.mockRestore();
+      }
+    },
+  );
 
   it('keeps an inherited route in the controller file and says where its handler is declared', () => {
     // The controller's rows are the ones an incremental write replaces when
@@ -602,6 +799,31 @@ export class Alpha { @Get('ping') ping() {} } export class Beta { @Get('ping') p
 
     expect(inheritedUrls(sources)).toEqual(['GET /x/other']);
     expect(allUrls(sources)).toEqual(['GET /x/same', 'GET /x/other']);
+  });
+
+  it('keeps both same-line controllers as candidates for one endpoint in declaration order', () => {
+    const controllers = ['Second', 'First'].map(
+      (name) => `@Controller('items') export class ${name} extends ${name}Base {}`,
+    );
+    const sources: Sources = {
+      'a.ts': 'export class FirstBase { @Get() firstHandler() {} }',
+      'b.ts': 'export class SecondBase { @Get() secondHandler() {} }',
+      'controllers.ts': [
+        "import { FirstBase } from './a';",
+        "import { SecondBase } from './b';",
+        [
+          ...controllers,
+          "@Controller('items') export class SameMount extends SecondBase {}",
+          "@Controller('items') export class SameOrigin extends SecondBase { unrelated() {} }",
+        ].join(' '),
+      ].join('\n'),
+    };
+    expect(
+      inherited(sources).map((row) => [row.lineNumber, row.handlerFilePath, row.handlerName]),
+    ).toEqual([
+      [3, 'b.ts', 'secondHandler'],
+      [3, 'a.ts', 'firstHandler'],
+    ]);
   });
 
   it('emits the route once for each controller file that mounts the base class', () => {
@@ -1061,19 +1283,22 @@ export class Alpha { @Get('ping') ping() {} } export class Beta { @Get('ping') p
     });
 
     it.each([
-      { label: 'no class and no re-export', source: 'export const answer = 42;' },
-      { label: 'a class that extends nothing', source: 'export class Plain { run() {} }' },
-      {
-        label: 'a class that extends a global',
-        source: 'export class Failure extends Error { code() {} }',
+      ['export const answer = 42;', 'answer'],
+      ['export class Plain { run() {} }', 'Plain'],
+      ['export class Failure extends Error { code() {} }', 'Failure'],
+      ['export default class extends Error { code() {} }', 'default'],
+    ])(
+      'records the explicit runtime value in %s even without an inheritable class',
+      (source, name) => {
+        expect(factsOf('plain.ts', source)).toEqual({
+          classes: [],
+          controllers: [],
+          reexports: [],
+          starExports: [],
+          explicitValueExports: [name],
+        });
       },
-      {
-        label: 'an anonymous class extending a global',
-        source: 'export default class extends Error { code() {} }',
-      },
-    ])('are absent for a file with $label', ({ source }) => {
-      expect(factsOf('plain.ts', source)).toBeUndefined();
-    });
+    );
 
     it.each([
       { label: 'an exported class', keyword: 'export class' },
@@ -1128,5 +1353,304 @@ export class Alpha { @Get('ping') ping() {} } export class Beta { @Get('ping') p
         starExports: ['./a'],
       });
     });
+  });
+});
+
+describe('shared Nest inheritance lookups', () => {
+  it.each(['unrelated', 'inherited'])(
+    'shares work for same-line mounts with distinct %s overrides',
+    (kind) => {
+      const size = 64;
+      const names = Array.from({ length: size }, (_, i) => `handler${i}`);
+      const base = factsOf(
+        'base.ts',
+        `export class Base { ${names.map((name) => `@Get('${name}') ${name}() {}`).join(' ')} }`,
+      );
+      const mounts = factsOf(
+        'controllers.ts',
+        `import { Base } from './base'; ${names.map((name, i) => `@Controller('same') class C${i} extends Base { ${kind === 'inherited' ? name : 'local' + i}() {} }`).join(' ')}`,
+      );
+      expect(mounts.controllers).toHaveLength(size);
+      let pathReads = 0;
+      const classes = base.classes.map((cls) => ({
+        ...cls,
+        routes: cls.routes.map((route) => ({
+          ...route,
+          get routePath() {
+            pathReads++;
+            return route.routePath;
+          },
+        })),
+      }));
+      let checks = 0;
+      const has = Set.prototype.has;
+      let rows: ReturnType<typeof resolveNestInheritedRoutes>;
+      try {
+        Set.prototype.has = function (value) {
+          checks++;
+          return has.call(this, value);
+        };
+        rows = resolveNestInheritedRoutes(
+          [
+            { filePath: 'base.ts', facts: { ...base, classes } },
+            { filePath: 'controllers.ts', facts: mounts },
+          ],
+          () => ['base.ts'],
+        );
+      } finally {
+        Set.prototype.has = has;
+      }
+      expect(new Set(rows.map((row) => row.handlerName))).toEqual(new Set(names));
+      expect(rows).toHaveLength(size);
+      expect(pathReads + checks).toBeLessThan(24 * size);
+    },
+  );
+
+  it.each([false, true])(
+    'keeps ordered fallback origins at a shared site (reversed: %s)',
+    (reverse) => {
+      const mounts = [
+        'class A extends Base { first() {} }',
+        'class B extends Other {}',
+        'class C extends Base {}',
+        'class D extends Base { first() {} second() {} }',
+        'class E extends Base { first() {} unrelated() {} }',
+        'class F extends Other { other() {} }',
+      ];
+      if (reverse) mounts.reverse();
+      const rows = inherited({
+        'base.ts': `class Parent { @Get('x') root() {} }
+        export class Base extends Parent { @Get('x') first() {} @Get('x') second() {} }
+        export class Other extends Parent { @Get('x') other() {} }`,
+        'controllers.ts': `import { Base, Other } from './base'; ${mounts.map((mount) => `@Controller('same') ${mount}`).join(' ')}`,
+      });
+      expect(rows.map((row) => row.handlerName)).toEqual(
+        reverse ? ['root', 'second', 'first', 'other'] : ['second', 'other', 'first', 'root'],
+      );
+    },
+  );
+
+  it.each([false, true])(
+    'shares fallback probes across dense override sets (one exception per controller: %s)',
+    (exception) => {
+      const size = 64;
+      const half = size / 2;
+      const names = Array.from({ length: size }, (_, i) => 'h' + i);
+      const paths = Array.from({ length: size }, (_, i) => 'p' + i);
+      let nameReads = 0;
+      const facts = names.flatMap((name, i) =>
+        paths.flatMap((routePath, j) =>
+          (i + j) % 3 === 2
+            ? []
+            : [
+                {
+                  get handlerName() {
+                    nameReads++;
+                    return name;
+                  },
+                  httpMethod: 'GET',
+                  decoratorName: 'Get',
+                  handlerRange: { startLine: i + 1, startCol: 0, endLine: i + 1, endCol: 1 },
+                  routePath,
+                },
+              ],
+        ),
+      );
+      const controllers = names.map((_, i) => ({
+        base: { source: 'base', name: 'Base' },
+        prefix: 'c' + i,
+        lineNumber: i + 1,
+        redeclared: [
+          ...names.slice(0, half).filter((_, h) => !exception || h !== i % half),
+          names[half + (i % half)],
+        ],
+        claimed: ['GET /c' + i + '/' + paths[i]],
+      }));
+      const files = [
+        {
+          filePath: 'base',
+          facts: {
+            classes: [{ name: 'Base', exportedAs: ['Base'], names, routes: facts }],
+            controllers: [],
+            reexports: [],
+            starExports: [],
+          },
+        },
+        { filePath: 'mounts', facts: { classes: [], controllers, reexports: [], starExports: [] } },
+      ];
+      let membershipChecks = 0;
+      const has = Set.prototype.has;
+      let selected: ReturnType<typeof resolveNestInheritedRoutes>;
+      try {
+        Set.prototype.has = function (value) {
+          membershipChecks++;
+          return has.call(this, value);
+        };
+        selected = resolveNestInheritedRoutes(files, (_from, source) => [source]);
+      } finally {
+        Set.prototype.has = has;
+      }
+      const sortedPaths = paths
+        .map((path, j) => ({ path, j }))
+        .sort((a, b) => a.path.localeCompare(b.path));
+      const expected = controllers.flatMap((controller, i) => {
+        const masked = new Set(controller.redeclared);
+        return sortedPaths
+          .filter(({ j }) => j !== i)
+          .map(({ path, j }) => [
+            i + 1,
+            path,
+            names.find((name, h) => !masked.has(name) && (h + j) % 3 !== 2),
+          ]);
+      });
+      expect(selected.map((row) => [row.lineNumber, row.routePath, row.handlerName])).toEqual(
+        expected,
+      );
+      const overrides = controllers.reduce((n, controller) => n + controller.redeclared.length, 0);
+      expect(nameReads + membershipChecks).toBeLessThan(
+        6 * (facts.length + overrides + selected.length),
+      );
+    },
+  );
+
+  it.each([true, false])(
+    'compares star exports by binding identity (default expression: %s)',
+    (snapshot) => {
+      const leaf = factsOf('leaf.ts', CRUD);
+      const cls = {
+        ...leaf.classes[0],
+        exportedAs: ['Crud', 'default'],
+        ...(snapshot ? { defaultExpression: true as const } : {}),
+      };
+      const modules = [
+        { filePath: 'leaf.ts', facts: { ...leaf, classes: [cls] } },
+        {
+          filePath: 'original.ts',
+          facts: factsOf('original.ts', "export { Crud as Base } from './leaf'"),
+        },
+        {
+          filePath: 'copy.ts',
+          facts: factsOf('copy.ts', "export { default as Base } from './leaf'"),
+        },
+        {
+          filePath: 'index.ts',
+          facts: factsOf('index.ts', "export * from './original'; export * from './copy'"),
+        },
+        {
+          filePath: 'x.ts',
+          facts: factsOf('x.ts', controller("import { Base } from './index';", 'Base')),
+        },
+      ];
+      const resolve = (_file: string, spec: string) => [spec.slice(2) + '.ts'];
+      expect(resolveNestInheritedRoutes(modules, resolve)).toHaveLength(snapshot ? 0 : 3);
+      // A snapshot is still a usable class value when reached directly.
+      modules[4] = {
+        filePath: 'x.ts',
+        facts: factsOf('x.ts', controller("import { Base } from './copy';", 'Base')),
+      };
+      expect(resolveNestInheritedRoutes(modules, resolve)).toHaveLength(3);
+    },
+  );
+
+  it('retains declaration order for distinct route strings that compare equally', () => {
+    const routes = inherited({
+      'base.ts': `import {Get} from '@nestjs/common';
+        export class Base { @Get('é') first() {} @Get('é') second() {} }`,
+      'app.ts': controller("import { Base } from './base';", 'Base'),
+    });
+    expect(routes.map((route) => route.handlerName)).toEqual(['first', 'second']);
+  });
+
+  it('reads each declaration once across controllers mounting progressively deeper bases', () => {
+    const count = 128;
+    let nameReads = 0;
+    let routeReads = 0;
+    const classes = Array.from({ length: count }, (_, i) => ({
+      get name() {
+        nameReads++;
+        return 'L' + i;
+      },
+      exportedAs: ['L' + i],
+      base: i ? { local: 'L' + (i - 1) } : undefined,
+      names: ['ping'],
+      get routes() {
+        routeReads++;
+        return [
+          {
+            handlerName: 'ping',
+            httpMethod: 'GET',
+            routePath: 'v' + i,
+            decoratorName: 'Get',
+            handlerRange: { startLine: i + 1, startCol: 0, endLine: i + 1, endCol: 4 },
+          },
+        ];
+      },
+    }));
+    const controllers = classes.map((_, i) => ({
+      lineNumber: i + 1,
+      prefix: 'c' + i,
+      base: { source: 'base', name: 'L' + i },
+      claimed: [],
+      redeclared: [],
+    }));
+    const routes = resolveNestInheritedRoutes(
+      [
+        { filePath: 'base', facts: { classes, controllers: [], reexports: [], starExports: [] } },
+        {
+          filePath: 'controllers',
+          facts: { controllers, classes: [], reexports: [], starExports: [] },
+        },
+      ],
+      (_f, s) => [s],
+    );
+    expect(routes.map((x) => x.routePath)).toEqual(classes.map((_, i) => 'v' + i));
+    expect(nameReads + routeReads).toBeLessThanOrEqual(8 * count);
+  });
+
+  it('solves shared star diamonds and cycles with one reachable export', () => {
+    const leaf = factsOf('base.ts', CRUD);
+    const files = [{ filePath: 'base.ts', facts: leaf }];
+    const count = 64;
+    let targetReads = 0;
+    for (let i = 0; i < count; i++) {
+      const previous = i === 0 ? 'base.ts' : 'b' + (i - 1);
+      for (const side of ['l', 'r'])
+        files.push({
+          filePath: side + i,
+          facts: {
+            classes: [],
+            controllers: [],
+            reexports: [],
+            starExports: [previous, 'b' + i],
+          },
+        });
+      files.push({
+        filePath: 'b' + i,
+        facts: { classes: [], reexports: [], starExports: ['l' + i, 'r' + i], controllers: [] },
+      });
+      files.push({
+        filePath: 'c' + i,
+        facts: {
+          classes: [],
+          reexports: [],
+          starExports: [],
+          controllers: [
+            {
+              lineNumber: 1,
+              prefix: 'x',
+              base: { source: 'b' + i, name: 'Crud' },
+              redeclared: [],
+              claimed: [],
+            },
+          ],
+        },
+      });
+    }
+    const routes = resolveNestInheritedRoutes(files, (_f, s) => {
+      targetReads++;
+      return [s];
+    });
+    expect(routes).toHaveLength(count * 3);
+    expect(targetReads).toBeLessThanOrEqual(7 * count);
   });
 });
