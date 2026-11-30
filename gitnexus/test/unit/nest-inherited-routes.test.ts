@@ -117,6 +117,71 @@ const controller = (imports: string, heritage: string, body = '') => `
 `;
 
 describe('NestJS routes inherited across files', () => {
+  it.each(['js', 'ts'])('uses the final prototype method for duplicate %s declarations', (ext) => {
+    const base = [
+      'export class Base {',
+      "  @Get('stale') action() {}",
+      "  @Get('keep') keep() {}",
+      "  @Post(['live', 'also-live']) 'action'() {}",
+      "  @Get('hidden') hidden() {}",
+      '  get hidden() { return 1; }',
+      "  @Get('instance') separate() {}",
+      '  static separate() {}',
+      '}',
+    ].join('\n');
+    const file = 'base.' + ext;
+    const sources = {
+      [file]: base,
+      ['controller.' + ext]: controller("import { Base } from './base';", 'Base'),
+    };
+    const routes = inherited(sources);
+    expect(format(routes)).toEqual([
+      'POST /x/also-live',
+      'GET /x/instance',
+      'GET /x/keep',
+      'POST /x/live',
+    ]);
+    const aliases = routes.filter((route) => route.httpMethod === 'POST');
+    expect(aliases.map((route) => [route.handlerFilePath, route.handlerRange?.startLine])).toEqual([
+      [file, 4],
+      [file, 4],
+    ]);
+    expect(aliases.map((route) => route.handlerName)).toEqual(["'action'", "'action'"]);
+    const overridden = {
+      ...sources,
+      ['controller.' + ext]: controller(
+        "import { Base } from './base';",
+        'Base',
+        'ac\\u0074ion() {}',
+      ),
+    };
+    expect(inheritedUrls(overridden)).toEqual(['GET /x/instance', 'GET /x/keep']);
+    const direct = "@Controller('x') " + base;
+    const sameFile = base + "\n@Controller('x') class Child extends Base {}";
+    const expected = ['POST /x/live', 'POST /x/also-live', 'GET /x/keep', 'GET /x/instance'];
+    for (const source of [direct, sameFile]) {
+      expect(format(extractNestRoutes(parse(file, source).tree, file))).toEqual(expected);
+    }
+  });
+
+  it.each(['js', 'ts'])(
+    'attaches inherited route metadata to the last %s implementation',
+    (ext) => {
+      const file = 'base.' + ext;
+      const routes = inherited({
+        [file]: [
+          'export class Base {',
+          "  @Get('carried') list() { return 'old'; }",
+          "  list() { return 'new'; }",
+          '}',
+        ].join('\n'),
+        ['controller.' + ext]: controller("import { Base } from './base';", 'Base'),
+      });
+      expect(format(routes)).toEqual(['GET /x/carried']);
+      expect(routes[0]?.handlerRange?.startLine).toBe(3);
+    },
+  );
+
   it.each([
     { fallbackCount: 2, maskWinner: false },
     { fallbackCount: 64, maskWinner: false },
