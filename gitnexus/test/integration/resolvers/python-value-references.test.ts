@@ -384,22 +384,33 @@ class Config:
 def mode_reader():
     return MODE
 `,
+    'deleted.py': `FLAG = 1
+class Purge:
+    global FLAG
+    del FLAG
+def flag_reader():
+    return FLAG
+`,
     'typed.py': `from receiver import Foo, Bar
 declared: Foo = Foo()
 other = Foo()
 alias = other
 (walrus := Foo())
+[(comp := Foo()) for _ in range(1)]
 def refresh():
-    global declared, alias, walrus
+    global declared, alias, walrus, comp
     declared = Foo()
     alias = Bar()
     walrus = Bar()
+    comp = Bar()
 def use_declared():
     declared.save()
 def use_alias():
     alias.save()
 def use_walrus():
     walrus.save()
+def use_comp():
+    comp.save()
 `,
   });
 
@@ -441,6 +452,10 @@ def use_walrus():
     ]);
   });
 
+  it('does not link past a module variable that a class body deletes through global', () => {
+    expect(accessesFrom('flag_reader')).toEqual([]);
+  });
+
   it('keeps a declared type but withholds alias and walrus inference for global writes', () => {
     const targets = (source: string) =>
       getRelationships(result(), 'CALLS')
@@ -449,6 +464,8 @@ def use_walrus():
     expect(targets('use_declared')).toEqual([expect.stringContaining('Foo.save')]);
     expect(targets('use_alias')).toEqual([]);
     expect(targets('use_walrus')).toEqual([]);
+    // A comprehension walrus binds the enclosing module variable.
+    expect(targets('use_comp')).toEqual([]);
   });
 });
 

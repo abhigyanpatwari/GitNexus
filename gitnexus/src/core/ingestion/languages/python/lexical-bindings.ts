@@ -76,6 +76,12 @@ export function applyPythonLexicalBindings(
     byNode.set(node.id, env);
     byRange.set(key(range(node)), node);
   };
+  // A walrus inside a comprehension binds in the enclosing environment.
+  const outsideComprehension = (env: Environment): Environment => {
+    let owner = env;
+    while (COMPREHENSIONS.has(owner.node.type) && owner.parent) owner = owner.parent;
+    return owner;
+  };
   const create = (node: SyntaxNode, kind: ScopeKind, parent?: Environment): Environment => {
     const env: Environment = {
       node,
@@ -259,11 +265,8 @@ export function applyPythonLexicalBindings(
       for (const child of node.namedChildren) bind(env, child, 'blocked');
       for (let i = first; i < events.length; i++) events[i]!.deletion = true;
     }
-    if (node.type === 'named_expression') {
-      let owner = env;
-      while (COMPREHENSIONS.has(owner.node.type) && owner.parent) owner = owner.parent;
-      bind(owner, node.childForFieldName('name'));
-    }
+    if (node.type === 'named_expression')
+      bind(outsideComprehension(env), node.childForFieldName('name'));
     if (node.type === 'as_pattern' && node.childForFieldName('alias'))
       bind(env, node.childForFieldName('alias'));
     if (node.type === 'case_clause')
@@ -356,10 +359,15 @@ export function applyPythonLexicalBindings(
     // A `global` write from a nested scope rebinds the module variable. Hoisting
     // its blocked claim keeps an ordered module binding selectable (the write
     // names the same variable) while a name only that write introduces stays
-    // blocked. Its inferred value type is withheld below.
+    // blocked. Its inferred value type is withheld below. A `global` deletion
+    // removes the binding, so its claim stays ordered and still blocks.
     const ownerClaim: NameClaim =
       redirected && !event.declaration
-        ? { ...claim, kind: 'blocked', ...(owner === module ? { hoisted: true } : {}) }
+        ? {
+            ...claim,
+            kind: 'blocked',
+            ...(owner === module && !event.deletion ? { hoisted: true } : {}),
+          }
         : claim;
     if (redirected && !event.declaration && owner === module) globalWrites.add(event.name);
     owner.claims.push(ownerClaim);
@@ -410,7 +418,8 @@ export function applyPythonLexicalBindings(
       const typeName = match['@type-binding.name']?.text;
       if (inferred && typeName !== undefined && globalWrites.has(typeName)) {
         const site = byRange.get(key(inferred.range));
-        if (site && ownerFor(environmentAt(site), typeName) === module) return false;
+        if (site && ownerFor(outsideComprehension(environmentAt(site)), typeName) === module)
+          return false;
       }
       const declaration = match['@declaration.variable'];
       const node = declaration && byRange.get(key(declaration.range));
