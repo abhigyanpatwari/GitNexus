@@ -500,6 +500,15 @@ describe('NestJS routes inherited from a base file written on one line', () => {
       "@Controller('child') export class Child extends Built { own() {} }",
       "function factory() { const Built = class {}; @Controller('shadow') class Hidden extends Built {} return Hidden; }",
     ].join('\n'),
+    'src/plain-expression.ts': [
+      "import { Get } from '@nestjs/common';",
+      "export const PlainBase = class { @Get('inherited') read() {} };",
+    ].join('\n'),
+    'src/plain-child.ts': [
+      "import { Controller } from '@nestjs/common';",
+      "import { PlainBase } from './plain-expression';",
+      "@Controller('plain-child') export class PlainChild extends PlainBase {}",
+    ].join('\n'),
     'src/named-expression.ts': [
       "import { Controller, Get } from '@nestjs/common';",
       "export const Named = @Controller('named-expression') class Inner { @Get('single') single() {} };",
@@ -576,6 +585,16 @@ describe('NestJS routes inherited from a base file written on one line', () => {
       expect(sources).toEqual(['File:src/expression.ts']);
     }
     expect(route('/named-expression/single').handledBy).toEqual(['Inner.single']);
+  });
+
+  it('links an inherited handler to its undecorated exported class expression', () => {
+    const owners = new Map<string, unknown>();
+    result.graph.forEachNode((node) => {
+      if (node.label === 'Route')
+        owners.set(String(node.properties.name), node.properties.handlerSymbolId);
+    });
+    expect(owners.get('/plain-child/inherited')).toBe('Method:src/plain-expression.ts:read#0');
+    expect(owners.has('/inherited')).toBe(false);
   });
 
   it('attributes same-named methods with distinct graph identities to the exact expression', () => {
