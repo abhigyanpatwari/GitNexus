@@ -647,11 +647,11 @@ function inferExpressionType(expr: SyntaxNode): string {
 /** C# §6.4.5.3: an unsuffixed literal takes the first of int, uint, long,
  *  ulong that holds its value; `U` and `L` suffixes narrow that list. */
 function integerLiteralType(text: string): string {
-  const match = /^(0[xX][0-9a-fA-F_]+|0[bB][01_]+|[0-9][0-9_]*)([uUlL]*)$/.exec(text);
+  const match = /^(0[xX][\da-fA-F_]+|0[bB][01_]+|\d[\d_]*)([uUlL]*)$/.exec(text);
   if (match === null) return '';
   let value: bigint;
   try {
-    value = BigInt(match[1]!.replace(/_/g, ''));
+    value = BigInt(match[1]!.replaceAll('_', ''));
   } catch {
     return '';
   }
@@ -675,7 +675,7 @@ const INTEGER_MAX: Readonly<Record<string, bigint>> = {
 };
 
 function realLiteralType(text: string): string {
-  const suffix = text[text.length - 1]!.toLowerCase();
+  const suffix = text.at(-1)!.toLowerCase();
   if (suffix === 'f') return 'float';
   if (suffix === 'm') return 'decimal';
   return 'double';
@@ -694,13 +694,10 @@ function variableTypeSpelling(
   value: SyntaxNode | null = null,
 ): string {
   if (typeNode === null) return '';
-  const spelling =
-    typeNode.type === 'implicit_type'
-      ? // `var x = new T()` / `var s = "x"`; anything else needs inference.
-        value === null
-        ? ''
-        : inferExpressionType(value)
-      : csharpTypeSpelling(typeNode);
+  let spelling: string;
+  if (typeNode.type !== 'implicit_type') spelling = csharpTypeSpelling(typeNode);
+  // `var x = new T()` / `var s = "x"`; anything else needs inference.
+  else spelling = value === null ? '' : inferExpressionType(value);
   return UNTYPED_VARIABLE_SPELLINGS.has(spelling) ? '' : spelling;
 }
 
@@ -732,39 +729,45 @@ function declaredIdentifierType(identifier: SyntaxNode): string {
   const name = identifier.text;
   let child: SyntaxNode = identifier;
   for (let node = identifier.parent; node !== null; child = node, node = node.parent) {
-    let found: string | undefined;
-    switch (node.type) {
-      case 'block':
-      case 'switch_section':
-        found = localTypeBefore(node, child, name);
-        break;
-      case 'using_statement':
-        found = declarationTypeOf(findNamedChild(node, 'variable_declaration'), name);
-        break;
-      case 'for_statement':
-        found = declarationTypeOf(node.childForFieldName('initializer'), name);
-        break;
-      case 'foreach_statement':
-        if (node.childForFieldName('left')?.text === name) {
-          found = variableTypeSpelling(node.childForFieldName('type'));
-        }
-        break;
-      case 'catch_clause': {
-        const declaration = findNamedChild(node, 'catch_declaration');
-        if (declaration?.childForFieldName('name')?.text === name) {
-          found = variableTypeSpelling(declaration.childForFieldName('type'));
-        }
-        break;
-      }
-      default:
-        if (CALLABLE_SCOPE_TYPES.has(node.type)) {
-          found = parameterTypeOf(node.childForFieldName('parameters'), name);
-          if (found === undefined && !CAPTURING_SCOPE_TYPES.has(node.type)) return '';
-        }
+    if (CALLABLE_SCOPE_TYPES.has(node.type)) {
+      const found = parameterTypeOf(node.childForFieldName('parameters'), name);
+      if (found !== undefined) return found;
+      if (!CAPTURING_SCOPE_TYPES.has(node.type)) return '';
+      continue;
     }
+    const found = statementVariableType(node, child, name);
     if (found !== undefined) return found;
   }
   return '';
+}
+
+/** A variable `node` declares and `use` (a child of `node`) can see. */
+function statementVariableType(
+  node: SyntaxNode,
+  use: SyntaxNode,
+  name: string,
+): string | undefined {
+  switch (node.type) {
+    case 'block':
+    case 'switch_section':
+      return localTypeBefore(node, use, name);
+    case 'using_statement':
+      return declarationTypeOf(findNamedChild(node, 'variable_declaration'), name);
+    case 'for_statement':
+      return declarationTypeOf(node.childForFieldName('initializer'), name);
+    case 'foreach_statement':
+      return node.childForFieldName('left')?.text === name
+        ? variableTypeSpelling(node.childForFieldName('type'))
+        : undefined;
+    case 'catch_clause': {
+      const declaration = findNamedChild(node, 'catch_declaration');
+      return declaration?.childForFieldName('name')?.text === name
+        ? variableTypeSpelling(declaration.childForFieldName('type'))
+        : undefined;
+    }
+    default:
+      return undefined;
+  }
 }
 
 /** A local declared by a statement of `scope` that precedes `use`. */
@@ -800,18 +803,22 @@ function parameterTypeOf(parameters: SyntaxNode | null, name: string): string | 
     return parameters.text === name ? '' : undefined;
   }
   for (const parameter of parameters.namedChildren) {
-    if (parameter === null) continue;
-    if (parameter.type === 'parameter') {
-      if (parameter.childForFieldName('name')?.text !== name) continue;
-      // A `ref`/`out`/`in` parameter is a reference whose spelling carries the
-      // mode; an untyped lambda parameter has no type node.
-      const byReference = parameter.namedChildren.some(
-        (c) => c !== null && c.type === 'modifier' && ARGUMENT_MODES.has(c.text),
-      );
-      return byReference ? '' : variableTypeSpelling(parameter.childForFieldName('type'));
-    }
-    // `params T[] name` sits bare in the parameter list.
-    if (parameter.type === 'identifier' && parameter.text === name) return '';
+    const found = parameter === null ? undefined : singleParameterType(parameter, name);
+    if (found !== undefined) return found;
   }
   return undefined;
+}
+
+function singleParameterType(parameter: SyntaxNode, name: string): string | undefined {
+  // `params T[] name` sits bare in the parameter list.
+  if (parameter.type === 'identifier') return parameter.text === name ? '' : undefined;
+  if (parameter.type !== 'parameter' || parameter.childForFieldName('name')?.text !== name) {
+    return undefined;
+  }
+  // A `ref`/`out`/`in` parameter is a reference whose spelling carries the
+  // mode; an untyped lambda parameter has no type node.
+  const byReference = parameter.namedChildren.some(
+    (c) => c !== null && c.type === 'modifier' && ARGUMENT_MODES.has(c.text),
+  );
+  return byReference ? '' : variableTypeSpelling(parameter.childForFieldName('type'));
 }

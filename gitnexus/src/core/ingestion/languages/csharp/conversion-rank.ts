@@ -4,9 +4,11 @@
  * Operates on the spellings `computeCsharpArityMetadata` records for
  * parameters and `inferArgType` records for arguments:
  *   - 0: identity
- *   - 1: implicit numeric conversion between predefined types (C# spec
+ *   - 1..10: implicit numeric conversion between predefined types (C# spec
  *        §10.2.3), plus the constant conversions every non-negative `int` or
- *        `long` literal satisfies (`5` → `ulong`)
+ *        `long` literal satisfies (`5` → `ulong`). The rank is the target's
+ *        place in `TARGET_RANK`, so a better conversion target (§12.6.4.7)
+ *        ranks lower: `5` prefers `Take(long)` over `Take(float)`.
  *   - Infinity: two predefined value types or `string` with no implicit
  *        conversion; user-defined conversions cannot exist between them
  *   - undefined: anything else (class types, `object`, `null`, arrays,
@@ -44,6 +46,28 @@ const LITERAL_CONSTANT: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ['long', new Set(['ulong'])],
 ]);
 
+/**
+ * Numeric targets in an order consistent with C#'s better-conversion-target
+ * rule: T1 precedes T2 when T1 converts implicitly to T2 and not back, or when
+ * T1 is the signed and T2 the unsigned integral type of a listed pair. Where
+ * C# prefers neither (`decimal` against `float` or `double`) the order may
+ * still rank one lower; that can only pick an overload C# rejects as
+ * ambiguous, which does not compile, never override the overload C# picks.
+ */
+const TARGET_RANK: ReadonlyMap<string, number> = new Map([
+  ['sbyte', 1],
+  ['byte', 2],
+  ['short', 3],
+  ['ushort', 4],
+  ['int', 5],
+  ['uint', 6],
+  ['long', 7],
+  ['ulong', 8],
+  ['float', 9],
+  ['decimal', 9],
+  ['double', 10],
+]);
+
 /** Closed predefined types: no user-defined conversion can involve them. */
 function isClosedPredefined(type: string): boolean {
   return IMPLICIT_NUMERIC.has(type) || type === 'bool' || type === 'string';
@@ -52,11 +76,14 @@ function isClosedPredefined(type: string): boolean {
 export function csharpConversionRank(argType: string, paramType: string): number | undefined {
   if (argType === paramType) return 0;
   if (!isClosedPredefined(argType) || !isClosedPredefined(paramType)) return undefined;
-  if (IMPLICIT_NUMERIC.get(argType)?.has(paramType) === true) return 1;
-  if (LITERAL_CONSTANT.get(argType)?.has(paramType) === true) return 1;
-  // An `int` literal converts to sbyte/byte/short/ushort only when it fits.
-  if (argType === 'int' && IMPLICIT_NUMERIC.has(paramType) && paramType !== 'char') {
-    return undefined;
+  if (
+    IMPLICIT_NUMERIC.get(argType)?.has(paramType) === true ||
+    LITERAL_CONSTANT.get(argType)?.has(paramType) === true
+  ) {
+    return TARGET_RANK.get(paramType);
   }
+  // An `int` constant converts to sbyte/byte/short/ushort only when it fits.
+  // It never converts implicitly to `char` (§10.2.11 omits it).
+  if (argType === 'int' && TARGET_RANK.has(paramType)) return undefined;
   return Infinity;
 }

@@ -429,7 +429,7 @@ function dominatesWithUnranked(
 function parameterTypeAt(params: readonly string[], argIndex: number): string | undefined {
   if (argIndex < params.length) return params[argIndex];
   // A trailing variadic marker (`...`, C# `params`) covers every extra argument.
-  const last = params[params.length - 1];
+  const last = params.at(-1);
   return last === '...' || last === 'params' ? last : undefined;
 }
 

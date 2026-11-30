@@ -51,6 +51,18 @@ public static class Narrow
     public static int Take(long value) => 1;
 }
 
+public static class Better
+{
+    public static int Take(long value) => 0;
+    public static int Take(float value) => 1;
+}
+
+public static class Chars
+{
+    public static int Take(char value) => 0;
+    public static int Take(long value) => 1;
+}
+
 public static class Pair
 {
     public static int Take(Base b, long x) => 0;
@@ -96,6 +108,11 @@ public static class Callers
     // Too large for int, so the literal is a long.
     public static int CallWideLiteral() => Width.Take(3000000000);
 
+    // long is the better conversion target: long converts to float, not back.
+    public static int CallBetterTarget() => Better.Take(5);
+    // An int constant does not convert implicitly to char, so only Take(long) applies.
+    public static int CallCharCandidate() => Chars.Take(5);
+
     // An int variable does not convert to ulong (only a constant does), so
     // the variable stays untyped and the call is not resolved to Take(ulong).
     public static int CallIntVariable()
@@ -135,6 +152,8 @@ const ROWS: readonly Row[] = [
   { source: 'Inner', member: 'Project', targets: [SAME_LIST] },
   { source: 'CallLongLiteral', member: 'Take', targets: ['Method:Targets.cs:Width.Take#1~long'] },
   { source: 'CallWideLiteral', member: 'Take', targets: ['Method:Targets.cs:Width.Take#1~long'] },
+  { source: 'CallBetterTarget', member: 'Take', targets: ['Method:Targets.cs:Better.Take#1~long'] },
+  { source: 'CallCharCandidate', member: 'Take', targets: ['Method:Targets.cs:Chars.Take#1~long'] },
   { source: 'CallIntVariable', member: 'Take', targets: [] },
   { source: 'CallUnknownConversion', member: 'Take', targets: [] },
 ];
