@@ -229,7 +229,17 @@ function runningUnderWsl(): boolean {
   );
 }
 
-function* wslGitnexusExecutables(): Generator<string> {
+function isExecutableFile(candidate: string): boolean {
+  try {
+    if (!fsSync.statSync(candidate).isFile()) return false;
+    fsSync.accessSync(candidate, fsSync.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function* wslPathExecutables(command: string): Generator<string> {
   for (const directory of process.env.PATH?.split(path.delimiter) ?? []) {
     let candidate: string;
     try {
@@ -237,13 +247,11 @@ function* wslGitnexusExecutables(): Generator<string> {
       const prefix = directory.split(path.sep).includes('..')
         ? fsSync.realpathSync.native(directory)
         : directory;
-      candidate = path.resolve(prefix, 'gitnexus');
-      if (!fsSync.statSync(candidate).isFile()) continue;
-      fsSync.accessSync(candidate, fsSync.constants.X_OK);
+      candidate = path.resolve(prefix, command);
     } catch {
       continue;
     }
-    yield candidate;
+    if (isExecutableFile(candidate)) yield candidate;
   }
 }
 
@@ -254,7 +262,7 @@ function* wslGitnexusExecutables(): Generator<string> {
 function resolveGitnexusBin(): string | null {
   if (runningUnderWsl()) {
     let foundWindows = false;
-    for (const candidate of wslGitnexusExecutables()) {
+    for (const candidate of wslPathExecutables('gitnexus')) {
       if (!hasWindowsNativeAddon(candidate)) return candidate;
       foundWindows = true;
     }
@@ -1239,17 +1247,18 @@ function hasAmbiguousWslLauncherDirectory(command: string): boolean {
   }
 }
 
-function isWindowsCodexLauncher(command: string): boolean {
-  if (!runningUnderWsl()) return false;
-  if (command !== 'gitnexus') {
-    if (path.posix.isAbsolute(command)) return hasWindowsNativeAddon(command);
-    // WSL cannot run a drive-qualified or backslash-rooted command verbatim.
-    return path.win32.isAbsolute(command);
+function wslCodexLauncherKind(command: string): 'windows' | 'compatible' | undefined {
+  if (!runningUnderWsl() || !command.trim()) return;
+  if (path.posix.isAbsolute(command)) {
+    if (hasWindowsNativeAddon(command)) return 'windows';
+    return isExecutableFile(command) ? 'compatible' : undefined;
   }
-
-  // Inspect the first executable Codex would find, without running a PATH helper.
-  const candidate = wslGitnexusExecutables().next();
-  return !candidate.done && hasWindowsNativeAddon(candidate.value);
+  if (path.win32.isAbsolute(command)) return 'windows';
+  // Codex owns the working directory for a relative path with a slash.
+  if (command.includes('/')) return;
+  const first = wslPathExecutables(command).next();
+  if (first.done) return;
+  return hasWindowsNativeAddon(first.value) ? 'windows' : 'compatible';
 }
 
 function validateExistingCodexMcpServer(
@@ -1266,7 +1275,7 @@ function validateExistingCodexMcpServer(
       `The existing stdio command contains '..' and cannot be verified unambiguously. Shell and Node path resolution can launch different installations. ${setLauncher}`,
     );
   }
-  if (command && command !== expectedCommand && isWindowsCodexLauncher(command)) {
+  if (command && command !== expectedCommand && wslCodexLauncherKind(command) === 'windows') {
     throw new Error(
       `The existing stdio configuration uses a Windows-native GitNexus launcher. ${setLauncher}`,
     );
@@ -1326,15 +1335,26 @@ function hasCodexHttpUrl(server: Record<string, unknown> | undefined): boolean {
   return typeof server?.url === 'string' && server.url.trim().length > 0;
 }
 
-async function codexHasHttpMcpEntry(configPath: string): Promise<boolean> {
+async function existingCodexMcpStatus(configPath: string): Promise<string | undefined> {
   let raw: string;
   try {
     raw = await fs.readFile(configPath, 'utf-8');
   } catch (err) {
-    if (isEnoent(err)) return false;
+    if (isEnoent(err)) return;
     throw err;
   }
-  return hasCodexHttpUrl(codexMcpServer(raw));
+  const server = codexMcpServer(raw);
+  if (!server) return;
+  if (hasCodexHttpUrl(server)) return 'Codex (existing HTTP MCP entry kept)';
+  // A pinned WSL launcher can belong to an installation outside the current PATH.
+  const command = server.command;
+  if (
+    typeof command === 'string' &&
+    !hasAmbiguousWslLauncherDirectory(command) &&
+    wslCodexLauncherKind(command) === 'compatible'
+  ) {
+    return 'Codex (existing MCP entry kept)';
+  }
 }
 
 function getCodexErrorMessage(err: unknown): string {
@@ -1358,8 +1378,9 @@ async function setupCodex(result: SetupResult): Promise<void> {
   }
 
   try {
-    if (await codexHasHttpMcpEntry(configPath)) {
-      result.configured.push('Codex (existing HTTP MCP entry kept)');
+    const existing = await existingCodexMcpStatus(configPath);
+    if (existing) {
+      result.configured.push(existing);
       return;
     }
   } catch (err) {
