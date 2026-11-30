@@ -164,7 +164,7 @@ describe('RightPanel token usage and cost display', () => {
         content: 'Partially metered answer',
         tokenUsage: { inputTokens: 100, outputTokens: 20, totalTokens: 120 },
         estimatedCostUsd: 0.001,
-        usageUnavailable: true,
+        usageIncomplete: true,
         timestamp: 1004,
       },
     ];

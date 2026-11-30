@@ -497,6 +497,24 @@ const isAbortError = (error: unknown, signal?: AbortSignal): boolean => {
   return false;
 };
 
+const sameUsage = (left: TokenUsage | undefined, right: TokenUsage): boolean =>
+  !!left &&
+  left.inputTokens === right.inputTokens &&
+  left.outputTokens === right.outputTokens &&
+  left.totalTokens === right.totalTokens;
+
+const sumUsage = (usageByMsgKey: Map<string, TokenUsage>): TokenUsage => {
+  let inputTokens = 0;
+  let outputTokens = 0;
+  let totalTokens = 0;
+  for (const usage of usageByMsgKey.values()) {
+    inputTokens += usage.inputTokens;
+    outputTokens += usage.outputTokens;
+    totalTokens += usage.totalTokens;
+  }
+  return { inputTokens, outputTokens, totalTokens };
+};
+
 export const buildLangChainMessages = (messages: AgentMessage[]): BaseMessage[] =>
   messages.map((message) => {
     if (message.role === 'user') {
@@ -663,24 +681,10 @@ export async function* streamAgentResponse(
       );
     }
 
-    if (
-      prev &&
-      prev.inputTokens === inputTokens &&
-      prev.outputTokens === outputTokens &&
-      prev.totalTokens === totalTokens
-    ) {
-      return false;
-    }
-    usageByMsgKey.set(msgKey, { inputTokens, outputTokens, totalTokens });
-    let totalIn = 0;
-    let totalOut = 0;
-    let totalAll = 0;
-    for (const u of usageByMsgKey.values()) {
-      totalIn += u.inputTokens;
-      totalOut += u.outputTokens;
-      totalAll += u.totalTokens;
-    }
-    cumulativeUsage = { inputTokens: totalIn, outputTokens: totalOut, totalTokens: totalAll };
+    const recordedUsage = { inputTokens, outputTokens, totalTokens };
+    if (sameUsage(prev, recordedUsage)) return false;
+    usageByMsgKey.set(msgKey, recordedUsage);
+    cumulativeUsage = sumUsage(usageByMsgKey);
     return true;
   };
 
@@ -848,7 +852,7 @@ export async function* streamAgentResponse(
             hasSeenToolCallThisTurn = true;
             pendingToolCalls += toolCalls.length;
             for (const tc of toolCalls) {
-              const toolId = tc.id || `tool-${Date.now()}-${Math.random().toString(36).slice(2)}`;
+              const toolId = tc.id || `tool-${crypto.randomUUID()}`;
               if (!yieldedToolCalls.has(toolId)) {
                 yieldedToolCalls.add(toolId);
                 let parsedArgs: Record<string, any>;
@@ -1046,7 +1050,7 @@ export async function* streamAgentResponse(
     // Usage completeness affects what the UI may truthfully call a total, even
     // when the budget is disabled. A zero budget disables enforcement, not this
     // provider capability check.
-    const usageUnavailable = hasMissingStepUsage;
+    const usageUnavailable = tokenBudget > 0 && hasMissingStepUsage;
 
     yield {
       type: 'done',
@@ -1056,6 +1060,7 @@ export async function* streamAgentResponse(
           : undefined,
       ...(cumulativeUsage.totalTokens > 0 ? { usage: cumulativeUsage } : {}),
       ...(usageUnavailable ? { usageUnavailable: true } : {}),
+      ...(hasMissingStepUsage ? { usageIncomplete: true } : {}),
     };
   } catch (error) {
     if (options.signal?.aborted) {

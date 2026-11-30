@@ -55,7 +55,7 @@ export const RightPanel = () => {
         acc.outputTokens += msg.tokenUsage.outputTokens;
         acc.totalTokens += msg.tokenUsage.totalTokens;
       }
-      if (msg.usageUnavailable) {
+      if (msg.usageIncomplete) {
         acc.hasIncompleteUsage = true;
         acc.hasUnknownCost = true;
       }
@@ -458,7 +458,7 @@ export const RightPanel = () => {
                           )}
                           {message.tokenUsage &&
                             message.tokenUsage.totalTokens > 0 &&
-                            !message.usageUnavailable && (
+                            !message.usageIncomplete && (
                               <div
                                 data-testid="message-token-usage"
                                 title={t('chat:usage.turnBreakdown', {

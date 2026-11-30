@@ -349,7 +349,7 @@ export interface ChatMessage {
   /** Estimated USD cost for this response turn (null if pricing unknown, 0 for local models) */
   estimatedCostUsd?: number | null;
   /** True when one or more completed model steps omitted usage metadata. */
-  usageUnavailable?: boolean;
+  usageIncomplete?: boolean;
   toolCallId?: string;
   timestamp: number;
 }
@@ -416,6 +416,8 @@ export type AgentStreamChunk =
       usage?: TokenUsage;
       /** Set when a nonzero tokenBudget was configured but the provider omitted token usage metadata. */
       usageUnavailable?: boolean;
+      /** Set when any completed model step omitted usage metadata. */
+      usageIncomplete?: boolean;
     }
   | { type: 'cancelled' };
 

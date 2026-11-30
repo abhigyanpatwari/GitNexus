@@ -113,7 +113,7 @@ describe('streamAgentResponse limits and token tracking', () => {
     expect(chunks.at(-1)).toEqual({
       type: 'done',
       historyMessages: undefined,
-      usageUnavailable: true,
+      usageIncomplete: true,
     });
   });
 
@@ -369,7 +369,7 @@ describe('streamAgentResponse limits and token tracking', () => {
     expect(userController.signal.aborted).toBe(false);
     expect(chunks).toEqual([
       { type: 'reasoning', reasoning: 'Response without provider token metadata' },
-      { type: 'done', historyMessages: undefined, usageUnavailable: true },
+      { type: 'done', historyMessages: undefined, usageUnavailable: true, usageIncomplete: true },
     ]);
   });
 
@@ -859,6 +859,7 @@ describe('streamAgentResponse limits and token tracking', () => {
         totalTokens: 50,
       },
       usageUnavailable: true,
+      usageIncomplete: true,
     });
   });
 
@@ -882,7 +883,7 @@ describe('streamAgentResponse limits and token tracking', () => {
 
     expect(chunks.find((chunk) => chunk.type === 'done')).toMatchObject({
       usage: { totalTokens: 10 },
-      usageUnavailable: true,
+      usageIncomplete: true,
     });
   });
 });
