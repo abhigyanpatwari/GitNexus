@@ -1,0 +1,29 @@
+gitnexus/src/core/lbug/pool-adapter.ts
+  s_49b0db064966f4::t_78516dec55924f 1036-1037
+gitnexus/test/unit/read-pool-remedy-classification.test.ts
+  s_fcc04e29889be7::t_da01338de185c9 215-240
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "28c3d52ffb69591df4641862bc3944477fc9b550",
+  "prompts": {},
+  "sessions": {
+    "s_49b0db064966f4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a0d397-6e31-7cc0-883c-144c09687cea",
+        "model": "unknown"
+      },
+      "human_author": "Abhinav Pandey <abhinavpandey1230@gmail.com>"
+    },
+    "s_fcc04e29889be7": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a22c58-7122-73d2-b101-52539187ea2c",
+        "model": "unknown"
+      },
+      "human_author": "Abhinav Pandey <abhinavpandey1230@gmail.com>"
+    }
+  }
+}
