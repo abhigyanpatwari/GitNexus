@@ -134,6 +134,27 @@ const noOtherClass = Object.fromEntries(
   Object.keys(otherClasses(new Error('x'))).map((key) => [key, false]),
 );
 
+describe('busy diagnostics from native wrappers', () => {
+  it('keeps ordinary callback objects out of the database retry path', () => {
+    expect(isDbBusyError({ message: 'Could not set lock' })).toBe(false);
+    expect(isDbBusyError({ message: 'disk full' })).toBe(false);
+    expect(isDbBusyError(Object.assign(Object.create(null), { message: 'busy' }))).toBe(false);
+  });
+
+  it('honors custom coercion before a conflicting structured message', () => {
+    const wrapper = {
+      message: 'filesystem busy',
+      toString: () => 'could not set lock',
+      [Symbol.toPrimitive]: (hint: string) => (hint === 'string' ? 'disk full' : 'busy'),
+    };
+    expect(isDbBusyError(wrapper)).toBe(false);
+    expect(isDbBusyError({ ...wrapper, [Symbol.toPrimitive]: undefined })).toBe(true);
+    expect(isDbBusyError({ message: 'busy', toString: () => 'disk full' })).toBe(false);
+    expect(isDbBusyError({ toString: () => ({}), valueOf: () => 'busy' })).toBe(true);
+    expect(isDbBusyError({ [Symbol.toPrimitive]: 7, toString: () => 'busy' })).toBe(false);
+  });
+});
+
 describe('reader buffer-pool remedy keeps the error class', () => {
   let tmpDir: string;
   let dbPath: string;
@@ -252,6 +273,38 @@ describe('reader buffer-pool remedy keeps the error class', () => {
     },
   );
 
+  it('does not retry a pooled open when native string conversion is invalid', async () => {
+    const native = { [Symbol.toPrimitive]: 7, toString: () => 'Could not set lock' };
+    createDb.mockImplementationOnce(() => {
+      throw native;
+    });
+
+    await expect(initLbug('structured-open', dbPath)).rejects.toThrow('LadybugDB unavailable');
+    expect(createDb).toHaveBeenCalledTimes(1);
+  });
+
+  it('reports a pooled open failure when the native Error has a non-string message', async () => {
+    const toString = vi.fn(() => 'Could not set lock');
+    const native = Object.assign(new Error('native'), { message: { toString } });
+    createDb.mockImplementationOnce(() => {
+      throw native;
+    });
+
+    await expect(initLbug('structured-open', dbPath)).rejects.toThrow('LadybugDB unavailable');
+    expect(createDb).toHaveBeenCalledTimes(1);
+    expect(toString).not.toHaveBeenCalled();
+  });
+
+  it('retries a pooled open when ordinary string conversion supplies a lock message', async () => {
+    const native = { toString: () => ({}), valueOf: () => 'Could not set lock' };
+    createDb.mockImplementationOnce(() => {
+      throw native;
+    });
+
+    await expect(initLbug('structured-open', dbPath)).resolves.toBe(true);
+    expect(createDb).toHaveBeenCalledTimes(2);
+  });
+
   it('recognizes a pooled open error without a prototype', async () => {
     const native = Object.assign(Object.create(null), { message: ENGINE_TEXT });
     createDb.mockImplementation(() => {
@@ -336,6 +389,49 @@ describe('reader buffer-pool remedy keeps the error class', () => {
     execute.mockRejectedValueOnce(native);
     await expect(executeParameterized('vector-lane', 'RETURN 1', {})).rejects.toBe(native);
   });
+  describe('preserve operation retry behavior', () => {
+    it('does not replay a writable callback after an unformattable failure', async () => {
+      const native = { [Symbol.toPrimitive]: 7, toString: () => 'busy' };
+      const operation = vi.fn().mockRejectedValueOnce(native).mockResolvedValueOnce('replayed');
+      await expect(withLbugDb(dbPath, operation)).rejects.toBe(native);
+      expect(operation).toHaveBeenCalledTimes(1);
+    });
+    it.each([undefined, 7, 'busy'])(
+      'preserves the original error when a non-string message has a toLowerCase method (%s)',
+      async (value) => {
+        const toLowerCase = vi.fn(() => value);
+        const native = Object.assign(new Error('native'), { message: { toLowerCase } });
+        const operation = vi.fn().mockRejectedValueOnce(native).mockResolvedValueOnce('replayed');
+        const result = await withLbugDb(dbPath, operation).catch((error: unknown) => error);
+        expect(result).toBe(native);
+        expect(operation).toHaveBeenCalledTimes(1);
+        expect(toLowerCase).not.toHaveBeenCalled();
+      },
+    );
+
+    it('does not derive a writable retry from a structured Error message formatter', async () => {
+      const toString = vi.fn(() => 'busy');
+      const native = Object.assign(new Error('native'), { message: { toString } });
+      const operation = vi.fn().mockRejectedValueOnce(native).mockResolvedValueOnce('replayed');
+      const result = await withLbugDb(dbPath, operation).catch((error: unknown) => error);
+      expect(result).toBe(native);
+      expect(operation).toHaveBeenCalledTimes(1);
+      expect(toString).not.toHaveBeenCalled();
+    });
+
+    it('recognizes a boxed string message from a native error', () => {
+      const native = Object.assign(new Error(), { message: Object('already in use') });
+      expect(isDbBusyError(native)).toBe(true);
+    });
+
+    it('retries a real lock diagnostic supplied by the ordinary string fallback', async () => {
+      const native = { toString: () => ({}), valueOf: () => 'could not set lock' };
+      const operation = vi.fn().mockRejectedValueOnce(native).mockResolvedValueOnce('recovered');
+      await expect(withLbugDb(dbPath, operation)).resolves.toBe('recovered');
+      expect(operation).toHaveBeenCalledTimes(2);
+    });
+  });
+
   describe('withLbugDb (serve REST reads)', () => {
     const fail = (err: unknown) => async () => {
       throw err;
