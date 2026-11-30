@@ -1,0 +1,1242 @@
+.devcontainer/Dockerfile
+  h_1bd610b620f0d7 30-31,63,65,67-68,93-124
+.devcontainer/README.md
+  h_1bd610b620f0d7 321-322,327-332
+.devcontainer/build-ca.sh
+  h_1bd610b620f0d7 1-10
+.devcontainer/dependencies.cjs
+  h_1bd610b620f0d7 53-55,83-96,104-115,136
+.devcontainer/dependencies.test.cjs
+  h_1bd610b620f0d7 83-107,224-244,259,265,267-268,270-272,283-284,289-291
+.devcontainer/devcontainer.json
+  h_1bd610b620f0d7 15-20,22-23
+.github/scripts/changed-coverage.cjs
+  h_1bd610b620f0d7 1-178
+.github/scripts/check-workflow-concurrency.py
+  h_1bd610b620f0d7 16,19,21-22,38-42,124-142,172-174
+.github/scripts/ci-plan.cjs
+  h_1bd610b620f0d7 4,16-20,30,34,71-72,167-168,176,178-179
+.github/workflows/ci-tests.yml
+  h_1bd610b620f0d7 18-26,30,39,46-47,53,56,59,63-69,72-73,544,554-555,559,561,567-568,616-620,623,628-637,641-645,704-706,708,712-735
+.github/workflows/ci.yml
+  h_1bd610b620f0d7 28,63-67,163,166,169-171,177,194,201-202,217-304
+.github/workflows/codeql.yml
+  h_1bd610b620f0d7 6-7
+.github/workflows/java-static-analysis.yml
+  h_1bd610b620f0d7 1,5-14,17-18,20,29-30,33-38,41-62
+.github/workflows/publish.yml
+  h_1bd610b620f0d7 257
+.sonarcloud.properties
+  h_1bd610b620f0d7 1-6
+ARCHITECTURE.md
+  h_1bd610b620f0d7 536,620,656,658-659
+CONTRIBUTING.md
+  h_1bd610b620f0d7 153-232,242
+TESTING.md
+  h_1bd610b620f0d7 26,28,54-59,91,100-101,106-118,182,184,187-191,193,199,205
+eval/tests/test_workflow_bench.py
+  h_1bd610b620f0d7 423,426-427
+gitnexus-shared/src/index.ts
+  h_1bd610b620f0d7 18
+gitnexus-shared/src/lbug/cypher-escape.ts
+  h_1bd610b620f0d7 7,19
+gitnexus-shared/src/mro-strategy.ts
+  h_1bd610b620f0d7 7-11,45
+gitnexus-shared/src/scope-resolution/name-claims.ts
+  h_1bd610b620f0d7 183-195,198-207,215,318-320,323
+gitnexus-shared/src/scope-resolution/reference-site.ts
+  h_1bd610b620f0d7 79-80,115-117
+gitnexus-shared/src/scope-resolution/symbol-definition.ts
+  h_1bd610b620f0d7 58-59,77-80,88-89
+gitnexus-shared/src/scope-resolution/types.ts
+  h_1bd610b620f0d7 26,764-765
+gitnexus-web/src/components/ProcessesPanel.tsx
+  h_1bd610b620f0d7 9,115,141-142,188,210-211,279
+gitnexus-web/src/components/RepoAnalyzer.tsx
+  h_1bd610b620f0d7 22,244,322,386,670-705
+gitnexus-web/src/components/SettingsPanel.tsx
+  h_1bd610b620f0d7 571,601
+gitnexus-web/src/core/llm/agent.ts
+  h_1bd610b620f0d7 50,174-176,227-229,253-257,399,543,548-551,716
+gitnexus-web/src/core/llm/settings-service.ts
+  h_1bd610b620f0d7 48-57,69-84,464,466
+gitnexus-web/src/core/llm/tools.ts
+  h_1bd610b620f0d7 19,31,612,674,680,725,730,780,786,792,916,926,1012-1015,1042,1059,1078,1095,1111,1119,1139,1166,1188,1352,1379
+gitnexus-web/src/core/llm/types.ts
+  h_1bd610b620f0d7 125,134,241,254
+gitnexus-web/src/hooks/useAppState.tsx
+  h_1bd610b620f0d7 52,694
+gitnexus-web/src/lib/debug.test.ts
+  h_1bd610b620f0d7 1-2,4-8,10-12,14,16-17,20-28
+gitnexus-web/src/lib/debug.ts
+  h_1bd610b620f0d7 1-18
+gitnexus-web/src/locales/en/onboarding.json
+  h_1bd610b620f0d7 62-64
+gitnexus-web/src/locales/en/settings.json
+  h_1bd610b620f0d7 51,58
+gitnexus-web/src/locales/zh-CN/onboarding.json
+  h_1bd610b620f0d7 62-64
+gitnexus-web/src/locales/zh-CN/settings.json
+  h_1bd610b620f0d7 51,58
+gitnexus-web/test/unit/agent-retired-defaults.test.ts
+  h_1bd610b620f0d7 1-45
+gitnexus-web/test/unit/impact-tool.test.ts
+  h_1bd610b620f0d7 2,376-467
+gitnexus-web/test/unit/processes-panel.test.tsx
+  h_1bd610b620f0d7 1-107
+gitnexus-web/test/unit/repo-analyzer-branch.test.tsx
+  h_1bd610b620f0d7 1-117
+gitnexus-web/test/unit/repo-analyzer-upload-race.test.tsx
+  h_1bd610b620f0d7 97,116,199
+gitnexus-web/test/unit/settings-service.test.ts
+  h_1bd610b620f0d7 14,96-129,252
+gitnexus/README.md
+  h_1bd610b620f0d7 94-107,609-612,734-788,810-836,964-969
+gitnexus/bench/file-result-reuse/baseline.json
+  h_1bd610b620f0d7 4-418,502-585
+gitnexus/bench/file-result-reuse/benchmark.js
+  h_1bd610b620f0d7 366,368-371,376-380
+gitnexus/bench/lexical-lookup/corpus-fingerprint.mjs
+  h_1bd610b620f0d7 1-22
+gitnexus/bench/lexical-lookup/measure.mjs
+  h_1bd610b620f0d7 13,58-62
+gitnexus/bench/lexical-lookup/reference-migration.mjs
+  h_1bd610b620f0d7 10,45,48-51,124
+gitnexus/bench/lib/expected-reference-additions.json
+  h_1bd610b620f0d7 3,14,28-103
+gitnexus/bench/lib/reference-additions.mjs
+  h_1bd610b620f0d7 14-29
+gitnexus/bench/method-declaration-facts/baseline.json
+  h_1bd610b620f0d7 300,310,320
+gitnexus/bench/receiver-resolution/BASELINE.md
+  h_1bd610b620f0d7 1582-1589
+gitnexus/bench/scope-capture/baselines.json
+  h_1bd610b620f0d7 78-80,266,268-272,296-297
+gitnexus/bench/scope-resolution/wildcard-java.mts
+  h_1bd610b620f0d7 144-150,154
+gitnexus/bench/typescript-ingestion/README.md
+  h_1bd610b620f0d7 26-31
+gitnexus/bench/typescript-ingestion/baseline.json
+  h_1bd610b620f0d7 12-13,16-20,30-31,34-38,48-49,52-56
+gitnexus/bench/typescript-ingestion/measure.mjs
+  h_1bd610b620f0d7 45,49-50,54
+gitnexus/bench/v8-sidecar/check.mjs
+  h_1bd610b620f0d7 5-8,59
+gitnexus/package-lock.json
+  h_1bd610b620f0d7 27,48,91,2717-2719,6064-6066
+gitnexus/package.json
+  h_1bd610b620f0d7 58,91,112,163
+gitnexus/scripts/build.js
+  h_1bd610b620f0d7 13,139-196
+gitnexus/scripts/cross-platform-tests.ts
+  h_1bd610b620f0d7 259,264
+gitnexus/scripts/test-completeness.ts
+  h_1bd610b620f0d7 1,3,191-212
+gitnexus/scripts/worker-bundle-inputs.js
+  h_1bd610b620f0d7 1-16
+gitnexus/src/core/analysis-resource-budget.ts
+  h_1bd610b620f0d7 3,110,146
+gitnexus/src/core/augmentation/engine.ts
+  h_1bd610b620f0d7 26
+gitnexus/src/core/embeddings/embedding-pipeline.ts
+  h_1bd610b620f0d7 55
+gitnexus/src/core/incremental/subgraph-extract.ts
+  h_1bd610b620f0d7 129-130
+gitnexus/src/core/ingestion/class-extractors/configs/typescript-javascript.ts
+  h_1bd610b620f0d7 5,10-101,114-115,124-125,129-159,163,169,172-178,189-190,208,211-218
+gitnexus/src/core/ingestion/file-parse-context.ts
+  h_1bd610b620f0d7 1-12
+gitnexus/src/core/ingestion/heritage-substitutions.ts
+  h_1bd610b620f0d7 1-419
+gitnexus/src/core/ingestion/language-provider.ts
+  h_1bd610b620f0d7 533-534,539,619-634,1133
+gitnexus/src/core/ingestion/languages/cpp/captures.ts
+  h_1bd610b620f0d7 10,161-228,317-326
+gitnexus/src/core/ingestion/languages/csharp.ts
+  h_1bd610b620f0d7 10,162
+gitnexus/src/core/ingestion/languages/csharp/arity-metadata.ts
+  h_1bd610b620f0d7 22,25-27,29,35-49,56-60,64-74,85
+gitnexus/src/core/ingestion/languages/csharp/captures.ts
+  h_1bd610b620f0d7 27-28,190-201,221-227,393,472,495
+gitnexus/src/core/ingestion/languages/csharp/heritage-type-shape.ts
+  h_1bd610b620f0d7 1-267
+gitnexus/src/core/ingestion/languages/csharp/identifiers.ts
+  h_1bd610b620f0d7 12-49
+gitnexus/src/core/ingestion/languages/csharp/nullable-heritage.ts
+  h_1bd610b620f0d7 1-343
+gitnexus/src/core/ingestion/languages/csharp/qualified-type-names.ts
+  h_1bd610b620f0d7 13-15,70-163
+gitnexus/src/core/ingestion/languages/csharp/scope-resolver.ts
+  h_1bd610b620f0d7 17-23,29-37,118-125,226-227,268
+gitnexus/src/core/ingestion/languages/csharp/tuple-overrides.ts
+  h_1bd610b620f0d7 1-160
+gitnexus/src/core/ingestion/languages/dart/arity-metadata.ts
+  h_1bd610b620f0d7 13,15,22,32,41-48,50
+gitnexus/src/core/ingestion/languages/dart/captures.ts
+  h_1bd610b620f0d7 1258-1264
+gitnexus/src/core/ingestion/languages/dart/nullable-heritage.ts
+  h_1bd610b620f0d7 1-27
+gitnexus/src/core/ingestion/languages/dart/scope-resolver.ts
+  h_1bd610b620f0d7 29,213-217
+gitnexus/src/core/ingestion/languages/javascript/captures.ts
+  h_1bd610b620f0d7 32-36,38,51,69,730-731,745,762-764,820,833,838-843,860-875,1145-1152,1160
+gitnexus/src/core/ingestion/languages/javascript/numeric-properties.ts
+  h_1bd610b620f0d7 1-47
+gitnexus/src/core/ingestion/languages/javascript/parse-context.ts
+  h_1bd610b620f0d7 1-24
+gitnexus/src/core/ingestion/languages/javascript/query.ts
+  h_1bd610b620f0d7 50,108-110,118-120,779-783
+gitnexus/src/core/ingestion/languages/javascript/scope-resolver.ts
+  h_1bd610b620f0d7 43,49,54-57,60,63,69-75,92-95
+gitnexus/src/core/ingestion/languages/kotlin/arity-metadata.ts
+  h_1bd610b620f0d7 1,10,23-29,31
+gitnexus/src/core/ingestion/languages/kotlin/captures.ts
+  h_1bd610b620f0d7 458-464
+gitnexus/src/core/ingestion/languages/kotlin/nullable-heritage.ts
+  h_1bd610b620f0d7 1-80
+gitnexus/src/core/ingestion/languages/kotlin/scope-resolver.ts
+  h_1bd610b620f0d7 1,79-84
+gitnexus/src/core/ingestion/languages/python/type-imports.ts
+  h_1bd610b620f0d7 267
+gitnexus/src/core/ingestion/languages/rust/captures.ts
+  h_1bd610b620f0d7 62-65,235-248,302-305
+gitnexus/src/core/ingestion/languages/typescript.ts
+  h_1bd610b620f0d7 12-13,16,20,88,108,165-174,205-212,237-239,284,287-289,335-338,547-548,554-560,562,565,664,668,671
+gitnexus/src/core/ingestion/languages/typescript/argument-evidence.ts
+  h_1bd610b620f0d7 1-197
+gitnexus/src/core/ingestion/languages/typescript/arity-metadata.ts
+  h_1bd610b620f0d7 54,62,65-77,82,89-90,115-117
+gitnexus/src/core/ingestion/languages/typescript/call-arguments.ts
+  h_1bd610b620f0d7 1-834
+gitnexus/src/core/ingestion/languages/typescript/captures.ts
+  h_1bd610b620f0d7 29-31,33,41-46,51-57,62-63,75,83-124,474,477-492,506-548,716-727,772,794-800,838-859,874-880,898-952,986-1006,1012-1049,1051,1081-1082,1099-1101,1110,1112,1170-1176,1178-1181,1183-1198,1203-1218,1320,1327,1329-1331,1346,1365-1370
+gitnexus/src/core/ingestion/languages/typescript/cjs-export-assignment.ts
+  h_1bd610b620f0d7 183-189,207-208
+gitnexus/src/core/ingestion/languages/typescript/cjs-export-receiver.ts
+  h_1bd610b620f0d7 5,22
+gitnexus/src/core/ingestion/languages/typescript/cjs-module-exports.ts
+  h_1bd610b620f0d7 19-26,28-32,155-542,560,562,590-594,602-612,622,624-625
+gitnexus/src/core/ingestion/languages/typescript/class-identity.ts
+  h_1bd610b620f0d7 2-6,8-29,33,37-43,51,57-65,67
+gitnexus/src/core/ingestion/languages/typescript/default-factory.ts
+  h_1bd610b620f0d7 1-252
+gitnexus/src/core/ingestion/languages/typescript/enum-arguments.ts
+  h_1bd610b620f0d7 1-233
+gitnexus/src/core/ingestion/languages/typescript/file-private-exports.ts
+  h_1bd610b620f0d7 5,25-30
+gitnexus/src/core/ingestion/languages/typescript/function-overloads.ts
+  h_1bd610b620f0d7 1-62
+gitnexus/src/core/ingestion/languages/typescript/global-declarations.ts
+  h_1bd610b620f0d7 1-574
+gitnexus/src/core/ingestion/languages/typescript/identifiers.ts
+  h_1bd610b620f0d7 1-3,9-92
+gitnexus/src/core/ingestion/languages/typescript/interface-method-ids.ts
+  h_1bd610b620f0d7 1-124
+gitnexus/src/core/ingestion/languages/typescript/interpret.ts
+  h_1bd610b620f0d7 18,315-323,381
+gitnexus/src/core/ingestion/languages/typescript/local-loaders.ts
+  h_1bd610b620f0d7 10-15,17-22,51,57,59-60,89-93,95,99,218,221-225,295,302-305,307-309,314-517,521-537,539-540,543-547,549-558,562-574,591-601,622-645,651,687-724,734-737,771,831-838,848,852,858-863,927-944,961,966,969,980-982,986-1008,1061,1064-1070,1074-1088,1091-1096,1171-1204,1298-1299
+gitnexus/src/core/ingestion/languages/typescript/module-exports.ts
+  h_1bd610b620f0d7 3,5-8,13-97,105-112,115
+gitnexus/src/core/ingestion/languages/typescript/module-kind.ts
+  h_1bd610b620f0d7 1,3,6-10,14-76,85-261,264-266,269
+gitnexus/src/core/ingestion/languages/typescript/query.ts
+  h_1bd610b620f0d7 55,83-120,150-158,161,187,190-191,207-212,238-239,248-250,374-375,396,407,433,444,583-585,589-591,595-597,614-619,658,698-707,718,720,735,763,795-796,844,862-870,1149-1150,1153-1154,1157,1159,1225,1272-1277,1296,1398-1404
+gitnexus/src/core/ingestion/languages/typescript/range-bindings.ts
+  h_1bd610b620f0d7 1-76
+gitnexus/src/core/ingestion/languages/typescript/scope-resolver.ts
+  h_1bd610b620f0d7 15,18-22,24-25,28-36,44,49-53,103,106,112-137,144,164-166,179
+gitnexus/src/core/ingestion/languages/typescript/simple-hooks.ts
+  h_1bd610b620f0d7 49-51
+gitnexus/src/core/ingestion/languages/typescript/tsconfig.ts
+  h_1bd610b620f0d7 51-61,68-71,74-75,91-122,124,132-136,152-164,166-172,174,188-199,214-218,221-227,241,260,263-270,274-284,311-324,328-334,340,343,345-346
+gitnexus/src/core/ingestion/languages/typescript/unbound-callables.ts
+  h_1bd610b620f0d7 2-87
+gitnexus/src/core/ingestion/languages/typescript/union-receiver.ts
+  h_1bd610b620f0d7 1-124
+gitnexus/src/core/ingestion/languages/typescript/workspace-packages.ts
+  h_1bd610b620f0d7 19-27,70-71,77-160,344,575-588,620-649,651,655-680,698-738,751-762,765-777,782
+gitnexus/src/core/ingestion/languages/vue.ts
+  h_1bd610b620f0d7 29,95,101
+gitnexus/src/core/ingestion/languages/vue/scope-resolver.ts
+  h_1bd610b620f0d7 57,115,235-254,261,275,305
+gitnexus/src/core/ingestion/method-extractors/configs/dart.ts
+  h_1bd610b620f0d7 175-180,218-222,240-244,246-255,258-262,264-267,269-271,273-282,284-290,293-300
+gitnexus/src/core/ingestion/method-extractors/generic.ts
+  h_1bd610b620f0d7 240-242
+gitnexus/src/core/ingestion/method-types.ts
+  h_1bd610b620f0d7 98-99
+gitnexus/src/core/ingestion/model/resolve.ts
+  h_1bd610b620f0d7 39-60
+gitnexus/src/core/ingestion/mro-processor.ts
+  h_1bd610b620f0d7 22,25-26,28,198-200,202-224,226-249,251-271,273-301,303-316,318-324,326-332,334-338,340-345,347-374,376-393,395-397,399-408,410-455,457-489,491-515,517-534,536-544,546-547,549-568,572-579,581-595,598,606,629,634,653-661,680,690-691,695,700-705,720-725,752,754,756-759,765-773,787-789,818-820,874-877,879,920-924,929,1000-1004,1009
+gitnexus/src/core/ingestion/parsing-processor.ts
+  h_1bd610b620f0d7 386
+gitnexus/src/core/ingestion/pipeline-phases/mro.ts
+  h_1bd610b620f0d7 15,44-51
+gitnexus/src/core/ingestion/pipeline-phases/parse-impl.ts
+  h_1bd610b620f0d7 121-125,483,683-684,833,1299,1302-1314,1332,2016
+gitnexus/src/core/ingestion/pipeline-phases/parse.ts
+  h_1bd610b620f0d7 81
+gitnexus/src/core/ingestion/pipeline.ts
+  h_1bd610b620f0d7 27,63-64,470,477,539
+gitnexus/src/core/ingestion/resolve-references.ts
+  h_1bd610b620f0d7 41,57,80,102,122-158,204-205,228-236,240-242,248-251,254-256
+gitnexus/src/core/ingestion/scope-extractor-bridge.ts
+  h_1bd610b620f0d7 48-50,69-71
+gitnexus/src/core/ingestion/scope-extractor.ts
+  h_1bd610b620f0d7 178,373,434,527,577,585,753-758,782,794,798,806,1404,1479-1481,1518,1972,1975,1978,1998,2017,2030
+gitnexus/src/core/ingestion/scope-resolution/contract/scope-resolver.ts
+  h_1bd610b620f0d7 333-343,578-585,1256-1260,1811-1820,1834-1835,1870,1882-1884,2038-2070
+gitnexus/src/core/ingestion/scope-resolution/graph-bridge/ids.ts
+  h_1bd610b620f0d7 57-75,271,293,320,512,532,534
+gitnexus/src/core/ingestion/scope-resolution/graph-bridge/references-to-edges.ts
+  h_1bd610b620f0d7 21,124-139,193-194,200
+gitnexus/src/core/ingestion/scope-resolution/passes/callable-value-flow.ts
+  h_1bd610b620f0d7 1446-1466,1476,1490-1518
+gitnexus/src/core/ingestion/scope-resolution/passes/compound-receiver.ts
+  h_1bd610b620f0d7 23,68,86-88,91,93,365-375
+gitnexus/src/core/ingestion/scope-resolution/passes/free-call-fallback.ts
+  h_1bd610b620f0d7 20,36,285-299,302,362,378-422,465,1007-1013,1065-1071
+gitnexus/src/core/ingestion/scope-resolution/passes/receiver-bound-calls.ts
+  h_1bd610b620f0d7 63,238,242,264-265,715-718,785-786,1187-1190,1269-1273,1556,1683-1684,2645-2664,2666-2675,2710-2717,2770,2779-2794,3244,3246,3248-3249,3251-3261,3345,3382-3389,4279-4281,4286-4290,4292-4294,4302,4306-4315,4317-4320,4326
+gitnexus/src/core/ingestion/scope-resolution/pipeline/phase.ts
+  h_1bd610b620f0d7 56,58,243,525-526,705
+gitnexus/src/core/ingestion/scope-resolution/pipeline/run.ts
+  h_1bd610b620f0d7 27-40,124,127,131,440-478,487-490,496-511,550-552,554-556,575-579,581-584,591-611,697,1001-1005,1015,1262-1264,1276-1283,1286-1287,1290-1293,1393-1502,1561-1582,1641,1747-1749,1769,1802,1909-1912,1923,1935,1963-1967,1969-1970,1972
+gitnexus/src/core/ingestion/scope-resolution/scope/published-namespace-member.ts
+  h_1bd610b620f0d7 1-254
+gitnexus/src/core/ingestion/scope-resolution/scope/walkers.ts
+  h_1bd610b620f0d7 873-876,944-945,2261
+gitnexus/src/core/ingestion/tree-sitter-queries.ts
+  h_1bd610b620f0d7 17,20-26,34-36,46-49,104-109,121,126,138,144,150,156,413,793,809-811,819,824,1156
+gitnexus/src/core/ingestion/ts-js-export-marker.ts
+  h_1bd610b620f0d7 37,39,46-55,64-65,273-298,306-307,317,326,334-335,346,351-363,378,463,484-486,495,500,507-516,523-537
+gitnexus/src/core/ingestion/ts-js-hoc-utils.ts
+  h_1bd610b620f0d7 3-5,70-145,171-187
+gitnexus/src/core/ingestion/utils/ast-helpers.ts
+  h_1bd610b620f0d7 13-17,21-32,193-194,257,261-270,288,290-296,298,1025,1092,1129
+gitnexus/src/core/ingestion/utils/call-analysis.ts
+  h_1bd610b620f0d7 652-654,656,666,677-678,680-682,749,774-778
+gitnexus/src/core/ingestion/utils/effective-ram.ts
+  h_1bd610b620f0d7 2,72-73,82-98,106,126-143
+gitnexus/src/core/ingestion/utils/receiver-chain-captures.ts
+  h_1bd610b620f0d7 58,64
+gitnexus/src/core/ingestion/utils/template-arguments.ts
+  h_1bd610b620f0d7 2,89,104,127,130,132-133,264
+gitnexus/src/core/ingestion/utils/type-parameters.ts
+  h_1bd610b620f0d7 59-61,63-68,70,73-75,77-78,80-89,130-131,134-135,138,140-142,165,167-168,188-337
+gitnexus/src/core/ingestion/workers/parse-worker.ts
+  h_1bd610b620f0d7 115,553,555,557,561,1099,1663,1702,1709-1716,2184,2296-2297,2299-2301,2303-2305,2577-2578,2977-2979,3349,3353,3371
+gitnexus/src/core/ingestion/workers/worker-entry.ts
+  h_1bd610b620f0d7 1-2,6-30,34-38
+gitnexus/src/core/ingestion/workers/worker-pool.ts
+  h_1bd610b620f0d7 9,25,49,74-77,88,90,98
+gitnexus/src/core/lbug/csv-generator.ts
+  h_1bd610b620f0d7 719-720
+gitnexus/src/core/lbug/extension-loader.ts
+  h_1bd610b620f0d7 4
+gitnexus/src/core/lbug/lbug-adapter.ts
+  h_1bd610b620f0d7 11-12,3663-3686,3690
+gitnexus/src/core/lbug/legacy-vector-export.ts
+  h_1bd610b620f0d7 7
+gitnexus/src/core/lbug/native-check.ts
+  h_1bd610b620f0d7 5,284-288,297,419-491
+gitnexus/src/core/lbug/vector-store.ts
+  h_1bd610b620f0d7 867,869
+gitnexus/src/core/parse-cache-identity.ts
+  h_1bd610b620f0d7 51,57
+gitnexus/src/core/run-analyze.ts
+  h_1bd610b620f0d7 96,119,3846,3854-3858,3921-3924,4455-4483,5000-5002,6254-6256
+gitnexus/src/core/search/hybrid-search.ts
+  h_1bd610b620f0d7 82,84-96
+gitnexus/src/core/vendor-root.ts
+  h_1bd610b620f0d7 4-5,7-11
+gitnexus/src/storage/embedding-job-journal.ts
+  h_1bd610b620f0d7 64-74,189-195,342,364,383-388
+gitnexus/src/storage/file-hash.ts
+  h_1bd610b620f0d7 77,96-99,102,108-109
+gitnexus/src/storage/parse-cache.ts
+  h_1bd610b620f0d7 607,609-610
+gitnexus/src/storage/repo-meta.ts
+  h_1bd610b620f0d7 449-450
+gitnexus/src/types/pipeline.ts
+  h_1bd610b620f0d7 13-14
+gitnexus/test/fixtures/compiler-conformance/typescript-ambient-factory/index.ts
+  h_1bd610b620f0d7 1-7
+gitnexus/test/fixtures/compiler-conformance/typescript-ambient-module-exports/ambient.ts
+  h_1bd610b620f0d7 1-3
+gitnexus/test/fixtures/compiler-conformance/typescript-ambient-module-exports/external.d.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-ambient-module-exports/use.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-ambient-shadow/ambient-global-use.ts
+  h_1bd610b620f0d7 1-3
+gitnexus/test/fixtures/compiler-conformance/typescript-ambient-shadow/ambient.d.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-ambient-shadow/global-use.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-ambient-shadow/global.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-ambient-shadow/shadow-global.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-ambient-shadow/side.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-anonymous-default-class/base.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-anonymous-default-class/use.ts
+  h_1bd610b620f0d7 1-5
+gitnexus/test/fixtures/compiler-conformance/typescript-anonymous-generic-signatures/index.ts
+  h_1bd610b620f0d7 1-8
+gitnexus/test/fixtures/compiler-conformance/typescript-async-generators/src/coach.ts
+  h_1bd610b620f0d7 1-7
+gitnexus/test/fixtures/compiler-conformance/typescript-bindings/contracts.ts
+  h_1bd610b620f0d7 1-15
+gitnexus/test/fixtures/compiler-conformance/typescript-bindings/entry.ts
+  h_1bd610b620f0d7 1-15
+gitnexus/test/fixtures/compiler-conformance/typescript-bindings/tsconfig.json
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-block-shadowing/body.ts
+  h_1bd610b620f0d7 1-5
+gitnexus/test/fixtures/compiler-conformance/typescript-block-shadowing/box.ts
+  h_1bd610b620f0d7 1-10
+gitnexus/test/fixtures/compiler-conformance/typescript-block-shadowing/pick.ts
+  h_1bd610b620f0d7 1-7
+gitnexus/test/fixtures/compiler-conformance/typescript-block-shadowing/recv.ts
+  h_1bd610b620f0d7 1-6
+gitnexus/test/fixtures/compiler-conformance/typescript-callback-assignment/index.ts
+  h_1bd610b620f0d7 1-17
+gitnexus/test/fixtures/compiler-conformance/typescript-callback-return-types/index.ts
+  h_1bd610b620f0d7 1-6
+gitnexus/test/fixtures/compiler-conformance/typescript-composite-heritage/comments.ts
+  h_1bd610b620f0d7 1-16
+gitnexus/test/fixtures/compiler-conformance/typescript-composite-heritage/index.ts
+  h_1bd610b620f0d7 1-33
+gitnexus/test/fixtures/compiler-conformance/typescript-composite-heritage/keys.ts
+  h_1bd610b620f0d7 1-18
+gitnexus/test/fixtures/compiler-conformance/typescript-conditional-callback-arguments/index.ts
+  h_1bd610b620f0d7 1-7
+gitnexus/test/fixtures/compiler-conformance/typescript-constructor-callback/index.ts
+  h_1bd610b620f0d7 1-12
+gitnexus/test/fixtures/compiler-conformance/typescript-constructor-shadow/constructor.ts
+  h_1bd610b620f0d7 1-12
+gitnexus/test/fixtures/compiler-conformance/typescript-default-import/src/Client.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-default-import/src/Ghost.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-default-import/src/Other.tsx
+  h_1bd610b620f0d7 1-10
+gitnexus/test/fixtures/compiler-conformance/typescript-default-import/src/Parent.tsx
+  h_1bd610b620f0d7 1-7
+gitnexus/test/fixtures/compiler-conformance/typescript-default-import/src/UseRoute.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-default-import/src/ViaAlias.tsx
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-default-import/src/ViaDefault.tsx
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-default-import/src/c/Child.tsx
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-default-import/src/c/Named.tsx
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-default-import/src/c/Widget.tsx
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-default-import/src/c/arrow.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-default-import/src/c/helper.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-default-import/src/c/plain.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-default-import/src/lib/index.ts
+  h_1bd610b620f0d7 1-3
+gitnexus/test/fixtures/compiler-conformance/typescript-default-import/src/route.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-default-import/src/ui/alias.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-default-import/src/ui/index.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-deferred-factory-write/after.ts
+  h_1bd610b620f0d7 1-10
+gitnexus/test/fixtures/compiler-conformance/typescript-deferred-factory-write/index.ts
+  h_1bd610b620f0d7 1-8
+gitnexus/test/fixtures/compiler-conformance/typescript-deferred-factory-write/use.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-esm-js-extension/src/utils.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-esm-js-extension/tsconfig.json
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-factory-writes/consumer.ts
+  h_1bd610b620f0d7 1-3
+gitnexus/test/fixtures/compiler-conformance/typescript-factory-writes/factory.ts
+  h_1bd610b620f0d7 1-13
+gitnexus/test/fixtures/compiler-conformance/typescript-free-overload-order/literal.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-free-overload-order/typed.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-generic-constraints/index.ts
+  h_1bd610b620f0d7 1-5
+gitnexus/test/fixtures/compiler-conformance/typescript-generic-interface-dispatch/number-validator.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-generic-interface-dispatch/runner.ts
+  h_1bd610b620f0d7 1-3
+gitnexus/test/fixtures/compiler-conformance/typescript-generic-interface-dispatch/string-validator.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-generic-interface-dispatch/validator.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-imported-project-globals/app/globals.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-imported-project-globals/app/main.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-imported-project-globals/app/tsconfig.json
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-imported-project-globals/shared/use.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-inherited-generic-method/records.ts
+  h_1bd610b620f0d7 1-21
+gitnexus/test/fixtures/compiler-conformance/typescript-inherited-overloads/index.ts
+  h_1bd610b620f0d7 1-59
+gitnexus/test/fixtures/compiler-conformance/typescript-instanceof-boundaries/entry.ts
+  h_1bd610b620f0d7 57,95,97-104,106-159
+gitnexus/test/fixtures/compiler-conformance/typescript-instanceof-boundaries/owners.ts
+  h_1bd610b620f0d7 1-12
+gitnexus/test/fixtures/compiler-conformance/typescript-interface-contracts/index.ts
+  h_1bd610b620f0d7 1-14
+gitnexus/test/fixtures/compiler-conformance/typescript-literal-method-names/keys.ts
+  h_1bd610b620f0d7 1-14
+gitnexus/test/fixtures/compiler-conformance/typescript-literal-type-parameters/index.ts
+  h_1bd610b620f0d7 1-12
+gitnexus/test/fixtures/compiler-conformance/typescript-local-binding-identities/a.ts
+  h_1bd610b620f0d7 1-9
+gitnexus/test/fixtures/compiler-conformance/typescript-local-binding-identities/anon.ts
+  h_1bd610b620f0d7 1-7
+gitnexus/test/fixtures/compiler-conformance/typescript-local-binding-identities/blocks.ts
+  h_1bd610b620f0d7 1-9
+gitnexus/test/fixtures/compiler-conformance/typescript-local-binding-identities/m.ts
+  h_1bd610b620f0d7 1-10
+gitnexus/test/fixtures/compiler-conformance/typescript-local-binding-identities/s.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-local-binding-identities/t.ts
+  h_1bd610b620f0d7 1-5
+gitnexus/test/fixtures/compiler-conformance/typescript-local-binding-identities/v.ts
+  h_1bd610b620f0d7 1-6
+gitnexus/test/fixtures/compiler-conformance/typescript-local-classes/index.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-local-classes/module.ts
+  h_1bd610b620f0d7 1-14
+gitnexus/test/fixtures/compiler-conformance/typescript-map-tuple-positions/entry.ts
+  h_1bd610b620f0d7 36,40-98
+gitnexus/test/fixtures/compiler-conformance/typescript-map-tuple-positions/owners.ts
+  h_1bd610b620f0d7 1-11
+gitnexus/test/fixtures/compiler-conformance/typescript-map-tuple-positions/set-shadow.ts
+  h_1bd610b620f0d7 1-15
+gitnexus/test/fixtures/compiler-conformance/typescript-merged-interface-overloads/index.ts
+  h_1bd610b620f0d7 1-27
+gitnexus/test/fixtures/compiler-conformance/typescript-merged-script-namespace/a.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-merged-script-namespace/b.ts
+  h_1bd610b620f0d7 1-3
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/alias-forward.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/ambiguous.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/competitor.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/cycle-a.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/cycle-b.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/default-alias.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/direct-mixed.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/direct-type.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/dual-forward.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/dual.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/entry.ts
+  h_1bd610b620f0d7 1-103
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/explicit.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/first.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/import-forward.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/left.ts
+  h_1bd610b620f0d7 1-5
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/loaders.ts
+  h_1bd610b620f0d7 1-10
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/local-alias.ts
+  h_1bd610b620f0d7 1-5
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/local-types-forward.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/local-types.ts
+  h_1bd610b620f0d7 1-7
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/mixed-owners.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/mixed.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/namespace-diamond.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/namespace-forward.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/namespace-twin.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/namespace-visibility.ts
+  h_1bd610b620f0d7 1-11
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/namespace.ts
+  h_1bd610b620f0d7 1-6
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/quote-namespace.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/quoted/barrel.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/quoted/entry.ts
+  h_1bd610b620f0d7 1-16
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/quoted/local.ts
+  h_1bd610b620f0d7 1-8
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/reversed.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/right.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/same.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/second.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/spaces.ts
+  h_1bd610b620f0d7 1-7
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/type-namespace.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/type-star.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/types-forward.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/types.ts
+  h_1bd610b620f0d7 1-3
+gitnexus/test/fixtures/compiler-conformance/typescript-module-ownership/wrapped.ts
+  h_1bd610b620f0d7 1-5
+gitnexus/test/fixtures/compiler-conformance/typescript-named-over-star/package.json
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-named-over-star/packages/app/package.json
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-named-over-star/packages/app/src/main.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-named-over-star/packages/ui/package.json
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-named-over-star/packages/ui/src/a.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-named-over-star/packages/ui/src/b.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-named-over-star/packages/ui/src/index.ts
+  h_1bd610b620f0d7 1-3
+gitnexus/test/fixtures/compiler-conformance/typescript-namespace-constructors/index.ts
+  h_1bd610b620f0d7 1-12
+gitnexus/test/fixtures/compiler-conformance/typescript-nested-call-sites/sample.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-object-namespace/a.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-object-namespace/x.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-object-namespace/y.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-overload-nullability/base.json
+  h_1bd610b620f0d7 1-3
+gitnexus/test/fixtures/compiler-conformance/typescript-overload-nullability/exact.ts
+  h_1bd610b620f0d7 1-13
+gitnexus/test/fixtures/compiler-conformance/typescript-overload-nullability/loose.ts
+  h_1bd610b620f0d7 1-24
+gitnexus/test/fixtures/compiler-conformance/typescript-overload-nullability/signature.ts
+  h_1bd610b620f0d7 1-32
+gitnexus/test/fixtures/compiler-conformance/typescript-overload-nullability/strict.ts
+  h_1bd610b620f0d7 1-18
+gitnexus/test/fixtures/compiler-conformance/typescript-overload-nullability/tsconfig.exact.json
+  h_1bd610b620f0d7 1-5
+gitnexus/test/fixtures/compiler-conformance/typescript-overload-nullability/tsconfig.json
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-overload-nullability/tsconfig.loose.json
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-overload-nullability/tsconfig.strict.json
+  h_1bd610b620f0d7 1-5
+gitnexus/test/fixtures/compiler-conformance/typescript-overload-results/consumer.ts
+  h_1bd610b620f0d7 1-22
+gitnexus/test/fixtures/compiler-conformance/typescript-overload-results/source.ts
+  h_1bd610b620f0d7 1-7
+gitnexus/test/fixtures/compiler-conformance/typescript-overload-return-bindings/factory.ts
+  h_1bd610b620f0d7 1-16
+gitnexus/test/fixtures/compiler-conformance/typescript-overload-return-bindings/use.ts
+  h_1bd610b620f0d7 1-24
+gitnexus/test/fixtures/compiler-conformance/typescript-overload-scopes/barrel.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-overload-scopes/client.ts
+  h_1bd610b620f0d7 1-18
+gitnexus/test/fixtures/compiler-conformance/typescript-overload-scopes/service.ts
+  h_1bd610b620f0d7 1-5
+gitnexus/test/fixtures/compiler-conformance/typescript-overloaded-callback/index.ts
+  h_1bd610b620f0d7 1-8
+gitnexus/test/fixtures/compiler-conformance/typescript-parameter-calls/index.ts
+  h_1bd610b620f0d7 1-7
+gitnexus/test/fixtures/compiler-conformance/typescript-partial-overload-annotations/index.ts
+  h_1bd610b620f0d7 1-10
+gitnexus/test/fixtures/compiler-conformance/typescript-partial-overload-annotations/tsconfig.json
+  h_1bd610b620f0d7 1-3
+gitnexus/test/fixtures/compiler-conformance/typescript-private-method-return/index.ts
+  h_1bd610b620f0d7 1-5
+gitnexus/test/fixtures/compiler-conformance/typescript-private-type-imports/ambient-use.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-private-type-imports/ambient.d.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-private-type-imports/clause-use.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-private-type-imports/clause.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-private-type-imports/commented-use.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-private-type-imports/commented.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-private-type-imports/default-use.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-private-type-imports/default.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-private-type-imports/global-use.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-private-type-imports/global.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-private-type-imports/private-use.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-private-type-imports/private.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-private-type-imports/side.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-private-type-imports/type-alias-use.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-private-type-imports/type-alias.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-private-type-imports/wrapped-alias-use.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-private-type-imports/wrapped-alias.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-project-script-membership/config/base.json
+  h_1bd610b620f0d7 1-11
+gitnexus/test/fixtures/compiler-conformance/typescript-project-script-membership/examples/hidden.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-project-script-membership/examples/listed.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-project-script-membership/examples/nested/ambient.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-project-script-membership/examples/nested/tsconfig.json
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-project-script-membership/examples/side.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-project-script-membership/packages/[api]/literal.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-project-script-membership/packages/a/index.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-project-script-membership/packages/a/similar.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-project-script-membership/src/dependency.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-project-script-membership/src/excluded.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-project-script-membership/src/ignored-folder/deep/script.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-project-script-membership/src/use.ts
+  h_1bd610b620f0d7 1-15
+gitnexus/test/fixtures/compiler-conformance/typescript-project-script-membership/tsconfig.json
+  h_1bd610b620f0d7 1-15
+gitnexus/test/fixtures/compiler-conformance/typescript-property-access/ts/box.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-property-access/ts/nested.ts
+  h_1bd610b620f0d7 1-14
+gitnexus/test/fixtures/compiler-conformance/typescript-property-access/ts/owners.ts
+  h_1bd610b620f0d7 1-9
+gitnexus/test/fixtures/compiler-conformance/typescript-qualified-heritage/decoy.ts
+  h_1bd610b620f0d7 1-3
+gitnexus/test/fixtures/compiler-conformance/typescript-qualified-heritage/imported.ts
+  h_1bd610b620f0d7 1-5
+gitnexus/test/fixtures/compiler-conformance/typescript-qualified-heritage/lib.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-qualified-heritage/local.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-qualified-heritage/value-member.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-qualified-type-references/app.ts
+  h_1bd610b620f0d7 1-15
+gitnexus/test/fixtures/compiler-conformance/typescript-qualified-type-references/models.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-qualified-type-references/other.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-runtime-construction-guards/app.ts
+  h_1bd610b620f0d7 1-14
+gitnexus/test/fixtures/compiler-conformance/typescript-script-auto-commonjs/definitions.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-script-auto-commonjs/package.json
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-script-auto-commonjs/tsconfig.json
+  h_1bd610b620f0d7 1-11
+gitnexus/test/fixtures/compiler-conformance/typescript-script-auto-commonjs/use.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-script-auto-jsx/definitions.tsx
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-script-auto-jsx/jsx.d.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-script-auto-jsx/tsconfig.json
+  h_1bd610b620f0d7 1-12
+gitnexus/test/fixtures/compiler-conformance/typescript-script-auto-jsx/use.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-script-auto-package/definitions.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-script-auto-package/package.json
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-script-auto-package/tsconfig.json
+  h_1bd610b620f0d7 1-11
+gitnexus/test/fixtures/compiler-conformance/typescript-script-auto-package/use.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-script-auto-preserve/definitions.tsx
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-script-auto-preserve/jsx.d.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-script-auto-preserve/tsconfig.json
+  h_1bd610b620f0d7 1-12
+gitnexus/test/fixtures/compiler-conformance/typescript-script-auto-preserve/use.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-script-force/definitions.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-script-force/tsconfig.json
+  h_1bd610b620f0d7 1-11
+gitnexus/test/fixtures/compiler-conformance/typescript-script-force/use.ts
+  h_1bd610b620f0d7 1-7
+gitnexus/test/fixtures/compiler-conformance/typescript-script-legacy/definitions.ts
+  h_1bd610b620f0d7 1-5
+gitnexus/test/fixtures/compiler-conformance/typescript-script-legacy/globals.cts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-script-legacy/globals.d.mts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-script-legacy/meta.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-script-legacy/ordinary.mts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-script-legacy/tsconfig.json
+  h_1bd610b620f0d7 1-18
+gitnexus/test/fixtures/compiler-conformance/typescript-script-legacy/use.ts
+  h_1bd610b620f0d7 1-5
+gitnexus/test/fixtures/compiler-conformance/typescript-script-pattern-bindings/consumer.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-script-pattern-bindings/globals.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-shadowed-namespace-constructor/inner.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-shadowed-namespace-constructor/main.ts
+  h_1bd610b620f0d7 1-6
+gitnexus/test/fixtures/compiler-conformance/typescript-shadowed-namespace-constructor/outer.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-shadowed-receiver/app.ts
+  h_1bd610b620f0d7 1-21
+gitnexus/test/fixtures/compiler-conformance/typescript-shadowed-receiver/models.ts
+  h_1bd610b620f0d7 1-7
+gitnexus/test/fixtures/compiler-conformance/typescript-solution-globals/app/src/main.ts
+  h_1bd610b620f0d7 1-8
+gitnexus/test/fixtures/compiler-conformance/typescript-solution-globals/app/src/nested/local.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-solution-globals/app/src/nested/tsconfig.json
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-solution-globals/app/tsconfig.app.json
+  h_1bd610b620f0d7 1-11
+gitnexus/test/fixtures/compiler-conformance/typescript-solution-globals/app/tsconfig.unused.json
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-solution-globals/isolated/main.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-solution-globals/isolated/tsconfig.json
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-solution-globals/legacy/globals.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/compiler-conformance/typescript-solution-globals/orphan/unused.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-solution-globals/tsconfig.json
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-solution-globals/types/declared.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-specialized-overloads/calls.ts
+  h_1bd610b620f0d7 1-40
+gitnexus/test/fixtures/compiler-conformance/typescript-specialized-overloads/enum-import.ts
+  h_1bd610b620f0d7 1-7
+gitnexus/test/fixtures/compiler-conformance/typescript-specialized-overloads/enum-scope.ts
+  h_1bd610b620f0d7 1-13
+gitnexus/test/fixtures/compiler-conformance/typescript-specialized-overloads/enum.ts
+  h_1bd610b620f0d7 1-20
+gitnexus/test/fixtures/compiler-conformance/typescript-specialized-overloads/keys.ts
+  h_1bd610b620f0d7 1-63
+gitnexus/test/fixtures/compiler-conformance/typescript-specialized-overloads/numbers.ts
+  h_1bd610b620f0d7 1-10
+gitnexus/test/fixtures/compiler-conformance/typescript-specialized-overloads/spread.ts
+  h_1bd610b620f0d7 1-30
+gitnexus/test/fixtures/compiler-conformance/typescript-specialized-overloads/templates.ts
+  h_1bd610b620f0d7 1-22
+gitnexus/test/fixtures/compiler-conformance/typescript-standalone-project/app.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-standalone-project/tools/defs.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-standalone-project/tools/use.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/compiler-conformance/typescript-standalone-project/tsconfig.json
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-standalone-project/tsconfig.tool.json
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-static-instance-methods/dispatch.ts
+  h_1bd610b620f0d7 1-12
+gitnexus/test/fixtures/compiler-conformance/typescript-switch-scope/index.ts
+  h_1bd610b620f0d7 1-7
+gitnexus/test/fixtures/compiler-conformance/typescript-type-value-namespaces/app.ts
+  h_1bd610b620f0d7 1-6
+gitnexus/test/fixtures/compiler-conformance/typescript-type-value-namespaces/class-scope.ts
+  h_1bd610b620f0d7 1-6
+gitnexus/test/fixtures/compiler-conformance/typescript-type-value-namespaces/erased.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-type-value-namespaces/target.ts
+  h_1bd610b620f0d7 1-3
+gitnexus/test/fixtures/compiler-conformance/typescript-union-instance-members/dispatch.ts
+  h_1bd610b620f0d7 1-97
+gitnexus/test/fixtures/compiler-conformance/typescript-variable-reads/main.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/compiler-conformance/typescript-variable-reads/models.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/csharp-captures-golden/expected-captures.json
+  h_1bd610b620f0d7 132,168,192,428,752
+gitnexus/test/fixtures/java-resolution/imported-overload-dispatch/Dispatch.java
+  h_1bd610b620f0d7 15-17
+gitnexus/test/fixtures/java-resolution/imported-overload-dispatch/ExternalChild.java
+  h_1bd610b620f0d7 1-3
+gitnexus/test/fixtures/java-resolution/imported-overload-dispatch/resolution.json
+  h_1bd610b620f0d7 9
+gitnexus/test/fixtures/lang-resolution/package.json
+  h_1bd610b620f0d7 1-3
+gitnexus/test/fixtures/lang-resolution/ts-dynamic-this-no-seed/app.ts
+  h_1bd610b620f0d7 20-23
+gitnexus/test/fixtures/lang-resolution/ts-nonnull-receiver/src/app.ts
+  h_1bd610b620f0d7 1-22
+gitnexus/test/fixtures/lang-resolution/ts-nonnull-receiver/src/repo.ts
+  h_1bd610b620f0d7 1-5
+gitnexus/test/fixtures/lang-resolution/ts-nonnull-receiver/src/user.ts
+  h_1bd610b620f0d7 1-5
+gitnexus/test/fixtures/lang-resolution/typescript-hoc-wrapped/src/block-callables.ts
+  h_1bd610b620f0d7 1-45
+gitnexus/test/fixtures/lang-resolution/typescript-pnpm-workspace-imports/apps/web/tsconfig.json
+  h_1bd610b620f0d7 4-5
+gitnexus/test/fixtures/lang-resolution/typescript-pnpm-workspace-imports/tsconfig.json
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/nullable-heritage/constructed-csharp/Child.cs
+  h_1bd610b620f0d7 1-5
+gitnexus/test/fixtures/nullable-heritage/constructed-csharp/Collision.cs
+  h_1bd610b620f0d7 1-9
+gitnexus/test/fixtures/nullable-heritage/constructed-csharp/Constructed.cs
+  h_1bd610b620f0d7 1-18
+gitnexus/test/fixtures/nullable-heritage/constructed-csharp/Parent.cs
+  h_1bd610b620f0d7 1-6
+gitnexus/test/fixtures/nullable-heritage/csharp/Nullable.cs
+  h_1bd610b620f0d7 1-54
+gitnexus/test/fixtures/nullable-heritage/dart/invalid.dart
+  h_1bd610b620f0d7 1-12
+gitnexus/test/fixtures/nullable-heritage/dart/models.dart
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/nullable-heritage/dart/types.dart
+  h_1bd610b620f0d7 1-19
+gitnexus/test/fixtures/nullable-heritage/kotlin/Invalid.kt
+  h_1bd610b620f0d7 1-11
+gitnexus/test/fixtures/nullable-heritage/kotlin/Types.kt
+  h_1bd610b620f0d7 1-27
+gitnexus/test/fixtures/nullable-heritage/qualified-csharp/Alias.cs
+  h_1bd610b620f0d7 1-6
+gitnexus/test/fixtures/nullable-heritage/qualified-csharp/Other.cs
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/nullable-heritage/qualified-csharp/Shadow.cs
+  h_1bd610b620f0d7 1-6
+gitnexus/test/fixtures/nullable-heritage/qualified-csharp/Types.cs
+  h_1bd610b620f0d7 1-20
+gitnexus/test/fixtures/nullable-heritage/scalar-csharp/Alias.cs
+  h_1bd610b620f0d7 1-5
+gitnexus/test/fixtures/nullable-heritage/scalar-csharp/AliasDecoy.cs
+  h_1bd610b620f0d7 1-5
+gitnexus/test/fixtures/nullable-heritage/scalar-csharp/Common.cs
+  h_1bd610b620f0d7 1-15
+gitnexus/test/fixtures/nullable-heritage/scalar-csharp/ExternalChild.cs
+  h_1bd610b620f0d7 1-3
+gitnexus/test/fixtures/nullable-heritage/scalar-csharp/ExternalParent.cs
+  h_1bd610b620f0d7 1-3
+gitnexus/test/fixtures/nullable-heritage/scalar-csharp/Other.cs
+  h_1bd610b620f0d7 1-7
+gitnexus/test/fixtures/nullable-heritage/scalar-csharp/Types.cs
+  h_1bd610b620f0d7 1-25
+gitnexus/test/fixtures/nullable-reference-heritage/Controls.cs
+  h_1bd610b620f0d7 1-8
+gitnexus/test/fixtures/nullable-reference-heritage/Other.cs
+  h_1bd610b620f0d7 1-6
+gitnexus/test/fixtures/nullable-reference-heritage/Partial.cs
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/nullable-reference-heritage/Ref.cs
+  h_1bd610b620f0d7 1-16
+gitnexus/test/fixtures/nullable-reference-heritage/Use.cs
+  h_1bd610b620f0d7 1-6
+gitnexus/test/fixtures/pipeline-golden/mini-repo/expected-graph.json
+  h_1bd610b620f0d7 6,29,31
+gitnexus/test/fixtures/scenario-map-recall/README.md
+  h_1bd610b620f0d7 12-19
+gitnexus/test/fixtures/scenario-map-recall/audit.json
+  h_1bd610b620f0d7 85,97,103,223,229,235,241,247,253,259,265,271,277,283,301,307,342-343
+gitnexus/test/fixtures/scenario-map-recall/retired-element-type.ts
+  h_1bd610b620f0d7 1-69
+gitnexus/test/fixtures/typescript-commonjs-forwarding/callers/helper.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/fixtures/typescript-commonjs-forwarding/callers/local-module.mts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/typescript-commonjs-forwarding/callers/shadow.cts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/typescript-commonjs-forwarding/callers/tsconfig.json
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/typescript-commonjs-forwarding/callers/whole.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/typescript-commonjs-forwarding/callers/with-import.ts
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/typescript-commonjs-forwarding/consumer.ts
+  h_1bd610b620f0d7 1-5
+gitnexus/test/fixtures/typescript-commonjs-forwarding/direct.ts
+  h_1bd610b620f0d7 1-3
+gitnexus/test/fixtures/typescript-commonjs-forwarding/forward.ts
+  h_1bd610b620f0d7 1-9
+gitnexus/test/fixtures/typescript-commonjs-forwarding/globals.d.ts
+  h_1bd610b620f0d7 1-3
+gitnexus/test/fixtures/typescript-commonjs-forwarding/source.ts
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/typescript-commonjs-forwarding/tsconfig.json
+  h_1bd610b620f0d7 1-7
+gitnexus/test/fixtures/typescript-module-values/entry.ts
+  h_1bd610b620f0d7 1-11
+gitnexus/test/fixtures/typescript-native-esm/api.mjs
+  h_1bd610b620f0d7 1-10
+gitnexus/test/fixtures/typescript-native-esm/barrel.mjs
+  h_1bd610b620f0d7 1-2
+gitnexus/test/fixtures/typescript-native-esm/empty.mjs
+  h_1bd610b620f0d7 1-4
+gitnexus/test/fixtures/typescript-native-esm/use.mjs
+  h_1bd610b620f0d7 1-15
+gitnexus/test/fixtures/typescript-signed-property-keys/keys.ts
+  h_1bd610b620f0d7 1-17
+gitnexus/test/helpers/resolution-graph.ts
+  h_1bd610b620f0d7 3,53-106
+gitnexus/test/integration/class-expression-owners.test.ts
+  h_1bd610b620f0d7 158-266
+gitnexus/test/integration/cli-e2e.test.ts
+  h_1bd610b620f0d7 300-325
+gitnexus/test/integration/embedding-vector-store.test.ts
+  h_1bd610b620f0d7 1219-1253
+gitnexus/test/integration/function-local-identity.test.ts
+  h_1bd610b620f0d7 224-265
+gitnexus/test/integration/go-pipeline-benchmark.test.ts
+  h_1bd610b620f0d7 466-494,499-500,505,545,562,574,597,610,645-691,716-720,767-770,772,787-789,799,814-816
+gitnexus/test/integration/incremental-fetch-routes.test.ts
+  h_1bd610b620f0d7 1-145
+gitnexus/test/integration/javascript-property-package-format.test.ts
+  h_1bd610b620f0d7 1-160
+gitnexus/test/integration/lbug-core-adapter.test.ts
+  h_1bd610b620f0d7 532,559,632,685
+gitnexus/test/integration/lbug-incremental-routes.test.ts
+  h_1bd610b620f0d7 1-132
+gitnexus/test/integration/parse-cache-identity-package.test.ts
+  h_1bd610b620f0d7 5,74-82
+gitnexus/test/integration/resolvers/callable-value-flow.test.ts
+  h_1bd610b620f0d7 2,8,1019-1057
+gitnexus/test/integration/resolvers/cpp.test.ts
+  h_1bd610b620f0d7 16,20-45
+gitnexus/test/integration/resolvers/csharp-named-tuple-overrides.test.ts
+  h_1bd610b620f0d7 1-300
+gitnexus/test/integration/resolvers/csharp-nullable-array-heritage.test.ts
+  h_1bd610b620f0d7 1-88
+gitnexus/test/integration/resolvers/csharp-projected-heritage-types.test.ts
+  h_1bd610b620f0d7 1-214
+gitnexus/test/integration/resolvers/csharp.test.ts
+  h_1bd610b620f0d7 17,103-188,3137-3229
+gitnexus/test/integration/resolvers/dart.test.ts
+  h_1bd610b620f0d7 1229-1250
+gitnexus/test/integration/resolvers/field-receiver-dispatch-counts.test.ts
+  h_1bd610b620f0d7 87-92,171-183
+gitnexus/test/integration/resolvers/helpers.ts
+  h_1bd610b620f0d7 24-26,36-40,46
+gitnexus/test/integration/resolvers/javascript-literal-method-keys.test.ts
+  h_1bd610b620f0d7 1-47
+gitnexus/test/integration/resolvers/javascript-module-ownership.test.ts
+  h_1bd610b620f0d7 133-205
+gitnexus/test/integration/resolvers/javascript-numeric-property-keys.test.ts
+  h_1bd610b620f0d7 1-95
+gitnexus/test/integration/resolvers/kotlin.test.ts
+  h_1bd610b620f0d7 6,16,3182-3275
+gitnexus/test/integration/resolvers/typescript-empty-method-key.test.ts
+  h_1bd610b620f0d7 1-61
+gitnexus/test/integration/resolvers/typescript-hoc-wrapped.test.ts
+  h_1bd610b620f0d7 48,59-98,402-591
+gitnexus/test/integration/resolvers/typescript-literal-method-returns.test.ts
+  h_1bd610b620f0d7 1-92
+gitnexus/test/integration/resolvers/typescript-module-ownership.test.ts
+  h_1bd610b620f0d7 2,4-6
+gitnexus/test/integration/resolvers/typescript-overload-index.test.ts
+  h_1bd610b620f0d7 3-6,8-24,26-53
+gitnexus/test/integration/resolvers/typescript-overload-project-modes.test.ts
+  h_1bd610b620f0d7 1-53
+gitnexus/test/integration/resolvers/typescript.test.ts
+  h_1bd610b620f0d7 99-102,105,109-112,115-122,127-146,149-150,154-170,173-177,179-180,183,185-188,191-192,197-204,207-208,212-218,220-226,228-229,232,234-237,242,245,249-252,262,264,266-271,273-279,284,287,291-294,297-299,304,307,312,317-320,323-326,331,334,338-341,344,346-347,350,352-353,356,358-359,364,367,371,374-376,379,381-391,394,396-399,401-406,409,411-421,424,426-436,441-442,445,449,452-454,457,459-469,472,474-484,489-490,493,497-500,503,505-507,509,514,517,521-524,527,529-530,536,539,543,546-547,550-554,557-564,566,568-571,574-579,582-586,589-593,597-598,600-605,607-612,615-621,625-627,629,633,636-637,640-643,646-654,659,662,666,669-670,673-677,680-684,689,692,696,699-700,703-706,711,714,718,721-730,733-738,740-751,753,755-759,761-770,772,774-778,782,784,788,791-881,884-898,902-905,908,912,915-925,927,931,933,937,940-946,1624-1637,1639-1642,1645-1661,1664-1679,1681,1683-1694,1697-1703,1705,1707-1708,1710-1712,1714-1724
+gitnexus/test/integration/resolvers/vue-scope.test.ts
+  h_1bd610b620f0d7 15,22,28-87
+gitnexus/test/unit/analyzer-identity.test.ts
+  h_1bd610b620f0d7 2,36-41,45,52
+gitnexus/test/unit/call-form.test.ts
+  h_1bd610b620f0d7 583-589
+gitnexus/test/unit/changed-coverage.test.ts
+  h_1bd610b620f0d7 1-297
+gitnexus/test/unit/ci-plan.test.ts
+  h_1bd610b620f0d7 17,38,66,73-83,85-94,99-102,117-118,127,497-500,517-519,521
+gitnexus/test/unit/commonjs-module-kind.test.ts
+  h_1bd610b620f0d7 4,20
+gitnexus/test/unit/cypher-escape.test.ts
+  h_1bd610b620f0d7 14
+gitnexus/test/unit/declaration-parameter-types.test.ts
+  h_1bd610b620f0d7 25-38
+gitnexus/test/unit/embedding-job-journal-ack-sync.test.ts
+  h_1bd610b620f0d7 2-4,6-9,11-15,17-30,32-36,38-55,57-66,68-71,73-80,83-92,95-109,112-121,123-129,132-138
+gitnexus/test/unit/embedding-recovery.test.ts
+  h_1bd610b620f0d7 2,39-41
+gitnexus/test/unit/extract-element-type-from-string.test.ts
+  h_1bd610b620f0d7 165-216
+gitnexus/test/unit/fts-availability-resolve.test.ts
+  h_1bd610b620f0d7 1,10-11
+gitnexus/test/unit/hybrid-search.test.ts
+  h_1bd610b620f0d7 127-167
+gitnexus/test/unit/index-repo-command.test.ts
+  h_1bd610b620f0d7 184,200,208,253-266
+gitnexus/test/unit/kotlin-scope-captures.test.ts
+  h_1bd610b620f0d7 4,205-221
+gitnexus/test/unit/lbug-extension-loader.test.ts
+  h_1bd610b620f0d7 5
+gitnexus/test/unit/lbug-native-check.test.ts
+  h_1bd610b620f0d7 8,309-447
+gitnexus/test/unit/lexical-benchmark-preflight.test.ts
+  h_1bd610b620f0d7 58-105,243-245
+gitnexus/test/unit/lexical-reference-migration.test.ts
+  h_1bd610b620f0d7 65-77
+gitnexus/test/unit/method-extraction.test.ts
+  h_1bd610b620f0d7 2-5,1585-1614
+gitnexus/test/unit/mro-processor.test.ts
+  h_1bd610b620f0d7 1-2,715-747
+gitnexus/test/unit/native-check-probe.test.ts
+  h_1bd610b620f0d7 5
+gitnexus/test/unit/node-workspace-scan-determinism.test.ts
+  h_1bd610b620f0d7 8-9,30-33,36,87-91,135-139,152,157,166
+gitnexus/test/unit/node-workspace-scope.test.ts
+  h_1bd610b620f0d7 18-21,44-132
+gitnexus/test/unit/parse-cache-benchmark-gates.test.ts
+  h_1bd610b620f0d7 87-90,106-117
+gitnexus/test/unit/parse-cache-identity.test.ts
+  h_1bd610b620f0d7 59,329-330
+gitnexus/test/unit/parse-cache-input-coverage.test.ts
+  h_1bd610b620f0d7 47-48
+gitnexus/test/unit/parse-impl-heap-guard.test.ts
+  h_1bd610b620f0d7 15-18,34,40,43,53-54,76,128-190
+gitnexus/test/unit/python-scope-walk.test.ts
+  h_1bd610b620f0d7 2-4,6-19
+gitnexus/test/unit/scenario-map/partitions.test.ts
+  h_1bd610b620f0d7 9-17,195-197
+gitnexus/test/unit/scope-resolution/callable-value-flow-worklist.test.ts
+  h_1bd610b620f0d7 207-313
+gitnexus/test/unit/scope-resolution/csharp/csharp-captures.test.ts
+  h_1bd610b620f0d7 154-180
+gitnexus/test/unit/scope-resolution/csharp/csharp-hooks.test.ts
+  h_1bd610b620f0d7 19-22,587-635
+gitnexus/test/unit/scope-resolution/esm-export-marker.test.ts
+  h_1bd610b620f0d7 10,12-15,404-622
+gitnexus/test/unit/scope-resolution/generic-instantiation.test.ts
+  h_1bd610b620f0d7 304-313
+gitnexus/test/unit/scope-resolution/node-lookup-determinism.test.ts
+  h_1bd610b620f0d7 275-292
+gitnexus/test/unit/scope-resolution/parse-worker-scope-integration.test.ts
+  h_1bd610b620f0d7 120-145
+gitnexus/test/unit/scope-resolution/rust/rust-nested-type-comments.test.ts
+  h_1bd610b620f0d7 1-33
+gitnexus/test/unit/scope-resolution/scope-extractor.test.ts
+  h_1bd610b620f0d7 204-213,219
+gitnexus/test/unit/scope-resolution/type-parameters.test.ts
+  h_1bd610b620f0d7 52-61,63-66,73-86,109-190
+gitnexus/test/unit/scope-resolution/type-value-namespaces.test.ts
+  h_1bd610b620f0d7 1
+gitnexus/test/unit/scope-resolution/typescript/lexical-type-ownership.test.ts
+  h_1bd610b620f0d7 8-9,12-32
+gitnexus/test/unit/scope-resolution/typescript/local-loader-imports.test.ts
+  h_1bd610b620f0d7 379-380,449-459
+gitnexus/test/unit/scope-resolution/typescript/typescript-capture-order.test.ts
+  h_1bd610b620f0d7 4-16,18-29,31-82,86-136,139-143,148,153,158,160-163,169-171
+gitnexus/test/unit/scope-resolution/typescript/typescript-captures.test.ts
+  h_1bd610b620f0d7 17-20,499-520,824-831,834,838-839,841,882-897
+gitnexus/test/unit/scope-resolution/typescript/typescript-hooks.test.ts
+  h_1bd610b620f0d7 21,44-51
+gitnexus/test/unit/scope-resolution/typescript/typescript-literal-values.test.ts
+  h_1bd610b620f0d7 1-60
+gitnexus/test/unit/scope-resolution/vue/embedded-scripts.test.ts
+  h_1bd610b620f0d7 7-10,56-74
+gitnexus/test/unit/scope-resolution/vue/template-component-imports.test.ts
+  h_1bd610b620f0d7 1-80
+gitnexus/test/unit/sonar-coverage-workflow.test.ts
+  h_1bd610b620f0d7 5,7,17-25,52-77,79-141,144-171,173,176-184,186-200,203-343,351-360,376-377,387,399-400,404-410,458-459,462,464,469-470,476-487,489,502-531,533-535
+gitnexus/test/unit/stream-graph-emit-config.test.ts
+  h_1bd610b620f0d7 155-158
+gitnexus/test/unit/test-completeness.test.ts
+  h_1bd610b620f0d7 3-12,218-258
+gitnexus/test/unit/ts-js-function-node-type-lists.test.ts
+  h_1bd610b620f0d7 33-34,49-50,60-73,85-93
+gitnexus/test/unit/vendored-extension-path.test.ts
+  h_1bd610b620f0d7 1,20-22
+gitnexus/test/unit/worker-entry.test.ts
+  h_1bd610b620f0d7 1,7,57-129
+gitnexus/test/unit/worker-vendor-root.test.ts
+  h_1bd610b620f0d7 1-57
+gitnexus/tools/compiler-conformance/README.md
+  h_1bd610b620f0d7 97-119
+gitnexus/tools/compiler-conformance/compare.mjs
+  h_1bd610b620f0d7 15-24
+gitnexus/tools/compiler-conformance/java/overload-contracts.mjs
+  h_1bd610b620f0d7 56-60
+gitnexus/tools/compiler-conformance/python/README.md
+  h_1bd610b620f0d7 3,8,12,21-26
+gitnexus/tools/compiler-conformance/python/check.mjs
+  h_1bd610b620f0d7 1,11-29,40-59,62-69,71-72
+gitnexus/tools/compiler-conformance/python/python-report.py
+  h_1bd610b620f0d7 5,14-15,20-21,23,27,36-48,54-55,65-69,72,75,77-80,84-93,95-96,98-112,116-117,128,130-134,144-151,156,158,160,166-178,180-184,187,193-205,220-227,238-239
+gitnexus/tools/compiler-conformance/python/python-report.test.mjs
+  h_1bd610b620f0d7 2,9,69-340
+gitnexus/tools/compiler-conformance/typescript/capture-controls.test.mjs
+  h_1bd610b620f0d7 1-47,76-87,94-97,101-103,109,111-114
+gitnexus/tools/compiler-conformance/typescript/check.mjs
+  h_1bd610b620f0d7 1-574
+gitnexus/tools/compiler-conformance/typescript/compiler-report.mjs
+  h_1bd610b620f0d7 1-815
+gitnexus/tools/compiler-conformance/typescript/controls.test.mjs
+  h_1bd610b620f0d7 1-732
+gitnexus/tools/compiler-conformance/typescript/diagnostics.json
+  h_1bd610b620f0d7 1-182
+gitnexus/tools/compiler-conformance/typescript/import-trace.mjs
+  h_1bd610b620f0d7 1-50
+gitnexus/tools/compiler-conformance/typescript/module-values.mjs
+  h_1bd610b620f0d7 1-331
+gitnexus/tools/compiler-conformance/typescript/product/mcp-tools.ts
+  h_1bd610b620f0d7 1-7,16,20,26-78,82-83,95-100,102-103,118-119,123,125-135,146-198,200-201,203-205,208-209,215,220,224,228,232,236,239,244-245,249-250,252,254,257,261,265,268,271-272,276,279,284-285,287-288,290-292,298-331,333-359,361-362
+gitnexus/tools/compiler-conformance/typescript/projects.json
+  h_1bd610b620f0d7 1-161
+gitnexus/tools/compiler-conformance/typescript/workspace.mjs
+  h_1bd610b620f0d7 1-13,15-62
+gitnexus/vitest.config.ts
+  h_1bd610b620f0d7 6,121,158,241,278
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "d3084798042854da681a461a1d5961f5d771746c",
+  "prompts": {},
+  "humans": {
+    "h_1bd610b620f0d7": {
+      "author": "Abhinav Pandey <abhinavpandey1230@gmail.com>"
+    }
+  }
+}
