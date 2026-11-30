@@ -618,9 +618,46 @@ describe('cleanup replacement the syntax cannot place', () => {
     });
   const aliased =
     'from builtins import setattr as install\nfrom resource import Resource\ninstall(Resource, "close", lambda self: None)\n';
+  const yielded = 'from dependency import provide\niterator = provide()\nitem = next(iterator)\n';
 
   it.each([
     ['no replacement', 'plugin.py', '', 'OWNS_RESOURCE'],
+    [
+      'an instance dictionary cleanup replacement',
+      'plugin.py',
+      `${yielded}item.__dict__["close"] = lambda: None\n`,
+      'CONTAINS',
+    ],
+    [
+      'a dynamic instance dictionary write in a notebook',
+      'plugin.ipynb',
+      notebook([`${yielded}key = input()\n(item.__dict__)[key] = lambda: None\n`]),
+      'CONTAINS',
+    ],
+    [
+      'a destructured instance dictionary write',
+      'plugin.py',
+      `${yielded}item.__dict__[("cl" "ose")], other = (lambda: None, None)\n`,
+      'CONTAINS',
+    ],
+    [
+      'an unrelated instance dictionary key',
+      'plugin.py',
+      `${yielded}item.__dict__["note"] = True\nitem.__dict__["close",] = True\nitem.__dict__[42] = True\nitem.__dict__[b"close"] = True\n`,
+      'OWNS_RESOURCE',
+    ],
+    [
+      'instance dictionary reads and annotation-only targets',
+      'plugin.py',
+      `${yielded}if "close" in item.__dict__:\n    original = item.__dict__["close"]\nitem.__dict__["close"]: object\n`,
+      'OWNS_RESOURCE',
+    ],
+    [
+      'an instance dictionary write for another owner',
+      'plugin.py',
+      'class Other: pass\nother = Other()\n(other).__dict__["close"] = lambda: None\n',
+      'OWNS_RESOURCE',
+    ],
     [
       'an explicit setattr',
       'plugin.py',
