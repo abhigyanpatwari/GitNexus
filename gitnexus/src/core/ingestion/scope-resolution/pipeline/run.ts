@@ -2192,6 +2192,18 @@ export function runScopeResolution(
     onDemandImportTargets === undefined
       ? undefined
       : new Map(emitParsedFiles.map((parsed) => [parsed.filePath, parsed]));
+  const onDemandKinds =
+    provider.onDemandImportEdgeKinds === undefined
+      ? undefined
+      : new Set(provider.onDemandImportEdgeKinds);
+  const onDemandTargetsOf =
+    onDemandImportTargets === undefined || importSources === undefined
+      ? undefined
+      : (sourceFile: string) => {
+          const parsed = importSources.get(sourceFile);
+          if (parsed === undefined) return undefined;
+          return onDemandImportTargets(parsed, indexes, (file) => importSources.get(file));
+        };
   const importsEmitted = callableFlowOnly
     ? 0
     : emitImportEdges(
@@ -2199,17 +2211,8 @@ export function runScopeResolution(
         indexes.imports,
         indexes.scopeTree,
         provider.importEdgeReason,
-        onDemandImportTargets === undefined
-          ? undefined
-          : (sourceFile) => {
-              const parsed = importSources?.get(sourceFile);
-              return parsed === undefined
-                ? undefined
-                : onDemandImportTargets(parsed, indexes, (file) => importSources?.get(file));
-            },
-        provider.onDemandImportEdgeKinds === undefined
-          ? undefined
-          : new Set(provider.onDemandImportEdgeKinds),
+        onDemandTargetsOf,
+        onDemandKinds,
       );
   probeEmit('imports-end', `emitted=${importsEmitted}`);
 

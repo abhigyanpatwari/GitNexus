@@ -728,28 +728,43 @@ function extensionSelfOperands(decl: SyntaxNode, typeName: string): readonly str
   // Both sides of `==` (`Wrapped == M` or `M == Wrapped`); the wrapper's own
   // parameters stand for any type, so only concrete types count.
   const sink: OperandSink = { concrete: new Set(), keyPaths: new Set(), wrappers: new Set() };
+  for (const side of equalityConstraintSides(decl)) constraintSide(side, sink);
+  return sink.concrete.size > 0 ? [...sink.concrete] : [typeName];
+}
+
+/** Both sides of every `A == B` in a declaration's `where` clause. */
+function equalityConstraintSides(decl: SyntaxNode): SyntaxNode[] {
+  const sides: SyntaxNode[] = [];
   for (const clause of decl.namedChildren) {
     if (clause?.type !== 'type_constraints') continue;
     for (const constraint of clause.namedChildren)
       for (const equality of constraint?.namedChildren ?? [])
-        if (equality?.type === 'equality_constraint')
-          for (const side of equality.namedChildren) constraintSide(side, sink);
+        if (equality?.type === 'equality_constraint') pushNamedChildren(sides, equality);
   }
-  return sink.concrete.size > 0 ? [...sink.concrete] : [typeName];
+  return sides;
 }
 
 /** One side of a `where A == B` clause: a type, or a name (the left side
  *  parses as an identifier, `Wrapped` or `Wrapped.Element`). */
-function constraintSide(side: SyntaxNode | null, sink: OperandSink): void {
-  if (side === null) return;
+function constraintSide(side: SyntaxNode, sink: OperandSink): void {
   if (side.type !== 'identifier') {
     operandTypes(side, WRAPPER_PARAMETERS, sink);
     return;
   }
-  const last = side.namedChildren.filter((child) => child?.type === 'simple_identifier').at(-1);
-  const name = last ? identifierText(last.text) : undefined;
+  const last = lastNamedChildOfType(side, 'simple_identifier');
+  const name = last === undefined ? undefined : identifierText(last.text);
   if (name !== undefined && !WRAPPER_PARAMETERS.has(name) && !WRAPPER_TYPES.has(name))
     sink.concrete.add(name);
+}
+
+/** The last named child of `node` of type `type`. */
+function lastNamedChildOfType(node: SyntaxNode, type: string): SyntaxNode | undefined {
+  const children = node.namedChildren;
+  for (let i = children.length - 1; i >= 0; i--) {
+    const child = children[i];
+    if (child?.type === type) return child;
+  }
+  return undefined;
 }
 
 /** The generic parameters of the standard wrappers, and `Self`. */
@@ -1033,25 +1048,31 @@ function recordAlias(decl: SyntaxNode, facts: DeclCollector, owner?: string): vo
   if (isFilePrivate(decl)) return;
   const [name, ...right] = decl.childrenForFieldName('name');
   if (name?.type !== 'type_identifier') return;
-  const of = new Set<string>();
-  const stack = [...right];
-  while (stack.length > 0) {
-    const node = stack.pop()!;
-    if (node.type === 'type_identifier') of.add(identifierText(node.text));
-    else {
-      // `[Int]`, `[K: V]` and `T?` stand for `Array`, `Dictionary` and
-      // `Optional` too.
-      const sugar = SUGAR_TYPES[node.type];
-      if (sugar !== undefined) of.add(sugar);
-      for (const child of node.namedChildren) if (child !== null) stack.push(child);
-    }
-  }
+  const of = aliasedNames(right);
   if (of.size === 0) return;
   facts.aliases.push({
     name: identifierText(name.text),
     ...(owner === undefined ? {} : { owner }),
     of: sortedNames(of),
   });
+}
+
+/** The type names on an alias's right; `[Int]`, `[K: V]` and `T?` stand for
+ *  `Array`, `Dictionary` and `Optional` too. */
+function aliasedNames(right: readonly SyntaxNode[]): Set<string> {
+  const of = new Set<string>();
+  const stack = [...right];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.type === 'type_identifier') {
+      of.add(identifierText(node.text));
+      continue;
+    }
+    const sugar = SUGAR_TYPES[node.type];
+    if (sugar !== undefined) of.add(sugar);
+    pushNamedChildren(stack, node);
+  }
+  return of;
 }
 
 /** The aliases of a protocol body (`P.Completion`, or `Completion` in a
