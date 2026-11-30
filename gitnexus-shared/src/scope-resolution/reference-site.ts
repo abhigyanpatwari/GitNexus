@@ -135,6 +135,8 @@ export interface ReferenceSite {
   readonly explicitReceiver?: { readonly name: string };
   /** Argument count at the call site; used by `provider.arityCompatibility`. */
   readonly arity?: number;
+  /** Placement of array spreads in the call's direct argument list. */
+  readonly spreadArguments?: import('./types.js').Callsite['spreadArguments'];
   /**
    * Object-literal key under which a `value-ref` site registers its value
    * (`{ emitScopeCaptures: emitHook }` → `'emitScopeCaptures'`; shorthand
