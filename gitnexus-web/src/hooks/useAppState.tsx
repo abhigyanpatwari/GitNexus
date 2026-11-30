@@ -82,6 +82,11 @@ export type EmbeddingStatus = 'idle' | 'loading' | 'embedding' | 'indexing' | 'r
  */
 export const embeddingStatusForStartFailure = (_error: unknown): EmbeddingStatus => 'error';
 
+const markStoppedToolCall = (toolCall: ToolCallInfo, label: string): ToolCallInfo =>
+  toolCall.status === 'running' || toolCall.status === 'pending'
+    ? { ...toolCall, status: 'stopped', result: label }
+    : toolCall;
+
 export interface QueryResult {
   rows: Record<string, any>[];
   nodeIds: string[];
@@ -1230,17 +1235,16 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
             pendingUpdate = false;
             if (chatAbortController.signal.aborted) {
               const stoppedLabel = i18n.t('chat:stopped');
-              const markStopped = (tc: ToolCallInfo): ToolCallInfo =>
-                tc.status === 'running' || tc.status === 'pending'
-                  ? { ...tc, status: 'stopped', result: stoppedLabel }
-                  : tc;
               for (let i = 0; i < toolCallsForMessage.length; i++) {
-                toolCallsForMessage[i] = markStopped(toolCallsForMessage[i]);
+                toolCallsForMessage[i] = markStoppedToolCall(toolCallsForMessage[i], stoppedLabel);
               }
               for (let i = 0; i < stepsForMessage.length; i++) {
                 const step = stepsForMessage[i];
                 if (step.type === 'tool_call' && step.toolCall) {
-                  stepsForMessage[i] = { ...step, toolCall: markStopped(step.toolCall) };
+                  stepsForMessage[i] = {
+                    ...step,
+                    toolCall: markStoppedToolCall(step.toolCall, stoppedLabel),
+                  };
                 }
               }
             }
@@ -1275,12 +1279,9 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     chatAbortRef.current = null;
 
     const stoppedLabel = i18n.t('chat:stopped');
-    const markStoppedToolCall = (tc: ToolCallInfo): ToolCallInfo =>
-      tc.status === 'running' || tc.status === 'pending'
-        ? { ...tc, status: 'stopped', result: stoppedLabel }
-        : tc;
-
-    setCurrentToolCalls((prev) => prev.map(markStoppedToolCall));
+    setCurrentToolCalls((prev) =>
+      prev.map((toolCall) => markStoppedToolCall(toolCall, stoppedLabel)),
+    );
 
     setChatMessages((prev) => {
       const lastAssistantIdx = [...prev]
@@ -1293,10 +1294,12 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
 
       const updated: ChatMessage = {
         ...message,
-        toolCalls: message.toolCalls?.map(markStoppedToolCall),
+        toolCalls: message.toolCalls?.map((toolCall) =>
+          markStoppedToolCall(toolCall, stoppedLabel),
+        ),
         steps: message.steps?.map((step) =>
           step.type === 'tool_call' && step.toolCall
-            ? { ...step, toolCall: markStoppedToolCall(step.toolCall) }
+            ? { ...step, toolCall: markStoppedToolCall(step.toolCall, stoppedLabel) }
             : step,
         ),
       };
