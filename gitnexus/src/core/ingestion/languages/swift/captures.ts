@@ -66,14 +66,16 @@ const SWIFT_INTEGER_LITERALS = new Set([
 
 /**
  * A Swift subscript (`repos[0]`, a call node whose suffix is `[...]`) selects
- * one element only with a single integer-literal operand. A range, a range
- * held in a variable, or any other operand may select a slice or call a
- * user-defined subscript, so it is left unresolved.
+ * one element only with a single unlabeled integer-literal operand. A range, a
+ * range held in a variable, a labeled operand (`repos[keyPath: 0]`, a
+ * user-defined subscript) or any other operand may select a slice or call an
+ * overload, so it is left unresolved.
  */
 function swiftSubscriptSelectsElement(subscript: SyntaxNode): boolean {
   const operands = subscript.lastNamedChild?.firstNamedChild?.namedChildren ?? [];
   if (operands.length !== 1) return false;
   const [operand] = operands;
+  if (operand.childForFieldName('name') !== null) return false;
   return SWIFT_INTEGER_LITERALS.has((operand.childForFieldName('value') ?? operand).type);
 }
 

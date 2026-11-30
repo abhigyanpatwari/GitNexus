@@ -361,6 +361,14 @@ func rangeVariableIndexElement(repos: [User]) {
 func variableIndexElement(repos: [User], i: Int) {
     repos[i].save()
 }
+
+extension Array {
+    subscript(keyPath index: Int) -> Address { return Address() }
+}
+
+func labeledIndexElement(repos: [User]) {
+    repos[keyPath: 0].save()
+}
 `,
     },
     rows: [
@@ -470,6 +478,15 @@ func variableIndexElement(repos: [User], i: Int) {
         // without its type, so `repos[i]` mints no chain and stays unresolved.
         language: 'swift',
         source: 'variableIndexElement',
+        member: 'save',
+        targets: [],
+        drops: [],
+      },
+      {
+        // A labeled subscript is a user-defined overload (here it returns an
+        // `Address`), not the built-in element index, so it stays uncertain.
+        language: 'swift',
+        source: 'labeledIndexElement',
         member: 'save',
         targets: [],
         drops: [],
