@@ -1237,6 +1237,7 @@ interface MethodRoutes {
 interface PrototypeMethod {
   member?: Parser.SyntaxNode;
   decorators: Parser.SyntaxNode[];
+  redeclared: boolean;
 }
 
 function prototypeName(name: Parser.SyntaxNode): string | null {
@@ -1264,10 +1265,12 @@ function recordPrototypeMethod(
   const key = (name && prototypeName(name)) ?? member.id;
   const previous = methods.get(key);
   const decorators = modifier === undefined ? [...pending, ...leadingDecorators(member)] : [];
-  // A later request decorator replaces the metadata. An undecorated method can
-  // still receive an earlier decorator, but its body and source range are the final one's.
+  // TypeScript's legacy __decorate applies the earlier decorator to the final
+  // prototype descriptor. Nest therefore serves the later method's body under
+  // the earlier path, unless a later request decorator replaces that metadata.
   methods.set(key, {
     member: modifier === undefined ? member : undefined,
+    redeclared: previous !== undefined,
     decorators:
       previous?.decorators.length && !decorators.some(isRequestMapping)
         ? previous.decorators
@@ -1315,19 +1318,20 @@ function* decoratedMethods(body: Parser.SyntaxNode) {
     // absorbed onto the method after it.
     pending.length = 0;
   }
-  for (const { member, decorators } of prototypeOrder(methods)) {
-    if (member && decorators.length) yield { member, decorators };
+  for (const { member, decorators, redeclared } of prototypeOrder(methods)) {
+    if (member && decorators.length) yield { member, decorators, redeclared };
   }
 }
 
 /** Nest scans Object.getOwnPropertyNames on each prototype, with array indices first. */
 function* prototypeOrder(methods: ReadonlyMap<string | number, PrototypeMethod>) {
+  const maxArrayIndex = 2 ** 32 - 2;
   const indices: Record<string, PrototypeMethod> = Object.create(null);
   const others: PrototypeMethod[] = [];
   for (const [key, method] of methods) {
     // Unknown computed keys use numeric tree-sitter IDs internally. Only a
     // known string name can be an ECMAScript array index.
-    if (typeof key === 'string' && /^(?:0|[1-9]\d*)$/.test(key) && Number(key) < 0xffff_ffff)
+    if (typeof key === 'string' && /^(?:0|[1-9]\d*)$/.test(key) && Number(key) <= maxArrayIndex)
       indices[key] = method;
     else others.push(method);
   }
@@ -1382,14 +1386,13 @@ function collectClassRoutes(
     lineOffset,
     expression: topLevelConstClass(classNode) !== undefined,
   };
-  for (const { member, decorators } of decoratedMethods(body)) {
-    collectMethodRoutes(member, decorators, context, out, inherited);
+  for (const method of decoratedMethods(body)) {
+    collectMethodRoutes(method, context, out, inherited);
   }
 }
 
 function collectMethodRoutes(
-  member: Parser.SyntaxNode,
-  decorators: Parser.SyntaxNode[],
+  { member, decorators, redeclared }: Required<PrototypeMethod>,
   { filePath, prefix, lineOffset, expression }: ClassRouteContext,
   out: ExtractedDecoratorRoute[],
   inherited?: InheritedMethods,
@@ -1410,7 +1413,7 @@ function collectMethodRoutes(
       lineNumber: member.startPosition.row + 1 + lineOffset,
       prefix,
       ...(handlerName === undefined ? {} : { handlerName }),
-      ...(expression || literal != null ? { handlerRange: rangeOf() } : {}),
+      ...(expression || redeclared || literal != null ? { handlerRange: rangeOf() } : {}),
     };
     out.push(route);
     if (inherited?.handlers && key !== null)
