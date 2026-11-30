@@ -30,6 +30,7 @@
  */
 
 import type { Range } from 'gitnexus-shared';
+import { prototypePropertyKey } from '../utils/ecmascript-literals.js';
 import type { ExtractedDecoratorRoute } from '../workers/parse-worker.js';
 import { indexNestStarChains } from './nest-star-chains.js';
 import { normalizeExtractedRoutePath } from './route-path.js';
@@ -503,6 +504,7 @@ function inheritanceForest(
 }
 
 interface RouteEntry {
+  readonly name: string;
   readonly priority: number;
   readonly filePath: string;
   readonly route: NestInheritableRoute;
@@ -608,10 +610,11 @@ class VisibleRoutes {
       this.count -= group.length;
     }
     const added: RouteEntry[] = [];
-    // Reverse insertion puts the first-declared handler first within a class.
+    // The extractor has already selected the final prototype method for each name.
+    // Distinct methods that claim the same URL keep their prototype-key order.
     for (let i = facts.routes.length - 1; i >= 0; i--) {
       const route = facts.routes[i];
-      const name = route.handlerName;
+      const name = prototypePropertyKey(route.handlerName);
       const claim = route.httpMethod + ' ' + normalizeExtractedRoutePath(route.routePath, null);
       let group = this.methods.get(name);
       if (!group) {
@@ -619,6 +622,7 @@ class VisibleRoutes {
         this.methods.set(name, group);
       }
       const entry: RouteEntry = {
+        name,
         filePath,
         route,
         claim,
@@ -638,7 +642,7 @@ class VisibleRoutes {
         if (entry.next) this.claims.set(entry.claim, entry.next);
         else this.claims.delete(entry.claim);
         entry.group.pop();
-        if (!entry.group.length) this.methods.delete(entry.route.handlerName);
+        if (!entry.group.length) this.methods.delete(entry.name);
       }
       for (const [name, group] of hidden) this.methods.set(name, group);
     };
@@ -665,7 +669,7 @@ class VisibleRoutes {
     for (const first of this.claims.values()) {
       for (let entry: RouteEntry | undefined = first; entry; entry = entry.next) {
         if (++probes > remaining) return this.visibleSurvivors(masked);
-        const name = entry.route.handlerName;
+        const name = entry.name;
         if (!masked.has(name) && this.methods.get(name) === entry.group) {
           winners.push(entry);
           break;
@@ -687,7 +691,7 @@ class VisibleRoutes {
     let pending: Set<ControllerGroup> | undefined;
     let remaining = groups.length;
     for (let entry: RouteEntry | undefined = winner; entry && remaining; entry = entry.next) {
-      const name = entry.route.handlerName;
+      const name = entry.name;
       if (this.methods.get(name) !== entry.group) continue;
       const audience = audiences.get(name);
       if (!offerAudience(audience, offered, groups.length)) continue;
@@ -762,7 +766,7 @@ class VisibleRoutes {
     let pending = all;
     const offered = new Set<string>();
     for (let entry: RouteEntry | undefined = winner; entry && pending.size; entry = entry.next) {
-      const name = entry.route.handlerName;
+      const name = entry.name;
       const hidden = hiddenByName.get(name);
       if (this.methods.get(name) !== entry.group || hidden?.size === all.size || offered.has(name))
         continue;
