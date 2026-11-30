@@ -135,12 +135,26 @@ function cutLists(tool: BudgetedListTool, result: Json, n: number): Json {
     // Multi-repo results join on (_repo, id); a bare id can collide across repos.
     const flowKey = (repo: unknown, id: unknown) => JSON.stringify([repo, id]);
     const kept = new Set(out.processes.map((p) => (isRecord(p) ? flowKey(p._repo, p.id) : '')));
-    out.process_symbols = result.process_symbols
+    const rows = result.process_symbols
       .filter(
         (s) =>
           !isRecord(s) || s.process_id === undefined || kept.has(flowKey(s._repo, s.process_id)),
       )
       .slice(0, n);
+    out.process_symbols = rows;
+    // `symbol_count` is the number of a flow's rows in the result, so count the
+    // rows that are still there.
+    const counts = new Map<string, number>();
+    for (const s of rows) {
+      if (!isRecord(s) || s.process_id === undefined) continue;
+      const key = flowKey(s._repo, s.process_id);
+      counts.set(key, (counts.get(key) ?? 0) + 1);
+    }
+    out.processes = out.processes.map((p) =>
+      isRecord(p) && typeof p.symbol_count === 'number'
+        ? { ...p, symbol_count: counts.get(flowKey(p._repo, p.id)) ?? 0 }
+        : p,
+    );
   }
   return out;
 }
@@ -153,7 +167,13 @@ function insideDroppedItem(path: string, shown: Map<string, number>): boolean {
   return false;
 }
 
-function trimmedView(tool: BudgetedListTool, result: Json, n: number, maxTokens: number): Json {
+/** @internal The view that keeps `n` leading items per list; exported for the fitter's tests. */
+export function trimmedView(
+  tool: BudgetedListTool,
+  result: Json,
+  n: number,
+  maxTokens: number,
+): Json {
   const cut = cutLists(tool, result, n);
   const shown = new Map<string, number>();
   forEachList(tool, cut, (path, list) => shown.set(path, list.length));
@@ -170,7 +190,7 @@ function trimmedView(tool: BudgetedListTool, result: Json, n: number, maxTokens:
 /**
  * Returns the result unchanged when it fits (or is not a plain object), the
  * largest trimmed view that fits otherwise, and throws McpBudgetExceededError
- * when even empty lists don't fit. `reservedBytes` covers the next-step hint.
+ * when no trimmed view fits. `reservedBytes` covers the next-step hint.
  */
 export function fitListsToTokenBudget<T>(
   tool: BudgetedListTool,
@@ -186,10 +206,16 @@ export function fitListsToTokenBudget<T>(
   const lengths = new Set<number>([0]);
   forEachList(tool, input, (_, list) => lengths.add(list.length));
   const fits = (n: number) => byteLength(trimmedView(tool, input, n, maxTokens)) <= budget;
-  if (lengths.size === 1 || !fits(0)) throw new McpBudgetExceededError(maxTokens);
+  // Every view holds at least the empty lists and an empty report, so when that
+  // floor is over budget nothing fits.
+  const floor = { ...cutLists(tool, input, 0), trimmedForBudget: { maxTokens, lists: {} } };
+  if (lengths.size === 1 || byteLength(floor) > budget) {
+    throw new McpBudgetExceededError(maxTokens);
+  }
 
   // Size grows with `n` except where a list becomes complete and drops its
-  // `trimmedForBudget` entry. Search each stretch between such points, longest first.
+  // `trimmedForBudget` entry, so a larger view can be smaller than an empty one.
+  // Search each stretch between such points, longest first.
   const starts = [...lengths].sort((a, b) => a - b);
   for (let s = starts.length - 1; s >= 0; s--) {
     const end = s + 1 < starts.length ? starts[s + 1] - 1 : starts[s];
