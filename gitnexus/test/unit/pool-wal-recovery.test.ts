@@ -196,25 +196,32 @@ describe('WAL corruption recovery in doInitLbug (#1402)', () => {
     expect(fs.rename).not.toHaveBeenCalled();
   });
 
-  it('reports writable CHECKPOINT exhaustion as a writer failure', async () => {
-    const { initLbug } = await import('../../src/core/lbug/pool-adapter.js');
-    const engineError = new Error('Buffer pool is full');
-    const writableDb = makeMockDb();
-    connectionQueryMock
-      .mockRejectedValueOnce(new Error("Couldn't replay shadow pages under read-only mode"))
-      .mockResolvedValueOnce({ getAll: vi.fn().mockResolvedValue([]), close: vi.fn() })
-      .mockRejectedValueOnce(engineError);
-    vi.mocked(createLbugDatabase).mockReturnValueOnce(makeMockDb()).mockReturnValueOnce(writableDb);
+  it.each([
+    ['Error', new Error('Buffer pool is full')],
+    ['plain object', { message: 'Buffer pool is full' }],
+  ])(
+    'reports writable CHECKPOINT exhaustion as a writer failure (%s)',
+    async (_label, engineError) => {
+      const { initLbug } = await import('../../src/core/lbug/pool-adapter.js');
+      const writableDb = makeMockDb();
+      connectionQueryMock
+        .mockRejectedValueOnce(new Error("Couldn't replay shadow pages under read-only mode"))
+        .mockResolvedValueOnce({ getAll: vi.fn().mockResolvedValue([]), close: vi.fn() })
+        .mockRejectedValueOnce(engineError);
+      vi.mocked(createLbugDatabase)
+        .mockReturnValueOnce(makeMockDb())
+        .mockReturnValueOnce(writableDb);
 
-    const failure = initLbug('test-writer-pool-full', '/tmp/test-writer-pool-full/lbug');
-    await expect(failure).rejects.toMatchObject({
-      message: expect.stringContaining('writer buffer pool'),
-      cause: engineError,
-    });
-    expect(connectionQueryMock).toHaveBeenLastCalledWith('CHECKPOINT');
-    expect(writableDb.close).toHaveBeenCalled();
-    expect(createLbugDatabase).toHaveBeenCalledTimes(2);
-  });
+      const failure = initLbug('test-writer-pool-full', '/tmp/test-writer-pool-full/lbug');
+      await expect(failure).rejects.toMatchObject({
+        message: expect.stringMatching(/writer buffer pool.*Buffer pool is full/),
+        cause: engineError,
+      });
+      expect(connectionQueryMock).toHaveBeenLastCalledWith('CHECKPOINT');
+      expect(writableDb.close).toHaveBeenCalled();
+      expect(createLbugDatabase).toHaveBeenCalledTimes(2);
+    },
+  );
 
   it('quarantines WAL and reopens read-only when the Ladybug shadow sidecar is missing', async () => {
     const { initLbug } = await import('../../src/core/lbug/pool-adapter.js');
