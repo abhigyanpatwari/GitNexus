@@ -166,6 +166,7 @@ describe('readCompetingBindingDropSummary', () => {
     ['a zero count', { ...valid(), counts: { speedy: 0 } }],
     ['a string count', { ...valid(), counts: { speedy: '1' } }],
     ['names without sites', { ...valid(), totalSites: 0 }],
+    ['a name counted more often than there are sites', { ...valid(), counts: { speedy: 2 } }],
     ['sites without names', { ...valid(), counts: {} }],
     ['an omitted-name count below the cap', { ...valid(), omittedNames: 3 }],
     ['an array', []],

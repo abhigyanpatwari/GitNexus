@@ -196,7 +196,10 @@ export function readCompetingBindingDropSummary(
   if (omittedNames !== undefined && names.length !== MAX_COMPETING_BINDING_NAMES) return undefined;
   for (const name of names) {
     const sites = value.counts[name];
-    if (name.length === 0 || !count(sites) || sites === 0) return undefined;
+    // A name is counted at most once per site, so it cannot exceed the total.
+    if (name.length === 0 || !count(sites) || sites === 0 || sites > value.totalSites) {
+      return undefined;
+    }
   }
   // Every recorded name stands for at least one recorded site, and a site
   // counted under several names is still one site.
