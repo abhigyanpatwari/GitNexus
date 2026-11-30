@@ -346,8 +346,9 @@ export interface ExtractedDecoratorRoute {
    * Name of the handler the route decorator sits on (the decorated
    * method/function — e.g. `create` for `@PostMapping("/orders") Order create()`).
    * Captured at extraction where the decorated definition node is in hand, so
-   * the routes phase can resolve it to a real handler symbol UID via the
-   * SemanticModel (same `(filePath, name) → nodeId` lookup Laravel routes use).
+   * the routes phase can resolve it to a symbol in the declaring file. It looks
+   * up `(handlerFilePath ?? filePath, handlerName)` and uses `handlerRange`
+   * to distinguish declarations that share a name.
    * Absent when the extractor could not identify the decorated definition;
    * resolution then falls back (the Route node simply carries no handlerSymbolId).
    */
