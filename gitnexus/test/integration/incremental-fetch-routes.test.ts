@@ -1,25 +1,25 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { expect, it, vi } from 'vitest';
-import { closeLbug, executeQuery, initLbug } from '../../src/core/lbug/lbug-adapter.js';
+import * as lbugAdapter from '../../src/core/lbug/lbug-adapter.js';
 import { runFullAnalysis } from '../../src/core/run-analyze.js';
 import { getStoragePaths } from '../../src/storage/repo-manager.js';
 import { commitAll, initGitRepo } from '../helpers/temp-git-repo.js';
 import { createTempDir } from '../helpers/test-db.js';
 
 async function readFetchState(repo: string) {
-  await initLbug(getStoragePaths(repo).lbugPath, { skipFts: true });
+  await lbugAdapter.initLbug(getStoragePaths(repo).lbugPath, { skipFts: true });
   try {
-    const targets = await executeQuery(
+    const targets = await lbugAdapter.executeQuery(
       "MATCH (f:File)-[e:CodeRelation]->(r:Route) WHERE e.type = 'FETCHES' " +
         'RETURN f.filePath AS client, r.id AS route ORDER BY client, route',
     );
-    const [route] = await executeQuery(
+    const [route] = await lbugAdapter.executeQuery(
       "MATCH (r:Route {id: 'Route:GET /api/users/me'}) RETURN r.unverifiedConsumers AS count",
     );
     return { targets, unverified: Number(route.count ?? 0) };
   } finally {
-    await closeLbug();
+    await lbugAdapter.closeLbug();
   }
 }
 
@@ -30,6 +30,7 @@ it.each([
   'refreshes an unchanged route and client %s',
   async (_scenario, includeProfile) => {
     const temp = await createTempDir();
+    const deletedFiles = vi.spyOn(lbugAdapter, 'deleteNodesForFiles');
     try {
       const root = await fs.realpath(temp.dbPath);
       const repo = path.join(root, 'repo');
@@ -71,7 +72,11 @@ it.each([
 
       await fs.unlink(path.join(repo, 'guest.ts'));
       commitAll(repo, 'remove the competing route');
+      deletedFiles.mockClear();
       const removed = await runFullAnalysis(repo, options, callbacks);
+      const removals = deletedFiles.mock.calls.flatMap(([files]) => files);
+      expect(removals).toContain('guest.ts');
+      expect(removals).not.toContain('me.ts');
       expect(removed.incrementalStats?.writeMode).toBe('incremental');
       const single = {
         targets: [{ client: 'client.ts', route: 'Route:GET /api/users/me' }, ...retainedTargets],
@@ -89,10 +94,43 @@ it.each([
       await runFullAnalysis(repo, { ...options, force: true, useParseCache: false }, callbacks);
       expect(await readFetchState(repo)).toEqual(ambiguous);
     } finally {
-      await closeLbug();
+      await lbugAdapter.closeLbug();
+      deletedFiles.mockRestore();
       vi.unstubAllEnvs();
       await temp.cleanup();
     }
   },
   180_000,
 );
+
+it('retries count updates across a completed batch and leaves unrelated routes intact', async () => {
+  const temp = await createTempDir();
+  try {
+    await lbugAdapter.initLbug(path.join(temp.dbPath, 'db'), { skipFts: true });
+    await lbugAdapter.executeQuery(
+      "UNWIND range(0, 513) AS i CREATE (:Route {id: 'route' + CAST(i AS STRING), unverifiedConsumers: 0})",
+    );
+    const changes = Array.from({ length: 513 }, (_, i) => ({ id: `route${i}`, count: i + 1 }));
+    await expect(
+      lbugAdapter.updateRouteConsumerCounts([
+        ...changes.slice(0, 512),
+        { id: 'missing', count: 1 },
+      ]),
+    ).rejects.toThrow('A stored Route disappeared');
+    const [first] = await lbugAdapter.executeQuery(
+      "MATCH (r:Route {id: 'route0'}) RETURN r.unverifiedConsumers AS n",
+    );
+    expect(Number(first.n)).toBe(1);
+
+    await lbugAdapter.updateRouteConsumerCounts(changes);
+    const rows = await lbugAdapter.executeQuery(
+      'MATCH (r:Route) RETURN r.id AS id, r.unverifiedConsumers AS n',
+    );
+    expect(new Map(rows.map(({ id, n }) => [id, Number(n)]))).toEqual(
+      new Map([...changes.map(({ id, count }) => [id, count] as const), ['route513', 0]]),
+    );
+  } finally {
+    await lbugAdapter.closeLbug();
+    await temp.cleanup();
+  }
+});
