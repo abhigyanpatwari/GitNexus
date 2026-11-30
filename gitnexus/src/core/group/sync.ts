@@ -360,7 +360,7 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
       const grpcEx = new GrpcExtractor();
       const thriftEx = new ThriftExtractor();
       const topicEx = new TopicExtractor();
-      const socketioEx = new SocketIOExtractor();
+      const socketioEx = new SocketIOExtractor(config.socketio_servers);
       const includeEx = new IncludeExtractor();
 
       for (const [groupPath, regName] of Object.entries(config.repos)) {

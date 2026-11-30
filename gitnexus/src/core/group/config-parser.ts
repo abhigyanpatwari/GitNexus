@@ -122,7 +122,32 @@ export function parseGroupConfig(yamlContent: string): GroupConfig {
   const matching = { ...DEFAULT_MATCHING, ...((raw.matching as object) || {}) };
   const packages = (raw.packages as Record<string, Record<string, string>>) || {};
 
+  const servers: Record<string, string> = {};
+  if (raw.socketio_servers !== undefined) {
+    const input = raw.socketio_servers;
+    if (!input || typeof input !== 'object' || Array.isArray(input)) {
+      throw new Error('socketio_servers must map server source files to HTTP(S) origins');
+    }
+    for (const [file, value] of Object.entries(input)) {
+      const url = typeof value === 'string' && URL.canParse(value) ? new URL(value) : null;
+      if (
+        !url ||
+        !['https:', 'http:'].includes(url.protocol) ||
+        url.origin !== value ||
+        !Object.keys(repos).some((repo) => file.startsWith(repo + '/'))
+      ) {
+        throw new Error(
+          `Invalid socketio_servers entry for ${file}: expected a member/file and canonical HTTP(S) origin`,
+        );
+      }
+      if (Object.values(servers).includes(url.origin))
+        throw new Error(`Duplicate Socket.IO server origin: ${url.origin}`);
+      servers[file] = url.origin;
+    }
+  }
+
   return {
+    ...(raw.socketio_servers === undefined ? {} : { socketio_servers: servers }),
     version: 1,
     name: raw.name as string,
     description: (raw.description as string) || '',

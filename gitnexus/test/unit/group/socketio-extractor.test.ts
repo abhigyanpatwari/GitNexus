@@ -29,7 +29,7 @@ it('recognizes a Socket.IO client listening for a named event', async () => {
 
     expect(contracts).toHaveLength(1);
     expect(contracts[0]).toMatchObject({
-      contractId: 'socketio::question.progress',
+      meta: { eventName: 'question.progress' },
       role: 'consumer',
       symbolRef: { filePath: 'client.ts' },
     });
@@ -66,7 +66,7 @@ it('recognizes a Python Socket.IO client emitting a named event', async () => {
 
     expect(contracts).toHaveLength(1);
     expect(contracts[0]).toMatchObject({
-      contractId: 'socketio::question.progress',
+      meta: { eventName: 'question.progress' },
       type: 'socketio',
       role: 'provider',
       symbolRef: { filePath: 'sender.py' },
@@ -102,8 +102,8 @@ it('resolves nested listeners to their client binding across callbacks and block
     const contracts = await new SocketIOExtractor().extract(null, dir, {
       id: 'client', path: 'client', repoPath: dir, storagePath: path.join(dir, '.gitnexus'),
     });
-    expect(contracts.map(contract => contract.contractId).sort()).toEqual([
-      'socketio::inner', 'socketio::outer',
+    expect(contracts.map(contract => contract.meta.eventName).sort()).toEqual([
+      'inner', 'outer',
     ]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -131,8 +131,8 @@ it.each([
       storagePath: path.join(dir, '.gitnexus'),
     });
 
-    expect(contracts.map(contract => [contract.role, contract.contractId])).toEqual([
-      ['provider', 'socketio::upload.finished'],
+    expect(contracts.map(contract => [contract.role, contract.meta.eventName])).toEqual([
+      ['provider', 'upload.finished'],
     ]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -155,8 +155,8 @@ it('decodes an escaped TypeScript event name', async () => {
       storagePath: path.join(dir, '.gitnexus'),
     });
 
-    expect(contracts.map(contract => contract.contractId)).toEqual([
-      'socketio::task.complete',
+    expect(contracts.map(contract => contract.meta.eventName)).toEqual([
+      'task.complete',
     ]);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
@@ -181,9 +181,37 @@ async def send():
       storagePath: path.join(dir, '.gitnexus'),
     });
 
-    expect(contracts.map(contract => contract.contractId)).toEqual([
-      'socketio::task.complete',
+    expect(contracts.map(contract => contract.meta.eventName)).toEqual([
+      'task.complete',
     ]);
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});
+
+it('tracks unchanged let and var clients and excludes reassigned bindings', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
+  try {
+    fs.writeFileSync(
+      path.join(dir, 'client.ts'),
+      `
+      import { io } from 'socket.io-client';
+      let first = io();
+      var second = io();
+      let replaced = io();
+      replaced = other();
+      first.on('one', handler);
+      second.on('two', handler);
+      replaced.on('wrong', handler);
+    `,
+    );
+    const contracts = await new SocketIOExtractor().extract(null, dir, {
+      id: 'client',
+      path: 'client',
+      repoPath: dir,
+      storagePath: dir,
+    });
+    expect(contracts.map((c) => c.meta.eventName).sort()).toEqual(['one', 'two']);
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
   }

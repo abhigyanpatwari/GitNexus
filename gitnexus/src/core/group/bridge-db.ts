@@ -1182,6 +1182,7 @@ export async function writeBridgeUnlocked(
       // pattern where each link made up to 6 DB round-trips to find its
       // endpoints — see ContractLookupIndex.
       const lookupIndex = createContractLookupIndex();
+      const socketIoNodes = new Set<string>();
 
       // Insert contracts — tolerate individual failures (e.g., a corrupt meta
       // that can't be serialized). The whole sync must not fail because one
@@ -1222,6 +1223,7 @@ export async function writeBridgeUnlocked(
           // Only index on successful insert — the cross-link loop must never
           // resolve to a row that isn't actually in the DB.
           indexContract(lookupIndex, c, id);
+          if (c.type === 'socketio') socketIoNodes.add(id);
         } catch (err) {
           report.contractsFailed++;
           recordError('contract', id, err);
@@ -1263,25 +1265,36 @@ export async function writeBridgeUnlocked(
       // `grpc::Service/Method`) — that's why we resolve each endpoint
       // independently via its own `(repo, role, symbolUid, filePath, symbolName)`
       // tuple rather than matching on contractId.
+      const endpointId = (
+        link: CrossLink,
+        endpoint: CrossLink['from'],
+        role: 'consumer' | 'provider',
+      ) => {
+        // Several Socket.IO contracts can share an indexed File UID. Only the
+        // row for this direction, channel and event belongs to this exact link.
+        if (link.type === 'socketio') {
+          const id = contractNodeId(
+            endpoint.repo,
+            link.contractId,
+            role,
+            endpoint.symbolRef.filePath,
+          );
+          return socketIoNodes.has(id) ? id : null;
+        }
+        return findContractNode(
+          lookupIndex,
+          endpoint.repo,
+          role,
+          endpoint.symbolUid,
+          endpoint.symbolRef.filePath,
+          endpoint.symbolRef.name,
+        );
+      };
       for (const link of crossLinks) {
         const linkId = `${link.from.repo}::${link.contractId}->${link.to.repo}::${link.contractId}`;
         try {
-          const fromId = findContractNode(
-            lookupIndex,
-            link.from.repo,
-            'consumer',
-            link.from.symbolUid,
-            link.from.symbolRef.filePath,
-            link.from.symbolRef.name,
-          );
-          const toId = findContractNode(
-            lookupIndex,
-            link.to.repo,
-            'provider',
-            link.to.symbolUid,
-            link.to.symbolRef.filePath,
-            link.to.symbolRef.name,
-          );
+          const fromId = endpointId(link, link.from, 'consumer');
+          const toId = endpointId(link, link.to, 'provider');
           if (!fromId || !toId) {
             report.linksDroppedMissingNode++;
             continue;

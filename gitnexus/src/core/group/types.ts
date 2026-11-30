@@ -21,6 +21,7 @@ export interface GroupConfig {
   repos: Record<string, string>;
   links: GroupManifestLink[];
   packages: Record<string, Record<string, string>>;
+  socketio_servers?: Record<string, string>;
   detect: DetectConfig;
   matching: MatchingConfig;
 }
