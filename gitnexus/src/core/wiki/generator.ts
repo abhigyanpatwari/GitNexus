@@ -152,6 +152,8 @@ export interface PendingRegrouping {
 }
 
 export interface ModuleTreeNode {
+  /** Generated destination for newly indexed files, retained across review edits. */
+  catchAll?: true;
   name: string;
   slug: string;
   files: string[];
@@ -661,6 +663,9 @@ export class WikiGenerator {
 
       tree.push(node);
     }
+
+    const catchAll = tree.find((node) => node.name === 'Other');
+    if (catchAll) catchAll.catchAll = true;
 
     // Save immutable snapshot for resumability
     await fs.writeFile(snapshotPath, JSON.stringify(tree, null, 2), 'utf-8');
@@ -1175,12 +1180,31 @@ export class WikiGenerator {
       const reviewedTree = (await this.keepsSavedTree(existingMeta))
         ? await this.readSavedTree('module_tree.json')
         : null;
-      const occupied = new Set(await fs.readdir(this.wikiDir));
+      const filenames = await fs.readdir(this.wikiDir);
+      const occupied = new Set(filenames.map((name) => name.toLowerCase()));
       const { leaves, parents } = this.flattenModuleTree([...moduleTree, ...(reviewedTree ?? [])]);
-      for (const { slug } of [...leaves, ...parents]) occupied.add(`${slug}.md`);
+      for (const { slug } of [...leaves, ...parents]) occupied.add(`${slug.toLowerCase()}.md`);
 
-      const addFiles = (tree: ModuleTreeNode[], files: string[]): ModuleTreeNode => {
-        let other = this.findNodeByName(tree, 'Other');
+      // Older generated trees have no marker. Their original snapshot records the grouping.
+      const isLegacyOther = (node: ModuleTreeNode) => !node.catchAll && node.slug === 'other';
+      const legacyOther =
+        [...parents, ...leaves].some(isLegacyOther) &&
+        (await this.readSavedTree('first_module_tree.json'))?.some(
+          (node) => node.name === 'Other' && isLegacyOther(node),
+        );
+      const findCatchAll = (tree: ModuleTreeNode[]) => {
+        const { leaves, parents } = this.flattenModuleTree(tree);
+        const nodes = [...parents, ...leaves];
+        return (
+          nodes.find((node) => node.catchAll) ??
+          (legacyOther ? nodes.find(isLegacyOther) : undefined)
+        );
+      };
+      const addFiles = (
+        tree: ModuleTreeNode[],
+        files: string[],
+        other: ModuleTreeNode | undefined,
+      ): ModuleTreeNode => {
         if (!other) {
           let slug = 'other';
           let suffix = 2;
@@ -1188,16 +1212,20 @@ export class WikiGenerator {
             slug = `other-${suffix}`;
             suffix++;
           }
-          other = { name: 'Other', slug, files: [] };
+          let name = 'Other';
+          let number = 2;
+          while (this.findNodeByName(tree, name)) name = `Other ${number++}`;
+          other = { name, slug, files: [] };
           tree.push(other);
         }
+        other.catchAll = true;
         const leaf = other.children?.at(-1) ?? other;
         leaf.files.push(...files);
         return leaf;
       };
 
-      const hadOther = this.findNodeByName(moduleTree, 'Other') !== null;
-      const leaf = addFiles(moduleTree, newFiles);
+      const hadOther = findCatchAll(moduleTree);
+      const leaf = addFiles(moduleTree, newFiles, hadOther);
       if (!hadOther) newOtherPage = path.join(this.wikiDir, `${leaf.slug}.md`);
       affectedModules.add(leaf.name);
       for (const parent of moduleTree) {
@@ -1208,7 +1236,7 @@ export class WikiGenerator {
       if (reviewedTree) {
         const reviewedFiles = new Set(Object.values(this.extractModuleFiles(reviewedTree)).flat());
         const missing = newFiles.filter((file) => !reviewedFiles.has(file));
-        if (missing.length > 0) addFiles(reviewedTree, missing);
+        if (missing.length > 0) addFiles(reviewedTree, missing, findCatchAll(reviewedTree));
       }
       treeToSave = reviewedTree ?? moduleTree;
     }

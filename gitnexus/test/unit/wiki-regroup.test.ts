@@ -585,7 +585,63 @@ describe('wiki runs that group the files again', () => {
     expect((await meta()).moduleFiles).toEqual({ Platform: API, Other: ['jobs/new.ts'] });
     expect(await savedTree()).toEqual([
       platform,
-      { name: 'Other', slug: 'other-2', files: ['jobs/new.ts'] },
+      { name: 'Other', slug: 'other-2', files: ['jobs/new.ts'], catchAll: true },
+    ]);
+  });
+
+  it.each(['Other', 'Misc'])('recognizes a legacy catch-all named %s', async (name) => {
+    await generate(['misc.ts'], { Other: ['misc.ts'] });
+    const tree = await savedTree();
+    delete tree[0].catchAll;
+    await fs.writeFile(path.join(wikiPath, 'first_module_tree.json'), JSON.stringify(tree));
+    tree[0].name = name;
+    const previous = await meta();
+    previous.moduleTree = tree;
+    await fs.writeFile(path.join(wikiPath, 'meta.json'), JSON.stringify(previous));
+    await fs.writeFile(path.join(wikiPath, 'module_tree.json'), JSON.stringify(tree));
+    await commit('jobs/new.ts');
+    await run();
+
+    expect((await meta()).moduleFiles).toEqual({ [name]: ['misc.ts', 'jobs/new.ts'] });
+    expect((await savedTree())[0].catchAll).toBe(true);
+  });
+
+  it('preserves a reviewed module named Other when assigning new files', async () => {
+    await generate(API, { Platform: API });
+    const [platform] = await savedTree();
+    platform.name = 'Other';
+    await fs.writeFile(path.join(wikiPath, 'module_tree.json'), JSON.stringify([platform]));
+    await run({ force: true });
+    const platformPage = await page('platform');
+
+    await commit('jobs/new.ts');
+    await run();
+    await commit('jobs/next.ts');
+    await run();
+
+    expect(await page('platform')).toBe(platformPage);
+    const [reviewed, catchAll] = await savedTree();
+    expect(reviewed).toEqual(platform);
+    expect(catchAll.files).toEqual(['jobs/new.ts', 'jobs/next.ts']);
+    expect((await meta()).moduleFiles).toEqual({ Other: API, [catchAll.name]: catchAll.files });
+    expect(prompts.get(catchAll.name)).toContain('--- jobs/next.ts ---');
+  });
+
+  it('reserves existing and reviewed page names regardless of case', async () => {
+    await generate(API, { Api: API });
+    await fs.writeFile(path.join(wikiPath, 'Other.md'), 'Existing page');
+    const tree = await savedTree();
+    tree[0].slug = 'Other-2';
+    await fs.writeFile(path.join(wikiPath, 'module_tree.json'), JSON.stringify(tree));
+
+    await commit('jobs/new.ts');
+    await run();
+
+    expect(await page('Other')).toBe('Existing page');
+    expect(await pages()).toContain('other-3.md');
+    expect(await savedTree()).toEqual([
+      ...tree,
+      { name: 'Other', slug: 'other-3', files: ['jobs/new.ts'], catchAll: true },
     ]);
   });
 
@@ -620,10 +676,34 @@ describe('wiki runs that group the files again', () => {
     expect(names(await savedTree())).toEqual(['Reviewed API', 'Other']);
   });
 
+  it('adds new files to a catch-all moved under a reviewed parent', async () => {
+    await generate([...API, 'misc.ts'], { Api: API, Other: ['misc.ts'] });
+    const [api, other] = await savedTree();
+    api.children = [{ name: 'Endpoints', slug: 'endpoints', files: api.files }, other];
+    api.files = [];
+    await fs.writeFile(path.join(wikiPath, 'module_tree.json'), JSON.stringify([api]));
+
+    await commit('jobs/new.ts');
+    await run();
+
+    other.files.push('jobs/new.ts');
+    expect(await savedTree()).toEqual([api]);
+
+    await run({ force: true });
+    await commit('jobs/next.ts');
+    requests = [];
+    await run();
+
+    other.files.push('jobs/next.ts');
+    expect(await savedTree()).toEqual([api]);
+    expect(requests).toEqual(['Other', 'Api', 'overview']);
+    expect(prompts.get('Other')).toContain('--- jobs/next.ts ---');
+  });
+
   it('uses the generated pages in the viewer until a reviewed catch-all is applied', async () => {
-    await generate(API, { Api: API });
+    await generate([...API, 'misc.ts'], { Api: API, Other: ['misc.ts'] });
     const tree = await savedTree();
-    tree.push({ name: 'Other', slug: 'misc', files: [] });
+    tree[1].slug = 'misc';
     await fs.writeFile(path.join(wikiPath, 'module_tree.json'), JSON.stringify(tree));
     await commit('jobs/new.ts');
 
@@ -633,7 +713,10 @@ describe('wiki runs that group the files again', () => {
       return /var TREE = (.*);/.exec(html)?.[1];
     };
     expect(await viewerTree()).toBe(JSON.stringify((await meta()).moduleTree));
-    expect((await savedTree()).at(-1)).toMatchObject({ slug: 'misc', files: ['jobs/new.ts'] });
+    expect((await savedTree()).at(-1)).toMatchObject({
+      slug: 'misc',
+      files: ['misc.ts', 'jobs/new.ts'],
+    });
 
     await run({ force: true });
     expect(await pages()).toEqual(['api.md', 'misc.md', 'overview.md']);
