@@ -17,7 +17,8 @@ evidence before relying on it.
 ### Codex (user-level install)
 
 ```
-cp -r .claude/skills/gitnexus-work ~/.agents/skills/gitnexus-work
+mkdir -p ~/.agents/skills/gitnexus-work
+cp -R .claude/skills/gitnexus-work/. ~/.agents/skills/gitnexus-work/
 ```
 
 Optionally, for an explicit slash command, create
