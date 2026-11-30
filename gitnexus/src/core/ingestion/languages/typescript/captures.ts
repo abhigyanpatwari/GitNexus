@@ -116,9 +116,10 @@ function namespaceExportEvidence(body: SyntaxNode, filePath: string) {
   return { implicit, aliases };
 }
 
-function methodNameCaptureTag(grouped: CaptureMatch) {
-  if (grouped['@declaration.method']) return '@declaration.name';
-  if (grouped['@reference.call.member']) return '@reference.name';
+function memberNameCaptureTag(grouped: CaptureMatch) {
+  if (grouped['@declaration.method'] || grouped['@enum.member']) return '@declaration.name';
+  if (grouped['@reference.call.member'] || grouped['@reference.literal-key'])
+    return '@reference.name';
   if (grouped['@type-binding.return']) return '@type-binding.name';
 }
 
@@ -512,10 +513,10 @@ export function emitTsScopeCaptures(
           values;
       }
     }
-    const methodKey = methodNameCaptureTag(grouped);
-    const nameNode = methodKey && groupedNodes[methodKey];
+    const nameTag = memberNameCaptureTag(grouped);
+    const nameNode = nameTag && groupedNodes[nameTag];
     if (
-      methodKey &&
+      nameTag &&
       nameNode &&
       nameNode.type !== 'identifier' &&
       nameNode.type !== 'property_identifier' &&
@@ -523,17 +524,17 @@ export function emitTsScopeCaptures(
     ) {
       const key = literalMethodName(nameNode);
       if (key === undefined) continue;
-      grouped[methodKey] = { ...grouped[methodKey], text: key };
-      if (methodKey === '@type-binding.name') {
+      grouped[nameTag] = { ...grouped[nameTag], text: key };
+      if (nameTag === '@type-binding.name') {
         // Same-named methods on different owners may return different types.
         grouped['@type.member-return'] = syntheticCapture('@type.member-return', nameNode, key);
-      } else if (methodKey === '@reference.name') {
+      } else if (nameTag === '@reference.name' && grouped['@reference.call.member']) {
         bracketReceivers ??= new Map();
         bracketReceivers.set(
           callRangeKey(grouped['@reference.call.member'].range),
           callRangeKey(grouped['@reference.receiver'].range),
         );
-      } else if (key.includes('.')) {
+      } else if (nameTag === '@declaration.name' && key.includes('.')) {
         // A dot inside the property key cannot be recovered by splitting its qualified name.
         grouped['@declaration.literal-member-name'] = syntheticCapture(
           '@declaration.literal-member-name',
@@ -610,9 +611,12 @@ export function emitTsScopeCaptures(
     // we rely on this emit-side filter so the query stays simple.
     if (grouped['@reference.read.member'] !== undefined) {
       const anchor = grouped['@reference.read.member'];
+      const captured = groupedNodes['@reference.read.member'];
       const memberNode =
-        findSelfOrAncestorOfType(groupedNodes['@reference.read.member'], 'member_expression') ??
-        findNodeAtRange(tree.rootNode, anchor.range, 'member_expression');
+        captured?.type === 'subscript_expression'
+          ? captured
+          : (findSelfOrAncestorOfType(captured, 'member_expression') ??
+            findNodeAtRange(tree.rootNode, anchor.range, 'member_expression'));
       if (memberNode === null || !shouldEmitReadMember(memberNode)) {
         continue;
       }
