@@ -1,7 +1,11 @@
 import type { ScopeResolutionIndexes } from '../../src/core/ingestion/model/scope-resolution-indexes.js';
 import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
 import { describe, expect, it } from 'vitest';
-import { collectKotlinCaptureSideChannel } from '../../src/core/ingestion/languages/kotlin/capture-side-channel.js';
+import {
+  applyKotlinCaptureSideChannel,
+  collectKotlinCaptureSideChannel,
+  kotlinPackageFunctionVisibility,
+} from '../../src/core/ingestion/languages/kotlin/capture-side-channel.js';
 import { emitKotlinScopeCaptures } from '../../src/core/ingestion/languages/kotlin/captures.js';
 import {
   isKotlinPackageSiblingVisibilityIncomplete,
@@ -10,6 +14,44 @@ import {
 import { setKotlinPackageFact } from '../../src/core/ingestion/languages/kotlin/package-facts.js';
 import type { JvmPackageFact } from '../../src/core/ingestion/languages/jvm/package-facts.js';
 import { createJvmPackageSiblingVisibility } from '../../src/core/ingestion/languages/jvm/package-siblings.js';
+import { isJvmSourceVisible } from '../../src/core/ingestion/languages/jvm/source-visibility.js';
+
+describe('Kotlin Multiplatform source-set visibility', () => {
+  it.each([
+    ['androidUnitTest', 'iosMain', false],
+    ['androidInstrumentedTest', 'iosMain', false],
+    ['androidUnitTest', 'androidMain', true],
+    ['androidHostTest', 'commonTest', true],
+    ['androidDeviceTest', 'commonTest', false],
+    ['androidInstrumentedTest', 'commonMain', true],
+    ['androidUnitTest', 'androidInstrumentedTest', false],
+    ['androidDebug', 'androidMain', true],
+    ['androidMain', 'androidDebug', false],
+    ['androidDebug', 'androidRelease', false],
+    ['androidRelease', 'androidUnitTest', false],
+    ['androidDebug', 'iosMain', false],
+    ['iosMain', 'androidDebug', false],
+    ['jsMain', 'webMain', true],
+    ['wasmJsMain', 'webMain', true],
+    ['jvmMain', 'webMain', false],
+    ['jvmMain', 'iosMain', false],
+    ['iosMain', 'jvmMain', false],
+    ['iosMain', 'iosArm64Main', false],
+    ['iosArm64Main', 'iosSimulatorArm64Main', false],
+    ['iosArm64Main', 'iosMain', true],
+    ['iosArm64Main', 'appleMain', true],
+    ['iosArm64Main', 'nativeMain', true],
+    ['iosArm64Main', 'commonMain', true],
+    ['jvmTest', 'jvmMain', true],
+    ['jvmMain', 'jvmTest', false],
+    ['commonTest', 'jvmMain', false],
+    ['sharedToolsMain', 'jvmMain', true],
+  ] as const)('checks %s against %s', (from, candidate, expected) => {
+    const file = (sourceSet: string) => `lib/src/${sourceSet}/kotlin/api/Bindings.kt`;
+    expect(isJvmSourceVisible(file(from), file(candidate), 'public')).toBe(expected);
+    expect(isJvmSourceVisible(file(from), file(candidate), 'internal')).toBe(expected);
+  });
+});
 
 interface LanguagePackageHarness {
   readonly label: string;
@@ -202,7 +244,7 @@ describe('JVM package sibling functions', () => {
         languageLabel: 'test',
         getPackageFact: () => fact,
         mergeSiblingTypeBindings: false,
-        ...(withFunctions ? { includeTopLevelFunction: () => true } : {}),
+        ...(withFunctions ? { topLevelFunctionVisibility: () => 'public' as const } : {}),
       });
       const indexes = emptyIndexes();
       visibility.populateNamespaceSiblings(files, indexes, {
@@ -249,6 +291,44 @@ describe('JVM package sibling functions', () => {
     const { names, incomplete } = injectedInto(files, caller, '1');
     expect(names.pick).toBeUndefined();
     expect(incomplete).toBe(true);
+  });
+
+  it('restores Kotlin function visibility and treats older positions as module-local', () => {
+    const filePath = 'lib/src/main/kotlin/Carrier.kt';
+    const parsed = moduleWithClass(filePath, 0);
+    const def = {
+      ...functionDef(filePath, 'work', 0),
+      nameRange: { startLine: 2, startCol: 4, endLine: 2, endCol: 8 },
+    };
+    const restore = (packageFunctions: unknown[]) =>
+      applyKotlinCaptureSideChannel({
+        ...parsed,
+        captureSideChannel: {
+          kind: 'kotlin',
+          companionScopes: [],
+          classAnnotations: [],
+          packageFunctions,
+        },
+      });
+
+    restore([['2:4', 'public']]);
+    expect(kotlinPackageFunctionVisibility(def)).toBe('public');
+    restore(['2:4']);
+    expect(kotlinPackageFunctionVisibility(def)).toBe('internal');
+    restore([null, ['2:4', 'invalid']]);
+    expect(kotlinPackageFunctionVisibility(def)).toBeUndefined();
+    restore([]);
+    expect(kotlinPackageFunctionVisibility(def)).toBeUndefined();
+  });
+
+  it('allows platform production code to use commonMain while excluding platform tests', () => {
+    const platform = moduleWithClass('lib/src/jvmMain/kotlin/api/Use.kt', 0);
+    const common = functionFile('lib/src/commonMain/kotlin/api/Shared.kt', 1, 'shared', 1);
+    const tests = functionFile('lib/src/jvmTest/kotlin/api/Test.kt', 2, 'testOnly', 1);
+    const candidates = [platform, common, tests];
+    expect(injectedInto(candidates, platform, undefined).names).toEqual({
+      shared: [`Function:${common.filePath}:shared#0`],
+    });
   });
 
   it('does not offer a test source set function to production code', () => {
