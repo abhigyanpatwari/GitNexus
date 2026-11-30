@@ -57,6 +57,26 @@ import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 
+const SWIFT_INTEGER_LITERALS = new Set([
+  'integer_literal',
+  'hex_literal',
+  'oct_literal',
+  'bin_literal',
+]);
+
+/**
+ * A Swift subscript (`repos[0]`, a call node whose suffix is `[...]`) selects
+ * one element only with a single integer-literal operand. A range, a range
+ * held in a variable, or any other operand may select a slice or call a
+ * user-defined subscript, so it is left unresolved.
+ */
+function swiftSubscriptSelectsElement(subscript: SyntaxNode): boolean {
+  const operands = subscript.lastNamedChild?.firstNamedChild?.namedChildren ?? [];
+  if (operands.length !== 1) return false;
+  const [operand] = operands;
+  return SWIFT_INTEGER_LITERALS.has((operand.childForFieldName('value') ?? operand).type);
+}
+
 /**
  * Name of the type that lexically owns `node` — the nearest enclosing
  * `class_declaration` (which in tree-sitter-swift is also how `struct` and
@@ -215,7 +235,12 @@ export function emitSwiftScopeCaptures(
       // instead of re-parsing the receiver's source text. Self-gating: a
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeReceiverChainCapture(
+        grouped,
+        nodeMap['@reference.receiver'],
+        undefined,
+        swiftSubscriptSelectsElement,
+      );
       out.push(grouped); // defensive fallback
       continue;
     }
@@ -286,7 +311,12 @@ export function emitSwiftScopeCaptures(
       // instead of re-parsing the receiver's source text. Self-gating: a
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeReceiverChainCapture(
+        grouped,
+        nodeMap['@reference.receiver'],
+        undefined,
+        swiftSubscriptSelectsElement,
+      );
       out.push(grouped);
       continue;
     }
@@ -383,7 +413,12 @@ export function emitSwiftScopeCaptures(
       // instead of re-parsing the receiver's source text. Self-gating: a
       // non-call match, an absent receiver, or a chain with no nameable base
       // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeReceiverChainCapture(
+        grouped,
+        nodeMap['@reference.receiver'],
+        undefined,
+        swiftSubscriptSelectsElement,
+      );
       out.push(grouped);
 
       const recvNode = nodeIfType(nodeMap['@scope.function'], ...RECEIVER_NODE_TYPES);
@@ -459,7 +494,12 @@ export function emitSwiftScopeCaptures(
     // instead of re-parsing the receiver's source text. Self-gating: a
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+    synthesizeReceiverChainCapture(
+      grouped,
+      nodeMap['@reference.receiver'],
+      undefined,
+      swiftSubscriptSelectsElement,
+    );
     out.push(grouped);
   }
 

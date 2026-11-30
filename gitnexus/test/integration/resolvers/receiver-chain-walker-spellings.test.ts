@@ -352,6 +352,15 @@ func rangeIndexElement(repos: [User]) {
     repos[(0..<2)].first?.save()
     repos[((((0..<2))))].first?.save()
 }
+
+func rangeVariableIndexElement(repos: [User]) {
+    let range = 0..<2
+    repos[range].first?.save()
+}
+
+func variableIndexElement(repos: [User], i: Int) {
+    repos[i].save()
+}
 `,
     },
     rows: [
@@ -421,12 +430,13 @@ func rangeIndexElement(repos: [User]) {
         drops: [],
       },
       {
-        // A dictionary subscript is keyed and yields an optional: refused, not read as an array.
+        // A dictionary subscript is keyed and yields an optional. The string operand
+        // proves no element, so no chain is minted and nothing is recorded.
         language: 'swift',
         source: 'dictionaryValue',
         member: 'save',
         targets: [],
-        drops: ['main.swift:34'],
+        drops: [],
       },
       {
         // One index into `[[User]]` is `[User]`, which declares no `save`.
@@ -445,6 +455,24 @@ func rangeIndexElement(repos: [User]) {
         member: 'save',
         targets: [],
         drops: ['main.swift:42', 'main.swift:43', 'main.swift:44'],
+      },
+      {
+        // A range held in a variable is still a range: only an integer-literal
+        // operand proves the subscript selects one element.
+        language: 'swift',
+        source: 'rangeVariableIndexElement',
+        member: 'save',
+        targets: [],
+        drops: ['main.swift:49'],
+      },
+      {
+        // The deliberate cost of that rule: a non-literal operand is ambiguous
+        // without its type, so `repos[i]` mints no chain and stays unresolved.
+        language: 'swift',
+        source: 'variableIndexElement',
+        member: 'save',
+        targets: [],
+        drops: [],
       },
     ],
   },

@@ -15,7 +15,7 @@ import type { Capture } from 'gitnexus-shared';
 
 import type { SyntaxNode } from './ast-helpers.js';
 import { syntheticCapture } from './ast-helpers.js';
-import { extractMixedChain } from './call-analysis.js';
+import { extractMixedChain, type ElementIndexEvidence } from './call-analysis.js';
 import { encodeReceiverChain } from './receiver-chain-codec.js';
 
 /** Tag prefix marking a match as a CALL. `@reference.callable` is deliberately
@@ -56,12 +56,13 @@ export function synthesizeReceiverChainCapture(
   grouped: Record<string, Capture>,
   receiverNode: SyntaxNode | undefined | null,
   literalIndexName?: (index: SyntaxNode | null) => string | undefined,
+  isElementIndex?: ElementIndexEvidence,
 ): void {
   if (receiverNode === undefined || receiverNode === null) return;
   if (grouped['@reference.receiver-chain'] !== undefined) return;
   if (!isReceiverMatch(grouped)) return;
 
-  const extracted = extractMixedChain(receiverNode, literalIndexName);
+  const extracted = extractMixedChain(receiverNode, literalIndexName, isElementIndex);
   if (extracted === undefined || extracted.baseReceiverName === undefined) return;
 
   const encoded = encodeReceiverChain(extracted.baseReceiverName, extracted.chain);
