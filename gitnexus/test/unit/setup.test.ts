@@ -495,34 +495,44 @@ describe('setupClaudeCode', () => {
     },
   );
 
-  it.skipIf(path.sep !== '/')('follows symlinks before parent segments in WSL PATH', async () => {
-    setPlatform('linux');
-    vi.stubEnv('WSL_DISTRO_NAME', 'Ubuntu');
-    const oldExit = process.exitCode;
-    process.exitCode = undefined;
-    try {
-      const linux = await createWslInstallation(
-        'physical/bin',
-        Buffer.from([0x7f, 0x45, 0x4c, 0x46]),
-      );
-      await createWslInstallation('bin', windowsHeader());
-      const child = path.join(tempHome, 'physical', 'child');
-      const link = path.join(tempHome, 'link');
-      await fs.mkdir(child);
-      await fs.symlink(child, link);
-      vi.stubEnv('PATH', link + '/../bin');
+  it.skipIf(path.sep !== '/').each([false, true])(
+    'follows symlinks before parent segments in WSL PATH (physical Windows addon: %s)',
+    async (physicalWindows) => {
+      setPlatform('linux');
+      vi.stubEnv('WSL_DISTRO_NAME', 'Ubuntu');
+      const oldExit = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        const elf = Buffer.from([0x7f, 0x45, 0x4c, 0x46]);
+        const windows = windowsHeader();
+        const physical = await createWslInstallation(
+          'physical/bin',
+          physicalWindows ? windows : elf,
+        );
+        await createWslInstallation('bin', physicalWindows ? elf : windows);
+        const child = path.join(tempHome, 'physical', 'child');
+        const link = path.join(tempHome, 'link');
+        await fs.mkdir(child);
+        await fs.symlink(child, link);
+        vi.stubEnv('PATH', link + '/../bin');
 
-      const { setupCommand } = await import('../../src/cli/setup.js');
-      await setupCommand({ codingAgent: 'claude' });
+        const { setupCommand } = await import('../../src/cli/setup.js');
+        await setupCommand({ codingAgent: 'claude' });
 
-      expect(process.exitCode).toBeUndefined();
-      const config = JSON.parse(await fs.readFile(path.join(tempHome, '.claude.json'), 'utf8'));
-      expect(await fs.realpath(config.mcpServers.gitnexus.command)).toBe(linux);
-    } finally {
-      process.exitCode = oldExit;
-      vi.unstubAllEnvs();
-    }
-  });
+        expect(process.exitCode).toBe(physicalWindows ? 1 : undefined);
+        if (physicalWindows) {
+          expect(logLines()).toContain('Only Windows-native GitNexus installations');
+          expect(logLines()).not.toContain('MCP is ready!');
+        } else {
+          const config = JSON.parse(await fs.readFile(path.join(tempHome, '.claude.json'), 'utf8'));
+          expect(await fs.realpath(config.mcpServers.gitnexus.command)).toBe(physical);
+        }
+      } finally {
+        process.exitCode = oldExit;
+        vi.unstubAllEnvs();
+      }
+    },
+  );
 
   it.skipIf(path.sep !== '/').each([false, true])(
     'preserves a stored WSL command with parent segments and reports ambiguity only across symlinks (symlink: %s)',
