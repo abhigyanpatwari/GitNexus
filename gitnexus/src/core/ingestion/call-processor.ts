@@ -71,6 +71,37 @@ interface RouteHandlerResolutionContext {
   readonly nodeStartColumn?: (nodeId: string) => number | undefined;
 }
 
+/** A shared graph id cannot distinguish separate ownerless method declarations. */
+function ownerlessMethod(def: SymbolDefinition): boolean {
+  return def.type === 'Method' && !def.ownerId;
+}
+
+/** Map each starting position of a same-name bucket to its one proven declaration.
+ * Null permanently marks a collision, including distinct graph ids at the same position. */
+function indexHandlerPositions(
+  defs: readonly SymbolDefinition[],
+  startLine: (id: string) => number | undefined,
+  startColumn: (id: string) => number | undefined,
+): Map<string, SymbolDefinition | null> {
+  const positions = new Map<string, SymbolDefinition | null>();
+  for (const def of defs) {
+    const line = startLine(def.nodeId);
+    const column = startColumn(def.nodeId);
+    if (line === undefined || column === undefined) continue;
+    const key = `${line}:${column}`;
+    const previous = positions.get(key);
+    if (previous === undefined) {
+      positions.set(key, def);
+    } else if (
+      previous &&
+      (previous.nodeId !== def.nodeId || ownerlessMethod(previous) || ownerlessMethod(def))
+    ) {
+      positions.set(key, null);
+    }
+  }
+  return positions;
+}
+
 /** Same Function/Method gate as data-route resolution (`routeCallables`). */
 function routeCallableDefs(defs: readonly SymbolDefinition[]): readonly SymbolDefinition[] {
   return defs.filter((def) => def.type === 'Function' || def.type === 'Method');
@@ -432,18 +463,22 @@ export function resolveRouteHandlerSymbols(
   // `startLine`; a `Range` line is 1-based. No position reader, or no
   // definition at that position → undefined: the nearest one is another
   // declaration.
+  // lookupExactAll returns the bucket itself. The graph and its symbols are fixed
+  // during this invocation; a subsequent resolution gets a fresh cache.
+  const handlerPositions = new Map<
+    readonly SymbolDefinition[],
+    Map<string, SymbolDefinition | null>
+  >();
   const declaredAt = (defs: readonly SymbolDefinition[], range: Range): string | undefined => {
     const startLine = routeContext?.nodeStartLine;
     const startColumn = routeContext?.nodeStartColumn;
     if (startLine === undefined || startColumn === undefined) return undefined;
-    const line = toZeroBasedLine(range.startLine);
-    const matches = defs.filter(
-      (def) => startLine(def.nodeId) === line && startColumn(def.nodeId) === range.startCol,
-    );
-    // Two declarations can collapse onto one graph id and share its surviving position.
-    if (matches.length > 1 && matches.some((def) => def.type === 'Method' && !def.ownerId))
-      return undefined;
-    return uniqueById(matches)?.nodeId;
+    let positions = handlerPositions.get(defs);
+    if (!positions) {
+      positions = indexHandlerPositions(defs, startLine, startColumn);
+      handlerPositions.set(defs, positions);
+    }
+    return positions.get(`${toZeroBasedLine(range.startLine)}:${range.startCol}`)?.nodeId;
   };
 
   const routeCallables = (defs: readonly SymbolDefinition[]): readonly SymbolDefinition[] =>
@@ -622,7 +657,7 @@ export function resolveRouteHandlerSymbols(
     // An inherited handler is declared in another file than the route's own,
     // where another class may declare a method of the same name.
     const defs = model.symbols.lookupExactAll(dr.handlerFilePath ?? dr.filePath, dr.handlerName);
-    if (defs.length === 1) return defs[0]?.nodeId;
+    if (defs.length <= 1) return defs[0]?.nodeId;
     return dr.handlerRange === undefined ? undefined : declaredAt(defs, dr.handlerRange);
   };
 
