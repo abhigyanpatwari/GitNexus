@@ -13,7 +13,7 @@
  * `typescript-hooks.test.ts` alongside Units 3–5.
  */
 
-import { describe, it, expect } from 'vitest';
+import { describe, it, expect, vi } from 'vitest';
 import { parseSourceSafe } from '../../../../src/core/tree-sitter/safe-parse.js';
 import { getTsParser } from '../../../../src/core/ingestion/languages/typescript/query.js';
 import { synthesizeTsLocalImports } from '../../../../src/core/ingestion/languages/typescript/local-loaders.js';
@@ -386,6 +386,30 @@ describe('emitTsScopeCaptures — type bindings', () => {
 
     expect(targets('@type-binding.assertion')).toEqual(['User']);
     expect(targets('@type-binding.constructor')).toEqual(['models.User']);
+  });
+
+  it.each(['test.ts', 'test.tsx'])('walks comments in a const assertion once in %s', (file) => {
+    const source = `const value = (new models.User() as ${'/*comment*/'.repeat(64)} const);`;
+    const tree = getTsParser(file).parse(source);
+    if (!tree) throw new Error('Expected an assertion syntax tree');
+    const comment = tree.rootNode.descendantsOfType('comment')[0];
+    const previous = vi.spyOn(
+      Object.getPrototypeOf(comment) as typeof comment,
+      'previousNamedSibling',
+      'get',
+    );
+    try {
+      const captures = emitTsScopeCaptures(source, file, tree);
+      expect(
+        captures
+          .filter((m) => m['@type-binding.constructor'])
+          .map((m) => m['@type-binding.type'].text),
+      ).toEqual(['models.User']);
+      expect(captures.some((m) => m['@type-binding.assertion'])).toBe(false);
+      expect(previous).not.toHaveBeenCalled();
+    } finally {
+      previous.mockRestore();
+    }
   });
 
   it('captures parameter annotations (object types)', () => {
