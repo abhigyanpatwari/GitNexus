@@ -80,7 +80,7 @@ import {
   bindsTypeParameter,
   findClassBindingInScope,
   findEnclosingClassDef,
-  isReceiverOwnedButUnbound,
+  inspectOwnedReceiver,
   findExportedDef,
   namespaceImportAllowsMember,
   findExportedDefIncludingImportedNames,
@@ -1919,15 +1919,7 @@ function emitReceiverBoundCallsInPass(
         }
       }
 
-      // ── owned-but-unbound receiver ───────────────────────────────
-      // The language declared this scope REBINDS the receiver and gave
-      // it no type — a JS/TS ordinary `function`, whose `this` comes
-      // from the call site (#2701). No enclosing type can be its type,
-      // so this is a definitive negative, not a miss: suppress the site
-      // instead of letting the receiver-blind lexical fallback in
-      // `lookupCore` match the enclosing class's member by name.
-      // No-op for every language that leaves `Scope.ownsReceivers` unset.
-      if (isReceiverOwnedButUnbound(site.inScope, baseName, scopes)) {
+      const suppressOwnedButUnbound = (): void => {
         options.recordSourceBinding?.(site, {
           status: 'blocked',
           targetDefIds: [],
@@ -1943,6 +1935,124 @@ function emitReceiverBoundCallsInPass(
           candidateIds: [],
           siteKind: site.kind,
         });
+        handledSites.add(siteKey);
+      };
+
+      // ── owned-but-unbound / class-static owned receiver ──────────
+      // The language declared this scope REBINDS the receiver and gave
+      // it no type — a JS/TS ordinary `function`, whose `this` comes
+      // from the call site (#2701), OR a class-static initializer block
+      // (`ownsClassStaticReceiver`), whose `this` resolves strictly to
+      // static members of its immediate enclosing class (+ MRO).
+      // No-op for every language that leaves `Scope.ownsReceivers` unset.
+      const ownedReceiver =
+        baseName === undefined
+          ? ({ kind: 'none' } as const)
+          : inspectOwnedReceiver(site.inScope, baseName, scopes);
+      if (ownedReceiver.kind === 'unbound') {
+        suppressOwnedButUnbound();
+        continue;
+      }
+
+      if (ownedReceiver.kind === 'class-static' && receiverName === baseName) {
+        sourceBindingGrounded = true;
+        const enclosingClass = findEnclosingClassDef(ownedReceiver.scope.id, scopes, {
+          stopAtUnnamedClass: true,
+        });
+        if (enclosingClass === undefined) {
+          suppressOwnedButUnbound();
+          continue;
+        }
+        const languageResolution =
+          site.kind === 'call'
+            ? provider.resolveReceiverMember?.(
+                enclosingClass,
+                memberName,
+                site,
+                scopes,
+                model,
+                excludeFromClass,
+              )
+            : undefined;
+        if (suppressProviderResult(languageResolution, site, parsed.filePath)) continue;
+        const resolvedByProvider =
+          languageResolution?.kind === 'resolved' &&
+          !excludeFromClass(languageResolution.definition)
+            ? languageResolution.definition
+            : undefined;
+        providerSelectedMember = resolvedByProvider !== undefined;
+        const chain = [
+          enclosingClass.nodeId,
+          ...scopes.methodDispatch.mroFor(enclosingClass.nodeId),
+        ];
+        let memberDef = resolvedByProvider;
+        let ambiguousOwnerId: string | undefined;
+        for (const ownerId of memberDef === undefined ? chain : []) {
+          const picked = pickClassStaticMember(
+            ownerId,
+            memberName,
+            site,
+            model,
+            provider,
+            excludeFromClass,
+          );
+          if (picked === OVERLOAD_AMBIGUOUS) {
+            ambiguousOwnerId = ownerId;
+            break;
+          }
+          if (picked === STATIC_ONLY_FILTERED || picked === undefined) continue;
+          memberDef = picked;
+          break;
+        }
+        if (ambiguousOwnerId !== undefined) {
+          recordReceiverOverloadSuppression(
+            options.recordResolutionOutcome,
+            parsed.filePath,
+            site,
+            ambiguousOwnerId,
+            memberName,
+            model,
+            provider,
+            options.recordSourceBinding,
+            outcomeContext,
+          );
+          handledSites.add(siteKey);
+          continue;
+        }
+        if (
+          memberDef !== undefined &&
+          !suppressDeletedCallTarget(
+            options.recordResolutionOutcome,
+            parsed.filePath,
+            site,
+            memberDef,
+            options.recordSourceBinding,
+          )
+        ) {
+          const reason =
+            site.kind === 'write' || site.kind === 'read'
+              ? site.kind
+              : memberDef.filePath !== parsed.filePath
+                ? 'import-resolved'
+                : 'global';
+          const confidence = site.kind === 'write' || site.kind === 'read' ? 1.0 : 0.85;
+          recordMember(memberDef);
+          const ok = tryEmitEdge(
+            graph,
+            scopes,
+            nodeLookup,
+            site,
+            memberDef,
+            reason,
+            seen,
+            confidence,
+            collapse,
+            calleeCapture,
+          );
+          if (ok) emitted++;
+        }
+        // Always mark handled (whether static member resolved or was excluded
+        // as instance-only / outer-class) so lexical fallback cannot leak.
         handledSites.add(siteKey);
         continue;
       }
@@ -2327,6 +2437,14 @@ function emitReceiverBoundCallsInPass(
             continue;
           }
         }
+      }
+
+      if (ownedReceiver.kind === 'class-static') {
+        // Unresolved compound chain rooted at a class-static receiver (e.g.
+        // `this.leak().foo()`): Case 0 had first shot for producer-resolved
+        // chains (`this.create().run()`); block fallback for anything else.
+        handledSites.add(siteKey);
+        continue;
       }
 
       // ── Case 0.5: implicit `this` receiver ───────────────────────
@@ -4300,6 +4418,7 @@ function pickFirstNonStaticOnly(
   model: SemanticModel,
   provider: ReceiverBoundProviderSubset,
   excludeMember = provider.isStaticOnly,
+  filterFieldsByExclude = false,
 ): SymbolDefinition | typeof OVERLOAD_AMBIGUOUS | typeof STATIC_ONLY_FILTERED | undefined {
   const rawOverloads = model.methods.lookupAllByOwner(ownerId, memberName);
   if (rawOverloads.length === 0) {
@@ -4307,9 +4426,9 @@ function pickFirstNonStaticOnly(
     if (!fields.length) return undefined;
     // Only a field on the receiver's side can shadow an inherited method.
     if (
-      site.kind === 'call' &&
-      provider.languageProvider?.separateStaticAndInstanceMethods &&
-      excludeMember
+      excludeMember &&
+      (filterFieldsByExclude ||
+        (site.kind === 'call' && provider.languageProvider?.separateStaticAndInstanceMethods))
     )
       return fields.find((field) => !excludeMember(field)) ?? STATIC_ONLY_FILTERED;
     return fields[0];
@@ -4341,6 +4460,48 @@ function pickFirstNonStaticOnly(
   if (isOverloadAmbiguousAfterNormalization(candidates, site.arity)) return OVERLOAD_AMBIGUOUS;
   if (candidates.length > 1) return OVERLOAD_AMBIGUOUS;
   return candidates[0] ?? overloads[0];
+}
+
+/**
+ * Resolve a static-side member (method or field) owned by `ownerId`, rejecting
+ * all instance members (`excludeMember(def) === true`) across calls, reads,
+ * and writes regardless of `separateStaticAndInstanceMethods`.
+ */
+function pickClassStaticMember(
+  ownerId: string,
+  memberName: string,
+  site: ParsedFile['referenceSites'][number],
+  model: SemanticModel,
+  provider: ReceiverBoundProviderSubset,
+  excludeMember: (def: SymbolDefinition) => boolean,
+): SymbolDefinition | typeof OVERLOAD_AMBIGUOUS | typeof STATIC_ONLY_FILTERED | undefined {
+  if (site.kind !== 'call') {
+    const fields = model.fields.lookupAllByOwner(ownerId, memberName);
+    const staticField = fields.find((field) => !excludeMember(field));
+    if (staticField !== undefined) return staticField;
+    if (site.kind === 'read') {
+      const staticMethod = model.methods
+        .lookupAllByOwner(ownerId, memberName)
+        .find((method) => !excludeMember(method));
+      if (staticMethod !== undefined) return staticMethod;
+    }
+    return fields.length > 0 ? STATIC_ONLY_FILTERED : undefined;
+  }
+  const pickedMethod = pickFirstNonStaticOnly(
+    ownerId,
+    memberName,
+    site,
+    model,
+    provider,
+    excludeMember,
+    true,
+  );
+  if (pickedMethod !== STATIC_ONLY_FILTERED) return pickedMethod;
+  // A static callable field (`static fn = () => {}`) can coexist with an instance method.
+  const staticField = model.fields
+    .lookupAllByOwner(ownerId, memberName)
+    .find((field) => !excludeMember(field));
+  return staticField ?? STATIC_ONLY_FILTERED;
 }
 
 function suppressDeletedCallTarget(

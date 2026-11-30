@@ -58,15 +58,134 @@ describeIfWorkerBuilt('class_static_block scope isolation (#1646)', () => {
   describe.each(['ts', 'js'] as const)('.%s', (ext) => {
     const file = `mod.${ext}`;
 
-    it('stops `this` from leaking out of Inner static {} to Outer.leak', async () => {
+    it('resolves own-class static dispatch via `this` while excluding instance methods', async () => {
+      const res = await analyzeFiles({
+        [file]: [
+          'export class C {',
+          '  m() {}',
+          '  static setup() {}',
+          '  static {',
+          '    this.setup();',
+          '    this.m();',
+          '  }',
+          '}',
+        ].join('\n'),
+      });
+      expect(res.failures).toBe(0);
+      expect(res.calls).toEqual([`Class:${file}:C -> Method:${file}:C.setup#0`]);
+    });
+
+    it('resolves inherited static dispatch via `this` while excluding inherited instance methods', async () => {
+      const res = await analyzeFiles({
+        [file]: [
+          'export class Base {',
+          '  baseInstance() {}',
+          '  static baseSetup() {}',
+          '}',
+          'export class Sub extends Base {',
+          '  static {',
+          '    this.baseSetup();',
+          '    this.baseInstance();',
+          '  }',
+          '}',
+        ].join('\n'),
+      });
+      expect(res.failures).toBe(0);
+      expect(res.calls).toEqual([`Class:${file}:Sub -> Method:${file}:Base.baseSetup#0`]);
+    });
+
+    it('blocks unresolved compound chains like `this.leak().foo()` via post-Case-0 `class-static` suppression', async () => {
+      const factorySig = ext === 'ts' ? 'static create(): Product' : 'static create()';
+      const jsdoc = ext === 'js' ? '/** @returns {Product} */' : '';
+      const res = await analyzeFiles({
+        [file]: [
+          'export class Product { run() {} foo() {} }',
+          'export class Outer {',
+          '  leak() { return new Product(); }',
+          '  outerRun() {',
+          '    class Inner {',
+          ...(jsdoc ? [`      ${jsdoc}`] : []),
+          `      ${factorySig} { return new Product(); }`,
+          '      static {',
+          '        this.create().run();',
+          '        this.leak().foo();',
+          '      }',
+          '    }',
+          '    return Inner;',
+          '  }',
+          '}',
+        ].join('\n'),
+      });
+      expect(res.failures).toBe(0);
+      expect(res.calls).toEqual(
+        [
+          `Class:${file}:Outer.Inner -> Method:${file}:Outer.Inner.create#0`,
+          `Method:${file}:Outer.Inner.create#0 -> Class:${file}:Product`,
+          `Method:${file}:Outer.leak#0 -> Class:${file}:Product`,
+        ].sort(),
+      );
+    });
+
+    it('isolates unnamed nested ExprBox from Outer.outerStatic and resolves static `this` on default/named class expressions', async () => {
       const res = await analyzeFiles({
         [file]: [
           'export class Outer {',
           '  leak() {}',
+          '  static outerStatic() {}',
+          '  run() {',
+          '    const ExprBox = class {',
+          '      m() {}',
+          '      static setup() {}',
+          '      static {',
+          '        this.setup();',
+          '        this.m();',
+          '        this.leak();',
+          '        this.outerStatic();',
+          '      }',
+          '    };',
+          '    const NamedExpr = class ExprNamed {',
+          '      m() {}',
+          '      static setup() {}',
+          '      static {',
+          '        this.setup();',
+          '        this.m();',
+          '        this.leak();',
+          '        this.outerStatic();',
+          '      }',
+          '    };',
+          '    return [ExprBox, NamedExpr];',
+          '  }',
+          '}',
+          'export default class {',
+          '  m() {}',
+          '  static setup() {}',
+          '  static {',
+          '    this.setup();',
+          '    this.m();',
+          '  }',
+          '}',
+        ].join('\n'),
+      });
+      expect(res.failures).toBe(0);
+      expect(res.calls).toEqual(
+        [
+          `Class:${file}:Outer.ExprNamed@14:22 -> Method:${file}:Outer.ExprNamed@14:22.setup#0`,
+          `Class:${file}:default@27:15 -> Method:${file}:default@27:15.setup#0`,
+        ].sort(),
+      );
+    });
+
+    it('stops `this` from leaking out of Inner static {} to Outer instance or static methods', async () => {
+      const res = await analyzeFiles({
+        [file]: [
+          'export class Outer {',
+          '  leak() {}',
+          '  static outerStatic() {}',
           '  run() {',
           '    class Inner {',
           '      static {',
           '        this.leak();',
+          '        this.outerStatic();',
           '      }',
           '    }',
           '    return Inner;',
@@ -76,6 +195,42 @@ describeIfWorkerBuilt('class_static_block scope isolation (#1646)', () => {
       });
       expect(res.failures).toBe(0);
       expect(res.calls).toEqual([]);
+    });
+
+    it('lets nested arrows in static {} reach own static methods while nested regular functions keep `this` blocked', async () => {
+      const res = await analyzeFiles({
+        [file]: [
+          'export class Outer {',
+          '  leak() {}',
+          '  run() {',
+          '    class Inner {',
+          '      m() {}',
+          '      static setup() {}',
+          '      static {',
+          '        const arrow = () => {',
+          '          this.setup();',
+          '          this.m();',
+          '          this.leak();',
+          '        };',
+          '        arrow();',
+          '        const fn = function () {',
+          '          this.setup();',
+          '          this.leak();',
+          '        };',
+          '        fn();',
+          '      }',
+          '    }',
+          '    return Inner;',
+          '  }',
+          '}',
+        ].join('\n'),
+      });
+      expect(res.failures).toBe(0);
+      expect(res.calls).toEqual([
+        `Class:${file}:Outer.Inner -> Function:${file}:Outer.Inner.arrow`,
+        `Class:${file}:Outer.Inner -> Function:${file}:Outer.Inner.fn`,
+        `Function:${file}:Outer.Inner.arrow -> Method:${file}:Outer.Inner.setup#0`,
+      ]);
     });
 
     it('isolates `var` across sibling static {} blocks while allowing `var` to escape nested `if` inside the same static {}', async () => {
@@ -135,15 +290,17 @@ describeIfWorkerBuilt('class_static_block scope isolation (#1646)', () => {
       ]);
     });
 
-    it('protects instance fields from `this.field = ...` inside static {} while preserving instance accesses', async () => {
+    it('protects instance fields from `this.field = ...` inside static {} while allowing static fields and instance accesses', async () => {
       const res = await analyzeFiles({
         [file]: [
           'export class Right { go() {} }',
           'export class Wrong { go() {} }',
           'export class Guard {',
           '  field = new Right();',
+          '  static sfield = new Right();',
           '  static {',
           '    this.field = new Wrong();',
+          '    this.sfield = new Right();',
           '  }',
           '  use() {',
           '    this.field.go();',
@@ -157,7 +314,10 @@ describeIfWorkerBuilt('class_static_block scope isolation (#1646)', () => {
         `Class:${file}:Guard -> Class:${file}:Wrong`,
         `Method:${file}:Guard.use#0 -> Method:${file}:Right.go#0`,
       ]);
-      expect(res.accesses).toEqual([`Method:${file}:Guard.use#0 -> Property:${file}:Guard.field`]);
+      expect(res.accesses).toEqual([
+        `Class:${file}:Guard -> Property:${file}:Guard.sfield`,
+        `Method:${file}:Guard.use#0 -> Property:${file}:Guard.field`,
+      ]);
     });
 
     it('keeps valid static {} calls, nested arrow `this` blocking, nested functions, and class expressions intact', async () => {
@@ -229,9 +389,13 @@ describeIfWorkerBuilt('class_static_block scope isolation (#1646)', () => {
         '  leak() {}',
         '  run() {',
         '    class Inner {',
+        '      m() {}',
+        '      static setup() {}',
         '      static {',
         '        var local = new Svc();',
         '        local.run();',
+        '        this.setup();',
+        '        this.m();',
         '        this.leak();',
         '      }',
         '    }',
@@ -271,8 +435,10 @@ describeIfWorkerBuilt('class_static_block scope isolation (#1646)', () => {
       const expected = {
         calls: [
           'Class:a.ts:Outer.Inner -> Class:a.ts:Svc',
+          'Class:a.ts:Outer.Inner -> Method:a.ts:Outer.Inner.setup#0',
           'Class:a.ts:Outer.Inner -> Method:a.ts:Svc.run#0',
           'Class:b.js:Outer.Inner -> Class:b.js:Svc',
+          'Class:b.js:Outer.Inner -> Method:b.js:Outer.Inner.setup#0',
           'Class:b.js:Outer.Inner -> Method:b.js:Svc.run#0',
         ],
         accesses: [

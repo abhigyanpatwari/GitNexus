@@ -43,6 +43,7 @@ describe.each<[string, string, Emitter]>([
     expect(JSON.parse(staticScope?.['@scope.lookup-policy']?.text ?? '{}')).toEqual({
       nameClaimsComplete: true,
       deferParentActivation: true,
+      ownsClassStaticReceiver: true,
     });
     expect(claimNames(staticScope)).toEqual(['s']);
 
