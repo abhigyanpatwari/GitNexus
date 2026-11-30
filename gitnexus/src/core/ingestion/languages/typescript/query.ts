@@ -973,7 +973,7 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 ;; A null arm adds no receiver type, so the other arm's binding holds. Limited
 ;; to a literal null arm (same rule as Python's \`x if c else None\`); see
 ;; null-ternary-query.ts for why \`undefined\` is excluded.
-${nullTernaryQuery()}
+${nullTernaryQuery('typescript')}
 ;; Type bindings — member-access alias: \`const addr = user.address\`.
 ;; Full \`member_expression\` text feeds compound-receiver Case 3b.
 (variable_declarator
