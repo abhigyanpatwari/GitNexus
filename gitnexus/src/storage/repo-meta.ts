@@ -404,10 +404,12 @@ export interface RepoMeta {
    * here.
    *
    * Keyed by name for the same reason as `unresolvedReceiverMembers`, and kept
-   * separate from it because the cause, and so the note, differs. Every run
-   * writes it: a complete empty summary certifies that nothing was dropped,
-   * while absence (an older index), invalid metadata, or `complete: false`
-   * reads as unverified. Type-only import, as above.
+   * separate from it because the cause, and so the note, differs. It also
+   * counts the drops outside test files on their own, which `impact()` reads
+   * unless `includeTests` is set. Every run writes it: a complete empty
+   * summary certifies that nothing was dropped, while absence (an older
+   * index), invalid metadata, or `complete: false` reads as unverified.
+   * Type-only import, as above.
    */
   competingBindingDrops?: CompetingBindingDropSummary;
   /**

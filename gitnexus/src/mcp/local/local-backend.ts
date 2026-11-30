@@ -389,6 +389,11 @@ function assertSymbolRowIdentity(row: unknown): void {
   ]);
 }
 
+/** A symbol row's name, from its named or positional column. */
+function symbolRowName(row: { name?: unknown; 1?: unknown }): string {
+  return String(row.name ?? row[1] ?? '');
+}
+
 function assertContextRefs(rows: unknown[]): void {
   for (const row of rows) {
     assertQueryIdentity(row, 'uid', 1, [
@@ -8674,6 +8679,7 @@ export class LocalBackend {
     // about what this symbol itself reaches. Impact defers this probe, like the
     // overload probe below, until it knows every node whose callers it
     // expanded: a drop at an intermediate caller shortens the walk too.
+    // `context()` lists test callers as well, so it reads every drop.
     const competingDrops: CompetingBindingBoundary =
       direction === 'downstream' || !includeTraversalProbes
         ? { notes: [], competing: 0 }
@@ -9031,6 +9037,10 @@ export class LocalBackend {
     const visited = new Set<string>([symId]);
     const pdgBridgeEvidenceById = new Map<string, PdgBridgeEvidenceInfo>();
     let frontier = [symId];
+    // Structural seeds (constructors, the owning file, typed properties) join
+    // the frontier without entering `impacted`; keep their names so the
+    // competing-binding probe can match drops at them too.
+    const seedNames = new Map<string, string>();
     const typeImportEdges: ImpactFrontierEdge[] = [];
     let typeImportsIncomplete = false;
     const objectCallableFrontier: string[] = [];
@@ -9086,6 +9096,7 @@ export class LocalBackend {
           if (rid && !visited.has(rid)) {
             visited.add(rid);
             frontier.push(rid);
+            seedNames.set(String(rid), symbolRowName(r));
           }
         }
         const queryProviders =
@@ -9140,6 +9151,7 @@ export class LocalBackend {
           if (rid && !visited.has(rid)) {
             visited.add(rid);
             frontier.push(rid);
+            seedNames.set(String(rid), symbolRowName(r));
           }
         }
 
@@ -9165,6 +9177,7 @@ export class LocalBackend {
           if (rid && !visited.has(rid)) {
             visited.add(rid);
             frontier.push(rid);
+            seedNames.set(String(rid), symbolRowName(r));
           }
         }
       } catch (e) {
@@ -9927,7 +9940,10 @@ export class LocalBackend {
     // callers this result would otherwise contain.
     const expandedNames = new Set<string>();
     if (checkCompetingBindings) {
-      const nameById = new Map<string, string>([[symId, String(sym.name || sym[1] || '')]]);
+      const nameById = new Map<string, string>([
+        ...seedNames,
+        [symId, String(sym.name || sym[1] || '')],
+      ]);
       for (const item of impacted) {
         const id = String(item.id);
         if (!nameById.has(id)) nameById.set(id, String(item.name ?? ''));
@@ -9944,7 +9960,10 @@ export class LocalBackend {
             probeCompetingBindingBoundaries(
               traversalMetadata?.competingBindingDrops,
               expandedNames,
-              traversalComplete,
+              {
+                traversalComplete,
+                includeTests,
+              },
             ),
           )
         : targetEpistemic;

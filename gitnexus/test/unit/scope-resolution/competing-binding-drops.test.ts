@@ -24,22 +24,35 @@ function dropped(
   reason: 'competing-binding-barrier' | 'receiver-unresolved' = 'competing-binding-barrier',
   siteKind: 'call' | 'read' = 'call',
   line = nextLine++,
+  filePath = 'app.py',
 ): ResolutionOutcome {
   return {
     kind: 'suppressed',
     reason,
     candidateIds: [],
     phase: 'free-call-fallback',
-    filePath: 'app.py',
+    filePath,
     name,
     range: { startLine: line, startCol: 0, endLine: line, endCol: 1 },
     siteKind,
   };
 }
 
+/** A test drop made in a test file. */
+const droppedInTest = (name: string, line = nextLine++): ResolutionOutcome =>
+  dropped(name, 'competing-binding-barrier', 'call', line, 'tests/test_app.py');
+
+/** The receipt for drops outside test files, where both views agree. */
+const receipt = (view: Record<string, unknown>, complete = true) => ({
+  schemaVersion: 1,
+  complete,
+  ...view,
+  excludingTests: view,
+});
+
 describe('summarizeCompetingBindingDrops', () => {
   it('writes a complete empty receipt when no barrier dropped a call', () => {
-    const empty = { schemaVersion: 1, complete: true, counts: {}, totalSites: 0 };
+    const empty = receipt({ counts: {}, totalSites: 0 });
     expect(summarizeCompetingBindingDrops([])).toEqual(empty);
     expect(summarizeCompetingBindingDrops([dropped('speedy', 'receiver-unresolved')])).toEqual(
       empty,
@@ -47,12 +60,9 @@ describe('summarizeCompetingBindingDrops', () => {
   });
 
   it('marks the receipt incomplete when resolution outcomes were unavailable', () => {
-    expect(summarizeCompetingBindingDrops([], false)).toEqual({
-      schemaVersion: 1,
-      complete: false,
-      counts: {},
-      totalSites: 0,
-    });
+    expect(summarizeCompetingBindingDrops([], false)).toEqual(
+      receipt({ counts: {}, totalSites: 0 }, false),
+    );
   });
 
   it('counts only call sites dropped at the barrier', () => {
@@ -63,12 +73,7 @@ describe('summarizeCompetingBindingDrops', () => {
       dropped('speedy', 'receiver-unresolved'),
       dropped('speedy', 'competing-binding-barrier', 'read'),
     ]);
-    expect(summary).toEqual({
-      schemaVersion: 1,
-      complete: true,
-      counts: { speedy: 2, slow: 1 },
-      totalSites: 3,
-    });
+    expect(summary).toEqual(receipt({ counts: { speedy: 2, slow: 1 }, totalSites: 3 }));
   });
 
   it('counts a site recorded under an alias and its source name once', () => {
@@ -76,13 +81,13 @@ describe('summarizeCompetingBindingDrops', () => {
       dropped('fast_impl', 'competing-binding-barrier', 'call', 900),
       dropped('speedy', 'competing-binding-barrier', 'call', 900),
     ]);
-    expect(summary).toEqual({
-      schemaVersion: 1,
-      complete: true,
-      counts: { fast_impl: 1, speedy: 1 },
-      totalSites: 1,
-      sharedSites: [{ names: ['fast_impl', 'speedy'], sites: 1 }],
-    });
+    expect(summary).toEqual(
+      receipt({
+        counts: { fast_impl: 1, speedy: 1 },
+        totalSites: 1,
+        sharedSites: [{ names: ['fast_impl', 'speedy'], sites: 1 }],
+      }),
+    );
   });
 
   it('counts a site recorded twice under one name once', () => {
@@ -90,12 +95,7 @@ describe('summarizeCompetingBindingDrops', () => {
       dropped('speedy', 'competing-binding-barrier', 'call', 901),
       dropped('speedy', 'competing-binding-barrier', 'call', 901),
     ]);
-    expect(summary).toEqual({
-      schemaVersion: 1,
-      complete: true,
-      counts: { speedy: 1 },
-      totalSites: 1,
-    });
+    expect(summary).toEqual(receipt({ counts: { speedy: 1 }, totalSites: 1 }));
   });
 
   it('caps distinct names and reports the truncation', () => {
@@ -106,6 +106,21 @@ describe('summarizeCompetingBindingDrops', () => {
     expect(Object.keys(summary.counts)).toHaveLength(MAX_COMPETING_BINDING_NAMES);
     expect(summary.totalSites).toBe(MAX_COMPETING_BINDING_NAMES + 1);
     expect(summary.omittedNames).toBe(1);
+  });
+
+  it('counts drops in test files in the full view only', () => {
+    const summary = summarizeCompetingBindingDrops([
+      droppedInTest('speedy'),
+      droppedInTest('only_tests'),
+      dropped('speedy'),
+    ]);
+    expect(summary).toEqual({
+      schemaVersion: 1,
+      complete: true,
+      counts: { speedy: 2, only_tests: 1 },
+      totalSites: 3,
+      excludingTests: { counts: { speedy: 1 }, totalSites: 1 },
+    });
   });
 
   it('looks names up prototype-safely after a JSON round-trip', () => {
@@ -225,6 +240,15 @@ describe('readCompetingBindingDropSummary', () => {
       },
     ],
     ['a zero omitted-group count', { ...valid(), omittedSharedGroups: 0 }],
+    ['no view without test files', { ...valid(), excludingTests: undefined }],
+    [
+      'a malformed view without test files',
+      { ...valid(), excludingTests: { counts: { speedy: 2 }, totalSites: 1 } },
+    ],
+    [
+      'more sites without test files than in all',
+      { ...valid(), excludingTests: { counts: { speedy: 2 }, totalSites: 2 } },
+    ],
   ])('rejects %s', (_label, value) => {
     expect(readCompetingBindingDropSummary(value)).toBeUndefined();
   });
@@ -323,10 +347,51 @@ describe('probeCompetingBindingBoundaries', () => {
 
   it('flags drops beyond an incomplete traversal', () => {
     const summary = persisted([dropped('elsewhere')]);
-    expect(probeCompetingBindingBoundaries(summary, ['speedy'], false).notes).toEqual([
+    const incomplete = { traversalComplete: false };
+    expect(probeCompetingBindingBoundaries(summary, ['speedy'], incomplete).notes).toEqual([
       expect.stringContaining('traversal was incomplete'),
     ]);
-    expect(probeCompetingBindingBoundaries(persisted([]), ['speedy'], false).notes).toEqual([]);
+    expect(probeCompetingBindingBoundaries(persisted([]), ['speedy'], incomplete).notes).toEqual(
+      [],
+    );
+    // Drops only in test files lie outside a walk that leaves tests out.
+    const testsOnly = persisted([droppedInTest('elsewhere')]);
+    expect(
+      probeCompetingBindingBoundaries(testsOnly, ['speedy'], { ...incomplete, includeTests: false })
+        .notes,
+    ).toEqual([]);
+  });
+
+  it.each([
+    ['excluded', [droppedInTest('speedy')], false, 0],
+    ['included', [droppedInTest('speedy')], true, 1],
+    ['mixed, excluded', [droppedInTest('speedy'), dropped('speedy')], false, 1],
+    ['mixed, included', [droppedInTest('speedy'), dropped('speedy')], true, 2],
+  ] as const)(
+    'counts test-file drops only when tests are included (%s)',
+    (_label, outcomes, includeTests, competing) => {
+      const result = probeCompetingBindingBoundaries(persisted([...outcomes]), ['speedy'], {
+        includeTests,
+      });
+      expect(result.competing).toBe(competing);
+      expect(result.notes).toHaveLength(competing === 0 ? 0 : 1);
+    },
+  );
+
+  it('reads all drops when the query does not say whether it includes tests', () => {
+    const summary = persisted([droppedInTest('speedy')]);
+    expect(probeCompetingBindingBoundaries(summary, ['speedy']).competing).toBe(1);
+  });
+
+  it('reports truncation from the view the query reads', () => {
+    const outcomes = Array.from({ length: MAX_COMPETING_BINDING_NAMES + 1 }, (_, i) =>
+      droppedInTest(`name${i}`),
+    );
+    const summary = persisted(outcomes);
+    expect(probeCompetingBindingBoundaries(summary, ['absent']).notes).toHaveLength(1);
+    expect(
+      probeCompetingBindingBoundaries(summary, ['absent'], { includeTests: false }).notes,
+    ).toEqual([]);
   });
 
   it('asks nothing of an empty name set', () => {

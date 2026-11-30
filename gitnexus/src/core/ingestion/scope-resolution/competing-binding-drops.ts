@@ -12,16 +12,19 @@
  * Keyed by name for the same reason as `summarizeUnresolvedReceivers`: the drop
  * names no target, only the name invoked. Kept separate from that summary
  * because its consumer's note blames an untyped receiver, which is not the
- * cause here.
+ * cause here. Unlike that summary, it also counts the drops outside test files
+ * on their own, so a query that leaves test callers out (`impact()`'s default)
+ * is not hedged by a call that only a test made.
  *
  * The summary is also a receipt. Every run writes one, including a complete
  * empty one, so a reader can tell "measured, nothing dropped" apart from an
- * index written before this summary existed, a run whose resolution outcomes
- * were unavailable, and metadata that does not validate. Only the first reads
- * as exact.
+ * index written before this summary existed, a run that did not inspect every
+ * file that could drop a call, and metadata that does not validate. Only the
+ * first reads as exact.
  */
 
 import { compareCodeUnits } from '../../../lib/utils.js';
+import { isTestFilePath } from '../utils/test-file-path.js';
 import { rankAndCap, lookupCount } from './summary-maps.js';
 
 import type { ResolutionOutcome } from './resolution-outcome.js';
@@ -48,11 +51,8 @@ export interface CompetingBindingSharedSites {
   readonly sites: number;
 }
 
-export interface CompetingBindingDropSummary {
-  readonly schemaVersion: 1;
-  /** False when the run could not see its resolution outcomes, so an empty
-   *  map does not establish that nothing was dropped. */
-  readonly complete: boolean;
+/** Dropped-call counts over one set of call sites. */
+export interface CompetingBindingDropCounts {
   /** Name → number of call sites dropped at a competing-binding barrier.
    *  Capped at `MAX_COMPETING_BINDING_NAMES` entries, highest count first. */
   readonly counts: Readonly<Record<string, number>>;
@@ -66,6 +66,18 @@ export interface CompetingBindingDropSummary {
   readonly sharedSites?: readonly CompetingBindingSharedSites[];
   /** Name-set groups beyond the cap, omitted from `sharedSites`. */
   readonly omittedSharedGroups?: number;
+}
+
+/** Counts over every dropped site, plus the same counts without test files. */
+export interface CompetingBindingDropSummary extends CompetingBindingDropCounts {
+  readonly schemaVersion: 1;
+  /** False when the run did not inspect every file that could drop a call
+   *  (see `competingBindingCoverageComplete`), so an empty map does not
+   *  establish that nothing was dropped. */
+  readonly complete: boolean;
+  /** The same counts over sites outside test files (`isTestFilePath`), for a
+   *  query that leaves test callers out. */
+  readonly excludingTests: CompetingBindingDropCounts;
 }
 
 export interface CompetingBindingBoundary {
@@ -104,12 +116,24 @@ function droppedCallNamesBySite(outcomes: readonly ResolutionOutcome[]): Map<str
 /**
  * Build the summary. A run with no drops still gets one — the complete empty
  * receipt — so its readers can certify the result as exact. Pass
- * `inputComplete: false` when the run's resolution outcomes were unavailable.
+ * `inputComplete: false` when the run did not inspect every file that could
+ * drop a call; `competingBindingCoverageComplete` decides that.
  */
 export function summarizeCompetingBindingDrops(
   outcomes: readonly ResolutionOutcome[],
   inputComplete = true,
 ): CompetingBindingDropSummary {
+  return {
+    schemaVersion: 1,
+    complete: inputComplete,
+    ...summarizeDroppedSites(outcomes),
+    excludingTests: summarizeDroppedSites(
+      outcomes.filter((outcome) => !isTestFilePath(outcome.filePath)),
+    ),
+  };
+}
+
+function summarizeDroppedSites(outcomes: readonly ResolutionOutcome[]): CompetingBindingDropCounts {
   const namesBySite = droppedCallNamesBySite(outcomes);
   const counts = new Map<string, number>();
   const groups = new Map<string, number>();
@@ -129,8 +153,6 @@ export function summarizeCompetingBindingDrops(
   );
   const omittedSharedGroups = cappedGroups + oversizedGroups.size;
   return {
-    schemaVersion: 1,
-    complete: inputComplete,
     counts: Object.fromEntries(kept),
     totalSites: namesBySite.size,
     ...(omittedNames > 0 ? { omittedNames } : {}),
@@ -187,15 +209,24 @@ function count(value: unknown): value is number {
 export function readCompetingBindingDropSummary(
   value: unknown,
 ): CompetingBindingDropSummary | undefined {
+  if (!record(value) || value.schemaVersion !== 1 || typeof value.complete !== 'boolean') {
+    return undefined;
+  }
+  const all = readDropCounts(value);
+  const excludingTests = readDropCounts(value.excludingTests);
   if (
-    !record(value) ||
-    value.schemaVersion !== 1 ||
-    typeof value.complete !== 'boolean' ||
-    !count(value.totalSites) ||
-    !record(value.counts)
+    all === undefined ||
+    excludingTests === undefined ||
+    excludingTests.totalSites > all.totalSites
   ) {
     return undefined;
   }
+  return { schemaVersion: 1, complete: value.complete, ...all, excludingTests };
+}
+
+/** One view's counts, or `undefined` when any part is malformed. */
+function readDropCounts(value: unknown): CompetingBindingDropCounts | undefined {
+  if (!record(value) || !count(value.totalSites) || !record(value.counts)) return undefined;
   const omittedNames = readOptionalPositive(value.omittedNames);
   if (omittedNames === null) return undefined;
   if (!validCounts(value.counts, value.totalSites, omittedNames)) return undefined;
@@ -204,8 +235,6 @@ export function readCompetingBindingDropSummary(
   const omittedSharedGroups = readOptionalPositive(value.omittedSharedGroups);
   if (omittedSharedGroups === null) return undefined;
   return {
-    schemaVersion: 1,
-    complete: value.complete,
     counts: value.counts as Readonly<Record<string, number>>,
     totalSites: value.totalSites,
     ...(omittedNames !== undefined ? { omittedNames } : {}),
@@ -283,7 +312,7 @@ function readSharedSites(
 
 /** Prototype-safe dropped-call count for a name; see `lookupCount`. */
 export function lookupCompetingBindingDropCount(
-  summary: CompetingBindingDropSummary | undefined,
+  summary: CompetingBindingDropCounts | undefined,
   symName: string,
 ): number | undefined {
   return lookupCount(summary?.counts, symName);
@@ -297,7 +326,7 @@ export function lookupCompetingBindingDropCount(
  * cannot overstate.
  */
 function distinctMatchedSites(
-  summary: CompetingBindingDropSummary,
+  summary: CompetingBindingDropCounts,
   matched: readonly (readonly [string, number])[],
 ): number {
   if (matched.length === 0) return 0;
@@ -352,11 +381,15 @@ function truncationNote(queried: readonly string[]): string {
  *
  * Missing or invalid metadata is reported as unverified rather than read as
  * clean, and so is a receipt the analyzer marked incomplete.
+ *
+ * `includeTests: false` reads only drops outside test files, for a query that
+ * leaves test callers out. `traversalComplete: false` warns that names beyond
+ * the examined frontier went unchecked.
  */
 export function probeCompetingBindingBoundaries(
   value: unknown,
   names: Iterable<string>,
-  traversalComplete = true,
+  options: { readonly traversalComplete?: boolean; readonly includeTests?: boolean } = {},
 ): CompetingBindingBoundary {
   const queried = [...new Set(names)].filter((name) => name.length > 0);
   if (queried.length === 0) return { notes: [], competing: 0 };
@@ -371,26 +404,29 @@ export function probeCompetingBindingBoundaries(
       competing: 0,
     };
   }
+  const view: CompetingBindingDropCounts =
+    options.includeTests === false ? summary.excludingTests : summary;
   const matched: [string, number][] = [];
   for (const name of queried) {
-    const sites = lookupCompetingBindingDropCount(summary, name);
+    const sites = lookupCompetingBindingDropCount(view, name);
     if (sites !== undefined) matched.push([name, sites]);
   }
   matched.sort(([a, aSites], [b, bSites]) => bSites - aSites || compareCodeUnits(a, b));
-  const competing = distinctMatchedSites(summary, matched);
+  const competing = distinctMatchedSites(view, matched);
   const notes: string[] = [];
   if (matched.length > 0) notes.push(droppedSitesNote(matched, competing));
-  if (summary.omittedNames !== undefined && matched.length < queried.length) {
+  if (view.omittedNames !== undefined && matched.length < queried.length) {
     notes.push(truncationNote(queried));
   }
   if (!summary.complete) {
     notes.push(
-      'Competing-binding drop coverage is partial: this run could not inspect its resolution ' +
-        'outcomes, so absence from the summary does not establish that no call was dropped. ' +
-        'Actual impact may be higher.',
+      'Competing-binding drop coverage is partial: this run did not inspect every file that ' +
+        'could drop a call (resolution outcomes were unavailable, or files were skipped or ' +
+        'failed scope extraction), so absence from the summary does not establish that no ' +
+        'call was dropped. Actual impact may be higher.',
     );
   }
-  if (!traversalComplete && summary.totalSites > 0) {
+  if (options.traversalComplete === false && view.totalSites > 0) {
     notes.push(
       'The impact traversal was incomplete, so competing-binding drops of names outside the ' +
         'examined frontier may also affect this result.',

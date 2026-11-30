@@ -80,6 +80,11 @@ const SEED = [
       `CREATE (:Function {id: 'Function:pkg/${name}.py:${name}', name: '${name}', filePath: 'pkg/${name}.py', startLine: 1, endLine: 2, isExported: true, content: '', description: ''})`,
   ),
   `MATCH (a:Function {id:'Function:pkg/hop_run.py:hop_run'}), (b:Function {id:'Function:pkg/hop_leaf.py:hop_leaf'}) CREATE (a)-[:CodeRelation {type:'CALLS', confidence:0.9, reason:'import-resolved', step:0}]->(b)`,
+  // A class whose constructor an upstream walk seeds structurally: the seed
+  // joins the frontier without entering the impacted list.
+  `CREATE (:Class {id: 'Class:pkg/gadget.py:Gadget', name: 'Gadget', filePath: 'pkg/gadget.py', startLine: 1, endLine: 6, isExported: true, content: '', description: ''})`,
+  `CREATE (:Constructor {id: 'Constructor:pkg/gadget.py:Gadget.__init__', name: '__init__', filePath: 'pkg/gadget.py', startLine: 2, endLine: 3, content: '', description: ''})`,
+  `MATCH (c:Class {id:'Class:pkg/gadget.py:Gadget'}), (k:Constructor {id:'Constructor:pkg/gadget.py:Gadget.__init__'}) CREATE (c)-[:CodeRelation {type:'HAS_METHOD', confidence:1, reason:'member', step:0}]->(k)`,
   ...['noKnownCallers', 'constructor', 'toString', '__proto__'].map(
     (name) =>
       `CREATE (:Function {id: 'Function:src/util.ts:${name}', name: '${name}', filePath: 'src/util.ts', startLine: 5, endLine: 7, isExported: true, content: '', description: ''})`,
@@ -742,6 +747,112 @@ withTestLbugDB(
         fs.rmSync(repoDir, { recursive: true, force: true });
       }
     }, 60000);
+
+    // `impact()` leaves test callers out unless `includeTests` is set, so a drop
+    // that only a test file made must not hedge its default answer. `context()`
+    // lists test callers too, so it counts every drop.
+    it.each([
+      ['only a test file', ['test_app.py'], 0, 1],
+      ['a test file and an app file', ['test_app.py', 'app.py'], 1, 2],
+    ] as const)(
+      'impact() counts a drop made in %s only when it includes tests',
+      async (_label, callers, excluded, included) => {
+        const repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-epistemic-barrier-tests-'));
+        try {
+          fs.mkdirSync(path.join(repoDir, 'pkg'), { recursive: true });
+          fs.writeFileSync(path.join(repoDir, 'pkg', '__init__.py'), '', 'utf8');
+          fs.writeFileSync(path.join(repoDir, 'pkg', 'fast.py'), 'def speedy():\n    return 1\n');
+          for (const caller of callers) {
+            fs.writeFileSync(
+              path.join(repoDir, caller),
+              'try:\n    from pkg.fast import speedy\nexcept ImportError:\n    speedy = None\n\n' +
+                'def run():\n    return speedy()\n',
+              'utf8',
+            );
+          }
+          const analysed = await runPipelineFromRepo(repoDir, () => {}, {});
+          const drops = summarizeCompetingBindingDrops(analysed.resolutionOutcomes);
+          expect(drops.counts).toEqual({ speedy: included });
+          vi.mocked(loadMeta).mockResolvedValue({
+            scopeExtractionReceipt: 1,
+            unresolvedOverloads: summarizeUnresolvedOverloads(analysed.resolutionOutcomes),
+            unresolvedReceiverMembers: summarizeUnresolvedReceivers(analysed.resolutionOutcomes),
+            competingBindingDrops: JSON.parse(JSON.stringify(drops)),
+          } as Awaited<ReturnType<typeof loadMeta>>);
+          const impact = (includeTests?: boolean) =>
+            backend.callTool('impact', {
+              target: 'speedy',
+              file_path: 'pkg/fast.py',
+              direction: 'upstream',
+              ...(includeTests === undefined ? {} : { includeTests }),
+            });
+
+          const byDefault = await impact();
+          expect(byDefault).not.toHaveProperty('error');
+          expect(byDefault.epistemic).toBe(excluded === 0 ? 'exact' : 'lower-bound');
+          expect(byDefault.causes?.competingBindings ?? 0).toBe(excluded);
+          expect(await impact(false)).toMatchObject({ epistemic: byDefault.epistemic });
+
+          const withTests = await impact(true);
+          expect(withTests.epistemic).toBe('lower-bound');
+          expect(withTests.causes).toMatchObject({ competingBindings: included });
+
+          const context = await backend.callTool('context', {
+            name: 'speedy',
+            file_path: 'pkg/fast.py',
+          });
+          expect(context.epistemic).toBe('lower-bound');
+          expect(context.causes).toMatchObject({ competingBindings: included });
+        } finally {
+          fs.rmSync(repoDir, { recursive: true, force: true });
+        }
+      },
+      60000,
+    );
+
+    // A class target also seeds the walk with its constructor, which joins the
+    // frontier without entering the impacted list. A drop at the seed's name
+    // hides the seed's callers just as a drop at an impacted node would.
+    it('impact() reports a drop at a constructor seeded for a class target', async () => {
+      const drop = (name: string): ResolutionOutcome => ({
+        kind: 'suppressed',
+        reason: 'competing-binding-barrier',
+        candidateIds: [],
+        phase: 'free-call-fallback',
+        filePath: 'app.py',
+        name,
+        range: { startLine: 1, startCol: 0, endLine: 1, endCol: 8 },
+        siteKind: 'call',
+      });
+      const withDrops = (outcomes: ResolutionOutcome[]) =>
+        ({
+          scopeExtractionReceipt: 1,
+          unresolvedOverloads: summarizeUnresolvedOverloads([]),
+          competingBindingDrops: JSON.parse(
+            JSON.stringify(summarizeCompetingBindingDrops(outcomes)),
+          ),
+        }) as Awaited<ReturnType<typeof loadMeta>>;
+      const impact = () =>
+        backend.callTool('impact', {
+          target_uid: 'Class:pkg/gadget.py:Gadget',
+          direction: 'upstream',
+        });
+
+      vi.mocked(loadMeta).mockResolvedValue(withDrops([drop('__init__')]));
+      const seeded = await impact();
+      expect(seeded).not.toHaveProperty('error');
+      expect(seeded.epistemic).toBe('lower-bound');
+      expect(seeded.causes).toMatchObject({ competingBindings: 1 });
+      expect(seeded.boundaries).toEqual([
+        expect.stringContaining('1 call site invoking `__init__` was dropped'),
+      ]);
+
+      // A drop under a name the walk never examined leaves the answer exact.
+      vi.mocked(loadMeta).mockResolvedValue(withDrops([drop('unrelated')]));
+      const unrelated = await impact();
+      expect(unrelated.epistemic).toBe('exact');
+      expect(unrelated.boundaries).toBeUndefined();
+    });
 
     // Only a complete receipt certifies that nothing was dropped. An index
     // written before the receipt existed, metadata that fails validation, and
