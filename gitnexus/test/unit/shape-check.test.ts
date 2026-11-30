@@ -301,6 +301,41 @@ describe('extractResponseShapes: keys and values', () => {
     expect(keysAround('return 𐐀return / 2 / /}/.source.length;')).toEqual(['a', 'b']);
   });
 
+  it('reads the keys after a member access written with spaces', () => {
+    // `in` names a property of `stats` here, so the slash after it divides.
+    const object = '{ avg: stats . in / count, total: sum / scale, done: true }';
+    expect(keysOf(object)).toEqual(['avg', 'total', 'done']);
+  });
+
+  it.each([
+    { label: 'a space after the dot', access: 'stats. in' },
+    { label: 'spaces around the dot', access: 'stats . typeof' },
+    { label: 'an optional chain', access: 'stats ?. in' },
+    { label: 'a comment after the dot', access: 'stats./* } */in' },
+    { label: 'a line comment after the dot', access: 'stats. // }\n  in' },
+    { label: 'the dot on the next line', access: 'stats\n  . return' },
+    { label: 'two such names', access: 'stats . in . of' },
+    { label: 'a method called', access: 'stats . if (x)' },
+    { label: 'a name that ends with a digit', access: 'a1. in' },
+    { label: 'a hexadecimal number', access: '0x1f. in' },
+    { label: 'a number with a fraction', access: '1.5. in' },
+  ])('divides after a property named like a keyword: $label', ({ access }) => {
+    expect(keysOf(`{ a: ${access} / 2 / /}/.source.length, b }`)).toEqual(['a', 'b']);
+  });
+
+  it('divides after a private name spelled like a keyword', () => {
+    const member = 'm() { return this.#in / 2 / /}/.source.length; }';
+    expect(keysOf(`{ a: class { #in = 1; ${member} }, b }`)).toEqual(['a', 'b']);
+  });
+
+  it.each([
+    { label: 'a decimal point', value: '1. in /}/' },
+    { label: 'a decimal point after a separator', value: '1_000. in /}/' },
+    { label: 'the dots of a spread', value: '[...typeof /}/]' },
+  ])('keeps a keyword a keyword after $label', ({ value }) => {
+    expect(keysOf(`{ a: ${value}, b }`)).toEqual(['a', 'b']);
+  });
+
   it('reads no key from a number', () => {
     expect(keysOf("{ 1e3: x, 0x1f: y, 404: 'gone', id }")).toEqual(['id']);
   });

@@ -259,17 +259,6 @@ function identifierEnd(content: string, start: number): number {
   return end;
 }
 
-/** The word that ends at `last`; empty for a property name, which follows a dot. */
-function wordEndingAt(content: string, last: number): string {
-  let start = last + 1;
-  let before = characterBefore(content, start);
-  while (before !== '' && IDENTIFIER_PART.test(before)) {
-    start -= before.length;
-    before = characterBefore(content, start);
-  }
-  return before === '.' ? '' : content.slice(start, last + 1);
-}
-
 /** A scan in progress over an object literal. */
 interface ObjectScan {
   readonly content: string;
@@ -285,11 +274,56 @@ interface ObjectScan {
   inKey: boolean;
   /** Index of the last significant character. */
   last: number;
+  /** Index of the significant character before the word `last` is in. */
+  beforeWord: number;
   /** What the last `)`, `}`, `:` and `/` were, when `last` is one of them. */
   afterControlHead: boolean;
   afterObjectLiteral: boolean;
   afterStatementColon: boolean;
   afterRegex: boolean;
+}
+
+/** Whether a word starts at `at`: a name character that no other one runs into. */
+function startsWord(content: string, at: number): boolean {
+  if (!IDENTIFIER_PART.test(characterAt(content, at))) return false;
+  return !IDENTIFIER_PART.test(characterBefore(content, at));
+}
+
+/**
+ * Whether the dot at `dot` ends a decimal number, `1. in x`, where any other
+ * dot reaches a member: `a1.in`, `1.5.in`, `0x1f.in`, `1e3.in`.
+ */
+function isDecimalPoint(content: string, dot: number): boolean {
+  let start = dot;
+  while (start > 0 && /[\d_]/.test(content[start - 1])) start -= 1;
+  const before = characterBefore(content, start);
+  return start < dot && before !== '.' && !IDENTIFIER_PART.test(before);
+}
+
+/**
+ * Whether a property name follows the significant character at `at`: the dot
+ * of a member access, `a.in` or `a?.in`, or the `#` of a private name. The
+ * last dot of a spread takes an expression, `...typeof x`.
+ */
+function namesProperty(content: string, at: number): boolean {
+  if (content[at] === '#') return true;
+  return content[at] === '.' && content[at - 1] !== '.' && !isDecimalPoint(content, at);
+}
+
+/**
+ * The word that ends at `last`; empty for a property name. White space and
+ * comments may stand between a name and the dot that reaches it, `stats . in`,
+ * so the scan says what came before the word.
+ */
+function wordEndingAt(scan: ObjectScan): string {
+  const { content, last } = scan;
+  let start = last + 1;
+  let before = characterBefore(content, start);
+  while (before !== '' && IDENTIFIER_PART.test(before)) {
+    start -= before.length;
+    before = characterBefore(content, start);
+  }
+  return namesProperty(content, scan.beforeWord) ? '' : content.slice(start, last + 1);
 }
 
 /**
@@ -309,7 +343,7 @@ function regexMayFollow(scan: ObjectScan): boolean {
   if (previous === '/') return !scan.afterRegex;
   if ((previous === '+' || previous === '-') && content[last - 1] === previous) return false;
   if (BEFORE_REGEX.has(previous)) return true;
-  const word = wordEndingAt(content, last);
+  const word = wordEndingAt(scan);
   // `of` is a word of its own in the head of a `for` only.
   return EXPRESSION_KEYWORDS.has(word) || (word === 'of' && scan.opened.at(-1) === 'c');
 }
@@ -329,7 +363,7 @@ function objectMayOpen(scan: ObjectScan): boolean {
   if (previous === '{') return content[last - 1] === '$';
   if (previous === '}' || previous === ';') return false;
   if (BEFORE_REGEX.has(previous)) return true;
-  const word = wordEndingAt(content, last);
+  const word = wordEndingAt(scan);
   return EXPRESSION_KEYWORDS.has(word) && !BLOCK_KEYWORDS.has(word);
 }
 
@@ -359,7 +393,7 @@ function bracketToken(scan: ObjectScan, ch: string): void {
   } else if (ch === '[') {
     opened.push(ch);
   } else if (ch === '(') {
-    const head = CONTROL_KEYWORDS.has(wordEndingAt(scan.content, scan.last));
+    const head = CONTROL_KEYWORDS.has(wordEndingAt(scan));
     opened.push(head ? 'c' : '(');
   } else if (ch === ')') {
     scan.afterControlHead = closeNearest(opened, '(c') === 'c';
@@ -460,6 +494,7 @@ function objectLiteralKeys(content: string, open: number): { keys: string[]; clo
     opened: [],
     inKey: true,
     last: open,
+    beforeWord: open,
     afterControlHead: false,
     afterObjectLiteral: false,
     afterStatementColon: false,
@@ -473,6 +508,7 @@ function objectLiteralKeys(content: string, open: number): { keys: string[]; clo
     } else if (content[at] === '}' && !scan.opened.some((entry) => BRACES.includes(entry))) {
       return { keys: scan.keys, close: at };
     } else {
+      if (startsWord(content, at)) scan.beforeWord = scan.last;
       scan.last = tokenEnd(scan, at);
       at = scan.last + 1;
     }
