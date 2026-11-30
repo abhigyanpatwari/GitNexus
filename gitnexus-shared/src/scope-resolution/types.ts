@@ -518,6 +518,10 @@ export interface ScopeLookup {
 export interface Callsite {
   /** Number of arguments at the call site, if available. */
   readonly arity?: number;
+  /** Explicit argument labels, independent of whether their values are spreads. */
+  readonly namedArguments?: readonly string[];
+  /** Kotlin's lambda following the closing parenthesis binds the final parameter. */
+  readonly hasTrailingLambda?: true;
   /** Direct array spreads must bind a variadic parameter. Non-spread calls
    * carry no sidecar. Names and positions retain the source binding evidence. */
   readonly spreadArguments?: {
