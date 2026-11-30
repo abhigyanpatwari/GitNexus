@@ -232,19 +232,13 @@ type ReindexTargetResolution =
 
 type ReindexTarget = Pick<RepoListing, 'name' | 'path'>;
 
-function addReindexName(index: Map<string, ReindexTarget[]>, name: string, repo: ReindexTarget) {
-  const named = index.get(name);
-  if (named) named.push(repo);
-  else index.set(name, [repo]);
-}
-
 function indexReindexTargets(repos: ReindexTarget[]) {
   const byName = new Map<string, ReindexTarget[]>();
-  const byFoldedName = new Map<string, ReindexTarget[]>();
   for (const repo of repos) {
-    const name = repo.name;
-    addReindexName(byName, name, repo);
-    addReindexName(byFoldedName, name.toLowerCase(), repo);
+    const name = repo.name.toLowerCase();
+    const named = byName.get(name);
+    if (named) named.push(repo);
+    else byName.set(name, [repo]);
   }
   let byPath: Map<string, ReindexTarget> | undefined;
   const resolve = (repoParam: string): ReindexTargetResolution => {
@@ -259,7 +253,7 @@ function indexReindexTargets(repos: ReindexTarget[]) {
       const match = byPath.get(reindexCheckoutKey(repoParam));
       if (match) return { kind: 'ok', target: match.path };
     }
-    const named = byName.get(repoParam) ?? byFoldedName.get(repoParam.toLowerCase());
+    const named = byName.get(repoParam.toLowerCase());
     if (!named) return { kind: 'unknown' };
     if (named.length === 1) return { kind: 'ok', target: named[0].path };
     return { kind: 'ambiguous', candidates: named.map(({ name, path }) => ({ name, path })) };
