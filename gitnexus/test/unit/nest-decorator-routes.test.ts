@@ -1117,16 +1117,31 @@ describe('NestJS decorator routes', () => {
     ).toEqual(['GET /named/a', 'GET /x/b']);
   });
 
-  it('reads no controller in a class expression that is not the default export', () => {
-    // NestJS would serve this one if a module listed it. Only the default
-    // export is followed: its file can say how other files reach it.
+  it('reads a decorated class bound directly to an exported const', () => {
+    // SWC legacy decorators preserve both decorators. tsc experimentalDecorators
+    // rejects class-expression decorators with TS1206.
+    const source = `class Base { @Get('base') parent() {} }
+      export const Built = @Controller('x') class extends Base { @Get('own') own() {} };`;
+    expect(urls(source)).toEqual(['GET /x/own', 'GET /x/base']);
+    expect(jsUrls(source)).toEqual(['GET /x/own', 'GET /x/base']);
+  });
+
+  it.each([
+    'const Built = EXPR;',
+    'export let Built = EXPR;',
+    'export var Built = EXPR;',
+    'export const Built = factory(EXPR);',
+    'export const { Built } = EXPR;',
+    'function make() { const Built = EXPR; return Built; }',
+  ])('declines an indirect, mutable or local controller binding: %s', (source) => {
+    const expression = "@Controller('x') class { @Get('own') own() {} }";
+    expect(urls(source.replace('EXPR', expression))).toEqual([]);
+    expect(jsUrls(source.replace('EXPR', expression))).toEqual([]);
+  });
+
+  it('declines a namespace-local export', () => {
     expect(
-      urls(`
-        export const Built = @Controller('x') class {
-          @Get('own')
-          own() {}
-        };
-      `),
+      urls("namespace Outer { export const Built = @Controller('x') class { @Get() own() {} }; }"),
     ).toEqual([]);
   });
 });
