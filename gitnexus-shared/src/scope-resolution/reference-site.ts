@@ -148,8 +148,10 @@ export interface ReferenceSite {
    * (`api.getUser = getUser` → `{ name: 'api' }`). Property dispatch then
    * connects `x.getUser()` only when `x` binds the same declaration, instead
    * of every function registered under `getUser`. Absent for object literals.
+   * `loop` is the outermost loop around the assignment inside its function,
+   * so dispatch can tell whether a later assignment can reach an earlier call.
    */
-  readonly propertyOwner?: { readonly name: string };
+  readonly propertyOwner?: { readonly name: string; readonly loop?: Range };
   /**
    * Inferred argument types at the call site, one per argument. An
    * empty-string entry means "unknown" — consumers narrowing overload

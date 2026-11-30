@@ -458,6 +458,56 @@ export function callBulk() { bulk.common(); }
 import { combo } from './mixed';
 export function callMixed() { combo.mixed(); }
 `,
+      // Assignment order. A later assignment reaches an earlier call only
+      // through a loop, or through another run of a function writing an
+      // object it does not declare.
+      'src/order.ts': `
+function orderFirst(): void {}
+function orderSecond(): void {}
+export function runOrdered() {
+  const steps: any = {};
+  steps.run = orderFirst;
+  steps.run();
+  steps.run = orderSecond;
+}
+function loopFirst(): void {}
+function loopSecond(): void {}
+export function runLooped(n: number) {
+  const steps: any = {};
+  steps.go = loopFirst;
+  for (let i = 0; i < n; i++) {
+    steps.go();
+    steps.go = loopSecond;
+  }
+}
+function sharedFirst(): void {}
+function sharedSecond(): void {}
+const shared: any = {};
+export function runShared() {
+  shared.exec = sharedFirst;
+  shared.exec();
+  shared.exec = sharedSecond;
+}
+`,
+      'src/order-top.ts': `
+function topFirst(): void {}
+function topSecond(): void {}
+export const top: any = {};
+top.start = topFirst;
+top.start();
+top.start = topSecond;
+export function callTopLater() { top.start(); }
+`,
+      'src/collide-js/order.js': `
+function jsOrderFirst() {}
+function jsOrderSecond() {}
+export function runJsOrdered() {
+  const steps = {};
+  steps.run = jsOrderFirst;
+  steps.run();
+  steps.run = jsOrderSecond;
+}
+`,
     });
     const result = await runPipelineFromRepo(repoDir, () => {}, {});
     calls = getRelationships(result, 'CALLS');
@@ -486,10 +536,31 @@ export function callMixed() { combo.mixed(); }
       'callB->second',
       'callJa->jsFirst',
       'callJb->jsSecond',
+      'callTopLater->topFirst',
+      'callTopLater->topSecond',
+      'order-top.ts->topFirst',
+      'runJsOrdered->jsOrderFirst',
+      'runLooped->loopFirst',
+      'runLooped->loopSecond',
+      'runOrdered->orderFirst',
+      'runShared->sharedFirst',
+      'runShared->sharedSecond',
       'useImported->getImported',
       'useJsLocal->getJsLocal',
       'useLocal->getLocal',
     ]);
+  });
+
+  it('dispatches no call to a function assigned after it in the same run', () => {
+    const later = new Set([
+      'runOrdered->orderSecond',
+      'order-top.ts->topSecond',
+      'runJsOrdered->jsOrderSecond',
+    ]);
+    const dispatched = calls.filter(
+      (c) => c.rel.reason === DISPATCH_REASON && later.has(`${c.source}->${c.target}`),
+    );
+    expect(dispatched).toEqual([]);
   });
 
   it('applies the fan-out cap to one owner with too many functions under a key', () => {

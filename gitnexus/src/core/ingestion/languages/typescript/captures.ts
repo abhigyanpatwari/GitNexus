@@ -72,6 +72,7 @@ import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captur
 import { synthesizeCjsModuleExports } from './cjs-module-exports.js';
 import { synthesizeTsLocalImports } from './local-loaders.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { synthesizePropertyAssignmentLoop } from './property-assignment-loop.js';
 import {
   deriveDefaultExportHocName,
   isBlockedDefaultExportHoc,
@@ -934,6 +935,7 @@ export function emitTsScopeCaptures(
     }
 
     synthesizeReceiverChainCapture(grouped, groupedNodes['@reference.receiver'], literalMethodName);
+    synthesizePropertyAssignmentLoop(grouped, groupedNodes);
     out.push(grouped);
 
     // Synthesize `this` receiver type-bindings on every function-like

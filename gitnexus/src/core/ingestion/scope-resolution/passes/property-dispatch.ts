@@ -41,7 +41,9 @@
 import type {
   BindingRef,
   ParsedFile,
+  Range,
   ReferenceSite,
+  Scope,
   ScopeId,
   SymbolDefinition,
 } from 'gitnexus-shared';
@@ -411,6 +413,68 @@ function findNamespaceValueRefTarget(
   return published === 'ambiguous' || published === undefined ? 'owned' : published;
 }
 
+interface AssignmentSite {
+  readonly filePath: string;
+  readonly site: ReferenceSite;
+}
+
+interface OwnedRegistration {
+  readonly def: SymbolDefinition;
+  /** Every `owner.key = fn` site that registered `def`. */
+  readonly assignments: AssignmentSite[];
+}
+
+/**
+ * True when `assignment` provably runs only after `call`: both sit in one run
+ * of the same body, the assignment comes later in the source, and no loop in
+ * that body holds both. A body is the module (it runs once) or a function
+ * that declares the owner object, so each run assigns a fresh object; a
+ * function writing an outer object could have assigned it in an earlier run.
+ */
+function assignedOnlyAfter(
+  assignment: AssignmentSite,
+  call: AssignmentSite,
+  owner: SymbolDefinition | undefined,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  if (owner === undefined || assignment.filePath !== call.filePath) return false;
+  const body = enclosingBody(call.site.inScope, scopes);
+  if (body === undefined || enclosingBody(assignment.site.inScope, scopes) !== body) return false;
+  if (body.kind !== 'Module') {
+    const declared = owner.nameRange ?? owner.declarationRange;
+    if (owner.filePath !== call.filePath || declared === undefined) return false;
+    if (!rangeContains(body.range, declared)) return false;
+  }
+  if (!startsBefore(call.site.atRange, assignment.site.atRange)) return false;
+  const loop = assignment.site.propertyOwner?.loop;
+  return loop === undefined || !rangeContains(loop, call.site.atRange);
+}
+
+function enclosingBody(scopeId: ScopeId, scopes: ScopeResolutionIndexes): Scope | undefined {
+  for (
+    let scope = scopes.scopeTree.getScope(scopeId);
+    scope !== undefined;
+    scope = scope.parent === null ? undefined : scopes.scopeTree.getScope(scope.parent)
+  ) {
+    if (scope.kind === 'Function' || scope.kind === 'Module') return scope;
+  }
+  return undefined;
+}
+
+function startsBefore(a: Range, b: Range): boolean {
+  return a.endLine < b.startLine || (a.endLine === b.startLine && a.endCol <= b.startCol);
+}
+
+function rangeContains(outer: Range, inner: Range): boolean {
+  const startsInside =
+    outer.startLine < inner.startLine ||
+    (outer.startLine === inner.startLine && outer.startCol <= inner.startCol);
+  const endsInside =
+    outer.endLine > inner.endLine ||
+    (outer.endLine === inner.endLine && outer.endCol >= inner.endCol);
+  return startsInside && endsInside;
+}
+
 export function emitPropertyDispatchCalls(
   graph: KnowledgeGraph,
   scopes: ScopeResolutionIndexes,
@@ -442,7 +506,8 @@ export function emitPropertyDispatchCalls(
   // Assignment registrations (`api.k = fn`) know their object, so they are
   // indexed by key AND owner declaration and only dispatch through a receiver
   // that binds that same declaration. Two objects sharing a key stay apart.
-  const ownedRegistrations = new Map<string, Map<string, Map<string, SymbolDefinition>>>();
+  const ownedRegistrations = new Map<string, Map<string, Map<string, OwnedRegistration>>>();
+  const ownerDefs = new Map<string, SymbolDefinition>();
   for (const parsed of parsedFiles) {
     for (const site of parsed.referenceSites) {
       if (site.kind !== 'value-ref') continue;
@@ -476,7 +541,11 @@ export function emitPropertyDispatchCalls(
           ownedDefs = new Map();
           byOwner.set(owner.nodeId, ownedDefs);
         }
-        ownedDefs.set(def.nodeId, def);
+        ownerDefs.set(owner.nodeId, owner);
+        const assignment: AssignmentSite = { filePath: parsed.filePath, site };
+        const registered = ownedDefs.get(def.nodeId);
+        if (registered === undefined) ownedDefs.set(def.nodeId, { def, assignments: [assignment] });
+        else registered.assignments.push(assignment);
         continue;
       }
       let byDef = registrations.get(site.propertyKey);
@@ -531,7 +600,12 @@ export function emitPropertyDispatchCalls(
             scopes,
           );
           const owned = receiver !== undefined ? byOwner.get(receiver.nodeId) : undefined;
-          if (owned !== undefined) for (const [id, def] of owned) targets.set(id, def);
+          const owner = receiver !== undefined ? ownerDefs.get(receiver.nodeId) : undefined;
+          for (const [id, { def, assignments }] of owned ?? []) {
+            const call: AssignmentSite = { filePath: parsed.filePath, site };
+            if (assignments.every((a) => assignedOnlyAfter(a, call, owner, scopes))) continue;
+            targets.set(id, def);
+          }
         }
         // Each set is capped above; together they can still pass the cap at
         // one call, so the call is dropped like an over-cap key.

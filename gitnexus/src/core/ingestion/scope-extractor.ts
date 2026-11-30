@@ -1431,6 +1431,7 @@ function pass5CollectReferences(
     const propertyKeyCap = match['@reference.property-key'];
     // Object written on the left of a property assignment (`api.k = fn`).
     const propertyOwnerCap = match['@reference.property-owner'];
+    const propertyLoopCap = match['@reference.property-loop'];
 
     // Compact receiver chain, when the emitter produced one. Validated HERE as
     // well as at the store boundary: bounds applied only on load are a
@@ -1486,7 +1487,12 @@ function pass5CollectReferences(
         ? { propertyKey: propertyKeyCap.text }
         : {}),
       ...(propertyOwnerCap?.text !== undefined && propertyOwnerCap.text.length > 0
-        ? { propertyOwner: { name: propertyOwnerCap.text } }
+        ? {
+            propertyOwner: {
+              name: propertyOwnerCap.text,
+              ...(propertyLoopCap !== undefined ? { loop: propertyLoopCap.range } : {}),
+            },
+          }
         : {}),
       ...(callForm !== undefined ? { callForm } : {}),
       ...(explicitReceiver !== undefined ? { explicitReceiver } : {}),
@@ -2009,6 +2015,7 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@reference.type-arguments',
   '@reference.property-key',
   '@reference.property-owner',
+  '@reference.property-loop',
   '@reference.callee-position',
   '@reference.embedded-pointer',
   '@reference.static-gated',
