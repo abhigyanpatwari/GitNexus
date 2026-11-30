@@ -317,7 +317,9 @@ describe('intended standard-skill improvements stay in every applicable copy', (
     const required = [
       'Execution provenance (floating vs pinned)',
       'gitnexus@latest',
-      'gitnexus@<installed version>',
+      'gitnexus@<package.json version>',
+      'preserveHttpEntry',
+      'Inspect the configured MCP launcher',
       'may still fall back',
       '**Side effect:** writes the knowledge-graph index (LadybugDB)',
       'GITNEXUS_STORAGE_PATH',

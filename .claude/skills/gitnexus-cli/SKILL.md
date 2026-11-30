@@ -14,10 +14,14 @@ Commands below use `node .gitnexus/run.cjs <command>` — the project-local runn
 | Launcher | What it selects |
 | --- | --- |
 | `npx` / `bunx` / `pnpm dlx` **`gitnexus@latest`** | Floating registry tag — non-reproducible; may change between runs. Fine for bootstrap when no local runner exists. |
-| `gitnexus setup` / persisted MCP config | Pins **`gitnexus@<installed version>`** so the MCP server matches the installed CLI. |
+| `gitnexus setup` → **global binary** on PATH | Persists the absolute path to that `gitnexus` / `gitnexus.cmd` launcher (`command` + `args: ["mcp"]`). Faster cold start, but the binary's version tracks whatever is installed globally and can change on upgrade. |
+| `gitnexus setup` → **npx fallback** (no global binary) | Persists `npx -y gitnexus@<package.json version>` (the version of the CLI that ran `setup`). This is the only setup path that pins a registry version. |
+| `gitnexus setup` → **existing HTTP MCP entry** | Left unchanged (`preserveHttpEntry`) — remote/`gitnexus serve` configs are not rewritten to a local launcher. |
 | `node .gitnexus/run.cjs <cmd>` | Project-local runner written by `analyze`. Prefers a global `gitnexus` binary when present; otherwise may still fall back to `pnpm dlx` / `bunx` / `npx` with `@latest`. |
 
-Prefer `run.cjs` after the first successful analyze so the project carries its own entrypoint. Use an explicit `@latest` bootstrap only when recovering a missing runner — and remember that path is still floating until `setup` pins MCP or a global install exists.
+Prefer `run.cjs` after the first successful analyze so the project carries its own entrypoint. Use an explicit `@latest` bootstrap only when recovering a missing runner.
+
+**Inspect the configured MCP launcher:** read the editor's GitNexus MCP entry (for example Claude Code `~/.claude.json`, Cursor MCP config, or the path `gitnexus setup` reported under "configured"). Check whether `command` is an absolute binary path, `npx`/`cmd` with a `gitnexus@x.y.z` arg, or an HTTP URL. `which gitnexus` / `where gitnexus` shows the current global binary, which may differ from an older absolute path still stored in the MCP config.
 
 ## Commands
 
