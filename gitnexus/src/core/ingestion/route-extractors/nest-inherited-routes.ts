@@ -208,8 +208,7 @@ function uniqueReachable<T>(
     query.value = combine(query.value, direct);
   }
   const changed = [...requests.values()].filter((query) => query.value !== undefined);
-  for (let i = 0; i < changed.length; i++) {
-    const query = changed[i];
+  for (const query of changed) {
     for (const dependent of query.dependents) {
       const value = combine(dependent.value, query.value);
       if (value === dependent.value) continue;
@@ -336,7 +335,9 @@ class ClassLookup {
       }
       return undefined;
     });
-    return target === null ? file : target;
+    // A graph without any binding has no anchor. An ambiguous graph must resolve by name.
+    if (target === undefined) return undefined;
+    return target ?? file;
   }
 
   private addLeafNames(
@@ -368,8 +369,7 @@ class ClassLookup {
       }
     };
     appendSources(file, sources);
-    for (let i = 0; i < pending.length; i++) {
-      const target = pending[i];
+    for (const target of pending) {
       const index = this.index(target);
       if (!index) continue;
       if (index.stars.length === 0) {
@@ -397,17 +397,26 @@ class ClassLookup {
       const target = this.target(file, named.source);
       if (target !== undefined) follow(target, named.imported);
     } else if (name !== 'default' && index.stars.length) {
-      const first = this.starChains?.get(file + '\0' + name);
-      if (first !== undefined && !(first.length === 1 && first[0] === file)) {
-        for (const target of first) follow(target, name);
-        return undefined;
-      }
-      if (!this.possibleStarSource(file, name)) return undefined;
-      const targets = this.starTargets(file, index.stars);
-      for (const target of targets.byName.get(name) ?? []) follow(target, name);
-      for (const target of targets.barrels) follow(target, name);
+      this.followStarExports(file, name, index.stars, follow);
     }
     return undefined;
+  }
+
+  private followStarExports(
+    file: string,
+    name: string,
+    stars: readonly string[],
+    follow: (target: string, name: string) => void,
+  ) {
+    const first = this.starChains?.get(file + '\0' + name);
+    if (first !== undefined && !(first.length === 1 && first[0] === file)) {
+      for (const target of first) follow(target, name);
+      return;
+    }
+    if (!this.possibleStarSource(file, name)) return;
+    const targets = this.starTargets(file, stars);
+    for (const target of targets.byName.get(name) ?? []) follow(target, name);
+    for (const target of targets.barrels) follow(target, name);
   }
 
   private exported(file: string, name: string) {
@@ -540,6 +549,17 @@ function publish(group: ControllerGroup, entry: RouteEntry) {
   for (const mount of group.mounts) mount(entry);
 }
 
+function offerAudience(
+  audience: HandlerAudience | undefined,
+  offered: Set<HandlerAudience>,
+  groupCount: number,
+) {
+  if (!audience) return true;
+  if (offered.has(audience)) return false;
+  offered.add(audience);
+  return audience.maskedCount !== groupCount;
+}
+
 /** Sets on a mount site retain controller input order, including after intersection. */
 function firstUnmasked(mounts: ReadonlySet<EmitRoute>, hidden?: ReadonlySet<EmitRoute>) {
   for (const emit of mounts) if (!hidden?.has(emit)) return emit;
@@ -670,11 +690,7 @@ class VisibleRoutes {
       const name = entry.route.handlerName;
       if (this.methods.get(name) !== entry.group) continue;
       const audience = audiences.get(name);
-      if (audience) {
-        if (offered.has(audience)) continue;
-        offered.add(audience);
-        if (audience.maskedCount === groups.length) continue;
-      }
+      if (!offerAudience(audience, offered, groups.length)) continue;
 
       // For a frequently overridden method, enumerate the few groups that
       // inherit it. Building that complement once costs at most twice its
