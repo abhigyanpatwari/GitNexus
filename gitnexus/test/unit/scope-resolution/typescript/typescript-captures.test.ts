@@ -356,6 +356,27 @@ describe('emitTsScopeCaptures — imports (decomposed)', () => {
 });
 
 describe('emitTsScopeCaptures — type bindings', () => {
+  it.each([
+    '(flag ? new Repo() : new User())',
+    '(factory())',
+    '(new models[key].Repo())',
+    '(new (flag ? models : other).Repo())',
+    '(new (factory()).Repo())',
+  ])('does not infer a concrete constructor from %s', (initializer) => {
+    expect(
+      findMatch(`const result = ${initializer};`, (tags) =>
+        tags.includes('@type-binding.constructor'),
+      ),
+    ).toBeUndefined();
+  });
+
+  it('records the identifiers of a statically qualified constructor', () => {
+    const binding = findMatch('const value = (new models /* namespace */ . User());', (tags) =>
+      tags.includes('@type-binding.constructor'),
+    );
+    expect(binding?.['@type-binding.type'].text).toBe('models.User');
+  });
+
   it('captures parameter annotations (object types)', () => {
     // Primitive annotations (`x: number`) fire separately via the
     // predefined_type pattern; object-typed parameters are what the
