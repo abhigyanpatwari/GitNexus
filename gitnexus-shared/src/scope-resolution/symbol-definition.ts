@@ -82,6 +82,8 @@ export interface SymbolDefinition {
   /** Number of required (non-optional, non-default) parameters.
    *  Enables range-based arity filtering: argCount >= requiredParameterCount && argCount <= parameterCount. */
   requiredParameterCount?: number;
+  /** Source position and spelling of a declared variadic parameter. */
+  variadicParameter?: { readonly index: number; readonly name: string };
   /** Per-parameter type names for overload disambiguation (e.g. ['int', 'String']).
    *  Populated when parameter types are resolvable from AST (any typed language). */
   parameterTypes?: string[];
