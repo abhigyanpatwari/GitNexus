@@ -1319,13 +1319,9 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
     object: (_) @reference.receiver
     property: (private_property_identifier) @reference.name)) @reference.write.member
 
-;; References — read access: \`obj.field\` used in a read context.
-;; Fires on EVERY member_expression; \`emitTsScopeCaptures\` filters out
-;; contexts that shouldn't emit a read ACCESSES edge (LHS of assignment,
-;; the \`function:\` of a call_expression, property_identifier inside a
-;; computed member name, etc.). Keeping the filter on the emit side lets
-;; tree-sitter's pattern stay simple and we don't replicate AST-context
-;; predicates in the query itself.
+;; Property reads through dot access or a constant subscript. Call targets,
+;; assignment targets and JSX component names also match this syntax.
+;; \`emitTsScopeCaptures\` filters them using the access node's parent.
 (member_expression
   object: (_) @reference.receiver
   property: (property_identifier) @reference.name) @reference.read.member
@@ -1337,7 +1333,7 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 ;; A literal subscript names the same property as its declaration.
 (subscript_expression
   object: (_) @reference.receiver
-  index: (string) @reference.name @reference.literal-key) @reference.read.member
+  index: ${literalPropertyKeyQuery} @reference.name @reference.literal-key) @reference.read.member
 
 ;; References — value position (#2437): a function identifier assigned as an
 ;; object-literal property value (\`{ emitScopeCaptures: emitCppScopeCaptures }\`)
