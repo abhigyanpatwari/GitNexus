@@ -136,7 +136,11 @@ export function serviceFromAnnotatedClient(
   typeText: string,
   annotationName: string,
 ): ServiceTypeMatch | null {
-  const qualifiers = annotationName.split(/\s*\.\s*/);
+  // Trim whitespace next to dots while preserving the annotation's outer whitespace.
+  const qualifiers = annotationName.split('.').map((segment, index, segments) => {
+    const startTrimmed = index === 0 ? segment : segment.trimStart();
+    return index === segments.length - 1 ? startTrimmed : startTrimmed.trimEnd();
+  });
   const annotationSimpleName = qualifiers.pop() ?? '';
   const isThriftClient =
     /Thrift(?:Rpc)?Client$/.test(annotationSimpleName) ||
@@ -148,10 +152,14 @@ export function serviceFromAnnotatedClient(
     return null;
   }
 
+  const segments = typeText.split('.');
+  let last = segments.pop();
+  while (last === '') last = segments.pop();
+  if (!last) return null;
+
   // Prefer stripping the interface prefix when it precedes a service name.
-  const last = typeText.split('.').filter(Boolean).at(-1) ?? '';
   const clientMatch =
-    last.match(/^I([A-Z][A-Za-z0-9]*)Client$/) ?? last.match(/^([A-Z][A-Za-z0-9]*)Client$/);
+    /^I([A-Z][A-Za-z0-9]*)Client$/.exec(last) ?? /^([A-Z][A-Za-z0-9]*)Client$/.exec(last);
   return clientMatch ? { serviceName: clientMatch[1], usesGeneratedServiceMember: true } : null;
 }
 
@@ -230,7 +238,9 @@ function collectVariableBindings(tree: Parser.Tree): ReadonlyMap<string, Variabl
     const [name, wildcard] = node.namedChildren.filter((child) => !child.isExtra);
     if (wildcard || name?.type !== 'scoped_identifier') continue;
     const qualifiedName = name.text;
-    const simpleName = qualifiedName.split(/\s*\.\s*/).at(-1) ?? qualifiedName;
+    const lastDot = qualifiedName.lastIndexOf('.');
+    const simpleName =
+      lastDot === -1 ? qualifiedName : qualifiedName.slice(lastDot + 1).trimStart();
     imports.set(simpleName, qualifiedName);
   }
 
