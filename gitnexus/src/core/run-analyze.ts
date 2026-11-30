@@ -93,6 +93,7 @@ import {
   deleteAllInterprocTaintPaths,
   deleteAllCallSummaries,
   deleteGlobalResolutionEdges,
+  updateRouteConsumerCounts,
   deleteAllDestinations,
   deleteSpringAopEvidenceNodes,
   deleteSpringAutoConfigurationDeclarations,
@@ -4454,6 +4455,7 @@ async function runFullAnalysisInner(
       // A mount can disappear along with its import while the route's handler file
       // stays unchanged. The new graph has no boundary edge to that old route.
       const deletedFiles = new Set(hashDiff.deleted);
+      const routeCountChanges: { id: string; count: number }[] = [];
       const persistedRoutes = await executeQuery(
         'MATCH (r:Route) RETURN r.id AS id, r.filePath AS filePath, ' +
           'r.unverifiedConsumers AS unverifiedConsumers',
@@ -4466,10 +4468,10 @@ async function runFullAnalysisInner(
         if (typeof id !== 'string' || typeof filePath !== 'string') continue;
         const fresh = freshRoutes.get(id);
         // Matching a client elsewhere can change the count on an unchanged route.
-        if (
-          fresh?.owner === filePath &&
-          fresh.unverifiedConsumers === Number(unverifiedConsumers ?? 0)
-        ) {
+        if (fresh?.owner === filePath) {
+          if (fresh.unverifiedConsumers !== Number(unverifiedConsumers ?? 0)) {
+            routeCountChanges.push({ id, count: fresh.unverifiedConsumers });
+          }
           freshRoutes.delete(id);
           continue;
         }
@@ -4995,6 +4997,9 @@ async function runFullAnalysisInner(
         //     must surface instead of silently skipping (that silent skip was
         //     how #2409 hid its root cause).
         progress('lbug', 62, `Removing rows for changed files (0/${filesToDelete.length})...`);
+        // A count belongs to the Route row. Update it before owned nodes are
+        // removed; any owner already selected for replacement gets its fresh graph row.
+        if (routeCountChanges.length > 0) await updateRouteConsumerCounts(routeCountChanges);
         await deleteNodesForFiles(filesToDelete, {
           onChunk: (done, total) =>
             progress('lbug', 62, `Removing rows for changed files (${done}/${total})...`),
