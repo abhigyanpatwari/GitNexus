@@ -1069,13 +1069,7 @@ export function findClassBindingInScope(
       // A selected namespace import licenses types only from its target files.
       // A non-namespace or unresolved owner still blocks the global name index.
       const targetFiles = new Set(
-        rootClaim.imports.flatMap((edge) =>
-          edge.kind === 'namespace' && edge.linkStatus !== 'unresolved'
-            ? edge.targetFile !== null && edge.namespaceTargetFile !== undefined
-              ? [edge.namespaceTargetFile]
-              : importEdgeFiles(edge, scopes.imports)
-            : [],
-        ),
+        rootClaim.imports.flatMap((edge) => namespaceLicensedFiles(edge, scopes)),
       );
       const candidates = new Map<string, SymbolDefinition>();
       const memberName = receiverName.slice(rootName.length).replace(/^[.:]+/, '');
@@ -2039,6 +2033,18 @@ export function isClassFileImportGrounded(
       return true;
   }
   return false;
+}
+
+/** The files a selected namespace import licenses types from: the module
+ *  object it forwards, or the files it names; none for any other import. */
+function namespaceLicensedFiles(
+  edge: ImportEdge,
+  scopes: ScopeResolutionIndexes,
+): readonly string[] {
+  if (edge.kind !== 'namespace' || edge.linkStatus === 'unresolved') return [];
+  if (edge.targetFile !== null && edge.namespaceTargetFile !== undefined)
+    return [edge.namespaceTargetFile];
+  return importEdgeFiles(edge, scopes.imports);
 }
 
 /** One import statement: its local name at its position. The per-file edges
