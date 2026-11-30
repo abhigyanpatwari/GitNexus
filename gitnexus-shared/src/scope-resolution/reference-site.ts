@@ -150,8 +150,15 @@ export interface ReferenceSite {
    * of every function registered under `getUser`. Absent for object literals.
    * `loop` is the outermost loop around the assignment inside its function,
    * so dispatch can tell whether a later assignment can reach an earlier call.
+   * `fresh` marks an owner declared in that function as a new object (`{}`,
+   * `new X()`) that cannot be rebound, so each run of the function writes a
+   * different object.
    */
-  readonly propertyOwner?: { readonly name: string; readonly loop?: Range };
+  readonly propertyOwner?: {
+    readonly name: string;
+    readonly loop?: Range;
+    readonly fresh?: boolean;
+  };
   /**
    * Inferred argument types at the call site, one per argument. An
    * empty-string entry means "unknown" — consumers narrowing overload

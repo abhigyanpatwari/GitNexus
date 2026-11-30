@@ -428,8 +428,9 @@ interface OwnedRegistration {
  * True when `assignment` provably runs only after `call`: both sit in one run
  * of the same body, the assignment comes later in the source, and no loop in
  * that body holds both. A body is the module (it runs once) or a function
- * that declares the owner object, so each run assigns a fresh object; a
- * function writing an outer object could have assigned it in an earlier run.
+ * whose `const` owner is a new object (`{}`, `new X()`), so each run writes a
+ * different object. A function writing an outer object, or a local alias of
+ * one, could have assigned it in an earlier run.
  */
 function assignedOnlyAfter(
   assignment: AssignmentSite,
@@ -441,6 +442,7 @@ function assignedOnlyAfter(
   const body = enclosingBody(call.site.inScope, scopes);
   if (body === undefined || enclosingBody(assignment.site.inScope, scopes) !== body) return false;
   if (body.kind !== 'Module') {
+    if (assignment.site.propertyOwner?.fresh !== true) return false;
     const declared = owner.nameRange ?? owner.declarationRange;
     if (owner.filePath !== call.filePath || declared === undefined) return false;
     if (!rangeContains(body.range, declared)) return false;

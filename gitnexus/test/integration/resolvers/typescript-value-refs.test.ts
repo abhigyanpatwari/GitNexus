@@ -488,6 +488,31 @@ export function runShared() {
   shared.exec();
   shared.exec = sharedSecond;
 }
+function aliasFirst(): void {}
+function aliasSecond(): void {}
+const outer: any = {};
+export function runAliased() {
+  const steps = outer;
+  steps.hop = aliasFirst;
+  steps.hop();
+  steps.hop = aliasSecond;
+}
+function letFirst(): void {}
+function letSecond(): void {}
+export function runLet() {
+  let steps: any = {};
+  steps.jump = letFirst;
+  steps.jump();
+  steps.jump = letSecond;
+}
+function castFirst(): void {}
+function castSecond(): void {}
+export function runCast() {
+  const steps = {} as any;
+  steps.cast = castFirst;
+  steps.cast();
+  steps.cast = castSecond;
+}
 `,
       'src/order-top.ts': `
 function topFirst(): void {}
@@ -539,7 +564,12 @@ export function runJsOrdered() {
       'callTopLater->topFirst',
       'callTopLater->topSecond',
       'order-top.ts->topFirst',
+      'runAliased->aliasFirst',
+      'runAliased->aliasSecond',
+      'runCast->castFirst',
       'runJsOrdered->jsOrderFirst',
+      'runLet->letFirst',
+      'runLet->letSecond',
       'runLooped->loopFirst',
       'runLooped->loopSecond',
       'runOrdered->orderFirst',
@@ -554,6 +584,7 @@ export function runJsOrdered() {
   it('dispatches no call to a function assigned after it in the same run', () => {
     const later = new Set([
       'runOrdered->orderSecond',
+      'runCast->castSecond',
       'order-top.ts->topSecond',
       'runJsOrdered->jsOrderSecond',
     ]);
