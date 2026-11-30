@@ -81,28 +81,40 @@ interface ImportShape {
   requests?: WildcardRequest[];
 }
 
+function getOrCreate<K, V>(map: Map<K, V>, key: K, create: () => V): V {
+  const existing = map.get(key);
+  if (existing !== undefined) return existing;
+  const value = create();
+  map.set(key, value);
+  return value;
+}
+
+function collectVisibleFunctions(bindings: readonly BindingRef[], file: string) {
+  const all: BindingRef[] = [];
+  const exported: BindingRef[] = [];
+  for (const ref of bindings) {
+    if (ref.origin !== 'local' || ref.def.type !== 'Function' || ref.def.filePath !== file)
+      continue;
+    const visibility = kotlinPackageFunctionVisibility(ref.def);
+    if (!visibility) continue;
+    all.push(ref);
+    if (visibility === 'public') exported.push(ref);
+  }
+  return { all, exported };
+}
+
 /** A target's declarations are stable for one population pass. Preserve the
  * original order of overloads when internal and public declarations interleave. */
 class WildcardFunctionCatalog {
   private readonly targets = new Map<ScopeId, Map<string, TargetGroups>>();
   index(scope: ScopeId, file: string, indexes: ScopeResolutionIndexes): TargetGroups {
-    let files = this.targets.get(scope);
-    if (!files) this.targets.set(scope, (files = new Map()));
+    const files = getOrCreate(this.targets, scope, () => new Map());
     const existing = files.get(file);
     if (existing) return existing;
     const groups: TargetGroups = { all: new Map(), public: new Map() };
     files.set(file, groups);
     for (const [name, bindings] of indexes.bindings.get(scope) ?? []) {
-      const all: BindingRef[] = [];
-      const exported: BindingRef[] = [];
-      for (const ref of bindings) {
-        if (ref.origin !== 'local' || ref.def.type !== 'Function' || ref.def.filePath !== file)
-          continue;
-        const visibility = kotlinPackageFunctionVisibility(ref.def);
-        if (!visibility) continue;
-        all.push(ref);
-        if (visibility === 'public') exported.push(ref);
-      }
+      const { all, exported } = collectVisibleFunctions(bindings, file);
       if (all.length) groups.all.set(name, all);
       if (exported.length) groups.public.set(name, exported.length === all.length ? all : exported);
     }
@@ -118,8 +130,12 @@ function groupOrder(requests: readonly WildcardRequest[]) {
     for (const group of ranks.keys()) frequency.set(group, (frequency.get(group) ?? 0) + 1);
   }
   const buckets: WildcardGroup[][] = [];
-  for (const [group, count] of frequency) (buckets[count] ??= []).push(group);
-  const ordered = buckets.reverse().flat();
+  for (const [group, count] of frequency) {
+    buckets[count] ??= [];
+    buckets[count].push(group);
+  }
+  buckets.reverse();
+  const ordered = buckets.flat();
   const ids = new Map(ordered.map((group, id) => [group, id]));
   return { ordered, ids };
 }
@@ -132,12 +148,11 @@ function indexRequests(requests: readonly WildcardRequest[]): ImportShape {
     const membership = Uint32Array.from(request.ranks.keys(), (group) => ids.get(group)!);
     for (const id of sortMembershipIds(membership)) {
       const group = ordered[id];
-      const children = (node.children ??= new Map());
-      let child = children.get(group);
-      if (!child) children.set(group, (child = {}));
-      node = child;
+      node.children ??= new Map();
+      node = getOrCreate(node.children, group, () => ({}));
     }
-    (node.requests ??= []).push(request);
+    node.requests ??= [];
+    node.requests.push(request);
   }
   return root;
 }
@@ -173,103 +188,140 @@ function sortMembershipIds(ids: Uint32Array): Uint32Array {
 }
 
 type DemandNode = WildcardGroup | WildcardRequest;
+type TargetUsers = Map<WildcardGroup, WildcardRequest[]>;
 
-/** Targets that connect otherwise separate caller groups cannot prove that a name
- * requested on one side is wanted in the other side's remaining targets. Find
- * those articulation points in the undirected importer/target graph. */
-function connectingTargets(
-  requests: readonly WildcardRequest[],
-  users: ReadonlyMap<WildcardGroup, WildcardRequest[]>,
-): Set<WildcardGroup> {
+interface DemandFrame {
+  node: DemandNode;
+  order: number;
+  low: number;
+  neighbors: Iterator<DemandNode>;
+}
+
+function visitDemandNode(
+  node: DemandNode,
+  users: TargetUsers,
+  seen: Map<DemandNode, number>,
+): DemandFrame {
+  const order = seen.size;
+  seen.set(node, order);
+  const neighbors = node instanceof Map ? users.get(node)!.values() : node.ranks.keys();
+  return { node, order, low: order, neighbors };
+}
+
+function finishDemandFrame(
+  frame: DemandFrame,
+  parent: DemandFrame | undefined,
+  connectors: Set<WildcardGroup>,
+) {
+  if (!parent) return;
+  parent.low = Math.min(parent.low, frame.low);
+  if (parent.node instanceof Map && frame.low >= parent.order) connectors.add(parent.node);
+}
+
+function visitDemandComponent(
+  root: WildcardRequest,
+  users: TargetUsers,
+  seen: Map<DemandNode, number>,
+  connectors: Set<WildcardGroup>,
+) {
+  // A traversal starts at an importer, so every target has a parent.
+  const stack = [visitDemandNode(root, users, seen)];
+  while (stack.length) {
+    const frame = stack.at(-1)!;
+    const parent = stack.at(-2);
+    const next = frame.neighbors.next();
+    if (next.done) {
+      stack.pop();
+      finishDemandFrame(frame, parent, connectors);
+      continue;
+    }
+    const neighbor = next.value;
+    if (neighbor === parent?.node || (neighbor instanceof Map && !users.has(neighbor))) continue;
+    const order = seen.get(neighbor);
+    if (order === undefined) stack.push(visitDemandNode(neighbor, users, seen));
+    else frame.low = Math.min(frame.low, order);
+  }
+}
+
+/** A target connecting otherwise independent importer groups must not spread the
+ * names requested on one side into targets imported only by the other side. */
+function connectingTargets(requests: readonly WildcardRequest[], users: TargetUsers) {
   const seen = new Map<DemandNode, number>();
   const connectors = new Set<WildcardGroup>();
-  const visit = (node: DemandNode) => {
-    const order = seen.size;
-    seen.set(node, order);
-    const neighbors: Iterator<DemandNode> =
-      node instanceof Map ? users.get(node)!.values() : node.ranks.keys();
-    return { node, order, low: order, neighbors };
-  };
-  for (const root of requests) {
-    if (seen.has(root)) continue;
-    // Starting at an importer means a target always has a parent in this DFS.
-    const stack = [visit(root)];
-    while (stack.length) {
-      const frame = stack[stack.length - 1];
-      const parent = stack[stack.length - 2];
-      const next = frame.neighbors.next();
-      if (next.done) {
-        stack.pop();
-        if (parent) {
-          parent.low = Math.min(parent.low, frame.low);
-          if (parent.node instanceof Map && frame.low >= parent.order) connectors.add(parent.node);
-        }
-        continue;
-      }
-      const neighbor = next.value;
-      if (neighbor === parent?.node || (neighbor instanceof Map && !users.has(neighbor))) continue;
-      const order = seen.get(neighbor);
-      if (order === undefined) stack.push(visit(neighbor));
-      else frame.low = Math.min(frame.low, order);
-    }
+  for (const request of requests) {
+    if (!seen.has(request)) visitDemandComponent(request, users, seen, connectors);
   }
   return connectors;
 }
 
-/** Only calls in the same connected import component can consume a target's
- * declarations. Discard unrelated names before visiting partially shared paths. */
-function pruneUnrequestedNames(requests: readonly WildcardRequest[]): void {
-  // An unused declaration cannot connect two otherwise independent import
-  // components. Remove globally unrequested names before partitioning.
-  const wanted = new Set<string>();
-  const targets = new Set<WildcardGroup>();
+/** A name can only resolve if a file imports the target and asks for the name.
+ * When either side has at most two callers, test that intersection directly.
+ * Leave larger sets for the component and prefix indexes. */
+function canShareCaller(
+  name: string,
+  group: WildcardGroup,
+  askers: readonly WildcardRequest[] | undefined,
+  importers: readonly WildcardRequest[],
+): boolean {
+  if (!askers) return false;
+  if (askers.length <= 2) return askers.some((request) => request.ranks.has(group));
+  if (importers.length <= 2) return importers.some((request) => request.names.has(name));
+  return true;
+}
+
+function indexTargetUsers(requests: readonly WildcardRequest[]): TargetUsers {
+  const users: TargetUsers = new Map();
+  const askers = new Map<string, WildcardRequest[]>();
   for (const request of requests) {
-    for (const name of request.names) wanted.add(name);
-    for (const group of request.ranks.keys()) targets.add(group);
+    for (const name of request.names) getOrCreate(askers, name, () => []).push(request);
+    for (const group of request.ranks.keys()) getOrCreate(users, group, () => []).push(request);
   }
-  for (const group of targets) {
-    for (const name of group.keys()) {
-      if (!wanted.has(name)) group.delete(name);
-    }
-  }
-  const users = new Map<WildcardGroup, WildcardRequest[]>();
-  for (const request of requests) {
-    for (const group of request.ranks.keys()) {
-      if (!group.size) continue;
-      let callers = users.get(group);
-      if (!callers) users.set(group, (callers = []));
-      callers.push(request);
-    }
-  }
-  // A target with at most two names or two callers costs at most twice its input
-  // to visit directly, even if it occurs in a different trie path for each caller.
-  // Keep its declarations available without merging unrelated callers' demand.
   for (const [group, callers] of users) {
+    for (const name of group.keys()) {
+      if (!canShareCaller(name, group, askers.get(name), callers)) group.delete(name);
+    }
+    // These groups remain available to the callers. Visiting their declarations
+    // separately for each caller costs at most twice their input size.
     if (group.size <= 2 || callers.length <= 2) users.delete(group);
   }
-  for (const group of connectingTargets(requests, users)) users.delete(group);
-  const visited = new Set<WildcardRequest>();
-  for (const start of requests) {
-    if (visited.has(start)) continue;
-    const groups: WildcardGroup[] = [];
-    const names = new Set<string>();
-    const pending = [start];
-    visited.add(start);
-    while (pending.length) {
-      const caller = pending.pop()!;
-      for (const name of caller.names) names.add(name);
-      for (const group of caller.ranks.keys()) {
-        const others = users.get(group);
-        if (!others) continue;
-        users.delete(group);
-        groups.push(group);
-        for (const other of others) {
-          if (visited.has(other)) continue;
-          visited.add(other);
-          pending.push(other);
-        }
+  return users;
+}
+
+function componentDemand(
+  start: WildcardRequest,
+  users: TargetUsers,
+  visited: Set<WildcardRequest>,
+) {
+  const groups: WildcardGroup[] = [];
+  const names = new Set<string>();
+  const pending = [start];
+  visited.add(start);
+  while (pending.length) {
+    const request = pending.pop()!;
+    for (const name of request.names) names.add(name);
+    for (const group of request.ranks.keys()) {
+      const otherCallers = users.get(group);
+      if (!otherCallers) continue;
+      users.delete(group);
+      groups.push(group);
+      for (const other of otherCallers) {
+        if (visited.has(other)) continue;
+        visited.add(other);
+        pending.push(other);
       }
     }
+  }
+  return { groups, names };
+}
+
+/** Remove names that no caller in a connected import component requests. */
+function pruneUnrequestedNames(requests: readonly WildcardRequest[]): void {
+  const users = indexTargetUsers(requests);
+  for (const group of connectingTargets(requests, users)) users.delete(group);
+  const visited = new Set<WildcardRequest>();
+  for (const request of requests) {
+    if (visited.has(request)) continue;
+    const { groups, names } = componentDemand(request, users, visited);
     for (const group of groups) {
       for (const name of group.keys()) {
         if (!names.has(name)) group.delete(name);
@@ -278,8 +330,47 @@ function pruneUnrequestedNames(requests: readonly WildcardRequest[]): void {
   }
 }
 
+function enterWildcardGroup(group: WildcardGroup, visible: Map<string, GroupRefs[]>) {
+  for (const [name, refs] of group) {
+    getOrCreate(visible, name, () => []).push({ group, refs });
+  }
+}
+
+function leaveWildcardGroup(group: WildcardGroup, visible: Map<string, GroupRefs[]>) {
+  for (const name of group.keys()) {
+    const holders = visible.get(name)!;
+    holders.pop();
+    if (!holders.length) visible.delete(name);
+  }
+}
+
 /** Every name in this index is visible along the current import path. Entering
  * and leaving a child changes only that target's contribution. */
+function resolveImportShape(root: ImportShape, result: Map<ScopeId, Map<string, BindingRef[]>>) {
+  const visible = new Map<string, GroupRefs[]>();
+  type Step =
+    | { enter: true; node: ImportShape; group?: WildcardGroup }
+    | { enter: false; group: WildcardGroup };
+  const stack: Step[] = [{ enter: true, node: root }];
+  while (stack.length) {
+    const step = stack.pop()!;
+    if (!step.enter) {
+      leaveWildcardGroup(step.group, visible);
+      continue;
+    }
+    if (step.group) {
+      const group = step.group;
+      stack.push({ enter: false, group });
+      enterWildcardGroup(group, visible);
+    }
+    for (const request of step.node.requests ?? []) {
+      applyWildcardRequest(request, visible);
+      if (request.bindings.size) result.set(request.scope, request.bindings);
+    }
+    for (const [group, node] of step.node.children ?? []) stack.push({ enter: true, node, group });
+  }
+}
+
 function resolveWildcardFunctions(
   parsedFiles: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
@@ -292,37 +383,9 @@ function resolveWildcardFunctions(
     if (request) requests.push(request);
   }
   const result = new Map<ScopeId, Map<string, BindingRef[]>>();
-  if (!requests.length) return result;
-  pruneUnrequestedNames(requests);
-  const visible = new Map<string, GroupRefs[]>();
-  type Step =
-    | { enter: true; node: ImportShape; group?: WildcardGroup }
-    | { enter: false; group: WildcardGroup };
-  const stack: Step[] = [{ enter: true, node: indexRequests(requests) }];
-  while (stack.length) {
-    const step = stack.pop()!;
-    if (!step.enter) {
-      for (const name of step.group.keys()) {
-        const holders = visible.get(name)!;
-        holders.pop();
-        if (!holders.length) visible.delete(name);
-      }
-      continue;
-    }
-    if (step.group) {
-      const group = step.group;
-      stack.push({ enter: false, group });
-      for (const [name, refs] of group) {
-        let holders = visible.get(name);
-        if (!holders) visible.set(name, (holders = []));
-        holders.push({ group, refs });
-      }
-    }
-    for (const request of step.node.requests ?? []) {
-      applyWildcardRequest(request, visible);
-      if (request.bindings.size) result.set(request.scope, request.bindings);
-    }
-    for (const [group, node] of step.node.children ?? []) stack.push({ enter: true, node, group });
+  if (requests.length) {
+    pruneUnrequestedNames(requests);
+    resolveImportShape(indexRequests(requests), result);
   }
   return result;
 }
@@ -371,7 +434,8 @@ function applyWildcardRequest(
   for (const name of request.names) {
     for (const { group, refs } of byName.get(name) ?? []) {
       const rank = request.ranks.get(group)!;
-      (batches[rank] ??= []).push({ name, refs });
+      batches[rank] ??= [];
+      batches[rank].push({ name, refs });
     }
   }
   appendWildcardBatches(batches, request.bindings);
@@ -405,12 +469,10 @@ function appendWildcardBatches(batches: WildcardBatch[][], own: Map<string, Bind
   for (const batch of batches) {
     for (const { name, refs: candidates } of batch ?? []) {
       for (const { def } of candidates) {
-        let refs = own.get(name);
-        let ids = seenIds.get(name);
-        if (!ids) seenIds.set(name, (ids = new Set(refs?.map((ref) => ref.def.nodeId))));
+        const refs = getOrCreate(own, name, () => []);
+        const ids = getOrCreate(seenIds, name, () => new Set(refs.map((ref) => ref.def.nodeId)));
         if (ids.has(def.nodeId)) continue;
         ids.add(def.nodeId);
-        if (!refs) own.set(name, (refs = []));
         refs.push({ def, origin: 'wildcard' });
       }
     }
