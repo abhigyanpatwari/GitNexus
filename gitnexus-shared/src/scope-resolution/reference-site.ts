@@ -22,7 +22,7 @@
  */
 
 import type { ParameterTypeClass } from './symbol-definition.js';
-import type { Range, ScopeId } from './types.js';
+import type { Callsite, Range, ScopeId } from './types.js';
 
 /**
  * What kind of usage this reference represents — the graph-edge kind
@@ -136,7 +136,7 @@ export interface ReferenceSite {
   /** Argument count at the call site; used by `provider.arityCompatibility`. */
   readonly arity?: number;
   /** Placement of array spreads in the call's direct argument list. */
-  readonly spreadArguments?: import('./types.js').Callsite['spreadArguments'];
+  readonly spreadArguments?: NonNullable<Callsite['spreadArguments']>;
   /**
    * Object-literal key under which a `value-ref` site registers its value
    * (`{ emitScopeCaptures: emitHook }` → `'emitScopeCaptures'`; shorthand
