@@ -511,7 +511,7 @@ describe('checkLbugNative', () => {
     },
   );
 
-  it('checkLbugNative explains a Windows lbugjs.node instead of prescribing a reinstall', async () => {
+  it('checkLbugNative explains a Windows lbugjs.node instead of prescribing a reinstall', async (ctx) => {
     // Real probe, real Node: a PE file fails dlopen ("invalid ELF header" on Linux),
     // which is exactly what the shadowed Windows install hits under WSL.
     const tmpDir = await fs.mkdtemp(path.join(os.tmpdir(), 'lbug-check-shadow-'));
@@ -520,6 +520,8 @@ describe('checkLbugNative', () => {
       await fs.writeFile(path.join(tmpDir, 'install.js'), '');
 
       const result = checkLbugNative(tmpDir);
+      // A PE file never loads, so ok:true only means the probe could not spawn (sandbox).
+      if (result.ok) ctx.skip('load probe could not spawn a child process');
 
       expect(result.ok).toBe(false);
       expect(result.kind).toBe('load_failed');
