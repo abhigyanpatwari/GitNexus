@@ -228,22 +228,21 @@ function pickFirstNode(
 }
 
 /**
- * Drop `@reference.read.member` matches whose underlying `member_expression`
- * is NOT actually a read context:
+ * A dot member or literal subscript can occur in any of these non-read positions:
  *
- *   1. The member_expression is the `function:` of a `call_expression`
+ *   1. The access is the `function:` of a `call_expression`
  *      (it's a call, already captured as `@reference.call.member`).
- *   2. The member_expression is the `constructor:` of a `new_expression`
+ *   2. The access is the `constructor:` of a `new_expression`
  *      (already captured as `@reference.call.constructor.qualified`).
- *   3. The member_expression is the `left:` of an `assignment_expression` /
+ *   3. The access is the `left:` of an `assignment_expression` /
  *      `augmented_assignment_expression` (it's a write, already captured
  *      as `@reference.write.member`).
- *   4. The member_expression is the awaited callee of `await obj.m<T>()`,
+ *   4. The access is the awaited callee of `await obj.m<T>()`,
  *      which tree-sitter parses as
  *      `call_expression(function: await_expression(member_expression))`
  *      (already captured as `@reference.call.member`). An awaited member
  *      that is not called, `await obj.pending`, stays a read.
- *   5. The member_expression is the `name:` of a `jsx_self_closing_element`
+ *   5. The access is the `name:` of a `jsx_self_closing_element`
  *      or `jsx_opening_element` (it's a JSX component invocation, already
  *      captured as `@reference.call.member` by the TSX-only query suffix).
  *      Without this filter, `<Foo.Bar />` would emit a phantom ACCESSES
@@ -605,10 +604,8 @@ export function emitTsScopeCaptures(
       if (blockNode === undefined || !blockDeclaresBinding(blockNode)) continue;
     }
 
-    // Filter out `@reference.read.member` matches whose AST parent tells
-    // us they are actually calls / writes / constructor invocations. The
-    // tree-sitter pattern is context-free and matches every member_expression;
-    // we rely on this emit-side filter so the query stays simple.
+    // Both dot members and constant subscripts match the read query. Their
+    // parent identifies call and constructor targets, writes, and JSX component names.
     if (grouped['@reference.read.member'] !== undefined) {
       const anchor = grouped['@reference.read.member'];
       const captured = groupedNodes['@reference.read.member'];
