@@ -110,6 +110,13 @@ export function createGroupedImportVisibility(
   const statements = new Map<ScopeId, readonly ImportEdge[]>();
   const memberships = new Map<ScopeId, ImportMembership>();
 
+  // An entry as statement edges: a per-file edge, or a statement group's
+  // edge; a nameless wildcard group is no statement.
+  const statementEdgesOf = (entry: ImportEntry): ImportEdge[] => {
+    if (!isGroup(entry)) return [entry];
+    return groupTargets.has(entry.via) ? [entry.via] : [];
+  };
+
   const edgesAt = (scope: ScopeId): readonly ImportEdge[] | undefined => {
     const entries = entriesByScope.get(scope);
     if (entries === undefined) return undefined;
@@ -128,9 +135,7 @@ export function createGroupedImportVisibility(
       let listed = statements.get(scope);
       if (listed === undefined) {
         listed = Object.freeze(
-          (entriesByScope.get(scope) ?? []).flatMap((entry): ImportEdge[] =>
-            !isGroup(entry) ? [entry] : groupTargets.has(entry.via) ? [entry.via] : [],
-          ),
+          (entriesByScope.get(scope) ?? []).flatMap((entry) => statementEdgesOf(entry)),
         );
         statements.set(scope, listed);
       }

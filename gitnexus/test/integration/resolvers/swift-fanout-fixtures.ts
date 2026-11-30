@@ -36,8 +36,9 @@ export function fanoutFixture(layout: { modulePath: (m: string) => string; manif
   const files: Record<string, string> = {};
   if (layout.manifest !== undefined) files['Package.swift'] = layout.manifest;
   for (let m = 0; m < MODULES; m++) {
+    const dir = layout.modulePath('Mod' + m);
     for (let f = 0; f < FILES_PER_MODULE; f++) {
-      files[`${layout.modulePath(`Mod${m}`)}/Model${m}_${f}.swift`] = [
+      files[`${dir}/Model${m}_${f}.swift`] = [
         `public struct Model${m}_${f} {`,
         '    public let id: Int',
         '    public init(id: Int) { self.id = id }',

@@ -240,23 +240,11 @@ function expandSwiftReexportFiles(
   let head = 0;
 
   while (head < queue.length) {
-    const file = queue[head++];
-    const parsed = byPath.get(file);
+    const parsed = byPath.get(queue[head++]);
     if (parsed === undefined) continue;
-    for (const imp of parsed.parsedImports) {
-      if (imp.kind !== 'reexport') continue;
-      const targetRaw = imp.targetRaw;
-      if (targetRaw === null) continue;
-      const moduleName = firstSwiftModuleSegment(targetRaw);
-      if (moduleName === null || seenModules.has(moduleName)) continue;
-      // `@_exported import struct Models.User` re-exports User, not Models.
-      // File-level resolve cannot attribute a member to a file, so skip
-      // the whole-module enqueue rather than painting every Models file.
-      if (imp.importedName !== moduleName) continue;
+    for (const moduleName of reexportedModules(parsed, seenModules)) {
       seenModules.add(moduleName);
-      const more = resolve(moduleName, ctx);
-      if (more === null) continue;
-      for (const next of more) {
+      for (const next of resolve(moduleName, ctx) ?? []) {
         if (out.has(next)) continue;
         out.add(next);
         queue.push(next);
@@ -265,6 +253,25 @@ function expandSwiftReexportFiles(
   }
 
   return [...out];
+}
+
+/** The whole modules a file re-exports (`@_exported import X`), in order,
+ *  that `seenModules` does not hold yet. `seenModules` is read as each one
+ *  is yielded, so the caller's additions are seen by the next. */
+function* reexportedModules(
+  parsed: ParsedFile,
+  seenModules: ReadonlySet<string>,
+): Generator<string> {
+  for (const imp of parsed.parsedImports) {
+    if (imp.kind !== 'reexport' || imp.targetRaw === null) continue;
+    const moduleName = firstSwiftModuleSegment(imp.targetRaw);
+    // `@_exported import struct Models.User` re-exports User, not Models.
+    // File-level resolve cannot attribute a member to a file, so skip
+    // the whole-module enqueue rather than painting every Models file.
+    if (moduleName === null || seenModules.has(moduleName) || imp.importedName !== moduleName)
+      continue;
+    yield moduleName;
+  }
 }
 
 export function resolveSwiftImportTarget(
@@ -326,7 +333,9 @@ function sharedSwiftModuleTargets(
   const files = swiftModuleFilesOf(moduleName, ctx);
   if (files === null) return null;
   const hit = SWIFT_SHARED_TARGETS.get(files);
-  if (hit !== undefined && hit.parsedFiles === ctx.parsedFiles) return hit;
+  // Not `hit?.parsedFiles === …` alone: with no parsed files that would hold
+  // for a missing entry too.
+  if (hit?.parsedFiles === ctx.parsedFiles && hit !== undefined) return hit;
   const targets = expandSwiftReexportFiles(files, ctx, swiftModuleFilesOf);
   SHARED_ANSWERS.add(targets);
   const shared = { parsedFiles: ctx.parsedFiles, targets, members: new Set(targets) };

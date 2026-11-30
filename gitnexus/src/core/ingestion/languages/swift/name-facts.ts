@@ -182,12 +182,68 @@ export const identifierText = (text: string): string =>
  *  is an overload, used through values of its operand types; any other
  *  operator token names a custom operator. */
 const STANDARD_OPERATORS: ReadonlySet<string> = new Set([
-  ...['!', '~', '+', '-', '...', '..<', '?', '='],
-  ...['<<', '>>', '&<<', '&>>', '*', '/', '%', '&*', '&', '&+', '&-', '|', '^'],
-  ...['??', '<', '<=', '>', '>=', '==', '!=', '===', '!==', '~=', '&&', '||'],
-  ...['*=', '/=', '%=', '+=', '-=', '<<=', '>>=', '&=', '|=', '^=', '&*=', '&+=', '&-='],
-  ...['&<<=', '&>>=', '.==', '.!=', '.<', '.<=', '.>', '.>=', '.&', '.|', '.^'],
-  ...['.&=', '.|=', '.^=', '.!', '.~'],
+  '!',
+  '~',
+  '+',
+  '-',
+  '...',
+  '..<',
+  '?',
+  '=',
+  '<<',
+  '>>',
+  '&<<',
+  '&>>',
+  '*',
+  '/',
+  '%',
+  '&*',
+  '&',
+  '&+',
+  '&-',
+  '|',
+  '^',
+  '??',
+  '<',
+  '<=',
+  '>',
+  '>=',
+  '==',
+  '!=',
+  '===',
+  '!==',
+  '~=',
+  '&&',
+  '||',
+  '*=',
+  '/=',
+  '%=',
+  '+=',
+  '-=',
+  '<<=',
+  '>>=',
+  '&=',
+  '|=',
+  '^=',
+  '&*=',
+  '&+=',
+  '&-=',
+  '&<<=',
+  '&>>=',
+  '.==',
+  '.!=',
+  '.<',
+  '.<=',
+  '.>',
+  '.>=',
+  '.&',
+  '.|',
+  '.^',
+  '.&=',
+  '.|=',
+  '.^=',
+  '.!',
+  '.~',
 ]);
 
 /** An operator token: a `custom_operator` node, or an anonymous node the
@@ -266,9 +322,9 @@ function isFilePrivate(decl: SyntaxNode): boolean {
     if (child?.type !== 'modifiers') continue;
     for (const modifier of child.namedChildren) {
       if (modifier?.type !== 'visibility_modifier') continue;
-      const tokens = modifier.children.map((token) => token?.type);
-      if (tokens.includes('set')) continue;
-      if (tokens.includes('private') || tokens.includes('fileprivate')) return true;
+      const tokens = new Set(modifier.children.map((token) => token?.type));
+      if (tokens.has('set')) continue;
+      if (tokens.has('private') || tokens.has('fileprivate')) return true;
     }
   }
   return false;
@@ -276,16 +332,23 @@ function isFilePrivate(decl: SyntaxNode): boolean {
 
 /** Names a `property_declaration` binds; a tuple binding nests `pattern` nodes. */
 function boundNames(decl: SyntaxNode, into: Set<string>): void {
-  for (const pattern of decl.childrenForFieldName('name')) {
-    if (pattern.type !== 'pattern') continue;
-    const stack: SyntaxNode[] = [pattern];
-    while (stack.length > 0) {
-      const node = stack.pop()!;
-      if (node.type === 'simple_identifier') into.add(identifierText(node.text));
-      else if (node.type === 'pattern')
-        for (const child of node.namedChildren) if (child !== null) stack.push(child);
-    }
+  for (const pattern of decl.childrenForFieldName('name'))
+    if (pattern.type === 'pattern') patternNames(pattern, into);
+}
+
+/** The identifiers a `pattern` binds, through nested patterns. */
+function patternNames(pattern: SyntaxNode, into: Set<string>): void {
+  const stack: SyntaxNode[] = [pattern];
+  while (stack.length > 0) {
+    const node = stack.pop()!;
+    if (node.type === 'simple_identifier') into.add(identifierText(node.text));
+    else if (node.type === 'pattern') pushNamedChildren(stack, node);
   }
+}
+
+/** Push `node`'s named children onto `stack`. */
+function pushNamedChildren(stack: SyntaxNode[], node: SyntaxNode): void {
+  for (const child of node.namedChildren) if (child !== null) stack.push(child);
 }
 
 /** The name node of a function-like declaration: `simple_identifier`,
@@ -339,44 +402,64 @@ function genericParameters(decl: SyntaxNode): Set<string> {
   return names;
 }
 
+/** A step of `operandTypes`: a type node to read, or a key path whose
+ *  arguments were gathered apart and are added once they are read. */
+type OperandFrame =
+  | { readonly node: SyntaxNode; readonly into: Set<string> }
+  | { readonly keyPath: string; readonly inner: Set<string>; readonly into: Set<string> };
+
 /** The operand types of a type node: its nominal names, without the
  *  standard wrappers (their arguments count instead) and without the
  *  declaration's own generic parameters, which stand for any type.
  *  Iterative: nesting depth is input-controlled. */
 function operandTypes(root: SyntaxNode, generic: ReadonlySet<string>, into: Set<string>): void {
-  // A key path's arguments are gathered apart, then added once they are read.
-  type Frame =
-    | { readonly node: SyntaxNode; readonly into: Set<string> }
-    | { readonly keyPath: string; readonly inner: Set<string>; readonly into: Set<string> };
-  const stack: Frame[] = [{ node: root, into }];
+  const stack: OperandFrame[] = [{ node: root, into }];
   while (stack.length > 0) {
     const frame = stack.pop()!;
-    if ('keyPath' in frame) {
-      for (const name of frame.inner) frame.into.add(name);
-      // A key path over generic types only (`KeyPath<Root, V>` of a generic
-      // comparison): reached by writing a key path (`\Model.id`).
-      if (frame.inner.size === 0) frame.into.add(frame.keyPath);
-      continue;
-    }
-    const { node } = frame;
-    if (node.type !== 'user_type') {
-      for (const child of node.namedChildren)
+    if ('keyPath' in frame) finishKeyPath(frame);
+    else if (frame.node.type === 'user_type') readUserType(frame.node, frame.into, generic, stack);
+    else
+      for (const child of frame.node.namedChildren)
         if (child !== null) stack.push({ node: child, into: frame.into });
-      continue;
-    }
-    const names = node.namedChildren.filter((child) => child?.type === 'type_identifier');
-    const last = names.length > 0 ? identifierText(names[names.length - 1]!.text) : undefined;
-    let target = frame.into;
-    if (last !== undefined && KEY_PATH_TYPES.has(last)) {
-      target = new Set();
-      stack.push({ keyPath: last, inner: target, into: frame.into });
-    } else
-      for (const name of names) {
-        const text = identifierText(name!.text);
-        if (!WRAPPER_TYPES.has(text) && !generic.has(text)) frame.into.add(text);
-      }
-    for (const child of node.namedChildren)
-      if (child?.type === 'type_arguments') stack.push({ node: child, into: target });
+  }
+}
+
+/** Add a key path's argument types; a key path over generic types only
+ *  (`KeyPath<Root, V>` of a generic comparison) is reached by writing a key
+ *  path (`\Model.id`). */
+function finishKeyPath(frame: Extract<OperandFrame, { keyPath: string }>): void {
+  for (const name of frame.inner) frame.into.add(name);
+  if (frame.inner.size === 0) frame.into.add(frame.keyPath);
+}
+
+/** A `user_type`: its names count unless they are wrappers or generic, and
+ *  its type arguments are read next; a key path's arguments are read apart. */
+function readUserType(
+  node: SyntaxNode,
+  into: Set<string>,
+  generic: ReadonlySet<string>,
+  stack: OperandFrame[],
+): void {
+  const names = node.namedChildren.filter((child) => child?.type === 'type_identifier');
+  const lastName = names.at(-1);
+  const last = lastName ? identifierText(lastName.text) : undefined;
+  let target = into;
+  if (last !== undefined && KEY_PATH_TYPES.has(last)) {
+    target = new Set();
+    stack.push({ keyPath: last, inner: target, into });
+  } else addOperandNames(names, generic, into);
+  for (const child of node.namedChildren)
+    if (child?.type === 'type_arguments') stack.push({ node: child, into: target });
+}
+
+function addOperandNames(
+  names: readonly (SyntaxNode | null)[],
+  generic: ReadonlySet<string>,
+  into: Set<string>,
+): void {
+  for (const name of names) {
+    const text = identifierText(name!.text);
+    if (!WRAPPER_TYPES.has(text) && !generic.has(text)) into.add(text);
   }
 }
 
@@ -399,7 +482,10 @@ function recordStandardOperator(
   owner?: string,
 ): void {
   let types = facts.stdOps.get(token);
-  if (types === undefined) facts.stdOps.set(token, (types = new Set()));
+  if (types === undefined) {
+    types = new Set();
+    facts.stdOps.set(token, types);
+  }
   parameterTypes(decl, types);
   if (owner !== undefined && owner !== '' && !WRAPPER_TYPES.has(owner)) types.add(owner);
 }
@@ -432,7 +518,10 @@ function recordResult(facts: DeclCollector, name: string, decl: SyntaxNode): voi
   if (callee?.type === 'simple_identifier') types.add(identifierText(callee.text));
   if (types.size === 0) return;
   let known = facts.results.get(name);
-  if (known === undefined) facts.results.set(name, (known = new Set()));
+  if (known === undefined) {
+    known = new Set();
+    facts.results.set(name, known);
+  }
   for (const type of types) known.add(type);
 }
 
@@ -490,44 +579,57 @@ function collectTypeBody(body: SyntaxNode | null, facts: DeclCollector, owner: s
   while (bodies.length > 0) {
     const current = bodies.pop()!;
     assertParsed(current);
-    for (const member of current.namedChildren) {
-      if (member === null) continue;
-      if (!PLAIN_BODY_MEMBERS.has(member.type)) throw new UnmodelledForm('unknown-node');
-      if (isFilePrivate(member)) continue;
-      switch (member.type) {
-        case 'enum_entry':
-          for (const name of member.childrenForFieldName('name'))
-            if (name.type === 'simple_identifier') facts.statics.add(identifierText(name.text));
-          break;
-        case 'property_declaration':
-          if (isStaticMember(member)) boundNames(member, facts.statics);
-          break;
-        case 'typealias_declaration':
-          recordAlias(member, facts, owner);
-          break;
-        case 'protocol_declaration':
-          protocolAliases(member, facts, owner);
-          break;
-        case 'function_declaration': {
-          const name = functionName(member);
-          const op = customOperatorOf(name);
-          const std = standardOperatorOf(name);
-          if (op !== undefined) facts.ops.add(op);
-          else if (std !== undefined) recordStandardOperator(facts, member, std, owner);
-          else if (name?.type === 'simple_identifier' && isStaticMember(member))
-            facts.statics.add(identifierText(name.text));
-          break;
-        }
-        case 'class_declaration': {
-          // A parse error in a nested type's header can hide what follows.
-          assertParsed(member);
-          const nested = member.childForFieldName('body');
-          if (declarationKind(member) !== 'extension' && nested !== null) bodies.push(nested);
-          break;
-        }
-      }
+    for (const member of current.namedChildren)
+      if (member !== null) collectTypeMember(member, facts, owner, bodies);
+  }
+}
+
+/** One member of a type body; a nested type's body joins `bodies`. */
+function collectTypeMember(
+  member: SyntaxNode,
+  facts: DeclCollector,
+  owner: string,
+  bodies: SyntaxNode[],
+): void {
+  if (!PLAIN_BODY_MEMBERS.has(member.type)) throw new UnmodelledForm('unknown-node');
+  if (isFilePrivate(member)) return;
+  switch (member.type) {
+    case 'enum_entry':
+      for (const name of member.childrenForFieldName('name'))
+        if (name.type === 'simple_identifier') facts.statics.add(identifierText(name.text));
+      break;
+    case 'property_declaration':
+      if (isStaticMember(member)) boundNames(member, facts.statics);
+      break;
+    case 'typealias_declaration':
+      recordAlias(member, facts, owner);
+      break;
+    case 'protocol_declaration':
+      protocolAliases(member, facts, owner);
+      break;
+    case 'function_declaration':
+      collectTypeFunction(member, facts, owner);
+      break;
+    case 'class_declaration': {
+      // A parse error in a nested type's header can hide what follows.
+      assertParsed(member);
+      const nested = member.childForFieldName('body');
+      if (declarationKind(member) !== 'extension' && nested !== null) bodies.push(nested);
+      break;
     }
   }
+}
+
+/** A function of a type body: a custom operator, a standard-operator
+ *  overload, or a static method. */
+function collectTypeFunction(member: SyntaxNode, facts: DeclCollector, owner: string): void {
+  const name = functionName(member);
+  const op = customOperatorOf(name);
+  const std = standardOperatorOf(name);
+  if (op !== undefined) facts.ops.add(op);
+  else if (std !== undefined) recordStandardOperator(facts, member, std, owner);
+  else if (name?.type === 'simple_identifier' && isStaticMember(member))
+    facts.statics.add(identifierText(name.text));
 }
 
 /** The name an extension's extended type is spelled by: the trailing
@@ -537,8 +639,12 @@ function extendedTypeName(extended: SyntaxNode | null): string | undefined {
   const sugar = SUGAR_TYPES[extended.type];
   if (sugar !== undefined) return sugar;
   if (extended.type !== 'user_type') return undefined;
-  const name = extended.namedChildren.filter((child) => child?.type === 'type_identifier').pop();
-  return name === undefined || name === null ? undefined : identifierText(name.text);
+  const children = extended.namedChildren;
+  for (let i = children.length - 1; i >= 0; i--) {
+    const child = children[i];
+    if (child?.type === 'type_identifier') return identifierText(child.text);
+  }
+  return undefined;
 }
 
 /** Members of an `extension T` body, and whether T itself must be provided. */
@@ -549,9 +655,7 @@ function collectExtension(decl: SyntaxNode, facts: DeclCollector): void {
   if (body !== null) assertParsed(body);
   // Every member of a `private extension` is file-private.
   if (isFilePrivate(decl)) {
-    for (const member of body?.namedChildren ?? [])
-      if (member?.type === 'class_declaration')
-        collectTypeBody(member.childForFieldName('body'), emptyCollector(), '');
+    checkPrivateExtension(body);
     return;
   }
   let reachedThroughType = decl.namedChildren.some(
@@ -561,68 +665,104 @@ function collectExtension(decl: SyntaxNode, facts: DeclCollector): void {
   for (const member of body?.namedChildren ?? []) {
     if (member === null) continue;
     if (!PLAIN_BODY_MEMBERS.has(member.type)) throw new UnmodelledForm('unknown-node');
-    switch (member.type) {
-      case 'function_declaration': {
-        members++;
-        if (isFilePrivate(member)) break;
-        const name = functionName(member);
-        const op = customOperatorOf(name);
-        if (name?.type === 'simple_identifier') {
-          facts.ext.add(identifierText(name.text));
-          // `t()` calls it through a value of T without writing its name.
-          if (identifierText(name.text) === 'callAsFunction') reachedThroughType = true;
-        } else if (op !== undefined) facts.ops.add(op);
-        else {
-          // A standard-operator overload is used through values of T.
-          reachedThroughType = true;
-          const std = standardOperatorOf(name);
-          if (std !== undefined) recordStandardOperator(facts, member, std, typeName);
-        }
-        break;
-      }
-      case 'property_declaration':
-        members++;
-        if (!isFilePrivate(member)) boundNames(member, facts.ext);
-        break;
-      case 'class_declaration':
-      case 'protocol_declaration':
-      case 'typealias_declaration': {
-        members++;
-        if (isFilePrivate(member)) break;
-        assertParsed(member);
-        const name = member.childForFieldName('name');
-        if (name?.type !== 'type_identifier') break;
-        const nested = identifierText(name.text);
-        facts.ext.add(nested);
-        // An extension's alias stands for its right side once the extended
-        // type is reached too (`Host.Model`, or `Model` inside a `Host`).
-        if (member.type === 'typealias_declaration') recordAlias(member, facts, typeName);
-        if (member.type === 'protocol_declaration') protocolAliases(member, facts, nested);
-        // A body nested in an extension is reached by the nested type's name.
-        if (member.type === 'class_declaration')
-          collectTypeBody(member.childForFieldName('body'), facts, nested);
-        break;
-      }
-      case 'subscript_declaration':
-        members++;
-        if (isFilePrivate(member)) break;
-        // `xs[safe: 3]` reaches it through a value whose type it may never
-        // write; the label is written.
-        for (const parameter of member.namedChildren) {
-          const label =
-            parameter?.type === 'parameter' ? parameter.childForFieldName('external_name') : null;
-          if (label?.type === 'simple_identifier' && label.text !== '_')
-            facts.ext.add(identifierText(label.text));
-        }
-        reachedThroughType = true;
-        break;
-      case 'init_declaration':
-        members++;
-        if (!isFilePrivate(member)) reachedThroughType = true;
-        break;
-    }
+    const read = collectExtensionMember(member, facts, typeName);
+    if (read === undefined) continue;
+    members++;
+    if (read.reachedThroughType) reachedThroughType = true;
   }
   if (reachedThroughType || members === 0) facts.extTypes.add(typeName);
+}
+
+/** A `private extension` declares nothing another file reaches, but a parse
+ *  error in a nested type's body can hide what follows. */
+function checkPrivateExtension(body: SyntaxNode | null): void {
+  for (const member of body?.namedChildren ?? [])
+    if (member?.type === 'class_declaration')
+      collectTypeBody(member.childForFieldName('body'), emptyCollector(), '');
+}
+
+/** One member of an extension body: undefined for a form that is not a
+ *  member (a comment, a deinitializer), else whether it makes the extended
+ *  type itself something an importer must provide. */
+function collectExtensionMember(
+  member: SyntaxNode,
+  facts: DeclCollector,
+  typeName: string,
+): { readonly reachedThroughType: boolean } | undefined {
+  switch (member.type) {
+    case 'function_declaration':
+      return { reachedThroughType: collectExtensionFunction(member, facts, typeName) };
+    case 'property_declaration':
+      if (!isFilePrivate(member)) boundNames(member, facts.ext);
+      return { reachedThroughType: false };
+    case 'class_declaration':
+    case 'protocol_declaration':
+    case 'typealias_declaration':
+      collectExtensionType(member, facts, typeName);
+      return { reachedThroughType: false };
+    case 'subscript_declaration':
+      if (isFilePrivate(member)) return { reachedThroughType: false };
+      // `xs[safe: 3]` reaches it through a value whose type it may never
+      // write; the label is written.
+      subscriptLabels(member, facts.ext);
+      return { reachedThroughType: true };
+    case 'init_declaration':
+      return { reachedThroughType: !isFilePrivate(member) };
+    default:
+      return undefined;
+  }
+}
+
+/** A function of an extension body; true when it is used through a value of
+ *  the extended type without writing its name. */
+function collectExtensionFunction(
+  member: SyntaxNode,
+  facts: DeclCollector,
+  typeName: string,
+): boolean {
+  if (isFilePrivate(member)) return false;
+  const name = functionName(member);
+  if (name?.type === 'simple_identifier') {
+    facts.ext.add(identifierText(name.text));
+    // `t()` calls it through a value of T without writing its name.
+    return identifierText(name.text) === 'callAsFunction';
+  }
+  const op = customOperatorOf(name);
+  if (op !== undefined) {
+    facts.ops.add(op);
+    return false;
+  }
+  // A standard-operator overload is used through values of T.
+  const std = standardOperatorOf(name);
+  if (std !== undefined) recordStandardOperator(facts, member, std, typeName);
+  return true;
+}
+
+/** A type, protocol or alias declared in an extension body. */
+function collectExtensionType(member: SyntaxNode, facts: DeclCollector, typeName: string): void {
+  if (isFilePrivate(member)) return;
+  assertParsed(member);
+  const name = member.childForFieldName('name');
+  if (name?.type !== 'type_identifier') return;
+  const nested = identifierText(name.text);
+  facts.ext.add(nested);
+  // An extension's alias stands for its right side once the extended
+  // type is reached too (`Host.Model`, or `Model` inside a `Host`).
+  if (member.type === 'typealias_declaration') recordAlias(member, facts, typeName);
+  if (member.type === 'protocol_declaration') protocolAliases(member, facts, nested);
+  // A body nested in an extension is reached by the nested type's name.
+  if (member.type === 'class_declaration')
+    collectTypeBody(member.childForFieldName('body'), facts, nested);
+}
+
+/** The argument labels of a subscript (`subscript(safe i: Int)`). */
+function subscriptLabels(member: SyntaxNode, into: Set<string>): void {
+  for (const parameter of member.namedChildren) {
+    const label =
+      parameter?.type === 'parameter' ? parameter.childForFieldName('external_name') : null;
+    if (label?.type === 'simple_identifier' && label.text !== '_')
+      into.add(identifierText(label.text));
+  }
 }
 
 /** Top-level declarations the walk reads. */
@@ -641,22 +781,70 @@ export const SWIFT_TOP_LEVEL_DECLARATIONS: ReadonlySet<string> = new Set([
  *  comments and directives, and the statements and expressions of a
  *  `main.swift` (from the grammar's `source_file` children). */
 export const SWIFT_TOP_LEVEL_PLAIN: ReadonlySet<string> = new Set([
-  ...['import_declaration', 'comment', 'multiline_comment', 'directive', 'diagnostic'],
-  ...['shebang_line', 'additive_expression', 'array_literal', 'as_expression', 'assignment'],
-  ...['await_expression', 'bang', 'bin_literal', 'bitwise_operation', 'boolean_literal'],
-  ...['call_expression', 'check_expression', 'comparison_expression', 'conjunction_expression'],
-  ...['constructor_expression', 'custom_operator', 'dictionary_literal', 'disjunction_expression'],
-  ...['do_statement', 'equality_expression', 'for_statement', 'fully_open_range'],
-  ...['guard_statement', 'hex_literal', 'if_statement', 'infix_expression', 'integer_literal'],
-  ...['key_path_expression', 'key_path_string_expression', 'lambda_literal'],
-  ...['line_string_literal', 'multi_line_string_literal', 'multiplicative_expression'],
-  ...['navigation_expression', 'nil_coalescing_expression', 'oct_literal'],
-  ...['open_end_range_expression', 'open_start_range_expression', 'playground_literal'],
-  ...['postfix_expression', 'prefix_expression', 'range_expression', 'raw_string_literal'],
-  ...['real_literal', 'regex_literal', 'repeat_while_statement', 'selector_expression'],
-  ...['self_expression', 'simple_identifier', 'special_literal', 'statement_label'],
-  ...['super_expression', 'switch_statement', 'ternary_expression', 'throw_keyword'],
-  ...['try_expression', 'tuple_expression', 'value_pack_expansion', 'value_parameter_pack'],
+  'import_declaration',
+  'comment',
+  'multiline_comment',
+  'directive',
+  'diagnostic',
+  'shebang_line',
+  'additive_expression',
+  'array_literal',
+  'as_expression',
+  'assignment',
+  'await_expression',
+  'bang',
+  'bin_literal',
+  'bitwise_operation',
+  'boolean_literal',
+  'call_expression',
+  'check_expression',
+  'comparison_expression',
+  'conjunction_expression',
+  'constructor_expression',
+  'custom_operator',
+  'dictionary_literal',
+  'disjunction_expression',
+  'do_statement',
+  'equality_expression',
+  'for_statement',
+  'fully_open_range',
+  'guard_statement',
+  'hex_literal',
+  'if_statement',
+  'infix_expression',
+  'integer_literal',
+  'key_path_expression',
+  'key_path_string_expression',
+  'lambda_literal',
+  'line_string_literal',
+  'multi_line_string_literal',
+  'multiplicative_expression',
+  'navigation_expression',
+  'nil_coalescing_expression',
+  'oct_literal',
+  'open_end_range_expression',
+  'open_start_range_expression',
+  'playground_literal',
+  'postfix_expression',
+  'prefix_expression',
+  'range_expression',
+  'raw_string_literal',
+  'real_literal',
+  'regex_literal',
+  'repeat_while_statement',
+  'selector_expression',
+  'self_expression',
+  'simple_identifier',
+  'special_literal',
+  'statement_label',
+  'super_expression',
+  'switch_statement',
+  'ternary_expression',
+  'throw_keyword',
+  'try_expression',
+  'tuple_expression',
+  'value_pack_expansion',
+  'value_parameter_pack',
   'while_statement',
 ]);
 
@@ -711,25 +899,43 @@ function assertNothingHidden(root: SyntaxNode): void {
   for (;;) {
     const node = cursor.currentNode;
     const isError = node.isError;
-    if (errors > 0 && DECLARATION_NODE.test(node.type))
-      throw new UnmodelledForm('error-hides-declaration');
-    // A string is unterminated when the parser had to insert its closing
-    // delimiter (an error inside the literal); a complete literal that just
-    // happens to be the last token hides nothing.
-    const unterminated = isError || (STRING_LITERALS.has(node.type) && node.hasError);
-    if (unterminated && node.endIndex >= lastEnd) throw new UnmodelledForm('unterminated-to-eof');
+    assertNodeHidesNothing(node, errors > 0, lastEnd);
     if (cursor.gotoFirstChild()) {
       inError.push(isError);
       if (isError) errors++;
       continue;
     }
-    let moved = cursor.gotoNextSibling();
-    while (!moved && cursor.gotoParent()) {
-      if (inError.pop()) errors--;
-      moved = cursor.gotoNextSibling();
-    }
-    if (!moved) break;
+    const next = climbToNextSibling(cursor, inError);
+    errors -= next.errorsLeft;
+    if (!next.moved) break;
   }
+}
+
+/** Throw when `node` can hide declarations: a declaration under an `ERROR`,
+ *  or an `ERROR` or unterminated string that runs to the end of the file. */
+function assertNodeHidesNothing(node: SyntaxNode, insideError: boolean, lastEnd: number): void {
+  if (insideError && DECLARATION_NODE.test(node.type))
+    throw new UnmodelledForm('error-hides-declaration');
+  // A string is unterminated when the parser had to insert its closing
+  // delimiter (an error inside the literal); a complete literal that just
+  // happens to be the last token hides nothing.
+  const unterminated = node.isError || (STRING_LITERALS.has(node.type) && node.hasError);
+  if (unterminated && node.endIndex >= lastEnd) throw new UnmodelledForm('unterminated-to-eof');
+}
+
+/** Move to the next sibling, climbing as needed; how many `ERROR` nodes the
+ *  climb left, and false at the end of the tree. */
+function climbToNextSibling(
+  cursor: ReturnType<SyntaxNode['walk']>,
+  inError: boolean[],
+): { readonly moved: boolean; readonly errorsLeft: number } {
+  let moved = cursor.gotoNextSibling();
+  let errorsLeft = 0;
+  while (!moved && cursor.gotoParent()) {
+    if (inError.pop()) errorsLeft++;
+    moved = cursor.gotoNextSibling();
+  }
+  return { moved, errorsLeft };
 }
 
 /** A non-private `typealias`: its name and every type name on its right;
@@ -821,20 +1027,128 @@ function collectAnyAliases(root: SyntaxNode): SwiftAlias[] {
   for (;;) {
     const node = cursor.currentNode;
     if (node.type === 'typealias_declaration') recordAlias(node, facts);
-    let descend = true;
-    if (node.isError && node.text.includes('typealias')) {
-      for (const { name, right } of aliasesInText(node.text)) {
-        const of = sortedNames(new Set(right.match(WORD) ?? []));
-        if (of.length > 0) facts.aliases.push({ name, of });
-      }
-      descend = false;
-    }
-    if (descend && cursor.gotoFirstChild()) continue;
-    let moved = cursor.gotoNextSibling();
-    while (!moved && cursor.gotoParent()) moved = cursor.gotoNextSibling();
-    if (!moved) break;
+    const inError = node.isError && node.text.includes('typealias');
+    if (inError) errorTextAliases(node.text, facts);
+    if (!inError && cursor.gotoFirstChild()) continue;
+    if (!nextInTree(cursor)) break;
   }
   return facts.aliases;
+}
+
+/** The aliases written inside a parse error's text. */
+function errorTextAliases(text: string, facts: DeclCollector): void {
+  for (const { name, right } of aliasesInText(text)) {
+    const of = sortedNames(new Set(right.match(WORD) ?? []));
+    if (of.length > 0) facts.aliases.push({ name, of });
+  }
+}
+
+/** Move the cursor to the next node in document order that is not below
+ *  the current one; false at the end of the tree. */
+function nextInTree(cursor: ReturnType<SyntaxNode['walk']>): boolean {
+  let moved = cursor.gotoNextSibling();
+  while (!moved && cursor.gotoParent()) moved = cursor.gotoNextSibling();
+  return moved;
+}
+
+/** A top-level node that declares nothing another file can name. */
+function isPlainTopLevel(decl: SyntaxNode): boolean {
+  if (SWIFT_TOP_LEVEL_PLAIN.has(decl.type)) return true;
+  if (decl.type !== 'macro_invocation') return false;
+  const macro = decl.namedChildren.find((child) => child?.type === 'simple_identifier');
+  return macro !== undefined && macro !== null && SWIFT_PLAIN_MACROS.has(macro.text);
+}
+
+/** One top-level declaration. */
+function collectTopLevel(decl: SyntaxNode, facts: DeclCollector): void {
+  if (!SWIFT_TOP_LEVEL_DECLARATIONS.has(decl.type)) throw new UnmodelledForm('unknown-node');
+  // A parse error in a declaration's header hides it and what follows.
+  assertParsed(decl);
+  if (decl.type === 'operator_declaration') {
+    collectOperatorDeclaration(decl, facts);
+    return;
+  }
+  if (decl.type === 'class_declaration' && declarationKind(decl) === 'extension') {
+    collectExtension(decl, facts);
+    return;
+  }
+  if (isFilePrivate(decl)) checkPrivateTopLevel(decl);
+  else collectVisibleTopLevel(decl, facts);
+}
+
+/** An operator is visible to every file that imports its module. */
+function collectOperatorDeclaration(decl: SyntaxNode, facts: DeclCollector): void {
+  for (const token of decl.children)
+    if (token !== null && isOperatorToken(token))
+      facts.ops.add(token.type === 'custom_operator' ? token.text : token.type);
+}
+
+/** Nothing in a private declaration is reachable, but a parse error in its
+ *  body can hide the declarations after it. */
+function checkPrivateTopLevel(decl: SyntaxNode): void {
+  if (decl.type === 'class_declaration')
+    collectTypeBody(decl.childForFieldName('body'), emptyCollector(), '');
+  const body = decl.childForFieldName('body');
+  if (decl.type === 'protocol_declaration' && body !== null) assertParsed(body);
+}
+
+/** A top-level declaration another file can name. */
+function collectVisibleTopLevel(decl: SyntaxNode, facts: DeclCollector): void {
+  switch (decl.type) {
+    case 'class_declaration': {
+      const name = decl.childForFieldName('name');
+      if (name?.type !== 'type_identifier') break;
+      const owner = identifierText(name.text);
+      facts.top.add(owner);
+      collectTypeBody(decl.childForFieldName('body'), facts, owner);
+      break;
+    }
+    case 'protocol_declaration':
+    case 'typealias_declaration':
+      collectTopLevelProtocolOrAlias(decl, facts);
+      break;
+    case 'macro_declaration':
+    case 'precedence_group_declaration': {
+      const name = decl.namedChildren.find((child) => child?.type === 'simple_identifier');
+      if (name) facts.top.add(identifierText(name.text));
+      break;
+    }
+    case 'function_declaration':
+      collectTopLevelFunction(decl, facts);
+      break;
+    case 'property_declaration': {
+      const names = new Set<string>();
+      boundNames(decl, names);
+      for (const name of names) {
+        facts.top.add(name);
+        recordResult(facts, name, decl);
+      }
+      break;
+    }
+  }
+}
+
+function collectTopLevelProtocolOrAlias(decl: SyntaxNode, facts: DeclCollector): void {
+  const name = decl.childForFieldName('name');
+  if (name?.type === 'type_identifier') facts.top.add(identifierText(name.text));
+  if (decl.type === 'typealias_declaration') recordAlias(decl, facts);
+  const body = decl.childForFieldName('body');
+  if (body !== null) assertParsed(body);
+  if (decl.type === 'protocol_declaration' && name?.type === 'type_identifier')
+    protocolAliases(decl, facts, identifierText(name.text));
+}
+
+/** A top-level function: a name (with its result type), a custom operator,
+ *  or a standard-operator overload. */
+function collectTopLevelFunction(decl: SyntaxNode, facts: DeclCollector): void {
+  const name = functionName(decl);
+  const op = customOperatorOf(name);
+  const std = standardOperatorOf(name);
+  if (name?.type === 'simple_identifier') {
+    facts.top.add(identifierText(name.text));
+    recordResult(facts, identifierText(name.text), decl);
+  } else if (op !== undefined) facts.ops.add(op);
+  else if (std !== undefined) recordStandardOperator(facts, decl, std);
 }
 
 /** What `root` declares, by how another file reaches it; null with the
@@ -848,83 +1162,8 @@ function collectDeclarations(root: SyntaxNode): {
   try {
     if (root.isError) throw new UnmodelledForm('parse-error');
     assertParsed(root);
-    for (const decl of root.namedChildren) {
-      if (decl === null || SWIFT_TOP_LEVEL_PLAIN.has(decl.type)) continue;
-      if (decl.type === 'macro_invocation') {
-        const macro = decl.namedChildren.find((child) => child?.type === 'simple_identifier');
-        if (macro && SWIFT_PLAIN_MACROS.has(macro.text)) continue;
-      }
-      if (!SWIFT_TOP_LEVEL_DECLARATIONS.has(decl.type)) throw new UnmodelledForm('unknown-node');
-      // A parse error in a declaration's header hides it and what follows.
-      assertParsed(decl);
-      if (decl.type === 'operator_declaration') {
-        // An operator is visible to every file that imports its module.
-        for (const token of decl.children)
-          if (token !== null && isOperatorToken(token))
-            facts.ops.add(token.type === 'custom_operator' ? token.text : token.type);
-        continue;
-      }
-      if (decl.type === 'class_declaration' && declarationKind(decl) === 'extension') {
-        collectExtension(decl, facts);
-        continue;
-      }
-      if (isFilePrivate(decl)) {
-        // Nothing in it is reachable, but a parse error in its body can hide
-        // the declarations after it.
-        if (decl.type === 'class_declaration')
-          collectTypeBody(decl.childForFieldName('body'), emptyCollector(), '');
-        const body = decl.childForFieldName('body');
-        if (decl.type === 'protocol_declaration' && body !== null) assertParsed(body);
-        continue;
-      }
-      switch (decl.type) {
-        case 'class_declaration': {
-          const name = decl.childForFieldName('name');
-          if (name?.type !== 'type_identifier') break;
-          const owner = identifierText(name.text);
-          facts.top.add(owner);
-          collectTypeBody(decl.childForFieldName('body'), facts, owner);
-          break;
-        }
-        case 'protocol_declaration':
-        case 'typealias_declaration': {
-          const name = decl.childForFieldName('name');
-          if (name?.type === 'type_identifier') facts.top.add(identifierText(name.text));
-          if (decl.type === 'typealias_declaration') recordAlias(decl, facts);
-          const body = decl.childForFieldName('body');
-          if (body !== null) assertParsed(body);
-          if (decl.type === 'protocol_declaration' && name?.type === 'type_identifier')
-            protocolAliases(decl, facts, identifierText(name.text));
-          break;
-        }
-        case 'macro_declaration':
-        case 'precedence_group_declaration': {
-          const name = decl.namedChildren.find((child) => child?.type === 'simple_identifier');
-          if (name) facts.top.add(identifierText(name.text));
-          break;
-        }
-        case 'function_declaration': {
-          const name = functionName(decl);
-          const op = customOperatorOf(name);
-          const std = standardOperatorOf(name);
-          if (name?.type === 'simple_identifier') {
-            facts.top.add(identifierText(name.text));
-            recordResult(facts, identifierText(name.text), decl);
-          } else if (op !== undefined) facts.ops.add(op);
-          else if (std !== undefined) recordStandardOperator(facts, decl, std);
-          break;
-        }
-        case 'property_declaration': {
-          const names = new Set<string>();
-          boundNames(decl, names);
-          for (const name of names) {
-            facts.top.add(name);
-            recordResult(facts, name, decl);
-          }
-          break;
-        }
-      }
-    }
+    for (const decl of root.namedChildren)
+      if (decl !== null && !isPlainTopLevel(decl)) collectTopLevel(decl, facts);
     assertNothingHidden(root);
   } catch (error) {
     if (error instanceof UnmodelledForm)
@@ -963,79 +1202,129 @@ const IDENTIFIER_WORD = /^[A-Za-z_]\w*$/;
  *  `.` is read when the walk reaches it, never through `parent`/`nextSibling`
  *  lookups whose cost grows with depth. */
 function collectUses(root: SyntaxNode): SwiftUsedNames {
-  const ids = new Set<string>();
-  const implicit = new Set<string>();
-  const ops = new Set<string>();
-  const literals = new Set<string>();
-  const parents: string[] = [];
-  // After an implicit `.`, the first leaf of the next node names the member.
-  let member: 'next' | 'leaf' | undefined;
+  const state: UseState = {
+    ids: new Set(),
+    implicit: new Set(),
+    ops: new Set(),
+    literals: new Set(),
+    parents: [],
+    member: undefined,
+  };
   const cursor = root.walk();
   for (;;) {
     const type = cursor.nodeType;
-    if (member === 'next') member = 'leaf';
-    let descend = type !== 'import_declaration';
-    let dot = false;
-    switch (type) {
-      case 'simple_identifier':
-      case 'type_identifier': {
-        const name = identifierText(cursor.nodeText);
-        ids.add(name);
-        if (member === 'leaf') implicit.add(name);
-        member = undefined;
-        descend = false;
-        break;
-      }
-      case '.':
-        // An implicit member: `.primary`, `case .large:`, `if case .x = v`,
-        // `case let .some(v):`, `for case .x in xs`.
-        dot = !QUALIFYING_DOT_PARENTS.has(parents[parents.length - 1] ?? '');
-        break;
-      case 'case':
-        // A `case` pattern matches an expression through `~=`, unwritten.
-        ops.add('~=');
-        break;
-      default: {
-        for (const literal of LITERAL_TYPES[type] ?? []) literals.add(literal);
-        const sugar = SUGAR_TYPES[type];
-        if (sugar !== undefined) ids.add(sugar);
-        else if (isOperatorToken(cursor.currentNode)) {
-          ops.add(type === 'custom_operator' ? cursor.nodeText : type);
-          descend = false;
-        }
-      }
-    }
+    if (state.member === 'next') state.member = 'leaf';
+    const { descend, dot } = visitUse(cursor, type, state);
     if (descend && cursor.gotoFirstChild()) {
-      parents.push(type);
+      state.parents.push(type);
       continue;
     }
-    if (member === 'leaf') {
-      const word = cursor.nodeIsNamed ? identifierText(cursor.nodeText) : type;
-      if (IDENTIFIER_WORD.test(word)) {
-        ids.add(word);
-        implicit.add(word);
-      }
-      member = undefined;
-    }
-    // A name error recovery left as a bare `ERROR` leaf (`consume x`).
-    if (type === 'ERROR') for (const word of cursor.nodeText.match(WORD) ?? []) ids.add(word);
-    let moved = cursor.gotoNextSibling();
-    if (moved && dot) member = 'next';
-    while (!moved && cursor.gotoParent()) {
-      parents.pop();
-      member = undefined;
-      moved = cursor.gotoNextSibling();
-    }
-    if (!moved) break;
+    readUseLeaf(cursor, type, state);
+    if (!advanceUses(cursor, dot, state)) break;
   }
-  const idList = sortedNames(ids);
+  return usedNames(state);
+}
+
+/** The state of the `collectUses` walk. */
+interface UseState {
+  readonly ids: Set<string>;
+  readonly implicit: Set<string>;
+  readonly ops: Set<string>;
+  readonly literals: Set<string>;
+  /** The types of the nodes above the cursor. */
+  readonly parents: string[];
+  /** After an implicit `.`, the first leaf of the next node names the
+   *  member. */
+  member: 'next' | 'leaf' | undefined;
+}
+
+/** Record what the node at the cursor writes; whether to read its children,
+ *  and whether it is an implicit-member `.`. */
+function visitUse(
+  cursor: ReturnType<SyntaxNode['walk']>,
+  type: string,
+  state: UseState,
+): { readonly descend: boolean; readonly dot: boolean } {
+  switch (type) {
+    case 'simple_identifier':
+    case 'type_identifier': {
+      const name = identifierText(cursor.nodeText);
+      state.ids.add(name);
+      if (state.member === 'leaf') state.implicit.add(name);
+      state.member = undefined;
+      return { descend: false, dot: false };
+    }
+    case '.':
+      // An implicit member: `.primary`, `case .large:`, `if case .x = v`,
+      // `case let .some(v):`, `for case .x in xs`.
+      return { descend: true, dot: !QUALIFYING_DOT_PARENTS.has(state.parents.at(-1) ?? '') };
+    case 'case':
+      // A `case` pattern matches an expression through `~=`, unwritten.
+      state.ops.add('~=');
+      return { descend: true, dot: false };
+    default:
+      return { descend: visitOtherUse(cursor, type, state), dot: false };
+  }
+}
+
+/** A literal, a sugar-spelled type or an operator token; false for a node
+ *  whose children are not read. */
+function visitOtherUse(
+  cursor: ReturnType<SyntaxNode['walk']>,
+  type: string,
+  state: UseState,
+): boolean {
+  for (const literal of LITERAL_TYPES[type] ?? []) state.literals.add(literal);
+  const sugar = SUGAR_TYPES[type];
+  if (sugar !== undefined) state.ids.add(sugar);
+  else if (isOperatorToken(cursor.currentNode)) {
+    state.ops.add(type === 'custom_operator' ? cursor.nodeText : type);
+    return false;
+  }
+  return type !== 'import_declaration';
+}
+
+/** A leaf after an implicit `.` names the member; a name error recovery
+ *  left as a bare `ERROR` leaf (`consume x`) is written too. */
+function readUseLeaf(cursor: ReturnType<SyntaxNode['walk']>, type: string, state: UseState): void {
+  if (state.member === 'leaf') {
+    const word = cursor.nodeIsNamed ? identifierText(cursor.nodeText) : type;
+    if (IDENTIFIER_WORD.test(word)) {
+      state.ids.add(word);
+      state.implicit.add(word);
+    }
+    state.member = undefined;
+  }
+  if (type === 'ERROR') for (const word of cursor.nodeText.match(WORD) ?? []) state.ids.add(word);
+}
+
+/** Move past the node at the cursor; false at the end of the tree. */
+function advanceUses(
+  cursor: ReturnType<SyntaxNode['walk']>,
+  dot: boolean,
+  state: UseState,
+): boolean {
+  let moved = cursor.gotoNextSibling();
+  if (moved && dot) state.member = 'next';
+  while (!moved && cursor.gotoParent()) {
+    state.parents.pop();
+    state.member = undefined;
+    moved = cursor.gotoNextSibling();
+  }
+  return moved;
+}
+
+/** The walk's names as recorded facts: sorted, implicit members as indices
+ *  into `ids`. */
+function usedNames(state: UseState): SwiftUsedNames {
+  const idList = sortedNames(state.ids);
   const index = new Map(idList.map((name, i) => [name, i]));
   const implicitIndices =
-    implicit.size === 0
+    state.implicit.size === 0
       ? undefined
-      : [...implicit].map((name) => index.get(name)!).sort((a, b) => a - b);
-  const opList = sorted(ops);
-  const literalList = sorted(literals);
+      : [...state.implicit].map((name) => index.get(name)!).sort((a, b) => a - b);
+  const opList = sorted(state.ops);
+  const literalList = sorted(state.literals);
   return {
     ids: idList,
     ...(implicitIndices ? { implicit: implicitIndices } : {}),

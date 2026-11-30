@@ -701,6 +701,31 @@ type GroupableImport = (
 const WILDCARD_GROUPS: ReadonlySet<ParsedImport['kind']> = new Set(['wildcard']);
 
 /**
+ * `targetFiles` in order, each file `binds` accepts on its own and the runs
+ * of files between them as groups; `undefined` when no file binds.
+ */
+function splitAtBindingFiles(
+  targetFiles: readonly string[],
+  binds: (targetFile: string) => boolean,
+): (readonly string[] | string)[] | undefined {
+  const segments: (readonly string[] | string)[] = [];
+  let run: string[] = [];
+  let any = false;
+  for (const targetFile of targetFiles) {
+    if (!binds(targetFile)) {
+      run.push(targetFile);
+      continue;
+    }
+    any = true;
+    if (run.length > 0) segments.push(run);
+    run = [];
+    segments.push(targetFile);
+  }
+  if (run.length > 0) segments.push(run);
+  return any ? segments : undefined;
+}
+
+/**
  * The grouping rule of `FinalizeHooks.groupsWildcardTargets`, or `undefined`
  * when the provider did not opt in or its wildcards take part in name rules.
  */
@@ -743,38 +768,29 @@ function importGrouping(
   // the runs of files between them bind nothing and are grouped.
   const namespacePlan = (targetFiles: readonly string[], importedName: string) => {
     let byName = splitByName.get(targetFiles);
-    if (byName === undefined) splitByName.set(targetFiles, (byName = new Map()));
+    if (byName === undefined) {
+      byName = new Map();
+      splitByName.set(targetFiles, byName);
+    }
     let plan = byName.get(importedName);
     if (plan === undefined) {
-      const segments: (readonly string[] | string)[] = [];
-      let run: string[] = [];
-      let binds = false;
-      for (const targetFile of targetFiles) {
+      const binds = (targetFile: string): boolean => {
         const target = byFilePath.get(targetFile);
-        if (target !== undefined && findExportByName(target, importedName, topLevelOnly)) {
-          binds = true;
-          if (run.length > 0) segments.push(run);
-          run = [];
-          segments.push(targetFile);
-        } else {
-          run.push(targetFile);
-        }
-      }
-      if (run.length > 0) segments.push(run);
+        return (
+          target !== undefined && findExportByName(target, importedName, topLevelOnly) !== undefined
+        );
+      };
       // Nothing binds: the list itself is the one group, shared by reference.
-      plan = binds ? segments : [targetFiles];
+      plan = splitAtBindingFiles(targetFiles, binds) ?? [targetFiles];
       byName.set(importedName, plan);
     }
     return plan;
   };
   return (parsed, targetFiles, fromFile) => {
     if (targetFiles.length === 0 || !kinds.has(parsed.kind)) return undefined;
-    const plan =
-      parsed.kind === 'namespace'
-        ? namespacePlan(targetFiles, parsed.importedName)
-        : parsed.kind === 'wildcard'
-          ? wildcardPlan(targetFiles)
-          : undefined;
+    let plan: readonly (readonly string[] | string)[] | undefined;
+    if (parsed.kind === 'namespace') plan = namespacePlan(targetFiles, parsed.importedName);
+    else if (parsed.kind === 'wildcard') plan = wildcardPlan(targetFiles);
     if (
       plan === undefined ||
       targetFiles.some(

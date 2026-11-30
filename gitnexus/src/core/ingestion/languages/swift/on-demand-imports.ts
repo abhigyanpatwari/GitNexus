@@ -136,55 +136,70 @@ function addFile(index: FilesByName, name: string, file: string): void {
   if (files === undefined) index.set(name, file);
   else if (typeof files === 'string') {
     if (files !== file) index.set(name, [files, file]);
-  } else if (files[files.length - 1] !== file) files.push(file);
+  } else if (files.at(-1) !== file) files.push(file);
 }
 
 function addAll(index: FilesByName, names: ReadonlySet<string>, file: string): void {
   for (const name of names) addFile(index, name, file);
 }
 
+/** Append `value` to the list `map` holds for `key`. */
+function pushTo<T>(map: Map<string, T[]>, key: string, value: T): void {
+  const values = map.get(key);
+  if (values === undefined) map.set(key, [value]);
+  else values.push(value);
+}
+
 function indexList(
   list: readonly string[],
   factsOf: (file: string) => SwiftNameFacts | undefined,
 ): ListIndex {
-  const unknown: string[] = [];
-  const byId: FilesByName = new Map();
-  const byImplicit: FilesByName = new Map();
-  const byOp: FilesByName = new Map();
-  const byOperand = new Map<string, FilesByName>();
-  const results = new Map<string, ReadonlySet<string>[]>();
-  const aliases = new Map<string, SwiftAlias[]>();
+  const index = {
+    unknown: [] as string[],
+    byId: new Map() as FilesByName,
+    byImplicit: new Map() as FilesByName,
+    byOp: new Map() as FilesByName,
+    byOperand: new Map<string, FilesByName>(),
+    results: new Map<string, ReadonlySet<string>[]>(),
+    aliases: new Map<string, SwiftAlias[]>(),
+  };
   for (const file of new Set(list)) {
     const facts = factsOf(file);
-    for (const alias of facts?.aliases ?? []) {
-      const named = aliases.get(alias.name);
-      if (named === undefined) aliases.set(alias.name, [alias]);
-      else named.push(alias);
-    }
+    for (const alias of facts?.aliases ?? []) pushTo(index.aliases, alias.name, alias);
     const declares = facts?.declares;
-    if (declares === undefined) {
-      unknown.push(file);
-      continue;
-    }
-    addAll(byId, declares.top, file);
-    addAll(byId, declares.extTypes, file);
-    addAll(byId, declares.ext, file);
-    addAll(byImplicit, declares.statics, file);
-    addAll(byOp, declares.ops, file);
-    for (const [name, types] of declares.results) {
-      const known = results.get(name);
-      if (known === undefined) results.set(name, [types]);
-      else known.push(types);
-    }
-    for (const [op, types] of declares.stdOps) {
-      for (const type of types) {
-        let byToken = byOperand.get(type);
-        if (byToken === undefined) byOperand.set(type, (byToken = new Map()));
-        addFile(byToken, op, file);
-      }
-    }
+    if (declares === undefined) index.unknown.push(file);
+    else indexDeclarations(index, declares, file);
   }
-  return { unknown, byId, byImplicit, byOp, byOperand, results, aliases };
+  return index;
+}
+
+/** Index what one file of known declarations declares. */
+function indexDeclarations(
+  index: {
+    readonly byId: FilesByName;
+    readonly byImplicit: FilesByName;
+    readonly byOp: FilesByName;
+    readonly byOperand: Map<string, FilesByName>;
+    readonly results: Map<string, ReadonlySet<string>[]>;
+  },
+  declares: NonNullable<SwiftNameFacts['declares']>,
+  file: string,
+): void {
+  addAll(index.byId, declares.top, file);
+  addAll(index.byId, declares.extTypes, file);
+  addAll(index.byId, declares.ext, file);
+  addAll(index.byImplicit, declares.statics, file);
+  addAll(index.byOp, declares.ops, file);
+  for (const [name, types] of declares.results) pushTo(index.results, name, types);
+  for (const [op, types] of declares.stdOps)
+    for (const type of types) {
+      let byToken = index.byOperand.get(type);
+      if (byToken === undefined) {
+        byToken = new Map();
+        index.byOperand.set(type, byToken);
+      }
+      addFile(byToken, op, file);
+    }
 }
 
 /** Per run (one `indexes` per run, so an index lives only while its run
@@ -194,6 +209,15 @@ interface RunIndexes {
   readonly seen: WeakSet<readonly string[]>;
 }
 const runIndexes = new WeakMap<object, RunIndexes>();
+
+function runFor(indexes: object): RunIndexes {
+  let run = runIndexes.get(indexes);
+  if (run === undefined) {
+    run = { byList: new WeakMap(), seen: new WeakSet() };
+    runIndexes.set(indexes, run);
+  }
+  return run;
+}
 
 /** The index answering `list`. A module's shared answer is indexed once and
  *  kept; an importer inside the module it imports, whose answer is its own
@@ -237,9 +261,7 @@ export function swiftOnDemandImportTargets(
 ): ReadonlySet<string> | undefined {
   const uses = readSwiftNameFacts(parsed)?.uses;
   if (uses === undefined) return undefined;
-  let run = runIndexes.get(indexes);
-  if (run === undefined)
-    runIndexes.set(indexes, (run = { byList: new WeakMap(), seen: new WeakSet() }));
+  const run = runFor(indexes);
   const factsOf = (file: string) => {
     const target = parsedFileOf(file);
     return target === undefined ? undefined : readSwiftNameFacts(target);
@@ -255,9 +277,22 @@ export function swiftOnDemandImportTargets(
     for (const name of uses.implicit) keepAll(kept, index.byImplicit.get(name));
     for (const op of uses.ops) keepAll(kept, index.byOp.get(op));
   }
-  // Every name the importer writes, and every name an alias it reaches stands
-  // for. An alias in a type body stands for its right side only once its
-  // owner is reached too; until then it waits on the owner's name.
+  const reached = reachNames(lists, uses.ids, kept);
+  keepOverloads(lists, uses, reached, kept);
+  // An importer answered from its module's shared index never targets itself.
+  kept.delete(parsed.filePath);
+  return kept;
+}
+
+/** Every name the importer writes, and every name an alias it reaches stands
+ *  for; the files declaring any of them are kept. An alias in a type body
+ *  stands for its right side only once its owner is reached too; until then
+ *  it waits on the owner's name. */
+function reachNames(
+  lists: readonly ListIndex[],
+  written: ReadonlySet<string>,
+  kept: Set<string>,
+): ReadonlySet<string> {
   const reached = new Set<string>();
   const pending: string[] = [];
   const waiting = new Map<string, (readonly string[])[]>();
@@ -266,19 +301,12 @@ export function swiftOnDemandImportTargets(
     reached.add(name);
     pending.push(name);
   };
-  for (const name of uses.ids) reach(name);
+  for (const name of written) reach(name);
   while (pending.length > 0) {
     const name = pending.pop()!;
     for (const index of lists) {
       keepAll(kept, index.byId.get(name));
-      for (const alias of index.aliases.get(name) ?? []) {
-        if (alias.owner === undefined || reached.has(alias.owner)) alias.of.forEach(reach);
-        else {
-          const queued = waiting.get(alias.owner);
-          if (queued === undefined) waiting.set(alias.owner, [alias.of]);
-          else queued.push(alias.of);
-        }
-      }
+      expandAliases(index.aliases.get(name), reached, reach, waiting);
     }
     const released = waiting.get(name);
     if (released !== undefined) {
@@ -286,19 +314,57 @@ export function swiftOnDemandImportTargets(
       for (const of of released) of.forEach(reach);
     }
   }
-  // A standard-operator overload counts once its token is used on an operand
-  // of one of its types: a type reached above, a standard type of a literal,
-  // or the declared type of a top-level function or variable reached above.
+  return reached;
+}
+
+/** Expand the aliases named like a reached name; one in a type body waits
+ *  until its owner is reached. */
+function expandAliases(
+  aliases: readonly SwiftAlias[] | undefined,
+  reached: ReadonlySet<string>,
+  reach: (name: string) => void,
+  waiting: Map<string, (readonly string[])[]>,
+): void {
+  for (const alias of aliases ?? []) {
+    if (alias.owner === undefined || reached.has(alias.owner)) alias.of.forEach(reach);
+    else pushTo(waiting, alias.owner, alias.of);
+  }
+}
+
+/** A standard-operator overload counts once its token is used on an operand
+ *  of one of its types: a type reached above, a standard type of a literal,
+ *  or the declared type of a top-level function or variable reached above. */
+function keepOverloads(
+  lists: readonly ListIndex[],
+  uses: NonNullable<SwiftNameFacts['uses']>,
+  reached: ReadonlySet<string>,
+  kept: Set<string>,
+): void {
   const operands = new Set<string>(uses.literals);
   for (const name of reached)
-    for (const index of lists)
-      for (const types of index.results.get(name) ?? []) for (const t of types) operands.add(t);
-  for (const index of lists)
-    for (const names of [reached, operands])
-      for (const name of names)
-        for (const [op, files] of index.byOperand.get(name) ?? [])
-          if (uses.ops.has(op)) keepAll(kept, files);
-  // An importer answered from its module's shared index never targets itself.
-  kept.delete(parsed.filePath);
-  return kept;
+    for (const index of lists) addResultTypes(index.results.get(name), operands);
+  for (const index of lists) {
+    keepOverloadsOn(index, reached, uses.ops, kept);
+    keepOverloadsOn(index, operands, uses.ops, kept);
+  }
+}
+
+function addResultTypes(
+  results: readonly ReadonlySet<string>[] | undefined,
+  into: Set<string>,
+): void {
+  for (const types of results ?? []) for (const type of types) into.add(type);
+}
+
+/** Keep the files of `index` overloading a token in `ops` on an operand
+ *  type in `types`. */
+function keepOverloadsOn(
+  index: ListIndex,
+  types: ReadonlySet<string>,
+  ops: ReadonlySet<string>,
+  kept: Set<string>,
+): void {
+  for (const type of types)
+    for (const [op, files] of index.byOperand.get(type) ?? [])
+      if (ops.has(op)) keepAll(kept, files);
 }
