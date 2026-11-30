@@ -238,16 +238,24 @@ export function wrappedCallableDeclarationQueries(
     readonly exportVariants?: boolean;
   },
 ): string {
-  const fn = `[(arrow_function) (function_expression)]${captures.fn}`;
-  const values: { value: string; predicate?: string }[] = [
-    { value: `[(arrow_function) (function_expression) (generator_function)]${captures.fn}` },
+  // Only the first argument: a wrapper's later inline function is a helper
+  // (`memo(Card, (prev, next) => …)`'s comparator), not the value it returns.
+  const fn = `. [(arrow_function) (function_expression)]${captures.fn}`;
+  const values: { value: string; predicate: string }[] = [
+    {
+      value: `[(arrow_function) (function_expression) (generator_function)]${captures.fn}`,
+      predicate: '',
+    },
     {
       // Timer callees return a handle, not a component: `setTimeout(() => …)`
       // is not a Function, so the wrapped form must not become one either.
+      // `#not-eq?` compares the raw spelling, so a callee with an escape
+      // (`setTimeout`) is not matched at all.
       value: `(call_expression function: (identifier) @wrap.callee arguments: (arguments ${fn}))`,
-      predicate: DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST.map(
-        (name) => `(#not-eq? @wrap.callee "${name}")`,
-      ).join(' '),
+      predicate: [
+        String.raw`(#not-match? @wrap.callee "\\\\")`,
+        ...DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST.map((name) => `(#not-eq? @wrap.callee "${name}")`),
+      ].join(' '),
     },
     {
       value: `(call_expression function: (member_expression property: (property_identifier) @callee) arguments: (arguments ${fn}))`,
@@ -259,7 +267,8 @@ export function wrappedCallableDeclarationQueries(
     for (const { value, predicate } of values)
       for (const declaration of ['lexical_declaration', 'variable_declaration']) {
         const wrapped = chain.reduceRight((inner, wrapper) => `(${wrapper} ${inner})`, value);
-        const pattern = `(${declaration}\n  (variable_declarator\n    name: (identifier) ${captures.name}\n    value: ${wrapped})${predicate ? `\n  ${predicate}` : ''})`;
+        const declarator = `(variable_declarator\n    name: (identifier) ${captures.name}\n    value: ${wrapped})`;
+        const pattern = `(${declaration}\n  ${declarator}\n  ${predicate})`;
         patterns.push(`${pattern}${captures.definition}`);
         if (captures.exportVariants)
           patterns.push(`(export_statement\n  declaration: ${pattern})${captures.definition}`);
@@ -368,7 +377,7 @@ function callArguments(call: SyntaxNode): SyntaxNode[] | undefined {
  * parentheses / `!`: `(memo(forwardRef(x)) as T)` → `x`. Undefined at any
  * other call, which may build a different value.
  */
-function unwrapComponentWrappers(node: SyntaxNode): SyntaxNode | undefined {
+export function unwrapComponentWrappers(node: SyntaxNode): SyntaxNode | undefined {
   let current = unwrapTransparentExpression(node);
   while (current.type === 'call_expression') {
     if (!isComponentWrapperCallee(current.childForFieldName('function'))) return undefined;
@@ -377,88 +386,6 @@ function unwrapComponentWrappers(node: SyntaxNode): SyntaxNode | undefined {
     current = unwrapTransparentExpression(first);
   }
   return current;
-}
-
-const CALLABLE_DECLARATIONS: ReadonlySet<string> = new Set([
-  'function_declaration',
-  'generator_function_declaration',
-  'class_declaration',
-  'abstract_class_declaration',
-]);
-const CALLABLE_VALUES: ReadonlySet<string> = new Set([
-  'arrow_function',
-  'function_expression',
-  'class',
-]);
-
-/** Is `name` the target of any assignment in the file (`x = …`, `x += …`)? */
-function isReassigned(root: SyntaxNode, name: string): boolean {
-  return [
-    ...root.descendantsOfType('assignment_expression'),
-    ...root.descendantsOfType('augmented_assignment_expression'),
-  ].some((assignment) => {
-    const left = assignment.childForFieldName('left');
-    return left?.type === 'identifier' && decodeIdentifierEscapes(left.text) === name;
-  });
-}
-
-/**
- * The top-level function or class `name` stands for: one declared directly,
- * bound to a function or class expression (bare or inside component wrappers:
- * `const Field = forwardRef((p, r) => …)`), or reached through a local alias
- * (`const Card = memo(Bar)`, `const Card = Bar` → `Bar`). Any other
- * initializer (`createStore(() => …)`, `{ … }`, an import) is not a local
- * component; an alias cycle resolves to nothing.
- */
-function resolveLocalComponent(
-  root: SyntaxNode,
-  name: string,
-  seen: Set<string> = new Set(),
-): string | undefined {
-  if (seen.has(name)) return undefined;
-  seen.add(name);
-  // A reassigned binding has no single component: its value at the export is
-  // not its initializer. Refuse it rather than guess (`let C = memo(A); C = memo(B)`).
-  if (isReassigned(root, name)) return undefined;
-  for (const stmt of root.namedChildren) {
-    const declaration =
-      stmt.type === 'export_statement' ? stmt.childForFieldName('declaration') : stmt;
-    if (declaration === null) continue;
-    if (CALLABLE_DECLARATIONS.has(declaration.type)) {
-      if (decodeIdentifierEscapes(declaration.childForFieldName('name')?.text ?? '') === name)
-        return name;
-      continue;
-    }
-    if (declaration.type !== 'lexical_declaration' && declaration.type !== 'variable_declaration')
-      continue;
-    for (const declarator of declaration.namedChildren) {
-      const binding = declarator.childForFieldName('name');
-      const value = declarator.childForFieldName('value');
-      if (binding?.type !== 'identifier' || decodeIdentifierEscapes(binding.text) !== name)
-        continue;
-      const target = value === null ? undefined : unwrapComponentWrappers(value);
-      if (CALLABLE_VALUES.has(target?.type ?? '')) return name;
-      if (target?.type === 'identifier')
-        return resolveLocalComponent(root, decodeIdentifierEscapes(target.text), seen);
-      return undefined;
-    }
-  }
-  return undefined;
-}
-
-/**
- * The top-level function or class a wrapper call exports: `memo(Card)`,
- * `React.memo(Card, areEqual)`, `memo(forwardRef(Card))` and
- * `connect(mapState)(Card)` all name `Card`, the first argument unwrapped
- * through nested component wrappers (`isComponentWrapperCallee`) and local
- * aliases. An inline first argument is not a name: the synthesized HOC
- * default above owns it.
- */
-export function wrappedDefaultLocal(call: SyntaxNode, root: SyntaxNode): string | undefined {
-  const wrapped = unwrapComponentWrappers(call);
-  return wrapped?.type === 'identifier'
-    ? resolveLocalComponent(root, decodeIdentifierEscapes(wrapped.text))
-    : undefined;
 }
 
 // Core check on a call expression: does it register a callback with a built-in

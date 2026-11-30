@@ -38,7 +38,7 @@
 import type { Capture, SymbolDefinition } from 'gitnexus-shared';
 import { canonicalModuleExportName, decodeIdentifierEscapes } from './utils/ecmascript-literals.js';
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from './utils/ast-helpers.js';
-import { unwrapTransparentExpression, wrappedDefaultLocal } from './ts-js-hoc-utils.js';
+import { unwrapComponentWrappers, unwrapTransparentExpression } from './ts-js-hoc-utils.js';
 
 interface LocalExportSpecifier {
   readonly publicName: SyntaxNode;
@@ -78,7 +78,7 @@ export interface EsmExportEvidence {
 function bindsReceiver(node: SyntaxNode | null, name: string): boolean {
   if (node === null) return false;
   if (node.type === 'identifier' || node.type === 'shorthand_property_identifier_pattern') {
-    return node.text === name;
+    return decodeIdentifierEscapes(node.text) === name;
   }
   if (node.type === 'variable_declarator')
     return bindsReceiver(node.childForFieldName('name'), name);
@@ -104,9 +104,14 @@ function bindsReceiver(node: SyntaxNode | null, name: string): boolean {
   );
 }
 
-/** A locally bound `module`/`exports` is not Node's export receiver. */
-function isExportReceiverShadowed(node: SyntaxNode, name: string): boolean {
+/**
+ * A locally bound `module`/`exports` is not Node's export receiver. With
+ * `belowProgram`, only nested scopes count: is `name` at `node` some binding
+ * other than the top-level one?
+ */
+function isExportReceiverShadowed(node: SyntaxNode, name: string, belowProgram = false): boolean {
   for (let scope = node.parent; scope !== null; scope = scope.parent) {
+    if (belowProgram && scope.type === 'program') return false;
     if (
       ['function_expression', 'generator_function', 'class'].includes(scope.type) &&
       scope.childForFieldName('name')?.text === name
@@ -157,6 +162,113 @@ function isExportReceiverShadowed(node: SyntaxNode, name: string): boolean {
     }
   }
   return false;
+}
+
+const CALLABLE_DECLARATIONS: ReadonlySet<string> = new Set([
+  'function_declaration',
+  'generator_function_declaration',
+  'class_declaration',
+  'abstract_class_declaration',
+]);
+const CALLABLE_VALUES: ReadonlySet<string> = new Set([
+  'arrow_function',
+  'function_expression',
+  'class',
+]);
+
+/** Each write and the pattern it writes: `x = …`, `x += …`, `x++`, `({ x } = …)`, `for (x of …)`. */
+function writeTargets(root: SyntaxNode): [write: SyntaxNode, target: SyntaxNode | null][] {
+  const targetOf = (field: string) => (write: SyntaxNode) =>
+    [write, write.childForFieldName(field)] as [SyntaxNode, SyntaxNode | null];
+  return [
+    ...root.descendantsOfType('assignment_expression').map(targetOf('left')),
+    ...root.descendantsOfType('augmented_assignment_expression').map(targetOf('left')),
+    ...root.descendantsOfType('update_expression').map(targetOf('argument')),
+    // `for (x of …)` writes x; `for (const x of …)` declares a new one.
+    ...root
+      .descendantsOfType('for_in_statement')
+      .filter((loop) => loop.childForFieldName('kind') === null)
+      .map(targetOf('left')),
+  ];
+}
+
+/**
+ * Is the top-level binding `name` written anywhere after its declaration? A
+ * write to a nested binding of the same name (a parameter, a local `let`, a
+ * catch parameter) is not one.
+ */
+function isReassigned(root: SyntaxNode, name: string): boolean {
+  return writeTargets(root).some(
+    ([write, target]) =>
+      target !== null &&
+      bindsReceiver(unwrapTransparentExpression(target), name) &&
+      !isExportReceiverShadowed(write, name, true),
+  );
+}
+
+/** The top-level function / class declaration or variable declarator binding `name`. */
+function topLevelDeclaration(root: SyntaxNode, name: string): SyntaxNode | undefined {
+  for (const stmt of root.namedChildren) {
+    const declaration =
+      stmt.type === 'export_statement' ? stmt.childForFieldName('declaration') : stmt;
+    if (declaration === null) continue;
+    if (CALLABLE_DECLARATIONS.has(declaration.type)) {
+      if (decodeIdentifierEscapes(declaration.childForFieldName('name')?.text ?? '') === name)
+        return declaration;
+    } else if (
+      declaration.type === 'lexical_declaration' ||
+      declaration.type === 'variable_declaration'
+    ) {
+      const declarator = declaration.namedChildren.find((child) => {
+        const binding = child.childForFieldName('name');
+        return binding?.type === 'identifier' && decodeIdentifierEscapes(binding.text) === name;
+      });
+      if (declarator !== undefined) return declarator;
+    }
+  }
+  return undefined;
+}
+
+/**
+ * The top-level function or class `name` stands for: one declared directly,
+ * bound to a function or class expression (bare or inside component wrappers:
+ * `const Field = forwardRef((p, r) => …)`), or reached through a local alias
+ * (`const Card = memo(Bar)`, `const Card = Bar` → `Bar`). Any other
+ * initializer (`createStore(() => …)`, `{ … }`, an import) is not a local
+ * component; an alias cycle resolves to nothing.
+ */
+function resolveLocalComponent(
+  root: SyntaxNode,
+  name: string,
+  seen: Set<string> = new Set(),
+): string | undefined {
+  // A reassigned binding has no single component: its value at the export is
+  // not its initializer. Refuse it rather than guess (`let C = memo(A); C = memo(B)`).
+  if (seen.has(name) || isReassigned(root, name)) return undefined;
+  seen.add(name);
+  const declaration = topLevelDeclaration(root, name);
+  if (declaration === undefined) return undefined;
+  if (declaration.type !== 'variable_declarator') return name;
+  const value = declaration.childForFieldName('value');
+  const target = value === null ? undefined : unwrapComponentWrappers(value);
+  if (CALLABLE_VALUES.has(target?.type ?? '')) return name;
+  return target?.type === 'identifier'
+    ? resolveLocalComponent(root, decodeIdentifierEscapes(target.text), seen)
+    : undefined;
+}
+
+/**
+ * The top-level function or class a wrapper call exports: `memo(Card)`,
+ * `React.memo(Card, areEqual)`, `memo(forwardRef(Card))` and
+ * `connect(mapState)(Card)` all name `Card`, the first argument unwrapped
+ * through nested component wrappers and local aliases. An inline first
+ * argument is not a name: the synthesized HOC default owns it.
+ */
+function wrappedDefaultLocal(call: SyntaxNode, root: SyntaxNode): string | undefined {
+  const wrapped = unwrapComponentWrappers(call);
+  return wrapped?.type === 'identifier'
+    ? resolveLocalComponent(root, decodeIdentifierEscapes(wrapped.text))
+    : undefined;
 }
 
 /** Static dot and bracket spellings of the same CommonJS export object. */

@@ -572,6 +572,72 @@ describe('@declaration.is-default-export (#3956)', () => {
     }
   });
 
+  it('exports nothing through an alias reassigned by destructuring (#323 review)', () => {
+    for (const [emit, file] of BOTH_EMITTERS) {
+      for (const write of [
+        '({ Card } = { Card: memo(Baz) });',
+        '({ x: Card } = { x: memo(Baz) });',
+        '[Card] = [memo(Baz)];',
+        '[, ...Card] = [];',
+        '(Card) = memo(Baz);',
+        'for (Card of [Baz]);',
+      ]) {
+        const src = `function Bar() {}\nfunction Baz() {}\nlet Card = memo(Bar);\n${write}\nexport default memo(Card);`;
+        expect(defaultExports(emit, src, file), write).toEqual([]);
+      }
+    }
+  });
+
+  it('keeps a wrapped default when only a nested binding of the same name is written (#323 review)', () => {
+    for (const [emit, file] of BOTH_EMITTERS) {
+      for (const nested of [
+        'function inner() { let Card; Card = 1; }',
+        'function inner(Card) { Card = 1; }',
+        'const inner = (Card) => { Card = 1; };',
+        'function inner({ Card }) { ({ Card } = {}); }',
+        '{ let Card; [Card] = [1]; }',
+        'for (const Card of []) { }',
+        'try {} catch (Card) { Card = 1; }',
+        'function inner() { function Card() {} Card = 1; }',
+      ]) {
+        const src = `function Card() {}\n${nested}\nexport default memo(Card);`;
+        expect(defaultExports(emit, src, file), nested).toEqual(['Card']);
+      }
+      // A nested function that writes the top-level binding still reassigns it.
+      expect(
+        defaultExports(
+          emit,
+          'function Bar() {}\nlet Card = memo(Bar);\nfunction later() { Card = 1; }\nexport default memo(Card);',
+          file,
+        ),
+      ).toEqual([]);
+    }
+  });
+
+  it('declares a parenthesized wrapper as a function only for an inline first argument (#323 review)', () => {
+    for (const [emit, file] of BOTH_EMITTERS) {
+      const fnNames = (src: string) =>
+        emit(src, file)
+          .filter((m) => m['@declaration.function'] !== undefined)
+          .map((m) => m['@declaration.name']?.text);
+      expect(fnNames('const F = (memo(Card, (prev, next) => prev === next));')).not.toContain('F');
+      expect(
+        fnNames('const F = (memo((props) => props.a, (prev, next) => prev === next));'),
+      ).toContain('F');
+    }
+  });
+
+  it('does not declare a parenthesized call with an escaped callee as a function (#323 review)', () => {
+    for (const [emit, file] of BOTH_EMITTERS) {
+      const fnNames = (src: string) =>
+        emit(src, file)
+          .filter((m) => m['@declaration.function'] !== undefined)
+          .map((m) => m['@declaration.name']?.text);
+      expect(fnNames('const t = (set\\u0054imeout(() => 1, 100));')).not.toContain('t');
+      expect(fnNames('const t = (set\\u{54}imeout(() => 1, 100));')).not.toContain('t');
+    }
+  });
+
   it('declares non-null-asserted callable initializers as functions (#323)', () => {
     const functionNames = (src: string) =>
       [
