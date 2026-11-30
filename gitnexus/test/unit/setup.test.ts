@@ -650,6 +650,9 @@ args = ["mcp"]
     vi.stubEnv('WSL_INTEROP', undefined);
 
     try {
+      const launcher = await createWslInstallation('windows-npm', windowsHeader());
+      vi.stubEnv('PATH', path.dirname(launcher));
+      const stat = vi.spyOn(fsSync, 'statSync');
       const claudePath = path.join(tempHome, '.claude.json');
       const cursorDir = path.join(tempHome, '.cursor');
       const cursorPath = path.join(cursorDir, 'mcp.json');
@@ -676,11 +679,8 @@ args = ["mcp"]
       expect(await fs.readFile(claudePath, 'utf-8')).toBe(originalConfig);
       expect(await fs.readFile(cursorPath, 'utf-8')).toBe(originalConfig);
 
-      expect(execFileSyncMock).not.toHaveBeenCalledWith(
-        'which',
-        ['-a', 'gitnexus'],
-        expect.any(Object),
-      );
+      expect(execFileSyncMock).not.toHaveBeenCalled();
+      expect(stat.mock.calls.map(([file]) => file)).not.toContain(launcher);
 
       expect(console.log).toHaveBeenCalledWith(
         expect.stringContaining('Claude Code (existing HTTP MCP entry kept)'),
