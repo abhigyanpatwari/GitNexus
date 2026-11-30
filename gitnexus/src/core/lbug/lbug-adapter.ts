@@ -8,8 +8,8 @@ import path from 'path';
 import lbug from '@ladybugdb/core';
 import { closeQueryResults } from './query-result-utils.js';
 import { chunk } from '../../lib/utils.js';
-import { warnIfQueryTextUnbounded } from './query-batch.js';
-import { escapeCypherString } from './cypher-escape.js';
+import { LBUG_QUERY_BATCH_SIZE, warnIfQueryTextUnbounded } from './query-batch.js';
+import { escapeCypherString } from 'gitnexus-shared';
 import { GLOBAL_NAME_FALLBACK_REASON, MODULE_MEMBERSHIP_REASON } from '../graph/edge-reasons.js';
 import { withConnLock } from './conn-lock.js';
 import { isWalDriverActive } from './wal-driver-state.js';
@@ -3660,10 +3660,34 @@ export const deleteSpringAutoConfigurationDeclarations = async (): Promise<{
     SPRING_AUTO_CONFIGURATION_REASONS,
   );
 
+type RouteConsumerCount = { id: string; count: number };
+
+async function updateRouteConsumerCountBatch(batch: readonly RouteConsumerCount[]): Promise<void> {
+  const [updated] = await executePrepared(
+    'UNWIND range(1, size($ids)) AS i WITH $ids[i] AS id, $counts[i] AS value ' +
+      'MATCH (r:Route {id: id}) SET r.unverifiedConsumers = value RETURN count(r) AS n',
+    { ids: batch.map((row) => row.id), counts: batch.map((row) => row.count) },
+  );
+  if (Number(updated?.n) !== batch.length) {
+    throw new Error('A stored Route disappeared while updating its consumer count');
+  }
+}
+
+/** A route count can change while all the other rows owned by its file stay current. */
+export async function updateRouteConsumerCounts(
+  changes: readonly RouteConsumerCount[],
+): Promise<void> {
+  let completed = Promise.resolve();
+  for (const batch of chunk(changes, LBUG_QUERY_BATCH_SIZE)) {
+    completed = completed.then(() => updateRouteConsumerCountBatch(batch));
+  }
+  await completed;
+}
+
 /** These edge sets are always recomputed together. Scan CodeRelation once. */
 export const deleteGlobalResolutionEdges = () =>
   deleteRelationshipsWhere(
-    `r.type IN ['INJECTS', 'ADVISED_BY'] OR (r.type = 'CALLS' AND r.reason = '${GLOBAL_NAME_FALLBACK_REASON}')`,
+    `r.type IN ['INJECTS', 'ADVISED_BY', 'FETCHES'] OR (r.type = 'CALLS' AND r.reason = '${GLOBAL_NAME_FALLBACK_REASON}')`,
     'global resolution',
     'incremental',
     'duplicate resolution edges',

@@ -91,6 +91,20 @@ codex plugin marketplace add abhigyanpatwari/GitNexus
 
 > **Codex notes:** SessionStart is intentionally not registered — Codex reads [AGENTS.md natively](https://developers.openai.com/codex/guides/agents-md), which already carries the GitNexus context block. Newly installed hooks need a one-time approval in Codex via `/hooks` before they run. Pick **one** install route (`gitnexus setup -c codex` **or** the plugin): plugin hooks load alongside `~/.codex/hooks.json`, so installing both can fire duplicate hooks per tool call.
 
+#### Codex can read resources but reports `unsupported call`
+
+In a fresh Codex session, ask it to discover the GitNexus `list_repos` tool and call it with `{}`. Even an empty repository list confirms that Codex reached the tool. Reading `gitnexus://repo/{name}/context` exercises a separate MCP request.
+
+To capture the tool name and dispatch result, run this from your repository:
+
+```bash
+codex exec --json "Discover the GitNexus list_repos tool and call it with {}."
+```
+
+Look for a completed `mcp_tool_call` event with server `gitnexus` and tool `list_repos`. If Codex reports `unsupported call`, include the exact rejected name, your Codex and GitNexus versions, and the model/provider in the issue. Share only the relevant redacted event or error line.
+
+If you use a Responses API proxy, check how it forwards the discovered tool. With Codex CLI 0.153.4, discovery returned `list_repos` in namespace `mcp__gitnexus`. A function call carrying that namespace and name reached GitNexus. Sending `mcp__gitnexus__list_repos` as a single function name produced `unsupported call` before dispatch.
+
 ### Factory (Droid) (full support — MCP + skills + hooks)
 
 `gitnexus setup -c droid` writes the MCP server to `~/.factory/mcp.json` and installs skills to
@@ -717,6 +731,61 @@ pnpm add -g --allow-build=@ladybugdb/core --allow-build=gitnexus --allow-build=t
 gitnexus serve
 ```
 
+### WSL: Windows native binary (invalid ELF header)
+
+When Linux Node.js under WSL attempts to load a Windows-built LadybugDB
+native binary (`lbugjs.node`), the load can fail with `invalid ELF header`.
+
+This can happen when WSL inherits Windows npm executable paths or when
+Windows and Linux share the same `node_modules` directory.
+
+A non-interactive WSL launch used by an MCP client may resolve a different
+executable than your interactive Linux shell.
+
+Inside WSL, check the selected executables and npm installation prefix:
+
+```bash
+command -v node
+node -p process.platform
+command -v npm
+npm config get prefix
+command -v gitnexus
+```
+
+From Windows PowerShell, you can also inspect non-interactive resolution:
+
+```powershell
+wsl.exe bash -lc 'command -v node; node -p process.platform; command -v npm; npm config get prefix; command -v gitnexus'
+```
+
+Use the same WSL distribution and user as your MCP configuration when
+comparing these results.
+
+If `command -v gitnexus` prints nothing, GitNexus is not available on
+that shell's `PATH`. The command exits with status 1.
+
+Ensure Node.js and npm belong to Linux and npm uses a Linux-owned
+installation prefix before installing GitNexus inside WSL:
+
+```bash
+npm install -g gitnexus
+hash -r
+command -v gitnexus
+```
+
+If GitNexus still resolves to a Windows installation, place the Linux npm
+global executable directory before Windows npm directories on `PATH`,
+or configure the MCP launch command to use the Linux installation explicitly.
+
+Do not attempt to repair the Windows native addon from Linux. Keep separate
+Windows and Linux installations and independently installed dependencies.
+Do not share `node_modules` between operating systems.
+
+A Windows-mounted path alone does not establish binary incompatibility,
+and `invalid ELF header` can also have other causes.
+
+See [#1220](https://github.com/abhigyanpatwari/GitNexus/issues/1220).
+
 ### Linux: `GLIBC_2.34' not found`
 
 ```
@@ -892,9 +961,12 @@ workers, not a worker bug (#2649).
 
 If analyze says the repository doesn't fit, do what the message says:
 
-- **The machine has more memory to give** (a `NODE_OPTIONS`
-  `--max-old-space-size` pin from your environment is holding analyze back):
-  re-run without the pin — no flags needed.
+- **Resource admission sized the main heap.** The warning reports any explicit
+  `GITNEXUS_LBUG_BUFFER_POOL_SIZE` reservation in whole MiB. Lower its value
+  in bytes or unset it for automatic pool sizing. To request a larger main
+  heap, use `--memory-budget` and raise `--resource-budget` if needed.
+- **A Node flag pins the heap.** Remove `--max-old-space-size` from
+  `NODE_OPTIONS` or the Node command line and rerun analyze.
 - **The machine is the ceiling**: shrink the scope (exclude generated or
   vendored directories, below) or use a machine with more RAM.
 
