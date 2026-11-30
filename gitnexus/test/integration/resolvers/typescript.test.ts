@@ -348,8 +348,7 @@ describe('TypeScript satisfies/parenthesized constructor inference', () => {
     expect(saveMethods.length).toBe(3);
   });
 
-  // Both callers sit in their own function so each assertion pins one call
-  // site: an unresolved receiver must not pass by fanning out to every save.
+  // Each assertion identifies the exact save method reached from one caller.
   const saveTargets = (caller: string) =>
     getRelationships(result, 'CALLS')
       .filter((c) => c.source === caller && c.target === 'save')
@@ -389,6 +388,15 @@ describe('TypeScript satisfies/parenthesized constructor inference', () => {
   it('binds a qualified constructor through parentheses and a bare as any', () => {
     expect(saveTargets('saveUserQualified')).toEqual(['src/user.ts']);
     expect(saveTargets('saveUserQualifiedCast')).toEqual(['src/user.ts']);
+  });
+
+  it.each([
+    ['saveCommentedUser', 'src/user.ts'],
+    ['saveQualifiedTrivia', 'src/user.ts'],
+    ['saveDeclaredPlainCast', 'src/repo.ts'],
+    ['saveDeclaredWrappedCast', 'src/repo.ts'],
+  ])('resolves %s to its exact method', (caller, target) => {
+    expect(saveTargets(caller)).toEqual([target]);
   });
 });
 
