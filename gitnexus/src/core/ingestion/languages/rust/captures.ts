@@ -560,6 +560,13 @@ interface RustFileTypeFacts {
   readonly returns: ReadonlyMap<string, string>;
   /** Each block's `let` facts, by block start; filled on first use. */
   readonly letsByBlock: Map<number, RustBlockLets>;
+  /**
+   * Each `let`'s slot type once a call has resolved it, by statement start. It
+   * reads only its block's earlier `let`s and the bindings around the block,
+   * the same for every call the block holds, so `let x = x;` chains resolve
+   * once instead of once per call.
+   */
+  readonly letTypes: Map<number, string>;
 }
 
 function collectRustFileTypeFacts(root: SyntaxNode): RustFileTypeFacts {
@@ -573,7 +580,7 @@ function collectRustFileTypeFacts(root: SyntaxNode): RustFileTypeFacts {
     if (node.type === 'source_file' || node.type === 'mod_item' || node.type === 'declaration_list')
       scan.push(...node.namedChildren);
   }
-  return { variants, returns, letsByBlock: new Map() };
+  return { variants, returns, letsByBlock: new Map(), letTypes: new Map() };
 }
 
 /** A non-generic enum's variant names; a second enum of the name records null. */
@@ -910,6 +917,8 @@ function rustLetBindings(
     }
     if (kept.has(at)) continue;
     kept.add(at);
+    // A resolved `let` needs nothing it reads.
+    if (scope.facts.letTypes.has(lets[at]!.startIndex)) continue;
     for (const name of reads[at]!) pending.push({ name, limit: at });
   }
   return [...kept].map((index) => rustLetBinding(lets[index]!, scope));
@@ -924,11 +933,15 @@ function rustLetBinding(statement: SyntaxNode, scope: RustArgumentScope): RustBi
   const value = statement.childForFieldName('value');
   return {
     at: statement.startIndex,
-    apply: () =>
-      scope.declared.set(
-        pattern.text,
-        type === null ? rustExpressionSlotType(value, scope) : rustAnnotatedSlot(type, scope),
-      ),
+    apply: () => {
+      let slot = scope.facts.letTypes.get(statement.startIndex);
+      if (slot === undefined) {
+        slot =
+          type === null ? rustExpressionSlotType(value, scope) : rustAnnotatedSlot(type, scope);
+        scope.facts.letTypes.set(statement.startIndex, slot);
+      }
+      scope.declared.set(pattern.text, slot);
+    },
   };
 }
 

@@ -262,7 +262,9 @@ export function rustModuleFiles(
         const attribute = node.namedChildren[0];
         const name = attribute?.namedChildren[0]?.text;
         if (name === 'derive') {
-          const argumentsNode = attribute?.childForFieldName('arguments');
+          // `name` came from `attribute`, so it is present; `?? null` keeps
+          // the guard below sound on its own.
+          const argumentsNode = attribute?.childForFieldName('arguments') ?? null;
           const builtinDerive =
             argumentsNode !== null &&
             builtin('derive') &&
