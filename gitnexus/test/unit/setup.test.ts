@@ -272,6 +272,101 @@ describe('setupClaudeCode', () => {
     expect(raw).toBe(corrupt);
   });
 
+  const createWslInstallation = async (name: string, binary: Buffer) => {
+    const prefix = path.join(tempHome, name);
+    const launcher = path.join(prefix, 'gitnexus');
+
+    const cliDir = path.join(prefix, 'node_modules', 'gitnexus', 'dist', 'cli');
+
+    const nativeDir = path.join(
+      prefix,
+      'node_modules',
+      'gitnexus',
+      'node_modules',
+      '@ladybugdb',
+      'core',
+    );
+
+    await fs.mkdir(cliDir, { recursive: true });
+    await fs.mkdir(nativeDir, { recursive: true });
+
+    await fs.writeFile(
+      launcher,
+      '#!/bin/sh\nbasedir=$(dirname "$0")\n' +
+        'exec node "$basedir/node_modules/gitnexus/dist/cli/index.js" "$@"\n',
+      { mode: 0o755 },
+    );
+
+    await fs.writeFile(path.join(cliDir, 'index.js'), '');
+
+    await fs.writeFile(
+      path.join(nativeDir, 'package.json'),
+      JSON.stringify({
+        name: '@ladybugdb/core',
+        main: 'index.js',
+      }),
+    );
+
+    await fs.writeFile(path.join(nativeDir, 'index.js'), '');
+    await fs.writeFile(path.join(nativeDir, 'lbugjs.node'), binary);
+
+    return launcher;
+  };
+
+  const windowsHeader = () => {
+    const peBinary = Buffer.alloc(128);
+    peBinary.write('MZ', 0, 'ascii');
+    peBinary.writeUInt32LE(64, 60);
+    peBinary.write('PE\0\0', 64, 'ascii');
+    return peBinary;
+  };
+
+  const failCodexRegistration = (...args: unknown[]) => {
+    const callback = args.at(-1);
+    if (typeof callback === 'function') callback(new Error('codex unavailable'));
+  };
+
+  it.each([
+    ['# Example: [mcp_servers.gitnexus]\n[ui]\npreferences = []\n', true],
+    ['[mcp_servers.gitnexus]\nstartup_timeout_sec = 30\n', false],
+    ['[mcp_servers."gitnexus"]\nstartup_timeout_sec = 30\n', false],
+    ['mcp_servers = { other = { command = "mine" } }\n', false],
+  ] as const)(
+    'preserves valid TOML when Codex registration falls back for %j',
+    async (raw, canAdd) => {
+      setPlatform('linux');
+      const codexDir = path.join(tempHome, 'codex-config');
+      vi.stubEnv('CODEX_HOME', codexDir);
+      await fs.mkdir(codexDir);
+      const config = path.join(codexDir, 'config.toml');
+      await fs.writeFile(config, raw);
+      execFileMock.mockImplementationOnce(failCodexRegistration);
+      const priorExitCode = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        const { setupCommand } = await import('../../src/cli/setup.js');
+        await setupCommand({ codingAgent: 'codex' });
+        const saved = await fs.readFile(config, 'utf8');
+        if (canAdd) {
+          const { parse } = await import('smol-toml');
+          expect(parse(saved).mcp_servers).toEqual({
+            gitnexus: { command: 'npx', args: ['-y', MCP_PINNED_REF, 'mcp'] },
+          });
+          expect(saved.startsWith(raw)).toBe(true);
+          expect(process.exitCode).toBeUndefined();
+        } else {
+          expect(saved).toBe(raw);
+          expect(process.exitCode).toBe(1);
+          expect(logLines()).toContain('Set command to "npx"');
+          expect(logLines()).not.toContain('MCP is ready!');
+        }
+      } finally {
+        process.exitCode = priorExitCode;
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
   it.each([false, true])(
     'skips a Windows-native npm launcher under WSL (only Windows: %s)',
     async (onlyWindows) => {
@@ -282,57 +377,11 @@ describe('setupClaudeCode', () => {
       process.exitCode = undefined;
 
       try {
-        const createInstallation = async (name: string, binary: Buffer) => {
-          const prefix = path.join(tempHome, name);
-          const launcher = path.join(prefix, 'gitnexus');
-
-          const cliDir = path.join(prefix, 'node_modules', 'gitnexus', 'dist', 'cli');
-
-          const nativeDir = path.join(
-            prefix,
-            'node_modules',
-            'gitnexus',
-            'node_modules',
-            '@ladybugdb',
-            'core',
-          );
-
-          await fs.mkdir(cliDir, { recursive: true });
-          await fs.mkdir(nativeDir, { recursive: true });
-
-          await fs.writeFile(
-            launcher,
-            '#!/bin/sh\nbasedir=$(dirname "$0")\n' +
-              'exec node "$basedir/node_modules/gitnexus/dist/cli/index.js" "$@"\n',
-            { mode: 0o755 },
-          );
-
-          await fs.writeFile(path.join(cliDir, 'index.js'), '');
-
-          await fs.writeFile(
-            path.join(nativeDir, 'package.json'),
-            JSON.stringify({
-              name: '@ladybugdb/core',
-              main: 'index.js',
-            }),
-          );
-
-          await fs.writeFile(path.join(nativeDir, 'index.js'), '');
-          await fs.writeFile(path.join(nativeDir, 'lbugjs.node'), binary);
-
-          return launcher;
-        };
-
-        const peBinary = Buffer.alloc(128);
-        peBinary.write('MZ', 0, 'ascii');
-        peBinary.writeUInt32LE(64, 60);
-        peBinary.write('PE\0\0', 64, 'ascii');
-
         const elfBinary = Buffer.from([0x7f, 0x45, 0x4c, 0x46]);
 
-        const windowsBin = await createInstallation('windows-npm', peBinary);
+        const windowsBin = await createWslInstallation('windows-npm', windowsHeader());
 
-        const linuxBin = await createInstallation('linux-npm', elfBinary);
+        const linuxBin = await createWslInstallation('linux-npm', elfBinary);
 
         execFileSyncMock.mockReturnValueOnce(
           onlyWindows ? `${windowsBin}\n` : `${windowsBin}\n${linuxBin}\n`,
@@ -397,6 +446,66 @@ describe('setupClaudeCode', () => {
         }
       } finally {
         process.exitCode = originalExitCode;
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.each([
+    ['only Windows is installed', false, 'windows', true],
+    ['Codex is unavailable and its stdio command is still Windows-native', true, 'windows', true],
+    ['the bare PATH command still finds the Windows npm shim', true, 'bare-windows', true],
+    ['the bare PATH command finds the compatible Linux shim first', true, 'bare-linux', false],
+    ['Codex is unavailable and its current stdio entry is compatible', true, 'linux', false],
+    ['Codex is unavailable and needs a new entry', true, 'absent', false],
+  ] as const)(
+    'reports the actual WSL Codex setup outcome when %s',
+    async (_case, hasLinux, previous, failed) => {
+      setPlatform('linux');
+      vi.stubEnv('WSL_DISTRO_NAME', 'Ubuntu');
+      const codexDir = path.join(tempHome, 'active-codex');
+      vi.stubEnv('CODEX_HOME', codexDir);
+      const oldExit = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        await fs.mkdir(codexDir);
+        const windows = await createWslInstallation('windows-npm', windowsHeader());
+        const linux = hasLinux
+          ? await createWslInstallation('linux-npm', Buffer.from([0x7f, 0x45, 0x4c, 0x46]))
+          : '';
+        const launchers = previous === 'bare-linux' ? [linux, windows] : [windows, linux];
+        execFileSyncMock.mockReturnValueOnce(launchers.filter(Boolean).join('\n'));
+        if (previous === 'bare-windows' || previous === 'bare-linux') {
+          vi.stubEnv(
+            'PATH',
+            launchers.map((launcher) => path.dirname(launcher)).join(path.delimiter),
+          );
+        }
+        if (hasLinux) execFileMock.mockImplementationOnce(failCodexRegistration);
+        const configPath = path.join(codexDir, 'config.toml');
+        const command = {
+          'bare-windows': 'gitnexus',
+          'bare-linux': 'gitnexus',
+          linux,
+          windows,
+          absent: '',
+        }[previous];
+        const existing = `[mcp_servers.gitnexus]\ncommand = ${JSON.stringify(command)}\nargs = ["mcp"]\n`;
+        if (previous !== 'absent') await fs.writeFile(configPath, existing);
+        const { setupCommand } = await import('../../src/cli/setup.js');
+        await setupCommand({ codingAgent: 'codex' });
+        expect(process.exitCode).toBe(failed ? 1 : undefined);
+        const saved = await fs.readFile(configPath, 'utf8');
+        if (previous === 'absent') expect(saved).toContain('command = ' + JSON.stringify(linux));
+        else expect(saved).toBe(existing);
+        if (failed) {
+          expect(logLines()).toContain('Windows-native GitNexus');
+          expect(logLines()).not.toContain('MCP is ready!');
+        } else {
+          expect(logLines()).toContain('MCP is ready!');
+        }
+      } finally {
+        process.exitCode = oldExit;
         vi.unstubAllEnvs();
       }
     },
