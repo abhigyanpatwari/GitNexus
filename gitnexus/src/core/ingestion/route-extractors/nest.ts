@@ -35,7 +35,7 @@
  * .getAllMethodNames`), so `class UsersController extends CrudController`
  * mounts every `@Get`/`@Post` of `CrudController` under the `users` prefix
  * even when the subclass body is empty. Those routes are emitted here for a
- * base class declared in the SAME file; see {@link collectInheritedRoutes}.
+ * base class declared in the SAME file; see {@link inheritedRoutesInFile}.
  * Where the chain leaves the file, {@link extractNestInheritanceFacts} records
  * what this file knows and `nest-inherited-routes.ts` joins the files.
  *
@@ -163,7 +163,8 @@ function decoratorLiteralPaths(decorator: Parser.SyntaxNode): readonly string[] 
   // what distinguishes them is the call, not the argument list. That case falls
   // through to the `!first` branch below.
   if (call?.type !== 'call_expression') return null;
-  const first = call.childForFieldName('arguments')?.namedChild(0);
+  let first = call.childForFieldName('arguments')?.firstNamedChild;
+  while (first?.type === 'comment') first = first.nextNamedSibling;
   if (!first) return [''];
   // The object form belongs to `@Controller` alone — a verb decorator takes
   // `string | string[]`, so Nest mounts nothing for `@Get({ path: 'a' })`.
@@ -244,6 +245,7 @@ function literalPaths(node: Parser.SyntaxNode): readonly string[] | null {
   if (node.type === 'array') {
     const paths: string[] = [];
     for (const element of node.namedChildren) {
+      if (element.type === 'comment') continue;
       const value = plainString(element);
       // One unreadable element poisons the whole array. Emitting the readable
       // ones would present a partial mapping as a complete one — the endpoint
@@ -354,7 +356,11 @@ function controllerPrefix(
   // `isDev` at `info`, not `debug`: the logger's base level IS `info`, so
   // an isDev-gated `debug` is gated twice and stays silent in exactly the
   // dev run it exists for. Same shape the routes phase uses.
-  if (controller?.prefix === null && isDev) {
+  if (!controller) return undefined;
+  const { paths } = controller;
+  if (paths?.length === 1) return paths[0];
+  // An explicitly empty mount list serves no routes.
+  if (isDev && paths?.length !== 0) {
     const shape = controller.decorator.text.replace(/\s+/g, ' ');
     logger.info(
       `🗺️ NestJS: dropped @Controller in ${filePath} — its prefix is not provable: ${
@@ -364,20 +370,16 @@ function controllerPrefix(
       }`,
     );
   }
-  return controller?.prefix;
+  return null;
 }
 
-/** The `@Controller` decorator of a class and the prefix it states, read without reporting. */
+/** The `@Controller` decorator of a class and its declared mount paths, read without reporting. */
 function readController(
   classNode: Parser.SyntaxNode,
-): { prefix: string | null; decorator: Parser.SyntaxNode } | undefined {
+): { paths: readonly string[] | null; decorator: Parser.SyntaxNode } | undefined {
   for (const decorator of classDecorators(classNode)) {
     if (decoratorName(decorator) !== 'Controller') continue;
-    const paths = decoratorLiteralPaths(decorator);
-    // `@Controller([])` lands here too and needs no answer of its own: a
-    // controller mounted at no path serves no route, so "emit nothing for this
-    // class" is what both readings of it come to.
-    return { prefix: paths?.length === 1 ? paths[0] : null, decorator };
+    return { paths: decoratorLiteralPaths(decorator), decorator };
   }
   return undefined;
 }
@@ -404,16 +406,15 @@ export function extractNestRoutes(
   let classIndex: ReadonlyMap<string, Parser.SyntaxNode | null> | undefined;
   const classes = () => (classIndex ??= indexClassesByName(tree.rootNode));
 
+  const controllers: { node: Parser.SyntaxNode; prefix: string }[] = [];
+
   const visit = (node: Parser.SyntaxNode): void => {
     if (isControllerClass(node)) {
       const prefix = controllerPrefix(node, filePath);
       // `undefined` — not a controller at all. `null` — a controller whose
       // prefix could not be read, so its routes' URLs are unknowable.
       if (prefix !== undefined) {
-        if (prefix !== null) {
-          collectClassRoutes(node, prefix, filePath, lineOffset, out);
-          collectInheritedRoutes(node, prefix, filePath, lineOffset, out, classes);
-        }
+        if (prefix !== null) controllers.push({ node, prefix });
         return; // a controller's methods are handled here; don't re-walk them
       }
     }
@@ -421,6 +422,11 @@ export function extractNestRoutes(
   };
 
   visit(tree.rootNode);
+  const inherited = inheritedRoutesInFile(controllers, classes, filePath, lineOffset);
+  for (const { node, prefix } of controllers) {
+    collectClassRoutes(node, prefix, filePath, lineOffset, out);
+    inherited(node, prefix, out);
+  }
   return out;
 }
 
@@ -433,9 +439,6 @@ const INHERITANCE_HINT = new RegExp(
   String.raw`\bextends\b|@(?:${[...NEST_METHOD_DECORATORS.keys()].join('|')})\b`,
 );
 
-/** A base class's own names hide nothing from itself; only computed keys drop out. */
-const NOTHING_REDECLARED: ReadonlySet<string> = new Set();
-
 /**
  * What this file contributes to routes inherited ACROSS files, or `undefined`
  * when it contributes nothing.
@@ -444,7 +447,7 @@ const NOTHING_REDECLARED: ReadonlySet<string> = new Set();
  *   - each top-level class that declares routes or extends another class, so
  *     a controller elsewhere can inherit through it;
  *   - each controller whose chain of same-file base classes ends at an
- *     imported class — the point {@link collectInheritedRoutes} stops at;
+ *     imported class — the point {@link inheritedRoutesInFile} stops at;
  *   - the module's `export … from` statements, so an import that goes through
  *     a barrel still reaches the file that declares the class.
  *
@@ -457,7 +460,10 @@ export function extractNestInheritanceFacts(
   parsedImports: readonly ParsedImport[],
   lineOffset = 0,
 ): NestInheritanceFacts | undefined {
+  if (/\.d\.[cm]?ts$/i.test(filePath)) return undefined;
   const { reexports, starExports } = runtimeReexports(parsedImports);
+  let localExports: ReturnType<typeof exportedClassNames> | undefined;
+  const exportsOf = () => (localExports ??= exportedClassNames(tree.rootNode));
 
   let classes: NestClassFacts[] = [];
   let controllers: NestOpenController[] = [];
@@ -467,25 +473,34 @@ export function extractNestInheritanceFacts(
     const byName = indexClassesByName(root);
     const anonymous = text.includes('default') ? anonymousDefaultClass(root) : undefined;
     if (byName.size > 0 || anonymous !== undefined) {
-      classes = classFacts(root, byName, anonymous, filePath, parsedImports, lineOffset);
-    }
-    if ((byName.size > 0 || anonymous !== undefined) && text.includes(CONTROLLER_HINT)) {
-      controllers = openControllers(root, byName, filePath, parsedImports, lineOffset);
+      const imports = importedClasses(parsedImports);
+      classes = classFacts(exportsOf, byName, anonymous, filePath, imports, lineOffset);
+      if (imports.size && text.includes(CONTROLLER_HINT)) {
+        controllers = openControllers(root, byName, filePath, imports, lineOffset);
+      }
     }
   }
 
-  if (classes.length + controllers.length + reexports.length + starExports.length === 0)
+  // Even a file without controllers can make a star export ambiguous. Preserve
+  // its runtime names so a class in another leaf cannot win by omission.
+  const exported = text.includes('export')
+    ? valueExportNames(tree.rootNode, parsedImports, exportsOf())
+    : new Set<string>();
+  if (!starExports.length) {
+    for (const cls of classes) for (const name of cls.exportedAs) exported.delete(name);
+    for (const entry of reexports) exported.delete(entry.name);
+  }
+  if (
+    classes.length + controllers.length + reexports.length + starExports.length + exported.size ===
+    0
+  )
     return undefined;
-
-  const explicitValueExports = starExports.length
-    ? barrelValueExports(tree.rootNode, parsedImports)
-    : [];
   return {
     classes,
     controllers,
     reexports,
     starExports,
-    ...(explicitValueExports.length ? { explicitValueExports } : {}),
+    ...(exported.size ? { explicitValueExports: [...exported] } : {}),
   };
 }
 
@@ -511,37 +526,54 @@ function runtimeReexports(
 }
 
 /** Value exports that a star export cannot replace, including aliases of local bindings. */
-function barrelValueExports(
+function valueExportNames(
   root: Parser.SyntaxNode,
   parsedImports: readonly ParsedImport[],
-): string[] {
-  const aliases = exportedClassNames(root);
+  localExports: ReturnType<typeof exportedClassNames>,
+): Set<string> {
+  const remainingAliases = new Map(localExports.aliases);
   const exported = new Set<string>();
   for (const parsed of parsedImports) {
     if (parsed.kind === 'namespace' && parsed.exportsOnly && !parsed.typeOnly)
       exported.add(parsed.localName);
+    if (
+      (parsed.kind === 'alias' || parsed.kind === 'named') &&
+      !parsed.typeOnly &&
+      !parsed.exportsOnly &&
+      parsed.localName === localExports.defaultExpression
+    )
+      exported.add('default');
   }
   for (const statement of root.namedChildren) {
-    addStatementValueExports(statement, aliases, exported);
+    addStatementValueExports(statement, remainingAliases, exported);
   }
-  return [...exported];
+  return exported;
 }
 
 /** Adds the value names one top-level statement declares and exports, with their aliases. */
 function addStatementValueExports(
   statement: Parser.SyntaxNode,
-  aliases: ReadonlyMap<string, string[]>,
+  remainingAliases: Map<string, string[]>,
   exported: Set<string>,
 ): void {
   const isExport = statement.type === 'export_statement';
   const declaration = isExport ? statement.childForFieldName('declaration') : statement;
-  if (!declaration) return;
-  const namedExport = isExport && !statement.children.some((child) => child.type === 'default');
+  const isDefault = isExport && statement.children.some((child) => child.type === 'default');
+  if (!declaration) {
+    const value = exportValue(statement);
+    if (isDefault && value && value.type !== 'identifier') exported.add('default');
+    return;
+  }
   for (const binding of declaredValueNames(declaration)) {
     const name = canonicalModuleExportName(binding.text);
     if (name === null) continue;
-    if (namedExport) exported.add(name);
-    for (const alias of aliases.get(name) ?? []) exported.add(alias);
+    if (isExport) exported.add(isDefault ? 'default' : name);
+    const aliases = remainingAliases.get(name);
+    if (aliases) {
+      for (const alias of aliases) exported.add(alias);
+      // Multiple var declarations can share one binding and its public names.
+      remainingAliases.delete(name);
+    }
   }
 }
 
@@ -571,25 +603,33 @@ function declaredValueNames(declaration: Parser.SyntaxNode): Parser.SyntaxNode[]
  * be indexed under, and `default` is the one name another file imports it by.
  */
 function classFacts(
-  root: Parser.SyntaxNode,
+  exportsOf: () => ReturnType<typeof exportedClassNames>,
   byName: ReadonlyMap<string, Parser.SyntaxNode | null>,
   anonymous: Parser.SyntaxNode | undefined,
   filePath: string,
-  parsedImports: readonly ParsedImport[],
+  imports: ClassImports,
   lineOffset: number,
 ): NestClassFacts[] {
   const out: NestClassFacts[] = [];
   // Read on the first class that needs it: most files with classes have none
   // that extends anything or declares a route.
-  let exportedAs: ReadonlyMap<string, string[]> | undefined;
   const exportIdentity = (name: string | undefined, node: Parser.SyntaxNode) => {
     if (name === undefined) return { exportedAs: ['default'] };
-    exportedAs ??= exportedClassNames(root);
-    const aliases = exportedAs.get(name) ?? [];
-    if (exportedConstClassName(node) !== undefined) {
-      return { name, constExpression: true, exportedAs: [...new Set([name, ...aliases])] };
+    const local = exportsOf();
+    const canonical = canonicalModuleExportName(name) ?? name;
+    const aliases = local.aliases.get(canonical) ?? [];
+    const snapshot =
+      local.defaultExpression === canonical ? { defaultExpression: true as const } : {};
+    const binding = topLevelConstClass(node);
+    if (binding) {
+      return {
+        name,
+        ...snapshot,
+        constExpression: true,
+        exportedAs: binding.exported ? [...new Set([canonical, ...aliases])] : aliases,
+      };
     }
-    return { name, exportedAs: aliases };
+    return { name, ...snapshot, exportedAs: aliases };
   };
 
   const candidates: Iterable<readonly [string | undefined, Parser.SyntaxNode | null]> =
@@ -598,8 +638,8 @@ function classFacts(
     if (node === null) continue;
     const routes: ExtractedDecoratorRoute[] = [];
     const handlerRanges = new Map<ExtractedDecoratorRoute, Range>();
-    collectClassRoutes(node, '', filePath, lineOffset, routes, NOTHING_REDECLARED, handlerRanges);
-    const base = baseRef(node, byName, parsedImports);
+    collectClassRoutes(node, '', filePath, lineOffset, routes, { ranges: handlerRanges });
+    const base = baseRef(node, byName, imports);
     if (routes.length === 0 && base === undefined) continue;
 
     const names = new Set<string>();
@@ -635,24 +675,26 @@ function openControllers(
   root: Parser.SyntaxNode,
   byName: ReadonlyMap<string, Parser.SyntaxNode | null>,
   filePath: string,
-  parsedImports: readonly ParsedImport[],
+  imports: ClassImports,
   lineOffset: number,
 ): NestOpenController[] {
   const out: NestOpenController[] = [];
+  const controllers: { node: Parser.SyntaxNode; prefix: string }[] = [];
   const declared = root.descendantsOfType([...CLASS_DECLARATION_TYPES, 'class']);
   for (const node of declared) {
     if (!isControllerClass(node)) continue;
     // Most controllers extend nothing; they are settled before any decorator is read.
     if (extendedClassName(node) === null) continue;
-    const prefix = readController(node)?.prefix;
-    if (typeof prefix !== 'string') continue;
-    // The same two calls `extractNestRoutes` makes, into a scratch list: what
-    // the file already emits for this controller, and where its chain leaves.
+    const paths = readController(node)?.paths;
+    if (paths?.length === 1) controllers.push({ node, prefix: paths[0] });
+  }
+  const inherited = inheritedRoutesInFile(controllers, () => byName, filePath, lineOffset, imports);
+  for (const { node, prefix } of controllers) {
     const emitted: ExtractedDecoratorRoute[] = [];
-    collectClassRoutes(node, prefix, filePath, lineOffset, emitted);
-    const open = collectInheritedRoutes(node, prefix, filePath, lineOffset, emitted, () => byName);
-    const base = open && importedClass(parsedImports, open.baseName);
-    if (!open || !base) continue;
+    const open = inherited(node, prefix, emitted);
+    if (!open) continue;
+    const own: ExtractedDecoratorRoute[] = [];
+    collectClassRoutes(node, prefix, filePath, lineOffset, own);
     out.push({
       prefix,
       // The name, not the node: a decorator belongs to the class node unless
@@ -662,13 +704,13 @@ function openControllers(
       redeclared: [...open.redeclared],
       claimed: [
         ...new Set(
-          emitted.map(
+          [...own, ...emitted].map(
             (route) =>
               `${route.httpMethod} ${normalizeExtractedRoutePath(route.routePath, route.prefix ?? null)}`,
           ),
         ),
       ],
-      base,
+      base: open.base,
     });
   }
   return out;
@@ -678,12 +720,12 @@ function openControllers(
 function baseRef(
   classNode: Parser.SyntaxNode,
   byName: ReadonlyMap<string, Parser.SyntaxNode | null>,
-  parsedImports: readonly ParsedImport[],
+  imports: ClassImports,
 ): NestBaseRef | undefined {
   const baseName = extendedClassName(classNode);
   if (baseName === null) return undefined;
   const local = byName.get(baseName);
-  if (local === undefined) return importedClass(parsedImports, baseName);
+  if (local === undefined) return imports.get(baseName);
   // `null` is a name this file declares twice or only in a nested scope.
   return local === null ? undefined : { local: baseName };
 }
@@ -693,19 +735,20 @@ function baseRef(
  * run time. `import type` is erased and a namespace import is not a class, so
  * neither can be what a class extends.
  */
-function importedClass(
-  parsedImports: readonly ParsedImport[],
-  localName: string,
-): { source: string; name: string } | undefined {
-  let found: { source: string; name: string } | undefined;
+type ImportedBase = { source: string; name: string };
+type ClassImports = ReadonlyMap<string, ImportedBase | undefined>;
+
+function importedClasses(parsedImports: readonly ParsedImport[]): ClassImports {
+  const bindings = new Map<string, ImportedBase | undefined>();
   for (const parsed of parsedImports) {
-    if (parsed.kind !== 'named' && parsed.kind !== 'alias') continue;
-    if (parsed.localName !== localName || parsed.exportsOnly) continue;
-    if (found !== undefined) return undefined;
-    if ('typeOnly' in parsed && parsed.typeOnly) return undefined;
-    found = { source: parsed.targetRaw, name: parsed.importedName };
+    if ((parsed.kind !== 'named' && parsed.kind !== 'alias') || parsed.exportsOnly) continue;
+    const base =
+      bindings.has(parsed.localName) || parsed.typeOnly
+        ? undefined
+        : { source: parsed.targetRaw, name: parsed.importedName };
+    bindings.set(parsed.localName, base);
   }
-  return found;
+  return bindings;
 }
 
 /**
@@ -714,7 +757,8 @@ function importedClass(
  * `export { A, A as B }` and `export default A`. Statements with a source are
  * re-exports of another module and are read from the parsed imports instead.
  */
-function exportedClassNames(root: Parser.SyntaxNode): Map<string, string[]> {
+function exportedClassNames(root: Parser.SyntaxNode) {
+  let defaultExpression: string | undefined;
   const exportedAs = new Map<string, string[]>();
   const add: AddClassExport = (className, exportName) => {
     if (className === undefined || exportName === undefined) return;
@@ -726,28 +770,42 @@ function exportedClassNames(root: Parser.SyntaxNode): Map<string, string[]> {
   for (const statement of root.namedChildren) {
     if (statement.type !== 'export_statement') continue;
     if (statement.childForFieldName('source') !== null) continue;
-    addStatementClassExports(statement, add);
+    const snapshot = addStatementClassExports(statement, add);
+    if (snapshot !== undefined) defaultExpression = snapshot;
   }
-  return exportedAs;
+  return { aliases: exportedAs, defaultExpression };
 }
 
 type AddClassExport = (className: string | undefined, exportName: string | undefined) => void;
 
+function exportValue(statement: Parser.SyntaxNode): Parser.SyntaxNode | null {
+  let value = statement.childForFieldName('value');
+  while (value?.type === 'parenthesized_expression') {
+    value = value.namedChildren.find((child) => !child.isExtra) ?? null;
+  }
+  return value;
+}
+
 /** Reads one local `export` statement: a declaration, a default identifier or a clause. */
-function addStatementClassExports(statement: Parser.SyntaxNode, add: AddClassExport): void {
+function addStatementClassExports(
+  statement: Parser.SyntaxNode,
+  add: AddClassExport,
+): string | undefined {
   const isDefault = statement.children.some((child) => child.type === 'default');
 
   const declaration = statement.childForFieldName('declaration');
   if (declaration !== null) {
     if (!CLASS_DECLARATION_TYPES.has(declaration.type)) return;
-    const name = declaration.childForFieldName('name')?.text;
-    add(name, isDefault ? 'default' : name);
+    const binding = declaration.childForFieldName('name');
+    const name = binding && canonicalModuleExportName(binding.text);
+    if (name != null) add(name, isDefault ? 'default' : name);
     return;
   }
-  const value = statement.childForFieldName('value');
+  const value = exportValue(statement);
   if (isDefault && value?.type === 'identifier') {
-    add(value.text, 'default');
-    return;
+    const name = canonicalModuleExportName(value.text);
+    if (name !== null) add(name, 'default');
+    return name ?? undefined;
   }
   addClauseClassExports(statement, add);
 }
@@ -814,12 +872,11 @@ const LONGEST_NON_HANDLER_MODIFIER = 6;
  * when a PARENT's child list is re-marshalled once per member.
  */
 function nonHandlerModifier(member: Parser.SyntaxNode): string | undefined {
-  const nameNode = member.childForFieldName('name');
+  const nameId = member.childForFieldName('name')?.id;
   for (const child of member.children) {
-    if (child === nameNode) continue;
-    const text = child.text;
-    if (text.length > LONGEST_NON_HANDLER_MODIFIER) continue;
-    const keyword = text.trim();
+    if (child.id === nameId || child.endIndex - child.startIndex > LONGEST_NON_HANDLER_MODIFIER)
+      continue;
+    const keyword = child.text.trim();
     if (NON_HANDLER_MODIFIERS.has(keyword)) return keyword;
   }
   return undefined;
@@ -900,7 +957,9 @@ function isAnonymousDefaultClass(node: Parser.SyntaxNode): boolean {
 }
 
 /** SWC legacy decorators can register this shape; tsc experimentalDecorators rejects it (TS1206). */
-function exportedConstClassName(node: Parser.SyntaxNode): string | undefined {
+function topLevelConstClass(
+  node: Parser.SyntaxNode,
+): { name: string; exported: boolean } | undefined {
   if (node.type !== 'class') return undefined;
   const binding = node.parent;
   if (binding?.type !== 'variable_declarator' || binding.childForFieldName('value')?.id !== node.id)
@@ -910,19 +969,21 @@ function exportedConstClassName(node: Parser.SyntaxNode): string | undefined {
   if (
     declaration?.type !== 'lexical_declaration' ||
     declaration.firstChild?.type !== 'const' ||
-    statement?.type !== 'export_statement' ||
-    statement.parent?.type !== 'program'
+    (statement?.type !== 'program' &&
+      !(statement?.type === 'export_statement' && statement.parent?.type === 'program'))
   )
     return undefined;
   const name = binding.childForFieldName('name');
-  return name?.type === 'identifier' ? name.text : undefined;
+  return name?.type === 'identifier'
+    ? { name: name.text, exported: statement.type === 'export_statement' }
+    : undefined;
 }
 
 function isControllerClass(node: Parser.SyntaxNode): boolean {
   return (
     CLASS_DECLARATION_TYPES.has(node.type) ||
     isAnonymousDefaultClass(node) ||
-    exportedConstClassName(node) !== undefined
+    topLevelConstClass(node) !== undefined
   );
 }
 
@@ -931,7 +992,7 @@ function isTopLevelClass(node: Parser.SyntaxNode): boolean {
   return (
     parent?.type === 'program' ||
     (parent?.type === 'export_statement' && parent.parent?.type === 'program') ||
-    exportedConstClassName(node) !== undefined
+    topLevelConstClass(node) !== undefined
   );
 }
 
@@ -946,9 +1007,8 @@ function indexClassesByName(root: Parser.SyntaxNode): Map<string, Parser.SyntaxN
   const byName = new Map<string, Parser.SyntaxNode | null>();
   for (const node of root.descendantsOfType([...CLASS_DECLARATION_TYPES, 'class'])) {
     const name =
-      node.type === 'class' ? exportedConstClassName(node) : node.childForFieldName('name')?.text;
-    if (name === undefined || (node.type === 'class' && readController(node) === undefined))
-      continue;
+      node.type === 'class' ? topLevelConstClass(node)?.name : node.childForFieldName('name')?.text;
+    if (name === undefined) continue;
     byName.set(name, byName.has(name) || !isTopLevelClass(node) ? null : node);
   }
   return byName;
@@ -970,47 +1030,173 @@ function indexClassesByName(root: Parser.SyntaxNode): Map<string, Parser.SyntaxN
  * next, which no class of this file declares, and the names redeclared so far.
  * Another file has to supply that class; this one cannot say more.
  */
-function collectInheritedRoutes(
-  controller: Parser.SyntaxNode,
-  prefix: string,
+function inheritedRoutesInFile(
+  controllers: readonly { node: Parser.SyntaxNode }[],
+  classes: () => ReadonlyMap<string, Parser.SyntaxNode | null>,
   filePath: string,
   lineOffset: number,
-  out: ExtractedDecoratorRoute[],
-  classes: () => ReadonlyMap<string, Parser.SyntaxNode | null>,
-): { baseName: string; redeclared: ReadonlySet<string>; nested: boolean } | undefined {
-  const redeclared = new Set<string>();
-  // A chain that loops (`A extends B`, `B extends A`) cannot run, but the
-  // indexer still has to finish on it. Classes are told apart by position.
-  const walked = new Set<number>([controller.startIndex]);
+  imports?: ClassImports,
+) {
+  type Layer = {
+    node: Parser.SyntaxNode;
+    routes: MethodRoutes[];
+    parent: Chain;
+  };
+  type External = { base: ImportedBase; nested: boolean };
+  type Chain = Layer | External | undefined;
 
-  let current = controller;
-  for (;;) {
-    const baseName = extendedClassName(current);
-    if (baseName === null) return undefined;
-    const base = classes().get(baseName);
-    if (base === null || (base !== undefined && walked.has(base.startIndex))) return undefined;
-    // Without lexical resolution, a nested class may extend a shadowing local binding.
-    if (base && exportedConstClassName(base) !== undefined && !isTopLevelClass(current))
-      return undefined;
+  const chains = new Map<number, Chain>();
+  const ownRoutes = new Map<number, Layer['routes']>();
+  const prototypes = new Map<number, Set<string> | null>();
 
-    if (!addPrototypeNames(current, redeclared)) return undefined;
-    if (base === undefined) return { baseName, redeclared, nested: !isTopLevelClass(current) };
-    walked.add(base.startIndex);
-    collectClassRoutes(base, prefix, filePath, lineOffset, out, redeclared);
-    current = base;
+  function namesOf(node: Parser.SyntaxNode) {
+    let names = prototypes.get(node.id);
+    if (names === undefined) {
+      const found = new Set<string>();
+      names = addPrototypeNames(node, found) ? found : null;
+      prototypes.set(node.id, names);
+    }
+    return names;
   }
-}
 
-/**
- * Whether a base-class member is out of reach for the controller: a class
- * lower in the chain declares the same name, or the member's own name is a
- * computed key, which cannot be compared with those declarations at all.
- */
-function isRedeclared(member: Parser.SyntaxNode, redeclared?: ReadonlySet<string>): boolean {
-  if (redeclared === undefined) return false;
-  const nameNode = member.childForFieldName('name');
-  const name = nameNode === null ? null : propertyName(nameNode);
-  return name === null || redeclared.has(name);
+  function routesOf(node: Parser.SyntaxNode) {
+    const cached = ownRoutes.get(node.id);
+    if (cached) return cached;
+    const routes: MethodRoutes[] = [];
+    collectClassRoutes(node, '', filePath, lineOffset, [], { methods: routes });
+    ownRoutes.set(node.id, routes);
+    return routes;
+  }
+
+  function directBase(node: Parser.SyntaxNode): Parser.SyntaxNode | External | undefined {
+    const name = extendedClassName(node);
+    if (!name || !namesOf(node)) return undefined;
+    const base = classes().get(name);
+    if (base === undefined) {
+      const imported = imports?.get(name);
+      return imported && { base: imported, nested: !isTopLevelClass(node) };
+    }
+    if (!base || (topLevelConstClass(base) !== undefined && !isTopLevelClass(node)))
+      return undefined;
+    return base;
+  }
+
+  function withLayer(node: Parser.SyntaxNode, parent: Chain): Chain {
+    // Facts only need local routes for a chain that really reaches an import.
+    if (imports && !parent) return undefined;
+    const routes = routesOf(node);
+    return routes.length || (parent && namesOf(node)?.size) ? { node, routes, parent } : parent;
+  }
+
+  // Build each shared suffix once, from its oldest base back to the requesting
+  // class. Empty suffixes collapse, so a chain of route-free classes costs
+  // one visit per class. Keep names in their own layers until a controller
+  // actually needs them. Copying the name set at every level is quadratic.
+  function parentOf(controller: Parser.SyntaxNode): Chain {
+    if (chains.has(controller.id)) return chains.get(controller.id);
+    let node = controller;
+    const path: Parser.SyntaxNode[] = [];
+    const seen = new Set<number>();
+    let parent: Chain;
+    let cycle = false;
+    for (;;) {
+      if (chains.has(node.id)) {
+        parent = chains.get(node.id);
+        break;
+      }
+      path.push(node);
+      seen.add(node.id);
+      const base = directBase(node);
+      if (!base) break;
+      if ('base' in base) {
+        parent = base;
+        break;
+      }
+      if (seen.has(base.id)) {
+        cycle = true;
+        break;
+      }
+      node = base;
+    }
+    // A cycle has no context-independent end: retain the routes encountered
+    // before the repeated class, without memoizing that truncated path.
+    for (const child of path.reverse()) {
+      if (child.id !== node.id) parent = withLayer(node, parent);
+      if (!cycle) chains.set(child.id, parent);
+      node = child;
+    }
+    return parent;
+  }
+
+  type Visible = { routes: Layer['routes']; external?: External; names: Set<string> };
+  const shared = new Map<number, Visible>();
+
+  function addVisible(visible: Visible, routes: Layer['routes'], names?: ReadonlySet<string>) {
+    for (const method of routes) {
+      if (!visible.names.has(method.key)) visible.routes.push(method);
+    }
+    if (names) for (const name of names) visible.names.add(name);
+  }
+
+  function visibleFrom(first: Layer): Visible {
+    const prior = shared.get(first.node.id);
+    if (prior) return prior;
+    const visible: Visible = { routes: [], names: new Set() };
+    let parent: Chain = first;
+    while (parent && 'node' in parent) {
+      const saved = shared.get(parent.node.id);
+      if (saved) {
+        addVisible(visible, saved.routes, saved.external && saved.names);
+        parent = saved.external;
+      } else {
+        addVisible(visible, parent.routes, parent.parent && namesOf(parent.node)!);
+        parent = parent.parent;
+      }
+    }
+    if (parent && 'base' in parent) visible.external = parent;
+    else visible.names.clear();
+    if (chains.has(first.node.id)) shared.set(first.node.id, visible);
+    return visible;
+  }
+
+  // Compute the branch points requested by these controllers before emitting
+  // in source order. A controller referencing a deep base can appear before
+  // the controllers referencing its ancestors. Cache shared suffixes from
+  // base to derived, without making a flattened copy at every ancestor.
+  const roots = new Map(controllers.map(({ node }) => [node.id, parentOf(node)]));
+  const ordered = new Map<number, Layer>();
+  const reused = new Set<number>();
+  for (const root of roots.values()) {
+    const path: Layer[] = [];
+    let layer = root;
+    while (layer && 'node' in layer && chains.has(layer.node.id)) {
+      if (ordered.has(layer.node.id)) {
+        reused.add(layer.node.id);
+        break;
+      }
+      path.push(layer);
+      layer = layer.parent;
+    }
+    for (const item of path.reverse()) ordered.set(item.node.id, item);
+  }
+  for (const [id, layer] of ordered) {
+    if (reused.has(id)) visibleFrom(layer);
+  }
+
+  return (controller: Parser.SyntaxNode, prefix: string, out: ExtractedDecoratorRoute[]) => {
+    const parent = roots.get(controller.id);
+    if (!parent) return undefined;
+    const names = namesOf(controller)!;
+    if ('base' in parent) return { ...parent, redeclared: names };
+    const visible = visibleFrom(parent);
+    for (const method of visible.routes) {
+      if (names.has(method.key)) continue;
+      for (const route of method.routes) out.push({ ...route, prefix: prefix || null });
+    }
+    if (visible.external)
+      return { ...visible.external, redeclared: new Set([...names, ...visible.names]) };
+    return undefined;
+  };
 }
 
 /**
@@ -1027,23 +1213,12 @@ function methodRange(member: Parser.SyntaxNode, lineOffset: number): Range {
   };
 }
 
-function collectClassRoutes(
-  classNode: Parser.SyntaxNode,
-  prefix: string,
-  filePath: string,
-  lineOffset: number,
-  out: ExtractedDecoratorRoute[],
-  /** Handler names a subclass already declares; set only for a base class. */
-  redeclared?: ReadonlySet<string>,
-  /** Filled with the range of each route's handler, for the caller that asks. */
-  handlerRanges?: Map<ExtractedDecoratorRoute, Range>,
-): void {
-  const body = classNode.childForFieldName('body');
-  if (!body) return;
-  const isConstExpression = exportedConstClassName(classNode) !== undefined;
-  const expressionHandlerRange = (member: Parser.SyntaxNode) =>
-    isConstExpression ? { handlerRange: methodRange(member, lineOffset) } : {};
+interface MethodRoutes {
+  key: string;
+  routes: ExtractedDecoratorRoute[];
+}
 
+function* decoratedMethods(body: Parser.SyntaxNode) {
   // ONE forward pass over the body, accumulating the decorator run and flushing
   // it at each method. Calling `precedingDecorators` per method instead is
   // quadratic in methods-per-controller for a reason that is invisible in the
@@ -1084,52 +1259,91 @@ function collectClassRoutes(
     // decorator run to the next method, trading a phantom route for a
     // misattributed one — the strictly worse of the two, since it corrupts a
     // route that is otherwise correct.
-    const decorators =
-      member.type === 'method_definition' &&
-      isRequestHandler(member) &&
-      !isRedeclared(member, redeclared)
-        ? [...pending, ...leadingDecorators(member)]
-        : [];
-    for (const decorator of decorators) {
-      const name = decoratorName(decorator);
-      if (name === null) continue;
-      const httpMethod = NEST_METHOD_DECORATORS.get(name);
-      if (httpMethod === undefined) continue;
-
-      const routePaths = decoratorLiteralPaths(decorator);
-      if (routePaths === null) continue; // unreadable → skip
-
-      const handlerName = member.childForFieldName('name')?.text;
-
-      // One route per path. `@Get(['a', 'b'])` mounts the handler at both, and
-      // everything else about the two is identical — same verb, same handler,
-      // same line — so the loop is the whole of the multi-path support. An
-      // empty array falls out as zero iterations without a special case.
-      for (const routePath of routePaths) {
-        const route: ExtractedDecoratorRoute = {
-          filePath,
-          // A pathless `@Get()` is the controller's index route and carries no
-          // segment of its own. Emit '/' rather than '': `claim()` in
-          // call-processor short-circuits on a falsy routePath, so an empty
-          // string would still produce the Route node but silently lose its
-          // handler symbol — the route would exist with nothing attached to it.
-          // Both spellings normalize to the same URL against the prefix.
-          routePath: routePath === '' ? '/' : routePath,
-          httpMethod,
-          decoratorName: name,
-          lineNumber: member.startPosition.row + 1 + lineOffset,
-          prefix: prefix === '' ? null : prefix,
-          ...(handlerName === undefined ? {} : { handlerName }),
-          ...expressionHandlerRange(member),
-        };
-        out.push(route);
-        handlerRanges?.set(route, methodRange(member, lineOffset));
-      }
+    if (member.type === 'method_definition' && isRequestHandler(member)) {
+      const decorators = [...pending, ...leadingDecorators(member)];
+      if (decorators.length) yield { member, decorators };
     }
-
     // Anything that is not a decorator or a comment ends the run — including
     // the method that just consumed it, so a decorated FIELD's stack is never
     // absorbed onto the method after it.
     pending.length = 0;
+  }
+}
+
+function* methodMounts(decorators: Parser.SyntaxNode[]) {
+  for (const decorator of decorators) {
+    const name = decoratorName(decorator);
+    if (name === null) continue;
+    const httpMethod = NEST_METHOD_DECORATORS.get(name);
+    if (httpMethod === undefined) continue;
+    // A pathless method mounts the controller root. Its nonempty spelling
+    // keeps handler resolution active for that route.
+    for (const path of decoratorLiteralPaths(decorator) ?? []) {
+      yield { httpMethod, decoratorName: name, routePath: path || '/' };
+    }
+  }
+}
+
+type InheritedMethods = {
+  methods?: MethodRoutes[];
+  ranges?: Map<ExtractedDecoratorRoute, Range>;
+};
+
+interface ClassRouteContext {
+  filePath: string;
+  prefix: string | null;
+  lineOffset: number;
+  expression: boolean;
+}
+
+function collectClassRoutes(
+  classNode: Parser.SyntaxNode,
+  prefix: string,
+  filePath: string,
+  lineOffset: number,
+  out: ExtractedDecoratorRoute[],
+  inherited?: InheritedMethods,
+): void {
+  const body = classNode.childForFieldName('body');
+  if (!body) return;
+  const context = {
+    filePath,
+    prefix: prefix || null,
+    lineOffset,
+    expression: topLevelConstClass(classNode) !== undefined,
+  };
+  for (const { member, decorators } of decoratedMethods(body)) {
+    collectMethodRoutes(member, decorators, context, out, inherited);
+  }
+}
+
+function collectMethodRoutes(
+  member: Parser.SyntaxNode,
+  decorators: Parser.SyntaxNode[],
+  { filePath, prefix, lineOffset, expression }: ClassRouteContext,
+  out: ExtractedDecoratorRoute[],
+  inherited?: InheritedMethods,
+): void {
+  const name = member.childForFieldName('name');
+  const key = inherited && name ? propertyName(name) : null;
+  if (inherited && key === null) return;
+  const handlerName = name?.text;
+  const firstRoute = out.length;
+  let range: Range | undefined;
+  const rangeOf = () => (range ??= methodRange(member, lineOffset));
+  for (const mount of methodMounts(decorators)) {
+    const route: ExtractedDecoratorRoute = {
+      ...mount,
+      filePath,
+      lineNumber: member.startPosition.row + 1 + lineOffset,
+      prefix,
+      ...(handlerName === undefined ? {} : { handlerName }),
+      ...(expression ? { handlerRange: rangeOf() } : {}),
+    };
+    out.push(route);
+    inherited?.ranges?.set(route, rangeOf());
+  }
+  if (inherited?.methods && firstRoute < out.length) {
+    inherited.methods.push({ key: key!, routes: out.slice(firstRoute) });
   }
 }
