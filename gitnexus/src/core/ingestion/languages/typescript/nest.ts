@@ -141,6 +141,22 @@ interface DecoratorAliases {
 
 const aliasesByTree = new WeakMap<Parser.Tree, DecoratorAliases>();
 
+function collectDecoratorAliases(statement: Parser.SyntaxNode, aliases: DecoratorAliases) {
+  const target = statement.childForFieldName('source');
+  const nest = target !== null && plainString(target) === '@nestjs/common';
+  for (const capture of splitImportStatement(statement)) {
+    const entry = interpretTsImport(capture);
+    if (entry?.kind !== 'alias') continue;
+    const name = entry.importedName;
+    const runtimeNest = nest && !entry.typeOnly;
+    const controller = runtimeNest && name === 'Controller';
+    const method = runtimeNest && NEST_METHOD_DECORATORS.has(name);
+    aliases.names.set(entry.localName, controller || method ? name : null);
+    aliases.hasController ||= controller;
+    aliases.hasMethod ||= method;
+  }
+}
+
 /** Both extraction passes use the same runtime imports from the original parsed tree. */
 function decoratorAliases(tree: Parser.Tree, filePath: string, source: string) {
   const cached = aliasesByTree.get(tree);
@@ -159,20 +175,7 @@ function decoratorAliases(tree: Parser.Tree, filePath: string, source: string) {
     hasMethod: false,
   };
   for (const statement of tree.rootNode.namedChildren) {
-    if (statement.type !== 'import_statement') continue;
-    const target = statement.childForFieldName('source');
-    const nest = target !== null && plainString(target) === '@nestjs/common';
-    for (const capture of splitImportStatement(statement)) {
-      const entry = interpretTsImport(capture);
-      if (entry?.kind !== 'alias') continue;
-      const name = entry.importedName;
-      const runtimeNest = nest && !entry.typeOnly;
-      const controller = runtimeNest && name === 'Controller';
-      const method = runtimeNest && NEST_METHOD_DECORATORS.has(name);
-      aliases.names.set(entry.localName, controller || method ? name : null);
-      aliases.hasController ||= controller;
-      aliases.hasMethod ||= method;
-    }
+    if (statement.type === 'import_statement') collectDecoratorAliases(statement, aliases);
   }
   aliasesByTree.set(tree, aliases);
   return aliases;
