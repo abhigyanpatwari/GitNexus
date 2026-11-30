@@ -3397,6 +3397,29 @@ class WrongProjection : Mid<String>() {
 
 describe('Kotlin constructor and same-named sibling functions', () => {
   const fixture = useFixture('kotlin-type-function-arity', {
+    'src/main/kotlin/p/Tails.kt': `package p
+typealias Done = () -> Int
+fun trailing(vararg values: Int, required: String) = values.size
+fun defaultTail(vararg values: String, optional: String = "") = values.size
+fun callback(vararg values: Int, done: () -> Int) = done()
+fun aliasCallback(vararg values: Int, done: Done) = done()
+fun twoTails(vararg values: Int, label: String, done: () -> Int) = done()
+fun optionalLast(vararg values: Int, label: String, done: () -> Int = { 0 }) = done()`,
+    'src/main/kotlin/p/TailCalls.kt': `package p
+fun validNamed(xs: IntArray) = trailing(*xs, required = "ok")
+fun invalidPositional(xs: IntArray) = trailing(*xs, "extra")
+fun validNoSpread() = trailing(1, required = "ok")
+fun invalidNoSpread() = trailing(1, "extra")
+fun invalidMissing(xs: IntArray) = trailing(*xs)
+fun invalidScalarLambda(xs: IntArray) = trailing(*xs) { 1 }
+fun defaultAllowsExtra(xs: Array<String>) = defaultTail(*xs, "extra")
+fun outsideLambda(xs: IntArray) = callback(*xs) { 1 }
+fun insideLambda(xs: IntArray) = callback(*xs, { 1 })
+fun namedLambda(xs: IntArray) = callback(*xs, done = { 1 })
+fun aliasLambda(xs: IntArray) = aliasCallback(*xs) { 1 }
+fun bothSupplied(xs: IntArray) = twoTails(*xs, label = "ok") { 1 }
+fun requiredMissing(xs: IntArray) = twoTails(*xs, 1) { 1 }
+fun optionalCannotFillRequired(xs: IntArray) = optionalLast(*xs) { 1 }`,
     'src/main/kotlin/p/Types.kt': `package p
 class KotlinType
 class Configured(val key: String)
@@ -3433,6 +3456,26 @@ fun importedOne() = KotlinType(2)`,
 import p.KotlinType as Factory
 fun aliasZero() = Factory()
 fun aliasOne() = Factory(2)`,
+  });
+
+  it('requires names after a vararg and lets an outside lambda bind the final callable parameter', () => {
+    const calls = getRelationships(fixture(), 'CALLS')
+      .filter(
+        ({ sourceFilePath, targetFilePath }) =>
+          sourceFilePath === 'src/main/kotlin/p/TailCalls.kt' &&
+          targetFilePath === 'src/main/kotlin/p/Tails.kt',
+      )
+      .map(({ source, target }) => [source, target])
+      .sort(compareStringTuples);
+    expect(calls).toEqual([
+      ['aliasLambda', 'aliasCallback'],
+      ['bothSupplied', 'twoTails'],
+      ['defaultAllowsExtra', 'defaultTail'],
+      ['namedLambda', 'callback'],
+      ['outsideLambda', 'callback'],
+      ['validNamed', 'trailing'],
+      ['validNoSpread', 'trailing'],
+    ]);
   });
 
   it('rejects an inapplicable package function and retains definite and optional-arity calls', () => {
