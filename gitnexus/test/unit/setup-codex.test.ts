@@ -359,7 +359,7 @@ describe('setupCommand codex execution', () => {
     process.exitCode = undefined;
     try {
       const { setupCommand } = await import('../../src/cli/setup.js');
-      await setupCommand({ codingAgent: 'codex' });
+      await expect(setupCommand({ codingAgent: 'codex' })).resolves.toBeUndefined();
       expect(console.log).toHaveBeenCalledWith(expect.stringContaining(expected));
       expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('MCP is ready!'));
       expect(process.exitCode).toBe(1);
