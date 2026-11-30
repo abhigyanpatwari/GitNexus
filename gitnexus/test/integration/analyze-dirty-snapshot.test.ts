@@ -26,7 +26,17 @@ describe('unchanged dirty snapshot analysis', () => {
         const oversized = 'src/oversized.ts';
         await writeFile(path.join(repo.dbPath, oversized), `// ${'x'.repeat(65 * 1024)}\n`);
         git('add', '--', oversized);
-        git('commit', '-m', 'Add oversized fixture');
+        git(
+          '-c',
+          'user.name=test',
+          '-c',
+          'user.email=t@t',
+          '-c',
+          'commit.gpgsign=false',
+          'commit',
+          '-m',
+          'Add oversized fixture',
+        );
         const ignore = path.join(repo.dbPath, '.gitnexusignore');
         await writeFile(path.join(repo.dbPath, '.git', 'info', 'exclude'), '.gitnexusignore\n', {
           flag: 'a',

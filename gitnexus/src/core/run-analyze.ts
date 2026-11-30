@@ -2021,7 +2021,11 @@ function scannedPathDigest(paths: string[]): string {
   // Preserve code-unit order so persisted digests do not depend on the host locale.
   const inputs = paths
     .filter((rel) => !isGitNexusManagedPath(rel))
-    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
+    .sort((left, right) => {
+      if (left < right) return -1;
+      if (left > right) return 1;
+      return 0;
+    });
   return createHash('sha256').update(JSON.stringify(inputs)).digest('hex');
 }
 
@@ -3772,7 +3776,7 @@ async function runFullAnalysisInner(
       // A concurrent edit now differs from this receipt on the next analysis.
       const inputs = await walkRepositoryPaths(repoPath, undefined, {
         quiet: true,
-        onPathsDiscovered: async () => {},
+        failOnEnumerationError: true,
       });
       // Use the returned paths after size filtering, just like the clean check.
       const inputPaths = inputs.map((file) => file.path);
