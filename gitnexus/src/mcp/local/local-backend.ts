@@ -8289,7 +8289,10 @@ export class LocalBackend {
         probed.map(async (c) => {
           const cType = c.type || '';
           const cRelTypes =
-            (cType === 'Class' || cType === 'Interface') &&
+            (cType === 'Class' ||
+              cType === 'Interface' ||
+              cType === 'Method' ||
+              cType === 'Property') &&
             !hasExplicitRelationTypes &&
             !relationTypes.includes('ACCESSES')
               ? [...relationTypes, 'ACCESSES']
@@ -8504,7 +8507,10 @@ export class LocalBackend {
     }
 
     const effectiveRelationTypes =
-      (symType === 'Class' || symType === 'Interface') &&
+      (symType === 'Class' ||
+        symType === 'Interface' ||
+        symType === 'Method' ||
+        symType === 'Property') &&
       !hasExplicitRelationTypes &&
       !relationTypes.includes('ACCESSES')
         ? [...relationTypes, 'ACCESSES']
