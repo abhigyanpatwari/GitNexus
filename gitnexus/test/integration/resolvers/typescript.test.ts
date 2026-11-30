@@ -418,6 +418,12 @@ export function reassignPlain() { let r = new User(); r = new Repo(); r.save(); 
 export function reassignWrapped() { let r = (new User()); r = new Repo(); r.save(); }
 export function redeclarePlain() { var r = new User(); var r = new Repo(); r.save(); }
 export function redeclareWrapped() { var r = (new User()); var r = (new Repo()); r.save(); }
+class Holder { item: User; }
+export function destructureFirst(holder: Holder) { var { item: r } = holder; var r = (new Repo()); r.save(); }
+export function destructureLast(holder: Holder) { var r = (new Repo()); var { item: r } = holder; r.save(); }
+export function reassignLast(holder: Holder) { var { item: r } = holder; var r = (new Repo()); r = new User(); r.save(); }
+export function nonNullLast(holder: Holder) { var { item: ref } = holder; var ref = new Repo()!; ref.save(); }
+export function opaqueCastLast(holder: Holder) { var { item: value } = holder; var value = new Repo() as any; value.save(); }
 `,
   });
 
@@ -435,6 +441,16 @@ export function redeclareWrapped() { var r = (new User()); var r = (new Repo());
   it('lets a later wrapped var redeclaration win, as a plain one does', () => {
     expect(saveTargets('redeclarePlain')).toEqual(['repo.ts']);
     expect(saveTargets('redeclareWrapped')).toEqual(saveTargets('redeclarePlain'));
+  });
+
+  it.each([
+    ['destructureFirst', 'repo.ts'],
+    ['destructureLast', 'user.ts'],
+    ['reassignLast', 'user.ts'],
+    ['nonNullLast', 'repo.ts'],
+    ['opaqueCastLast', 'repo.ts'],
+  ])('resolves the last binding in %s', (caller, target) => {
+    expect(saveTargets(caller)).toEqual([target]);
   });
 });
 
