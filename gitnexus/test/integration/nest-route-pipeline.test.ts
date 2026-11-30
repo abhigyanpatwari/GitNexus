@@ -482,6 +482,25 @@ describe('NestJS routes inherited from a base file written on one line', () => {
   // under test sits next to its assertions. On one line a method is told from
   // its neighbours by its column only.
   const SOURCES: Record<string, string> = {
+    'src/numbered-base.ts': [
+      "import { Get, Res } from '@nestjs/common';",
+      'export class NumberedBase {',
+      "  @Get('duplicate') '10'(@Res() res: any) { res.json({ ten: 1 }); }",
+      "  @Get('duplicate') '2'(@Res() res: any) { res.json({ two: 1 }); }",
+      '}',
+    ].join('\n'),
+    'src/numbered-controller.ts': [
+      "import { Controller } from '@nestjs/common';",
+      "import { NumberedBase } from './numbered-base';",
+      "@Controller('numbered') export class NumberedController extends NumberedBase {}",
+    ].join('\n'),
+    'src/literal.js': [
+      "import { Controller, Get } from '@nestjs/common';",
+      "class Other { '2'() {} }",
+      "class LocalBase { @Get('winning') [0x2]() { return { local: 1 }; } }",
+      "@Controller('local') export class Local extends LocalBase {}",
+      "@Controller('direct') export class Direct { @Get('winning') '2'() { return { direct: 1 }; } }",
+    ].join('\n'),
     // Two classes on the line, both with a `ping`.
     'src/shared/pair.ts': [
       "import { Get, Res } from '@nestjs/common';",
@@ -526,6 +545,28 @@ describe('NestJS routes inherited from a base file written on one line', () => {
       "@Controller('pair')",
       'export class PairController extends PairBase {}',
       '',
+    ].join('\n'),
+    'src/factory.controller.ts': [
+      "import { Controller, Get } from '@nestjs/common';",
+      "import { PairBase as Base } from './shared/pair';",
+      'class Replacement {}',
+      'type Constructable = new () => object;',
+      'function factory(Base: Constructable) {',
+      "  @Controller('api') class FactoryController extends Base { @Get('own') own() {} }",
+      '  return FactoryController;',
+      '}',
+      'export const Created = factory(Replacement);',
+      'export function unshadowed({ Base: other }: { Base: Constructable }) {',
+      '  if (other) { const Base = other; void Base; }',
+      "  @Controller('nested') class NestedController extends Base {}",
+      '  return NestedController;',
+      '}',
+      "@Controller('module') export class ModuleController extends Base {}",
+      "class LocalBase { @Get('read') read() {} }",
+      'export function sameFile({ provider: LocalBase }: { provider: Constructable }) {',
+      "  @Controller('same-file') class SameFileController extends LocalBase {}",
+      '  return SameFileController;',
+      '}',
     ].join('\n'),
     // One class, two handlers on the line.
     'src/shared/two.ts': [
@@ -621,6 +662,28 @@ describe('NestJS routes inherited from a base file written on one line', () => {
       handledBy: ['PairBase.ping'],
       responseKeys: ['pairKey'],
     });
+  });
+
+  it('attributes a duplicate mount to the first own property in Nest prototype order', () => {
+    expect(route('/numbered/duplicate')).toEqual({
+      handledBy: ['NumberedBase.2'],
+      responseKeys: ['two'],
+    });
+  });
+
+  it('links each literal method to its own declaration when several classes use the key', () => {
+    expect(handlingMethods(result, '/local/winning')).toEqual(['LocalBase.2']);
+    expect(handlingMethods(result, '/direct/winning')).toEqual(['Direct.2']);
+  });
+
+  it('inherits only a module binding visible at the nested controller', () => {
+    expect(route('/api/own').handledBy).toEqual(['FactoryController.own']);
+    for (const url of ['/module/ping', '/nested/ping']) {
+      expect(route(url)).toEqual({ handledBy: ['PairBase.ping'], responseKeys: ['pairKey'] });
+    }
+    for (const url of ['/api/ping', '/same-file/read']) {
+      expect(route(url)).toEqual({ handledBy: [], responseKeys: 'no route' });
+    }
   });
 
   it('gives two inherited handlers on one line one payload each', () => {
