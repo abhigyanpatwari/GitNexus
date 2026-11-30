@@ -124,7 +124,7 @@ function escapedDecoratorOwner(tree: Parser.Tree, filePath: string): DecoratorOw
 }
 
 function decoratorOwner(tree: Parser.Tree, filePath: string, source: string): DecoratorOwner {
-  if (!source.includes('\\u')) {
+  if (!source.includes(String.raw`\u`)) {
     return (reference) => isModuleValueBinding(reference, filePath, standaloneOwnership);
   }
   let lookup: DecoratorOwner | undefined;
@@ -1351,8 +1351,14 @@ interface MethodRoutes {
 
 interface PrototypeMethod {
   member?: Parser.SyntaxNode;
-  decorators: Parser.SyntaxNode[];
+  mapping?: MethodMapping;
   redeclared: boolean;
+}
+
+interface MethodMapping {
+  decorator: Parser.SyntaxNode;
+  decoratorName: string;
+  httpMethod: string;
 }
 
 function prototypeName(name: Parser.SyntaxNode): string | null {
@@ -1361,11 +1367,16 @@ function prototypeName(name: Parser.SyntaxNode): string | null {
   return literalMethodName(name) ?? null;
 }
 
-function isRequestMapping(decorator: Parser.SyntaxNode): boolean {
-  return (
-    decorator.namedChild(0)?.type === 'call_expression' &&
-    NEST_METHOD_DECORATORS.has(decoratorName(decorator) ?? '')
-  );
+function methodMapping(decorators: Parser.SyntaxNode[]): MethodMapping | undefined {
+  // Legacy decorators run bottom to top. The first request mapping in source
+  // writes Nest's final method and path, even when its path cannot be read.
+  for (const decorator of decorators) {
+    if (decorator.namedChild(0)?.type !== 'call_expression') continue;
+    const name = decoratorName(decorator);
+    if (name === null) continue;
+    const httpMethod = NEST_METHOD_DECORATORS.get(name);
+    if (httpMethod !== undefined) return { decorator, decoratorName: name, httpMethod };
+  }
 }
 
 /** Legacy request decorators attach metadata to the final prototype descriptor. */
@@ -1379,17 +1390,15 @@ function recordPrototypeMethod(
   const name = member.childForFieldName('name');
   const key = (name && prototypeName(name)) ?? member.id;
   const previous = methods.get(key);
-  const decorators = modifier === undefined ? [...pending, ...leadingDecorators(member)] : [];
+  const mapping =
+    modifier === undefined ? methodMapping([...pending, ...leadingDecorators(member)]) : undefined;
   // TypeScript's legacy __decorate applies the earlier decorator to the final
   // prototype descriptor. Nest therefore serves the later method's body under
   // the earlier path, unless a later request decorator replaces that metadata.
   methods.set(key, {
     member: modifier === undefined ? member : undefined,
     redeclared: previous !== undefined,
-    decorators:
-      previous?.decorators.length && !decorators.some(isRequestMapping)
-        ? previous.decorators
-        : decorators,
+    mapping: mapping ?? previous?.mapping,
   });
 }
 
@@ -1433,8 +1442,8 @@ function* decoratedMethods(body: Parser.SyntaxNode) {
     // absorbed onto the method after it.
     pending.length = 0;
   }
-  for (const { member, decorators, redeclared } of prototypeOrder(methods)) {
-    if (member && decorators.length) yield { member, decorators, redeclared };
+  for (const { member, mapping, redeclared } of prototypeOrder(methods)) {
+    if (member && mapping) yield { member, mapping, redeclared };
   }
 }
 
@@ -1452,20 +1461,6 @@ function* prototypeOrder(methods: ReadonlyMap<string | number, PrototypeMethod>)
   }
   yield* Object.values(indices);
   yield* others;
-}
-
-function* methodMounts(decorators: Parser.SyntaxNode[]) {
-  for (const decorator of decorators) {
-    const name = decoratorName(decorator);
-    if (name === null) continue;
-    const httpMethod = NEST_METHOD_DECORATORS.get(name);
-    if (httpMethod === undefined) continue;
-    // A pathless method mounts the controller root. Its nonempty spelling
-    // keeps handler resolution active for that route.
-    for (const path of decoratorLiteralPaths(decorator) ?? []) {
-      yield { httpMethod, decoratorName: name, routePath: path || '/' };
-    }
-  }
 }
 
 interface HandlerDeclaration {
@@ -1507,7 +1502,7 @@ function collectClassRoutes(
 }
 
 function collectMethodRoutes(
-  { member, decorators, redeclared }: Required<PrototypeMethod>,
+  { member, mapping, redeclared }: Required<PrototypeMethod>,
   { filePath, prefix, lineOffset, expression }: ClassRouteContext,
   out: ExtractedDecoratorRoute[],
   inherited?: InheritedMethods,
@@ -1521,9 +1516,12 @@ function collectMethodRoutes(
   const firstRoute = out.length;
   let range: Range | undefined;
   const rangeOf = () => (range ??= methodRange(member, lineOffset));
-  for (const mount of methodMounts(decorators)) {
+  for (const path of decoratorLiteralPaths(mapping.decorator) ?? []) {
     const route: ExtractedDecoratorRoute = {
-      ...mount,
+      httpMethod: mapping.httpMethod,
+      decoratorName: mapping.decoratorName,
+      // A pathless method mounts the controller root.
+      routePath: path || '/',
       filePath,
       lineNumber: member.startPosition.row + 1 + lineOffset,
       prefix,
