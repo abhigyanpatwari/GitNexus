@@ -186,6 +186,54 @@ describe('resolveRouteHandlerSymbols — decorator routes', () => {
       expect(out.has(GET_ORDERS)).toBe(false);
     });
 
+    it('reads each same-name declaration once across many hits and misses', () => {
+      const model = createSemanticModel();
+      const starts: Starts = {};
+      const routes: ExtractedDecoratorRoute[] = [];
+      const count = 64;
+      for (let index = 0; index < count; index++) {
+        const id = 'method:owner' + index;
+        starts[id] = [0, index];
+        model.symbols.add(BASE, 'list', id, 'Method');
+        routes.push({ ...startingAt(1, index), routePath: '/hit/' + index });
+        routes.push({ ...startingAt(2, index), routePath: '/miss/' + index });
+      }
+      let lines = 0;
+      let columns = 0;
+      const out = resolveRouteHandlerSymbols(model, [], routes, {
+        ...context(starts),
+        nodeStartLine: (id) => {
+          lines++;
+          return starts[id]?.[0];
+        },
+        nodeStartColumn: (id) => {
+          columns++;
+          return starts[id]?.[1];
+        },
+      });
+      expect(out.size).toBe(count);
+      for (let index = 0; index < count; index++) {
+        expect(out.get('GET /hit/' + index)).toBe('method:owner' + index);
+      }
+      expect(lines).toBeLessThanOrEqual(count);
+      expect(columns).toBeLessThanOrEqual(count);
+    });
+
+    it('reads changed graph positions again on the next resolution', () => {
+      const model = modelWithBothClasses();
+      const route = startingAt(5, 2);
+      expect(
+        resolveRouteHandlerSymbols(model, [], [route], context(TWO_CLASSES)).get(GET_ORDERS),
+      ).toBe('method:CrudController.list');
+      const moved = {
+        'method:CrudController.list': [11, 2],
+        'method:OtherBase.list': [4, 2],
+      } satisfies Starts;
+      expect(resolveRouteHandlerSymbols(model, [], [route], context(moved)).get(GET_ORDERS)).toBe(
+        'method:OtherBase.list',
+      );
+    });
+
     it('stamps nothing when both methods start at the named position', () => {
       const out = resolveRouteHandlerSymbols(
         modelWithBothClasses(),
