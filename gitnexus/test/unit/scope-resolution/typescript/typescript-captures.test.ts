@@ -496,6 +496,28 @@ describe('emitTsScopeCaptures — references', () => {
     expect(m!['@reference.receiver'].text).toBe('obj');
   });
 
+  it.each([
+    'svc!',
+    '(svc)',
+    '(svc)!',
+    '((svc)!)',
+    '(/* leading */ svc)',
+    '(svc! /* trailing */)',
+    '((((svc))))',
+    '((((/* checked */ svc)!)))',
+  ])('captures the name and original range of the receiver in %s.run()', (expression) => {
+    const call = findMatch(`${expression}.run();`, (tags) =>
+      tags.includes('@reference.call.member'),
+    );
+    expect(call).toMatchObject({
+      '@reference.name': { text: 'run' },
+      '@reference.receiver': {
+        text: 'svc',
+        range: { startLine: 1, startCol: 0, endLine: 1, endCol: expression.length },
+      },
+    });
+  });
+
   it('captures `this.method()` — this is a named node, receiver captured via (_)', () => {
     // C#'s query needs explicit "this" / "base" patterns because those
     // tokens are anonymous; TS's (this) is a NAMED node, so the (_)
