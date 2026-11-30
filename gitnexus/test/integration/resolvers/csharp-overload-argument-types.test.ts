@@ -14,7 +14,9 @@ import { getRelationships, useFixture } from './helpers.js';
 import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../../src/config/supported-languages.js';
 
-const TARGETS = `namespace Fx;
+const TARGETS = `using System.Collections.Generic;
+
+namespace Fx;
 
 public class LogA { }
 public class ListB { }
@@ -136,6 +138,18 @@ public static class QualifiedOnly
     public static int Pick(Right.Item i) => 0;
     public static int Pick(LogA a) => 1;
 }
+
+public static class Generic
+{
+    public static int Pick(List<ListB> items) => 0;
+    public static int Pick(object o) => 1;
+}
+
+public static class GenericMatch
+{
+    public static int Pick(List<LogA> logs) => 0;
+    public static int Pick(string s) => 1;
+}
 `;
 
 const ITEMS = `namespace Left { public class Item { } }
@@ -227,6 +241,10 @@ public static class Callers
     // an argument erased to \`Item\` would rank as Fx.Item and pick Pick(Item, long).
     public static int CallQualifiedNew() => QualifiedNew.Pick(new Right.Item(), 5);
     public static int CallQualifiedOnly() => QualifiedOnly.Pick(new Right.Item());
+
+    // List<LogA> does not convert to List<ListB>; C# picks Pick(object).
+    public static int CallGenericMismatch() => Generic.Pick(new List<LogA>());
+    public static int CallGenericMatch() => GenericMatch.Pick(new List<LogA>());
 }
 
 public class Fields
@@ -293,6 +311,12 @@ const ROWS: readonly Row[] = [
     source: 'CallQualifiedOnly',
     member: 'Pick',
     targets: ['Method:Targets.cs:QualifiedOnly.Pick#1~Right.Item'],
+  },
+  { source: 'CallGenericMismatch', member: 'Pick', targets: [] },
+  {
+    source: 'CallGenericMatch',
+    member: 'Pick',
+    targets: ['Method:Targets.cs:GenericMatch.Pick#1~List<LogA>'],
   },
 ];
 

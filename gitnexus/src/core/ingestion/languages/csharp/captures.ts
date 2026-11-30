@@ -27,6 +27,7 @@ import { splitUsingDirective } from './import-decomposer.js';
 import { isCsharpReservedTypeKeyword } from './identifiers.js';
 import { csharpNullableConstraints } from './nullable-heritage.js';
 import { computeCsharpArityMetadata } from './arity-metadata.js';
+import { renderCsharpHeritageType } from './heritage-type-shape.js';
 import { synthesizeCsharpReceiverBinding } from './receiver-binding.js';
 import { getCsharpParser, getCsharpScopeQuery } from './query.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
@@ -616,9 +617,10 @@ function inferArgType(argNode: SyntaxNode): string {
 
 const ARGUMENT_MODES: ReadonlySet<string> = new Set(['ref', 'out', 'in']);
 
-const QUALIFIED_TYPE_NAMES: ReadonlySet<string> = new Set([
+const SPELLED_TYPE_NAMES: ReadonlySet<string> = new Set([
   'qualified_name',
   'alias_qualified_name',
+  'generic_name',
 ]);
 
 function inferExpressionType(expr: SyntaxNode): string {
@@ -646,10 +648,13 @@ function inferExpressionType(expr: SyntaxNode): string {
       if (typeNode.type === 'predefined_type') {
         return UNTYPED_VARIABLE_SPELLINGS.has(typeNode.text) ? '' : typeNode.text;
       }
-      // `new Right.Item()` keeps its qualifier: the erased `Item` would match
-      // an `Item` parameter that names a different type. Ranking compares it
-      // with the declared parameter spelling (`Right.Item`).
-      if (QUALIFIED_TYPE_NAMES.has(typeNode.type)) return typeNode.text.replaceAll(/\s/g, '');
+      // `new Right.Item()` and `new List<A>()` keep their qualifier and type
+      // arguments: erased to `Item` or `List`, they would match an `Item` or
+      // `List<B>` parameter of a different type. They are spelled like the
+      // declared parameter types that ranking compares them with.
+      if (SPELLED_TYPE_NAMES.has(typeNode.type)) {
+        return renderCsharpHeritageType(typeNode.text) ?? '';
+      }
       return csharpTypeSpelling(typeNode);
     }
     default:
