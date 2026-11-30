@@ -12,7 +12,7 @@
  * not make a same-named object key in another file ambiguous.
  */
 import { describe, it, expect } from 'vitest';
-import { getRelationships, useFixture } from './helpers.js';
+import { getNodesByLabelFull, getRelationships, useFixture } from './helpers.js';
 
 type Edge = ReturnType<typeof getRelationships>[number];
 const edge = (e: Edge) => `${e.source} → ${e.targetFilePath}:${e.target}`;
@@ -63,7 +63,10 @@ describe('TypeScript enum members (#4216)', () => {
         n.properties.filePath === 'filter.ts' &&
         n.properties.name === 'eq',
     );
-    expect(member?.properties).toMatchObject({ isStatic: true, isReadonly: true });
+    expect(member?.properties).toMatchObject({
+      isStatic: true,
+      isReadonly: true,
+    });
   });
 
   it('does not link a call on an enum-typed value to an enum member', () => {
@@ -146,8 +149,78 @@ describe('TypeScript static and enum members through a chained receiver (#4216)'
   });
 });
 
+describe('TypeScript same-spelling fields and literal enum keys', () => {
+  const result = useFixture('typescript-literal-enum-fields', {
+    'cfg.ts': `export class Cfg {
+  static count() { return 0; }
+  count = 1;
+}
+export enum Mode { 'quoted-key' = 1, "dot.key" = 2, "auto-key" }
+`,
+    'use.ts': `import { Cfg, Mode } from './cfg';
+export class Holder { cfg: Cfg = new Cfg(); }
+export function readCount(h: Holder) { return h.cfg.count; }
+export function writeCount(h: Holder) { h.cfg.count = 3; }
+export function directRead(c: Cfg) { return c.count; }
+export function reboundRead(h: Holder) { const c = h.cfg; return c.count; }
+export function callCount() { return Cfg.count(); }
+export function readQuoted() { return Mode["quoted-key"]; }
+export function readDot() { return Mode["dot.key"]; }
+export function readAuto() { return Mode["auto-key"]; }
+export function dynamic(key: keyof typeof Mode) { return Mode[key]; }
+`,
+  });
+
+  it('reads and writes the instance field beside a same-named static method', () => {
+    const accesses = getRelationships(result(), 'ACCESSES')
+      .filter((e) => e.targetFilePath === 'cfg.ts' && e.target === 'count')
+      .map((e) => [e.source, e.targetLabel]);
+    expect(accesses).toEqual(
+      expect.arrayContaining([
+        ['readCount', 'Property'],
+        ['writeCount', 'Property'],
+        ['directRead', 'Property'],
+        ['reboundRead', 'Property'],
+      ]),
+    );
+    expect(getRelationships(result(), 'CALLS')).toContainEqual(
+      expect.objectContaining({
+        source: 'callCount',
+        target: 'count',
+        targetLabel: 'Method',
+      }),
+    );
+  });
+
+  it('stores semantic enum keys and static readonly metadata for literal declarations', () => {
+    const members = getRelationships(result(), 'HAS_PROPERTY').filter((e) => e.source === 'Mode');
+    expect(members.map((e) => e.target).sort()).toEqual(['auto-key', 'dot.key', 'quoted-key']);
+    for (const member of members) {
+      expect(result().graph.getNode(member.rel.targetId)?.properties).toMatchObject({
+        isStatic: true,
+        isReadonly: true,
+      });
+    }
+  });
+
+  it('links bracket reads to the exact enum properties and leaves dynamic keys unbound', () => {
+    const accesses = getRelationships(result(), 'ACCESSES');
+    for (const [source, target] of [
+      ['readQuoted', 'quoted-key'],
+      ['readDot', 'dot.key'],
+      ['readAuto', 'auto-key'],
+    ]) {
+      expect(
+        accesses.filter((e) => e.source === source).map((e) => [e.target, e.targetLabel]),
+      ).toEqual([[target, 'Property']]);
+    }
+    expect(accesses.filter((e) => e.source === 'dynamic')).toEqual([]);
+  });
+});
+
+const script = (body: string) => `<script lang="ts">\n${body}export default {};\n</script>\n`;
+
 describe('Vue enum members and the unique-name property fallback (#4216)', () => {
-  const script = (body: string) => `<script lang="ts">\n${body}export default {};\n</script>\n`;
   const result = useFixture('vue-enum-members', {
     'src/Mode.vue': script("export enum Mode { Off = 'off', Lvl = 'lvl' }\n"),
     'src/Cfg.vue': script('export const cfg = { Lvl: 2 };\n'),
@@ -165,5 +238,60 @@ describe('Vue enum members and the unique-name property fallback (#4216)', () =>
 
   it('keeps the fallback to an object key that an enum member shares a name with', () => {
     expect(accesses()).toContain('readLvl → src/Cfg.vue:Lvl');
+    expect(
+      getRelationships(result(), 'ACCESSES').find((e) => e.source === 'readLvl')?.rel.reason,
+    ).toContain('(ranked)');
+  });
+});
+
+describe('Vue property fallback across languages', () => {
+  const result = useFixture('vue-property-tier-across-languages', {
+    'src/Attrs.vue': script('export const attrs = { sharedLabel: 1, localOnly: 0 };\n'),
+    'src/Use.vue': script(
+      'export function readShared(value) { return value.sharedLabel; }\n' +
+        'export function readLocal(value) { return value.localOnly; }\n',
+    ),
+    'src/foreign.js': 'export const foreign = { sharedLabel: 2 };\n',
+  });
+
+  it('records a language-filtered match as ranked and a sole workspace property as unique', () => {
+    const definitions = getNodesByLabelFull(result(), 'Property')
+      .filter((node) => node.name === 'sharedLabel')
+      .map((node) => node.properties.filePath)
+      .sort();
+    expect(definitions).toEqual(['src/Attrs.vue', 'src/foreign.js']);
+    const accesses = getRelationships(result(), 'ACCESSES');
+    const targets = (source: string) =>
+      accesses
+        .filter((edge) => edge.source === source)
+        .map((edge) => [edge.targetFilePath, edge.target, edge.rel.reason]);
+    expect(targets('readShared')).toEqual([
+      ['src/Attrs.vue', 'sharedLabel', 'scope-resolution: unique-name property (ranked): read'],
+    ]);
+    expect(targets('readLocal')).toEqual([
+      [
+        'src/Attrs.vue',
+        'localOnly',
+        'scope-resolution: unique-name property (workspace-unique): read',
+      ],
+    ]);
+  });
+});
+
+describe('Vue property fallback keeps the evidence of each reader', () => {
+  const local = (fn: string) =>
+    script(
+      `export const cfg = { sharedCandidate: 1 };\nexport function ${fn}(obj) { return obj.sharedCandidate; }\n`,
+    );
+  const result = useFixture('vue-file-specific-property-candidate', {
+    'src/First.vue': local('firstReader'),
+    'src/Second.vue': local('secondReader'),
+  });
+  it('narrows identical names to the definition in each reader file', () => {
+    const accesses = getRelationships(result(), 'ACCESSES').map(edge);
+    expect(accesses).toContain('firstReader → src/First.vue:sharedCandidate');
+    expect(accesses).toContain('secondReader → src/Second.vue:sharedCandidate');
+    expect(accesses).not.toContain('firstReader → src/Second.vue:sharedCandidate');
+    expect(accesses).not.toContain('secondReader → src/First.vue:sharedCandidate');
   });
 });
