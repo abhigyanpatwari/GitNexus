@@ -1,0 +1,171 @@
+import { afterEach, describe, expect, it } from 'vitest';
+import type { ParsedFile } from 'gitnexus-shared';
+import { emitKotlinScopeCaptures } from '../../../src/core/ingestion/languages/kotlin/captures.js';
+import {
+  applyKotlinCaptureSideChannel,
+  collectKotlinCaptureSideChannel,
+} from '../../../src/core/ingestion/languages/kotlin/capture-side-channel.js';
+import {
+  getKotlinClassifierEntries,
+  setKotlinClassifierEntries,
+} from '../../../src/core/ingestion/languages/kotlin/classifier-factories.js';
+import { getRelationships, useFixture } from './helpers.js';
+
+describe('Kotlin package-star functions beside closer classifiers', () => {
+  const provider = 'src/main/kotlin/factories/Provider.kt';
+  const caller = 'src/main/kotlin/app/Caller.kt';
+  const fixture = useFixture('kotlin-star-call-local-classifier', {
+    [provider]: `package factories
+fun Token(size: Int): String = "token:$size"
+fun Marker(size: Int): String = "marker:$size"
+fun Prefer(size: Int): String = "star:$size"
+fun PreferDefault(size: Int): String = "star-default:$size"
+fun shout(size: Int): String = "star shout:$size"
+fun Dual(left: Int, right: Int): String = "$left:$right"
+fun Other(size: Int): String = "other:$size"
+fun Many(left: Int, right: Int): String = "star-many"
+fun Secondary(left: Int, right: Int): String = "second:$left:$right"
+fun Make(size: Int): String = "make:$size"
+fun Assigned(size: Int): String = "assigned:$size"
+`,
+    [caller]: `package app
+import factories.*
+class Token
+interface Marker
+class Prefer(val size: Int)
+class PreferDefault(val size: Int = 7)
+fun shout(size: Int): String = "local:$size"
+fun tokenDefault(): Token = Token()
+fun tokenFactory(): String = Token(1)
+fun markerFactory(): String = Marker(2)
+fun preferConstructor(): Prefer = Prefer(3)
+fun preferDefault(): PreferDefault = PreferDefault(4)
+fun preferEmptyDefault(): PreferDefault = PreferDefault()
+fun localCallable(): String = shout(5)
+class Dual(val count: Int)
+class Many(vararg val counts: Int)
+class Secondary { constructor(size: Int) }
+fun interface Make { fun evaluate(size: Int): Int }
+class Assigned { companion object { operator fun invoke(size: Int): Int = size } }
+fun twoArities(): String { val ctor = Dual(1); return Dual(ctor.count, 2) }
+fun siblingFactory() = Other(3)
+fun keepVararg() = Many(4, 5)
+fun secondaryFactory() = Secondary(6, 7)
+fun keepSecondary() = Secondary(8)
+fun keepSam() = Make { it }
+fun keepInvoke() = Assigned(9)
+class Host { fun Marker(size: Int): String = "member:$size"; fun useMember() = Marker(10) }
+`,
+    'src/main/kotlin/app/Neighbor.kt': `package app
+interface Other
+`,
+  });
+
+  it('uses the imported function only after excluding higher-priority constructors and callables', () => {
+    const calls = getRelationships(fixture(), 'CALLS').filter(
+      (edge) => edge.sourceFilePath === caller,
+    );
+    // Each caller/file pair distinguishes the imported function from a class,
+    // its companion's invoke, and a same-named local or member function.
+    expect(
+      calls
+        .filter((edge) => edge.targetFilePath === provider)
+        .map((edge) => [edge.source, edge.target])
+        .sort(),
+    ).toEqual([
+      ['markerFactory', 'Marker'],
+      ['secondaryFactory', 'Secondary'],
+      ['siblingFactory', 'Other'],
+      ['tokenFactory', 'Token'],
+      ['twoArities', 'Dual'],
+    ]);
+    expect(
+      calls
+        .filter(
+          (edge) =>
+            edge.targetFilePath === caller && ['localCallable', 'useMember'].includes(edge.source),
+        )
+        .map((edge) => [edge.source, edge.target])
+        .sort(),
+    ).toEqual([
+      ['localCallable', 'shout'],
+      ['useMember', 'Marker'],
+    ]);
+  });
+});
+
+describe('Kotlin package-star factory overloads', () => {
+  const first = 'src/main/kotlin/one/Factories.kt';
+  const other = 'src/main/kotlin/two/Factories.kt';
+  const caller = 'src/main/kotlin/app/Overloads.kt';
+  const fixture = useFixture('kotlin-star-classifier-overloads', {
+    [first]: `package one
+fun Factory(size: Int) = size
+fun Same(size: Int) = size
+fun Unmatched(size: Int) = size`,
+    [other]: `package two
+fun Factory(left: Int, right: Int) = left + right
+fun Same(size: Int) = size`,
+    [caller]: `package app
+import one.*
+import two.*
+interface Factory
+interface Same
+interface Unmatched
+fun pickOne() = Factory(1)
+fun pickTwo() = Factory(1, 2)
+fun ambiguous() = Same(1)
+fun noMatch() = Unmatched(1, 2)`,
+  });
+
+  it('selects each applicable star overload and refuses ambiguous or inapplicable factories', () => {
+    const calls = getRelationships(fixture(), 'CALLS').filter(
+      (edge) => edge.sourceFilePath === caller,
+    );
+    expect(calls.map((edge) => [edge.source, edge.target, edge.targetFilePath]).sort()).toEqual([
+      ['pickOne', 'Factory', first],
+      ['pickTwo', 'Factory', other],
+    ]);
+  });
+});
+
+describe('Kotlin classifier worker facts', () => {
+  const file = 'src/main/kotlin/app/ClassifierShapes.kt';
+  afterEach(() => setKotlinClassifierEntries(file, []));
+
+  it('preserves constructor alternatives across serialization and drops proof missing from an older carrier', () => {
+    const source = [
+      'interface Marker',
+      'fun interface Mapper { fun map(value: Int): String }',
+      'class Empty',
+      'class Fixed(val value: Int, val optional: String = "")',
+      'class Many(val first: String, vararg val values: Int)',
+      'class Secondary { constructor(a: Int, b: Int) {} ; constructor(a: String) {} }',
+      'class WithCompanion { companion object { operator fun invoke(value: Int): Int = value } }',
+      'abstract class Parent',
+    ].join('\n');
+    emitKotlinScopeCaptures(source, file);
+    const payload = JSON.parse(JSON.stringify(collectKotlinCaptureSideChannel(file)));
+    setKotlinClassifierEntries(file, []);
+    applyKotlinCaptureSideChannel({ filePath: file, captureSideChannel: payload } as ParsedFile);
+    const byLine = Object.fromEntries(
+      getKotlinClassifierEntries(file).map(([position, shapes]) => [
+        position.split(':')[0],
+        shapes,
+      ]),
+    );
+    expect(byLine).toEqual({
+      1: [],
+      3: [{ min: 0, max: 0 }],
+      4: [{ min: 1, max: 2 }],
+      5: [{ min: 1 }],
+      6: [
+        { min: 2, max: 2 },
+        { min: 1, max: 1 },
+      ],
+    });
+    delete payload.classifiers;
+    applyKotlinCaptureSideChannel({ filePath: file, captureSideChannel: payload } as ParsedFile);
+    expect(getKotlinClassifierEntries(file)).toEqual([]);
+  });
+});
