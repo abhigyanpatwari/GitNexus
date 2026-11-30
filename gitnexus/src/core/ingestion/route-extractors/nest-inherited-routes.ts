@@ -54,6 +54,8 @@ export interface NestClassFacts {
   readonly name?: string;
   /** Names the module exports it under; `default` for a default export. */
   readonly exportedAs: readonly string[];
+  /** A directly exported immutable class expression; its name is a lexical binding. */
+  readonly constExpression?: boolean;
   readonly base?: NestBaseRef;
   /**
    * Method and accessor names on its prototype, which hide a base handler of
@@ -66,6 +68,8 @@ export interface NestClassFacts {
 /** A controller whose chain of same-file base classes ends at an import. */
 export interface NestOpenController {
   readonly prefix: string;
+  /** The unresolved extends reference is nested and could shadow an exported const. */
+  readonly nested?: boolean;
   /** Line of the class name, 1-based. */
   readonly lineNumber: number;
   /** Names declared by the controller and the same-file classes already walked. */
@@ -201,6 +205,7 @@ function addInheritedRoutes(
 
   let base = followBase(lookup, filePath, controller.base);
   while (base !== undefined && !walked.has(base.facts)) {
+    if (walked.size === 0 && controller.nested && base.facts.constExpression) break;
     walked.add(base.facts);
     const inherited = base.facts.routes.filter((route) => !redeclared.has(route.handlerName));
     for (const route of inherited) {
