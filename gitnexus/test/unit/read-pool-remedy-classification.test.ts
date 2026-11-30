@@ -212,6 +212,32 @@ describe('reader buffer-pool remedy keeps the error class', () => {
     expect(otherClasses(err)).toEqual(noOtherClass);
   });
 
+  it.each([123, { toString: () => 'database file with a different version' }])(
+    'uses the normal pool diagnostic when an Error message is malformed (%s)',
+    async (message) => {
+      const native = new Error();
+      Object.defineProperty(native, 'message', { value: message });
+      createDb.mockImplementationOnce(() => {
+        throw native;
+      });
+
+      await expect(initLbug('malformed-open', dbPath)).rejects.toThrow(
+        /LadybugDB unavailable for malformed-open/,
+      );
+      expect(createDb).toHaveBeenCalledTimes(1);
+    },
+  );
+
+  it('preserves a settled reader-open error with a string message', async () => {
+    const native = keepPoolErrorAsIs(new Error(ENGINE_TEXT));
+    createDb.mockImplementationOnce(() => {
+      throw native;
+    });
+
+    await expect(initLbug('settled-open', dbPath)).rejects.toBe(native);
+    expect(createDb).toHaveBeenCalledTimes(1);
+  });
+
   it.each(['Could not set lock', 'corrupted wal', 'database file with a different version'])(
     'does not use a plain object message to classify an open failure: %s',
     async (message) => {

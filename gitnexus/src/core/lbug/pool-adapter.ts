@@ -1033,8 +1033,8 @@ async function doInitLbug(
           err instanceof Error ? err : new Error(thrownMessage(err), { cause: err });
         throw keepPoolErrorAsIs(reservedError);
       }
-      const { engine, diagnostic } = pooledOpenErrorText(err);
-      const lastError = err instanceof Error ? err : new Error(engine, { cause: err });
+      const { engine, diagnostic, nativeError } = pooledOpenErrorText(err);
+      const lastError = nativeError ?? new Error(engine, { cause: err });
 
       // Not retryable: the on-disk file's storage version doesn't change
       // on its own. Fail immediately with an actionable message.
