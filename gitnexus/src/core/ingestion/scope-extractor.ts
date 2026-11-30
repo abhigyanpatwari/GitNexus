@@ -728,7 +728,17 @@ function variadicParameterCapture(
 ): Pick<SymbolDefinition, 'variadicParameter'> {
   const index = parseIntCapture(match['@declaration.variadic-index']);
   const name = match['@declaration.variadic-name']?.text;
-  return index !== undefined && name ? { variadicParameter: { index, name } } : {};
+  if (index === undefined || !name) return {};
+  const requiredAfter = parseJsonStringArrayCapture(match['@declaration.required-after-vararg']);
+  const trailingLambdaName = match['@declaration.trailing-lambda-name']?.text;
+  return {
+    variadicParameter: {
+      index,
+      name,
+      ...(requiredAfter && { requiredAfter }),
+      ...(trailingLambdaName && { trailingLambdaName }),
+    },
+  };
 }
 
 function buildDefFromDeclarationMatch(
@@ -1389,6 +1399,26 @@ function typeBindingStrength(source: TypeRef['source']): number {
 
 // ─── Pass 5: collect reference sites ───────────────────────────────────────
 
+function argumentBindingCapture(
+  match: CaptureMatch,
+): Pick<ReferenceSite, 'namedArguments' | 'hasTrailingLambda' | 'spreadArguments'> {
+  const namedArguments = parseJsonStringArrayCapture(match['@reference.named-arguments']);
+  const spreadCount = parseIntCapture(match['@reference.spread-count']);
+  return {
+    ...(namedArguments && { namedArguments }),
+    ...(match['@reference.trailing-lambda'] && { hasTrailingLambda: true }),
+    ...(spreadCount
+      ? {
+          spreadArguments: {
+            count: spreadCount,
+            firstPositional: parseIntCapture(match['@reference.first-positional-spread']),
+            names: parseJsonStringArrayCapture(match['@reference.named-spreads']),
+          },
+        }
+      : {}),
+  };
+}
+
 function pass5CollectReferences(
   matches: readonly CaptureMatch[],
   positionIndex: ReturnType<typeof buildPositionIndex>,
@@ -1430,7 +1460,6 @@ function pass5CollectReferences(
         : undefined;
     const explicitReceiver = extractExplicitReceiver(match);
     const arity = extractArity(match);
-    const spreadCount = parseIntCapture(match['@reference.spread-count']);
     const argumentTypes = extractArgumentTypes(match);
     const argumentTypeClasses = parseJsonParameterTypeClassesCapture(
       match['@reference.parameter-type-classes'],
@@ -1496,15 +1525,7 @@ function pass5CollectReferences(
       ...(callForm !== undefined ? { callForm } : {}),
       ...(explicitReceiver !== undefined ? { explicitReceiver } : {}),
       ...(arity !== undefined ? { arity } : {}),
-      ...(spreadCount
-        ? {
-            spreadArguments: {
-              count: spreadCount,
-              firstPositional: parseIntCapture(match['@reference.first-positional-spread']),
-              names: parseJsonStringArrayCapture(match['@reference.named-spreads']),
-            },
-          }
-        : {}),
+      ...argumentBindingCapture(match),
       ...(argumentTypes !== undefined ? { argumentTypes } : {}),
       ...(argumentTypeClasses !== undefined ? { argumentTypeClasses } : {}),
       ...(receiverChain !== undefined ? { receiverChain } : {}),
@@ -2034,6 +2055,10 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@reference.named-spreads',
   '@declaration.variadic-index',
   '@declaration.variadic-name',
+  '@reference.named-arguments',
+  '@reference.trailing-lambda',
+  '@declaration.required-after-vararg',
+  '@declaration.trailing-lambda-name',
   '@reference.parameter-type-classes',
   '@declaration.parameter-count',
   '@declaration.required-parameter-count',
