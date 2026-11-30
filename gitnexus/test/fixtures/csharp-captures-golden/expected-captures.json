@@ -53,7 +53,7 @@
   },
   "csharp-async-binding/Program.cs": {
     "captureGroups": 38,
-    "digest": "94eff00461058673913be978bc34f6afacc6ae5fc00dc4e40fe5579963bc6245"
+    "digest": "fbcab45f5c9d8381abee1f5bb5db56d6d40a24fe7bd29c4281a626a5a29ca75c"
   },
   "csharp-async-binding/User.cs": {
     "captureGroups": 9,
@@ -65,7 +65,7 @@
   },
   "csharp-call-result-binding/App.cs": {
     "captureGroups": 29,
-    "digest": "90cf80e48027f116ea15c5405b5724eff6a2c30c03c0a23cf0efcd302b8516a9"
+    "digest": "abf92db5153bdf1e3040fb6626034ae7458fec0eaac96145fc3e0c1a3322029c"
   },
   "csharp-calls/Services/UserService.cs": {
     "captureGroups": 11,
@@ -189,7 +189,7 @@
   },
   "csharp-generic-type-refs/Program.cs": {
     "captureGroups": 25,
-    "digest": "63ab1991baaacb5509e2db7a9f140ba7de36ff8f2955bfa685f64adf516fe849"
+    "digest": "e9ed833e1eba74023f53ca137abb81cf1257eb4e11dc7dc2e73ba8c8c8f3971b"
   },
   "csharp-global-namespace-precedence/Audit/Checker.cs": {
     "captureGroups": 12,
@@ -453,7 +453,7 @@
   },
   "csharp-overload-dispatch/SqlRepository.cs": {
     "captureGroups": 26,
-    "digest": "31c667138dfe7cb38c8954c5a036d2c2de50933aca6b73a1383132dbced40c3b"
+    "digest": "a92cb41a8d78145f6da4211f5d30a5aabdba25924ef17915bf9c2eb2f43f5064"
   },
   "csharp-overload-interface/App/Caller.cs": {
     "captureGroups": 15,
@@ -613,7 +613,7 @@
   },
   "csharp-return-type/Models/User.cs": {
     "captureGroups": 25,
-    "digest": "e020f06c4d79be4bd08111b68a44eee0948ca461712524543f7dae3687486ceb"
+    "digest": "71e10fcbbdd1141cfda6fd012c6963098736606f499526f9920a51d4877d1f3c"
   },
   "csharp-return-type/Services/App.cs": {
     "captureGroups": 16,
@@ -621,7 +621,7 @@
   },
   "csharp-same-arity-cross-file/App.cs": {
     "captureGroups": 49,
-    "digest": "899ca0e32e844b1d347eb0e7558da99644892dc894fcf7e3f632071bbd9cfcd7"
+    "digest": "8c4e154ea51acd38622d7ede72d04eb6187202cdda6e98f64e309c8ed2a14139"
   },
   "csharp-same-arity-cross-file/DbLookup.cs": {
     "captureGroups": 16,

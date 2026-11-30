@@ -60,6 +60,10 @@ import type {
  *   - 1 = promotion (e.g. char→int, bool→int in C++)
  *   - 2 = standard conversion (e.g. int→double)
  *   - Infinity = incompatible types
+ *   - undefined = a non-identity conversion whose viability and rank are
+ *     unknown (e.g. between two user types without a hierarchy). Such a
+ *     candidate is never pruned as incompatible and never dominates another;
+ *     it loses only to a fully ranked candidate with an exact match in that slot.
  *
  * Each language provides its own implementation. The function operates
  * on normalized type strings (output of the language's type normalizer).
@@ -69,7 +73,7 @@ export type ConversionRankFn = (
   paramType: string,
   argTypeClass?: ParameterTypeClass,
   paramTypeClass?: ParameterTypeClass,
-) => number;
+) => number | undefined;
 
 /**
  * Optional hook bundle for narrowing extension points. Threaded in
@@ -325,6 +329,10 @@ function isPointerShape(typeClass: ParameterTypeClass): boolean {
  *
  * Candidates with at least one `Infinity`-ranked slot (incompatible
  * type) are excluded before pairwise comparison begins.
+ *
+ * A slot ranked `undefined` is a non-identity conversion of unknown rank
+ * and viability. Its candidate is kept but cannot dominate, and another
+ * candidate dominates it only with an exact (rank 0) match in that slot.
  */
 function rankByConversion(
   candidates: readonly SymbolDefinition[],
@@ -333,11 +341,12 @@ function rankByConversion(
   argTypeClasses?: readonly ParameterTypeClass[],
 ): readonly SymbolDefinition[] {
   // Step 1: compute per-slot ranks and exclude non-viable candidates.
-  const viable: Array<{ def: SymbolDefinition; ranks: number[] }> = [];
+  const viable: Array<{ def: SymbolDefinition; ranks: Array<number | undefined> }> = [];
+  let anyUnranked = false;
   for (const d of candidates) {
     const params = d.parameterTypes;
     if (params === undefined) continue;
-    const ranks: number[] = [];
+    const ranks: Array<number | undefined> = [];
     let ok = true;
     for (let i = 0; i < argTypes.length; i++) {
       const paramType = parameterTypeAt(params, i);
@@ -355,6 +364,11 @@ function rankByConversion(
         argTypeClasses?.[i],
         parameterTypeClassAt(d.parameterTypeClasses, i),
       );
+      if (r === undefined) {
+        anyUnranked = true;
+        ranks.push(undefined);
+        continue;
+      }
       if (!isFinite(r)) {
         ok = false;
         break;
@@ -368,22 +382,55 @@ function rankByConversion(
 
   // Step 2: pairwise dominance — remove candidates dominated by any other.
   const dominated = new Set<number>();
-  for (let i = 0; i < viable.length; i++) {
+  if (anyUnranked) {
+    for (let i = 0; i < viable.length; i++) {
+      for (let j = 0; j < viable.length; j++) {
+        if (i !== j && dominatesWithUnranked(viable[i].ranks, viable[j].ranks)) dominated.add(j);
+      }
+    }
+    return viable.filter((_, idx) => !dominated.has(idx)).map((v) => v.def);
+  }
+  const ranked = viable as Array<{ def: SymbolDefinition; ranks: number[] }>;
+  for (let i = 0; i < ranked.length; i++) {
     if (dominated.has(i)) continue;
-    for (let j = i + 1; j < viable.length; j++) {
+    for (let j = i + 1; j < ranked.length; j++) {
       if (dominated.has(j)) continue;
-      const cmp = pairwiseCompare(viable[i].ranks, viable[j].ranks);
+      const cmp = pairwiseCompare(ranked[i].ranks, ranked[j].ranks);
       if (cmp < 0)
         dominated.add(j); // i dominates j
       else if (cmp > 0) dominated.add(i); // j dominates i
     }
   }
-  return viable.filter((_, idx) => !dominated.has(idx)).map((v) => v.def);
+  return ranked.filter((_, idx) => !dominated.has(idx)).map((v) => v.def);
+}
+
+/** `a` dominates `b` when every slot of `a` is ranked, no slot is worse, and
+ * one is better. An unranked slot of `b` is a non-identity conversion, so only
+ * an exact match in `a` is known to be at least as good there. */
+function dominatesWithUnranked(
+  a: readonly (number | undefined)[],
+  b: readonly (number | undefined)[],
+): boolean {
+  let better = false;
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const ai = a[i];
+    const bi = b[i];
+    if (ai === undefined) return false;
+    if (bi === undefined) {
+      if (ai !== 0) return false;
+      better = true;
+    } else if (ai > bi) return false;
+    else if (ai < bi) better = true;
+  }
+  return better;
 }
 
 function parameterTypeAt(params: readonly string[], argIndex: number): string | undefined {
   if (argIndex < params.length) return params[argIndex];
-  return params[params.length - 1] === '...' ? '...' : undefined;
+  // A trailing variadic marker (`...`, C# `params`) covers every extra argument.
+  const last = params[params.length - 1];
+  return last === '...' || last === 'params' ? last : undefined;
 }
 
 function parameterTypeClassAt(

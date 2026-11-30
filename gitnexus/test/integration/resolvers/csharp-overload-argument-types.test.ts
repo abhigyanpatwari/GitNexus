@@ -1,0 +1,158 @@
+/**
+ * C# overloads chosen from typed identifier arguments (#4312).
+ *
+ * `SameArity.Project(log, 5)` has two same-arity overloads. Before #4312 the
+ * identifier `log` was untyped and `5` (an `int`) matched neither `ulong tick`
+ * exactly, so the call kept both candidates and emitted no CALLS edge. An
+ * identifier argument now takes its parameter or local type, and C#
+ * conversion ranking accepts `5` → `ulong`.
+ *
+ * Calls whose winner cannot be proven stay unresolved instead of guessing.
+ */
+import { describe, it, expect } from 'vitest';
+import { getRelationships, useFixture } from './helpers.js';
+import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
+import { SupportedLanguages } from '../../../src/config/supported-languages.js';
+
+const TARGETS = `namespace Fx;
+
+public class LogA { }
+public class ListB { }
+public class Base { }
+public class Derived : Base { }
+public class Other { }
+
+public static class SameArity
+{
+    public static int Project(LogA? log, ulong tick, int stale = 1) => 0;
+    public static int Project(ListB? items, ulong tick, int stale = 1) => 1;
+}
+
+public static class Single
+{
+    public static int Project(LogA? log, ulong tick, int stale = 1) => 0;
+}
+
+public static class DistinctArity
+{
+    public static int Project(LogA? log) => 0;
+    public static int Project(ListB? items, ulong tick) => 1;
+}
+
+public static class Width
+{
+    public static int Take(int value) => 0;
+    public static int Take(long value) => 1;
+}
+
+public static class Narrow
+{
+    public static int Take(ulong value) => 0;
+    public static int Take(long value) => 1;
+}
+
+public static class Pair
+{
+    public static int Take(Base b, long x) => 0;
+    public static int Take(Other o, int x) => 1;
+}
+`;
+
+const CALLERS = `using System.Collections.Generic;
+
+namespace Fx;
+
+public static class Callers
+{
+    public static int CallSameArity(LogA log) => SameArity.Project(log, 5);
+    public static int CallSingle(LogA log) => Single.Project(log, 5);
+    public static int CallDistinctArity(LogA log) => DistinctArity.Project(log);
+
+    public static int CallLocal()
+    {
+        ListB items = new ListB();
+        return SameArity.Project(items, 5);
+    }
+
+    public static int CallVar()
+    {
+        var items = new ListB();
+        return SameArity.Project(items, 5);
+    }
+
+    public static void CallForeach(List<LogA> logs)
+    {
+        foreach (LogA entry in logs) SameArity.Project(entry, 5);
+    }
+
+    public static int CallLocalFunction(ListB items)
+    {
+        int Inner() => SameArity.Project(items, 5);
+        return Inner();
+    }
+
+    // \`5L\` is a long; before #4312 every integer literal was typed int.
+    public static int CallLongLiteral() => Width.Take(5L);
+    // Too large for int, so the literal is a long.
+    public static int CallWideLiteral() => Width.Take(3000000000);
+
+    // An int variable does not convert to ulong (only a constant does), so
+    // the variable stays untyped and the call is not resolved to Take(ulong).
+    public static int CallIntVariable()
+    {
+        int n = 5;
+        return Narrow.Take(n);
+    }
+
+    // Derived converts to Base but not to Other. Without a type hierarchy
+    // neither class conversion is known, so the better int slot of
+    // Take(Other, int) must not win. Before #4312 it did, on the int slot alone.
+    public static int CallUnknownConversion(Derived d) => Pair.Take(d, 5);
+}
+`;
+
+const SAME_LOG = 'Method:Targets.cs:SameArity.Project#3~LogA?,ulong,int';
+const SAME_LIST = 'Method:Targets.cs:SameArity.Project#3~ListB?,ulong,int';
+
+interface Row {
+  readonly source: string;
+  readonly member: string;
+  /** Every CALLS target id of `member` from `source`, sorted. Empty = no edge. */
+  readonly targets: readonly string[];
+}
+
+const ROWS: readonly Row[] = [
+  { source: 'CallSameArity', member: 'Project', targets: [SAME_LOG] },
+  { source: 'CallSingle', member: 'Project', targets: ['Method:Targets.cs:Single.Project#3'] },
+  {
+    source: 'CallDistinctArity',
+    member: 'Project',
+    targets: ['Method:Targets.cs:DistinctArity.Project#1'],
+  },
+  { source: 'CallLocal', member: 'Project', targets: [SAME_LIST] },
+  { source: 'CallVar', member: 'Project', targets: [SAME_LIST] },
+  { source: 'CallForeach', member: 'Project', targets: [SAME_LOG] },
+  { source: 'Inner', member: 'Project', targets: [SAME_LIST] },
+  { source: 'CallLongLiteral', member: 'Take', targets: ['Method:Targets.cs:Width.Take#1~long'] },
+  { source: 'CallWideLiteral', member: 'Take', targets: ['Method:Targets.cs:Width.Take#1~long'] },
+  { source: 'CallIntVariable', member: 'Take', targets: [] },
+  { source: 'CallUnknownConversion', member: 'Take', targets: [] },
+];
+
+describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(
+  'C# overload selection from argument types (#4312)',
+  () => {
+    const result = useFixture('csharp-overload-argument-types', {
+      'Targets.cs': TARGETS,
+      'Callers.cs': CALLERS,
+    });
+
+    it.each(ROWS)('$member called from $source reaches $targets', ({ source, member, targets }) => {
+      const reached = getRelationships(result(), 'CALLS')
+        .filter((edge) => edge.source === source && edge.target === member)
+        .map((edge) => edge.rel.targetId)
+        .sort();
+      expect(reached).toEqual(targets);
+    });
+  },
+);

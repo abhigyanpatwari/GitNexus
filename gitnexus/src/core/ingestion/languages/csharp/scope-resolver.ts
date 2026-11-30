@@ -46,6 +46,7 @@ import { populateCsharpNamespaceSiblings } from './namespace-siblings.js';
 import { loadCsharpResolutionConfig, type CsharpResolutionConfig } from './resolution-config.js';
 import { unwrapCsharpElementType } from './accessor-unwrap.js';
 import { emitRazorViewComponentEdges } from './razor-view-components.js';
+import { csharpConversionRank } from './conversion-rank.js';
 
 const declarationImports = new WeakMap<
   readonly ParsedFile[],
@@ -191,6 +192,10 @@ const csharpScopeResolver: ScopeResolver = {
   // to the value / key element type. Other languages use method-call
   // syntax for the same access and leave this hook undefined.
   elementTypeOf: unwrapCsharpElementType,
+
+  // Rank implicit conversions so a typed argument picks its overload when no
+  // candidate matches every slot exactly (`Project(log, 5)` → `ulong tick`).
+  conversionRankFn: csharpConversionRank,
 
   // C# matches legacy DAG by collapsing member-call CALLS edges to
   // `(caller, target)` — multiple `g.Greet(...)` sites from Main

@@ -30,6 +30,7 @@ import { computeCsharpArityMetadata } from './arity-metadata.js';
 import { synthesizeCsharpReceiverBinding } from './receiver-binding.js';
 import { getCsharpParser, getCsharpScopeQuery } from './query.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
+import { extractSimpleTypeName } from '../../type-extractors/shared.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
@@ -598,18 +599,30 @@ function synthesizePrimaryConstructor(typeNode: SyntaxNode): CaptureMatch | null
 
 type SyntaxNode = ReturnType<ReturnType<typeof getCsharpParser>['parse']>['rootNode'];
 
-/** Infer a C# argument's static type from literal / constructor
- *  patterns. Returns `''` when the arg has no statically-derivable
- *  type (e.g. identifier — would require full type inference). */
+/** Infer a C# argument's static type from literals, `new T(...)`, and
+ *  identifiers that name a parameter or explicitly typed local. Returns `''`
+ *  when the type is not derivable; consumers treat that as any-match.
+ *  Spellings match `computeCsharpArityMetadata`'s parameter spellings. */
 function inferArgType(argNode: SyntaxNode): string {
+  // A named argument (`tick: 5`) need not sit in its parameter's slot, and a
+  // `ref`/`out`/`in` argument matches a mode-prefixed parameter spelling.
+  if (argNode.childForFieldName('name') !== null) return '';
+  if (argNode.children.some((c) => !c.isNamed && ARGUMENT_MODES.has(c.type))) return '';
   // `argument > expression` — tree-sitter-c-sharp wraps the value.
   const expr = argNode.namedChild(0);
   if (expr === null) return '';
+  if (expr.type === 'identifier') return declaredIdentifierType(expr);
+  return inferExpressionType(expr);
+}
+
+const ARGUMENT_MODES: ReadonlySet<string> = new Set(['ref', 'out', 'in']);
+
+function inferExpressionType(expr: SyntaxNode): string {
   switch (expr.type) {
     case 'integer_literal':
-      return 'int';
+      return integerLiteralType(expr.text);
     case 'real_literal':
-      return 'double';
+      return realLiteralType(expr.text);
     case 'string_literal':
     case 'verbatim_string_literal':
     case 'interpolated_string_expression':
@@ -623,9 +636,182 @@ function inferArgType(argNode: SyntaxNode): string {
       return 'null';
     case 'object_creation_expression': {
       const typeNode = expr.childForFieldName('type');
-      return typeNode?.text ?? '';
+      if (typeNode === null || typeNode.type === 'predefined_type') return '';
+      return csharpTypeSpelling(typeNode);
     }
     default:
       return '';
   }
+}
+
+/** C# §6.4.5.3: an unsuffixed literal takes the first of int, uint, long,
+ *  ulong that holds its value; `U` and `L` suffixes narrow that list. */
+function integerLiteralType(text: string): string {
+  const match = /^(0[xX][0-9a-fA-F_]+|0[bB][01_]+|[0-9][0-9_]*)([uUlL]*)$/.exec(text);
+  if (match === null) return '';
+  let value: bigint;
+  try {
+    value = BigInt(match[1]!.replace(/_/g, ''));
+  } catch {
+    return '';
+  }
+  const order = INTEGER_LITERAL_TYPES.get(match[2]!.toLowerCase()) ?? [];
+  return order.find((type) => value <= INTEGER_MAX[type]!) ?? '';
+}
+
+const INTEGER_LITERAL_TYPES: ReadonlyMap<string, readonly string[]> = new Map([
+  ['', ['int', 'uint', 'long', 'ulong']],
+  ['u', ['uint', 'ulong']],
+  ['l', ['long', 'ulong']],
+  ['ul', ['ulong']],
+  ['lu', ['ulong']],
+]);
+
+const INTEGER_MAX: Readonly<Record<string, bigint>> = {
+  int: 0x7fffffffn,
+  uint: 0xffffffffn,
+  long: 0x7fffffffffffffffn,
+  ulong: 0xffffffffffffffffn,
+};
+
+function realLiteralType(text: string): string {
+  const suffix = text[text.length - 1]!.toLowerCase();
+  if (suffix === 'f') return 'float';
+  if (suffix === 'm') return 'decimal';
+  return 'double';
+}
+
+/** The parameter-side spelling: simple name, generics and nullability erased. */
+function csharpTypeSpelling(typeNode: SyntaxNode): string {
+  return extractSimpleTypeName(typeNode) ?? typeNode.text.trim();
+}
+
+/** A variable's declared type as an argument spelling. `int` and `long`
+ *  variables stay unknown: the constant conversions `csharpConversionRank`
+ *  grants their literals (`5` → `ulong`) do not apply to variables. */
+function variableTypeSpelling(
+  typeNode: SyntaxNode | null,
+  value: SyntaxNode | null = null,
+): string {
+  if (typeNode === null) return '';
+  const spelling =
+    typeNode.type === 'implicit_type'
+      ? // `var x = new T()` / `var s = "x"`; anything else needs inference.
+        value === null
+        ? ''
+        : inferExpressionType(value)
+      : csharpTypeSpelling(typeNode);
+  return UNTYPED_VARIABLE_SPELLINGS.has(spelling) ? '' : spelling;
+}
+
+const UNTYPED_VARIABLE_SPELLINGS: ReadonlySet<string> = new Set(['int', 'long', 'null', 'dynamic']);
+
+const CALLABLE_SCOPE_TYPES: ReadonlySet<string> = new Set([
+  'method_declaration',
+  'constructor_declaration',
+  'destructor_declaration',
+  'operator_declaration',
+  'conversion_operator_declaration',
+  'local_function_statement',
+  'lambda_expression',
+  'anonymous_method_expression',
+]);
+
+/** Callables that capture the names of the callable enclosing them. */
+const CAPTURING_SCOPE_TYPES: ReadonlySet<string> = new Set([
+  'local_function_statement',
+  'lambda_expression',
+  'anonymous_method_expression',
+]);
+
+/** Resolve an identifier argument to the type of the parameter or local it
+ *  names, walking outward through enclosing statements. Stops at the enclosing
+ *  member: fields and properties can be shadowed by locals this walk does not
+ *  model (pattern and `out` variables), while a parameter cannot (CS0136). */
+function declaredIdentifierType(identifier: SyntaxNode): string {
+  const name = identifier.text;
+  let child: SyntaxNode = identifier;
+  for (let node = identifier.parent; node !== null; child = node, node = node.parent) {
+    let found: string | undefined;
+    switch (node.type) {
+      case 'block':
+      case 'switch_section':
+        found = localTypeBefore(node, child, name);
+        break;
+      case 'using_statement':
+        found = declarationTypeOf(findNamedChild(node, 'variable_declaration'), name);
+        break;
+      case 'for_statement':
+        found = declarationTypeOf(node.childForFieldName('initializer'), name);
+        break;
+      case 'foreach_statement':
+        if (node.childForFieldName('left')?.text === name) {
+          found = variableTypeSpelling(node.childForFieldName('type'));
+        }
+        break;
+      case 'catch_clause': {
+        const declaration = findNamedChild(node, 'catch_declaration');
+        if (declaration?.childForFieldName('name')?.text === name) {
+          found = variableTypeSpelling(declaration.childForFieldName('type'));
+        }
+        break;
+      }
+      default:
+        if (CALLABLE_SCOPE_TYPES.has(node.type)) {
+          found = parameterTypeOf(node.childForFieldName('parameters'), name);
+          if (found === undefined && !CAPTURING_SCOPE_TYPES.has(node.type)) return '';
+        }
+    }
+    if (found !== undefined) return found;
+  }
+  return '';
+}
+
+/** A local declared by a statement of `scope` that precedes `use`. */
+function localTypeBefore(scope: SyntaxNode, use: SyntaxNode, name: string): string | undefined {
+  for (const statement of scope.namedChildren) {
+    if (statement === null || statement.startIndex >= use.startIndex) return undefined;
+    if (statement.type !== 'local_declaration_statement') continue;
+    const found = declarationTypeOf(findNamedChild(statement, 'variable_declaration'), name);
+    if (found !== undefined) return found;
+  }
+  return undefined;
+}
+
+function declarationTypeOf(declaration: SyntaxNode | null, name: string): string | undefined {
+  if (declaration === null || declaration.type !== 'variable_declaration') return undefined;
+  for (const declarator of declaration.namedChildren) {
+    if (declarator === null || declarator.type !== 'variable_declarator') continue;
+    const declared = declarator.childForFieldName('name');
+    if (declared === null || declared.text !== name) continue;
+    const value = declarator.lastNamedChild;
+    return variableTypeSpelling(
+      declaration.childForFieldName('type'),
+      value === null || value.id === declared.id ? null : value,
+    );
+  }
+  return undefined;
+}
+
+function parameterTypeOf(parameters: SyntaxNode | null, name: string): string | undefined {
+  if (parameters === null) return undefined;
+  // `x => ...` — a single implicitly typed parameter.
+  if (parameters.type === 'implicit_parameter' || parameters.type === 'identifier') {
+    return parameters.text === name ? '' : undefined;
+  }
+  for (const parameter of parameters.namedChildren) {
+    if (parameter === null) continue;
+    if (parameter.type === 'parameter') {
+      if (parameter.childForFieldName('name')?.text !== name) continue;
+      // A `ref`/`out`/`in` parameter is a reference whose spelling carries the
+      // mode; an untyped lambda parameter has no type node.
+      const byReference = parameter.namedChildren.some(
+        (c) => c !== null && c.type === 'modifier' && ARGUMENT_MODES.has(c.text),
+      );
+      return byReference ? '' : variableTypeSpelling(parameter.childForFieldName('type'));
+    }
+    // `params T[] name` sits bare in the parameter list.
+    if (parameter.type === 'identifier' && parameter.text === name) return '';
+  }
+  return undefined;
 }
