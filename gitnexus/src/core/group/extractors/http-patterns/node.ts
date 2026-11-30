@@ -37,7 +37,7 @@ import {
 import {
   extractNestInheritanceFacts,
   extractNestRoutes,
-} from '../../../ingestion/route-extractors/nest.js';
+} from '../../../ingestion/languages/typescript/nest.js';
 import {
   resolveNestInheritedRoutes,
   type NestInheritanceFacts,
