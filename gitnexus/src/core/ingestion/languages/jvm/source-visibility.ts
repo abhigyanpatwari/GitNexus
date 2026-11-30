@@ -5,7 +5,7 @@ export type JvmFunctionVisibility = 'public' | 'internal';
 // Conventional Kotlin Multiplatform source sets share declarations up this
 // hierarchy. A platform-specific declaration does not enter a sibling compilation.
 const platformChildren: Record<string, readonly string[]> = {
-  common: ['jvm', 'android', 'wasmWasi', 'web', 'native'],
+  common: ['android', 'wasmWasi', 'web', 'native'],
   web: ['js', 'wasmJs'],
   native: ['apple', 'androidNative', 'linux', 'mingw'],
   apple: ['ios', 'macos', 'tvos', 'watchos'],
@@ -31,6 +31,8 @@ const platformChildren: Record<string, readonly string[]> = {
 const sourceSetParents = new Map<string, readonly string[]>([
   ['commonMain', []],
   ['commonTest', ['commonMain']],
+  ['jvmMain', ['commonMain']],
+  ['jvmTest', ['jvmMain', 'commonTest']],
   ['androidDebug', ['androidMain']],
   ['androidRelease', ['androidMain']],
   ['androidUnitTest', ['androidMain', 'commonTest']],
