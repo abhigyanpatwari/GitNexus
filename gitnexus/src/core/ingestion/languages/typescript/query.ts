@@ -657,8 +657,11 @@ ${unboundCallableQuery('declaration.function')}
 (enum_body
   (property_identifier) @declaration.name @declaration.property)
 
+(enum_body
+  (string) @declaration.name @declaration.property @enum.member)
+
 (enum_assignment
-  name: (_) @declaration.name) @declaration.property
+  name: (_) @declaration.name) @declaration.property @enum.member
 
 ;; Declarations — parameter properties: \`constructor(public name: string)\`.
 ;; The accessibility_modifier presence distinguishes these from regular
@@ -1330,6 +1333,11 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 (member_expression
   object: (_) @reference.receiver
   property: (private_property_identifier) @reference.name) @reference.read.member
+
+;; A literal subscript names the same property as its declaration.
+(subscript_expression
+  object: (_) @reference.receiver
+  index: (string) @reference.name @reference.literal-key) @reference.read.member
 
 ;; References — value position (#2437): a function identifier assigned as an
 ;; object-literal property value (\`{ emitScopeCaptures: emitCppScopeCaptures }\`)
