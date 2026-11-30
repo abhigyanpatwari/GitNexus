@@ -20,6 +20,8 @@ import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
 import type { NodeLabel } from 'gitnexus-shared';
+import * as responseShapes from '../../src/core/ingestion/route-extractors/response-shapes.js';
+import * as middleware from '../../src/core/ingestion/route-extractors/middleware.js';
 import { routesPhase } from '../../src/core/ingestion/pipeline-phases/routes.js';
 import { routeNodeKey } from '../../src/core/ingestion/route-extractors/route-path.js';
 import { DATA_ROUTE_TABLE_SOURCE } from '../../src/core/ingestion/route-extractors/data-route-table.js';
@@ -292,6 +294,37 @@ describe('routes phase — response shape of a route inherited from another file
     }
   });
 
+  it('reads each body and its controller middleware once across repeated inherited routes', async () => {
+    const aliases = Array.from({ length: 16 }, (_, i) => ({
+      ...inherited('first', FIRST),
+      routePath: 'alias-' + i,
+    }));
+    const routes = [...aliases, inherited('second', SECOND)];
+    const shapeReads = vi.spyOn(responseShapes, 'extractResponseShapes');
+    const middlewareReads = vi.spyOn(middleware, 'extractMiddlewareChain');
+    const splits = vi.spyOn(String.prototype, 'split');
+    try {
+      const { graph } = await runRoutesPhase({
+        files,
+        routeHandlerSymbols: new Map(),
+        decoratorRoutes: routes,
+      });
+      expect(
+        splits.mock.contexts.filter((source) => String(source) === BASE_SOURCE).length,
+      ).toBeLessThanOrEqual(1);
+      expect(shapeReads.mock.calls.map(([body]) => body)).toEqual([FIRST, SECOND]);
+      expect(middlewareReads.mock.calls).toEqual([[TAGS_SOURCE]]);
+      expect(graph.getNode(routeId('alias-0'))?.properties.responseKeys).toEqual(['firstKey']);
+      expect(graph.getNode(routeId('alias-0'))?.properties.responseKeys).not.toBe(
+        graph.getNode(routeId('alias-1'))?.properties.responseKeys,
+      );
+    } finally {
+      splits.mockRestore();
+      middlewareReads.mockRestore();
+      shapeReads.mockRestore();
+    }
+  });
+
   it('gives each of two handlers on one line the keys of its own body', async () => {
     // No symbol is resolved here: the range alone says where each body is.
     const { graph } = await runRoutesPhase({
@@ -304,6 +337,22 @@ describe('routes phase — response shape of a route inherited from another file
       first: graph.getNode(routeId('first'))?.properties.responseKeys,
       second: graph.getNode(routeId('second'))?.properties.responseKeys,
     }).toEqual({ first: ['firstKey'], second: ['secondKey'] });
+  });
+
+  it('uses a direct handler range in its own file when the method symbol is unresolved', async () => {
+    const direct = (name: string, snippet: string) => ({
+      ...inherited(name, snippet),
+      filePath: BASE,
+      handlerFilePath: undefined,
+    });
+    const { graph } = await runRoutesPhase({
+      files,
+      routeHandlerSymbols: new Map(),
+      decoratorRoutes: [direct('first', FIRST), direct('second', SECOND)],
+    });
+    expect(graph.getNode(routeId('first'))?.properties.responseKeys).toEqual(['firstKey']);
+    expect(graph.getNode(routeId('second'))?.properties.responseKeys).toEqual(['secondKey']);
+    expect(handlesRouteSources(graph, routeId('first'))).toEqual([generateId('File', BASE)]);
   });
 
   it('records no response shape when the file of the base method cannot be read', async () => {
