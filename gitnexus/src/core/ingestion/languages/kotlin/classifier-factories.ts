@@ -1,0 +1,134 @@
+import type { BindingRef, Range, ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
+import { isClassLike, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { computeKotlinArityMetadata } from './arity-metadata.js';
+import { kotlinArityCompatibility } from './arity.js';
+
+type ConstructorArity = { readonly min: number; readonly max?: number };
+export type KotlinClassifierEntry = readonly [
+  position: string,
+  arities: readonly ConstructorArity[],
+];
+const classifiers = new Map<string, ReadonlyMap<string, readonly ConstructorArity[]>>();
+
+function captureKotlinClassifier(node: SyntaxNode): readonly ConstructorArity[] | undefined {
+  if (node.type !== 'class_declaration' || node.parent?.type !== 'source_file' || node.hasError)
+    return;
+  const body = node.namedChildren.find((child) => child.type === 'class_body');
+  // An object's invoke or a SAM constructor can make a classifier callable.
+  // A companion can also inherit an invoke overload that its source does not declare.
+  if (body?.namedChildren.some((child) => child.type === 'companion_object')) return;
+  const modifiers = node.namedChildren.find((child) => child.type === 'modifiers')?.text ?? '';
+  if (node.children.some((child) => child.type === 'interface')) {
+    return /\bfun\b/u.test(modifiers) || node.children.some((child) => child.type === 'fun')
+      ? undefined
+      : [];
+  }
+  if (/\b(?:abstract|sealed|annotation|enum)\b/u.test(modifiers)) return;
+  const primary = node.namedChildren.find((child) => child.type === 'primary_constructor');
+  const secondary =
+    body?.namedChildren.filter((child) => child.type === 'secondary_constructor') ?? [];
+  const arities: ConstructorArity[] = secondary.map((ctor) => {
+    const facts = computeKotlinArityMetadata(ctor);
+    return { min: facts.requiredParameterCount ?? 0, max: facts.parameterCount };
+  });
+  if (primary) {
+    const params = primary.namedChildren.filter((child) => child.type === 'class_parameter');
+    const variadic = (p: SyntaxNode) =>
+      p.namedChildren.some((child) => child.type === 'modifiers' && /\bvararg\b/u.test(child.text));
+    arities.push({
+      min: params.filter((p) => !variadic(p) && !p.children.some((child) => child.type === '='))
+        .length,
+      max: params.some(variadic) ? undefined : params.length,
+    });
+  } else if (!secondary.length) arities.push({ min: 0, max: 0 });
+  return arities;
+}
+
+export function collectKotlinClassifier(
+  entries: KotlinClassifierEntry[],
+  node: SyntaxNode | undefined,
+  range: Range | undefined,
+): void {
+  if (!node || !range) return;
+  const arities = captureKotlinClassifier(node);
+  if (arities !== undefined) entries.push([`${range.startLine}:${range.startCol}`, arities]);
+}
+
+export function setKotlinClassifierEntries(
+  file: string,
+  entries: readonly KotlinClassifierEntry[],
+): void {
+  if (entries.length) classifiers.set(file, new Map(entries));
+  else classifiers.delete(file);
+}
+
+export function getKotlinClassifierEntries(file: string): KotlinClassifierEntry[] {
+  return [...(classifiers.get(file) ?? [])];
+}
+
+export function clearKotlinClassifierEntries(): void {
+  classifiers.clear();
+}
+
+function excludesCall(def: SymbolDefinition, site: ReferenceSite): boolean {
+  const arity = site.arity;
+  if (!isClassLike(def.type) || !def.nameRange || arity === undefined) return false;
+  const shapes = classifiers
+    .get(def.filePath)
+    ?.get(`${def.nameRange.startLine}:${def.nameRange.startCol}`);
+  return (
+    shapes !== undefined &&
+    shapes.every(
+      ({ min, max }) =>
+        arity < min || (max !== undefined && (site.spreadArguments !== undefined || arity > max)),
+    )
+  );
+}
+
+type FileFactories = Map<string, Map<string, BindingRef[]>>;
+const factories = new WeakMap<ScopeResolutionIndexes, FileFactories>();
+
+/** Candidates below a classifier are visible only after that call's arguments rule it out. */
+export function startKotlinClassifierFactories(indexes: ScopeResolutionIndexes): FileFactories {
+  const files: FileFactories = new Map();
+  factories.set(indexes, files);
+  return files;
+}
+
+export const resolveKotlinClassifierFactory: ScopeResolver['resolveUnqualifiedCall'] = (
+  site,
+  scopes,
+) => {
+  const files = factories.get(scopes);
+  if (!files?.size) return;
+  const file = scopes.scopeTree.getScope(site.inScope)?.filePath;
+  const candidates = file === undefined ? undefined : files.get(file)?.get(site.name);
+  if (!candidates?.length) return;
+  const claim = lookupNameClaim(site.inScope, site.name, scopes, {
+    position: site.atRange,
+    purpose: 'value',
+    callee: true,
+  });
+  if (
+    claim.scope?.kind !== 'Module' ||
+    !claim.bindings.length ||
+    !claim.bindings.every((ref) => excludesCall(ref.def, site))
+  )
+    return;
+  const arity = (def: SymbolDefinition) => kotlinArityCompatibility(def, site);
+  const eligible = candidates.map((ref) => ref.def).filter((def) => arity(def) !== 'incompatible');
+  const narrowed = narrowOverloadCandidates(eligible, site.arity, site.argumentTypes, {
+    providerArity: arity,
+  });
+  if (narrowed.length === 1) return { kind: 'resolved', definition: narrowed[0] };
+  return {
+    kind: narrowed.length ? 'ambiguous' : 'inapplicable',
+    candidateIds: (narrowed.length ? narrowed : candidates.map((ref) => ref.def)).map(
+      (def) => def.nodeId,
+    ),
+  };
+};
