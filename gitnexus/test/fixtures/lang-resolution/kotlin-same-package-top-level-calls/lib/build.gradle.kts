@@ -4,6 +4,9 @@ plugins {
 }
 
 kotlin {
+    sourceSets.commonMain.dependencies {
+        implementation(project(":other"))
+    }
     jvm()
     androidTarget()
     iosArm64()
