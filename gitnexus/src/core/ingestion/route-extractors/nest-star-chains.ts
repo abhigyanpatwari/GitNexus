@@ -117,10 +117,253 @@ interface ProviderBatch {
   readonly byEntry: Map<string, NamedRequest[]>;
 }
 
+/** A forward search from an entry answers every name requested there. Share its
+ * cost across provider batches: mark up to one new entry for each reverse walk
+ * a batch would need. If some of its entries are still unmarked after all
+ * batches contribute, resolve that batch backwards from its providers. */
+function planForwardEntries(batches: Iterable<ProviderBatch>): Set<string> {
+  const entries = new Set<string>();
+  for (const batch of batches) {
+    let available = batch.providers.length;
+    for (const entry of batch.byEntry.keys()) {
+      if (entries.has(entry)) continue;
+      entries.add(entry);
+      if (--available === 0) break;
+    }
+  }
+  return entries;
+}
+
+interface StarParts {
+  local: Map<string, string[]>;
+  shared: Map<string, Set<string>>;
+}
+
+function openStarNames(
+  neededByFile: Map<string, Set<string>>,
+  file: string,
+  names: ReadonlySet<string>,
+  closed: ReadonlySet<string>,
+) {
+  let needed = neededByFile.get(file);
+  if (!needed) {
+    needed = new Set();
+    neededByFile.set(file, needed);
+  }
+  for (const name of names) if (!closed.has(name)) needed.add(name);
+}
+
+function blockLocalNames(
+  file: string,
+  names: ReadonlySet<string>,
+  bound: ReadonlySet<string>,
+  closed: Set<string>,
+  local: Map<string, string[]>,
+) {
+  const blocked: string[] = [];
+  for (const name of bound.size < names.size ? bound : names) {
+    if (!bound.has(name) || !names.has(name) || closed.has(name)) continue;
+    blocked.push(name);
+    closed.add(name);
+    append(local, name, file);
+  }
+  return blocked;
+}
+
+/** Distinct entries often feed the same star graph through private branches.
+ * Traverse the private forest once. Explicit bindings stop that name on the
+ * current path. At joins, collect the still-visible names and let the normal
+ * graph index answer each distinct (join, name) only once. */
+function privateStarParts(
+  entry: string,
+  names: ReadonlySet<string>,
+  outgoing: Edges,
+  joins: ReadonlySet<string>,
+  boundNames: BoundNames,
+): StarParts | undefined {
+  const local = new Map<string, string[]>();
+  const shared = new Map<string, Set<string>>();
+  const closed = new Set<string>();
+  const visited = new Set<string>();
+  const stack: { file: string; pop?: string[] }[] = [{ file: entry }];
+  let incidences = 0;
+  function visit(file: string): boolean {
+    if (file !== entry && joins.has(file)) {
+      // A very wide frontier can create a dense module/name product from a
+      // sparse query. Defer that entry to the ordinary provider-oriented index.
+      incidences += names.size;
+      if (incidences > 4 * (visited.size + names.size + (outgoing.get(entry)?.length ?? 0)))
+        return false;
+      openStarNames(shared, file, names, closed);
+      return true;
+    }
+    // Returning to the entry closes a private cycle. Its exports and exits were already visited.
+    if (visited.has(file)) return true;
+    visited.add(file);
+    const blocked = blockLocalNames(file, names, boundNames(file), closed, local);
+    stack.push({ file, pop: blocked });
+    if (closed.size < names.size) {
+      for (const next of outgoing.get(file) ?? []) stack.push({ file: next });
+    }
+    return true;
+  }
+  while (stack.length) {
+    const { file, pop } = stack.pop();
+    if (pop) {
+      for (const name of pop) closed.delete(name);
+      continue;
+    }
+    if (!visit(file)) return;
+  }
+  return { local, shared };
+}
+
+/** A join with competing providers is one shared ESM lookup. All its consumers
+ * reuse the binding comparison, including ambiguity between distinct origins. */
+function sharedSources(file: string, name: string, anchors: Anchors): readonly string[] {
+  const sources = anchors.get(file + '\0' + name);
+  return sources && sources.length < 2 ? sources : [file];
+}
+
+/** Resolve each shared piece once before folding it into its original query.
+ * Read every result from the same snapshot when entries also refer to one
+ * another. An unindexed piece remains an ordinary ESM lookup at its module. */
+function combineStarParts(parts: ReadonlyMap<string, StarPiece>, anchors: Anchors): void {
+  const answers = new Map<string, readonly string[]>();
+  for (const [key, { local, shared, name }] of parts) {
+    if (local.length === 0 && shared.length === 1) {
+      const [file] = shared;
+      answers.set(key, sharedSources(file, name, anchors));
+      continue;
+    }
+    const providers = new Set(local);
+    for (const file of shared) {
+      for (const root of sharedSources(file, name, anchors)) providers.add(root);
+    }
+    answers.set(key, [...providers]);
+  }
+  for (const [key, answer] of answers) anchors.set(key, answer);
+}
+
+type StarPiece = { local: string[]; shared: string[]; name: string };
+
+function sharedStarNames(
+  forest: StarParts,
+  indexed: Map<string, Set<string>>,
+  outgoing: Edges,
+  boundNames: BoundNames,
+) {
+  const pieces = new Map<string, string[]>();
+  for (const [file, wanted] of forest.shared) {
+    const bound = boundNames(file);
+    for (const name of wanted) {
+      if (bound.has(name)) append(forest.local, name, file);
+      else if (outgoing.has(file)) {
+        append(pieces, name, file);
+        recordStarName(indexed, file, name);
+      }
+    }
+  }
+  return pieces;
+}
+
+function addStarJoins(joins: Set<string>, incoming: Edges): void {
+  for (const [file, parents] of incoming) if (parents.length > 1) joins.add(file);
+}
+
+interface SharedStarSearch {
+  readonly joins: ReadonlySet<string>;
+  readonly processed: Set<string>;
+  readonly terminal: Map<string, Set<string>>;
+  readonly outgoing: Edges;
+  readonly boundNames: BoundNames;
+}
+
+function partitionStarDemands(requests: Requests, search: SharedStarSearch) {
+  const { joins, processed, terminal, outgoing, boundNames } = search;
+  const parts = new Map<string, StarPiece>();
+  const indexed = new Map<string, Set<string>>();
+  for (const [entry, names] of requests) {
+    // A cycle or a later request for the same join can use the general index.
+    const forest = processed.has(entry)
+      ? undefined
+      : privateStarParts(entry, names, outgoing, joins, boundNames);
+    processed.add(entry);
+    if (forest === undefined) {
+      for (const name of names) recordStarName(terminal, entry, name);
+      continue;
+    }
+    const pieces = sharedStarNames(forest, indexed, outgoing, boundNames);
+    for (const name of names) {
+      parts.set(entry + '\0' + name, {
+        name,
+        local: forest.local.get(name) ?? [],
+        shared: pieces.get(name) ?? [],
+      });
+    }
+  }
+  return { indexed, parts };
+}
+
+function recordStarName(groups: Map<string, Set<string>>, file: string, name: string): void {
+  const existing = groups.get(file);
+  if (existing) existing.add(name);
+  else groups.set(file, new Set([name]));
+}
+
 /** Share reverse walks among names with the same providers, or forward walks among names at one entry. */
 function indexUnambiguousStarBindings(modules: StarModules, requests: Requests, anchors: Anchors) {
   const demands = forwardSingleRequests(modules, requests, anchors);
-  const pending = groupSharedRequests(demands);
+  const multiple = new Map([...demands].filter(([, names]) => names.size > 1));
+  if (multiple.size <= 1) {
+    indexRequestedProviders(modules, multiple, anchors);
+    return;
+  }
+  const graph = starEdges(modules, true);
+  const joins = new Set(multiple.keys());
+  addStarJoins(joins, graph.incoming);
+  const terminal = new Map<string, Set<string>>();
+  const search = {
+    joins,
+    processed: new Set<string>(),
+    terminal,
+    outgoing: graph.outgoing,
+    boundNames: modules.boundNames,
+  };
+  let pending = multiple;
+  let size = requestCount(pending);
+  // A private region starts at a join and stops at every other join. Visit
+  // each region once and bound the number of (join, name) pairs materialized
+  // across layers before handing a wide frontier to the ordinary graph index.
+  let remaining = modules.files.size + size;
+  const layers: Map<string, StarPiece>[] = [];
+  while (pending.size > 1 && size <= remaining) {
+    remaining -= size;
+    const { indexed, parts } = partitionStarDemands(pending, search);
+    layers.push(parts);
+    pending = indexed;
+    size = requestCount(pending);
+  }
+  for (const [file, names] of pending) {
+    for (const name of names) recordStarName(terminal, file, name);
+  }
+  indexRequestedProviders(modules, terminal, anchors, graph);
+  for (let i = layers.length - 1; i >= 0; i--) combineStarParts(layers[i], anchors);
+}
+
+function requestCount(requests: Requests) {
+  let count = 0;
+  for (const names of requests.values()) count += names.size;
+  return count;
+}
+
+function indexRequestedProviders(
+  modules: StarModules,
+  requests: Requests,
+  anchors: Anchors,
+  graph?: ReturnType<typeof starEdges>,
+) {
+  const pending = groupRequestsByName(requests);
   if (!pending.size) return;
   const providers = findProviders(
     modules.files.keys(),
@@ -130,7 +373,7 @@ function indexUnambiguousStarBindings(modules: StarModules, requests: Requests, 
   const batches = batchProviderSets(pending, providers, anchors);
   const { forward, reverse } = partitionSearches(batches);
   if (!reverse.length && ![...forward.values()].some((group) => group.length > 1)) return;
-  const { outgoing, incoming } = starEdges(modules, reverse.length > 0);
+  const { outgoing, incoming } = graph ?? starEdges(modules, reverse.length > 0);
   for (const batch of reverse) indexReverseBatch(batch, incoming, anchors);
   for (const [entry, group] of forward) {
     if (group.length > 1) indexForwardEntry(entry, group, outgoing, modules.boundNames, anchors);
@@ -180,10 +423,9 @@ function forwardOneName(
   return [...next];
 }
 
-function groupSharedRequests(demands: Requests) {
+function groupRequestsByName(demands: Requests) {
   const pending = new Map<string, StarRequest[]>();
   for (const [entry, names] of demands) {
-    if (names.size < 2) continue;
     for (const name of names) append(pending, name, { key: entry + '\0' + name, entry });
   }
   return pending;
@@ -229,8 +471,9 @@ function batchProviderSets(
 function partitionSearches(batches: ReadonlyMap<string, ProviderBatch>) {
   const forward = new Map<string, NamedRequest[]>();
   const reverse: ProviderBatch[] = [];
+  const entries = planForwardEntries(batches.values());
   for (const batch of batches.values()) {
-    if (batch.providers.length < batch.byEntry.size) {
+    if ([...batch.byEntry.keys()].some((entry) => !entries.has(entry))) {
       reverse.push(batch);
       continue;
     }
