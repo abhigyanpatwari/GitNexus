@@ -1180,7 +1180,7 @@ export class WikiGenerator {
       for (const { slug } of [...leaves, ...parents]) occupied.add(`${slug}.md`);
 
       const addFiles = (tree: ModuleTreeNode[], files: string[]): ModuleTreeNode => {
-        let other = this.findModule(tree, 'Other');
+        let other = this.findNodeByName(tree, 'Other');
         if (!other) {
           let slug = 'other';
           let suffix = 2;
@@ -1196,7 +1196,7 @@ export class WikiGenerator {
         return leaf;
       };
 
-      const hadOther = this.findModule(moduleTree, 'Other') !== null;
+      const hadOther = this.findNodeByName(moduleTree, 'Other') !== null;
       const leaf = addFiles(moduleTree, newFiles);
       if (!hadOther) newOtherPage = path.join(this.wikiDir, `${leaf.slug}.md`);
       affectedModules.add(leaf.name);
@@ -1571,15 +1571,18 @@ export class WikiGenerator {
    * module a page name that does not come from its name.
    */
   private findModule(tree: ModuleTreeNode[], name: string): ModuleTreeNode | null {
-    const byName = (nodes: ModuleTreeNode[]): ModuleTreeNode | null => {
-      for (const node of nodes) {
-        if (node.name === name) return node;
-        const found = byName(node.children ?? []);
+    return this.findNodeByName(tree, name) ?? this.findNodeBySlug(tree, this.slugify(name));
+  }
+
+  private findNodeByName(tree: ModuleTreeNode[], name: string): ModuleTreeNode | null {
+    for (const node of tree) {
+      if (node.name === name) return node;
+      if (node.children) {
+        const found = this.findNodeByName(node.children, name);
         if (found) return found;
       }
-      return null;
-    };
-    return byName(tree) ?? this.findNodeBySlug(tree, this.slugify(name));
+    }
+    return null;
   }
 
   private findNodeBySlug(tree: ModuleTreeNode[], slug: string): ModuleTreeNode | null {

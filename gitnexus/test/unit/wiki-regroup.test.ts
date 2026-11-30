@@ -566,6 +566,29 @@ describe('wiki runs that group the files again', () => {
     expect((await savedTree()).at(-1)?.files).toEqual(['api/health.ts']);
   });
 
+  it('keeps a reviewed module with the other slug separate from the catch-all', async () => {
+    await generate(API, { Platform: API });
+    const [platform] = await savedTree();
+    platform.slug = 'other';
+    await fs.writeFile(path.join(wikiPath, 'module_tree.json'), JSON.stringify([platform]));
+    await run({ force: true });
+    const platformPage = await page('other');
+    requests = [];
+
+    await commit('jobs/new.ts');
+    await run();
+
+    expect(requests).toEqual(['Other', 'overview']);
+    expect(prompts.get('Other')).toContain('--- jobs/new.ts ---');
+    expect(await page('other')).toBe(platformPage);
+    expect(await pages()).toContain('other-2.md');
+    expect((await meta()).moduleFiles).toEqual({ Platform: API, Other: ['jobs/new.ts'] });
+    expect(await savedTree()).toEqual([
+      platform,
+      { name: 'Other', slug: 'other-2', files: ['jobs/new.ts'] },
+    ]);
+  });
+
   it('retries a new catch-all page without overwriting an existing page', async () => {
     await generate(API, { Api: API });
     await fs.writeFile(path.join(wikiPath, 'other.md'), 'Existing page');

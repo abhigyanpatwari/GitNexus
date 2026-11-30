@@ -354,19 +354,19 @@ describe('incremental wiki update of a module with sub-modules', () => {
     expect(await page('shop')).toContain('Commerce page, revision 3.');
   });
 
-  it('still finds a renamed module by the page name it kept', async () => {
-    // The catch-all module renamed on --review: new files are still listed as Other.
+  it('resolves an existing file recorded under its module’s old name', async () => {
     await regenerateWith((tree) => {
       tree[1] = { name: 'Misc', slug: 'other', files: ['notes.ts'] };
     });
-    await fs.writeFile(path.join(repoPath, 'todo.ts'), 'export const todo = 1;\n');
-    vi.mocked(getAllFiles).mockResolvedValue(['billing.ts', 'shipping.ts', 'notes.ts', 'todo.ts']);
-    git('add', 'todo.ts');
-    git('-c', 'user.name=Wiki Test', '-c', 'user.email=wiki@example.test', 'commit', '-qm', 'add');
+    const metaPath = path.join(wikiPath, 'meta.json');
+    const meta = JSON.parse(await fs.readFile(metaPath, 'utf8'));
+    meta.moduleFiles.Other = meta.moduleFiles.Misc;
+    delete meta.moduleFiles.Misc;
+    await fs.writeFile(metaPath, JSON.stringify(meta));
+    await commitChange('notes.ts');
 
     expect(await run()).toEqual({ pagesGenerated: 2, mode: 'incremental', failedModules: [] });
-
     expect(requests.map((r) => r.page)).toEqual(['Misc', 'overview']);
-    expect(requests[0].prompt).toContain('--- todo.ts ---');
+    expect(requests[0].prompt).toContain('--- notes.ts ---');
   });
 });
