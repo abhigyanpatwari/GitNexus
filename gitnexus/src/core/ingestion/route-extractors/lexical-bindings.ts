@@ -1,7 +1,11 @@
 import type Parser from 'tree-sitter';
 import { buildPositionIndex, buildScopeTree, lookupLexicalName } from 'gitnexus-shared';
 import type { NameClaimResult, ParsedFile, ParsedImport } from 'gitnexus-shared';
-import { FUNCTION_NODE_TYPES } from '../languages/typescript/captures.js';
+import { emitJsScopeCaptures } from '../languages/javascript/captures.js';
+import { jsCachedTreeMatchesGrammar } from '../languages/javascript/query.js';
+import { emitTsScopeCaptures, FUNCTION_NODE_TYPES } from '../languages/typescript/captures.js';
+import { tsCachedTreeMatchesGrammar } from '../languages/typescript/query.js';
+import { extract as extractScopes } from '../scope-extractor.js';
 
 type Node = Parser.SyntaxNode;
 export interface LexicalBindings {
@@ -9,6 +13,38 @@ export interface LexicalBindings {
   bindingId(node: Node, name?: string, atUse?: boolean): string | undefined;
   isGlobal(node: Node, name: string): boolean;
   ambiguous(bindingId: string): boolean;
+}
+
+// The pipeline builds this scope view before extracting decorators. A standalone
+// AST consumer can request the same value-name claims without a ParsedFile.
+const ownersByTree = new WeakMap<Parser.Tree, LexicalBindings['ownership'] | null>();
+
+function standaloneOwnership(tree: Parser.Tree, filePath: string): LexicalBindings['ownership'] {
+  const source = tree.rootNode.text;
+  const scriptLanguage = tsCachedTreeMatchesGrammar(tree, 'file.tsx') ? 'tsx' : 'ts';
+  const captures = jsCachedTreeMatchesGrammar(tree)
+    ? emitJsScopeCaptures(source, filePath, tree)
+    : emitTsScopeCaptures(source, filePath, tree, { scriptLanguage });
+  // The JS/TS captures already carry the declaring scope and name space of
+  // each runtime name claim. This lookup needs no type or call interpretation.
+  const parsed = extractScopes(captures, filePath, {});
+  return createLexicalBindings(parsed, 0, tree.rootNode).ownership;
+}
+
+/** Whether a bare value reference reaches a declaration or import in the module. */
+export function isModuleValueBinding(reference: Node, filePath: string): boolean {
+  const tree = reference.tree;
+  let ownership = ownersByTree.get(tree);
+  if (ownership === undefined) {
+    try {
+      ownership = standaloneOwnership(tree, filePath);
+    } catch {
+      // An incomplete scope tree cannot establish the identity of this value.
+      ownersByTree.set(tree, null);
+      return false;
+    }
+  }
+  return ownership?.(reference, reference.text, true)?.scope?.kind === 'Module';
 }
 
 /** Callable boundaries: the TypeScript function scopes, which cover JavaScript's. */
@@ -270,6 +306,7 @@ export function createLexicalBindings(
       if (id && (parameterNames.has(declaration.text) || uses.has(id))) ambiguous.add(id);
     }
   }
+  ownersByTree.set(rootNode.tree, ownership);
   return {
     ownership,
     bindingId,
