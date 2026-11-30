@@ -1260,10 +1260,26 @@ export function reindexCheckoutKey(value: string): string {
   return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
 }
 
-// Match the stable UTF-16 path order used for registry IDs. The reindex endpoint
-// needs this order even for a one-row response, so avoid repeated whole-path comparisons.
+type ReindexSortRow = { entry: DiscoveredRegistryEntry; key: Buffer };
+
+function groupReindexPathBytes(rows: ReindexSortRow[], offset: number) {
+  const buckets = new Map<number, ReindexSortRow[]>();
+  for (const row of rows) {
+    const digit = row.key[offset] ?? -1;
+    const bucket = buckets.get(digit);
+    if (bucket) bucket.push(row);
+    else buckets.set(digit, [row]);
+  }
+  return buckets;
+}
+
+// Big-endian UTF-16 bytes preserve JavaScript's path order, including surrogate
+// pairs, without repeatedly comparing whole paths to assign registry IDs.
 function orderReindexRegistrations(entries: DiscoveredRegistryEntry[]): DiscoveredRegistryEntry[] {
-  const keyed = entries.map((entry) => ({ entry, path: path.resolve(entry.path) }));
+  const keyed = entries.map<ReindexSortRow>((entry) => ({
+    entry,
+    key: Buffer.from(path.resolve(entry.path), 'utf16le').swap16(),
+  }));
   const ordered: DiscoveredRegistryEntry[] = [];
   const stack = [{ rows: keyed, byte: 0 }];
   while (stack.length) {
@@ -1272,15 +1288,7 @@ function orderReindexRegistrations(entries: DiscoveredRegistryEntry[]): Discover
       for (const row of rows) ordered.push(row.entry);
       continue;
     }
-    const buckets = new Map<number, typeof keyed>();
-    for (const row of rows) {
-      const position = Math.floor(byte / 2);
-      const code = row.path.charCodeAt(position);
-      const digit = position === row.path.length ? -1 : byte % 2 ? code & 255 : code >>> 8;
-      const bucket = buckets.get(digit);
-      if (bucket) bucket.push(row);
-      else buckets.set(digit, [row]);
-    }
+    const buckets = groupReindexPathBytes(rows, byte);
     // At most 256 byte values and one end marker. Pop the smallest first.
     for (const digit of [...buckets.keys()].sort((a, b) => b - a)) {
       stack.push({ rows: buckets.get(digit)!, byte: digit < 0 ? -1 : byte + 1 });
