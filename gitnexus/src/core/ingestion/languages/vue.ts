@@ -26,6 +26,7 @@ import { typescriptFieldExtractor } from '../field-extractors/typescript.js';
 import {
   BUILT_INS as TS_BUILT_INS,
   EXTERNAL_RECEIVER_NAMES as TS_EXTERNAL_RECEIVER_NAMES,
+  typescriptProvider,
 } from './typescript.js';
 import { createVariableExtractor } from '../variable-extractors/generic.js';
 import { typescriptVariableConfig } from '../variable-extractors/configs/typescript-javascript.js';
@@ -45,6 +46,7 @@ import { emitVueScopeCaptures } from './vue/captures.js';
 import { getTsParser } from './typescript/query.js';
 import { createTypeScriptCfgVisitor } from '../cfg/visitors/typescript.js';
 import { vueRenameProvider } from './vue/rename.js';
+import { extractVueScript } from '../vue-sfc-extractor.js';
 
 const VUE_SPECIFIC_BUILT_INS = [
   'ref',
@@ -85,15 +87,18 @@ const vueClassExtractor = createTsJsClassExtractor(vueClassConfig);
 export const vueProvider = defineLanguage({
   id: SupportedLanguages.Vue,
   rename: vueRenameProvider,
+  referenceSourceText: (sourceText) => extractVueScript(sourceText)?.scriptContent,
   extensions: ['.vue'],
   entryPointPatterns: [],
   astFrameworkPatterns: [],
   treeSitterQueries: TYPESCRIPT_QUERIES,
+  mroStrategy: typescriptProvider.mroStrategy,
   typeConfig: typescriptConfig,
   exportChecker: tsExportChecker,
   callExtractor: createCallExtractor(typescriptCallConfig),
   fieldExtractor: typescriptFieldExtractor,
   variableExtractor: createVariableExtractor(typescriptVariableConfig),
+  shouldSkipDefinitionCapture: typescriptProvider.shouldSkipDefinitionCapture,
   classExtractor: vueClassExtractor,
   resolveContainerTypeOwner: resolveTsJsContainerTypeOwner,
   builtInNames: VUE_BUILT_INS,

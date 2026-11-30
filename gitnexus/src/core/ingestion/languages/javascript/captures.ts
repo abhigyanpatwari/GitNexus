@@ -22,16 +22,20 @@
  *      story one level down — it is the only way JavaScript can declare a
  *      field's type at all — and emits `@type-binding.class-field` (#2833).
  *
- *   4. **Shared synthesis passes** — destructuring, for-of map-tuple, and
- *      instanceof narrowing passes are duplicated from `typescript/captures.ts`
- *      (they are pure AST operations with no grammar-specific logic).
+ *   4. **Shared synthesis passes** — Map tuple slots and instanceof guards use
+ *      the same capture rules as TypeScript.
  *
  * Derives captures from its inputs and records CommonJS classification for
  * immediate side-channel collection. Performs no I/O.
  */
 
-import { recordCommonJsModuleKind } from '../typescript/module-kind.js';
+import { setTreeParseContext } from '../../file-parse-context.js';
+import {
+  recordCommonJsModuleKind,
+  recordConditionalEsmExports,
+} from '../typescript/module-kind.js';
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
+import { anonymousDefaultClassKeyword } from '../../class-extractors/configs/typescript-javascript.js';
 import { synthesizeTsJsClassIdentity } from '../typescript/class-identity.js';
 import {
   findNodeAtRange,
@@ -39,14 +43,18 @@ import {
   syntheticCapture,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
-import { collectEsmExportEvidence, esmExportVerdict } from '../../ts-js-export-marker.js';
+import { collectEsmExportEvidence, addEsmExportMarkerCaptures } from '../../ts-js-export-marker.js';
 import { splitImportStatement } from '../typescript/import-decomposer.js';
 import { getJsParser, getJsScopeQuery, jsCachedTreeMatchesGrammar } from './query.js';
 import { computeTsArityMetadata } from '../typescript/arity-metadata.js';
 import { synthesizeTsReceiverBinding } from '../typescript/receiver-binding.js';
+import { literalMethodName } from '../typescript/identifiers.js';
 import { unboundCallableName } from '../typescript/unbound-callables.js';
 import { isArrayMethodCallbackArrow } from '../typescript/array-callback.js';
-import { isStaticClassFieldBinding } from '../typescript/captures.js';
+import {
+  isStaticClassFieldBinding,
+  synthesizeForOfMapTupleBindings,
+} from '../typescript/captures.js';
 import { reducesToContainedType } from '../typescript/interpret.js';
 
 /** JavaScript's spelling of a class-field declaration — the TypeScript grammar
@@ -58,6 +66,7 @@ import { hasKeyword } from '../../field-extractors/configs/helpers.js';
 import { synthesizeCjsModuleExports } from '../typescript/cjs-module-exports.js';
 import { synthesizeTsLocalImports } from '../typescript/local-loaders.js';
 import {
+  fixedNodeModuleFormat,
   isShadowedCjsExportAssignment,
   isUnexportedMemberAssignmentValue,
   isUndeclarableThisMemberValue,
@@ -614,78 +623,6 @@ function synthesizeDestructuringBindings(root: SyntaxNode, out: CaptureMatch[]):
   }
 }
 
-function synthesizeForOfMapTupleBindings(root: SyntaxNode, out: CaptureMatch[]): void {
-  const stack: SyntaxNode[] = [root];
-  for (;;) {
-    const node = stack.pop();
-    if (node === undefined) break;
-    for (const child of node.namedChildren) {
-      if (child !== null) stack.push(child);
-    }
-    if (node.type !== 'for_in_statement') continue;
-    const left = node.childForFieldName('left');
-    const right = node.childForFieldName('right');
-    if (left === null || right === null) continue;
-    if (left.type !== 'array_pattern' || right.type !== 'identifier') continue;
-    const rhs = right.text;
-    let slot = 0;
-    for (const child of left.namedChildren) {
-      if (child === null || child.type !== 'identifier') continue;
-      const localName = child.text;
-      out.push({
-        '@type-binding.name': syntheticCapture('@type-binding.name', child, localName),
-        '@type-binding.type': syntheticCapture(
-          '@type-binding.type',
-          child,
-          `__MAP_TUPLE_${slot}__:${rhs}`,
-        ),
-        '@type-binding.map-tuple-entry': syntheticCapture(
-          '@type-binding.map-tuple-entry',
-          child,
-          String(slot),
-        ),
-      });
-      slot++;
-    }
-  }
-}
-
-function synthesizeInstanceofNarrowings(root: SyntaxNode, out: CaptureMatch[]): void {
-  const stack: SyntaxNode[] = [root];
-  for (;;) {
-    const node = stack.pop();
-    if (node === undefined) break;
-    for (const child of node.namedChildren) {
-      if (child !== null) stack.push(child);
-    }
-    if (node.type !== 'if_statement') continue;
-    const cond = node.childForFieldName('condition');
-    if (cond === null) continue;
-    const inner = cond.type === 'parenthesized_expression' ? cond.namedChildren[0] : cond;
-    if (inner === null || inner.type !== 'binary_expression') continue;
-    const op = inner.childForFieldName('operator');
-    const left = inner.childForFieldName('left');
-    const right = inner.childForFieldName('right');
-    if (op === null || left === null || right === null) continue;
-    if (op.type !== 'instanceof') continue;
-    if (left.type !== 'identifier') continue;
-    if (right.type !== 'identifier') continue;
-    const varName = left.text;
-    const typeName = right.text;
-    const cons = node.childForFieldName('consequence');
-    if (cons === null) continue;
-    out.push({
-      '@type-binding.name': syntheticCapture('@type-binding.name', cons, varName),
-      '@type-binding.type': syntheticCapture('@type-binding.type', right, typeName),
-      '@type-binding.instanceof-narrow': syntheticCapture(
-        '@type-binding.instanceof-narrow',
-        cons,
-        '1',
-      ),
-    });
-  }
-}
-
 // ─── Constructor field type bindings ─────────────────────────────────────
 
 /**
@@ -790,10 +727,8 @@ function synthesizeConstructorFieldBindings(root: SyntaxNode, out: CaptureMatch[
  * leg (removed in #942), which the worker pipeline drops for registry-primary
  * languages, yielding 0 inheritance edges in worker mode (issue #1951).
  *
- * Scope is intentionally limited to a `class_declaration`'s `class_heritage`
- * base, matching the legacy JavaScript heritage query's class scope and its
- * supertype shape descriptor (`javascriptHeritageShapes`:
- * `['identifier', 'member_expression']`). JavaScript classes have a single
+ * Named declarations and anonymous default-export declarations can supply
+ * an identifier or member expression as their heritage base. JavaScript classes have a single
  * `extends` base and no `implements`, so every emission is an EXTENDS (decided
  * downstream from the resolved target's symbol kind in
  * `preEmitInheritanceEdges`).
@@ -807,7 +742,7 @@ function synthesizeConstructorFieldBindings(root: SyntaxNode, out: CaptureMatch[
  *
  * Deliberately NOT emitted (preserving parity with the legacy query, incl. the
  * #1943 HOC behavior):
- *   - `class` EXPRESSION nodes (legacy captures `class_declaration` only).
+ *   - Class expressions outside a direct or parenthesized anonymous default export.
  *   - `call_expression` / HOC bases (`extends withFoo(Bar)`) — not a legacy
  *     heritage shape; left to the normal call-resolution path.
  *
@@ -824,7 +759,9 @@ function synthesizeJsInheritanceReferences(root: SyntaxNode, out: CaptureMatch[]
       if (child !== null) stack.push(child);
     }
 
-    if (node.type !== 'class_declaration') continue;
+    const kind = node.type;
+    if (kind !== 'class_declaration' && (kind !== 'class' || !anonymousDefaultClassKeyword(node)))
+      continue;
 
     // Find the `class_heritage` child (holds the single `extends` base).
     let heritage: SyntaxNode | null = null;
@@ -880,7 +817,7 @@ export function emitJsScopeCaptures(
   sourceText: string,
   filePath: string,
   cachedTree?: unknown,
-  sourceMeta?: { scriptLanguage?: string },
+  sourceMeta?: { scriptLanguage?: string; parseContext?: string },
 ): readonly CaptureMatch[] {
   const grammarPath = sourceMeta?.scriptLanguage === 'jsx' ? `${filePath}.jsx` : filePath;
   let tree = cachedTree as ReturnType<ReturnType<typeof getJsParser>['parse']> | undefined;
@@ -893,11 +830,17 @@ export function emitJsScopeCaptures(
     });
   }
 
+  setTreeParseContext(tree, sourceMeta?.parseContext);
   recordCommonJsModuleKind(tree.rootNode, filePath);
 
   const rawMatches = getJsScopeQuery(grammarPath).matches(tree.rootNode);
   // Export evidence, read once per file (see `ts-js-export-marker.ts`).
-  const exportEvidence = collectEsmExportEvidence(tree.rootNode, filePath);
+  const exportEvidence = collectEsmExportEvidence(
+    tree.rootNode,
+    filePath,
+    sourceText,
+    fixedNodeModuleFormat(filePath),
+  );
   const out: CaptureMatch[] = [];
 
   for (const m of rawMatches) {
@@ -914,7 +857,22 @@ export function emitJsScopeCaptures(
       grouped[tag] = nodeToCapture(tag, c.node);
       groupedNodes[tag] = c.node;
     }
-    synthesizeTsJsClassIdentity(grouped, groupedNodes);
+    const literalKey = groupedNodes['@literal.key'];
+    if (literalKey) {
+      const key = literalMethodName(literalKey, filePath);
+      if (key === undefined) continue;
+      const tag = grouped['@declaration.method'] ? '@declaration.name' : '@reference.name';
+      grouped[tag] = { ...grouped[tag], text: key };
+      delete grouped['@literal.key'];
+      if (tag === '@declaration.name' && key.includes('.')) {
+        grouped['@declaration.literal-member-name'] = syntheticCapture(
+          '@declaration.literal-member-name',
+          literalKey,
+          key,
+        );
+      }
+    }
+    if (!synthesizeTsJsClassIdentity(grouped, groupedNodes)) continue;
     if (Object.keys(grouped).length === 0) continue;
 
     // Decompose ESM import_statement / re-export export_statement.
@@ -928,7 +886,7 @@ export function emitJsScopeCaptures(
         findNodeAtRange(tree.rootNode, stmtCapture.range, 'import_statement') ??
         findNodeAtRange(tree.rootNode, stmtCapture.range, 'export_statement');
       if (stmtNode !== null) {
-        const decomposed = splitImportStatement(stmtNode);
+        const decomposed = splitImportStatement(stmtNode, exportEvidence);
         for (const d of decomposed) out.push(d);
       }
       continue;
@@ -1062,12 +1020,22 @@ export function emitJsScopeCaptures(
           fnNode,
           deriveDefaultExportHocName(filePath),
         );
-        // This declaration's name is synthetic, so the later query-name
-        // marker cannot see it. The HOC predicate already proves the export.
+        // The graph gives the exported wrapper a synthetic name. A named
+        // callback's binding is scoped to that function expression.
         grouped['@declaration.is-exported'] = syntheticCapture(
           '@declaration.is-exported',
           fnNode,
           'true',
+        );
+        grouped['@declaration.is-default-export'] = syntheticCapture(
+          '@declaration.is-default-export',
+          fnNode,
+          'true',
+        );
+        grouped['@declaration.named-exports'] = syntheticCapture(
+          '@declaration.named-exports',
+          fnNode,
+          '[]',
         );
       }
     }
@@ -1155,17 +1123,7 @@ export function emitJsScopeCaptures(
     // `@declaration.is-exported`: a verdict for every declaration the file's
     // export surface can decide (see `ts-js-export-marker.ts`); nothing where
     // it cannot, because absence is the honest answer there.
-    const declNameNode = groupedNodes['@declaration.name'];
-    if (exportEvidence !== undefined && declNameNode !== undefined) {
-      const verdict = esmExportVerdict(declNameNode, exportEvidence);
-      if (verdict !== undefined) {
-        grouped['@declaration.is-exported'] = syntheticCapture(
-          '@declaration.is-exported',
-          declNameNode,
-          verdict ? 'true' : 'false',
-        );
-      }
-    }
+    addEsmExportMarkerCaptures(grouped, groupedNodes['@declaration.name'], exportEvidence);
     out.push(grouped);
 
     // Synthesize `this` receiver type-bindings on class member functions.
@@ -1184,15 +1142,21 @@ export function emitJsScopeCaptures(
   }
 
   // Post-query synthesis passes.
-  const validRequireCalls = synthesizeTsLocalImports(tree.rootNode, filePath, out);
-  synthesizeCjsModuleExports(tree.rootNode, filePath, out, validRequireCalls);
+  const localImports = synthesizeTsLocalImports(
+    tree.rootNode,
+    filePath,
+    out,
+    undefined,
+    cachedTree,
+  );
+  synthesizeCjsModuleExports(tree.rootNode, filePath, out, localImports);
   synthesizeJsDocBindings(tree.rootNode, out);
   synthesizeConstructorFieldBindings(tree.rootNode, out);
   synthesizeDestructuringBindings(tree.rootNode, out);
   synthesizeForOfMapTupleBindings(tree.rootNode, out);
-  synthesizeInstanceofNarrowings(tree.rootNode, out);
   synthesizeJsInheritanceReferences(tree.rootNode, out);
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, JS_CALLABLE_CAPTURE_OPTIONS));
 
+  recordConditionalEsmExports(filePath, exportEvidence?.conditionalEsmExports, out);
   return out;
 }

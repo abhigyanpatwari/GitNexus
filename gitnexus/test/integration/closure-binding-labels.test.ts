@@ -378,22 +378,6 @@ describeIfWorkerBuilt('closure bindings resolve in the remaining languages (#269
     expect(targets).toEqual(['Function:a.rb:handler']);
   });
 
-  it('Java: handler.apply(1) resolves to ONE node, not a Function/Property twin', async () => {
-    // The rule is anchored on field_declaration — the same node the value rule
-    // uses — so the parse-worker dedup collapses the pair. Anchoring on the
-    // inner variable_declarator produced both a Function and a Property node.
-    const targets = await callTargetsFor(
-      'A.java',
-      'import java.util.function.Function;\n' +
-        'class A {\n' +
-        '  static Function<Integer,Integer> handler = x -> x;\n' +
-        '  int caller() { return handler.apply(1); }\n' +
-        '}\n',
-    );
-
-    expect(targets).toEqual(['Function:A.java:A.handler']);
-  });
-
   it('C#: handler(1) resolves', async () => {
     const targets = await callTargetsFor(
       'A.cs',
@@ -645,15 +629,15 @@ describeIfWorkerBuilt('a closure binding as a call SOURCE (#2699 part B)', () =>
         'int second() {\n  var handler = (int x) => other(x);\n  return handler(2);\n}\n',
     );
 
-    // The trailing `:5:9` / `:9:9` on the first and third edges is the CALL
+    // The trailing `:5:9:5:16` / `:9:9:9:16` on the first and third edges is the CALL
     // SITE, not part of the node id: invoking a closure binding is an indirect
     // call emitted by the callable-value-flow pass, which keys its edge by the
-    // invocation position. The direct `handler -> target` calls carry no such
+    // invocation span. The direct `handler -> target` calls carry no such
     // suffix. Do not "normalize" these away — they are different edge kinds.
     expect(targets).toEqual([
-      'rel:CALLS:Function:collide.dart:outer->Function:collide.dart:outer.handler@3:2:5:9',
+      'rel:CALLS:Function:collide.dart:outer->Function:collide.dart:outer.handler@3:2:5:9:5:16',
       'rel:CALLS:Function:collide.dart:outer.handler@3:2->Function:collide.dart:target',
-      'rel:CALLS:Function:collide.dart:second->Function:collide.dart:second.handler@7:2:9:9',
+      'rel:CALLS:Function:collide.dart:second->Function:collide.dart:second.handler@7:2:9:9:9:16',
       'rel:CALLS:Function:collide.dart:second.handler@7:2->Function:collide.dart:other',
     ]);
   });

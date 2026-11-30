@@ -17,6 +17,7 @@
  * Added after Ring 1: zig enters as `experimental` (new language
  * integration; promotion to `production` is a separate governance PR).
  * plsql enters as `experimental` (standalone ANTLR4 provider path).
+ * r enters the same way, added later.
  */
 
 import { SupportedLanguages } from '../languages.js';
@@ -49,6 +50,7 @@ export const LanguageClassifications: Readonly<Record<SupportedLanguages, Langua
     [SupportedLanguages.Cobol]: 'experimental',
     [SupportedLanguages.Zig]: 'experimental',
     [SupportedLanguages.PlSql]: 'experimental',
+    [SupportedLanguages.R]: 'experimental',
   };
 
 /** Convenience predicate: is this language gating Ring 4 retirement? */

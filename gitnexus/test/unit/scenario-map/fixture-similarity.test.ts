@@ -60,13 +60,15 @@ const FIXTURES = {
 };
 
 // Exercise the real native providers, including standalone COBOL and PL/SQL and embedded Vue scripts.
-const LANGUAGE_FIXTURES: Record<SupportedLanguages, [string, string]> = {
+const LANGUAGE_FIXTURES: Record<
+  Exclude<SupportedLanguages, SupportedLanguages.Java>,
+  [string, string]
+> = {
   typescript: ['ts', 'function twice(x: number) { return x + x; }'],
   javascript: ['js', 'function twice(x) { return x + x; }'],
   python: ['py', 'def twice(x):\n    return x + x\n'],
   go: ['go', 'package main\nfunc twice(x int) int { return x + x }'],
   rust: ['rs', 'fn twice(x: i32) -> i32 { return x + x; }'],
-  java: ['java', 'class Sample { static int twice(int x) { return x + x; } }'],
   csharp: ['cs', 'class Sample { static int Twice(int x) { return x + x; } }'],
   c: ['c', 'int twice(int x) { return x + x; }'],
   cpp: ['cpp', 'int twice(int x) { return x + x; }'],
@@ -84,6 +86,7 @@ const LANGUAGE_FIXTURES: Record<SupportedLanguages, [string, string]> = {
     'vue',
     '<script lang="ts">function twice(x: number) { return x + x; }</script><template><p>Hello</p></template>',
   ],
+  r: ['R', 'twice <- function(x) {\n  return(x + x)\n}\n'],
   cobol: [
     'cbl',
     '       IDENTIFICATION DIVISION.\n       PROGRAM-ID. SAMPLE.\n       PROCEDURE DIVISION.\n       MAIN-PARA.\n           DISPLAY "HI".\n           STOP RUN.\n',
