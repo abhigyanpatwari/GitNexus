@@ -403,3 +403,239 @@ describe('Requested side exports on Nest star diamonds', () => {
     }
   });
 });
+
+const trunkShapes = [
+  'all',
+  'sparse',
+  'zero',
+  'unrelated',
+  'ambiguous',
+  'private',
+  'shared',
+  'cycle',
+  'nested',
+] as const;
+type TrunkShape = (typeof trunkShapes)[number];
+
+function privateBranch(
+  shape: TrunkShape,
+  files: Map<string, NestInheritanceFacts>,
+  names: string[],
+  i: number,
+) {
+  const side = 'module/side' + i;
+  const entry = 'module/entry' + i;
+  let local: string | undefined;
+  if (shape === 'private' || shape === 'ambiguous') local = names[i];
+  if (shape === 'unrelated' || shape === 'shared') local = names[(i + 3) % names.length];
+  const stars: string[] = [];
+  if (shape === 'private') {
+    const peer = side + '/peer';
+    // The local declaration hides the same name in its descendant.
+    files.set(
+      peer,
+      facts({ classes: [base(local)], explicitValueExports: [names[(i + 5) % names.length]] }),
+    );
+    stars.push(peer);
+  }
+  if (shape === 'cycle') stars.push(entry);
+  files.set(side, facts({ classes: local === undefined ? [] : [base(local)], starExports: stars }));
+  const sources = ['module/trunk0', side];
+  if (shape === 'shared') sources.push('module/even');
+  files.set(entry, facts({ starExports: sources }));
+  const entries = [entry];
+  if (shape === 'nested') {
+    entries.length = 0;
+    for (const suffix of ['left', 'right']) {
+      const wrapper = entry + '/' + suffix;
+      const empty = wrapper + '/empty';
+      files.set(empty, facts({}));
+      files.set(wrapper, facts({ starExports: [entry, empty] }));
+      entries.push(wrapper);
+    }
+  }
+  return { entries, side, local };
+}
+
+function makeSharedTrunk(shape: TrunkShape, size: number) {
+  const files = new Map<string, NestInheritanceFacts>();
+  const names = Array.from({ length: size }, (_, i) => 'Base' + i);
+  const leaves = names.map((name) => 'module/' + name);
+  files.set('module/hub', facts({ starExports: shape === 'zero' ? [] : leaves }));
+  for (const [i, name] of names.entries()) {
+    files.set(leaves[i], facts({ classes: [base(name)] }));
+    const next = i + 1 === size ? 'module/hub' : 'module/trunk' + (i + 1);
+    files.set('module/trunk' + i, facts({ starExports: [next] }));
+  }
+  if (shape === 'shared')
+    files.set('module/even', facts({ starExports: leaves.filter((_, i) => i % 2 === 0) }));
+  return { files, names, leaves };
+}
+
+function trunkWorkload(shape: TrunkShape, size: number) {
+  const { files, names, leaves } = makeSharedTrunk(shape, size);
+  const queries: { entry: string; name: string; providers: string[] }[] = [];
+  const count = shape === 'all' ? 2 : size;
+  for (let i = 0; i < count; i++) {
+    const { entries, side, local } = privateBranch(shape, files, names, i);
+    const indices = shape === 'all' ? names.keys() : [i, (i + 1) % size];
+    for (const j of indices) {
+      const providers = shape === 'zero' ? [] : [leaves[j]];
+      if (local === names[j]) providers.push(side);
+      for (const entry of entries) queries.push({ entry, name: names[j], providers });
+    }
+  }
+  files.set(
+    'controllers',
+    facts({ controllers: queries.map(({ entry, name }, i) => controller(entry, name, i)) }),
+  );
+  return { files, queries };
+}
+
+function measureTrunk(shape: TrunkShape, size: number) {
+  const { files, queries } = trunkWorkload(shape, size);
+  const names = new Map(
+    [...files].map(
+      ([id, info]) =>
+        [
+          id,
+          new Set([
+            ...info.classes.flatMap((cls) => cls.exportedAs),
+            ...(info.explicitValueExports ?? []),
+          ]),
+        ] as const,
+    ),
+  );
+  const modules = new Set<unknown>(files.keys());
+  modules.delete('controllers');
+  const add = Set.prototype.add;
+  let visits = 0;
+  let anchors: Map<string, readonly string[]>;
+  Set.prototype.add = function (this: Set<unknown>, value: unknown) {
+    if (modules.has(value)) visits++;
+    return add.call(this, value);
+  };
+  try {
+    anchors = indexNestStarChains(
+      files,
+      (_file, source) => source,
+      (file) => names.get(file),
+    );
+  } finally {
+    Set.prototype.add = add;
+  }
+  for (const { entry, name, providers } of queries) {
+    expect(new Set(anchors.get(entry + '\0' + name))).toEqual(new Set(providers));
+  }
+  const expected = queries.flatMap(({ providers }, i) =>
+    providers.length === 1 ? [['c' + i, providers[0]]] : [],
+  );
+  expect(resolve(files).map((row) => [row.prefix, row.handlerFilePath])).toEqual(expected);
+  return visits;
+}
+
+type CoincidentProviders = 'shared origin' | 'distinct classes' | 'opaque declarations';
+function coincidentWorkload(shape: CoincidentProviders, size: number) {
+  const files = new Map<string, NestInheritanceFacts>();
+  const names = ['First', 'Second'];
+  files.set('module/origin', facts({ classes: names.map((name) => base(name)) }));
+  const sources: string[] = [];
+  for (let i = 0; i < size; i++) {
+    const file = 'module/provider' + i;
+    sources.push(file);
+    files.set(
+      file,
+      facts({
+        classes: shape === 'distinct classes' ? names.map((name) => base(name)) : [],
+        reexports:
+          shape === 'shared origin'
+            ? names.map((name) => ({ name, source: 'module/origin', imported: name }))
+            : [],
+        explicitValueExports: shape === 'opaque declarations' ? names : [],
+      }),
+    );
+  }
+  files.set('module/hub', facts({ starExports: sources }));
+  files.set('module/empty', facts({}));
+  const controllers: NestOpenController[] = [];
+  for (let i = 0; i <= size; i++) {
+    const entry = 'module/entry' + i;
+    files.set(entry, facts({ starExports: ['module/hub', 'module/empty'] }));
+    for (const name of names) controllers.push(controller(entry, name, controllers.length));
+  }
+  files.set('controllers', facts({ controllers }));
+  return { files, controllers };
+}
+
+function measureCoincidentProviders(shape: CoincidentProviders, size: number) {
+  const { files, controllers } = coincidentWorkload(shape, size);
+  const modules = new Set<unknown>(files.keys());
+  modules.delete('controllers');
+  const get = Map.prototype.get;
+  let reads = 0;
+  let rows: ReturnType<typeof resolve>;
+  Map.prototype.get = function (this: Map<unknown, unknown>, key: unknown) {
+    if (modules.has(key)) reads++;
+    return get.call(this, key);
+  };
+  try {
+    rows = resolve(files);
+  } finally {
+    Map.prototype.get = get;
+  }
+  const expected =
+    shape === 'shared origin' ? controllers.map((c) => [c.prefix, 'module/origin']) : [];
+  expect(rows.map((row) => [row.prefix, row.handlerFilePath])).toEqual(expected);
+  return reads;
+}
+
+describe('Nest re-exports requested from several entry barrels', () => {
+  it.each(trunkShapes)('shares a trunk for growing %s requests', (shape) => {
+    const small = measureTrunk(shape, 16);
+    expect(small).toBeGreaterThan(0);
+    const medium = measureTrunk(shape, 32);
+    const large = measureTrunk(shape, 64);
+    expect(large - medium).toBeLessThanOrEqual(2 * (medium - small) + 16);
+  });
+
+  it.each(['shared origin', 'distinct classes', 'opaque declarations'] as const)(
+    'reuses the shared binding comparison for %s',
+    (shape) => {
+      const small = measureCoincidentProviders(shape, 16);
+      expect(small).toBeGreaterThan(0);
+      expect(measureCoincidentProviders(shape, 64)).toBeLessThanOrEqual(4 * small);
+    },
+  );
+
+  it.each([false, true])(
+    'preserves route order through mutual joins with reversed edges %s',
+    (reverse) => {
+      const files = new Map<string, NestInheritanceFacts>();
+      files.set('origin', facts({ classes: [base('Shared')] }));
+      const shared = { name: 'Shared', imported: 'Shared', source: 'origin' };
+      files.set('left', facts({ classes: [base('Clash'), base('Opaque')], reexports: [shared] }));
+      files.set(
+        'right',
+        facts({ classes: [base('Clash')], explicitValueExports: ['Opaque'], reexports: [shared] }),
+      );
+      files.set(
+        'a',
+        facts({ classes: [base('Masked')], starExports: reverse ? ['left', 'b'] : ['b', 'left'] }),
+      );
+      files.set('b', facts({ starExports: reverse ? ['right', 'a'] : ['a', 'right'] }));
+      const controllers: NestOpenController[] = [];
+      for (const entry of reverse ? ['b', 'a'] : ['a', 'b']) {
+        for (const name of ['Opaque', 'Shared', 'Clash', 'Masked']) {
+          controllers.push(controller(entry, name, controllers.length));
+        }
+      }
+      files.set('controllers', facts({ controllers }));
+      expect(resolve(files).map((row) => [row.prefix, row.handlerFilePath])).toEqual([
+        ['c1', 'origin'],
+        ['c3', 'a'],
+        ['c5', 'origin'],
+        ['c7', 'a'],
+      ]);
+    },
+  );
+});
