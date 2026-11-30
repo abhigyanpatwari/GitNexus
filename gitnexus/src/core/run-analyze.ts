@@ -2018,18 +2018,21 @@ export async function runFullAnalysis(
 }
 
 function scannedPathDigest(paths: string[]): string {
-  const inputs = paths.filter((rel) => !isGitNexusManagedPath(rel)).sort();
+  // Preserve code-unit order so persisted digests do not depend on the host locale.
+  const inputs = paths
+    .filter((rel) => !isGitNexusManagedPath(rel))
+    .sort((left, right) => (left < right ? -1 : left > right ? 1 : 0));
   return createHash('sha256').update(JSON.stringify(inputs)).digest('hex');
 }
 
 /** Git can be clean while a local ignore rule changes the input set. */
 async function matchesCleanIndexCoverage(repoPath: string, meta: RepoMeta): Promise<boolean> {
-  if (!meta.indexCoverage || !meta.fileHashes) return true;
+  if (!meta.fileHashes) return true;
   // Older receipts have only indexed file paths. Use them for the first
   // comparison; subsequent runs stamp the scan even if some inputs produce
   // no hashed File node.
   const recorded =
-    meta.indexCoverage.scannedPathDigest ?? scannedPathDigest(Object.keys(meta.fileHashes));
+    meta.indexCoverage?.scannedPathDigest ?? scannedPathDigest(Object.keys(meta.fileHashes));
   try {
     const inputs = await walkRepositoryPaths(repoPath, undefined, {
       quiet: true,
@@ -3771,6 +3774,7 @@ async function runFullAnalysisInner(
         quiet: true,
         onPathsDiscovered: async () => {},
       });
+      // Use the returned paths after size filtering, just like the clean check.
       const inputPaths = inputs.map((file) => file.path);
       inputScannedPathDigest = scannedPathDigest(inputPaths);
       inputFileHashes = await computeFileHashes(repoPath, inputPaths);

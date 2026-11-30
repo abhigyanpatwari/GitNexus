@@ -14,69 +14,84 @@ describe('unchanged dirty snapshot analysis', () => {
     vi.unstubAllEnvs();
   });
 
-  it('refreshes the graph when local ignore rules change coverage in a clean checkout', async () => {
-    const repo = await setupMiniRepo();
-    vi.stubEnv('GITNEXUS_SHARED_STORE', 'off');
-    try {
-      const git = (...args: string[]) =>
-        execFileSync('git', args, { cwd: repo.dbPath, encoding: 'utf8', stdio: 'pipe' }).trim();
-      const ignore = path.join(repo.dbPath, '.gitnexusignore');
-      await writeFile(path.join(repo.dbPath, '.git', 'info', 'exclude'), '.gitnexusignore\n', {
-        flag: 'a',
-      });
-      const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
-      const adapter = await import('../../src/core/lbug/lbug-adapter.js');
-      const { storagePath, lbugPath } = getStoragePaths(repo.dbPath);
-      const options = { skipAgentsMd: true, skipSkills: true, skipFts: true };
-      const analyze = () => runFullAnalysis(repo.dbPath, options, { onProgress: () => {} });
-      const drift = async () => {
-        const meta = await loadMeta(storagePath);
-        return detectIndexContentDrift(repo.dbPath, meta?.fileHashes, meta?.indexCoverage);
-      };
-      const file = 'src/formatter.ts';
-      const indexedFiles = async () => {
-        await adapter.initLbug(lbugPath);
-        try {
-          return await adapter.executeQuery(
-            `MATCH (f:File {filePath: '${file}'}) RETURN f.filePath AS filePath`,
-          );
-        } finally {
-          await adapter.closeLbug();
+  it.each(['missing digest', 'missing coverage receipt'])(
+    'refreshes a clean index after ignore rules change (%s)',
+    async (legacyReceipt) => {
+      const repo = await setupMiniRepo();
+      vi.stubEnv('GITNEXUS_SHARED_STORE', 'off');
+      try {
+        const git = (...args: string[]) =>
+          execFileSync('git', args, { cwd: repo.dbPath, encoding: 'utf8', stdio: 'pipe' }).trim();
+        vi.stubEnv('GITNEXUS_MAX_FILE_SIZE', '64');
+        const oversized = 'src/oversized.ts';
+        await writeFile(path.join(repo.dbPath, oversized), `// ${'x'.repeat(65 * 1024)}\n`);
+        git('add', '--', oversized);
+        git('commit', '-m', 'Add oversized fixture');
+        const ignore = path.join(repo.dbPath, '.gitnexusignore');
+        await writeFile(path.join(repo.dbPath, '.git', 'info', 'exclude'), '.gitnexusignore\n', {
+          flag: 'a',
+        });
+        const { runFullAnalysis } = await import('../../src/core/run-analyze.js');
+        const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+        const { storagePath, lbugPath } = getStoragePaths(repo.dbPath);
+        const options = { skipAgentsMd: true, skipSkills: true, skipFts: true };
+        const analyze = () => runFullAnalysis(repo.dbPath, options, { onProgress: () => {} });
+        const drift = async () => {
+          const meta = await loadMeta(storagePath);
+          return detectIndexContentDrift(repo.dbPath, meta?.fileHashes, meta?.indexCoverage);
+        };
+        const file = 'src/formatter.ts';
+        const indexedFiles = async () => {
+          await adapter.initLbug(lbugPath);
+          try {
+            return await adapter.executeQuery(
+              `MATCH (f:File {filePath: '${file}'}) RETURN f.filePath AS filePath`,
+            );
+          } finally {
+            await adapter.closeLbug();
+          }
+        };
+
+        await analyze();
+        expect((await loadMeta(storagePath))?.fileHashes).not.toHaveProperty([oversized]);
+        expect(await indexedFiles()).toEqual([{ filePath: file }]);
+        expect((await analyze()).alreadyUpToDate).toBe(true);
+        const head = git('rev-parse', 'HEAD');
+        // The first run after upgrading must also refresh a stale existing index.
+        const prior = (await loadMeta(storagePath))!;
+        await saveMeta(storagePath, {
+          ...prior,
+          indexCoverage:
+            legacyReceipt === 'missing digest'
+              ? { ...prior.indexCoverage!, scannedPathDigest: undefined }
+              : undefined,
+        });
+
+        await writeFile(ignore, `${file}\n`);
+        expect(git('status', '--porcelain')).toBe('');
+        if (legacyReceipt === 'missing digest') {
+          expect(await drift()).toMatchObject({ kind: 'drifted', deleted: [file] });
         }
-      };
+        expect((await analyze()).alreadyUpToDate).not.toBe(true);
+        expect(await indexedFiles()).toEqual([]);
+        expect(await drift()).toMatchObject({ kind: 'current' });
+        expect((await analyze()).alreadyUpToDate).toBe(true);
 
-      await analyze();
-      expect(await indexedFiles()).toEqual([{ filePath: file }]);
-      expect((await analyze()).alreadyUpToDate).toBe(true);
-      const head = git('rev-parse', 'HEAD');
-      // The first run after upgrading must also refresh a stale existing index.
-      const prior = (await loadMeta(storagePath))!;
-      await saveMeta(storagePath, {
-        ...prior,
-        indexCoverage: { ...prior.indexCoverage!, scannedPathDigest: undefined },
-      });
-
-      await writeFile(ignore, `${file}\n`);
-      expect(git('status', '--porcelain')).toBe('');
-      expect(await drift()).toMatchObject({ kind: 'drifted', deleted: [file] });
-      expect((await analyze()).alreadyUpToDate).not.toBe(true);
-      expect(await indexedFiles()).toEqual([]);
-      expect(await drift()).toMatchObject({ kind: 'current' });
-      expect((await analyze()).alreadyUpToDate).toBe(true);
-
-      await rm(ignore);
-      expect(git('status', '--porcelain')).toBe('');
-      expect(await drift()).toMatchObject({ kind: 'drifted', added: [file] });
-      expect((await analyze()).alreadyUpToDate).not.toBe(true);
-      expect(await indexedFiles()).toEqual([{ filePath: file }]);
-      expect(await drift()).toMatchObject({ kind: 'current' });
-      await writeFile(ignore, '# Does not change the set of indexed files\n');
-      expect((await analyze()).alreadyUpToDate).toBe(true);
-      expect(git('rev-parse', 'HEAD')).toBe(head);
-    } finally {
-      await repo.cleanup();
-    }
-  }, 300_000);
+        await rm(ignore);
+        expect(git('status', '--porcelain')).toBe('');
+        expect(await drift()).toMatchObject({ kind: 'drifted', added: [file] });
+        expect((await analyze()).alreadyUpToDate).not.toBe(true);
+        expect(await indexedFiles()).toEqual([{ filePath: file }]);
+        expect(await drift()).toMatchObject({ kind: 'current' });
+        await writeFile(ignore, '# Does not change the set of indexed files\n');
+        expect((await analyze()).alreadyUpToDate).toBe(true);
+        expect(git('rev-parse', 'HEAD')).toBe(head);
+      } finally {
+        await repo.cleanup();
+      }
+    },
+    300_000,
+  );
 
   it('dirty snapshot fast path preserves the database bytes, call edges, and native FTS', async (ctx) => {
     const repo = await setupMiniRepo();
