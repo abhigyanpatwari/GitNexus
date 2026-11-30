@@ -21,6 +21,8 @@
  * does not get the constant conversions.
  */
 
+import type { ConversionRankFn } from '../../scope-resolution/passes/overload-narrowing.js';
+
 const IMPLICIT_NUMERIC: ReadonlyMap<string, ReadonlySet<string>> = new Map(
   (
     [
@@ -73,7 +75,7 @@ function isClosedPredefined(type: string): boolean {
   return IMPLICIT_NUMERIC.has(type) || type === 'bool' || type === 'string';
 }
 
-export function csharpConversionRank(argType: string, paramType: string): number | undefined {
+function rankCsharpConversion(argType: string, paramType: string): number | undefined {
   if (argType === paramType) return 0;
   if (!isClosedPredefined(argType) || !isClosedPredefined(paramType)) return undefined;
   if (
@@ -87,3 +89,9 @@ export function csharpConversionRank(argType: string, paramType: string): number
   if (argType === 'int' && TARGET_RANK.has(paramType)) return undefined;
   return Infinity;
 }
+
+/** An untyped argument (a method call, an `int` variable) may be any type, so
+ *  it cannot leave the overload choice to the arguments that are typed. */
+export const csharpConversionRank: ConversionRankFn = Object.assign(rankCsharpConversion, {
+  unknownArgumentsAreOpaque: true,
+});

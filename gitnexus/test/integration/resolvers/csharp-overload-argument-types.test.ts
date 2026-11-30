@@ -63,6 +63,12 @@ public static class Chars
     public static int Take(long value) => 1;
 }
 
+public static class Mixed
+{
+    public static int Take(LogA log, int n) => 0;
+    public static int Take(object o, long n) => 1;
+}
+
 public static class Pair
 {
     public static int Take(Base b, long x) => 0;
@@ -105,7 +111,7 @@ public static class Callers
 
     // \`5L\` is a long; before #4312 every integer literal was typed int.
     public static int CallLongLiteral() => Width.Take(5L);
-    // Too large for int, so the literal is a long.
+    // Too large for int, so the literal is a uint; only Take(long) accepts it.
     public static int CallWideLiteral() => Width.Take(3000000000);
 
     // long is the better conversion target: long converts to float, not back.
@@ -120,6 +126,10 @@ public static class Callers
         int n = 5;
         return Narrow.Take(n);
     }
+
+    // \`n\` is an untyped long, which only Take(object, long) accepts. The typed
+    // \`log\` matches Take(LogA, int) exactly, but that must not decide the call.
+    public static int CallMixedUnknown(LogA log, long n) => Mixed.Take(log, n);
 
     // Derived converts to Base but not to Other. Without a type hierarchy
     // neither class conversion is known, so the better int slot of
@@ -155,6 +165,7 @@ const ROWS: readonly Row[] = [
   { source: 'CallBetterTarget', member: 'Take', targets: ['Method:Targets.cs:Better.Take#1~long'] },
   { source: 'CallCharCandidate', member: 'Take', targets: ['Method:Targets.cs:Chars.Take#1~long'] },
   { source: 'CallIntVariable', member: 'Take', targets: [] },
+  { source: 'CallMixedUnknown', member: 'Take', targets: [] },
   { source: 'CallUnknownConversion', member: 'Take', targets: [] },
 ];
 

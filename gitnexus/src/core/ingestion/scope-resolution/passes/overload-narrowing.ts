@@ -68,12 +68,20 @@ import type {
  * Each language provides its own implementation. The function operates
  * on normalized type strings (output of the language's type normalizer).
  */
-export type ConversionRankFn = (
+export type ConversionRankFn = ((
   argType: string,
   paramType: string,
   argTypeClass?: ParameterTypeClass,
   paramTypeClass?: ParameterTypeClass,
-) => number | undefined;
+) => number | undefined) & {
+  /**
+   * When true, an unknown (`''`) argument is not an any-match: if candidates
+   * declare different parameter types in its slot, that argument may decide
+   * which overload applies, so narrowing only drops candidates a known
+   * argument rules out and does not pick one by the remaining slots.
+   */
+  readonly unknownArgumentsAreOpaque?: boolean;
+};
 
 /**
  * Optional hook bundle for narrowing extension points. Threaded in
@@ -153,7 +161,17 @@ export function narrowOverloadCandidates(
     arityMatches.length > 0 ? arityMatches : anyUnknownBounds ? overloads : [];
 
   let result: readonly SymbolDefinition[] = candidates;
-  if (argTypes !== undefined && argTypes.length > 0) {
+  const opaqueRankFn =
+    hookCtx?.conversionRankFn?.unknownArgumentsAreOpaque === true
+      ? hookCtx.conversionRankFn
+      : undefined;
+  if (
+    opaqueRankFn !== undefined &&
+    argTypes !== undefined &&
+    hasDivergentUnknownSlot(candidates, argTypes)
+  ) {
+    result = excludeIncompatible(candidates, argTypes, opaqueRankFn, hookCtx?.argumentTypeClasses);
+  } else if (argTypes !== undefined && argTypes.length > 0) {
     const typed = candidates.filter((d) => {
       const params = d.parameterTypes;
       if (params === undefined) return false;
@@ -287,6 +305,49 @@ export function narrowOverloadCandidates(
   }
 
   return result;
+}
+
+/** An unknown argument whose slot candidates declare differently. */
+function hasDivergentUnknownSlot(
+  candidates: readonly SymbolDefinition[],
+  argTypes: readonly string[],
+): boolean {
+  if (candidates.length < 2) return false;
+  return argTypes.some((argType, index) => {
+    if (argType !== '') return false;
+    const slots = new Set(
+      candidates.map((d) =>
+        d.parameterTypes === undefined ? undefined : parameterTypeAt(d.parameterTypes, index),
+      ),
+    );
+    return slots.size > 1 || slots.has(undefined);
+  });
+}
+
+/** Drop only candidates that a known argument cannot convert to. */
+function excludeIncompatible(
+  candidates: readonly SymbolDefinition[],
+  argTypes: readonly string[],
+  rankFn: ConversionRankFn,
+  argTypeClasses?: readonly ParameterTypeClass[],
+): readonly SymbolDefinition[] {
+  const applicable = candidates.filter((d) => {
+    const params = d.parameterTypes;
+    if (params === undefined) return true;
+    return argTypes.every((argType, index) => {
+      const paramType = parameterTypeAt(params, index);
+      if (paramType === undefined) return false;
+      if (argType === '') return true;
+      const rank = rankFn(
+        argType,
+        paramType,
+        argTypeClasses?.[index],
+        parameterTypeClassAt(d.parameterTypeClasses, index),
+      );
+      return rank === undefined || Number.isFinite(rank);
+    });
+  });
+  return applicable.length > 0 ? applicable : candidates;
 }
 
 function hasConversionOnlyArgType(
