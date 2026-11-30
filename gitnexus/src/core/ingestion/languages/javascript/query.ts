@@ -718,7 +718,7 @@ ${unboundCallableQuery('declaration.function')}
 
 ;; Null ternary: const u = id ? new User() : null / id ? getUser() : null.
 ;; See the matching block in typescript/query.ts.
-${nullTernaryQuery()}
+${nullTernaryQuery('javascript')}
 ;; Member-access alias: const addr = user.address
 (variable_declarator
   name: (identifier) @type-binding.name
