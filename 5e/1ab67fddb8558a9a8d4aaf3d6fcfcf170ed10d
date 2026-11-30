@@ -1,0 +1,29 @@
+gitnexus/tools/compiler-conformance/python/check.mjs
+  s_e280af8d360ffa::t_517cddad38b113 40-61,69-70,72-73
+gitnexus/tools/compiler-conformance/python/python-report.py
+  s_ff68965ea517ea::t_ed2c9077195db5 49-84,118,144-160,163-165,168,170,175,179,182,184,186,188,192,194,196,199,201-203,207-209,219-233,238,247
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "5e1ab67fddb8558a9a8d4aaf3d6fcfcf170ed10d",
+  "prompts": {},
+  "sessions": {
+    "s_e280af8d360ffa": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a22c41-41c6-7fa1-82c4-580eed95f0f2",
+        "model": "unknown"
+      },
+      "human_author": "Abhinav Pandey <abhinavpandey1230@gmail.com>"
+    },
+    "s_ff68965ea517ea": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a22c33-5c03-7720-8492-8a7e7463bca8",
+        "model": "unknown"
+      },
+      "human_author": "Abhinav Pandey <abhinavpandey1230@gmail.com>"
+    }
+  }
+}
