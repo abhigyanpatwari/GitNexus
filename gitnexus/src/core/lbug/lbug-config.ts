@@ -720,9 +720,25 @@ export const keepPoolErrorAsIs = <T>(err: T): T => {
 export const isPoolErrorSettled = (err: unknown): boolean =>
   typeof err === 'object' && err !== null && settledPoolErrors.has(err);
 
+/**
+ * Message text of a thrown value: an Error's message, a plain object's string
+ * `message`, a string itself, or another primitive as text. An object without
+ * a string `message` gives '', so it matches no message classifier instead of
+ * being read as "[object Object]".
+ */
+const thrownMessage = (err: unknown): string => {
+  if (err instanceof Error) return err.message;
+  if (typeof err === 'string') return err;
+  if ((typeof err === 'object' && err !== null) || typeof err === 'function') {
+    const { message } = err as { message?: unknown };
+    return typeof message === 'string' ? message : '';
+  }
+  return String(err);
+};
+
 /** Preserve native exhaustion text and cause from the temporary writable WAL recovery. */
 export const withWritableRecoveryPoolContext = (err: unknown): unknown => {
-  const message = err instanceof Error ? err.message : String(err);
+  const message = thrownMessage(err);
   if (!BUFFER_POOL_EXHAUSTION_RE.test(message)) return err;
   return keepPoolErrorAsIs(
     new Error(`The LadybugDB writer buffer pool filled during writable WAL recovery. ${message}`, {
@@ -738,7 +754,7 @@ export const withWritableRecoveryPoolContext = (err: unknown): unknown => {
  */
 export const withReadBufferPoolRemedy = (err: unknown): unknown => {
   if (isPoolErrorSettled(err)) return err;
-  const message = err instanceof Error ? err.message : String(err);
+  const message = thrownMessage(err);
   const remedy = readBufferPoolExhaustionRemedy(message);
   return remedy ? keepPoolErrorAsIs(new Error(`${message} ${remedy}`, { cause: err })) : err;
 };

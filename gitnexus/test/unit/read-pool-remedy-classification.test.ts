@@ -81,6 +81,7 @@ import {
   keepPoolErrorAsIs,
   readBufferPoolExhaustionRemedy,
   withReadBufferPoolRemedy,
+  withWritableRecoveryPoolContext,
 } from '../../src/core/lbug/lbug-config.js';
 import {
   closeLbug as closeDirectLbug,
@@ -336,5 +337,42 @@ describe('reader buffer-pool remedy keeps the error class', () => {
     } finally {
       cap.restore();
     }
+  });
+});
+
+describe('pool diagnostics read the message of any thrown value', () => {
+  const wrappers = [
+    ['writer diagnostic', withWritableRecoveryPoolContext, 'writer buffer pool filled'],
+    ['reader remedy', withReadBufferPoolRemedy, 'GITNEXUS_LBUG_BUFFER_POOL_SIZE'],
+  ] as const;
+
+  it.each(wrappers)(
+    'the %s reads a plain object with a message and keeps it as cause',
+    (_label, wrap, marker) => {
+      const thrown = { message: ENGINE_TEXT };
+      const err = wrap(thrown) as Error & { cause?: unknown };
+      expect(err).toBeInstanceOf(Error);
+      expect(err.message).toContain(ENGINE_TEXT);
+      expect(err.message).toContain(marker);
+      expect(err.cause).toBe(thrown);
+    },
+  );
+
+  it.each(wrappers)(
+    'the %s passes a plain object without a message through unchanged',
+    (_label, wrap) => {
+      const thrown = { code: 'ELBUG' };
+      expect(wrap(thrown)).toBe(thrown);
+    },
+  );
+
+  it.each(wrappers)('the %s still reads Error and string values', (_label, wrap, marker) => {
+    const fromError = wrap(new Error(ENGINE_TEXT)) as Error;
+    const fromString = wrap(ENGINE_TEXT) as Error;
+    expect(fromError.message).toContain(marker);
+    expect(fromString.message).toContain(marker);
+    expect(wrap('Binder exception: nothing to do with the pool')).toBe(
+      'Binder exception: nothing to do with the pool',
+    );
   });
 });
