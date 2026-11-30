@@ -51,8 +51,10 @@
  */
 
 import type Parser from 'tree-sitter';
+import { buildPositionIndex, buildScopeTree, lookupLexicalName } from 'gitnexus-shared';
 import type { ParsedImport, Range } from 'gitnexus-shared';
-import { literalMethodName } from './identifiers.js';
+import { canonicalizeEcmaBindings } from './canonicalize-bindings.js';
+import { canonicalTypeScriptName, literalMethodName } from './identifiers.js';
 import { splitImportStatement } from './import-decomposer.js';
 import { interpretTsImport } from './interpret.js';
 import {
@@ -83,7 +85,7 @@ import { normalizeExtractedRoutePath } from '../../route-extractors/route-path.j
 import { isDev } from '../../utils/env.js';
 import { logger } from '../../../logger.js';
 
-function standaloneOwnership(tree: Parser.Tree, filePath: string): LexicalBindings['ownership'] {
+function standaloneScopes(tree: Parser.Tree, filePath: string) {
   const source = tree.rootNode.text;
   const scriptLanguage = tsCachedTreeMatchesGrammar(tree, 'file.tsx') ? 'tsx' : 'ts';
   const captures = jsCachedTreeMatchesGrammar(tree)
@@ -91,8 +93,45 @@ function standaloneOwnership(tree: Parser.Tree, filePath: string): LexicalBindin
     : emitTsScopeCaptures(source, filePath, tree, { scriptLanguage });
   // The JS/TS captures already carry the declaring scope and name space of
   // each runtime name claim. This lookup needs no type or call interpretation.
-  const parsed = extractScopes(captures, filePath, {});
-  return createLexicalBindings(parsed, 0, tree.rootNode).ownership;
+  return extractScopes(captures, filePath, {});
+}
+
+function standaloneOwnership(tree: Parser.Tree, filePath: string): LexicalBindings['ownership'] {
+  return createLexicalBindings(standaloneScopes(tree, filePath), 0, tree.rootNode).ownership;
+}
+
+type DecoratorOwner = (reference: Parser.SyntaxNode, name: string) => boolean;
+
+/** Different identifier spellings can denote the same local import or shadow. */
+function escapedDecoratorOwner(tree: Parser.Tree, filePath: string): DecoratorOwner {
+  try {
+    const parsed = canonicalizeEcmaBindings(standaloneScopes(tree, filePath));
+    const scopes = buildScopeTree(parsed.scopes);
+    const positions = buildPositionIndex(parsed.scopes);
+    return (reference, name) => {
+      const { row, column } = reference.startPosition;
+      const position = { startLine: row + 1, startCol: column };
+      const scope = positions.atPosition(filePath, position.startLine, column);
+      return (
+        scope !== undefined &&
+        lookupLexicalName(scope, name, { scopes }, { purpose: 'value', position }).scope?.kind ===
+          'Module'
+      );
+    };
+  } catch {
+    return () => false;
+  }
+}
+
+function decoratorOwner(tree: Parser.Tree, filePath: string, source: string): DecoratorOwner {
+  if (!source.includes('\\u')) {
+    return (reference) => isModuleValueBinding(reference, filePath, standaloneOwnership);
+  }
+  let lookup: DecoratorOwner | undefined;
+  return (reference, name) => {
+    lookup ??= escapedDecoratorOwner(tree, filePath);
+    return lookup(reference, name);
+  };
 }
 
 /**
@@ -131,54 +170,58 @@ const CLASS_DECLARATION_TYPES: ReadonlySet<string> = new Set([
 
 /** Literal spelling used to skip files without a controller or a matching named import. */
 const CONTROLLER_HINT = '@Controller';
+const METHOD_DECORATOR_PATTERN = [...NEST_METHOD_DECORATORS.keys()].join('|');
+// Aliases still import a Nest export name. An escape can hide its source spelling.
+const DECORATOR_IMPORT_HINT = new RegExp(
+  String.raw`\\|\b(?:Controller|${METHOD_DECORATOR_PATTERN})\b`,
+);
 
-interface DecoratorAliases {
-  filePath: string;
+interface DecoratorImports {
+  ownsValue: DecoratorOwner;
   names: Map<string, string | null>;
   hasController: boolean;
   hasMethod: boolean;
 }
 
-const aliasesByTree = new WeakMap<Parser.Tree, DecoratorAliases>();
+const decoratorImportsByTree = new WeakMap<Parser.Tree, DecoratorImports>();
 
-function collectDecoratorAliases(statement: Parser.SyntaxNode, aliases: DecoratorAliases) {
+function collectDecoratorImports(statement: Parser.SyntaxNode, imports: DecoratorImports) {
+  if (!DECORATOR_IMPORT_HINT.test(statement.text)) return;
   const target = statement.childForFieldName('source');
   const nest = target !== null && plainString(target) === '@nestjs/common';
   for (const capture of splitImportStatement(statement)) {
     const entry = interpretTsImport(capture);
-    if (entry?.kind !== 'alias') continue;
+    // A side-effect import has no binding; default and namespace bindings have
+    // no Nest decorator export under their local name.
+    if (!entry || !('importedName' in entry)) continue;
     const name = entry.importedName;
     const runtimeNest = nest && !entry.typeOnly;
     const controller = runtimeNest && name === 'Controller';
     const method = runtimeNest && NEST_METHOD_DECORATORS.has(name);
-    aliases.names.set(entry.localName, controller || method ? name : null);
-    aliases.hasController ||= controller;
-    aliases.hasMethod ||= method;
+    imports.names.set(canonicalTypeScriptName(entry.localName), controller || method ? name : null);
+    imports.hasController ||= controller;
+    imports.hasMethod ||= method;
   }
 }
 
-/** Both extraction passes use the same runtime imports from the original parsed tree. */
-function decoratorAliases(tree: Parser.Tree, filePath: string, source: string) {
-  const cached = aliasesByTree.get(tree);
+/** An explicit import determines a decorator's origin, even without an alias. */
+function decoratorImports(tree: Parser.Tree, filePath: string, source: string) {
+  const cached = decoratorImportsByTree.get(tree);
   if (cached) return cached;
-  if (
-    !source.includes('@') ||
-    !/\bas\b/.test(source) ||
-    (!source.includes('@nestjs/common') && !source.includes('\\'))
-  )
+  if (!source.includes('@') || !source.includes('import') || !DECORATOR_IMPORT_HINT.test(source))
     return undefined;
 
-  const aliases: DecoratorAliases = {
-    filePath,
+  const imports: DecoratorImports = {
+    ownsValue: decoratorOwner(tree, filePath, source),
     names: new Map(),
     hasController: false,
     hasMethod: false,
   };
   for (const statement of tree.rootNode.namedChildren) {
-    if (statement.type === 'import_statement') collectDecoratorAliases(statement, aliases);
+    if (statement.type === 'import_statement') collectDecoratorImports(statement, imports);
   }
-  aliasesByTree.set(tree, aliases);
-  return aliases;
+  decoratorImportsByTree.set(tree, imports);
+  return imports;
 }
 
 /** The decorator's name — `Controller` for `@Controller('x')`, `Get` for `@Get()`. */
@@ -187,13 +230,11 @@ function decoratorName(decorator: Parser.SyntaxNode): string | null {
   const identifier =
     inner?.type === 'call_expression' ? inner.childForFieldName('function') : inner;
   if (identifier?.type !== 'identifier') return null;
-  const local = identifier.text;
-  const aliases = aliasesByTree.get(decorator.tree);
-  const imported = aliases?.names.get(local);
-  if (imported === undefined || !aliases) return local;
-  return imported && isModuleValueBinding(identifier, aliases.filePath, standaloneOwnership)
-    ? imported
-    : null;
+  const local = canonicalTypeScriptName(identifier.text);
+  const bindings = decoratorImportsByTree.get(decorator.tree);
+  const imported = bindings?.names.get(local);
+  if (imported === undefined || !bindings) return local;
+  return imported && bindings.ownsValue(identifier, local) ? imported : null;
 }
 
 /**
@@ -472,8 +513,8 @@ export function extractNestRoutes(
   lineOffset = 0,
 ): ExtractedDecoratorRoute[] {
   const source = tree.rootNode.text;
-  const aliases = decoratorAliases(tree, filePath, source);
-  if (!source.includes(CONTROLLER_HINT) && !aliases?.hasController) return [];
+  const decorators = decoratorImports(tree, filePath, source);
+  if (!source.includes(CONTROLLER_HINT) && !decorators?.hasController) return [];
 
   const out: ExtractedDecoratorRoute[] = [];
 
@@ -510,9 +551,7 @@ export function extractNestRoutes(
  * Cheap candidate gate for classes with a base or a canonical method decorator.
  * Named imports contribute their aliases separately.
  */
-const INHERITANCE_HINT = new RegExp(
-  String.raw`\bextends\b|@(?:${[...NEST_METHOD_DECORATORS.keys()].join('|')})\b`,
-);
+const INHERITANCE_HINT = new RegExp(String.raw`\bextends\b|@(?:${METHOD_DECORATOR_PATTERN})\b`);
 
 /**
  * What this file contributes to routes inherited ACROSS files, or `undefined`
@@ -543,15 +582,15 @@ export function extractNestInheritanceFacts(
   let classes: NestClassFacts[] = [];
   let controllers: NestOpenController[] = [];
   const text = tree.rootNode.text;
-  const aliases = decoratorAliases(tree, filePath, text);
-  if (INHERITANCE_HINT.test(text) || aliases?.hasMethod) {
+  const decorators = decoratorImports(tree, filePath, text);
+  if (INHERITANCE_HINT.test(text) || decorators?.hasMethod) {
     const root = tree.rootNode;
     const byName = indexClassesByName(root);
     const anonymous = text.includes('default') ? anonymousDefaultClass(root) : undefined;
     if (byName.size > 0 || anonymous !== undefined) {
       const imports = importedClasses(parsedImports);
       classes = classFacts(exportsOf, byName, anonymous, filePath, imports, lineOffset);
-      if (imports.size && (text.includes(CONTROLLER_HINT) || aliases?.hasController)) {
+      if (imports.size && (text.includes(CONTROLLER_HINT) || decorators?.hasController)) {
         controllers = openControllers(root, byName, filePath, imports, lineOffset);
       }
     }
