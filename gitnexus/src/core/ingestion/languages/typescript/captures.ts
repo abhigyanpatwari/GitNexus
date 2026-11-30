@@ -1216,7 +1216,8 @@ function qualifiedHeritageName(node: SyntaxNode): string | undefined {
   }
   if (!current || !['identifier', 'type_identifier'].includes(current.type)) return undefined;
   parts.push(canonicalTypeScriptName(current.text));
-  return parts.reverse().join('.');
+  parts.reverse();
+  return parts.join('.');
 }
 
 /** Resolve a TypeScript heritage base node to its bare simple-identifier node.
@@ -1447,7 +1448,8 @@ function peelConstructorWrappers(declarator: SyntaxNode): WrappedConstructor | n
 /** The target type of `asNode` when the query's assertion patterns accept it. */
 function assertionTarget(asNode: SyntaxNode | null): SyntaxNode | null {
   if (asNode === null) return null;
-  const target = asNode.namedChildren.filter((child) => !child.isExtra).at(-1);
+  let target = asNode.lastNamedChild;
+  while (target?.isExtra) target = target.previousNamedSibling;
   return target && ASSERTION_TARGET_TYPES.has(target.type) ? target : null;
 }
 
