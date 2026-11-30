@@ -1,0 +1,19 @@
+gitnexus/src/mcp/local/local-backend.ts
+  s_49b0db064966f4::t_239b2bdede7b87 7880-7896,7903
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "6cac200025cfde48425a49ae84e926d427e697c4",
+  "prompts": {},
+  "sessions": {
+    "s_49b0db064966f4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a0d397-6e31-7cc0-883c-144c09687cea",
+        "model": "unknown"
+      },
+      "human_author": "Abhinav Pandey <abhinavpandey1230@gmail.com>"
+    }
+  }
+}
