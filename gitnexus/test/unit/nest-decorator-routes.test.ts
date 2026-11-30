@@ -32,6 +32,17 @@ const urls = (source: string) => format(extract(source));
 const jsUrls = (source: string) => format(extractJs(source));
 
 describe('NestJS decorator routes', () => {
+  it.each([extract, extractJs])('enumerates array indices before other prototype keys', (read) => {
+    const names = ['10', '09', '4294967295', '2', '4294967294', '__proto__', '0'];
+    const members = names.map((name) => `@Get('${name}') '${name}'() {}`).join('\n');
+    const expected = ['0', '2', '10', '4294967294', '09', '4294967295', '__proto__'];
+    const direct = `@Controller('x') class Direct { ${members} }`;
+    const inherited = `class Base { ${members} } @Controller('x') class Child extends Base {}`;
+    for (const source of [direct, inherited]) {
+      expect(read(source).map((route) => route.routePath)).toEqual(expected);
+    }
+  });
+
   it('joins the controller prefix with each method path', () => {
     expect(
       urls(`
@@ -951,6 +962,34 @@ describe('NestJS decorator routes', () => {
         export class XController extends Mid {}
       `),
     ).toEqual(['POST /x/moved', 'GET /x/kept']);
+  });
+
+  it.each([
+    ['TypeScript', urls],
+    ['JavaScript', jsUrls],
+  ] as const)('respects lexical value bindings in standalone %s extraction', (_language, read) => {
+    expect(
+      read(`
+      class Base { @Get('ping') ping() {} }
+      function build({ provider: Base }) {
+        @Controller('parameter') class FromParameter extends Base {}
+      }
+      function initialize() {
+        if (true) { var Base = class {}; }
+        @Controller('variable') class FromVariable extends Base {}
+      }
+      try {} catch (Base) {
+        @Controller('catch') class FromCatch extends Base {}
+      }
+      for (const Base of []) {
+        @Controller('loop') class FromLoop extends Base {}
+      }
+      function useModule({ Base: other = Base }) {
+        { const Base = other; void Base; }
+        @Controller('visible') class FromModule extends Base {}
+      }
+    `),
+    ).toEqual(['GET /visible/ping']);
   });
 
   it('does not inherit a decorated static method or accessor of the base', () => {
