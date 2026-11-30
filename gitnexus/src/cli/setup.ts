@@ -151,7 +151,7 @@ function selectedCodingAgents(values: string[] | string | undefined): Set<Editor
  */
 function hasWindowsNativeAddon(launcher: string): boolean {
   try {
-    const resolved = fsSync.realpathSync(launcher);
+    const resolved = fsSync.realpathSync.native(launcher);
     const openFlags = fsSync.constants.O_RDONLY | fsSync.constants.O_NONBLOCK;
     let cliEntry = resolved;
 
@@ -180,8 +180,10 @@ function hasWindowsNativeAddon(launcher: string): boolean {
         return false;
       }
 
-      cliEntry = fsSync.realpathSync(
-        path.join(path.dirname(resolved), 'node_modules', 'gitnexus', 'dist', 'cli', 'index.js'),
+      // npm's shell shim computes $basedir from the invoked $0, including symlinks.
+      const invokedDirectory = fsSync.realpathSync.native(path.dirname(launcher));
+      cliEntry = fsSync.realpathSync.native(
+        path.join(invokedDirectory, 'node_modules', 'gitnexus', 'dist', 'cli', 'index.js'),
       );
     }
 
@@ -227,64 +229,62 @@ function runningUnderWsl(): boolean {
   );
 }
 
+function* wslGitnexusExecutables(): Generator<string> {
+  for (const directory of process.env.PATH?.split(path.delimiter) ?? []) {
+    let candidate: string;
+    try {
+      // Lexically collapsing '..' across a symlink can select a different installation.
+      const prefix = directory.split(path.sep).includes('..')
+        ? fsSync.realpathSync.native(directory)
+        : directory;
+      candidate = path.resolve(prefix, 'gitnexus');
+      if (!fsSync.statSync(candidate).isFile()) continue;
+      fsSync.accessSync(candidate, fsSync.constants.X_OK);
+    } catch {
+      continue;
+    }
+    yield candidate;
+  }
+}
+
 /**
  * Resolve the absolute path to the `gitnexus` binary if it's installed
  * globally (or via npm -g / yarn global). Returns null when not found.
  */
 function resolveGitnexusBin(): string | null {
+  if (runningUnderWsl()) {
+    let foundWindows = false;
+    for (const candidate of wslGitnexusExecutables()) {
+      if (!hasWindowsNativeAddon(candidate)) return candidate;
+      foundWindows = true;
+    }
+    if (foundWindows) {
+      throw new Error(
+        'Only Windows-native GitNexus installations were found under WSL. ' +
+          'Install GitNexus using Linux npm and a Linux-owned npm prefix, ' +
+          'then run gitnexus setup again.',
+      );
+    }
+    return null;
+  }
+
   const isWin = process.platform === 'win32';
-  const isWsl = runningUnderWsl();
-
-  let lines: string[];
-
   try {
-    const cmd = isWin ? 'where' : 'which';
-
-    // Under WSL, inspect every candidate instead of stopping
-    // at the first potentially incompatible installation.
-    const args = isWsl ? ['-a', 'gitnexus'] : ['gitnexus'];
-
-    const output = execFileSync(cmd, args, {
+    const output = execFileSync(isWin ? 'where' : 'which', ['gitnexus'], {
       encoding: 'utf-8',
       timeout: 5000,
       stdio: ['ignore', 'pipe', 'ignore'],
       windowsHide: true,
     });
-
-    lines = output
+    const lines = output
       .split('\n')
       .map((line) => line.trim())
       .filter(Boolean);
+    if (isWin) return lines.find((line) => /\.(cmd|bat)$/i.test(line)) ?? null;
+    return lines[0] ?? null;
   } catch {
     return null;
   }
-
-  if (isWin) {
-    const cmdLine = lines.find((line) => /\.(cmd|bat)$/i.test(line));
-    return cmdLine || null;
-  }
-
-  if (!isWsl) {
-    return lines[0] || null;
-  }
-
-  for (const candidate of lines) {
-    if (!hasWindowsNativeAddon(candidate)) {
-      return candidate;
-    }
-  }
-
-  if (lines.length > 0) {
-    // Avoid falling back to another PATH-dependent command
-    // when every discovered installation is incompatible.
-    throw new Error(
-      'Only Windows-native GitNexus installations were found under WSL. ' +
-        'Install GitNexus using Linux npm and a Linux-owned npm prefix, ' +
-        'then run gitnexus setup again.',
-    );
-  }
-
-  return null;
 }
 
 /**
@@ -1223,6 +1223,22 @@ function getCodexMcpTomlSection(entry: ReturnType<typeof getMcpEntry>): string {
   return `[${getEditorTargets().codex.tomlSection}]\ncommand = ${command}\nargs = ${args}\n`;
 }
 
+// A stored shell command and Node can interpret a parent segment on opposite sides
+// of a symlink. Keep that command untouched and show an unambiguous replacement.
+function hasAmbiguousWslLauncherDirectory(command: string): boolean {
+  if (!runningUnderWsl() || !path.isAbsolute(command) || !command.split(path.sep).includes('..')) {
+    return false;
+  }
+  const directory = path.dirname(command);
+  try {
+    return (
+      fsSync.realpathSync.native(directory) !== fsSync.realpathSync.native(path.resolve(directory))
+    );
+  } catch {
+    return true;
+  }
+}
+
 function isWindowsCodexLauncher(command: string): boolean {
   if (!runningUnderWsl()) return false;
   if (command !== 'gitnexus') {
@@ -1232,17 +1248,29 @@ function isWindowsCodexLauncher(command: string): boolean {
   }
 
   // Inspect the first executable Codex would find, without running a PATH helper.
-  for (const directory of process.env.PATH?.split(path.delimiter) ?? []) {
-    const candidate = path.resolve(directory, command);
-    try {
-      if (!fsSync.statSync(candidate).isFile()) continue;
-      fsSync.accessSync(candidate, fsSync.constants.X_OK);
-    } catch {
-      continue;
-    }
-    return hasWindowsNativeAddon(candidate);
+  const candidate = wslGitnexusExecutables().next();
+  return !candidate.done && hasWindowsNativeAddon(candidate.value);
+}
+
+function validateExistingCodexMcpServer(
+  server: Record<string, unknown>,
+  expectedCommand: string,
+  setLauncher: string,
+): void {
+  const command = typeof server.command === 'string' ? server.command : '';
+  if (!command.trim() && !hasCodexHttpUrl(server)) {
+    throw new Error(`The existing gitnexus MCP entry has no command or URL. ${setLauncher}`);
   }
-  return false;
+  if (hasAmbiguousWslLauncherDirectory(command)) {
+    throw new Error(
+      `The existing stdio command contains '..' and cannot be verified unambiguously. Shell and Node path resolution can launch different installations. ${setLauncher}`,
+    );
+  }
+  if (command && command !== expectedCommand && isWindowsCodexLauncher(command)) {
+    throw new Error(
+      `The existing stdio configuration uses a Windows-native GitNexus launcher. ${setLauncher}`,
+    );
+  }
 }
 
 /**
@@ -1266,15 +1294,7 @@ async function upsertCodexConfigToml(
   const server = codexMcpServer(existing);
   const setLauncher = `Set command to ${JSON.stringify(entry.command)} and args to ${JSON.stringify(entry.args)} in ${configPath}.`;
   if (server) {
-    const command = typeof server.command === 'string' ? server.command : '';
-    if (!command.trim() && !hasCodexHttpUrl(server)) {
-      throw new Error(`The existing gitnexus MCP entry has no command or URL. ${setLauncher}`);
-    }
-    if (command && command !== entry.command && isWindowsCodexLauncher(command)) {
-      throw new Error(
-        `The existing stdio configuration uses a Windows-native GitNexus launcher. ${setLauncher}`,
-      );
-    }
+    validateExistingCodexMcpServer(server, entry.command, setLauncher);
     return false;
   }
 
