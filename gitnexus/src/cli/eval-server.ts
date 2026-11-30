@@ -28,9 +28,11 @@
  *   POST /tool/:name   — Call a tool. Body is JSON arguments. Returns formatted text.
  *   POST /reindex      — Opt-in index refresh. Requires an auth token, rejects browser
  *                        (Origin) requests, and requires GITNEXUS_MCP_ENABLE_REFRESH=1.
- *                        `repo` is a registered name or exact path of a listed checkout;
- *                        ambiguous names return 409 with candidates. Returns status, repo,
- *                        duration_ms, indexedAt, lastCommit, staleness, and stats.
+ *                        `repo` accepts a case-insensitive registered name or an exact checkout path.
+ *                        If a name matches multiple checkouts, even with different casing, the
+ *                        server returns 409 with candidate paths. Pass one of those paths to retry.
+ *                        Success returns status, repo, duration_ms, indexedAt, lastCommit,
+ *                        staleness, and stats.
  *   GET  /health       — Health check. Returns {"status":"ok","repos":[...]}
  *   POST /shutdown     — Graceful shutdown.
  */
