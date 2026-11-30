@@ -43,7 +43,8 @@ other `gitnexus-*` skills install to). To make this skill auto-discoverable in
 every Codex session:
 
 ```
-cp -r .claude/skills/gitnexus-plan ~/.agents/skills/gitnexus-plan
+mkdir -p ~/.agents/skills/gitnexus-plan
+cp -R .claude/skills/gitnexus-plan/. ~/.agents/skills/gitnexus-plan/
 ```
 
 Codex prompts are user-level only (not repo-shareable). Optionally, for an
