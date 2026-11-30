@@ -726,7 +726,9 @@ class VisibleRoutes {
     for (const group of groups) {
       const remaining = this.remaining(group.masked);
       if (remaining === 0) continue;
-      if (group.masked.size && remaining > winners.length) {
+      // A per-group scan visits every live method. Charge it to this group's own
+      // overrides only when its surviving entries are at most as numerous.
+      if (group.masked.size && remaining > group.masked.size) {
         contested.push(group);
         continue;
       }
