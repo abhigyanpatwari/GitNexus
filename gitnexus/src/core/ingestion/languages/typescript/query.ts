@@ -1255,41 +1255,6 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 ;; argument types for overload resolution (see free-call-fallback's
 ;; site.arity / site.argumentTypes filtering).
 
-;; References — member calls: \`obj.method()\` (includes optional chain).
-;; The (_) wildcard matches any named receiver including \`this\` /
-;; \`super\` (both are named nodes in tree-sitter-typescript, unlike C#'s
-;; anonymous tokens).
-(call_expression
-  function: (member_expression
-    object: (_) @reference.receiver
-    property: (property_identifier) @reference.name)) @reference.call.member
-
-;; Awaited member call with generics: \`await svc.m<T>(...)\` — re-associated
-;; as \`call_expression(function: await_expression(member_expression))\`.
-(call_expression
-  function: (await_expression
-    (member_expression
-      object: (_) @reference.receiver
-      property: (property_identifier) @reference.name))) @reference.call.member
-
-;; Literal bracket calls use the evaluated property key.
-(call_expression
-  function: (subscript_expression
-    object: (_) @reference.receiver
-    index: ${literalPropertyKeyQuery} @reference.name)) @reference.call.member
-
-;; Private member call: \`this.#m()\`, and \`await this.#m<T>()\`.
-(call_expression
-  function: (member_expression
-    object: (_) @reference.receiver
-    property: (private_property_identifier) @reference.name)) @reference.call.member
-
-(call_expression
-  function: (await_expression
-    (member_expression
-      object: (_) @reference.receiver
-      property: (private_property_identifier) @reference.name))) @reference.call.member
-
 ;; References — constructor calls: \`new User()\` / \`new ns.User()\`.
 (new_expression
   constructor: (identifier) @reference.name) @reference.call.constructor
@@ -1298,30 +1263,9 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
   constructor: (member_expression
     property: (property_identifier) @reference.name) @reference.call.constructor.qualified @reference.qualified-name) @reference.call.constructor
 
-;; References — write access: \`obj.field = value\`.
-(assignment_expression
-  left: (member_expression
-    object: (_) @reference.receiver
-    property: (property_identifier) @reference.name)) @reference.write.member
-
-(augmented_assignment_expression
-  left: (member_expression
-    object: (_) @reference.receiver
-    property: (property_identifier) @reference.name)) @reference.write.member
-
-(assignment_expression
-  left: (member_expression
-    object: (_) @reference.receiver
-    property: (private_property_identifier) @reference.name)) @reference.write.member
-
-(augmented_assignment_expression
-  left: (member_expression
-    object: (_) @reference.receiver
-    property: (private_property_identifier) @reference.name)) @reference.write.member
-
-;; Property reads through dot access or a constant subscript. Call targets,
-;; assignment targets and JSX component names also match this syntax.
-;; \`emitTsScopeCaptures\` filters them using the access node's parent.
+;; A dot access or constant subscript supplies the receiver and name for a member
+;; reference. The emitter uses the enclosing operation, across grouping parentheses,
+;; to distinguish reads, method calls and writes. Constructors and JSX have their own rules.
 (member_expression
   object: (_) @reference.receiver
   property: (property_identifier) @reference.name) @reference.read.member
