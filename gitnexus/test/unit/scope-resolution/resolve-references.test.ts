@@ -777,13 +777,13 @@ describe('shared property candidates across reference sites', () => {
       atRange: range(line, 0, line, 10),
       explicitReceiver: { name: 'obj' },
     }));
-    let eligibilityReads = 0;
+    const eligibilityReads = Array<number>(count).fill(0);
     const definitions = Array.from({ length: count }, (_, i) => ({
       id: `Property:owner${i}.js:shared`,
       filePath: `owner${i}.js`,
       fromReturnShape: false,
       get enumMember() {
-        eligibilityReads++;
+        eligibilityReads[i]++;
         return false;
       },
     }));
@@ -809,6 +809,6 @@ describe('shared property candidates across reference sites', () => {
       true,
     );
     expect(result).toMatchObject({ emitted: 0, crossLanguageOnly: count });
-    expect(eligibilityReads).toBeLessThanOrEqual(count);
+    expect(eligibilityReads).toEqual(Array<number>(count).fill(1));
   });
 });
