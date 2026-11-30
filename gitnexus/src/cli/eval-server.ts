@@ -44,6 +44,7 @@ import path from 'node:path';
 import { parseEnv } from 'node:util';
 import {
   LocalBackend,
+  reindexCheckoutKey,
   type RepoListing,
   type ListReposPagination,
 } from '../mcp/local/local-backend.js';
@@ -52,7 +53,7 @@ import { cliInfo, cliWarn, cliError } from './cli-message.js';
 import { formatDetectChangesResult } from './detect-changes-format.js';
 import { formatSymbolLine } from './format-symbol.js';
 import { MCP_REFRESH_TOOL, resolveMcpRefreshMode } from '../mcp/refresh-policy.js';
-import { canonicalizePath, RegistryAmbiguousTargetError } from '../storage/repo-manager.js';
+import { RegistryAmbiguousTargetError } from '../storage/repo-manager.js';
 
 export { formatDetectChangesResult } from './detect-changes-format.js';
 
@@ -229,28 +230,60 @@ type ReindexTargetResolution =
   | { kind: 'ambiguous'; candidates: { name: string; path: string }[] }
   | { kind: 'unknown' };
 
-function resolveReindexTarget(repos: RepoListing[], repoParam: string): ReindexTargetResolution {
-  const isPath = path.isAbsolute(repoParam) || repoParam.includes('/') || repoParam.includes('\\');
-  if (isPath) {
-    const canonicalTarget = canonicalizePath(repoParam);
-    const pathMatch = repos.find((repo) => {
-      const canonicalRepoPath = canonicalizePath(repo.path);
-      return process.platform === 'win32'
-        ? canonicalRepoPath.toLowerCase() === canonicalTarget.toLowerCase()
-        : canonicalRepoPath === canonicalTarget;
-    });
-    if (pathMatch) return { kind: 'ok', target: pathMatch.path };
-  }
+type ReindexTarget = Pick<RepoListing, 'name' | 'path'>;
 
-  const namedMatches = repos.filter((repo) => repo.name === repoParam);
-  if (namedMatches.length === 1) return { kind: 'ok', target: namedMatches[0].name };
-  if (namedMatches.length > 1) {
-    return {
-      kind: 'ambiguous',
-      candidates: namedMatches.map(({ name, path }) => ({ name, path })),
-    };
+function indexReindexTargets(repos: ReindexTarget[]) {
+  const byName = new Map<string, ReindexTarget[]>();
+  for (const repo of repos) {
+    const named = byName.get(repo.name);
+    if (named) named.push(repo);
+    else byName.set(repo.name, [repo]);
   }
-  return { kind: 'unknown' };
+  let byPath: Map<string, ReindexTarget> | undefined;
+  const resolve = (repoParam: string): ReindexTargetResolution => {
+    if (path.isAbsolute(repoParam) || repoParam.includes('/') || repoParam.includes('\\')) {
+      if (!byPath) {
+        byPath = new Map();
+        for (const repo of repos) {
+          const key = reindexCheckoutKey(repo.path);
+          if (!byPath.has(key)) byPath.set(key, repo);
+        }
+      }
+      const match = byPath.get(reindexCheckoutKey(repoParam));
+      if (match) return { kind: 'ok', target: match.path };
+    }
+    const named = byName.get(repoParam);
+    if (!named) return { kind: 'unknown' };
+    if (named.length === 1) return { kind: 'ok', target: named[0].path };
+    return { kind: 'ambiguous', candidates: named.map(({ name, path }) => ({ name, path })) };
+  };
+  return { resolve, repos };
+}
+
+// Calls may share a validation only if they arrive before it reads the registry.
+// A later caller waits for the next batch so it observes intervening registrations.
+type ReindexTargetBatch = Promise<ReturnType<typeof indexReindexTargets>>;
+const reindexBatches = new WeakMap<
+  LocalBackend,
+  { tail: Promise<void>; queued?: ReindexTargetBatch }
+>();
+
+function getReindexTargets(backend: LocalBackend): ReindexTargetBatch {
+  const batches = reindexBatches.get(backend) ?? { tail: Promise.resolve(), queued: undefined };
+  if (batches.queued) return batches.queued;
+
+  const next = batches.tail.then(async () => {
+    batches.queued = undefined;
+    return indexReindexTargets(await backend.listReindexTargets());
+  });
+  batches.queued = next;
+  const finish = () => {
+    if (!batches.queued && batches.tail === settled) reindexBatches.delete(backend);
+  };
+  const settled = next.then(finish, finish);
+  batches.tail = settled;
+  reindexBatches.set(backend, batches);
+  return next;
 }
 
 export async function reindexRepository(
@@ -289,8 +322,8 @@ export async function reindexRepository(
     return { statusCode: 400, payload: { error: 'A string "repo" is required.' } };
   }
 
-  const repos = await backend.listRepos();
-  const target = resolveReindexTarget(repos, args.repo);
+  let snapshot = await getReindexTargets(backend);
+  const target = snapshot.resolve(args.repo);
   if (target.kind === 'unknown') {
     return { statusCode: 404, payload: { error: `Unknown repository: ${args.repo}` } };
   }
@@ -307,7 +340,14 @@ export async function reindexRepository(
   const endRefresh = tracker.begin();
   let result: any;
   try {
-    result = await backend.callTool(MCP_REFRESH_TOOL, { repo: target.target });
+    const running = backend.callTool(
+      MCP_REFRESH_TOOL,
+      { repo: target.target },
+      { reindexTargets: snapshot.repos },
+    );
+    // Release large discovery results while the independent indexing job runs.
+    snapshot = undefined;
+    result = await running;
   } finally {
     endRefresh();
   }
