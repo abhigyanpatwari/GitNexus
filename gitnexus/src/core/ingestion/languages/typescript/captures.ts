@@ -37,7 +37,9 @@ import {
   nodeToCapture,
   syntheticCapture,
   type SyntaxNode,
+  sourceRangeKey,
 } from '../../utils/ast-helpers.js';
+import { interpretTsTypeBinding } from './interpret.js';
 import {
   collectEsmExportEvidence,
   localExportSpecifiers,
@@ -1049,7 +1051,8 @@ export function emitTsScopeCaptures(
   synthesizeCjsModuleExports(tree.rootNode, filePath, out, localImports);
 
   recordConditionalEsmExports(filePath, exportEvidence?.conditionalEsmExports, out);
-  return out;
+  const declaredCastSites = synthesizeWrappedConstructorBindings(tree.rootNode, out);
+  return preferDeclaredTypesInConstructorCasts(out, declaredCastSites);
 }
 
 /** Select matching nodes in the existing parent-first, right-to-left order. */
@@ -1208,12 +1211,13 @@ function qualifiedHeritageName(node: SyntaxNode): string | undefined {
     const member = current.childForFieldName('property') ?? current.childForFieldName('name');
     if (!member || !['type_identifier', 'property_identifier', 'identifier'].includes(member.type))
       return undefined;
-    parts.unshift(canonicalTypeScriptName(member.text));
+    parts.push(canonicalTypeScriptName(member.text));
     current = current.childForFieldName('object') ?? current.childForFieldName('module');
   }
-  return current && ['identifier', 'type_identifier'].includes(current.type)
-    ? [canonicalTypeScriptName(current.text), ...parts].join('.')
-    : undefined;
+  if (!current || !['identifier', 'type_identifier'].includes(current.type)) return undefined;
+  parts.push(canonicalTypeScriptName(current.text));
+  parts.reverse();
+  return parts.join('.');
 }
 
 /** Resolve a TypeScript heritage base node to its bare simple-identifier node.
@@ -1312,6 +1316,244 @@ function synthesizeDestructuringBindings(root: SyntaxNode, out: CaptureMatch[]):
       }
     }
   }
+}
+
+/** Expression wrappers peeled to reach the `new` expression of an initializer. */
+const CONSTRUCTOR_WRAPPER_TYPES: ReadonlySet<string> = new Set([
+  'parenthesized_expression',
+  'satisfies_expression',
+  'as_expression',
+  'non_null_expression',
+]);
+
+/**
+ * Wrapper stacks the query already binds as `@type-binding.constructor`
+ * when the constructor is a bare identifier: `new X() as T`, `new X()!` and
+ * `new X() as unknown as T`. Emitting them here as well would duplicate the
+ * binding. (The query has no member-expression form of these, so
+ * `new models.X() as T` is still bound here.)
+ */
+const QUERY_BOUND_WRAPPER_STACKS: ReadonlySet<string> = new Set([
+  'as_expression',
+  'non_null_expression',
+  'as_expression>as_expression',
+]);
+
+/** `as` targets the query's `@type-binding.assertion` patterns accept. */
+const ASSERTION_TARGET_TYPES: ReadonlySet<string> = new Set([
+  'type_identifier',
+  'nested_type_identifier',
+  'generic_type',
+]);
+
+/**
+ * `const u = (new User())`, `((new User()))`, `new User() satisfies Shape`,
+ * `(new User() satisfies Shape)!` — bind `u` to the constructed class.
+ *
+ * Parentheses, `satisfies` and `!` never change the value's type. An `as`
+ * does, so the stack is given the same two bindings the query gives an
+ * unwrapped `new X() as T`: the constructor (`constructor-inferred`) and,
+ * for the outermost `as`, its target (`@type-binding.assertion`, which
+ * outranks it). interpretTsTypeBinding drops a non-discriminating target
+ * (`any`, `unknown`), so `(new X() as any)` still binds X while
+ * `(new X() as Y)` binds Y. A query pattern matches one fixed nesting depth,
+ * so arbitrary stacks are walked here.
+ *
+ * The matches are merged into `out` in source order rather than appended:
+ * equal-strength bindings for one name resolve last-wins, so an appended
+ * `let x = (new A())` would override a later `x = new B()`.
+ */
+function synthesizeWrappedConstructorBindings(root: SyntaxNode, out: CaptureMatch[]): Set<string> {
+  const additions: CaptureMatch[] = [];
+  const wrappedNames = new Set<string>();
+  const declaredCastSites = new Set<string>();
+  for (const node of root.descendantsOfType('variable_declarator')) {
+    const nameNode = node.childForFieldName('name');
+    const wrapped = nameNode?.type === 'identifier' ? peelConstructorWrappers(node) : null;
+    if (nameNode === null || wrapped === null) continue;
+    wrappedNames.add(canonicalTypeScriptName(nameNode.text));
+    const { stack, constructorNode, outermostAs } = wrapped;
+    const queryBound =
+      constructorNode.type === 'identifier' && QUERY_BOUND_WRAPPER_STACKS.has(stack.join('>'));
+    if (!queryBound) {
+      additions.push(
+        typeBindingMatch(
+          node,
+          nameNode,
+          constructorNode,
+          '@type-binding.constructor',
+          wrapped.typeName,
+        ),
+      );
+    }
+    // A directly `as`-valued declarator already gets its assertion from the query.
+    const target = stack[0] === 'as_expression' ? null : assertionTarget(outermostAs);
+    if (target !== null) {
+      additions.push(typeBindingMatch(node, nameNode, target, '@type-binding.assertion'));
+    }
+    if (outermostAs && node.childForFieldName('type')) {
+      declaredCastSites.add(sourceRangeKey(nodeToCapture('@type-binding.name', nameNode).range));
+    }
+  }
+  mergeWrappedBindings(out, additions, wrappedNames);
+  return declaredCastSites;
+}
+
+/** Distinguish a written variable type from an equally strong cast on its initializer. */
+function preferDeclaredTypesInConstructorCasts(
+  matches: CaptureMatch[],
+  sites: ReadonlySet<string>,
+): CaptureMatch[] {
+  if (sites.size === 0) return matches;
+  const informative = new Set<string>();
+  for (const match of matches) {
+    const name = match['@type-binding.name'];
+    if (!name || !match['@type-binding.annotation']) continue;
+    const site = sourceRangeKey(name.range);
+    if (sites.has(site) && interpretTsTypeBinding(match)) informative.add(site);
+  }
+  return matches.filter((match) => {
+    const name = match['@type-binding.assertion'] && match['@type-binding.name'];
+    return !name || !informative.has(sourceRangeKey(name.range));
+  });
+}
+
+interface WrappedConstructor {
+  /** Wrapper node types from the declarator value inward. */
+  readonly stack: readonly string[];
+  /** The `new` expression's constructor: an identifier or member expression. */
+  readonly constructorNode: SyntaxNode;
+  readonly typeName: string;
+  readonly outermostAs: SyntaxNode | null;
+}
+
+/** Peel the declarator's value down to a wrapped `new X()`; null otherwise. */
+function peelConstructorWrappers(declarator: SyntaxNode): WrappedConstructor | null {
+  let value = declarator.childForFieldName('value');
+  const stack: string[] = [];
+  let outermostAs: SyntaxNode | null = null;
+  while (value !== null && CONSTRUCTOR_WRAPPER_TYPES.has(value.type)) {
+    stack.push(value.type);
+    if (value.type === 'as_expression') outermostAs ??= value;
+    value = value.namedChildren.find((child) => !child.isExtra) ?? null;
+  }
+  if (stack.length === 0 || value?.type !== 'new_expression') return null;
+  const constructorNode = value.childForFieldName('constructor');
+  if (!constructorNode) return null;
+  const typeName =
+    constructorNode.type === 'identifier'
+      ? constructorNode.text
+      : qualifiedHeritageName(constructorNode);
+  return typeName ? { stack, constructorNode, typeName, outermostAs } : null;
+}
+
+/** The target type of `asNode` when the query's assertion patterns accept it. */
+function assertionTarget(asNode: SyntaxNode | null): SyntaxNode | null {
+  if (asNode === null) return null;
+  let target = asNode.lastNamedChild;
+  if (target?.isExtra) {
+    // A previous-sibling lookup scans from the start of the parent in Tree-sitter.
+    const children = asNode.namedChildren;
+    let i = children.length - 1;
+    while (i >= 0 && children[i].isExtra) i--;
+    target = children[i] ?? null;
+  }
+  return target && ASSERTION_TARGET_TYPES.has(target.type) ? target : null;
+}
+
+function typeBindingMatch(
+  declarator: SyntaxNode,
+  nameNode: SyntaxNode,
+  typeNode: SyntaxNode,
+  anchor: '@type-binding.constructor' | '@type-binding.assertion',
+  typeText = typeNode.text,
+): CaptureMatch {
+  return {
+    '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, nameNode.text),
+    '@type-binding.type': syntheticCapture('@type-binding.type', typeNode, typeText),
+    [anchor]: syntheticCapture(anchor, declarator, declarator.text),
+  };
+}
+
+/**
+ * The extractor takes the last equally strong binding for each name. Query
+ * matches and independently synthesized matches can arrive in different
+ * orders, so sort the competing bindings by their identifier positions.
+ */
+function mergeWrappedBindings(
+  out: CaptureMatch[],
+  additions: readonly CaptureMatch[],
+  wrappedNames: ReadonlySet<string>,
+): void {
+  if (wrappedNames.size === 0) return;
+  for (const addition of additions) out.push(addition);
+
+  const slots: number[] = [];
+  const bindings: CaptureMatch[] = [];
+  for (const [index, match] of out.entries()) {
+    const name = match['@type-binding.name'];
+    if (
+      !name ||
+      !match['@type-binding.type'] ||
+      !wrappedNames.has(canonicalTypeScriptName(name.text))
+    )
+      continue;
+    slots.push(index);
+    bindings.push(match);
+  }
+  const ordered = bindingsInSourceOrder(bindings);
+  for (const [i, slot] of slots.entries()) out[slot] = ordered[i];
+}
+
+/** Stable byte passes on Tree-sitter's unsigned row and column preserve same-site capture order. */
+function bindingsInSourceOrder(bindings: CaptureMatch[]): CaptureMatch[] {
+  const rangeOf = (match: CaptureMatch) => match['@type-binding.name'].range;
+  const inOrder = bindings.every((match, index) => {
+    if (index === 0) return true;
+    const prev = rangeOf(bindings[index - 1]);
+    const next = rangeOf(match);
+    return (
+      prev.startLine < next.startLine ||
+      (prev.startLine === next.startLine && prev.startCol <= next.startCol)
+    );
+  });
+  if (inOrder) return bindings;
+
+  let input = bindings;
+  let output = new Array<CaptureMatch>(bindings.length);
+  const offsets = new Uint32Array(256);
+  // Column is the secondary key. Each stable pass keeps all less-significant ordering.
+  for (const key of ['startCol', 'startLine'] as const) {
+    const first = rangeOf(input[0])[key];
+    let varyingBits = 0;
+    for (const match of input) varyingBits |= first ^ rangeOf(match)[key];
+    for (let shift = 0; shift < 32; shift += 8) {
+      if (((varyingBits >>> shift) & 255) === 0) continue;
+      scatterBindingByte(input, output, offsets, key, shift);
+      [input, output] = [output, input];
+    }
+  }
+  return input;
+}
+
+function scatterBindingByte(
+  input: readonly CaptureMatch[],
+  output: CaptureMatch[],
+  offsets: Uint32Array,
+  key: 'startCol' | 'startLine',
+  shift: number,
+): void {
+  const bucketOf = (match: CaptureMatch) =>
+    (match['@type-binding.name'].range[key] >>> shift) & 255;
+  offsets.fill(0);
+  for (const match of input) offsets[bucketOf(match)]++;
+  let next = 0;
+  for (let bucket = 0; bucket < offsets.length; bucket++) {
+    const count = offsets[bucket];
+    offsets[bucket] = next;
+    next += count;
+  }
+  for (const match of input) output[offsets[bucketOf(match)]++] = match;
 }
 
 /**
