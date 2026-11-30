@@ -43,6 +43,8 @@ export type NestBaseRef =
 /** A route a class declares on an instance method, before any controller prefix. */
 export interface NestInheritableRoute {
   readonly handlerName: string;
+  /** Runtime key for a literal whose decoded name itself looks like source spelling. */
+  readonly prototypeKey?: string;
   /** Range of the handler's declaration, the one the symbol table records for the method. */
   readonly handlerRange: Range;
   readonly httpMethod: string;
@@ -614,7 +616,7 @@ class VisibleRoutes {
     // Distinct methods that claim the same URL keep their prototype-key order.
     for (let i = facts.routes.length - 1; i >= 0; i--) {
       const route = facts.routes[i];
-      const name = prototypePropertyKey(route.handlerName);
+      const name = route.prototypeKey ?? prototypePropertyKey(route.handlerName);
       const claim = route.httpMethod + ' ' + normalizeExtractedRoutePath(route.routePath, null);
       let group = this.methods.get(name);
       if (!group) {
