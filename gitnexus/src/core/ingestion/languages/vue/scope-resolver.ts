@@ -236,25 +236,33 @@ const vueScopeResolver: ScopeResolver = {
    *      Source = the file's File node. Target = resolved variable node.
    */
   emitPostResolutionEdges(graph, parsedFiles, nodeLookup, indexes, ctx) {
+    // Keep finalize order so the last resolved binding for a local name wins within its file.
+    const importTargetsByFile = new Map<string, Map<string, string>>();
+    for (const scopeId of indexes.imports.scopes()) {
+      const scope = indexes.scopeTree.getScope(scopeId);
+      if (!scope?.filePath.endsWith('.vue')) continue;
+      const edges = indexes.imports.edgesAt(scopeId);
+      if (!edges?.length) continue;
+
+      let targets = importTargetsByFile.get(scope.filePath);
+      if (!targets) {
+        targets = new Map();
+        importTargetsByFile.set(scope.filePath, targets);
+      }
+      for (const edge of edges) {
+        if (edge.targetFile !== null && edge.localName) {
+          targets.set(edge.localName, edge.targetFile);
+        }
+      }
+    }
+
     for (const parsedFile of parsedFiles) {
       if (!parsedFile.filePath.endsWith('.vue')) continue;
       const content = ctx.fileContents.get(parsedFile.filePath);
       if (!content) continue;
 
       const fileId = generateId('File', parsedFile.filePath);
-
-      // Build localName → resolved targetFile from finalized import edges.
-      const importTargetByName = new Map<string, string>();
-      for (const scopeId of indexes.imports.scopes()) {
-        const edges = indexes.imports.edgesAt(scopeId) ?? [];
-        const scope = indexes.scopeTree.getScope(scopeId);
-        if (scope?.filePath !== parsedFile.filePath) continue;
-        for (const edge of edges) {
-          if (edge.targetFile !== null && edge.localName) {
-            importTargetByName.set(edge.localName, edge.targetFile);
-          }
-        }
-      }
+      const importTargetByName = importTargetsByFile.get(parsedFile.filePath);
 
       // Extract all template/script edge data in a single pass — avoids
       // re-running TEMPLATE_RE for each individual extractor call.
@@ -268,7 +276,7 @@ const vueScopeResolver: ScopeResolver = {
 
       // 1 — Component-reference CALLS
       for (const componentName of templateComponents) {
-        const targetFile = importTargetByName.get(componentName);
+        const targetFile = importTargetByName?.get(componentName);
         if (!targetFile) continue;
         const targetFileId = generateId('File', targetFile);
         if (!graph.getNode(targetFileId)) continue;
@@ -298,7 +306,7 @@ const vueScopeResolver: ScopeResolver = {
 
       // 4 — BINDS_EVENT_HANDLER: component event bindings (@event="handler" on component elements)
       for (const { componentName, eventName, handlerName } of componentEventBindings) {
-        const targetFile = importTargetByName.get(componentName);
+        const targetFile = importTargetByName?.get(componentName);
         if (!targetFile) continue;
         const targetFileId = generateId('File', targetFile);
         if (!graph.getNode(targetFileId)) continue;
