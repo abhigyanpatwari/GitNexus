@@ -53,6 +53,9 @@ export function numberOverloadOrNull(c: boolean) { const r = c ? parse(1) : null
 export function nullOrStringOverload(c: boolean) { const r = c ? null : parse('x'); r?.m(); }
 export function mutableNumberOverloadOrNull(c: boolean) { let r = c ? parse(1) : null; r?.m(); }
 
+export function annotatedNumberOrNull(c: boolean) { const r: any = c ? parse(1) : null; r?.m(); }
+export function nullOrAnnotatedNumber(c: boolean) { const r: any = c ? null : parse(1); r?.m(); }
+
 export function ctorOrUndefined(c: boolean) { const s = c ? new Svc() : undefined; s?.ping(); }
 export function shadowedUndefined(c: boolean, undefined: Other) {
   const s = c ? new Svc() : undefined;
@@ -149,4 +152,11 @@ describe('TypeScript null ternary call arms keep the selected overload', () => {
   it('a let parse(1) beside null never links the first overload A.m', () => {
     expect(mOwners('mutableNumberOverloadOrNull').some((id) => id.includes('A.m'))).toBe(false);
   });
+
+  it.each(['annotatedNumberOrNull', 'nullOrAnnotatedNumber'])(
+    '%s with an explicit type never binds to the first overload A.m',
+    (caller) => {
+      expect(mOwners(caller)).not.toContainEqual(expect.stringContaining('A.m'));
+    },
+  );
 });
