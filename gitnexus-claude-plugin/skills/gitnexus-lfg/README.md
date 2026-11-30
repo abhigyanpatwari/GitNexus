@@ -18,7 +18,8 @@ findings, then a final report. It never pushes or opens a PR on its own.
 ### Codex (user-level install)
 
 ```
-cp -r .claude/skills/gitnexus-lfg ~/.agents/skills/gitnexus-lfg
+mkdir -p ~/.agents/skills/gitnexus-lfg
+cp -R .claude/skills/gitnexus-lfg/. ~/.agents/skills/gitnexus-lfg/
 ```
 
 Optionally, for an explicit slash command, create
