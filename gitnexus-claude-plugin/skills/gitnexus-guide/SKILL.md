@@ -190,7 +190,9 @@ A repo indexed without `--pdg` returns a "no PDG layer" note (or "status unknown
 - Disambiguate common names with `from_uid`/`to_uid` (zero-ambiguity) or `from_file`/`to_file`; an ambiguous name returns ranked candidates.
 - `maxDepth` (default 10, max 30) bounds the search; `includeTests` (default false) lets the traversal pass through test-file symbols.
 
-Returns ordered `hops` (each `{ name, filePath, startLine }`) and an aligned `edges[]` of `{ relType, confidence }`, so call hops and containment (`HAS_METHOD`) hops stay distinguishable. When no path exists it reports the **furthest** reachable node (where the chain breaks) and sets `truncated: true` if a traversal cap was hit first. Every result carries a `status`: `ok` / `no_path` / `ambiguous` / `not_found` / `error`.
+Returns ordered `hops` (each `{ name, filePath, startLine }`) and an aligned `edges[]` of `{ relType, confidence }`, so call hops and containment (`HAS_METHOD`) hops stay distinguishable. Every result carries a `status`: `ok` / `no_path` / `ambiguous` / `not_found` / `error`.
+
+For a single-repository `no_path` result, `furthest` is the last node discovered at the deepest level reached, or `null` if no node beyond the source was discovered. If `truncated: true`, a path may still exist. The `suggestion` distinguishes a depth limit with an unexplored frontier from a traversal cap. Without that flag, the search exhausted the reachable nodes under the selected trace settings.
 
 Cross-repo (experimental): pass `repo: "@groupName"` to trace across a group's member repos — the path may cross **one** `ContractLink` boundary (reported as a `CONTRACT_LINK` hop with the bridged contract in `crossings[]`). Omit `to` entirely to follow `from`'s outgoing HTTP call to whatever provider endpoint it lands on. Groups are configured via `group_list` / `group_sync`.
 
