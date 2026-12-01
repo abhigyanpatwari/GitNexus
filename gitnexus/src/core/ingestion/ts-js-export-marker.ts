@@ -114,7 +114,7 @@ function isExportReceiverShadowed(node: SyntaxNode, name: string, belowProgram =
     if (belowProgram && scope.type === 'program') return false;
     if (
       ['function_expression', 'generator_function', 'class'].includes(scope.type) &&
-      scope.childForFieldName('name')?.text === name
+      decodeIdentifierEscapes(scope.childForFieldName('name')?.text ?? '') === name
     )
       return true;
     if (
@@ -156,7 +156,7 @@ function isExportReceiverShadowed(node: SyntaxNode, name: string, belowProgram =
         if (declaration.namedChildren.some((child) => bindsReceiver(child, name))) return true;
       } else if (
         ['function_declaration', 'class_declaration'].includes(declaration.type) &&
-        declaration.childForFieldName('name')?.text === name
+        decodeIdentifierEscapes(declaration.childForFieldName('name')?.text ?? '') === name
       )
         return true;
     }

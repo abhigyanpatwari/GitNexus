@@ -599,6 +599,10 @@ describe('@declaration.is-default-export (#3956)', () => {
         'for (const Card of []) { }',
         'try {} catch (Card) { Card = 1; }',
         'function inner() { function Card() {} Card = 1; }',
+        // An escaped spelling declares the same name (#4151 review).
+        'function inner() { function \\u0043ard() {} Card = 1; }',
+        'const inner = function \\u0043ard() { Card = 1; };',
+        'function make() { return class \\u{43}ard { m() { Card = 1; } }; }',
       ]) {
         const src = `function Card() {}\n${nested}\nexport default memo(Card);`;
         expect(defaultExports(emit, src, file), nested).toEqual(['Card']);
