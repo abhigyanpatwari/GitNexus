@@ -1,6 +1,8 @@
+import assert from 'node:assert/strict';
 import { describe, it } from 'node:test';
+import { fileURLToPath } from 'node:url';
 import tsParser from '@typescript-eslint/parser';
-import { RuleTester } from 'eslint';
+import { ESLint, RuleTester } from 'eslint';
 import rule from './no-inline-confidence.mjs';
 
 RuleTester.describe = describe;
@@ -57,4 +59,21 @@ tester.run('no-inline-confidence', rule, {
     },
     { code: 'emitInterfaceDispatchFor(a, b, c, d, 0.85, e)', errors: [error] },
   ],
+});
+
+it('reports each inline confidence once with the ingestion ESLint config', async () => {
+  const eslint = new ESLint({ cwd: fileURLToPath(new URL('..', import.meta.url)) });
+  const code = [
+    'const { confidence = 0.85 } = edge;',
+    'const { confidence: score = 0.85 } = edge;',
+    'const { weight: DEFAULT_CONFIDENCE = 0.85 } = edge;',
+    'edge.confidence = (other.confidence = 0.85);',
+  ].join('\n');
+  const [result] = await eslint.lintText(code, {
+    filePath: 'gitnexus/src/core/ingestion/call-processor.ts',
+  });
+  const lines = result.messages
+    .filter(({ ruleId }) => ruleId === 'gitnexus/no-inline-confidence')
+    .map(({ line }) => line);
+  assert.deepEqual(lines, [1, 2, 3, 4]);
 });

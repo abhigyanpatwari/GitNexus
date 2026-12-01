@@ -29,6 +29,14 @@ const positionalConfidence = new Map([
   ['emitInterfaceDispatchFor', 4],
 ]);
 
+function confidenceValueKeys(node, visitorKeys) {
+  // Conditions and member keys select a value without contributing to its confidence.
+  if (node.type === 'ConditionalExpression') return ['consequent', 'alternate'];
+  if (node.type === 'MemberExpression') return ['object'];
+  if (node.type === 'BinaryExpression' && comparisonOperators.has(node.operator)) return [];
+  return visitorKeys[node.type] ?? [];
+}
+
 function* inlineConfidenceLiterals(node, visitorKeys) {
   if (!node) return;
   if (node.type === 'Literal' && typeof node.value === 'number') {
@@ -36,11 +44,7 @@ function* inlineConfidenceLiterals(node, visitorKeys) {
     return;
   }
 
-  if (node.type === 'BinaryExpression' && comparisonOperators.has(node.operator)) return;
-
-  for (const key of visitorKeys[node.type] ?? []) {
-    if (node.type === 'ConditionalExpression' && key === 'test') continue;
-    if (node.type === 'MemberExpression' && node.computed && key === 'property') continue;
+  for (const key of confidenceValueKeys(node, visitorKeys)) {
     const child = node[key];
     if (Array.isArray(child)) {
       for (const entry of child) yield* inlineConfidenceLiterals(entry, visitorKeys);
@@ -63,10 +67,14 @@ export default {
   },
   create(context) {
     const { visitorKeys } = context.sourceCode;
+    const reportedLiterals = new WeakSet();
 
     function check(name, value) {
       if (name !== 'confidence' && !name?.endsWith('CONFIDENCE')) return;
       for (const node of inlineConfidenceLiterals(value, visitorKeys)) {
+        // A destructuring default or nested assignment can reach the same literal twice.
+        if (reportedLiterals.has(node)) continue;
+        reportedLiterals.add(node);
         context.report({ node, messageId: 'useEdgeConfidence', data: { name } });
       }
     }

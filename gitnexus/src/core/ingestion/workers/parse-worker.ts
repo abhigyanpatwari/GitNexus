@@ -15,8 +15,13 @@ import { getLanguageGrammar, isLanguageAvailable } from '../../tree-sitter/parse
 import {
   EdgeConfidence,
   buildPositionIndex,
+  getLanguageFromFilename,
   SupportedLanguages,
+  type NodeLabel,
+  type ParameterTypeClass,
+  type ParsedFile,
   type PositionIndex,
+  type Range,
 } from 'gitnexus-shared';
 import { getLanguageForFileContent, getProvider } from '../languages/index.js';
 import {
@@ -46,7 +51,6 @@ import type {
   ExtractedRouterModuleAlias,
 } from '../route-extractors/fastapi-router-bindings.js';
 
-import { getLanguageFromFilename } from 'gitnexus-shared';
 import {
   buildDefinitionPreScan,
   FUNCTION_NODE_TYPES,
@@ -92,7 +96,6 @@ import {
   mapExtractLine,
   type NotebookLineSegment,
 } from '../ipynb-extractor.js';
-import type { NodeLabel, ParameterTypeClass } from 'gitnexus-shared';
 import type { FieldInfo, FieldExtractorContext } from '../field-types.js';
 import type { MethodInfo, MethodExtractorContext } from '../method-types.js';
 import type { VariableExtractorContext, VariableInfo } from '../variable-types.js';
@@ -116,7 +119,6 @@ import {
   runDefinitionPropertiesExtractor,
   shouldHarvestModuleConstants,
 } from '../language-provider.js';
-import type { ParsedFile, Range } from 'gitnexus-shared';
 import { setTreeParseContext } from '../file-parse-context.js';
 import { extractParsedFile, type ScopeCaptureSourceKind } from '../scope-extractor-bridge.js';
 import {
