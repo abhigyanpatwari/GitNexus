@@ -16,6 +16,7 @@ describe('Kotlin package-star functions beside closer classifiers', () => {
   const caller = 'src/main/kotlin/app/Caller.kt';
   const fixture = useFixture('kotlin-star-call-local-classifier', {
     [provider]: `package factories
+fun Rebind(x: Int, y: Int, a: Int) = x + y + a
 fun Missing(required:String, optional:Int=0) = optional
 fun Build(optional: Int) = optional
 fun BuildSecond(optional: Int) = optional
@@ -41,6 +42,9 @@ fun Assigned(size: Int): String = "assigned:$size"
 `,
     [caller]: `package app
 import factories.*
+class Rebind(val a: Int = 0, val b: Int, val c: Int)
+fun reboundFactory(): Int = Rebind(1, 2, a = 3)
+fun inOrderConstructor(): Rebind = Rebind(a = 1, 2, 3)
 class Missing(val required:Int,val optional:Int=0)
 fun missingBoth() = Missing(optional=1)
 class Build(val required: Int, val optional: Int = 0)
@@ -125,6 +129,7 @@ interface Other
       ['mixedOptional', 'Mixed'],
       ['namedFactory', 'Named'],
       ['primaryOptional', 'Build'],
+      ['reboundFactory', 'Rebind'],
       ['samFactory', 'Make'],
       ['samNamedFactory', 'Make'],
       ['samSigned', 'Make'],
