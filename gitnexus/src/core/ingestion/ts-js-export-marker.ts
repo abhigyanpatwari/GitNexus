@@ -148,7 +148,9 @@ function statementDeclares(statement: SyntaxNode, name: string): boolean {
   }
   return (
     variableDeclarationBinds(declaration, name) ||
-    (['function_declaration', 'class_declaration'].includes(declaration.type) &&
+    (['function_declaration', 'generator_function_declaration', 'class_declaration'].includes(
+      declaration.type,
+    ) &&
       declaresName(declaration, name))
   );
 }
