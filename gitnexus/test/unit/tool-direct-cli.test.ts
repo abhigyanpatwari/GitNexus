@@ -418,22 +418,37 @@ describe('direct CLI tool commands', () => {
     expect(output).not.toContain('proc10');
   });
 
-  it.each([
-    { language: 'en', depth: '0', message: '--depth must be a positive integer' },
-    { language: 'en', depth: '9007199254740992', message: '--depth is too large' },
-    { language: 'zh-CN', depth: '0', message: '--depth 必须为正整数' },
-    { language: 'zh-CN', depth: '9007199254740992', message: '--depth 的值过大' },
-  ])('reports invalid trace depth $depth in $language', async ({ language, depth, message }) => {
-    vi.stubEnv('GITNEXUS_LANG', language);
+  // The reason is the validator's English text, as for analyze's integer flags;
+  // the usage line after it stays localized, so the locale dictionaries need
+  // no depth-specific entries.
+  it.each(
+    (['trace', 'impact'] as const).flatMap((command) =>
+      [
+        { language: 'en', usage: `Usage: gitnexus ${command} ` },
+        { language: 'zh-CN', usage: `用法：gitnexus ${command} ` },
+      ].flatMap(({ language, usage }) => [
+        { command, language, usage, depth: '0', reason: '--depth must be a positive integer' },
+        { command, language, usage, depth: '9007199254740992', reason: '--depth is too large' },
+      ]),
+    ),
+  )('reports invalid $command depth $depth in $language', async (c) => {
+    vi.stubEnv('GITNEXUS_LANG', c.language);
     const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
     const exit = vi.spyOn(process, 'exit').mockImplementation(() => {
       throw new Error('process.exit');
     });
     try {
-      const { traceCommand } = await import('../../src/cli/tool.js');
-      await expect(traceCommand('A', 'B', { depth })).rejects.toThrow('process.exit');
+      const { impactCommand, traceCommand } = await import('../../src/cli/tool.js');
+      const run =
+        c.command === 'trace'
+          ? traceCommand('A', 'B', { depth: c.depth })
+          : impactCommand('A', { depth: c.depth });
+      await expect(run).rejects.toThrow('process.exit');
       expect(exit).toHaveBeenCalledExactlyOnceWith(1);
-      expect(stderr).toHaveBeenCalledWith(`${message}\n`);
+      const lines = stderr.mock.calls.map(([chunk]) => String(chunk));
+      const reasonAt = lines.indexOf(`${c.reason}\n`);
+      expect(reasonAt).toBeGreaterThanOrEqual(0);
+      expect(lines.findIndex((line) => line.startsWith(c.usage))).toBeGreaterThan(reasonAt);
     } finally {
       exit.mockRestore();
       stderr.mockRestore();

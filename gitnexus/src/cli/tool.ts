@@ -18,7 +18,7 @@ import { resolveDetectChangesScope } from '../core/detect-changes-scope.js';
 
 import { writeSync } from 'node:fs';
 import { LocalBackend, VALID_NODE_LABELS } from '../mcp/local/local-backend.js';
-import { cliErrorKey, cliWarnKey } from './cli-message.js';
+import { cliError, cliErrorKey, cliWarnKey } from './cli-message.js';
 import { formatDetectChangesResult } from './detect-changes-format.js';
 import { IntegerOptionError, parseIntegerOption } from './int-option.js';
 import {
@@ -248,7 +248,10 @@ export async function contextCommand(
 }
 
 /** Parse the hop limit once, before loading an index or running a tool. */
-function parseToolDepth(raw: string | undefined): number | undefined {
+function parseToolDepth(
+  raw: string | undefined,
+  usage: 'tool.usage.impact' | 'tool.usage.trace',
+): number | undefined {
   if (raw === undefined) return undefined;
   try {
     // Trace and impact accept legacy zero-padded decimal depths.
@@ -256,9 +259,9 @@ function parseToolDepth(raw: string | undefined): number | undefined {
     return parseIntegerOption(normalized, '--depth', { minimum: 1 });
   } catch (err) {
     if (!(err instanceof IntegerOptionError)) throw err;
-    cliErrorKey(err.reason === 'too-large' ? 'tool.depth.tooLarge' : 'tool.depth.invalid', {
-      flag: err.flag,
-    });
+    // English reason as for analyze's integer flags; the usage line stays localized.
+    cliError(err.message);
+    cliErrorKey(usage);
     process.exit(1);
   }
 }
@@ -295,7 +298,7 @@ export async function impactCommand(
     cliErrorKey('tool.usage.impact');
     process.exit(1);
   }
-  const maxDepth = parseToolDepth(options?.depth);
+  const maxDepth = parseToolDepth(options?.depth, 'tool.usage.impact');
   // Soft-validate --kind: an unknown kind is a no-op hint (the backend scores
   // it but it matches nothing), so warn and proceed rather than rejecting —
   // parity with the lenient MCP surface and forward-compatible with new labels.
@@ -535,7 +538,7 @@ export async function traceCommand(
     cliErrorKey('tool.usage.trace');
     process.exit(1);
   }
-  const maxDepth = parseToolDepth(options?.depth);
+  const maxDepth = parseToolDepth(options?.depth, 'tool.usage.trace');
 
   try {
     const backend = await getBackend();
