@@ -139,6 +139,7 @@ describe('Kotlin scope captures', () => {
         f(b=2, 1, c=3)
         f(1, c=3, 2)
         v(xs=intArrayOf(1), 2, 3)
+        // The leading positional value is absorbed by xs, so kotlinc leaves b unsupplied here.
         v(1, a=2, 3)
         v(1, xs=intArrayOf(2), b=3)
       }`;
