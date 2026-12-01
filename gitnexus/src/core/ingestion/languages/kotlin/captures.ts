@@ -162,7 +162,6 @@ export function emitKotlinScopeCaptures(
   }
   captureKotlinPackageFact(filePath, tree.rootNode);
 
-  const out: CaptureMatch[] = [];
   const classAnnotations = new Map<ScopeId, Set<string>>();
   const springAopFacts: KotlinSpringAopFact[] = [];
   const springAopTypeNodeIds = new Set<number>();
@@ -178,13 +177,15 @@ export function emitKotlinScopeCaptures(
   const packageFunctions: [string, JvmFunctionVisibility][] = [];
   const springMemberCallNodeIds = new Set<number>();
   const returnTypes = collectKotlinReturnTypeTexts(tree.rootNode);
-  out.push(...synthesizeKotlinLocalAssignmentBindings(tree.rootNode, returnTypes));
   const typedLoopVariables = new Set<number>();
-  out.push(...synthesizeKotlinLoopBindings(tree.rootNode, returnTypes, typedLoopVariables));
-  out.push(...synthesizeKotlinSmartCastBindings(tree.rootNode));
-  out.push(...synthesizeKotlinLambdaBindings(tree.rootNode, returnTypes));
-  out.push(...synthesizeKotlinInheritanceReferences(tree.rootNode));
-  out.push(...synthesizeKotlinSecondaryConstructorDeclarations(tree.rootNode, lambdaFacts));
+  const out: CaptureMatch[] = [
+    ...synthesizeKotlinLocalAssignmentBindings(tree.rootNode, returnTypes),
+    ...synthesizeKotlinLoopBindings(tree.rootNode, returnTypes, typedLoopVariables),
+    ...synthesizeKotlinSmartCastBindings(tree.rootNode),
+    ...synthesizeKotlinLambdaBindings(tree.rootNode, returnTypes),
+    ...synthesizeKotlinInheritanceReferences(tree.rootNode),
+    ...synthesizeKotlinSecondaryConstructorDeclarations(tree.rootNode, lambdaFacts),
+  ];
 
   const matches = getKotlinScopeQuery().matches(tree.rootNode);
   const scopeNodes = new Set<number>();
