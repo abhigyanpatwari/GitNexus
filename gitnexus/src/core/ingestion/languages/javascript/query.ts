@@ -49,6 +49,8 @@
 import Parser from 'tree-sitter';
 import { literalPropertyKeyQuery } from '../typescript/identifiers.js';
 import { unboundCallableQuery } from '../typescript/unbound-callables.js';
+import { propertyAssignmentQuery } from '../typescript/property-assignment-loop.js';
+import { nullTernaryQuery } from '../typescript/null-ternary-query.js';
 import JS from 'tree-sitter-javascript';
 import {
   ARRAY_METHOD_NOT_ANY_OF_PREDICATE,
@@ -715,6 +717,9 @@ ${unboundCallableQuery('declaration.function')}
     (call_expression
       function: (member_expression) @type-binding.type))) @type-binding.alias
 
+;; Null ternary: const u = id ? new User() : null / id ? getUser() : null.
+;; See the matching block in typescript/query.ts.
+${nullTernaryQuery('javascript')}
 ;; Member-access alias: const addr = user.address
 (variable_declarator
   name: (identifier) @type-binding.name
@@ -845,6 +850,12 @@ ${unboundCallableQuery('declaration.function')}
 
 (object
   (shorthand_property_identifier) @reference.name @reference.property-key @reference.value-ref)
+
+;; Same registration through property assignment (#70): \`api.getUser = getUser\`.
+;; The write.member rule above still records the write; this adds the key so
+;; \`api.getUser()\` in another file dispatches to \`getUser\`. The owner is
+;; captured so dispatch reaches only calls whose receiver binds that object.
+${propertyAssignmentQuery}
 
 ;; Bare-identifier reads (A2). VALUE POSITIONS ONLY — a blanket
 ;; \`(identifier)\` rule would mint a site for every token in the file.
