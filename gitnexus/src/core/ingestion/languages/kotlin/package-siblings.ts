@@ -1,3 +1,4 @@
+import { startKotlinClassifierFactories } from './classifier-factories.js';
 import { createJvmPackageSiblingVisibility } from '../jvm/package-siblings.js';
 import { getKotlinPackageFact } from './package-facts.js';
 import { kotlinPackageFunctionVisibility } from './capture-side-channel.js';
@@ -68,6 +69,8 @@ type WildcardBatch = { name: string; refs: BindingRef[] };
 
 type WildcardRequest = {
   scope: ScopeId;
+  file: string;
+  classifiers: ReadonlySet<string>;
   names: ReadonlySet<string>;
   ranks: ReadonlyMap<WildcardGroup, number>;
 };
@@ -264,6 +267,7 @@ function visitVisibleProviders(
 function applyWildcardRequest(
   request: WildcardRequest,
   catalog: ReturnType<typeof wildcardCatalog>,
+  classifierFactories: ReturnType<typeof startKotlinClassifierFactories>,
   augmented: Map<ScopeId, Map<string, BindingRef[]>>,
 ): void {
   const ids = Uint32Array.from(request.ranks.keys(), (group) => catalog.ids.get(group)!);
@@ -283,7 +287,10 @@ function applyWildcardRequest(
   }
   if (batches.length) {
     const bindings = getOrCreate(augmented, request.scope, () => new Map());
-    appendWildcardBatches(batches, bindings);
+    const fallback = request.classifiers.size
+      ? getOrCreate(classifierFactories, request.file, () => new Map())
+      : undefined;
+    appendWildcardBatches(batches, bindings, request.classifiers, fallback);
   }
 }
 
@@ -299,7 +306,9 @@ function populateWildcardFunctions(
     if (request) requests.push(request);
   }
   const providers = wildcardCatalog(requests);
-  for (const request of requests) applyWildcardRequest(request, providers, augmented);
+  const classifierFactories = startKotlinClassifierFactories(indexes);
+  for (const request of requests)
+    applyWildcardRequest(request, providers, classifierFactories, augmented);
 }
 
 /** Package stars are the fallback for an unqualified call. Offer only names
@@ -328,14 +337,29 @@ function wildcardRequest(
   if (names.size === 0) return;
   const importerBindings = indexes.bindings.get(parsed.moduleScope);
   const own = augmented.get(parsed.moduleScope);
+  const moduleBindings = parsed.scopes.find((scope) => scope.id === parsed.moduleScope)?.bindings;
+  const classifiers = new Set<string>();
   for (const name of names) {
-    if (importerBindings?.has(name) || own?.get(name)?.some((ref) => ref.origin !== 'wildcard'))
-      names.delete(name);
+    const indexed = importerBindings?.get(name) ?? [];
+    const local = moduleBindings?.get(name);
+    // The finalized file bucket also contains nested members. Only bindings
+    // declared in the module can shadow a package star for the entire file.
+    const declared = local?.length
+      ? [...local, ...indexed.filter((ref) => ref.origin !== 'local')]
+      : indexed;
+    const visible = own?.get(name)?.filter((ref) => ref.origin !== 'wildcard') ?? [];
+    if (!declared.length && !visible.length) continue;
+    if (
+      declared.every((ref) => isClassLike(ref.def.type)) &&
+      visible.every((ref) => isClassLike(ref.def.type))
+    )
+      classifiers.add(name);
+    else names.delete(name);
   }
   if (!names.size) return;
   const targets = visibleWildcardGroups(parsed, packages, indexes, catalog);
   if (!targets.size) return;
-  return { scope: parsed.moduleScope, names, ranks: targets };
+  return { scope: parsed.moduleScope, file: parsed.filePath, classifiers, names, ranks: targets };
 }
 
 function visibleWildcardGroups(
@@ -361,12 +385,21 @@ function visibleWildcardGroups(
   return targets;
 }
 
-function appendWildcardBatches(batches: WildcardBatch[][], own: Map<string, BindingRef[]>): void {
+function appendWildcardBatches(
+  batches: WildcardBatch[][],
+  own: Map<string, BindingRef[]>,
+  classifiers: ReadonlySet<string>,
+  fallback?: Map<string, BindingRef[]>,
+): void {
   const seenIds = new Map<string, Set<BindingRef['def']['nodeId']>>();
   for (const batch of batches) {
     for (const { name, refs: candidates } of batch ?? []) {
       for (const { def } of candidates) {
-        const refs = getOrCreate(own, name, () => []);
+        const refs = getOrCreate(
+          fallback && classifiers.has(name) ? fallback : own,
+          name,
+          () => [],
+        );
         const ids = getOrCreate(seenIds, name, () => new Set(refs.map((ref) => ref.def.nodeId)));
         if (ids.has(def.nodeId)) continue;
         ids.add(def.nodeId);
