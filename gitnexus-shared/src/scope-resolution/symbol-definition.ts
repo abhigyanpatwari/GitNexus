@@ -64,6 +64,8 @@ export interface SymbolDefinition {
   readonly nameRange?: Range;
   /** An object or array literal evaluated afresh at this declaration. */
   readonly freshObject?: true;
+  /** Canonical declaration when several declaration sites share one receiver binding. */
+  readonly propertyOwnerOrigin?: Range;
   /** Innermost loop whose iterations allocate this fresh object. */
   readonly freshObjectLoop?: Range;
   /** Full declaration capture, retained to validate persisted graph ranges. */
