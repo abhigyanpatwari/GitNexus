@@ -76,7 +76,6 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import {
-  synthesizePropertyAssignmentLoop,
   callableAssignment,
   type PropertyLoopContext,
 } from '../typescript/property-assignment-loop.js';
@@ -1130,8 +1129,15 @@ export function emitJsScopeCaptures(
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
     synthesizeReceiverChainCapture(grouped, groupedNodes['@reference.receiver']);
-    capturePropertyOwner(grouped, groupedNodes, previousStatements, definiteBodies);
-    synthesizePropertyAssignmentLoop(grouped, groupedNodes, propertyLoops, out);
+    // Fresh allocations and receiver evidence must precede loop classification.
+    capturePropertyOwner(
+      grouped,
+      groupedNodes,
+      previousStatements,
+      definiteBodies,
+      propertyLoops,
+      out,
+    );
     // `@declaration.is-exported`: a verdict for every declaration the file's
     // export surface can decide (see `ts-js-export-marker.ts`); nothing where
     // it cannot, because absence is the honest answer there.
