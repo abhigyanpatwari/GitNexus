@@ -9,7 +9,7 @@ import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from './helpe
 
 // Count reads of production ParsedFile ranges at the pass boundary. Counting
 // coordinates, rather than elapsed time, makes a per-call scan reproducible on CI.
-it('bounds receiver replacement lookups across fourfold source growth', async () => {
+async function measureReplacementLookups(kind: string) {
   const emit = dispatch.emitPropertyDispatchCalls;
   let reads = 0;
   const watch = (file: ParsedFile): ParsedFile => ({
@@ -33,12 +33,13 @@ it('bounds receiver replacement lookups across fourfold source growth', async ()
   try {
     const costs: number[] = [];
     for (const n of [32, 128]) {
-      const line = 'box.old = stale; box = {}; box.old(); box.live = current; box.live();';
+      const replacement = kind === 'var' ? 'var box = {};' : 'box = {};';
+      const line = `box.old = stale; ${replacement} box.old(); box.live = current; box.live();`;
       const body = Array<string>(n).fill(line);
       writeFixtureRepo(directory, {
         'case.ts': [
           'function stale() {} function current() {}',
-          'export function run() { let box: any = {};',
+          `export function run() { ${kind} box: any = {};`,
           ...body,
           '}',
         ].join('\n'),
@@ -73,4 +74,10 @@ it('bounds receiver replacement lookups across fourfold source growth', async ()
     spy.mockRestore();
     fs.rmSync(directory, { recursive: true, force: true });
   }
-}, 60_000);
+}
+
+it.each(['let', 'var'])(
+  'bounds %s receiver replacement lookups across fourfold source growth',
+  measureReplacementLookups,
+  60_000,
+);
