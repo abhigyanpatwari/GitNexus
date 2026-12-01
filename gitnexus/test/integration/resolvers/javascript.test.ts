@@ -1194,6 +1194,15 @@ describe('JavaScript indexed element of a JSDoc-typed array', () => {
     expect(saveTargets('variableKey')).toEqual([]);
   });
 
+  // A refused key still mints the chain, marked untypeable, so the call stays a
+  // recorded unresolved receiver instead of vanishing.
+  it.each<readonly [OutcomeSite, readonly string[]]>([
+    [['src/app.js', 53, 2, 'save', 'call'], ['receiver-unresolved']],
+    [['src/app.js', 61, 2, 'save', 'call'], ['receiver-unresolved']],
+  ])('records the refused subscript %j as %j', (site, reasons) => {
+    expect(suppressionReasonsAt(result, site)).toEqual(reasons);
+  });
+
   it.each(['mapIndex', 'promiseIndex'])(
     'leaves %s unresolved: a non-array generic is not an indexed container',
     (caller) => {

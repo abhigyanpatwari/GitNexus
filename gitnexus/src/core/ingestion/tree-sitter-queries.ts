@@ -45,7 +45,9 @@ ${anonymousDefaultClassQuery}
 
 (enum_declaration name: (identifier) @name) @definition.enum
 (enum_body (property_identifier) @name @definition.property)
-(enum_assignment name: (_) @name) @definition.property
+(enum_body (string) @name @name.literal @definition.property)
+(enum_assignment name: [(property_identifier) (private_property_identifier)] @name) @definition.property
+(enum_assignment name: [(string) (number) (computed_property_name ${literalPropertyKeyQuery})] @name @name.literal) @definition.property
 
 ; Type aliases (A4). TypeScript was the only language whose aliases minted no
 ; node: Rust (type_item), Kotlin (type_alias), Swift (typealias_declaration)
@@ -1812,6 +1814,13 @@ export const CPP_QUERIES = `
 
 ; Destructors (destructor_name is distinct from identifier in tree-sitter-cpp)
 (function_definition declarator: (function_declarator declarator: (qualified_identifier name: (destructor_name) @name))) @definition.method
+
+; Nested qualifiers (void N::Box::save() {}, Outer::Inner::~Inner()): the
+; provider's detached-owner hook derives the owner; the capture names the leaf.
+(function_definition declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: [(identifier) (operator_name) (destructor_name)] @name)))) @definition.method
+(function_definition declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (qualified_identifier name: [(identifier) (operator_name) (destructor_name)] @name))))) @definition.method
+(function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: [(identifier) (operator_name)] @name))))) @definition.method
+(function_definition declarator: (reference_declarator (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: [(identifier) (operator_name)] @name))))) @definition.method
 
 ; Function declarations / prototypes (common in headers)
 (declaration declarator: (function_declarator declarator: (identifier) @name)) @definition.function

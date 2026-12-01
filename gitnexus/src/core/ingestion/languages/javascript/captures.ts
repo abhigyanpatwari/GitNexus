@@ -52,8 +52,11 @@ import { literalMethodName } from '../typescript/identifiers.js';
 import { unboundCallableName } from '../typescript/unbound-callables.js';
 import { isArrayMethodCallbackArrow } from '../typescript/array-callback.js';
 import {
+  findSelfOrAncestorOfType,
+  findSelfOrAncestorOfTypes,
   isStaticClassFieldBinding,
   synthesizeForOfMapTupleBindings,
+  capturePropertyOwner,
 } from '../typescript/captures.js';
 import { reducesToContainedType } from '../typescript/interpret.js';
 
@@ -74,6 +77,10 @@ import {
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
+import {
+  callableAssignment,
+  type PropertyLoopContext,
+} from '../typescript/property-assignment-loop.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 
 /**
@@ -148,6 +155,7 @@ const JS_CALLABLE_CAPTURE_OPTIONS = {
   parameterNodeTypes: new Set(['identifier', 'rest_pattern', 'assignment_pattern']),
   bindingNodeTypes: new Set(['variable_declarator']),
   assignmentNodeTypes: new Set(['assignment_expression', 'augmented_assignment_expression']),
+  extractAssignment: callableAssignment,
   identifierNodeTypes: new Set([
     'identifier',
     'property_identifier',
@@ -173,34 +181,6 @@ function pickFirstNode(
     if (node !== undefined) return node;
   }
   return undefined;
-}
-
-/** Walks the parent chain from `node` (inclusive), returning the first node
- *  whose type matches, or null. Faster than `findNodeAtRange` when the caller
- *  already holds the anchor node — avoids re-scanning the tree from the root. */
-function findSelfOrAncestorOfType(node: SyntaxNode | undefined, type: string): SyntaxNode | null {
-  if (node === undefined) return null;
-  let current: SyntaxNode | null = node;
-  while (current !== null) {
-    if (current.type === type) return current;
-    current = current.parent;
-  }
-  return null;
-}
-
-/** Walks the parent chain from `node` (inclusive), returning the first node
- *  whose type is in the set, or null. Plural form of {@link findSelfOrAncestorOfType}. */
-function findSelfOrAncestorOfTypes(
-  node: SyntaxNode | undefined,
-  types: readonly string[],
-): SyntaxNode | null {
-  if (node === undefined) return null;
-  let current: SyntaxNode | null = node;
-  while (current !== null) {
-    if (types.includes(current.type)) return current;
-    current = current.parent;
-  }
-  return null;
 }
 
 /** Filter `@reference.read.member` in non-read contexts (same logic as TS). */
@@ -851,6 +831,9 @@ export function emitJsScopeCaptures(
     fixedNodeModuleFormat(filePath),
   );
   const out: CaptureMatch[] = [];
+  const propertyLoops = new Map<number, PropertyLoopContext | null>();
+  const previousStatements = new Map<number, SyntaxNode | null>();
+  const definiteBodies = new Map<number, boolean>();
 
   for (const m of rawMatches) {
     const grouped: Record<string, Capture> = {};
@@ -1133,6 +1116,15 @@ export function emitJsScopeCaptures(
       groupedNodes['@reference.receiver'],
       undefined,
       jsSubscriptSelectsElement,
+    );
+    // Fresh allocations and receiver evidence must precede loop classification.
+    capturePropertyOwner(
+      grouped,
+      groupedNodes,
+      previousStatements,
+      definiteBodies,
+      propertyLoops,
+      out,
     );
     // `@declaration.is-exported`: a verdict for every declaration the file's
     // export surface can decide (see `ts-js-export-marker.ts`); nothing where
