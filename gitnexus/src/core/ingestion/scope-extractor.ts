@@ -260,6 +260,9 @@ export function extract(
     parsedImports: Object.freeze(parsedImports.slice()),
     localDefs: Object.freeze(localDefs.slice()),
     referenceSites: Object.freeze(referenceSites.slice()),
+    ...(partitioned.propertyLoops.length
+      ? { propertyLoopChildren: partitioned.propertyLoops }
+      : {}),
     ...(callableFlowSites.length > 0
       ? { callableFlowSites: Object.freeze(callableFlowSites.slice()) }
       : {}),
@@ -279,6 +282,7 @@ interface Partitioned {
   readonly reference: readonly CaptureMatch[];
   readonly callableFlow: readonly CaptureMatch[];
   readonly callResultAssignment: readonly CaptureMatch[];
+  readonly propertyLoops: { parent: Range; child: Range }[];
 }
 
 /**
@@ -299,8 +303,16 @@ function partitionByTopic(matches: readonly CaptureMatch[]): Partitioned {
   const reference: CaptureMatch[] = [];
   const callableFlow: CaptureMatch[] = [];
   const callResultAssignment: CaptureMatch[] = [];
+  const propertyLoops: { parent: Range; child: Range }[] = [];
 
   for (const match of matches) {
+    if (match['@property-loop.child'] && match['@property-loop.parent']) {
+      propertyLoops.push({
+        parent: match['@property-loop.parent'].range,
+        child: match['@property-loop.child'].range,
+      });
+      continue;
+    }
     for (const topic of topicsOf(match)) {
       switch (topic) {
         case 'scope':
@@ -336,6 +348,7 @@ function partitionByTopic(matches: readonly CaptureMatch[]): Partitioned {
     reference,
     callableFlow,
     callResultAssignment,
+    propertyLoops,
   };
 }
 
@@ -806,6 +819,10 @@ function buildDefFromDeclarationMatch(
     ...(isOverloadSignature ? { isOverloadSignature: true } : {}),
     ...(isDeleted === true ? { isDeleted: true } : {}),
     ...(isSynthetic === true ? { isSynthetic: true } : {}),
+    ...(match['@declaration.fresh-object'] !== undefined ? { freshObject: true as const } : {}),
+    ...(match['@declaration.fresh-object-loop']
+      ? { freshObjectLoop: match['@declaration.fresh-object-loop'].range }
+      : {}),
     ...(isExported !== undefined ? { isExported } : {}),
     ...(isDefaultExport === true ? { isDefaultExport: true } : {}),
     ...(namedExports !== undefined ? { namedExports } : {}),
@@ -1431,8 +1448,6 @@ function pass5CollectReferences(
     const propertyKeyCap = match['@reference.property-key'];
     // Object written on the left of a property assignment (`api.k = fn`).
     const propertyOwnerCap = match['@reference.property-owner'];
-    const propertyLoopCap = match['@reference.property-loop'];
-    const propertyFreshCap = match['@reference.property-owner-fresh'];
 
     // Compact receiver chain, when the emitter produced one. Validated HERE as
     // well as at the store boundary: bounds applied only on load are a
@@ -1487,12 +1502,24 @@ function pass5CollectReferences(
       ...(propertyKeyCap?.text !== undefined && propertyKeyCap.text.length > 0
         ? { propertyKey: propertyKeyCap.text }
         : {}),
-      ...(propertyOwnerCap?.text !== undefined && propertyOwnerCap.text.length > 0
+      ...(propertyOwnerCap !== undefined
         ? {
             propertyOwner: {
               name: propertyOwnerCap.text,
-              ...(propertyLoopCap !== undefined ? { loop: propertyLoopCap.range } : {}),
-              ...(propertyFreshCap !== undefined ? { fresh: true } : {}),
+              ...(match['@reference.property-loop']
+                ? { loop: match['@reference.property-loop'].range }
+                : {}),
+              ...(match['@reference.property-owner-straight']
+                ? {
+                    straightLine:
+                      match['@reference.property-owner-straight'].text === 'consecutive'
+                        ? ('consecutive' as const)
+                        : ('standalone' as const),
+                  }
+                : {}),
+              ...(match['@reference.property-owner-clobber']
+                ? { unknownValue: true as const }
+                : {}),
             },
           }
         : {}),
@@ -1989,6 +2016,8 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@declaration.graph-position',
   '@declaration.is-synthetic',
   '@declaration.is-exported',
+  '@declaration.fresh-object',
+  '@declaration.fresh-object-loop',
   '@declaration.global',
   '@declaration.lexical-method',
   '@import.name',
@@ -2017,8 +2046,9 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@reference.type-arguments',
   '@reference.property-key',
   '@reference.property-owner',
+  '@reference.property-owner-straight',
+  '@reference.property-owner-clobber',
   '@reference.property-loop',
-  '@reference.property-owner-fresh',
   '@reference.callee-position',
   '@reference.embedded-pointer',
   '@reference.static-gated',
