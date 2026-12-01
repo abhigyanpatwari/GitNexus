@@ -46,7 +46,7 @@ function parseUsingDirective(node: SyntaxNode): ImportSpec | null {
   // (`using`, `static`, `global`) from the named-child list. We inspect
   // the raw source text to detect the flavor — the grammar doesn't give
   // us a cleaner signal.
-  const raw = node.text;
+  const raw = node.text.replace(/\/\*[\s\S]*?\*\/|\/\/[^\n]*/g, ' ');
 
   // Named child layout:
   //   namespace form:  [pathNode]
@@ -54,7 +54,8 @@ function parseUsingDirective(node: SyntaxNode): ImportSpec | null {
   //   static form:     [pathNode]                      (same as namespace)
   //   global using:    [pathNode]                      (same as namespace)
   const aliasField = node.childForFieldName('name');
-  const children = node.namedChildren;
+  // A comment between the keywords is a named child too (`global /* c */ using X = Y;`).
+  const children = node.namedChildren.filter((c) => c !== null && c.type !== 'comment');
   if (children.length === 0) return null;
 
   // Alias form — the `name:` field is the alias identifier; the

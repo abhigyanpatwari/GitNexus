@@ -1861,7 +1861,8 @@ export function runScopeResolution(
           isQualifiedConstructorTargetPlausible: provider.isQualifiedConstructorTargetPlausible,
           resolutionConfig,
           sourceTextOf:
-            provider.isGlobalNameFallbackPlausible !== undefined
+            provider.isGlobalNameFallbackPlausible !== undefined ||
+            provider.isQualifiedConstructorTargetPlausible !== undefined
               ? (filePath: string) => getFileContents().get(filePath)
               : undefined,
           constructorCallTargetsClass: provider.constructorCallTargetsClass === true,

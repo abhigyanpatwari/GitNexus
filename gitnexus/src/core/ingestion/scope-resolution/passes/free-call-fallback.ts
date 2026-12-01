@@ -444,8 +444,11 @@ export function emitFreeCallFallback(
           site.rawQualifiedName !== undefined &&
           options.isQualifiedConstructorTargetPlausible?.({
             callerParsed: parsed,
+            inScope: site.inScope,
             rawQualifiedName: site.rawQualifiedName,
             candidate: classDef,
+            parsedFiles,
+            ...(options.sourceTextOf !== undefined ? { sourceTextOf: options.sourceTextOf } : {}),
           }) === false
         ) {
           options.recordSourceBinding?.(site, {

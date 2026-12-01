@@ -1156,8 +1156,12 @@ export interface ScopeResolver {
    */
   readonly isQualifiedConstructorTargetPlausible?: (ctx: {
     readonly callerParsed: ParsedFile;
+    readonly inScope: ScopeId;
     readonly rawQualifiedName: string;
     readonly candidate: SymbolDefinition;
+    /** Every file in this language's pass, for workspace-wide directives. */
+    readonly parsedFiles: readonly ParsedFile[];
+    readonly sourceTextOf?: (filePath: string) => string | undefined;
   }) => boolean;
 
   /**

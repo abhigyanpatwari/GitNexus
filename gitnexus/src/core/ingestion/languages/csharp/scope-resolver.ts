@@ -19,7 +19,6 @@ import {
   csharpTupleTypeOperands,
   csharpOverrideTypeNeedsScope,
   csharpFrameworkTypeNeedsScope,
-  isCsharpQualifiedConstructorTarget,
   populateCsharpNamespacePrefixes,
 } from './qualified-type-names.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
@@ -44,6 +43,7 @@ import {
   type CsharpResolveContext,
 } from './index.js';
 import { populateCsharpNamespaceSiblings } from './namespace-siblings.js';
+import { isCsharpQualifiedConstructorTarget } from './qualified-constructor.js';
 import { loadCsharpResolutionConfig, type CsharpResolutionConfig } from './resolution-config.js';
 import { unwrapCsharpElementType } from './accessor-unwrap.js';
 import { emitRazorViewComponentEdges } from './razor-view-components.js';
