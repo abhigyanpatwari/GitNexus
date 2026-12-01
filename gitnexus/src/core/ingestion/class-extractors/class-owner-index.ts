@@ -44,8 +44,12 @@ export function visitClassOwners(
       excludedEnd = node.endIndex;
       continue;
     }
-    while (stack.length && stack[stack.length - 1].end <= node.startIndex) stack.pop();
-    const parent = stack[stack.length - 1]?.owner ?? root;
+    let enclosing = stack.at(-1);
+    while (enclosing && enclosing.end <= node.startIndex) {
+      stack.pop();
+      enclosing = stack.at(-1);
+    }
+    const parent = enclosing?.owner ?? root;
     const customSegments = ownerSegments?.(node);
     if (declarations.has(node.type)) {
       const name = config.extractName?.(node) ?? extractTypeNameFromNode(node);
