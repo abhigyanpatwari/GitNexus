@@ -9,6 +9,9 @@
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import path from 'path';
+import { SupportedLanguages } from 'gitnexus-shared';
+import { optionalGrammarGate } from '../../helpers/optional-grammar.js';
+
 import {
   FIXTURES,
   getRelationships,
@@ -18,6 +21,9 @@ import {
   runPipelineFromRepo,
   type PipelineResult,
 } from './helpers.js';
+
+const describeKotlin = describe.skipIf(optionalGrammarGate(SupportedLanguages.Kotlin).skip);
+const describeSwift = describe.skipIf(optionalGrammarGate(SupportedLanguages.Swift).skip);
 
 // ---------------------------------------------------------------------------
 // Python: class UserForm > class Meta  vs  class PostForm > class Meta
@@ -46,8 +52,8 @@ describe('Python nested same-tail collision — distinct qualified nodes (#4188)
     const hm = getRelationships(result, 'HAS_METHOD');
     const ownerQn = (target: string) => {
       const e = hm.find((x) => x.target === target);
-      expect(e, `HAS_METHOD -> ${target}`).toBeDefined();
-      return result.graph.getNode(e!.rel.sourceId)?.properties.qualifiedName;
+      if (!e) throw new Error(`Missing HAS_METHOD edge to ${target}`);
+      return result.graph.getNode(e.rel.sourceId)?.properties.qualifiedName;
     };
     expect(ownerQn('clean_username')).toBe('UserForm');
     expect(ownerQn('clean_title')).toBe('PostForm');
@@ -81,8 +87,8 @@ describe('C# nested same-tail collision — distinct qualified nodes (#4188)', (
     const hm = getRelationships(result, 'HAS_METHOD');
     const ownerQn = (target: string) => {
       const e = hm.find((x) => x.target === target);
-      expect(e, `HAS_METHOD -> ${target}`).toBeDefined();
-      return result.graph.getNode(e!.rel.sourceId)?.properties.qualifiedName;
+      if (!e) throw new Error(`Missing HAS_METHOD edge to ${target}`);
+      return result.graph.getNode(e.rel.sourceId)?.properties.qualifiedName;
     };
     expect(ownerQn('FromOuter')).toBe('Outer.Inner');
     expect(ownerQn('FromOther')).toBe('Other.Inner');
@@ -93,7 +99,7 @@ describe('C# nested same-tail collision — distinct qualified nodes (#4188)', (
 // Kotlin: class Outer > class Inner  vs  class Other > class Inner
 // ---------------------------------------------------------------------------
 
-describe('Kotlin nested same-tail collision — distinct qualified nodes (#4188)', () => {
+describeKotlin('Kotlin nested same-tail collision — distinct qualified nodes (#4188)', () => {
   let result: PipelineResult;
 
   beforeAll(async () => {
@@ -116,8 +122,8 @@ describe('Kotlin nested same-tail collision — distinct qualified nodes (#4188)
     const hm = getRelationships(result, 'HAS_METHOD');
     const ownerQn = (target: string) => {
       const e = hm.find((x) => x.target === target);
-      expect(e, `HAS_METHOD -> ${target}`).toBeDefined();
-      return result.graph.getNode(e!.rel.sourceId)?.properties.qualifiedName;
+      if (!e) throw new Error(`Missing HAS_METHOD edge to ${target}`);
+      return result.graph.getNode(e.rel.sourceId)?.properties.qualifiedName;
     };
     expect(ownerQn('fromOuter')).toBe('Outer.Inner');
     expect(ownerQn('fromOther')).toBe('Other.Inner');
@@ -128,7 +134,7 @@ describe('Kotlin nested same-tail collision — distinct qualified nodes (#4188)
 // Swift: class Outer > class Inner  vs  class Other > class Inner
 // ---------------------------------------------------------------------------
 
-describe('Swift nested same-tail collision — distinct qualified nodes (#4188)', () => {
+describeSwift('Swift nested same-tail collision — distinct qualified nodes (#4188)', () => {
   let result: PipelineResult;
 
   beforeAll(async () => {
@@ -151,15 +157,15 @@ describe('Swift nested same-tail collision — distinct qualified nodes (#4188)'
     const hm = getRelationships(result, 'HAS_METHOD');
     const ownerQn = (target: string) => {
       const e = hm.find((x) => x.target === target);
-      expect(e, `HAS_METHOD -> ${target}`).toBeDefined();
-      return result.graph.getNode(e!.rel.sourceId)?.properties.qualifiedName;
+      if (!e) throw new Error(`Missing HAS_METHOD edge to ${target}`);
+      return result.graph.getNode(e.rel.sourceId)?.properties.qualifiedName;
     };
     expect(ownerQn('fromOuter')).toBe('Outer.Inner');
     expect(ownerQn('fromOther')).toBe('Other.Inner');
   });
 });
 
-describe('Kotlin same-tail inheritance uses the declaring type', () => {
+describeKotlin('Kotlin same-tail inheritance uses the declaring type', () => {
   const run = useFixture('nested-kotlin-heritage', {
     'M.kt':
       'package app\nopen class First\nopen class Second\n' +
