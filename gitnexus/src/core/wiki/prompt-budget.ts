@@ -10,13 +10,26 @@
 import { fillTemplate } from './prompts.js';
 
 /**
- * Costs are counted in thirds of a token: an ASCII code unit (code, paths,
- * identifiers) costs one third, and any other code unit a whole token, since
- * tokenizers spend about a token per CJK character (`--lang` can ask for
+ * Costs are counted in thirds of a token. An ASCII code unit (code, paths,
+ * identifiers) costs one third: a heuristic for source text, not a bound, as
+ * dense data such as base64 can cost more. Any other character costs a token
+ * per UTF-8 byte, the most a byte-level tokenizer can spend on it: cl100k
+ * spends two or three tokens on less common CJK characters, so a token per
+ * character let clipped CJK text overflow the window (`--lang` can ask for
  * Chinese, and generated summaries are fed back into later prompts).
  */
 const THIRDS_PER_TOKEN = 3;
-const unitCost = (code: number): number => (code < 0x80 ? 1 : THIRDS_PER_TOKEN);
+
+/** Cost of the UTF-16 code unit at a position whose `codePointAt` is `code`. */
+function unitCost(code: number): number {
+  if (code < 0x80) return 1;
+  if (code < 0x800) return 2 * THIRDS_PER_TOKEN;
+  // The high half of a surrogate pair: with its low half (3 tokens) it makes
+  // the 4 bytes of the pair. A lone surrogate costs 3, like the U+FFFD that
+  // replaces it in UTF-8.
+  if (code > 0xffff) return THIRDS_PER_TOKEN;
+  return 3 * THIRDS_PER_TOKEN;
+}
 
 function costInThirds(text: string): number {
   let cost = 0;

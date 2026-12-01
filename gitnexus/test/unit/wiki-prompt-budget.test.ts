@@ -115,10 +115,22 @@ describe('capLines', () => {
 });
 
 describe('CJK-aware estimate', () => {
-  it('counts a non-ASCII character as a whole token and ASCII as a third', () => {
+  it('counts a non-ASCII character at a token per UTF-8 byte and ASCII as a third', () => {
     expect(estimateTokensSafe('abc')).toBe(1);
-    expect(estimateTokensSafe('模組說明')).toBe(4);
-    expect(estimateTokensSafe('ab模')).toBe(2);
+    expect(estimateTokensSafe('模組說明')).toBe(12);
+    expect(estimateTokensSafe('ab模')).toBe(4);
+    expect(estimateTokensSafe('é')).toBe(2);
+    expect(estimateTokensSafe('😀')).toBe(4);
+    expect(estimateTokensSafe('\ud800')).toBe(3);
+  });
+
+  it('never budgets non-ASCII text below its UTF-8 size', () => {
+    // A spread of CJK ideographs: cl100k_base spends 11,045 tokens on the
+    // 4,697 a token per character allowed.
+    let text = '';
+    for (let i = 0; i < 20_000; i++) text += String.fromCodePoint(0x4e00 + ((i * 7919) % 0x5200));
+    const kept = clipToTokens(text, 4_697).replace(TRUNCATION_NOTICE, '');
+    expect(Buffer.byteLength(kept)).toBeLessThanOrEqual(4_697);
   });
 
   it('clips CJK text to its token budget', () => {

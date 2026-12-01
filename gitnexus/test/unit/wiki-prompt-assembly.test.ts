@@ -11,8 +11,9 @@ import os from 'node:os';
 import path from 'node:path';
 import { WikiGenerator, type ModuleTreeNode } from '../../src/core/wiki/generator.js';
 import type { LLMConfig } from '../../src/core/wiki/llm-client.js';
-import { fillTemplate } from '../../src/core/wiki/prompts.js';
+import { fillTemplate, formatCallEdges } from '../../src/core/wiki/prompts.js';
 import {
+  TRUNCATION_NOTICE,
   estimateTokensSafe,
   minContextWindow,
   promptTokenBudget,
@@ -81,11 +82,22 @@ function generator(contextWindow: number, maxTokens: number, lang?: string): Wik
   return new WikiGenerator(repo, path.join(repo, '.gitnexus'), '/dummy/lbug', config, { lang });
 }
 
+/**
+ * Tokens measured without the estimator under test: a token per UTF-8 byte
+ * outside ASCII, which no byte-level tokenizer exceeds (cl100k spends 2-3 on
+ * less common CJK characters), and ASCII at three characters per token.
+ */
+function measuredTokens(text: string): number {
+  let ascii = 0;
+  for (const ch of text) if (ch.charCodeAt(0) < 0x80) ascii++;
+  return Math.ceil((ascii + 3 * (Buffer.byteLength(text) - ascii)) / 3);
+}
+
 /** Every provider call fits the window the generator was configured with. */
 function expectEveryRequestWithin(contextWindow: number, maxTokens: number): void {
   expect(callLLMMock).toHaveBeenCalled();
   for (const [prompt, , systemPrompt] of callLLMMock.mock.calls as [string, unknown, string][]) {
-    expect(estimateTokensSafe(prompt)).toBeLessThanOrEqual(
+    expect(measuredTokens(prompt)).toBeLessThanOrEqual(
       promptTokenBudget(contextWindow, maxTokens, systemPrompt),
     );
   }
@@ -131,14 +143,14 @@ describe('wiki prompt assembly within the context window', () => {
   });
 
   it('keeps a parent request within budget when its call edges alone exceed it', async () => {
-    getIntraModuleCallEdgesMock.mockResolvedValue(
-      Array.from({ length: 3_000 }, (_, i) => ({
-        fromFile: `src/child-a/file-${i}.ts`,
-        fromName: `callerFunctionWithALongName${i}`,
-        toFile: `src/child-b/file-${i}.ts`,
-        toName: `calleeFunctionWithALongName${i}`,
-      })),
-    );
+    // formatCallEdges keeps CALL_EDGE_LIMIT edges, so each must be long for the block to overflow.
+    const calls = Array.from({ length: 3_000 }, (_, i) => ({
+      fromFile: `src/child-a/file-${i}.ts`,
+      fromName: `caller${'WithALongName'.repeat(40)}${i}`,
+      toFile: `src/child-b/file-${i}.ts`,
+      toName: `callee${'WithALongName'.repeat(40)}${i}`,
+    }));
+    getIntraModuleCallEdgesMock.mockResolvedValue(calls);
     await writePages((i) => `Child ${i} does work. `.repeat(40));
     const parent: ModuleTreeNode = {
       name: 'Parent',
@@ -150,12 +162,17 @@ describe('wiki prompt assembly within the context window', () => {
       generator(8_000, 1_000) as never as { generateParentPage(n: ModuleTreeNode): Promise<void> }
     ).generateParentPage(parent);
     expectEveryRequestWithin(8_000, 1_000);
-    const prompt = callLLMMock.mock.calls[0][0] as string;
+    const [[prompt, , systemPrompt]] = callLLMMock.mock.calls as [string, unknown, string][];
+    expect(estimateTokensSafe(formatCallEdges(calls))).toBeGreaterThan(
+      promptTokenBudget(8_000, 1_000, systemPrompt),
+    );
+    expect(prompt).toContain(`${calls[0].fromName} (`);
+    expect(prompt).toContain(TRUNCATION_NOTICE.trim());
     expect(prompt).toContain('module-0.md');
     expect(prompt).toContain('module-1.md');
   });
 
-  it('counts CJK text at a token per character', async () => {
+  it('counts CJK text at a token per UTF-8 byte', async () => {
     await writePages((i) => `模組 ${i} 負責處理請求與回應，並記錄每一次呼叫的結果。`.repeat(40));
     await (
       generator(8_000, 1_000, 'Traditional Chinese') as never as {
@@ -163,7 +180,7 @@ describe('wiki prompt assembly within the context window', () => {
       }
     ).generateOverview(tree);
     expectEveryRequestWithin(8_000, 1_000);
-    expect(estimateTokensSafe('模組')).toBe(2);
+    expect(estimateTokensSafe('模組')).toBe(6);
   });
 
   it('keeps every grouping request within budget when exports are CJK', async () => {

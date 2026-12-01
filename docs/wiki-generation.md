@@ -47,8 +47,9 @@ GITNEXUS_MAX_COMPLETION_TOKENS=131072 gitnexus wiki
 gitnexus wiki --context-window 32768
 GITNEXUS_CONTEXT_WINDOW=32768 gitnexus wiki
 # Or set "contextWindow": 32768 in ~/.gitnexus/config.json (same precedence as above).
-# The window must be at least the completion limit + 6000 tokens; smaller values are rejected.
-# If you raise only the completion limit, the default window grows by the same amount.
+# The window must be at least the completion limit + 6500 tokens; smaller values are rejected.
+# Raising only the completion limit keeps the default 128000 window and leaves less room for
+# the prompt; a limit that leaves no room fails before the first request, so set the window too.
 
 # Allow a specific LAN/self-hosted HTTP LLM host (HTTPS is preferred for remote endpoints)
 gitnexus wiki --base-url http://llama-box.local:8080/v1 --allow-insecure-connection llama-box.local
@@ -104,8 +105,10 @@ Use `--force` to replace incomplete pages already saved by an older version.
 
 The context window must be a positive integer. GitNexus keeps each prompt within the window
 minus the completion limit, the system prompt and a safety margin: grouping falls back to
-batches, and module sources, child summaries and overview edges are trimmed. If the provider
-still answers `400` with a context-length error, lower `--context-window` to the model's real limit.
+batches, and module sources, child summaries and overview edges are trimmed. Sizes are estimated
+without the model's tokenizer: non-ASCII text at a token per UTF-8 byte, ASCII at three characters
+per token. If the provider still answers `400` with a context-length error, lower
+`--context-window` to the model's real limit.
 
 For safety, `http://` LLM base URLs are allowed by default only for loopback hosts (`localhost`, `127.0.0.1`, `::1`). `--allow-insecure-connection` and `GITNEXUS_ALLOW_INSECURE_CONNECTION` accept exact hostnames or IP addresses only; do not include schemes, ports, paths, credentials, or wildcards.
 
