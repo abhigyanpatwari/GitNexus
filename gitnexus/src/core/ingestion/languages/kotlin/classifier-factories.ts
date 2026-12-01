@@ -72,6 +72,8 @@ function captureKotlinClassifier(node: SyntaxNode): readonly ConstructorArity[] 
   // A companion can also inherit an invoke overload that its source does not declare.
   if (body?.namedChildren.some((child) => child.type === 'companion_object')) return;
   const modifiers = node.namedChildren.find((child) => child.type === 'modifiers')?.text ?? '';
+  // The grammar exposes the declaration's `fun` keyword as a direct unnamed
+  // child; the interface method itself remains nested inside class_body.
   if (node.children.some((child) => child.type === 'interface')) {
     return node.children.some((child) => child.type === 'fun')
       ? [{ min: 1, max: 1, names: ['function'], sam: true }]
