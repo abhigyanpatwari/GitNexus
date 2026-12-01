@@ -704,7 +704,9 @@ export function emitFreeCallFallback(
                 // overloads) — mirrors ADL merged-candidate path behavior.
                 // Cross-file candidates are shadowing; keep first-match.
                 const sameFile = narrowed.every((d) => d.filePath === narrowed[0]!.filePath);
-                if (sameFile) {
+                // Once the first lexical choice is inapplicable it cannot
+                // break a tie between the surviving sibling declarations.
+                if (sameFile || functionArity?.(fnDef) === 'incompatible') {
                   recordSuppressed({
                     recordSourceBinding: options.recordSourceBinding,
                     site,
@@ -721,7 +723,6 @@ export function emitFreeCallFallback(
                   handledSites.add(siteKey(parsed.filePath, site));
                   continue;
                 }
-                if (functionArity?.(fnDef) === 'incompatible') fnDef = narrowed[0];
               }
               // narrowed.length === 0: keep the first-match fnDef —
               // preserves local-shadows-import.
