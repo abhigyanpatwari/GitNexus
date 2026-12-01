@@ -72,7 +72,9 @@ restart is required.
 
 ## Authenticated eval-server binding
 
-`gitnexus eval-server` binds to `127.0.0.1` by default. Loopback bindings do not require authentication. Any non-loopback bind, including `0.0.0.0`, a LAN address, or a hostname that resolves to a LAN IPv4 address, requires `GITNEXUS_AUTH_TOKEN`. Every endpoint then requires an exact `Authorization: Bearer <token>` header.
+`gitnexus eval-server` binds to `127.0.0.1` by default. On loopback, `/health` and the tool endpoints can be used without a token when none is configured. Any non-loopback bind, including `0.0.0.0`, a LAN address, or a hostname that resolves to a LAN IPv4 address, requires `GITNEXUS_AUTH_TOKEN`. Once a token is configured, requests must send `Authorization: Bearer <token>`, even on loopback.
+
+`POST /reindex` always requires a token, even on loopback, and must be enabled with `GITNEXUS_MCP_ENABLE_REFRESH=1`. Use a non-browser client: the endpoint rejects requests carrying an `Origin` header.
 
 ```bash
 GITNEXUS_AUTH_TOKEN='replace-me' gitnexus eval-server --host 0.0.0.0
