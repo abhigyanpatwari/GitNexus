@@ -354,7 +354,8 @@ function literalStringOf(node: Parser.SyntaxNode): string | null {
  * anything else (a substitution, or an escape that cannot be decoded).
  */
 function templatePieceText(node: Parser.SyntaxNode): string | null {
-  if (node.type === 'string_fragment') return node.text;
+  // A template's cooked value normalizes CRLF and CR line terminators to LF.
+  if (node.type === 'string_fragment') return node.text.replace(/\r\n?/g, '\n');
   if (node.type === 'escape_sequence') return decodeStringLiteral(`\`${node.text}\``);
   return null;
 }
@@ -384,7 +385,10 @@ function flattenObjectLiteral(
     const valueNode = pair.childForFieldName('value');
     if (!keyNode || !valueNode) continue;
     const key = staticKeyOf(keyNode);
-    if (key === null) continue;
+    // A key containing `.` ('A.B') would collide with the nested path A → B
+    // in the dotted encoding below. Member syntax cannot spell it anyway (only
+    // a subscript can), so dropping it keeps every recorded path unambiguous.
+    if (key === null || key.includes('.')) continue;
     const value = unwrapTsExpression(valueNode);
     const literal = literalStringOf(value);
     if (literal !== null) {

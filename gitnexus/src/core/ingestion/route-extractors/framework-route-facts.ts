@@ -242,86 +242,19 @@ function createConstantPaths(
 ): (node: Node | undefined) => string[] | null {
   // Top-level statements only: cheap, and enough to reject the common case (a
   // helper called with a local or a parameter) before any whole-file work.
-  // `untrustedTables` are tables rejected from their declaration alone: exported,
-  // or not plain. The escape scan in `fold` adds the ones rejected by their uses.
-  let consts:
-    | {
-        ids: Set<string>;
-        tables: Set<string>;
-        untrustedTables: Set<string>;
-        declared: Set<number>;
-        values: Map<string, Node>;
-      }
-    | undefined;
-  const moduleConsts = () => {
-    if (consts) return consts;
-    consts = {
-      ids: new Set(),
-      tables: new Set(),
-      untrustedTables: new Set(),
-      declared: new Set(),
-      values: new Map(),
-    };
-    for (const { name, value, table, plain, exported } of moduleConstNames(tree.rootNode)) {
-      const id = lexical.bindingId(name);
-      if (!id || lexical.ambiguous(id)) continue;
-      consts.ids.add(id);
-      consts.declared.add(name.id);
-      if (value) consts.values.set(id, value);
-      if (table) consts.tables.add(id);
-      if (table && (exported || !plain)) consts.untrustedTables.add(id);
-    }
-    return consts;
-  };
-  // Whole-file table escapes and module facts, built once and only for a path
-  // whose every identifier is already a module const.
-  let folding:
-    | { untrusted: Set<string>; dependsOn: Map<string, Set<string>>; facts: JsRepoFacts }
-    | undefined;
-  const fold = () => {
+  let consts: ModuleConsts | undefined;
+  const moduleConsts = (): ModuleConsts => (consts ??= collectModuleConsts(tree.rootNode, lexical));
+  // Whole-file trust facts, built once and only for a path whose every
+  // identifier is already a module const.
+  let folding: ConstantFolding | undefined;
+  const fold = (): ConstantFolding => {
     if (folding) return folding;
-    const { ids, tables, untrustedTables, declared, values } = moduleConsts();
-    // Which module consts each const's initializer reads. A derived const
-    // (`const P = T.A`, `const Q = P + '/x'`) carries the value of every const
-    // it was built from, so it is only as trustworthy as all of them. An
-    // initializer that reads any other name (a `let` or `var`, an import, a
-    // parameter, an undeclared global) is not trusted at all: the module facts
-    // record a `let` by its initializer and never see a later reassignment.
-    const dependsOn = new Map<string, Set<string>>();
-    const impure = new Set<string>();
-    for (const [id, value] of values) {
-      const deps = new Set<string>();
-      const stack: Node[] = [value];
-      for (let node = stack.pop(); node; node = stack.pop()) {
-        for (const child of node.namedChildren) stack.push(child);
-        if (node.type !== 'identifier' && node.type !== 'shorthand_property_identifier') continue;
-        const dep = lexical.bindingId(node, node.text, true);
-        if (dep === id) continue;
-        if (dep && ids.has(dep)) deps.add(dep);
-        else impure.add(id);
-      }
-      dependsOn.set(id, deps);
-    }
+    const constants = moduleConsts();
+    const { dependsOn, impure } = constDependencies(constants, lexical);
     const facts = buildJsRepoFacts(new Map([[filePath, extractJsModuleFacts(tree)]]));
     const leaves = facts.byFile.get(filePath)?.constants.literals ?? new Map<string, string>();
-    const untrusted = new Set([...untrustedTables, ...impure]);
-    const pending: Node[] = tables.size > 0 ? [tree.rootNode] : [];
-    for (let node = pending.pop(); node; node = pending.pop()) {
-      for (const child of node.namedChildren) pending.push(child);
-      if (node.type === 'shorthand_property_identifier') {
-        const id = lexical.bindingId(node, node.text, true);
-        if (id && tables.has(id)) untrusted.add(id);
-        continue;
-      }
-      if (node.type !== 'identifier' || declared.has(node.id)) continue;
-      const id = lexical.bindingId(node, node.text, true);
-      if (!id || !tables.has(id)) continue;
-      const read = outermostMember(node);
-      // `typeof T` in a type position reads nothing at runtime.
-      if (read.parent?.type === 'type_query') continue;
-      const dotted = read.id === node.id ? null : dottedNameOf(read);
-      if (dotted === null || !leaves.has(dotted) || isWriteTarget(read)) untrusted.add(id);
-    }
+    const untrusted = new Set([...constants.untrustedTables, ...impure]);
+    for (const id of escapedTables(tree.rootNode, constants, leaves, lexical)) untrusted.add(id);
     folding = { untrusted, dependsOn, facts };
     return folding;
   };
@@ -330,41 +263,171 @@ function createConstantPaths(
     if (!node || node.hasError || !CONSTANT_PATH_TYPES.has(node.type)) return null;
     const { ids } = moduleConsts();
     if (ids.size === 0) return null;
-    const used: string[] = [];
-    const references: Node[] = [];
-    const pending: Node[] = [node];
-    for (let current = pending.pop(); current; current = pending.pop()) {
-      if (current.type === 'identifier') {
-        const id = lexical.bindingId(current, current.text, true);
-        if (!id || !ids.has(id)) return null;
-        used.push(id);
-        references.push(outermostMember(current));
-      } else if (
-        current.type === 'call_expression' ||
-        current.type === 'new_expression' ||
-        current.type === 'subscript_expression' ||
-        LEXICAL_FUNCTION_TYPES.has(current.type)
-      ) {
-        return null;
-      }
-      for (const child of current.namedChildren) pending.push(child);
-    }
+    const refs = pathReferences(node, ids, lexical);
+    if (!refs) return null;
     const { untrusted, dependsOn, facts } = fold();
-    // Every const the path reads, directly or through the consts it was built from.
-    const reached = new Set<string>();
-    for (let id = used.pop(); id !== undefined; id = used.pop()) {
-      if (reached.has(id)) continue;
-      if (untrusted.has(id)) return null;
-      reached.add(id);
-      for (const dep of dependsOn.get(id) ?? []) used.push(dep);
-    }
-    if (
-      references.some((reference) => resolveJsPathExpression(filePath, reference, facts) === null)
-    )
-      return null;
+    if (reachesUntrusted(refs.used, untrusted, dependsOn)) return null;
+    const unresolved = refs.references.some(
+      (reference) => resolveJsPathExpression(filePath, reference, facts) === null,
+    );
+    if (unresolved) return null;
     const path = resolveJsPathExpression(filePath, node, facts);
-    return path !== null && path.startsWith('/') ? [path] : null;
+    return path?.startsWith('/') ? [path] : null;
   };
+}
+
+/** The file's top-level consts, and which of them are tables. */
+interface ModuleConsts {
+  ids: Set<string>;
+  tables: Set<string>;
+  /** Tables rejected from their declaration alone: exported, or not plain. */
+  untrustedTables: Set<string>;
+  /** Declarator name nodes, so a declaration is not mistaken for a use. */
+  declared: Set<number>;
+  values: Map<string, Node>;
+}
+
+/** Per-file trust facts behind {@link createConstantPaths}. */
+interface ConstantFolding {
+  untrusted: Set<string>;
+  dependsOn: Map<string, Set<string>>;
+  facts: JsRepoFacts;
+}
+
+function collectModuleConsts(root: Node, lexical: LexicalBindings): ModuleConsts {
+  const consts: ModuleConsts = {
+    ids: new Set(),
+    tables: new Set(),
+    untrustedTables: new Set(),
+    declared: new Set(),
+    values: new Map(),
+  };
+  for (const { name, value, table, plain, exported } of moduleConstNames(root)) {
+    const id = lexical.bindingId(name);
+    if (!id || lexical.ambiguous(id)) continue;
+    consts.ids.add(id);
+    consts.declared.add(name.id);
+    if (value) consts.values.set(id, value);
+    if (table) consts.tables.add(id);
+    if (table && (exported || !plain)) consts.untrustedTables.add(id);
+  }
+  return consts;
+}
+
+/** The names a subtree reads: identifiers and shorthand properties. */
+function namesRead(root: Node): Node[] {
+  const names: Node[] = [];
+  const stack: Node[] = [root];
+  for (let node = stack.pop(); node; node = stack.pop()) {
+    for (const child of node.namedChildren) stack.push(child);
+    if (node.type === 'identifier' || node.type === 'shorthand_property_identifier')
+      names.push(node);
+  }
+  return names;
+}
+
+/**
+ * Which module consts each const's initializer reads. A derived const
+ * (`const P = T.A`, `const Q = P + '/x'`) carries the value of every const it
+ * was built from, so it is only as trustworthy as all of them. An initializer
+ * that reads any other name (a `let` or `var`, an import, a parameter, an
+ * undeclared global) is `impure`: the module facts record a `let` by its
+ * initializer and never see a later reassignment.
+ */
+function constDependencies(
+  { ids, values }: ModuleConsts,
+  lexical: LexicalBindings,
+): { dependsOn: Map<string, Set<string>>; impure: Set<string> } {
+  const dependsOn = new Map<string, Set<string>>();
+  const impure = new Set<string>();
+  for (const [id, value] of values) {
+    const deps = new Set<string>();
+    for (const name of namesRead(value)) {
+      const dep = lexical.bindingId(name, name.text, true);
+      if (dep === id) continue;
+      if (dep && ids.has(dep)) deps.add(dep);
+      else impure.add(id);
+    }
+    dependsOn.set(id, deps);
+  }
+  return { dependsOn, impure };
+}
+
+/**
+ * Tables whose uses let them escape: any reference that is not a string-leaf
+ * read, or that writes one. See {@link createConstantPaths}.
+ */
+function escapedTables(
+  root: Node,
+  { tables, declared }: ModuleConsts,
+  leaves: ReadonlyMap<string, string>,
+  lexical: LexicalBindings,
+): Set<string> {
+  const escaped = new Set<string>();
+  if (tables.size === 0) return escaped;
+  for (const name of namesRead(root)) {
+    if (declared.has(name.id)) continue;
+    const id = lexical.bindingId(name, name.text, true);
+    if (!id || !tables.has(id)) continue;
+    if (name.type === 'shorthand_property_identifier' || escapesAt(name, leaves)) escaped.add(id);
+  }
+  return escaped;
+}
+
+/** Whether one reference to a table lets it escape. */
+function escapesAt(name: Node, leaves: ReadonlyMap<string, string>): boolean {
+  const read = outermostMember(name);
+  // `typeof T` in a type position reads nothing at runtime.
+  if (read.parent?.type === 'type_query') return false;
+  const dotted = read.id === name.id ? null : dottedNameOf(read);
+  return dotted === null || !leaves.has(dotted) || isWriteTarget(read);
+}
+
+/**
+ * The module consts a path expression reads and the reference (identifier or
+ * member chain) each one heads, or `null` when the expression reads anything
+ * else or contains a call, a subscript or a function.
+ */
+function pathReferences(
+  node: Node,
+  ids: ReadonlySet<string>,
+  lexical: LexicalBindings,
+): { used: string[]; references: Node[] } | null {
+  const used: string[] = [];
+  const references: Node[] = [];
+  const pending: Node[] = [node];
+  for (let current = pending.pop(); current; current = pending.pop()) {
+    if (OPAQUE_PATH_TYPES.has(current.type) || LEXICAL_FUNCTION_TYPES.has(current.type))
+      return null;
+    if (current.type === 'identifier') {
+      const id = lexical.bindingId(current, current.text, true);
+      if (!id || !ids.has(id)) return null;
+      used.push(id);
+      references.push(outermostMember(current));
+    }
+    for (const child of current.namedChildren) pending.push(child);
+  }
+  return { used, references };
+}
+
+/** Expression types whose value a constant path can never be proven through. */
+const OPAQUE_PATH_TYPES = new Set(['call_expression', 'new_expression', 'subscript_expression']);
+
+/** Whether any const read, directly or through the consts it was built from, is untrusted. */
+function reachesUntrusted(
+  used: readonly string[],
+  untrusted: ReadonlySet<string>,
+  dependsOn: ReadonlyMap<string, ReadonlySet<string>>,
+): boolean {
+  const pending = [...used];
+  const reached = new Set<string>();
+  for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
+    if (reached.has(id)) continue;
+    if (untrusted.has(id)) return true;
+    reached.add(id);
+    for (const dep of dependsOn.get(id) ?? []) pending.push(dep);
+  }
+  return false;
 }
 
 /**

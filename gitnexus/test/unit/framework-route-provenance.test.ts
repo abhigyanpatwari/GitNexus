@@ -13,6 +13,9 @@ import { resolveFrameworkRouteFacts } from '../../src/core/ingestion/route-extra
 import { composeFrameworkRoutePaths } from '../../src/core/ingestion/route-extractors/framework-route-paths.js';
 import type { FrameworkRouteFacts } from '../../src/core/ingestion/route-extractors/framework-route-types.js';
 
+const CRLF = String.fromCharCode(13, 10);
+const LF = String.fromCharCode(10);
+
 function facts(source: string, filePath = 'server.ts') {
   const parser = new Parser();
   parser.setLanguage(
@@ -264,6 +267,36 @@ function handler() {} function other() {}`);
       app.post(Q, handler);
       app.put(R, handler);`).sort(),
     ).toEqual(['GET /a', 'POST /a/q', 'PUT /a/q/r']);
+  });
+
+  // A quoted key containing `.` must not collide with the nested path it spells.
+  it.each([
+    ['{ A: { B: "/actual" }, "A.B": "/wrong" }', 'T.A.B'],
+    ['{ "A.B": "/wrong", A: { B: "/actual" } }', 'T.A.B'],
+    ['{ "A.B": "/dotted", A: { C: "/other" } }', 'T.A.C'],
+  ] as const)('reads nested members of %s by structure, not by dotted text', (table, read) => {
+    const runtime = new Function(`const T = ${table}; return ${read};`)();
+    expect(
+      urls(`import express from 'express'; const app = express();
+      const T = ${table};
+      app.get(${read}, handler);`),
+    ).toEqual([`GET ${runtime}`]);
+  });
+
+  // Exact CRLF source: a template's cooked value turns each CRLF into LF.
+  it.each([
+    ['an interpolated route path', 'app.get(`${BASE}/a' + CRLF + 'b`, handler);'],
+    ['an interpolated const', 'const P = `${BASE}/a' + CRLF + 'b`; app.get(P, handler);'],
+  ])('normalizes CRLF in %s exactly as the runtime does', (_label, route) => {
+    const source = [
+      "import express from 'express'; const app = express();",
+      "const BASE = '/api';",
+      route,
+    ].join(CRLF);
+    expect(source).toContain(CRLF);
+    const runtime = new Function("const BASE = '/api'; return `${BASE}/a" + CRLF + 'b`;')();
+    expect(runtime).toBe('/api/a' + LF + 'b');
+    expect(urls(source)).toEqual([`GET ${runtime}`]);
   });
 
   it('keeps a string constant that contains ${…} exactly as its literal would', () => {
