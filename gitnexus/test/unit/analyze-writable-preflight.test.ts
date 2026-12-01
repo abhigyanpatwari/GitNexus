@@ -235,169 +235,175 @@ async function makeReadOnly(target: string): Promise<void> {
   }
 }
 
-describe('writable preflight adoption, direct runFullAnalysis, and read-only up-to-date', () => {
-  it('adoption: unused read-only shared slot does not reject a writable local resume with retained work', async () => {
-    const root = await fs.mkdtemp(path.join(os.tmpdir(), 'gx-adopt-'));
-    tempRoots.push(root);
-    const mainRepo = path.join(root, 'main');
-    const worktreeRepo = path.join(root, 'wt');
-    await fs.mkdir(mainRepo, { recursive: true });
-    execFileSync('git', ['init', '-q'], { cwd: mainRepo });
-    execFileSync('git', ['config', 'user.email', 't@t.com'], { cwd: mainRepo });
-    execFileSync('git', ['config', 'user.name', 't'], { cwd: mainRepo });
-    await fs.writeFile(path.join(mainRepo, 'index.ts'), 'export const a = 1;\n');
-    execFileSync('git', ['add', 'index.ts'], { cwd: mainRepo });
-    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: mainRepo });
-    execFileSync('git', ['worktree', 'add', '-q', worktreeRepo, '-b', 'wt-branch'], {
-      cwd: mainRepo,
+// Root writes through chmod 0o555, so these read-only setups would not be read-only.
+const posixRoot = process.platform !== 'win32' && process.getuid?.() === 0;
+
+describe.skipIf(posixRoot)(
+  'writable preflight adoption, direct runFullAnalysis, and read-only up-to-date',
+  () => {
+    it('adoption: unused read-only shared slot does not reject a writable local resume with retained work', async () => {
+      const root = await fs.mkdtemp(path.join(os.tmpdir(), 'gx-adopt-'));
+      tempRoots.push(root);
+      const mainRepo = path.join(root, 'main');
+      const worktreeRepo = path.join(root, 'wt');
+      await fs.mkdir(mainRepo, { recursive: true });
+      execFileSync('git', ['init', '-q'], { cwd: mainRepo });
+      execFileSync('git', ['config', 'user.email', 't@t.com'], { cwd: mainRepo });
+      execFileSync('git', ['config', 'user.name', 't'], { cwd: mainRepo });
+      await fs.writeFile(path.join(mainRepo, 'index.ts'), 'export const a = 1;\n');
+      execFileSync('git', ['add', 'index.ts'], { cwd: mainRepo });
+      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: mainRepo });
+      execFileSync('git', ['worktree', 'add', '-q', worktreeRepo, '-b', 'wt-branch'], {
+        cwd: mainRepo,
+      });
+
+      // Simulate retained local work in worktree/.gitnexus
+      const localStorage = path.join(worktreeRepo, '.gitnexus');
+      await fs.mkdir(localStorage, { recursive: true });
+      await fs.writeFile(path.join(localStorage, 'analysis-publication.json'), '{}');
+
+      // First resolve without retained work would pick sharedStore; with retained work it picks localStorage.
+      const { storagePath, metaDir } = await resolveAnalyzePreflightDirs(worktreeRepo, {});
+      await expect(resolveAnalyzePreflightDirs(worktreeRepo, { noShare: true })).rejects.toThrow(
+        '--no-share',
+      );
+      expect(path.resolve(storagePath)).toBe(path.resolve(localStorage));
+
+      // Even if the shared store root is read-only, writable local resume succeeds.
+      const sharedDir = path.join(mainRepo, '.git', 'gitnexus-shared');
+      await fs.mkdir(sharedDir, { recursive: true });
+      await makeReadOnly(sharedDir);
+      await expect(probeStoragePathWritable(storagePath)).resolves.toBeUndefined();
+      await expect(probeStoragePathWritable(metaDir)).resolves.toBeUndefined();
+
+      // When local retained storage itself is read-only, preflight throws StorageNotWritableError naming it.
+      await makeReadOnly(localStorage);
+      const err = await probeStoragePathWritable(storagePath).catch((e: unknown) => e);
+      expect(err).toBeInstanceOf(StorageNotWritableError);
+      expect((err as Error).message).toContain(localStorage);
     });
 
-    // Simulate retained local work in worktree/.gitnexus
-    const localStorage = path.join(worktreeRepo, '.gitnexus');
-    await fs.mkdir(localStorage, { recursive: true });
-    await fs.writeFile(path.join(localStorage, 'analysis-publication.json'), '{}');
+    it('direct programmatic runFullAnalysis throws StorageNotWritableError before acquireIndexLock on read-only repo', async () => {
+      const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gx-direct-ro-'));
+      tempRoots.push(repo);
+      execFileSync('git', ['init', '-q'], { cwd: repo });
+      execFileSync('git', ['config', 'user.email', 't@t.com'], { cwd: repo });
+      execFileSync('git', ['config', 'user.name', 't'], { cwd: repo });
+      await fs.writeFile(path.join(repo, 'index.ts'), 'export const x = 1;\n');
+      execFileSync('git', ['add', 'index.ts'], { cwd: repo });
+      execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
 
-    // First resolve without retained work would pick sharedStore; with retained work it picks localStorage.
-    const { storagePath, metaDir } = await resolveAnalyzePreflightDirs(worktreeRepo, {});
-    await expect(resolveAnalyzePreflightDirs(worktreeRepo, { noShare: true })).rejects.toThrow(
-      '--no-share',
-    );
-    expect(path.resolve(storagePath)).toBe(path.resolve(localStorage));
+      await makeReadOnly(repo);
 
-    // Even if the shared store root is read-only, writable local resume succeeds.
-    const sharedDir = path.join(mainRepo, '.git', 'gitnexus-shared');
-    await fs.mkdir(sharedDir, { recursive: true });
-    await makeReadOnly(sharedDir);
-    await expect(probeStoragePathWritable(storagePath)).resolves.toBeUndefined();
-    await expect(probeStoragePathWritable(metaDir)).resolves.toBeUndefined();
+      const err = await runFullAnalysis(
+        repo,
+        { skipAgentsMd: true, skipSkills: true, embeddings: false },
+        { onProgress: () => undefined },
+      ).catch((e: unknown) => e);
 
-    // When local retained storage itself is read-only, preflight throws StorageNotWritableError naming it.
-    await makeReadOnly(localStorage);
-    const err = await probeStoragePathWritable(storagePath).catch((e: unknown) => e);
-    expect(err).toBeInstanceOf(StorageNotWritableError);
-    expect((err as Error).message).toContain(localStorage);
-  });
+      expect(err).toBeInstanceOf(StorageNotWritableError);
+      expect((err as Error).message).toContain(repo);
+    });
 
-  it('direct programmatic runFullAnalysis throws StorageNotWritableError before acquireIndexLock on read-only repo', async () => {
-    const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gx-direct-ro-'));
-    tempRoots.push(repo);
-    execFileSync('git', ['init', '-q'], { cwd: repo });
-    execFileSync('git', ['config', 'user.email', 't@t.com'], { cwd: repo });
-    execFileSync('git', ['config', 'user.name', 't'], { cwd: repo });
-    await fs.writeFile(path.join(repo, 'index.ts'), 'export const x = 1;\n');
-    execFileSync('git', ['add', 'index.ts'], { cwd: repo });
-    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+    // Only the socket/pipe index lock (Linux, Windows) is taken without writing
+    // the index directory. The file lock used elsewhere needs it writable, so a
+    // read-only index is refused there instead of being analysed unlocked.
+    // The file case is POSIX-only: a denied create on Windows may surface as
+    // EPERM, which the file lock treats as contention and waits out.
+    const readOnlyCases: Array<['socket' | 'file', boolean]> = [];
+    if (process.platform === 'linux' || process.platform === 'win32') {
+      readOnlyCases.push(['socket', true]);
+    }
+    if (process.platform !== 'win32') readOnlyCases.push(['file', false]);
 
-    await makeReadOnly(repo);
+    it.each(readOnlyCases)(
+      'read-only up-to-date index with the %s index lock (up to date: %s)',
+      async (backend, upToDate) => {
+        const { repo } = commitRepo('gx-ro-uptodate-');
 
-    const err = await runFullAnalysis(
-      repo,
-      { skipAgentsMd: true, skipSkills: true, embeddings: false },
-      { onProgress: () => undefined },
-    ).catch((e: unknown) => e);
-
-    expect(err).toBeInstanceOf(StorageNotWritableError);
-    expect((err as Error).message).toContain(repo);
-  });
-
-  // Only the socket/pipe index lock (Linux, Windows) is taken without writing
-  // the index directory. The file lock used elsewhere needs it writable, so a
-  // read-only index is refused there instead of being analysed unlocked.
-  // The file case is POSIX-only: a denied create on Windows may surface as
-  // EPERM, which the file lock treats as contention and waits out.
-  const readOnlyCases: Array<['socket' | 'file', boolean]> = [];
-  if (process.platform === 'linux' || process.platform === 'win32') {
-    readOnlyCases.push(['socket', true]);
-  }
-  if (process.platform !== 'win32') readOnlyCases.push(['file', false]);
-
-  it.each(readOnlyCases)(
-    'read-only up-to-date index with the %s index lock (up to date: %s)',
-    async (backend, upToDate) => {
-      const { repo } = commitRepo('gx-ro-uptodate-');
-
-      const prevWorkerTimeout = process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS;
-      process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS = '30000';
-      try {
-        const first = await runFullAnalysis(
-          repo,
-          { skipAgentsMd: true, skipSkills: true, skipFts: true, embeddings: false },
-          { onProgress: () => undefined },
-        );
-        expect(first.alreadyUpToDate).not.toBe(true);
-      } finally {
-        if (prevWorkerTimeout === undefined) {
-          delete process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS;
-        } else {
-          process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS = prevWorkerTimeout;
+        const prevWorkerTimeout = process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS;
+        process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS = '30000';
+        try {
+          const first = await runFullAnalysis(
+            repo,
+            { skipAgentsMd: true, skipSkills: true, skipFts: true, embeddings: false },
+            { onProgress: () => undefined },
+          );
+          expect(first.alreadyUpToDate).not.toBe(true);
+        } finally {
+          if (prevWorkerTimeout === undefined) {
+            delete process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS;
+          } else {
+            process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS = prevWorkerTimeout;
+          }
         }
-      }
 
-      const storageDir = path.join(repo, '.gitnexus');
-      await makeReadOnly(storageDir);
+        const storageDir = path.join(repo, '.gitnexus');
+        await makeReadOnly(storageDir);
 
-      vi.stubEnv('GITNEXUS_INDEX_LOCK_BACKEND', backend);
-      try {
-        const second = runFullAnalysis(
-          repo,
-          { skipAgentsMd: true, skipSkills: true, skipFts: true, embeddings: false },
-          { onProgress: () => undefined },
+        vi.stubEnv('GITNEXUS_INDEX_LOCK_BACKEND', backend);
+        try {
+          const second = runFullAnalysis(
+            repo,
+            { skipAgentsMd: true, skipSkills: true, skipFts: true, embeddings: false },
+            { onProgress: () => undefined },
+          );
+          if (upToDate) expect((await second).alreadyUpToDate).toBe(true);
+          else await expect(second).rejects.toThrow('Cannot acquire the index lock');
+        } finally {
+          vi.unstubAllEnvs();
+        }
+      },
+      180_000,
+    );
+
+    it.skipIf(process.platform === 'win32')(
+      'preflight compares a read-only index against the run process-detection budget',
+      async () => {
+        const { repo, head } = commitRepo('gx-budget-ro-');
+        const storageDir = path.join(repo, '.gitnexus');
+        await fs.mkdir(storageDir);
+        const budget = resolveProcessDetectionBudget({ maxProcessTraceDepth: 4 }, {});
+        await fs.writeFile(
+          path.join(storageDir, 'gitnexus.json'),
+          JSON.stringify(
+            upToDateMeta({ lastCommit: head, processDetection: toProcessDetectionStamp(budget) }),
+          ),
         );
-        if (upToDate) expect((await second).alreadyUpToDate).toBe(true);
-        else await expect(second).rejects.toThrow('Cannot acquire the index lock');
-      } finally {
-        vi.unstubAllEnvs();
-      }
-    },
-    180_000,
-  );
+        await makeReadOnly(storageDir);
+        const preflight = (processDetectionBudget?: typeof budget) =>
+          preflightAnalyzeStorage(
+            repo,
+            { repoHasGit: true },
+            { options: {}, processDetectionBudget },
+          );
 
-  it.skipIf(process.platform === 'win32')(
-    'preflight compares a read-only index against the run process-detection budget',
-    async () => {
-      const { repo, head } = commitRepo('gx-budget-ro-');
-      const storageDir = path.join(repo, '.gitnexus');
-      await fs.mkdir(storageDir);
-      const budget = resolveProcessDetectionBudget({ maxProcessTraceDepth: 4 }, {});
-      await fs.writeFile(
-        path.join(storageDir, 'gitnexus.json'),
-        JSON.stringify(
-          upToDateMeta({ lastCommit: head, processDetection: toProcessDetectionStamp(budget) }),
-        ),
-      );
-      await makeReadOnly(storageDir);
-      const preflight = (processDetectionBudget?: typeof budget) =>
-        preflightAnalyzeStorage(
-          repo,
-          { repoHasGit: true },
-          { options: {}, processDetectionBudget },
-        );
+        // Compared against the default budget the index looks stale, so the probe refuses it.
+        await expect(preflight()).rejects.toBeInstanceOf(StorageNotWritableError);
+        await expect(preflight(budget)).resolves.toBeUndefined();
+      },
+    );
 
-      // Compared against the default budget the index looks stale, so the probe refuses it.
-      await expect(preflight()).rejects.toBeInstanceOf(StorageNotWritableError);
-      await expect(preflight(budget)).resolves.toBeUndefined();
-    },
-  );
-
-  it.skipIf(process.platform === 'win32')(
-    'analyzeCommand stops before indexing when the index directory is read-only',
-    async () => {
-      const { repo } = commitRepo('gx-cli-ro-');
-      const storageDir = path.join(repo, '.gitnexus');
-      await fs.mkdir(storageDir);
-      await makeReadOnly(storageDir);
-      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
-      try {
-        await analyzeCommand(repo, {});
-        expect(process.exitCode).toBe(1);
-        expect(stderr.mock.calls.join('')).toContain(`not readable: ${storageDir}`);
-      } finally {
-        stderr.mockRestore();
-        process.exitCode = undefined;
-      }
-    },
-  );
-});
+    it.skipIf(process.platform === 'win32')(
+      'analyzeCommand stops before indexing when the index directory is read-only',
+      async () => {
+        const { repo } = commitRepo('gx-cli-ro-');
+        const storageDir = path.join(repo, '.gitnexus');
+        await fs.mkdir(storageDir);
+        await makeReadOnly(storageDir);
+        const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+        try {
+          await analyzeCommand(repo, {});
+          expect(process.exitCode).toBe(1);
+          expect(stderr.mock.calls.join('')).toContain(`not readable: ${storageDir}`);
+        } finally {
+          stderr.mockRestore();
+          process.exitCode = undefined;
+        }
+      },
+    );
+  },
+);
 
 describe('evaluateAnalyzeWriteNeed reasons', () => {
   const springBound = {
