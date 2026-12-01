@@ -25,6 +25,7 @@
  * separate follow-ups.
  */
 import { beforeAll, expect, it, vi } from 'vitest';
+import * as pool from '../../src/core/lbug/pool-adapter.js';
 import { MODULE_MEMBERSHIP_REASON } from '../../src/core/graph/edge-reasons.js';
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 import { listRegisteredRepos } from '../../src/storage/repo-manager.js';
@@ -122,6 +123,34 @@ const SEED = [
     (_, i) =>
       `MATCH (a:File {id:'File:src/routes/route-${i}.ts'}), (b:Interface {name:'DirectConfig'}) CREATE (a)-[:CodeRelation {type:'USES', confidence:1.0, reason:'type-reference', step:0}]->(b)`,
   ),
+
+  // These memberships are legal in persisted indexes. The same groups appear in the
+  // full walk whether the target uses one of their members or only imports its file.
+  ...['FlowWitness', 'ModuleWitness'].flatMap((name) => [
+    `CREATE (:Interface {id:'Interface:src/lib/adapter.ts:${name}', name:'${name}', filePath:'src/lib/adapter.ts', startLine:10, endLine:11, isExported:true})`,
+    `MATCH (f:File {id:'File:src/lib/adapter.ts'}), (n:Interface {name:'${name}'}) CREATE (f)-[:CodeRelation {type:'DEFINES',confidence:1.0}]->(n)`,
+  ]),
+  `MATCH (a:Interface {name:'FlowWitness'}), (b:Function {name:'initAuth'}) CREATE (a)-[:CodeRelation {type:'USES',confidence:1.0}]->(b)`,
+  `CREATE (:Function {id:'Function:src/member.ts:moduleMember', name:'moduleMember', filePath:'src/member.ts'})`,
+  `MATCH (a:Interface {name:'ModuleWitness'}), (b:Function {name:'moduleMember'}) CREATE (a)-[:CodeRelation {type:'USES',confidence:1.0}]->(b)`,
+  ...Array.from({ length: 5 }, (_, i) => [
+    `CREATE (:Process {id:'proc-${i}', heuristicLabel:'Flow ${i}', processType:'cross_community', stepCount:3, entryPointId:'Entry-${i}'})`,
+    `CREATE (:Community {id:'comm-${i}', heuristicLabel:'Module ${i}'})`,
+    `MATCH (f:File {id:'File:src/deps/d${i}.ts'}), (p:Process {id:'proc-${i}'}) CREATE (f)-[:CodeRelation {type:'STEP_IN_PROCESS',step:2}]->(p)`,
+    `MATCH (f:File {id:'File:src/deps/d${i}.ts'}), (c:Community {id:'comm-${i}'}) CREATE (f)-[:CodeRelation {type:'MEMBER_OF'}]->(c)`,
+    `MATCH (n:Function {name:'moduleMember'}), (c:Community {id:'comm-${i}'}) CREATE (n)-[:CodeRelation {type:'MEMBER_OF'}]->(c)`,
+  ]).flat(),
+  ...Array.from(
+    { length: 3 },
+    (_, i) =>
+      `MATCH (n:Function {name:'initAuth'}), (p:Process {id:'proc-${i}'}) CREATE (n)-[:CodeRelation {type:'STEP_IN_PROCESS',step:1}]->(p)`,
+  ),
+
+  // These twenty import-only communities outrank the real ones in the displayed top 20.
+  ...Array.from({ length: 20 }, (_, i) => [
+    `CREATE (:Community {id:'noise-${i}', heuristicLabel:'Imported ${i}'})`,
+    `MATCH (f:File), (c:Community {id:'noise-${i}'}) WHERE f.id IN ['File:src/deps/d0.ts','File:src/deps/d1.ts','File:src/deps/d2.ts'] CREATE (f)-[:CodeRelation {type:'MEMBER_OF'}]->(c)`,
+  ]).flat(),
 
   // ── Shape B: module-scope CALLS + IMPORTS fan-out (#3602 Repro 1) ──
   // File:auth.ts contains a module-scope call to makeAdapter. 100 route files
@@ -283,6 +312,49 @@ withTestLbugDB(
       expect(result.impactedCount).toBeGreaterThanOrEqual(CALLS_ROUTE_COUNT + 1);
       expect(result.summary.direct).toBe(1);
       expect(result.summary.imports_only).toBe(CALLS_ROUTE_COUNT);
+    });
+
+    it.each([
+      ['AdapterConfig', 'LOW'], // All memberships come from imports.
+      ['DirectConfig', 'LOW'], // A real USES reaches LaterConfig, which owns no membership.
+      ['FlowWitness', 'HIGH'], // A real USES reaches three distinct process entry points.
+      ['ModuleWitness', 'CRITICAL'], // A real USES reaches five distinct communities.
+    ])('scores only symbol-supported memberships downstream of %s', async (target, risk) => {
+      const result = await backend.callTool('impact', {
+        target,
+        kind: 'Interface',
+        direction: 'downstream',
+        maxDepth: 1,
+      });
+      expect(result.summary.processes_affected).toBe(5);
+      expect(result.summary.modules_affected).toBe(20);
+      expect(
+        result.affected_modules.every((m: { name: string }) => m.name.startsWith('Imported ')),
+      ).toBe(true);
+      expect(result.summary.imports_only).toBe(MIXED_ROUTE_COUNT);
+      expect(result.risk).toBe(risk);
+    });
+
+    it('keeps mixed-membership enrichment within the same three database reads per chunk', async () => {
+      const queries = vi.spyOn(pool, 'executeParameterized');
+      try {
+        for (const target of ['AdapterConfig', 'ModuleWitness']) {
+          queries.mockClear();
+          await backend.callTool('impact', {
+            target,
+            kind: 'Interface',
+            direction: 'downstream',
+            maxDepth: 1,
+            summaryOnly: true,
+          });
+          const membershipReads = queries.mock.calls.filter(([, query]) =>
+            /type: '(?:STEP_IN_PROCESS|MEMBER_OF)'/.test(query),
+          );
+          expect(membershipReads).toHaveLength(3);
+        }
+      } finally {
+        queries.mockRestore();
+      }
     });
 
     it('excludes the declaring module’s imports from a downstream symbol risk score', async () => {
