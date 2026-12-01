@@ -2142,6 +2142,12 @@ describe('gitnexus review-agent workflow security contract', () => {
         { mode: 0o755 },
       );
       writeFileSync(path.join(dir, 'sleep'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+      // The helper wraps each attempt in `timeout`, which macOS does not ship, so
+      // without a stub the loop fails at 127 before the stub npm ever runs and the
+      // retry behaviour this test exists to check is never exercised.
+      writeFileSync(path.join(dir, 'timeout'), '#!/usr/bin/env bash\nshift\nexec "$@"\n', {
+        mode: 0o755,
+      });
       const result = spawnSync('bash', [script, 'test runtime', dir, path.join(dir, '.npmrc')], {
         encoding: 'utf8',
         env: { ...process.env, PATH: `${dir}:${process.env.PATH ?? ''}` },
