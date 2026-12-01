@@ -103,6 +103,10 @@ export const PYTHON_SCOPE_QUERY = `
   left: (identifier) @type-binding.name
   right: (identifier) @type-binding.type) @type-binding.alias
 
+(named_expression
+  name: (identifier) @type-binding.name
+  value: (identifier) @type-binding.type) @type-binding.alias
+
 ;; A nullable alternative preserves the non-None arm's inferred type. Keep
 ;; these patterns limited to a literal None arm: two value-producing arms do
 ;; not establish one receiver type.

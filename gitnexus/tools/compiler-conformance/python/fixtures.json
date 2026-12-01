@@ -35,6 +35,10 @@
     "entry": "from app import use_helper; use_helper()",
     "names": ["helper"]
   },
+  "lang-resolution/python-conditional-return-type": {
+    "entry": "from app import direct, conditional, reverse_conditional, or_none, none_or, class_constructor; direct(); conditional(True); reverse_conditional(False); or_none(); none_or(); class_constructor(True)",
+    "names": ["save"]
+  },
   "lang-resolution/python-constructor-calls": {
     "entry": "from app import process; process()",
     "names": ["save"]
@@ -162,6 +166,10 @@
   "lang-resolution/python-variadic-resolution": {
     "entry": "from app import process_input; process_input()",
     "names": ["log_entry"]
+  },
+  "lang-resolution/python-walrus-chain": {
+    "entry": "from app import walrus_chain_user, walrus_chain_repo; walrus_chain_user(); walrus_chain_repo()",
+    "names": ["save"]
   },
   "lang-resolution/python-walrus-operator": {
     "entry": "from main import process; process()",
