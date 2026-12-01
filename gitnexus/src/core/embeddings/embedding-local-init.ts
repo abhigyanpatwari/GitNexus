@@ -89,16 +89,26 @@ const checkGpuParity = async (
   } finally {
     // Do not dispose concurrently with timed-out native inference. The parent
     // retires this process; no session from it can become queryable.
-    for (const unused of inferenceStillRunning ? [] : [candidate, cpu]) {
-      if (unused && unused !== selected) {
+    if (!inferenceStillRunning) await disposeUnusedSessions([candidate, cpu], selected);
+  }
+};
+
+/** Dispose every validation session except the one selected for use. */
+const disposeUnusedSessions = async (
+  sessions: readonly (FeatureExtractionPipeline | undefined)[],
+  selected: FeatureExtractionPipeline | undefined,
+): Promise<void> => {
+  await Promise.all(
+    sessions
+      .filter((session) => session !== undefined && session !== selected)
+      .map(async (session) => {
         try {
-          await unused.dispose?.();
+          await session?.dispose?.();
         } catch (error) {
           logger.warn({ err: error }, 'Failed to dispose an embedding validation session');
         }
-      }
-    }
-  }
+      }),
+  );
 };
 
 const formatDeviceLabel = (device: EmbeddingSidecarDevice): string => {

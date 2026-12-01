@@ -42,7 +42,7 @@ export const assertEmbeddingDeviceParity = (
       const a = candidate.data[index];
       const b = reference.data[index];
       if (!Number.isFinite(a) || !Number.isFinite(b)) {
-        throw new Error('probe embeddings contain non-finite values');
+        throw new TypeError('probe embeddings contain non-finite values');
       }
       dot += a * b;
       candidateNorm += a * a;
