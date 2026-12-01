@@ -537,7 +537,7 @@ withTestLbugDB(
           expect(response).not.toHaveProperty('isError');
           expect(response.contentCount).toBe(1);
           expect(response.text).toBe(
-            '{"error":"Parser exception: synthetic","target":{"name":"validate"},"direction":"upstream","impactedCount":null,"risk":"UNKNOWN","suggestion":"The graph query failed — try gitnexus context <symbol> as a fallback"}\n\n---\n**Next:** Review d=1 items first (WILL BREAK). To check affected execution flows, READ gitnexus://repo/{name}/processes.',
+            '{"error":"Parser exception: synthetic","target":{"name":"validate"},"direction":"upstream","impactedCount":null,"risk":"UNKNOWN","suggestion":"The graph query failed — try gitnexus context <symbol> as a fallback"}\n\n---\n**Next:** Review d=1 items first (direct dependents, most likely to need changes). To check affected execution flows, READ gitnexus://repo/{name}/processes.',
           );
         });
       });

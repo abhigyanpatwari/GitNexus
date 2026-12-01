@@ -132,6 +132,13 @@ export function markEngineFault<T>(value: T, fault: EngineFault): T {
   return value;
 }
 
+/** `wrapper` with the engine mark of `source`, the native error it wraps. */
+export function carryEngineFault<T>(wrapper: T, source: unknown): T {
+  const mark = ownEngineMark(source);
+  if (mark !== undefined && (wrapper as unknown) !== source) markEngineFault(wrapper, mark);
+  return wrapper;
+}
+
 /** The engine mark on `value` itself, not along its `cause` chain. */
 function ownEngineMark(value: unknown): EngineFault | undefined {
   try {

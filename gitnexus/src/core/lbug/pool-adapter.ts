@@ -19,13 +19,27 @@ import fs from 'fs/promises';
 import lbug from '@ladybugdb/core';
 import { isReadOnlyDbError, loadFTSExtension, loadVectorExtension } from './lbug-adapter.js';
 import { closeQueryResults } from './query-result-utils.js';
-import { markEngineFault, markFault, markQueryStage, type QueryStage } from '../fault-class.js';
+import {
+  carryEngineFault,
+  markEngineFault,
+  markFault,
+  markQueryStage,
+  type QueryStage,
+} from '../fault-class.js';
 import { engineExceptionFault, PREPARE_FAILED } from './engine-exception.js';
 import { warnIfQueryTextUnbounded } from './query-batch.js';
 import { queryMemoryGuard } from './query-memory-guard.js';
 import {
   createLbugDatabase,
   isWalCorruptionError,
+  keepPoolErrorAsIs,
+  pooledOpenErrorText,
+  thrownMessage,
+  readBufferPoolExhaustionRemedy,
+  withReadBufferPoolRemedy,
+  withReservedPoolError,
+  withWritableRecoveryPoolContext,
+  isPoolErrorSettled,
   sleep,
   throwIfStorageVersionMismatch,
   toNativeSafePath,
@@ -668,7 +682,7 @@ async function replayShadowPagesWithWritableOpen(dbPath: string): Promise<void> 
       });
       return;
     }
-    throw err;
+    throw withWritableRecoveryPoolContext(err);
   } finally {
     if (db) await db.close().catch(() => {});
   }
@@ -778,7 +792,23 @@ function withPoolLock<T>(fn: () => Promise<T>): Promise<T> {
 
 type InitLbugAttempt = { status: 'done'; reopened: boolean } | { status: 'retry'; error: Error };
 
-function ladybugUnavailableError(repoId: string, err: Error | undefined): Error {
+function ladybugUnavailableError(
+  repoId: string,
+  err: Error | undefined,
+  originalError: unknown = err,
+  message = err ? thrownMessage(err) : '',
+): Error {
+  // A pool too small to open this index is not a rebuild in progress.
+  // (Opens with an explicit reservation rethrow raw before reaching here.)
+  const remedy = readBufferPoolExhaustionRemedy(message);
+  if (remedy) {
+    if (err && isPoolErrorSettled(err)) return err;
+    return keepPoolErrorAsIs(
+      new Error(`LadybugDB could not open ${repoId}: ${message} ${remedy}`, {
+        cause: originalError,
+      }),
+    );
+  }
   return new Error(
     `LadybugDB unavailable for ${repoId}. Another process may be rebuilding the index. ` +
       `Retry later. (${err?.message || 'unknown error'})`,
@@ -1018,14 +1048,21 @@ async function doInitLbug(
       };
       dbCache.set(cacheKey, shared);
     } catch (err: unknown) {
-      const lastError = err instanceof Error ? err : new Error(String(err));
-      if (artifactOptions) throw lastError;
+      // Marked like reserved-lane query errors: the env knob does not resize
+      // the reservation, so an outer read-only wrapper must not blame it.
+      if (artifactOptions) {
+        const reservedError =
+          err instanceof Error ? err : new Error(thrownMessage(err), { cause: err });
+        throw keepPoolErrorAsIs(reservedError);
+      }
+      const { engine, diagnostic, nativeError } = pooledOpenErrorText(err);
+      const lastError = nativeError ?? new Error(engine, { cause: err });
 
       // Not retryable: the on-disk file's storage version doesn't change
       // on its own. Fail immediately with an actionable message.
       throwIfStorageVersionMismatch(lastError);
-      if (lastError instanceof FtsReaderUnrepairableError) {
-        throw lastError;
+      if (err instanceof FtsReaderUnrepairableError) {
+        throw err;
       }
 
       if (isWalCorruptionError(lastError)) {
@@ -1061,7 +1098,7 @@ async function doInitLbug(
         ) {
           return { status: 'retry', error: lastError };
         }
-        throw ladybugUnavailableError(repoId, lastError);
+        throw ladybugUnavailableError(repoId, lastError, err, diagnostic);
       }
     }
   }
@@ -1544,7 +1581,13 @@ const executeParameterizedUnmarked = async (
           'execute',
         );
       }
-      throw staged(err, stage);
+      // An explicit reservation (the vector lane) is not resized by the env
+      // knob the remedy names. Mark its errors so an outer read-only withLbugDb
+      // leaves them alone too.
+      const wrapped = entry.artifactOptions
+        ? withReservedPoolError(err)
+        : withReadBufferPoolRemedy(err);
+      throw staged(carryEngineFault(wrapped, err), stage);
     } finally {
       // Close the native QueryResult cursor(s) before returning the connection —
       // getAll() drains rows but does not release the native cursor, so without
