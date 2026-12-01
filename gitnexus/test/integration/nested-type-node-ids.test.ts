@@ -141,3 +141,87 @@ describe('same-tail nested types keep distinct node ids (#4188)', () => {
     ]);
   });
 });
+
+describe('same-owner declarations keep their type identity', () => {
+  it('C# partial declarations preserve the class and existing method IDs', async () => {
+    const first = 'namespace App;\npublic partial class Widget { public void Paint() {} }\n';
+    for (const content of [
+      first,
+      first + 'public partial class Widget { public void Save() {} }',
+    ]) {
+      const { graph } = await parseFilesWithWorkers([{ path: 'M.cs', content }]);
+      expect(nodesNamed(graph, 'M.cs', 'Widget', true)).toEqual(['Class:M.cs:Widget']);
+      const paint = nodesNamed(graph, 'M.cs', 'Paint', false);
+      expect(paint).toEqual(['Method:M.cs:Widget.Paint#0']);
+      expect(memberOwners(graph, paint)).toEqual(['Class:M.cs:Widget']);
+    }
+  });
+
+  const extension = 'extension Outer.Inner {\n  func extra() {}\n}\n';
+  for (const [kind, label] of [
+    ['class', 'Class'],
+    ['struct', 'Struct'],
+  ] as const) {
+    const declaration = `class Outer {\n  ${kind} Inner {\n    func own() {}\n  }\n}\n`;
+    it.each([
+      { order: 'before', content: extension + declaration, startLine: 4 },
+      { order: 'after', content: declaration + extension, startLine: 1 },
+    ])(
+      `Swift extension $order its ${kind} preserves the declaration and both owners`,
+      async ({ content, startLine }) => {
+        const { graph } = await parseFilesWithWorkers([{ path: 'M.swift', content }]);
+        const id = `${label}:M.swift:Outer.Inner`;
+        expect(graph.getNode(id)?.properties).toMatchObject({ startLine, endLine: startLine + 2 });
+        expect(
+          graph.nodes
+            .filter((node) => node.properties.qualifiedName === 'Outer.Inner')
+            .map((node) => node.id),
+        ).toEqual([id]);
+        for (const name of ['extra', 'own']) {
+          const memberIds = nodesNamed(graph, 'M.swift', name, false);
+          expect(memberIds).toHaveLength(1);
+          expect(memberOwners(graph, memberIds)).toEqual([id]);
+        }
+      },
+    );
+  }
+
+  it('Swift keeps an extension owner when its type is declared outside the file', async () => {
+    const { graph } = await parseFilesWithWorkers([{ path: 'M.swift', content: extension }]);
+    const id = 'Class:M.swift:Outer.Inner';
+    expect(graph.getNode(id)?.properties).toMatchObject({ startLine: 0, endLine: 2 });
+    expect(memberOwners(graph, nodesNamed(graph, 'M.swift', 'extra', false))).toEqual([id]);
+  });
+});
+
+describe('Swift extension lookup uses nominal type components', () => {
+  it.each([
+    ['Outer /* qualifier */ . Inner', 'Inner', 'Outer.Inner'],
+    ['`Outer`.`Inner`', 'Inner', 'Outer.Inner'],
+    ['Outer.Inner', '`Inner`', 'Outer.`Inner`'],
+  ])('links %s to its declaration and preserves its source span', async (target, spelling, id) => {
+    const content = `extension ${target} { func extra() {} }\nstruct Outer {\n struct ${spelling} { func own() {} }\n}`;
+    const { graph } = await parseFilesWithWorkers([{ path: 'M.swift', content }]);
+    const type = `Struct:M.swift:${id}`;
+    expect(graph.getNode(type)?.properties.startLine).toBe(2);
+    for (const name of ['extra', 'own']) {
+      expect(memberOwners(graph, nodesNamed(graph, 'M.swift', name, false))).toEqual([type]);
+    }
+  });
+});
+
+describe('Swift file-level extensions resolve visible nominal declarations', () => {
+  it.each([
+    ['Target', 'class Target {}\nfunc shadow() { struct Target {} }\n'],
+    [
+      'Outer.Inner',
+      'class Outer { class Inner {} }\nfunc shadow() { struct Outer { struct Inner {} } }\n',
+    ],
+  ])('keeps an extension of %s off a function-local type', async (name, declarations) => {
+    const content = declarations + `extension ${name} { func extra() {} }\n`;
+    const { graph } = await parseFilesWithWorkers([{ path: 'M.swift', content }]);
+    expect(memberOwners(graph, nodesNamed(graph, 'M.swift', 'extra', false))).toEqual([
+      `Class:M.swift:${name}`,
+    ]);
+  });
+});
