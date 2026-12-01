@@ -5065,9 +5065,10 @@ def uses_root():
 // ---------------------------------------------------------------------------
 // Forward-referenced annotations: a parameter or return annotation may name a
 // class bound LATER in the file, including the class the method belongs to
-// (`def from_config(cls) -> "UserService"`). The annotation types the value at
-// call time, when the whole module has executed, so the class must be found
-// even though its name is not bound yet at the `def`.
+// (`def from_config(cls) -> "UserService"`). Python never evaluates a quoted
+// (or `from __future__ import annotations`) annotation at the `def`; for call
+// graph inference the annotated value is used at call time, after the module
+// has executed, so the class must be found even though it is bound later.
 // ---------------------------------------------------------------------------
 
 describe('Python forward-referenced parameter and return annotations', () => {
