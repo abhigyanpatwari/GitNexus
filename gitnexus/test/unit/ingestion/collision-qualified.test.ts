@@ -1,4 +1,6 @@
 import { describe, expect, it, vi } from 'vitest';
+import { SupportedLanguages } from 'gitnexus-shared';
+import { optionalGrammarGate } from '../../helpers/optional-grammar.js';
 import { createCollisionQualifiedClassExtractor } from '../../../src/core/ingestion/class-extractors/collision-qualified.js';
 import { createClassExtractor } from '../../../src/core/ingestion/class-extractors/generic.js';
 import { csharpClassConfig } from '../../../src/core/ingestion/class-extractors/configs/csharp.js';
@@ -101,7 +103,9 @@ it('reads one requested owner without scanning an unrelated subtree', () => {
   }
 });
 
-it('reuses the Kotlin owner index across class extraction and container resolution', () => {
+const itKotlin = it.skipIf(optionalGrammarGate(SupportedLanguages.Kotlin).skip);
+
+itKotlin('reuses the Kotlin owner index across both provider hooks', () => {
   const owners = Array.from({ length: 32 }, (_, i) => `Owner${i}`);
   const source = ['package app', ...owners.map((name) => `class ${name} {\n class Shared\n}`)].join(
     '\n',
