@@ -91,6 +91,9 @@ export interface EmitCallableValueFlowInput {
   readonly onWarn?: (warning: CallableValueFlowWarning) => void;
   /** When set, skip a second `collectDeferredIndirectSites` walk. */
   readonly deferredIndirectSites?: ReadonlySet<string>;
+  /** Member invokes whose direct registrations are owned by property dispatch.
+   * Their callees already participate in actual→formal flow via calleeIds. */
+  readonly handledPropertyCalls?: ReadonlySet<string>;
   /** When set, skip a second `referenceSites` signature walk. */
   readonly callSignaturesBySite?: ReadonlyMap<string, CallableFlowExpectedSignature>;
   /** `ScopeResolver.qualifiedTypeLookupSpelling` and its visibility filter, so a
@@ -225,6 +228,7 @@ export function emitCallableValueFlow(input: EmitCallableValueFlowInput): Callab
     for (const site of parsed.callableFlowSites ?? []) {
       if (site.kind === 'invoke') {
         const key = callableFlowSiteKey(parsed.filePath, site.callSite);
+        if (input.handledPropertyCalls?.has(key)) continue;
         if (canonicalInvokeKeys.has(key)) invokes.push({ filePath: parsed.filePath, site });
         else unmatchedInvokes++;
       } else {
