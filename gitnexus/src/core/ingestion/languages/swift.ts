@@ -8,8 +8,7 @@
 import { SupportedLanguages } from 'gitnexus-shared';
 import { swiftRenameProvider } from './swift/rename.js';
 import type { NodeLabel, SymbolDefinition } from 'gitnexus-shared';
-import { createClassExtractor } from '../class-extractors/generic.js';
-import { swiftClassConfig } from '../class-extractors/configs/swift.js';
+import { swiftClassExtractor } from '../class-extractors/configs/swift.js';
 import { defineLanguage } from '../language-provider.js';
 import type { AstFrameworkPatternConfig } from '../language-provider.js';
 import { typeConfig as swiftConfig } from '../type-extractors/swift.js';
@@ -174,8 +173,6 @@ const BUILT_INS: ReadonlySet<string> = new Set([
   'post',
   'NotificationCenter',
 ]);
-
-const swiftClassExtractor = createClassExtractor(swiftClassConfig);
 
 const swiftResolveContainerTypeOwner = (
   node: SyntaxNode,
