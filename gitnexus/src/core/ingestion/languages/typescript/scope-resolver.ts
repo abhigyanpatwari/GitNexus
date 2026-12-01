@@ -195,6 +195,9 @@ const typescriptScopeResolver: ScopeResolver = {
   // behavior: explicit return-type annotations flow across `export`
   // boundaries and resolve chained member calls).
   fieldFallbackOnMethodLookup: false,
+  // Untyped reads still contribute inference diagnostics. An enum member is
+  // reached through its enum and cannot explain an unrelated property name.
+  excludeEnumMembersFromNameFallback: true,
   propagatesReturnTypesAcrossImports: true,
 
   // ECMAScript: `export * from './a'; export * from './b'` with a name declared
