@@ -24,14 +24,52 @@ export function acceptsArgumentNames(
   return supplied.size === 0;
 }
 
+type ArgumentBinding = Pick<
+  Callsite,
+  'namedArguments' | 'namedArgumentPositions' | 'hasTrailingLambda' | 'spreadArguments'
+>;
+
+/** In-order labels advance the positional cursor, including an explicitly named vararg.
+ *  An out-of-order label makes every remaining parenthesized argument named-only. */
+function bindMixedArguments(
+  site: ArgumentBinding,
+  arity: number,
+  names: readonly string[],
+  variadicIndex?: number,
+): Set<string> | undefined {
+  const supplied = new Set<string>();
+  const count = arity - (site.hasTrailingLambda ? 1 : 0);
+  let slot = 0;
+  let labelIndex = 0;
+  for (let i = 0; i < count; i++) {
+    const next = names[slot];
+    const positional = site.namedArgumentPositions?.[labelIndex] !== i;
+    const label = positional ? next : site.namedArguments?.[labelIndex++];
+    if (label === undefined || (!positional && supplied.has(label))) return;
+    if (i === site.spreadArguments?.firstPositional && slot !== variadicIndex) return;
+    supplied.add(label);
+    if (positional && slot === variadicIndex) continue;
+    slot = label === next ? slot + 1 : names.length;
+  }
+  return supplied;
+}
+
 export function suppliesRequiredParameters(
-  callsite: Pick<Callsite, 'namedArguments' | 'hasTrailingLambda'>,
+  callsite: ArgumentBinding,
   arity: number,
   names?: readonly string[],
   required?: readonly string[],
   variadicIndex?: number,
 ): boolean {
-  if (!names || !required) return true;
+  if (!names) return true;
+  if (callsite.namedArgumentPositions) {
+    const supplied = bindMixedArguments(callsite, arity, names, variadicIndex);
+    if (!supplied) return false;
+    const tail = callsite.hasTrailingLambda ? names.at(-1) : undefined;
+    if (tail !== undefined && supplied.has(tail)) return false;
+    return !required || required.every((name) => name === tail || supplied.has(name));
+  }
+  if (!required) return true;
   const supplied = new Set(callsite.namedArguments);
   let positional = arity - (callsite.namedArguments?.length ?? 0);
   if (callsite.hasTrailingLambda) {
@@ -61,7 +99,7 @@ function bindsNamedArguments(
       callsite,
       callsite.arity,
       def.parameterNames,
-      def.requiredParameterNames,
+      def.requiredParameterNames ?? parameter?.requiredAfter,
       parameter?.index,
     )
   )
@@ -76,9 +114,9 @@ function bindsNamedArguments(
     (lambdaSlot === parameter?.name || callsite.namedArguments?.includes(lambdaSlot))
   )
     return false;
-  return !parameter?.requiredAfter?.some(
-    (name) => name !== lambdaSlot && !callsite.namedArguments?.includes(name),
-  );
+  if (def.parameterNames || !parameter?.requiredAfter) return true;
+  const supplied = new Set(callsite.namedArguments);
+  return parameter.requiredAfter.every((name) => name === lambdaSlot || supplied.has(name));
 }
 
 export function kotlinArityCompatibility(
