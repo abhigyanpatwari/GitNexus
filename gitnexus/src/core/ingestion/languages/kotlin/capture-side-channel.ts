@@ -1,3 +1,4 @@
+import { kotlinLambdaFacts, type KotlinLambdaFacts } from './lambda-types.js';
 import {
   clearKotlinClassifierEntries,
   getKotlinClassifierEntries,
@@ -59,7 +60,11 @@ import {
   markCompanionScope,
 } from './companion-scopes.js';
 import type { JvmFunctionVisibility } from '../jvm/source-visibility.js';
-import { getKotlinPackageFact, setKotlinPackageFact } from './package-facts.js';
+import {
+  declarationPosition,
+  getKotlinPackageFact,
+  setKotlinPackageFact,
+} from './package-facts.js';
 import type { SpringDynamicLookupFact } from '../../frameworks/spring/dynamic-lookups.js';
 import type { SpringMessageProducerFact } from '../../frameworks/spring/message-producers.js';
 import type { KotlinSpringAopFact } from './spring-aop.js';
@@ -109,6 +114,8 @@ export interface KotlinCaptureSideChannel {
   readonly springConfigConsumerFacts?: readonly KotlinSpringConfigConsumerFact[];
   /** Messaging-template publish syntax captured per callable. */
   readonly springMessageProducerFacts?: readonly SpringMessageProducerFact[];
+  /** Nominal callback declarations and required vararg tails, linked after imports. */
+  readonly lambdaTypes?: KotlinLambdaFacts;
   /** Constructor arities for classifiers that may take precedence over a package star. */
   readonly classifiers?: readonly KotlinClassifierEntry[];
   /** Name positions (`line:col`) of the top-level functions other files of the
@@ -128,6 +135,7 @@ export function clearKotlinClassAnnotationFacts(): void {
   springMessageProducerFacts.clear();
   packageFunctions.clear();
   clearKotlinClassifierEntries();
+  kotlinLambdaFacts.clear();
 }
 
 export function setKotlinSpringAopFacts(
@@ -261,7 +269,7 @@ export function kotlinPackageFunctionVisibility(
 ): JvmFunctionVisibility | undefined {
   const range = def.nameRange;
   if (range === undefined) return;
-  return packageFunctions.get(def.filePath)?.get(`${range.startLine}:${range.startCol}`);
+  return packageFunctions.get(def.filePath)?.get(declarationPosition(range));
 }
 
 /**
@@ -282,6 +290,7 @@ export function collectKotlinCaptureSideChannel(
   const configConsumerFacts = springConfigConsumerFacts.get(filePath) ?? [];
   const messageProducerFacts = springMessageProducerFacts.get(filePath) ?? [];
   const packageFact = getKotlinPackageFact(filePath);
+  const lambdaTypes = kotlinLambdaFacts.get(filePath);
   const classifierEntries = getKotlinClassifierEntries(filePath);
   const functionEntries = [...(packageFunctions.get(filePath) ?? [])];
   if (
@@ -294,6 +303,7 @@ export function collectKotlinCaptureSideChannel(
     nonHttpHandlerFacts.length === 0 &&
     configConsumerFacts.length === 0 &&
     messageProducerFacts.length === 0 &&
+    !lambdaTypes &&
     classifierEntries.length === 0 &&
     functionEntries.length === 0 &&
     packageFact === undefined
@@ -317,6 +327,7 @@ export function collectKotlinCaptureSideChannel(
     ...(messageProducerFacts.length > 0
       ? { springMessageProducerFacts: messageProducerFacts }
       : {}),
+    ...(lambdaTypes && { lambdaTypes }),
     ...(classifierEntries.length ? { classifiers: classifierEntries } : {}),
     ...(functionEntries.length > 0 ? { packageFunctions: functionEntries } : {}),
   };
