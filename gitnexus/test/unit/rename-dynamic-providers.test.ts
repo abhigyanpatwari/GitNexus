@@ -22,6 +22,25 @@ async function source(language: SupportedLanguages, path: string, content: strin
 }
 
 describe('dynamic-language rename providers', () => {
+  it.each([
+    [SupportedLanguages.JavaScript, 'js'],
+    [SupportedLanguages.TypeScript, 'ts'],
+  ] as const)(
+    'keeps property clobbers out of identifier spans in %s',
+    async (language, extension) => {
+      const parsed = await source(
+        language,
+        `case.${extension}`,
+        'function handle() {} const api = {}; api.run = (handle); api.run = 0;',
+      );
+      const assignments = parsed.parsed.referenceSites.filter((site) => site.propertyKey === 'run');
+      expect(assignments.map((site) => site.name)).toEqual(['handle', '']);
+      expect(assignments[0].nameRange).toBeDefined();
+      expect(assignments[1].propertyOwner?.unknownValue).toBe(true);
+      expect(assignments[1].nameRange).toBeUndefined();
+    },
+  );
+
   const chainModel = `export class Leaf { score = 0; }
 export class Branch { leaf: Leaf = new Leaf(); }
 export class Root { branch: Branch = new Branch(); }
