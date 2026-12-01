@@ -4,14 +4,13 @@
  * Shape A (#3602, Interface + USES consumer): an exported Interface declared
  * in a heavily-imported module has 1 real caller (USES edge) but 120 file
  * importers (IMPORTS edges via the #480 file seed). Before the fix,
- * `scoreImpactRisk` received all 121 nodes undifferentiated, hitting the
- * `impactedCount >= 100` → HIGH threshold.
+ * `scoreImpactRisk` counted all 121 nodes as direct callers, hitting HIGH.
  *
  * Shape B (#3602 Repro 1, module-scope CALLS): a Function called at module
  * scope (e.g. `export const auth = { adapter: makeAdapter() }`) has 1 CALLS
  * edge from its declaring file, but 100 route files import that file. The BFS
  * walks: depth 1 = File via CALLS, depth 2 = 100 route files via IMPORTS.
- * Without the fix, 101 impacted nodes would hit the HIGH threshold.
+ * Those 100 transitive imports should appear in the imports-only count.
  *
  * The fix excludes nodes reached exclusively via IMPORTS from the counts fed
  * to `scoreImpactRisk`, while keeping `impactedCount` at its total-walk
@@ -26,6 +25,7 @@
  * separate follow-ups.
  */
 import { beforeAll, expect, it, vi } from 'vitest';
+import { MODULE_MEMBERSHIP_REASON } from '../../src/core/graph/edge-reasons.js';
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 import { listRegisteredRepos } from '../../src/storage/repo-manager.js';
 import { withTestLbugDB, type IndexedDBHandle } from '../helpers/test-indexed-db.js';
@@ -38,6 +38,7 @@ vi.mock('../../src/storage/repo-manager.js', () => ({
 
 const ROUTE_COUNT = 120;
 const CALLS_ROUTE_COUNT = 100;
+const MIXED_ROUTE_COUNT = 15;
 
 const routeFiles = Array.from(
   { length: ROUTE_COUNT },
@@ -64,6 +65,12 @@ const callsRouteImports = Array.from(
     `MATCH (a:File {id:'File:src/app/r${i}/route.ts'}), (b:File {id:'File:src/lib/auth.ts'}) CREATE (a)-[:CodeRelation {type:'IMPORTS', confidence:1.0, reason:'import', step:0}]->(b)`,
 );
 
+// Both providers store File -> Module IMPORTS. JCL includes name the procedure;
+// Swift membership links every source file to its module without naming a use.
+const moduleImports = [
+  { id: 'Module:jobs/proc.jcl:proc:MYPROC', reason: 'jcl-include' },
+  { id: 'Module:swift:__default__', reason: MODULE_MEMBERSHIP_REASON },
+] as const;
 const SEED = [
   // ── Shape A: Interface with USES consumer + IMPORTS fan-out ──
   // Declaring file
@@ -80,12 +87,46 @@ const SEED = [
   // These reach the BFS via the #480 file seed, inflating impactedCount.
   ...routeFiles,
   ...routeImports,
+  ...moduleImports.flatMap(({ id, reason }) => [
+    `CREATE (:Module {id:'${id}',name:'${id}',filePath:'',startLine:0,endLine:0})`,
+    ...Array.from(
+      { length: MIXED_ROUTE_COUNT },
+      (_, i) =>
+        `MATCH (f:File {id:'File:src/routes/route-${i}.ts'}), (m:Module {id:'${id}'}) CREATE (f)-[:CodeRelation {type:'IMPORTS',confidence:1.0,reason:'${reason}'}]->(m)`,
+    ),
+  ]),
+  // The declaring file imports independent dependencies. Counting these as
+  // direct uses of the interface would yield HIGH on a downstream walk.
+  ...Array.from(
+    { length: MIXED_ROUTE_COUNT },
+    (_, i) =>
+      `MATCH (a:File {id:'File:src/lib/adapter.ts'}) CREATE (a)-[:CodeRelation {type:'IMPORTS', confidence:1.0, reason:'import', step:0}]->(:File {id:'File:src/deps/d${i}.ts', name:'d${i}.ts', filePath:'src/deps/d${i}.ts', content:''})`,
+  ),
+
+  // One dependency imports another 100 files. This crosses the downstream
+  // total-reach threshold even when the direct count is discounted correctly.
+  ...Array.from(
+    { length: CALLS_ROUTE_COUNT },
+    (_, i) =>
+      `MATCH (f:File {id:'File:src/deps/d0.ts'}) CREATE (f)-[:CodeRelation {type:'IMPORTS',confidence:1.0,reason:'import'}]->(:File {id:'File:src/leaves/l${i}.ts',name:'l${i}.ts',filePath:'src/leaves/l${i}.ts',content:''})`,
+  ),
+
+  // Every route imports this module. Some also use DirectConfig, which uses LaterConfig.
+  ...['DirectConfig', 'LaterConfig'].flatMap((name) => [
+    `CREATE (:Interface {id:'Interface:src/lib/adapter.ts:${name}', name:'${name}', filePath:'src/lib/adapter.ts', startLine:6, endLine:8, isExported:true, content:'', description:''})`,
+    `MATCH (f:File {id:'File:src/lib/adapter.ts'}), (i:Interface {name:'${name}'}) CREATE (f)-[:CodeRelation {type:'DEFINES', confidence:1.0, reason:'', step:0}]->(i)`,
+  ]),
+  `MATCH (a:Interface {name:'DirectConfig'}), (b:Interface {name:'LaterConfig'}) CREATE (a)-[:CodeRelation {type:'USES', confidence:1.0, reason:'type-reference', step:0}]->(b)`,
+  ...Array.from(
+    { length: MIXED_ROUTE_COUNT },
+    (_, i) =>
+      `MATCH (a:File {id:'File:src/routes/route-${i}.ts'}), (b:Interface {name:'DirectConfig'}) CREATE (a)-[:CodeRelation {type:'USES', confidence:1.0, reason:'type-reference', step:0}]->(b)`,
+  ),
 
   // ── Shape B: module-scope CALLS + IMPORTS fan-out (#3602 Repro 1) ──
   // File:auth.ts contains a module-scope call to makeAdapter. 100 route files
   // import auth.ts. BFS from makeAdapter: depth 1 = auth.ts (via CALLS),
-  // depth 2 = 100 route files (via IMPORTS). Without the fix, impactedCount
-  // hits the HIGH threshold.
+  // depth 2 = 100 route files (via IMPORTS), all counted as file-only reach.
   `CREATE (authFile:File {id: 'File:src/lib/auth.ts', name: 'auth.ts', filePath: 'src/lib/auth.ts', content: 'export const auth = { adapter: makeAdapter() };'})`,
   `CREATE (makeAdapter:Function {id: 'Function:src/lib/auth.ts:makeAdapter', name: 'makeAdapter', filePath: 'src/lib/auth.ts', startLine: 1, endLine: 3, isExported: false, content: '', description: ''})`,
   `MATCH (f:File {id:'File:src/lib/auth.ts'}), (fn:Function {id:'Function:src/lib/auth.ts:makeAdapter'}) CREATE (f)-[:CodeRelation {type:'DEFINES', confidence:1.0, reason:'', step:0}]->(fn)`,
@@ -133,6 +174,80 @@ withTestLbugDB(
       expect(result.summary.direct).toBeGreaterThanOrEqual(1);
     });
 
+    it.each([
+      { id: moduleImports[0].id, risk: 'HIGH', excluded: 0 },
+      { id: moduleImports[1].id, risk: 'UNKNOWN', excluded: MIXED_ROUTE_COUNT },
+    ])('scores the import evidence for $id', async ({ id, risk, excluded }) => {
+      const result = await backend.callTool('impact', {
+        target: id,
+        target_uid: id,
+        direction: 'upstream',
+        maxDepth: 1,
+      });
+      expect(result.summary.direct).toBe(MIXED_ROUTE_COUNT);
+      expect(result.summary.imports_only ?? 0).toBe(excluded);
+      expect(result.risk).toBe(risk);
+    });
+
+    it('scores direct uses even when IMPORTS wins the displayed edge', async () => {
+      const result = await backend.callTool('impact', {
+        target: 'DirectConfig',
+        kind: 'Interface',
+        direction: 'upstream',
+        maxDepth: 1,
+      });
+      expect(result.byDepth[1]).toContainEqual(
+        expect.objectContaining({ name: 'route-0.ts', relationType: 'IMPORTS' }),
+      );
+      expect(result.summary.imports_only).toBe(ROUTE_COUNT - MIXED_ROUTE_COUNT);
+      expect(result.risk).toBe('HIGH');
+    });
+
+    it('credits a later use without counting that file as a direct use', async () => {
+      const query = { target: 'LaterConfig', kind: 'Interface', direction: 'upstream' };
+      const direct = await backend.callTool('impact', { ...query, maxDepth: 1 });
+      const transitive = await backend.callTool('impact', { ...query, maxDepth: 2 });
+      expect(direct.summary.imports_only).toBe(ROUTE_COUNT);
+      expect(transitive.summary.imports_only).toBe(ROUTE_COUNT - MIXED_ROUTE_COUNT);
+      expect(transitive.impactedCount).toBe(direct.impactedCount);
+      expect(transitive.risk).toBe('LOW');
+      expect(transitive.riskNote).toContain('120 of 121 direct nodes and 105 of 121 nodes');
+    });
+
+    it('counts import-only fan-out without building filtered arrays of impacted rows', async () => {
+      const filter = Array.prototype.filter;
+      let discardedSlots = 0;
+      const observer = vi.spyOn(Array.prototype, 'filter').mockImplementation(function (
+        this: Array<{ id?: string; depth?: number }>,
+        ...args: Parameters<typeof filter>
+      ) {
+        const selected = Reflect.apply(filter, this, args);
+        const first = this[0];
+        if (
+          this.length >= ROUTE_COUNT &&
+          first?.depth === 1 &&
+          typeof first.id === 'string' &&
+          first.id.startsWith('File:src/routes/route-')
+        ) {
+          discardedSlots += selected.length;
+        }
+        return selected;
+      });
+      try {
+        const result = await backend.callTool('impact', {
+          target: 'AdapterConfig',
+          kind: 'Interface',
+          direction: 'upstream',
+          maxDepth: 1,
+          summaryOnly: true,
+        });
+        expect(result.summary.imports_only).toBe(ROUTE_COUNT);
+        expect(discardedSlots).toBe(0);
+      } finally {
+        observer.mockRestore();
+      }
+    });
+
     it('explains the IMPORTS-only exclusion in riskNote', async () => {
       const result = await backend.callTool('impact', {
         target: 'AdapterConfig',
@@ -158,7 +273,7 @@ withTestLbugDB(
       }
     });
 
-    it('does not inflate risk tier with module-scope CALLS + IMPORTS fan-out (#3602 Repro 1)', async () => {
+    it('counts transitive file imports separately from the module-scope caller (#3602 Repro 1)', async () => {
       const result = await backend.callTool('impact', {
         target: 'makeAdapter',
         direction: 'upstream',
@@ -166,19 +281,21 @@ withTestLbugDB(
       expect(result).not.toHaveProperty('error');
       // Total walk includes auth.ts (CALLS) + 100 route files (IMPORTS)
       expect(result.impactedCount).toBeGreaterThanOrEqual(CALLS_ROUTE_COUNT + 1);
-      // Risk must be LOW — only 1 non-IMPORTS-only node (auth.ts via CALLS).
-      // Without the fix, 101+ impacted would hit HIGH.
-      expect(result.risk).toBe('LOW');
+      expect(result.summary.direct).toBe(1);
       expect(result.summary.imports_only).toBe(CALLS_ROUTE_COUNT);
     });
 
-    it('downstream direction is not broken by the fix', async () => {
+    it('excludes the declaring module’s imports from a downstream symbol risk score', async () => {
       const result = await backend.callTool('impact', {
         target: 'AdapterConfig',
         kind: 'Interface',
         direction: 'downstream',
+        maxDepth: 2,
       });
-      expect(result).not.toHaveProperty('error');
+      expect(result.summary.direct).toBe(MIXED_ROUTE_COUNT);
+      expect(result.impactedCount).toBe(MIXED_ROUTE_COUNT + CALLS_ROUTE_COUNT);
+      expect(result.summary.imports_only).toBe(result.impactedCount);
+      expect(result.risk).toBe('LOW');
     });
   },
   {
