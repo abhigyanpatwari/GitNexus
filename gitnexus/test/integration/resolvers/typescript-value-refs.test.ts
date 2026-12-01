@@ -573,7 +573,6 @@ export function runJsOrdered() {
       'callTopLater->topSecond',
       'order-top.ts->topFirst',
       'runAliased->aliasFirst',
-      'runAliased->aliasSecond',
       'runCast->castFirst',
       'runJsOrdered->jsOrderFirst',
       'runLet->letFirst',
@@ -582,7 +581,6 @@ export function runJsOrdered() {
       'runOrdered->orderFirst',
       'runReturnedObject->constructorTarget',
       'runShared->sharedFirst',
-      'runShared->sharedSecond',
       'useImported->getImported',
       'useJsLocal->getJsLocal',
       'useLocal->getLocal',
@@ -591,15 +589,15 @@ export function runJsOrdered() {
 
   it('dispatches no call to a function assigned after it in the same run', () => {
     const later = new Set([
+      'runShared->sharedSecond',
+      'runAliased->aliasSecond',
       'runOrdered->orderSecond',
       'runLet->letSecond',
       'runCast->castSecond',
       'order-top.ts->topSecond',
       'runJsOrdered->jsOrderSecond',
     ]);
-    const dispatched = calls.filter(
-      (c) => c.rel.reason === DISPATCH_REASON && later.has(`${c.source}->${c.target}`),
-    );
+    const dispatched = calls.filter((c) => later.has(`${c.source}->${c.target}`));
     expect(dispatched).toEqual([]);
   });
 
@@ -809,6 +807,11 @@ describe.each(['js', 'ts'])('receiver allocations in .%s', (extension) => {
     ['unassignedOwner', 'const other = {}; box.run = first; other.run();', []],
     ['logical', 'box.run = first; if (flag) box.run &&= last; box.run();', ['first', 'last']],
     ['indirect', 'box.run = first; box.run = flag ? last : first; box.run();', ['first', 'last']],
+    [
+      'interveningCall',
+      'box = flag; box.run = first; flag.interleave(); box.run(); box.run = last;',
+      ['first', 'last'],
+    ],
     ['sharedClear', 'box = flag; box.run = first; box.run = 0; box.run();', []],
     ['priorInvocation', 'box = flag; box.run(); box.run = first; box.run = 3;', []],
     ['compound', 'box.run += first; box.run();', []],
