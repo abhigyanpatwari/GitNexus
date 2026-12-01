@@ -1,13 +1,19 @@
+import { declarationPosition } from './package-facts.js';
 import type { BindingRef, Range, ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import { isClassLike, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { canonicalName } from './identifiers.js';
 import { computeKotlinArityMetadata } from './arity-metadata.js';
-import { kotlinArityCompatibility } from './arity.js';
+import { acceptsSpread, kotlinArityCompatibility } from './arity.js';
 
-type ConstructorArity = { readonly min: number; readonly max?: number };
+type ConstructorArity = {
+  readonly min: number;
+  readonly max?: number;
+  readonly variadic?: { readonly index: number; readonly name: string };
+};
 export type KotlinClassifierEntry = readonly [
   position: string,
   arities: readonly ConstructorArity[],
@@ -33,16 +39,25 @@ function captureKotlinClassifier(node: SyntaxNode): readonly ConstructorArity[] 
     body?.namedChildren.filter((child) => child.type === 'secondary_constructor') ?? [];
   const arities: ConstructorArity[] = secondary.map((ctor) => {
     const facts = computeKotlinArityMetadata(ctor);
-    return { min: facts.requiredParameterCount ?? 0, max: facts.parameterCount };
+    return {
+      min: facts.requiredParameterCount ?? 0,
+      max: facts.parameterCount,
+      variadic: facts.variadicParameter,
+    };
   });
   if (primary) {
     const params = primary.namedChildren.filter((child) => child.type === 'class_parameter');
     const variadic = (p: SyntaxNode) =>
       p.namedChildren.some((child) => child.type === 'modifiers' && /\bvararg\b/u.test(child.text));
+    const index = params.findIndex(variadic);
+    const name = params[index]?.namedChildren.find(
+      (child) => child.type === 'simple_identifier',
+    )?.text;
     arities.push({
+      ...(name && { variadic: { index, name: canonicalName(name) } }),
       min: params.filter((p) => !variadic(p) && !p.children.some((child) => child.type === '='))
         .length,
-      max: params.some(variadic) ? undefined : params.length,
+      max: index >= 0 ? undefined : params.length,
     });
   } else if (!secondary.length) arities.push({ min: 0, max: 0 });
   return arities;
@@ -55,7 +70,7 @@ export function collectKotlinClassifier(
 ): void {
   if (!node || !range) return;
   const arities = captureKotlinClassifier(node);
-  if (arities !== undefined) entries.push([`${range.startLine}:${range.startCol}`, arities]);
+  if (arities !== undefined) entries.push([declarationPosition(range), arities]);
 }
 
 export function setKotlinClassifierEntries(
@@ -77,13 +92,15 @@ export function clearKotlinClassifierEntries(): void {
 function excludesCall(def: SymbolDefinition, site: ReferenceSite): boolean {
   const arity = site.arity;
   if (!isClassLike(def.type) || !def.nameRange || arity === undefined) return false;
-  const shapes = classifiers
-    .get(def.filePath)
-    ?.get(`${def.nameRange.startLine}:${def.nameRange.startCol}`);
+  const shapes = classifiers.get(def.filePath)?.get(declarationPosition(def.nameRange));
   return (
     shapes?.every(
-      ({ min, max }) =>
-        arity < min || (max !== undefined && (site.spreadArguments !== undefined || arity > max)),
+      ({ min, max, variadic }) =>
+        arity - (site.spreadArguments?.count ?? 0) < min ||
+        (max !== undefined && (site.spreadArguments !== undefined || arity > max)) ||
+        (variadic !== undefined &&
+          site.spreadArguments !== undefined &&
+          !acceptsSpread(site.spreadArguments, variadic)),
     ) ?? false
   );
 }
