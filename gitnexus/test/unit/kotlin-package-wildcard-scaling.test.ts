@@ -103,6 +103,13 @@ function resolve(
   return { augmented, lookups };
 }
 
+function workloadSize(targets: Target[], callers: Caller[]) {
+  return (
+    targets.reduce((total, target) => total + target.names.length, 0) +
+    callers.reduce((total, caller) => total + caller.targets.length + caller.calls.length, 0)
+  );
+}
+
 function names(prefix: string, count: number) {
   return Array.from({ length: count }, (_, index) => prefix + index);
 }
@@ -251,10 +258,7 @@ describe('Kotlin package-star request scaling', () => {
         ...expected,
       ]);
     }
-    const input =
-      targets.reduce((total, target) => total + target.names.length, 0) +
-      callers.reduce((total, caller) => total + caller.targets.length + caller.calls.length, 0);
-    expect(lookups).toBeLessThan(4 * input);
+    expect(lookups).toBeLessThan(4 * workloadSize(targets, callers));
   });
 
   it.each([
@@ -267,20 +271,26 @@ describe('Kotlin package-star request scaling', () => {
   ] as const)(
     'bounds unsuccessful name lookups with %s',
     (_label, helpers, helperNames, requestersPerName) => {
-      const size = 32;
-      const { targets, callers } = sparsePackages(size, helpers, helperNames, requestersPerName);
-      const { augmented, lookups } = resolve(targets, callers);
-      for (const caller of callers) {
-        const refs = augmented.get(caller.id) ?? new Map<string, BindingRef[]>();
-        const expected = caller.calls.filter((name) => name.startsWith('lookupshared'));
-        expect([...refs.keys()]).toEqual(expected);
-        for (const [name, bindings] of refs) {
-          const [id, line] = name.slice('lookup'.length).split('_');
-          expect(bindings.map(({ def }) => def.nodeId)).toEqual([`${id}/${name}/${line}`]);
+      let previousLookupsPerItem = Infinity;
+      for (const size of [16, 32, 64, 128]) {
+        const { targets, callers } = sparsePackages(size, helpers, helperNames, requestersPerName);
+        const { augmented, lookups } = resolve(targets, callers);
+        for (const caller of callers) {
+          const refs = augmented.get(caller.id) ?? new Map<string, BindingRef[]>();
+          const expected = caller.calls.filter((name) => name.startsWith('lookupshared'));
+          expect([...refs.keys()]).toEqual(expected);
+          for (const [name, bindings] of refs) {
+            const [id, line] = name.slice('lookup'.length).split('_');
+            expect(bindings.map(({ def }) => def.nodeId)).toEqual([`${id}/${name}/${line}`]);
+          }
         }
+        // There are O(size²) declarations and import edges in this fixture.
+        expect(lookups).toBeLessThanOrEqual(6 * size * size);
+        const lookupsPerItem = lookups / workloadSize(targets, callers);
+        expect(lookupsPerItem).toBeGreaterThan(0);
+        expect(lookupsPerItem).toBeLessThanOrEqual(previousLookupsPerItem);
+        previousLookupsPerItem = lookupsPerItem;
       }
-      // There are O(size²) declarations and import edges in this fixture.
-      expect(lookups).toBeLessThanOrEqual(6 * size * size);
     },
   );
 });
