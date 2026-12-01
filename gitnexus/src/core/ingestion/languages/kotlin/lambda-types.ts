@@ -137,7 +137,7 @@ function linkFileTails(
     for (const def of scope.ownedDefs) {
       const name = def.nameRange && tails.get(declarationPosition(def.nameRange));
       if (!name) continue;
-      const label = def.variadicParameter?.requiredAfter?.at(-1);
+      const label = def.parameterNames?.at(-1);
       if (label && acceptsNominalType(name, scope, def, file, index)) {
         callableTails.set(def, label);
       } else callableTails.delete(def);
