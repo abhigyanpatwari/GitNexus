@@ -328,4 +328,12 @@ describe('ladybugUnavailableError', () => {
       expect(err.message).toContain(msg);
     }
   });
+
+  it('strips URLs in linear time on a long run of scheme characters', () => {
+    // An unbounded scheme scan restarted at every letter: 120k letters took ~14s.
+    const started = performance.now();
+    const err = new Error(`${'a'.repeat(120_000)} see https://docs.ladybugdb.com/lock-contention`);
+    expect(isLbugLockContentionError(err, undefined, 'linux')).toBe(false);
+    expect(performance.now() - started).toBeLessThan(3_000);
+  });
 });

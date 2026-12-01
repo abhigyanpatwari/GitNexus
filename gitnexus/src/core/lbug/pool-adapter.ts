@@ -796,7 +796,9 @@ const LOCK_CONTENTION_RE =
   /could not set lock|could not acquire lock|only one write transaction at a time|database is locked|lock timeout|file is locked|resource busy|being used by another process|another process has locked a portion of the file|lock is held|lock contention|lock conflict|database is busy|already in use by|deadlock detected/i;
 const LOCK_CONTENTION_GLOBAL_RE = new RegExp(LOCK_CONTENTION_RE.source, 'gi');
 const QUOTED_SEGMENT_RE = /"(?:[A-Za-z]:[\\/]|\\\\|\/)[^"]*"|'(?:[A-Za-z]:[\\/]|\\\\|\/)[^']*'/g;
-const URL_RE = /[a-z][a-z0-9+.-]*:\/\/[^\s"')]+/gi;
+// The bounded scheme keeps the scan linear: an unbounded one restarts at every
+// letter of a long word. A longer scheme still loses its URL from a later start.
+const URL_RE = /[a-z][a-z0-9+.-]{0,31}:\/\/[^\s"')]+/gi;
 const PATH_START_RE = /(?:[A-Za-z]:[\\/]|\\\\|(?<=^|[\s"'(:])\/(?!\/))/;
 const PROSE_BOUNDARY_RE = /(?:\r?\n|[:.;)]\s|[()])/g;
 
