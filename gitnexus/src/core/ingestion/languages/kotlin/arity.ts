@@ -18,9 +18,44 @@ export function acceptsArgumentNames(
   return !declared || !names?.some((name) => !declared.includes(name));
 }
 
+export function suppliesRequiredParameters(
+  callsite: Pick<Callsite, 'namedArguments' | 'hasTrailingLambda'>,
+  arity: number,
+  names?: readonly string[],
+  required?: readonly string[],
+  variadicIndex?: number,
+): boolean {
+  if (!names || !required) return true;
+  const supplied = new Set(callsite.namedArguments);
+  let positional = arity - (callsite.namedArguments?.length ?? 0);
+  if (callsite.hasTrailingLambda) {
+    positional--;
+    supplied.add(names[names.length - 1]);
+  }
+  // An ordinary positional value can claim the next unbound slot only before
+  // a vararg. Required parameters beyond the vararg need a label or outside lambda.
+  const limit = variadicIndex ?? names.length;
+  for (let i = 0; i < limit && positional > 0; i++) {
+    if (supplied.has(names[i])) continue;
+    supplied.add(names[i]);
+    positional--;
+  }
+  return required.every((name) => supplied.has(name));
+}
+
 function bindsNamedArguments(def: SymbolDefinition, callsite: Callsite): boolean {
   if (!acceptsArgumentNames(def.parameterNames, callsite.namedArguments)) return false;
   const parameter = def.variadicParameter;
+  if (
+    !suppliesRequiredParameters(
+      callsite,
+      callsite.arity,
+      def.parameterNames,
+      def.requiredParameterNames,
+      parameter?.index,
+    )
+  )
+    return false;
   const trailingName = callsite.hasTrailingLambda
     ? (parameter?.trailingLambdaName ?? resolvedLambdaTailName(def))
     : undefined;
@@ -52,10 +87,8 @@ export function kotlinArityCompatibility(
   const parameter = def.variadicParameter;
   const spread = callsite.spreadArguments;
   if (min !== undefined && argCount - (spread?.count ?? 0) < min) return 'incompatible';
-  if (spread && parameter) {
-    return acceptsSpread(spread, parameter) ? 'compatible' : 'incompatible';
-  }
-  if (!spread && (max === undefined || argCount <= max)) return 'compatible';
-  if (def.parameterTypes === undefined && max === undefined) return 'unknown';
-  return def.parameterTypes?.includes('vararg') ? 'compatible' : 'incompatible';
+  if (parameter) return !spread || acceptsSpread(spread, parameter) ? 'compatible' : 'incompatible';
+  if (def.parameterTypes?.includes('vararg')) return 'compatible';
+  if (max === undefined) return 'unknown';
+  return !spread && argCount <= max ? 'compatible' : 'incompatible';
 }
