@@ -1,5 +1,6 @@
 import {
   findCppFunctionDeclarator,
+  findCppQualifiedDeclarator,
   resolveCppDetachedOwnerName,
   unwrapCppQualifiedNameNode,
 } from './detached-member-owner.js';
@@ -301,12 +302,9 @@ export function emitCppScopeCaptures(
       // name at any depth and keep the entire definition as the owning scope.
       const owner = resolveCppDetachedOwnerName(candidate);
       if (!owner) continue;
-      const declarator = findCppFunctionDeclarator(candidate)?.childForFieldName('declarator');
-      const qualified =
-        declarator?.type === 'parenthesized_declarator'
-          ? declarator.namedChildren.find((child) => child.type === 'qualified_identifier')
-          : declarator;
-      if (qualified?.type !== 'qualified_identifier') continue;
+      const funcDeclarator = findCppFunctionDeclarator(candidate);
+      const qualified = funcDeclarator ? findCppQualifiedDeclarator(funcDeclarator) : null;
+      if (!qualified) continue;
       const name = unwrapCppQualifiedNameNode(qualified);
       if (!name) continue;
       nodeMap['@declaration.method'] = candidate;

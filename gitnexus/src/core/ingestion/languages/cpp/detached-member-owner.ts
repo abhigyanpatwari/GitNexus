@@ -14,7 +14,7 @@ const CPP_OUT_OF_LINE_SCOPE_TYPES = new Set([
 
 const CPP_TYPE_SPECIFIERS = new Set(['class_specifier', 'struct_specifier', 'union_specifier']);
 
-/** Per tree, per parent start byte: type name → segment of the unnamed block defining it. */
+/** Per tree, per parent node id: type name → segment of the unnamed block defining it. */
 const anonTypeOwnerByTree = new WeakMap<object, Map<number, Map<string, string>>>();
 
 /**
@@ -33,7 +33,7 @@ function anonymousOwnerSegment(block: SyntaxNode, typeName: string): string {
     byParent = new Map();
     anonTypeOwnerByTree.set(treeKey, byParent);
   }
-  let owners = byParent.get(parent.startIndex);
+  let owners = byParent.get(parent.id);
   if (!owners) {
     owners = new Map();
     for (const sibling of parent.namedChildren ?? []) {
@@ -43,13 +43,16 @@ function anonymousOwnerSegment(block: SyntaxNode, typeName: string): string {
           child.type === 'template_declaration'
             ? child.namedChildren.find((c) => CPP_TYPE_SPECIFIERS.has(c.type))
             : child;
+        // A forward declaration (`struct Item;`) has no body and owns nothing.
         const name =
-          spec && CPP_TYPE_SPECIFIERS.has(spec.type) ? spec.childForFieldName?.('name') : null;
+          spec && CPP_TYPE_SPECIFIERS.has(spec.type) && spec.childForFieldName?.('body')
+            ? spec.childForFieldName?.('name')
+            : null;
         const key = name ? stripTemplateArguments(name.text) : undefined;
         if (key && !owners.has(key)) owners.set(key, cppAnonymousNamespaceSegment(sibling));
       }
     }
-    byParent.set(parent.startIndex, owners);
+    byParent.set(parent.id, owners);
   }
   return owners.get(stripTemplateArguments(typeName)) ?? cppAnonymousNamespaceSegment(block);
 }
@@ -149,6 +152,19 @@ export function unwrapCppQualifiedNameNode(qualNode: SyntaxNode): SyntaxNode | n
 }
 
 /**
+ * The `qualified_identifier` a function declarator names (`N::Box::save`),
+ * looking through one `(...)` wrapper, or null for an unqualified name.
+ */
+export function findCppQualifiedDeclarator(funcDeclarator: SyntaxNode): SyntaxNode | null {
+  const inner = funcDeclarator.childForFieldName?.('declarator');
+  const named =
+    inner?.type === 'parenthesized_declarator'
+      ? inner.namedChildren?.find((c) => c.type === 'qualified_identifier')
+      : inner;
+  return named?.type === 'qualified_identifier' ? named : null;
+}
+
+/**
  * Derive the normalized qualified owner path (`N.Box`, `N.Box<bool>`, `@anon1.Item`)
  * for an out-of-line C++ method definition (`void N::Box::save() {}`), respecting
  * enclosing namespace blocks while avoiding redundant prefix duplication (`namespace N { void N::Box::save() {} }`)
@@ -159,14 +175,8 @@ export function resolveCppDetachedOwnerName(node: SyntaxNode): string | undefine
   const funcDeclarator = findCppFunctionDeclarator(node);
   if (!funcDeclarator) return undefined;
 
-  let innerDeclarator = funcDeclarator.childForFieldName?.('declarator');
-  if (innerDeclarator?.type === 'parenthesized_declarator') {
-    innerDeclarator =
-      innerDeclarator.childForFieldName?.('declarator') ??
-      innerDeclarator.namedChildren?.find((c) => c.type === 'qualified_identifier') ??
-      null;
-  }
-  if (innerDeclarator?.type !== 'qualified_identifier') return undefined;
+  const innerDeclarator = findCppQualifiedDeclarator(funcDeclarator);
+  if (!innerDeclarator) return undefined;
 
   const isGlobalRoot = innerDeclarator.text.trimStart().startsWith('::');
   const qualifierScopes: string[] = [];

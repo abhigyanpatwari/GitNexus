@@ -287,6 +287,35 @@ namespace {
     expect(findDanglingEdges(before, ['HAS_METHOD', 'HAS_PROPERTY'])).toEqual([]);
   }, 60000);
 
+  it('sources calls from nested-qualified out-of-line methods whose class is in a header', async () => {
+    // Valid C++ (g++ -std=c++17 -fsyntax-only). The definitions in box.cpp have a
+    // two-level qualifier and their classes live in box.h, so the worker must
+    // mint the definition nodes itself; otherwise the calls lose their source.
+    const repo = createTempRepo('cpp-nested-qualified-calls', {
+      'box.h': `namespace N {
+struct Box { void save(); };
+struct Crate { void save(); };
+}
+void helper();
+void other();
+`,
+      'box.cpp': `#include "box.h"
+void helper() {}
+void other() {}
+void N::Box::save() { helper(); }
+void N::Crate::save() { other(); }
+`,
+    });
+    const res = await runPipelineFromRepo(repo, () => {});
+    const calls = getRelationships(res, 'CALLS')
+      .map((edge) => `${edge.rel.sourceId} -> ${edge.target}`)
+      .sort();
+    expect(calls).toEqual([
+      'Method:box.cpp:N.Box.save#0 -> helper',
+      'Method:box.cpp:N.Crate.save#0 -> other',
+    ]);
+  }, 60000);
+
   it('owns a member split across sibling unnamed namespace blocks through one class', async () => {
     // Valid C++ (g++ -std=c++17 -fsyntax-only). Sibling unnamed blocks under one
     // parent are ONE namespace, so `Item::go` defined in the second block belongs
@@ -323,6 +352,40 @@ namespace B { namespace { struct Item { void go() {} }; } }
     const [inB] = goIds.filter((id) => id.startsWith('Method:anon.cpp:B.'));
     expect(ownerOf(inA)).not.toEqual(ownerOf(inB));
     expect(findDanglingEdges(res, ['HAS_METHOD'])).toEqual([]);
+  }, 60000);
+
+  it('ignores a forward declaration in an earlier unnamed block when owning a member', async () => {
+    // Valid C++: `struct Item;` only declares the type; the block that defines it owns it.
+    const repo = createTempRepo('cpp-anon-forward', {
+      'fwd.cpp': `namespace { struct Item; }
+namespace {
+  struct Item { void go(); };
+  void Item::go() {}
+}
+`,
+    });
+    const res = await runPipelineFromRepo(repo, () => {}, { skipGraphPhases: true });
+    const goIds: string[] = [];
+    res.graph.forEachNode((n) => {
+      if (n.label === 'Method' && n.id.startsWith('Method:fwd.cpp:')) goIds.push(n.id);
+    });
+    expect(goIds).toEqual(['Method:fwd.cpp:@anon2.Item.go#0']);
+    expect(findDanglingEdges(res, ['HAS_METHOD'])).toEqual([]);
+  }, 60000);
+
+  it('leaves callable ids of languages without qualified member ids unchanged', async () => {
+    // Go resolves a receiver owner, but it does not opt into qualified member
+    // ids, so a closure inside a receiver method keeps its method-only prefix.
+    const repo = createTempRepo('go-closure-id', {
+      'closure.go':
+        'package main\n\ntype User struct{}\n\nfunc (u *User) Save() {\n\tx := func() {}\n\tx()\n}\n',
+    });
+    const res = await runPipelineFromRepo(repo, () => {}, { skipGraphPhases: true });
+    const fnIds: string[] = [];
+    res.graph.forEachNode((n) => {
+      if (n.label === 'Function' && n.id.startsWith('Function:closure.go:')) fnIds.push(n.id);
+    });
+    expect(fnIds).toEqual(['Function:closure.go:Save.x@5:1']);
   }, 60000);
 
   it('keeps Ruby module, top-level, compact A::B, and attr_accessor members distinct', async () => {

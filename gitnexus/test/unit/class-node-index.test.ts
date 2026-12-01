@@ -61,6 +61,7 @@ struct Box {};
       for (let i = 0; i < 1000; i++) classNodeIndex(tree.rootNode, cpp);
     });
     expect(first.result.byQualified.size).toBe(200);
+    expect(first.scans).toBeGreaterThan(0);
     expect(again.scans).toBe(0);
   });
 

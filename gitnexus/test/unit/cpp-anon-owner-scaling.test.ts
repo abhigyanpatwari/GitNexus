@@ -51,6 +51,7 @@ function measure(members: number, unrelated: number, blocks: number) {
 describe('C++ out-of-line owners in unnamed namespaces', () => {
   it('scan a constant number of child lists as members and unrelated declarations grow', () => {
     const base = measure(250, 0, 0).scans;
+    expect(base).toBeGreaterThan(0);
     for (const [members, unrelated] of [
       [500, 0],
       [2000, 0],

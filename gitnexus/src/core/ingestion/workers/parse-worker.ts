@@ -981,6 +981,16 @@ const enclosingCallablePrefix = (
  * counter and the spec is explicit that locals do not encode the name, so it
  * is prior art for the document-scoped keyspace but not for this key shape.
  */
+/**
+ * The detached owner (an out-of-line definition's written class) names a
+ * callable only for languages that opt into qualified member ids, so callables
+ * in every other language keep the ids they had before that opt-in existed.
+ */
+const detachedMemberOwner = (provider: LanguageProvider, node: SyntaxNode): string | undefined =>
+  provider.classExtractor?.qualifiedMemberIds === true
+    ? provider.resolveDetachedOwnerName?.(node)
+    : undefined;
+
 const callableOwnQualifiedName = (
   fnNode: SyntaxNode,
   filePath: string,
@@ -1007,9 +1017,7 @@ const callableOwnQualifiedName = (
   const classInfo =
     prefix === undefined ? cachedFindEnclosingClassInfo(fnNode, filePath, provider) : null;
   const detachedOwner =
-    prefix === undefined && classInfo === null
-      ? provider.resolveDetachedOwnerName?.(fnNode)
-      : undefined;
+    prefix === undefined && classInfo === null ? detachedMemberOwner(provider, fnNode) : undefined;
   const objectOwner =
     prefix === undefined &&
     classInfo === null &&
@@ -1098,7 +1106,7 @@ const enclosingFunctionIdAt = (
       const nestedPrefix = enclosingCallablePrefix(current, filePath, provider);
       const detachedOwnerName =
         nestedPrefix === undefined && classInfo === null
-          ? provider.resolveDetachedOwnerName?.(current)
+          ? detachedMemberOwner(provider, current)
           : undefined;
       const objectOwnerName =
         nestedPrefix === undefined &&

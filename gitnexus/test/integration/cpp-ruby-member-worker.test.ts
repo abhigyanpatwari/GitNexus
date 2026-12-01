@@ -167,6 +167,26 @@ describeIfWorkerBuilt('C++ and Ruby member ids keep enclosing scope (#2874)', ()
     expect(anonIds.some((id) => /@anon\d{2,}/.test(id))).toBe(false);
   });
 
+  it('owns out-of-line members by the unnamed block that defines each type (valid C++)', async () => {
+    // g++ -std=c++17 -fsyntax-only accepts this: the three blocks are one
+    // namespace, and each definition belongs to the block declaring its type.
+    const body = `
+      namespace { struct A { void f(); }; }
+      namespace { struct B { void g(); }; }
+      namespace { void A::f() {} void B::g() {} }
+    `;
+    const original = await analyze({ 'split.cpp': body });
+    const shifted = await analyze({ 'split.cpp': `/* moved */\n${body}` });
+    const members = (ids: readonly string[]) => ids.filter((id) => id.includes('split.cpp:@anon'));
+    expect(members(original.ids)).toEqual([
+      'Method:split.cpp:@anon1.A.f#0',
+      'Method:split.cpp:@anon2.B.g#0',
+      'Struct:split.cpp:@anon1.A',
+      'Struct:split.cpp:@anon2.B',
+    ]);
+    expect(members(shifted.ids)).toEqual(members(original.ids));
+  });
+
   it('keeps Ruby module nesting and compact class paths distinct', async () => {
     const { calls, ids } = await analyze({
       'nested.rb': `
