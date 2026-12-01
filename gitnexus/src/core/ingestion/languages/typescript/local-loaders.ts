@@ -126,7 +126,8 @@ function functionOwner(scope: LexicalScope): LexicalScope {
     current.parent &&
     current.kind !== 'Function' &&
     current.kind !== 'Module' &&
-    current.kind !== 'Namespace'
+    current.kind !== 'Namespace' &&
+    current.node?.type !== 'class_static_block'
   )
     current = current.parent;
   return current;
@@ -143,6 +144,7 @@ function bindingOwner(
 }
 function extraBlock(node: SyntaxNode): boolean {
   return (
+    node.type === 'class_static_block' ||
     node.type === 'catch_clause' ||
     node.type === 'switch_body' ||
     (node.type === 'for_in_statement' &&
@@ -714,12 +716,25 @@ function indexConstWrapperAliases(
   return aliases;
 }
 
-/** Key mutable literal declarations by spelling and lexical owner. */
+interface MutableObjectBinding {
+  readonly declarations: number[];
+  readonly origin: Capture;
+  fresh?: Capture;
+  loop?: Capture;
+  shared: boolean;
+}
+
+/** A var redeclaration in a nested block still writes the same function-local
+ * binding. Keep a single list of replacement positions for all its spellings. */
 function indexMutableObjects(
+  filePath: string,
   candidates: ReadonlyMap<string, number>,
   declarations: readonly LocatedNode[],
-): Map<string, Map<LexicalScope, number>> {
-  const bindings = new Map<string, Map<LexicalScope, number>>();
+  out: CaptureMatch[],
+  bodies: Map<number, boolean>,
+): Map<string, Map<LexicalScope, MutableObjectBinding>> {
+  const bindings = new Map<string, Map<LexicalScope, MutableObjectBinding>>();
+  const parameters = new Map<LexicalScope, Set<string>>();
   if (!candidates.size) return bindings;
   for (const { node, scope } of declarations) {
     const name = node.childForFieldName('name');
@@ -727,11 +742,100 @@ function indexMutableObjects(
     const index = candidates.get(rangeKey(rangeOf(name)));
     if (index === undefined) continue;
     const spelling = canonicalTypeScriptName(name.text);
-    const owners = bindings.get(spelling);
-    if (owners) owners.set(scope, index);
-    else bindings.set(spelling, new Map([[scope, index]]));
+    let owners = bindings.get(spelling);
+    if (!owners) {
+      owners = new Map();
+      bindings.set(spelling, owners);
+    }
+    let binding = owners.get(scope);
+    if (!binding) {
+      binding = {
+        declarations: [],
+        origin: out[index]['@declaration.name'],
+        shared: !!out[index]['@declaration.var-owner'] && isParameter(scope, spelling, parameters),
+      };
+      owners.set(scope, binding);
+    }
+    if (out[index]['@declaration.var-owner'] && scope.node?.type === 'class_static_block') {
+      out[index] = {
+        ...out[index],
+        '@declaration.var-owner': {
+          ...out[index]['@declaration.var-owner'],
+          text: makeScopeId({ filePath, range: scope.anchor.range, kind: scope.kind }),
+        },
+      };
+    }
+    recordObjectDeclaration(binding, out, index, node, bodies);
   }
   return bindings;
+}
+
+function isParameter(
+  scope: LexicalScope,
+  name: string,
+  cache: Map<LexicalScope, Set<string>>,
+): boolean {
+  let names = cache.get(scope);
+  if (!names) {
+    names = new Set(
+      scope.claims
+        .filter((claim) => claim.isParameter)
+        .map((claim) => canonicalTypeScriptName(claim.name)),
+    );
+    cache.set(scope, names);
+  }
+  return names.has(name);
+}
+
+function recordObjectDeclaration(
+  binding: MutableObjectBinding,
+  out: CaptureMatch[],
+  index: number,
+  node: SyntaxNode,
+  bodies: Map<number, boolean>,
+): void {
+  const declaration = out[index];
+  binding.declarations.push(index);
+  const fresh = declaration['@declaration.fresh-object'];
+  if (!fresh) {
+    // A bare redeclaration does not assign undefined again.
+    if (node.childForFieldName('value')) binding.shared = true;
+    return;
+  }
+  if (!binding.fresh) binding.loop = declaration['@declaration.fresh-object-loop'];
+  else binding.loop = undefined;
+  binding.fresh = fresh;
+  if (
+    binding.declarations.length > 1 &&
+    isDefinitePropertyBody(node.parent?.parent ?? null, bodies)
+  ) {
+    out.push({
+      '@property-owner.declaration': binding.origin,
+      '@property-owner.reset': syntheticCapture('@property-owner.reset', node, ''),
+    });
+  }
+}
+
+function finishMutableObject(binding: MutableObjectBinding, out: CaptureMatch[]): void {
+  const fresh = binding.shared ? undefined : binding.fresh;
+  const loop = binding.shared ? undefined : binding.loop;
+  for (const index of binding.declarations) {
+    const original = out[index];
+    if (
+      binding.declarations.length === 1 &&
+      original['@declaration.fresh-object'] === fresh &&
+      original['@declaration.fresh-object-loop'] === loop
+    )
+      continue;
+    const declaration = { ...original };
+    if (binding.declarations.length > 1)
+      declaration['@declaration.property-owner-origin'] = binding.origin;
+    if (fresh) declaration['@declaration.fresh-object'] = fresh;
+    else delete declaration['@declaration.fresh-object'];
+    if (loop) declaration['@declaration.fresh-object-loop'] = loop;
+    else delete declaration['@declaration.fresh-object-loop'];
+    out[index] = declaration;
+  }
 }
 
 function propertyBody(scope: LexicalScope): LexicalScope {
@@ -743,13 +847,12 @@ function propertyBody(scope: LexicalScope): LexicalScope {
  * literal replacement kills the old allocation on every path to a later call. */
 function recordMutableObjectWrite(
   out: CaptureMatch[],
-  index: number,
+  binding: MutableObjectBinding,
   node: SyntaxNode,
   sameBody: boolean,
   bodies: Map<number, boolean>,
 ): void {
-  const declaration = out[index];
-  if (!declaration['@declaration.fresh-object']) return;
+  if (binding.shared) return;
   const left = unwrapWriteTarget(node.childForFieldName('left'));
   const value = propertyValueNode(node.childForFieldName('right') ?? undefined);
   if (
@@ -757,12 +860,10 @@ function recordMutableObjectWrite(
     left?.type !== 'identifier' ||
     (value?.type !== 'object' && value?.type !== 'array')
   ) {
-    const updated = { ...declaration };
-    delete updated['@declaration.fresh-object'];
-    delete updated['@declaration.fresh-object-loop'];
-    out[index] = updated;
+    binding.shared = true;
     return;
   }
+  binding.fresh ??= syntheticCapture('@declaration.fresh-object', value, 'var');
   const statement = node.parent;
   if (
     sameBody &&
@@ -770,7 +871,7 @@ function recordMutableObjectWrite(
     isDefinitePropertyBody(statement.parent, bodies)
   ) {
     out.push({
-      '@property-owner.declaration': declaration['@declaration.name'],
+      '@property-owner.declaration': binding.origin,
       '@property-owner.reset': syntheticCapture('@property-owner.reset', node, ''),
     });
   }
@@ -819,7 +920,7 @@ export function synthesizeTsLocalImports(
   const mutableObjects = new Map<string, number>();
   const scopeTags = Object.entries(SCOPE_TAGS);
   for (let i = 0; i < out.length; i++) {
-    if (out[i]['@declaration.fresh-object']?.text === 'let')
+    if (out[i]['@declaration.fresh-object']?.text === 'let' || out[i]['@declaration.var-owner'])
       mutableObjects.set(rangeKey(out[i]['@declaration.name'].range), i);
     for (const [tag, kind] of scopeTags) {
       const anchor = out[i][tag];
@@ -1042,8 +1143,14 @@ export function synthesizeTsLocalImports(
 
   // An assignment to an actual local shadow does not mutate the ambient loader.
   // A write to the ambient loader makes its identity unknown for this file.
-  const mutableBindings = indexMutableObjects(mutableObjects, declarations);
   const definiteBodies = new Map<number, boolean>();
+  const mutableBindings = indexMutableObjects(
+    filePath,
+    mutableObjects,
+    declarations,
+    out,
+    definiteBodies,
+  );
   let ambientLoaderWritten = false;
   const wrapperWrites: Array<LocalImportFacts['wrapperWrites'][number]> = [];
   let wrapperAliases: ReturnType<typeof indexConstWrapperAliases> | undefined;
@@ -1056,11 +1163,11 @@ export function synthesizeTsLocalImports(
       if (onModuleBindingWrite || canonical === 'module' || mutable) {
         escaped ??= indexEscapedNames(scopes.values());
         const canonicalOwner = bindingOwner(scope, canonical, escaped);
-        const index = canonicalOwner && mutable?.get(canonicalOwner);
-        if (index !== undefined && canonicalOwner)
+        const binding = canonicalOwner && mutable?.get(canonicalOwner);
+        if (binding && canonicalOwner)
           recordMutableObjectWrite(
             out,
-            index,
+            binding,
             node,
             propertyBody(scope) === propertyBody(canonicalOwner),
             definiteBodies,
@@ -1087,6 +1194,9 @@ export function synthesizeTsLocalImports(
       if (name.text === 'require' && !owner) ambientLoaderWritten = true;
       if (owner) bindingWrites.push({ node, scope: owner, name: name.text });
     }
+  }
+  for (const owners of mutableBindings.values()) {
+    for (const binding of owners.values()) finishMutableObject(binding, out);
   }
   narrowing?.emit(scopes.values(), filePath, out);
 
