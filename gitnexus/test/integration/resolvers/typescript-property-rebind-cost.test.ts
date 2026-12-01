@@ -1,7 +1,7 @@
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import type { ParsedFile } from 'gitnexus-shared';
+import type { ParsedFile, Range } from 'gitnexus-shared';
 import { expect, it, vi } from 'vitest';
 import { referenceEdgeKey } from '../../../src/core/ingestion/scope-resolution/graph-bridge/edges.js';
 import * as dispatch from '../../../src/core/ingestion/scope-resolution/passes/property-dispatch.js';
@@ -9,21 +9,31 @@ import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from './helpe
 
 // Count reads of production ParsedFile ranges at the pass boundary. Counting
 // coordinates, rather than elapsed time, makes a per-call scan reproducible on CI.
-async function measureReplacementLookups(kind: string) {
+async function measureDispatchLookups(kind: string) {
   const emit = dispatch.emitPropertyDispatchCalls;
   let reads = 0;
-  const watch = (file: ParsedFile): ParsedFile => ({
-    ...file,
-    propertyOwnerResets: file.propertyOwnerResets?.map(({ declaration, write }) => ({
-      declaration,
-      write: new Proxy(write, {
-        get(target, coordinate: keyof typeof write) {
-          reads++;
-          return target[coordinate];
-        },
-      }),
-    })),
-  });
+  const countReads = (range: Range) =>
+    new Proxy(range, {
+      get(target, coordinate: keyof Range) {
+        reads++;
+        return target[coordinate];
+      },
+    });
+  const watch = (file: ParsedFile): ParsedFile =>
+    kind === 'shared'
+      ? {
+          ...file,
+          referenceSites: file.referenceSites.map((site) =>
+            site.kind === 'value-ref' ? { ...site, atRange: countReads(site.atRange) } : site,
+          ),
+        }
+      : {
+          ...file,
+          propertyOwnerResets: file.propertyOwnerResets?.map(({ declaration, write }) => ({
+            declaration,
+            write: countReads(write),
+          })),
+        };
   const spy = vi
     .spyOn(dispatch, 'emitPropertyDispatchCalls')
     .mockImplementation((graph, scopes, files, ...rest) =>
@@ -31,15 +41,20 @@ async function measureReplacementLookups(kind: string) {
     );
   const directory = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-rebind-cost-'));
   try {
-    const costs: number[] = [];
-    for (const n of [32, 128]) {
+    let previousReads: number | undefined;
+    for (const n of [32, 64, 128, 256]) {
       const replacement = kind === 'var' ? 'var box = {};' : 'box = {};';
-      const line = `box.old = stale; ${replacement} box.old(); box.live = current; box.live();`;
+      const line =
+        kind === 'shared'
+          ? 'box.live = current; box.live(); box.live = stale;'
+          : `box.old = stale; ${replacement} box.old(); box.live = current; box.live();`;
       const body = Array<string>(n).fill(line);
       writeFixtureRepo(directory, {
         'case.ts': [
           'function stale() {} function current() {}',
-          `export function run() { ${kind} box: any = {};`,
+          kind === 'shared'
+            ? 'export function run(box: any) {'
+            : `export function run() { ${kind} box: any = {};`,
           ...body,
           '}',
         ].join('\n'),
@@ -67,17 +82,17 @@ async function measureReplacementLookups(kind: string) {
       expect(reads).toBeGreaterThan(0);
       // Allow implementation changes while excluding a scan of all n resets at every call.
       expect(reads).toBeLessThan(48 * n);
-      costs.push(reads);
+      if (previousReads !== undefined) expect(reads).toBeLessThanOrEqual(2 * previousReads + 16);
+      previousReads = reads;
     }
-    expect(costs[1]).toBeLessThanOrEqual(4 * costs[0] + 32);
   } finally {
     spy.mockRestore();
     fs.rmSync(directory, { recursive: true, force: true });
   }
 }
 
-it.each(['let', 'var'])(
-  'bounds %s receiver replacement lookups across fourfold source growth',
-  measureReplacementLookups,
+it.each(['let', 'var', 'shared'])(
+  'bounds %s receiver lookups at each doubling of source size',
+  measureDispatchLookups,
   60_000,
 );
