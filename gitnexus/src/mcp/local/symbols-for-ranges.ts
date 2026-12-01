@@ -36,7 +36,9 @@ export type UnmatchedReason =
   | 'no-symbol-in-range'
   | 'invalid-range'
   | 'ambiguous-path'
-  | 'other-side';
+  | 'other-side'
+  /** The graph read for this range's file failed, so there is no answer (the result is also `partial`). */
+  | 'lookup-failed';
 
 /** A validated range for the requested side, still in the caller's 1-based space. */
 export interface RangeRequest {
@@ -100,6 +102,7 @@ export interface MatchedSymbol extends SymbolRef {
 export type PathResolution =
   | { indexedPath: string }
   | { reason: 'file-not-indexed' }
+  | { reason: 'lookup-failed' }
   | { reason: 'ambiguous-path'; candidates: string[]; candidateCount: number };
 
 // Safe integers only: a value like 1e300 is an integer to JS but not an INT64 to the engine.
@@ -202,6 +205,43 @@ export function resolveRequestedPaths(
       });
   }
   return out;
+}
+
+/**
+ * The items of the batches whose query failed. `results` is `mapConcurrent`'s
+ * output, one entry per batch in order, `undefined` for a batch that threw.
+ */
+export function itemsOfFailedBatches<T>(batches: readonly T[][], results: readonly unknown[]): T[] {
+  return batches.filter((_, i) => results[i] === undefined).flat();
+}
+
+/**
+ * Mark the requested paths whose File lookup failed as `lookup-failed`. A
+ * failed batch leaves that path's exact and suffix candidates unknown, so
+ * `file-not-indexed` and `ambiguous-path` computed from the rest would both be
+ * guesses. Mutates `resolutions`.
+ */
+export function markRequestedPathsFailed(
+  resolutions: Map<string, PathResolution>,
+  failedPaths: Iterable<string>,
+): void {
+  for (const path of failedPaths) resolutions.set(path, { reason: 'lookup-failed' });
+}
+
+/**
+ * Mark every request that resolved to an indexed path whose symbol read failed
+ * as `lookup-failed`, so none of them reports `no-symbol-in-range`. Mutates `resolutions`.
+ */
+export function markIndexedPathsFailed(
+  resolutions: Map<string, PathResolution>,
+  failedIndexedPaths: Iterable<string>,
+): void {
+  const failed = new Set(failedIndexedPaths);
+  for (const [path, resolution] of resolutions) {
+    if ('indexedPath' in resolution && failed.has(resolution.indexedPath)) {
+      resolutions.set(path, { reason: 'lookup-failed' });
+    }
+  }
 }
 
 const toRef = (row: SymbolRow): SymbolRef => ({

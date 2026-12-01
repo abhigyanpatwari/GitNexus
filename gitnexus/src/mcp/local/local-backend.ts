@@ -72,6 +72,9 @@ import {
   SYMBOLS_FOR_RANGES_SCHEMA_VERSION,
   boundsPerFile,
   commitMatches,
+  itemsOfFailedBatches,
+  markIndexedPathsFailed,
+  markRequestedPathsFailed,
   matchRangesToSymbols,
   parseSymbolsForRangesRequest,
   resolveRequestedPaths,
@@ -7028,7 +7031,8 @@ export class LocalBackend {
    * when only one of the matching files has a symbol in range.
    *
    * A failed read sets `partial: true` instead of returning an empty result
-   * that a caller would take for "nothing touched".
+   * that a caller would take for "nothing touched", and the ranges whose file
+   * sat in a failed batch come back as `lookup-failed`.
    */
   private async symbolsForRanges(
     repo: RepoHandle,
@@ -7050,8 +7054,9 @@ export class LocalBackend {
     }
 
     const requestedPaths = [...new Set(parsed.ranges.map((r) => r.filePath))];
+    const pathBatches = chunk(requestedPaths, LBUG_QUERY_BATCH_SIZE);
     const fileBatches = await mapConcurrent(
-      chunk(requestedPaths, LBUG_QUERY_BATCH_SIZE),
+      pathBatches,
       (paths) =>
         executeParameterized(
           repo.lbugPath,
@@ -7067,13 +7072,16 @@ export class LocalBackend {
       requestedPaths,
       fileBatches.flatMap((rows) => (rows ?? []).map((row: { filePath: string }) => row.filePath)),
     );
+    // A failed batch's paths have unknown candidates: no answer, not `file-not-indexed`.
+    markRequestedPathsFailed(resolutions, itemsOfFailedBatches(pathBatches, fileBatches));
 
     const bounds = boundsPerFile(parsed.ranges, resolutions);
     // `n.filePath IN $paths` is the batch-wide prefilter `detectChanges`
     // documents: redundant with `= b.path`, but it keeps the engine from
     // materialising the whole node table under the UNWIND cross product.
+    const boundBatches = chunk(bounds, LBUG_QUERY_BATCH_SIZE);
     const symbolBatches = await mapConcurrent(
-      chunk(bounds, LBUG_QUERY_BATCH_SIZE),
+      boundBatches,
       (batch) =>
         executeParameterized(
           repo.lbugPath,
@@ -7090,6 +7098,11 @@ export class LocalBackend {
       { onError: (error) => logQueryError('symbols-for-ranges:symbols', error) },
     );
     if (symbolBatches.includes(undefined)) partial = true;
+    // Their rows are missing, so those files' ranges have no answer, not `no-symbol-in-range`.
+    markIndexedPathsFailed(
+      resolutions,
+      itemsOfFailedBatches(boundBatches, symbolBatches).map((b) => b.path),
+    );
 
     // A row without a usable id cannot be named to any later graph lookup
     // (#3931). Skip it, and say so: the range it sat in may now look empty.
