@@ -10,10 +10,24 @@ import {
   nestedCallableQualifiedName,
   positionQualifiedCallableName,
 } from './callable-id.js';
-import { classNodeIndex } from './class-node-index.js';
+import {
+  detachedMemberOwner,
+  findClassNodeByQualifiedName,
+  getQualifiedOwnerNameForProvider,
+  memberOwnerName,
+} from './member-owner.js';
 import Parser from 'tree-sitter';
 import { getLanguageGrammar, isLanguageAvailable } from '../../tree-sitter/parser-loader.js';
-import { buildPositionIndex, SupportedLanguages, type PositionIndex } from 'gitnexus-shared';
+import {
+  buildPositionIndex,
+  getLanguageFromFilename,
+  SupportedLanguages,
+  type NodeLabel,
+  type ParameterTypeClass,
+  type ParsedFile,
+  type PositionIndex,
+  type Range,
+} from 'gitnexus-shared';
 import { getLanguageForFileContent, getProvider } from '../languages/index.js';
 import {
   getTreeSitterBufferSize,
@@ -42,7 +56,6 @@ import type {
   ExtractedRouterModuleAlias,
 } from '../route-extractors/fastapi-router-bindings.js';
 
-import { getLanguageFromFilename } from 'gitnexus-shared';
 import {
   buildDefinitionPreScan,
   FUNCTION_NODE_TYPES,
@@ -74,7 +87,6 @@ import {
 } from '../utils/ast-helpers.js';
 import { climbAncestors } from '../utils/ancestor-climb.js';
 import { isPositionQualifiedLocalLabel } from '../utils/callable-labels.js';
-import { stripTemplateArguments } from '../utils/template-arguments.js';
 import type { MixedChainStep } from '../utils/call-analysis.js';
 import { buildTypeEnv } from '../type-env.js';
 import type { ConstructorBinding } from '../type-env.js';
@@ -89,7 +101,6 @@ import {
   mapExtractLine,
   type NotebookLineSegment,
 } from '../ipynb-extractor.js';
-import type { NodeLabel, ParameterTypeClass } from 'gitnexus-shared';
 import type { FieldInfo, FieldExtractorContext } from '../field-types.js';
 import type { MethodInfo, MethodExtractorContext } from '../method-types.js';
 import type { VariableExtractorContext, VariableInfo } from '../variable-types.js';
@@ -113,7 +124,6 @@ import {
   runDefinitionPropertiesExtractor,
   shouldHarvestModuleConstants,
 } from '../language-provider.js';
-import type { ParsedFile, Range } from 'gitnexus-shared';
 import { setTreeParseContext } from '../file-parse-context.js';
 import { extractParsedFile, type ScopeCaptureSourceKind } from '../scope-extractor-bridge.js';
 import {
@@ -658,69 +668,6 @@ function findEnclosingClassNodeOrFileOwner(
 }
 
 /**
- * For C++ out-of-class method definitions (e.g. `void Foo::bar() {}`), extract the
- * class name from the qualified_identifier scope and find the class declaration in the
- * file's AST. Returns the class SyntaxNode or null if not found.
- *
- * Handles pointer/reference return types where function_declarator is nested inside
- * pointer_declarator or reference_declarator.
- */
-function findClassNodeByQualifiedName(
-  node: SyntaxNode,
-  provider?: LanguageProvider,
-): SyntaxNode | null {
-  const detachedOwner = provider?.resolveDetachedOwnerName?.(node);
-  if (detachedOwner !== undefined) {
-    // The first class in DFS order whose qualified name is the owner, with or
-    // without its template arguments.
-    const { byQualified } = classNodeIndex(node.tree.rootNode, provider);
-    const exact = byQualified.get(detachedOwner);
-    const stripped = byQualified.get(stripTemplateArguments(detachedOwner));
-    if (exact && stripped) return exact.order <= stripped.order ? exact.node : stripped.node;
-    return (exact ?? stripped)?.node ?? null;
-  }
-
-  const declarator = node.childForFieldName('declarator');
-  if (!declarator) return null;
-
-  // Find the function_declarator, recursively unwrapping pointer_declarator /
-  // reference_declarator chains (e.g. int** Foo::bar() has
-  // pointer_declarator → pointer_declarator → function_declarator).
-  let funcDecl: SyntaxNode | null = null;
-  if (declarator.type === 'function_declarator') {
-    funcDecl = declarator;
-  } else {
-    let current: SyntaxNode | null = declarator;
-    while (current && !funcDecl) {
-      for (let i = 0; i < current.namedChildCount; i++) {
-        const child = current.namedChild(i);
-        if (child?.type === 'function_declarator') {
-          funcDecl = child;
-          break;
-        }
-      }
-      if (!funcDecl) {
-        const next = current.namedChildren.find(
-          (c) => c.type === 'pointer_declarator' || c.type === 'reference_declarator',
-        );
-        current = next ?? null;
-      }
-    }
-  }
-  if (!funcDecl) return null;
-
-  // Check if the inner declarator is a qualified_identifier (Foo::bar)
-  const innerDecl = funcDecl.childForFieldName('declarator');
-  if (!innerDecl || innerDecl.type !== 'qualified_identifier') return null;
-
-  const scope = innerDecl.childForFieldName('scope');
-  if (!scope) return null;
-  const className = scope.text;
-
-  return classNodeIndex(node.tree.rootNode, provider).byName.get(className) ?? null;
-}
-
-/**
  * Minimal no-op SymbolTable stub for FieldExtractorContext in the worker.
  * Field extraction only uses symbolTable.lookupExactAll for optional type
  * resolution — returning [] causes the extractor to use the raw type
@@ -981,16 +928,6 @@ const enclosingCallablePrefix = (
  * counter and the spec is explicit that locals do not encode the name, so it
  * is prior art for the document-scoped keyspace but not for this key shape.
  */
-/**
- * The detached owner (an out-of-line definition's written class) names a
- * callable only for languages that opt into qualified member ids, so callables
- * in every other language keep the ids they had before that opt-in existed.
- */
-const detachedMemberOwner = (provider: LanguageProvider, node: SyntaxNode): string | undefined =>
-  provider.classExtractor?.qualifiedMemberIds === true
-    ? provider.resolveDetachedOwnerName?.(node)
-    : undefined;
-
 const callableOwnQualifiedName = (
   fnNode: SyntaxNode,
   filePath: string,
@@ -1025,8 +962,7 @@ const callableOwnQualifiedName = (
     shouldObjectOwnerQualifyCallable(finalLabel)
       ? findObjectLiteralBindingInfo(fnNode, filePath, { includeOwnerName: true })?.ownerName
       : undefined;
-  const owner =
-    prefix ?? classInfo?.qualifiedClassName ?? classInfo?.className ?? detachedOwner ?? objectOwner;
+  const owner = prefix ?? memberOwnerName(classInfo) ?? detachedOwner ?? objectOwner;
   const needsArrayPosition =
     owner === undefined &&
     ownName !== null &&
@@ -1117,8 +1053,7 @@ const enclosingFunctionIdAt = (
           : undefined;
       const ownerName =
         nestedPrefix ??
-        classInfo?.qualifiedClassName ??
-        classInfo?.className ??
+        memberOwnerName(classInfo) ??
         standaloneMethodInfo?.receiverType ??
         detachedOwnerName ??
         objectOwnerName;
@@ -1218,7 +1153,7 @@ const enclosingFunctionIdAt = (
         filePath,
         provider,
       );
-      const customOwner = nestedPrefix2 ?? classInfo?.qualifiedClassName ?? classInfo?.className;
+      const customOwner = nestedPrefix2 ?? memberOwnerName(classInfo);
       const qualifiedName = customOwner
         ? `${customOwner}.${customResult.funcName}`
         : customResult.funcName;
@@ -1264,27 +1199,6 @@ const enclosingFunctionIdAt = (
   return undefined;
 };
 
-/**
- * #1978: thread the class-extractor's qualifier into the owner walk when the
- * language opts into qualified node ids, so a nested member's owner resolves to
- * the *qualified* class id (Outer.Inner). Gated on the flag → byte-identical when
- * off. Mirrors parsing-processor.ts.
- */
-const getQualifiedOwnerNameForProvider = (
-  provider: LanguageProvider,
-): ((node: SyntaxNode, simpleName: string) => string | null) | undefined => {
-  const extractor = provider.classExtractor;
-  if (extractor?.qualifiedNodeId !== true) return undefined;
-  return (node: SyntaxNode, simpleName: string): string | null =>
-    // #1991: LOCKSTEP — a Ruby `module` owner is not a typeDeclaration, so
-    // extractQualifiedName returns null; fall back to the scope walk so a method
-    // inside a nested module owns through the SAME qualified Trait id its node
-    // uses on the worker path too.
-    extractor.extractQualifiedName(node, simpleName) ??
-    extractor.qualifyScopeName?.(node, simpleName) ??
-    null;
-};
-
 /** Cached wrapper for findEnclosingClassInfo — avoids repeated parent walks. */
 const cachedFindEnclosingClassInfo = (
   node: SyntaxNode,
@@ -1301,8 +1215,10 @@ const cachedFindEnclosingClassInfo = (
     getQualifiedOwnerNameForProvider(provider),
     provider.resolveFileTypeOwner,
     provider.resolveContainerTypeOwner,
-    provider.resolveDetachedOwnerName,
-    provider.classExtractor?.qualifiedMemberIds,
+    {
+      resolveDetachedOwnerName: provider.resolveDetachedOwnerName,
+      qualifiedMemberIds: provider.classExtractor?.qualifiedMemberIds,
+    },
   );
   classIdCache.set(node, result);
   return result;
@@ -2140,8 +2056,7 @@ const processFileGroupFiles = (
             captureMap['call'].startPosition.row + 1,
             captureMap['call'].startPosition.column,
           );
-          const propOwnerName =
-            propEnclosingInfo?.qualifiedClassName ?? propEnclosingInfo?.className;
+          const propOwnerName = memberOwnerName(propEnclosingInfo);
           const propQualifiedName = propOwnerName
             ? `${propOwnerName}.${item.propName}`
             : item.propName;
@@ -2625,7 +2540,7 @@ const processFileGroupFiles = (
               : nestedCallablePrefix !== undefined && definitionNode
                 ? nestedCallableQualifiedName(nestedCallablePrefix, definitionNode, nodeName)
                 : enclosingClassInfo
-                  ? `${enclosingClassInfo.qualifiedClassName ?? enclosingClassInfo.className}.${nodeName}`
+                  ? `${memberOwnerName(enclosingClassInfo)}.${nodeName}`
                   : // A member whose owner is named by the assignment rather than
                     // by an enclosing container (`Foo.prototype.bar = …`) qualifies
                     // by that owner, so two constructors in one file that both

@@ -1029,8 +1029,14 @@ export const findEnclosingClassInfo = (
    * through to the generic derivation.
    */
   resolveContainerTypeOwner?: LanguageProvider['resolveContainerTypeOwner'],
-  resolveDetachedOwnerName?: LanguageProvider['resolveDetachedOwnerName'],
-  qualifiedMemberIds = false,
+  {
+    resolveDetachedOwnerName,
+    qualifiedMemberIds = false,
+  }: {
+    resolveDetachedOwnerName?: LanguageProvider['resolveDetachedOwnerName'];
+    /** Also answer `qualifiedClassName` (`ClassExtractor.qualifiedMemberIds`). */
+    qualifiedMemberIds?: boolean;
+  } = {},
 ): EnclosingClassInfo | null => {
   let current = node.parent;
   let iterations = 0;

@@ -14,8 +14,67 @@ const CPP_OUT_OF_LINE_SCOPE_TYPES = new Set([
 
 const CPP_TYPE_SPECIFIERS = new Set(['class_specifier', 'struct_specifier', 'union_specifier']);
 
+/** Declarators a definition's own declarator may be, found by type when it has no field. */
+const CPP_TOP_DECLARATOR_TYPES = new Set([
+  'function_declarator',
+  'pointer_declarator',
+  'reference_declarator',
+]);
+/** Return-type wrappers between a definition and its `function_declarator`. */
+const CPP_WRAPPER_DECLARATOR_TYPES = new Set([
+  'pointer_declarator',
+  'reference_declarator',
+  'parenthesized_declarator',
+]);
+const CPP_NESTED_DECLARATOR_TYPES = new Set([
+  'function_declarator',
+  ...CPP_WRAPPER_DECLARATOR_TYPES,
+]);
+const CPP_QUALIFIED_NAME_TYPES = new Set([
+  'qualified_identifier',
+  'identifier',
+  'operator_name',
+  'destructor_name',
+]);
+
 /** Per tree, per parent node id: type name → segment of the unnamed block defining it. */
 const anonTypeOwnerByTree = new WeakMap<object, Map<number, Map<string, string>>>();
+
+/** First direct child whose type is in `types`. */
+function firstChildOfType(node: SyntaxNode, types: ReadonlySet<string>): SyntaxNode | null {
+  for (let i = 0; i < node.childCount; i++) {
+    const c = node.child(i);
+    if (c && types.has(c.type)) return c;
+  }
+  return null;
+}
+
+/** The type a declaration in an unnamed namespace body defines (template arguments stripped). */
+function definedTypeName(declaration: SyntaxNode): string | undefined {
+  const spec =
+    declaration.type === 'template_declaration'
+      ? declaration.namedChildren.find((c) => CPP_TYPE_SPECIFIERS.has(c.type))
+      : declaration;
+  // A forward declaration (`struct Item;`) has no body and owns nothing.
+  if (!spec || !CPP_TYPE_SPECIFIERS.has(spec.type) || !spec.childForFieldName?.('body')) {
+    return undefined;
+  }
+  const name = spec.childForFieldName?.('name');
+  return name ? stripTemplateArguments(name.text) : undefined;
+}
+
+/** Type name → segment of the first unnamed block under `parent` that defines it. */
+function anonymousTypeOwners(parent: SyntaxNode): Map<string, string> {
+  const owners = new Map<string, string>();
+  for (const sibling of parent.namedChildren) {
+    if (!isCppAnonymousNamespace(sibling)) continue;
+    for (const declaration of sibling.childForFieldName?.('body')?.namedChildren ?? []) {
+      const key = definedTypeName(declaration);
+      if (key && !owners.has(key)) owners.set(key, cppAnonymousNamespaceSegment(sibling));
+    }
+  }
+  return owners;
+}
 
 /**
  * Every unnamed namespace block under one parent is the SAME C++ namespace, so
@@ -35,23 +94,7 @@ function anonymousOwnerSegment(block: SyntaxNode, typeName: string): string {
   }
   let owners = byParent.get(parent.id);
   if (!owners) {
-    owners = new Map();
-    for (const sibling of parent.namedChildren ?? []) {
-      if (!isCppAnonymousNamespace(sibling)) continue;
-      for (const child of sibling.childForFieldName?.('body')?.namedChildren ?? []) {
-        const spec =
-          child.type === 'template_declaration'
-            ? child.namedChildren.find((c) => CPP_TYPE_SPECIFIERS.has(c.type))
-            : child;
-        // A forward declaration (`struct Item;`) has no body and owns nothing.
-        const name =
-          spec && CPP_TYPE_SPECIFIERS.has(spec.type) && spec.childForFieldName?.('body')
-            ? spec.childForFieldName?.('name')
-            : null;
-        const key = name ? stripTemplateArguments(name.text) : undefined;
-        if (key && !owners.has(key)) owners.set(key, cppAnonymousNamespaceSegment(sibling));
-      }
-    }
+    owners = anonymousTypeOwners(parent);
     byParent.set(parent.id, owners);
   }
   return owners.get(stripTemplateArguments(typeName)) ?? cppAnonymousNamespaceSegment(block);
@@ -86,42 +129,12 @@ function splitCppScopeText(raw: string): string[] {
 
 /** Find the inner `function_declarator` of a C/C++ function declaration/definition. */
 export function findCppFunctionDeclarator(node: SyntaxNode): SyntaxNode | null {
-  let declarator = node.childForFieldName?.('declarator');
-  if (!declarator) {
-    for (let i = 0; i < node.childCount; i++) {
-      const c = node.child(i);
-      if (
-        c?.type === 'function_declarator' ||
-        c?.type === 'pointer_declarator' ||
-        c?.type === 'reference_declarator'
-      ) {
-        declarator = c;
-        break;
-      }
-    }
-  }
-  while (
-    declarator &&
-    (declarator.type === 'pointer_declarator' ||
-      declarator.type === 'reference_declarator' ||
-      declarator.type === 'parenthesized_declarator')
-  ) {
-    let nextDeclarator = declarator.childForFieldName?.('declarator');
-    if (!nextDeclarator) {
-      for (let i = 0; i < declarator.childCount; i++) {
-        const c = declarator.child(i);
-        if (
-          c?.type === 'function_declarator' ||
-          c?.type === 'pointer_declarator' ||
-          c?.type === 'reference_declarator' ||
-          c?.type === 'parenthesized_declarator'
-        ) {
-          nextDeclarator = c;
-          break;
-        }
-      }
-    }
-    declarator = nextDeclarator;
+  let declarator =
+    node.childForFieldName?.('declarator') ?? firstChildOfType(node, CPP_TOP_DECLARATOR_TYPES);
+  while (declarator && CPP_WRAPPER_DECLARATOR_TYPES.has(declarator.type)) {
+    declarator =
+      declarator.childForFieldName?.('declarator') ??
+      firstChildOfType(declarator, CPP_NESTED_DECLARATOR_TYPES);
   }
   return declarator?.type === 'function_declarator' ? declarator : null;
 }
@@ -130,23 +143,8 @@ export function findCppFunctionDeclarator(node: SyntaxNode): SyntaxNode | null {
 export function unwrapCppQualifiedNameNode(qualNode: SyntaxNode): SyntaxNode | null {
   let current: SyntaxNode | null = qualNode;
   while (current?.type === 'qualified_identifier') {
-    let nextNode = current.childForFieldName?.('name');
-    if (!nextNode) {
-      for (let i = 0; i < current.childCount; i++) {
-        const c = current.child(i);
-        if (
-          c?.type === 'qualified_identifier' ||
-          c?.type === 'identifier' ||
-          c?.type === 'operator_name' ||
-          c?.type === 'destructor_name'
-        ) {
-          nextNode = c;
-          break;
-        }
-      }
-    }
-    if (!nextNode) return null;
-    current = nextNode;
+    current =
+      current.childForFieldName?.('name') ?? firstChildOfType(current, CPP_QUALIFIED_NAME_TYPES);
   }
   return current;
 }
@@ -164,6 +162,65 @@ export function findCppQualifiedDeclarator(funcDeclarator: SyntaxNode): SyntaxNo
   return named?.type === 'qualified_identifier' ? named : null;
 }
 
+/** The scope segments a qualified name writes (`N::Box<int>::save` → `N`, `Box<int>`). */
+function qualifierScopes(qualified: SyntaxNode): string[] {
+  const scopes: string[] = [];
+  let cursor: SyntaxNode | null = qualified;
+  while (cursor?.type === 'qualified_identifier') {
+    const scopeText = cursor.childForFieldName?.('scope')?.text;
+    if (scopeText) scopes.push(...splitCppScopeText(scopeText));
+    cursor = cursor.childForFieldName?.('name') ?? null;
+  }
+  return scopes;
+}
+
+/**
+ * The segments one enclosing namespace or type contributes, or undefined when
+ * it contributes none (an unnamed class). Only the innermost scope can hold the
+ * qualified type directly, so only there does an unnamed namespace look for it
+ * in its sibling blocks.
+ */
+function enclosingScopeSegments(
+  scope: SyntaxNode,
+  innermost: boolean,
+  firstQualifier: string,
+): string[] | undefined {
+  if (isCppAnonymousNamespace(scope)) {
+    return [
+      innermost
+        ? anonymousOwnerSegment(scope, firstQualifier)
+        : cppAnonymousNamespaceSegment(scope),
+    ];
+  }
+  const nameText = scope.childForFieldName?.('name')?.text;
+  return nameText ? splitCppScopeText(nameText) : undefined;
+}
+
+/** The scope segments of the namespaces and types enclosing `node`, outermost first. */
+function enclosingScopes(node: SyntaxNode, firstQualifier: string): string[] {
+  const ancestorScopes: string[][] = [];
+  for (let anc = node.parent; anc; anc = anc.parent) {
+    if (!CPP_OUT_OF_LINE_SCOPE_TYPES.has(anc.type)) continue;
+    const segments = enclosingScopeSegments(anc, ancestorScopes.length === 0, firstQualifier);
+    if (segments) ancestorScopes.push(segments);
+  }
+  ancestorScopes.reverse();
+  return ancestorScopes.flat();
+}
+
+/**
+ * How many leading qualifier segments repeat a suffix of the enclosing scopes
+ * (`namespace N { void N::Box::save() {} }` repeats `N`), never counting the
+ * final owning class segment.
+ */
+function repeatedScopeCount(enclosing: readonly string[], qualifier: readonly string[]): number {
+  for (let k = Math.min(enclosing.length, qualifier.length - 1); k >= 1; k--) {
+    const suffix = enclosing.slice(enclosing.length - k);
+    if (suffix.every((segment, i) => segment === qualifier[i])) return k;
+  }
+  return 0;
+}
+
 /**
  * Derive the normalized qualified owner path (`N.Box`, `N.Box<bool>`, `@anon1.Item`)
  * for an out-of-line C++ method definition (`void N::Box::save() {}`), respecting
@@ -173,63 +230,11 @@ export function findCppQualifiedDeclarator(funcDeclarator: SyntaxNode): SyntaxNo
 export function resolveCppDetachedOwnerName(node: SyntaxNode): string | undefined {
   if (node.type !== 'function_definition') return undefined;
   const funcDeclarator = findCppFunctionDeclarator(node);
-  if (!funcDeclarator) return undefined;
-
-  const innerDeclarator = findCppQualifiedDeclarator(funcDeclarator);
-  if (!innerDeclarator) return undefined;
-
-  const isGlobalRoot = innerDeclarator.text.trimStart().startsWith('::');
-  const qualifierScopes: string[] = [];
-  let cursor: SyntaxNode | null = innerDeclarator;
-  while (cursor?.type === 'qualified_identifier') {
-    const scopeNode = cursor.childForFieldName?.('scope');
-    if (scopeNode?.text) {
-      qualifierScopes.push(...splitCppScopeText(scopeNode.text));
-    }
-    cursor = cursor.childForFieldName?.('name') ?? null;
-  }
-  if (qualifierScopes.length === 0) return undefined;
-  if (isGlobalRoot) return qualifierScopes.join('.');
-
-  const ancestorScopes: string[][] = [];
-  let anc = node.parent;
-  while (anc) {
-    if (CPP_OUT_OF_LINE_SCOPE_TYPES.has(anc.type)) {
-      if (isCppAnonymousNamespace(anc)) {
-        // Only the innermost scope can hold the qualified type directly.
-        ancestorScopes.push([
-          ancestorScopes.length === 0
-            ? anonymousOwnerSegment(anc, qualifierScopes[0])
-            : cppAnonymousNamespaceSegment(anc),
-        ]);
-      } else {
-        const nameText = anc.childForFieldName?.('name')?.text;
-        if (nameText) ancestorScopes.push(splitCppScopeText(nameText));
-      }
-    }
-    anc = anc.parent;
-  }
-  const enclosingScopes = ancestorScopes.reverse().flat();
-  if (enclosingScopes.length === 0) return qualifierScopes.join('.');
-
-  // If the out-of-line qualifier repeats a suffix of the enclosing namespace chain
-  // (e.g. `namespace N { void N::Box::save() {} }`), avoid doubling it while keeping
-  // the final owning class segment intact.
-  let overlap = 0;
-  const maxOverlap = Math.min(enclosingScopes.length, qualifierScopes.length - 1);
-  for (let k = maxOverlap; k >= 1; k--) {
-    let matches = true;
-    for (let i = 0; i < k; i++) {
-      if (enclosingScopes[enclosingScopes.length - k + i] !== qualifierScopes[i]) {
-        matches = false;
-        break;
-      }
-    }
-    if (matches) {
-      overlap = k;
-      break;
-    }
-  }
-
-  return [...enclosingScopes, ...qualifierScopes.slice(overlap)].join('.');
+  const qualified = funcDeclarator ? findCppQualifiedDeclarator(funcDeclarator) : null;
+  if (!qualified) return undefined;
+  const qualifier = qualifierScopes(qualified);
+  if (qualifier.length === 0) return undefined;
+  if (qualified.text.trimStart().startsWith('::')) return qualifier.join('.');
+  const enclosing = enclosingScopes(node, qualifier[0]);
+  return [...enclosing, ...qualifier.slice(repeatedScopeCount(enclosing, qualifier))].join('.');
 }
