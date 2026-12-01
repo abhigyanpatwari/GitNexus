@@ -4793,18 +4793,6 @@ export class LocalBackend {
           degraded.reason = `Semantic search is unavailable (${selection.reason}). Run gitnexus analyze; graph and keyword search remain available.`;
         return [];
       }
-      if (selection.kind === 'legacy') {
-        const { resolveEmbeddingIdentity } =
-          await import('../../core/embeddings/embedding-identity.js');
-        const { legacyVectorsServable } =
-          await import('../../core/embeddings/embedding-job-identity.js');
-        if (!legacyVectorsServable(resolveEmbeddingIdentity())) {
-          if (degraded)
-            degraded.reason =
-              'Semantic search is unavailable because local embedding validation changed. Run gitnexus analyze --embeddings to rebuild; existing vectors are retained.';
-          return [];
-        }
-      }
       let bestChunks = new Map<
         string,
         { distance: number; chunkIndex: number; startLine: number; endLine: number }
@@ -4834,6 +4822,18 @@ export class LocalBackend {
         );
         if (!tableCheck.length || (tableCheck[0].cnt ?? tableCheck[0][0]) === 0) {
           this.logKeywordOnlyEmbeddings();
+          return [];
+        }
+        // Only now are there legacy vectors to refuse: a never-embedded index
+        // keeps the keyword-only notice above. Still before any model load.
+        const { resolveEmbeddingIdentity } =
+          await import('../../core/embeddings/embedding-identity.js');
+        const { legacyVectorsServable } =
+          await import('../../core/embeddings/embedding-job-identity.js');
+        if (!legacyVectorsServable(resolveEmbeddingIdentity())) {
+          if (degraded)
+            degraded.reason =
+              'Semantic search is unavailable because local embedding validation changed. Run gitnexus analyze --embeddings to rebuild; existing vectors are retained.';
           return [];
         }
 

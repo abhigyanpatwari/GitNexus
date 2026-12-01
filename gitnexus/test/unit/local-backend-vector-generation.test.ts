@@ -135,6 +135,7 @@ describe('MCP generation gate', () => {
                 : {}),
             };
       vi.spyOn(backend, 'readToolMetadata').mockResolvedValue(legacy);
+      mocks.query.mockResolvedValueOnce([{ cnt: 1 }]);
       const degraded: { reason?: string } = {};
       expect(
         await backend.semanticSearch(
@@ -146,7 +147,9 @@ describe('MCP generation gate', () => {
       ).toEqual([]);
       expect(degraded.reason).toContain('validation changed');
       expect(mocks.embed).not.toHaveBeenCalled();
-      expect(mocks.query).not.toHaveBeenCalled();
+      // Only the row-count probe ran: rows exist, so the refusal is truthful.
+      expect(mocks.query).toHaveBeenCalledOnce();
+      expect(mocks.query.mock.calls[0][1]).toContain('COUNT(*)');
     },
   );
   it.each([undefined, 'interrupted', 'partial'] as const)(
