@@ -1641,6 +1641,41 @@ describe('local agent CLI calls', () => {
     await expect(callCopilotLLM('hello', {})).rejects.toThrow('GitHub Copilot CLI not found');
   });
 
+  it('detects the Copilot npm loader on Windows without invoking the cmd shim', async () => {
+    const binDir = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-copilot-bin-'));
+    const platform = process.platform;
+    try {
+      const loader = path.join(binDir, 'node_modules', '@github', 'copilot', 'npm-loader.js');
+      await fs.mkdir(path.dirname(loader), { recursive: true });
+      await fs.writeFile(loader, '');
+      const execFileSync = vi.fn((command: string, args: string[]) => {
+        if (command === 'where.exe') {
+          if (args[0] === '$PATH:copilot.cmd') {
+            return path.join(binDir, 'copilot.cmd') + '\r\n';
+          }
+          throw new Error('No native binary on PATH');
+        }
+        return '';
+      });
+      vi.doMock('child_process', () => ({ execFileSync, spawn: vi.fn() }));
+      const { detectLocalCLI } = await import('../../src/core/wiki/local-cli-client.js');
+      Object.defineProperty(process, 'platform', { value: 'win32' });
+
+      expect(detectLocalCLI('copilot')).toBe('copilot');
+      expect(execFileSync).toHaveBeenCalledWith(
+        'where.exe',
+        ['$PATH:copilot.exe'],
+        expect.anything(),
+      );
+      expect(execFileSync).toHaveBeenCalledWith(process.execPath, [loader, '--version'], {
+        stdio: 'ignore',
+      });
+    } finally {
+      Object.defineProperty(process, 'platform', { value: platform });
+      await fs.rm(binDir, { recursive: true, force: true });
+    }
+  });
+
   it.each([
     { model: 'copilot-model', output: 'wiki page' },
     { model: undefined, output: '' },
