@@ -3,6 +3,7 @@ import { SupportedLanguages } from 'gitnexus-shared';
 import { getLanguageGrammar } from '../../../tree-sitter/parser-loader.js';
 import { normalizeRouteMethod } from '../../../ingestion/route-extractors/route-path.js';
 import { compilePatterns, runCompiledPatterns, type CaptureMap } from '../tree-sitter-scanner.js';
+import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
 import type { HttpDetection, HttpLanguagePlugin } from './types.js';
 
 /**
@@ -23,11 +24,13 @@ import type { HttpDetection, HttpLanguagePlugin } from './types.js';
  *   2. Alamofire-style `request`:
  *        AF.request("https://api.example.com/v1/items", method: .post)
  *      The path is the first argument; the verb comes from `method:`
- *      (`.post`, `HTTPMethod.post`, `"POST"`). No `method:` argument means
- *      GET only on `AF` (Alamofire's default); on any other receiver the
- *      default is the wrapper's own and unknown, so it is `*`. A `method:` the scan cannot read
- *      statically (a variable) yields the wildcard `*`, which the matcher
- *      pairs with a provider of any verb on the same path.
+ *      (`.post`, `HTTPMethod.head`, `"POST"`). The wildcard `*`, which the
+ *      matcher pairs with a provider of any verb on the path, means only
+ *      "no method evidence": no `method:` on a non-Alamofire receiver (on
+ *      `AF` it is GET, Alamofire's default) or a `method:` the scan cannot
+ *      read (a variable, `config.method`). A readable value that is not a
+ *      verb providers can carry (`.query`, `"FOO"`) is known evidence of a
+ *      method nothing can match, so the call is not emitted at all.
  *
  * String interpolation `\(expr)` becomes a `${expr}` placeholder, the
  * form the orchestrator's consumer-path normalizer already folds into
@@ -37,13 +40,21 @@ import type { HttpDetection, HttpLanguagePlugin } from './types.js';
  * denote first, so `"/api/\u{75}sers"` is the static path `/api/users`
  * rather than a `{param}`-looking segment.
  *
- * Because `get`/`post`/`request` are common method names, a detection needs
- * two pieces of evidence:
- *   - the receiver's name says HTTP client (`client`, `api`, `http`,
- *     `network`, `session`, Alamofire / `AF`), so `cache.get("/api/users")`
- *     is not mistaken for a request;
- *   - the literal looks like a URL path: it starts with `/` (not `//`),
- *     `http(s)://`, or an interpolated base followed by a single `/`.
+ * Every emitted consumer becomes an exact cross-link, so `get`/`post`/
+ * `request` count only when the RECEIVER is identified as an HTTP client,
+ * never from its name (`apiCache.get("/api/users")` is a cache):
+ *   - Alamofire's `AF`, or `Session` in a file that imports Alamofire;
+ *   - a client type: a type declared in the repo (class / struct / enum /
+ *     actor, or an extension of it) whose body uses `URLSession`,
+ *     `URLRequest` or Alamofire, plus repo protocols such a type conforms
+ *     to. `prepareRepo` collects these across the repo; `scan` adds the
+ *     current file's own, so it also works without the pre-pass;
+ *   - receivers resolve statically (`APIClient.get`, `APIClient.shared.get`)
+ *     or through a declaration in the same file (`let client: APIClient`,
+ *     `var api = APIClient()`, a `client: APIClient` parameter). A name the
+ *     file binds to any non-client type is ambiguous and rejected.
+ * The literal must also look like a URL path: it starts with `/` (not
+ * `//`), `http(s)://`, or an interpolated base followed by a single `/`.
  *
  * Out of scope (needs data-flow the source scan does not have):
  *   - `var request = URLRequest(url: ...); request.httpMethod = "POST"`
@@ -89,10 +100,129 @@ const PATH_LABELS = new Set(['path', 'url']);
 /** Receivers known to be Alamofire's global session, whose `request` defaults to GET. */
 const ALAMOFIRE_RECEIVERS = new Set(['AF', 'Alamofire.AF']);
 
-// ponytail: name heuristic, the source scan has no receiver types. A client
-// named off-pattern (`backend.get(...)`) is missed; resolving the receiver's
-// declared type through the graph would lift that ceiling.
-const HTTP_RECEIVER_RE = /client|api|http|network|session|alamofire|^AF$/i;
+/** Evidence that a type declaration talks HTTP. */
+const HTTP_IMPL_RE = /\b(?:URLSession|URLRequest|Alamofire)\b|\bAF\s*\./;
+/** Cheap, parse-free collection of protocol names from every Swift file. */
+const PROTOCOL_DECL_RE = /\bprotocol\s+([A-Za-z_]\w*)/g;
+
+/**
+ * HTTP-client facts. `clients` are types whose own declaration uses an HTTP
+ * API; `conformances` are what those types conform to; `protocols` are the
+ * repo's protocol names. A conformance that is a repo protocol is a client
+ * type too, so `let client: APIClientProtocol` resolves.
+ */
+interface ClientFacts {
+  clients: Set<string>;
+  conformances: Set<string>;
+  protocols: Set<string>;
+}
+
+const emptyFacts = (): ClientFacts => ({
+  clients: new Set(),
+  conformances: new Set(),
+  protocols: new Set(),
+});
+
+function mergeFacts(into: ClientFacts, from: ClientFacts): void {
+  for (const n of from.clients) into.clients.add(n);
+  for (const n of from.conformances) into.conformances.add(n);
+  for (const n of from.protocols) into.protocols.add(n);
+}
+
+function clientTypes(facts: ClientFacts): Set<string> {
+  const types = new Set(facts.clients);
+  for (const name of facts.conformances) if (facts.protocols.has(name)) types.add(name);
+  return types;
+}
+
+/** `Kit.APIClient<T>?` → `APIClient`. */
+function typeName(node: Parser.SyntaxNode | null | undefined): string | null {
+  const bare = node?.text.replace(/<[\s\S]*$/, '').replace(/[?!\s]/g, '');
+  return bare ? (bare.split('.').pop() ?? null) : null;
+}
+
+// ponytail: a declaration's text includes its nested types, so a type that
+// merely CONTAINS an HTTP-using nested type counts as a client too. Checking
+// the body minus nested declarations would tighten it if that ever misfires.
+function collectClientFacts(root: Parser.SyntaxNode, facts: ClientFacts): void {
+  for (const decl of root.descendantsOfType(['class_declaration', 'protocol_declaration'])) {
+    const name = typeName(decl.childForFieldName('name'));
+    if (!name) continue;
+    if (decl.type === 'protocol_declaration') {
+      facts.protocols.add(name);
+      continue;
+    }
+    if (!HTTP_IMPL_RE.test(decl.text)) continue;
+    facts.clients.add(name);
+    for (const spec of decl.namedChildren) {
+      const conformance = spec.type === 'inheritance_specifier' ? typeName(spec) : null;
+      if (conformance) facts.conformances.add(conformance);
+    }
+  }
+}
+
+/** Root type a declaration's value names: `APIClient()`, `APIClient.shared`, `Kit.make()`. */
+function valueTypeName(value: Parser.SyntaxNode | null | undefined): string | null {
+  if (!value) return null;
+  const callee = value.type === 'call_expression' ? value.namedChildren[0] : value;
+  if (callee?.type !== 'simple_identifier' && callee?.type !== 'navigation_expression') {
+    return null;
+  }
+  return callee.text.split('.')[0] || null;
+}
+
+/**
+ * Names this file binds to a type: properties and locals with a type
+ * annotation or a constructor / static-member value, and parameters.
+ */
+// ponytail: file-wide, not scope-aware. A name bound to several types anywhere
+// in the file must be a client in every binding (see `isClientReceiver`).
+function fileBindings(root: Parser.SyntaxNode): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  const bind = (name: string | undefined, type: string | null) => {
+    if (!name || !type) return;
+    let types = out.get(name);
+    if (!types) out.set(name, (types = new Set()));
+    types.add(type);
+  };
+  for (const n of root.descendantsOfType(['property_declaration', 'parameter'])) {
+    const name = n.childForFieldName('name')?.text;
+    if (n.type === 'parameter') {
+      bind(name, typeName(n.namedChildren.find((c) => c.type.endsWith('_type'))));
+      continue;
+    }
+    const annotation = n.namedChildren.find((c) => c.type === 'type_annotation');
+    bind(
+      name,
+      annotation
+        ? typeName(annotation.namedChildren[0])
+        : valueTypeName(n.childForFieldName('value')),
+    );
+  }
+  return out;
+}
+
+function importsAlamofire(root: Parser.SyntaxNode): boolean {
+  return root.namedChildren.some(
+    (n) => n.type === 'import_declaration' && /\bAlamofire\b/.test(n.text),
+  );
+}
+
+interface ReceiverScope {
+  types: Set<string>;
+  bindings: Map<string, Set<string>>;
+}
+
+function isClientReceiver(receiver: string, scope: ReceiverScope): boolean {
+  const r = receiver.replace(/[?!\s]/g, '').replace(/^self\./, '');
+  if (ALAMOFIRE_RECEIVERS.has(r)) return true;
+  // Static use of a client type: `APIClient.get`, `APIClient.shared.get`.
+  if (scope.types.has(r.split('.')[0])) return true;
+  // Instance chains (`vm.client.get`) need data flow; only a bound name resolves.
+  if (r.includes('.')) return false;
+  const bound = scope.bindings.get(r);
+  return !!bound && [...bound].every((t) => scope.types.has(t));
+}
 
 /** Swift escapes other than `\u{...}`; a Map so no inherited keys match. */
 const SIMPLE_ESCAPES = new Map([
@@ -168,28 +298,39 @@ function looksLikeUrlPath(s: string): boolean {
   return /^(?:\/(?!\/)|https?:\/\/|(?:\$\{p\})+\/(?!\/))/i.test(s);
 }
 
-/** `.post` / `HTTPMethod.head` / `"POST"` → that verb; unreadable or not a standard verb → `*`. */
-function readMethodArg(value: Parser.SyntaxNode | null | undefined): string {
-  if (!value) return '*';
-  let name: string | null | undefined = null;
-  if (value.type === 'prefix_expression') {
-    name = value.childForFieldName('target')?.text;
-  } else if (value.type === 'navigation_expression') {
-    name = value.childForFieldName('suffix')?.childForFieldName('suffix')?.text;
-  } else {
-    name = swiftStringLiteral(value);
+/**
+ * The method name a `method:` value spells statically (`.post`,
+ * `HTTPMethod.head`, `"POST"`), or undefined when it cannot be read
+ * (a variable, `config.method`, a call).
+ */
+function readableMethodName(value: Parser.SyntaxNode | null | undefined): string | undefined {
+  if (!value) return undefined;
+  if (value.type === 'prefix_expression') return value.childForFieldName('target')?.text;
+  if (value.type === 'navigation_expression') {
+    const target = value.childForFieldName('target')?.text;
+    if (target !== 'HTTPMethod' && target !== 'Alamofire.HTTPMethod') return undefined;
+    return value.childForFieldName('suffix')?.childForFieldName('suffix')?.text;
   }
-  // The repo's canonical verb set, so a readable `.head` stays HEAD (a `*`
-  // would link it to every verb on the path) and a verb providers cannot
-  // carry (`.query`) is not emitted under a method nothing can match.
-  return normalizeRouteMethod(name) ?? '*';
+  return swiftStringLiteral(value) ?? undefined;
+}
+
+/**
+ * Verb of a `method:` argument, checked against the repo's canonical set:
+ * the verb (`.head` stays HEAD), `*` when there is no static evidence, or
+ * null for a readable value providers cannot carry (`.query`), which must
+ * not widen to `*` and link to every verb on the path.
+ */
+function readMethodArg(value: Parser.SyntaxNode | null | undefined): string | null {
+  const name = readableMethodName(value);
+  if (name === undefined) return '*';
+  return normalizeRouteMethod(name) ?? null;
 }
 
 /**
  * Verb of a `request(...)` call. GET is Alamofire's default only; a custom
  * `request` wrapper's default verb is unknown, so it stays a wildcard.
  */
-function requestMethod(args: Parser.SyntaxNode[], receiver: string): string {
+function requestMethod(args: Parser.SyntaxNode[], receiver: string): string | null {
   const methodArg = args.find((a) => argLabel(a) === 'method');
   if (methodArg) return readMethodArg(methodArg.childForFieldName('value'));
   return ALAMOFIRE_RECEIVERS.has(receiver) ? 'GET' : '*';
@@ -202,7 +343,8 @@ function callVerb(
   receiver: string,
 ): { method: string; framework: string } | null {
   if (fn === 'request') {
-    return { method: requestMethod(args, receiver), framework: 'swift-request' };
+    const method = requestMethod(args, receiver);
+    return method ? { method, framework: 'swift-request' } : null;
   }
   const verb = VERB_TO_HTTP.get(fn);
   return verb ? { method: verb, framework: 'swift-wrapper' } : null;
@@ -215,11 +357,11 @@ function pathArgument(args: Parser.SyntaxNode[]): Parser.SyntaxNode | null {
   return arg?.childForFieldName('value') ?? null;
 }
 
-function detectCall(captures: CaptureMap): HttpDetection | null {
+function detectCall(captures: CaptureMap, scope: ReceiverScope): HttpDetection | null {
   const fn = captures.fn?.text;
-  const receiver = captures.recv?.text ?? '';
+  const receiver = captures.recv?.text.replace(/\s/g, '') ?? '';
   const args = captures.args?.namedChildren.filter((n) => n.type === 'value_argument') ?? [];
-  if (!fn || args.length === 0 || !HTTP_RECEIVER_RE.test(receiver)) return null;
+  if (!fn || args.length === 0 || !isClientReceiver(receiver, scope)) return null;
 
   const verb = callVerb(fn, args, receiver);
   const pathNode = pathArgument(args);
@@ -243,10 +385,39 @@ export const SWIFT_HTTP_PLUGIN: HttpLanguagePlugin | null =
     ? {
         name: 'swift-http',
         language: Swift,
-        scan(tree) {
+        async prepareRepo(args) {
+          // The orchestrator hands over a bare parser; bind Swift before parsing.
+          args.parser.setLanguage(Swift);
+          const facts = emptyFacts();
+          const releaseTrees = args.releaseTrees ?? createTreeReleaser();
+          for (const rel of args.files) {
+            if (!rel.endsWith('.swift')) continue;
+            const src = args.readFile(rel);
+            if (!src) continue;
+            for (const m of src.matchAll(PROTOCOL_DECL_RE))
+              facts.protocols.add(structuredClone(m[1]));
+            // Only files that use an HTTP API can declare a client type.
+            if (!HTTP_IMPL_RE.test(src)) continue;
+            await releaseTrees();
+            const tree = args.parseSource(args.parser, src);
+            if (!tree) continue;
+            const fileFacts = emptyFacts();
+            collectClientFacts(tree.rootNode, fileFacts);
+            // The clone copies the names out of the source so it can be freed.
+            mergeFacts(facts, structuredClone(fileFacts));
+          }
+          return facts;
+        },
+        scan(tree, repoContext) {
+          const facts = emptyFacts();
+          if (repoContext) mergeFacts(facts, repoContext as ClientFacts);
+          collectClientFacts(tree.rootNode, facts);
+          const types = clientTypes(facts);
+          if (importsAlamofire(tree.rootNode)) types.add('Session');
+          const scope: ReceiverScope = { types, bindings: fileBindings(tree.rootNode) };
           const out: HttpDetection[] = [];
           for (const match of runCompiledPatterns(CALL_PATTERNS, tree)) {
-            const detection = detectCall(match.captures);
+            const detection = detectCall(match.captures, scope);
             if (detection) out.push(detection);
           }
           return out;

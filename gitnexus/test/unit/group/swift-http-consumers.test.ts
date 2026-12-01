@@ -20,9 +20,34 @@ describeSwift('Swift HTTP consumer plugin (#1677)', () => {
   const parser = new Parser();
   if (SWIFT_HTTP_PLUGIN) parser.setLanguage(SWIFT_HTTP_PLUGIN.language);
 
-  const scan = (body: string) =>
+  // Receivers count only once identified as HTTP clients, so every snippet
+  // runs after declarations that make `client`, `api`, `session`, ... clients.
+  const PRELUDE = `import Alamofire
+protocol APIClientProtocol {}
+final class APIClient: APIClientProtocol {
+  static let shared = APIClient()
+  let urlSession = URLSession.shared
+}
+enum RelayClient { static let urlSession = URLSession.shared }
+final class NetworkManager {
+  static let shared = NetworkManager()
+  let urlSession = URLSession.shared
+}
+final class ImageCache {}
+final class ResponseCache {}
+final class SessionStore {}
+struct Holder { let apiClient: APIClientProtocol }
+let client = APIClient()
+let api: APIClient = .shared
+let session = Session.default
+let cache = ImageCache()
+let apiCache = ResponseCache()
+let sessionStore = SessionStore()
+`;
+
+  const scan = (body: string, prelude = PRELUDE) =>
     plugin()
-      .scan(parser.parse(`func caller() async throws {\n${body}\n}\n`))
+      .scan(parser.parse(`${prelude}func caller() async throws {\n${body}\n}\n`))
       .map(({ method, path, framework }) => ({ method, path, framework }));
 
   it('is registered for .swift files', () => {
@@ -87,13 +112,24 @@ describeSwift('Swift HTTP consumer plugin (#1677)', () => {
         AF.request("/v1/items", method: .head)
         AF.request("/v1/items", method: HTTPMethod.options)
         _ = try await client.request(method: "trace", path: "/v1/items")
-        AF.request("/v1/items", method: .custom)
-        AF.request("/v1/items", method: .query)
       `),
     ).toEqual([
       { method: 'HEAD', path: '/v1/items', framework: 'swift-request' },
       { method: 'OPTIONS', path: '/v1/items', framework: 'swift-request' },
       { method: 'TRACE', path: '/v1/items', framework: 'swift-request' },
+    ]);
+  });
+
+  it('drops a readable unsupported method, but widens a method it cannot read to *', () => {
+    expect(
+      scan(`
+        AF.request("/v1/items", method: .query)
+        AF.request("/v1/items", method: HTTPMethod.custom)
+        AF.request("/v1/items", method: "FOO")
+        AF.request("/v1/items", method: verb)
+        AF.request("/v1/items", method: config.method)
+      `),
+    ).toEqual([
       { method: '*', path: '/v1/items', framework: 'swift-request' },
       { method: '*', path: '/v1/items', framework: 'swift-request' },
     ]);
@@ -133,7 +169,7 @@ describeSwift('Swift HTTP consumer plugin (#1677)', () => {
         _ = client.hasOwnProperty(path: "/api/x")
         AF.request("/api/x", method: "constructor")
       `),
-    ).toEqual([{ method: '*', path: '/api/x', framework: 'swift-request' }]);
+    ).toEqual([]);
   });
 
   it('decodes Swift escapes so an escaped static path is not a placeholder', () => {
@@ -151,22 +187,57 @@ describeSwift('Swift HTTP consumer plugin (#1677)', () => {
     ]);
   });
 
-  it('requires an HTTP-client receiver, not just a verb-named method', () => {
+  it('requires an identified HTTP-client receiver, never a name that only sounds like one', () => {
     expect(
       scan(`
         _ = cache.get("/api/users")
-        _ = store.post(path: "/api/users")
-        _ = queue.delete(url: "https://api.example.com/v1/items")
+        _ = apiCache.get("/api/users")
+        _ = sessionStore.post(path: "/api/users")
+        _ = httpClient.get("/api/users")
         _ = dataLoader.request("/api/users", method: .get)
-        _ = try await self.apiClient.get("/api/users")
-        _ = try await NetworkManager.shared.put("/api/users")
-        _ = try await httpService.patch(path: "/api/users")
+        _ = viewModel.client.get("/api/users")
+      `),
+    ).toEqual([]);
+  });
+
+  it('identifies clients statically, through a protocol, and through local bindings', () => {
+    expect(
+      scan(`
+        _ = try await self.apiClient.get("/api/a")
+        _ = try await NetworkManager.shared.put("/api/b")
+        _ = try await APIClient.shared.delete("/api/c")
+        let svc: APIClient = .shared
+        _ = try await svc.patch(path: "/api/d")
+        func load(using backend: APIClientProtocol) async throws {
+          _ = try await backend.post("/api/e")
+        }
+        _ = try await client?.get("/api/f")
       `),
     ).toEqual([
-      { method: 'GET', path: '/api/users', framework: 'swift-wrapper' },
-      { method: 'PUT', path: '/api/users', framework: 'swift-wrapper' },
-      { method: 'PATCH', path: '/api/users', framework: 'swift-wrapper' },
+      { method: 'GET', path: '/api/a', framework: 'swift-wrapper' },
+      { method: 'PUT', path: '/api/b', framework: 'swift-wrapper' },
+      { method: 'DELETE', path: '/api/c', framework: 'swift-wrapper' },
+      { method: 'PATCH', path: '/api/d', framework: 'swift-wrapper' },
+      { method: 'POST', path: '/api/e', framework: 'swift-wrapper' },
+      { method: 'GET', path: '/api/f', framework: 'swift-wrapper' },
     ]);
+  });
+
+  it('rejects a name the file also binds to a non-client type', () => {
+    const prelude = `final class APIClient { let urlSession = URLSession.shared }
+final class ImageCache {}
+struct A { let client: APIClient }
+struct B { let client: ImageCache }
+`;
+    expect(scan('_ = client.get("/api/users")', prelude)).toEqual([]);
+  });
+
+  it('treats Session as a client only in a file that imports Alamofire', () => {
+    const prelude = 'final class Session {}\nlet session = Session()\n';
+    expect(scan('session.request("/v1/items", method: .post)', prelude)).toEqual([]);
+    expect(
+      scan('session.request("/v1/items", method: .post)', `import Alamofire\n${prelude}`),
+    ).toEqual([{ method: 'POST', path: '/v1/items', framework: 'swift-request' }]);
   });
 
   it('ignores calls whose literal is not a URL path, and non-literal paths', () => {
@@ -186,9 +257,10 @@ describeSwift('Swift HTTP consumer plugin (#1677)', () => {
 
   it('reports the call-site line, not the line of a wrapped path argument', () => {
     const tree = parser.parse(
-      'func a() {}\nfunc b() async throws {\n  _ = try await client.post(\n    path: "/x",\n    body: d\n  )\n}\n',
+      'final class APIClient { let urlSession = URLSession.shared }\nlet client = APIClient()\n' +
+        'func b() async throws {\n  _ = try await client.post(\n    path: "/x",\n    body: d\n  )\n}\n',
     );
-    expect(plugin().scan(tree)[0].line).toBe(3);
+    expect(plugin().scan(tree)[0].line).toBe(4);
   });
 });
 
@@ -198,30 +270,46 @@ describeSwift('HttpRouteExtractor with Swift sources', () => {
     if (dir) fs.rmSync(dir, { recursive: true, force: true });
   });
 
-  it('emits normalized consumer contracts from a .swift file', async () => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-swift-http-'));
-    fs.mkdirSync(path.join(dir, 'Sources'), { recursive: true });
-    fs.writeFileSync(
-      path.join(dir, 'Sources/RelayClient.swift'),
+  it('emits contracts for a client type declared in another file, not for a cache', async () => {
+    const root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-swift-http-'));
+    dir = root;
+    fs.mkdirSync(path.join(root, 'Sources'), { recursive: true });
+    const write = (rel: string, src: string) => fs.writeFileSync(path.join(root, rel), src);
+    // The client type is only known from RelayClient.swift, so Caller.swift's
+    // calls resolve through prepareRepo's repo-wide pass.
+    write(
+      'Sources/RelayClient.swift',
       `import Foundation
 
 enum RelayClient {
-    static func get(path: String) async throws -> Data { Data() }
-    static func post(path: String, body: Data) async throws -> Data { Data() }
+    static func get(path: String) async throws -> Data {
+        try await URLSession.shared.data(from: URL(string: path)!).0
+    }
+    static func post(path: String, body: Data) async throws -> Data { body }
 }
+`,
+    );
+    write(
+      'Sources/ResponseCache.swift',
+      'final class ResponseCache { func get(_ key: String) -> Data? { nil } }\n',
+    );
+    write(
+      'Sources/Caller.swift',
+      `let apiCache = ResponseCache()
 
 func loadCustomer(id: Int) async throws {
     _ = try await RelayClient.get(path: "/api/customers/\\(id)")
     _ = try await RelayClient.post(path: "/api/devices/register", body: Data())
+    _ = apiCache.get("/api/users")
 }
 `,
     );
 
-    const contracts = await new HttpRouteExtractor().extract(null, dir, {
+    const contracts = await new HttpRouteExtractor().extract(null, root, {
       id: 'ios-app',
       path: 'test/ios',
-      repoPath: dir,
-      storagePath: path.join(dir, '.gitnexus'),
+      repoPath: root,
+      storagePath: path.join(root, '.gitnexus'),
     });
     const ids = contracts
       .filter((c) => c.role === 'consumer')
