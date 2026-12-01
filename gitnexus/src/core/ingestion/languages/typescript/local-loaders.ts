@@ -853,6 +853,7 @@ function recordMutableObjectWrite(
   bodies: Map<number, boolean>,
 ): void {
   if (binding.shared) return;
+  if (binding.loop?.text === 'receiver-guard') binding.loop = undefined;
   const left = unwrapWriteTarget(node.childForFieldName('left'));
   const value = propertyValueNode(node.childForFieldName('right') ?? undefined);
   if (
