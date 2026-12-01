@@ -461,7 +461,11 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
         for (const [lang, provider] of SCOPE_RESOLVERS) {
           const primaryFiles = filesByLang.get(lang);
           if (primaryFiles?.length) {
-            yield loadLanguageInputs(lang, provider, primaryFiles.map((file) => file.path));
+            yield loadLanguageInputs(
+              lang,
+              provider,
+              primaryFiles.map((file) => file.path),
+            );
           }
         }
       }
@@ -521,7 +525,9 @@ export const scopeResolutionPhase: PipelinePhase<ScopeResolutionOutput> = {
                 ? undefined
                 : (fp) => {
                     const sourceLanguage = fileLanguage(fp);
-                    return sourceLanguage === null ? undefined : SCOPE_RESOLVERS.get(sourceLanguage);
+                    return sourceLanguage === null
+                      ? undefined
+                      : SCOPE_RESOLVERS.get(sourceLanguage);
                   },
             scopeIndexStorePath: parsedFileStorePath,
             // CFG/PDG emission (#2081 M1) — opt-in; off ⇒ byte-identical graph.

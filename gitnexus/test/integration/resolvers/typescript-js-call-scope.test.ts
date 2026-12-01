@@ -37,7 +37,8 @@ describe('TypeScript calls in a JavaScript import closure', () => {
       export const locals = [confirm, requestAnimationFrame, structuredClone, AbortController, MessageChannel];
       export function jsEntry() { projectGlobalHook(); return tsCall(); }
     `,
-    'flags.js': 'export function readFlag() { return true; } export class ImportedClass { inspect() {} }',
+    'flags.js':
+      'export function readFlag() { return true; } export class ImportedClass { inspect() {} }',
     'runtime.js': 'function projectGlobalHook() {}',
   });
 
@@ -86,6 +87,8 @@ describe('JavaScript calls into a TypeScript module', () => {
       ['runtime.js', 'projectGlobalHook'],
       ['runtime.js', 'tick'],
     ]);
-    expect(callTargets(result(), 'library.ts', 'fromTS')).toEqual([['library.ts', 'projectGlobalHook']]);
+    expect(callTargets(result(), 'library.ts', 'fromTS')).toEqual([
+      ['library.ts', 'projectGlobalHook'],
+    ]);
   });
 });

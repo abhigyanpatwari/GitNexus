@@ -1,7 +1,10 @@
 import { describe, expect, it, vi } from 'vitest';
 import { SupportedLanguages, type ParsedFile } from 'gitnexus-shared';
 import { collectJsFamilyScopeContextPaths } from '../../src/core/ingestion/languages/js-family-scope-context.js';
-import { javascriptProvider, typescriptProvider } from '../../src/core/ingestion/languages/typescript.js';
+import {
+  javascriptProvider,
+  typescriptProvider,
+} from '../../src/core/ingestion/languages/typescript.js';
 
 function parsedFile(filePath: string, ...targets: string[]): ParsedFile {
   return {
