@@ -1,6 +1,7 @@
+import { resolvedLambdaTailName } from './lambda-types.js';
 import type { Callsite, SymbolDefinition } from 'gitnexus-shared';
 
-function acceptsSpread(
+export function acceptsSpread(
   spread: NonNullable<Callsite['spreadArguments']>,
   parameter: NonNullable<SymbolDefinition['variadicParameter']>,
 ): boolean {
@@ -14,10 +15,11 @@ function bindsNamedArguments(def: SymbolDefinition, callsite: Callsite): boolean
   const declared = def.parameterNames;
   if (declared && callsite.namedArguments?.some((name) => !declared.includes(name))) return false;
   const parameter = def.variadicParameter;
+  const trailingName = callsite.hasTrailingLambda
+    ? (parameter?.trailingLambdaName ?? resolvedLambdaTailName(def))
+    : undefined;
   return !parameter?.requiredAfter?.some(
-    (name) =>
-      !callsite.namedArguments?.includes(name) &&
-      !(callsite.hasTrailingLambda && parameter.trailingLambdaName === name),
+    (name) => name !== trailingName && !callsite.namedArguments?.includes(name),
   );
 }
 
