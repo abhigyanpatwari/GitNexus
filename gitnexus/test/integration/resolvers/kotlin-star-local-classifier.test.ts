@@ -39,6 +39,7 @@ fun Secondary(left: Int, right: Int): String = "second:$left:$right"
 fun Spread(vararg values: Int): String = "spread"
 fun Make(size: Int): String = "make:$size"
 fun Assigned(size: Int): String = "assigned:$size"
+fun NestedOnly(size: Int): String = "nested-only:$size"
 `,
     [caller]: `package app
 import factories.*
@@ -105,6 +106,8 @@ fun samParenthesized() = Make({ it })
 fun keepSam() = Make { it }
 fun keepInvoke() = Assigned(9)
 class Host { fun Marker(size: Int): String = "member:$size"; fun useMember() = Marker(10) }
+class NestedHost { fun NestedOnly(size: Int): String = "member:$size" }
+fun nestedMemberDoesNotShadow() = NestedOnly(11)
 `,
     'src/main/kotlin/app/Neighbor.kt': `package app
 interface Other
@@ -128,6 +131,7 @@ interface Other
       ['markerFactory', 'Marker'],
       ['mixedOptional', 'Mixed'],
       ['namedFactory', 'Named'],
+      ['nestedMemberDoesNotShadow', 'NestedOnly'],
       ['primaryOptional', 'Build'],
       ['reboundFactory', 'Rebind'],
       ['samFactory', 'Make'],
