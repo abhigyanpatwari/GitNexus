@@ -1,3 +1,4 @@
+import { linkKotlinLambdaTypes } from './lambda-types.js';
 import { startKotlinClassifierFactories } from './classifier-factories.js';
 import { createJvmPackageSiblingVisibility } from '../jvm/package-siblings.js';
 import { getKotlinPackageFact } from './package-facts.js';
@@ -34,6 +35,7 @@ export const populateKotlinPackageSiblings: typeof kotlinPackageSiblingVisibilit
       if (owners.size > 1) qualified.delete(name);
     }
     Object.assign(indexes, { workspaceFqnBindings: qualified });
+    linkKotlinLambdaTypes(parsedFiles, indexes);
   };
 
 function indexQualifiedClasses(
