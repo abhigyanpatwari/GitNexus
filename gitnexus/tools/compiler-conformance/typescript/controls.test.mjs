@@ -54,6 +54,7 @@ for (const extension of ['js', 'ts']) {
         const type = `Record<string, ${valueType}>`;
         return extension === 'ts' ? `${binding}: ${type}` : `/** @type {${type}} */ ${binding}`;
       }
+      const orderedLocals = { beforeOverwrite: 'let', beforeVarOverwrite: 'var' };
       try {
         writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
         writeFileSync(
@@ -74,13 +75,17 @@ export function lastWrite() {
   local.run = second;
   return local.run();
 }
-export function beforeOverwrite() {
-  ${declare('let local')} = {};
+${Object.entries(orderedLocals)
+  .map(
+    ([name, kind]) => `export function ${name}() {
+  ${declare(`${kind} local`)} = {};
   local.run = first;
   const observed = local.run();
   local.run = second;
   return observed;
-}
+}`,
+  )
+  .join('\n')}
 export function rebound() {
   ${declare('let local')} = {};
   local.run = first;
@@ -134,7 +139,7 @@ export function nonCallable() {
         const expected = [
           'crossFile',
           'lastWrite',
-          'beforeOverwrite',
+          ...Object.keys(orderedLocals),
           'rebound',
           'localShadow',
         ].map((name) => [name, 'provider.' + extension, calls[name]()]);
