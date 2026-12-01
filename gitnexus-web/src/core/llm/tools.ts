@@ -16,6 +16,7 @@ import { z } from 'zod';
 import {
   NODE_TABLES,
   REL_TYPES,
+  escapeCypherString,
   impactEdgePredicate,
   GLOBAL_NAME_FALLBACK_REASON,
   scoreImpactRisk,
@@ -25,7 +26,9 @@ import type {
   EnrichedSearchResult,
   GrepOptions,
   GrepResponse,
+  SearchResponse,
 } from '../../services/backend-client';
+import { debugLog } from '../../lib/debug';
 
 /**
  * Tool names registered by createGraphRAGTools — kept in sync with each tool's `name`
@@ -45,6 +48,9 @@ const validLabel = (label: string): boolean => (NODE_TABLES as readonly string[]
 
 const validRelType = (t: string): boolean => (REL_TYPES as readonly string[]).includes(t);
 
+const withSearchWarning = (output: string, warning?: string): string =>
+  warning ? `Search warning: ${warning}\nResults may be incomplete.\n\n${output}` : output;
+
 /**
  * Backend query interface for Graph RAG tools.
  * All queries go through the backend HTTP API.
@@ -54,7 +60,7 @@ export interface GraphRAGBackend {
   search: (
     query: string,
     opts?: { limit?: number; mode?: 'hybrid' | 'semantic' | 'bm25'; enrich?: boolean },
-  ) => Promise<EnrichedSearchResult[]>;
+  ) => Promise<SearchResponse>;
   grep: (pattern: string, limit?: number, opts?: GrepOptions) => Promise<GrepResponse>;
   readFile: (filePath: string) => Promise<string>;
 }
@@ -87,14 +93,21 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
 
       // Step 1: Enriched search via backend (connections, cluster, processes pre-joined)
       let searchResults: EnrichedSearchResult[];
+      let warning: string | undefined;
       try {
-        searchResults = await backendSearch(query, { limit: k, enrich: true });
+        ({ results: searchResults, warning } = await backendSearch(query, {
+          limit: k,
+          enrich: true,
+        }));
       } catch {
         return 'Search is not available. Please load a repository first.';
       }
 
       if (searchResults.length === 0) {
-        return `No code found matching "${query}". Try different terms or use grep for exact patterns.`;
+        return withSearchWarning(
+          `No code found matching "${query}". Try different terms or use grep for exact patterns.`,
+          warning,
+        );
       }
 
       type ProcessInfo = { id: string; label: string; step?: number; stepCount?: number };
@@ -168,7 +181,10 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
       };
 
       if (!shouldGroup) {
-        return `Found ${searchResults.length} matches:\n\n${results.map((r) => formatResult(r)).join('\n\n')}`;
+        return withSearchWarning(
+          `Found ${searchResults.length} matches:\n\n${results.map((r) => formatResult(r)).join('\n\n')}`,
+          warning,
+        );
       }
 
       // Group by process (or "No process")
@@ -225,7 +241,7 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
         lines.push('');
       }
 
-      return lines.join('\n').trim();
+      return withSearchWarning(lines.join('\n').trim(), warning);
     },
     {
       name: 'search',
@@ -264,9 +280,15 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
           }
           // Route to backend semantic search instead of embedding locally
           try {
-            const semanticResults = await backendSearch(query, { limit: 10, mode: 'semantic' });
+            const { results: semanticResults, warning } = await backendSearch(query, {
+              limit: 10,
+              mode: 'semantic',
+            });
             if (semanticResults.length === 0) {
-              return 'Semantic search returned no results. Embeddings may not be generated yet.';
+              return withSearchWarning(
+                'Semantic search returned no results. Embeddings may not be generated yet.',
+                warning,
+              );
             }
             const formatted = semanticResults
               .map(
@@ -274,7 +296,10 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
                   `[${i + 1}] ${r.label || 'File'}: ${r.name || r.filePath?.split('/').pop() || '?'} (score: ${(r.score ?? 0).toFixed(3)})\n    File: ${r.filePath || 'n/a'}`,
               )
               .join('\n');
-            return `Semantic search for "${query}" (${semanticResults.length} results):\n\n${formatted}`;
+            return withSearchWarning(
+              `Semantic search for "${query}" (${semanticResults.length} results):\n\n${formatted}`,
+              warning,
+            );
           } catch {
             return 'Semantic search not available. Embeddings may not be generated. Use a non-vector Cypher query instead.';
           }
@@ -584,7 +609,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       target: string;
       type?: 'symbol' | 'cluster' | 'process' | null;
     }) => {
-      const safeTarget = target.replace(/'/g, "''");
+      const safeTarget = escapeCypherString(target);
       let resolvedType = type ?? null;
       let processRow: any | null = null;
       let communityRow: any | null = null;
@@ -646,13 +671,13 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         const stepCount = getRowValue(processRow, 3, 'stepCount');
 
         const stepsQuery = `
-          MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process {id: '${pid.replace(/'/g, "''")}'})
+          MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process {id: '${escapeCypherString(pid)}'})
           RETURN s.name AS name, s.filePath AS filePath, r.step AS step
           ORDER BY r.step
         `;
         const clustersQuery = `
           MATCH (c:Community)<-[:CodeRelation {type: 'MEMBER_OF'}]-(s)
-          MATCH (s)-[:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process {id: '${pid.replace(/'/g, "''")}'})
+          MATCH (s)-[:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process {id: '${escapeCypherString(pid)}'})
           RETURN DISTINCT c.id AS id, c.label AS label, c.description AS description
           ORDER BY c.label
           LIMIT 20
@@ -697,12 +722,12 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         const description = getRowValue(communityRow, 4, 'description');
 
         const membersQuery = `
-          MATCH (c:Community {id: '${cid.replace(/'/g, "''")}'})<-[:CodeRelation {type: 'MEMBER_OF'}]-(m)
+          MATCH (c:Community {id: '${escapeCypherString(cid)}'})<-[:CodeRelation {type: 'MEMBER_OF'}]-(m)
           RETURN m.name AS name, m.filePath AS filePath, label(m) AS nodeType
           LIMIT 50
         `;
         const processesQuery = `
-          MATCH (c:Community {id: '${cid.replace(/'/g, "''")}'})<-[:CodeRelation {type: 'MEMBER_OF'}]-(s)
+          MATCH (c:Community {id: '${escapeCypherString(cid)}'})<-[:CodeRelation {type: 'MEMBER_OF'}]-(s)
           MATCH (s)-[:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
           RETURN DISTINCT p.id AS id, p.label AS label, p.stepCount AS stepCount
           ORDER BY p.stepCount DESC
@@ -752,19 +777,19 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         }
 
         const clusterQuery = `
-          MATCH (n:${nodeType} {id: '${String(nodeId).replace(/'/g, "''")}'})
+          MATCH (n:${nodeType} {id: '${escapeCypherString(String(nodeId))}'})
           MATCH (n)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
           RETURN c.label AS label, c.description AS description
           LIMIT 1
         `;
         const processQuery = `
-          MATCH (n:${nodeType} {id: '${String(nodeId).replace(/'/g, "''")}'})
+          MATCH (n:${nodeType} {id: '${escapeCypherString(String(nodeId))}'})
           MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
           RETURN p.label AS label, r.step AS step, p.stepCount AS stepCount
           ORDER BY r.step
         `;
         const connectionsQuery = `
-          MATCH (n:${nodeType} {id: '${String(nodeId).replace(/'/g, "''")}'})
+          MATCH (n:${nodeType} {id: '${escapeCypherString(String(nodeId))}'})
           OPTIONAL MATCH (n)-[r1:CodeRelation]->(dst)
           OPTIONAL MATCH (src)-[r2:CodeRelation]->(n)
           RETURN 
@@ -888,7 +913,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       if (activeRelTypes.length === 0) {
         return `No valid relation types provided. Valid types: ${(REL_TYPES as readonly string[]).join(', ')}`;
       }
-      const relTypeFilter = activeRelTypes.map((t) => `'${t.replace(/'/g, "''")}'`).join(', ');
+      const relTypeFilter = activeRelTypes.map((t) => `'${escapeCypherString(t)}'`).join(', ');
 
       const directionLabel =
         direction === 'upstream'
@@ -898,7 +923,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       // Try to find the target node first
       // If target contains '/', search by filePath; otherwise by name
       const isPathQuery = target.includes('/');
-      const escapedTarget = target.replace(/'/g, "''");
+      const escapedTarget = escapeCypherString(target);
 
       const findTargetQuery = isPathQuery
         ? `
@@ -984,11 +1009,10 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       const targetType = Array.isArray(targetNode) ? targetNode[1] : targetNode.nodeType;
       const targetFilePath = Array.isArray(targetNode) ? targetNode[2] : targetNode.filePath;
 
-      if (import.meta.env.DEV) {
-        console.log(
-          `🎯 Impact: Found target "${target}" → id=${targetId}, type=${targetType}, filePath=${targetFilePath}`,
-        );
-      }
+      debugLog(
+        'impact',
+        `found target "${target}" -> id=${targetId}, type=${targetType}, filePath=${targetFilePath}`,
+      );
 
       // No more multipleMatchWarning needed - we either disambiguated or returned early
       const multipleMatchWarning = '';
@@ -1015,7 +1039,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           ? isFileTarget
             ? `
             MATCH (affected)-[r:CodeRelation]->(callee)
-            WHERE callee.filePath = '${(targetFilePath || target).replace(/'/g, "''")}'
+            WHERE callee.filePath = '${escapeCypherString(targetFilePath || target)}'
               AND r.type IN [${relTypeFilter}]
               AND affected.filePath <> callee.filePath
               AND ${edgeConfidence('r')}
@@ -1032,7 +1056,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
             LIMIT ${depthRowLimits[0] + 1}
           `
             : `
-            MATCH (target {id: '${targetId.replace(/'/g, "''")}'})
+            MATCH (target {id: '${escapeCypherString(targetId)}'})
             MATCH (affected)-[r:CodeRelation]->(target)
             WHERE r.type IN [${relTypeFilter}]
               AND ${edgeConfidence('r')}
@@ -1051,7 +1075,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           : isFileTarget
             ? `
             MATCH (caller)-[r:CodeRelation]->(affected)
-            WHERE caller.filePath = '${(targetFilePath || target).replace(/'/g, "''")}'
+            WHERE caller.filePath = '${escapeCypherString(targetFilePath || target)}'
               AND r.type IN [${relTypeFilter}]
               AND caller.filePath <> affected.filePath
               AND ${edgeConfidence('r')}
@@ -1068,7 +1092,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
             LIMIT ${depthRowLimits[0] + 1}
           `
             : `
-            MATCH (target {id: '${targetId.replace(/'/g, "''")}'})
+            MATCH (target {id: '${escapeCypherString(targetId)}'})
             MATCH (target)-[r:CodeRelation]->(affected)
             WHERE r.type IN [${relTypeFilter}]
               AND ${edgeConfidence('r')}
@@ -1084,9 +1108,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
               r.reason AS reason
             LIMIT ${depthRowLimits[0] + 1}
           `;
-      if (import.meta.env.DEV) {
-        console.log(`🔍 Impact d=1 query:\n${d1Query}`);
-      }
+      debugLog('impact', `d=1 query:\n${d1Query}`);
       depthQueries.push(executeQuery(d1Query));
 
       // Depth 2 query - 2 hops
@@ -1094,7 +1116,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         const d2Query =
           direction === 'upstream'
             ? `
-            MATCH (target {id: '${targetId.replace(/'/g, "''")}'})
+            MATCH (target {id: '${escapeCypherString(targetId)}'})
             MATCH (a)-[r1:CodeRelation]->(target)
             MATCH (affected)-[r2:CodeRelation]->(a)
             WHERE r1.type IN [${relTypeFilter}] AND r2.type IN [${relTypeFilter}]
@@ -1114,7 +1136,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
             LIMIT ${depthRowLimits[1] + 1}
           `
             : `
-            MATCH (target {id: '${targetId.replace(/'/g, "''")}'})
+            MATCH (target {id: '${escapeCypherString(targetId)}'})
             MATCH (target)-[r1:CodeRelation]->(a)
             MATCH (a)-[r2:CodeRelation]->(affected)
             WHERE r1.type IN [${relTypeFilter}] AND r2.type IN [${relTypeFilter}]
@@ -1141,7 +1163,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
         const d3Query =
           direction === 'upstream'
             ? `
-            MATCH (target {id: '${targetId.replace(/'/g, "''")}'})
+            MATCH (target {id: '${escapeCypherString(targetId)}'})
             MATCH (a)-[r1:CodeRelation]->(target)
             MATCH (b)-[r2:CodeRelation]->(a)
             MATCH (affected)-[r3:CodeRelation]->(b)
@@ -1163,7 +1185,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
             LIMIT ${depthRowLimits[2] + 1}
           `
             : `
-            MATCH (target {id: '${targetId.replace(/'/g, "''")}'})
+            MATCH (target {id: '${escapeCypherString(targetId)}'})
             MATCH (target)-[r1:CodeRelation]->(a)
             MATCH (a)-[r2:CodeRelation]->(b)
             MATCH (b)-[r3:CodeRelation]->(affected)
@@ -1327,7 +1349,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
       // Affected processes and clusters
       const maxIdsForContext = 500;
       const trimmedIds = allNodeIds.slice(0, maxIdsForContext);
-      const idList = trimmedIds.map((id) => `'${id.replace(/'/g, "''")}'`).join(', ');
+      const idList = trimmedIds.map((id) => `'${escapeCypherString(id)}'`).join(', ');
       let affectedProcesses: Array<{
         label: string;
         hits: number;
@@ -1354,7 +1376,7 @@ MATCH (n:Function {id: emb.nodeId}) RETURN n`,
           ORDER BY hits DESC
           LIMIT 20
         `;
-        const directIdList = depth1.map((n) => `'${n.id.replace(/'/g, "''")}'`).join(', ');
+        const directIdList = depth1.map((n) => `'${escapeCypherString(n.id)}'`).join(', ');
         const directClusterQuery =
           depth1.length > 0
             ? `

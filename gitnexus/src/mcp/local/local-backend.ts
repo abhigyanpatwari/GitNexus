@@ -6,6 +6,10 @@
  * LadybugDB connections are opened lazily per repo on first query.
  */
 
+import {
+  resolveDetectChangesScope,
+  type DetectChangesSelection,
+} from '../../core/detect-changes-scope.js';
 import { resolveGraphPath } from '../../storage/shared-store.js';
 import { BRANCHES_DIR, branchSlug } from '../../storage/branch-index.js';
 import { mapPool } from '../../storage/map-pool.js';
@@ -1251,8 +1255,52 @@ async function callableValueReferenceBoundaries(
   };
 }
 
+export function reindexCheckoutKey(value: string): string {
+  const canonical = canonicalizePath(value);
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
+type ReindexSortRow = { entry: DiscoveredRegistryEntry; key: Buffer };
+
+function groupReindexPathBytes(rows: ReindexSortRow[], offset: number) {
+  const buckets = new Map<number, ReindexSortRow[]>();
+  for (const row of rows) {
+    const digit = row.key[offset] ?? -1;
+    const bucket = buckets.get(digit);
+    if (bucket) bucket.push(row);
+    else buckets.set(digit, [row]);
+  }
+  return buckets;
+}
+
+// Big-endian UTF-16 bytes preserve JavaScript's path order, including surrogate
+// pairs, without repeatedly comparing whole paths to assign registry IDs.
+function orderReindexRegistrations(entries: DiscoveredRegistryEntry[]): DiscoveredRegistryEntry[] {
+  const keyed = entries.map<ReindexSortRow>((entry) => ({
+    entry,
+    key: Buffer.from(path.resolve(entry.path), 'utf16le').swap16(),
+  }));
+  const ordered: DiscoveredRegistryEntry[] = [];
+  const stack = [{ rows: keyed, byte: 0 }];
+  while (stack.length) {
+    const { rows, byte } = stack.pop()!;
+    if (rows.length < 2 || byte < 0) {
+      for (const row of rows) ordered.push(row.entry);
+      continue;
+    }
+    const buckets = groupReindexPathBytes(rows, byte);
+    // At most 256 byte values and one end marker. Pop the smallest first.
+    for (const digit of [...buckets.keys()].sort((a, b) => b - a)) {
+      stack.push({ rows: buckets.get(digit)!, byte: digit < 0 ? -1 : byte + 1 });
+    }
+  }
+  return ordered;
+}
+
 /** Per-call extras the MCP server hands to {@link LocalBackend.callTool}. */
 export interface McpToolCallContext {
+  /** The validated, request-scoped list used by the eval server to select this checkout. */
+  reindexTargets?: ReadonlyArray<Pick<RepoListing, 'name' | 'path'>>;
   /** `refresh_index` progress, as the analyze worker reports it (percent 0-100). */
   onProgress?: (percent: number, message: string) => void;
 }
@@ -1403,6 +1451,11 @@ interface ProcessRow {
 }
 
 export function buildDetectChangesDiffArgs(scope: string, baseRef?: string): string[] | null {
+  const selection = resolveDetectChangesScope(scope, baseRef);
+  return 'error' in selection ? null : detectChangesDiffArgs(selection);
+}
+
+function detectChangesDiffArgs(selection: DetectChangesSelection): string[] {
   // The prefix flags pin the `a/` + `b/` forms `parseDiffHunks` matches on.
   // Without them git honours the user's config: `diff.noprefix` emits
   // `+++ file` and `diff.mnemonicPrefix` emits `+++ w/file`, either of which
@@ -1425,18 +1478,16 @@ export function buildDetectChangesDiffArgs(scope: string, baseRef?: string): str
     '--color=never',
     '--src-prefix=a/',
     '--dst-prefix=b/',
+    '--inter-hunk-context=0',
   ];
-  switch (scope) {
+  switch (selection.scope) {
     case 'staged':
       return [...args, '--staged', '-U0'];
     case 'all':
       return [...args, 'HEAD', '-U0'];
     case 'compare':
-      return typeof baseRef === 'string' && baseRef.length > 0 && !baseRef.startsWith('-')
-        ? [...args, '-U0', '--end-of-options', baseRef, '--']
-        : null;
+      return [...args, '-U0', '--end-of-options', selection.baseRef, '--'];
     case 'unstaged':
-    default:
       return [...args, '-U0'];
   }
 }
@@ -2157,6 +2208,7 @@ export class LocalBackend {
    */
   private async refreshRepos(
     discovery?: DiscoveryMetadataCache,
+    reindexOrder = false,
   ): Promise<Map<string, DiscoveryHandle>> {
     const sequence = ++this.registryRefreshSequence;
     const entries: DiscoveredRegistryEntry[] = discovery
@@ -2183,11 +2235,13 @@ export class LocalBackend {
     // each path-derived suffix become a pure function of the resolved-path set,
     // not of iteration order, so a memorized id can't drift to a different
     // clone after a registry reorder (#2067 follow-up).
-    const ordered = [...entries].sort((a, b) => {
-      const ra = path.resolve(a.path);
-      const rb = path.resolve(b.path);
-      return ra < rb ? -1 : ra > rb ? 1 : 0;
-    });
+    const ordered = reindexOrder
+      ? orderReindexRegistrations(entries)
+      : [...entries].sort((a, b) => {
+          const ra = path.resolve(a.path);
+          const rb = path.resolve(b.path);
+          return ra < rb ? -1 : ra > rb ? 1 : 0;
+        });
 
     for (const entry of ordered) {
       // path.resolve (not canonicalizePath) matches the pre-#2054 collision
@@ -2375,7 +2429,11 @@ export class LocalBackend {
   async selectToolRepository(
     repoParam?: string,
     branch?: string,
-    options: { allowCwdDefault?: boolean; refreshRegistry?: boolean } = {},
+    options: {
+      allowCwdDefault?: boolean;
+      refreshRegistry?: boolean;
+      reindexTargets?: McpToolCallContext['reindexTargets'];
+    } = {},
   ): Promise<RepoHandle> {
     const allowCwdDefault = options.allowCwdDefault === true;
     const mayRefresh = options.refreshRegistry !== false;
@@ -2389,9 +2447,14 @@ export class LocalBackend {
       refreshed = true;
     }
 
+    const lookup = options.reindexTargets
+      ? this.reindexLookups.get(options.reindexTargets)
+      : undefined;
     let result: RepoHandle | null;
     try {
-      result = this.resolveRepoFromCache(repoParam, allowCwdDefault);
+      const fromReindex =
+        repoParam && lookup?.snapshot === this.repos ? lookup.resolve(repoParam) : undefined;
+      result = fromReindex ?? this.resolveRepoFromCache(repoParam, allowCwdDefault);
     } catch (err) {
       if (!(err instanceof RegistryAmbiguousTargetError)) throw err;
       if (!mayRefresh || refreshed) throw err;
@@ -2417,7 +2480,10 @@ export class LocalBackend {
       // (repo, cwd) pair on stderr. We do not fail or refuse to
       // serve — the index is still the best answer we have — but
       // the operator/agent has to know the answer may be stale.
-      this.maybeWarnSiblingDrift(result).catch(() => {
+      this.maybeWarnSiblingDrift(
+        result,
+        lookup?.snapshot === this.repos ? lookup.cwdMatches : undefined,
+      ).catch(() => {
         /* best-effort; never throw from resolveRepo */
       });
       const repo = { ...(await this.applyBranchScope(this.followSharedGraph(result), branch)) };
@@ -2888,6 +2954,42 @@ export class LocalBackend {
     return (await this.discoverRepos(visible)).repositories;
   }
 
+  // Only arrays issued by this backend can identify a registry snapshot.
+  private readonly reindexLookups = new WeakMap<
+    NonNullable<McpToolCallContext['reindexTargets']>,
+    {
+      snapshot: Map<string, DiscoveryHandle>;
+      resolve: (checkout: string) => RepoHandle | undefined;
+      cwdMatches: Map<string, ReturnType<typeof checkCwdMatch>>;
+    }
+  >();
+
+  /** Refresh routing before selecting a checkout, without formatting display-only sibling lists. */
+  async listReindexTargets(): Promise<Array<Pick<RepoListing, 'name' | 'path'>>> {
+    const snapshot = await this.refreshRepos(this.discoveryMetadata, true);
+    const targets = Array.from(snapshot.values(), ({ name, repoPath }) => ({
+      name,
+      path: repoPath,
+    }));
+    let byPath: Map<string, RepoHandle> | undefined;
+    this.reindexLookups.set(targets, {
+      snapshot,
+      cwdMatches: new Map(),
+      resolve: (checkout) => {
+        if (!path.isAbsolute(checkout)) return undefined;
+        if (!byPath) {
+          byPath = new Map();
+          for (const handle of snapshot.values()) {
+            const key = reindexCheckoutKey(handle.repoPath);
+            if (!byPath.has(key)) byPath.set(key, handle);
+          }
+        }
+        return byPath.get(reindexCheckoutKey(checkout));
+      },
+    });
+    return targets;
+  }
+
   private async discoverRepos(
     visible?: (repoPath: string) => boolean,
     page?: { limit: number; offset: number },
@@ -3040,7 +3142,10 @@ export class LocalBackend {
    * result is cached so subsequent `resolveRepo()` calls don't
    * re-shell-out to git.
    */
-  private async maybeWarnSiblingDrift(handle: RepoHandle): Promise<void> {
+  private async maybeWarnSiblingDrift(
+    handle: RepoHandle,
+    cwdMatches?: Map<string, ReturnType<typeof checkCwdMatch>>,
+  ): Promise<void> {
     if (!handle.remoteUrl) return;
     let cwd: string;
     try {
@@ -3056,7 +3161,12 @@ export class LocalBackend {
     const cacheKey = `${handle.id}|${cwd}`;
     if (this.warnedSiblingDrift.has(cacheKey)) return;
 
-    const match = await checkCwdMatch(cwd);
+    let pending = cwdMatches?.get(cwd);
+    if (!pending) {
+      pending = checkCwdMatch(cwd);
+      cwdMatches?.set(cwd, pending);
+    }
+    const match = await pending;
     if (
       match.match !== 'sibling-by-remote' ||
       !match.entry ||
@@ -3261,6 +3371,7 @@ export class LocalBackend {
       p.repo as string | undefined,
       p.branch as string | undefined,
       {
+        reindexTargets: method === MCP_REFRESH_TOOL ? context.reindexTargets : undefined,
         allowCwdDefault:
           method === MCP_REFRESH_TOOL
             ? false
@@ -3318,7 +3429,8 @@ export class LocalBackend {
       case 'grep':
         return this.withToolStaleness(repo, await this.grep(repo, p));
       case MCP_REFRESH_TOOL:
-        return this.refreshIndex(repo, p, context);
+        // The long-running worker needs only the progress callback, not the selection snapshot.
+        return this.refreshIndex(repo, p, { onProgress: context.onProgress });
       default:
         throw new Error(`Unknown tool: ${method}`);
     }
@@ -6987,20 +7099,13 @@ export class LocalBackend {
       worktree?: string;
     },
   ): Promise<any> {
+    const selection = resolveDetectChangesScope(params.scope, params.base_ref);
+    if ('error' in selection) return selection;
     await this.ensureInitialized(repo);
 
-    const scope = params.scope || 'unstaged';
     const { execFileSync } = await import('child_process');
-
-    // Ignore CR-only EOL differences, while preserving meaningful whitespace changes.
-    // execFileSync receives an argv array, so refs never pass through a shell.
-    const diffArgs = buildDetectChangesDiffArgs(scope, params.base_ref);
-    if (!diffArgs)
-      return {
-        error: params.base_ref
-          ? 'base_ref must be a Git revision for "compare" scope'
-          : 'base_ref is required for "compare" scope',
-      };
+    // Ignore CR-only EOL differences without involving a shell.
+    const diffArgs = detectChangesDiffArgs(selection);
 
     let diffOutput: string;
     let diffCwd: string;
@@ -7331,7 +7436,7 @@ export class LocalBackend {
           await import('../../core/analysis/call-compatibility.js');
         keywordCheck = await checkCallCompatibility(
           repo.lbugPath,
-          { directory: diffCwd, scope, base: params.base_ref, files: fileDiffs },
+          { directory: diffCwd, scope: selection.scope, base: params.base_ref, files: fileDiffs },
           targetsByChecker,
           logQueryError,
           unavailable?.reason,
@@ -7876,19 +7981,31 @@ export class LocalBackend {
       };
     }
 
+    const depthLimited = frontier.length > 0 && reachedDepth === maxDepth;
+    let suggestion: string;
+    if (truncated) {
+      suggestion =
+        'Search was truncated at a traversal cap before exhausting the graph — a path ' +
+        'may still exist. Narrow the search (a lower --depth, or trace from a more ' +
+        'specific symbol), or use gitnexus context <symbol> to inspect connections.';
+    } else if (depthLimited) {
+      suggestion =
+        `No path found within the depth limit of ${maxDepth}. Longer paths were not searched. ` +
+        'Use gitnexus context on the furthest symbol to inspect its connections.';
+    } else {
+      suggestion =
+        'No directed path found. The call chain likely breaks at dynamic dispatch, ' +
+        'reflection, or an external API boundary. Try gitnexus context <symbol> to see ' +
+        "both symbols' connections, or check if an interface/abstraction bridges them.";
+    }
+
     return {
       status: 'no_path',
       from: { name: fromSym.name, filePath: fromSym.filePath, startLine: fromSym.startLine },
       to: { name: toSym.name, filePath: toSym.filePath, startLine: toSym.startLine },
       furthest: lastReached ? { ...lastReached, depth: reachedDepth } : null,
-      ...(truncated ? { truncated: true } : {}),
-      suggestion: truncated
-        ? 'Search was truncated at a traversal cap before exhausting the graph — a path ' +
-          'may still exist. Narrow the search (a lower --depth, or trace from a more ' +
-          'specific symbol), or use gitnexus context <symbol> to inspect connections.'
-        : 'No directed path found. The call chain likely breaks at dynamic dispatch, ' +
-          'reflection, or an external API boundary. Try gitnexus context <symbol> to see ' +
-          "both symbols' connections, or check if an interface/abstraction bridges them.",
+      ...(truncated || depthLimited ? { truncated: true } : {}),
+      suggestion,
     };
   }
 

@@ -23,7 +23,7 @@ import {
 } from '../../storage/storage-resolver.js';
 import { BRANCHES_DIR, branchSlug } from '../../storage/branch-index.js';
 import { getCurrentBranch } from '../../storage/git.js';
-import { escapeCypherString } from '../lbug/cypher-escape.js';
+import { escapeCypherString } from 'gitnexus-shared';
 
 /**
  * Find the best matching repo for a given working directory.
