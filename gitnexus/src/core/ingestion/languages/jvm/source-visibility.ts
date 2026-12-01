@@ -29,12 +29,14 @@ const platformChildren: Record<string, readonly string[]> = {
   mingw: ['mingwX64'],
 };
 const sourceSetParents = new Map<string, readonly string[]>([
+  ['main', []],
+  ['test', ['main']],
   ['commonMain', []],
   ['commonTest', ['commonMain']],
   ['jvmMain', ['commonMain']],
   ['jvmTest', ['jvmMain', 'commonTest']],
   ['androidMain', ['commonMain']],
-  ['androidTest', ['androidMain', 'commonTest']],
+  ['androidTest', ['main', 'androidMain', 'commonTest']],
   ['androidDebug', ['androidMain']],
   ['androidRelease', ['androidMain']],
   ['androidUnitTest', ['androidMain', 'commonTest']],
