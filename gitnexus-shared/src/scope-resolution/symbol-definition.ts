@@ -62,6 +62,10 @@ export interface TypeParameter {
 export interface SymbolDefinition {
   /** Exact identifier capture, when the provider supplied a source name. */
   readonly nameRange?: Range;
+  /** A constant object or array literal evaluated afresh at this declaration. */
+  readonly freshObject?: true;
+  /** Innermost loop whose iterations allocate this fresh object. */
+  readonly freshObjectLoop?: Range;
   /** Full declaration capture, retained to validate persisted graph ranges. */
   readonly declarationRange?: Range;
   nodeId: string;
