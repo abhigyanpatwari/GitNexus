@@ -188,8 +188,9 @@ converging on the routes phase's `(method, url)` registry:
 | Filesystem convention | path → URL, no parsing | Next.js `app/`, Expo, PHP |
 | Single-file framework route | `isRouteFile` + worker extraction | Laravel `routes/*.php` |
 | Cross-file framework route | `discoverRootRouteFiles` + `extractRoutes` | Django `urlpatterns` |
-| AST-level route in a normal file | `extractDecoratorRoutes` | Spring, FastAPI, NestJS (`@Controller` + `@Get`/`@Post`/…, including the handlers a controller inherits from a base class declared in the same file; URLs are controller-relative — `setGlobalPrefix` and URI versioning live in the bootstrap file and are not applied), **JS/TS dispatch guards and static data route tables** |
+| AST-level route in a normal file | `extractDecoratorRoutes` | Spring, FastAPI, NestJS (`@Controller` + `@Get`/`@Post`/…, including the handlers a controller inherits from a base class declared in the same file; URLs are controller-relative at this step — a global prefix is joined across files, and URI versioning and `RouterModule` paths are not applied), **JS/TS dispatch guards and static data route tables** |
 | Cross-file AST route facts | `extractRouteFacts` + `resolveRouteFacts` | Express apps/routers and their mount paths; directly proven Hono registrations; the handlers a NestJS controller inherits from a base class imported from another file |
+| Cross-file mount of routes a file already emitted | `extractRouteFacts` + `resolveRouteMounts` | The global prefix of a NestJS application, joined to the controllers its root module reaches |
 
 The AST-level route hook is the one whose name undersells it. A route is DECLARED by a
 decorator, but it can also be **inferred** from a raw `node:http` server's own
@@ -219,6 +220,18 @@ Express `app.use(path, middleware)` does not itself create a Route node. When
 both receivers are proven Express instances, mounting a router joins the literal
 prefix to its registered paths before handler selection. Nested and repeated
 mounts, literal path arrays, and middleware arrays share this composition.
+
+A NestJS `app.setGlobalPrefix()` joins its literal prefix to the routes of the
+controllers the application's root module reaches through `@Module()` lists,
+except the routes a literal `exclude` entry names. The prefix is read in one
+shape only: a single call, written as a statement of the block that declares
+the binding `await NestFactory.create()` initializes. A prefix held in a
+constant, a call under a condition or in a helper the application is handed
+to, `enableVersioning()` and `RouterModule` paths leave every route of that
+application at its controller-relative URL, which is where all NestJS routes
+were before. A route the prefix moved still matches a consumer written against
+that URL, for a client that holds the prefix in its base URL, unless another
+route is served there.
 
 Express receiver facts reuse the existing AST and `ParsedFile` lexical identities.
 They follow explicit ESM/CommonJS imports and exports through the configured

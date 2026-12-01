@@ -762,6 +762,23 @@ interface LanguageProviderConfig {
     },
   ) => ExtractedDecoratorRoute[];
 
+  /** Say where routes a file already emitted are served, when only all files
+   * together establish it: a prefix the application sets in another file.
+   *
+   * Called after {@link resolveRouteFacts}, with the same `files` array, so a
+   * provider can share between the two what it builds from the facts. Returns
+   * `undefined` when the project re-mounts nothing. Otherwise the returned
+   * function answers, for one decorator route of those files, the routes it
+   * becomes: itself, a copy under another prefix, or one copy per mount. It is
+   * asked about every such route, the resolved ones included, and returns the
+   * routes it does not own unchanged. */
+  readonly resolveRouteMounts?: (
+    files: readonly { filePath: string; facts: unknown }[],
+    context: {
+      resolveImportTargets: (fromFile: string, moduleSpecifier: string) => readonly string[];
+    },
+  ) => ((route: ExtractedDecoratorRoute) => readonly ExtractedDecoratorRoute[]) | undefined;
+
   /** URL-bearing call candidates from the existing AST, before wrapper names
    * are known across files. Routes selects known wrappers after parsing. */
   readonly extractFetchWrapperCalls?: (

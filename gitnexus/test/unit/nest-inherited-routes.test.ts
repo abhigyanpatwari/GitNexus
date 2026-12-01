@@ -12,7 +12,6 @@
  * does not parse — pin what the join does with input it cannot prove.
  */
 import { describe, expect, it, vi } from 'vitest';
-import path from 'node:path';
 import Parser from 'tree-sitter';
 import TypeScript from 'tree-sitter-typescript';
 import JavaScript from 'tree-sitter-javascript';
@@ -28,6 +27,7 @@ import {
 } from '../../src/core/ingestion/languages/typescript/nest.js';
 import { resolveNestInheritedRoutes } from '../../src/core/ingestion/route-extractors/nest-inherited-routes.js';
 import { normalizeExtractedRoutePath } from '../../src/core/ingestion/route-extractors/route-path.js';
+import { resolverFor } from '../helpers/relative-import-resolver.js';
 
 type Sources = Record<string, string>;
 
@@ -54,17 +54,6 @@ function factsOf(filePath: string, source: string) {
   const { tree, parsedImports } = parse(filePath, source);
   return extractNestInheritanceFacts(tree, filePath, parsedImports);
 }
-
-/** Relative specifiers only, as a file, a `.ts`/`.js` file or a directory index. */
-const resolverFor =
-  (sources: Sources) =>
-  (fromFile: string, specifier: string): string[] => {
-    if (!specifier.startsWith('.')) return [];
-    const base = path.posix.join(path.posix.dirname(fromFile), specifier);
-    return Object.keys(sources).filter((file) =>
-      [base, `${base}.ts`, `${base}.js`, `${base}/index.ts`].includes(file),
-    );
-  };
 
 function inherited(sources: Sources, resolveImportTargets = resolverFor(sources)) {
   const files = Object.entries(sources).flatMap(([filePath, source]) => {
@@ -1487,6 +1476,7 @@ export class Alpha { @Get('ping') ping() {} } export class Beta { @Get('ping') p
             name: 'XController',
             exportedAs: ['XController'],
             base: { local: 'Local' },
+            controllerPrefix: 'x',
             names: ['own'],
             routes: [
               {
@@ -1563,6 +1553,7 @@ export class Alpha { @Get('ping') ping() {} } export class Beta { @Get('ping') p
           {
             exportedAs: ['default'],
             base: { source: './base', name: 'Base' },
+            controllerPrefix: 'x',
             names: ['own'],
             routes: [
               {
