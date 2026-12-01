@@ -256,7 +256,7 @@ function constructedType(value: SyntaxNode | null): string | undefined {
     (child) =>
       child.type === 'type_arguments' && !child.namedChildren.some((argument) => !argument.isExtra),
   );
-  return diamond ? undefined : type.text;
+  return diamond ? undefined : javaTypeTextWithoutTrivia(type);
 }
 
 function modifiers(node: SyntaxNode): string[] {

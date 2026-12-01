@@ -124,6 +124,20 @@ describe('Java lossless overload argument facts', () => {
     });
   }
 
+  it('drops comments from the type a var local takes', () => {
+    const facts = capture(`class A { void run() {
+      var box = new Box</* note */ String>();
+      var item = new Outer./* note */Item();
+      use(box, item);
+    } }`);
+    const spellings = facts.calls
+      .find((call) => call.name === 'use')!
+      .arguments.map((argument) =>
+        argument.kind === 'typed' ? argument.spelling.replaceAll(/\s+/g, '') : argument.kind,
+      );
+    assert.deepEqual(spellings, ['Box<String>', 'Outer.Item']);
+  });
+
   it('keeps var locals inside their own scope', () => {
     const facts = capture(`class A {
       Long value;
