@@ -484,6 +484,34 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
     expect(list(declares(source).anyOps)).toEqual(ops);
   });
 
+  it.each([
+    ['public struct Box {}\npublic func + (l: Int, r: Int) -> Box { Box() }', ['+']],
+    ['public struct Vec {\n    public static func + (l: Vec, r: Vec) -> Vec { l }\n}', []],
+    ['public struct Vec {\n    public static func - (l: Vec, r: Vec) -> Self? { nil }\n}', []],
+    ['public func + <T>(l: [T], r: [T]) -> [T] { l }', []],
+    ['public struct Vec {\n    public static func == (l: Vec, r: Vec) -> Bool { true }\n}', []],
+    ['public struct Vec {\n    public static func += (l: inout Vec, r: Vec) {}\n}', []],
+  ])('lists the overloads of `%s` that return another type', (source, ops) => {
+    expect(list(declares(source).retypeOps)).toEqual(ops);
+  });
+
+  it('lists the types a file declares at the top level, not its functions or members', () => {
+    expect(
+      list(
+        declares(
+          [
+            'public struct A {}',
+            'public enum B {}',
+            'public protocol C {}',
+            'public typealias D = A',
+            'public func E() {}',
+            'extension A {\n    public func F() {}\n}',
+          ].join('\n'),
+        ).types,
+      ),
+    ).toEqual(['A', 'B', 'C', 'D']);
+  });
+
   const untypedOps = (statement: string) => {
     const uses = importer(`func f(_ p: Vec2, _ ps: [Vec2]) {\n    ${statement}\n}`);
     return [...uses.untypedOps].map(([op, names]) => [op, ...list(names)]);
@@ -511,7 +539,8 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
       '_ = v * w + 2 == p',
       [
         ['*', 'v', 'w'],
-        ['+', 'v', 'w'],
+        ['+', '(*)', 'v', 'w'],
+        ['==', '(*)', '(+)', 'v', 'w'],
       ],
     ],
     // An initializer-like call of a name the file does not declare as a type
@@ -527,7 +556,12 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
     ['let x = Factory().make()\n    _ = x + make()', [['+']]],
     ['_ = p + make()', [['+', 'make']]],
     ['_ = a.x * 2 + b.y', [['*'], ['+']]],
-    ['_ = x.count + 1 == p', [['+']]],
+    ['_ = x.count + 1 == p', [['+'], ['==']]],
+    // Another operator's value: typed only when no overload of that
+    // operator returns another type.
+    ['_ = p + p + p', [['+', '(+)']]],
+    ['_ = p + -p', [['+', '(-)']]],
+    ['_ = (p + p) * p', [['*', '(+)']]],
   ])('records `%s` as an operator applied to operands of untold types', (statement, rows) => {
     expect(untypedOps(statement)).toEqual(rows);
   });

@@ -48,15 +48,19 @@ const member = (filePath: string, owner: string, name: string): SymbolDefinition
   qualifiedName: `${owner}.${name}`,
 });
 const at = (line: number) => ({ startLine: line, startCol: 0, endLine: line, endCol: 30 });
-const namespace = (module: string, line: number, extra: object = {}): ParsedImport =>
-  ({
-    kind: 'namespace',
-    localName: module,
-    importedName: module,
-    targetRaw: `mod:${module}`,
-    atRange: at(line),
-    ...extra,
-  }) as ParsedImport;
+type NamespaceImport = Extract<ParsedImport, { readonly kind: 'namespace' }>;
+const namespace = (
+  module: string,
+  line: number,
+  extra: Partial<Omit<NamespaceImport, 'kind'>> = {},
+): NamespaceImport => ({
+  kind: 'namespace',
+  localName: module,
+  importedName: module,
+  targetRaw: `mod:${module}`,
+  atRange: at(line),
+  ...extra,
+});
 const named = (name: string, targetRaw: string, line: number): ParsedImport =>
   ({
     kind: 'named',
@@ -293,7 +297,7 @@ const workspaces: readonly Workspace[] = [
         [
           namespace('DTO', 1, { runsOnlyWhenCalled: true }),
           namespace('DTO', 2, { localName: 'D', explicitAlias: true }),
-          namespace('DTO', 3, { nameFilters: { kind: 'show', names: ['One'] } }),
+          namespace('DTO', 3, { nameFilters: [{ kind: 'show', names: ['One'] }] }),
         ],
       ),
     ],

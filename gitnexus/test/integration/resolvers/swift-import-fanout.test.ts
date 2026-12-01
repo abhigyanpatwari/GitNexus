@@ -179,7 +179,10 @@ describe.skipIf(!swiftAvailable)('Swift import X: names that do not reach a file
 
   it('keeps an enum case nested in an extension only for an importer that writes that case', () => {
     expect(importTargets(result()).get('App/OtherCase.swift')).toBeUndefined();
-    expect(importTargets(result()).get('App/SameCase.swift')).toEqual(['Neg/Holder+Members.swift']);
+    expect(importTargets(result()).get('App/SameCase.swift')).toEqual([
+      'Neg/Holder+Members.swift',
+      'Neg/MakeKind.swift',
+    ]);
   });
 });
 
@@ -389,6 +392,24 @@ describe.skipIf(!swiftAvailable)('Swift import X: uses only through a standard o
       'TypedMixedOp',
       ['Mem/MakeVec2.swift', 'Mem/Vec2.swift'],
       [],
+    ],
+    [
+      'every overload of the token used on a capitalized extension member',
+      'ExtMemberOp',
+      ['Mem/Factory+Model.swift', 'Mem/Factory.swift', 'Mem/Vec2.swift', 'Mem/Vec3.swift'],
+      ['Mem/Vec2.swift'],
+    ],
+    [
+      'only the overload of the one type a chain of the same operator keeps',
+      'SameTypeOp',
+      ['Mem/Vec2.swift'],
+      [],
+    ],
+    [
+      "every overload of the token used on another operator's value of another type",
+      'RetypeOp',
+      ['Ret/Box.swift', 'Ret/Meter.swift'],
+      ['Ret/Box.swift'],
     ],
     [
       'every overload of the token used on results of a function no module declares',

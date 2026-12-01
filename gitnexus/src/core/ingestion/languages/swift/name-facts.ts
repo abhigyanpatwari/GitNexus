@@ -47,6 +47,12 @@
  *       level, or in an extension of a protocol: one the file declares, a
  *       standard one, or any type the file does not declare as a struct,
  *       class, enum or actor), reached by using the token;
+ *     - `retypeOps`: standard operators with an overload whose result is of
+ *       a type none of its operands has (`+ (Int, Int) -> Box`), so another
+ *       operator's value is not known to have its operands' type;
+ *     - `types`: types declared at the top level (structs, classes, enums,
+ *       actors, protocols, typealiases), which a capitalized call such as
+ *       `Model()` may construct;
  *     - `results`: the declared types of top-level functions (the result)
  *       and variables (the annotation, or the type a value is constructed
  *       from), so an importer that reaches the name also has operands of
@@ -84,10 +90,12 @@
  *   type the syntax does not tell (`untypedOps`: a member's, a subscript's
  *   or a closure's result, a local without a written type), each with the
  *   names whose declared types could tell them (`v + v`, `make() + make()`,
- *   `Model()`, which may be a function). A name is typed by the innermost
- *   binding visible at the application: a parameter or variable with a
- *   written type types it, one without a type shadows any module
- *   declaration of the name; a type the file declares types it too.
+ *   `Model()`, which may be a function, and `(+)` for the value of another
+ *   `+`, typed only when no overload of `+` changes the type). A name is
+ *   typed by the innermost binding visible at the application: a parameter
+ *   or variable with a written type types it, one without a type shadows
+ *   any module declaration of the name; a type the file declares types it
+ *   too.
  *   Operator chains are regrouped by the standard precedence groups, since
  *   the grammar nests them without regard to precedence. Recorded only for
  *   files with at least one `import`.
@@ -114,6 +122,12 @@ export interface SwiftDeclaredNames {
    *  typed (`func == <T: Shape>(l: T, r: T)`, `extension Shape { static
    *  func < (l: Self, r: Self) }`). */
   readonly anyOps?: readonly string[];
+  /** Standard operators with an overload whose result is of a type none of
+   *  its operands has (`static func + (l: Int, r: Int) -> Box`). */
+  readonly retypeOps?: readonly string[];
+  /** Types declared at the top level: structs, classes, enums, actors,
+   *  protocols and typealiases. */
+  readonly types?: readonly string[];
   /** Top-level functions and variables: the name, then its declared types. */
   readonly results?: readonly (readonly string[])[];
   readonly ext?: readonly string[];
@@ -154,7 +168,7 @@ export type SwiftUnknownDeclarations =
 export interface SwiftCaptureSideChannel {
   readonly kind: 'swift';
   readonly nameFacts: {
-    readonly version: 10;
+    readonly version: 11;
     /** Null when the file holds a form the facts do not model (`unknown`). */
     readonly declares: SwiftDeclaredNames | null;
     readonly unknown?: SwiftUnknownDeclarations;
@@ -173,6 +187,8 @@ export interface SwiftNameFacts {
     readonly ops: ReadonlySet<string>;
     readonly stdOps: ReadonlyMap<string, ReadonlySet<string>>;
     readonly anyOps: ReadonlySet<string>;
+    readonly retypeOps: ReadonlySet<string>;
+    readonly types: ReadonlySet<string>;
     readonly results: ReadonlyMap<string, ReadonlySet<string>>;
     readonly ext: ReadonlySet<string>;
     readonly statics: ReadonlySet<string>;
@@ -579,6 +595,45 @@ function recordStandardOperator(
   for (const owner of owners) if (owner !== '') types.add(owner);
   if (operands.size === 0 && (ownerIsProtocol || owners.every((owner) => owner === '')))
     facts.anyOps.add(token);
+  if (!BOOLEAN_RESULTS.has(token) && returnsOtherType(decl, owners)) facts.retypeOps.add(token);
+}
+
+/** Whether an operator function's result is of a type none of its operands
+ *  has: a result type name that is not a parameter type, the declaring
+ *  type, `Self` or a generic parameter (wrappers aside: `-> M?` over `M` is
+ *  an `M` result). */
+function returnsOtherType(decl: SyntaxNode, owners: readonly string[]): boolean {
+  const result = declaredResultTypes(decl);
+  if (result.size === 0) return false;
+  const operands = parameterTypeNames(decl);
+  for (const owner of owners) operands.add(owner);
+  for (const name of result)
+    if (!WRAPPER_TYPES.has(name) && !KEY_PATH_TYPES.has(name) && !operands.has(name)) return true;
+  return false;
+}
+
+/** The type names after a function's `->`. */
+function declaredResultTypes(decl: SyntaxNode): Set<string> {
+  const names = new Set<string>();
+  let afterArrow = false;
+  for (const child of decl.children) {
+    if (child?.type === '->') afterArrow = true;
+    else if (afterArrow && child?.isNamed && child.type !== 'function_body')
+      typeNames(child, names);
+  }
+  return names;
+}
+
+/** The type names a function's parameters write, with its own generic
+ *  parameters and `Self`. */
+function parameterTypeNames(decl: SyntaxNode): Set<string> {
+  const names = genericParameters(decl);
+  for (const parameter of decl.namedChildren) {
+    if (parameter?.type !== 'parameter') continue;
+    for (const child of parameter.namedChildren)
+      if (child !== null && child.type !== 'simple_identifier') typeNames(child, names);
+  }
+  return names;
 }
 
 /** Standard-library protocols with operator requirements or common operator
@@ -662,6 +717,10 @@ interface DeclCollector {
   readonly stdOps: Map<string, Set<string>>;
   /** Standard operators overloaded for any operand. */
   readonly anyOps: Set<string>;
+  /** Standard operators with an overload of another result type. */
+  readonly retypeOps: Set<string>;
+  /** Types declared at the top level. */
+  readonly types: Set<string>;
   /** The protocols the file declares at the top level, and the standard
    *  ones: a parameter or extension of one stands for any conforming type. */
   readonly protocols: ReadonlySet<string>;
@@ -1085,6 +1144,8 @@ const emptyCollector = (topLevel?: TopLevelTypes): DeclCollector => ({
   ops: new Set(),
   stdOps: new Map(),
   anyOps: new Set(),
+  retypeOps: new Set(),
+  types: new Set(),
   ...(topLevel ?? standardTopLevel()),
   results: new Map(),
   ext: new Set(),
@@ -1330,6 +1391,7 @@ function collectVisibleTopLevel(decl: SyntaxNode, facts: DeclCollector): void {
       if (name?.type !== 'type_identifier') break;
       const owner = identifierText(name.text);
       facts.top.add(owner);
+      facts.types.add(owner);
       collectTypeBody(decl.childForFieldName('body'), facts, owner);
       break;
     }
@@ -1360,7 +1422,10 @@ function collectVisibleTopLevel(decl: SyntaxNode, facts: DeclCollector): void {
 
 function collectTopLevelProtocolOrAlias(decl: SyntaxNode, facts: DeclCollector): void {
   const name = decl.childForFieldName('name');
-  if (name?.type === 'type_identifier') facts.top.add(identifierText(name.text));
+  if (name?.type === 'type_identifier') {
+    facts.top.add(identifierText(name.text));
+    facts.types.add(identifierText(name.text));
+  }
   if (decl.type === 'typealias_declaration') recordAlias(decl, facts);
   const body = decl.childForFieldName('body');
   if (body !== null) assertParsed(body);
@@ -1433,6 +1498,8 @@ function recordedDeclarations(facts: DeclCollector): SwiftDeclaredNames {
     ...(facts.results.size ? { results: sortedRows(facts.results) } : {}),
     ...(facts.stdOps.size ? { stdOps: sortedRows(facts.stdOps) } : {}),
     ...(facts.anyOps.size ? { anyOps: sorted(facts.anyOps) } : {}),
+    ...(facts.retypeOps.size ? { retypeOps: sorted(facts.retypeOps) } : {}),
+    ...(facts.types.size ? { types: sorted(facts.types) } : {}),
     ...(facts.ext.size ? { ext: sorted(facts.ext) } : {}),
     ...(facts.statics.size ? { statics: sorted(facts.statics) } : {}),
     ...(facts.extTypes.size ? { extTypes: sorted(facts.extTypes) } : {}),
@@ -1933,12 +2000,23 @@ function readChain(
 }
 
 /** The kind of an application's value: `Bool` for a comparison or a
- *  logical operator, else typed when an operand is. */
+ *  logical operator; for a range, a range nothing types; else its operands'
+ *  type, unless an overload of the token returns another type, which the
+ *  name `(token)` asks the selector (`resultOfOperator`). */
 function applicationKind(token: string, operands: readonly OperandKind[]): OperandKind {
-  if (BOOLEAN_RESULTS.has(token) || operands.includes('typed')) return 'typed';
+  if (BOOLEAN_RESULTS.has(token)) return 'typed';
+  if (RANGE_OPERATORS.has(token)) return UNTYPED;
+  if (operands.some((kind) => typeof kind === 'object' && kind.names.length === 0)) return UNTYPED;
   if (operands.every((kind) => kind === 'contextual')) return 'contextual';
-  return { names: operandNames(operands) };
+  return { names: [...operandNames(operands), resultOfOperator(token)] };
 }
+
+/** Range operators: their result is a range of the operands' type. */
+const RANGE_OPERATORS: ReadonlySet<string> = new Set(['...', '..<']);
+
+/** The name standing for a value an operator returns: typed when no
+ *  overload of the token returns a type none of its operands has. */
+export const resultOfOperator = (token: string): string => `(${token})`;
 
 /** The last operand of a misparsed chain: a member's result, or a call of
  *  the operand. */
@@ -1974,10 +2052,19 @@ function operandKind(operand: SyntaxNode | null): OperandKind {
     if (node.type === 'simple_identifier') return { names: [identifierText(node.text)] };
     if (node.type === 'call_expression') return calleeKind(node.namedChildren[0]);
     if (BINARY_OPERANDS[node.type] !== undefined) return readChain(node, undefined, undefined);
-    if (node.type === 'prefix_expression' && node.child(0)?.type === '.') return 'contextual';
+    if (node.type === 'prefix_expression') return prefixKind(node);
     node = wrappedOperand(node);
   }
   return UNTYPED;
+}
+
+/** An implicit member (`.x`), typed by the other operand, or a prefix
+ *  operator's value. */
+function prefixKind(node: SyntaxNode): OperandKind {
+  if (node.child(0)?.type === '.') return 'contextual';
+  const token = applicationToken(node);
+  const operand = operandKind(node.childForFieldName('target'));
+  return token === undefined ? operand : applicationKind(token, [operand]);
 }
 
 /** A key path the grammar splits into a member access (`\Model.id` reads
@@ -1988,7 +2075,7 @@ function isKeyPathLiteral(node: SyntaxNode): boolean {
   return head !== node && head?.type === 'key_path_expression';
 }
 
-/** The operand inside `try x`, `await x`, `(x)`, `x!`, `-x` or an
+/** The operand inside `try x`, `await x`, `(x)`, `x!` or an
  *  assignment's target; null for any other node. */
 function wrappedOperand(node: SyntaxNode): SyntaxNode | null {
   switch (node.type) {
@@ -1998,8 +2085,6 @@ function wrappedOperand(node: SyntaxNode): SyntaxNode | null {
       return node.namedChildren.at(-1) ?? null;
     case 'tuple_expression':
       return node.namedChildCount === 1 ? node.namedChildren[0]! : null;
-    case 'prefix_expression':
-      return node.childForFieldName('target');
     case 'postfix_expression':
       return node.childForFieldName('operation')?.type === 'bang'
         ? node.childForFieldName('target')
@@ -2146,7 +2231,7 @@ export function recordSwiftNameFacts(filePath: string, root: SyntaxNode): void {
     facts: {
       kind: 'swift',
       nameFacts: {
-        version: 10,
+        version: 11,
         declares: declared.declares,
         ...(declared.unknown === undefined ? {} : { unknown: declared.unknown }),
         ...(declared.aliases?.length ? { aliases: declared.aliases } : {}),
@@ -2195,6 +2280,8 @@ const isDeclaredNames = (declares: Partial<SwiftDeclaredNames>): boolean =>
   isRowList(declares.results) &&
   isRowList(declares.stdOps) &&
   isNameList(declares.anyOps) &&
+  isNameList(declares.retypeOps) &&
+  isNameList(declares.types) &&
   isNameList(declares.ext) &&
   isNameList(declares.statics) &&
   isNameList(declares.extTypes);
@@ -2222,6 +2309,8 @@ const declaredSets = (declares: SwiftDeclaredNames): NonNullable<SwiftNameFacts[
   ops: nameSet(declares.ops),
   stdOps: rowMap(declares.stdOps),
   anyOps: nameSet(declares.anyOps),
+  retypeOps: nameSet(declares.retypeOps),
+  types: nameSet(declares.types),
   results: rowMap(declares.results),
   ext: nameSet(declares.ext),
   statics: nameSet(declares.statics),
@@ -2251,7 +2340,7 @@ export function readSwiftNameFacts(parsed: ParsedFile): SwiftNameFacts | undefin
   const uses = facts?.uses;
   let read: SwiftNameFacts | null = null;
   if (
-    facts?.version === 10 &&
+    facts?.version === 11 &&
     typeof declares === 'object' &&
     (declares === null || isDeclaredNames(declares)) &&
     isAliasList(facts.aliases) &&

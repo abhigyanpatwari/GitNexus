@@ -45,12 +45,16 @@
  *     visible at the application, when the importer declares a type by it,
  *     or when a candidate file declares it with a type: a top-level function
  *     or variable with a declared type, or, for a capitalized name (which may
- *     be a function too), a type the module declares or extends. A local
- *     bound without a type tells nothing and shadows any module declaration
- *     of its name. A literal, a cast, `self` or a standard type's initializer
- *     (`Int(x)`) tells it from the syntax. A chain of operators is regrouped by the standard precedence
- *     groups, so `a.id == b.id && done` applies `==` to members' results and
- *     `&&` to `Bool`s;
+ *     be a function too), a type the module declares or extends (not an
+ *     extension member). A local bound without a type tells nothing and
+ *     shadows any module declaration of its name. A literal, a cast, `self`
+ *     or a standard type's initializer (`Int(x)`) tells it from the syntax.
+ *     Another operator's value has its operands' type only when no
+ *     candidate overload of that operator returns a type none of its
+ *     operands has (`(1 + 2) + box` with `+ (Int, Int) -> Box` is untold); a
+ *     comparison's is `Bool`. A chain of operators is regrouped by the
+ *     standard precedence groups, so `a.id == b.id && done` applies `==` to
+ *     members' results and `&&` to `Bool`s;
  *   - an extension that adds a conformance, an initializer, a subscript,
  *     `callAsFunction` or a standard-operator overload (or nothing), by
  *     spelling the extended type;
@@ -161,6 +165,10 @@ interface ListIndex {
   readonly anyOperand: FilesByName;
   /** Every standard-operator overload, by token. */
   readonly byToken: FilesByName;
+  /** Tokens with an overload of a result type none of its operands has. */
+  readonly retypes: Set<string>;
+  /** Types the list's files declare or extend. */
+  readonly types: Set<string>;
   /** Declared types of top-level functions and variables, by name. */
   readonly results: Map<string, ReadonlySet<string>[]>;
   /** The aliases of the list's files, by alias name. */
@@ -198,6 +206,8 @@ function indexList(
     byOperand: new Map<string, FilesByName>(),
     anyOperand: new Map() as FilesByName,
     byToken: new Map() as FilesByName,
+    retypes: new Set<string>(),
+    types: new Set<string>(),
     results: new Map<string, ReadonlySet<string>[]>(),
     aliases: new Map<string, IndexedAlias[]>(),
   };
@@ -213,15 +223,7 @@ function indexList(
 
 /** Index what one file of known declarations declares. */
 function indexDeclarations(
-  index: {
-    readonly byId: FilesByName;
-    readonly byImplicit: FilesByName;
-    readonly byOp: FilesByName;
-    readonly byOperand: Map<string, FilesByName>;
-    readonly anyOperand: FilesByName;
-    readonly byToken: FilesByName;
-    readonly results: Map<string, ReadonlySet<string>[]>;
-  },
+  index: Omit<ListIndex, 'unknown' | 'aliases'>,
   declares: NonNullable<SwiftNameFacts['declares']>,
   file: string,
 ): void {
@@ -233,6 +235,9 @@ function indexDeclarations(
   for (const [name, types] of declares.results) pushTo(index.results, name, types);
   addAll(index.anyOperand, declares.anyOps, file);
   addAll(index.byToken, declares.anyOps, file);
+  for (const token of declares.retypeOps) index.retypes.add(token);
+  for (const type of declares.types) index.types.add(type);
+  for (const type of declares.extTypes) index.types.add(type);
   for (const [op, types] of declares.stdOps) {
     addFile(index.byToken, op, file);
     for (const type of types) {
@@ -407,9 +412,7 @@ function keepOverloads(
 
 /** A token applied to an operand whose type the facts cannot tell keeps
  *  every overload of the token, unless each name that could tell them is
- *  declared by a candidate file with a type: a top-level function or
- *  variable whose declared types are followed, or, for a capitalized name
- *  (`Model()`), a type the module declares or extends. */
+ *  typed by a candidate file (`typesName`). */
 function keepUntypedOverloads(
   lists: readonly ListIndex[],
   untypedOps: ReadonlyMap<string, ReadonlySet<string>>,
@@ -421,10 +424,18 @@ function keepUntypedOverloads(
   }
 }
 
-/** Whether a candidate file declares `name` with a type. */
+/** Whether a candidate file declares `name` with a type: a top-level
+ *  function or variable with declared types; for a capitalized name, a type
+ *  a candidate file declares or extends (not an extension member); for an
+ *  operator's value (`resultOfOperator`), no candidate overload of the token
+ *  returns a type none of its operands has. */
 function typesName(lists: readonly ListIndex[], name: string): boolean {
+  if (name.startsWith('(')) {
+    const token = name.slice(1, -1);
+    return !lists.some((i) => i.retypes.has(token));
+  }
   const capitalized = /^[A-Z]/.test(name);
-  return lists.some((i) => i.results.has(name) || (capitalized && i.byId.has(name)));
+  return lists.some((i) => i.results.has(name) || (capitalized && i.types.has(name)));
 }
 
 /** A declared type that is an alias (`func make() -> Ints` with

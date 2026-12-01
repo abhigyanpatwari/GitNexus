@@ -138,8 +138,12 @@ export const NEGATIVES_FIXTURE: Record<string, string> = {
   'Neg/Holder+Members.swift':
     'extension Holder {\n    public static func build() {}\n    public enum Kind { case alpha }\n}\n',
   'App/SpellsHolder.swift': 'import Neg\n\nlet h: Holder? = nil\n',
-  'App/OtherCase.swift': 'import Neg\n\nfunc use(_ k: Kind2) { if case .beta = k {} }\n',
-  'App/SameCase.swift': 'import Neg\n\nfunc use(_ k: Kind2) { if case .alpha = k {} }\n',
+  'Neg/MakeKind.swift': 'public func makeKind() -> Holder.Kind { .alpha }\n',
+  // A case of the importer's own enum, and the module's case on a value of
+  // `Holder.Kind` it never spells.
+  'App/OtherCase.swift':
+    'import Neg\n\nenum Local { case beta }\n\nfunc use(_ k: Local) { if case .beta = k {} }\n',
+  'App/SameCase.swift': 'import Neg\n\nfunc use() { if case .alpha = makeKind() {} }\n',
 };
 
 export const DROPS_FIXTURE: Record<string, string> = {
@@ -332,6 +336,19 @@ export const OPERATORS_FIXTURE: Record<string, string> = {
   'App/MixedOp.swift':
     'import Mem\n\nfunc use() {\n    let x = Factory().make3()\n    _ = x + makeVec2()\n}\n',
   'App/TypedMixedOp.swift': 'import Mem\n\nfunc use(_ a: Vec2) {\n    _ = a + makeVec2()\n}\n',
+  // A capitalized extension member is no type: its call's value is untold.
+  'Mem/Factory+Model.swift': 'extension Factory {\n    public func Model() -> Vec3 { Vec3() }\n}\n',
+  'App/ExtMemberOp.swift':
+    'import Mem\n\nextension Factory {\n    func use() {\n        _ = Model() + Model()\n    }\n}\n',
+  // Nested operator values: the same type throughout keeps only that
+  // type's overload; an overload of another result type (`Meter + Meter`
+  // is a `Box`) keeps every overload of the outer token.
+  'App/SameTypeOp.swift': 'import Mem\n\nfunc use(_ v: Vec2) {\n    _ = v + v + v\n}\n',
+  'Ret/Meter.swift':
+    'public struct Meter {\n    public static func + (a: Meter, b: Meter) -> Box { Box() }\n}\n',
+  'Ret/Box.swift':
+    'public struct Box {\n    public init() {}\n    public static func + (a: Box, b: Box) -> Box { a }\n}\n',
+  'App/RetypeOp.swift': 'import Ret\n\nfunc use(_ m: Meter) {\n    _ = (m + m) + (m + m)\n}\n',
   'App/Pairs.swift': 'import Mem\n\nfunc Pair() -> Vec2 { Factory().make() }\n',
   'App/UpperFnOp.swift': 'import Mem\n\nfunc use() {\n    _ = Pair() + Pair()\n}\n',
   'App/InferredLocalOp.swift':
