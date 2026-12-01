@@ -55,9 +55,38 @@ export function synthesizePropertyAssignmentLoop(
   if (!owner) return;
   let context = enclosingPropertyLoops(owner, cache, matches);
   if (fresh && context && isForInitializer(context.inner, owner)) context = context.parent;
+  // A hoisted binding may still hold the previous iteration's object before
+  // its initializer executes. Only narrow when allocation starts the body and
+  // the loop's header contains no earlier call.
+  if (
+    fresh &&
+    grouped['@declaration.var-owner'] &&
+    context &&
+    !startsEachIteration(owner, context.inner)
+  )
+    return;
   if (!context) return;
   const tag = fresh ? '@declaration.fresh-object-loop' : '@reference.property-loop';
   grouped[tag] = syntheticCapture(tag, fresh ? context.inner : context.outer, '');
+}
+
+function startsEachIteration(owner: SyntaxNode, loop: SyntaxNode): boolean {
+  const declaration = owner.parent?.parent;
+  const body = loop.childForFieldName('body');
+  if (
+    !declaration ||
+    !body ||
+    body.firstNamedChild?.id !== declaration.id ||
+    declaration.firstNamedChild?.id !== owner.parent?.id ||
+    owner.parent?.childForFieldName('value')?.namedChildCount !== 0
+  )
+    return false;
+  // A call in the loop header can still observe the previous allocation.
+  return loop.namedChildren.every(
+    (child) =>
+      child.id === body.id ||
+      (child.type !== 'call_expression' && child.descendantsOfType('call_expression').length === 0),
+  );
 }
 
 /** The initializer allocates once on loop entry, before the first iteration. */
