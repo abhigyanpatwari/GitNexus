@@ -199,6 +199,9 @@ const typescriptScopeResolver: ScopeResolver = {
   // A TypeScript cast is a type assertion, so the resolver treats it as one.
   stripReceiverCastExpressions: true,
   castsAreTypeAssertions: true,
+  // Untyped reads still contribute inference diagnostics. An enum member is
+  // reached through its enum and cannot explain an unrelated property name.
+  excludeEnumMembersFromNameFallback: true,
   propagatesReturnTypesAcrossImports: true,
 
   // ECMAScript: `export * from './a'; export * from './b'` with a name declared
