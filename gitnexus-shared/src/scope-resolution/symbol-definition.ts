@@ -84,6 +84,8 @@ export interface SymbolDefinition {
   requiredParameterCount?: number;
   /** Declared labels for languages that bind named arguments. Omitted when unknown. */
   parameterNames?: readonly string[];
+  /** Required labels in a signature that also contains optional or variadic parameters. */
+  requiredParameterNames?: readonly string[];
   /** Source position and spelling of a declared variadic parameter. */
   variadicParameter?: {
     readonly index: number;
