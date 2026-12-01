@@ -326,7 +326,8 @@ describe('parse cache artifact identity', () => {
     let mutated = false;
     const result = f.resolve({
       onHashedInput: (input) => {
-        if (!mutated && input.path.endsWith('core/ingestion/input.ts')) {
+        // `input.path` is the native path, so it uses `\` on Windows.
+        if (!mutated && input.path.replaceAll('\\', '/').endsWith('core/ingestion/input.ts')) {
           mutated = true;
           f.write('src/core/ingestion/input.ts', 'changed during read');
         }
