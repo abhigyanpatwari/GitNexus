@@ -3,7 +3,8 @@
  * resolution, the own-lines rule and the 1-based ⇄ 0-based line
  * conversion, plus the cost bounds (one wide range over many siblings, many
  * narrow ranges over one large file) and multi-range equivalence with the
- * slice-and-filter overlap scan. The engine half is `test/integration/symbols-for-ranges.test.ts`.
+ * slice-and-filter overlap scan, and the `lookup-failed` helpers (failed batches
+ * and the resolutions they invalidate). The engine half is `test/integration/symbols-for-ranges.test.ts`.
  */
 import { describe, expect, it } from 'vitest';
 import { compareCodeUnits } from '../../src/lib/utils.js';
@@ -11,6 +12,9 @@ import {
   MAX_INPUT_RANGES,
   MAX_PATH_CANDIDATES,
   commitMatches,
+  itemsOfFailedBatches,
+  markIndexedPathsFailed,
+  markRequestedPathsFailed,
   matchRangesToSymbols,
   parseSymbolsForRangesRequest,
   resolveRequestedPaths,
@@ -444,5 +448,60 @@ describe('commitMatches', () => {
     expect(commitMatches('0123', sha)).toBe(false);
     expect(commitMatches('fedcba9', sha)).toBe(false);
     expect(commitMatches('0123456', undefined)).toBe(false);
+  });
+});
+
+describe('lookup-failed', () => {
+  it('itemsOfFailedBatches returns only the items of batches whose result is undefined', () => {
+    expect(itemsOfFailedBatches([['a', 'b'], ['c'], ['d']], [[], undefined, undefined])).toEqual([
+      'c',
+      'd',
+    ]);
+  });
+
+  it('markRequestedPathsFailed overrides every kind of resolution of those paths', () => {
+    const resolutions = new Map<string, PathResolution>([
+      ['a.ts', { reason: 'file-not-indexed' }],
+      ['b.ts', { indexedPath: 'b.ts' }],
+      ['c.ts', { reason: 'ambiguous-path', candidates: ['x/c.ts', 'y/c.ts'], candidateCount: 2 }],
+      ['d.ts', { indexedPath: 'd.ts' }],
+    ]);
+    markRequestedPathsFailed(resolutions, ['a.ts', 'b.ts', 'c.ts']);
+    for (const path of ['a.ts', 'b.ts', 'c.ts']) {
+      expect(resolutions.get(path)).toEqual({ reason: 'lookup-failed' });
+    }
+    expect(resolutions.get('d.ts')).toEqual({ indexedPath: 'd.ts' });
+  });
+
+  it('a path in a failed batch does not resolve to a suffix match from another batch', () => {
+    // `a.ts` was in the failed batch; the successful batch returned `x/a.ts` for its own paths.
+    const resolutions = resolveRequestedPaths(['a.ts', 'x/a.ts'], ['x/a.ts']);
+    expect(resolutions.get('a.ts')).toEqual({ indexedPath: 'x/a.ts' });
+    markRequestedPathsFailed(resolutions, ['a.ts']);
+    expect(resolutions.get('a.ts')).toEqual({ reason: 'lookup-failed' });
+    expect(resolutions.get('x/a.ts')).toEqual({ indexedPath: 'x/a.ts' });
+  });
+
+  it('markIndexedPathsFailed fails every request that resolved to a failed indexed path', () => {
+    const resolutions = new Map<string, PathResolution>([
+      ['a.ts', { indexedPath: 'src/a.ts' }],
+      ['src/a.ts', { indexedPath: 'src/a.ts' }],
+      ['b.ts', { indexedPath: 'src/b.ts' }],
+      ['gone.ts', { reason: 'file-not-indexed' }],
+    ]);
+    markIndexedPathsFailed(resolutions, ['src/a.ts']);
+    expect(resolutions.get('a.ts')).toEqual({ reason: 'lookup-failed' });
+    expect(resolutions.get('src/a.ts')).toEqual({ reason: 'lookup-failed' });
+    expect(resolutions.get('b.ts')).toEqual({ indexedPath: 'src/b.ts' });
+    expect(resolutions.get('gone.ts')).toEqual({ reason: 'file-not-indexed' });
+  });
+
+  it('matchRangesToSymbols reports lookup-failed for a failed file, even with rows present', () => {
+    const resolutions = new Map<string, PathResolution>([['a.ts', { reason: 'lookup-failed' }]]);
+    const { symbols, unmatched } = matchRangesToSymbols([range(0, 'a.ts', 1, 5)], resolutions, [
+      row('Function:a.ts:f', 'a.ts', 0, 9),
+    ]);
+    expect(symbols).toEqual([]);
+    expect(unmatched).toMatchObject([{ index: 0, reason: 'lookup-failed' }]);
   });
 });
