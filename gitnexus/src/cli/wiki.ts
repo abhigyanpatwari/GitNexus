@@ -488,9 +488,11 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
         const modelInput = await prompt('  Model (leave empty for CLI default): ');
         const model = modelInput || '';
 
-        const localConfig = { ...savedConfig, provider };
-        if (model) (localConfig as Record<string, unknown>)[localModelConfigKey(provider)] = model;
-        await saveCLIConfig(localConfig);
+        await saveCLIConfig({
+          ...savedConfig,
+          provider,
+          [localModelConfigKey(provider)]: model || undefined,
+        });
         console.log('  Config saved to ~/.gitnexus/config.json\n');
 
         llmConfig = { ...llmConfig, provider, model, apiKey: '', baseUrl: '' };

@@ -468,25 +468,7 @@ function resolveLocalCommand(provider: LocalAgentProvider): LocalCommand | null 
   }
 
   if (provider === 'copilot') {
-    const executable = findWindowsCommand('$PATH:copilot.exe');
-    if (executable) {
-      return { displayName, command: executable, argsPrefix: [] };
-    }
-    const shim = findWindowsCommand('$PATH:copilot.cmd');
-    if (shim) {
-      const loader = path.join(
-        path.dirname(shim),
-        'node_modules',
-        '@github',
-        'copilot',
-        'npm-loader.js',
-      );
-      if (existsSync(loader)) {
-        return { displayName, command: process.execPath, argsPrefix: [loader] };
-      }
-    }
-    // Avoid routing model arguments through cmd.exe.
-    return null;
+    return resolveCopilotWindowsCommand();
   }
 
   const npmBin = findWindowsCommand(`${displayName}.cmd`) || findWindowsCommand(displayName);
@@ -515,6 +497,28 @@ function resolveLocalCommand(provider: LocalAgentProvider): LocalCommand | null 
   }
 
   return resolveWindowsCliCommand(displayName);
+}
+
+function resolveCopilotWindowsCommand(): LocalCommand | null {
+  const displayName = COMMANDS.copilot;
+  const executable = findWindowsCommand('$PATH:copilot.exe');
+  if (executable) {
+    return { displayName, command: executable, argsPrefix: [] };
+  }
+
+  const shim = findWindowsCommand('$PATH:copilot.cmd');
+  if (!shim) return null;
+
+  // Run the npm loader directly so cmd.exe never interprets model arguments.
+  const loader = path.join(
+    path.dirname(shim),
+    'node_modules',
+    '@github',
+    'copilot',
+    'npm-loader.js',
+  );
+  if (!existsSync(loader)) return null;
+  return { displayName, command: process.execPath, argsPrefix: [loader] };
 }
 
 function findWindowsCommand(command: string): string | null {

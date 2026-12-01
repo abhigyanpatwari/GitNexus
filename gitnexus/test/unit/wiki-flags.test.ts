@@ -972,6 +972,53 @@ describe('wikiCommand --timeout mapping', () => {
     expect(harness.getCapturedConfig()?.requestTimeoutMs).toBeUndefined();
   });
 
+  it('clears a saved Copilot model when interactive setup selects the CLI default', async () => {
+    const stdinTTY = Object.getOwnPropertyDescriptor(process.stdin, 'isTTY');
+    const answers = ['8', ''];
+    vi.doMock('readline', () => ({
+      default: {
+        createInterface: () => ({
+          question: (_question: string, respond: (answer: string) => void) => {
+            respond(answers.shift() ?? '');
+          },
+          close: vi.fn(),
+        }),
+      },
+    }));
+    vi.doMock('../../src/core/wiki/cursor-client.js', () => ({ detectCursorCLI: () => null }));
+    vi.doMock('../../src/core/wiki/grok-client.js', () => ({ detectGrokCLI: () => null }));
+    vi.doMock('../../src/core/wiki/local-cli-client.js', () => ({
+      detectLocalCLI: (provider: string) => (provider === 'copilot' ? 'copilot' : null),
+    }));
+    Object.defineProperty(process.stdin, 'isTTY', { value: true, configurable: true });
+
+    try {
+      const harness = await loadWikiCommandHarness();
+      const { loadCLIConfig, saveCLIConfig } = await import('../../src/storage/repo-manager.js');
+      vi.mocked(loadCLIConfig).mockResolvedValue({
+        copilotModel: 'old-copilot-model',
+        claudeModel: 'saved-claude-model',
+      });
+
+      await harness.wikiCommand('/tmp/repo');
+
+      expect(answers).toEqual([]);
+      expect(saveCLIConfig).toHaveBeenCalledWith({
+        provider: 'copilot',
+        copilotModel: undefined,
+        claudeModel: 'saved-claude-model',
+      });
+      expect(harness.getCapturedConfig()).toMatchObject({ provider: 'copilot', model: '' });
+    } finally {
+      if (stdinTTY) Object.defineProperty(process.stdin, 'isTTY', stdinTTY);
+      else Reflect.deleteProperty(process.stdin, 'isTTY');
+      vi.doUnmock('readline');
+      vi.doUnmock('../../src/core/wiki/cursor-client.js');
+      vi.doUnmock('../../src/core/wiki/grok-client.js');
+      vi.doUnmock('../../src/core/wiki/local-cli-client.js');
+    }
+  });
+
   it('maps --retries to maxAttempts before constructing WikiGenerator', async () => {
     const harness = await loadWikiCommandHarness();
 
