@@ -28,6 +28,7 @@ import { isCsharpReservedTypeKeyword } from './identifiers.js';
 import { csharpNullableConstraints } from './nullable-heritage.js';
 import { computeCsharpArityMetadata } from './arity-metadata.js';
 import { renderCsharpHeritageType } from './heritage-type-shape.js';
+import { expressionVariableType, memberFieldType } from './member-scope-types.js';
 import { synthesizeCsharpReceiverBinding } from './receiver-binding.js';
 import { getCsharpParser, getCsharpScopeQuery } from './query.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
@@ -612,7 +613,27 @@ function inferArgType(argNode: SyntaxNode): string {
   const expr = argNode.namedChild(0);
   if (expr === null) return '';
   if (expr.type === 'identifier') return declaredIdentifierType(expr);
+  if (expr.type === 'member_access_expression') return thisMemberType(expr);
   return inferExpressionType(expr);
+}
+
+/** `this.x`: a field or property of the enclosing type; locals cannot shadow it. */
+function thisMemberType(expr: SyntaxNode): string {
+  const target = expr.childForFieldName('expression');
+  const name = expr.childForFieldName('name');
+  if (target?.type !== 'this_expression' && target?.text !== 'this') return '';
+  if (name?.type !== 'identifier') return '';
+  const member = enclosingMember(expr);
+  return member === undefined ? '' : memberFieldType(member, name.text, variableTypeSpelling, true);
+}
+
+function enclosingMember(node: SyntaxNode): SyntaxNode | undefined {
+  for (let current = node.parent; current !== null; current = current.parent) {
+    if (CALLABLE_SCOPE_TYPES.has(current.type) && !CAPTURING_SCOPE_TYPES.has(current.type)) {
+      return current;
+    }
+  }
+  return undefined;
 }
 
 const ARGUMENT_MODES: ReadonlySet<string> = new Set(['ref', 'out', 'in']);
@@ -640,26 +661,36 @@ function inferExpressionType(expr: SyntaxNode): string {
       return 'bool';
     case 'null_literal':
       return 'null';
-    case 'object_creation_expression': {
-      const typeNode = expr.childForFieldName('type');
-      if (typeNode === null) return '';
-      // `new string(chars)` is a `string`; `new int()` is not a constant, so
-      // it gets no constant conversions and stays unknown like an `int` local.
-      if (typeNode.type === 'predefined_type') {
-        return UNTYPED_VARIABLE_SPELLINGS.has(typeNode.text) ? '' : typeNode.text;
-      }
-      // `new Right.Item()` and `new List<A>()` keep their qualifier and type
-      // arguments: erased to `Item` or `List`, they would match an `Item` or
-      // `List<B>` parameter of a different type. They are spelled like the
-      // declared parameter types that ranking compares them with.
-      if (SPELLED_TYPE_NAMES.has(typeNode.type)) {
-        return renderCsharpHeritageType(typeNode.text) ?? '';
-      }
-      return csharpTypeSpelling(typeNode);
-    }
+    case 'object_creation_expression':
+    case 'cast_expression':
+    case 'default_expression':
+      // `new T()`, `(T)x` and `default(T)` all have the type written in them.
+      return writtenTypeSpelling(expr.childForFieldName('type') ?? expr.namedChild(0));
+    case 'as_expression':
+      return writtenTypeSpelling(expr.childForFieldName('right') ?? expr.lastNamedChild);
     default:
       return '';
   }
+}
+
+/** The argument spelling of a type written in an expression. */
+function writtenTypeSpelling(typeNode: SyntaxNode | null): string {
+  if (typeNode === null) return '';
+  // `new string(chars)` is a `string`; `new int()` or `(int)x` is not a
+  // constant, so it gets no constant conversions and stays unknown like an
+  // `int` local.
+  if (typeNode.type === 'predefined_type') {
+    return UNTYPED_VARIABLE_SPELLINGS.has(typeNode.text) ? '' : typeNode.text;
+  }
+  // `new Right.Item()` and `new List<A>()` keep their qualifier and type
+  // arguments: erased to `Item` or `List`, they would match an `Item` or
+  // `List<B>` parameter of a different type. They are spelled like the
+  // declared parameter types that ranking compares them with.
+  if (SPELLED_TYPE_NAMES.has(typeNode.type)) {
+    return renderCsharpHeritageType(typeNode.text) ?? '';
+  }
+  // `(int?)x`, `x as T[]`: erased, these would match `int` or `T`.
+  return typeNode.type === 'identifier' ? csharpTypeSpelling(typeNode) : '';
 }
 
 /** C# §6.4.5.3: an unsuffixed literal takes the first of int, uint, long,
@@ -743,10 +774,10 @@ const CAPTURING_SCOPE_TYPES: ReadonlySet<string> = new Set([
   'anonymous_method_expression',
 ]);
 
-/** Resolve an identifier argument to the type of the parameter or local it
- *  names, walking outward through enclosing statements. Stops at the enclosing
- *  member: fields and properties can be shadowed by locals this walk does not
- *  model (pattern and `out` variables), while a parameter cannot (CS0136). */
+/** Resolve an identifier argument to the type of what it names, walking
+ *  outward through enclosing statements to the enclosing member: a parameter
+ *  or local, then a pattern or `out` variable of the member, then a field or
+ *  property of the enclosing type that no local of the member can shadow. */
 function declaredIdentifierType(identifier: SyntaxNode): string {
   const name = identifier.text;
   let child: SyntaxNode = identifier;
@@ -754,13 +785,20 @@ function declaredIdentifierType(identifier: SyntaxNode): string {
     if (CALLABLE_SCOPE_TYPES.has(node.type)) {
       const found = parameterTypeOf(node.childForFieldName('parameters'), name);
       if (found !== undefined) return found;
-      if (!CAPTURING_SCOPE_TYPES.has(node.type)) return '';
+      if (!CAPTURING_SCOPE_TYPES.has(node.type)) return memberScopeType(node, identifier);
       continue;
     }
     const found = statementVariableType(node, child, name, identifier.startIndex);
     if (found !== undefined) return found;
   }
   return '';
+}
+
+function memberScopeType(member: SyntaxNode, identifier: SyntaxNode): string {
+  return (
+    expressionVariableType(member, identifier, variableTypeSpelling) ??
+    memberFieldType(member, identifier.text, variableTypeSpelling)
+  );
 }
 
 /** A variable `node` declares and `use` (a child of `node`) can see. */
