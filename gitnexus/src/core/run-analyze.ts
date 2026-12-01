@@ -361,7 +361,6 @@ import {
 import {
   EMBEDDING_RESUME_MAX_ATTEMPTS,
   decideEmbeddingResume,
-  embeddingCheckpointIdentity,
   mintInterruptedCheckpoint,
   mintPartialCheckpoint,
   mintUnverifiedCountCheckpoint,
@@ -3534,7 +3533,11 @@ async function runFullAnalysisInner(
             schemaFingerprint: existingMeta.schemaFingerprint ?? SCHEMA_FINGERPRINT,
             ...(historical
               ? {
-                  recordedIdentity: embeddingCheckpointIdentity(historical),
+                  recordedIdentity: {
+                    provider: historical.provider,
+                    model: historical.model,
+                    dimensions: historical.dimensions,
+                  },
                 }
               : {}),
           },
@@ -6384,7 +6387,11 @@ async function runFullAnalysisInner(
             schemaFingerprint: existingMeta?.schemaFingerprint ?? SCHEMA_FINGERPRINT,
             ...(historical
               ? {
-                  recordedIdentity: embeddingCheckpointIdentity(historical),
+                  recordedIdentity: {
+                    provider: historical.provider,
+                    model: historical.model,
+                    dimensions: historical.dimensions,
+                  },
                 }
               : {}),
           },

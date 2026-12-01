@@ -41,6 +41,22 @@ export const embeddingCheckpointIdentity = (
   ...(identity.runtimeVersion === undefined ? {} : { runtimeVersion: identity.runtimeVersion }),
 });
 
+const localRuntimeDiffers = (
+  recorded: EmbeddingRunIdentity,
+  identity: EmbeddingRunIdentity,
+): boolean => identity.provider === 'local' && recorded.runtimeVersion !== identity.runtimeVersion;
+
+/** The one vector-space comparison every checkpoint gate shares, so none can
+ * drift from `decideEmbeddingResume` (a local runtime change is a new space). */
+export const embeddingIdentityDiffers = (
+  recorded: EmbeddingRunIdentity,
+  identity: EmbeddingRunIdentity,
+): boolean =>
+  recorded.provider !== identity.provider ||
+  localRuntimeDiffers(recorded, identity) ||
+  recorded.model !== identity.model ||
+  recorded.dimensions !== identity.dimensions;
+
 export interface EmbeddingCheckpointProgress {
   nodesProcessed: number;
   totalNodes: number;
@@ -251,13 +267,8 @@ export const decideEmbeddingResume = (
   }
 
   const providerDiffers = checkpoint.provider !== identity.provider;
-  const runtimeDiffers =
-    identity.provider === 'local' && checkpoint.runtimeVersion !== identity.runtimeVersion;
-  const identityDiffers =
-    providerDiffers ||
-    runtimeDiffers ||
-    checkpoint.model !== identity.model ||
-    checkpoint.dimensions !== identity.dimensions;
+  const runtimeDiffers = localRuntimeDiffers(checkpoint, identity);
+  const identityDiffers = embeddingIdentityDiffers(checkpoint, identity);
 
   if (identityDiffers && kind !== 'interrupted') {
     // Those nodes hold zero rows, so there is no vector space to mix. Throwing
