@@ -76,6 +76,8 @@ export interface ParsedFile {
    */
   readonly localDefs: readonly SymbolDefinition[];
   readonly referenceSites: readonly ReferenceSite[];
+  /** Unconditional replacements of a local receiver with a new allocation. */
+  readonly propertyOwnerResets?: readonly { declaration: Range; write: Range }[];
   /** Directly nested loops containing tracked property writes or allocations. */
   readonly propertyLoopChildren?: readonly { parent: Range; child: Range }[];
   /**
