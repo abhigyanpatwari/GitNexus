@@ -7,7 +7,7 @@ import { kotlinMethodConfig } from '../../method-extractors/configs/jvm.js';
 import { declarationParameterTypes } from '../../method-extractors/declaration-facts.js';
 
 export interface KotlinArityMetadata {
-  readonly nominalTailType?: string;
+  readonly lambdaTailType?: string | true;
   readonly variadicParameter?: NonNullable<SymbolDefinition['variadicParameter']>;
   readonly parameterNames?: readonly string[];
   readonly requiredParameterNames?: readonly string[];
@@ -36,7 +36,18 @@ export function kotlinLambdaType(parent: SyntaxNode | undefined): string | true 
   return undefined;
 }
 
-function variadicFacts(params: readonly Readonly<ParameterInfo>[], index: number, fn: SyntaxNode) {
+function finalParameterType(fn: SyntaxNode): string | true | undefined {
+  const parameters = fn.namedChildren.find((node) => node.type === 'function_value_parameters');
+  let last = parameters?.lastNamedChild;
+  while (last && last.type !== 'parameter') last = last.previousNamedSibling;
+  return kotlinLambdaType(last ?? undefined);
+}
+
+function variadicFacts(
+  params: readonly Readonly<ParameterInfo>[],
+  index: number,
+  type: string | true | undefined,
+) {
   const parameter = { index, name: canonicalName(params[index].name) };
   const tails = params.slice(index + 1);
   const last = tails.at(-1);
@@ -44,12 +55,7 @@ function variadicFacts(params: readonly Readonly<ParameterInfo>[], index: number
   const requiredAfter = tails
     .filter((part) => !part.isOptional)
     .map((part) => canonicalName(part.name));
-  const parameters = fn.namedChildren.find((node) => node.type === 'function_value_parameters');
-  let lastNode = parameters?.lastNamedChild;
-  while (lastNode && lastNode.type !== 'parameter') lastNode = lastNode.previousNamedSibling;
-  const type = kotlinLambdaType(lastNode ?? undefined);
   return {
-    nominalTailType: typeof type === 'string' ? type : undefined,
     variadicParameter: {
       ...parameter,
       ...(requiredAfter.length > 0 && { requiredAfter }),
@@ -79,6 +85,8 @@ export function computeKotlinArityMetadata(fnNode: SyntaxNode): KotlinArityMetad
   const params = kotlinMethodConfig.extractParameters?.(fnNode) ?? [];
   const variadicIndex = params.findIndex((param) => param.isVariadic);
   const hasVararg = variadicIndex >= 0;
+  const lambdaTailType =
+    params.length && variadicIndex !== params.length - 1 ? finalParameterType(fnNode) : undefined;
   let parameterTypes = declarationParameterTypes(params);
   if (hasVararg) parameterTypes = [...parameterTypes, 'vararg'];
 
@@ -91,8 +99,9 @@ export function computeKotlinArityMetadata(fnNode: SyntaxNode): KotlinArityMetad
       : undefined;
   return {
     declaredParameterTypes,
+    lambdaTailType,
     ...kotlinParameterBinding(params),
-    ...(hasVararg ? variadicFacts(params, variadicIndex, fnNode) : {}),
+    ...(hasVararg ? variadicFacts(params, variadicIndex, lambdaTailType) : {}),
     parameterCount: hasVararg ? undefined : params.length,
     parameterTypes: parameterTypes.length > 0 ? parameterTypes : undefined,
   };
