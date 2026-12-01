@@ -73,6 +73,13 @@ import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeCjsModuleExports } from './cjs-module-exports.js';
 import { synthesizeTsLocalImports } from './local-loaders.js';
+import {
+  synthesizePropertyAssignmentLoop,
+  callableAssignment,
+  propertyValueNode,
+  isDefinitePropertyBody,
+  type PropertyLoopContext,
+} from './property-assignment-loop.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import {
@@ -202,6 +209,7 @@ const TS_CALLABLE_CAPTURE_OPTIONS = {
   ]),
   bindingNodeTypes: new Set(['variable_declarator']),
   assignmentNodeTypes: new Set(['assignment_expression', 'augmented_assignment_expression']),
+  extractAssignment: callableAssignment,
   identifierNodeTypes: new Set([
     'identifier',
     'property_identifier',
@@ -407,10 +415,192 @@ export function isStaticClassFieldBinding(
   return hasKeyword(anchorNode, 'static');
 }
 
+function propertyOwnerName(node: SyntaxNode): string | undefined {
+  const value = propertyValueNode(node);
+  return value?.type === 'identifier' ? canonicalTypeScriptName(value.text) : undefined;
+}
+
+function captureFreshObject(
+  grouped: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+): void {
+  const declaration =
+    (nodes['@declaration.variable'] ?? nodes['@declaration.const']) &&
+    nodes['@declaration.name']?.parent?.parent;
+  const kind = declaration?.firstChild?.type;
+  if (kind === 'var')
+    grouped['@declaration.var-owner'] = syntheticCapture(
+      '@declaration.var-owner',
+      nodes['@declaration.name'],
+      '',
+    );
+  if (kind === 'const' || kind === 'let' || kind === 'var') {
+    // A constructor can explicitly return an existing object. Only literal allocations
+    // establish a new receiver on each evaluation, including under TS wrappers.
+    const value = propertyValueNode(
+      nodes['@declaration.name']?.parent?.childForFieldName('value') ?? undefined,
+    );
+    if (value?.type === 'object' || value?.type === 'array') {
+      grouped['@declaration.fresh-object'] = syntheticCapture(
+        '@declaration.fresh-object',
+        value,
+        kind,
+      );
+    }
+  }
+}
+
+function captureAssignmentValue(
+  grouped: Record<string, Capture>,
+  assignment: SyntaxNode,
+  right: SyntaxNode | null | undefined,
+): string | null | undefined {
+  const identifier = propertyValueNode(right ?? undefined);
+  const valueName =
+    identifier?.type === 'identifier' ? canonicalTypeScriptName(identifier.text) : undefined;
+  if (right && identifier && valueName) {
+    const value = syntheticCapture('@reference.value-ref', right, valueName);
+    grouped['@reference.value-ref'] = value;
+    grouped['@reference.name'] = syntheticCapture('@reference.name', identifier, valueName);
+  } else {
+    // Keep the RHS range for evaluation order. An opaque expression has no
+    // referenced function name; the written property key is already separate.
+    if (right)
+      grouped['@reference.value-ref'] = syntheticCapture('@reference.value-ref', right, '');
+    grouped['@reference.property-owner-clobber'] = syntheticCapture(
+      '@reference.property-owner-clobber',
+      assignment,
+      'true',
+    );
+  }
+  return valueName;
+}
+
+function previousPropertyStatement(
+  statement: SyntaxNode,
+  previousStatements: Map<number, SyntaxNode | null>,
+): SyntaxNode | null | undefined {
+  // Tree-sitter walks sibling prefixes for previousNamedSibling. Index a
+  // statement list once, skipping comments without revisiting that prefix.
+  if (!previousStatements.has(statement.id)) {
+    let prior: SyntaxNode | null = null;
+    for (const sibling of statement.parent?.namedChildren ?? []) {
+      if (sibling.isExtra) continue;
+      previousStatements.set(sibling.id, prior);
+      prior = sibling;
+    }
+  }
+  return previousStatements.get(statement.id);
+}
+
+// These RHS literals cannot invoke another reader between adjacent writes.
+const LITERAL_PROPERTY_VALUES = new Set(['number', 'string', 'true', 'false', 'null']);
+
+function previousMemberAssignment(
+  statement: SyntaxNode,
+  previousStatements: Map<number, SyntaxNode | null>,
+) {
+  const prior = previousPropertyStatement(statement, previousStatements);
+  const write = prior?.type === 'expression_statement' ? prior.firstNamedChild : null;
+  if (
+    write?.type === 'assignment_expression' &&
+    write.childForFieldName('left')?.type === 'member_expression'
+  )
+    return write;
+}
+
+/** Only a direct invocation or the first declarator's initializer begins
+ * immediately after its preceding statement. A nested call can run other code first. */
+function precedingMemberWrite(
+  call: SyntaxNode,
+  previousStatements: Map<number, SyntaxNode | null>,
+): SyntaxNode | null | undefined {
+  const parent = call.parent;
+  const statement =
+    parent?.type === 'variable_declarator' &&
+    parent.childForFieldName('value')?.id === call.id &&
+    parent.parent?.firstNamedChild?.id === parent.id
+      ? parent.parent
+      : parent;
+  if (
+    !statement ||
+    !['expression_statement', 'lexical_declaration', 'variable_declaration'].includes(
+      statement.type,
+    )
+  )
+    return;
+  if (statement.parent?.type !== 'statement_block' && statement.parent?.type !== 'program') return;
+  return previousMemberAssignment(statement, previousStatements)?.childForFieldName('right');
+}
+
+export function capturePropertyOwner(
+  grouped: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+  previousStatements: Map<number, SyntaxNode | null>,
+  definiteBodies: Map<number, boolean>,
+  propertyLoops: Map<number, PropertyLoopContext | null>,
+  out: CaptureMatch[],
+): void {
+  captureFreshObject(grouped, nodes);
+  capturePropertyReference(grouped, nodes, previousStatements, definiteBodies);
+  synthesizePropertyAssignmentLoop(grouped, nodes, propertyLoops, out);
+}
+
+function capturePropertyReference(
+  grouped: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+  previousStatements: Map<number, SyntaxNode | null>,
+  definiteBodies: Map<number, boolean>,
+): void {
+  const assignment = nodes['@reference.property-owner'];
+  const receiver = nodes['@reference.call.member'] && nodes['@reference.receiver'];
+  if (!assignment && receiver?.type === 'identifier') {
+    const value = precedingMemberWrite(nodes['@reference.call.member'], previousStatements);
+    if (value)
+      grouped['@reference.preceding-member-write'] = syntheticCapture(
+        '@reference.preceding-member-write',
+        value,
+        '',
+      );
+    return;
+  }
+  if (!assignment && !receiver) return;
+  const owner = assignment ?? receiver;
+  const name = propertyOwnerName(owner);
+  grouped['@reference.property-owner'] = syntheticCapture(
+    '@reference.property-owner',
+    owner,
+    name ?? '',
+  );
+  if (!assignment) return;
+  const expression = assignment.parent?.parent;
+  const right = expression?.childForFieldName('right');
+  const valueName = captureAssignmentValue(grouped, assignment, right);
+  const statement = expression?.parent;
+  if (statement?.type !== 'expression_statement') return;
+  if (!isDefinitePropertyBody(statement.parent, definiteBodies)) return;
+  const left = previousMemberAssignment(statement, previousStatements)?.childForFieldName('left');
+  const priorOwner = left?.childForFieldName('object');
+  const consecutive =
+    name &&
+    (valueName || LITERAL_PROPERTY_VALUES.has(right?.type ?? '')) &&
+    priorOwner &&
+    propertyOwnerName(priorOwner) === name &&
+    left?.childForFieldName('property')?.text === nodes['@reference.property-key'].text;
+  grouped['@reference.property-owner-straight'] = syntheticCapture(
+    '@reference.property-owner-straight',
+    assignment,
+    consecutive ? 'consecutive' : 'standalone',
+  );
+}
+
 /** Walks the parent chain from `node` (inclusive), returning the first node
  *  whose type matches, or null. Faster than `findNodeAtRange` when the caller
  *  already holds the anchor node — avoids re-scanning the tree from the root. */
-function findSelfOrAncestorOfType(node: SyntaxNode | undefined, type: string): SyntaxNode | null {
+export function findSelfOrAncestorOfType(
+  node: SyntaxNode | undefined,
+  type: string,
+): SyntaxNode | null {
   if (node === undefined) return null;
   let current: SyntaxNode | null = node;
   while (current !== null) {
@@ -422,7 +612,7 @@ function findSelfOrAncestorOfType(node: SyntaxNode | undefined, type: string): S
 
 /** Walks the parent chain from `node` (inclusive), returning the first node
  *  whose type is in the set, or null. Plural form of {@link findSelfOrAncestorOfType}. */
-function findSelfOrAncestorOfTypes(
+export function findSelfOrAncestorOfTypes(
   node: SyntaxNode | undefined,
   types: readonly string[],
 ): SyntaxNode | null {
@@ -469,6 +659,9 @@ export function emitTsScopeCaptures(
   }
 
   const out: CaptureMatch[] = [];
+  const propertyLoops = new Map<number, PropertyLoopContext | null>();
+  const previousStatements = new Map<number, SyntaxNode | null>();
+  const definiteBodies = new Map<number, boolean>();
   const rawMatches = getTsScopeQuery(grammarPath).matches(tree.rootNode);
   // Export evidence, read once per file (see `ts-js-export-marker.ts`).
   const exportEvidence = collectEsmExportEvidence(
@@ -933,6 +1126,15 @@ export function emitTsScopeCaptures(
       }
     }
     synthesizeReceiverChainCapture(grouped, groupedNodes['@reference.receiver'], literalMethodName);
+    // Fresh allocations and receiver evidence must precede loop classification.
+    capturePropertyOwner(
+      grouped,
+      groupedNodes,
+      previousStatements,
+      definiteBodies,
+      propertyLoops,
+      out,
+    );
     out.push(grouped);
 
     // Synthesize `this` receiver type-bindings on every function-like
