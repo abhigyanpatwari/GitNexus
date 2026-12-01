@@ -101,7 +101,7 @@ const UNWRAPPED_TYPES: ReadonlySet<string> = new Set([
   'await_expression',
 ]);
 function unwrap(node: Node | null): Node | null {
-  while (node && (UNWRAPPED_TYPES.has(node.type) || isVoidUnary(node))) node = firstNamed(node);
+  while (node && UNWRAPPED_TYPES.has(node.type)) node = firstNamed(node);
   return node;
 }
 /** Argument forms that can carry a parameter's value into a call. */

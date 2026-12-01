@@ -517,5 +517,13 @@ for (const [name, grammar, provider] of grammars.slice(1)) {
         ['readJson', '/api/family-summary'],
       ]);
     });
+
+    it('does not treat void value expressions as their string operand', () => {
+      const calls = extract(`
+        const path = void '/api/hidden';
+        readJson(path);
+      `);
+      expect(calls).toEqual([]);
+    });
   });
 }
