@@ -16,7 +16,7 @@ Commands below use `node .gitnexus/run.cjs <command>` — the project-local runn
 | `npx` / `bunx` / `pnpm dlx` **`gitnexus@latest`** | Floating registry tag — non-reproducible; may change between runs. Fine for bootstrap when no local runner exists. |
 | `gitnexus setup` → **global binary** on PATH | Persists the absolute path to that `gitnexus` / `gitnexus.cmd` launcher (`command` + `args: ["mcp"]`). Faster cold start, but the binary's version tracks whatever is installed globally and can change on upgrade. |
 | `gitnexus setup` → **npx fallback** (no global binary) | Persists `npx -y gitnexus@<package.json version>` (the version of the CLI that ran `setup`). This is the only setup path that pins a registry version. |
-| `gitnexus setup` → **existing HTTP MCP entry** | Left unchanged (`preserveHttpEntry`) — remote/`gitnexus serve` configs are not rewritten to a local launcher. |
+| `gitnexus setup` → **existing HTTP MCP entry** (Cursor / Claude Code only) | Those two editors pass `preserveHttpEntry`, so an existing remote/`gitnexus serve` HTTP entry is left unchanged. Other setup targets (Antigravity, OpenCode, CodeBuddy, Qoder, Droid, …) rewrite the local launcher entry and do **not** preserve HTTP. |
 | `node .gitnexus/run.cjs <cmd>` | Project-local runner written by `analyze`. Prefers a global `gitnexus` binary when present; otherwise may still fall back to `pnpm dlx` / `bunx` / `npx` with `@latest`. |
 
 Prefer `run.cjs` after the first successful analyze so the project carries its own entrypoint. Use an explicit `@latest` bootstrap only when recovering a missing runner.

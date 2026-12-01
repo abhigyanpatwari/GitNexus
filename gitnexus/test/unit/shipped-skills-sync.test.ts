@@ -4,10 +4,7 @@ import os from 'node:os';
 import path from 'node:path';
 import { RENAMED_SKILL_DIRS } from '../../src/cli/setup.js';
 import { STANDARD_SKILL_CATALOG, type StandardSkillName } from '../../src/cli/standard-skills.js';
-import {
-  getResourceDefinitions,
-  getResourceTemplates,
-} from '../../src/mcp/resources.js';
+import { getResourceDefinitions, getResourceTemplates } from '../../src/mcp/resources.js';
 
 // The engineering skill family is authored once under .claude/skills/ and
 // shipped as byte-identical copies through the npm package's skills/ directory
@@ -319,16 +316,17 @@ describe('intended standard-skill improvements stay in every applicable copy', (
       'gitnexus@latest',
       'gitnexus@<package.json version>',
       'preserveHttpEntry',
+      'Cursor / Claude Code only',
       'Inspect the configured MCP launcher',
       'may still fall back',
       '**Side effect:** writes the knowledge-graph index (LadybugDB)',
       'GITNEXUS_STORAGE_PATH',
       'GITNEXUS_STORAGE_ROOT',
       '### clean — Delete the index',
-      '**Side effect (destructive):** deletes the repo\'s index storage',
-      '### remove — Delete a registered repo\'s index by name/path',
+      "**Side effect (destructive):** deletes the repo's index storage",
+      "### remove — Delete a registered repo's index by name/path",
       'Unlike `clean`, the target is any registered alias/name/absolute path',
-      '**Side effect:** writes wiki output under the repo\'s **index storage** path',
+      "**Side effect:** writes wiki output under the repo's **index storage** path",
       'GITNEXUS_STORAGE_PATH',
       '**Side effect (publication):**',
       'interactive TTY',
