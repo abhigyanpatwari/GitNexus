@@ -3433,6 +3433,12 @@ typealias Done = () -> Int
 fun interface Runner { fun run(): Int }
 fun trailing(vararg values: Int, required: String) = values.size
 fun defaultTail(vararg values: String, optional: String = "") = values.size
+fun fixedNumber(required: Int, optional: Int = 0) = required + optional
+fun fixedCallback(required: Int, done: () -> Int) = done()
+fun fixedNominal(required: Int, done: RemoteRunner) = done.run()
+fun fixedAny(required: Int, done: Any) = done
+fun fixedExternal(required: Int, done: java.lang.Runnable) = done.run()
+fun fixedPayload(required: Int, done: Payload) = done
 fun optionalNumber(vararg values: Int, tail: Int = 0) = tail
 fun optionalCallback(vararg values: Int, done: () -> Int = { 0 }) = done()
 fun optionalSam(vararg values: Int, done: Runner = Runner { 0 }) = done.run()
@@ -3480,6 +3486,13 @@ fun useImportedSam(xs: IntArray) = importedSam(*xs) { 1 }
 fun chooseCallable(xs: IntArray) = pickTail(*xs) { 1 }
 fun ambiguousCallback(xs: IntArray) = bothCallable(*xs) { 1 }
 fun namedArray(xs: IntArray, arr: Array<String>) = arrayTail(*xs, tail = arr)
+fun fixedScalarLambda() = fixedNumber(1) { 2 }
+fun fixedDirectLambda() = fixedCallback(1) { 2 }
+fun fixedSamLambda() = fixedNominal(1) { 2 }
+fun fixedAnyLambda() = fixedAny(1) { 2 }
+fun fixedExternalLambda() = fixedExternal(1) {}
+fun invalidFixedPayload() = fixedPayload(1) {}
+fun invalidDuplicateFixed() = fixedCallback(1, done = { 2 }) { 3 }
 fun badOptionalTail(xs: IntArray) = optionalNumber(*xs) { 1 }
 fun badOptionalNoSpread() = optionalNumber { 1 }
 fun badFunctionVararg() = callbackVararg { 1 }
@@ -3560,6 +3573,10 @@ fun aliasOne() = Factory(2)`,
       ['bothSupplied', 'twoTails'],
       ['chooseCallable', 'pickTail'],
       ['defaultAllowsExtra', 'defaultTail'],
+      ['fixedAnyLambda', 'fixedAny'],
+      ['fixedDirectLambda', 'fixedCallback'],
+      ['fixedExternalLambda', 'fixedExternal'],
+      ['fixedSamLambda', 'fixedNominal'],
       ['namedArray', 'arrayTail'],
       ['namedLambda', 'callback'],
       ['optionalBoth', 'optionalLast'],
