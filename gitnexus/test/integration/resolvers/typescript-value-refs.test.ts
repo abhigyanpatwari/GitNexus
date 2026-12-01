@@ -577,7 +577,6 @@ export function runJsOrdered() {
       'runCast->castFirst',
       'runJsOrdered->jsOrderFirst',
       'runLet->letFirst',
-      'runLet->letSecond',
       'runLooped->loopFirst',
       'runLooped->loopSecond',
       'runOrdered->orderFirst',
@@ -593,6 +592,7 @@ export function runJsOrdered() {
   it('dispatches no call to a function assigned after it in the same run', () => {
     const later = new Set([
       'runOrdered->orderSecond',
+      'runLet->letSecond',
       'runCast->castSecond',
       'order-top.ts->topSecond',
       'runJsOrdered->jsOrderSecond',
@@ -779,5 +779,72 @@ export function insideJs() { const box = {}; (box).runJs = jsOne; box.runJs = js
 
   it('retains the registration reference for a dynamic owner', () => {
     expect(uses.some((edge) => edge.source === 'dynamic' && edge.target === 'first')).toBe(true);
+  });
+});
+
+// Assert every CALLS producer. A lexical member-cell fallback must not add back
+// the overwritten target after ordered property dispatch has resolved the site.
+describe.each(['js', 'ts'])('receiver allocations in .%s', (extension) => {
+  let repoDir: string;
+  let calls: RelEdge[];
+  const cases = [
+    ['before', 'box.run = first; box.run(); box = {}; box.run = last;', ['first']],
+    ['after', 'box.run = first; box = {}; box.run();', []],
+    ['afterArray', 'box.run = first; box = []; box.run();', []],
+    ['reinstall', 'box.run = first; box = {}; box.run = last; box.run();', ['last']],
+    ['later', 'box.run = first; box = {}; box.run(); box.run = last;', []],
+    ['optional', 'box.run = first; if (flag) box = {}; box.run();', ['first']],
+    ['loop', 'box.run = first; while (flag) { box = {}; flag = false; } box.run();', ['first']],
+    ['shadow', 'box.run = first; { let box = {}; box = {}; } box.run();', ['first']],
+    [
+      'conditionalClass',
+      'box.run = first; if (flag) {class C {static {box = {};}}} box.run();',
+      ['first'],
+    ],
+    ['opaque', 'box.run = first; box.run = flag.lookup(); box.run();', []],
+    ['twoOwners', 'const other = {}; box.run = first; other.run = last; box.run();', ['first']],
+    ['staticWrites', 'class C {static {box.run = first; box.run = last; box.run();}}', ['last']],
+    ['staticClear', 'class C {static {box.run = first; box.run = 3; box.run();}}', []],
+    ['sharedAlias', 'box = flag; if(flag) box.run(); box.run = first;', ['first']],
+    ['unassignedOwner', 'const other = {}; box.run = first; other.run();', []],
+    ['logical', 'box.run = first; if (flag) box.run &&= last; box.run();', ['first', 'last']],
+    ['indirect', 'box.run = first; box.run = flag ? last : first; box.run();', ['first', 'last']],
+    ['sharedClear', 'box = flag; box.run = first; box.run = 0; box.run();', []],
+    ['priorInvocation', 'box = flag; box.run(); box.run = first; box.run = 3;', []],
+    ['compound', 'box.run += first; box.run();', []],
+  ] as const;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-receiver-lifetime-'));
+    const files: Record<string, string> = {
+      ['handlers.' + extension]: 'export function first() {} export function last() {}',
+    };
+    for (const [name, body] of cases) {
+      files[name + '.' + extension] =
+        `import { first, last } from './handlers'; export function ${name}(flag) { let box = {}; ${body} }`;
+    }
+    files['same-file.' + extension] =
+      `function localHandler(){} export function cleared() { let box={}; box.run=localHandler; box={}; box.run(); }`;
+    writeFixtureRepo(repoDir, files);
+    const result = await runPipelineFromRepo(repoDir, () => {}, {});
+    calls = getRelationships(result, 'CALLS');
+  }, 120000);
+  afterAll(() => {
+    if (repoDir) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('clears a same-file callable seed when the receiver changes', () => {
+    expect(
+      calls.filter((edge) => edge.source === 'cleared' && edge.target === 'localHandler'),
+    ).toEqual([]);
+  });
+
+  it.each(cases)('%s calls only the reaching handlers', (name, _body, expected) => {
+    const handlers = calls.filter(
+      (edge) =>
+        edge.sourceFilePath === name + '.' + extension &&
+        edge.targetFilePath === 'handlers.' + extension,
+    );
+    expect(handlers.map((edge) => edge.target).sort()).toEqual(expected);
   });
 });
