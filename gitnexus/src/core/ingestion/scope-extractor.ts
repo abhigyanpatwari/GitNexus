@@ -260,6 +260,9 @@ export function extract(
     parsedImports: Object.freeze(parsedImports.slice()),
     localDefs: Object.freeze(localDefs.slice()),
     referenceSites: Object.freeze(referenceSites.slice()),
+    ...(partitioned.propertyResets.length
+      ? { propertyOwnerResets: partitioned.propertyResets }
+      : {}),
     ...(partitioned.propertyLoops.length
       ? { propertyLoopChildren: partitioned.propertyLoops }
       : {}),
@@ -282,6 +285,7 @@ interface Partitioned {
   readonly reference: readonly CaptureMatch[];
   readonly callableFlow: readonly CaptureMatch[];
   readonly callResultAssignment: readonly CaptureMatch[];
+  readonly propertyResets: { declaration: Range; write: Range }[];
   readonly propertyLoops: { parent: Range; child: Range }[];
 }
 
@@ -303,9 +307,17 @@ function partitionByTopic(matches: readonly CaptureMatch[]): Partitioned {
   const reference: CaptureMatch[] = [];
   const callableFlow: CaptureMatch[] = [];
   const callResultAssignment: CaptureMatch[] = [];
+  const propertyResets: Partitioned['propertyResets'] = [];
   const propertyLoops: { parent: Range; child: Range }[] = [];
 
   for (const match of matches) {
+    if (match['@property-owner.reset'] && match['@property-owner.declaration']) {
+      propertyResets.push({
+        declaration: match['@property-owner.declaration'].range,
+        write: match['@property-owner.reset'].range,
+      });
+      continue;
+    }
     if (match['@property-loop.child'] && match['@property-loop.parent']) {
       propertyLoops.push({
         parent: match['@property-loop.parent'].range,
@@ -349,6 +361,7 @@ function partitionByTopic(matches: readonly CaptureMatch[]): Partitioned {
     callableFlow,
     callResultAssignment,
     propertyLoops,
+    propertyResets,
   };
 }
 
