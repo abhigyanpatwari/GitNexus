@@ -15,12 +15,14 @@ const logLines = () =>
     .mock.calls.map((call) => call.join(' '))
     .join('\n');
 
-const execFileMock = vi.fn((...args: any[]) => {
+function succeedExecFile(...args: unknown[]) {
   const callback = args.at(-1);
   if (typeof callback === 'function') {
     callback(null, '', '');
   }
-});
+}
+
+const execFileMock = vi.fn(succeedExecFile);
 
 // By default, execFileSync throws (simulating `which gitnexus` not found)
 // so getMcpEntry() falls back to the npx path.
@@ -58,7 +60,7 @@ describe('setupClaudeCode', () => {
   beforeEach(async () => {
     vi.resetModules();
     vi.clearAllMocks();
-    execFileMock.mockReset();
+    execFileMock.mockReset().mockImplementation(succeedExecFile);
 
     originalHome = process.env.HOME;
     originalUserProfile = process.env.USERPROFILE;
