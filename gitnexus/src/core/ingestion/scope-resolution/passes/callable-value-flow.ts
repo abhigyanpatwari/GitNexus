@@ -92,7 +92,7 @@ export interface EmitCallableValueFlowInput {
   /** When set, skip a second `collectDeferredIndirectSites` walk. */
   readonly deferredIndirectSites?: ReadonlySet<string>;
   /** Member invokes whose direct registrations are owned by property dispatch.
-   * Their callees already participate in actual→formal flow via calleeIds. */
+   * If the fan-out cap allows emission, calleeIds already carries those targets into actual→formal flow. */
   readonly handledPropertyCalls?: ReadonlySet<string>;
   /** When set, skip a second `referenceSites` signature walk. */
   readonly callSignaturesBySite?: ReadonlyMap<string, CallableFlowExpectedSignature>;
