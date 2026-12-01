@@ -522,7 +522,7 @@ export interface Callsite {
   readonly namedArguments?: readonly string[];
   /** Zero-based source positions of the labels in a mixed positional/named argument list. */
   readonly namedArgumentPositions?: readonly number[];
-  /** Kotlin's lambda following the closing parenthesis binds the final parameter. */
+  /** A callable expression outside the direct argument list binds the final parameter. */
   readonly hasTrailingLambda?: true;
   /** Direct array spreads must bind a variadic parameter. Non-spread calls
    * carry no sidecar. Names and positions retain the source binding evidence. */
