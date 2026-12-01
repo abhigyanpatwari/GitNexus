@@ -1,3 +1,4 @@
+import { containsRange } from '../rename-tree-sitter.js';
 import { declarationPosition } from './package-facts.js';
 import type { BindingRef, Range, ReferenceSite, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
@@ -19,6 +20,7 @@ type ConstructorArity = {
   readonly names?: readonly string[];
   readonly requiredNames?: readonly string[];
   readonly sam?: true;
+  readonly isPrivate?: true;
   readonly max?: number;
   readonly variadic?: { readonly index: number; readonly name: string };
 };
@@ -28,12 +30,18 @@ export type KotlinClassifierEntry = readonly [
 ];
 const classifiers = new Map<string, ReadonlyMap<string, readonly ConstructorArity[]>>();
 
-function constructorArity(params: readonly KotlinParameter[]): ConstructorArity {
+function constructorArity(ctor: SyntaxNode, params: readonly KotlinParameter[]): ConstructorArity {
   const { parameterNames, requiredParameterNames, requiredParameterCount } =
     kotlinParameterBinding(params);
   const index = params.findIndex((param) => param.isVariadic);
   const variadicName = parameterNames?.[index];
+  const isPrivate = ctor.namedChildren
+    .find((child) => child.type === 'modifiers')
+    ?.namedChildren.some(
+      (modifier) => modifier.type === 'visibility_modifier' && modifier.text === 'private',
+    );
   return {
+    ...(isPrivate && { isPrivate: true }),
     names: params.length ? parameterNames : [],
     requiredNames: requiredParameterNames,
     ...(variadicName && { variadic: { index, name: variadicName } }),
@@ -76,9 +84,9 @@ function captureKotlinClassifier(node: SyntaxNode): readonly ConstructorArity[] 
   const secondary =
     body?.namedChildren.filter((child) => child.type === 'secondary_constructor') ?? [];
   const arities = secondary.map((ctor) =>
-    constructorArity(kotlinMethodConfig.extractParameters?.(ctor) ?? []),
+    constructorArity(ctor, kotlinMethodConfig.extractParameters?.(ctor) ?? []),
   );
-  if (primary) arities.push(constructorArity(primaryParameters(primary)));
+  if (primary) arities.push(constructorArity(primary, primaryParameters(primary)));
   else if (!secondary.length) arities.push({ min: 0, max: 0, names: [] });
   return arities;
 }
@@ -109,11 +117,18 @@ export function clearKotlinClassifierEntries(): void {
   classifiers.clear();
 }
 
-function excludesCall(def: SymbolDefinition, site: ReferenceSite): boolean {
+function excludesCall(def: SymbolDefinition, site: ReferenceSite, file: string): boolean {
   const arity = site.arity;
   if (!isClassLike(def.type) || !def.nameRange || arity === undefined) return false;
   const shapes = classifiers.get(def.filePath)?.get(declarationPosition(def.nameRange));
-  return shapes?.every((shape) => excludesConstructorShape(shape, site, arity)) ?? false;
+  const outsideClass =
+    file !== def.filePath ||
+    (def.declarationRange !== undefined && !containsRange(def.declarationRange, site.atRange));
+  return (
+    shapes?.every(
+      (shape) => (shape.isPrivate && outsideClass) || excludesConstructorShape(shape, site, arity),
+    ) ?? false
+  );
 }
 
 function excludesConstructorShape(
@@ -151,7 +166,8 @@ export const resolveKotlinClassifierFactory: ScopeResolver['resolveUnqualifiedCa
   const files = factories.get(scopes);
   if (!files?.size) return;
   const file = scopes.scopeTree.getScope(site.inScope)?.filePath;
-  const candidates = file === undefined ? undefined : files.get(file)?.get(site.name);
+  if (file === undefined) return;
+  const candidates = files.get(file)?.get(site.name);
   if (!candidates?.length) return;
   const claim = lookupNameClaim(site.inScope, site.name, scopes, {
     position: site.atRange,
@@ -161,7 +177,7 @@ export const resolveKotlinClassifierFactory: ScopeResolver['resolveUnqualifiedCa
   if (
     claim.scope?.kind !== 'Module' ||
     !claim.bindings.length ||
-    !claim.bindings.every((ref) => excludesCall(ref.def, site))
+    !claim.bindings.every((ref) => excludesCall(ref.def, site, file))
   )
     return;
   const arity = (def: SymbolDefinition) => kotlinArityCompatibility(def, site);
