@@ -1108,6 +1108,16 @@ export function emitFreeCallFallback(
           name: site.name,
           range: site.atRange,
         });
+      } else if (!fnDefFromProvider) {
+        options.recordResolutionOutcome?.(
+          providerCallOutcome(
+            { kind: 'resolved', definition: fnDef },
+            site,
+            parsed.filePath,
+            'free-call-fallback',
+            outcomeContext,
+          ),
+        );
       }
       const relId = `rel:CALLS:${callerGraphId}->${tgtGraphId}`;
       // One edge per (caller, callee): `staticGated` is the AND over every site

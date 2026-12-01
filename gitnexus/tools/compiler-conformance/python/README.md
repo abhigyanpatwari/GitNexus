@@ -28,4 +28,4 @@ They also run in the standard Vitest suite, which requires no Python interpreter
 - CPython 3.11 runs list, set, and dict comprehensions in anonymous frames. A fixture that selects calls inside those comprehensions requires CPython 3.12 or later, which inlines them. Generator expressions run in anonymous frames on all supported versions.
 - Select module and function or method bodies as callers. Calls from class bodies require class declaration coordinates that the GitNexus report may lack.
 - Use UTF-8 fixtures for the paired comparison. The CPython reporter also honors source encoding declarations and UTF-8 BOMs.
-- Static-only fixtures that intentionally raise runtime errors (e.g. stub classes) or free-call fixtures whose edges currently collapse without `resolutionOutcomes` sites (`collapsedIdentity`) are excluded from this initial manifest until free-call site spans are emitted.
+- Static-only fixtures that intentionally raise runtime errors (e.g. stub classes) are excluded from the runtime manifest.

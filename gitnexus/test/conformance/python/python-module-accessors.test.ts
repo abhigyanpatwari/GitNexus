@@ -218,11 +218,9 @@ def existing():
       (outcome) => outcome.filePath === 'pkg/conditional.py',
     );
     expect(
-      outcomes.map((outcome) =>
-        outcome.kind === 'suppressed'
-          ? [outcome.range.startLine, outcome.receiverOrigin]
-          : undefined,
-      ),
+      outcomes
+        .filter((outcome) => outcome.kind === 'suppressed')
+        .map((outcome) => [outcome.range.startLine, outcome.receiverOrigin]),
     ).toEqual([
       [12, 'unknown'],
       [18, 'unknown'],
