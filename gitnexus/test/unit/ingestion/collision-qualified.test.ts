@@ -7,6 +7,8 @@ import { csharpClassConfig } from '../../../src/core/ingestion/class-extractors/
 import { getCsharpParser } from '../../../src/core/ingestion/languages/csharp/query.js';
 import { kotlinProvider } from '../../../src/core/ingestion/languages/kotlin.js';
 import { getKotlinParser } from '../../../src/core/ingestion/languages/kotlin/query.js';
+import { swiftProvider } from '../../../src/core/ingestion/languages/swift.js';
+import { getSwiftParser } from '../../../src/core/ingestion/languages/swift/query.js';
 import type { SyntaxNode } from '../../../src/core/ingestion/utils/ast-helpers.js';
 
 describe('per-file type owner discovery', () => {
@@ -132,5 +134,34 @@ itKotlin('reuses the Kotlin owner index across both provider hooks', () => {
     expect(scans).not.toHaveBeenCalled();
   } finally {
     scans.mockRestore();
+  }
+});
+
+const itSwift = it.skipIf(optionalGrammarGate(SupportedLanguages.Swift).skip);
+
+itSwift('matches Swift extension captures and member owners to visible declarations', () => {
+  const source = [
+    'extension Outer /* owner */ .`Item` {}',
+    'extension External.Item {}',
+    'enum Outer { struct Item {} }',
+    'func shadow() { enum Outer { enum Item {} } }',
+  ].join('\n');
+  const root = getSwiftParser().parse(source).rootNode;
+  expect(root.hasError).toBe(false);
+  const [local, external] = root.namedChildren;
+  for (const [definitionNode, name, label, skip] of [
+    [local, 'Outer.Item', 'Struct', true],
+    [external, 'External.Item', 'Class', false],
+  ] as const) {
+    const owner = swiftProvider.resolveContainerTypeOwner(definitionNode, 'Model.swift');
+    expect(owner).toEqual({ name, label });
+    expect(
+      swiftProvider.classExtractor.shouldSkipClassCapture?.({
+        definitionNode,
+        nameNode: definitionNode.childForFieldName('name') ?? undefined,
+        captureMap: {},
+        nodeLabel: 'Class',
+      }),
+    ).toBe(skip);
   }
 });
