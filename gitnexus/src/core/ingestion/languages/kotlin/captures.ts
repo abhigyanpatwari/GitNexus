@@ -1789,7 +1789,7 @@ function captureLambdaArgumentShape(
   call: SyntaxNode,
   args: readonly SyntaxNode[],
 ): void {
-  if (grouped['@reference.call.free'] && args.length === 1 && isScalarLiteralArgument(args[0])) {
+  if (args.length === 1 && isScalarLiteralArgument(args[0])) {
     grouped['@reference.single-scalar-literal'] = syntheticCapture(
       '@reference.single-scalar-literal',
       call,
@@ -1925,6 +1925,7 @@ function extensionFreeCallFallback(
     '@reference.named-spreads',
     '@reference.named-arguments',
     '@reference.named-argument-positions',
+    '@reference.single-scalar-literal',
     '@reference.trailing-lambda',
   ]) {
     if (grouped[marker]) out[marker] = grouped[marker];
