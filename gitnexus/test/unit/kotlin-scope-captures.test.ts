@@ -128,7 +128,44 @@ describe('Kotlin scope captures', () => {
     ).toEqual(['incompatible', 'compatible']);
   });
 
-  it('reads the declaration labels at most once for reordered named arguments', () => {
+  it('binds mixed named and positional arguments in Kotlin source order', () => {
+    const source = `fun f(a: Int = 0, b: Int, c: Int) = a + b + c
+      fun v(vararg xs: Int, a: Int, b: Int) = a + b
+      fun mix() {
+        f(a=1, 2, 3)
+        f(1, b=2, 3)
+        f(1, c=3, b=2)
+        f(1, 2, a=3)
+        f(b=2, 1, c=3)
+        f(1, c=3, 2)
+        v(xs=intArrayOf(1), 2, 3)
+        v(1, a=2, 3)
+        v(1, xs=intArrayOf(2), b=3)
+      }`;
+    const parsed = extractParsedFile(kotlinProvider, source, 'Mixed.kt');
+    if (!parsed) throw new Error('expected parsed mixed calls');
+    const functions = new Map(parsed.localDefs.map((def) => [def.qualifiedName, def]));
+    const verdicts = parsed.referenceSites
+      .filter((site) => ['f', 'v'].includes(site.name) && site.kind === 'call')
+      .map((site) => {
+        const def = functions.get(site.name);
+        if (!def || site.arity === undefined) throw new Error('expected complete callable facts');
+        return kotlinArityCompatibility(def, { ...site, arity: site.arity });
+      });
+    expect(verdicts).toEqual([
+      'compatible',
+      'compatible',
+      'compatible',
+      'incompatible',
+      'incompatible',
+      'incompatible',
+      'compatible',
+      'incompatible',
+      'incompatible',
+    ]);
+  });
+
+  it('reads declaration labels linearly for reordered and mixed arguments', () => {
     for (const size of [16, 32, 64, 128]) {
       const labels = Array.from({ length: size }, (_, i) => `arg${i}`);
       let reads = 0;
@@ -140,6 +177,25 @@ describe('Kotlin scope captures', () => {
       });
       expect(acceptsArgumentNames(declared, [...labels].reverse())).toBe(true);
       expect(reads).toBeLessThanOrEqual(size);
+      reads = 0;
+      const positions = labels.map((_, i) => i).filter((i) => i % 2 === 0);
+      expect(
+        kotlinArityCompatibility(
+          {
+            nodeId: 'mixed',
+            type: 'Function',
+            filePath: 'Mixed.kt',
+            parameterCount: size,
+            parameterNames: declared,
+          },
+          {
+            arity: size,
+            namedArguments: positions.map((i) => labels[i]),
+            namedArgumentPositions: positions,
+          },
+        ),
+      ).toBe('compatible');
+      expect(reads).toBeLessThanOrEqual(2 * size + 1);
       expect(acceptsArgumentNames(undefined, [labels[0], labels[0]])).toBe(false);
     }
   });
