@@ -14,6 +14,7 @@ import { resolveGraphPath } from '../../storage/shared-store.js';
 import { BRANCHES_DIR, branchSlug } from '../../storage/branch-index.js';
 import { mapPool } from '../../storage/map-pool.js';
 import { DiscoveryMetadataCache } from '../../storage/storage-resolver.js';
+import { MODULE_MEMBERSHIP_REASON } from '../../core/graph/edge-reasons.js';
 import { relationshipIntegrityForCaller } from '../../core/graph/relationship-integrity.js';
 import fs from 'fs/promises';
 import path from 'path';
@@ -673,6 +674,8 @@ interface ImpactFrontierEdge {
   confidence: unknown;
   /** `n.id` — the frontier node this edge was reached FROM. */
   sourceId: string;
+  /** Indexer evidence, when available. Synthetic type matches are credited separately. */
+  reason?: string;
   /** Edge sits in a branch proven dead at index time (`GraphRelationship.staticGated`). */
   staticGated?: boolean;
 }
@@ -1255,8 +1258,52 @@ async function callableValueReferenceBoundaries(
   };
 }
 
+export function reindexCheckoutKey(value: string): string {
+  const canonical = canonicalizePath(value);
+  return process.platform === 'win32' ? canonical.toLowerCase() : canonical;
+}
+
+type ReindexSortRow = { entry: DiscoveredRegistryEntry; key: Buffer };
+
+function groupReindexPathBytes(rows: ReindexSortRow[], offset: number) {
+  const buckets = new Map<number, ReindexSortRow[]>();
+  for (const row of rows) {
+    const digit = row.key[offset] ?? -1;
+    const bucket = buckets.get(digit);
+    if (bucket) bucket.push(row);
+    else buckets.set(digit, [row]);
+  }
+  return buckets;
+}
+
+// Big-endian UTF-16 bytes preserve JavaScript's path order, including surrogate
+// pairs, without repeatedly comparing whole paths to assign registry IDs.
+function orderReindexRegistrations(entries: DiscoveredRegistryEntry[]): DiscoveredRegistryEntry[] {
+  const keyed = entries.map<ReindexSortRow>((entry) => ({
+    entry,
+    key: Buffer.from(path.resolve(entry.path), 'utf16le').swap16(),
+  }));
+  const ordered: DiscoveredRegistryEntry[] = [];
+  const stack = [{ rows: keyed, byte: 0 }];
+  while (stack.length) {
+    const { rows, byte } = stack.pop()!;
+    if (rows.length < 2 || byte < 0) {
+      for (const row of rows) ordered.push(row.entry);
+      continue;
+    }
+    const buckets = groupReindexPathBytes(rows, byte);
+    // At most 256 byte values and one end marker. Pop the smallest first.
+    for (const digit of [...buckets.keys()].sort((a, b) => b - a)) {
+      stack.push({ rows: buckets.get(digit)!, byte: digit < 0 ? -1 : byte + 1 });
+    }
+  }
+  return ordered;
+}
+
 /** Per-call extras the MCP server hands to {@link LocalBackend.callTool}. */
 export interface McpToolCallContext {
+  /** The validated, request-scoped list used by the eval server to select this checkout. */
+  reindexTargets?: ReadonlyArray<Pick<RepoListing, 'name' | 'path'>>;
   /** `refresh_index` progress, as the analyze worker reports it (percent 0-100). */
   onProgress?: (percent: number, message: string) => void;
 }
@@ -2164,6 +2211,7 @@ export class LocalBackend {
    */
   private async refreshRepos(
     discovery?: DiscoveryMetadataCache,
+    reindexOrder = false,
   ): Promise<Map<string, DiscoveryHandle>> {
     const sequence = ++this.registryRefreshSequence;
     const entries: DiscoveredRegistryEntry[] = discovery
@@ -2190,11 +2238,13 @@ export class LocalBackend {
     // each path-derived suffix become a pure function of the resolved-path set,
     // not of iteration order, so a memorized id can't drift to a different
     // clone after a registry reorder (#2067 follow-up).
-    const ordered = [...entries].sort((a, b) => {
-      const ra = path.resolve(a.path);
-      const rb = path.resolve(b.path);
-      return ra < rb ? -1 : ra > rb ? 1 : 0;
-    });
+    const ordered = reindexOrder
+      ? orderReindexRegistrations(entries)
+      : [...entries].sort((a, b) => {
+          const ra = path.resolve(a.path);
+          const rb = path.resolve(b.path);
+          return ra < rb ? -1 : ra > rb ? 1 : 0;
+        });
 
     for (const entry of ordered) {
       // path.resolve (not canonicalizePath) matches the pre-#2054 collision
@@ -2382,7 +2432,11 @@ export class LocalBackend {
   async selectToolRepository(
     repoParam?: string,
     branch?: string,
-    options: { allowCwdDefault?: boolean; refreshRegistry?: boolean } = {},
+    options: {
+      allowCwdDefault?: boolean;
+      refreshRegistry?: boolean;
+      reindexTargets?: McpToolCallContext['reindexTargets'];
+    } = {},
   ): Promise<RepoHandle> {
     const allowCwdDefault = options.allowCwdDefault === true;
     const mayRefresh = options.refreshRegistry !== false;
@@ -2396,9 +2450,14 @@ export class LocalBackend {
       refreshed = true;
     }
 
+    const lookup = options.reindexTargets
+      ? this.reindexLookups.get(options.reindexTargets)
+      : undefined;
     let result: RepoHandle | null;
     try {
-      result = this.resolveRepoFromCache(repoParam, allowCwdDefault);
+      const fromReindex =
+        repoParam && lookup?.snapshot === this.repos ? lookup.resolve(repoParam) : undefined;
+      result = fromReindex ?? this.resolveRepoFromCache(repoParam, allowCwdDefault);
     } catch (err) {
       if (!(err instanceof RegistryAmbiguousTargetError)) throw err;
       if (!mayRefresh || refreshed) throw err;
@@ -2424,7 +2483,10 @@ export class LocalBackend {
       // (repo, cwd) pair on stderr. We do not fail or refuse to
       // serve — the index is still the best answer we have — but
       // the operator/agent has to know the answer may be stale.
-      this.maybeWarnSiblingDrift(result).catch(() => {
+      this.maybeWarnSiblingDrift(
+        result,
+        lookup?.snapshot === this.repos ? lookup.cwdMatches : undefined,
+      ).catch(() => {
         /* best-effort; never throw from resolveRepo */
       });
       const repo = { ...(await this.applyBranchScope(this.followSharedGraph(result), branch)) };
@@ -2895,6 +2957,42 @@ export class LocalBackend {
     return (await this.discoverRepos(visible)).repositories;
   }
 
+  // Only arrays issued by this backend can identify a registry snapshot.
+  private readonly reindexLookups = new WeakMap<
+    NonNullable<McpToolCallContext['reindexTargets']>,
+    {
+      snapshot: Map<string, DiscoveryHandle>;
+      resolve: (checkout: string) => RepoHandle | undefined;
+      cwdMatches: Map<string, ReturnType<typeof checkCwdMatch>>;
+    }
+  >();
+
+  /** Refresh routing before selecting a checkout, without formatting display-only sibling lists. */
+  async listReindexTargets(): Promise<Array<Pick<RepoListing, 'name' | 'path'>>> {
+    const snapshot = await this.refreshRepos(this.discoveryMetadata, true);
+    const targets = Array.from(snapshot.values(), ({ name, repoPath }) => ({
+      name,
+      path: repoPath,
+    }));
+    let byPath: Map<string, RepoHandle> | undefined;
+    this.reindexLookups.set(targets, {
+      snapshot,
+      cwdMatches: new Map(),
+      resolve: (checkout) => {
+        if (!path.isAbsolute(checkout)) return undefined;
+        if (!byPath) {
+          byPath = new Map();
+          for (const handle of snapshot.values()) {
+            const key = reindexCheckoutKey(handle.repoPath);
+            if (!byPath.has(key)) byPath.set(key, handle);
+          }
+        }
+        return byPath.get(reindexCheckoutKey(checkout));
+      },
+    });
+    return targets;
+  }
+
   private async discoverRepos(
     visible?: (repoPath: string) => boolean,
     page?: { limit: number; offset: number },
@@ -3047,7 +3145,10 @@ export class LocalBackend {
    * result is cached so subsequent `resolveRepo()` calls don't
    * re-shell-out to git.
    */
-  private async maybeWarnSiblingDrift(handle: RepoHandle): Promise<void> {
+  private async maybeWarnSiblingDrift(
+    handle: RepoHandle,
+    cwdMatches?: Map<string, ReturnType<typeof checkCwdMatch>>,
+  ): Promise<void> {
     if (!handle.remoteUrl) return;
     let cwd: string;
     try {
@@ -3063,7 +3164,12 @@ export class LocalBackend {
     const cacheKey = `${handle.id}|${cwd}`;
     if (this.warnedSiblingDrift.has(cacheKey)) return;
 
-    const match = await checkCwdMatch(cwd);
+    let pending = cwdMatches?.get(cwd);
+    if (!pending) {
+      pending = checkCwdMatch(cwd);
+      cwdMatches?.set(cwd, pending);
+    }
+    const match = await pending;
     if (
       match.match !== 'sibling-by-remote' ||
       !match.entry ||
@@ -3268,6 +3374,7 @@ export class LocalBackend {
       p.repo as string | undefined,
       p.branch as string | undefined,
       {
+        reindexTargets: method === MCP_REFRESH_TOOL ? context.reindexTargets : undefined,
         allowCwdDefault:
           method === MCP_REFRESH_TOOL
             ? false
@@ -3325,7 +3432,8 @@ export class LocalBackend {
       case 'grep':
         return this.withToolStaleness(repo, await this.grep(repo, p));
       case MCP_REFRESH_TOOL:
-        return this.refreshIndex(repo, p, context);
+        // The long-running worker needs only the progress callback, not the selection snapshot.
+        return this.refreshIndex(repo, p, { onProgress: context.onProgress });
       default:
         throw new Error(`Unknown tool: ${method}`);
     }
@@ -7890,19 +7998,31 @@ export class LocalBackend {
       };
     }
 
+    const depthLimited = frontier.length > 0 && reachedDepth === maxDepth;
+    let suggestion: string;
+    if (truncated) {
+      suggestion =
+        'Search was truncated at a traversal cap before exhausting the graph — a path ' +
+        'may still exist. Narrow the search (a lower --depth, or trace from a more ' +
+        'specific symbol), or use gitnexus context <symbol> to inspect connections.';
+    } else if (depthLimited) {
+      suggestion =
+        `No path found within the depth limit of ${maxDepth}. Longer paths were not searched. ` +
+        'Use gitnexus context on the furthest symbol to inspect its connections.';
+    } else {
+      suggestion =
+        'No directed path found. The call chain likely breaks at dynamic dispatch, ' +
+        'reflection, or an external API boundary. Try gitnexus context <symbol> to see ' +
+        "both symbols' connections, or check if an interface/abstraction bridges them.";
+    }
+
     return {
       status: 'no_path',
       from: { name: fromSym.name, filePath: fromSym.filePath, startLine: fromSym.startLine },
       to: { name: toSym.name, filePath: toSym.filePath, startLine: toSym.startLine },
       furthest: lastReached ? { ...lastReached, depth: reachedDepth } : null,
-      ...(truncated ? { truncated: true } : {}),
-      suggestion: truncated
-        ? 'Search was truncated at a traversal cap before exhausting the graph — a path ' +
-          'may still exist. Narrow the search (a lower --depth, or trace from a more ' +
-          'specific symbol), or use gitnexus context <symbol> to inspect connections.'
-        : 'No directed path found. The call chain likely breaks at dynamic dispatch, ' +
-          'reflection, or an external API boundary. Try gitnexus context <symbol> to see ' +
-          "both symbols' connections, or check if an interface/abstraction bridges them.",
+      ...(truncated || depthLimited ? { truncated: true } : {}),
+      suggestion,
     };
   }
 
@@ -8991,6 +9111,10 @@ export class LocalBackend {
     void aopMetadataPromise.catch(() => undefined);
     const impacted: any[] = [];
     const visited = new Set<string>([symId]);
+    // The display edge is chosen separately. Keep the first depth with evidence
+    // stronger than a generic module import so direct and total risk stay distinct.
+    const symbolEvidenceDepth = new Map<string, number>();
+    const importTarget = direction === 'upstream' && symType !== 'File' ? symId : undefined;
     const pdgBridgeEvidenceById = new Map<string, PdgBridgeEvidenceInfo>();
     let frontier = [symId];
     const typeImportEdges: ImpactFrontierEdge[] = [];
@@ -9080,6 +9204,7 @@ export class LocalBackend {
                   safeMinConfidence,
                 );
                 for (const row of matches) {
+                  symbolEvidenceDepth.set(row.id, 1);
                   typeImportEdges.push({
                     id: row.id,
                     name: row.name,
@@ -9177,6 +9302,7 @@ export class LocalBackend {
           const memberId = row.id || row[0];
           if (memberId && !visited.has(memberId)) {
             visited.add(memberId);
+            symbolEvidenceDepth.set(memberId, 1);
             objectCallableFrontier.push(memberId);
             impacted.push({
               depth: 1,
@@ -9313,6 +9439,7 @@ export class LocalBackend {
             relType: rel.relType || rel[5],
             confidence: rel.confidence ?? rel[6],
             sourceId: String(rel.sourceId ?? rel[0] ?? ''),
+            reason: rel.reason ?? rel[8],
             // Set only by languages that compute static gating (Zig); null/undefined
             // from older indexes or other languages reads as live.
             ...((rel.staticGated ?? rel[7]) === true ? { staticGated: true } : {}),
@@ -9340,6 +9467,15 @@ export class LocalBackend {
 
         for (const edge of edges) {
           if (!includeTests && isTestFilePath(edge.filePath)) continue;
+          // An explicit import of the target itself is a dependency. The declaring
+          // file seed and the synthetic module-membership hub do not identify a use.
+          const namedImport =
+            edge.sourceId === importTarget &&
+            edge.reason &&
+            edge.reason !== MODULE_MEMBERSHIP_REASON;
+          if ((edge.relType !== 'IMPORTS' || namedImport) && !symbolEvidenceDepth.has(edge.id)) {
+            symbolEvidenceDepth.set(edge.id, depth);
+          }
 
           // Bridge evidence is computed for EVERY edge (not just the first to
           // reach a node) and the strongest verdict across all parents is kept
@@ -9444,6 +9580,31 @@ export class LocalBackend {
 
     // ── Enrichment: affected processes, modules, risk ──────────────
     const directCount = (grouped[1] || []).length;
+
+    // #3602: exclude generic file imports from each risk axis. A later use
+    // counts towards total reach without promoting an importer to a direct use.
+    const importsOnlyCount = impacted.reduce(
+      (count: number, item: { id: string }) => count + Number(!symbolEvidenceDepth.has(item.id)),
+      0,
+    );
+    const importsOnlyDirectCount = (grouped[1] || []).reduce(
+      (count: number, item: { id: string }) =>
+        count + Number(symbolEvidenceDepth.get(item.id) !== 1),
+      0,
+    );
+    const isFileTarget = symType === 'File' || String(symId).startsWith('File:');
+    // Traverse and report every reached group. Only groups with symbol evidence can
+    // raise downstream risk. An all-import walk needs no extra work from the DB.
+    const riskGroups =
+      direction === 'downstream' && !isFileTarget && importsOnlyCount > 0
+        ? { processes: new Set<string>(), modules: new Set<string>() }
+        : undefined;
+    const mixedMembership = riskGroups !== undefined && importsOnlyCount < impacted.length;
+    const membershipParams = (ids: string[]) => {
+      if (!mixedMembership) return { ids };
+      const riskIds = ids.filter((id) => symbolEvidenceDepth.has(id));
+      return riskIds.length ? { ids, riskIds } : { ids };
+    };
     let affectedProcesses: any[] = [];
     let affectedModules: any[] = [];
     // Per-symbol process membership: maps impacted symbol id -> list of processes
@@ -9518,6 +9679,7 @@ export class LocalBackend {
         if (chunksProcessed >= MAX_CHUNKS) break;
         chunksProcessed++;
         const ids = batch.map((item) => String(item.id ?? ''));
+        const params = membershipParams(ids);
 
         try {
           // Use parameterized list to avoid building long query strings
@@ -9527,13 +9689,15 @@ export class LocalBackend {
             MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
             WHERE s.id IN $ids
             WITH p, COUNT(DISTINCT s.id) AS hits, MIN(r.step) AS minStep
+                 ${params.riskIds ? ', MAX(CASE WHEN s.id IN $riskIds THEN 1 ELSE 0 END) AS riskHit' : ''}
             OPTIONAL MATCH (ep {id: p.entryPointId})
             RETURN p.id AS pId, p.heuristicLabel AS name, p.processType AS processType,
                    p.entryPointId AS entryPointId, hits, minStep, p.stepCount AS stepCount,
                    ep.name AS epName, labels(ep)[0] AS epType, ep.filePath AS epFilePath
+                   ${params.riskIds ? ', riskHit' : ''}
             ORDER BY pId
           `,
-            { ids },
+            params,
           ).catch((err) => {
             rethrowSymbolIdentityError(err);
             processQueryFailed = true;
@@ -9553,6 +9717,7 @@ export class LocalBackend {
             ]);
             const pId = row.pId ?? row[0];
             const epId = row.entryPointId ?? row[3] ?? row.pId ?? row[0];
+            if (mixedMembership && (row.riskHit ?? row[10])) riskGroups.processes.add(epId);
             // Track mapping from process -> entryPoint so we can backfill missing minStep
             if (pId) processToEntryPoint.set(String(pId), String(epId));
 
@@ -9687,9 +9852,21 @@ export class LocalBackend {
       const moduleHitsMap = new Map<string, number>();
       const directModuleSet = new Set<string>();
 
+      // Rank the scoring population separately so a popular import-only community
+      // cannot crowd out a real one. Both selections share the original round trip
+      // and the 20-group cap, above every downstream risk threshold.
+      const riskModuleQuery = mixedMembership
+        ? `UNION ALL
+           MATCH (s)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
+           WHERE s.id IN $riskIds
+           RETURN DISTINCT c.heuristicLabel AS name, 0 AS hits, true AS forRisk
+           ORDER BY name
+           LIMIT 20`
+        : '';
       // Helper to run a single module chunk and accumulate hits by name
       const runModuleChunk = async (idsChunk: string[]) => {
         if (!idsChunk || idsChunk.length === 0) return;
+        const params = membershipParams(idsChunk);
         try {
           const rows = await executeParameterized(
             repo.lbugPath,
@@ -9697,10 +9874,12 @@ export class LocalBackend {
             MATCH (s)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
             WHERE s.id IN $ids
             RETURN c.heuristicLabel AS name, COUNT(DISTINCT s.id) AS hits
+                   ${params.riskIds ? ', false AS forRisk' : ''}
             ORDER BY hits DESC, name
             LIMIT 20
+            ${params.riskIds ? riskModuleQuery : ''}
           `,
-            { ids: idsChunk },
+            params,
           ).catch((err) => {
             rethrowSymbolIdentityError(err);
             moduleQueryFailed = true;
@@ -9714,7 +9893,8 @@ export class LocalBackend {
             const name = r.name ?? r[0] ?? null;
             const hits = (r.hits ?? r[1]) || 0;
             if (!name) continue;
-            moduleHitsMap.set(name, (moduleHitsMap.get(name) || 0) + hits);
+            if (mixedMembership && (r.forRisk ?? r[2])) riskGroups.modules.add(name);
+            else moduleHitsMap.set(name, (moduleHitsMap.get(name) || 0) + hits);
           }
         } catch (e) {
           rethrowSymbolIdentityError(e);
@@ -9765,8 +9945,14 @@ export class LocalBackend {
         }
       };
 
-      for (const chunkIds of chunk(d1IdsArr, CHUNK_SIZE)) {
-        await runDirectModuleChunk(chunkIds);
+      // When the whole mixed walk is at depth one, every reported module is direct.
+      // The aggregation has already answered that question for every displayed group.
+      if (mixedMembership && directCount === impacted.length && !moduleQueryFailed) {
+        for (const name of moduleHitsMap.keys()) directModuleSet.add(name);
+      } else {
+        for (const chunkIds of chunk(d1IdsArr, CHUNK_SIZE)) {
+          await runDirectModuleChunk(chunkIds);
+        }
       }
 
       // Build final moduleRows array from aggregated hits map, sorted & limited
@@ -9848,7 +10034,6 @@ export class LocalBackend {
     // Risk scoring
     const processCount = affectedProcesses.length;
     const moduleCount = affectedModules.length;
-    const isFileTarget = symType === 'File' || String(symId).startsWith('File:');
     const unusedAxes = unusedAxesForImpactWalk({
       isFileTarget,
       skipEnrichment,
@@ -9859,12 +10044,16 @@ export class LocalBackend {
       enrichmentTruncated:
         !skipEnrichment && MAX_CHUNKS > 0 && impacted.length > MAX_CHUNKS * CHUNK_SIZE,
     });
+    // #3602: exclude IMPORTS-only nodes from risk tier for symbol targets.
+    // File targets legitimately answer "who imports this file?" via IMPORTS edges.
+    const tierImportsOnlyCount = isFileTarget ? 0 : importsOnlyCount;
+    const tierImportsOnlyDirectCount = isFileTarget ? 0 : importsOnlyDirectCount;
     const { risk, riskSharedAxes, riskScale } = scoreImpactRisk({
       direction,
-      directCount,
-      processCount,
-      moduleCount,
-      impactedCount: impacted.length,
+      directCount: directCount - tierImportsOnlyDirectCount,
+      processCount: riskGroups?.processes.size ?? processCount,
+      moduleCount: riskGroups?.modules.size ?? moduleCount,
+      impactedCount: impacted.length - tierImportsOnlyCount,
       incompleteWalk,
       unusedAxes,
     });
@@ -9898,6 +10087,50 @@ export class LocalBackend {
           )
         : targetEpistemic;
 
+    function unresolvedRiskNote(): string {
+      if (typeImportsIncomplete)
+        return 'Some module imports could not be attributed to the target type from indexed source within the inspection limits. The observed callers are a lower bound.';
+      if (traversalCapped)
+        return (
+          `Risk is unresolved because depth ${traversalCappedAtDepth} returned more than ` +
+          `${IMPACT_FRONTIER_ROW_CAP} relationships and the walk stopped there. Observed ` +
+          'counts are lower bounds; narrow the walk (relationTypes, maxDepth, minConfidence) ' +
+          'before treating the change as safe.'
+        );
+      if (incompleteWalk)
+        return 'Impact traversal was incomplete. The observed caller count is a lower bound. Retry impact before treating the change as safe.';
+      if (processQueryFailed || moduleQueryFailed)
+        return (
+          'Risk is unresolved because process/module enrichment failed. Observed counts ' +
+          'are lower bounds; retry impact before treating the change as safe.'
+        );
+      if (unusedAxes.some((axis) => axis.reason === 'enrichment-truncated'))
+        return (
+          'Risk is unresolved because process/module enrichment was truncated. Observed ' +
+          'counts are lower bounds; retry with a higher IMPACT_MAX_CHUNKS before ' +
+          'treating the change as safe.'
+        );
+      return (
+        'No callers resolved. Absence of edges is not evidence the symbol is unused: ' +
+        'a caller reaching it through a reference class this index does not record — ' +
+        'plain-object property access, a bare-identifier read of a module-scope const — ' +
+        'produces no edge to find. Confirm with a text search before treating the ' +
+        'change as safe.'
+      );
+    }
+
+    let riskNote: string | undefined;
+    if (omittedNameOnlyCalls > 0) {
+      riskNote = 'Calls resolved by name alone were omitted. The observed impact is a lower bound.';
+    } else if (risk === 'UNKNOWN') {
+      riskNote = unresolvedRiskNote();
+    } else if (tierImportsOnlyCount > 0 || tierImportsOnlyDirectCount > 0) {
+      riskNote =
+        `Risk scoring excludes generic file-level imports (IMPORTS) for ${tierImportsOnlyDirectCount} of ${directCount} ` +
+        `direct nodes and ${tierImportsOnlyCount} of ${impacted.length} nodes across all depths. ` +
+        'Imports attributed to the target symbol count toward risk.';
+    }
+
     const base = {
       target: {
         id: symId,
@@ -9912,36 +10145,7 @@ export class LocalBackend {
       risk,
       riskSharedAxes,
       riskScale,
-      ...(omittedNameOnlyCalls > 0
-        ? {
-            riskNote:
-              'Calls resolved by name alone were omitted. The observed impact is a lower bound.',
-          }
-        : risk === 'UNKNOWN'
-          ? {
-              riskNote: typeImportsIncomplete
-                ? 'Some module imports could not be attributed to the target type from indexed source within the inspection limits. The observed callers are a lower bound.'
-                : traversalCapped
-                  ? `Risk is unresolved because depth ${traversalCappedAtDepth} returned more than ` +
-                    `${IMPACT_FRONTIER_ROW_CAP} relationships and the walk stopped there. Observed ` +
-                    'counts are lower bounds; narrow the walk (relationTypes, maxDepth, minConfidence) ' +
-                    'before treating the change as safe.'
-                  : incompleteWalk
-                    ? 'Impact traversal was incomplete. The observed caller count is a lower bound. Retry impact before treating the change as safe.'
-                    : processQueryFailed || moduleQueryFailed
-                      ? 'Risk is unresolved because process/module enrichment failed. Observed counts ' +
-                        'are lower bounds; retry impact before treating the change as safe.'
-                      : unusedAxes.some((axis) => axis.reason === 'enrichment-truncated')
-                        ? 'Risk is unresolved because process/module enrichment was truncated. Observed ' +
-                          'counts are lower bounds; retry with a higher IMPACT_MAX_CHUNKS before ' +
-                          'treating the change as safe.'
-                        : 'No callers resolved. Absence of edges is not evidence the symbol is unused: ' +
-                          'a caller reaching it through a reference class this index does not record — ' +
-                          'plain-object property access, a bare-identifier read of a module-scope const — ' +
-                          'produces no edge to find. Confirm with a text search before treating the ' +
-                          'change as safe.',
-            }
-          : {}),
+      ...(riskNote && { riskNote }),
       ...epistemic,
       ...((typeImportsIncomplete || omittedNameOnlyCalls > 0) &&
         !opts.skipEpistemic && {
@@ -9960,6 +10164,7 @@ export class LocalBackend {
         direct: directCount,
         processes_affected: processCount,
         modules_affected: moduleCount,
+        ...(importsOnlyCount > 0 ? { imports_only: importsOnlyCount } : {}),
       },
       byDepthCounts,
       affected_processes: affectedProcesses,
