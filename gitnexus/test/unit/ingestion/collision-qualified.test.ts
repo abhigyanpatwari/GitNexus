@@ -3,6 +3,8 @@ import { createCollisionQualifiedClassExtractor } from '../../../src/core/ingest
 import { createClassExtractor } from '../../../src/core/ingestion/class-extractors/generic.js';
 import { csharpClassConfig } from '../../../src/core/ingestion/class-extractors/configs/csharp.js';
 import { getCsharpParser } from '../../../src/core/ingestion/languages/csharp/query.js';
+import { kotlinProvider } from '../../../src/core/ingestion/languages/kotlin.js';
+import { getKotlinParser } from '../../../src/core/ingestion/languages/kotlin/query.js';
 import type { SyntaxNode } from '../../../src/core/ingestion/utils/ast-helpers.js';
 
 describe('per-file type owner discovery', () => {
@@ -94,6 +96,36 @@ it('reads one requested owner without scanning an unrelated subtree', () => {
     expect(
       scans.mock.contexts.filter((node) => (node as SyntaxNode).id === tree.rootNode.id),
     ).toHaveLength(0);
+  } finally {
+    scans.mockRestore();
+  }
+});
+
+it('reuses the Kotlin owner index across class extraction and container resolution', () => {
+  const owners = Array.from({ length: 32 }, (_, i) => `Owner${i}`);
+  const source = ['package app', ...owners.map((name) => `class ${name} {\n class Shared\n}`)].join(
+    '\n',
+  );
+  const tree = getKotlinParser().parse(source);
+  expect(tree.rootNode.hasError).toBe(false);
+  const shared = tree.rootNode
+    .descendantsOfType('class_declaration')
+    .filter((node) => node.namedChildren.some((child) => child.text === 'Shared'));
+  const expected = owners.map((name) => `app.${name}.Shared`);
+  const scans = vi.spyOn(Object.getPrototypeOf(tree.rootNode), 'descendantsOfType');
+  try {
+    const extracted = shared.map(
+      (node) => kotlinProvider.classExtractor.extract(node)?.qualifiedName,
+    );
+    expect(extracted).toEqual(expected);
+    // At most one collision scan and one enclosing-scope scan for the whole file.
+    expect(scans.mock.calls.length).toBeLessThanOrEqual(2);
+    scans.mockClear();
+    const resolved = shared.map((node) =>
+      kotlinProvider.resolveContainerTypeOwner(node, 'Model.kt'),
+    );
+    expect(resolved).toEqual(expected.map((name) => ({ name, label: 'Class' })));
+    expect(scans).not.toHaveBeenCalled();
   } finally {
     scans.mockRestore();
   }
