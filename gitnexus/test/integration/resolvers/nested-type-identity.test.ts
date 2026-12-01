@@ -1,0 +1,122 @@
+import { describe, expect, it } from 'vitest';
+import { findDanglingEdges, getRelationships, useFixture } from './helpers.js';
+import type { PipelineResult } from './helpers.js';
+
+const idsIn = (result: PipelineResult, file: string) => {
+  const ids: string[] = [];
+  result.graph.forEachNode((node) => {
+    if (node.properties.filePath === file && node.label !== 'File') ids.push(node.id);
+  });
+  return ids.sort();
+};
+
+const span = (result: PipelineResult, id: string) => {
+  const node = result.graph.getNode(id);
+  return [node?.properties.startLine, node?.properties.endLine];
+};
+
+describe('Kotlin: same-name nested types keep their own superclass', () => {
+  const run = useFixture('nested-kotlin-extends', {
+    'K.kt':
+      'package app\nopen class BaseA\nopen class BaseB\n' +
+      'class A { class Inner : BaseA() { fun foo() = helper() } }\n' +
+      'class B { class Inner : BaseB() { fun foo() = helper() } }\n' +
+      'fun helper() = 1\n',
+  });
+
+  it('attaches each EXTENDS edge to its declaring class', () => {
+    const edges = getRelationships(run(), 'EXTENDS')
+      .map((edge) => `${edge.rel.sourceId} -> ${edge.rel.targetId}`)
+      .sort();
+    expect(edges).toEqual([
+      'Class:K.kt:app.A.Inner -> Class:K.kt:BaseA',
+      'Class:K.kt:app.B.Inner -> Class:K.kt:BaseB',
+    ]);
+  });
+
+  it('attributes calls to the nested method that makes them', () => {
+    const sources = getRelationships(run(), 'CALLS')
+      .filter((edge) => edge.target === 'helper')
+      .map((edge) => edge.rel.sourceId)
+      .sort();
+    expect(sources).toEqual(['Method:K.kt:app.A.Inner.foo#0', 'Method:K.kt:app.B.Inner.foo#0']);
+  });
+});
+
+describe('C#: partial declarations are one type, not a name collision', () => {
+  const single = useFixture('csharp-partial-one', {
+    'W.cs': 'namespace App;\npublic partial class Widget { public void Paint() {} }\n',
+  });
+  const split = useFixture('csharp-partial-two', {
+    'W.cs':
+      'namespace App;\npublic partial class Widget { public void Paint() {} }\n' +
+      'public partial class Widget { public void Resize() {} }\n',
+  });
+  const clash = useFixture('csharp-partial-clash', {
+    'W.cs':
+      'namespace App;\npublic partial class Widget { public void Paint() {} }\n' +
+      'public partial class Widget { public void Resize() {} }\n' +
+      'public class Box { public class Widget { public void Fold() {} } }\n',
+  });
+
+  it('keeps the class and member ids when a second partial is added', () => {
+    expect(idsIn(single(), 'W.cs')).toEqual([
+      'Class:W.cs:Widget',
+      'Method:W.cs:Widget.Paint#0',
+      'Namespace:W.cs:App',
+    ]);
+    expect(idsIn(split(), 'W.cs')).toEqual([
+      'Class:W.cs:Widget',
+      'Method:W.cs:Widget.Paint#0',
+      'Method:W.cs:Widget.Resize#0',
+      'Namespace:W.cs:App',
+    ]);
+  });
+
+  it('still qualifies a partial type when another type shares its name', () => {
+    const owners = getRelationships(clash(), 'HAS_METHOD')
+      .map((edge) => `${edge.rel.sourceId} -> ${edge.rel.targetId}`)
+      .sort();
+    expect(owners).toEqual([
+      'Class:W.cs:App.Box.Widget -> Method:W.cs:App.Box.Widget.Fold#0',
+      'Class:W.cs:App.Widget -> Method:W.cs:App.Widget.Paint#0',
+      'Class:W.cs:App.Widget -> Method:W.cs:App.Widget.Resize#0',
+    ]);
+    expect(findDanglingEdges(clash())).toEqual([]);
+  });
+});
+
+describe('Swift: an extension never supplies the extended type span', () => {
+  const outer = 'class Outer {\n  class Inner {\n    func foo() -> Int { 1 }\n  }\n}\n';
+  const other = 'class Other { class Inner { func bar() -> Int { 1 } } }\n';
+  const extension = 'extension Outer.Inner { func ext() -> Int { 1 } }\n';
+  const before = useFixture('swift-extension-first', { 'E.swift': extension + outer + other });
+  const after = useFixture('swift-extension-last', { 'E.swift': outer + other + extension });
+  const topLevel = useFixture('swift-extension-top-level', {
+    'W.swift':
+      'extension Widget { func ext() -> Int { 1 } }\nclass Widget {\n  func foo() -> Int { 1 }\n}\n',
+  });
+
+  it('uses the nested declaration span in both source orders', () => {
+    expect(span(before(), 'Class:E.swift:Outer.Inner')).toEqual([2, 4]);
+    expect(span(after(), 'Class:E.swift:Outer.Inner')).toEqual([1, 3]);
+  });
+
+  it('uses the declaration span for a top-level type extended first', () => {
+    expect(span(topLevel(), 'Class:W.swift:Widget')).toEqual([1, 3]);
+  });
+
+  it('keeps extension members on the extended type', () => {
+    for (const result of [before(), after()]) {
+      const members = getRelationships(result, 'HAS_METHOD')
+        .filter((edge) => edge.rel.sourceId === 'Class:E.swift:Outer.Inner')
+        .map((edge) => edge.rel.targetId)
+        .sort();
+      expect(members).toEqual([
+        'Function:E.swift:Outer.Inner.ext#0',
+        'Function:E.swift:Outer.Inner.foo#0',
+      ]);
+      expect(findDanglingEdges(result)).toEqual([]);
+    }
+  });
+});
