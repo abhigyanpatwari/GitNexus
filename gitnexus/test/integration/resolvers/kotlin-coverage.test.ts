@@ -228,12 +228,12 @@ fun selectLocal(y: Int) = y`,
   it('uses the nearest applicable local or enclosing function and refuses incompatible calls', () => {
     const calls = getRelationships(fixture(), 'CALLS')
       .filter(({ target }) => target === 'selectLocal')
-      .map(({ source, targetFilePath }) => [source, targetFilePath]);
+      .map(({ source, rel }) => [source, rel.targetId]);
     expect(calls).toHaveLength(2);
     expect(calls).toEqual(
       expect.arrayContaining([
-        ['innerApplicable', 'p/Calls.kt'],
-        ['outerAvailable', 'p/Outer.kt'],
+        ['innerApplicable', 'Function:p/Calls.kt:innerApplicable.selectLocal@11:4'],
+        ['outerAvailable', 'Function:p/Outer.kt:selectLocal'],
       ]),
     );
   });
