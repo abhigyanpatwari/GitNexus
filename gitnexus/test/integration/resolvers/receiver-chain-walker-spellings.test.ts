@@ -369,6 +369,10 @@ extension Array {
 func labeledIndexElement(repos: [User]) {
     repos[keyPath: 0].save()
 }
+
+func optionalRangeIndexElement(repos: [User]?) {
+    repos?[0..<2].first?.save()
+}
 `,
     },
     rows: [
@@ -490,6 +494,15 @@ func labeledIndexElement(repos: [User]) {
         member: 'save',
         targets: [],
         drops: ['main.swift:61'],
+      },
+      {
+        // Optional chaining takes the same subscript route, so an optional range
+        // still yields a slice: no `Address.save` through `first`, one drop.
+        language: 'swift',
+        source: 'optionalRangeIndexElement',
+        member: 'save',
+        targets: [],
+        drops: ['main.swift:65'],
       },
     ],
   },
