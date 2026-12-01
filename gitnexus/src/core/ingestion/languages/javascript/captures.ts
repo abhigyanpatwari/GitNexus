@@ -49,12 +49,12 @@ import { getJsParser, getJsScopeQuery, jsCachedTreeMatchesGrammar } from './quer
 import { computeTsArityMetadata } from '../typescript/arity-metadata.js';
 import { synthesizeTsReceiverBinding } from '../typescript/receiver-binding.js';
 import { literalMethodName } from '../typescript/identifiers.js';
-import { synthesizePropertyAssignmentLoop } from '../typescript/property-assignment-loop.js';
 import { unboundCallableName } from '../typescript/unbound-callables.js';
 import { isArrayMethodCallbackArrow } from '../typescript/array-callback.js';
 import {
   isStaticClassFieldBinding,
   synthesizeForOfMapTupleBindings,
+  capturePropertyOwner,
 } from '../typescript/captures.js';
 import { reducesToContainedType } from '../typescript/interpret.js';
 
@@ -75,6 +75,10 @@ import {
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
+import {
+  synthesizePropertyAssignmentLoop,
+  type PropertyLoopContext,
+} from '../typescript/property-assignment-loop.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import {
   deriveDefaultExportHocName,
@@ -843,6 +847,9 @@ export function emitJsScopeCaptures(
     fixedNodeModuleFormat(filePath),
   );
   const out: CaptureMatch[] = [];
+  const propertyLoops = new Map<number, PropertyLoopContext | null>();
+  const previousStatements = new Map<number, SyntaxNode | null>();
+  const definiteBodies = new Map<number, boolean>();
 
   for (const m of rawMatches) {
     const grouped: Record<string, Capture> = {};
@@ -1121,7 +1128,8 @@ export function emitJsScopeCaptures(
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
     synthesizeReceiverChainCapture(grouped, groupedNodes['@reference.receiver']);
-    synthesizePropertyAssignmentLoop(grouped, groupedNodes);
+    capturePropertyOwner(grouped, groupedNodes, previousStatements, definiteBodies);
+    synthesizePropertyAssignmentLoop(grouped, groupedNodes, propertyLoops, out);
     // `@declaration.is-exported`: a verdict for every declaration the file's
     // export surface can decide (see `ts-js-export-marker.ts`); nothing where
     // it cannot, because absence is the honest answer there.
