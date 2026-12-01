@@ -4,8 +4,8 @@
  * Normal runs: the mutation-eligible files are the gate 1 envelope's `accepted.files`
  * (`gitnexus/test/fixtures/mutation-oracle/envelope.json`) that a fresh run of the Phase 0
  * classifier (tools/mutation/classify) still accepts; every other test is Out of scope for
- * mutation. The scenario fingerprint needs no mutation run: it covers every `*.test.ts` under
- * `test/unit` and `test/integration` ({@link FINGERPRINT_ROOTS}; fingerprint plan F8). The
+ * mutation. The scenario fingerprint covers every `*.test.ts` under
+ * {@link FINGERPRINT_ROOTS} (fingerprint plan F8). The
  * delta lists files the classifier accepts that the envelope does not hold (not validated by
  * gate 1) and envelope files it no longer accepts, with its reasons (`not found` for a file it
  * did not see, such as a deleted one).

@@ -21,7 +21,7 @@ From `gitnexus/`:
 | `npm test`                      | All three Vitest projects                          | Before opening a PR                   |
 | `npm run typecheck:tests`       | TypeScript checks for source, tests, and helpers   | Before opening a PR                   |
 | `npm run test:unit`             | Unit tests only (`test/unit/`)                     | Tight development loop                |
-| `npm run test:integration`      | Integration tests (`test/integration/`)            | After changing pipelines, DB, workers |
+| `npm run test:integration`      | Integration tests and Python conformance product tests | After changing pipelines, DB, workers |
 | `npm run test:conformance:java` | javac comparisons and GitNexus product checks      | After building the CLI (JDK 21)       |
 | `npm run test:conformance:typescript` | TypeScript compiler comparisons and Node module checks | After building the CLI |
 | `npm run test:conformance:python` | CPython call comparisons and GitNexus product checks | After building the CLI (CPython 3.11+) |
