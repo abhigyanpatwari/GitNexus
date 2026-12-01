@@ -72,7 +72,7 @@ import {
   mirrorSwiftSiblingTypeBindings,
   type SwiftResolveContext,
 } from './index.js';
-import { stripSwiftTypePreservingDecoration } from './interpret.js';
+import { stripSwiftTypePreservingDecoration, swiftElementType } from './interpret.js';
 import { groupSwiftFilesByModule } from './target-grouping.js';
 import { swiftIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
 import { swiftIsCallableVisibleFromCaller } from './callable-visibility.js';
@@ -86,6 +86,7 @@ const swiftScopeResolver: ScopeResolver = {
     canonicalizeWorkspaceBindings(parsedFiles, canonicalName),
   language: SupportedLanguages.Swift,
   languageProvider: swiftProvider,
+  elementTypeOf: swiftElementType,
   importEdgeReason: 'swift-scope: import',
 
   // `import X` binds no name per file: it makes every file of module X

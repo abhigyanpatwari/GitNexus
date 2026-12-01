@@ -720,6 +720,8 @@ export type LookupPurpose = 'value' | 'type';
 /** Provider-owned name ownership; a claim does not require an indexed target. */
 export interface NameClaim {
   readonly name: string;
+  /** This lexical binding receives the corresponding invocation argument. */
+  readonly isParameter?: true;
   readonly range: Range;
   readonly kind: 'binding' | 'import' | 'blocked';
   /** Proven compatible declarations may accumulate their import paths. */
