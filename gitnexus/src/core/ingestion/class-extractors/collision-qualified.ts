@@ -2,33 +2,36 @@ import type { NodeLabel } from 'gitnexus-shared';
 import type { ClassExtractionConfig, ClassExtractor } from '../class-types.js';
 import type { LanguageProvider } from '../language-provider.js';
 import type { SyntaxNode } from '../utils/ast-helpers.js';
-import { createClassExtractor } from './generic.js';
+import { createClassExtractor, extractTypeNameFromNode } from './generic.js';
+import { visitClassOwners, type ClassOwner } from './class-owner-index.js';
 
-// Like qualifiedNodeId, but only for type names declared more than once in the
+// Like qualifiedNodeId, but only for distinct type owners sharing a simple name in the
 // file, so languages with a namespace/package prefix keep their existing ids.
 export function createCollisionQualifiedClassExtractor(config: ClassExtractionConfig): {
   readonly classExtractor: ClassExtractor;
   readonly resolveContainerTypeOwner: NonNullable<LanguageProvider['resolveContainerTypeOwner']>;
 } {
-  const base = createClassExtractor({ ...config, qualifiedNodeId: false });
   const collisionsByTree = new WeakMap<SyntaxNode['tree'], ReadonlySet<string>>();
+  const base = createClassExtractor(
+    { ...config, qualifiedNodeId: false },
+    { cacheEnclosingScopes: true },
+  );
 
-  const collidingNames = (node: SyntaxNode): ReadonlySet<string> | undefined => {
+  function collidingNames(node: SyntaxNode) {
     const tree = node.tree;
     if (!tree) return undefined;
     const cached = collisionsByTree.get(tree);
     if (cached) return cached;
-    const seen = new Set<string>();
+    const firstOwner = new Map<string, ClassOwner>();
     const collisions = new Set<string>();
-    for (const declaration of tree.rootNode.descendantsOfType(config.typeDeclarationNodes)) {
-      const name = base.extract(declaration)?.name;
-      if (name === undefined) continue;
-      if (seen.has(name)) collisions.add(name);
-      seen.add(name);
-    }
+    visitClassOwners(config, tree, (_declaration, name, owner) => {
+      const first = firstOwner.get(name);
+      if (!first) firstOwner.set(name, owner);
+      else if (first !== owner) collisions.add(name);
+    });
     collisionsByTree.set(tree, collisions);
     return collisions;
-  };
+  }
 
   const extract: ClassExtractor['extract'] = (node, fallback) => {
     const symbol = base.extract(node, fallback);
@@ -44,10 +47,10 @@ export function createCollisionQualifiedClassExtractor(config: ClassExtractionCo
     node: SyntaxNode,
   ): { readonly name: string; readonly label: NodeLabel } | null => {
     if (!base.isTypeDeclaration(node)) return null;
-    const symbol = extract(node);
-    return symbol?.qualifiedNodeId === true
-      ? { name: symbol.qualifiedName, label: symbol.type }
-      : null;
+    const name = config.extractName?.(node) ?? extractTypeNameFromNode(node);
+    if (!name || !collidingNames(node)?.has(name)) return null;
+    const symbol = base.extract(node);
+    return symbol ? { name: symbol.qualifiedName, label: symbol.type } : null;
   };
 
   return { classExtractor, resolveContainerTypeOwner };
