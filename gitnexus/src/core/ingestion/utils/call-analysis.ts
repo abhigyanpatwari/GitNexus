@@ -649,8 +649,11 @@ const TRANSPARENT_RECEIVER_WRAPPERS = new Map<string, string | null | typeof SOL
   ['tuple_expression', SOLE_ELEMENT], // Swift `(await svc.getUserAsync())`
 ]);
 
+/** Guarded wrappers can read the whole receiver text to check a postfix operator. */
+const MAX_GUARDED_WRAPPER_DEPTH = 3;
+
 /** Is `node` a wrapper that denotes exactly what its operand denotes? */
-function isTransparentReceiverWrapper(node: SyntaxNode): boolean {
+function isTransparentReceiverWrapper(node: SyntaxNode, depth: number): boolean {
   // `node.type` is a native getter, and this predicate runs on every receiver
   // node. Crossing it twice for two separate table lookups measured 376 ns/check
   // against 188 ns for the single read below.
@@ -660,6 +663,7 @@ function isTransparentReceiverWrapper(node: SyntaxNode): boolean {
   // `has` probe, and one crossing of the native `node.type` getter.
   if (operator === undefined) return false;
   if (operator === null) return true;
+  if (depth >= MAX_GUARDED_WRAPPER_DEPTH) return false;
   // `(`, the element, `)`: anything more is a comma, a label or a second
   // element, and then the node is a real tuple.
   if (operator === SOLE_ELEMENT) return node.childCount === 3 && node.namedChildCount === 1;
@@ -670,22 +674,12 @@ function isTransparentReceiverWrapper(node: SyntaxNode): boolean {
   return node.text.trimEnd().endsWith(operator);
 }
 
-/**
- * Iteration bound for the wrapper peel. Its OWN constant, not `MAX_CHAIN_DEPTH`.
- *
- * The two answer unrelated questions — "how many chain hops do we type?" versus
- * "how many redundant parens might someone write?" — and sharing one number
- * meant raising the chain cap silently widened this loop as a side effect. That
- * coupling is easy to miss precisely because the shared name reads as
- * intentional. `((x))` nests twice; nothing real nests deeply.
- */
-const MAX_TRANSPARENT_WRAPPER_DEPTH = 3;
-
-/** Peel transparent wrappers off a base receiver node. */
-function unwrapTransparentReceiver(node: SyntaxNode): SyntaxNode {
+/** Follow unconditional wrappers to their operand regardless of nesting depth. */
+export function unwrapTransparentReceiver(node: SyntaxNode): SyntaxNode {
   let current = node;
-  for (let i = 0; i < MAX_TRANSPARENT_WRAPPER_DEPTH && isTransparentReceiverWrapper(current); i++) {
-    const inner = current.namedChildren?.find((c) => c !== null);
+  for (let depth = 0; isTransparentReceiverWrapper(current, depth); depth++) {
+    // Comments are named children too: `(/* note */ svc)` exposes the comment first.
+    const inner = current.namedChildren?.find((c) => c !== null && !c.type.includes('comment'));
     if (inner === undefined || inner === null) break;
     current = inner;
   }
