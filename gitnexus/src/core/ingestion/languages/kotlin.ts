@@ -9,8 +9,7 @@
 
 import { SupportedLanguages } from 'gitnexus-shared';
 import { kotlinRenameProvider } from './kotlin/rename.js';
-import { createCollisionQualifiedClassExtractor } from '../class-extractors/collision-qualified.js';
-import { kotlinClassConfig } from '../class-extractors/configs/jvm.js';
+import { kotlinClassIdentity } from '../class-extractors/configs/jvm.js';
 import { defineLanguage } from '../language-provider.js';
 import { createLeadingDocDescriptionExtractor } from '../utils/ast-helpers.js';
 import { assertCloneable } from '../workers/clone-safety.js';
@@ -143,8 +142,6 @@ const EXTERNAL_RECEIVER_NAMES: ReadonlySet<string> = new Set(['System', 'java', 
 /** Imports from those same reserved roots can never resolve in-workspace. */
 const isKotlinPlatformModule = (specifier: string): boolean =>
   /^(?:java|kotlin)(?:\.|$)/.test(specifier);
-
-const kotlinClassIdentity = createCollisionQualifiedClassExtractor(kotlinClassConfig);
 
 export const kotlinProvider = defineLanguage({
   rename: kotlinRenameProvider,
