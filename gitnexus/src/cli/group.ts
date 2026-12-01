@@ -15,12 +15,16 @@ const yaml = _require('js-yaml') as typeof import('js-yaml');
  * IntegerOptionError, which callers report and exit 1 on, instead of silently
  * dropping it (the backend then falls back to its default) or truncating it.
  */
-function optionalInt(raw: unknown, flag: string, minimum = 1): number | undefined {
+function optionalInt(
+  raw: string | boolean | undefined,
+  flag: string,
+  minimum = 1,
+): number | undefined {
   if (raw === undefined || raw === '') return undefined;
   return parseIntegerOption(String(raw), flag, { minimum });
 }
 
-function optionalUnitInterval(raw: unknown, flag: string): number | undefined {
+function optionalUnitInterval(raw: string | boolean | undefined, flag: string): number | undefined {
   if (raw === undefined || raw === '') return undefined;
   const text = String(raw).trim();
   const n = Number(text);
