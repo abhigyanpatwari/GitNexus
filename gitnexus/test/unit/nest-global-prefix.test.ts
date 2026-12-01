@@ -9,9 +9,9 @@
  * Where a case describes an application NestJS can run, the expected URLs were
  * checked against a running NestJS 12.5.0 application: each listed URL answers
  * and the others return 404. The cases under "keeps the URL it has" are the
- * opposite kind. NestJS does serve those applications under a prefix; the join
- * cannot prove which one, and they pin that it then leaves every route where
- * it was rather than choose.
+ * opposite kind: bootstraps whose prefix the join cannot prove. NestJS serves
+ * most of them under a prefix all the same, and a few cannot run at all. They
+ * pin that the join then leaves every route where it was rather than choose.
  */
 import { describe, expect, it, vi } from 'vitest';
 import Parser from 'tree-sitter';
@@ -890,11 +890,6 @@ describe('NestJS global prefix', () => {
          return app.setGlobalPrefix('api');`,
       ],
       [
-        'a call before the declaration',
-        `app.setGlobalPrefix('api');
-         var app = await NestFactory.create(AppModule);`,
-      ],
-      [
         'a helper under a namespace import',
         `const app = await NestFactory.create(AppModule);
          app.setGlobalPrefix('api');
@@ -927,6 +922,16 @@ describe('NestJS global prefix', () => {
           cats(main, { 'setup-app.ts': `export function setupApp(app) { app.enableCors(); }` }),
         ),
       ).toEqual(CATS_RELATIVE);
+    });
+
+    it('reads no prefix from a call written above the declaration', () => {
+      // `var` hoists the name, not the value: this call throws before any
+      // application exists. Hoisting must not tie it to the binding below.
+      const main = bootstrap(
+        `app.setGlobalPrefix('api');
+         var app = await NestFactory.create(AppModule);`,
+      );
+      expect(served(cats(main))).toEqual(CATS_RELATIVE);
     });
 
     it('keeps it for an application another function creates', () => {
