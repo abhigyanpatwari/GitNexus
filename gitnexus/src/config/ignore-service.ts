@@ -477,6 +477,21 @@ export const loadIgnoreRules = async (
   return hasRules ? ig : null;
 };
 
+/** Return the GitNexus-specific override, or defer to the Git rules. */
+const matchWatchNexusRule = (
+  nexusIgnore: Ignore | null,
+  rootRules: Ignore | null,
+  relativePath: string,
+  matchPath: string,
+): boolean | undefined => {
+  if (!nexusIgnore) return undefined;
+  if (hasExplicitUnignore(nexusIgnore, relativePath) && !rootRules?.ignores(matchPath)) {
+    return false;
+  }
+  if (nexusIgnore.ignores(matchPath)) return true;
+  return undefined;
+};
+
 /**
  * Build a synchronous predicate for long-lived filesystem watchers.
  *
@@ -508,10 +523,8 @@ export const createWatchIgnorePredicate = async (
     if (rel === '..' || rel.startsWith('../') || nodePath.isAbsolute(rel)) return true;
 
     const matchPath = isDirectory ? `${rel}/` : rel;
-    if (nexusIgnore) {
-      if (hasExplicitUnignore(nexusIgnore, rel) && !ig?.ignores(matchPath)) return false;
-      if (nexusIgnore.ignores(matchPath)) return true;
-    }
+    const override = matchWatchNexusRule(nexusIgnore, ig, rel, matchPath);
+    if (override !== undefined) return override;
     const nested = nestedIgnores?.(rel, isDirectory);
     if (nested === true) return true;
     if (ig && hasExplicitUnignore(ig, rel) && !ig.ignores(matchPath)) return false;
