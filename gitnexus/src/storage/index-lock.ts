@@ -173,14 +173,15 @@ export class IndexLockTimeoutError extends Error {
   /** Present only for acquisition/reclaim guard contention, requiring quiesced recovery. */
   readonly guardPath?: string;
   /**
-   * Whether a live process is proven to hold the lock. True on the socket
-   * backend, where the bind itself proves a live holder that cannot be named,
-   * and for a record from this host whose pid is alive with the start time the
-   * record carries (Linux, see {@link readProcStartTime}) and that the lock file
-   * still holds when the wait times out. False for a foreign-host record, whose
-   * liveness is unknowable here, for a record whose start time cannot be
-   * compared, where a live pid may be a reused one, for a holder that released
-   * the lock, and for a malformed or vanishing lock file.
+   * Whether a live process is proven to hold the lock when the wait times out,
+   * whichever process that is: `holder` may have released it to another. True
+   * on the socket backend, where the bind itself proves a live holder that
+   * cannot be named, and when the lock file then holds a record from this host
+   * whose pid is alive with the start time the record carries (Linux, see
+   * {@link readProcStartTime}). False when it holds a foreign-host record, whose
+   * liveness is unknowable here, or a record whose start time cannot be
+   * compared, where a live pid may be a reused one; when no record or an
+   * unreadable one is there; and for a stuck acquisition guard.
    */
   readonly liveHolder: boolean;
   constructor(
@@ -326,24 +327,17 @@ const provesLiveHolder = (holder: LockRecord): boolean => {
 };
 
 /**
- * Whether `holder` still owns the lock file and is proven alive. The file is
- * read without the guard, so this only labels a timeout and decides nothing; a
- * missing, unreadable or replaced record proves nothing.
+ * Whether the lock file, read now, names a holder proven alive, whichever
+ * process that is. The file is read without the guard, so this only labels a
+ * timeout and decides nothing; a missing or unreadable record proves nothing.
  */
-const stillHoldsLock = (lockPath: string, holder: LockRecord): boolean => {
-  let current: LockRecord | null;
+const lockHeldByLiveProcess = (lockPath: string): boolean => {
   try {
-    current = readRecord(lockPath);
+    const current = readRecord(lockPath);
+    return current !== null && provesLiveHolder(current);
   } catch {
     return false;
   }
-  return (
-    current !== null &&
-    current.token === holder.token &&
-    current.pid === holder.pid &&
-    current.hostname === holder.hostname &&
-    provesLiveHolder(current)
-  );
 };
 
 /**
@@ -376,7 +370,6 @@ const remainingGuardCreateWaitMs = (args: {
   guardPath: string;
   lockPath: string;
   lastLiveHolder: LockRecord | null;
-  currentHolder: LockRecord | null;
 }): number => {
   const workloadDeadline = args.startedAt + args.timeoutMs;
   const guardDeadline = args.guardWaitSince + GUARD_TIMEOUT_MS;
@@ -398,9 +391,7 @@ const remainingGuardCreateWaitMs = (args: {
     args.now - args.startedAt,
     args.lastLiveHolder !== null,
     undefined,
-    // Only the holder the latest inspection saw can still be there, and only
-    // if the lock file still names it now: it may have been released since.
-    args.currentHolder !== null && stillHoldsLock(args.lockPath, args.currentHolder),
+    lockHeldByLiveProcess(args.lockPath),
   );
 };
 
@@ -602,9 +593,6 @@ const acquireViaFile = async (
   // when the overall wait budget expires during a brief peer inspect (EEXIST)
   // so we do not mislabel ordinary contention as an orphan guard.
   let lastLiveHolder: LockRecord | null = null;
-  // The workload holder our latest guarded inspection saw, or null when it saw
-  // none (no lock, an unreadable one, or a delete-pending one).
-  let currentHolder: LockRecord | null = null;
 
   for (;;) {
     const permissionDeadline =
@@ -636,7 +624,6 @@ const acquireViaFile = async (
           guardPath,
           lockPath,
           lastLiveHolder,
-          currentHolder,
         });
         await sleep(jitteredDelay(pollMs, remainingMs, 0));
         continue;
@@ -764,7 +751,6 @@ const acquireViaFile = async (
       releaseAcquisitionGuard(guardPath, me, createdMain, lockPath);
     }
     const waited = Date.now() - startedAt;
-    currentHolder = holder;
 
     if (holder) {
       // Live holder → wait.
@@ -777,15 +763,15 @@ const acquireViaFile = async (
             `refreshing this index — waiting for it to finish.`,
         );
       }
-      // The record was read under the guard, which is released by now: check
-      // that it still names the holder before calling the holder live.
+      // The record was read under the guard, which is released by now, so the
+      // lock is read again: it may have been released or taken over since.
       if (waited >= timeoutMs)
         throw new IndexLockTimeoutError(
           holder,
           waited,
           true,
           undefined,
-          stillHoldsLock(lockPath, holder),
+          lockHeldByLiveProcess(lockPath),
         );
       if (Date.now() - lastDiagnosticAt >= DIAGNOSTIC_INTERVAL_MS) {
         lastDiagnosticAt = Date.now();
@@ -799,7 +785,15 @@ const acquireViaFile = async (
       continue;
     }
 
-    if (waited >= timeoutMs) throw new IndexLockTimeoutError(unknownHolder(), waited, false);
+    if (waited >= timeoutMs) {
+      throw new IndexLockTimeoutError(
+        unknownHolder(),
+        waited,
+        false,
+        undefined,
+        lockHeldByLiveProcess(lockPath),
+      );
+    }
     const waitCeiling = Math.min(
       timeoutMs,
       permissionWaitSince === null

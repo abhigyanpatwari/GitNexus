@@ -172,6 +172,34 @@ describe('group sync lock timeouts on the file lock', () => {
     expect(faultOf(error)).toBe('client');
   });
 
+  // The lock changes hands after the last inspection, so only the timeout sees the new holder.
+  it.each([
+    ['another holder proven alive', 'client', {}],
+    ['a holder from another host', 'server', { hostname: 'another-host.invalid' }],
+  ] as const)(
+    'a lock taken over by %s before the guard wait timed out gives a %s fault',
+    async (_label, expected, next) => {
+      startTimes('4242');
+      const error = await syncAgainstRecord({ pid: process.pid, startTime: '4242' }, (lockPath) => {
+        writeFileSync(
+          lockPath,
+          JSON.stringify({
+            ...holder,
+            hostname: os.hostname(),
+            pid: process.ppid,
+            startTime: '4242',
+            token: 'next-token',
+            invocationId: 'next-invocation',
+            ...next,
+          }),
+        );
+        orphanGuard(lockPath);
+      });
+      expect((error as Error).message).toContain(`Held by pid ${process.pid}`);
+      expect(faultOf(error)).toBe(expected);
+    },
+  );
+
   it('a live holder that released the lock before the guard wait timed out is a server fault', async () => {
     startTimes('4242');
     const error = await syncAgainstRecord({ pid: process.pid, startTime: '4242' }, (lockPath) => {
