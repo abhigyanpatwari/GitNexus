@@ -725,9 +725,15 @@ function pass2AttachDeclarations(
 
 function parameterBindingCapture(
   match: CaptureMatch,
-): Pick<SymbolDefinition, 'parameterNames' | 'variadicParameter'> {
+): Pick<SymbolDefinition, 'parameterNames' | 'requiredParameterNames' | 'variadicParameter'> {
   const parameterNames = parseJsonStringArrayCapture(match['@declaration.parameter-names']);
-  const labels = parameterNames === undefined ? {} : { parameterNames };
+  const requiredParameterNames = parseJsonStringArrayCapture(
+    match['@declaration.required-parameter-names'],
+  );
+  const labels = {
+    ...(parameterNames && { parameterNames }),
+    ...(requiredParameterNames && { requiredParameterNames }),
+  };
   const index = parseIntCapture(match['@declaration.variadic-index']);
   const name = match['@declaration.variadic-name']?.text;
   if (index === undefined || !name) return labels;
@@ -2060,6 +2066,8 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@reference.spread-count',
   '@reference.first-positional-spread',
   '@reference.named-spreads',
+  '@declaration.parameter-names',
+  '@declaration.required-parameter-names',
   '@declaration.variadic-index',
   '@declaration.variadic-name',
   '@reference.named-arguments',
