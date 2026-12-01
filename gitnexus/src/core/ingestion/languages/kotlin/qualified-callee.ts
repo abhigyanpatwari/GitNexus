@@ -60,6 +60,32 @@ interface KotlinPackageDeclarations {
  */
 const PACKAGE_DECLARATIONS = new WeakMap<WorkspaceResolutionIndex, KotlinPackageDeclarations>();
 
+const unprovenByScopes = new WeakMap<ScopeResolutionIndexes, ReadonlySet<string>>();
+
+export function kotlinUnprovenInheritance(scopes: ScopeResolutionIndexes): ReadonlySet<string> {
+  const cached = unprovenByScopes.get(scopes);
+  if (cached) return cached;
+  const unprovenInheritance = new Set<string>();
+  for (const site of scopes.referenceSites) {
+    if (site.kind !== 'inherits') continue;
+    const owner = findEnclosingClassDef(site.inScope, scopes);
+    if (owner === undefined) continue;
+    const base = resolveInheritanceBaseInScope(
+      site.lookupScope ?? site.inScope,
+      site.name,
+      scopes,
+      site.rawQualifiedName,
+      owner,
+      { position: site.atRange, purpose: site.lookupPurpose ?? 'type' },
+    );
+    if (base === undefined || !scopes.methodDispatch.mroFor(owner.nodeId).includes(base.nodeId)) {
+      unprovenInheritance.add(owner.nodeId);
+    }
+  }
+  unprovenByScopes.set(scopes, unprovenInheritance);
+  return unprovenInheritance;
+}
+
 function packageDeclarationsFor(
   workspaceIndex: WorkspaceResolutionIndex,
   scopes: ScopeResolutionIndexes,
@@ -94,28 +120,11 @@ function packageDeclarationsFor(
       }
     }
   }
-  const unprovenInheritance = new Set<string>();
-  for (const site of scopes.referenceSites) {
-    if (site.kind !== 'inherits') continue;
-    const owner = findEnclosingClassDef(site.inScope, scopes);
-    if (owner === undefined) continue;
-    const base = resolveInheritanceBaseInScope(
-      site.lookupScope ?? site.inScope,
-      site.name,
-      scopes,
-      site.rawQualifiedName,
-      owner,
-      { position: site.atRange, purpose: site.lookupPurpose ?? 'type' },
-    );
-    if (base === undefined || !scopes.methodDispatch.mroFor(owner.nodeId).includes(base.nodeId)) {
-      unprovenInheritance.add(owner.nodeId);
-    }
-  }
   const index: KotlinPackageDeclarations = {
     functions,
     names,
     companionScopes: new Map(),
-    unprovenInheritance,
+    unprovenInheritance: kotlinUnprovenInheritance(scopes),
   };
   PACKAGE_DECLARATIONS.set(workspaceIndex, index);
   return index;
