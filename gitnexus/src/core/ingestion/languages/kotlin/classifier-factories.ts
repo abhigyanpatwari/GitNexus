@@ -5,13 +5,19 @@ import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolv
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import { isClassLike, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { canonicalName } from './identifiers.js';
-import { computeKotlinArityMetadata } from './arity-metadata.js';
-import { acceptsArgumentNames, acceptsSpread, kotlinArityCompatibility } from './arity.js';
+import { kotlinParameterBinding, type KotlinParameter } from './arity-metadata.js';
+import { kotlinMethodConfig } from '../../method-extractors/configs/jvm.js';
+import {
+  acceptsArgumentNames,
+  acceptsSpread,
+  suppliesRequiredParameters,
+  kotlinArityCompatibility,
+} from './arity.js';
 
 type ConstructorArity = {
   readonly min: number;
   readonly names?: readonly string[];
+  readonly requiredNames?: readonly string[];
   readonly sam?: true;
   readonly max?: number;
   readonly variadic?: { readonly index: number; readonly name: string };
@@ -22,28 +28,32 @@ export type KotlinClassifierEntry = readonly [
 ];
 const classifiers = new Map<string, ReadonlyMap<string, readonly ConstructorArity[]>>();
 
-function primaryArity(primary: SyntaxNode): ConstructorArity {
-  const params = primary.namedChildren.filter((child) => child.type === 'class_parameter');
-  const variadic = (p: SyntaxNode) =>
-    p.namedChildren.some(
-      (child) =>
-        child.type === 'modifiers' &&
-        child.namedChildren.some((modifier) => modifier.text === 'vararg'),
-    );
-  const index = params.findIndex(variadic);
-  const names = params.flatMap((param) => {
-    const name = param.namedChildren.find((child) => child.type === 'simple_identifier');
-    return name ? [canonicalName(name.text)] : [];
-  });
-  const variadicName = names.length === params.length ? names[index] : undefined;
+function constructorArity(params: readonly KotlinParameter[]): ConstructorArity {
+  const { parameterNames, requiredParameterNames, requiredParameterCount } =
+    kotlinParameterBinding(params);
+  const index = params.findIndex((param) => param.isVariadic);
+  const variadicName = parameterNames?.[index];
   return {
-    ...(names.length === params.length && { names }),
+    names: params.length ? parameterNames : [],
+    requiredNames: requiredParameterNames,
     ...(variadicName && { variadic: { index, name: variadicName } }),
-    min: params.filter(
-      (param, i) => i !== index && !param.children.some((child) => child.type === '='),
-    ).length,
+    min: requiredParameterCount,
     max: index >= 0 ? undefined : params.length,
   };
+}
+
+function primaryParameters(primary: SyntaxNode): KotlinParameter[] {
+  return primary.namedChildren
+    .filter((child) => child.type === 'class_parameter')
+    .map((param) => ({
+      name: param.namedChildren.find((child) => child.type === 'simple_identifier')?.text ?? '',
+      isOptional: param.children.some((child) => child.type === '='),
+      isVariadic: param.namedChildren.some(
+        (child) =>
+          child.type === 'modifiers' &&
+          child.namedChildren.some((modifier) => modifier.text === 'vararg'),
+      ),
+    }));
 }
 
 function captureKotlinClassifier(node: SyntaxNode): readonly ConstructorArity[] | undefined {
@@ -59,20 +69,16 @@ function captureKotlinClassifier(node: SyntaxNode): readonly ConstructorArity[] 
       ? [{ min: 1, max: 1, names: ['function'], sam: true }]
       : [];
   }
-  if (/\b(?:abstract|sealed|annotation|enum)\b/u.test(modifiers)) return;
+  // Kotlin still selects matching abstract constructors and then diagnoses
+  // instantiation. An inapplicable abstract signature permits a lower-tier factory.
+  if (/\b(?:sealed|annotation|enum)\b/u.test(modifiers)) return;
   const primary = node.namedChildren.find((child) => child.type === 'primary_constructor');
   const secondary =
     body?.namedChildren.filter((child) => child.type === 'secondary_constructor') ?? [];
-  const arities: ConstructorArity[] = secondary.map((ctor) => {
-    const facts = computeKotlinArityMetadata(ctor);
-    return {
-      min: facts.requiredParameterCount ?? 0,
-      max: facts.parameterCount,
-      names: facts.parameterNames ?? [],
-      variadic: facts.variadicParameter,
-    };
-  });
-  if (primary) arities.push(primaryArity(primary));
+  const arities = secondary.map((ctor) =>
+    constructorArity(kotlinMethodConfig.extractParameters?.(ctor) ?? []),
+  );
+  if (primary) arities.push(constructorArity(primaryParameters(primary)));
   else if (!secondary.length) arities.push({ min: 0, max: 0, names: [] });
   return arities;
 }
@@ -107,17 +113,24 @@ function excludesCall(def: SymbolDefinition, site: ReferenceSite): boolean {
   const arity = site.arity;
   if (!isClassLike(def.type) || !def.nameRange || arity === undefined) return false;
   const shapes = classifiers.get(def.filePath)?.get(declarationPosition(def.nameRange));
+  return shapes?.every((shape) => excludesConstructorShape(shape, site, arity)) ?? false;
+}
+
+function excludesConstructorShape(
+  shape: ConstructorArity,
+  site: ReferenceSite,
+  arity: number,
+): boolean {
+  const { min, max, names, sam, variadic } = shape;
   return (
-    shapes?.every(
-      ({ min, max, names, sam, variadic }) =>
-        !acceptsArgumentNames(names, site.namedArguments) ||
-        (sam === true && site.singleScalarLiteral === true) ||
-        arity - (site.spreadArguments?.count ?? 0) < min ||
-        (max !== undefined && (site.spreadArguments !== undefined || arity > max)) ||
-        (variadic !== undefined &&
-          site.spreadArguments !== undefined &&
-          !acceptsSpread(site.spreadArguments, variadic)),
-    ) ?? false
+    !acceptsArgumentNames(names, site.namedArguments) ||
+    (sam === true && site.singleScalarLiteral === true) ||
+    arity - (site.spreadArguments?.count ?? 0) < min ||
+    (max !== undefined && (site.spreadArguments !== undefined || arity > max)) ||
+    (variadic !== undefined &&
+      site.spreadArguments !== undefined &&
+      !acceptsSpread(site.spreadArguments, variadic)) ||
+    !suppliesRequiredParameters(site, arity, names, shape.requiredNames, variadic?.index)
   );
 }
 
