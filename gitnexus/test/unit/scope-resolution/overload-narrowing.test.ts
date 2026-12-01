@@ -157,6 +157,19 @@ describe('narrowOverloadCandidates — arity filtering', () => {
     expect(selected(2)).toEqual([]);
   });
 
+  it('does not restore a provider-rejected candidate with unknown count bounds', () => {
+    const unknown = mkDef({ nodeId: 'unknown', parameterNames: ['value'] });
+    const fixed = mkDef({
+      nodeId: 'fixed',
+      parameterCount: 1,
+      requiredParameterCount: 1,
+    });
+    const result = narrowOverloadCandidates([unknown, fixed], 2, undefined, {
+      providerArity: (def) => (def === unknown ? 'incompatible' : 'unknown'),
+    });
+    expect(result).toEqual([]);
+  });
+
   it('accepts argCount above max when `params` variadic marker is present', () => {
     const writeLine = mkDef({
       nodeId: 'wl:1',
@@ -191,14 +204,8 @@ describe('narrowOverloadCandidates — arity filtering', () => {
     expect(result.map((d) => d.nodeId)).toEqual([]);
   });
 
-  // Note: the `anyUnknownBounds ? overloads : []` branch in
-  // narrowOverloadCandidates is structurally unreachable in this caller's
-  // shape — a candidate with both `parameterCount` and `requiredParameterCount`
-  // undefined always passes the arity filter (neither `argCount > max` nor
-  // `argCount < min` can fire), so `arityMatches.length` is always > 0
-  // whenever `anyUnknownBounds` is true. The branch is preserved in the
-  // source as a defensive guard for future refactors that might add
-  // additional rejection criteria in the filter.
+  // Provider-specific applicability can reject an unknown-bounds candidate,
+  // making the conservative fallback reachable. Such a rejection is final.
 });
 
 describe('narrowOverloadCandidates — type narrowing', () => {
