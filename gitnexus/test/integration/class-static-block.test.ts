@@ -94,7 +94,7 @@ describeIfWorkerBuilt('class_static_block scope isolation (#1646)', () => {
       expect(res.calls).toEqual([`Class:${file}:Sub -> Method:${file}:Base.baseSetup#0`]);
     });
 
-    it('blocks unresolved compound chains like `this.leak().foo()` via post-Case-0 `class-static` suppression', async () => {
+    it('resolves own static `this.create()` while suppressing outer `this.leak().foo()` and unmodeled compound tails', async () => {
       const factorySig = ext === 'ts' ? 'static create(): Product' : 'static create()';
       const jsdoc = ext === 'js' ? '/** @returns {Product} */' : '';
       const res = await analyzeFiles({
@@ -117,6 +117,10 @@ describeIfWorkerBuilt('class_static_block scope isolation (#1646)', () => {
         ].join('\n'),
       });
       expect(res.failures).toBe(0);
+      // `this.create()` resolves to `Outer.Inner.create#0`, `this.leak()` is
+      // suppressed without leaking to `Outer.leak#0`, and chained `.run()` /
+      // `.foo()` fallback edges are suppressed (compound `this` return-type
+      // folding in static blocks is out of scope here).
       expect(res.calls).toEqual(
         [
           `Class:${file}:Outer.Inner -> Method:${file}:Outer.Inner.create#0`,
@@ -317,6 +321,26 @@ describeIfWorkerBuilt('class_static_block scope isolation (#1646)', () => {
       expect(res.accesses).toEqual([
         `Class:${file}:Guard -> Property:${file}:Guard.sfield`,
         `Method:${file}:Guard.use#0 -> Property:${file}:Guard.field`,
+      ]);
+    });
+
+    it('allows writing own static methods inside static {} while blocking writes to instance methods', async () => {
+      const res = await analyzeFiles({
+        [file]: [
+          'export function replacement() {}',
+          'export class Writer {',
+          '  instMethod() {}',
+          '  static staticMethod() {}',
+          '  static {',
+          '    this.staticMethod = replacement;',
+          '    this.instMethod = replacement;',
+          '  }',
+          '}',
+        ].join('\n'),
+      });
+      expect(res.failures).toBe(0);
+      expect(res.accesses).toEqual([
+        `Class:${file}:Writer -> Method:${file}:Writer.staticMethod#0`,
       ]);
     });
 

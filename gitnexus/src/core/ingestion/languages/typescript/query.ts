@@ -660,8 +660,11 @@ ${unboundCallableQuery('declaration.function')}
 (enum_body
   (property_identifier) @declaration.name @declaration.property)
 
+(enum_body
+  (string) @declaration.name @declaration.property @enum.member)
+
 (enum_assignment
-  name: (_) @declaration.name) @declaration.property
+  name: (_) @declaration.name) @declaration.property @enum.member
 
 ;; Declarations — parameter properties: \`constructor(public name: string)\`.
 ;; The accessibility_modifier presence distinguishes these from regular
@@ -895,6 +898,11 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
   value: (non_null_expression
     (new_expression
       constructor: (identifier) @type-binding.type))) @type-binding.constructor
+
+;; Other wrapper stacks around \`new\` — \`(new User())\`, \`((new User()))\`,
+;; \`new User() satisfies Shape\`, \`(new User() satisfies Shape)\` — are peeled
+;; in captures.ts (synthesizeWrappedConstructorBindings): a query pattern
+;; can only match a fixed nesting depth.
 
 ;; Double-cast: \`const u = new User() as unknown as any\` — as_expression
 ;; nested inside as_expression, with new_expression at the core.
@@ -1255,41 +1263,6 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 ;; argument types for overload resolution (see free-call-fallback's
 ;; site.arity / site.argumentTypes filtering).
 
-;; References — member calls: \`obj.method()\` (includes optional chain).
-;; The (_) wildcard matches any named receiver including \`this\` /
-;; \`super\` (both are named nodes in tree-sitter-typescript, unlike C#'s
-;; anonymous tokens).
-(call_expression
-  function: (member_expression
-    object: (_) @reference.receiver
-    property: (property_identifier) @reference.name)) @reference.call.member
-
-;; Awaited member call with generics: \`await svc.m<T>(...)\` — re-associated
-;; as \`call_expression(function: await_expression(member_expression))\`.
-(call_expression
-  function: (await_expression
-    (member_expression
-      object: (_) @reference.receiver
-      property: (property_identifier) @reference.name))) @reference.call.member
-
-;; Literal bracket calls use the evaluated property key.
-(call_expression
-  function: (subscript_expression
-    object: (_) @reference.receiver
-    index: ${literalPropertyKeyQuery} @reference.name)) @reference.call.member
-
-;; Private member call: \`this.#m()\`, and \`await this.#m<T>()\`.
-(call_expression
-  function: (member_expression
-    object: (_) @reference.receiver
-    property: (private_property_identifier) @reference.name)) @reference.call.member
-
-(call_expression
-  function: (await_expression
-    (member_expression
-      object: (_) @reference.receiver
-      property: (private_property_identifier) @reference.name))) @reference.call.member
-
 ;; References — constructor calls: \`new User()\` / \`new ns.User()\`.
 (new_expression
   constructor: (identifier) @reference.name) @reference.call.constructor
@@ -1298,34 +1271,9 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
   constructor: (member_expression
     property: (property_identifier) @reference.name) @reference.call.constructor.qualified @reference.qualified-name) @reference.call.constructor
 
-;; References — write access: \`obj.field = value\`.
-(assignment_expression
-  left: (member_expression
-    object: (_) @reference.receiver
-    property: (property_identifier) @reference.name)) @reference.write.member
-
-(augmented_assignment_expression
-  left: (member_expression
-    object: (_) @reference.receiver
-    property: (property_identifier) @reference.name)) @reference.write.member
-
-(assignment_expression
-  left: (member_expression
-    object: (_) @reference.receiver
-    property: (private_property_identifier) @reference.name)) @reference.write.member
-
-(augmented_assignment_expression
-  left: (member_expression
-    object: (_) @reference.receiver
-    property: (private_property_identifier) @reference.name)) @reference.write.member
-
-;; References — read access: \`obj.field\` used in a read context.
-;; Fires on EVERY member_expression; \`emitTsScopeCaptures\` filters out
-;; contexts that shouldn't emit a read ACCESSES edge (LHS of assignment,
-;; the \`function:\` of a call_expression, property_identifier inside a
-;; computed member name, etc.). Keeping the filter on the emit side lets
-;; tree-sitter's pattern stay simple and we don't replicate AST-context
-;; predicates in the query itself.
+;; A dot access or constant subscript supplies the receiver and name for a member
+;; reference. The emitter uses the enclosing operation, across grouping parentheses,
+;; to distinguish reads, method calls and writes. Constructors and JSX have their own rules.
 (member_expression
   object: (_) @reference.receiver
   property: (property_identifier) @reference.name) @reference.read.member
@@ -1333,6 +1281,11 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 (member_expression
   object: (_) @reference.receiver
   property: (private_property_identifier) @reference.name) @reference.read.member
+
+;; A literal subscript names the same property as its declaration.
+(subscript_expression
+  object: (_) @reference.receiver
+  index: ${literalPropertyKeyQuery} @reference.name @reference.literal-key) @reference.read.member
 
 ;; References — value position (#2437): a function identifier assigned as an
 ;; object-literal property value (\`{ emitScopeCaptures: emitCppScopeCaptures }\`)

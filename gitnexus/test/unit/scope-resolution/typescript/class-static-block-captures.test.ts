@@ -23,6 +23,9 @@ describe.each<[string, string, Emitter]>([
   it('tags an empty or `var`-only static block as @scope.function + @receiver-owner.this with no @scope.block', () => {
     const src = `
       class Svc { run() {} }
+      class Empty {
+        static {}
+      }
       class Box {
         static {
           var s = new Svc();
@@ -35,20 +38,27 @@ describe.each<[string, string, Emitter]>([
     const blockScopes = matches.filter((m) => m['@scope.block'] !== undefined);
 
     expect(blockScopes).toEqual([]);
-    expect(fnScopes).toHaveLength(2); // Svc.run + Box's static {}
+    expect(fnScopes).toHaveLength(3); // Svc.run + Empty's static {} + Box's static {}
 
-    const staticScope = fnScopes.find((m) => m['@scope.function'].text.startsWith('static'));
-    expect(staticScope).toBeDefined();
-    expect(staticScope?.['@receiver-owner.this']).toBeDefined();
-    expect(JSON.parse(staticScope?.['@scope.lookup-policy']?.text ?? '{}')).toEqual({
-      nameClaimsComplete: true,
-      deferParentActivation: true,
-      ownsClassStaticReceiver: true,
-    });
-    expect(claimNames(staticScope)).toEqual(['s']);
+    const staticScopes = fnScopes.filter((m) => m['@scope.function'].text.startsWith('static'));
+    expect(staticScopes).toHaveLength(2);
+    for (const staticScope of staticScopes) {
+      expect(staticScope['@receiver-owner.this']).toBeDefined();
+      const policy = JSON.parse(staticScope['@scope.lookup-policy']?.text ?? '{}') as Record<
+        string,
+        unknown
+      >;
+      expect(policy).toEqual({
+        nameClaimsComplete: true,
+        ownsClassStaticReceiver: true,
+      });
+      expect(policy).not.toHaveProperty('deferParentActivation');
+    }
+    expect(claimNames(staticScopes[0])).toEqual([]);
+    expect(claimNames(staticScopes[1])).toEqual(['s']);
 
     const moduleScope = matches.find((m) => m['@scope.module'] !== undefined);
-    expect(claimNames(moduleScope)).toEqual(['Svc', 'Box']);
+    expect(claimNames(moduleScope)).toEqual(['Svc', 'Empty', 'Box']);
   });
 
   it('drops the redundant inner statement_block @scope.block even when const/let is present', () => {

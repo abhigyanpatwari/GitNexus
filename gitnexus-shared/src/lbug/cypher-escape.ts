@@ -4,9 +4,7 @@
  * LadybugDB's parser uses backslash escapes and REJECTS SQL-style `''`
  * doubling — `'we''ird'` is a parser error, not an escaped quote (#2409
  * review). Every call site that used doubling produced a query that never
- * parsed; the failures were invisible wherever the site swallowed errors
- * (per-file deletes skipping quoted paths, importer BFS returning [],
- * augment/wiki batch lookups silently missing rows).
+ * parsed; the failures were invisible wherever the site swallowed errors.
  *
  * Backslashes are escaped first, then quotes — reversing the order would
  * double the backslash that the quote escape just introduced. For values
@@ -18,4 +16,4 @@
  * rules — its `''` usages are not this bug.
  */
 export const escapeCypherString = (value: string): string =>
-  value.replace(/\\/g, '\\\\').replace(/'/g, "\\'");
+  value.replaceAll('\\', '\\\\').replaceAll("'", String.raw`\'`);

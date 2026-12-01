@@ -1285,7 +1285,9 @@ export function synthesizeTsLocalImports(
         text: JSON.stringify({
           // An assignment can update a binding, but cannot declare a local.
           nameClaimsComplete: true,
-          ...(scope.kind === 'Function' ? { deferParentActivation: true } : {}),
+          ...(scope.kind === 'Function' && scope.node?.type !== 'class_static_block'
+            ? { deferParentActivation: true }
+            : {}),
           ...(scope.node?.type === 'class_static_block' ? { ownsClassStaticReceiver: true } : {}),
           ...(scope.kind === 'Class'
             ? {
