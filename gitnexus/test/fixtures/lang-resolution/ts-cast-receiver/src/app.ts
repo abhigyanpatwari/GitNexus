@@ -44,3 +44,17 @@ export function inlineConstruction(): boolean {
 export function commentedConstruction(): boolean {
   return (new /* chosen */ Repo() as unknown as Other).save();
 }
+// At the bound on stacked assertions the value underneath is still seen.
+export function atCastBound(): boolean {
+  const u = new User();
+  return (
+    u as unknown as unknown as unknown as unknown as unknown as unknown as unknown as unknown as Repo
+  ).save();
+}
+// Past the bound it is not, so the outermost assertion must not decide the receiver.
+export function pastCastBound(): boolean {
+  const u = new User();
+  return (
+    u as unknown as unknown as unknown as unknown as unknown as unknown as unknown as unknown as unknown as Repo
+  ).save();
+}

@@ -634,7 +634,7 @@ const MAX_CAST_DEPTH = 8;
  * target is a plain type name: `x as Svc` and `<Svc>x`. The operand is the value
  * underneath every stacked cast, so `u as unknown as Svc` reads as `(Svc) u` and the
  * resolver can see what `u` is. `undefined` for anything else (`as const`, generic,
- * qualified or array targets, a non-cast).
+ * qualified or array targets, a non-cast, casts stacked past `MAX_CAST_DEPTH`).
  */
 function castReceiverText(node: SyntaxNode): string | undefined {
   let typeNode: SyntaxNode | undefined;
@@ -651,7 +651,11 @@ function castReceiverText(node: SyntaxNode): string | undefined {
     if (inner === undefined) break;
     operand = inner;
   }
-  return operand === undefined ? undefined : `(${typeNode.text}) ${castOperandText(operand)}`;
+  // Past the bound the value underneath is unverified, so no assertion may decide it.
+  if (operand === undefined || castOperand(unwrapTransparentReceiver(operand)) !== undefined) {
+    return undefined;
+  }
+  return `(${typeNode.text}) ${castOperandText(operand)}`;
 }
 
 /**

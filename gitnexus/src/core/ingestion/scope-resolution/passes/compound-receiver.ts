@@ -70,6 +70,11 @@ const MAP_TUPLE_SENTINEL_RE = /^__(ASYNC_)?MAP_TUPLE_(\d+)__:(.+)$/;
 /** Cast type the resolver can look up directly: a simple identifier. */
 const SIMPLE_CAST_TYPE_RE = /^[a-zA-Z_]\w*$/;
 
+/** A first paren group followed by `(`: under `castsAreTypeAssertions` the provider
+ *  never parenthesizes a cast operand, so this is a call on a grouped callee,
+ *  `(Factory)()`, or a cast of one, and not a cast to resolve. */
+const GROUPED_CALL_RE = /^\([^()]*\)\s*\(/;
+
 /** Classification-only shape for a cast type that is recognizable but
  *  NOT resolvable here: dotted qualifier (`com.example.Foo`), generic
  *  (`List<String>`), array (`Foo[]`), or combinations
@@ -1286,7 +1291,11 @@ export function resolveCompoundReceiverClass(
   // cast logic runs.
   let workingText = text;
   if (options.stripReceiverCastExpressions === true && text.startsWith('(')) {
-    const stripped = stripCastWrappers(text, options.castsAreTypeAssertions === true);
+    const assertionCasts = options.castsAreTypeAssertions === true;
+    const stripped =
+      assertionCasts && GROUPED_CALL_RE.test(text)
+        ? { workingText: text, castType: undefined, unresolvableCast: false }
+        : stripCastWrappers(text);
     // A recognized cast whose target type cannot be looked up here:
     // the only safe outcome is to resolve nothing — falling through
     // to the pre-cast expression's own declared type would emit a
@@ -1296,7 +1305,9 @@ export function resolveCompoundReceiverClass(
     // A captured cast type names the exact receiver type for method
     // resolution — the cast narrows the receiver's declared type, so
     // resolve to the CAST type, not the underlying expression's type.
-    const assertionCasts = options.castsAreTypeAssertions === true;
+    // Under `castsAreTypeAssertions` construction evidence wins instead:
+    // an inline or bound construction keeps its class, and a field or
+    // call-chain operand whose own class differs resolves nothing.
     // An inline construction (`new Repo() as unknown as Other`) is certain evidence of
     // the runtime class, so the assertion never overrides it.
     const keyword = options.constructionSyntax?.keyword;
@@ -1304,7 +1315,7 @@ export function resolveCompoundReceiverClass(
       assertionCasts &&
       stripped.castType !== undefined &&
       keyword !== undefined &&
-      new RegExp(`^${escapeForRegExp(keyword)}\\s+`).test(workingText)
+      new RegExp(String.raw`^${escapeForRegExp(keyword)}\s+`).test(workingText)
     ) {
       const built = resolveCompoundReceiverClass(
         workingText,
@@ -2024,18 +2035,12 @@ const MAX_CAST_PEEL = 16;
  * `((…))` / `(foo)` is a redundant-paren unwrap: unwrap and re-scan
  * without capturing anything.
  *
- * `operandIsNeverParenthesized` (default `false`): for a language whose emitter writes a
- * cast operand without a leading `(`, a `(` after the group marks a call, not a cast.
- *
  * Known limitation: the paren scan is not string-literal-aware — a
  * `)` inside a quoted call argument (e.g. `((T)f(")")).g`) mis-scans
  * the group boundary. Such shapes classify as not-a-cast and fall
  * through safely to the normal resolver.
  */
-export function stripCastWrappers(
-  text: string,
-  operandIsNeverParenthesized = false,
-): {
+export function stripCastWrappers(text: string): {
   workingText: string;
   castType: string | undefined;
   unresolvableCast: boolean;
@@ -2076,9 +2081,6 @@ export function stripCastWrappers(
     // other remainder shape (e.g. `.member` access on the paren
     // group) means this group is not a cast — leave the text for the
     // normal resolver.
-    // A cast the TypeScript emitter writes never has a parenthesized operand, so there a
-    // `(` after the group is a call on a grouped callee, `(Factory)()`, and no cast.
-    if (operandIsNeverParenthesized && remainder.startsWith('(')) break;
     if (!remainder.startsWith('(') && !/^[a-zA-Z_]/.test(remainder)) break;
     if (SIMPLE_CAST_TYPE_RE.test(insideParens)) {
       // (a) Resolvable cast type — capture the FIRST (outermost) one.

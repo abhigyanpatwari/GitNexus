@@ -1916,4 +1916,10 @@ describe('TypeScript cast receivers', () => {
     expect(saveTarget('unresolvedTarget')).toBeUndefined();
     expect(saveTarget('typeParameter')).toBeUndefined();
   });
+  it('keeps the constructed class through stacked assertions up to the peeling bound', () => {
+    expect(saveTarget('atCastBound')).toBe('src/user.ts');
+  });
+  it('asserts nothing once stacked assertions exceed the peeling bound', () => {
+    expect(saveTarget('pastCastBound')).toBeUndefined();
+  });
 });
