@@ -23,6 +23,7 @@ export function interpretCsharpImport(captures: CaptureMatch): ParsedImport | nu
 
   const kind = kindCap?.text;
   if (kind === undefined || sourceCap === undefined) return null;
+  const global = captures['@import.global'] !== undefined ? { global: true as const } : {};
 
   switch (kind) {
     case 'namespace': {
@@ -34,6 +35,7 @@ export function interpretCsharpImport(captures: CaptureMatch): ParsedImport | nu
         localName: nameCap?.text ?? sourceCap.text.split('.').pop() ?? sourceCap.text,
         importedName: sourceCap.text,
         targetRaw: sourceCap.text,
+        ...global,
       };
     }
     case 'alias': {
@@ -47,6 +49,7 @@ export function interpretCsharpImport(captures: CaptureMatch): ParsedImport | nu
         importedName,
         alias: aliasCap.text,
         targetRaw: sourceCap.text,
+        ...global,
       };
     }
     case 'static': {
@@ -63,6 +66,7 @@ export function interpretCsharpImport(captures: CaptureMatch): ParsedImport | nu
         localName: lastSegment,
         importedName: sourceCap.text,
         targetRaw: sourceCap.text,
+        ...global,
       };
     }
     default:

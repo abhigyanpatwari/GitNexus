@@ -108,6 +108,9 @@ export type CaptureMatch = Readonly<Record<string, Capture>>;
  * exports — a provider must never emit it at parse time.
  */
 export type ParsedImport = ParsedImportSyntax & {
+  /** C# `global using`: the directive applies to every file of the compilation
+   * unit, not only the file that declares it. */
+  readonly global?: boolean;
   /** Lexical location retained by extraction, independently of execution timing.
    * Absent for legacy or synthesized imports. Binding semantics remain opt-in
    * through FinalizeHooks.importsBindAtLexicalScope. */

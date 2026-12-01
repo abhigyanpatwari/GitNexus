@@ -88,6 +88,10 @@ export function emitFreeCallFallback(
     /** Per-language veto on a name guess — see
      *  `ScopeResolver.isGlobalNameFallbackPlausible`. */
     readonly isGlobalNameFallbackPlausible?: ScopeResolver['isGlobalNameFallbackPlausible'];
+    /** Per-language veto on a qualified constructor resolving to a
+     *  same-simple-name class — see
+     *  `ScopeResolver.isQualifiedConstructorTargetPlausible`. */
+    readonly isQualifiedConstructorTargetPlausible?: ScopeResolver['isQualifiedConstructorTargetPlausible'];
     readonly resolutionConfig?: unknown;
     /** Raw source lookup handed to `isGlobalNameFallbackPlausible` (optional). */
     readonly sourceTextOf?: (filePath: string) => string | undefined;
@@ -439,6 +443,27 @@ export function emitFreeCallFallback(
           }
         }
         if (classDef !== undefined && classDef.type !== 'Interface') {
+          // A qualified constructor names its type in source. A provider that
+          // can read that path must veto a same-simple-name class the qualifier
+          // cannot reach (`new UnityEngine.Rect()` with `using TrackerPro;`).
+          if (
+            site.rawQualifiedName !== undefined &&
+            options.isQualifiedConstructorTargetPlausible?.({
+              callerParsed: parsed,
+              callerScope: site.inScope,
+              workspaceParsedFiles: parsedFiles,
+              rawQualifiedName: site.rawQualifiedName,
+              candidate: classDef,
+            }) === false
+          ) {
+            options.recordSourceBinding?.(site, {
+              status: 'blocked',
+              targetDefIds: [],
+              basis: 'qualified-constructor',
+            });
+            handledSites.add(siteKey(parsed.filePath, site));
+            continue;
+          }
           writtenDefinition = classDef;
           // Most languages link `Type(...)` to the explicit Constructor def
           // when one exists (else the Class). Languages that model the call

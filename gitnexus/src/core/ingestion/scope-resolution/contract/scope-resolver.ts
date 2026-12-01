@@ -1183,6 +1183,32 @@ export interface ScopeResolver {
   readonly constructorCallTargetsClass?: boolean;
 
   /**
+   * Whether a qualified constructor (`new Ns.Type()`) may bind to
+   * `candidate` when the resolver found that candidate by its simple name.
+   * The written qualifier is evidence: a language returns `false` when its
+   * namespace rules make the path unable to name `candidate`, so the shared
+   * pass emits no constructor edge instead of a same-simple-name guess.
+   *
+   * `callerScope` is the lexical scope of the call site, for a language whose
+   * answer depends on the namespace enclosing that site (C# resolves a
+   * relative path against the caller's namespace and its ancestors).
+   * `workspaceParsedFiles` is every parsed file in the run, for a language
+   * whose imports can be compilation-unit-wide (`global using`) and therefore
+   * outlive the caller's own parse.
+   *
+   * **Only answer `false` when the written path cannot name the candidate,
+   * not when it is merely unproven** — a wrongly-refused candidate is a lost
+   * real edge. Undefined (the default) keeps every candidate.
+   */
+  readonly isQualifiedConstructorTargetPlausible?: (ctx: {
+    readonly callerParsed: ParsedFile;
+    readonly callerScope?: ScopeId;
+    readonly workspaceParsedFiles?: readonly ParsedFile[];
+    readonly rawQualifiedName: string;
+    readonly candidate: SymbolDefinition;
+  }) => boolean;
+
+  /**
    * When true, the CALLS edge emitted for a constructor-form site
    * (`callForm === 'constructor'`) carries ` (constructor)` appended to its
    * `reason` — `local-call (constructor)`, `import-resolved (constructor)`,
