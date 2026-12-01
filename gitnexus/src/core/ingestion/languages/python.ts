@@ -218,7 +218,9 @@ function normalizePythonStringLiteral(text: string): string | undefined {
   return raw.replace(/\s+/g, ' ');
 }
 
-const pythonClassExtractor = createClassExtractor(pythonClassConfig);
+const pythonClassExtractor = createClassExtractor(pythonClassConfig, {
+  cacheEnclosingScopes: true,
+});
 
 const pythonResolveContainerTypeOwner = (
   node: SyntaxNode,
