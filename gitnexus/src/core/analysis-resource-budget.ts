@@ -1,5 +1,6 @@
 /** Pure admission policy. Reservations are not an OS-enforced RSS limit. */
 const MIB = 1024 * 1024;
+export const MIN_GRAPH_POOL_BYTES = 8 * MIB;
 const GRAPH_POOL_MB = 256;
 const VECTOR_POOL_MB = 64;
 const MIN_MAIN_HEAP_MB = 384;
@@ -106,7 +107,7 @@ function bytes(mb: number, label: string): number {
 
 export const UNBOUNDED_GRAPH_POOL_MESSAGE =
   "Zero graph pool bytes selects LadybugDB's native 80%-of-RAM default, which bounded analysis cannot reserve. " +
-  'Unset GITNEXUS_LBUG_BUFFER_POOL_SIZE for automatic sizing or set a positive byte limit of at least 8388608.';
+  `Unset GITNEXUS_LBUG_BUFFER_POOL_SIZE for automatic sizing or set a positive byte limit of at least ${MIN_GRAPH_POOL_BYTES}.`;
 
 /** Resolve before opening a writable database or starting parser/model work. */
 export function resolveAnalysisResourceBudget(
@@ -142,7 +143,7 @@ export function resolveAnalysisResourceBudget(
           Math.max(GRAPH_POOL_MB * poolScale, Math.min(4096, Math.floor(totalMb * 0.15))),
           'graph pool',
         )
-      : integer(request.graphPoolBytes, 'graph pool bytes', 8 * MIB);
+      : integer(request.graphPoolBytes, 'graph pool bytes', MIN_GRAPH_POOL_BYTES);
   // Zero is the native engine's unbounded override, never a bounded allocation.
   const graphPoolMb = Math.ceil(graphPoolBytes / MIB);
   const vectorPoolMb = Math.max(VECTOR_POOL_MB, Math.min(4096, Math.floor(totalMb / 8)));
