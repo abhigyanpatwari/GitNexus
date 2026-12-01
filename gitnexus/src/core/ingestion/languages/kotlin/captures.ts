@@ -589,7 +589,7 @@ function packageFunctionVisibility(
   while (previous?.isExtra) previous = previous.previousSibling;
   if (previous?.type === '.') return;
   const visibility = declarationVisibility(fnNode);
-  return visibility === 'private' ? undefined : visibility;
+  return visibility === 'private' || visibility === 'protected' ? undefined : visibility;
 }
 
 function isKotlinBeanCandidateClass(classNode: SyntaxNode): boolean {
