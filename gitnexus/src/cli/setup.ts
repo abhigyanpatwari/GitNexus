@@ -144,12 +144,12 @@ function selectedCodingAgents(values: string[] | string | undefined): Set<Editor
 }
 
 /**
- * Detect a known Windows-native LadybugDB installation behind a
+ * Detect a Windows batch launcher or a Windows-native LadybugDB installation behind a
  * GitNexus launcher without executing the launcher or loading its addon.
  *
  * Unknown launcher layouts retain the existing resolution behavior.
  */
-function hasWindowsNativeAddon(launcher: string): boolean {
+function isWindowsNativeLauncher(launcher: string): boolean {
   try {
     const resolved = fsSync.realpathSync.native(launcher);
     const openFlags = fsSync.constants.O_RDONLY | fsSync.constants.O_NONBLOCK;
@@ -168,6 +168,12 @@ function hasWindowsNativeAddon(launcher: string): boolean {
         script = buffer.subarray(0, length).toString('utf8');
       } finally {
         fsSync.closeSync(fd);
+      }
+
+      // npm's Windows batch shim cannot be launched as a WSL stdio executable.
+      // Check the header as a Linux program may legitimately use a .cmd filename.
+      if (/\.(?:cmd|bat)$/i.test(resolved) && /^@?echo[ \t]+off(?:\r?\n|$)/i.test(script)) {
+        return true;
       }
 
       if (
@@ -263,7 +269,7 @@ function resolveGitnexusBin(): string | null {
   if (runningUnderWsl()) {
     let foundWindows = false;
     for (const candidate of wslPathExecutables('gitnexus')) {
-      if (!hasWindowsNativeAddon(candidate)) return candidate;
+      if (!isWindowsNativeLauncher(candidate)) return candidate;
       foundWindows = true;
     }
     if (foundWindows) {
@@ -1247,18 +1253,18 @@ function hasAmbiguousWslLauncherDirectory(command: string): boolean {
   }
 }
 
-function wslCodexLauncherKind(command: string): 'windows' | 'compatible' | undefined {
+function wslCodexLauncherKind(command: string): 'windows' | 'compatible' | 'missing' | undefined {
   if (!runningUnderWsl() || !command.trim()) return;
   if (path.posix.isAbsolute(command)) {
-    if (hasWindowsNativeAddon(command)) return 'windows';
-    return isExecutableFile(command) ? 'compatible' : undefined;
+    if (isWindowsNativeLauncher(command)) return 'windows';
+    return isExecutableFile(command) ? 'compatible' : 'missing';
   }
   if (path.win32.isAbsolute(command)) return 'windows';
   // Codex owns the working directory for a relative path with a slash.
   if (command.includes('/')) return;
   const first = wslPathExecutables(command).next();
-  if (first.done) return;
-  return hasWindowsNativeAddon(first.value) ? 'windows' : 'compatible';
+  if (first.done) return 'missing';
+  return isWindowsNativeLauncher(first.value) ? 'windows' : 'compatible';
 }
 
 function validateExistingCodexMcpServer(
@@ -1275,7 +1281,11 @@ function validateExistingCodexMcpServer(
       `The existing stdio command contains '..' and cannot be verified unambiguously. Shell and Node path resolution can launch different installations. ${setLauncher}`,
     );
   }
-  if (command && command !== expectedCommand && wslCodexLauncherKind(command) === 'windows') {
+  const kind = wslCodexLauncherKind(command);
+  if (kind === 'missing') {
+    throw new Error('The saved stdio command is missing or is not executable. ' + setLauncher);
+  }
+  if (command !== expectedCommand && kind === 'windows') {
     throw new Error(
       `The existing stdio configuration uses a Windows-native GitNexus launcher. ${setLauncher}`,
     );
