@@ -823,12 +823,12 @@ function typeOfMemberOnClass(
     const classScope = classScopeByDefId.get(ownerId);
     const memberType = classScope?.typeBindings.get(memberName);
     if (memberType !== undefined) {
-      const def = classOfDeclaredType(
-        memberType,
-        scopes,
-        options,
-        options.stripTypePreservingDecoration,
-      );
+      // A receiver-relative result is the class the member was called on,
+      // which may be a subclass of the class that declares it.
+      const def =
+        invoked && memberType.receiverRelative === true
+          ? owner
+          : classOfDeclaredType(memberType, scopes, options, options.stripTypePreservingDecoration);
       // The declared type is reported even when it resolved to no class:
       // `Promise<User>` and `[]Repo` name nothing in the workspace, and an
       // await or index step unwrapping them is exactly how they become
@@ -1550,6 +1550,8 @@ export function resolveCompoundReceiverClass(
     }
 
     let retType: TypeRef | undefined;
+    // The class the method is called on, for a receiver-relative return type.
+    let receiverClass = objClass;
     const ownerChain = [objClass.nodeId, ...scopes.methodDispatch.mroFor(objClass.nodeId)];
     for (const ownerId of ownerChain) {
       const cs = classScopeByDefId.get(ownerId);
@@ -1591,6 +1593,7 @@ export function resolveCompoundReceiverClass(
           const candidate = fcs?.typeBindings.get(methodName);
           if (candidate !== undefined) {
             retType = candidate;
+            receiverClass = fieldClass;
             break;
           }
         }
@@ -1612,6 +1615,7 @@ export function resolveCompoundReceiverClass(
     }
 
     if (retType === undefined) return undefined;
+    if (retType.receiverRelative === true) return receiverClass;
     return classOfReturnType(retType, scopes, options);
   }
 

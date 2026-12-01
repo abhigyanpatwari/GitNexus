@@ -19,6 +19,7 @@ const COMPREHENSIONS = new Set([
   'dictionary_comprehension',
   'generator_expression',
 ]);
+const TYPING_MODULES = new Set(['typing', 'typing_extensions']);
 const CONDITIONAL = new Set([
   'if_statement',
   'for_statement',
@@ -373,6 +374,44 @@ export function applyPythonLexicalBindings(
     }
     return module;
   };
+  // Claims per name in each environment, counted once on first use.
+  const claimCounts = new Map<Environment, Map<string, number>>();
+  const claimCount = (env: Environment, name: string): number => {
+    let counts = claimCounts.get(env);
+    if (counts === undefined) {
+      counts = new Map();
+      for (const claim of env.claims) counts.set(claim.name, (counts.get(claim.name) ?? 0) + 1);
+      claimCounts.set(env, counts);
+    }
+    return counts.get(name) ?? 0;
+  };
+  /** Is `written` (`Self`, `typing.Self`, quoted or not) typing's PEP 673 `Self`
+   *  as seen from `from`? The nearest environment that binds its first name
+   *  must bind it only by imports (every claim is one) of typing's `Self`, or
+   *  of typing itself. `try: from typing import Self` / `except ImportError:
+   *  from typing_extensions import Self` qualifies. */
+  const namesTypingSelf = (from: Environment, written: string): boolean => {
+    const unquoted = /^(["'])(.*)\1$/s.exec(written.trim())?.[2] ?? written;
+    const [head = '', member] = unquoted.trim().split('.');
+    for (let env: Environment | undefined = from; env; env = env.parent) {
+      const claims = claimCount(env, head);
+      if (claims === 0) continue;
+      const imports = env.imports.get(head) ?? [];
+      return (
+        imports.length === claims &&
+        imports.every(({ identity }) => {
+          const [kind, target, imported] = JSON.parse(identity) as string[];
+          return (
+            TYPING_MODULES.has(target ?? '') &&
+            (member === undefined
+              ? kind !== 'namespace' && imported === 'Self'
+              : kind === 'namespace' && member === 'Self')
+          );
+        })
+      );
+    }
+    return false;
+  };
   const policyFor = (env: Environment) => ({
     allowImplicitReceiver: false,
     callerScopeIsAuthoritative: true,
@@ -482,15 +521,30 @@ export function applyPythonLexicalBindings(
           node,
           id(ownerFor(owner, typeName)),
         );
-        // `-> Self` names the enclosing class. Bind that class directly and
-        // look it up from the method's own scope, the way `self` is typed:
-        // the class name is not bound yet where the `def` appears.
-        const selfClass =
+        // `-> Self` names the enclosing class when it is typing's PEP 673
+        // `Self`; a project class named `Self` keeps its own identity. Bind
+        // the enclosing class, look it up from the method's own scope the way
+        // `self` is typed (the class name is not bound yet where the `def`
+        // appears), and mark it receiver-relative: a subclass instance calling
+        // the inherited method gets the subclass.
+        const spelledSelf =
           match['@type-binding.return'] && node.type === 'function_definition'
             ? pythonSelfReturnClassName(node)
             : null;
-        if (selfClass !== null)
+        const selfClass =
+          spelledSelf !== null &&
+          env.parent !== undefined &&
+          namesTypingSelf(env.parent, match['@type-binding.type']?.text ?? '')
+            ? spelledSelf
+            : null;
+        if (selfClass !== null) {
           extra['@type-binding.type'] = syntheticCapture('@type-binding.type', node, selfClass);
+          extra['@type-binding.receiver-relative'] = syntheticCapture(
+            '@type-binding.receiver-relative',
+            node,
+            '',
+          );
+        }
         const lookupEnv =
           selfClass === null &&
           (match['@type-binding.parameter'] || match['@type-binding.return']) &&

@@ -869,7 +869,7 @@
   },
   "python-self-return-type/builder.py": {
     "captureGroups": 45,
-    "digest": "756399409e6a52f51d72940f31b06742cd21367af3bb283de1e6402dbe67e1f0"
+    "digest": "e8bf1e0a0cfffde24a7cb9394b427a3bb988469f3bac54dcd2fe979b2840592f"
   },
   "python-self-this-resolution/models/repo.py": {
     "captureGroups": 8,

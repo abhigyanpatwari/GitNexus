@@ -1271,11 +1271,14 @@ function pass4CollectTypeBindings(
     // The binding holds the AWAITED result of the callee it names — a generic
     // sub-tag any emitter may set; see `TypeRef.awaited`.
     const awaited = match['@type-binding.awaited'] !== undefined;
+    // The binding is the receiver's own class — see `TypeRef.receiverRelative`.
+    const receiverRelative = match['@type-binding.receiver-relative'] !== undefined;
     const typeRef: TypeRef =
       declaredSpelling === undefined
         ? {
             rawName: parsed.rawTypeName,
             ...(awaited ? { awaited: true as const } : {}),
+            ...(receiverRelative ? { receiverRelative: true as const } : {}),
             bindingRange: anchor.range,
             declaredAtScope: match['@type.lookup-scope']?.text ?? host.id,
             lookupPosition: { startLine: anchor.range.startLine, startCol: anchor.range.startCol },
@@ -1289,6 +1292,7 @@ function pass4CollectTypeBindings(
             rawName: parsed.rawTypeName,
             declaredSpelling,
             ...(awaited ? { awaited: true as const } : {}),
+            ...(receiverRelative ? { receiverRelative: true as const } : {}),
             bindingRange: anchor.range,
             declaredAtScope: match['@type.lookup-scope']?.text ?? host.id,
             lookupPosition: { startLine: anchor.range.startLine, startCol: anchor.range.startCol },

@@ -5094,3 +5094,131 @@ describe('Python `-> Self` return annotations', () => {
     expect(buildCallers().some((edge) => edge.startsWith('use_outside_class->'))).toBe(false);
   });
 });
+
+// `Self` is PEP 673's only when it is typing's (or typing_extensions'): a
+// project class named `Self` keeps its own identity. And it is relative to the
+// receiver: a subclass instance calling an inherited `-> Self` method stays
+// that subclass.
+describe('Python `-> Self` provenance and receiver-relative results', () => {
+  let repoDir: string;
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-python-self-provenance-'));
+    writeFixtureRepo(repoDir, {
+      'collision.py': `class Self:
+    def done(self) -> bool:
+        return True
+
+
+class Factory:
+    def make(self) -> Self:
+        return Self()
+
+    def done(self) -> bool:
+        return False
+
+
+def use_collision():
+    Factory().make().done()
+`,
+      'shapes.py': `class Self:
+    def done(self) -> bool:
+        return True
+`,
+      'shadow.py': `from shapes import Self
+
+
+class Maker:
+    def make(self) -> Self:
+        return Self()
+
+    def done(self) -> bool:
+        return False
+
+
+def use_shadowed():
+    Maker().make().done()
+`,
+      'inherit.py': `from typing import Self
+
+
+class Base:
+    def copy(self) -> Self:
+        return self
+
+    def marker(self) -> bool:
+        return True
+
+
+class Child(Base):
+    def marker(self) -> bool:
+        return False
+
+    def child_only(self) -> bool:
+        return True
+
+
+def use_inherited():
+    Child().copy().marker()
+    Child().copy().child_only()
+
+
+def use_inherited_assigned():
+    copied = Child().copy()
+    copied.marker()
+
+
+def use_base():
+    Base().copy().marker()
+`,
+    });
+    result = await runPipelineFromRepo(repoDir, () => {});
+  }, 60000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  const callsFrom = (source: string): string[] =>
+    [
+      ...new Set(
+        getRelationships(result, 'CALLS')
+          .filter((c) => c.source === source && c.rel.targetId.startsWith('Method:'))
+          .map((c) => c.rel.targetId),
+      ),
+    ].sort();
+
+  it('keeps a project class named `Self` declared in the same module', () => {
+    expect(callsFrom('use_collision')).toEqual([
+      'Method:collision.py:Factory.make#0',
+      'Method:collision.py:Self.done#0',
+    ]);
+  });
+
+  it('keeps a project class named `Self` imported over the typing name', () => {
+    expect(callsFrom('use_shadowed')).toEqual([
+      'Method:shadow.py:Maker.make#0',
+      'Method:shapes.py:Self.done#0',
+    ]);
+  });
+
+  it('types an inherited `-> Self` call as the subclass receiver', () => {
+    expect(callsFrom('use_inherited')).toEqual([
+      'Method:inherit.py:Base.copy#0',
+      'Method:inherit.py:Child.child_only#0',
+      'Method:inherit.py:Child.marker#0',
+    ]);
+    expect(callsFrom('use_inherited_assigned')).toEqual([
+      'Method:inherit.py:Base.copy#0',
+      'Method:inherit.py:Child.marker#0',
+    ]);
+  });
+
+  it('still types the declaring class when it is the receiver', () => {
+    expect(callsFrom('use_base')).toEqual([
+      'Method:inherit.py:Base.copy#0',
+      'Method:inherit.py:Base.marker#0',
+    ]);
+  });
+});
