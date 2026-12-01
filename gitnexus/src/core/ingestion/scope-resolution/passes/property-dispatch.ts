@@ -544,17 +544,30 @@ type DispatchOwner = Pick<SymbolDefinition, 'nodeId'> &
   Partial<
     Pick<
       SymbolDefinition,
-      'filePath' | 'nameRange' | 'declarationRange' | 'freshObject' | 'freshObjectLoop'
+      | 'filePath'
+      | 'nameRange'
+      | 'declarationRange'
+      | 'freshObject'
+      | 'freshObjectLoop'
+      | 'propertyOwnerOrigin'
     >
   >;
 
 /** Function parameters need only a lexical registration identity; they are
  * not graph definitions and their runtime objects may outlive this invocation. */
 function dispatchOwner(
-  scope: ScopeId,
+  site: ReferenceSite,
   name: string,
   scopes: ScopeResolutionIndexes,
 ): DispatchOwner | undefined {
+  // Position indexes also admit a block's closing boundary. The receiver of
+  // `}box.run()` belongs to the enclosing scope after all completed blocks.
+  let scope = site.inScope;
+  let block = scopes.scopeTree.getScope(scope);
+  while (block?.kind === 'Block' && block.parent && endsBefore(block.range, site.atRange)) {
+    scope = block.parent;
+    block = scopes.scopeTree.getScope(scope);
+  }
   let parameter: DispatchOwner | undefined;
   const definition = findValueBindingInScope(scope, name, scopes, (claim) => {
     if (claim.scope && claim.claims.length && claim.claims.every((entry) => entry.isParameter)) {
@@ -562,6 +575,12 @@ function dispatchOwner(
     }
   });
   return definition ?? parameter;
+}
+
+function dispatchOwnerKey(owner: DispatchOwner): string {
+  return owner.propertyOwnerOrigin
+    ? 'receiver:' + owner.filePath + ':' + rangeKey(owner.propertyOwnerOrigin)
+    : owner.nodeId;
 }
 
 function makeOwnerAssignments(
@@ -572,7 +591,7 @@ function makeOwnerAssignments(
   resets: ReadonlyMap<string, Range[]>,
 ): OwnerAssignments {
   const body = scopes.scopeTree.getScope(scope);
-  const declaration = owner.nameRange ?? owner.declarationRange;
+  const declaration = owner.propertyOwnerOrigin ?? owner.nameRange ?? owner.declarationRange;
   // A call can observe a write from an earlier invocation on a shared owner.
   const repeatableOwner =
     body?.kind !== 'Module' &&
@@ -584,8 +603,8 @@ function makeOwnerAssignments(
   return {
     repeatableOwner,
     resets:
-      owner.freshObject && owner.filePath === filePath && owner.nameRange
-        ? resets.get(rangeKey(owner.nameRange))
+      owner.freshObject && owner.filePath === filePath && declaration
+        ? resets.get(rangeKey(declaration))
         : undefined,
     writes: [],
     history: [],
@@ -655,6 +674,11 @@ function indexReceiverResets(file: ParsedFile): Map<string, Range[]> {
     const entries = resets.get(key);
     if (entries) entries.push(write);
     else resets.set(key, [write]);
+  }
+  // Redeclaration initializers and assignment expressions can arrive in separate source-ordered runs.
+  for (const entries of resets.values()) {
+    if (entries.some((range, i) => i > 0 && compareStart(entries[i - 1], range) > 0))
+      entries.sort(compareStart);
   }
   return resets;
 }
@@ -895,7 +919,7 @@ export function emitPropertyDispatchCalls(
         // An owner this index cannot name is ambiguous: keep the USES edge but
         // do not dispatch, rather than fan out to every call of the key.
         if (!site.propertyOwner.name) continue;
-        const owner = dispatchOwner(site.inScope, site.propertyOwner.name, scopes);
+        const owner = dispatchOwner(site, site.propertyOwner.name, scopes);
         if (owner === undefined) continue;
         let byOwner = ownedRegistrations.get(site.propertyKey);
         if (byOwner === undefined) {
@@ -903,10 +927,11 @@ export function emitPropertyDispatchCalls(
           ownedRegistrations.set(site.propertyKey, byOwner);
         }
         const scope = executionScope(site.inScope);
-        let group = byOwner.get(owner.nodeId);
+        const id = dispatchOwnerKey(owner);
+        let group = byOwner.get(id);
         if (!group) {
           group = makeOwnerAssignments(owner, scope, scopes, parsed.filePath, resets);
-          byOwner.set(owner.nodeId, group);
+          byOwner.set(id, group);
         }
         if (group.scope !== scope) group.ordered = false;
         const write = { site, def, loop: effectiveLoop(group, owner, parsed, site, loopChildren) };
@@ -963,8 +988,8 @@ export function emitPropertyDispatchCalls(
         const receiverName = site.propertyOwner?.name ?? site.explicitReceiver?.name;
         let owned: OwnerAssignments | undefined;
         if (byOwner !== undefined && receiverName) {
-          const receiver = dispatchOwner(site.inScope, receiverName, scopes);
-          owned = receiver !== undefined ? byOwner.get(receiver.nodeId) : undefined;
+          const receiver = dispatchOwner(site, receiverName, scopes);
+          owned = receiver !== undefined ? byOwner.get(dispatchOwnerKey(receiver)) : undefined;
           if (receiver && handledCells.has(memberCell(executionScope(site.inScope), site.name)))
             recordHandledCall?.(parsed.filePath, site);
           if (owned?.overCap) continue;
