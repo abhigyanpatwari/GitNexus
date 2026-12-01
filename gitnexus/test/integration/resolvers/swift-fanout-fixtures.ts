@@ -248,7 +248,8 @@ export const OPERATORS_FIXTURE: Record<string, string> = {
   // `==` on operands of a type no `==` overload here takes.
   'App/IntsOnly.swift': 'import Op\n\nfunc use(_ x: Int) -> Bool {\n    x - 1 == 2\n}\n',
   // An overload over optionals of a module type, and an importer that
-  // compares only optionals and integers of other types.
+  // compares only optionals and integers of other types (it spells
+  // `Optional`, the type `Op/OptionalPlus.swift` extends).
   'Op/Opt.swift': 'public struct Opt {\n    public var id = 0\n}\n',
   'Op/Opt+Eq.swift':
     'extension Opt: Equatable {\n    public static func == (lhs: Opt?, rhs: Opt?) -> Bool { true }\n}\n',
@@ -311,7 +312,7 @@ export const OPERATORS_FIXTURE: Record<string, string> = {
   'Mem/Vec2.swift':
     'public struct Vec2 {\n    public init() {}\n    public static func + (a: Vec2, b: Vec2) -> Vec2 { a }\n}\n',
   'Mem/Factory.swift':
-    'public struct Factory {\n    public init() {}\n    public func make() -> Vec2 { Vec2() }\n}\n',
+    'public struct Factory {\n    public init() {}\n    public func make() -> Vec2 { Vec2() }\n    public func make3() -> Vec3 { Vec3() }\n}\n',
   'Mem/Vec3.swift':
     'public struct Vec3 {\n    public static func + (a: Vec3, b: Vec3) -> Vec3 { a }\n}\n',
   'Mem/MakeVec2.swift': 'public func makeVec2() -> Vec2 { Vec2() }\n',
@@ -321,6 +322,12 @@ export const OPERATORS_FIXTURE: Record<string, string> = {
     'import Mem\n\nfunc use() {\n    _ = Factory().make() + Factory().make()\n}\n',
   // Operands of a function's declared result type: only its overloads.
   'App/ResultOp.swift': 'import Mem\n\nfunc use() {\n    _ = makeVec2() + makeVec2()\n}\n',
+  // A local without a type that shadows a module function, and a call of a
+  // function the importer's own module declares: every overload of the token.
+  'App/ShadowOp.swift':
+    'import Mem\n\nfunc use() {\n    let makeVec2 = Factory().make3()\n    _ = makeVec2 + makeVec2\n}\n',
+  'App/Pairs.swift': 'import Mem\n\nfunc Pair() -> Vec2 { Factory().make() }\n',
+  'App/UpperFnOp.swift': 'import Mem\n\nfunc use() {\n    _ = Pair() + Pair()\n}\n',
   'App/InferredLocalOp.swift':
     'import Mem\n\nfunc use() {\n    let v = Factory().make()\n    _ = v + v\n}\n',
 };

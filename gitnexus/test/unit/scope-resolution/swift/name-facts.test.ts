@@ -495,9 +495,10 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
     ['_ = a.b == .loading', [['==']]],
     ['_ = -Factory().make()', [['-']]],
     ['_ = (try Factory().make()) * Factory().make()', [['*']]],
-    // A local, a global or a function result: typed when the module declares
-    // the name with a type.
-    ['let v = Factory().make()\n    _ = v + v', [['+', 'v']]],
+    // A name the file does not bind, or a function's result: typed when a
+    // module declares the name with a type. A local without a type is not.
+    ['_ = v + v', [['+', 'v']]],
+    ['let v = Factory().make()\n    _ = v + v', [['+']]],
     ['_ = make() < make()', [['<', 'make']]],
     ['_ = xs[0] < Factory().make()', [['<', 'xs']]],
     ['total += item.amount', [['+=', 'total']]],
@@ -505,13 +506,20 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
     // operands are then `Bool`s.
     ['_ = a.x == b.y && p == p', [['==']]],
     ['_ = v * w + 2 == p', [['*', 'v', 'w']]],
+    // An initializer-like call of a name the file does not declare as a type
+    // may be a function: typed only when a module declares a type by it.
+    ['_ = Factory() + Factory()', [['+', 'Factory']]],
+    ['_ = Vec2() + Factory().make()', [['+', 'Vec2']]],
+    // A local bound without a type shadows a module's top-level name.
+    ['let make = Factory().make()\n    _ = make + make', [['+']]],
   ])('records `%s` as an operator applied to operands of untold types', (statement, rows) => {
     expect(untypedOps(statement)).toEqual(rows);
   });
 
   it.each([
     '_ = Factory().make() + 1',
-    '_ = Vec2() + Factory().make()',
+    '_ = Int(1) + Factory().make()',
+    'struct Local {}\n    _ = Local() + Factory().make()',
     '_ = p + Factory().make()',
     '_ = ps[0] + Factory().make()',
     'let w: Vec2 = Factory().make()\n    _ = w + w',
@@ -522,6 +530,18 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
     'x = Factory().make()',
   ])('records no untyped application for `%s`', (statement) => {
     expect(untypedOps(statement)).toEqual([]);
+  });
+
+  it('reads a name as typed only in the scope of its typed binding', () => {
+    const source = [
+      'func f(_ x: Vec2) -> Vec2 { x + x }',
+      'func g() {\n    let x = Factory().make()\n    _ = x + x\n}',
+      'func h(_ y: Vec2) {\n    let y = Factory().make()\n    _ = y - y\n}',
+      'func k(_ z: Vec2) {\n    _ = z * z\n}',
+    ].join('\n');
+    const uses = importer(source);
+    // `x` in `g` is not `f`'s parameter; `y` in `h` shadows the parameter.
+    expect([...uses.untypedOps].map(([op, names]) => [op, ...list(names)])).toEqual([['+'], ['-']]);
   });
 
   it.each([
@@ -545,6 +565,8 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
       'public struct Vec2 {\n    public static func + (a: Vec2, b: Vec2) -> Vec2 { a }\n}',
       false,
     ],
+    // A real literal can be a `Float16`.
+    ['func f() { _ = 1.5 * 2.5 }', 'public func * (a: Float16, b: Float16) -> Float16 { a }', true],
   ])('an importer writing `%s` keeps `%s`: %s', (use, target, expected) => {
     expect(reaches(use, target)).toBe(expected);
   });
@@ -571,7 +593,7 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
   it.each([
     ['let s = "a" + "b"', ['String', 'Character']],
     ['let n = 1 + 2', ['Int', 'Double']],
-    ['let d = 1.5 * 2.0', ['Double']],
+    ['let d = 1.5 * 2.0', ['Double', 'Float16', 'Float32', 'Float64']],
     ['let b = true && false', ['Bool']],
     ['let o: Int? = nil', ['Optional']],
   ])('records the standard types the literals of `%s` can have', (statement, types) => {
@@ -680,6 +702,15 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
     expect(reads).toBeLessThan(4 * lines.length);
     // A line's last keyword can still name an alias on the next line.
     expect(scan('typealias A typealias\nB = C\n').found).toEqual([{ name: 'B', right: 'C' }]);
+    // A second alias after `;` on the same line, and a long such line.
+    expect(scan('typealias A = B; typealias C = D\n').found).toEqual([
+      { name: 'A', right: 'B' },
+      { name: 'C', right: 'D' },
+    ]);
+    const line = 'typealias A = B; '.repeat(20_000) + '\n';
+    const long = scan(line);
+    expect(long.found).toHaveLength(20_000);
+    expect(long.reads).toBeLessThan(4 * line.length);
     expect(scan('typealias A = B\ntypealias C =\n    D\n').found).toEqual([
       { name: 'A', right: 'B' },
       { name: 'C', right: '    D' },

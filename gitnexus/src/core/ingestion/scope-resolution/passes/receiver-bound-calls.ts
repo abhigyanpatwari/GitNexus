@@ -484,7 +484,7 @@ export function baseRooting(
   const owner = claim.scope;
   if (owner === undefined || claim.bindings.length > 0) return 'bound';
   const edges = claim.imports;
-  if (edges.length === 0 || edges.some(importEdgeNamesFiles)) return 'bound';
+  if (edges.length === 0 || edges.some((edge) => importEdgeNamesFiles(edge))) return 'bound';
   return evidence.importsLibraryModule?.(owner.filePath, base) === true
     ? 'library-import'
     : 'unresolved-import';
@@ -497,11 +497,17 @@ export function namespaceImportTargets(
   name: string,
   scopes: ScopeResolutionIndexes,
 ): readonly string[] {
+  // A module import can name hundreds of files: dedupe through a set, not by
+  // scanning the list, while keeping first-seen order.
   const out: string[] = [];
+  const seen = new Set<string>();
   for (const edge of scopes.imports.statementsAt(moduleScope) ?? []) {
     if (edge.kind !== 'namespace' || edge.localName !== name) continue;
-    for (const targetFile of importEdgeFiles(edge, scopes.imports))
-      if (!out.includes(targetFile)) out.push(targetFile);
+    for (const targetFile of importEdgeFiles(edge, scopes.imports)) {
+      if (seen.has(targetFile)) continue;
+      seen.add(targetFile);
+      out.push(targetFile);
+    }
   }
   return out;
 }

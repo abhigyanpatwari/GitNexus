@@ -469,11 +469,13 @@ describe.skipIf(!swiftAvailable)('ImportVisibility readers: grouped and per-file
                 isClassFileImportGrounded(scope, def, indexes, def.qualifiedName ?? ''),
                 `${parsed.filePath} grounds ${def.nodeId}`,
               ).toBe(false);
-            // Positive control: a class of a module the file imports.
+            // Positive control: a class declared in a file the import of a
+            // module reaches.
             for (const module of MODULES) {
-              if (!namespaceImportTargets(parsed.moduleScope, module, indexes).length) continue;
+              const targets = new Set(namespaceImportTargets(parsed.moduleScope, module, indexes));
+              if (targets.size === 0) continue;
               const inModule = grouped.parsedFiles
-                .filter((p) => p.filePath.startsWith(`${module}/`))
+                .filter((p) => targets.has(p.filePath))
                 .flatMap((p) => p.localDefs)
                 .find((def) => isClassLike(def.type));
               if (inModule === undefined) continue;

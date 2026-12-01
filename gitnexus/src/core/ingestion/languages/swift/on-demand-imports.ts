@@ -39,11 +39,15 @@
  *     operands whose types the facts cannot tell: a member's, a subscript's
  *     or a closure's result, a local of inferred type, or an implicit member
  *     next to one of those (`Factory().make() + Factory().make()`,
- *     `state.phase == .done`). A name (`v + v`, `make() + make()`) tells its
- *     type when the importer writes it with a type, or when a top-level
- *     function or variable of a candidate file declares it with one; a
- *     literal, a cast, `self` or an initializer (`Model()`) tells it from the
- *     syntax. A chain of operators is regrouped by the standard precedence
+ *     `state.phase == .done`). A name (`v + v`, `make() + make()`,
+ *     `Model()`) tells its type when a binding with a written type is
+ *     visible at the application, when the importer declares a type by it,
+ *     or when a candidate file declares it with a type: a top-level function
+ *     or variable with a declared type, or, for a capitalized name (which may
+ *     be a function too), a type the module declares or extends. A local
+ *     bound without a type tells nothing and shadows any module declaration
+ *     of its name. A literal, a cast, `self` or a standard type's initializer
+ *     (`Int(x)`) tells it from the syntax. A chain of operators is regrouped by the standard precedence
  *     groups, so `a.id == b.id && done` applies `==` to members' results and
  *     `&&` to `Bool`s;
  *   - an extension that adds a conformance, an initializer, a subscript,
@@ -352,7 +356,7 @@ function reachNames(
       waiting.delete(name);
       for (const alias of released) {
         kept.add(alias.file);
-        alias.of.forEach(reach);
+        for (const name of alias.of) reach(name);
       }
     }
   }
@@ -375,7 +379,7 @@ function expandAliases(
     }
     // The file whose alias is followed is kept: the answer read it.
     kept.add(alias.file);
-    alias.of.forEach(reach);
+    for (const name of alias.of) reach(name);
   }
 }
 
@@ -401,18 +405,25 @@ function keepOverloads(
 }
 
 /** A token applied to operands whose types the facts cannot tell keeps
- *  every overload of the token, unless each name that could tell them is a
- *  top-level function or variable whose declared types are followed. */
+ *  every overload of the token, unless each name that could tell them is
+ *  declared by a candidate file with a type: a top-level function or
+ *  variable whose declared types are followed, or, for a capitalized name
+ *  (`Model()`), a type the module declares or extends. */
 function keepUntypedOverloads(
   lists: readonly ListIndex[],
   untypedOps: ReadonlyMap<string, ReadonlySet<string>>,
   kept: Set<string>,
 ): void {
   for (const [op, names] of untypedOps) {
-    if (names.size > 0 && [...names].every((name) => lists.some((i) => i.results.has(name))))
-      continue;
+    if (names.size > 0 && [...names].every((name) => typesName(lists, name))) continue;
     for (const index of lists) keepAll(kept, index.byToken.get(op));
   }
+}
+
+/** Whether a candidate file declares `name` with a type. */
+function typesName(lists: readonly ListIndex[], name: string): boolean {
+  const capitalized = /^[A-Z]/.test(name);
+  return lists.some((i) => i.results.has(name) || (capitalized && i.byId.has(name)));
 }
 
 /** A declared type that is an alias (`func make() -> Ints` with

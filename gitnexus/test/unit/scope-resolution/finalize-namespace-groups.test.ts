@@ -7,6 +7,7 @@ import {
   type FinalizeFile,
   type FinalizeHooks,
   type FinalizeOutput,
+  type GroupedImportKind,
   type ImportEdge,
   type ImportEntry,
   type ParsedImport,
@@ -32,7 +33,7 @@ interface Workspace {
   readonly modules: ReadonlyMap<string, readonly string[]>;
 }
 
-const NAMESPACE = new Set<ParsedImport['kind']>(['namespace']);
+const NAMESPACE = new Set<GroupedImportKind>(['namespace']);
 const moduleScope = (filePath: string): ScopeId => `scope:${filePath}#module` as ScopeId;
 const type = (filePath: string, name: string): SymbolDefinition => ({
   nodeId: `def:${filePath}:${name}`,

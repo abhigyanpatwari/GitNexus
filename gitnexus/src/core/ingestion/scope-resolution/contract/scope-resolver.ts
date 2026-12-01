@@ -290,6 +290,7 @@ import type {
   CallResultAssignmentSite,
   Callsite,
   ConstraintContext,
+  GroupedImportKind,
   ImportEdge,
   ParsedFile,
   ParsedImport,
@@ -471,8 +472,9 @@ export interface ScopeResolver {
    * before opting in. Default: one edge per file. */
   readonly groupsWildcardImportTargets?: boolean;
 
-  /** `ParsedImport` kinds besides `wildcard` whose statements finalize may
-   * store as groups, under the rules of `FinalizeHooks.groupsWildcardTargets`.
+  /** `ParsedImport` kinds whose statements finalize may store as groups (only
+   * `namespace` besides `wildcard`), under the rules of
+   * `FinalizeHooks.groupsWildcardTargets`.
    * A file through which a `namespace` statement binds a definition (one
    * named after the import) keeps its own per-file edge; the runs of files
    * between such files are stored as groups. A group is left out of
@@ -489,7 +491,7 @@ export interface ScopeResolver {
    * (`test/integration/resolvers/import-reader-parity.test.ts`) and the rename
    * parity test (`test/unit/rename-swift-module-import.test.ts`) over the
    * provider's shapes. Default: none. */
-  readonly groupsImportTargetKinds?: readonly ParsedImport['kind'][];
+  readonly groupsImportTargetKinds?: readonly GroupedImportKind[];
 
   // ─── Pipeline hooks ────────────────────────────────────────────────────────
 

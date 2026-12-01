@@ -373,6 +373,18 @@ describe.skipIf(!swiftAvailable)('Swift import X: uses only through a standard o
       ['Mem/Vec2.swift', 'Mem/Vec3.swift'],
     ],
     [
+      'every overload of the token used on a local that shadows a module function',
+      'ShadowOp',
+      ['Mem/Factory.swift', 'Mem/MakeVec2.swift', 'Mem/Vec2.swift', 'Mem/Vec3.swift'],
+      ['Mem/Vec3.swift'],
+    ],
+    [
+      'every overload of the token used on results of a function no module declares',
+      'UpperFnOp',
+      ['Mem/Vec2.swift', 'Mem/Vec3.swift'],
+      ['Mem/Vec2.swift', 'Mem/Vec3.swift'],
+    ],
+    [
       "only the overloads on a function's declared result type",
       'ResultOp',
       ['Mem/MakeVec2.swift', 'Mem/Vec2.swift'],
@@ -384,11 +396,13 @@ describe.skipIf(!swiftAvailable)('Swift import X: uses only through a standard o
     expect(resolvedInto(file).filter((target) => onlyThroughOperator.includes(target))).toEqual([]);
   });
 
-  it('keeps no overload for an importer that uses its token only on operands of other types', () => {
+  it('keeps no overload for an importer that uses its token only on operands of other types, and an `extension Optional` only by spelling `T?`', () => {
     expect(importTargets(result()).get('App/IntsOnly.swift')).toBeUndefined();
     // An optional operand is the wrapped type's: comparing a `Bool?` does
-    // not reach `==` over `Opt?`. (`Bool?` spells `Optional`, the type an
-    // extension adding an operator is kept by.)
+    // not reach `==` over `Opt?`. The importer applies no `+`: it keeps
+    // `Op/OptionalPlus.swift` only because `Bool?` spells `Optional`, and an
+    // extension that adds an operator is kept for an importer that spells
+    // the extended type.
     expect(importTargets(result()).get('App/OptionalsOnly.swift')).toEqual([
       'Op/OptionalPlus.swift',
     ]);

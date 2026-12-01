@@ -83,7 +83,11 @@
  *   Optional), and the standard operators it applies to operands whose
  *   types the syntax does not tell (`untypedOps`: a member's, a subscript's
  *   or a closure's result, a local without a written type), each with the
- *   names whose declared types could tell them (`v + v`, `make() + make()`).
+ *   names whose declared types could tell them (`v + v`, `make() + make()`,
+ *   `Model()`, which may be a function). A name is typed by the innermost
+ *   binding visible at the application: a parameter or variable with a
+ *   written type types it, one without a type shadows any module
+ *   declaration of the name; a type the file declares types it too.
  *   Operator chains are regrouped by the standard precedence groups, since
  *   the grammar nests them without regard to precedence. Recorded only for
  *   files with at least one `import`.
@@ -150,7 +154,7 @@ export type SwiftUnknownDeclarations =
 export interface SwiftCaptureSideChannel {
   readonly kind: 'swift';
   readonly nameFacts: {
-    readonly version: 8;
+    readonly version: 9;
     /** Null when the file holds a form the facts do not model (`unknown`). */
     readonly declares: SwiftDeclaredNames | null;
     readonly unknown?: SwiftUnknownDeclarations;
@@ -282,7 +286,16 @@ const isOperatorToken = (node: SyntaxNode): boolean =>
 
 /** Standard types a literal can have without a conformance in the module. */
 const INTEGER_TYPES = ['Int', 'Int8', 'Int16', 'Int32', 'Int64', 'UInt', 'UInt8', 'UInt16'];
-const FLOAT_TYPES = ['Double', 'Float', 'Float80', 'CGFloat', 'Decimal'];
+const FLOAT_TYPES = [
+  'Double',
+  'Float',
+  'Float16',
+  'Float32',
+  'Float64',
+  'Float80',
+  'CGFloat',
+  'Decimal',
+];
 const LITERAL_TYPES: Readonly<Record<string, readonly string[]>> = {
   integer_literal: [...INTEGER_TYPES, 'UInt32', 'UInt64', ...FLOAT_TYPES],
   hex_literal: [...INTEGER_TYPES, 'UInt32', 'UInt64'],
@@ -1187,8 +1200,8 @@ const isWordChar = (char: string | undefined): boolean => char !== undefined && 
 const isSpace = (char: string | undefined): boolean => char !== undefined && /\s/.test(char);
 
 /** Every `typealias Name = Right` written in `text`, with the right side up
- *  to the end of its first line (the next line when `=` ends a line). A
- *  linear scan: each character is read a bounded number of times. */
+ *  to the end of its first line (the next line when `=` ends a line) or a
+ *  `;`. A linear scan: each character is read a bounded number of times. */
 export function aliasesInText(text: string): { name: string; right: string }[] {
   const found: { name: string; right: string }[] = [];
   let at = text.indexOf(ALIAS_KEYWORD);
@@ -1227,8 +1240,10 @@ function aliasAt(
   i++;
   while (text[i] === ' ' || text[i] === '\t') i++;
   if (text[i] === '\n') i++;
-  const rightEnd = text.indexOf('\n', i);
-  const end = rightEnd < 0 ? text.length : rightEnd;
+  // The right side ends at the line's end or at a `;`, after which another
+  // declaration (another `typealias`) can follow on the same line.
+  let end = i;
+  while (end < text.length && text[end] !== '\n' && text[end] !== ';') end++;
   return { alias: { name, right: text.slice(i, end) }, resume: end };
 }
 
@@ -1447,21 +1462,25 @@ function collectUses(root: SyntaxNode): SwiftUsedNames {
     implicit: new Set(),
     ops: new Set(),
     literals: new Set(),
-    typed: new Set(),
+    bindings: new Map(),
+    types: new Set(),
     applications: new Map(),
     parents: [],
     starts: [],
+    ends: [],
     member: undefined,
   };
   const cursor = root.walk();
   for (;;) {
     const type = cursor.nodeType;
     const start = cursor.startIndex;
+    const end = cursor.endIndex;
     if (state.member === 'next') state.member = 'leaf';
     const { descend, dot } = visitUse(cursor, type, state);
     if (descend && cursor.gotoFirstChild()) {
       state.parents.push(type);
       state.starts.push(start);
+      state.ends.push(end);
       continue;
     }
     readUseLeaf(cursor, type, state);
@@ -1476,14 +1495,20 @@ interface UseState {
   readonly implicit: Set<string>;
   readonly ops: Set<string>;
   readonly literals: Set<string>;
-  /** Names bound with a written type: parameters, annotated variables. */
-  readonly typed: Set<string>;
-  /** Standard operators applied to no operand of a type the facts tell, by
-   *  token: for each application, the names whose types could tell it. */
-  readonly applications: Map<string, string[][]>;
-  /** The types of the nodes above the cursor, and where they start. */
+  /** Local bindings by name: where each is visible, and whether it has a
+   *  written type (a parameter, an annotated variable). */
+  readonly bindings: Map<string, Binding[]>;
+  /** The types the file declares, at any depth. */
+  readonly types: Set<string>;
+  /** Standard operators applied to no operand of a type the syntax tells,
+   *  by token: each application's position and the names that could tell
+   *  it. */
+  readonly applications: Map<string, Application[]>;
+  /** The types of the nodes above the cursor, and where they start and
+   *  end. */
   readonly parents: string[];
   readonly starts: number[];
+  readonly ends: number[];
   /** After an implicit `.`, the first leaf of the next node names the
    *  member. */
   member: 'next' | 'leaf' | undefined;
@@ -1601,28 +1626,170 @@ const TYPED_OPERANDS: ReadonlySet<string> = new Set([
   'check_expression',
 ]);
 
-/** Record the names a declaration binds with a written type, and the
- *  operator applications of an expression. */
+/** A local binding: the source range it is visible in, and whether its
+ *  type is written. */
+interface Binding {
+  readonly start: number;
+  readonly end: number;
+  readonly typed: boolean;
+}
+
+/** A standard-operator application no operand's syntax types: where it is,
+ *  and the names whose declared types could type it. */
+interface Application {
+  readonly at: number;
+  readonly names: readonly string[];
+}
+
+/** Record the bindings and types a node declares, and the operator
+ *  applications of an expression. */
 function visitTyping(cursor: ReturnType<SyntaxNode['walk']>, type: string, state: UseState): void {
-  if (type === 'parameter' || type === 'lambda_parameter') {
-    const node = cursor.currentNode;
-    // A closure parameter without a type is inferred.
-    if (node.namedChildren.every((child) => child?.type === 'simple_identifier')) return;
-    for (const child of node.namedChildren)
-      if (child?.type === 'simple_identifier') state.typed.add(identifierText(child.text));
-  } else if (type === 'property_declaration') {
-    const node = cursor.currentNode;
-    if (node.namedChildren.some((child) => child?.type === 'type_annotation'))
-      boundNames(node, state.typed);
-  } else if (BINARY_OPERANDS[type] !== undefined) {
+  if (recordBindings(cursor, type, state)) return;
+  const at = cursor.startIndex;
+  const record = (token: string, operands: readonly OperandKind[]) =>
+    recordApplication(state.applications, token, operands, at);
+  if (BINARY_OPERANDS[type] !== undefined) {
     // An operand of an enclosing chain was read with the chain.
     if (BINARY_OPERANDS[state.parents.at(-1) ?? ''] !== undefined) return;
-    const head = misparsedHead(state, cursor.startIndex);
-    readChain(cursor.currentNode, head, state.applications);
+    readChain(cursor.currentNode, misparsedHead(state, at), record);
   } else if (OTHER_OPERANDS[type] !== undefined) {
-    const head = misparsedHead(state, cursor.startIndex);
-    recordOtherApplication(cursor.currentNode, type, head, state.applications);
+    recordOtherApplication(cursor.currentNode, type, misparsedHead(state, at), record);
   }
+}
+
+/** Declarations whose parameters are visible in their own range. */
+const PARAMETER_SCOPES: ReadonlySet<string> = new Set([
+  'function_declaration',
+  'init_declaration',
+  'subscript_declaration',
+  'protocol_function_declaration',
+  'lambda_literal',
+]);
+
+/** Nodes that bind names or declare types; false for any other node. */
+function recordBindings(
+  cursor: ReturnType<SyntaxNode['walk']>,
+  type: string,
+  state: UseState,
+): boolean {
+  const node = cursor.currentNode;
+  const own = { start: cursor.startIndex, end: cursor.endIndex };
+  switch (type) {
+    case 'parameter':
+    case 'lambda_parameter':
+      bindParameter(node, enclosingRange(state, PARAMETER_SCOPES), state);
+      return true;
+    case 'property_declaration': {
+      const names = new Set<string>();
+      boundNames(node, names);
+      const typed = node.namedChildren.some((child) => child?.type === 'type_annotation');
+      for (const name of names) bind(state, name, { ...parentRange(state), typed });
+      return true;
+    }
+    case 'if_statement':
+    case 'while_statement':
+      bindConditions(node, own, state);
+      return true;
+    case 'guard_statement':
+      // A `guard let` binds for the rest of the enclosing block.
+      bindConditions(node, parentRange(state), state);
+      return true;
+    case 'for_statement':
+    case 'switch_entry':
+      bindPatterns(node, own, state);
+      return true;
+    case 'class_declaration':
+    case 'protocol_declaration':
+    case 'typealias_declaration':
+      declareType(node, state);
+      return false;
+    default:
+      return false;
+  }
+}
+
+function bind(state: UseState, name: string, binding: Binding): void {
+  pushTo(state.bindings, name, binding);
+}
+
+const WHOLE_FILE = { start: 0, end: Number.MAX_SAFE_INTEGER };
+
+/** The range of the node above the cursor. */
+function parentRange(state: UseState): { start: number; end: number } {
+  const i = state.parents.length - 1;
+  return i < 0 ? WHOLE_FILE : { start: state.starts[i]!, end: state.ends[i]! };
+}
+
+/** The range of the nearest node above the cursor of one of `types`. */
+function enclosingRange(
+  state: UseState,
+  types: ReadonlySet<string>,
+): { start: number; end: number } {
+  for (let i = state.parents.length - 1; i >= 0; i--)
+    if (types.has(state.parents[i]!)) return { start: state.starts[i]!, end: state.ends[i]! };
+  return WHOLE_FILE;
+}
+
+/** A parameter binds its last name; with a written type, a typed one. */
+function bindParameter(
+  node: SyntaxNode,
+  scope: { start: number; end: number },
+  state: UseState,
+): void {
+  const name = lastNamedChildOfType(node, 'simple_identifier');
+  if (name === undefined) return;
+  const typed = node.namedChildren.some((child) => child?.type !== 'simple_identifier');
+  bind(state, identifierText(name.text), { ...scope, typed });
+}
+
+/** `if let x = …`, `guard let x = …`, `while let x = …`: the name after each
+ *  `let`/`var`, inferred. */
+function bindConditions(
+  node: SyntaxNode,
+  scope: { start: number; end: number },
+  state: UseState,
+): void {
+  const children = node.namedChildren;
+  for (let i = 0; i + 1 < children.length; i++) {
+    const name = children[i + 1];
+    if (children[i]?.type === 'value_binding_pattern' && name?.type === 'simple_identifier')
+      bind(state, identifierText(name.text), { ...scope, typed: false });
+  }
+}
+
+/** The names a `for` pattern or a `case let` pattern binds, inferred; every
+ *  name in a pattern with a `let`/`var` counts (a case name too). */
+function bindPatterns(
+  node: SyntaxNode,
+  scope: { start: number; end: number },
+  state: UseState,
+): void {
+  for (const child of node.namedChildren) {
+    const pattern = child?.type === 'switch_pattern' ? child.namedChildren[0] : child;
+    if (pattern?.type !== 'pattern') continue;
+    if (node.type === 'switch_entry' && !hasBindingPattern(pattern)) continue;
+    const names = new Set<string>();
+    patternNames(pattern, names);
+    for (const name of names) bind(state, name, { ...scope, typed: false });
+  }
+}
+
+/** Whether a pattern holds a `let`/`var`. */
+function hasBindingPattern(pattern: SyntaxNode): boolean {
+  const stack = [pattern];
+  while (stack.length > 0) {
+    const next = stack.pop()!;
+    if (next.type === 'value_binding_pattern') return true;
+    if (next.type === 'pattern') pushNamedChildren(stack, next);
+  }
+  return false;
+}
+
+/** A type the file declares, not an extension. */
+function declareType(node: SyntaxNode, state: UseState): void {
+  if (declarationKind(node) === 'extension') return;
+  const name = node.childForFieldName('name');
+  if (name?.type === 'type_identifier') state.types.add(identifierText(name.text));
 }
 
 /** How an operand's type is known: from the syntax (`typed`), from the
@@ -1632,16 +1799,20 @@ function visitTyping(cursor: ReturnType<SyntaxNode['walk']>, type: string, state
 type OperandKind = 'typed' | 'contextual' | { readonly names: readonly string[] };
 const UNTYPED: OperandKind = { names: [] };
 
-/** Record one application unless an operand's syntax types it. */
+/** Record one application at `at` unless an operand's syntax types it. */
 function recordApplication(
-  applications: Map<string, string[][]>,
+  applications: Map<string, Application[]>,
   token: string,
   operands: readonly OperandKind[],
+  at: number,
 ): void {
   if (token === '=' || !STANDARD_OPERATORS.has(token)) return;
   if (operands.includes('typed')) return;
-  pushTo(applications, token, operandNames(operands));
+  pushTo(applications, token, { at, names: operandNames(operands) });
 }
+
+/** Records an application of a token to its operands. */
+type ApplicationSink = (token: string, operands: readonly OperandKind[]) => void;
 
 const operandNames = (operands: readonly OperandKind[]): string[] =>
   operands.flatMap((kind) => (typeof kind === 'object' ? kind.names : []));
@@ -1652,7 +1823,7 @@ function recordOtherApplication(
   node: SyntaxNode,
   type: string,
   head: { member: boolean } | undefined,
-  applications: Map<string, string[][]>,
+  record: ApplicationSink,
 ): void {
   const token = applicationToken(node);
   if (token === undefined) return;
@@ -1663,7 +1834,7 @@ function recordOtherApplication(
       ? misparsedOperandKind(operand, head)
       : operandKind(operand);
   });
-  recordApplication(applications, token, operands);
+  record(token, operands);
 }
 
 /** The operator token among `node`'s children. */
@@ -1721,7 +1892,7 @@ function flattenChain(root: SyntaxNode): Chain {
 function readChain(
   root: SyntaxNode,
   head: { member: boolean } | undefined,
-  applications: Map<string, string[][]> | undefined,
+  record: ApplicationSink | undefined,
 ): OperandKind {
   const { operands, tokens } = flattenChain(root);
   const kinds = operands.map((operand, i) =>
@@ -1736,7 +1907,7 @@ function readChain(
     const token = pendingOps.pop()!;
     const rhs = values.pop()!;
     const lhs = values.pop()!;
-    if (applications !== undefined) recordApplication(applications, token, [lhs, rhs]);
+    record?.(token, [lhs, rhs]);
     values.push(applicationKind(token, [lhs, rhs]));
   };
   tokens.forEach((token, i) => {
@@ -1767,17 +1938,23 @@ function misparsedOperandKind(operand: SyntaxNode, head: { member: boolean }): O
   return head.member ? UNTYPED : calleeKind(operand);
 }
 
-/** How a call's type is known: a type's initializer (`Model()`, `[Int]()`)
- *  from the syntax, a function's (`make()`) from its declared type. */
+/** How a call's type is known: a standard type's initializer (`Int(x)`,
+ *  `[Int]()`) from the syntax; any other call (`make()`, `Model()`, which may
+ *  be a function too) from what the name declares. */
 function calleeKind(callee: SyntaxNode | null | undefined): OperandKind {
   if (callee?.type === 'simple_identifier') {
     const name = identifierText(callee.text);
-    return /^[A-Z]/.test(name) ? 'typed' : { names: [name] };
+    return STANDARD_TYPES.has(name) ? 'typed' : { names: [name] };
   }
   return callee !== null && callee !== undefined && TYPE_CALLEES.has(callee.type)
     ? 'typed'
     : UNTYPED;
 }
+/** Standard types: a literal's, and the wrappers. */
+const STANDARD_TYPES: ReadonlySet<string> = new Set([
+  ...Object.values(LITERAL_TYPES).flat(),
+  ...WRAPPER_TYPES,
+]);
 const TYPE_CALLEES: ReadonlySet<string> = new Set(['user_type', 'array_type', 'dictionary_type']);
 
 /** How an operand's type is known, through `try`, `await`, parentheses, a
@@ -1816,25 +1993,58 @@ function wrappedOperand(node: SyntaxNode): SyntaxNode | null {
   }
 }
 
-/** The recorded applications, without those a name with a written type
- *  types: by token, the names left (none when no name could type one of
- *  them). */
+/** The recorded applications, without those a name types: a binding with a
+ *  written type visible at the application, or a type the file declares.
+ *  By token, the names left (none when no name could type an application);
+ *  a local bound without a type stands for no name, since it shadows any
+ *  module declaration of it. */
 function untypedOperators(state: UseState): Map<string, Set<string>> {
   const untyped = new Map<string, Set<string>>();
   for (const [token, applications] of state.applications) {
     let names: Set<string> | undefined;
     for (const application of applications) {
-      if (application.some((name) => state.typed.has(name))) continue;
-      if (application.length === 0) {
+      const left = untypedNames(application, state);
+      if (left === undefined) continue;
+      if (left.length === 0) {
         names = new Set();
         break;
       }
       names ??= new Set();
-      for (const name of application) names.add(name);
+      for (const name of left) names.add(name);
     }
     if (names !== undefined) untyped.set(token, names);
   }
   return untyped;
+}
+
+/** The names of an application a module declaration could still type;
+ *  undefined when the file types it. */
+function untypedNames(application: Application, state: UseState): string[] | undefined {
+  const left: string[] = [];
+  for (const name of application.names) {
+    const binding = innermostBinding(state.bindings.get(name), application.at);
+    if (binding?.typed === true) return undefined;
+    if (binding !== undefined) continue;
+    if (state.types.has(name)) return undefined;
+    left.push(name);
+  }
+  return left;
+}
+
+/** The innermost of `bindings` visible at `at`. */
+function innermostBinding(
+  bindings: readonly Binding[] | undefined,
+  at: number,
+): Binding | undefined {
+  let innermost: Binding | undefined;
+  for (const binding of bindings ?? [])
+    if (
+      binding.start <= at &&
+      at < binding.end &&
+      (innermost === undefined || binding.end - binding.start < innermost.end - innermost.start)
+    )
+      innermost = binding;
+  return innermost;
 }
 
 /** Append `value` to the list `map` holds for `key`. */
@@ -1869,6 +2079,7 @@ function advanceUses(
   while (!moved && cursor.gotoParent()) {
     state.parents.pop();
     state.starts.pop();
+    state.ends.pop();
     state.member = undefined;
     moved = cursor.gotoNextSibling();
   }
@@ -1919,7 +2130,7 @@ export function recordSwiftNameFacts(filePath: string, root: SyntaxNode): void {
     facts: {
       kind: 'swift',
       nameFacts: {
-        version: 8,
+        version: 9,
         declares: declared.declares,
         ...(declared.unknown === undefined ? {} : { unknown: declared.unknown }),
         ...(declared.aliases?.length ? { aliases: declared.aliases } : {}),
@@ -2024,7 +2235,7 @@ export function readSwiftNameFacts(parsed: ParsedFile): SwiftNameFacts | undefin
   const uses = facts?.uses;
   let read: SwiftNameFacts | null = null;
   if (
-    facts?.version === 8 &&
+    facts?.version === 9 &&
     typeof declares === 'object' &&
     (declares === null || isDeclaredNames(declares)) &&
     isAliasList(facts.aliases) &&

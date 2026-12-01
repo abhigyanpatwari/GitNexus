@@ -37,7 +37,7 @@ export function useFixture(
   prefix: string,
   files: Record<string, string>,
   options?: PipelineOptions,
-  timeoutMs = 60000,
+  timeoutMs = 60_000,
 ): () => PipelineResult {
   let root = '';
   let result: PipelineResult | undefined;

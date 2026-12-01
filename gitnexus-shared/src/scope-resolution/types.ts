@@ -543,9 +543,11 @@ export interface ImportEdge {
    * Exporting file; `null` when the edge names no single file: a
    * `dynamic-unresolved` import, an import whose target file could not be
    * found (`resolveImportTarget` returned `null`; the edge is also
-   * `linkStatus: 'unresolved'`), or a grouped statement edge
-   * (`groupsFiles`, files from `ImportVisibility.groupTargets`). An edge
-   * whose file was found but whose name did not link keeps its file.
+   * `linkStatus: 'unresolved'`), a grouped namespace statement edge
+   * (`groupsFiles`, files from `ImportVisibility.groupTargets`), or the
+   * `via` edge of a grouped wildcard (no `groupsFiles`; its files are
+   * reached through `ImportVisibility.forEachTarget`). An edge whose file was found but whose name did not link
+   * keeps its file.
    */
   readonly targetFile: string | null;
   /** The module object a forwarded namespace denotes. The dependency still names targetFile. */

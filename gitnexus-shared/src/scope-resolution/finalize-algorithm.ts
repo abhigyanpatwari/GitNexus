@@ -126,11 +126,12 @@ export interface FinalizeHooks {
    * and must not depend on finalize progress. Opt-in; off, finalize runs
    * exactly as before. */
   readonly groupsWildcardTargets?: boolean;
-  /** `ParsedImport` kinds `groupsWildcardTargets` may store as groups.
-   * Default `{'wildcard'}`. A `namespace` group is a statement a reader can
-   * select by its local name; `ImportVisibility.statementsAt` lists it, next to
-   * the per-file edges of the files its name links a definition in. */
-  readonly groupedImportKinds?: ReadonlySet<ParsedImport['kind']>;
+  /** `ParsedImport` kinds `groupsWildcardTargets` may store as groups: only
+   * `wildcard` and `namespace` statements can be grouped. Default
+   * `{'wildcard'}`. A `namespace` group is a statement a reader can select by
+   * its local name; `ImportVisibility.statementsAt` lists it, next to the
+   * per-file edges of the files its name links a definition in. */
+  readonly groupedImportKinds?: ReadonlySet<GroupedImportKind>;
   /** Retain the legacy module lookup surface for class-owned definitions.
    * Providers with strictly lexical bare-name lookup disable this, independently
    * of the source container or file extension. Defaults to true. */
@@ -698,7 +699,10 @@ type GroupableImport = (
   fromFile: string,
 ) => readonly (readonly string[] | string)[] | undefined;
 
-const WILDCARD_GROUPS: ReadonlySet<ParsedImport['kind']> = new Set(['wildcard']);
+/** The `ParsedImport` kinds finalize can store as groups. */
+export type GroupedImportKind = Extract<ParsedImport['kind'], 'namespace' | 'wildcard'>;
+
+const WILDCARD_GROUPS: ReadonlySet<GroupedImportKind> = new Set(['wildcard']);
 
 /**
  * `targetFiles` in order, each file `binds` accepts on its own and the runs
@@ -787,10 +791,11 @@ function importGrouping(
     return plan;
   };
   return (parsed, targetFiles, fromFile) => {
-    if (targetFiles.length === 0 || !kinds.has(parsed.kind)) return undefined;
+    if (targetFiles.length === 0) return undefined;
     let plan: readonly (readonly string[] | string)[] | undefined;
-    if (parsed.kind === 'namespace') plan = namespacePlan(targetFiles, parsed.importedName);
-    else if (parsed.kind === 'wildcard') plan = wildcardPlan(targetFiles);
+    if (parsed.kind === 'namespace' && kinds.has('namespace'))
+      plan = namespacePlan(targetFiles, parsed.importedName);
+    else if (parsed.kind === 'wildcard' && kinds.has('wildcard')) plan = wildcardPlan(targetFiles);
     if (
       plan === undefined ||
       targetFiles.some(
@@ -1008,7 +1013,7 @@ function makeEdgeDrafts(
     groupable !== undefined && typeof targetFile !== 'string'
       ? groupable(parsed, targetFile, file.filePath)
       : undefined;
-  if (plan === undefined) return targetFiles.map(draftFor);
+  if (plan === undefined) return targetFiles.map((targetFile) => draftFor(targetFile));
   // The statement as an edge that names no single file. A namespace statement
   // keeps what its per-file edges would carry.
   const via: ImportEdge = {

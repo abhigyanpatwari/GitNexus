@@ -32,7 +32,7 @@ import {
   makeScopeId,
   type CallResultAssignmentSite,
   type ParsedFile,
-  type ParsedImport,
+  type GroupedImportKind,
   type ReferenceSite,
   type RegistryProviders,
   type Scope,
@@ -1193,7 +1193,7 @@ export function runScopeResolution(
     }
   }
   const filterWildcardNames = provider.filterWildcardNames;
-  const groupedImportKinds = new Set<ParsedImport['kind']>([
+  const groupedImportKinds = new Set<GroupedImportKind>([
     ...(provider.groupsWildcardImportTargets === true ? (['wildcard'] as const) : []),
     ...(provider.groupsImportTargetKinds ?? []),
   ]);

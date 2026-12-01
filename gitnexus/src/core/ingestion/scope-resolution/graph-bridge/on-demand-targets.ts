@@ -43,6 +43,10 @@ export function onDemandTargetLists(
     own.push(targetFile);
   };
   const { imports } = indexes;
+  // Wildcard targets are reached only per file, through `forEachTarget`,
+  // which expands each group: a provider asking for `wildcard-expanded`
+  // together with a grouped kind (such as `namespace`) gets per-importer
+  // lists, not the shared group arrays. No provider combines them today.
   if (kinds.has('wildcard-expanded')) {
     imports.forEachTarget(parsed.moduleScope, (targetFile, via) => {
       if (kinds.has(via.kind)) addOwn(targetFile);
