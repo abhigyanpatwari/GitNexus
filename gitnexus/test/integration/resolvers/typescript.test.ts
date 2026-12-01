@@ -328,6 +328,133 @@ describe('TypeScript cast/non-null constructor inference', () => {
 });
 
 // ---------------------------------------------------------------------------
+// satisfies / parenthesized constructor inference: new X() satisfies T, (new X())
+// ---------------------------------------------------------------------------
+
+describe('TypeScript satisfies/parenthesized constructor inference', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'typescript-satisfies-paren-constructor-inference'),
+      () => {},
+    );
+  }, 60000);
+
+  it('detects User and Repo classes and the Saveable save signature', () => {
+    expect(getNodesByLabel(result, 'Class')).toEqual(['Repo', 'User']);
+    const saveMethods = getNodesByLabel(result, 'Method').filter((m) => m === 'save');
+    // User.save, Repo.save, and the Saveable.save signature
+    expect(saveMethods.length).toBe(3);
+  });
+
+  // Each assertion identifies the exact save method reached from one caller.
+  const saveTargets = (caller: string) =>
+    getRelationships(result, 'CALLS')
+      .filter((c) => c.source === caller && c.target === 'save')
+      .map((c) => c.targetFilePath)
+      .sort();
+
+  it('resolves user.save() to User.save via new User() satisfies Saveable', () => {
+    expect(saveTargets('saveUser')).toEqual(['src/user.ts']);
+  });
+
+  it('resolves repo.save() to Repo.save via (new Repo())', () => {
+    expect(saveTargets('saveRepo')).toEqual(['src/repo.ts']);
+  });
+
+  it('resolves repo.save() to Repo.save via ((new Repo()))', () => {
+    expect(saveTargets('saveRepoNestedParens')).toEqual(['src/repo.ts']);
+  });
+
+  it('resolves repo.save() to Repo.save via (new Repo() satisfies Saveable)', () => {
+    expect(saveTargets('saveRepoParenSatisfies')).toEqual(['src/repo.ts']);
+  });
+
+  it('resolves user.save() to User.save via (new User() satisfies Saveable)!', () => {
+    expect(saveTargets('saveUserParenSatisfiesNonNull')).toEqual(['src/user.ts']);
+  });
+
+  it('binds the as target, not the constructed class, through parentheses', () => {
+    expect(saveTargets('saveRepoViaParenCast')).toEqual(['src/repo.ts']);
+    expect(saveTargets('saveRepoViaParenDoubleCast')).toEqual(['src/repo.ts']);
+    expect(saveTargets('saveRepoViaParenCastNonNull')).toEqual(['src/repo.ts']);
+  });
+
+  it('falls back to the constructed class through a parenthesized as any', () => {
+    expect(saveTargets('saveUserViaParenAny')).toEqual(['src/user.ts']);
+  });
+
+  it('binds a qualified constructor through parentheses and a bare as any', () => {
+    expect(saveTargets('saveUserQualified')).toEqual(['src/user.ts']);
+    expect(saveTargets('saveUserQualifiedCast')).toEqual(['src/user.ts']);
+  });
+
+  it.each([
+    ['saveCommentedUser', 'src/user.ts'],
+    ['saveQualifiedTrivia', 'src/user.ts'],
+    ['saveDeclaredPlainCast', 'src/repo.ts'],
+    ['saveDeclaredWrappedCast', 'src/repo.ts'],
+  ])('resolves %s to its exact method', (caller, target) => {
+    expect(saveTargets(caller)).toEqual([target]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Wrapped constructor initializers keep source order against rebindings
+// ---------------------------------------------------------------------------
+
+// The compiler keeps the declared type here (`User`), so these cases sit outside
+// the conformance fixture: they pin that a wrapped initializer resolves exactly
+// like its unwrapped form when a later binding of the same name competes.
+describe('TypeScript wrapped constructor initializers and rebinding order', () => {
+  const result = useFixture('ts-wrapped-constructor-rebinding', {
+    'user.ts': 'export class User { save() { return true; } }\n',
+    'repo.ts': 'export class Repo { save() { return true; } }\n',
+    'app.ts': `import { User } from './user';
+import { Repo } from './repo';
+
+export function reassignPlain() { let r = new User(); r = new Repo(); r.save(); }
+export function reassignWrapped() { let r = (new User()); r = new Repo(); r.save(); }
+export function redeclarePlain() { var r = new User(); var r = new Repo(); r.save(); }
+export function redeclareWrapped() { var r = (new User()); var r = (new Repo()); r.save(); }
+class Holder { item: User; }
+export function destructureFirst(holder: Holder) { var { item: r } = holder; var r = (new Repo()); r.save(); }
+export function destructureLast(holder: Holder) { var r = (new Repo()); var { item: r } = holder; r.save(); }
+export function reassignLast(holder: Holder) { var { item: r } = holder; var r = (new Repo()); r = new User(); r.save(); }
+export function nonNullLast(holder: Holder) { var { item: ref } = holder; var ref = new Repo()!; ref.save(); }
+export function opaqueCastLast(holder: Holder) { var { item: value } = holder; var value = new Repo() as any; value.save(); }
+`,
+  });
+
+  const saveTargets = (caller: string) =>
+    getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === caller && c.target === 'save')
+      .map((c) => c.targetFilePath)
+      .sort();
+
+  it('lets a later reassignment win over a wrapped initializer, as over a plain one', () => {
+    expect(saveTargets('reassignPlain')).toEqual(['repo.ts']);
+    expect(saveTargets('reassignWrapped')).toEqual(saveTargets('reassignPlain'));
+  });
+
+  it('lets a later wrapped var redeclaration win, as a plain one does', () => {
+    expect(saveTargets('redeclarePlain')).toEqual(['repo.ts']);
+    expect(saveTargets('redeclareWrapped')).toEqual(saveTargets('redeclarePlain'));
+  });
+
+  it.each([
+    ['destructureFirst', 'repo.ts'],
+    ['destructureLast', 'user.ts'],
+    ['reassignLast', 'user.ts'],
+    ['nonNullLast', 'repo.ts'],
+    ['opaqueCastLast', 'repo.ts'],
+  ])('resolves the last binding in %s', (caller, target) => {
+    expect(saveTargets(caller)).toEqual([target]);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Double-cast constructor inference: new X() as unknown as T
 // ---------------------------------------------------------------------------
 

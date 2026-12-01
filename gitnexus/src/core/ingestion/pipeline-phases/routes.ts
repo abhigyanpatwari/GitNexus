@@ -11,6 +11,7 @@
  * @output  routeRegistry, handlerContents
  */
 
+import type { Range } from 'gitnexus-shared';
 import type { PipelinePhase, PipelineContext, PhaseResult } from './types.js';
 import { getPhaseOutput } from './types.js';
 import type { ParseOutput } from './parse.js';
@@ -69,6 +70,14 @@ export interface RouteEntry {
    * from the graph instead of re-parsing the handler source.
    */
   method?: string;
+  /**
+   * File containing the recorded handler range. An inherited NestJS handler
+   * may live in a different file from the controller that mounts the route.
+   * The route, its file edge and its middleware stay with the controller.
+   */
+  handlerFilePath?: string;
+  /** Range of that handler's declaration in `handlerFilePath`. */
+  handlerRange?: Range;
 }
 
 export interface RoutesOutput {
@@ -131,8 +140,16 @@ function markUnverifiedConsumers(
   }
 }
 
+/** Per-phase memoization for immutable source inputs. Undefined is a cached result too. */
+function readOnce<T>(cache: Map<string, T>, key: string, read: () => T): T {
+  if (cache.has(key)) return cache.get(key) as T;
+  const value = read();
+  cache.set(key, value);
+  return value;
+}
+
 function handlerSymbolContent(
-  content: string,
+  sourceLines: readonly string[] | undefined,
   handlerNode: { properties: Record<string, unknown> } | undefined,
 ): string | undefined {
   if (handlerNode === undefined) return undefined;
@@ -148,10 +165,22 @@ function handlerSymbolContent(
   ) {
     return undefined;
   }
-  return content
-    .split(/\r?\n/)
-    .slice(startLine, endLine + 1)
-    .join('\n');
+  return sourceLines?.slice(startLine, endLine + 1).join('\n');
+}
+
+/** The text a source range covers: 1-based lines, 0-based columns in UTF-16 units. */
+function rangeContent(
+  sourceLines: readonly string[] | undefined,
+  range: Range,
+): string | undefined {
+  if (sourceLines === undefined) return undefined;
+  const lines = sourceLines.slice(range.startLine - 1, range.endLine);
+  if (lines.length === 0) return undefined;
+  // The end first: on a single line both cuts apply to the same string.
+  const last = lines.length - 1;
+  lines[last] = lines[last].slice(0, range.endCol);
+  lines[0] = lines[0].slice(range.startCol);
+  return lines.join('\n');
 }
 
 const TEMPLATE_URL_PATTERNS: readonly RegExp[] = [
@@ -376,6 +405,9 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
         // says so (`ExtractedDecoratorRoute.source`).
         source: dr.source ?? `decorator-${dr.decoratorName}`,
         method,
+        ...(dr.handlerRange === undefined
+          ? {}
+          : { handlerFilePath: dr.handlerFilePath ?? dr.filePath, handlerRange: dr.handlerRange }),
       });
     }
 
@@ -394,39 +426,64 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
         const handlerPath = typeof resolvedPath === 'string' ? resolvedPath : entry.filePath;
         return { routeKey, entry, handlerSymbol, handlerPath };
       });
-      handlerContents = await readFileContents(
-        ctx.repoPath,
-        routes.map(({ handlerPath }) => handlerPath),
-      );
+      const handlerPaths = new Set<string>();
       const routeCountByPath = new Map<string, number>();
-      for (const { handlerPath } of routes)
+      for (const { handlerPath, entry } of routes) {
+        handlerPaths.add(handlerPath);
+        if (entry.handlerFilePath !== undefined) handlerPaths.add(entry.handlerFilePath);
         routeCountByPath.set(handlerPath, (routeCountByPath.get(handlerPath) ?? 0) + 1);
+      }
+      handlerContents = await readFileContents(ctx.repoPath, [...handlerPaths]);
+
+      const linesByPath = new Map<string, string[] | undefined>();
+      const linesFor = (filePath: string) =>
+        readOnce(linesByPath, filePath, () => handlerContents?.get(filePath)?.split(/\r?\n/));
+      const shapes = new Map<string, ReturnType<typeof extractResponseShapes>>();
+      const phpShapes = new Map<string, ReturnType<typeof extractResponseShapes>>();
+      const middlewareChains = new Map<string, string[] | undefined>();
 
       for (const { routeKey, entry, handlerSymbol, handlerPath } of routes) {
         const { source: routeSource, method: routeMethod, url } = entry;
         const content = handlerContents.get(handlerPath);
         const handlerSymbolId = handlerSymbol?.id;
-        const analysisContent =
-          entry.source === DATA_ROUTE_TABLE_SOURCE && content
-            ? handlerSymbolContent(content, handlerSymbol?.node)
-            : content;
+        const dataRoute = entry.source === DATA_ROUTE_TABLE_SOURCE;
+        const symbolContent = () =>
+          handlerSymbolContent(linesFor(handlerPath), handlerSymbol?.node);
+        const analysisContent = () => (dataRoute && content ? symbolContent() : content);
+        const analysisKey = JSON.stringify([
+          handlerPath,
+          dataRoute,
+          dataRoute ? handlerSymbolId : null,
+        ]);
+        // A table entry's middleware is function-scoped. Other routes use their own
+        // file's middleware even when they inherit the handler from another file.
+        const middleware = readOnce(middlewareChains, analysisKey, () => {
+          const text = analysisContent();
+          return text ? extractMiddlewareChain(text)?.chain : undefined;
+        });
 
-        // A file-wide scan gives every route in a multi-route file the union of
-        // its handlers' keys (#3488). Middleware stays file-level.
-        const shapeContent =
-          content &&
+        const ownMethod =
           handlerSymbol?.node.properties.filePath === handlerPath &&
-          (routeCountByPath.get(handlerPath) ?? 0) > 1
-            ? (handlerSymbolContent(content, handlerSymbol.node) ?? analysisContent)
-            : analysisContent;
-        const { responseKeys, errorKeys } = shapeContent
-          ? handlerPath.endsWith('.php')
-            ? extractPHPResponseShapes(shapeContent)
-            : extractResponseShapes(shapeContent)
-          : { responseKeys: undefined, errorKeys: undefined };
-
-        const mwResult = analysisContent ? extractMiddlewareChain(analysisContent) : undefined;
-        const middleware = mwResult?.chain;
+          (routeCountByPath.get(handlerPath) ?? 0) > 1;
+        const base = entry.handlerFilePath;
+        const span = entry.handlerRange;
+        // Reuse a response shape only for the same source selection and parser.
+        // A shared base method can be mounted under many controller prefixes.
+        const shapeKey =
+          base !== undefined && span !== undefined
+            ? JSON.stringify([base, span.startLine, span.startCol, span.endLine, span.endCol])
+            : JSON.stringify([analysisKey, ownMethod ? handlerSymbolId : null]);
+        const shapesFor = (cache: typeof shapes, extract: typeof extractResponseShapes) =>
+          readOnce(cache, shapeKey, () => {
+            let text;
+            if (base !== undefined && span !== undefined) text = rangeContent(linesFor(base), span);
+            else if (content && ownMethod && !dataRoute) text = symbolContent() ?? content;
+            else text = analysisContent();
+            return text ? extract(text) : {};
+          });
+        const { responseKeys, errorKeys } = handlerPath.endsWith('.php')
+          ? shapesFor(phpShapes, extractPHPResponseShapes)
+          : shapesFor(shapes, extractResponseShapes);
 
         const routeNodeId = generateId('Route', routeKey);
         ctx.graph.addNode({
@@ -437,9 +494,9 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
             filePath: handlerPath,
             ...(routeMethod ? { method: routeMethod } : {}),
             ...(handlerSymbolId ? { handlerSymbolId } : {}),
-            ...(responseKeys ? { responseKeys } : {}),
-            ...(errorKeys ? { errorKeys } : {}),
-            ...(middleware && middleware.length > 0 ? { middleware } : {}),
+            ...(responseKeys ? { responseKeys: [...responseKeys] } : {}),
+            ...(errorKeys ? { errorKeys: [...errorKeys] } : {}),
+            ...(middleware && middleware.length > 0 ? { middleware: [...middleware] } : {}),
           },
         });
 
