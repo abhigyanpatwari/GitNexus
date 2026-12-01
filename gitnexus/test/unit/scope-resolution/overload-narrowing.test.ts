@@ -10,7 +10,7 @@
  */
 
 import { describe, it, expect } from 'vitest';
-import type { SymbolDefinition } from 'gitnexus-shared';
+import type { Callsite, SymbolDefinition } from 'gitnexus-shared';
 import { kotlinArityCompatibility } from '../../../src/core/ingestion/languages/kotlin/arity.js';
 import { narrowOverloadCandidates } from '../../../src/core/ingestion/scope-resolution/passes/overload-narrowing.js';
 
@@ -38,6 +38,32 @@ describe('Kotlin arity evidence', () => {
     expect(
       kotlinArityCompatibility({ ...lowerBound, parameterTypes: ['vararg'] }, { arity: 3 }),
     ).toBe('compatible');
+  });
+
+  it('keeps an unresolved tail after a vararg only when its argument slot is available', () => {
+    const external = mkDef({
+      nodeId: 'external',
+      requiredParameterCount: 2,
+      parameterNames: ['xs', 'label', 'done'],
+      variadicParameter: { index: 0, name: 'xs', requiredAfter: ['label', 'done'] },
+    });
+    const callsite: Callsite = {
+      arity: 3,
+      hasTrailingLambda: true,
+      namedArguments: ['label'],
+      spreadArguments: { count: 1, firstPositional: 0 },
+    };
+    expect(kotlinArityCompatibility(external, callsite)).toBe('unknown');
+    expect(kotlinArityCompatibility(external, { ...callsite, namedArguments: [] })).toBe(
+      'incompatible',
+    );
+    expect(
+      kotlinArityCompatibility(external, {
+        ...callsite,
+        arity: 4,
+        namedArguments: ['label', 'done'],
+      }),
+    ).toBe('incompatible');
   });
 });
 
