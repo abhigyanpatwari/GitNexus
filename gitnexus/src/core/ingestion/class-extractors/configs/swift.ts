@@ -28,8 +28,9 @@ function declaredName(node: SyntaxNode): SyntaxNode | null {
 }
 
 function extensionType(node: SyntaxNode): SyntaxNode | undefined {
-  const name = node.type === 'class_declaration' && declaredName(node);
-  return name && name.type === 'user_type' ? name : undefined;
+  if (node.type !== 'class_declaration') return undefined;
+  const name = declaredName(node);
+  return name?.type === 'user_type' ? name : undefined;
 }
 
 // Swift permits whitespace, comments, and escaped identifiers in a type path.
