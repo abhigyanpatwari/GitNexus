@@ -1805,6 +1805,29 @@ function captureLambdaArgumentShape(
   }
 }
 
+function captureNamedArguments(
+  grouped: Record<string, Capture>,
+  call: SyntaxNode,
+  args: readonly SyntaxNode[],
+  names: readonly string[],
+  positions: readonly number[],
+): void {
+  if (!names.length) return;
+  grouped['@reference.named-arguments'] = syntheticCapture(
+    '@reference.named-arguments',
+    call,
+    JSON.stringify(names),
+  );
+  const valueCount = args.length - Number(args.at(-1)?.type === 'annotated_lambda');
+  if (positions.length !== valueCount) {
+    grouped['@reference.named-argument-positions'] = syntheticCapture(
+      '@reference.named-argument-positions',
+      call,
+      JSON.stringify(positions),
+    );
+  }
+}
+
 function captureArgumentBinding(
   grouped: Record<string, Capture>,
   call: SyntaxNode,
@@ -1815,23 +1838,21 @@ function captureArgumentBinding(
   let firstPositional: number | undefined;
   const names: string[] = [];
   const namedArguments: string[] = [];
+  const positions: number[] = [];
   for (const [index, arg] of args.entries()) {
     if (arg.type !== 'value_argument') continue;
     const parts = arg.namedChildren;
     const label = argumentLabel(arg);
-    if (label) namedArguments.push(label);
+    if (label) {
+      namedArguments.push(label);
+      positions.push(index);
+    }
     if (!parts.some((part) => part.type === 'spread_expression')) continue;
     count++;
     if (label) names.push(label);
     else firstPositional ??= index;
   }
-  if (namedArguments.length) {
-    grouped['@reference.named-arguments'] = syntheticCapture(
-      '@reference.named-arguments',
-      call,
-      JSON.stringify(namedArguments),
-    );
-  }
+  captureNamedArguments(grouped, call, args, namedArguments, positions);
   if (count === 0) return;
   grouped['@reference.spread-count'] = syntheticCapture(
     '@reference.spread-count',
@@ -1903,6 +1924,7 @@ function extensionFreeCallFallback(
     '@reference.first-positional-spread',
     '@reference.named-spreads',
     '@reference.named-arguments',
+    '@reference.named-argument-positions',
     '@reference.trailing-lambda',
   ]) {
     if (grouped[marker]) out[marker] = grouped[marker];
