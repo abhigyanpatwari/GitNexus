@@ -70,7 +70,7 @@ for (const testCase of CASES) {
       const targets = getRelationships(run(), 'CALLS')
         .filter((call) => call.source === testCase.caller && call.target === testCase.member)
         .map((call) => call.rel.targetId);
-      if (testCase.resolves) expect(targets).toHaveLength(1);
+      expect(targets).toHaveLength(testCase.resolves ? 1 : 0);
       for (const target of targets) {
         expect(target).toContain(`:${testCase.expectedOwner}.${testCase.member}`);
       }
