@@ -108,26 +108,43 @@ interface LambdaTypeIndex {
   readonly declarations: ReadonlyMap<string, Map<string, Visibility>>;
 }
 
-// These standard scalar types have no lambda conversion. An unindexed external
+// These standard types have no lambda conversion. An unindexed external
 // nominal type may still be a SAM, so absence of a declaration gives no verdict.
-const scalarTypes = new Set([
-  'Boolean',
-  'Byte',
-  'Short',
-  'Int',
-  'Long',
-  'UByte',
-  'UShort',
-  'UInt',
-  'ULong',
-  'Float',
-  'Double',
-  'Char',
-  'String',
-  'Number',
-  'Nothing',
-  'Unit',
-]);
+const nonCallableTypes = new Set(
+  [
+    ...[
+      'Boolean',
+      'Byte',
+      'Short',
+      'Int',
+      'Long',
+      'UByte',
+      'UShort',
+      'UInt',
+      'ULong',
+      'Float',
+      'Double',
+      'Char',
+    ].flatMap((type) => [`kotlin.${type}`, `kotlin.${type}Array`]),
+    'kotlin.Array',
+    'kotlin.String',
+    'kotlin.Number',
+    'kotlin.Nothing',
+    'kotlin.Unit',
+    'kotlin.text.StringBuilder',
+    'java.lang.StringBuilder',
+    ...[
+      'Collection',
+      'List',
+      'Set',
+      'Map',
+      'MutableCollection',
+      'MutableList',
+      'MutableSet',
+      'MutableMap',
+    ].map((type) => `kotlin.collections.${type}`),
+  ].flatMap((type) => [type, type.slice(type.lastIndexOf('.') + 1)]),
+);
 
 function acceptsNominalType(
   name: string,
@@ -149,7 +166,7 @@ function acceptsNominalType(
   if (!candidates.length) {
     if (claim.status !== 'absent') return undefined;
     if (name === 'Any' || name === 'kotlin.Any') return true;
-    return scalarTypes.has(name.replace(/^kotlin\./u, '')) ? false : undefined;
+    return nonCallableTypes.has(name) ? false : undefined;
   }
   const first = candidates[0];
   return (
