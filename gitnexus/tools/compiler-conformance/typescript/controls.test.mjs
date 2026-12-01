@@ -55,6 +55,9 @@ for (const extension of ['js', 'ts']) {
         return extension === 'ts' ? `${binding}: ${type}` : `/** @type {${type}} */ ${binding}`;
       }
       const orderedLocals = { beforeOverwrite: 'let', beforeVarOverwrite: 'var' };
+      const loopType = '{ marker?: number, run?: typeof first } | undefined';
+      const loopLocal =
+        extension === 'ts' ? `var local: ${loopType}` : `/** @type {${loopType}} */ var local`;
       try {
         writeFileSync(path.join(dir, 'package.json'), '{"type":"module"}');
         writeFileSync(
@@ -86,6 +89,30 @@ ${Object.entries(orderedLocals)
 }`,
   )
   .join('\n')}
+export function unenteredLoop() {
+  while (local?.run?.()) {
+    ${loopLocal} = {};
+    local.run = first;
+  }
+}
+export function freshLoopObject() {
+  let observed;
+  for (let i = 0; i < 2; i++) {
+    ${loopLocal} = { marker: i };
+    observed = local.run?.();
+    local.run = first;
+  }
+  return observed;
+}
+export function reachableLoopHeader() {
+  let initial = true, observed;
+  while (initial || ((observed = local?.run?.()), false)) {
+    ${loopLocal} = {};
+    local.run = first;
+    initial = false;
+  }
+  return observed;
+}
 export function rebound() {
   ${declare('let local')} = {};
   local.run = first;
@@ -142,7 +169,12 @@ export function nonCallable() {
           ...Object.keys(orderedLocals),
           'rebound',
           'localShadow',
-        ].map((name) => [name, 'provider.' + extension, calls[name]()]);
+          'unenteredLoop',
+          'freshLoopObject',
+          'reachableLoopHeader',
+        ]
+          .map((name) => [name, 'provider.' + extension, calls[name]()])
+          .filter(([, , target]) => target !== undefined);
         assert.throws(() => calls.nonCallable(), TypeError);
         assert.deepEqual(
           observed.toSorted(compareStringTuples),
