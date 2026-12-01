@@ -47,7 +47,10 @@
  */
 
 import Parser from 'tree-sitter';
+import { literalPropertyKeyQuery } from '../typescript/identifiers.js';
 import { unboundCallableQuery } from '../typescript/unbound-callables.js';
+import { propertyAssignmentQuery } from '../typescript/property-assignment-loop.js';
+import { nullTernaryQuery } from '../typescript/null-ternary-query.js';
 import JS from 'tree-sitter-javascript';
 import {
   ARRAY_METHOD_NOT_ANY_OF_PREDICATE,
@@ -104,12 +107,18 @@ ${unboundCallableQuery('declaration.function')}
 (class
   name: (identifier) @declaration.name) @declaration.class @class.expression
 
+(export_statement "default" @declaration.name value: (class !name) @declaration.class)
+(parenthesized_expression (class !name) @declaration.class)
+
 ;; Declarations — methods (inside class bodies), including private \`#name\` ones
 (method_definition
   name: (property_identifier) @declaration.name) @declaration.method
 
 (method_definition
   name: (private_property_identifier) @declaration.name) @declaration.method
+
+(method_definition
+  name: [(string) (number) (computed_property_name ${literalPropertyKeyQuery})] @declaration.name @literal.key) @declaration.method
 
 ;; Declarations — class fields (JS uses field_definition, not public_field_definition)
 (field_definition
@@ -708,6 +717,9 @@ ${unboundCallableQuery('declaration.function')}
     (call_expression
       function: (member_expression) @type-binding.type))) @type-binding.alias
 
+;; Null ternary: const u = id ? new User() : null / id ? getUser() : null.
+;; See the matching block in typescript/query.ts.
+${nullTernaryQuery('javascript')}
 ;; Member-access alias: const addr = user.address
 (variable_declarator
   name: (identifier) @type-binding.name
@@ -768,6 +780,11 @@ ${unboundCallableQuery('declaration.function')}
   function: (member_expression
     object: (_) @reference.receiver
     property: (property_identifier) @reference.name)) @reference.call.member
+
+(call_expression
+  function: (subscript_expression
+    object: (_) @reference.receiver
+    index: ${literalPropertyKeyQuery} @reference.name @literal.key)) @reference.call.member
 
 ;; Awaited member call: await svc.m<T>(...)
 (call_expression
@@ -833,6 +850,12 @@ ${unboundCallableQuery('declaration.function')}
 
 (object
   (shorthand_property_identifier) @reference.name @reference.property-key @reference.value-ref)
+
+;; Same registration through property assignment (#70): \`api.getUser = getUser\`.
+;; The write.member rule above still records the write; this adds the key so
+;; \`api.getUser()\` in another file dispatches to \`getUser\`. The owner is
+;; captured so dispatch reaches only calls whose receiver binds that object.
+${propertyAssignmentQuery}
 
 ;; Bare-identifier reads (A2). VALUE POSITIONS ONLY — a blanket
 ;; \`(identifier)\` rule would mint a site for every token in the file.

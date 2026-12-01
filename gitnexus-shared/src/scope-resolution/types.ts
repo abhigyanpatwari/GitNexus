@@ -23,7 +23,7 @@
  */
 
 import type { NodeLabel } from '../graph/types.js';
-import type { SymbolDefinition } from './symbol-definition.js';
+import type { SymbolDefinition, TypeParameter } from './symbol-definition.js';
 // Type-only, so the `reference-site.ts` → `types.ts` import cycle is erased
 // at compile time.
 import type { CallForm } from './reference-site.js';
@@ -703,6 +703,8 @@ export type LookupPurpose = 'value' | 'type';
 /** Provider-owned name ownership; a claim does not require an indexed target. */
 export interface NameClaim {
   readonly name: string;
+  /** This lexical binding receives the corresponding invocation argument. */
+  readonly isParameter?: true;
   readonly range: Range;
   readonly kind: 'binding' | 'import' | 'blocked';
   /** Proven compatible declarations may accumulate their import paths. */
@@ -761,6 +763,8 @@ export interface NameLookupOptions {
  * — deterministic, stable across reparses of the same source, interned.
  */
 export interface Scope {
+  /** Type parameters introduced by this scope, including computed and unnamed signatures. */
+  readonly typeParameters?: readonly TypeParameter[];
   readonly nameClaims?: readonly NameClaim[];
   readonly lookupPolicy?: ScopeLookupPolicy;
   readonly id: ScopeId;

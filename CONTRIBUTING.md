@@ -150,6 +150,86 @@ freshness still has its runner-identity receipt. Intentional wire-format
 versions, including the V8 envelope and receiver-chain codec, retain their
 own compatibility rules. Preserve those checks when changing a format.
 
+## SonarQube Cloud and test coverage
+
+SonarQube Cloud Automatic Analysis starts on pushes to `main` and on pull requests, including forks and documentation changes. Sonar's GitHub App publishes **SonarCloud Code Analysis**. CI Gate verifies the project, PR number, and head commit. On PRs targeting the GitNexus default branch, it also verifies that GitHub requires the check from Sonar's app. These lookups use read-only GitHub access. PR jobs need no Sonar credential. SpotBugs checks the Java conformance tools separately because their source layout falls outside Sonar's automatic Java build.
+
+GitHub Actions enforces the selected packages' Vitest thresholds and an 80% changed-code coverage threshold across the instrumented CLI and web sources. PRs publish the available package-relative reports in the **lcov** artifact, including when a threshold fails. Releases publish their reports in **coverage-reports**.
+
+**Keep the migration PR in draft until all three checks below pass.**
+
+1. Verify that the Actions coverage job passes a change at 80%, fails one below 80%, and retains the LCOV artifact on failure. Use at least 20 changed production lines for each case. A Sonar administrator can then assign GitNexus a project-specific copy of its quality gate with the coverage condition removed. Preserve its static-analysis conditions and the organization's default gate. [Quality gate settings](https://docs.sonarsource.com/sonarqube-cloud/standards/managing-quality-gates/managing-custom-quality-gates)
+2. In SonarQube Cloud, apply the analysis scope below and enable **Automatic Analysis**. On a fork PR that changes only documentation, push a commit, then confirm **SonarCloud Code Analysis** succeeds on that exact SHA and links to that PR in the GitNexus Sonar project. Check the migration PR's current head as well. The old CI scanner can fail during this switch because Sonar accepts one analysis method per project. [GitNexus analysis settings](https://sonarcloud.io/project/analysis_method?id=abhigyanpatwari_GitNexus) · [Automatic Analysis documentation](https://docs.sonarsource.com/sonarqube-cloud/analyzing-source-code/automatic-analysis)
+3. After the app has posted its first successful check, a GitHub repository administrator must add **SonarCloud Code Analysis** to the existing `main` ruleset with **SonarQube Cloud** as its expected source (GitHub App ID `12526`). Keep the other required checks. This lets GitHub enforce Sonar's result even on a PR that edits CI Gate. Confirm the following read-only command prints `true` and succeeds. [Main branch ruleset](https://github.com/abhigyanpatwari/GitNexus/rules/16106945)
+
+```bash
+gh api repos/abhigyanpatwari/GitNexus/rules/branches/main --paginate --slurp |
+  jq -e 'any(.[][] | select(.type == "required_status_checks") | .parameters.required_status_checks[];
+             .context == "SonarCloud Code Analysis" and .integration_id == 12526)'
+```
+
+To finish retiring GitHub Actions access to Sonar, revoke the old GitNexus analysis tokens in SonarQube Cloud and remove their GitHub copies. Ask the Sonar organization administrator to disable **Secretless analysis for GitHub Actions**. If other projects use this organization-wide exchange, coordinate their migration first. Until the administrator closes the exchange, removing the scanner from this repository does not revoke its eligibility to request an analysis token. [SonarSource authentication prerequisites](https://github.com/SonarSource/sonarqube-auth-action#1-prerequisites)
+
+<details>
+<summary>Project settings for source files, tests and duplication</summary>
+
+Automatic Analysis reads `.sonarcloud.properties` from the default branch. Both roots are `.` because GitNexus has dedicated test directories and also keeps tests beside production code. The file sets UTF-8 encoding. Set the patterns below in **Administration → General Settings → Analysis Scope** before merging the file into the default branch. Enter each pattern separately. Sonar automatically subtracts files matching **Test File Inclusions** from the source scope. [SonarQube Cloud analysis scope](https://docs.sonarsource.com/sonarqube-cloud/managing-your-projects/project-analysis/setting-analysis-scope/excluding-files-based-on-patterns)
+
+**Test File Inclusions**
+
+```text
+**/test/**
+**/tests/**
+gitnexus-web/e2e/**
+**/*.test.*
+**/*.spec.*
+**/test_*.py
+```
+
+**Test File Exclusions**
+
+```text
+**/fixtures/**
+**/__snapshots__/**
+.history/**
+```
+
+**Source File Exclusions**
+
+```text
+**/fixtures/**
+**/__snapshots__/**
+gitnexus/vendor/tree-sitter-*/src/**
+gitnexus/vendor/tree-sitter-*/grammar.js
+gitnexus/vendor/tree-sitter-*/bindings/node/binding.cc
+gitnexus/vendor/**/prebuilds/**
+gitnexus/vendor/**/*.wasm
+gitnexus/prebuilds/**
+gitnexus/vendor/leiden/**
+gitnexus-web/src/vendor/leiden/*.js
+gitnexus/bench/**/results/**
+Documentation/docs-asset/*.png
+.history/**
+```
+
+**Duplication Exclusions**
+
+```text
+**/test/**
+**/tests/**
+gitnexus-web/e2e/**
+**/*.test.*
+**/*.spec.*
+**/test_*.py
+gitnexus-cursor-integration/hooks/hook-lock.cjs
+gitnexus-cursor-integration/hooks/registry-query.cjs
+gitnexus-factory-plugin/hooks/hook-lock.js
+gitnexus-factory-plugin/hooks/registry-query.cjs
+gitnexus-factory-plugin/hooks/hook-db-lock-probe.cjs
+```
+
+</details>
+
 ## GitHub Actions — Concurrency Convention
 
 Every workflow under `.github/workflows/` MUST declare a top-level `concurrency:` block using this convention:
@@ -159,7 +239,7 @@ Every workflow under `.github/workflows/` MUST declare a top-level `concurrency:
   - Per-PR scope (for `issue_comment`, `pull_request_review*`, `pull_request` meta events): `${{ github.workflow }}-${{ github.event.pull_request.number || github.event.issue.number }}`
   - `workflow_run` scope (e.g. `ci-report.yml`): `${{ github.workflow }}-${{ github.event.workflow_run.pull_requests[0].number || format('{0}/{1}', github.event.workflow_run.head_repository.full_name, github.event.workflow_run.head_branch) }}` — the fork fallback must be stable across reruns (never `workflow_run.id`, which is per-run-unique and defeats serialization).
   - Global single-slot (manual dispatch utilities): `${{ github.workflow }}`
-  - **Reusable workflows invoked via `workflow_call`:** do NOT use `${{ github.workflow }}` in the group key — in called-workflow context its evaluation is ambiguous and can resolve to the caller's name, which would deadlock against the caller's own group. Use a hardcoded literal prefix and a `github.event_name`-aware expression that falls through to `github.run_id` for reusable invocations (see `ci.yml` for the canonical form). Approved literal prefixes: `CI-` (`ci.yml`) and `docker-build-push-` (`docker.yml`). The `check-workflow-concurrency.py` validation script must be updated whenever a new approved literal prefix is added.
+  - **Reusable workflows invoked via `workflow_call`:** do NOT use `${{ github.workflow }}` in the group key — in called-workflow context its evaluation is ambiguous and can resolve to the caller's name, which would deadlock against the caller's own group. Use a hardcoded literal prefix and a `github.event_name`-aware expression that falls through to `github.run_id` for reusable invocations (see `ci.yml` for the canonical form). The approved prefixes are `CI-` (`ci.yml`), `docker-build-push-` (`docker.yml`), and `java-static-analysis-` (`java-static-analysis.yml`). The `check-workflow-concurrency.py` validation script must be updated whenever a new approved literal prefix is added.
   - **Shared EC2 resource:** `gitnexus-skill-evolution.yml` and `release-evaluation.yml` use the exact group `gitnexus-evolution-runner` with `cancel-in-progress: false`. They must serialize startup, paid work and hosted shutdown across both workflows. This exception is limited to those two files.
   - **Merge queue (`merge_group`)**: when this event is added, use `${{ github.workflow }}-${{ github.event.merge_group.head_ref }}` with `cancel-in-progress: false` (every queue entry is a distinct ref; never cancel).
 - **`cancel-in-progress` policy:**
