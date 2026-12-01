@@ -75,9 +75,12 @@ function fixture(broadcast: boolean) {
     server.of('/jobs').emit('unrelated-event', {});
   `,
   );
-  for (const [file, url] of [
+  for (const [file, url, options = ''] of [
     ['first.ts', 'https://events.example/jobs'],
-    ['second.tsx', 'https://events.example/jobs'],
+    ['second.tsx', 'https://events.example/jobs', ', { reconnection: true }'],
+    ['custom.ts', 'https://events.example/jobs', ", { path: '/other/socket.io' }"],
+    ['dynamic.ts', 'https://events.example/jobs', ', optionsFromEnvironment'],
+    ['spread.ts', 'https://events.example/jobs', ', { ...optionsFromEnvironment }'],
     ['unrelated.ts', 'https://other.example/jobs'],
     ['private.ts', 'https://events.example/private'],
   ]) {
@@ -85,7 +88,7 @@ function fixture(broadcast: boolean) {
       'frontend/' + file,
       `
       import { io } from 'socket.io-client';
-      let listener = io('${url}');
+      let listener = io('${url}'${options});
       function setup() { listener.on('progress', handler); }
     `,
     );

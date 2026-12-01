@@ -415,7 +415,10 @@ This detector supports literal event names, a single raw Socket.IO `Server`
 per configured server file (`new Server()` or `new Server(portLiteral)`),
 inline connection handlers, and the default namespace or literal `server.of('/jobs')`.
 The client origin comes from a literal Python `client.connect(...)` or TypeScript
-`io('https://events.example/jobs')`. Ambiguous origins leave the client contract
+`io('https://events.example/jobs')`. An inline options object containing recognized
+options such as `{ reconnection: true }` also preserves this match. An unknown
+options object or a spread may change the transport path and leaves the contract
+unmatched. Ambiguous origins also leave the client contract
 unmatched. Room targeting, custom transport paths and NestJS decorators are
 outside this detector's current scope.
 

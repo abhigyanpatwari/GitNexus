@@ -470,7 +470,8 @@ export async function syncGroup(config: GroupConfig, opts?: SyncOptions): Promis
           }
 
           if (config.detect.socketio) {
-            const extracted = await socketioEx.extract(executor, handle.repoPath, handle);
+            // Each repo holds a pinned index lease. Finish its scan before opening the next repo.
+            const extracted = await socketioEx.extract(executor, handle.repoPath, handle); // NOSONAR: intentional sequential I/O
             for (const c of extracted) {
               repoContracts.push({
                 ...c,
