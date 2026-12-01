@@ -3467,6 +3467,7 @@ fun ambiguousCall() = clash(null)`,
 class Payload
 fun pickTail(vararg values: Int, done: StringBuilder) = done.length
 fun interface RemoteRunner { fun run(): Int }
+typealias RemoteRunnerAlias = RemoteRunner
 typealias RemoteDone = () -> Int`,
     'src/main/kotlin/imported/Callback.kt': `package imported
 fun interface ImportedCallback { fun run(): Int }`,
@@ -3497,6 +3498,7 @@ fun numberTail(vararg values: Int, tail: Number) = tail
 fun builderTail(vararg values: Int, tail: StringBuilder) = tail.length
 fun payloadTail(vararg values: Int, tail: Payload) = tail
 fun remoteSam(vararg values: Int, done: RemoteRunner) = done.run()
+fun remoteSamAlias(vararg values: Int, done: RemoteRunnerAlias) = done.run()
 fun remoteAlias(vararg values: Int, done: p.RemoteDone?) = done?.invoke()
 fun importedSam(vararg values: Int, done: ImportedRun) = done.run()
 fun pickTail(vararg values: Int, done: () -> Int) = done()
@@ -3525,6 +3527,7 @@ fun invalidNumber(xs: IntArray) = numberTail(*xs) { 1 }
 fun invalidBuilder(xs: IntArray) = builderTail(*xs) { 1 }
 fun invalidPayload(xs: IntArray) = payloadTail(*xs) { 1 }
 fun useRemoteSam(xs: IntArray) = remoteSam(*xs) { 1 }
+fun useRemoteSamAlias(xs: IntArray) = remoteSamAlias(*xs) { 1 }
 fun useRemoteAlias(xs: IntArray) = remoteAlias(*xs) { 1 }
 fun useImportedSam(xs: IntArray) = importedSam(*xs) { 1 }
 fun chooseCallable(xs: IntArray) = pickTail(*xs) { 1 }
@@ -3636,6 +3639,7 @@ fun aliasOne() = Factory(2)`,
       ['useImportedSam', 'importedSam'],
       ['useRemoteAlias', 'remoteAlias'],
       ['useRemoteSam', 'remoteSam'],
+      ['useRemoteSamAlias', 'remoteSamAlias'],
       ['validNamed', 'trailing'],
       ['validNoSpread', 'trailing'],
     ]);
