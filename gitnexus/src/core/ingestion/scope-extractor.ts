@@ -832,6 +832,9 @@ function buildDefFromDeclarationMatch(
     ...(isOverloadSignature ? { isOverloadSignature: true } : {}),
     ...(isDeleted === true ? { isDeleted: true } : {}),
     ...(isSynthetic === true ? { isSynthetic: true } : {}),
+    ...(match['@declaration.property-owner-origin']
+      ? { propertyOwnerOrigin: match['@declaration.property-owner-origin'].range }
+      : {}),
     ...(match['@declaration.fresh-object'] !== undefined ? { freshObject: true as const } : {}),
     ...(match['@declaration.fresh-object-loop']
       ? { freshObjectLoop: match['@declaration.fresh-object-loop'].range }
@@ -1461,6 +1464,7 @@ function pass5CollectReferences(
     const propertyKeyCap = match['@reference.property-key'];
     // Object written on the left of a property assignment (`api.k = fn`).
     const propertyOwnerCap = match['@reference.property-owner'];
+    const clobber = match['@reference.property-owner-clobber'] !== undefined;
 
     // Compact receiver chain, when the emitter produced one. Validated HERE as
     // well as at the store boundary: bounds applied only on load are a
@@ -1489,8 +1493,7 @@ function pass5CollectReferences(
     const staticGated = kind === 'call' && match['@reference.static-gated'] !== undefined;
 
     const site: ReferenceSite = {
-      name: nameCap.text,
-      nameRange: nameCap.range,
+      ...(clobber ? { name: '' } : { name: nameCap.text, nameRange: nameCap.range }),
       atRange: anchor.range,
       ...(match['@reference.lookup-purpose']?.text === 'type' ||
       match['@reference.lookup-purpose']?.text === 'value'
@@ -1530,9 +1533,7 @@ function pass5CollectReferences(
                         : ('standalone' as const),
                   }
                 : {}),
-              ...(match['@reference.property-owner-clobber']
-                ? { unknownValue: true as const }
-                : {}),
+              ...(clobber ? { unknownValue: true as const } : {}),
             },
           }
         : {}),
@@ -2029,6 +2030,8 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@declaration.graph-position',
   '@declaration.is-synthetic',
   '@declaration.is-exported',
+  '@declaration.var-owner',
+  '@declaration.property-owner-origin',
   '@declaration.fresh-object',
   '@declaration.fresh-object-loop',
   '@declaration.global',
