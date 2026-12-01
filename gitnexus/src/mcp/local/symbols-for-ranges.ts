@@ -256,6 +256,55 @@ function startsAfter(sorted: SymbolRow[], line: number): number {
   return low;
 }
 
+/** A file's rows in `byPosition` order plus a max-`endLine` segment tree over them. */
+interface IndexedRows {
+  rows: SymbolRow[];
+  /** Node 1 covers every row; node `n` covers `[l, r]`, its children `2n` and `2n + 1`. */
+  maxEnd: number[];
+}
+
+function buildIndexedRows(rows: SymbolRow[]): IndexedRows {
+  const maxEnd: number[] = new Array(Math.max(1, rows.length) * 4).fill(-Infinity);
+  const build = (node: number, l: number, r: number): number => {
+    if (l === r) {
+      maxEnd[node] = rows[l].endLine;
+    } else {
+      const mid = (l + r) >>> 1;
+      maxEnd[node] = Math.max(build(node * 2, l, mid), build(node * 2 + 1, mid + 1, r));
+    }
+    return maxEnd[node];
+  };
+  if (rows.length > 0) build(1, 0, rows.length - 1);
+  return { rows, maxEnd };
+}
+
+/**
+ * The rows at an index below `end` whose `endLine` is at least `lo`, in index
+ * order. The walk skips every subtree whose largest `endLine` is below `lo`,
+ * so a range that overlaps few rows costs O((k + 1) log n) for k hits rather
+ * than a pass over every row that starts before `end`.
+ */
+function rowsEndingFrom({ rows, maxEnd }: IndexedRows, lo: number, end: number): SymbolRow[] {
+  const hits: SymbolRow[] = [];
+  const visit = (node: number, l: number, r: number): void => {
+    if (l >= end || maxEnd[node] < lo) return;
+    if (l === r) {
+      hits.push(rows[l]);
+      return;
+    }
+    const mid = (l + r) >>> 1;
+    visit(node * 2, l, mid);
+    visit(node * 2 + 1, mid + 1, r);
+  };
+  if (rows.length > 0) visit(1, 0, rows.length - 1);
+  return hits;
+}
+
+/** The rows of a file that overlap the range [lo, hi], in `byPosition` order. */
+function hitsIn(indexed: IndexedRows | undefined, lo: number, hi: number): SymbolRow[] {
+  return indexed ? rowsEndingFrom(indexed, lo, startsAfter(indexed.rows, hi)) : [];
+}
+
 /**
  * The hits of one range [lo, hi] that are primary for it, each with the hits
  * that enclose it. One sweep in position order: `open` holds the hits that
@@ -344,7 +393,11 @@ export function matchRangesToSymbols(
     list.push(row);
     rowsByPath.set(row.filePath, list);
   }
-  for (const list of rowsByPath.values()) list.sort(byPosition);
+  const indexedByPath = new Map<string, IndexedRows>();
+  for (const [path, list] of rowsByPath) {
+    list.sort(byPosition);
+    indexedByPath.set(path, buildIndexedRows(list));
+  }
 
   const matches = new Map<string, Match>();
   const unmatched: UnmatchedRange[] = [];
@@ -370,10 +423,8 @@ export function matchRangesToSymbols(
     }
     const lo = toZeroBasedLine(range.startLine);
     const hi = toZeroBasedLine(range.endLine);
-    const rowsInFile = rowsByPath.get(resolution.indexedPath) ?? [];
-    const hits = rowsInFile
-      .slice(0, startsAfter(rowsInFile, hi))
-      .filter((row) => row.endLine >= lo);
+    const indexed = indexedByPath.get(resolution.indexedPath);
+    const hits = hitsIn(indexed, lo, hi);
     if (hits.length === 0) {
       unmatched.push({ ...echo, reason: 'no-symbol-in-range' });
       continue;

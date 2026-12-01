@@ -1,9 +1,12 @@
 /**
  * The pure half of `symbols-for-ranges` (#1901): request validation, path
  * resolution, the own-lines rule and the 1-based ⇄ 0-based line
- * conversion. The engine half is `test/integration/symbols-for-ranges.test.ts`.
+ * conversion, plus the cost bounds (one wide range over many siblings, many
+ * narrow ranges over one large file) and multi-range equivalence with the
+ * slice-and-filter overlap scan. The engine half is `test/integration/symbols-for-ranges.test.ts`.
  */
 import { describe, expect, it } from 'vitest';
+import { compareCodeUnits } from '../../src/lib/utils.js';
 import {
   MAX_INPUT_RANGES,
   MAX_PATH_CANDIDATES,
@@ -275,12 +278,127 @@ describe('matchRangesToSymbols cost and definition', () => {
     expect(reads).toBeLessThan(count * 40);
   });
 
+  /** Is `a` strictly inside `b`? */
+  const inside = (a: SymbolRow, b: SymbolRow) =>
+    a.startLine >= b.startLine &&
+    a.endLine <= b.endLine &&
+    (a.startLine > b.startLine || a.endLine < b.endLine);
+  /** Order `[id, ...]` tuples by id so two result lists compare regardless of order. */
+  const summarize = <T extends [string, ...unknown[]]>(tuples: T[]) =>
+    [...tuples].sort((a, b) => compareCodeUnits(a[0], b[0]));
+
+  /** Count every read of `startLine` and `endLine` on the returned rows. */
+  const countingRow = (id: string, startLine: number, endLine: number, counter: { n: number }) => {
+    const base = row(id, file, startLine, endLine);
+    const values = { startLine, endLine };
+    for (const key of ['startLine', 'endLine'] as const) {
+      Object.defineProperty(base, key, {
+        get: () => (counter.n++, values[key]),
+        set: (value: number) => (values[key] = value),
+      });
+    }
+    return base;
+  };
+
+  it('reads few rows per narrow range when one file holds many symbols', () => {
+    // 2,000 sibling functions inside one class spanning the file, one
+    // single-line range on each (#4277 review). The slice-and-filter scan read
+    // endLine of every row starting at or before each range: about 2,085,000
+    // reads here, against about 82,000 for the segment-tree walk.
+    const count = 2000;
+    const counter = { n: 0 };
+    const rows = [
+      countingRow('Class:src/a.ts:Big', 0, count * 3, counter),
+      ...Array.from({ length: count }, (_, i) =>
+        countingRow(`Function:src/a.ts:f${i}`, i * 3 + 1, i * 3 + 2, counter),
+      ),
+    ];
+    const ranges = Array.from({ length: count }, (_, i) => range(i, file, i * 3 + 2, i * 3 + 2));
+    const { symbols, unmatched } = matchRangesToSymbols(ranges, resolved, rows);
+    expect(unmatched).toHaveLength(0);
+    expect(symbols).toHaveLength(count);
+    expect(symbols.every((s) => s.parents.length === 1 && s.matchedRanges.length === 1)).toBe(true);
+    expect(counter.n).toBeLessThan(count * 60);
+  });
+
+  it('agrees with the slice-and-filter scan on random multi-range requests', () => {
+    // The overlap scan as it was before the segment tree (slice, then filter),
+    // with the own-lines rule written out pairwise, accumulated per symbol.
+    type Entry = { ranges: number[][]; parents: Set<string> };
+    const ownsALine = (x: SymbolRow, overlapping: SymbolRow[], lo: number, hi: number) => {
+      for (let line = Math.max(lo, x.startLine); line <= Math.min(hi, x.endLine); line++)
+        if (!overlapping.some((o) => inside(o, x) && o.startLine <= line && o.endLine >= line))
+          return true;
+      return false;
+    };
+    const record = (
+      entries: Map<string, Entry>,
+      x: SymbolRow,
+      overlapping: SymbolRow[],
+      r: number[],
+    ) => {
+      const [index, lo, hi] = r;
+      const entry = entries.get(x.id) ?? { ranges: [], parents: new Set<string>() };
+      entry.ranges.push([index, Math.min(hi, x.endLine) - Math.max(lo, x.startLine) + 1]);
+      for (const o of overlapping) if (inside(x, o)) entry.parents.add(o.id);
+      entries.set(x.id, entry);
+    };
+    const reference = (rows: SymbolRow[], ranges: RangeRequest[]) => {
+      const sorted = [...rows].sort(
+        (a, b) =>
+          a.startLine - b.startLine || b.endLine - a.endLine || compareCodeUnits(a.id, b.id),
+      );
+      const entries = new Map<string, Entry>();
+      const unmatched: number[] = [];
+      for (const r of ranges) {
+        const lo = r.startLine - 1;
+        const hi = r.endLine - 1;
+        const hits = sorted.slice(0, sorted.filter((x) => x.startLine <= hi).length);
+        const overlapping = hits.filter((x) => x.endLine >= lo);
+        if (overlapping.length === 0) unmatched.push(r.index);
+        for (const x of overlapping)
+          if (ownsALine(x, overlapping, lo, hi)) record(entries, x, overlapping, [r.index, lo, hi]);
+      }
+      return {
+        unmatched,
+        symbols: summarize(
+          [...entries].map(([id, e]) => [id, e.ranges, [...e.parents].sort(compareCodeUnits)]),
+        ),
+      };
+    };
+    let seed = 11;
+    const next = (n: number) => ((seed = (seed * 1103515245 + 12345) % 2 ** 31), seed % n);
+    for (let trial = 0; trial < 200; trial++) {
+      const rows = Array.from({ length: 1 + next(25) }, (_, i) => {
+        const start = next(40);
+        return row(`Function:src/a.ts:s${i}`, file, start, start + next(15));
+      });
+      const ranges = Array.from({ length: 1 + next(8) }, (_, i) => {
+        const lo = 1 + next(50);
+        return range(i, file, lo, lo + next(12));
+      });
+      // A duplicate of the first range and one covering the whole file.
+      ranges.push(
+        range(ranges.length, file, ranges[0].startLine, ranges[0].endLine),
+        range(ranges.length + 1, file, 1, 60),
+      );
+      const actual = matchRangesToSymbols(ranges, resolved, rows);
+      const expected = reference(rows, ranges);
+      expect(actual.unmatched.map((u) => u.index)).toEqual(expected.unmatched);
+      expect(
+        summarize(
+          actual.symbols.map((s) => [
+            s.id,
+            s.matchedRanges.map((m) => [m.index, m.overlapLines]),
+            s.parents.map((p) => p.id).sort(compareCodeUnits),
+          ]),
+        ),
+      ).toEqual(expected.symbols);
+    }
+  });
+
   it('agrees with the own-lines definition on random spans', () => {
     // The definition, written out pairwise.
-    const inside = (a: SymbolRow, b: SymbolRow) =>
-      a.startLine >= b.startLine &&
-      a.endLine <= b.endLine &&
-      (a.startLine > b.startLine || a.endLine < b.endLine);
     const reference = (rows: SymbolRow[], lo: number, hi: number) => {
       const hits = rows.filter((r) => r.startLine <= hi && r.endLine >= lo);
       return hits
