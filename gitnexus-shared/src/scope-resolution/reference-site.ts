@@ -143,6 +143,8 @@ export interface ReferenceSite {
    * functions (#2437). Only set for `kind === 'value-ref'`.
    */
   readonly propertyKey?: string;
+  /** RHS of the immediately preceding member assignment for a direct JS/TS call. */
+  readonly precedingMemberWrite?: Range;
   /**
    * Object a `value-ref` site is assigned onto, when the source names it
    * (`api.getUser = getUser` → `{ name: 'api' }`). Property dispatch then
