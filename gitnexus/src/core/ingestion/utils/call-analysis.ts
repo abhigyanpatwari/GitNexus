@@ -906,8 +906,9 @@ export function extractMixedChain(
     } else if (subscriptCall || SUBSCRIPT_NODE_TYPES.has(current.type)) {
       // An index step carries no operand, so it reads as ONE element. Where the
       // provider can tell, a subscript it cannot prove selects one (a range, a
-      // named key) mints no chain: the call stays unresolved rather than
-      // folding a slice or a property as the element.
+      // named key) ends the walk here; the capture layer then mints the chain
+      // marked unusable for typing, so the call is a recorded unresolved
+      // receiver rather than folding a slice or a property as the element.
       if (isElementIndex !== undefined && !isElementIndex(current)) return undefined;
       // Name-free: a subscript key is a VALUE, not an identifier the resolver
       // could look up, so there is no member name to record.

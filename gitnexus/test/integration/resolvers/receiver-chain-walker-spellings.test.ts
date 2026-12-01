@@ -439,12 +439,12 @@ func labeledIndexElement(repos: [User]) {
       },
       {
         // A dictionary subscript is keyed and yields an optional. The string operand
-        // proves no element, so no chain is minted and nothing is recorded.
+        // proves no element, so the chain is minted untypeable and the drop recorded.
         language: 'swift',
         source: 'dictionaryValue',
         member: 'save',
         targets: [],
-        drops: [],
+        drops: ['main.swift:34'],
       },
       {
         // One index into `[[User]]` is `[User]`, which declares no `save`.
@@ -457,7 +457,7 @@ func labeledIndexElement(repos: [User]) {
       {
         // A range subscript yields an `ArraySlice`, whose `first` is a `User?`.
         // `User` also declares `first: Address`, so reading the range as the
-        // element would emit a wrong `Address.save`; it mints no chain instead.
+        // element would emit a wrong `Address.save`; its chain is minted untypeable.
         language: 'swift',
         source: 'rangeIndexElement',
         member: 'save',
@@ -475,12 +475,12 @@ func labeledIndexElement(repos: [User]) {
       },
       {
         // The deliberate cost of that rule: a non-literal operand is ambiguous
-        // without its type, so `repos[i]` mints no chain and stays unresolved.
+        // without its type, so `repos[i]` stays a recorded unresolved receiver.
         language: 'swift',
         source: 'variableIndexElement',
         member: 'save',
         targets: [],
-        drops: [],
+        drops: ['main.swift:53'],
       },
       {
         // A labeled subscript is a user-defined overload (here it returns an
@@ -489,7 +489,7 @@ func labeledIndexElement(repos: [User]) {
         source: 'labeledIndexElement',
         member: 'save',
         targets: [],
-        drops: [],
+        drops: ['main.swift:61'],
       },
     ],
   },

@@ -62,10 +62,18 @@ export function synthesizeReceiverChainCapture(
   if (grouped['@reference.receiver-chain'] !== undefined) return;
   if (!isReceiverMatch(grouped)) return;
 
-  const extracted = extractMixedChain(receiverNode, literalIndexName, isElementIndex);
+  let extracted = extractMixedChain(receiverNode, literalIndexName, isElementIndex);
+  // A subscript the provider cannot prove selects one element still mints the
+  // chain, marked unusable for typing, so the call stays visible as an
+  // unresolved receiver instead of vanishing. Only that refusal differs between
+  // the two walks.
+  const untypeable = extracted === undefined && isElementIndex !== undefined;
+  if (untypeable) extracted = extractMixedChain(receiverNode, literalIndexName);
   if (extracted === undefined || extracted.baseReceiverName === undefined) return;
 
-  const encoded = encodeReceiverChain(extracted.baseReceiverName, extracted.chain);
+  const encoded = encodeReceiverChain(extracted.baseReceiverName, extracted.chain, {
+    truncated: untypeable,
+  });
   if (encoded === undefined) return;
 
   grouped['@reference.receiver-chain'] = syntheticCapture(
