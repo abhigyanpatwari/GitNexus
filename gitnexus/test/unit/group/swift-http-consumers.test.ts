@@ -284,11 +284,31 @@ struct B { let client: ImageCache }
   });
 
   it('treats Session as a client only in a file that imports Alamofire', () => {
-    const prelude = 'final class Session {}\nlet session = Session()\n';
-    expect(scan('session.request("/v1/items", method: .post)', prelude)).toEqual([]);
+    const call = 'session.request("/v1/items", method: .post)';
+    expect(scan(call, 'final class Session {}\nlet session = Session()\n')).toEqual([]);
+    expect(scan(call, 'import Alamofire\nlet session = Session()\n')).toEqual([
+      { method: 'POST', path: '/v1/items', framework: 'swift-request' },
+    ]);
+    // A file's own Session shadows Alamofire's even when the module is imported.
     expect(
-      scan('session.request("/v1/items", method: .post)', `import Alamofire\n${prelude}`),
-    ).toEqual([{ method: 'POST', path: '/v1/items', framework: 'swift-request' }]);
+      scan(call, 'import Alamofire\nfinal class Session {}\nlet session = Session()\n'),
+    ).toEqual([]);
+  });
+
+  it('treats AF as Alamofire only when imported and not shadowed by the file', () => {
+    const call = 'AF.request("/v1/items")\nAlamofire.AF.request("/v2/items")';
+    expect(scan(call, '')).toEqual([]);
+    expect(scan(call, 'import Alamofire\n')).toEqual([
+      { method: 'GET', path: '/v1/items', framework: 'swift-request' },
+      { method: 'GET', path: '/v2/items', framework: 'swift-request' },
+    ]);
+    // Its own AF type or binding shadows the bare name, not the qualified one.
+    expect(scan(call, 'import Alamofire\nenum AF {}\n')).toEqual([
+      { method: 'GET', path: '/v2/items', framework: 'swift-request' },
+    ]);
+    expect(scan(call, 'import Alamofire\nlet AF = Recorder()\n')).toEqual([
+      { method: 'GET', path: '/v2/items', framework: 'swift-request' },
+    ]);
   });
 
   it('ignores calls whose literal is not a URL path, and non-literal paths', () => {

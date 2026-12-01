@@ -43,7 +43,8 @@ import type { HttpDetection, HttpLanguagePlugin } from './types.js';
  * Every emitted consumer becomes an exact cross-link, so `get`/`post`/
  * `request` count only when the RECEIVER is identified as an HTTP client,
  * never from its name (`apiCache.get("/api/users")` is a cache):
- *   - Alamofire's `AF`, or `Session` in a file that imports Alamofire;
+ *   - Alamofire's `AF` / `Session`, only in a file that imports Alamofire
+ *     and does not declare (or, for `AF`, bind) its own type of that name;
  *   - a client type: a type declared in the repo (class / struct / enum /
  *     actor, or an extension of it) whose body uses `URLSession`,
  *     `URLRequest` or Alamofire, plus repo protocols such a type conforms
@@ -137,7 +138,10 @@ function clientTypes(facts: ClientFacts): Set<string> {
 
 /** `Kit.APIClient<T>?` → `APIClient`. */
 function typeName(node: Parser.SyntaxNode | null | undefined): string | null {
-  const bare = node?.text.replace(/<[\s\S]*$/, '').replace(/[?!\s]/g, '');
+  const text = node?.text;
+  if (!text) return null;
+  const generic = text.indexOf('<');
+  const bare = (generic >= 0 ? text.slice(0, generic) : text).replace(/[?!\s]/g, '');
   return bare ? (bare.split('.').pop() ?? null) : null;
 }
 
@@ -185,7 +189,10 @@ function fileBindings(root: Parser.SyntaxNode): Map<string, Set<string>> {
   const bind = (name: string | undefined, type: string | null) => {
     if (!name || !type) return;
     let types = out.get(name);
-    if (!types) out.set(name, (types = new Set()));
+    if (!types) {
+      types = new Set();
+      out.set(name, types);
+    }
     types.add(type);
   };
   for (const n of root.descendantsOfType(['property_declaration', 'parameter'])) {
@@ -205,6 +212,17 @@ function fileBindings(root: Parser.SyntaxNode): Map<string, Set<string>> {
   return out;
 }
 
+/** Types this file declares itself (not extensions, which add to an existing type). */
+function declaredTypeNames(root: Parser.SyntaxNode): Set<string> {
+  const names = new Set<string>();
+  for (const decl of root.descendantsOfType(['class_declaration', 'protocol_declaration'])) {
+    if (decl.childForFieldName('declaration_kind')?.text === 'extension') continue;
+    const name = typeName(decl.childForFieldName('name'));
+    if (name) names.add(name);
+  }
+  return names;
+}
+
 function importsAlamofire(root: Parser.SyntaxNode): boolean {
   return root.namedChildren.some(
     (n) => n.type === 'import_declaration' && /\bAlamofire\b/.test(n.text),
@@ -214,11 +232,18 @@ function importsAlamofire(root: Parser.SyntaxNode): boolean {
 interface ReceiverScope {
   types: Set<string>;
   bindings: Map<string, Set<string>>;
+  /** The file imports Alamofire. */
+  alamofire: boolean;
+  /** The file declares or binds its own `AF`, which shadows Alamofire's. */
+  ownsAF: boolean;
 }
 
 function isClientReceiver(receiver: string, scope: ReceiverScope): boolean {
   const r = receiver.replace(/[?!\s]/g, '').replace(/^self\./, '');
-  if (ALAMOFIRE_RECEIVERS.has(r)) return true;
+  // Alamofire's global session only where the module is imported and `AF`
+  // is not the file's own type or binding: the name alone proves nothing.
+  if (r === 'Alamofire.AF') return scope.alamofire;
+  if (r === 'AF') return scope.alamofire && !scope.ownsAF;
   // Static use of a client type: `APIClient.get`, `APIClient.shared.get`.
   if (scope.types.has(r.split('.')[0])) return true;
   // Instance chains (`vm.client.get`) need data flow; only a bound name resolves.
@@ -422,8 +447,13 @@ export const SWIFT_HTTP_PLUGIN: HttpLanguagePlugin | null =
           if (repoContext) mergeFacts(facts, repoContext as ClientFacts);
           collectClientFacts(tree.rootNode, facts);
           const types = clientTypes(facts);
-          if (importsAlamofire(tree.rootNode)) types.add('Session');
-          const scope: ReceiverScope = { types, bindings: fileBindings(tree.rootNode) };
+          const bindings = fileBindings(tree.rootNode);
+          const declared = declaredTypeNames(tree.rootNode);
+          const owns = (name: string) => bindings.has(name) || declared.has(name);
+          const alamofire = importsAlamofire(tree.rootNode);
+          // Alamofire's `Session`, unless the file declares its own.
+          if (alamofire && !declared.has('Session')) types.add('Session');
+          const scope: ReceiverScope = { types, bindings, alamofire, ownsAF: owns('AF') };
           const out: HttpDetection[] = [];
           for (const match of runCompiledPatterns(CALL_PATTERNS, tree)) {
             const detection = detectCall(match.captures, scope);
