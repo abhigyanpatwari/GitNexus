@@ -19,6 +19,7 @@ import {
   csharpTupleTypeOperands,
   csharpOverrideTypeNeedsScope,
   csharpFrameworkTypeNeedsScope,
+  isCsharpQualifiedConstructorTarget,
   populateCsharpNamespacePrefixes,
 } from './qualified-type-names.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
@@ -116,6 +117,7 @@ const csharpScopeResolver: ScopeResolver = {
   arityCompatibility: (callsite, def) => csharpArityCompatibility(def, callsite),
 
   qualifiedHeritageTypePattern: csharpQualifiedHeritageTypePattern,
+  isQualifiedConstructorTargetPlausible: isCsharpQualifiedConstructorTarget,
   heritageTypeOperands: csharpTupleTypeOperands,
   needsScopedOverrideType: csharpOverrideTypeNeedsScope,
   needsHeritageTypeNormalization: (type) =>

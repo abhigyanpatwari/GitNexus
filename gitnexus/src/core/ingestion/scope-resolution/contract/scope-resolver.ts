@@ -1150,6 +1150,17 @@ export interface ScopeResolver {
   }) => boolean;
 
   /**
+   * A qualified constructor (`new Ns.Type()`) can bind to a type found by its
+   * simple name when the qualified lookup misses. Return `false` when the
+   * written qualifier cannot name `candidate`, so no edge is emitted.
+   */
+  readonly isQualifiedConstructorTargetPlausible?: (ctx: {
+    readonly callerParsed: ParsedFile;
+    readonly rawQualifiedName: string;
+    readonly candidate: SymbolDefinition;
+  }) => boolean;
+
+  /**
    * In this language every `Method` belongs to a class instance, so a
    * FREE (receiver-less) call may resolve to a `Method` only when the
    * caller's enclosing class chain — the class itself plus its MRO —

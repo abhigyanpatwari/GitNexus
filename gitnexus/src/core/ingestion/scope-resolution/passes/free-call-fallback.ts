@@ -88,6 +88,7 @@ export function emitFreeCallFallback(
     /** Per-language veto on a name guess — see
      *  `ScopeResolver.isGlobalNameFallbackPlausible`. */
     readonly isGlobalNameFallbackPlausible?: ScopeResolver['isGlobalNameFallbackPlausible'];
+    readonly isQualifiedConstructorTargetPlausible?: ScopeResolver['isQualifiedConstructorTargetPlausible'];
     readonly resolutionConfig?: unknown;
     /** Raw source lookup handed to `isGlobalNameFallbackPlausible` (optional). */
     readonly sourceTextOf?: (filePath: string) => string | undefined;
@@ -437,6 +438,23 @@ export function emitFreeCallFallback(
             fnDefFromGlobalNameFallback = true;
             globalFallbackVetoTarget = classDef;
           }
+        }
+        if (
+          classDef !== undefined &&
+          site.rawQualifiedName !== undefined &&
+          options.isQualifiedConstructorTargetPlausible?.({
+            callerParsed: parsed,
+            rawQualifiedName: site.rawQualifiedName,
+            candidate: classDef,
+          }) === false
+        ) {
+          options.recordSourceBinding?.(site, {
+            status: 'blocked',
+            targetDefIds: [],
+            basis: 'qualified-constructor',
+          });
+          handledSites.add(siteKey(parsed.filePath, site));
+          continue;
         }
         if (classDef !== undefined && classDef.type !== 'Interface') {
           writtenDefinition = classDef;

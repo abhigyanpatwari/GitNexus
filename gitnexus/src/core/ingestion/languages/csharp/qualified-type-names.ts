@@ -161,3 +161,31 @@ export function csharpOverrideTypeNeedsScope(type: string): boolean {
   });
   return shape !== undefined && localName;
 }
+
+// `new UnityEngine.Rect()` cannot reach TrackerPro.Rect just because the file has
+// `using TrackerPro;` — the written path has to end the candidate's full name.
+export const isCsharpQualifiedConstructorTarget: NonNullable<
+  ScopeResolver['isQualifiedConstructorTargetPlausible']
+> = ({ callerParsed, rawQualifiedName, candidate }) => {
+  let written = rawQualifiedName.replace(/[\s@]/g, '').replace(/^global::/, '');
+  while (written.includes('<')) {
+    const stripped = written.replace(/<[^<>]*>/g, '');
+    if (stripped === written) break;
+    written = stripped;
+  }
+  if (written.includes('::')) return true;
+  const [head, ...rest] = written.split('.');
+  if (rest.length === 0) return true;
+  let path = written;
+  for (const imp of callerParsed.parsedImports) {
+    if (imp.kind === 'alias' && imp.localName === head) {
+      path = [imp.targetRaw.replace(/^global::/, ''), ...rest].join('.');
+      break;
+    }
+  }
+  const qn = candidate.qualifiedName;
+  if (qn === undefined) return true;
+  const prefix = candidate.namespacePrefix;
+  const full = prefix && !qn.startsWith(`${prefix}.`) ? `${prefix}.${qn}` : qn;
+  return full === path || full.endsWith(`.${path}`);
+};
