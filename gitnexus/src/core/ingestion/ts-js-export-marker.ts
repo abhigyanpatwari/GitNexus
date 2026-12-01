@@ -117,7 +117,13 @@ function variableDeclarationBinds(node: SyntaxNode, name: string): boolean {
   );
 }
 
-/** Does `scope` itself bind `name`: its own expression name, a parameter, a loop variable? */
+/** `for (let x of …)` binds a new `x`; `for (x of …)` and `for (var x of …)` write the enclosing one. */
+function loopDeclaresBlockBinding(loop: SyntaxNode): boolean {
+  const kind = loop.childForFieldName('kind');
+  return kind !== null && kind.type !== 'var';
+}
+
+/** Does `scope` itself bind `name`: its own expression name, a parameter, a `let` loop variable? */
 function scopeHeaderBinds(scope: SyntaxNode, name: string): boolean {
   if (
     ['function_expression', 'generator_function', 'class'].includes(scope.type) &&
@@ -130,14 +136,49 @@ function scopeHeaderBinds(scope: SyntaxNode, name: string): boolean {
   )
     return true;
   if (scope.type === 'for_in_statement' || scope.type === 'for_of_statement')
-    return bindsReceiver(scope.childForFieldName('left'), name);
+    return loopDeclaresBlockBinding(scope) && bindsReceiver(scope.childForFieldName('left'), name);
   if (scope.type !== 'for_statement') return false;
   const initializer = scope.childForFieldName('initializer');
-  return initializer !== null && variableDeclarationBinds(initializer, name);
+  return initializer?.type === 'lexical_declaration' && variableDeclarationBinds(initializer, name);
 }
 
-/** Does a statement directly inside a block or the program declare `name`? */
-function statementDeclares(statement: SyntaxNode, name: string): boolean {
+/** Owners of a body a `var` is hoisted to; any other block leaves it to the enclosing one. */
+const VAR_SCOPE_OWNERS: ReadonlySet<string> = new Set([
+  'function_declaration',
+  'generator_function_declaration',
+  'function_expression',
+  'generator_function',
+  'arrow_function',
+  'method_definition',
+  'class_static_block',
+  'internal_module',
+]);
+
+/**
+ * Does `statement` hold a `var` binding `name` outside nested functions:
+ * `var name`, `if (x) var name`, `{ var name }`, `for (var name of …)`?
+ */
+function hoistedVarDeclares(statement: SyntaxNode, name: string): boolean {
+  if (statement.type === 'variable_declaration') return variableDeclarationBinds(statement, name);
+  if (
+    statement.type === 'for_in_statement' &&
+    statement.childForFieldName('kind')?.type === 'var' &&
+    bindsReceiver(statement.childForFieldName('left'), name)
+  )
+    return true;
+  // The control flow a top-level `this` export is read through: none starts a function.
+  return (
+    TOP_LEVEL_THIS_WALK.has(statement.type) &&
+    statement.namedChildren.some((child) => hoistedVarDeclares(child, name))
+  );
+}
+
+/**
+ * Does a statement directly inside a block or the program declare `name`? A
+ * `var` binds in the program or function body it is hoisted to (`varScope`),
+ * never in a nested block.
+ */
+function statementDeclares(statement: SyntaxNode, name: string, varScope: boolean): boolean {
   const declaration =
     statement.type === 'export_statement' ? statement.childForFieldName('declaration') : statement;
   if (declaration === null) return false;
@@ -146,8 +187,9 @@ function statementDeclares(statement: SyntaxNode, name: string): boolean {
       (child) => child.type === 'import_clause' && bindsReceiver(child, name),
     );
   }
+  if (varScope && hoistedVarDeclares(declaration, name)) return true;
   return (
-    variableDeclarationBinds(declaration, name) ||
+    (declaration.type === 'lexical_declaration' && variableDeclarationBinds(declaration, name)) ||
     (['function_declaration', 'generator_function_declaration', 'class_declaration'].includes(
       declaration.type,
     ) &&
@@ -164,10 +206,9 @@ function isExportReceiverShadowed(node: SyntaxNode, name: string, belowProgram =
   for (let scope = node.parent; scope !== null; scope = scope.parent) {
     if (belowProgram && scope.type === 'program') return false;
     if (scopeHeaderBinds(scope, name)) return true;
-    if (
-      (scope.type === 'program' || scope.type === 'statement_block') &&
-      scope.namedChildren.some((statement) => statementDeclares(statement, name))
-    )
+    if (scope.type !== 'program' && scope.type !== 'statement_block') continue;
+    const varScope = scope.type === 'program' || VAR_SCOPE_OWNERS.has(scope.parent?.type ?? '');
+    if (scope.namedChildren.some((statement) => statementDeclares(statement, name, varScope)))
       return true;
   }
   return false;
@@ -193,10 +234,10 @@ function writeTargets(root: SyntaxNode): [write: SyntaxNode, target: SyntaxNode 
     ...root.descendantsOfType('assignment_expression').map(targetOf('left')),
     ...root.descendantsOfType('augmented_assignment_expression').map(targetOf('left')),
     ...root.descendantsOfType('update_expression').map(targetOf('argument')),
-    // `for (x of …)` writes x; `for (const x of …)` declares a new one.
+    // `for (x of …)` and `for (var x of …)` write x; `for (const x of …)` declares a new one.
     ...root
       .descendantsOfType('for_in_statement')
-      .filter((loop) => loop.childForFieldName('kind') === null)
+      .filter((loop) => !loopDeclaresBlockBinding(loop))
       .map(targetOf('left')),
   ];
 }

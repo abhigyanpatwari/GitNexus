@@ -1014,6 +1014,8 @@ describe('JavaScript parenthesized callable initializers', () => {
 export const paren = (() => helper());
 export const hoc = (wrap(() => helper()));
 export const mapped = (xs.map(() => helper()));
+export const escapedHoc = (wr\\u0061p(() => helper()));
+export const escapedTimer = (set\\u0054imeout(() => helper(), 0));
 `,
     'use.js':
       "import { paren, hoc } from './lib';\nexport function useAll() { return paren() + hoc(); }\n",
@@ -1038,11 +1040,13 @@ export const mapped = (xs.map(() => helper()));
   it('declares each parenthesized initializer as one Function node, with no Const twin', () => {
     const functions = getNodesByLabel(result(), 'Function');
     const consts = getNodesByLabel(result(), 'Const');
-    for (const name of ['paren', 'hoc']) {
+    for (const name of ['paren', 'hoc', 'escapedHoc']) {
       expect(functions, name).toContain(name);
       expect(consts, name).not.toContain(name);
     }
     expect(functions).not.toContain('mapped');
+    expect(functions).not.toContain('escapedTimer');
+    expect(consts).toContain('escapedTimer');
   });
 });
 

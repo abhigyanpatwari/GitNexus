@@ -1919,6 +1919,8 @@ export const outer = ((() => helper()) as () => number);
 export const outerHoc = (wrap(() => helper()) satisfies () => number);
 export const mapped = (xs.map((x: number) => helper())) as number[];
 export const nested = (memo(forwardRef(() => helper())));
+export const escapedHoc = (wr\\u0061p(() => helper()));
+export const escapedTimer = (set\\u0054imeout(() => helper(), 0));
 const local = (() => helper()) satisfies () => number;
 export function useLocal() { return local(); }
 declare const xs: number[];
@@ -1951,12 +1953,23 @@ export function useAll() { return paren() + asserted(1) + satisfied() + hoc() + 
   it('declares each wrapped initializer as one Function node, with no Const twin', () => {
     const functions = getNodesByLabel(result(), 'Function');
     const consts = getNodesByLabel(result(), 'Const');
-    for (const name of ['paren', 'asserted', 'satisfied', 'hoc', 'outer', 'outerHoc', 'local']) {
+    for (const name of [
+      'paren',
+      'asserted',
+      'satisfied',
+      'hoc',
+      'outer',
+      'outerHoc',
+      'local',
+      'escapedHoc',
+    ]) {
       expect(functions, name).toContain(name);
       expect(consts, name).not.toContain(name);
     }
     expect(functions).not.toContain('mapped');
     expect(functions).not.toContain('nested');
+    expect(functions).not.toContain('escapedTimer');
+    expect(consts).toContain('escapedTimer');
   });
 
   it('keeps array-method results and nested HOCs as values, as without the wrapper', () => {

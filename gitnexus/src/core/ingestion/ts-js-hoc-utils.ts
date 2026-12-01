@@ -249,13 +249,12 @@ export function wrappedCallableDeclarationQueries(
     {
       // Timer callees return a handle, not a component: `setTimeout(() => …)`
       // is not a Function, so the wrapped form must not become one either.
-      // `#not-eq?` compares the raw spelling, so a callee with an escape
-      // (`setTimeout`) is not matched at all.
+      // `#not-eq?` compares the raw spelling; an escaped one is a registration
+      // handle (`registrationGlobal` decodes it), dropped as in the bare form.
       value: `(call_expression function: (identifier) @wrap.callee arguments: (arguments ${fn}))`,
-      predicate: [
-        String.raw`(#not-match? @wrap.callee "\\\\")`,
-        ...DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST.map((name) => `(#not-eq? @wrap.callee "${name}")`),
-      ].join(' '),
+      predicate: DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST.map(
+        (name) => `(#not-eq? @wrap.callee "${name}")`,
+      ).join(' '),
     },
     {
       value: `(call_expression function: (member_expression property: (property_identifier) @callee) arguments: (arguments ${fn}))`,

@@ -232,6 +232,7 @@ describe('@declaration.is-exported (JavaScript emitter)', () => {
     "const wrapper = exports => { exports['alpha'] = 1; };",
     'function wrapper() { const module = {}; module.exports = {}; }',
     'function wrapper() { { module.exports = {}; let module; } }',
+    'function wrapper() { if (ready) var module = {}; module.exports = {}; }',
     'function wrapper({ receiver: module }) { module.exports = {}; }',
     'const module = {}; module.exports = { alpha() {} };',
     "import module from './other'; module.exports = {};",
@@ -588,6 +589,24 @@ describe('@declaration.is-default-export (#3956)', () => {
     }
   });
 
+  it('exports nothing through a top-level var a loop or block rewrites (#4151 review)', () => {
+    for (const [emit, file] of BOTH_EMITTERS) {
+      const src = (write: string) =>
+        `function Bar() {}\nfunction Baz() {}\nvar Card = memo(Bar);\n${write}\nexport default memo(Card);`;
+      for (const write of [
+        'for (var Card of [Baz]);',
+        'for (var Card in { Baz });',
+        '{ for (var Card of [Baz]); }',
+        'if (Baz) { var Card; Card = memo(Baz); }',
+        'for (var i = 0, Card; i < 1; i++) Card = memo(Baz);',
+      ])
+        expect(defaultExports(emit, src(write), file), write).toEqual([]);
+      // A `let` / `const` loop declares a new binding.
+      for (const write of ['for (const Card of [Baz]);', 'for (let Card in { Baz });'])
+        expect(defaultExports(emit, src(write), file), write).toEqual(['Bar']);
+    }
+  });
+
   it('keeps a wrapped default when only a nested binding of the same name is written (#323 review)', () => {
     for (const [emit, file] of BOTH_EMITTERS) {
       for (const nested of [
@@ -604,6 +623,10 @@ describe('@declaration.is-default-export (#3956)', () => {
         'function inner() { function \\u0043ard() {} Card = 1; }',
         'const inner = function \\u0043ard() { Card = 1; };',
         'function make() { return class \\u{43}ard { m() { Card = 1; } }; }',
+        // A `var` binds in its whole function, also from inside control flow (#4151 review).
+        'function inner(flag) { if (flag) var Card; Card = 1; }',
+        'function inner() { { var Card; } Card = 1; }',
+        'function inner() { for (var Card of []); Card = 1; }',
       ]) {
         const src = `function Card() {}\n${nested}\nexport default memo(Card);`;
         expect(defaultExports(emit, src, file), nested).toEqual(['Card']);
@@ -632,7 +655,7 @@ describe('@declaration.is-default-export (#3956)', () => {
     }
   });
 
-  it('does not declare a parenthesized call with an escaped callee as a function (#323 review)', () => {
+  it('declares a parenthesized escaped callee a function unless it is a timer (#4151 review)', () => {
     for (const [emit, file] of BOTH_EMITTERS) {
       const fnNames = (src: string) =>
         emit(src, file)
@@ -640,6 +663,8 @@ describe('@declaration.is-default-export (#3956)', () => {
           .map((m) => m['@declaration.name']?.text);
       expect(fnNames('const t = (set\\u0054imeout(() => 1, 100));')).not.toContain('t');
       expect(fnNames('const t = (set\\u{54}imeout(() => 1, 100));')).not.toContain('t');
+      expect(fnNames('const t = (globalThis.setTimeout(() => 1, 100));')).not.toContain('t');
+      expect(fnNames('const F = (wr\\u0061p(() => 1));')).toContain('F');
     }
   });
 
