@@ -2113,6 +2113,12 @@ export function runScopeResolution(
   // propagation. `graph.addRelationship` remains first-write-wins, so precise
   // edges already emitted for a site retain ownership.
   const handledPropertyCalls = new Set<string>();
+  const recordHandledPropertyCall = deferredIndirectSites.size
+    ? (filePath: string, site: ReferenceSite) => {
+        const key = callableFlowSiteKey(filePath, site.atRange);
+        if (deferredIndirectSites.has(key)) handledPropertyCalls.add(key);
+      }
+    : undefined;
   const propertyDispatch = callableFlowOnly
     ? {
         usesEmitted: 0,
@@ -2138,12 +2144,7 @@ export function runScopeResolution(
           moduleFileExists: (filePath) => indexes.moduleScopes.get(filePath) !== undefined,
         },
         recordSourceBinding,
-        deferredIndirectSites.size
-          ? (filePath, site) => {
-              const key = callableFlowSiteKey(filePath, site.atRange);
-              if (deferredIndirectSites.has(key)) handledPropertyCalls.add(key);
-            }
-          : undefined,
+        recordHandledPropertyCall,
       );
   if (propertyDispatch.skippedKeys > 0) {
     // Never drop dispatch coverage silently: a hook table larger than the
