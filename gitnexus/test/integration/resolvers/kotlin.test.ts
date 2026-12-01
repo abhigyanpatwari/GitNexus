@@ -3439,6 +3439,7 @@ fun fixedNominal(required: Int, done: RemoteRunner) = done.run()
 fun fixedAny(required: Int, done: Any) = done
 fun fixedExternal(required: Int, done: java.lang.Runnable) = done.run()
 fun fixedPayload(required: Int, done: Payload) = done
+fun externalTail(vararg values: Int, label: String, done: java.lang.Runnable) = done.run()
 fun optionalNumber(vararg values: Int, tail: Int = 0) = tail
 fun optionalCallback(vararg values: Int, done: () -> Int = { 0 }) = done()
 fun optionalSam(vararg values: Int, done: Runner = Runner { 0 }) = done.run()
@@ -3491,6 +3492,9 @@ fun fixedDirectLambda() = fixedCallback(1) { 2 }
 fun fixedSamLambda() = fixedNominal(1) { 2 }
 fun fixedAnyLambda() = fixedAny(1) { 2 }
 fun fixedExternalLambda() = fixedExternal(1) {}
+fun externalLambda(xs: IntArray) = externalTail(*xs, label = "ok") {}
+fun externalMissing(xs: IntArray) = externalTail(*xs, "wrong") {}
+fun externalDuplicate(xs: IntArray) = externalTail(*xs, label = "ok", done = Runnable {}) {}
 fun invalidFixedPayload() = fixedPayload(1) {}
 fun invalidDuplicateFixed() = fixedCallback(1, done = { 2 }) { 3 }
 fun badOptionalTail(xs: IntArray) = optionalNumber(*xs) { 1 }
@@ -3573,6 +3577,7 @@ fun aliasOne() = Factory(2)`,
       ['bothSupplied', 'twoTails'],
       ['chooseCallable', 'pickTail'],
       ['defaultAllowsExtra', 'defaultTail'],
+      ['externalLambda', 'externalTail'],
       ['fixedAnyLambda', 'fixedAny'],
       ['fixedDirectLambda', 'fixedCallback'],
       ['fixedExternalLambda', 'fixedExternal'],
