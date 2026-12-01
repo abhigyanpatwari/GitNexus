@@ -211,7 +211,8 @@ function nestProject(
       new Map(nestFiles.map((file) => [file.filePath, file.facts])),
       resolveImportTargets,
     );
-    nestProjects.set(files, (project = { files: nestFiles, lookup }));
+    project = { files: nestFiles, lookup };
+    nestProjects.set(files, project);
   }
   return project;
 }

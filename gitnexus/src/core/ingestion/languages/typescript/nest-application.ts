@@ -100,6 +100,30 @@ function arrowResult(node: Node | undefined): Node | undefined {
   return body?.type === 'identifier' ? body : undefined;
 }
 
+/** The registration of module paths, `RouterModule.register(…)`, as a list element. */
+const MODULE_PATHS = Symbol('module paths');
+
+/**
+ * What one element of a `@Module()` list stands for: the identifier of a
+ * class, the registration of module paths, or nothing this file can read.
+ */
+function listedElement(
+  element: Node,
+  scope: NestFileScope,
+): Node | typeof MODULE_PATHS | undefined {
+  if (element.type === 'identifier') return element;
+  if (element.type !== 'call_expression') return undefined;
+  const callee = element.childForFieldName('function');
+  if (isExport(scope, callee, NEST_COMMON, 'forwardRef')) {
+    const args = element.childForFieldName('arguments');
+    return arrowResult(args ? parts(args)[0] : undefined);
+  }
+  const registersPaths =
+    callee?.type === 'member_expression' &&
+    isExport(scope, callee.childForFieldName('object'), NEST_CORE, 'RouterModule');
+  return registersPaths ? MODULE_PATHS : undefined;
+}
+
 /**
  * The classes one array of `@Module()` names, and whether it registers module
  * paths. An element that is not a plain class name is skipped: it hides the
@@ -111,20 +135,9 @@ function listedClasses(list: Node | undefined, scope: NestFileScope) {
   let routed = false;
   if (list?.type !== 'array') return { refs, routed };
   for (const element of parts(list)) {
-    let named: Node | undefined = element.type === 'identifier' ? element : undefined;
-    if (element.type === 'call_expression') {
-      const callee = element.childForFieldName('function');
-      const args = element.childForFieldName('arguments');
-      if (isExport(scope, callee, NEST_COMMON, 'forwardRef')) {
-        named = arrowResult(args ? parts(args)[0] : undefined);
-      } else if (
-        callee?.type === 'member_expression' &&
-        isExport(scope, callee.childForFieldName('object'), NEST_CORE, 'RouterModule')
-      ) {
-        routed = true;
-      }
-    }
-    const ref = named && scope.classRef(named.text);
+    const listed = listedElement(element, scope);
+    if (listed === MODULE_PATHS) routed = true;
+    const ref = listed && listed !== MODULE_PATHS ? scope.classRef(listed.text) : undefined;
     if (ref) refs.push(ref);
   }
   return { refs, routed };
@@ -228,6 +241,38 @@ interface ApplicationUse {
 
 const PREFIX_AFFECTING = new Set(['setGlobalPrefix', 'enableVersioning']);
 
+/** The callee of a call or of a `new` expression. */
+function calleeOf(call: Node | null): Node | null {
+  if (call?.type === 'call_expression') return call.childForFieldName('function');
+  if (call?.type === 'new_expression') return call.childForFieldName('constructor');
+  return null;
+}
+
+/** A member read off the binding, `app.x`, called or not. */
+function recordMember(access: Node, use: ApplicationUse): void {
+  const member = access.childForFieldName('property')?.text ?? '';
+  if (!PREFIX_AFFECTING.has(member)) return;
+  const call = access.parent;
+  const called =
+    call?.type === 'call_expression' && call.childForFieldName('function')?.id === access.id;
+  if (called && member === 'setGlobalPrefix') use.prefixCalls.push(call);
+  // `enableVersioning()`, or either method taken without being called here.
+  else use.opaque = true;
+}
+
+/** The binding passed as an argument: to an imported callee, or to code of this file. */
+function recordArgument(
+  args: Node,
+  use: ApplicationUse,
+  scope: NestFileScope,
+  atModule: (identifier: Node) => boolean,
+): void {
+  const root = calleeRoot(calleeOf(args.parent));
+  const imported = root && atModule(root) ? scope.imports.get(root.text) : undefined;
+  if (imported) use.handedTo.add(imported.source);
+  else use.opaque = true;
+}
+
 /** Classify one reference to the application binding. */
 function recordUse(
   reference: Node,
@@ -238,32 +283,13 @@ function recordUse(
   const value = unwrapped(reference);
   const parent = value.parent;
   if (parent?.type === 'member_expression' && parent.childForFieldName('object')?.id === value.id) {
-    const member = parent.childForFieldName('property')?.text ?? '';
-    if (!PREFIX_AFFECTING.has(member)) return;
-    const call = parent.parent;
-    const called =
-      call?.type === 'call_expression' && call.childForFieldName('function')?.id === parent.id;
-    if (called && member === 'setGlobalPrefix') use.prefixCalls.push(call);
-    // `enableVersioning()`, or either method taken without being called here.
-    else use.opaque = true;
-    return;
+    recordMember(parent, use);
+  } else if (parent?.type === 'arguments') {
+    recordArgument(parent, use, scope, atModule);
+  } else {
+    // Returned, aliased, stored, spread, reassigned, read through a subscript.
+    use.opaque = true;
   }
-  if (parent?.type === 'arguments') {
-    const call = parent.parent;
-    const callee =
-      call?.type === 'call_expression'
-        ? call.childForFieldName('function')
-        : call?.type === 'new_expression'
-          ? call.childForFieldName('constructor')
-          : null;
-    const root = calleeRoot(callee);
-    const imported = root && atModule(root) ? scope.imports.get(root.text) : undefined;
-    if (imported) use.handedTo.add(imported.source);
-    else use.opaque = true;
-    return;
-  }
-  // Returned, aliased, stored, spread, reassigned, read through a subscript.
-  use.opaque = true;
 }
 
 /** The function or module body in which a binding declared at `node` is visible. */

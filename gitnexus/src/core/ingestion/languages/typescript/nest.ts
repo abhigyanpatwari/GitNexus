@@ -566,6 +566,43 @@ export function extractNestRoutes(
 }
 
 /**
+ * The class index and the imports of a file, each read once, and only when
+ * asked for. `moduleScope` is the scope when the file may declare modules.
+ */
+function lazyFileScope(
+  root: Parser.SyntaxNode,
+  parsedImports: readonly ParsedImport[],
+  declaresModules: boolean,
+) {
+  let classIndex: ReturnType<typeof indexClassesByName> | undefined;
+  let classImports: ClassImports | undefined;
+  const byName = () => (classIndex ??= indexClassesByName(root));
+  const imports = () => (classImports ??= importedClasses(parsedImports));
+  const scope: NestFileScope = {
+    get imports() {
+      return imports();
+    },
+    classRef: (name) => classRef(name, byName(), imports()),
+  };
+  return { byName, imports, scope, moduleScope: declaresModules ? scope : undefined };
+}
+
+/**
+ * The applications a file creates. Without lexical bindings, nothing ties a
+ * `setGlobalPrefix()` call to an application, and none is recorded.
+ */
+function applicationFacts(
+  root: Parser.SyntaxNode,
+  text: string,
+  scope: NestFileScope,
+  bindings: LexicalBindings | undefined,
+) {
+  return bindings && text.includes(NEST_APPLICATION_HINT)
+    ? extractNestApplications(root, scope, bindings)
+    : [];
+}
+
+/**
  * Cheap candidate gate for classes with a base or a canonical method decorator.
  * Named imports contribute their aliases separately.
  */
@@ -603,32 +640,29 @@ export function extractNestInheritanceFacts(
   const text = tree.rootNode.text;
   const root = tree.rootNode;
   const decorators = decoratorImports(tree, filePath, text);
-  let classIndex: ReturnType<typeof indexClassesByName> | undefined;
-  const byNameOf = () => (classIndex ??= indexClassesByName(root));
-  let classImports: ClassImports | undefined;
-  const importsOf = () => (classImports ??= importedClasses(parsedImports));
-  const scopeOf = (): NestFileScope => ({ imports: importsOf(), classRef: classRefOf });
-  const classRefOf = (name: string) => classRef(name, byNameOf(), importsOf());
-
   // A module file has no route and extends nothing; only its decorator names it.
   const declaresModules = NEST_MODULE_HINT.test(text);
+  const file = lazyFileScope(root, parsedImports, declaresModules);
   if (INHERITANCE_HINT.test(text) || decorators?.hasMethod || declaresModules) {
-    const byName = byNameOf();
+    const byName = file.byName();
     const anonymous = text.includes('default') ? anonymousDefaultClass(root) : undefined;
     if (byName.size > 0 || anonymous !== undefined) {
-      const imports = importsOf();
-      const scope = declaresModules ? scopeOf() : undefined;
-      classes = classFacts(exportsOf, byName, anonymous, filePath, imports, lineOffset, scope);
+      const imports = file.imports();
+      classes = classFacts(
+        exportsOf,
+        byName,
+        anonymous,
+        filePath,
+        imports,
+        lineOffset,
+        file.moduleScope,
+      );
       if (imports.size && (text.includes(CONTROLLER_HINT) || decorators?.hasController)) {
         controllers = openControllers(root, byName, filePath, imports, lineOffset);
       }
     }
   }
-  // Without lexical bindings, nothing ties a `setGlobalPrefix()` call to an application.
-  const applications =
-    bindings && text.includes(NEST_APPLICATION_HINT)
-      ? extractNestApplications(root, scopeOf(), bindings)
-      : [];
+  const applications = applicationFacts(root, text, file.scope, bindings);
 
   // Even a file without controllers can make a star export ambiguous. Preserve
   // its runtime names so a class in another leaf cannot win by omission.
@@ -768,6 +802,23 @@ function declaredValueNames(declaration: Parser.SyntaxNode): Parser.SyntaxNode[]
 }
 
 /**
+ * What ties a class to an application: the prefix of a controller, the lists
+ * of a module. `scope` is given when the file may declare modules.
+ */
+function mountFacts(
+  node: Parser.SyntaxNode,
+  scope: NestFileScope | undefined,
+): Pick<NestClassFacts, 'controllerPrefix' | 'module'> {
+  // One prefix, as for the routes: a controller with several mounts none.
+  const prefixes = isControllerClass(node) ? readController(node)?.paths : undefined;
+  const module = scope && nestModuleFacts(classDecorators(node), scope);
+  return {
+    ...(prefixes?.length === 1 ? { controllerPrefix: prefixes[0] } : {}),
+    ...(module ? { module } : {}),
+  };
+}
+
+/**
  * The top-level classes of a file that declare routes, extend another class,
  * or are a `@Module()`; `scope` is given when the file may declare modules.
  * `anonymous` is the class of `export default class { … }`: it has no name to
@@ -812,18 +863,15 @@ function classFacts(
     const handlers = new Map<ExtractedDecoratorRoute, HandlerDeclaration>();
     collectClassRoutes(node, '', filePath, lineOffset, routes, { handlers });
     const base = baseRef(node, byName, imports);
-    const module = scope && nestModuleFacts(classDecorators(node), scope);
-    if (routes.length === 0 && base === undefined && module === undefined) continue;
+    const mount = mountFacts(node, scope);
+    if (routes.length === 0 && base === undefined && mount.module === undefined) continue;
 
     const names = new Set<string>();
     const readable = addPrototypeNames(node, names);
-    // One prefix, as for the routes: a controller with several mounts none.
-    const prefixes = isControllerClass(node) ? readController(node)?.paths : undefined;
     out.push({
       ...exportIdentity(name, node),
       ...(base === undefined ? {} : { base }),
-      ...(prefixes?.length === 1 ? { controllerPrefix: prefixes[0] } : {}),
-      ...(module === undefined ? {} : { module }),
+      ...mount,
       names: readable ? [...names] : null,
       routes: routes.flatMap((route) => {
         const handler = handlers.get(route);

@@ -241,7 +241,10 @@ function mountsByController(
     const root = lookup.follow(application.filePath, application.root);
     if (root === undefined) continue;
     let graph = reached.get(root.facts);
-    if (!graph) reached.set(root.facts, (graph = reach(root, lookup)));
+    if (!graph) {
+      graph = reach(root, lookup);
+      reached.set(root.facts, graph);
+    }
     const mount = graph.routed ? null : application.mount;
     for (const controller of graph.controllers) {
       const served = mounts.get(controller);
