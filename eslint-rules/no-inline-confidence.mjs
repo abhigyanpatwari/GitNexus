@@ -29,7 +29,13 @@ const positionalConfidence = new Map([
   ['emitInterfaceDispatchFor', 4],
 ]);
 
-function confidenceValueKeys(node, visitorKeys) {
+function confidenceValueKeys(node, visitorKeys, trackCallback) {
+  if (node.type === 'ArrowFunctionExpression' || node.type === 'FunctionExpression') {
+    if (node.body.type !== 'BlockStatement') return ['body'];
+    // ESLint visits each return separately and knows which function owns it.
+    trackCallback(node);
+    return [];
+  }
   // Conditions and member keys select a value without contributing to its confidence.
   if (node.type === 'ConditionalExpression') return ['consequent', 'alternate'];
   if (node.type === 'MemberExpression') return ['object'];
@@ -37,19 +43,19 @@ function confidenceValueKeys(node, visitorKeys) {
   return visitorKeys[node.type] ?? [];
 }
 
-function* inlineConfidenceLiterals(node, visitorKeys) {
+function* inlineConfidenceLiterals(node, valueKeys) {
   if (!node) return;
   if (node.type === 'Literal' && typeof node.value === 'number') {
     yield node;
     return;
   }
 
-  for (const key of confidenceValueKeys(node, visitorKeys)) {
+  for (const key of valueKeys(node)) {
     const child = node[key];
     if (Array.isArray(child)) {
-      for (const entry of child) yield* inlineConfidenceLiterals(entry, visitorKeys);
+      for (const entry of child) yield* inlineConfidenceLiterals(entry, valueKeys);
     } else {
-      yield* inlineConfidenceLiterals(child, visitorKeys);
+      yield* inlineConfidenceLiterals(child, valueKeys);
     }
   }
 }
@@ -68,10 +74,13 @@ export default {
   create(context) {
     const { visitorKeys } = context.sourceCode;
     const reportedLiterals = new WeakSet();
+    const callbackNames = new Map();
 
     function check(name, value) {
       if (name !== 'confidence' && !name?.endsWith('CONFIDENCE')) return;
-      for (const node of inlineConfidenceLiterals(value, visitorKeys)) {
+      const trackCallback = (callback) => callbackNames.set(callback, name);
+      const valueKeys = (node) => confidenceValueKeys(node, visitorKeys, trackCallback);
+      for (const node of inlineConfidenceLiterals(value, valueKeys)) {
         // A destructuring default or nested assignment can reach the same literal twice.
         if (reportedLiterals.has(node)) continue;
         reportedLiterals.add(node);
@@ -88,6 +97,11 @@ export default {
       },
       VariableDeclarator(node) {
         check(propertyName(node.id), node.init);
+      },
+      ReturnStatement(node) {
+        if (callbackNames.size === 0) return;
+        const owner = context.sourceCode.getScope(node).variableScope.block;
+        check(callbackNames.get(owner), node.argument);
       },
       AssignmentExpression(node) {
         const target = node.left;
