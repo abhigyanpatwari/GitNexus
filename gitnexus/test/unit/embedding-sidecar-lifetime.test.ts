@@ -1,7 +1,9 @@
 import { spawn, type ChildProcess } from 'node:child_process';
 import { expect, it, vi } from 'vitest';
 
-vi.mock('../../src/core/embeddings/runtime-support.js', () => ({
+// Keep the real exports: the client also reads the sidecar error leads.
+vi.mock('../../src/core/embeddings/runtime-support.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/core/embeddings/runtime-support.js')>()),
   getLocalEmbeddingRuntimeBlocker: () => null,
 }));
 
