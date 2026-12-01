@@ -6,8 +6,10 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { kotlinMethodConfig } from '../../method-extractors/configs/jvm.js';
 import { declarationParameterTypes } from '../../method-extractors/declaration-facts.js';
 
+type LambdaTypeResult = string | true | undefined;
+
 export interface KotlinArityMetadata {
-  readonly lambdaTailType?: string | true;
+  readonly lambdaTailType?: LambdaTypeResult;
   readonly variadicParameter?: NonNullable<SymbolDefinition['variadicParameter']>;
   readonly parameterNames?: readonly string[];
   readonly requiredParameterNames?: readonly string[];
@@ -19,7 +21,7 @@ export interface KotlinArityMetadata {
 
 /** Preserve only the outer type. A function inside a generic argument does
  * not make its container callable. Nullable and grouped types keep the same shape. */
-export function kotlinLambdaType(parent: SyntaxNode | undefined): string | true | undefined {
+export function kotlinLambdaType(parent: SyntaxNode | undefined): LambdaTypeResult {
   let type = parent;
   while (type) {
     if (type.type === 'function_type') return true;
@@ -36,7 +38,7 @@ export function kotlinLambdaType(parent: SyntaxNode | undefined): string | true 
   return undefined;
 }
 
-function finalParameterType(fn: SyntaxNode): string | true | undefined {
+function finalParameterType(fn: SyntaxNode): LambdaTypeResult {
   const parameters = fn.namedChildren.find((node) => node.type === 'function_value_parameters');
   let last = parameters?.lastNamedChild;
   while (last && last.type !== 'parameter') last = last.previousNamedSibling;
@@ -46,7 +48,7 @@ function finalParameterType(fn: SyntaxNode): string | true | undefined {
 function variadicFacts(
   params: readonly Readonly<ParameterInfo>[],
   index: number,
-  type: string | true | undefined,
+  type: LambdaTypeResult,
 ) {
   const parameter = { index, name: canonicalName(params[index].name) };
   const tails = params.slice(index + 1);
