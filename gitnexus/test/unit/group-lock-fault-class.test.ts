@@ -1,5 +1,5 @@
 import fs from 'node:fs/promises';
-import { rmSync, writeFileSync } from 'node:fs';
+import { readFileSync, rmSync, writeFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, describe, expect, it, vi } from 'vitest';
@@ -14,6 +14,7 @@ import {
   withGroupSyncLock,
 } from '../../src/core/group/group-lock.js';
 import { faultOf } from '../../src/core/fault-class.js';
+import { stubProcStartTime } from '../helpers/proc-start-time.js';
 
 const { realAcquireIndexLock } = vi.hoisted(() => ({
   realAcquireIndexLock: { current: undefined as unknown as typeof acquireIndexLock },
@@ -24,6 +25,11 @@ vi.mock('../../src/storage/index-lock.js', async (importOriginal) => {
   return { ...actual, acquireIndexLock: vi.fn() };
 });
 vi.mock('../../src/core/logger.js', () => ({ logger: { info: vi.fn() } }));
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return { ...actual, readFileSync: vi.fn(actual.readFileSync) };
+});
+const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
 
 const holder: LockRecord = {
   v: 1,
@@ -84,6 +90,15 @@ describe('group sync lock timeouts', () => {
 });
 
 describe('group sync lock timeouts on the file lock', () => {
+  let restorePlatform: (() => void) | undefined;
+  afterEach(() => {
+    restorePlatform?.();
+    restorePlatform = undefined;
+  });
+  const startTimes = (startTime: string | null) => {
+    restorePlatform = stubProcStartTime(vi.mocked(readFileSync), actualFs.readFileSync, startTime);
+  };
+
   /**
    * Time out a real file-lock acquisition against a record seeded in the group's
    * lock dir. `onWait` runs once the first inspection has seen the holder.
@@ -124,8 +139,21 @@ describe('group sync lock timeouts on the file lock', () => {
     }
   };
 
-  it('a record from this host with a live pid is a client fault', async () => {
-    expect(faultOf(await syncAgainstRecord({ pid: process.pid }))).toBe('client');
+  it('a record from this host whose live pid has the recorded start time is a client fault', async () => {
+    startTimes('4242');
+    const error = await syncAgainstRecord({ pid: process.pid, startTime: '4242' });
+    expect(faultOf(error)).toBe('client');
+  });
+
+  // A live pid alone may be a reused one, held by an orphaned lock until it is removed.
+  it.each([
+    ['whose start time cannot be read here', null, '4242'],
+    ['that recorded no start time', '4242', null],
+  ] as const)('a record from this host %s is a server fault', async (_label, current, recorded) => {
+    startTimes(current);
+    const error = await syncAgainstRecord({ pid: process.pid, startTime: recorded });
+    expect((error as Error).message).toContain(`Held by pid ${process.pid}`);
+    expect(faultOf(error)).toBe('server');
   });
 
   it('a record from another host, whose liveness is unknowable, is a server fault', async () => {
@@ -139,12 +167,14 @@ describe('group sync lock timeouts on the file lock', () => {
   const orphanGuard = (lockPath: string) => writeFileSync(`${lockPath}.guard`, 'orphan');
 
   it('a live holder that still holds the lock when the guard wait times out is a client fault', async () => {
-    const error = await syncAgainstRecord({ pid: process.pid }, orphanGuard);
+    startTimes('4242');
+    const error = await syncAgainstRecord({ pid: process.pid, startTime: '4242' }, orphanGuard);
     expect(faultOf(error)).toBe('client');
   });
 
   it('a live holder that released the lock before the guard wait timed out is a server fault', async () => {
-    const error = await syncAgainstRecord({ pid: process.pid }, (lockPath) => {
+    startTimes('4242');
+    const error = await syncAgainstRecord({ pid: process.pid, startTime: '4242' }, (lockPath) => {
       rmSync(lockPath);
       orphanGuard(lockPath);
     });

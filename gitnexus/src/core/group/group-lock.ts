@@ -190,8 +190,9 @@ export const withGroupSyncLock = async <T>(
           `Re-run once the other sync of this group has finished.`,
         err,
         // Only a holder proven alive makes this a conflict the caller can
-        // retry; a foreign-host record, whose liveness is unknowable, and a
-        // malformed or vanishing lock that never cleared are the server's.
+        // retry; a foreign-host record, whose liveness is unknowable, a record
+        // whose pid may have been reused, and a malformed or vanishing lock
+        // that never cleared are the server's.
         err.liveHolder ? 'client' : 'server',
       );
     }

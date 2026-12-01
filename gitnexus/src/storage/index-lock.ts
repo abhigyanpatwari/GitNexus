@@ -175,10 +175,12 @@ export class IndexLockTimeoutError extends Error {
   /**
    * Whether a live process is proven to hold the lock. True on the socket
    * backend, where the bind itself proves a live holder that cannot be named,
-   * and for a record from this host whose pid is alive (the check `isStale`
-   * makes) and that the lock file still holds when the wait times out. False
-   * for a foreign-host record, whose liveness is unknowable here, for a holder
-   * that released the lock, and for a malformed or vanishing lock file.
+   * and for a record from this host whose pid is alive with the start time the
+   * record carries (Linux, see {@link readProcStartTime}) and that the lock file
+   * still holds when the wait times out. False for a foreign-host record, whose
+   * liveness is unknowable here, for a record whose start time cannot be
+   * compared, where a live pid may be a reused one, for a holder that released
+   * the lock, and for a malformed or vanishing lock file.
    */
   readonly liveHolder: boolean;
   constructor(
@@ -311,9 +313,17 @@ const isStale = (holder: LockRecord): boolean => {
   return false;
 };
 
-/** A record proves a live holder only from this host, where `isStale` can tell. */
-const provesLiveHolder = (holder: LockRecord): boolean =>
-  holder.hostname === HOSTNAME && !isStale(holder);
+/**
+ * A record proves a live holder only when its own process is proven alive: a
+ * record from this host whose pid is alive with the start time the record
+ * carries. Where that start time is unavailable (anything but Linux) or was not
+ * recorded, a live pid may be a reused one, so the record proves nothing.
+ */
+const provesLiveHolder = (holder: LockRecord): boolean => {
+  if (holder.hostname !== HOSTNAME || !holder.startTime) return false;
+  if (!isProcessAlive(holder.pid)) return false;
+  return readProcStartTime(holder.pid) === holder.startTime;
+};
 
 /**
  * Whether `holder` still owns the lock file and is proven alive. The file is

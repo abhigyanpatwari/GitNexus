@@ -430,6 +430,8 @@ describe.skipIf(process.platform !== 'linux' && process.platform !== 'win32')(
         const err = await acquireIndexLock(dir, { timeoutMs: 200, pollMs: 20 }).catch((e) => e);
         expect(err).toBeInstanceOf(IndexLockTimeoutError);
         expect((err as IndexLockTimeoutError).holderKnown).toBe(false);
+        // The bind itself proves a live holder.
+        expect((err as IndexLockTimeoutError).liveHolder).toBe(true);
         expect((err as IndexLockTimeoutError).message).not.toContain('pid -1');
       } finally {
         first.release();

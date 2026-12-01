@@ -13,6 +13,7 @@ import {
   withGroupSyncLock,
 } from '../../src/core/group/group-lock.js';
 import { faultOf } from '../../src/core/fault-class.js';
+import { stubProcStartTime } from '../helpers/proc-start-time.js';
 
 vi.mock('node:fs', async (importOriginal) => {
   const actual = await importOriginal<typeof import('node:fs')>();
@@ -32,6 +33,10 @@ const actual = await vi.importActual<typeof import('node:fs')>('node:fs');
 let dir: string;
 let lockPath: string;
 let guardPath: string;
+let restorePlatform: (() => void) | undefined;
+const startTimes = (startTime: string | null) => {
+  restorePlatform = stubProcStartTime(vi.mocked(fs.readFileSync), actual.readFileSync, startTime);
+};
 
 beforeEach(() => {
   vi.useFakeTimers();
@@ -42,6 +47,8 @@ beforeEach(() => {
 });
 
 afterEach(() => {
+  restorePlatform?.();
+  restorePlatform = undefined;
   vi.resetAllMocks();
   vi.useRealTimers();
   vi.unstubAllEnvs();
@@ -238,6 +245,7 @@ it.each(['', '{', '{"pid":0}', '{"pid":42,"hostname":"foreign","token":"x"}'])(
 );
 
 it('caps guard wait by the remaining acquisition budget after waiting on a workload', async () => {
+  startTimes('4242');
   const first = await acquireIndexLock(dir);
   const start = Date.now();
   const pending = acquireIndexLock(dir, {
@@ -260,6 +268,21 @@ it('caps guard wait by the remaining acquisition budget after waiting on a workl
   expect(error.liveHolder).toBe(true);
   expect(error.holder.token).toBe(first.record.token);
   expect(Date.now() - start).toBe(200);
+  first.release();
+});
+
+it('does not count a holder from this host as live when its start time cannot be compared', async () => {
+  startTimes(null);
+  const first = await acquireIndexLock(dir);
+  expect(first.record.startTime).toBeNull();
+  const pending = acquireIndexLock(dir, { timeoutMs: 200, pollMs: 10 }).catch((e) => e);
+  await vi.runAllTimersAsync();
+  const error = await pending;
+  expect(error).toBeInstanceOf(IndexLockTimeoutError);
+  expect(error.holderKnown).toBe(true);
+  expect(error.holder.token).toBe(first.record.token);
+  // Its pid is alive, but a reused pid would look the same.
+  expect(error.liveHolder).toBe(false);
   first.release();
 });
 
@@ -321,6 +344,7 @@ it.each([
   async (_label, fault, releases) => {
     const lockDir = getGroupSyncLockDir(dir);
     const lockFile = path.join(lockDir, 'analyze.lock');
+    startTimes('4242');
     const holder = await acquireIndexLock(lockDir);
     const start = Date.now();
     vi.mocked(fs.unlinkSync).mockImplementation((p) => {
