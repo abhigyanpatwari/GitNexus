@@ -15,11 +15,6 @@ const idsIn = (result: PipelineResult, file: string) => {
   return ids.sort();
 };
 
-const span = (result: PipelineResult, id: string) => {
-  const node = result.graph.getNode(id);
-  return [node?.properties.startLine, node?.properties.endLine];
-};
-
 describeKotlin('Kotlin: same-name nested types keep their own superclass', () => {
   const run = useFixture('nested-kotlin-extends', {
     'K.kt':
@@ -92,23 +87,37 @@ describe('C#: partial declarations are one type, not a name collision', () => {
 });
 
 describeSwift('Swift: an extension never supplies the extended type span', () => {
-  const outer = 'class Outer {\n  class Inner {\n    func foo() -> Int { 1 }\n  }\n}\n';
+  const inner = '  class Inner {\n    func foo() -> Int { 1 }\n  }';
+  const outer = `class Outer {\n${inner}\n}\n`;
   const other = 'class Other { class Inner { func bar() -> Int { 1 } } }\n';
   const extension = 'extension Outer.Inner { func ext() -> Int { 1 } }\n';
-  const before = useFixture('swift-extension-first', { 'E.swift': extension + outer + other });
-  const after = useFixture('swift-extension-last', { 'E.swift': outer + other + extension });
-  const topLevel = useFixture('swift-extension-top-level', {
-    'W.swift':
-      'extension Widget { func ext() -> Int { 1 } }\nclass Widget {\n  func foo() -> Int { 1 }\n}\n',
-  });
+  const extensionFirst = extension + outer + other;
+  const extensionLast = outer + other + extension;
+  const widget = 'class Widget {\n  func foo() -> Int { 1 }\n}';
+  const widgetSource = `extension Widget { func ext() -> Int { 1 } }\n${widget}\n`;
+  const before = useFixture('swift-extension-first', { 'E.swift': extensionFirst });
+  const after = useFixture('swift-extension-last', { 'E.swift': extensionLast });
+  const topLevel = useFixture('swift-extension-top-level', { 'W.swift': widgetSource });
+
+  function declarationText(result: PipelineResult, id: string, source: string) {
+    const span = result.graph.getNode(id)?.properties;
+    if (span?.startLine === undefined || span.endLine === undefined) {
+      throw new Error(`Missing source span for ${id}`);
+    }
+    // Graph nodes store zero-based, inclusive Tree-sitter rows.
+    return source
+      .split('\n')
+      .slice(span.startLine, span.endLine + 1)
+      .join('\n');
+  }
 
   it('uses the nested declaration span in both source orders', () => {
-    expect(span(before(), 'Class:E.swift:Outer.Inner')).toEqual([2, 4]);
-    expect(span(after(), 'Class:E.swift:Outer.Inner')).toEqual([1, 3]);
+    expect(declarationText(before(), 'Class:E.swift:Outer.Inner', extensionFirst)).toBe(inner);
+    expect(declarationText(after(), 'Class:E.swift:Outer.Inner', extensionLast)).toBe(inner);
   });
 
   it('uses the declaration span for a top-level type extended first', () => {
-    expect(span(topLevel(), 'Class:W.swift:Widget')).toEqual([1, 3]);
+    expect(declarationText(topLevel(), 'Class:W.swift:Widget', widgetSource)).toBe(widget);
   });
 
   it('keeps extension members on the extended type', () => {
