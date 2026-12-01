@@ -421,14 +421,11 @@ def test_test_artifact_retries_cannot_hide_missing_evidence(ci_test_jobs):
             assert step["with"]["name"] and step["with"]["path"]
 
     artifact_names = set()
-    for job_name, job in ci_test_jobs.items():
+    for job in ci_test_jobs.values():
         for step in job.get("steps", []):
             uses = step.get("uses", "")
-            if uses.startswith("actions/upload-artifact@"):
-                # Only the scanner's optional LCOV handoff may bypass the evidence uploader.
-                assert (job_name, step["with"]["name"]) == ("coverage-merge", "sonar-coverage")
-                assert re.fullmatch(r"actions/upload-artifact@[a-f0-9]{40}", uses)
-            elif uses != "./.github/actions/upload-test-artifact":
+            assert not uses.startswith("actions/upload-artifact@"), "Use the evidence uploader"
+            if uses != "./.github/actions/upload-test-artifact":
                 continue
             name = step["with"]["name"]
             assert name not in artifact_names, f"Retry could overwrite another job: {name}"
