@@ -34,6 +34,16 @@ const nonCallableValueTypes = new Set([
   'Unit',
   'Nothing',
   'Array',
+  'Iterable',
+  'Collection',
+  'List',
+  'Set',
+  'Map',
+  'MutableIterable',
+  'MutableCollection',
+  'MutableList',
+  'MutableSet',
+  'MutableMap',
   ...primitiveTypes,
   ...primitiveTypes.map((type) => type + 'Array'),
 ]);
@@ -43,7 +53,7 @@ function acceptsTrailingLambda(rawType: string): boolean {
   // Array. An unclassified name may accept a lambda through a type alias or
   // SAM conversion. Kotlin also accepts a function value at a parameter of type Any.
   const outerType = rawType.split('<', 1)[0].trim().replace(/\?$/u, '').trim();
-  return !nonCallableValueTypes.has(outerType.replace(/^kotlin\./u, ''));
+  return !nonCallableValueTypes.has(outerType.replace(/^kotlin\.(?:collections\.)?/u, ''));
 }
 
 function variadicParameter(
