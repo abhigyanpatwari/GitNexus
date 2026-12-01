@@ -25,6 +25,7 @@ fun Dual(left: Int, right: Int): String = "$left:$right"
 fun Other(size: Int): String = "other:$size"
 fun Many(left: Int, right: Int): String = "star-many"
 fun Secondary(left: Int, right: Int): String = "second:$left:$right"
+fun Spread(vararg values: Int): String = "spread"
 fun Make(size: Int): String = "make:$size"
 fun Assigned(size: Int): String = "assigned:$size"
 `,
@@ -44,11 +45,15 @@ fun preferEmptyDefault(): PreferDefault = PreferDefault()
 fun localCallable(): String = shout(5)
 class Dual(val count: Int)
 class Many(vararg val counts: Int)
-class Secondary { constructor(size: Int) }
+class Spread(val first: Int, vararg val rest: Int)
+class Secondary { constructor(size: Int) {} }
 fun interface Make { fun evaluate(size: Int): Int }
 class Assigned { companion object { operator fun invoke(size: Int): Int = size } }
 fun twoArities(): String { val ctor = Dual(1); return Dual(ctor.count, 2) }
 fun siblingFactory() = Other(3)
+fun spreadFactory(xs: IntArray) = Spread(*xs)
+fun spreadBeforeRequired(xs: IntArray) = Spread(*xs, 1)
+fun spreadConstructor(xs: IntArray) = Spread(1, *xs)
 fun keepVararg() = Many(4, 5)
 fun secondaryFactory() = Secondary(6, 7)
 fun keepSecondary() = Secondary(8)
@@ -76,6 +81,8 @@ interface Other
       ['markerFactory', 'Marker'],
       ['secondaryFactory', 'Secondary'],
       ['siblingFactory', 'Other'],
+      ['spreadBeforeRequired', 'Spread'],
+      ['spreadFactory', 'Spread'],
       ['tokenFactory', 'Token'],
       ['twoArities', 'Dual'],
     ]);
@@ -158,7 +165,7 @@ describe('Kotlin classifier worker facts', () => {
       1: [],
       3: [{ min: 0, max: 0 }],
       4: [{ min: 1, max: 2 }],
-      5: [{ min: 1 }],
+      5: [{ min: 1, variadic: { index: 1, name: 'values' } }],
       6: [
         { min: 2, max: 2 },
         { min: 1, max: 1 },
