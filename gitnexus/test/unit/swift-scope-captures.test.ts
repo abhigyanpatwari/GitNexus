@@ -40,3 +40,29 @@ describe('Swift additive call captures', () => {
     ).toEqual(['first']);
   });
 });
+
+describe('Swift subscript receiver chains', () => {
+  // Only one unlabeled integer literal proves a subscript selects one element.
+  // Every other subscript still mints its chain, marked untypeable (`|~`), so
+  // the call stays a recorded unresolved receiver instead of vanishing.
+  const chainOf = (statement: string): string | undefined =>
+    emitSwiftScopeCaptures(
+      `func f(repos: [User], i: Int, byName: [String: User]) {\n    ${statement}\n}`,
+      'chain.swift',
+    ).find((capture) => capture['@reference.name']?.text === 'save')?.['@reference.receiver-chain']
+      ?.text;
+
+  it.each([
+    ['repos[0].save()', '2|repos|i'],
+    ['repos[0x1].save()', '2|repos|i'],
+    ['repos?[0].save()', '2|repos|i'],
+    ['repos[i].save()', '2|repos|i|~'],
+    ['repos[keyPath: 0].save()', '2|repos|i|~'],
+    ['repos[0, 1].save()', '2|repos|i|~'],
+    ['repos[-1].save()', '2|repos|i|~'],
+    ['byName["a"]?.save()', '2|byName|i|~'],
+    ['repos[0..<2].first?.save()', '2|repos|i|ffirst|~'],
+  ])('%s mints %s', (statement, chain) => {
+    expect(chainOf(statement)).toBe(chain);
+  });
+});

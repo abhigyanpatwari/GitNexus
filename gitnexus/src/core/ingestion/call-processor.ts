@@ -18,7 +18,7 @@
 import { KnowledgeGraph } from '../graph/types.js';
 import type { SemanticModel, SymbolTableReader } from './model/index.js';
 import { compareCodeUnits, generateId } from '../../lib/utils.js';
-import type { ParsedImport, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedImport, Range, SymbolDefinition } from 'gitnexus-shared';
 import { yieldToEventLoop } from './utils/event-loop.js';
 import type { ExtractedRoute, ExtractedFetchCall } from './workers/parse-worker.js';
 import type { ExtractedDecoratorRoute } from './workers/parse-worker.js';
@@ -62,8 +62,44 @@ interface RouteHandlerResolutionContext {
   /** User route configuration forwarded to provider handler hooks. */
   readonly routeHookConfig?: RouteHookConfig;
   readonly isExportedSymbol: (nodeId: string) => boolean;
-  /** 0-based graph-node startLine for same-name tRPC handler disambiguation. */
+  /**
+   * 0-based graph-node startLine, to tell same-name handlers of one file
+   * apart: tRPC procedures, and a decorator route that names its `handlerRange`.
+   */
   readonly nodeStartLine?: (nodeId: string) => number | undefined;
+  /** 0-based graph-node startColumn, for two same-name handlers on one line. */
+  readonly nodeStartColumn?: (nodeId: string) => number | undefined;
+}
+
+/** A shared graph id cannot distinguish separate ownerless method declarations. */
+function ownerlessMethod(def: SymbolDefinition): boolean {
+  return def.type === 'Method' && !def.ownerId;
+}
+
+/** Map each starting position of a same-name bucket to its one proven declaration.
+ * Null permanently marks a collision, including distinct graph ids at the same position. */
+function indexHandlerPositions(
+  defs: readonly SymbolDefinition[],
+  startLine: (id: string) => number | undefined,
+  startColumn: (id: string) => number | undefined,
+): Map<string, SymbolDefinition | null> {
+  const positions = new Map<string, SymbolDefinition | null>();
+  for (const def of defs) {
+    const line = startLine(def.nodeId);
+    const column = startColumn(def.nodeId);
+    if (line === undefined || column === undefined) continue;
+    const key = `${line}:${column}`;
+    const previous = positions.get(key);
+    if (previous === undefined) {
+      positions.set(key, def);
+    } else if (
+      previous &&
+      (previous.nodeId !== def.nodeId || ownerlessMethod(previous) || ownerlessMethod(def))
+    ) {
+      positions.set(key, null);
+    }
+  }
+  return positions;
 }
 
 /** Same Function/Method gate as data-route resolution (`routeCallables`). */
@@ -394,7 +430,9 @@ export const processRoutesFromExtracted = async (
  * pre-#2289 behavior. Routes whose handler cannot be *uniquely* resolved (no
  * name, zero matches, or an ambiguous same-name match) carry no
  * `handlerSymbolId`; the extractor then falls back to source scan for that route
- * (fail-open, no regression, never a wrong handler).
+ * (fail-open, no regression, never a wrong handler). A decorator route that
+ * names the range of its handler's declaration (`handlerRange`) settles a
+ * same-name match with it: the definition starting at that position, or none.
  */
 export function resolveRouteHandlerSymbols(
   model: SemanticModel,
@@ -418,6 +456,29 @@ export function resolveRouteHandlerSymbols(
   const uniqueById = (defs: readonly SymbolDefinition[]): SymbolDefinition | undefined => {
     const byId = new Map(defs.map((def) => [def.nodeId, def]));
     return byId.size === 1 ? byId.values().next().value : undefined;
+  };
+
+  // The one definition that starts where `range` does. Two methods of one
+  // name can share a line, never a position. Graph nodes store a 0-based
+  // `startLine`; a `Range` line is 1-based. No position reader, or no
+  // definition at that position → undefined: the nearest one is another
+  // declaration.
+  // lookupExactAll returns the bucket itself. The graph and its symbols are fixed
+  // during this invocation; a subsequent resolution gets a fresh cache.
+  const handlerPositions = new Map<
+    readonly SymbolDefinition[],
+    Map<string, SymbolDefinition | null>
+  >();
+  const declaredAt = (defs: readonly SymbolDefinition[], range: Range): string | undefined => {
+    const startLine = routeContext?.nodeStartLine;
+    const startColumn = routeContext?.nodeStartColumn;
+    if (startLine === undefined || startColumn === undefined) return undefined;
+    let positions = handlerPositions.get(defs);
+    if (!positions) {
+      positions = indexHandlerPositions(defs, startLine, startColumn);
+      handlerPositions.set(defs, positions);
+    }
+    return positions.get(`${toZeroBasedLine(range.startLine)}:${range.startCol}`)?.nodeId;
   };
 
   const routeCallables = (defs: readonly SymbolDefinition[]): readonly SymbolDefinition[] =>
@@ -592,7 +653,12 @@ export function resolveRouteHandlerSymbols(
     if (dr.source === DATA_ROUTE_TABLE_SOURCE) return dataHandlerByRoute.get(dr);
     const providerHandler = routeContext?.providerRouteHandler?.(dr.filePath);
     if (providerHandler) return providerHandler(dr, providerContext);
-    return dr.handlerName ? uniqueSymbolId(dr.filePath, dr.handlerName) : undefined;
+    if (!dr.handlerName) return undefined;
+    // An inherited handler is declared in another file than the route's own,
+    // where another class may declare a method of the same name.
+    const defs = model.symbols.lookupExactAll(dr.handlerFilePath ?? dr.filePath, dr.handlerName);
+    if (defs.length <= 1) return defs[0]?.nodeId;
+    return dr.handlerRange === undefined ? undefined : declaredAt(defs, dr.handlerRange);
   };
 
   // Decorator routes (Spring / FastAPI / generic) — the decorated handler in

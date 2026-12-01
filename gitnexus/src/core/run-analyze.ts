@@ -93,6 +93,7 @@ import {
   deleteAllInterprocTaintPaths,
   deleteAllCallSummaries,
   deleteGlobalResolutionEdges,
+  updateRouteConsumerCounts,
   deleteAllDestinations,
   deleteSpringAopEvidenceNodes,
   deleteSpringAutoConfigurationDeclarations,
@@ -1763,6 +1764,10 @@ export async function runFullAnalysis(
   if (options.repairFts && resolveFtsDisableReason(options.skipFts)) {
     throw new Error('--repair-fts cannot be used with --skip-fts or GITNEXUS_SKIP_FTS=1.');
   }
+  // --drop-embeddings forces a full rebuild, which the FTS-only path never runs.
+  if (options.repairFts && options.dropEmbeddings) {
+    throw new Error('--repair-fts cannot be used with --drop-embeddings.');
+  }
   initialiseSearchFTSStemmer();
   initialiseSearchFTSCjkSegmentation();
   const contentRetention = contentRetentionFromEnvironment();
@@ -1898,8 +1903,8 @@ export async function runFullAnalysis(
             await import('../storage/analysis-artifact-cleanup.js');
           await reclaimAnalysisArtifacts(writeTarget.metaDir, prior, undefined, log, true);
         }
-        // Even an empty or pending vector job must lose its metadata references.
-        options = { ...options, force: true };
+        // The rebuild this implies is a collected `drop-embeddings` reason in
+        // runFullAnalysisInner, not a `force` rebind that reads as `--force`.
       }
       const result = await runFullAnalysisInner(
         repoPath,
@@ -2132,6 +2137,14 @@ async function runFullAnalysisInner(
     collector.add({
       key: 'parse-cache-bypass',
       text: 'parser cache bypass requested — unchanged files will be re-parsed.',
+    });
+  }
+  if (options.dropEmbeddings === true) {
+    // Even an empty or pending vector job must lose its metadata references,
+    // so the drop forces a rebuild with or without a stored checkpoint.
+    collector.add({
+      key: 'drop-embeddings',
+      text: 'embeddings are being dropped (--drop-embeddings).',
     });
   }
   /**
@@ -2610,14 +2623,6 @@ async function runFullAnalysisInner(
             `${decision.pendingNodeIds.size} pending node(s).`
         : decision.log,
     );
-    if (options.dropEmbeddings) {
-      // --drop-embeddings has always implied a rebuild here; the decision only
-      // covers the marker.
-      collector.add({
-        key: 'drop-embeddings',
-        text: 'embeddings are being dropped (--drop-embeddings) along with their resume checkpoint.',
-      });
-    }
     if (decision.action === 'resume') {
       resumeEmbeddingCheckpoint = true;
       pendingEmbeddingNodeIds = new Set(decision.pendingNodeIds);
@@ -3842,7 +3847,7 @@ async function runFullAnalysisInner(
   // Used both to drive the incremental DB writeback (when eligible) and to
   // populate meta.json.fileHashes for the next run.
   const allFilePaths: string[] = [];
-  const freshRouteOwners = new Map<string, string>();
+  const freshRoutes = new Map<string, { owner: string; unverifiedConsumers: number }>();
   let descriptionBytes = 0;
   pipelineResult.graph.forEachNode((n) => {
     const description = n.properties?.description;
@@ -3851,7 +3856,10 @@ async function runFullAnalysisInner(
       const fp = n.properties?.filePath as string | undefined;
       if (fp) allFilePaths.push(fp);
     } else if (n.label === 'Route' && typeof n.properties.filePath === 'string') {
-      freshRouteOwners.set(n.id, n.properties.filePath);
+      freshRoutes.set(n.id, {
+        owner: n.properties.filePath,
+        unverifiedConsumers: n.properties.unverifiedConsumers ?? 0,
+      });
     }
   });
   const newFileHashes = inputFileHashes
@@ -4451,24 +4459,31 @@ async function runFullAnalysisInner(
       // A mount can disappear along with its import while the route's handler file
       // stays unchanged. The new graph has no boundary edge to that old route.
       const deletedFiles = new Set(hashDiff.deleted);
+      const routeCountChanges: { id: string; count: number }[] = [];
       const persistedRoutes = await executeQuery(
-        'MATCH (r:Route) RETURN r.id AS id, r.filePath AS filePath',
+        'MATCH (r:Route) RETURN r.id AS id, r.filePath AS filePath, ' +
+          'r.unverifiedConsumers AS unverifiedConsumers',
       ).catch(async (error: unknown) => {
         // This read can trip a blocked checkpoint before write-set expansion is complete.
         await saveIncrementalDirtyState('effective-write-set', { importerExpansion });
         throw error;
       });
-      for (const { id, filePath } of persistedRoutes) {
+      for (const { id, filePath, unverifiedConsumers } of persistedRoutes) {
         if (typeof id !== 'string' || typeof filePath !== 'string') continue;
-        if (freshRouteOwners.get(id) === filePath) {
-          freshRouteOwners.delete(id);
+        const fresh = freshRoutes.get(id);
+        // Matching a client elsewhere can change the count on an unchanged route.
+        if (fresh?.owner === filePath) {
+          if (fresh.unverifiedConsumers !== Number(unverifiedConsumers ?? 0)) {
+            routeCountChanges.push({ id, count: fresh.unverifiedConsumers });
+          }
+          freshRoutes.delete(id);
           continue;
         }
 
         if (!deletedFiles.has(filePath)) effectiveWriteSet.add(filePath);
       }
       // Includes newly distinct routes that previously shared an ID with a different owner.
-      for (const owner of freshRouteOwners.values()) effectiveWriteSet.add(owner);
+      for (const { owner } of freshRoutes.values()) effectiveWriteSet.add(owner);
 
       const springConfigChanged =
         hashDiff.toWrite.some((filePath) => classifySpringConfigFile(filePath) !== null) ||
@@ -4986,6 +5001,9 @@ async function runFullAnalysisInner(
         //     must surface instead of silently skipping (that silent skip was
         //     how #2409 hid its root cause).
         progress('lbug', 62, `Removing rows for changed files (0/${filesToDelete.length})...`);
+        // A count belongs to the Route row. Update it before owned nodes are
+        // removed; any owner already selected for replacement gets its fresh graph row.
+        if (routeCountChanges.length > 0) await updateRouteConsumerCounts(routeCountChanges);
         await deleteNodesForFiles(filesToDelete, {
           onChunk: (done, total) =>
             progress('lbug', 62, `Removing rows for changed files (${done}/${total})...`),
