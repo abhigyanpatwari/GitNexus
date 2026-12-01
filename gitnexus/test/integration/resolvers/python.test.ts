@@ -5175,6 +5175,45 @@ class Service:
         def load(self) -> bool:
             return False
 `,
+      // The name is bound before the def and rebound after it. A deferred
+      // annotation reads the module-end binding, as typing.get_type_hints does.
+      'postponed.py': `from __future__ import annotations
+
+from settings import Config
+
+
+def read_postponed(cfg: Config) -> bool:
+    return cfg.load()
+
+
+class Config:
+    def load(self) -> bool:
+        return False
+`,
+      'quoted.py': `from settings import Config
+
+
+def read_quoted(cfg: "Config") -> bool:
+    return cfg.load()
+
+
+class Config:
+    def load(self) -> bool:
+        return False
+`,
+      'redefined.py': `class Config:
+    def first(self) -> bool:
+        return True
+
+
+def read_deferred(config: "Config") -> bool:
+    return config.second()
+
+
+class Config:
+    def second(self) -> bool:
+        return True
+`,
     });
     result = await runPipelineFromRepo(repoDir, () => {});
   }, 60000);
@@ -5213,7 +5252,7 @@ class Service:
     expect(callsFrom('export')).toEqual(['store@service.py']);
   });
 
-  it('keeps the position for a name already bound at the def, so a later rebinding does not hide it', () => {
+  it('keeps the position for an eager annotation already bound at the def, so a later rebinding does not hide it', () => {
     expect(callsFrom('read_first')).toEqual(['first@rebound.py']);
     expect(callsFrom('read_second')).toEqual(['second@rebound.py']);
   });
@@ -5225,5 +5264,29 @@ class Service:
 
   it('reads an unquoted annotation where the def runs, not from a later class-local name', () => {
     expect(callsFrom('configure')).toEqual(['load@settings.py']);
+  });
+
+  const callEdgesIn = (file: string): string[] =>
+    getRelationships(result, 'CALLS')
+      .filter((c) => c.sourceFilePath === file)
+      .map((c) => `${c.rel.sourceId} -> ${c.rel.targetId} @ ${c.targetFilePath}`)
+      .sort();
+
+  it('reads a future-deferred annotation as of module end when its import is rebound after the def', () => {
+    expect(callEdgesIn('postponed.py')).toEqual([
+      'Function:postponed.py:read_postponed -> Method:postponed.py:Config.load#0 @ postponed.py',
+    ]);
+  });
+
+  it('reads a quoted annotation as of module end when its import is rebound after the def', () => {
+    expect(callEdgesIn('quoted.py')).toEqual([
+      'Function:quoted.py:read_quoted -> Method:quoted.py:Config.load#0 @ quoted.py',
+    ]);
+  });
+
+  it('reads a quoted annotation as of module end when its class is redefined after the def', () => {
+    expect(callEdgesIn('redefined.py')).toEqual([
+      'Function:redefined.py:read_deferred -> Method:redefined.py:Config.second#0 @ redefined.py',
+    ]);
   });
 });

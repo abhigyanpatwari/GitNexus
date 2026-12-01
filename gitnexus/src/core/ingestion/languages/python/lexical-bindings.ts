@@ -399,15 +399,14 @@ export function applyPythonLexicalBindings(
     }
     return index.get(name);
   };
-  /** Is `name` claimed by the nearest environment that binds it, but only at
-   *  positions after `at`? A forward reference: nothing binds it yet there. */
-  const boundOnlyAfter = (from: Environment, name: string, at: Range): boolean => {
+  /** Does the nearest environment that binds `name` (re)bind it after `at`?
+   *  Then the value at module end can differ from the one bound at `at`. */
+  const boundAfter = (from: Environment, name: string, at: Range): boolean => {
     for (let env: Environment | undefined = from; env; env = env.parent) {
       const claims = claimsNamed(env, name);
       if (claims === undefined) continue;
-      return claims.every(
+      return claims.some(
         (claim) =>
-          claim.hoisted !== true &&
           claim.availableFrom !== undefined &&
           (claim.availableFrom.startLine > at.startLine ||
             (claim.availableFrom.startLine === at.startLine &&
@@ -531,14 +530,17 @@ export function applyPythonLexicalBindings(
             : env;
         extra['@type.lookup-scope'] = syntheticCapture('@type.lookup-scope', node, id(lookupEnv));
         // A deferred parameter or return annotation (a string, or any one under
-        // `from __future__ import annotations`) types the value at CALL time,
-        // when the module has run to its end. It may name a class bound later
-        // in the file, including the method's own class
-        // (`def from_config(cls) -> "UserService"`). Such a name is read with
-        // no position. An eager annotation is evaluated at the `def`, and a
-        // name already bound there keeps its position, so a later rebinding
-        // does not change or blur it. Only the name the resolver looks up
-        // decides: `models.User` looks up `models`, `"Config[Later]"` `Config`.
+        // `from __future__ import annotations`) is evaluated after the module
+        // has run, so it sees the module-end binding (`typing.get_type_hints`).
+        // When the nearest environment binding the name (re)binds it after the
+        // `def` (a class defined later, the method's own class in
+        // `def from_config(cls) -> "UserService"`, or a later class shadowing an
+        // earlier import), the name is read with no position and resolves to
+        // the latest binding, as a reference inside the body would. When every
+        // binding precedes the `def`, both readings agree and the position is
+        // kept. An eager annotation is evaluated at the `def` and always keeps
+        // its position. Only the name the resolver looks up decides:
+        // `models.User` looks up `models`, `"Config[Later]"` `Config`.
         const written = match['@type-binding.type']?.text.trim() ?? '';
         const lookedUp =
           (match['@type-binding.parameter'] || match['@type-binding.return']) &&
@@ -546,7 +548,7 @@ export function applyPythonLexicalBindings(
         if (lookedUp && (futureAnnotations || isQuoted(written) || isQuoted(lookedUp))) {
           const unquoted = isQuoted(lookedUp) ? lookedUp.slice(1, -1) : lookedUp;
           const [head = ''] = unquoted.split(/[.[]/, 1);
-          if (boundOnlyAfter(lookupEnv, head.trim(), mapRange(range(node))))
+          if (boundAfter(lookupEnv, head.trim(), mapRange(range(node))))
             extra['@type.lookup-deferred'] = syntheticCapture('@type.lookup-deferred', node, '');
         }
       }
