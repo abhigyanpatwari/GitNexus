@@ -152,6 +152,9 @@ const SEED = [
     `MATCH (f:File), (c:Community {id:'noise-${i}'}) WHERE f.id IN ['File:src/deps/d0.ts','File:src/deps/d1.ts','File:src/deps/d2.ts'] CREATE (f)-[:CodeRelation {type:'MEMBER_OF'}]->(c)`,
   ]).flat(),
 
+  `CREATE (:Community {id:'deep-only', heuristicLabel:'Deep only'})`,
+  `MATCH (f:File), (c:Community {id:'deep-only'}) WHERE f.filePath STARTS WITH 'src/leaves/' CREATE (f)-[:CodeRelation {type:'MEMBER_OF'}]->(c)`,
+
   // ── Shape B: module-scope CALLS + IMPORTS fan-out (#3602 Repro 1) ──
   // File:auth.ts contains a module-scope call to makeAdapter. 100 route files
   // import auth.ts. BFS from makeAdapter: depth 1 = auth.ts (via CALLS),
@@ -335,10 +338,13 @@ withTestLbugDB(
       expect(result.risk).toBe(risk);
     });
 
-    it('keeps mixed-membership enrichment within the same three database reads per chunk', async () => {
+    it('bounds enrichment to three reads for imports and two for mixed membership', async () => {
       const queries = vi.spyOn(pool, 'executeParameterized');
       try {
-        for (const target of ['AdapterConfig', 'ModuleWitness']) {
+        for (const [target, reads] of [
+          ['AdapterConfig', 3],
+          ['ModuleWitness', 2],
+        ] as const) {
           queries.mockClear();
           await backend.callTool('impact', {
             target,
@@ -350,11 +356,33 @@ withTestLbugDB(
           const membershipReads = queries.mock.calls.filter(([, query]) =>
             /type: '(?:STEP_IN_PROCESS|MEMBER_OF)'/.test(query),
           );
-          expect(membershipReads).toHaveLength(3);
+          expect(membershipReads).toHaveLength(reads);
         }
       } finally {
         queries.mockRestore();
       }
+    });
+
+    it('keeps direct and indirect module labels across mixed-evidence chunks', async () => {
+      const result = await backend.callTool('impact', {
+        target: 'FlowWitness',
+        kind: 'Interface',
+        direction: 'downstream',
+        maxDepth: 2,
+        summaryOnly: true,
+      });
+      expect(result.impactedCount).toBeGreaterThan(100);
+      expect(result.risk).toBe('HIGH');
+      expect(result.affected_modules).toContainEqual({
+        name: 'Deep only',
+        hits: 100,
+        impact: 'indirect',
+      });
+      expect(result.affected_modules).toContainEqual({
+        name: 'Imported 0',
+        hits: 3,
+        impact: 'direct',
+      });
     });
 
     it('excludes the declaring module’s imports from a downstream symbol risk score', async () => {
