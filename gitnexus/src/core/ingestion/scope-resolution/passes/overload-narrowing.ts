@@ -113,6 +113,7 @@ export function narrowOverloadCandidates(
 ): readonly SymbolDefinition[] {
   if (overloads.length === 0) return [];
 
+  const providerRejected = new Set<SymbolDefinition>();
   const arityMatches: readonly SymbolDefinition[] =
     argCount === undefined
       ? overloads
@@ -120,7 +121,10 @@ export function narrowOverloadCandidates(
           const max = d.parameterCount;
           const min = d.requiredParameterCount;
           const verdict = hookCtx?.providerArity?.(d);
-          if (verdict === 'incompatible') return false;
+          if (verdict === 'incompatible') {
+            providerRejected.add(d);
+            return false;
+          }
           if (verdict === 'compatible') return true;
           if (max !== undefined && argCount > max) {
             // Variadic marker check is C#-specific (the 'params' keyword).
@@ -147,11 +151,14 @@ export function narrowOverloadCandidates(
   // empty result is authoritative (every candidate definitively failed
   // arity, e.g., PHP variadic with required-prefix called with too few
   // args).
-  const anyUnknownBounds = overloads.some(
+  const providerEligible = providerRejected.size
+    ? overloads.filter((candidate) => !providerRejected.has(candidate))
+    : overloads;
+  const anyUnknownBounds = providerEligible.some(
     (d) => d.parameterCount === undefined && d.requiredParameterCount === undefined,
   );
   const candidates: readonly SymbolDefinition[] =
-    arityMatches.length > 0 ? arityMatches : anyUnknownBounds ? overloads : [];
+    arityMatches.length > 0 ? arityMatches : anyUnknownBounds ? providerEligible : [];
 
   let result: readonly SymbolDefinition[] = candidates;
   if (argTypes !== undefined && argTypes.length > 0) {
