@@ -138,6 +138,8 @@ export interface ReferenceSite {
   /** Explicitly named arguments and an outside-parentheses lambda, when present. */
   readonly namedArguments?: readonly string[];
   readonly hasTrailingLambda?: true;
+  /** The sole argument is a scalar literal, proving it cannot be a function value. */
+  readonly singleScalarLiteral?: true;
   /** Placement of array spreads in the call's direct argument list. */
   readonly spreadArguments?: NonNullable<Callsite['spreadArguments']>;
   /**
