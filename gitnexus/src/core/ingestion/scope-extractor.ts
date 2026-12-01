@@ -723,15 +723,18 @@ function pass2AttachDeclarations(
   }
 }
 
-function variadicParameterCapture(
+function parameterBindingCapture(
   match: CaptureMatch,
-): Pick<SymbolDefinition, 'variadicParameter'> {
+): Pick<SymbolDefinition, 'parameterNames' | 'variadicParameter'> {
+  const parameterNames = parseJsonStringArrayCapture(match['@declaration.parameter-names']);
+  const labels = parameterNames === undefined ? {} : { parameterNames };
   const index = parseIntCapture(match['@declaration.variadic-index']);
   const name = match['@declaration.variadic-name']?.text;
-  if (index === undefined || !name) return {};
+  if (index === undefined || !name) return labels;
   const requiredAfter = parseJsonStringArrayCapture(match['@declaration.required-after-vararg']);
   const trailingLambdaName = match['@declaration.trailing-lambda-name']?.text;
   return {
+    ...labels,
     variadicParameter: {
       index,
       name,
@@ -812,7 +815,7 @@ function buildDefFromDeclarationMatch(
     ...(literalMemberName !== undefined ? { literalMemberName } : {}),
     ...(parameterCount !== undefined ? { parameterCount } : {}),
     ...(requiredParameterCount !== undefined ? { requiredParameterCount } : {}),
-    ...variadicParameterCapture(match),
+    ...parameterBindingCapture(match),
     ...(parameterTypes !== undefined ? { parameterTypes } : {}),
     ...(declaredParameterTypes !== undefined ? { declaredParameterTypes } : {}),
     ...(parameterTypeClasses !== undefined ? { parameterTypeClasses } : {}),
