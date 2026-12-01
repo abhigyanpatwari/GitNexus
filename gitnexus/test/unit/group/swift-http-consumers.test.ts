@@ -135,17 +135,19 @@ let sessionStore = SessionStore()
     ]);
   });
 
-  it('defaults request to GET only on Alamofire AF, not on arbitrary wrappers', () => {
+  it('defaults request to GET on Alamofire AF and Session, not on arbitrary wrappers', () => {
     expect(
       scan(`
-        Alamofire.AF.request("/v1/items")
-        _ = try await client.request("/v1/items")
-        _ = try await session.request(path: "/v1/items")
+        Alamofire.AF.request("/v1/a")
+        _ = session.request("/v1/b")
+        _ = Session.default.request("/v1/c")
+        _ = try await client.request("/v1/d")
       `),
     ).toEqual([
-      { method: 'GET', path: '/v1/items', framework: 'swift-request' },
-      { method: '*', path: '/v1/items', framework: 'swift-request' },
-      { method: '*', path: '/v1/items', framework: 'swift-request' },
+      { method: 'GET', path: '/v1/a', framework: 'swift-request' },
+      { method: 'GET', path: '/v1/b', framework: 'swift-request' },
+      { method: 'GET', path: '/v1/c', framework: 'swift-request' },
+      { method: '*', path: '/v1/d', framework: 'swift-request' },
     ]);
   });
 

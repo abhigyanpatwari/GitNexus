@@ -35,10 +35,20 @@ describe('Swift HTTP plugin and the optional-grammar runtime opt-out', () => {
     vi.resetModules();
   });
 
-  it('is disabled and unregistered when GITNEXUS_SKIP_OPTIONAL_GRAMMARS names swift', async (ctx) => {
-    if (!(await swiftBindingAvailable())) ctx.skip();
+  // Needs no native binding: the loader reports the opt-out from the env, and
+  // the registry leaves `.swift` out for a null plugin, so this always runs.
+  it('reports Swift as opted out and leaves .swift unregistered under the opt-out', async () => {
     const { plugin, forSwift, runtimeSkipped } = await loadFresh('swift');
     expect(runtimeSkipped).toBe(true);
+    expect(plugin).toBeNull();
+    expect(forSwift).toBeUndefined();
+  });
+
+  // Without the binding the plugin is null either way, so only an install that
+  // has it can show the opt-out is what turns an available plugin off.
+  it('turns an otherwise-available plugin off when the opt-out names swift', async (ctx) => {
+    if (!(await swiftBindingAvailable())) ctx.skip();
+    const { plugin, forSwift } = await loadFresh('swift');
     expect(plugin).toBeNull();
     expect(forSwift).toBeUndefined();
   });

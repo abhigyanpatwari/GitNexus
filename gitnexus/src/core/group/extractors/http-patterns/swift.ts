@@ -27,7 +27,8 @@ import type { HttpDetection, HttpLanguagePlugin } from './types.js';
  *      (`.post`, `HTTPMethod.head`, `"POST"`). The wildcard `*`, which the
  *      matcher pairs with a provider of any verb on the path, means only
  *      "no method evidence": no `method:` on a non-Alamofire receiver (on
- *      `AF` it is GET, Alamofire's default) or a `method:` the scan cannot
+ *      `AF` or an Alamofire `Session` it is GET, `request`'s default) or a
+ *      `method:` the scan cannot
  *      read (a variable, `config.method`). A readable value that is not a
  *      verb providers can carry (`.query`, `"FOO"`) is known evidence of a
  *      method nothing can match, so the call is not emitted at all.
@@ -97,9 +98,6 @@ const VERB_TO_HTTP = new Map([
 ]);
 
 const PATH_LABELS = new Set(['path', 'url']);
-
-/** Receivers known to be Alamofire's global session, whose `request` defaults to GET. */
-const ALAMOFIRE_RECEIVERS = new Set(['AF', 'Alamofire.AF']);
 
 /** Evidence that a type declaration talks HTTP. */
 const HTTP_IMPL_RE = /\b(?:URLSession|URLRequest|Alamofire)\b|\bAF\s*\./;
@@ -236,14 +234,33 @@ interface ReceiverScope {
   alamofire: boolean;
   /** The file declares or binds its own `AF`, which shadows Alamofire's. */
   ownsAF: boolean;
+  /** `Session` is Alamofire's: imported and not declared by the file. */
+  alamofireSession: boolean;
 }
 
-function isClientReceiver(receiver: string, scope: ReceiverScope): boolean {
-  const r = receiver.replace(/[?!\s]/g, '').replace(/^self\./, '');
-  // Alamofire's global session only where the module is imported and `AF`
-  // is not the file's own type or binding: the name alone proves nothing.
-  if (r === 'Alamofire.AF') return scope.alamofire;
-  if (r === 'AF') return scope.alamofire && !scope.ownsAF;
+/** `self.client?` → `client`. */
+function normalizeReceiver(receiver: string): string {
+  return receiver.replace(/[?!\s]/g, '').replace(/^self\./, '');
+}
+
+/**
+ * The receiver is Alamofire's: `AF` / `Alamofire.AF`, a `Session` used
+ * statically (`Session.default`), or a name the file binds only to `Session`.
+ * Only where the module is imported and the name is not the file's own.
+ */
+function isAlamofireReceiver(r: string, scope: ReceiverScope): boolean {
+  if (!scope.alamofire) return false;
+  if (r === 'Alamofire.AF') return true;
+  if (r === 'AF') return !scope.ownsAF;
+  if (!scope.alamofireSession) return false;
+  if (r.replace(/^Alamofire\./, '').split('.')[0] === 'Session') return true;
+  if (r.includes('.')) return false;
+  const bound = scope.bindings.get(r);
+  return !!bound && [...bound].every((t) => t === 'Session');
+}
+
+function isClientReceiver(r: string, scope: ReceiverScope): boolean {
+  if (isAlamofireReceiver(r, scope)) return true;
   // Static use of a client type: `APIClient.get`, `APIClient.shared.get`.
   if (scope.types.has(r.split('.')[0])) return true;
   // Instance chains (`vm.client.get`) need data flow; only a bound name resolves.
@@ -355,23 +372,23 @@ function readMethodArg(value: Parser.SyntaxNode | null | undefined): string | nu
 }
 
 /**
- * Verb of a `request(...)` call. GET is Alamofire's default only; a custom
- * `request` wrapper's default verb is unknown, so it stays a wildcard.
+ * Verb of a `request(...)` call. GET is Alamofire's default (`AF` and any
+ * `Session`); a custom `request` wrapper's default is unknown, so it stays `*`.
  */
-function requestMethod(args: Parser.SyntaxNode[], receiver: string): string | null {
+function requestMethod(args: Parser.SyntaxNode[], alamofire: boolean): string | null {
   const methodArg = args.find((a) => argLabel(a) === 'method');
   if (methodArg) return readMethodArg(methodArg.childForFieldName('value'));
-  return ALAMOFIRE_RECEIVERS.has(receiver) ? 'GET' : '*';
+  return alamofire ? 'GET' : '*';
 }
 
 /** HTTP verb and framework label for a call, or null when `fn` is not an HTTP call. */
 function callVerb(
   fn: string,
   args: Parser.SyntaxNode[],
-  receiver: string,
+  alamofire: boolean,
 ): { method: string; framework: string } | null {
   if (fn === 'request') {
-    const method = requestMethod(args, receiver);
+    const method = requestMethod(args, alamofire);
     return method ? { method, framework: 'swift-request' } : null;
   }
   const verb = VERB_TO_HTTP.get(fn);
@@ -387,11 +404,11 @@ function pathArgument(args: Parser.SyntaxNode[]): Parser.SyntaxNode | null {
 
 function detectCall(captures: CaptureMap, scope: ReceiverScope): HttpDetection | null {
   const fn = captures.fn?.text;
-  const receiver = captures.recv?.text.replace(/\s/g, '') ?? '';
+  const receiver = normalizeReceiver(captures.recv?.text ?? '');
   const args = captures.args?.namedChildren.filter((n) => n.type === 'value_argument') ?? [];
   if (!fn || args.length === 0 || !isClientReceiver(receiver, scope)) return null;
 
-  const verb = callVerb(fn, args, receiver);
+  const verb = callVerb(fn, args, isAlamofireReceiver(receiver, scope));
   const pathNode = pathArgument(args);
   const path = swiftStringLiteral(pathNode);
   if (!verb || !pathNode || path === null || !looksLikeUrlPath(path)) return null;
@@ -451,9 +468,14 @@ export const SWIFT_HTTP_PLUGIN: HttpLanguagePlugin | null =
           const declared = declaredTypeNames(tree.rootNode);
           const owns = (name: string) => bindings.has(name) || declared.has(name);
           const alamofire = importsAlamofire(tree.rootNode);
-          // Alamofire's `Session`, unless the file declares its own.
-          if (alamofire && !declared.has('Session')) types.add('Session');
-          const scope: ReceiverScope = { types, bindings, alamofire, ownsAF: owns('AF') };
+          const scope: ReceiverScope = {
+            types,
+            bindings,
+            alamofire,
+            ownsAF: owns('AF'),
+            // Alamofire's `Session`, unless the file declares its own.
+            alamofireSession: alamofire && !declared.has('Session'),
+          };
           const out: HttpDetection[] = [];
           for (const match of runCompiledPatterns(CALL_PATTERNS, tree)) {
             const detection = detectCall(match.captures, scope);
