@@ -348,7 +348,7 @@ function wildcardRequest(
     // declared in the module can shadow a package star for the entire file.
     const declared = local?.length
       ? [...local, ...indexed.filter((ref) => ref.origin !== 'local')]
-      : indexed;
+      : indexed.filter((ref) => ref.origin !== 'local');
     const visible = own?.get(name)?.filter((ref) => ref.origin !== 'wildcard') ?? [];
     if (!declared.length && !visible.length) continue;
     if (
