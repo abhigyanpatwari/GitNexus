@@ -9586,8 +9586,11 @@ export class LocalBackend {
         ? { processes: new Set<string>(), modules: new Set<string>() }
         : undefined;
     const mixedMembership = riskGroups !== undefined && importsOnlyCount < impacted.length;
-    const membershipParams = (ids: string[]) =>
-      mixedMembership ? { ids, riskIds: ids.filter((id) => symbolEvidenceDepth.has(id)) } : { ids };
+    const membershipParams = (ids: string[]) => {
+      if (!mixedMembership) return { ids };
+      const riskIds = ids.filter((id) => symbolEvidenceDepth.has(id));
+      return riskIds.length ? { ids, riskIds } : { ids };
+    };
     let affectedProcesses: any[] = [];
     let affectedModules: any[] = [];
     // Per-symbol process membership: maps impacted symbol id -> list of processes
@@ -9662,6 +9665,7 @@ export class LocalBackend {
         if (chunksProcessed >= MAX_CHUNKS) break;
         chunksProcessed++;
         const ids = batch.map((item) => String(item.id ?? ''));
+        const params = membershipParams(ids);
 
         try {
           // Use parameterized list to avoid building long query strings
@@ -9671,15 +9675,15 @@ export class LocalBackend {
             MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
             WHERE s.id IN $ids
             WITH p, COUNT(DISTINCT s.id) AS hits, MIN(r.step) AS minStep
-                 ${mixedMembership ? ', MAX(CASE WHEN s.id IN $riskIds THEN 1 ELSE 0 END) AS riskHit' : ''}
+                 ${params.riskIds ? ', MAX(CASE WHEN s.id IN $riskIds THEN 1 ELSE 0 END) AS riskHit' : ''}
             OPTIONAL MATCH (ep {id: p.entryPointId})
             RETURN p.id AS pId, p.heuristicLabel AS name, p.processType AS processType,
                    p.entryPointId AS entryPointId, hits, minStep, p.stepCount AS stepCount,
                    ep.name AS epName, labels(ep)[0] AS epType, ep.filePath AS epFilePath
-                   ${mixedMembership ? ', riskHit' : ''}
+                   ${params.riskIds ? ', riskHit' : ''}
             ORDER BY pId
           `,
-            membershipParams(ids),
+            params,
           ).catch((err) => {
             rethrowSymbolIdentityError(err);
             processQueryFailed = true;
@@ -9847,6 +9851,7 @@ export class LocalBackend {
       // Helper to run a single module chunk and accumulate hits by name
       const runModuleChunk = async (idsChunk: string[]) => {
         if (!idsChunk || idsChunk.length === 0) return;
+        const params = membershipParams(idsChunk);
         try {
           const rows = await executeParameterized(
             repo.lbugPath,
@@ -9854,12 +9859,12 @@ export class LocalBackend {
             MATCH (s)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
             WHERE s.id IN $ids
             RETURN c.heuristicLabel AS name, COUNT(DISTINCT s.id) AS hits
-                   ${mixedMembership ? ', false AS forRisk' : ''}
+                   ${params.riskIds ? ', false AS forRisk' : ''}
             ORDER BY hits DESC, name
             LIMIT 20
-            ${riskModuleQuery}
+            ${params.riskIds ? riskModuleQuery : ''}
           `,
-            membershipParams(idsChunk),
+            params,
           ).catch((err) => {
             rethrowSymbolIdentityError(err);
             moduleQueryFailed = true;
@@ -9925,8 +9930,14 @@ export class LocalBackend {
         }
       };
 
-      for (const chunkIds of chunk(d1IdsArr, CHUNK_SIZE)) {
-        await runDirectModuleChunk(chunkIds);
+      // When the whole mixed walk is at depth one, every reported module is direct.
+      // The aggregation has already answered that question for every displayed group.
+      if (mixedMembership && directCount === impacted.length && !moduleQueryFailed) {
+        for (const name of moduleHitsMap.keys()) directModuleSet.add(name);
+      } else {
+        for (const chunkIds of chunk(d1IdsArr, CHUNK_SIZE)) {
+          await runDirectModuleChunk(chunkIds);
+        }
       }
 
       // Build final moduleRows array from aggregated hits map, sorted & limited
