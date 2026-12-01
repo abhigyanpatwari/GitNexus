@@ -57,6 +57,7 @@ import {
   isNamespaceNameShadowed,
   isOwnerNameShadowedBySomethingElse,
   lookupBindingsAt,
+  lookupNameClaim,
 } from '../scope/walkers.js';
 import {
   collectNamespaceTargets,
@@ -410,6 +411,11 @@ function findNamespaceValueRefTarget(
   return published === 'ambiguous' || published === undefined ? 'owned' : published;
 }
 
+export interface PropertyDispatchOptions extends NamespaceTargetOptions {
+  readonly isBuiltInName?: (name: string) => boolean;
+  readonly externalReceiverNames?: ReadonlySet<string>;
+}
+
 export function emitPropertyDispatchCalls(
   graph: KnowledgeGraph,
   scopes: ScopeResolutionIndexes,
@@ -424,7 +430,7 @@ export function emitPropertyDispatchCalls(
    * so the CALL and the REGISTRATION forms of `hub.fn` cannot disagree.
    */
   publishesImportedNames = false,
-  namespaceOptions?: NamespaceTargetOptions,
+  namespaceOptions?: PropertyDispatchOptions,
   recordSourceBinding?: SourceBindingRecorder,
 ): {
   usesEmitted: number;
@@ -486,6 +492,15 @@ export function emitPropertyDispatchCalls(
         calleeIdSink !== undefined ? { sink: calleeIdSink, filePath: parsed.filePath } : undefined;
       for (const site of parsed.referenceSites) {
         if (site.kind !== 'call' || site.callForm !== 'member') continue;
+        const receiver = site.explicitReceiver?.name;
+        if (
+          receiver !== undefined &&
+          (namespaceOptions?.isBuiltInName?.(receiver) === true ||
+            namespaceOptions?.externalReceiverNames?.has(receiver) === true) &&
+          lookupNameClaim(site.inScope, receiver, scopes).status === 'absent'
+        ) {
+          continue;
+        }
         const defs = registrations.get(site.name);
         if (defs === undefined) continue;
         for (const def of defs.values()) {

@@ -350,3 +350,54 @@ export const arrowRegistry = { onEvent: handler };
     expect(edge!.rel.reason).toBe(VALUE_REF_REASON);
   });
 });
+
+describe('unshadowed built-in/global receivers skip property-dispatch', () => {
+  let repoDir: string;
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-ts-global-dispatch-'));
+    writeFixtureRepo(repoDir, {
+      'src/site.ts': `
+export function allUsers(): void {}
+export function keysHelper(): void {}
+export function reflectHelper(): void {}
+export const siteRegistry = {
+  all: allUsers,
+  keys: keysHelper,
+  get: reflectHelper,
+};
+`,
+      'src/worker.ts': `
+export async function runWorker(): Promise<void> {
+  await Promise.all([]);
+  Object.keys({});
+  Reflect.get({}, 'x');
+}
+export function runShadowed(): void {
+  const Promise = { all: () => {} };
+  Promise.all([]);
+}
+`,
+    });
+    result = await runPipelineFromRepo(repoDir, () => {}, {});
+  }, 120000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('does not synthesize property-dispatch CALLS on unshadowed Promise, Object, or Reflect', () => {
+    const workerCalls = edgesFrom(getRelationships(result, 'CALLS'), 'src/worker.ts').filter(
+      (c) => c.source === 'runWorker' && c.rel.reason === DISPATCH_REASON,
+    );
+    expect(workerCalls).toEqual([]);
+  });
+
+  it('keeps shadowed local receivers eligible for property-dispatch', () => {
+    const shadowedCalls = edgesFrom(getRelationships(result, 'CALLS'), 'src/worker.ts').filter(
+      (c) => c.source === 'runShadowed' && c.rel.reason === DISPATCH_REASON,
+    );
+    expect(shadowedCalls.map((c) => c.target)).toEqual(['allUsers']);
+  });
+});
