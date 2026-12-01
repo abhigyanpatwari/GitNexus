@@ -77,6 +77,7 @@ import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import {
   synthesizePropertyAssignmentLoop,
+  callableAssignment,
   type PropertyLoopContext,
 } from '../typescript/property-assignment-loop.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
@@ -144,6 +145,7 @@ const JS_CALLABLE_CAPTURE_OPTIONS = {
   parameterNodeTypes: new Set(['identifier', 'rest_pattern', 'assignment_pattern']),
   bindingNodeTypes: new Set(['variable_declarator']),
   assignmentNodeTypes: new Set(['assignment_expression', 'augmented_assignment_expression']),
+  extractAssignment: callableAssignment,
   identifierNodeTypes: new Set([
     'identifier',
     'property_identifier',
