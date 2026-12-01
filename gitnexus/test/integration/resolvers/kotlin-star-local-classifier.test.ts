@@ -153,6 +153,49 @@ interface Other
   });
 });
 
+describe('Kotlin package-star factories beside private constructors', () => {
+  const provider = 'src/main/kotlin/factories/Provider.kt';
+  const caller = 'src/main/kotlin/app/Caller.kt';
+  const sibling = 'src/main/kotlin/app/Sibling.kt';
+  const fixture = useFixture('kotlin-star-private-constructors', {
+    [provider]: `package factories
+fun Primary(value: Int): String = "primary factory $value"
+fun Secondary(value: Int): String = "secondary factory $value"
+fun Secondary(value: String, extra: Int): String = "$value $extra"`,
+    [caller]: `package app
+import factories.*
+class Primary private constructor(val value: Int) {
+    fun insidePrimary(): Primary = Primary(1)
+    class Nested { fun insideNested(): Primary = Primary(2) }
+}
+class Secondary {
+    private constructor(value: Int)
+    constructor(value: String, extra: Int)
+    fun insideSecondary(): Secondary = Secondary(3)
+}
+fun outsidePrimary(): String = Primary(4)
+fun outsideSecondary(): String = Secondary(5)
+fun publicSecondary(): Secondary = Secondary("six", 6)`,
+    [sibling]: `package app
+import factories.*
+fun siblingPrimary(): String = Primary(7)`,
+  });
+
+  it('uses the star factory only where every matching constructor is inaccessible', () => {
+    const calls = getRelationships(fixture(), 'CALLS');
+    expect(
+      calls
+        .filter((edge) => edge.targetFilePath === provider)
+        .map((edge) => [edge.source, edge.target])
+        .sort(),
+    ).toEqual([
+      ['outsidePrimary', 'Primary'],
+      ['outsideSecondary', 'Secondary'],
+      ['siblingPrimary', 'Primary'],
+    ]);
+  });
+});
+
 describe('Kotlin package-star factory overloads', () => {
   const first = 'src/main/kotlin/one/Factories.kt';
   const other = 'src/main/kotlin/two/Factories.kt';
