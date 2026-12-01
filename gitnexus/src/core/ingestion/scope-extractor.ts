@@ -1518,6 +1518,9 @@ function pass5CollectReferences(
       ...(propertyKeyCap?.text !== undefined && propertyKeyCap.text.length > 0
         ? { propertyKey: propertyKeyCap.text }
         : {}),
+      ...(match['@reference.preceding-member-write']
+        ? { precedingMemberWrite: match['@reference.preceding-member-write'].range }
+        : {}),
       ...(propertyOwnerCap !== undefined
         ? {
             propertyOwner: {
@@ -2062,6 +2065,7 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@reference.type-arguments',
   '@reference.property-key',
   '@reference.property-owner',
+  '@reference.preceding-member-write',
   '@reference.property-owner-straight',
   '@reference.property-owner-clobber',
   '@reference.property-loop',
