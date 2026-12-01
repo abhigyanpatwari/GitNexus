@@ -11,13 +11,27 @@ export function acceptsSpread(
   return !names?.length || (names.length === 1 && names[0] === parameter.name);
 }
 
+export function acceptsArgumentNames(
+  declared: readonly string[] | undefined,
+  names: readonly string[] | undefined,
+): boolean {
+  return !declared || !names?.some((name) => !declared.includes(name));
+}
+
 function bindsNamedArguments(def: SymbolDefinition, callsite: Callsite): boolean {
-  const declared = def.parameterNames;
-  if (declared && callsite.namedArguments?.some((name) => !declared.includes(name))) return false;
+  if (!acceptsArgumentNames(def.parameterNames, callsite.namedArguments)) return false;
   const parameter = def.variadicParameter;
   const trailingName = callsite.hasTrailingLambda
     ? (parameter?.trailingLambdaName ?? resolvedLambdaTailName(def))
     : undefined;
+  // An outside lambda supplies the last parameter exactly once, even when it
+  // has a default. A final vararg itself only accepts parenthesized arguments.
+  if (
+    parameter &&
+    callsite.hasTrailingLambda &&
+    (!trailingName || callsite.namedArguments?.includes(trailingName))
+  )
+    return false;
   return !parameter?.requiredAfter?.some(
     (name) => name !== trailingName && !callsite.namedArguments?.includes(name),
   );
