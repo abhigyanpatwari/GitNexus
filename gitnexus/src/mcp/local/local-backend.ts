@@ -9846,6 +9846,7 @@ export class LocalBackend {
            MATCH (s)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
            WHERE s.id IN $riskIds
            RETURN DISTINCT c.heuristicLabel AS name, 0 AS hits, true AS forRisk
+           ORDER BY name
            LIMIT 20`
         : '';
       // Helper to run a single module chunk and accumulate hits by name
