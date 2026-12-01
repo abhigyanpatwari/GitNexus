@@ -14,7 +14,7 @@ import {
 type Visibility = ReturnType<typeof declarationVisibility>;
 export interface KotlinLambdaFacts {
   readonly declarations: [string, Visibility][];
-  readonly tails: [string, string][];
+  readonly tails: [string, string | true][];
 }
 
 export const kotlinLambdaFacts = new Map<string, KotlinLambdaFacts>();
@@ -22,7 +22,9 @@ export function setKotlinLambdaFacts(file: string, facts: KotlinLambdaFacts): vo
   if (facts.declarations.length || facts.tails.length) kotlinLambdaFacts.set(file, facts);
   else kotlinLambdaFacts.delete(file);
 }
-const callableTails = new WeakMap<SymbolDefinition, string>();
+// Resolve nominal types only when an outside lambda reaches that declaration.
+type Tail = string | false | undefined;
+const callableTails = new WeakMap<SymbolDefinition, Tail | (() => Tail)>();
 
 export function captureLambdaType(
   facts: KotlinLambdaFacts,
@@ -37,8 +39,12 @@ export function captureLambdaType(
   if (accepts) facts.declarations.push([declarationPosition(name), declarationVisibility(node)]);
 }
 
-export function resolvedLambdaTailName(def: SymbolDefinition): string | undefined {
-  return callableTails.get(def);
+export function resolvedLambdaTailName(def: SymbolDefinition): Tail {
+  const tail = callableTails.get(def);
+  if (typeof tail !== 'function') return tail;
+  const result = tail();
+  callableTails.set(def, result);
+  return result;
 }
 
 const factsOf = (file: ParsedFile) =>
@@ -102,25 +108,49 @@ interface LambdaTypeIndex {
   readonly declarations: ReadonlyMap<string, Map<string, Visibility>>;
 }
 
+// These standard scalar types have no lambda conversion. An unindexed external
+// nominal type may still be a SAM, so absence of a declaration gives no verdict.
+const scalarTypes = new Set([
+  'Boolean',
+  'Byte',
+  'Short',
+  'Int',
+  'Long',
+  'UByte',
+  'UShort',
+  'UInt',
+  'ULong',
+  'Float',
+  'Double',
+  'Char',
+  'String',
+  'Number',
+  'Nothing',
+  'Unit',
+]);
+
 function acceptsNominalType(
   name: string,
   scope: Scope,
   def: SymbolDefinition,
   file: ParsedFile,
   index: LambdaTypeIndex,
-): boolean {
-  // A type parameter can hide a same-spelled classifier or the built-in Any.
-  if (def.typeParameters?.some((parameter) => parameter.name === name)) return false;
+): boolean | undefined {
+  // Type inference may bind an unqualified type parameter to a function type.
+  if (def.typeParameters?.some((parameter) => parameter.name === name)) return undefined;
   const claim = lookupNameClaim(scope.id, name, index.scopes, {
     purpose: 'type',
     position: def.nameRange,
   });
-  if (claim.status === 'blocked') return false;
+  if (claim.status === 'blocked') return undefined;
   const candidates = claim.bindings.length
     ? claim.bindings.map((ref) => ref.def)
     : visibleAliases(file, name, index.aliases);
-  if (!candidates.length)
-    return claim.status === 'absent' && (name === 'Any' || name === 'kotlin.Any');
+  if (!candidates.length) {
+    if (claim.status !== 'absent') return undefined;
+    if (name === 'Any' || name === 'kotlin.Any') return true;
+    return scalarTypes.has(name.replace(/^kotlin\./u, '')) ? false : undefined;
+  }
   const first = candidates[0];
   return (
     candidates.every((candidate) => candidate.nodeId === first.nodeId) &&
@@ -130,7 +160,7 @@ function acceptsNominalType(
 
 function linkFileTails(
   file: ParsedFile,
-  tails: ReadonlyMap<string, string>,
+  tails: ReadonlyMap<string, string | true>,
   index: LambdaTypeIndex,
 ): void {
   for (const scope of file.scopes) {
@@ -138,9 +168,14 @@ function linkFileTails(
       const name = def.nameRange && tails.get(declarationPosition(def.nameRange));
       if (!name) continue;
       const label = def.parameterNames?.at(-1);
-      if (label && acceptsNominalType(name, scope, def, file, index)) {
-        callableTails.set(def, label);
-      } else callableTails.delete(def);
+      if (!label) continue;
+      if (name === true) callableTails.set(def, label);
+      else
+        callableTails.set(def, () => {
+          const accepts = acceptsNominalType(name, scope, def, file, index);
+          if (accepts === undefined) return undefined;
+          return accepts ? label : false;
+        });
     }
   }
 }
@@ -151,15 +186,16 @@ export function linkKotlinLambdaTypes(
   files: readonly ParsedFile[],
   indexes: ScopeResolutionIndexes,
 ): void {
-  const pending = files.flatMap((file) => {
-    const tails = factsOf(file)?.tails;
-    return tails?.length ? [{ file, tails: new Map(tails) }] : [];
-  });
-  if (!pending.length) return;
+  const pending = files.filter((file) => factsOf(file)?.tails.length);
+  if (
+    !pending.length ||
+    !files.some((file) => file.referenceSites.some((site) => site.hasTrailingLambda))
+  )
+    return;
   const aliases = indexAliases(files);
   const declarations = new Map(
     files.map((file) => [file.filePath, new Map(factsOf(file)?.declarations)]),
   );
   const index = { scopes: indexes, aliases, declarations };
-  for (const { file, tails } of pending) linkFileTails(file, tails, index);
+  for (const file of pending) linkFileTails(file, new Map(factsOf(file)?.tails), index);
 }
