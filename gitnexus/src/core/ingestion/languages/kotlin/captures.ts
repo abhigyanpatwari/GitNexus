@@ -1749,11 +1749,51 @@ function argumentLabel(arg: SyntaxNode): string | undefined {
   return undefined;
 }
 
+function isScalarLiteralArgument(arg: SyntaxNode): boolean {
+  if (arg.type !== 'value_argument') return false;
+  let value = arg.lastNamedChild;
+  while (value?.isExtra) value = value.previousNamedSibling;
+  while (value?.type === 'parenthesized_expression') value = value.firstNamedChild;
+  if (value?.type === 'prefix_expression') {
+    const number = value.lastNamedChild;
+    return (
+      number !== null &&
+      ['integer_literal', 'long_literal', 'unsigned_literal', 'real_literal'].includes(number.type)
+    );
+  }
+  return (
+    value !== null &&
+    (value.type === 'null_literal' || value.type === 'unsigned_literal' || isLiteralReceiver(value))
+  );
+}
+
+function captureLambdaArgumentShape(
+  grouped: Record<string, Capture>,
+  call: SyntaxNode,
+  args: readonly SyntaxNode[],
+): void {
+  if (grouped['@reference.call.free'] && args.length === 1 && isScalarLiteralArgument(args[0])) {
+    grouped['@reference.single-scalar-literal'] = syntheticCapture(
+      '@reference.single-scalar-literal',
+      call,
+      'true',
+    );
+  }
+  if (args.at(-1)?.type === 'annotated_lambda') {
+    grouped['@reference.trailing-lambda'] = syntheticCapture(
+      '@reference.trailing-lambda',
+      call,
+      'true',
+    );
+  }
+}
+
 function captureArgumentBinding(
   grouped: Record<string, Capture>,
   call: SyntaxNode,
   args: readonly SyntaxNode[],
 ): void {
+  captureLambdaArgumentShape(grouped, call, args);
   let count = 0;
   let firstPositional: number | undefined;
   const names: string[] = [];
@@ -1773,13 +1813,6 @@ function captureArgumentBinding(
       '@reference.named-arguments',
       call,
       JSON.stringify(namedArguments),
-    );
-  }
-  if (args.at(-1)?.type === 'annotated_lambda') {
-    grouped['@reference.trailing-lambda'] = syntheticCapture(
-      '@reference.trailing-lambda',
-      call,
-      'true',
     );
   }
   if (count === 0) return;
