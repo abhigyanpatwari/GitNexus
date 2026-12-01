@@ -33,11 +33,27 @@ describe('worker enclosing scopes', () => {
         // These arrays are not consumed or replayed; resolution uses parsedFiles.
         expect(results.flatMap((result) => result.calls).length).toBe(0);
         expect(results.flatMap((result) => result.assignments).length).toBe(0);
-        const references = results
-          .flatMap((result) => result.parsedFiles)
-          .flatMap((file) => file.referenceSites);
-        expect(references.filter((reference) => reference.name === 'save').length).toBe(2);
-        expect(references.filter((reference) => reference.name === 'value').length).toBe(2);
+        const parsed = results.flatMap((result) => result.parsedFiles);
+        expect(parsed.map((file) => file.filePath).sort()).toEqual(
+          names.map((name) => name + '.ts').sort(),
+        );
+        for (const { referenceSites } of parsed) {
+          expect(referenceSites.filter((site) => site.name === 'save')).toMatchObject([
+            { kind: 'call', explicitReceiver: { name: 'client' } },
+          ]);
+          const value = referenceSites.filter((site) => site.name === 'value');
+          expect(value).toHaveLength(2);
+          expect(value).toEqual(
+            expect.arrayContaining([
+              expect.objectContaining({ kind: 'write', explicitReceiver: { name: 'client' } }),
+              expect.objectContaining({
+                kind: 'value-ref',
+                propertyKey: 'value',
+                propertyOwner: expect.objectContaining({ name: 'client', unknownValue: true }),
+              }),
+            ]),
+          );
+        }
       }
     } finally {
       await pool.terminate();
