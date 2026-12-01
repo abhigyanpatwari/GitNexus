@@ -58,19 +58,19 @@ export function synthesizePropertyAssignmentLoop(
     }
     cache.set(ancestor.id, context);
   }
-  // A classic for initializer runs once when entering that loop.
-  // It does not recreate its receiver on each iteration.
-  if (fresh && context?.inner.type === 'for_statement') {
-    const initializer = context.inner.childForFieldName('initializer');
-    if (
-      initializer &&
-      initializer.startIndex <= owner.startIndex &&
-      owner.endIndex <= initializer.endIndex
-    ) {
-      context = context.parent;
-    }
-  }
+  if (fresh && context && isForInitializer(context.inner, owner)) context = context.parent;
   if (!context) return;
   const tag = fresh ? '@declaration.fresh-object-loop' : '@reference.property-loop';
   grouped[tag] = syntheticCapture(tag, fresh ? context.inner : context.outer, '');
+}
+
+/** The initializer allocates once on loop entry, before the first iteration. */
+function isForInitializer(loop: SyntaxNode, owner: SyntaxNode): boolean {
+  if (loop.type !== 'for_statement') return false;
+  const initializer = loop.childForFieldName('initializer');
+  return (
+    initializer !== null &&
+    initializer.startIndex <= owner.startIndex &&
+    owner.endIndex <= initializer.endIndex
+  );
 }
