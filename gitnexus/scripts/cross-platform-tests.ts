@@ -256,10 +256,12 @@ const LBUG_NATIVE = [
   'test/integration/lbug-interrupted-checkpoint-recovery.test.ts',
   'test/integration/lbug-checkpoint-accounting.test.ts',
   'test/integration/lbug-rel-copy-page-padding.test.ts',
+  'test/integration/lbug-incremental-routes.test.ts',
   'test/integration/lbug-incremental-search.test.ts',
   // Retained identities and reader metadata must agree on every native platform.
   'test/integration/incremental-method-integrity.test.ts',
   'test/integration/go-incremental-method-owners.test.ts',
+  'test/integration/incremental-fetch-routes.test.ts',
   'test/integration/query-symbol-integrity.test.ts',
   'test/integration/mcp-index-generation.test.ts',
   // A real refresh worker must preserve active readers or report native contention.

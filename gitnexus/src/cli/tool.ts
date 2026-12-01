@@ -1,3 +1,4 @@
+import { resolveDetectChangesScope } from '../core/detect-changes-scope.js';
 /**
  * Direct CLI Tool Commands
  *
@@ -17,8 +18,9 @@
 
 import { writeSync } from 'node:fs';
 import { LocalBackend, VALID_NODE_LABELS } from '../mcp/local/local-backend.js';
-import { cliErrorKey, cliWarnKey } from './cli-message.js';
+import { cliError, cliErrorKey, cliWarnKey } from './cli-message.js';
 import { formatDetectChangesResult } from './detect-changes-format.js';
+import { IntegerOptionError, parseIntegerOption } from './int-option.js';
 import {
   ImpactBudgetExceededError,
   shapeImpactForAgent,
@@ -245,6 +247,25 @@ export async function contextCommand(
   output(result);
 }
 
+/** Parse the hop limit once, before loading an index or running a tool. */
+function parseToolDepth(
+  raw: string | undefined,
+  usage: 'tool.usage.impact' | 'tool.usage.trace',
+): number | undefined {
+  if (raw === undefined) return undefined;
+  try {
+    // Trace and impact accept legacy zero-padded decimal depths.
+    const normalized = raw.trim().replace(/^0+(?=\d)/, '');
+    return parseIntegerOption(normalized, '--depth', { minimum: 1 });
+  } catch (err) {
+    if (!(err instanceof IntegerOptionError)) throw err;
+    // English reason as for analyze's integer flags; the usage line stays localized.
+    cliError(err.message);
+    cliErrorKey(usage);
+    process.exit(1);
+  }
+}
+
 export async function impactCommand(
   target?: string,
   options?: {
@@ -277,6 +298,7 @@ export async function impactCommand(
     cliErrorKey('tool.usage.impact');
     process.exit(1);
   }
+  const maxDepth = parseToolDepth(options?.depth, 'tool.usage.impact');
   // Soft-validate --kind: an unknown kind is a no-op hint (the backend scores
   // it but it matches nothing), so warn and proceed rather than rejecting —
   // parity with the lenient MCP surface and forward-compatible with new labels.
@@ -306,7 +328,7 @@ export async function impactCommand(
       mode: options?.mode,
       // PDG-only statement anchor — forwarded only when --line was given.
       ...(parsedLine !== undefined ? { line: parsedLine } : {}),
-      maxDepth: options?.depth ? parseInt(options.depth, 10) : undefined,
+      maxDepth,
       includeTests: options?.includeTests ?? false,
       repo: options?.repo,
       branch: options?.branch,
@@ -398,10 +420,15 @@ export async function detectChangesCommand(options?: {
   branch?: string;
   limit?: string;
 }): Promise<void> {
+  const selection = resolveDetectChangesScope(options?.scope, options?.baseRef);
+  if ('error' in selection) {
+    output(selection, formatDetectChangesResult);
+    return;
+  }
   const limit = parseLimit(options?.limit);
   const backend = await getBackend();
   const result = await backend.callTool('detect_changes', {
-    scope: options?.scope || 'unstaged',
+    scope: selection.scope,
     base_ref: options?.baseRef,
     repo: options?.repo,
     branch: options?.branch,
@@ -511,15 +538,7 @@ export async function traceCommand(
     cliErrorKey('tool.usage.trace');
     process.exit(1);
   }
-  // Reject a non-numeric / non-positive --depth up front rather than forwarding
-  // NaN (which the backend would silently treat as the default).
-  if (options?.depth !== undefined) {
-    const parsedDepth = Number(options.depth);
-    if (!Number.isInteger(parsedDepth) || parsedDepth < 1) {
-      cliErrorKey('tool.usage.trace');
-      process.exit(1);
-    }
-  }
+  const maxDepth = parseToolDepth(options?.depth, 'tool.usage.trace');
 
   try {
     const backend = await getBackend();
@@ -531,7 +550,7 @@ export async function traceCommand(
       to: to || undefined,
       to_uid: options?.toUid,
       to_file: options?.toFile,
-      maxDepth: options?.depth ? parseInt(options.depth, 10) : undefined,
+      maxDepth,
       includeTests: options?.includeTests ?? false,
       repo: options?.repo,
       branch: options?.branch,
