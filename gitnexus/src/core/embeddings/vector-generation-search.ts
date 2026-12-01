@@ -1,6 +1,6 @@
 import type { RepoMeta } from '../../storage/repo-meta.js';
 import type { EmbeddingIdentity } from './embedding-identity.js';
-import { embeddingVectorIdentity, isEmbeddingRuntimeCompatible } from './embedding-job-identity.js';
+import { embeddingVectorIdentity, legacyVectorsServable } from './embedding-job-identity.js';
 import {
   assertOwnedVectorGeneration,
   selectVectorGeneration,
@@ -46,9 +46,7 @@ export async function searchVectorGeneration(
     exactLimit,
   );
   if (selected.kind === 'legacy') {
-    const identity = await resolveIdentity();
-    const recorded: Partial<EmbeddingIdentity> | undefined = snapshot.metadata?.embeddingCheckpoint;
-    if (!isEmbeddingRuntimeCompatible(recorded, identity)) {
+    if (!legacyVectorsServable(await resolveIdentity())) {
       logger.warn(
         'Local embedding validation changed; run analyze --embeddings to rebuild. Existing vectors are retained.',
       );

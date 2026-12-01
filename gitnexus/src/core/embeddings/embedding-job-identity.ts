@@ -27,6 +27,12 @@ export function isEmbeddingRuntimeCompatible(
   return expected.provider !== 'local' || recorded?.runtimeVersion === expected.runtimeVersion;
 }
 
+/** In-graph legacy vectors carry no runtime receipt. An embedding checkpoint
+ * names the run that wrote it, not the cached rows that run reused, so it
+ * cannot prove their provenance: unchecked local legacy vectors are never served. */
+export const legacyVectorsServable = (expected: EmbeddingIdentity): boolean =>
+  isEmbeddingRuntimeCompatible(undefined, expected);
+
 export function embeddingVectorIdentity(vector: EmbeddingIdentity): string {
   const fields: (string | number)[] = [vector.provider, vector.model, vector.dimensions];
   if (vector.provider === 'local' && vector.runtimeVersion !== undefined)

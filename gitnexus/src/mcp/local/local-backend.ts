@@ -4796,11 +4796,9 @@ export class LocalBackend {
       if (selection.kind === 'legacy') {
         const { resolveEmbeddingIdentity } =
           await import('../../core/embeddings/embedding-identity.js');
-        const { isEmbeddingRuntimeCompatible } =
+        const { legacyVectorsServable } =
           await import('../../core/embeddings/embedding-job-identity.js');
-        if (
-          !isEmbeddingRuntimeCompatible(metadata?.embeddingCheckpoint, resolveEmbeddingIdentity())
-        ) {
+        if (!legacyVectorsServable(resolveEmbeddingIdentity())) {
           if (degraded)
             degraded.reason =
               'Semantic search is unavailable because local embedding validation changed. Run gitnexus analyze --embeddings to rebuild; existing vectors are retained.';

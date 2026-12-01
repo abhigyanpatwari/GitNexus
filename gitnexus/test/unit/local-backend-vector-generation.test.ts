@@ -11,6 +11,7 @@ const mocks = vi.hoisted(() => ({
   metadata: vi.fn(),
   init: vi.fn(),
   owned: vi.fn(),
+  identity: vi.fn(),
 }));
 vi.mock('../../src/core/lbug/pool-adapter.js', async (original) => ({
   ...(await original<typeof import('../../src/core/lbug/pool-adapter.js')>()),
@@ -32,12 +33,7 @@ vi.mock('../../src/mcp/core/embedder.js', () => ({
   getEmbeddingDims: () => 4,
 }));
 vi.mock('../../src/core/embeddings/embedding-identity.js', () => ({
-  resolveEmbeddingIdentity: () => ({
-    provider: 'local',
-    model: 'model',
-    dimensions: 4,
-    runtimeVersion: LOCAL_EMBEDDING_VALIDATION_VERSION,
-  }),
+  resolveEmbeddingIdentity: mocks.identity,
 }));
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 
@@ -68,6 +64,12 @@ beforeEach(() => {
   mocks.metadata.mockResolvedValue(metadata);
   mocks.init.mockResolvedValue(undefined);
   mocks.owned.mockResolvedValue(undefined);
+  mocks.identity.mockReturnValue({
+    provider: 'local',
+    model: 'model',
+    dimensions: 4,
+    runtimeVersion: LOCAL_EMBEDDING_VALIDATION_VERSION,
+  });
 });
 
 describe('MCP generation gate', () => {
@@ -103,7 +105,9 @@ describe('MCP generation gate', () => {
     expect(mocks.init).not.toHaveBeenCalled();
     expect(mocks.owned).not.toHaveBeenCalled();
   });
-  it.each(['missing', 'unvalidated'] as const)(
+  // An unverified-count marker records the run that wrote it, not the legacy
+  // rows that run reused by content hash, so its runtime proves nothing.
+  it.each(['missing', 'unvalidated', 'unverified-count'] as const)(
     'explains rejected %s legacy metadata before embedding a CPU-fallback query',
     async (kind) => {
       const backend = new LocalBackend() as unknown as Reader;
@@ -116,6 +120,19 @@ describe('MCP generation gate', () => {
               indexedAt: 'now',
               stats: { embeddings: 1 },
               embeddingDims: 4,
+              ...(kind === 'unverified-count'
+                ? {
+                    embeddingCheckpoint: {
+                      at: 'now',
+                      nodesProcessed: 1,
+                      totalNodes: 1,
+                      chunksProcessed: 1,
+                      ...mocks.identity(),
+                      kind,
+                      pendingNodeIds: [],
+                    },
+                  }
+                : {}),
             };
       vi.spyOn(backend, 'readToolMetadata').mockResolvedValue(legacy);
       const degraded: { reason?: string } = {};
@@ -169,9 +186,11 @@ describe('MCP generation gate', () => {
     },
   );
   it.each(['present', 'empty', 'failed'] as const)(
-    'checks live vectors before embedding with an unverified count: %s',
+    'checks live HTTP legacy vectors before embedding with an unverified count: %s',
     async (count) => {
       const backend = new LocalBackend() as unknown as Reader;
+      const provider = `http:${'a'.repeat(64)}`;
+      mocks.identity.mockReturnValue({ provider, model: 'model', dimensions: 4 });
       mocks.metadata.mockResolvedValue({
         repoPath: '/repo',
         lastCommit: 'abc',
@@ -184,9 +203,8 @@ describe('MCP generation gate', () => {
           totalNodes: 1,
           chunksProcessed: 1,
           model: 'model',
-          provider: 'local',
+          provider,
           dimensions: 4,
-          runtimeVersion: LOCAL_EMBEDDING_VALIDATION_VERSION,
           kind: 'unverified-count',
           pendingNodeIds: [],
         },

@@ -126,15 +126,41 @@ describe('validated local vector space', () => {
     );
   });
 
-  it('does not fall through to unchecked legacy local vectors', async () => {
-    mocks.select.mockReturnValue({ kind: 'legacy' });
-    const embed = vi.fn();
-    await expect(
-      searchVectorGeneration(snapshot, embed, 5, 0.5, async () => validated),
-    ).resolves.toEqual([]);
-    expect(embed).not.toHaveBeenCalled();
-    expect(mocks.query).not.toHaveBeenCalled();
-  });
+  // An unverified-count marker records the run that wrote it, not the legacy
+  // rows that run reused by content hash, so its runtime proves nothing.
+  it.each([undefined, 'unverified-count'] as const)(
+    'does not fall through to unchecked legacy local vectors with checkpoint %s',
+    async (kind) => {
+      mocks.select.mockReturnValue({ kind: 'legacy' });
+      const embed = vi.fn();
+      const legacy: VectorSearchSnapshot = {
+        ...snapshot,
+        metadata: {
+          repoPath: '/repo',
+          lastCommit: 'abc',
+          indexedAt: 'now',
+          ...(kind
+            ? {
+                embeddingCheckpoint: {
+                  at: 'now',
+                  nodesProcessed: 1,
+                  totalNodes: 1,
+                  chunksProcessed: 1,
+                  ...validated,
+                  kind,
+                  pendingNodeIds: [],
+                },
+              }
+            : {}),
+        },
+      };
+      await expect(
+        searchVectorGeneration(legacy, embed, 5, 0.5, async () => validated),
+      ).resolves.toEqual([]);
+      expect(embed).not.toHaveBeenCalled();
+      expect(mocks.query).not.toHaveBeenCalled();
+    },
+  );
 
   it('preserves the HTTP legacy reader without starting a local model', async () => {
     mocks.select.mockReturnValue({ kind: 'legacy' });
