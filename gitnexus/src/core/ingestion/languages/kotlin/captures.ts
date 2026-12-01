@@ -9,6 +9,7 @@ import {
   syntheticCapture,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
+import { kotlinClassIdentity } from '../../class-extractors/configs/jvm.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { canonicalName } from './identifiers.js';
@@ -195,6 +196,20 @@ export function emitKotlinScopeCaptures(
       groupedNodes[tag] = capture.node;
     }
     if (Object.keys(grouped).length === 0) continue;
+    // Use the structural class ID for same-tail types, including heritage sources.
+    const declaration =
+      groupedNodes['@declaration.class'] ?? groupedNodes['@declaration.interface'];
+    if (declaration !== undefined) {
+      const type = kotlinClassIdentity.resolveContainerTypeOwner(declaration, filePath);
+      if (type) {
+        grouped['@declaration.qualified_name'] = syntheticCapture(
+          '@declaration.qualified_name',
+          declaration,
+          type.name,
+        );
+      }
+    }
+
     const scopeTag = Object.keys(groupedNodes).find((tag) => tag.startsWith('@scope.'));
     const scopeNode = scopeTag === undefined ? undefined : groupedNodes[scopeTag];
     const claims = scopeNode === undefined ? undefined : nameClaims.get(scopeNode.id);
