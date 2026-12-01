@@ -7,10 +7,12 @@ import { isClassLike, lookupNameClaim } from '../../scope-resolution/scope/walke
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { canonicalName } from './identifiers.js';
 import { computeKotlinArityMetadata } from './arity-metadata.js';
-import { acceptsSpread, kotlinArityCompatibility } from './arity.js';
+import { acceptsArgumentNames, acceptsSpread, kotlinArityCompatibility } from './arity.js';
 
 type ConstructorArity = {
   readonly min: number;
+  readonly names?: readonly string[];
+  readonly sam?: true;
   readonly max?: number;
   readonly variadic?: { readonly index: number; readonly name: string };
 };
@@ -19,6 +21,30 @@ export type KotlinClassifierEntry = readonly [
   arities: readonly ConstructorArity[],
 ];
 const classifiers = new Map<string, ReadonlyMap<string, readonly ConstructorArity[]>>();
+
+function primaryArity(primary: SyntaxNode): ConstructorArity {
+  const params = primary.namedChildren.filter((child) => child.type === 'class_parameter');
+  const variadic = (p: SyntaxNode) =>
+    p.namedChildren.some(
+      (child) =>
+        child.type === 'modifiers' &&
+        child.namedChildren.some((modifier) => modifier.text === 'vararg'),
+    );
+  const index = params.findIndex(variadic);
+  const names = params.flatMap((param) => {
+    const name = param.namedChildren.find((child) => child.type === 'simple_identifier');
+    return name ? [canonicalName(name.text)] : [];
+  });
+  const variadicName = names.length === params.length ? names[index] : undefined;
+  return {
+    ...(names.length === params.length && { names }),
+    ...(variadicName && { variadic: { index, name: variadicName } }),
+    min: params.filter(
+      (param, i) => i !== index && !param.children.some((child) => child.type === '='),
+    ).length,
+    max: index >= 0 ? undefined : params.length,
+  };
+}
 
 function captureKotlinClassifier(node: SyntaxNode): readonly ConstructorArity[] | undefined {
   if (node.type !== 'class_declaration' || node.parent?.type !== 'source_file' || node.hasError)
@@ -29,8 +55,8 @@ function captureKotlinClassifier(node: SyntaxNode): readonly ConstructorArity[] 
   if (body?.namedChildren.some((child) => child.type === 'companion_object')) return;
   const modifiers = node.namedChildren.find((child) => child.type === 'modifiers')?.text ?? '';
   if (node.children.some((child) => child.type === 'interface')) {
-    return /\bfun\b/u.test(modifiers) || node.children.some((child) => child.type === 'fun')
-      ? undefined
+    return node.children.some((child) => child.type === 'fun')
+      ? [{ min: 1, max: 1, names: ['function'], sam: true }]
       : [];
   }
   if (/\b(?:abstract|sealed|annotation|enum)\b/u.test(modifiers)) return;
@@ -42,24 +68,12 @@ function captureKotlinClassifier(node: SyntaxNode): readonly ConstructorArity[] 
     return {
       min: facts.requiredParameterCount ?? 0,
       max: facts.parameterCount,
+      names: facts.parameterNames ?? [],
       variadic: facts.variadicParameter,
     };
   });
-  if (primary) {
-    const params = primary.namedChildren.filter((child) => child.type === 'class_parameter');
-    const variadic = (p: SyntaxNode) =>
-      p.namedChildren.some((child) => child.type === 'modifiers' && /\bvararg\b/u.test(child.text));
-    const index = params.findIndex(variadic);
-    const name = params[index]?.namedChildren.find(
-      (child) => child.type === 'simple_identifier',
-    )?.text;
-    arities.push({
-      ...(name && { variadic: { index, name: canonicalName(name) } }),
-      min: params.filter((p) => !variadic(p) && !p.children.some((child) => child.type === '='))
-        .length,
-      max: index >= 0 ? undefined : params.length,
-    });
-  } else if (!secondary.length) arities.push({ min: 0, max: 0 });
+  if (primary) arities.push(primaryArity(primary));
+  else if (!secondary.length) arities.push({ min: 0, max: 0, names: [] });
   return arities;
 }
 
@@ -95,7 +109,9 @@ function excludesCall(def: SymbolDefinition, site: ReferenceSite): boolean {
   const shapes = classifiers.get(def.filePath)?.get(declarationPosition(def.nameRange));
   return (
     shapes?.every(
-      ({ min, max, variadic }) =>
+      ({ min, max, names, sam, variadic }) =>
+        !acceptsArgumentNames(names, site.namedArguments) ||
+        (sam === true && site.singleScalarLiteral === true) ||
         arity - (site.spreadArguments?.count ?? 0) < min ||
         (max !== undefined && (site.spreadArguments !== undefined || arity > max)) ||
         (variadic !== undefined &&
