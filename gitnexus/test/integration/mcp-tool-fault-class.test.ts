@@ -274,6 +274,27 @@ withTestLbugDB(
           { 'my param': 'login' },
           'Parameter `my param` not found.',
         ],
+        // A plain name is a Cypher identifier: any Unicode letters, and a
+        // currency sign after the first character.
+        [
+          'a misspelled non-ASCII parameter',
+          '$nomé',
+          { nome: 'login' },
+          'Parameter nomé not found.',
+        ],
+        [
+          'a parameter named with a dollar sign inside',
+          '$a$b',
+          undefined,
+          'Parameter a$b not found.',
+        ],
+        // Names are compared as spelled, without Unicode normalization.
+        [
+          'a decomposed name passed composed',
+          '$e\u0301',
+          { '\u00e9': 'login' },
+          'Parameter e\u0301 not found.',
+        ],
       ])("%s in the caller's cypher is a client fault", async (_label, ref, params, message) => {
         const response = await callThroughServer(backend, 'cypher', {
           statement: `MATCH (n:Function) WHERE n.name = ${ref} RETURN n.name AS name`,
@@ -296,6 +317,7 @@ withTestLbugDB(
 
       it.each([
         ['every parameter supplied', 'WHERE n.name = $name', { name: 'login' }],
+        ['a non-ASCII parameter supplied', 'WHERE n.name = $nomé', { nomé: 'login' }],
         ['a dollar sign only inside a string literal', "WHERE n.name <> '$name'", undefined],
       ])(
         'an uncategorized engine failure with %s is a server fault',

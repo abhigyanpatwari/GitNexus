@@ -5,7 +5,9 @@
  * to tell the caller's mistake from an engine failure.
  */
 
-const PARAMETER_NAME = /^[A-Za-z_][A-Za-z0-9_]*/;
+// A Cypher identifier, as the engine reads it: a Unicode identifier start or a
+// connector, then identifier characters or currency signs, so `$a$b` names `a$b`.
+const PARAMETER_NAME = /^[\p{ID_Start}\p{Pc}][\p{ID_Continue}\p{Sc}]*/u;
 
 /** Index of the quote that closes the literal opened at `open`, or -1. */
 function closingQuote(text: string, open: number): number {

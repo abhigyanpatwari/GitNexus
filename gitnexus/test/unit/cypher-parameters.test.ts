@@ -52,6 +52,29 @@ describe('missingCypherParameters', () => {
     expect(missingCypherParameters('RETURN $`a, $b', {})).toEqual([]);
   });
 
+  // A plain name is a Cypher identifier, as the engine reads it.
+  it.each([
+    ['a Latin letter with an accent', 'RETURN $nomé', {}, ['nomé']],
+    ['Greek letters', 'RETURN $\u03b1\u03b2', {}, ['\u03b1\u03b2']],
+    ['a CJK letter outside the BMP', 'RETURN $\u{20000}', {}, ['\u{20000}']],
+    ['a leading connector', 'RETURN $\u203fa', {}, ['\u203fa']],
+    ['a combining mark after a letter', 'RETURN $e\u0301', {}, ['e\u0301']],
+    ['a non-ASCII digit after a letter', 'RETURN $a\u0661', {}, ['a\u0661']],
+    ['a currency sign after a letter', 'RETURN $a\u20ac, $a$b', {}, ['a\u20ac', 'a$b']],
+    ['a supplied non-ASCII name', 'RETURN $nomé', { nomé: 1 }, []],
+    ['a composed name for a decomposed one', 'RETURN $e\u0301', { '\u00e9': 1 }, ['e\u0301']],
+  ] as const)('a plain name with %s', (_label, statement, params, missing) => {
+    expect(missingCypherParameters(statement, params)).toEqual(missing);
+  });
+
+  it.each([
+    ['a non-ASCII digit', 'RETURN $\u0661a'],
+    ['a combining mark', 'RETURN $\u0301e'],
+    ['a currency sign', 'RETURN $\u20aca'],
+  ])('reports nothing for a name that starts with %s', (_label, statement) => {
+    expect(missingCypherParameters(statement, {})).toEqual([]);
+  });
+
   it('does not take inherited properties as supplied parameters', () => {
     expect(missingCypherParameters('RETURN $toString', {})).toEqual(['toString']);
   });
