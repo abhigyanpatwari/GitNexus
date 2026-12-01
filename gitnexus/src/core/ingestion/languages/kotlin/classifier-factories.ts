@@ -81,11 +81,10 @@ function excludesCall(def: SymbolDefinition, site: ReferenceSite): boolean {
     .get(def.filePath)
     ?.get(`${def.nameRange.startLine}:${def.nameRange.startCol}`);
   return (
-    shapes !== undefined &&
-    shapes.every(
+    shapes?.every(
       ({ min, max }) =>
         arity < min || (max !== undefined && (site.spreadArguments !== undefined || arity > max)),
-    )
+    ) ?? false
   );
 }
 
