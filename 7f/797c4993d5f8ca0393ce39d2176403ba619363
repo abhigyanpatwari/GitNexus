@@ -1,0 +1,41 @@
+.github/scripts/changed-coverage.cjs
+  s_49b0db064966f4::t_8ee979122dd9a1 6,148-153
+.github/scripts/java-coverage-evidence.cjs
+  s_375e70eca73f45::t_cc7940dc71e332 1-65
+.github/workflows/ci-tests.yml
+  s_49b0db064966f4::t_2e28ac5d284e0e 37-38,71-76,81,622,627,741,745
+TESTING.md
+  s_49b0db064966f4::t_20acd01dd5b7d2 191,193
+gitnexus/package-lock.json
+  s_49b0db064966f4::t_6b4ea34b93e87f 80,92
+gitnexus/package.json
+  s_49b0db064966f4::t_a4eff541c5581e 151,163
+gitnexus/test/unit/changed-coverage.test.ts
+  s_49b0db064966f4::t_44400e02938705 8,14,52-53,55-60,64-89,100-204,380-385,393-398,416-417,429
+gitnexus/tools/compiler-conformance/report-java-coverage.mjs
+  s_49b0db064966f4::t_6ada7c6178ee70 1-61
+---
+{
+  "schema_version": "authorship/3.0.0",
+  "git_ai_version": "1.7.5",
+  "base_commit_sha": "7f797c4993d5f8ca0393ce39d2176403ba619363",
+  "prompts": {},
+  "sessions": {
+    "s_375e70eca73f45": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a23085-6883-7301-9e49-d470d619970f",
+        "model": "unknown"
+      },
+      "human_author": "Abhinav Pandey <abhinavpandey1230@gmail.com>"
+    },
+    "s_49b0db064966f4": {
+      "agent_id": {
+        "tool": "codex",
+        "id": "01a0d397-6e31-7cc0-883c-144c09687cea",
+        "model": "unknown"
+      },
+      "human_author": "Abhinav Pandey <abhinavpandey1230@gmail.com>"
+    }
+  }
+}
