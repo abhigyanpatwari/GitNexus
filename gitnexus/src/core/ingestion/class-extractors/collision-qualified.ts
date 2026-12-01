@@ -5,8 +5,12 @@ import type { SyntaxNode } from '../utils/ast-helpers.js';
 import { createClassExtractor, extractTypeNameFromNode } from './generic.js';
 import { visitClassOwners, type ClassOwner } from './class-owner-index.js';
 
-// Like qualifiedNodeId, but only for distinct type owners sharing a simple name in the
-// file, so languages with a namespace/package prefix keep their existing ids.
+/**
+ * Qualify a type only when distinct owners in one file share its simple name.
+ * The class node reads the per-symbol qualifiedNodeId flag. For member owners,
+ * the worker forwards resolveContainerTypeOwner independently of the extractor-wide
+ * flag. Both paths use the same per-tree set, so their graph IDs agree.
+ */
 export function createCollisionQualifiedClassExtractor(config: ClassExtractionConfig): {
   readonly classExtractor: ClassExtractor;
   readonly resolveContainerTypeOwner: NonNullable<LanguageProvider['resolveContainerTypeOwner']>;
