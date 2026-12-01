@@ -30,7 +30,7 @@ export function suppliesRequiredParameters(
   let positional = arity - (callsite.namedArguments?.length ?? 0);
   if (callsite.hasTrailingLambda) {
     positional--;
-    supplied.add(names[names.length - 1]);
+    supplied.add(names.at(-1));
   }
   // An ordinary positional value can claim the next unbound slot only before
   // a vararg. Required parameters beyond the vararg need a label or outside lambda.
@@ -43,7 +43,11 @@ export function suppliesRequiredParameters(
   return required.every((name) => supplied.has(name));
 }
 
-function bindsNamedArguments(def: SymbolDefinition, callsite: Callsite): boolean {
+function bindsNamedArguments(
+  def: SymbolDefinition,
+  callsite: Callsite,
+  trailingName: string | false | undefined,
+): boolean {
   if (!acceptsArgumentNames(def.parameterNames, callsite.namedArguments)) return false;
   const parameter = def.variadicParameter;
   if (
@@ -56,17 +60,12 @@ function bindsNamedArguments(def: SymbolDefinition, callsite: Callsite): boolean
     )
   )
     return false;
-  const trailingName = callsite.hasTrailingLambda
-    ? (parameter?.trailingLambdaName ?? resolvedLambdaTailName(def))
-    : undefined;
-  // An outside lambda supplies the last parameter exactly once, even when it
-  // has a default. A final vararg itself only accepts parenthesized arguments.
-  if (
-    parameter &&
-    callsite.hasTrailingLambda &&
-    (!trailingName || callsite.namedArguments?.includes(trailingName))
-  )
+  // An outside lambda supplies the last parameter exactly once. A final vararg
+  // itself only accepts parenthesized arguments.
+  if (callsite.hasTrailingLambda && (trailingName === false || (parameter && !trailingName)))
     return false;
+  const last = def.parameterNames?.at(-1);
+  if (callsite.hasTrailingLambda && last && callsite.namedArguments?.includes(last)) return false;
   return !parameter?.requiredAfter?.some(
     (name) => name !== trailingName && !callsite.namedArguments?.includes(name),
   );
@@ -83,12 +82,16 @@ export function kotlinArityCompatibility(
   const argCount = callsite.arity;
   if (!Number.isFinite(argCount) || argCount < 0) return 'unknown';
 
-  if (!bindsNamedArguments(def, callsite)) return 'incompatible';
+  const trailingName = callsite.hasTrailingLambda
+    ? (def.variadicParameter?.trailingLambdaName ?? resolvedLambdaTailName(def))
+    : undefined;
+  if (!bindsNamedArguments(def, callsite, trailingName)) return 'incompatible';
   const parameter = def.variadicParameter;
   const spread = callsite.spreadArguments;
   if (min !== undefined && argCount - (spread?.count ?? 0) < min) return 'incompatible';
   if (parameter) return !spread || acceptsSpread(spread, parameter) ? 'compatible' : 'incompatible';
   if (def.parameterTypes?.includes('vararg')) return 'compatible';
   if (max === undefined) return 'unknown';
-  return !spread && argCount <= max ? 'compatible' : 'incompatible';
+  if (spread || argCount > max) return 'incompatible';
+  return callsite.hasTrailingLambda && trailingName === undefined ? 'unknown' : 'compatible';
 }
