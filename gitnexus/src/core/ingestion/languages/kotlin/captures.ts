@@ -184,7 +184,7 @@ export function emitKotlinScopeCaptures(
   out.push(...synthesizeKotlinSmartCastBindings(tree.rootNode));
   out.push(...synthesizeKotlinLambdaBindings(tree.rootNode, returnTypes));
   out.push(...synthesizeKotlinInheritanceReferences(tree.rootNode));
-  out.push(...synthesizeKotlinSecondaryConstructorDeclarations(tree.rootNode));
+  out.push(...synthesizeKotlinSecondaryConstructorDeclarations(tree.rootNode, lambdaFacts));
 
   const matches = getKotlinScopeQuery().matches(tree.rootNode);
   const scopeNodes = new Set<number>();
@@ -709,7 +709,10 @@ function kotlinEnclosingTypeNameNode(node: SyntaxNode): SyntaxNode | null {
  * and the constructor name auto-hoists to the enclosing class scope (exactly the
  * binding shape a normal method declaration produces).
  */
-function synthesizeKotlinSecondaryConstructorDeclarations(rootNode: SyntaxNode): CaptureMatch[] {
+function synthesizeKotlinSecondaryConstructorDeclarations(
+  rootNode: SyntaxNode,
+  lambdaFacts: KotlinLambdaFacts,
+): CaptureMatch[] {
   const out: CaptureMatch[] = [];
   for (const ctorNode of descendantsOfType(rootNode, 'secondary_constructor')) {
     const keyword = ctorNode.namedChildren.find((c) => c.type === 'constructor');
@@ -731,6 +734,7 @@ function synthesizeKotlinSecondaryConstructorDeclarations(rootNode: SyntaxNode):
     };
 
     const arity = computeKotlinArityMetadata(ctorNode);
+    captureParameterBinding(match, ctorNode, arity, lambdaFacts);
     if (arity.parameterCount !== undefined) {
       match['@declaration.parameter-count'] = syntheticCapture(
         '@declaration.parameter-count',
@@ -1702,7 +1706,7 @@ function captureParameterBinding(
     parameterNames,
     requiredParameterNames,
     variadicParameter: parameter,
-    nominalTailType,
+    lambdaTailType,
   }: KotlinArityMetadata,
   lambdaFacts: KotlinLambdaFacts,
 ): void {
@@ -1720,11 +1724,11 @@ function captureParameterBinding(
       JSON.stringify(requiredParameterNames),
     );
   }
-  if (!parameter) return;
   const nameRange = grouped['@declaration.name']?.range;
-  if (nominalTailType && nameRange) {
-    lambdaFacts.tails.push([declarationPosition(nameRange), nominalTailType]);
+  if (lambdaTailType && nameRange) {
+    lambdaFacts.tails.push([declarationPosition(nameRange), lambdaTailType]);
   }
+  if (!parameter) return;
   grouped['@declaration.variadic-index'] = syntheticCapture(
     '@declaration.variadic-index',
     fnNode,
