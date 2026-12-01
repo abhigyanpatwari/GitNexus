@@ -156,7 +156,7 @@ export interface ReferenceSite {
     readonly straightLine?: 'standalone' | 'consecutive';
     /** A loop can revisit an earlier source position in this scope. */
     readonly loop?: Range;
-    /** The assigned expression does not name a statically known function. */
+    /** The assigned expression names no function. Its site has an empty name and no nameRange. */
     readonly unknownValue?: true;
   };
   /**
