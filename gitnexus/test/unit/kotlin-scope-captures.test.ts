@@ -1,6 +1,9 @@
 import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
 import { kotlinProvider } from '../../src/core/ingestion/languages/kotlin.js';
-import { kotlinArityCompatibility } from '../../src/core/ingestion/languages/kotlin/arity.js';
+import {
+  acceptsArgumentNames,
+  kotlinArityCompatibility,
+} from '../../src/core/ingestion/languages/kotlin/arity.js';
 import { describe, expect, it } from 'vitest';
 import { emitKotlinScopeCaptures } from '../../src/core/ingestion/languages/kotlin/captures.js';
 import { interpretKotlinTypeBinding } from '../../src/core/ingestion/languages/kotlin/interpret.js';
@@ -104,6 +107,41 @@ describe('Kotlin scope captures', () => {
         hasTrailingLambda: true,
       }),
     ).toBe('compatible');
+  });
+
+  it('rejects repeated argument labels even when the argument count fits', () => {
+    const source = `fun f(a: Int, b: Int = 0) = a + b
+      fun duplicate() = f(a = 1, a = 2)
+      fun reordered() = f(b = 2, a = 1)`;
+    const parsed = extractParsedFile(kotlinProvider, source, 'Labels.kt');
+    const def = parsed?.localDefs.find(
+      (candidate) => candidate.type === 'Function' && candidate.parameterCount === 2,
+    );
+    if (!def || !parsed) throw new Error('expected function f');
+    const calls = parsed.referenceSites.filter((site) => site.kind === 'call' && site.name === 'f');
+    expect(calls.map((site) => site.namedArguments)).toEqual([
+      ['a', 'a'],
+      ['b', 'a'],
+    ]);
+    expect(
+      calls.map((site) => kotlinArityCompatibility(def, { ...site, arity: site.arity ?? -1 })),
+    ).toEqual(['incompatible', 'compatible']);
+  });
+
+  it('reads the declaration labels at most once for reordered named arguments', () => {
+    for (const size of [16, 32, 64, 128]) {
+      const labels = Array.from({ length: size }, (_, i) => `arg${i}`);
+      let reads = 0;
+      const declared = new Proxy(labels, {
+        get(target, key, receiver) {
+          if (typeof key === 'string' && /^\d+$/.test(key)) reads++;
+          return Reflect.get(target, key, receiver);
+        },
+      });
+      expect(acceptsArgumentNames(declared, [...labels].reverse())).toBe(true);
+      expect(reads).toBeLessThanOrEqual(size);
+      expect(acceptsArgumentNames(undefined, [labels[0], labels[0]])).toBe(false);
+    }
   });
 
   it('counts trailing lambda call suffixes as call arguments', () => {
