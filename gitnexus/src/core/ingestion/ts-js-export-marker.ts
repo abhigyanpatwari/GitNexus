@@ -226,7 +226,10 @@ const CALLABLE_VALUES: ReadonlySet<string> = new Set([
   'class',
 ]);
 
-/** Each write and the pattern it writes: `x = …`, `x += …`, `x++`, `({ x } = …)`, `for (x of …)`. */
+/**
+ * Each write and the pattern it writes: `x = …`, `x += …`, `x++`,
+ * `({ x } = …)`, `for (x of …)`, `var x = …`.
+ */
 function writeTargets(root: SyntaxNode): [write: SyntaxNode, target: SyntaxNode | null][] {
   const targetOf = (field: string) => (write: SyntaxNode) =>
     [write, write.childForFieldName(field)] as [SyntaxNode, SyntaxNode | null];
@@ -239,17 +242,27 @@ function writeTargets(root: SyntaxNode): [write: SyntaxNode, target: SyntaxNode 
       .descendantsOfType('for_in_statement')
       .filter((loop) => !loopDeclaresBlockBinding(loop))
       .map(targetOf('left')),
+    // A `var` with an initializer writes the binding it (re)declares.
+    ...root
+      .descendantsOfType('variable_declarator')
+      .filter(
+        (declarator) =>
+          declarator.parent?.type === 'variable_declaration' &&
+          declarator.childForFieldName('value') !== null,
+      )
+      .map(targetOf('name')),
   ];
 }
 
 /**
- * Is the top-level binding `name` written anywhere after its declaration? A
+ * Is the top-level binding `name` written anywhere but by its `declaration`? A
  * write to a nested binding of the same name (a parameter, a local `let`, a
- * catch parameter) is not one.
+ * catch parameter, a function's `var`) is not one.
  */
-function isReassigned(root: SyntaxNode, name: string): boolean {
+function isReassigned(root: SyntaxNode, name: string, declaration: SyntaxNode): boolean {
   return writeTargets(root).some(
     ([write, target]) =>
+      write.id !== declaration.id &&
       target !== null &&
       bindsReceiver(unwrapTransparentExpression(target), name) &&
       !isExportReceiverShadowed(write, name, true),
@@ -291,12 +304,12 @@ function resolveLocalComponent(
   name: string,
   seen: Set<string> = new Set(),
 ): string | undefined {
-  // A reassigned binding has no single component: its value at the export is
-  // not its initializer. Refuse it rather than guess (`let C = memo(A); C = memo(B)`).
-  if (seen.has(name) || isReassigned(root, name)) return undefined;
+  if (seen.has(name)) return undefined;
   seen.add(name);
   const declaration = topLevelDeclaration(root, name);
-  if (declaration === undefined) return undefined;
+  // A reassigned binding has no single component: its value at the export is
+  // not its initializer. Refuse it rather than guess (`let C = memo(A); C = memo(B)`).
+  if (declaration === undefined || isReassigned(root, name, declaration)) return undefined;
   if (declaration.type !== 'variable_declarator') return name;
   const value = declaration.childForFieldName('value');
   const target = value === null ? undefined : unwrapComponentWrappers(value);

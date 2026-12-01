@@ -599,10 +599,20 @@ describe('@declaration.is-default-export (#3956)', () => {
         '{ for (var Card of [Baz]); }',
         'if (Baz) { var Card; Card = memo(Baz); }',
         'for (var i = 0, Card; i < 1; i++) Card = memo(Baz);',
+        'var Card = memo(Baz);',
+        '{ var Card = memo(Baz); }',
+        'for (var Card = memo(Baz); !Card; );',
+        'if (Baz) var Card = memo(Baz);',
       ])
         expect(defaultExports(emit, src(write), file), write).toEqual([]);
-      // A `let` / `const` loop declares a new binding.
-      for (const write of ['for (const Card of [Baz]);', 'for (let Card in { Baz });'])
+      // A `let` / `const` loop or block binding, or a function's `var`, is another binding.
+      for (const write of [
+        'for (const Card of [Baz]);',
+        'for (let Card in { Baz });',
+        '{ let Card = memo(Baz); }',
+        '{ const Card = memo(Baz); }',
+        'function inner() { if (Baz) var Card = memo(Baz); }',
+      ])
         expect(defaultExports(emit, src(write), file), write).toEqual(['Bar']);
     }
   });
