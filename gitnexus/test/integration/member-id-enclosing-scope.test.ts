@@ -119,10 +119,15 @@ end
 
   it('each member is owned by exactly its own class (HAS_METHOD edges agree)', () => {
     const edges = [...result.graph.iterRelationships()].filter((e) => e.type === 'HAS_METHOD');
+    const qualifiedPath = (id: string) => id.split(':').slice(2).join(':');
     for (const file of ['box.cpp', 'box.rb']) {
       for (const member of membersNamed('save', file)) {
         const owners = edges.filter((e) => e.targetId === member.id);
         expect(owners.length).toBe(1);
+        // The edge must come from the member's own class, not merely from one class.
+        expect(qualifiedPath(owners[0].sourceId)).toBe(
+          qualifiedPath(member.id).replace(/\.[^.]*$/, ''),
+        );
       }
     }
   });

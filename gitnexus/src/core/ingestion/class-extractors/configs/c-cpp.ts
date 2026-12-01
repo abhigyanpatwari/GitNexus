@@ -109,8 +109,9 @@ export const cppClassConfig: ClassExtractionConfig = {
   // #1995: anonymous namespaces have no `name` child, so the generic scope walker
   // drops them (empty segment) and two `namespace { struct Inner {} }` blocks in one
   // TU collapse onto a single `Inner` node. Give each anonymous namespace_definition
-  // a deterministic per-block discriminator (its start byte — stable across the
-  // sequential and worker full-file parses) so the nested types stay distinct.
+  // a deterministic per-parent ordinal (`@anon1`, `@anon2`, ... — stable across the
+  // sequential and worker full-file parses and across edits above the block) so the
+  // nested types stay distinct.
   // Returning `undefined` for every other scope — named namespaces (incl. `inline
   // namespace`), classes, structs, named unions — falls through to the default
   // name-based extraction, leaving them unchanged. Anonymous UNIONS are not matched

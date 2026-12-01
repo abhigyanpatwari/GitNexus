@@ -1,5 +1,6 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { cppAnonymousNamespaceSegment } from '../../class-extractors/configs/c-cpp.js';
+import { stripTemplateArguments } from '../../utils/template-arguments.js';
 
 const CPP_OUT_OF_LINE_SCOPE_TYPES = new Set([
   'namespace_definition',
@@ -7,6 +8,51 @@ const CPP_OUT_OF_LINE_SCOPE_TYPES = new Set([
   'struct_specifier',
   'union_specifier',
 ]);
+
+const CPP_TYPE_SPECIFIERS = new Set(['class_specifier', 'struct_specifier', 'union_specifier']);
+
+const isAnonymousNamespace = (node: SyntaxNode): boolean =>
+  node.type === 'namespace_definition' && !node.childForFieldName?.('name');
+
+/** Per tree, per parent start byte: type name → segment of the unnamed block defining it. */
+const anonTypeOwnerByTree = new WeakMap<object, Map<number, Map<string, string>>>();
+
+/**
+ * Every unnamed namespace block under one parent is the SAME C++ namespace, so
+ * `void Item::go() {}` may sit in a different block than `struct Item`. Answer
+ * the segment of the sibling block that defines `typeName`, or the definition's
+ * own block when none does. Built once per parent, so a file pays one pass over
+ * its top-level declarations however many out-of-line members it has.
+ */
+function anonymousOwnerSegment(block: SyntaxNode, typeName: string): string {
+  const parent = block.parent;
+  const treeKey = block.tree as object | undefined;
+  if (!parent || !treeKey) return cppAnonymousNamespaceSegment(block);
+  let byParent = anonTypeOwnerByTree.get(treeKey);
+  if (!byParent) {
+    byParent = new Map();
+    anonTypeOwnerByTree.set(treeKey, byParent);
+  }
+  let owners = byParent.get(parent.startIndex);
+  if (!owners) {
+    owners = new Map();
+    for (const sibling of parent.namedChildren ?? []) {
+      if (!isAnonymousNamespace(sibling)) continue;
+      for (const child of sibling.childForFieldName?.('body')?.namedChildren ?? []) {
+        const spec =
+          child.type === 'template_declaration'
+            ? child.namedChildren.find((c) => CPP_TYPE_SPECIFIERS.has(c.type))
+            : child;
+        const name =
+          spec && CPP_TYPE_SPECIFIERS.has(spec.type) ? spec.childForFieldName?.('name') : null;
+        const key = name ? stripTemplateArguments(name.text) : undefined;
+        if (key && !owners.has(key)) owners.set(key, cppAnonymousNamespaceSegment(sibling));
+      }
+    }
+    byParent.set(parent.startIndex, owners);
+  }
+  return owners.get(stripTemplateArguments(typeName)) ?? cppAnonymousNamespaceSegment(block);
+}
 
 function splitCppScopeText(raw: string): string[] {
   const segments: string[] = [];
@@ -139,8 +185,13 @@ export function resolveCppDetachedOwnerName(node: SyntaxNode): string | undefine
   let anc = node.parent;
   while (anc) {
     if (CPP_OUT_OF_LINE_SCOPE_TYPES.has(anc.type)) {
-      if (anc.type === 'namespace_definition' && !anc.childForFieldName?.('name')) {
-        ancestorScopes.push([cppAnonymousNamespaceSegment(anc)]);
+      if (isAnonymousNamespace(anc)) {
+        // Only the innermost scope can hold the qualified type directly.
+        ancestorScopes.push([
+          ancestorScopes.length === 0
+            ? anonymousOwnerSegment(anc, qualifierScopes[0])
+            : cppAnonymousNamespaceSegment(anc),
+        ]);
       } else {
         const nameText = anc.childForFieldName?.('name')?.text;
         if (nameText) ancestorScopes.push(splitCppScopeText(nameText));

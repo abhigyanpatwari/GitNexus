@@ -287,6 +287,44 @@ namespace {
     expect(findDanglingEdges(before, ['HAS_METHOD', 'HAS_PROPERTY'])).toEqual([]);
   }, 60000);
 
+  it('owns a member split across sibling unnamed namespace blocks through one class', async () => {
+    // Valid C++ (g++ -std=c++17 -fsyntax-only). Sibling unnamed blocks under one
+    // parent are ONE namespace, so `Item::go` defined in the second block belongs
+    // to the `Item` declared in the first. Under different named parents they are
+    // different namespaces and keep distinct owners.
+    const repo = createTempRepo('cpp-anon-owner', {
+      'anon.cpp': `namespace {
+  struct Item { void go(); };
+}
+namespace {
+  void Item::go() {}
+}
+namespace A { namespace { struct Item { void go() {} }; } }
+namespace B { namespace { struct Item { void go() {} }; } }
+`,
+    });
+    const res = await runPipelineFromRepo(repo, () => {}, { skipGraphPhases: true });
+
+    const goIds: string[] = [];
+    res.graph.forEachNode((n) => {
+      if (n.label === 'Method' && n.id.startsWith('Method:anon.cpp:') && n.id.includes('.go#'))
+        goIds.push(n.id);
+    });
+    const ownerOf = (id: string) =>
+      [...res.graph.iterRelationships()]
+        .filter((e) => e.type === 'HAS_METHOD' && e.targetId === id)
+        .map((e) => e.sourceId);
+
+    expect(goIds.some((id) => id.includes('@anon2'))).toBe(false);
+    for (const id of goIds) expect(ownerOf(id)).toHaveLength(1);
+    const top = goIds.filter((id) => id.startsWith('Method:anon.cpp:@anon'));
+    expect(new Set(top.flatMap(ownerOf))).toEqual(new Set(['Struct:anon.cpp:@anon1.Item']));
+    const [inA] = goIds.filter((id) => id.startsWith('Method:anon.cpp:A.'));
+    const [inB] = goIds.filter((id) => id.startsWith('Method:anon.cpp:B.'));
+    expect(ownerOf(inA)).not.toEqual(ownerOf(inB));
+    expect(findDanglingEdges(res, ['HAS_METHOD'])).toEqual([]);
+  }, 60000);
+
   it('keeps Ruby module, top-level, compact A::B, and attr_accessor members distinct', async () => {
     const repo = createTempRepo('ruby-member-id', {
       'box.rb': `
