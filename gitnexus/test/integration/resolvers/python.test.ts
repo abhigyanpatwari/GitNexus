@@ -5147,6 +5147,33 @@ def from_free_function():
     rep = make_report()
     rep.store()
 `,
+      'unicode.py': `def use_before(x: "Étoile") -> bool:
+    return x.finish()
+
+
+class Étoile:
+    def finish(self) -> bool:
+        return True
+
+
+def use_after(x: "Étoile") -> bool:
+    return x.finish()
+`,
+      'settings.py': `class Config:
+    def load(self) -> bool:
+        return True
+`,
+      'eager.py': `from settings import Config
+
+
+class Service:
+    def configure(self, cfg: Config) -> bool:
+        return cfg.load()
+
+    class Config:
+        def load(self) -> bool:
+            return False
+`,
     });
     result = await runPipelineFromRepo(repoDir, () => {});
   }, 60000);
@@ -5188,5 +5215,14 @@ def from_free_function():
   it('keeps the position for a name already bound at the def, so a later rebinding does not hide it', () => {
     expect(callsFrom('read_first')).toEqual(['first@rebound.py']);
     expect(callsFrom('read_second')).toEqual(['second@rebound.py']);
+  });
+
+  it('types a quoted Unicode class name before and after its declaration', () => {
+    expect(callsFrom('use_before')).toEqual(['finish@unicode.py']);
+    expect(callsFrom('use_after')).toEqual(['finish@unicode.py']);
+  });
+
+  it('reads an unquoted annotation where the def runs, not from a later class-local name', () => {
+    expect(callsFrom('configure')).toEqual(['load@settings.py']);
   });
 });
