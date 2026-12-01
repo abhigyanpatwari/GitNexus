@@ -1,8 +1,9 @@
 import type { ParsedFile, Range, Scope, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import { isClassLike, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import { isJvmSourceVisible } from '../jvm/source-visibility.js';
+import { kotlinUnprovenInheritance } from './qualified-callee.js';
 import { kotlinLambdaType } from './arity-metadata.js';
 import type { KotlinCaptureSideChannel } from './capture-side-channel.js';
 import {
@@ -88,17 +89,46 @@ function visibleAliases(file: ParsedFile, name: string, aliases: Aliases): Symbo
   );
 }
 
+function protectedTypeVisible(
+  def: SymbolDefinition,
+  from: Scope,
+  scopes: ScopeResolutionIndexes,
+): boolean | undefined {
+  if (!def.ownerId) return undefined;
+  // An absent base may itself derive from the protected type's owner.
+  let complete = true;
+  for (let scope: Scope | undefined = from; scope; scope = scopes.scopeTree.getParent(scope.id)) {
+    if (scope.kind !== 'Class') continue;
+    const owner = scope.ownedDefs.find((candidate) => isClassLike(candidate.type));
+    if (!owner) {
+      complete = false;
+      continue;
+    }
+    const ancestors = scopes.methodDispatch.mroFor(owner.nodeId);
+    if (owner.nodeId === def.ownerId || ancestors.includes(def.ownerId)) return true;
+    const unproven = kotlinUnprovenInheritance(scopes);
+    if (unproven.has(owner.nodeId) || ancestors.some((id) => unproven.has(id))) complete = false;
+  }
+  return complete ? false : undefined;
+}
+
 function isVisibleLambdaType(
   def: SymbolDefinition,
-  from: string,
-  declarations: ReadonlyMap<string, Map<string, Visibility>>,
-): boolean {
+  from: Scope,
+  index: LambdaTypeIndex,
+): boolean | undefined {
   const visibility =
-    def.nameRange && declarations.get(def.filePath)?.get(declarationPosition(def.nameRange));
+    def.nameRange && index.declarations.get(def.filePath)?.get(declarationPosition(def.nameRange));
   if (!visibility) return false;
+  if (visibility === 'protected') {
+    return (
+      isJvmSourceVisible(from.filePath, def.filePath, 'public') &&
+      protectedTypeVisible(def, from, index.scopes)
+    );
+  }
   return (
-    from === def.filePath ||
-    (visibility !== 'private' && isJvmSourceVisible(from, def.filePath, visibility))
+    from.filePath === def.filePath ||
+    (visibility !== 'private' && isJvmSourceVisible(from.filePath, def.filePath, visibility))
   );
 }
 
@@ -171,7 +201,7 @@ function acceptsNominalType(
   const first = candidates[0];
   return (
     candidates.every((candidate) => candidate.nodeId === first.nodeId) &&
-    isVisibleLambdaType(first, file.filePath, index.declarations)
+    isVisibleLambdaType(first, scope, index)
   );
 }
 
