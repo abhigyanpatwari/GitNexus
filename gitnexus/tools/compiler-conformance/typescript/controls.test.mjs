@@ -72,6 +72,14 @@ api.run = first;
           path.join(dir, 'use.' + extension),
           `import { api, first, second } from './provider.js';
 export function crossFile() { return api.run(); }
+${declare('const shared')} = {};
+export function sharedBeforeOverwrite() {
+  const alias = shared;
+  alias.run = first;
+  const observed = alias.run();
+  alias.run = second;
+  return observed;
+}
 export function lastWrite() {
   ${declare('const local')} = {};
   local.run = first;
@@ -165,6 +173,7 @@ export function nonCallable() {
         }
         const expected = [
           'crossFile',
+          'sharedBeforeOverwrite',
           'lastWrite',
           ...Object.keys(orderedLocals),
           'rebound',
