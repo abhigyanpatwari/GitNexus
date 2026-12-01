@@ -391,7 +391,8 @@ function assertSymbolRowIdentity(row: unknown): void {
 
 /** A symbol row's name, from its named or positional column. */
 function symbolRowName(row: { name?: unknown; 1?: unknown }): string {
-  return String(row.name ?? row[1] ?? '');
+  const name = row.name ?? row[1];
+  return typeof name === 'string' ? name : '';
 }
 
 function assertContextRefs(rows: unknown[]): void {
