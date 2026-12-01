@@ -1,6 +1,21 @@
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 
+export const propertyAssignmentQuery = `
+(assignment_expression
+  left: (member_expression
+    object: (_) @reference.property-owner
+    property: (property_identifier) @reference.property-key @reference.value-ref)
+  "=")`;
+
+/** Arithmetic and bitwise assignment compute a new primitive. Logical
+ * assignment can actually store the RHS and retains its callable-flow facts. */
+export function callableAssignment(node: SyntaxNode): readonly [] | undefined {
+  if (node.type !== 'augmented_assignment_expression') return undefined;
+  const operator = node.childForFieldName('operator')?.type;
+  return operator === '&&=' || operator === '||=' || operator === '??=' ? undefined : [];
+}
+
 const LOOP_TYPES: ReadonlySet<string> = new Set([
   'for_statement',
   'for_in_statement',
@@ -38,6 +53,29 @@ export function synthesizePropertyAssignmentLoop(
   const fresh = grouped['@declaration.fresh-object'] !== undefined;
   const owner = fresh ? nodes['@declaration.name'] : nodes['@reference.property-owner'];
   if (!owner) return;
+  let context = enclosingPropertyLoops(owner, cache, matches);
+  if (fresh && context && isForInitializer(context.inner, owner)) context = context.parent;
+  if (!context) return;
+  const tag = fresh ? '@declaration.fresh-object-loop' : '@reference.property-loop';
+  grouped[tag] = syntheticCapture(tag, fresh ? context.inner : context.outer, '');
+}
+
+/** The initializer allocates once on loop entry, before the first iteration. */
+function isForInitializer(loop: SyntaxNode, owner: SyntaxNode): boolean {
+  if (loop.type !== 'for_statement') return false;
+  const initializer = loop.childForFieldName('initializer');
+  return (
+    initializer !== null &&
+    initializer.startIndex <= owner.startIndex &&
+    owner.endIndex <= initializer.endIndex
+  );
+}
+
+function enclosingPropertyLoops(
+  owner: SyntaxNode,
+  cache: Map<number, PropertyLoopContext | null>,
+  matches: CaptureMatch[],
+): PropertyLoopContext | null {
   const uncached: SyntaxNode[] = [];
   let node = owner.parent;
   while (node && !BODY_TYPES.has(node.type) && !cache.has(node.id)) {
@@ -58,19 +96,54 @@ export function synthesizePropertyAssignmentLoop(
     }
     cache.set(ancestor.id, context);
   }
-  if (fresh && context && isForInitializer(context.inner, owner)) context = context.parent;
-  if (!context) return;
-  const tag = fresh ? '@declaration.fresh-object-loop' : '@reference.property-loop';
-  grouped[tag] = syntheticCapture(tag, fresh ? context.inner : context.outer, '');
+  return context;
 }
 
-/** The initializer allocates once on loop entry, before the first iteration. */
-function isForInitializer(loop: SyntaxNode, owner: SyntaxNode): boolean {
-  if (loop.type !== 'for_statement') return false;
-  const initializer = loop.childForFieldName('initializer');
-  return (
-    initializer !== null &&
-    initializer.startIndex <= owner.startIndex &&
-    owner.endIndex <= initializer.endIndex
-  );
+export function propertyValueNode(value: SyntaxNode | undefined): SyntaxNode | undefined {
+  while (value !== undefined) {
+    if (
+      ![
+        'parenthesized_expression',
+        'as_expression',
+        'satisfies_expression',
+        'type_assertion',
+        'non_null_expression',
+      ].includes(value.type)
+    )
+      return value;
+    const operands = value.namedChildren.filter((child) => !child.isExtra);
+    value = value.type === 'type_assertion' ? operands.at(-1) : operands[0];
+  }
+  return undefined;
+}
+
+/** A free-standing block executes with its parent. Memoize shared block ancestry. */
+export function isDefinitePropertyBody(
+  node: SyntaxNode | null,
+  cache: Map<number, boolean>,
+): boolean {
+  const path: number[] = [];
+  let body = node;
+  let definite = false;
+  while (body !== null) {
+    const known = cache.get(body.id);
+    if (known !== undefined) {
+      definite = known;
+      break;
+    }
+    path.push(body.id);
+    if (body.type === 'program') {
+      definite = true;
+      break;
+    }
+    if (body.type !== 'statement_block') break;
+    const parent = body.parent;
+    if (parent?.type !== 'statement_block' && parent?.type !== 'program') {
+      definite = BODY_TYPES.has(parent?.type ?? '');
+      break;
+    }
+    body = parent;
+  }
+  for (const id of path) cache.set(id, definite);
+  return definite;
 }
