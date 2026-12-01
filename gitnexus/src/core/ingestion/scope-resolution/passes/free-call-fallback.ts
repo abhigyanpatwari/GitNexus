@@ -69,26 +69,54 @@ import {
   type OverloadNarrowingHookCtx,
 } from './overload-narrowing.js';
 
-/** Kotlin top-level overloads in sibling files are in the same package. A local
- * declaration whose arguments cannot bind must not hide an applicable sibling. */
-function applicablePackageOverloads(
+/** Undefined keeps the selected function. Null means the provider ruled it out
+ * and no unique enclosing function applies. A replacement keeps its source claim. */
+export function applicableFunctionFallback(
   selected: SymbolDefinition | undefined,
   site: ReferenceSite,
   parsed: ParsedFile,
   claim: NameClaimResult,
   scopes: ScopeResolutionIndexes,
   arity: OverloadNarrowingHookCtx['providerArity'],
-): readonly SymbolDefinition[] | undefined {
+) {
   if (!selected || arity?.(selected) !== 'incompatible') return;
-  if (claim.scope?.id !== parsed.moduleScope || selected.filePath !== parsed.filePath) return [];
-  const bindings = scopes.bindingAugmentations.get(parsed.moduleScope)?.get(site.name) ?? [];
-  const candidates = bindings
-    .filter(({ origin, def }) => origin === 'namespace' && def.type === 'Function')
-    .map(({ def }) => def);
-  const narrowed = narrowOverloadCandidates(candidates, site.arity, site.argumentTypes, {
-    providerArity: arity,
-  });
-  return narrowed.length === 1 ? narrowed : [];
+  if (selected.filePath !== parsed.filePath) return null;
+  const narrow = (bindings: NameClaimResult['bindings']) => {
+    const byId = new Map(bindings.map(({ def }) => [def.nodeId, def]));
+    const candidates = narrowOverloadCandidates(
+      [...byId.values()],
+      site.arity,
+      site.argumentTypes,
+      {
+        providerArity: arity,
+      },
+    );
+    if (candidates.length === 0) return;
+    return candidates.length === 1 ? { candidates, claim } : null;
+  };
+  const lookup = { position: site.atRange, purpose: 'value' as const, callee: true };
+  const visited = new Set<ScopeId>();
+  while (claim.scope?.parent && claim.scope.id !== parsed.moduleScope) {
+    if (visited.has(claim.scope.id)) return null;
+    visited.add(claim.scope.id);
+    claim = lookupNameClaim(claim.scope.parent, site.name, scopes, lookup);
+    if (claim.status !== 'resolved' || !claim.scope) return null;
+    // The finalized module bucket also contains nested declarations.
+    const lexical = new Set(claim.scope.bindings.get(site.name)?.map(({ def }) => def.nodeId));
+    const bindings = claim.bindings.filter(
+      (ref) => ref.origin !== 'local' || lexical.has(ref.def.nodeId),
+    );
+    if (bindings.some(({ def }) => def.type !== 'Function')) return null;
+    const match = narrow(bindings);
+    if (match !== undefined) return match;
+  }
+  if (claim.scope?.id !== parsed.moduleScope) return null;
+  const siblings = scopes.bindingAugmentations.get(parsed.moduleScope)?.get(site.name) ?? [];
+  return (
+    narrow(
+      siblings.filter(({ origin, def }) => origin === 'namespace' && def.type === 'Function'),
+    ) ?? null
+  );
 }
 
 export function emitFreeCallFallback(
@@ -304,7 +332,7 @@ export function emitFreeCallFallback(
         purpose: 'value' as const,
         callee: true,
       };
-      const nameClaim = lookupNameClaim(site.inScope, site.name, scopes, lookupOptions);
+      let nameClaim = lookupNameClaim(site.inScope, site.name, scopes, lookupOptions);
       const strictClaim = hasExplicitNameClaim(nameClaim, site.name);
       const qualifier =
         site.callForm === 'constructor' ? site.rawQualifiedName?.split(/[.:]/, 1)[0] : undefined;
@@ -632,13 +660,14 @@ export function emitFreeCallFallback(
           }
           const arityCompatibility = options.crossFileFunctionArity;
           // Local declarations retain lexical precedence when their arguments
-          // can bind. Named arguments may rule out even a fixed-arity candidate.
+          // can bind. Labels and outside lambdas can rule out a fixed-arity candidate.
           const functionArity =
             arityCompatibility &&
             ((definition: SymbolDefinition) =>
               definition.type === 'Function' &&
               (definition.filePath !== parsed.filePath ||
                 definition.variadicParameter !== undefined ||
+                site.hasTrailingLambda === true ||
                 (site.namedArguments !== undefined && definition.parameterNames !== undefined))
                 ? arityCompatibility(site, definition)
                 : undefined);
@@ -729,10 +758,7 @@ export function emitFreeCallFallback(
               if (narrowed.length === 0) sourceCandidates = [];
             }
           }
-          // Kotlin constructors are spelled like ordinary calls. When lexical
-          // narrowing declined, the generic first-match fallback still needs
-          // source-grounded arity before claiming a cross-file function.
-          const alternatives = applicablePackageOverloads(
+          const alternative = applicableFunctionFallback(
             fnDef,
             site,
             parsed,
@@ -740,7 +766,7 @@ export function emitFreeCallFallback(
             scopes,
             functionArity,
           );
-          if (fnDef && alternatives?.length === 0) {
+          if (fnDef && alternative === null) {
             options.recordSourceBinding?.(site, {
               status: 'unresolved',
               targetDefIds: [fnDef.nodeId],
@@ -749,8 +775,9 @@ export function emitFreeCallFallback(
             handledSites.add(siteKey(parsed.filePath, site));
             continue;
           }
-          fnDef = alternatives?.[0] ?? fnDef;
-          sourceCandidates = alternatives ?? sourceCandidates;
+          nameClaim = alternative?.claim ?? nameClaim;
+          fnDef = alternative?.candidates[0] ?? fnDef;
+          sourceCandidates = alternative?.candidates ?? sourceCandidates;
         } else {
           // The provider owns declaration normalization and lexical barriers
           // for its argument-dependent candidate tier.
