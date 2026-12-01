@@ -101,10 +101,10 @@ function varAllocationInLoop(
   // enter the loop that would initialize it. The binding write index validates that premise.
   if (loop.type !== 'while_statement') return undefined;
   const condition = propertyValueNode(loop.childForFieldName('condition') ?? undefined);
-  const callee = condition?.type === 'call_expression' && condition.childForFieldName('function');
+  if (condition?.type !== 'call_expression') return undefined;
+  const callee = condition.childForFieldName('function');
   if (
-    callee &&
-    callee.childForFieldName('optional_chain') &&
+    callee?.childForFieldName('optional_chain') &&
     callee.childForFieldName('object')?.text === owner.text
   )
     return 'receiver-guard';
