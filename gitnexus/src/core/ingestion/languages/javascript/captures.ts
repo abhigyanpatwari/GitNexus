@@ -52,6 +52,8 @@ import { literalMethodName } from '../typescript/identifiers.js';
 import { unboundCallableName } from '../typescript/unbound-callables.js';
 import { isArrayMethodCallbackArrow } from '../typescript/array-callback.js';
 import {
+  findSelfOrAncestorOfType,
+  findSelfOrAncestorOfTypes,
   isStaticClassFieldBinding,
   synthesizeForOfMapTupleBindings,
   capturePropertyOwner,
@@ -170,34 +172,6 @@ function pickFirstNode(
     if (node !== undefined) return node;
   }
   return undefined;
-}
-
-/** Walks the parent chain from `node` (inclusive), returning the first node
- *  whose type matches, or null. Faster than `findNodeAtRange` when the caller
- *  already holds the anchor node — avoids re-scanning the tree from the root. */
-function findSelfOrAncestorOfType(node: SyntaxNode | undefined, type: string): SyntaxNode | null {
-  if (node === undefined) return null;
-  let current: SyntaxNode | null = node;
-  while (current !== null) {
-    if (current.type === type) return current;
-    current = current.parent;
-  }
-  return null;
-}
-
-/** Walks the parent chain from `node` (inclusive), returning the first node
- *  whose type is in the set, or null. Plural form of {@link findSelfOrAncestorOfType}. */
-function findSelfOrAncestorOfTypes(
-  node: SyntaxNode | undefined,
-  types: readonly string[],
-): SyntaxNode | null {
-  if (node === undefined) return null;
-  let current: SyntaxNode | null = node;
-  while (current !== null) {
-    if (types.includes(current.type)) return current;
-    current = current.parent;
-  }
-  return null;
 }
 
 /** Filter `@reference.read.member` in non-read contexts (same logic as TS). */
