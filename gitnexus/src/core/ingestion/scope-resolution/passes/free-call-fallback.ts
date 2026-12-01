@@ -1298,9 +1298,24 @@ function recordSuppressedOutcome(
 export function buildGlobalCallableIndex(
   scopes: ScopeResolutionIndexes,
 ): ReadonlyMap<string, readonly SymbolDefinition[]> {
+  return indexFallbackDefsBySimpleName(
+    scopes,
+    (type) => type === 'Function' || type === 'Method' || type === 'Constructor',
+  );
+}
+
+/**
+ * Shared body of the two global name indexes: one pass over
+ * `scopes.defs.byId` in insertion order, restricted to the pass's
+ * name-fallback files and keyed by the last `.`-segment of `qualifiedName`.
+ */
+function indexFallbackDefsBySimpleName(
+  scopes: ScopeResolutionIndexes,
+  acceptsType: (type: SymbolDefinition['type']) => boolean,
+): ReadonlyMap<string, readonly SymbolDefinition[]> {
   const out = new Map<string, SymbolDefinition[]>();
   for (const def of scopes.defs.byId.values()) {
-    if (def.type !== 'Function' && def.type !== 'Method' && def.type !== 'Constructor') continue;
+    if (!acceptsType(def.type)) continue;
     if (scopes.nameFallbackFiles?.has(def.filePath) === false) continue;
     const qualified = def.qualifiedName;
     if (qualified === undefined || qualified.length === 0) continue;
@@ -1339,19 +1354,10 @@ export function buildGlobalCallableIndex(
 export function buildGlobalClassIndex(
   scopes: ScopeResolutionIndexes,
 ): ReadonlyMap<string, readonly SymbolDefinition[]> {
-  const out = new Map<string, SymbolDefinition[]>();
-  for (const def of scopes.defs.byId.values()) {
-    if (def.type !== 'Class' && def.type !== 'Struct' && def.type !== 'Interface') continue;
-    if (scopes.nameFallbackFiles?.has(def.filePath) === false) continue;
-    const qualified = def.qualifiedName;
-    if (qualified === undefined || qualified.length === 0) continue;
-    const dot = qualified.lastIndexOf('.');
-    const simple = dot === -1 ? qualified : qualified.slice(dot + 1);
-    const bucket = out.get(simple);
-    if (bucket) bucket.push(def);
-    else out.set(simple, [def]);
-  }
-  return out;
+  return indexFallbackDefsBySimpleName(
+    scopes,
+    (type) => type === 'Class' || type === 'Struct' || type === 'Interface',
+  );
 }
 
 /**
