@@ -7112,13 +7112,17 @@ export class LocalBackend {
     const indexedImages = fileHashes
       ? await classifyIndexedImages(diffCwd, selection.scope, fileHashes, fileDiffs, preImages)
       : { preImage: new Map<FileDiff, DiffHunk[]>(), neither: [] };
-    const rangeDiffs = fileDiffs.map((fileDiff) => {
-      const hunks = indexedImages.preImage.get(fileDiff);
-      return hunks ? { ...fileDiff, hunks } : fileDiff;
-    });
     // An index that holds neither side (analyzed at a third revision) fits no
-    // ranges: the rows below may name the wrong symbols, so withhold a verdict.
-    if (indexedImages.neither.length > 0) queryDegraded = true;
+    // ranges: either side's lines would name a wrong, real symbol. Leave such a
+    // file out of range mapping and withhold the verdict; other files still map.
+    const unmatched = new Set(indexedImages.neither);
+    if (unmatched.size > 0) queryDegraded = true;
+    const rangeDiffs = fileDiffs
+      .filter((fileDiff) => !unmatched.has(fileDiff))
+      .map((fileDiff) => {
+        const hunks = indexedImages.preImage.get(fileDiff);
+        return hunks ? { ...fileDiff, hunks } : fileDiff;
+      });
 
     // Hunks arrive grouped per path and already in the graph's 0-based line
     // space, so every comparison below is base-neutral (#2377).

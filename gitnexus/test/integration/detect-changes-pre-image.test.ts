@@ -41,11 +41,30 @@ const UTIL = [
 
 const NAMES = ['first', 'helper', 'second', 'third', 'fourth'];
 
-/** The graph `analyze` would hold for UTIL: 0-based, one line per function. */
-const SEED = NAMES.map(
-  (name, line) =>
-    `CREATE (fn:Function {id: 'Function:util.ts:${name}', name: '${name}', filePath: 'util.ts', startLine: ${line}, endLine: ${line}, isExported: true})`,
-);
+/** A second file whose index stays current, so its evidence must survive a stale util.ts. */
+const OTHER = [
+  'export function alpha() { return 1; }',
+  'export function beta() { return 2; }',
+  '',
+].join('\n');
+
+const fnNode = (file: string, name: string, line: number) =>
+  `CREATE (fn:Function {id: 'Function:${file}:${name}', name: '${name}', filePath: '${file}', startLine: ${line}, endLine: ${line}, isExported: true})`;
+
+/** One process per symbol the stale-index case could touch, to see which ones it reports. */
+const processOf = (file: string, name: string) => [
+  `CREATE (p:Process {id: 'proc-${name}', label: '${name} flow', heuristicLabel: '${name} flow', processType: 'intra_community', stepCount: 1, communities: []})`,
+  `MATCH (fn:Function {id: 'Function:${file}:${name}'}), (p:Process {id: 'proc-${name}'}) CREATE (fn)-[:CodeRelation {type: 'STEP_IN_PROCESS', confidence: 1.0, reason: 'trace-detection', step: 1}]->(p)`,
+];
+
+/** The graph `analyze` would hold: 0-based, one line per function. */
+const SEED = [
+  ...NAMES.map((name, line) => fnNode('util.ts', name, line)),
+  fnNode('other.ts', 'alpha', 0),
+  fnNode('other.ts', 'beta', 1),
+  ...processOf('util.ts', 'second'),
+  ...processOf('other.ts', 'alpha'),
+];
 
 const sha256 = (text: string) => createHash('sha256').update(text).digest('hex');
 
@@ -53,6 +72,8 @@ type DetectChangesResult = {
   error?: unknown;
   summary: { changed_count: number; risk_level: string };
   changed_symbols: { name: string }[];
+  affected_processes: { id: string }[];
+  unmapped_files?: string[];
   partial?: boolean;
 };
 
@@ -117,11 +138,12 @@ withTestLbugDB(
     });
 
     // Last: it commits, so HEAD no longer holds the analyzed bytes afterwards.
-    it('withholds a ranked verdict when the index holds neither side', async () => {
+    it('maps no symbol of a file whose index holds neither side, and still maps the others', async () => {
       // analyze, commit an edit, edit again and stage: the staged diff's old
       // side is the commit, its new side the index, and the graph neither.
       // Dropping `first` shifts `third` onto the line the graph has for
       // `second`, so either side's ranges would name a wrong, real symbol.
+      // other.ts is staged with it, and its index still holds the old side.
       const committed = UTIL.split('\n').filter((l) => !l.includes('first'));
       writeFileSync(path.join(repoDir, 'util.ts'), committed.join('\n'));
       execFileSync('git', ['commit', '-qam', 'drop first'], { cwd: repoDir });
@@ -129,13 +151,17 @@ withTestLbugDB(
         path.join(repoDir, 'util.ts'),
         committed.map((l) => l.replace('helper(3)', 'helper(33)')).join('\n'),
       );
-      execFileSync('git', ['add', 'util.ts'], { cwd: repoDir });
+      writeFileSync(path.join(repoDir, 'other.ts'), OTHER.replace('return 1', 'return 11'));
+      execFileSync('git', ['add', 'util.ts', 'other.ts'], { cwd: repoDir });
       const result = (await backend.callTool('detect_changes', {
         scope: 'staged',
       })) as DetectChangesResult;
       expect(result.error).toBeUndefined();
       expect(result.partial).toBe(true);
       expect(result.summary.risk_level).toBe('unknown');
+      expect(result.changed_symbols.map((s) => s.name)).toEqual(['alpha']);
+      expect(result.affected_processes.map((p) => p.id)).toEqual(['proc-alpha']);
+      expect(result.unmapped_files).toEqual(['util.ts']);
     });
   },
   {
@@ -144,6 +170,7 @@ withTestLbugDB(
     afterSetup: async (handle) => {
       const repoDir = tempDirs.dir();
       writeFileSync(path.join(repoDir, 'util.ts'), UTIL);
+      writeFileSync(path.join(repoDir, 'other.ts'), OTHER);
       initGitRepo(repoDir);
       // The recorded hash is of LF UTIL; keep checkouts LF on autocrlf hosts.
       execFileSync('git', ['config', 'core.autocrlf', 'false'], { cwd: repoDir });
@@ -151,7 +178,7 @@ withTestLbugDB(
       // What `analyze` records: the SHA-256 of the exact bytes it indexed.
       writeFileSync(
         path.join(handle.tmpHandle.dbPath, INDEX_METADATA_FILE),
-        JSON.stringify({ fileHashes: { 'util.ts': sha256(UTIL) } }),
+        JSON.stringify({ fileHashes: { 'util.ts': sha256(UTIL), 'other.ts': sha256(OTHER) } }),
       );
       vi.mocked(listRegisteredRepos).mockResolvedValue([
         {
@@ -160,7 +187,7 @@ withTestLbugDB(
           storagePath: handle.tmpHandle.dbPath,
           indexedAt: new Date().toISOString(),
           lastCommit: 'abc1234',
-          stats: { files: 1, nodes: NAMES.length, communities: 0, processes: 0 },
+          stats: { files: 2, nodes: NAMES.length + 2, communities: 0, processes: 2 },
         },
       ]);
       const backend = new LocalBackend();
