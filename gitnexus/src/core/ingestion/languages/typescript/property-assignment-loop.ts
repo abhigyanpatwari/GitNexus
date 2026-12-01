@@ -1,5 +1,5 @@
-import type { Capture } from 'gitnexus-shared';
-import { nodeToCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
+import type { Capture, CaptureMatch } from 'gitnexus-shared';
+import { syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 
 const LOOP_TYPES: ReadonlySet<string> = new Set([
   'for_statement',
@@ -21,83 +21,56 @@ const BODY_TYPES: ReadonlySet<string> = new Set([
   'program',
 ]);
 
-/** Initializers that create a new object each time they run. */
-const FRESH_VALUE_TYPES: ReadonlySet<string> = new Set(['object', 'new_expression']);
+export interface PropertyLoopContext {
+  readonly outer: SyntaxNode;
+  readonly inner: SyntaxNode;
+  readonly parent: PropertyLoopContext | null;
+}
 
-/** Wrappers that keep the wrapped value: `{} as any`, `({})`. */
-const VALUE_WRAPPER_TYPES: ReadonlySet<string> = new Set([
-  'as_expression',
-  'satisfies_expression',
-  'type_assertion',
-  'non_null_expression',
-  'parenthesized_expression',
-]);
-
-/**
- * Facts about a property assignment (`api.k = fn`) that let property dispatch
- * tell whether it can reach an earlier call:
- *   - `@reference.property-loop`: the outermost loop around the assignment
- *     within its function. A loop that also holds the call can run the
- *     assignment first on a later iteration.
- *   - `@reference.property-owner-fresh`: the owner is a `const` in the same
- *     function initialized with `{}` or `new`, so each run of the function
- *     assigns a new object and an earlier run cannot reach this call.
- */
+/** Preserve enclosing loops once per file; the dispatch pass can then exclude
+ * iterations that allocate a new receiver, including under nested loops. */
 export function synthesizePropertyAssignmentLoop(
   grouped: Record<string, Capture>,
-  groupedNodes: Readonly<Record<string, SyntaxNode>>,
+  nodes: Readonly<Record<string, SyntaxNode>>,
+  cache: Map<number, PropertyLoopContext | null>,
+  matches: CaptureMatch[],
 ): void {
-  const owner = groupedNodes['@reference.property-owner'];
-  if (owner === undefined) return;
-  let loop: SyntaxNode | undefined;
-  for (let node = owner.parent; node !== null; node = node.parent) {
-    if (BODY_TYPES.has(node.type)) break;
-    if (LOOP_TYPES.has(node.type)) loop = node;
+  const fresh = grouped['@declaration.fresh-object'] !== undefined;
+  const owner = fresh ? nodes['@declaration.name'] : nodes['@reference.property-owner'];
+  if (!owner) return;
+  const uncached: SyntaxNode[] = [];
+  let node = owner.parent;
+  while (node && !BODY_TYPES.has(node.type) && !cache.has(node.id)) {
+    uncached.push(node);
+    node = node.parent;
   }
-  if (loop !== undefined) {
-    grouped['@reference.property-loop'] = nodeToCapture('@reference.property-loop', loop);
-  }
-  if (isFreshLocalObject(owner)) {
-    grouped['@reference.property-owner-fresh'] = nodeToCapture(
-      '@reference.property-owner-fresh',
-      owner,
-    );
-  }
-}
-
-/** Walk out from the owner to the declaration it names, inside its function. */
-function isFreshLocalObject(owner: SyntaxNode): boolean {
-  const name = owner.text;
-  let child: SyntaxNode = owner;
-  for (let node = owner.parent; node !== null; child = node, node = node.parent) {
-    if (BODY_TYPES.has(node.type)) return false;
-    if (node.type !== 'statement_block') continue;
-    const declared = declarationBefore(node, child, name);
-    if (declared !== undefined) return declared;
-  }
-  return false;
-}
-
-/** `true`/`false` when a statement of `block` before `use` declares `name`. */
-function declarationBefore(block: SyntaxNode, use: SyntaxNode, name: string): boolean | undefined {
-  for (const statement of block.namedChildren) {
-    if (statement === null || statement.startIndex >= use.startIndex) return undefined;
-    if (statement.type !== 'lexical_declaration' && statement.type !== 'variable_declaration') {
-      continue;
+  let context = node ? (cache.get(node.id) ?? null) : null;
+  for (let i = uncached.length - 1; i >= 0; i--) {
+    const ancestor = uncached[i];
+    if (LOOP_TYPES.has(ancestor.type)) {
+      if (context) {
+        matches.push({
+          '@property-loop.child': syntheticCapture('@property-loop.child', ancestor, ''),
+          '@property-loop.parent': syntheticCapture('@property-loop.parent', context.inner, ''),
+        });
+      }
+      context = { inner: ancestor, outer: context?.outer ?? ancestor, parent: context };
     }
-    for (const declarator of statement.namedChildren) {
-      if (declarator?.type !== 'variable_declarator') continue;
-      if (declarator.childForFieldName('name')?.text !== name) continue;
-      // `let` and `var` can be reassigned to an outer object later.
-      const isConst = statement.firstChild?.type === 'const';
-      return isConst && isFreshValue(declarator.childForFieldName('value'));
+    cache.set(ancestor.id, context);
+  }
+  // A classic for initializer runs once when entering that loop.
+  // It does not recreate its receiver on each iteration.
+  if (fresh && context?.inner.type === 'for_statement') {
+    const initializer = context.inner.childForFieldName('initializer');
+    if (
+      initializer &&
+      initializer.startIndex <= owner.startIndex &&
+      owner.endIndex <= initializer.endIndex
+    ) {
+      context = context.parent;
     }
   }
-  return undefined;
-}
-
-function isFreshValue(value: SyntaxNode | null): boolean {
-  let node = value;
-  while (node !== null && VALUE_WRAPPER_TYPES.has(node.type)) node = node.firstNamedChild;
-  return node !== null && FRESH_VALUE_TYPES.has(node.type);
+  if (!context) return;
+  const tag = fresh ? '@declaration.fresh-object-loop' : '@reference.property-loop';
+  grouped[tag] = syntheticCapture(tag, fresh ? context.inner : context.outer, '');
 }
