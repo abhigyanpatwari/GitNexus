@@ -116,16 +116,22 @@ function globalDirectives(
   for (const parsed of parsedFiles) {
     if (!parsed.filePath.endsWith('.cs')) continue;
     const source = sourceTextOf?.(parsed.filePath);
-    if (source === undefined || !source.includes('global')) continue;
-    const byId = scopeIndex(parsed);
-    for (const imp of parsed.parsedImports) {
-      if (imp.declaredAtScope !== undefined && imp.declaredAtScope !== parsed.moduleScope) continue;
-      if (!isGlobalUsing(imp, source)) continue;
-      const directive = toDirective(imp, parsed, byId);
-      if (directive !== undefined) directives.push(directive);
-    }
+    if (source?.includes('global')) directives.push(...fileGlobalDirectives(parsed, source));
   }
   globalDirectivesByPass.set(parsedFiles, directives);
+  return directives;
+}
+
+function fileGlobalDirectives(parsed: ParsedFile, source: string): Directive[] {
+  const byId = scopeIndex(parsed);
+  const directives: Directive[] = [];
+  for (const imp of parsed.parsedImports) {
+    const atFileLevel =
+      imp.declaredAtScope === undefined || imp.declaredAtScope === parsed.moduleScope;
+    if (!atFileLevel || !isGlobalUsing(imp, source)) continue;
+    const directive = toDirective(imp, parsed, byId);
+    if (directive !== undefined) directives.push(directive);
+  }
   return directives;
 }
 
