@@ -428,7 +428,13 @@ function captureFreshObject(
     (nodes['@declaration.variable'] ?? nodes['@declaration.const']) &&
     nodes['@declaration.name']?.parent?.parent;
   const kind = declaration?.firstChild?.type;
-  if (kind === 'const' || kind === 'let') {
+  if (kind === 'var')
+    grouped['@declaration.var-owner'] = syntheticCapture(
+      '@declaration.var-owner',
+      nodes['@declaration.name'],
+      '',
+    );
+  if (kind === 'const' || kind === 'let' || kind === 'var') {
     // A constructor can explicitly return an existing object. Only literal allocations
     // establish a new receiver on each evaluation, including under TS wrappers.
     const value = propertyValueNode(
@@ -446,7 +452,6 @@ function captureFreshObject(
 
 function captureAssignmentValue(
   grouped: Record<string, Capture>,
-  nodes: Record<string, SyntaxNode>,
   assignment: SyntaxNode,
   right: SyntaxNode | null | undefined,
 ): string | null | undefined {
@@ -458,14 +463,10 @@ function captureAssignmentValue(
     grouped['@reference.value-ref'] = value;
     grouped['@reference.name'] = syntheticCapture('@reference.name', identifier, valueName);
   } else {
-    // An unknown or non-callable RHS overwrites the previous function too.
-    // Keep evaluation order for calls inside the RHS without storing that expression's text.
+    // Keep the RHS range for evaluation order. An opaque expression has no
+    // referenced function name; the written property key is already separate.
     if (right)
-      grouped['@reference.value-ref'] = syntheticCapture(
-        '@reference.value-ref',
-        right,
-        nodes['@reference.property-key'].text,
-      );
+      grouped['@reference.value-ref'] = syntheticCapture('@reference.value-ref', right, '');
     grouped['@reference.property-owner-clobber'] = syntheticCapture(
       '@reference.property-owner-clobber',
       assignment,
@@ -500,8 +501,20 @@ export function capturePropertyOwner(
   nodes: Record<string, SyntaxNode>,
   previousStatements: Map<number, SyntaxNode | null>,
   definiteBodies: Map<number, boolean>,
+  propertyLoops: Map<number, PropertyLoopContext | null>,
+  out: CaptureMatch[],
 ): void {
   captureFreshObject(grouped, nodes);
+  capturePropertyReference(grouped, nodes, previousStatements, definiteBodies);
+  synthesizePropertyAssignmentLoop(grouped, nodes, propertyLoops, out);
+}
+
+function capturePropertyReference(
+  grouped: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+  previousStatements: Map<number, SyntaxNode | null>,
+  definiteBodies: Map<number, boolean>,
+): void {
   const assignment = nodes['@reference.property-owner'];
   const receiver = nodes['@reference.call.member'] && nodes['@reference.receiver'];
   if (!assignment && (!receiver || receiver.type === 'identifier')) return;
@@ -515,7 +528,7 @@ export function capturePropertyOwner(
   if (!assignment) return;
   const expression = assignment.parent?.parent;
   const right = expression?.childForFieldName('right');
-  const valueName = captureAssignmentValue(grouped, nodes, assignment, right);
+  const valueName = captureAssignmentValue(grouped, assignment, right);
   const statement = expression?.parent;
   if (statement?.type !== 'expression_statement') return;
   if (!isDefinitePropertyBody(statement.parent, definiteBodies)) return;
@@ -1067,8 +1080,15 @@ export function emitTsScopeCaptures(
       }
     }
     synthesizeReceiverChainCapture(grouped, groupedNodes['@reference.receiver'], literalMethodName);
-    capturePropertyOwner(grouped, groupedNodes, previousStatements, definiteBodies);
-    synthesizePropertyAssignmentLoop(grouped, groupedNodes, propertyLoops, out);
+    // Fresh allocations and receiver evidence must precede loop classification.
+    capturePropertyOwner(
+      grouped,
+      groupedNodes,
+      previousStatements,
+      definiteBodies,
+      propertyLoops,
+      out,
+    );
     out.push(grouped);
 
     // Synthesize `this` receiver type-bindings on every function-like
