@@ -3594,6 +3594,10 @@ fun importedOne() = KotlinType(2)`,
 import p.KotlinType as Factory
 fun aliasZero() = Factory()
 fun aliasOne() = Factory(2)`,
+    'src/main/kotlin/literal/Factories.kt': `package literal
+fun interface Runner { fun run(): Int }
+fun Int.Runner(value: Int): Int = this + value
+fun literalReceiver() = 1.Runner(2)`,
   });
 
   it('leaves a call unresolved when two sibling overloads both accept null', () => {
@@ -3601,6 +3605,14 @@ fun aliasOne() = Factory(2)`,
       ({ source, target }) => source === 'ambiguousCall' && target === 'clash',
     );
     expect(calls).toHaveLength(0);
+  });
+
+  it('selects a literal-receiver extension over the same-named SAM constructor', () => {
+    const calls = getRelationships(fixture(), 'CALLS').filter(
+      ({ source, target }) => source === 'literalReceiver' && target === 'Runner',
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0].rel.targetId).toBe('Function:src/main/kotlin/literal/Factories.kt:Runner');
   });
 
   it('requires names after a vararg and lets an outside lambda bind the final callable parameter', () => {
