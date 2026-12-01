@@ -3395,6 +3395,49 @@ class WrongProjection : Mid<String>() {
   });
 });
 
+describe('Kotlin protected nested SAM visibility', () => {
+  const fixture = useFixture('kotlin-protected-sam', {
+    'Base.kt': `package api
+open class Base {
+    protected fun interface Action { fun run(): Int }
+}`,
+    'Child.kt': `package client
+import api.Base
+import api.Base.Action
+class Child : Base() {
+    fun subclassCall(): Int {
+        fun accept(vararg xs: Int, action: Action) = action.run() + xs.size
+        return accept(1) { 10 }
+    }
+}`,
+    'Unrelated.kt': `package client
+import api.Base.Action
+class Unrelated {
+    fun unrelatedCall(): Int {
+        fun accept(vararg xs: Int, action: Action) = action.run() + xs.size
+        return accept(1) { 10 }
+    }
+}`,
+    'Partial.kt': `package client
+import api.Base.Action
+import external.Offsite
+class Partial : Offsite() {
+    fun partialCall(): Int {
+        fun accept(vararg xs: Int, action: Action) = action.run() + xs.size
+        return accept(1) { 12 }
+    }
+}`,
+  });
+
+  it('keeps subclass calls, rejects unrelated owners and leaves missing ancestry undecided', () => {
+    const calls = getRelationships(fixture(), 'CALLS').filter((edge) => edge.target === 'accept');
+    expect(calls.map((edge) => [edge.source, edge.rel.targetId]).sort()).toEqual([
+      ['partialCall', 'Method:Partial.kt:Partial.partialCall.accept@5:8'],
+      ['subclassCall', 'Method:Child.kt:Child.subclassCall.accept@5:8'],
+    ]);
+  });
+});
+
 describe('Kotlin constructor and same-named sibling functions', () => {
   const fixture = useFixture('kotlin-type-function-arity', {
     'src/main/kotlin/p/Overloads.kt': `package p
