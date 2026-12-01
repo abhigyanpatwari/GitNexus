@@ -6,8 +6,11 @@ import { fileURLToPath } from 'node:url';
 import { compareCodeUnits, compareReports } from '../compare.mjs';
 import { gitNexusCallReport } from '../gitnexus-report.mjs';
 
+const packageRoot = fileURLToPath(new URL('../../../', import.meta.url));
 const fixturesRoot = fileURLToPath(new URL('../../../test/fixtures/', import.meta.url));
 const pythonReportScript = fileURLToPath(new URL('./python-report.py', import.meta.url));
+const pythonReportTestScript = fileURLToPath(new URL('./python-report.test.mjs', import.meta.url));
+const vitestEntrypoint = path.join(packageRoot, 'node_modules', 'vitest', 'vitest.mjs');
 
 export function fixtureEntries(manifest) {
   assert.ok(
@@ -60,6 +63,11 @@ async function* checkFixtures(entries, runPipelineFromRepo) {
 }
 
 async function main() {
+  execFileSync(process.execPath, ['--test', pythonReportTestScript], {
+    cwd: packageRoot,
+    stdio: 'inherit',
+  });
+
   const manifest = JSON.parse(readFileSync(new URL('./fixtures.json', import.meta.url), 'utf8'));
   const entries = fixtureEntries(manifest);
   const { runPipelineFromRepo } = await import('../../../dist/core/ingestion/pipeline.js');
@@ -77,6 +85,11 @@ async function main() {
   console.log(
     `\nPython conformance: ${entries.length - failures}/${entries.length} fixtures passed (${totalSites} sites).`,
   );
+
+  execFileSync(process.execPath, [vitestEntrypoint, 'run', 'test/conformance/python'], {
+    cwd: packageRoot,
+    stdio: 'inherit',
+  });
 
   if (failures > 0) {
     process.exitCode = 1;
