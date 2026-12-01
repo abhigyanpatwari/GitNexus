@@ -5,9 +5,30 @@ import type { RegistryWriteOutcome } from '../core/group/sync.js';
 import type { MatchType } from '../core/group/types.js';
 import { logger } from '../core/logger.js';
 import { formatIndexStatusCell } from './group-status-format.js';
+import { IntegerOptionError, parseIntegerOption } from './int-option.js';
 
 const _require = createRequire(import.meta.url);
 const yaml = _require('js-yaml') as typeof import('js-yaml');
+
+/**
+ * Parse an optional numeric flag. Absent/empty → undefined. A bad value throws
+ * IntegerOptionError, which callers report and exit 1 on, instead of silently
+ * dropping it (the backend then falls back to its default) or truncating it.
+ */
+function optionalInt(raw: unknown, flag: string, minimum = 1): number | undefined {
+  if (raw === undefined || raw === '') return undefined;
+  return parseIntegerOption(String(raw), flag, { minimum });
+}
+
+function optionalUnitInterval(raw: unknown, flag: string): number | undefined {
+  if (raw === undefined || raw === '') return undefined;
+  const text = String(raw).trim();
+  const n = Number(text);
+  if (text === '' || !Number.isFinite(n) || n < 0 || n > 1) {
+    throw new IntegerOptionError(flag, 0, `${flag} must be a number between 0 and 1`);
+  }
+  return n;
+}
 
 export function registerGroupCommands(program: Command): void {
   const group = program
@@ -364,6 +385,22 @@ export function registerGroupCommands(program: Command): void {
     .option('--timeout-ms <n>', 'Phase-1 local impact wall time in milliseconds')
     .option('--json', 'JSON output')
     .action(async (name: string, opts: Record<string, string | boolean | undefined>) => {
+      let maxDepth: number | undefined;
+      let crossDepth: number | undefined;
+      let minConfidence: number | undefined;
+      let timeoutMs: number | undefined;
+      try {
+        maxDepth = optionalInt(opts.maxDepth, '--max-depth');
+        crossDepth = optionalInt(opts.crossDepth, '--cross-depth');
+        minConfidence = optionalUnitInterval(opts.minConfidence, '--min-confidence');
+        timeoutMs = optionalInt(opts.timeoutMs, '--timeout-ms');
+      } catch (err) {
+        if (!(err instanceof IntegerOptionError)) throw err;
+        logger.error(err.message);
+        process.exitCode = 1;
+        return;
+      }
+
       const { LocalBackend } = await import('../mcp/local/local-backend.js');
 
       const backend = new LocalBackend();
@@ -378,22 +415,10 @@ export function registerGroupCommands(program: Command): void {
         };
         if (opts.service) payload.service = opts.service;
         if (opts.subgroup) payload.subgroup = opts.subgroup;
-        if (opts.maxDepth !== undefined && opts.maxDepth !== '') {
-          const n = parseInt(String(opts.maxDepth), 10);
-          if (!Number.isNaN(n)) payload.maxDepth = n;
-        }
-        if (opts.crossDepth !== undefined && opts.crossDepth !== '') {
-          const n = parseInt(String(opts.crossDepth), 10);
-          if (!Number.isNaN(n)) payload.crossDepth = n;
-        }
-        if (opts.minConfidence !== undefined && opts.minConfidence !== '') {
-          const n = parseFloat(String(opts.minConfidence));
-          if (!Number.isNaN(n)) payload.minConfidence = n;
-        }
-        if (opts.timeoutMs !== undefined && opts.timeoutMs !== '') {
-          const n = parseInt(String(opts.timeoutMs), 10);
-          if (!Number.isNaN(n)) payload.timeoutMs = n;
-        }
+        if (maxDepth !== undefined) payload.maxDepth = maxDepth;
+        if (crossDepth !== undefined) payload.crossDepth = crossDepth;
+        if (minConfidence !== undefined) payload.minConfidence = minConfidence;
+        if (timeoutMs !== undefined) payload.timeoutMs = timeoutMs;
         if (opts.includeTests) payload.includeTests = true;
 
         const raw = await backend.getGroupService().groupImpact(payload);
@@ -480,9 +505,18 @@ export function registerGroupCommands(program: Command): void {
         queryText: string,
         opts: Record<string, string | boolean | undefined>,
       ) => {
+        let limit: number;
+        try {
+          limit = optionalInt(opts.limit, '--limit') ?? 5;
+        } catch (err) {
+          if (!(err instanceof IntegerOptionError)) throw err;
+          logger.error(err.message);
+          process.exitCode = 1;
+          return;
+        }
+
         const { LocalBackend } = await import('../mcp/local/local-backend.js');
 
-        const limit = parseInt(String(opts.limit ?? '5'), 10) || 5;
         const subgroup = opts.subgroup as string | undefined;
         const backend = new LocalBackend();
         try {
