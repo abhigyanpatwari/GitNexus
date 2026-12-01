@@ -21,7 +21,8 @@ vi.mock('../../src/core/lbug/lbug-adapter.js', () => ({
   loadFTSExtension: async () => false,
   loadVectorExtension: loadVector,
 }));
-vi.mock('../../src/core/lbug/query-memory-guard.js', () => ({
+vi.mock('../../src/core/lbug/query-memory-guard.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/core/lbug/query-memory-guard.js')>()),
   queryMemoryGuard: { begin: () => ({}), end: () => {} },
 }));
 
@@ -36,7 +37,13 @@ import {
   engineMissingParameter,
 } from '../../src/core/lbug/engine-exception.js';
 import { SymbolIdentityError } from '../../src/core/lbug/query-result-integrity.js';
-import { engineFaultOf, faultOf, queryStageOf } from '../../src/core/fault-class.js';
+import {
+  createFaultScope,
+  engineFaultOf,
+  faultOf,
+  queryStageOf,
+  reportCaughtFault,
+} from '../../src/core/fault-class.js';
 
 const REPO = 'fault-class-pool';
 const query = () => executeParameterized(REPO, 'RETURN 1 AS n', {}).catch((e) => e);
@@ -269,6 +276,23 @@ describe('engine classes on read pool errors', () => {
     fail();
     const error = await query();
     expect(engineFaultOf(error)).toBe(fault);
+  });
+
+  // The pool replaces buffer-pool exhaustion with a new error naming the remedy.
+  it("a full buffer pool under the caller's cypher stays a server fault once the pool wraps it", async () => {
+    const native = new Error(
+      'Buffer manager exception: Unable to allocate memory! The buffer pool is full and no memory could be freed!',
+    );
+    execute.mockRejectedValueOnce(native);
+    const error = await query();
+    expect(error).not.toBe(native);
+    expect(error.cause).toBe(native);
+    expect(error.message).toContain('The reader buffer pool');
+    expect(queryStageOf(error)).toBe('execute');
+    expect(engineFaultOf(error)).toBe('server');
+    const scope = createFaultScope();
+    scope.run(() => reportCaughtFault(error, { clientQuery: true }));
+    expect(scope.fault()).toBe('server');
   });
 
   it('an engine error without a recognized category is a server fault', async () => {

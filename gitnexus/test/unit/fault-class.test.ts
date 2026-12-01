@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import {
+  carryEngineFault,
   clientError,
   createFaultScope,
   engineFaultOf,
@@ -226,6 +227,30 @@ describe('fault scope', () => {
     expect(engineFaultOf(wrapper)).toBeUndefined();
     expect(engineFaultOf('text')).toBeUndefined();
     expect(engineFaultOf(null)).toBeUndefined();
+  });
+
+  it('carries the engine class of a wrapped engine error to its wrapper', () => {
+    const engine = markEngineFault(new Error('Buffer manager exception: full'), 'server');
+    const wrapper = new Error('Buffer manager exception: full. Raise the pool.', { cause: engine });
+    expect(carryEngineFault(wrapper, engine)).toBe(wrapper);
+    expect(engineFaultOf(wrapper)).toBe('server');
+  });
+
+  it('does not replace the engine class a wrapper already has', () => {
+    const engine = markEngineFault(new Error('Binder exception: x'), 'client');
+    const wrapper = markEngineFault(new Error('wrapped', { cause: engine }), 'server');
+    carryEngineFault(wrapper, engine);
+    expect(engineFaultOf(wrapper)).toBe('server');
+  });
+
+  it('leaves an error that is its own source, or a source without a class, as it is', () => {
+    const engine = markEngineFault(new Error('IO exception: disk'), 'server');
+    expect(carryEngineFault(engine, engine)).toBe(engine);
+    expect(engineFaultOf(engine)).toBe('server');
+    const wrapper = new Error('wrapped');
+    carryEngineFault(wrapper, new Error('unmarked'));
+    carryEngineFault(wrapper, 'text');
+    expect(engineFaultOf(wrapper)).toBeUndefined();
   });
 });
 
