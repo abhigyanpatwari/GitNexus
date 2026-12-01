@@ -1,4 +1,6 @@
 import { describe, expect, it } from 'vitest';
+import { SupportedLanguages } from 'gitnexus-shared';
+import { optionalGrammarGate } from '../../helpers/optional-grammar.js';
 import { findDanglingEdges, getRelationships, useFixture } from './helpers.js';
 
 // Python, Swift and Kotlin don't resolve Outer.Inner().member() chains yet,
@@ -18,6 +20,7 @@ const CASES = [
   },
   {
     language: 'Swift',
+    skip: optionalGrammarGate(SupportedLanguages.Swift).skip,
     file: 'S.swift',
     caller: 'use',
     member: 'foo',
@@ -43,6 +46,7 @@ const CASES = [
   },
   {
     language: 'Kotlin',
+    skip: optionalGrammarGate(SupportedLanguages.Kotlin).skip,
     file: 'K.kt',
     caller: 'use',
     member: 'foo',
@@ -57,7 +61,8 @@ const CASES = [
 ] as const;
 
 for (const testCase of CASES) {
-  describe(`${testCase.language}: calls into same-tail nested types (#4188)`, () => {
+  const describeCase = describe.skipIf('skip' in testCase && testCase.skip);
+  describeCase(`${testCase.language}: calls into same-tail nested types (#4188)`, () => {
     const run = useFixture(`nested-call-${testCase.language.replace('#', 'sharp').toLowerCase()}`, {
       [testCase.file]: testCase.content,
     });
