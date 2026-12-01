@@ -22,10 +22,12 @@ export const getKotlinPackageFact = (filePath: string): JvmPackageFact | undefin
 
 export const declarationPosition = (range: Range): string => `${range.startLine}:${range.startCol}`;
 
-export function declarationVisibility(node: SyntaxNode): JvmFunctionVisibility | 'private' {
+export function declarationVisibility(
+  node: SyntaxNode,
+): JvmFunctionVisibility | 'private' | 'protected' {
   const modifier = node.namedChildren
     .find((child) => child.type === 'modifiers')
     ?.namedChildren.find((child) => child.type === 'visibility_modifier')?.text;
-  if (modifier === 'private' || modifier === 'protected') return 'private';
+  if (modifier === 'private' || modifier === 'protected') return modifier;
   return modifier === 'internal' ? 'internal' : 'public';
 }
