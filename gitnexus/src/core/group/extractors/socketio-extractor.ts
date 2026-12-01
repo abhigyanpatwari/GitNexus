@@ -47,7 +47,7 @@ export class SocketIOExtractor {
     repoPath: string,
     repo: RepoHandle,
   ): Promise<ExtractedContract[]> {
-    const files = globIterate('**/*.{ts,tsx,py}', {
+    const files = globIterate('**/*.{ts,tsx,mts,cts,py}', {
       cwd: repoPath,
       nodir: true,
       ignore: await createIgnoreFilter(repoPath),

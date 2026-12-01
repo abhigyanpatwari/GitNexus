@@ -57,7 +57,7 @@ function parseDetect(rawDetect: unknown) {
       throw new Error(`detect.${key} must be true or false`);
     }
   }
-  return { ...DEFAULT_DETECT, ...((rawDetect as object) || {}) };
+  return { ...DEFAULT_DETECT, ...(rawDetect as object) };
 }
 
 function parseServerOrigins(input: unknown, repos: Record<string, string>) {

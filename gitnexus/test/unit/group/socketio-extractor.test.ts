@@ -4,10 +4,10 @@ import * as os from 'node:os';
 import * as path from 'node:path';
 import { SocketIOExtractor } from '../../../src/core/group/extractors/socketio-extractor.js';
 
-it('recognizes a Socket.IO client listening for a named event', async () => {
+it.each(['client.ts', 'client.mts', 'client.cts'])('recognizes a named Socket.IO listener in %s', async filePath => {
   const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
   try {
-    fs.writeFileSync(path.join(dir, 'client.ts'), `
+    fs.writeFileSync(path.join(dir, filePath), `
       import { io } from 'socket.io-client';
       const socket = io();
       socket.on('question.progress', () => {});
@@ -31,7 +31,7 @@ it('recognizes a Socket.IO client listening for a named event', async () => {
     expect(contracts[0]).toMatchObject({
       meta: { eventName: 'question.progress' },
       role: 'consumer',
-      symbolRef: { filePath: 'client.ts' },
+      symbolRef: { filePath },
     });
   } finally {
     fs.rmSync(dir, { recursive: true, force: true });
