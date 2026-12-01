@@ -218,13 +218,24 @@ def existing():
       (outcome) => outcome.filePath === 'pkg/conditional.py',
     );
     expect(
-      outcomes
-        .filter((outcome) => outcome.kind === 'suppressed')
-        .map((outcome) => [outcome.range.startLine, outcome.receiverOrigin]),
+      outcomes.map((outcome) =>
+        outcome.kind === 'suppressed'
+          ? [outcome.range.startLine, outcome.receiverOrigin]
+          : outcome.kind === 'resolved'
+            ? [outcome.range.startLine, outcome.kind, outcome.name]
+            : [outcome.kind, outcome.name],
+      ),
     ).toEqual([
       [12, 'unknown'],
       [18, 'unknown'],
       [25, 'unknown'],
+      [9, 'resolved', 'first'],
+      [11, 'resolved', 'second'],
+      [15, 'resolved', 'first'],
+      [21, 'resolved', 'first'],
+      [24, 'resolved', 'second'],
+      [27, 'resolved', 'first'],
+      [28, 'resolved', 'second'],
     ]);
     expect(summarizeUnresolvedReceivers(outcomes)).toEqual({
       counts: { target: 3 },

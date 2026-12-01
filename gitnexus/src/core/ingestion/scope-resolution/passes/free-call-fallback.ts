@@ -1071,6 +1071,8 @@ export function emitFreeCallFallback(
       }
       if (fnDefFromProvider) {
         handledSites.add(siteKey(parsed.filePath, site));
+      }
+      if (!fnDefFromGlobalNameFallback) {
         options.recordResolutionOutcome?.(
           providerCallOutcome(
             { kind: 'resolved', definition: fnDef },
@@ -1108,16 +1110,6 @@ export function emitFreeCallFallback(
           name: site.name,
           range: site.atRange,
         });
-      } else if (!fnDefFromProvider) {
-        options.recordResolutionOutcome?.(
-          providerCallOutcome(
-            { kind: 'resolved', definition: fnDef },
-            site,
-            parsed.filePath,
-            'free-call-fallback',
-            outcomeContext,
-          ),
-        );
       }
       const relId = `rel:CALLS:${callerGraphId}->${tgtGraphId}`;
       // One edge per (caller, callee): `staticGated` is the AND over every site
