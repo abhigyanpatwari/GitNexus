@@ -62,12 +62,16 @@ function bindsNamedArguments(
     return false;
   // An outside lambda supplies the last parameter exactly once. A final vararg
   // itself only accepts parenthesized arguments.
-  if (callsite.hasTrailingLambda && (trailingName === false || (parameter && !trailingName)))
-    return false;
   const last = def.parameterNames?.at(-1);
-  if (callsite.hasTrailingLambda && last && callsite.namedArguments?.includes(last)) return false;
+  const lambdaSlot = callsite.hasTrailingLambda ? (trailingName ?? last) : undefined;
+  if (lambdaSlot === false) return false;
+  if (
+    lambdaSlot &&
+    (lambdaSlot === parameter?.name || callsite.namedArguments?.includes(lambdaSlot))
+  )
+    return false;
   return !parameter?.requiredAfter?.some(
-    (name) => name !== trailingName && !callsite.namedArguments?.includes(name),
+    (name) => name !== lambdaSlot && !callsite.namedArguments?.includes(name),
   );
 }
 
@@ -89,9 +93,11 @@ export function kotlinArityCompatibility(
   const parameter = def.variadicParameter;
   const spread = callsite.spreadArguments;
   if (min !== undefined && argCount - (spread?.count ?? 0) < min) return 'incompatible';
-  if (parameter) return !spread || acceptsSpread(spread, parameter) ? 'compatible' : 'incompatible';
-  if (def.parameterTypes?.includes('vararg')) return 'compatible';
+  const result =
+    callsite.hasTrailingLambda && trailingName === undefined ? 'unknown' : 'compatible';
+  if (parameter && spread && !acceptsSpread(spread, parameter)) return 'incompatible';
+  if (parameter || def.parameterTypes?.includes('vararg')) return result;
   if (max === undefined) return 'unknown';
   if (spread || argCount > max) return 'incompatible';
-  return callsite.hasTrailingLambda && trailingName === undefined ? 'unknown' : 'compatible';
+  return result;
 }
