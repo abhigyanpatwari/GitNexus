@@ -813,7 +813,7 @@ export function synthesizeTsLocalImports(
         current,
         node,
         boundNames(node.childForFieldName('parameters') ?? node.childForFieldName('parameter')),
-        { hoisted: true },
+        { hoisted: true, isParameter: true },
       );
       const name = node.childForFieldName('name');
       if (
