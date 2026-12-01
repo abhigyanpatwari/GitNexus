@@ -1404,12 +1404,16 @@ function typeBindingStrength(source: TypeRef['source']): number {
 
 function argumentBindingCapture(
   match: CaptureMatch,
-): Pick<ReferenceSite, 'namedArguments' | 'hasTrailingLambda' | 'spreadArguments'> {
+): Pick<
+  ReferenceSite,
+  'namedArguments' | 'hasTrailingLambda' | 'singleScalarLiteral' | 'spreadArguments'
+> {
   const namedArguments = parseJsonStringArrayCapture(match['@reference.named-arguments']);
   const spreadCount = parseIntCapture(match['@reference.spread-count']);
   return {
     ...(namedArguments && { namedArguments }),
     ...(match['@reference.trailing-lambda'] && { hasTrailingLambda: true }),
+    ...(match['@reference.single-scalar-literal'] && { singleScalarLiteral: true }),
     ...(spreadCount
       ? {
           spreadArguments: {
@@ -2060,6 +2064,7 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@declaration.variadic-name',
   '@reference.named-arguments',
   '@reference.trailing-lambda',
+  '@reference.single-scalar-literal',
   '@declaration.required-after-vararg',
   '@declaration.trailing-lambda-name',
   '@reference.parameter-type-classes',
