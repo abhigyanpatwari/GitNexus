@@ -104,6 +104,55 @@ function bindsReceiver(node: SyntaxNode | null, name: string): boolean {
   );
 }
 
+/** Does `node` (a function or class, declared or as an expression) carry the name `name`? */
+function declaresName(node: SyntaxNode, name: string): boolean {
+  return decodeIdentifierEscapes(node.childForFieldName('name')?.text ?? '') === name;
+}
+
+/** Is `node` a `let` / `const` / `var` declaration with a declarator binding `name`? */
+function variableDeclarationBinds(node: SyntaxNode, name: string): boolean {
+  return (
+    (node.type === 'lexical_declaration' || node.type === 'variable_declaration') &&
+    node.namedChildren.some((child) => bindsReceiver(child, name))
+  );
+}
+
+/** Does `scope` itself bind `name`: its own expression name, a parameter, a loop variable? */
+function scopeHeaderBinds(scope: SyntaxNode, name: string): boolean {
+  if (
+    ['function_expression', 'generator_function', 'class'].includes(scope.type) &&
+    declaresName(scope, name)
+  )
+    return true;
+  if (
+    bindsReceiver(scope.childForFieldName('parameters'), name) ||
+    bindsReceiver(scope.childForFieldName('parameter'), name)
+  )
+    return true;
+  if (scope.type === 'for_in_statement' || scope.type === 'for_of_statement')
+    return bindsReceiver(scope.childForFieldName('left'), name);
+  if (scope.type !== 'for_statement') return false;
+  const initializer = scope.childForFieldName('initializer');
+  return initializer !== null && variableDeclarationBinds(initializer, name);
+}
+
+/** Does a statement directly inside a block or the program declare `name`? */
+function statementDeclares(statement: SyntaxNode, name: string): boolean {
+  const declaration =
+    statement.type === 'export_statement' ? statement.childForFieldName('declaration') : statement;
+  if (declaration === null) return false;
+  if (declaration.type === 'import_statement') {
+    return declaration.namedChildren.some(
+      (child) => child.type === 'import_clause' && bindsReceiver(child, name),
+    );
+  }
+  return (
+    variableDeclarationBinds(declaration, name) ||
+    (['function_declaration', 'class_declaration'].includes(declaration.type) &&
+      declaresName(declaration, name))
+  );
+}
+
 /**
  * A locally bound `module`/`exports` is not Node's export receiver. With
  * `belowProgram`, only nested scopes count: is `name` at `node` some binding
@@ -112,54 +161,12 @@ function bindsReceiver(node: SyntaxNode | null, name: string): boolean {
 function isExportReceiverShadowed(node: SyntaxNode, name: string, belowProgram = false): boolean {
   for (let scope = node.parent; scope !== null; scope = scope.parent) {
     if (belowProgram && scope.type === 'program') return false;
+    if (scopeHeaderBinds(scope, name)) return true;
     if (
-      ['function_expression', 'generator_function', 'class'].includes(scope.type) &&
-      decodeIdentifierEscapes(scope.childForFieldName('name')?.text ?? '') === name
+      (scope.type === 'program' || scope.type === 'statement_block') &&
+      scope.namedChildren.some((statement) => statementDeclares(statement, name))
     )
       return true;
-    if (
-      bindsReceiver(scope.childForFieldName('parameters'), name) ||
-      bindsReceiver(scope.childForFieldName('parameter'), name)
-    )
-      return true;
-    if (scope.type === 'for_in_statement' || scope.type === 'for_of_statement') {
-      if (bindsReceiver(scope.childForFieldName('left'), name)) return true;
-    }
-    if (scope.type === 'for_statement') {
-      const initializer = scope.childForFieldName('initializer');
-      if (
-        initializer !== null &&
-        (initializer.type === 'lexical_declaration' ||
-          initializer.type === 'variable_declaration') &&
-        initializer.namedChildren.some((child) => bindsReceiver(child, name))
-      )
-        return true;
-    }
-    if (scope.type !== 'program' && scope.type !== 'statement_block') continue;
-    for (const statement of scope.namedChildren) {
-      const declaration =
-        statement.type === 'export_statement'
-          ? statement.childForFieldName('declaration')
-          : statement;
-      if (declaration === null) continue;
-      if (
-        declaration.type === 'import_statement' &&
-        declaration.namedChildren.some(
-          (child) => child.type === 'import_clause' && bindsReceiver(child, name),
-        )
-      )
-        return true;
-      if (
-        declaration.type === 'lexical_declaration' ||
-        declaration.type === 'variable_declaration'
-      ) {
-        if (declaration.namedChildren.some((child) => bindsReceiver(child, name))) return true;
-      } else if (
-        ['function_declaration', 'class_declaration'].includes(declaration.type) &&
-        decodeIdentifierEscapes(declaration.childForFieldName('name')?.text ?? '') === name
-      )
-        return true;
-    }
   }
   return false;
 }
@@ -213,8 +220,7 @@ function topLevelDeclaration(root: SyntaxNode, name: string): SyntaxNode | undef
       stmt.type === 'export_statement' ? stmt.childForFieldName('declaration') : stmt;
     if (declaration === null) continue;
     if (CALLABLE_DECLARATIONS.has(declaration.type)) {
-      if (decodeIdentifierEscapes(declaration.childForFieldName('name')?.text ?? '') === name)
-        return declaration;
+      if (declaresName(declaration, name)) return declaration;
     } else if (
       declaration.type === 'lexical_declaration' ||
       declaration.type === 'variable_declaration'
