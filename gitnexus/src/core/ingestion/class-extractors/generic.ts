@@ -166,8 +166,12 @@ export function createClassExtractor(
     const scopes = new Map<number, Scope | null>();
     const stack: Array<{ end: number; scope: Scope }> = [];
     for (const item of root.descendantsOfType(scopeKinds)) {
-      while (stack.length && stack[stack.length - 1].end <= item.startIndex) stack.pop();
-      const parent = stack[stack.length - 1]?.scope ?? null;
+      let enclosing = stack.at(-1);
+      while (enclosing && enclosing.end <= item.startIndex) {
+        stack.pop();
+        enclosing = stack.at(-1);
+      }
+      const parent = enclosing?.scope ?? null;
       scopes.set(item.id, parent);
       if (ancestorScopeSet.has(item.type)) {
         stack.push({ end: item.endIndex, scope: { node: item, parent } });
