@@ -856,9 +856,8 @@ ${nullTernaryQuery('javascript')}
 ;; captured so dispatch reaches only calls whose receiver binds that object.
 (assignment_expression
   left: (member_expression
-    object: (identifier) @reference.property-owner
-    property: (property_identifier) @reference.property-key)
-  right: (identifier) @reference.name @reference.value-ref)
+    object: (_) @reference.property-owner
+    property: (property_identifier) @reference.property-key @reference.value-ref))
 
 ;; Bare-identifier reads (A2). VALUE POSITIONS ONLY — a blanket
 ;; \`(identifier)\` rule would mint a site for every token in the file.
