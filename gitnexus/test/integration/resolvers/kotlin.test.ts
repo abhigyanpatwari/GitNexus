@@ -3433,6 +3433,10 @@ typealias Done = () -> Int
 fun interface Runner { fun run(): Int }
 fun trailing(vararg values: Int, required: String) = values.size
 fun defaultTail(vararg values: String, optional: String = "") = values.size
+fun optionalNumber(vararg values: Int, tail: Int = 0) = tail
+fun optionalCallback(vararg values: Int, done: () -> Int = { 0 }) = done()
+fun optionalSam(vararg values: Int, done: Runner = Runner { 0 }) = done.run()
+fun callbackVararg(vararg values: () -> Int) = values.size
 fun anyTail(vararg values: Int, tail: Any) = tail
 fun arrayTail(vararg values: Int, tail: Array<String>) = tail.size
 fun listTail(vararg values: Int, tail: List<String>) = tail.size
@@ -3476,6 +3480,13 @@ fun useImportedSam(xs: IntArray) = importedSam(*xs) { 1 }
 fun chooseCallable(xs: IntArray) = pickTail(*xs) { 1 }
 fun ambiguousCallback(xs: IntArray) = bothCallable(*xs) { 1 }
 fun namedArray(xs: IntArray, arr: Array<String>) = arrayTail(*xs, tail = arr)
+fun badOptionalTail(xs: IntArray) = optionalNumber(*xs) { 1 }
+fun badOptionalNoSpread() = optionalNumber { 1 }
+fun badFunctionVararg() = callbackVararg { 1 }
+fun optionalLambda(xs: IntArray) = optionalCallback(*xs) { 1 }
+fun optionalNominal(xs: IntArray) = optionalSam(*xs) { 1 }
+fun optionalBoth(xs: IntArray) = optionalLast(*xs, label = "ok") { 1 }
+fun duplicateTail(xs: IntArray) = optionalCallback(*xs, done = { 1 }) { 2 }
 fun defaultAllowsExtra(xs: Array<String>) = defaultTail(*xs, "extra")
 fun outsideLambda(xs: IntArray) = callback(*xs) { 1 }
 fun insideLambda(xs: IntArray) = callback(*xs, { 1 })
@@ -3551,6 +3562,9 @@ fun aliasOne() = Factory(2)`,
       ['defaultAllowsExtra', 'defaultTail'],
       ['namedArray', 'arrayTail'],
       ['namedLambda', 'callback'],
+      ['optionalBoth', 'optionalLast'],
+      ['optionalLambda', 'optionalCallback'],
+      ['optionalNominal', 'optionalSam'],
       ['outsideAny', 'anyTail'],
       ['outsideLambda', 'callback'],
       ['samLambda', 'samCallback'],
