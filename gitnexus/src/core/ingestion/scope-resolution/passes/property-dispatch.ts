@@ -749,6 +749,36 @@ function indexLoopAssignment(group: OwnerAssignments, range: Range, def: SymbolD
   else group.loops.push({ range, defs: new Set([def]) });
 }
 
+/** An intervening call could re-enter the writer. Narrow a shared read only
+ * when the parser identified this receiver/key's exact, immediately preceding RHS. */
+function precedingSharedTarget(
+  group: OwnerAssignments,
+  call: ReferenceSite,
+): SymbolDefinition | undefined {
+  const expected = call.precedingMemberWrite;
+  if (!expected) return;
+  const end = partitionPoint(group, group.writes, ({ site }) =>
+    endsBefore(site.atRange, call.atRange),
+  );
+  const prior = group.writes[end - 1];
+  const range = prior?.site.atRange;
+  if (
+    range &&
+    compareStart(range, expected) === 0 &&
+    range.endLine === expected.endLine &&
+    range.endCol === expected.endCol
+  )
+    return prior.def;
+}
+
+function sharedReadTargets(group: OwnerAssignments, call: ReferenceSite, local: boolean) {
+  if (!group.observableDefs) return;
+  if (!local) return group.observableDefs;
+  const direct = precedingSharedTarget(group, call);
+  if (direct) return [direct];
+  if (!group.history.length) return group.observableDefs;
+}
+
 function reachingAssignments(
   group: OwnerAssignments,
   call: ReferenceSite,
@@ -757,7 +787,8 @@ function reachingAssignments(
 ): Iterable<SymbolDefinition> {
   if (!group.ordered) return group.defs.values();
   const local = group.scope === executionScope(call.inScope);
-  if (group.observableDefs && (!local || !group.history.length)) return group.observableDefs;
+  const shared = sharedReadTargets(group, call, local);
+  if (shared) return shared;
   if (!local && (!group.consecutive || group.scope !== scopes.moduleScopes.get(group.firstFile))) {
     // A consumer can run synchronously between module writes, even in another file.
     return group.defs.values();
