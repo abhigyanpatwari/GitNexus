@@ -73,8 +73,11 @@ import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeCjsModuleExports } from './cjs-module-exports.js';
 import { synthesizeTsLocalImports } from './local-loaders.js';
+import {
+  synthesizePropertyAssignmentLoop,
+  type PropertyLoopContext,
+} from './property-assignment-loop.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
-import { synthesizePropertyAssignmentLoop } from './property-assignment-loop.js';
 import { unwrapTransparentReceiver } from '../../utils/call-analysis.js';
 import {
   deriveDefaultExportHocName,
@@ -408,6 +411,146 @@ export function isStaticClassFieldBinding(
   return hasKeyword(anchorNode, 'static');
 }
 
+function propertyValueNode(value: SyntaxNode | undefined): SyntaxNode | undefined {
+  while (value !== undefined) {
+    if (
+      ![
+        'parenthesized_expression',
+        'as_expression',
+        'satisfies_expression',
+        'type_assertion',
+        'non_null_expression',
+      ].includes(value.type)
+    )
+      return value;
+    const operands = value.namedChildren.filter((child) => !child.isExtra);
+    value = value.type === 'type_assertion' ? operands.at(-1) : operands[0];
+  }
+  return undefined;
+}
+
+function propertyOwnerName(node: SyntaxNode): string | undefined {
+  const value = propertyValueNode(node);
+  return value?.type === 'identifier' ? canonicalTypeScriptName(value.text) : undefined;
+}
+
+/** A free-standing block executes with its parent. Memoize shared block ancestry. */
+function isDefinitePropertyBody(node: SyntaxNode | null, cache: Map<number, boolean>): boolean {
+  const path: number[] = [];
+  let body = node;
+  let definite = false;
+  while (body !== null) {
+    const known = cache.get(body.id);
+    if (known !== undefined) {
+      definite = known;
+      break;
+    }
+    path.push(body.id);
+    if (body.type === 'program') {
+      definite = true;
+      break;
+    }
+    if (body.type !== 'statement_block') break;
+    const parent = body.parent;
+    if (parent?.type !== 'statement_block' && parent?.type !== 'program') {
+      definite = FUNCTION_BODY_OWNER_TYPES.has(parent?.type ?? '');
+      break;
+    }
+    body = parent;
+  }
+  for (const id of path) cache.set(id, definite);
+  return definite;
+}
+
+export function capturePropertyOwner(
+  grouped: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+  previousStatements: Map<number, SyntaxNode | null>,
+  definiteBodies: Map<number, boolean>,
+): void {
+  const declaration =
+    (nodes['@declaration.variable'] ?? nodes['@declaration.const']) &&
+    nodes['@declaration.name']?.parent?.parent;
+  if (declaration?.firstChild?.type === 'const') {
+    // A constructor can explicitly return an existing object. Only literal allocations
+    // establish a new receiver on each evaluation, including under TS wrappers.
+    const value = propertyValueNode(
+      nodes['@declaration.name']?.parent?.childForFieldName('value') ?? undefined,
+    );
+    if (value?.type === 'object' || value?.type === 'array') {
+      grouped['@declaration.fresh-object'] = syntheticCapture(
+        '@declaration.fresh-object',
+        value,
+        'true',
+      );
+    }
+  }
+  const assignment = nodes['@reference.property-owner'];
+  const receiver = nodes['@reference.call.member'] && nodes['@reference.receiver'];
+  if (!assignment && (!receiver || receiver.type === 'identifier')) return;
+  const owner = assignment ?? receiver;
+  const name = propertyOwnerName(owner);
+  grouped['@reference.property-owner'] = syntheticCapture(
+    '@reference.property-owner',
+    owner,
+    name ?? '',
+  );
+  if (!assignment) return;
+  const expression = assignment.parent?.parent;
+  const right = expression?.childForFieldName('right');
+  const valueName = right && propertyOwnerName(right);
+  if (right && valueName) {
+    const value = syntheticCapture('@reference.value-ref', right, valueName);
+    grouped['@reference.value-ref'] = value;
+    grouped['@reference.name'] = { ...value, name: '@reference.name' };
+  } else {
+    // An unknown or non-callable RHS overwrites the previous function too.
+    // Keep evaluation order for calls inside the RHS without storing that expression's text.
+    if (right)
+      grouped['@reference.value-ref'] = syntheticCapture(
+        '@reference.value-ref',
+        right,
+        nodes['@reference.property-key'].text,
+      );
+    grouped['@reference.property-owner-clobber'] = syntheticCapture(
+      '@reference.property-owner-clobber',
+      assignment,
+      'true',
+    );
+  }
+  const statement = expression?.parent;
+  if (statement?.type !== 'expression_statement') return;
+  if (isDefinitePropertyBody(statement.parent, definiteBodies)) {
+    // Tree-sitter walks sibling prefixes for previousNamedSibling. Index a
+    // statement list once, skipping comments without revisiting that prefix.
+    if (!previousStatements.has(statement.id)) {
+      let prior: SyntaxNode | null = null;
+      for (const sibling of statement.parent?.namedChildren ?? []) {
+        if (sibling.isExtra) continue;
+        previousStatements.set(sibling.id, prior);
+        prior = sibling;
+      }
+    }
+    const previous = previousStatements.get(statement.id);
+    const prior = previous?.type === 'expression_statement' ? previous.firstNamedChild : undefined;
+    const left =
+      prior?.type === 'assignment_expression' ? prior.childForFieldName('left') : undefined;
+    const priorOwner =
+      left?.type === 'member_expression' ? left.childForFieldName('object') : undefined;
+    const consecutive =
+      name &&
+      valueName &&
+      priorOwner &&
+      propertyOwnerName(priorOwner) === name &&
+      left?.childForFieldName('property')?.text === nodes['@reference.property-key'].text;
+    grouped['@reference.property-owner-straight'] = syntheticCapture(
+      '@reference.property-owner-straight',
+      assignment,
+      consecutive ? 'consecutive' : 'standalone',
+    );
+  }
+}
+
 /** Walks the parent chain from `node` (inclusive), returning the first node
  *  whose type matches, or null. Faster than `findNodeAtRange` when the caller
  *  already holds the anchor node — avoids re-scanning the tree from the root. */
@@ -470,6 +613,9 @@ export function emitTsScopeCaptures(
   }
 
   const out: CaptureMatch[] = [];
+  const propertyLoops = new Map<number, PropertyLoopContext | null>();
+  const previousStatements = new Map<number, SyntaxNode | null>();
+  const definiteBodies = new Map<number, boolean>();
   const rawMatches = getTsScopeQuery(grammarPath).matches(tree.rootNode);
   // Export evidence, read once per file (see `ts-js-export-marker.ts`).
   const exportEvidence = collectEsmExportEvidence(
@@ -934,7 +1080,8 @@ export function emitTsScopeCaptures(
       }
     }
     synthesizeReceiverChainCapture(grouped, groupedNodes['@reference.receiver'], literalMethodName);
-    synthesizePropertyAssignmentLoop(grouped, groupedNodes);
+    capturePropertyOwner(grouped, groupedNodes, previousStatements, definiteBodies);
+    synthesizePropertyAssignmentLoop(grouped, groupedNodes, propertyLoops, out);
     out.push(grouped);
 
     // Synthesize `this` receiver type-bindings on every function-like
