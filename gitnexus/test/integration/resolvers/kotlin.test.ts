@@ -3420,7 +3420,15 @@ fun clash(value: Int?) = value`,
 fun clash(value: String?) = value`,
     'src/main/kotlin/amb/D.kt': `package amb
 fun ambiguousCall() = clash(null)`,
+    'src/main/kotlin/p/CallbackTypes.kt': `package p
+class Payload
+fun pickTail(vararg values: Int, done: StringBuilder) = done.length
+fun interface RemoteRunner { fun run(): Int }
+typealias RemoteDone = () -> Int`,
+    'src/main/kotlin/imported/Callback.kt': `package imported
+fun interface ImportedCallback { fun run(): Int }`,
     'src/main/kotlin/p/Tails.kt': `package p
+import imported.ImportedCallback as ImportedRun
 typealias Done = () -> Int
 fun interface Runner { fun run(): Int }
 fun trailing(vararg values: Int, required: String) = values.size
@@ -3431,6 +3439,15 @@ fun listTail(vararg values: Int, tail: List<String>) = tail.size
 fun qualifiedListTail(vararg values: Int, tail: kotlin.collections.List<String>?) = tail?.size
 fun callbackArrayTail(vararg values: Int, tail: Array<() -> Unit>) = tail.size
 fun samCallback(vararg values: Int, done: Runner) = done.run()
+fun numberTail(vararg values: Int, tail: Number) = tail
+fun builderTail(vararg values: Int, tail: StringBuilder) = tail.length
+fun payloadTail(vararg values: Int, tail: Payload) = tail
+fun remoteSam(vararg values: Int, done: RemoteRunner) = done.run()
+fun remoteAlias(vararg values: Int, done: p.RemoteDone?) = done?.invoke()
+fun importedSam(vararg values: Int, done: ImportedRun) = done.run()
+fun pickTail(vararg values: Int, done: () -> Int) = done()
+fun bothCallable(vararg values: Int, done: Runner) = done.run()
+fun bothCallable(vararg values: Int, done: RemoteRunner) = done.run()
 fun primitiveArrayTail(vararg values: Int, tail: kotlin.IntArray?) = tail?.size
 fun callback(vararg values: Int, done: () -> Int) = done()
 fun aliasCallback(vararg values: Int, done: Done) = done()
@@ -3450,6 +3467,14 @@ fun invalidListLambda(xs: IntArray) = listTail(*xs) { "x" }
 fun invalidQualifiedListLambda(xs: IntArray) = qualifiedListTail(*xs) { "x" }
 fun invalidCallbackArrayLambda(xs: IntArray) = callbackArrayTail(*xs) { {} }
 fun samLambda(xs: IntArray) = samCallback(*xs) { 1 }
+fun invalidNumber(xs: IntArray) = numberTail(*xs) { 1 }
+fun invalidBuilder(xs: IntArray) = builderTail(*xs) { 1 }
+fun invalidPayload(xs: IntArray) = payloadTail(*xs) { 1 }
+fun useRemoteSam(xs: IntArray) = remoteSam(*xs) { 1 }
+fun useRemoteAlias(xs: IntArray) = remoteAlias(*xs) { 1 }
+fun useImportedSam(xs: IntArray) = importedSam(*xs) { 1 }
+fun chooseCallable(xs: IntArray) = pickTail(*xs) { 1 }
+fun ambiguousCallback(xs: IntArray) = bothCallable(*xs) { 1 }
 fun namedArray(xs: IntArray, arr: Array<String>) = arrayTail(*xs, tail = arr)
 fun defaultAllowsExtra(xs: Array<String>) = defaultTail(*xs, "extra")
 fun outsideLambda(xs: IntArray) = callback(*xs) { 1 }
@@ -3513,15 +3538,25 @@ fun aliasOne() = Factory(2)`,
       )
       .map(({ source, target }) => [source, target])
       .sort(compareStringTuples);
+    const chosen = getRelationships(fixture(), 'CALLS').filter(
+      ({ source }) => source === 'chooseCallable',
+    );
+    expect(chosen.map(({ targetFilePath }) => targetFilePath)).toEqual([
+      'src/main/kotlin/p/Tails.kt',
+    ]);
     expect(calls).toEqual([
       ['aliasLambda', 'aliasCallback'],
       ['bothSupplied', 'twoTails'],
+      ['chooseCallable', 'pickTail'],
       ['defaultAllowsExtra', 'defaultTail'],
       ['namedArray', 'arrayTail'],
       ['namedLambda', 'callback'],
       ['outsideAny', 'anyTail'],
       ['outsideLambda', 'callback'],
       ['samLambda', 'samCallback'],
+      ['useImportedSam', 'importedSam'],
+      ['useRemoteAlias', 'remoteAlias'],
+      ['useRemoteSam', 'remoteSam'],
       ['validNamed', 'trailing'],
       ['validNoSpread', 'trailing'],
     ]);
