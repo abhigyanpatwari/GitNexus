@@ -147,6 +147,10 @@ const gitExecutableAbsolute = (): string | null => {
  * accepted as `detect_changes.worktree`). Status `-- .` is cwd-relative, so
  * this always runs from the worktree toplevel from {@link getGitRoot}; otherwise
  * a root-level untracked source would be invisible from a nested cwd (#4183).
+ *
+ * `--no-optional-locks` keeps this probe read-only: a plain `git status` can
+ * rewrite the index stat cache after a content-identical `touch`, even when
+ * nothing is staged (#4183 review).
  */
 export const listUntrackedPaths = (repoPath: string): string[] | null => {
   try {
@@ -156,6 +160,7 @@ export const listUntrackedPaths = (repoPath: string): string[] | null => {
     const out = execFileSync(
       gitBin,
       [
+        '--no-optional-locks',
         'status',
         '--porcelain=v1',
         '-z',

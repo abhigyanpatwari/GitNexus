@@ -1020,6 +1020,34 @@ describe('listUntrackedPaths', () => {
       fs.rmSync(repo, { recursive: true, force: true });
     }
   });
+
+  it('does not rewrite the index stat cache when probing untracked paths (#4183)', async () => {
+    const { listUntrackedPaths } = await import('../../src/storage/git.js');
+    const repo = makeIsolatedGitRepo();
+    try {
+      fs.writeFileSync(path.join(repo, 'README.md'), 'hi');
+      execFileSync(gitExecutable, ['add', '--', 'README.md'], { cwd: repo, stdio: 'ignore' });
+      execFileSync(gitExecutable, ['commit', '-q', '-m', 'init'], {
+        cwd: repo,
+        stdio: 'ignore',
+      });
+      const nested = path.join(repo, 'pkg', 'inner');
+      fs.mkdirSync(nested, { recursive: true });
+      fs.writeFileSync(path.join(repo, 'extra.ts'), 'export const n = 1;\n');
+
+      const indexPath = path.join(repo, '.git', 'index');
+      // Content-identical mtime bump: plain `git status` would refresh and
+      // rewrite the index even though nothing is staged.
+      const now = new Date();
+      fs.utimesSync(path.join(repo, 'README.md'), now, now);
+
+      const before = fs.readFileSync(indexPath);
+      expect(listUntrackedPaths(nested)).toEqual(['extra.ts']);
+      expect(fs.readFileSync(indexPath)).toEqual(before);
+    } finally {
+      fs.rmSync(repo, { recursive: true, force: true });
+    }
+  });
 });
 
 describe('listWorkingTreeDirtyPaths', () => {
