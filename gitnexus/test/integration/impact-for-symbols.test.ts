@@ -60,7 +60,7 @@ async function registerBackend(storagePath: string): Promise<LocalBackend> {
       storagePath,
       indexedAt: new Date().toISOString(),
       lastCommit: INDEXED_COMMIT,
-      stats: { files: 3, nodes: SEED.length, edges: 3, communities: 0, processes: 2 },
+      stats: { files: 3, nodes: 5, edges: 3, communities: 0, processes: 2 },
     },
   ]);
   const backend = new LocalBackend();
