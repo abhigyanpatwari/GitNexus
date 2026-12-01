@@ -135,8 +135,11 @@ export interface ReferenceSite {
   readonly explicitReceiver?: { readonly name: string };
   /** Argument count at the call site; used by `provider.arityCompatibility`. */
   readonly arity?: number;
-  /** Explicitly named arguments and an outside-parentheses lambda, when present. */
+  /** Explicit argument labels in source order. */
   readonly namedArguments?: readonly string[];
+  /** Zero-based source positions of the labels in a mixed positional/named argument list. */
+  readonly namedArgumentPositions?: readonly number[];
+  /** A lambda outside the parentheses binds the final parameter. */
   readonly hasTrailingLambda?: true;
   /** The sole argument is a scalar literal, proving it cannot be a function value. */
   readonly singleScalarLiteral?: true;
