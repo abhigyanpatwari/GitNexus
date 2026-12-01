@@ -190,10 +190,10 @@ const UNION_ARM_NAME_RE = /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/;
 
 /** Trim whitespace and any forward-reference quote left on either end. */
 function stripArmQuotes(text: string): string {
-  return text
-    .trim()
-    .replace(/^["']\s*/, '')
-    .replace(/\s*["']$/, '');
+  let arm = text.trim();
+  if (arm.startsWith('"') || arm.startsWith("'")) arm = arm.slice(1).trimStart();
+  if (arm.endsWith('"') || arm.endsWith("'")) arm = arm.slice(0, -1).trimEnd();
+  return arm;
 }
 
 function stripForwardRefQuotes(text: string): string {
