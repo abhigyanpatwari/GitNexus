@@ -5,7 +5,7 @@ import { fitListsToTokenBudget, trimmedView } from '../../src/mcp/response-list-
 const bytes = (value: unknown) => Buffer.byteLength(JSON.stringify(value), 'utf8');
 /** The fitted result is the input plus `trimmedForBudget`, which T can't express. */
 const fit = (tool: 'query' | 'context', result: unknown, maxTokens: number, reservedBytes = 0) =>
-  fitListsToTokenBudget(tool, result as Record<string, unknown>, maxTokens, reservedBytes);
+  fitListsToTokenBudget(tool, result as Record<string, any>, maxTokens, reservedBytes);
 const refs = (prefix: string, n: number) =>
   Array.from({ length: n }, (_, i) => ({ uid: `Function:src/${prefix}${i}.ts:${prefix}${i}` }));
 
