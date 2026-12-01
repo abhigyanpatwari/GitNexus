@@ -136,4 +136,19 @@ describe('analyzeCommand process-detection budget (#3313)', () => {
     const opts = runFullAnalysisMock.mock.calls[0][1] as { maxProcesses?: number };
     expect(opts.maxProcesses).toBeUndefined();
   });
+
+  it('hands the writable preflight the budget resolved from the flags', async () => {
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    const { preflightAnalyzeStorage } = await import('../../src/core/analyze-write-preflight.js');
+    const { resolveProcessDetectionBudget } =
+      await import('../../src/core/ingestion/process-detection-budget.js');
+    runFullAnalysisMock.mockResolvedValue(upToDate);
+
+    await analyzeCommand(undefined, { maxProcessTraceDepth: '4' });
+
+    const writeNeed = vi.mocked(preflightAnalyzeStorage).mock.lastCall?.[2];
+    expect(writeNeed?.processDetectionBudget).toEqual(
+      resolveProcessDetectionBudget({ maxProcessTraceDepth: 4 }, {}),
+    );
+  });
 });

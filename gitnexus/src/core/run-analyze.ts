@@ -195,7 +195,6 @@ import {
   cleanupOldKuzuFiles,
   reconcileMetadataFiles,
   ensureStoragePathWritable,
-  probeStoragePathWritable,
   isMissingFilesystemError,
   INDEX_METADATA_FILE,
   CONTENT_RETENTION_SCHEMA_VERSION,
@@ -203,7 +202,11 @@ import {
   type ContentRetention,
   type RepoMeta,
 } from '../storage/repo-manager.js';
-import { requireRegisteredStoragePath, requireStoragePath } from '../storage/storage-resolver.js';
+import {
+  probeStoragePathWritable,
+  requireRegisteredStoragePath,
+  requireStoragePath,
+} from '../storage/storage-resolver.js';
 import {
   resolveGraphPath,
   resolveGraphWritePath,

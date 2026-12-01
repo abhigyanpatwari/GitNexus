@@ -1,13 +1,18 @@
-import { afterEach, describe, expect, it } from 'vitest';
+import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
+import { mkdtempSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { shouldSkipWritablePreflight } from '../../src/cli/analyze.js';
+import { analyzeCommand } from '../../src/cli/analyze.js';
 import {
   evaluateAnalyzeWriteNeed,
+  hasRetainedAnalysisWork,
+  preflightAnalyzeStorage,
   resolveAnalyzePreflightDirs,
+  resolvePdgConfig,
 } from '../../src/core/analyze-write-preflight.js';
+import { SPRING_ROUTE_BINDINGS_FEATURE } from '../../src/core/ingestion/frameworks/spring/analysis-features.js';
 import { runFullAnalysis } from '../../src/core/run-analyze.js';
 import {
   probeStoragePathWritable,
@@ -18,7 +23,30 @@ import { resolveAnalysisFeatureVersions } from '../../src/core/analysis-features
 import { ANALYSIS_FEATURES } from '../../src/core/analysis-feature-registry.js';
 import { contentRetentionFromEnvironment } from '../../src/core/content-retention.js';
 import { getSearchFTSCjkSegmentation } from '../../src/core/search/cjk-segmentation.js';
-import { resolveProcessDetectionBudget } from '../../src/core/ingestion/process-detection-budget.js';
+import {
+  resolveProcessDetectionBudget,
+  toProcessDetectionStamp,
+} from '../../src/core/ingestion/process-detection-budget.js';
+
+/** Whether a run may skip the writable probe: the evaluator's verdict is not a known write. */
+const shouldSkipWritablePreflight = (
+  existingMeta: Parameters<typeof evaluateAnalyzeWriteNeed>[0]['existingMeta'],
+  currentCommit: string,
+  options: {
+    force?: boolean;
+    skills?: boolean;
+    repairFts?: boolean;
+    parseCache?: boolean;
+    pdg?: boolean;
+    storagePath?: string;
+  },
+): boolean =>
+  evaluateAnalyzeWriteNeed({
+    existingMeta,
+    currentCommit,
+    storagePath: options.storagePath ?? '',
+    options: { ...options, useParseCache: options.parseCache !== false },
+  }).needsWrite !== true;
 
 const upToDateMeta = (overrides: Record<string, unknown> = {}) => ({
   lastCommit: 'abc123',
@@ -171,6 +199,20 @@ afterEach(async () => {
 const icaclsExe = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'icacls.exe');
 const winUser = process.env.USERNAME || '';
 
+/** A temporary git repository with one commit, cleaned up after the test. */
+function commitRepo(prefix: string): { repo: string; head: string } {
+  const repo = mkdtempSync(path.join(os.tmpdir(), prefix));
+  tempRoots.push(repo);
+  const git = (...args: string[]) => execFileSync('git', args, { cwd: repo, encoding: 'utf8' });
+  git('init', '-q');
+  git('config', 'user.email', 't@t.com');
+  git('config', 'user.name', 't');
+  writeFileSync(path.join(repo, 'index.ts'), 'export const x = 1;\n');
+  git('add', 'index.ts');
+  git('commit', '-q', '-m', 'init');
+  return { repo, head: git('rev-parse', 'HEAD').trim() };
+}
+
 async function makeReadOnly(target: string): Promise<void> {
   if (process.platform === 'win32') {
     // (WD,AD) denies file/subdir creation without denying SYNCHRONIZE (which
@@ -217,6 +259,9 @@ describe('writable preflight adoption, direct runFullAnalysis, and read-only up-
 
     // First resolve without retained work would pick sharedStore; with retained work it picks localStorage.
     const { storagePath, metaDir } = await resolveAnalyzePreflightDirs(worktreeRepo, {});
+    await expect(resolveAnalyzePreflightDirs(worktreeRepo, { noShare: true })).rejects.toThrow(
+      '--no-share',
+    );
     expect(path.resolve(storagePath)).toBe(path.resolve(localStorage));
 
     // Even if the shared store root is read-only, writable local resume succeeds.
@@ -255,41 +300,178 @@ describe('writable preflight adoption, direct runFullAnalysis, and read-only up-
     expect((err as Error).message).toContain(repo);
   });
 
-  it('read-only up-to-date index skips early probe and returns alreadyUpToDate', async () => {
-    const repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gx-ro-uptodate-'));
-    tempRoots.push(repo);
-    execFileSync('git', ['init', '-q'], { cwd: repo });
-    execFileSync('git', ['config', 'user.email', 't@t.com'], { cwd: repo });
-    execFileSync('git', ['config', 'user.name', 't'], { cwd: repo });
-    await fs.writeFile(path.join(repo, 'index.ts'), 'export const x = 1;\n');
-    execFileSync('git', ['add', 'index.ts'], { cwd: repo });
-    execFileSync('git', ['commit', '-q', '-m', 'init'], { cwd: repo });
+  // Only the socket/pipe index lock (Linux, Windows) is taken without writing
+  // the index directory. The file lock used elsewhere needs it writable, so a
+  // read-only index is refused there instead of being analysed unlocked.
+  // The file case is POSIX-only: a denied create on Windows may surface as
+  // EPERM, which the file lock treats as contention and waits out.
+  const readOnlyCases: Array<['socket' | 'file', boolean]> = [];
+  if (process.platform === 'linux' || process.platform === 'win32') {
+    readOnlyCases.push(['socket', true]);
+  }
+  if (process.platform !== 'win32') readOnlyCases.push(['file', false]);
 
-    const prevWorkerTimeout = process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS;
-    process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS = '30000';
-    try {
-      const first = await runFullAnalysis(
-        repo,
-        { skipAgentsMd: true, skipSkills: true, skipFts: true, embeddings: false },
-        { onProgress: () => undefined },
-      );
-      expect(first.alreadyUpToDate).not.toBe(true);
-    } finally {
-      if (prevWorkerTimeout === undefined) {
-        delete process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS;
-      } else {
-        process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS = prevWorkerTimeout;
+  it.each(readOnlyCases)(
+    'read-only up-to-date index with the %s index lock (up to date: %s)',
+    async (backend, upToDate) => {
+      const { repo } = commitRepo('gx-ro-uptodate-');
+
+      const prevWorkerTimeout = process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS;
+      process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS = '30000';
+      try {
+        const first = await runFullAnalysis(
+          repo,
+          { skipAgentsMd: true, skipSkills: true, skipFts: true, embeddings: false },
+          { onProgress: () => undefined },
+        );
+        expect(first.alreadyUpToDate).not.toBe(true);
+      } finally {
+        if (prevWorkerTimeout === undefined) {
+          delete process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS;
+        } else {
+          process.env.GITNEXUS_WORKER_READY_TIMEOUT_MS = prevWorkerTimeout;
+        }
       }
-    }
 
-    const storageDir = path.join(repo, '.gitnexus');
-    await makeReadOnly(storageDir);
+      const storageDir = path.join(repo, '.gitnexus');
+      await makeReadOnly(storageDir);
 
-    const second = await runFullAnalysis(
-      repo,
-      { skipAgentsMd: true, skipSkills: true, skipFts: true, embeddings: false },
-      { onProgress: () => undefined },
-    );
-    expect(second.alreadyUpToDate).toBe(true);
-  }, 180_000);
+      vi.stubEnv('GITNEXUS_INDEX_LOCK_BACKEND', backend);
+      try {
+        const second = runFullAnalysis(
+          repo,
+          { skipAgentsMd: true, skipSkills: true, skipFts: true, embeddings: false },
+          { onProgress: () => undefined },
+        );
+        if (upToDate) expect((await second).alreadyUpToDate).toBe(true);
+        else await expect(second).rejects.toThrow('Cannot acquire the index lock');
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+    180_000,
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'preflight compares a read-only index against the run process-detection budget',
+    async () => {
+      const { repo, head } = commitRepo('gx-budget-ro-');
+      const storageDir = path.join(repo, '.gitnexus');
+      await fs.mkdir(storageDir);
+      const budget = resolveProcessDetectionBudget({ maxProcessTraceDepth: 4 }, {});
+      await fs.writeFile(
+        path.join(storageDir, 'gitnexus.json'),
+        JSON.stringify(
+          upToDateMeta({ lastCommit: head, processDetection: toProcessDetectionStamp(budget) }),
+        ),
+      );
+      await makeReadOnly(storageDir);
+      const preflight = (processDetectionBudget?: typeof budget) =>
+        preflightAnalyzeStorage(
+          repo,
+          { repoHasGit: true },
+          { options: {}, processDetectionBudget },
+        );
+
+      // Compared against the default budget the index looks stale, so the probe refuses it.
+      await expect(preflight()).rejects.toBeInstanceOf(StorageNotWritableError);
+      await expect(preflight(budget)).resolves.toBeUndefined();
+    },
+  );
+
+  it.skipIf(process.platform === 'win32')(
+    'analyzeCommand stops before indexing when the index directory is read-only',
+    async () => {
+      const { repo } = commitRepo('gx-cli-ro-');
+      const storageDir = path.join(repo, '.gitnexus');
+      await fs.mkdir(storageDir);
+      await makeReadOnly(storageDir);
+      const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+      try {
+        await analyzeCommand(repo, {});
+        expect(process.exitCode).toBe(1);
+        expect(stderr.mock.calls.join('')).toContain(`not readable: ${storageDir}`);
+      } finally {
+        stderr.mockRestore();
+        process.exitCode = undefined;
+      }
+    },
+  );
+});
+
+describe('evaluateAnalyzeWriteNeed reasons', () => {
+  const springBound = {
+    ...upToDateMeta().analysisFeatures,
+    [SPRING_ROUTE_BINDINGS_FEATURE.id]: SPRING_ROUTE_BINDINGS_FEATURE.version,
+  };
+  it.each<[string, Record<string, unknown>, { pdg?: boolean }?]>([
+    ['embedding-checkpoint', { embeddingCheckpoint: { recovery: false } }],
+    ['pdg-mode', { pdg: resolvePdgConfig({ pdg: true, pdgMaxFunctionLines: 1 }) }, { pdg: true }],
+    ['content-retention', { contentRetention: 'none' }],
+    ['graph-write-collapse', { graphWriteCollapsed: true }],
+    ['route-hook-config', { routeHookConfig: 'custom' }],
+    ['spring-vendor-prefixes', { analysisFeatures: springBound, springVendorPrefixes: 'acme' }],
+    ['cjk-segmentation', { cjkSegmentation: 'bigram-x' }],
+    ['embedding-dims', { embeddingDims: 1 }],
+    ['spring-actuator', { springActuator: { enabled: true } }],
+    ['asyncapi', { asyncApiSpec: { enabled: true } }],
+    ['include-dot-dirs', { indexCoverage: { includeDotDirs: ['.x'] } }],
+  ])('reports %s', (reason, metaOverrides, options = {}) => {
+    const verdict = evaluateAnalyzeWriteNeed({
+      existingMeta: upToDateMeta(metaOverrides),
+      currentCommit: 'abc123',
+      storagePath: '',
+      options,
+    });
+    expect(verdict).toMatchObject({ needsWrite: true, reasons: expect.arrayContaining([reason]) });
+  });
+
+  it('decides on the costly gates only once all of them are known', () => {
+    const ask = (expensiveGates: Record<string, boolean | undefined>) =>
+      evaluateAnalyzeWriteNeed({
+        existingMeta: upToDateMeta(),
+        currentCommit: 'abc123',
+        storagePath: '',
+        options: {},
+        expensiveGates,
+      });
+    const known = {
+      parserIdentityMismatch: false,
+      runnerIdentityMismatch: false,
+      ftsModeChanged: false,
+      storageCompactionNeeded: false,
+      workingTreeNeedsWrite: false,
+    };
+    expect(ask({ ...known, workingTreeNeedsWrite: undefined })).toEqual({ needsWrite: 'unknown' });
+    expect(ask(known)).toEqual({ needsWrite: false });
+    expect(ask({ ...known, parserIdentityMismatch: true, ftsModeChanged: true })).toMatchObject({
+      needsWrite: true,
+      reasons: ['parser-identity', 'fts-mode-changed'],
+    });
+  });
+});
+
+describe('hasRetainedAnalysisWork', () => {
+  it('finds unfinished work in the slot or one of its branch slots', async () => {
+    const root = mkdtempSync(path.join(os.tmpdir(), 'gx-retained-'));
+    tempRoots.push(root);
+    expect(await hasRetainedAnalysisWork(root)).toBe(false);
+    await fs.mkdir(path.join(root, 'branches', 'feature'), { recursive: true });
+    expect(await hasRetainedAnalysisWork(root)).toBe(false);
+    await fs.writeFile(path.join(root, 'branches', 'feature', 'analysis-publication.json'), '{}');
+    expect(await hasRetainedAnalysisWork(root)).toBe(true);
+  });
+});
+
+describe('preflightAnalyzeStorage', () => {
+  it('probes the branch slot as well as the flat slot when the run writes', async () => {
+    const { repo } = commitRepo('gx-branch-probe-');
+    await expect(
+      preflightAnalyzeStorage(
+        repo,
+        { repoHasGit: true, branch: 'feature' },
+        { options: { force: true } },
+      ),
+    ).resolves.toBeUndefined();
+  });
 });

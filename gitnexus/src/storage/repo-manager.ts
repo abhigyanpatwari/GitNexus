@@ -60,10 +60,8 @@ import {
   inspectStoragePath,
   isTransientStorageInspection,
   LIST_STORAGE_REQUIREMENTS,
-  probeStoragePathWritable,
   requireDeletableStoragePath,
   StorageDeletionError,
-  StorageNotWritableError,
   type DiscoveryMetadataCache,
   type DiscoveryStorage,
   type StorageInspection,
@@ -81,12 +79,7 @@ export type { BranchSummary };
 // cycle that made the extraction necessary. `LEGACY_METADATA_FILE` stays
 // module-private here, exactly as before.
 export { getStoragePath, INDEX_METADATA_FILE, isMissingFilesystemError, loadMeta };
-export {
-  ensureStoragePathWritable,
-  InvalidStoragePathError,
-  probeStoragePathWritable,
-  StorageNotWritableError,
-};
+export { ensureStoragePathWritable, InvalidStoragePathError };
 export { CONTENT_RETENTION_SCHEMA_VERSION } from './repo-meta.js';
 export type { ContentRetention, FtsProfile } from './repo-meta.js';
 export type { AnalyzerRunnerIdentity, RepoMeta };

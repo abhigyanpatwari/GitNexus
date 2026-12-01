@@ -16,10 +16,7 @@ import { readNodeSizeFlag } from '../lib/node-size-flag.js';
 import cliProgress from 'cli-progress';
 import { formatAnalyzeFtsSkipSummary } from '../core/search/fts-policy.js';
 import { isLbugReady, LbugWipeError } from '../core/lbug/lbug-adapter.js';
-import {
-  evaluateAnalyzeWriteNeed,
-  resolveAnalyzePreflightDirs,
-} from '../core/analyze-write-preflight.js';
+import { isStorageWriteRefusal, preflightAnalyzeStorage } from '../core/analyze-write-preflight.js';
 import { findUndeclaredRelationPairError } from '../core/lbug/rel-pair-routing.js';
 import { causeChain } from '../lib/utils.js';
 import {
@@ -34,18 +31,12 @@ import {
 } from '../core/lbug/lbug-config.js';
 import {
   getGlobalRegistryPath,
-  InvalidStoragePathError,
-  loadMeta,
-  probeStoragePathWritable,
   RegistryNameCollisionError,
   AnalysisNotFinalizedError,
   assertAnalysisFinalized,
-  StorageNotWritableError,
   type AnalyzerRunnerIdentity,
-  type RepoMeta,
 } from '../storage/repo-manager.js';
 import {
-  getCurrentCommit,
   getGitRoot,
   hasGitDir,
   getDefaultBranch,
@@ -1123,26 +1114,6 @@ export async function analyzeOrWatchCommandWithRunnerIdentity(
   await analyzeCommandWithRunnerIdentity(runnerIdentityAtBootstrap, inputPath, options);
 }
 
-export const shouldSkipWritablePreflight = (
-  existingMeta: Partial<RepoMeta> | null,
-  currentCommit: string,
-  options: Pick<AnalyzeOptions, 'force' | 'skills' | 'repairFts' | 'parseCache' | 'pdg'> & {
-    storagePath?: string;
-  },
-): boolean =>
-  evaluateAnalyzeWriteNeed({
-    existingMeta,
-    currentCommit,
-    storagePath: options.storagePath ?? '',
-    options: {
-      force: options.force,
-      skills: options.skills,
-      repairFts: options.repairFts,
-      useParseCache: options.parseCache !== false,
-      pdg: options.pdg,
-    },
-  }).needsWrite !== true;
-
 const analyzeCommandImpl = async (
   inputPath?: string,
   cliOptions?: AnalyzeOptions,
@@ -1288,52 +1259,61 @@ const analyzeCommandImpl = async (
     process.env.GITNEXUS_WAL_CHECKPOINT_THRESHOLD = String(parsed);
   }
 
+  const processDetectionFromFlags = parseProcessDetectionBudgetStrings(
+    {
+      maxProcesses: options.maxProcesses,
+      maxProcessBranching: options.maxProcessBranching,
+      maxProcessTraceDepth: options.maxProcessTraceDepth,
+      maxEntryPointCandidates: options.maxEntryPointCandidates,
+    },
+    (flag, raw) => {
+      cliWarn(`  ${formatInvalidProcessDetectionOverride(flag, raw)}\n`);
+    },
+  );
+  // Resolved once: the preflight must compare the index against the budget
+  // this run will use, not the default.
+  const processDetectionBudget = resolveProcessDetectionBudget(processDetectionFromFlags);
+
   // Preflight storage writability before heap respawn, globbing, and pipeline
-  // work. Skip only when an existing readable index looks up-to-date at HEAD
-  // so read-only up-to-date runs still reach the `Already up to date` fast path.
+  // work. A run that may not write skips the probe: on Linux and Windows the
+  // index lock needs no write access, so a read-only up-to-date index still
+  // reaches the `Already up to date` fast path there. The file lock used on
+  // other platforms needs a writable index directory and refuses it.
   if (process.env.GITNEXUS_ANALYSIS_CONTINUATION !== '1') {
     try {
-      const { storagePath, metaDir } = await resolveAnalyzePreflightDirs(repoPath, {
-        force: options.force,
-        skills: options.skills,
-        useParseCache: options.parseCache !== false,
-        noShare: options.share === false,
-        shareWith: options.shareWith,
-        branch: cliOptions?.branch,
-      });
-      const existingMeta = await loadMeta(metaDir).catch(() => null);
-      const currentCommit = repoHasGit ? getCurrentCommit(repoPath) : '';
-      const verdict = evaluateAnalyzeWriteNeed({
-        existingMeta,
-        currentCommit,
-        storagePath,
-        options: {
+      await preflightAnalyzeStorage(
+        repoPath,
+        {
           force: options.force,
           skills: options.skills,
-          repairFts: options.repairFts,
           useParseCache: options.parseCache !== false,
-          pdg: options.pdg,
-          routeHookConfig: {
-            routeFrameworkAliases: options.routeFrameworkAliases,
-            routeHandlerWrappers: options.routeHandlerWrappers,
-          },
-          springActuatorPath: options.springActuator,
-          asyncApiSpecPath: options.asyncapiSpec,
+          noShare: options.share === false,
+          shareWith: options.shareWith,
+          branch: cliOptions?.branch,
+          repoHasGit,
         },
-      });
-      if (verdict.needsWrite === true) {
-        await probeStoragePathWritable(storagePath);
-        if (metaDir !== storagePath) {
-          await probeStoragePathWritable(metaDir);
-        }
-      }
+        {
+          options: {
+            force: options.force,
+            skills: options.skills,
+            repairFts: options.repairFts,
+            useParseCache: options.parseCache !== false,
+            pdg: options.pdg,
+            routeHookConfig: {
+              routeFrameworkAliases: options.routeFrameworkAliases,
+              routeHandlerWrappers: options.routeHandlerWrappers,
+            },
+            springActuatorPath: options.springActuator,
+            asyncApiSpecPath: options.asyncapiSpec,
+          },
+          processDetectionBudget,
+        },
+      );
     } catch (err) {
-      if (err instanceof StorageNotWritableError || err instanceof InvalidStoragePathError) {
-        cliError(`  ${err.message}\n`);
-        process.exitCode = 1;
-        return;
-      }
-      throw err;
+      if (!isStorageWriteRefusal(err)) throw err;
+      cliError(`  ${err.message}\n`);
+      process.exitCode = 1;
+      return;
     }
   }
 
@@ -1358,18 +1338,6 @@ const analyzeCommandImpl = async (
       return;
     }
   }
-
-  const processDetectionFromFlags = parseProcessDetectionBudgetStrings(
-    {
-      maxProcesses: options.maxProcesses,
-      maxProcessBranching: options.maxProcessBranching,
-      maxProcessTraceDepth: options.maxProcessTraceDepth,
-      maxEntryPointCandidates: options.maxEntryPointCandidates,
-    },
-    (flag, raw) => {
-      cliWarn(`  ${formatInvalidProcessDetectionOverride(flag, raw)}\n`);
-    },
-  );
 
   // Parse `--embeddings [limit]`: `true` → default cap, string → numeric cap
   // (0 disables the cap entirely). Validated up here so failures match the
@@ -1732,9 +1700,7 @@ const analyzeCommandImpl = async (
   if (maxFileSizeBanner) {
     console.log(`${maxFileSizeBanner}\n`);
   }
-  const processDetectionBanner = formatProcessDetectionBudgetBanner(
-    resolveProcessDetectionBudget(processDetectionFromFlags),
-  );
+  const processDetectionBanner = formatProcessDetectionBudgetBanner(processDetectionBudget);
   if (processDetectionBanner) {
     console.log(`${processDetectionBanner}\n`);
   }
@@ -2476,7 +2442,7 @@ const analyzeCommandImpl = async (
       return;
     }
 
-    if (err instanceof StorageNotWritableError || err instanceof InvalidStoragePathError) {
+    if (isStorageWriteRefusal(err)) {
       cliError(`  ${err.message}\n`);
       process.exitCode = 1;
       return;

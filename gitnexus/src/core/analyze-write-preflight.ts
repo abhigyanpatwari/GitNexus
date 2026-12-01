@@ -15,7 +15,10 @@ import {
   ANALYZE_FORCE_STORAGE_REQUIREMENTS,
   ANALYZE_STORAGE_REQUIREMENTS,
   defaultStoragePath,
+  InvalidStoragePathError,
+  probeStoragePathWritable,
   resolveStoragePath,
+  StorageNotWritableError,
 } from '../storage/storage-resolver.js';
 import {
   getStoragePaths,
@@ -31,6 +34,7 @@ import {
   type SharedStoreLayout,
 } from '../storage/shared-store.js';
 import { resolveOptedInStore } from './shared-store-analyze.js';
+import { getCurrentCommit } from '../storage/git.js';
 import { EMBEDDING_DIMS, schemaFingerprintMismatch, embeddingDimsMismatch } from './lbug/schema.js';
 import { contentRetentionFromEnvironment, contentRetentionMismatch } from './content-retention.js';
 import {
@@ -244,6 +248,35 @@ export async function resolveAnalyzePreflightDirs(
   };
 }
 
+/** Errors the CLI reports as a one-line storage refusal instead of a stack. */
+export const isStorageWriteRefusal = (err: unknown): err is Error =>
+  err instanceof StorageNotWritableError || err instanceof InvalidStoragePathError;
+
+/**
+ * The CLI's pre-lock check: resolve the slot `runFullAnalysis` will write and
+ * probe it only when the run is known to write. A run that may not write is
+ * left to the index lock, which on Linux and Windows needs no write access, so
+ * a read-only up-to-date index still reaches the fast path there.
+ */
+export async function preflightAnalyzeStorage(
+  repoPath: string,
+  slot: Parameters<typeof resolveAnalyzePreflightDirs>[1] & { repoHasGit: boolean },
+  writeNeed: Pick<EvaluateAnalyzeWriteNeedInput, 'options' | 'processDetectionBudget'>,
+): Promise<void> {
+  const { storagePath, metaDir } = await resolveAnalyzePreflightDirs(repoPath, slot);
+  const existingMeta = await loadMeta(metaDir).catch(() => null);
+  const currentCommit = slot.repoHasGit ? getCurrentCommit(repoPath) : '';
+  const verdict = evaluateAnalyzeWriteNeed({
+    ...writeNeed,
+    currentCommit,
+    existingMeta,
+    storagePath,
+  });
+  if (verdict.needsWrite !== true) return;
+  await probeStoragePathWritable(storagePath);
+  if (metaDir !== storagePath) await probeStoragePathWritable(metaDir);
+}
+
 export interface ExpensiveAnalyzeGates {
   parserIdentityMismatch?: boolean;
   runnerIdentityMismatch?: boolean;
@@ -297,128 +330,164 @@ export type WriteNeedVerdict =
  * gates are evaluated and satisfied.
  */
 export function evaluateAnalyzeWriteNeed(input: EvaluateAnalyzeWriteNeedInput): WriteNeedVerdict {
-  const { existingMeta, currentCommit, storagePath, options } = input;
-  const reasons: string[] = [];
-  const priorIsFirstBuildClaim = Boolean(
-    existingMeta &&
-    existingMeta.lastCommit === '' &&
+  const { existingMeta } = input;
+  const priorIsFirstBuildClaim =
+    existingMeta?.lastCommit === '' &&
     existingMeta.schemaFingerprint === undefined &&
-    existingMeta.runnerIdentity === undefined,
-  );
-  const addMetaGate = (key: string) => {
-    if (!priorIsFirstBuildClaim) reasons.push(key);
-  };
+    existingMeta.runnerIdentity === undefined;
+  const reasons = optionReasons(input);
+  if (existingMeta) {
+    reasons.push(...runStateReasons(existingMeta, input));
+    // A first-build claim has no stamps yet; only a finished index can drift.
+    const stamps = stampReasons(existingMeta, input);
+    if (!priorIsFirstBuildClaim) reasons.push(...stamps);
+    reasons.push(...environmentReasons(existingMeta, input));
+  }
+  if (reasons.length > 0) return { needsWrite: true, reasons, priorIsFirstBuildClaim };
 
+  const expensive = expensiveGateReasons(input.expensiveGates);
+  if (!expensive) return { needsWrite: 'unknown' };
+  if (expensive.length > 0) {
+    return { needsWrite: true, reasons: expensive, priorIsFirstBuildClaim };
+  }
+  return { needsWrite: false };
+}
+
+/** Requested modes that always write, and runs that cannot be compared. */
+function optionReasons({ existingMeta, currentCommit, options }: EvaluateAnalyzeWriteNeedInput) {
+  const reasons: string[] = [];
   if (!existingMeta) reasons.push('no-existing-meta');
   if (options.force) reasons.push('explicit-force');
   if (options.skills) reasons.push('skills');
   if (options.repairFts) reasons.push('repair-fts');
   if (options.useParseCache === false) reasons.push('no-parse-cache');
   if (currentCommit === '') reasons.push('non-git');
+  return reasons;
+}
 
-  if (existingMeta) {
-    if (existingMeta.lastCommit !== currentCommit) reasons.push('commit-mismatch');
-    if (
-      existingMeta.embeddingCheckpoint &&
-      !(options.graphPublication && !existingMeta.embeddingCheckpoint.recovery)
-    ) {
-      reasons.push('embedding-checkpoint');
-    }
-    if (pdgModeMismatch(existingMeta.pdg, options)) addMetaGate('pdg-mode');
-    const contentRetention = input.contentRetention ?? contentRetentionFromEnvironment();
-    if (contentRetentionMismatch(existingMeta, contentRetention)) {
-      addMetaGate('content-retention');
-    }
-    if (schemaFingerprintMismatch(existingMeta.schemaFingerprint)) {
-      addMetaGate('schema-fingerprint');
-    }
-    if (existingMeta.graphWriteCollapsed) addMetaGate('graph-write-collapse');
+/** The indexed commit and unfinished embedding work. */
+function runStateReasons(
+  existingMeta: Partial<RepoMeta>,
+  { currentCommit, options }: EvaluateAnalyzeWriteNeedInput,
+): string[] {
+  const reasons: string[] = [];
+  if (existingMeta.lastCommit !== currentCommit) reasons.push('commit-mismatch');
+  const checkpoint = existingMeta.embeddingCheckpoint;
+  if (checkpoint && !(options.graphPublication && !checkpoint.recovery)) {
+    reasons.push('embedding-checkpoint');
+  }
+  return reasons;
+}
 
-    const persistedFilePaths = Object.keys(existingMeta.fileHashes ?? {});
-    const expectedFeatures = resolveAnalysisFeatureVersions(ANALYSIS_FEATURES, persistedFilePaths);
-    if (findAnalysisFeatureMismatches(existingMeta.analysisFeatures, expectedFeatures).length > 0) {
-      addMetaGate('analysis-features');
-    }
+/** Settings stamped into a finished index that no longer match this run. */
+function stampReasons(
+  existingMeta: Partial<RepoMeta>,
+  input: EvaluateAnalyzeWriteNeedInput,
+): string[] {
+  const { options } = input;
+  const reasons: string[] = [];
+  if (pdgModeMismatch(existingMeta.pdg, options)) reasons.push('pdg-mode');
+  const contentRetention = input.contentRetention ?? contentRetentionFromEnvironment();
+  if (contentRetentionMismatch(existingMeta, contentRetention)) reasons.push('content-retention');
+  if (schemaFingerprintMismatch(existingMeta.schemaFingerprint)) {
+    reasons.push('schema-fingerprint');
+  }
+  if (existingMeta.graphWriteCollapsed) reasons.push('graph-write-collapse');
 
-    const currentRouteHookConfig = routeHookConfigKey(options.routeHookConfig);
-    const persistedRouteHookConfig = existingMeta.routeHookConfig ?? routeHookConfigKey();
-    if (persistedRouteHookConfig !== currentRouteHookConfig) {
-      addMetaGate('route-hook-config');
-    }
+  const persistedFilePaths = Object.keys(existingMeta.fileHashes ?? {});
+  const expectedFeatures = resolveAnalysisFeatureVersions(ANALYSIS_FEATURES, persistedFilePaths);
+  if (findAnalysisFeatureMismatches(existingMeta.analysisFeatures, expectedFeatures).length > 0) {
+    reasons.push('analysis-features');
+  }
+  return [...reasons, ...settingStampReasons(existingMeta, input)];
+}
 
-    const currentSpringVendorPrefixes = input.springVendorPrefixes ?? springVendorPrefixesKey();
-    const persistedRouteBindings =
-      existingMeta.analysisFeatures?.[SPRING_ROUTE_BINDINGS_FEATURE.id];
-    if (
-      persistedRouteBindings === SPRING_ROUTE_BINDINGS_FEATURE.version &&
-      existingMeta.springVendorPrefixes !== currentSpringVendorPrefixes
-    ) {
-      addMetaGate('spring-vendor-prefixes');
-    }
-
-    const cjkSegmentation = input.cjkSegmentation ?? getSearchFTSCjkSegmentation();
-    if (cjkSegmentationModeMismatch(existingMeta.cjkSegmentation, cjkSegmentation)) {
-      addMetaGate('cjk-segmentation');
-    }
-
-    const dims = input.embeddingDims ?? EMBEDDING_DIMS;
-    if (
-      !(options.graphPublication && existingMeta.graphGeneration) &&
-      embeddingDimsMismatch(existingMeta.embeddingDims, dims)
-    ) {
-      addMetaGate('embedding-dims');
-    }
-
-    if (options.springActuatorPath !== undefined || existingMeta.springActuator?.enabled === true) {
-      reasons.push('spring-actuator');
-    }
-    if (options.asyncApiSpecPath !== undefined || existingMeta.asyncApiSpec?.enabled === true) {
-      reasons.push('asyncapi');
-    }
-    const processDetectionBudget =
-      input.processDetectionBudget ?? resolveProcessDetectionBudget({}, process.env);
-    if (processDetectionBudgetMismatch(existingMeta.processDetection, processDetectionBudget)) {
-      reasons.push('process-detection');
-    }
-    const includeDotDirs = input.includeDotDirs ?? getIncludeDotDirs();
-    if (
-      JSON.stringify(existingMeta.indexCoverage?.includeDotDirs ?? []) !==
-      JSON.stringify(includeDotDirs)
-    ) {
-      reasons.push('include-dot-dirs');
-    }
-    if (storeRootOfCheckoutSlot(storagePath)) {
-      const graphPath = input.graphPath ?? resolveGraphPath(storagePath);
-      if (!existsSync(graphPath)) {
-        reasons.push('shared-store-missing-graph');
-      }
-    }
+/** Stamped route, Spring, CJK and embedding settings that no longer match this run. */
+function settingStampReasons(
+  existingMeta: Partial<RepoMeta>,
+  input: EvaluateAnalyzeWriteNeedInput,
+): string[] {
+  const { options } = input;
+  const reasons: string[] = [];
+  const persistedRouteHookConfig = existingMeta.routeHookConfig ?? routeHookConfigKey();
+  if (persistedRouteHookConfig !== routeHookConfigKey(options.routeHookConfig)) {
+    reasons.push('route-hook-config');
   }
 
-  if (reasons.length > 0) {
-    return { needsWrite: true, reasons, priorIsFirstBuildClaim };
-  }
-
-  const expensive = input.expensiveGates;
+  const currentSpringVendorPrefixes = input.springVendorPrefixes ?? springVendorPrefixesKey();
   if (
-    !expensive ||
-    expensive.parserIdentityMismatch === undefined ||
+    existingMeta.analysisFeatures?.[SPRING_ROUTE_BINDINGS_FEATURE.id] ===
+      SPRING_ROUTE_BINDINGS_FEATURE.version &&
+    existingMeta.springVendorPrefixes !== currentSpringVendorPrefixes
+  ) {
+    reasons.push('spring-vendor-prefixes');
+  }
+
+  const cjkSegmentation = input.cjkSegmentation ?? getSearchFTSCjkSegmentation();
+  if (cjkSegmentationModeMismatch(existingMeta.cjkSegmentation, cjkSegmentation)) {
+    reasons.push('cjk-segmentation');
+  }
+
+  const dims = input.embeddingDims ?? EMBEDDING_DIMS;
+  if (
+    !(options.graphPublication && existingMeta.graphGeneration) &&
+    embeddingDimsMismatch(existingMeta.embeddingDims, dims)
+  ) {
+    reasons.push('embedding-dims');
+  }
+  return reasons;
+}
+
+/** Enabled integrations, detection limits, coverage and a missing shared graph. */
+function environmentReasons(
+  existingMeta: Partial<RepoMeta>,
+  input: EvaluateAnalyzeWriteNeedInput,
+): string[] {
+  const { options, storagePath } = input;
+  const reasons: string[] = [];
+  if (options.springActuatorPath !== undefined || existingMeta.springActuator?.enabled === true) {
+    reasons.push('spring-actuator');
+  }
+  if (options.asyncApiSpecPath !== undefined || existingMeta.asyncApiSpec?.enabled === true) {
+    reasons.push('asyncapi');
+  }
+  const processDetectionBudget =
+    input.processDetectionBudget ?? resolveProcessDetectionBudget({}, process.env);
+  if (processDetectionBudgetMismatch(existingMeta.processDetection, processDetectionBudget)) {
+    reasons.push('process-detection');
+  }
+  const includeDotDirs = input.includeDotDirs ?? getIncludeDotDirs();
+  if (
+    JSON.stringify(existingMeta.indexCoverage?.includeDotDirs ?? []) !==
+    JSON.stringify(includeDotDirs)
+  ) {
+    reasons.push('include-dot-dirs');
+  }
+  if (
+    storeRootOfCheckoutSlot(storagePath) &&
+    !existsSync(input.graphPath ?? resolveGraphPath(storagePath))
+  ) {
+    reasons.push('shared-store-missing-graph');
+  }
+  return reasons;
+}
+
+/** Reasons from the costly gates, or `undefined` while any of them is unknown. */
+function expensiveGateReasons(expensive: ExpensiveAnalyzeGates | undefined): string[] | undefined {
+  if (
+    expensive?.parserIdentityMismatch === undefined ||
     expensive.runnerIdentityMismatch === undefined ||
     expensive.ftsModeChanged === undefined ||
     expensive.storageCompactionNeeded === undefined ||
     expensive.workingTreeNeedsWrite === undefined
   ) {
-    return { needsWrite: 'unknown' };
+    return undefined;
   }
-
+  const reasons: string[] = [];
   if (expensive.parserIdentityMismatch) reasons.push('parser-identity');
   if (expensive.runnerIdentityMismatch) reasons.push('runner-identity');
   if (expensive.ftsModeChanged) reasons.push('fts-mode-changed');
   if (expensive.storageCompactionNeeded) reasons.push('storage-compaction');
   if (expensive.workingTreeNeedsWrite) reasons.push('working-tree-dirty');
-
-  if (reasons.length > 0) {
-    return { needsWrite: true, reasons, priorIsFirstBuildClaim };
-  }
-  return { needsWrite: false };
+  return reasons;
 }
