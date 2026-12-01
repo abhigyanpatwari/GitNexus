@@ -2048,9 +2048,14 @@ const processFileGroupFiles = (
         let fetchURL = urlNode ? urlNode.text : '';
         if (urlNode !== undefined && urlNode === captureMap['route.template_url']) {
           const inner = fetchURL.slice(1, -1);
-          const stripped = inner.replace(/^(?:wss?|\$\{[^}]*\}):\/\/\$\{[^}]*\}/, '');
+          const stripped = inner.replace(/^(?:wss?|\$\{[^}]*\}):\/\/(?:[^/?#$]+|\$\{[^}]*\})/, '');
           if (stripped !== inner && stripped.startsWith('/') && !stripped.startsWith('//')) {
             fetchURL = `\`${stripped}\``;
+          }
+        } else if (urlNode !== undefined) {
+          const stripped = fetchURL.replace(/^wss?:\/\/[^/?#]+/, '');
+          if (stripped !== fetchURL && stripped.startsWith('/') && !stripped.startsWith('//')) {
+            fetchURL = stripped;
           }
         }
         const wsEnclosingId = requestEnclosingId(captureMap['route.ws']);
