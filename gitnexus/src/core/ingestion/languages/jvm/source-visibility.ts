@@ -86,6 +86,10 @@ export function isJvmSourceVisible(
 ): boolean {
   const from = sourceLayout(fromFile);
   const candidate = sourceLayout(candidateFile);
+  // Two-argument JVM callers only restrict the conventional production root.
+  if (visibility === undefined) {
+    return from.sourceSet !== 'main' || !candidate.sourceSet || candidate.sourceSet === 'main';
+  }
   if (visibility === 'internal' && from.moduleDirectory !== candidate.moduleDirectory) return false;
   if (!candidate.sourceSet) return true;
   if (from.sourceSet === 'main' || from.sourceSet === 'commonMain') {
@@ -95,7 +99,5 @@ export function isJvmSourceVisible(
   // Its tests can depend on it, never the other way around.
   if (from.sourceSet?.endsWith('Main') && /(?:^test|Test)(?:$|[A-Z])/.test(candidate.sourceSet))
     return false;
-  // Only Kotlin's package-callable bindings carry a declaration visibility.
-  // The other JVM callers retain their existing source-set filter.
-  return visibility === undefined || isPlatformVisible(from.sourceSet, candidate.sourceSet);
+  return isPlatformVisible(from.sourceSet, candidate.sourceSet);
 }
