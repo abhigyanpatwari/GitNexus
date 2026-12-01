@@ -1167,8 +1167,8 @@ export interface ScopeResolver {
    */
   readonly freeCallsRequireInstanceOwnership?: boolean;
 
-  /** Apply {@link ScopeResolver.arityCompatibility} to cross-file functions before
-   * selecting the target of a free call. Kotlin constructors can share their name. */
+  /** Apply the resolver's language-specific arity verdict to cross-file functions
+   * before selecting the target of a free call. Kotlin constructors can share their name. */
   readonly checkCrossFileFunctionArity?: boolean;
 
   /** Whether an unqualified call inside a type may dispatch to an inherited
