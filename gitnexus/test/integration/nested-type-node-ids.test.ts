@@ -1,5 +1,12 @@
 import { describe, expect, it } from 'vitest';
+import { SupportedLanguages } from 'gitnexus-shared';
+import { optionalGrammarGate } from '../helpers/optional-grammar.js';
 import { parseFilesWithWorkers } from '../helpers/worker-parse.js';
+
+const skipSwift = optionalGrammarGate(SupportedLanguages.Swift).skip;
+const skipKotlin = optionalGrammarGate(SupportedLanguages.Kotlin).skip;
+
+const describeSwift = describe.skipIf(skipSwift);
 
 type Graph = Awaited<ReturnType<typeof parseFilesWithWorkers>>['graph'];
 
@@ -51,6 +58,7 @@ const CASES = [
   },
   {
     language: 'Swift',
+    skip: skipSwift,
     path: 'S.swift',
     inner: 'Inner',
     member: 'foo',
@@ -70,6 +78,7 @@ const CASES = [
   },
   {
     language: 'Kotlin',
+    skip: skipKotlin,
     path: 'K.kt',
     inner: 'Inner',
     member: 'foo',
@@ -82,7 +91,8 @@ const CASES = [
 
 describe('same-tail nested types keep distinct node ids (#4188)', () => {
   for (const testCase of CASES) {
-    it(`${testCase.language}: two nested ${testCase.inner} types and their ${testCase.member} members stay distinct`, async () => {
+    const test = it.skipIf('skip' in testCase && testCase.skip);
+    test(`${testCase.language}: two nested ${testCase.inner} types and their ${testCase.member} members stay distinct`, async () => {
       const { graph } = await parseFilesWithWorkers([
         { path: testCase.path, content: testCase.content },
       ]);
@@ -99,46 +109,53 @@ describe('same-tail nested types keep distinct node ids (#4188)', () => {
     });
   }
 
-  it('Python and Swift: top-level types keep their simple ids', async () => {
-    const { graph } = await parseFilesWithWorkers([
-      { path: 'solo.py', content: 'class Solo:\n    def run(self):\n        pass\n' },
-      { path: 'Solo.swift', content: 'class Solo {\n  func run() {}\n}\n' },
-    ]);
-    expect(graph.getNode('Class:solo.py:Solo')).toBeDefined();
-    expect(graph.getNode('Class:Solo.swift:Solo')).toBeDefined();
+  it('top-level types keep their simple ids in Python and Swift', async () => {
+    const files = [
+      { path: 'solo.py', content: 'class Solo:\n    def run(self):\n        pass\n', skip: false },
+      { path: 'Solo.swift', content: 'class Solo {\n  func run() {}\n}\n', skip: skipSwift },
+    ].filter((file) => !file.skip);
+    const { graph } = await parseFilesWithWorkers(
+      files.map(({ path, content }) => ({ path, content })),
+    );
+    for (const { path } of files) expect(graph.getNode(`Class:${path}:Solo`)).toBeDefined();
   });
 
-  it('C# and Kotlin: only colliding names are qualified; other ids keep their simple form', async () => {
-    const { graph } = await parseFilesWithWorkers([
+  it('only colliding names are qualified in C# and Kotlin', async () => {
+    const fixtures = [
       {
         path: 'Mixed.cs',
+        skip: false,
         content:
           'namespace App;\n' +
           'public class A { public class Inner { public void Run() {} } }\n' +
           'public class B { public class Inner { public void Run() {} } public void Go() {} }\n',
+        package: 'App',
+        method: 'Go',
       },
       {
         path: 'Mixed.kt',
+        skip: skipKotlin,
         content:
           'package app\n' +
           'class A { class Inner { fun run() {} } }\n' +
           'class B { class Inner { fun run() {} }\n  fun go() {} }\n',
+        package: 'app',
+        method: 'go',
       },
-    ]);
-    for (const file of ['Mixed.cs', 'Mixed.kt']) {
-      expect(graph.getNode(`Class:${file}:A`), `${file} A`).toBeDefined();
-      expect(graph.getNode(`Class:${file}:B`), `${file} B`).toBeDefined();
+    ].filter((fixture) => !fixture.skip);
+    const { graph } = await parseFilesWithWorkers(
+      fixtures.map(({ path, content }) => ({ path, content })),
+    );
+    for (const fixture of fixtures) {
+      const { path } = fixture;
+      expect(graph.getNode(`Class:${path}:A`)).toBeDefined();
+      expect(graph.getNode(`Class:${path}:B`)).toBeDefined();
+      expect(graph.getNode(`Method:${path}:B.${fixture.method}#0`)).toBeDefined();
+      expect(nodesNamed(graph, path, 'Inner', true)).toEqual([
+        `Class:${path}:${fixture.package}.A.Inner`,
+        `Class:${path}:${fixture.package}.B.Inner`,
+      ]);
     }
-    expect(graph.getNode('Method:Mixed.cs:B.Go#0')).toBeDefined();
-    expect(graph.getNode('Method:Mixed.kt:B.go#0')).toBeDefined();
-    expect(nodesNamed(graph, 'Mixed.cs', 'Inner', true)).toEqual([
-      'Class:Mixed.cs:App.A.Inner',
-      'Class:Mixed.cs:App.B.Inner',
-    ]);
-    expect(nodesNamed(graph, 'Mixed.kt', 'Inner', true)).toEqual([
-      'Class:Mixed.kt:app.A.Inner',
-      'Class:Mixed.kt:app.B.Inner',
-    ]);
   });
 });
 
@@ -156,7 +173,9 @@ describe('same-owner declarations keep their type identity', () => {
       expect(memberOwners(graph, paint)).toEqual(['Class:M.cs:Widget']);
     }
   });
+});
 
+describeSwift('Swift extensions keep their type identity', () => {
   const extension = 'extension Outer.Inner {\n  func extra() {}\n}\n';
   for (const [kind, label] of [
     ['class', 'Class'],
@@ -194,7 +213,7 @@ describe('same-owner declarations keep their type identity', () => {
   });
 });
 
-describe('Swift extension lookup uses nominal type components', () => {
+describeSwift('Swift extension lookup uses nominal type components', () => {
   it.each([
     ['Outer /* qualifier */ . Inner', 'Inner', 'Outer.Inner'],
     ['`Outer`.`Inner`', 'Inner', 'Outer.Inner'],
@@ -210,7 +229,7 @@ describe('Swift extension lookup uses nominal type components', () => {
   });
 });
 
-describe('Swift file-level extensions resolve visible nominal declarations', () => {
+describeSwift('Swift file-level extensions resolve visible nominal declarations', () => {
   it.each([
     ['Target', 'class Target {}\nfunc shadow() { struct Target {} }\n'],
     [
