@@ -1,8 +1,9 @@
-import type { BindingRef, ParsedFile, SymbolDefinition } from 'gitnexus-shared';
+import type { BindingRef, ParsedFile, Scope, SymbolDefinition } from 'gitnexus-shared';
 import { describe, expect, it, vi } from 'vitest';
 import type { ScopeResolutionIndexes } from '../../src/core/ingestion/model/scope-resolution-indexes.js';
 import { setKotlinPackageFunctions } from '../../src/core/ingestion/languages/kotlin/capture-side-channel.js';
 import { setKotlinPackageFact } from '../../src/core/ingestion/languages/kotlin/package-facts.js';
+import { applicableFunctionFallback } from '../../src/core/ingestion/scope-resolution/passes/free-call-fallback.js';
 import { populateKotlinPackageSiblings } from '../../src/core/ingestion/languages/kotlin/package-siblings.js';
 
 interface Target {
@@ -291,6 +292,91 @@ describe('Kotlin package-star request scaling', () => {
         expect(lookupsPerItem).toBeLessThanOrEqual(previousLookupsPerItem);
         previousLookupsPerItem = lookupsPerItem;
       }
+    },
+  );
+});
+
+describe('inapplicable local overload fallback', () => {
+  it.each([
+    [4, 8, 0],
+    [4, 8, 1000],
+    [32, 8, 0],
+    [4, 128, 0],
+    [32, 128, 0],
+  ])(
+    'bounds lookups at depth %i with %i overloads and %i unrelated names per scope',
+    (depth, width, unrelated) => {
+      const filePath = 'Calls.kt';
+      const range = { startLine: 0, startCol: 0, endLine: 0, endCol: 4 };
+      let idReads = 0;
+      function overload(id: string): SymbolDefinition {
+        return {
+          type: 'Function',
+          filePath,
+          parameterCount: 1,
+          get nodeId() {
+            idReads++;
+            return id;
+          },
+        };
+      }
+      const target = overload('target');
+      const scopes = new Map<string, Scope>();
+      for (let level = 0; level <= depth; level++) {
+        const refs = Array.from(
+          { length: width },
+          (_, index): BindingRef => ({
+            origin: 'local',
+            def: level === 0 && index === 0 ? target : overload(`${level}-${index}`),
+          }),
+        );
+        const bindings = new Map([['pick', refs]]);
+        for (let i = 0; i < unrelated; i++) bindings.set(`unrelated${i}`, refs);
+        const id = `scope${level}`;
+        scopes.set(id, {
+          id,
+          parent: level ? `scope${level - 1}` : null,
+          kind: level ? 'Function' : 'Module',
+          bindings,
+          filePath,
+          range,
+          imports: [],
+          typeBindings: new Map(),
+          ownedDefs: [],
+        });
+      }
+      const getScope = vi.fn((id: string) => scopes.get(id));
+      const indexes = {
+        scopeTree: { getScope },
+        bindings: new Map(),
+        bindingAugmentations: new Map(),
+      } as unknown as ScopeResolutionIndexes;
+      const arity = vi.fn((def: SymbolDefinition) =>
+        def === target ? ('compatible' as const) : ('incompatible' as const),
+      );
+      const inner = 'scope' + depth;
+      const parsed: ParsedFile = {
+        filePath,
+        moduleScope: 'scope0',
+        scopes: [...scopes.values()],
+        localDefs: [],
+        parsedImports: [],
+        referenceSites: [],
+      };
+      const result = applicableFunctionFallback(
+        overload('selected'),
+        { name: 'pick', kind: 'call', callForm: 'free', inScope: inner, atRange: range, arity: 1 },
+        parsed,
+        { status: 'resolved', bindings: [], claims: [], imports: [], scope: scopes.get(inner) },
+        indexes,
+        arity,
+      );
+      expect(result?.candidates[0]).toBe(target);
+      expect(getScope).toHaveBeenCalledTimes(depth);
+      expect(arity).toHaveBeenCalledTimes(1 + depth * width);
+      // A linear membership check per level. Scanning the local list once per
+      // candidate would grow quadratically with overload width.
+      expect(idReads).toBeLessThanOrEqual(5 * depth * width);
     },
   );
 });
