@@ -41,18 +41,23 @@ describe('worker enclosing scopes', () => {
           expect(referenceSites.filter((site) => site.name === 'save')).toMatchObject([
             { kind: 'call', explicitReceiver: { name: 'client' } },
           ]);
-          const value = referenceSites.filter((site) => site.name === 'value');
-          expect(value).toHaveLength(2);
-          expect(value).toEqual(
-            expect.arrayContaining([
-              expect.objectContaining({ kind: 'write', explicitReceiver: { name: 'client' } }),
-              expect.objectContaining({
-                kind: 'value-ref',
-                propertyKey: 'value',
-                propertyOwner: expect.objectContaining({ name: 'client', unknownValue: true }),
-              }),
-            ]),
-          );
+          expect(referenceSites.filter((site) => site.name === 'value')).toMatchObject([
+            {
+              kind: 'write',
+              explicitReceiver: { name: 'client' },
+              nameRange: { startLine: 2, startCol: 19, endLine: 2, endCol: 24 },
+            },
+          ]);
+          const assignedValues = referenceSites.filter((site) => site.propertyKey === 'value');
+          expect(assignedValues).toMatchObject([
+            {
+              kind: 'value-ref',
+              name: '',
+              propertyOwner: { name: 'client', unknownValue: true },
+              atRange: { startLine: 2, startCol: 27, endLine: 2, endCol: 28 },
+            },
+          ]);
+          expect(assignedValues[0]).not.toHaveProperty('nameRange');
         }
       }
     } finally {
