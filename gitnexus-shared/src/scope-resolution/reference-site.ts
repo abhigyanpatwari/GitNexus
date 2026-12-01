@@ -148,16 +148,16 @@ export interface ReferenceSite {
    * (`api.getUser = getUser` → `{ name: 'api' }`). Property dispatch then
    * connects `x.getUser()` only when `x` binds the same declaration, instead
    * of every function registered under `getUser`. Absent for object literals.
-   * `loop` is the outermost loop around the assignment inside its function,
-   * so dispatch can tell whether a later assignment can reach an earlier call.
-   * `fresh` marks an owner declared in that function as a new object (`{}`,
-   * `new X()`) that cannot be rebound, so each run of the function writes a
-   * different object.
    */
   readonly propertyOwner?: {
+    /** An empty name represents a computed owner that cannot be bound. */
     readonly name: string;
+    /** A standalone assignment directly in a module or function body. */
+    readonly straightLine?: 'standalone' | 'consecutive';
+    /** A loop can revisit an earlier source position in this scope. */
     readonly loop?: Range;
-    readonly fresh?: boolean;
+    /** The assigned expression does not name a statically known function. */
+    readonly unknownValue?: true;
   };
   /**
    * Inferred argument types at the call site, one per argument. An
