@@ -223,6 +223,57 @@ let sessionStore = SessionStore()
     ]);
   });
 
+  it('recognizes struct, enum, actor and extension client types, not only classes', () => {
+    const prelude = `struct StructClient { let urlSession = URLSession.shared }
+enum EnumClient { static let urlSession = URLSession.shared }
+actor ActorClient { let urlSession = URLSession.shared }
+final class ExtendedClient {}
+extension ExtendedClient { func make() -> URLRequest { URLRequest(url: base) } }
+`;
+    expect(
+      scan(
+        `
+        _ = try await StructClient.get("/s")
+        _ = try await EnumClient.post("/e")
+        _ = try await ActorClient.put("/a")
+        _ = try await ExtendedClient.delete("/x")
+      `,
+        prelude,
+      ),
+    ).toEqual([
+      { method: 'GET', path: '/s', framework: 'swift-wrapper' },
+      { method: 'POST', path: '/e', framework: 'swift-wrapper' },
+      { method: 'PUT', path: '/a', framework: 'swift-wrapper' },
+      { method: 'DELETE', path: '/x', framework: 'swift-wrapper' },
+    ]);
+  });
+
+  it("keeps the other files' client types when one prepareRepo parse fails", async () => {
+    const sources: Record<string, string> = {
+      'Broken.swift': 'final class BrokenClient { let urlSession = URLSession.shared }',
+      'Good.swift': 'final class GoodClient { let urlSession = URLSession.shared }',
+    };
+    const context = await plugin().prepareRepo?.({
+      repoPath: '/repo',
+      files: Object.keys(sources),
+      parser: new Parser(),
+      readFile: (rel) => sources[rel] ?? null,
+      // Stands in for parseSourceSafe's ParseTimeoutError on one file.
+      parseSource: (p, src) => {
+        if (src.includes('BrokenClient')) throw new Error('parse timeout');
+        return p.parse(src);
+      },
+    });
+    const caller = parser.parse(
+      'func f() async throws { _ = try await GoodClient.get("/api/users") }',
+    );
+    expect(
+      plugin()
+        .scan(caller, context)
+        .map((d) => [d.method, d.path]),
+    ).toEqual([['GET', '/api/users']]);
+  });
+
   it('rejects a name the file also binds to a non-client type', () => {
     const prelude = `final class APIClient { let urlSession = URLSession.shared }
 final class ImageCache {}

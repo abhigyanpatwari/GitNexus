@@ -145,6 +145,9 @@ function typeName(node: Parser.SyntaxNode | null | undefined): string | null {
 // merely CONTAINS an HTTP-using nested type counts as a client too. Checking
 // the body minus nested declarations would tighten it if that ever misfires.
 function collectClientFacts(root: Parser.SyntaxNode, facts: ClientFacts): void {
+  // tree-sitter-swift parses class, struct, enum, actor AND extension
+  // declarations all as `class_declaration` (told apart by its
+  // `declaration_kind` field), so this one node type covers every client kind.
   for (const decl of root.descendantsOfType(['class_declaration', 'protocol_declaration'])) {
     const name = typeName(decl.childForFieldName('name'));
     if (!name) continue;
@@ -399,12 +402,18 @@ export const SWIFT_HTTP_PLUGIN: HttpLanguagePlugin | null =
             // Only files that use an HTTP API can declare a client type.
             if (!HTTP_IMPL_RE.test(src)) continue;
             await releaseTrees();
-            const tree = args.parseSource(args.parser, src);
-            if (!tree) continue;
-            const fileFacts = emptyFacts();
-            collectClientFacts(tree.rootNode, fileFacts);
-            // The clone copies the names out of the source so it can be freed.
-            mergeFacts(facts, structuredClone(fileFacts));
+            // Per file: `parseSource` throws on a parse timeout, and one bad
+            // file must not discard the client types every other file found.
+            try {
+              const tree = args.parseSource(args.parser, src);
+              if (!tree) continue;
+              const fileFacts = emptyFacts();
+              collectClientFacts(tree.rootNode, fileFacts);
+              // The clone copies the names out of the source so it can be freed.
+              mergeFacts(facts, structuredClone(fileFacts));
+            } catch {
+              // Skip this file; its own scan still adds its local client types.
+            }
           }
           return facts;
         },
