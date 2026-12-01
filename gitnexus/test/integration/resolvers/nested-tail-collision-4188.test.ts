@@ -12,6 +12,7 @@ import path from 'path';
 import {
   FIXTURES,
   getRelationships,
+  useFixture,
   getNodesByLabelFull,
   findDanglingEdges,
   runPipelineFromRepo,
@@ -155,5 +156,24 @@ describe('Swift nested same-tail collision — distinct qualified nodes (#4188)'
     };
     expect(ownerQn('fromOuter')).toBe('Outer.Inner');
     expect(ownerQn('fromOther')).toBe('Other.Inner');
+  });
+});
+
+describe('Kotlin same-tail inheritance uses the declaring type', () => {
+  const run = useFixture('nested-kotlin-heritage', {
+    'M.kt':
+      'package app\nopen class First\nopen class Second\n' +
+      'class A { class Inner : First() }\nclass B { class Inner : Second() }\n',
+  });
+
+  it('keeps both complete EXTENDS pairs distinct', () => {
+    expect(
+      getRelationships(run(), 'EXTENDS')
+        .map(({ rel }) => [rel.sourceId, rel.targetId])
+        .sort(),
+    ).toEqual([
+      ['Class:M.kt:app.A.Inner', 'Class:M.kt:First'],
+      ['Class:M.kt:app.B.Inner', 'Class:M.kt:Second'],
+    ]);
   });
 });
