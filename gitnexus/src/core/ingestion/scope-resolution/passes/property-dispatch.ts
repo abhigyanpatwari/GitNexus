@@ -609,20 +609,14 @@ function indexAssignmentHistory(group: OwnerAssignments): void {
       defs.push(write.def);
     }
     group.history.push({ defs, count: defs.length });
-    if (!write.def) continue;
-    const range = write.loop;
-    if (!range) continue;
-    const last = group.loops.at(-1);
-    if (
-      last &&
-      last.range.startLine === range.startLine &&
-      last.range.startCol === range.startCol
-    ) {
-      last.defs.add(write.def);
-    } else {
-      group.loops.push({ range, defs: new Set([write.def]) });
-    }
+    if (write.def && write.loop) indexLoopAssignment(group, write.loop, write.def);
   }
+}
+
+function indexLoopAssignment(group: OwnerAssignments, range: Range, def: SymbolDefinition): void {
+  const last = group.loops.at(-1);
+  if (last && compareStart(last.range, range) === 0) last.defs.add(def);
+  else group.loops.push({ range, defs: new Set([def]) });
 }
 
 function reachingAssignments(
@@ -646,18 +640,25 @@ function reachingAssignments(
   if (history) {
     for (let i = 0; i < history.count; i++) reaching.add(history.defs[i]);
   }
-  if (local && group.loops.length) {
-    const next = partitionPoint(group, group.loops, ({ range }) => endsBefore(range, call.atRange));
-    const loop = group.loops[next];
-    if (loop && rangeContains(loop.range, call.atRange)) {
-      for (const def of loop.defs) reaching.add(def);
-    }
-  }
+  if (local) addLoopAssignments(group, call, reaching);
   if (reaching.size < 2) return reaching;
   if (reaching.size * 2 >= group.defs.size) {
     return Array.from(group.defs.values()).filter((def) => reaching.has(def));
   }
   return inRegistrationOrder([...reaching], group.ranks);
+}
+
+function addLoopAssignments(
+  group: OwnerAssignments,
+  call: ReferenceSite,
+  reaching: Set<SymbolDefinition>,
+): void {
+  if (!group.loops.length) return;
+  const next = partitionPoint(group, group.loops, ({ range }) => endsBefore(range, call.atRange));
+  const loop = group.loops[next];
+  if (loop && rangeContains(loop.range, call.atRange)) {
+    for (const def of loop.defs) reaching.add(def);
+  }
 }
 
 /** Preserve first-registration order without scanning unrelated registrations.
@@ -671,7 +672,8 @@ function inRegistrationOrder(
   const buckets: SymbolDefinition[][] = [];
   for (const def of defs) {
     const byte = (ranks.get(def)! >>> shift) & 255;
-    (buckets[byte] ??= []).push(def);
+    buckets[byte] ??= [];
+    buckets[byte].push(def);
   }
   const ordered: SymbolDefinition[] = [];
   for (const bucket of buckets) {
