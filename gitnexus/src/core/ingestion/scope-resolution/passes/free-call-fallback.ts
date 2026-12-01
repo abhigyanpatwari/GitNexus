@@ -59,6 +59,7 @@ import {
   findClassBindingInScope,
   findEnclosingClassDef,
   isClassFileImportGrounded,
+  isNamespaceImportedExport,
   resolveInheritanceBaseInScope,
   type CallableBindingCandidate,
 } from '../scope/walkers.js';
@@ -433,7 +434,8 @@ export function emitFreeCallFallback(
             classDef.type !== 'Interface' &&
             site.rawQualifiedName === undefined &&
             (scopes.nameFallbackFiles?.has(parsed.filePath) === false ||
-              scopes.nameFallbackFiles?.has(classDef.filePath) === false ||
+              (scopes.nameFallbackFiles?.has(classDef.filePath) === false &&
+                !isNamespaceImportedExport(site.inScope, classDef, scopes)) ||
               !isClassFileImportGrounded(site.inScope, classDef, scopes, site.name))
           ) {
             fnDefFromGlobalNameFallback = true;

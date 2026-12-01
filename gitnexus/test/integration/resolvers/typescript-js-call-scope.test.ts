@@ -92,3 +92,26 @@ describe('JavaScript calls into a TypeScript module', () => {
     ]);
   });
 });
+
+describe('Namespace imports of a class declared in the other language', () => {
+  const result = useFixture('ts-js-namespace-constructors', {
+    'tsconfig.json': config,
+    'ts/shapes.ts': 'export class TsShape {} class TsHidden {} export const tsHidden = TsHidden;',
+    'js/shapes.js': 'export class JsShape {} class JsHidden {} export const jsHidden = JsHidden;',
+    'app/from-ts.ts': `
+      import * as js from '../js/shapes.js';
+      export function buildFromTs() { return [new js.JsShape(), new js.JsHidden()]; }
+    `,
+    'app/from-js.js': `
+      import * as ts from '../ts/shapes';
+      export function buildFromJs() { return [new ts.TsShape(), new ts.TsHidden()]; }
+    `,
+  });
+
+  it.each([
+    ['app/from-ts.ts', 'buildFromTs', 'js/shapes.js', 'JsShape'],
+    ['app/from-js.js', 'buildFromJs', 'ts/shapes.ts', 'TsShape'],
+  ])('%s constructs only the exported class it reaches', (file, caller, targetFile, target) => {
+    expect(callTargets(result(), file, caller)).toEqual([[targetFile, target]]);
+  });
+});
