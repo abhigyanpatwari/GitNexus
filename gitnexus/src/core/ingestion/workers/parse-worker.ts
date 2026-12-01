@@ -10,6 +10,7 @@ import {
   nestedCallableQualifiedName,
   positionQualifiedCallableName,
 } from './callable-id.js';
+import { classNodeIndex } from './class-node-index.js';
 import Parser from 'tree-sitter';
 import { getLanguageGrammar, isLanguageAvailable } from '../../tree-sitter/parser-loader.js';
 import { buildPositionIndex, SupportedLanguages, type PositionIndex } from 'gitnexus-shared';
@@ -669,85 +670,54 @@ function findClassNodeByQualifiedName(
   provider?: LanguageProvider,
 ): SyntaxNode | null {
   const detachedOwner = provider?.resolveDetachedOwnerName?.(node);
-  let className: string | undefined;
-  if (detachedOwner === undefined) {
-    const declarator = node.childForFieldName('declarator');
-    if (!declarator) return null;
-
-    // Find the function_declarator, recursively unwrapping pointer_declarator /
-    // reference_declarator chains (e.g. int** Foo::bar() has
-    // pointer_declarator → pointer_declarator → function_declarator).
-    let funcDecl: SyntaxNode | null = null;
-    if (declarator.type === 'function_declarator') {
-      funcDecl = declarator;
-    } else {
-      let current: SyntaxNode | null = declarator;
-      while (current && !funcDecl) {
-        for (let i = 0; i < current.namedChildCount; i++) {
-          const child = current.namedChild(i);
-          if (child?.type === 'function_declarator') {
-            funcDecl = child;
-            break;
-          }
-        }
-        if (!funcDecl) {
-          const next = current.namedChildren.find(
-            (c) => c.type === 'pointer_declarator' || c.type === 'reference_declarator',
-          );
-          current = next ?? null;
-        }
-      }
-    }
-    if (!funcDecl) return null;
-
-    // Check if the inner declarator is a qualified_identifier (Foo::bar)
-    const innerDecl = funcDecl.childForFieldName('declarator');
-    if (!innerDecl || innerDecl.type !== 'qualified_identifier') return null;
-
-    const scope = innerDecl.childForFieldName('scope');
-    if (!scope) return null;
-    className = scope.text;
+  if (detachedOwner !== undefined) {
+    // The first class in DFS order whose qualified name is the owner, with or
+    // without its template arguments.
+    const { byQualified } = classNodeIndex(node.tree.rootNode, provider);
+    const exact = byQualified.get(detachedOwner);
+    const stripped = byQualified.get(stripTemplateArguments(detachedOwner));
+    if (exact && stripped) return exact.order <= stripped.order ? exact.node : stripped.node;
+    return (exact ?? stripped)?.node ?? null;
   }
 
-  // Search the file for a matching class/struct specifier, including inside
-  // namespace/template/nested-type containers while skipping executable bodies.
-  const root = node.tree.rootNode;
-  const classTypes = new Set(['class_specifier', 'struct_specifier']);
-  const strippedDetachedOwner =
-    detachedOwner !== undefined ? stripTemplateArguments(detachedOwner) : undefined;
-  const searchIn = (parent: SyntaxNode): SyntaxNode | null => {
-    for (let i = 0; i < parent.namedChildCount; i++) {
-      const child = parent.namedChild(i);
-      if (!child) continue;
-      if (classTypes.has(child.type)) {
-        const nameNode = child.childForFieldName('name');
-        if (nameNode) {
-          if (detachedOwner !== undefined) {
-            const candidateQualified =
-              provider?.classExtractor?.extractQualifiedName(child, nameNode.text) ?? nameNode.text;
-            if (
-              candidateQualified === detachedOwner ||
-              candidateQualified === strippedDetachedOwner
-            ) {
-              return child;
-            }
-          } else if (nameNode.text === className) {
-            return child;
-          }
+  const declarator = node.childForFieldName('declarator');
+  if (!declarator) return null;
+
+  // Find the function_declarator, recursively unwrapping pointer_declarator /
+  // reference_declarator chains (e.g. int** Foo::bar() has
+  // pointer_declarator → pointer_declarator → function_declarator).
+  let funcDecl: SyntaxNode | null = null;
+  if (declarator.type === 'function_declarator') {
+    funcDecl = declarator;
+  } else {
+    let current: SyntaxNode | null = declarator;
+    while (current && !funcDecl) {
+      for (let i = 0; i < current.namedChildCount; i++) {
+        const child = current.namedChild(i);
+        if (child?.type === 'function_declarator') {
+          funcDecl = child;
+          break;
         }
       }
-      if (
-        !FUNCTION_NODE_TYPES.has(child.type) &&
-        !LOCAL_SCOPE_BODY_NODE_TYPES.has(child.type) &&
-        child.namedChildCount > 0
-      ) {
-        const found = searchIn(child);
-        if (found) return found;
+      if (!funcDecl) {
+        const next = current.namedChildren.find(
+          (c) => c.type === 'pointer_declarator' || c.type === 'reference_declarator',
+        );
+        current = next ?? null;
       }
     }
-    return null;
-  };
-  return searchIn(root);
+  }
+  if (!funcDecl) return null;
+
+  // Check if the inner declarator is a qualified_identifier (Foo::bar)
+  const innerDecl = funcDecl.childForFieldName('declarator');
+  if (!innerDecl || innerDecl.type !== 'qualified_identifier') return null;
+
+  const scope = innerDecl.childForFieldName('scope');
+  if (!scope) return null;
+  const className = scope.text;
+
+  return classNodeIndex(node.tree.rootNode, provider).byName.get(className) ?? null;
 }
 
 /**
@@ -1286,15 +1256,26 @@ const enclosingFunctionIdAt = (
   return undefined;
 };
 
+/**
+ * #1978: thread the class-extractor's qualifier into the owner walk when the
+ * language opts into qualified node ids, so a nested member's owner resolves to
+ * the *qualified* class id (Outer.Inner). Gated on the flag → byte-identical when
+ * off. Mirrors parsing-processor.ts.
+ */
 const getQualifiedOwnerNameForProvider = (
   provider: LanguageProvider,
-): ((node: SyntaxNode, simpleName: string) => string | null) | undefined =>
-  provider.classExtractor?.qualifiedNodeId === true
-    ? (node: SyntaxNode, simpleName: string): string | null =>
-        provider.classExtractor!.extractQualifiedName(node, simpleName) ??
-        provider.classExtractor!.qualifyScopeName?.(node, simpleName) ??
-        null
-    : undefined;
+): ((node: SyntaxNode, simpleName: string) => string | null) | undefined => {
+  const extractor = provider.classExtractor;
+  if (extractor?.qualifiedNodeId !== true) return undefined;
+  return (node: SyntaxNode, simpleName: string): string | null =>
+    // #1991: LOCKSTEP — a Ruby `module` owner is not a typeDeclaration, so
+    // extractQualifiedName returns null; fall back to the scope walk so a method
+    // inside a nested module owns through the SAME qualified Trait id its node
+    // uses on the worker path too.
+    extractor.extractQualifiedName(node, simpleName) ??
+    extractor.qualifyScopeName?.(node, simpleName) ??
+    null;
+};
 
 /** Cached wrapper for findEnclosingClassInfo — avoids repeated parent walks. */
 const cachedFindEnclosingClassInfo = (
@@ -2460,7 +2441,30 @@ const processFileGroupFiles = (
         nodeLabel === 'Constructor' ||
         nodeLabel === 'Property' ||
         nodeLabel === 'Function';
+      // A Property declared inside a function/lambda BODY is a function-LOCAL
+      // binding (e.g. Kotlin `val (a,b) = pair` or a `for ((k,v) in m)` loop
+      // destructuring emitted as `@definition.property` to dodge the local-symbol
+      // pruner), NOT a class member. Such locals must not get a HAS_PROPERTY owner
+      // edge from the enclosing class. Detect them by walking from the def node:
+      // if a function-like ancestor is reached BEFORE any class container, the
+      // property is enclosed by a function. Language-agnostic — genuine class
+      // fields sit directly in the class body with no intervening function, so
+      // they are unaffected (#1919 review CF3).
+      //
+      // EXCEPTION: a constructor PARAMETER property (TypeScript
+      // `constructor(public name: string)`) is also enclosed by a function, but
+      // it IS a class member — it is reached through the parameter list, not the
+      // executable body. So only strip the owner when the property is NOT inside
+      // a parameter list of that function (i.e. it's a body local).
       const propOwnerNode = nameNode || definitionNode;
+      // A Property is function-local (and must NOT get a class HAS_PROPERTY owner)
+      // when its nearest enclosing executable body — reached before any class
+      // container — is a function/accessor/initializer body, AND it is not a
+      // constructor parameter-property (rescued by the param-list carve-out).
+      // Uses LOCAL_SCOPE_BODY_NODE_TYPES (not FUNCTION_NODE_TYPES): the latter
+      // mis-includes Dart bare signatures (over-stripping accessors) and omits
+      // Kotlin/Swift init+accessor bodies (under-stripping their locals) — see
+      // the #1919 review of this guard.
       const isFunctionLocalProperty =
         nodeLabel === 'Property' &&
         propOwnerNode !== undefined &&

@@ -1289,25 +1289,20 @@ export const findEnclosingClassInfo = (
         // unchanged. (Go receiver / Rust impl branches return earlier and are
         // intentionally untouched here.)
         const qualifiedOwnerName = getQualifiedOwnerName?.(current, nameNode.text);
-        const templateSuffixStart = nameNode.text.indexOf('<');
-        const trailingOwnerSegment =
-          qualifiedOwnerName != null
-            ? qualifiedOwnerName.slice(qualifiedOwnerName.lastIndexOf('.') + 1)
-            : undefined;
-        const qualifiedMemberOwnerName =
-          qualifiedOwnerName != null
-            ? templateSuffixStart !== -1 &&
-              trailingOwnerSegment !== undefined &&
-              !trailingOwnerSegment.includes('<')
-              ? `${qualifiedOwnerName}${nameNode.text.slice(templateSuffixStart)}`
-              : qualifiedOwnerName
-            : undefined;
-        const qualifiedClassName =
-          qualifiedMemberIds &&
-          qualifiedMemberOwnerName !== undefined &&
-          qualifiedMemberOwnerName !== nameNode.text
-            ? qualifiedMemberOwnerName
-            : undefined;
+        // Member ids keep the class's own template arguments (`N.Box<bool>`)
+        // unless the qualified path already carries them.
+        let qualifiedClassName: string | undefined;
+        if (qualifiedMemberIds && qualifiedOwnerName != null) {
+          const templateSuffix = nameNode.text.slice(stripTemplateArguments(nameNode.text).length);
+          const trailingOwnerSegment = qualifiedOwnerName.slice(
+            qualifiedOwnerName.lastIndexOf('.') + 1,
+          );
+          const memberOwnerName =
+            templateSuffix && !trailingOwnerSegment.includes('<')
+              ? `${qualifiedOwnerName}${templateSuffix}`
+              : qualifiedOwnerName;
+          if (memberOwnerName !== nameNode.text) qualifiedClassName = memberOwnerName;
+        }
         const qualifiedClassId =
           qualifiedOwnerName != null && qualifiedOwnerName !== nameNode.text
             ? generateId(

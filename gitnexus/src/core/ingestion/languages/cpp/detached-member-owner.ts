@@ -1,5 +1,8 @@
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
-import { cppAnonymousNamespaceSegment } from '../../class-extractors/configs/c-cpp.js';
+import {
+  cppAnonymousNamespaceSegment,
+  isCppAnonymousNamespace,
+} from '../../class-extractors/configs/c-cpp.js';
 import { stripTemplateArguments } from '../../utils/template-arguments.js';
 
 const CPP_OUT_OF_LINE_SCOPE_TYPES = new Set([
@@ -10,9 +13,6 @@ const CPP_OUT_OF_LINE_SCOPE_TYPES = new Set([
 ]);
 
 const CPP_TYPE_SPECIFIERS = new Set(['class_specifier', 'struct_specifier', 'union_specifier']);
-
-const isAnonymousNamespace = (node: SyntaxNode): boolean =>
-  node.type === 'namespace_definition' && !node.childForFieldName?.('name');
 
 /** Per tree, per parent start byte: type name → segment of the unnamed block defining it. */
 const anonTypeOwnerByTree = new WeakMap<object, Map<number, Map<string, string>>>();
@@ -37,7 +37,7 @@ function anonymousOwnerSegment(block: SyntaxNode, typeName: string): string {
   if (!owners) {
     owners = new Map();
     for (const sibling of parent.namedChildren ?? []) {
-      if (!isAnonymousNamespace(sibling)) continue;
+      if (!isCppAnonymousNamespace(sibling)) continue;
       for (const child of sibling.childForFieldName?.('body')?.namedChildren ?? []) {
         const spec =
           child.type === 'template_declaration'
@@ -185,7 +185,7 @@ export function resolveCppDetachedOwnerName(node: SyntaxNode): string | undefine
   let anc = node.parent;
   while (anc) {
     if (CPP_OUT_OF_LINE_SCOPE_TYPES.has(anc.type)) {
-      if (isAnonymousNamespace(anc)) {
+      if (isCppAnonymousNamespace(anc)) {
         // Only the innermost scope can hold the qualified type directly.
         ancestorScopes.push([
           ancestorScopes.length === 0

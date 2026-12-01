@@ -10,6 +10,10 @@ import {
 
 const anonNsOrdinalByTree = new WeakMap<object, Map<number, number>>();
 
+/** An unnamed `namespace { ... }` block. */
+export const isCppAnonymousNamespace = (node: SyntaxNode): boolean =>
+  node.type === 'namespace_definition' && !node.childForFieldName?.('name');
+
 /**
  * Deterministic per-parent ordinal (`@anon1`, `@anon2`, ...) for unnamed
  * `namespace_definition` blocks. Disambiguates sibling anonymous namespaces
@@ -30,23 +34,11 @@ export const cppAnonymousNamespaceSegment = (node: SyntaxNode): string => {
       anonNsOrdinalByTree.set(treeKey, treeMap);
     }
     let seen = 0;
-    const count = parent.namedChildCount;
-    if (typeof count === 'number' && typeof parent.namedChild === 'function') {
-      for (let i = 0; i < count; i++) {
-        const sibling = parent.namedChild(i);
-        if (sibling?.type === 'namespace_definition' && !sibling.childForFieldName?.('name')) {
-          seen += 1;
-          treeMap?.set(sibling.startIndex, seen);
-          if (sibling.startIndex === node.startIndex) ordinal = seen;
-        }
-      }
-    } else if (parent.namedChildren) {
-      for (const sibling of parent.namedChildren) {
-        if (sibling?.type === 'namespace_definition' && !sibling.childForFieldName?.('name')) {
-          seen += 1;
-          treeMap?.set(sibling.startIndex, seen);
-          if (sibling.startIndex === node.startIndex) ordinal = seen;
-        }
+    for (const sibling of parent.namedChildren ?? []) {
+      if (isCppAnonymousNamespace(sibling)) {
+        seen += 1;
+        treeMap?.set(sibling.startIndex, seen);
+        if (sibling.startIndex === node.startIndex) ordinal = seen;
       }
     }
   }
@@ -117,9 +109,7 @@ export const cppClassConfig: ClassExtractionConfig = {
   // name-based extraction, leaving them unchanged. Anonymous UNIONS are not matched
   // here (members inject into the enclosing scope), so they keep yielding [].
   extractScopeSegments: (node) =>
-    node.type === 'namespace_definition' && !node.childForFieldName?.('name')
-      ? [cppAnonymousNamespaceSegment(node)]
-      : undefined,
+    isCppAnonymousNamespace(node) ? [cppAnonymousNamespaceSegment(node)] : undefined,
   extractName: (node) => {
     const nameNode = node.childForFieldName?.('name');
     if (!nameNode) return undefined;
