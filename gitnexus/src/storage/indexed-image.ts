@@ -13,10 +13,10 @@
  * old side, and compare each with the recorded hash.
  */
 
-import { execFile } from 'child_process';
-import { createHash } from 'crypto';
-import path from 'path';
-import { promisify } from 'util';
+import { execFile } from 'node:child_process';
+import { createHash } from 'node:crypto';
+import path from 'node:path';
+import { promisify } from 'node:util';
 import { mapConcurrent } from '../lib/utils.js';
 import { computeFileHash } from './file-hash.js';
 import type { DiffHunk, FileDiff, FileDiffPreImage } from './git.js';

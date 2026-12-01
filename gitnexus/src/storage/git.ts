@@ -1153,7 +1153,7 @@ export function parseDiffWithPreImage(diffOutput: string): DiffParseWithPreImage
         files.push(current);
       }
     } else if (!inHunk && line.startsWith('index ') && current) {
-      const blobs = line.match(/^index ([0-9a-f]+)\.\.([0-9a-f]+)/);
+      const blobs = /^index ([0-9a-f]+)\.\.([0-9a-f]+)/.exec(line);
       if (blobs) {
         const preImage = preImageOf(current);
         preImage.oldBlob = blobs[1];
@@ -1184,8 +1184,8 @@ export function parseDiffWithPreImage(diffOutput: string): DiffParseWithPreImage
           const anchor = Math.max(start, 1);
           current.hunks.push({ startLine: anchor, endLine: anchor });
         }
-        const oldStart = parseInt(match[1], 10);
-        const oldCount = match[2] !== undefined ? parseInt(match[2], 10) : 1;
+        const oldStart = Number.parseInt(match[1], 10);
+        const oldCount = match[2] !== undefined ? Number.parseInt(match[2], 10) : 1;
         const oldHunks = preImageOf(current).hunks;
         if (oldCount > 0) {
           oldHunks.push({ startLine: oldStart, endLine: oldStart + oldCount - 1 });
