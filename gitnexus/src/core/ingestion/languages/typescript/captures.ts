@@ -462,11 +462,9 @@ function isDefinitePropertyBody(node: SyntaxNode | null, cache: Map<number, bool
   return definite;
 }
 
-export function capturePropertyOwner(
+function captureFreshObject(
   grouped: Record<string, Capture>,
   nodes: Record<string, SyntaxNode>,
-  previousStatements: Map<number, SyntaxNode | null>,
-  definiteBodies: Map<number, boolean>,
 ): void {
   const declaration =
     (nodes['@declaration.variable'] ?? nodes['@declaration.const']) &&
@@ -485,19 +483,14 @@ export function capturePropertyOwner(
       );
     }
   }
-  const assignment = nodes['@reference.property-owner'];
-  const receiver = nodes['@reference.call.member'] && nodes['@reference.receiver'];
-  if (!assignment && (!receiver || receiver.type === 'identifier')) return;
-  const owner = assignment ?? receiver;
-  const name = propertyOwnerName(owner);
-  grouped['@reference.property-owner'] = syntheticCapture(
-    '@reference.property-owner',
-    owner,
-    name ?? '',
-  );
-  if (!assignment) return;
-  const expression = assignment.parent?.parent;
-  const right = expression?.childForFieldName('right');
+}
+
+function captureAssignmentValue(
+  grouped: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+  assignment: SyntaxNode,
+  right: SyntaxNode | null | undefined,
+): string | null | undefined {
   const valueName = right && propertyOwnerName(right);
   if (right && valueName) {
     const value = syntheticCapture('@reference.value-ref', right, valueName);
@@ -518,37 +511,71 @@ export function capturePropertyOwner(
       'true',
     );
   }
+  return valueName;
+}
+
+function previousPropertyStatement(
+  statement: SyntaxNode,
+  previousStatements: Map<number, SyntaxNode | null>,
+): SyntaxNode | null | undefined {
+  // Tree-sitter walks sibling prefixes for previousNamedSibling. Index a
+  // statement list once, skipping comments without revisiting that prefix.
+  if (!previousStatements.has(statement.id)) {
+    let prior: SyntaxNode | null = null;
+    for (const sibling of statement.parent?.namedChildren ?? []) {
+      if (sibling.isExtra) continue;
+      previousStatements.set(sibling.id, prior);
+      prior = sibling;
+    }
+  }
+  return previousStatements.get(statement.id);
+}
+
+export function capturePropertyOwner(
+  grouped: Record<string, Capture>,
+  nodes: Record<string, SyntaxNode>,
+  previousStatements: Map<number, SyntaxNode | null>,
+  definiteBodies: Map<number, boolean>,
+): void {
+  captureFreshObject(grouped, nodes);
+  const assignment = nodes['@reference.property-owner'];
+  const receiver = nodes['@reference.call.member'] && nodes['@reference.receiver'];
+  if (!assignment && (!receiver || receiver.type === 'identifier')) return;
+  const owner = assignment ?? receiver;
+  const name = propertyOwnerName(owner);
+  grouped['@reference.property-owner'] = syntheticCapture(
+    '@reference.property-owner',
+    owner,
+    name ?? '',
+  );
+  if (!assignment) return;
+  const expression = assignment.parent?.parent;
+  const valueName = captureAssignmentValue(
+    grouped,
+    nodes,
+    assignment,
+    expression?.childForFieldName('right'),
+  );
   const statement = expression?.parent;
   if (statement?.type !== 'expression_statement') return;
-  if (isDefinitePropertyBody(statement.parent, definiteBodies)) {
-    // Tree-sitter walks sibling prefixes for previousNamedSibling. Index a
-    // statement list once, skipping comments without revisiting that prefix.
-    if (!previousStatements.has(statement.id)) {
-      let prior: SyntaxNode | null = null;
-      for (const sibling of statement.parent?.namedChildren ?? []) {
-        if (sibling.isExtra) continue;
-        previousStatements.set(sibling.id, prior);
-        prior = sibling;
-      }
-    }
-    const previous = previousStatements.get(statement.id);
-    const prior = previous?.type === 'expression_statement' ? previous.firstNamedChild : undefined;
-    const left =
-      prior?.type === 'assignment_expression' ? prior.childForFieldName('left') : undefined;
-    const priorOwner =
-      left?.type === 'member_expression' ? left.childForFieldName('object') : undefined;
-    const consecutive =
-      name &&
-      valueName &&
-      priorOwner &&
-      propertyOwnerName(priorOwner) === name &&
-      left?.childForFieldName('property')?.text === nodes['@reference.property-key'].text;
-    grouped['@reference.property-owner-straight'] = syntheticCapture(
-      '@reference.property-owner-straight',
-      assignment,
-      consecutive ? 'consecutive' : 'standalone',
-    );
-  }
+  if (!isDefinitePropertyBody(statement.parent, definiteBodies)) return;
+  const previous = previousPropertyStatement(statement, previousStatements);
+  const prior = previous?.type === 'expression_statement' ? previous.firstNamedChild : undefined;
+  const left =
+    prior?.type === 'assignment_expression' ? prior.childForFieldName('left') : undefined;
+  const priorOwner =
+    left?.type === 'member_expression' ? left.childForFieldName('object') : undefined;
+  const consecutive =
+    name &&
+    valueName &&
+    priorOwner &&
+    propertyOwnerName(priorOwner) === name &&
+    left?.childForFieldName('property')?.text === nodes['@reference.property-key'].text;
+  grouped['@reference.property-owner-straight'] = syntheticCapture(
+    '@reference.property-owner-straight',
+    assignment,
+    consecutive ? 'consecutive' : 'standalone',
+  );
 }
 
 /** Walks the parent chain from `node` (inclusive), returning the first node
