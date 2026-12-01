@@ -54,7 +54,7 @@ import {
   findAnalysisFeatureMismatches,
   resolveAnalysisFeatureVersions,
 } from './analysis-features.js';
-import { ANALYSIS_FEATURES } from './analysis-feature-registry.js';
+import { ANALYSIS_FEATURES, taintModelVersion } from './analysis-feature-registry.js';
 import { DEFAULT_PDG_MAX_FUNCTION_LINES } from './ingestion/cfg/collect.js';
 import {
   DEFAULT_MAX_CFG_EDGES_PER_FUNCTION,
@@ -70,7 +70,6 @@ import {
   DEFAULT_PDG_MAX_INTERPROC_FINDINGS,
 } from './ingestion/taint/interproc-solver.js';
 import { DEFAULT_PDG_MAX_INTERPROC_EDGES } from './ingestion/taint/interproc-emit.js';
-import { taintModelVersion } from './ingestion/taint/typescript-model.js';
 
 export interface PdgOptions {
   pdg?: boolean;

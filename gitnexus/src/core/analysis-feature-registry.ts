@@ -26,3 +26,7 @@ export const ANALYSIS_FEATURES = [
   JAVA_RECORD_COMPONENT_ACCESSORS_FEATURE,
   OBJECTIVE_C_PROVIDER_FEATURE,
 ] as const;
+
+/** Digest of the built-in taint models, stamped into `--pdg` metadata. Composed
+ * here so shared analysis code does not import a language model directly. */
+export { taintModelVersion } from './ingestion/taint/typescript-model.js';
