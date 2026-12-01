@@ -53,6 +53,8 @@
 import Parser from 'tree-sitter';
 import { unboundCallableQuery } from './unbound-callables.js';
 import { literalPropertyKeyQuery } from './identifiers.js';
+import { propertyAssignmentQuery } from './property-assignment-loop.js';
+import { nullTernaryQuery } from './null-ternary-query.js';
 import TS from 'tree-sitter-typescript';
 import {
   ARRAY_METHOD_NOT_ANY_OF_PREDICATE,
@@ -871,6 +873,25 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
     !type
     value: (call_expression) @call-result-assignment.call))
 
+;; The same for a call arm beside a null arm: \`const u = c ? parse(1) : null\`.
+(lexical_declaration
+  kind: "const"
+  (variable_declarator
+    name: (identifier) @call-result-assignment.lhs
+    !type
+    value: (ternary_expression
+      consequence: (call_expression) @call-result-assignment.call
+      alternative: (null))))
+
+(lexical_declaration
+  kind: "const"
+  (variable_declarator
+    name: (identifier) @call-result-assignment.lhs
+    !type
+    value: (ternary_expression
+      consequence: (null)
+      alternative: (call_expression) @call-result-assignment.call)))
+
 ;; Qualified constructor: \`const u = new models.User()\`. Captures the
 ;; member_expression's text as the type — resolver's QualifiedNameIndex
 ;; handles the dotted lookup.
@@ -956,6 +977,12 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
     function: (await_expression
       (member_expression) @type-binding.type))) @type-binding.alias
 
+;; Type bindings — null ternary: \`const u = id ? new User() : null\` /
+;; \`const u = id ? findUser(id) : null\` / \`const u = c ? user : null\`.
+;; A null arm adds no receiver type, so the other arm's binding holds. Limited
+;; to a literal null arm (same rule as Python's \`x if c else None\`); see
+;; null-ternary-query.ts for why \`undefined\` is excluded.
+${nullTernaryQuery('typescript')}
 ;; Type bindings — member-access alias: \`const addr = user.address\`.
 ;; Full \`member_expression\` text feeds compound-receiver Case 3b.
 (variable_declarator
@@ -1303,6 +1330,12 @@ ${['function_signature', 'method_signature', 'abstract_method_signature']
 
 (object
   (shorthand_property_identifier) @reference.name @reference.property-key @reference.value-ref)
+
+;; Same registration through property assignment (#70): \`api.getUser = getUser\`.
+;; The write.member rule still records the write; this adds the key so
+;; \`api.getUser()\` in another file dispatches to \`getUser\`. The owner is
+;; captured so dispatch reaches only calls whose receiver binds that object.
+${propertyAssignmentQuery}
 
 ;; Bare-identifier reads (A2), VALUE POSITIONS ONLY — a blanket \`(identifier)\`
 ;; rule would mint a site for every token in the file.
