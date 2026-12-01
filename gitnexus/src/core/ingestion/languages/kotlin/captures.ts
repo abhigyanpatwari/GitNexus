@@ -1,3 +1,8 @@
+import {
+  collectKotlinClassifier,
+  setKotlinClassifierEntries,
+  type KotlinClassifierEntry,
+} from './classifier-factories.js';
 import { makeScopeId, type Capture, type CaptureMatch, type ScopeId } from 'gitnexus-shared';
 import {
   materializeClassAnnotationFacts,
@@ -163,6 +168,7 @@ export function emitKotlinScopeCaptures(
   const springDiClassNodeIds = new Set<number>();
   const springDynamicLookupFacts: SpringDynamicLookupFact[] = [];
   const springMessageProducerFacts: SpringMessageProducerFact[] = [];
+  const classifiers: KotlinClassifierEntry[] = [];
   const packageFunctions: [string, JvmFunctionVisibility][] = [];
   const springMemberCallNodeIds = new Set<number>();
   const returnTypes = collectKotlinReturnTypeTexts(tree.rootNode);
@@ -220,6 +226,12 @@ export function emitKotlinScopeCaptures(
         JSON.stringify(claims),
       );
     }
+
+    collectKotlinClassifier(
+      classifiers,
+      groupedNodes['@declaration.class'] ?? groupedNodes['@declaration.interface'],
+      grouped['@declaration.name']?.range,
+    );
 
     // One visit per member call node: the same invocation can back several
     // query matches, and both Spring call-shape captures must see it once.
@@ -468,7 +480,7 @@ export function emitKotlinScopeCaptures(
           }
         }
         const arity = computeKotlinArityMetadata(fnNode);
-        captureVariadicParameter(grouped, fnNode, arity.variadicParameter);
+        captureParameterBinding(grouped, fnNode, arity);
         if (arity.parameterCount !== undefined) {
           grouped['@declaration.parameter-count'] = syntheticCapture(
             '@declaration.parameter-count',
@@ -544,6 +556,7 @@ export function emitKotlinScopeCaptures(
     captureKotlinSpringConfigConsumerFacts(tree.rootNode, filePath),
   );
   setKotlinSpringMessageProducerFacts(filePath, springMessageProducerFacts);
+  setKotlinClassifierEntries(filePath, classifiers);
   setKotlinPackageFunctions(filePath, packageFunctions);
   out.push(...synthesizeLombokAccessorCaptures(tree.rootNode));
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, KOTLIN_CALLABLE_CAPTURE_OPTIONS));
@@ -1674,11 +1687,18 @@ function callArguments(callNode: SyntaxNode): SyntaxNode[] {
   return [...args, ...trailingLambdas];
 }
 
-function captureVariadicParameter(
+function captureParameterBinding(
   grouped: Record<string, Capture>,
   fnNode: SyntaxNode,
-  parameter: KotlinArityMetadata['variadicParameter'],
+  { parameterNames, variadicParameter: parameter }: KotlinArityMetadata,
 ): void {
+  if (parameterNames) {
+    grouped['@declaration.parameter-names'] = syntheticCapture(
+      '@declaration.parameter-names',
+      fnNode,
+      JSON.stringify(parameterNames),
+    );
+  }
   if (!parameter) return;
   grouped['@declaration.variadic-index'] = syntheticCapture(
     '@declaration.variadic-index',
