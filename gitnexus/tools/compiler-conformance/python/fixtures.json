@@ -3,6 +3,10 @@
     "entry": "import sys; from pathlib import Path; sys.path.insert(0, str(Path(sys.path[0]) / 'src')); from app import run; run()",
     "names": ["save", "get_name"]
   },
+  "lang-resolution/python-abstract-dispatch": {
+    "entry": "from app import process; process()",
+    "names": ["find", "save"]
+  },
   "lang-resolution/python-alias-imports": {
     "entry": "from app import main; main()",
     "names": ["save", "persist"]
@@ -23,6 +27,10 @@
     "entry": "from app import run; run()",
     "names": ["parent_method"]
   },
+  "lang-resolution/python-class-attr-export-leak": {
+    "entry": "from app import use_helper; use_helper()",
+    "names": ["helper"]
+  },
   "lang-resolution/python-constructor-calls": {
     "entry": "from app import process; process()",
     "names": ["save"]
@@ -31,8 +39,20 @@
     "entry": "from services.app import process_entities; process_entities()",
     "names": ["save"]
   },
+  "lang-resolution/python-dict-items-loop": {
+    "entry": "from app import process; from user import User; process({'a': User('a')})",
+    "names": ["save"]
+  },
+  "lang-resolution/python-for-call-expr": {
+    "entry": "from main import process_users, process_repos; process_users(); process_repos()",
+    "names": ["save"]
+  },
   "lang-resolution/python-from-module-alias": {
     "entry": "from pkg.app import inline_save, assigned_save, direct_save; inline_save('x'); assigned_save('x'); direct_save('x')",
+    "names": ["save"]
+  },
+  "lang-resolution/python-function-local-import-chain": {
+    "entry": "from app import do_work; do_work()",
     "names": ["save"]
   },
   "lang-resolution/python-function-local-namespace-import": {
@@ -47,21 +67,45 @@
     "entry": "from app import process_inline, process_twostep; process_inline('x'); process_twostep('x')",
     "names": ["save"]
   },
+  "lang-resolution/python-match-case": {
+    "entry": "from app import process; from models.user import User; process(User())",
+    "names": ["save"]
+  },
   "lang-resolution/python-member-calls": {
     "entry": "from app import process_user; process_user()",
     "names": ["save"]
+  },
+  "lang-resolution/python-method-enrichment": {
+    "entry": "from app import main; main()",
+    "names": ["speak", "classify"]
   },
   "lang-resolution/python-module-export-vs-method-collision": {
     "entry": "from app import use_module_export, use_method; use_module_export(); use_method()",
     "names": ["save"]
   },
+  "lang-resolution/python-module-import": {
+    "entry": "import app",
+    "names": ["save", "login", "verify"]
+  },
   "lang-resolution/python-multi-level-mro": {
     "entry": "from app import run; run()",
     "names": ["gp_method"]
   },
+  "lang-resolution/python-nullable-chain": {
+    "entry": "from app import nullable_chain_user, nullable_chain_repo; nullable_chain_user(); nullable_chain_repo()",
+    "names": ["save"]
+  },
+  "lang-resolution/python-nullable-receiver": {
+    "entry": "from app import process_entities; process_entities()",
+    "names": ["save"]
+  },
   "lang-resolution/python-plain-import-alias": {
     "entry": "from app import main; main()",
     "names": ["save", "persist", "login"]
+  },
+  "lang-resolution/python-qualified-constructor": {
+    "entry": "from main import main; main()",
+    "names": ["save", "greet"]
   },
   "lang-resolution/python-receiver-resolution": {
     "entry": "from app import process_entities; process_entities()",
@@ -79,6 +123,10 @@
     "entry": "from app import use_user, use_document; use_user(); use_document()",
     "names": ["save"]
   },
+  "lang-resolution/python-same-name-collision": {
+    "entry": "from router import get_metrics, health; get_metrics(); health()",
+    "names": ["get_metrics", "emit"]
+  },
   "lang-resolution/python-self-this-resolution": {
     "entry": "from models.user import User; User().process()",
     "names": ["save"]
@@ -89,6 +137,10 @@
   },
   "lang-resolution/python-super-resolution": {
     "entry": "from models.user import User; User().save()",
+    "names": ["save"]
+  },
+  "lang-resolution/python-walrus-operator": {
+    "entry": "from main import process; process()",
     "names": ["save"]
   }
 }
