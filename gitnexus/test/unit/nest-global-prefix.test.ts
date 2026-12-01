@@ -473,8 +473,39 @@ describe('NestJS global prefix', () => {
       ]);
     });
 
-    it('lets a pattern that starts with a parameter hold every route back', () => {
-      expect(served(withExclude(`[':probe']`))).toEqual(under(...under().map(unprefixed)));
+    it.each([
+      ['a parameter', `[':probe']`],
+      ['a slash and a parameter', `['/:probe']`],
+    ])('lets a pattern that starts with %s hold every route back', (_label, exclude) => {
+      expect(served(withExclude(exclude))).toEqual(under(...under().map(unprefixed)));
+    });
+
+    it('tells a route below an excluded segment from a route beside it', () => {
+      // `wild/{*rest}` ends a segment before its wildcard, `glue{*rest}` continues one.
+      const controller = (path: string) => `
+        @Controller('${path}')
+        export class ${path[0].toUpperCase()}${path.slice(1)}Controller { @Get() list() {} }
+      `;
+      const paths = ['wild', 'wildcard', 'glue', 'glued'];
+      const names = paths.map((path) => `${path[0].toUpperCase()}${path.slice(1)}Controller`);
+      expect(
+        served({
+          'main.ts': application(
+            `app.setGlobalPrefix('api', { exclude: ['wild/{*rest}', 'glue{*rest}'] });`,
+          ),
+          'app.module.ts': `
+            import { Module } from '@nestjs/common';
+            import { ${names.join(', ')} } from './controllers';
+
+            @Module({ controllers: [${names.join(', ')}] })
+            export class AppModule {}
+          `,
+          'controllers.ts': `
+            import { Controller, Get } from '@nestjs/common';
+            ${paths.map(controller).join('')}
+          `,
+        }),
+      ).toEqual(['GET /api/wildcard', 'GET /glue', 'GET /glued', 'GET /wild']);
     });
 
     it.each([

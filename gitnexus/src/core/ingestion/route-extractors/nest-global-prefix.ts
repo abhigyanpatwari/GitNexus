@@ -109,14 +109,23 @@ const comparablePath = (path: string) => normalizeExtractedRoutePath(path, null)
  * pattern syntax matches a set this module does not compute, since the syntax
  * changed between the path-to-regexp versions Nest has shipped; but the text
  * before its first special character must still match literally, so a route
- * that does not start with it is certainly outside the set. The last slash of
- * that text is not required: `health/{*rest}` also matches `/health`.
+ * that does not start with it is certainly outside the set.
+ *
+ * When that text ends on a slash, it ends a segment: `health/{*rest}` matches
+ * `/health` and the paths below it, and not `/healthful`. When it does not,
+ * the pattern continues the segment, and `health{*rest}` matches both.
  */
 function exclusionMatches(entry: string, routePath: string): boolean | undefined {
   const special = entry.search(PATTERN_SYNTAX);
   if (special < 0) return comparablePath(entry) === routePath;
-  // A pattern that opens with its syntax has no literal text, and every path starts with `/`.
-  return routePath.startsWith(comparablePath(entry.slice(0, special))) ? undefined : false;
+  const literal = entry.slice(0, special);
+  const head = comparablePath(literal);
+  // No literal text at all: any path may match.
+  if (head === '/') return undefined;
+  const reachable = literal.endsWith('/')
+    ? routePath === head || routePath.startsWith(head + '/')
+    : routePath.startsWith(head);
+  return reachable ? undefined : false;
 }
 
 /**
