@@ -40,6 +40,7 @@ export interface PropertyLoopContext {
   readonly outer: SyntaxNode;
   readonly inner: SyntaxNode;
   readonly parent: PropertyLoopContext | null;
+  firstBodyStatement?: number | null;
 }
 
 /** Preserve enclosing loops once per file; the dispatch pass can then exclude
@@ -55,38 +56,59 @@ export function synthesizePropertyAssignmentLoop(
   if (!owner) return;
   let context = enclosingPropertyLoops(owner, cache, matches);
   if (fresh && context && isForInitializer(context.inner, owner)) context = context.parent;
-  // A hoisted binding may still hold the previous iteration's object before
-  // its initializer executes. Only narrow when allocation starts the body and
-  // the loop's header contains no earlier call.
-  if (
-    fresh &&
-    grouped['@declaration.var-owner'] &&
-    context &&
-    !startsEachIteration(owner, context.inner)
-  )
-    return;
   if (!context) return;
   const tag = fresh ? '@declaration.fresh-object-loop' : '@reference.property-loop';
-  grouped[tag] = syntheticCapture(tag, fresh ? context.inner : context.outer, '');
+  const allocation =
+    fresh && grouped['@declaration.var-owner'] ? varAllocationInLoop(owner, context) : '';
+  if (allocation !== undefined)
+    grouped[tag] = syntheticCapture(tag, fresh ? context.inner : context.outer, allocation);
 }
 
-function startsEachIteration(owner: SyntaxNode, loop: SyntaxNode): boolean {
+function containsCall(node: SyntaxNode): boolean {
+  return node.type === 'call_expression' || node.descendantsOfType('call_expression').length > 0;
+}
+
+function firstBodyStatement(context: PropertyLoopContext, body: SyntaxNode): number | null {
+  if (context.firstBodyStatement === undefined) {
+    const first = body.firstNamedChild;
+    context.firstBodyStatement =
+      (first?.isExtra ? body.namedChildren.find((child) => !child.isExtra) : first)?.id ?? null;
+  }
+  return context.firstBodyStatement;
+}
+
+/** A hoisted var can still hold its previous value in the header or while its
+ * initializer is evaluating. A nonempty literal allocates just like an empty one. */
+function varAllocationInLoop(
+  owner: SyntaxNode,
+  context: PropertyLoopContext,
+): 'each-iteration' | 'receiver-guard' | undefined {
+  const loop = context.inner;
   const declaration = owner.parent?.parent;
   const body = loop.childForFieldName('body');
+  const value = owner.parent?.childForFieldName('value');
   if (
-    !declaration ||
     !body ||
-    body.firstNamedChild?.id !== declaration.id ||
-    declaration.firstNamedChild?.id !== owner.parent?.id ||
-    owner.parent?.childForFieldName('value')?.namedChildCount !== 0
+    firstBodyStatement(context, body) !== declaration?.id ||
+    declaration?.firstNamedChild?.id !== owner.parent?.id ||
+    !value ||
+    containsCall(value)
   )
-    return false;
-  // A call in the loop header can still observe the previous allocation.
-  return loop.namedChildren.every(
-    (child) =>
-      child.id === body.id ||
-      (child.type !== 'call_expression' && child.descendantsOfType('call_expression').length === 0),
-  );
+    return undefined;
+  if (loop.namedChildren.every((child) => child.id === body.id || !containsCall(child)))
+    return 'each-iteration';
+  // With no independent assignment to this var, its own optional call cannot
+  // enter the loop that would initialize it. The binding write index validates that premise.
+  if (loop.type !== 'while_statement') return undefined;
+  const condition = propertyValueNode(loop.childForFieldName('condition') ?? undefined);
+  const callee = condition?.type === 'call_expression' && condition.childForFieldName('function');
+  if (
+    callee &&
+    callee.childForFieldName('optional_chain') &&
+    callee.childForFieldName('object')?.text === owner.text
+  )
+    return 'receiver-guard';
+  return undefined;
 }
 
 /** The initializer allocates once on loop entry, before the first iteration. */
