@@ -1698,7 +1698,12 @@ function callArguments(callNode: SyntaxNode): SyntaxNode[] {
 function captureParameterBinding(
   grouped: Record<string, Capture>,
   fnNode: SyntaxNode,
-  { parameterNames, variadicParameter: parameter, nominalTailType }: KotlinArityMetadata,
+  {
+    parameterNames,
+    requiredParameterNames,
+    variadicParameter: parameter,
+    nominalTailType,
+  }: KotlinArityMetadata,
   lambdaFacts: KotlinLambdaFacts,
 ): void {
   if (parameterNames) {
@@ -1706,6 +1711,13 @@ function captureParameterBinding(
       '@declaration.parameter-names',
       fnNode,
       JSON.stringify(parameterNames),
+    );
+  }
+  if (requiredParameterNames) {
+    grouped['@declaration.required-parameter-names'] = syntheticCapture(
+      '@declaration.required-parameter-names',
+      fnNode,
+      JSON.stringify(requiredParameterNames),
     );
   }
   if (!parameter) return;
