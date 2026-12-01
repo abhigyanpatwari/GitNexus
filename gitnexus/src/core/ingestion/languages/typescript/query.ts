@@ -53,6 +53,7 @@
 import Parser from 'tree-sitter';
 import { unboundCallableQuery } from './unbound-callables.js';
 import { literalPropertyKeyQuery } from './identifiers.js';
+import { propertyAssignmentQuery } from './property-assignment-loop.js';
 import { nullTernaryQuery } from './null-ternary-query.js';
 import TS from 'tree-sitter-typescript';
 import {
@@ -1337,6 +1338,12 @@ ${nullTernaryQuery('typescript')}
 
 (object
   (shorthand_property_identifier) @reference.name @reference.property-key @reference.value-ref)
+
+;; Same registration through property assignment (#70): \`api.getUser = getUser\`.
+;; The write.member rule still records the write; this adds the key so
+;; \`api.getUser()\` in another file dispatches to \`getUser\`. The owner is
+;; captured so dispatch reaches only calls whose receiver binds that object.
+${propertyAssignmentQuery}
 
 ;; Bare-identifier reads (A2), VALUE POSITIONS ONLY — a blanket \`(identifier)\`
 ;; rule would mint a site for every token in the file.
