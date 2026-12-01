@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getRelationships, useFixture } from './helpers.js';
+import { getRelationships, useFixture } from '../../integration/resolvers/helpers.js';
 
 describe('Python value-reference edges (#3942, #3943)', () => {
   const result = useFixture('python-value-references', {

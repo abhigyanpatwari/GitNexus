@@ -17,7 +17,7 @@ import {
   useFixture,
   writeFixtureRepo,
   type PipelineResult,
-} from './helpers.js';
+} from '../../integration/resolvers/helpers.js';
 
 // ---------------------------------------------------------------------------
 // Heritage: relative imports + class inheritance

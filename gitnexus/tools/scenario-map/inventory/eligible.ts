@@ -31,7 +31,11 @@ import {
 import { byText, isRecord } from '../util.js';
 
 /** Package paths of the directories whose `*.test.ts` files the fingerprint covers. */
-export const FINGERPRINT_ROOTS: readonly string[] = ['test/unit', 'test/integration'];
+export const FINGERPRINT_ROOTS: readonly string[] = [
+  'test/unit',
+  'test/integration',
+  'test/conformance/python',
+];
 
 /** Repo path of the gate 1 envelope. */
 export const ENVELOPE_FILE = 'gitnexus/test/fixtures/mutation-oracle/envelope.json';

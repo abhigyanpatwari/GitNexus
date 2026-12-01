@@ -1,4 +1,12 @@
 {
+  "cross-file-binding/py-cross-file": {
+    "entry": "import sys; from pathlib import Path; sys.path.insert(0, str(Path(sys.path[0]) / 'src')); from app import run; run()",
+    "names": ["save", "get_name"]
+  },
+  "lang-resolution/python-alias-imports": {
+    "entry": "from app import main; main()",
+    "names": ["save", "persist"]
+  },
   "lang-resolution/python-assignment-chain": {
     "entry": "from app import process; process()",
     "names": ["save"]
@@ -23,6 +31,14 @@
     "entry": "from services.app import process_entities; process_entities()",
     "names": ["save"]
   },
+  "lang-resolution/python-from-module-alias": {
+    "entry": "from pkg.app import inline_save, assigned_save, direct_save; inline_save('x'); assigned_save('x'); direct_save('x')",
+    "names": ["save"]
+  },
+  "lang-resolution/python-function-local-namespace-import": {
+    "entry": "from app import outer; outer()",
+    "names": ["call"]
+  },
   "lang-resolution/python-grandparent-resolution": {
     "entry": "from app import process; process()",
     "names": ["greet", "save"]
@@ -33,6 +49,10 @@
   },
   "lang-resolution/python-member-calls": {
     "entry": "from app import process_user; process_user()",
+    "names": ["save"]
+  },
+  "lang-resolution/python-module-export-vs-method-collision": {
+    "entry": "from app import use_module_export, use_method; use_module_export(); use_method()",
     "names": ["save"]
   },
   "lang-resolution/python-multi-level-mro": {

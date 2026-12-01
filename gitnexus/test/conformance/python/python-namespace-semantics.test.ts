@@ -7,7 +7,7 @@ import {
   runPipelineFromRepo,
   writeFixtureRepo,
   type PipelineResult,
-} from './helpers.js';
+} from '../../integration/resolvers/helpers.js';
 
 describe('Python wildcard definitions and lexical namespace visibility', () => {
   let repoDir: string;

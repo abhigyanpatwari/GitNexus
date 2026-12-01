@@ -222,7 +222,7 @@ export default defineConfig({
         test: {
           name: 'default',
           sequence: { groupOrder: 3 },
-          include: ['test/{unit,integration}/**/*.test.ts'],
+          include: ['test/{unit,integration}/**/*.test.ts', 'test/conformance/python/*.test.ts'],
           exclude: [
             ...RESUMABLE_ANALYSIS_NATIVE_TESTS,
             'test/integration/analyze-dirty-snapshot.test.ts',

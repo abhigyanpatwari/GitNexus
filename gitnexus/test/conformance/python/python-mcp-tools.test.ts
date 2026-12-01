@@ -7,7 +7,7 @@ import {
   getNodesByLabelFull,
   runPipelineFromRepo,
   type PipelineResult,
-} from './helpers.js';
+} from '../../integration/resolvers/helpers.js';
 
 describe('Python @mcp.tool() detection', () => {
   let result: PipelineResult;
