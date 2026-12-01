@@ -191,6 +191,50 @@ describe('watch filesystem integration', () => {
     await waitFor(() => batches.flat().includes('blocked.ts'));
   });
 
+  it('watches source admitted by a nested gitignore and updates coverage when its rules change', async () => {
+    const repo = await makeRepo();
+    await fs.writeFile(path.join(repo, '.gitignore'), 'scratch/\n');
+    await fs.mkdir(path.join(repo, 'pkg', 'scratch'), { recursive: true });
+    const nestedIgnore = path.join(repo, 'pkg', '.gitignore');
+    await fs.writeFile(nestedIgnore, '!scratch/\n/.gitignore\nblocked.ts\n');
+    const batches: string[][] = [];
+    const loop = await startWatchFileLoop(
+      repo,
+      25,
+      async (paths) => {
+        batches.push([...paths]);
+      },
+      (error) => {
+        throw error;
+      },
+    );
+    loops.push(loop);
+
+    await fs.writeFile(path.join(repo, 'pkg', 'blocked.ts'), 'export const blocked = 1;');
+    await fs.writeFile(path.join(repo, 'pkg', 'scratch', 'one.ts'), 'export const one = 1;');
+    await waitFor(() => batches.flat().includes('pkg/scratch/one.ts'));
+    expect(batches.flat()).not.toContain('pkg/blocked.ts');
+
+    const controlEvents = () => batches.flat().filter((entry) => entry === 'pkg/.gitignore').length;
+
+    await fs.writeFile(nestedIgnore, '!scratch/\n/.gitignore\n');
+    await waitFor(() => controlEvents() === 1);
+    await fs.writeFile(path.join(repo, 'pkg', 'blocked.ts'), 'export const blocked = 2;');
+    await waitFor(() => batches.flat().includes('pkg/blocked.ts'));
+
+    await fs.unlink(nestedIgnore);
+    await waitFor(() => controlEvents() === 2);
+    await fs.writeFile(path.join(repo, 'pkg', 'scratch', 'two.ts'), 'export const two = 2;');
+    await fs.writeFile(path.join(repo, 'pkg', 'marker.ts'), 'export const marker = 1;');
+    await waitFor(() => batches.flat().includes('pkg/marker.ts'));
+    expect(batches.flat()).not.toContain('pkg/scratch/two.ts');
+
+    await fs.writeFile(nestedIgnore, '!scratch/\n');
+    await waitFor(() => controlEvents() === 3);
+    await fs.writeFile(path.join(repo, 'pkg', 'scratch', 'two.ts'), 'export const two = 3;');
+    await waitFor(() => batches.flat().includes('pkg/scratch/two.ts'));
+  }, 15_000);
+
   it('reports writes issued the instant a gitignore reload re-arms the watcher', async () => {
     const repo = await makeRepo();
     await fs.writeFile(path.join(repo, '.gitignore'), 'blocked.ts\n', 'utf8');

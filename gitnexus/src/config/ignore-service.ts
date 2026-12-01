@@ -489,8 +489,15 @@ export const createWatchIgnorePredicate = async (
   repoPath: string,
   options?: IgnoreOptions,
 ): Promise<(candidatePath: string, isDirectory?: boolean) => boolean> => {
-  const ig = await loadIgnoreRules(repoPath, { ...options, strictRepoControlFiles: true });
+  const strictOptions = { ...options, strictRepoControlFiles: true };
+  const ig = await loadIgnoreRules(repoPath, strictOptions);
   const repoRoot = nodePath.resolve(repoPath);
+  const skipGitignore = options?.noGitignore ?? !!process.env.GITNEXUS_NO_GITIGNORE;
+  const nestedIgnores = skipGitignore ? null : createNestedGitignoreMatcher(repoRoot, ig);
+  // Nested rules may override root Git rules, but not .gitnexusignore.
+  const nexusIgnore = nestedIgnores
+    ? await loadIgnoreRules(repoRoot, { ...strictOptions, noGitignore: true, noGlobalIgnore: true })
+    : null;
 
   return (candidatePath: string, isDirectory = false): boolean => {
     const absolute = nodePath.isAbsolute(candidatePath)
@@ -500,11 +507,15 @@ export const createWatchIgnorePredicate = async (
     if (!rel) return false;
     if (rel === '..' || rel.startsWith('../') || nodePath.isAbsolute(rel)) return true;
 
-    if (ig && hasExplicitUnignore(ig, rel) && !ig.ignores(isDirectory ? `${rel}/` : rel)) {
-      return false;
+    const matchPath = isDirectory ? `${rel}/` : rel;
+    if (nexusIgnore) {
+      if (hasExplicitUnignore(nexusIgnore, rel) && !ig?.ignores(matchPath)) return false;
+      if (nexusIgnore.ignores(matchPath)) return true;
     }
-
-    if (ig && ig.ignores(isDirectory ? `${rel}/` : rel)) return true;
+    const nested = nestedIgnores?.(rel, isDirectory);
+    if (nested === true) return true;
+    if (ig && hasExplicitUnignore(ig, rel) && !ig.ignores(matchPath)) return false;
+    if (nested !== false && ig?.ignores(matchPath)) return true;
     if (isDirectory && isHardcodedIgnoredDirectoryAtPath(repoRoot, absolute)) return true;
     return shouldIgnorePath(rel);
   };

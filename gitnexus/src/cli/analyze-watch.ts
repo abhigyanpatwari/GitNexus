@@ -66,7 +66,11 @@ export function isRelevantWatchPath(filePath: string): boolean {
 
 function isIgnoreControlPath(filePath: string): boolean {
   const normalized = posixWatchPath(filePath);
-  return normalized === '.gitignore' || normalized === '.gitnexusignore';
+  return (
+    normalized === '.gitnexusignore' ||
+    normalized === '.gitignore' ||
+    (!process.env.GITNEXUS_NO_GITIGNORE && path.posix.basename(normalized) === '.gitignore')
+  );
 }
 
 /**
@@ -375,7 +379,11 @@ export async function startWatchFileLoop(
         if (relative !== null && (isIgnoreControlPath(relative) || isConfigControlPath(relative))) {
           return false;
         }
-        return ignorePath(candidate, stats?.isDirectory() ?? false);
+        // Chokidar may ask before lstat. A directory-only rule or negation
+        // must not prematurely prune the other interpretation of the path.
+        return stats
+          ? ignorePath(candidate, stats.isDirectory())
+          : ignorePath(candidate, false) && ignorePath(candidate, true);
       },
     });
     // Events from an instance being retired are kept: they overlap with the
