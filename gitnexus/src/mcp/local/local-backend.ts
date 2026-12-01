@@ -14,6 +14,7 @@ import { resolveGraphPath } from '../../storage/shared-store.js';
 import { BRANCHES_DIR, branchSlug } from '../../storage/branch-index.js';
 import { mapPool } from '../../storage/map-pool.js';
 import { DiscoveryMetadataCache } from '../../storage/storage-resolver.js';
+import { MODULE_MEMBERSHIP_REASON } from '../../core/graph/edge-reasons.js';
 import { relationshipIntegrityForCaller } from '../../core/graph/relationship-integrity.js';
 import fs from 'fs/promises';
 import path from 'path';
@@ -673,6 +674,8 @@ interface ImpactFrontierEdge {
   confidence: unknown;
   /** `n.id` — the frontier node this edge was reached FROM. */
   sourceId: string;
+  /** Indexer evidence, when available. Synthetic type matches are credited separately. */
+  reason?: string;
   /** Edge sits in a branch proven dead at index time (`GraphRelationship.staticGated`). */
   staticGated?: boolean;
 }
@@ -9094,6 +9097,10 @@ export class LocalBackend {
     void aopMetadataPromise.catch(() => undefined);
     const impacted: any[] = [];
     const visited = new Set<string>([symId]);
+    // The display edge is chosen separately. Keep the first depth with evidence
+    // stronger than a generic module import so direct and total risk stay distinct.
+    const symbolEvidenceDepth = new Map<string, number>();
+    const importTarget = direction === 'upstream' && symType !== 'File' ? symId : undefined;
     const pdgBridgeEvidenceById = new Map<string, PdgBridgeEvidenceInfo>();
     let frontier = [symId];
     const typeImportEdges: ImpactFrontierEdge[] = [];
@@ -9183,6 +9190,7 @@ export class LocalBackend {
                   safeMinConfidence,
                 );
                 for (const row of matches) {
+                  symbolEvidenceDepth.set(row.id, 1);
                   typeImportEdges.push({
                     id: row.id,
                     name: row.name,
@@ -9280,6 +9288,7 @@ export class LocalBackend {
           const memberId = row.id || row[0];
           if (memberId && !visited.has(memberId)) {
             visited.add(memberId);
+            symbolEvidenceDepth.set(memberId, 1);
             objectCallableFrontier.push(memberId);
             impacted.push({
               depth: 1,
@@ -9416,6 +9425,7 @@ export class LocalBackend {
             relType: rel.relType || rel[5],
             confidence: rel.confidence ?? rel[6],
             sourceId: String(rel.sourceId ?? rel[0] ?? ''),
+            reason: rel.reason ?? rel[8],
             // Set only by languages that compute static gating (Zig); null/undefined
             // from older indexes or other languages reads as live.
             ...((rel.staticGated ?? rel[7]) === true ? { staticGated: true } : {}),
@@ -9443,6 +9453,15 @@ export class LocalBackend {
 
         for (const edge of edges) {
           if (!includeTests && isTestFilePath(edge.filePath)) continue;
+          // An explicit import of the target itself is a dependency. The declaring
+          // file seed and the synthetic module-membership hub do not identify a use.
+          const namedImport =
+            edge.sourceId === importTarget &&
+            edge.reason &&
+            edge.reason !== MODULE_MEMBERSHIP_REASON;
+          if ((edge.relType !== 'IMPORTS' || namedImport) && !symbolEvidenceDepth.has(edge.id)) {
+            symbolEvidenceDepth.set(edge.id, depth);
+          }
 
           // Bridge evidence is computed for EVERY edge (not just the first to
           // reach a node) and the strongest verdict across all parents is kept
@@ -9548,17 +9567,17 @@ export class LocalBackend {
     // ── Enrichment: affected processes, modules, risk ──────────────
     const directCount = (grouped[1] || []).length;
 
-    // #3602: count nodes reached exclusively via IMPORTS edges. These represent
-    // file-level module imports, not direct usage of the target symbol. The
-    // relType argmax (relType ASC) guarantees a node reachable by both CALLS and
-    // IMPORTS is stamped CALLS, so relationType === 'IMPORTS' truly identifies
-    // IMPORTS-only nodes.
-    const importsOnlyCount = impacted.filter(
-      (item: { relationType?: string }) => item.relationType === 'IMPORTS',
-    ).length;
-    const importsOnlyDirectCount = (grouped[1] || []).filter(
-      (item: { relationType?: string }) => item.relationType === 'IMPORTS',
-    ).length;
+    // #3602: exclude generic file imports from each risk axis. A later use
+    // counts towards total reach without promoting an importer to a direct use.
+    const importsOnlyCount = impacted.reduce(
+      (count: number, item: { id: string }) => count + Number(!symbolEvidenceDepth.has(item.id)),
+      0,
+    );
+    const importsOnlyDirectCount = (grouped[1] || []).reduce(
+      (count: number, item: { id: string }) =>
+        count + Number(symbolEvidenceDepth.get(item.id) !== 1),
+      0,
+    );
     let affectedProcesses: any[] = [];
     let affectedModules: any[] = [];
     // Per-symbol process membership: maps impacted symbol id -> list of processes
@@ -10017,6 +10036,50 @@ export class LocalBackend {
           )
         : targetEpistemic;
 
+    function unresolvedRiskNote(): string {
+      if (typeImportsIncomplete)
+        return 'Some module imports could not be attributed to the target type from indexed source within the inspection limits. The observed callers are a lower bound.';
+      if (traversalCapped)
+        return (
+          `Risk is unresolved because depth ${traversalCappedAtDepth} returned more than ` +
+          `${IMPACT_FRONTIER_ROW_CAP} relationships and the walk stopped there. Observed ` +
+          'counts are lower bounds; narrow the walk (relationTypes, maxDepth, minConfidence) ' +
+          'before treating the change as safe.'
+        );
+      if (incompleteWalk)
+        return 'Impact traversal was incomplete. The observed caller count is a lower bound. Retry impact before treating the change as safe.';
+      if (processQueryFailed || moduleQueryFailed)
+        return (
+          'Risk is unresolved because process/module enrichment failed. Observed counts ' +
+          'are lower bounds; retry impact before treating the change as safe.'
+        );
+      if (unusedAxes.some((axis) => axis.reason === 'enrichment-truncated'))
+        return (
+          'Risk is unresolved because process/module enrichment was truncated. Observed ' +
+          'counts are lower bounds; retry with a higher IMPACT_MAX_CHUNKS before ' +
+          'treating the change as safe.'
+        );
+      return (
+        'No callers resolved. Absence of edges is not evidence the symbol is unused: ' +
+        'a caller reaching it through a reference class this index does not record — ' +
+        'plain-object property access, a bare-identifier read of a module-scope const — ' +
+        'produces no edge to find. Confirm with a text search before treating the ' +
+        'change as safe.'
+      );
+    }
+
+    let riskNote: string | undefined;
+    if (omittedNameOnlyCalls > 0) {
+      riskNote = 'Calls resolved by name alone were omitted. The observed impact is a lower bound.';
+    } else if (risk === 'UNKNOWN') {
+      riskNote = unresolvedRiskNote();
+    } else if (tierImportsOnlyCount > 0 || tierImportsOnlyDirectCount > 0) {
+      riskNote =
+        `Risk scoring excludes generic file-level imports (IMPORTS) for ${tierImportsOnlyDirectCount} of ${directCount} ` +
+        `direct nodes and ${tierImportsOnlyCount} of ${impacted.length} nodes across all depths. ` +
+        'Imports attributed to the target symbol count toward risk.';
+    }
+
     const base = {
       target: {
         id: symId,
@@ -10031,43 +10094,7 @@ export class LocalBackend {
       risk,
       riskSharedAxes,
       riskScale,
-      ...(omittedNameOnlyCalls > 0
-        ? {
-            riskNote:
-              'Calls resolved by name alone were omitted. The observed impact is a lower bound.',
-          }
-        : risk === 'UNKNOWN'
-          ? {
-              riskNote: typeImportsIncomplete
-                ? 'Some module imports could not be attributed to the target type from indexed source within the inspection limits. The observed callers are a lower bound.'
-                : traversalCapped
-                  ? `Risk is unresolved because depth ${traversalCappedAtDepth} returned more than ` +
-                    `${IMPACT_FRONTIER_ROW_CAP} relationships and the walk stopped there. Observed ` +
-                    'counts are lower bounds; narrow the walk (relationTypes, maxDepth, minConfidence) ' +
-                    'before treating the change as safe.'
-                  : incompleteWalk
-                    ? 'Impact traversal was incomplete. The observed caller count is a lower bound. Retry impact before treating the change as safe.'
-                    : processQueryFailed || moduleQueryFailed
-                      ? 'Risk is unresolved because process/module enrichment failed. Observed counts ' +
-                        'are lower bounds; retry impact before treating the change as safe.'
-                      : unusedAxes.some((axis) => axis.reason === 'enrichment-truncated')
-                        ? 'Risk is unresolved because process/module enrichment was truncated. Observed ' +
-                          'counts are lower bounds; retry with a higher IMPACT_MAX_CHUNKS before ' +
-                          'treating the change as safe.'
-                        : 'No callers resolved. Absence of edges is not evidence the symbol is unused: ' +
-                          'a caller reaching it through a reference class this index does not record — ' +
-                          'plain-object property access, a bare-identifier read of a module-scope const — ' +
-                          'produces no edge to find. Confirm with a text search before treating the ' +
-                          'change as safe.',
-            }
-          : tierImportsOnlyCount > 0
-            ? {
-                riskNote:
-                  `${tierImportsOnlyCount} of ${impacted.length} impacted nodes were reached only ` +
-                  'through IMPORTS edges (file-level imports, not direct usage). Risk tier reflects ' +
-                  'CALLS/USES/EXTENDS evidence only.',
-              }
-            : {}),
+      ...(riskNote && { riskNote }),
       ...epistemic,
       ...((typeImportsIncomplete || omittedNameOnlyCalls > 0) &&
         !opts.skipEpistemic && {
