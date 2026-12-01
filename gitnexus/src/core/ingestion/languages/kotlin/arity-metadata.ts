@@ -7,6 +7,7 @@ import { kotlinMethodConfig } from '../../method-extractors/configs/jvm.js';
 import { declarationParameterTypes } from '../../method-extractors/declaration-facts.js';
 
 export interface KotlinArityMetadata {
+  readonly nominalTailType?: string;
   readonly variadicParameter?: NonNullable<SymbolDefinition['variadicParameter']>;
   readonly parameterNames?: readonly string[];
   readonly parameterCount: number | undefined;
@@ -15,63 +16,44 @@ export interface KotlinArityMetadata {
   readonly declaredParameterTypes?: readonly string[];
 }
 
-const primitiveTypes = [
-  'Boolean',
-  'Byte',
-  'Short',
-  'Int',
-  'Long',
-  'Char',
-  'Float',
-  'Double',
-  'UByte',
-  'UShort',
-  'UInt',
-  'ULong',
-];
-const nonCallableValueTypes = new Set([
-  'String',
-  'Unit',
-  'Nothing',
-  'Array',
-  'Iterable',
-  'Collection',
-  'List',
-  'Set',
-  'Map',
-  'MutableIterable',
-  'MutableCollection',
-  'MutableList',
-  'MutableSet',
-  'MutableMap',
-  ...primitiveTypes,
-  ...primitiveTypes.map((type) => type + 'Array'),
-]);
-
-function acceptsTrailingLambda(rawType: string): boolean {
-  // Inspect the outer type. For example, an Array of callbacks is still an
-  // Array. An unclassified name may accept a lambda through a type alias or
-  // SAM conversion. Kotlin also accepts a function value at a parameter of type Any.
-  const outerType = rawType.split('<', 1)[0].trim().replace(/\?$/u, '').trim();
-  return !nonCallableValueTypes.has(outerType.replace(/^kotlin\.(?:collections\.)?/u, ''));
+/** Preserve only the outer type. A function inside a generic argument does
+ * not make its container callable. Nullable and grouped types keep the same shape. */
+export function kotlinLambdaType(parent: SyntaxNode | undefined): string | true | undefined {
+  let type = parent;
+  while (type) {
+    if (type.type === 'function_type') return true;
+    if (type.type === 'user_type') {
+      return type.namedChildren
+        .filter((child) => child.type === 'type_identifier')
+        .map((child) => canonicalName(child.text))
+        .join('.');
+    }
+    type = type.namedChildren.find((child) =>
+      ['function_type', 'nullable_type', 'parenthesized_type', 'user_type'].includes(child.type),
+    );
+  }
+  return undefined;
 }
 
-function variadicParameter(
-  params: readonly Readonly<ParameterInfo>[],
-  index: number,
-): NonNullable<SymbolDefinition['variadicParameter']> {
+function variadicFacts(params: readonly Readonly<ParameterInfo>[], index: number, fn: SyntaxNode) {
   const parameter = { index, name: canonicalName(params[index].name) };
   const requiredAfter = params.slice(index + 1).filter((part) => !part.isOptional);
   const last = requiredAfter.at(-1);
-  if (!last) return parameter;
-  const trailingLambdaName =
-    last === params.at(-1) && acceptsTrailingLambda(last.rawType ?? '')
-      ? canonicalName(last.name)
+  if (!last) return { variadicParameter: parameter };
+  const parameters = fn.namedChildren.find((node) => node.type === 'function_value_parameters');
+  const type =
+    last === params.at(-1)
+      ? kotlinLambdaType(
+          parameters?.namedChildren.filter((node) => node.type === 'parameter').at(-1),
+        )
       : undefined;
   return {
-    ...parameter,
-    requiredAfter: requiredAfter.map((part) => canonicalName(part.name)),
-    trailingLambdaName,
+    nominalTailType: typeof type === 'string' ? type : undefined,
+    variadicParameter: {
+      ...parameter,
+      requiredAfter: requiredAfter.map((part) => canonicalName(part.name)),
+      trailingLambdaName: type === true ? canonicalName(last.name) : undefined,
+    },
   };
 }
 
@@ -96,7 +78,7 @@ export function computeKotlinArityMetadata(fnNode: SyntaxNode): KotlinArityMetad
       params.length && params.every((part) => part.name)
         ? params.map((part) => canonicalName(part.name))
         : undefined,
-    ...(hasVararg ? { variadicParameter: variadicParameter(params, variadicIndex) } : {}),
+    ...(hasVararg ? variadicFacts(params, variadicIndex, fnNode) : {}),
     parameterCount: hasVararg ? undefined : params.length,
     requiredParameterCount: required,
     parameterTypes: parameterTypes.length > 0 ? parameterTypes : undefined,
