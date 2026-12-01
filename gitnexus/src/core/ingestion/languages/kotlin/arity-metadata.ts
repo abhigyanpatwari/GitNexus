@@ -10,6 +10,7 @@ export interface KotlinArityMetadata {
   readonly nominalTailType?: string;
   readonly variadicParameter?: NonNullable<SymbolDefinition['variadicParameter']>;
   readonly parameterNames?: readonly string[];
+  readonly requiredParameterNames?: readonly string[];
   readonly parameterCount: number | undefined;
   readonly requiredParameterCount: number | undefined;
   readonly parameterTypes: readonly string[] | undefined;
@@ -57,6 +58,23 @@ function variadicFacts(params: readonly Readonly<ParameterInfo>[], index: number
   };
 }
 
+export type KotlinParameter = Pick<ParameterInfo, 'name' | 'isOptional' | 'isVariadic'>;
+
+/** Record which labels are required when a default or vararg makes a count
+ * alone insufficient to check an invocation. */
+export function kotlinParameterBinding(params: readonly KotlinParameter[]) {
+  const parameterNames =
+    params.length && params.every((part) => part.name)
+      ? params.map((part) => canonicalName(part.name))
+      : undefined;
+  const required = params.filter((part) => !part.isOptional && !part.isVariadic);
+  const requiredParameterNames =
+    parameterNames && required.length > 0 && required.length < params.length
+      ? required.map((part) => canonicalName(part.name))
+      : undefined;
+  return { parameterNames, requiredParameterNames, requiredParameterCount: required.length };
+}
+
 export function computeKotlinArityMetadata(fnNode: SyntaxNode): KotlinArityMetadata {
   const params = kotlinMethodConfig.extractParameters?.(fnNode) ?? [];
   const variadicIndex = params.findIndex((param) => param.isVariadic);
@@ -64,7 +82,6 @@ export function computeKotlinArityMetadata(fnNode: SyntaxNode): KotlinArityMetad
   let parameterTypes = declarationParameterTypes(params);
   if (hasVararg) parameterTypes = [...parameterTypes, 'vararg'];
 
-  const required = params.filter((p) => !p.isOptional && !p.isVariadic).length;
   // Keep each position: an opaque callback must not erase a nullable nominal sibling.
   const declaredParameterTypes =
     !hasVararg &&
@@ -74,13 +91,9 @@ export function computeKotlinArityMetadata(fnNode: SyntaxNode): KotlinArityMetad
       : undefined;
   return {
     declaredParameterTypes,
-    parameterNames:
-      params.length && params.every((part) => part.name)
-        ? params.map((part) => canonicalName(part.name))
-        : undefined,
+    ...kotlinParameterBinding(params),
     ...(hasVararg ? variadicFacts(params, variadicIndex, fnNode) : {}),
     parameterCount: hasVararg ? undefined : params.length,
-    requiredParameterCount: required,
     parameterTypes: parameterTypes.length > 0 ? parameterTypes : undefined,
   };
 }
