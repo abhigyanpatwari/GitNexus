@@ -9578,6 +9578,16 @@ export class LocalBackend {
         count + Number(symbolEvidenceDepth.get(item.id) !== 1),
       0,
     );
+    const isFileTarget = symType === 'File' || String(symId).startsWith('File:');
+    // Traverse and report every reached group. Only groups with symbol evidence can
+    // raise downstream risk. An all-import walk needs no extra work from the DB.
+    const riskGroups =
+      direction === 'downstream' && !isFileTarget && importsOnlyCount > 0
+        ? { processes: new Set<string>(), modules: new Set<string>() }
+        : undefined;
+    const mixedMembership = riskGroups !== undefined && importsOnlyCount < impacted.length;
+    const membershipParams = (ids: string[]) =>
+      mixedMembership ? { ids, riskIds: ids.filter((id) => symbolEvidenceDepth.has(id)) } : { ids };
     let affectedProcesses: any[] = [];
     let affectedModules: any[] = [];
     // Per-symbol process membership: maps impacted symbol id -> list of processes
@@ -9661,13 +9671,15 @@ export class LocalBackend {
             MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
             WHERE s.id IN $ids
             WITH p, COUNT(DISTINCT s.id) AS hits, MIN(r.step) AS minStep
+                 ${mixedMembership ? ', MAX(CASE WHEN s.id IN $riskIds THEN 1 ELSE 0 END) AS riskHit' : ''}
             OPTIONAL MATCH (ep {id: p.entryPointId})
             RETURN p.id AS pId, p.heuristicLabel AS name, p.processType AS processType,
                    p.entryPointId AS entryPointId, hits, minStep, p.stepCount AS stepCount,
                    ep.name AS epName, labels(ep)[0] AS epType, ep.filePath AS epFilePath
+                   ${mixedMembership ? ', riskHit' : ''}
             ORDER BY pId
           `,
-            { ids },
+            membershipParams(ids),
           ).catch((err) => {
             rethrowSymbolIdentityError(err);
             processQueryFailed = true;
@@ -9687,6 +9699,7 @@ export class LocalBackend {
             ]);
             const pId = row.pId ?? row[0];
             const epId = row.entryPointId ?? row[3] ?? row.pId ?? row[0];
+            if (mixedMembership && (row.riskHit ?? row[10])) riskGroups.processes.add(epId);
             // Track mapping from process -> entryPoint so we can backfill missing minStep
             if (pId) processToEntryPoint.set(String(pId), String(epId));
 
@@ -9821,6 +9834,16 @@ export class LocalBackend {
       const moduleHitsMap = new Map<string, number>();
       const directModuleSet = new Set<string>();
 
+      // Rank the scoring population separately so a popular import-only community
+      // cannot crowd out a real one. Both selections share the original round trip
+      // and the 20-group cap, above every downstream risk threshold.
+      const riskModuleQuery = mixedMembership
+        ? `UNION ALL
+           MATCH (s)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
+           WHERE s.id IN $riskIds
+           RETURN DISTINCT c.heuristicLabel AS name, 0 AS hits, true AS forRisk
+           LIMIT 20`
+        : '';
       // Helper to run a single module chunk and accumulate hits by name
       const runModuleChunk = async (idsChunk: string[]) => {
         if (!idsChunk || idsChunk.length === 0) return;
@@ -9831,10 +9854,12 @@ export class LocalBackend {
             MATCH (s)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
             WHERE s.id IN $ids
             RETURN c.heuristicLabel AS name, COUNT(DISTINCT s.id) AS hits
+                   ${mixedMembership ? ', false AS forRisk' : ''}
             ORDER BY hits DESC, name
             LIMIT 20
+            ${riskModuleQuery}
           `,
-            { ids: idsChunk },
+            membershipParams(idsChunk),
           ).catch((err) => {
             rethrowSymbolIdentityError(err);
             moduleQueryFailed = true;
@@ -9848,7 +9873,8 @@ export class LocalBackend {
             const name = r.name ?? r[0] ?? null;
             const hits = (r.hits ?? r[1]) || 0;
             if (!name) continue;
-            moduleHitsMap.set(name, (moduleHitsMap.get(name) || 0) + hits);
+            if (mixedMembership && (r.forRisk ?? r[2])) riskGroups.modules.add(name);
+            else moduleHitsMap.set(name, (moduleHitsMap.get(name) || 0) + hits);
           }
         } catch (e) {
           rethrowSymbolIdentityError(e);
@@ -9982,7 +10008,6 @@ export class LocalBackend {
     // Risk scoring
     const processCount = affectedProcesses.length;
     const moduleCount = affectedModules.length;
-    const isFileTarget = symType === 'File' || String(symId).startsWith('File:');
     const unusedAxes = unusedAxesForImpactWalk({
       isFileTarget,
       skipEnrichment,
@@ -10000,8 +10025,8 @@ export class LocalBackend {
     const { risk, riskSharedAxes, riskScale } = scoreImpactRisk({
       direction,
       directCount: directCount - tierImportsOnlyDirectCount,
-      processCount,
-      moduleCount,
+      processCount: riskGroups?.processes.size ?? processCount,
+      moduleCount: riskGroups?.modules.size ?? moduleCount,
       impactedCount: impacted.length - tierImportsOnlyCount,
       incompleteWalk,
       unusedAxes,
