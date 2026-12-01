@@ -260,6 +260,12 @@ export function extract(
     parsedImports: Object.freeze(parsedImports.slice()),
     localDefs: Object.freeze(localDefs.slice()),
     referenceSites: Object.freeze(referenceSites.slice()),
+    ...(partitioned.propertyResets.length
+      ? { propertyOwnerResets: partitioned.propertyResets }
+      : {}),
+    ...(partitioned.propertyLoops.length
+      ? { propertyLoopChildren: partitioned.propertyLoops }
+      : {}),
     ...(callableFlowSites.length > 0
       ? { callableFlowSites: Object.freeze(callableFlowSites.slice()) }
       : {}),
@@ -279,6 +285,8 @@ interface Partitioned {
   readonly reference: readonly CaptureMatch[];
   readonly callableFlow: readonly CaptureMatch[];
   readonly callResultAssignment: readonly CaptureMatch[];
+  readonly propertyResets: { declaration: Range; write: Range }[];
+  readonly propertyLoops: { parent: Range; child: Range }[];
 }
 
 /**
@@ -299,8 +307,24 @@ function partitionByTopic(matches: readonly CaptureMatch[]): Partitioned {
   const reference: CaptureMatch[] = [];
   const callableFlow: CaptureMatch[] = [];
   const callResultAssignment: CaptureMatch[] = [];
+  const propertyResets: Partitioned['propertyResets'] = [];
+  const propertyLoops: { parent: Range; child: Range }[] = [];
 
   for (const match of matches) {
+    if (match['@property-owner.reset'] && match['@property-owner.declaration']) {
+      propertyResets.push({
+        declaration: match['@property-owner.declaration'].range,
+        write: match['@property-owner.reset'].range,
+      });
+      continue;
+    }
+    if (match['@property-loop.child'] && match['@property-loop.parent']) {
+      propertyLoops.push({
+        parent: match['@property-loop.parent'].range,
+        child: match['@property-loop.child'].range,
+      });
+      continue;
+    }
     for (const topic of topicsOf(match)) {
       switch (topic) {
         case 'scope':
@@ -336,6 +360,8 @@ function partitionByTopic(matches: readonly CaptureMatch[]): Partitioned {
     reference,
     callableFlow,
     callResultAssignment,
+    propertyLoops,
+    propertyResets,
   };
 }
 
@@ -834,6 +860,13 @@ function buildDefFromDeclarationMatch(
     ...(isOverloadSignature ? { isOverloadSignature: true } : {}),
     ...(isDeleted === true ? { isDeleted: true } : {}),
     ...(isSynthetic === true ? { isSynthetic: true } : {}),
+    ...(match['@declaration.property-owner-origin']
+      ? { propertyOwnerOrigin: match['@declaration.property-owner-origin'].range }
+      : {}),
+    ...(match['@declaration.fresh-object'] !== undefined ? { freshObject: true as const } : {}),
+    ...(match['@declaration.fresh-object-loop']
+      ? { freshObjectLoop: match['@declaration.fresh-object-loop'].range }
+      : {}),
     ...(isExported !== undefined ? { isExported } : {}),
     ...(isDefaultExport === true ? { isDefaultExport: true } : {}),
     ...(namedExports !== undefined ? { namedExports } : {}),
@@ -1481,6 +1514,9 @@ function pass5CollectReferences(
     // Object-literal key for value-ref sites (`{ key: fn }` / shorthand);
     // consumed by the property-dispatch pass (#2437).
     const propertyKeyCap = match['@reference.property-key'];
+    // Object written on the left of a property assignment (`api.k = fn`).
+    const propertyOwnerCap = match['@reference.property-owner'];
+    const clobber = match['@reference.property-owner-clobber'] !== undefined;
 
     // Compact receiver chain, when the emitter produced one. Validated HERE as
     // well as at the store boundary: bounds applied only on load are a
@@ -1509,8 +1545,7 @@ function pass5CollectReferences(
     const staticGated = kind === 'call' && match['@reference.static-gated'] !== undefined;
 
     const site: ReferenceSite = {
-      name: nameCap.text,
-      nameRange: nameCap.range,
+      ...(clobber ? { name: '' } : { name: nameCap.text, nameRange: nameCap.range }),
       atRange: anchor.range,
       ...(match['@reference.lookup-purpose']?.text === 'type' ||
       match['@reference.lookup-purpose']?.text === 'value'
@@ -1534,6 +1569,28 @@ function pass5CollectReferences(
       ...(typeArguments !== undefined ? { typeArguments } : {}),
       ...(propertyKeyCap?.text !== undefined && propertyKeyCap.text.length > 0
         ? { propertyKey: propertyKeyCap.text }
+        : {}),
+      ...(match['@reference.preceding-member-write']
+        ? { precedingMemberWrite: match['@reference.preceding-member-write'].range }
+        : {}),
+      ...(propertyOwnerCap !== undefined
+        ? {
+            propertyOwner: {
+              name: propertyOwnerCap.text,
+              ...(match['@reference.property-loop']
+                ? { loop: match['@reference.property-loop'].range }
+                : {}),
+              ...(match['@reference.property-owner-straight']
+                ? {
+                    straightLine:
+                      match['@reference.property-owner-straight'].text === 'consecutive'
+                        ? ('consecutive' as const)
+                        : ('standalone' as const),
+                  }
+                : {}),
+              ...(clobber ? { unknownValue: true as const } : {}),
+            },
+          }
         : {}),
       ...(callForm !== undefined ? { callForm } : {}),
       ...(explicitReceiver !== undefined ? { explicitReceiver } : {}),
@@ -2029,6 +2086,10 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@declaration.graph-position',
   '@declaration.is-synthetic',
   '@declaration.is-exported',
+  '@declaration.var-owner',
+  '@declaration.property-owner-origin',
+  '@declaration.fresh-object',
+  '@declaration.fresh-object-loop',
   '@declaration.global',
   '@declaration.lexical-method',
   '@import.name',
@@ -2056,6 +2117,11 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   // usual reason: it spans a sibling node of the anchor, never the site itself.
   '@reference.type-arguments',
   '@reference.property-key',
+  '@reference.property-owner',
+  '@reference.preceding-member-write',
+  '@reference.property-owner-straight',
+  '@reference.property-owner-clobber',
+  '@reference.property-loop',
   '@reference.callee-position',
   '@reference.embedded-pointer',
   '@reference.static-gated',
