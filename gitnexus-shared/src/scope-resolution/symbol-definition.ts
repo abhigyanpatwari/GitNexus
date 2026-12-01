@@ -62,7 +62,7 @@ export interface TypeParameter {
 export interface SymbolDefinition {
   /** Exact identifier capture, when the provider supplied a source name. */
   readonly nameRange?: Range;
-  /** A constant object or array literal evaluated afresh at this declaration. */
+  /** An object or array literal evaluated afresh at this declaration. */
   readonly freshObject?: true;
   /** Innermost loop whose iterations allocate this fresh object. */
   readonly freshObjectLoop?: Range;
