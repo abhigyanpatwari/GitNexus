@@ -1,3 +1,6 @@
+import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
+import { kotlinProvider } from '../../src/core/ingestion/languages/kotlin.js';
+import { kotlinArityCompatibility } from '../../src/core/ingestion/languages/kotlin/arity.js';
 import { describe, expect, it } from 'vitest';
 import { emitKotlinScopeCaptures } from '../../src/core/ingestion/languages/kotlin/captures.js';
 import { interpretKotlinTypeBinding } from '../../src/core/ingestion/languages/kotlin/interpret.js';
@@ -70,6 +73,37 @@ describe('Kotlin scope captures', () => {
 
     expect(declaration?.['@declaration.parameter-count']).toBe('3');
     expect(declaration?.['@declaration.required-parameter-count']).toBe('1');
+  });
+
+  it('checks secondary constructor labels, required slots and the trailing callable through the extracted definition', () => {
+    const source = `class Secondary { constructor(value: Int, vararg xs: Int, optional: Int = 0, done: () -> Int) {} }`;
+    const parsed = extractParsedFile(kotlinProvider, source, 'Secondary.kt');
+    const ctor = parsed?.localDefs.find((def) => def.type === 'Constructor');
+    expect(ctor).toMatchObject({
+      parameterNames: ['value', 'xs', 'optional', 'done'],
+      requiredParameterNames: ['value', 'done'],
+      variadicParameter: {
+        index: 1,
+        name: 'xs',
+        requiredAfter: ['done'],
+        trailingLambdaName: 'done',
+      },
+    });
+    if (!ctor) throw new Error('expected secondary constructor');
+    expect(
+      kotlinArityCompatibility(ctor, {
+        arity: 2,
+        namedArguments: ['other'],
+        hasTrailingLambda: true,
+      }),
+    ).toBe('incompatible');
+    expect(
+      kotlinArityCompatibility(ctor, {
+        arity: 2,
+        namedArguments: ['value'],
+        hasTrailingLambda: true,
+      }),
+    ).toBe('compatible');
   });
 
   it('counts trailing lambda call suffixes as call arguments', () => {
