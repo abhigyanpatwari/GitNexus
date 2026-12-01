@@ -37,21 +37,21 @@ export function kotlinLambdaType(parent: SyntaxNode | undefined): string | true 
 
 function variadicFacts(params: readonly Readonly<ParameterInfo>[], index: number, fn: SyntaxNode) {
   const parameter = { index, name: canonicalName(params[index].name) };
-  const requiredAfter = params.slice(index + 1).filter((part) => !part.isOptional);
-  const last = requiredAfter.at(-1);
+  const tails = params.slice(index + 1);
+  const last = tails.at(-1);
   if (!last) return { variadicParameter: parameter };
+  const requiredAfter = tails
+    .filter((part) => !part.isOptional)
+    .map((part) => canonicalName(part.name));
   const parameters = fn.namedChildren.find((node) => node.type === 'function_value_parameters');
-  const type =
-    last === params.at(-1)
-      ? kotlinLambdaType(
-          parameters?.namedChildren.filter((node) => node.type === 'parameter').at(-1),
-        )
-      : undefined;
+  let lastNode = parameters?.lastNamedChild;
+  while (lastNode && lastNode.type !== 'parameter') lastNode = lastNode.previousNamedSibling;
+  const type = kotlinLambdaType(lastNode ?? undefined);
   return {
     nominalTailType: typeof type === 'string' ? type : undefined,
     variadicParameter: {
       ...parameter,
-      requiredAfter: requiredAfter.map((part) => canonicalName(part.name)),
+      ...(requiredAfter.length > 0 && { requiredAfter }),
       trailingLambdaName: type === true ? canonicalName(last.name) : undefined,
     },
   };
