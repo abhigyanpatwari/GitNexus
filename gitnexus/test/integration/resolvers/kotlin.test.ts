@@ -3397,10 +3397,41 @@ class WrongProjection : Mid<String>() {
 
 describe('Kotlin constructor and same-named sibling functions', () => {
   const fixture = useFixture('kotlin-type-function-arity', {
+    'src/main/kotlin/p/Overloads.kt': `package p
+fun choose(vararg xs: Int, label: String) = label
+fun choose(value: Int) = value
+fun localChoice(value: Int) = choose(value)
+fun pick(vararg xs: Int, label: String) = label
+fun fromVarargFile(value: Int) = pick(value)`,
+    'src/main/kotlin/p/Ordinary.kt': `package p
+fun pick(value: Int) = value
+fun fromOrdinaryNamed() = pick(label = "ok")`,
+    'src/main/kotlin/p/OtherCalls.kt': `package p
+fun siblingChoice(value: Int) = choose(value)
+fun fromThirdFile(value: Int) = pick(value)
+fun namedOnly() = pick(label = "ok")
+fun sameFileOnly() = choose(label = "ok")
+fun wrongName() = pick(other = "invalid")`,
+    'src/main/kotlin/amb/A.kt': `package amb
+fun clash(vararg xs: Int, label: String) = label`,
+    'src/main/kotlin/amb/B.kt': `package amb
+fun clash(value: Int?) = value`,
+    'src/main/kotlin/amb/C.kt': `package amb
+fun clash(value: String?) = value`,
+    'src/main/kotlin/amb/D.kt': `package amb
+fun ambiguousCall() = clash(null)`,
     'src/main/kotlin/p/Tails.kt': `package p
 typealias Done = () -> Int
+fun interface Runner { fun run(): Int }
 fun trailing(vararg values: Int, required: String) = values.size
 fun defaultTail(vararg values: String, optional: String = "") = values.size
+fun anyTail(vararg values: Int, tail: Any) = tail
+fun arrayTail(vararg values: Int, tail: Array<String>) = tail.size
+fun listTail(vararg values: Int, tail: List<String>) = tail.size
+fun qualifiedListTail(vararg values: Int, tail: kotlin.collections.List<String>?) = tail?.size
+fun callbackArrayTail(vararg values: Int, tail: Array<() -> Unit>) = tail.size
+fun samCallback(vararg values: Int, done: Runner) = done.run()
+fun primitiveArrayTail(vararg values: Int, tail: kotlin.IntArray?) = tail?.size
 fun callback(vararg values: Int, done: () -> Int) = done()
 fun aliasCallback(vararg values: Int, done: Done) = done()
 fun twoTails(vararg values: Int, label: String, done: () -> Int) = done()
@@ -3412,6 +3443,14 @@ fun validNoSpread() = trailing(1, required = "ok")
 fun invalidNoSpread() = trailing(1, "extra")
 fun invalidMissing(xs: IntArray) = trailing(*xs)
 fun invalidScalarLambda(xs: IntArray) = trailing(*xs) { 1 }
+fun outsideAny(xs: IntArray) = anyTail(*xs) { 1 }
+fun invalidArrayLambda(xs: IntArray) = arrayTail(*xs) { "x" }
+fun invalidPrimitiveArrayLambda(xs: IntArray) = primitiveArrayTail(*xs) { 1 }
+fun invalidListLambda(xs: IntArray) = listTail(*xs) { "x" }
+fun invalidQualifiedListLambda(xs: IntArray) = qualifiedListTail(*xs) { "x" }
+fun invalidCallbackArrayLambda(xs: IntArray) = callbackArrayTail(*xs) { {} }
+fun samLambda(xs: IntArray) = samCallback(*xs) { 1 }
+fun namedArray(xs: IntArray, arr: Array<String>) = arrayTail(*xs, tail = arr)
 fun defaultAllowsExtra(xs: Array<String>) = defaultTail(*xs, "extra")
 fun outsideLambda(xs: IntArray) = callback(*xs) { 1 }
 fun insideLambda(xs: IntArray) = callback(*xs, { 1 })
@@ -3458,6 +3497,13 @@ fun aliasZero() = Factory()
 fun aliasOne() = Factory(2)`,
   });
 
+  it('leaves a call unresolved when two sibling overloads both accept null', () => {
+    const calls = getRelationships(fixture(), 'CALLS').filter(
+      ({ source, target }) => source === 'ambiguousCall' && target === 'clash',
+    );
+    expect(calls).toHaveLength(0);
+  });
+
   it('requires names after a vararg and lets an outside lambda bind the final callable parameter', () => {
     const calls = getRelationships(fixture(), 'CALLS')
       .filter(
@@ -3471,10 +3517,29 @@ fun aliasOne() = Factory(2)`,
       ['aliasLambda', 'aliasCallback'],
       ['bothSupplied', 'twoTails'],
       ['defaultAllowsExtra', 'defaultTail'],
+      ['namedArray', 'arrayTail'],
       ['namedLambda', 'callback'],
+      ['outsideAny', 'anyTail'],
       ['outsideLambda', 'callback'],
+      ['samLambda', 'samCallback'],
       ['validNamed', 'trailing'],
       ['validNoSpread', 'trailing'],
+    ]);
+  });
+
+  it('selects the applicable ordinary overload beside a vararg with a required named tail', () => {
+    const calls = getRelationships(fixture(), 'CALLS')
+      .filter(({ target }) => target === 'choose' || target === 'pick')
+      .map(({ source, target, targetFilePath }) => [source, target, targetFilePath])
+      .sort(compareStringTuples);
+    expect(calls).toEqual([
+      ['fromOrdinaryNamed', 'pick', 'src/main/kotlin/p/Overloads.kt'],
+      ['fromThirdFile', 'pick', 'src/main/kotlin/p/Ordinary.kt'],
+      ['fromVarargFile', 'pick', 'src/main/kotlin/p/Ordinary.kt'],
+      ['localChoice', 'choose', 'src/main/kotlin/p/Overloads.kt'],
+      ['namedOnly', 'pick', 'src/main/kotlin/p/Overloads.kt'],
+      ['sameFileOnly', 'choose', 'src/main/kotlin/p/Overloads.kt'],
+      ['siblingChoice', 'choose', 'src/main/kotlin/p/Overloads.kt'],
     ]);
   });
 
