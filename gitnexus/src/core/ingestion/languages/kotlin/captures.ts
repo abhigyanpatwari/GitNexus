@@ -1,3 +1,4 @@
+import { captureLambdaType, setKotlinLambdaFacts, type KotlinLambdaFacts } from './lambda-types.js';
 import {
   collectKotlinClassifier,
   setKotlinClassifierEntries,
@@ -37,7 +38,11 @@ import {
   setKotlinSpringNonHttpHandlerFacts,
   setKotlinSpringConfigConsumerFacts,
 } from './capture-side-channel.js';
-import { captureKotlinPackageFact } from './package-facts.js';
+import {
+  captureKotlinPackageFact,
+  declarationPosition,
+  declarationVisibility,
+} from './package-facts.js';
 import type { JvmFunctionVisibility } from '../jvm/source-visibility.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeLombokAccessorCaptures } from './lombok-synthesizer.js';
@@ -169,6 +174,7 @@ export function emitKotlinScopeCaptures(
   const springDynamicLookupFacts: SpringDynamicLookupFact[] = [];
   const springMessageProducerFacts: SpringMessageProducerFact[] = [];
   const classifiers: KotlinClassifierEntry[] = [];
+  const lambdaFacts: KotlinLambdaFacts = { declarations: [], tails: [] };
   const packageFunctions: [string, JvmFunctionVisibility][] = [];
   const springMemberCallNodeIds = new Set<number>();
   const returnTypes = collectKotlinReturnTypeTexts(tree.rootNode);
@@ -227,6 +233,11 @@ export function emitKotlinScopeCaptures(
       );
     }
 
+    captureLambdaType(
+      lambdaFacts,
+      groupedNodes['@declaration.interface'] ?? groupedNodes['@declaration.type_alias'],
+      grouped['@declaration.name']?.range,
+    );
     collectKotlinClassifier(
       classifiers,
       groupedNodes['@declaration.class'] ?? groupedNodes['@declaration.interface'],
@@ -476,11 +487,11 @@ export function emitKotlinScopeCaptures(
         if (name !== undefined && nameRange !== undefined) {
           const visibility = packageFunctionVisibility(fnNode, name);
           if (visibility !== undefined) {
-            packageFunctions.push([`${nameRange.startLine}:${nameRange.startCol}`, visibility]);
+            packageFunctions.push([declarationPosition(nameRange), visibility]);
           }
         }
         const arity = computeKotlinArityMetadata(fnNode);
-        captureParameterBinding(grouped, fnNode, arity);
+        captureParameterBinding(grouped, fnNode, arity, lambdaFacts);
         if (arity.parameterCount !== undefined) {
           grouped['@declaration.parameter-count'] = syntheticCapture(
             '@declaration.parameter-count',
@@ -556,6 +567,7 @@ export function emitKotlinScopeCaptures(
     captureKotlinSpringConfigConsumerFacts(tree.rootNode, filePath),
   );
   setKotlinSpringMessageProducerFacts(filePath, springMessageProducerFacts);
+  setKotlinLambdaFacts(filePath, lambdaFacts);
   setKotlinClassifierEntries(filePath, classifiers);
   setKotlinPackageFunctions(filePath, packageFunctions);
   out.push(...synthesizeLombokAccessorCaptures(tree.rootNode));
@@ -575,12 +587,8 @@ function packageFunctionVisibility(
   let previous = name.previousSibling;
   while (previous?.isExtra) previous = previous.previousSibling;
   if (previous?.type === '.') return;
-  const modifiers = fnNode.namedChildren.find((child) => child.type === 'modifiers');
-  const visibility = modifiers?.namedChildren.find(
-    (child) => child.type === 'visibility_modifier',
-  )?.text;
-  if (visibility === 'private' || visibility === 'protected') return;
-  return visibility === 'internal' ? 'internal' : 'public';
+  const visibility = declarationVisibility(fnNode);
+  return visibility === 'private' ? undefined : visibility;
 }
 
 function isKotlinBeanCandidateClass(classNode: SyntaxNode): boolean {
@@ -1690,7 +1698,8 @@ function callArguments(callNode: SyntaxNode): SyntaxNode[] {
 function captureParameterBinding(
   grouped: Record<string, Capture>,
   fnNode: SyntaxNode,
-  { parameterNames, variadicParameter: parameter }: KotlinArityMetadata,
+  { parameterNames, variadicParameter: parameter, nominalTailType }: KotlinArityMetadata,
+  lambdaFacts: KotlinLambdaFacts,
 ): void {
   if (parameterNames) {
     grouped['@declaration.parameter-names'] = syntheticCapture(
@@ -1700,6 +1709,10 @@ function captureParameterBinding(
     );
   }
   if (!parameter) return;
+  const nameRange = grouped['@declaration.name']?.range;
+  if (nominalTailType && nameRange) {
+    lambdaFacts.tails.push([declarationPosition(nameRange), nominalTailType]);
+  }
   grouped['@declaration.variadic-index'] = syntheticCapture(
     '@declaration.variadic-index',
     fnNode,
