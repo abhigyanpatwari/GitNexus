@@ -814,6 +814,34 @@ describe.each(['js', 'ts'])('receiver allocations in .%s', (extension) => {
     ['compound', 'box.run += first; box.run();', []],
   ] as const;
 
+  const varCases = [
+    ['varLocal', 'var box={}; box.run=first; box.run(); box.run=last;', ['first']],
+    ['varBeforeInit', 'box?.run(); var box={}; box.run=last;', []],
+    ['varHoisted', 'var box; box={}; box.run=first; box.run(); box.run=last;', ['first']],
+    ['varBareRedeclare', 'var box={}; box.run=first; {var box;} box.run();', ['first']],
+    ['varNested', '{ let marker; var box={}; box.run=first; } box.run();', ['first']],
+    ['varReplaced', 'var box={}; box.run=first; box={}; box.run();', []],
+    ['varInterleaved', 'var box={}; box={}; box.run=first; { let x; var box={}; } box.run();', []],
+    ['varConditional', 'var box={}; box.run=first; if(flag){var box={};} box.run();', ['first']],
+    ['varLoopInit', 'for(var box={};flag;) {box.run(); box.run=first;}', ['first']],
+    ['varEachLoop', 'while(flag){var box={};box.run();box.run=first;}', []],
+    ['varBeforeLoopInit', 'while(flag){box?.run();var box={};box.run=first;}', ['first']],
+    [
+      'varSkippedLoopInit',
+      'while(flag){if(flag.use){var box={};}box?.run();box.run=first;}',
+      ['first'],
+    ],
+    ['varLoopHeader', 'while(box?.run()) {var box={}; box.run=first;}', ['first']],
+    [
+      'varStaticScopes',
+      'class A {static {var box={}; box.run=first;}} class B {static {var box={}; box.run=last; box.run();}}',
+      ['last'],
+    ],
+    ['varAfterLoop', 'while(flag){var box={};box.run=first;} box.run();', ['first']],
+    ['varAliased', 'var box={}; { var box=flag; } if(flag)box.run();box.run=last;', ['last']],
+    ['varShadow', 'var box={};box.run=first;{let box={};box.run=last;}box.run();', ['first']],
+  ] as const;
+
   beforeAll(async () => {
     repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-receiver-lifetime-'));
     const files: Record<string, string> = {
@@ -822,6 +850,10 @@ describe.each(['js', 'ts'])('receiver allocations in .%s', (extension) => {
     for (const [name, body] of cases) {
       files[name + '.' + extension] =
         `import { first, last } from './handlers'; export function ${name}(flag) { let box = {}; ${body} }`;
+    }
+    for (const [name, body] of varCases) {
+      files[name + '.' + extension] =
+        `import { first, last } from './handlers'; export function ${name}(flag) { ${body} }`;
     }
     files['same-file.' + extension] =
       `function localHandler(){} export function cleared() { let box={}; box.run=localHandler; box={}; box.run(); }`;
@@ -839,12 +871,15 @@ describe.each(['js', 'ts'])('receiver allocations in .%s', (extension) => {
     ).toEqual([]);
   });
 
-  it.each(cases)('%s calls only the reaching handlers', (name, _body, expected) => {
-    const handlers = calls.filter(
-      (edge) =>
-        edge.sourceFilePath === name + '.' + extension &&
-        edge.targetFilePath === 'handlers.' + extension,
-    );
-    expect(handlers.map((edge) => edge.target).sort()).toEqual(expected);
-  });
+  it.each([...cases, ...varCases])(
+    '%s calls only the reaching handlers',
+    (name, _body, expected) => {
+      const handlers = calls.filter(
+        (edge) =>
+          edge.sourceFilePath === name + '.' + extension &&
+          edge.targetFilePath === 'handlers.' + extension,
+      );
+      expect(handlers.map((edge) => edge.target).sort()).toEqual(expected);
+    },
+  );
 });
