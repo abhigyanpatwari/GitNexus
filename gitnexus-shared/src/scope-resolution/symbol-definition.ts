@@ -90,7 +90,7 @@ export interface SymbolDefinition {
     readonly name: string;
     /** A positional argument cannot bind any required parameter after the vararg. */
     readonly requiredAfter?: readonly string[];
-    /** The final required parameter that may receive a lambda outside the argument list. */
+    /** The final parameter that may receive a lambda outside the argument list. */
     readonly trailingLambdaName?: string;
   };
   /** Per-parameter type names for overload disambiguation (e.g. ['int', 'String']).
