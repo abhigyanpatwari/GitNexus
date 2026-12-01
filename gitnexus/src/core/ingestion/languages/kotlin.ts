@@ -9,8 +9,7 @@
 
 import { SupportedLanguages } from 'gitnexus-shared';
 import { kotlinRenameProvider } from './kotlin/rename.js';
-import { createClassExtractor } from '../class-extractors/generic.js';
-import { kotlinClassConfig } from '../class-extractors/configs/jvm.js';
+import { kotlinClassIdentity } from '../class-extractors/configs/jvm.js';
 import { defineLanguage } from '../language-provider.js';
 import { createLeadingDocDescriptionExtractor } from '../utils/ast-helpers.js';
 import { assertCloneable } from '../workers/clone-safety.js';
@@ -148,6 +147,11 @@ export const kotlinProvider = defineLanguage({
   rename: kotlinRenameProvider,
   id: SupportedLanguages.Kotlin,
   extensions: ['.kt', '.kts'],
+  readWorkspaceImports: (source) =>
+    Array.from(source.matchAll(/^[\t ]*import\s+([a-zA-Z]\w*(?:\.(?:\w+|\*))+)/gm), (match) => ({
+      name: match[1],
+      isStatic: false,
+    })),
   entryPointPatterns: [
     /^on(Create|Start|Resume|Pause|Stop|Destroy)$/,
     /^do[A-Z]/,
@@ -198,7 +202,8 @@ export const kotlinProvider = defineLanguage({
   fieldExtractor: createFieldExtractor(kotlinConfig),
   methodExtractor: createMethodExtractor(kotlinMethodConfig),
   variableExtractor: createVariableExtractor(kotlinVariableConfig),
-  classExtractor: createClassExtractor(kotlinClassConfig),
+  classExtractor: kotlinClassIdentity.classExtractor,
+  resolveContainerTypeOwner: kotlinClassIdentity.resolveContainerTypeOwner,
   builtInNames: BUILT_INS,
   externalReceiverNames: EXTERNAL_RECEIVER_NAMES,
   isExternalModuleSpecifier: isKotlinPlatformModule,

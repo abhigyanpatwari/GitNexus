@@ -2,12 +2,368 @@ name: Tests
 
 on:
   workflow_call:
+    inputs:
+      plan:
+        type: string
+        required: true
+    outputs:
+      package-counts:
+        description: Passed and skipped Linux package tests for the PR comment
+        value: ${{ jobs.coverage-merge.outputs.package-counts }}
 
 permissions:
   contents: read
 
 jobs:
+  compiler-conformance:
+    if: fromJSON(inputs.plan).run.conformance
+    name: ${{ matrix.label }} compiler conformance
+    strategy:
+      fail-fast: false
+      matrix:
+        include:
+          - { provider: java, label: Java }
+          - { provider: typescript, label: TypeScript }
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    env:
+      PROVIDER: ${{ matrix.provider }}
+      GITNEXUS_REQUIRE_FTS: '1'
+      GITNEXUS_REQUIRE_VECTOR: '1'
+      GITNEXUS_REQUIRE_ZIG: '1'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        if: matrix.provider == 'java'
+        with:
+          distribution: temurin
+          java-version: '21'
+      - name: Enable source maps for conformance coverage
+        working-directory: gitnexus
+        run: |
+          jq '.compilerOptions.sourceMap = true' tsconfig.json > "$RUNNER_TEMP/conformance-tsconfig.json"
+          mv "$RUNNER_TEMP/conformance-tsconfig.json" tsconfig.json
+      # npm ci runs prepare, including the production build and shared-module rewrites.
+      - uses: ./.github/actions/setup-gitnexus
+      - name: Ensure FTS + VECTOR extensions installed
+        working-directory: gitnexus
+        run: node --import tsx scripts/ensure-fts.ts
+      - name: Compare fixture declarations with GitNexus
+        working-directory: gitnexus
+        env:
+          NODE_V8_COVERAGE: ${{ runner.temp }}/conformance-v8
+          GITNEXUS_BENCH: '1'
+          GITNEXUS_WORKER_READY_TIMEOUT_MS: '60000'
+        run: npm run "test:conformance:$PROVIDER"
+      - name: Report conformance coverage against TypeScript sources
+        working-directory: gitnexus
+        run: |
+          node node_modules/c8/bin/c8.js report --merge-async --temp-directory="$RUNNER_TEMP/conformance-v8" \
+            --exclude-after-remap --include='src/**/*.ts' --reporter=lcovonly --reports-dir=coverage/conformance
+          awk -v prefix="SF:src/core/ingestion/languages/$PROVIDER/" '
+               /^SF:/ { provider = index($0, prefix) == 1 }
+               provider && /^DA:[0-9]+,[1-9][0-9]*$/ { hit = 1 }
+               END { exit !hit }' coverage/conformance/lcov.info
+      - name: Upload compiler conformance LCOV
+        uses: ./.github/actions/upload-test-artifact
+        with:
+          name: ${{ matrix.provider }}-conformance-coverage
+          path: gitnexus/coverage/conformance/lcov.info
+
+  java-platform-conformance:
+    if: fromJSON(inputs.plan).release
+    name: Java platform conformance (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    timeout-minutes: 45
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [windows-latest, macos-latest]
+    env:
+      GITNEXUS_WORKER_READY_TIMEOUT_MS: '60000'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          persist-credentials: false
+      - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
+        with:
+          distribution: temurin
+          java-version: '21'
+      - uses: ./.github/actions/setup-gitnexus
+      - name: Ensure FTS and VECTOR extensions are available
+        working-directory: gitnexus
+        run: node --import tsx scripts/ensure-fts.ts
+      - name: Check persisted Java behavior and non-ASCII paths
+        working-directory: gitnexus
+        run: node tools/compiler-conformance/java/check-products.mjs --platform
+
+  benchmark-baseline:
+    if: fromJSON(inputs.plan).release
+    name: Select benchmark baseline
+    runs-on: ubuntu-latest
+    timeout-minutes: 10
+    permissions:
+      contents: read
+      actions: read
+    outputs:
+      sha: ${{ steps.select.outputs.result }}
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 0
+          sparse-checkout: .github/scripts
+          persist-credentials: false
+      - name: Find last measured main release
+        id: select
+        uses: actions/github-script@3a2844b7e9c422d3c10d287c895573f7108da1b3 # v9
+        with:
+          retries: 3
+          result-encoding: string
+          script: |
+            const { benchmarkBaseline } = require('./.github/scripts/benchmark-baseline.cjs')
+            return benchmarkBaseline({ github, repo: context.repo })
+
+  file-result-reuse-benchmark:
+    if: fromJSON(inputs.plan).release
+    needs: benchmark-baseline
+    name: parse cache / speed and memory (${{ matrix.corpus }})
+    runs-on: ubuntu-latest
+    # A noisy runner extends the comparison from 7 to at most 21 pairs. The
+    # real corpus takes about five minutes per pair, plus one warmup pair.
+    timeout-minutes: 150
+    strategy:
+      fail-fast: false
+      matrix:
+        corpus: [synthetic, real]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/setup-gitnexus
+        with:
+          build: 'true'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.benchmark-baseline.outputs.sha }}
+          path: baseline
+          persist-credentials: false
+      - name: Build baseline runtime
+        working-directory: baseline/gitnexus
+        run: npm ci
+      - name: Require parse-cache speed and memory improvements
+        working-directory: gitnexus
+        shell: bash
+        env:
+          CORPUS: ${{ matrix.corpus }}
+        run: |
+          corpus_args=()
+          if [[ "$CORPUS" == real ]]; then
+            corpus_args+=(--corpus "$GITHUB_WORKSPACE/baseline/gitnexus/src")
+          fi
+          node bench/file-result-reuse/benchmark.js --check \
+            --baseline-dist "$GITHUB_WORKSPACE/baseline/gitnexus/dist" \
+            --pairs 7 --max-pairs 21 --files 1024 --workers 2 \
+            --output "$RUNNER_TEMP/file-result-reuse/measure.json" \
+            "${corpus_args[@]}"
+      - name: Publish speed and memory summary
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f "$RUNNER_TEMP/file-result-reuse/measure.md" ]]; then
+            cat "$RUNNER_TEMP/file-result-reuse/measure.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Retain paired performance evidence
+        if: always()
+        uses: ./.github/actions/upload-test-artifact
+        with:
+          name: file-result-reuse-${{ matrix.corpus }}
+          path: ${{ runner.temp }}/file-result-reuse/
+          retention-days: 30
+
+  analyze-resume-benchmark:
+    if: fromJSON(inputs.plan).release
+    needs: benchmark-baseline
+    name: analyze / resumable performance (${{ matrix.resources }})
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    strategy:
+      fail-fast: false
+      matrix:
+        resources: [explicit, default]
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/setup-gitnexus
+        with:
+          build: 'true'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.benchmark-baseline.outputs.sha }}
+          path: baseline
+          persist-credentials: false
+      - name: Build baseline runtime
+        working-directory: baseline/gitnexus
+        run: |
+          npm ci
+          npm run build
+          npx tsx scripts/ensure-fts.ts
+      - name: Install candidate search extensions
+        working-directory: gitnexus
+        run: npx tsx scripts/ensure-fts.ts
+      - name: Profile fresh HTTP analysis separately from acceptance timings
+        if: matrix.resources == 'explicit'
+        working-directory: gitnexus
+        run: |
+          mkdir -p "$RUNNER_TEMP/analyze-profile"
+          node bench/analyze-resume/measure.mjs --cpu-profile --allow-dependency-changes \
+            --scenarios http-fresh --pairs 1 --warmups 0 \
+            --baseline "$GITHUB_WORKSPACE/baseline/gitnexus/dist/cli/index.js" \
+            --output "$RUNNER_TEMP/analyze-profile/results.json"
+      - name: Retain diagnostic CPU profiles before the full comparison
+        if: always() && matrix.resources == 'explicit'
+        uses: ./.github/actions/upload-test-artifact
+        with:
+          name: analyze-resume-cpu-profile-${{ matrix.resources }}
+          path: |
+            ${{ runner.temp }}/analyze-profile/**/*.cpuprofile
+            ${{ runner.temp }}/analyze-profile/**/*.json
+            ${{ runner.temp }}/analyze-profile/**/*.log
+          retention-days: 7
+      - name: Check paired analyze and resume performance
+        working-directory: gitnexus
+        shell: bash
+        env:
+          RESOURCE_PROFILE: ${{ matrix.resources }}
+        run: |
+          mkdir -p "$RUNNER_TEMP/analyze-resume"
+          resource_args=()
+          if [[ "$RESOURCE_PROFILE" == default ]]; then
+            resource_args+=(--default-resources)
+          fi
+          node bench/analyze-resume/measure.mjs --validate-gate
+          node bench/analyze-resume/measure.mjs --check --allow-dependency-changes \
+            --baseline "$GITHUB_WORKSPACE/baseline/gitnexus/dist/cli/index.js" \
+            --output "$RUNNER_TEMP/analyze-resume/results.json" \
+            "${resource_args[@]}" 2>&1 | tee "$RUNNER_TEMP/analyze-resume/run.log"
+      - name: Retain paired measurements and analyzer logs
+        if: always()
+        uses: ./.github/actions/upload-test-artifact
+        with:
+          name: analyze-resume-performance-${{ matrix.resources }}
+          path: |
+            ${{ runner.temp }}/analyze-resume/*.json
+            ${{ runner.temp }}/analyze-resume/*.log
+            ${{ runner.temp }}/analyze-resume/analyze-pairs-*/*/*.json
+            ${{ runner.temp }}/analyze-resume/analyze-pairs-*/*/*.log
+          retention-days: 30
+
+  lexical-lookup-benchmark:
+    if: fromJSON(inputs.plan).release
+    needs: benchmark-baseline
+    name: indexing / lexical lookup and cache interning
+    runs-on: ubuntu-latest
+    timeout-minutes: 60
+    permissions:
+      contents: read
+    env:
+      GITNEXUS_LEXICAL_BENCH_WORKERS: '2'
+      GITNEXUS_LEXICAL_BENCH_HEAP_MIB: '4096'
+      GITNEXUS_LEXICAL_BENCH_SCREEN: '0'
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/setup-gitnexus
+        with:
+          build: 'true'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.benchmark-baseline.outputs.sha }}
+          path: baseline
+          persist-credentials: false
+      - name: Build baseline runtime and install search extensions
+        working-directory: baseline/gitnexus
+        run: |
+          npm ci
+          npm run build
+          npx tsx scripts/ensure-fts.ts
+      - name: Install candidate search extensions
+        working-directory: gitnexus
+        run: npx tsx scripts/ensure-fts.ts
+      - name: Prepare identical source corpora
+        shell: bash
+        env:
+          BASE_SHA: ${{ needs.benchmark-baseline.outputs.sha }}
+        run: |
+          mkdir "$RUNNER_TEMP/lexical-lookup"
+          for variant in baseline candidate; do
+            corpus="$RUNNER_TEMP/lexical-lookup/corpus-$variant"
+            git clone --quiet --no-checkout --no-hardlinks "$GITHUB_WORKSPACE/baseline" "$corpus"
+            git -C "$corpus" sparse-checkout set gitnexus/src/core/ingestion gitnexus-shared/src/scope-resolution
+            git -C "$corpus" checkout --quiet --detach "$BASE_SHA"
+          done
+      - name: Compare lexical lookup semantics
+        run: node gitnexus/bench/lexical-lookup/differential.mjs "$GITHUB_WORKSPACE/baseline" "$GITHUB_WORKSPACE" | tee "$RUNNER_TEMP/lexical-lookup/differential.log"
+        shell: bash
+      - name: Measure separate processes
+        shell: bash
+        run: >-
+          node gitnexus/bench/lexical-lookup/measure.mjs
+          "$GITHUB_WORKSPACE/baseline" "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/lexical-lookup/corpus-baseline" "$RUNNER_TEMP/lexical-lookup/corpus-candidate"
+          "$RUNNER_TEMP/lexical-lookup/fresh" fresh 9
+          2>&1 | tee "$RUNNER_TEMP/lexical-lookup/fresh.log"
+      - name: Measure repeated processes
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: >-
+          node gitnexus/bench/lexical-lookup/measure.mjs
+          "$GITHUB_WORKSPACE/baseline" "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/lexical-lookup/corpus-baseline" "$RUNNER_TEMP/lexical-lookup/corpus-candidate"
+          "$RUNNER_TEMP/lexical-lookup/persistent" persistent 9
+          2>&1 | tee "$RUNNER_TEMP/lexical-lookup/persistent.log"
+      - name: Compare real cache shard interning
+        if: ${{ !cancelled() }}
+        shell: bash
+        run: >-
+          node --expose-gc --max-old-space-size=4096 gitnexus/bench/v8-sidecar/intern.mjs
+          "$GITHUB_WORKSPACE/baseline" "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/lexical-lookup/fresh/results.json"
+          "$RUNNER_TEMP/lexical-lookup/interner.json"
+          2>&1 | tee "$RUNNER_TEMP/lexical-lookup/interner.log"
+      - name: Enforce indexing and cache interning performance budget
+        if: ${{ !cancelled() }}
+        run: node gitnexus/bench/v8-sidecar/check.mjs "$RUNNER_TEMP/lexical-lookup"
+      - name: Publish indexing performance summary
+        if: always()
+        shell: bash
+        run: |
+          if [[ -f "$RUNNER_TEMP/lexical-lookup/report.md" ]]; then
+            cat "$RUNNER_TEMP/lexical-lookup/report.md" >> "$GITHUB_STEP_SUMMARY"
+          fi
+      - name: Retain lexical lookup measurements
+        if: always()
+        uses: ./.github/actions/upload-test-artifact
+        with:
+          name: lexical-lookup-performance
+          path: |
+            ${{ runner.temp }}/lexical-lookup/fresh/results.json
+            ${{ runner.temp }}/lexical-lookup/persistent/results.json
+            ${{ runner.temp }}/lexical-lookup/interner.json
+            ${{ runner.temp }}/lexical-lookup/report.json
+            ${{ runner.temp }}/lexical-lookup/report.md
+            ${{ runner.temp }}/lexical-lookup/*.log
+          retention-days: 30
+
   mcp-query-benchmark:
+    if: fromJSON(inputs.plan).release
+    needs: benchmark-baseline
     name: MCP query performance
     runs-on: ubuntu-latest
     timeout-minutes: 20
@@ -16,16 +372,12 @@ jobs:
         with:
           fetch-depth: 2
           persist-credentials: false
-      - name: Pin comparison revision
-        id: baseline
-        shell: bash
-        run: printf 'sha=%s\n' "$(git rev-parse HEAD^1)" >> "$GITHUB_OUTPUT"
       - uses: ./.github/actions/setup-gitnexus
         with:
           build: 'true'
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
-          ref: ${{ steps.baseline.outputs.sha }}
+          ref: ${{ needs.benchmark-baseline.outputs.sha }}
           path: baseline
           persist-credentials: false
       - name: Build baseline runtime
@@ -61,6 +413,7 @@ jobs:
           retention-days: 30
 
   tool-accuracy:
+    if: fromJSON(inputs.plan).release
     name: release / deterministic tool accuracy
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -97,6 +450,7 @@ jobs:
   # FTS self-installs per shard (test/helpers/fts-availability.ts), so sharding
   # the full suite across fresh runners is safe. Shard count: shard-plan.cov_total.
   tests:
+    if: fromJSON(inputs.plan).run.cli
     name: ubuntu / coverage ${{ matrix.shard }}/${{ needs.shard-plan.outputs.cov_total }}
     needs: shard-plan
     runs-on: ubuntu-latest
@@ -123,6 +477,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: ./.github/actions/setup-gitnexus
         with:
           build: 'true'
@@ -152,8 +507,9 @@ jobs:
         shell: bash
         env:
           SHARD: ${{ matrix.shard }}/${{ needs.shard-plan.outputs.cov_total }}
+          GITNEXUS_LANGUAGE_BOUNDARY_BASE: HEAD^1
         run: >-
-          npx vitest run
+          npm test --
           --shard="$SHARD"
           --reporter=default
           --reporter=blob
@@ -177,35 +533,76 @@ jobs:
   # Merge the sharded coverage blobs into one report and enforce the real
   # thresholds on the combined ('new') coverage — `vitest --mergeReports` re-runs
   # nothing, it just reduces the stored blobs. Also emits the merged
-  # test-results.json and runs the (unsharded) web + docker suites, so the
-  # `test-reports` artifact keeps the exact shape ci-report.yml consumes for its
-  # base-branch ('baseline') vs new coverage delta.
+  # test-results.json and runs the (unsharded) web + docker suites.
   coverage-merge:
+    permissions:
+      contents: read
+      actions: read
     name: ubuntu / coverage merge
-    needs: tests
+    outputs:
+      package-counts: ${{ steps.counts.outputs.counts }}
+    needs: [tests, compiler-conformance, shard-plan]
+    if: ${{ !cancelled() && (fromJSON(inputs.plan).coverage || fromJSON(inputs.plan).run.docker) }}
     runs-on: ubuntu-latest
-    timeout-minutes: 15
+    timeout-minutes: 17
     env:
       GITNEXUS_REQUIRE_FTS: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: ./.github/actions/setup-gitnexus
+          # Compare the tested PR merge tree with its actual base (first parent).
+          fetch-depth: 2
+      - name: Require selected CLI suites
+        env:
+          RUN_CLI: ${{ fromJSON(inputs.plan).run.cli }}
+          RUN_CONFORMANCE: ${{ fromJSON(inputs.plan).run.conformance }}
+          TESTS: ${{ needs.tests.result }}
+          CONFORMANCE: ${{ needs.compiler-conformance.result }}
+        run: |
+          if [[ "$RUN_CLI" == true && "$TESTS" != success ]]; then
+            echo "::error::CLI tests were selected and finished with $TESTS."
+            exit 1
+          fi
+          if [[ "$RUN_CONFORMANCE" == true && "$CONFORMANCE" != success ]]; then
+            echo "::error::Compiler conformance was selected and finished with $CONFORMANCE."
+            exit 1
+          fi
+      - name: Download verified PR package reports
+        if: contains(fromJSON(inputs.plan).reused, 'cli') || contains(fromJSON(inputs.plan).reused, 'web')
+        uses: ./.github/actions/download-test-artifact
         with:
-          build: 'true'
+          name: coverage-reports
+          path: ${{ runner.temp }}/pr-packages
+          run-id: ${{ fromJSON(inputs.plan).source }}
+      - name: Restore selected PR reports
+        if: contains(fromJSON(inputs.plan).reused, 'cli') || contains(fromJSON(inputs.plan).reused, 'web')
+        env:
+          CLI: ${{ contains(fromJSON(inputs.plan).reused, 'cli') }}
+          WEB: ${{ contains(fromJSON(inputs.plan).reused, 'web') }}
+        run: bash .github/scripts/copy-ci-reports.sh "$RUNNER_TEMP/pr-packages" . evidence
+      - uses: ./.github/actions/setup-gitnexus
+        id: setup
+        if: fromJSON(inputs.plan).run.cli || fromJSON(inputs.plan).run.web
+        with:
+          lifecycle-scripts: ${{ fromJSON(inputs.plan).run.cli && 'true' || 'false' }}
       - name: Download coverage blobs
+        if: fromJSON(inputs.plan).run.cli
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: coverage-blob-*
           path: gitnexus/.vitest/blob
           merge-multiple: true
       - name: Download frozen timing snapshot
+        # A release reusing CLI coverage carries forward its own trusted
+        # snapshot. Only a fresh CLI merge learns new coverage timings.
+        if: fromJSON(inputs.plan).run.cli || fromJSON(inputs.plan).release
         uses: ./.github/actions/download-test-artifact
         with:
           name: shard-timing-input
           path: gitnexus/.vitest/timings
       - name: Merge coverage + enforce thresholds
+        if: fromJSON(inputs.plan).run.cli
         run: >-
           npx vitest --mergeReports=.vitest/blob
           --reporter=default
@@ -213,12 +610,41 @@ jobs:
           --reporter=./scripts/shard-timings-reporter.ts
           --outputFile=test-results.json
           --coverage
-          --coverage.reporter=json-summary
-          --coverage.reporter=json
-          --coverage.reporter=text
+          --coverage.reporter=lcovonly
           --coverage.thresholds.autoUpdate=false
         working-directory: gitnexus
+      - name: Preserve Vitest CLI LCOV for changed-code coverage
+        if: ${{ !cancelled() && github.event_name == 'pull_request' && fromJSON(inputs.plan).run.conformance }}
+        # c8 remaps compiler runs differently from Vitest, so keep the original
+        # line and branch identities for the gate before appending c8 evidence.
+        run: install -D -m 644 gitnexus/coverage/lcov.info "$RUNNER_TEMP/lcov/gitnexus/coverage/vitest-lcov.info"
+      - name: Download Java conformance LCOV
+        id: java-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: java-conformance-coverage
+          path: ${{ runner.temp }}/java-conformance-coverage
+      - name: Download TypeScript conformance LCOV
+        id: typescript-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: typescript-conformance-coverage
+          path: ${{ runner.temp }}/typescript-conformance-coverage
+      - name: Add compiler conformance to the CLI LCOV report
+        id: conformance-lcov
+        if: ${{ !cancelled() && steps.java-lcov-download.outcome == 'success' && steps.typescript-lcov-download.outcome == 'success' }}
+        working-directory: gitnexus
+        run: |
+          test -s coverage/lcov.info
+          for provider in java typescript; do
+            report="$RUNNER_TEMP/$provider-conformance-coverage/lcov.info"
+            test -s "$report"
+            cat "$report" >> coverage/lcov.info
+          done
       - name: Upload learned coverage timings
+        if: fromJSON(inputs.plan).release
         uses: ./.github/actions/upload-test-artifact
         with:
           name: timings-coverage
@@ -226,29 +652,87 @@ jobs:
           include-hidden-files: true
       # gitnexus-shared already built by setup-gitnexus above
       - name: Install gitnexus-web dependencies
+        id: install-web
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.web && steps.setup.outcome == 'success' }}
         run: npm ci
         working-directory: gitnexus-web
       - name: Run gitnexus-web unit tests
+        if: ${{ !cancelled() && steps.install-web.outcome == 'success' }}
         run: >-
           npx vitest run
           --reporter=default
           --reporter=../gitnexus/scripts/execution-reporter.ts
           --includeTaskLocation
           --outputFile=web-test-results.json
+          --coverage
+          --coverage.reporter=lcovonly
         working-directory: gitnexus-web
+      - name: Require every web test to pass before merge
+        if: ${{ !fromJSON(inputs.plan).release && fromJSON(inputs.plan).run.web }}
+        working-directory: gitnexus
+        run: node --import tsx scripts/test-completeness.ts --web-only
+      - name: Set up the Docker image's Node version
+        if: fromJSON(inputs.plan).run.docker && !fromJSON(inputs.plan).run.cli && !fromJSON(inputs.plan).run.web
+        uses: actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1 # v7.1.0
+        with:
+          node-version: 22
+          package-manager-cache: false
       - name: Run docker-server integration tests
+        if: fromJSON(inputs.plan).run.docker
         run: node --test docker-server.test.mjs
+      - name: Stage selected package evidence
+        if: success() && fromJSON(inputs.plan).coverage
+        env:
+          CLI: ${{ contains(fromJSON(inputs.plan).packages, 'cli') }}
+          WEB: ${{ contains(fromJSON(inputs.plan).packages, 'web') }}
+        run: bash .github/scripts/copy-ci-reports.sh . "$RUNNER_TEMP/package-evidence" evidence
       - name: Upload test reports
-        if: always()
+        if: success() && fromJSON(inputs.plan).coverage
         uses: ./.github/actions/upload-test-artifact
         with:
           name: coverage-reports
-          path: |
-            gitnexus/coverage/coverage-summary.json
-            gitnexus/coverage/coverage-final.json
-            gitnexus/test-results.json
-            gitnexus-web/web-test-results.json
+          path: ${{ runner.temp }}/package-evidence/
+          include-hidden-files: true
           retention-days: 5
+      - name: Count PR package tests
+        id: counts
+        if: github.event_name == 'pull_request' && fromJSON(inputs.plan).coverage
+        run: |
+          counts=$(jq -sr '"\(map(.numPassedTests) | add) passed, \(map(.numPendingTests) | add) skipped"' \
+            "$RUNNER_TEMP"/package-evidence/*/*test-results.json)
+          echo "counts=$counts" >> "$GITHUB_OUTPUT"
+      # Vitest also writes LCOV when a threshold fails, so keep it for diagnosis.
+      - name: Stage LCOV reports
+        id: stage-lcov
+        if: >-
+          !cancelled() && github.event_name == 'pull_request' && fromJSON(inputs.plan).coverage
+        env:
+          CLI: ${{ contains(fromJSON(inputs.plan).packages, 'cli') }}
+          WEB: ${{ contains(fromJSON(inputs.plan).packages, 'web') }}
+        run: |
+          # Keep surviving reports even when another selected suite failed.
+          [[ -s gitnexus/coverage/lcov.info ]] || CLI=false
+          [[ -s gitnexus-web/coverage/lcov.info ]] || WEB=false
+          if [[ "$CLI" != true && "$WEB" != true ]]; then
+            echo "::error::No selected package produced an LCOV report."
+            exit 1
+          fi
+          bash .github/scripts/copy-ci-reports.sh . "$RUNNER_TEMP/lcov" lcov
+      - name: Upload LCOV reports
+        if: ${{ !cancelled() && steps.stage-lcov.outcome == 'success' }}
+        uses: ./.github/actions/upload-test-artifact
+        with:
+          name: lcov
+          path: ${{ runner.temp }}/lcov/
+      - name: Require 80% coverage on changed code
+        if: ${{ !cancelled() && steps.stage-lcov.outcome == 'success' }}
+        env:
+          CLI: ${{ contains(fromJSON(inputs.plan).packages, 'cli') }}
+          WEB: ${{ contains(fromJSON(inputs.plan).packages, 'web') }}
+          CLI_REPORT: ${{ fromJSON(inputs.plan).run.conformance && 'vitest-lcov.info' || 'lcov.info' }}
+        run: >-
+          node .github/scripts/changed-coverage.cjs
+          "$RUNNER_TEMP/lcov/gitnexus/coverage/$CLI_REPORT" "$RUNNER_TEMP/lcov/gitnexus-web/coverage/lcov.info"
 
   # Single source of truth for the platform-sensitive shard count. TOTAL below
   # generates both the shard index list (the matrix) and the /N denominator (job
@@ -256,6 +740,10 @@ jobs:
   # TOTAL alone. Restore timing history once: independent restores in each shard
   # could select different histories while another run publishes an update.
   shard-plan:
+    permissions:
+      contents: read
+      actions: read
+    if: fromJSON(inputs.plan).release || fromJSON(inputs.plan).run.cli
     runs-on: ubuntu-latest
     outputs:
       shards: ${{ steps.gen.outputs.shards }}
@@ -343,6 +831,7 @@ jobs:
   # See gitnexus/scripts/cross-platform-tests.ts for the file list and
   # rationale for each included test.
   cross-platform:
+    if: fromJSON(inputs.plan).release
     name: ${{ matrix.os }} (platform-sensitive) ${{ matrix.shard }}/${{ needs.shard-plan.outputs.total }}
     needs: shard-plan
     strategy:
@@ -383,6 +872,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
+          fetch-depth: 2
       - uses: ./.github/actions/setup-gitnexus
         with:
           build: 'true'
@@ -417,6 +907,7 @@ jobs:
         env:
           SHARD: ${{ matrix.shard }}/${{ needs.shard-plan.outputs.total }}
           GITNEXUS_TEST_REPORT: ${{ matrix.os }}-${{ matrix.shard }}.json
+          GITNEXUS_LANGUAGE_BOUNDARY_BASE: HEAD^1
         run: npx tsx scripts/run-cross-platform.ts --shard="$SHARD"
         working-directory: gitnexus
       - name: Upload platform execution report
@@ -479,7 +970,7 @@ jobs:
   # the planner; they never replace the baseline used by other PRs.
   save-shard-timings:
     needs: [coverage-merge, native-timings, test-completeness]
-    if: github.event_name == 'push' && github.ref == 'refs/heads/main'
+    if: github.event_name == 'workflow_dispatch' && github.ref == 'refs/heads/main'
     runs-on: ubuntu-latest
     timeout-minutes: 5
     steps:
@@ -495,14 +986,12 @@ jobs:
           path: .vitest/timings
           key: test-timings-v1-node22-vitest5-${{ github.run_id }}-${{ github.run_attempt }}
 
-  # Branch protection still requires these six names from the three-shard
-  # matrix. Keep them as aggregate gates as the real matrix grows: every native
-  # shard, the complete execution audit, and the scope measurements must pass.
-  # These jobs only verify dependency results; tests run in cross-platform above.
+  # Legacy three-shard check names summarize the release's native matrix.
+  # PR branch protection uses CI Gate and the selected-suite execution check.
   protected-platform-checks:
     name: ${{ matrix.os }} (platform-sensitive) ${{ matrix.check }}/3
     needs: [cross-platform, test-completeness, scope-resolution-benchmark]
-    if: always()
+    if: always() && fromJSON(inputs.plan).release
     permissions: {}
     strategy:
       fail-fast: false
@@ -519,7 +1008,6 @@ jobs:
           EXECUTION_RESULT: ${{ needs.test-completeness.result }}
           SCOPE_BENCH_RESULT: ${{ needs.scope-resolution-benchmark.result }}
         run: |
-          echo "Compatibility gate for the former three-shard check name."
           echo "All native shards: $NATIVE_RESULT"
           echo "Complete execution audit: $EXECUTION_RESULT"
           echo "Scope-resolution measurements: $SCOPE_BENCH_RESULT"
@@ -536,6 +1024,7 @@ jobs:
   #      check introspects source, not the shipped .node) fails on the platform
   #      it ships to.
   abi-assert:
+    if: fromJSON(inputs.plan).run.abi
     name: tree-sitter ABI (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -575,6 +1064,7 @@ jobs:
   # and skips the tarball reify step where the historical EPERM occurred.
   # Native Linux ARM64 also verifies the corrected bundled prebuilds (#3599).
   packaged-install-smoke:
+    if: fromJSON(inputs.plan).release
     name: packaged install smoke (${{ matrix.os }})
     strategy:
       fail-fast: false
@@ -803,6 +1293,7 @@ jobs:
   # `engines: ^22.18.0 || >=24.11.0`) so a regression fails here instead of
   # shipping to users on the minimum supported Node.
   node-floor-compat:
+    if: fromJSON(inputs.plan).release
     name: node floor compat (22.18)
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -823,6 +1314,7 @@ jobs:
           set -euo pipefail
           npm ci
           npm run build
+          node test/compat/watch-backend.mjs chokidar-v6
         working-directory: gitnexus
       # Switch to the engines-floor Node AFTER building — native deps built on
       # 22.x load across the whole 22.x ABI line, and nothing installs after this
@@ -837,6 +1329,7 @@ jobs:
           set -euo pipefail
           node --version
           node --version | grep -q '^v22\.18\.' || { echo "expected Node 22.18.x" >&2; exit 1; }
+          node test/compat/watch-backend.mjs chokidar
           for m in \
             core/embeddings/runtime-install \
             core/embeddings/onnxruntime-node-resolver \
@@ -850,10 +1343,62 @@ jobs:
           done
         working-directory: gitnexus
 
+  embedding-chunking-benchmark:
+    if: fromJSON(inputs.plan).release
+    needs: benchmark-baseline
+    name: embedding chunking benchmark
+    runs-on: ubuntu-latest
+    timeout-minutes: 30
+    permissions:
+      contents: read
+    steps:
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          fetch-depth: 2
+          persist-credentials: false
+      - uses: ./.github/actions/setup-gitnexus
+        with:
+          build: 'true'
+      - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        with:
+          ref: ${{ needs.benchmark-baseline.outputs.sha }}
+          path: baseline
+          persist-credentials: false
+      - name: Build baseline runtime
+        working-directory: baseline/gitnexus
+        run: |
+          npm ci
+          npm run build
+      - name: Install local embedding runtime
+        working-directory: gitnexus
+        env:
+          GITNEXUS_EMBEDDING_RUNTIME_DIR: ${{ runner.temp }}/embedding-chunking-runtime
+        run: node dist/cli/index.js embeddings install
+      - name: Measure paired embedding chunking
+        working-directory: gitnexus
+        shell: bash
+        env:
+          GITNEXUS_EMBEDDING_RUNTIME_DIR: ${{ runner.temp }}/embedding-chunking-runtime
+        run: >-
+          node --expose-gc bench/embedding-chunking/measure.mjs
+          "$GITHUB_WORKSPACE/baseline" "$GITHUB_WORKSPACE"
+          "$RUNNER_TEMP/embedding-chunking.json" --source
+          2>&1 | tee "$RUNNER_TEMP/embedding-chunking.log"
+      - name: Retain embedding chunking measurements
+        if: always()
+        uses: ./.github/actions/upload-test-artifact
+        with:
+          name: embedding-chunking-performance
+          path: |
+            ${{ runner.temp }}/embedding-chunking.json
+            ${{ runner.temp }}/embedding-chunking.log
+          retention-days: 30
+
   # Native embedding replacement measures real COPY, writes and cold reopens.
   # Keep it outside the 25-minute language benchmark job: four trials at each
   # size take several minutes even on the development baseline machine.
   embedding-identity-benchmark:
+    if: fromJSON(inputs.plan).release
     name: embedding identity persistence benchmark
     runs-on: ubuntu-latest
     timeout-minutes: 30
@@ -882,10 +1427,13 @@ jobs:
   # Every opt-in suite is discovered by run-benchmarks.ts. A failing worker
   # benchmark is a failure to investigate, never a reason to omit that suite.
   benchmarks:
+    if: fromJSON(inputs.plan).release
     name: benchmarks (GITNEXUS_BENCH)
     runs-on: ubuntu-latest
-    # The callable size matrix runs 63 full analyses and 18 heap probes.
-    timeout-minutes: 30
+    # The serial guards alone can take 27 minutes on a slower runner. Leave
+    # time for the pipeline suites to finish and upload their receipt;
+    # individual benchmark performance budgets remain enforced by --check.
+    timeout-minutes: 45
     steps:
       # persist-credentials: false — this job only runs npm + vitest benchmarks
       # and never pushes; the default-persisted token in .git/config would be at
@@ -940,6 +1488,17 @@ jobs:
         run: node --import tsx bench/trpc-route-extractor/measure.mjs --check
         working-directory: gitnexus
 
+      - name: Ruby bare-read correctness + scaling guards (#3880)
+        if: ${{ !cancelled() }}
+        # NOT build-free: parses through the dist parse worker (the setup action
+        # above builds). Pins bare parameter reads in nested blocks and heredoc
+        # bodies (and the opener rule's kept call), and checks capture and
+        # resolution scaling as methods (4x), block depth (16x, 4 -> 64),
+        # heredocs per opener line or reads per heredoc body (4x) grow.
+        # Budgets: see baseline.json.
+        run: node --import tsx bench/ruby-bare-reads/measure.mjs --check
+        working-directory: gitnexus
+
       - name: Go route-fact correctness and linear scaling (#3750)
         if: ${{ !cancelled() }}
         run: node --expose-gc --import tsx bench/go-route-facts/measure.js --check --output go-route-facts.json
@@ -966,6 +1525,16 @@ jobs:
         # (fingerprint) and stays linear (scaling < 1.5) for go/csharp/rust/php/
         # ruby/cobol. Catches an O(n^2) re-regression without the worker pool.
         run: node --import tsx bench/scope-capture/measure.mjs --check
+        working-directory: gitnexus
+
+      - name: Dart accessor-scope correctness + scaling guards (#3904)
+        if: ${{ !cancelled() }}
+        # NOT build-free: parses through the dist parse worker (the setup action
+        # above builds). Pins getter, setter and redeclared-parameter edges and
+        # checks capture and resolution scaling as classes (one per file),
+        # functions, accessors per class or parameters per function grow 4x.
+        # Budgets: baseline.json (all 1.5).
+        run: node --import tsx bench/dart-accessor-scopes/measure.mjs --check
         working-directory: gitnexus
 
       - name: Rename output construction scaling guard
@@ -1069,14 +1638,10 @@ jobs:
         run: node --import tsx bench/swift-package-imports/measure.mjs --check
         working-directory: gitnexus
 
-      - name: MCP tools/list countRepos vs listRepos guards (#3259, #3184)
+      - name: MCP discovery and tools/list vs Git freshness (#3259, #3979)
         if: ${{ !cancelled() }}
-        # Build-free: exact registry cardinality + tool-roster + schema-flag
-        # floors, then ratio timing only (countRepos/listRepos and
-        # listTools/listRepos). No millisecond ceiling — this repo has
-        # already been bitten by a fixed ms budget. Isolated GITNEXUS_HOME;
-        # fixture is N real git repos so listRepos pays rev-list. See
-        # bench/mcp-tools-list/measure.mjs.
+        # Compare validated counting, listing and tools/list to a full fixture
+        # freshness check. The benchmark also checks the roster and schema.
         run: node --import tsx bench/mcp-tools-list/measure.mjs --check
         working-directory: gitnexus
 
@@ -1087,6 +1652,15 @@ jobs:
         # independent of corpus size. Rationale and history: see the header of
         # bench/cpp-qualified-ns/measure.mjs.
         run: node --import tsx bench/cpp-qualified-ns/measure.mjs --check
+        working-directory: gitnexus
+
+      - name: Group manifest-link matching guards (#1188)
+        if: ${{ !cancelled() }}
+        # Build-free: a group.yaml link's consumer may only match providers in
+        # the repo the link names. Fingerprints every cross-link and unmatched
+        # contract of the matching stage and guards that its cost stays linear
+        # in the number of links. See bench/group-link-matching/measure.mjs.
+        run: node --import tsx bench/group-link-matching/measure.mjs --check
         working-directory: gitnexus
 
       - name: Import-target resolution guards (every registered language, #2877–#2909, PR #2911)
@@ -1199,11 +1773,31 @@ jobs:
         run: node --import tsx bench/kotlin-import-target/measure.mjs --check
         working-directory: gitnexus
 
+      - name: Ruby block-parameter stop correctness + scaling guards (#3905)
+        if: ${{ !cancelled() }}
+        # NOT build-free: parses through the dist parse worker (the setup action
+        # above builds). Pins every method's CALLS edges when blocks rebind a
+        # typed local, side by side or nested, and checks capture and resolution
+        # scaling as methods (4x), blocks per method (16x) or nesting depth (4x)
+        # grow. Budgets: see baseline.json.
+        run: node --import tsx bench/ruby-block-param-stop/measure.mjs --check
+        working-directory: gitnexus
+
       - name: Ruby gem-boundary correctness + scaling guards (#3096)
         if: ${{ !cancelled() }}
         # Includes real manifest loading; checks scoped resolution and scaling
         # as sibling projects or declared gem counts grow independently.
         run: node --import tsx bench/ruby-gem-resolution/measure.mjs --check
+        working-directory: gitnexus
+
+      - name: Dart deferred-import correctness + scaling guards (#3882)
+        if: ${{ !cancelled() }}
+        # NOT build-free: parses through the dist parse worker (the setup action
+        # above builds). Pins the graph `deferred as p` produces, which must
+        # equal the `as p` control, and checks capture and resolution scaling as
+        # deferred prefixes or uses per prefix grow 4x. Budgets and the measured
+        # pre-existing resolution term: see baseline.json.
+        run: node --import tsx bench/dart-deferred-imports/measure.mjs --check
         working-directory: gitnexus
 
       - name: Receiver-resolution drop guards
@@ -1230,6 +1824,49 @@ jobs:
         # rebaseline path demands the movement be explained. No separate
         # drop-ratchet gate is needed on top of this.
         run: node --import tsx bench/receiver-resolution/measure.mjs --check
+        working-directory: gitnexus
+
+      - name: Dart closure-binder correctness + scaling guards (#3903)
+        if: ${{ !cancelled() }}
+        # NOT build-free: parses through the dist parse worker (the setup action
+        # above builds). Pins every function's CALLS edges when closures rebind a
+        # receiver name, side by side or nested, and checks capture and resolution
+        # scaling against input/output growth across geometric 16x function,
+        # closure and depth sweeps. Deterministic AST and Map visit guards
+        # also reject cheap quadratic scans.
+        # Use the full sampling profile: the short profile's maximum-of-pairs
+        # timing statistic is noisy even on the base. Work/timing budgets stay
+        # unchanged; accuracy and RSS cells run in fresh processes.
+        run: node --import tsx bench/dart-closure-binders/measure.mjs --full --check
+        working-directory: gitnexus
+
+      - name: HTTP route symbol time / memory / work scaling (#3929)
+        if: ${{ !cancelled() }}
+        run: node --expose-gc --import tsx bench/http-route-symbols/measure.mjs --check --output http-route-symbols.json
+        working-directory: gitnexus
+
+      - name: Upload HTTP route symbol measurements
+        if: always()
+        uses: ./.github/actions/upload-test-artifact
+        with:
+          name: http-route-symbols-benchmark
+          path: gitnexus/http-route-symbols.json
+          retention-days: 5
+
+      - name: Ownership-reconciliation correctness + scaling guards
+        if: ${{ !cancelled() }}
+        # Build-free: extracts the corpus with the TypeScript scope extractor on
+        # the main thread. Pins what reconcileOwnership registers (exact cells and
+        # fingerprints), including empty ownerless buckets, checks
+        # its time scaling as the file count grows 4x (budget 1.5), and counts the
+        # registry entries the pass reads: they must grow with the defs, not with
+        # defs x shared-bucket size (budget 1.1).
+        run: node --import tsx bench/ownership-reconcile/measure.mjs --check
+        working-directory: gitnexus
+
+      - name: Scope capture and binding work guards (#3915)
+        if: ${{ !cancelled() }}
+        run: node --import tsx bench/scope-processing/measure.mjs --check
         working-directory: gitnexus
 
       - name: Scope-emission guards (#2699)
@@ -1339,6 +1976,7 @@ jobs:
   # Fresh-process measurements have their own runner and time budget so they
   # neither contend with nor consume the existing benchmark gate's allowance.
   scope-resolution-benchmark:
+    if: fromJSON(inputs.plan).release
     name: scope resolution time / memory (all languages)
     runs-on: ubuntu-latest
     timeout-minutes: 45
@@ -1359,14 +1997,36 @@ jobs:
         shell: bash
         run: node --expose-gc --import tsx bench/scope-resolution/call-signature-memory.mts 500000 --check | tee scope-resolution-call-signature-memory.json
         working-directory: gitnexus
+      - name: Check import-emission memory and output baseline
+        run: node bench/import-emission/measure.mjs --check --output import-emission/measure.json
+        working-directory: gitnexus
       - name: Measure dense Java and check its graph baseline
         shell: bash
         env:
           GITNEXUS_DEBUG_HEAP: '1'
         run: node --import tsx bench/scope-resolution/dense-java.mts 300 20 10 --check 2>&1 | tee scope-resolution-dense-java.log
         working-directory: gitnexus
+      - name: Check Java on-demand import storage and its graph baseline
+        shell: bash
+        run: node --expose-gc --import tsx bench/scope-resolution/wildcard-java.mts 700 700 --check 2>&1 | tee scope-resolution-wildcard-java.log
+        working-directory: gitnexus
+      - name: Check Java on-demand import storage while re-export closures are built
+        shell: bash
+        run: node --expose-gc --max-old-space-size=180 --import tsx bench/scope-resolution/wildcard-java.mts 700 700 --closure --check 2>&1 | tee scope-resolution-wildcard-java-closure.log
+        working-directory: gitnexus
       - name: Check Java overload and ingestion scaling
         run: node bench/java-overload-resolution/measure.js --check --output java-overload-resolution-benchmark.json
+        working-directory: gitnexus
+      # Exact-target, capture and graph fingerprints plus normalized growth
+      # budgets (no absolute milliseconds); about one minute locally.
+      - name: Check Java ingestion correctness and scaling baseline
+        run: node bench/java-ingestion/measure.mjs --check --output java-ingestion-benchmark.json
+        working-directory: gitnexus
+      - name: Check TypeScript ingestion targets and scaling
+        run: node bench/typescript-ingestion/measure.mjs --check
+        working-directory: gitnexus
+      - name: Check TypeScript property dispatch targets and fan-out
+        run: node bench/typescript-property-dispatch/measure.mjs --check
         working-directory: gitnexus
       - name: Upload scope-resolution measurements
         if: always()
@@ -1376,13 +2036,18 @@ jobs:
           path: |
             gitnexus/scope-resolution-benchmark.json
             gitnexus/scope-resolution-call-signature-memory.json
+            gitnexus/import-emission/measure.json
             gitnexus/scope-resolution-dense-java.log
+            gitnexus/scope-resolution-wildcard-java.log
+            gitnexus/scope-resolution-wildcard-java-closure.log
             gitnexus/java-overload-resolution-benchmark.json
+            gitnexus/java-ingestion-benchmark.json
           retention-days: 5
 
   # Locked eval suite. setup-uv and uv itself are immutable so CI exercises
   # exactly the dependency graph developers run from eval/uv.lock.
   eval-tests:
+    if: fromJSON(inputs.plan).run.eval
     name: eval / locked pytest
     runs-on: ubuntu-latest
     timeout-minutes: 15
@@ -1391,7 +2056,8 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@18d369b23da25a81e9458561248e1aafff6a70fa # v10.3.1
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
+        id: uv
         with:
           version: '0.11.23'
           python-version: '3.13'
@@ -1407,16 +2073,19 @@ jobs:
           path: eval/pytest-locked.xml
           retention-days: 5
       - uses: ./.github/actions/setup-gitnexus
+        id: setup
+        if: ${{ !cancelled() && steps.uv.outcome == 'success' }}
         with:
           build: 'true'
       - name: Exercise real workflow evidence preflight
-        if: ${{ !cancelled() }}
+        id: preflight
+        if: ${{ !cancelled() && steps.setup.outcome == 'success' }}
         run: >-
           npx vitest run test/unit/skill-evolution-workflow.test.ts
           --reporter=default --reporter=./scripts/execution-reporter.ts --outputFile=preflight.json
         working-directory: gitnexus
       - name: Upload preflight execution report
-        if: always()
+        if: ${{ !cancelled() && (steps.preflight.outcome == 'success' || steps.preflight.outcome == 'failure') }}
         uses: ./.github/actions/upload-test-artifact
         with:
           name: execution-preflight
@@ -1424,12 +2093,17 @@ jobs:
           retention-days: 5
 
   test-completeness:
+    permissions:
+      contents: read
+      actions: read
     name: every test executed
     needs:
       [
         shard-plan,
         coverage-merge,
+        abi-assert,
         cross-platform,
+        java-platform-conformance,
         benchmarks,
         eval-tests,
         eval-containment-linux,
@@ -1439,22 +2113,66 @@ jobs:
     runs-on: ubuntu-latest
     timeout-minutes: 10
     steps:
+      - name: Require every selected PR suite to pass
+        if: github.event_name == 'pull_request'
+        env:
+          COVERAGE: ${{ needs.coverage-merge.result }}
+          RUN_COVERAGE: ${{ fromJSON(inputs.plan).coverage || fromJSON(inputs.plan).run.docker }}
+          EVAL: ${{ needs.eval-tests.result }}
+          ABI: ${{ needs.abi-assert.result }}
+          RUN_EVAL: ${{ fromJSON(inputs.plan).run.eval }}
+          RUN_ABI: ${{ fromJSON(inputs.plan).run.abi }}
+        run: |
+          check_result() {
+            local suite=$1 selected=$2 result=$3 expected=skipped
+            if [[ "$selected" == true ]]; then expected=success; fi
+            if [[ "$result" != "$expected" ]]; then
+              echo "::error::$suite finished with $result (expected $expected)."
+              return 1
+            fi
+          }
+          check_result "Coverage" "$RUN_COVERAGE" "$COVERAGE"
+          check_result "Locked pytest" "$RUN_EVAL" "$EVAL"
+          check_result "Tree-sitter ABI" "$RUN_ABI" "$ABI"
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
+        if: fromJSON(inputs.plan).release
         with:
           persist-credentials: false
       - uses: ./.github/actions/setup-gitnexus
-      - name: Download coverage and web reports
+        if: fromJSON(inputs.plan).release
+      - name: Download CLI and web execution reports
+        if: fromJSON(inputs.plan).release
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           name: coverage-reports
       - name: Download all execution receipts
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && fromJSON(inputs.plan).release }}
         uses: actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333 # v8
         with:
           pattern: execution-*
           path: execution-reports
           merge-multiple: true
+      - name: Download verified PR pytest receipt
+        if: contains(fromJSON(inputs.plan).reused, 'eval')
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: execution-pytest-locked
+          path: ${{ runner.temp }}/pr-pytest
+          run-id: ${{ fromJSON(inputs.plan).source }}
+      - name: Download verified PR preflight receipt
+        if: contains(fromJSON(inputs.plan).reused, 'eval')
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: execution-preflight
+          path: ${{ runner.temp }}/pr-preflight
+          run-id: ${{ fromJSON(inputs.plan).source }}
+      - name: Include PR receipts in release audit
+        if: contains(fromJSON(inputs.plan).reused, 'eval')
+        run: |
+          cp "$RUNNER_TEMP/pr-pytest/pytest-locked.xml" execution-reports/
+          cp "$RUNNER_TEMP/pr-preflight/preflight.json" execution-reports/
       - name: Require a real pass for every collected test
+        if: fromJSON(inputs.plan).release
         env:
           PLATFORM_SHARDS: ${{ needs.shard-plan.outputs.total }}
         run: |
@@ -1462,35 +2180,32 @@ jobs:
           cd gitnexus
           node --import tsx scripts/test-completeness.ts ../execution-reports test-results.json "$PLATFORM_SHARDS"
       - name: Require a real pass for every pytest case
-        if: ${{ !cancelled() }}
+        if: ${{ !cancelled() && fromJSON(inputs.plan).release }}
         run: python3 eval/check_test_execution.py execution-reports eval/pytest-results.json
       - name: Upload complete test reports
-        if: always()
+        if: always() && fromJSON(inputs.plan).release
         uses: ./.github/actions/upload-test-artifact
         with:
           name: test-reports
           path: |
-            gitnexus/coverage/coverage-summary.json
-            gitnexus/coverage/coverage-final.json
             gitnexus/test-results.json
             gitnexus-web/web-test-results.json
             eval/pytest-results.json
           retention-days: 5
 
-  # Native Linux ownership and Bubblewrap boundary. The environment flag makes
-  # the real namespace test mandatory; a missing/blocked bwrap is a failure.
+  # All three native hosts run the paired proposal evaluator. Jammy also
+  # exercises the historical nested Bash method on a compatible stock kernel.
   eval-containment-linux:
-    name: eval / containment (ubuntu)
-    runs-on: ubuntu-latest
-    timeout-minutes: 20
+    if: fromJSON(inputs.plan).release
+    name: eval / containment (${{ matrix.os }})
+    runs-on: ${{ matrix.os }}
+    strategy:
+      fail-fast: false
+      matrix:
+        os: [ubuntu-22.04, ubuntu-24.04, ubuntu-26.04]
+    timeout-minutes: 40
     env:
-      GITNEXUS_REQUIRE_BWRAP_CANARY: '1'
-      # This job installs bubblewrap, the pinned runtime and a built GitNexus,
-      # so the offline sweep runs here with nothing provisioning-stubbed: real
-      # containment, real mounts, real graph. A missing piece fails the job
-      # rather than silently falling back to the stubbed path.
-      GITNEXUS_REQUIRE_FULL_SWEEP: '1'
-      GITNEXUS_REQUIRE_CLAUDE_CANARY: '1'
+      GITNEXUS_REQUIRE_PROPOSAL_CANARY: '1'
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -1504,7 +2219,7 @@ jobs:
           cache-dependency-path: |
             gitnexus/package-lock.json
             gitnexus-shared/package-lock.json
-      - uses: astral-sh/setup-uv@18d369b23da25a81e9458561248e1aafff6a70fa # v10.3.1
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: '0.11.23'
           python-version: '3.13'
@@ -1515,10 +2230,6 @@ jobs:
           set -euo pipefail
           sudo apt-get update
           sudo apt-get install --yes --no-install-recommends bubblewrap ripgrep socat
-          apparmor_userns=/proc/sys/kernel/apparmor_restrict_unprivileged_userns
-          if [[ -r "${apparmor_userns}" ]] && [[ "$(<"${apparmor_userns}")" == '1' ]]; then
-            sudo sysctl -w kernel.apparmor_restrict_unprivileged_userns=0
-          fi
           canary_runtime="${RUNNER_TEMP}/claude-canary"
           install -d -m 0700 "${canary_runtime}"
           install -m 0600 \
@@ -1537,11 +2248,39 @@ jobs:
             "${canary_runtime}/node_modules/@anthropic-ai/claude-code/package.json"
           test "$("${canary_runtime}/node_modules/@anthropic-ai/claude-code-linux-x64/claude" --version)" = \
             '2.1.214 (Claude Code)'
+      - name: Probe the host's native sandbox capabilities
+        working-directory: eval
+        env:
+          IMAGE: ${{ matrix.os }}
+          CLAUDE_CANARY_BIN: ${{ runner.temp }}/claude-canary/node_modules/@anthropic-ai/claude-code-linux-x64/claude
+        run: |
+          uv run --locked --extra dev python - <<'PY'
+          import os
+          from pathlib import Path
+          from workflow_bench.release_preflight import legacy_sandbox_support
+
+          outer, bash = legacy_sandbox_support(Path(os.environ["CLAUDE_CANARY_BIN"]))
+          image = os.environ["IMAGE"]
+          print(f"{image}: Bubblewrap={outer}, nested Claude Bash={bash}", flush=True)
+          if image == "ubuntu-22.04" and not bash:
+              raise SystemExit("the legacy Bash compatibility run is mandatory on Jammy")
+          if image == "ubuntu-26.04" and not outer:
+              raise SystemExit("the native Bubblewrap run is mandatory on Resolute")
+          with open(os.environ["GITHUB_ENV"], "a", encoding="utf-8") as env:
+              print(f"GITNEXUS_REQUIRE_BWRAP_CANARY={int(outer)}", file=env)
+              print(f"GITNEXUS_REQUIRE_FULL_SWEEP={int(outer)}", file=env)
+              print(f"GITNEXUS_REQUIRE_CLAUDE_CANARY={int(bash)}", file=env)
+          PY
       - name: Install and build pinned GitNexus runtime
         run: |
           npm ci
           npm run build
         working-directory: gitnexus
+      - name: Verify hook subprocess cleanup
+        working-directory: gitnexus
+        run: >-
+          npm test -- test/unit/hooks.test.ts test/unit/factory-plugin.test.ts
+          -t 'SIGKILLed hook leaves no .*grandchild'
       # Release evaluation grades tasks with dependencies built at the pinned
       # task commit; prove the hidden oracles against that same toolchain.
       - name: Build the pinned task toolchain that grades release evaluation
@@ -1555,6 +2294,7 @@ jobs:
             --repo "${RUNNER_TEMP}/tasks-base"
       - name: Prove process-tree and sandbox containment
         env:
+          JUNIT_REPORT: pytest-${{ matrix.os }}.xml
           CLAUDE_CANARY_BIN: ${{ runner.temp }}/claude-canary/node_modules/@anthropic-ai/claude-code-linux-x64/claude
           GITNEXUS_ORACLE_TASK_DEPENDENCIES: ${{ runner.temp }}/tasks-base
         run: >-
@@ -1568,24 +2308,26 @@ jobs:
           tests/test_mock_provider.py
           tests/test_mcp_tool_loading.py
           tests/test_release_evaluation_smoke.py
+          tests/test_proposal_evaluation.py
           tests/test_release_controls.py
           tests/test_evolve.py::test_outer_runner_pid_namespace_kills_setsid_descendant
           tests/test_oracle_assets.py::test_hidden_vitest_config_executes_sibling_oracle_against_candidate_checkout
           tests/test_oracle_assets.py::test_shipped_oracles_reject_task_base_and_accept_reference_fixes
           tests/test_oracle_assets.py::test_in_flight_retry_oracle_rejects_startup_only_repairs
-          -q --junitxml=pytest-ubuntu.xml
+          -q --junitxml="$JUNIT_REPORT"
         working-directory: eval
       - name: Upload pytest execution report
         if: always()
         uses: ./.github/actions/upload-test-artifact
         with:
-          name: execution-pytest-ubuntu
-          path: eval/pytest-ubuntu.xml
+          name: execution-pytest-${{ matrix.os }}
+          path: eval/pytest-${{ matrix.os }}.xml
           retention-days: 5
 
   # Native Windows Job Object canary. POSIX-only tests skip by platform, while
   # the grandchild delayed-write test must execute and pass on this runner.
   eval-containment-windows:
+    if: fromJSON(inputs.plan).release
     name: eval / containment (windows)
     runs-on: windows-latest
     timeout-minutes: 15
@@ -1593,7 +2335,7 @@ jobs:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
           persist-credentials: false
-      - uses: astral-sh/setup-uv@18d369b23da25a81e9458561248e1aafff6a70fa # v10.3.1
+      - uses: astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2 # v10.3.3
         with:
           version: '0.11.23'
           python-version: '3.13'

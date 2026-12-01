@@ -13,8 +13,14 @@ vi.mock('../../src/mcp/local/local-backend.js', () => ({
   },
 }));
 
+// output() writes a byte buffer from an offset until every byte lands (#3947).
+// Record the text each call carries and report it fully written, so the
+// assertions below can match on strings.
 vi.mock('node:fs', () => ({
-  writeSync: writeSyncMock,
+  writeSync: (fd: number, bytes: Buffer, offset = 0) => {
+    writeSyncMock(fd, bytes.subarray(offset).toString('utf8'));
+    return bytes.length - offset;
+  },
 }));
 
 describe('direct CLI tool commands', () => {
@@ -297,6 +303,22 @@ describe('direct CLI tool commands', () => {
       repo: 'gitnexus',
     });
     expect(writeSyncMock).toHaveBeenCalledWith(1, expect.stringContaining('Risk level: low'));
+  });
+
+  it.each([
+    [{ scope: 'stage' }, 'Invalid scope'],
+    [{ scope: '' }, 'Invalid scope'],
+    [{ scope: 'staged', baseRef: 'main' }, 'only valid for "compare" scope'],
+    [{ baseRef: 'main' }, 'only valid for "compare" scope'],
+    [{ scope: 'compare' }, 'required for "compare" scope'],
+  ])('rejects invalid detect-changes inputs before dispatch (%j)', async (options, message) => {
+    const { detectChangesCommand } = await import('../../src/cli/tool.js');
+
+    await detectChangesCommand(options);
+
+    expect(callToolMock).not.toHaveBeenCalled();
+    expect(writeSyncMock).toHaveBeenCalledWith(1, expect.stringContaining(message));
+    expect(process.exitCode).toBe(1);
   });
 
   it('prints "No changes detected." when changed_count is 0', async () => {

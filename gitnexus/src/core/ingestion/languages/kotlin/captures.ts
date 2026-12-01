@@ -9,6 +9,7 @@ import {
   syntheticCapture,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
+import { kotlinClassIdentity } from '../../class-extractors/configs/jvm.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { computeKotlinArityMetadata } from './arity-metadata.js';
@@ -191,6 +192,20 @@ export function emitKotlinScopeCaptures(
       groupedNodes[tag] = capture.node;
     }
     if (Object.keys(grouped).length === 0) continue;
+    // Use the structural class ID for same-tail types, including heritage sources.
+    const declaration =
+      groupedNodes['@declaration.class'] ?? groupedNodes['@declaration.interface'];
+    if (declaration !== undefined) {
+      const type = kotlinClassIdentity.resolveContainerTypeOwner(declaration, filePath);
+      if (type) {
+        grouped['@declaration.qualified_name'] = syntheticCapture(
+          '@declaration.qualified_name',
+          declaration,
+          type.name,
+        );
+      }
+    }
+
     const scopeTag = Object.keys(groupedNodes).find((tag) => tag.startsWith('@scope.'));
     const scopeNode = scopeTag === undefined ? undefined : groupedNodes[scopeTag];
     const claims = scopeNode === undefined ? undefined : nameClaims.get(scopeNode.id);
@@ -453,6 +468,13 @@ export function emitKotlinScopeCaptures(
             '@declaration.required-parameter-count',
             fnNode,
             String(arity.requiredParameterCount),
+          );
+        }
+        if (arity.declaredParameterTypes && fnNode.parent?.type === 'class_body') {
+          grouped['@declaration.declared-parameter-types'] = syntheticCapture(
+            '@declaration.declared-parameter-types',
+            fnNode,
+            JSON.stringify(arity.declaredParameterTypes),
           );
         }
         if (arity.parameterTypes !== undefined) {
@@ -1335,7 +1357,9 @@ function collectKotlinLocalTypeTexts(
   returnTypes: ReadonlyMap<string, string>,
 ): Map<string, string> {
   const out = new Map<string, string>();
-  for (const node of descendants(fnNode)) {
+  // Preserve declaration order for local inference while skipping expression
+  // nodes that cannot introduce either a parameter or a property binding.
+  for (const node of fnNode.descendantsOfType(['parameter', 'property_declaration'])) {
     if (node.type === 'parameter') {
       const name = descendantsOfType(node, 'simple_identifier')[0];
       const type = node.namedChildren.find((child) => isKotlinTypeNode(child));
@@ -1579,17 +1603,9 @@ function isKotlinTypeNode(node: SyntaxNode): boolean {
 }
 
 function descendantsOfType(node: SyntaxNode, type: string): SyntaxNode[] {
-  return descendants(node).filter((child) => child.type === type);
-}
-
-function descendants(node: SyntaxNode): SyntaxNode[] {
-  const out: SyntaxNode[] = [];
-  for (let i = 0; i < node.namedChildCount; i++) {
-    const child = node.namedChild(i);
-    if (child === null) continue;
-    out.push(child, ...descendants(child));
-  }
-  return out;
+  // Search in native code without materializing every unrelated descendant.
+  // Unlike our descendant-only helper, tree-sitter also returns a matching root.
+  return node.descendantsOfType(type).filter((child) => child.id !== node.id);
 }
 
 function shouldEmitReadMember(navNode: SyntaxNode): boolean {

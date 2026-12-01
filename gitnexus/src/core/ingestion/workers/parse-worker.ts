@@ -11,17 +11,7 @@ import {
   positionQualifiedCallableName,
 } from './callable-id.js';
 import Parser from 'tree-sitter';
-import JavaScript from 'tree-sitter-javascript';
-import TypeScript from 'tree-sitter-typescript';
-import Python from 'tree-sitter-python';
-import Java from 'tree-sitter-java';
-import CPP from 'tree-sitter-cpp';
-import { getLanguageGrammar } from '../../tree-sitter/parser-loader.js';
-import Go from 'tree-sitter-go';
-import Rust from 'tree-sitter-rust';
-import PHP from 'tree-sitter-php';
-import Ruby from 'tree-sitter-ruby';
-import { requireVendoredGrammar } from '../../tree-sitter/vendored-grammars.js';
+import { getLanguageGrammar, isLanguageAvailable } from '../../tree-sitter/parser-loader.js';
 import { buildPositionIndex, SupportedLanguages, type PositionIndex } from 'gitnexus-shared';
 import { getLanguageForFileContent, getProvider } from '../languages/index.js';
 import {
@@ -36,9 +26,13 @@ import {
   isBlockedCallbackRegistrationCall,
 } from '../ts-js-hoc-utils.js';
 import { parseSourceSafe } from '../../tree-sitter/safe-parse.js';
-import type { SkippedPath } from './clone-safety.js';
+import { makeWorkerResultCloneSafe, type SkippedPath } from './clone-safety.js';
 import { postResultCloneSafe } from './post-result.js';
 import { mergeResult } from './result-merge.js';
+import {
+  encodeFileResultSection,
+  type EncodedFileResult,
+} from '../../../storage/file-result-codec.js';
 import type { SymbolTableReader } from '../model/symbol-table.js';
 import type {
   ExtractedRouterConstructorPrefix,
@@ -47,61 +41,6 @@ import type {
   ExtractedRouterModuleAlias,
 } from '../route-extractors/fastapi-router-bindings.js';
 
-/** Language grammar type accepted by Parser.setLanguage(). */
-type TreeSitterLanguage = Parameters<typeof Parser.prototype.setLanguage>[0];
-
-// Avoid the upstream C# wrapper's top-level await: terminating a ready worker
-// can race V8's async module completion and abort the process. Reuse the
-// synchronous native loader and node-type metadata used by the main thread.
-const CSharp = getLanguageGrammar(SupportedLanguages.CSharp);
-
-// ── Worker grammar loading — enforcement boundary (#2091/#2093, #2101) ───────
-// The worker maintains its own grammar table (the guarded vendored-grammar
-// loads below + `languageMap`) and intentionally does NOT consult the runtime
-// `GITNEXUS_SKIP_OPTIONAL_GRAMMARS` opt-out. It does not need to: the MAIN
-// THREAD's `parseableScanned` filter (pipeline-phases/parse-impl.ts, gated on
-// `parser-loader.isLanguageAvailable`, which honors the runtime opt-out and a
-// genuinely-absent binding alike) excludes files of an unavailable/opted-out
-// language BEFORE any chunk is dispatched, so the worker never receives them.
-// That main-thread filter is the single enforcement point. Any future change
-// that dispatches files to the worker WITHOUT first passing them through
-// `isLanguageAvailable` must re-introduce the gate here. (The cleaner end-state
-// — routing this table through `parser-loader.getLanguageGrammar` so there is
-// one loader — is the deferred Tier-1 consolidation.)
-// Swift/Dart/Kotlin/C/Zig are vendored grammars loaded from `vendor/` by absolute
-// path (NEVER copied into node_modules — see vendored-grammars.ts / #2111). Each
-// may be absent on a platform without a prebuild or a toolchain-less /
-// `--ignore-scripts` install, so every load is guarded so a missing binding
-// cannot crash the worker at module-load (#2091/#2093, #2116).
-let Swift: TreeSitterLanguage | null = null;
-try {
-  Swift = requireVendoredGrammar('tree-sitter-swift') as TreeSitterLanguage;
-} catch {}
-
-let Dart: TreeSitterLanguage | null = null;
-try {
-  Dart = requireVendoredGrammar('tree-sitter-dart') as TreeSitterLanguage;
-} catch {}
-
-let Kotlin: TreeSitterLanguage | null = null;
-try {
-  Kotlin = requireVendoredGrammar('tree-sitter-kotlin') as TreeSitterLanguage;
-} catch {}
-
-let C: TreeSitterLanguage | null = null;
-try {
-  C = requireVendoredGrammar('tree-sitter-c') as TreeSitterLanguage;
-} catch {}
-
-let Zig: TreeSitterLanguage | null = null;
-try {
-  Zig = requireVendoredGrammar('tree-sitter-zig') as TreeSitterLanguage;
-} catch {}
-
-let ObjectiveC: TreeSitterLanguage | null = null;
-try {
-  ObjectiveC = requireVendoredGrammar('tree-sitter-objc') as TreeSitterLanguage;
-} catch {}
 import { getLanguageFromFilename } from 'gitnexus-shared';
 import {
   buildDefinitionPreScan,
@@ -132,19 +71,16 @@ import {
   LOCAL_SCOPE_BODY_NODE_TYPES,
   type SyntaxNode,
 } from '../utils/ast-helpers.js';
+import { climbAncestors } from '../utils/ancestor-climb.js';
 import { isPositionQualifiedLocalLabel } from '../utils/callable-labels.js';
-import { extractCallArgTypes, type MixedChainStep } from '../utils/call-analysis.js';
+import type { MixedChainStep } from '../utils/call-analysis.js';
 import { buildTypeEnv } from '../type-env.js';
 import type { ConstructorBinding } from '../type-env.js';
 import { detectFrameworkFromAST } from '../framework-detection.js';
 import { generateId } from '../../../lib/utils.js';
 import { createOwnerEdgeGuard, type OwnerEdgeGuard } from './owner-edge-guard.js';
 import { defaultExportNameCollides } from '../languages/typescript/cjs-export-assignment.js';
-import {
-  extractVueScript,
-  extractTemplateComponents,
-  isVueSetupTopLevel,
-} from '../vue-sfc-extractor.js';
+import { extractVueScript, isVueSetupTopLevel } from '../vue-sfc-extractor.js';
 import {
   extractNotebookPython,
   isNotebookPath,
@@ -175,7 +111,8 @@ import {
   runDefinitionPropertiesExtractor,
   shouldHarvestModuleConstants,
 } from '../language-provider.js';
-import type { ParsedFile } from 'gitnexus-shared';
+import type { ParsedFile, Range } from 'gitnexus-shared';
+import { setTreeParseContext } from '../file-parse-context.js';
 import { extractParsedFile, type ScopeCaptureSourceKind } from '../scope-extractor-bridge.js';
 import {
   persistParsedFileShardSync,
@@ -212,6 +149,8 @@ const DURABLE_PARSED_FILE_STORAGE_PATH: string | undefined = (
   workerData as { durableParsedFileStoragePath?: string } | undefined
 )?.durableParsedFileStoragePath;
 let shardSeq = 0;
+const FILE_RESULTS_ENABLED =
+  (workerData as { fileResults?: boolean } | undefined)?.fileResults === true;
 
 // ── PDG/CFG opt-in (#2081 M1) ───────────────────────────────────────────────
 // Read ONCE at worker init from `workerData` (the worker never sees
@@ -270,6 +209,8 @@ interface ParsedNode {
 }
 
 interface ParsedRelationship {
+  /** File that emitted this fact; distinct files may share either endpoint id. */
+  originFilePath?: string;
   id: string;
   sourceId: string;
   targetId: string;
@@ -405,12 +346,28 @@ export interface ExtractedDecoratorRoute {
    * Name of the handler the route decorator sits on (the decorated
    * method/function — e.g. `create` for `@PostMapping("/orders") Order create()`).
    * Captured at extraction where the decorated definition node is in hand, so
-   * the routes phase can resolve it to a real handler symbol UID via the
-   * SemanticModel (same `(filePath, name) → nodeId` lookup Laravel routes use).
+   * the routes phase can resolve it to a symbol in the declaring file. It looks
+   * up `(handlerFilePath ?? filePath, handlerName)` and uses `handlerRange`
+   * to distinguish declarations that share a name.
    * Absent when the extractor could not identify the decorated definition;
    * resolution then falls back (the Route node simply carries no handlerSymbolId).
    */
   handlerName?: string;
+  /**
+   * File that declares {@link handlerName}, when it is not the route's own
+   * file: a NestJS controller serves, under its own prefix, the handlers of a
+   * base class another file declares. The route stays in `filePath`, the file
+   * that mounts it; only the name lookup moves. Absent ⇒ `filePath`.
+   */
+  handlerFilePath?: string;
+  /**
+   * Source range of the declaration of {@link handlerName}, in the file that
+   * declares it. Set when the extractor has singled that declaration out: a
+   * file may hold two methods of that name, on two classes or on one line,
+   * and the controller inherits only one of them. Absent ⇒ the name resolves
+   * only when the file declares it once.
+   */
+  handlerRange?: Range;
   /**
    * Static hint for what the receiver of a qualified {@link handlerName}
    * (`h.Method`, `pkg.Func`) is, read from the registering file's own syntax.
@@ -515,10 +472,17 @@ export interface FileScopeBindings {
   bindings: [string, string][];
 }
 
+export type FileWorkerResult =
+  | { key: string; path: string; encoded: EncodedFileResult }
+  | { key: string; path: string; raw: ParseWorkerResult };
+
 export interface ParseWorkerResult {
+  /** File-local output, delivered only when the batched job reaches flush. */
+  fileResults?: FileWorkerResult[];
   nodes: ParsedNode[];
   relationships: ParsedRelationship[];
   symbols: ParsedSymbol[];
+  /** Legacy wire fields; scope resolution consumes references from parsedFiles. */
   calls: ExtractedCall[];
   assignments: ExtractedAssignment[];
   routes: ExtractedRoute[];
@@ -602,64 +566,26 @@ export interface ParseWorkerResult {
   fileCount: number;
 }
 
-export interface ParseWorkerInput {
+export interface ParseWorkerInput<Content extends string | Uint8Array = string> {
   path: string;
-  content: string;
+  content: Content;
+  cacheKey?: string;
+  parseContext?: string;
 }
 
 type WorkerIncomingMessage =
-  | { type: 'sub-batch'; files: ParseWorkerInput[] }
+  | { type: 'sub-batch'; files: ParseWorkerInput<string | Uint8Array>[] }
   | { type: 'flush'; chunkHash?: string };
 
 // ============================================================================
-// Worker-local parser + language map
+// Worker-local parser
 // ============================================================================
 
 const parser = new Parser();
 
-const languageMap: Record<string, TreeSitterLanguage> = {
-  [SupportedLanguages.JavaScript]: JavaScript,
-  [SupportedLanguages.TypeScript]: TypeScript.typescript,
-  [`${SupportedLanguages.TypeScript}:tsx`]: TypeScript.tsx,
-  [SupportedLanguages.Python]: Python,
-  [SupportedLanguages.Java]: Java,
-  ...(C ? { [SupportedLanguages.C]: C } : {}),
-  [SupportedLanguages.CPlusPlus]: CPP,
-  ...(ObjectiveC ? { [SupportedLanguages.ObjectiveC]: ObjectiveC } : {}),
-  [SupportedLanguages.CSharp]: CSharp,
-  [SupportedLanguages.Go]: Go,
-  [SupportedLanguages.Rust]: Rust,
-  ...(Kotlin ? { [SupportedLanguages.Kotlin]: Kotlin } : {}),
-  [SupportedLanguages.PHP]: PHP.php_only,
-  [SupportedLanguages.Ruby]: Ruby,
-  [SupportedLanguages.Vue]: TypeScript.typescript,
-  ...(Dart ? { [SupportedLanguages.Dart]: Dart } : {}),
-  ...(Swift ? { [SupportedLanguages.Swift]: Swift } : {}),
-  ...(Zig ? { [SupportedLanguages.Zig]: Zig } : {}),
-};
-
-/**
- * Check if a language grammar is available in this worker.
- * Duplicated from parser-loader.ts because workers can't import from the main thread.
- * Extra filePath parameter needed to distinguish .tsx from .ts (different grammars
- * under the same SupportedLanguages.TypeScript key).
- */
-const isLanguageAvailable = (language: SupportedLanguages, filePath: string): boolean => {
-  const key =
-    language === SupportedLanguages.TypeScript && filePath.endsWith('.tsx')
-      ? `${language}:tsx`
-      : language;
-  return key in languageMap && languageMap[key] != null;
-};
-
+// The shared loader caches each grammar in this worker and selects TSX by file path.
 const setLanguage = (language: SupportedLanguages, filePath: string): void => {
-  const key =
-    language === SupportedLanguages.TypeScript && filePath.endsWith('.tsx')
-      ? `${language}:tsx`
-      : language;
-  const lang = languageMap[key];
-  if (!lang) throw new Error(`Unsupported language: ${language}`);
-  parser.setLanguage(lang);
+  parser.setLanguage(getLanguageGrammar(language, filePath));
 };
 
 // ============================================================================
@@ -670,12 +596,10 @@ const setLanguage = (language: SupportedLanguages, filePath: string): void => {
 // ============================================================================
 
 const classIdCache = new Map<SyntaxNode, EnclosingClassInfo | null>();
-const functionIdCache = new Map<SyntaxNode, string | null>();
 const exportCache = new Map<SyntaxNode, boolean>();
 
 const clearCaches = (): void => {
   classIdCache.clear();
-  functionIdCache.clear();
   exportCache.clear();
   fieldInfoCache.clear();
   methodInfoCache.clear();
@@ -712,7 +636,9 @@ function findEnclosingClassNode(node: SyntaxNode): SyntaxNode | null {
  * a type (`resolveFileTypeOwner`, e.g. a Zig file-struct), the tree root is
  * the owner node the method/field extractors should read members from. Same
  * root, same name as `findEnclosingClassInfo`'s root branch, so member ids and
- * owner ids agree.
+ * owner ids agree. Failing both, the provider's `resolveMemberOwnerNode` gets
+ * the last word (languages whose members belong to a call/assignment rather
+ * than an enclosing container node, e.g. a class built by a constructor call).
  */
 function findEnclosingClassNodeOrFileOwner(
   node: SyntaxNode,
@@ -721,10 +647,12 @@ function findEnclosingClassNodeOrFileOwner(
 ): SyntaxNode | null {
   const container = findEnclosingClassNode(node);
   if (container !== null) return container;
-  if (provider.resolveFileTypeOwner === undefined) return null;
-  let root: SyntaxNode = node;
-  while (root.parent) root = root.parent;
-  return provider.resolveFileTypeOwner(root, filePath) !== null ? root : null;
+  if (provider.resolveFileTypeOwner !== undefined) {
+    let root: SyntaxNode = node;
+    while (root.parent) root = root.parent;
+    if (provider.resolveFileTypeOwner(root, filePath) !== null) return root;
+  }
+  return provider.resolveMemberOwnerNode?.(node) ?? null;
 }
 
 /**
@@ -1115,188 +1043,205 @@ const findEnclosingFunctionId = (
   node: SyntaxNode,
   filePath: string,
   provider: LanguageProvider,
+  functionIdAtAncestor: Map<number, string | null>,
 ): string | null => {
-  const cached = functionIdCache.get(node);
-  if (cached !== undefined) return cached;
+  // The answer at an ancestor does not depend on where the climb started, so
+  // every ancestor this climb examines keeps it, and the next climb through it
+  // stops there (`climbAncestors`). A native `parent` read re-descends from the
+  // root and costs the node's depth, so deep climbs switch to a parent index.
+  return climbAncestors(
+    node,
+    functionIdAtAncestor,
+    (current) => enclosingFunctionIdAt(current, filePath, provider),
+    null,
+  );
+};
 
-  let current = node.parent;
-  while (current) {
-    if (FUNCTION_NODE_TYPES.has(current.type)) {
-      const efnResult = provider.methodExtractor?.extractFunctionName?.(current, filePath);
-      const funcName = efnResult?.funcName ?? genericFuncName(current);
-      const label = efnResult?.label ?? inferFunctionLabel(current.type);
-      if (funcName) {
-        // Apply labelOverride so label matches definition phase (e.g., Kotlin Function→Method).
-        // null means "skip as definition" — keep original label for scope identification.
-        let finalLabel = label;
-        if (provider.labelOverride) {
-          const override = provider.labelOverride(current, label);
-          if (override !== null) finalLabel = override;
-        }
-        // Qualify with enclosing class to match definition-phase node IDs
-        const classInfo = cachedFindEnclosingClassInfo(current, filePath, provider);
-        const encLang = getLanguageFromFilename(filePath);
-        const standaloneMethodInfo =
-          (finalLabel === 'Method' || finalLabel === 'Constructor') &&
-          encLang === SupportedLanguages.Go &&
-          provider.methodExtractor?.extractFromNode
-            ? provider.methodExtractor.extractFromNode(current, {
-                filePath,
-                language: encLang,
-              })
-            : null;
-        // A nested callable is qualified by its enclosing callable (#2699) and
-        // wins over the class/receiver owner: a closure inside a method belongs
-        // to the METHOD, not directly to the class, and a Go receiver method can
-        // never itself be nested inside another callable.
-        const nestedPrefix = enclosingCallablePrefix(current, filePath, provider);
-        const objectOwnerName =
-          nestedPrefix === undefined &&
-          classInfo === null &&
-          shouldObjectOwnerQualifyCallable(finalLabel)
-            ? findObjectLiteralBindingInfo(current, filePath, { includeOwnerName: true })?.ownerName
-            : undefined;
-        const ownerName =
-          nestedPrefix ??
-          classInfo?.className ??
-          standaloneMethodInfo?.receiverType ??
-          objectOwnerName;
-        const needsArrayPosition =
-          ownerName === undefined &&
-          shouldObjectOwnerQualifyCallable(finalLabel) &&
-          isArrayContainedObjectLiteralMember(current);
-        // Lockstep with the other two id-building phases — see
-        // `nestedCallableQualifiedName`, which is the shared rule. When a
-        // nested prefix exists it IS `ownerName`, so this branch and the
-        // owner branch below cannot disagree about which prefix applies.
-        const qualifiedName =
-          efnResult?.identityName === null
-            ? callableOwnQualifiedName(current, filePath, provider)
-            : nestedPrefix !== undefined
-              ? nestedCallableQualifiedName(nestedPrefix, current, funcName)
-              : ownerName
-                ? `${ownerName}.${funcName}`
-                : needsArrayPosition
-                  ? positionQualifiedCallableName(funcName, current.startPosition)
-                  : funcName;
-        // Include #<arity> suffix to match definition-phase Method/Constructor IDs.
-        // Use the same MethodExtractor (getMethodInfo) as the definition phase.
-        // When same-arity collisions exist, also append ~type1,type2.
-        let arity: number | undefined;
-        let encTypeTag = '';
-        if (finalLabel === 'Method' || finalLabel === 'Constructor') {
-          if (standaloneMethodInfo) {
-            arity = standaloneMethodInfo.parameters.some((p) => p.isVariadic)
-              ? undefined
-              : standaloneMethodInfo.parameters.length;
-          } else {
-            // Same owner lookup as the definition-phase Method id builder: a Zig
-            // file-struct's top-level fn is owned by the file root, and its
-            // id carries the `#<arity>` suffix only if that owner is found.
-            const classNode =
-              findEnclosingClassNodeOrFileOwner(current, provider, filePath) ??
-              findClassNodeByQualifiedName(current);
-            if (classNode && encLang) {
-              const methodMap = getMethodInfo(classNode, provider, {
-                filePath,
-                language: encLang,
-              });
-              const defLine = current.startPosition.row + 1;
-              const info = methodMap?.get(
-                methodInfoKey(funcName, defLine, current.startPosition.column),
-              );
-              if (info) {
-                arity = info.parameters.some((p) => p.isVariadic)
-                  ? undefined
-                  : info.parameters.length;
-                if (methodMap && arity !== undefined) {
-                  const g = getMethodCollisionGroups(methodMap);
-                  encTypeTag =
-                    typeTagForId(methodMap, funcName, arity, info, encLang, g) +
-                    constTagForId(methodMap, funcName, arity, info, g);
-                }
-              }
-            }
-          }
-        }
-        const arityTag = arity !== undefined ? `#${arity}${encTypeTag}` : '';
-        const result = generateId(finalLabel, `${filePath}:${qualifiedName}${arityTag}`);
-        functionIdCache.set(node, result);
-        return result;
+/** The caller id `current` itself names, or undefined when the climb goes on past it. */
+const enclosingFunctionIdAt = (
+  current: SyntaxNode,
+  filePath: string,
+  provider: LanguageProvider,
+): string | undefined => {
+  if (FUNCTION_NODE_TYPES.has(current.type)) {
+    const efnResult = provider.methodExtractor?.extractFunctionName?.(current, filePath);
+    const funcName = efnResult?.funcName ?? genericFuncName(current);
+    const label = efnResult?.label ?? inferFunctionLabel(current.type);
+    if (funcName) {
+      // Apply labelOverride so label matches definition phase (e.g., Kotlin Function→Method).
+      // null means "skip as definition" — keep original label for scope identification.
+      let finalLabel = label;
+      if (provider.labelOverride) {
+        const override = provider.labelOverride(current, label);
+        if (override !== null) finalLabel = override;
       }
-    }
-
-    // Language-specific enclosing function resolution (e.g., Dart where
-    // function_body is a sibling of function_signature, not a child).
-    if (provider.enclosingFunctionFinder) {
-      const customResult = provider.enclosingFunctionFinder(current);
-      if (customResult) {
-        let finalLabel: NodeLabel = customResult.label;
-        if (provider.labelOverride) {
-          const override = provider.labelOverride(current.previousSibling, finalLabel);
-          if (override !== null) finalLabel = override;
-        }
-        // Qualify custom result with enclosing class
-        const classInfo = cachedFindEnclosingClassInfo(
-          current.previousSibling ?? current,
-          filePath,
-          provider,
-        );
-        // Same nesting rule as the generic branch above (#2699). Anchored on
-        // `sigNode`-equivalent (`current.previousSibling ?? current`) so Dart,
-        // whose body is a SIBLING of the signature, walks from the same node
-        // the class lookup already uses.
-        const nestedPrefix2 = enclosingCallablePrefix(
-          current.previousSibling ?? current,
-          filePath,
-          provider,
-        );
-        const customOwner = nestedPrefix2 ?? classInfo?.className;
-        const qualifiedName = customOwner
-          ? `${customOwner}.${customResult.funcName}`
-          : customResult.funcName;
-        // Include #<arity> suffix to match definition-phase Method/Constructor IDs.
-        // When same-arity collisions exist, also append ~type1,type2.
-        const sigNode = current.previousSibling ?? current;
-        let arity2: number | undefined;
-        let encTypeTag2 = '';
-        if (finalLabel === 'Method' || finalLabel === 'Constructor') {
-          const encLang2 = getLanguageFromFilename(filePath);
-          const classNode2 =
-            findEnclosingClassNode(sigNode) ?? findClassNodeByQualifiedName(sigNode);
-          if (classNode2 && encLang2) {
-            const methodMap2 = getMethodInfo(classNode2, provider, {
+      // Qualify with enclosing class to match definition-phase node IDs
+      const classInfo = cachedFindEnclosingClassInfo(current, filePath, provider);
+      const encLang = getLanguageFromFilename(filePath);
+      const standaloneMethodInfo =
+        (finalLabel === 'Method' || finalLabel === 'Constructor') &&
+        encLang === SupportedLanguages.Go &&
+        provider.methodExtractor?.extractFromNode
+          ? provider.methodExtractor.extractFromNode(current, {
               filePath,
-              language: encLang2,
+              language: encLang,
+            })
+          : null;
+      // A nested callable is qualified by its enclosing callable (#2699) and
+      // wins over the class/receiver owner: a closure inside a method belongs
+      // to the METHOD, not directly to the class, and a Go receiver method can
+      // never itself be nested inside another callable.
+      const nestedPrefix = enclosingCallablePrefix(current, filePath, provider);
+      const objectOwnerName =
+        nestedPrefix === undefined &&
+        classInfo === null &&
+        shouldObjectOwnerQualifyCallable(finalLabel)
+          ? findObjectLiteralBindingInfo(current, filePath, { includeOwnerName: true })?.ownerName
+          : undefined;
+      const ownerName =
+        nestedPrefix ??
+        classInfo?.className ??
+        standaloneMethodInfo?.receiverType ??
+        objectOwnerName;
+      const needsArrayPosition =
+        ownerName === undefined &&
+        shouldObjectOwnerQualifyCallable(finalLabel) &&
+        isArrayContainedObjectLiteralMember(current);
+      // Lockstep with the other two id-building phases — see
+      // `nestedCallableQualifiedName`, which is the shared rule. When a
+      // nested prefix exists it IS `ownerName`, so this branch and the
+      // owner branch below cannot disagree about which prefix applies.
+      const qualifiedName =
+        efnResult?.identityName !== undefined
+          ? callableOwnQualifiedName(current, filePath, provider)
+          : nestedPrefix !== undefined
+            ? nestedCallableQualifiedName(nestedPrefix, current, funcName)
+            : ownerName
+              ? `${ownerName}.${funcName}`
+              : needsArrayPosition
+                ? positionQualifiedCallableName(funcName, current.startPosition)
+                : funcName;
+      // Include #<arity> suffix to match definition-phase Method/Constructor IDs.
+      // Use the same MethodExtractor (getMethodInfo) as the definition phase.
+      // When same-arity collisions exist, also append ~type1,type2.
+      let arity: number | undefined;
+      let encTypeTag = '';
+      let graphIdSuffix = standaloneMethodInfo?.graphIdSuffix;
+      if (finalLabel === 'Method' || finalLabel === 'Constructor') {
+        if (standaloneMethodInfo) {
+          arity = standaloneMethodInfo.parameters.some((p) => p.isVariadic)
+            ? undefined
+            : standaloneMethodInfo.parameters.length;
+        } else {
+          // Same owner lookup as the definition-phase Method id builder: a Zig
+          // file-struct's top-level fn is owned by the file root, and its
+          // id carries the `#<arity>` suffix only if that owner is found.
+          const classNode =
+            findEnclosingClassNodeOrFileOwner(current, provider, filePath) ??
+            findClassNodeByQualifiedName(current);
+          if (classNode && encLang) {
+            const methodMap = getMethodInfo(classNode, provider, {
+              filePath,
+              language: encLang,
             });
-            const defLine2 = sigNode.startPosition.row + 1;
-            const info2 = methodMap2?.get(
-              methodInfoKey(customResult.funcName, defLine2, sigNode.startPosition.column),
+            const defLine = current.startPosition.row + 1;
+            const info = methodMap?.get(
+              methodInfoKey(funcName, defLine, current.startPosition.column),
             );
-            if (info2) {
-              arity2 = info2.parameters.some((p) => p.isVariadic)
+            graphIdSuffix = info
+              ? info.graphIdSuffix
+              : provider.methodExtractor?.extractFromNode?.(current, {
+                  filePath,
+                  language: encLang,
+                })?.graphIdSuffix;
+            if (info) {
+              arity = info.parameters.some((p) => p.isVariadic)
                 ? undefined
-                : info2.parameters.length;
-              if (methodMap2 && arity2 !== undefined) {
-                const g2 = getMethodCollisionGroups(methodMap2);
-                encTypeTag2 =
-                  typeTagForId(methodMap2, customResult.funcName, arity2, info2, encLang2, g2) +
-                  constTagForId(methodMap2, customResult.funcName, arity2, info2, g2);
+                : info.parameters.length;
+              if (methodMap && arity !== undefined) {
+                const g = getMethodCollisionGroups(methodMap);
+                encTypeTag =
+                  typeTagForId(methodMap, funcName, arity, info, encLang, g) +
+                  constTagForId(methodMap, funcName, arity, info, g);
               }
             }
           }
         }
-        const arityTag2 = arity2 !== undefined ? `#${arity2}${encTypeTag2}` : '';
-        const result = generateId(finalLabel, `${filePath}:${qualifiedName}${arityTag2}`);
-        functionIdCache.set(node, result);
-        return result;
       }
+      const arityTag = graphIdSuffix ?? (arity !== undefined ? `#${arity}${encTypeTag}` : '');
+      const result = generateId(finalLabel, `${filePath}:${qualifiedName}${arityTag}`);
+      return result;
     }
-
-    current = current.parent;
   }
-  functionIdCache.set(node, null);
-  return null;
+
+  // Language-specific enclosing function resolution (e.g., Dart where
+  // function_body is a sibling of function_signature, not a child).
+  if (provider.enclosingFunctionFinder) {
+    const customResult = provider.enclosingFunctionFinder(current);
+    if (customResult) {
+      let finalLabel: NodeLabel = customResult.label;
+      if (provider.labelOverride) {
+        const override = provider.labelOverride(current.previousSibling, finalLabel);
+        if (override !== null) finalLabel = override;
+      }
+      // Qualify custom result with enclosing class
+      const classInfo = cachedFindEnclosingClassInfo(
+        current.previousSibling ?? current,
+        filePath,
+        provider,
+      );
+      // Same nesting rule as the generic branch above (#2699). Anchored on
+      // `sigNode`-equivalent (`current.previousSibling ?? current`) so Dart,
+      // whose body is a SIBLING of the signature, walks from the same node
+      // the class lookup already uses.
+      const nestedPrefix2 = enclosingCallablePrefix(
+        current.previousSibling ?? current,
+        filePath,
+        provider,
+      );
+      const customOwner = nestedPrefix2 ?? classInfo?.className;
+      const qualifiedName = customOwner
+        ? `${customOwner}.${customResult.funcName}`
+        : customResult.funcName;
+      // Include #<arity> suffix to match definition-phase Method/Constructor IDs.
+      // When same-arity collisions exist, also append ~type1,type2.
+      const sigNode = current.previousSibling ?? current;
+      let arity2: number | undefined;
+      let encTypeTag2 = '';
+      let graphIdSuffix2: string | undefined;
+      if (finalLabel === 'Method' || finalLabel === 'Constructor') {
+        const encLang2 = getLanguageFromFilename(filePath);
+        const classNode2 = findEnclosingClassNode(sigNode) ?? findClassNodeByQualifiedName(sigNode);
+        if (classNode2 && encLang2) {
+          const methodMap2 = getMethodInfo(classNode2, provider, {
+            filePath,
+            language: encLang2,
+          });
+          const defLine2 = sigNode.startPosition.row + 1;
+          const info2 = methodMap2?.get(
+            methodInfoKey(customResult.funcName, defLine2, sigNode.startPosition.column),
+          );
+          if (info2) {
+            graphIdSuffix2 = info2.graphIdSuffix;
+            arity2 = info2.parameters.some((p) => p.isVariadic)
+              ? undefined
+              : info2.parameters.length;
+            if (methodMap2 && arity2 !== undefined) {
+              const g2 = getMethodCollisionGroups(methodMap2);
+              encTypeTag2 =
+                typeTagForId(methodMap2, customResult.funcName, arity2, info2, encLang2, g2) +
+                constTagForId(methodMap2, customResult.funcName, arity2, info2, g2);
+            }
+          }
+        }
+      }
+      const arityTag2 = graphIdSuffix2 ?? (arity2 !== undefined ? `#${arity2}${encTypeTag2}` : '');
+      const result = generateId(finalLabel, `${filePath}:${qualifiedName}${arityTag2}`);
+      return result;
+    }
+  }
+
+  return undefined;
 };
 
 /** Cached wrapper for findEnclosingClassInfo — avoids repeated parent walks. */
@@ -1590,7 +1535,9 @@ import { unfoldableDeclarationsOf } from '../route-extractors/constant-resolver.
  * group-aborting errors go through the message handler's
  * `{ type: 'error', errorStack }` channel instead.
  */
+let warningSequence = 0;
 function reportWarning(message: string): void {
+  warningSequence++;
   if (parentPort) {
     parentPort.postMessage({ type: 'warning', message });
   } else {
@@ -1729,6 +1676,7 @@ const processFileGroupFiles = (
       continue;
     }
 
+    if (file.parseContext !== undefined) setTreeParseContext(tree, file.parseContext);
     result.fileCount++;
     onFileProcessed?.();
 
@@ -1749,13 +1697,6 @@ const processFileGroupFiles = (
     const classOwnersByNodeId = new Map<number, string>();
     const callableBindings = new Map<number, string>();
 
-    // #2687: ONE pass over `matches` yields both suppression sets — the
-    // definition-name claims by rank (callable > Property > value), so the dedup
-    // below cannot depend on tree-sitter's match order, and the concrete-typedef
-    // ranges the typedef guard consumes.
-    const definitionPreScan = buildDefinitionPreScan(matches, provider);
-    const concreteTypedefRanges = definitionPreScan.concreteTypedefRanges;
-
     // Produce the `ParsedFile` for the scope-resolution pipeline HERE, reusing
     // the tree we just parsed (no second tree-sitter parse). Scope-resolution
     // consumes these via the disk-backed parsedfile-store instead of
@@ -1774,16 +1715,27 @@ const processFileGroupFiles = (
         reportWarning(message);
       },
       tree,
-      scopeSourceKind,
+      { sourceKind: scopeSourceKind, parseContext: file.parseContext },
       notebookSegments,
       lineOffset,
       scriptLanguage,
       sourceLineMap,
     );
     if (scopeExtractionFailed) (result.scopeExtractionFailures ??= []).push(file.path);
+    // Rank definition matches after scope extraction, when the provider has resolved local names.
+    // #2687: ONE pass over `matches` yields both suppression sets — the
+    // definition-name claims by rank (callable > Property > value), so the dedup
+    // below cannot depend on tree-sitter's match order, and the concrete-typedef
+    // ranges the typedef guard consumes.
+    const definitionPreScan = buildDefinitionPreScan(matches, provider);
+    const concreteTypedefRanges = definitionPreScan.concreteTypedefRanges;
+
     let requestScopeIndex: PositionIndex | undefined;
+    // Native node ids can be reused by a later tree. Keep this memo in the
+    // file's closure so isolation does not depend on clearing a global map.
+    const functionIdAtAncestor = new Map<number, string | null>();
     const requestEnclosingId = (node: SyntaxNode): string | null | undefined => {
-      const id = findEnclosingFunctionId(node, file.path, provider);
+      const id = findEnclosingFunctionId(node, file.path, provider, functionIdAtAncestor);
       if (id !== null) return id;
       if (parsedFile === undefined || scopeExtractionFailed) return undefined;
       requestScopeIndex ??= buildPositionIndex(
@@ -1880,7 +1832,11 @@ const processFileGroupFiles = (
           relationship.type === 'HAS_METHOD' ||
           relationship.type === 'HAS_PROPERTY'
         ) {
-          result.relationships.push({ ...relationship, type: relationship.type });
+          result.relationships.push({
+            ...relationship,
+            type: relationship.type,
+            originFilePath: file.path,
+          });
         }
       }
       for (const symbol of semanticGraph.symbols) {
@@ -1989,31 +1945,12 @@ const processFileGroupFiles = (
         continue;
       }
 
-      // Extract assignment sites (field write access)
+      // Field writes are emitted by scope resolution from parsedFiles.
       if (
         captureMap['assignment'] &&
         captureMap['assignment.receiver'] &&
         captureMap['assignment.property']
       ) {
-        const receiverText = captureMap['assignment.receiver'].text;
-        const propertyName = captureMap['assignment.property'].text;
-        if (receiverText && propertyName) {
-          const srcId =
-            findEnclosingFunctionId(captureMap['assignment'], file.path, provider) ||
-            generateId('File', file.path);
-          let receiverTypeName: string | undefined;
-          if (typeEnv) {
-            receiverTypeName = typeEnv.lookup(receiverText, captureMap['assignment']) ?? undefined;
-          }
-          result.assignments.push({
-            filePath: file.path,
-            sourceId: srcId,
-            receiverText,
-            propertyName,
-            line: mapRow(captureMap['assignment'].startPosition.row) + 1,
-            ...(receiverTypeName ? { receiverTypeName } : {}),
-          });
-        }
         if (!captureMap['call']) continue;
       }
 
@@ -2123,244 +2060,135 @@ const processFileGroupFiles = (
         continue;
       }
 
-      // Extract call sites
+      // Calls are resolved from parsedFiles. Retain call-routed structure
+      // declarations here, but do not compute unused legacy call records.
       if (captureMap['call']) {
-        const callNode = captureMap['call'];
         const callNameNode = captureMap['call.name'];
-        const callExtractor = provider.callExtractor;
+        if (!callNameNode) continue;
 
-        if (callExtractor) {
-          // ── Path 1: Language-specific call site (bypasses routing) ────
-          // Try language-specific extraction (e.g. Java `::` method references)
-          // without callNameNode.  If successful, skip routing and the generic
-          // path entirely.
-          const langCallSite = callExtractor.extract(callNode, undefined);
-          if (langCallSite) {
-            if (!provider.isBuiltInName(langCallSite.calledName)) {
-              const sourceId =
-                findEnclosingFunctionId(callNode, file.path, provider) ||
-                generateId('File', file.path);
-              const receiverName =
-                langCallSite.callForm === 'member' ? langCallSite.receiverName : undefined;
-              let receiverTypeName = receiverName
-                ? typeEnv.lookup(receiverName, callNode)
-                : undefined;
-              // Type-as-receiver heuristic (e.g. Java `User::getName`)
-              if (
-                langCallSite.typeAsReceiverHeuristic &&
-                receiverName !== undefined &&
-                receiverTypeName === undefined &&
-                langCallSite.callForm === 'member'
-              ) {
-                const c0 = receiverName.charCodeAt(0);
-                if (c0 >= 65 && c0 <= 90) receiverTypeName = receiverName;
-              }
-              result.calls.push({
-                filePath: file.path,
-                calledName: langCallSite.calledName,
-                sourceId,
-                callForm: langCallSite.callForm,
-                ...(receiverName !== undefined ? { receiverName } : {}),
-                ...(receiverTypeName !== undefined ? { receiverTypeName } : {}),
-              });
-            }
-            continue;
+        const routed = callRouter?.(callNameNode.text, captureMap['call']);
+        if (routed?.kind !== 'properties') continue;
+
+        // #1978: thread the qualifier so a routed property's owner edge
+        // points at the *qualified* nested-class node (Outer.Inner) rather
+        // than a now-nonexistent simple `Class:file:Inner` id. Gated on the
+        // flag → byte-identical when off. Mirrors the main owner path.
+        const propGetQualifiedOwnerName =
+          provider.classExtractor?.qualifiedNodeId === true
+            ? (node: SyntaxNode, simpleName: string): string | null =>
+                provider.classExtractor!.extractQualifiedName(node, simpleName)
+            : undefined;
+        const propEnclosingInfo = cachedFindEnclosingClassInfo(
+          captureMap['call'],
+          file.path,
+          provider,
+          propGetQualifiedOwnerName,
+        );
+        const propEnclosingClassId =
+          propEnclosingInfo?.qualifiedClassId ?? propEnclosingInfo?.classId ?? null;
+        // Enrich routed properties with FieldExtractor metadata
+        let routedFieldMap: Map<string, FieldInfo[]> | undefined;
+        if (provider.fieldExtractor && typeEnv) {
+          const classNode = findEnclosingClassNode(captureMap['call']);
+          if (classNode) {
+            routedFieldMap = getFieldInfo(classNode, provider, {
+              typeEnv,
+              symbolTable: NOOP_SYMBOL_TABLE,
+              filePath: file.path,
+              language,
+            });
           }
-
-          // ── Path 2: Generic extraction via @call.name ────────────────
-          if (callNameNode) {
-            const calledName = callNameNode.text;
-
-            // Dispatch: route language-specific calls (properties, imports).
-            // Call-based heritage (Ruby include/extend/prepend) is no longer
-            // routed here — those calls return 'skip' from the router and the
-            // mixin edges are emitted by scope-resolution (emitHeritageEdges).
-            const routed = callRouter?.(calledName, captureMap['call']);
-            if (routed) {
-              if (routed.kind === 'skip') continue;
-
-              if (routed.kind === 'import') {
-                // Call-routed imports (e.g. Ruby `require`) are emitted as
-                // IMPORTS edges by the scope-resolution phase; the legacy
-                // per-file extraction that consumed these was removed in
-                // RING4-2 (#943). Skip.
-                continue;
-              }
-
-              if (routed.kind === 'properties') {
-                // #1978: thread the qualifier so a routed property's owner edge
-                // points at the *qualified* nested-class node (Outer.Inner) rather
-                // than a now-nonexistent simple `Class:file:Inner` id. Gated on the
-                // flag → byte-identical when off. Mirrors the main owner path.
-                const propGetQualifiedOwnerName =
-                  provider.classExtractor?.qualifiedNodeId === true
-                    ? (node: SyntaxNode, simpleName: string): string | null =>
-                        provider.classExtractor!.extractQualifiedName(node, simpleName)
-                    : undefined;
-                const propEnclosingInfo = cachedFindEnclosingClassInfo(
-                  captureMap['call'],
-                  file.path,
-                  provider,
-                  propGetQualifiedOwnerName,
-                );
-                const propEnclosingClassId =
-                  propEnclosingInfo?.qualifiedClassId ?? propEnclosingInfo?.classId ?? null;
-                // Enrich routed properties with FieldExtractor metadata
-                let routedFieldMap: Map<string, FieldInfo[]> | undefined;
-                if (provider.fieldExtractor && typeEnv) {
-                  const classNode = findEnclosingClassNode(captureMap['call']);
-                  if (classNode) {
-                    routedFieldMap = getFieldInfo(classNode, provider, {
-                      typeEnv,
-                      symbolTable: NOOP_SYMBOL_TABLE,
-                      filePath: file.path,
-                      language,
-                    });
-                  }
-                }
-                for (const item of routed.items) {
-                  const routedFieldInfo = selectFieldInfo(
-                    routedFieldMap?.get(item.propName),
-                    captureMap['call'].startPosition.row + 1,
-                    captureMap['call'].startPosition.column,
-                  );
-                  const propQualifiedName = propEnclosingInfo
-                    ? `${propEnclosingInfo.className}.${item.propName}`
-                    : item.propName;
-                  const nodeId = generateId('Property', `${file.path}:${propQualifiedName}`);
-                  result.nodes.push({
-                    id: nodeId,
-                    label: 'Property',
-                    properties: {
-                      name: item.propName,
-                      filePath: file.path,
-                      startLine: item.startLine,
-                      endLine: item.endLine,
-                      language,
-                      isExported: true,
-                      description: item.accessorType,
-                      ...(item.declaredType
-                        ? { declaredType: item.declaredType }
-                        : routedFieldInfo?.type
-                          ? { declaredType: routedFieldInfo.type }
-                          : {}),
-                      ...(routedFieldInfo?.rawDeclaredType !== undefined
-                        ? { rawDeclaredType: routedFieldInfo.rawDeclaredType }
-                        : {}),
-                      ...(routedFieldInfo?.annotations !== undefined &&
-                      routedFieldInfo.annotations.length > 0
-                        ? { annotations: routedFieldInfo.annotations }
-                        : {}),
-                      ...(routedFieldInfo?.visibility !== undefined
-                        ? { visibility: routedFieldInfo.visibility }
-                        : {}),
-                      ...(routedFieldInfo?.isStatic !== undefined
-                        ? { isStatic: routedFieldInfo.isStatic }
-                        : {}),
-                      ...(routedFieldInfo?.isReadonly !== undefined
-                        ? { isReadonly: routedFieldInfo.isReadonly }
-                        : {}),
-                    },
-                  });
-                  result.symbols.push({
-                    filePath: file.path,
-                    name: item.propName,
-                    nodeId,
-                    type: 'Property',
-                    ...(propEnclosingClassId ? { ownerId: propEnclosingClassId } : {}),
-                    ...(item.declaredType
-                      ? { declaredType: item.declaredType }
-                      : routedFieldInfo?.type
-                        ? { declaredType: routedFieldInfo.type }
-                        : {}),
-                    ...(routedFieldInfo?.visibility !== undefined
-                      ? { visibility: routedFieldInfo.visibility }
-                      : {}),
-                    ...(routedFieldInfo?.isStatic !== undefined
-                      ? { isStatic: routedFieldInfo.isStatic }
-                      : {}),
-                    ...(routedFieldInfo?.isReadonly !== undefined
-                      ? { isReadonly: routedFieldInfo.isReadonly }
-                      : {}),
-                  });
-                  // Only emit File -> Property DEFINES for top-level properties
-                  // (issue #1944); class members are reached via HAS_PROPERTY.
-                  if (!propEnclosingClassId) {
-                    const fileId = generateId('File', file.path);
-                    const relId = generateId('DEFINES', `${fileId}->${nodeId}`);
-                    result.relationships.push({
-                      id: relId,
-                      sourceId: fileId,
-                      targetId: nodeId,
-                      type: 'DEFINES',
-                      confidence: 1.0,
-                      reason: '',
-                    });
-                  }
-                  if (propEnclosingClassId) {
-                    result.relationships.push({
-                      id: generateId('HAS_PROPERTY', `${propEnclosingClassId}->${nodeId}`),
-                      sourceId: propEnclosingClassId,
-                      targetId: nodeId,
-                      type: 'HAS_PROPERTY',
-                      confidence: 1.0,
-                      reason: '',
-                    });
-                  }
-                }
-                continue;
-              }
-
-              // kind === 'call' — fall through to normal call processing below
-            }
-
-            if (!provider.isBuiltInName(calledName)) {
-              const callSite = callExtractor.extract(callNode, callNameNode);
-              if (callSite) {
-                const sourceId =
-                  findEnclosingFunctionId(callNode, file.path, provider) ||
-                  generateId('File', file.path);
-                let receiverTypeName = callSite.receiverName
-                  ? typeEnv.lookup(callSite.receiverName, callNode)
-                  : undefined;
-
-                // Type-as-receiver heuristic
-                if (
-                  callSite.typeAsReceiverHeuristic &&
-                  callSite.receiverName !== undefined &&
-                  receiverTypeName === undefined &&
-                  callSite.callForm === 'member'
-                ) {
-                  const c0 = callSite.receiverName.charCodeAt(0);
-                  if (c0 >= 65 && c0 <= 90) receiverTypeName = callSite.receiverName;
-                }
-
-                const inferLiteralType = provider.typeConfig?.inferLiteralType;
-                // Skip when no arg list / zero args: nothing to infer for overload typing
-                const argTypes =
-                  inferLiteralType && callSite.argCount !== undefined && callSite.argCount > 0
-                    ? extractCallArgTypes(callNode, inferLiteralType, (varName, cn) =>
-                        typeEnv.lookup(varName, cn),
-                      )
-                    : undefined;
-
-                result.calls.push({
-                  filePath: file.path,
-                  calledName: callSite.calledName,
-                  sourceId,
-                  ...(callSite.argCount !== undefined ? { argCount: callSite.argCount } : {}),
-                  ...(callSite.callForm !== undefined ? { callForm: callSite.callForm } : {}),
-                  ...(callSite.receiverName !== undefined
-                    ? { receiverName: callSite.receiverName }
-                    : {}),
-                  ...(receiverTypeName !== undefined ? { receiverTypeName } : {}),
-                  ...(callSite.receiverMixedChain !== undefined
-                    ? { receiverMixedChain: callSite.receiverMixedChain }
-                    : {}),
-                  ...(argTypes !== undefined ? { argTypes } : {}),
-                });
-              }
-            }
+        }
+        for (const item of routed.items) {
+          const routedFieldInfo = selectFieldInfo(
+            routedFieldMap?.get(item.propName),
+            captureMap['call'].startPosition.row + 1,
+            captureMap['call'].startPosition.column,
+          );
+          const propQualifiedName = propEnclosingInfo
+            ? `${propEnclosingInfo.className}.${item.propName}`
+            : item.propName;
+          const nodeId = generateId('Property', `${file.path}:${propQualifiedName}`);
+          result.nodes.push({
+            id: nodeId,
+            label: 'Property',
+            properties: {
+              name: item.propName,
+              filePath: file.path,
+              startLine: item.startLine,
+              endLine: item.endLine,
+              language,
+              isExported: true,
+              description: item.accessorType,
+              ...(item.declaredType
+                ? { declaredType: item.declaredType }
+                : routedFieldInfo?.type
+                  ? { declaredType: routedFieldInfo.type }
+                  : {}),
+              ...(routedFieldInfo?.rawDeclaredType !== undefined
+                ? { rawDeclaredType: routedFieldInfo.rawDeclaredType }
+                : {}),
+              ...(routedFieldInfo?.annotations !== undefined &&
+              routedFieldInfo.annotations.length > 0
+                ? { annotations: routedFieldInfo.annotations }
+                : {}),
+              ...(routedFieldInfo?.visibility !== undefined
+                ? { visibility: routedFieldInfo.visibility }
+                : {}),
+              ...(routedFieldInfo?.isStatic !== undefined
+                ? { isStatic: routedFieldInfo.isStatic }
+                : {}),
+              ...(routedFieldInfo?.isReadonly !== undefined
+                ? { isReadonly: routedFieldInfo.isReadonly }
+                : {}),
+            },
+          });
+          result.symbols.push({
+            filePath: file.path,
+            name: item.propName,
+            nodeId,
+            type: 'Property',
+            ...(propEnclosingClassId ? { ownerId: propEnclosingClassId } : {}),
+            ...(item.declaredType
+              ? { declaredType: item.declaredType }
+              : routedFieldInfo?.type
+                ? { declaredType: routedFieldInfo.type }
+                : {}),
+            ...(routedFieldInfo?.visibility !== undefined
+              ? { visibility: routedFieldInfo.visibility }
+              : {}),
+            ...(routedFieldInfo?.isStatic !== undefined
+              ? { isStatic: routedFieldInfo.isStatic }
+              : {}),
+            ...(routedFieldInfo?.isReadonly !== undefined
+              ? { isReadonly: routedFieldInfo.isReadonly }
+              : {}),
+          });
+          // Only emit File -> Property DEFINES for top-level properties
+          // (issue #1944); class members are reached via HAS_PROPERTY.
+          if (!propEnclosingClassId) {
+            const fileId = generateId('File', file.path);
+            const relId = generateId('DEFINES', `${fileId}->${nodeId}`);
+            result.relationships.push({
+              originFilePath: file.path,
+              id: relId,
+              sourceId: fileId,
+              targetId: nodeId,
+              type: 'DEFINES',
+              confidence: 1.0,
+              reason: '',
+            });
+          }
+          if (propEnclosingClassId) {
+            result.relationships.push({
+              originFilePath: file.path,
+              id: generateId('HAS_PROPERTY', `${propEnclosingClassId}->${nodeId}`),
+              sourceId: propEnclosingClassId,
+              targetId: nodeId,
+              type: 'HAS_PROPERTY',
+              confidence: 1.0,
+              reason: '',
+            });
           }
         }
         continue;
@@ -2369,7 +2197,7 @@ const processFileGroupFiles = (
       const definitionNode = getDefinitionNodeFromCaptures(captureMap);
       const defaultNodeLabel = getLabelFromCaptures(captureMap, provider);
       if (!defaultNodeLabel) continue;
-      if (provider.shouldSkipDefinitionCapture?.(captureMap, defaultNodeLabel) === true) continue;
+      if (definitionPreScan.skippedMatches?.has(match)) continue;
 
       // `{ timer: setTimeout(() => …, 100) }` registers a timer, not a
       // Function — the TSQ-path twin of the emit-side gate in
@@ -2481,11 +2309,16 @@ const processFileGroupFiles = (
       const cjsDefaultExportName = isCjsDefaultExport
         ? (cjsDefaultExportOwnName ?? deriveDefaultExportHocName(file.path))
         : null;
+      const literalMethod = nodeLabel === 'Method' && captureMap['name.literal'] !== undefined;
+      const callableNode = captureMap['callable'] ?? definitionNode;
       const inferredFunction =
-        !nameNode && nodeLabel === 'Function' && definitionNode
-          ? provider.methodExtractor?.extractFunctionName?.(definitionNode, file.path)
+        ((nodeLabel === 'Function' && (!nameNode || captureMap['callable'])) || literalMethod) &&
+        callableNode
+          ? provider.methodExtractor?.extractFunctionName?.(callableNode, file.path)
           : undefined;
-      const inferredFunctionName = inferredFunction?.funcName;
+      const inferredFunctionName =
+        !nameNode || literalMethod ? inferredFunction?.funcName : undefined;
+      if (literalMethod && inferredFunctionName == null) continue;
 
       // Synthesize name for constructors without explicit @name capture (e.g. Swift init)
       if (
@@ -2498,11 +2331,15 @@ const processFileGroupFiles = (
       )
         continue;
 
+      const literalProperty = nodeLabel === 'Property' ? captureMap['name.literal'] : undefined;
+      const propertyName =
+        literalProperty && provider.fieldExtractor?.extractLiteralName?.(literalProperty);
       const nodeName =
         extractedClassSymbol?.name ??
         defaultExportHocName ??
         cjsDefaultExportName ??
         inferredFunctionName ??
+        propertyName ??
         (nameNode ? nameNode.text : 'init');
       // Dedup: variable captures (Const/Static/Variable) may overlap with higher-priority
       // captures (e.g. `const fn = () => {}` matches both @definition.function and @definition.const).
@@ -2757,14 +2594,15 @@ const processFileGroupFiles = (
           : undefined;
 
       const qualifiedNameBeforeModScope =
-        inferredFunction?.identityName === null && definitionNode
-          ? callableOwnQualifiedName(definitionNode, file.path, provider)
+        inferredFunction?.identityName !== undefined && callableNode
+          ? callableOwnQualifiedName(callableNode, file.path, provider)
           : rustImplQualifiedName !== undefined
             ? rustImplQualifiedName
             : // #1991: LOCKSTEP — include Trait so a Ruby mixin module's qualified
               // scope id keys the worker-path node, matching the sequential path.
               (isClassLikeLabel || isQualifiableScopeLabel(nodeLabel)) &&
-                provider.classExtractor?.qualifiedNodeId === true &&
+                (extractedClassSymbol?.qualifiedNodeId ??
+                  provider.classExtractor?.qualifiedNodeId) === true &&
                 qualifiedTypeName !== undefined
               ? qualifiedTypeName
               : nestedCallablePrefix !== undefined && definitionNode
@@ -2886,6 +2724,7 @@ const processFileGroupFiles = (
             enrichedByMethodExtractor = true;
             arityForId = arityForIdFromInfo(info);
             methodProps = buildMethodProps(info);
+            defMethodInfo = info;
           }
         }
       }
@@ -2918,6 +2757,7 @@ const processFileGroupFiles = (
         );
         arityTag += constTagForId(defMethodMap, nodeName, arityForId, defMethodInfo, groups);
       }
+      if (defMethodInfo?.graphIdSuffix !== undefined) arityTag = defMethodInfo.graphIdSuffix;
       const parameterShapeTag =
         nodeLabel === 'Function' || nodeLabel === 'Method'
           ? parameterShapeIdTag(
@@ -3154,7 +2994,9 @@ const processFileGroupFiles = (
           name: nodeName,
           filePath: file.path,
           startLine,
-          ...(shouldObjectOwnerQualifyCallable(nodeLabel) ? { startColumn } : {}),
+          ...(shouldObjectOwnerQualifyCallable(nodeLabel) || nodeLabel === 'Property'
+            ? { startColumn }
+            : {}),
           endLine: definitionNode ? mapRow(definitionNode.endPosition.row) : startLine,
           language: language,
           isExported,
@@ -3248,6 +3090,7 @@ const processFileGroupFiles = (
         const fileId = generateId('File', file.path);
         const relId = generateId('DEFINES', `${fileId}->${nodeId}`);
         result.relationships.push({
+          originFilePath: file.path,
           id: relId,
           sourceId: fileId,
           targetId: nodeId,
@@ -3261,6 +3104,7 @@ const processFileGroupFiles = (
       if (ownerId !== undefined) {
         const memberEdgeType = nodeLabel === 'Property' ? 'HAS_PROPERTY' : 'HAS_METHOD';
         result.relationships.push({
+          originFilePath: file.path,
           id: generateId(memberEdgeType, `${ownerId}->${nodeId}`),
           sourceId: ownerId,
           targetId: nodeId,
@@ -3451,20 +3295,7 @@ const processFileGroupFiles = (
         result.symbols.push(sym as ParsedSymbol);
       }
       for (const rel of synthetic.relationships) {
-        result.relationships.push(rel as ParsedRelationship);
-      }
-    }
-
-    // Vue: emit CALLS edges for components used in <template>
-    if (language === SupportedLanguages.Vue) {
-      const templateComponents = extractTemplateComponents(file.content);
-      for (const componentName of templateComponents) {
-        result.calls.push({
-          filePath: file.path,
-          calledName: componentName,
-          sourceId: generateId('File', file.path),
-          callForm: 'free',
-        });
+        result.relationships.push({ ...rel, originFilePath: file.path } as ParsedRelationship);
       }
     }
   }
@@ -3535,11 +3366,11 @@ const sharedContentDecoder = new TextDecoder('utf-8');
  * the UTF-8 decode happens — runs on the worker thread in parallel with
  * continued main-thread work.
  */
-function decodeSubBatchFiles(
-  files: Array<{ path: string; content: Uint8Array | string }>,
-): ParseWorkerInput[] {
+function decodeSubBatchFiles(files: ParseWorkerInput<string | Uint8Array>[]): ParseWorkerInput[] {
   return files.map((f) => ({
     path: f.path,
+    ...(f.cacheKey === undefined ? {} : { cacheKey: f.cacheKey }),
+    ...(f.parseContext === undefined ? {} : { parseContext: f.parseContext }),
     // Test scaffolding (the writeReadyWorker preamble that wraps
     // parentPort.on) may already convert content to string before
     // calling here; tolerate both shapes so the same worker code
@@ -3557,17 +3388,87 @@ parentPort!.on('message', (msg: WorkerIncomingMessage) => {
   try {
     // Sub-batch mode: { type: 'sub-batch', files: [...] }
     if (msg.type === 'sub-batch') {
-      const files = decodeSubBatchFiles(
-        msg.files as Array<{ path: string; content: Uint8Array | string }>,
-      );
-      const result = processBatch(files, (filesProcessed) => {
-        parentPort!.postMessage({
-          type: 'progress',
-          filesProcessed: cumulativeProcessed + filesProcessed,
+      const files = decodeSubBatchFiles(msg.files);
+      if (FILE_RESULTS_ENABLED) {
+        // Scheduling remains batched. Extraction and encoding are file-local,
+        // so neither worker assignment nor a neighbour's edit changes ownership.
+        for (const file of files) {
+          const before = warningSequence;
+          const result = processBatch([file]);
+          const key = file.cacheKey;
+          if (typeof key !== 'string' || !/^[a-f0-9]{64}$/.test(key)) {
+            throw new Error(`Missing per-file parser identity for ${file.path}`);
+          }
+          let encoded: EncodedFileResult | undefined;
+          try {
+            const facts = encodeFileResultSection(key, file.path, 'facts', {
+              ...result,
+              parsedFiles: [],
+            });
+            const scopes = encodeFileResultSection(key, file.path, 'scopes', result.parsedFiles);
+            if (facts && scopes)
+              encoded = {
+                key,
+                path: file.path,
+                facts,
+                scopes,
+                cacheable:
+                  before === warningSequence &&
+                  result.fileCount === 1 &&
+                  !result.scopeExtractionFailures?.length &&
+                  !result.skippedPaths?.length &&
+                  Object.keys(result.skippedLanguages).length === 0,
+              };
+          } catch {
+            /* Optional encoding: deliver the original result uncached. */
+          }
+          if (!encoded) {
+            // Preserve the existing clone-recovery policy for this file before
+            // nesting its uncached fallback; partial scope objects are dropped.
+            const { skipped } = makeWorkerResultCloneSafe(
+              result as unknown as Record<string, unknown>,
+              {
+                dropWholeElement: new Set(['parsedFiles']),
+                skipFields: new Set(['skippedPaths']),
+              },
+            );
+            if (skipped.length) {
+              if (process.env.GITNEXUS_STRICT_CLONE === '1') {
+                throw new Error(
+                  `GITNEXUS_STRICT_CLONE: ${skipped.map((s) => `${s.path}: ${s.reason}`).join('; ')}`,
+                );
+              }
+              result.skippedPaths = [...(result.skippedPaths ?? []), ...skipped];
+              reportWarning(
+                `Sanitized uncached output for ${file.path}: ${skipped.map((s) => s.reason).join('; ')}`,
+              );
+            }
+          }
+          // Retain diagnostics on the ordinary result channel. Consumers can
+          // report skips without deserializing all encoded graph facts.
+          const telemetry = processBatch([]);
+          telemetry.fileCount = result.fileCount;
+          telemetry.skippedLanguages = result.skippedLanguages;
+          telemetry.cfgSkipped = result.cfgSkipped;
+          telemetry.skippedPaths = result.skippedPaths;
+          telemetry.scopeExtractionFailures = result.scopeExtractionFailures;
+          telemetry.fileResults = [
+            encoded ? { key, path: file.path, encoded } : { key, path: file.path, raw: result },
+          ];
+          mergeResult(accumulated, telemetry);
+          cumulativeProcessed += result.fileCount;
+          parentPort!.postMessage({ type: 'progress', filesProcessed: cumulativeProcessed });
+        }
+      } else {
+        const result = processBatch(files, (filesProcessed) => {
+          parentPort!.postMessage({
+            type: 'progress',
+            filesProcessed: cumulativeProcessed + filesProcessed,
+          });
         });
-      });
-      cumulativeProcessed += result.fileCount;
-      mergeResult(accumulated, result);
+        cumulativeProcessed += result.fileCount;
+        mergeResult(accumulated, result);
+      }
       // Signal ready for next sub-batch
       parentPort!.postMessage({ type: 'sub-batch-done' });
       return;

@@ -16,7 +16,7 @@ import os from 'os';
 import { fileURLToPath } from 'url';
 
 import { cleanupTempDirSync } from '../helpers/test-db.js';
-import { CLI_SPAWN_PREFIX } from '../helpers/cli-entry.js';
+import { cliAnalysisEnv, CLI_SPAWN_PREFIX } from '../helpers/cli-entry.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(testDir, '../..');
@@ -91,15 +91,10 @@ afterAll(() => {
 });
 
 function cliEnv(extraEnv: Record<string, string> = {}) {
-  return {
-    ...process.env,
+  return cliAnalysisEnv({
     GITNEXUS_HOME: suiteGitnexusHome,
-    // Pre-set --max-old-space-size so analyzeCommand's ensureHeap() sees it
-    // and skips the re-exec. The re-exec drops the tsx loader (--import tsx
-    // is not in process.argv), causing ERR_UNKNOWN_FILE_EXTENSION on .ts files.
-    NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --max-old-space-size=8192`.trim(),
     ...extraEnv,
-  };
+  });
 }
 
 function runCli(command: string, cwd: string, timeoutMs = 15000) {
@@ -302,6 +297,32 @@ function runEvalServerHostFlagTest(
 }
 
 describe('CLI end-to-end', () => {
+  it('traces a call path using only endpoint UIDs (#4124)', () => {
+    const result = runCliRaw(
+      [
+        'trace',
+        '--from-uid',
+        'Function:src/middleware.ts:processRequest',
+        '--to-uid',
+        'Function:src/validator.ts:sanitize',
+        '--repo',
+        'mini-repo',
+      ],
+      MINI_REPO,
+    );
+
+    expect(result.status, result.error?.message ?? result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      status: 'ok',
+      hopCount: 1,
+      hops: [
+        { name: 'processRequest', filePath: 'src/middleware.ts' },
+        { name: 'sanitize', filePath: 'src/validator.ts' },
+      ],
+      edges: [{ relType: 'CALLS' }],
+    });
+  });
+
   it('status command exits cleanly', () => {
     const result = runCli('status', MINI_REPO);
 

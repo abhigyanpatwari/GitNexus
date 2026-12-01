@@ -119,6 +119,7 @@ gitnexus/vendor/**/node_modules/
 !.claude/skills/gitnexus-plan/
 !.claude/skills/gitnexus-work/
 !.claude/skills/gitnexus-lfg/
+!.claude/skills/pr-tri-review/
 
 .history/
 
@@ -139,6 +140,7 @@ gitnexus/web/
 
 # Local copies of CI execution receipts.
 gitnexus/benchmarks.json
+gitnexus/java-benchmarks.json
 gitnexus/preflight.json
 gitnexus/test-results.json
 gitnexus/windows-latest-*.json

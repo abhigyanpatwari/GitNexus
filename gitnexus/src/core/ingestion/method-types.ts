@@ -21,6 +21,8 @@ export interface ParameterInfo {
 
 export interface MethodInfo {
   name: string;
+  /** Provider-supplied graph ID suffix for declarations whose ordinary IDs collide. */
+  graphIdSuffix?: string;
   receiverType: string | null;
   returnType: string | null;
   parameters: readonly Readonly<ParameterInfo>[];
@@ -93,6 +95,8 @@ export interface MethodExtractionConfig {
   methodNodeTypes: string[];
   bodyNodeTypes: string[];
   extractName: (node: SyntaxNode) => string | undefined;
+  /** A decoded literal key may be empty. Undefined falls back to the ordinary name. */
+  extractLiteralName?: (node: SyntaxNode, filePath?: string) => string | undefined;
   extractReturnType: (node: SyntaxNode) => string | undefined;
   /** The optional `filePath` (the extractor context's) is passed to
    *  `extractParameters`, `isStatic` and `extractReceiverType` for languages

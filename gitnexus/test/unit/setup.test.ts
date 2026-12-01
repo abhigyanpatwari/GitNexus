@@ -1,4 +1,5 @@
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import * as fsSync from 'node:fs';
 import fs from 'fs/promises';
 import os from 'os';
 import path from 'path';
@@ -14,12 +15,14 @@ const logLines = () =>
     .mock.calls.map((call) => call.join(' '))
     .join('\n');
 
-const execFileMock = vi.fn((...args: any[]) => {
+function succeedExecFile(...args: unknown[]) {
   const callback = args.at(-1);
   if (typeof callback === 'function') {
     callback(null, '', '');
   }
-});
+}
+
+const execFileMock = vi.fn(succeedExecFile);
 
 // By default, execFileSync throws (simulating `which gitnexus` not found)
 // so getMcpEntry() falls back to the npx path.
@@ -31,6 +34,15 @@ vi.mock('child_process', () => ({
   execFile: execFileMock,
   execFileSync: execFileSyncMock,
 }));
+
+vi.mock('node:fs', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:fs')>();
+  return {
+    ...actual,
+    openSync: vi.fn(actual.openSync),
+    fstatSync: vi.fn(actual.fstatSync),
+  };
+});
 
 describe('setupClaudeCode', () => {
   let tempHome: string;
@@ -48,6 +60,7 @@ describe('setupClaudeCode', () => {
   beforeEach(async () => {
     vi.resetModules();
     vi.clearAllMocks();
+    execFileMock.mockReset().mockImplementation(succeedExecFile);
 
     originalHome = process.env.HOME;
     originalUserProfile = process.env.USERPROFILE;
@@ -112,6 +125,71 @@ describe('setupClaudeCode', () => {
     await setupCommand();
 
     await expect(fs.access(path.join(tempHome, '.claude.json'))).rejects.toThrow();
+  });
+
+  describe('with CLAUDE_CONFIG_DIR set', () => {
+    let configDir: string;
+
+    beforeEach(async () => {
+      // Claude Code reads only the relocated root, so the HOME defaults must
+      // not exist for these cases: anything written there would be invisible.
+      await fs.rm(path.join(tempHome, '.claude'), { recursive: true, force: true });
+      configDir = path.join(tempHome, 'relocated', 'claude');
+      await fs.mkdir(configDir, { recursive: true });
+      process.env.CLAUDE_CONFIG_DIR = configDir;
+    });
+
+    afterEach(() => {
+      // vitest.config.ts pins it to '' so a developer shell's value never leaks in.
+      process.env.CLAUDE_CONFIG_DIR = '';
+    });
+
+    it('writes the MCP entry to $CLAUDE_CONFIG_DIR/.claude.json, not ~/.claude.json', async () => {
+      setPlatform('linux');
+
+      const { setupCommand } = await import('../../src/cli/setup.js');
+      await setupCommand();
+
+      const config = JSON.parse(await fs.readFile(path.join(configDir, '.claude.json'), 'utf-8'));
+      expect(config.mcpServers.gitnexus).toEqual({
+        command: 'npx',
+        args: ['-y', MCP_PINNED_REF, 'mcp'],
+      });
+      await expect(fs.access(path.join(tempHome, '.claude.json'))).rejects.toThrow();
+      await expect(fs.access(path.join(tempHome, '.claude'))).rejects.toThrow();
+    });
+
+    it('installs skills and hooks under $CLAUDE_CONFIG_DIR', async () => {
+      setPlatform('linux');
+
+      const { setupCommand } = await import('../../src/cli/setup.js');
+      await setupCommand();
+
+      const skills = await fs.readdir(path.join(configDir, 'skills'));
+      expect(skills.length).toBeGreaterThan(0);
+      await expect(
+        fs.access(path.join(configDir, 'hooks', 'gitnexus', 'gitnexus-hook.cjs')),
+      ).resolves.toBeUndefined();
+      const settings = JSON.parse(
+        await fs.readFile(path.join(configDir, 'settings.json'), 'utf-8'),
+      );
+      expect(JSON.stringify(settings.hooks.PreToolUse)).toContain(
+        path.join(configDir, 'hooks', 'gitnexus').replace(/\\/g, '/'),
+      );
+      expect(logLines()).toContain(path.join(configDir, 'skills'));
+    });
+
+    it('skips Claude Code when $CLAUDE_CONFIG_DIR does not exist, even if ~/.claude does', async () => {
+      await fs.rm(configDir, { recursive: true, force: true });
+      await fs.mkdir(path.join(tempHome, '.claude'), { recursive: true });
+
+      const { setupCommand } = await import('../../src/cli/setup.js');
+      await setupCommand();
+
+      await expect(fs.access(path.join(configDir, '.claude.json'))).rejects.toThrow();
+      await expect(fs.access(path.join(tempHome, '.claude.json'))).rejects.toThrow();
+      expect(await fs.readdir(path.join(tempHome, '.claude'))).toEqual([]);
+    });
   });
 
   it('preserves existing keys in ~/.claude.json', async () => {
@@ -195,6 +273,588 @@ describe('setupClaudeCode', () => {
     // mergeJsoncFile leaves corrupt files untouched (safer than overwriting)
     const raw = await fs.readFile(path.join(tempHome, '.claude.json'), 'utf-8');
     expect(raw).toBe(corrupt);
+  });
+
+  const createWslInstallation = async (name: string, binary: Buffer) => {
+    const prefix = path.join(tempHome, name);
+    const launcher = path.join(prefix, 'gitnexus');
+
+    const cliDir = path.join(prefix, 'node_modules', 'gitnexus', 'dist', 'cli');
+
+    const nativeDir = path.join(
+      prefix,
+      'node_modules',
+      'gitnexus',
+      'node_modules',
+      '@ladybugdb',
+      'core',
+    );
+
+    await fs.mkdir(cliDir, { recursive: true });
+    await fs.mkdir(nativeDir, { recursive: true });
+
+    await fs.writeFile(
+      launcher,
+      '#!/bin/sh\nbasedir=$(dirname "$0")\n' +
+        'exec node "$basedir/node_modules/gitnexus/dist/cli/index.js" "$@"\n',
+      { mode: 0o755 },
+    );
+
+    await fs.writeFile(path.join(cliDir, 'index.js'), '');
+
+    await fs.writeFile(
+      path.join(nativeDir, 'package.json'),
+      JSON.stringify({
+        name: '@ladybugdb/core',
+        main: 'index.js',
+      }),
+    );
+
+    await fs.writeFile(path.join(nativeDir, 'index.js'), '');
+    await fs.writeFile(path.join(nativeDir, 'lbugjs.node'), binary);
+
+    return launcher;
+  };
+
+  const windowsHeader = () => {
+    const peBinary = Buffer.alloc(128);
+    peBinary.write('MZ', 0, 'ascii');
+    peBinary.writeUInt32LE(64, 60);
+    peBinary.write('PE\0\0', 64, 'ascii');
+    return peBinary;
+  };
+
+  const failCodexRegistration = (...args: unknown[]) => {
+    const callback = args.at(-1);
+    if (typeof callback === 'function') callback(new Error('codex unavailable'));
+  };
+
+  it.each([
+    ['# Example: [mcp_servers.gitnexus]\n[ui]\npreferences = []\n', true],
+    ['[mcp_servers.gitnexus]\nstartup_timeout_sec = 30\n', false],
+    ['[mcp_servers."gitnexus"]\nstartup_timeout_sec = 30\n', false],
+    ['mcp_servers = { other = { command = "mine" } }\n', false],
+  ] as const)(
+    'preserves valid TOML when Codex registration falls back for %j',
+    async (raw, canAdd) => {
+      setPlatform('linux');
+      const codexDir = path.join(tempHome, 'codex-config');
+      vi.stubEnv('CODEX_HOME', codexDir);
+      await fs.mkdir(codexDir);
+      const config = path.join(codexDir, 'config.toml');
+      await fs.writeFile(config, raw);
+      execFileMock.mockImplementationOnce(failCodexRegistration);
+      const priorExitCode = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        const { setupCommand } = await import('../../src/cli/setup.js');
+        await setupCommand({ codingAgent: 'codex' });
+        const saved = await fs.readFile(config, 'utf8');
+        if (canAdd) {
+          const { parse } = await import('smol-toml');
+          expect(parse(saved).mcp_servers).toEqual({
+            gitnexus: { command: 'npx', args: ['-y', MCP_PINNED_REF, 'mcp'] },
+          });
+          expect(saved.startsWith(raw)).toBe(true);
+          expect(process.exitCode).toBeUndefined();
+        } else {
+          expect(saved).toBe(raw);
+          expect(process.exitCode).toBe(1);
+          expect(logLines()).toContain('Set command to "npx"');
+          expect(logLines()).not.toContain('MCP is ready!');
+        }
+      } finally {
+        process.exitCode = priorExitCode;
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.each([false, true])(
+    'skips a Windows-native npm launcher under WSL (only Windows: %s)',
+    async (onlyWindows) => {
+      setPlatform('linux');
+      vi.stubEnv('WSL_DISTRO_NAME', 'Ubuntu');
+      vi.stubEnv('WSL_INTEROP', undefined);
+      const originalExitCode = process.exitCode;
+      process.exitCode = undefined;
+
+      try {
+        const elfBinary = Buffer.from([0x7f, 0x45, 0x4c, 0x46]);
+
+        const windowsBin = await createWslInstallation('windows-npm', windowsHeader());
+
+        const linuxBin = await createWslInstallation('linux-npm', elfBinary);
+
+        // A minimal WSL PATH can contain GitNexus without the optional which utility.
+        const ignored = path.join(tempHome, 'not-a-launcher');
+        await fs.mkdir(ignored);
+        // The Windows test host does not enforce POSIX execute bits.
+        if (path.sep === '/') {
+          await fs.writeFile(path.join(ignored, 'gitnexus'), '', { mode: 0o644 });
+        }
+        const directory = path.join(tempHome, 'directory-shadow');
+        await fs.mkdir(path.join(directory, 'gitnexus'), { recursive: true });
+        const searchPath = [ignored, directory, path.dirname(windowsBin)];
+        if (!onlyWindows) searchPath.push(path.dirname(linuxBin));
+        vi.stubEnv('PATH', searchPath.join(path.delimiter));
+
+        const { setupCommand } = await import('../../src/cli/setup.js');
+
+        const configPath = path.join(tempHome, '.claude.json');
+
+        const originalConfig = JSON.stringify({
+          mcpServers: {
+            existing: {
+              command: 'existing-command',
+              args: [],
+            },
+          },
+        });
+
+        if (onlyWindows) {
+          await fs.writeFile(configPath, originalConfig);
+        }
+
+        await setupCommand({ codingAgent: 'claude' });
+        expect(process.exitCode).toBe(onlyWindows ? 1 : undefined);
+
+        const opens = vi.mocked(fsSync.openSync).mock.calls;
+        const windowsInputs = opens.filter(
+          ([file]) =>
+            typeof file === 'string' &&
+            file.includes('windows-npm') &&
+            (file.endsWith(path.sep + 'gitnexus') || file.endsWith(path.sep + 'lbugjs.node')),
+        );
+        const flags = fsSync.constants.O_RDONLY | fsSync.constants.O_NONBLOCK;
+        expect(windowsInputs.map(([, openFlags]) => openFlags)).toEqual([flags, flags]);
+        expect(fsSync.fstatSync).toHaveBeenCalledTimes(onlyWindows ? 2 : 4);
+
+        if (onlyWindows) {
+          expect(console.log).toHaveBeenCalledWith(
+            expect.stringContaining('Claude Code: Only Windows-native GitNexus installations'),
+          );
+
+          expect(console.log).not.toHaveBeenCalledWith(expect.stringContaining('MCP is ready!'));
+        }
+
+        expect(execFileSyncMock).not.toHaveBeenCalled();
+
+        const raw = await fs.readFile(configPath, 'utf-8');
+
+        if (onlyWindows) {
+          expect(raw).toBe(originalConfig);
+        } else {
+          const config = JSON.parse(raw);
+
+          expect(config.mcpServers.gitnexus).toEqual({
+            command: linuxBin,
+            args: ['mcp'],
+          });
+        }
+      } finally {
+        process.exitCode = originalExitCode;
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.skipIf(path.sep !== '/').each([true, false])(
+    'uses the invoked npm shim directory for its native addon (Windows addon: %s)',
+    async (windowsAtInvocation) => {
+      setPlatform('linux');
+      vi.stubEnv('WSL_DISTRO_NAME', 'Ubuntu');
+      const oldExit = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        const linux = Buffer.from([0x7f, 0x45, 0x4c, 0x46]);
+        const windows = windowsHeader();
+        const invoked = await createWslInstallation(
+          'invoked',
+          windowsAtInvocation ? windows : linux,
+        );
+        const original = await createWslInstallation(
+          'original',
+          windowsAtInvocation ? linux : windows,
+        );
+        await fs.unlink(invoked);
+        await fs.symlink(original, invoked);
+        vi.stubEnv('PATH', path.dirname(invoked));
+
+        const { setupCommand } = await import('../../src/cli/setup.js');
+        await setupCommand({ codingAgent: 'claude' });
+
+        expect(process.exitCode).toBe(windowsAtInvocation ? 1 : undefined);
+        if (windowsAtInvocation) {
+          expect(logLines()).toContain('Only Windows-native GitNexus installations');
+        } else {
+          const config = JSON.parse(await fs.readFile(path.join(tempHome, '.claude.json'), 'utf8'));
+          expect(config.mcpServers.gitnexus.command).toBe(invoked);
+        }
+      } finally {
+        process.exitCode = oldExit;
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.skipIf(path.sep !== '/').each([false, true])(
+    'follows symlinks before parent segments in WSL PATH (physical Windows addon: %s)',
+    async (physicalWindows) => {
+      setPlatform('linux');
+      vi.stubEnv('WSL_DISTRO_NAME', 'Ubuntu');
+      const oldExit = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        const elf = Buffer.from([0x7f, 0x45, 0x4c, 0x46]);
+        const windows = windowsHeader();
+        const physical = await createWslInstallation(
+          'physical/bin',
+          physicalWindows ? windows : elf,
+        );
+        await createWslInstallation('bin', physicalWindows ? elf : windows);
+        const child = path.join(tempHome, 'physical', 'child');
+        const link = path.join(tempHome, 'link');
+        await fs.mkdir(child);
+        await fs.symlink(child, link);
+        vi.stubEnv('PATH', link + '/../bin');
+
+        const { setupCommand } = await import('../../src/cli/setup.js');
+        await setupCommand({ codingAgent: 'claude' });
+
+        expect(process.exitCode).toBe(physicalWindows ? 1 : undefined);
+        if (physicalWindows) {
+          expect(logLines()).toContain('Only Windows-native GitNexus installations');
+          expect(logLines()).not.toContain('MCP is ready!');
+        } else {
+          const config = JSON.parse(await fs.readFile(path.join(tempHome, '.claude.json'), 'utf8'));
+          expect(await fs.realpath(config.mcpServers.gitnexus.command)).toBe(physical);
+        }
+      } finally {
+        process.exitCode = oldExit;
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.skipIf(path.sep !== '/').each([false, true])(
+    'preserves a stored WSL command with parent segments and reports ambiguity only across symlinks (symlink: %s)',
+    async (crossesSymlink) => {
+      setPlatform('linux');
+      vi.stubEnv('WSL_DISTRO_NAME', 'Ubuntu');
+      const oldExit = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        const linux = await createWslInstallation(
+          'physical/bin',
+          Buffer.from([0x7f, 0x45, 0x4c, 0x46]),
+        );
+        const child = path.join(tempHome, 'physical', 'child');
+        const link = path.join(tempHome, 'link');
+        await fs.mkdir(child);
+        await fs.symlink(child, link);
+        const command = (crossesSymlink ? link : child) + '/../bin/gitnexus';
+        vi.stubEnv('PATH', path.dirname(linux));
+        execFileMock.mockImplementationOnce(failCodexRegistration);
+        const codexDir = path.join(tempHome, 'saved-codex');
+        vi.stubEnv('CODEX_HOME', codexDir);
+        await fs.mkdir(codexDir);
+        const file = path.join(codexDir, 'config.toml');
+        const original = `[mcp_servers.gitnexus]
+command = ${JSON.stringify(command)}
+args = ["mcp"]
+`;
+        await fs.writeFile(file, original);
+
+        const { setupCommand } = await import('../../src/cli/setup.js');
+        await setupCommand({ codingAgent: 'codex' });
+
+        expect(await fs.readFile(file, 'utf8')).toBe(original);
+        expect(process.exitCode).toBe(crossesSymlink ? 1 : undefined);
+        if (crossesSymlink) {
+          expect(logLines()).toContain('can launch different installations');
+          expect(logLines()).toContain(`Set command to ${JSON.stringify(linux)}`);
+          expect(logLines()).not.toContain('MCP is ready!');
+        }
+      } finally {
+        process.exitCode = oldExit;
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.each([
+    ['only Windows is installed', false, 'windows', true],
+    ['Codex is unavailable and its stdio command is still Windows-native', true, 'windows', true],
+    ['Codex saved a drive-qualified Windows path', true, 'windows-drive', true],
+    ['Codex saved a Windows UNC path', true, 'windows-unc', true],
+    ['the bare PATH command still finds the Windows npm shim', true, 'bare-windows', true],
+    ['the bare PATH command finds the compatible Linux shim first', true, 'bare-linux', false],
+    ['Codex is unavailable and its current stdio entry is compatible', true, 'linux', false],
+    ['Codex is unavailable and needs a new entry', true, 'absent', false],
+  ] as const)(
+    'reports the actual WSL Codex setup outcome when %s',
+    async (_case, hasLinux, previous, failed) => {
+      setPlatform('linux');
+      vi.stubEnv('WSL_DISTRO_NAME', 'Ubuntu');
+      const codexDir = path.join(tempHome, 'active-codex');
+      vi.stubEnv('CODEX_HOME', codexDir);
+      const oldExit = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        await fs.mkdir(codexDir);
+        const windows = await createWslInstallation('windows-npm', windowsHeader());
+        const linux = hasLinux
+          ? await createWslInstallation('linux-npm', Buffer.from([0x7f, 0x45, 0x4c, 0x46]))
+          : '';
+        const launchers = previous === 'bare-linux' ? [linux, windows] : [windows, linux];
+        vi.stubEnv(
+          'PATH',
+          launchers
+            .filter(Boolean)
+            .map((launcher) => path.dirname(launcher))
+            .join(path.delimiter),
+        );
+        if (hasLinux) execFileMock.mockImplementationOnce(failCodexRegistration);
+        const configPath = path.join(codexDir, 'config.toml');
+        const command = {
+          'bare-windows': 'gitnexus',
+          'bare-linux': 'gitnexus',
+          'windows-drive': 'C:\\Program Files\\GitNexus\\gitnexus.cmd',
+          'windows-unc': '\\\\server\\tools\\gitnexus.cmd',
+          linux,
+          windows,
+          absent: '',
+        }[previous];
+        const existing = `[mcp_servers.gitnexus]\ncommand = ${JSON.stringify(command)}\nargs = ["mcp"]\n`;
+        if (previous !== 'absent') await fs.writeFile(configPath, existing);
+        const { setupCommand } = await import('../../src/cli/setup.js');
+        await setupCommand({ codingAgent: 'codex' });
+        expect(process.exitCode).toBe(failed ? 1 : undefined);
+        const saved = await fs.readFile(configPath, 'utf8');
+        if (previous === 'absent') expect(saved).toContain('command = ' + JSON.stringify(linux));
+        else expect(saved).toBe(existing);
+        if (failed) {
+          expect(logLines()).toContain('Windows-native GitNexus');
+          expect(logLines()).not.toContain('MCP is ready!');
+        } else {
+          expect(logLines()).toContain('MCP is ready!');
+        }
+      } finally {
+        process.exitCode = oldExit;
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.skipIf(path.sep !== '/').each([1, 32])(
+    'checks each WSL PATH candidate once up to match %s',
+    async (position) => {
+      setPlatform('linux');
+      vi.stubEnv('WSL_DISTRO_NAME', 'Ubuntu');
+      try {
+        const linux = await createWslInstallation(
+          'linux-npm',
+          Buffer.from([0x7f, 0x45, 0x4c, 0x46]),
+        );
+        const entries = Array.from({ length: 64 }, (_, i) => path.join(tempHome, 'path-' + i));
+        entries[position - 1] = path.dirname(linux);
+        vi.stubEnv('PATH', entries.join(path.delimiter));
+        const { setupCommand } = await import('../../src/cli/setup.js');
+        const stat = vi.spyOn(fsSync, 'statSync');
+        await setupCommand({ codingAgent: 'claude' });
+        const candidates = new Set(entries.map((entry) => path.join(entry, 'gitnexus')));
+        const checked = stat.mock.calls
+          .map(([file]) => file)
+          .filter((file) => typeof file === 'string' && candidates.has(file));
+        expect(checked).toEqual(
+          entries.slice(0, position).map((entry) => path.join(entry, 'gitnexus')),
+        );
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.skipIf(path.sep !== '/').each([
+    ['absolute batch', false, true],
+    ['bare batch', false, true],
+    ['absolute batch', true, true],
+    ['missing', false, true],
+    ['missing', true, true],
+    ['Linux .cmd', false, false],
+  ] as const)(
+    'handles a saved %s command when Codex is unavailable: %s',
+    async (kind, unavailable, registers) => {
+      setPlatform('linux');
+      vi.stubEnv('WSL_DISTRO_NAME', 'Ubuntu');
+      const oldExit = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        const linux = await createWslInstallation(
+          'linux-npm',
+          Buffer.from([0x7f, 0x45, 0x4c, 0x46]),
+        );
+        const bin = path.dirname(linux);
+        const batch = path.join(bin, 'gitnexus.cmd');
+        await fs.writeFile(
+          batch,
+          kind === 'Linux .cmd' ? '#!/bin/sh\nexit 0\n' : '@ECHO off\r\nGOTO start\r\n:start\r\n',
+          { mode: 0o755 },
+        );
+        const saved = {
+          'bare batch': 'gitnexus.cmd',
+          'absolute batch': batch,
+          missing: path.join(bin, 'missing'),
+          'Linux .cmd': batch,
+        }[kind];
+        const codexDir = path.join(tempHome, 'active-codex');
+        vi.stubEnv('CODEX_HOME', codexDir);
+        vi.stubEnv('PATH', bin);
+        await fs.mkdir(codexDir);
+        const file = path.join(codexDir, 'config.toml');
+        const raw =
+          '[mcp_servers.gitnexus]\ncommand = ' +
+          JSON.stringify(saved) +
+          '\nargs = ["mcp"]\nenv = { KEEP = "yes" }\n';
+        await fs.writeFile(file, raw);
+        if (unavailable) execFileMock.mockImplementationOnce(failCodexRegistration);
+        const { setupCommand } = await import('../../src/cli/setup.js');
+        await setupCommand({ codingAgent: 'codex' });
+        if (registers) {
+          expect(execFileMock).toHaveBeenCalledWith(
+            'codex',
+            ['mcp', 'add', 'gitnexus', '--', linux, 'mcp'],
+            expect.any(Object),
+            expect.any(Function),
+          );
+        } else {
+          expect(execFileMock).not.toHaveBeenCalled();
+        }
+        if (unavailable) {
+          expect(process.exitCode).toBe(1);
+          expect(logLines()).toContain(linux);
+          expect(logLines()).not.toContain('MCP is ready!');
+        } else {
+          expect(process.exitCode).toBeUndefined();
+          expect(logLines()).toContain('MCP is ready!');
+        }
+        // The stub records registration. The TOML fallback preserves user-owned fields.
+        expect(await fs.readFile(file, 'utf8')).toBe(raw);
+      } finally {
+        process.exitCode = oldExit;
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.skipIf(path.sep !== '/').each([
+    ['absolute', true],
+    ['name', true],
+    ['missing absolute', false],
+    ['missing name', false],
+  ] as const)(
+    'checks a saved Codex stdio command under a Windows-only WSL PATH (%s)',
+    async (reference, available) => {
+      setPlatform('linux');
+      vi.stubEnv('WSL_DISTRO_NAME', 'Ubuntu');
+      const previousExitCode = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        const windows = await createWslInstallation('windows-npm', windowsHeader());
+        const linux = await createWslInstallation(
+          'private-npm',
+          Buffer.from([0x7f, 0x45, 0x4c, 0x46]),
+        );
+        const directory = path.dirname(linux);
+        const privateName = 'private-gitnexus';
+        const pinned = path.join(directory, privateName);
+        await fs.rename(linux, pinned);
+        const search =
+          reference === 'name' ? [path.dirname(windows), directory] : [path.dirname(windows)];
+        vi.stubEnv('PATH', search.join(path.delimiter));
+        const command = {
+          absolute: pinned,
+          name: privateName,
+          'missing absolute': path.join(directory, 'missing'),
+          'missing name': 'missing',
+        }[reference];
+        const codexDir = path.join(tempHome, 'active-codex');
+        vi.stubEnv('CODEX_HOME', codexDir);
+        await fs.mkdir(codexDir);
+        const config = path.join(codexDir, 'config.toml');
+        const saved = `[mcp_servers.gitnexus]\ncommand = ${JSON.stringify(command)}\nargs = ["mcp"]\nenv = { KEEP = "yes" }\n`;
+        await fs.writeFile(config, saved);
+        const stat = vi.spyOn(fsSync, 'statSync');
+
+        const { setupCommand } = await import('../../src/cli/setup.js');
+        await setupCommand({ codingAgent: 'codex' });
+
+        expect(process.exitCode).toBe(available ? undefined : 1);
+        expect(await fs.readFile(config, 'utf8')).toBe(saved);
+        expect(execFileMock).not.toHaveBeenCalled();
+        if (available) {
+          expect(stat.mock.calls.map(([file]) => file)).not.toContain(windows);
+          expect(logLines()).toContain('Codex (existing MCP entry kept)');
+        } else {
+          expect(logLines()).toContain('Only Windows-native GitNexus installations');
+          expect(logLines()).not.toContain('MCP is ready!');
+        }
+      } finally {
+        process.exitCode = previousExitCode;
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it('preserves HTTP MCP entries without local executable discovery under WSL', async () => {
+    setPlatform('linux');
+    vi.stubEnv('WSL_DISTRO_NAME', 'Ubuntu');
+    vi.stubEnv('WSL_INTEROP', undefined);
+
+    try {
+      const launcher = await createWslInstallation('windows-npm', windowsHeader());
+      vi.stubEnv('PATH', path.dirname(launcher));
+      const stat = vi.spyOn(fsSync, 'statSync');
+      const claudePath = path.join(tempHome, '.claude.json');
+      const cursorDir = path.join(tempHome, '.cursor');
+      const cursorPath = path.join(cursorDir, 'mcp.json');
+
+      const originalConfig = JSON.stringify({
+        mcpServers: {
+          gitnexus: {
+            type: 'http',
+            url: 'http://localhost:4747/mcp',
+          },
+        },
+      });
+
+      await fs.mkdir(cursorDir, { recursive: true });
+      await fs.writeFile(claudePath, originalConfig);
+      await fs.writeFile(cursorPath, originalConfig);
+
+      const { setupCommand } = await import('../../src/cli/setup.js');
+
+      await setupCommand({
+        codingAgent: ['claude', 'cursor'],
+      });
+
+      expect(await fs.readFile(claudePath, 'utf-8')).toBe(originalConfig);
+      expect(await fs.readFile(cursorPath, 'utf-8')).toBe(originalConfig);
+
+      expect(execFileSyncMock).not.toHaveBeenCalled();
+      expect(stat.mock.calls.map(([file]) => file)).not.toContain(launcher);
+
+      expect(console.log).toHaveBeenCalledWith(
+        expect.stringContaining('Claude Code (existing HTTP MCP entry kept)'),
+      );
+
+      expect(console.log).toHaveBeenCalledWith(
+        expect.stringContaining('Cursor (existing HTTP MCP entry kept)'),
+      );
+    } finally {
+      vi.unstubAllEnvs();
+    }
   });
 
   it('uses global binary path when gitnexus is on PATH', async () => {
@@ -305,26 +965,66 @@ describe('setupClaudeCode', () => {
     });
   });
 
-  it('copies shared hook helpers to ~/.claude/hooks/gitnexus/', async () => {
+  it('installs only a package-entrypoint launcher and removes obsolete helper copies', async () => {
     setPlatform('linux');
+    const destHooksDir = path.join(tempHome, '.claude', 'hooks', 'gitnexus');
+    await fs.mkdir(destHooksDir, { recursive: true });
+    for (const file of [
+      'hook-lock.cjs',
+      'hook-db-lock-probe.cjs',
+      'win-rm-list-json.ps1',
+      'resolve-analyze-cmd.cjs',
+      'registry-query.cjs',
+    ]) {
+      await fs.writeFile(path.join(destHooksDir, file), 'obsolete copy');
+    }
+    await fs.writeFile(path.join(destHooksDir, 'user-note.txt'), 'keep me');
+    await fs.writeFile(path.join(destHooksDir, 'claude-hook-runtime.cjs'), 'user-owned runtime');
 
     const { setupCommand } = await import('../../src/cli/setup.js');
     await setupCommand();
 
-    const destHooksDir = path.join(tempHome, '.claude', 'hooks', 'gitnexus');
-    await expect(fs.access(path.join(destHooksDir, 'hook-lock.cjs'))).resolves.toBeUndefined();
-    await expect(
-      fs.access(path.join(destHooksDir, 'hook-db-lock-probe.cjs')),
-    ).resolves.toBeUndefined();
-    await expect(
-      fs.access(path.join(destHooksDir, 'win-rm-list-json.ps1')),
-    ).resolves.toBeUndefined();
-    // The Claude adapter top-level require()s this; without it the installed
-    // hook would crash with MODULE_NOT_FOUND (the antigravity-side bug class).
-    await expect(
-      fs.access(path.join(destHooksDir, 'resolve-analyze-cmd.cjs')),
-    ).resolves.toBeUndefined();
-    await expect(fs.access(path.join(destHooksDir, 'registry-query.cjs'))).resolves.toBeUndefined();
+    expect((await fs.readdir(destHooksDir)).sort()).toEqual([
+      'claude-hook-runtime.cjs',
+      'gitnexus-hook.cjs',
+      'gitnexus-hook.json',
+      'user-note.txt',
+    ]);
+    expect(await fs.readFile(path.join(destHooksDir, 'user-note.txt'), 'utf8')).toBe('keep me');
+    expect(await fs.readFile(path.join(destHooksDir, 'claude-hook-runtime.cjs'), 'utf8')).toBe(
+      'user-owned runtime',
+    );
+    const authoredLauncher = await fs.readFile(
+      path.resolve(__dirname, '../../../gitnexus-claude-plugin/hooks/gitnexus-hook.js'),
+      'utf8',
+    );
+    expect(
+      await fs.readFile(path.resolve(__dirname, '../../dist/cli/claude-hook-launcher.cjs'), 'utf8'),
+      'Run npm run build after editing the authored Claude launcher',
+    ).toBe(authoredLauncher);
+    expect(await fs.readFile(path.join(destHooksDir, 'gitnexus-hook.cjs'), 'utf8')).toBe(
+      authoredLauncher,
+    );
+    expect(
+      JSON.parse(await fs.readFile(path.join(destHooksDir, 'gitnexus-hook.json'), 'utf8')),
+    ).toEqual({
+      version: PKG_VERSION,
+      cliPath: path.resolve(__dirname, '../../dist/cli/index.js'),
+    });
+
+    // Execute the installed launcher with no copied dependencies beside it.
+    const { spawnSync } =
+      await vi.importActual<typeof import('node:child_process')>('node:child_process');
+    const child = spawnSync(process.execPath, [path.join(destHooksDir, 'gitnexus-hook.cjs')], {
+      input: JSON.stringify({ hook_event_name: 'PreToolUse', tool_name: 'Read', cwd: tempHome }),
+      encoding: 'utf8',
+      timeout: 5000,
+      env: { ...process.env, GITNEXUS_DEBUG: 'true' },
+    });
+    expect(child.error).toBeUndefined();
+    expect(child.status, child.stderr).toBe(0);
+    expect(child.stdout).toBe('');
+    expect(child.stderr).toBe('');
   });
 
   it('records errors and returns the failed REQUIRED helpers when copies fail', async () => {
@@ -339,16 +1039,18 @@ describe('setupClaudeCode', () => {
         'Claude Code hooks',
         result,
       );
-      expect(result.errors.length).toBe(5);
+      expect(result.errors.length).toBe(7);
       expect(result.errors.some((e) => e.includes('resolve-analyze-cmd.cjs'))).toBe(true);
       expect(result.errors.some((e) => e.includes('registry-query.cjs'))).toBe(true);
       expect(result.errors.every((e) => e.startsWith('Claude Code hooks:'))).toBe(true);
       // Only the hard-required .cjs helpers gate registration; win-rm is best-effort.
       expect([...failedRequired].sort()).toEqual([
+        'git-mutation-command.cjs',
         'hook-db-lock-probe.cjs',
         'hook-lock.cjs',
         'registry-query.cjs',
         'resolve-analyze-cmd.cjs',
+        'search-command-pattern.cjs',
       ]);
       expect(failedRequired).not.toContain('win-rm-list-json.ps1');
     } finally {
@@ -368,6 +1070,8 @@ describe('setupClaudeCode', () => {
         'hook-db-lock-probe.cjs',
         'resolve-analyze-cmd.cjs',
         'registry-query.cjs',
+        'git-mutation-command.cjs',
+        'search-command-pattern.cjs',
       ]) {
         await fs.writeFile(path.join(srcDir, h), '// stub\n', 'utf-8');
       }
@@ -381,29 +1085,40 @@ describe('setupClaudeCode', () => {
     }
   });
 
-  it('does not register the Claude hook when a required helper fails to copy (fail closed)', async () => {
-    setPlatform('linux');
-    const realCopyFile = fs.copyFile.bind(fs);
-    vi.spyOn(fs, 'copyFile').mockImplementation(((src: any, dest: any, ...rest: any[]) => {
-      if (String(src).endsWith('resolve-analyze-cmd.cjs')) {
-        return Promise.reject(new Error('simulated copy failure'));
+  it.each(['entrypoint', 'launcher'])(
+    'does not register the Claude hook when its %s is unavailable',
+    async (unavailable) => {
+      setPlatform('linux');
+      const entrypoint = path.resolve(__dirname, '../../hooks/claude/gitnexus-hook.cjs');
+      const launcher = path.join(tempHome, '.claude', 'hooks', 'gitnexus', 'gitnexus-hook.cjs');
+      if (unavailable === 'entrypoint') {
+        const realAccess = fs.access.bind(fs);
+        vi.spyOn(fs, 'access').mockImplementation(async (file, ...rest) => {
+          if (String(file) === entrypoint) throw new Error('missing entrypoint');
+          return realAccess(file, ...rest);
+        });
+      } else {
+        const realOpen = fs.open.bind(fs);
+        vi.spyOn(fs, 'open').mockImplementation(async (file, ...rest) => {
+          if (String(file).startsWith(`${launcher}.tmp.`)) throw new Error('cannot stage launcher');
+          return realOpen(file, ...rest);
+        });
       }
-      return realCopyFile(src, dest, ...rest);
-    }) as typeof fs.copyFile);
 
-    const { setupCommand } = await import('../../src/cli/setup.js');
-    await setupCommand();
+      const { setupCommand } = await import('../../src/cli/setup.js');
+      await setupCommand();
 
-    // Registration must have been skipped — settings.json must not reference the hook.
-    const settingsPath = path.join(tempHome, '.claude', 'settings.json');
-    let registered = false;
-    try {
-      registered = (await fs.readFile(settingsPath, 'utf-8')).includes('gitnexus-hook.cjs');
-    } catch {
-      registered = false;
-    }
-    expect(registered).toBe(false);
-  });
+      // Registration must have been skipped — settings.json must not reference the hook.
+      const settingsPath = path.join(tempHome, '.claude', 'settings.json');
+      let registered = false;
+      try {
+        registered = (await fs.readFile(settingsPath, 'utf-8')).includes('gitnexus-hook.cjs');
+      } catch {
+        registered = false;
+      }
+      expect(registered).toBe(false);
+    },
+  );
 
   it('falls back to npx on Windows when no .cmd/.bat wrapper is found', async () => {
     setPlatform('win32');
@@ -958,10 +1673,143 @@ describe('Codex hooks (installClaudeSchemaHooks)', () => {
   });
 });
 
+describe.each([
+  { id: 'claude', directory: '.claude', settings: 'settings.json', label: 'Claude Code' },
+  { id: 'codex', directory: '.codex', settings: 'hooks.json', label: 'Codex' },
+] as const)('$label hook installation safety', ({ id, directory, settings, label }) => {
+  let tempHome: string;
+  let settingsPath: string;
+  let hooksDir: string;
+
+  beforeEach(async () => {
+    vi.resetModules();
+    vi.clearAllMocks();
+    tempHome = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-hook-install-'));
+    vi.stubEnv('HOME', tempHome);
+    vi.stubEnv('USERPROFILE', tempHome);
+    vi.stubEnv('CODEX_HOME', undefined);
+    await fs.mkdir(path.join(tempHome, directory));
+    settingsPath = path.join(tempHome, directory, settings);
+    hooksDir = path.join(tempHome, directory, 'hooks', 'gitnexus');
+    vi.spyOn(console, 'log').mockImplementation(() => {});
+  });
+
+  afterEach(async () => {
+    vi.restoreAllMocks();
+    vi.unstubAllEnvs();
+    await fs.rm(tempHome, { recursive: true, force: true });
+  });
+
+  it('sets the fresh PreToolUse and PostToolUse timeouts to 150 seconds', async () => {
+    const { setupCommand } = await import('../../src/cli/setup.js');
+    await setupCommand({ codingAgent: id });
+
+    const config = JSON.parse(await fs.readFile(settingsPath, 'utf8'));
+    expect(config.hooks.PreToolUse[0].hooks[0].timeout).toBe(150);
+    expect(config.hooks.PostToolUse[0].hooks[0].timeout).toBe(150);
+    expect(logLines()).not.toContain('migrated timeout');
+  });
+
+  it('reports the 10-second migration and preserves other budgets and JSONC comments', async () => {
+    const { setupCommand } = await import('../../src/cli/setup.js');
+    await setupCommand({ codingAgent: id });
+    const config = JSON.parse(await fs.readFile(settingsPath, 'utf8'));
+    config.hooks.PreToolUse[0].hooks[0].timeout = 10;
+    config.hooks.PostToolUse[0].hooks[0].timeout = 10;
+    config.hooks.PreToolUse[0].hooks.push({ type: 'command', command: 'mine', timeout: 10 });
+    config.hooks.PostToolUse[0].hooks.push({
+      ...config.hooks.PostToolUse[0].hooks[0],
+      timeout: 75,
+    });
+    const original = '// keep this comment\n' + JSON.stringify(config, null, 2);
+    await fs.writeFile(settingsPath, original);
+    vi.mocked(console.log).mockClear();
+
+    await setupCommand({ codingAgent: id });
+
+    const raw = await fs.readFile(settingsPath, 'utf8');
+    expect(raw).toContain('// keep this comment');
+    const { parse, applyEdits, modify } = await import('jsonc-parser');
+    const updated = parse(raw);
+    expect(updated.hooks.PreToolUse[0].hooks[0].timeout).toBe(150);
+    expect(updated.hooks.PostToolUse[0].hooks[0].timeout).toBe(150);
+    expect(updated.hooks.PreToolUse[0].hooks[1].timeout).toBe(10);
+    expect(updated.hooks.PostToolUse[0].hooks[1].timeout).toBe(75);
+    // Only the two timeout spans may change, including their surrounding whitespace.
+    let restored = raw;
+    for (const event of ['PreToolUse', 'PostToolUse']) {
+      restored = applyEdits(
+        restored,
+        modify(restored, ['hooks', event, 0, 'hooks', 0, 'timeout'], 10, {}),
+      );
+    }
+    expect(restored).toBe(original);
+    expect(logLines()).toContain('migrated timeout 10s → 150s (including customized 10s values)');
+  });
+
+  it('does not migrate malformed JSONC even when the parser recovers both registered hooks', async () => {
+    const { setupCommand } = await import('../../src/cli/setup.js');
+    await setupCommand({ codingAgent: id });
+    const config = JSON.parse(await fs.readFile(settingsPath, 'utf8'));
+    config.hooks.PreToolUse[0].hooks[0].timeout = 10;
+    config.hooks.PostToolUse[0].hooks[0].timeout = 10;
+    const malformed = '// preserve me\n' + JSON.stringify(config, null, 2) + '\ninvalid';
+    await fs.writeFile(settingsPath, malformed);
+    vi.mocked(console.log).mockClear();
+
+    await setupCommand({ codingAgent: id });
+
+    expect(await fs.readFile(settingsPath, 'utf8')).toBe(malformed);
+    expect(logLines()).toContain(`${label} hooks: ${settings} is corrupt`);
+    expect(logLines()).not.toContain('migrated timeout');
+    expect(logLines()).not.toContain(`${label} hooks (already configured)`);
+  });
+
+  it.each(['gitnexus-hook.json', 'gitnexus-hook.cjs'])(
+    'preserves a working install when staging %s fails partway through writing',
+    async (failedFile) => {
+      const { setupCommand } = await import('../../src/cli/setup.js');
+      await setupCommand({ codingAgent: id });
+      const launcherPath = path.join(hooksDir, 'gitnexus-hook.cjs');
+      const configPath = path.join(hooksDir, 'gitnexus-hook.json');
+      const launcherBefore = await fs.readFile(launcherPath, 'utf8');
+      const configBefore = await fs.readFile(configPath, 'utf8');
+      const settingsBefore = await fs.readFile(settingsPath, 'utf8');
+      const userFile = path.join(hooksDir, `${failedFile}.tmp.user-owned`);
+      await fs.writeFile(userFile, 'keep me');
+      const realOpen = fs.open.bind(fs);
+      let interrupted = false;
+      vi.spyOn(fs, 'open').mockImplementation(async (file, ...rest) => {
+        const handle = await realOpen(file, ...rest);
+        if (String(file).startsWith(path.join(hooksDir, `${failedFile}.tmp.`))) {
+          const realWrite = handle.writeFile.bind(handle);
+          vi.spyOn(handle, 'writeFile').mockImplementation(async () => {
+            await realWrite('partial bytes');
+            interrupted = true;
+            throw new Error('interrupted staging write');
+          });
+        }
+        return handle;
+      });
+      vi.mocked(console.log).mockClear();
+
+      await setupCommand({ codingAgent: id });
+
+      expect(interrupted).toBe(true);
+      expect(await fs.readFile(launcherPath, 'utf8')).toBe(launcherBefore);
+      expect(await fs.readFile(configPath, 'utf8')).toBe(configBefore);
+      expect(await fs.readFile(settingsPath, 'utf8')).toBe(settingsBefore);
+      expect(await fs.readFile(userFile, 'utf8')).toBe('keep me');
+      expect((await fs.readdir(hooksDir)).sort()).toEqual(
+        ['gitnexus-hook.cjs', 'gitnexus-hook.json', path.basename(userFile)].sort(),
+      );
+      expect(logLines()).toContain('skipping hook registration');
+    },
+  );
+});
+
 describe('setup — non-ENOENT read/stat failures are surfaced, not masked', () => {
   let tempHome: string;
-  let originalHome: string | undefined;
-  let originalUserProfile: string | undefined;
 
   const errnoError = (code: string) =>
     Object.assign(new Error(`${code}: simulated failure`), { code });
@@ -970,19 +1818,17 @@ describe('setup — non-ENOENT read/stat failures are surfaced, not masked', () 
     vi.resetModules();
     vi.clearAllMocks();
 
-    originalHome = process.env.HOME;
-    originalUserProfile = process.env.USERPROFILE;
     tempHome = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-enoent-narrow-'));
-    process.env.HOME = tempHome;
-    process.env.USERPROFILE = tempHome;
+    vi.stubEnv('HOME', tempHome);
+    vi.stubEnv('USERPROFILE', tempHome);
+    vi.stubEnv('CODEX_HOME', undefined);
 
     vi.spyOn(console, 'log').mockImplementation(() => {});
   });
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    process.env.HOME = originalHome;
-    process.env.USERPROFILE = originalUserProfile;
+    vi.unstubAllEnvs();
     await fs.rm(tempHome, { recursive: true, force: true });
   });
 

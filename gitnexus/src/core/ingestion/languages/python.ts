@@ -9,7 +9,7 @@
  */
 
 import type { NodeLabel } from 'gitnexus-shared';
-import { SupportedLanguages } from 'gitnexus-shared';
+import { isNotebookFilename, SupportedLanguages } from 'gitnexus-shared';
 import { createClassExtractor } from '../class-extractors/generic.js';
 import { pythonClassConfig } from '../class-extractors/configs/python.js';
 import { defineLanguage } from '../language-provider.js';
@@ -218,9 +218,22 @@ function normalizePythonStringLiteral(text: string): string | undefined {
   return raw.replace(/\s+/g, ' ');
 }
 
+const pythonClassExtractor = createClassExtractor(pythonClassConfig, {
+  cacheEnclosingScopes: true,
+});
+
+const pythonResolveContainerTypeOwner = (
+  node: SyntaxNode,
+): { readonly name: string; readonly label: NodeLabel } | null => {
+  const owner = pythonClassExtractor.extract(node);
+  return owner === null ? null : { name: owner.qualifiedName, label: owner.type };
+};
+
 export const pythonProvider = defineLanguage({
   id: SupportedLanguages.Python,
   rename: pythonRenameProvider,
+  // Notebook captures map JSON rows but retain extracted Python columns.
+  referenceSourceText: (_text, filePath) => (isNotebookFilename(filePath) ? null : undefined),
   extensions: ['.py', '.ipynb'],
   entryPointPatterns: [/^app$/, /^(get|post|put|delete|patch)_/i, /^api_/, /^view_/],
   astFrameworkPatterns: [
@@ -246,7 +259,8 @@ export const pythonProvider = defineLanguage({
   synthesizeStructureMembers: synthesizePythonInstanceFields,
   methodExtractor: createMethodExtractor(pythonMethodConfig),
   variableExtractor: createVariableExtractor(pythonVariableConfig),
-  classExtractor: createClassExtractor(pythonClassConfig),
+  classExtractor: pythonClassExtractor,
+  resolveContainerTypeOwner: pythonResolveContainerTypeOwner,
   descriptionExtractor: pythonDescriptionExtractor,
   builtInNames: BUILT_INS,
   isExternalModuleSpecifier: isPythonStdlibModule,

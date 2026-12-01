@@ -507,6 +507,25 @@ describe('wikiCommand provider switch persistence', () => {
     });
   });
 
+  it('fills in the Anthropic endpoint and default model when switching to anthropic', async () => {
+    const saveCLIConfig = await saveProviderSwitch(
+      {
+        provider: 'minimax',
+        apiKey: 'old-minimax-key',
+        baseUrl: 'https://api.minimax.io/v1',
+        model: 'MiniMax-M3',
+      },
+      { provider: 'anthropic', apiKey: 'sk-ant-new' },
+    );
+
+    expect(saveCLIConfig).toHaveBeenCalledWith({
+      provider: 'anthropic',
+      apiKey: 'sk-ant-new',
+      baseUrl: 'https://api.anthropic.com/v1',
+      model: 'claude-opus-5-5',
+    });
+  });
+
   it('saves grok model to grokModel instead of the HTTP model field', async () => {
     const saveCLIConfig = await saveProviderSwitch(
       {
@@ -2064,8 +2083,7 @@ describe('WikiGenerator lang-mismatch cache guard', () => {
 
   it('throws an actionable error when commit matches but lang differs', async () => {
     vi.doMock('child_process', () => ({
-      execSync: vi.fn().mockReturnValue('abc123\n'),
-      execFileSync: vi.fn(),
+      execFileSync: vi.fn().mockReturnValue('abc123\n'),
     }));
 
     const { WikiGenerator } = await import('../../src/core/wiki/generator.js');
@@ -2098,8 +2116,7 @@ describe('WikiGenerator lang-mismatch cache guard', () => {
 
   it('returns up-to-date when commit and lang both match', async () => {
     vi.doMock('child_process', () => ({
-      execSync: vi.fn().mockReturnValue('abc123\n'),
-      execFileSync: vi.fn(),
+      execFileSync: vi.fn().mockReturnValue('abc123\n'),
     }));
 
     const { WikiGenerator } = await import('../../src/core/wiki/generator.js');
@@ -2132,8 +2149,7 @@ describe('WikiGenerator lang-mismatch cache guard', () => {
 
   it('returns up-to-date for legacy meta without lang field when no --lang given', async () => {
     vi.doMock('child_process', () => ({
-      execSync: vi.fn().mockReturnValue('abc123\n'),
-      execFileSync: vi.fn(),
+      execFileSync: vi.fn().mockReturnValue('abc123\n'),
     }));
 
     const { WikiGenerator } = await import('../../src/core/wiki/generator.js');
@@ -2192,10 +2208,9 @@ describe('WikiGenerator grouping prompt isolation', () => {
     }));
 
     vi.doMock('child_process', () => ({
-      execSync: vi.fn().mockImplementation(() => {
+      execFileSync: vi.fn().mockImplementation(() => {
         throw new Error('not a git repo');
       }),
-      execFileSync: vi.fn(),
     }));
 
     const llmClient = await import('../../src/core/wiki/llm-client.js');

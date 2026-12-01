@@ -16,6 +16,13 @@
  */
 import type { RouteFrameworkAlias } from '../core/ingestion/language-provider.js';
 
+const instructionFiles = ['AGENTS.md', 'CLAUDE.md'] as const;
+export type InstructionFile = (typeof instructionFiles)[number];
+
+export function selectedInstructionFiles(selected?: InstructionFile): InstructionFile[] {
+  return instructionFiles.filter((name) => selected === undefined || name === selected);
+}
+
 export interface AnalyzeOptions {
   /** Keep this repository current with serialized incremental refreshes. */
   watch?: boolean;
@@ -44,6 +51,7 @@ export interface AnalyzeOptions {
   verbose?: boolean;
   /** Skip AGENTS.md and CLAUDE.md gitnexus block updates. */
   skipAgentsMd?: boolean;
+  instructionFile?: InstructionFile;
   /**
    * Build the control-flow-graph / PDG substrate (#2081 M1). Opt-in; off by
    * default. Threaded to both the worker (CFG build) and scope-resolution
@@ -127,6 +135,8 @@ export interface AnalyzeOptions {
    * Integer, minimum 200; CLI-only (not a `.gitnexusrc` key).
    */
   memoryBudget?: string;
+  /** Total process-family reservation, separate from the main V8 heap flag. */
+  resourceBudget?: string;
   /** Parse worker pool size (>=1); 0 is rejected (no sequential mode). */
   workers?: string;
   /** Process-detection process cap. Positive integer string; `0` is invalid. */

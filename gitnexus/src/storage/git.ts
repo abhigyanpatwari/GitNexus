@@ -1,5 +1,5 @@
 import { execFileSync, execSync, spawnSync } from 'child_process';
-import { statSync, existsSync } from 'fs';
+import { statSync, existsSync, lstatSync, realpathSync } from 'fs';
 import path from 'path';
 import os from 'os';
 import { logger } from '../core/logger.js';
@@ -585,6 +585,21 @@ export const getCoreExcludesFilePath = (fromPath: string): string => {
  */
 export const resolveRepoIdentityRoot = (fromPath: string): string => {
   const resolved = path.resolve(fromPath);
+  // An ordinary checkout is its own identity root. Let Git interpret worktrees,
+  // symlinks, common-directory indirection and environment overrides as before.
+  try {
+    const gitDir = path.join(resolved, '.git');
+    if (
+      process.env.GIT_DIR === undefined &&
+      process.env.GIT_COMMON_DIR === undefined &&
+      lstatSync(gitDir).isDirectory() &&
+      !existsSync(path.join(gitDir, 'commondir')) &&
+      realpathSync.native(resolved) === resolved
+    )
+      return resolved;
+  } catch {
+    // Missing or unreadable paths retain the existing Git/fallback behavior.
+  }
   const canonical = getCanonicalRepoRoot(resolved);
   if (!canonical) return resolved; // non-git → use as-is
   if (canonical === resolved) return canonical; // canonical checkout
@@ -719,6 +734,26 @@ export const getCurrentBranch = (repoPath: string): string | null => {
   }
 };
 
+/** Read HEAD and its branch together; callers must refresh after waiting for a lock. */
+export const getCurrentCheckout = (repoPath: string): { commit: string; branch: string | null } => {
+  try {
+    const lines = execFileSync('git', ['rev-parse', 'HEAD', '--abbrev-ref', 'HEAD'], {
+      cwd: repoPath,
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      windowsHide: true,
+    })
+      .trim()
+      .split(/\r?\n/);
+    if (lines.length === 2 && lines[0] && lines[1]) {
+      return { commit: lines[0], branch: lines[1] === 'HEAD' ? null : lines[1] };
+    }
+  } catch {
+    // Preserve independent results if Git can resolve only one of the values.
+  }
+  return { commit: getCurrentCommit(repoPath), branch: getCurrentBranch(repoPath) };
+};
+
 /**
  * Local `refs/heads` names, or `null` when the directory is not a git
  * worktree or git cannot run. An empty array means the listing succeeded
@@ -848,21 +883,21 @@ function unquoteCStyleGitToken(quoted: string): string | undefined {
   if (quoted.length < 2 || quoted[0] !== '"' || quoted[quoted.length - 1] !== '"') {
     return undefined;
   }
-  // Git C-quotes are byte-oriented: non-ASCII is `\nnn` octal of the UTF-8
-  // code units, not JS UTF-16 characters.
+  // Octal escapes represent bytes; core.quotePath=false leaves Unicode code points literal.
+  const chars = Array.from(quoted);
   const bytes: number[] = [];
   const pushChar = (ch: string): void => {
     const code = ch.charCodeAt(0);
     if (code < 0x80) bytes.push(code);
     else bytes.push(...new TextEncoder().encode(ch));
   };
-  for (let i = 1; i < quoted.length - 1; i++) {
-    const ch = quoted[i];
+  for (let i = 1; i < chars.length - 1; i++) {
+    const ch = chars[i];
     if (ch !== '\\') {
       pushChar(ch);
       continue;
     }
-    const next = quoted[++i];
+    const next = chars[++i];
     if (next === undefined) return undefined;
     switch (next) {
       case '\\':
@@ -896,8 +931,8 @@ function unquoteCStyleGitToken(quoted: string): string | undefined {
           break;
         }
         let oct = next;
-        while (oct.length < 3 && i + 1 < quoted.length - 1) {
-          const digit = quoted[i + 1];
+        while (oct.length < 3 && i + 1 < chars.length - 1) {
+          const digit = chars[i + 1];
           if (digit < '0' || digit > '7') break;
           oct += digit;
           i++;
