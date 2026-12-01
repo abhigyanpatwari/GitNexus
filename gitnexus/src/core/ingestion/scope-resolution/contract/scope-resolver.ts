@@ -482,7 +482,9 @@ export interface ScopeResolver {
    * read `statementsAt`, which lists each group as one statement edge, and
    * `importEdgeFiles` / `groupTargets` for its files. A provider hook that
    * reads namespace targets from `edgesAt` must move to those first. Return
-   * the same array for every importer of the same module.
+   * the same array for every importer of the same module, so the module is
+   * stored once; an importer inside the module it imports may get its own
+   * list (the module's files without itself), which is stored apart.
    *
    * Comparing the two forms through the pipeline
    * (`GITNEXUS_DISABLE_IMPORT_GROUPS=1`) is not enough before opting in: a

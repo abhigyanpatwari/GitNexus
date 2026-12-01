@@ -379,6 +379,18 @@ describe.skipIf(!swiftAvailable)('Swift import X: uses only through a standard o
       ['Mem/Vec3.swift'],
     ],
     [
+      'every overload of the token used on an inferred local next to a typed operand',
+      'MixedOp',
+      ['Mem/Factory.swift', 'Mem/MakeVec2.swift', 'Mem/Vec2.swift', 'Mem/Vec3.swift'],
+      ['Mem/Vec3.swift'],
+    ],
+    [
+      'only the overloads on the types of operands the importer types',
+      'TypedMixedOp',
+      ['Mem/MakeVec2.swift', 'Mem/Vec2.swift'],
+      [],
+    ],
+    [
       'every overload of the token used on results of a function no module declares',
       'UpperFnOp',
       ['Mem/Vec2.swift', 'Mem/Vec3.swift'],

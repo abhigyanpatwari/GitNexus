@@ -500,33 +500,48 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
     ['_ = v + v', [['+', 'v']]],
     ['let v = Factory().make()\n    _ = v + v', [['+']]],
     ['_ = make() < make()', [['<', 'make']]],
-    ['_ = xs[0] < Factory().make()', [['<', 'xs']]],
-    ['total += item.amount', [['+=', 'total']]],
+    ['_ = xs[0] < make()', [['<', 'make', 'xs']]],
+    ['_ = xs[0] < Factory().make()', [['<']]],
+    ['total += item.amount', [['+=']]],
+    ['total += amount', [['+=', 'amount', 'total']]],
     // A chain is regrouped by precedence: `==` binds tighter than `&&`, whose
     // operands are then `Bool`s.
     ['_ = a.x == b.y && p == p', [['==']]],
-    ['_ = v * w + 2 == p', [['*', 'v', 'w']]],
+    [
+      '_ = v * w + 2 == p',
+      [
+        ['*', 'v', 'w'],
+        ['+', 'v', 'w'],
+      ],
+    ],
     // An initializer-like call of a name the file does not declare as a type
     // may be a function: typed only when a module declares a type by it.
     ['_ = Factory() + Factory()', [['+', 'Factory']]],
-    ['_ = Vec2() + Factory().make()', [['+', 'Vec2']]],
+    ['_ = Vec2() + make()', [['+', 'Vec2', 'make']]],
     // A local bound without a type shadows a module's top-level name.
     ['let make = Factory().make()\n    _ = make + make', [['+']]],
+    // One operand of a type the syntax does not tell is enough, whatever the
+    // other operands are: an overload for its type can take any type there.
+    ['_ = Factory().make() + 1', [['+']]],
+    ['_ = p + Factory().make()', [['+']]],
+    ['let x = Factory().make()\n    _ = x + make()', [['+']]],
+    ['_ = p + make()', [['+', 'make']]],
+    ['_ = a.x * 2 + b.y', [['*'], ['+']]],
+    ['_ = x.count + 1 == p', [['+']]],
   ])('records `%s` as an operator applied to operands of untold types', (statement, rows) => {
     expect(untypedOps(statement)).toEqual(rows);
   });
 
   it.each([
-    '_ = Factory().make() + 1',
-    '_ = Int(1) + Factory().make()',
-    'struct Local {}\n    _ = Local() + Factory().make()',
-    '_ = p + Factory().make()',
-    '_ = ps[0] + Factory().make()',
+    '_ = p + 1',
+    '_ = Int(1) + p',
+    'struct Local {}\n    _ = Local() + Local()',
+    '_ = ps[0] + p',
     'let w: Vec2 = Factory().make()\n    _ = w + w',
-    '_ = (Factory().make() as Vec2) + Factory().make()',
-    '_ = .zero + p',
+    '_ = (Factory().make() as Vec2) + p',
+    '_ = p + .zero',
+    '_ = \\Model.id == 1',
     '_ = p == p && 1 < 2 && ps[0] == p',
-    '_ = a.x * 2 + b.y',
     'x = Factory().make()',
   ])('records no untyped application for `%s`', (statement) => {
     expect(untypedOps(statement)).toEqual([]);

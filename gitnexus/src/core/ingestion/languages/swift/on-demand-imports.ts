@@ -35,10 +35,11 @@
  *     as `Equatable`, or any type its file does not declare as a struct,
  *     class, enum or actor, since a protocol of another file cannot be told
  *     from a type of another file), by using its token at all;
- *   - every overload of a standard operator, by applying its token to
- *     operands whose types the facts cannot tell: a member's, a subscript's
- *     or a closure's result, a local of inferred type, or an implicit member
- *     next to one of those (`Factory().make() + Factory().make()`,
+ *   - every overload of a standard operator, by applying its token to any
+ *     operand whose type the facts cannot tell, whatever the other operands
+ *     are: a member's, a subscript's or a closure's result, a local of
+ *     inferred type, or an implicit member next to one of those
+ *     (`Factory().make() + Factory().make()`, `x + make()` with `x` inferred,
  *     `state.phase == .done`). A name (`v + v`, `make() + make()`,
  *     `Model()`) tells its type when a binding with a written type is
  *     visible at the application, when the importer declares a type by it,
@@ -106,7 +107,7 @@
  *     conformance (IMPLEMENTS to the protocol remains);
  *   - an implicit `.init(...)` of an inferred type;
  *   - an overload of a standard operator on a supertype of an operand whose
- *     type the facts tell (`sub + other.value`, `sub: Sub`, an overload
+ *     type the facts tell (`a + b`, `a, b: Sub`, an overload
  *     `+ (Base, Base)`), or on a module type the importer has only through a
  *     literal of it (a type conforming to an `ExpressibleBy…Literal`
  *     protocol that the importer never names);
@@ -404,7 +405,7 @@ function keepOverloads(
   keepUntypedOverloads(lists, uses.untypedOps, kept);
 }
 
-/** A token applied to operands whose types the facts cannot tell keeps
+/** A token applied to an operand whose type the facts cannot tell keeps
  *  every overload of the token, unless each name that could tell them is
  *  declared by a candidate file with a type: a top-level function or
  *  variable whose declared types are followed, or, for a capitalized name

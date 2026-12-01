@@ -80,8 +80,8 @@
  *   operator tokens it uses (`ops`, `~=` for every `case` pattern, which
  *   matches through it unwritten), and the standard types its literals can
  *   have (`literals`: `"a"` String, `1` Int or Double, `\.id` KeyPath, `nil`
- *   Optional), and the standard operators it applies to operands whose
- *   types the syntax does not tell (`untypedOps`: a member's, a subscript's
+ *   Optional), and the standard operators it applies to an operand whose
+ *   type the syntax does not tell (`untypedOps`: a member's, a subscript's
  *   or a closure's result, a local without a written type), each with the
  *   names whose declared types could tell them (`v + v`, `make() + make()`,
  *   `Model()`, which may be a function). A name is typed by the innermost
@@ -154,7 +154,7 @@ export type SwiftUnknownDeclarations =
 export interface SwiftCaptureSideChannel {
   readonly kind: 'swift';
   readonly nameFacts: {
-    readonly version: 9;
+    readonly version: 10;
     /** Null when the file holds a form the facts do not model (`unknown`). */
     readonly declares: SwiftDeclaredNames | null;
     readonly unknown?: SwiftUnknownDeclarations;
@@ -1799,7 +1799,11 @@ function declareType(node: SyntaxNode, state: UseState): void {
 type OperandKind = 'typed' | 'contextual' | { readonly names: readonly string[] };
 const UNTYPED: OperandKind = { names: [] };
 
-/** Record one application at `at` unless an operand's syntax types it. */
+/** Record one application at `at` unless the syntax types every operand
+ *  (an implicit member takes the other operand's type). One operand of a
+ *  type the syntax does not tell is enough: an overload for that type can
+ *  take any type in the other positions. With an operand no name can type
+ *  (a member's result), the application records no name. */
 function recordApplication(
   applications: Map<string, Application[]>,
   token: string,
@@ -1807,8 +1811,12 @@ function recordApplication(
   at: number,
 ): void {
   if (token === '=' || !STANDARD_OPERATORS.has(token)) return;
-  if (operands.includes('typed')) return;
-  pushTo(applications, token, { at, names: operandNames(operands) });
+  const open = operands.filter(
+    (kind): kind is { readonly names: readonly string[] } => typeof kind === 'object',
+  );
+  if (open.length === 0 && operands.includes('typed')) return;
+  const untold = open.length === 0 || open.some((kind) => kind.names.length === 0);
+  pushTo(applications, token, { at, names: untold ? [] : operandNames(open) });
 }
 
 /** Records an application of a token to its operands. */
@@ -1962,7 +1970,7 @@ const TYPE_CALLEES: ReadonlySet<string> = new Set(['user_type', 'array_type', 'd
 function operandKind(operand: SyntaxNode | null): OperandKind {
   let node = operand;
   while (node !== null) {
-    if (TYPED_OPERANDS.has(node.type)) return 'typed';
+    if (TYPED_OPERANDS.has(node.type) || isKeyPathLiteral(node)) return 'typed';
     if (node.type === 'simple_identifier') return { names: [identifierText(node.text)] };
     if (node.type === 'call_expression') return calleeKind(node.namedChildren[0]);
     if (BINARY_OPERANDS[node.type] !== undefined) return readChain(node, undefined, undefined);
@@ -1970,6 +1978,14 @@ function operandKind(operand: SyntaxNode | null): OperandKind {
     node = wrappedOperand(node);
   }
   return UNTYPED;
+}
+
+/** A key path the grammar splits into a member access (`\Model.id` reads
+ *  as `(\Model).id`). */
+function isKeyPathLiteral(node: SyntaxNode): boolean {
+  let head: SyntaxNode | null | undefined = node;
+  while (head?.type === 'navigation_expression') head = head.namedChildren[0];
+  return head !== node && head?.type === 'key_path_expression';
 }
 
 /** The operand inside `try x`, `await x`, `(x)`, `x!`, `-x` or an
@@ -2017,18 +2033,18 @@ function untypedOperators(state: UseState): Map<string, Set<string>> {
   return untyped;
 }
 
-/** The names of an application a module declaration could still type;
- *  undefined when the file types it. */
+/** The names of an application a module declaration could still type
+ *  (none when no name can: an operand is a member's result or a local
+ *  bound without a type); undefined when the file types every operand. */
 function untypedNames(application: Application, state: UseState): string[] | undefined {
   const left: string[] = [];
   for (const name of application.names) {
     const binding = innermostBinding(state.bindings.get(name), application.at);
-    if (binding?.typed === true) return undefined;
-    if (binding !== undefined) continue;
-    if (state.types.has(name)) return undefined;
+    if (binding === undefined ? state.types.has(name) : binding.typed) continue;
+    if (binding !== undefined) return [];
     left.push(name);
   }
-  return left;
+  return application.names.length > 0 && left.length === 0 ? undefined : left;
 }
 
 /** The innermost of `bindings` visible at `at`. */
@@ -2130,7 +2146,7 @@ export function recordSwiftNameFacts(filePath: string, root: SyntaxNode): void {
     facts: {
       kind: 'swift',
       nameFacts: {
-        version: 9,
+        version: 10,
         declares: declared.declares,
         ...(declared.unknown === undefined ? {} : { unknown: declared.unknown }),
         ...(declared.aliases?.length ? { aliases: declared.aliases } : {}),
@@ -2235,7 +2251,7 @@ export function readSwiftNameFacts(parsed: ParsedFile): SwiftNameFacts | undefin
   const uses = facts?.uses;
   let read: SwiftNameFacts | null = null;
   if (
-    facts?.version === 9 &&
+    facts?.version === 10 &&
     typeof declares === 'object' &&
     (declares === null || isDeclaredNames(declares)) &&
     isAliasList(facts.aliases) &&

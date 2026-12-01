@@ -326,6 +326,12 @@ export const OPERATORS_FIXTURE: Record<string, string> = {
   // function the importer's own module declares: every overload of the token.
   'App/ShadowOp.swift':
     'import Mem\n\nfunc use() {\n    let makeVec2 = Factory().make3()\n    _ = makeVec2 + makeVec2\n}\n',
+  // An inferred local next to a function's result, and a typed parameter
+  // there: the first keeps every overload of the token, the second only the
+  // overloads on the types it has.
+  'App/MixedOp.swift':
+    'import Mem\n\nfunc use() {\n    let x = Factory().make3()\n    _ = x + makeVec2()\n}\n',
+  'App/TypedMixedOp.swift': 'import Mem\n\nfunc use(_ a: Vec2) {\n    _ = a + makeVec2()\n}\n',
   'App/Pairs.swift': 'import Mem\n\nfunc Pair() -> Vec2 { Factory().make() }\n',
   'App/UpperFnOp.swift': 'import Mem\n\nfunc use() {\n    _ = Pair() + Pair()\n}\n',
   'App/InferredLocalOp.swift':
