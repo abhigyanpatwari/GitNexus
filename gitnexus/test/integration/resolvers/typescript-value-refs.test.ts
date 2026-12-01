@@ -505,6 +505,14 @@ export function runLet() {
   steps.jump();
   steps.jump = letSecond;
 }
+function constructorTarget(): void {}
+const previouslyReturned: any = {};
+class CachedReceiver { constructor() { return previouslyReturned; } }
+export function runReturnedObject(ready: boolean) {
+  const receiver = new CachedReceiver();
+  if (ready) receiver.hop();
+  receiver.hop = constructorTarget;
+}
 function castFirst(): void {}
 function castSecond(): void {}
 export function runCast() {
@@ -573,6 +581,7 @@ export function runJsOrdered() {
       'runLooped->loopFirst',
       'runLooped->loopSecond',
       'runOrdered->orderFirst',
+      'runReturnedObject->constructorTarget',
       'runShared->sharedFirst',
       'runShared->sharedSecond',
       'useImported->getImported',
@@ -604,5 +613,171 @@ export function runJsOrdered() {
 
   it('emits nothing for a non-callable assigned value', () => {
     expect(uses.find((c) => c.target === 'DEFAULT_ID')).toBeUndefined();
+  });
+});
+
+describe('ordered and bounded assignment dispatch', () => {
+  let repoDir: string;
+  let calls: RelEdge[];
+  let uses: RelEdge[];
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-ordered-value-refs-'));
+    const half = Math.floor(MAX_PROPERTY_DISPATCH_FANOUT / 2) + 1;
+    writeFixtureRepo(repoDir, {
+      'src/ordered.ts': `
+function first() {}
+function second() {}
+export const api: any = {};
+api.action = first; api.action = second;
+export function nested() { api.action(); }
+const variable: any = {};
+variable.item = first;
+export function earlier() { variable.item(); }
+earlier();
+variable.item = second;
+export function ordered() {
+  const local: any = {};
+  local.run = first; local.run = second; local.run();
+}
+export function beforeWrite() {
+  const owner: any = {}; owner.work(); owner.work = first;
+}
+export function conditional(flag: boolean) {
+  const owner: any = {}; owner.maybe = first; if (flag) owner.maybe = second; owner.maybe();
+}
+export function beforeConditional(flag: boolean) {
+  const owner: any = {}; owner.maybe = first; const value = owner.maybe();
+  if (flag) owner.maybe = second; return value;
+}
+export function finalUnconditional(flag: boolean) {
+  const owner: any = {}; if (flag) owner.maybe = first;
+  owner.maybe = second; return owner.maybe();
+}
+export function obsoleteBeforeConditional(flag: boolean) {
+  const owner: any = {}; owner.maybe = first; owner.maybe = second;
+  if (flag) owner.maybe = third; return owner.maybe();
+}
+function third() {}
+export function freeBlock() {
+  const owner: any = {}; owner.block = first; { { owner.block = second; } } return owner.block();
+}
+export function lexicalBlock() {
+  const owner: any = {}; owner.block = first; { const inner = 1; owner.block = second; } return owner.block();
+}
+export function guardedBlock(flag: boolean) {
+  const owner: any = {}; owner.block = first; if (flag) { const inner = 1; { owner.block = second; } } return owner.block();
+}
+export function wrappedValue() { const owner: any = {}; owner.wrap = ((second as any)); return owner.wrap(); }
+const singleton: any = {};
+export function overwriteShared() { singleton.last = first; singleton.last = second; singleton.last(); }
+export function forInitializer(n:number) { for(const target:any={};n-->0;) { if(target.fromInit) target.fromInit(); target.fromInit=first; } }
+export function sharedAlias(flag:boolean) { const target = singleton; if (flag) target.once(); target.once = first; }
+export function sharedParameter(target:any, flag:boolean) { if(flag) target.using(); target.using = second; }
+export function otherParameter(target:any) { target.using(); }
+export function freshEachLoop(n:number) { for(let i=0;i<n;i++) {const target:any={}; if(target.once) target.once(); target.once=first;} }
+export function nestedFresh(n:number) { for(let i=0;i<n;i++) {const target:any={}; for(let j=0;j<n;j++){if(target.once) target.once(); target.once=first;} } }
+export function duringRightHandSide() { const owner: any = {}; owner.update = first; owner.update = owner.update(); }
+export function repeated(flag: boolean) {
+  const owner: any = {}; owner.repeat = first; while(flag) { owner.repeat(); owner.repeat = second; }
+}
+export function afterLoop(flag: boolean) {
+  const owner: any = {}; while(flag) { owner.repeat = first; } owner.repeat = second; return owner.repeat();
+}
+export function clear() {
+  const owner: any = {}; const disabled = false;
+  owner.optional = first; owner.optional = disabled; owner.optional();
+}
+export function clearLiteral() { const owner: any = {}; owner.literal = first; owner.literal = null; owner.literal(); }
+export function clearExpression(x: any) { const owner: any = {}; owner.expr = first; owner.expr = x.lookup(); owner.expr(); }
+export function wrapped() { const owner: any = {}; (owner as any).wrapped = second; (owner as any).wrapped(); }
+export function dynamic(source: () => any) { source().loose = first; }
+export function unrelated(owner: any) { owner.loose(); }
+`,
+      'src/consumer.ts': `import { api as named } from './ordered'; export function consumer() { named.action(); }`,
+      'src/start.ts': `import { duringBoot } from './reader';
+export function booting() {} export function ready() {}
+export const service: any = {}; service.boot = booting; duringBoot(); service.boot = ready;`,
+      'src/reader.ts': `import { service } from './start'; export function duringBoot() { service.boot(); }`,
+      'src/ordered.js': `
+function jsOne() {} function jsTwo() {}
+export function insideJs() { const box = {}; (box).runJs = jsOne; box.runJs = jsTwo; (box).runJs(); }
+`,
+      'src/mixed.ts': [
+        ...Array.from(
+          { length: half },
+          (_, i) =>
+            `export function plain${i}() {} export const holder${i} = { mixed: plain${i} };`,
+        ),
+        'export const mixedOwner: any = {};',
+        ...Array.from(
+          { length: half },
+          (_, i) =>
+            `export function assigned${i}() {} export function install${i}() { mixedOwner.mixed = assigned${i}; }`,
+        ),
+        'export function combined() { mixedOwner.mixed(); }',
+        ...Array.from(
+          { length: MAX_PROPERTY_DISPATCH_FANOUT + 1 },
+          (_, i) =>
+            `export function many${i}() {} export const table${i} = { genericFull: many${i} }; mixedOwner.ownerFull = many${i};`,
+        ),
+        'export function lone() {} export const singleton = { ownerFull: lone }; mixedOwner.genericFull = lone;',
+        'export function genericOver() { mixedOwner.genericFull(); } export function ownedOver() { mixedOwner.ownerFull(); }',
+      ].join('\n'),
+    });
+    const result = await runPipelineFromRepo(repoDir, () => {}, {});
+    calls = getRelationships(result, 'CALLS').filter((edge) => edge.rel.reason === DISPATCH_REASON);
+    uses = getRelationships(result, 'USES').filter((edge) => edge.rel.reason === VALUE_REF_REASON);
+  }, 120000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it.each([
+    ['ordered', ['second']],
+    ['beforeWrite', []],
+    ['conditional', ['first', 'second']],
+    ['beforeConditional', ['first']],
+    ['finalUnconditional', ['second']],
+    ['obsoleteBeforeConditional', ['second', 'third']],
+    ['wrappedValue', ['second']],
+    ['freeBlock', ['second']],
+    ['lexicalBlock', ['second']],
+    ['guardedBlock', ['first', 'second']],
+    ['sharedAlias', ['first']],
+    ['overwriteShared', ['second']],
+    ['forInitializer', ['first']],
+    ['sharedParameter', ['second']],
+    ['otherParameter', []],
+    ['freshEachLoop', []],
+    ['nestedFresh', ['first']],
+    ['duringRightHandSide', ['first']],
+    ['repeated', ['first', 'second']],
+    ['afterLoop', ['second']],
+    ['duringBoot', ['booting', 'ready']],
+    ['clear', []],
+    ['clearLiteral', []],
+    ['clearExpression', []],
+    ['nested', ['second']],
+    ['earlier', ['first', 'second']],
+    ['consumer', ['second']],
+    ['wrapped', ['second']],
+    ['insideJs', ['jsTwo']],
+    ['unrelated', []],
+    ['combined', []],
+    ['genericOver', []],
+    ['ownedOver', []],
+  ] as const)('selects reaching assignments for %s', (caller, expected) => {
+    expect(
+      calls
+        .filter((edge) => edge.source === caller)
+        .map((edge) => edge.target)
+        .sort(),
+    ).toEqual(expected);
+  });
+
+  it('retains the registration reference for a dynamic owner', () => {
+    expect(uses.some((edge) => edge.source === 'dynamic' && edge.target === 'first')).toBe(true);
   });
 });
