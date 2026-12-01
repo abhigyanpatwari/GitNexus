@@ -15,7 +15,13 @@ export function acceptsArgumentNames(
   declared: readonly string[] | undefined,
   names: readonly string[] | undefined,
 ): boolean {
-  return !declared || !names?.some((name) => !declared.includes(name));
+  if (!names?.length) return true;
+  if (names.length === 1) return !declared || declared.includes(names[0]);
+  const supplied = new Set(names);
+  if (supplied.size !== names.length) return false;
+  if (!declared) return true;
+  for (const label of declared) supplied.delete(label);
+  return supplied.size === 0;
 }
 
 export function suppliesRequiredParameters(
