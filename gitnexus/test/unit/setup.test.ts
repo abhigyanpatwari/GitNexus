@@ -1810,8 +1810,6 @@ describe.each([
 
 describe('setup — non-ENOENT read/stat failures are surfaced, not masked', () => {
   let tempHome: string;
-  let originalHome: string | undefined;
-  let originalUserProfile: string | undefined;
 
   const errnoError = (code: string) =>
     Object.assign(new Error(`${code}: simulated failure`), { code });
@@ -1820,19 +1818,17 @@ describe('setup — non-ENOENT read/stat failures are surfaced, not masked', () 
     vi.resetModules();
     vi.clearAllMocks();
 
-    originalHome = process.env.HOME;
-    originalUserProfile = process.env.USERPROFILE;
     tempHome = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-enoent-narrow-'));
-    process.env.HOME = tempHome;
-    process.env.USERPROFILE = tempHome;
+    vi.stubEnv('HOME', tempHome);
+    vi.stubEnv('USERPROFILE', tempHome);
+    vi.stubEnv('CODEX_HOME', undefined);
 
     vi.spyOn(console, 'log').mockImplementation(() => {});
   });
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    process.env.HOME = originalHome;
-    process.env.USERPROFILE = originalUserProfile;
+    vi.unstubAllEnvs();
     await fs.rm(tempHome, { recursive: true, force: true });
   });
 
