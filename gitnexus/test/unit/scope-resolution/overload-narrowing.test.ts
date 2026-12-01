@@ -21,6 +21,26 @@ const mkDef = (overrides: Partial<SymbolDefinition> & { nodeId: string }): Symbo
   ...overrides,
 });
 
+describe('Kotlin arity evidence', () => {
+  const lowerBound = mkDef({ nodeId: 'partial', requiredParameterCount: 1 });
+  it('leaves a missing maximum unresolved while retaining definite lower bounds and explicit varargs', () => {
+    expect(kotlinArityCompatibility(lowerBound, { arity: 0 })).toBe('incompatible');
+    expect(kotlinArityCompatibility(lowerBound, { arity: 3 })).toBe('unknown');
+    expect(kotlinArityCompatibility({ ...lowerBound, parameterTypes: ['Int'] }, { arity: 3 })).toBe(
+      'unknown',
+    );
+    expect(
+      kotlinArityCompatibility(
+        { ...lowerBound, variadicParameter: { index: 1, name: 'xs' } },
+        { arity: 3 },
+      ),
+    ).toBe('compatible');
+    expect(
+      kotlinArityCompatibility({ ...lowerBound, parameterTypes: ['vararg'] }, { arity: 3 }),
+    ).toBe('compatible');
+  });
+});
+
 describe('narrowOverloadCandidates — empty input', () => {
   it('returns empty output for empty overload list', () => {
     expect(narrowOverloadCandidates([], 1, ['int'])).toEqual([]);
