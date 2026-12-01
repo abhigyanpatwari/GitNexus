@@ -11,6 +11,7 @@
 
 import { describe, it, expect } from 'vitest';
 import type { SymbolDefinition } from 'gitnexus-shared';
+import { kotlinArityCompatibility } from '../../../src/core/ingestion/languages/kotlin/arity.js';
 import { narrowOverloadCandidates } from '../../../src/core/ingestion/scope-resolution/passes/overload-narrowing.js';
 
 const mkDef = (overrides: Partial<SymbolDefinition> & { nodeId: string }): SymbolDefinition => ({
@@ -76,6 +77,38 @@ describe('narrowOverloadCandidates — arity filtering', () => {
   it('filters out overloads whose required-count exceeds argCount', () => {
     const result = narrowOverloadCandidates([add1, add2, add3], 1, undefined);
     expect(result.map((d) => d.nodeId)).toEqual(['add:1']);
+  });
+
+  it('selects the same-file Kotlin overload whose required named parameters bind', () => {
+    const common = {
+      filePath: 'Overloads.kt',
+      type: 'Function' as const,
+      requiredParameterCount: 1,
+    };
+    const ordinary = mkDef({
+      ...common,
+      nodeId: 'choose-fixed',
+      parameterCount: 1,
+      parameterNames: ['value'],
+    });
+    const variadic = mkDef({
+      ...common,
+      nodeId: 'choose-vararg',
+      parameterNames: ['xs', 'label'],
+      parameterTypes: ['Int', 'String', 'vararg'],
+      variadicParameter: { index: 0, name: 'xs', requiredAfter: ['label'] },
+    });
+    const both = [variadic, ordinary];
+    const selected = (arity: number, namedArguments?: string[]) =>
+      narrowOverloadCandidates(both, arity, undefined, {
+        providerArity: (def) => kotlinArityCompatibility(def, { arity, namedArguments }),
+      });
+    expect(selected(1)).toEqual([ordinary]);
+    expect(selected(1, ['label'])).toEqual([variadic]);
+    expect(selected(1, ['value'])).toEqual([ordinary]);
+    expect(selected(1, ['other'])).toEqual([]);
+    expect(selected(2, ['label'])).toEqual([variadic]);
+    expect(selected(2)).toEqual([]);
   });
 
   it('accepts argCount above max when `params` variadic marker is present', () => {
