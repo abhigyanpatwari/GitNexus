@@ -220,6 +220,7 @@ function acceptsNominalType(
     : visibleAliases(file, name, index.aliases);
   if (!candidates.length) {
     if (claim.status !== 'absent') return undefined;
+    // A lambda expression has a function-object type, which Kotlin permits wherever Any is accepted.
     if (name === 'Any' || name === 'kotlin.Any') return true;
     return nonCallableTypes.has(name) ? false : undefined;
   }
