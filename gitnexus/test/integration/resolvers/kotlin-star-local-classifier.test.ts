@@ -18,12 +18,14 @@ describe('Kotlin package-star functions beside closer classifiers', () => {
     [provider]: `package factories
 fun Token(size: Int): String = "token:$size"
 fun Marker(size: Int): String = "marker:$size"
+fun Named(label: String) = label
 fun Prefer(size: Int): String = "star:$size"
 fun PreferDefault(size: Int): String = "star-default:$size"
 fun shout(size: Int): String = "star shout:$size"
 fun Dual(left: Int, right: Int): String = "$left:$right"
 fun Other(size: Int): String = "other:$size"
 fun Many(left: Int, right: Int): String = "star-many"
+fun Secondary(label: String) = label
 fun Secondary(left: Int, right: Int): String = "second:$left:$right"
 fun Spread(vararg values: Int): String = "spread"
 fun Make(size: Int): String = "make:$size"
@@ -33,6 +35,7 @@ fun Assigned(size: Int): String = "assigned:$size"
 import factories.*
 class Token
 interface Marker
+class Named(val size: Int)
 class Prefer(val size: Int)
 class PreferDefault(val size: Int = 7)
 fun shout(size: Int): String = "local:$size"
@@ -57,6 +60,16 @@ fun spreadConstructor(xs: IntArray) = Spread(1, *xs)
 fun keepVararg() = Many(4, 5)
 fun secondaryFactory() = Secondary(6, 7)
 fun keepSecondary() = Secondary(8)
+fun namedFactory(): String = Named(label = "ok")
+fun namedConstructor() = Named(size = 7)
+fun secondaryNamedFactory(): String = Secondary(label = "ok")
+fun secondaryNamedConstructor() = Secondary(size = 8)
+fun samFactory(): String = Make(1)
+fun samSigned(): String = Make((-2))
+fun samNamedFactory(): String = Make(size = 2)
+fun samValue(fn: (Int) -> Int) = Make(fn)
+fun samNamedLambda() = Make(function = { it })
+fun samParenthesized() = Make({ it })
 fun keepSam() = Make { it }
 fun keepInvoke() = Assigned(9)
 class Host { fun Marker(size: Int): String = "member:$size"; fun useMember() = Marker(10) }
@@ -79,7 +92,12 @@ interface Other
         .sort(),
     ).toEqual([
       ['markerFactory', 'Marker'],
+      ['namedFactory', 'Named'],
+      ['samFactory', 'Make'],
+      ['samNamedFactory', 'Make'],
+      ['samSigned', 'Make'],
       ['secondaryFactory', 'Secondary'],
+      ['secondaryNamedFactory', 'Secondary'],
       ['siblingFactory', 'Other'],
       ['spreadBeforeRequired', 'Spread'],
       ['spreadFactory', 'Spread'],
@@ -163,12 +181,13 @@ describe('Kotlin classifier worker facts', () => {
     );
     expect(byLine).toEqual({
       1: [],
-      3: [{ min: 0, max: 0 }],
-      4: [{ min: 1, max: 2 }],
-      5: [{ min: 1, variadic: { index: 1, name: 'values' } }],
+      2: [{ min: 1, max: 1, names: ['function'], sam: true }],
+      3: [{ min: 0, max: 0, names: [] }],
+      4: [{ min: 1, max: 2, names: ['value', 'optional'] }],
+      5: [{ min: 1, names: ['first', 'values'], variadic: { index: 1, name: 'values' } }],
       6: [
-        { min: 2, max: 2 },
-        { min: 1, max: 1 },
+        { min: 2, max: 2, names: ['a', 'b'] },
+        { min: 1, max: 1, names: ['a'] },
       ],
     });
     delete payload.classifiers;
