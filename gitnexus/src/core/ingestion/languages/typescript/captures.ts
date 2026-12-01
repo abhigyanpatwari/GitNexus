@@ -496,6 +496,43 @@ function previousPropertyStatement(
 // These RHS literals cannot invoke another reader between adjacent writes.
 const LITERAL_PROPERTY_VALUES = new Set(['number', 'string', 'true', 'false', 'null']);
 
+function previousMemberAssignment(
+  statement: SyntaxNode,
+  previousStatements: Map<number, SyntaxNode | null>,
+) {
+  const prior = previousPropertyStatement(statement, previousStatements);
+  const write = prior?.type === 'expression_statement' ? prior.firstNamedChild : null;
+  if (
+    write?.type === 'assignment_expression' &&
+    write.childForFieldName('left')?.type === 'member_expression'
+  )
+    return write;
+}
+
+/** Only a direct invocation or the first declarator's initializer begins
+ * immediately after its preceding statement. A nested call can run other code first. */
+function precedingMemberWrite(
+  call: SyntaxNode,
+  previousStatements: Map<number, SyntaxNode | null>,
+): SyntaxNode | null | undefined {
+  const parent = call.parent;
+  const statement =
+    parent?.type === 'variable_declarator' &&
+    parent.childForFieldName('value')?.id === call.id &&
+    parent.parent?.firstNamedChild?.id === parent.id
+      ? parent.parent
+      : parent;
+  if (
+    !statement ||
+    !['expression_statement', 'lexical_declaration', 'variable_declaration'].includes(
+      statement.type,
+    )
+  )
+    return;
+  if (statement.parent?.type !== 'statement_block' && statement.parent?.type !== 'program') return;
+  return previousMemberAssignment(statement, previousStatements)?.childForFieldName('right');
+}
+
 export function capturePropertyOwner(
   grouped: Record<string, Capture>,
   nodes: Record<string, SyntaxNode>,
@@ -517,7 +554,17 @@ function capturePropertyReference(
 ): void {
   const assignment = nodes['@reference.property-owner'];
   const receiver = nodes['@reference.call.member'] && nodes['@reference.receiver'];
-  if (!assignment && (!receiver || receiver.type === 'identifier')) return;
+  if (!assignment && receiver?.type === 'identifier') {
+    const value = precedingMemberWrite(nodes['@reference.call.member'], previousStatements);
+    if (value)
+      grouped['@reference.preceding-member-write'] = syntheticCapture(
+        '@reference.preceding-member-write',
+        value,
+        '',
+      );
+    return;
+  }
+  if (!assignment && !receiver) return;
   const owner = assignment ?? receiver;
   const name = propertyOwnerName(owner);
   grouped['@reference.property-owner'] = syntheticCapture(
@@ -532,12 +579,8 @@ function capturePropertyReference(
   const statement = expression?.parent;
   if (statement?.type !== 'expression_statement') return;
   if (!isDefinitePropertyBody(statement.parent, definiteBodies)) return;
-  const previous = previousPropertyStatement(statement, previousStatements);
-  const prior = previous?.type === 'expression_statement' ? previous.firstNamedChild : undefined;
-  const left =
-    prior?.type === 'assignment_expression' ? prior.childForFieldName('left') : undefined;
-  const priorOwner =
-    left?.type === 'member_expression' ? left.childForFieldName('object') : undefined;
+  const left = previousMemberAssignment(statement, previousStatements)?.childForFieldName('left');
+  const priorOwner = left?.childForFieldName('object');
   const consecutive =
     name &&
     (valueName || LITERAL_PROPERTY_VALUES.has(right?.type ?? '')) &&
@@ -554,7 +597,10 @@ function capturePropertyReference(
 /** Walks the parent chain from `node` (inclusive), returning the first node
  *  whose type matches, or null. Faster than `findNodeAtRange` when the caller
  *  already holds the anchor node — avoids re-scanning the tree from the root. */
-function findSelfOrAncestorOfType(node: SyntaxNode | undefined, type: string): SyntaxNode | null {
+export function findSelfOrAncestorOfType(
+  node: SyntaxNode | undefined,
+  type: string,
+): SyntaxNode | null {
   if (node === undefined) return null;
   let current: SyntaxNode | null = node;
   while (current !== null) {
@@ -566,7 +612,7 @@ function findSelfOrAncestorOfType(node: SyntaxNode | undefined, type: string): S
 
 /** Walks the parent chain from `node` (inclusive), returning the first node
  *  whose type is in the set, or null. Plural form of {@link findSelfOrAncestorOfType}. */
-function findSelfOrAncestorOfTypes(
+export function findSelfOrAncestorOfTypes(
   node: SyntaxNode | undefined,
   types: readonly string[],
 ): SyntaxNode | null {
