@@ -214,3 +214,26 @@ describe('emitCsharpScopeCaptures — identifier argument types', () => {
     expect(argTypes(wrap('Take(v); LogA v = new LogA();'), 'Take')).toEqual([['']]);
   });
 });
+
+describe('emitCsharpScopeCaptures — argument types inside properties (#4323)', () => {
+  const argTypes = (src: string) =>
+    emitCsharpScopeCaptures(src, 'C.cs')
+      .filter((m) => m['@reference.name']?.text === 'P')
+      .map((m) => JSON.parse(m['@reference.parameter-types']?.text ?? 'null'));
+
+  it('types fields, locals, setter values and indexer parameters in accessors', () => {
+    const src = `class C {
+  private LogA _field = new LogA();
+  public int Getter { get { return S.P(_field); } }
+  public int Arrow => S.P(this._field);
+  public LogA Setter { get => _field; set { S.P(value); } }
+  public int this[ListB key] => S.P(key);
+  public int Local { get { ListB items = new ListB(); return S.P(items); } }
+}`;
+    expect(argTypes(src)).toEqual([['LogA'], ['LogA'], ['LogA'], ['ListB'], ['ListB']]);
+  });
+
+  it('leaves value untyped outside a setter', () => {
+    expect(argTypes('class C { public int X { get { return S.P(value); } } }')).toEqual([['']]);
+  });
+});

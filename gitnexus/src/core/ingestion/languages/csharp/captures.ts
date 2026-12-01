@@ -765,6 +765,10 @@ const CALLABLE_SCOPE_TYPES: ReadonlySet<string> = new Set([
   'local_function_statement',
   'lambda_expression',
   'anonymous_method_expression',
+  // `get { ... }` / `set { ... }`, and `int X => ...` / `this[int i] => ...`.
+  'accessor_declaration',
+  'property_declaration',
+  'indexer_declaration',
 ]);
 
 /** Callables that capture the names of the callable enclosing them. */
@@ -783,7 +787,8 @@ function declaredIdentifierType(identifier: SyntaxNode): string {
   let child: SyntaxNode = identifier;
   for (let node = identifier.parent; node !== null; child = node, node = node.parent) {
     if (CALLABLE_SCOPE_TYPES.has(node.type)) {
-      const found = parameterTypeOf(node.childForFieldName('parameters'), name);
+      const found =
+        parameterTypeOf(node.childForFieldName('parameters'), name) ?? setterValueType(node, name);
       if (found !== undefined) return found;
       if (!CAPTURING_SCOPE_TYPES.has(node.type)) return memberScopeType(node, identifier);
       continue;
@@ -792,6 +797,16 @@ function declaredIdentifierType(identifier: SyntaxNode): string {
     if (found !== undefined) return found;
   }
   return '';
+}
+
+/** `value` in a `set` or `init` accessor has the property's or indexer's type. */
+function setterValueType(node: SyntaxNode, name: string): string | undefined {
+  if (name !== 'value' || node.type !== 'accessor_declaration') return undefined;
+  if (!node.children.some((c) => !c.isNamed && (c.type === 'set' || c.type === 'init'))) {
+    return undefined;
+  }
+  const owner = node.parent?.parent;
+  return variableTypeSpelling(owner?.childForFieldName('type') ?? null);
 }
 
 function memberScopeType(member: SyntaxNode, identifier: SyntaxNode): string {
