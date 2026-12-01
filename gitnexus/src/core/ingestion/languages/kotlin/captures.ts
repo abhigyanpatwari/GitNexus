@@ -173,7 +173,7 @@ export function emitKotlinScopeCaptures(
   const springDynamicLookupFacts: SpringDynamicLookupFact[] = [];
   const springMessageProducerFacts: SpringMessageProducerFact[] = [];
   const classifiers: KotlinClassifierEntry[] = [];
-  const lambdaFacts: KotlinLambdaFacts = { declarations: [], tails: [] };
+  const lambdaFacts: KotlinLambdaFacts = { declarations: [], aliases: [], tails: [] };
   const packageFunctions: [string, JvmFunctionVisibility][] = [];
   const springMemberCallNodeIds = new Set<number>();
   const returnTypes = collectKotlinReturnTypeTexts(tree.rootNode);
