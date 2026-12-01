@@ -255,6 +255,24 @@ describe('Kotlin scope captures', () => {
     expect(slugFreeCall).toBeDefined();
   });
 
+  it('preserves scalar argument shape on literal-receiver extension fallback', () => {
+    const captures = captureTexts(`
+      fun interface Runner { fun run(): Int }
+      fun Int.Runner(value: Int): Int = this + value
+
+      fun run() {
+        1.Runner(2)
+      }
+    `);
+
+    const runnerFreeCall = captures.find(
+      (match) =>
+        match['@reference.call.free'] === '1.Runner(2)' && match['@reference.name'] === 'Runner',
+    );
+
+    expect(runnerFreeCall?.['@reference.single-scalar-literal']).toBe('true');
+  });
+
   it('does not emit a self type binding keyed by the extension function name', () => {
     const captures = captureTexts(`
       fun String.slug(): String = this
