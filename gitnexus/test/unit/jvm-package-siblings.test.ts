@@ -16,6 +16,14 @@ import type { JvmPackageFact } from '../../src/core/ingestion/languages/jvm/pack
 import { createJvmPackageSiblingVisibility } from '../../src/core/ingestion/languages/jvm/package-siblings.js';
 import { isJvmSourceVisible } from '../../src/core/ingestion/languages/jvm/source-visibility.js';
 
+it('retains two-argument JVM visibility for nonstandard and multiplatform production roots', () => {
+  const tests = 'src/test/java/a/B.java';
+  expect(isJvmSourceVisible('src/customMain/java/a/A.java', tests)).toBe(true);
+  expect(isJvmSourceVisible('src/commonMain/java/a/A.java', tests)).toBe(true);
+  expect(isJvmSourceVisible('src/main/java/a/A.java', tests)).toBe(false);
+  expect(isJvmSourceVisible('src/customMain/kotlin/A.kt', tests, 'public')).toBe(false);
+});
+
 describe('Kotlin Multiplatform source-set visibility', () => {
   it.each([
     ['androidUnitTest', 'iosMain', false],
