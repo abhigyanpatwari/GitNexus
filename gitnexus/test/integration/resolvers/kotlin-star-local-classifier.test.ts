@@ -16,6 +16,14 @@ describe('Kotlin package-star functions beside closer classifiers', () => {
   const caller = 'src/main/kotlin/app/Caller.kt';
   const fixture = useFixture('kotlin-star-call-local-classifier', {
     [provider]: `package factories
+fun Missing(required:String, optional:Int=0) = optional
+fun Build(optional: Int) = optional
+fun BuildSecond(optional: Int) = optional
+fun Mixed(first: Int, optional: Int) = first + optional
+fun CallbackBuild(first: Int) = first
+fun SpreadBuild(vararg xs: Int) = xs.size
+fun Abstract(size: Int) = size
+fun AbstractMatch(size: Int) = size
 fun Token(size: Int): String = "token:$size"
 fun Marker(size: Int): String = "marker:$size"
 fun Named(label: String) = label
@@ -33,6 +41,26 @@ fun Assigned(size: Int): String = "assigned:$size"
 `,
     [caller]: `package app
 import factories.*
+class Missing(val required:Int,val optional:Int=0)
+fun missingBoth() = Missing(optional=1)
+class Build(val required: Int, val optional: Int = 0)
+class BuildSecond { constructor(required: Int, optional: Int = 0) {} }
+class Mixed(val first: Int, val required: Int, val optional: Int = 0)
+class CallbackBuild(val first: Int = 0, val done: () -> Int)
+class SpreadBuild(vararg val xs: Int, val done: () -> Int)
+abstract class Abstract
+abstract class AbstractMatch(val size: Int)
+fun callbackFactory() = CallbackBuild(first = 1)
+fun callbackConstructor() = CallbackBuild { 1 }
+fun spreadMissingTail(xs: IntArray) = SpreadBuild(*xs, 1)
+fun spreadWithTail(xs: IntArray) = SpreadBuild(*xs) { 1 }
+fun primaryOptional() = Build(optional = 1)
+fun secondaryOptional() = BuildSecond(optional = 2)
+fun mixedOptional() = Mixed(1, optional = 2)
+fun suppliesNamed() = Build(required = 1)
+fun suppliesMixed() = Mixed(first = 1, 2)
+fun abstractFactory() = Abstract(3)
+fun invalidAbstract() = AbstractMatch(4)
 class Token
 interface Marker
 class Named(val size: Int)
@@ -91,16 +119,22 @@ interface Other
         .map((edge) => [edge.source, edge.target])
         .sort(),
     ).toEqual([
+      ['abstractFactory', 'Abstract'],
+      ['callbackFactory', 'CallbackBuild'],
       ['markerFactory', 'Marker'],
+      ['mixedOptional', 'Mixed'],
       ['namedFactory', 'Named'],
+      ['primaryOptional', 'Build'],
       ['samFactory', 'Make'],
       ['samNamedFactory', 'Make'],
       ['samSigned', 'Make'],
       ['secondaryFactory', 'Secondary'],
       ['secondaryNamedFactory', 'Secondary'],
+      ['secondaryOptional', 'BuildSecond'],
       ['siblingFactory', 'Other'],
       ['spreadBeforeRequired', 'Spread'],
       ['spreadFactory', 'Spread'],
+      ['spreadMissingTail', 'SpreadBuild'],
       ['tokenFactory', 'Token'],
       ['twoArities', 'Dual'],
     ]);
@@ -183,12 +217,20 @@ describe('Kotlin classifier worker facts', () => {
       1: [],
       2: [{ min: 1, max: 1, names: ['function'], sam: true }],
       3: [{ min: 0, max: 0, names: [] }],
-      4: [{ min: 1, max: 2, names: ['value', 'optional'] }],
-      5: [{ min: 1, names: ['first', 'values'], variadic: { index: 1, name: 'values' } }],
+      4: [{ min: 1, max: 2, names: ['value', 'optional'], requiredNames: ['value'] }],
+      5: [
+        {
+          min: 1,
+          names: ['first', 'values'],
+          requiredNames: ['first'],
+          variadic: { index: 1, name: 'values' },
+        },
+      ],
       6: [
         { min: 2, max: 2, names: ['a', 'b'] },
         { min: 1, max: 1, names: ['a'] },
       ],
+      8: [{ min: 0, max: 0, names: [] }],
     });
     delete payload.classifiers;
     applyKotlinCaptureSideChannel({ filePath: file, captureSideChannel: payload } as ParsedFile);
