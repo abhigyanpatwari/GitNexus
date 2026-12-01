@@ -15,12 +15,14 @@ import {
 type Visibility = ReturnType<typeof declarationVisibility>;
 export interface KotlinLambdaFacts {
   readonly declarations: [string, Visibility][];
+  readonly aliases: [string, Visibility, string][];
   readonly tails: [string, string | true][];
 }
 
 export const kotlinLambdaFacts = new Map<string, KotlinLambdaFacts>();
 export function setKotlinLambdaFacts(file: string, facts: KotlinLambdaFacts): void {
-  if (facts.declarations.length || facts.tails.length) kotlinLambdaFacts.set(file, facts);
+  if (facts.declarations.length || facts.aliases.length || facts.tails.length)
+    kotlinLambdaFacts.set(file, facts);
   else kotlinLambdaFacts.delete(file);
 }
 // Resolve nominal types only when an outside lambda reaches that declaration.
@@ -33,11 +35,16 @@ export function captureLambdaType(
   name: Range | undefined,
 ): void {
   if (!node || !name || node.hasError) return;
-  const accepts =
-    node.type === 'type_alias'
-      ? kotlinLambdaType(node) === true
-      : node.children.some((child) => child.type === 'fun');
-  if (accepts) facts.declarations.push([declarationPosition(name), declarationVisibility(node)]);
+  const position = declarationPosition(name);
+  const visibility = declarationVisibility(node);
+  if (node.type !== 'type_alias') {
+    if (node.children.some((child) => child.type === 'fun'))
+      facts.declarations.push([position, visibility]);
+    return;
+  }
+  const target = kotlinLambdaType(node);
+  if (target === true) facts.declarations.push([position, visibility]);
+  else if (target) facts.aliases.push([position, visibility, target]);
 }
 
 export function resolvedLambdaTailName(def: SymbolDefinition): Tail {
@@ -116,26 +123,43 @@ function isVisibleLambdaType(
   def: SymbolDefinition,
   from: Scope,
   index: LambdaTypeIndex,
+  visiting = new Set<string>(),
 ): boolean | undefined {
+  const position = def.nameRange && declarationPosition(def.nameRange);
+  const alias = position && index.aliasTargets.get(def.filePath)?.get(position);
   const visibility =
-    def.nameRange && index.declarations.get(def.filePath)?.get(declarationPosition(def.nameRange));
+    (position && index.declarations.get(def.filePath)?.get(position)) ?? alias?.visibility;
   if (!visibility) return false;
+  let visible: boolean | undefined;
   if (visibility === 'protected') {
-    return (
+    visible =
       isJvmSourceVisible(from.filePath, def.filePath, 'public') &&
-      protectedTypeVisible(def, from, index.scopes)
-    );
+      protectedTypeVisible(def, from, index.scopes);
+  } else {
+    visible =
+      from.filePath === def.filePath ||
+      (visibility !== 'private' && isJvmSourceVisible(from.filePath, def.filePath, visibility));
   }
-  return (
-    from.filePath === def.filePath ||
-    (visibility !== 'private' && isJvmSourceVisible(from.filePath, def.filePath, visibility))
-  );
+  if (visible !== true || !alias) return visible;
+  if (visiting.has(def.nodeId)) return undefined;
+  const file = index.files.get(def.filePath);
+  const scope = file?.scopes.find((candidate) => candidate.id === file.moduleScope);
+  if (!file || !scope) return undefined;
+  visiting.add(def.nodeId);
+  const result = acceptsNominalType(alias.target, scope, def, file, index, visiting);
+  visiting.delete(def.nodeId);
+  return result;
 }
 
 interface LambdaTypeIndex {
   readonly scopes: ScopeResolutionIndexes;
   readonly aliases: Aliases;
+  readonly files: ReadonlyMap<string, ParsedFile>;
   readonly declarations: ReadonlyMap<string, Map<string, Visibility>>;
+  readonly aliasTargets: ReadonlyMap<
+    string,
+    Map<string, { readonly visibility: Visibility; readonly target: string }>
+  >;
 }
 
 // These standard types have no lambda conversion. An unindexed external
@@ -182,6 +206,7 @@ function acceptsNominalType(
   def: SymbolDefinition,
   file: ParsedFile,
   index: LambdaTypeIndex,
+  visiting = new Set<string>(),
 ): boolean | undefined {
   // Type inference may bind an unqualified type parameter to a function type.
   if (def.typeParameters?.some((parameter) => parameter.name === name)) return undefined;
@@ -201,7 +226,7 @@ function acceptsNominalType(
   const first = candidates[0];
   return (
     candidates.every((candidate) => candidate.nodeId === first.nodeId) &&
-    isVisibleLambdaType(first, scope, index)
+    isVisibleLambdaType(first, scope, index, visiting)
   );
 }
 
@@ -240,9 +265,21 @@ export function linkKotlinLambdaTypes(
   )
     return;
   const aliases = indexAliases(files);
+  const fileIndex = new Map(files.map((file) => [file.filePath, file]));
   const declarations = new Map(
     files.map((file) => [file.filePath, new Map(factsOf(file)?.declarations)]),
   );
-  const index = { scopes: indexes, aliases, declarations };
+  const aliasTargets = new Map(
+    files.map((file) => [
+      file.filePath,
+      new Map(
+        factsOf(file)?.aliases?.map(([position, visibility, target]) => [
+          position,
+          { visibility, target },
+        ]),
+      ),
+    ]),
+  );
+  const index = { scopes: indexes, aliases, files: fileIndex, declarations, aliasTargets };
   for (const file of pending) linkFileTails(file, new Map(factsOf(file)?.tails), index);
 }
