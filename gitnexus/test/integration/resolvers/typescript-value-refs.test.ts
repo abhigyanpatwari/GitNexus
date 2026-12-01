@@ -831,7 +831,20 @@ describe.each(['js', 'ts'])('receiver allocations in .%s', (extension) => {
       'while(flag){if(flag.use){var box={};}box?.run();box.run=first;}',
       ['first'],
     ],
-    ['varLoopHeader', 'while(box?.run()) {var box={}; box.run=first;}', ['first']],
+    ['varLoopHeader', 'while(box?.run()) {var box={}; box.run=first;}', []],
+    [
+      'varReachableHeader',
+      'while(flag || box?.run()){flag=false;var box={};box.run=first;}',
+      ['first'],
+    ],
+    [
+      'varSeededHeader',
+      'box={};box.run=last;while(box?.run()){var box={};box.run=first;}',
+      ['first', 'last'],
+    ],
+    ['varLoopObject', 'while(flag){var box={marker:1};box.run?.();box.run=first;}', []],
+    ['varLoopArray', 'while(flag){var box=[1];box.run?.();box.run=first;}', []],
+    ['varInitializerCall', 'while(flag){var box={marker:box?.run()};box.run=first;}', ['first']],
     [
       'varStaticScopes',
       'class A {static {var box={}; box.run=first;}} class B {static {var box={}; box.run=last; box.run();}}',
