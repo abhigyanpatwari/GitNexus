@@ -1445,12 +1445,20 @@ function argumentBindingCapture(
   match: CaptureMatch,
 ): Pick<
   ReferenceSite,
-  'namedArguments' | 'hasTrailingLambda' | 'singleScalarLiteral' | 'spreadArguments'
+  | 'namedArguments'
+  | 'namedArgumentPositions'
+  | 'hasTrailingLambda'
+  | 'singleScalarLiteral'
+  | 'spreadArguments'
 > {
   const namedArguments = parseJsonStringArrayCapture(match['@reference.named-arguments']);
+  const positions = parseJsonCapture(match['@reference.named-argument-positions']);
   const spreadCount = parseIntCapture(match['@reference.spread-count']);
   return {
     ...(namedArguments && { namedArguments }),
+    ...(Array.isArray(positions) &&
+      positions.length === namedArguments?.length &&
+      positions.every(Number.isSafeInteger) && { namedArgumentPositions: positions }),
     ...(match['@reference.trailing-lambda'] && { hasTrailingLambda: true }),
     ...(match['@reference.single-scalar-literal'] && { singleScalarLiteral: true }),
     ...(spreadCount
@@ -2137,6 +2145,7 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@declaration.variadic-index',
   '@declaration.variadic-name',
   '@reference.named-arguments',
+  '@reference.named-argument-positions',
   '@reference.trailing-lambda',
   '@reference.single-scalar-literal',
   '@declaration.required-after-vararg',
