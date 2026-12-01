@@ -15,12 +15,14 @@ const logLines = () =>
     .mock.calls.map((call) => call.join(' '))
     .join('\n');
 
-const execFileMock = vi.fn((...args: any[]) => {
+function succeedExecFile(...args: unknown[]) {
   const callback = args.at(-1);
   if (typeof callback === 'function') {
     callback(null, '', '');
   }
-});
+}
+
+const execFileMock = vi.fn(succeedExecFile);
 
 // By default, execFileSync throws (simulating `which gitnexus` not found)
 // so getMcpEntry() falls back to the npx path.
@@ -58,6 +60,7 @@ describe('setupClaudeCode', () => {
   beforeEach(async () => {
     vi.resetModules();
     vi.clearAllMocks();
+    execFileMock.mockReset().mockImplementation(succeedExecFile);
 
     originalHome = process.env.HOME;
     originalUserProfile = process.env.USERPROFILE;
@@ -637,6 +640,107 @@ args = ["mcp"]
         } else {
           expect(logLines()).toContain('MCP is ready!');
         }
+      } finally {
+        process.exitCode = oldExit;
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.skipIf(path.sep !== '/').each([1, 32])(
+    'checks each WSL PATH candidate once up to match %s',
+    async (position) => {
+      setPlatform('linux');
+      vi.stubEnv('WSL_DISTRO_NAME', 'Ubuntu');
+      try {
+        const linux = await createWslInstallation(
+          'linux-npm',
+          Buffer.from([0x7f, 0x45, 0x4c, 0x46]),
+        );
+        const entries = Array.from({ length: 64 }, (_, i) => path.join(tempHome, 'path-' + i));
+        entries[position - 1] = path.dirname(linux);
+        vi.stubEnv('PATH', entries.join(path.delimiter));
+        const { setupCommand } = await import('../../src/cli/setup.js');
+        const stat = vi.spyOn(fsSync, 'statSync');
+        await setupCommand({ codingAgent: 'claude' });
+        const candidates = new Set(entries.map((entry) => path.join(entry, 'gitnexus')));
+        const checked = stat.mock.calls
+          .map(([file]) => file)
+          .filter((file) => typeof file === 'string' && candidates.has(file));
+        expect(checked).toEqual(
+          entries.slice(0, position).map((entry) => path.join(entry, 'gitnexus')),
+        );
+      } finally {
+        vi.unstubAllEnvs();
+      }
+    },
+  );
+
+  it.skipIf(path.sep !== '/').each([
+    ['absolute batch', false, true],
+    ['bare batch', false, true],
+    ['absolute batch', true, true],
+    ['missing', false, true],
+    ['missing', true, true],
+    ['Linux .cmd', false, false],
+  ] as const)(
+    'handles a saved %s command when Codex is unavailable: %s',
+    async (kind, unavailable, registers) => {
+      setPlatform('linux');
+      vi.stubEnv('WSL_DISTRO_NAME', 'Ubuntu');
+      const oldExit = process.exitCode;
+      process.exitCode = undefined;
+      try {
+        const linux = await createWslInstallation(
+          'linux-npm',
+          Buffer.from([0x7f, 0x45, 0x4c, 0x46]),
+        );
+        const bin = path.dirname(linux);
+        const batch = path.join(bin, 'gitnexus.cmd');
+        await fs.writeFile(
+          batch,
+          kind === 'Linux .cmd' ? '#!/bin/sh\nexit 0\n' : '@ECHO off\r\nGOTO start\r\n:start\r\n',
+          { mode: 0o755 },
+        );
+        const saved = {
+          'bare batch': 'gitnexus.cmd',
+          'absolute batch': batch,
+          missing: path.join(bin, 'missing'),
+          'Linux .cmd': batch,
+        }[kind];
+        const codexDir = path.join(tempHome, 'active-codex');
+        vi.stubEnv('CODEX_HOME', codexDir);
+        vi.stubEnv('PATH', bin);
+        await fs.mkdir(codexDir);
+        const file = path.join(codexDir, 'config.toml');
+        const raw =
+          '[mcp_servers.gitnexus]\ncommand = ' +
+          JSON.stringify(saved) +
+          '\nargs = ["mcp"]\nenv = { KEEP = "yes" }\n';
+        await fs.writeFile(file, raw);
+        if (unavailable) execFileMock.mockImplementationOnce(failCodexRegistration);
+        const { setupCommand } = await import('../../src/cli/setup.js');
+        await setupCommand({ codingAgent: 'codex' });
+        if (registers) {
+          expect(execFileMock).toHaveBeenCalledWith(
+            'codex',
+            ['mcp', 'add', 'gitnexus', '--', linux, 'mcp'],
+            expect.any(Object),
+            expect.any(Function),
+          );
+        } else {
+          expect(execFileMock).not.toHaveBeenCalled();
+        }
+        if (unavailable) {
+          expect(process.exitCode).toBe(1);
+          expect(logLines()).toContain(linux);
+          expect(logLines()).not.toContain('MCP is ready!');
+        } else {
+          expect(process.exitCode).toBeUndefined();
+          expect(logLines()).toContain('MCP is ready!');
+        }
+        // The stub records registration. The TOML fallback preserves user-owned fields.
+        expect(await fs.readFile(file, 'utf8')).toBe(raw);
       } finally {
         process.exitCode = oldExit;
         vi.unstubAllEnvs();
@@ -1706,8 +1810,6 @@ describe.each([
 
 describe('setup — non-ENOENT read/stat failures are surfaced, not masked', () => {
   let tempHome: string;
-  let originalHome: string | undefined;
-  let originalUserProfile: string | undefined;
 
   const errnoError = (code: string) =>
     Object.assign(new Error(`${code}: simulated failure`), { code });
@@ -1716,19 +1818,17 @@ describe('setup — non-ENOENT read/stat failures are surfaced, not masked', () 
     vi.resetModules();
     vi.clearAllMocks();
 
-    originalHome = process.env.HOME;
-    originalUserProfile = process.env.USERPROFILE;
     tempHome = await fs.mkdtemp(path.join(os.tmpdir(), 'gn-enoent-narrow-'));
-    process.env.HOME = tempHome;
-    process.env.USERPROFILE = tempHome;
+    vi.stubEnv('HOME', tempHome);
+    vi.stubEnv('USERPROFILE', tempHome);
+    vi.stubEnv('CODEX_HOME', undefined);
 
     vi.spyOn(console, 'log').mockImplementation(() => {});
   });
 
   afterEach(async () => {
     vi.restoreAllMocks();
-    process.env.HOME = originalHome;
-    process.env.USERPROFILE = originalUserProfile;
+    vi.unstubAllEnvs();
     await fs.rm(tempHome, { recursive: true, force: true });
   });
 
