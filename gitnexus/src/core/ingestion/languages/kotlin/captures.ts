@@ -11,6 +11,7 @@ import {
 } from '../../utils/ast-helpers.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
+import { kotlinArgumentTypes } from './argument-types.js';
 import { computeKotlinArityMetadata } from './arity-metadata.js';
 import { splitKotlinImportHeader } from './import-decomposer.js';
 import { recordKotlinCacheHit, recordKotlinCacheMiss } from './cache-stats.js';
@@ -487,7 +488,7 @@ export function emitKotlinScopeCaptures(
         grouped['@reference.parameter-types'] = syntheticCapture(
           '@reference.parameter-types',
           callNode,
-          JSON.stringify(args.map(inferArgType)),
+          JSON.stringify(kotlinArgumentTypes(args)),
         );
       }
     }
@@ -1622,31 +1623,6 @@ function callArguments(callNode: SyntaxNode): SyntaxNode[] {
   const args = valueArgs?.namedChildren.filter((child) => child.type === 'value_argument') ?? [];
   const trailingLambdas = suffix.namedChildren.filter((child) => child.type === 'annotated_lambda');
   return [...args, ...trailingLambdas];
-}
-
-function inferArgType(argNode: SyntaxNode): string {
-  const value = argNode.namedChild(0) ?? argNode;
-  switch (value.type) {
-    case 'integer_literal':
-    case 'long_literal':
-      return 'Int';
-    case 'real_literal':
-      return 'Double';
-    case 'string_literal':
-    case 'line_string_literal':
-    case 'multi_line_string_literal':
-      return 'String';
-    case 'character_literal':
-      return 'Char';
-    case 'boolean_literal':
-      return 'Boolean';
-    case 'call_expression': {
-      const first = value.namedChild(0);
-      return first?.type === 'simple_identifier' ? first.text : '';
-    }
-    default:
-      return '';
-  }
 }
 
 function extensionFreeCallFallback(

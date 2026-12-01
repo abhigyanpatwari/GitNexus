@@ -219,3 +219,36 @@ describe('Kotlin nominal projections', () => {
     (type) => expect(kotlinNominalType(type)).toBeNull(),
   );
 });
+
+describe('Kotlin argument types (#4349)', () => {
+  const argTypes = (source: string, callee: string) =>
+    captureTexts(source)
+      .filter((match) => match['@reference.name'] === callee)
+      .map((match) => JSON.parse(match['@reference.parameter-types'] ?? 'null'));
+
+  it('types identifier arguments from block locals without rescanning the block', () => {
+    // Each identifier argument looks up a local of one long block; that must
+    // cost about as much as a literal argument, not a scan of the block.
+    const source = (pairs: number, arg: (i: number) => string) => {
+      const body = Array.from({ length: pairs }, (_, i) => `val v${i} = LogA()\nS.p(${arg(i)})`);
+      return `fun m() {\n${body.join('\n')}\n}`;
+    };
+    const timed = (src: string) => {
+      const started = performance.now();
+      const types = argTypes(src, 'p');
+      return { types, ms: performance.now() - started };
+    };
+    timed(source(200, (i) => `v${i}`));
+    const pairs = 800;
+    const literals = timed(source(pairs, () => '"x"'));
+    const identifiers = timed(source(pairs, (i) => `v${i}`));
+    expect(identifiers.types).toHaveLength(pairs);
+    expect(identifiers.types.every((t) => t[0] === 'LogA')).toBe(true);
+    expect(identifiers.ms).toBeLessThan(literals.ms * 3 + 500);
+  });
+
+  it('leaves a variable untyped once a branch tests it with `is`', () => {
+    const src = 'fun m(b: Base) { S.p(b); if (b is LogA) S.p(b) }';
+    expect(argTypes(src, 'p')).toEqual([[''], ['']]);
+  });
+});

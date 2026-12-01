@@ -39,6 +39,7 @@ import { attachKotlinSpringConditionalMetadata } from './spring-conditionals.js'
 import { attachKotlinSpringNonHttpHandlerMetadata } from './spring-non-http-handlers.js';
 import { attachKotlinSpringConfigBindings } from './spring-config-bindings.js';
 import { attachKotlinSpringDynamicLookup } from './spring-dynamic-lookup.js';
+import { kotlinConversionRank } from './conversion-rank.js';
 
 /**
  * Kotlin scope resolver for RFC #909 Ring 3.
@@ -120,6 +121,8 @@ export const kotlinScopeResolver: ScopeResolver = {
   mergeBindings: (existing, incoming) => [...kotlinMergeBindings([...existing, ...incoming])],
 
   arityCompatibility: (callsite, def) => kotlinArityCompatibility(def, callsite),
+
+  conversionRankFn: kotlinConversionRank,
 
   buildMro: (graph, parsedFiles, nodeLookup) => buildKotlinMro(graph, parsedFiles, nodeLookup),
 
