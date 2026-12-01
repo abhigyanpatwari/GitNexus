@@ -1,6 +1,11 @@
 import { describe, expect, it } from 'vitest';
 import { findDanglingEdges, getRelationships, useFixture } from './helpers.js';
+import { SupportedLanguages } from 'gitnexus-shared';
+import { optionalGrammarGate } from '../../helpers/optional-grammar.js';
 import type { PipelineResult } from './helpers.js';
+
+const describeKotlin = describe.skipIf(optionalGrammarGate(SupportedLanguages.Kotlin).skip);
+const describeSwift = describe.skipIf(optionalGrammarGate(SupportedLanguages.Swift).skip);
 
 const idsIn = (result: PipelineResult, file: string) => {
   const ids: string[] = [];
@@ -15,7 +20,7 @@ const span = (result: PipelineResult, id: string) => {
   return [node?.properties.startLine, node?.properties.endLine];
 };
 
-describe('Kotlin: same-name nested types keep their own superclass', () => {
+describeKotlin('Kotlin: same-name nested types keep their own superclass', () => {
   const run = useFixture('nested-kotlin-extends', {
     'K.kt':
       'package app\nopen class BaseA\nopen class BaseB\n' +
@@ -86,7 +91,7 @@ describe('C#: partial declarations are one type, not a name collision', () => {
   });
 });
 
-describe('Swift: an extension never supplies the extended type span', () => {
+describeSwift('Swift: an extension never supplies the extended type span', () => {
   const outer = 'class Outer {\n  class Inner {\n    func foo() -> Int { 1 }\n  }\n}\n';
   const other = 'class Other { class Inner { func bar() -> Int { 1 } } }\n';
   const extension = 'extension Outer.Inner { func ext() -> Int { 1 } }\n';
