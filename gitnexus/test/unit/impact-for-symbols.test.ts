@@ -30,21 +30,29 @@ describe('parseImpactForSymbolsRequest', () => {
   });
 
   it.each([
-    ['not an array', { symbolIds: 'a' }, 'invalid-input'],
-    ['missing', {}, 'invalid-input'],
-    ['empty', { symbolIds: [] }, 'empty-symbol-ids'],
-    ['blank id', { symbolIds: ['a', '  '] }, 'invalid-symbol-id'],
-    ['empty-string id', { symbolIds: [''] }, 'invalid-symbol-id'],
-    ['non-string id', { symbolIds: ['a', 7] }, 'invalid-symbol-id'],
-    ['upstream mode', { symbolIds: ['a'], mode: 'upstream' }, 'unsupported-mode'],
-    ['null mode', { symbolIds: ['a'], mode: null }, 'unsupported-mode'],
-    ['empty expectedCommit', { symbolIds: ['a'], expectedCommit: '' }, 'invalid-expected-commit'],
-    [
-      'non-string expectedCommit',
-      { symbolIds: ['a'], expectedCommit: 1 },
-      'invalid-expected-commit',
-    ],
-  ])('rejects %s with code %s', (_label, input, code) => {
+    { label: 'not an array', input: { symbolIds: 'a' }, code: 'invalid-input' },
+    { label: 'missing', input: {}, code: 'invalid-input' },
+    { label: 'empty', input: { symbolIds: [] }, code: 'empty-symbol-ids' },
+    { label: 'blank id', input: { symbolIds: ['a', '  '] }, code: 'invalid-symbol-id' },
+    { label: 'empty-string id', input: { symbolIds: [''] }, code: 'invalid-symbol-id' },
+    { label: 'non-string id', input: { symbolIds: ['a', 7] }, code: 'invalid-symbol-id' },
+    {
+      label: 'upstream mode',
+      input: { symbolIds: ['a'], mode: 'upstream' },
+      code: 'unsupported-mode',
+    },
+    { label: 'null mode', input: { symbolIds: ['a'], mode: null }, code: 'unsupported-mode' },
+    {
+      label: 'empty expectedCommit',
+      input: { symbolIds: ['a'], expectedCommit: '' },
+      code: 'invalid-expected-commit',
+    },
+    {
+      label: 'non-string expectedCommit',
+      input: { symbolIds: ['a'], expectedCommit: 1 },
+      code: 'invalid-expected-commit',
+    },
+  ])('rejects $label with code $code', ({ input, code }) => {
     const result = parseImpactForSymbolsRequest(input);
     expect(codeOf(result)).toBe(code);
     expect((result as { error: { message: string } }).error.message).toBeTruthy();
