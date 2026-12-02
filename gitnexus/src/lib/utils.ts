@@ -230,19 +230,20 @@ export const inSeries = <T>(
       reject(error);
     };
     const step = (): void => {
-      let next: IteratorResult<T>;
+      // Reading done and value can throw too (e.g. getters), like next().
+      let item: T;
       try {
-        next = iterator.next();
+        const next = iterator.next();
+        if (next.done) {
+          resolve();
+          return;
+        }
+        item = next.value;
       } catch (error) {
         reject(error);
         return;
       }
-      if (next.done) {
-        resolve();
-        return;
-      }
       // Calling action inside then() turns a synchronous throw into a rejection.
-      const item = next.value;
       Promise.resolve()
         .then(() => action(item))
         .then(step, fail);
