@@ -300,14 +300,16 @@ function claimAt(context: WriteContext, scope: Scope, name: Name): Claim {
 }
 
 /** Builtins come from the interpreter and have no in-project definition.
- * Match the selected lexical import to its parsed provenance by exact span. */
+ * Match the selected lexical import to its parsed provenance by exact span.
+ * Records the mutators and `next`, which hands out a generator's instance. */
 function builtinMutationImports(file: ParsedFile): Map<string, string> {
   const builtinImports = new Map<string, string>();
   for (const imp of file.parsedImports) {
     if (imp.targetRaw !== 'builtins' || !imp.atRange) continue;
     if (
       imp.kind === 'namespace' ||
-      ((imp.kind === 'alias' || imp.kind === 'named') && mutators.has(imp.importedName))
+      ((imp.kind === 'alias' || imp.kind === 'named') &&
+        (mutators.has(imp.importedName) || imp.importedName === 'next'))
     ) {
       builtinImports.set(imp.localName + '\0' + sourceRangeKey(imp.atRange), imp.importedName);
     }
@@ -400,6 +402,16 @@ function callTarget(context: WriteContext, range: Range, yielded: boolean) {
   return target?.type === expected ? target : undefined;
 }
 
+/** Whether `next` at this position is the builtin: unbound, or imported from
+ * builtins under that name. */
+function isBuiltinNext(context: WriteContext, scope: Scope, position: Range): boolean {
+  const claim = lookupNameClaim(scope, 'next', context.indexes, { position, purpose: 'value' });
+  if (claim.status === 'absent') return true;
+  const selected = claim.claims.length === 1 ? claim.claims[0] : undefined;
+  if (selected?.kind !== 'import' || claim.scope?.filePath !== context.file.filePath) return false;
+  return context.builtinImports.get('next\0' + sourceRangeKey(selected.range)) === 'next';
+}
+
 function resolveWriteReceiver(context: WriteContext, start: Value): SymbolDefinition | undefined {
   let current = start;
   let yielded = false;
@@ -411,12 +423,7 @@ function resolveWriteReceiver(context: WriteContext, start: Value): SymbolDefini
     const scope = scopeAt(context, position);
     if (!scope) return;
     if (current.kind === 'next') {
-      if (
-        yielded ||
-        lookupNameClaim(scope, 'next', context.indexes, { position, purpose: 'value' }).status !==
-          'absent'
-      )
-        return;
+      if (yielded || !isBuiltinNext(context, scope, position)) return;
       yielded = true;
       current = current.iterator;
       continue;
