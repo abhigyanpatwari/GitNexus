@@ -1011,6 +1011,42 @@ function sinkCallOpenIndex(
   return opens?.length === total ? opens[before] : -1;
 }
 
+/** End of the `//` comment at `i`: its newline, or the end of `text`. */
+function advancePastLineComment(text: string, i: number): number {
+  const end = text.indexOf('\n', i + 2);
+  return end < 0 ? text.length : end;
+}
+
+/** Index just past the block comment at `i`, or the end of `text`. */
+function advancePastBlockComment(text: string, i: number): number {
+  const end = text.indexOf('*/', i + 2);
+  return end < 0 ? text.length : end + 2;
+}
+
+/** Index just past the `'` / `"` string at `i`, or the end of `text`. */
+function advancePastQuoted(text: string, i: number): number {
+  const quote = text[i];
+  let j = i + 1;
+  while (j < text.length) {
+    if (text[j] === '\\') j += 2;
+    else if (text[j] === quote) return j + 1;
+    else j += 1;
+  }
+  return text.length;
+}
+
+/** Index just past the template at `i` (`${…}` bodies brace-rescanned), or the end of `text`. */
+function advancePastTemplate(text: string, i: number): number {
+  let j = i + 1;
+  while (j < text.length) {
+    if (text[j] === '\\') j += 2;
+    else if (text[j] === '`') return j + 1;
+    else if (text[j] === '$' && text[j + 1] === '{') j = advancePastTemplateExpression(text, j + 2);
+    else j += 1;
+  }
+  return text.length;
+}
+
 /**
  * Advance past a string / template / comment starting at `i`, or return `i`
  * unchanged when `text[i]` is ordinary source. Template `${…}` nests a
@@ -1018,44 +1054,18 @@ function sinkCallOpenIndex(
  */
 function advancePastStringOrComment(text: string, i: number): number {
   const ch = text[i];
-  if (ch === '/' && text[i + 1] === '/') {
-    const end = text.indexOf('\n', i + 2);
-    return end < 0 ? text.length : end;
-  }
-  if (ch === '/' && text[i + 1] === '*') {
-    const end = text.indexOf('*/', i + 2);
-    return end < 0 ? text.length : end + 2;
-  }
-  if (ch === "'" || ch === '"') {
-    for (let j = i + 1; j < text.length; j++) {
-      if (text[j] === '\\') {
-        j += 1;
-        continue;
-      }
-      if (text[j] === ch) return j + 1;
-    }
-    return text.length;
-  }
-  if (ch === '`') {
-    for (let j = i + 1; j < text.length; j++) {
-      if (text[j] === '\\') {
-        j += 1;
-        continue;
-      }
-      if (text[j] === '`') return j + 1;
-      if (text[j] === '$' && text[j + 1] === '{') {
-        j = advancePastTemplateExpression(text, j + 2) - 1;
-      }
-    }
-    return text.length;
-  }
+  if (ch === '/' && text[i + 1] === '/') return advancePastLineComment(text, i);
+  if (ch === '/' && text[i + 1] === '*') return advancePastBlockComment(text, i);
+  if (ch === "'" || ch === '"') return advancePastQuoted(text, i);
+  if (ch === '`') return advancePastTemplate(text, i);
   return i;
 }
 
 /** Brace-balanced scan of a template `${…}` body (parens inside still matter). */
 function advancePastTemplateExpression(text: string, start: number): number {
   let depth = 1;
-  for (let i = start; i < text.length; ) {
+  let i = start;
+  while (i < text.length) {
     const next = advancePastStringOrComment(text, i);
     if (next !== i) {
       i = next;
