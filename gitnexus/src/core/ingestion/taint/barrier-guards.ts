@@ -591,9 +591,14 @@ function escapeRegExpLiteral(s: string): string {
  * optional `qual.` chain). Rejects compounds like `isValid(x) || debugMode`
  * that can take the true branch without the validator accepting.
  */
-/** True when the call argument is a bare ident or member path (not `a+b`). */
+/**
+ * True when the call argument is a bare ident or a single-property member
+ * (`x` / `req.body`). Multi-segment paths (`req.body.foo`) are refused: the
+ * CFG only records the root-most property, so treating them as validating
+ * `req.body` would incorrectly barrier `exec(req.body)`.
+ */
 function isSimpleValidatorArg(arg: string): boolean {
-  return /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(arg);
+  return /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)?$/.test(arg);
 }
 
 function compactConditionText(blockText: string): string {

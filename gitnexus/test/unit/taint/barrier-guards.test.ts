@@ -272,6 +272,18 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     expect(flows.findings.length).toBeGreaterThanOrEqual(1);
   });
 
+  it('does not suppress when only a nested member was validated', () => {
+    // CFG records only root-most property; req.body.foo must not barrier req.body.
+    const { flows } = analyze(`
+      function f(req: any) {
+        if (!isValidHostName(req.body.foo)) return;
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
   it('does not suppress when a sink arg mixes validated and unvalidated members', () => {
     const { flows } = analyze(`
       function f(req: any) {

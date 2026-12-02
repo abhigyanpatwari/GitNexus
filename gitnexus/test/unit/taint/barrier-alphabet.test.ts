@@ -33,6 +33,13 @@ describe('expandCharClassBody', () => {
     expect(expandCharClassBody('^a-z')).toBeUndefined();
     expect(expandCharClassBody(String.raw`a\nz`)).toBeUndefined();
   });
+
+  it('refuses oversized or non-BMP ranges', () => {
+    expect(expandCharClassBody('\u0000-\u00FF')).toBeUndefined(); // 256 > cap
+    expect(expandCharClassBody('A-\u0100')).toBeUndefined(); // span 192 > cap
+    expect(expandCharClassBody(['A', '-', String.fromCodePoint(0x10000)].join(''))).toBeUndefined();
+    expect(expandCharClassBody('A-Za-z')).toBeDefined();
+  });
 });
 
 describe('alphabetFromAnchoredPattern', () => {

@@ -9,6 +9,11 @@
  */
 import type { SinkKind } from './source-sink-config.js';
 
+/** Max code points in one `a-b` range — blocks `[A-\u{10FFFF}]`-scale expansion. */
+const MAX_CHAR_CLASS_RANGE = 128;
+/** Max distinct characters in a harvested alphabet. */
+const MAX_CHAR_CLASS_SIZE = 256;
+
 /** Characters safe for command-injection barriers (`[A-Za-z0-9._-]`). */
 export const COMMAND_SAFE_ALPHABET = expandCharClassBody('A-Za-z0-9._-')!;
 
@@ -18,7 +23,7 @@ export const SQL_SAFE_ALPHABET = expandCharClassBody('0-9')!;
 /**
  * Expand a character-class body (contents of `[…]`) into a sorted unique
  * string of allowed characters. Returns undefined when the class uses a
- * refused form (negation, escapes, empty, inverted range).
+ * refused form (negation, escapes, empty, inverted range, oversized range).
  *
  * Ranges are greedily `ClassAtom - ClassAtom` left-to-right (JS grammar):
  * after `0-0` in `0-0-0`, the next `-` is a literal, not another range start.
@@ -36,11 +41,16 @@ export function expandCharClassBody(body: string): string | undefined {
       const from = body.codePointAt(i)!;
       const to = body.codePointAt(i + 2)!;
       if (to < from) return undefined;
+      // Refuse non-BMP endpoints and huge spans (indexing DoS / multi-unit atoms).
+      if (from > 0xffff || to > 0xffff) return undefined;
+      if (to - from + 1 > MAX_CHAR_CLASS_RANGE) return undefined;
       for (let c = from; c <= to; c++) chars.add(String.fromCodePoint(c));
+      if (chars.size > MAX_CHAR_CLASS_SIZE) return undefined;
       i += 3;
       continue;
     }
     chars.add(body[i]);
+    if (chars.size > MAX_CHAR_CLASS_SIZE) return undefined;
     i += 1;
   }
   if (chars.size === 0) return undefined;
