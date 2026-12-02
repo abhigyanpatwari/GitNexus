@@ -167,8 +167,9 @@ describe('group sync lock timeouts on the file lock', () => {
     expect(faultOf(error)).toBe('server');
   });
 
-  // The wait then times out on a guard nobody releases, without inspecting the
-  // lock again: only the lock file itself says whether the holder kept it.
+  // The wait then times out on a guard nobody releases, so no guarded inspection
+  // runs again; the timeout reads the lock file once more, and the record it
+  // holds then decides whether a live process kept the lock.
   const orphanGuard = (lockPath: string) => writeFileSync(`${lockPath}.guard`, 'orphan');
 
   // A zombie or dead process still answers kill(pid, 0) and keeps its start time.
