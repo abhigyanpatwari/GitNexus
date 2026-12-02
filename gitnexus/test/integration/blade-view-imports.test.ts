@@ -173,4 +173,15 @@ describe('Blade render links and global view() declarations', () => {
       `Method:app/Http/Controllers/HomeController.php -> ${VIEWS}/home.blade.php`,
     ]);
   }, 60_000);
+
+  it('lets a view() declared in one app shadow only that app', async () => {
+    // apps/admin and apps/shop are separate Laravel apps (each has `artisan`).
+    // Only admin declares and loads its own view(), so shop's view('home')
+    // still renders shop's view, and admin's does not render.
+    const result = await runPipelineFromRepo(fixture('blade-separate-apps'), () => {}, {});
+    expect(functionFiles(result, 'view')).toEqual(['apps/admin/app/helpers.php']);
+    expect(renderEdges(result)).toEqual([
+      `Method:apps/shop/app/Http/Controllers/HomeController.php -> apps/shop/${VIEWS}/home.blade.php`,
+    ]);
+  }, 60_000);
 });

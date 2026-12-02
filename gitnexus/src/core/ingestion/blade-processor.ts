@@ -577,13 +577,51 @@ const isCandidateFunction = (node: GraphNode, names: ReadonlySet<string>): boole
   names.has(node.properties.name.toLowerCase()) &&
   !isDependencyPath(node.properties.filePath);
 
+/** The file every Laravel application has at its root, and nothing else does. */
+const APP_ROOT_MARKER = 'artisan';
+
+/**
+ * The Laravel application a file belongs to: the nearest folder above it
+ * holding an `artisan` file (`''` for the repository root), or null when the
+ * file is in none, such as shared code outside every app.
+ */
+type AppRootOf = (filePath: string) => string | null;
+
+const appRootResolver = (allPathSet: ReadonlySet<string>): AppRootOf => {
+  const cache = new Map<string, string | null>();
+  const rootOf = (dir: string): string | null => {
+    const cached = cache.get(dir);
+    if (cached !== undefined) return cached;
+    const marker = dir === '' ? APP_ROOT_MARKER : `${dir}/${APP_ROOT_MARKER}`;
+    let root: string | null;
+    if (allPathSet.has(marker)) root = dir;
+    else if (dir === '') root = null;
+    else root = rootOf(dir.includes('/') ? dir.slice(0, dir.lastIndexOf('/')) : '');
+    cache.set(dir, root);
+    return root;
+  };
+  return (filePath) =>
+    rootOf(filePath.includes('/') ? filePath.slice(0, filePath.lastIndexOf('/')) : '');
+};
+
+/**
+ * Where each shadowing function is declared, by {@link functionKey}: the app
+ * roots of its declarations (null for one outside every app, which any app
+ * may load).
+ */
+type DeclaredFunctions = ReadonlyMap<string, ReadonlySet<string | null>>;
+
 /**
  * {@link functionKey} of every project Function node whose short name is in
- * `names`: `<namespace>\<name>`, or just `<name>` in the global namespace.
- * Function nodes do not store their namespace, so it is read off the
- * Namespace nodes of the same file.
+ * `names` (`<namespace>\<name>`, or just `<name>` in the global namespace),
+ * with the app root of each declaration. Function nodes do not store their
+ * namespace, so it is read off the Namespace nodes of the same file.
  */
-const declaredFunctionKeys = (graph: KnowledgeGraph, names: ReadonlySet<string>): Set<string> => {
+const declaredFunctionKeys = (
+  graph: KnowledgeGraph,
+  names: ReadonlySet<string>,
+  appRootOf: AppRootOf,
+): Map<string, Set<string | null>> => {
   const namespacesByFile = new Map<string, SpanNode[]>();
   const functions: GraphNode[] = [];
   graph.forEachNode((node) => {
@@ -595,35 +633,54 @@ const declaredFunctionKeys = (graph: KnowledgeGraph, names: ReadonlySet<string>)
       functions.push(node);
     }
   });
-  const declared = new Set<string>();
+  const declared = new Map<string, Set<string | null>>();
   for (const fn of functions) {
     const namespaces = namespacesByFile.get(fn.properties.filePath) ?? [];
     const ns = namespaceAtLine(namespaces, fn.properties.startLine ?? -1);
     const qualified = ns ? `${ns}\\${fn.properties.name}` : fn.properties.name;
-    declared.add(functionKey(fn.properties.language, qualified));
+    const key = functionKey(fn.properties.language, qualified);
+    const roots = declared.get(key) ?? new Set<string | null>();
+    roots.add(appRootOf(fn.properties.filePath));
+    declared.set(key, roots);
   }
   return declared;
 };
 
 /**
- * Keys of the project functions that shadow a framework helper at some call
- * site (see `ExtractedViewRenderCall.shadowedBy`).
+ * The project functions that shadow a framework helper at some call site
+ * (see `ExtractedViewRenderCall.shadowedBy`), with where each is declared.
  */
 const shadowingFunctions = (
   graph: KnowledgeGraph,
   calls: readonly ExtractedViewRenderCall[],
-): ReadonlySet<string> => {
+  appRootOf: AppRootOf,
+): DeclaredFunctions => {
   const names = new Set<string>();
   for (const call of calls) {
     for (const candidate of call.shadowedBy ?? []) names.add(shortName(candidate).toLowerCase());
   }
-  return names.size === 0 ? names : declaredFunctionKeys(graph, names);
+  return names.size === 0 ? new Map() : declaredFunctionKeys(graph, names, appRootOf);
 };
 
-/** Whether the project declares a function that PHP calls instead of the helper. */
-const isShadowed = (call: ExtractedViewRenderCall, shadowed: ReadonlySet<string>): boolean =>
-  call.shadowedBy?.some((candidate) => shadowed.has(functionKey(call.language, candidate))) ??
-  false;
+/**
+ * Whether PHP calls a project function instead of the helper: one declared in
+ * the caller's own app, or outside every app. Independent apps never load
+ * each other's files, so a `view()` declared in one does not shadow the
+ * helper in another.
+ */
+const isShadowed = (
+  call: ExtractedViewRenderCall,
+  shadowed: DeclaredFunctions,
+  appRootOf: AppRootOf,
+): boolean => {
+  const callerRoot = appRootOf(call.filePath);
+  return (
+    call.shadowedBy?.some((candidate) => {
+      const roots = shadowed.get(functionKey(call.language, candidate));
+      return roots !== undefined && (roots.has(null) || roots.has(callerRoot));
+    }) ?? false
+  );
+};
 
 /**
  * Link PHP code to the Blade views it renders: one IMPORTS edge per
@@ -641,12 +698,13 @@ export const processBladeViewRenders = (
   if (calls.length === 0) return { links: 0 };
   const callables = new EnclosingCallableIndex(graph, new Set(calls.map((c) => c.filePath)));
   const seen = new Set<string>();
-  const shadowed = shadowingFunctions(graph, calls);
+  const appRootOf = appRootResolver(allPathSet);
+  const shadowed = shadowingFunctions(graph, calls, appRootOf);
 
   for (const call of calls) {
     if (!STATIC_VIEW_NAME_RE.test(call.viewName)) continue;
-    // `view()` calls the project's own `view` (namespaced or global) when it declares one.
-    if (isShadowed(call, shadowed)) continue;
+    // `view()` calls the app's own `view` (namespaced or global) when it declares one.
+    if (isShadowed(call, shadowed, appRootOf)) continue;
     const targetPath = resolveView(call.viewName, viewRootsForCaller(call.filePath), allPathSet);
     if (targetPath === null || targetPath === call.filePath) continue;
 

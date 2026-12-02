@@ -1,0 +1,4 @@
+#!/usr/bin/env php
+<?php
+
+// Marks apps/admin as its own Laravel application.

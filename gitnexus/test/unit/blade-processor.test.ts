@@ -499,4 +499,78 @@ describe('processBladeViewRenders', () => {
     expect(render(inside, ['App\\Http\\view'])).toBe(0);
     expect(render(inside, ['view'])).toBe(1);
   });
+
+  describe('in a repository holding several independent apps', () => {
+    /** `apps/shop` and `apps/admin` are Laravel apps; `shared/` belongs to neither. */
+    const app = (root: string) => ({
+      view: `${root}/resources/views/home.blade.php`,
+      controller: `${root}/app/Http/HomeController.php`,
+    });
+    const shop = app('apps/shop');
+    const admin = app('apps/admin');
+    const allPaths = [
+      'apps/shop/artisan',
+      'apps/admin/artisan',
+      shop.view,
+      shop.controller,
+      admin.view,
+      admin.controller,
+    ];
+
+    /** Render edges as `<caller file> -> <view file>`, given where `view()` is declared. */
+    const renders = (declaredIn: string[]) => {
+      const graph = graphWith(
+        declaredIn.map((filePath) => ({
+          label: 'Function',
+          name: 'view',
+          start: 4,
+          end: 6,
+          filePath,
+        })),
+      );
+      for (const filePath of allPaths) {
+        graph.addNode({
+          id: generateId('File', filePath),
+          label: 'File',
+          properties: { name: filePath, filePath },
+        });
+      }
+      const call = (filePath: string) => ({
+        filePath,
+        viewName: 'home',
+        lineNumber: 5,
+        enclosingId: null,
+        language: SupportedLanguages.PHP,
+        shadowedBy: ['view'],
+      });
+      processBladeViewRenders(
+        graph,
+        [call(shop.controller), call(admin.controller)],
+        new Set([...allPaths, ...declaredIn]),
+      );
+      return [...graph.iterRelationshipsByType('IMPORTS')]
+        .map(
+          (r) =>
+            `${graph.getNode(r.sourceId)?.properties.filePath} -> ${graph.getNode(r.targetId)?.properties.filePath}`,
+        )
+        .sort();
+    };
+
+    it("lets a view() declared in one app shadow only that app's calls", () => {
+      expect(renders(['apps/admin/app/helpers.php'])).toEqual([
+        `${shop.controller} -> ${shop.view}`,
+      ]);
+    });
+
+    it('lets a view() declared outside every app shadow all of them', () => {
+      expect(renders(['shared/helpers.php'])).toEqual([]);
+    });
+
+    it('links every app when none declares its own view()', () => {
+      expect(renders([])).toEqual([
+        `${admin.controller} -> ${admin.view}`,
+        `${shop.controller} -> ${shop.view}`,
+      ]);
+    });
+  });
 });
