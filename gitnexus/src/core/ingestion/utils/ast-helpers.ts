@@ -1060,7 +1060,7 @@ export const findEnclosingClassInfo = (
       return null;
     }
     const detachedOwnerName = resolveDetachedOwnerName?.(current);
-    if (detachedOwnerName !== undefined) return { className: detachedOwnerName };
+    if (detachedOwnerName !== undefined) return { className: singleLineName(detachedOwnerName) };
     // Go: the `type_spec` IS the declared type (`type User struct { ... }`, and
     // one per member of a grouped `type ( A struct{…}; B struct{…} )` block).
     //

@@ -143,6 +143,32 @@ describe('detachedMemberOwner', () => {
     ).toBeUndefined();
     expect(detachedMemberOwner({} as LanguageProvider, def)).toBeUndefined();
   });
+
+  it.each([
+    ['CRLF', '\r\n'],
+    ['LF', '\n'],
+  ])('names an out-of-line owner written across lines on one line (%s, #4384)', (_, eol) => {
+    const root = parse(
+      Cpp,
+      [
+        'namespace N {',
+        'template <> struct Pair<int,',
+        '                        bool> { void save(); };',
+        '}',
+        'void N::Pair<int,',
+        '             bool>::save() { save(); }',
+      ].join(eol),
+    );
+    const def = last(root, 'function_definition');
+    const owner = 'N.Pair<int, bool>';
+    // The definition, its body and the in-class declaration share one owner,
+    // so the declaration and the definition stay one node.
+    expect(memberOwnerName(memberInfo(cpp, root, 'field_declaration'))).toBe(owner);
+    expect(detachedMemberOwner(cpp, def)).toBe(owner);
+    expect(memberInfo(cpp, root, 'call_expression')?.className).toBe(owner);
+    // The class lookup still matches the owner as written.
+    expect(findClassNodeByQualifiedName(def, cpp)?.startPosition.row).toBe(1);
+  });
 });
 
 describe('memberOwnerName', () => {
