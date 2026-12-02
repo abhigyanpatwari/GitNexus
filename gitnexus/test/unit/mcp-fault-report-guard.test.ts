@@ -32,11 +32,6 @@
  *   or assigned in parentheses (`r = ({ error })`);
  * - a named callback (`p.catch(toError)`) or a call with type arguments
  *   (`p.then<A, B>(ok, onError)`);
- * - a `function` rejection callback of `.then(ok, function (e) { … })` that
- *   contains an arrow function: it is read from that arrow's body, so a report
- *   in the arrow counts even if the arrow is never called, and a result after
- *   a block-bodied arrow is not seen (a `.catch(function …)` callback also
- *   matches the `catch` block form, so its whole body is checked);
  * - regex literals, found from the token before the `/`: one right after `)`
  *   (`if (x) /re/`) is read as code, so a `reportFault(` in it counts as a
  *   report and a `}` in it ends the block early; a division right after a
@@ -170,13 +165,22 @@ interface Handler {
   end: number;
 }
 
+/** Offset of the `=>` outside any bracket in `[from, to)`, or -1: the callback's own arrow. */
+function topLevelArrow(masked: string, from: number, to: number): number {
+  for (let i = from; i < to - 1; i++) {
+    if ('({['.includes(masked[i])) i = closeOf(masked, i) - 1;
+    else if (masked.startsWith('=>', i)) return i;
+  }
+  return -1;
+}
+
 /** Body of a callback argument spanning `[from, to)`: a block, or an expression body. */
 function callbackBody(masked: string, from: number, to: number): Handler | undefined {
-  const arrow = masked.indexOf('=>', from);
+  const arrow = topLevelArrow(masked, from, to);
   const fn = /\bfunction\b/.exec(masked.slice(from, to));
   let bodyFrom: number;
-  if (arrow !== -1 && arrow < to) bodyFrom = arrow + 2;
-  else if (fn) bodyFrom = masked.indexOf(')', from + fn.index) + 1;
+  if (arrow !== -1) bodyFrom = arrow + 2;
+  else if (fn) bodyFrom = closeOf(masked, masked.indexOf('(', from + fn.index));
   else return undefined;
   while (/\s/.test(masked[bodyFrom] ?? '')) bodyFrom++;
   if (masked[bodyFrom] === '{') {
@@ -334,6 +338,9 @@ describe('MCP fault report guard', () => {
       "const y = `${g('}') + p.catch((e) => ({ error: e }))}`;",
       // A regex after `await` is masked, so a report spelled inside it does not count.
       'async function z() { try { await x(); } catch (e) { await /;reportFault(.*)/.test(s); return { error: e }; } }',
+      // The callback's own arrow or function body, not an arrow nested in it.
+      'const aa = p.catch((e = (() => {})) => { return { error: e }; });',
+      "const ab = p.then((v) => v, function (e) { const h = () => { reportFault('server'); return { error: e }; }; return { error: e }; });",
     ].join('\n');
     expect(catchToResultSites('fixture.ts', src)).toEqual([
       { location: 'fixture.ts:1', reports: false },
@@ -358,6 +365,8 @@ describe('MCP fault report guard', () => {
       { location: 'fixture.ts:24', reports: false },
       { location: 'fixture.ts:25', reports: false },
       { location: 'fixture.ts:26', reports: false },
+      { location: 'fixture.ts:27', reports: false },
+      { location: 'fixture.ts:28', reports: false },
     ]);
   });
 
