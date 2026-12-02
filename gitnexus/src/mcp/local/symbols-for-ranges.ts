@@ -382,28 +382,89 @@ function matchFor(matches: Map<string, Match>, row: SymbolRow): Match {
 }
 
 /**
- * One 0-based [lo, hi] bound per resolved file, covering every range asked of
- * it. The graph query fetches each file's rows once; the per-range test runs
- * in `matchRangesToSymbols`.
+ * Most bounds one file contributes to the graph query. Every bound makes the
+ * query cross all of that file's nodes, so a request of thousands of disjoint
+ * ranges on one file must not become thousands of bounds.
+ */
+export const MAX_BOUNDS_PER_FILE = 64;
+
+/**
+ * Merge `spans` (0-based, any order) into clusters of overlapping or adjacent
+ * ranges, ordered by `lo`. Past `cap` clusters, the ones separated by the
+ * smallest gaps are merged further (ties: lower `lo` first). Merging only
+ * widens what is read; the per-range test in `matchRangesToSymbols` decides
+ * the hits, so the matched symbols and unmatched ranges are unchanged.
+ * O(n log n).
+ */
+export function clusterSpans(
+  spans: { lo: number; hi: number }[],
+  cap: number = MAX_BOUNDS_PER_FILE,
+): { lo: number; hi: number }[] {
+  const clusters: { lo: number; hi: number }[] = [];
+  for (const span of [...spans].sort((a, b) => a.lo - b.lo)) {
+    const last = clusters[clusters.length - 1];
+    if (last && span.lo <= last.hi + 1) last.hi = Math.max(last.hi, span.hi);
+    else clusters.push({ ...span });
+  }
+  const excess = clusters.length - cap;
+  if (excess <= 0) return clusters;
+  // Gap i separates clusters i and i + 1. The gaps are fixed, so closing any
+  // subset of them leaves the others unchanged.
+  const closed = new Set(
+    clusters
+      .slice(1)
+      .map((c, i) => ({ i, gap: c.lo - clusters[i].hi }))
+      .sort((a, b) => a.gap - b.gap || a.i - b.i)
+      .slice(0, excess)
+      .map((g) => g.i),
+  );
+  const merged: { lo: number; hi: number }[] = [];
+  clusters.forEach((cluster, i) => {
+    if (i > 0 && closed.has(i - 1)) merged[merged.length - 1].hi = cluster.hi;
+    else merged.push(cluster);
+  });
+  return merged;
+}
+
+/**
+ * 0-based [lo, hi] bounds for the graph query: one per cluster of overlapping
+ * or adjacent ranges within a resolved file (at most `MAX_BOUNDS_PER_FILE`,
+ * see `clusterSpans`), ordered by path then `lo`. Disjoint ranges stay
+ * separate, so the query does not read the symbols in the gaps between them.
+ * A symbol enclosing two clusters is returned once per cluster; see
+ * `dedupeSymbolRows`. The per-range test runs in `matchRangesToSymbols`.
  */
 export function boundsPerFile(
   ranges: RangeRequest[],
   resolutions: Map<string, PathResolution>,
 ): { path: string; lo: number; hi: number }[] {
-  const spans = new Map<string, { path: string; lo: number; hi: number }>();
+  const spansByPath = new Map<string, { lo: number; hi: number }[]>();
   for (const range of ranges) {
     const resolution = resolutions.get(range.filePath);
     if (!resolution || !('indexedPath' in resolution)) continue;
-    const path = resolution.indexedPath;
-    const lo = toZeroBasedLine(range.startLine);
-    const hi = toZeroBasedLine(range.endLine);
-    const span = spans.get(path);
-    if (span) {
-      span.lo = Math.min(span.lo, lo);
-      span.hi = Math.max(span.hi, hi);
-    } else spans.set(path, { path, lo, hi });
+    const span = { lo: toZeroBasedLine(range.startLine), hi: toZeroBasedLine(range.endLine) };
+    const spans = spansByPath.get(resolution.indexedPath);
+    if (spans) spans.push(span);
+    else spansByPath.set(resolution.indexedPath, [span]);
   }
-  return [...spans.values()];
+  return [...spansByPath.keys()]
+    .sort(compareCodeUnits)
+    .flatMap((path) => clusterSpans(spansByPath.get(path)!).map((c) => ({ path, ...c })));
+}
+
+/**
+ * Drop repeated rows (same id, type, file and lines). With several bounds per file a
+ * symbol enclosing more than one cluster comes back once per cluster, possibly
+ * from different batches.
+ */
+export function dedupeSymbolRows<T extends SymbolRow>(rows: T[]): T[] {
+  const seen = new Set<string>();
+  return rows.filter((row) => {
+    const key = `${row.id}\0${row.type}\0${row.filePath}\0${row.startLine}\0${row.endLine}`;
+    if (seen.has(key)) return false;
+    seen.add(key);
+    return true;
+  });
 }
 
 /**

@@ -4,14 +4,21 @@
  * conversion, plus the cost bounds (one wide range over many siblings, many
  * narrow ranges over one large file) and multi-range equivalence with the
  * slice-and-filter overlap scan, and the `lookup-failed` helpers (failed batches
- * and the resolutions they invalidate). The engine half is `test/integration/symbols-for-ranges.test.ts`.
+ * and the resolutions they invalidate), `boundsPerFile` (one bound per cluster
+ * of overlapping or adjacent ranges, ordered by path), `clusterSpans` and its
+ * per-file cap (smallest gaps merged first, ties by lower `lo`), and
+ * `dedupeSymbolRows`. The engine half is `test/integration/symbols-for-ranges.test.ts`.
  */
 import { describe, expect, it } from 'vitest';
 import { compareCodeUnits } from '../../src/lib/utils.js';
 import {
+  MAX_BOUNDS_PER_FILE,
   MAX_INPUT_RANGES,
   MAX_PATH_CANDIDATES,
+  boundsPerFile,
+  clusterSpans,
   commitMatches,
+  dedupeSymbolRows,
   itemsOfFailedBatches,
   markIndexedPathsFailed,
   markRequestedPathsFailed,
@@ -503,5 +510,122 @@ describe('lookup-failed', () => {
     ]);
     expect(symbols).toEqual([]);
     expect(unmatched).toMatchObject([{ index: 0, reason: 'lookup-failed' }]);
+  });
+});
+
+describe('boundsPerFile', () => {
+  const resolved = (...paths: string[]) =>
+    new Map<string, PathResolution>(paths.map((p) => [p, { indexedPath: p } as PathResolution]));
+
+  it('keeps disjoint ranges of one file as separate bounds', () => {
+    const bounds = boundsPerFile(
+      [range(0, 'a.ts', 9001, 9011), range(1, 'a.ts', 1, 10)],
+      resolved('a.ts'),
+    );
+    expect(bounds).toEqual([
+      { path: 'a.ts', lo: 0, hi: 9 },
+      { path: 'a.ts', lo: 9000, hi: 9010 },
+    ]);
+  });
+
+  it('merges overlapping and adjacent ranges, but not ones a line apart', () => {
+    const bounds = boundsPerFile(
+      [
+        range(0, 'a.ts', 1, 10),
+        range(1, 'a.ts', 5, 20),
+        range(2, 'a.ts', 21, 30),
+        range(3, 'a.ts', 32, 40),
+        range(4, 'a.ts', 2, 3),
+      ],
+      resolved('a.ts'),
+    );
+    expect(bounds).toEqual([
+      { path: 'a.ts', lo: 0, hi: 29 },
+      { path: 'a.ts', lo: 31, hi: 39 },
+    ]);
+  });
+
+  it('orders several files by path and skips unresolved ones', () => {
+    const resolutions = resolved('b.ts', 'a.ts');
+    resolutions.set('gone.ts', { reason: 'file-not-indexed' } as unknown as PathResolution);
+    const bounds = boundsPerFile(
+      [
+        range(0, 'b.ts', 1, 2),
+        range(1, 'gone.ts', 1, 2),
+        range(2, 'a.ts', 50, 60),
+        range(3, 'a.ts', 1, 2),
+      ],
+      resolutions,
+    );
+    expect(bounds).toEqual([
+      { path: 'a.ts', lo: 0, hi: 1 },
+      { path: 'a.ts', lo: 49, hi: 59 },
+      { path: 'b.ts', lo: 0, hi: 1 },
+    ]);
+  });
+});
+
+describe('boundsPerFile cap', () => {
+  // 70 single-line ranges; six gaps of 3 lines (after ranges 10, 20, ..., 60), the rest 10.
+  const lines: number[] = [];
+  for (let i = 0, line = 1; i < 70; i++) {
+    lines.push(line);
+    line += i % 10 === 0 && i > 0 ? 4 : 11;
+  }
+  const many = lines.map((l, i) => range(i, 'a.ts', l, l));
+  const resolutions = new Map<string, PathResolution>([['a.ts', { indexedPath: 'a.ts' }]]);
+
+  it('caps one file at MAX_BOUNDS_PER_FILE bounds that cover every range', () => {
+    const bounds = boundsPerFile(many, resolutions);
+    expect(bounds).toHaveLength(MAX_BOUNDS_PER_FILE);
+    for (const l of lines) {
+      expect(bounds.some((b) => b.lo <= l - 1 && l - 1 <= b.hi)).toBe(true);
+    }
+  });
+
+  it('merges the clusters separated by the smallest gaps', () => {
+    const bounds = boundsPerFile(many, resolutions);
+    for (const i of [10, 20, 30, 40, 50, 60]) {
+      expect(bounds.some((b) => b.lo <= lines[i] - 1 && lines[i + 1] - 1 <= b.hi)).toBe(true);
+    }
+  });
+
+  it('breaks gap ties by lower lo', () => {
+    const spans = Array.from({ length: 6 }, (_, i) => ({ lo: i * 10, hi: i * 10 }));
+    expect(clusterSpans(spans, 4)).toEqual([
+      { lo: 0, hi: 20 },
+      { lo: 30, hi: 30 },
+      { lo: 40, hi: 40 },
+      { lo: 50, hi: 50 },
+    ]);
+  });
+
+  it('leaves a file under the cap untouched', () => {
+    expect(
+      clusterSpans(
+        [
+          { lo: 5, hi: 6 },
+          { lo: 0, hi: 1 },
+        ],
+        2,
+      ),
+    ).toEqual([
+      { lo: 0, hi: 1 },
+      { lo: 5, hi: 6 },
+    ]);
+  });
+});
+
+describe('dedupeSymbolRows', () => {
+  it('drops exact repeats and keeps rows that differ in id, type, file or lines', () => {
+    const rows = [
+      row('Class:a.ts:C', 'a.ts', 0, 99),
+      row('Class:a.ts:C', 'a.ts', 0, 99),
+      row('Class:a.ts:C', 'a.ts', 0, 98),
+      row('Class:a.ts:C', 'b.ts', 0, 99),
+      row('Class:a.ts:D', 'a.ts', 0, 99),
+      { ...row('Class:a.ts:C', 'a.ts', 0, 99), type: 'Method' },
+    ];
+    expect(dedupeSymbolRows(rows)).toEqual([rows[0], rows[2], rows[3], rows[4], rows[5]]);
   });
 });

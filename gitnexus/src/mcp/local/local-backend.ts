@@ -72,6 +72,7 @@ import {
   SYMBOLS_FOR_RANGES_SCHEMA_VERSION,
   boundsPerFile,
   commitMatches,
+  dedupeSymbolRows,
   itemsOfFailedBatches,
   markIndexedPathsFailed,
   markRequestedPathsFailed,
@@ -7086,7 +7087,11 @@ export class LocalBackend {
     // (#3931). Skip it, and say so: the range it sat in may now look empty.
     const rows: SymbolRow[] = [];
     let unusable = 0;
-    for (const row of symbolBatches.flatMap((batch) => (batch ?? []) as SymbolRow[])) {
+    // A file's bounds can return one symbol several times, so drop repeats first.
+    const symbolRows = dedupeSymbolRows(
+      symbolBatches.flatMap((batch) => (batch ?? []) as SymbolRow[]),
+    );
+    for (const row of symbolRows) {
       if (hasSymbolIdentity(row.id)) rows.push(row);
       else unusable++;
     }
