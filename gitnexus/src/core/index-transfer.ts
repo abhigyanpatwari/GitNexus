@@ -7,7 +7,7 @@
  * out of this cut.
  */
 import { createHash, randomUUID } from 'node:crypto';
-import { createReadStream, promises as fsp } from 'node:fs';
+import { createReadStream, promises as fsp, statSync } from 'node:fs';
 import path from 'node:path';
 import { pipeline } from 'node:stream/promises';
 import { execFileSync } from 'node:child_process';
@@ -25,50 +25,13 @@ import { resolveGraphPath } from '../storage/shared-store.js';
 import { LBUG_DIRECTORY } from '../storage/storage-constants.js';
 import { linkOrCopyFile, retryRename, writeFileAtomic } from '../storage/fs-atomic.js';
 import { acquireAnalysisSlotLock } from '../storage/analysis-slot-lock.js';
-import { requireExclusiveIndexLock } from '../storage/index-lock.js';
+import { requireExclusiveIndexLock, type IndexLockHandle } from '../storage/index-lock.js';
 import {
   getCurrentBranch,
   getCurrentCommit,
   getRemoteUrl,
   isWorkingTreePristine,
 } from '../storage/git.js';
-
-async function acquireGraphInitLock(dbPath: string): Promise<() => Promise<void>> {
-  const { acquireInitLock } = await import('./lbug/lbug-adapter.js');
-  return acquireInitLock(dbPath);
-}
-
-async function residualSidecars(dbPath: string): Promise<string[]> {
-  let entries: string[];
-  try {
-    entries = await fsp.readdir(path.dirname(dbPath));
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
-    throw error;
-  }
-  const prefix = `${path.basename(dbPath)}.`;
-  return entries.filter((name) => {
-    if (!name.startsWith(prefix)) return false;
-    const suffix = name.slice(prefix.length);
-    if (suffix === 'wal.dirty-recovery' || suffix === 'shadow.dirty-recovery') return false;
-    return /^(wal|shadow|checkpoint)(?:\.|$)/.test(suffix);
-  });
-}
-
-/** Same residual-sidecar gate as `assertLbugPublicationReady`, without loading LadybugDB. */
-async function assertClosedGraphFile(dbPath: string): Promise<void> {
-  let residual = await residualSidecars(dbPath);
-  for (const delay of [25, 50, 100]) {
-    if (residual.length === 0) return;
-    await new Promise((resolve) => setTimeout(resolve, delay));
-    residual = await residualSidecars(dbPath);
-  }
-  if (residual.length > 0) {
-    throw new IndexTransferError(
-      `Cannot publish index at ${dbPath}: residual recovery files require consolidation: ${residual.join(', ')}.`,
-    );
-  }
-}
 
 export const INDEX_BUNDLE_FORMAT = 1 as const;
 export const INDEX_BUNDLE_MANIFEST = 'manifest.json';
@@ -93,6 +56,8 @@ export class IndexTransferError extends Error {
   }
 }
 
+export type GraphVerifier = (graphPath: string, meta: RepoMeta) => Promise<void>;
+
 const VECTOR_META_KEYS = [
   'vectorGeneration',
   'embeddingJob',
@@ -102,6 +67,88 @@ const VECTOR_META_KEYS = [
 ] as const;
 
 const ABSOLUTE_META_KEYS = ['repoPath', 'storagePath', 'graphPath', 'runnerIdentity'] as const;
+
+const SETTLE_DELAYS_MS = [25, 50, 100] as const;
+
+async function acquireGraphInitLock(dbPath: string): Promise<() => Promise<void>> {
+  const { acquireInitLock } = await import('./lbug/lbug-adapter.js');
+  return acquireInitLock(dbPath);
+}
+
+function resolveGitExecutable(): string {
+  const candidates =
+    process.platform === 'win32'
+      ? [
+          path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Git', 'cmd', 'git.exe'),
+          path.join(
+            process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)',
+            'Git',
+            'cmd',
+            'git.exe',
+          ),
+          path.join(process.env.LOCALAPPDATA ?? '', 'Programs', 'Git', 'cmd', 'git.exe'),
+        ]
+      : [
+          '/usr/bin/git',
+          '/bin/git',
+          '/run/current-system/sw/bin/git',
+          '/opt/homebrew/bin/git',
+          '/usr/local/bin/git',
+        ];
+  const found = candidates.find(
+    (file) => path.isAbsolute(file) && statSync(file, { throwIfNoEntry: false })?.isFile(),
+  );
+  if (!found) {
+    throw new IndexTransferError('Git executable not found at a fixed absolute path');
+  }
+  return found;
+}
+
+async function residualSidecars(dbPath: string): Promise<string[]> {
+  let entries: string[];
+  try {
+    entries = await fsp.readdir(path.dirname(dbPath));
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') return [];
+    throw error;
+  }
+  const prefix = `${path.basename(dbPath)}.`;
+  return entries.filter((name) => {
+    if (!name.startsWith(prefix)) return false;
+    const suffix = name.slice(prefix.length);
+    if (suffix === 'wal.dirty-recovery' || suffix === 'shadow.dirty-recovery') return false;
+    return /^(wal|shadow|checkpoint)(?:\.|$)/.test(suffix);
+  });
+}
+
+async function sleep(ms: number): Promise<void> {
+  await new Promise((resolve) => setTimeout(resolve, ms));
+}
+
+/** Same residual-sidecar gate as `assertLbugPublicationReady`, without loading LadybugDB. */
+async function assertClosedGraphFile(dbPath: string): Promise<void> {
+  let residual = await residualSidecars(dbPath);
+  if (residual.length === 0) return;
+  residual = await residualSidecarsAfterSettle(dbPath, residual);
+  if (residual.length > 0) {
+    throw new IndexTransferError(
+      `Cannot publish index at ${dbPath}: residual recovery files require consolidation: ${residual.join(', ')}.`,
+    );
+  }
+}
+
+async function residualSidecarsAfterSettle(dbPath: string, initial: string[]): Promise<string[]> {
+  let residual = initial;
+  const [first, second, third] = SETTLE_DELAYS_MS;
+  await sleep(first);
+  residual = await residualSidecars(dbPath);
+  if (residual.length === 0) return residual;
+  await sleep(second);
+  residual = await residualSidecars(dbPath);
+  if (residual.length === 0) return residual;
+  await sleep(third);
+  return residualSidecars(dbPath);
+}
 
 export async function sha256File(filePath: string): Promise<string> {
   const hash = createHash('sha256');
@@ -132,6 +179,7 @@ export function buildManifest(input: {
   branch?: string | null;
   remoteUrl?: string;
   graphSha256: string;
+  contentRetentionSchemaVersion: number;
 }): IndexBundleManifest {
   return {
     format: INDEX_BUNDLE_FORMAT,
@@ -140,7 +188,7 @@ export function buildManifest(input: {
     ...(input.remoteUrl ? { remoteUrl: input.remoteUrl } : {}),
     schemaFingerprint: SCHEMA_FINGERPRINT,
     cliVersion: packageVersion(),
-    contentRetentionSchemaVersion: CONTENT_RETENTION_SCHEMA_VERSION,
+    contentRetentionSchemaVersion: input.contentRetentionSchemaVersion,
     graphSha256: input.graphSha256,
   };
 }
@@ -148,11 +196,15 @@ export function buildManifest(input: {
 function commitExistsLocally(repoPath: string, commit: string): boolean {
   if (!/^[0-9a-f]{40}$/i.test(commit)) return false;
   try {
-    execFileSync('git', ['rev-parse', '--verify', '--end-of-options', `${commit}^{commit}`], {
-      cwd: repoPath,
-      stdio: ['ignore', 'pipe', 'ignore'],
-      windowsHide: true,
-    });
+    execFileSync(
+      resolveGitExecutable(),
+      ['rev-parse', '--verify', '--end-of-options', `${commit}^{commit}`],
+      {
+        cwd: repoPath,
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
+      },
+    );
     return true;
   } catch {
     return false;
@@ -205,7 +257,36 @@ export async function verifyImportedGraph(graphPath: string, meta: RepoMeta): Pr
   }
 }
 
-export type GraphVerifier = (graphPath: string, meta: RepoMeta) => Promise<void>;
+async function requireRegularFile(filePath: string, missingMessage: string): Promise<void> {
+  try {
+    const st = await fsp.lstat(filePath);
+    if (!st.isFile() || st.isSymbolicLink()) {
+      throw new IndexTransferError(`Not a regular file: ${filePath}`);
+    }
+  } catch (error) {
+    if (error instanceof IndexTransferError) throw error;
+    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
+      throw new IndexTransferError(missingMessage);
+    }
+    throw error;
+  }
+}
+
+async function withExclusiveSlotLock<T>(
+  storagePath: string,
+  run: (lock: IndexLockHandle) => Promise<T>,
+): Promise<T> {
+  const lock = await acquireAnalysisSlotLock(storagePath);
+  try {
+    requireExclusiveIndexLock(
+      lock,
+      `Cannot acquire an exclusive index lock at ${storagePath}; refusing unprotected transfer`,
+    );
+    return await run(lock);
+  } finally {
+    lock.release();
+  }
+}
 
 export async function exportIndexBundle(
   repoPath: string,
@@ -213,7 +294,7 @@ export async function exportIndexBundle(
   options: { verifyGraph?: GraphVerifier } = {},
 ): Promise<IndexBundleManifest> {
   const verify = options.verifyGraph ?? verifyImportedGraph;
-  const storagePath = await resolveStoragePath(repoPath);
+  const storagePath = resolveStoragePath(repoPath);
   const meta = await loadMeta(storagePath);
   if (!meta) {
     throw new IndexTransferError(`No GitNexus index metadata found under ${storagePath}`);
@@ -240,49 +321,40 @@ export async function exportIndexBundle(
     );
   }
 
-  const graphPath = resolveGraphPath(storagePath, meta);
-  try {
-    const st = await fsp.lstat(graphPath);
-    if (!st.isFile() || st.isSymbolicLink()) {
-      throw new IndexTransferError(`Resolved graph is not a regular file: ${graphPath}`);
-    }
-  } catch (error) {
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new IndexTransferError(`Graph file missing at ${graphPath}`);
-    }
-    throw error;
-  }
+  return withExclusiveSlotLock(storagePath, async () => {
+    const graphPath = resolveGraphPath(storagePath, meta);
+    await requireRegularFile(graphPath, `Graph file missing at ${graphPath}`);
+    await assertClosedGraphFile(graphPath);
+    await verify(graphPath, meta);
 
-  await assertClosedGraphFile(graphPath);
-  await verify(graphPath, meta);
+    const graphSha256 = await sha256File(graphPath);
+    const retentionVersion = meta.contentRetentionSchemaVersion ?? CONTENT_RETENTION_SCHEMA_VERSION;
+    const sanitized = sanitizeRepoMetaForExport(meta);
+    sanitized.lastCommit = meta.lastCommit;
+    sanitized.remoteUrl = meta.remoteUrl ?? getRemoteUrl(repoPath);
+    sanitized.schemaFingerprint = SCHEMA_FINGERPRINT;
+    sanitized.contentRetentionSchemaVersion = retentionVersion;
 
-  const graphSha256 = await sha256File(graphPath);
-  const sanitized = sanitizeRepoMetaForExport(meta);
-  sanitized.lastCommit = meta.lastCommit;
-  sanitized.remoteUrl = meta.remoteUrl ?? getRemoteUrl(repoPath);
-  sanitized.schemaFingerprint = SCHEMA_FINGERPRINT;
-  sanitized.contentRetentionSchemaVersion =
-    meta.contentRetentionSchemaVersion ?? CONTENT_RETENTION_SCHEMA_VERSION;
+    const manifest = buildManifest({
+      commit: meta.lastCommit,
+      branch: getCurrentBranch(repoPath),
+      remoteUrl: sanitized.remoteUrl,
+      graphSha256,
+      contentRetentionSchemaVersion: retentionVersion,
+    });
 
-  const manifest = buildManifest({
-    commit: meta.lastCommit,
-    branch: getCurrentBranch(repoPath),
-    remoteUrl: sanitized.remoteUrl,
-    graphSha256,
+    await fsp.mkdir(outputDir, { recursive: true });
+    await fsp.copyFile(graphPath, path.join(outputDir, INDEX_BUNDLE_GRAPH));
+    await writeFileAtomic(
+      path.join(outputDir, INDEX_BUNDLE_META),
+      `${JSON.stringify(sanitized, null, 2)}\n`,
+    );
+    await writeFileAtomic(
+      path.join(outputDir, INDEX_BUNDLE_MANIFEST),
+      `${JSON.stringify(manifest, null, 2)}\n`,
+    );
+    return manifest;
   });
-
-  await fsp.mkdir(outputDir, { recursive: true });
-  const destGraph = path.join(outputDir, INDEX_BUNDLE_GRAPH);
-  await fsp.copyFile(graphPath, destGraph);
-  await writeFileAtomic(
-    path.join(outputDir, INDEX_BUNDLE_META),
-    `${JSON.stringify(sanitized, null, 2)}\n`,
-  );
-  await writeFileAtomic(
-    path.join(outputDir, INDEX_BUNDLE_MANIFEST),
-    `${JSON.stringify(manifest, null, 2)}\n`,
-  );
-  return manifest;
 }
 
 async function readJsonFile<T>(filePath: string): Promise<T> {
@@ -319,48 +391,31 @@ export function validateManifestShape(value: unknown): IndexBundleManifest {
   return manifest as IndexBundleManifest;
 }
 
-export async function importIndexBundle(
-  repoPath: string,
-  bundleDir: string,
-  options: {
-    verifyGraph?: GraphVerifier;
-    rename?: typeof retryRename;
-    acquireInitLock?: (dbPath: string) => Promise<() => Promise<void>>;
-  } = {},
-): Promise<{ commit: string; storagePath: string }> {
-  const verify = options.verifyGraph ?? verifyImportedGraph;
-  const rename = options.rename ?? retryRename;
-  const takeInitLock = options.acquireInitLock ?? acquireGraphInitLock;
-
+async function loadBundle(bundleDir: string): Promise<{
+  manifest: IndexBundleManifest;
+  portableMeta: RepoMeta;
+  graphSrc: string;
+}> {
   const manifestPath = path.join(bundleDir, INDEX_BUNDLE_MANIFEST);
   const metaPath = path.join(bundleDir, INDEX_BUNDLE_META);
   const graphSrc = path.join(bundleDir, INDEX_BUNDLE_GRAPH);
-
-  let manifest: IndexBundleManifest;
-  let portableMeta: RepoMeta;
   try {
-    manifest = validateManifestShape(await readJsonFile(manifestPath));
-    portableMeta = await readJsonFile<RepoMeta>(metaPath);
+    const manifest = validateManifestShape(await readJsonFile(manifestPath));
+    const portableMeta = await readJsonFile<RepoMeta>(metaPath);
+    return { manifest, portableMeta, graphSrc };
   } catch (error) {
     if (error instanceof IndexTransferError) throw error;
     throw new IndexTransferError(
       `Cannot read index bundle under ${bundleDir}: ${error instanceof Error ? error.message : String(error)}`,
     );
   }
+}
 
-  try {
-    const st = await fsp.lstat(graphSrc);
-    if (!st.isFile() || st.isSymbolicLink()) {
-      throw new IndexTransferError(`Bundle graph is not a regular file: ${graphSrc}`);
-    }
-  } catch (error) {
-    if (error instanceof IndexTransferError) throw error;
-    if ((error as NodeJS.ErrnoException).code === 'ENOENT') {
-      throw new IndexTransferError(`Bundle graph missing at ${graphSrc}`);
-    }
-    throw error;
-  }
-
+function assertBundleIdentity(
+  repoPath: string,
+  manifest: IndexBundleManifest,
+  localRemote: string | undefined,
+): void {
   if (schemaFingerprintMismatch(manifest.schemaFingerprint)) {
     throw new IndexTransferError(
       'Bundle schemaFingerprint does not match this CLI; rebuild the export with a compatible version',
@@ -371,8 +426,6 @@ export async function importIndexBundle(
       `Bundle contentRetentionSchemaVersion ${manifest.contentRetentionSchemaVersion} is incompatible (need ${CONTENT_RETENTION_SCHEMA_VERSION})`,
     );
   }
-
-  const localRemote = getRemoteUrl(repoPath);
   if (manifest.remoteUrl) {
     if (!localRemote) {
       throw new IndexTransferError(
@@ -390,24 +443,73 @@ export async function importIndexBundle(
       `Bundle commit ${manifest.commit} is not present in the canonical checkout`,
     );
   }
+}
+
+async function promoteGraph(args: {
+  graphSrc: string;
+  storagePath: string;
+  priorBytes: Buffer | null;
+  liveGraph: string;
+  targetGraph: string;
+  rename: typeof retryRename;
+  takeInitLock: (dbPath: string) => Promise<() => Promise<void>>;
+}): Promise<void> {
+  const staging = `${args.targetGraph}.staging.${randomUUID()}`;
+  try {
+    await linkOrCopyFile(args.graphSrc, staging);
+    await assertClosedGraphFile(staging);
+    const releaseInit = await args.takeInitLock(args.targetGraph);
+    try {
+      await args.rename(staging, args.targetGraph);
+    } finally {
+      await releaseInit();
+    }
+  } catch (error) {
+    await fsp.unlink(staging).catch(() => {});
+    if (args.priorBytes !== null) {
+      const after = await fsp.readFile(args.liveGraph).catch(() => null);
+      if (after && Buffer.compare(args.priorBytes, after) !== 0) {
+        throw new IndexTransferError(
+          `Import failed and the live graph changed unexpectedly: ${error instanceof Error ? error.message : String(error)}`,
+        );
+      }
+    }
+    if (error instanceof IndexTransferError) throw error;
+    throw new IndexTransferError(
+      `Import failed before promotion: ${error instanceof Error ? error.message : String(error)}`,
+    );
+  }
+}
+
+export async function importIndexBundle(
+  repoPath: string,
+  bundleDir: string,
+  options: {
+    verifyGraph?: GraphVerifier;
+    rename?: typeof retryRename;
+    acquireInitLock?: (dbPath: string) => Promise<() => Promise<void>>;
+  } = {},
+): Promise<{ commit: string; storagePath: string }> {
+  const verify = options.verifyGraph ?? verifyImportedGraph;
+  const rename = options.rename ?? retryRename;
+  const takeInitLock = options.acquireInitLock ?? acquireGraphInitLock;
+
+  const { manifest, portableMeta, graphSrc } = await loadBundle(bundleDir);
+  await requireRegularFile(graphSrc, `Bundle graph missing at ${graphSrc}`);
+
+  const localRemote = getRemoteUrl(repoPath);
+  assertBundleIdentity(repoPath, manifest, localRemote);
 
   const digest = await sha256File(graphSrc);
   if (digest !== manifest.graphSha256) {
     throw new IndexTransferError('Bundle graph sha256 does not match manifest.graphSha256');
   }
-
   await verify(graphSrc, portableMeta);
 
-  const storagePath = await resolveStoragePath(repoPath);
+  const storagePath = resolveStoragePath(repoPath);
   await fsp.mkdir(storagePath, { recursive: true });
 
-  const lock = await acquireAnalysisSlotLock(storagePath);
-  try {
-    requireExclusiveIndexLock(
-      lock,
-      `Cannot acquire an exclusive index lock at ${storagePath}; refusing unprotected import`,
-    );
-
+  return withExclusiveSlotLock(storagePath, async () => {
     const priorMeta = await loadMeta(storagePath);
     const liveGraph = resolveGraphPath(storagePath, priorMeta ?? undefined);
     const targetGraph = path.join(storagePath, LBUG_DIRECTORY);
@@ -418,33 +520,15 @@ export async function importIndexBundle(
       if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
     }
 
-    const staging = `${targetGraph}.staging.${randomUUID()}`;
-    try {
-      await linkOrCopyFile(graphSrc, staging);
-      await assertClosedGraphFile(staging);
-
-      const releaseInit = await takeInitLock(targetGraph);
-      try {
-        await rename(staging, targetGraph);
-      } finally {
-        await releaseInit();
-      }
-    } catch (error) {
-      await fsp.unlink(staging).catch(() => {});
-      if (priorBytes !== null) {
-        const after = await fsp.readFile(liveGraph).catch(() => null);
-        if (after && Buffer.compare(priorBytes, after) !== 0) {
-          throw new IndexTransferError(
-            `Import failed and the live graph changed unexpectedly: ${error instanceof Error ? error.message : String(error)}`,
-          );
-        }
-      }
-      throw error instanceof IndexTransferError
-        ? error
-        : new IndexTransferError(
-            `Import failed before promotion: ${error instanceof Error ? error.message : String(error)}`,
-          );
-    }
+    await promoteGraph({
+      graphSrc,
+      storagePath,
+      priorBytes,
+      liveGraph,
+      targetGraph,
+      rename,
+      takeInitLock,
+    });
 
     const nextMeta: RepoMeta = {
       ...sanitizeRepoMetaForExport(portableMeta),
@@ -463,9 +547,6 @@ export async function importIndexBundle(
     await saveMeta(storagePath, nextMeta);
     await ensureGitNexusIgnored(repoPath);
     await registerRepo(repoPath, nextMeta, { storagePath });
-
     return { commit: manifest.commit, storagePath };
-  } finally {
-    lock.release();
-  }
+  });
 }
