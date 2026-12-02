@@ -623,7 +623,8 @@ export class TsHarvester {
   }
 
   private use(nameNode: SyntaxNode, acc: FactAccumulator): void {
-    acc.addUse(this.resolve(nameNode));
+    // Bare identifier in value position — mark for barrier property-path (#4399).
+    acc.addUse(this.resolve(nameNode), true);
   }
 
   /** Value-position walk: collect uses; route def positions to the pattern walk. */
@@ -986,7 +987,8 @@ export class TsHarvester {
           const value = argumentValues?.[pos];
           // Value capture already resolved a bare identifier against the same
           // completed scopes. Still record its use in the active call frame.
-          if (arg.type === 'identifier' && value?.kind === 'binding') acc.addUse(value.binding);
+          if (arg.type === 'identifier' && value?.kind === 'binding')
+            acc.addUse(value.binding, true);
           else this.walkValue(arg, acc);
         }
         pos++;
@@ -1078,6 +1080,8 @@ interface MutableSite {
   callee?: string;
   receiver?: number;
   args?: SiteArgOccurrence[][];
+  /** See {@link SiteRecord.argBare}. */
+  argBare?: number[][];
   resultDefs?: number[];
   spread?: number;
   template?: boolean;
@@ -1134,10 +1138,17 @@ class FactAccumulator {
     this.mayDefs.push(idx);
   }
 
-  addUse(idx: number): void {
+  /**
+   * @param asBareIdentifier — true when the use is a bare identifier in value
+   *   position (`data` in `exec(data)` / `exec(data.host + data)`), false when
+   *   it is only the object root of a member/subscript chain (`data` in
+   *   `exec(data.host)`). Barrier guards need the distinction (#4399).
+   */
+  addUse(idx: number, asBareIdentifier = false): void {
     // Occurrence fan-out happens BEFORE the statement-level dedup: `exec(x, x)`
     // records x at BOTH arg positions even though `uses` lists it once.
     this.recordOccurrence(idx);
+    if (asBareIdentifier) this.recordBareOccurrence(idx);
     this.addUseWithoutOccurrence(idx);
   }
 
@@ -1310,6 +1321,21 @@ class FactAccumulator {
       if (match) return;
     }
     list.push(via === undefined ? bindingIdx : [bindingIdx, via]);
+  }
+
+  /** Bare-identifier occurrence in an open argument (#4399 property-path). */
+  private recordBareOccurrence(idx: number): void {
+    for (let i = this.frames.length - 1; i >= 0; i--) {
+      const f = this.frames[i];
+      if (f.argIdx < 0) continue;
+      const site = this.sites[f.siteIdx];
+      const bare = (site.argBare ??= []);
+      while (bare.length <= f.argIdx) bare.push([]);
+      const list = bare[f.argIdx];
+      if (!list.includes(idx)) list.push(idx);
+      // Only the innermost arg-active frame — same as a direct identifier use.
+      return;
+    }
   }
 
   finish(refinement?: StatementValueFacts): StatementFacts {
@@ -1567,7 +1593,12 @@ function alphabetFromRegexTestCall(expr: SyntaxNode, param: string): string | un
     node.type === 'as_expression' ||
     node.type === 'non_null_expression'
   ) {
-    node = node.namedChildren[0] ?? node;
+    // Tree-sitter never emits an empty wrapper in practice, but a MISSING/ERROR
+    // recovery shape with no named child would make `?? node` spin forever
+    // (#4399). Stop instead of under-killing via an infinite loop.
+    const inner = node.namedChildren[0];
+    if (inner === undefined) return undefined;
+    node = inner;
   }
   if (node.type !== 'call_expression') return undefined;
   const fn = node.childForFieldName('function') ?? node.namedChildren[0];
@@ -1630,7 +1661,7 @@ export function resolveTsFunctionName(fnNode: SyntaxNode): string | undefined {
   return staticTsKeyName(fnNode.childForFieldName('name'));
 }
 
-/** Trim trailing empty arg positions; drop `args` entirely when all-empty. */
+/** Trim trailing empty arg positions; drop `args`/`argBare` when all-empty. */
 const finalizeSite = (site: MutableSite): SiteRecord => {
   const args = site.args;
   if (args !== undefined) {
@@ -1638,6 +1669,13 @@ const finalizeSite = (site: MutableSite): SiteRecord => {
     while (end > 0 && args[end - 1].length === 0) end--;
     if (end === 0) delete site.args;
     else if (end < args.length) site.args = args.slice(0, end);
+  }
+  const bare = site.argBare;
+  if (bare !== undefined) {
+    let end = bare.length;
+    while (end > 0 && bare[end - 1].length === 0) end--;
+    if (end === 0) delete site.argBare;
+    else if (end < bare.length) site.argBare = bare.slice(0, end);
   }
   return site as SiteRecord;
 };

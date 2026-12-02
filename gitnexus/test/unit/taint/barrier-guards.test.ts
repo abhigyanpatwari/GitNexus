@@ -611,13 +611,45 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
   });
 
   it('does not suppress a property-validated local used whole in the same sink argument', () => {
-    // `data` and `data.host` share one argument entry, so a `data.host` check
-    // cannot prove the bare `data` beside it.
+    // Harvest marks bare `data` via argBare so a `data.host` check cannot
+    // prove the mixed `data.host + data` argument (#4399).
     const { flows } = analyze(`
       function f(req: any) {
         const data = req.body;
         if (!isValidHostName(data.host)) return;
         exec(data.host + data);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it('suppresses a pure property-validated local at the sink (#4399)', () => {
+    // Restored precision: bare `data.host` (no whole-object use) matches the
+    // `data.host` barrier again.
+    const { flows } = analyze(`
+      function f(req: any) {
+        const data = req.body;
+        if (!isValidHostName(data.host)) return;
+        exec(data.host);
+      }
+    `);
+    expect(flows.findings).toHaveLength(0);
+    expect(flows.kills.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it.each([
+    ['Object.assign', 'Object.assign(req, attacker);'],
+    ['delete', 'delete req.body;'],
+    ['alias write', 'const r = req; r.body = req.query;'],
+    ['mutating call', 'mutate(req);'],
+    ['nested computed key', 'req[a[b]] = req.query;'],
+  ])('does not suppress after %s on the validated object (#4399)', (_label, stmt) => {
+    const { flows } = analyze(`
+      function f(req: any, attacker: any, a: any, b: any) {
+        if (!isValidHostName(req.body)) return;
+        ${stmt}
+        exec(req.body);
       }
     `);
     expect(flows.findings.length).toBeGreaterThanOrEqual(1);

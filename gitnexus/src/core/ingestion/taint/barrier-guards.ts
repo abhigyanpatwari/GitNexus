@@ -939,6 +939,43 @@ export function memberPropertiesAtArg(
   return [...props];
 }
 
+/**
+ * Bindings that appear as bare identifiers in call `siteIndex` arg `argPos`
+ * (`exec(data)` / `exec(data.host + data)`). Absent/`[]` when the harvest
+ * only saw the binding as a member-read object (`exec(data.host)`).
+ */
+export function bareBindingsAtArg(
+  sites: readonly SiteRecord[],
+  siteIndex: number,
+  argPos: number,
+): readonly number[] {
+  const site = sites[siteIndex];
+  if (!site || site.kind === 'member-read') return [];
+  return site.argBare?.[argPos] ?? [];
+}
+
+/**
+ * Sink property to match against a barrier controller for binding `b` at
+ * call arg `argPos`, or `undefined` to under-kill (#4399).
+ *
+ * - No member reads → plain binding (controller without subjectProperty).
+ * - Exactly one member property and `b` is NOT a bare identifier in the arg
+ *   → pure `b.prop` use; match that property.
+ * - Otherwise (mixed `b.prop + b`, multiple props) → under-kill.
+ */
+export function sinkPropertyForBarrierArg(
+  sites: readonly SiteRecord[],
+  siteIndex: number,
+  argPos: number,
+  bindingIdx: number,
+): string | undefined {
+  const props = memberPropertiesAtArg(sites, siteIndex, argPos);
+  if (props.length === 0) return undefined;
+  if (props.length > 1) return undefined; // signal: caller must under-kill
+  if (bareBindingsAtArg(sites, siteIndex, argPos).includes(bindingIdx)) return undefined;
+  return props[0];
+}
+
 interface CallSiteControllerCtx {
   readonly cfg: FunctionCfg;
   readonly block: FunctionCfg['blocks'][number];
@@ -1363,9 +1400,10 @@ function memberPropertyWriteIndex(text: string, receiver: string, prop: string):
   // Identifier start boundary — not `\b`, which fails before `$`-prefixed
   // names (`$req.body =` has no word boundary before `$`). Include compound
   // assignments (`+=`, `||=`, …) and updates (`req.body++` / `++req.body`).
-  // A computed key other than a lone string literal (`req[k]`, `req[`body`]`)
-  // may name `prop`, so it counts as a write of it too (under-kill).
-  const computedKey = String.raw`\[(?!\s*['"][^'"\]]*['"]\s*\])[^\]]*\]`;
+  // A computed key other than a lone string literal (`req[k]`, `req[a[b]]`)
+  // may name `prop`, so it counts as a write of it too (under-kill). Nested
+  // brackets need balanced matching — `[^\]]*` stops at the first `]` (#4399).
+  const computedKey = String.raw`\[(?!\s*['"][^'"\]]*['"]\s*\])[^[\]]*(?:\[[^[\]]*\][^[\]]*)*\]`;
   const memberAccess = String.raw`(\.${escapedProp}|\[['"]${escapedProp}['"]\]|${computedKey})`;
   const member = String.raw`(?<![A-Za-z0-9_$])${escapedRecv}\s*${memberAccess}`;
   const assignRe = new RegExp(String.raw`${member}\s*${ASSIGN_OP}`);
@@ -1406,6 +1444,119 @@ export function memberPropertyAssignedOnValidatedPath(
     if (block.index === sinkPoint.blockIndex) {
       // Before/inside the sink call, or after it when the block can re-enter.
       if (sameBlockWriteInvalidatesBarrier(cfg, block, sinkPoint, sinkSiteIndex, assignIdx)) {
+        return true;
+      }
+      continue;
+    }
+    if (blockMayPrecedeSink(cfg, block, sinkPoint)) return true;
+  }
+  return false;
+}
+
+/**
+ * Earliest index of a post-validation channel that can rewrite the validated
+ * object without a direct `recv.prop =` shape (#4399): `Object.assign(recv,…)`,
+ * `delete recv.prop` / `delete recv[…]`, a call that takes `recv` as an
+ * argument (`mutate(recv)`), or a member write through a same-block alias
+ * (`const r = recv; r.prop = …`).
+ *
+ * `sinkOpen` is the `(` index of the sink call in this block (or -1): a match
+ * whose own `(` is that sink must not count — otherwise `exec(recv.body)`
+ * would invalidate every barrier that reaches it.
+ */
+function otherChannelMutationIndex(
+  text: string,
+  receiver: string,
+  prop: string | undefined,
+  aliasNames: readonly string[],
+  sinkOpen: number,
+): number {
+  const recv = escapeRegExpLiteral(receiver);
+  const idxs: number[] = [];
+  const push = (re: RegExp) => {
+    const i = text.search(re);
+    if (i >= 0) idxs.push(i);
+  };
+  // Object.assign(recv, …) — first arg is enough.
+  push(new RegExp(String.raw`Object\s*\.\s*assign\s*\(\s*${recv}\b`));
+  // delete recv / delete recv.prop / delete recv[…]
+  push(new RegExp(String.raw`\bdelete\s+${recv}\b`));
+  // mutate(recv) / foo(recv, …) — any call with recv as an argument. Skip the
+  // sink call itself (same `(` as sinkOpen).
+  const callRe = new RegExp(
+    String.raw`(?<![\w$])(?!Object\s*\.\s*assign)(?:[A-Za-z_$][\w$]*\s*\.\s*)*[A-Za-z_$][\w$]*\s*\((?:[^()]*?\b)?${recv}\b`,
+    'g',
+  );
+  for (const m of text.matchAll(callRe)) {
+    const i = m.index ?? -1;
+    if (i < 0) continue;
+    const open = text.indexOf('(', i);
+    if (open >= 0 && open === sinkOpen) continue;
+    idxs.push(i);
+  }
+  // Alias member writes: `r.body =` after `const r = recv`.
+  for (const alias of aliasNames) {
+    if (alias === receiver) continue;
+    if (prop) {
+      const i = memberPropertyWriteIndex(text, alias, prop);
+      if (i >= 0) idxs.push(i);
+    } else {
+      const i = bareBindingWriteIndex(text, alias);
+      if (i >= 0) idxs.push(i);
+    }
+  }
+  return idxs.length === 0 ? -1 : Math.min(...idxs);
+}
+
+/** Locals assigned from `receiver` in `text` (`const r = req`, `r = req`). */
+function aliasNamesOfReceiver(text: string, receiver: string): string[] {
+  const recv = escapeRegExpLiteral(receiver);
+  const out: string[] = [];
+  const re = new RegExp(
+    String.raw`(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=\s*${recv}\b`,
+    'g',
+  );
+  for (const m of text.matchAll(re)) {
+    const name = m[1];
+    if (name && name !== receiver && !out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
+/**
+ * True when a non-assign channel can reach the validated object on the
+ * validated path before the sink (#4399 item 2). Under-kills: any of these
+ * may rewrite the value the barrier thought it proved.
+ */
+export function subjectMutatedThroughOtherChannels(
+  cfg: FunctionCfg,
+  index: BarrierGuardIndex,
+  controller: BarrierController,
+  sinkPoint: ProgramPoint,
+  sinkSiteIndex: number,
+): boolean {
+  const receiver = cfg.bindings?.[controller.subjectBinding]?.name;
+  if (!receiver) return false;
+  const prop = controller.subjectProperty;
+  // Collect aliases declared anywhere on the validated path (text-level).
+  const aliases = new Set<string>();
+  for (const blockIndex of validatedRegionBlocks(index, controller)) {
+    const block = cfg.blocks[blockIndex];
+    if (!block?.text) continue;
+    for (const a of aliasNamesOfReceiver(block.text, receiver)) aliases.add(a);
+  }
+  const aliasList = [...aliases];
+  for (const blockIndex of validatedRegionBlocks(index, controller)) {
+    const block = cfg.blocks[blockIndex];
+    if (!block?.text) continue;
+    const sinkOpen =
+      block.index === sinkPoint.blockIndex
+        ? sinkCallOpenIndex(block, sinkPoint, sinkSiteIndex)
+        : -1;
+    const mutIdx = otherChannelMutationIndex(block.text, receiver, prop, aliasList, sinkOpen);
+    if (mutIdx < 0) continue;
+    if (block.index === sinkPoint.blockIndex) {
+      if (sameBlockWriteInvalidatesBarrier(cfg, block, sinkPoint, sinkSiteIndex, mutIdx)) {
         return true;
       }
       continue;

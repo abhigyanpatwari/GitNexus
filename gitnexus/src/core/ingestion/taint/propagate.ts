@@ -118,7 +118,9 @@ import {
   isBarrierGuarded,
   memberPropertiesAtArg,
   memberPropertyAssignedOnValidatedPath,
+  sinkPropertyForBarrierArg,
   subjectBindingAssignedOnValidatedPath,
+  subjectMutatedThroughOtherChannels,
   type BarrierGuardOptions,
 } from './barrier-guards.js';
 import { alphabetSupportsSink } from './barrier-alphabet.js';
@@ -632,6 +634,11 @@ export function computeTaintFlows(
       subjectBindingAssignedOnValidatedPath(cfg, barrierIndex, controller, sinkPoint, sinkSiteIndex)
     )
       return false;
+    if (
+      sinkSiteIndex !== undefined &&
+      subjectMutatedThroughOtherChannels(cfg, barrierIndex, controller, sinkPoint, sinkSiteIndex)
+    )
+      return false;
     // Record only the suppressed sink kind — not KIND_ORDER (validators are
     // not kind-blind sanitizers of every sink class).
     recordKill(barrierControllerPoint(cfg, controller), sinkPoint, bindingIdx, [kind]);
@@ -1022,15 +1029,23 @@ export function computeTaintFlows(
               // Dedup BEFORE chainHops: already-recorded identities discard
               // their hop chain anyway (first write wins), so skip the walk.
               if (findingsByIdentity.has(findingKey(kind, t.source, sinkOcc))) continue;
-              // Under-kill: any member read in this argument (`b` and `b.prop`
-              // share one argument entry, so a `b.prop` check cannot prove a
-              // bare `b` beside it), or any transform path in this argument
-              // (unmodeled call or kind-partial sanitizer — direct +
-              // wrap(host) / escape(host) must not let the direct win).
-              const sinkProps = memberPropertiesAtArg(ctx.sites, siteIndex, argPos);
-              if (!paths.some(pathMayTransform) && sinkProps.length === 0) {
-                if (suppressedByBarrier(b, ctx.point, kind, t.point, undefined, siteIndex))
-                  continue;
+              // Transform paths in this argument (unmodeled call / kind-partial
+              // sanitizer) must not let a direct path win. Property-path: a
+              // pure `b.prop` use can match a `b.prop` barrier; mixed
+              // `b.prop + b` or multi-prop args under-kill (#4399).
+              if (!paths.some(pathMayTransform)) {
+                const sinkProps = memberPropertiesAtArg(ctx.sites, siteIndex, argPos);
+                if (sinkProps.length <= 1) {
+                  const sinkProp = sinkPropertyForBarrierArg(ctx.sites, siteIndex, argPos, b);
+                  // sinkProps.length === 1 with bare `b` → sinkProp undefined and
+                  // no host-property controller matches (under-kill). Plain `b`
+                  // → sinkProp undefined matches a whole-binding controller.
+                  if (
+                    (sinkProps.length === 0 || sinkProp !== undefined) &&
+                    suppressedByBarrier(b, ctx.point, kind, t.point, sinkProp, siteIndex)
+                  )
+                    continue;
+                }
               }
               const chain = chainHops(key);
               chain.hops.push({
