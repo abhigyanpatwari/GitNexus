@@ -210,6 +210,36 @@ describe('ladybugUnavailableError', () => {
     }
   });
 
+  it('does not trigger rebuild wording when a lock phrase is a parenthesized path segment', () => {
+    const dbPath = String.raw`C:\work\repo\.gitnexus\lbug`;
+    for (const [inner, plat] of [
+      [
+        String.raw`IO exception: Cannot open file C:\Users\A B\(lock contention)\x.db: No such file or directory`,
+        'win32',
+      ],
+      ['Permission denied: cannot open C:/Users/A B/(database is locked)/x.db', 'win32'],
+      [
+        'IO exception: Cannot open file /home/a b/(database is locked)/x.db: No such file or directory',
+        'linux',
+      ],
+      // A spaced group before a separator, as in `Program Files (x86)/`, stays path text.
+      [
+        'Permission denied: cannot open C:/Program Files (x86)/my lock contention dir/x.db',
+        'win32',
+      ],
+      ['Permission denied: cannot open /opt/My App (beta)/my database is locked dir/x.db', 'linux'],
+    ] as const) {
+      const err = new Error(inner);
+      expect(isLbugLockContentionError(err, dbPath, plat)).toBe(false);
+      expect(ladybugUnavailableError('my-repo', err, dbPath, plat).message).toBe(
+        `LadybugDB unavailable for my-repo: ${inner}`,
+      );
+    }
+    // Prose parentheses beside a path still delimit the lock phrase.
+    const prose = new Error('Error copying /src/x.db (database is locked) to /dst/y.db');
+    expect(isLbugLockContentionError(prose, dbPath, 'linux')).toBe(true);
+  });
+
   it('classifies every evidence-backed lock contention phrase identically for retry and formatting', () => {
     const retryAndFormatMessages = [
       'IO exception: Could not set lock on file',
