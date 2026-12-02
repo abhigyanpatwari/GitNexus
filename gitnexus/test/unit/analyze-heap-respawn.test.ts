@@ -53,6 +53,10 @@ vi.mock('os', async () => {
 vi.mock('../../src/core/analysis-host-resources.js', async (importOriginal) => ({
   ...(await importOriginal<typeof import('../../src/core/analysis-host-resources.js')>()),
   analysisSupervisorReservation: () => 192 * 1024 ** 2,
+  // Ignore the checkout's own index: a pending embedding job there would charge
+  // the embedding reservations and change every admitted heap below.
+  analysisMayEmbed: async (_repoPath: string, options: { embeddings?: boolean }) =>
+    Boolean(options.embeddings),
 }));
 
 // The admission expectations below describe a host with 4 KiB pages.
