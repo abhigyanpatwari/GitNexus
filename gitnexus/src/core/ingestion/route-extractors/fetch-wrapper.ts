@@ -400,11 +400,12 @@ export function createFetchWrapperContext(
   let commonJsNamed = 0;
   // `process.env.API_URL = …`: the file gives an environment variable a value,
   // so a default written after one is no longer what an unconfigured run holds.
-  let environmentWritten = false;
+  // The targets are judged after the walk, when a `process` the file binds
+  // (`function setEnv(process) { process.env.X = … }`) is known for what it is.
+  const environmentTargets: Node[] = [];
   const environmentWrite = (target: Node | null) => {
-    if (target?.type !== 'member_expression' && target?.type !== 'subscript_expression') return;
-    if (isEnvironmentObject(target.childForFieldName('object'), () => undefined))
-      environmentWritten = true;
+    if (target?.type === 'member_expression' || target?.type === 'subscript_expression')
+      environmentTargets.push(target);
   };
   // `module.exports = …`, `module.exports.name = …` and `exports.name = …`.
   const commonJsExport = (left: Node | null, right: Node | null) => {
@@ -514,6 +515,8 @@ export function createFetchWrapperContext(
       parent.deferred || (parent.children === 'field' && !parent.isStatic && !evaluated);
     if (type === 'identifier' || type === 'shorthand_property_identifier') {
       const text = cursor.nodeText;
+      // Identifiers only: the `exports` of `module.exports` is a property
+      // name, so that expression counts once, for its `module`.
       if (text === 'module' || text === 'exports') commonJsNamed++;
       if (!declarations.has(cursor.startIndex))
         references.push({
@@ -970,11 +973,21 @@ export function createFetchWrapperContext(
     // belongs to the file, which may give it a path.
     return parameters.has(key) && !initialized.has(key) ? 'parameter' : 'opaque';
   };
+  let environmentWritten: boolean | undefined;
+  // `process.env.X = …` and `process.env = …`, through the global `process`.
+  const writesEnvironment = (): boolean => {
+    environmentWritten ??= environmentTargets.some(
+      (target) =>
+        isEnvironmentObject(target, baseBinding) ||
+        isEnvironmentObject(target.childForFieldName('object'), baseBinding),
+    );
+    return environmentWritten;
+  };
   // One base serves every request of its file: read its initializer once.
   const basePaths = new Map<string, string | undefined>();
   const basePath = (id: string): string | undefined => {
     if (basePaths.has(id)) return basePaths.get(id);
-    const path = readUrlBasePath(bindingValues.get(id), baseBinding, environmentWritten);
+    const path = readUrlBasePath(bindingValues.get(id), baseBinding, writesEnvironment());
     basePaths.set(id, path);
     return path;
   };
@@ -987,7 +1000,7 @@ export function createFetchWrapperContext(
     const values = commonJs.values(commonJsNamed);
     if (defaultValue) values.push({ name: 'default', value: defaultValue });
     for (const { name, value } of values) {
-      const path = readUrlBasePath(value, baseBinding, environmentWritten);
+      const path = readUrlBasePath(value, baseBinding, writesEnvironment());
       if (path !== undefined) valueExports.push({ name, path });
     }
     return valueExports;

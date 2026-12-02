@@ -197,6 +197,9 @@ export function readUrlBasePath(
         return readName(node, depth);
       case 'number':
         return DIGITS.test(node.text) ? node.text : undefined;
+      // `exports.a = exports.b = '/api'`: an assignment has the value it assigns.
+      case 'assignment_expression':
+        return read(node.childForFieldName('right'), depth + 1);
       case 'member_expression':
       case 'subscript_expression':
         return readMember(node);
@@ -213,16 +216,27 @@ export function readUrlBasePath(
   const foreign = (part: Node): boolean => {
     const pending = [part];
     for (let node = pending.pop(); node; node = pending.pop()) {
-      if (--remaining < 0 || node.type === 'this' || node.type === 'import') return false;
-      if (node.type === 'identifier' || node.type === 'shorthand_property_identifier') {
-        const bound = lookup(node);
-        if (bound === undefined ? node.text === 'require' : bound !== 'parameter') return false;
-      } else if (node.type === 'string' || node.type === 'template_string') {
-        if (node.text.includes('/')) return false;
-      }
+      if (--remaining < 0 || showsTheFile(node)) return false;
       for (const child of node.namedChildren) pending.push(child);
     }
     return true;
+  };
+  const showsTheFile = (node: Node): boolean => {
+    switch (node.type) {
+      case 'this':
+      case 'import':
+        return true;
+      case 'identifier':
+      case 'shorthand_property_identifier': {
+        const bound = lookup(node);
+        return bound === undefined ? node.text === 'require' : bound !== 'parameter';
+      }
+      case 'string':
+      case 'template_string':
+        return node.text.includes('/');
+      default:
+        return false;
+    }
   };
   // What a member is read from decides it. An import, a binding assigned
   // again, an object or an array that the file writes with a path in it may

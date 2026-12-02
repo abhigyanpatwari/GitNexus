@@ -141,6 +141,17 @@ for (const [name, grammar, provider, filePath] of grammars) {
         expected: '/api',
       },
       {
+        label: 'a default beside a write to a local process',
+        declaration:
+          "function setEnv(process) { process.env.OTHER = 'x'; }\nconst API = process.env.API_URL || '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'the value of an assignment',
+        declaration: "let previous;\nconst API = (previous = '/api');",
+        expected: '/api',
+      },
+      {
         label: 'an environment read on several lines',
         declaration: "const API = process\n  .env\n  .API_URL || '/api';",
         expected: '/api',
@@ -528,6 +539,11 @@ for (const [name, grammar, provider, filePath] of grammars) {
         declaration: "process.env.API_URL = '/v2';\nconst API = process.env.API_URL || '/api';",
       },
       {
+        label: 'an environment the file replaces',
+        declaration:
+          "process.env = { API_URL: '/v2' };\nconst API = process.env.API_URL || '/api';",
+      },
+      {
         label: 'an environment variable given a default',
         declaration:
           "process.env['API_URL'] ??= '/v2';\nconst API = process.env.API_URL ?? '/api';",
@@ -854,9 +870,9 @@ for (const [name, grammar, provider, filePath] of grammars) {
         expected: ['API /api'],
       },
       {
-        label: 'the inner of a chained assignment',
+        label: 'both names of a chained assignment',
         source: `exports.a = exports.b = '/api';`,
-        expected: ['b /api'],
+        expected: ['a /api', 'b /api'],
       },
       {
         label: 'exports beside an export statement',
