@@ -59,6 +59,13 @@ function value(node: SyntaxNode | null): Value {
   return { kind: 'unknown' };
 }
 
+/** The bound name and its value: `x = v` or the walrus `(x := v)`. */
+function bindingSides(node: SyntaxNode): [SyntaxNode | null, SyntaxNode | null] {
+  return node.type === 'named_expression'
+    ? [node.childForFieldName('name'), node.childForFieldName('value')]
+    : [node.childForFieldName('left'), node.childForFieldName('right')];
+}
+
 /** A mutator bound under another name, or a plain name copied from another. */
 function mutationBinding(
   node: SyntaxNode,
@@ -70,9 +77,8 @@ function mutationBinding(
       ? { name: alias.text, mutator: true }
       : undefined;
   }
-  const name = node.childForFieldName('left');
+  const [name, rhs] = bindingSides(node);
   if (name?.type !== 'identifier') return;
-  const rhs = node.childForFieldName('right');
   if (rhs?.type === 'attribute') {
     const member = rhs.childForFieldName('attribute');
     return member && mutators.has(member.text) ? { name: name.text, mutator: true } : undefined;
@@ -208,12 +214,14 @@ function recordMutatorCall(node: SyntaxNode, names: ReadonlySet<string>, record:
 function valueAssignments(bindings: readonly SyntaxNode[]): CleanupWrites['assignments'] {
   const assignments: CleanupWrites['assignments'] = [];
   for (const assignment of bindings) {
-    if (assignment.type !== 'assignment') continue;
-    const name = assignment.childForFieldName('left');
+    if (assignment.type === 'aliased_import') continue;
+    const [name, right] = bindingSides(assignment);
     if (name?.type !== 'identifier') continue;
-    const rhs = value(assignment.childForFieldName('right'));
+    const rhs = value(right);
+    // Lexical claims span an assignment statement, but only a walrus's name.
+    const declaration = assignment.type === 'named_expression' ? name : assignment;
     if (rhs.kind !== 'unknown')
-      assignments.push({ declarationRange: span(assignment), value: rhs });
+      assignments.push({ declarationRange: span(declaration), value: rhs });
   }
   return assignments;
 }
@@ -222,7 +230,7 @@ function valueAssignments(bindings: readonly SyntaxNode[]): CleanupWrites['assig
  * class a write changes, and a write through opaque code can reach any owner. */
 export function pythonCleanupWrites(root: SyntaxNode): CleanupWrites | undefined {
   const writes: CleanupWrites['writes'] = [];
-  const bindings = root.descendantsOfType(['aliased_import', 'assignment']);
+  const bindings = root.descendantsOfType(['aliased_import', 'assignment', 'named_expression']);
   const names = mutationNames(bindings);
   const record: RecordWrite = (receiver, attribute, callee) => {
     const method = attribute === undefined || special.has(attribute) ? '*' : attribute;
