@@ -236,9 +236,11 @@ export const inSeries = <T>(
         resolve();
         return;
       }
-      // The executor turns a synchronous throw from action into a rejection.
+      // Calling action inside then() turns a synchronous throw into a rejection.
       const item = next.value;
-      new Promise<void>((settle) => settle(action(item))).then(step, fail);
+      Promise.resolve()
+        .then(() => action(item))
+        .then(step, fail);
     };
     step();
   });
