@@ -1741,6 +1741,21 @@ Key"] = function helper(key: string) {
   });
 });
 
+describe('repo-wide validator discovery survives an unreadable CFG', () => {
+  it('drops only the file whose bindings throw', () => {
+    const unreadable = withFilePath(cfgsOf(HOST_VALIDATOR), 'bad.ts').map((cfg) =>
+      Object.defineProperty({ ...cfg }, 'bindings', {
+        get() {
+          throw new Error('hostile getter');
+        },
+      }),
+    );
+    const readable = withFilePath(cfgsOf(HOST_VALIDATOR), 'good.ts');
+    const found = discoverBarrierValidators([...unreadable, ...readable]);
+    expect(found.map((v) => v.filePath)).toEqual(['good.ts']);
+  });
+});
+
 describe('barrier-guards import shadow checks scale with the file, not the imports', () => {
   const repo: BarrierValidator[] = Array.from({ length: 200 }, (_, i) => ({
     name: `isValidX${i}`,

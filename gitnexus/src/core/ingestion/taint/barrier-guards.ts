@@ -251,7 +251,14 @@ function localBarrierValidators(
     if (id?.alphabet) found.push({ cfg, name: id.name, alphabet: id.alphabet });
   }
   if (found.length === 0) return [];
-  const decls = declarationsOf(localCfgs, new Set(found.map((v) => v.name)));
+  let decls: ReadonlyMap<string, NameDeclarations>;
+  try {
+    decls = declarationsOf(localCfgs, new Set(found.map((v) => v.name)));
+  } catch {
+    // Unreadable bindings: no shadow check is possible, so no same-file
+    // validator is provable (under-kill), and repo-wide discovery continues.
+    return [];
+  }
   const out: BarrierValidator[] = [];
   for (const v of found) {
     const d = decls.get(v.name);
