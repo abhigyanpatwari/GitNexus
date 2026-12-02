@@ -168,6 +168,10 @@ describe('extractResponseShapes: keys and values', () => {
       label: 'of in the head of a for',
       body: 'for (const m of /}/g[Symbol.matchAll](s)) y(m); return 1;',
     },
+    {
+      label: 'the head of a for await',
+      body: 'return (async () => { for await (const x of xs) /}/.test(x); })();',
+    },
   ])('reads a regular expression that follows $label', ({ body }) => {
     expect(keysAround(body)).toEqual(['a', 'b']);
   });
@@ -198,6 +202,14 @@ describe('extractResponseShapes: keys and values', () => {
     expect(keysAround(body)).toEqual(['a', 'b']);
   });
 
+  it.each(['o.', 'this.#'])(
+    'divides after `await (p)` that follows the property %sfor',
+    (owner) => {
+      const body = `return (async () => { x = ${owner}for\nawait (p) / 2 })() / 1;`;
+      expect(keysAround(body)).toEqual(['a', 'b']);
+    },
+  );
+
   it.each([
     { label: 'an operand', object: '{ a: x / y, b: z / 2, c }' },
     { label: 'a closing parenthesis', object: '{ a: (x + y) / 2, b: (x - y) / 2, c }' },
@@ -209,6 +221,7 @@ describe('extractResponseShapes: keys and values', () => {
     { label: 'an object literal', object: '{ a: {} / 2, b: {} / 2, c }' },
     { label: 'a regular expression', object: '{ a: /x/ / 2, b: /y/ / 2, c }' },
     { label: 'a variable named of', object: '{ a: of / 2, b: of / 2, c }' },
+    { label: 'an awaited operand', object: '{ a: await (p) / y, b: await (q) / 2, c }' },
   ])('takes a slash after $label for a division', ({ object }) => {
     expect(keysOf(object)).toEqual(['a', 'b', 'c']);
   });

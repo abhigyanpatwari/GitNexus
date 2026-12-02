@@ -276,6 +276,8 @@ interface ObjectScan {
   last: number;
   /** Index of the significant character before the word `last` is in. */
   beforeWord: number;
+  /** The same for the word before that one, `for` in `for await`. */
+  beforePreviousWord: number;
   /** What the last `)`, `}`, `:` and `/` were, when `last` is one of them. */
   afterControlHead: boolean;
   afterObjectLiteral: boolean;
@@ -324,6 +326,19 @@ function wordEndingAt(scan: ObjectScan): string {
     before = characterBefore(content, start);
   }
   return namesProperty(content, scan.beforeWord) ? '' : content.slice(start, last + 1);
+}
+
+/**
+ * Whether a parenthesis after the last significant character opens the head
+ * of an `if`, `while`, `for` or `with`. `await` heads one after the keyword
+ * `for` only: `for await (const x of xs)`, against `await (p) / 2`, or
+ * `x = o.for` with `await (p) / 2` on the next line.
+ */
+function opensControlHead(scan: ObjectScan): boolean {
+  const word = wordEndingAt(scan);
+  if (word !== 'await') return CONTROL_KEYWORDS.has(word);
+  const previous = { ...scan, last: scan.beforeWord, beforeWord: scan.beforePreviousWord };
+  return wordEndingAt(previous) === 'for';
 }
 
 /**
@@ -393,8 +408,7 @@ function bracketToken(scan: ObjectScan, ch: string): void {
   } else if (ch === '[') {
     opened.push(ch);
   } else if (ch === '(') {
-    const head = CONTROL_KEYWORDS.has(wordEndingAt(scan));
-    opened.push(head ? 'c' : '(');
+    opened.push(opensControlHead(scan) ? 'c' : '(');
   } else if (ch === ')') {
     scan.afterControlHead = closeNearest(opened, '(c') === 'c';
   } else if (ch === ']') {
@@ -495,6 +509,7 @@ function objectLiteralKeys(content: string, open: number): { keys: string[]; clo
     inKey: true,
     last: open,
     beforeWord: open,
+    beforePreviousWord: open,
     afterControlHead: false,
     afterObjectLiteral: false,
     afterStatementColon: false,
@@ -508,7 +523,10 @@ function objectLiteralKeys(content: string, open: number): { keys: string[]; clo
     } else if (content[at] === '}' && !scan.opened.some((entry) => BRACES.includes(entry))) {
       return { keys: scan.keys, close: at };
     } else {
-      if (startsWord(content, at)) scan.beforeWord = scan.last;
+      if (startsWord(content, at)) {
+        scan.beforePreviousWord = scan.beforeWord;
+        scan.beforeWord = scan.last;
+      }
       scan.last = tokenEnd(scan, at);
       at = scan.last + 1;
     }
