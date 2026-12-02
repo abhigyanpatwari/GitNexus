@@ -12,6 +12,7 @@ pub(self) fn own() {}
 pub(super) fn parent() {}
 pub(in super::super) fn grandparent() {}
 pub(in crate::a) fn absolute() {}
+pub(in super::super::a) fn back_to_parent() {}
 pub mod m {
     fn inner_private() {}
     pub fn inner_public() {}
@@ -19,6 +20,12 @@ pub mod m {
     pub mod n {
         pub(in super::super) fn two_up() {}
         pub(in super::super::super) fn three_up() {}
+        pub(in super::super::m) fn back_to_m() {}
+    }
+}
+pub mod supervisor {
+    pub mod k {
+        pub(in super::super::supervisor) fn back_to_supervisor() {}
     }
 }
 pub struct Widget;
@@ -45,12 +52,16 @@ describe('Rust restricted visibility', () => {
     ['parent', 'super'],
     ['grandparent', 'super::super'],
     ['absolute', 'crate::a'],
+    // A qualified path keeps the segments that lead back down to an ancestor.
+    ['back_to_parent', 'super'],
     ['m', undefined],
     ['inner_private', 'self::m'],
     ['inner_public', undefined],
     ['inner_parent', 'self'],
     ['two_up', 'self'],
     ['three_up', 'super'],
+    ['back_to_m', 'self::m'],
+    ['back_to_supervisor', 'self::supervisor'],
     ['Widget', undefined],
     // A method is no module item: impls decide where it is reachable.
     ['method', undefined],

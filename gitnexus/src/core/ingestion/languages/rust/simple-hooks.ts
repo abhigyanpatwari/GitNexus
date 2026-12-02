@@ -69,11 +69,20 @@ function rustModuleDir(moduleFile: string): string {
     : `${moduleFile.slice(0, -'.rs'.length)}/`;
 }
 
-/** The `src/` directory a file's crate root sits in, by the layout. */
+/**
+ * The directory a file's crate keeps its modules in, by the layout: the `src/`
+ * its crate root sits in, or `src/bin/<name>/` for a file of the binary crate
+ * `src/bin/<name>.rs` (or `src/bin/<name>/main.rs`), as `module-path.ts` reads it.
+ */
 function rustCrateDir(file: string): string {
   const src = file.lastIndexOf('/src/');
-  if (src !== -1) return file.slice(0, src + '/src/'.length);
-  return file.startsWith('src/') ? 'src/' : '';
+  let dir = '';
+  if (src !== -1) dir = file.slice(0, src + '/src/'.length);
+  else if (file.startsWith('src/')) dir = 'src/';
+  const rest = file.slice(dir.length);
+  if (dir === '' || !rest.startsWith('bin/')) return dir;
+  const slash = rest.indexOf('/', 'bin/'.length);
+  return `${dir}${slash === -1 ? rest.slice(0, -'.rs'.length) : rest.slice(0, slash)}/`;
 }
 
 export function rustBindingScopeFor(

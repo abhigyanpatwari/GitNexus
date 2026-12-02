@@ -15,6 +15,7 @@ import {
   findDanglingEdges,
   edgeSet,
   runPipelineFromRepo,
+  useFixture,
   writeFixtureRepo,
   type PipelineResult,
   type RelEdge,
@@ -2753,8 +2754,10 @@ describe('Rust import-disambiguated duplicate resolution (#2514 follow-up)', () 
 // A glob bound no names at all: `use m::*` only produced a file-level IMPORTS
 // edge, so calls through it resolved by global-name guessing or not at all, and
 // a named `use crate::a::f` was refused outright when `a` only had `f` through
-// `pub use b::*`. Every positive caller below has a same-named decoy in
-// `src/other/mod.rs`, so a name-based fallback cannot pass these rows.
+// `pub use b::*`. Every positive callee below has a same-named decoy in
+// `src/other/mod.rs` (or `src/decoy.rs`, `src/visible.rs`, `src/vis5.rs`), so
+// a name-based fallback cannot pass these rows — except `inner_tool`: without
+// Cargo metadata, `via_named_barrel` still reaches it only by that fallback.
 // ---------------------------------------------------------------------------
 
 // Run with and without Cargo metadata: a workspace whose manifests GitNexus
@@ -2820,6 +2823,12 @@ pub use b::*;
       'src/levels/kind.rs': 'pub enum Level { Low }\n',
       'src/levels/ctor.rs': '#[allow(non_snake_case)]\npub fn Level() -> u32 { 19 }\n',
       'src/lvl.rs': 'pub use crate::levels::kind::*;\npub use crate::levels::ctor::*;\n',
+      // Two globs collide on the value `gadgets`; the module `gadgets` does not.
+      'src/gv1.rs': 'pub fn gadgets() -> u32 { 1 }\n',
+      'src/gv2.rs': 'pub fn gadgets() -> u32 { 2 }\n',
+      'src/gkinds.rs': 'pub mod gadgets;\n',
+      'src/gkinds/gadgets.rs': 'pub fn gizmo() -> u32 { 16 }\n',
+      'src/nsbar.rs': 'pub use crate::gv1::*;\npub use crate::gv2::*;\npub use crate::gkinds::*;\n',
       // Named re-exports may also give one name to a module and a fn.
       'src/named.rs': 'pub use crate::kinds::tools;\npub use crate::funcs::tools;\n',
       // A glob skips an item private to a module the importer is not inside.
@@ -2855,13 +2864,24 @@ pub fn nest_fn() -> u32 { 99 }
 pub fn tools() -> u32 { 100 }
 #[allow(non_snake_case)]
 pub fn Level() -> u32 { 101 }
+pub fn pick7() -> u32 { 102 }
+pub fn gizmo() -> u32 { 103 }
+pub fn action() -> u32 { 104 }
+pub fn pick() -> u32 { 105 }
+pub fn pick2() -> u32 { 106 }
+pub fn pick4() -> u32 { 107 }
 `,
       // Restricted visibility: a glob skips what the importer cannot see.
       'src/vis/mod.rs':
         'pub mod inner;\npub mod inner2;\nuse self::inner::*;\npub fn parent_sees() -> u32 { pick2() }\n',
       'src/vis/inner.rs': 'pub(super) fn pick2() -> u32 { 1 }\n',
       'src/vis/inner2.rs': 'pub(in crate::vis) fn pick4() -> u32 { 1 }\n',
-      'src/visible.rs': 'pub fn pick2() -> u32 { 2 }\npub fn pick4() -> u32 { 2 }\n',
+      // `pub(in super::super::qv)` leads back down to `qv`: `pub(super)`.
+      'src/qv/mod.rs': 'pub mod own;\npub mod sib;\n',
+      'src/qv/own.rs': 'pub(in super::super::qv) fn pick7() -> u32 { 1 }\n',
+      'src/qv/sib.rs': 'use super::own::*;\npub fn inside_qualified_in() -> u32 { pick7() }\n',
+      'src/visible.rs':
+        'pub fn pick2() -> u32 { 2 }\npub fn pick4() -> u32 { 2 }\npub fn pick7() -> u32 { 2 }\n',
       'src/secret.rs': 'fn helper9() -> u32 { 1 }\npub fn uses_helper() -> u32 { helper9() }\n',
       // One file giving one name to a module and a fn.
       'src/both.rs': 'pub mod gear;\npub fn gear() -> u32 { 1 }\n',
@@ -2911,6 +2931,11 @@ pub mod decoy;
 pub mod inl;
 pub mod vis5;
 pub mod bar5;
+pub mod qv;
+pub mod gv1;
+pub mod gv2;
+pub mod gkinds;
+pub mod nsbar;
 pub use crate::a::named_fn;
 pub use crate::a::Widget as Gadget;
 `,
@@ -3032,6 +3057,17 @@ pub mod ambiguous {
     pub fn two_globs() -> u32 { both() }
 }
 
+pub mod value_collision {
+    use crate::nsbar::*;
+    pub fn mod_beside_value_collision() -> u32 { gadgets::gizmo() }
+}
+
+pub mod qualified_in {
+    use crate::qv::own::*;
+    use crate::visible::*;
+    pub fn via_qualified_in() -> u32 { pick7() }
+}
+
 pub mod shadowing {
     use crate::other::*;
     fn shadowed() -> u32 { 0 }
@@ -3096,6 +3132,17 @@ pub mod shadowing {
     expect(targetsOf(source)).toEqual(targets);
   });
 
+  // Both ends: the caller's file and every callee its globs can see.
+  it.each([
+    ['src/users.rs', 'via_qualified_in', ['src/visible.rs:pick7']],
+    ['src/qv/sib.rs', 'inside_qualified_in', ['src/qv/own.rs:pick7']],
+    ['src/users.rs', 'mod_beside_value_collision', ['src/gkinds/gadgets.rs:gizmo']],
+  ])('%s %s binds only what its globs can see', (file, source, targets) => {
+    const calls = getRelationships(result, 'CALLS').filter((c) => c.source === source);
+    expect(calls.map((c) => c.sourceFilePath)).toEqual(targets.map(() => file));
+    expect(targetsOf(source)).toEqual(targets);
+  });
+
   it.each(['via_private_only', 'via_private_barrel'])(
     '%s does not import a private item through a glob outside its module',
     (source) => {
@@ -3153,6 +3200,55 @@ pub mod shadowing {
 
   it('keeps the file dependency of globs whose every name collides', () => {
     expect(importsOf('src/users.rs')).toEqual(expect.arrayContaining(['src/p.rs', 'src/q.rs']));
+  });
+});
+
+// A `src/bin/<name>.rs` binary is a crate of its own (#821): its `crate::a` is
+// `src/bin/tool/a.rs`, so `b` inside `a` sees an item `pub(in crate::a)`.
+// `bin/` is a default-ignored build-output name; this repo opts back in.
+describe.each([
+  ['with Cargo metadata', true],
+  ['from the file layout alone', false],
+])('Rust restricted visibility in a binary crate (#821) %s', (_label, withCargo) => {
+  const result = useFixture('rust-bin-visibility', {
+    ...(withCargo
+      ? { 'Cargo.toml': '[package]\nname = "bins"\nversion = "0.1.0"\nedition = "2021"\n' }
+      : {}),
+    '.gitnexusignore': '!src/bin/\n',
+    'src/lib.rs': 'pub fn pick8() -> u32 { 9 }\n',
+    'src/bin/tool.rs': 'mod a;\nfn main() {}\n',
+    'src/bin/tool/a.rs': 'pub mod b;\npub(in crate::a) fn pick8() -> u32 { 1 }\n',
+    'src/bin/tool/a/b.rs': 'use super::*;\npub fn via_bin_crate() -> u32 { pick8() }\n',
+  });
+
+  it('binds an item restricted to a module of the binary from inside that module', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((c) => c.source === 'via_bin_crate');
+    expect(calls.map((c) => `${c.sourceFilePath}->${c.targetFilePath}:${c.target}`)).toEqual([
+      'src/bin/tool/a/b.rs->src/bin/tool/a.rs:pick8',
+    ]);
+  });
+});
+
+// A crate rooted at the repository root (`rustc lib.rs`, or Cargo's
+// `[lib] path = "lib.rs"`) read from the file layout: `crate::gear` names the
+// module file `gear.rs` and the root's `fn gear` alike (#821).
+describe('Rust module homonym in a crate rooted at the repository root (#821)', () => {
+  const result = useFixture('rust-root-homonym', {
+    'lib.rs': 'pub mod gear;\npub mod user;\npub mod decoy;\npub fn gear() -> u32 { 1 }\n',
+    'gear.rs': 'pub fn cog() -> u32 { 2 }\n',
+    'user.rs': 'use crate::gear;\npub fn rooted() -> u32 { gear() + gear::cog() }\n',
+    'decoy.rs': 'pub fn gear() -> u32 { 9 }\npub fn cog() -> u32 { 9 }\n',
+  });
+
+  it('imports and calls both the module file and the root fn', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((c) => c.source === 'rooted');
+    expect(calls.map((c) => `${c.sourceFilePath}->${c.targetFilePath}:${c.target}`).sort()).toEqual(
+      ['user.rs->gear.rs:cog', 'user.rs->lib.rs:gear'],
+    );
+    const imports = getRelationships(result(), 'IMPORTS').filter(
+      (r) => r.sourceFilePath === 'user.rs',
+    );
+    expect(imports.map((r) => r.targetFilePath).sort()).toEqual(['gear.rs', 'lib.rs']);
   });
 });
 

@@ -354,8 +354,10 @@ function moduleHomonymTargets(
   if (imported === undefined || !['named', 'alias', 'reexport'].includes(imported.kind)) {
     return null;
   }
-  // The module's own file, not a prefix `resolveModulePath` fell back to.
-  if (!target.endsWith(`/${name}.rs`) && !target.endsWith(`/${name}/mod.rs`)) return null;
+  // The module's own file, not a prefix `resolveModulePath` fell back to. A
+  // crate rooted at the repository root keeps it there (`gear.rs`).
+  const file = `/${target}`;
+  if (!file.endsWith(`/${name}.rs`) && !file.endsWith(`/${name}/mod.rs`)) return null;
   const workspace = workspaceFor(context!);
   const defs = workspace.definitionsByFile.get(parent)?.get(name) ?? [];
   const homonym = defs.some((def) => def.type !== 'Namespace') && onlyModuleItems(defs, workspace);

@@ -464,7 +464,9 @@ export function finalize(input: FinalizeInput, hooks: FinalizeHooks): FinalizeOu
       ? ambiguousByFile
       : new Map<string, ReadonlySet<string>>();
   for (const [filePath, byName] of ambiguityByFile) {
-    ambiguousByFile.set(filePath, new Set(byName.keys()));
+    // A wildcard collision refuses only its namespaces' keys (`closureAdmits`).
+    const refused = [...byName.values()].flatMap((ambiguity) => ambiguity.refusedKeys);
+    ambiguousByFile.set(filePath, new Set(refused));
     if (bindingAmbiguousByFile === ambiguousByFile) continue;
     const named = [...byName].filter(([, ambiguity]) => ambiguity.kind !== 'wildcard');
     if (named.length > 0) bindingAmbiguousByFile.set(filePath, new Set(named.map(([n]) => n)));
@@ -1609,6 +1611,8 @@ function isNamedReexport(draft: ImportEdgeDraft): draft is ImportEdgeDraft & {
 interface ReexportAmbiguity {
   readonly kind: 'named' | 'wildcard';
   readonly candidateDefIds: readonly string[];
+  /** Re-export closure keys refused: the name, or `WildcardCollision.keys`. */
+  readonly refusedKeys: readonly string[];
 }
 
 function collectAmbiguityByFile(
@@ -1629,20 +1633,26 @@ function collectAmbiguityByFile(
       byName.set(name, {
         kind: 'named',
         candidateDefIds: namedReexportCandidates(drafts, byFilePath, name, topLevelOnly),
+        refusedKeys: [name],
       });
     }
     // Wildcard-vs-wildcard is a language rule (`FinalizeHooks.
     // wildcardCollisionIsAmbiguous`): ECMAScript excludes the name, C++
     // overloads it. Without the opt-in this half stays first-wins.
     if (wildcardCollisionIsAmbiguous) {
-      for (const [name, ids] of collectAmbiguousWildcards(
+      for (const [name, { ids, keys }] of collectAmbiguousWildcards(
         file,
         drafts,
         byFilePath,
         namespacesOf,
         itemsNamed,
       )) {
-        if (!byName.has(name)) byName.set(name, { kind: 'wildcard', candidateDefIds: ids });
+        if (byName.has(name)) continue;
+        byName.set(name, {
+          kind: 'wildcard',
+          candidateDefIds: Object.freeze(ids),
+          refusedKeys: Object.freeze(keys),
+        });
       }
     }
     if (byName.size === 0) continue;
@@ -1778,7 +1788,7 @@ function collectAmbiguousWildcards(
   byFilePath: ReadonlyMap<string, FinalizeFile>,
   namespacesOf: FinalizeHooks['wildcardCollisionNamespaces'],
   itemsNamed: ItemsNamed | undefined,
-): ReadonlyMap<string, readonly string[]> {
+): ReadonlyMap<string, WildcardCollision> {
   const shadowed = new Set<string>();
   for (const def of file.localDefs) {
     if (!canShadowWildcard(def)) continue;
@@ -1826,18 +1836,30 @@ function collectAmbiguousWildcards(
       }
     }
   }
-  const conflicting = new Map<string, string[]>();
-  for (const { name, byTarget } of providers.values()) {
+  const conflicting = new Map<string, WildcardCollision>();
+  for (const [key, { name, byTarget }] of providers) {
     // Two DIFFERENT source files declaring the name. The same file declaring
     // it twice (overloads, a declaration merged with its namespace) is one
     // provider and not a collision.
     if (byTarget.size < 2) continue;
-    const ids = conflicting.get(name) ?? [];
-    for (const id of [...byTarget.values()].flat()) if (!ids.includes(id)) ids.push(id);
-    conflicting.set(name, ids);
+    const collision = conflicting.get(name) ?? { ids: [], keys: [] };
+    for (const id of [...byTarget.values()].flat()) {
+      if (!collision.ids.includes(id)) collision.ids.push(id);
+    }
+    collision.keys.push(key);
+    conflicting.set(name, collision);
   }
-  for (const ids of conflicting.values()) Object.freeze(ids);
   return conflicting;
+}
+
+/**
+ * A name two wildcard sources collide on: the declarations involved, and the
+ * closure keys refused — the name, or with namespaces `name\0namespace` for
+ * each namespace the collision is in, leaving the others to bind.
+ */
+interface WildcardCollision {
+  readonly ids: string[];
+  readonly keys: string[];
 }
 
 function collectAmbiguousReexports(
@@ -1891,6 +1913,10 @@ function populateFileClosure(
   const drafts = edgeIndex.get(filePath);
   if (drafts === undefined) return false;
   let grew = false;
+  // Fixed for the whole run — see `collectAmbiguousReexports`. Consulted in
+  // both loops below: suppressing only the named one would let a later
+  // `import *` refill the name and reinstate an arbitrary winner.
+  const ambiguous = ambiguousByFile.get(filePath) ?? EMPTY_NAME_SET;
   // First-wins per name; with namespaces, a later def in namespaces the name
   // does not hold yet stands beside the winner instead of being dropped, and a
   // def this file cannot see is not republished.
@@ -1898,7 +1924,7 @@ function populateFileClosure(
   const place = (name: string, defs: readonly ClosureDef[]): void => {
     let entry = myClosure.get(name);
     for (const candidate of defs) {
-      if (!visibleTo(candidate.def, namespacesOf, filePath)) continue;
+      if (!closureAdmits(candidate.def, name, ambiguous, namespacesOf, filePath)) continue;
       const next =
         entry === undefined
           ? candidate
@@ -1909,11 +1935,6 @@ function populateFileClosure(
     }
     if (entry !== undefined) myClosure.set(name, entry);
   };
-  // Fixed for the whole run — see `collectAmbiguousReexports`. Consulted in
-  // both loops below: suppressing only the named one would let a later
-  // `import *` refill the name and reinstate an arbitrary winner.
-  const ambiguous = ambiguousByFile.get(filePath) ?? EMPTY_NAME_SET;
-
   // Named re-exports — precedence over wildcards, declaration order
   // first-wins for duplicates of the same exported name.
   for (const draft of drafts) {
@@ -2013,6 +2034,23 @@ function populateFileClosure(
   }
 
   return grew;
+}
+
+/**
+ * May `filePath`'s closure carry `def` under `name`? Not a def the file cannot
+ * see, nor one in a namespace two of its wildcards collide on there
+ * (`name\0namespace` in `ambiguous`); the name's other namespaces still bind.
+ */
+function closureAdmits(
+  def: SymbolDefinition,
+  name: string,
+  ambiguous: ReadonlySet<string>,
+  namespacesOf: FinalizeHooks['wildcardCollisionNamespaces'],
+  filePath: string,
+): boolean {
+  if (namespacesOf === undefined) return true;
+  const namespaces = namespacesOf(def, filePath);
+  return namespaces.length > 0 && !namespaces.some((ns) => ambiguous.has(`${name}\0${ns}`));
 }
 
 /** Every def an inherited closure entry carries, one hop further from `head`. */

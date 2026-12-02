@@ -75,17 +75,35 @@ function rustInlineModulePath(node: SyntaxNode): readonly string[] | null {
 function rustVisibilityRestriction(item: SyntaxNode, inline: readonly string[]): string | null {
   const modifier = item.namedChildren.find((child) => child.type === 'visibility_modifier');
   const written = modifier?.text.replaceAll(/\s+/g, '');
-  let ups: number;
-  if (written === undefined || written === 'pub(self)' || written === 'pub(inself)') ups = 0;
-  else if (written === 'pub(super)') ups = 1;
-  else if (written.startsWith('pub(insuper')) ups = written.split('super').length - 1;
-  else if (written.startsWith('pub(incrate::')) return written.slice('pub(in'.length, -1);
-  else return null; // `pub`, `pub(crate)`, `pub(in crate)`
-  if (ups > inline.length)
-    return Array(ups - inline.length)
-      .fill('super')
-      .join('::');
-  return ['self', ...inline.slice(0, inline.length - ups)].join('::');
+  if (written === undefined || written === 'pub(self)') return relativeModule(['self'], inline);
+  if (written === 'pub(super)') return relativeModule(['super'], inline);
+  const path = written.startsWith('pub(in') ? written.slice('pub(in'.length, -1) : '';
+  if (path.startsWith('crate::')) return path;
+  const segments = path.split('::');
+  // `pub`, `pub(crate)`, `pub(in crate)`; a 2015 crate-relative path is not read.
+  return segments[0] === 'self' || segments[0] === 'super'
+    ? relativeModule(segments, inline)
+    : null;
+}
+
+/**
+ * The module a `self`/`super` path names from inside the inline modules
+ * `inline`, relative to the file's module. A path names an ancestor
+ * (`pub(in super::super::m)`), so a name after `super` leads back down.
+ */
+function relativeModule(path: readonly string[], inline: readonly string[]): string {
+  const module = [...inline];
+  let ups = 0;
+  for (const segment of path) {
+    if (segment === 'super') {
+      if (module.pop() === undefined) ups++;
+    } else if (segment !== 'self') {
+      if (ups > 0) ups--;
+      else module.push(segment);
+    }
+  }
+  if (ups > 0) return Array.from({ length: ups }, () => 'super').join('::');
+  return ['self', ...module].join('::');
 }
 
 export function emitRustScopeCaptures(
