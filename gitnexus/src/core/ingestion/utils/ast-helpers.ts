@@ -995,6 +995,16 @@ export const synthesizeJavaTypeIdentity = (
   return identity;
 };
 
+/**
+ * An owner name as one line (#4384). A name the source splits across lines,
+ * such as a C++ specialization `formatter<A,\n    B>`, keeps the line break
+ * and indentation in `node.text`, and a CRLF checkout adds a carriage return
+ * that no node id may contain. Each whitespace run that holds a line break
+ * becomes one space, so a name written on one line is returned unchanged.
+ */
+export const singleLineName = (text: string): string =>
+  /[\r\n]/.test(text) ? text.replace(/\s*[\r\n]\s*/g, ' ') : text;
+
 export const findEnclosingClassInfo = (
   node: SyntaxNode,
   filePath: string,
@@ -1307,7 +1317,8 @@ export const findEnclosingClassInfo = (
             templateSuffix && !trailingOwnerSegment.includes('<')
               ? `${qualifiedOwnerName}${templateSuffix}`
               : qualifiedOwnerName;
-          if (memberOwnerName !== nameNode.text) qualifiedClassName = memberOwnerName;
+          const ownerName = singleLineName(memberOwnerName);
+          if (ownerName !== singleLineName(nameNode.text)) qualifiedClassName = ownerName;
         }
         const qualifiedClassId =
           qualifiedOwnerName != null && qualifiedOwnerName !== nameNode.text
@@ -1322,7 +1333,7 @@ export const findEnclosingClassInfo = (
             : undefined;
         return {
           classId: generateId(label, `${filePath}:${classIdName}`),
-          className: nameNode.text,
+          className: singleLineName(nameNode.text),
           ...(qualifiedClassId !== undefined ? { qualifiedClassId } : {}),
           ...(qualifiedClassName !== undefined ? { qualifiedClassName } : {}),
         };

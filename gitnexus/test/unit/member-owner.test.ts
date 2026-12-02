@@ -75,6 +75,31 @@ describe('findEnclosingClassInfo qualifiedClassName', () => {
     expect(named(null)).toBeUndefined();
   });
 
+  it.each([
+    ['CRLF', '\r\n'],
+    ['LF', '\n'],
+  ])('names the owner of a specialization split across lines on one line (%s, #4384)', (_, eol) => {
+    const source = (namespaced: boolean) =>
+      [
+        ...(namespaced ? ['namespace fmt {'] : []),
+        'template <typename Char, typename Duration>',
+        'struct formatter<std::chrono::time_point<std::chrono::system_clock, Duration>,',
+        '                 Char> : formatter<std::tm, Char> {',
+        '  void save();',
+        '};',
+        ...(namespaced ? ['}'] : []),
+      ].join(eol);
+    const owner = 'formatter<std::chrono::time_point<std::chrono::system_clock, Duration>, Char>';
+
+    const bare = memberInfo(cpp, parse(Cpp, source(false)), 'field_declaration');
+    expect(bare?.className).toBe(owner);
+    expect(memberOwnerName(bare)).toBe(owner);
+
+    const namespaced = memberInfo(cpp, parse(Cpp, source(true)), 'field_declaration');
+    expect(namespaced?.className).toBe(owner);
+    expect(memberOwnerName(namespaced)).toBe(`fmt.${owner}`);
+  });
+
   it('qualifies a member nested in a module', () => {
     const root = parse(Ruby, 'module N\n  class Box\n    def save; end\n  end\nend\n');
     expect(memberInfo(ruby, root, 'method')?.qualifiedClassName).toBe('N.Box');
