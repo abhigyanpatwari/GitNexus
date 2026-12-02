@@ -138,6 +138,15 @@ def test_parse_review_output_requires_the_strict_schema(tmp_path: Path):
             },
             "repository-relative",
         ),
+        (
+            # A line number no file has: span arithmetic must stay within float range.
+            {
+                "schema_version": 1,
+                "verdict": "comment",
+                "findings": [finding(end_line=10**400)],
+            },
+            "no greater than",
+        ),
     ],
 )
 def test_parse_review_output_rejects_incoherent_or_unsafe_documents(tmp_path: Path, document, message):

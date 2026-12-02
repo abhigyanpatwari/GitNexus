@@ -34,6 +34,9 @@ REVIEW_SCORING_POLICY = "span-cap-v1"
 # finding eligible for a one-line label; the factor scales with wide labels.
 MAX_SPAN_FACTOR = 3
 MIN_SPAN_CAP = 30
+# Above any real source file, and low enough that span arithmetic (the float
+# median) cannot overflow on a line number with hundreds of digits.
+MAX_LINE_NUMBER = 10_000_000
 
 
 @dataclass(frozen=True)
@@ -78,8 +81,8 @@ def _relative_path(value: Any, label: str) -> str:
 
 
 def _positive_int(value: Any, label: str) -> int:
-    if isinstance(value, bool) or not isinstance(value, int) or value < 1:
-        raise ValueError(f"{label} must be a positive integer")
+    if isinstance(value, bool) or not isinstance(value, int) or not 1 <= value <= MAX_LINE_NUMBER:
+        raise ValueError(f"{label} must be a positive integer no greater than {MAX_LINE_NUMBER}")
     return value
 
 
