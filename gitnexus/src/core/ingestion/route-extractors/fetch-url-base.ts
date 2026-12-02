@@ -47,6 +47,8 @@ const BASE_PATH = /^(?:\/[\w.~@%-]+)+$/;
 const ABSOLUTE = /^(?:[a-z][a-z0-9+.-]*:)?\/\/(\[[^\]/?#]*\]|[^/?#:]*)(?::\d*)?(?=[/?#]|$)/i;
 /** Hosts that name this machine, where a development default points at the repository's own server. */
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '0.0.0.0', '[::1]']);
+/** Where a run that nobody configured holds no value. */
+const ENVIRONMENTS: ReadonlySet<string> = new Set(['process.env', 'import.meta.env']);
 
 function transparent(node: Node | null | undefined): Node | null {
   let current = node;
@@ -60,6 +62,30 @@ function withoutTrailingSlashes(value: string): string {
   let end = value.length;
   while (end > 0 && value[end - 1] === '/') end--;
   return value.slice(0, end);
+}
+
+/**
+ * Whether an expression is unset unless a deployment sets it: an environment
+ * read (`process.env.API_URL`, `import.meta.env.VITE_API`), or a `||` / `??`
+ * chain of them. Only there is the right side of `||` the value the repository
+ * itself declares. A member of one of its objects (`config.api`), a call or a
+ * parameter may hold another path.
+ */
+function unsetByDefault(expression: Node | null): boolean {
+  // An explicit stack: generated `a ?? b ?? …` chains can be thousands deep.
+  const pending = [expression];
+  while (pending.length > 0) {
+    const node = transparent(pending.pop());
+    if (node?.type === 'binary_expression') {
+      const operator = node.childForFieldName('operator')?.text;
+      if (operator !== '||' && operator !== '??') return false;
+      pending.push(node.childForFieldName('left'), node.childForFieldName('right'));
+    } else if (node?.type === 'member_expression' || node?.type === 'subscript_expression') {
+      const object = transparent(node.childForFieldName('object'));
+      if (!object || !ENVIRONMENTS.has(object.text)) return false;
+    } else return false;
+  }
+  return true;
 }
 
 /**
@@ -101,7 +127,9 @@ function pathOfBase(value: string): string | undefined {
  * An origin alone, a named host (`https://api.example.com/v1`), a relative
  * value and a conditional give undefined. So does a value built from an import
  * or from a binding assigned again: either may itself carry a path, so it is
- * never taken for an origin, nor skipped for the default of `||`.
+ * never taken for an origin, nor skipped for the default of `||`. That default
+ * is read after an environment read only: `config.api ?? '/api'` gives
+ * undefined.
  */
 export function readUrlBasePath(
   expression: Node | null | undefined,
@@ -156,9 +184,13 @@ export function readUrlBasePath(
       return tail === undefined ? undefined : left + tail;
     }
     if (operator !== '||' && operator !== '??') return NOT_STATIC;
-    // A left side that is not static leaves the declared default. One that
-    // declines (an import, a binding assigned again) may hold another path.
-    return left === NOT_STATIC || (operator === '||' && left === '') ? right() : left;
+    // An environment read is unset in a run nobody configured, which leaves
+    // the declared default. Any other left side that is not static may hold
+    // another path, as one that declines does (an import, a binding assigned
+    // again).
+    if (left === NOT_STATIC)
+      return unsetByDefault(node.childForFieldName('left')) ? right() : undefined;
+    return operator === '||' && left === '' ? right() : left;
   };
   const readName = (node: Node, depth: number): string | undefined => {
     const bound = lookup(node);

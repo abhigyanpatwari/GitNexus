@@ -195,8 +195,10 @@ the path that name holds: `${API_BASE}/users` with `API_BASE = '/api'` requests
 constant of the file or an import followed through the same module resolver and
 barrel rules as a wrapper. The path is read from a string, a template or a `+`
 concatenation of such values, from the right side of `||` or `??` when the left
-side is not static (`process.env.API_URL || '/api'`), and from a URL on a
-loopback host. A leading part that is not static stands for an origin, as the
+side is an environment read (`process.env.API_URL || '/api'`), and from a URL on
+a loopback host. After any other left side that is not static, such as
+`config.api ?? '/api'`, the value is declined: that operand may hold another
+path. A leading part that is not static stands for an origin, as the
 leading `${…}` of a request URL does; an imported binding never does, because it
 may carry a path itself. The URL as written, where the leading `${…}` is an
 origin, keeps its own link: a proxy that drops the prefix, or a mount the graph

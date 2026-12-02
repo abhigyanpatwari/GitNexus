@@ -1893,6 +1893,7 @@ const processFileGroupFiles = (
     // group; it drops only this file's HTTP facts.
     const wrapperDefs: FetchWrapperDef[] = [];
     const wrapperFunctions: { name: string; node: SyntaxNode }[] = [];
+    const firstFetchCall = result.fetchCalls.length;
     let httpFailed = false;
     const httpFailure = (err: unknown) => {
       if (!httpFailed)
@@ -3205,7 +3206,11 @@ const processFileGroupFiles = (
       }
     }
     if (parsedFile && !httpFailed) for (const def of wrapperDefs) result.fetchWrapperDefs.push(def);
-    else
+    else {
+      // A request site is a capture and stays; the base its URL opens with is
+      // an HTTP fact, dropped with the others.
+      for (let i = firstFetchCall; i < result.fetchCalls.length; i++)
+        delete result.fetchCalls[i].urlBase;
       // These records stand for unknown facts. With `seed` false and nothing
       // forwarded they never prove a wrapper; they only make a name-only
       // match, a barrel or an import that may reach this file decline.
@@ -3220,6 +3225,7 @@ const processFileGroupFiles = (
           forwardsUrl: false,
           forwardsTo: [],
         });
+    }
 
     // Language-specific decorator route extraction via provider hook.
     // The provider's extractDecoratorRoutes walks the AST for framework-specific

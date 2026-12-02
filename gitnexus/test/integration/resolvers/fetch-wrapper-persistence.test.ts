@@ -247,9 +247,16 @@ await import(${JSON.stringify(realWorker.href)});
             "export { helper } from './helper';",
             'export function request(url) { return fetch(url); }',
             'request(`${API}/items`);',
+            'fetch(`${API}/health`);',
           ].join('\n'),
         },
       ]);
+      // A request site is a capture and stays, without the base read for it.
+      const direct = results
+        .flatMap((result) => result.fetchCalls)
+        .filter((call) => call.fetchURL.includes('/health'));
+      expect(direct).toHaveLength(1);
+      expect(direct[0].urlBase).toBeUndefined();
       // The hooks that ran before the failing one leave nothing behind either.
       expect(results.flatMap((result) => result.fetchWrapperCalls ?? [])).toEqual([]);
       expect(results.flatMap((result) => result.fetchWrapperReexports ?? [])).toEqual([]);

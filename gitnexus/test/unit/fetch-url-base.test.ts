@@ -91,6 +91,16 @@ for (const [name, grammar, provider, filePath] of grammars) {
         expected: '/api',
       },
       {
+        label: 'a default after two environment reads',
+        declaration: `const API = process.env.API_URL || import.meta.env.VITE_API || '/api';`,
+        expected: '/api',
+      },
+      {
+        label: 'a default after a subscript read',
+        declaration: `const API = process.env['API_URL'] ?? '/api';`,
+        expected: '/api',
+      },
+      {
         label: 'a default after an empty string',
         declaration: `const API = '' || '/api';`,
         expected: '/api',
@@ -227,6 +237,21 @@ for (const [name, grammar, provider, filePath] of grammars) {
       {
         label: 'a later part that is not static',
         declaration: 'const API = `${origin}/api/${version}`;',
+      },
+      { label: 'a default after a member', declaration: `const API = config.api ?? '/api';` },
+      { label: 'a default after a call', declaration: `const API = getBase() || '/api';` },
+      { label: 'a default after a global name', declaration: `const API = apiBase || '/api';` },
+      {
+        label: 'a default after a call on the environment',
+        declaration: `const API = process.env.API_URL.trim() || '/api';`,
+      },
+      {
+        label: 'a default after an environment read and a call',
+        declaration: `const API = process.env.API_URL || getBase() || '/api';`,
+      },
+      {
+        label: 'a default after arithmetic on the environment',
+        declaration: `const API = (process.env.A - process.env.B) || '/api';`,
       },
       {
         label: 'a default after an imported name',
