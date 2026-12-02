@@ -887,7 +887,7 @@ export class StorageNotWritableError extends Error {
     const codeTag = osCode ? ` (${osCode})` : '';
     super(
       `Index storage directory is not writable or not readable: ${targetDir}${codeTag}. ` +
-        `Check directory permissions or set GITNEXUS_HOME / storagePath to a writable location.`,
+        `Check directory permissions, or point GITNEXUS_STORAGE_PATH or GITNEXUS_STORAGE_ROOT at a writable location.`,
       { cause },
     );
     this.name = 'StorageNotWritableError';

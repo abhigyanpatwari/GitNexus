@@ -69,7 +69,7 @@ describe('probeStoragePathWritable (mocked fs)', () => {
     const msg = (err as Error).message;
     expect(msg).toContain(target);
     expect(msg).toContain('EPERM');
-    expect(msg).toMatch(/GITNEXUS_HOME|storagePath/i);
+    expect(msg).toMatch(/GITNEXUS_STORAGE_(PATH|ROOT)/);
   });
 
   it('probes the nearest existing ancestor with mkdtemp when target is missing and ancestor is writable', async () => {
@@ -105,7 +105,7 @@ describe('probeStoragePathWritable (mocked fs)', () => {
     const msg = (err as Error).message;
     expect(msg).toContain(ancestor);
     expect(msg).toContain('EACCES');
-    expect(msg).toMatch(/GITNEXUS_HOME|storagePath/i);
+    expect(msg).toMatch(/GITNEXUS_STORAGE_(PATH|ROOT)/);
     expect(fsMocks.mkdir).not.toHaveBeenCalled();
   });
 
@@ -174,7 +174,7 @@ describe('probeStoragePathWritable (mocked fs)', () => {
     expect(err).toBeInstanceOf(StorageNotWritableError);
     expect((err as Error).message).toContain(ancestor);
     expect((err as StorageNotWritableError).osCode).toBe('EACCES');
-    expect((err as Error).message).toMatch(/GITNEXUS_HOME|storagePath/i);
+    expect((err as Error).message).toMatch(/GITNEXUS_STORAGE_(PATH|ROOT)/);
   });
 
   it('throws StorageNotWritableError when fsp.stat rejects with EPERM on a target ancestor during walk', async () => {
@@ -189,7 +189,7 @@ describe('probeStoragePathWritable (mocked fs)', () => {
     expect(err).toBeInstanceOf(StorageNotWritableError);
     expect((err as Error).message).toContain(ancestor);
     expect((err as StorageNotWritableError).osCode).toBe('EPERM');
-    expect((err as Error).message).toMatch(/GITNEXUS_HOME|storagePath/i);
+    expect((err as Error).message).toMatch(/GITNEXUS_STORAGE_(PATH|ROOT)/);
   });
 
   it('throws StorageNotWritableError when fsp.stat rejects with EACCES on the target path itself', async () => {
@@ -201,7 +201,7 @@ describe('probeStoragePathWritable (mocked fs)', () => {
     expect(err).toBeInstanceOf(StorageNotWritableError);
     expect((err as Error).message).toContain(target);
     expect((err as StorageNotWritableError).osCode).toBe('EACCES');
-    expect((err as Error).message).toMatch(/GITNEXUS_HOME|storagePath/i);
+    expect((err as Error).message).toMatch(/GITNEXUS_STORAGE_(PATH|ROOT)/);
   });
 
   it('throws StorageNotWritableError when an existing directory is writable (open wx) but unreadable (opendir EACCES, e.g. chmod 0300)', async () => {
@@ -219,6 +219,10 @@ describe('probeStoragePathWritable (mocked fs)', () => {
     expect((err as StorageNotWritableError).osCode).toBe('EACCES');
     expect((err as Error).message).toContain(target);
     expect((err as Error).message).toMatch(/not writable or not readable/i);
+    // Points at the settings that move the index, not the global config home.
+    expect((err as Error).message).toContain('GITNEXUS_STORAGE_PATH');
+    expect((err as Error).message).toContain('GITNEXUS_STORAGE_ROOT');
+    expect((err as Error).message).not.toContain('GITNEXUS_HOME');
   });
 
   it('rethrows non-permission stat errors (ENOSPC) raw from findNearestExistingDir during walk', async () => {
