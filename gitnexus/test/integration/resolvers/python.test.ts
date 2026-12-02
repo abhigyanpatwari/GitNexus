@@ -3097,6 +3097,7 @@ describe('Python union receiver resolution', () => {
     'param_quoted_union',
     'field_shared',
     'field_qualified_arms',
+    'param_optional_union',
   ])('binds %s to the one declaration both arms inherit', (source) => {
     const calls = callsFrom(source);
     expect(calls).toHaveLength(1);
@@ -3118,6 +3119,15 @@ describe('Python union receiver resolution', () => {
 
   it('leaves the call unbound when an arm names no class in the program', () => {
     expect(callsFrom('param_unknown_arm')).toEqual([]);
+  });
+
+  it('leaves a call on a container of the union unbound', () => {
+    expect(callsFrom('container_of_union')).toEqual([]);
+  });
+
+  it('does not read a user generic named Union as typing.Union', () => {
+    const targets = callsFrom('local_generic_named_union').map((c) => c.rel.targetId);
+    expect(targets.filter((id) => id.includes('ServerBase.enrich'))).toEqual([]);
   });
 });
 

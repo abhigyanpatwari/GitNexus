@@ -1097,7 +1097,8 @@ function emitReceiverBoundCallsInPass(
     const declaredAtScope = position?.declaredAtScope;
     if (position?.declaredType === undefined || declaredAtScope === undefined) return undefined;
     const def = sharedMemberOwnerOfUnion(
-      provider.unionMembersOf(position.declaredType),
+      position.declaredType,
+      provider.unionMembersOf,
       (arm) =>
         resolveClassBindingForName(declaredAtScope, arm, scopes, undefined, {
           purpose: 'type',
@@ -2962,7 +2963,8 @@ function emitReceiverBoundCallsInPass(
         typeRef === undefined
           ? undefined
           : sharedMemberOwnerOfUnion(
-              provider.unionMembersOf?.(typeRef.rawName),
+              typeRef.declaredSpelling ?? typeRef.rawName,
+              provider.unionMembersOf,
               (arm) =>
                 resolveClassBindingForName(typeRef.declaredAtScope, arm, scopes, undefined, {
                   position: typeRef.lookupPosition,
@@ -4422,11 +4424,13 @@ type UnionArmMember =
  * declarations (each overrides it): a union is not a reason to guess.
  */
 function sharedMemberOwnerOfUnion(
-  arms: readonly string[] | undefined,
+  typeSpelling: string,
+  unionMembersOf: ScopeResolver['unionMembersOf'],
   classOfArm: (arm: string) => SymbolDefinition | undefined,
   memberOnOwner: (ownerId: string) => UnionArmMember,
   scopes: ScopeResolutionIndexes,
 ): SymbolDefinition | undefined {
+  const arms = unionMembersOf?.(typeSpelling, (name) => classOfArm(name) !== undefined);
   if (arms === undefined || arms.length < 2) return undefined;
   let shared: { ownerId: string; memberId: string } | undefined;
   for (const arm of arms) {

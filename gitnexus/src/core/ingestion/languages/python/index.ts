@@ -44,7 +44,9 @@
  *      arm reaches the same declaration of the member (both inherit
  *      it from one base), and stays unresolved otherwise rather than
  *      branching into one edge per arm. `List[T]` / `Dict[K, V]` strip
- *      the outer generic for receiver typing (see `interpret.ts`).
+ *      the outer generic for receiver typing (see `interpret.ts`),
+ *      except around a union: `list[A | B]` is not read as its
+ *      elements, so a loop variable over it stays unresolved too.
  *   5. **Decorators that rewrite signatures** — Known descriptor
  *      spellings (`@property`, `@classmethod`, `@staticmethod`) are
  *      recognized by `receiver-binding.ts`. Unknown decorator expressions

@@ -65,3 +65,11 @@ def param_different_owners(server: AsyncServer | Unrelated) -> int:
 
 def param_unknown_arm(server: AsyncServer | Missing) -> int:
     return server.enrich()
+
+
+def container_of_union(items: list[AsyncServer | SyncServer]) -> int:
+    return items.enrich()
+
+
+def param_optional_union(server: typing.Optional[Union[AsyncServer, SyncServer]]) -> int:
+    return server.enrich()

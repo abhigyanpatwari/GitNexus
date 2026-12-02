@@ -892,8 +892,12 @@
     "digest": "5e2c847ee321e3837c2163429564ecbe48d7906031bcc8d811c69a7b52378701"
   },
   "python-union-receiver/app.py": {
-    "captureGroups": 116,
-    "digest": "6ced105a9d4367e7fc155264a28e2ae5f03ff7bce3f2ff9e82084a89110a489c"
+    "captureGroups": 128,
+    "digest": "b916031842b9ba9f1b0c8d977ca86829dc3486e6a4573fbc2ee46a89cea5a539"
+  },
+  "python-union-receiver/generic_union.py": {
+    "captureGroups": 25,
+    "digest": "a6a4e274900cb49407dd070d47612af48647bcf1a5f29a94a00719a503c3ee09"
   },
   "python-union-receiver/servers.py": {
     "captureGroups": 31,

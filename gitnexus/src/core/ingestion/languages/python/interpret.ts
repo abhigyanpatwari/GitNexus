@@ -165,15 +165,28 @@ export function interpretPythonTypeBinding(captures: CaptureMatch): ParsedTypeBi
  * Returns `undefined` unless at least two arms remain and every one is a
  * plain or dotted name. A subscripted or otherwise decorated arm is not
  * looked up by this route, so the whole union is declined instead of being
- * answered from the arms that happen to parse. `Optional[X]` and the
- * two-arm `X | None` never get here as a union: {@link stripNullable}
- * already reduced them to `X`.
+ * answered from the arms that happen to parse. That is also what keeps a
+ * container out: `list[A | B]` splits into `list[A` and `B]`, neither a name,
+ * so the list is not mistaken for its elements.
+ *
+ * `Union[...]` and an `Optional[...]` around it are read by spelling, so
+ * `namesClass` is asked about the subscripted name first. A class the program
+ * itself calls `Union` is a generic of that class, not a union.
  */
-export function pythonUnionMembers(typeSpelling: string): readonly string[] | undefined {
-  const text = stripArmQuotes(typeSpelling);
+export function pythonUnionMembers(
+  typeSpelling: string,
+  namesClass: (name: string) => boolean = () => false,
+): readonly string[] | undefined {
+  let text = stripArmQuotes(typeSpelling);
+  const optional = OPTIONAL_SUBSCRIPT_RE.exec(text);
+  if (optional !== null) {
+    if (namesClass(optional[1])) return undefined;
+    text = stripArmQuotes(optional[2]);
+  }
   const subscripted = UNION_SUBSCRIPT_RE.exec(text);
+  if (subscripted !== null && namesClass(subscripted[1])) return undefined;
   const separator = subscripted === null ? '|' : ',';
-  const body = subscripted === null ? text : subscripted[1];
+  const body = subscripted === null ? text : subscripted[2];
   if (!body.includes(separator)) return undefined;
   const arms: string[] = [];
   for (const part of body.split(separator)) {
@@ -185,8 +198,10 @@ export function pythonUnionMembers(typeSpelling: string): readonly string[] | un
   return arms.length >= 2 ? arms : undefined;
 }
 
-const UNION_SUBSCRIPT_RE = /^(?:[A-Za-z_]\w*\.)?Union\[(.+)\]$/s;
-const UNION_ARM_NAME_RE = /^[A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*$/;
+const PY_NAME = String.raw`[\p{L}_][\p{L}\p{N}_]*`;
+const UNION_SUBSCRIPT_RE = new RegExp(String.raw`^((?:${PY_NAME}\.)?Union)\[(.+)\]$`, 'su');
+const OPTIONAL_SUBSCRIPT_RE = new RegExp(String.raw`^((?:${PY_NAME}\.)?Optional)\[(.+)\]$`, 'su');
+const UNION_ARM_NAME_RE = new RegExp(String.raw`^${PY_NAME}(?:\.${PY_NAME})*$`, 'u');
 
 /** Trim whitespace and any forward-reference quote left on either end. */
 function stripArmQuotes(text: string): string {
