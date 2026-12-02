@@ -4,8 +4,10 @@ import path from 'node:path';
 /**
  * Whether `error` is a path under `root` that is missing or became a directory
  * while `root` itself is still a directory, so the path is the caller's rather
- * than a checkout that is gone or no longer a directory. An error that names a
- * path outside `root`, or `root` itself, is not.
+ * than a checkout that is gone or no longer a directory. Callers pass only
+ * errors from their own reads under `root`, so an error that names no path is
+ * taken to come from one; an error that names a path outside `root`, or `root`
+ * itself, is not.
  */
 export async function missingUnderLiveRoot(error: unknown, root: string): Promise<boolean> {
   const { code, path: failedPath } = (error ?? {}) as NodeJS.ErrnoException;
