@@ -35,7 +35,7 @@ const MAX_CAUSE_DEPTH = 5;
 function setMark(value: unknown, key: symbol, mark: string): void {
   if (value === null || (typeof value !== 'object' && typeof value !== 'function')) return;
   try {
-    if (Object.prototype.hasOwnProperty.call(value, key) || !Object.isExtensible(value)) return;
+    if (Object.hasOwn(value, key) || !Object.isExtensible(value)) return;
     Object.defineProperty(value, key, { value: mark, enumerable: false, configurable: true });
   } catch {
     // A proxy or exotic object refused the property; the value stays unmarked.
@@ -181,7 +181,10 @@ export function createFaultScope(): FaultScope {
   const record: FaultRecord = { client: false, server: false };
   return {
     run: (fn) => scopeStore.run(record, fn),
-    fault: () => (record.server ? 'server' : record.client ? 'client' : undefined),
+    fault: () => {
+      if (record.server) return 'server';
+      return record.client ? 'client' : undefined;
+    },
   };
 }
 
