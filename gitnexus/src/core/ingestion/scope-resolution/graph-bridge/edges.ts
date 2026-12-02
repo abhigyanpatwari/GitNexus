@@ -80,7 +80,8 @@ export function referenceEdgeKey(
   site: {
     readonly kind: string;
     readonly atRange: { startLine: number; startCol: number } & (
-      { endLine: number; endCol: number } | { endLine?: never; endCol?: never }
+      | { endLine: number; endCol: number }
+      | { endLine?: never; endCol?: never }
     );
   },
   collapseByCallerTarget = false,
@@ -186,58 +187,20 @@ export function tryEmitEdge(
   // whose tail resolved to a callable, is that call restated as an access —
   // checked first because it needs no id resolution.
   if (isPhantomCalleeRead(site, targetDef)) return false;
-  // Inheritance edges are emitted directly by `preEmitInheritanceEdges` (which
-  // owns the enclosing-class caller and the EXTENDS-vs-IMPLEMENTS type), so this
-  // generic bridge derives caller + edge type purely from the site.
-  const callerGraphId = resolveCallerGraphId(
-    site.callerScope ?? site.inScope,
+  const targetGraphId = resolveDefGraphId(targetDef.filePath, targetDef, nodeLookup);
+  if (targetGraphId === undefined) return false;
+  return tryEmitEdgeWithExplicitTargetId(
+    graph,
     scopes,
     nodeLookup,
-    site.atRange,
-  );
-  const targetGraphId = resolveDefGraphId(targetDef.filePath, targetDef, nodeLookup);
-  const edgeType = mapReferenceKindToEdgeType(site.kind as Reference['kind']);
-  if (callerGraphId === undefined) return false;
-  if (targetGraphId === undefined) return false;
-  if (edgeType === undefined) return false;
-
-  // Resolved-callee-id capture (#2227 U2/KTD6/R8): record this CALLS site's
-  // resolved target BEFORE the dedup `seen` check, so collapsed same-target
-  // multi-line calls are still captured per site. Keyed on `site.atRange`
-  // (1-based line / 0-based col — byte-equal to U1's SiteRecord.at).
-  if (calleeCapture !== undefined && edgeType === 'CALLS') {
-    calleeCapture.sink.add(
-      calleeCapture.filePath,
-      site.atRange.startLine,
-      site.atRange.startCol,
-      targetGraphId,
-    );
-  }
-
-  // CALLS edges may collapse to `(caller, target)` granularity when
-  // the provider opts in (C# matches legacy DAG behavior this way).
-  // Write/read ACCESSES keep per-site dedup so multiple writes to the
-  // same field on different lines produce distinct edges.
-  const dedupKey = referenceEdgeKey(
-    edgeType,
-    callerGraphId,
-    targetGraphId,
     site,
-    collapseByCallerTarget,
-  );
-  if (seen.has(dedupKey)) return false;
-  seen.add(dedupKey);
-
-  graph.addRelationship({
-    id: `rel:${dedupKey}`,
-    sourceId: callerGraphId,
-    targetId: targetGraphId,
-    type: edgeType,
+    targetGraphId,
+    reason,
+    seen,
     confidence,
-    reason: interfaceDispatchReason(reason, callerGraphId, targetGraphId),
-    ...(site.staticGated === true ? { staticGated: true } : {}),
-  });
-  return true;
+    collapseByCallerTarget,
+    calleeCapture,
+  );
 }
 
 /**
@@ -281,6 +244,9 @@ export function tryEmitEdgeWithExplicitTargetId(
   collapseByCallerTarget = false,
   calleeCapture?: CalleeIdCaptureCtx,
 ): boolean {
+  // Inheritance edges are emitted directly by `preEmitInheritanceEdges` (which
+  // owns the enclosing-class caller and the EXTENDS-vs-IMPLEMENTS type), so this
+  // generic bridge derives caller + edge type purely from the site.
   const callerGraphId = resolveCallerGraphId(
     site.callerScope ?? site.inScope,
     scopes,
@@ -291,8 +257,10 @@ export function tryEmitEdgeWithExplicitTargetId(
   if (callerGraphId === undefined) return false;
   if (edgeType === undefined) return false;
 
-  // Resolved-callee-id capture (#2227 U2/KTD6/R8) — before dedup, see
-  // `tryEmitEdge`. The explicit target id IS the resolved callee id.
+  // Resolved-callee-id capture (#2227 U2/KTD6/R8): record this CALLS site's
+  // resolved target BEFORE the dedup `seen` check, so collapsed same-target
+  // multi-line calls are still captured per site. Keyed on `site.atRange`
+  // (1-based line / 0-based col — byte-equal to U1's SiteRecord.at).
   if (calleeCapture !== undefined && edgeType === 'CALLS') {
     calleeCapture.sink.add(
       calleeCapture.filePath,
@@ -302,6 +270,10 @@ export function tryEmitEdgeWithExplicitTargetId(
     );
   }
 
+  // CALLS edges may collapse to `(caller, target)` granularity when
+  // the provider opts in (C# matches legacy DAG behavior this way).
+  // Write/read ACCESSES keep per-site dedup so multiple writes to the
+  // same field on different lines produce distinct edges.
   const dedupKey = referenceEdgeKey(
     edgeType,
     callerGraphId,

@@ -942,7 +942,8 @@ function emitReceiverBoundCallsInPass(
     return out;
   };
   type ChainCursor =
-    { readonly files: readonly string[] } | { readonly classDef: SymbolDefinition };
+    | { readonly files: readonly string[] }
+    | { readonly classDef: SymbolDefinition };
   const resolveNamespaceChain = (
     prefix: string,
     inScope: ScopeId,
