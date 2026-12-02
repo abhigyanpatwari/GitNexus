@@ -201,9 +201,13 @@ describe('verified legacy vector reuse', () => {
     // A unit's lookup is one native statement, and absent ids are omitted.
     const ids = Array.from({ length: 64 }, (_, i) => `Const:large.ts:n${49_970 + i}`);
     const execute = vi.spyOn(lbug.Connection.prototype, 'execute');
-    const groups = await index.legacyReuseGroups(f.options.sourceIdentity, ids);
-    expect(execute.mock.calls).toHaveLength(1);
-    execute.mockRestore();
+    let groups: Awaited<ReturnType<typeof index.legacyReuseGroups>>;
+    try {
+      groups = await index.legacyReuseGroups(f.options.sourceIdentity, ids);
+      expect(execute.mock.calls).toHaveLength(1);
+    } finally {
+      execute.mockRestore();
+    }
     // The lookup has no ORDER BY, so compare membership, not order.
     expect([...groups.keys()].sort()).toEqual(ids.slice(0, 31));
     expect(groups.get(ids[30])).toMatchObject({ contentHash: 'hash', chunks: 1 });
