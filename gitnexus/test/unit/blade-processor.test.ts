@@ -191,6 +191,18 @@ $x = 1; ?>
 `);
     expect(views).toEqual([]);
   });
+
+  it('never reads directive-like text inside any directive argument as a directive', () => {
+    const { views } = extractBladeViewReferences(`
+@include('partials.card', ['note' => "@include('partials.quoted')"])
+@section('title', "@extends('layouts.quoted')")
+@if(str_contains($s, "@include('partials.condition')"))
+@includeWhen($open, 'partials.real', ['x' => '@each("posts.quoted", $p, "p")'])
+@@include('partials.escaped', ['y' => "@include('partials.inside-escaped')"])
+@include('partials.after')
+`);
+    expect(views).toEqual(['partials.card', 'partials.real', 'partials.after']);
+  });
 });
 
 describe('processBlade', () => {
@@ -267,6 +279,72 @@ describe('processBlade', () => {
       'resources/views/components/card/card.blade.php',
       // index.blade.php wins over panel/panel.blade.php, as in Laravel.
       'resources/views/components/panel/index.blade.php',
+    ]);
+  });
+
+  it('links only the views named outside quoted directive arguments', () => {
+    const paths = [
+      'resources/views/home.blade.php',
+      'resources/views/partials/card.blade.php',
+      'resources/views/partials/quoted.blade.php',
+      'resources/views/layouts/quoted.blade.php',
+    ];
+    const graph = graphWithFiles(paths);
+
+    const result = processBlade(
+      graph,
+      [
+        {
+          path: 'resources/views/home.blade.php',
+          content: `@include('partials.card', ['note' => "@include('partials.quoted')"])
+@section('title', "@extends('layouts.quoted')")`,
+        },
+      ],
+      new Set(paths),
+    );
+
+    expect(result.links).toBe(1);
+    expect(importsFrom(graph, 'resources/views/home.blade.php')).toEqual([
+      'resources/views/partials/card.blade.php',
+    ]);
+  });
+
+  it('links a class component instead of the anonymous view of the same name', () => {
+    const paths = [
+      'resources/views/home.blade.php',
+      'app/View/Components/Alert.php',
+      'resources/views/components/alert.blade.php',
+      'app/View/Components/Forms/DatePicker.php',
+      'resources/views/components/forms/date-picker.blade.php',
+      'resources/views/components/badge.blade.php',
+      'backend/resources/views/home.blade.php',
+      'backend/app/View/Components/Alert.php',
+      'backend/resources/views/components/alert.blade.php',
+    ];
+    const graph = graphWithFiles(paths);
+
+    const result = processBlade(
+      graph,
+      [
+        {
+          path: 'resources/views/home.blade.php',
+          content: `<x-alert /><x-forms.date-picker /><x-badge />`,
+        },
+        { path: 'backend/resources/views/home.blade.php', content: `<x-alert />` },
+      ],
+      new Set(paths),
+    );
+
+    expect(result.links).toBe(4);
+    expect(importsFrom(graph, 'resources/views/home.blade.php')).toEqual([
+      'app/View/Components/Alert.php',
+      'app/View/Components/Forms/DatePicker.php',
+      // No class: the anonymous view.
+      'resources/views/components/badge.blade.php',
+    ]);
+    // An app in a subfolder uses its own class component.
+    expect(importsFrom(graph, 'backend/resources/views/home.blade.php')).toEqual([
+      'backend/app/View/Components/Alert.php',
     ]);
   });
 

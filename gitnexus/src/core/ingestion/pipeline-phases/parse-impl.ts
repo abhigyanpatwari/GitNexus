@@ -119,7 +119,11 @@ import {
 import type { KnowledgeGraph } from '../../graph/types.js';
 import type { PipelineOptions } from '../pipeline.js';
 import fs from 'node:fs';
-import { heapPressureRemedy, memoryAutopilotDisabled } from '../utils/effective-ram.js';
+import {
+  formatHeapSize,
+  heapPressureRemedy,
+  memoryAutopilotDisabled,
+} from '../utils/effective-ram.js';
 import path from 'node:path';
 import v8 from 'node:v8';
 
@@ -678,8 +682,8 @@ export async function runChunkedParseAndResolve(
   const heapLimitBytes = v8.getHeapStatistics().heap_size_limit;
   if (projectedHeapNeedBytes > heapLimitBytes * PREFLIGHT_WARN_FRACTION) {
     logger.warn(
-      `Large repository: analyzing ${parseableScanned.length} files needs roughly ${Math.round(projectedHeapNeedBytes / 1024 / 1024 / 1024)}GB of memory, ` +
-        `but Node is limited to ${Math.round(heapLimitBytes / 1024 / 1024 / 1024)}GB — analyze may stop early. ${heapPressureRemedy(heapLimitBytes)}`,
+      `Large repository: analyzing ${parseableScanned.length} files needs roughly ${formatHeapSize(projectedHeapNeedBytes)} of memory, ` +
+        `but Node is limited to ${formatHeapSize(heapLimitBytes)} — analyze may stop early. ${heapPressureRemedy(heapLimitBytes)}`,
     );
   }
 

@@ -53,7 +53,7 @@ export const MODULE_MEMBERSHIP_REASON = 'module-membership';
 
 /** Persisted IMPORTS reason values shared by emitters and initialization-cycle checks. */
 export const DOCUMENTATION_LINK_REASON = 'markdown-link';
-/** A Blade view naming another view (`@extends`, `@include`, `<x-…>`); rendering order, not module initialization. */
+/** A Blade view naming another view or a component class (`@extends`, `@include`, `<x-…>`); rendering order, not module initialization. */
 export const BLADE_VIEW_REFERENCE_REASON = 'blade-view-reference';
 /**
  * PHP code rendering a Blade view (`view('posts.show')`, `Route::view(...)`),

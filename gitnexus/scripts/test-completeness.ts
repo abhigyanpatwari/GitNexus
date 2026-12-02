@@ -1,6 +1,6 @@
-import { globSync, readFileSync, writeFileSync } from 'node:fs';
+import { globSync, readFileSync, realpathSync, writeFileSync } from 'node:fs';
 import path from 'node:path';
-import { fileURLToPath, pathToFileURL } from 'node:url';
+import { fileURLToPath } from 'node:url';
 import type { TestRunEndReason } from 'vitest/node';
 
 type Assertion = {
@@ -188,8 +188,28 @@ function auditCliTests(root: string, [directory, output, shardsText]: string[]) 
   if (!result.report.success) process.exitCode = 1;
 }
 
-if (process.argv[1] && import.meta.url === pathToFileURL(path.resolve(process.argv[1])).href) {
-  const root = fileURLToPath(new URL('../', import.meta.url));
+/** Canonical spelling of `file`, or its absolute form when it can't be resolved. */
+function canonicalPath(file: string): string {
+  try {
+    return realpathSync(file);
+  } catch {
+    return path.resolve(file);
+  }
+}
+
+/**
+ * This module's canonical path. Node resolves the main module through
+ * symlinks by default, but `--preserve-symlinks-main` keeps the invoked
+ * spelling in `import.meta.url`, so canonicalize it as well as argv[1] (macOS
+ * /var is a symlink to /private/var). Comparing one canonical side with one
+ * raw side lets a symlinked invocation silently skip the audit and exit 0.
+ */
+const modulePath = canonicalPath(fileURLToPath(import.meta.url));
+
+if (process.argv[1] && canonicalPath(process.argv[1]) === modulePath) {
+  // Derive the package root from the canonical path too: a preserved
+  // symlink spelling would point the test inventory at the link's parent.
+  const root = path.dirname(path.dirname(modulePath));
   const args = process.argv.slice(2);
   const webOnly = args.length === 1 && args[0] === '--web-only';
   if (!webOnly) auditCliTests(root, args);

@@ -10,7 +10,7 @@
  *
  * @deps    structure, parse
  * @reads   scannedFiles, allPathSet (structure); allViewRenderCalls (parse)
- * @writes  graph (IMPORTS edges into Blade File nodes)
+ * @writes  graph (IMPORTS edges from Blade views to the views and component classes they use, and from PHP code to the views it renders)
  */
 
 import { isBladeTemplateFilename } from 'gitnexus-shared';
@@ -24,7 +24,7 @@ import { isDev } from '../utils/env.js';
 
 import { logger } from '../../logger.js';
 export interface BladeOutput {
-  /** Number of view-to-view links created. */
+  /** Number of links created from views to views or component classes. */
   links: number;
   /** Number of code-to-view links created. */
   renderLinks: number;
