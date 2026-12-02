@@ -3,8 +3,9 @@ import path from 'node:path';
 import { markFault } from '../../core/fault-class.js';
 
 /**
- * Whether `error` is a path under `root` that is missing or became a directory
- * while `root` itself is still a directory, so the path is the caller's rather
+ * Whether `error` is a path under `root` that is missing, became a directory,
+ * or sits under an ancestor that is no longer a directory (`ENOTDIR`), while
+ * `root` itself is still a directory, so the path is the caller's rather
  * than a checkout that is gone or no longer a directory. Callers pass only
  * errors from their own reads under `root`, so an error that names no path is
  * taken to come from one; an error that names a path outside `root`, or `root`
@@ -27,11 +28,11 @@ export async function missingUnderLiveRoot(error: unknown, root: string): Promis
 }
 
 /**
- * Rethrow a source read error, marked client when the source vanished or
- * became a directory since it was read while the repository root is still a
- * directory: the working copy changed, which a fresh preview resolves. A root
- * that is gone or no longer a directory is the server's, whichever read failed
- * first.
+ * Rethrow a source read error, marked client when the source vanished, became
+ * a directory or lost a directory ancestor since it was read while the
+ * repository root is still a directory: the working copy changed, which a
+ * fresh preview resolves. A root that is gone or no longer a directory is the
+ * server's, whichever read failed first.
  */
 export const rethrowVanishedSource =
   (root: string) =>
