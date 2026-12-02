@@ -656,6 +656,34 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     expect(flows.kills).toHaveLength(0);
   });
 
+  it('keeps the barrier when a mutating call runs after the sink in a non-loop block (#4399)', () => {
+    // Ordering: post-sink mutate must not invalidate unless the block can reenter.
+    const { flows } = analyze(`
+      function f(req: any) {
+        if (!isValidHostName(req.body)) return;
+        exec(req.body);
+        mutate(req);
+      }
+    `);
+    expect(flows.findings).toHaveLength(0);
+    expect(flows.kills.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('does not let an unpinable sink self-invalidate via the call channel (#4399)', () => {
+    // A `/` in the sink block makes leafCallOpens unreadable (regex vs division),
+    // so the sink `(` cannot be pinned. The broad fn(recv) arm must not treat
+    // exec(req.body) itself as a mutation when open < 0.
+    const { flows } = analyze(`
+      function f(req: any, a: number, b: number) {
+        if (!isValidHostName(req.body)) return;
+        const ratio = a / b;
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings).toHaveLength(0);
+    expect(flows.kills.length).toBeGreaterThanOrEqual(1);
+  });
+
   it('does not suppress after the validated object binding is rebound', () => {
     const { flows } = analyze(`
       function f(req: any) {

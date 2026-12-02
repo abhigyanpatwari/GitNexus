@@ -1454,22 +1454,32 @@ export function memberPropertyAssignedOnValidatedPath(
 }
 
 /**
+ * How the broad “call mentioning recv” arm treats `(` indices in this block.
+ * - `all` — every match counts (non-sink blocks on the validated path).
+ * - `excludeOpens` — skip listed `(` indices (pinned sink, or every same-leaf
+ *   open when the sink cannot be pinned uniquely).
+ * - `off` — do not scan calls (unreadable block text: `/` regex-or-division).
+ */
+type CallChannelScan = { kind: 'all' } | { kind: 'off' } | { kind: 'excludeOpens'; opens: readonly number[] };
+
+/**
  * Earliest index of a post-validation channel that can rewrite the validated
  * object without a direct `recv.prop =` shape (#4399): `Object.assign(recv,…)`,
  * `delete recv.prop` / `delete recv[…]`, a call that takes `recv` as an
  * argument (`mutate(recv)`), or a member write through a same-block alias
  * (`const r = recv; r.prop = …`).
  *
- * `sinkOpen` is the `(` index of the sink call in this block (or -1): a match
- * whose own `(` is that sink must not count — otherwise `exec(recv.body)`
- * would invalidate every barrier that reaches it.
+ * Call-channel under-kill is deliberate and broad: any `fn(…recv…)` /
+ * `fn(…recv.prop…)` can escape the validated object (`mutate(req)`,
+ * `log(req.body)`, an earlier `exec(req.body)`). The sink’s own `(` must not
+ * count — see `callChannel`.
  */
 function otherChannelMutationIndex(
   text: string,
   receiver: string,
   prop: string | undefined,
   aliasNames: readonly string[],
-  sinkOpen: number,
+  callChannel: CallChannelScan,
 ): number {
   const recv = escapeRegExpLiteral(receiver);
   const idxs: number[] = [];
@@ -1481,18 +1491,22 @@ function otherChannelMutationIndex(
   push(new RegExp(String.raw`Object\s*\.\s*assign\s*\(\s*${recv}\b`));
   // delete recv / delete recv.prop / delete recv[…]
   push(new RegExp(String.raw`\bdelete\s+${recv}\b`));
-  // mutate(recv) / foo(recv, …) — any call with recv as an argument. Skip the
-  // sink call itself (same `(` as sinkOpen).
-  const callRe = new RegExp(
-    String.raw`(?<![\w$])(?!Object\s*\.\s*assign)(?:[A-Za-z_$][\w$]*\s*\.\s*)*[A-Za-z_$][\w$]*\s*\((?:[^()]*?\b)?${recv}\b`,
-    'g',
-  );
-  for (const m of text.matchAll(callRe)) {
-    const i = m.index ?? -1;
-    if (i < 0) continue;
-    const open = text.indexOf('(', i);
-    if (open >= 0 && open === sinkOpen) continue;
-    idxs.push(i);
+  if (callChannel.kind !== 'off') {
+    const excluded =
+      callChannel.kind === 'excludeOpens' ? new Set(callChannel.opens) : null;
+    // Broad on purpose (#4399): recv as any arg, including `recv.prop` inside
+    // the arg list. Object.assign is handled above (first-arg shape).
+    const callRe = new RegExp(
+      String.raw`(?<![\w$])(?!Object\s*\.\s*assign)(?:[A-Za-z_$][\w$]*\s*\.\s*)*[A-Za-z_$][\w$]*\s*\((?:[^()]*?\b)?${recv}\b`,
+      'g',
+    );
+    for (const m of text.matchAll(callRe)) {
+      const i = m.index ?? -1;
+      if (i < 0) continue;
+      const open = text.indexOf('(', i);
+      if (open >= 0 && excluded?.has(open)) continue;
+      idxs.push(i);
+    }
   }
   // Alias member writes: `r.body =` after `const r = recv`.
   for (const alias of aliasNames) {
@@ -1506,6 +1520,30 @@ function otherChannelMutationIndex(
     }
   }
   return idxs.length === 0 ? -1 : Math.min(...idxs);
+}
+
+/**
+ * Call-channel scan mode for one validated-path block relative to the sink.
+ *
+ * When the sink `(` cannot be pinned, excluding every same-leaf `(` we can
+ * still see avoids `exec(recv…)` self-matching through the broad call regex
+ * (and then `sameBlockWriteInvalidatesBarrier` treating `open < 0` as a hit).
+ * Unreadable text drops the call arm for that block only — assign/delete/alias
+ * still apply.
+ */
+function callChannelForBlock(
+  block: FunctionCfg['blocks'][number],
+  sinkPoint: ProgramPoint,
+  sinkSiteIndex: number,
+): CallChannelScan {
+  if (block.index !== sinkPoint.blockIndex) return { kind: 'all' };
+  const sinkOpen = sinkCallOpenIndex(block, sinkPoint, sinkSiteIndex);
+  if (sinkOpen >= 0) return { kind: 'excludeOpens', opens: [sinkOpen] };
+  const call = block.statements?.[sinkPoint.stmtIndex]?.sites?.[sinkSiteIndex];
+  if (call?.kind !== 'call' || !call.callee) return { kind: 'off' };
+  const opens = leafCallOpens(block.text, calleeLeaf(call.callee));
+  if (opens === undefined) return { kind: 'off' };
+  return { kind: 'excludeOpens', opens };
 }
 
 /** Locals assigned from `receiver` in `text` (`const r = req`, `r = req`). */
@@ -1549,11 +1587,13 @@ export function subjectMutatedThroughOtherChannels(
   for (const blockIndex of validatedRegionBlocks(index, controller)) {
     const block = cfg.blocks[blockIndex];
     if (!block?.text) continue;
-    const sinkOpen =
-      block.index === sinkPoint.blockIndex
-        ? sinkCallOpenIndex(block, sinkPoint, sinkSiteIndex)
-        : -1;
-    const mutIdx = otherChannelMutationIndex(block.text, receiver, prop, aliasList, sinkOpen);
+    const mutIdx = otherChannelMutationIndex(
+      block.text,
+      receiver,
+      prop,
+      aliasList,
+      callChannelForBlock(block, sinkPoint, sinkSiteIndex),
+    );
     if (mutIdx < 0) continue;
     if (block.index === sinkPoint.blockIndex) {
       if (sameBlockWriteInvalidatesBarrier(cfg, block, sinkPoint, sinkSiteIndex, mutIdx)) {
