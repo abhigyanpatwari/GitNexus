@@ -310,6 +310,61 @@ describe('exportIndexBundle / importIndexBundle', () => {
     ).rejects.toThrow(/sha256/);
     expect(await fs.readFile(live, 'utf8')).toBe('OLD');
   });
+
+  it('refuses export when neither meta nor checkout has a remoteUrl', async () => {
+    const repo = path.join(root, 'no-remote');
+    await fs.mkdir(repo, { recursive: true });
+    git(repo, 'init');
+    git(repo, 'config', 'user.email', 'test@example.com');
+    git(repo, 'config', 'user.name', 'Test');
+    await fs.writeFile(path.join(repo, 'README.md'), 'hello\n');
+    git(repo, 'add', 'README.md');
+    git(repo, 'commit', '-m', 'init');
+    const commit = git(repo, 'rev-parse', 'HEAD');
+    const storagePath = path.join(repo, '.gitnexus');
+    await fs.mkdir(storagePath, { recursive: true });
+    await fs.writeFile(path.join(storagePath, LBUG_DIRECTORY), 'graph');
+    const meta = sampleMeta(repo, storagePath, commit);
+    delete meta.remoteUrl;
+    await saveMeta(storagePath, meta);
+    await expect(
+      exportIndexBundle(repo, path.join(root, 'out-no-remote'), {
+        verifyGraph: async () => undefined,
+      }),
+    ).rejects.toThrow(/remoteUrl/i);
+  });
+
+  it('rejects import when bundle meta.lastCommit disagrees with the manifest', async () => {
+    const remote = 'https://example.com/org/commit-drift';
+    const source = await initRepo(path.join(root, 'src4'), remote);
+    const target = await initRepo(path.join(root, 'dst4'), remote);
+    const bundlePath = path.join(root, 'objects4.bundle');
+    git(source.repo, 'bundle', 'create', bundlePath, 'HEAD');
+    git(target.repo, 'fetch', bundlePath, 'HEAD:refs/heads/imported');
+    git(target.repo, 'checkout', 'imported');
+
+    const storagePath = path.join(source.repo, '.gitnexus');
+    await fs.mkdir(storagePath, { recursive: true });
+    await fs.writeFile(path.join(storagePath, LBUG_DIRECTORY), 'GRAPH');
+    const meta = sampleMeta(source.repo, storagePath, source.commit);
+    meta.remoteUrl = getNormalizedRemote(remote);
+    await saveMeta(storagePath, meta);
+    const outDir = path.join(root, 'bundle4');
+    await exportIndexBundle(source.repo, outDir, { verifyGraph: async () => undefined });
+
+    const portableMeta = JSON.parse(
+      await fs.readFile(path.join(outDir, INDEX_BUNDLE_META), 'utf8'),
+    ) as RepoMeta;
+    portableMeta.lastCommit = 'f'.repeat(40);
+    await fs.writeFile(path.join(outDir, INDEX_BUNDLE_META), `${JSON.stringify(portableMeta)}\n`);
+
+    await expect(
+      importIndexBundle(target.repo, outDir, {
+        verifyGraph: async () => undefined,
+        acquireInitLock: async () => async () => undefined,
+      }),
+    ).rejects.toThrow(/lastCommit/);
+  });
 });
 
 function getNormalizedRemote(url: string): string {

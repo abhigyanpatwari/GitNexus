@@ -79,9 +79,14 @@ function resolveGitExecutable(): string {
   const candidates =
     process.platform === 'win32'
       ? [
-          path.join(process.env.ProgramFiles ?? 'C:\\Program Files', 'Git', 'cmd', 'git.exe'),
           path.join(
-            process.env['ProgramFiles(x86)'] ?? 'C:\\Program Files (x86)',
+            process.env.ProgramFiles ?? String.raw`C:\Program Files`,
+            'Git',
+            'cmd',
+            'git.exe',
+          ),
+          path.join(
+            process.env['ProgramFiles(x86)'] ?? String.raw`C:\Program Files (x86)`,
             'Git',
             'cmd',
             'git.exe',
@@ -127,9 +132,9 @@ async function sleep(ms: number): Promise<void> {
 
 /** Same residual-sidecar gate as `assertLbugPublicationReady`, without loading LadybugDB. */
 async function assertClosedGraphFile(dbPath: string): Promise<void> {
-  let residual = await residualSidecars(dbPath);
-  if (residual.length === 0) return;
-  residual = await residualSidecarsAfterSettle(dbPath, residual);
+  const immediate = await residualSidecars(dbPath);
+  if (immediate.length === 0) return;
+  const residual = await residualSidecarsAfterSettle(dbPath);
   if (residual.length > 0) {
     throw new IndexTransferError(
       `Cannot publish index at ${dbPath}: residual recovery files require consolidation: ${residual.join(', ')}.`,
@@ -137,15 +142,14 @@ async function assertClosedGraphFile(dbPath: string): Promise<void> {
   }
 }
 
-async function residualSidecarsAfterSettle(dbPath: string, initial: string[]): Promise<string[]> {
-  let residual = initial;
+async function residualSidecarsAfterSettle(dbPath: string): Promise<string[]> {
   const [first, second, third] = SETTLE_DELAYS_MS;
   await sleep(first);
-  residual = await residualSidecars(dbPath);
-  if (residual.length === 0) return residual;
+  const afterFirst = await residualSidecars(dbPath);
+  if (afterFirst.length === 0) return afterFirst;
   await sleep(second);
-  residual = await residualSidecars(dbPath);
-  if (residual.length === 0) return residual;
+  const afterSecond = await residualSidecars(dbPath);
+  if (afterSecond.length === 0) return afterSecond;
   await sleep(third);
   return residualSidecars(dbPath);
 }
@@ -288,17 +292,7 @@ async function withExclusiveSlotLock<T>(
   }
 }
 
-export async function exportIndexBundle(
-  repoPath: string,
-  outputDir: string,
-  options: { verifyGraph?: GraphVerifier } = {},
-): Promise<IndexBundleManifest> {
-  const verify = options.verifyGraph ?? verifyImportedGraph;
-  const storagePath = resolveStoragePath(repoPath);
-  const meta = await loadMeta(storagePath);
-  if (!meta) {
-    throw new IndexTransferError(`No GitNexus index metadata found under ${storagePath}`);
-  }
+function assertExportableCheckout(repoPath: string, meta: RepoMeta): string {
   if (meta.incrementalInProgress || meta.graphWriteCollapsed) {
     throw new IndexTransferError(
       'Refusing to export an incomplete index (write still in progress)',
@@ -320,8 +314,35 @@ export async function exportIndexBundle(
       'Index schemaFingerprint does not match this CLI; re-analyze before exporting',
     );
   }
+  const remoteUrl = meta.remoteUrl ?? getRemoteUrl(repoPath);
+  if (!remoteUrl) {
+    throw new IndexTransferError(
+      'Refusing to export without a repository remoteUrl; configure origin before exporting',
+    );
+  }
+  return remoteUrl;
+}
+
+export async function exportIndexBundle(
+  repoPath: string,
+  outputDir: string,
+  options: { verifyGraph?: GraphVerifier } = {},
+): Promise<IndexBundleManifest> {
+  const verify = options.verifyGraph ?? verifyImportedGraph;
+  const storagePath = resolveStoragePath(repoPath);
+  const preliminary = await loadMeta(storagePath);
+  if (!preliminary) {
+    throw new IndexTransferError(`No GitNexus index metadata found under ${storagePath}`);
+  }
+  // Fast fail before taking the lock; re-validated under the lock below.
+  assertExportableCheckout(repoPath, preliminary);
 
   return withExclusiveSlotLock(storagePath, async () => {
+    const meta = await loadMeta(storagePath);
+    if (!meta) {
+      throw new IndexTransferError(`No GitNexus index metadata found under ${storagePath}`);
+    }
+    const remoteUrl = assertExportableCheckout(repoPath, meta);
     const graphPath = resolveGraphPath(storagePath, meta);
     await requireRegularFile(graphPath, `Graph file missing at ${graphPath}`);
     await assertClosedGraphFile(graphPath);
@@ -331,20 +352,25 @@ export async function exportIndexBundle(
     const retentionVersion = meta.contentRetentionSchemaVersion ?? CONTENT_RETENTION_SCHEMA_VERSION;
     const sanitized = sanitizeRepoMetaForExport(meta);
     sanitized.lastCommit = meta.lastCommit;
-    sanitized.remoteUrl = meta.remoteUrl ?? getRemoteUrl(repoPath);
+    sanitized.remoteUrl = remoteUrl;
     sanitized.schemaFingerprint = SCHEMA_FINGERPRINT;
     sanitized.contentRetentionSchemaVersion = retentionVersion;
 
     const manifest = buildManifest({
       commit: meta.lastCommit,
       branch: getCurrentBranch(repoPath),
-      remoteUrl: sanitized.remoteUrl,
+      remoteUrl,
       graphSha256,
       contentRetentionSchemaVersion: retentionVersion,
     });
 
     await fsp.mkdir(outputDir, { recursive: true });
-    await fsp.copyFile(graphPath, path.join(outputDir, INDEX_BUNDLE_GRAPH));
+    const destGraph = path.join(outputDir, INDEX_BUNDLE_GRAPH);
+    await fsp.copyFile(graphPath, destGraph);
+    const copiedSha = await sha256File(destGraph);
+    if (copiedSha !== graphSha256) {
+      throw new IndexTransferError('Exported graph digest changed during copy; refusing bundle');
+    }
     await writeFileAtomic(
       path.join(outputDir, INDEX_BUNDLE_META),
       `${JSON.stringify(sanitized, null, 2)}\n`,
@@ -414,6 +440,7 @@ async function loadBundle(bundleDir: string): Promise<{
 function assertBundleIdentity(
   repoPath: string,
   manifest: IndexBundleManifest,
+  portableMeta: RepoMeta,
   localRemote: string | undefined,
 ): void {
   if (schemaFingerprintMismatch(manifest.schemaFingerprint)) {
@@ -426,17 +453,23 @@ function assertBundleIdentity(
       `Bundle contentRetentionSchemaVersion ${manifest.contentRetentionSchemaVersion} is incompatible (need ${CONTENT_RETENTION_SCHEMA_VERSION})`,
     );
   }
-  if (manifest.remoteUrl) {
-    if (!localRemote) {
-      throw new IndexTransferError(
-        'Canonical checkout has no origin remote; cannot verify bundle remoteUrl',
-      );
-    }
-    if (localRemote !== manifest.remoteUrl) {
-      throw new IndexTransferError(
-        `Bundle remoteUrl (${manifest.remoteUrl}) does not match checkout origin (${localRemote})`,
-      );
-    }
+  if (portableMeta.lastCommit !== manifest.commit) {
+    throw new IndexTransferError(
+      `Bundle meta.lastCommit (${portableMeta.lastCommit}) does not match manifest.commit (${manifest.commit})`,
+    );
+  }
+  if (!manifest.remoteUrl) {
+    throw new IndexTransferError('Bundle manifest.remoteUrl is required for identity binding');
+  }
+  if (!localRemote) {
+    throw new IndexTransferError(
+      'Canonical checkout has no origin remote; cannot verify bundle remoteUrl',
+    );
+  }
+  if (localRemote !== manifest.remoteUrl) {
+    throw new IndexTransferError(
+      `Bundle remoteUrl (${manifest.remoteUrl}) does not match checkout origin (${localRemote})`,
+    );
   }
   if (!commitExistsLocally(repoPath, manifest.commit)) {
     throw new IndexTransferError(
@@ -498,7 +531,7 @@ export async function importIndexBundle(
   await requireRegularFile(graphSrc, `Bundle graph missing at ${graphSrc}`);
 
   const localRemote = getRemoteUrl(repoPath);
-  assertBundleIdentity(repoPath, manifest, localRemote);
+  assertBundleIdentity(repoPath, manifest, portableMeta, localRemote);
 
   const digest = await sha256File(graphSrc);
   if (digest !== manifest.graphSha256) {
