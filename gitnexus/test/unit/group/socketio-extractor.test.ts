@@ -284,3 +284,33 @@ it('distinguishes a TypeScript client emit from a server socket reply', async ()
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it('recognizes a Python emit with a positional namespace', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'sender.py'), [
+      'import socketio',
+      'client = socketio.Client()',
+      'client.connect("https://events.example", namespaces=["/chat"])',
+      'client.emit("message.sent", {}, "/chat")',
+    ].join('\n'));
+
+    const contracts = await new SocketIOExtractor().extract(null, dir, {
+      id: 'app', path: 'app', repoPath: dir,
+      storagePath: path.join(dir, '.gitnexus'),
+    });
+
+    expect(contracts).toHaveLength(1);
+    expect(contracts[0]).toMatchObject({
+      role: 'provider',
+      meta: {
+        operation: 'client.emit',
+        eventName: 'message.sent',
+        origin: 'https://events.example',
+        namespace: '/chat',
+      },
+    });
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

@@ -128,13 +128,14 @@ function readSend(client: string, args: Node[]): Send | undefined {
   const kw = args.find(
     (a) => a.type === 'keyword_argument' && a.childForFieldName('name')?.text === 'namespace',
   );
-  const value = kw?.childForFieldName('value');
   const positional = args.filter((a) => a.type !== 'keyword_argument');
   if (
     args.some((a) => ['list_splat', 'dictionary_splat'].includes(a.type)) ||
-    positional.length > 2
+    positional.length > 4 ||
+    (positional.length >= 3 && kw)
   )
     return;
+  const value = positional[2] ?? kw?.childForFieldName('value');
   const literal = value ? pythonStringLiteral(value) : undefined;
   const namespace = !value || value.type === 'none' || literal === '' ? '/' : literal;
   return { client, eventName, namespace };
