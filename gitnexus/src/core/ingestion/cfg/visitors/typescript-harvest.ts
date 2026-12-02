@@ -1375,8 +1375,8 @@ function decodeJsStringLiteral(raw: string): string | undefined {
       i += 1;
       continue;
     }
-    // Line continuation: backslash + newline is removed (`"isValid\<NL>Key"` → isValidKey).
-    if (next === '\n') {
+    // Line continuation: backslash + LS/PS/CR/LF is removed (ECMAScript).
+    if (next === '\n' || next === '\u2028' || next === '\u2029') {
       i += 1;
       continue;
     }
@@ -1423,14 +1423,16 @@ function staticTsKeyName(key: SyntaxNode | null | undefined): string | undefined
  */
 function enclosingTsBindingName(fnNode: SyntaxNode): string | undefined {
   let parent = fnNode.parent;
-  // Skip value wrappers: const f = (x => …), (fn) as T, fn!, <T>fn
+  // Skip value wrappers (same set as VALUE_WRAPPER_TYPES + type_assertion):
+  // const f = (x => …), await (async function…), (fn) as T, fn!, <T>fn
   while (
     parent &&
     (parent.type === 'parenthesized_expression' ||
       parent.type === 'as_expression' ||
       parent.type === 'satisfies_expression' ||
       parent.type === 'non_null_expression' ||
-      parent.type === 'type_assertion')
+      parent.type === 'type_assertion' ||
+      parent.type === 'await_expression')
   ) {
     parent = parent.parent;
   }

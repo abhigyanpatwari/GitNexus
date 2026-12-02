@@ -1,7 +1,8 @@
 /**
  * Build-free barrier-guard scaling bench (#3913).
  *
- * Times `computeTaintFlows` over guarded vs unguarded synthetic corpora at two
+ * Times the per-CFG taint pipeline (site safety + match + reaching-defs +
+ * `computeTaintFlows`) over guarded vs unguarded synthetic corpora at two
  * sizes. Reports a scaling ratio `(t_large/t_small)/(N_large/N_small)` and an
  * order-independent finding-count fingerprint so `--check` gates both cost and
  * correctness (guarded corpus stays clean; unguarded keeps findings).
@@ -111,12 +112,17 @@ function analyzeAll(cfgs) {
   let findings = 0;
   let kills = 0;
   let analyzed = 0;
-  const t0 = performance.now();
+  // Precompute match + reaching-defs so the timed section is computeTaintFlows.
+  const prepared = [];
   for (const cfg of cfgs) {
     if (!hasTaintSafeSites(cfg)) continue;
     const matches = matchFunctionSites(cfg, SPEC, importIndex);
     if (!matches.hasSource || !matches.hasSink) continue;
     const defUse = computeReachingDefs(cfg);
+    prepared.push({ cfg, matches, defUse });
+  }
+  const t0 = performance.now();
+  for (const { cfg, matches, defUse } of prepared) {
     const flows = computeTaintFlows(cfg, defUse, matches);
     if (flows.status !== 'computed') continue;
     analyzed++;

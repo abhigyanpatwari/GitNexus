@@ -7,6 +7,9 @@ node --import tsx bench/taint-barrier-guards/measure.mjs
 node --import tsx bench/taint-barrier-guards/measure.mjs --check
 ```
 
+The timed section is **`computeTaintFlows` only** (site safety, matching, and
+reaching-defs are prepared before the timer).
+
 - **guarded** corpus: `isValidHostName` early-return and per-key
   `if (!isValidKey(key)) continue` / early-return writers — must stay at
   **0 findings**. (`.filter(protoKey)` is intentionally not a neutralization

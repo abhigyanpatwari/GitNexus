@@ -121,12 +121,20 @@ function isAffirmingProtoRejectReturn(text: string): boolean {
   if (!rejectsProto) return false;
   // `return key !== "__proto__"` (possibly with &&).
   if (/\breturn\b/.test(text)) return true;
-  // Expression-bodied arrow: whole block is the predicate. Reject bare
-  // parenthesized conditions like `(key !== "__proto__")` from `if (...)`.
-  let s = text.replace(/\s+/g, '');
-  while (s.startsWith('(') && s.endsWith(')')) s = s.slice(1, -1);
-  if (!s.includes('&&') && !s.includes('||') && !rejectsProtoViaIncludesOrIndexOf(text)) {
-    return false;
+  // Expression-bodied arrow: `key => key !== "__proto__"`. Parenthesized
+  // if-conditions (`(key !== "__proto__")`) are not whole-body predicates —
+  // only accept those when compounded / includes-reject.
+  let s = text.trim();
+  if (s.startsWith('(') && s.endsWith(')')) {
+    while (s.startsWith('(') && s.endsWith(')')) s = s.slice(1, -1).trim();
+    const compact = s.replace(/\s+/g, '');
+    if (
+      !compact.includes('&&') &&
+      !compact.includes('||') &&
+      !rejectsProtoViaIncludesOrIndexOf(text)
+    ) {
+      return false;
+    }
   }
   return true;
 }
@@ -201,9 +209,26 @@ export function discoverProtoGuardRefs(cfgs: readonly FunctionCfg[]): readonly P
   return out;
 }
 
-/** Declared names only (same-file / simple callers). */
+/**
+ * Declared names only (same-file / simple callers).
+ * When the same name also has a non-proto CFG in this file (lexical shadow /
+ * overload), omit it — a file-wide bare-name exclusion would also disable the
+ * genuine validator's barrier.
+ */
 export function discoverProtoGuardCallees(cfgs: readonly FunctionCfg[]): ReadonlySet<string> {
-  return new Set(discoverProtoGuardRefs(cfgs).map((r) => r.name));
+  const proto = new Set<string>();
+  const nonProto = new Set<string>();
+  for (const cfg of cfgs) {
+    if (!cfg.functionName) continue;
+    try {
+      if (functionContainsProtoGuard(cfg)) proto.add(cfg.functionName);
+      else nonProto.add(cfg.functionName);
+    } catch {
+      // Malformed CFG — skip.
+    }
+  }
+  for (const name of nonProto) proto.delete(name);
+  return proto;
 }
 
 /**

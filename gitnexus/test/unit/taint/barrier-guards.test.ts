@@ -885,6 +885,7 @@ describe('barrier-guards __proto__ callee + filter (#3913 §2)', () => {
   });
 
   it('does not exclude via ambiguous same-basename modules', () => {
+    // Resolver returns two candidates — exclusions require a unique file.
     const protoA = `
       export function isValidKey(key: string) {
         return key !== "__proto__" && key !== "constructor";
@@ -906,7 +907,10 @@ describe('barrier-guards __proto__ callee + filter (#3913 §2)', () => {
       ...discoverProtoGuardRefs(withFilePath(cfgsOf(protoA), 'a/helpers.ts')),
       ...discoverProtoGuardRefs(withFilePath(cfgsOf(protoB), 'b/helpers.ts')),
     ];
-    const excluded = exclusionsFor(cfgsOf(caller), importsFor(caller), repo, 'fixture.ts');
+    const excluded = resolveBarrierExclusions(cfgsOf(caller), importsFor(caller), repo, () => [
+      'a/helpers.ts',
+      'b/helpers.ts',
+    ]);
     expect([...excluded]).not.toContain('isValidKey');
   });
 
@@ -1034,6 +1038,31 @@ Key"] = function helper(key: string) {
     expect(flows.kills).toHaveLength(0);
   });
 
+  it.each(['\u2028', '\u2029'])(
+    'strips ECMAScript %j line separators in computed member names',
+    (sep) => {
+      const code = `
+      const validators: any = {};
+      validators["isValid\\${sep}Key"] = function helper(key: string) {
+        return key !== "__proto__" && key !== "constructor";
+      };
+      function write(req: any) {
+        if (!validators.isValidKey(req.body)) return;
+        exec(req.body);
+      }
+    `;
+      const cfgs = cfgsOf(code);
+      expect(cfgs.some((c) => c.functionName === 'isValidKey')).toBe(true);
+      expect(cfgs.some((c) => (c.functionName ?? '').includes(sep))).toBe(false);
+      const { flows } = analyze(
+        code,
+        cfgs.findIndex((c) => c.functionName === 'write'),
+      );
+      expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+      expect(flows.kills).toHaveLength(0);
+    },
+  );
+
   it('suppresses when isValidKey vouchers the value (not proto-only)', () => {
     const code = `
       function isValidKey(key: string) {
@@ -1064,6 +1093,46 @@ Key"] = function helper(key: string) {
     // Discovery only — proto-only name must not kind-blind kill command-injection.
     const { flows } = analyze(code, 1);
     expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('discovers standalone expression-bodied proto rejectors', () => {
+    // No &&/|| — bare `key !== "__proto__"` must still be excluded.
+    const code = `
+      const isValidKey = (key: string) => key !== "__proto__";
+      function write(req: any) {
+        if (!isValidKey(req.body)) return;
+        exec(req.body);
+      }
+    `;
+    const cfgs = cfgsOf(code);
+    expect([...discoverProtoGuardCallees(cfgs)]).toContain('isValidKey');
+    const { flows } = analyze(
+      code,
+      cfgs.findIndex((c) => c.functionName === 'write'),
+    );
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it('same-file proto name does not exclude a distinct non-proto validator', () => {
+    const code = `
+      function isValidKey(key: string) {
+        return key !== "__proto__" && key !== "constructor";
+      }
+      function write(req: any) {
+        function isValidKey(key: string) {
+          return /^[a-z0-9._-]+$/i.test(key);
+        }
+        if (!isValidKey(req.body)) return;
+        exec(req.body);
+      }
+    `;
+    expect([...discoverProtoGuardCallees(cfgsOf(code))]).not.toContain('isValidKey');
+    const { flows } = analyze(
+      code,
+      cfgsOf(code).findIndex((c) => c.functionName === 'write'),
+    );
+    expect(flows.findings).toHaveLength(0);
   });
 
   it('discovers named function expressions by their outer binding name', () => {
@@ -1186,6 +1255,20 @@ Key"] = function helper(key: string) {
     );
     expect(flows.findings.length).toBeGreaterThanOrEqual(1);
     expect(flows.kills).toHaveLength(0);
+  });
+
+  it('discovers awaited function-expression proto guards by outer binding name', () => {
+    const code = `
+      async function load() {
+        const isValidKey = await (async function helper(key: string) {
+          return key !== "__proto__" && key !== "constructor";
+        });
+        return isValidKey;
+      }
+    `;
+    const cfgs = cfgsOf(code);
+    expect(cfgs.some((c) => c.functionName === 'isValidKey')).toBe(true);
+    expect(cfgs.some((c) => c.functionName === 'helper')).toBe(false);
   });
 
   it('does not treat a __proto__ logger that always returns true as a guard', () => {
