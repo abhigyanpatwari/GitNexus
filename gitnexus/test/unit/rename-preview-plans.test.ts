@@ -12,6 +12,7 @@ import {
   validateRenameResolution,
 } from '../../src/mcp/local/rename/resolution-version.js';
 import { faultOf } from '../../src/core/fault-class.js';
+import { renameFailureFault } from '../../src/mcp/local/rename/rename-plan.js';
 
 describe('immutable rename preview capabilities', () => {
   let root: string;
@@ -260,4 +261,26 @@ describe('immutable rename preview capabilities', () => {
     expect(error).toMatchObject({ code: 'EISDIR' });
     expect(faultOf(error)).toBe('client');
   });
+  // The source set is read first, so only a removal during the version check reaches it.
+  it.each([
+    ['the source', 'client', () => path.join(root, 'a.ts')],
+    ['the repository root', 'server', () => root],
+  ] as const)(
+    'a source missing because %s vanished during apply is a %s fault with the same text',
+    async (_label, expected, removed) => {
+      const token = await save();
+      const source = path.join(root, 'a.ts');
+      const realpath = fs.realpath.bind(fs);
+      vi.spyOn(fs, 'realpath').mockImplementation(async (file, ...rest) => {
+        if (file === source) await fs.rm(removed(), { recursive: true, force: true });
+        return realpath(file, ...rest);
+      });
+      const error = await take(token).catch((e: unknown) => e);
+      expect(error).toMatchObject({
+        code: 'source_changed',
+        message: 'Source contents or target changed after preview: a.ts. Review a fresh preview.',
+      });
+      expect(renameFailureFault(error)).toBe(expected);
+    },
+  );
 });
