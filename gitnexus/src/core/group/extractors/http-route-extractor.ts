@@ -454,6 +454,16 @@ function normalizeConsumerPath(url: string): string | null {
   return `/${segments.join('/')}`.replace(/\/+$/, '') || '/';
 }
 
+/**
+ * Whether a consumer URL that opens with `${…}` requests `routePath` once a
+ * base path stands for that part: `${API_BASE}/orders` for `/api/orders`.
+ */
+function requestsUnderBase(url: string, routePath: string): boolean {
+  if (!url.trim().startsWith('${')) return false;
+  const written = normalizeConsumerPath(url);
+  return written !== null && routePath.endsWith(written);
+}
+
 function contractIdFor(method: string, pathNorm: string): string {
   return `http::${method.toUpperCase()}::${pathNorm}`;
 }
@@ -1201,9 +1211,14 @@ export class HttpRouteExtractor implements ContractExtractor {
       // method. With no upstream method signal here, refuse to guess
       // when candidates are ambiguous — leave `method` at its
       // conservative 'GET' default.
-      const consumerCandidates = detections.filter(
-        (d) => d.role === 'consumer' && normalizeConsumerPath(d.path) === pathNorm,
-      );
+      const consumers = detections.filter((d) => d.role === 'consumer');
+      let consumerCandidates = consumers.filter((d) => normalizeConsumerPath(d.path) === pathNorm);
+      // The ingestion also links a request under the path its base constant
+      // holds: `${API_BASE}/orders` to `/api/orders`. No request of the file is
+      // written with that path, so take the ones whose URL opens with a
+      // substitution and whose path ends the route's.
+      if (consumerCandidates.length === 0)
+        consumerCandidates = consumers.filter((d) => requestsUnderBase(d.path, pathNorm));
       if (consumerCandidates.length === 1) {
         method = consumerCandidates[0].method;
       }

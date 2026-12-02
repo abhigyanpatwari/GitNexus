@@ -5003,6 +5003,61 @@ async def standalone():
       expect(consumers[0].symbolUid).toBe('uid-fn-fetch');
     });
 
+    it('finds the request of an edge linked under a base path', async () => {
+      const dir = path.join(tmpDir, 'graph-consumers-base');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      // The ingestion links `${API_BASE}/orders` to `/api/orders` when the base
+      // holds `/api`: the route path is not the path the request is written with.
+      fs.writeFileSync(
+        path.join(dir, 'src/orders.ts'),
+        `import { API_BASE } from './constants';
+export async function createOrder(body: string) {
+  return fetch(\`\${API_BASE}/orders\`, { method: 'POST', body });
+}
+export async function dropHealth() {
+  return fetch('/health', { method: 'DELETE' });
+}
+`,
+      );
+      const edge = (routePath: string) => ({
+        fileId: 'file-uid-orders',
+        filePath: 'src/orders.ts',
+        routePath,
+        routeId: `route-uid-${routePath}`,
+        fetchReason: 'fetch-url-match',
+      });
+      const mockDbExecutor = async (query: string) => {
+        if (query.includes('HANDLES_ROUTE')) return [];
+        // The edge under the base path, the one as written, and one no request explains.
+        if (query.includes('FETCHES'))
+          return [edge('/api/orders'), edge('/orders'), edge('/api/health')];
+        if (query.includes('UNION ALL') && String(query).includes('filePath'))
+          return [
+            {
+              uid: 'uid-fn-create',
+              name: 'createOrder',
+              filePath: 'src/orders.ts',
+              startLine: 2,
+              endLine: 4,
+              labels: ['Function'],
+            },
+          ];
+        return [];
+      };
+
+      const contracts = await extractor.extract(mockDbExecutor, dir, makeRepo(dir));
+      const graphConsumers = contracts.filter(
+        (c) => c.role === 'consumer' && c.meta.extractionStrategy === 'graph_assisted',
+      );
+
+      expect(graphConsumers.map((c) => [c.contractId, c.symbolName, c.symbolUid]).sort()).toEqual([
+        // `/health` is written out in full: it is not `/api/health` under a base.
+        ['http::GET::/api/health', 'fetch', ''],
+        ['http::POST::/api/orders', 'createOrder', 'uid-fn-create'],
+        ['http::POST::/orders', 'createOrder', 'uid-fn-create'],
+      ]);
+    });
+
     it('supplements graph consumers with source-scan consumers from other files', async () => {
       const dir = path.join(tmpDir, 'graph-source-consumer-union');
       fs.mkdirSync(path.join(dir, 'src/api'), { recursive: true });
