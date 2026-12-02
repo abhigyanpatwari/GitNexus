@@ -68,10 +68,12 @@ describe('writeCommandBanner', () => {
       // The respawned analyze child skips it; other commands are unaffected.
       writeCommandBanner(commandAt(['analyze']), { write, version: '1.6.10' });
       writeCommandBanner(commandAt(['status']), { write, version: '1.6.10' });
+      // The unmarked parent prints it, whatever environment the runner inherited.
+      vi.stubEnv('GITNEXUS_ANALYSIS_SUPERVISED', undefined);
+      writeCommandBanner(commandAt(['analyze']), { write, version: '1.6.10' });
     } finally {
       vi.unstubAllEnvs();
     }
-    writeCommandBanner(commandAt(['analyze']), { write, version: '1.6.10' });
     expect(write.mock.calls).toEqual([
       ['\n  GitNexus Status (1.6.10)\n'],
       ['\n  GitNexus Analyzer (1.6.10)\n'],
