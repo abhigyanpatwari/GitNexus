@@ -472,6 +472,8 @@ export interface RepoMeta {
      */
     includeDotDirs?: string[];
     dirtyPaths?: string[];
+    /** Digest of the input scan's non-managed paths, before hashing or parsing. */
+    scannedPathDigest?: string;
   };
   /**
    * Set when a run finished but the persisted edge count came back far short
