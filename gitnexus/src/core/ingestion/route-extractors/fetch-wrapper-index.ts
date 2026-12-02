@@ -277,17 +277,24 @@ export function buildFetchWrapperIndex(
  * Resolve serialized import facts with the pipeline's existing project resolver.
  * Only providers whose modules link by ECMAScript rules emit re-export facts, so
  * the barrel walk applies ResolveExport; it names no language and consults no
- * provider.
+ * provider. `declarations` are the other exports a caller resolves through
+ * `resolveImport`, each with every name its module exports it under, so two
+ * star exports that reach one of them by different names do not conflict.
  */
 export function resolveFetchWrapperTargets(
   definitions: readonly FetchWrapperDef[],
   calls: readonly FetchWrapperCall[],
   resolveModuleTargets: (fromFile: string, specifier: string) => readonly string[],
   reexports: readonly FetchWrapperReexport[] = [],
+  declarations: readonly { filePath: string; exportedNames: readonly string[] }[] = [],
 ): {
   definitions: FetchWrapperDef[];
   calls: FetchWrapperCall[];
-  /** The module and export name an import reaches through the same barrel walk. */
+  /**
+   * The module and export name an import reaches through the same barrel walk.
+   * The export need not be a wrapper: a name no barrel forwards reaches the
+   * imported module itself, under the name it is imported by.
+   */
   resolveImport(
     fromFile: string,
     specifier: string,
@@ -315,6 +322,12 @@ export function resolveFetchWrapperTargets(
         const existing = declared.get(key);
         declared.set(key, existing === undefined || existing === identity ? identity : `${key}\0`);
       }
+  // The same identity for an export that declares no wrapper.
+  const exported = new Map<string, string>();
+  declarations.forEach((declaration, index) => {
+    for (const name of declaration.exportedNames)
+      exported.set(`${declaration.filePath}\0${name}`, `${declaration.filePath}\0#${index}`);
+  });
   const named = new Map<string, FetchWrapperReexport[]>();
   const stars = new Map<string, FetchWrapperReexport[]>();
   for (const reexport of reexports) {
@@ -361,10 +374,9 @@ export function resolveFetchWrapperTargets(
     // export names of one declaration are one candidate.
     const record = (frame: ExportFrame, target: CalleeTarget | undefined) => {
       if (!target) return;
-      const identity =
-        target.kind === 'resolved-import'
-          ? declared.get(`${target.filePath}\0${target.importedName}`)
-          : undefined;
+      const exportKey =
+        target.kind === 'resolved-import' ? `${target.filePath}\0${target.importedName}` : '';
+      const identity = declared.get(exportKey) ?? exported.get(exportKey);
       const key = identity ?? JSON.stringify(target);
       if (!frame.found.has(key)) frame.found.set(key, target);
     };

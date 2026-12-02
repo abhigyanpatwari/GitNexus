@@ -191,20 +191,49 @@ wrapper. Two export names of one declaration are one binding.
 
 A request URL that opens with one `${name}` followed by a path is also read under
 the path that name holds: `${API_BASE}/users` with `API_BASE = '/api'` requests
-`/api/users`. The name must be a stable binding, a
-constant of the file or an import followed through the same module resolver and
-barrel rules as a wrapper. The path is read from a string, a template or a `+`
-concatenation of such values, from the right side of `||` or `??` when the left
-side is an environment read (`process.env.API_URL || '/api'`), and from a URL on
-a loopback host. After any other left side that is not static, such as
+`/api/users`. The URL as written, where the leading `${…}` is an origin, keeps
+its own link: a proxy that drops the prefix, or a mount the graph does not join,
+serves the request from the route that reading reaches. One request read two
+ways counts once in `fetches:` for each route its readings link.
+
+The name must be a stable binding, a constant of the file or an import followed
+through the same module resolver and barrel rules as a wrapper: a named or
+default `import`, or a destructured `require`. A name bound to a whole module
+(`import * as api`, `const api = require('./api')`) is not followed, for a base
+as for a wrapper. An `export` inside a TypeScript namespace exports a member of
+that namespace, not of the module.
+
+The path is read from a string, a template or a `+` concatenation of such
+values, from digits (a port), and from a URL on a loopback host with the `http`
+or `https` scheme. The right side of `||` or `??` is read when the left side is
+an environment read, `process.env.API_URL || '/api'` or `import.meta.env.X`,
+through a `process` the file does not bind and in a file that assigns no
+environment variable; `import.meta.env.BASE_URL`, which Vite always sets, is not
+one. After any other left side that is not static, such as
 `config.api ?? '/api'`, the value is declined: that operand may hold another
-path. A leading part that is not static stands for an origin, as the
-leading `${…}` of a request URL does; an imported binding never does, because it
-may carry a path itself. The URL as written, where the leading `${…}` is an
-origin, keeps its own link: a proxy that drops the prefix, or a mount the graph
-does not join, serves the request from the route that reading reaches. A
-reassigned binding, a parameter, a member such as `config.api`, a conditional
-and a named host (`https://api.example.com/v1`) give no base path. See the
+path.
+
+A leading part that is not static stands for an origin, as the leading `${…}`
+of a request URL does, when it shows nothing of the file: `location.origin`, an
+environment read, a parameter without a default, a call on those. A part that
+names a binding of the file whose value is not given in one place (an import, a
+binding assigned again or read before it is initialized, a destructured one, a
+function, a parameter with a default), or that holds a string with a slash
+(`ROOT.replace(/\/$/, '')`, `flag ? '/v1' : '/v2'`), may carry a path this
+reading does not follow, so the value is declined. A path that ends with a
+slash is declined, and so is a `.` or `..` segment, in the base and in the URL
+after it: joined, the text is not the path a route is matched on. A reassigned
+binding, a member such as `config.api`, a conditional and a named host
+(`https://api.example.com/v1`) give no base path.
+
+A CommonJS module exports a base through `module.exports = { … }`,
+`module.exports.name = …` and `exports.name = …`, read as the module body runs:
+a replacement of `module.exports` discards what was assigned before it and
+detaches `exports`, and the last assignment of a name holds. That reading gives
+nothing when the file names `module` or `exports` in any other way (an
+assignment in a function or a branch, `exports[key] = …`,
+`Object.assign(module.exports, …)`), or when the exported object has a spread, a
+computed key or a method. See the
 [base path cases](../../gitnexus/test/unit/fetch-url-base.test.ts) and the
 [pipeline test](../../gitnexus/test/integration/fetch-url-base-pipeline.test.ts).
 

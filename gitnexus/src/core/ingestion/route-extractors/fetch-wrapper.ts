@@ -9,6 +9,8 @@ import {
   type FetchUrlExpression,
 } from './fetch-url-expression.js';
 import {
+  createCommonJsExports,
+  isEnvironmentObject,
   readUrlBasePath,
   urlBaseName,
   type FetchUrlBase,
@@ -119,6 +121,14 @@ const CARRYING_TYPES: ReadonlySet<string> = new Set([
   'binary_expression',
 ]);
 const NO_BINDINGS: ReadonlySet<string> = new Set();
+/** The ancestors of an assignment that runs once, as the module body does. */
+const MODULE_BODY_TYPES: ReadonlySet<string> = new Set([
+  'program',
+  'expression_statement',
+  'assignment_expression',
+  'parenthesized_expression',
+  'sequence_expression',
+]);
 const SKIPPED_TYPES: ReadonlySet<string> = new Set([
   'comment',
   'type_annotation',
@@ -192,11 +202,20 @@ export function createFetchWrapperContext(
   const bindings = createLexicalBindings(parsedFile, lineOffset, tree.rootNode);
   const filePath = parsedFile.filePath;
   const imports = new Map<string, CalleeTarget>();
+  // `import * as api` and `const api = require('./api')`: the module, not one of its exports.
+  const moduleImports = new Set<string>();
   for (const imported of parsedFile.parsedImports) {
-    // `export { x } from` declares no local binding; reexports() reads it directly.
-    if (!('localName' in imported) || !('importedName' in imported) || imported.kind === 'reexport')
+    // `export { x } from` and `export * as x from` declare no local binding;
+    // reexports() reads the first directly.
+    if (
+      !('localName' in imported) ||
+      !('importedName' in imported) ||
+      imported.kind === 'reexport' ||
+      ('exportsOnly' in imported && imported.exportsOnly)
+    )
       continue;
     const id = importBindingKey(parsedFile, imported);
+    if (imported.kind === 'namespace') moduleImports.add(id);
     const target: CalleeTarget =
       'typeOnly' in imported && imported.typeOnly
         ? { kind: 'blocked' }
@@ -351,12 +370,20 @@ export function createFetchWrapperContext(
       if (id) aliases.add(id);
     }
   };
-  const exported = (local: Node, name: string) => {
+  // `binding\0name` for each name an `export` statement gives a binding of the
+  // module scope. An `export` inside a TypeScript namespace exports a member of
+  // that namespace, not of the module.
+  const declaredExports = new Set<string>();
+  const namespaceExports = new Set<string>();
+  const exported = (local: Node, name: string, declared = true) => {
     const id = stableBinding(local, false);
     if (!id) return;
     let names = exports.get(id);
     if (!names) exports.set(id, (names = new Set()));
     names.add(name);
+    if (!declared) return;
+    const ofModule = id === bindingKey(parsedFile.moduleScope, local.text);
+    (ofModule ? declaredExports : namespaceExports).add(`${id}\0${name}`);
   };
   // Values exported inline by CommonJS assignments; resolved to callables after the walk.
   const exportedValues: { value: Node; name: string }[] = [];
@@ -365,17 +392,30 @@ export function createFetchWrapperContext(
   const exportValue = (value: Node | null, name: string) => {
     const node = unwrap(value);
     if (node?.type === 'identifier' || node?.type === 'shorthand_property_identifier')
-      exported(node, name);
+      exported(node, name, false);
     else if (node) exportedValues.push({ value: node, name });
+  };
+  // The same assignments under the stricter reading a URL base needs.
+  const commonJs = createCommonJsExports();
+  let commonJsNamed = 0;
+  // `process.env.API_URL = …`: the file gives an environment variable a value,
+  // so a default written after one is no longer what an unconfigured run holds.
+  let environmentWritten = false;
+  const environmentWrite = (target: Node | null) => {
+    if (target?.type !== 'member_expression' && target?.type !== 'subscript_expression') return;
+    if (isEnvironmentObject(target.childForFieldName('object'), () => undefined))
+      environmentWritten = true;
   };
   // `module.exports = …`, `module.exports.name = …` and `exports.name = …`.
   const commonJsExport = (left: Node | null, right: Node | null) => {
     if (left?.type !== 'member_expression') return;
+    const inModuleBody = () => frames.every((frame) => MODULE_BODY_TYPES.has(frame.type));
     if (isModuleExports(bindings, left)) {
+      if (inModuleBody()) commonJs.replace(right);
       const value = unwrap(right);
       if (value?.type !== 'object') return exportValue(value, 'default');
       for (const member of value.namedChildren) {
-        if (member.type === 'shorthand_property_identifier') exported(member, member.text);
+        if (member.type === 'shorthand_property_identifier') exported(member, member.text, false);
         else if (member.type === 'pair') {
           const key = member.childForFieldName('key');
           const name =
@@ -391,11 +431,11 @@ export function createFetchWrapperContext(
     }
     const object = left.childForFieldName('object');
     const property = left.childForFieldName('property');
-    if (
-      property?.type === 'property_identifier' &&
-      (isCommonJsGlobal(bindings, object, 'exports') || isModuleExports(bindings, object))
-    )
+    const alias = isCommonJsGlobal(bindings, object, 'exports');
+    if (property?.type === 'property_identifier' && (alias || isModuleExports(bindings, object))) {
+      if (inModuleBody()) commonJs.set(property.text, right, alias);
       exportValue(right, property.text);
+    }
   };
   // The binding a callable or class value is stored into. Ancestors that only
   // wrap the value (`(fn)`, `fn as T`, `await fn`) are climbed first.
@@ -473,9 +513,11 @@ export function createFetchWrapperContext(
     const deferred =
       parent.deferred || (parent.children === 'field' && !parent.isStatic && !evaluated);
     if (type === 'identifier' || type === 'shorthand_property_identifier') {
+      const text = cursor.nodeText;
+      if (text === 'module' || text === 'exports') commonJsNamed++;
       if (!declarations.has(cursor.startIndex))
         references.push({
-          text: cursor.nodeText,
+          text,
           start: cursor.startIndex,
           end: cursor.endIndex,
           region: active,
@@ -558,10 +600,12 @@ export function createFetchWrapperContext(
     else if (type === 'catch_clause') markPattern(node.childForFieldName('parameter'));
     else if (type === 'assignment_expression') {
       invalidate(node.childForFieldName('left'));
+      environmentWrite(node.childForFieldName('left'));
       commonJsExport(node.childForFieldName('left'), node.childForFieldName('right'));
-    } else if (type === 'augmented_assignment_expression')
+    } else if (type === 'augmented_assignment_expression') {
       invalidate(node.childForFieldName('left'));
-    else if (type === 'update_expression') invalidate(node.childForFieldName('argument'));
+      environmentWrite(node.childForFieldName('left'));
+    } else if (type === 'update_expression') invalidate(node.childForFieldName('argument'));
     else if (type === 'for_in_statement') {
       const left = node.childForFieldName('left');
       if (node.childForFieldName('kind')) markPattern(left);
@@ -915,24 +959,38 @@ export function createFetchWrapperContext(
   };
   const baseBinding = (name: Node): UrlBaseBinding => {
     const key = stableBinding(name);
-    if (!key) return undefined;
+    // A binding of the file that is not initialized where it is read, or that
+    // two declarations claim, holds a value this reading cannot name.
+    if (!key) return bindings.bindingId(name, name.text, false) ? 'opaque' : undefined;
     if (imports.has(key) || invalid.has(key)) return 'opaque';
     const value = bindingValues.get(key);
-    return value ? { id: key, value } : undefined;
+    if (value) return { id: key, value };
+    // The caller gives a parameter. Any other binding without a value to read
+    // (a destructured one, a function, a class, a parameter with a default)
+    // belongs to the file, which may give it a path.
+    return parameters.has(key) && !initialized.has(key) ? 'parameter' : 'opaque';
   };
   // One base serves every request of its file: read its initializer once.
   const basePaths = new Map<string, string | undefined>();
   const basePath = (id: string): string | undefined => {
     if (basePaths.has(id)) return basePaths.get(id);
-    const path = readUrlBasePath(bindingValues.get(id), baseBinding);
+    const path = readUrlBasePath(bindingValues.get(id), baseBinding, environmentWritten);
     basePaths.set(id, path);
     return path;
   };
-  // `export default '/api'`: a base that no binding of the file names.
-  let defaultPath: { path: string | undefined } | undefined;
-  const defaultBasePath = (): string | undefined => {
-    defaultPath ??= { path: defaultValue && readUrlBasePath(defaultValue, baseBinding) };
-    return defaultPath.path;
+  // Bases exported as a value, not through an `export` of their binding:
+  // `export default '/api'`, `module.exports = { API: '/api' }`, `exports.API = ROOT`.
+  let valueExports: { name: string; path: string }[] | undefined;
+  const exportedBasePaths = (): { name: string; path: string }[] => {
+    if (valueExports) return valueExports;
+    valueExports = [];
+    const values = commonJs.values(commonJsNamed);
+    if (defaultValue) values.push({ name: 'default', value: defaultValue });
+    for (const { name, value } of values) {
+      const path = readUrlBasePath(value, baseBinding, environmentWritten);
+      if (path !== undefined) valueExports.push({ name, path });
+    }
+    return valueExports;
   };
   // A request in an instance-field initializer runs at construction, after
   // the module body, where a base declared later is already initialized.
@@ -945,7 +1003,9 @@ export function createFetchWrapperContext(
     if (!name || !url) return undefined;
     const id =
       stableBinding(name) ?? (deferredRequest(url) ? stableBinding(name, false) : undefined);
-    if (!id || invalid.has(id)) return undefined;
+    // A module is not a string. What a whole-module `require` returns is not
+    // followed, for a base as for a wrapper.
+    if (!id || invalid.has(id) || moduleImports.has(id)) return undefined;
     const target = imports.get(id);
     if (target)
       return target.kind === 'import'
@@ -953,6 +1013,42 @@ export function createFetchWrapperContext(
         : undefined;
     const path = basePath(id);
     return path === undefined ? undefined : { kind: 'path', path };
+  };
+  // What one exported name of a binding is to a barrel: nothing for a member
+  // of a namespace, which is no export of the module; the forward of an
+  // imported binding (`import { x } from './y'; export { x };`, or
+  // `module.exports = { x }` with `x` required from another module, by each
+  // assignment of the name as for a wrapper); or a local export, where the
+  // walk ends.
+  const exportRecord = (id: string, exportedName: string): FetchWrapperReexport | undefined => {
+    if (namespaceExports.has(`${id}\0${exportedName}`)) return undefined;
+    const target = imports.get(id);
+    return target?.kind === 'import'
+      ? {
+          filePath,
+          exportedName,
+          from: { specifier: target.specifier, importedName: target.importedName },
+        }
+      : { filePath, exportedName };
+  };
+  // The exports the module declares itself: each name a binding is exported
+  // under, then each exported value that holds a base, a local export too.
+  const ownExports = (): FetchWrapperReexport[] => {
+    const result: FetchWrapperReexport[] = [];
+    const local = new Set<string>();
+    for (const [id, names] of exports)
+      for (const exportedName of names) {
+        const record = exportRecord(id, exportedName);
+        if (!record) continue;
+        if (!record.from) local.add(exportedName);
+        result.push(record);
+      }
+    for (const { name } of exportedBasePaths()) {
+      if (local.has(name)) continue;
+      local.add(name);
+      result.push({ filePath, exportedName: name });
+    }
+    return result;
   };
   return {
     bindings,
@@ -962,11 +1058,12 @@ export function createFetchWrapperContext(
       const result: FetchUrlConstant[] = [];
       for (const [id, names] of exports) {
         if (invalid.has(id) || imports.has(id)) continue;
-        const path = basePath(id);
-        if (path !== undefined) result.push({ filePath, exportedNames: [...names], path });
+        const exportedNames = [...names].filter((name) => declaredExports.has(`${id}\0${name}`));
+        const path = exportedNames.length > 0 ? basePath(id) : undefined;
+        if (path !== undefined) result.push({ filePath, exportedNames, path });
       }
-      const inline = defaultBasePath();
-      if (inline !== undefined) result.push({ filePath, exportedNames: ['default'], path: inline });
+      for (const { name, path } of exportedBasePaths())
+        result.push({ filePath, exportedNames: [name], path });
       return result;
     },
     reexports: () => {
@@ -986,23 +1083,7 @@ export function createFetchWrapperContext(
             from: { specifier: imported.targetRaw, importedName: '*' },
           });
       }
-      // A default value that holds a base is a local export a barrel may forward.
-      if (defaultBasePath() !== undefined) result.push({ filePath, exportedName: 'default' });
-      for (const [id, names] of exports) {
-        const target = imports.get(id);
-        for (const exportedName of names)
-          result.push(
-            // `import { x } from './y'; export { x };` forwards the imported binding.
-            target?.kind === 'import'
-              ? {
-                  filePath,
-                  exportedName,
-                  from: { specifier: target.specifier, importedName: target.importedName },
-                }
-              : { filePath, exportedName },
-          );
-      }
-      return result;
+      return result.concat(ownExports());
     },
     calls: () => {
       const calls: FetchWrapperCall[] = [];

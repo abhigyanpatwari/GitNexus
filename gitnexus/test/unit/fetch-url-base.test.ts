@@ -69,10 +69,95 @@ for (const [name, grammar, provider, filePath] of grammars) {
     it.each([
       { label: 'a path', declaration: `const API = '/api';`, expected: '/api' },
       { label: 'a nested path', declaration: `const API = "/api/v1";`, expected: '/api/v1' },
-      { label: 'a trailing slash', declaration: `const API = '/api/';`, expected: '/api' },
       {
-        label: 'several trailing slashes',
-        declaration: `const API = '/api///';`,
+        label: 'a part that ends with a slash',
+        declaration: "const ROOT = '/api/';\nconst API = `${ROOT}v1`;",
+        expected: '/api/v1',
+      },
+      {
+        label: 'a port written as a number',
+        declaration: 'const PORT = 3001;\nconst API = `http://localhost:${PORT}/api`;',
+        expected: '/api',
+      },
+      {
+        label: 'a call of a global',
+        declaration: `const API = getOrigin() + '/api';`,
+        expected: '/api',
+      },
+      {
+        label: 'a call given a key',
+        declaration: "const API = `${readEnv('API_HOST')}/api`;",
+        expected: '/api',
+      },
+      {
+        label: 'a conditional between globals',
+        declaration:
+          "const API = (typeof window === 'undefined' ? '' : window.location.origin) + '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'a keyed member of an environment alias',
+        declaration: "const env = process.env;\nconst API = `${env['HOST']}/api`;",
+        expected: '/api',
+      },
+      {
+        label: 'a nested member of an alias',
+        declaration: 'const settings = window.settings;\nconst API = `${settings.api.origin}/api`;',
+        expected: '/api',
+      },
+      {
+        label: 'an element of an alias',
+        declaration: 'const hosts = window.hosts;\nconst API = `${hosts[0]}/api`;',
+        expected: '/api',
+      },
+      {
+        label: 'a Vite variable that ends in BASE_URL',
+        declaration: "const API = import.meta.env.VITE_BASE_URL || '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'an https loopback URL',
+        declaration: "const API = 'https://localhost:3443/api';",
+        expected: '/api',
+      },
+      {
+        label: 'a member of a URL of this module',
+        declaration: 'const API = `${new URL(import.meta.url).origin}/api`;',
+        expected: '/api',
+      },
+      {
+        label: 'a member of a new URL',
+        declaration: 'const API = `${new URL(location.href).origin}/api`;',
+        expected: '/api',
+      },
+      {
+        label: 'a guarded global',
+        declaration: "const API = (window.config && window.config.origin) + '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'an environment read beside another write',
+        declaration: "config.ready = true;\nconst API = process.env.API_URL || '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'an environment read on several lines',
+        declaration: "const API = process\n  .env\n  .API_URL || '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'an environment read with spaces',
+        declaration: "const API = process . env . API_URL || '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'an optional environment read',
+        declaration: "const API = process?.env?.API_URL ?? '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'BASE_URL of the process environment',
+        declaration: "const API = process.env.BASE_URL || '/api';",
         expected: '/api',
       },
       {
@@ -122,7 +207,7 @@ for (const [name, grammar, provider, filePath] of grammars) {
       },
       {
         label: 'a loopback address',
-        declaration: `const API = 'http://127.0.0.1:8080/api/v1/';`,
+        declaration: `const API = 'http://127.0.0.1:8080/api/v1';`,
         expected: '/api/v1',
       },
       {
@@ -190,6 +275,36 @@ for (const [name, grammar, provider, filePath] of grammars) {
         declaration: `const API = 'HTTP://LOCALHOST:3001/api';`,
         expected: '/api',
       },
+      {
+        label: 'a segment that starts with a dot',
+        declaration: `const API = '/.well-known/api';`,
+        expected: '/.well-known/api',
+      },
+      {
+        label: 'dots inside a segment',
+        declaration: `const API = '/api/v1.2';`,
+        expected: '/api/v1.2',
+      },
+      {
+        label: 'a segment of three dots',
+        declaration: `const API = '/api/...';`,
+        expected: '/api/...',
+      },
+      {
+        label: 'a member of a call result',
+        declaration: 'const config = loadConfig();\nconst API = `${config.host}/api`;',
+        expected: '/api',
+      },
+      {
+        label: 'a member of an environment alias',
+        declaration: 'const env = process.env;\nconst API = `${env.HOST}/api`;',
+        expected: '/api',
+      },
+      {
+        label: 'an element of a global',
+        declaration: 'const API = `${window.hosts[0]}/api`;',
+        expected: '/api',
+      },
       { label: 'a let never assigned again', declaration: `let API = '/api';`, expected: '/api' },
       { label: 'a var never assigned again', declaration: `var API = '/api';`, expected: '/api' },
     ])('reads $label', ({ declaration, expected }) => {
@@ -242,15 +357,15 @@ for (const [name, grammar, provider, filePath] of grammars) {
       { label: 'a default after a call', declaration: `const API = getBase() || '/api';` },
       { label: 'a default after a global name', declaration: `const API = apiBase || '/api';` },
       {
-        label: 'a default after a call on the environment',
+        label: 'a default after a trimmed read',
         declaration: `const API = process.env.API_URL.trim() || '/api';`,
       },
       {
-        label: 'a default after an environment read and a call',
+        label: 'a default after a read, then a call',
         declaration: `const API = process.env.API_URL || getBase() || '/api';`,
       },
       {
-        label: 'a default after arithmetic on the environment',
+        label: 'a default after arithmetic on reads',
         declaration: `const API = (process.env.A - process.env.B) || '/api';`,
       },
       {
@@ -269,6 +384,184 @@ for (const [name, grammar, provider, filePath] of grammars) {
       { label: 'constants that name each other', declaration: `const A = API;\nconst API = A;` },
       { label: 'vars that name each other', declaration: `var A = API;\nvar API = A;` },
       { label: 'an empty string before ??', declaration: `const API = '' ?? '/api';` },
+      {
+        label: 'a member of a namespace import',
+        declaration: "import * as root from './root';\nconst API = `${root.ROOT}/v1`;",
+      },
+      {
+        label: 'a member of a default import',
+        declaration: "import config from './config';\nconst API = `${config.api}/v1`;",
+      },
+      {
+        label: 'a member of a required module',
+        declaration: "const root = require('./root');\nconst API = root.ROOT + '/v1';",
+      },
+      {
+        label: 'a member of an object of the file',
+        declaration: "const config = { api: '/api' };\nconst API = `${config.api}/v1`;",
+      },
+      {
+        label: 'an element of an array of the file',
+        declaration: "const roots = ['/api'];\nconst API = `${roots[0]}/v1`;",
+      },
+      {
+        label: 'a member of an object literal',
+        declaration: "const API = `${{ api: '/api' }.api}/v1`;",
+      },
+      {
+        label: 'a member through an alias',
+        declaration:
+          "import * as root from './root';\nconst alias = root;\nconst API = `${alias.ROOT}/v1`;",
+      },
+      {
+        label: 'a member of a member of an import',
+        declaration: "import config from './config';\nconst API = `${config.api.root}/v1`;",
+      },
+      {
+        label: 'a member of a binding assigned again',
+        declaration: 'let config = load();\nconfig = other();\nconst API = `${config.host}/v1`;',
+      },
+      {
+        label: 'a part read before it is initialized',
+        declaration: "const API = `${ROOT}/v1`;\nconst ROOT = '/api';",
+      },
+      {
+        label: 'aliases that name each other',
+        declaration: 'var a = b;\nvar b = a;\nconst API = `${a.host}/v1`;',
+      },
+      { label: 'a slash that ends the path', declaration: `const API = '/api/';` },
+      { label: 'slashes that end the path', declaration: `const API = '/api///';` },
+      {
+        label: 'a loopback URL that ends with a slash',
+        declaration: `const API = 'http://127.0.0.1:8080/api/v1/';`,
+      },
+      {
+        label: 'a call on a path of the file',
+        declaration:
+          "const ROOT = (process.env.API_URL || '/api').replace(/\\/+$/, '');\nconst API = `${ROOT}/v2`;",
+      },
+      {
+        label: 'a conditional between two paths',
+        declaration: "const API = (isAdmin ? '/admin' : '/public') + '/api';",
+      },
+      {
+        label: 'a path behind &&',
+        declaration: "const API = (flag && '/admin') + '/api';",
+      },
+      {
+        label: 'a call given an import',
+        declaration: "import { ROOT } from './root';\nconst API = `${String(ROOT)}/v2`;",
+      },
+      {
+        label: 'a method of an import',
+        declaration: "import { ROOT } from './root';\nconst API = ROOT.replace(/x/, '') + '/v2';",
+      },
+      {
+        label: 'a conditional on an import',
+        declaration: "import { ROOT } from './root';\nconst API = (ROOT ? ROOT : '') + '/v2';",
+      },
+      {
+        label: 'a method of a binding assigned again',
+        declaration: "let ROOT = '/api';\nROOT = '/v3';\nconst API = ROOT.trim() + '/v2';",
+      },
+      {
+        label: 'a call of a function of the file',
+        declaration: "function root() { return '/api'; }\nconst API = `${root()}/v2`;",
+      },
+      {
+        label: 'a destructured part',
+        declaration: 'const { ROOT } = config;\nconst API = `${ROOT}/v2`;',
+      },
+      { label: 'a joined array', declaration: "const API = ['/api', 'v1'].join('/') + '/v2';" },
+      {
+        label: 'a template inside a call',
+        declaration: "const V = 'v1';\nconst API = String(`${V}`) + '/v2';",
+      },
+      {
+        label: 'a number before a path',
+        declaration: "const VERSION = 2;\nconst API = VERSION + '/api';",
+      },
+      { label: 'a number that is not digits', declaration: "const API = '/api/v' + 1.0;" },
+      {
+        label: 'a part that is not static after the path',
+        declaration: 'const API = `${location.origin}/api${suffix}`;',
+      },
+      {
+        label: 'a member of a required package',
+        declaration: "const API = require('api-config').root + '/v1';",
+      },
+      {
+        label: 'a member of a dynamic import',
+        declaration: "const API = (await import('api-config')).root + '/v1';",
+      },
+      {
+        label: 'a part that is a required package',
+        declaration: "const ROOT = require('api-config');\nconst API = `${ROOT}/v1`;",
+      },
+      {
+        label: 'an env member of another object',
+        declaration: "const API = config.env.API_URL || '/api';",
+      },
+      {
+        label: 'a member of process that is not env',
+        declaration: "const API = process.argv.API_URL || '/api';",
+      },
+      {
+        label: 'a template path inside a call',
+        declaration: "const API = normalize(`/api`) + '/v2';",
+      },
+      {
+        label: 'a call given an import by shorthand',
+        declaration: "import { ROOT } from './root';\nconst API = build({ ROOT }) + '/v2';",
+      },
+      {
+        label: 'a member of this',
+        declaration: 'const API = `${this.root}/v2`;',
+      },
+      {
+        label: 'a process the file declares',
+        declaration:
+          "const process = { env: { API_URL: '/v2' } };\nconst API = process.env.API_URL || '/api';",
+      },
+      {
+        label: 'an environment variable the file sets',
+        declaration: "process.env.API_URL = '/v2';\nconst API = process.env.API_URL || '/api';",
+      },
+      {
+        label: 'an environment variable given a default',
+        declaration:
+          "process.env['API_URL'] ??= '/v2';\nconst API = process.env.API_URL ?? '/api';",
+      },
+      {
+        label: 'the base URL Vite sets',
+        declaration: "const API = import.meta.env.BASE_URL || '/api';",
+      },
+      {
+        label: 'the base URL Vite sets, by its key',
+        declaration: "const API = import.meta.env['BASE_URL'] || '/api';",
+      },
+      { label: 'a WebSocket URL', declaration: "const API = 'ws://localhost:3001/api';" },
+      { label: 'a database URL', declaration: "const API = 'mongodb://localhost:27017/app';" },
+      { label: 'a file URL', declaration: "const API = 'file://localhost/srv';" },
+      {
+        label: 'text before a URL',
+        declaration: "const API = 'v1' + 'http://localhost:3001/api';",
+      },
+      { label: 'a parent segment', declaration: `const API = '/api/../admin';` },
+      { label: 'a parent segment that ends the path', declaration: `const API = '/api/v1/..';` },
+      { label: 'a parent segment before a slash', declaration: `const API = '/api/v1/../';` },
+      { label: 'a current segment', declaration: `const API = '/api/./v1';` },
+      { label: 'an encoded parent segment', declaration: `const API = '/api/%2e%2E/admin';` },
+      { label: 'a half-encoded parent segment', declaration: `const API = '/api/.%2e/admin';` },
+      { label: 'an encoded current segment', declaration: `const API = '/%2E/api';` },
+      {
+        label: 'a parent segment after a host',
+        declaration: `const API = 'http://localhost:3000/api/../admin';`,
+      },
+      {
+        label: 'a parent segment joined from parts',
+        declaration: `const ROOT = '/api/..';\nconst API = ROOT + '/admin';`,
+      },
     ])('declines $label', ({ declaration }) => {
       expect(baseOf(`${declaration}\n${use}`)).toBeUndefined();
     });
@@ -291,6 +584,28 @@ for (const [name, grammar, provider, filePath] of grammars) {
     it('reads the base from a comment-wrapped or parenthesized name', () => {
       expect(baseOf("const API = '/api';\nrequest(`${(API)}/users`);")).toEqual(path('/api'));
       expect(baseOf("const API = '/api';\nrequest(`${ API }/users`);")).toEqual(path('/api'));
+      expect(baseOf("const API = '/api';\nrequest(`${/* base */ API}/users`);")).toEqual(
+        path('/api'),
+      );
+    });
+
+    it('declines a part given by a parameter that has a default, or named process', () => {
+      expect(
+        baseOf(
+          "function load(base = '/api') { const API = `${base}/v2`; return request(`${API}/users`); }",
+        ),
+      ).toBeUndefined();
+      expect(
+        baseOf(
+          "function load(process) { const API = process.env.API_URL || '/api'; return request(`${API}/users`); }",
+        ),
+      ).toBeUndefined();
+      // `new.target` is the other meta property: its `env` is no environment.
+      expect(
+        baseOf(
+          "function Load() { const API = new.target.env.API_URL || '/api'; return request(`${API}/users`); }",
+        ),
+      ).toBeUndefined();
     });
 
     it('takes a parameter that opens the value for an origin', () => {
@@ -299,6 +614,23 @@ for (const [name, grammar, provider, filePath] of grammars) {
           'function load(host) { const API = `${host}/api`; return request(`${API}/users`); }',
         ),
       ).toEqual(path('/api'));
+      expect(
+        baseOf(
+          'function load(config) { const API = `${config.host}/api`; return request(`${API}/users`); }',
+        ),
+      ).toEqual(path('/api'));
+      expect(
+        baseOf(
+          'function load(options) { const API = `${options.getHost()}/api`; return request(`${API}/users`); }',
+        ),
+      ).toEqual(path('/api'));
+    });
+
+    it('reads a constant beside an `export * as` of the same name', () => {
+      // The export names a module for importers and declares no binding here.
+      expect(baseOf(`export * as API from './other';\nconst API = '/api';\n${use}`)).toEqual(
+        path('/api'),
+      );
     });
 
     it('reads a base declared after the function that uses it', () => {
@@ -400,6 +732,24 @@ for (const [name, grammar, provider, filePath] of grammars) {
       ).toBeUndefined();
     });
 
+    it('declines a name bound to a whole module', () => {
+      expect(baseOf(`import * as API from './constants';\n${use}`)).toBeUndefined();
+      // What `require` returns is the module's `module.exports`, which is not followed.
+      expect(baseOf(`const API = require('./constants');\n${use}`)).toBeUndefined();
+    });
+
+    it('names the export a destructured require binds', () => {
+      const imported = (importedName: string): FetchUrlBase => ({
+        kind: 'import',
+        specifier: './constants',
+        importedName,
+      });
+      expect(baseOf(`const { API } = require('./constants');\n${use}`)).toEqual(imported('API'));
+      expect(baseOf(`const { BASE: API } = require('./constants');\n${use}`)).toEqual(
+        imported('BASE'),
+      );
+    });
+
     it('does not take an imported binding for an origin inside a base', () => {
       const source = "import { ROOT } from './root';\nexport const API = `${ROOT}/v1`;\n" + use;
       expect(baseOf(source)).toBeUndefined();
@@ -452,6 +802,212 @@ for (const [name, grammar, provider, filePath] of grammars) {
       expect(ctx.reexports()).toEqual([]);
     });
 
+    it.each([
+      {
+        label: 'an exported object',
+        source: `module.exports = { API: '/api', 'ROOT': "/root" };`,
+        expected: ['API /api', 'ROOT /root'],
+      },
+      {
+        label: 'a binding of the file',
+        source: `const API = '/api';\nmodule.exports = { API, BASE: API };\nexports.V1 = API;`,
+        expected: ['API /api', 'BASE /api'],
+      },
+      {
+        label: 'a member of module.exports',
+        source: `module.exports.API = process.env.API_URL || '/api';`,
+        expected: ['API /api'],
+      },
+      {
+        label: 'a member of exports',
+        source: `const ROOT = '/api';\nexports.API = ROOT + '/v1';`,
+        expected: ['API /api/v1'],
+      },
+      {
+        label: 'a whole-module value',
+        source: `module.exports = '/api';`,
+        expected: ['default /api'],
+      },
+      {
+        label: 'a parenthesized object',
+        source: `module.exports = ({ API: '/api' });`,
+        expected: ['API /api'],
+      },
+      {
+        label: 'members added after the object',
+        source: `module.exports = { API: '/api' };\nmodule.exports.V2 = '/v2';`,
+        expected: ['API /api', 'V2 /v2'],
+      },
+      {
+        label: 'the object that replaces members',
+        source: `module.exports.API = '/api';\nmodule.exports = { V2: '/v2' };`,
+        expected: ['V2 /v2'],
+      },
+      {
+        label: 'the object, not a later alias write',
+        source: `module.exports = { API: '/api' };\nexports.API = '/v2';`,
+        expected: ['API /api'],
+      },
+      {
+        label: 'the object, not an earlier alias write',
+        source: `exports.API = '/v2';\nmodule.exports = { API: '/api' };`,
+        expected: ['API /api'],
+      },
+      {
+        label: 'the inner of a chained assignment',
+        source: `exports.a = exports.b = '/api';`,
+        expected: ['b /api'],
+      },
+      {
+        label: 'exports beside an export statement',
+        source: `export const API = '/api';\nexports.V2 = '/v2';`,
+        expected: ['API /api', 'V2 /v2'],
+      },
+      {
+        label: 'the last assignment of a name',
+        source: `exports.API = '/api';\nexports.API = '/v2';`,
+        expected: ['API /v2'],
+      },
+      {
+        label: 'the last of the two forms',
+        source: `exports.API = '/api';\nmodule.exports.API = '/v2';\nexports.V1 = '/v1';`,
+        expected: ['API /v2', 'V1 /v1'],
+      },
+      {
+        label: 'the last of two equal keys',
+        source: `module.exports = { API: '/api', API: '/v2' };`,
+        expected: ['API /v2'],
+      },
+      {
+        label: 'the last replacement',
+        source: `module.exports = { API: '/api', ...rest };\nmodule.exports = { V2: '/v2' };`,
+        expected: ['V2 /v2'],
+      },
+      {
+        label: 'a parenthesized assignment',
+        source: `(module.exports.API = '/api');`,
+        expected: ['API /api'],
+      },
+      {
+        label: 'assignments in a sequence',
+        source: `exports.API = '/api', exports.V2 = '/v2';`,
+        expected: ['API /api', 'V2 /v2'],
+      },
+      {
+        label: 'an empty key beside a name',
+        source: `module.exports = { '': '/empty', API: '/api' };`,
+        expected: [' /empty', 'API /api'],
+      },
+      {
+        label: 'a comment among the members',
+        source: `module.exports = { /* base */ API: '/api' };`,
+        expected: ['API /api'],
+      },
+    ])('lists the CommonJS bases of $label', ({ source, expected }) => {
+      const { context: ctx } = context(source);
+      const constants = ctx.urlConstants();
+      expect(
+        constants.map((constant) => `${constant.exportedNames.join(',')} ${constant.path}`).sort(),
+      ).toEqual(expected);
+      // Each is a local export, where the walk of a barrel ends.
+      for (const constant of constants)
+        for (const exportedName of constant.exportedNames)
+          expect(ctx.reexports().filter((entry) => entry.exportedName === exportedName)).toEqual([
+            { filePath, exportedName },
+          ]);
+    });
+
+    it.each([
+      {
+        label: 'a name assigned a call later',
+        source: `exports.API = '/api';\nexports.API = compute();`,
+      },
+      {
+        label: 'a binding export assigned again',
+        source: `const API = '/api';\nexports.API = API;\nexports.API = other;`,
+      },
+      { label: 'an assignment in a branch', source: `if (flag) exports.API = '/api';` },
+      {
+        label: 'an assignment in a function',
+        source: `function setup() { exports.API = '/api'; }`,
+      },
+      { label: 'an assignment in a condition', source: `flag && (exports.API = '/api');` },
+      {
+        label: 'an assignment in a declaration',
+        source: `const API = (exports.API = '/api');`,
+      },
+      {
+        label: 'a replacement that drops the name',
+        source: `module.exports = { API: '/api' };\nmodule.exports = {};`,
+      },
+      {
+        label: 'a replacement by a spread',
+        source: `module.exports = { API: '/api' };\nmodule.exports = { ...rest };`,
+      },
+      { label: 'a spread member', source: `module.exports = { API: '/api', ...rest };` },
+      { label: 'a computed key', source: `module.exports = { API: '/api', [key]: '/v2' };` },
+      { label: 'a method of the same name', source: `module.exports = { API: '/api', API() {} };` },
+      { label: 'an escaped key', source: `module.exports = { 'A\\x50I': '/api' };` },
+      { label: 'a key that is only an escape', source: `module.exports = { '\\x41': '/api' };` },
+      {
+        label: 'a replacement in a function',
+        source: `function reset() { module.exports = { API: '/api' }; }`,
+      },
+      {
+        label: 'a shorthand member beside another use',
+        source: `const API = '/api';\nmodule.exports = { API };\nif (require.main === module) start();`,
+      },
+      {
+        label: 'a computed member write',
+        source: `exports.API = '/api';\nexports['API'] = '/v2';`,
+      },
+      { label: 'a deleted member', source: `exports.API = '/api';\ndelete exports.API;` },
+      { label: 'a member appended to', source: `exports.API = '/api';\nexports.API += '/v2';` },
+      {
+        label: 'Object.assign on the exports',
+        source: `exports.API = '/api';\nObject.assign(module.exports, { API: '/v2' });`,
+      },
+      {
+        label: 'an alias assigned again',
+        source: `exports = module.exports = { API: '/api' };`,
+      },
+      {
+        label: 'another use of module',
+        source: `exports.API = '/api';\nif (require.main === module) start();`,
+      },
+      {
+        label: 'an export read back',
+        source: `exports.API = '/api';\nexports.V1 = exports.API + '/v1';`,
+      },
+      {
+        label: 'a shadowed module',
+        source: `function install(module) { module.exports = { API: '/v2' }; }\nexports.API = '/api';`,
+      },
+      {
+        label: 'a binding read before it is set',
+        source: `exports.API = API;\nconst API = '/api';`,
+      },
+      {
+        label: 'values that hold no path',
+        source: `module.exports = { API: getBase(), HOST: 'https://api.example.com/v1' };`,
+      },
+      { label: 'a required value', source: `module.exports = { API: require('./other').API };` },
+      { label: 'an empty assignment target', source: `module.exports = undefined;` },
+    ])('lists no CommonJS base for $label', ({ source }) => {
+      expect(context(source).context.urlConstants()).toEqual([]);
+    });
+
+    it('lists one default base when two forms export it, and drops it downstream', () => {
+      const { context: ctx } = context(`export default '/api';\nmodule.exports = '/v2';`);
+      expect(
+        ctx
+          .urlConstants()
+          .map((constant) => constant.path)
+          .sort(),
+      ).toEqual(['/api', '/v2']);
+      expect(ctx.reexports()).toEqual([{ filePath, exportedName: 'default' }]);
+    });
+
     it('records the base on each candidate call', () => {
       const { context: ctx } = context(
         [
@@ -502,6 +1058,26 @@ describe('TypeScript: the path of a URL base', () => {
     expect(baseOf(`import { type API } from './constants';\n${use}`)).toBeUndefined();
   });
 
+  it('declines a part read from an enum of the file', () => {
+    expect(
+      baseOf("enum Api { Base = '/api' }\nconst API = `${Api.Base}/v2`;\n" + use),
+    ).toBeUndefined();
+  });
+
+  it('lists an export of the module, not of a namespace', () => {
+    const constants = (source: string) => context(source).context.urlConstants();
+    expect(
+      constants(
+        `export namespace Legacy { export const API = '/legacy'; }\nexport const API = getBase();`,
+      ),
+    ).toEqual([]);
+    expect(
+      constants(
+        `export namespace Internal { export const API = '/internal'; }\nexport const API = '/api';`,
+      ),
+    ).toEqual([{ filePath: 'client.ts', exportedNames: ['API'], path: '/api' }]);
+  });
+
   it('reads an exported constant with a type annotation', () => {
     expect(context(`export const API: string = '/api';`).context.urlConstants()).toEqual([
       { filePath: 'client.ts', exportedNames: ['API'], path: '/api' },
@@ -543,6 +1119,12 @@ describe('withUrlBasePath', () => {
       expected: '`/api/users/${id}?page=${page}`',
     },
     { label: 'spaces in the substitution', url: '${ API }/users', expected: '/api/users' },
+    {
+      label: 'a segment that starts with a dot',
+      url: '${API}/.well-known/keys',
+      expected: '/api/.well-known/keys',
+    },
+    { label: 'dots inside a segment', url: '`${API}/a..b/..c/d.`', expected: '`/api/a..b/..c/d.`' },
   ])('splices the path into $label', ({ url, expected }) => {
     expect(withUrlBasePath(url, '/api')).toBe(expected);
   });
@@ -555,6 +1137,14 @@ describe('withUrlBasePath', () => {
     { label: 'a second substitution', url: '${HOST}${API}/users' },
     { label: 'an unclosed substitution', url: '${API/users' },
     { label: 'an empty URL', url: '' },
+    { label: 'a parent segment after the base', url: '${API}/../admin' },
+    { label: 'a parent segment deeper in the path', url: '`${API}/users/../admin`' },
+    { label: 'a parent segment that ends the URL', url: '${API}/..' },
+    { label: 'a quoted parent segment at the end', url: '`${API}/..`' },
+    { label: 'a parent segment before a query', url: '${API}/..?page=1' },
+    { label: 'a parent segment before a fragment', url: '${API}/..#top' },
+    { label: 'a current segment after the base', url: '${API}/./users' },
+    { label: 'an encoded parent segment', url: '${API}/%2E%2e/admin' },
   ])('leaves $label alone', ({ url }) => {
     expect(withUrlBasePath(url, '/api')).toBeUndefined();
   });

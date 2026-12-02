@@ -27,6 +27,14 @@ app.get('/api/reports/:id', (req, res) => res.json({ report: null }));
 app.get('/api/v1/users', (req, res) => res.json({ users: [] }));
 app.get('/api/audit', (req, res) => res.json({ entries: [] }));
 app.post('/api/ext/sync', (req, res) => res.json({ ok: true }));
+app.get('/api/invoices', (req, res) => res.json({ invoices: [] }));
+app.get('/api/payments', (req, res) => res.json({ payments: [] }));
+app.get('/api/credits', (req, res) => res.json({ credits: [] }));
+app.get('/api/refunds', (req, res) => res.json({ refunds: [] }));
+app.get('/api/diamond', (req, res) => res.json({ ok: true }));
+app.get('/api/scoped', (req, res) => res.json({ ok: true }));
+app.get('/internal/scoped', (req, res) => res.json({ ok: true }));
+app.get('/api/conflict', (req, res) => res.json({ ok: true }));
 
 module.exports = app;
 `;
@@ -109,6 +117,45 @@ const SOURCES: Record<string, string> = {
     '}',
     '',
   ].join('\n'),
+  'web/src/cjs/constants.js': `module.exports = { API_BASE: '/api' };\n`,
+  'web/src/cjs/members.js': `exports.API_BASE = process.env.API_BASE || '/api';\n`,
+  'web/src/cjs/barrel.js':
+    "const { API_BASE } = require('./constants');\nmodule.exports = { API_BASE };\n",
+  'web/src/cjs/twice.js': `exports.API_BASE = '/api';\nexports.API_BASE = pickBase();\n`,
+  'web/src/cjs/required.js':
+    "const { API_BASE } = require('./constants');\nexports.loadInvoices = () => fetch(`${API_BASE}/invoices`);\n",
+  'web/src/cjs/imported.js':
+    "import { API_BASE } from './members';\nexport const loadPayments = () => fetch(`${API_BASE}/payments`);\n",
+  'web/src/cjs/through-barrel.js':
+    "const { API_BASE } = require('./barrel');\nexports.loadCredits = () => fetch(`${API_BASE}/credits`);\n",
+  'web/src/cjs/assigned-twice.js':
+    "const { API_BASE } = require('./twice');\nexports.loadRefunds = () => fetch(`${API_BASE}/refunds`);\n",
+  // A namespace member is no export of its module: the star export gives `BASE`.
+  'web/src/scoped/base.ts': `export const BASE = '/api';\n`,
+  'web/src/scoped/index.ts':
+    "export namespace Internal {\n  export const BASE = '/internal';\n}\nexport * from './base';\n",
+  'web/src/scoped/client.ts':
+    "import { BASE } from './index';\nexport const loadScoped = () => fetch(`${BASE}/scoped`);\n",
+  // Two star exports that reach one constant under two of its names.
+  'web/src/diamond/constants.js': `export const API_BASE = '/api';\nexport { API_BASE as API };\nexport const OTHER = '/api';\n`,
+  'web/src/diamond/a.js': `export { API_BASE as BASE } from './constants';\n`,
+  'web/src/diamond/b.js': `export { API as BASE } from './constants';\n`,
+  'web/src/diamond/index.js': `export * from './a';\nexport * from './b';\n`,
+  'web/src/diamond/client.js':
+    "import { BASE } from './index';\nexport const loadDiamond = () => fetch(`${BASE}/diamond`);\n",
+  // Two star exports that reach two constants of that module: `BASE` is ambiguous.
+  'web/src/diamond/c.js': `export { OTHER as BASE } from './constants';\n`,
+  'web/src/diamond/conflict.js': `export * from './a';\nexport * from './c';\n`,
+  'web/src/diamond/conflict-client.js':
+    "import { BASE } from './conflict';\nexport const loadConflict = () => fetch(`${BASE}/conflict`);\n",
+  // A dynamic route of the same repository, which any two segments fill.
+  'app/api/[tenant]/[scope]/ledger/route.ts':
+    'export async function GET() {\n  return Response.json({ ledger: [] });\n}\n',
+  // Both request `/api/ledger`: the text of the URL is not the path they reach.
+  'web/src/dot-base.js':
+    "const API = '/api/v1/..';\nexport const loadLedger = () => fetch(`${API}/ledger`);\n",
+  'web/src/dot-request.js':
+    "const API = '/api';\nexport const loadLedgerAgain = () => fetch(`${API}/v1/../ledger`);\n",
   'web/src/unproven.js': [
     `import { request } from 'http-client';`,
     `import { API_BASE } from './constants';`,
@@ -143,6 +190,12 @@ describe('a request URL that opens with a base constant', () => {
       .map((rel) => String(result.graph.getNode(rel.sourceId)?.properties.filePath))
       .sort();
 
+  /** Files with a FETCHES edge to any route. */
+  const linkedFiles = () =>
+    relationships
+      .filter((rel) => rel.type === 'FETCHES')
+      .map((rel) => String(result.graph.getNode(rel.sourceId)?.properties.filePath));
+
   /** The `fetches:` field of each FETCHES edge that leaves `file`. */
   const fetchCountsOf = (file: string) =>
     relationships
@@ -168,6 +221,31 @@ describe('a request URL that opens with a base constant', () => {
       file: 'web/src/default-import.js',
     },
     { label: 'a base before a parameter', route: 'GET /api/reports/:id', file: 'web/src/param.js' },
+    {
+      label: 'a star export beside a namespace member',
+      route: 'GET /api/scoped',
+      file: 'web/src/scoped/client.ts',
+    },
+    {
+      label: 'two names of one constant, two barrels',
+      route: 'GET /api/diamond',
+      file: 'web/src/diamond/client.js',
+    },
+    {
+      label: 'a CommonJS exported object',
+      route: 'GET /api/invoices',
+      file: 'web/src/cjs/required.js',
+    },
+    {
+      label: 'a CommonJS member, imported',
+      route: 'GET /api/payments',
+      file: 'web/src/cjs/imported.js',
+    },
+    {
+      label: 'a CommonJS barrel',
+      route: 'GET /api/credits',
+      file: 'web/src/cjs/through-barrel.js',
+    },
     { label: 'a base built on another', route: 'GET /api/v1/users', file: 'web/src/versioned.js' },
   ])('links a request through $label', ({ route, file }) => {
     expect(consumersOf(route)).toContain(file);
@@ -207,12 +285,27 @@ describe('a request URL that opens with a base constant', () => {
   });
 
   it('does not read a parameter that shadows the import, nor guess a package module', () => {
-    const linked = relationships
-      .filter((rel) => rel.type === 'FETCHES')
-      .map((rel) => String(result.graph.getNode(rel.sourceId)?.properties.filePath));
-    expect(linked).not.toContain('web/src/shadowed.js');
+    expect(linkedFiles()).not.toContain('web/src/shadowed.js');
     // `api-config` is not a file of the repository: its `API_BASE` is unknown.
-    expect(linked).not.toContain('web/src/package.js');
+    expect(linkedFiles()).not.toContain('web/src/package.js');
+  });
+
+  it('reads no base from a name two star exports give two constants', () => {
+    expect(consumersOf('GET /api/conflict')).toEqual([]);
+  });
+
+  it('reads no base from a member of a namespace', () => {
+    expect(consumersOf('GET /internal/scoped')).toEqual([]);
+  });
+
+  it('reads the last assignment of a CommonJS export, here a call', () => {
+    expect(consumersOf('GET /api/refunds')).toEqual([]);
+  });
+
+  it('does not splice a base where a dot segment changes the path requested', () => {
+    // Read as text, `/api/v1/../ledger` would fill `[tenant]/[scope]` with `v1/..`.
+    expect(linkedFiles()).not.toContain('web/src/dot-base.js');
+    expect(linkedFiles()).not.toContain('web/src/dot-request.js');
   });
 
   it('counts a call that is not proven to send the request under the base path', () => {

@@ -1572,10 +1572,14 @@ export async function runChunkedParseAndResolve(
     allFetchWrapperCalls,
     resolveRouteModuleTargets,
     allFetchWrapperReexports,
+    allFetchUrlConstants,
   );
   allFetchWrapperDefs = resolvedFetchWrappers.definitions;
   // A request URL may open with a base another module exports: find its path
-  // through the imports and barrels the wrappers already resolve.
+  // through the imports and barrels the wrappers already resolve. A constant
+  // declares no wrapper, and resolves all the same: `resolveImport` ends on the
+  // module that exports the name, the imported module itself when no barrel
+  // forwards it.
   allFetchCalls = resolveFetchUrlBases(
     allFetchCalls,
     allFetchUrlConstants,
