@@ -554,6 +554,46 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     expect(flows.kills).toHaveLength(0);
   });
 
+  it.each(['req[k] = req.query;', 'req[`body`] = req.query;', 'req[k] += req.query;'])(
+    'does not suppress after a computed member write (%s)',
+    (write) => {
+      const { flows } = analyze(`
+      function f(req: any, k: string) {
+        if (!isValidHostName(req.body)) return;
+        ${write}
+        exec(req.body);
+      }
+    `);
+      expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+      expect(flows.kills).toHaveLength(0);
+    },
+  );
+
+  it('still suppresses after a bracket write to a different literal property', () => {
+    const { flows } = analyze(`
+      function f(req: any) {
+        if (!isValidHostName(req.body)) return;
+        req['other'] = req.query;
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings).toHaveLength(0);
+  });
+
+  it('does not suppress a property-validated local used whole in the same sink argument', () => {
+    // `data` and `data.host` share one argument entry, so a `data.host` check
+    // cannot prove the bare `data` beside it.
+    const { flows } = analyze(`
+      function f(req: any) {
+        const data = req.body;
+        if (!isValidHostName(data.host)) return;
+        exec(data.host + data);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
   it('does not suppress after the validated object binding is rebound', () => {
     const { flows } = analyze(`
       function f(req: any) {

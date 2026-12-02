@@ -1019,12 +1019,14 @@ export function computeTaintFlows(
               // Dedup BEFORE chainHops: already-recorded identities discard
               // their hop chain anyway (first write wins), so skip the walk.
               if (findingsByIdentity.has(findingKey(kind, t.source, sinkOcc))) continue;
-              // Under-kill: multi-property args, or any transform path in this
-              // argument (unmodeled call or kind-partial sanitizer — direct +
+              // Under-kill: any member read in this argument (`b` and `b.prop`
+              // share one argument entry, so a `b.prop` check cannot prove a
+              // bare `b` beside it), or any transform path in this argument
+              // (unmodeled call or kind-partial sanitizer — direct +
               // wrap(host) / escape(host) must not let the direct win).
               const sinkProps = memberPropertiesAtArg(ctx.sites, siteIndex, argPos);
-              if (!paths.some(pathMayTransform) && sinkProps.length <= 1) {
-                if (suppressedByBarrier(b, ctx.point, kind, t.point, sinkProps[0], siteIndex))
+              if (!paths.some(pathMayTransform) && sinkProps.length === 0) {
+                if (suppressedByBarrier(b, ctx.point, kind, t.point, undefined, siteIndex))
                   continue;
               }
               const chain = chainHops(key);
