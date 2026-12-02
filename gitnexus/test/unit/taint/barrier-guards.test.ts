@@ -365,6 +365,34 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     expect(flows.findings.length).toBeGreaterThanOrEqual(1);
   });
 
+  it('does not suppress when the subject is rebound inside the sink argument', () => {
+    // Args evaluate before invoke — `req = other` is after call.at but still
+    // mutates the value read for exec's argument.
+    const { flows } = analyze(`
+      function f(req: any, other: any) {
+        if (!isValidHostName(req.body)) return;
+        exec((req = other, req.body));
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it('does not suppress when a loop body writes the member after the sink', () => {
+    // Next iteration reads the unvalidated assignment.
+    const { flows } = analyze(`
+      function f(req: any, again: any) {
+        if (!isValidHostName(req.body)) return;
+        while (again) {
+          exec(req.body);
+          req.body = req.query;
+        }
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
   it.each(['req.body++', '++req.body'])(
     'does not suppress after a member update (%s) before the sink',
     (update) => {

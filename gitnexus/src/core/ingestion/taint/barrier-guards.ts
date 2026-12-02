@@ -880,6 +880,64 @@ function sinkCallTextIndex(
   return -1;
 }
 
+/**
+ * True when `pos` lies inside the argument list of the call that starts at
+ * `callStart` (`exec((req = other, req.body))` — args evaluate before invoke).
+ */
+function positionInsideCallArgs(text: string, callStart: number, pos: number): boolean {
+  if (callStart < 0 || pos <= callStart) return false;
+  const open = text.indexOf('(', callStart);
+  if (open < 0 || pos <= open) return false;
+  let depth = 0;
+  for (let i = open; i < text.length; i++) {
+    const ch = text[i];
+    if (ch === '(') depth += 1;
+    else if (ch === ')') {
+      depth -= 1;
+      if (depth === 0) return pos < i;
+    }
+  }
+  return false;
+}
+
+/** True when control can leave `blockIndex` and reach it again (loop body). */
+function blockCanReenter(cfg: FunctionCfg, blockIndex: number): boolean {
+  const seen = new Set<number>();
+  const stack: number[] = [];
+  for (const e of cfg.edges) {
+    if (e.from === blockIndex) stack.push(e.to);
+  }
+  while (stack.length > 0) {
+    const n = stack.pop()!;
+    if (n === blockIndex) return true;
+    if (seen.has(n)) continue;
+    seen.add(n);
+    for (const e of cfg.edges) {
+      if (e.from === n) stack.push(e.to);
+    }
+  }
+  return false;
+}
+
+/**
+ * Same-block write vs sink ordering: invalidate when the write precedes the
+ * call, sits inside the call's arguments, or follows the call in a block that
+ * can re-enter (next loop iteration sees the write).
+ */
+function sameBlockWriteInvalidatesBarrier(
+  cfg: FunctionCfg,
+  block: FunctionCfg['blocks'][number],
+  sinkPoint: ProgramPoint,
+  sinkSiteIndex: number,
+  writeIdx: number,
+): boolean {
+  if (writeIdx < 0) return false;
+  const sinkIdx = sinkCallTextIndex(block, sinkPoint, sinkSiteIndex);
+  if (sinkIdx < 0 || writeIdx < sinkIdx) return true;
+  if (positionInsideCallArgs(block.text, sinkIdx, writeIdx)) return true;
+  return writeIdx > sinkIdx && blockCanReenter(cfg, block.index);
+}
+
 /** Compound / nullish-coalescing assignment operators that rewrite a binding. */
 const ASSIGN_OP = String.raw`(?:\+|-|\*|/|%|\*\*|<<|>>>|>>|&|\||\^|&&|\|\||\?\?)?=(?!=)`;
 
@@ -941,12 +999,11 @@ export function subjectBindingAssignedOnValidatedPath(
     if (!stmts) continue;
     if (block.index === sinkPoint.blockIndex) {
       if (statementsDefineBinding(stmts, b, sinkPoint.stmtIndex)) return true;
-      // Same statement: rebind and sink share one point (comma / sequence).
+      // Same statement: rebind before/inside the sink call, or after it in a loop.
       if (sinkSiteIndex !== undefined && receiver && block.text) {
         const assignIdx = bareBindingWriteIndex(block.text, receiver);
-        if (assignIdx >= 0) {
-          const sinkIdx = sinkCallTextIndex(block, sinkPoint, sinkSiteIndex);
-          if (sinkIdx < 0 || assignIdx < sinkIdx) return true;
+        if (sameBlockWriteInvalidatesBarrier(cfg, block, sinkPoint, sinkSiteIndex, assignIdx)) {
+          return true;
         }
       }
       continue;
@@ -1008,9 +1065,10 @@ export function memberPropertyAssignedOnValidatedPath(
     const assignIdx = memberPropertyWriteIndex(block.text, receiver, prop);
     if (assignIdx < 0) continue;
     if (block.index === sinkPoint.blockIndex) {
-      const sinkIdx = sinkCallTextIndex(block, sinkPoint, sinkSiteIndex);
-      // Assign/update before sink call in source text (same-line / multiline).
-      if (sinkIdx < 0 || assignIdx < sinkIdx) return true;
+      // Before/inside the sink call, or after it when the block can re-enter.
+      if (sameBlockWriteInvalidatesBarrier(cfg, block, sinkPoint, sinkSiteIndex, assignIdx)) {
+        return true;
+      }
       continue;
     }
     if (blockMayPrecedeSink(block, sinkPoint)) return true;
