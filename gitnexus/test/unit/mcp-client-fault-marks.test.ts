@@ -85,9 +85,9 @@ describe('client-input rejections carry the client fault class', () => {
   });
 
   it('operator configuration errors stay unmarked', () => {
-    expect(faultOf(thrown(() => resolveMcpReadOnlyMode({ GITNEXUS_MCP_READ_ONLY: 'x' })))).toBe(
-      undefined,
-    );
+    expect(
+      faultOf(thrown(() => resolveMcpReadOnlyMode({ GITNEXUS_MCP_READ_ONLY: 'x' }))),
+    ).toBeUndefined();
     expect(
       faultOf(thrown(() => resolveMcpRefreshMode({ GITNEXUS_MCP_ENABLE_REFRESH: 'x' }))),
     ).toBeUndefined();
