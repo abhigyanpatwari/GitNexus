@@ -1015,21 +1015,90 @@ function sinkCallTextIndex(
 }
 
 /**
+ * Advance past a string / template / comment starting at `i`, or return `i`
+ * unchanged when `text[i]` is ordinary source. Template `${…}` nests a
+ * brace-balanced rescan so parens inside interpolations still count.
+ */
+function advancePastStringOrComment(text: string, i: number): number {
+  const ch = text[i];
+  if (ch === '/' && text[i + 1] === '/') {
+    const end = text.indexOf('\n', i + 2);
+    return end < 0 ? text.length : end;
+  }
+  if (ch === '/' && text[i + 1] === '*') {
+    const end = text.indexOf('*/', i + 2);
+    return end < 0 ? text.length : end + 2;
+  }
+  if (ch === "'" || ch === '"') {
+    for (let j = i + 1; j < text.length; j++) {
+      if (text[j] === '\\') {
+        j += 1;
+        continue;
+      }
+      if (text[j] === ch) return j + 1;
+    }
+    return text.length;
+  }
+  if (ch === '`') {
+    for (let j = i + 1; j < text.length; j++) {
+      if (text[j] === '\\') {
+        j += 1;
+        continue;
+      }
+      if (text[j] === '`') return j + 1;
+      if (text[j] === '$' && text[j + 1] === '{') {
+        j = advancePastTemplateExpression(text, j + 2) - 1;
+      }
+    }
+    return text.length;
+  }
+  return i;
+}
+
+/** Brace-balanced scan of a template `${…}` body (parens inside still matter). */
+function advancePastTemplateExpression(text: string, start: number): number {
+  let depth = 1;
+  for (let i = start; i < text.length; ) {
+    const next = advancePastStringOrComment(text, i);
+    if (next !== i) {
+      i = next;
+      continue;
+    }
+    const ch = text[i];
+    if (ch === '{') depth += 1;
+    else if (ch === '}') {
+      depth -= 1;
+      if (depth === 0) return i + 1;
+    }
+    i += 1;
+  }
+  return text.length;
+}
+
+/**
  * True when `pos` lies inside the argument list of the call that starts at
  * `callStart` (`exec((req = other, req.body))` — args evaluate before invoke).
+ * Strings and comments are skipped so a `)` inside quotes or a block comment
+ * cannot close the call early (`exec(")" + (req.body = x, req.body))`).
  */
 function positionInsideCallArgs(text: string, callStart: number, pos: number): boolean {
   if (callStart < 0 || pos <= callStart) return false;
   const open = text.indexOf('(', callStart);
   if (open < 0 || pos <= open) return false;
   let depth = 0;
-  for (let i = open; i < text.length; i++) {
+  for (let i = open; i < text.length; ) {
+    const next = advancePastStringOrComment(text, i);
+    if (next !== i) {
+      i = next;
+      continue;
+    }
     const ch = text[i];
     if (ch === '(') depth += 1;
     else if (ch === ')') {
       depth -= 1;
       if (depth === 0) return pos < i;
     }
+    i += 1;
   }
   return false;
 }

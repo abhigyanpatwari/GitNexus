@@ -378,6 +378,22 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     expect(flows.kills).toHaveLength(0);
   });
 
+  it.each([
+    ['string literal', 'exec(")" + (req.body = attackerInput, req.body))'],
+    ['block comment', 'exec(/* ) */, (req.body = attackerInput, req.body))'],
+  ])('does not suppress an in-arg member write after a %s that contains )', (_label, sink) => {
+    // A raw paren scan would treat the quoted/commented `)` as closing the
+    // call, miss the write, and keep the barrier kill.
+    const { flows } = analyze(`
+      function f(req: any, attackerInput: any) {
+        if (!isValidHostName(req.body)) return;
+        ${sink};
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
   it('does not suppress when a loop body writes the member after the sink', () => {
     // Next iteration reads the unvalidated assignment.
     const { flows } = analyze(`

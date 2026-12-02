@@ -1,6 +1,7 @@
 /**
- * #3913 — imported proto-only helpers are excluded from validator barriers
- * through the provider's own import resolution (directory index included).
+ * #3913 — imported validators barrier only when the provider resolves a helper
+ * whose body harvests a proven alphabet (directory index included). Proto-only
+ * string compares never harvest an alphabet, so the finding stays.
  */
 import fs from 'node:fs';
 import path from 'node:path';
@@ -31,9 +32,10 @@ const genuine = `export function isValidKey(key: string) {
 
 describe('barrier guards resolve imported helpers via the provider (#3913)', () => {
   it.each([
-    ['flat proto-only helper', 'guards.ts', protoOnly, 1],
-    ['directory-index proto-only helper', 'guards/index.ts', protoOnly, 1],
-    ['directory-index genuine validator', 'guards/index.ts', genuine, 0],
+    // No alphabet → no barrier (not name-heuristic / not proto-exclusion).
+    ['flat helper without alphabet', 'guards.ts', protoOnly, 1],
+    ['directory-index helper without alphabet', 'guards/index.ts', protoOnly, 1],
+    ['directory-index alphabet-proven validator', 'guards/index.ts', genuine, 0],
   ])('%s yields the expected TAINTED count', async (_label, helperPath, helper, count) => {
     const repo = directories.dir();
     fs.mkdirSync(path.join(repo, path.dirname(helperPath)), { recursive: true });
