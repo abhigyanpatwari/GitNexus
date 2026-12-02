@@ -32,6 +32,11 @@
  *   or assigned in parentheses (`r = ({ error })`);
  * - a named callback (`p.catch(toError)`) or a call with type arguments
  *   (`p.then<A, B>(ok, onError)`);
+ * - a `function` rejection callback of `.then(ok, function (e) { … })` that
+ *   contains an arrow function: it is read from that arrow's body, so a report
+ *   in the arrow counts even if the arrow is never called, and a result after
+ *   a block-bodied arrow is not seen (a `.catch(function …)` callback also
+ *   matches the `catch` block form, so its whole body is checked);
  * - regex literals, found from the token before the `/`: one right after `)`
  *   (`if (x) /re/`) is read as code, so a `reportFault(` in it counts as a
  *   report and a `}` in it ends the block early; a division right after a
