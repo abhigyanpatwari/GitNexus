@@ -86,27 +86,35 @@ function namespaceOfClass(owner: SymbolDefinition): string {
   return dot > 0 ? q.slice(0, dot) : '';
 }
 
+/** The table entry for `def` when it is an extension method we can match by
+ *  name, else `undefined`. */
+function toCandidate(
+  def: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+): { readonly name: string; readonly candidate: ExtensionCandidate } | undefined {
+  if (def.type !== 'Method') return undefined;
+  const first = def.parameterTypes?.[0];
+  const receiverType = first === undefined ? undefined : extensionReceiverTypeName(first);
+  if (receiverType === undefined) return undefined;
+  // `this T source` on a generic method binds any receiver; matching `T` by
+  // name would invent edges, so generic receivers stay with the shared path.
+  if (def.typeParameters?.some((parameter) => parameter.name === receiverType)) return undefined;
+  const name = simpleName(def);
+  // C# only allows extension methods in non-nested static classes; an owner
+  // is required to know the declaring namespace.
+  const owner = def.ownerId === undefined ? undefined : scopes.defs.get(def.ownerId);
+  if (name === undefined || owner === undefined) return undefined;
+  return { name, candidate: { def, receiverType, namespace: namespaceOfClass(owner) } };
+}
+
 function buildTable(scopes: ScopeResolutionIndexes): ExtensionTable {
   const table = new Map<string, ExtensionCandidate[]>();
   for (const def of scopes.defs.byId.values()) {
-    if (def.type !== 'Method') continue;
-    const first = def.parameterTypes?.[0];
-    if (first === undefined) continue;
-    const receiverType = extensionReceiverTypeName(first);
-    if (receiverType === undefined) continue;
-    // `this T source` on a generic method binds any receiver; matching `T` by
-    // name would invent edges, so generic receivers stay with the shared path.
-    if (def.typeParameters?.some((parameter) => parameter.name === receiverType)) continue;
-    const name = simpleName(def);
-    if (name === undefined) continue;
-    // C# only allows extension methods in non-nested static classes; an owner
-    // is required to know the declaring namespace.
-    const owner = def.ownerId === undefined ? undefined : scopes.defs.get(def.ownerId);
-    if (owner === undefined) continue;
-    const bucket = table.get(name);
-    const candidate = { def, receiverType, namespace: namespaceOfClass(owner) };
-    if (bucket === undefined) table.set(name, [candidate]);
-    else bucket.push(candidate);
+    const entry = toCandidate(def, scopes);
+    if (entry === undefined) continue;
+    const bucket = table.get(entry.name);
+    if (bucket === undefined) table.set(entry.name, [entry.candidate]);
+    else bucket.push(entry.candidate);
   }
   return table;
 }
@@ -164,6 +172,83 @@ function acceptsCall(def: SymbolDefinition, arity: number | undefined, shift: nu
   return csharpArityCompatibility(def, { arity: arity + shift }) !== 'incompatible';
 }
 
+/** Whether the hook applies to this call site at all: an instance call with
+ *  an explicit receiver that is not the type name itself or `base`. */
+function isInstanceReceiverCall(ownerDef: SymbolDefinition, site: ReferenceSite): boolean {
+  if (site.kind !== 'call' || site.callForm === 'constructor') return false;
+  const receiverName = site.explicitReceiver?.name;
+  if (receiverName === undefined || receiverName === 'base') return false;
+  // `Order.IsLarge()` names the type itself; extension methods need an
+  // instance, so a type-name receiver keeps the shared static lookup.
+  const ownerName = simpleName(ownerDef);
+  return ownerName !== undefined && receiverName !== ownerName;
+}
+
+/** C# §12.8.10.3: extension invocation is tried only when ordinary member
+ *  lookup finds nothing applicable on the receiver type or its bases. */
+function hasApplicableInstanceMember(
+  ownerDef: SymbolDefinition,
+  memberName: string,
+  arity: number | undefined,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+): boolean {
+  const chain = [ownerDef.nodeId, ...scopes.methodDispatch.mroFor(ownerDef.nodeId)];
+  return chain.some(
+    (ownerId) =>
+      model.methods
+        .lookupAllByOwner(ownerId, memberName)
+        .some((member) => acceptsCall(member, arity, 0)) ||
+      model.fields.lookupFieldByOwner(ownerId, memberName) !== undefined,
+  );
+}
+
+/** Candidates whose `this` type is the receiver type or a base class, whose
+ *  namespace is visible at the call, and whose arity accepts the call plus
+ *  the receiver as first argument. */
+function applicableCandidates(
+  candidates: readonly ExtensionCandidate[],
+  supertypes: ReadonlyMap<string, ReadonlySet<string>>,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): ExtensionCandidate[] {
+  const visible = visibleNamespaces(site.inScope, scopes);
+  return candidates.filter(
+    (candidate) =>
+      supertypes.has(candidate.receiverType) &&
+      // A namespace is in scope only when the namespace-sibling hook says so.
+      // Without that record only global-namespace extensions are accepted.
+      (candidate.namespace === '' || visible?.has(candidate.namespace) === true) &&
+      acceptsCall(candidate.def, site.arity, 1),
+  );
+}
+
+/** Better conversion: a candidate wins only when its `this` type converts to
+ *  every other candidate's `this` type (`Order` beats `Entity`). Otherwise,
+ *  or with two candidates on one type, the call is ambiguous, as the compiler
+ *  reports (CS0121), and no edge is guessed. */
+function pickBetterConversion(
+  applicable: readonly ExtensionCandidate[],
+  supertypes: ReadonlyMap<string, ReadonlySet<string>>,
+): ReceiverMemberResolution | undefined {
+  const types = [...new Set(applicable.map((candidate) => candidate.receiverType))];
+  const mostSpecific = types.filter((type) =>
+    types.every((other) => other === type || supertypes.get(type)?.has(other) === true),
+  );
+  const best =
+    mostSpecific.length === 1
+      ? applicable.filter((candidate) => candidate.receiverType === mostSpecific[0])
+      : applicable;
+  const [only, ...rest] = best;
+  if (only === undefined) return undefined;
+  if (rest.length === 0) return { kind: 'resolved', definition: only.def };
+  return {
+    kind: 'ambiguous',
+    candidateIds: best.map((candidate) => candidate.def.nodeId),
+    detail: 'csharp-extension-method-ambiguous',
+  };
+}
+
 /**
  * `ScopeResolver.resolveReceiverMember` for C#: resolve a call through an
  * extension method when the receiver type declares no applicable member.
@@ -180,58 +265,15 @@ export function resolveCsharpExtensionMember(
   // does not apply to them and is deliberately not accepted here.
   model: SemanticModel,
 ): ReceiverMemberResolution | undefined {
-  if (site.kind !== 'call' || site.callForm === 'constructor') return undefined;
-  const receiverName = site.explicitReceiver?.name;
-  if (receiverName === undefined || receiverName === 'base') return undefined;
-  const ownerName = simpleName(ownerDef);
-  // `Order.IsLarge()` names the type itself; extension methods need an
-  // instance, so a type-name receiver keeps the shared static lookup.
-  if (ownerName === undefined || receiverName === ownerName) return undefined;
-
+  if (!isInstanceReceiverCall(ownerDef, site)) return undefined;
   const candidates = extensionTable(scopes).get(memberName);
   if (candidates === undefined || candidates.length === 0) return undefined;
-
-  const chain = [ownerDef.nodeId, ...scopes.methodDispatch.mroFor(ownerDef.nodeId)];
-  // 1. An applicable instance member always wins over an extension method.
-  for (const ownerId of chain) {
-    const members = model.methods.lookupAllByOwner(ownerId, memberName);
-    if (members.some((member) => acceptsCall(member, site.arity, 0))) return undefined;
-    if (model.fields.lookupFieldByOwner(ownerId, memberName) !== undefined) return undefined;
+  if (hasApplicableInstanceMember(ownerDef, memberName, site.arity, scopes, model)) {
+    return undefined;
   }
-
-  // 2. Every type the receiver converts to along its base-class chain.
   const supertypes = supertypeNames(ownerDef.nodeId, scopes);
-  const visible = visibleNamespaces(site.inScope, scopes);
-  const applicable: ExtensionCandidate[] = [];
-  for (const candidate of candidates) {
-    if (!supertypes.has(candidate.receiverType)) continue;
-    // A namespace is in scope only when the namespace-sibling hook says so.
-    // Without that record only global-namespace extensions are accepted.
-    if (candidate.namespace !== '' && visible?.has(candidate.namespace) !== true) continue;
-    // The receiver is the extension method's first argument.
-    if (!acceptsCall(candidate.def, site.arity, 1)) continue;
-    applicable.push(candidate);
-  }
-
-  // 3. Better conversion: a candidate wins only when its `this` type converts
-  //    to every other candidate's `this` type (`Order` beats `Entity`).
-  //    Otherwise, or with two candidates on one type, the call is ambiguous,
-  //    as the compiler reports (CS0121), and no edge is guessed.
-  const types = [...new Set(applicable.map((candidate) => candidate.receiverType))];
-  const mostSpecific = types.filter((type) =>
-    types.every((other) => other === type || supertypes.get(type)?.has(other) === true),
+  return pickBetterConversion(
+    applicableCandidates(candidates, supertypes, site, scopes),
+    supertypes,
   );
-  const best =
-    mostSpecific.length === 1
-      ? applicable.filter((candidate) => candidate.receiverType === mostSpecific[0])
-      : applicable;
-
-  const [only, ...rest] = best;
-  if (only === undefined) return undefined;
-  if (rest.length === 0) return { kind: 'resolved', definition: only.def };
-  return {
-    kind: 'ambiguous',
-    candidateIds: best.map((candidate) => candidate.def.nodeId),
-    detail: 'csharp-extension-method-ambiguous',
-  };
 }
