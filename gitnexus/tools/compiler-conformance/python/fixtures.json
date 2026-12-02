@@ -1,0 +1,178 @@
+{
+  "cross-file-binding/py-cross-file": {
+    "entry": "import sys; from pathlib import Path; sys.path.insert(0, str(Path(sys.path[0]) / 'src')); from app import run; run()",
+    "names": ["save", "get_name"]
+  },
+  "lang-resolution/python-abstract-dispatch": {
+    "entry": "from app import process; process()",
+    "names": ["find", "save"]
+  },
+  "lang-resolution/python-alias-imports": {
+    "entry": "from app import main; main()",
+    "names": ["save", "persist"]
+  },
+  "lang-resolution/python-assignment-chain": {
+    "entry": "from app import process; process()",
+    "names": ["save"]
+  },
+  "lang-resolution/python-call-result-binding": {
+    "entry": "from app import process_user; process_user()",
+    "names": ["save"]
+  },
+  "lang-resolution/python-calls": {
+    "entry": "from service import run; run()",
+    "names": ["write_audit"]
+  },
+  "lang-resolution/python-chain-call": {
+    "entry": "from app import process_user; process_user()",
+    "names": ["get_user", "save"]
+  },
+  "lang-resolution/python-child-extends-parent": {
+    "entry": "from app import run; run()",
+    "names": ["parent_method"]
+  },
+  "lang-resolution/python-class-attr-export-leak": {
+    "entry": "from app import use_helper; use_helper()",
+    "names": ["helper"]
+  },
+  "lang-resolution/python-conditional-return-type": {
+    "entry": "from app import direct, conditional, reverse_conditional, or_none, none_or, class_constructor; direct(); conditional(True); reverse_conditional(False); or_none(); none_or(); class_constructor(True)",
+    "names": ["save"]
+  },
+  "lang-resolution/python-constructor-calls": {
+    "entry": "from app import process; process()",
+    "names": ["save"]
+  },
+  "lang-resolution/python-constructor-type-inference": {
+    "entry": "from services.app import process_entities; process_entities()",
+    "names": ["save"]
+  },
+  "lang-resolution/python-default-params": {
+    "entry": "from app import process; process()",
+    "names": ["greet", "search"]
+  },
+  "lang-resolution/python-dict-items-loop": {
+    "entry": "from app import process; from user import User; process({'a': User('a')})",
+    "names": ["save"]
+  },
+  "lang-resolution/python-for-call-expr": {
+    "entry": "from main import process_users, process_repos; process_users(); process_repos()",
+    "names": ["save"]
+  },
+  "lang-resolution/python-from-module-alias": {
+    "entry": "from pkg.app import inline_save, assigned_save, direct_save; inline_save('x'); assigned_save('x'); direct_save('x')",
+    "names": ["save"]
+  },
+  "lang-resolution/python-function-local-import-chain": {
+    "entry": "from app import do_work; do_work()",
+    "names": ["save"]
+  },
+  "lang-resolution/python-function-local-namespace-import": {
+    "entry": "from app import outer; outer()",
+    "names": ["call"]
+  },
+  "lang-resolution/python-grandparent-resolution": {
+    "entry": "from app import process; process()",
+    "names": ["greet", "save"]
+  },
+  "lang-resolution/python-inline-constructor-receiver": {
+    "entry": "from app import process_inline, process_twostep; process_inline('x'); process_twostep('x')",
+    "names": ["save"]
+  },
+  "lang-resolution/python-local-shadow": {
+    "entry": "from app import main; main()",
+    "names": ["save"]
+  },
+  "lang-resolution/python-match-case": {
+    "entry": "from app import process; from models.user import User; process(User())",
+    "names": ["save"]
+  },
+  "lang-resolution/python-member-calls": {
+    "entry": "from app import process_user; process_user()",
+    "names": ["save"]
+  },
+  "lang-resolution/python-method-enrichment": {
+    "entry": "from app import main; main()",
+    "names": ["speak", "classify"]
+  },
+  "lang-resolution/python-module-export-vs-method-collision": {
+    "entry": "from app import use_module_export, use_method; use_module_export(); use_method()",
+    "names": ["save"]
+  },
+  "lang-resolution/python-module-import": {
+    "entry": "import app",
+    "names": ["save", "login", "verify"]
+  },
+  "lang-resolution/python-multi-level-mro": {
+    "entry": "from app import run; run()",
+    "names": ["gp_method"]
+  },
+  "lang-resolution/python-named-imports": {
+    "entry": "from app import process_input; process_input()",
+    "names": ["format_data"]
+  },
+  "lang-resolution/python-nullable-chain": {
+    "entry": "from app import nullable_chain_user, nullable_chain_repo; nullable_chain_user(); nullable_chain_repo()",
+    "names": ["save"]
+  },
+  "lang-resolution/python-nullable-receiver": {
+    "entry": "from app import process_entities; process_entities()",
+    "names": ["save"]
+  },
+  "lang-resolution/python-overload-dispatch": {
+    "entry": "from app import run; run()",
+    "names": ["format", "format_with_prefix", "format_text", "format_text_with_width"]
+  },
+  "lang-resolution/python-plain-import-alias": {
+    "entry": "from app import main; main()",
+    "names": ["save", "persist", "login"]
+  },
+  "lang-resolution/python-qualified-constructor": {
+    "entry": "from main import main; main()",
+    "names": ["save", "greet"]
+  },
+  "lang-resolution/python-receiver-resolution": {
+    "entry": "from app import process_entities; process_entities()",
+    "names": ["save"]
+  },
+  "lang-resolution/python-reexport-chain": {
+    "entry": "from app import main; main()",
+    "names": ["save", "persist"]
+  },
+  "lang-resolution/python-return-type-inference": {
+    "entry": "from app import process_user; process_user()",
+    "names": ["save"]
+  },
+  "lang-resolution/python-same-file-method-collision": {
+    "entry": "from app import use_user, use_document; use_user(); use_document()",
+    "names": ["save"]
+  },
+  "lang-resolution/python-same-name-collision": {
+    "entry": "from router import get_metrics, health; get_metrics(); health()",
+    "names": ["get_metrics", "emit"]
+  },
+  "lang-resolution/python-self-this-resolution": {
+    "entry": "from models.user import User; User().process()",
+    "names": ["save"]
+  },
+  "lang-resolution/python-static-class-methods": {
+    "entry": "from app import process; process()",
+    "names": ["find_user", "create_user", "from_config", "delete_user"]
+  },
+  "lang-resolution/python-super-resolution": {
+    "entry": "from models.user import User; User().save()",
+    "names": ["save"]
+  },
+  "lang-resolution/python-variadic-resolution": {
+    "entry": "from app import process_input; process_input()",
+    "names": ["log_entry"]
+  },
+  "lang-resolution/python-walrus-chain": {
+    "entry": "from app import walrus_chain_user, walrus_chain_repo; walrus_chain_user(); walrus_chain_repo()",
+    "names": ["save"]
+  },
+  "lang-resolution/python-walrus-operator": {
+    "entry": "from main import process; process()",
+    "names": ["save"]
+  }
+}

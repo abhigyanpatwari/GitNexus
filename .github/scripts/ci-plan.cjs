@@ -16,6 +16,7 @@ const checks = {
   conformance: [
     'tests / Java compiler conformance',
     'tests / TypeScript compiler conformance',
+    'tests / Python compiler conformance',
     coverage,
   ],
   workflows: ['quality / Workflow concurrency convention'],
@@ -27,7 +28,7 @@ function cliLanes(file) {
   const install = /^package(?:-lock)?\.json$/.test(file);
   if (
     install ||
-    /^(src\/|tools\/compiler-conformance\/|test\/.*\b(?:compiler-conformance|java|typescript)(?:\b|[A-Z])|scripts\/|vendor\/)/.test(
+    /^(src\/|tools\/compiler-conformance\/|test\/.*\b(?:compiler-conformance|java|typescript|python)(?:\b|[A-Z])|scripts\/|vendor\/)/.test(
       file,
     )
   )

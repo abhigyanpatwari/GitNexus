@@ -21,9 +21,10 @@ From `gitnexus/`:
 | `npm test`                      | All three Vitest projects                          | Before opening a PR                   |
 | `npm run typecheck:tests`       | TypeScript checks for source, tests, and helpers   | Before opening a PR                   |
 | `npm run test:unit`             | Unit tests only (`test/unit/`)                     | Tight development loop                |
-| `npm run test:integration`      | Integration tests (`test/integration/`)            | After changing pipelines, DB, workers |
+| `npm run test:integration`      | Integration tests and Python conformance product tests | After changing pipelines, DB, workers |
 | `npm run test:conformance:java` | javac comparisons and GitNexus product checks      | After building the CLI (JDK 21)       |
 | `npm run test:conformance:typescript` | TypeScript compiler comparisons and Node module checks | After building the CLI |
+| `npm run test:conformance:python` | CPython call comparisons and GitNexus product checks | After building the CLI (CPython 3.11+) |
 | `npm run test:coverage`         | Full suite + v8 coverage with thresholds           | Checking coverage impact              |
 | `npm test -- test/integration/resolvers/c.test.ts` | One resolver integration suite (C shown; substitute the affected suite) | After building the CLI with resolver changes |
 | `npm run test:cross-platform`   | Platform-sensitive subset only                     | Debugging a Windows/macOS issue       |
@@ -88,7 +89,7 @@ When adding a new test that uses native LadybugDB (`@ladybugdb/core`), add it to
 
 - **Unit** — Pure logic, parsers, graph/query helpers; fast; no network.
 - **Integration** — Real combinations (filesystem, MCP wiring, larger pipelines) as already organized under `gitnexus/test/integration`.
-- **Resolver / parity** — Java and TypeScript compiler fixtures live in `test/fixtures/compiler-conformance/`. Other languages have resolver suites in `test/integration/resolvers/`.
+- **Resolver / parity** — Java and TypeScript compiler fixtures live in `test/fixtures/compiler-conformance/`. Python resolver tests live in `test/conformance/python/`. Other languages have resolver suites in `test/integration/resolvers/`.
 - **E2E (web)** — Critical user paths only; prefer `data-testid` attributes for stable selectors. Tests run against real backend (`gitnexus serve`) and Vite dev server.
 
 ## Scope-resolution tests
@@ -98,6 +99,8 @@ Run `npm run test:conformance:java` from a built `gitnexus/` checkout with JDK 2
 The same command runs product checks for Spring, persistence, rename, and fixtures that exercise Java alongside other languages. These checks verify behavior specific to GitNexus after the compiler comparisons. The Java job also runs the fixture benchmarks. For a clean checkout, `npm run test:java` builds the CLI before invoking the conformance command.
 
 From a built `gitnexus/` checkout, run `npm run test:conformance:typescript` to compare declaration locations and graph edges with the pinned TypeScript compiler. The suite also checks ESM and CommonJS behavior against Node.
+
+Run `npm run test:conformance:python` from a built checkout to compare selected calls against CPython and run the Python graph product tests. The product tests also run in the standard Vitest suite. Add runnable call fixtures to the [Python manifest](gitnexus/tools/compiler-conformance/python/fixtures.json).
 
 Adding a language: register its `ScopeResolver` in `scope-resolution/pipeline/registry.ts` (`SCOPE_RESOLVERS`) and add the resolver test file — no workflow or config edit needed.
 

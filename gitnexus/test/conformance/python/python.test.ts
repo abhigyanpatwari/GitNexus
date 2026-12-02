@@ -17,7 +17,7 @@ import {
   useFixture,
   writeFixtureRepo,
   type PipelineResult,
-} from './helpers.js';
+} from '../../integration/resolvers/helpers.js';
 
 // ---------------------------------------------------------------------------
 // Heritage: relative imports + class inheritance
@@ -270,27 +270,6 @@ describe('Python ambiguous symbol resolution', () => {
   });
 });
 
-describe('Python call resolution with arity filtering', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'python-calls'), () => {});
-  }, 60000);
-
-  it('resolves run → write_audit to one.py via arity narrowing', () => {
-    const calls = getRelationships(result, 'CALLS');
-    expect(calls.length).toBe(1);
-    expect(calls[0].source).toBe('run');
-    expect(calls[0].target).toBe('write_audit');
-    expect(calls[0].targetFilePath).toBe('one.py');
-    expect(calls[0].rel.reason).toBe('import-resolved');
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Member-call resolution: obj.method() resolves through pipeline
-// ---------------------------------------------------------------------------
-
 describe('Python member-call resolution', () => {
   let result: PipelineResult;
 
@@ -378,26 +357,6 @@ describe('Python named import disambiguation', () => {
 
 // ---------------------------------------------------------------------------
 // Variadic resolution: *args don't get filtered by arity
-// ---------------------------------------------------------------------------
-
-describe('Python variadic call resolution', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'python-variadic-resolution'), () => {});
-  }, 60000);
-
-  it('resolves process_input → log_entry to logger.py despite 3 args vs *args', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const logCall = calls.find((c) => c.target === 'log_entry');
-    expect(logCall).toBeDefined();
-    expect(logCall!.source).toBe('process_input');
-    expect(logCall!.targetFilePath).toBe('logger.py');
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Alias import resolution: from x import User as U resolves U → User
 // ---------------------------------------------------------------------------
 
 describe('Python alias import resolution', () => {
@@ -1058,30 +1017,6 @@ def boot():
 // Re-export chain: from .base import X barrel pattern via __init__.py
 // ---------------------------------------------------------------------------
 
-describe('Python re-export chain resolution', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'python-reexport-chain'), () => {});
-  }, 60000);
-
-  it('resolves user.save() through __init__.py barrel to models/base.py', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const saveCall = calls.find((c) => c.target === 'save');
-    expect(saveCall).toBeDefined();
-    expect(saveCall!.source).toBe('main');
-    expect(saveCall!.targetFilePath).toBe('models/base.py');
-  });
-
-  it('resolves repo.persist() through __init__.py barrel to models/base.py', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const persistCall = calls.find((c) => c.target === 'persist');
-    expect(persistCall).toBeDefined();
-    expect(persistCall!.source).toBe('main');
-    expect(persistCall!.targetFilePath).toBe('models/base.py');
-  });
-});
-
 describe('Python aliased package re-export resolution', () => {
   let result: PipelineResult;
 
@@ -1359,26 +1294,6 @@ def compound():
 
 // ---------------------------------------------------------------------------
 // Local shadow: same-file definition takes priority over imported name
-// ---------------------------------------------------------------------------
-
-describe('Python local definition shadows import', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'python-local-shadow'), () => {});
-  }, 60000);
-
-  it('resolves save("test") to local save in app.py, not utils.py', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const saveCall = calls.find((c) => c.target === 'save' && c.source === 'main');
-    expect(saveCall).toBeDefined();
-    expect(saveCall!.targetFilePath).toBe('app.py');
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Bare import: `import user` from services/auth.py resolves to services/user.py
-// not models/user.py, even though models/ is indexed first (proximity wins)
 // ---------------------------------------------------------------------------
 
 describe('Python bare import resolution (proximity over index order)', () => {
@@ -2634,35 +2549,6 @@ describe('Python super resolution', () => {
 // Python qualified constructor: user = models.User("alice"); user.save()
 // ---------------------------------------------------------------------------
 
-describe('Python qualified constructor inference', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(
-      path.join(FIXTURES, 'python-qualified-constructor'),
-      () => {},
-    );
-  }, 60000);
-
-  it('resolves user.save() via qualified constructor (models.User)', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const saveCall = calls.find((c) => c.target === 'save' && c.targetFilePath === 'models.py');
-    expect(saveCall).toBeDefined();
-    expect(saveCall!.source).toBe('main');
-  });
-
-  it('resolves user.greet() via qualified constructor (models.User)', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const greetCall = calls.find((c) => c.target === 'greet' && c.targetFilePath === 'models.py');
-    expect(greetCall).toBeDefined();
-    expect(greetCall!.source).toBe('main');
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Walrus operator: if (user := User("alice")): user.save()
-// ---------------------------------------------------------------------------
-
 describe('Python walrus operator type inference', () => {
   let result: PipelineResult;
 
@@ -3693,27 +3579,6 @@ describe('Write access tracking (Python)', () => {
 // Call-result variable binding (Phase 9): user = get_user(); user.save()
 // ---------------------------------------------------------------------------
 
-describe('Python call-result variable binding (Tier 2b)', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'python-call-result-binding'), () => {});
-  }, 60000);
-
-  it('resolves user.save() to User#save via call-result binding', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const saveCall = calls.find(
-      (c) =>
-        c.target === 'save' && c.source === 'process_user' && c.targetFilePath.includes('models'),
-    );
-    expect(saveCall).toBeDefined();
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Method chain binding (Phase 9C): get_user() → .get_city() → .save()
-// ---------------------------------------------------------------------------
-
 describe('Python method chain binding via unified fixpoint (Phase 9C)', () => {
   let result: PipelineResult;
 
@@ -3779,33 +3644,6 @@ describe('Python grandparent method resolution via MRO (Phase B)', () => {
 });
 
 // ── Phase P: Default Parameter Arity Resolution ──────────────────────────
-
-describe('Python default parameter arity resolution', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(path.join(FIXTURES, 'python-default-params'), () => {});
-  }, 60000);
-
-  it('resolves greet("alice") with 1 arg to greet with 2 params (1 default)', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const greetCalls = calls.filter((c) => c.source === 'process' && c.target === 'greet');
-    expect(greetCalls.length).toBe(1);
-  });
-
-  it('resolves search("test") with 1 arg to search with 2 params (1 default)', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const searchCalls = calls.filter((c) => c.source === 'process' && c.target === 'search');
-    expect(searchCalls.length).toBe(1);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Phase 14: Cross-file binding propagation
-// models.py exports get_user() -> User
-// app.py imports get_user, calls u = get_user(); u.save(); u.get_name()
-// → u is typed User via cross-file return type propagation
-// ---------------------------------------------------------------------------
 
 describe('Python cross-file binding propagation', () => {
   let result: PipelineResult;
@@ -4607,68 +4445,6 @@ describe('Python class-body attribute does NOT leak into module export index', (
 // connect a call on the imported function's result to its defining method.
 // ---------------------------------------------------------------------------
 
-describe('Python function-local import feeds chained receiver-bound call', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(
-      path.join(FIXTURES, 'python-function-local-import-chain'),
-      () => {},
-    );
-  }, 60000);
-
-  it('emits CALLS edge do_work -> get_user (free call, baseline sanity)', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const getUserCall = calls.find((c) => c.source === 'do_work' && c.target === 'get_user');
-    expect(getUserCall).toBeDefined();
-    expect(getUserCall!.rel.targetId).toContain('svc.py:get_user');
-  });
-
-  it('emits CALLS edge do_work -> User.save via function-local-scoped import return-type', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const saveCall = calls.find((c) => c.source === 'do_work' && c.target === 'save');
-    expect(saveCall).toBeDefined();
-    // Target must be the User.save Method in svc.py.
-    expect(saveCall!.rel.targetId).toContain('User.save');
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Function-local namespace import: `def f(): import svc as s; s.call()`
-// Namespace targets follow the lexical scope chain, so the local import is
-// visible inside its function without becoming a module export.
-// ---------------------------------------------------------------------------
-
-describe('Python function-local namespace import feeds receiver-bound call', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(
-      path.join(FIXTURES, 'python-function-local-namespace-import'),
-      () => {},
-    );
-  }, 60000);
-
-  it('emits CALLS edge outer -> svc.call via function-local `import svc as s`', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const callEdge = calls.find((c) => c.source === 'outer' && c.target === 'call');
-    expect(callEdge).toBeDefined();
-    expect(callEdge!.rel.targetId).toContain('svc.py:call');
-  });
-
-  it('sanity: unrelated function without local import is still parsed as a Function node', () => {
-    const fns = result.graph.nodes.filter(
-      (n) => n.label === 'Function' && n.properties.name === 'sanity',
-    );
-    expect(fns).toHaveLength(1);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// Class-body namespace import: `class A: import mod; def use(): mod.helper()`
-// Class namespaces are not enclosing lexical environments for method bodies.
-// ---------------------------------------------------------------------------
-
 describe('Python class-body namespace import is invisible to methods', () => {
   let result: PipelineResult;
 
@@ -4749,60 +4525,6 @@ def create_utf8_user():
 // yields that class. Before #2708 the call was dropped entirely — the caller
 // was missing from impact(direction: 'upstream') while the two-step spelling
 // of the same call resolved.
-// ---------------------------------------------------------------------------
-
-describe('Python inline constructor receiver resolution', () => {
-  let result: PipelineResult;
-
-  beforeAll(async () => {
-    result = await runPipelineFromRepo(
-      path.join(FIXTURES, 'python-inline-constructor-receiver'),
-      () => {},
-    );
-  }, 60000);
-
-  it('resolves User(db).save() to User.save', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const inlineSave = calls.find((c) => c.source === 'process_inline' && c.target === 'save');
-    expect(inlineSave).toMatchObject({
-      source: 'process_inline',
-      target: 'save',
-      targetFilePath: 'models/user.py',
-    });
-  });
-
-  it('keeps the two-step spelling resolving to Repo.save', () => {
-    const calls = getRelationships(result, 'CALLS');
-    const twostepSave = calls.find((c) => c.source === 'process_twostep' && c.target === 'save');
-    expect(twostepSave).toMatchObject({
-      source: 'process_twostep',
-      target: 'save',
-      targetFilePath: 'models/repo.py',
-    });
-  });
-
-  it('binds each caller to exactly one save() — no cross-class fan-out', () => {
-    const saveCalls = getRelationships(result, 'CALLS')
-      .filter((c) => c.target === 'save')
-      .map((c) => `${c.source}->${c.targetFilePath}`)
-      .sort();
-    expect(saveCalls).toEqual([
-      'process_inline->models/user.py',
-      'process_twostep->models/repo.py',
-    ]);
-  });
-});
-
-// ---------------------------------------------------------------------------
-// #2826 — unaliased multi-segment namespace import.
-//
-// `import pkg.db` binds only `pkg`, but the receiver text at the call site is
-// the whole dotted path `pkg.db`. Every sibling spelling binds a single-segment
-// name and so already resolved; this one fell between the namespace-receiver
-// case (keyed on the local binding) and the qualified-receiver hook (C++ only).
-//
-// The three sibling rows are controls, not decoration: a run where they also
-// broke would say nothing about the row under test.
 // ---------------------------------------------------------------------------
 
 describe('Python unaliased multi-segment namespace import (#2826)', () => {

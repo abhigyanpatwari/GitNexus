@@ -497,6 +497,7 @@ describe('release reuse', () => {
     [['quality / typecheck'], [], ['cli', 'conformance']],
     [['tests / Java compiler conformance'], [], ['cli', 'conformance']],
     [['tests / TypeScript compiler conformance'], [], ['cli', 'conformance']],
+    [['tests / Python compiler conformance'], [], ['cli', 'conformance']],
     [[], ['coverage-reports'], ['cli', 'conformance', 'web']],
     [['quality / lint'], [], ['quality']],
   ] as const)(

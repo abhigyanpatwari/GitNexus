@@ -24,6 +24,7 @@ jobs:
         include:
           - { provider: java, label: Java }
           - { provider: typescript, label: TypeScript }
+          - { provider: python, label: Python }
     runs-on: ubuntu-latest
     timeout-minutes: 60
     env:
@@ -40,6 +41,10 @@ jobs:
         with:
           distribution: temurin
           java-version: '21'
+      - uses: actions/setup-python@6d4fd22b20465ccc0f7354476588e8df7c9ca0e0 # v7.1.0
+        if: matrix.provider == 'python'
+        with:
+          python-version: '3.13'
       - name: Enable source maps for conformance coverage
         working-directory: gitnexus
         run: |
@@ -632,13 +637,20 @@ jobs:
         with:
           name: typescript-conformance-coverage
           path: ${{ runner.temp }}/typescript-conformance-coverage
+      - name: Download Python conformance LCOV
+        id: python-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: python-conformance-coverage
+          path: ${{ runner.temp }}/python-conformance-coverage
       - name: Add compiler conformance to the CLI LCOV report
         id: conformance-lcov
-        if: ${{ !cancelled() && steps.java-lcov-download.outcome == 'success' && steps.typescript-lcov-download.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.java-lcov-download.outcome == 'success' && steps.typescript-lcov-download.outcome == 'success' && steps.python-lcov-download.outcome == 'success' }}
         working-directory: gitnexus
         run: |
           test -s coverage/lcov.info
-          for provider in java typescript; do
+          for provider in java typescript python; do
             report="$RUNNER_TEMP/$provider-conformance-coverage/lcov.info"
             test -s "$report"
             cat "$report" >> coverage/lcov.info

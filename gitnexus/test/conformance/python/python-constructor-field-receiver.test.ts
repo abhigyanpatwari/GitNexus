@@ -2,8 +2,13 @@ import { beforeAll, describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { FIXTURES, getRelationships, runPipelineFromRepo, type PipelineResult } from './helpers.js';
-import { writeFixtureRepo } from './helpers.js';
+import {
+  FIXTURES,
+  getRelationships,
+  runPipelineFromRepo,
+  type PipelineResult,
+} from '../../integration/resolvers/helpers.js';
+import { writeFixtureRepo } from '../../integration/resolvers/helpers.js';
 import { cleanupTempDirSync } from '../../helpers/test-db.js';
 
 describe('Python calls through constructor-assigned receiver fields', () => {

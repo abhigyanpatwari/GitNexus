@@ -1071,6 +1071,8 @@ export function emitFreeCallFallback(
       }
       if (fnDefFromProvider) {
         handledSites.add(siteKey(parsed.filePath, site));
+      }
+      if (!fnDefFromGlobalNameFallback) {
         options.recordResolutionOutcome?.(
           providerCallOutcome(
             { kind: 'resolved', definition: fnDef },

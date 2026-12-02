@@ -8,7 +8,7 @@ import {
   runPipelineFromRepo,
   writeFixtureRepo,
   type PipelineResult,
-} from './helpers.js';
+} from '../../integration/resolvers/helpers.js';
 
 describe('Python module accessor receivers', () => {
   let repoDir: string;
@@ -221,12 +221,21 @@ def existing():
       outcomes.map((outcome) =>
         outcome.kind === 'suppressed'
           ? [outcome.range.startLine, outcome.receiverOrigin]
-          : undefined,
+          : outcome.kind === 'resolved'
+            ? [outcome.range.startLine, outcome.kind, outcome.name]
+            : [outcome.kind, outcome.name],
       ),
     ).toEqual([
       [12, 'unknown'],
       [18, 'unknown'],
       [25, 'unknown'],
+      [9, 'resolved', 'first'],
+      [11, 'resolved', 'second'],
+      [15, 'resolved', 'first'],
+      [21, 'resolved', 'first'],
+      [24, 'resolved', 'second'],
+      [27, 'resolved', 'first'],
+      [28, 'resolved', 'second'],
     ]);
     expect(summarizeUnresolvedReceivers(outcomes)).toEqual({
       counts: { target: 3 },

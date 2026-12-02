@@ -7,7 +7,7 @@ import {
   runPipelineFromRepo,
   writeFixtureRepo,
   type PipelineResult,
-} from './helpers.js';
+} from '../../integration/resolvers/helpers.js';
 import { cleanupTempDirSync } from '../../helpers/test-db.js';
 
 // Issue #3794. Attribute reads and assignments are different operations:
