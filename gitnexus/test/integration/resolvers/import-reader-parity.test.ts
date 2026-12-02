@@ -13,8 +13,9 @@
  * Parity alone cannot see a reader that is wrong in both forms the same way
  * (a module import taken as evidence for a class named like the module, in
  * a module the importer never imports). Every workspace therefore also holds
- * such an unrelated module, `Other`, and every reader is checked against it
- * directly: no answer may point into it.
+ * such an unrelated module, `Other`, and every reader `readerAnswers` asks
+ * has a direct check against it, in both forms and with name filters: no
+ * answer may come from it (a reader without such a check fails the test).
  */
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
@@ -523,6 +524,130 @@ describe.skipIf(!swiftAvailable)('ImportVisibility readers: grouped and per-file
       }
       expect(grounded).toBeGreaterThan(0);
     },
+  );
+
+  it.each(SEEDS)(
+    'seed %i: every reader is checked directly against the unrelated module',
+    (seed) => {
+      const resolved = resolve(workspace(seed));
+      const other = (file: string | null | undefined) => file?.startsWith('Other/') === true;
+      const otherFiles = resolved.parsedFiles.map((p) => p.filePath).filter(other);
+      const typeNames = [
+        ...new Set(
+          resolved.parsedFiles
+            .flatMap((p) => p.localDefs)
+            .filter((def) => isClassLike(def.type))
+            .map((def) => def.qualifiedName ?? ''),
+        ),
+      ];
+      const names = [...MODULES, ...typeNames, 'Other', 'Missing'];
+      const original = entriesOf(resolved.indexes);
+      // Hide filters make an answer depend on which statement covers a file.
+      const filtered = variant('filters', original, resolved, typeNames);
+      const forms = [original, filtered].flatMap((entries) => [
+        { ...resolved.indexes, imports: createGroupedImportVisibility(entries) },
+        {
+          ...resolved.indexes,
+          imports: createEagerImportVisibility(writtenOut(entries, resolved.indexes)),
+        },
+      ]);
+      type Check = (indexes: ScopeResolutionIndexes, parsed: ParsedFile, scope: ScopeId) => void;
+      const intoOther = (value: unknown) => JSON.stringify(value).includes('"Other/');
+      // One check per reader `readerAnswers` asks; no import of `App` names
+      // `Other`, so no answer may come from it.
+      const checks: Record<string, Check> = {
+        targets: (indexes, parsed) => {
+          for (const module of [...MODULES, 'Other'])
+            expect(
+              namespaceImportTargets(parsed.moduleScope, module, indexes).filter(other),
+            ).toEqual([]);
+        },
+        namespaces: (indexes, parsed, scope) =>
+          expect(intoOther([...collectNamespaceTargets(parsed, indexes, { inScope: scope })])).toBe(
+            false,
+          ),
+        'namespaces/identity': (indexes, parsed, scope) =>
+          expect(
+            intoOther([
+              ...collectNamespaceTargets(parsed, indexes, {
+                inScope: scope,
+                bindingIdentity: (namespace) => namespace.importPath,
+              }),
+            ]),
+          ).toBe(false),
+        'claim/value': (indexes, _parsed, scope) => {
+          for (const name of names)
+            expect(
+              files(lookupNameClaim(scope, name, indexes, { purpose: 'value' }).imports, indexes),
+            ).not.toContainEqual(expect.stringMatching(/^Other\//));
+        },
+        'claim/type': (indexes, _parsed, scope) => {
+          for (const name of names)
+            expect(
+              files(lookupNameClaim(scope, name, indexes, { purpose: 'type' }).imports, indexes),
+            ).not.toContainEqual(expect.stringMatching(/^Other\//));
+        },
+        shadowed: (indexes, _parsed, scope) =>
+          expect(isNamespaceNameShadowed('Other', scope, indexes)).toBe(
+            isNamespaceNameShadowed('Missing', scope, indexes),
+          ),
+        // Nothing in `App` declares or imports `Other`: no statement is
+        // evidence for it.
+        rooting: (indexes, _parsed, scope) =>
+          expect(baseRooting(scope, 'Other', indexes, {})).toBe('unbound'),
+        grounded: (indexes, _parsed, scope) => {
+          for (const def of resolved.parsedFiles
+            .filter((p) => other(p.filePath))
+            .flatMap((p) => p.localDefs))
+            if (isClassLike(def.type))
+              for (const name of names)
+                expect(isClassFileImportGrounded(scope, def, indexes, name)).toBe(false);
+        },
+        class: (indexes, _parsed, scope) => {
+          for (const module of MODULES)
+            for (const type of typeNames)
+              expect(
+                other(findClassBindingInScope(scope, `${module}.${type}`, indexes)?.filePath),
+              ).toBe(false);
+        },
+        // No statement covers a file of `Other`, so none of its filters
+        // applies to it; `Other` itself is imported nowhere.
+        member: (indexes, _parsed, scope) => {
+          for (const type of typeNames) {
+            expect(namespaceImportAllowsMember(scope, 'Other', type, indexes)).toBe(true);
+            for (const module of MODULES)
+              for (const file of otherFiles)
+                expect(
+                  namespaceImportAllowsMember(scope, module, type, indexes, undefined, file),
+                ).toBe(true);
+          }
+        },
+        yield: (indexes, _parsed, scope) => {
+          for (const type of typeNames)
+            expect(qualifiedYieldAt(`Other.${type}`, scope, indexes)).toEqual(
+              qualifiedYieldAt(`Missing.${type}`, scope, indexes),
+            );
+        },
+        return: (indexes, _parsed, scope) => {
+          for (const type of typeNames)
+            expect(namespaceCallReturnType(`Other.make${type}`, scope, indexes)).toEqual(
+              namespaceCallReturnType(`Missing.make${type}`, scope, indexes),
+            );
+        },
+      };
+      // A reader added to `readerAnswers` without a check here fails.
+      const readers = new Set(
+        Object.keys(readerAnswers(resolved.indexes, resolved)).map((key) =>
+          key.slice(0, key.indexOf(' ')),
+        ),
+      );
+      expect(new Set(Object.keys(checks))).toEqual(readers);
+      for (const indexes of forms)
+        for (const parsed of resolved.parsedFiles.filter((p) => p.filePath.startsWith('App/')))
+          for (const scope of scopesOf(indexes, parsed))
+            for (const check of Object.values(checks)) check(indexes, parsed, scope);
+    },
+    240_000,
   );
 
   it('exercises grouped statements and statements split by a module-named type, top-level or nested', () => {

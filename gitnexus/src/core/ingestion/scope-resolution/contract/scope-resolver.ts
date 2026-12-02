@@ -438,7 +438,8 @@ export interface ScopeResolver {
    * `parsedFileOf` returns the parsed file of a target in the same pass, so
    * a provider can read facts the target recorded about itself
    * (`graph-bridge/on-demand-targets.ts` lists the candidates, one shared
-   * list per grouped statement, so a provider can index each list once).
+   * list per group, so a provider can index each list once; a statement
+   * split around files that bind its name yields several lists).
    *
    * Facts must survive ParsedFile hydration. The hook receives no source text,
    * must never reparse a cached file, and must not read `scopes` of any parsed
