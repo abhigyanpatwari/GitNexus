@@ -31,10 +31,10 @@ type Service struct{ repo Repository }
 
 func (s *Service) Run(id string) error { return s.repo.DeleteItem(id) }
 
-// Node is the control for genuine same-implementation dispatch: a tree walk
-// recurses through an interface-typed parameter or local. Those self edges are
-// also real over-approx targets and are kept as interface-dispatch-self —
-// option 2 could not tell them apart from the decorator shape (#4150).
+// Node controls for genuine same-implementation dispatch. Param and local
+// walks keep their self edges as interface-dispatch-self. treeNode is the
+// field-shaped case Sweetdevil raised on #4150: n.child.Walk looks like a
+// decorator under option 2's one-field filter, so option 3 keeps and marks it.
 type Node interface {
 	Walk(child Node) int
 }
@@ -53,3 +53,7 @@ func (k *linkNode) Walk(child Node) int {
 	var target Node = child
 	return target.Walk(nil)
 }
+
+type treeNode struct{ child Node }
+
+func (n *treeNode) Walk(child Node) int { return n.child.Walk(nil) }

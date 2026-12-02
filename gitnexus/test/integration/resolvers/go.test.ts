@@ -2657,8 +2657,8 @@ func (l *Ledger) Save() error { return nil }
 // delegate in a field of that interface type. Interface dispatch fans out to
 // every implementation, including the calling method itself. The self-loop is
 // kept (nested middleware is real) and marked `interface-dispatch-self` so
-// cycle/impact consumers can filter it. Option 2 (#4150) could not tell the
-// decorator apart from recursive structure through a field-shaped child.
+// consumers can filter it. Option 2 (#4150) failed because a field-shaped
+// recursive child (`n.child.Walk`) is statically identical to a decorator.
 describe('Go interface dispatch from a decorator (#2836)', () => {
   let result: PipelineResult;
 
@@ -2677,31 +2677,43 @@ describe('Go interface dispatch from a decorator (#2836)', () => {
         `${owningTypeName(result, e.rel.targetId)}.${e.target}:${e.rel.reason}`,
     );
 
+  const selfLoops = () =>
+    getRelationships(result, 'CALLS').filter((e) => e.rel.sourceId === e.rel.targetId);
+
   it('keeps the decorator self-loop marked as interface-dispatch-self', () => {
-    expect(ownedCalls()).toEqual(
+    const decoratorSelf = selfLoops().filter(
+      (e) => owningTypeName(result, e.rel.sourceId) === 'loggingRepo',
+    );
+    expect(
+      decoratorSelf.map((e) => `${e.source}→${e.target}:${e.rel.reason}@${e.rel.confidence}`),
+    ).toEqual(
       expect.arrayContaining([
-        'loggingRepo.DeleteItem → loggingRepo.DeleteItem:interface-dispatch-self',
-        'loggingRepo.Count → loggingRepo.Count:interface-dispatch-self',
+        'DeleteItem→DeleteItem:interface-dispatch-self@0.85',
+        'Count→Count:interface-dispatch-self@0.85',
       ]),
     );
-    const unmarkedSelfLoops = getRelationships(result, 'CALLS').filter(
-      (e) =>
-        e.rel.sourceId === e.rel.targetId &&
-        owningTypeName(result, e.rel.sourceId) === 'loggingRepo' &&
-        e.rel.reason === 'interface-dispatch',
-    );
-    expect(unmarkedSelfLoops).toEqual([]);
+    expect(decoratorSelf.every((e) => e.rel.reason === 'interface-dispatch-self')).toBe(true);
   });
 
-  it('keeps same-implementation dispatch through a parameter or a local, marked', () => {
+  it('keeps same-implementation dispatch through a parameter, local, or field, marked', () => {
     expect(ownedCalls()).toEqual(
       expect.arrayContaining([
         'dirNode.Walk → dirNode.Walk:interface-dispatch-self',
         'dirNode.Walk → leafNode.Walk:interface-dispatch',
+        'dirNode.Walk → linkNode.Walk:interface-dispatch',
+        'dirNode.Walk → treeNode.Walk:interface-dispatch',
         'linkNode.Walk → linkNode.Walk:interface-dispatch-self',
         'linkNode.Walk → leafNode.Walk:interface-dispatch',
+        'treeNode.Walk → treeNode.Walk:interface-dispatch-self',
+        'treeNode.Walk → leafNode.Walk:interface-dispatch',
       ]),
     );
+    const nodeSelf = selfLoops().filter((e) =>
+      ['dirNode', 'linkNode', 'treeNode'].includes(owningTypeName(result, e.rel.sourceId)),
+    );
+    expect(nodeSelf.length).toBeGreaterThanOrEqual(3);
+    expect(nodeSelf.every((e) => e.rel.reason === 'interface-dispatch-self')).toBe(true);
+    expect(nodeSelf.every((e) => e.rel.confidence === 0.85)).toBe(true);
   });
 
   it('still dispatches from the decorator to the other implementation', () => {
@@ -2716,11 +2728,16 @@ describe('Go interface dispatch from a decorator (#2836)', () => {
   });
 
   it('keeps the full fan-out for a caller that is not an implementation', () => {
-    expect(ownedCalls()).toEqual(
-      expect.arrayContaining([
-        'Service.Run → SqlRepo.DeleteItem:interface-dispatch',
-        'Service.Run → loggingRepo.DeleteItem:interface-dispatch',
-      ]),
-    );
+    const serviceFanout = ownedCalls()
+      .filter((row) => row.startsWith('Service.Run →') && row.endsWith(':interface-dispatch'))
+      .sort();
+    expect(serviceFanout).toEqual([
+      'Service.Run → SqlRepo.DeleteItem:interface-dispatch',
+      'Service.Run → loggingRepo.DeleteItem:interface-dispatch',
+    ]);
+  });
+
+  it('never leaves an interface-dispatch self-loop unmarked', () => {
+    expect(selfLoops().filter((e) => e.rel.reason === 'interface-dispatch')).toEqual([]);
   });
 });
