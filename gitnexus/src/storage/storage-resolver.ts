@@ -907,8 +907,11 @@ const probeExistingDirWritable = async (dir: string): Promise<void> => {
     }
     throw err;
   } finally {
-    if (handle) await handle.close().catch(() => undefined);
-    await fsp.unlink(probePath).catch(() => undefined);
+    // Only a probe this call created is ours to remove.
+    if (handle) {
+      await handle.close().catch(() => undefined);
+      await fsp.unlink(probePath).catch(() => undefined);
+    }
   }
   let dirHandle: fs.Dir | undefined;
   try {

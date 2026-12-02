@@ -72,6 +72,16 @@ describe('probeStoragePathWritable (mocked fs)', () => {
     expect(msg).toMatch(/GITNEXUS_STORAGE_(PATH|ROOT)/);
   });
 
+  it('leaves an existing file alone when the exclusive probe create fails', async () => {
+    const target = path.resolve('/repo/.gitnexus');
+    const eexist = Object.assign(new Error('EEXIST: file already exists'), { code: 'EEXIST' });
+    fsMocks.stat.mockResolvedValueOnce({ isDirectory: () => true });
+    fsMocks.open.mockRejectedValueOnce(eexist);
+
+    await expect(probeStoragePathWritable(target)).rejects.toBe(eexist);
+    expect(fsMocks.unlink).not.toHaveBeenCalled();
+  });
+
   it('probes the nearest existing ancestor with mkdtemp when target is missing and ancestor is writable', async () => {
     const ancestor = path.resolve('/repo');
     const target = path.join(ancestor, '.gitnexus', 'branches', 'main');

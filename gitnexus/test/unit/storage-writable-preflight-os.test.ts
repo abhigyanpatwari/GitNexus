@@ -71,9 +71,8 @@ describe.runIf(isPosixNonRoot)('probeStoragePathWritable (POSIX chmod)', () => {
 
 describe.runIf(process.platform === 'win32')('probeStoragePathWritable (Windows icacls)', () => {
   const icaclsExe = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'icacls.exe');
-  const username = process.env.USERNAME || '';
-
   it('rejects icacls-denied existing directory and missing child without creating .gitnexus', async () => {
+    const username = process.env.USERNAME || os.userInfo().username;
     const repo = await makeTempDir('gx-win-ro-');
     const storagePath = path.join(repo, '.gitnexus');
     execFileSync(icaclsExe, [repo, '/deny', `${username}:(W,WD,AD)`], {

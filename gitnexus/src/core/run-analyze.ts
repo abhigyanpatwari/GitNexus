@@ -3055,6 +3055,7 @@ async function runFullAnalysisInner(
     contentRetention,
     cjkSegmentation: getSearchFTSCjkSegmentation(),
     processDetectionBudget,
+    resumesEmbeddingCheckpoint: resumeEmbeddingCheckpoint,
     expensiveGates: {
       parserIdentityMismatch: false,
       runnerIdentityMismatch: false,

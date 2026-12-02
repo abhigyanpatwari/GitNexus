@@ -18,6 +18,7 @@ import {
   probeStoragePathWritable,
   StorageNotWritableError,
 } from '../../src/storage/storage-resolver.js';
+import { resolveSharedStore } from '../../src/storage/shared-store.js';
 import { SCHEMA_FINGERPRINT } from '../../src/core/lbug/schema.js';
 import { resolveAnalysisFeatureVersions } from '../../src/core/analysis-features.js';
 import { ANALYSIS_FEATURES } from '../../src/core/analysis-feature-registry.js';
@@ -180,6 +181,7 @@ const tempRoots: string[] = [];
 const cleanupActions: Array<() => void | Promise<void>> = [];
 
 afterEach(async () => {
+  vi.unstubAllEnvs();
   while (cleanupActions.length > 0) {
     const fn = cleanupActions.pop();
     try {
@@ -198,7 +200,6 @@ afterEach(async () => {
 });
 
 const icaclsExe = path.join(process.env.SystemRoot ?? 'C:\\Windows', 'System32', 'icacls.exe');
-const winUser = process.env.USERNAME || '';
 
 /** A temporary git repository with one commit, cleaned up after the test. */
 function commitRepo(prefix: string): { repo: string; head: string } {
@@ -216,6 +217,7 @@ function commitRepo(prefix: string): { repo: string; head: string } {
 
 async function makeReadOnly(target: string): Promise<void> {
   if (process.platform === 'win32') {
+    const winUser = process.env.USERNAME || os.userInfo().username;
     // (WD,AD) denies file/subdir creation without denying SYNCHRONIZE (which
     // would block scandir on a readable-only directory).
     execFileSync(icaclsExe, [target, '/deny', `${winUser}:(WD,AD)`], {
@@ -243,6 +245,8 @@ describe.skipIf(posixRoot)(
     it('adoption: unused read-only shared slot does not reject a writable local resume with retained work', async () => {
       const root = await fs.mkdtemp(path.join(os.tmpdir(), 'gx-adopt-'));
       tempRoots.push(root);
+      // The shared store lives under the global dir; keep it inside this test's root.
+      vi.stubEnv('GITNEXUS_HOME', path.join(root, 'home'));
       const mainRepo = path.join(root, 'main');
       const worktreeRepo = path.join(root, 'wt');
       await fs.mkdir(mainRepo, { recursive: true });
@@ -268,18 +272,29 @@ describe.skipIf(posixRoot)(
       );
       expect(path.resolve(storagePath)).toBe(path.resolve(localStorage));
 
-      // Even if the shared store root is read-only, writable local resume succeeds.
-      const sharedDir = path.join(mainRepo, '.git', 'gitnexus-shared');
-      await fs.mkdir(sharedDir, { recursive: true });
-      await makeReadOnly(sharedDir);
+      // Even if the shared store this worktree would otherwise use is read-only,
+      // writable local resume succeeds. Its checkout slot stays unused (missing),
+      // so a probe of that slot would land on the read-only store root.
+      const sharedRoot = resolveSharedStore(worktreeRepo)?.root;
+      if (!sharedRoot) throw new Error('expected a shared store for a linked worktree');
+      await fs.mkdir(sharedRoot, { recursive: true });
+      await makeReadOnly(sharedRoot);
+      const resolved = await resolveAnalyzePreflightDirs(worktreeRepo, {});
+      expect(path.resolve(resolved.storagePath)).toBe(path.resolve(localStorage));
       await expect(probeStoragePathWritable(storagePath)).resolves.toBeUndefined();
       await expect(probeStoragePathWritable(metaDir)).resolves.toBeUndefined();
+      const preflight = () =>
+        preflightAnalyzeStorage(worktreeRepo, { repoHasGit: true }, { options: {} });
+      await expect(preflight()).resolves.toBeUndefined();
 
       // When local retained storage itself is read-only, preflight throws StorageNotWritableError naming it.
       await makeReadOnly(localStorage);
       const err = await probeStoragePathWritable(storagePath).catch((e: unknown) => e);
       expect(err).toBeInstanceOf(StorageNotWritableError);
       expect((err as Error).message).toContain(localStorage);
+      const refused = await preflight().catch((e: unknown) => e);
+      expect(refused).toBeInstanceOf(StorageNotWritableError);
+      expect((refused as Error).message).toContain(localStorage);
     });
 
     it('direct programmatic runFullAnalysis throws StorageNotWritableError before acquireIndexLock on read-only repo', async () => {
@@ -380,6 +395,37 @@ describe.skipIf(posixRoot)(
         // Compared against the default budget the index looks stale, so the probe refuses it.
         await expect(preflight()).rejects.toBeInstanceOf(StorageNotWritableError);
         await expect(preflight(budget)).resolves.toBeUndefined();
+      },
+    );
+
+    it.skipIf(process.platform === 'win32')(
+      'preflight reads a --branch run that owns the flat slot from the flat slot',
+      async () => {
+        const { repo, head } = commitRepo('gx-branch-flat-ro-');
+        const branch = execFileSync('git', ['rev-parse', '--abbrev-ref', 'HEAD'], {
+          cwd: repo,
+          encoding: 'utf8',
+        }).trim();
+        const storageDir = path.join(repo, '.gitnexus');
+        await fs.mkdir(storageDir);
+        const budget = resolveProcessDetectionBudget({}, {});
+        const stamp = toProcessDetectionStamp(budget);
+        await fs.writeFile(
+          path.join(storageDir, 'gitnexus.json'),
+          JSON.stringify(upToDateMeta({ lastCommit: head, branch, processDetection: stamp })),
+        );
+        await makeReadOnly(storageDir);
+        const preflight = (label: string) =>
+          preflightAnalyzeStorage(
+            repo,
+            { repoHasGit: true, branch: label },
+            { options: {}, processDetectionBudget: budget },
+          );
+
+        // The run updates the flat slot in place, as resolveWriteTarget places it.
+        await expect(preflight(branch)).resolves.toBeUndefined();
+        // Another label gets a new branch slot, which the run must create.
+        await expect(preflight('other')).rejects.toBeInstanceOf(StorageNotWritableError);
       },
     );
 
@@ -503,6 +549,12 @@ describe('hasRetainedAnalysisWork', () => {
 describe('preflightAnalyzeStorage', () => {
   it('probes the branch slot as well as the flat slot when the run writes', async () => {
     const { repo } = commitRepo('gx-branch-probe-');
+    // A flat slot owned by another branch places `feature` in its own branch slot.
+    await fs.mkdir(path.join(repo, '.gitnexus'));
+    await fs.writeFile(
+      path.join(repo, '.gitnexus', 'gitnexus.json'),
+      JSON.stringify(upToDateMeta({ branch: 'owner' })),
+    );
     await expect(
       preflightAnalyzeStorage(
         repo,

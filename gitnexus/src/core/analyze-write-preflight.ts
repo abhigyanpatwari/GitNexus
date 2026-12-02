@@ -33,6 +33,7 @@ import {
   storeRootOfCheckoutSlot,
   type SharedStoreLayout,
 } from '../storage/shared-store.js';
+import { resolveBranchPlacement } from '../storage/branch-index.js';
 import { resolveOptedInStore } from './shared-store-analyze.js';
 import { getCurrentCommit } from '../storage/git.js';
 import { EMBEDDING_DIMS, schemaFingerprintMismatch, embeddingDimsMismatch } from './lbug/schema.js';
@@ -247,8 +248,12 @@ export async function resolveAnalyzePreflightDirs(
   },
 ): Promise<{ storagePath: string; metaDir: string; sharedStore: SharedStoreLayout | undefined }> {
   const resolved = await resolveAnalyzeStorageSlot(repoPath, options);
-  const metaDir = options.branch
-    ? path.dirname(getStoragePaths(repoPath, options.branch, resolved.storagePath).metaPath)
+  // As in resolveWriteTarget: a label that owns the flat slot updates it in place.
+  const placement = options.branch
+    ? await resolveBranchPlacement(repoPath, options.branch, resolved.storagePath)
+    : {};
+  const metaDir = placement.branch
+    ? path.dirname(getStoragePaths(repoPath, placement.branch, resolved.storagePath).metaPath)
     : resolved.storagePath;
   return {
     storagePath: resolved.storagePath,
@@ -319,6 +324,12 @@ export interface EvaluateAnalyzeWriteNeedInput {
   includeDotDirs?: string[];
   springVendorPrefixes?: string;
   /**
+   * Whether this run resumes the index's embedding checkpoint, as decided
+   * under the lock. A published run hands only a resumed checkpoint to the
+   * embedding phase. Leave `undefined` before that decision.
+   */
+  resumesEmbeddingCheckpoint?: boolean;
+  /**
    * Gates that require native DB, parser provenance, analyzer identity, or
    * git working-tree hashing. Omit (or leave fields `undefined`) on the CLI
    * preflight so unknown cases return `'unknown'` instead of probing early.
@@ -381,14 +392,14 @@ function optionReasons({ existingMeta, currentCommit, options }: EvaluateAnalyze
 /** The indexed commit and unfinished embedding work. */
 function runStateReasons(
   existingMeta: Partial<RepoMeta>,
-  { currentCommit, options }: EvaluateAnalyzeWriteNeedInput,
+  { currentCommit, options, resumesEmbeddingCheckpoint }: EvaluateAnalyzeWriteNeedInput,
 ): string[] {
   const reasons: string[] = [];
   if (existingMeta.lastCommit !== currentCommit) reasons.push('commit-mismatch');
   const checkpoint = existingMeta.embeddingCheckpoint;
-  if (checkpoint && !(options.graphPublication && !checkpoint.recovery)) {
-    reasons.push('embedding-checkpoint');
-  }
+  const handedOn =
+    options.graphPublication && resumesEmbeddingCheckpoint !== false && !checkpoint?.recovery;
+  if (checkpoint && !handedOn) reasons.push('embedding-checkpoint');
   return reasons;
 }
 
