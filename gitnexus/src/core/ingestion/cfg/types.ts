@@ -268,8 +268,9 @@ export interface FunctionCfg {
   readonly functionName?: string;
   /**
    * Sorted unique characters that `param0` is proven to lie in (#3913), when
-   * the body is `return /^[class]$/i.test(param0)` (or an expression-bodied
-   * equivalent) with a refused-form-free class. Omit-when-absent.
+   * the body is `return /^[class]+(?![\s\S])/i.test(param0)` (or an
+   * expression-bodied equivalent) with a refused-form-free class. `$` end
+   * anchors are refused (JS trailing-newline hole). Omit-when-absent.
    */
   readonly barrierAlphabet?: string;
   /** Source span of the owning function — anchors the BasicBlock node ids. */

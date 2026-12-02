@@ -1,9 +1,11 @@
 /**
  * Language-neutral barrier alphabet checks (#3913 review).
  *
- * A validator body that proves `param0 ∈ alphabet` (via `^…$.test(param0)`)
- * may suppress only sink kinds whose safe alphabet contains that set.
- * Unknown / unsafe regex shapes yield no alphabet — never kill.
+ * A validator body that proves `param0 ∈ alphabet` (via
+ * `^[class]+(?![\s\S]).test(param0)`) may suppress only sink kinds whose safe
+ * alphabet contains that set. `$` is refused: in JS it can match before a
+ * trailing line terminator, so the string may contain characters outside the
+ * class. Unknown / unsafe regex shapes yield no alphabet — never kill.
  */
 import type { SinkKind } from './source-sink-config.js';
 
@@ -40,13 +42,13 @@ export function expandCharClassBody(body: string): string | undefined {
 }
 
 /**
- * Parse a full regex pattern that must be `^[class]+$` or `^[class]*$` /
- * `^[class]$` with no other metacharacters. Returns the expanded alphabet
- * or undefined when the pattern is refused.
+ * Parse a full regex pattern that must be `^[class]+(?![\s\S])` (or `*` /
+ * `{n}` / bare class) with no other metacharacters. `$` is refused (trailing
+ * newline hole). Returns the expanded alphabet or undefined when refused.
  */
 export function alphabetFromAnchoredPattern(pattern: string): string | undefined {
-  // Must be ^…$ with a single character class and optional + / * / {n} quantifier.
-  const m = /^\^\[([^\]]+)\](?:\+|\*|\{\d+(?:,\d*)?})?\$$/.exec(pattern);
+  // ^[class] quantifier? (?![\s\S]) — end-of-input without the JS `$` newline hole.
+  const m = /^\^\[([^\]]+)\](?:\+|\*|\{\d+(?:,\d*)?})?\(\?!\[\\s\\S\]\)$/.exec(pattern);
   if (!m) return undefined;
   return expandCharClassBody(m[1]);
 }

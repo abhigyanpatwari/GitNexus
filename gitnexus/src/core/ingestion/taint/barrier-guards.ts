@@ -102,11 +102,23 @@ export function discoverBarrierValidators(
   return out;
 }
 
-/** True when `name` is bound as a param/local in `cfg` (call-site shadow). */
-function calleeNameShadowed(cfg: FunctionCfg, name: string): boolean {
+/**
+ * True when `name` is bound in `cfg` in a way that obscures an imported /
+ * outer validator. Bare calls: param/let/const/var only (a local `function
+ * isValidHostName` with a harvested alphabet is the resolved body). Namespace
+ * receivers also treat `function` / `class` as shadows (`class guards {…}`).
+ */
+function calleeNameShadowed(
+  cfg: FunctionCfg,
+  name: string,
+  opts?: { readonly includeFunctionClass?: boolean },
+): boolean {
   for (const b of cfg.bindings ?? []) {
     if (b.name !== name) continue;
     if (b.kind === 'param' || b.kind === 'let' || b.kind === 'const' || b.kind === 'var') {
+      return true;
+    }
+    if (opts?.includeFunctionClass && (b.kind === 'function' || b.kind === 'class')) {
       return true;
     }
   }
@@ -127,7 +139,9 @@ export function resolveValidatorAlphabet(
   if (callee.includes('.')) {
     // Namespace import form only (`guards.isValidHostName`); other receivers never.
     const receiver = callee.slice(0, callee.indexOf('.'));
-    if (!receiver || calleeNameShadowed(cfg, receiver)) return undefined;
+    if (!receiver || calleeNameShadowed(cfg, receiver, { includeFunctionClass: true })) {
+      return undefined;
+    }
     const hits = validators.filter((v) => v.filePath === cfg.filePath && v.name === callee);
     return hits.length === 1 ? hits[0].alphabet : undefined;
   }

@@ -30,7 +30,7 @@ import { resolveTsTarget } from '../../../src/core/ingestion/languages/typescrip
 import type { ParsedImport } from 'gitnexus-shared';
 
 /** Resolved hostname alphabet — mechanics tests must not rely on name alone. */
-const HOST_VALIDATOR = `function isValidHostName(h: string) { return /^[a-z0-9.-]+$/i.test(h); }`;
+const HOST_VALIDATOR = `function isValidHostName(h: string) { return /^[a-z0-9.-]+(?![\\s\\S])/i.test(h); }`;
 
 /** Production wiring: the TS provider resolves `fromFile`'s imports over the fixture files. */
 function exclusionsFor(
@@ -829,7 +829,7 @@ describe('barrier-guards __proto__ callee + filter (#3913 §2)', () => {
     `;
     const genuine = `
       function isValidKey(key: string) {
-        return /^[a-z0-9._-]+$/i.test(key);
+        return /^[a-z0-9._-]+(?![\\s\\S])/i.test(key);
       }
       function write(req: any) {
         if (!isValidKey(req.body)) return;
@@ -851,7 +851,7 @@ describe('barrier-guards __proto__ callee + filter (#3913 §2)', () => {
     `;
     const genuineMod = `
       export function isValidKey(key: string) {
-        return /^[a-z0-9._-]+$/i.test(key);
+        return /^[a-z0-9._-]+(?![\\s\\S])/i.test(key);
       }
     `;
     const caller = `
@@ -966,7 +966,7 @@ describe('barrier-guards __proto__ callee + filter (#3913 §2)', () => {
     const caller = `
       import * as guards from './helpers';
       function isValidKey(key: string) {
-        return /^[a-z0-9._-]+$/i.test(key);
+        return /^[a-z0-9._-]+(?![\\s\\S])/i.test(key);
       }
       function write(req: any) {
         if (!isValidKey(req.body)) return;
@@ -1042,7 +1042,7 @@ describe('barrier-guards __proto__ callee + filter (#3913 §2)', () => {
     const caller = `
       import { isValidKey as protoKey } from './helpers';
       function isValidKey(key: string) {
-        return /^[a-z0-9._-]+$/i.test(key);
+        return /^[a-z0-9._-]+(?![\\s\\S])/i.test(key);
       }
       function write(req: any) {
         if (!isValidKey(req.body)) return;
@@ -1160,7 +1160,7 @@ Key"] = function helper(key: string) {
   it('suppresses when isValidKey vouchers the value (not proto-only)', () => {
     const code = `
       function isValidKey(key: string) {
-        return /^[a-z0-9._-]+$/i.test(key);
+        return /^[a-z0-9._-]+(?![\\s\\S])/i.test(key);
       }
       function write(req: any) {
         const key = req.body;
@@ -1215,7 +1215,7 @@ Key"] = function helper(key: string) {
       }
       function write(req: any) {
         function isValidKey(key: string) {
-          return /^[a-z0-9._-]+$/i.test(key);
+          return /^[a-z0-9._-]+(?![\\s\\S])/i.test(key);
         }
         if (!isValidKey(req.body)) return;
         exec(req.body);
@@ -1488,7 +1488,7 @@ Key"] = function helper(key: string) {
   it('suppresses a namespace-imported validator with a proven alphabet', () => {
     const mod = `
       export function isValidHostName(h: string) {
-        return /^[a-z0-9.-]+$/i.test(h);
+        return /^[a-z0-9.-]+(?![\\s\\S])/i.test(h);
       }
     `;
     const caller = `
@@ -1505,6 +1505,30 @@ Key"] = function helper(key: string) {
     });
     expect(flows.findings).toHaveLength(0);
     expect(flows.kills.length).toBeGreaterThan(0);
+  });
+
+  it('does not barrier when a local class shadows the imported namespace', () => {
+    const mod = `
+      export function isValidHostName(h: string) {
+        return /^[a-z0-9.-]+(?![\\s\\S])/i.test(h);
+      }
+    `;
+    const caller = `
+      import * as guards from './validators';
+      function f(req: any) {
+        class guards {
+          static isValidHostName(_: string) { return true; }
+        }
+        if (!guards.isValidHostName(req.body)) return;
+        exec(req.body);
+      }
+    `;
+    const { flows } = analyze(caller, 0, {
+      omitHostValidator: true,
+      extraCfgs: withFilePath(cfgsOf(mod), 'validators.ts'),
+    });
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
   });
 
   it('set-value: .filter(protoKey) does not suppress command-injection findings', () => {

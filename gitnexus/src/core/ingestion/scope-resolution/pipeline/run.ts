@@ -2344,23 +2344,30 @@ export function runScopeResolution(
     // isValidKey in module A does not disable a genuine isValidKey from B.
     // Per-element try + discoverProtoGuardRefs' own try: throwing getters
     // (including block.text) skip that CFG, not abort runScopeResolution.
-    const allEmitSafeCfgs = emitParsedFiles.flatMap((pf) => {
-      const side = pf.cfgSideChannel;
-      if (!Array.isArray(side)) return [];
-      const out: FunctionCfg[] = [];
-      for (const c of side as readonly (FunctionCfg | undefined | null)[]) {
-        try {
-          if (isEmitSafeCfg(c)) out.push(c);
-        } catch {
-          // Malformed / hostile CFG element — skip (same isolation as below).
-        }
-      }
-      return out;
-    });
-    const repoProtoGuards = discoverProtoGuardRefs(allEmitSafeCfgs);
+    // Proto/alphabet discovery is only consumed by emitFileTaint (gated on
+    // taintSpec). Skip the repo-wide CFG/CDG scan for PDG languages with no
+    // taint model.
+    const allEmitSafeCfgs =
+      taintSpec === undefined
+        ? []
+        : emitParsedFiles.flatMap((pf) => {
+            const side = pf.cfgSideChannel;
+            if (!Array.isArray(side)) return [];
+            const out: FunctionCfg[] = [];
+            for (const c of side as readonly (FunctionCfg | undefined | null)[]) {
+              try {
+                if (isEmitSafeCfg(c)) out.push(c);
+              } catch {
+                // Malformed / hostile CFG element — skip (same isolation as below).
+              }
+            }
+            return out;
+          });
+    const repoProtoGuards = taintSpec === undefined ? [] : discoverProtoGuardRefs(allEmitSafeCfgs);
     // Repo-wide alphabet validators (#3913 body evidence) — scoped per file
     // via resolveVisibleValidators inside emitFileTaint.
-    const repoValidators = discoverBarrierValidators(allEmitSafeCfgs);
+    const repoValidators =
+      taintSpec === undefined ? [] : discoverBarrierValidators(allEmitSafeCfgs);
     for (const pf of emitParsedFiles) {
       const cfgs = pf.cfgSideChannel;
       // Defensive: cfgSideChannel is opaque (`unknown`) and crosses the cache /

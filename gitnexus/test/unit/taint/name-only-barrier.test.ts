@@ -44,7 +44,7 @@ function run(code: string, s = spec('command-injection', 'exec')) {
 
 const guarded = (callee = 'isValidHostName', sink = 'exec') =>
   `function f(req: any) { if (!${callee}(req.body)) return; ${sink}(req.body); }`;
-const HOST = `function isValidHostName(h: string) { return /^[a-z0-9.-]+$/i.test(h); }`;
+const HOST = `function isValidHostName(h: string) { return /^[a-z0-9.-]+(?![\\s\\S])/i.test(h); }`;
 
 describe('barrier guards must not trust a validator name alone (#3913 review)', () => {
   it.each([
@@ -63,6 +63,14 @@ describe('barrier guards must not trust a validator name alone (#3913 review)', 
     [
       'a shell-metacharacter',
       `${guarded()}\nfunction isValidHostName(h: string) { return /^[a-z ;&|]+$/.test(h); }`,
+    ],
+    [
+      'a dollar-anchored',
+      `${guarded()}\nfunction isValidHostName(h: string) { return /^[a-z0-9.-]+$/i.test(h); }`,
+    ],
+    [
+      'an async',
+      `${guarded()}\nasync function isValidHostName(h: string) { return /^[a-z0-9.-]+(?![\\s\\S])/i.test(h); }`,
     ],
     [
       'a parameter-shadowed',

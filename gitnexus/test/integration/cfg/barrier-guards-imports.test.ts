@@ -25,7 +25,7 @@ const protoOnly = `export function isValidKey(key: string) {
 `;
 
 const genuine = `export function isValidKey(key: string) {
-  return /^[a-z0-9._-]+$/i.test(key);
+  return /^[a-z0-9._-]+(?![\\s\\S])/i.test(key);
 }
 `;
 

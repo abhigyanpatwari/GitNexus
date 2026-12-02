@@ -219,6 +219,8 @@ export class TsHarvester {
 
   decorate(cfg: FunctionCfg): FunctionCfg {
     const functionName = resolveTsFunctionName(this.fnNode);
+    // Async/generator bodies are not synchronous validators — a call returns a
+    // Promise/iterator, so `if (!isValid(x))` does not reject bad input.
     const barrierAlphabet = harvestTsBarrierAlphabet(this.fnNode);
     const extras = {
       ...(functionName ? { functionName } : {}),
@@ -1559,9 +1561,13 @@ function alphabetFromRegexTestCall(expr: SyntaxNode, param: string): string | un
 
 /**
  * Harvest `barrierAlphabet` when the body is solely
- * `return /^[class]$/i.test(param0)` or an expression-bodied equivalent.
+ * `return /^[class]+(?![\s\S])/i.test(param0)` or an expression-bodied
+ * equivalent. Async and generator functions never harvest — their calls are
+ * not synchronous boolean validators.
  */
 export function harvestTsBarrierAlphabet(fnNode: SyntaxNode): string | undefined {
+  if (fnNode.type.includes('generator')) return undefined;
+  if (fnNode.children.some((child) => child.type === 'async')) return undefined;
   const param = firstFormalName(fnNode);
   if (!param) return undefined;
   const body = fnNode.childForFieldName('body') ?? fnNode.namedChildren.at(-1);
@@ -1575,7 +1581,7 @@ export function harvestTsBarrierAlphabet(fnNode: SyntaxNode): string | undefined
     if (!ret) return undefined;
     return alphabetFromRegexTestCall(ret, param);
   }
-  // Expression-bodied arrow: `param => /^…$/.test(param)`
+  // Expression-bodied arrow: `param => /^…(?![\s\S])/.test(param)`
   return alphabetFromRegexTestCall(body, param);
 }
 

@@ -30,16 +30,21 @@ describe('expandCharClassBody', () => {
 });
 
 describe('alphabetFromAnchoredPattern', () => {
-  it('accepts ^[class]+$ / *$ / {n}', () => {
-    expect(alphabetFromAnchoredPattern('^[a-z0-9.-]+$')).toBe(expandCharClassBody('a-z0-9.-'));
-    expect(alphabetFromAnchoredPattern('^[0-9]*$')).toBe(SQL_SAFE_ALPHABET);
-    expect(alphabetFromAnchoredPattern('^[A-Z]{1,8}$')).toBe(expandCharClassBody('A-Z'));
+  it('accepts ^[class]+(?![\\s\\S]) / * / {n}', () => {
+    expect(alphabetFromAnchoredPattern(String.raw`^[a-z0-9.-]+(?![\s\S])`)).toBe(
+      expandCharClassBody('a-z0-9.-'),
+    );
+    expect(alphabetFromAnchoredPattern(String.raw`^[0-9]*(?![\s\S])`)).toBe(SQL_SAFE_ALPHABET);
+    expect(alphabetFromAnchoredPattern(String.raw`^[A-Z]{1,8}(?![\s\S])`)).toBe(
+      expandCharClassBody('A-Z'),
+    );
   });
 
-  it('refuses unanchored, alternation, and bare dots', () => {
+  it('refuses $, unanchored, alternation, and bare dots', () => {
+    expect(alphabetFromAnchoredPattern('^[a-z0-9.-]+$')).toBeUndefined();
     expect(alphabetFromAnchoredPattern('[a-z]+')).toBeUndefined();
-    expect(alphabetFromAnchoredPattern('^[a-z]+|[0-9]+$')).toBeUndefined();
-    expect(alphabetFromAnchoredPattern('^.*$')).toBeUndefined();
+    expect(alphabetFromAnchoredPattern(String.raw`^[a-z]+|[0-9]+(?![\s\S])`)).toBeUndefined();
+    expect(alphabetFromAnchoredPattern(String.raw`^.*(?![\s\S])`)).toBeUndefined();
   });
 });
 
