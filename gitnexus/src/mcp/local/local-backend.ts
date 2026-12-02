@@ -4912,6 +4912,18 @@ export class LocalBackend {
           this.logKeywordOnlyEmbeddings();
           return [];
         }
+        // Only now are there legacy vectors to refuse: a never-embedded index
+        // keeps the keyword-only notice above. Still before any model load.
+        const { resolveEmbeddingIdentity } =
+          await import('../../core/embeddings/embedding-identity.js');
+        const { legacyVectorsServable } =
+          await import('../../core/embeddings/embedding-job-identity.js');
+        if (!legacyVectorsServable(resolveEmbeddingIdentity())) {
+          if (degraded)
+            degraded.reason =
+              'Semantic search is unavailable because local embedding validation changed. Run gitnexus analyze --embeddings to rebuild; existing vectors are retained.';
+          return [];
+        }
 
         const { embedQuery, getEmbeddingDims } = await import('../core/embedder.js');
         const queryVec = await embedQuery(query);

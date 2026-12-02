@@ -9,7 +9,7 @@ import {
 } from 'gitnexus-shared';
 import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { splitImportStatement } from './import-decomposer.js';
-import { interpretPythonImport } from './interpret.js';
+import { interpretPythonImport, interpretPythonTypeBinding } from './interpret.js';
 import { reconcilePythonImportClaims, type PythonImportClaim } from './import-claims.js';
 
 const COMPREHENSIONS = new Set([
@@ -25,6 +25,9 @@ const CONDITIONAL = new Set([
   'try_statement',
   'match_statement',
 ]);
+/** A string annotation (PEP 484 forward reference): Python evaluates it later. */
+const isQuoted = (text: string): boolean => /^(["']).*\1$/s.test(text);
+
 interface Environment {
   node: SyntaxNode;
   kind: ScopeKind;
@@ -372,6 +375,46 @@ export function applyPythonLexicalBindings(
     }
     return module;
   };
+  // `from __future__ import annotations` (PEP 563) defers every annotation.
+  const futureAnnotations = root.namedChildren.some(
+    (node) =>
+      node.type === 'future_import_statement' &&
+      node
+        .childrenForFieldName('name')
+        .some((name) => (name.childForFieldName('name') ?? name).text === 'annotations'),
+  );
+  // Each environment's reconciled claims by name, indexed once on first use.
+  const claimsByName = new Map<Environment, Map<string, NameClaim[]>>();
+  const claimsNamed = (env: Environment, name: string): NameClaim[] | undefined => {
+    let index = claimsByName.get(env);
+    if (index === undefined) {
+      index = new Map();
+      for (const claim of env.claims) {
+        const claimName = claim.name;
+        const named = index.get(claimName);
+        if (named) named.push(claim);
+        else index.set(claimName, [claim]);
+      }
+      claimsByName.set(env, index);
+    }
+    return index.get(name);
+  };
+  /** Does the nearest environment that binds `name` (re)bind it after `at`?
+   *  Then the value at module end can differ from the one bound at `at`. */
+  const boundAfter = (from: Environment, name: string, at: Range): boolean => {
+    for (let env: Environment | undefined = from; env; env = env.parent) {
+      const claims = claimsNamed(env, name);
+      if (claims === undefined) continue;
+      return claims.some(
+        (claim) =>
+          claim.availableFrom !== undefined &&
+          (claim.availableFrom.startLine > at.startLine ||
+            (claim.availableFrom.startLine === at.startLine &&
+              claim.availableFrom.startCol > at.startCol)),
+      );
+    }
+    return false;
+  };
   const policyFor = (env: Environment) => ({
     allowImplicitReceiver: false,
     callerScopeIsAuthoritative: true,
@@ -486,6 +529,28 @@ export function applyPythonLexicalBindings(
             ? env.parent
             : env;
         extra['@type.lookup-scope'] = syntheticCapture('@type.lookup-scope', node, id(lookupEnv));
+        // A deferred parameter or return annotation (a string, or any one under
+        // `from __future__ import annotations`) is evaluated after the module
+        // has run, so it sees the module-end binding (`typing.get_type_hints`).
+        // When the nearest environment binding the name (re)binds it after the
+        // `def` (a class defined later, the method's own class in
+        // `def from_config(cls) -> "UserService"`, or a later class shadowing an
+        // earlier import), the name is read with no position and resolves to
+        // the latest binding, as a reference inside the body would. When every
+        // binding precedes the `def`, both readings agree and the position is
+        // kept. An eager annotation is evaluated at the `def` and always keeps
+        // its position. Only the name the resolver looks up decides:
+        // `models.User` looks up `models`, `"Config[Later]"` `Config`.
+        const written = match['@type-binding.type']?.text.trim() ?? '';
+        const lookedUp =
+          (match['@type-binding.parameter'] || match['@type-binding.return']) &&
+          interpretPythonTypeBinding(match)?.rawTypeName;
+        if (lookedUp && (futureAnnotations || isQuoted(written) || isQuoted(lookedUp))) {
+          const unquoted = isQuoted(lookedUp) ? lookedUp.slice(1, -1) : lookedUp;
+          const [head = ''] = unquoted.split(/[.[]/, 1);
+          if (boundAfter(lookupEnv, head.trim(), mapRange(range(node))))
+            extra['@type.lookup-deferred'] = syntheticCapture('@type.lookup-deferred', node, '');
+        }
       }
       return { ...referenceMatch, ...extra };
     });
