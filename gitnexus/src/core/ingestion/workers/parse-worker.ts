@@ -3,6 +3,7 @@ import {
   type FetchWrapperFacts,
   type FetchWrapperReexport,
 } from '../route-extractors/fetch-wrapper.js';
+import type { FetchUrlBase, FetchUrlConstant } from '../route-extractors/fetch-url-base.js';
 import { parentPort, threadId, workerData } from 'node:worker_threads';
 import {
   boundCallableStartPosition,
@@ -306,6 +307,12 @@ export interface ExtractedFetchCall {
    * (text scans or callable forms the identity walk cannot name) (#3644).
    */
   enclosingId?: string | null;
+  /**
+   * What the leading `${name}` of a template URL names, when it may hold a
+   * path. The routes phase tries the URL under that path before the URL as
+   * written, where the leading `${…}` is read as an origin.
+   */
+  urlBase?: FetchUrlBase;
 }
 
 export interface FetchWrapperDef extends FetchWrapperFacts {
@@ -503,6 +510,8 @@ export interface ParseWorkerResult {
   /** URL-bearing candidates, kept separate from confirmed outward-call sinks. */
   fetchWrapperCalls?: FetchWrapperCall[];
   fetchWrapperReexports?: FetchWrapperReexport[];
+  /** Exported URL bases that carry a path, for the calls that import one. */
+  fetchUrlConstants?: FetchUrlConstant[];
   decoratorRoutes: ExtractedDecoratorRoute[];
   /** JSON-safe per-file provider facts; relationships are resolved on every run. */
   routeFacts?: { filePath: string; facts: unknown; routePosition: number }[];
@@ -1991,11 +2000,20 @@ const processFileGroupFiles = (
         // variable, so the sink signal was absent from 94% of them and
         // sink-terminated flows could effectively never fire.
         const fetchEnclosingId = requestEnclosingId(captureMap['route.fetch']);
+        let urlBase: FetchUrlBase | undefined;
+        if (urlNode && parsedFile && !httpFailed) {
+          try {
+            urlBase = provider.extractFetchUrlBase?.(urlNode, parsedFile, lineOffset);
+          } catch (err) {
+            httpFailure(err);
+          }
+        }
         result.fetchCalls.push({
           filePath: file.path,
           fetchURL: urlNode ? urlNode.text : '',
           lineNumber: captureMap['route.fetch'].startPosition.row + lineOffset,
           enclosingId: fetchEnclosingId,
+          ...(urlBase ? { urlBase } : {}),
         });
         continue;
       }
@@ -3163,6 +3181,11 @@ const processFileGroupFiles = (
         }
         for (const reexport of reexports ?? [])
           (result.fetchWrapperReexports ??= []).push(reexport);
+        const urlConstants = provider.extractFetchUrlConstants?.(tree, parsedFile, lineOffset);
+        if (urlConstants?.length) {
+          result.fetchUrlConstants ??= [];
+          result.fetchUrlConstants.push(...urlConstants);
+        }
         if (routeFacts)
           (result.routeFacts ??= []).push({
             filePath: file.path,

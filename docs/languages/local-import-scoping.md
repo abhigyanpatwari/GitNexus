@@ -189,6 +189,23 @@ Barrels follow ECMAScript `ResolveExport`. A local or named export shadows
 modules export as different bindings is ambiguous, whether or not either is a
 wrapper. Two export names of one declaration are one binding.
 
+A request URL that opens with one `${name}` followed by a path is also read under
+the path that name holds: `${API_BASE}/users` with `API_BASE = '/api'` requests
+`/api/users`. The name must be a stable binding, a
+constant of the file or an import followed through the same module resolver and
+barrel rules as a wrapper. The path is read from a string, a template or a `+`
+concatenation of such values, from the right side of `||` or `??` when the left
+side is not static (`process.env.API_URL || '/api'`), and from a URL on a
+loopback host. A leading part that is not static stands for an origin, as the
+leading `${…}` of a request URL does; an imported binding never does, because it
+may carry a path itself. The URL as written, where the leading `${…}` is an
+origin, keeps its own link: a proxy that drops the prefix, or a mount the graph
+does not join, serves the request from the route that reading reaches. A
+reassigned binding, a parameter, a member such as `config.api`, a conditional
+and a named host (`https://api.example.com/v1`) give no base path. See the
+[base path cases](../../gitnexus/test/unit/fetch-url-base.test.ts) and the
+[pipeline test](../../gitnexus/test/integration/fetch-url-base-pipeline.test.ts).
+
 Some recall is given up deliberately. A helper that conditionally rebinds its
 parameter, as in `if (!app) { var app = express(); }`, loses that parameter's
 provenance: the initialized `var` is a write. A dynamic-import shim such as

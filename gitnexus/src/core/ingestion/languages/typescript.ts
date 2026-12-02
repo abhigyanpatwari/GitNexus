@@ -534,6 +534,10 @@ const httpExtraction = {
     httpContext(tree, parsedFile, lineOffset).calls(),
   extractFetchWrapperReexports: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) =>
     httpContext(tree, parsedFile, lineOffset).reexports(),
+  extractFetchUrlBase: (url: Parser.SyntaxNode, parsedFile: ParsedFile, lineOffset: number) =>
+    httpContext(url.tree, parsedFile, lineOffset).urlBase(url),
+  extractFetchUrlConstants: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) =>
+    httpContext(tree, parsedFile, lineOffset).urlConstants(),
   extractFetchWrapperFacts: (
     definition: Parser.SyntaxNode,
     name: Parser.SyntaxNode | undefined,

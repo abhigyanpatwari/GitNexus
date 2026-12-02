@@ -9,6 +9,12 @@ import {
   type FetchUrlExpression,
 } from './fetch-url-expression.js';
 import {
+  readUrlBasePath,
+  urlBaseName,
+  type FetchUrlBase,
+  type FetchUrlConstant,
+} from './fetch-url-base.js';
+import {
   bindingKey,
   createLexicalBindings,
   importBindingKey,
@@ -72,6 +78,10 @@ export interface FetchWrapperContext {
   facts(definition: Node, nameNode?: Node): FetchWrapperFacts | undefined;
   calls(): FetchWrapperCall[];
   reexports(): FetchWrapperReexport[];
+  /** What the leading `${name}` of a URL template names, when it may hold a path. */
+  urlBase(url: Node | null | undefined): FetchUrlBase | undefined;
+  /** Exported bindings whose value reads as a URL base with a path. */
+  urlConstants(): FetchUrlConstant[];
 }
 
 const firstNamed = (node: Node | null | undefined): Node | null =>
@@ -894,9 +904,45 @@ export function createFetchWrapperContext(
     factsCache.set(key, result);
     return result;
   };
+  // One base serves every request of its file: read its initializer once.
+  const basePaths = new Map<string, string | undefined>();
+  const basePath = (id: string): string | undefined => {
+    if (basePaths.has(id)) return basePaths.get(id);
+    const path = readUrlBasePath(bindingValues.get(id), (name) => {
+      const key = stableBinding(name);
+      if (!key) return undefined;
+      if (imports.has(key) || invalid.has(key)) return 'opaque';
+      const value = bindingValues.get(key);
+      return value ? { id: key, value } : undefined;
+    });
+    basePaths.set(id, path);
+    return path;
+  };
+  const urlBase: FetchWrapperContext['urlBase'] = (url) => {
+    const name = urlBaseName(url);
+    const id = name ? stableBinding(name) : undefined;
+    if (!id || invalid.has(id)) return undefined;
+    const target = imports.get(id);
+    if (target)
+      return target.kind === 'import'
+        ? { kind: 'import', specifier: target.specifier, importedName: target.importedName }
+        : undefined;
+    const path = basePath(id);
+    return path === undefined ? undefined : { kind: 'path', path };
+  };
   return {
     bindings,
     facts,
+    urlBase,
+    urlConstants: () => {
+      const result: FetchUrlConstant[] = [];
+      for (const [id, names] of exports) {
+        if (invalid.has(id) || imports.has(id)) continue;
+        const path = basePath(id);
+        if (path !== undefined) result.push({ filePath, exportedNames: [...names], path });
+      }
+      return result;
+    },
     reexports: () => {
       const result: FetchWrapperReexport[] = [];
       for (const imported of parsedFile.parsedImports) {
@@ -941,6 +987,7 @@ export function createFetchWrapperContext(
         const functionName = calleeName(callee);
         if (!functionName) continue;
         const target = targetOf(callee, !deferredCalls.has(call));
+        const base = urlBase(argument);
         calls.push({
           filePath,
           functionName,
@@ -948,6 +995,7 @@ export function createFetchWrapperContext(
           lineNumber: call.startPosition.row + lineOffset + 1,
           target,
           callPosition: { row: call.startPosition.row, column: call.startPosition.column },
+          ...(base ? { urlBase: base } : {}),
         });
       }
       return calls;

@@ -284,7 +284,16 @@ export function resolveFetchWrapperTargets(
   calls: readonly FetchWrapperCall[],
   resolveModuleTargets: (fromFile: string, specifier: string) => readonly string[],
   reexports: readonly FetchWrapperReexport[] = [],
-): { definitions: FetchWrapperDef[]; calls: FetchWrapperCall[] } {
+): {
+  definitions: FetchWrapperDef[];
+  calls: FetchWrapperCall[];
+  /** The module and export name an import reaches through the same barrel walk. */
+  resolveImport(
+    fromFile: string,
+    specifier: string,
+    importedName: string,
+  ): { filePath: string; importedName: string } | undefined;
+} {
   const modules = new Map<string, readonly string[]>();
   const moduleTargets = (filePath: string, specifier: string): readonly string[] => {
     const key = `${filePath}\0${specifier}`;
@@ -480,5 +489,11 @@ export function resolveFetchWrapperTargets(
         ? { ...call, target: resolve(call.filePath, call.target) }
         : call,
     ),
+    resolveImport: (fromFile, specifier, importedName) => {
+      const target = resolve(fromFile, { kind: 'import', specifier, importedName });
+      return target.kind === 'resolved-import'
+        ? { filePath: target.filePath, importedName: target.importedName }
+        : undefined;
+    },
   };
 }

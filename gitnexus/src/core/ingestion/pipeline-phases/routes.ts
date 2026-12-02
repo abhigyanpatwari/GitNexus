@@ -19,6 +19,7 @@ import type { ExtractedFetchCall } from '../workers/parse-worker.js';
 import { isTemplateRouteCandidate } from '../utils/template-file.js';
 import { nextjsFileToRouteURL, normalizeFetchURL } from '../route-extractors/nextjs.js';
 import { buildFetchWrapperIndex } from '../route-extractors/fetch-wrapper-index.js';
+import { withUrlBasePath } from '../route-extractors/fetch-url-base.js';
 import { expoFileToRouteURL } from '../route-extractors/expo.js';
 import { phpFileToRouteURL } from '../route-extractors/php.js';
 import {
@@ -138,6 +139,19 @@ function markUnverifiedConsumers(
     }
     if (count > 0) route.properties.unverifiedConsumers = count;
   }
+}
+
+/**
+ * The URL of a call under the path its base constant holds: `${API_BASE}/users`
+ * with `API_BASE = '/api'` requests `/api/users`. It is a second reading, beside
+ * the URL as written, where the leading `${…}` is an origin. Both are kept: a
+ * proxy that drops the prefix or a mount this graph does not join serves the
+ * request from the route the written URL reaches.
+ */
+function urlUnderBase(call: ExtractedFetchCall): string | undefined {
+  return call.urlBase?.kind === 'path'
+    ? withUrlBasePath(call.fetchURL, call.urlBase.path)
+    : undefined;
 }
 
 /** Per-phase memoization for immutable source inputs. Undefined is a cached result too. */
@@ -629,14 +643,26 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
     const configuredWrappers = (ctx.options?.fetchWrappers ?? []).filter(
       (n): n is string => typeof n === 'string' && n.trim().length > 0,
     );
+    // A direct request through a base constant is also read under its base path.
+    if (routeRegistry.size > 0) {
+      const direct = allFetchCalls.length;
+      for (let i = 0; i < direct; i++) {
+        const based = urlUnderBase(allFetchCalls[i]);
+        if (based !== undefined) allFetchCalls.push({ ...allFetchCalls[i], fetchURL: based });
+      }
+    }
+
     // The index is only worth building when a candidate call can match a route.
     const wrapperCalls = allFetchWrapperCalls ?? [];
     const unprovenCalls: ExtractedFetchCall[] = [];
     if (routeRegistry.size > 0 && wrapperCalls.length > 0) {
       const wrappers = buildFetchWrapperIndex(allFetchWrapperDefs ?? [], configuredWrappers);
       for (const call of wrapperCalls) {
-        const urls = wrappers.urlsForCall(call);
-        if (urls.length === 0 && !wrappers.isWrapperCall(call)) unprovenCalls.push(call);
+        // A wrapper transforms what it is given, so it is given both readings.
+        const based = urlUnderBase(call);
+        const readings = based === undefined ? [call] : [call, { ...call, fetchURL: based }];
+        const urls = new Set(readings.flatMap((reading) => wrappers.urlsForCall(reading)));
+        if (urls.size === 0 && !wrappers.isWrapperCall(call)) unprovenCalls.push(...readings);
         for (const fetchURL of urls) allFetchCalls.push({ ...call, fetchURL });
       }
     }

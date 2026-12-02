@@ -1,0 +1,76 @@
+/**
+ * Cost of reading URL bases as a file grows: one base serves every request of
+ * its file, so its initializer is read once however many requests go through it.
+ */
+import { describe, expect, it, vi } from 'vitest';
+import Parser from 'tree-sitter';
+import TypeScript from 'tree-sitter-typescript';
+import { createFetchWrapperContext } from '../../src/core/ingestion/route-extractors/fetch-wrapper.js';
+import * as urlBase from '../../src/core/ingestion/route-extractors/fetch-url-base.js';
+import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
+import { typescriptProvider } from '../../src/core/ingestion/languages/typescript.js';
+
+vi.mock('../../src/core/ingestion/route-extractors/fetch-url-base.js', async (importOriginal) => {
+  const actual = await importOriginal<typeof urlBase>();
+  return { ...actual, readUrlBasePath: vi.fn(actual.readUrlBasePath) };
+});
+
+const parser = new Parser();
+parser.setLanguage(TypeScript.typescript);
+
+function contextOf(source: string) {
+  const tree = parser.parse(source);
+  const parsedFile = extractParsedFile(
+    typescriptProvider,
+    source,
+    'client.ts',
+    undefined,
+    parser.parse(source),
+  )!;
+  return { tree, context: createFetchWrapperContext(tree, parsedFile, 0) };
+}
+
+describe('reading URL bases as a file grows', () => {
+  it.each([{ requests: 10 }, { requests: 100 }, { requests: 1000 }])(
+    'reads each base once across $requests requests',
+    ({ requests }) => {
+      const lines = [
+        `const ROOT = process.env.API_URL || '/api';`,
+        'export const API = `${ROOT}/v1`;',
+        `const OTHER = '/other';`,
+      ];
+      for (let i = 0; i < requests; i++)
+        lines.push(`const load${i} = () => fetch(\`\${${i % 2 ? 'API' : 'OTHER'}}/items/${i}\`);`);
+      const { tree, context } = contextOf(lines.join('\n'));
+      const read = vi.mocked(urlBase.readUrlBasePath);
+      read.mockClear();
+
+      const calls = context.calls();
+      expect(calls).toHaveLength(requests);
+      expect(calls.every((call) => call.urlBase?.kind === 'path')).toBe(true);
+      // The direct fetch sites ask again, one request URL at a time.
+      for (const template of tree.rootNode.descendantsOfType('template_string'))
+        if (template.parent?.type === 'arguments') context.urlBase(template);
+      expect(context.urlConstants()).toEqual([
+        { filePath: 'client.ts', exportedNames: ['API'], path: '/api/v1' },
+      ]);
+      // `API` and `OTHER`: `ROOT` is read while reading `API`, not on its own.
+      expect(read).toHaveBeenCalledTimes(2);
+    },
+  );
+
+  it.each([{ exported: 10 }, { exported: 100 }, { exported: 1000 }])(
+    'reads each of $exported exports once to list the bases',
+    ({ exported }) => {
+      const lines = [`export const API = '/api';`];
+      for (let i = 0; i < exported; i++) lines.push(`export const value${i} = () => ${i};`);
+      const { context } = contextOf(lines.join('\n'));
+      const read = vi.mocked(urlBase.readUrlBasePath);
+      read.mockClear();
+
+      expect(context.urlConstants()).toHaveLength(1);
+      expect(context.urlConstants()).toHaveLength(1);
+      expect(read).toHaveBeenCalledTimes(exported + 1);
+    },
+  );
+});
