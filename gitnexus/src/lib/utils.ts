@@ -215,13 +215,31 @@ export const inSeries = <T>(
   // end, so no chain of pending promises grows with the number of items.
   return new Promise<void>((resolve, reject) => {
     const iterator = items[Symbol.iterator]();
-    const step = (): void => {
+    // A failed step closes the iterator so a suspended generator runs its
+    // finally blocks. An iterator that threw itself is already done.
+    const fail = (error: unknown): void => {
       try {
-        const next = iterator.next();
-        if (next.done) resolve();
-        else action(next.value).then(step, reject);
+        iterator.return?.();
+      } finally {
+        reject(error);
+      }
+    };
+    const step = (): void => {
+      let next: IteratorResult<T>;
+      try {
+        next = iterator.next();
       } catch (error) {
         reject(error);
+        return;
+      }
+      if (next.done) {
+        resolve();
+        return;
+      }
+      try {
+        action(next.value).then(step, fail);
+      } catch (error) {
+        fail(error);
       }
     };
     step();

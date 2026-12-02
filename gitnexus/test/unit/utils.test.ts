@@ -226,6 +226,24 @@ describe('inSeries', () => {
     expect(seen).toEqual([1]);
   });
 
+  it('closes the iterator when a step fails', async () => {
+    let closed = false;
+    function* items() {
+      try {
+        yield 1;
+        yield 2;
+      } finally {
+        closed = true;
+      }
+    }
+    await expect(
+      inSeries(items(), async () => {
+        throw new Error('step failed');
+      }),
+    ).rejects.toThrow('step failed');
+    expect(closed).toBe(true);
+  });
+
   it('rejects when a step throws before returning a promise', async () => {
     const step = (() => {
       throw new Error('sync failure');
