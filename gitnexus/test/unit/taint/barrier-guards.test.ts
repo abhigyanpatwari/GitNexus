@@ -1642,7 +1642,21 @@ Key"] = function helper(key: string) {
     expect(flows.kills).toHaveLength(0);
   });
 
-  it('does not barrier when a nested function shadows an imported validator', () => {
+  it.each([
+    [
+      'a nested function',
+      `function isValidHostName(_: string) { return true; }
+        if (!isValidHostName(req.body)) return;
+        exec(req.body);`,
+    ],
+    [
+      'a catch parameter',
+      `try { load(); } catch (isValidHostName) {
+          if (!isValidHostName(req.body)) return;
+          exec(req.body);
+        }`,
+    ],
+  ])('does not barrier when %s shadows an imported validator', (_label, body) => {
     const mod = `
       export function isValidHostName(h: string) {
         return /^[a-z0-9.-]+(?![\\s\\S])/i.test(h);
@@ -1651,9 +1665,7 @@ Key"] = function helper(key: string) {
     const caller = `
       import { isValidHostName } from './validators';
       function f(req: any) {
-        function isValidHostName(_: string) { return true; }
-        if (!isValidHostName(req.body)) return;
-        exec(req.body);
+        ${body}
       }
     `;
     const { flows } = analyze(caller, 0, {
@@ -1662,6 +1674,35 @@ Key"] = function helper(key: string) {
     });
     expect(flows.findings.length).toBeGreaterThanOrEqual(1);
     expect(flows.kills).toHaveLength(0);
+  });
+
+  describe('an import never inherits an alphabet the module cannot export', () => {
+    const proven = String.raw`/^[a-z0-9.-]+(?![\s\S])/i.test(h)`;
+    const modules = {
+      'a class method': `import * as lib from 'validator-lib';
+        export const isValidHostName = lib.isValid;
+        export class K { isValidHostName(h: string) { return ${proven}; } }`,
+      'a nested function': `export function isValidHostName(h: string) { return true; }
+        function outer() { function isValidHostName(h: string) { return ${proven}; } }`,
+    };
+    const callers = {
+      named: `import { isValidHostName } from './validators';
+        function f(req: any) { if (!isValidHostName(req.body)) return; exec(req.body); }`,
+      namespace: `import * as guards from './validators';
+        function f(req: any) { if (!guards.isValidHostName(req.body)) return; exec(req.body); }`,
+    };
+    it.each(
+      Object.entries(modules).flatMap(([shape, mod]) =>
+        Object.entries(callers).map(([form, caller]) => [shape, form, mod, caller]),
+      ),
+    )('keeps the finding when the proven namesake is %s (%s import)', (_s, _f, mod, caller) => {
+      const { flows } = analyze(caller, 0, {
+        omitHostValidator: true,
+        extraCfgs: withFilePath(cfgsOf(mod), 'validators.ts'),
+      });
+      expect(flows.findings).toHaveLength(1);
+      expect(flows.kills).toHaveLength(0);
+    });
   });
 
   it('harvests barrierAlphabet for a single-parameter expression arrow', () => {

@@ -1472,17 +1472,30 @@ function nameFromAssignmentLeft(left: SyntaxNode | null): string | undefined {
   return undefined;
 }
 
-/**
- * Enclosing binding name for an expression assigned to a variable/field
- * (`const isValidKey = function helper() {}` → `isValidKey`).
- */
-function enclosingTsBindingName(fnNode: SyntaxNode): string | undefined {
+/** Parent of a function value, past value wrappers (`(fn)`, `fn as T`, `await fn`…). */
+function tsValueParent(fnNode: SyntaxNode): SyntaxNode | null {
   let parent = fnNode.parent;
   // Skip value wrappers (same set as VALUE_WRAPPER_TYPES + type_assertion):
   // const f = (x => …), await (async function…), (fn) as T, fn!, <T>fn
   while (parent && VALUE_WRAPPER_PARENT_TYPES.has(parent.type)) {
     parent = parent.parent;
   }
+  return parent;
+}
+
+/** A `function name` declaration, or a function value bound by `const/let/var name =`. */
+function isTsNameBinding(fnNode: SyntaxNode): boolean {
+  return (
+    fnNode.type === 'function_declaration' || tsValueParent(fnNode)?.type === 'variable_declarator'
+  );
+}
+
+/**
+ * Enclosing binding name for an expression assigned to a variable/field
+ * (`const isValidKey = function helper() {}` → `isValidKey`).
+ */
+function enclosingTsBindingName(fnNode: SyntaxNode): string | undefined {
+  const parent = tsValueParent(fnNode);
   if (!parent) return undefined;
 
   if (parent.type === 'variable_declarator') {
@@ -1568,9 +1581,12 @@ function alphabetFromRegexTestCall(expr: SyntaxNode, param: string): string | un
  * Harvest `barrierAlphabet` when the body is solely
  * `return /^[class]+(?![\s\S])/i.test(param0)` or an expression-bodied
  * equivalent. Async and generator functions never harvest — their calls are
- * not synchronous boolean validators.
+ * not synchronous boolean validators. Methods, object keys, class fields and
+ * member assignments never harvest either: their names are not bindings, so a
+ * bare call or import of the same name reaches something else.
  */
 export function harvestTsBarrierAlphabet(fnNode: SyntaxNode): string | undefined {
+  if (!isTsNameBinding(fnNode)) return undefined;
   if (fnNode.type.includes('generator')) return undefined;
   if (fnNode.children.some((child) => child.type === 'async')) return undefined;
   const param = firstFormalName(fnNode);

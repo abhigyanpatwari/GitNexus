@@ -19,7 +19,7 @@ import {
   type CdgLabel,
   type ControlDepEdge,
 } from '../cfg/control-dependence.js';
-import type { FunctionCfg, SiteRecord } from '../cfg/types.js';
+import type { BindingEntry, FunctionCfg, SiteRecord } from '../cfg/types.js';
 import type { ProgramPoint } from '../cfg/reaching-defs.js';
 import type { ParsedImport } from 'gitnexus-shared';
 export interface BarrierController {
@@ -53,6 +53,12 @@ export interface BarrierValidator {
   readonly name: string;
   readonly filePath: string;
   readonly alphabet: string;
+  /**
+   * Nested same-file validator: {@link cfgAnchor} of the function whose
+   * `function name` declaration binds it; bare calls resolve only there.
+   * Absent for file-scope and imported validators.
+   */
+  readonly scope?: string;
 }
 
 export interface BarrierGuardOptions {
@@ -89,17 +95,23 @@ function cfgIdentity(
   }
 }
 
-/** Discover CFGs that harvested a barrier alphabet. */
+/**
+ * Importable validators across any number of files: per file, only those a
+ * bare call reaches file-wide. One visible only inside a nested function is
+ * not what an import of its name binds.
+ */
 export function discoverBarrierValidators(
   cfgs: readonly FunctionCfg[],
 ): readonly BarrierValidator[] {
-  const out: BarrierValidator[] = [];
+  const byFile = new Map<string, FunctionCfg[]>();
   for (const cfg of cfgs) {
-    const id = cfgIdentity(cfg);
-    if (!id?.alphabet) continue;
-    out.push({ name: id.name, filePath: id.filePath, alphabet: id.alphabet });
+    const file = byFile.get(cfg.filePath);
+    if (file) file.push(cfg);
+    else byFile.set(cfg.filePath, [cfg]);
   }
-  return out;
+  return [...byFile].flatMap(([filePath, fileCfgs]) =>
+    localBarrierValidators(fileCfgs, filePath).filter((v) => v.scope === undefined),
+  );
 }
 
 /**
@@ -108,9 +120,9 @@ export function discoverBarrierValidators(
  * class bindings also shadow for namespace receivers (`class guards {…}`) and
  * when deciding whether an import may be remapped under a local name — a
  * nested `function isValidHostName() { return true }` must not inherit an
- * imported alphabet. Sibling top-level functions are not in the caller's
- * bindings, so same-file harvested validators still resolve at the call site;
- * a nested harvested function contributes its own alphabet via discovery.
+ * imported alphabet. Same-file validators are scoped file-wide by
+ * {@link localBarrierValidators}, which also covers shadows declared in an
+ * enclosing function (invisible in the caller's own bindings).
  */
 function calleeNameShadowed(
   cfg: FunctionCfg,
@@ -134,12 +146,13 @@ const FILE_SHADOWING_KINDS: ReadonlySet<string> = new Set([
   'let',
   'const',
   'var',
+  'catch',
   'function',
   'class',
 ]);
 
 /**
- * Every name any CFG in the file binds as param/local/function/class, collected
+ * Every name any CFG in the file binds as param/local/catch/function/class, collected
  * once per file so each import's shadow check is a set lookup rather than a scan
  * of every binding in the file.
  */
@@ -149,6 +162,103 @@ function namesBoundInFile(localCfgs: readonly FunctionCfg[]): ReadonlySet<string
     for (const b of cfg.bindings ?? []) if (FILE_SHADOWING_KINDS.has(b.kind)) names.add(b.name);
   }
   return names;
+}
+
+/** Identity of a function CFG within its file (two arrows can share a line). */
+function cfgAnchor(cfg: FunctionCfg): string {
+  return `${cfg.functionStartLine}:${cfg.functionStartColumn}`;
+}
+
+interface NameDeclarations {
+  /** CFGs harvested under the name (functions, but also methods and keys). */
+  readonly functions: FunctionCfg[];
+  /** In-function (non-synthetic) bindings of the name, with the binding CFG. */
+  readonly binders: { readonly binding: BindingEntry; readonly scope: string }[];
+}
+
+/** One pass over the file: how each of `names` is declared. */
+function declarationsOf(
+  localCfgs: readonly FunctionCfg[],
+  names: ReadonlySet<string>,
+): ReadonlyMap<string, NameDeclarations> {
+  const out = new Map<string, NameDeclarations>();
+  const entry = (name: string): NameDeclarations => {
+    let d = out.get(name);
+    if (!d) {
+      d = { functions: [], binders: [] };
+      out.set(name, d);
+    }
+    return d;
+  };
+  for (const cfg of localCfgs) {
+    const name = cfgIdentity(cfg)?.name;
+    if (name !== undefined && names.has(name)) entry(name).functions.push(cfg);
+    for (const binding of cfg.bindings ?? []) {
+      if (!binding.synthetic && names.has(binding.name)) {
+        entry(binding.name).binders.push({ binding, scope: cfgAnchor(cfg) });
+      }
+    }
+  }
+  return out;
+}
+
+/**
+ * The function a `function name` binding declares: the nearest same-named CFG
+ * starting before the name on its line (at the `function` keyword).
+ */
+function declaredFunction(
+  functions: readonly FunctionCfg[],
+  binding: BindingEntry,
+): FunctionCfg | undefined {
+  let best: FunctionCfg | undefined;
+  for (const f of functions) {
+    if (f.functionStartLine !== binding.declLine || f.functionStartColumn > binding.declColumn) {
+      continue;
+    }
+    if (!best || f.functionStartColumn > best.functionStartColumn) best = f;
+  }
+  return best;
+}
+
+/**
+ * Where a bare call reaches validator `v`. CFGs carry no lexical-scope links,
+ * so this is decided file-wide. With no in-function binding of the name, `v`
+ * is file scope when it is the only function so named. With exactly one, a
+ * nested `function` declaring `v` itself, only calls in that function reach
+ * it. Any other binding (param, local, catch, class, a second declaration)
+ * may shadow `v` on some call path: undefined.
+ * ponytail: scope-blind, so a same-named binding in an unrelated function also
+ * drops `v` (under-kill); a span-based scope walk would keep it.
+ */
+function bareCallReach(v: FunctionCfg, d: NameDeclarations): { scope?: string } | undefined {
+  if (d.binders.length === 0) return d.functions.length === 1 ? {} : undefined;
+  if (d.binders.length > 1) return undefined;
+  const [{ binding, scope }] = d.binders;
+  if (binding.kind !== 'function' || declaredFunction(d.functions, binding) !== v) {
+    return undefined;
+  }
+  return { scope };
+}
+
+/** Same-file validators, each scoped to where a bare call reaches it. */
+function localBarrierValidators(
+  localCfgs: readonly FunctionCfg[],
+  filePath: string,
+): BarrierValidator[] {
+  const found: { cfg: FunctionCfg; name: string; alphabet: string }[] = [];
+  for (const cfg of localCfgs) {
+    const id = cfgIdentity(cfg);
+    if (id?.alphabet) found.push({ cfg, name: id.name, alphabet: id.alphabet });
+  }
+  if (found.length === 0) return [];
+  const decls = declarationsOf(localCfgs, new Set(found.map((v) => v.name)));
+  const out: BarrierValidator[] = [];
+  for (const v of found) {
+    const d = decls.get(v.name);
+    const reach = d && bareCallReach(v.cfg, d);
+    if (reach) out.push({ name: v.name, filePath, alphabet: v.alphabet, ...reach });
+  }
+  return out;
 }
 
 /**
@@ -172,7 +282,13 @@ export function resolveValidatorAlphabet(
     return hits.length === 1 ? hits[0].alphabet : undefined;
   }
   if (calleeNameShadowed(cfg, callee)) return undefined;
-  const hits = validators.filter((v) => v.filePath === cfg.filePath && v.name === callee);
+  const scope = cfgAnchor(cfg);
+  const hits = validators.filter(
+    (v) =>
+      v.filePath === cfg.filePath &&
+      v.name === callee &&
+      (v.scope === undefined || v.scope === scope),
+  );
   return hits.length === 1 ? hits[0].alphabet : undefined;
 }
 
@@ -218,11 +334,7 @@ export function resolveVisibleValidators(
 ): readonly BarrierValidator[] {
   const filePath = localCfgs[0]?.filePath;
   if (!filePath) return [];
-  const out: BarrierValidator[] = discoverBarrierValidators(localCfgs).map((v) => ({
-    name: v.name,
-    filePath,
-    alphabet: v.alphabet,
-  }));
+  const out = localBarrierValidators(localCfgs, filePath);
   if (!repoValidators?.length || !resolveImport) return out;
   let boundInFile: ReadonlySet<string> | undefined;
   for (const imp of imports) {

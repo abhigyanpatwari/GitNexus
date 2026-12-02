@@ -25,7 +25,7 @@ const spec = (kind: 'command-injection' | 'sql-injection' | 'code-injection', na
 
 function run(code: string, s = spec('command-injection', 'exec')) {
   const cfgs = cfgsOf(code);
-  const cfg = cfgs[0];
+  const cfg = cfgs.find((c) => c.functionName === 'f') ?? cfgs[0];
   const imports = importsFor(code);
   const validators = resolveVisibleValidators(cfgs, imports);
   const flows = computeTaintFlows(
@@ -75,6 +75,27 @@ describe('barrier guards must not trust a validator name alone (#3913 review)', 
     [
       'a parameter-shadowed',
       `function f(req: any, isValidHostName: any) { if (!isValidHostName(req.body)) return; exec(req.body); }\n${HOST}`,
+    ],
+    [
+      'a nested-function-shadowed',
+      `function f(req: any) { function isValidHostName(h: string) { return true; } if (!isValidHostName(req.body)) return; exec(req.body); }\n${HOST}`,
+    ],
+    [
+      'an enclosing-function-shadowed',
+      `function outer() { function isValidHostName(h: string) { return true; } ${guarded()} }\n${HOST}`,
+    ],
+    [
+      'an enclosing-parameter-shadowed',
+      `function outer(isValidHostName: any) { ${guarded()} }\n${HOST}`,
+    ],
+    [
+      'an enclosing-local-shadowed',
+      `function outer(v: any) { const isValidHostName = v; ${guarded()} }\n${HOST}`,
+    ],
+    ['a sibling-scoped', `function g() { ${HOST} }\n${guarded()}`],
+    [
+      'a method-named external-package',
+      `import { isValidHostName } from 'validator-lib';\n${guarded()}\nclass K { ${HOST.replace('function ', '')} }`,
     ],
   ])('keeps the command-injection finding for %s validator', (_label, code) => {
     expect(run(code)).toEqual({ findings: 1, kills: 0 });
