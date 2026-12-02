@@ -1003,7 +1003,7 @@ export const synthesizeJavaTypeIdentity = (
  * becomes one space, so a name written on one line is returned unchanged.
  */
 export const singleLineName = (text: string): string =>
-  /[\r\n]/.test(text) ? text.replace(/\s*[\r\n]\s*/g, ' ') : text;
+  /[\r\n]/.test(text) ? text.replace(/\s+/g, (run) => (/[\r\n]/.test(run) ? ' ' : run)) : text;
 
 export const findEnclosingClassInfo = (
   node: SyntaxNode,

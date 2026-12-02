@@ -98,6 +98,12 @@ describe('findEnclosingClassInfo qualifiedClassName', () => {
     const namespaced = memberInfo(cpp, parse(Cpp, source(true)), 'field_declaration');
     expect(namespaced?.className).toBe(owner);
     expect(memberOwnerName(namespaced)).toBe(`fmt.${owner}`);
+
+    // The owner ids already drop the whitespace through extractTemplateArguments.
+    for (const id of [bare?.classId, namespaced?.classId, namespaced?.qualifiedClassId]) {
+      expect(id).toMatch(/~std::chrono::time_point<std::chrono::system_clock,Duration>,Char$/);
+      expect(id).not.toMatch(/[\r\n]/);
+    }
   });
 
   it('qualifies a member nested in a module', () => {
