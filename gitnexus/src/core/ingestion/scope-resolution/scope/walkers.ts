@@ -1027,32 +1027,8 @@ export function qualifiedNameFallbackIds(
   if (caller === undefined || !files.has(caller)) return [];
   return ids.filter((id) => {
     const def = scopes.defs.get(id);
-    return (
-      def !== undefined &&
-      (files.has(def.filePath) || isNamespaceImportedExport(fromScope, def, scopes))
-    );
+    return def !== undefined && files.has(def.filePath);
   });
-}
-
-/**
- * A namespace import of the declaring file (`import * as ns from './x'`)
- * makes its exported declarations reachable as `ns.Name`, whichever file set
- * the name fallback is limited to. Declarations known to be private stay out.
- */
-export function isNamespaceImportedExport(
-  fromScope: ScopeId,
-  def: Pick<SymbolDefinition, 'filePath' | 'isExported'>,
-  scopes: ScopeResolutionIndexes,
-): boolean {
-  if (def.isExported === false) return false;
-  const callerModule = moduleScopeIdOf(fromScope, scopes);
-  if (callerModule === null) return false;
-  return (scopes.imports.edgesAt(callerModule) ?? []).some(
-    (edge) =>
-      edge.kind === 'namespace' &&
-      edge.linkStatus !== 'unresolved' &&
-      (edge.namespaceTargetFile ?? edge.targetFile) === def.filePath,
-  );
 }
 
 export function findClassBindingInScope(
