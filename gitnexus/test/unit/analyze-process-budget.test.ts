@@ -153,4 +153,15 @@ describe('analyzeCommand process-detection budget (#3313)', () => {
       resolveProcessDetectionBudget({ maxProcessTraceDepth: 4 }, {}),
     );
   });
+
+  it('tells the writable preflight that --drop-embeddings writes', async () => {
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    const { preflightAnalyzeStorage } = await import('../../src/core/analyze-write-preflight.js');
+    runFullAnalysisMock.mockResolvedValue(upToDate);
+
+    await analyzeCommand(undefined, { dropEmbeddings: true });
+
+    const writeNeed = vi.mocked(preflightAnalyzeStorage).mock.lastCall?.[2];
+    expect(writeNeed?.options).toMatchObject({ dropEmbeddings: true });
+  });
 });

@@ -409,7 +409,8 @@ describe('evaluateAnalyzeWriteNeed reasons', () => {
     ...upToDateMeta().analysisFeatures,
     [SPRING_ROUTE_BINDINGS_FEATURE.id]: SPRING_ROUTE_BINDINGS_FEATURE.version,
   };
-  it.each<[string, Record<string, unknown>, { pdg?: boolean }?]>([
+  it.each<[string, Record<string, unknown>, { pdg?: boolean; dropEmbeddings?: boolean }?]>([
+    ['drop-embeddings', {}, { dropEmbeddings: true }],
     ['embedding-checkpoint', { embeddingCheckpoint: { recovery: false } }],
     ['pdg-mode', { pdg: resolvePdgConfig({ pdg: true, pdgMaxFunctionLines: 1 }) }, { pdg: true }],
     ['content-retention', { contentRetention: 'none' }],

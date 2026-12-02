@@ -1298,6 +1298,7 @@ const analyzeCommandImpl = async (
             skills: options.skills,
             repairFts: options.repairFts,
             useParseCache: options.parseCache !== false,
+            dropEmbeddings: options.dropEmbeddings,
             pdg: options.pdg,
             routeHookConfig: {
               routeFrameworkAliases: options.routeFrameworkAliases,

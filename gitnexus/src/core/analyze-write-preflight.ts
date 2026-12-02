@@ -306,6 +306,7 @@ export interface EvaluateAnalyzeWriteNeedInput {
     skills?: boolean;
     repairFts?: boolean;
     useParseCache?: boolean;
+    dropEmbeddings?: boolean;
     graphPublication?: string | boolean;
     routeHookConfig?: RouteHookConfig;
     springActuatorPath?: string;
@@ -372,6 +373,7 @@ function optionReasons({ existingMeta, currentCommit, options }: EvaluateAnalyze
   if (options.skills) reasons.push('skills');
   if (options.repairFts) reasons.push('repair-fts');
   if (options.useParseCache === false) reasons.push('no-parse-cache');
+  if (options.dropEmbeddings) reasons.push('drop-embeddings');
   if (currentCommit === '') reasons.push('non-git');
   return reasons;
 }
