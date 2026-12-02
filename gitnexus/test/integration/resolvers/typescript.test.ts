@@ -328,6 +328,133 @@ describe('TypeScript cast/non-null constructor inference', () => {
 });
 
 // ---------------------------------------------------------------------------
+// satisfies / parenthesized constructor inference: new X() satisfies T, (new X())
+// ---------------------------------------------------------------------------
+
+describe('TypeScript satisfies/parenthesized constructor inference', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'typescript-satisfies-paren-constructor-inference'),
+      () => {},
+    );
+  }, 60000);
+
+  it('detects User and Repo classes and the Saveable save signature', () => {
+    expect(getNodesByLabel(result, 'Class')).toEqual(['Repo', 'User']);
+    const saveMethods = getNodesByLabel(result, 'Method').filter((m) => m === 'save');
+    // User.save, Repo.save, and the Saveable.save signature
+    expect(saveMethods.length).toBe(3);
+  });
+
+  // Each assertion identifies the exact save method reached from one caller.
+  const saveTargets = (caller: string) =>
+    getRelationships(result, 'CALLS')
+      .filter((c) => c.source === caller && c.target === 'save')
+      .map((c) => c.targetFilePath)
+      .sort();
+
+  it('resolves user.save() to User.save via new User() satisfies Saveable', () => {
+    expect(saveTargets('saveUser')).toEqual(['src/user.ts']);
+  });
+
+  it('resolves repo.save() to Repo.save via (new Repo())', () => {
+    expect(saveTargets('saveRepo')).toEqual(['src/repo.ts']);
+  });
+
+  it('resolves repo.save() to Repo.save via ((new Repo()))', () => {
+    expect(saveTargets('saveRepoNestedParens')).toEqual(['src/repo.ts']);
+  });
+
+  it('resolves repo.save() to Repo.save via (new Repo() satisfies Saveable)', () => {
+    expect(saveTargets('saveRepoParenSatisfies')).toEqual(['src/repo.ts']);
+  });
+
+  it('resolves user.save() to User.save via (new User() satisfies Saveable)!', () => {
+    expect(saveTargets('saveUserParenSatisfiesNonNull')).toEqual(['src/user.ts']);
+  });
+
+  it('binds the as target, not the constructed class, through parentheses', () => {
+    expect(saveTargets('saveRepoViaParenCast')).toEqual(['src/repo.ts']);
+    expect(saveTargets('saveRepoViaParenDoubleCast')).toEqual(['src/repo.ts']);
+    expect(saveTargets('saveRepoViaParenCastNonNull')).toEqual(['src/repo.ts']);
+  });
+
+  it('falls back to the constructed class through a parenthesized as any', () => {
+    expect(saveTargets('saveUserViaParenAny')).toEqual(['src/user.ts']);
+  });
+
+  it('binds a qualified constructor through parentheses and a bare as any', () => {
+    expect(saveTargets('saveUserQualified')).toEqual(['src/user.ts']);
+    expect(saveTargets('saveUserQualifiedCast')).toEqual(['src/user.ts']);
+  });
+
+  it.each([
+    ['saveCommentedUser', 'src/user.ts'],
+    ['saveQualifiedTrivia', 'src/user.ts'],
+    ['saveDeclaredPlainCast', 'src/repo.ts'],
+    ['saveDeclaredWrappedCast', 'src/repo.ts'],
+  ])('resolves %s to its exact method', (caller, target) => {
+    expect(saveTargets(caller)).toEqual([target]);
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Wrapped constructor initializers keep source order against rebindings
+// ---------------------------------------------------------------------------
+
+// The compiler keeps the declared type here (`User`), so these cases sit outside
+// the conformance fixture: they pin that a wrapped initializer resolves exactly
+// like its unwrapped form when a later binding of the same name competes.
+describe('TypeScript wrapped constructor initializers and rebinding order', () => {
+  const result = useFixture('ts-wrapped-constructor-rebinding', {
+    'user.ts': 'export class User { save() { return true; } }\n',
+    'repo.ts': 'export class Repo { save() { return true; } }\n',
+    'app.ts': `import { User } from './user';
+import { Repo } from './repo';
+
+export function reassignPlain() { let r = new User(); r = new Repo(); r.save(); }
+export function reassignWrapped() { let r = (new User()); r = new Repo(); r.save(); }
+export function redeclarePlain() { var r = new User(); var r = new Repo(); r.save(); }
+export function redeclareWrapped() { var r = (new User()); var r = (new Repo()); r.save(); }
+class Holder { item: User; }
+export function destructureFirst(holder: Holder) { var { item: r } = holder; var r = (new Repo()); r.save(); }
+export function destructureLast(holder: Holder) { var r = (new Repo()); var { item: r } = holder; r.save(); }
+export function reassignLast(holder: Holder) { var { item: r } = holder; var r = (new Repo()); r = new User(); r.save(); }
+export function nonNullLast(holder: Holder) { var { item: ref } = holder; var ref = new Repo()!; ref.save(); }
+export function opaqueCastLast(holder: Holder) { var { item: value } = holder; var value = new Repo() as any; value.save(); }
+`,
+  });
+
+  const saveTargets = (caller: string) =>
+    getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === caller && c.target === 'save')
+      .map((c) => c.targetFilePath)
+      .sort();
+
+  it('lets a later reassignment win over a wrapped initializer, as over a plain one', () => {
+    expect(saveTargets('reassignPlain')).toEqual(['repo.ts']);
+    expect(saveTargets('reassignWrapped')).toEqual(saveTargets('reassignPlain'));
+  });
+
+  it('lets a later wrapped var redeclaration win, as a plain one does', () => {
+    expect(saveTargets('redeclarePlain')).toEqual(['repo.ts']);
+    expect(saveTargets('redeclareWrapped')).toEqual(saveTargets('redeclarePlain'));
+  });
+
+  it.each([
+    ['destructureFirst', 'repo.ts'],
+    ['destructureLast', 'user.ts'],
+    ['reassignLast', 'user.ts'],
+    ['nonNullLast', 'repo.ts'],
+    ['opaqueCastLast', 'repo.ts'],
+  ])('resolves the last binding in %s', (caller, target) => {
+    expect(saveTargets(caller)).toEqual([target]);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Double-cast constructor inference: new X() as unknown as T
 // ---------------------------------------------------------------------------
 
@@ -1701,5 +1828,98 @@ export function known(undefined: string) { const value = pick({ text: undefined 
       )
       .map((edge) => edge.sourceId);
     expect(callers).toEqual(['Function:use.ts:known']);
+  });
+});
+
+describe('TypeScript non-null and parenthesized receivers', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'ts-nonnull-receiver'), () => {});
+  }, 60000);
+
+  it.each([
+    ['viaNonNull', 'src/user.ts'],
+    ['viaParens', 'src/repo.ts'],
+    ['viaCommentedParens', 'src/user.ts'],
+    ['viaTrailingComment', 'src/repo.ts'],
+    ['viaNested', 'src/repo.ts'],
+  ])('%s calls only the save method in %s', (caller, targetFile) => {
+    const targets = getRelationships(result, 'CALLS')
+      .filter((call) => call.source === caller && call.target === 'save')
+      .map((call) => call.targetFilePath);
+    expect(targets).toEqual([targetFile]);
+  });
+});
+describe('TypeScript cast receivers', () => {
+  let result: PipelineResult;
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'ts-cast-receiver'), () => {});
+  }, 60000);
+  const saveTarget = (caller: string) =>
+    getRelationships(result, 'CALLS').find((c) => c.source === caller && c.target === 'save')
+      ?.targetFilePath;
+  it('resolves (x as User).save() to User.save', () => {
+    expect(saveTarget('viaAs')).toBe('src/user.ts');
+  });
+  it('resolves (<Repo>x).save() to Repo.save', () => {
+    expect(saveTarget('viaAngle')).toBe('src/repo.ts');
+  });
+  it('resolves (x as User)?.save() to User.save', () => {
+    expect(saveTarget('viaOptional')).toBe('src/user.ts');
+  });
+  it('uses the outermost target of a double cast', () => {
+    expect(saveTarget('viaDouble')).toBe('src/repo.ts');
+  });
+  it('resolves to the cast type rather than the declared type of the operand', () => {
+    expect(saveTarget('narrowed')).toBe('src/repo.ts');
+  });
+  it('keeps a receiver known to be constructed as User when asserted as Repo', () => {
+    expect(saveTarget('knownConstruction')).toBe('src/user.ts');
+  });
+  it('keeps an inline construction as Repo when asserted as Other', () => {
+    const saves = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'inlineConstruction' && c.target === 'save',
+    );
+    expect(saves.map((c) => c.targetFilePath)).toEqual(['src/repo.ts']);
+  });
+  it('keeps a construction as Repo when a comment sits inside it', () => {
+    const saves = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'commentedConstruction' && c.target === 'save',
+    );
+    expect(saves.map((c) => c.targetFilePath)).toEqual(['src/repo.ts']);
+  });
+  it('treats a grouped call as a call, not a cast to a type-only import', () => {
+    // `(Factory)()` calls the local function. It has no assertion, so the type-only
+    // `Factory` class must not supply the receiver's methods.
+    const saves = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'groupedCall' && c.target === 'save',
+    );
+    expect(saves.map((c) => c.targetFilePath)).not.toContain('src/factory.ts');
+  });
+  it('resolves nothing when a bracket-keyed field constructed as User is asserted as Repo', () => {
+    expect(saveTarget('bracketField')).toBeUndefined();
+  });
+  it('resolves nothing when a field constructed as User is asserted as Repo', () => {
+    expect(saveTarget('knownField')).toBeUndefined();
+  });
+  it('still resolves a cast on a field of unknown type to the cast target', () => {
+    expect(saveTarget('unknownField')).toBe('src/repo.ts');
+  });
+  it('resolves a cast target imported with `import type` when the name is duplicated', () => {
+    const edge = getRelationships(result, 'CALLS').find(
+      (c) => c.source === 'viaTypeOnlyImport' && c.target === 'run',
+    );
+    expect(edge?.targetFilePath).toBe('src/a/service.ts');
+  });
+  it('resolves nothing for a cast to a type the index cannot find', () => {
+    expect(saveTarget('unresolvedTarget')).toBeUndefined();
+    expect(saveTarget('typeParameter')).toBeUndefined();
+  });
+  it('keeps the constructed class through stacked assertions up to the peeling bound', () => {
+    expect(saveTarget('atCastBound')).toBe('src/user.ts');
+  });
+  it('asserts nothing once stacked assertions exceed the peeling bound', () => {
+    expect(saveTarget('pastCastBound')).toBeUndefined();
   });
 });
