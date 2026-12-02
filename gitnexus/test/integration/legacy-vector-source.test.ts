@@ -228,6 +228,26 @@ describe('verified legacy vector reuse', () => {
       sourceEndLine: undefined,
     });
   });
+  it('checks abort before a unit lookup even when no node has a legacy group', async () => {
+    const original = node('File', 'const a = 1;');
+    const f = await fixture(original);
+    const controller = new AbortController();
+    const reuse = await f.open({ signal: controller.signal });
+    controller.abort();
+    const lookup = vi.spyOn(f.store, 'legacyReuseGroups');
+    try {
+      const absent = { ...original, id: 'File:absent.ts' };
+      await expect(
+        reuse.reusableNodes([
+          { nodeId: absent.id, contentHash: f.hash, options: { node: absent } },
+        ]),
+      ).rejects.toThrow(/abort/i);
+      expect(lookup).not.toHaveBeenCalled();
+    } finally {
+      lookup.mockRestore();
+    }
+  });
+
   it('rejects missing or different provider provenance before touching the database', async () => {
     expect(legacyVectorCompatibility(undefined, identity)).toContain('unknown');
     expect(
