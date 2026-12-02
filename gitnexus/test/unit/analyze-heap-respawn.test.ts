@@ -105,16 +105,17 @@ const setStreamIsTTY = (stream: NodeJS.WriteStream, value: boolean): (() => void
 
 // Admission on the mocked 16 GiB host (constrainedMemory 0) with the
 // supervisor reservation pinned to 192 MiB. The
-// family ceiling is 75% of RAM, and the main heap takes what the always-counted
-// embedding reservations leave, which exceed the one-worker parse reservation.
+// family ceiling is 75% of RAM. These runs cannot embed, so no vector pool,
+// model or queue is charged, and the main heap takes what one parser worker
+// (512 MiB heap plus 128 MiB native) leaves.
 const ADMITTED_TOTAL_MB = Math.floor(16384 * 0.75); // 12288
 const ADMITTED_MAIN_MB =
   ADMITTED_TOTAL_MB -
   (Math.ceil(ADMITTED_TOTAL_MB * 0.12) + // headroom 1475
     192 + // supervisor floor
     Math.floor(ADMITTED_TOTAL_MB * 0.15) + // graph pool 1843
-    Math.floor(ADMITTED_TOTAL_MB / 8) + // vector pool 1536
-    Math.floor(ADMITTED_TOTAL_MB / 32)); // embedding queues 384 -> 6858
+    512 + // parser worker heap
+    128); // parser worker native -> 8138
 // The respawn gives that heap as old space plus three 128 MiB semi-spaces.
 const ADMITTED_OLD_SPACE_FLAG = `--max-old-space-size=${ADMITTED_MAIN_MB - 3 * 128}`;
 

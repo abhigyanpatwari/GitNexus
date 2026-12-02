@@ -503,19 +503,24 @@ describe('vector pool budget scaling', () => {
     expect(budget.embedding.reservedBytes).toBeLessThanOrEqual(budget.totalBytes);
   });
 
-  it('admits a pinned 33000 MiB main heap without embeddings, as on the base', () => {
-    // The first version of the explicit-scaling fix removed the 4096 MiB pool
-    // ceiling from automatic sizing too, pushing the fixed allocations past
-    // the pinned main heap. Automatic sizing must stay out of admission.
-    expect(() =>
-      resolveAnalysisResourceBudget({
+  it.each([true, false])(
+    'admits a pinned 33000 MiB main heap under automatic sizing (includeEmbeddings: %s), as on the base',
+    (includeEmbeddings) => {
+      // The first version of the explicit-scaling fix removed the 4096 MiB pool
+      // ceiling from automatic sizing too, pushing the fixed allocations past
+      // the pinned main heap. A run that may embed keeps that ceiling; one that
+      // cannot embed charges no vector pool at all.
+      const budget = resolveAnalysisResourceBudget({
         effectiveMemoryBytes: 65_536 * MIB,
         availableCpus: 24,
         mainHeapMb: 33000,
         modelMemoryMb: 0,
-      }),
-    ).not.toThrow();
-  });
+        includeEmbeddings,
+      });
+      expect(budget.mainHeapMb).toBe(33000);
+      expect(budget.embedding.vectorPoolBytes).toBe(includeEmbeddings ? 4096 * MIB : 0);
+    },
+  );
 });
 
 describe('embedding payload accounting', () => {
