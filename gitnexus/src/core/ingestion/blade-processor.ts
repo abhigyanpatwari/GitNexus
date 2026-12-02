@@ -9,7 +9,7 @@
  *   @includeIf('partials.promo')     @includeWhen($cond, 'partials.admin')
  *   @includeUnless($cond, 'x.y')     @includeFirst(['custom.nav', 'nav'])
  *   @component('components.alert')   @each('orders.row', $orders, 'order')
- *   <x-alert />  <x-forms.input />   (anonymous components)
+ *   <x-alert />  <x-forms.input />   (the class component, else the anonymous view)
  *
  * Only static view names are linked. A name built at runtime (`$view`,
  * `"{$prefix}.nav"`), a namespaced name (`mail::message`), or a name with no
@@ -25,9 +25,14 @@ import type { KnowledgeGraph } from '../graph/types.js';
 const VIEWS_DIR = 'resources/views/';
 const BLADE_EXTENSION = '.blade.php';
 
-/** A view directive and its opening parenthesis. `(?<!@)` skips `@@include`, Blade's escape for literal text. */
-const VIEW_DIRECTIVE_RE =
-  /(?<!@)@(extends|includeIf|includeWhen|includeUnless|includeFirst|include|component|each)\s*\(/g;
+/**
+ * Any directive with an argument list, as Blade's compiler finds them: `@`
+ * not preceded by a word character, a name (`@@include` names the escaped,
+ * literal `@include`), spaces or tabs, then `(`. Blade compiles each match
+ * whole and resumes after its closing `)`, so directive-like text inside any
+ * directive's arguments (`@section('t', "@include('x')")`) is never compiled.
+ */
+const DIRECTIVE_RE = /(?<![\w@])@(@?\w+(?:::\w+)?)[ \t]*\(/g;
 /**
  * Which arguments hold view names. `@includeWhen` / `@includeUnless` take a
  * condition first. `@includeFirst` takes an array, and every listed view is a
@@ -372,9 +377,17 @@ export const extractBladeViewReferences = (
 ): { views: string[]; components: string[] } => {
   const text = bladeMarkupOnly(content);
   const views: string[] = [];
-  for (const match of text.matchAll(VIEW_DIRECTIVE_RE)) {
-    const args = splitDirectiveArguments(text, match.index + match[0].length);
-    if (args !== null) views.push(...directiveViews(match[1], args));
+  const directives = new RegExp(DIRECTIVE_RE);
+  let match: RegExpExecArray | null;
+  while ((match = directives.exec(text)) !== null) {
+    // Without a closing `)` Blade compiles no argument list; keep scanning after the name.
+    const scanned = scanArguments(text, directives.lastIndex);
+    if (scanned === null) continue;
+    if (Object.hasOwn(VIEW_ARGUMENT_INDEXES, match[1])) {
+      views.push(...directiveViews(match[1], scanned.args));
+    }
+    // Resume after the arguments, never inside them.
+    directives.lastIndex = scanned.end;
   }
   return {
     views: views.filter((name) => STATIC_VIEW_NAME_RE.test(name)),
@@ -412,11 +425,31 @@ const resolveView = (
   return null;
 };
 
+/** `date-picker` → `DatePicker`: Laravel's `ucfirst(Str::camel(…))` for one name segment. */
+const studlySegment = (segment: string): string =>
+  segment
+    .split(/[-_\s]+/)
+    .map((word) => word.charAt(0).toUpperCase() + word.slice(1))
+    .join('');
+
 /**
- * `<x-forms.input>` → `components/forms/input.blade.php`, else
+ * `<x-forms.date-picker>` → `app/View/Components/Forms/DatePicker.php`, the
+ * class Laravel looks for first, beside the views root's application.
+ */
+const componentClassPath = (tag: string, root: string): string =>
+  `${root.slice(0, -VIEWS_DIR.length)}app/View/Components/${tag
+    .split('.')
+    .map(studlySegment)
+    .join('/')}.php`;
+
+/**
+ * Laravel's component lookup order: a class component first
+ * (`<x-forms.input>` → `app/View/Components/Forms/Input.php`), which renders
+ * the view its own `render()` returns. Only without one, the anonymous view:
+ * `components/forms/input.blade.php`, else
  * `components/forms/input/index.blade.php`, else
- * `components/forms/input/input.blade.php`: Laravel's anonymous-component
- * lookup order, including the folder holding a same-named file.
+ * `components/forms/input/input.blade.php`, including the folder holding a
+ * same-named file.
  */
 const resolveComponent = (
   tag: string,
@@ -426,6 +459,8 @@ const resolveComponent = (
   const base = `components/${viewNameToPath(tag)}`;
   const last = base.slice(base.lastIndexOf('/') + 1);
   for (const root of roots) {
+    const classPath = componentClassPath(tag, root);
+    if (allPathSet.has(classPath)) return classPath;
     for (const candidate of [
       `${root}${base}${BLADE_EXTENSION}`,
       `${root}${base}/index${BLADE_EXTENSION}`,
