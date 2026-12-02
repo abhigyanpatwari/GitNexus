@@ -190,7 +190,7 @@ For a project-scoped setup, add the following to `.mcp.json` at the repository r
 }
 ```
 
-From the repository root, run `reasonix mcp get gitnexus` to check the effective configuration. Start a Reasonix session in the repository, then use `/mcp` to check that GitNexus is connected and its tools are listed. If it connects but cannot find the repository, rerun `npx -y gitnexus@latest analyze` from that repository.
+From the repository root, run `reasonix mcp get gitnexus` to check the effective configuration. For a project-scoped entry, review the command and run `reasonix mcp enable gitnexus` to approve it in that workspace. Start a Reasonix session in the repository and use `/mcp` to check the server status and tools. If GitNexus cannot find the repository, rerun `npx -y gitnexus@latest analyze` from that repository.
 
 ## Install problems? npm 11 crash · slow cold install · no C++ toolchain
 
