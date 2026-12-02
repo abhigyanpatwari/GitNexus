@@ -931,8 +931,8 @@ export interface ScopeResolver {
   // ─── Optional toggles ──────────────────────────────────────────────────────
 
   /**
-   * Source-text retention policy for post-extraction hooks that receive a
-   * `fileContents` context (`populateWorkspaceOwners`,
+   * Source-text retention policy for scope-context discovery and
+   * post-extraction hooks that receive a `fileContents` context (`populateWorkspaceOwners`,
    * `populateNamespaceSiblings`, `populateRangeBindings`, and
    * `emitPostResolutionEdges`).
    *
@@ -2308,6 +2308,16 @@ export interface ScopeResolver {
   readonly stripReceiverCastExpressions?: boolean;
 
   /**
+   * Optional: with `stripReceiverCastExpressions`, the cast is a static type assertion
+   * (TypeScript `x as T`): the target is looked up in the type namespace, a receiver
+   * known to be constructed as `A` stays `A`, and a target that names no class
+   * resolves nothing, rather than the operand's own declared type. So does a field or
+   * call-chain operand whose own class differs from the target. A recognized but
+   * unsupported outer cast target stays unresolved regardless. Default `false`.
+   */
+  readonly castsAreTypeAssertions?: boolean;
+
+  /**
    * Optional: detect structural (duck-typing) interface implementations.
    * Languages like Go use structural typing — a struct satisfies an
    * interface if its method set is a superset, without an explicit
@@ -2378,16 +2388,17 @@ export interface ScopeResolver {
    * Optional hook to expand the set of file paths handed to the scope-
    * resolution run for this language.
    *
-   * Called once per language with:
-   *   - `primaryFilePaths`      — files whose `getLanguageFromFilename` === this
-   *                               resolver's `language` (e.g. all `.vue` files).
-   *   - `preExtractedByPath`    — ParsedFile cache from the parse phase.
-   *   - `entryFileContents`     — raw source text of the primary files.
+   * Called first for the language's primary files, then for each batch of
+   * newly discovered paths until all reachable files have been expanded:
+   *   - `primaryFilePaths`      — the paths to expand in this batch.
+   *   - `preExtractedByPath`    — stored ParsedFiles for this batch.
+   *   - `entryFileContents`     — batch source selected by the resolver's
+   *                               `postExtractSourceTextPolicy`.
    *   - `allScannedPaths`       — complete set of paths in the repository.
    *   - `resolutionConfig`      — language-specific config (tsconfig paths, …).
    *
-   * Return value: the full set of paths to include in the scope-resolution
-   * run.  May be a superset of `primaryFilePaths`.
+   * Return the paths to include. The orchestrator retains previously
+   * discovered paths and loads each new path's inputs before the next call.
    *
    * Vue uses this hook to collect the transitive TS/JS import closure of
    * every `.vue` file so that cross-file imports (`import { fn } from './api'`)
