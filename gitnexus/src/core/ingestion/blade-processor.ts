@@ -1,7 +1,7 @@
 /**
  * Blade Processor
  *
- * Links Laravel Blade views to the views they name, using regex over the
+ * Links Laravel Blade views to the views (and component classes) they name, using regex over the
  * template text (no tree-sitter dependency, like the Markdown processor).
  * Creates one IMPORTS edge (File → File) per referenced view for:
  *
