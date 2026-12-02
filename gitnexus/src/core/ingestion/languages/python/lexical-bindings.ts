@@ -554,7 +554,8 @@ export function applyPythonLexicalBindings(
           id(ownerFor(owner, typeName)),
         );
         // `-> Self` names the enclosing class when it is typing's PEP 673
-        // `Self`; a project class named `Self` keeps its own identity. Bind
+        // `Self`, however spelled (`Self`, `typing.Self`, or an alias of
+        // either); a project class named `Self` keeps its own identity. Bind
         // the enclosing class, look it up from the method's own scope the way
         // `self` is typed (the class name is not bound yet where the `def`
         // appears), and mark it receiver-relative: a subclass instance calling

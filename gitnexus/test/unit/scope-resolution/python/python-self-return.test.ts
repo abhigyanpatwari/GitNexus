@@ -28,6 +28,10 @@ describe('Python `-> Self` return bindings', () => {
       'try:\n    from typing import Self\nexcept ImportError:\n    from typing_extensions import Self\n',
       'Self',
     ],
+    ['import typing as t\n', 't.Self'],
+    ['import typing_extensions as te\n', 'te.Self'],
+    ['from typing import Self as S\n', 'S'],
+    ['from typing_extensions import Self as S\n', '"S"'],
   ])('binds typing Self to the receiver: %s%s', (imports, annotation) => {
     expect(makeReturn(imports + factory(annotation))).toEqual({
       rawName: 'Factory',
@@ -46,6 +50,23 @@ describe('Python `-> Self` return bindings', () => {
   ])('keeps `Self` as written for %s', (_label, prelude) => {
     expect(makeReturn(prelude + factory('Self'))).toEqual({
       rawName: 'Self',
+      receiverRelative: undefined,
+    });
+  });
+
+  it.each([
+    ['a project module aliased like typing', 'import shapes as t\n', 't.Self'],
+    ['a project `Self` imported under an alias', 'from shapes import Self as S\n', 'S'],
+    [
+      'a typing alias shadowed by a module class',
+      'from typing import Self as S\n\nclass S:\n    pass\n',
+      'S',
+    ],
+    ['a typing name other than `Self`', 'from typing import Any as S\n', 'S'],
+    ['a member below `typing.Self`', 'import typing\n', 'typing.Self.extra'],
+  ])('keeps an aliased spelling as written for %s', (_label, prelude, annotation) => {
+    expect(makeReturn(prelude + factory(annotation))).toEqual({
+      rawName: annotation,
       receiverRelative: undefined,
     });
   });

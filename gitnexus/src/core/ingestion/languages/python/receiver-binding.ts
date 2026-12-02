@@ -219,19 +219,25 @@ function classifyPythonExplicitNewReceiver(fnNode: SyntaxNode): PythonBoundRecei
   return { kind: 'class', parameter, name, className };
 }
 
-/** The spellings of PEP 673 `Self` that name the enclosing class. */
-const SELF_TYPE_SPELLINGS = new Set(['Self', 'typing.Self', 'typing_extensions.Self']);
+/** A Python identifier (PEP 3131). */
+const PYTHON_IDENTIFIER = /^[\p{XID_Start}_]\p{XID_Continue}*$/u;
 
 /**
- * The enclosing class name when `fnNode` is a method annotated `-> Self`, or
- * `null` otherwise. `Self` is the class the method is defined in, so callers
- * type the result exactly as they type `self`.
+ * The enclosing class name when `fnNode` is a method whose return annotation
+ * has the shape of PEP 673 `Self` — a bare name (`Self`, or `S` after
+ * `from typing import Self as S`) or `<module>.Self` (`typing.Self`, or
+ * `t.Self` after `import typing as t`) — or `null` otherwise. The shape is
+ * not proof: the caller confirms the name is bound to typing's `Self`.
+ * `Self` is the class the method is defined in, so callers type the result
+ * exactly as they type `self`.
  */
 export function pythonSelfReturnClassName(fnNode: SyntaxNode): string | null {
   const written = fnNode.childForFieldName('return_type')?.text.trim();
   if (written === undefined) return null;
   const unquoted = /^(["'])(.*)\1$/.exec(written)?.[2]?.trim() ?? written;
-  if (!SELF_TYPE_SPELLINGS.has(unquoted)) return null;
+  const [head = '', member, ...rest] = unquoted.split('.');
+  if (!PYTHON_IDENTIFIER.test(head) || rest.length > 0 || (member ?? 'Self') !== 'Self')
+    return null;
   const enclosingClass = findEnclosingClassDefinition(fnNode);
   return enclosingClass === null ? null : classDefinitionName(enclosingClass);
 }

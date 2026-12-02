@@ -5369,6 +5369,47 @@ class Maker:
 def use_shadowed():
     Maker().make().done()
 `,
+      'aliased.py': `import typing as t
+from typing import Self as S
+
+
+class Base:
+    def copy(self) -> t.Self:
+        return self
+
+    def clone(self) -> S:
+        return self
+
+    def marker(self) -> bool:
+        return True
+
+
+class Child(Base):
+    def marker(self) -> bool:
+        return False
+
+
+def use_aliased_module():
+    Child().copy().marker()
+
+
+def use_aliased_name():
+    Child().clone().marker()
+`,
+      'aliased_control.py': `import shapes as t
+
+
+class Factory:
+    def make(self) -> t.Self:
+        return t.Self()
+
+    def done(self) -> bool:
+        return False
+
+
+def use_aliased_control():
+    Factory().make().done()
+`,
       'inherit.py': `from typing import Self
 
 
@@ -5448,6 +5489,24 @@ def use_base():
     expect(callsFrom('use_base')).toEqual([
       'Method:inherit.py:Base.copy#0',
       'Method:inherit.py:Base.marker#0',
+    ]);
+  });
+
+  it('types an aliased typing `Self` as the subclass receiver', () => {
+    expect(callsFrom('use_aliased_module')).toEqual([
+      'Method:aliased.py:Base.copy#0',
+      'Method:aliased.py:Child.marker#0',
+    ]);
+    expect(callsFrom('use_aliased_name')).toEqual([
+      'Method:aliased.py:Base.clone#0',
+      'Method:aliased.py:Child.marker#0',
+    ]);
+  });
+
+  it('keeps `t.Self` from a project module aliased `t` as that class', () => {
+    expect(callsFrom('use_aliased_control')).toEqual([
+      'Method:aliased_control.py:Factory.make#0',
+      'Method:shapes.py:Self.done#0',
     ]);
   });
 });
