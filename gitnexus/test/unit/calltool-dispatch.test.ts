@@ -85,6 +85,15 @@ vi.mock('../../src/mcp/core/embedder.js', () => ({
   embedQuery: vi.fn().mockResolvedValue([]),
   getEmbeddingDims: vi.fn().mockReturnValue(384),
 }));
+// Unproven local legacy vectors are refused before any model call; the
+// in-graph legacy reader still serves HTTP providers, so it is pinned under one.
+vi.mock('../../src/core/embeddings/embedding-identity.js', () => ({
+  resolveEmbeddingIdentity: () => ({
+    provider: `http:${'a'.repeat(64)}`,
+    model: 'm',
+    dimensions: 384,
+  }),
+}));
 
 // #2175: lets the @group-forward path be exercised without real group.yaml infra.
 // No existing test in this file uses an @repo, so this mock is inert for them.
