@@ -11,6 +11,7 @@ import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/as
 import { splitImportStatement } from './import-decomposer.js';
 import { interpretPythonImport, interpretPythonTypeBinding } from './interpret.js';
 import { reconcilePythonImportClaims, type PythonImportClaim } from './import-claims.js';
+import { pythonAnnotationNames, pythonSelfReturnClassName } from './receiver-binding.js';
 
 const COMPREHENSIONS = new Set([
   'list_comprehension',
@@ -18,6 +19,7 @@ const COMPREHENSIONS = new Set([
   'dictionary_comprehension',
   'generator_expression',
 ]);
+const TYPING_MODULES = new Set(['typing', 'typing_extensions']);
 const CONDITIONAL = new Set([
   'if_statement',
   'for_statement',
@@ -401,16 +403,52 @@ export function applyPythonLexicalBindings(
   };
   /** Does the nearest environment that binds `name` (re)bind it after `at`?
    *  Then the value at module end can differ from the one bound at `at`. */
+  /** Does `claim` bind its name only after `at`? */
+  const availableAfter = (claim: NameClaim, at: Range): boolean =>
+    claim.availableFrom !== undefined &&
+    (claim.availableFrom.startLine > at.startLine ||
+      (claim.availableFrom.startLine === at.startLine &&
+        claim.availableFrom.startCol > at.startCol));
   const boundAfter = (from: Environment, name: string, at: Range): boolean => {
     for (let env: Environment | undefined = from; env; env = env.parent) {
       const claims = claimsNamed(env, name);
       if (claims === undefined) continue;
-      return claims.some(
-        (claim) =>
-          claim.availableFrom !== undefined &&
-          (claim.availableFrom.startLine > at.startLine ||
-            (claim.availableFrom.startLine === at.startLine &&
-              claim.availableFrom.startCol > at.startCol)),
+      return claims.some((claim) => availableAfter(claim, at));
+    }
+    return false;
+  };
+  /** Is `written` (`Self`, `typing.Self`, quoted or not) typing's PEP 673 `Self`
+   *  as seen from `from`? The nearest environment that binds its first name
+   *  must bind it only by imports (every claim is one) of typing's `Self`, or
+   *  of typing itself. `try: from typing import Self` / `except ImportError:
+   *  from typing_extensions import Self` qualifies. An eager annotation is
+   *  evaluated at the `def` (`at`) and sees only the bindings made before it;
+   *  a deferred one (no `at`) sees every binding, as of module end. Module and
+   *  class bodies look a name up as they run, so one they bind only after the
+   *  `def` is read from further out. A function fixes its local names when it
+   *  is compiled: a name it binds anywhere is unbound at the `def` until bound
+   *  (NameError), and the enclosing binding is never read. */
+  const namesTypingSelf = (from: Environment, written: string, at?: Range): boolean => {
+    const [head = '', member] = pythonAnnotationNames(written);
+    const visible = (claim: NameClaim) => at === undefined || !availableAfter(claim, at);
+    for (let env: Environment | undefined = from; env; env = env.parent) {
+      const named = claimsNamed(env, head);
+      if (named === undefined) continue;
+      const claims = named.filter(visible).length;
+      if (claims === 0 && env.kind !== 'Function') continue;
+      const imports = (env.imports.get(head) ?? []).filter(({ claim }) => visible(claim));
+      return (
+        claims > 0 &&
+        imports.length === claims &&
+        imports.every(({ identity }) => {
+          const [kind, target, imported] = JSON.parse(identity) as string[];
+          return (
+            TYPING_MODULES.has(target ?? '') &&
+            (member === undefined
+              ? kind !== 'namespace' && imported === 'Self'
+              : kind === 'namespace' && member === 'Self')
+          );
+        })
       );
     }
     return false;
@@ -524,8 +562,38 @@ export function applyPythonLexicalBindings(
           node,
           id(ownerFor(owner, typeName)),
         );
+        // `-> Self` names the enclosing class when it is typing's PEP 673
+        // `Self`, however spelled (`Self`, `typing.Self`, or an alias of
+        // either); a project class named `Self` keeps its own identity. Bind
+        // the enclosing class, look it up from the method's own scope the way
+        // `self` is typed (the class name is not bound yet where the `def`
+        // appears), and mark it receiver-relative: a subclass instance calling
+        // the inherited method gets the subclass.
+        const spelledSelf =
+          match['@type-binding.return'] && node.type === 'function_definition'
+            ? pythonSelfReturnClassName(node)
+            : null;
+        const selfWritten = match['@type-binding.type']?.text.trim() ?? '';
+        const selfAt =
+          futureAnnotations || isQuoted(selfWritten) ? undefined : mapRange(range(node));
+        const selfClass =
+          spelledSelf !== null &&
+          env.parent !== undefined &&
+          namesTypingSelf(env.parent, selfWritten, selfAt)
+            ? spelledSelf
+            : null;
+        if (selfClass !== null) {
+          extra['@type-binding.type'] = syntheticCapture('@type-binding.type', node, selfClass);
+          extra['@type-binding.receiver-relative'] = syntheticCapture(
+            '@type-binding.receiver-relative',
+            node,
+            '',
+          );
+        }
         const lookupEnv =
-          (match['@type-binding.parameter'] || match['@type-binding.return']) && env.parent
+          selfClass === null &&
+          (match['@type-binding.parameter'] || match['@type-binding.return']) &&
+          env.parent
             ? env.parent
             : env;
         extra['@type.lookup-scope'] = syntheticCapture('@type.lookup-scope', node, id(lookupEnv));
