@@ -1,5 +1,5 @@
-import { describe, expect, it } from 'vitest';
-import { parseEvalServerNumericOptions } from '../../src/cli/eval-server.js';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
+import { evalServerCommand, parseEvalServerNumericOptions } from '../../src/cli/eval-server.js';
 
 describe('parseEvalServerNumericOptions', () => {
   it('uses defaults when options are omitted', () => {
@@ -37,5 +37,33 @@ describe('parseEvalServerNumericOptions', () => {
     ['1.5', '--idle-timeout must be an integer >= 0'],
   ])('rejects idle timeout %s', (idleTimeout, message) => {
     expect(() => parseEvalServerNumericOptions({ idleTimeout })).toThrow(message);
+  });
+});
+
+describe('evalServerCommand numeric option errors', () => {
+  class ExitCalled extends Error {}
+  let stderr = '';
+
+  beforeEach(() => {
+    stderr = '';
+    vi.spyOn(process.stderr, 'write').mockImplementation((chunk: string | Uint8Array) => {
+      stderr += String(chunk);
+      return true;
+    });
+    vi.spyOn(process, 'exit').mockImplementation((code?: number | string | null) => {
+      throw new ExitCalled(String(code));
+    });
+  });
+
+  afterEach(() => {
+    vi.restoreAllMocks();
+  });
+
+  it.each([
+    [{ port: 'abc' }, '--port must be an integer >= 0'],
+    [{ idleTimeout: '5m' }, '--idle-timeout must be an integer >= 0'],
+  ])('exits 1 before starting the server for %o', async (options, message) => {
+    await expect(evalServerCommand(options)).rejects.toThrow(new ExitCalled('1'));
+    expect(stderr).toContain(message);
   });
 });
