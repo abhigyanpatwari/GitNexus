@@ -22,7 +22,12 @@ import {
 } from '../../storage/repo-manager.js';
 import { crossRepoCompleteness } from './completeness.js';
 import { recordedMatchStages, recordedRepoList } from './completeness.js';
-import { GroupNotFoundError, groupNeverSynced, loadGroupConfig } from './config-parser.js';
+import {
+  GroupNotFoundError,
+  groupNameTooLong,
+  groupNeverSynced,
+  loadGroupConfig,
+} from './config-parser.js';
 import { reportCaughtFault, reportFault } from '../fault-class.js';
 import {
   fileMatchesServicePrefix,
@@ -299,9 +304,10 @@ async function loadContractRegistryResilient(
   } catch (e) {
     // A group that was never synced has no registry yet; group_sync creates it.
     const missing = (e as NodeJS.ErrnoException).code === 'ENOENT';
-    reportFault(
-      missing && (await groupNeverSynced(groupDir, 'contracts.json')) ? 'client' : 'server',
-    );
+    const callerFault =
+      (missing && (await groupNeverSynced(groupDir, 'contracts.json'))) ||
+      groupNameTooLong(e, path.basename(groupDir));
+    reportFault(callerFault ? 'client' : 'server');
     if (missing) {
       return { ok: false, error: `No contracts.json for this group. Run group_sync first.` };
     }

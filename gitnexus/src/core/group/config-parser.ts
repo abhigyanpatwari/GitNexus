@@ -146,6 +146,19 @@ export class GroupNotFoundError extends Error {
 const MAX_FILE_NAME_BYTES = 255;
 
 /**
+ * Whether `err` is ENAMETOOLONG because the group name itself is over the
+ * file-name limit. The server builds the rest of a group path; the caller
+ * supplies only the name, which GROUP_NAME_RE restricts to safe characters but
+ * not in length. Only such a name is the caller's; an over-long root is not.
+ */
+export function groupNameTooLong(err: unknown, groupName: string): boolean {
+  return (
+    (err as NodeJS.ErrnoException | null)?.code === 'ENAMETOOLONG' &&
+    Buffer.byteLength(groupName) > MAX_FILE_NAME_BYTES
+  );
+}
+
+/**
  * Whether the nearest existing level of `groupDir`, walking up to the root of
  * the filesystem, is not a directory or cannot be inspected.
  */
@@ -209,16 +222,7 @@ export async function loadGroupConfig(groupDir: string): Promise<GroupConfig> {
       if (!(await groupFileMissing(groupDir, 'group.yaml'))) throw err;
       throw new GroupNotFoundError(path.basename(groupDir));
     }
-    // The server builds this path; the caller supplies only the group name, which
-    // GROUP_NAME_RE restricts to safe characters but not in length. Only a name that
-    // is itself over the file-name limit is the caller's; an over-long root or any
-    // other error is a server fault.
-    if (
-      (err as NodeJS.ErrnoException).code === 'ENAMETOOLONG' &&
-      Buffer.byteLength(path.basename(groupDir)) > MAX_FILE_NAME_BYTES
-    ) {
-      throw markFault(err, 'client');
-    }
+    if (groupNameTooLong(err, path.basename(groupDir))) throw markFault(err, 'client');
     throw err;
   }
   return parseGroupConfig(content);

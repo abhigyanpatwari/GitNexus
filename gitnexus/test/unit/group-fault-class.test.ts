@@ -638,6 +638,21 @@ describe('group service fault classes', () => {
     expect(fault).toBe('client');
   });
 
+  it('group_contracts for a group name too long for the filesystem is a client fault', async () => {
+    const name = 'a'.repeat(300);
+    const { result, fault } = await faultOfGroupCall(
+      async () => {},
+      (svc) => svc.groupContracts({ name }),
+    );
+    // Windows reports ENOENT: the group cannot have been synced under that name.
+    expect(result).toMatchObject({
+      error: expect.stringMatching(
+        process.platform === 'win32' ? /^No contracts\.json/ : /ENAMETOOLONG/,
+      ),
+    });
+    expect(fault).toBe('client');
+  });
+
   // Windows reports ENOENT for this path too, which reads as a group that does
   // not exist: the injected ENAMETOOLONG case above covers the class there.
   it.skipIf(process.platform === 'win32')(
