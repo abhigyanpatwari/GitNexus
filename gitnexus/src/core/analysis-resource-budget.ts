@@ -159,23 +159,17 @@ export function resolveAnalysisResourceBudget(
   // decision. Only an explicit --resource-budget lets the HNSW buffer pool
   // grow past that ceiling, since that is the regime where larger repos need
   // more embedding capacity.
-  const vectorPoolMb = !includeEmbeddings
-    ? 0
-    : automatic
-      ? Math.max(VECTOR_POOL_MB, Math.min(4096, Math.floor(totalMb / 8)))
-      : Math.max(VECTOR_POOL_MB, Math.floor(totalMb / 8));
-  const modelMb = includeEmbeddings
-    ? integer(request.modelMemoryMb, 'model reservation', 0)
-    : 0;
+  const scaledVectorPoolMb = Math.floor(totalMb / 8);
+  const sizedVectorPoolMb = automatic ? Math.min(4096, scaledVectorPoolMb) : scaledVectorPoolMb;
+  const vectorPoolMb = includeEmbeddings ? Math.max(VECTOR_POOL_MB, sizedVectorPoolMb) : 0;
+  const modelMb = includeEmbeddings ? integer(request.modelMemoryMb, 'model reservation', 0) : 0;
   if (modelMb > 0 && modelMb < 512)
     throw new Error(
       'Local model reservation must be at least 512 MiB for heap and native allocations',
     );
   // A supported 10 MiB source node needs its full text/AST working set. Larger
   // explicit budgets must be able to admit it without truncating its content.
-  const queueMb = includeEmbeddings
-    ? Math.max(16, Math.min(512, Math.floor(totalMb / 32)))
-    : 0;
+  const queueMb = includeEmbeddings ? Math.max(16, Math.min(512, Math.floor(totalMb / 32))) : 0;
   const embeddingFixedMb =
     headroomMb + supervisorMb + graphPoolMb + vectorPoolMb + modelMb + queueMb;
   const includeParsing = request.includeParsing !== false;

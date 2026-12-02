@@ -480,9 +480,9 @@ describe('vector pool budget scaling', () => {
     expect(budget.embedding.reservedBytes).toBe(0);
     expect(budget.parse.reservedBytes).toBeLessThanOrEqual(budget.totalBytes);
     // The same heap is still correctly rejected when the run does embed.
-    expect(() =>
-      resolveAnalysisResourceBudget({ ...input, includeEmbeddings: true }),
-    ).toThrow('cannot admit');
+    expect(() => resolveAnalysisResourceBudget({ ...input, includeEmbeddings: true })).toThrow(
+      'cannot admit',
+    );
   });
 
   it.each([
