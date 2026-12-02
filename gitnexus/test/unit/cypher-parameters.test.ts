@@ -31,10 +31,18 @@ describe('missingCypherParameters', () => {
   it.each([
     ['an unterminated string', "RETURN '$a"],
     ['an unterminated block comment', 'RETURN 1 /* $a'],
-    ['a positional parameter', 'RETURN $1, $a'],
-    ['a lone dollar sign', 'RETURN $ + $a'],
   ])('reports nothing for a statement with %s', (_label, statement) => {
     expect(missingCypherParameters(statement, {})).toEqual([]);
+  });
+
+  // The engine takes a decimal integer as a name: `$1` is the parameter `1`.
+  it.each([
+    ['a numbered parameter', 'RETURN $1, $a', {}, ['1', 'a']],
+    ['a numbered parameter supplied', 'RETURN $1, $a', { 1: 'x' }, ['a']],
+    ['zero', 'RETURN $0', {}, ['0']],
+    ['a lone dollar sign', 'RETURN $ + $a', {}, ['a']],
+  ] as const)('a statement with %s', (_label, statement, params, missing) => {
+    expect(missingCypherParameters(statement, params)).toEqual(missing);
   });
 
   // The engine keys a quoted parameter by its spelling with the backticks.

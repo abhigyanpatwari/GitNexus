@@ -8,6 +8,8 @@
 // A Cypher identifier, as the engine reads it: a Unicode identifier start or a
 // connector, then identifier characters or currency signs, so `$a$b` names `a$b`.
 const PARAMETER_NAME = /^[\p{ID_Start}\p{Pc}][\p{ID_Continue}\p{Sc}]*/u;
+// The engine also takes a decimal integer as a name: `$1` is the parameter `1`.
+const NUMBERED_PARAMETER = /^(?:0|[1-9]\d*)/;
 
 /** Index of the quote that closes the literal opened at `open`, or -1. */
 function closingQuote(text: string, open: number): number {
@@ -26,10 +28,10 @@ function closingQuote(text: string, open: number): number {
 
 /**
  * The parameter names `statement` refers to, skipping string literals, quoted
- * names and comments, or undefined when it cannot be read with confidence: an
- * unterminated literal or comment, or a `$` followed by neither a plain name
- * nor a quoted one (a positional parameter, a lone `$`). The engine keys a
- * quoted parameter by its spelling with the backticks, so that is its name.
+ * names and comments, or undefined when an unterminated literal or comment
+ * leaves it unreadable. A `$` followed by no name refers to nothing. The engine
+ * keys a quoted parameter by its spelling with the backticks, so that is its
+ * name.
  */
 function referencedParameters(statement: string): Set<string> | undefined {
   const names = new Set<string>();
@@ -53,9 +55,9 @@ function referencedParameters(statement: string): Set<string> | undefined {
       names.add(statement.slice(i + 1, end + 1));
       i = end + 1;
     } else if (c === '$') {
-      const name = PARAMETER_NAME.exec(statement.slice(i + 1))?.[0];
-      if (!name) return undefined;
-      names.add(name);
+      const rest = statement.slice(i + 1);
+      const name = (PARAMETER_NAME.exec(rest) ?? NUMBERED_PARAMETER.exec(rest))?.[0] ?? '';
+      if (name) names.add(name);
       i += 1 + name.length;
     } else {
       i++;
@@ -66,8 +68,8 @@ function referencedParameters(statement: string): Set<string> | undefined {
 
 /**
  * The parameters `statement` names that `params` does not supply, in order of
- * first use. Empty when it names none, when all are supplied, or when the
- * statement cannot be read with confidence.
+ * first use. Empty when it names none, when all are supplied, or when an
+ * unterminated literal or comment leaves the statement unreadable.
  */
 export function missingCypherParameters(
   statement: string,

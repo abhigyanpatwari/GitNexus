@@ -267,6 +267,7 @@ withTestLbugDB(
       it.each([
         ['a misspelled parameter', '$nmae', { name: 'login' }, 'Parameter nmae not found.'],
         ['forgotten params', '$name', undefined, 'Parameter name not found.'],
+        ['a numbered parameter', '$1', { name: 'login' }, 'Parameter 1 not found.'],
         // The engine keys a quoted parameter by its spelling with the backticks.
         [
           'a quoted parameter passed without its backticks',
@@ -318,6 +319,7 @@ withTestLbugDB(
       it.each([
         ['every parameter supplied', 'WHERE n.name = $name', { name: 'login' }],
         ['a non-ASCII parameter supplied', 'WHERE n.name = $nomé', { nomé: 'login' }],
+        ['a numbered parameter supplied', 'WHERE n.name = $1', { 1: 'login' }],
         ['a dollar sign only inside a string literal', "WHERE n.name <> '$name'", undefined],
       ])(
         'an uncategorized engine failure with %s is a server fault',
