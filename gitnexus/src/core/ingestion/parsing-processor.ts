@@ -208,10 +208,10 @@ export const mergeChunkResults = (
   const allModuleConstants: ExtractedModuleConstants[] = [];
   const allSpringTypes: SharedSpringType[] = [];
   const allToolDefs: ExtractedToolDef[] = [];
-  const allViewRenderCalls: ExtractedViewRenderCall[] = [];
   const allORMQueries: ExtractedORMQuery[] = [];
   const fileScopeBindingsByFile: FileScopeBindings[] = [];
   const allParsedFiles: ParsedFile[] = [];
+  const allViewRenderCalls: ExtractedViewRenderCall[] = [];
   const scopeExtractionFailures: string[] = [];
 
   // A chunk arrives either as a few batched worker results or as one result
