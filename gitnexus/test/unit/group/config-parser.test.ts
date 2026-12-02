@@ -327,6 +327,7 @@ links:
 it.each([
   '[]',
   '{outside/server.ts: "https://events.example"}',
+  '{hr/hiring/backend/../relay/server.ts: "https://events.example"}',
   '{hr/hiring/backend/server.ts: "https://events.example/private"}',
   '{hr/hiring/backend/a.ts: "https://events.example", hr/hiring/backend/b.ts: "https://events.example"}',
 ])('rejects ambiguous or invalid Socket.IO server mappings: %s', mapping => {

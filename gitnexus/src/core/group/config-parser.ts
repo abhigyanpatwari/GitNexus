@@ -72,6 +72,7 @@ function parseServerOrigins(input: unknown, repos: Record<string, string>) {
       !url ||
       !['https:', 'http:'].includes(url.protocol) ||
       url.origin !== value ||
+      file.split('/').includes('..') ||
       !Object.keys(repos).some((repo) => file.startsWith(repo + '/'))
     ) {
       throw new Error(
