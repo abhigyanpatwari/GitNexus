@@ -1,17 +1,19 @@
 /**
  * Fault class of failed `tools/call` responses against a real LadybugDB.
  *
- * Every call goes through createMCPServer and the SDK client, and every
- * engine failure is injected below the pool adapter (on the native
- * connection, or in the VECTOR extension loader), so the real marking
- * boundary runs. Outside the caller's own cypher statement the class follows
- * where an error was born, never its wording: I3 injects an engine failure
- * whose message reads like a parser error and still expects `server`. Under
- * cypher an engine error is classified by its engine exception category, the
- * type the engine names at the start of its message.
+ * The tool calls under test go through createMCPServer and the SDK client;
+ * the pool is warmed with a direct backend.callTool, and the tests that pin
+ * the engine's own message formats call executeParameterized. Every engine
+ * failure is injected below the pool adapter (on the native connection, or
+ * in the VECTOR extension loader), so the real marking boundary runs.
+ * Outside the caller's own cypher statement the class follows where an error
+ * was born, never its wording: I3 injects an engine failure whose message
+ * reads like a parser error and still expects `server`. Under cypher an
+ * engine error is classified by its engine exception category, the type the
+ * engine names at the start of its message.
  *
  * I9 pins the response text with literals recorded before the fault key
- * existed; like every call here, it runs against the current server only.
+ * existed; like every tool call here, it runs against the current server only.
  */
 import fs from 'node:fs/promises';
 import os from 'node:os';
