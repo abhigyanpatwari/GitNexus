@@ -161,9 +161,17 @@ describe('group sync lock timeouts on the file lock', () => {
     expect(faultOf(error)).toBe('server');
   });
 
+  // Its pid and start time would prove a live holder here; only the host rules it out.
   it('a record from another host, whose liveness is unknowable, is a server fault', async () => {
-    const error = await syncAgainstRecord({ pid: process.pid, hostname: 'another-host.invalid' });
-    expect((error as Error).message).toContain('Held by pid');
+    startTimes('4242');
+    const error = await syncAgainstRecord({
+      pid: process.pid,
+      startTime: '4242',
+      hostname: 'another-host.invalid',
+    });
+    expect((error as Error).message).toContain(
+      `Held by pid ${process.pid} on another-host.invalid`,
+    );
     expect(faultOf(error)).toBe('server');
   });
 
