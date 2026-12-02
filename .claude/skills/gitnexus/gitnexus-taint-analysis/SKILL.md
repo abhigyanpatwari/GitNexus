@@ -116,29 +116,32 @@ some FP from merging; the bigger FN sources are unmodeled features (below).
 The largest is **closures/callbacks** (`arr.forEach(() => sink(y))`) — taint
 into a callback is dropped without per-library models (true of CodeQL's JS libs
 too). Also deferred: field/property flows (`obj.x = taint; sink(obj.y)`),
-field-sensitive access paths, promise/async-await threading, and **destructured/rest params before a
-tainted simple param** (the summary port index is the binding ordinal, not the
-formal arg position — needs a formal-param index threaded from the worker
+field-sensitive access paths, guard-style sanitizers beyond the barrier guards
+below, implicit/control-dependence flows, promise/async-await threading, and
+**destructured/rest params before a tainted simple param** (the summary port
+index is the binding ordinal, not the formal arg position — needs a
+formal-param index threaded from the worker
 `BindingEntry`). The interprocedural join is also context-insensitive: when one
 caller invokes two distinct **same-named callees**, a flow into one
 over-attributes to both (sound — over-report, never a missed flow). Absence of a
 finding is NOT proof of safety.
 
-**Barrier guards (#3913):** CDG-aware validating predicates (`isValid*` /
-`validate*` / `validX`, excluding `invalid`) suppress findings when the sink
-use is control-dependent on a *simple* (non-`||`/`&&`) validator condition on
-the validated branch, and the reaching def was not assigned after the check.
-Same-file functions whose body *rejects* `__proto__` (inequality / deny-list,
-or equality + `return false`) are discovered as barrier callees, including
-`const safeKey = …` arrows via inferred `functionName`. Qualified calls like
-`!validators.isValidHostName(x)` keep bang polarity. Proto-key discovery requires
-an affirming reject (`return key !== "__proto__"`, not inverted acceptors).
-Only name-heuristic validators (`isValid*` / `validate*` / `validX`) enter the
-CDG barrier set and KIND_ORDER-suppress. Proto discovery is tooling-only;
-proto-only names and `.filter(protoKey)` do not suppress. Validator controllers
-bind the first argument only. Direct sink uses like `exec(req.body)` after a
-validator are statement-local and still suppress. See `taint/barrier-guards.ts`
-and `bench/taint-barrier-guards/`.
+**Barrier guards:** a command- or SQL-injection finding is suppressed when the
+sink sits on the validated branch of a simple validator call
+(`if (!isValidHostName(x)) return; exec(x)`; no `||`/`&&`/`??`) whose first
+argument is the sink's value (`x`, or one property such as `req.body`), and that
+value is neither reassigned nor passed through another call before the sink.
+The callee must be named `isValid*`/`validate*`/`validX` and resolve to one repo
+function (same file, or a unique named, aliased or namespace import) whose whole
+body is `return /^[…]+(?![\s\S])/i.test(param0)` (`$` does not count), with a
+class inside the sink kind's safe set: `[A-Za-z0-9._-]` for commands, digits
+for SQL. Name-only, unresolved, external, async, method and member-receiver
+validators never suppress, nor do shadowed ones (a same-named param, local,
+catch or nested function in the caller or an enclosing function). If an
+expected finding is missing, find the guard before calling the code safe: each
+suppression leaves a `SANITIZES` edge (cypher) from the guard's block to the
+sink's. A guard covers only its sink kind, and no finding is still not proof of
+safety. Code: `taint/barrier-guards.ts`, `taint/barrier-alphabet.ts`.
 
 ## GitNexus-specific gotchas
 
