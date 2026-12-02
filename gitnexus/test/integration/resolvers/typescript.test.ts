@@ -2001,3 +2001,75 @@ describe('TypeScript non-null and parenthesized receivers', () => {
     expect(targets).toEqual([targetFile]);
   });
 });
+describe('TypeScript cast receivers', () => {
+  let result: PipelineResult;
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'ts-cast-receiver'), () => {});
+  }, 60000);
+  const saveTarget = (caller: string) =>
+    getRelationships(result, 'CALLS').find((c) => c.source === caller && c.target === 'save')
+      ?.targetFilePath;
+  it('resolves (x as User).save() to User.save', () => {
+    expect(saveTarget('viaAs')).toBe('src/user.ts');
+  });
+  it('resolves (<Repo>x).save() to Repo.save', () => {
+    expect(saveTarget('viaAngle')).toBe('src/repo.ts');
+  });
+  it('resolves (x as User)?.save() to User.save', () => {
+    expect(saveTarget('viaOptional')).toBe('src/user.ts');
+  });
+  it('uses the outermost target of a double cast', () => {
+    expect(saveTarget('viaDouble')).toBe('src/repo.ts');
+  });
+  it('resolves to the cast type rather than the declared type of the operand', () => {
+    expect(saveTarget('narrowed')).toBe('src/repo.ts');
+  });
+  it('keeps a receiver known to be constructed as User when asserted as Repo', () => {
+    expect(saveTarget('knownConstruction')).toBe('src/user.ts');
+  });
+  it('keeps an inline construction as Repo when asserted as Other', () => {
+    const saves = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'inlineConstruction' && c.target === 'save',
+    );
+    expect(saves.map((c) => c.targetFilePath)).toEqual(['src/repo.ts']);
+  });
+  it('keeps a construction as Repo when a comment sits inside it', () => {
+    const saves = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'commentedConstruction' && c.target === 'save',
+    );
+    expect(saves.map((c) => c.targetFilePath)).toEqual(['src/repo.ts']);
+  });
+  it('treats a grouped call as a call, not a cast to a type-only import', () => {
+    // `(Factory)()` calls the local function. It has no assertion, so the type-only
+    // `Factory` class must not supply the receiver's methods.
+    const saves = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'groupedCall' && c.target === 'save',
+    );
+    expect(saves.map((c) => c.targetFilePath)).not.toContain('src/factory.ts');
+  });
+  it('resolves nothing when a bracket-keyed field constructed as User is asserted as Repo', () => {
+    expect(saveTarget('bracketField')).toBeUndefined();
+  });
+  it('resolves nothing when a field constructed as User is asserted as Repo', () => {
+    expect(saveTarget('knownField')).toBeUndefined();
+  });
+  it('still resolves a cast on a field of unknown type to the cast target', () => {
+    expect(saveTarget('unknownField')).toBe('src/repo.ts');
+  });
+  it('resolves a cast target imported with `import type` when the name is duplicated', () => {
+    const edge = getRelationships(result, 'CALLS').find(
+      (c) => c.source === 'viaTypeOnlyImport' && c.target === 'run',
+    );
+    expect(edge?.targetFilePath).toBe('src/a/service.ts');
+  });
+  it('resolves nothing for a cast to a type the index cannot find', () => {
+    expect(saveTarget('unresolvedTarget')).toBeUndefined();
+    expect(saveTarget('typeParameter')).toBeUndefined();
+  });
+  it('keeps the constructed class through stacked assertions up to the peeling bound', () => {
+    expect(saveTarget('atCastBound')).toBe('src/user.ts');
+  });
+  it('asserts nothing once stacked assertions exceed the peeling bound', () => {
+    expect(saveTarget('pastCastBound')).toBeUndefined();
+  });
+});
