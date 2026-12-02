@@ -162,6 +162,30 @@ describe('read pool fault marks', () => {
     expect(faultOf(error)).toBe('server');
   });
 
+  it("stages a vector query whose connection's Database loaded VECTOR after a failed preflight", async () => {
+    // The preflight fails on a Database that never loaded VECTOR while a re-init
+    // replaces the pool with one on a Database that does load it.
+    await closeLbug(REPO);
+    await initLbugWithDb(REPO, {} as never, '/tmp/fault-class-pool-db-no-vector');
+    loadVector.mockImplementationOnce(async () => {
+      await closeLbug(REPO);
+      await initLbugWithDb(REPO, {} as never, '/tmp/fault-class-pool-db-vector');
+      loadVector.mockResolvedValueOnce(true);
+      expect(await ensureVectorExtension(REPO)).toBe(true);
+      throw new Error('synthetic VECTOR load failure');
+    });
+    prepare.mockResolvedValueOnce({
+      isSuccess: () => false,
+      getErrorMessage: async () => 'Parser exception: Invalid input <CALL QUERY_VECTOR_INDEX(>',
+    });
+    const error = await vectorQuery();
+    expect(loadVector).toHaveBeenCalledTimes(2);
+    expect(queryStageOf(error)).toBe('prepare');
+    const scope = createFaultScope();
+    scope.run(() => reportCaughtFault(error, { clientQuery: true }));
+    expect(scope.fault()).toBe('client');
+  });
+
   it('marks vector extension failures as server faults', async () => {
     const error = await ensureVectorExtension('missing-repo').catch((e) => e);
     expect(error.message).toBe(

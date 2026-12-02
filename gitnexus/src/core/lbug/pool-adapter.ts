@@ -1508,12 +1508,9 @@ const executeParameterizedUnmarked = async (
   // ensureVectorExtension performs its own checkout, so holding one here could
   // make a saturated pool wait for a connection that every caller is holding.
   // A load rejection must not replace the query's own diagnostic.
-  // Without the VECTOR extension a vector query cannot run whatever its text, so
-  // its failure belongs to the engine, not to the caller's statement.
-  let vectorUnavailable = false;
   const vectorQuery = callsVectorIndex(cypher);
   if (vectorQuery) {
-    vectorUnavailable = !(await ensureVectorExtension(repoId).catch(() => false));
+    await ensureVectorExtension(repoId).catch(() => false);
 
     // The preflight suspends, so close/re-init may replace the pool entry.
     // Re-read it before checkout to avoid querying through a stale handle.
@@ -1526,11 +1523,13 @@ const executeParameterizedUnmarked = async (
   }
 
   const conn = await checkout(entry);
-  // The preflight may have loaded VECTOR on a Database a re-init has replaced
-  // since: only the Database this connection belongs to counts.
-  if (vectorQuery && dbCache.get(entry.dbCacheKey ?? entry.dbPath)?.vectorLoaded !== true) {
-    vectorUnavailable = true;
-  }
+  // Without the VECTOR extension a vector query cannot run whatever its text, so
+  // its failure belongs to the engine, not to the caller's statement. Only the
+  // Database this connection belongs to counts, whatever the preflight saw: a
+  // re-init may have replaced the one it loaded VECTOR on, or loaded VECTOR on
+  // the one it failed for.
+  const vectorUnavailable =
+    vectorQuery && dbCache.get(entry.dbCacheKey ?? entry.dbPath)?.vectorLoaded !== true;
   entry.lastUsed = Date.now();
   silenceStdout();
   activeQueryCount++;
