@@ -7,6 +7,7 @@ describe('parseEvalServerNumericOptions', () => {
   });
 
   it.each([
+    ['0', 0],
     ['4848', 4848],
     ['65535', 65535],
   ])('accepts port %s', (port, expected) => {
@@ -21,11 +22,10 @@ describe('parseEvalServerNumericOptions', () => {
   });
 
   it.each([
-    ['abc', '--port must be a positive integer'],
-    ['48a', '--port must be a positive integer'],
-    ['0', '--port must be a positive integer'],
-    ['70000', 'Invalid --port value: "70000". Must be an integer between 1 and 65535.'],
-    ['-1', '--port must be a positive integer'],
+    ['abc', '--port must be an integer >= 0'],
+    ['48a', '--port must be an integer >= 0'],
+    ['70000', 'Invalid --port value: "70000". Must be an integer between 0 and 65535.'],
+    ['-1', '--port must be an integer >= 0'],
   ])('rejects port %s', (port, message) => {
     expect(() => parseEvalServerNumericOptions({ port })).toThrow(message);
   });

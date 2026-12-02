@@ -70,12 +70,13 @@ export function parseEvalServerNumericOptions(
   options?: Pick<EvalServerOptions, 'port' | 'idleTimeout'>,
 ): { port: number; idleTimeoutSec: number } {
   const rawPort = options?.port ?? '4848';
-  const port = parseIntegerOption(rawPort, '--port', { minimum: 1 });
+  // Port 0 asks the OS for a free port; the READY line reports the bound one.
+  const port = parseIntegerOption(rawPort, '--port', { minimum: 0 });
   if (port > 65535) {
     throw new IntegerOptionError(
       '--port',
-      1,
-      `Invalid --port value: "${rawPort}". Must be an integer between 1 and 65535.`,
+      0,
+      `Invalid --port value: "${rawPort}". Must be an integer between 0 and 65535.`,
     );
   }
 
