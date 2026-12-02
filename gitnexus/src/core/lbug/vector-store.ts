@@ -76,6 +76,44 @@ const count = (value: unknown): number => {
   return n;
 };
 
+interface RelocationBlock {
+  [key: string]: LbugValue;
+  ids: string[];
+  deltas: number[];
+  oldEnds: number[];
+  endLines: number[];
+  hashes: string[];
+}
+
+/** Chunk relocations for verified groups, at most BLOCK_ROWS per block. */
+function* relocationBlocks(
+  groups: ReadonlyArray<{ previous: VectorNodeReceipt; next: VectorNodeReceipt }>,
+): Generator<RelocationBlock> {
+  const empty = (): RelocationBlock => ({
+    ids: [],
+    deltas: [],
+    oldEnds: [],
+    endLines: [],
+    hashes: [],
+  });
+  let block = empty();
+  for (const { previous, next } of groups) {
+    const delta = (next.sourceStartLine ?? 0) - (previous.sourceStartLine ?? 0);
+    for (let ordinal = 0; ordinal < previous.chunks; ordinal++) {
+      block.ids.push(`${next.nodeId}:${ordinal}`);
+      block.deltas.push(delta);
+      block.oldEnds.push(previous.sourceEndLine ?? 0);
+      block.endLines.push(next.sourceEndLine ?? 0);
+      block.hashes.push(next.contentHash);
+      if (block.ids.length === BLOCK_ROWS) {
+        yield block;
+        block = empty();
+      }
+    }
+  }
+  if (block.ids.length) yield block;
+}
+
 export class VectorStore {
   private readonly prepared = new Map<string, lbug.PreparedStatement>();
   private busy = false;
@@ -365,32 +403,16 @@ export class VectorStore {
   private async relocate(
     groups: ReadonlyArray<{ previous: VectorNodeReceipt; next: VectorNodeReceipt }>,
   ): Promise<void> {
-    const rows = groups.flatMap(({ previous, next }) => {
-      const delta = (next.sourceStartLine ?? 0) - (previous.sourceStartLine ?? 0);
-      return Array.from({ length: previous.chunks }, (_, ordinal) => ({
-        id: `${next.nodeId}:${ordinal}`,
-        delta,
-        oldEnd: previous.sourceEndLine ?? 0,
-        endLine: next.sourceEndLine ?? 0,
-        hash: next.contentHash,
-      }));
-    });
     // Blocks may span several groups; each is one bounded native statement.
-    await inSeries(chunk(rows, BLOCK_ROWS), async (block) => {
-      const ids = block.map((row) => row.id);
+    // They are generated lazily, so a group's chunk count never sizes an array.
+    await inSeries(relocationBlocks(groups), async (block) => {
       await this.query(
         'UNWIND range(1, size($ids)) AS i WITH $ids[i] AS id, $deltas[i] AS delta, $oldEnds[i] AS oldEnd, $endLines[i] AS endLine, $hashes[i] AS hash MATCH (e:CodeEmbedding {id:id}) SET e.contentHash=hash, e.startLine=e.startLine+delta, e.endLine=CASE WHEN e.endLine=oldEnd THEN endLine ELSE e.endLine+delta END',
-        {
-          ids,
-          deltas: block.map((row) => row.delta),
-          oldEnds: block.map((row) => row.oldEnd),
-          endLines: block.map((row) => row.endLine),
-          hashes: block.map((row) => row.hash),
-        },
+        block,
       );
       const invalid = await this.query(
         'UNWIND $ids AS id MATCH (e:CodeEmbedding {id:id}) WHERE e.startLine < 0 OR e.endLine < e.startLine RETURN count(e) AS invalid',
-        { ids },
+        { ids: block.ids },
       );
       if (count(invalid[0].invalid)) throw new Error('Invalid relocated vector lines');
     });

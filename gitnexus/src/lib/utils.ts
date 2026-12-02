@@ -204,13 +204,19 @@ export async function mapConcurrent<T, R>(
  *
  * For work that must not overlap: steps sharing one native connection, an
  * exclusive store, or a byte budget reserved per step. `Promise.all` would
- * start them together.
+ * start them together. Items are pulled lazily, so a generator of bounded
+ * blocks is never materialized as a whole.
  */
 export const inSeries = <T>(
   items: Iterable<T>,
   action: (item: T) => Promise<void>,
-): Promise<void> =>
-  Array.from(items).reduce<Promise<void>>(
-    (previous, item) => previous.then(() => action(item)),
-    Promise.resolve(),
-  );
+): Promise<void> => {
+  const iterator = items[Symbol.iterator]();
+  const step = async (): Promise<void> => {
+    const next = iterator.next();
+    if (next.done) return;
+    await action(next.value);
+    return step();
+  };
+  return step();
+};

@@ -197,6 +197,21 @@ describe('inSeries', () => {
     expect(seen).toEqual([1, 2]);
   });
 
+  it('pulls the next item only after the previous step settles', async () => {
+    const events: string[] = [];
+    function* items() {
+      for (let i = 0; i < 3; i++) {
+        events.push(`pull ${i}`);
+        yield i;
+      }
+    }
+    await inSeries(items(), async (i) => {
+      await Promise.resolve();
+      events.push(`done ${i}`);
+    });
+    expect(events).toEqual(['pull 0', 'done 0', 'pull 1', 'done 1', 'pull 2', 'done 2']);
+  });
+
   it('resolves immediately for no items', async () => {
     await expect(inSeries([], async () => {})).resolves.toBeUndefined();
   });
