@@ -98,7 +98,8 @@ describe('multi-repository queries through native indexes', () => {
     const response = await client.callTool({ name, arguments: args });
     expect(response.isError, JSON.stringify(response)).not.toBe(true);
     const text = (response.content as { text: string }[])[0]!.text;
-    const hint = name === 'query' ? '' : getNextStepHint(name, args);
+    // query and context carry their hint inside the JSON as `next`.
+    const hint = name === 'query' || name === 'context' ? '' : getNextStepHint(name, args);
     return JSON.parse(hint ? text.slice(0, -hint.length) : text) as T;
   }
 
