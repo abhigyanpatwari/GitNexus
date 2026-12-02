@@ -217,12 +217,17 @@ export const inSeries = <T>(
     const iterator = items[Symbol.iterator]();
     // A failed step closes the iterator so a suspended generator runs its
     // finally blocks. An iterator that threw itself is already done.
-    const fail = (error: unknown): void => {
+    const close = (): void => {
       try {
         iterator.return?.();
-      } finally {
-        reject(error);
+      } catch {
+        // As in for...of, the step's error is reported, not one thrown while
+        // closing; letting it escape would leave an unhandled rejection.
       }
+    };
+    const fail = (error: unknown): void => {
+      close();
+      reject(error);
     };
     const step = (): void => {
       let next: IteratorResult<T>;

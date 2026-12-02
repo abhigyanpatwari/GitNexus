@@ -244,6 +244,30 @@ describe('inSeries', () => {
     expect(closed).toBe(true);
   });
 
+  it('reports the step error when closing the iterator also throws', async () => {
+    const unhandled: unknown[] = [];
+    const onUnhandled = (reason: unknown) => unhandled.push(reason);
+    process.on('unhandledRejection', onUnhandled);
+    try {
+      function* items() {
+        try {
+          yield 1;
+        } finally {
+          throw new Error('cleanup failed');
+        }
+      }
+      await expect(
+        inSeries(items(), async () => {
+          throw new Error('step failed');
+        }),
+      ).rejects.toThrow('step failed');
+      await new Promise((resolve) => setImmediate(resolve));
+      expect(unhandled).toEqual([]);
+    } finally {
+      process.off('unhandledRejection', onUnhandled);
+    }
+  });
+
   it('rejects when a step throws before returning a promise', async () => {
     const step = (() => {
       throw new Error('sync failure');
