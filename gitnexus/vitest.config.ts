@@ -1,6 +1,7 @@
 import { defineConfig } from 'vitest/config';
 import PerfSequencer from './test/helpers/perf-sequencer.js';
 
+// Keep the native suite's serial include and parallel exclude in sync.
 const multiRepoQueryTest = 'test/integration/mcp-multi-repo-query.test.ts';
 const incrementalFetchRoutesTest = 'test/integration/incremental-fetch-routes.test.ts';
 
@@ -20,9 +21,8 @@ const RESUMABLE_ANALYSIS_NATIVE_TESTS = [
   'test/integration/legacy-vector-source.test.ts',
 ];
 
-// Tests that need the native store run serially in `lbug-db` and nowhere
-// else: `lbug-db` includes this list and `default` excludes it, so the two
-// projects cannot drift apart.
+// Tests that need native LadybugDB run serially in `lbug-db` and nowhere else.
+// `default` excludes this same list, so a file is never collected twice.
 const LBUG_DB_TESTS = [
   ...RESUMABLE_ANALYSIS_NATIVE_TESTS,
   'test/integration/analyze-dirty-snapshot.test.ts',
@@ -72,6 +72,7 @@ const LBUG_DB_TESTS = [
   'test/integration/lbug-close-handle-release.test.ts',
   'test/integration/api-impact-e2e.test.ts',
   'test/integration/shape-check-regression.test.ts',
+  'test/integration/shape-check-value-keys-e2e.test.ts',
   'test/integration/class-impact-all-languages.test.ts',
   'test/integration/lbug-orphan-sidecar-recovery.test.ts',
   'test/integration/lbug-interrupted-checkpoint-recovery.test.ts',
@@ -134,6 +135,13 @@ const LBUG_DB_TESTS = [
   // still sit in `default` — pre-existing drift, deliberately left
   // alone here.
   'test/unit/incremental-index-extension-dml-gate.test.ts',
+];
+
+// Spawn the real CLI per test; `cli-e2e` runs them sequentially (fileParallelism:
+// false) so they don't aggravate the under-load timeout-flake class.
+const CLI_E2E_TESTS = [
+  'test/integration/fts-extension-e2e.test.ts',
+  'test/integration/skills-e2e.test.ts',
 ];
 
 export default defineConfig({
@@ -229,24 +237,14 @@ export default defineConfig({
           name: 'default',
           sequence: { groupOrder: 3 },
           include: ['test/{unit,integration}/**/*.test.ts'],
-          exclude: [
-            ...LBUG_DB_TESTS,
-            // Run sequentially in `cli-e2e` below.
-            'test/integration/skills-e2e.test.ts',
-            'test/integration/fts-extension-e2e.test.ts',
-          ],
+          exclude: [...LBUG_DB_TESTS, ...CLI_E2E_TESTS],
         },
       },
       {
         extends: true,
         test: {
           name: 'cli-e2e',
-          include: [
-            'test/integration/skills-e2e.test.ts',
-            // Spawns the real CLI per test; runs sequentially (fileParallelism:
-            // false) so it doesn't aggravate the under-load timeout-flake class.
-            'test/integration/fts-extension-e2e.test.ts',
-          ],
+          include: CLI_E2E_TESTS,
           fileParallelism: false,
           sequence: { groupOrder: 2 },
         },
