@@ -395,6 +395,12 @@ describe.skipIf(!swiftAvailable)('Swift import X: uses only through a standard o
       [],
     ],
     [
+      'an overload on a nominal type named like a wrapper (`Foo.Array`)',
+      'QualifiedOp',
+      ['Qual/Foo.swift', 'Qual/FooArrayPlus.swift'],
+      ['Qual/FooArrayPlus.swift'],
+    ],
+    [
       'every overload of the token used on a capitalized extension member',
       'ExtMemberOp',
       ['Mem/Factory+Model.swift', 'Mem/Factory.swift', 'Mem/Vec2.swift', 'Mem/Vec3.swift'],
@@ -428,6 +434,10 @@ describe.skipIf(!swiftAvailable)('Swift import X: uses only through a standard o
     const file = `App/${importer}.swift`;
     expect(importTargets(result()).get(file)).toEqual(kept);
     expect(resolvedInto(file).filter((target) => onlyThroughOperator.includes(target))).toEqual([]);
+  });
+
+  it('keeps no overload on `Foo.Array` for an importer that adds standard arrays', () => {
+    expect(importTargets(result()).get('App/SugarOp.swift')).toBeUndefined();
   });
 
   it('keeps no overload for an importer that uses its token only on operands of other types, and an `extension Optional` only by spelling `T?`', () => {

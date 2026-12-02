@@ -462,6 +462,21 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
         ['==', 'KeyPath'],
       ],
     ],
+    // A type named like a wrapper but qualified by another type is nominal:
+    // it counts by its qualifier. `Swift.Array` is the wrapper.
+    [
+      'public enum Foo {}\npublic func + (l: Foo.Array, r: Foo.Array) -> Bool { true }',
+      [['+', 'Foo']],
+    ],
+    ['public func + (l: Swift.Array<Model>, r: Swift.Array<Model>) -> Int { 0 }', [['+', 'Model']]],
+    [
+      'extension Foo.Array {\n    public static func - (l: Self, r: Int) -> Self { l }\n}',
+      [['-', 'Foo', 'Int']],
+    ],
+    [
+      'extension Swift.Array {\n    public static func - (l: Self, r: Self) -> Self { l }\n}',
+      [['-', 'Array']],
+    ],
   ])('lists the standard-operator overloads of `%s` with their operand types', (source, ops) => {
     emitSwiftScopeCaptures(source, 'Mod/Ops.swift');
     expect(collectSwiftCaptureSideChannel('Mod/Ops.swift')?.nameFacts.declares?.stdOps).toEqual(

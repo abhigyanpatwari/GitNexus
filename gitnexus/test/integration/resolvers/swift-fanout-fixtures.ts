@@ -349,6 +349,12 @@ export const OPERATORS_FIXTURE: Record<string, string> = {
   'Ret/Box.swift':
     'public struct Box {\n    public init() {}\n    public static func + (a: Box, b: Box) -> Box { a }\n}\n',
   'App/RetypeOp.swift': 'import Ret\n\nfunc use(_ m: Meter) {\n    _ = (m + m) + (m + m)\n}\n',
+  // A nominal type named like a standard wrapper (`Foo.Array`): its overload
+  // is reached through `Foo`, not by every importer that writes an array.
+  'Qual/Foo.swift': 'public enum Foo {\n    public struct Array { public init() {} }\n}\n',
+  'Qual/FooArrayPlus.swift': 'public func + (l: Foo.Array, r: Foo.Array) -> Foo.Array { l }\n',
+  'App/QualifiedOp.swift': 'import Qual\n\nfunc use(_ a: Foo.Array) {\n    _ = a + a\n}\n',
+  'App/SugarOp.swift': 'import Qual\n\nfunc use(_ xs: [Int]) {\n    _ = xs + xs\n}\n',
   'App/Pairs.swift': 'import Mem\n\nfunc Pair() -> Vec2 { Factory().make() }\n',
   'App/UpperFnOp.swift': 'import Mem\n\nfunc use() {\n    _ = Pair() + Pair()\n}\n',
   'App/InferredLocalOp.swift':

@@ -624,8 +624,9 @@ describe.skipIf(!swiftAvailable)('Swift import X narrowing is sound on every fix
   afterAll(() => analyses.clear());
 
   it('reaches at least one dropped pair in most fixtures that import a module', () => {
-    const withDrops = [...analyses.values()].filter((a) => a.all.size > a.kept.size).length;
-    expect(withDrops).toBeGreaterThanOrEqual(10);
+    const importing = [...analyses.values()].filter((a) => a.all.size > 0);
+    const withDrops = importing.filter((a) => a.all.size > a.kept.size).length;
+    expect(withDrops).toBeGreaterThan(importing.length / 2);
   });
 
   it.each(FIXTURES.map((fixture) => fixture.name))(

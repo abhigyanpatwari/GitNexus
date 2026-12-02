@@ -167,7 +167,7 @@ export type SwiftUnknownDeclarations =
 
 /** The version of the recorded name facts; facts of another version are
  *  not read. */
-export const SWIFT_NAME_FACTS_VERSION = 12;
+export const SWIFT_NAME_FACTS_VERSION = 13;
 
 export interface SwiftCaptureSideChannel {
   readonly kind: 'swift';
@@ -532,7 +532,11 @@ function readUserType(
   const lastName = names.at(-1);
   const last = lastName ? identifierText(lastName.text) : undefined;
   let target = into;
-  if (last !== undefined && (KEY_PATH_TYPES.has(last) || WRAPPER_TYPES.has(last))) {
+  if (
+    last !== undefined &&
+    isStandardName(names) &&
+    (KEY_PATH_TYPES.has(last) || WRAPPER_TYPES.has(last))
+  ) {
     target = new Set();
     stack.push({ wrapper: last, inner: target, into });
   } else addOperandNames(names, generic, into);
@@ -540,6 +544,16 @@ function readUserType(
     if (child?.type === 'type_arguments') stack.push({ node: child, into: target });
 }
 
+/** Whether a type's name is a standard one: unqualified (`Array`) or
+ *  qualified by the standard module (`Swift.Array`). `Foo.Array` is a
+ *  nominal type of its own, reached through its qualifier. */
+function isStandardName(names: readonly (SyntaxNode | null)[]): boolean {
+  return names.length === 1 || (names.length === 2 && identifierText(names[0]!.text) === 'Swift');
+}
+
+/** The names of a type as operand types, without generic parameters and
+ *  wrapper names: `Foo.Array` counts by its qualifier `Foo`, which every
+ *  importer writing the type writes too. */
 function addOperandNames(
   names: readonly (SyntaxNode | null)[],
   generic: ReadonlySet<string>,
@@ -828,6 +842,29 @@ function collectTypeFunction(member: SyntaxNode, facts: DeclCollector, owner: st
 
 /** The name an extension's extended type is spelled by: the trailing
  *  identifier of `A.B<C>`, or the standard type a sugar form spells. */
+/** Whether an extension extends a standard wrapper: `[T]`, `T?`, or a
+ *  wrapper's name unqualified or qualified by `Swift` (not `Foo.Array`). */
+function extendsStandardWrapper(extended: SyntaxNode | null, typeName: string): boolean {
+  if (extended === null || !WRAPPER_TYPES.has(typeName)) return false;
+  if (SUGAR_TYPES[extended.type] !== undefined) return true;
+  return isStandardName(
+    extended.namedChildren.filter((child) => child?.type === 'type_identifier'),
+  );
+}
+
+/** The operand names of a nominal extended type: its name, or, for one
+ *  named like a wrapper (`Foo.Array`), its qualifiers, as in `operandTypes`. */
+function nominalNames(extended: SyntaxNode | null, typeName: string): readonly string[] {
+  if (!WRAPPER_TYPES.has(typeName) || extended === null) return [typeName];
+  const qualifiers = new Set<string>();
+  addOperandNames(
+    extended.namedChildren.filter((child) => child?.type === 'type_identifier'),
+    new Set(),
+    qualifiers,
+  );
+  return [...qualifiers];
+}
+
 function extendedTypeName(extended: SyntaxNode | null): string | undefined {
   if (extended === null) return undefined;
   const sugar = SUGAR_TYPES[extended.type];
@@ -852,9 +889,10 @@ function collectExtension(decl: SyntaxNode, facts: DeclCollector): void {
     checkPrivateExtension(body);
     return;
   }
+  const wrapper = extendsStandardWrapper(decl.childForFieldName('name'), typeName);
   const self: ExtensionSelf = {
-    operands: extensionSelfOperands(decl, typeName),
-    isProtocol: extendsProtocol(facts, typeName),
+    operands: extensionSelfOperands(decl, typeName, wrapper),
+    isProtocol: extendsProtocol(facts, typeName, wrapper),
   };
   let reachedThroughType = decl.namedChildren.some(
     (child) => child?.type === 'inheritance_specifier',
@@ -882,17 +920,21 @@ interface ExtensionSelf {
  *  standard one, or any type other than a standard wrapper that the file
  *  does not declare as a struct, class, enum or actor (a protocol of
  *  another file cannot be told from a type of another file). */
-function extendsProtocol(facts: DeclCollector, typeName: string): boolean {
+function extendsProtocol(facts: DeclCollector, typeName: string, wrapper: boolean): boolean {
   if (facts.protocols.has(typeName)) return true;
-  return !WRAPPER_TYPES.has(typeName) && !facts.concreteTypes.has(typeName);
+  return !wrapper && !facts.concreteTypes.has(typeName);
 }
 
 /** The `Self` operand of an extension's operator overloads: the extended
  *  type, or, for a standard wrapper constrained to a concrete element
  *  (`extension Optional where Wrapped == Model`), that element, read as an
  *  operand (`Wrapped == [Int]` is an `Int` operand). */
-function extensionSelfOperands(decl: SyntaxNode, typeName: string): readonly string[] {
-  if (!WRAPPER_TYPES.has(typeName)) return [typeName];
+function extensionSelfOperands(
+  decl: SyntaxNode,
+  typeName: string,
+  wrapper: boolean,
+): readonly string[] {
+  if (!wrapper) return nominalNames(decl.childForFieldName('name'), typeName);
   // Both sides of `==` (`Wrapped == M` or `M == Wrapped`); the wrapper's own
   // parameters stand for any type, so only concrete types count.
   const sink: OperandSink = { concrete: new Set(), keyPaths: new Set(), wrappers: new Set() };
