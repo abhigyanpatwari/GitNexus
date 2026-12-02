@@ -57,7 +57,9 @@ describe('client-input rejections carry the client fault class', () => {
   });
 
   it('unknown tool argument', () => {
-    const error = thrown(() => assertKnownMcpToolArguments('cypher', { query: 'x', bogus: 1 }));
+    const error = thrown(() => assertKnownMcpToolArguments('cypher', { statement: 'x', bogus: 1 }));
+    expect((error as Error).message).toContain('"bogus"');
+    expect((error as Error).message).not.toContain('"statement"');
     expect(faultOf(error)).toBe('client');
   });
 

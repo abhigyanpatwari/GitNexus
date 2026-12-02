@@ -24,6 +24,13 @@ describe('missingCypherParameters', () => {
     expect(missingCypherParameters(statement, {})).toEqual([]);
   });
 
+  // As in the engine, a line comment ends only at \n (or \r\n): a bare \r does
+  // not end it, and the engine rejects such a statement as a Parser exception.
+  it('reads a line comment up to the next line feed', () => {
+    expect(missingCypherParameters('// c\r\nRETURN $a', {})).toEqual(['a']);
+    expect(missingCypherParameters('// c\rRETURN $a', {})).toEqual([]);
+  });
+
   it('finds a reference after a literal that contains a dollar sign', () => {
     expect(missingCypherParameters("RETURN '$s', $real", {})).toEqual(['real']);
   });
