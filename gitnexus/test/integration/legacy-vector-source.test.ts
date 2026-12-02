@@ -198,6 +198,14 @@ describe('verified legacy vector reuse', () => {
     expect(
       await index.legacyReuseGroup(f.options.sourceIdentity, 'Const:large.ts:n50001'),
     ).toBeNull();
+    // A unit's lookup is one native statement, and absent ids are omitted.
+    const ids = Array.from({ length: 64 }, (_, i) => `Const:large.ts:n${49_970 + i}`);
+    const execute = vi.spyOn(lbug.Connection.prototype, 'execute');
+    const groups = await index.legacyReuseGroups(f.options.sourceIdentity, ids);
+    expect(execute.mock.calls.length).toBe(1);
+    execute.mockRestore();
+    expect([...groups.keys()]).toEqual(ids.slice(0, 31));
+    expect(groups.get(ids[30])).toMatchObject({ contentHash: 'hash', chunks: 1 });
   }, 120_000);
 
   it('relocates chunk spans without treating the last chunk as the whole node range', async () => {

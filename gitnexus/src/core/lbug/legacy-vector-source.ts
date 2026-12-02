@@ -265,13 +265,45 @@ export class LegacyVectorSource {
     contentHash: string,
     options: EmbeddingReuseOptions,
   ): Promise<VectorNodeReceipt | null> {
+    const found = await this.reusableNodes([{ nodeId, contentHash, options }]);
+    return found.get(nodeId) ?? null;
+  }
+
+  /** reusable for a whole manifest unit. The group lookup is one bounded
+   * query; line-span validation still reads each matching group's rows. */
+  async reusableNodes(
+    requests: ReadonlyArray<{
+      nodeId: string;
+      contentHash: string;
+      options: EmbeddingReuseOptions;
+    }>,
+  ): Promise<Map<string, VectorNodeReceipt>> {
+    const found = new Map<string, VectorNodeReceipt>();
+    if (!requests.length) return found;
+    const groups = await this.index.legacyReuseGroups(
+      this.options.sourceIdentity,
+      requests.map((request) => request.nodeId),
+    );
+    for (const { nodeId, contentHash, options } of requests) {
+      const group = groups.get(nodeId);
+      const receipt = group && (await this.validateGroup(group, contentHash, options));
+      if (receipt) found.set(nodeId, receipt);
+    }
+    return found;
+  }
+
+  private async validateGroup(
+    group: LegacyVectorGroup,
+    contentHash: string,
+    options: EmbeddingReuseOptions,
+  ): Promise<VectorNodeReceipt | null> {
     const { node, prepareInputValidation, inputs, matchesHash } = options;
+    const nodeId = group.nodeId;
     this.acquire();
     const originalMethods = node.methodNames,
       originalFields = node.fieldNames;
     try {
-      const group = await this.index.legacyReuseGroup(this.options.sourceIdentity, nodeId);
-      if (!group || node.id !== nodeId) return null;
+      if (node.id !== nodeId) return null;
       const sourceAware = /^[a-f0-9]{40}:[a-f0-9]{40}$/.test(group.contentHash);
       if (group.contentHash !== contentHash && !(await matchesHash?.(group.contentHash)))
         return null;

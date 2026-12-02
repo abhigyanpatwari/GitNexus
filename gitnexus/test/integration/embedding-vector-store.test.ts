@@ -174,6 +174,39 @@ describe('rebased pending vector inputs', () => {
     expect((await fs.stat(path.join(f.options.directory, 'vectors'))).ino).toBe(inode);
   });
 
+  it('revalidates a rebased unit with one relocation commit instead of one per node (#3870)', async () => {
+    const f = await runnerFixture(64);
+    const { contentHashForNode } = await import('../../src/core/embeddings/embedding-pipeline.js');
+    const ids = Array.from(
+      { length: 64 },
+      (_, i) => `Const:source.ts:n${String(i).padStart(5, '0')}`,
+    );
+    const nodes = await f.source.fetch('Const', ids);
+    const config = resolveEmbeddingConfig({ subBatchSize: 8, maxInputChars: 1024 });
+    const stored = nodes.map((node) => ({
+      nodeId: node.id,
+      contentHash: contentHashForNode(node, config),
+      sourceStartLine: 9,
+      sourceEndLine: 9,
+    }));
+    await store.beginNodes(stored);
+    await store.appendBatch(
+      stored.map((node) => ({ ...node, ...chunk(0), startLine: 9, endLine: 9 })),
+    );
+    await store.checkpointUnit(
+      await store.finishNodes(stored.map((node) => ({ ...node, chunks: 1 }))),
+    );
+    const queries = vi.spyOn(lbug.Connection.prototype, 'query');
+    const result = await f.run({ revalidateStoredInputs: true });
+    const commits = queries.mock.calls.filter(([sql]) => sql === 'COMMIT').length;
+    queries.mockRestore();
+    expect(result.state).toMatchObject({ reusedNodes: 64, failedNodes: 0, chunks: 64 });
+    expect(f.provider).not.toHaveBeenCalled();
+    expect(commits).toBeLessThanOrEqual(2);
+    const moved = await store.reusable(ids[63], stored[63].contentHash);
+    expect(moved).toMatchObject({ sourceStartLine: 1, sourceEndLine: 1 });
+  });
+
   it('refuses to prune when current-selection coverage is missing', async () => {
     await setup();
     const id = 'Const:source.ts:retained';
@@ -1249,6 +1282,91 @@ describe('separate durable vector artifacts', () => {
     }
     store = await VectorStore.open({ ...options, mode: 'resume' });
     await expect(store.completedNodes(ids)).rejects.toThrow('missing chunks');
+  });
+
+  it('relocates a rebased unit with bounded native statements and one commit (#3870)', async () => {
+    await setup();
+    const nodes = Array.from({ length: 64 }, (_, i) => ({
+      nodeId: `Function:a:moved${i}`,
+      contentHash: `hash${i}`,
+      sourceStartLine: 10 + i,
+      sourceEndLine: 11 + i,
+    }));
+    await store.beginNodes(nodes);
+    await store.appendBatch(
+      nodes.flatMap((node) =>
+        [0, 1].map((chunkIndex) => ({
+          ...node,
+          ...chunk(chunkIndex),
+          startLine: node.sourceStartLine + chunkIndex,
+          // An interior chunk moves by the delta; the last follows the new end.
+          endLine: chunkIndex ? node.sourceEndLine : node.sourceStartLine,
+        })),
+      ),
+    );
+    await store.checkpointUnit(
+      await store.finishNodes(nodes.map((node) => ({ ...node, chunks: 2 }))),
+    );
+    const moved = nodes.map((node, i) => ({
+      ...node,
+      // Every other group keeps its lines, so only half the unit relocates.
+      sourceStartLine: node.sourceStartLine + (i % 2 ? 0 : 5),
+      sourceEndLine: node.sourceEndLine + (i % 2 ? 0 : 7),
+    }));
+    const queries = vi.spyOn(lbug.Connection.prototype, 'query');
+    const execute = vi.spyOn(lbug.Connection.prototype, 'execute');
+    const retained = await store.reuseNodes(moved);
+    const commits = queries.mock.calls.filter(([sql]) => sql === 'COMMIT').length;
+    // Receipts, verify, relocate, line check, receipt update — not 5 per node.
+    expect(execute.mock.calls.length).toBeLessThanOrEqual(5);
+    expect(commits).toBe(1);
+    queries.mockRestore();
+    execute.mockRestore();
+    expect(retained.size).toBe(64);
+    for (const [i, node] of moved.entries()) {
+      const receipt = retained.get(node.nodeId);
+      expect(receipt).toMatchObject({
+        sourceStartLine: node.sourceStartLine,
+        sourceEndLine: node.sourceEndLine,
+      });
+      if (!receipt) throw new Error('Group was not retained');
+      const shift = i % 2 ? 0 : 5;
+      expect(await store.readChunks(receipt, 0, 2)).toMatchObject([
+        {
+          startLine: nodes[i].sourceStartLine + shift,
+          endLine: nodes[i].sourceStartLine + shift,
+        },
+        { startLine: nodes[i].sourceStartLine + 1 + shift, endLine: node.sourceEndLine },
+      ]);
+    }
+    expect(await store.reusable(moved[0].nodeId, moved[0].contentHash)).toMatchObject({
+      sourceStartLine: moved[0].sourceStartLine,
+      sourceEndLine: moved[0].sourceEndLine,
+    });
+  });
+
+  it('checks a unit of reusable groups with bounded native statements (#3870)', async () => {
+    await setup();
+    const nodes = Array.from({ length: 64 }, (_, i) => ({
+      nodeId: `Function:a:prior${i}`,
+      contentHash: `hash${i}`,
+    }));
+    await store.beginNodes(nodes);
+    await store.appendBatch(nodes.map((node) => ({ ...node, ...chunk(0) })));
+    await store.checkpointUnit(
+      await store.finishNodes(nodes.map((node) => ({ ...node, chunks: 1 }))),
+    );
+    const execute = vi.spyOn(lbug.Connection.prototype, 'execute');
+    const found = await store.reusableNodes(
+      nodes.map((node, i) => ({
+        nodeId: node.nodeId,
+        contentHash: i === 3 ? 'changed' : node.contentHash,
+      })),
+    );
+    expect(execute.mock.calls.length).toBeLessThanOrEqual(2);
+    execute.mockRestore();
+    expect(found.size).toBe(63);
+    expect(found.has(nodes[3].nodeId)).toBe(false);
   });
 
   it('wraps only a unit that both updates and creates receipts in a transaction', async () => {

@@ -35,6 +35,14 @@ export interface EmbeddingReuseSource {
     contentHash: string,
     options: EmbeddingReuseOptions,
   ): Promise<VectorNodeReceipt | null>;
+  /** Optional unit form of reusable; same decisions, fewer native lookups. */
+  reusableNodes?(
+    requests: ReadonlyArray<{
+      nodeId: string;
+      contentHash: string;
+      options: EmbeddingReuseOptions;
+    }>,
+  ): Promise<Map<string, VectorNodeReceipt>>;
   readChunks: VectorStore['readChunks'];
 }
 
@@ -66,6 +74,48 @@ export interface EmbeddingJobRunResult {
   peakQueueBytes: number;
   /** Absent while failed work remains. Publication is the controller's job. */
   indexKind?: 'hnsw' | 'exact';
+}
+
+interface ReuseCheck {
+  input: { nodeId: string; contentHash: string; sourceStartLine: number; sourceEndLine: number };
+  node: EmbeddableNode;
+  matchesHash(previous: string): Promise<boolean>;
+}
+
+/** Groups an adopted writer already holds for the current inputs. One receipt
+ * read, bounded verification and one relocation commit for the unit, rather
+ * than one of each per node (#3870). */
+async function retainStoredGroups(
+  store: VectorStore,
+  checks: readonly ReuseCheck[],
+): Promise<Map<string, VectorNodeReceipt>> {
+  const byNodeId = new Map(checks.map((check) => [check.input.nodeId, check]));
+  return store.reuseNodes(
+    checks.map((check) => check.input),
+    async (input, previous) =>
+      (await byNodeId.get(input.nodeId)?.matchesHash(previous)) ? input.contentHash : undefined,
+  );
+}
+
+/** Complete groups a reuse source can copy for the unit's remaining nodes. */
+async function findReusableGroups(
+  reuse: EmbeddingReuseSource | undefined,
+  checks: readonly ReuseCheck[],
+  inputOptions: (node: EmbeddableNode) => Omit<EmbeddingReuseOptions, 'node' | 'matchesHash'>,
+): Promise<Map<string, VectorNodeReceipt>> {
+  if (!reuse || !checks.length) return new Map();
+  const requests = checks.map(({ input, node, matchesHash }) => ({
+    nodeId: node.id,
+    contentHash: input.contentHash,
+    options: { node, matchesHash, ...inputOptions(node) },
+  }));
+  if (reuse.reusableNodes) return reuse.reusableNodes(requests);
+  const found = new Map<string, VectorNodeReceipt>();
+  for (const { nodeId, contentHash, options } of requests) {
+    const receipt = await reuse.reusable(nodeId, contentHash, options);
+    if (receipt) found.set(nodeId, receipt);
+  }
+  return found;
 }
 
 /** Caller owns the job lock and closes all handles, including on rejection. */
@@ -431,10 +481,8 @@ export async function runEmbeddingJob(
         sourceStartLine: node.startLine ?? 0,
         sourceEndLine: node.endLine ?? 0,
       }));
-      const reusableNodes = new Map<string, VectorNodeReceipt>();
-      for (let i = 0; i < inputs.length; i++) {
-        const input = inputs[i],
-          node = fetched.nodes[i];
+      const checks = inputs.map((input, i) => {
+        const node = fetched.nodes[i];
         const baseHash = input.contentHash;
         let digest: string | undefined;
         const matchesHash = async (previous: string): Promise<boolean> => {
@@ -453,25 +501,23 @@ export async function runEmbeddingJob(
           input.contentHash = `${baseHash}:${digest}`;
           return true;
         };
-        if (options.revalidateStoredInputs) {
-          const retained = await store.reuseNode(input, async (previous) =>
-            (await matchesHash(previous)) ? input.contentHash : undefined,
-          );
-          if (retained) {
-            complete.set(input.nodeId, retained);
-            reusedNodes++;
-            continue;
-          }
+        return { input, node, baseHash, matchesHash };
+      });
+      let pending = checks;
+      if (options.revalidateStoredInputs) {
+        const retained = await retainStoredGroups(store, checks);
+        for (const [nodeId, receipt] of retained) {
+          complete.set(nodeId, receipt);
+          reusedNodes++;
         }
-        const reusable = await options.reuse?.reusable(node.id, input.contentHash, {
-          node,
-          prepareInputValidation,
-          inputs: () => nodeInputs(node),
-          matchesHash,
-        });
-        if (reusable) reusableNodes.set(node.id, reusable);
-        else input.contentHash = baseHash;
+        pending = checks.filter((check) => !retained.has(check.input.nodeId));
       }
+      const reusableNodes = await findReusableGroups(options.reuse, pending, (node) => ({
+        prepareInputValidation,
+        inputs: () => nodeInputs(node),
+      }));
+      for (const { input, node, baseHash } of pending)
+        if (!reusableNodes.has(node.id)) input.contentHash = baseHash;
       const missingInputs = options.revalidateStoredInputs
         ? inputs.filter((input) => !complete.has(input.nodeId))
         : inputs;
