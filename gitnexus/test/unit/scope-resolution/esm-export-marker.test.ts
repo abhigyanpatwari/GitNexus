@@ -753,6 +753,22 @@ describe('@declaration.is-default-export (#3956)', () => {
     }
   });
 
+  it('publishes the component a default-exported alias stands for (#4151 conformance)', () => {
+    for (const [emit, file] of BOTH_EMITTERS) {
+      for (const [src, expected] of [
+        ['function Bar() {}\nconst Foo = memo(Bar);\nexport default Foo;', ['Bar']],
+        ['class Bar {}\nconst Foo = withRouter(Bar);\nexport default (Foo);', ['Bar']],
+        ['function Bar() {}\nconst Foo = Bar;\nexport default Foo;', ['Bar']],
+        // Not an alias of a local component: the binding itself stays the default.
+        ['function Foo() {}\nexport default Foo;', ['Foo']],
+        ['const store = createStore({});\nexport default store;', ['store']],
+        ["import Bar from './Bar';\nconst Foo = memo(Bar);\nexport default Foo;", ['Foo']],
+        ['function Bar() {}\nlet Foo = memo(Bar);\nFoo = memo(Bar);\nexport default Foo;', ['Foo']],
+      ] as const)
+        expect(defaultExports(emit, src, file), src).toEqual(expected);
+    }
+  });
+
   it('exports only the runtime value when a type shares the wrapped name', () => {
     const kinds = emitTsScopeCaptures(
       'interface Card { a: number }\nfunction Card() {}\nexport default memo(Card);\n',

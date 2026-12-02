@@ -333,6 +333,32 @@ function wrappedDefaultLocal(call: SyntaxNode, root: SyntaxNode): string | undef
     : undefined;
 }
 
+/**
+ * The local `export default <value>` publishes: `f`, or the top-level
+ * component a wrapper call or a local alias stands for (`memo(Card)`,
+ * `const Wrapped = memo(Card); export default Wrapped` → `Card`). `wrapped`:
+ * only the component's runtime value is published. Also under `as` /
+ * `satisfies` / parentheses.
+ */
+function defaultExportLocal(
+  stmt: SyntaxNode,
+  root: SyntaxNode,
+): { local: string; wrapped: boolean } | undefined {
+  const value = stmt.childForFieldName('value');
+  if (value === null || !isDefaultExportStatement(stmt)) return undefined;
+  const target = unwrapTransparentExpression(value);
+  if (target.type === 'call_expression') {
+    const local = wrappedDefaultLocal(target, root);
+    return local === undefined ? undefined : { local, wrapped: true };
+  }
+  if (target.type !== 'identifier') return undefined;
+  const name = decodeIdentifierEscapes(target.text);
+  const component = resolveLocalComponent(root, name);
+  return component === undefined || component === name
+    ? { local: name, wrapped: false }
+    : { local: component, wrapped: true };
+}
+
 /** Static dot and bracket spellings of the same CommonJS export object. */
 function isModuleExportsReference(node: SyntaxNode): boolean {
   const object = node.childForFieldName('object');
@@ -526,18 +552,12 @@ export function collectEsmExportEvidence(
           // `export default f;` and TS `export = f;`. Only the former names a
           // default: `export =` binds `import X from` only under esModuleInterop.
           namedLocals.add(decodeIdentifierEscapes(child.text));
-          if (isDefaultExportStatement(stmt))
-            defaultLocals.add(decodeIdentifierEscapes(child.text));
-        } else if (isDefaultExportStatement(stmt)) {
-          // `export default memo(Card)`, also under `as` / `satisfies` / parentheses.
-          const value = unwrapTransparentExpression(child);
-          const wrapped =
-            value.type === 'call_expression' ? wrappedDefaultLocal(value, root) : undefined;
-          if (wrapped !== undefined) {
-            defaultLocals.add(wrapped);
-            wrappedLocal = wrapped;
-          }
         }
+      }
+      const published = defaultExportLocal(stmt, root);
+      if (published !== undefined) {
+        defaultLocals.add(published.local);
+        if (published.wrapped) wrappedLocal = published.local;
       }
     } else if (format !== 'esm' && hasTopLevelThisExportAssignment(stmt)) {
       commonJs = true;
