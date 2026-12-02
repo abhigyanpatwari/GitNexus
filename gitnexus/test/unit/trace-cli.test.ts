@@ -28,7 +28,7 @@ vi.mock('../../src/core/lbug/native-check.js', () => ({
   checkLbugNative: () => ({ ok: true }),
 }));
 
-import { traceCommand } from '../../src/cli/tool.js';
+import { impactCommand, traceCommand } from '../../src/cli/tool.js';
 
 describe('CLI trace command', () => {
   beforeEach(() => {
@@ -138,14 +138,48 @@ describe('CLI trace command', () => {
     exitSpy.mockRestore();
   });
 
-  it('exits with usage when --depth is non-numeric instead of forwarding NaN', async () => {
-    const exitSpy = vi.spyOn(process, 'exit').mockImplementation(() => {
-      throw new Error('process.exit');
-    });
-    await expect(traceCommand('A', 'B', { depth: 'abc' })).rejects.toThrow('process.exit');
-    expect(exitSpy).toHaveBeenCalledWith(1);
-    expect(callTool).not.toHaveBeenCalled();
-    exitSpy.mockRestore();
+  describe.each(['trace', 'impact'] as const)('CLI %s depth validation', (command) => {
+    it.each(['abc', '1e1', '0x2', '1.5', '-1', '0', '00', '9007199254740992', '09007199254740992'])(
+      'rejects invalid depth %s before backend initialization',
+      async (depth) => {
+        vi.resetModules();
+        init.mockClear();
+        vi.stubEnv('GITNEXUS_LANG', 'en');
+        const stderr = vi.spyOn(process.stderr, 'write').mockImplementation(() => true);
+        const exit = vi.spyOn(process, 'exit').mockImplementation(() => {
+          throw new Error('process.exit');
+        });
+        try {
+          const tool = await import('../../src/cli/tool.js');
+          const run =
+            command === 'trace'
+              ? tool.traceCommand('A', 'B', { depth })
+              : tool.impactCommand('A', { depth });
+          await expect(run).rejects.toThrow('process.exit');
+          expect(exit).toHaveBeenCalledExactlyOnceWith(1);
+          expect(stderr).toHaveBeenCalledWith(
+            expect.stringMatching(/^--depth (must be a positive integer|is too large)/),
+          );
+          expect(init).not.toHaveBeenCalled();
+          expect(callTool).not.toHaveBeenCalled();
+        } finally {
+          exit.mockRestore();
+          stderr.mockRestore();
+          vi.unstubAllEnvs();
+        }
+      },
+    );
+  });
+
+  it.each([
+    ['10', 10],
+    ['02', 2],
+    ['09007199254740991', Number.MAX_SAFE_INTEGER],
+  ])('forwards decimal depth %s as maxDepth for trace and impact', async (depth, maxDepth) => {
+    await traceCommand('A', 'B', { depth });
+    await impactCommand('A', { depth });
+    expect(callTool).toHaveBeenCalledWith('trace', expect.objectContaining({ maxDepth }));
+    expect(callTool).toHaveBeenCalledWith('impact', expect.objectContaining({ maxDepth }));
   });
 
   it('exits with usage when --from-uid or --to-uid is a swallowed flag value', async () => {
