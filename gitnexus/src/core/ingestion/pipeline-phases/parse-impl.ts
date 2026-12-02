@@ -1992,6 +1992,12 @@ export async function runChunkedParseAndResolve(
         const n = graph.getNode(id);
         return typeof n?.properties.startLine === 'number' ? n.properties.startLine : undefined;
       },
+      // Fresh and cached parse-worker results carry callable start columns in memory.
+      // Routes use them before persisting handlerSymbolId and the HANDLES_ROUTE edge.
+      nodeStartColumn: (id) => {
+        const n = graph.getNode(id);
+        return typeof n?.properties.startColumn === 'number' ? n.properties.startColumn : undefined;
+      },
     },
     selectedRoutes,
   );

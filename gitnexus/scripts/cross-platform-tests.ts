@@ -261,7 +261,9 @@ const LBUG_NATIVE = [
   // Retained identities and reader metadata must agree on every native platform.
   'test/integration/incremental-method-integrity.test.ts',
   'test/integration/go-incremental-method-owners.test.ts',
+  'test/integration/incremental-fetch-routes.test.ts',
   'test/integration/query-symbol-integrity.test.ts',
+  'test/integration/shape-check-value-keys-e2e.test.ts',
   'test/integration/mcp-index-generation.test.ts',
   // A real refresh worker must preserve active readers or report native contention.
   'test/integration/mcp-refresh-index-e2e.test.ts',
