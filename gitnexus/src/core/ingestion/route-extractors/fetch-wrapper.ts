@@ -288,6 +288,8 @@ export function createFetchWrapperContext(
   }[] = [];
   const allCalls: Node[] = [];
   const deferredCalls = new Set<Node>();
+  // The same calls by start offset, for a lookup from a node read elsewhere.
+  const deferredCallStarts = new Set<number>();
   // Native parent lookup descends from the tree root, so the walk records the
   // ancestor facts that later queries need.
   const storedNames = new Map<number, Node | null>();
@@ -597,7 +599,10 @@ export function createFetchWrapperContext(
     } else if (type === 'call_expression' && !node.hasError) {
       active.calls.push(node);
       allCalls.push(node);
-      if (deferred) deferredCalls.add(node);
+      if (deferred) {
+        deferredCalls.add(node);
+        deferredCallStarts.add(node.startIndex);
+      }
     }
     return frame;
   };
@@ -929,9 +934,17 @@ export function createFetchWrapperContext(
     defaultPath ??= { path: defaultValue && readUrlBasePath(defaultValue, baseBinding) };
     return defaultPath.path;
   };
+  // A request in an instance-field initializer runs at construction, after
+  // the module body, where a base declared later is already initialized.
+  const deferredRequest = (url: Node): boolean => {
+    const call = url.parent?.parent;
+    return call?.type === 'call_expression' && deferredCallStarts.has(call.startIndex);
+  };
   const urlBase: FetchWrapperContext['urlBase'] = (url) => {
     const name = urlBaseName(url);
-    const id = name ? stableBinding(name) : undefined;
+    if (!name || !url) return undefined;
+    const id =
+      stableBinding(name) ?? (deferredRequest(url) ? stableBinding(name, false) : undefined);
     if (!id || invalid.has(id)) return undefined;
     const target = imports.get(id);
     if (target)

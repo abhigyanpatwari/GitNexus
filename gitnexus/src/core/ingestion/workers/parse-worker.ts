@@ -3178,6 +3178,9 @@ const processFileGroupFiles = (
         const calls = provider.extractFetchWrapperCalls?.(tree, parsedFile, lineOffset);
         const reexports = provider.extractFetchWrapperReexports?.(tree, parsedFile, lineOffset);
         const routeFacts = provider.extractRouteFacts?.(tree, parsedFile, lineOffset);
+        // Every hook runs before anything is recorded: one that throws leaves
+        // none of the file's facts behind.
+        const urlConstants = provider.extractFetchUrlConstants?.(tree, parsedFile, lineOffset);
         for (const call of calls ?? []) {
           // The wrapper call is a request site too (#3644): record the callable
           // that holds it, as the direct fetch sites do.
@@ -3187,7 +3190,6 @@ const processFileGroupFiles = (
         }
         for (const reexport of reexports ?? [])
           (result.fetchWrapperReexports ??= []).push(reexport);
-        const urlConstants = provider.extractFetchUrlConstants?.(tree, parsedFile, lineOffset);
         if (urlConstants?.length) {
           result.fetchUrlConstants ??= [];
           result.fetchUrlConstants.push(...urlConstants);

@@ -225,4 +225,40 @@ await import(${JSON.stringify(realWorker.href)});
       await pool.terminate();
     }
   }, 180000);
+
+  it('records none of the HTTP facts of a file whose last hook fails', async () => {
+    const directory = tempDirectory();
+    const workerPath = path.join(directory, 'failed-constants-worker.mjs');
+    fs.writeFileSync(
+      workerPath,
+      `
+const { typescriptProvider } = await import(${JSON.stringify(providerModule.href)});
+typescriptProvider.extractFetchUrlConstants = () => { throw new Error('deliberate URL constant failure'); };
+await import(${JSON.stringify(realWorker.href)});
+`,
+    );
+    const pool = createWorkerPool(pathToFileURL(workerPath), 1);
+    try {
+      const results = await pool.dispatch<{ path: string; content: string }, ParseWorkerResult>([
+        {
+          path: 'failed.ts',
+          content: [
+            "export const API = '/api';",
+            "export { helper } from './helper';",
+            'export function request(url) { return fetch(url); }',
+            'request(`${API}/items`);',
+          ].join('\n'),
+        },
+      ]);
+      // The hooks that ran before the failing one leave nothing behind either.
+      expect(results.flatMap((result) => result.fetchWrapperCalls ?? [])).toEqual([]);
+      expect(results.flatMap((result) => result.fetchWrapperReexports ?? [])).toEqual([]);
+      expect(results.flatMap((result) => result.fetchUrlConstants ?? [])).toEqual([]);
+      expect(results.flatMap((result) => result.fetchWrapperDefs)).toEqual([
+        expect.objectContaining({ functionName: 'request', seed: false, forwardsUrl: false }),
+      ]);
+    } finally {
+      await pool.terminate();
+    }
+  }, 180000);
 });

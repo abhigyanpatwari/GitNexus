@@ -282,6 +282,29 @@ for (const [name, grammar, provider, filePath] of grammars) {
       ).toEqual(path('/api'));
     });
 
+    it('reads a base declared after a request made in an instance field', () => {
+      // The initializer runs at construction, after the module body.
+      const source = "class Client { users = request(`${API}/users`); }\nconst API = '/api';";
+      expect(baseOf(source)).toEqual(path('/api'));
+      expect(
+        context(source)
+          .context.calls()
+          .map((call) => call.urlBase),
+      ).toEqual([path('/api')]);
+    });
+
+    it('declines a base declared after a request made in a static field', () => {
+      // A static initializer runs with the class declaration, before the base.
+      const source =
+        "class Client { static users = request(`${API}/users`); }\nconst API = '/api';";
+      expect(baseOf(source)).toBeUndefined();
+      expect(
+        context(source)
+          .context.calls()
+          .map((call) => call.urlBase),
+      ).toEqual([undefined]);
+    });
+
     it('declines a base read before its declaration runs', () => {
       expect(baseOf("request(`${API}/users`);\nconst API = '/api';")).toBeUndefined();
     });
