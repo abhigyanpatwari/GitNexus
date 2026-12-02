@@ -293,6 +293,7 @@ def test_eval_ci_uses_locked_uv_and_blocking_native_containment_jobs():
         "tests/test_oracle_assets.py::test_hidden_vitest_config_executes_sibling_oracle_against_candidate_checkout",
         "tests/test_oracle_assets.py::test_shipped_oracles_reject_task_base_and_accept_reference_fixes",
         "tests/test_oracle_assets.py::test_in_flight_retry_oracle_rejects_startup_only_repairs",
+        "tests/test_oracle_assets.py::test_list_repos_oracle_rejects_a_filter_on_the_repository_path",
         "-q",
         '--junitxml="$JUNIT_REPORT"',
     ]

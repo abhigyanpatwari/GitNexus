@@ -70,6 +70,11 @@ const MAP_TUPLE_SENTINEL_RE = /^__(ASYNC_)?MAP_TUPLE_(\d+)__:(.+)$/;
 /** Cast type the resolver can look up directly: a simple identifier. */
 const SIMPLE_CAST_TYPE_RE = /^[a-zA-Z_]\w*$/;
 
+/** A first paren group followed by `(`: under `castsAreTypeAssertions` the provider
+ *  never parenthesizes a cast operand, so this is a call on a grouped callee,
+ *  `(Factory)()`, or a cast of one, and not a cast to resolve. */
+const GROUPED_CALL_RE = /^\([^()]*\)\s*\(/;
+
 /** Classification-only shape for a cast type that is recognizable but
  *  NOT resolvable here: dotted qualifier (`com.example.Foo`), generic
  *  (`List<String>`), array (`Foo[]`), or combinations
@@ -153,6 +158,18 @@ interface ResolveCompoundReceiverOptions {
    *  `ScopeResolver` contract toggle of the same name for the
    *  classifier grammar and per-language opt-in rules. */
   readonly stripReceiverCastExpressions?: boolean;
+  /**
+   * With `stripReceiverCastExpressions`: the cast is a static type assertion (TypeScript
+   * `x as T`), which changes the type the checker sees and never the runtime object.
+   * So the target is looked up in the type namespace (`import type` counts), a receiver
+   * already known to be constructed as `A` stays `A`, and a target that names no class
+   * resolves nothing rather than guessing from the operand's declared type. A field or
+   * call-chain operand whose own class differs from the target also resolves nothing,
+   * because how its value was built is not recorded. The
+   * classifier handles recognized but unsupported outer targets separately.
+   * Default `false`.
+   */
+  readonly castsAreTypeAssertions?: boolean;
   /** Surface syntax this language uses to construct a value, so an
    *  inline constructor receiver can be typed. Derived from the contract
    *  rather than re-declared, so a future sub-field cannot be added there
@@ -1274,7 +1291,11 @@ export function resolveCompoundReceiverClass(
   // cast logic runs.
   let workingText = text;
   if (options.stripReceiverCastExpressions === true && text.startsWith('(')) {
-    const stripped = stripCastWrappers(text);
+    const assertionCasts = options.castsAreTypeAssertions === true;
+    const stripped =
+      assertionCasts && GROUPED_CALL_RE.test(text)
+        ? { workingText: text, castType: undefined, unresolvableCast: false }
+        : stripCastWrappers(text);
     // A recognized cast whose target type cannot be looked up here:
     // the only safe outcome is to resolve nothing — falling through
     // to the pre-cast expression's own declared type would emit a
@@ -1284,13 +1305,60 @@ export function resolveCompoundReceiverClass(
     // A captured cast type names the exact receiver type for method
     // resolution — the cast narrows the receiver's declared type, so
     // resolve to the CAST type, not the underlying expression's type.
-    if (stripped.castType !== undefined) {
+    // Under `castsAreTypeAssertions` construction evidence wins instead:
+    // an inline or bound construction keeps its class, and a field or
+    // call-chain operand whose own class differs resolves nothing.
+    // An inline construction (`new Repo() as unknown as Other`) is certain evidence of
+    // the runtime class, so the assertion never overrides it.
+    const keyword = options.constructionSyntax?.keyword;
+    if (
+      assertionCasts &&
+      stripped.castType !== undefined &&
+      keyword !== undefined &&
+      new RegExp(String.raw`^${escapeForRegExp(keyword)}\s+`).test(workingText)
+    ) {
+      const built = resolveCompoundReceiverClass(
+        workingText,
+        inScope,
+        scopes,
+        index,
+        options,
+        depth + 1,
+      );
+      if (built !== undefined) return built;
+    }
+    // A type assertion cannot change what a value was constructed as. Keep the
+    // construction evidence and ignore the conflicting assertion.
+    const constructedAs =
+      assertionCasts && stripped.castType !== undefined && SIMPLE_CAST_TYPE_RE.test(workingText)
+        ? findReceiverTypeBinding(inScope, workingText, scopes, {
+            position: options.lookupPosition,
+          })
+        : undefined;
+    if (stripped.castType !== undefined && constructedAs?.source !== 'constructor-inferred') {
       const cls = findClassBindingInScope(inScope, stripped.castType, scopes, undefined, {
         onNameFallback: options.onNameFallback,
         position: options.lookupPosition,
-        purpose: 'value',
+        purpose: assertionCasts ? 'type' : 'value',
       });
-      if (cls !== undefined) return cls;
+      if (cls !== undefined) {
+        // A field or call-chain operand carries no record of how its value was built,
+        // so a constructed `A` asserted as `B` would otherwise resolve to `B`. When the
+        // operand's own class is known and differs, the evidence conflicts: resolve nothing.
+        if (assertionCasts && (workingText.includes('.') || workingText.includes('('))) {
+          const operandClass = resolveCompoundReceiverClass(
+            workingText,
+            inScope,
+            scopes,
+            index,
+            options,
+            depth + 1,
+          );
+          if (operandClass !== undefined && operandClass.nodeId !== cls.nodeId) return undefined;
+        }
+        return cls;
+      }
+      if (assertionCasts) return undefined;
     }
   }
 

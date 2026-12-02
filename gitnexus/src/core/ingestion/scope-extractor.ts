@@ -1273,6 +1273,14 @@ function pass4CollectTypeBindings(
     const awaited = match['@type-binding.awaited'] !== undefined;
     // The binding is the receiver's own class — see `TypeRef.receiverRelative`.
     const receiverRelative = match['@type-binding.receiver-relative'] !== undefined;
+    // Where the written type is looked up. A provider marks a type whose
+    // evaluation is deferred past its declaration (`@type.lookup-deferred`),
+    // and that one is read with no position: a name bound later in the file
+    // is as visible to it as to a call inside a function body.
+    const lookupPosition =
+      match['@type.lookup-deferred'] === undefined
+        ? { lookupPosition: { startLine: anchor.range.startLine, startCol: anchor.range.startCol } }
+        : {};
     const typeRef: TypeRef =
       declaredSpelling === undefined
         ? {
@@ -1281,7 +1289,7 @@ function pass4CollectTypeBindings(
             ...(receiverRelative ? { receiverRelative: true as const } : {}),
             bindingRange: anchor.range,
             declaredAtScope: match['@type.lookup-scope']?.text ?? host.id,
-            lookupPosition: { startLine: anchor.range.startLine, startCol: anchor.range.startCol },
+            ...lookupPosition,
             lookupPurpose:
               parsed.source === 'constructor-inferred' || parsed.source === 'assignment-inferred'
                 ? 'value'
@@ -1295,7 +1303,7 @@ function pass4CollectTypeBindings(
             ...(receiverRelative ? { receiverRelative: true as const } : {}),
             bindingRange: anchor.range,
             declaredAtScope: match['@type.lookup-scope']?.text ?? host.id,
-            lookupPosition: { startLine: anchor.range.startLine, startCol: anchor.range.startCol },
+            ...lookupPosition,
             lookupPurpose:
               parsed.source === 'constructor-inferred' || parsed.source === 'assignment-inferred'
                 ? 'value'
