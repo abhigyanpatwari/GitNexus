@@ -2756,8 +2756,9 @@ describe('Rust import-disambiguated duplicate resolution (#2514 follow-up)', () 
 // a named `use crate::a::f` was refused outright when `a` only had `f` through
 // `pub use b::*`. Every positive callee below has a same-named decoy in
 // `src/other/mod.rs` (or `src/decoy.rs`, `src/visible.rs`, `src/vis5.rs`), so
-// a name-based fallback cannot pass these rows — except `inner_tool`: without
-// Cargo metadata, `via_named_barrel` still reaches it only by that fallback.
+// a name-based fallback cannot pass these rows — except `inner_tool`, whose
+// rows are pinned to their import instead; without Cargo metadata,
+// `via_named_barrel` still reaches it only by that fallback.
 // ---------------------------------------------------------------------------
 
 // Run with and without Cargo metadata: a workspace whose manifests GitNexus
@@ -3122,6 +3123,20 @@ pub mod shadowing {
       expect(targetsOf(source)).toEqual(['src/funcs.rs:tools', 'src/kinds/tools.rs:inner_tool']);
     },
   );
+
+  // `inner_tool` has no decoy (see above): these bind it through their imports.
+  it.each(
+    withCargo
+      ? ['via_barrel_glob', 'via_barrel_named', 'via_named_barrel']
+      : ['via_barrel_glob', 'via_barrel_named'],
+  )('%s binds the module half through its import, not the name guess', (source) => {
+    const bound = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === source && c.target === 'inner_tool',
+    );
+    expect(bound.map((c) => `${c.sourceFilePath}->${c.targetFilePath} ${c.rel.reason}`)).toEqual([
+      'src/users.rs->src/kinds/tools.rs import-resolved',
+    ]);
+  });
 
   it.each([
     ['named_same_file', ['src/both.rs:gear', 'src/both/gear.rs:cog']],
