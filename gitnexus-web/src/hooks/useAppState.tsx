@@ -36,6 +36,7 @@ import {
   startEmbeddings as backendStartEmbeddings,
   streamEmbeddingProgress,
   probeBackendStatus,
+  probeQueryService,
   // Aliased: switchRepo declares a local `let repoIdentity` that would shadow
   // a plain named import of this helper.
   repoIdentity as repoIdentityOf,
@@ -45,7 +46,7 @@ import {
   type JobProgress,
   type SearchOptions,
 } from '../services/backend-client';
-import { ERROR_RESET_DELAY_MS } from '../config/ui-constants';
+import { ERROR_RESET_DELAY_MS, QUERY_READINESS_RETRY_DELAYS_MS } from '../config/ui-constants';
 import i18n from '../i18n';
 import { normalizePath, resolveUniqueIndexedPath } from '../lib/path-resolution';
 import { FILE_REF_REGEX, NODE_REF_REGEX } from '../lib/grounding-patterns';
@@ -199,6 +200,9 @@ interface AppState {
   // Worker API (shared across app)
   runQuery: (cypher: string) => Promise<any[]>;
   isDatabaseReady: () => Promise<boolean>;
+  queryReadiness: 'checking' | 'ready' | 'unavailable';
+  serverDisconnected: boolean;
+  setQueryServerConnected: (connected: boolean) => void;
 
   // Embedding state
   embeddingStatus: EmbeddingStatus;
@@ -519,9 +523,62 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     return backendRunQuery(cypher, repoRef.current);
   }, []);
 
-  const isDatabaseReady = useCallback(async (): Promise<boolean> => {
-    return (await probeBackendStatus()) === 'ok';
+  const [queryReadiness, setQueryReadiness] = useState<AppState['queryReadiness']>('checking');
+  const [serverDisconnected, setServerDisconnected] = useState(false);
+  const serverDisconnectedRef = useRef(false);
+  const queryProbeId = useRef(0);
+  const queryRetryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelQueryRetry = useCallback(() => {
+    if (queryRetryTimer.current === null) return;
+    clearTimeout(queryRetryTimer.current);
+    queryRetryTimer.current = null;
   }, []);
+
+  const invalidateQueryProbe = useCallback(() => {
+    ++queryProbeId.current;
+    cancelQueryRetry();
+  }, [cancelQueryRetry]);
+
+  const isDatabaseReady = useCallback((): Promise<boolean> => {
+    const probe = async (attempt: number): Promise<boolean> => {
+      cancelQueryRetry();
+      if (serverDisconnectedRef.current) return false;
+      const probeId = ++queryProbeId.current;
+      if (attempt === 0) setQueryReadiness('checking');
+      const ready =
+        (await probeBackendStatus()) === 'ok' && (await probeQueryService(repoRef.current));
+      if (probeId !== queryProbeId.current) return false;
+      setQueryReadiness(ready ? 'ready' : 'unavailable');
+      if (!ready && attempt < QUERY_READINESS_RETRY_DELAYS_MS.length) {
+        queryRetryTimer.current = setTimeout(() => {
+          queryRetryTimer.current = null;
+          void probe(attempt + 1);
+        }, QUERY_READINESS_RETRY_DELAYS_MS[attempt]);
+      }
+      return ready;
+    };
+    return probe(0);
+  }, [cancelQueryRetry]);
+
+  const setQueryServerConnected = useCallback(
+    (connected: boolean) => {
+      serverDisconnectedRef.current = !connected;
+      setServerDisconnected(!connected);
+      if (connected) {
+        void isDatabaseReady();
+      } else {
+        invalidateQueryProbe();
+        setQueryReadiness('unavailable');
+      }
+    },
+    [invalidateQueryProbe, isDatabaseReady],
+  );
+
+  useEffect(() => {
+    if (viewMode !== 'exploring' || !graph) return;
+    void isDatabaseReady();
+    return invalidateQueryProbe;
+  }, [viewMode, graph, currentRepo, serverBaseUrl, invalidateQueryProbe, isDatabaseReady]);
 
   // Embedding methods — now trigger server-side via /api/embed
   const embedAbortRef = useRef<AbortController | null>(null);
@@ -1570,6 +1627,9 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     loadGraphAnyway,
     runQuery,
     isDatabaseReady,
+    queryReadiness,
+    serverDisconnected,
+    setQueryServerConnected,
     // Embedding state and methods
     embeddingStatus,
     embeddingProgress,
