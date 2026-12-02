@@ -6,6 +6,8 @@
 
 `gitnexus setup` auto-detects your editors and writes the correct global MCP config. Run it once. To configure only selected integrations, pass `--coding-agent`/`-c` with a comma-separated list, e.g. `gitnexus setup -c cursor,codex`.
 
+For [Reasonix 2.61.0 or later](https://reasonix.io/docs/), put the Reasonix executable on `PATH` and run `gitnexus setup -c reasonix` from a persistent GitNexus installation such as `npm install -g gitnexus`. Reasonix starts the MCP server to verify it during registration. Existing MCP entries are kept. `gitnexus uninstall --force` removes the user-level `gitnexus` entry through Reasonix and leaves project entries in place.
+
 | Editor                   | MCP | Skills | Hooks (auto-augment)                                                                                              | Support      |
 | ------------------------ | --- | ------ | ----------------------------------------------------------------------------------------------------------------- | ------------ |
 | **Claude Code**          | Yes | Yes    | Yes (PreToolUse + PostToolUse)                                                                                    | **Full**     |
