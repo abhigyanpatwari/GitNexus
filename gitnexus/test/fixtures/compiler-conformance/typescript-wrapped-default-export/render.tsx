@@ -8,6 +8,7 @@ import Nested from './nested';
 import WithRouter from './with-router';
 import ConstAlias from './const-alias';
 import ConstDefault from './const-default';
+import SpecifierDefault from './specifier-default';
 import Rendered from './renderer';
 
 export function App() {
@@ -22,6 +23,7 @@ export function App() {
     <WithRouter />,
     <ConstAlias />,
     <ConstDefault />,
+    <SpecifierDefault />,
     <Rendered />,
   ];
 }

@@ -755,17 +755,24 @@ describe('@declaration.is-default-export (#3956)', () => {
 
   it('publishes the component a default-exported alias stands for (#4151 conformance)', () => {
     for (const [emit, file] of BOTH_EMITTERS) {
-      for (const [src, expected] of [
-        ['function Bar() {}\nconst Foo = memo(Bar);\nexport default Foo;', ['Bar']],
-        ['class Bar {}\nconst Foo = withRouter(Bar);\nexport default (Foo);', ['Bar']],
-        ['function Bar() {}\nconst Foo = Bar;\nexport default Foo;', ['Bar']],
+      for (const [declarations, expected] of [
+        ['function Bar() {}\nconst Foo = memo(Bar);', ['Bar']],
+        ['class Bar {}\nconst Foo = withRouter(Bar);', ['Bar']],
+        ['function Bar() {}\nconst Foo = Bar;', ['Bar']],
         // Not an alias of a local component: the binding itself stays the default.
-        ['function Foo() {}\nexport default Foo;', ['Foo']],
-        ['const store = createStore({});\nexport default store;', ['store']],
-        ["import Bar from './Bar';\nconst Foo = memo(Bar);\nexport default Foo;", ['Foo']],
-        ['function Bar() {}\nlet Foo = memo(Bar);\nFoo = memo(Bar);\nexport default Foo;', ['Foo']],
+        ['function Foo() {}', ['Foo']],
+        ['const Foo = createStore({});', ['Foo']],
+        ["import Bar from './Bar';\nconst Foo = memo(Bar);", ['Foo']],
+        ['function Bar() {}\nlet Foo = memo(Bar);\nFoo = memo(Bar);', ['Foo']],
       ] as const)
-        expect(defaultExports(emit, src, file), src).toEqual(expected);
+        for (const exported of [
+          'export default Foo;',
+          'export default (Foo);',
+          'export { Foo as default };',
+        ]) {
+          const src = `${declarations}\n${exported}`;
+          expect(defaultExports(emit, src, file), src).toEqual(expected);
+        }
     }
   });
 
