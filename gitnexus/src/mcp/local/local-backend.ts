@@ -489,6 +489,16 @@ const DISPATCHED_TOOLS: ReadonlySet<string> = new Set([
   MCP_REFRESH_TOOL,
 ]);
 
+/**
+ * Reject a tool name `callTool` does not dispatch, before anything is looked up
+ * by it, so a name such as `constructor` cannot reach Object.prototype.
+ */
+function assertDispatchedTool(method: string): void {
+  if (!method.startsWith('group_') && !DISPATCHED_TOOLS.has(method)) {
+    throw clientError(`Unknown tool: ${method}`);
+  }
+}
+
 function normalizeToolParams(
   method: string,
   params: unknown,
@@ -1536,7 +1546,7 @@ function detectChangesDiffArgs(selection: DetectChangesSelection): string[] {
  * Exit 0, any other status, a signal or a missing git return false.
  */
 function callerRefUnresolvable(
-  execFileSync: typeof import('child_process').execFileSync,
+  execFileSync: typeof import('node:child_process').execFileSync,
   cwd: string,
   ref: string | undefined,
 ): boolean {
@@ -3392,11 +3402,7 @@ export class LocalBackend {
     if (Array.isArray(params?.repo) && method !== 'query' && method !== 'search') {
       return { error: 'Repository arrays are supported only by query (and legacy search).' };
     }
-    // Reject an unknown name before anything is looked up by it, so a name such
-    // as `constructor` cannot reach Object.prototype.
-    if (!method.startsWith('group_') && !DISPATCHED_TOOLS.has(method)) {
-      throw clientError(`Unknown tool: ${method}`);
-    }
+    assertDispatchedTool(method);
     if (method === 'list_repos') {
       // Paginated tool surface (#2119). `listRepos()` is unchanged for internal
       // callers; the tool wraps it in { repositories, pagination } and forwards
