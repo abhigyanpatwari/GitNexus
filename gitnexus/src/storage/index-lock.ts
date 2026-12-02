@@ -244,8 +244,11 @@ const unverifiedGuardError = (guardPath: string): Error =>
 
 const HOSTNAME = os.hostname();
 
-/** Linux: field 22 of /proc/<pid>/stat (starttime). null elsewhere / on error. */
-export const readProcStartTime = (pid: number): string | null => {
+/**
+ * Linux: fields 3 (state) and 22 (starttime) of /proc/<pid>/stat, either null
+ * when absent. null elsewhere / on error.
+ */
+const readProcStat = (pid: number): { state: string | null; startTime: string | null } | null => {
   if (process.platform !== 'linux') return null;
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
@@ -256,11 +259,15 @@ export const readProcStartTime = (pid: number): string | null => {
       .trim()
       .split(' ');
     // afterComm[0] is field 3 (state); starttime is field 22 → index 19.
-    return afterComm[19] ?? null;
+    return { state: afterComm[0] ?? null, startTime: afterComm[19] ?? null };
   } catch {
     return null;
   }
 };
+
+/** Linux: field 22 of /proc/<pid>/stat (starttime). null elsewhere / on error. */
+export const readProcStartTime = (pid: number): string | null =>
+  readProcStat(pid)?.startTime ?? null;
 
 const buildRecord = (): LockRecord => ({
   v: LOCK_RECORD_VERSION,
@@ -318,12 +325,16 @@ const isStale = (holder: LockRecord): boolean => {
  * A record proves a live holder only when its own process is proven alive: a
  * record from this host whose pid is alive with the start time the record
  * carries. Where that start time is unavailable (anything but Linux) or was not
- * recorded, a live pid may be a reused one, so the record proves nothing.
+ * recorded, a live pid may be a reused one, so the record proves nothing. A
+ * zombie (Z) or dead (X) process still answers kill(pid, 0) and keeps its start
+ * time, but has exited.
  */
 const provesLiveHolder = (holder: LockRecord): boolean => {
   if (holder.hostname !== HOSTNAME || !holder.startTime) return false;
   if (!isProcessAlive(holder.pid)) return false;
-  return readProcStartTime(holder.pid) === holder.startTime;
+  const stat = readProcStat(holder.pid);
+  if (stat?.state === 'Z' || stat?.state === 'X') return false;
+  return stat?.startTime === holder.startTime;
 };
 
 /**

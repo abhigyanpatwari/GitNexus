@@ -95,8 +95,13 @@ describe('group sync lock timeouts on the file lock', () => {
     restorePlatform?.();
     restorePlatform = undefined;
   });
-  const startTimes = (startTime: string | null) => {
-    restorePlatform = stubProcStartTime(vi.mocked(readFileSync), actualFs.readFileSync, startTime);
+  const startTimes = (startTime: string | null, state?: string) => {
+    restorePlatform = stubProcStartTime(
+      vi.mocked(readFileSync),
+      actualFs.readFileSync,
+      startTime,
+      state,
+    );
   };
 
   /**
@@ -165,6 +170,17 @@ describe('group sync lock timeouts on the file lock', () => {
   // The wait then times out on a guard nobody releases, without inspecting the
   // lock again: only the lock file itself says whether the holder kept it.
   const orphanGuard = (lockPath: string) => writeFileSync(`${lockPath}.guard`, 'orphan');
+
+  // A zombie or dead process still answers kill(pid, 0) and keeps its start time.
+  it.each(['Z', 'X'])(
+    'a record from this host whose process is in state %s is a server fault',
+    async (state) => {
+      startTimes('4242', state);
+      const error = await syncAgainstRecord({ pid: process.pid, startTime: '4242' });
+      expect((error as Error).message).toContain(`Held by pid ${process.pid}`);
+      expect(faultOf(error)).toBe('server');
+    },
+  );
 
   it('a live holder that still holds the lock when the guard wait times out is a client fault', async () => {
     startTimes('4242');
