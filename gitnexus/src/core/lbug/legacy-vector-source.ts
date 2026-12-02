@@ -155,9 +155,14 @@ export class LegacyVectorSource {
     }
   }
 
-  private acquire(): void {
+  /** Fails a read on a closed, busy or aborted source before it touches lbug. */
+  private ensureReady(): void {
     if (this.active || this.closed) throw new Error('Legacy vector source is closed or active');
     this.options.signal?.throwIfAborted();
+  }
+
+  private acquire(): void {
+    this.ensureReady();
     this.active = true;
   }
   private async result(sql: string, params?: Record<string, LbugValue>): Promise<lbug.QueryResult> {
@@ -281,6 +286,8 @@ export class LegacyVectorSource {
   ): Promise<Map<string, VectorNodeReceipt>> {
     const found = new Map<string, VectorNodeReceipt>();
     if (!requests.length) return found;
+    // Checked before the lookup: a unit with no legacy groups never acquires.
+    this.ensureReady();
     const groups = await this.index.legacyReuseGroups(
       this.options.sourceIdentity,
       requests.map((request) => request.nodeId),
