@@ -343,11 +343,14 @@ function hasProtoInequality(text: string): boolean {
 /** True when `text` affirms the key is not `__proto__` (return or expr body). */
 function isAffirmingProtoRejectReturn(text: string): boolean {
   if (!RE_PROTO_LIT.test(text) || !hasProtoInequality(text)) return false;
-  // Inverted acceptors: `return false` without a companion `return true`
-  // (e.g. `if (key !== "__proto__") return false`). The true/false form
-  // `if (key !== "__proto__") return true; return false;` is a real guard.
-  if (/\breturn\s+false\b/.test(text) && !/\breturn\s+true\b/.test(text)) return false;
-  // `return key !== "__proto__"` / `return true` after inequality.
+  // Inverted ternary: `return key !== "__proto__" ? false : true` accepts proto.
+  if (/\?\s*false\s*:\s*true\b/.test(text)) return false;
+  const trueIdx = text.search(/\breturn\s+true\b/);
+  const falseIdx = text.search(/\breturn\s+false\b/);
+  // Inverted if-body text: `return false` before / without `return true`
+  // (e.g. `if (key !== "__proto__") return false; return true`).
+  if (falseIdx >= 0 && (trueIdx < 0 || falseIdx < trueIdx)) return false;
+  // `return key !== "__proto__"` / affirming `return true` … `return false`.
   if (/\breturn\b/.test(text)) return true;
   // Expression-bodied arrow: `key => key !== "__proto__"`. Parenthesized
   // if-conditions (`(key !== "__proto__")`) are not whole-body predicates —

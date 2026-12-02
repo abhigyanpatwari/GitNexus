@@ -1484,6 +1484,27 @@ Key"] = function helper(key: string) {
     expect([...discoverProtoGuardCallees(cfgs)]).not.toContain('acceptsProto');
   });
 
+  it('rejects inverted ternary acceptsProto as a proto-guard', () => {
+    // `? false : true` returns true for __proto__ — must not enter exclusions.
+    const cfgs = cfgsOf(`
+      function acceptsProto(key: string) {
+        return key !== "__proto__" ? false : true;
+      }
+    `);
+    expect(functionContainsProtoGuard(cfgs[0])).toBe(false);
+    expect([...discoverProtoGuardCallees(cfgs)]).not.toContain('acceptsProto');
+  });
+
+  it('accepts affirming ternary proto reject as a proto-guard', () => {
+    const cfgs = cfgsOf(`
+      function safeKey(key: string) {
+        return key !== "__proto__" ? true : false;
+      }
+    `);
+    expect(functionContainsProtoGuard(cfgs[0])).toBe(true);
+    expect([...discoverProtoGuardCallees(cfgs)]).toContain('safeKey');
+  });
+
   it('rejects equality that accepts __proto__ then returns false elsewhere', () => {
     const cfgs = cfgsOf(`
       function acceptsProto(key: string) {
