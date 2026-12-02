@@ -18,24 +18,30 @@ export const SQL_SAFE_ALPHABET = expandCharClassBody('0-9')!;
 /**
  * Expand a character-class body (contents of `[…]`) into a sorted unique
  * string of allowed characters. Returns undefined when the class uses a
- * refused form (negation, escapes, empty).
+ * refused form (negation, escapes, empty, inverted range).
+ *
+ * Ranges are greedily `ClassAtom - ClassAtom` left-to-right (JS grammar):
+ * after `0-0` in `0-0-0`, the next `-` is a literal, not another range start.
+ * The previous "current char is `-`" walk dropped that literal hyphen and
+ * could harvest digits-only for a class that also admits `-`.
  */
 export function expandCharClassBody(body: string): string | undefined {
   if (!body || body.startsWith('^')) return undefined;
   const chars = new Set<string>();
-  for (let i = 0; i < body.length; i++) {
-    const ch = body[i];
-    if (ch === '\\') return undefined; // refuse all escapes in the class
-    if (ch === '-' && i > 0 && i < body.length - 1) {
-      const from = body.codePointAt(i - 1)!;
-      const to = body.codePointAt(i + 1)!;
+  for (let i = 0; i < body.length; ) {
+    if (body[i] === '\\') return undefined; // refuse all escapes in the class
+    // ClassAtom - ClassAtom when both ends are present (trailing/lone `-` is literal).
+    if (i + 2 < body.length && body[i + 1] === '-') {
+      if (body[i + 2] === '\\') return undefined;
+      const from = body.codePointAt(i)!;
+      const to = body.codePointAt(i + 2)!;
       if (to < from) return undefined;
       for (let c = from; c <= to; c++) chars.add(String.fromCodePoint(c));
-      // range replaces the prior single-char add; remove duplicate endpoints later
-      i += 1;
+      i += 3;
       continue;
     }
-    chars.add(ch);
+    chars.add(body[i]);
+    i += 1;
   }
   if (chars.size === 0) return undefined;
   return [...chars].sort((a, b) => a.localeCompare(b)).join('');

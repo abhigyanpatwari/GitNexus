@@ -104,9 +104,13 @@ export function discoverBarrierValidators(
 
 /**
  * True when `name` is bound in `cfg` in a way that obscures an imported /
- * outer validator. Bare calls: param/let/const/var only (a local `function
- * isValidHostName` with a harvested alphabet is the resolved body). Namespace
- * receivers also treat `function` / `class` as shadows (`class guards {…}`).
+ * outer validator. Bare calls: param/let/const/var always shadow. Function/
+ * class bindings also shadow for namespace receivers (`class guards {…}`) and
+ * when deciding whether an import may be remapped under a local name — a
+ * nested `function isValidHostName() { return true }` must not inherit an
+ * imported alphabet. Sibling top-level functions are not in the caller's
+ * bindings, so same-file harvested validators still resolve at the call site;
+ * a nested harvested function contributes its own alphabet via discovery.
  */
 function calleeNameShadowed(
   cfg: FunctionCfg,
@@ -123,6 +127,11 @@ function calleeNameShadowed(
     }
   }
   return false;
+}
+
+/** True when any CFG in the file binds `name` as param/local/function/class. */
+function nameShadowedInFile(localCfgs: readonly FunctionCfg[], name: string): boolean {
+  return localCfgs.some((cfg) => calleeNameShadowed(cfg, name, { includeFunctionClass: true }));
 }
 
 /**
@@ -160,6 +169,7 @@ function validatorsFromImport(
   filePath: string,
   file: string,
   repoValidators: readonly BarrierValidator[],
+  localCfgs: readonly FunctionCfg[],
 ): BarrierValidator[] {
   if (imp.kind === 'named' || imp.kind === 'alias') {
     const imported = imp.importedName;
@@ -168,11 +178,16 @@ function validatorsFromImport(
     if (hits.length !== 1) return [];
     const local = imp.kind === 'alias' ? imp.localName : (imp.localName ?? imported);
     if (!local) return [];
+    // Nested `function local() { return true }` / param shadow must not inherit
+    // the imported alphabet under the same bare call name.
+    if (nameShadowedInFile(localCfgs, local)) return [];
     return [{ name: local, filePath, alphabet: hits[0].alphabet }];
   }
   if (imp.kind !== 'namespace') return [];
   const ns = imp.localName;
   if (!ns) return [];
+  // `class guards` / local `guards` binding: do not remap namespace members.
+  if (nameShadowedInFile(localCfgs, ns)) return [];
   return repoValidators
     .filter((r) => r.filePath === file)
     .map((r) => ({ name: `${ns}.${r.name}`, filePath, alphabet: r.alphabet }));
@@ -198,7 +213,7 @@ export function resolveVisibleValidators(
     const resolved = resolveImport(imp);
     const files = typeof resolved === 'string' ? [resolved] : (resolved ?? []);
     if (files.length !== 1) continue;
-    out.push(...validatorsFromImport(imp, filePath, files[0], repoValidators));
+    out.push(...validatorsFromImport(imp, filePath, files[0], repoValidators, localCfgs));
   }
   return out;
 }

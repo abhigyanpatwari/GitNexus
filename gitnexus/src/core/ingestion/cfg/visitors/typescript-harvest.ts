@@ -1508,12 +1508,17 @@ function enclosingTsBindingName(fnNode: SyntaxNode): string | undefined {
 
 /**
  * First formal parameter name (identifier only — destructured/rest refused).
+ * Mirrors {@link TsHarvester.declareParams}: single-param arrows expose the
+ * name on the `parameter` field (`key => …`), not `parameters` /
+ * `formal_parameters`.
  */
 function firstFormalName(fnNode: SyntaxNode): string | undefined {
   const params =
     fnNode.childForFieldName('parameters') ??
+    fnNode.childForFieldName('parameter') ??
     fnNode.namedChildren.find((c) => c.type === 'formal_parameters');
   if (!params) return undefined;
+  if (params.type === 'identifier') return params.text;
   for (let i = 0; i < params.namedChildCount; i++) {
     const p = params.namedChild(i);
     if (!p) continue;

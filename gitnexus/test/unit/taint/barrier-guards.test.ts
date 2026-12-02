@@ -11,6 +11,7 @@ import {
   matchFunctionSites,
 } from '../../../src/core/ingestion/taint/match.js';
 import { computeTaintFlows } from '../../../src/core/ingestion/taint/propagate.js';
+import { expandCharClassBody } from '../../../src/core/ingestion/taint/barrier-alphabet.js';
 import {
   buildBarrierGuardIndex,
   discoverBarrierValidators,
@@ -1529,6 +1530,34 @@ Key"] = function helper(key: string) {
     });
     expect(flows.findings.length).toBeGreaterThanOrEqual(1);
     expect(flows.kills).toHaveLength(0);
+  });
+
+  it('does not barrier when a nested function shadows an imported validator', () => {
+    const mod = `
+      export function isValidHostName(h: string) {
+        return /^[a-z0-9.-]+(?![\\s\\S])/i.test(h);
+      }
+    `;
+    const caller = `
+      import { isValidHostName } from './validators';
+      function f(req: any) {
+        function isValidHostName(_: string) { return true; }
+        if (!isValidHostName(req.body)) return;
+        exec(req.body);
+      }
+    `;
+    const { flows } = analyze(caller, 0, {
+      omitHostValidator: true,
+      extraCfgs: withFilePath(cfgsOf(mod), 'validators.ts'),
+    });
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it('harvests barrierAlphabet for a single-parameter expression arrow', () => {
+    const code = `const isValidHostName = h => /^[a-z0-9.-]+(?![\\s\\S])/i.test(h);`;
+    const cfg = cfgsOf(code).find((c) => c.functionName === 'isValidHostName');
+    expect(cfg?.barrierAlphabet).toBe(expandCharClassBody('a-z0-9.-'));
   });
 
   it('set-value: .filter(protoKey) does not suppress command-injection findings', () => {

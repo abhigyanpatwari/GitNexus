@@ -23,6 +23,12 @@ describe('expandCharClassBody', () => {
     expect(expandCharClassBody('a-z0-9.-')).toContain('.');
   });
 
+  it('keeps an interior literal hyphen after a range (JS 0-0-0)', () => {
+    // JS parses [0-0-0] as range 0-0, literal '-', then 0 — not digits-only.
+    expect(new Set(expandCharClassBody('0-0-0'))).toEqual(new Set(['0', '-']));
+    expect(alphabetSupportsSink(expandCharClassBody('0-0-0')!, 'sql-injection')).toBe(false);
+  });
+
   it('refuses negation and escapes', () => {
     expect(expandCharClassBody('^a-z')).toBeUndefined();
     expect(expandCharClassBody(String.raw`a\nz`)).toBeUndefined();
