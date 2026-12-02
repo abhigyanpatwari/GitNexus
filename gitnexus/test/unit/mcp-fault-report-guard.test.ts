@@ -9,12 +9,13 @@
  *
  * A handler is a `catch` block, a `.catch(cb)` callback or the rejection
  * callback of `.then(ok, cb)`. It needs a report when it builds an object
- * literal with an `error` key (returned, or assigned and returned later) or a
- * blocked rename result. The report must start a statement in the same block
- * as that literal, or in an enclosing one, before it: a report in another
- * branch, behind a braceless `if`, or after the `return` does not count.
+ * literal with an `error` key (returned, or assigned: an assigned one counts
+ * even if it is never returned) or a blocked rename result. The report must
+ * start a statement in the same block as that literal, or in an enclosing
+ * one, before it: a report in another branch, behind a braceless `if`, or
+ * after the `return` does not count.
  *
- * What this scan cannot see, by construction:
+ * What this scan cannot see, or misjudges, by construction:
  * - `{ error }` results built outside a handler (a validation branch, a
  *   `null` turned into an error later); those sites report explicitly and
  *   have their own tests;
@@ -24,11 +25,20 @@
  * - a literal that is an operand of `||`/`&&`, an array element, a `yield`
  *   operand or a call argument (a call argument is excluded on purpose, so
  *   log records and HTTP error bodies are not counted), except the argument of
- *   a returned `Promise.resolve(…)` or `resolve(…)`; a literal passed through
- *   any other helper, `Promise.reject(…)` or a stored promise is not seen;
+ *   a returned `Promise.resolve(…)` or `resolve(…)` (not of
+ *   `return await Promise.resolve(…)`); a literal passed through any other
+ *   helper, `Promise.reject(…)` or a stored promise is not seen;
+ * - a literal spread into the result (`{ ...{ error } }`, `{ ...({ error }) }`)
+ *   or assigned in parentheses (`r = ({ error })`);
  * - a named callback (`p.catch(toError)`) or a call with type arguments
  *   (`p.then<A, B>(ok, onError)`);
- * - whether a report is reached at run time (loops, early `throw`).
+ * - regex literals, found from the token before the `/`: one right after `)`
+ *   (`if (x) /re/`) is read as code, so a `reportFault(` in it counts as a
+ *   report and a `}` in it ends the block early; a division right after a
+ *   postfix `++` or `--` (`i++ / 2`) is read as a regex and hides the rest of
+ *   the line;
+ * - whether a report is reached at run time (loops, early `throw`, a report in
+ *   another `case` of the same `switch`).
  * The per-file site counts below are pinned, but they count only the sites
  * this scan recognises: they notice a recognised handler added or removed,
  * not a handler written in one of the forms above.
