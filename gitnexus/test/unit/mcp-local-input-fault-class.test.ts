@@ -326,7 +326,10 @@ describe('tool names and repo on tools without a schema', () => {
     ];
     for (const name of names) {
       const outcome = await backend.callTool(name, { repo: NAME, dry_run: true }).catch((e) => e);
-      expect(String((outcome as Error)?.message ?? ''), name).not.toMatch(/^Unknown (group )?tool/);
+      // A rejection can come back thrown or as an `{ error }` result.
+      const text =
+        outcome instanceof Error ? outcome.message : (outcome as { error?: unknown } | null)?.error;
+      expect(String(text ?? ''), name).not.toMatch(/^Unknown (group )?tool/);
     }
   });
 });
