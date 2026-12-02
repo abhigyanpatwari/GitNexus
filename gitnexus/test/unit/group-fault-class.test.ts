@@ -504,6 +504,35 @@ describe('group service fault classes', () => {
       expect(fault).toBe('server');
     });
 
+    // The walk goes past the GitNexus home, up to the root of the filesystem.
+    it.each([
+      ['a file', 'server', (above: string) => fs.writeFile(above, 'x')],
+      ['missing', 'client', async () => {}],
+    ] as const)(
+      'ENOENT because a level above the GitNexus home is %s is a %s fault',
+      async (_label, expected, setup) => {
+        const { loadGroupConfig } = await import('../../src/core/group/config-parser.js');
+        const root = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-group-above-home-'));
+        try {
+          const above = path.join(root, 'above');
+          await setup(above);
+          groupYamlFailure.windowsPaths = true;
+          const error = await loadGroupConfig(
+            path.join(above, 'home', 'groups', 'test-group'),
+          ).then(
+            () => undefined,
+            (err: NodeJS.ErrnoException) => err,
+          );
+          expect(error?.code ?? (error as Error | undefined)?.name).toBe(
+            expected === 'server' ? 'ENOENT' : 'GroupNotFoundError',
+          );
+          expect(faultOf(error) ?? 'server').toBe(expected);
+        } finally {
+          await fs.rm(root, { recursive: true, force: true });
+        }
+      },
+    );
+
     // Neither file is read through group.yaml, so each takes the same check.
     const syncedFiles = [
       ['contracts.json', (svc: GroupService) => svc.groupContracts({ name: 'test-group' })],

@@ -146,25 +146,26 @@ export class GroupNotFoundError extends Error {
 const MAX_FILE_NAME_BYTES = 255;
 
 /**
- * Whether the nearest existing level of `groupDir` (`<home>/groups/<name>`),
- * checked up to the GitNexus home it is built under, is not a directory or
- * cannot be inspected.
+ * Whether the nearest existing level of `groupDir`, walking up to the root of
+ * the filesystem, is not a directory or cannot be inspected.
  */
 async function groupPathBlocked(
   fsp: typeof import('node:fs/promises'),
   path: typeof import('node:path'),
   groupDir: string,
 ): Promise<boolean> {
-  let dir = groupDir;
   const failure = (err: unknown) => err as NodeJS.ErrnoException;
-  for (let level = 0; level < 3; level++, dir = path.dirname(dir)) {
+  let dir = groupDir;
+  for (;;) {
     const entry = await fsp.stat(dir).catch(failure);
     if (!(entry instanceof Error)) return !entry.isDirectory();
     if (entry.code !== 'ENOENT') return true;
     const link = await fsp.lstat(dir).catch(failure);
     if (!(link instanceof Error) || link.code !== 'ENOENT') return true;
+    const parent = path.dirname(dir);
+    if (parent === dir) return false;
+    dir = parent;
   }
-  return false;
 }
 
 /**
