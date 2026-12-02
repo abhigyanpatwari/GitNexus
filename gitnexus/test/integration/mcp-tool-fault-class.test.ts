@@ -3,9 +3,11 @@
  *
  * The tool calls under test go through createMCPServer and the SDK client;
  * the pool is warmed with a direct backend.callTool, and the tests that pin
- * the engine's own message formats call executeParameterized. Every engine
- * failure is injected below the pool adapter (on the native connection, or
- * in the VECTOR extension loader), so the real marking boundary runs.
+ * the engine's own message formats call executeParameterized. Statements the
+ * engine itself rejects (bad caller cypher, an unknown table) produce real
+ * engine errors; storage and engine failures are injected below the pool
+ * adapter (on the native connection, or in the VECTOR extension loader), so
+ * the real marking boundary runs.
  * Outside the caller's own cypher statement the class follows where an error
  * was born, never its wording: I3 injects an engine failure whose message
  * reads like a parser error and still expects `server`. Under cypher an
