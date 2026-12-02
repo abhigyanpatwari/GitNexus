@@ -1271,6 +1271,8 @@ function pass4CollectTypeBindings(
     // The binding holds the AWAITED result of the callee it names — a generic
     // sub-tag any emitter may set; see `TypeRef.awaited`.
     const awaited = match['@type-binding.awaited'] !== undefined;
+    // The binding is the receiver's own class — see `TypeRef.receiverRelative`.
+    const receiverRelative = match['@type-binding.receiver-relative'] !== undefined;
     // Where the written type is looked up. A provider marks a type whose
     // evaluation is deferred past its declaration (`@type.lookup-deferred`),
     // and that one is read with no position: a name bound later in the file
@@ -1284,6 +1286,7 @@ function pass4CollectTypeBindings(
         ? {
             rawName: parsed.rawTypeName,
             ...(awaited ? { awaited: true as const } : {}),
+            ...(receiverRelative ? { receiverRelative: true as const } : {}),
             bindingRange: anchor.range,
             declaredAtScope: match['@type.lookup-scope']?.text ?? host.id,
             ...lookupPosition,
@@ -1297,6 +1300,7 @@ function pass4CollectTypeBindings(
             rawName: parsed.rawTypeName,
             declaredSpelling,
             ...(awaited ? { awaited: true as const } : {}),
+            ...(receiverRelative ? { receiverRelative: true as const } : {}),
             bindingRange: anchor.range,
             declaredAtScope: match['@type.lookup-scope']?.text ?? host.id,
             ...lookupPosition,
