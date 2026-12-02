@@ -326,14 +326,14 @@ const isStale = (holder: LockRecord): boolean => {
  * record from this host whose pid is alive with the start time the record
  * carries. Where that start time is unavailable (anything but Linux) or was not
  * recorded, a live pid may be a reused one, so the record proves nothing. A
- * zombie (Z) or dead (X) process still answers kill(pid, 0) and keeps its start
- * time, but has exited.
+ * zombie (Z) or dead (X, `x` on older kernels) process still answers
+ * kill(pid, 0) and keeps its start time, but has exited.
  */
 const provesLiveHolder = (holder: LockRecord): boolean => {
   if (holder.hostname !== HOSTNAME || !holder.startTime) return false;
   if (!isProcessAlive(holder.pid)) return false;
   const stat = readProcStat(holder.pid);
-  if (stat?.state === 'Z' || stat?.state === 'X') return false;
+  if (stat?.state === 'Z' || stat?.state === 'X' || stat?.state === 'x') return false;
   return stat?.startTime === holder.startTime;
 };
 

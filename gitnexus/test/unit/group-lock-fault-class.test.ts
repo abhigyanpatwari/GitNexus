@@ -181,7 +181,7 @@ describe('group sync lock timeouts on the file lock', () => {
   const orphanGuard = (lockPath: string) => writeFileSync(`${lockPath}.guard`, 'orphan');
 
   // A zombie or dead process still answers kill(pid, 0) and keeps its start time.
-  it.each(['Z', 'X'])(
+  it.each(['Z', 'X', 'x'])(
     'a record from this host whose process is in state %s is a server fault',
     async (state) => {
       startTimes('4242', state);
