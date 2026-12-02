@@ -80,8 +80,7 @@ export function referenceEdgeKey(
   site: {
     readonly kind: string;
     readonly atRange: { startLine: number; startCol: number } & (
-      | { endLine: number; endCol: number }
-      | { endLine?: never; endCol?: never }
+      { endLine: number; endCol: number } | { endLine?: never; endCol?: never }
     );
   },
   collapseByCallerTarget = false,
@@ -130,6 +129,26 @@ function isPhantomCalleeRead(
 ): boolean {
   if (site.kind !== 'read' || site.inCalleePosition !== true) return false;
   return CALL_TARGET_TYPES.has(targetDef.type);
+}
+
+/**
+ * Interface-dispatch fan-out is an over-approximation: every known implementor
+ * of the receiver interface is a possible runtime target. When that set includes
+ * the enclosing caller itself (decorator holding its own interface, recursive
+ * structure walking an interface-typed child, …), the secondary CALLS edge is a
+ * self-loop. Keeping it preserves the over-approximation (#2836 option 3);
+ * rewriting the reason to `interface-dispatch-self` makes the loop filterable by
+ * cycle/impact consumers without dropping a real nested-decorator target.
+ */
+export function interfaceDispatchReason(
+  reason: string,
+  callerGraphId: string,
+  targetGraphId: string,
+): string {
+  if (reason === 'interface-dispatch' && callerGraphId === targetGraphId) {
+    return 'interface-dispatch-self';
+  }
+  return reason;
 }
 
 /**
@@ -215,7 +234,7 @@ export function tryEmitEdge(
     targetId: targetGraphId,
     type: edgeType,
     confidence,
-    reason,
+    reason: interfaceDispatchReason(reason, callerGraphId, targetGraphId),
     ...(site.staticGated === true ? { staticGated: true } : {}),
   });
   return true;
@@ -299,7 +318,7 @@ export function tryEmitEdgeWithExplicitTargetId(
     targetId: targetGraphId,
     type: edgeType,
     confidence,
-    reason,
+    reason: interfaceDispatchReason(reason, callerGraphId, targetGraphId),
     ...(site.staticGated === true ? { staticGated: true } : {}),
   });
   return true;
