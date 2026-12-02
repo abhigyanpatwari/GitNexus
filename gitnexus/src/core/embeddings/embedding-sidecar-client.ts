@@ -433,10 +433,11 @@ const spawnAndInit = async (options?: EnsureSidecarOptions): Promise<void> => {
 const rejectConflictingForceDevice = (forceDevice?: EmbeddingSidecarDevice): void => {
   // A validated CPU fallback still fulfils the original GPU request. Repeating
   // that request must not be mistaken for switching an already warm sidecar.
+  // The child honours forceDevice first, then the configured device.
   const isCpuFallback =
     device === 'cpu' &&
     (forceDevice === 'dml' || forceDevice === 'cuda') &&
-    forceDevice === lastInitOptions?.forceDevice;
+    forceDevice === (lastInitOptions?.forceDevice ?? lastInitOptions?.embeddingConfig?.device);
   if (forceDevice && forceDevice !== device && !isCpuFallback) {
     throw new Error(
       `Embedding sidecar already initialized on ${device}; cannot switch to ${forceDevice}`,

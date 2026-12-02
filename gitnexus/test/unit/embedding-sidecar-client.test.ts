@@ -147,14 +147,22 @@ describe('embedding sidecar client', () => {
     expect(forkMock).toHaveBeenCalledTimes(1);
   });
 
-  it.each(['dml', 'cuda'] as const)(
-    'accepts CPU fallback for the original %s request without permitting a device switch',
-    async (requested) => {
+  it.each(
+    (['dml', 'cuda'] as const).flatMap((requested) =>
+      (['forceDevice', 'embeddingConfig'] as const).map((via) => ({ requested, via })),
+    ),
+  )(
+    'accepts CPU fallback for the original $requested request via $via without permitting a device switch',
+    async ({ requested, via }) => {
       const { ensureEmbeddingSidecar } =
         await import('../../src/core/embeddings/embedding-sidecar-client.js');
-      await expect(ensureEmbeddingSidecar({ forceDevice: requested })).resolves.toEqual({
-        device: 'cpu',
-      });
+      await expect(
+        ensureEmbeddingSidecar(
+          via === 'forceDevice'
+            ? { forceDevice: requested }
+            : { embeddingConfig: { device: requested } },
+        ),
+      ).resolves.toEqual({ device: 'cpu' });
       await expect(ensureEmbeddingSidecar({ forceDevice: requested })).resolves.toEqual({
         device: 'cpu',
       });
