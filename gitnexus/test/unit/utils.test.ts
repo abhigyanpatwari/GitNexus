@@ -268,6 +268,31 @@ describe('inSeries', () => {
     }
   });
 
+  it('rejects when reading an iterator result throws on a later step', async () => {
+    const seen: number[] = [];
+    let calls = 0;
+    const items: Iterable<number> = {
+      [Symbol.iterator]: () => ({
+        next: () => {
+          calls++;
+          if (calls === 1) return { done: false, value: 1 };
+          return {
+            get done(): boolean {
+              throw new Error('result failed');
+            },
+            value: undefined,
+          } as unknown as IteratorResult<number>;
+        },
+      }),
+    };
+    await expect(
+      inSeries(items, async (n) => {
+        seen.push(n);
+      }),
+    ).rejects.toThrow('result failed');
+    expect(seen).toEqual([1]);
+  });
+
   it('rejects when a step throws before returning a promise', async () => {
     const step = (() => {
       throw new Error('sync failure');
