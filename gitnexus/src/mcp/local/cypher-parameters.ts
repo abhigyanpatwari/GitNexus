@@ -27,36 +27,57 @@ function closingQuote(text: string, open: number): number {
 }
 
 /**
+ * Where the string literal, quoted name or comment starting at `i` ends (the
+ * index just past it), -1 when it is unterminated, or undefined when none
+ * starts at `i`.
+ */
+function skippedTo(statement: string, i: number): number | undefined {
+  const c = statement[i];
+  if (c === "'" || c === '"' || c === '`') {
+    const end = closingQuote(statement, i);
+    return end < 0 ? -1 : end + 1;
+  }
+  if (statement.startsWith('//', i)) {
+    const end = statement.indexOf('\n', i);
+    return end < 0 ? statement.length : end + 1;
+  }
+  if (statement.startsWith('/*', i)) {
+    const end = statement.indexOf('*/', i + 2);
+    return end < 0 ? -1 : end + 2;
+  }
+  return undefined;
+}
+
+/**
+ * The name of the parameter the `$` at `i` refers to, as the engine keys it:
+ * a quoted name keeps its backticks. Empty when the `$` is followed by no name,
+ * undefined when a quoted name is unterminated.
+ */
+function parameterAt(statement: string, i: number): string | undefined {
+  if (statement[i + 1] === '`') {
+    const end = closingQuote(statement, i + 1);
+    return end < 0 ? undefined : statement.slice(i + 1, end + 1);
+  }
+  const rest = statement.slice(i + 1);
+  return (PARAMETER_NAME.exec(rest) ?? NUMBERED_PARAMETER.exec(rest))?.[0] ?? '';
+}
+
+/**
  * The parameter names `statement` refers to, skipping string literals, quoted
  * names and comments, or undefined when an unterminated literal or comment
- * leaves it unreadable. A `$` followed by no name refers to nothing. The engine
- * keys a quoted parameter by its spelling with the backticks, so that is its
- * name.
+ * leaves it unreadable. A `$` followed by no name refers to nothing.
  */
 function referencedParameters(statement: string): Set<string> | undefined {
   const names = new Set<string>();
   let i = 0;
   while (i < statement.length) {
-    const c = statement[i];
-    if (c === "'" || c === '"' || c === '`') {
-      const end = closingQuote(statement, i);
-      if (end < 0) return undefined;
-      i = end + 1;
-    } else if (statement.startsWith('//', i)) {
-      const end = statement.indexOf('\n', i);
-      i = end < 0 ? statement.length : end + 1;
-    } else if (statement.startsWith('/*', i)) {
-      const end = statement.indexOf('*/', i + 2);
-      if (end < 0) return undefined;
-      i = end + 2;
-    } else if (c === '$' && statement[i + 1] === '`') {
-      const end = closingQuote(statement, i + 1);
-      if (end < 0) return undefined;
-      names.add(statement.slice(i + 1, end + 1));
-      i = end + 1;
-    } else if (c === '$') {
-      const rest = statement.slice(i + 1);
-      const name = (PARAMETER_NAME.exec(rest) ?? NUMBERED_PARAMETER.exec(rest))?.[0] ?? '';
+    const skipped = skippedTo(statement, i);
+    if (skipped !== undefined) {
+      if (skipped < 0) return undefined;
+      i = skipped;
+    } else if (statement[i] === '$') {
+      const name = parameterAt(statement, i);
+      if (name === undefined) return undefined;
       if (name) names.add(name);
       i += 1 + name.length;
     } else {
