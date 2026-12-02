@@ -19,8 +19,8 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import type { GraphNode } from 'gitnexus-shared';
 import { logger } from '../../../core/logger.js';
-import { faultOf, markFault, reportFault, type FaultClass } from '../../../core/fault-class.js';
-import { missingUnderLiveRoot } from '../path-fault.js';
+import { faultOf, reportFault, type FaultClass } from '../../../core/fault-class.js';
+import { rethrowVanishedSource } from '../path-fault.js';
 import {
   RenamePreviewPlans,
   renameSourceInventory,
@@ -56,20 +56,6 @@ export function repositoryPath(repoPath: string, filePath: string): string {
   }
   return absolute;
 }
-
-/**
- * Rethrow a source read error, marked client when the source vanished since it
- * was read while the repository root is still a directory: the working copy
- * changed, which a fresh preview resolves, as preview validation treats a
- * missing path. A root that is gone or no longer a directory is the server's,
- * whichever read failed first.
- */
-const rethrowVanishedSource =
-  (repoPath: string) =>
-  async (error: unknown): Promise<never> => {
-    if (await missingUnderLiveRoot(error, repoPath)) markFault(error, 'client');
-    throw error;
-  };
 
 async function checkedRealPath(repoPath: string, filePath: string): Promise<string> {
   const absolute = repositoryPath(repoPath, filePath);

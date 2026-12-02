@@ -1,5 +1,6 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import { markFault } from '../../core/fault-class.js';
 
 /**
  * Whether `error` is a path under `root` that is missing or became a directory
@@ -24,3 +25,17 @@ export async function missingUnderLiveRoot(error: unknown, root: string): Promis
   const stat = await fs.stat(root).catch(() => undefined);
   return stat?.isDirectory() === true;
 }
+
+/**
+ * Rethrow a source read error, marked client when the source vanished or
+ * became a directory since it was read while the repository root is still a
+ * directory: the working copy changed, which a fresh preview resolves. A root
+ * that is gone or no longer a directory is the server's, whichever read failed
+ * first.
+ */
+export const rethrowVanishedSource =
+  (root: string) =>
+  async (error: unknown): Promise<never> => {
+    if (await missingUnderLiveRoot(error, root)) markFault(error, 'client');
+    throw error;
+  };
