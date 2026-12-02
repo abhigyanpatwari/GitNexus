@@ -795,13 +795,22 @@ describe('GET /api/repos catalog validation', () => {
   });
 });
 
-it.each(['semantic', 'hybrid'])(
-  'searches published vectors in %s mode without requiring a previously loaded model',
-  async (mode) => {
+it.each(
+  ['semantic', 'hybrid'].flatMap((mode) =>
+    ['published', 'legacy', 'missing'].map((metadataKind) => ({ mode, metadataKind })),
+  ),
+)(
+  'passes $metadataKind metadata through the vector gate in $mode mode',
+  async ({ mode, metadataKind }) => {
     mocks.isEmbedderReady.mockReturnValue(true);
-    const metadata = {
-      graphGeneration: { version: 1, id: 'a'.repeat(32), coveredContent: 'b'.repeat(64) },
-    };
+    const metadata =
+      metadataKind === 'missing'
+        ? null
+        : metadataKind === 'legacy'
+          ? {}
+          : {
+              graphGeneration: { version: 1, id: 'a'.repeat(32), coveredContent: 'b'.repeat(64) },
+            };
     mocks.loadMeta.mockResolvedValue(metadata);
     await invoke('/api/search', {}, { mode });
     expect(mocks.semanticSearch).toHaveBeenCalledOnce();
