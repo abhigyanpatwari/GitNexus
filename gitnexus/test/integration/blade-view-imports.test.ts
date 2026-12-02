@@ -43,11 +43,14 @@ describe('Blade view imports — ingestion pipeline (#1853)', () => {
         `${VIEWS}/posts/index.blade.php -> ${VIEWS}/layouts/app.blade.php`,
         `${VIEWS}/posts/index.blade.php -> ${VIEWS}/partials/promo.blade.php`,
         `${VIEWS}/posts/index.blade.php -> ${VIEWS}/posts/row.blade.php`,
-        // archive: <x-card> via card/card.blade.php, the layout, the real
-        // @includeWhen view, and both @each views (item and empty).
+        // archive: <x-card> via card/card.blade.php, <x-badge> via its class
+        // component, the layout, the real @includeWhen view, and both @each
+        // views (item and empty).
         // Not linked: <x-mail::message> (a package component, though a local
-        // components/mail.blade.php exists), the @include inside @php, and the
-        // partials.promo inside a PHP comment.
+        // components/mail.blade.php exists), the anonymous badge view (the
+        // class wins), and partials.promo inside a quoted @section argument,
+        // inside @php, and inside a PHP comment.
+        `${VIEWS}/posts/archive.blade.php -> app/View/Components/Badge.php`,
         `${VIEWS}/posts/archive.blade.php -> ${VIEWS}/components/card/card.blade.php`,
         `${VIEWS}/posts/archive.blade.php -> ${VIEWS}/layouts/app.blade.php`,
         `${VIEWS}/posts/archive.blade.php -> ${VIEWS}/partials/nav.blade.php`,
@@ -60,9 +63,10 @@ describe('Blade view imports — ingestion pipeline (#1853)', () => {
     );
   });
 
-  it('adds no edge for package components, PHP blocks, or commented-out arguments', () => {
+  it('adds no edge for package components, shadowed anonymous views, quoted directives, PHP blocks, or commented-out arguments', () => {
     const archive = bladeLinks().filter((l) => l.startsWith(`${VIEWS}/posts/archive.blade.php`));
     expect(archive.some((l) => l.endsWith('components/mail.blade.php'))).toBe(false);
+    expect(archive.some((l) => l.endsWith('components/badge.blade.php'))).toBe(false);
     expect(archive.some((l) => l.endsWith('partials/promo.blade.php'))).toBe(false);
   });
 
