@@ -1261,6 +1261,13 @@ export function synthesizeTsLocalImports(
     out.push(match);
   };
   let registrationHandles: Map<number, string> | undefined;
+  // `const t = (setTimeout(() => …))` holds a handle as well: see through `(…)`, `as`, `!`.
+  const declaratorByCall = new Map(
+    declarations.map((entry) => [
+      unwrapWriteTarget(entry.node.childForFieldName('value'))?.id,
+      entry.node,
+    ]),
+  );
   const recordRegistration = (call: SyntaxNode, declaration: SyntaxNode) => {
     const name = declaration.childForFieldName('name');
     if (
@@ -1277,7 +1284,7 @@ export function synthesizeTsLocalImports(
   };
   for (const { node, scope } of calls) {
     const fn = node.childForFieldName('function');
-    const declarator = declarationByValue.get(node.id)?.node;
+    const declarator = declaratorByCall.get(node.id);
     const globalName = declarator && registrationGlobal(fn);
     if (globalName) {
       escaped ??= indexEscapedNames(scopes.values());

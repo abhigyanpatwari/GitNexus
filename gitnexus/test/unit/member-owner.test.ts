@@ -1,0 +1,161 @@
+/**
+ * How a member finds its owner on the worker path (#2874): the owner name that
+ * qualifies its id and the class node an out-of-line definition belongs to.
+ */
+import { describe, it, expect } from 'vitest';
+import Parser from 'tree-sitter';
+import Cpp from 'tree-sitter-cpp';
+import Ruby from 'tree-sitter-ruby';
+import { SupportedLanguages } from 'gitnexus-shared';
+import { providers } from '../../src/core/ingestion/languages/index.js';
+import type { LanguageProvider } from '../../src/core/ingestion/language-provider.js';
+import {
+  findEnclosingClassInfo,
+  type SyntaxNode,
+} from '../../src/core/ingestion/utils/ast-helpers.js';
+import {
+  detachedMemberOwner,
+  findClassNodeByQualifiedName,
+  getQualifiedOwnerNameForProvider,
+  memberOwnerName,
+} from '../../src/core/ingestion/workers/member-owner.js';
+
+const cpp = providers[SupportedLanguages.CPlusPlus];
+const ruby = providers[SupportedLanguages.Ruby];
+const go = providers[SupportedLanguages.Go];
+
+const parse = (language: unknown, source: string): SyntaxNode => {
+  const parser = new Parser();
+  parser.setLanguage(language as Parser.Language);
+  return parser.parse(source).rootNode as SyntaxNode;
+};
+const last = (root: SyntaxNode, type: string): SyntaxNode => {
+  const nodes = root.descendantsOfType(type);
+  return nodes[nodes.length - 1];
+};
+
+/** The enclosing class info of the last `type` node, as the worker asks for it. */
+const memberInfo = (
+  provider: LanguageProvider,
+  root: SyntaxNode,
+  type: string,
+  qualifiedMemberIds = provider.classExtractor?.qualifiedMemberIds,
+  getQualifiedOwnerName = getQualifiedOwnerNameForProvider(provider),
+) =>
+  findEnclosingClassInfo(
+    last(root, type),
+    'f',
+    provider.resolveEnclosingOwner,
+    getQualifiedOwnerName,
+    provider.resolveFileTypeOwner,
+    provider.resolveContainerTypeOwner,
+    { resolveDetachedOwnerName: provider.resolveDetachedOwnerName, qualifiedMemberIds },
+  );
+
+describe('findEnclosingClassInfo qualifiedClassName', () => {
+  it('names a member by the qualified path of its owner when the language opts in', () => {
+    const root = parse(Cpp, 'namespace N { struct Box { void save(); }; }');
+    expect(memberInfo(cpp, root, 'field_declaration')?.qualifiedClassName).toBe('N.Box');
+    expect(memberInfo(cpp, root, 'field_declaration', false)?.qualifiedClassName).toBeUndefined();
+  });
+
+  it('adds nothing when the qualified path is the bare name', () => {
+    const root = parse(Cpp, 'struct Box { void save(); };');
+    const info = memberInfo(cpp, root, 'field_declaration');
+    expect(info?.className).toBe('Box');
+    expect(info?.qualifiedClassName).toBeUndefined();
+  });
+
+  it('keeps the template arguments of the class unless the path carries them', () => {
+    const root = parse(Cpp, 'namespace N { template <> struct Box<bool> { void save(); }; }');
+    const named = (qualified: string | null) =>
+      memberInfo(cpp, root, 'field_declaration', true, () => qualified)?.qualifiedClassName;
+    expect(named('N.Box')).toBe('N.Box<bool>');
+    expect(named('N.Box<bool>')).toBe('N.Box<bool>');
+    expect(named(null)).toBeUndefined();
+  });
+
+  it('qualifies a member nested in a module', () => {
+    const root = parse(Ruby, 'module N\n  class Box\n    def save; end\n  end\nend\n');
+    expect(memberInfo(ruby, root, 'method')?.qualifiedClassName).toBe('N.Box');
+  });
+});
+
+describe('getQualifiedOwnerNameForProvider', () => {
+  it('is undefined unless the language keys types by qualified path', () => {
+    expect(getQualifiedOwnerNameForProvider(go)).toBeUndefined();
+    expect(getQualifiedOwnerNameForProvider({} as LanguageProvider)).toBeUndefined();
+  });
+
+  it('falls back to the scope walk, then to null', () => {
+    const root = parse(Ruby, 'module A\n  module B\n    def go; end\n  end\nend\n');
+    const qualify = getQualifiedOwnerNameForProvider(ruby)!;
+    const moduleNode = last(root, 'module');
+    expect(ruby.classExtractor!.extractQualifiedName(moduleNode, 'B')).toBeNull();
+    expect(qualify(moduleNode, 'B')).toBe(ruby.classExtractor!.qualifyScopeName!(moduleNode, 'B'));
+    const bare = getQualifiedOwnerNameForProvider({
+      classExtractor: { qualifiedNodeId: true, extractQualifiedName: () => null },
+    } as unknown as LanguageProvider)!;
+    expect(bare(root, 'B')).toBeNull();
+  });
+});
+
+describe('detachedMemberOwner', () => {
+  it('names the owner of an out-of-line definition only for languages that opt in', () => {
+    const def = last(parse(Cpp, 'namespace N { void Box::save() {} }'), 'function_definition');
+    expect(detachedMemberOwner(cpp, def)).toBe('N.Box');
+    expect(
+      detachedMemberOwner(
+        { ...cpp, classExtractor: { ...cpp.classExtractor!, qualifiedMemberIds: false } },
+        def,
+      ),
+    ).toBeUndefined();
+    expect(detachedMemberOwner({} as LanguageProvider, def)).toBeUndefined();
+  });
+});
+
+describe('memberOwnerName', () => {
+  it('prefers the qualified name', () => {
+    expect(memberOwnerName({ className: 'Box', qualifiedClassName: 'N.Box' })).toBe('N.Box');
+    expect(memberOwnerName({ className: 'Box' })).toBe('Box');
+    expect(memberOwnerName(null)).toBeUndefined();
+  });
+});
+
+describe('findClassNodeByQualifiedName', () => {
+  const ownerRow = (source: string, provider?: LanguageProvider) =>
+    findClassNodeByQualifiedName(last(parse(Cpp, source), 'function_definition'), provider)
+      ?.startPosition.row;
+
+  it('finds the class the provider names, nested or templated', () => {
+    expect(
+      ownerRow('struct Box {};\nnamespace N { struct Box {}; }\nvoid N::Box::save() {}', cpp),
+    ).toBe(1);
+    expect(ownerRow('template <class T> struct Box {};\nvoid Box<int>::save() {}', cpp)).toBe(0);
+    expect(ownerRow('void Missing::save() {}', cpp)).toBeUndefined();
+    expect(ownerRow('namespace { struct Item {}; }\nnamespace { void Item::go() {} }', cpp)).toBe(
+      0,
+    );
+  });
+
+  it('takes the first of the exact and template-stripped matches', () => {
+    const primaryFirst =
+      'template <class T> struct Box {};\ntemplate <> struct Box<bool> {};\nvoid Box<bool>::f() {}';
+    const specializationFirst =
+      'template <> struct Box<bool> {};\ntemplate <class T> struct Box {};\nvoid Box<bool>::f() {}';
+    expect(ownerRow(primaryFirst, cpp)).toBe(0);
+    expect(ownerRow(specializationFirst, cpp)).toBe(0);
+  });
+
+  it('otherwise follows the declarator scope', () => {
+    const classes = 'struct Foo {};\n';
+    expect(ownerRow(classes + 'void Foo::bar() {}')).toBe(0);
+    expect(ownerRow(classes + 'int** Foo::bar() { return 0; }')).toBe(0);
+    expect(ownerRow(classes + 'int& Foo::bar() { return x; }')).toBe(0);
+    expect(ownerRow(classes + 'void bar() {}')).toBeUndefined();
+    expect(ownerRow(classes + 'int (&Foo::bar())[4] { return a; }')).toBeUndefined();
+    expect(ownerRow(classes + 'void Bar::baz() {}')).toBeUndefined();
+    const struct = last(parse(Cpp, classes), 'struct_specifier');
+    expect(findClassNodeByQualifiedName(struct)).toBeNull();
+  });
+});
