@@ -53,11 +53,14 @@
 import Parser from 'tree-sitter';
 import { unboundCallableQuery } from './unbound-callables.js';
 import { literalPropertyKeyQuery } from './identifiers.js';
+import { propertyAssignmentQuery } from './property-assignment-loop.js';
 import { nullTernaryQuery } from './null-ternary-query.js';
 import TS from 'tree-sitter-typescript';
 import {
   ARRAY_METHOD_NOT_ANY_OF_PREDICATE,
   DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE,
+  TS_INITIALIZER_WRAPPERS,
+  wrappedCallableDeclarationQueries,
 } from '../../ts-js-hoc-utils.js';
 
 // tree-sitter-typescript exports both `typescript` and `tsx` grammars on
@@ -556,6 +559,12 @@ ${unboundCallableQuery('declaration.function')}
       arguments: (arguments
         [(arrow_function) (function_expression)] @declaration.function)))
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
+
+;; Wrapped callable initializers (#323): \`const F = (fn)\`, \`fn as T\`,
+;; \`fn satisfies T\`, \`((p) => ...) as FC\`, \`forwardRef((p, r) => ...) as FC\`.
+;; The shapes of the plain and HOC-wrapped rules above under one wrapper
+;; chain (\`TS_INITIALIZER_WRAPPERS\`), with the same anchors.
+${wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, { name: '@declaration.name', fn: ' @declaration.function', definition: '' })}
 
 ;; HOC-wrapped default exports: \`export default defineEventHandler(async (e) => { ... })\`.
 ;; The emit phase rewrites @declaration.name to a file-derived name so
@@ -1329,6 +1338,12 @@ ${nullTernaryQuery('typescript')}
 
 (object
   (shorthand_property_identifier) @reference.name @reference.property-key @reference.value-ref)
+
+;; Same registration through property assignment (#70): \`api.getUser = getUser\`.
+;; The write.member rule still records the write; this adds the key so
+;; \`api.getUser()\` in another file dispatches to \`getUser\`. The owner is
+;; captured so dispatch reaches only calls whose receiver binds that object.
+${propertyAssignmentQuery}
 
 ;; Bare-identifier reads (A2), VALUE POSITIONS ONLY — a blanket \`(identifier)\`
 ;; rule would mint a site for every token in the file.
