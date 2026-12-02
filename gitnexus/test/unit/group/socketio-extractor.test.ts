@@ -243,3 +243,44 @@ it.each([
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it('distinguishes a TypeScript client emit from a server socket reply', async () => {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-socketio-'));
+  try {
+    fs.writeFileSync(path.join(dir, 'client.ts'), `
+      import { io } from 'socket.io-client';
+      const socket = io('https://events.example/jobs');
+      socket.emit('job.requested', {});
+    `);
+    fs.writeFileSync(path.join(dir, 'server.ts'), `
+      import { Server } from 'socket.io';
+      const server = new Server(3000);
+      server.of('/jobs').on('connection', socket => {
+        socket.emit('job.ready', {});
+      });
+    `);
+
+    const extractor = new SocketIOExtractor({
+      'app/server.ts': 'https://events.example',
+    });
+    const contracts = await extractor.extract(null, dir, {
+      id: 'app', path: 'app', repoPath: dir,
+      storagePath: path.join(dir, '.gitnexus'),
+    });
+
+    expect(contracts).toHaveLength(2);
+    for (const [eventName, operation] of [
+      ['job.requested', 'client.emit'],
+      ['job.ready', 'server.emit'],
+    ]) {
+      expect(contracts).toContainEqual(expect.objectContaining({
+        role: 'provider',
+        meta: expect.objectContaining({
+          eventName, operation, origin: 'https://events.example', namespace: '/jobs',
+        }),
+      }));
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

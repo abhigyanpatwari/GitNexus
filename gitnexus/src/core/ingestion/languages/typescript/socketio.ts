@@ -182,12 +182,10 @@ function collectEndpoints(
     const { op, receiver, args, eventName } = method;
     const namespace = serverNamespace(receiver, servers, stable);
     const id = stable(receiver);
-    if (op === 'emit') {
-      if (namespace) return { operation: 'server.emit', origin, namespace, eventName };
-      return;
-    }
-    if (!args[1]) return;
-    if (namespace && eventName === 'connection') {
+    if (op === 'emit' && namespace)
+      return { operation: 'server.emit', origin, namespace, eventName };
+    if (op === 'on' && !args[1]) return;
+    if (op === 'on' && namespace && eventName === 'connection') {
       const fn = args[1];
       const param =
         fn.childForFieldName('parameter') ?? fn.childForFieldName('parameters')?.firstNamedChild;
@@ -197,10 +195,16 @@ function collectEndpoints(
     }
     if (!id) return;
     if (peers.has(id))
-      return { operation: 'server.on', origin, namespace: peers.get(id), eventName };
+      return {
+        operation: op === 'emit' ? 'server.emit' : 'server.on',
+        origin, namespace: peers.get(id), eventName,
+      };
     if (clients.has(id)) {
       const url = clients.get(id);
-      return { operation: 'client.on', origin: url?.origin, namespace: url?.pathname, eventName };
+      return {
+        operation: op === 'emit' ? 'client.emit' : 'client.on',
+        origin: url?.origin, namespace: url?.pathname, eventName,
+      };
     }
   }
   // Tree-sitter visits the connection registration before calls in its callback.
