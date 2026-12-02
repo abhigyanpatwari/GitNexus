@@ -212,6 +212,38 @@ describe('inSeries', () => {
     expect(events).toEqual(['pull 0', 'done 0', 'pull 1', 'done 1', 'pull 2', 'done 2']);
   });
 
+  it('rejects when the iterable throws, after the earlier steps ran', async () => {
+    const seen: number[] = [];
+    function* items() {
+      yield 1;
+      throw new Error('source failed');
+    }
+    await expect(
+      inSeries(items(), async (n) => {
+        seen.push(n);
+      }),
+    ).rejects.toThrow('source failed');
+    expect(seen).toEqual([1]);
+  });
+
+  it('rejects when a step throws before returning a promise', async () => {
+    const step = (() => {
+      throw new Error('sync failure');
+    }) as unknown as (n: number) => Promise<void>;
+    await expect(inSeries([1], step)).rejects.toThrow('sync failure');
+  });
+
+  it('completes a long lazy iterable', async () => {
+    let total = 0;
+    function* items() {
+      for (let i = 0; i < 100_000; i++) yield i;
+    }
+    await inSeries(items(), async (n) => {
+      total += n;
+    });
+    expect(total).toBe(4_999_950_000);
+  });
+
   it('resolves immediately for no items', async () => {
     await expect(inSeries([], async () => {})).resolves.toBeUndefined();
   });

@@ -211,12 +211,19 @@ export const inSeries = <T>(
   items: Iterable<T>,
   action: (item: T) => Promise<void>,
 ): Promise<void> => {
-  const iterator = items[Symbol.iterator]();
-  const step = async (): Promise<void> => {
-    const next = iterator.next();
-    if (next.done) return;
-    await action(next.value);
-    return step();
-  };
-  return step();
+  // Each step settles a fresh promise and resolves the outer one only at the
+  // end, so no chain of pending promises grows with the number of items.
+  return new Promise<void>((resolve, reject) => {
+    const iterator = items[Symbol.iterator]();
+    const step = (): void => {
+      try {
+        const next = iterator.next();
+        if (next.done) resolve();
+        else action(next.value).then(step, reject);
+      } catch (error) {
+        reject(error);
+      }
+    };
+    step();
+  });
 };
