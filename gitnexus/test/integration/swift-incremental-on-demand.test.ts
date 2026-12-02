@@ -1,6 +1,7 @@
 /**
  * A Swift `import X` persists an IMPORTS edge only to the files of X that
- * declare something the importer reaches. Adding, removing or moving such a
+ * declare something the importer reaches (and to files whose declarations the
+ * facts do not fully model). Adding, removing or moving such a
  * declaration changes the importer's edges without touching the importer, so
  * an incremental run must still end equal to a full rebuild. Whether an
  * importer reaches a file depends on the importer and that file, and on other

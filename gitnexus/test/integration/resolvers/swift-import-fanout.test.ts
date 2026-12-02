@@ -5,7 +5,8 @@
  * whose modules are found by directory name produced millions of them.
  *
  * The persisted edge is kept only toward the files of X that declare something
- * the importer reaches, by the way Swift reaches it (`on-demand-imports.ts`).
+ * the importer reaches, by the way Swift reaches it, and toward every file
+ * whose declarations the facts do not fully model (`on-demand-imports.ts`).
  * Name resolution is unchanged; these fixtures pin both.
  */
 import { describe, expect, it } from 'vitest';
