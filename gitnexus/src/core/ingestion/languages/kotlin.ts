@@ -9,8 +9,7 @@
 
 import { SupportedLanguages } from 'gitnexus-shared';
 import { kotlinRenameProvider } from './kotlin/rename.js';
-import { createClassExtractor } from '../class-extractors/generic.js';
-import { kotlinClassConfig } from '../class-extractors/configs/jvm.js';
+import { kotlinClassIdentity } from '../class-extractors/configs/jvm.js';
 import { defineLanguage } from '../language-provider.js';
 import { shebangClassifier } from '../utils/shebang.js';
 import { createLeadingDocDescriptionExtractor } from '../utils/ast-helpers.js';
@@ -205,7 +204,8 @@ export const kotlinProvider = defineLanguage({
   fieldExtractor: createFieldExtractor(kotlinConfig),
   methodExtractor: createMethodExtractor(kotlinMethodConfig),
   variableExtractor: createVariableExtractor(kotlinVariableConfig),
-  classExtractor: createClassExtractor(kotlinClassConfig),
+  classExtractor: kotlinClassIdentity.classExtractor,
+  resolveContainerTypeOwner: kotlinClassIdentity.resolveContainerTypeOwner,
   builtInNames: BUILT_INS,
   externalReceiverNames: EXTERNAL_RECEIVER_NAMES,
   isExternalModuleSpecifier: isKotlinPlatformModule,
