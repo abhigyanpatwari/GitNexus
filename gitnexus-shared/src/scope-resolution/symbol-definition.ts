@@ -137,9 +137,14 @@ export interface SymbolDefinition {
    *  that is narrower than everywhere its module is reachable: a path in the
    *  language's own spelling, relative to the declaring FILE's module unless
    *  absolute. Rust: `self` for a private item, `super` for `pub(super)`,
-   *  `self::m` for a private item of an inline `mod m`, `crate::a` for
-   *  `pub(in crate::a)`. Absent says nothing. */
+   *  `self::m` for a private item of an inline `mod m`, `crate` for
+   *  `pub(crate)` / `pub(in crate)`, `crate::a` for `pub(in crate::a)`.
+   *  Absent says nothing. */
   restrictedVisibility?: string;
+  /** True when a type/class-like declaration occupies only the type namespace
+   *  and introduces no value-namespace constructor binding (e.g. a braced
+   *  struct or union). Absent means callers retain default namespace rules. */
+  typeNamespaceOnly?: boolean;
   /**
    * Whether the producing language saw EXPORT EVIDENCE on this declaration —
    * an `export` modifier, a later `export { name }` specifier, an `export

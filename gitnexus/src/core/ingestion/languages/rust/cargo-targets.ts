@@ -374,17 +374,27 @@ function cargoRootImports(
   return result;
 }
 
+/** Target entry files shared by `caller` and `candidate`; undefined if unproved. */
+export function rustCargoSharedTargetRoots(
+  config: unknown,
+  caller: string,
+  candidate: string,
+): readonly string[] | undefined {
+  if (!(config instanceof RustCargoTargets)) return undefined;
+  const callers = config.targetsByFile.get(caller);
+  const candidates = config.targetsByFile.get(candidate);
+  if (!callers || !candidates) return undefined;
+  return [...callers].filter((root) => candidates.has(root));
+}
+
 /** Undefined means no complete membership proof; never interpret it as disjoint. */
 export function rustFilesShareCargoTarget(
   config: unknown,
   caller: string,
   candidate: string,
 ): boolean | undefined {
-  if (!(config instanceof RustCargoTargets)) return undefined;
-  const callers = config.targetsByFile.get(caller);
-  const candidates = config.targetsByFile.get(candidate);
-  if (!callers || !candidates) return undefined;
-  return [...callers].some((root) => candidates.has(root));
+  const shared = rustCargoSharedTargetRoots(config, caller, candidate);
+  return shared === undefined ? undefined : shared.length > 0;
 }
 
 /**

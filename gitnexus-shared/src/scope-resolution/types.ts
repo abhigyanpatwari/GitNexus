@@ -381,6 +381,9 @@ type ParsedImportSyntax =
       /** False when this statement imports names without publishing them from
        * its file. Absent preserves the historical re-exporting wildcard. */
       readonly reexportsName?: boolean;
+      /** Visibility restriction on this wildcard statement when narrower than
+       * public (e.g. Rust `pub(crate)`, `pub(super)`, `pub(in ...)`, private). */
+      readonly restrictedVisibility?: string;
       /** The wildcard publishes types without creating a runtime dependency. */
       readonly typeOnly?: boolean;
       /** See the same field on the `named` variant. Ruby's `def f; require './m'; end` is

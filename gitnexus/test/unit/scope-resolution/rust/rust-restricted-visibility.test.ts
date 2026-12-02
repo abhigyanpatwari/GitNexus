@@ -3,7 +3,11 @@
  * (`SymbolDefinition.restrictedVisibility`): a glob outside it skips the item.
  */
 import { describe, it, expect } from 'vitest';
-import { emitRustScopeCaptures } from '../../../../src/core/ingestion/languages/rust/index.js';
+import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import {
+  emitRustScopeCaptures,
+  rustVisibilityAdmits,
+} from '../../../../src/core/ingestion/languages/rust/index.js';
 
 const SOURCE = `fn private() {}
 pub fn public() {}
@@ -28,6 +32,14 @@ pub mod supervisor {
         pub(in super::super::supervisor) fn back_to_supervisor() {}
     }
 }
+pub(in crate) fn explicit_crate() {}
+pub(in a::b) fn edition_2015() {}
+#[macro_export]
+macro_rules! exported_macro { () => {}; }
+macro_rules! local_macro { () => {}; }
+pub mod r#type {
+    pub(in super::r#type) fn raw_scoped() {}
+}
 pub struct Widget;
 impl Widget {
     fn method() {}
@@ -47,7 +59,12 @@ describe('Rust restricted visibility', () => {
   it.each([
     ['private', 'self'],
     ['public', undefined],
-    ['crate_wide', undefined],
+    ['crate_wide', 'crate'],
+    ['explicit_crate', 'crate'],
+    ['edition_2015', 'crate::a::b'],
+    ['exported_macro', undefined],
+    ['local_macro', 'self'],
+    ['raw_scoped', 'self::type'],
     ['own', 'self'],
     ['parent', 'super'],
     ['grandparent', 'super::super'],
@@ -68,5 +85,106 @@ describe('Rust restricted visibility', () => {
   ])('%s is visible within %s', (name, expected) => {
     expect(restriction.has(name)).toBe(true);
     expect(restriction.get(name)).toBe(expected);
+  });
+});
+
+describe('Rust visibility admission', () => {
+  const mkScope = (
+    id: ScopeId,
+    filePath: string,
+    parent: ScopeId | null,
+    kind: Scope['kind'],
+    modName?: string,
+  ): Scope => ({
+    id,
+    parent,
+    kind,
+    range: { startLine: 1, startCol: 0, endLine: 50, endCol: 0 },
+    filePath,
+    bindings: new Map(),
+    ownedDefs:
+      modName === undefined
+        ? []
+        : [{ nodeId: `Namespace:${id}`, filePath, type: 'Namespace', qualifiedName: modName }],
+    imports: [],
+    typeBindings: new Map(),
+  });
+
+  const defIn = (filePath: string, restrictedVisibility?: string): SymbolDefinition => ({
+    nodeId: `Function:${filePath}:item`,
+    filePath,
+    type: 'Function',
+    qualifiedName: 'item',
+    ...(restrictedVisibility === undefined ? {} : { restrictedVisibility }),
+  });
+
+  it('enforces inline-module restrictions within the same physical file', () => {
+    const file = 'src/a.rs';
+    const fileScope = 's:file';
+    const innerScope = 's:inner';
+    const childScope = 's:child';
+    const siblingScope = 's:sibling';
+    const rawScope = 's:raw';
+    const parsedFiles: ParsedFile[] = [
+      {
+        filePath: file,
+        moduleScope: fileScope,
+        scopes: [
+          mkScope(fileScope, file, null, 'Module'),
+          mkScope(innerScope, file, fileScope, 'Namespace', 'inner'),
+          mkScope(childScope, file, innerScope, 'Namespace', 'inner.child'),
+          mkScope(siblingScope, file, fileScope, 'Namespace', 'other'),
+          mkScope(rawScope, file, fileScope, 'Namespace', 'r#type'),
+        ],
+        parsedImports: [],
+        localDefs: [],
+        referenceSites: [],
+      },
+    ];
+
+    const hidden = defIn(file, 'self::inner');
+    expect(rustVisibilityAdmits(hidden, file, fileScope, parsedFiles)).toBe(false);
+    expect(rustVisibilityAdmits(hidden, file, siblingScope, parsedFiles)).toBe(false);
+    expect(rustVisibilityAdmits(hidden, file, innerScope, parsedFiles)).toBe(true);
+    expect(rustVisibilityAdmits(hidden, file, childScope, parsedFiles)).toBe(true);
+
+    const rawRestricted = defIn(file, 'self::r#type');
+    expect(rustVisibilityAdmits(rawRestricted, file, rawScope, parsedFiles)).toBe(true);
+    expect(rustVisibilityAdmits(rawRestricted, file, siblingScope, parsedFiles)).toBe(false);
+  });
+
+  it('enforces pub(crate) and Rust 2015 crate::... boundaries', () => {
+    const crateItem = defIn('crates/a/src/m.rs', 'crate');
+    expect(rustVisibilityAdmits(crateItem, 'crates/a/src/lib.rs')).toBe(true);
+    expect(rustVisibilityAdmits(crateItem, 'crates/b/src/lib.rs')).toBe(false);
+
+    const subItem = defIn('src/a/b/c.rs', 'crate::a::b');
+    expect(rustVisibilityAdmits(subItem, 'src/a/b/peer.rs')).toBe(true);
+    expect(rustVisibilityAdmits(subItem, 'src/a/other.rs')).toBe(false);
+
+    // `pub(in crate::inner)` declared inside crate root `src/lib.rs`:
+    // `mod inner` inside `src/lib.rs` is admitted; `mod other` in `src/lib.rs` is denied.
+    const lib = 'src/lib.rs';
+    const libScope = 's:lib';
+    const libInnerScope = 's:lib:inner';
+    const libOtherScope = 's:lib:other';
+    const libParsed: ParsedFile[] = [
+      {
+        filePath: lib,
+        moduleScope: libScope,
+        scopes: [
+          mkScope(libScope, lib, null, 'Module'),
+          mkScope(libInnerScope, lib, libScope, 'Namespace', 'inner'),
+          mkScope(libOtherScope, lib, libScope, 'Namespace', 'other'),
+        ],
+        parsedImports: [],
+        localDefs: [],
+        referenceSites: [],
+      },
+    ];
+    const crateInlineItem = defIn(lib, 'crate::inner');
+    expect(rustVisibilityAdmits(crateInlineItem, lib, libInnerScope, libParsed)).toBe(true);
+    expect(rustVisibilityAdmits(crateInlineItem, lib, libOtherScope, libParsed)).toBe(false);
+    expect(rustVisibilityAdmits(crateInlineItem, lib, libScope, libParsed)).toBe(false);
   });
 });

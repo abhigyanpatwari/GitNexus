@@ -68,14 +68,35 @@ describe('Cargo manifest target metadata', () => {
     const imports = emitRustScopeCaptures(`use ${keyword}::*;`, 'fixture.rs')
       .map(interpretRustImport)
       .filter((entry) => entry !== null);
-    expect(imports).toEqual([{ kind: 'wildcard', targetRaw: keyword, reexportsName: false }]);
+    expect(imports).toEqual([
+      { kind: 'wildcard', targetRaw: keyword, reexportsName: false, restrictedVisibility: 'self' },
+    ]);
   });
 
   it.each([
     ['pub use m::*;', [{ kind: 'wildcard', targetRaw: 'm' }]],
-    ['pub(crate) use m::*;', [{ kind: 'wildcard', targetRaw: 'm', reexportsName: false }]],
-    ['use m::*;', [{ kind: 'wildcard', targetRaw: 'm', reexportsName: false }]],
-  ])('only an unrestricted `pub` glob republishes its names: %s', (src, expected) => {
+    ['pub(crate) use m::*;', [{ kind: 'wildcard', targetRaw: 'm', restrictedVisibility: 'crate' }]],
+    ['pub(in crate) use m::*;', [{ kind: 'wildcard', targetRaw: 'm', restrictedVisibility: 'crate' }]],
+    [
+      'pub(super) use m::*;',
+      [{ kind: 'wildcard', targetRaw: 'm', reexportsName: false, restrictedVisibility: 'super' }],
+    ],
+    [
+      'pub(in a::b) use m::*;',
+      [
+        {
+          kind: 'wildcard',
+          targetRaw: 'm',
+          reexportsName: false,
+          restrictedVisibility: 'crate::a::b',
+        },
+      ],
+    ],
+    [
+      'use m::*;',
+      [{ kind: 'wildcard', targetRaw: 'm', reexportsName: false, restrictedVisibility: 'self' }],
+    ],
+  ])('glob visibility & re-export interpretation: %s', (src, expected) => {
     const imports = emitRustScopeCaptures(src, 'fixture.rs')
       .map(interpretRustImport)
       .filter((entry) => entry !== null);

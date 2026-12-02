@@ -1,5 +1,6 @@
 import type {
   CaptureMatch,
+  ParsedFile,
   ParsedImport,
   Scope,
   ScopeId,
@@ -7,6 +8,8 @@ import type {
   SymbolDefinition,
   TypeRef,
 } from 'gitnexus-shared';
+import { rustCargoSharedTargetRoots, rustFilesShareCargoTarget } from './cargo-targets.js';
+import { canonicalRustIdent } from './visibility.js';
 
 const RUST_TYPE_NAMESPACE: ReadonlySet<string> = new Set([
   'Namespace',
@@ -17,48 +20,186 @@ const RUST_TYPE_NAMESPACE: ReadonlySet<string> = new Set([
 const TYPE: readonly string[] = ['type'];
 const VALUE: readonly string[] = ['value'];
 const MACRO: readonly string[] = ['macro'];
-// A unit or tuple struct also names its constructor. The def does not say which
-// shape it has, so a struct claims both, and a braced one may refuse a homonym
-// fn another glob supplies: an edge lost, never a wrong one.
+// A unit or tuple struct also names its constructor; a braced struct or union
+// sets `typeNamespaceOnly: true` and occupies only the type namespace.
 const TYPE_AND_VALUE: readonly string[] = ['type', 'value'];
 const INVISIBLE: readonly string[] = [];
 
+const scopeModuleCache = new WeakMap<readonly ParsedFile[], ReadonlyMap<ScopeId, string>>();
+
+function modulePathForScope(
+  scopeId: ScopeId | undefined,
+  parsedFiles: readonly ParsedFile[] | undefined,
+): string {
+  if (scopeId === undefined || parsedFiles === undefined) return '';
+  let byScope = scopeModuleCache.get(parsedFiles);
+  if (byScope === undefined) {
+    const scopes = new Map<ScopeId, Scope>();
+    for (const file of parsedFiles) {
+      for (const scope of file.scopes) scopes.set(scope.id, scope);
+    }
+    const built = new Map<ScopeId, string>();
+    const compute = (id: ScopeId): string => {
+      const cached = built.get(id);
+      if (cached !== undefined) return cached;
+      const scope = scopes.get(id);
+      if (scope === undefined) return '';
+      const parent = scope.parent === null ? '' : compute(scope.parent);
+      const ownRaw =
+        scope.kind === 'Namespace'
+          ? scope.ownedDefs
+              .find((def) => def.type === 'Namespace')
+              ?.qualifiedName?.split('.')
+              .pop()
+          : undefined;
+      const own = ownRaw === undefined ? undefined : canonicalRustIdent(ownRaw);
+      const path = [parent, own].filter(Boolean).join('::');
+      built.set(id, path);
+      return path;
+    };
+    for (const id of scopes.keys()) compute(id);
+    scopeModuleCache.set(parsedFiles, (byScope = built));
+  }
+  return byScope.get(scopeId) ?? '';
+}
+
 /**
  * The namespaces an item's name occupies for a glob in `importingFile`: a
- * `mod x` (types), a `fn x` (values) and a `macro_rules! x` (macros) of one
- * name coexist, so two globs supplying them do not collide (E0659 needs one
- * namespace). A glob skips an item whose visibility leaves the importer out,
- * so such an item claims none: it is not imported and cannot make a name
- * ambiguous.
+ * `mod x` / braced `struct x {}` (types), a `fn x` (values), and a
+ * `macro_rules! x` (macros) of one name coexist, so two globs supplying them
+ * do not collide (E0659 needs one namespace). A unit/tuple struct claims both
+ * type and value. A glob skips an item whose visibility leaves the importer out.
  */
 export function rustWildcardCollisionNamespaces(
   def: SymbolDefinition,
   importingFile: string,
+  importingScope?: ScopeId,
+  parsedFiles?: readonly ParsedFile[],
+  resolutionConfig?: unknown,
 ): readonly string[] {
-  if (!rustVisibilityAdmits(def, importingFile)) return INVISIBLE;
-  if (def.type === 'Struct') return TYPE_AND_VALUE;
+  if (!rustVisibilityAdmits(def, importingFile, importingScope, parsedFiles, resolutionConfig)) {
+    return INVISIBLE;
+  }
+  if (def.type === 'Struct') return def.typeNamespaceOnly === true ? TYPE : TYPE_AND_VALUE;
   if (RUST_TYPE_NAMESPACE.has(def.type)) return TYPE;
   return def.type === 'Macro' ? MACRO : VALUE;
 }
 
 /**
- * Is `file` inside the module `def`'s visibility reaches
- * (`SymbolDefinition.restrictedVisibility`), by the file layout? A `mod.rs`,
- * `lib.rs`, `main.rs` or `build.rs` holds its directory's modules, `a.rs`
- * those under `a/`, and a crate root at the repository root every file. The
- * declaring file itself is inside, inline modules included. `#[path]` and a
- * crate root elsewhere read as outside.
+ * True when `(importingFile, importingScope)` sits inside the module `def`'s
+ * `restrictedVisibility` reaches. Supports `'crate'`, `'crate::...'`,
+ * `'self'`, `'self::...'`, and `'super::...'`, using Cargo target roots when
+ * available and layout heuristics otherwise.
  */
-function rustVisibilityAdmits(def: SymbolDefinition, file: string): boolean {
+export function rustVisibilityAdmits(
+  def: SymbolDefinition,
+  importingFile: string,
+  importingScope?: ScopeId,
+  parsedFiles?: readonly ParsedFile[],
+  resolutionConfig?: unknown,
+): boolean {
   const restriction = def.restrictedVisibility;
-  if (restriction === undefined || file === def.filePath) return true;
-  const [head, ...rest] = restriction.split('::');
-  let dir = head === 'crate' ? rustCrateDir(def.filePath) : rustModuleDir(def.filePath);
-  for (const segment of head === 'crate' ? rest : [head!, ...rest]) {
-    if (segment === 'super') dir = dir.slice(0, dir.lastIndexOf('/', dir.length - 2) + 1);
-    else if (segment !== 'self') dir += `${segment}/`;
+  if (restriction === undefined) return true;
+
+  const importingModule = modulePathForScope(importingScope, parsedFiles);
+  const sharedRoots = rustCargoSharedTargetRoots(resolutionConfig, def.filePath, importingFile);
+  if (restriction === 'crate') {
+    if (sharedRoots !== undefined) return sharedRoots.length > 0;
+    return rustCrateDir(importingFile) === rustCrateDir(def.filePath);
   }
-  return file.startsWith(dir) || (dir !== '' && file === `${dir.slice(0, -1)}.rs`);
+
+  const parts = restriction.split('::').filter(Boolean).map(canonicalRustIdent);
+  const head = parts[0];
+  if (head === 'crate') {
+    const rest = parts.slice(1);
+    let crateDirs: readonly string[];
+    if (sharedRoots !== undefined) {
+      if (sharedRoots.length === 0) return false;
+      crateDirs = [...new Set(sharedRoots.map(rustModuleDir))];
+    } else {
+      const defCrate = rustCrateDir(def.filePath);
+      if (defCrate !== rustCrateDir(importingFile)) return false;
+      crateDirs = [defCrate];
+    }
+    return crateDirs.some((crateDir) =>
+      moduleSubtreeAdmits(crateDir, rest, importingFile, importingModule, crateDir),
+    );
+  }
+
+  if (sharedRoots !== undefined && sharedRoots.length === 0) return false;
+
+  const baseDir = rustModuleDir(def.filePath);
+  if (head === 'self') {
+    const inlineSegments = parts.slice(1);
+    if (inlineSegments.length === 0) {
+      if (importingFile === def.filePath) return true;
+      if (sharedRoots === undefined && baseDir === '' && rustCrateDir(importingFile) !== '') {
+        return false;
+      }
+      return baseDir === '' || importingFile.startsWith(baseDir);
+    }
+    const inlineTarget = inlineSegments.join('::');
+    if (importingFile === def.filePath) {
+      return (
+        importingModule === inlineTarget || importingModule.startsWith(`${inlineTarget}::`)
+      );
+    }
+    return moduleSubtreeAdmits(
+      baseDir,
+      inlineSegments,
+      importingFile,
+      importingModule,
+      rustCrateDir(def.filePath),
+    );
+  }
+
+  if (head === 'super') {
+    let ups = 0;
+    while (parts[ups] === 'super') ups++;
+    const tail = parts.slice(ups);
+    const floorDirs =
+      sharedRoots !== undefined && sharedRoots.length > 0
+        ? sharedRoots.map(rustModuleDir)
+        : [rustCrateDir(def.filePath)];
+    const minLen = Math.min(...floorDirs.map((d) => d.length));
+    let dir = baseDir;
+    for (let i = 0; i < ups; i++) {
+      if (dir.length <= minLen) break;
+      dir = dir.slice(0, dir.lastIndexOf('/', dir.length - 2) + 1);
+    }
+    return moduleSubtreeAdmits(dir, tail, importingFile, importingModule, floorDirs[0] ?? '');
+  }
+
+  return false;
+}
+
+function moduleSubtreeAdmits(
+  baseDir: string,
+  segments: readonly string[],
+  importingFile: string,
+  importingModule: string,
+  crateDir: string,
+): boolean {
+  if (segments.length === 0) {
+    if (baseDir === '') return rustCrateDir(importingFile) === crateDir;
+    return (
+      importingFile.startsWith(baseDir) ||
+      importingFile === `${baseDir.slice(0, -1)}.rs`
+    );
+  }
+  const targetDir = `${baseDir}${segments.join('/')}/`;
+  const targetFile = `${targetDir.slice(0, -1)}.rs`;
+  if (importingFile.startsWith(targetDir) || importingFile === targetFile) {
+    return true;
+  }
+  for (let i = 0; i < segments.length; i++) {
+    const prefixDir = i === 0 ? baseDir : `${baseDir}${segments.slice(0, i).join('/')}/`;
+    if (rustModuleDir(importingFile) === prefixDir) {
+      const restInline = segments.slice(i).join('::');
+      return importingModule === restInline || importingModule.startsWith(`${restInline}::`);
+    }
+  }
+  return false;
 }
 
 /** The directory holding the files of `moduleFile`'s child modules. */

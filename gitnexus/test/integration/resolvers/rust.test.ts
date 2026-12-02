@@ -3793,3 +3793,275 @@ describe('Rust module-qualified factory result types (#3498 follow-up)', () => {
     expect(dropped).toEqual(['44:call:m', '44:read:m', '48:call:m', '48:read:m']);
   });
 });
+
+// ---------------------------------------------------------------------------
+// #4391 — follow-ups to Rust glob imports and `pub use` re-exports (#821)
+//
+// Uniform Paths note: `src/text/mod.rs` (`pub mod case; pub use case::*;`) in
+// the #821 fixture above sits in a Rust 2021 package (`edition = "2021"`). Note
+// `rustc` was not available in this environment to compile-check directly,
+// though Uniform Paths resolves unambiguous relative paths in `use` from both
+// external crates and items in scope.
+// ---------------------------------------------------------------------------
+
+describe.each([
+  ['with Cargo metadata', true],
+  ['from the file layout alone', false],
+])('Rust glob & pub use follow-ups (#4391) %s', (_label, withCargo) => {
+  const result = useFixture(`rust-glob-followups-4391-${withCargo ? 'cargo' : 'layout'}`, {
+    ...(withCargo
+      ? { 'Cargo.toml': '[package]\nname = "followups"\nversion = "0.1.0"\nedition = "2021"\n' }
+      : {}),
+    'build.rs': 'mod build_helper;\nuse self::build_helper::*;\nfn build_entry() -> u32 { build_help() }\n',
+    'build_helper.rs': 'pub fn build_help() -> u32 { 1 }\n',
+    'src/lib.rs': `pub mod barrel_crate;
+pub mod barrel_priv;
+pub mod braced;
+pub mod tuple_s;
+pub mod shape_barrel;
+pub mod export_src;
+pub mod host_shadow;
+pub mod same_file_vis;
+pub mod raw_ident;
+pub mod hom;
+pub mod decoy_4391;
+pub mod consumers;
+`,
+    'src/barrel_crate/mod.rs': 'pub mod inner;\npub(crate) use inner::*;\n',
+    'src/barrel_crate/inner.rs': 'pub fn crate_glob_fn() -> u32 { 1 }\n',
+    'src/barrel_priv/mod.rs': 'pub mod inner;\nuse inner::*;\n',
+    'src/barrel_priv/inner.rs': 'pub fn priv_glob_fn() -> u32 { 2 }\n',
+    'src/braced/mod.rs': 'pub mod t;\npub mod v;\n',
+    'src/braced/t.rs': 'pub struct Boxed { pub v: u32 }\n',
+    'src/braced/v.rs': '#[allow(non_snake_case)]\npub fn Boxed(v: u32) -> u32 { v }\n',
+    'src/tuple_s/mod.rs': 'pub mod t;\npub mod v;\n',
+    'src/tuple_s/t.rs':
+      'pub struct Meters(pub u32);\nimpl Meters {\n    pub fn val(&self) -> u32 { self.0 }\n}\n',
+    'src/tuple_s/v.rs': '#[allow(non_snake_case)]\npub fn Meters(v: u32) -> u32 { v }\n',
+    'src/shape_barrel.rs': `pub use crate::braced::t::*;
+pub use crate::braced::v::*;
+pub use crate::tuple_s::t::*;
+pub use crate::tuple_s::v::*;
+`,
+    'src/export_src.rs': 'pub fn shadowed_export() -> u32 { 10 }\n',
+    'src/host_shadow.rs': `pub use crate::export_src::shadowed_export;
+mod inner {
+    fn shadowed_export() -> u32 { 99 }
+}
+`,
+    'src/same_file_vis.rs': `pub(in self::target_mod) fn restricted_top() -> u32 { 1 }
+pub mod target_mod {
+    use super::*;
+    pub fn same_file_admitted() -> u32 { restricted_top() }
+}
+pub mod other_mod {
+    use super::*;
+    use crate::decoy_4391::*;
+    pub fn same_file_no_false_collision() -> u32 { restricted_top() }
+}
+`,
+    'src/raw_ident.rs': `pub(in self::r#type) fn raw_fn() -> u32 { 7 }
+pub mod r#type {
+    use super::*;
+    pub fn inside_raw_mod() -> u32 { raw_fn() }
+}
+pub mod raw_outside {
+    use super::*;
+    use crate::decoy_4391::*;
+    pub fn outside_raw_mod() -> u32 { raw_fn() }
+}
+`,
+    'src/hom/mod.rs': `pub mod gear;
+pub mod child;
+pub fn gear() -> u32 { 1 }
+pub fn via_self_homonym() -> u32 {
+    use self::gear;
+    gear() + gear::cog()
+}
+`,
+    'src/hom/gear.rs': 'pub fn cog() -> u32 { 2 }\n',
+    'src/hom/child.rs': `pub fn via_super_homonym() -> u32 {
+    use super::gear;
+    gear() + gear::cog()
+}
+`,
+    'src/decoy_4391.rs': `pub fn crate_glob_fn() -> u32 { 90 }
+pub fn priv_glob_fn() -> u32 { 91 }
+pub fn shadowed_export() -> u32 { 92 }
+pub fn restricted_top() -> u32 { 93 }
+pub fn raw_fn() -> u32 { 96 }
+pub fn Boxed(v: u32) -> u32 { v }
+pub fn Meters(v: u32) -> u32 { v }
+pub fn build_help() -> u32 { 94 }
+`,
+    'src/consumers.rs': `pub mod pub_crate_star {
+    use crate::barrel_crate::*;
+    pub fn via_pub_crate_glob_star() -> u32 { crate_glob_fn() }
+}
+pub mod pub_crate_named {
+    use crate::barrel_crate::crate_glob_fn;
+    pub fn via_pub_crate_named() -> u32 { crate_glob_fn() }
+}
+pub mod priv_named_sib {
+    use crate::barrel_priv::priv_glob_fn;
+    pub fn via_priv_named_sibling() -> u32 { priv_glob_fn() }
+}
+pub mod braced_glob {
+    use crate::shape_barrel::*;
+    pub fn via_braced_fn() -> u32 { Boxed(1) }
+}
+pub mod tuple_glob {
+    use crate::shape_barrel::*;
+    pub fn via_tuple_collide(m: Meters) -> u32 { m.val() + Meters(1) }
+}
+pub mod shadowed_glob {
+    use crate::host_shadow::*;
+    pub fn via_shadowed_export() -> u32 { shadowed_export() }
+}
+`,
+  });
+
+  const importBoundCalls = (source: string) =>
+    getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === source && c.rel.reason !== 'global-name-fallback')
+      .map((c) => `${c.targetFilePath}:${c.target}`)
+      .sort();
+
+  it('resolves same-crate pub(crate) use * for both glob and named importers', () => {
+    expect(importBoundCalls('via_pub_crate_glob_star')).toEqual([
+      'src/barrel_crate/inner.rs:crate_glob_fn',
+    ]);
+    expect(importBoundCalls('via_pub_crate_named')).toEqual([
+      'src/barrel_crate/inner.rs:crate_glob_fn',
+    ]);
+  });
+
+  it('does not leak private use * to sibling named imports', () => {
+    expect(importBoundCalls('via_priv_named_sibling')).toEqual([]);
+  });
+
+  it('does not count braced structs in the value namespace for glob collisions', () => {
+    expect(importBoundCalls('via_braced_fn')).toEqual(['src/braced/v.rs:Boxed']);
+  });
+
+  it('still refuses colliding tuple-struct value ctors while retaining the type namespace', () => {
+    expect(importBoundCalls('via_tuple_collide')).toEqual(['src/tuple_s/t.rs:val']);
+  });
+
+  it('keeps root-level pub use when a nested inline module defines the same name', () => {
+    expect(importBoundCalls('via_shadowed_export')).toEqual([
+      'src/export_src.rs:shadowed_export',
+    ]);
+  });
+
+  it('enforces inline-module restricted visibility within the same physical file', () => {
+    expect(importBoundCalls('same_file_admitted')).toEqual(['src/same_file_vis.rs:restricted_top']);
+    expect(importBoundCalls('same_file_no_false_collision')).toEqual([
+      'src/decoy_4391.rs:restricted_top',
+    ]);
+  });
+
+  it('canonicalizes raw r# identifiers in inline module visibility paths', () => {
+    expect(importBoundCalls('inside_raw_mod')).toEqual(['src/raw_ident.rs:raw_fn']);
+    expect(importBoundCalls('outside_raw_mod')).toEqual(['src/decoy_4391.rs:raw_fn']);
+  });
+
+  it('binds both module and value for single-segment self/super homonym imports', () => {
+    expect(importBoundCalls('via_self_homonym')).toEqual([
+      'src/hom/gear.rs:cog',
+      'src/hom/mod.rs:gear',
+    ]);
+    expect(importBoundCalls('via_super_homonym')).toEqual([
+      'src/hom/gear.rs:cog',
+      'src/hom/mod.rs:gear',
+    ]);
+  });
+
+  it('resolves build.rs relative modules as a layout crate root', () => {
+    expect(importBoundCalls('build_entry')).toEqual(['build_helper.rs:build_help']);
+  });
+});
+
+describe('Rust cross-crate visibility, 2015 pub(in ...), custom root & #[macro_export] (#4391)', () => {
+  const result = useFixture('rust-workspace-vis-4391', {
+    'Cargo.toml': '[workspace]\nmembers = ["crates/a", "crates/b", "crates/c"]\n',
+    'crates/a/Cargo.toml': '[package]\nname = "a"\nversion = "0.1.0"\n\n[lib]\npath = "pkg/custom/lib.rs"\n',
+    'crates/a/pkg/custom/lib.rs': `pub mod inner;
+pub mod vis_a;
+pub(crate) use inner::*;
+pub(crate) fn secret_item() -> u32 { 1 }
+pub fn ok_item() -> u32 { 2 }
+pub(crate) fn cross_dup() -> u32 { 3 }
+#[macro_export]
+macro_rules! exported_mac {
+    () => { 42 };
+}
+pub fn self_crate_caller() -> u32 {
+    secret_item() + crate_only_glob_fn()
+}
+`,
+    'crates/a/pkg/custom/inner.rs': 'pub fn crate_only_glob_fn() -> u32 { 10 }\n',
+    'crates/a/pkg/custom/vis_a.rs': `pub mod b;
+pub mod peer_a;
+`,
+    'crates/a/pkg/custom/vis_a/b.rs': `pub mod c;
+pub mod peer_b;
+`,
+    'crates/a/pkg/custom/vis_a/b/c.rs': `pub(in vis_a::b) fn scoped_2015() -> u32 { 20 }
+pub(in crate::vis_a) fn custom_root_crate_in() -> u32 { 21 }
+`,
+    'crates/a/pkg/custom/vis_a/b/peer_b.rs': `use super::c::*;
+pub fn in_b_caller() -> u32 { scoped_2015() + custom_root_crate_in() }
+`,
+    'crates/a/pkg/custom/vis_a/peer_a.rs': `use vis_a::b::c::*;
+pub fn in_a_caller() -> u32 { custom_root_crate_in() + scoped_2015() }
+`,
+    'crates/b/Cargo.toml':
+      '[package]\nname = "b"\nversion = "0.1.0"\nedition = "2021"\n\n[dependencies]\na = { path = "../a" }\nc = { path = "../c" }\n',
+    'crates/b/src/lib.rs': `use a::*;
+use c::*;
+use a::crate_only_glob_fn;
+use a::exported_mac;
+pub fn cross_crate_caller() -> u32 {
+    ok_item() + secret_item() + crate_only_glob_fn() + cross_dup()
+}
+`,
+    'crates/c/Cargo.toml': '[package]\nname = "c"\nversion = "0.1.0"\nedition = "2021"\n',
+    'crates/c/src/lib.rs': 'pub fn cross_dup() -> u32 { 30 }\n',
+  });
+
+  const importBoundCalls = (source: string) =>
+    getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === source && c.rel.reason !== 'global-name-fallback')
+      .map((c) => `${c.targetFilePath}:${c.target}`)
+      .sort();
+
+  it('refuses cross-crate pub(crate) items and globs without causing false collisions', () => {
+    expect(importBoundCalls('self_crate_caller')).toEqual([
+      'crates/a/pkg/custom/inner.rs:crate_only_glob_fn',
+      'crates/a/pkg/custom/lib.rs:secret_item',
+    ]);
+    expect(importBoundCalls('cross_crate_caller')).toEqual([
+      'crates/a/pkg/custom/lib.rs:ok_item',
+      'crates/c/src/lib.rs:cross_dup',
+    ]);
+  });
+
+  it('resolves Rust 2015 pub(in ...) and pub(in crate::...) against custom non-src [lib] path', () => {
+    expect(importBoundCalls('in_b_caller')).toEqual([
+      'crates/a/pkg/custom/vis_a/b/c.rs:custom_root_crate_in',
+      'crates/a/pkg/custom/vis_a/b/c.rs:scoped_2015',
+    ]);
+    expect(importBoundCalls('in_a_caller')).toEqual([
+      'crates/a/pkg/custom/vis_a/b/c.rs:custom_root_crate_in',
+    ]);
+  });
+
+  it('treats #[macro_export] macro_rules! as unrestricted across crates', () => {
+    const imports = getRelationships(result(), 'IMPORTS')
+      .filter((r) => r.sourceFilePath === 'crates/b/src/lib.rs')
+      .map((r) => r.targetFilePath);
+    expect(imports).toContain('crates/a/pkg/custom/lib.rs');
+    expect(getNodesByLabel(result(), 'Macro')).toContain('exported_mac');
+  });
+});

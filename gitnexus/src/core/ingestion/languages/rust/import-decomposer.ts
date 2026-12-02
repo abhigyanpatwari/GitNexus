@@ -1,6 +1,7 @@
 import type { CaptureMatch } from 'gitnexus-shared';
 import { syntheticCapture } from '../../utils/ast-helpers.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import { rustInlineModulePath, rustVisibilityRestriction } from './visibility.js';
 
 /**
  * Decompose a Rust `use_declaration` into individual import captures.
@@ -10,21 +11,11 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 export function splitRustUseDeclaration(node: SyntaxNode): CaptureMatch[] {
   if (node.type !== 'use_declaration') return [];
 
-  const isReexport = hasUnrestrictedPub(node);
+  const restriction = rustVisibilityRestriction(node, rustInlineModulePath(node) ?? []);
   const argument = getUseArgument(node);
   if (argument === null) return [];
 
-  return decomposeUseArgument(argument, '', isReexport, node);
-}
-
-function hasUnrestrictedPub(node: SyntaxNode): boolean {
-  for (let i = 0; i < node.childCount; i++) {
-    const child = node.child(i);
-    // `pub(crate)` / `pub(super)` / `pub(in …)` / `crate` are not the crate's
-    // public surface, so they must not walk as `pub use` re-export evidence.
-    if (child?.type === 'visibility_modifier' && child.text === 'pub') return true;
-  }
-  return false;
+  return decomposeUseArgument(argument, '', restriction, node);
 }
 
 function getUseArgument(node: SyntaxNode): SyntaxNode | null {
@@ -48,9 +39,10 @@ function getUseArgument(node: SyntaxNode): SyntaxNode | null {
 function decomposeUseArgument(
   node: SyntaxNode,
   prefixPath: string,
-  isReexport: boolean,
+  restriction: string | null,
   anchor: SyntaxNode,
 ): CaptureMatch[] {
+  const isReexport = restriction === null;
   switch (node.type) {
     case 'scoped_identifier': {
       const path = buildScopedPath(node);
@@ -73,15 +65,15 @@ function decomposeUseArgument(
       const pathStr = pathNode ? buildNodePath(pathNode) : '';
       const fullPrefix = joinPaths(prefixPath, pathStr);
       if (listNode === null) return [];
-      return decomposeUseList(listNode, fullPrefix, isReexport, anchor);
+      return decomposeUseList(listNode, fullPrefix, restriction, anchor);
     }
 
     case 'use_list': {
-      return decomposeUseList(node, prefixPath, isReexport, anchor);
+      return decomposeUseList(node, prefixPath, restriction, anchor);
     }
 
     case 'use_wildcard':
-      return [wildcardImportCapture(node, prefixPath, isReexport, anchor)];
+      return [wildcardImportCapture(node, prefixPath, restriction, anchor)];
 
     case 'use_as_clause': {
       const pathChild = node.childForFieldName('path');
@@ -121,13 +113,14 @@ function decomposeUseArgument(
 }
 
 /**
- * Kind stays `wildcard` for every glob (several readers match on it); only
- * `pub use …::*` republishes its names, so that fact rides beside it.
+ * Kind stays `wildcard` for every glob (several readers match on it); `pub use`
+ * carries `@import.reexport: 'pub'` while `pub(crate)`, `pub(super)`,
+ * `pub(in …)` and private globs carry `@import.restricted-visibility`.
  */
 function wildcardImportCapture(
   node: SyntaxNode,
   prefixPath: string,
-  isReexport: boolean,
+  restriction: string | null,
   anchor: SyntaxNode,
 ): CaptureMatch {
   const capture = makeImportCapture(
@@ -137,14 +130,23 @@ function wildcardImportCapture(
     '*',
     undefined,
   );
-  if (!isReexport) return capture;
-  return { ...capture, '@import.reexport': syntheticCapture('@import.reexport', anchor, 'pub') };
+  if (restriction === null) {
+    return { ...capture, '@import.reexport': syntheticCapture('@import.reexport', anchor, 'pub') };
+  }
+  return {
+    ...capture,
+    '@import.restricted-visibility': syntheticCapture(
+      '@import.restricted-visibility',
+      anchor,
+      restriction,
+    ),
+  };
 }
 
 function decomposeUseList(
   listNode: SyntaxNode,
   prefix: string,
-  isReexport: boolean,
+  restriction: string | null,
   anchor: SyntaxNode,
 ): CaptureMatch[] {
   const out: CaptureMatch[] = [];
@@ -158,7 +160,7 @@ function decomposeUseList(
       const name = segments[segments.length - 1] ?? 'self';
       out.push(makeImportCapture(anchor, 'namespace', prefix, name, undefined));
     } else {
-      out.push(...decomposeUseArgument(child, prefix, isReexport, anchor));
+      out.push(...decomposeUseArgument(child, prefix, restriction, anchor));
     }
   }
   return out;

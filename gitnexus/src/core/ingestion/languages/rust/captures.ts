@@ -16,6 +16,7 @@ import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { collectRustNameClaims } from './lexical-bindings.js';
+import { rustInlineModulePath, rustVisibilityRestriction } from './visibility.js';
 
 const RUST_CALLABLE_CAPTURE_OPTIONS = {
   functionNodeTypes: new Set(['function_item', 'closure_expression']),
@@ -55,55 +56,6 @@ function rustRestrictedItem(
     return restriction === null ? null : { node, restriction };
   }
   return null;
-}
-
-/** The inline modules (`mod a { mod b { … } }`) an item sits in; null if no module item. */
-function rustInlineModulePath(node: SyntaxNode): readonly string[] | null {
-  const parent = node.parent;
-  if (parent?.type === 'source_file') return [];
-  const module = parent?.type === 'declaration_list' ? parent.parent : null;
-  if (module?.type !== 'mod_item') return null;
-  const outer = rustInlineModulePath(module);
-  const name = module.childForFieldName('name')?.text;
-  return outer === null || name === undefined ? null : [...outer, name];
-}
-
-/**
- * `self`, `self::m…`, `super…` or `crate::…`: the module an item's visibility
- * reaches, relative to its file's module. Null where it reaches the crate.
- */
-function rustVisibilityRestriction(item: SyntaxNode, inline: readonly string[]): string | null {
-  const modifier = item.namedChildren.find((child) => child.type === 'visibility_modifier');
-  const written = modifier?.text.replaceAll(/\s+/g, '');
-  if (written === undefined || written === 'pub(self)') return relativeModule(['self'], inline);
-  if (written === 'pub(super)') return relativeModule(['super'], inline);
-  const path = written.startsWith('pub(in') ? written.slice('pub(in'.length, -1) : '';
-  if (path.startsWith('crate::')) return path;
-  const segments = path.split('::');
-  // `pub`, `pub(crate)`, `pub(in crate)`; a 2015 crate-relative path is not read.
-  return segments[0] === 'self' || segments[0] === 'super'
-    ? relativeModule(segments, inline)
-    : null;
-}
-
-/**
- * The module a `self`/`super` path names from inside the inline modules
- * `inline`, relative to the file's module. A path names an ancestor
- * (`pub(in super::super::m)`), so a name after `super` leads back down.
- */
-function relativeModule(path: readonly string[], inline: readonly string[]): string {
-  const module = [...inline];
-  let ups = 0;
-  for (const segment of path) {
-    if (segment === 'super') {
-      if (module.pop() === undefined) ups++;
-    } else if (segment !== 'self') {
-      if (ups > 0) ups--;
-      else module.push(segment);
-    }
-  }
-  if (ups > 0) return Array.from({ length: ups }, () => 'super').join('::');
-  return ['self', ...module].join('::');
 }
 
 export function emitRustScopeCaptures(
@@ -172,6 +124,20 @@ export function emitRustScopeCaptures(
         '@declaration.restricted-visibility',
         restricted.node,
         restricted.restriction,
+      );
+    }
+
+    const structNode = nodeMap['@declaration.struct'];
+    if (
+      structNode !== undefined &&
+      (structNode.type === 'union_item' ||
+        (structNode.type === 'struct_item' &&
+          structNode.childForFieldName('body')?.type === 'field_declaration_list'))
+    ) {
+      grouped['@declaration.type-namespace-only'] = syntheticCapture(
+        '@declaration.type-namespace-only',
+        structNode,
+        'true',
       );
     }
 

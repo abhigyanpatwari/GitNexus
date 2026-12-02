@@ -1088,6 +1088,9 @@ export interface ScopeResolver {
   readonly wildcardCollisionNamespaces?: (
     def: SymbolDefinition,
     importingFile: string,
+    importingScope?: ScopeId,
+    parsedFiles?: readonly ParsedFile[],
+    resolutionConfig?: unknown,
   ) => readonly string[];
 
   /**

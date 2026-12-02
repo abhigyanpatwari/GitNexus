@@ -34,6 +34,7 @@ const NON_EXPANDING_ATTRIBUTES = new Set([
   'non_exhaustive',
   'must_use',
   'deprecated',
+  'macro_export',
   'no_std',
   'no_main',
   'feature',
