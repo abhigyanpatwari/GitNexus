@@ -104,4 +104,38 @@ describe('Python `-> Self` return bindings', () => {
       );
     },
   );
+
+  // A function fixes its local names when it is compiled: a `Self` it binds
+  // only after a nested class is unbound at that class's `def` (NameError), so
+  // the module's typing `Self` is not read. A module or class body looks the
+  // name up as it runs, so a binding there after the `def` is not seen.
+  const nested = (before: string, after: string) =>
+    `from typing import Self\n\ndef outer():\n${before}    class Factory:\n        def make(self) -> Self:\n            return self\n${after}`;
+
+  it.each([
+    ['binds `Self` after the class', '', '    Self = Other\n', false],
+    [
+      'imports typing `Self` before the class and rebinds it after',
+      '    from typing import Self\n',
+      '    Self = Other\n',
+      true,
+    ],
+    ['does not bind `Self`', '', '    pass\n', true],
+  ])(
+    'reads typing Self in a class nested in a function that %s',
+    (_label, before, after, relative) => {
+      expect(makeReturn(nested(before, after))).toEqual(
+        relative
+          ? { rawName: 'Factory', receiverRelative: true }
+          : { rawName: 'Self', receiverRelative: undefined },
+      );
+    },
+  );
+
+  it('reads typing Self past a class-body binding after the def', () => {
+    expect(makeReturn(`from typing import Self\n${factory('Self')}    Self = Other\n`)).toEqual({
+      rawName: 'Factory',
+      receiverRelative: true,
+    });
+  });
 });

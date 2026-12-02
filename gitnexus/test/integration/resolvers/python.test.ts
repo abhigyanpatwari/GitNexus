@@ -5510,6 +5510,50 @@ class Factory:
 def use_spaced_control():
     Factory().make().done()
 `,
+      'nested.py': `from typing import Self
+
+
+class Other:
+    def marker(self) -> bool:
+        return True
+
+
+def rebinds():
+    class RBase:
+        def copy(self) -> Self:
+            return self
+
+        def marker(self) -> bool:
+            return True
+
+    class RChild(RBase):
+        def marker(self) -> bool:
+            return False
+
+    def use_nested_rebound():
+        RChild().copy().marker()
+
+    Self = Other
+    return use_nested_rebound
+
+
+def keeps():
+    class KBase:
+        def copy(self) -> Self:
+            return self
+
+        def marker(self) -> bool:
+            return True
+
+    class KChild(KBase):
+        def marker(self) -> bool:
+            return False
+
+    def use_nested():
+        KChild().copy().marker()
+
+    return use_nested
+`,
     });
     result = await runPipelineFromRepo(repoDir, () => {});
   }, 60000);
@@ -5600,5 +5644,18 @@ def use_spaced_control():
     const calls = callsFrom('use_spaced_control');
     expect(calls).toContain('Method:spaced_control.py:Factory.make#0');
     expect(calls).not.toContain('Method:spaced_control.py:Factory.done#0');
+  });
+
+  // A function that binds `Self` anywhere makes it local: unbound at the nested
+  // class's `def` (NameError), so the module's typing `Self` is not read.
+  it('does not read typing `Self` past a function that binds `Self` after a nested class', () => {
+    expect(callsFrom('use_nested_rebound')).toEqual(['Method:nested.py:RBase.copy#0']);
+  });
+
+  it('types `-> Self` in a class nested in a function that does not bind `Self`', () => {
+    expect(callsFrom('use_nested')).toEqual([
+      'Method:nested.py:KBase.copy#0',
+      'Method:nested.py:KChild.marker#0',
+    ]);
   });
 });

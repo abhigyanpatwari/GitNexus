@@ -423,15 +423,22 @@ export function applyPythonLexicalBindings(
    *  of typing itself. `try: from typing import Self` / `except ImportError:
    *  from typing_extensions import Self` qualifies. An eager annotation is
    *  evaluated at the `def` (`at`) and sees only the bindings made before it;
-   *  a deferred one (no `at`) sees every binding, as of module end. */
+   *  a deferred one (no `at`) sees every binding, as of module end. Module and
+   *  class bodies look a name up as they run, so one they bind only after the
+   *  `def` is read from further out. A function fixes its local names when it
+   *  is compiled: a name it binds anywhere is unbound at the `def` until bound
+   *  (NameError), and the enclosing binding is never read. */
   const namesTypingSelf = (from: Environment, written: string, at?: Range): boolean => {
     const [head = '', member] = pythonAnnotationNames(written);
     const visible = (claim: NameClaim) => at === undefined || !availableAfter(claim, at);
     for (let env: Environment | undefined = from; env; env = env.parent) {
-      const claims = claimsNamed(env, head)?.filter(visible).length ?? 0;
-      if (claims === 0) continue;
+      const named = claimsNamed(env, head);
+      if (named === undefined) continue;
+      const claims = named.filter(visible).length;
+      if (claims === 0 && env.kind !== 'Function') continue;
       const imports = (env.imports.get(head) ?? []).filter(({ claim }) => visible(claim));
       return (
+        claims > 0 &&
         imports.length === claims &&
         imports.every(({ identity }) => {
           const [kind, target, imported] = JSON.parse(identity) as string[];
