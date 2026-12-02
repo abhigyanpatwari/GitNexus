@@ -431,6 +431,33 @@ describe('evaluateAnalyzeWriteNeed reasons', () => {
     expect(verdict).toMatchObject({ needsWrite: true, reasons: expect.arrayContaining([reason]) });
   });
 
+  it('compares a run that keeps the existing PDG layer with that layer, as the locked run does', () => {
+    const ask = (
+      pdg: ReturnType<typeof resolvePdgConfig>,
+      options: Parameters<typeof evaluateAnalyzeWriteNeed>[0]['options'],
+    ) =>
+      evaluateAnalyzeWriteNeed({
+        existingMeta: upToDateMeta({ pdg }),
+        currentCommit: 'abc123',
+        storagePath: '',
+        options,
+      });
+    const recorded = resolvePdgConfig({ pdg: true });
+    // MCP refresh and auto-sync leave `pdg` unset; under the lock the run adopts `pdg: true`.
+    const lockedRun = ask(recorded, { preserveExistingPdg: true, pdg: true });
+    expect(lockedRun).toEqual({ needsWrite: 'unknown' });
+    expect(ask(recorded, { preserveExistingPdg: true })).toEqual(lockedRun);
+    // An index without PDG, and a caller that passes nothing, are unchanged.
+    expect(ask(undefined, { preserveExistingPdg: true })).toEqual({ needsWrite: 'unknown' });
+    expect(ask(undefined, {})).toEqual({ needsWrite: 'unknown' });
+    expect(ask(recorded, {})).toMatchObject({ needsWrite: true, reasons: ['pdg-mode'] });
+    // An explicit value still wins.
+    expect(ask(recorded, { preserveExistingPdg: true, pdg: false })).toMatchObject({
+      needsWrite: true,
+      reasons: ['pdg-mode'],
+    });
+  });
+
   it('reports a known costly mismatch, and rules a write out only once every costly gate is known', () => {
     const ask = (expensiveGates: Record<string, boolean | undefined>) =>
       evaluateAnalyzeWriteNeed({

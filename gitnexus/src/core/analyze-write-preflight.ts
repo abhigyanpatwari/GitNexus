@@ -127,6 +127,16 @@ export const pdgModeMismatch = (recorded: RepoMeta['pdg'], options: PdgOptions):
 };
 
 /**
+ * The `pdg` a run uses against an existing index: `preserveExistingPdg`
+ * without an explicit `pdg` (MCP refresh, auto-sync) keeps the recorded layer.
+ */
+export const pdgForExistingIndex = (
+  options: { pdg?: boolean; preserveExistingPdg?: boolean },
+  meta: Pick<RepoMeta, 'pdg'>,
+): boolean | undefined =>
+  options.preserveExistingPdg && options.pdg === undefined ? meta.pdg !== undefined : options.pdg;
+
+/**
  * Adoption must not move the checkout away from its unfinished private work.
  * Only inspected during a local-to-shared transition; established shared slots
  * keep their existing fast path. Branch jobs belong to the same local root.
@@ -291,6 +301,7 @@ export interface EvaluateAnalyzeWriteNeedInput {
   /** Graph path used for `shared-store-missing-graph` check. */
   graphPath?: string;
   options: PdgOptions & {
+    preserveExistingPdg?: boolean;
     force?: boolean;
     skills?: boolean;
     repairFts?: boolean;
@@ -386,7 +397,8 @@ function stampReasons(
 ): string[] {
   const { options } = input;
   const reasons: string[] = [];
-  if (pdgModeMismatch(existingMeta.pdg, options)) reasons.push('pdg-mode');
+  const pdg = pdgForExistingIndex(options, existingMeta);
+  if (pdgModeMismatch(existingMeta.pdg, { ...options, pdg })) reasons.push('pdg-mode');
   const contentRetention = input.contentRetention ?? contentRetentionFromEnvironment();
   if (contentRetentionMismatch(existingMeta, contentRetention)) reasons.push('content-retention');
   if (schemaFingerprintMismatch(existingMeta.schemaFingerprint)) {

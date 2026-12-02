@@ -36,6 +36,7 @@ import {
 } from './search/fts-crash-marker.js';
 import {
   evaluateAnalyzeWriteNeed,
+  pdgForExistingIndex,
   pdgModeMismatch,
   resolveAnalyzeStorageSlot,
   resolvePdgConfig,
@@ -1738,10 +1739,7 @@ export async function runFullAnalysis(
         await seedSharedSlot(flatShared, repoPath, log, (meta) => {
           if (options.repairFts) return true;
           const resolved = parseRun.resolve();
-          const pdg =
-            options.preserveExistingPdg && options.pdg === undefined
-              ? meta.pdg !== undefined
-              : options.pdg;
+          const pdg = pdgForExistingIndex(options, meta);
           return (
             resolved.ok &&
             isDeepStrictEqual(
@@ -2102,7 +2100,7 @@ async function runFullAnalysisInner(
   if (loadedMeta?.incrementalInProgress || options.repairFts) await ensurePrivateGraph();
   if (options.preserveExistingPdg && options.pdg === undefined) {
     if (loadedMeta) {
-      options = { ...options, pdg: loadedMeta.pdg !== undefined };
+      options = { ...options, pdg: pdgForExistingIndex(options, loadedMeta) };
     } else {
       try {
         await fs.stat(lbugPath);
