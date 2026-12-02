@@ -84,6 +84,15 @@ export function parseEvalServerNumericOptions(
     minimum: 0,
     scale: 1000,
   });
+  // setTimeout clamps delays above 2^31-1 ms to 1 ms, which would shut the server down at once.
+  const maxIdleTimeoutSec = Math.floor(0x7fffffff / 1000);
+  if (idleTimeoutSec > maxIdleTimeoutSec) {
+    throw new IntegerOptionError(
+      '--idle-timeout',
+      0,
+      `--idle-timeout must be at most ${maxIdleTimeoutSec} seconds`,
+    );
+  }
 
   return { port, idleTimeoutSec };
 }

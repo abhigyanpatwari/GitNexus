@@ -17,6 +17,7 @@ describe('parseEvalServerNumericOptions', () => {
   it.each([
     ['0', 0],
     ['30', 30],
+    ['2147483', 2147483],
   ])('accepts idle timeout %s seconds', (idleTimeout, expected) => {
     expect(parseEvalServerNumericOptions({ idleTimeout }).idleTimeoutSec).toBe(expected);
   });
@@ -35,6 +36,8 @@ describe('parseEvalServerNumericOptions', () => {
     ['5m', '--idle-timeout must be an integer >= 0'],
     ['-1', '--idle-timeout must be an integer >= 0'],
     ['1.5', '--idle-timeout must be an integer >= 0'],
+    // setTimeout clamps delays above 2^31-1 ms to 1 ms, shutting the server down at once.
+    ['2147484', '--idle-timeout must be at most 2147483 seconds'],
   ])('rejects idle timeout %s', (idleTimeout, message) => {
     expect(() => parseEvalServerNumericOptions({ idleTimeout })).toThrow(message);
   });
