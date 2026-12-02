@@ -693,6 +693,14 @@ export interface TypeRef {
    * `false`) for every other binding, so an older ParsedFile reads the same.
    */
   readonly awaited?: true;
+  /**
+   * The binding names the class of the RECEIVER a member is called on, not a
+   * fixed class (PEP 673 `-> Self`). `rawName` names the declaring class, the
+   * answer when no receiver is known; a lookup through a subclass receiver
+   * answers that subclass. Set by the scope extractor from a
+   * `@type-binding.receiver-relative` capture. Absent (never `false`) otherwise.
+   */
+  readonly receiverRelative?: true;
   /** Anchor for resolving `rawName` — the scope where the annotation/inference was written. */
   readonly declaredAtScope: ScopeId;
   readonly source:

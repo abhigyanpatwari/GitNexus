@@ -285,3 +285,52 @@ describe('export * collisions with export evidence', () => {
     expect(vars.edge?.targetDefId).toBe('def:a.alpha');
   });
 });
+
+/**
+ * A provider that keeps namespaces apart (`wildcardCollisionNamespaces`) refuses
+ * a wildcard collision only in the namespace it happens in: `x` collides as a
+ * value (v1, v2) but stays an unambiguous type (t), and the barrel's re-export
+ * closure must still carry that type to a wildcard importer.
+ */
+describe('wildcard collisions confined to their namespace', () => {
+  const byKind = (d: SymbolDefinition): readonly string[] =>
+    d.type === 'Class' ? ['type'] : ['value'];
+
+  function throughBarrel(namespaces?: (d: SymbolDefinition) => readonly string[]) {
+    const sources = [
+      mkFile('v1', { localDefs: [def('v1:x', 'v1', 'Function', 'x')] }),
+      mkFile('v2', { localDefs: [def('v2:x', 'v2', 'Function', 'x')] }),
+      mkFile('t', { localDefs: [def('t:x', 't', 'Class', 'x')] }),
+    ];
+    const barrel = mkFile('barrel', {
+      parsedImports: sources.map((file) => ({ kind: 'wildcard', targetRaw: file.filePath })),
+    });
+    const consumer = mkFile('consumer', {
+      parsedImports: [{ kind: 'wildcard', targetRaw: 'barrel' }],
+    });
+    const out = finalizeScopeModel([...sources, barrel, consumer], {
+      hooks: {
+        resolveImportTarget: (targetRaw) => targetRaw,
+        wildcardCollisionIsAmbiguous: true,
+        filterWildcardNames: (_scope, names) => names,
+        wildcardCollisionNamespaces: namespaces,
+      },
+    });
+    return {
+      bound: (out.imports.edgesAt(consumer.moduleScope) ?? []).map((edge) => edge.targetDefId),
+      refused: out.stats.ambiguousWildcardExports.map((x) => [x.name, [...x.candidateDefIds]]),
+    };
+  }
+
+  it('republishes the unambiguous type while refusing the colliding values', () => {
+    const { bound, refused } = throughBarrel(byKind);
+    expect(bound).toEqual(['t:x']);
+    expect(refused).toEqual([['x', ['v1:x', 'v2:x']]]);
+  });
+
+  it('without namespaces, refuses the name whole, as before', () => {
+    const { bound, refused } = throughBarrel();
+    expect(bound).toEqual([undefined]);
+    expect(refused).toEqual([['x', ['v1:x', 'v2:x', 't:x']]]);
+  });
+});
