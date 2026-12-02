@@ -111,7 +111,8 @@ it('omits Java coverage for compiled files whose imports were rewritten after so
   const producer = path.join(root, 'gitnexus/tools/compiler-conformance/report-java-coverage.mjs');
   const result = spawnSync(process.execPath, [producer, 'raw', 'java.json'], {
     cwd: path.join(cwd, 'gitnexus'),
-    env,
+    // The producer runs the runner's system Git, not one found through PATH.
+    env: { ...env, PATH: '' },
     encoding: 'utf8',
   });
   expect(result.stderr).toBe('');

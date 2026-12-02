@@ -7,10 +7,11 @@ import { pathToFileURL } from 'node:url';
 import { mergeScriptCovs } from '@bcoe/v8-coverage';
 import remap from 'ast-v8-to-istanbul';
 import { parseAstAsync } from 'vitest/node';
+import { gitExecutable } from '../../../.github/scripts/git-executable.cjs';
 
 const [rawDirectory, output] = process.argv.slice(2);
 const changed = execFileSync(
-  'git',
+  gitExecutable,
   ['diff', '--name-only', '--relative', '--diff-filter=AMRT', '-z', 'HEAD^1', 'HEAD', '--', 'src'],
   { encoding: 'utf8' },
 ).split('\0');
@@ -29,33 +30,32 @@ if (scripts.size) {
   }
 }
 
-const report = Object.create(null);
-for (const { source, compiled, records } of scripts.values()) {
-  if (!records.length) continue;
-  const code = readFileSync(compiled, 'utf8');
-  // The package build writes this specifier after tsc emits the source maps.
-  // Skip the whole module because rewritten offsets can point to a different
-  // branch outcome on the same line.
-  const sharedDirectory = path
-    .relative(path.dirname(compiled), path.resolve('dist/_shared'))
-    .split(path.sep)
-    .join('/');
-  if (code.includes(`'${sharedDirectory}/index.js'`)) continue;
-  const sourceMap = JSON.parse(readFileSync(compiled + '.map', 'utf8'));
-  const data = await remap({
-    code,
-    sourceMap,
-    ast: await parseAstAsync(code),
-    coverage: mergeScriptCovs(records),
-  });
-  const evidence = data[path.resolve(source)];
-  if (!evidence) throw new Error(`Missing remapped Java coverage for ${source}`);
-  report[source] = {
-    statementMap: evidence.statementMap,
-    s: evidence.s,
-    branchMap: evidence.branchMap,
-    b: evidence.b,
-  };
-}
+// Modules are remapped independently; Promise.all keeps the report in diff order.
+const entries = await Promise.all(
+  Array.from(scripts.values(), async ({ source, compiled, records }) => {
+    if (!records.length) return null;
+    const code = readFileSync(compiled, 'utf8');
+    // The package build writes this specifier after tsc emits the source maps.
+    // Skip the whole module because rewritten offsets can point to a different
+    // branch outcome on the same line.
+    const sharedDirectory = path
+      .relative(path.dirname(compiled), path.resolve('dist/_shared'))
+      .split(path.sep)
+      .join('/');
+    if (code.includes(`'${sharedDirectory}/index.js'`)) return null;
+    const sourceMap = JSON.parse(readFileSync(compiled + '.map', 'utf8'));
+    const data = await remap({
+      code,
+      sourceMap,
+      ast: await parseAstAsync(code),
+      coverage: mergeScriptCovs(records),
+    });
+    const evidence = data[path.resolve(source)];
+    if (!evidence) throw new Error(`Missing remapped Java coverage for ${source}`);
+    const { statementMap, s, branchMap, b } = evidence;
+    return [source, { statementMap, s, branchMap, b }];
+  }),
+);
+const report = Object.fromEntries(entries.filter(Boolean));
 mkdirSync(path.dirname(output), { recursive: true });
 writeFileSync(output, JSON.stringify(report) + '\n');
