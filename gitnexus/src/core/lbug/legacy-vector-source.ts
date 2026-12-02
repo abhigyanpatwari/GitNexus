@@ -14,6 +14,7 @@ import {
 } from './vector-store.js';
 import { assertValidGraphNodeId } from '../graph/node-identity.js';
 import type { EmbeddingIdentity } from '../embeddings/embedding-identity.js';
+import { isEmbeddingRuntimeCompatible } from '../embeddings/embedding-job-identity.js';
 import { resolveEmbeddingConfig } from '../embeddings/config.js';
 import {
   iterateEmbeddingInputs,
@@ -62,6 +63,8 @@ export function legacyVectorCompatibility(
     recorded.dimensions !== expected.dimensions
   )
     return 'Legacy embedding provider/model/dimensions differ from this request; source retained.';
+  if (!isEmbeddingRuntimeCompatible(recorded, expected))
+    return 'Legacy local embedding validation provenance differs from this request; source retained. Rebuild embeddings before semantic search.';
   return undefined;
 }
 
