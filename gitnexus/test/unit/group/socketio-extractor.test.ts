@@ -314,3 +314,41 @@ it('recognizes a Python emit with a positional namespace', async () => {
     fs.rmSync(dir, { recursive: true, force: true });
   }
 });
+
+it('continues scanning after one Socket.IO file times out', async () => {
+  const { vi } = await import('vitest');
+  const parsing = await import('../../../src/core/tree-sitter/safe-parse.js');
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-timeout-'));
+
+  try {
+    for (const name of ['first', 'second']) {
+      fs.writeFileSync(path.join(dir, `${name}.ts`), `
+        import { io } from 'socket.io-client';
+        const socket = io();
+        socket.on('${name}', () => {});
+      `);
+    }
+
+    const attempted: string[] = [];
+    const realParse = parsing.parseSourceSafe;
+    const spy = vi.spyOn(parsing, 'parseSourceSafe');
+    try {
+      spy.mockImplementation((...args) => {
+        const file = args[4]!;
+        attempted.push(file);
+        if (attempted.length === 1) throw new parsing.ParseTimeoutError(15, file);
+        return realParse(...args);
+      });
+      const contracts = await new SocketIOExtractor().extract(null, dir, {
+        id: 'app', path: 'app', repoPath: dir, storagePath: path.join(dir, '.gitnexus'),
+      });
+
+      expect(attempted.slice().sort()).toEqual(['first.ts', 'second.ts']);
+      expect(contracts.map(c => c.symbolRef.filePath)).toEqual([attempted[1]]);
+    } finally {
+      spy.mockRestore();
+    }
+  } finally {
+    fs.rmSync(dir, { recursive: true, force: true });
+  }
+});

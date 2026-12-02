@@ -6,6 +6,7 @@ import { generateId } from '../../../lib/utils.js';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
 import { getTreeSitterBufferSize } from '../../ingestion/constants.js';
+import { ParseTimeoutError, parseSourceSafe } from '../../tree-sitter/safe-parse.js';
 import type { CypherExecutor } from '../contract-extractor.js';
 import type { ExtractedContract, RepoHandle } from '../types.js';
 import { readSafe } from './fs-utils.js';
@@ -64,9 +65,15 @@ export class SocketIOExtractor {
       if (!provider?.socketIoEndpoints) continue;
       await releaseTrees();
       parser.setLanguage(getLanguageGrammar(provider.id, filePath));
-      const tree = parser.parse(content, undefined, {
-        bufferSize: getTreeSitterBufferSize(content),
-      });
+      let tree: Parser.Tree;
+      try {
+        tree = parseSourceSafe(parser, content, undefined, {
+          bufferSize: getTreeSitterBufferSize(content),
+        }, filePath);
+      } catch (error) {
+        if (error instanceof ParseTimeoutError) continue;
+        throw error;
+      }
       const endpoints = provider.socketIoEndpoints(
         tree,
         content,
