@@ -175,6 +175,28 @@ public class GlobalCaller
 }
 `;
 
+// An unrelated class that shares the simple name \`Order\`. Extensions on
+// \`Shop.Models.Order\` must not apply to it.
+const LEGACY = `namespace Shop.Legacy
+{
+    public class Order
+    {
+    }
+}
+`;
+
+const LEGACY_CALLER = `using Shop.Legacy;
+using Shop.Extensions;
+
+namespace Shop.Billing
+{
+    public class LegacyBilling
+    {
+        public bool OtherOrder(Order order) => order.IsLarge();
+    }
+}
+`;
+
 interface Row {
   readonly source: string;
   readonly member: string;
@@ -238,6 +260,8 @@ const ROWS: readonly Row[] = [
     member: 'WithTax',
     targets: [`Method:${ORDER_EXT}:OrderExtensions.WithTax#2`],
   },
+  // Same simple name, different class: no edge to Shop.Models.Order's extension.
+  { source: 'OtherOrder', member: 'IsLarge', targets: [] },
   { source: 'WrongArity', member: 'WithTax', targets: [] },
   { source: 'NotImported', member: 'Archive', targets: [] },
   { source: 'Ambiguous', member: 'IsLarge', targets: [] },
@@ -264,6 +288,8 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(
       'App/Reports.cs': AMBIGUOUS,
       'Admin/Console.cs': NESTED,
       'GlobalCaller.cs': GLOBAL_CALLER,
+      'Legacy/Order.cs': LEGACY,
+      'Billing/LegacyBilling.cs': LEGACY_CALLER,
     });
 
     it.each(ROWS)('$member called from $source reaches $targets', ({ source, member, targets }) => {

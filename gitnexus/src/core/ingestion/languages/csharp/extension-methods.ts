@@ -44,6 +44,7 @@ import type { ReferenceSite, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
+import { findClassBindingInScope } from '../../scope-resolution/scope/walkers.js';
 import { csharpArityCompatibility } from './arity.js';
 
 const THIS_PARAMETER = /^this\s+/u;
@@ -52,6 +53,9 @@ interface ExtensionCandidate {
   readonly def: SymbolDefinition;
   /** Simple name of the `this` parameter's type (`Order` for `this Order?`). */
   readonly receiverType: string;
+  /** Node id of the class the `this` type resolves to from the extension's
+   *  own scope, so same-named types in other namespaces never match. */
+  readonly receiverTypeId: string;
   /** Namespace declaring the extension class; `''` for the global namespace. */
   readonly namespace: string;
 }
@@ -60,17 +64,24 @@ type ExtensionTable = ReadonlyMap<string, readonly ExtensionCandidate[]>;
 
 const tables = new WeakMap<ScopeResolutionIndexes, ExtensionTable>();
 
-/** Simple type name of a parameter spelling: drops `this`, qualification,
- *  generic arguments, nullability and array ranks. `undefined` for a generic
- *  type parameter we cannot match by name. */
-export function extensionReceiverTypeName(parameterType: string): string | undefined {
+/** The `this` parameter's type as written, without `this`, `global::`,
+ *  generic arguments, nullability or array ranks (`Shop.Models.Order` for
+ *  `this global::Shop.Models.Order?`). `undefined` when it is not a `this`
+ *  parameter. */
+function extensionReceiverTypeSpelling(parameterType: string): string | undefined {
   if (!THIS_PARAMETER.test(parameterType)) return undefined;
   let type = parameterType.replace(THIS_PARAMETER, '').trim();
   type = type.replace(/^global\s*::\s*/u, '');
   const generic = type.indexOf('<');
   if (generic >= 0) type = type.slice(0, generic);
   type = type.replace(/[?\s]|\[[,\s]*\]/gu, '');
-  const simple = type.split('.').at(-1);
+  return type.length > 0 ? type : undefined;
+}
+
+/** Simple type name of a parameter spelling: drops `this`, qualification,
+ *  generic arguments, nullability and array ranks. */
+export function extensionReceiverTypeName(parameterType: string): string | undefined {
+  const simple = extensionReceiverTypeSpelling(parameterType)?.split('.').at(-1);
   return simple !== undefined && simple.length > 0 ? simple : undefined;
 }
 
@@ -86,16 +97,45 @@ function namespaceOfClass(owner: SymbolDefinition): string {
   return dot > 0 ? q.slice(0, dot) : '';
 }
 
-/** The table entry for `def` when it is an extension method we can match by
- *  name, else `undefined`. */
+/** The class a `this` type spelling names, resolved from the scope that
+ *  declares the extension method (its usings and enclosing namespaces). A
+ *  qualified spelling is looked up by its full name. `undefined` when the
+ *  type is not declared in the workspace or the name is ambiguous. */
+function resolveReceiverTypeId(
+  spelling: string,
+  declaringScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): string | undefined {
+  if (spelling.includes('.')) {
+    const ids = scopes.qualifiedNames.get(spelling);
+    return ids.length === 1 ? ids[0] : undefined;
+  }
+  return findClassBindingInScope(declaringScope, spelling, scopes)?.nodeId;
+}
+
+/** Scope that owns each definition, for resolving names where it was declared. */
+function owningScopes(scopes: ScopeResolutionIndexes): ReadonlyMap<string, ScopeId> {
+  const byDef = new Map<string, ScopeId>();
+  for (const scope of scopes.scopeTree.byId.values()) {
+    for (const def of scope.ownedDefs) {
+      if (def.type === 'Method' && !byDef.has(def.nodeId)) byDef.set(def.nodeId, scope.id);
+    }
+  }
+  return byDef;
+}
+
+/** The table entry for `def` when it is an extension method whose `this`
+ *  type resolves to a workspace class, else `undefined`. */
 function toCandidate(
   def: SymbolDefinition,
   scopes: ScopeResolutionIndexes,
+  declaringScopes: ReadonlyMap<string, ScopeId>,
 ): { readonly name: string; readonly candidate: ExtensionCandidate } | undefined {
   if (def.type !== 'Method') return undefined;
   const first = def.parameterTypes?.[0];
-  const receiverType = first === undefined ? undefined : extensionReceiverTypeName(first);
-  if (receiverType === undefined) return undefined;
+  const spelling = first === undefined ? undefined : extensionReceiverTypeSpelling(first);
+  const receiverType = spelling?.split('.').at(-1);
+  if (spelling === undefined || receiverType === undefined) return undefined;
   // `this T source` on a generic method binds any receiver; matching `T` by
   // name would invent edges, so generic receivers stay with the shared path.
   if (def.typeParameters?.some((parameter) => parameter.name === receiverType)) return undefined;
@@ -103,14 +143,21 @@ function toCandidate(
   // C# only allows extension methods in non-nested static classes; an owner
   // is required to know the declaring namespace.
   const owner = def.ownerId === undefined ? undefined : scopes.defs.get(def.ownerId);
-  if (name === undefined || owner === undefined) return undefined;
-  return { name, candidate: { def, receiverType, namespace: namespaceOfClass(owner) } };
+  const declaringScope = declaringScopes.get(def.nodeId);
+  if (name === undefined || owner === undefined || declaringScope === undefined) return undefined;
+  const receiverTypeId = resolveReceiverTypeId(spelling, declaringScope, scopes);
+  if (receiverTypeId === undefined) return undefined;
+  return {
+    name,
+    candidate: { def, receiverType, receiverTypeId, namespace: namespaceOfClass(owner) },
+  };
 }
 
 function buildTable(scopes: ScopeResolutionIndexes): ExtensionTable {
   const table = new Map<string, ExtensionCandidate[]>();
+  const declaringScopes = owningScopes(scopes);
   for (const def of scopes.defs.byId.values()) {
-    const entry = toCandidate(def, scopes);
+    const entry = toCandidate(def, scopes, declaringScopes);
     if (entry === undefined) continue;
     const bucket = table.get(entry.name);
     if (bucket === undefined) table.set(entry.name, [entry.candidate]);
@@ -145,24 +192,19 @@ function visibleNamespaces(
   return undefined;
 }
 
-/** Simple names of the types the receiver converts to by an implicit
- *  reference conversion along its base-class chain (itself first), each
- *  mapped to the names of ITS base classes so candidate `this` types can be
- *  compared. Implemented interfaces are not in `mroFor` for C# (they are
- *  IMPLEMENTS edges, not EXTENDS), so `this IFoo` extensions are not matched. */
-function supertypeNames(
+/** Node ids of the types the receiver converts to by an implicit reference
+ *  conversion along its base-class chain (itself first), each mapped to the
+ *  ids of ITS base classes so candidate `this` types can be compared.
+ *  Implemented interfaces are not in `mroFor` for C# (they are IMPLEMENTS
+ *  edges, not EXTENDS), so `this IFoo` extensions are not matched. */
+function supertypeIds(
   defId: string,
   scopes: ScopeResolutionIndexes,
 ): ReadonlyMap<string, ReadonlySet<string>> {
-  const names: string[] = [];
-  for (const id of [defId, ...scopes.methodDispatch.mroFor(defId)]) {
-    const def = scopes.defs.get(id);
-    const name = def === undefined ? undefined : simpleName(def);
-    if (name !== undefined) names.push(name);
-  }
+  const ids = [defId, ...scopes.methodDispatch.mroFor(defId)];
   const result = new Map<string, ReadonlySet<string>>();
-  names.forEach((name, index) => {
-    if (!result.has(name)) result.set(name, new Set(names.slice(index + 1)));
+  ids.forEach((id, index) => {
+    if (!result.has(id)) result.set(id, new Set(ids.slice(index + 1)));
   });
   return result;
 }
@@ -223,7 +265,8 @@ function hasApplicableInstanceMember(
   );
 }
 
-/** Candidates whose `this` type is the receiver type or a base class, whose
+/** Candidates whose `this` type resolves to the receiver's class or a base
+ *  class (by declaration, not by name), whose
  *  namespace is visible at the call, and whose arity accepts the call plus
  *  the receiver as first argument. */
 function applicableCandidates(
@@ -235,7 +278,7 @@ function applicableCandidates(
   const visible = visibleNamespaces(site.inScope, scopes);
   return candidates.filter(
     (candidate) =>
-      supertypes.has(candidate.receiverType) &&
+      supertypes.has(candidate.receiverTypeId) &&
       // A namespace is in scope only when the namespace-sibling hook says so.
       // Without that record only global-namespace extensions are accepted.
       (candidate.namespace === '' || visible?.has(candidate.namespace) === true) &&
@@ -251,13 +294,13 @@ function pickBetterConversion(
   applicable: readonly ExtensionCandidate[],
   supertypes: ReadonlyMap<string, ReadonlySet<string>>,
 ): ReceiverMemberResolution | undefined {
-  const types = [...new Set(applicable.map((candidate) => candidate.receiverType))];
+  const types = [...new Set(applicable.map((candidate) => candidate.receiverTypeId))];
   const mostSpecific = types.filter((type) =>
     types.every((other) => other === type || supertypes.get(type)?.has(other) === true),
   );
   const best =
     mostSpecific.length === 1
-      ? applicable.filter((candidate) => candidate.receiverType === mostSpecific[0])
+      ? applicable.filter((candidate) => candidate.receiverTypeId === mostSpecific[0])
       : applicable;
   const [only, ...rest] = best;
   if (only === undefined) return undefined;
@@ -291,7 +334,7 @@ export function resolveCsharpExtensionMember(
   if (hasApplicableInstanceMember(ownerDef, memberName, site.arity, scopes, model)) {
     return undefined;
   }
-  const supertypes = supertypeNames(ownerDef.nodeId, scopes);
+  const supertypes = supertypeIds(ownerDef.nodeId, scopes);
   return pickBetterConversion(
     applicableCandidates(candidates, supertypes, site, scopes),
     supertypes,
