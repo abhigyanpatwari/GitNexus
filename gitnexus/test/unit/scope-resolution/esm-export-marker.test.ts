@@ -753,6 +753,65 @@ describe('@declaration.is-default-export (#3956)', () => {
     }
   });
 
+  it('publishes the component a default-exported alias stands for (#4151 conformance)', () => {
+    for (const [emit, file] of BOTH_EMITTERS) {
+      for (const [declarations, expected] of [
+        ['function Bar() {}\nconst Foo = memo(Bar);', ['Bar']],
+        ['class Bar {}\nconst Foo = withRouter(Bar);', ['Bar']],
+        ['function Bar() {}\nconst Foo = Bar;', ['Bar']],
+        // Not an alias of a local component: the binding itself stays the default.
+        ['function Foo() {}', ['Foo']],
+        ['const Foo = createStore({});', ['Foo']],
+        ["import Bar from './Bar';\nconst Foo = memo(Bar);", ['Foo']],
+        ['function Bar() {}\nlet Foo = memo(Bar);\nFoo = memo(Bar);', ['Foo']],
+      ] as const)
+        for (const exported of [
+          'export default Foo;',
+          'export default (Foo);',
+          'export { Foo as default };',
+        ]) {
+          const src = `${declarations}\n${exported}`;
+          expect(defaultExports(emit, src, file), src).toEqual(expected);
+        }
+    }
+  });
+
+  it('publishes an aliased default under no name of its own (#4382 review)', () => {
+    const exportMap = (
+      emit: Emit,
+      src: string,
+      file: string,
+      provider: typeof typescriptProvider,
+    ) =>
+      [...typescriptModuleExports(extract(emit(src, file), file, provider))]
+        .map(([name, def]) => `${name}=>${def.qualifiedName}`)
+        .sort();
+    for (const [emit, file, provider] of [
+      [emitTsScopeCaptures, 'x.ts', typescriptProvider],
+      [emitJsScopeCaptures, 'x.js', javascriptProvider],
+    ] as const) {
+      const card = 'function Card() {}\nconst Wrapped = memo(Card);\n';
+      for (const [src, expected] of [
+        [`${card}export default Wrapped;`, ['default=>Card']],
+        [`${card}export default (Wrapped);`, ['default=>Card']],
+        [`${card}export { Wrapped as default };`, ['default=>Card']],
+        ['function Real() {}\nconst Alias = Real;\nexport default Alias;', ['default=>Real']],
+        // An explicit named export of the alias is still published.
+        [
+          `${card}export default Wrapped;\nexport { Wrapped };`,
+          ['Wrapped=>Wrapped', 'default=>Card'],
+        ],
+        [
+          'function Card() {}\nexport const Wrapped = memo(Card);\nexport default Wrapped;',
+          ['Wrapped=>Wrapped', 'default=>Card'],
+        ],
+      ] as const)
+        expect(exportMap(emit, src, file, provider), src).toEqual(expected);
+      // The alias stays an exported declaration: its value is the default.
+      expect(verdicts(emit, `${card}export default Wrapped;`, file).Wrapped).toBe('true');
+    }
+  });
+
   it('exports only the runtime value when a type shares the wrapped name', () => {
     const kinds = emitTsScopeCaptures(
       'interface Card { a: number }\nfunction Card() {}\nexport default memo(Card);\n',
