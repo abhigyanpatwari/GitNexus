@@ -129,9 +129,26 @@ function calleeNameShadowed(
   return false;
 }
 
-/** True when any CFG in the file binds `name` as param/local/function/class. */
-function nameShadowedInFile(localCfgs: readonly FunctionCfg[], name: string): boolean {
-  return localCfgs.some((cfg) => calleeNameShadowed(cfg, name, { includeFunctionClass: true }));
+const FILE_SHADOWING_KINDS: ReadonlySet<string> = new Set([
+  'param',
+  'let',
+  'const',
+  'var',
+  'function',
+  'class',
+]);
+
+/**
+ * Every name any CFG in the file binds as param/local/function/class, collected
+ * once per file so each import's shadow check is a set lookup rather than a scan
+ * of every binding in the file.
+ */
+function namesBoundInFile(localCfgs: readonly FunctionCfg[]): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const cfg of localCfgs) {
+    for (const b of cfg.bindings ?? []) if (FILE_SHADOWING_KINDS.has(b.kind)) names.add(b.name);
+  }
+  return names;
 }
 
 /**
@@ -169,7 +186,7 @@ function validatorsFromImport(
   filePath: string,
   file: string,
   repoValidators: readonly BarrierValidator[],
-  localCfgs: readonly FunctionCfg[],
+  boundInFile: ReadonlySet<string>,
 ): BarrierValidator[] {
   if (imp.kind === 'named' || imp.kind === 'alias') {
     const imported = imp.importedName;
@@ -180,14 +197,14 @@ function validatorsFromImport(
     if (!local) return [];
     // Nested `function local() { return true }` / param shadow must not inherit
     // the imported alphabet under the same bare call name.
-    if (nameShadowedInFile(localCfgs, local)) return [];
+    if (boundInFile.has(local)) return [];
     return [{ name: local, filePath, alphabet: hits[0].alphabet }];
   }
   if (imp.kind !== 'namespace') return [];
   const ns = imp.localName;
   if (!ns) return [];
   // `class guards` / local `guards` binding: do not remap namespace members.
-  if (nameShadowedInFile(localCfgs, ns)) return [];
+  if (boundInFile.has(ns)) return [];
   return repoValidators
     .filter((r) => r.filePath === file)
     .map((r) => ({ name: `${ns}.${r.name}`, filePath, alphabet: r.alphabet }));
@@ -207,13 +224,15 @@ export function resolveVisibleValidators(
     alphabet: v.alphabet,
   }));
   if (!repoValidators?.length || !resolveImport) return out;
+  let boundInFile: ReadonlySet<string> | undefined;
   for (const imp of imports) {
     if (imp.kind !== 'named' && imp.kind !== 'alias' && imp.kind !== 'namespace') continue;
     if (imp.typeOnly === true) continue;
     const resolved = resolveImport(imp);
     const files = typeof resolved === 'string' ? [resolved] : (resolved ?? []);
     if (files.length !== 1) continue;
-    out.push(...validatorsFromImport(imp, filePath, files[0], repoValidators, localCfgs));
+    boundInFile ??= namesBoundInFile(localCfgs);
+    out.push(...validatorsFromImport(imp, filePath, files[0], repoValidators, boundInFile));
   }
   return out;
 }

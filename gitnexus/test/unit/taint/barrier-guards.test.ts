@@ -1601,3 +1601,38 @@ Key"] = function helper(key: string) {
     expect(flows.findings.length).toBeGreaterThanOrEqual(1);
   });
 });
+
+describe('barrier-guards import shadow checks scale with the file, not the imports', () => {
+  const repo: BarrierValidator[] = Array.from({ length: 200 }, (_, i) => ({
+    name: `isValidX${i}`,
+    filePath: 'guards.ts',
+    alphabet: 'a-z',
+  }));
+  /** Reads of `cfg.bindings` while resolving `imports` named imports in a 40-function file. */
+  function bindingReads(imports: number): number {
+    const code = [
+      ...Array.from({ length: imports }, (_, i) => `import { isValidX${i} } from './guards';`),
+      ...Array.from(
+        { length: 40 },
+        (_, i) => `function f${i}(a${i}: string) { const b${i} = a${i}; return b${i}; }`,
+      ),
+    ].join('\n');
+    let reads = 0;
+    const cfgs = cfgsOf(code).map(
+      (cfg) =>
+        new Proxy(cfg, {
+          get(target, key, receiver) {
+            if (key === 'bindings') reads++;
+            return Reflect.get(target, key, receiver);
+          },
+        }),
+    );
+    const visible = resolveVisibleValidators(cfgs, importsFor(code), repo, () => 'guards.ts');
+    expect(visible.filter((v) => v.name.startsWith('isValidX'))).toHaveLength(imports);
+    return reads;
+  }
+
+  it('reads each CFG’s bindings the same number of times for 10 or 200 imports', () => {
+    expect(bindingReads(200)).toBe(bindingReads(10));
+  });
+});
