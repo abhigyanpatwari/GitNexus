@@ -10,6 +10,10 @@
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import {
+  BLADE_VIEW_REFERENCE_REASON,
+  BLADE_VIEW_RENDER_REASON,
+} from '../../src/core/graph/edge-reasons.js';
 import * as adapter from '../../src/core/lbug/lbug-adapter.js';
 import { runFullAnalysis } from '../../src/core/run-analyze.js';
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
@@ -91,5 +95,35 @@ describe('impact on a Blade view reaches the rendering method', () => {
   it('attributes a file-scope Route::view to the routes file', async () => {
     const hop = await firstHop('resources/views/partials/promo.blade.php');
     expect(hop.map((item) => item.filePath)).toContain('routes/web.php');
+  });
+
+  /** Rows of a Cypher query over the persisted index, one `a | b | c` string each. */
+  const persisted = async (statement: string): Promise<string[]> => {
+    const result = await backend.callTool('cypher', { repo, statement });
+    expect(result).not.toHaveProperty('error');
+    return String(result.markdown ?? '')
+      .split('\n')
+      .slice(2)
+      .map((row) => row.slice(2, -2));
+  };
+
+  it('persists the render edge from the method to the view its escaped literal names', async () => {
+    // PostController::escaped renders view("posts\x2eempty"), i.e. posts.empty.
+    expect(
+      await persisted(
+        `MATCH (m:Method)-[r:CodeRelation {type: 'IMPORTS', reason: '${BLADE_VIEW_RENDER_REASON}'}]->(v:File {filePath: 'resources/views/posts/empty.blade.php'}) RETURN m.filePath AS source, m.name AS name, v.filePath AS target`,
+      ),
+    ).toEqual([`${CONTROLLER} | escaped | resources/views/posts/empty.blade.php`]);
+  });
+
+  it('persists only the real view edges of posts/show, not the include inside its nowdoc', async () => {
+    expect(
+      await persisted(
+        `MATCH (s:File {filePath: 'resources/views/posts/show.blade.php'})-[r:CodeRelation {type: 'IMPORTS', reason: '${BLADE_VIEW_REFERENCE_REASON}'}]->(t:File) RETURN s.filePath AS source, t.filePath AS target ORDER BY target`,
+      ),
+    ).toEqual([
+      'resources/views/posts/show.blade.php | resources/views/layouts/app.blade.php',
+      'resources/views/posts/show.blade.php | resources/views/partials/promo.blade.php',
+    ]);
   });
 });
