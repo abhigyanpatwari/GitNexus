@@ -5024,7 +5024,8 @@ export async function dropHealth() {
         filePath: 'src/orders.ts',
         routePath,
         routeId: `route-uid-${routePath}`,
-        fetchReason: 'fetch-url-match',
+        // The callable the edge names is not consulted for a single request.
+        fetchReason: 'fetch-url-match|via:uid-fn-of-a-wrapper',
       });
       const mockDbExecutor = async (query: string) => {
         if (query.includes('HANDLES_ROUTE')) return [];
@@ -5055,6 +5056,74 @@ export async function dropHealth() {
         ['http::GET::/api/health', 'fetch', ''],
         ['http::POST::/api/orders', 'createOrder', 'uid-fn-create'],
         ['http::POST::/orders', 'createOrder', 'uid-fn-create'],
+      ]);
+    });
+
+    it('tells two requests with one written path apart by the function of the edge', async () => {
+      const dir = path.join(tmpDir, 'graph-consumers-two-bases');
+      fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+      fs.writeFileSync(
+        path.join(dir, 'src/orders.ts'),
+        `import { API, ADMIN } from './constants';
+export async function createOrder(body: string) {
+  return fetch(\`\${API}/orders\`, { method: 'POST', body });
+}
+export async function removeOrders() {
+  return fetch(\`\${ADMIN}/orders\`, { method: 'DELETE' });
+}
+export async function replaceRoot(body: string) {
+  return fetch(\`\${API}/\`, { method: 'PUT', body });
+}
+export const patchOrPurge = (flag: boolean) =>
+  flag ? fetch(\`\${API}/items\`, { method: 'PATCH' }) : fetch(\`\${ADMIN}/items\`, { method: 'DELETE' });
+`,
+      );
+      const edge = (routePath: string, via: string) => ({
+        fileId: 'file-uid-orders',
+        filePath: 'src/orders.ts',
+        routePath,
+        routeId: `route-uid-${routePath}`,
+        fetchReason: `fetch-url-match${via}`,
+      });
+      const symbol = (uid: string, name: string, startLine: number, endLine: number) => ({
+        uid,
+        name,
+        filePath: 'src/orders.ts',
+        startLine,
+        endLine,
+        labels: ['Function'],
+      });
+      const mockDbExecutor = async (query: string) => {
+        if (query.includes('HANDLES_ROUTE')) return [];
+        if (query.includes('FETCHES'))
+          return [
+            edge('/api/orders', '|via:uid-fn-create'),
+            edge('/admin/orders', '|via:uid-fn-remove'),
+            // The route at the base path itself, requested as \`\${API}/\`.
+            edge('/api', '|via:uid-fn-root'),
+            // Both requests sit in one function: nothing tells them apart.
+            edge('/api/items', '|via:uid-fn-either'),
+          ];
+        if (query.includes('UNION ALL') && String(query).includes('filePath'))
+          return [
+            symbol('uid-fn-create', 'createOrder', 2, 4),
+            symbol('uid-fn-remove', 'removeOrders', 5, 7),
+            symbol('uid-fn-root', 'replaceRoot', 8, 10),
+            symbol('uid-fn-either', 'patchOrPurge', 11, 12),
+          ];
+        return [];
+      };
+
+      const contracts = await extractor.extract(mockDbExecutor, dir, makeRepo(dir));
+      const graphConsumers = contracts.filter(
+        (c) => c.role === 'consumer' && c.meta.extractionStrategy === 'graph_assisted',
+      );
+
+      expect(graphConsumers.map((c) => [c.contractId, c.symbolName]).sort()).toEqual([
+        ['http::DELETE::/admin/orders', 'removeOrders'],
+        ['http::GET::/api/items', 'fetch'],
+        ['http::POST::/api/orders', 'createOrder'],
+        ['http::PUT::/api', 'replaceRoot'],
       ]);
     });
 

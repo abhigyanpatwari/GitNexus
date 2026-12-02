@@ -456,12 +456,43 @@ function normalizeConsumerPath(url: string): string | null {
 
 /**
  * Whether a consumer URL that opens with `${…}` requests `routePath` once a
- * base path stands for that part: `${API_BASE}/orders` for `/api/orders`.
+ * base path stands for that part: `${API_BASE}/orders` for `/api/orders`, and
+ * `${API_BASE}/` for the route at the base path itself.
  */
 function requestsUnderBase(url: string, routePath: string): boolean {
   if (!url.trim().startsWith('${')) return false;
   const written = normalizeConsumerPath(url);
-  return written !== null && routePath.endsWith(written);
+  return written !== null && (written === '/' || routePath.endsWith(written));
+}
+
+/**
+ * The requests an edge under a base path may come from: the ones whose URL
+ * opens with a substitution and whose path ends the route's. Two bases may
+ * give two requests the same written path (`${API}/orders`,
+ * `${ADMIN}/orders`): the edge names the callables that hold its requests,
+ * which tells them apart when different functions send them.
+ */
+async function consumersUnderBase(
+  consumers: HttpDetection[],
+  routePath: string,
+  fetchReason: string,
+  resolve: (d: HttpDetection) => Promise<ResolvedSymbol | null>,
+): Promise<HttpDetection[]> {
+  const candidates = consumers.filter((d) => requestsUnderBase(d.path, routePath));
+  const callers = callablesOfEdge(fetchReason);
+  if (candidates.length <= 1 || callers.size === 0) return candidates;
+  const held: HttpDetection[] = [];
+  for (const candidate of candidates) {
+    const symbol = await resolve(candidate);
+    if (symbol && callers.has(symbol.uid)) held.push(candidate);
+  }
+  return held;
+}
+
+/** The callables a `FETCHES` edge names in its reason, one `|via:<id>` field each. */
+function callablesOfEdge(reason: string): Set<string> {
+  const fields = reason.split('|').filter((field) => field.startsWith('via:'));
+  return new Set(fields.map((field) => field.slice('via:'.length)));
 }
 
 function contractIdFor(method: string, pathNorm: string): string {
@@ -1215,10 +1246,14 @@ export class HttpRouteExtractor implements ContractExtractor {
       let consumerCandidates = consumers.filter((d) => normalizeConsumerPath(d.path) === pathNorm);
       // The ingestion also links a request under the path its base constant
       // holds: `${API_BASE}/orders` to `/api/orders`. No request of the file is
-      // written with that path, so take the ones whose URL opens with a
-      // substitution and whose path ends the route's.
+      // written with that path.
       if (consumerCandidates.length === 0)
-        consumerCandidates = consumers.filter((d) => requestsUnderBase(d.path, pathNorm));
+        consumerCandidates = await consumersUnderBase(
+          consumers,
+          pathNorm,
+          String(row.fetchReason ?? ''),
+          (d) => resolveSymbol(filePath, d),
+        );
       if (consumerCandidates.length === 1) {
         method = consumerCandidates[0].method;
       }
