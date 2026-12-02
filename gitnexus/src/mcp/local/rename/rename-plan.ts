@@ -81,44 +81,55 @@ async function checkedRealPath(repoPath: string, filePath: string): Promise<stri
   return real;
 }
 
+/**
+ * Read `items` eight at a time, so large repositories cannot exhaust
+ * descriptors, and check each batch once it is read. A batch is read only
+ * after the one before it passed, and the first failure stops the rest.
+ */
+function inReadBatches<T, R>(
+  items: readonly T[],
+  read: (item: T) => Promise<R>,
+  check: (item: T, value: R) => void,
+): Promise<void> {
+  let chain = Promise.resolve();
+  for (let start = 0; start < items.length; start += 8) {
+    const batch = items.slice(start, start + 8);
+    chain = chain.then(async () => {
+      const values = await Promise.all(batch.map((item) => read(item)));
+      batch.forEach((item, index) => check(item, values[index]!));
+    });
+  }
+  return chain;
+}
+
 async function validateSnapshots(
   repoPath: string,
   snapshots: ReadonlyMap<string, Buffer>,
   evidence: ReadonlyMap<string, RenameSourceVersion>,
 ): Promise<void> {
-  const entries = [...snapshots];
-  // Bound concurrent reads so large repositories cannot exhaust descriptors.
   // Every source is still checked before each replacement, including unedited files.
-  for (let start = 0; start < entries.length; start += 8) {
-    const batch = entries.slice(start, start + 8);
-    const contents = await Promise.all(
-      batch.map(([file]) => fs.readFile(file).catch(rethrowVanishedSource(repoPath))),
-    );
-    for (let index = 0; index < batch.length; index++) {
-      const [file, snapshot] = batch[index]!;
-      if (contents[index]!.equals(snapshot)) continue;
+  await inReadBatches(
+    [...snapshots],
+    ([file]) => fs.readFile(file).catch(rethrowVanishedSource(repoPath)),
+    ([file, snapshot], contents) => {
+      if (contents.equals(snapshot)) return;
       throw new RenameFailure(
         'source_changed',
         `Source changed while planning rename: ${file}. Retry from current sources.`,
       );
-    }
-  }
-  const evidenceFiles = [...evidence];
-  for (let start = 0; start < evidenceFiles.length; start += 8) {
-    const batch = evidenceFiles.slice(start, start + 8);
-    const versions = await Promise.all(
-      batch.map(([file]) => readRenameSourceVersion(file).catch(rethrowVanishedSource(repoPath))),
-    );
-    for (let index = 0; index < batch.length; index++) {
-      const [file, expected] = batch[index]!;
-      const current = versions[index]!;
-      if (current.real === expected.real && current.hash === expected.hash) continue;
+    },
+  );
+  await inReadBatches(
+    [...evidence],
+    ([file]) => readRenameSourceVersion(file).catch(rethrowVanishedSource(repoPath)),
+    ([file, expected], current) => {
+      if (current.real === expected.real && current.hash === expected.hash) return;
       throw new RenameFailure(
         'source_changed',
         `Semantic evidence changed while applying rename: ${file}. Review a fresh preview.`,
       );
-    }
-  }
+    },
+  );
 }
 
 /**
