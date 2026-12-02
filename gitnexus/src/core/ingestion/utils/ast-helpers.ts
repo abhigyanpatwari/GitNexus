@@ -704,6 +704,12 @@ export interface EnclosingClassInfo {
    * node id. When absent, `classId` (the simple-tail key) is unchanged.
    */
   qualifiedClassId?: string;
+  /**
+   * The enclosing type's qualified name (e.g. "N.Box<bool>" or "N.Box")
+   * when `qualifiedNodeId` is enabled and the qualified name adds scope or
+   * normalization beyond `className`. Used to qualify member node IDs.
+   */
+  qualifiedClassName?: string;
 }
 
 /** Walk up AST to find enclosing class/struct/interface/impl, return its ID and name.
@@ -1023,7 +1029,14 @@ export const findEnclosingClassInfo = (
    * through to the generic derivation.
    */
   resolveContainerTypeOwner?: LanguageProvider['resolveContainerTypeOwner'],
-  resolveDetachedOwnerName?: LanguageProvider['resolveDetachedOwnerName'],
+  {
+    resolveDetachedOwnerName,
+    qualifiedMemberIds = false,
+  }: {
+    resolveDetachedOwnerName?: LanguageProvider['resolveDetachedOwnerName'];
+    /** Also answer `qualifiedClassName` (`ClassExtractor.qualifiedMemberIds`). */
+    qualifiedMemberIds?: boolean;
+  } = {},
 ): EnclosingClassInfo | null => {
   let current = node.parent;
   let iterations = 0;
@@ -1282,6 +1295,20 @@ export const findEnclosingClassInfo = (
         // unchanged. (Go receiver / Rust impl branches return earlier and are
         // intentionally untouched here.)
         const qualifiedOwnerName = getQualifiedOwnerName?.(current, nameNode.text);
+        // Member ids keep the class's own template arguments (`N.Box<bool>`)
+        // unless the qualified path already carries them.
+        let qualifiedClassName: string | undefined;
+        if (qualifiedMemberIds && qualifiedOwnerName != null) {
+          const templateSuffix = nameNode.text.slice(stripTemplateArguments(nameNode.text).length);
+          const trailingOwnerSegment = qualifiedOwnerName.slice(
+            qualifiedOwnerName.lastIndexOf('.') + 1,
+          );
+          const memberOwnerName =
+            templateSuffix && !trailingOwnerSegment.includes('<')
+              ? `${qualifiedOwnerName}${templateSuffix}`
+              : qualifiedOwnerName;
+          if (memberOwnerName !== nameNode.text) qualifiedClassName = memberOwnerName;
+        }
         const qualifiedClassId =
           qualifiedOwnerName != null && qualifiedOwnerName !== nameNode.text
             ? generateId(
@@ -1297,6 +1324,7 @@ export const findEnclosingClassInfo = (
           classId: generateId(label, `${filePath}:${classIdName}`),
           className: nameNode.text,
           ...(qualifiedClassId !== undefined ? { qualifiedClassId } : {}),
+          ...(qualifiedClassName !== undefined ? { qualifiedClassName } : {}),
         };
       }
     }

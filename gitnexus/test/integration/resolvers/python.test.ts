@@ -5061,3 +5061,232 @@ def uses_root():
     ]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// Forward-referenced annotations: a parameter or return annotation may name a
+// class bound LATER in the file, including the class the method belongs to
+// (`def from_config(cls) -> "UserService"`). Python never evaluates a quoted
+// (or `from __future__ import annotations`) annotation at the `def`; for call
+// graph inference the annotated value is used at call time, after the module
+// has executed, so the class must be found even though it is bound later.
+// ---------------------------------------------------------------------------
+
+describe('Python forward-referenced parameter and return annotations', () => {
+  let repoDir: string;
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-python-forward-annotations-'));
+    writeFixtureRepo(repoDir, {
+      'service.py': `class UserService:
+    @classmethod
+    def from_config(cls, config: dict) -> "UserService":
+        return cls()
+
+    def with_name(self, name: str) -> "UserService":
+        return self
+
+    @staticmethod
+    def report() -> "Report":
+        return Report()
+
+    def merge(self, other: "UserService") -> bool:
+        return other.run()
+
+    def run(self) -> bool:
+        return True
+
+
+def export(target: "Report") -> bool:
+    return target.store()
+
+
+def make_report() -> "Report":
+    return Report()
+
+
+class Report:
+    def store(self) -> bool:
+        return True
+`,
+      'rebound.py': `class Config:
+    def first(self) -> bool:
+        return True
+
+
+def read_first(config: Config) -> bool:
+    return config.first()
+
+
+class Config:
+    def second(self) -> bool:
+        return True
+
+
+def read_second(config: Config) -> bool:
+    return config.second()
+`,
+      'app.py': `from service import UserService, make_report
+
+
+def from_factory():
+    svc = UserService.from_config({})
+    svc.run()
+
+
+def from_fluent():
+    svc = UserService().with_name("x")
+    svc.run()
+
+
+def from_later_class():
+    rep = UserService.report()
+    rep.store()
+
+
+def from_free_function():
+    rep = make_report()
+    rep.store()
+`,
+      'unicode.py': `def use_before(x: "Étoile") -> bool:
+    return x.finish()
+
+
+class Étoile:
+    def finish(self) -> bool:
+        return True
+
+
+def use_after(x: "Étoile") -> bool:
+    return x.finish()
+`,
+      'settings.py': `class Config:
+    def load(self) -> bool:
+        return True
+`,
+      'eager.py': `from settings import Config
+
+
+class Service:
+    def configure(self, cfg: Config) -> bool:
+        return cfg.load()
+
+    class Config:
+        def load(self) -> bool:
+            return False
+`,
+      // The name is bound before the def and rebound after it. A deferred
+      // annotation reads the module-end binding, as typing.get_type_hints does.
+      'postponed.py': `from __future__ import annotations
+
+from settings import Config
+
+
+def read_postponed(cfg: Config) -> bool:
+    return cfg.load()
+
+
+class Config:
+    def load(self) -> bool:
+        return False
+`,
+      'quoted.py': `from settings import Config
+
+
+def read_quoted(cfg: "Config") -> bool:
+    return cfg.load()
+
+
+class Config:
+    def load(self) -> bool:
+        return False
+`,
+      'redefined.py': `class Config:
+    def first(self) -> bool:
+        return True
+
+
+def read_deferred(config: "Config") -> bool:
+    return config.second()
+
+
+class Config:
+    def second(self) -> bool:
+        return True
+`,
+    });
+    result = await runPipelineFromRepo(repoDir, () => {});
+  }, 60000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  const callsFrom = (source: string): string[] =>
+    getRelationships(result, 'CALLS')
+      .filter((c) => c.source === source)
+      .map((c) => `${c.target}@${c.targetFilePath}`)
+      .sort();
+
+  it('types a classmethod factory that returns its own class', () => {
+    expect(callsFrom('from_factory')).toEqual(['from_config@service.py', 'run@service.py']);
+  });
+
+  it('types an instance method that returns its own class', () => {
+    expect(callsFrom('from_fluent')).toContain('run@service.py');
+  });
+
+  it('types a method returning a class defined later in the file', () => {
+    expect(callsFrom('from_later_class')).toEqual(['report@service.py', 'store@service.py']);
+  });
+
+  it('types a free function returning a class defined later in the file', () => {
+    expect(callsFrom('from_free_function')).toEqual(['make_report@service.py', 'store@service.py']);
+  });
+
+  it('types a parameter annotated with the enclosing class', () => {
+    expect(callsFrom('merge')).toEqual(['run@service.py']);
+  });
+
+  it('types a parameter annotated with a class defined later in the file', () => {
+    expect(callsFrom('export')).toEqual(['store@service.py']);
+  });
+
+  it('keeps the position for an eager annotation already bound at the def, so a later rebinding does not hide it', () => {
+    expect(callsFrom('read_first')).toEqual(['first@rebound.py']);
+    expect(callsFrom('read_second')).toEqual(['second@rebound.py']);
+  });
+
+  it('types a quoted Unicode class name before and after its declaration', () => {
+    expect(callsFrom('use_before')).toEqual(['finish@unicode.py']);
+    expect(callsFrom('use_after')).toEqual(['finish@unicode.py']);
+  });
+
+  it('reads an unquoted annotation where the def runs, not from a later class-local name', () => {
+    expect(callsFrom('configure')).toEqual(['load@settings.py']);
+  });
+
+  const callEdgesIn = (file: string): string[] =>
+    getRelationships(result, 'CALLS')
+      .filter((c) => c.sourceFilePath === file)
+      .map((c) => `${c.rel.sourceId} -> ${c.rel.targetId} @ ${c.targetFilePath}`)
+      .sort();
+
+  it('reads a future-deferred annotation as of module end when its import is rebound after the def', () => {
+    expect(callEdgesIn('postponed.py')).toEqual([
+      'Function:postponed.py:read_postponed -> Method:postponed.py:Config.load#0 @ postponed.py',
+    ]);
+  });
+
+  it('reads a quoted annotation as of module end when its import is rebound after the def', () => {
+    expect(callEdgesIn('quoted.py')).toEqual([
+      'Function:quoted.py:read_quoted -> Method:quoted.py:Config.load#0 @ quoted.py',
+    ]);
+  });
+
+  it('reads a quoted annotation as of module end when its class is redefined after the def', () => {
+    expect(callEdgesIn('redefined.py')).toEqual([
+      'Function:redefined.py:read_deferred -> Method:redefined.py:Config.second#0 @ redefined.py',
+    ]);
+  });
+});

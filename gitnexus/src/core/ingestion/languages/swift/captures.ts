@@ -57,6 +57,42 @@ import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 
+const SWIFT_INTEGER_LITERALS = new Set([
+  'integer_literal',
+  'hex_literal',
+  'oct_literal',
+  'bin_literal',
+]);
+
+/**
+ * A Swift subscript (`repos[0]`, a call node whose suffix is `[...]`) selects
+ * one element only with a single unlabeled integer-literal operand. A range, a
+ * range held in a variable, a labeled operand (`repos[keyPath: 0]`, a
+ * user-defined subscript) or any other operand may select a slice or call an
+ * overload, so it is left unresolved.
+ */
+function swiftSubscriptSelectsElement(subscript: SyntaxNode): boolean {
+  const operands = subscript.lastNamedChild?.firstNamedChild?.namedChildren ?? [];
+  if (operands.length !== 1) return false;
+  const [operand] = operands;
+  if (operand.childForFieldName('name') !== null) return false;
+  return SWIFT_INTEGER_LITERALS.has((operand.childForFieldName('value') ?? operand).type);
+}
+
+/**
+ * Structural receiver chain for a call whose receiver is itself an
+ * expression, so resolution can type it by folding over structure instead of
+ * re-parsing the receiver's source text. Self-gating: a non-call match, an
+ * absent receiver, or a chain with no nameable base all leave `grouped`
+ * untouched.
+ */
+function synthesizeSwiftReceiverChain(
+  grouped: Record<string, Capture>,
+  receiverNode: SyntaxNode | undefined,
+): void {
+  synthesizeReceiverChainCapture(grouped, receiverNode, undefined, swiftSubscriptSelectsElement);
+}
+
 /**
  * Name of the type that lexically owns `node` — the nearest enclosing
  * `class_declaration` (which in tree-sitter-swift is also how `struct` and
@@ -210,12 +246,7 @@ export function emitSwiftScopeCaptures(
           continue;
         }
       }
-      // Structural receiver chain for a call whose receiver is itself an
-      // expression, so resolution can type it by folding over structure
-      // instead of re-parsing the receiver's source text. Self-gating: a
-      // non-call match, an absent receiver, or a chain with no nameable base
-      // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
       out.push(grouped); // defensive fallback
       continue;
     }
@@ -281,12 +312,7 @@ export function emitSwiftScopeCaptures(
       const span = `${navNode.startIndex}-${navNode.endIndex}`;
       if (seenReadSpans.has(span)) continue;
       seenReadSpans.add(span);
-      // Structural receiver chain for a call whose receiver is itself an
-      // expression, so resolution can type it by folding over structure
-      // instead of re-parsing the receiver's source text. Self-gating: a
-      // non-call match, an absent receiver, or a chain with no nameable base
-      // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
       out.push(grouped);
       continue;
     }
@@ -378,12 +404,7 @@ export function emitSwiftScopeCaptures(
           );
         }
       }
-      // Structural receiver chain for a call whose receiver is itself an
-      // expression, so resolution can type it by folding over structure
-      // instead of re-parsing the receiver's source text. Self-gating: a
-      // non-call match, an absent receiver, or a chain with no nameable base
-      // all leave `grouped` untouched.
-      synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+      synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
       out.push(grouped);
 
       const recvNode = nodeIfType(nodeMap['@scope.function'], ...RECEIVER_NODE_TYPES);
@@ -454,12 +475,7 @@ export function emitSwiftScopeCaptures(
       }
     }
 
-    // Structural receiver chain for a call whose receiver is itself an
-    // expression, so resolution can type it by folding over structure
-    // instead of re-parsing the receiver's source text. Self-gating: a
-    // non-call match, an absent receiver, or a chain with no nameable base
-    // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(grouped, nodeMap['@reference.receiver']);
+    synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
     out.push(grouped);
   }
 
