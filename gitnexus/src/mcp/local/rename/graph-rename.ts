@@ -53,6 +53,7 @@ import {
   type OccurrenceEdit,
 } from './rename-plan.js';
 import { markFault } from '../../../core/fault-class.js';
+import { rethrowVanishedSource } from '../path-fault.js';
 import { renameResolutionVersion, type RenameResolutionVersion } from './resolution-version.js';
 
 interface GraphRenamePlan extends RenamePlan {
@@ -123,8 +124,8 @@ export async function planGraphRename(
     const existing = contents.get(filePath);
     if (existing !== undefined) return existing;
     const absolute = repositoryPath(repoPath, filePath);
-    repositoryPath(root, await fs.realpath(absolute));
-    const bytes = await fs.readFile(absolute);
+    repositoryPath(root, await fs.realpath(absolute).catch(rethrowVanishedSource(repoPath)));
+    const bytes = await fs.readFile(absolute).catch(rethrowVanishedSource(repoPath));
     const content = bytes.toString('utf8');
     if (!Buffer.from(content, 'utf8').equals(bytes)) {
       throw new RenameFailure(

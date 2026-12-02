@@ -357,14 +357,9 @@ export async function renameSymbol(
           'source_set_changed',
           'The source-file set changed while planning. Re-analyze and preview again.',
         );
-      result.plan_token = await previewPlans.remember(
-        repoPath,
-        plan,
-        graphNodes,
-        referenceFiles,
-        sources,
-        resolution,
-      );
+      result.plan_token = await previewPlans
+        .remember(repoPath, plan, graphNodes, referenceFiles, sources, resolution)
+        .catch(rethrowVanishedSource(repoPath));
     }
     return result;
   } catch (error) {

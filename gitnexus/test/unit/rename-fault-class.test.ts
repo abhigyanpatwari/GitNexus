@@ -375,6 +375,46 @@ describe('rename failures a language provider causes', () => {
     expect(scope.fault()).toBe('server');
   });
 
+  // Planning reads each source itself; a change under it mid-plan is classed
+  // as at apply time.
+  it.each([
+    ['the source is removed', 'client', (dir: string) => fs.rm(path.join(dir, file))],
+    [
+      'the source is replaced by a directory',
+      'client',
+      async (dir: string) => {
+        await fs.rm(path.join(dir, file));
+        await fs.mkdir(path.join(dir, file));
+      },
+    ],
+    ['the repository root is removed', 'server', (dir: string) => fs.rm(dir, { recursive: true })],
+  ] as const)(
+    'a preview when %s during planning is a %s fault',
+    async (_label, expected, change) => {
+      const source = path.join(root, file);
+      const readFile = fs.readFile.bind(fs);
+      let changed = false;
+      vi.spyOn(fs, 'readFile').mockImplementation(
+        async (...args: Parameters<typeof fs.readFile>) => {
+          if (args[0] === source && !changed) {
+            changed = true;
+            await change(root);
+          }
+          return readFile(...args);
+        },
+      );
+      const scope = createFaultScope();
+      const result = await scope.run(() =>
+        renameSymbol(root, symbol, { new_name: 'renamed', dry_run: true }, nodes),
+      );
+      expect(result).toMatchObject({
+        status: 'error',
+        error: expect.stringMatching(/^(ENOENT|EISDIR): /),
+      });
+      expect(scope.fault()).toBe(expected);
+    },
+  );
+
   it('a provider that cannot prove a reference is a client fault', async () => {
     vi.spyOn(provider, 'validateName').mockImplementation(() => {
       throw new RenameFailure('unsupported_reference', 'Provider cannot prove this reference.');
