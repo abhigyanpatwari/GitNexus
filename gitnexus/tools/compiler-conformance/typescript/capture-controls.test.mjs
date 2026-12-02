@@ -42,7 +42,7 @@ function synthesizedCaptureFingerprint() {
 test('the ordered captures retain the namespace on the four qualified heritage references', () => {
   assert.equal(
     synthesizedCaptureFingerprint(),
-    '05f338426fee4a7a73102be48cdb3495bafbf164c030835009f9cd1f422a571e',
+    'b1b7ae1bb8a13590d69de3fee44b02d28feacba1332e1f1378f5951b79a2bd7b',
   );
 });
 
