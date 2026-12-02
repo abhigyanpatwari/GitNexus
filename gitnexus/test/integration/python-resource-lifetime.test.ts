@@ -355,6 +355,7 @@ it.each(['memory', 'streaming', 'replay'])(
         'Dynamic',
         'Yielded',
         'ImportedNext',
+        'WalrusSet',
         'ModuleSet',
         'ImportedSet',
         'AssignedSet',
@@ -387,7 +388,7 @@ it.each(['memory', 'streaming', 'replay'])(
       await writeFile(
         join(repo, 'patches.py'),
         [
-          'from resources import Direct, Alias as Imported, Dynamic, ModuleSet, ImportedSet, AssignedSet, ModuleDel, ImportedDel, Shadow, ShadowModule',
+          'from resources import Direct, Alias as Imported, Dynamic, WalrusSet, ModuleSet, ImportedSet, AssignedSet, ModuleDel, ImportedDel, Shadow, ShadowModule',
           'import builtins as b',
           'from builtins import setattr as install, delattr as remove',
           'import resources as lib',
@@ -401,6 +402,8 @@ it.each(['memory', 'streaming', 'replay'])(
           'setattr(Dynamic, "close", deferred)',
           'b.setattr(ModuleSet, "close", deferred)',
           'install(ImportedSet, "close", deferred)',
+          'if (walrus := setattr):',
+          '    walrus(WalrusSet, "close", deferred)',
           'saved = b.setattr',
           'saved(AssignedSet, "close", deferred)',
           'b.delattr(ModuleDel, "close")',
