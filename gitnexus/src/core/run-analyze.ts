@@ -1876,6 +1876,41 @@ export async function runFullAnalysis(
   });
 }
 
+function scannedPathDigest(paths: string[]): string {
+  // Preserve code-unit order so persisted digests do not depend on the host locale.
+  const inputs = paths
+    .filter((rel) => !isGitNexusManagedPath(rel))
+    .sort((left, right) => {
+      if (left < right) return -1;
+      if (left > right) return 1;
+      return 0;
+    });
+  return createHash('sha256').update(JSON.stringify(inputs)).digest('hex');
+}
+
+/** Git can be clean while a local ignore rule changes the input set. */
+async function matchesCleanIndexCoverage(repoPath: string, meta: RepoMeta): Promise<boolean> {
+  if (!meta.fileHashes) return true;
+  // Older receipts have only indexed file paths. Use them for the first
+  // comparison; subsequent runs stamp the scan even if some inputs produce
+  // no hashed File node.
+  const recorded =
+    meta.indexCoverage?.scannedPathDigest ?? scannedPathDigest(Object.keys(meta.fileHashes));
+  try {
+    // Unlike status, analyze must honor the current scan settings so an
+    // explicit policy change that admits or excludes files triggers a refresh.
+    const inputs = await walkRepositoryPaths(repoPath, undefined, {
+      quiet: true,
+      failOnEnumerationError: true,
+      failStatForPaths: new Set(Object.keys(meta.fileHashes)),
+    });
+    return scannedPathDigest(inputs.map((file) => file.path)) === recorded;
+  } catch {
+    // An incomplete scan cannot prove freshness.
+    return false;
+  }
+}
+
 /** Prove that a previously indexed dirty snapshot still covers the same readable bytes. */
 async function matchesIndexedDirtyWorktree(repoPath: string, meta: RepoMeta): Promise<boolean> {
   const { fileHashes, indexCoverage } = meta;
@@ -1913,7 +1948,8 @@ async function matchesIndexedDirtyWorktree(repoPath: string, meta: RepoMeta): Pr
       quiet: true,
       // Enable the walker's enumeration-error reporting: an unreadable subtree
       // must not be mistaken for an unchanged input set.
-      onPathsDiscovered: async () => {},
+      failOnEnumerationError: true,
+      failStatForPaths: new Set(Object.keys(fileHashes)),
     });
     const currentPaths = files
       .map((file) => file.path)
@@ -3079,6 +3115,10 @@ async function runFullAnalysisInner(
             !indexedContentChanged && indexedDirtyPaths.length > 0 && liveDirtyPaths.length === 0;
         }
       }
+      if (!dirty && !indexedContentChanged) {
+        indexedContentChanged = !(await matchesCleanIndexCoverage(repoPath, existingMeta));
+        reconciledCleanCoverage &&= !indexedContentChanged;
+      }
       // Registration wrinkle around the fast path (#2264). A prior
       // `analyze --name X` that hit a name collision writes meta.json (meta-save
       // runs before registerRepo) then fails before registering, leaving the
@@ -3595,6 +3635,10 @@ async function runFullAnalysisInner(
   // ── Phase 1: Full Pipeline (0–60%) ────────────────────────────────
   let pipelineResult;
   let inputFileHashes: Map<string, string> | undefined;
+  let inputScannedPathDigest: string | undefined;
+  const previouslyIndexedPaths = existingMeta?.fileHashes
+    ? new Set(Object.keys(existingMeta.fileHashes))
+    : undefined;
   try {
     if (repoHasGit) {
       // Capture freshness before parsing. Hashing afterward can certify an edit
@@ -3602,12 +3646,13 @@ async function runFullAnalysisInner(
       // A concurrent edit now differs from this receipt on the next analysis.
       const inputs = await walkRepositoryPaths(repoPath, undefined, {
         quiet: true,
-        onPathsDiscovered: async () => {},
+        failOnEnumerationError: true,
+        failStatForPaths: previouslyIndexedPaths,
       });
-      inputFileHashes = await computeFileHashes(
-        repoPath,
-        inputs.map((file) => file.path),
-      );
+      // Use the returned paths after size filtering, just like the clean check.
+      const inputPaths = inputs.map((file) => file.path);
+      inputScannedPathDigest = scannedPathDigest(inputPaths);
+      inputFileHashes = await computeFileHashes(repoPath, inputPaths);
     }
     callbacks.signal?.throwIfAborted();
     const { runPipelineFromRepo } = await import('./ingestion/pipeline.js');
@@ -3668,6 +3713,7 @@ async function runFullAnalysisInner(
         fetchWrappers: options.fetchWrappers,
         routeHookConfig: options.routeHookConfig,
         skipDerivedGraphPhases,
+        previouslyIndexedPaths,
         springActuatorPath: options.springActuatorPath,
         asyncApiSpecPath: options.asyncApiSpecPath,
         springActuatorScanExclusions,
@@ -6132,6 +6178,7 @@ async function runFullAnalysisInner(
             // Stamped only when set, so indexes built without the option keep
             // their existing metadata shape.
             ...includeDotDirsCoverage(),
+            scannedPathDigest: inputScannedPathDigest,
             dirtyPaths: (
               listWorkingTreeDirtyPaths(repoPath) ?? Object.keys(newFileHashesRecord)
             ).filter(
