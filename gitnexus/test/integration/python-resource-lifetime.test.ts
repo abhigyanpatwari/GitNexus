@@ -354,6 +354,7 @@ it.each(['memory', 'streaming', 'replay'])(
         'Qualified',
         'Dynamic',
         'Yielded',
+        'ImportedNext',
         'ModuleSet',
         'ImportedSet',
         'AssignedSet',
@@ -390,7 +391,7 @@ it.each(['memory', 'streaming', 'replay'])(
           'import builtins as b',
           'from builtins import setattr as install, delattr as remove',
           'import resources as lib',
-          'from dependencies import owner_Yielded',
+          'from dependencies import owner_Yielded, owner_ImportedNext',
           'async def deferred(self):',
           '    self.closed = True',
           'Direct.close = deferred',
@@ -417,6 +418,11 @@ it.each(['memory', 'streaming', 'replay'])(
           'generator = owner_Yielded()',
           'received = next(generator)',
           'received.close = lambda: None',
+          'def imported_next():',
+          '    from builtins import next',
+          '    patched = next(owner_ImportedNext())',
+          '    patched.close = lambda: None',
+          'imported_next()',
         ].join('\n'),
       );
       const streamGraphEmit = mode === 'streaming';
