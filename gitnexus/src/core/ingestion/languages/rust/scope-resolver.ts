@@ -4,7 +4,14 @@ import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
 import { rustProvider } from '../rust.js';
-import { rustArityCompatibility, rustMergeBindings, resolveRustImportTarget } from './index.js';
+import {
+  rustArityCompatibility,
+  rustMergeBindings,
+  resolveRustImportTarget,
+  rustWildcardCollisionNamespaces,
+  rustModuleItemsNamed,
+  rustWildcardNames,
+} from './index.js';
 import { populateRustOwners } from './method-owners.js';
 import { resolveRustQualifiedCallee, resolveRustQualifiedFreeCall } from './qualified-call.js';
 import { populateRustRangeBindings } from './range-binding.js';
@@ -162,6 +169,15 @@ export const rustScopeResolver: ScopeResolver = {
 
   resolveImportTarget: (targetRaw, fromFile, allFilePaths, resolutionConfig, context) =>
     resolveRustImportTarget(targetRaw, fromFile, allFilePaths, resolutionConfig, context),
+
+  // `use m::*` binds m's items and everything m republishes (#821), skipping
+  // what the importer cannot see; a name two globs supply as different items
+  // of one namespace is ambiguous (E0659) and binds neither. One name carries
+  // an item per namespace, so `use m::x` binds m's `mod x` and `fn x` alike.
+  filterWildcardNames: rustWildcardNames,
+  exclusiveWildcardReexports: true,
+  wildcardCollisionNamespaces: rustWildcardCollisionNamespaces,
+  moduleItemsNamed: rustModuleItemsNamed,
 
   mergeBindings: (existing, incoming, scopeId) => rustMergeBindings(existing, incoming, scopeId),
 
