@@ -220,70 +220,19 @@ describe('routeMatches', () => {
 // ---------------------------------------------------------------------------
 
 describe('response shape extraction edge cases', () => {
-  // Helper that simulates the pipeline's brace-depth parser
-  function extractKeysFromContent(content: string): string[] {
-    const keys: string[] = [];
-    const jsonPattern = /\.json\s*\(/g;
-    let jsonMatch;
-    while ((jsonMatch = jsonPattern.exec(content)) !== null) {
-      const startIdx = jsonMatch.index + jsonMatch[0].length;
-      let i = startIdx;
-      while (i < content.length && content[i] !== '{' && content[i] !== ')') i++;
-      if (i >= content.length || content[i] !== '{') continue;
-      let depth = 0;
-      let keyStart = -1;
-      let inString: string | null = null;
-      for (let j = i; j < content.length; j++) {
-        const ch = content[j];
-        if (inString) {
-          if (ch === '\\') {
-            j++;
-            continue;
-          }
-          if (ch === inString) inString = null;
-          continue;
-        }
-        if (ch === '"' || ch === "'" || ch === '`') {
-          inString = ch;
-          continue;
-        }
-        if (ch === '{') {
-          depth++;
-          continue;
-        }
-        if (ch === '}') {
-          depth--;
-          if (depth === 0) break;
-          continue;
-        }
-        if (depth !== 1) continue;
-        if (keyStart === -1 && /[a-zA-Z_$]/.test(ch)) {
-          keyStart = j;
-        } else if (keyStart !== -1 && !/[a-zA-Z0-9_$]/.test(ch)) {
-          const key = content.slice(keyStart, j);
-          const rest = content.slice(j).trimStart();
-          if (rest[0] === ':' || rest[0] === ',' || rest[0] === '}') {
-            keys.push(key);
-          }
-          keyStart = -1;
-        }
-      }
-    }
-    return [...new Set(keys)];
-  }
+  const extractKeysFromContent = (content: string): string[] =>
+    extractResponseShapes(content).responseKeys ?? [];
 
   it('extracts simple shorthand properties', () => {
     const keys = extractKeysFromContent('res.json({ data, total })');
     expect(keys).toEqual(['data', 'total']);
   });
 
-  it('extracts key-value properties (values that look like identifiers are also captured)', () => {
-    // Limitation: the text-based parser can't distinguish `data: grants` (key-value)
-    // from `grants` (shorthand). Identifier values followed by , are captured as keys.
-    // This is acceptable — false positive keys are better than missed keys.
+  it('extracts key-value properties without their values', () => {
+    // `grants` is a value here and a key in `{ grants }`. A value recorded as
+    // a key hides the consumer that reads `.grants` from a `{ data }` response.
     const keys = extractKeysFromContent('res.json({ data: grants, count: 5 })');
-    expect(keys).toContain('data');
-    expect(keys).toContain('count');
+    expect(keys).toEqual(['data', 'count']);
   });
 
   it('handles nested objects without extracting inner keys', () => {

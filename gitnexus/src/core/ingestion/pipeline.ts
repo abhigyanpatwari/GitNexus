@@ -60,6 +60,8 @@ import {
 } from './pipeline-phases/index.js';
 
 export interface PipelineOptions {
+  /** Protect these previously indexed paths from deletion after an incomplete stat scan. */
+  previouslyIndexedPaths?: ReadonlySet<string>;
   /** Receive each source site's binding after the scope-resolution phase emits graph edges. */
   onScopeResolved?: Parameters<typeof runScopeResolution>[0]['onResolved'];
   /** Cooperative cancellation checked between parser dispatch and graph phases. */
