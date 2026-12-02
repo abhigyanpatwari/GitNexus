@@ -459,6 +459,50 @@ describe('vector pool budget scaling', () => {
     expect(automatic.embedding.vectorPoolBytes).toBe(4096 * MIB);
   });
 
+  it('admits an explicit budget for a non-embedding run without charging the vector pool', () => {
+    // Reported from a 96,384 MiB host: 60,000 MiB explicit budget with a
+    // 42,000 MiB pinned heap was admitted before the explicit vector pool
+    // landed. A run that never embeds must not reserve pool, model or queue.
+    const input = {
+      effectiveMemoryBytes: 96_384 * MIB,
+      availableCpus: 24,
+      totalMb: 60_000,
+      mainHeapMb: 42_000,
+      modelMemoryMb: 0,
+      includeEmbeddings: false,
+    };
+    const budget = resolveAnalysisResourceBudget(input);
+    expect(budget.mainHeapMb).toBe(42_000);
+    expect(budget.automatic).toBe(false);
+    expect(budget.embedding.vectorPoolBytes).toBe(0);
+    expect(budget.embedding.modelBytes).toBe(0);
+    expect(budget.embedding.queueBytes).toBe(0);
+    expect(budget.embedding.reservedBytes).toBe(0);
+    expect(budget.parse.reservedBytes).toBeLessThanOrEqual(budget.totalBytes);
+    // The same heap is still correctly rejected when the run does embed.
+    expect(() =>
+      resolveAnalysisResourceBudget({ ...input, includeEmbeddings: true }),
+    ).toThrow('cannot admit');
+  });
+
+  it.each([
+    ['local', 2048],
+    ['HTTP', 0],
+  ])('keeps the vector pool reservation for %s embeddings', (_name, modelMemoryMb) => {
+    const budget = resolveAnalysisResourceBudget({
+      effectiveMemoryBytes: 96_384 * MIB,
+      availableCpus: 24,
+      totalMb: 60_000,
+      mainHeapMb: 30_000,
+      modelMemoryMb,
+      includeEmbeddings: true,
+    });
+    expect(budget.embedding.vectorPoolBytes).toBe(7_500 * MIB);
+    expect(budget.embedding.modelBytes).toBe(modelMemoryMb * MIB);
+    expect(budget.embedding.reservedBytes).toBeGreaterThan(budget.mainHeapMb * MIB);
+    expect(budget.embedding.reservedBytes).toBeLessThanOrEqual(budget.totalBytes);
+  });
+
   it('admits a pinned 33000 MiB main heap without embeddings, as on the base', () => {
     // The first version of the explicit-scaling fix removed the 4096 MiB pool
     // ceiling from automatic sizing too, pushing the fixed allocations past

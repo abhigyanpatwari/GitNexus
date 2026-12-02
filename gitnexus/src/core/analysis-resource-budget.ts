@@ -24,6 +24,10 @@ export interface AnalysisResourceRequest {
   preferredWorkers?: number;
   /** Resume/sync can admit embeddings without reserving parser workers. */
   includeParsing?: boolean;
+  /** False when this invocation will not embed anything: the vector pool,
+   * model and embedding queues are not charged, and the embedding phase
+   * reports no reservation. Defaults to true. */
+  includeEmbeddings?: boolean;
   /** False when the parser pool cannot enforce a worker's own heap cap (V8's
    * flags are frozen, or the heap flags read do not explain the main heap);
    * every worker then inherits the main heap and is charged for it. Defaults
@@ -146,22 +150,32 @@ export function resolveAnalysisResourceBudget(
       : integer(request.graphPoolBytes, 'graph pool bytes', MIN_GRAPH_POOL_BYTES);
   // Zero is the native engine's unbounded override, never a bounded allocation.
   const graphPoolMb = Math.ceil(graphPoolBytes / MIB);
+  // A run without embeddings never opens the vector pool, loads a model or
+  // queues embedding input, so charging those reservations would reject an
+  // explicit budget that fits the phases this invocation actually runs.
+  const includeEmbeddings = request.includeEmbeddings !== false;
   // Automatic sizing must stay unchanged: the 4096 MiB ceiling keeps the
   // default pool fixed on large hosts and preserves the existing admission
   // decision. Only an explicit --resource-budget lets the HNSW buffer pool
   // grow past that ceiling, since that is the regime where larger repos need
   // more embedding capacity.
-  const vectorPoolMb = automatic
-    ? Math.max(VECTOR_POOL_MB, Math.min(4096, Math.floor(totalMb / 8)))
-    : Math.max(VECTOR_POOL_MB, Math.floor(totalMb / 8));
-  const modelMb = integer(request.modelMemoryMb, 'model reservation', 0);
+  const vectorPoolMb = !includeEmbeddings
+    ? 0
+    : automatic
+      ? Math.max(VECTOR_POOL_MB, Math.min(4096, Math.floor(totalMb / 8)))
+      : Math.max(VECTOR_POOL_MB, Math.floor(totalMb / 8));
+  const modelMb = includeEmbeddings
+    ? integer(request.modelMemoryMb, 'model reservation', 0)
+    : 0;
   if (modelMb > 0 && modelMb < 512)
     throw new Error(
       'Local model reservation must be at least 512 MiB for heap and native allocations',
     );
   // A supported 10 MiB source node needs its full text/AST working set. Larger
   // explicit budgets must be able to admit it without truncating its content.
-  const queueMb = Math.max(16, Math.min(512, Math.floor(totalMb / 32)));
+  const queueMb = includeEmbeddings
+    ? Math.max(16, Math.min(512, Math.floor(totalMb / 32)))
+    : 0;
   const embeddingFixedMb =
     headroomMb + supervisorMb + graphPoolMb + vectorPoolMb + modelMb + queueMb;
   const includeParsing = request.includeParsing !== false;
@@ -266,7 +280,9 @@ export function resolveAnalysisResourceBudget(
       `Parser workers do not fit resource budget ${totalMb} MiB; reduce workers or explicit heap reservations`,
     );
   }
-  const embeddingReservedMb = mainHeapMb + embeddingFixedMb;
+  // The embedding phase shares the main heap but only runs when this
+  // invocation may embed; otherwise it reserves nothing.
+  const embeddingReservedMb = includeEmbeddings ? mainHeapMb + embeddingFixedMb : 0;
   return Object.freeze({
     totalBytes,
     automatic,
