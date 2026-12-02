@@ -194,26 +194,22 @@ export const DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE =
 
 /**
  * Wrapper chains (outermost first) a callable initializer may sit under and
- * still bind the declared name: `const F = (fn)`, `fn as T`, `fn satisfies T`,
- * the parenthesized arrow an `as` / `satisfies` needs (`((p) => …) as FC`),
- * and each assertion inside one more pair of parentheses
- * (`(fn as T)`, `(((p) => …) as FC)`). A query has a fixed depth, so further
- * redundant parentheses, which formatters remove, are not followed.
+ * still bind the declared name: `const F = (fn)`, and each assertion
+ * (`fn as T`, `fn satisfies T`, `fn!`) bare, around the parenthesized arrow it
+ * needs (`((p) => …) as FC`), inside one more pair of parentheses
+ * (`(fn as T)`), or both (`((() => …)!)`). A query has a fixed depth, so
+ * stacked assertions and further redundant parentheses, which formatters
+ * remove, are not followed: every extra nesting level multiplies the query.
  * JavaScript has only the parentheses.
  */
 export const TS_INITIALIZER_WRAPPERS: readonly (readonly string[])[] = [
   ['parenthesized_expression'],
-  ['as_expression'],
-  ['satisfies_expression'],
-  ['as_expression', 'parenthesized_expression'],
-  ['satisfies_expression', 'parenthesized_expression'],
-  ['parenthesized_expression', 'as_expression'],
-  ['parenthesized_expression', 'satisfies_expression'],
-  ['parenthesized_expression', 'as_expression', 'parenthesized_expression'],
-  ['parenthesized_expression', 'satisfies_expression', 'parenthesized_expression'],
-  ['non_null_expression'],
-  ['non_null_expression', 'parenthesized_expression'],
-  ['parenthesized_expression', 'non_null_expression'],
+  ...['as_expression', 'satisfies_expression', 'non_null_expression'].flatMap((assertion) => [
+    [assertion],
+    [assertion, 'parenthesized_expression'],
+    ['parenthesized_expression', assertion],
+    ['parenthesized_expression', assertion, 'parenthesized_expression'],
+  ]),
 ];
 export const JS_INITIALIZER_WRAPPERS: readonly (readonly string[])[] = [
   ['parenthesized_expression'],
@@ -240,7 +236,8 @@ export function wrappedCallableDeclarationQueries(
 ): string {
   // Only the first argument: a wrapper's later inline function is a helper
   // (`memo(Card, (prev, next) => …)`'s comparator), not the value it returns.
-  const fn = `. [(arrow_function) (function_expression)]${captures.fn}`;
+  // Comments are named nodes, so the anchor steps over them explicitly.
+  const fn = `. (comment)* . [(arrow_function) (function_expression)]${captures.fn}`;
   const values: { value: string; predicate: string }[] = [
     {
       value: `[(arrow_function) (function_expression) (generator_function)]${captures.fn}`,

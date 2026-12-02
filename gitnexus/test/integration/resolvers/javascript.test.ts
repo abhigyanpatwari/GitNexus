@@ -1016,6 +1016,8 @@ export const hoc = (wrap(() => helper()));
 export const mapped = (xs.map(() => helper()));
 export const escapedHoc = (wr\\u0061p(() => helper()));
 export const escapedTimer = (set\\u0054imeout(() => helper(), 0));
+export const commentedHoc = (wrap(/* note */ () => helper()));
+export const commentedValue = (wrap(/* note */ helper, () => helper()));
 `,
     'use.js':
       "import { paren, hoc } from './lib';\nexport function useAll() { return paren() + hoc(); }\n",
@@ -1034,19 +1036,22 @@ export const escapedTimer = (set\\u0054imeout(() => helper(), 0));
       .map((c) => c.source);
     expect(sources).toContain('paren');
     expect(sources).toContain('hoc');
+    expect(sources).toContain('commentedHoc');
     expect(sources).not.toContain('mapped');
   });
 
   it('declares each parenthesized initializer as one Function node, with no Const twin', () => {
     const functions = getNodesByLabel(result(), 'Function');
     const consts = getNodesByLabel(result(), 'Const');
-    for (const name of ['paren', 'hoc', 'escapedHoc']) {
+    for (const name of ['paren', 'hoc', 'escapedHoc', 'commentedHoc']) {
       expect(functions, name).toContain(name);
       expect(consts, name).not.toContain(name);
     }
     expect(functions).not.toContain('mapped');
     expect(functions).not.toContain('escapedTimer');
     expect(consts).toContain('escapedTimer');
+    expect(functions).not.toContain('commentedValue');
+    expect(consts).toContain('commentedValue');
   });
 });
 

@@ -1921,6 +1921,9 @@ export const mapped = (xs.map((x: number) => helper())) as number[];
 export const nested = (memo(forwardRef(() => helper())));
 export const escapedHoc = (wr\\u0061p(() => helper()));
 export const escapedTimer = (set\\u0054imeout(() => helper(), 0));
+export const nonNullParen = ((() => helper())!);
+export const commentedHoc = (wrap(/* note */ () => helper()));
+export const commentedValue = (wrap(/* note */ helper, () => helper()));
 const local = (() => helper()) satisfies () => number;
 export function useLocal() { return local(); }
 declare const xs: number[];
@@ -1946,7 +1949,16 @@ export function useAll() { return paren() + asserted(1) + satisfied() + hoc() + 
     const sources = calls()
       .filter((c) => c.target === 'helper' && c.sourceFilePath === 'src/lib.ts')
       .map((c) => c.source);
-    for (const name of ['paren', 'asserted', 'satisfied', 'hoc', 'outer', 'outerHoc'])
+    for (const name of [
+      'paren',
+      'asserted',
+      'satisfied',
+      'hoc',
+      'outer',
+      'outerHoc',
+      'nonNullParen',
+      'commentedHoc',
+    ])
       expect(sources).toContain(name);
   });
 
@@ -1962,6 +1974,8 @@ export function useAll() { return paren() + asserted(1) + satisfied() + hoc() + 
       'outerHoc',
       'local',
       'escapedHoc',
+      'nonNullParen',
+      'commentedHoc',
     ]) {
       expect(functions, name).toContain(name);
       expect(consts, name).not.toContain(name);
@@ -1970,6 +1984,8 @@ export function useAll() { return paren() + asserted(1) + satisfied() + hoc() + 
     expect(functions).not.toContain('nested');
     expect(functions).not.toContain('escapedTimer');
     expect(consts).toContain('escapedTimer');
+    expect(functions).not.toContain('commentedValue');
+    expect(consts).toContain('commentedValue');
   });
 
   it('keeps array-method results and nested HOCs as values, as without the wrapper', () => {

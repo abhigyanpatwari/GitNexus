@@ -662,6 +662,10 @@ describe('@declaration.is-default-export (#3956)', () => {
       expect(
         fnNames('const F = (memo((props) => props.a, (prev, next) => prev === next));'),
       ).toContain('F');
+      // A comment before the first argument is not an argument (#4151 review).
+      expect(fnNames('const F = (memo(/* note */ () => 1));')).toContain('F');
+      expect(fnNames('const F = (React.memo(// note\n () => 1));')).toContain('F');
+      expect(fnNames('const F = (memo(/* note */ Card, (a, b) => a === b));')).not.toContain('F');
     }
   });
 
@@ -688,6 +692,10 @@ describe('@declaration.is-default-export (#3956)', () => {
         ),
       ].sort();
     expect(functionNames('const F = (() => 1)!;')).toContain('F');
+    // One more pair of parentheses around the assertion (#4151 review).
+    expect(functionNames('const F = ((() => 1)!);')).toContain('F');
+    expect(functionNames('const H = ((wrap(() => 1))!);')).toContain('H');
+    expect(functionNames('const V = ((value)!);')).not.toContain('V');
     expect(
       defaultExports(emitTsScopeCaptures, 'const F = (() => 1)!;\nexport default memo(F);', 'x.ts'),
     ).toEqual(['F']);
