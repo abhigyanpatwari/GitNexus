@@ -251,25 +251,46 @@ describe('immutable rename preview capabilities', () => {
   it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
     'classifies an unreadable file by the text the index stored for it (#2707)',
     async () => {
-      const indexed = (filePath: string, indexedHead: string, indexedContentBytes: number) =>
+      // Analyze finished at a fixed time; files untouched since then are backdated before it.
+      const analyzedAt = Date.parse('2026-01-01T00:00:00Z');
+      const indexed = (
+        filePath: string,
+        indexedHead: string,
+        indexedContentBytes: number,
+        analyze: { indexedAtMs?: number } = { indexedAtMs: analyzedAt },
+      ) =>
         ({
           id: `File:${filePath}`,
           label: 'File',
-          properties: { name: filePath, filePath, indexedHead, indexedContentBytes },
+          properties: { name: filePath, filePath, indexedHead, indexedContentBytes, ...analyze },
         }) as GraphNode;
-      const lock = async (file: string, source: string) => {
-        await fs.writeFile(path.join(root, file), source);
-        await fs.chmod(path.join(root, file), 0o000);
+      const lock = async (file: string, source: string, beforeAnalyze = false) => {
+        const target = path.join(root, file);
+        await fs.writeFile(target, source);
+        if (beforeAnalyze) {
+          const before = new Date(analyzedAt - 60_000);
+          await fs.utimes(target, before, before);
+        }
+        await fs.chmod(target, 0o000);
       };
       try {
-        // Stored as data at analyze time, same size on disk: not a source, so it stays out.
+        // Stored as data at analyze time, unchanged since: not a source, so it stays out.
         const data = 'data\n';
-        await lock('PG_DATA', data);
+        await lock('PG_DATA', data, true);
         expect(
           await renameSourceInventory(root, [
             indexed('PG_DATA', data.slice(0, 256), Buffer.byteLength(data)),
           ]),
         ).toEqual(['a.ts']);
+        // Without the analyze time nothing shows it is unchanged.
+        await expect(
+          renameSourceInventory(root, [
+            indexed('PG_DATA', data.slice(0, 256), Buffer.byteLength(data), {}),
+          ]),
+        ).rejects.toMatchObject({
+          code: 'incomplete_semantics',
+          message: expect.stringContaining('PG_DATA'),
+        });
         const stale = 'plain data\n';
         const mutated = '#!/usr/bin/env python3\nfrom x import y\n';
         await fs.writeFile(path.join(root, 'mutated'), mutated);
@@ -283,6 +304,20 @@ describe('immutable rename preview capabilities', () => {
           message: expect.stringMatching(/mutated|changed since/),
         });
         await fs.chmod(path.join(root, 'mutated'), 0o644);
+        // Same size as the stored data, but written after analyze: not proven unchanged.
+        const sameSize = '#!/usr/bin/env python3\nfrom x import y\n';
+        const sameSizeData = 'd'.repeat(Buffer.byteLength(sameSize) - 1) + '\n';
+        await lock('resized', sameSize);
+        await expect(
+          renameSourceInventory(root, [
+            indexed('PG_DATA', data.slice(0, 256), Buffer.byteLength(data)),
+            indexed('resized', sameSizeData, Buffer.byteLength(sameSizeData)),
+          ]),
+        ).rejects.toMatchObject({
+          code: 'incomplete_semantics',
+          message: expect.stringContaining('resized'),
+        });
+        await fs.chmod(path.join(root, 'resized'), 0o644);
         // Stored as a script, or not stored at all: it cannot be left out.
         await lock('deploy', '#!/usr/bin/env python3\n');
         for (const stored of ['#!/usr/bin/env python3 ', '']) {
@@ -296,7 +331,7 @@ describe('immutable rename preview capabilities', () => {
           });
         }
       } finally {
-        for (const file of ['PG_DATA', 'deploy'])
+        for (const file of ['PG_DATA', 'resized', 'deploy'])
           await fs.chmod(path.join(root, file), 0o644).catch(() => {});
       }
     },

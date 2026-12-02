@@ -49,14 +49,26 @@ async function indexedRepo(sources: Record<string, string | Buffer>) {
   initGitRepo(repo);
   execFileSync('git', ['config', 'commit.gpgsign', 'false'], { cwd: repo });
   commitAll(repo, 'app');
-  await runFullAnalysis(
-    repo,
-    { skipAgentsMd: true, skipSkills: true, skipFts: true, registryName: 'app' },
-    { onProgress: () => {} },
-  );
-  const backend = new LocalBackend();
+  const analyze = () =>
+    runFullAnalysis(
+      repo,
+      { skipAgentsMd: true, skipSkills: true, skipFts: true, registryName: 'app' },
+      { onProgress: () => {} },
+    );
+  await analyze();
+  let backend = new LocalBackend();
   expect(await backend.init()).toBe(true);
   return {
+    /** Re-runs analyze; returns its error, if any, instead of throwing. */
+    async reanalyze(): Promise<unknown> {
+      const error = await analyze().then(
+        () => undefined,
+        (failure: unknown) => failure,
+      );
+      backend = new LocalBackend();
+      expect(await backend.init()).toBe(true);
+      return error;
+    },
     async symbolId(name: string, filePath: string): Promise<string> {
       await initLbug(getStoragePaths(repo).lbugPath, { skipFts: true });
       try {
@@ -147,17 +159,45 @@ it.skipIf(skipUnlessPermissionsApply)(
   120_000,
 );
 
-it.skipIf(skipUnlessPermissionsApply)(
-  'fails when a data file became a script since analyze and is unreadable (#2707)',
-  async () => {
+const laterScript = '#!/usr/bin/env python3\nfrom model import target\n';
+
+it.skipIf(skipUnlessPermissionsApply).each([
+  ['a different', 'unrelated data\n'],
+  ['the same', 'd'.repeat(Buffer.byteLength(laterScript) - 1) + '\n'],
+])(
+  'fails when a data file became a script of %s size since analyze and is unreadable (#2707)',
+  async (_size, indexedData) => {
     const app = await indexedRepo({
       'model.py': 'def target():\n    return 1\n',
-      'scripts/run': 'unrelated data\n',
+      'scripts/run': indexedData,
     });
     const uid = await app.symbolId('target', 'model.py');
 
-    await app.write('scripts/run', '#!/usr/bin/env python3\nfrom model import target\n');
+    await app.write('scripts/run', laterScript);
     await app.lock('scripts/run');
+    expect(await app.preview(uid)).toMatchObject({
+      status: 'error',
+      code: 'incomplete_semantics',
+      error: expect.stringContaining('scripts/run'),
+      total_edits: 0,
+    });
+  },
+  120_000,
+);
+
+it.skipIf(skipUnlessPermissionsApply)(
+  'still fails after a re-analyze that could not read the rewritten file (#2707)',
+  async () => {
+    const app = await indexedRepo({
+      'model.py': 'def target():\n    return 1\n',
+      'scripts/run': 'd'.repeat(Buffer.byteLength(laterScript) - 1) + '\n',
+    });
+    const uid = await app.symbolId('target', 'model.py');
+
+    await app.write('scripts/run', laterScript);
+    await app.lock('scripts/run');
+    // Whether analyze refuses the unreadable file or finishes, no plan may skip it.
+    await app.reanalyze();
     expect(await app.preview(uid)).toMatchObject({
       status: 'error',
       code: 'incomplete_semantics',

@@ -234,6 +234,8 @@ describe('graph and SemanticModel rename', () => {
       const data = 'data\n';
       const locked = path.join(root, 'PG_DATA');
       await fs.writeFile(locked, data);
+      // Analyzed after the last write, as a real index would be.
+      const indexedAtMs = (await fs.stat(locked)).mtimeMs + 1000;
       await fs.chmod(locked, 0o000);
       try {
         const nodes = await fixture(file, source, [
@@ -245,6 +247,7 @@ describe('graph and SemanticModel rename', () => {
               filePath: 'PG_DATA',
               indexedHead: data.slice(0, 256),
               indexedContentBytes: Buffer.byteLength(data),
+              indexedAtMs,
             },
           },
         ] as GraphNode[]);

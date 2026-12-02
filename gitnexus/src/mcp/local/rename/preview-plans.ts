@@ -93,24 +93,32 @@ export async function readRenameSourceVersion(file: string): Promise<RenameSourc
 /**
  * The first bytes of an extensionless file (#2707). A file that cannot be checked
  * or read might be a script referring to the symbol, so it fails, unless the
- * index shows it was plain data at analyze time and the on-disk size still
- * matches that snapshot: then it reads as '' and stays out of scope.
+ * index shows it was plain data at analyze time and, when it can be stat'ed, the
+ * on-disk size still matches that snapshot and it was not modified after analyze:
+ * then it reads as '' and stays out of scope.
  */
 export async function extensionlessHead(
   absolutePath: string,
   filePath: string,
   indexedHead: unknown,
   indexedContentBytes?: number,
+  indexedAtMs?: number,
 ): Promise<string> {
   try {
     return await readFileHead(absolutePath);
   } catch (error) {
     const stat = await fs.stat(absolutePath).catch(() => undefined);
-    if (
-      stat?.isFile() &&
-      typeof indexedContentBytes === 'number' &&
-      stat.size !== indexedContentBytes
-    ) {
+    // An equal size does not prove equal bytes, so a write after analyze also counts.
+    // A missing or invalid analyze time compares false against NaN and fails closed.
+    // ponytail: indexedAt is stamped when analyze finishes, so a write that preserves
+    // mtime (cp -p, touch -r), one in the same tick on a coarse-mtime filesystem, or
+    // one during the analyze run after the file was read still passes; a per-file
+    // stat stored at analyze would close all three.
+    const unchangedSinceAnalyze =
+      stat !== undefined &&
+      stat.mtimeMs < (indexedAtMs ?? Number.NaN) &&
+      (typeof indexedContentBytes !== 'number' || stat.size === indexedContentBytes);
+    if (stat?.isFile() && !unchangedSinceAnalyze) {
       unreadableChangedSinceAnalyze(filePath, error);
     }
     if (typeof indexedHead === 'string' && indexedHead !== '') {
@@ -174,6 +182,7 @@ export async function renameSourceInventory(
             file,
             props?.indexedHead,
             props?.indexedContentBytes,
+            props?.indexedAtMs,
           );
         },
         {

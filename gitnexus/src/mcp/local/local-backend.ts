@@ -7915,7 +7915,9 @@ export class LocalBackend {
         // The indexed export verdict, read by providers whose refinement lives outside the
         // indexed sources (R rename's second privacy check). Absent on tables without the column.
         ...(typeof row.isExported === 'boolean' ? { isExported: row.isExported } : {}),
-        ...(typeof row.indexedHead === 'string' ? { indexedHead: row.indexedHead } : {}),
+        ...(typeof row.indexedHead === 'string'
+          ? { indexedHead: row.indexedHead, indexedAtMs: Date.parse(repo.indexedAt) }
+          : {}),
         ...(typeof row.indexedContentBytes === 'number'
           ? { indexedContentBytes: row.indexedContentBytes }
           : {}),

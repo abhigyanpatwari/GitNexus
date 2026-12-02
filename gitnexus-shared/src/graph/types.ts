@@ -147,6 +147,8 @@ export type NodeProperties = {
   indexedHead?: string;
   /** Stored body length at analyze; rename compares against live size when unreadable. */
   indexedContentBytes?: number;
+  /** When that analyze finished (epoch ms); an unreadable file modified later is not trusted. */
+  indexedAtMs?: number;
   // Extensible
   [key: string]: unknown;
 };
