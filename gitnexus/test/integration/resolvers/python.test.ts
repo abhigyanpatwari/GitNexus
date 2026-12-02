@@ -5410,6 +5410,33 @@ class Factory:
 def use_aliased_control():
     Factory().make().done()
 `,
+      'self_rebound.py': `from typing import Self
+
+
+class Other:
+    def marker(self) -> bool:
+        return True
+
+
+class Base:
+    def copy(self) -> Self:
+        return self
+
+    def marker(self) -> bool:
+        return True
+
+
+class Child(Base):
+    def marker(self) -> bool:
+        return False
+
+
+def use_eager_rebound():
+    Child().copy().marker()
+
+
+Self = Other
+`,
       'inherit.py': `from typing import Self
 
 
@@ -5500,6 +5527,13 @@ def use_base():
     expect(callsFrom('use_aliased_name')).toEqual([
       'Method:aliased.py:Base.clone#0',
       'Method:aliased.py:Child.marker#0',
+    ]);
+  });
+
+  it('reads an eager `-> Self` at the def, before a later module-level `Self = Other`', () => {
+    expect(callsFrom('use_eager_rebound')).toEqual([
+      'Method:self_rebound.py:Base.copy#0',
+      'Method:self_rebound.py:Child.marker#0',
     ]);
   });
 

@@ -70,4 +70,32 @@ describe('Python `-> Self` return bindings', () => {
       receiverRelative: undefined,
     });
   });
+
+  // Python evaluates an eager annotation at the `def`, so a later `Self = Other`
+  // does not change it; a quoted or `from __future__` annotation is evaluated
+  // after the module has run and sees the rebinding (`typing.get_type_hints`).
+  it.each([
+    ['an eager annotation, rebound after the def', '', 'Self', '\nSelf = Other\n', true],
+    ['an eager annotation, rebound before the def', 'Self = Other\n', 'Self', '', false],
+    ['a quoted annotation, rebound after the def', '', '"Self"', '\nSelf = Other\n', false],
+    [
+      'a `from __future__` annotation, rebound after the def',
+      'from __future__ import annotations\n',
+      'Self',
+      '\nSelf = Other\n',
+      false,
+    ],
+  ])(
+    'reads typing Self where Python evaluates %s',
+    (_label, prelude, annotation, after, relative) => {
+      const imports = prelude.startsWith('from __future__')
+        ? `${prelude}from typing import Self\n`
+        : `from typing import Self\n${prelude}`;
+      expect(makeReturn(imports + factory(annotation) + after)).toEqual(
+        relative
+          ? { rawName: 'Factory', receiverRelative: true }
+          : { rawName: 'Self', receiverRelative: undefined },
+      );
+    },
+  );
 });

@@ -403,17 +403,17 @@ export function applyPythonLexicalBindings(
   };
   /** Does the nearest environment that binds `name` (re)bind it after `at`?
    *  Then the value at module end can differ from the one bound at `at`. */
+  /** Does `claim` bind its name only after `at`? */
+  const availableAfter = (claim: NameClaim, at: Range): boolean =>
+    claim.availableFrom !== undefined &&
+    (claim.availableFrom.startLine > at.startLine ||
+      (claim.availableFrom.startLine === at.startLine &&
+        claim.availableFrom.startCol > at.startCol));
   const boundAfter = (from: Environment, name: string, at: Range): boolean => {
     for (let env: Environment | undefined = from; env; env = env.parent) {
       const claims = claimsNamed(env, name);
       if (claims === undefined) continue;
-      return claims.some(
-        (claim) =>
-          claim.availableFrom !== undefined &&
-          (claim.availableFrom.startLine > at.startLine ||
-            (claim.availableFrom.startLine === at.startLine &&
-              claim.availableFrom.startCol > at.startCol)),
-      );
+      return claims.some((claim) => availableAfter(claim, at));
     }
     return false;
   };
@@ -421,14 +421,17 @@ export function applyPythonLexicalBindings(
    *  as seen from `from`? The nearest environment that binds its first name
    *  must bind it only by imports (every claim is one) of typing's `Self`, or
    *  of typing itself. `try: from typing import Self` / `except ImportError:
-   *  from typing_extensions import Self` qualifies. */
-  const namesTypingSelf = (from: Environment, written: string): boolean => {
+   *  from typing_extensions import Self` qualifies. An eager annotation is
+   *  evaluated at the `def` (`at`) and sees only the bindings made before it;
+   *  a deferred one (no `at`) sees every binding, as of module end. */
+  const namesTypingSelf = (from: Environment, written: string, at?: Range): boolean => {
     const unquoted = /^(["'])(.*)\1$/s.exec(written.trim())?.[2] ?? written;
     const [head = '', member] = unquoted.trim().split('.');
+    const visible = (claim: NameClaim) => at === undefined || !availableAfter(claim, at);
     for (let env: Environment | undefined = from; env; env = env.parent) {
-      const claims = claimsNamed(env, head)?.length ?? 0;
+      const claims = claimsNamed(env, head)?.filter(visible).length ?? 0;
       if (claims === 0) continue;
-      const imports = env.imports.get(head) ?? [];
+      const imports = (env.imports.get(head) ?? []).filter(({ claim }) => visible(claim));
       return (
         imports.length === claims &&
         imports.every(({ identity }) => {
@@ -564,10 +567,15 @@ export function applyPythonLexicalBindings(
           match['@type-binding.return'] && node.type === 'function_definition'
             ? pythonSelfReturnClassName(node)
             : null;
+        const selfWritten = match['@type-binding.type']?.text.trim() ?? '';
         const selfClass =
           spelledSelf !== null &&
           env.parent !== undefined &&
-          namesTypingSelf(env.parent, match['@type-binding.type']?.text ?? '')
+          namesTypingSelf(
+            env.parent,
+            selfWritten,
+            futureAnnotations || isQuoted(selfWritten) ? undefined : mapRange(range(node)),
+          )
             ? spelledSelf
             : null;
         if (selfClass !== null) {
