@@ -19,8 +19,16 @@ const swiftAvailable = isLanguageAvailable(SupportedLanguages.Swift);
 
 /** A module of `aliases` files `typealias A<i> = T<i>` and `types` files
  *  `struct T<i>`, imported by `importers` files that each spell `spelled`
- *  aliases, through one grouped statement over the module's shared list. */
-function moduleWithAliases(aliases: number, types: number, importers: number, spelled: number) {
+ *  aliases, through one grouped statement over the module's list: the
+ *  shared answer `resolveSwiftImportTarget` gives every importer, or, with
+ *  `resolved: false`, a list built here that no resolver answered. */
+function moduleWithAliases(
+  aliases: number,
+  types: number,
+  importers: number,
+  spelled: number,
+  { resolved = true }: { resolved?: boolean } = {},
+) {
   const parsed = new Map<string, ParsedFile>();
   const add = (filePath: string, source: string) => {
     emitSwiftScopeCaptures(source, filePath);
@@ -39,16 +47,28 @@ function moduleWithAliases(aliases: number, types: number, importers: number, sp
     files.push(`M/Type${i}.swift`);
     add(`M/Type${i}.swift`, `public struct T${i} {}\n`);
   }
-  const entries = new Map();
   const importerFiles: string[] = [];
   for (let k = 0; k < importers; k++) {
     const file = `App/U${k}.swift`;
     importerFiles.push(file);
     const names = Array.from({ length: spelled }, (_, j) => `A${(k * spelled + j) % aliases}.self`);
     add(file, `import M\n\nfunc use() {\n    _ = [${names.join(', ')}] as [Any]\n}\n`);
+  }
+  const allFilePaths = new Set(parsed.keys());
+  const listFor = (file: string): readonly string[] => {
+    if (!resolved) return files;
+    const targets = resolveSwiftImportTarget(
+      { kind: 'namespace', localName: 'M', importedName: 'M', targetRaw: 'M' },
+      { fromFile: file, allFilePaths },
+    );
+    if (typeof targets === 'string' || targets === null) throw new Error('no module list');
+    return targets;
+  };
+  const entries = new Map();
+  for (const file of importerFiles) {
     entries.set(`scope:${file}`, [
       {
-        targetFiles: files,
+        targetFiles: listFor(file),
         via: {
           localName: 'M',
           targetFile: null,
@@ -164,7 +184,9 @@ describe.skipIf(!swiftAvailable)('Swift import X target selection cost', () => {
   });
 
   it('keeps no index for a list only one importer owns', () => {
-    const { parsed, importerFiles, indexes } = moduleWithAliases(50, 200, 1, 2);
+    const { parsed, importerFiles, indexes } = moduleWithAliases(50, 200, 1, 2, {
+      resolved: false,
+    });
     let reads = 0;
     const parsedFileOf = (file: string) => {
       reads++;
@@ -187,8 +209,8 @@ describe.skipIf(!swiftAvailable)('Swift import X target selection cost', () => {
     };
     for (const importer of importerFiles)
       swiftOnDemandImportTargets(parsed.get(importer)!, indexes, parsedFileOf);
-    // Indexed when first seen and again, to keep, when a second importer asks.
-    expect(reads).toBe(2 * 250);
+    // The resolver's shared answer is indexed once and kept.
+    expect(reads).toBe(250);
   });
 
   it('follows 2,000 aliases across 4,000 files with lookups, not a scan per alias', () => {

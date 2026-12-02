@@ -76,6 +76,9 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))('Swift import X 
           file_path: UNUSED,
           direction: 'upstream',
         });
+        // An error result has no `byDepth` either: the walk must have run.
+        expect(result.error).toBeUndefined();
+        expect(result.target?.name).toBe('Unused');
         expect(fileIds(result)).not.toContain(`File:${VIEW}`);
       });
 

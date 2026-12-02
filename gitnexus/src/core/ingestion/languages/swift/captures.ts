@@ -29,10 +29,11 @@
  * hoist onto `Foo`'s scope (`populateClassOwnedMembers` completes the
  * ownership stamp) — the same mechanism C# uses for `partial class`.
  *
- * Pure given the input source text: no I/O, no globals consulted. The one
- * side effect is the latest-file slot of the file's name facts
- * (`name-facts.ts`), which the provider reads back as the capture side
- * channel; the returned captures do not depend on it.
+ * Not pure: besides returning the captures (no I/O; they depend only on the
+ * source text), it writes the module-level latest-file slot of the file's
+ * name facts (`name-facts.ts`), which the provider reads back as the
+ * capture side channel right after; a later call for another file
+ * replaces it.
  */
 
 import type { Capture, CaptureMatch } from 'gitnexus-shared';

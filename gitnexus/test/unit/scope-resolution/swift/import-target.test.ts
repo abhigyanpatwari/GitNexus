@@ -118,10 +118,10 @@ describe('resolveSwiftImportTarget — declared Package.swift (R3, R4)', () => {
   });
 
   it('treats a declared target with no Swift file as external', () => {
-    // A C-only target: the declared bucket is empty, so `import CSupport` is
-    // unresolved (one unresolved edge), not an empty list (no edge at all).
+    // A C-only target: its bucket holds no Swift file, so `import CSupport`
+    // is unresolved (one unresolved edge), not an empty list (no edge at all).
     expect(
-      resolve('CSupport', AE1_FILES, 'Sources/App/main.swift', {
+      resolve('CSupport', [...AE1_FILES, 'Sources/CSupport/shim.c'], 'Sources/App/main.swift', {
         origin: 'package.swift',
         targets: new Map([
           ['CSupport', 'Sources/CSupport'],

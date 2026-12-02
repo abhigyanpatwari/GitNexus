@@ -8,6 +8,7 @@ import {
   collectSwiftCaptureSideChannel,
   readSwiftNameFacts,
   recordSwiftNameFacts,
+  SWIFT_NAME_FACTS_VERSION,
   SWIFT_PLAIN_MACROS,
   SWIFT_TOP_LEVEL_DECLARATIONS,
   SWIFT_TOP_LEVEL_PLAIN,
@@ -228,28 +229,43 @@ describe.skipIf(!swiftAvailable)('Swift name facts payload', () => {
     expect(facts?.uses?.ids.has('Model')).toBe(true);
   });
 
-  it('trusts no malformed facts', () => {
+  it('trusts no facts of another kind or version', () => {
     for (const captureSideChannel of [
       undefined,
       null,
       'swift',
-      { kind: 'java', nameFacts: { version: 6, declares: {} } },
-      { kind: 'swift', nameFacts: { version: 5, declares: {} } },
-      { kind: 'swift', nameFacts: { version: 6 } },
-      { kind: 'swift', nameFacts: { version: 6, declares: { top: [1] } } },
-      { kind: 'swift', nameFacts: { version: 6, declares: {}, aliases: [{ name: 'A' }] } },
-      { kind: 'swift', nameFacts: { version: 6, declares: {}, aliases: [{ name: 1, of: [] }] } },
-      {
-        kind: 'swift',
-        nameFacts: { version: 6, declares: {}, aliases: [{ name: 'A', owner: 2, of: ['B'] }] },
-      },
-      {
-        kind: 'swift',
-        nameFacts: { version: 6, declares: {}, uses: { ids: ['a'], implicit: [3] } },
-      },
-      { kind: 'swift', nameFacts: { version: 6, declares: {}, uses: { implicit: [] } } },
+      { kind: 'java', nameFacts: { version: SWIFT_NAME_FACTS_VERSION, declares: {} } },
+      { kind: 'swift', nameFacts: { version: SWIFT_NAME_FACTS_VERSION - 1, declares: {} } },
+      { kind: 'swift', nameFacts: { version: 6, declares: {} } },
     ])
       expect(readSwiftNameFacts({ captureSideChannel } as ParsedFile)).toBeUndefined();
+  });
+
+  it('trusts no facts of the current version with a malformed shape', () => {
+    const version = SWIFT_NAME_FACTS_VERSION;
+    // The control is read: each case below is rejected for its shape.
+    expect(
+      readSwiftNameFacts({
+        captureSideChannel: { kind: 'swift', nameFacts: { version, declares: {} } },
+      } as ParsedFile),
+    ).toBeDefined();
+    for (const nameFacts of [
+      { version },
+      { version, declares: { top: [1] } },
+      { version, declares: { stdOps: [[]] } },
+      { version, declares: { retypeOps: [1] } },
+      { version, declares: { types: 'A' } },
+      { version, declares: {}, aliases: [{ name: 'A' }] },
+      { version, declares: {}, aliases: [{ name: 1, of: [] }] },
+      { version, declares: {}, aliases: [{ name: 'A', owner: 2, of: ['B'] }] },
+      { version, declares: {}, uses: { ids: ['a'], implicit: [3] } },
+      { version, declares: {}, uses: { implicit: [] } },
+      { version, declares: {}, uses: { ids: [], untypedOps: [[]] } },
+    ])
+      expect(
+        readSwiftNameFacts({ captureSideChannel: { kind: 'swift', nameFacts } } as ParsedFile),
+        JSON.stringify(nameFacts),
+      ).toBeUndefined();
   });
 });
 
@@ -649,6 +665,12 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
     expect([...importer(`func f() {\n    ${statement}\n}`).literals]).toEqual(
       expect.arrayContaining(types),
     );
+  });
+
+  it('records no `~=` for an enum case declaration', () => {
+    expect(
+      importer('enum Local {\n    case one, two\n    indirect case three(Local)\n}').ops,
+    ).not.toContain('~=');
   });
 
   it('records `~=` for a `case` pattern, which matches through it unwritten', () => {

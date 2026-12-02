@@ -91,7 +91,8 @@ const swiftScopeResolver: ScopeResolver = {
 
   // `import X` binds no name per file: it makes every file of module X
   // visible. Persist the edge only to the files of X that declare something
-  // the importer reaches (`on-demand-imports.ts`); resolution still sees the
+  // the importer reaches, and to every file whose declarations the facts do
+  // not fully model (`on-demand-imports.ts`); resolution still sees the
   // whole module.
   onDemandImportTargets: swiftOnDemandImportTargets,
   onDemandImportEdgeKinds: SWIFT_ON_DEMAND_IMPORT_KINDS,

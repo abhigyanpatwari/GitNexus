@@ -165,10 +165,14 @@ export type SwiftUnknownDeclarations =
   | 'unnamed-extended-type'
   | 'failure';
 
+/** The version of the recorded name facts; facts of another version are
+ *  not read. */
+export const SWIFT_NAME_FACTS_VERSION = 12;
+
 export interface SwiftCaptureSideChannel {
   readonly kind: 'swift';
   readonly nameFacts: {
-    readonly version: 11;
+    readonly version: typeof SWIFT_NAME_FACTS_VERSION;
     /** Null when the file holds a form the facts do not model (`unknown`). */
     readonly declares: SwiftDeclaredNames | null;
     readonly unknown?: SwiftUnknownDeclarations;
@@ -1602,8 +1606,9 @@ function visitUse(
       // `case let .some(v):`, `for case .x in xs`.
       return { descend: true, dot: !QUALIFYING_DOT_PARENTS.has(state.parents.at(-1) ?? '') };
     case 'case':
-      // A `case` pattern matches an expression through `~=`, unwritten.
-      state.ops.add('~=');
+      // A `case` pattern matches an expression through `~=`, unwritten; an
+      // enum's `case` declares, and matches nothing.
+      if (state.parents.at(-1) !== 'enum_entry') state.ops.add('~=');
       return { descend: true, dot: false };
     default:
       visitTyping(cursor, type, state);
@@ -2231,7 +2236,7 @@ export function recordSwiftNameFacts(filePath: string, root: SyntaxNode): void {
     facts: {
       kind: 'swift',
       nameFacts: {
-        version: 11,
+        version: SWIFT_NAME_FACTS_VERSION,
         declares: declared.declares,
         ...(declared.unknown === undefined ? {} : { unknown: declared.unknown }),
         ...(declared.aliases?.length ? { aliases: declared.aliases } : {}),
@@ -2340,7 +2345,7 @@ export function readSwiftNameFacts(parsed: ParsedFile): SwiftNameFacts | undefin
   const uses = facts?.uses;
   let read: SwiftNameFacts | null = null;
   if (
-    facts?.version === 11 &&
+    facts?.version === SWIFT_NAME_FACTS_VERSION &&
     typeof declares === 'object' &&
     (declares === null || isDeclaredNames(declares)) &&
     isAliasList(facts.aliases) &&
