@@ -172,16 +172,36 @@ function acceptsCall(def: SymbolDefinition, arity: number | undefined, shift: nu
   return csharpArityCompatibility(def, { arity: arity + shift }) !== 'incompatible';
 }
 
+/** Whether `name` is a variable (local, parameter, or a typed field binding)
+ *  visible at `scopeId`, read from the scope chain's type bindings. */
+function isValueBinding(name: string, scopeId: ScopeId, scopes: ScopeResolutionIndexes): boolean {
+  const visited = new Set<ScopeId>();
+  let current: ScopeId | null = scopeId;
+  while (current !== null && !visited.has(current)) {
+    visited.add(current);
+    const scope = scopes.scopeTree.getScope(current);
+    if (scope?.typeBindings.has(name) === true) return true;
+    current = scope?.parent ?? null;
+  }
+  return false;
+}
+
 /** Whether the hook applies to this call site at all: an instance call with
- *  an explicit receiver that is not the type name itself or `base`. */
-function isInstanceReceiverCall(ownerDef: SymbolDefinition, site: ReferenceSite): boolean {
+ *  an explicit receiver other than `base`. A receiver spelled like the type
+ *  (`Order.IsLarge()`) is a static call unless a variable of that name is in
+ *  scope: C# allows `Order Order = …; Order.IsLarge()` (the "Color Color"
+ *  case, §12.8.7.2), where the receiver is an instance. */
+function isInstanceReceiverCall(
+  ownerDef: SymbolDefinition,
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): boolean {
   if (site.kind !== 'call' || site.callForm === 'constructor') return false;
   const receiverName = site.explicitReceiver?.name;
   if (receiverName === undefined || receiverName === 'base') return false;
-  // `Order.IsLarge()` names the type itself; extension methods need an
-  // instance, so a type-name receiver keeps the shared static lookup.
   const ownerName = simpleName(ownerDef);
-  return ownerName !== undefined && receiverName !== ownerName;
+  if (ownerName === undefined) return false;
+  return receiverName !== ownerName || isValueBinding(receiverName, site.inScope, scopes);
 }
 
 /** C# §12.8.10.3: extension invocation is tried only when ordinary member
@@ -265,7 +285,7 @@ export function resolveCsharpExtensionMember(
   // does not apply to them and is deliberately not accepted here.
   model: SemanticModel,
 ): ReceiverMemberResolution | undefined {
-  if (!isInstanceReceiverCall(ownerDef, site)) return undefined;
+  if (!isInstanceReceiverCall(ownerDef, site, scopes)) return undefined;
   const candidates = extensionTable(scopes).get(memberName);
   if (candidates === undefined || candidates.length === 0) return undefined;
   if (hasApplicableInstanceMember(ownerDef, memberName, site.arity, scopes, model)) {

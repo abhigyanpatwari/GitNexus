@@ -121,6 +121,16 @@ namespace Shop.App
         // in C#, but is not resolved here (see the row below).
         public void InterfaceReceiver(Invoice invoice) => invoice.Stamp();
 
+        // A variable named like its type is still an instance receiver
+        // (C# "Color Color" rule).
+        public bool SameNameLocal()
+        {
+            Order Order = new Order();
+            return Order.IsLarge();
+        }
+
+        public decimal SameNameParameter(Order Order) => Order.WithTax(0.1m);
+
         // \`Shop.Other\` is not imported here, so Archive is not visible.
         public void NotImported(Order order) => order.Archive();
     }
@@ -217,6 +227,16 @@ const ROWS: readonly Row[] = [
     source: 'FromGlobal',
     member: 'IsLarge',
     targets: [`Method:${ORDER_EXT}:OrderExtensions.IsLarge#1`],
+  },
+  {
+    source: 'SameNameLocal',
+    member: 'IsLarge',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.IsLarge#1`],
+  },
+  {
+    source: 'SameNameParameter',
+    member: 'WithTax',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.WithTax#2`],
   },
   { source: 'WrongArity', member: 'WithTax', targets: [] },
   { source: 'NotImported', member: 'Archive', targets: [] },
