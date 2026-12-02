@@ -10,6 +10,8 @@ import {
   type RenameSymbol,
 } from 'gitnexus-shared';
 import { walkRepositoryPaths } from '../../../core/ingestion/filesystem-walker.js';
+import { markFault } from '../../../core/fault-class.js';
+import { missingUnderLiveRoot } from '../path-fault.js';
 import { validateRenameResolution, type RenameResolutionVersion } from './resolution-version.js';
 
 const MAX_BYTES = 64 * 1024 * 1024;
@@ -225,8 +227,11 @@ export class RenamePreviewPlans {
         const current = await readRenameSourceVersion(file);
         if (current.real === version.real && current.hash === version.hash) continue;
       } catch (error) {
-        if (!['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? ''))
+        if (!['ENOENT', 'ENOTDIR'].includes((error as NodeJS.ErrnoException).code ?? '')) {
+          // A source replaced by a directory keeps its own error, as the caller's.
+          if (await missingUnderLiveRoot(error, root)) markFault(error, 'client');
           throw error;
+        }
       }
       throw new RenameFailure(
         'source_changed',

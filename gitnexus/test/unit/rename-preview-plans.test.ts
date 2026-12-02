@@ -11,6 +11,7 @@ import {
   renameResolutionVersion,
   validateRenameResolution,
 } from '../../src/mcp/local/rename/resolution-version.js';
+import { faultOf } from '../../src/core/fault-class.js';
 
 describe('immutable rename preview capabilities', () => {
   let root: string;
@@ -240,5 +241,23 @@ describe('immutable rename preview capabilities', () => {
     await fs.unlink(link);
     await fs.symlink(path.join(root, '.second'), link, kind);
     await expect(take(token)).rejects.toMatchObject({ code: 'source_changed' });
+  });
+  it('a source replaced by a directory after preview is a client fault with its own error', async () => {
+    await fs.mkdir(path.join(root, '.first'));
+    await fs.writeFile(path.join(root, '.first', 'a.ts'), 'old();');
+    await fs.mkdir(path.join(root, '.second', 'a.ts'), { recursive: true });
+    const link = path.join(root, 'linked');
+    const kind = process.platform === 'win32' ? 'junction' : 'dir';
+    await fs.symlink(path.join(root, '.first'), link, kind);
+    plan.snapshots = new Map([[path.join(link, 'a.ts'), 'old();']]);
+    plan.edits = [
+      { file_path: 'linked/a.ts', start: 0, length: 3, old_text: 'old', new_text: 'newName' },
+    ];
+    const token = await store.remember(root, plan, nodes, [], await renameSourceInventory(root));
+    await fs.unlink(link);
+    await fs.symlink(path.join(root, '.second'), link, kind);
+    const error = await take(token).catch((e: NodeJS.ErrnoException) => e);
+    expect(error).toMatchObject({ code: 'EISDIR' });
+    expect(faultOf(error)).toBe('client');
   });
 });
