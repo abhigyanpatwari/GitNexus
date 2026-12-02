@@ -71,6 +71,11 @@ for (const [name, grammar, provider, filePath] of grammars) {
       { label: 'a nested path', declaration: `const API = "/api/v1";`, expected: '/api/v1' },
       { label: 'a trailing slash', declaration: `const API = '/api/';`, expected: '/api' },
       {
+        label: 'several trailing slashes',
+        declaration: `const API = '/api///';`,
+        expected: '/api',
+      },
+      {
         label: 'a template without parts',
         declaration: 'const API = `/api`;',
         expected: '/api',
@@ -379,6 +384,24 @@ for (const [name, grammar, provider, filePath] of grammars) {
         ['API_V1', '/api/v1'],
       ]);
       expect(ctx.urlConstants().every((constant) => constant.filePath === filePath)).toBe(true);
+    });
+
+    it('lists a base exported as a default value', () => {
+      const { context: ctx } = context(`export default process.env.API_URL || '/api';`);
+      expect(ctx.urlConstants()).toEqual([{ filePath, exportedNames: ['default'], path: '/api' }]);
+      // A barrel that forwards the default export stops at this module.
+      expect(ctx.reexports()).toContainEqual({ filePath, exportedName: 'default' });
+    });
+
+    it.each([
+      { label: 'a default value that holds no path', source: `export default getBase();` },
+      { label: 'a default object', source: `export default { api: '/api' };` },
+      { label: 'a default named host', source: `export default 'https://api.example.com/v1';` },
+      { label: 'a default arrow function', source: `export default () => '/api';` },
+    ])('lists nothing for $label', ({ source }) => {
+      const { context: ctx } = context(source);
+      expect(ctx.urlConstants()).toEqual([]);
+      expect(ctx.reexports()).toEqual([]);
     });
 
     it('records the base on each candidate call', () => {

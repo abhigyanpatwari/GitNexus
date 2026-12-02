@@ -71,6 +71,43 @@ describe('FETCHES consumer attribution (#3644)', () => {
     );
   });
 
+  it('counts the readings of one call once for a route they both reach', () => {
+    const graph = createKnowledgeGraph();
+    // The URL as written and the URL under its base path, both under the catch-all.
+    const written: ExtractedFetchCall = { ...site(3, FILE, '`${API}/repos`'), site: 0 };
+    const based: ExtractedFetchCall = { ...written, fetchURL: '`/api/repos`' };
+
+    processNextjsFetchRoutes(graph, [written, based], new Map([['/[...path]', ['/[...path]']]]));
+
+    // One edge, and no `fetches:` field: the file sent one request.
+    expect(reasons(graph)).toEqual(['fetch-url-match']);
+  });
+
+  it('counts one call for each of the two routes its readings reach', () => {
+    const graph = createKnowledgeGraph();
+    const written: ExtractedFetchCall = { ...site(3, FILE, '`${API}/repos`'), site: 0 };
+    const based: ExtractedFetchCall = { ...written, fetchURL: '`/api/repos`' };
+    const routes = new Map([
+      ['/api/repos', ['GET /api/repos']],
+      ['/repos', ['GET /repos']],
+    ]);
+
+    processNextjsFetchRoutes(graph, [written, based], routes);
+
+    // The accessed keys have two candidate routes, as with two requests.
+    expect(reasons(graph)).toEqual(['fetch-url-match|fetches:2', 'fetch-url-match|fetches:2']);
+  });
+
+  it('counts two calls that share no site as two, readings or not', () => {
+    const graph = createKnowledgeGraph();
+    const first: ExtractedFetchCall = { ...site(3), site: 0 };
+    const second: ExtractedFetchCall = { ...site(9), site: 1 };
+
+    processNextjsFetchRoutes(graph, [first, second], REPOS);
+
+    expect(reasons(graph)).toEqual(['fetch-url-match|fetches:2']);
+  });
+
   it('picks the innermost callable, a method or constructor as well as a function', () => {
     const graph = createKnowledgeGraph();
     addCallable(graph, 'Function:src/client.ts:outer', 10, 30);

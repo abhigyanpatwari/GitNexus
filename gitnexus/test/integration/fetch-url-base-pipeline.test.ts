@@ -54,6 +54,9 @@ const SOURCES: Record<string, string> = {
     '',
   ].join('\n'),
   'web/src/index.js': `export * from './constants';\n`,
+  'web/src/default-base.js': `export default '/api';\n`,
+  'web/src/default-import.js':
+    "import API from './default-base';\nexport const loadTeamsByDefault = () => fetch(`${API}/teams`);\n",
   'web/src/literal.js': `export const loadUsers = () => fetch('/api/users');\n`,
   'web/src/same-file.js':
     "const API = '/api';\nexport const loadOrders = () => fetch(`${API}/orders`);\n",
@@ -140,6 +143,16 @@ describe('a request URL that opens with a base constant', () => {
       .map((rel) => String(result.graph.getNode(rel.sourceId)?.properties.filePath))
       .sort();
 
+  /** The `fetches:` field of each FETCHES edge that leaves `file`. */
+  const fetchCountsOf = (file: string) =>
+    relationships
+      .filter(
+        (rel) =>
+          rel.type === 'FETCHES' &&
+          String(result.graph.getNode(rel.sourceId)?.properties.filePath) === file,
+      )
+      .map((rel) => rel.reason.split('|').find((field) => field.startsWith('fetches:')));
+
   it.each([
     {
       label: 'a constant of the same file',
@@ -149,6 +162,11 @@ describe('a request URL that opens with a base constant', () => {
     { label: 'an imported constant', route: 'GET /api/items', file: 'web/src/imported.ts' },
     { label: 'a constant behind a barrel', route: 'GET /api/tags', file: 'web/src/barrel.js' },
     { label: 'a constant behind a path alias', route: 'GET /api/teams', file: 'web/src/alias.js' },
+    {
+      label: 'a base exported as a default value',
+      route: 'GET /api/teams',
+      file: 'web/src/default-import.js',
+    },
     { label: 'a base before a parameter', route: 'GET /api/reports/:id', file: 'web/src/param.js' },
     { label: 'a base built on another', route: 'GET /api/v1/users', file: 'web/src/versioned.js' },
   ])('links a request through $label', ({ route, file }) => {
@@ -168,6 +186,10 @@ describe('a request URL that opens with a base constant', () => {
     expect(consumersOf('POST /api/ext/sync')).toEqual(['web/src/sync.js']);
     // What `main` linked: a proxy that drops `/api` would serve the request there.
     expect(consumersOf('POST /ext/sync')).toEqual(['web/src/sync.js']);
+    // One request with two candidate routes: both edges say so. A request
+    // that reaches one route carries no count.
+    expect(fetchCountsOf('web/src/sync.js')).toEqual(['fetches:2', 'fetches:2']);
+    expect(fetchCountsOf('web/src/imported.ts')).toEqual([undefined]);
     // A proven consumer is not counted a second time as an unverified one.
     for (const identity of ['POST /api/ext/sync', 'POST /ext/sync'])
       expect(
@@ -196,5 +218,70 @@ describe('a request URL that opens with a base constant', () => {
   it('counts a call that is not proven to send the request under the base path', () => {
     expect(consumersOf('GET /api/audit')).toEqual([]);
     expect(result.graph.getNode('Route:GET /api/audit')?.properties.unverifiedConsumers).toBe(1);
+  });
+});
+
+describe('one request whose two readings reach one route', () => {
+  let repo: string;
+  let result: PipelineResult;
+  const relationships: GraphRelationship[] = [];
+
+  beforeAll(async () => {
+    repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-fetch-url-base-catch-all-'));
+    const sources: Record<string, string> = {
+      // A catch-all serves `/api/status` and `/api/api/status` alike.
+      'app/api/[...path]/route.ts':
+        'export async function GET() {\n  return Response.json({ ok: true });\n}\n',
+      'web/direct.js':
+        "const API = '/api';\nexport const loadStatus = () => fetch(`${API}/api/status`);\n",
+      'web/twice.js': [
+        `const API = '/api';`,
+        'export const loadStatus = () => fetch(`${API}/api/status`);',
+        'export const loadHealth = () => fetch(`${API}/api/health`);',
+        '',
+      ].join('\n'),
+      'web/wrapped.js': [
+        `const API = '/api';`,
+        'function getJson(url) {',
+        '  return fetch(url).then((res) => res.json());',
+        '}',
+        'export const loadStatusThroughWrapper = () => getJson(`${API}/api/status`);',
+        '',
+      ].join('\n'),
+    };
+    for (const [file, source] of Object.entries(sources)) {
+      await fs.mkdir(path.dirname(path.join(repo, file)), { recursive: true });
+      await fs.writeFile(path.join(repo, file), source);
+    }
+    result = await runPipelineFromRepo(repo, () => {}, {});
+    result.graph.forEachRelationship((rel) => void relationships.push(rel));
+  }, 120_000);
+
+  afterAll(async () => {
+    await fs.rm(repo, { recursive: true, force: true });
+  });
+
+  it.each([
+    { label: 'a direct request', file: 'web/direct.js' },
+    { label: 'a wrapper call', file: 'web/wrapped.js' },
+  ])('counts $label once', ({ file }) => {
+    const edges = relationships.filter(
+      (rel) =>
+        rel.type === 'FETCHES' &&
+        String(result.graph.getNode(rel.sourceId)?.properties.filePath) === file,
+    );
+    expect(edges.map((rel) => rel.targetId)).toHaveLength(1);
+    // Two readings, one route: the file sent one request, so no `fetches:` field.
+    expect(edges[0].reason).not.toContain('fetches:');
+  });
+
+  it('counts two requests of one file as two', () => {
+    const [edge, ...others] = relationships.filter(
+      (rel) =>
+        rel.type === 'FETCHES' &&
+        String(result.graph.getNode(rel.sourceId)?.properties.filePath) === 'web/twice.js',
+    );
+    expect(others).toEqual([]);
+    expect(edge.reason.split('|')).toContain('fetches:2');
   });
 });

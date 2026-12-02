@@ -13,6 +13,7 @@ import {
   urlBaseName,
   type FetchUrlBase,
   type FetchUrlConstant,
+  type UrlBaseBinding,
 } from './fetch-url-base.js';
 import {
   bindingKey,
@@ -357,6 +358,8 @@ export function createFetchWrapperContext(
   };
   // Values exported inline by CommonJS assignments; resolved to callables after the walk.
   const exportedValues: { value: Node; name: string }[] = [];
+  // The value of `export default <expression>`, which declares no binding.
+  let defaultValue: Node | undefined;
   const exportValue = (value: Node | null, name: string) => {
     const node = unwrap(value);
     if (node?.type === 'identifier' || node?.type === 'shorthand_property_identifier')
@@ -578,6 +581,7 @@ export function createFetchWrapperContext(
         // `export default (request)` exports the binding the parentheses wrap.
         const target = unwrap(value);
         if (target?.type === 'identifier') exported(target, 'default');
+        else if (target) defaultValue = target;
       }
     } else if (
       type === 'export_specifier' &&
@@ -904,19 +908,26 @@ export function createFetchWrapperContext(
     factsCache.set(key, result);
     return result;
   };
+  const baseBinding = (name: Node): UrlBaseBinding => {
+    const key = stableBinding(name);
+    if (!key) return undefined;
+    if (imports.has(key) || invalid.has(key)) return 'opaque';
+    const value = bindingValues.get(key);
+    return value ? { id: key, value } : undefined;
+  };
   // One base serves every request of its file: read its initializer once.
   const basePaths = new Map<string, string | undefined>();
   const basePath = (id: string): string | undefined => {
     if (basePaths.has(id)) return basePaths.get(id);
-    const path = readUrlBasePath(bindingValues.get(id), (name) => {
-      const key = stableBinding(name);
-      if (!key) return undefined;
-      if (imports.has(key) || invalid.has(key)) return 'opaque';
-      const value = bindingValues.get(key);
-      return value ? { id: key, value } : undefined;
-    });
+    const path = readUrlBasePath(bindingValues.get(id), baseBinding);
     basePaths.set(id, path);
     return path;
+  };
+  // `export default '/api'`: a base that no binding of the file names.
+  let defaultPath: { path: string | undefined } | undefined;
+  const defaultBasePath = (): string | undefined => {
+    defaultPath ??= { path: defaultValue && readUrlBasePath(defaultValue, baseBinding) };
+    return defaultPath.path;
   };
   const urlBase: FetchWrapperContext['urlBase'] = (url) => {
     const name = urlBaseName(url);
@@ -941,6 +952,8 @@ export function createFetchWrapperContext(
         const path = basePath(id);
         if (path !== undefined) result.push({ filePath, exportedNames: [...names], path });
       }
+      const inline = defaultBasePath();
+      if (inline !== undefined) result.push({ filePath, exportedNames: ['default'], path: inline });
       return result;
     },
     reexports: () => {
@@ -960,6 +973,8 @@ export function createFetchWrapperContext(
             from: { specifier: imported.targetRaw, importedName: '*' },
           });
       }
+      // A default value that holds a base is a local export a barrel may forward.
+      if (defaultBasePath() !== undefined) result.push({ filePath, exportedName: 'default' });
       for (const [id, names] of exports) {
         const target = imports.get(id);
         for (const exportedName of names)

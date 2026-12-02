@@ -309,10 +309,16 @@ export interface ExtractedFetchCall {
   enclosingId?: string | null;
   /**
    * What the leading `${name}` of a template URL names, when it may hold a
-   * path. The routes phase tries the URL under that path before the URL as
-   * written, where the leading `${…}` is read as an origin.
+   * path. The routes phase reads the URL under that path as well as written,
+   * where the leading `${…}` is an origin.
    */
   urlBase?: FetchUrlBase;
+  /**
+   * Set by the routes phase on the readings of one call, the URL as written
+   * and the URL under its base path. `fetches:` counts a site once per route
+   * URL it matches, so two readings that reach one route are one request.
+   */
+  site?: number;
 }
 
 export interface FetchWrapperDef extends FetchWrapperFacts {

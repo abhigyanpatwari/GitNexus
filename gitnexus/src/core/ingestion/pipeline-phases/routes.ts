@@ -643,12 +643,16 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
     const configuredWrappers = (ctx.options?.fetchWrappers ?? []).filter(
       (n): n is string => typeof n === 'string' && n.trim().length > 0,
     );
-    // A direct request through a base constant is also read under its base path.
+    // A direct request through a base constant is also read under its base
+    // path. Both readings are one call: they share a site.
+    let sites = 0;
     if (routeRegistry.size > 0) {
       const direct = allFetchCalls.length;
       for (let i = 0; i < direct; i++) {
         const based = urlUnderBase(allFetchCalls[i]);
-        if (based !== undefined) allFetchCalls.push({ ...allFetchCalls[i], fetchURL: based });
+        if (based === undefined) continue;
+        allFetchCalls[i] = { ...allFetchCalls[i], site: sites++ };
+        allFetchCalls.push({ ...allFetchCalls[i], fetchURL: based });
       }
     }
 
@@ -663,7 +667,8 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
         const readings = based === undefined ? [call] : [call, { ...call, fetchURL: based }];
         const urls = new Set(readings.flatMap((reading) => wrappers.urlsForCall(reading)));
         if (urls.size === 0 && !wrappers.isWrapperCall(call)) unprovenCalls.push(...readings);
-        for (const fetchURL of urls) allFetchCalls.push({ ...call, fetchURL });
+        const site = based === undefined ? {} : { site: sites++ };
+        for (const fetchURL of urls) allFetchCalls.push({ ...call, ...site, fetchURL });
       }
     }
 

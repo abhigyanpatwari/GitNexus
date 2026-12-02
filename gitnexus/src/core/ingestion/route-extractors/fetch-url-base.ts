@@ -49,10 +49,17 @@ const ABSOLUTE = /^(?:[a-z][a-z0-9+.-]*:)?\/\/(\[[^\]/?#]*\]|[^/?#:]*)(?::\d*)?(
 const LOOPBACK = new Set(['localhost', '127.0.0.1', '0.0.0.0', '[::1]']);
 
 function transparent(node: Node | null | undefined): Node | null {
-  let current = node ?? null;
+  let current = node;
   while (current && TRANSPARENT_EXPRESSION_TYPES.has(current.type))
     current = transparentInner(current);
-  return current;
+  return current ?? null;
+}
+
+/** `value` without the slashes that end it. */
+function withoutTrailingSlashes(value: string): string {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '/') end--;
+  return value.slice(0, end);
 }
 
 /**
@@ -77,7 +84,7 @@ function pathOfBase(value: string): string | undefined {
     if (origin && !LOOPBACK.has(origin[1].toLowerCase())) return undefined;
     rest = origin ? value.slice(origin[0].length) : value;
   }
-  const path = rest.replace(/\/+$/, '');
+  const path = withoutTrailingSlashes(rest);
   return BASE_PATH.test(path) ? path : undefined;
 }
 
@@ -232,7 +239,9 @@ export function resolveFetchUrlBases<T extends { filePath: string; urlBase?: Fet
   return calls.map((call) => {
     if (call.urlBase?.kind !== 'import') return call;
     const path = pathOf(call.filePath, call.urlBase.specifier, call.urlBase.importedName);
-    const { urlBase: _unresolved, ...rest } = call;
-    return (path === undefined ? rest : { ...rest, urlBase: { kind: 'path', path } }) as T;
+    const resolved = { ...call };
+    if (path === undefined) delete resolved.urlBase;
+    else resolved.urlBase = { kind: 'path', path };
+    return resolved;
   });
 }

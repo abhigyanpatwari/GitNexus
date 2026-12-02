@@ -833,6 +833,24 @@ const matchSpecificity = (fetchURL: string, routeURL: string): number => {
 };
 
 /**
+ * Whether a matching call adds to its file's `fetches:` count. The readings of
+ * one call share a `site` and count once per route URL: two readings that
+ * reach one route are one request, and two that reach two routes leave the
+ * accessed keys with two candidate routes, as two requests would.
+ */
+const countsForItsFile = (
+  counted: Set<string>,
+  call: ExtractedFetchCall,
+  routeURL: string,
+): boolean => {
+  if (call.site === undefined) return true;
+  const key = `${call.site}\0${routeURL}`;
+  if (counted.has(key)) return false;
+  counted.add(key);
+  return true;
+};
+
+/**
  * The route node keys a normalized fetch URL links to. `[param]` matches any
  * route segment, so `/api/analyze/[param]` matches both `/api/analyze/upload`
  * and `/api/analyze/:jobId`: take the route whose segments match by kind most
@@ -886,12 +904,14 @@ export const processNextjsFetchRoutes = (
   // attribution). Counts once per call that matches any URL — independent of how
   // many verbs share that URL — so the multi-fetch heuristic is unchanged.
   const routeCountByFile = new Map<string, number>();
+  const countedSites = new Set<string>();
   for (const call of fetchCalls) {
     const normalized = normalizeFetchURL(call.fetchURL);
     if (!normalized) continue;
     for (const routeURL of routeUrlToKeys.keys()) {
       if (routeMatches(normalized, routeURL)) {
-        routeCountByFile.set(call.filePath, (routeCountByFile.get(call.filePath) ?? 0) + 1);
+        if (countsForItsFile(countedSites, call, routeURL))
+          routeCountByFile.set(call.filePath, (routeCountByFile.get(call.filePath) ?? 0) + 1);
         break;
       }
     }
