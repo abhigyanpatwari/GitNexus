@@ -830,6 +830,8 @@ interface RunScopeResolutionInput {
    * Cache miss is safe — falls back to fresh extract.
    */
   readonly preExtractedParsedFiles?: ReadonlyMap<string, ParsedFile>;
+  /** Owning resolver for parsing and scope-sensitive fallback in a mixed-language pass. */
+  readonly sourceResolverForFile?: (filePath: string) => ScopeResolver | undefined;
   /**
    * Out-of-core scope index. Under PDG heap pressure for eligible providers,
    * or when enabled with `GITNEXUS_DISK_SCOPE_INDEX`, the scope tree is sealed at
@@ -1006,13 +1008,15 @@ export function runScopeResolution(
     if (parsed === undefined) {
       const cachedTree = treeCache?.get(file.path);
       let extractionWarned = false;
-      const parseContext = provider.fileParseContext?.(
+      const sourceResolver = input.sourceResolverForFile?.(file.path) ?? provider;
+      const sourceProvider = sourceResolver.languageProvider;
+      const parseContext = sourceResolver.fileParseContext?.(
         file.path,
         file.content,
         input.resolutionConfig,
       );
       parsed = extractParsedFile(
-        provider.languageProvider,
+        sourceProvider,
         file.content,
         file.path,
         (warning) => {
@@ -1027,15 +1031,15 @@ export function runScopeResolution(
         if (extractionWarned) scopeExtractionFailedPaths.push(file.path);
         continue;
       }
-      const captureSideChannel = provider.languageProvider.collectCaptureSideChannel?.(file.path);
+      const captureSideChannel = sourceProvider.collectCaptureSideChannel?.(file.path);
       if (captureSideChannel !== undefined) parsed = { ...parsed, captureSideChannel };
-      if (input.pdg === true && provider.languageProvider.collectSourceCfgs) {
+      if (input.pdg === true && sourceProvider.collectSourceCfgs) {
         const warnCfg = (message: string): void => {
           logger.warn(message);
           input.onWarn?.(message);
         };
         try {
-          const { cfgs, skipped } = provider.languageProvider.collectSourceCfgs(
+          const { cfgs, skipped } = sourceProvider.collectSourceCfgs(
             file.content,
             file.path,
             input.pdgMaxFunctionLines ?? DEFAULT_PDG_MAX_FUNCTION_LINES,
@@ -1218,6 +1222,7 @@ export function runScopeResolution(
     }
   }
   const filterWildcardNames = provider.filterWildcardNames;
+  const moduleItemsNamed = provider.moduleItemsNamed;
   const diskScopeSetting = process.env.GITNEXUS_DISK_SCOPE_INDEX?.trim() || undefined;
   const scopeStorePath = input.scopeIndexStorePath?.trim() ? input.scopeIndexStorePath : undefined;
   const forceScopeSpill = parseTruthyEnv(diskScopeSetting);
@@ -1257,6 +1262,11 @@ export function runScopeResolution(
         provider.mergeBindings(existing, incoming, scopeId),
       mergeBindingsAreAssociative: provider.mergeBindingsAreAssociative,
       wildcardCollisionIsAmbiguous: provider.exclusiveWildcardReexports === true,
+      wildcardCollisionNamespaces: provider.wildcardCollisionNamespaces,
+      moduleItemsNamed:
+        moduleItemsNamed === undefined
+          ? undefined
+          : (targetModuleScope, name) => moduleItemsNamed(targetModuleScope, name, parsedFiles),
       namedImportsBindTopLevelOnly: provider.namedImportsBindTopLevelOnly === true,
       wildcardReexportExcludedNames: provider.wildcardReexportExcludedNames,
     },
@@ -1397,8 +1407,18 @@ export function runScopeResolution(
   // finalized result through an `as` cast — every member is written here,
   // once, and downstream passes get an object whose readonly guarantees
   // match the type system.
+  const sourceResolverForFile = input.sourceResolverForFile;
   const indexes: ScopeResolutionIndexes = {
     ...finalized,
+    // Keep all files available through lexical and import bindings. Name-only
+    // guesses see the same file universe as the pass's own language.
+    nameFallbackFiles:
+      sourceResolverForFile &&
+      new Set(
+        parsedFiles
+          .filter((file) => (sourceResolverForFile(file.filePath) ?? provider) === provider)
+          .map((file) => file.filePath),
+      ),
     methodDispatch,
     ...(workspaceIndex.namespaceExportsByFile === undefined
       ? {}
@@ -2135,6 +2155,13 @@ export function runScopeResolution(
   // wrapper calls must populate the callee accumulator before actual→formal
   // propagation. `graph.addRelationship` remains first-write-wins, so precise
   // edges already emitted for a site retain ownership.
+  const handledPropertyCalls = new Set<string>();
+  const recordHandledPropertyCall = deferredIndirectSites.size
+    ? (filePath: string, site: ReferenceSite) => {
+        const key = callableFlowSiteKey(filePath, site.atRange);
+        if (deferredIndirectSites.has(key)) handledPropertyCalls.add(key);
+      }
+    : undefined;
   const propertyDispatch = callableFlowOnly
     ? {
         usesEmitted: 0,
@@ -2160,6 +2187,7 @@ export function runScopeResolution(
           moduleFileExists: (filePath) => indexes.moduleScopes.get(filePath) !== undefined,
         },
         recordSourceBinding,
+        recordHandledPropertyCall,
       );
   if (propertyDispatch.skippedKeys > 0) {
     // Never drop dispatch coverage silently: a hook table larger than the
@@ -2198,6 +2226,7 @@ export function runScopeResolution(
           qualifiedTypeLookupSpelling: provider.qualifiedTypeLookupSpelling,
           isNamespaceMemberVisible: provider.isNamespaceMemberVisible,
           deferredIndirectSites,
+          handledPropertyCalls,
           callSignaturesBySite: deferredIndirectCollection.callSignaturesBySite,
           onWarn: (warning) =>
             logger.warn(
