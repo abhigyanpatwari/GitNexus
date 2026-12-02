@@ -10,21 +10,19 @@ import { IntegerOptionError, parseIntegerOption } from './int-option.js';
 const _require = createRequire(import.meta.url);
 const yaml = _require('js-yaml') as typeof import('js-yaml');
 
+type FlagValue = string | boolean | undefined;
+
 /**
  * Parse an optional numeric flag. Absent/empty → undefined. A bad value throws
  * IntegerOptionError, which callers report and exit 1 on, instead of silently
  * dropping it (the backend then falls back to its default) or truncating it.
  */
-function optionalInt(
-  raw: string | boolean | undefined,
-  flag: string,
-  minimum = 1,
-): number | undefined {
+function optionalInt(raw: FlagValue, flag: string, minimum = 1): number | undefined {
   if (raw === undefined || raw === '') return undefined;
   return parseIntegerOption(String(raw), flag, { minimum });
 }
 
-function optionalUnitInterval(raw: string | boolean | undefined, flag: string): number | undefined {
+function optionalUnitInterval(raw: FlagValue, flag: string): number | undefined {
   if (raw === undefined || raw === '') return undefined;
   const text = String(raw).trim();
   const n = Number(text);
