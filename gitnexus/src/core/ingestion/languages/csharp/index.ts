@@ -22,6 +22,8 @@
  *                                visibility (file/namespace attribution, no
  *                                regex; reuses orchestrator's treeCache)
  *   - `import-target.ts`       — `(ParsedImport, WorkspaceIndex) → file path` adapter
+ *   - `extension-methods.ts`   — `order.WithTax(rate)` → static
+ *                                `WithTax(this Order, …)` receiver dispatch
  *   - `scope-resolver.ts`      — `ScopeResolver` registered in `SCOPE_RESOLVERS`
  *   - `cache-stats.ts`         — PROF_SCOPE_RESOLUTION cache hit/miss counters
  *

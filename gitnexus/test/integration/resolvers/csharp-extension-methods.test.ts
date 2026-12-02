@@ -1,0 +1,257 @@
+/**
+ * C# extension-method calls.
+ *
+ * `order.WithTax(rate)` compiles to `OrderExtensions.WithTax(order, rate)`.
+ * Before this change the receiver pass looked `WithTax` up on `Order` and its
+ * bases only, found nothing, and wrote no CALLS edge, so `impact` on an
+ * extension method missed every caller that used instance syntax.
+ *
+ * Each row pins every CALLS target of one member from one caller, so a wrong
+ * owner shows up as a wrong target rather than a silent miss. The expected
+ * targets follow what the C# compiler binds (C# §12.8.10.3):
+ *
+ * - an applicable instance member hides an extension method of the same name;
+ * - the extension's namespace must be visible (same or enclosing namespace,
+ *   or a `using`);
+ * - the receiver counts as the first argument for arity;
+ * - a `this Order` extension beats a `this Entity` one for an `Order`
+ *   receiver (identity conversion is better), and two equally good candidates
+ *   are ambiguous (CS0121), so no edge is guessed.
+ */
+import { describe, it, expect } from 'vitest';
+import { getRelationships, useFixture } from './helpers.js';
+import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
+import { SupportedLanguages } from '../../../src/config/supported-languages.js';
+
+const MODELS = `namespace Shop.Models
+{
+    public class Entity
+    {
+        public int Id { get; set; }
+    }
+
+    public class Order : Entity
+    {
+        public decimal Total { get; set; }
+        // An instance member hides the same-named extension below.
+        public string Describe() { return "order"; }
+    }
+
+    public interface IAuditable
+    {
+    }
+
+    public class Invoice : Entity, IAuditable
+    {
+    }
+}
+`;
+
+const ORDER_EXTENSIONS = `using Shop.Models;
+
+namespace Shop.Extensions
+{
+    public static class OrderExtensions
+    {
+        public static decimal WithTax(this Order order, decimal rate) => order.Total * (1 + rate);
+        public static bool IsLarge(this Order order) => order.Total > 1000m;
+        public static string Describe(this Order order) => "extension";
+        public static string Label(this Order order) => "order";
+    }
+
+    public static class EntityExtensions
+    {
+        public static string Label(this Entity entity) => "entity";
+        public static string Key(this Entity entity) => "E" + entity.Id;
+        public static void Stamp(this IAuditable auditable) { }
+    }
+}
+`;
+
+// Same simple name, same receiver type, different namespace: only visible
+// when \`Shop.Other\` is imported.
+const OTHER_EXTENSIONS = `using Shop.Models;
+
+namespace Shop.Other
+{
+    public static class MoreOrderExtensions
+    {
+        public static bool IsLarge(this Order order) => false;
+        public static void Archive(this Order order) { }
+    }
+}
+`;
+
+const CHECKOUT = `using Shop.Models;
+using Shop.Extensions;
+
+namespace Shop.App
+{
+    public class Checkout
+    {
+        private Order _current = new Order();
+
+        public decimal Price(Order order) => order.WithTax(0.18m);
+
+        public bool Flag()
+        {
+            var order = new Order();
+            return order.IsLarge();
+        }
+
+        public decimal FieldReceiver() => _current.WithTax(0.05m);
+
+        public decimal ExplicitStatic(Order order) => OrderExtensions.WithTax(order, 0.05m);
+
+        // Instance member wins over the extension of the same name.
+        public string InstanceWins(Order order) => order.Describe();
+
+        // \`this Order\` is a better conversion than \`this Entity\` for an Order.
+        public string MostSpecific(Order order) => order.Label();
+
+        // Inherited receiver type: Invoice reaches the \`this Entity\` overload.
+        public string BaseReceiver(Invoice invoice) => invoice.Label();
+
+        public string BaseOnly(Order order) => order.Key();
+
+        // Wrong arity: WithTax needs one argument besides the receiver.
+        public decimal WrongArity(Order order) => order.WithTax();
+
+        // Implemented interface: \`this IAuditable\` applies to an Invoice
+        // in C#, but is not resolved here (see the row below).
+        public void InterfaceReceiver(Invoice invoice) => invoice.Stamp();
+
+        // \`Shop.Other\` is not imported here, so Archive is not visible.
+        public void NotImported(Order order) => order.Archive();
+    }
+}
+`;
+
+// Both namespaces imported: two equally specific \`IsLarge(this Order)\`
+// candidates. The compiler reports CS0121; the index must not guess.
+const AMBIGUOUS = `using Shop.Models;
+using Shop.Extensions;
+using Shop.Other;
+
+namespace Shop.App
+{
+    public class Reports
+    {
+        public bool Ambiguous(Order order) => order.IsLarge();
+        public void Imported(Order order) => order.Archive();
+    }
+}
+`;
+
+// An enclosing namespace sees its extensions without a \`using\`.
+const NESTED = `using Shop.Models;
+
+namespace Shop.Extensions.Admin
+{
+    public class Console
+    {
+        public bool Enclosing(Order order) => order.IsLarge();
+    }
+}
+`;
+
+// A caller in the global namespace sees extensions through its \`using\`.
+const GLOBAL_CALLER = `using Shop.Models;
+using Shop.Extensions;
+
+public class GlobalCaller
+{
+    public bool FromGlobal(Order order) => order.IsLarge();
+}
+`;
+
+interface Row {
+  readonly source: string;
+  readonly member: string;
+  /** Every CALLS target id of \`member\` from \`source\`, sorted. Empty = no edge. */
+  readonly targets: readonly string[];
+}
+
+const ORDER_EXT = 'Extensions/OrderExtensions.cs';
+const OTHER_EXT = 'Other/MoreOrderExtensions.cs';
+const MODELS_FILE = 'Models/Models.cs';
+
+const ROWS: readonly Row[] = [
+  {
+    source: 'Price',
+    member: 'WithTax',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.WithTax#2`],
+  },
+  { source: 'Flag', member: 'IsLarge', targets: [`Method:${ORDER_EXT}:OrderExtensions.IsLarge#1`] },
+  {
+    source: 'FieldReceiver',
+    member: 'WithTax',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.WithTax#2`],
+  },
+  {
+    source: 'ExplicitStatic',
+    member: 'WithTax',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.WithTax#2`],
+  },
+  {
+    source: 'InstanceWins',
+    member: 'Describe',
+    targets: [`Method:${MODELS_FILE}:Order.Describe#0`],
+  },
+  {
+    source: 'MostSpecific',
+    member: 'Label',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.Label#1`],
+  },
+  {
+    source: 'BaseReceiver',
+    member: 'Label',
+    targets: [`Method:${ORDER_EXT}:EntityExtensions.Label#1`],
+  },
+  { source: 'BaseOnly', member: 'Key', targets: [`Method:${ORDER_EXT}:EntityExtensions.Key#1`] },
+  // Not modelled: C# interfaces are IMPLEMENTS edges, outside the
+  // method-dispatch chain this lookup walks, so the call stays unresolved
+  // instead of guessing.
+  { source: 'InterfaceReceiver', member: 'Stamp', targets: [] },
+  {
+    source: 'FromGlobal',
+    member: 'IsLarge',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.IsLarge#1`],
+  },
+  { source: 'WrongArity', member: 'WithTax', targets: [] },
+  { source: 'NotImported', member: 'Archive', targets: [] },
+  { source: 'Ambiguous', member: 'IsLarge', targets: [] },
+  {
+    source: 'Imported',
+    member: 'Archive',
+    targets: [`Method:${OTHER_EXT}:MoreOrderExtensions.Archive#1`],
+  },
+  {
+    source: 'Enclosing',
+    member: 'IsLarge',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.IsLarge#1`],
+  },
+];
+
+describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(
+  'C# extension-method calls',
+  () => {
+    const result = useFixture('csharp-extension-methods', {
+      [MODELS_FILE]: MODELS,
+      [ORDER_EXT]: ORDER_EXTENSIONS,
+      [OTHER_EXT]: OTHER_EXTENSIONS,
+      'App/Checkout.cs': CHECKOUT,
+      'App/Reports.cs': AMBIGUOUS,
+      'Admin/Console.cs': NESTED,
+      'GlobalCaller.cs': GLOBAL_CALLER,
+    });
+
+    it.each(ROWS)('$member called from $source reaches $targets', ({ source, member, targets }) => {
+      const reached = getRelationships(result(), 'CALLS')
+        .filter((edge) => edge.source === source && edge.target === member)
+        .map((edge) => edge.rel.targetId)
+        .sort();
+      expect(reached).toEqual(targets);
+    });
+  },
+);

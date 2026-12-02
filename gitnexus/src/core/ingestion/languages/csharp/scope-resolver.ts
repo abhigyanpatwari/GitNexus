@@ -46,6 +46,7 @@ import { populateCsharpNamespaceSiblings } from './namespace-siblings.js';
 import { loadCsharpResolutionConfig, type CsharpResolutionConfig } from './resolution-config.js';
 import { unwrapCsharpElementType } from './accessor-unwrap.js';
 import { emitRazorViewComponentEdges } from './razor-view-components.js';
+import { resolveCsharpExtensionMember } from './extension-methods.js';
 
 const declarationImports = new WeakMap<
   readonly ParsedFile[],
@@ -144,6 +145,12 @@ const csharpScopeResolver: ScopeResolver = {
   // same namespace, without any `using` directive. See
   // `namespace-siblings.ts` for the implementation.
   populateNamespaceSiblings: populateCsharpNamespaceSiblings,
+
+  // Extension methods: `order.WithTax(rate)` dispatches to a static
+  // `WithTax(this Order order, decimal rate)` in an imported static class when
+  // `Order` declares no applicable member of that name. See
+  // `extension-methods.ts` for the lookup rules.
+  resolveReceiverMember: resolveCsharpExtensionMember,
 
   // The inheritance pre-pass runs before those siblings exist, so a base
   // declared in another file of the SAME named namespace binds here. Exact
