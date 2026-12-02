@@ -122,8 +122,9 @@ export interface FinalizeHooks {
    * `resolveImportTarget` returned, and the runs of a split list are computed
    * once per (list, imported name), so a resolver that answers every importer
    * of a package with the same array stores that package once.
-   * `expandsWildcardTo` is consulted earlier than usual for these statements
-   * and must not depend on finalize progress. Opt-in; off, finalize runs
+   * For a grouped wildcard, `expandsWildcardTo` is consulted earlier than
+   * usual and must not depend on finalize progress; namespace grouping does
+   * not call it. Opt-in; off, finalize runs
    * exactly as before. */
   readonly groupsWildcardTargets?: boolean;
   /** `ParsedImport` kinds `groupsWildcardTargets` may store as groups: only
