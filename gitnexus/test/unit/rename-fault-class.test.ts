@@ -415,7 +415,7 @@ describe('rename failures a language provider causes', () => {
     },
   );
 
-  it('a provider that cannot prove a reference is a client fault', async () => {
+  it("a RenameFailure a provider hook throws keeps its code's class: unsupported_reference is the caller's", async () => {
     vi.spyOn(provider, 'validateName').mockImplementation(() => {
       throw new RenameFailure('unsupported_reference', 'Provider cannot prove this reference.');
     });
