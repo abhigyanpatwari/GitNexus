@@ -11,7 +11,7 @@ import { nodeToCapture, syntheticCapture, type SyntaxNode } from '../../utils/as
 import { splitImportStatement } from './import-decomposer.js';
 import { interpretPythonImport, interpretPythonTypeBinding } from './interpret.js';
 import { reconcilePythonImportClaims, type PythonImportClaim } from './import-claims.js';
-import { pythonSelfReturnClassName } from './receiver-binding.js';
+import { pythonAnnotationNames, pythonSelfReturnClassName } from './receiver-binding.js';
 
 const COMPREHENSIONS = new Set([
   'list_comprehension',
@@ -425,8 +425,7 @@ export function applyPythonLexicalBindings(
    *  evaluated at the `def` (`at`) and sees only the bindings made before it;
    *  a deferred one (no `at`) sees every binding, as of module end. */
   const namesTypingSelf = (from: Environment, written: string, at?: Range): boolean => {
-    const unquoted = /^(["'])(.*)\1$/s.exec(written.trim())?.[2] ?? written;
-    const [head = '', member] = unquoted.trim().split('.');
+    const [head = '', member] = pythonAnnotationNames(written);
     const visible = (claim: NameClaim) => at === undefined || !availableAfter(claim, at);
     for (let env: Environment | undefined = from; env; env = env.parent) {
       const claims = claimsNamed(env, head)?.filter(visible).length ?? 0;

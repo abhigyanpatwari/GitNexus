@@ -223,6 +223,17 @@ function classifyPythonExplicitNewReceiver(fnNode: SyntaxNode): PythonBoundRecei
 const PYTHON_IDENTIFIER = /^[\p{XID_Start}_]\p{XID_Continue}*$/u;
 
 /**
+ * The dotted names of an annotation as written, quotes removed: `typing.Self`,
+ * `"typing.Self"` and `typing . Self` all give `['typing', 'Self']`, since
+ * Python allows white space around the dot.
+ */
+export function pythonAnnotationNames(written: string): string[] {
+  const text = written.trim();
+  const unquoted = /^(["'])(.*)\1$/s.exec(text)?.[2] ?? text;
+  return unquoted.split('.').map((name) => name.trim());
+}
+
+/**
  * The enclosing class name when `fnNode` is a method whose return annotation
  * has the shape of PEP 673 `Self` — a bare name (`Self`, or `S` after
  * `from typing import Self as S`) or `<module>.Self` (`typing.Self`, or
@@ -232,10 +243,9 @@ const PYTHON_IDENTIFIER = /^[\p{XID_Start}_]\p{XID_Continue}*$/u;
  * exactly as they type `self`.
  */
 export function pythonSelfReturnClassName(fnNode: SyntaxNode): string | null {
-  const written = fnNode.childForFieldName('return_type')?.text.trim();
+  const written = fnNode.childForFieldName('return_type')?.text;
   if (written === undefined) return null;
-  const unquoted = /^(["'])(.*)\1$/.exec(written)?.[2]?.trim() ?? written;
-  const [head = '', member, ...rest] = unquoted.split('.');
+  const [head = '', member, ...rest] = pythonAnnotationNames(written);
   if (!PYTHON_IDENTIFIER.test(head) || rest.length > 0 || (member ?? 'Self') !== 'Self')
     return null;
   const enclosingClass = findEnclosingClassDefinition(fnNode);

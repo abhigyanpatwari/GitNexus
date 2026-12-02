@@ -32,6 +32,10 @@ describe('Python `-> Self` return bindings', () => {
     ['import typing_extensions as te\n', 'te.Self'],
     ['from typing import Self as S\n', 'S'],
     ['from typing_extensions import Self as S\n', '"S"'],
+    // Python allows white space around the dot.
+    ['import typing\n', 'typing . Self'],
+    ['import typing as t\n', 't\t.Self'],
+    ['import typing\n', '"typing . Self"'],
   ])('binds typing Self to the receiver: %s%s', (imports, annotation) => {
     expect(makeReturn(imports + factory(annotation))).toEqual({
       rawName: 'Factory',
@@ -64,6 +68,8 @@ describe('Python `-> Self` return bindings', () => {
     ],
     ['a typing name other than `Self`', 'from typing import Any as S\n', 'S'],
     ['a member below `typing.Self`', 'import typing\n', 'typing.Self.extra'],
+    ['a spaced project module aliased like typing', 'import shapes as t\n', 't . Self'],
+    ['a spaced member below `typing.Self`', 'import typing\n', 'typing . Self . extra'],
   ])('keeps an aliased spelling as written for %s', (_label, prelude, annotation) => {
     expect(makeReturn(prelude + factory(annotation))).toEqual({
       rawName: annotation,

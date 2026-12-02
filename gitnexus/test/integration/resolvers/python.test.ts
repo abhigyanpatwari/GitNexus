@@ -5469,6 +5469,47 @@ def use_inherited_assigned():
 def use_base():
     Base().copy().marker()
 `,
+      'spaced.py': `import typing
+import typing as t
+
+
+class Base:
+    def copy(self) -> typing . Self:
+        return self
+
+    def clone(self) -> t .Self:
+        return self
+
+    def marker(self) -> bool:
+        return True
+
+
+class Child(Base):
+    def marker(self) -> bool:
+        return False
+
+
+def use_spaced_module():
+    Child().copy().marker()
+
+
+def use_spaced_alias():
+    Child().clone().marker()
+`,
+      'spaced_control.py': `import shapes as t
+
+
+class Factory:
+    def make(self) -> t . Self:
+        return t.Self()
+
+    def done(self) -> bool:
+        return False
+
+
+def use_spaced_control():
+    Factory().make().done()
+`,
     });
     result = await runPipelineFromRepo(repoDir, () => {});
   }, 60000);
@@ -5542,5 +5583,22 @@ def use_base():
       'Method:aliased_control.py:Factory.make#0',
       'Method:shapes.py:Self.done#0',
     ]);
+  });
+
+  it('types a typing `Self` with white space around the dot as the subclass receiver', () => {
+    expect(callsFrom('use_spaced_module')).toEqual([
+      'Method:spaced.py:Base.copy#0',
+      'Method:spaced.py:Child.marker#0',
+    ]);
+    expect(callsFrom('use_spaced_alias')).toEqual([
+      'Method:spaced.py:Base.clone#0',
+      'Method:spaced.py:Child.marker#0',
+    ]);
+  });
+
+  it('does not take a spaced `t . Self` from a project module aliased `t` for typing', () => {
+    const calls = callsFrom('use_spaced_control');
+    expect(calls).toContain('Method:spaced_control.py:Factory.make#0');
+    expect(calls).not.toContain('Method:spaced_control.py:Factory.done#0');
   });
 });
