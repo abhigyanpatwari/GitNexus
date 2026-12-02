@@ -177,12 +177,8 @@ export function pythonUnionMembers(
   typeSpelling: string,
   namesClass: (name: string) => boolean = () => false,
 ): readonly string[] | undefined {
-  let text = stripArmQuotes(typeSpelling);
-  const optional = OPTIONAL_SUBSCRIPT_RE.exec(text);
-  if (optional !== null) {
-    if (namesClass(optional[1])) return undefined;
-    text = stripArmQuotes(optional[2]);
-  }
+  const text = insideOptional(stripArmQuotes(typeSpelling), namesClass);
+  if (text === undefined) return undefined;
   const subscripted = UNION_SUBSCRIPT_RE.exec(text);
   if (subscripted !== null && namesClass(subscripted[1])) return undefined;
   const separator = subscripted === null ? '|' : ',';
@@ -202,6 +198,13 @@ const PY_NAME = String.raw`[\p{L}_][\p{L}\p{N}_]*`;
 const UNION_SUBSCRIPT_RE = new RegExp(String.raw`^((?:${PY_NAME}\.)?Union)\[(.+)\]$`, 'su');
 const OPTIONAL_SUBSCRIPT_RE = new RegExp(String.raw`^((?:${PY_NAME}\.)?Optional)\[(.+)\]$`, 'su');
 const UNION_ARM_NAME_RE = new RegExp(String.raw`^${PY_NAME}(?:\.${PY_NAME})*$`, 'u');
+
+/** The spelling inside an `Optional[...]`, or the text itself when there is none. */
+function insideOptional(text: string, namesClass: (name: string) => boolean): string | undefined {
+  const optional = OPTIONAL_SUBSCRIPT_RE.exec(text);
+  if (optional === null) return text;
+  return namesClass(optional[1]) ? undefined : stripArmQuotes(optional[2]);
+}
 
 /** Trim whitespace and any forward-reference quote left on either end. */
 function stripArmQuotes(text: string): string {
