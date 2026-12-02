@@ -30,11 +30,38 @@ const ENGINE_EXCEPTION_FAULTS: ReadonlyMap<string, FaultClass> = new Map([
 
 const CATEGORY_PREFIX = /^([A-Za-z ]+?) exception: /;
 
+/** Matches WAL corruption errors from the LadybugDB engine. */
+export const WAL_CORRUPTION_RE =
+  /corrupt(ed)?\s+wal|invalid\s+wal\s+record|wal.*corrupt|checksum.*wal/i;
+
+/** Matches a LadybugDB storage-version mismatch: the on-disk file was
+ *  written by a different @ladybugdb/core build (a different storage
+ *  version) than the one currently installed — e.g. an index built by a
+ *  newer engine, opened after downgrading the pinned dependency. Example:
+ *  "Runtime exception: Trying to read a database file with a different
+ *  version. Database file version: 43, Current build storage version: 42" */
+export const STORAGE_VERSION_MISMATCH_RE = /database file with a different version/i;
+
+/** Matches a full-text index the engine found inconsistent with its table. */
+export const FTS_INCONSISTENCY_SIGNATURE = /^Runtime exception: FTS index '[^']+' is inconsistent:/;
+
+/**
+ * `Runtime` exceptions that report the state of the database itself rather
+ * than the values a statement computes: a file of another storage version, a
+ * corrupted WAL, an inconsistent full-text index. They are the server's.
+ */
+const RUNTIME_DATABASE_STATE: readonly RegExp[] = [
+  STORAGE_VERSION_MISMATCH_RE,
+  WAL_CORRUPTION_RE,
+  FTS_INCONSISTENCY_SIGNATURE,
+];
+
 /**
  * The class an engine error message's category gives it: the category that
  * opens the message, matched exactly against the table. A `Runtime` exception
  * that wraps another known category (`Runtime exception: IO exception: …`)
- * takes the wrapped one. A message that opens with no known category is
+ * takes the wrapped one, and one that reports the database's own state is a
+ * server fault. A message that opens with no known category is
  * `unrecognized`, which classifies as a server fault.
  */
 export function engineExceptionFault(message: unknown): EngineFault {
@@ -46,6 +73,7 @@ export function engineExceptionFault(message: unknown): EngineFault {
     const inner = CATEGORY_PREFIX.exec(message.slice(outer[0].length))?.[1];
     const wrapped = inner !== undefined ? ENGINE_EXCEPTION_FAULTS.get(inner) : undefined;
     if (wrapped) return wrapped;
+    if (RUNTIME_DATABASE_STATE.some((form) => form.test(message))) return 'server';
   }
   return fault;
 }

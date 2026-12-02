@@ -233,6 +233,15 @@ describe('engine exception categories', () => {
     expect(engineExceptionFault(message)).toBe(fault);
   });
 
+  // A Runtime exception about the database's own state is the server's.
+  it.each([
+    'Runtime exception: Trying to read a database file with a different version. Database file version: 43, Current build storage version: 42',
+    'Runtime exception: Corrupted wal file. Read out invalid WAL record type.',
+    "Runtime exception: FTS index 'Method.method_fts' is inconsistent: 3 rows are missing.",
+  ])('%j is a server fault', (message) => {
+    expect(engineExceptionFault(message)).toBe('server');
+  });
+
   it.each([
     'Unknown exception: synthetic',
     'parser exception: lower-case category',
@@ -348,6 +357,18 @@ describe('engine classes on read pool errors', () => {
     expect(error.message).toBe(`native ${method} failed`);
     expect(engineFaultOf(error)).toBe('server');
     expect(queryStageOf(error)).toBe('prepare');
+  });
+
+  it('a failed prepare that reports the database state is a server fault under cypher', async () => {
+    prepare.mockResolvedValueOnce({
+      isSuccess: () => false,
+      getErrorMessage: async () =>
+        "Runtime exception: FTS index 'Method.method_fts' is inconsistent: 3 rows are missing.",
+    });
+    const error = await query();
+    const scope = createFaultScope();
+    scope.run(() => reportCaughtFault(error, { clientQuery: true }));
+    expect(scope.fault()).toBe('server');
   });
 
   it('a failed prepare carries the class of the engine message it wraps', async () => {
