@@ -2180,6 +2180,32 @@ describe('gitnexus review-agent workflow security contract', () => {
     expect(helper).toContain('set -euo pipefail');
   });
 
+  it('reports the failing attempt exit code, so a timeout reads as a timeout', () => {
+    // `status=$?` read after the `if … fi` around the install would always be 0.
+    const helper = path.resolve(__dirname, '../../../.github/scripts/npm-ci-retry.sh');
+    const stderrFor = (exitCode: number) => {
+      const bin = mkdtempSync(path.join(tmpdir(), 'npm-ci-retry-status-'));
+      writeFileSync(path.join(bin, 'timeout'), `#!/usr/bin/env bash\nexit ${exitCode}\n`, {
+        mode: 0o755,
+      });
+      writeFileSync(path.join(bin, 'sleep'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+      const run = spawnSync('bash', [helper, 'test runtime', bin, path.join(bin, '.npmrc')], {
+        encoding: 'utf8',
+        env: { ...process.env, PATH: `${bin}:${process.env.PATH ?? ''}` },
+      });
+      rmSync(bin, { recursive: true, force: true });
+      expect(run.status).toBe(1);
+      return run.stderr;
+    };
+
+    const rejected = stderrFor(7);
+    expect(rejected).toContain('failed (exit 7); retrying (1/3)');
+    expect(rejected).toContain('failed after 3 attempts (last exit 7)');
+    const timedOut = stderrFor(124);
+    expect(timedOut).toContain('exceeded 600s; retrying (1/3)');
+    expect(timedOut).toContain('failed after 3 attempts (last exit 124)');
+  });
+
   it('rejects a context result whose filePath is not a string', () => {
     // The transcript is treated as hostile-adjacent data: a non-string filePath
     // must be a clean reject, never an uncaught type error.

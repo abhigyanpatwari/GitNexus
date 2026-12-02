@@ -28,7 +28,11 @@ export function interpretRustImport(captures: CaptureMatch): ParsedImport | null
   const alias = captures['@import.alias']?.text;
   if (kind === undefined || source === undefined) return null;
 
-  if (kind === 'wildcard') return { kind: 'wildcard', targetRaw: source };
+  // A private `use m::*` binds m's names here but does not republish them.
+  if (kind === 'wildcard')
+    return captures['@import.reexport'] === undefined
+      ? { kind: 'wildcard', targetRaw: source, reexportsName: false }
+      : { kind: 'wildcard', targetRaw: source };
   if (kind === 'namespace') {
     if (name === undefined) return null;
     return { kind: 'namespace', localName: name, importedName: name, targetRaw: source };
