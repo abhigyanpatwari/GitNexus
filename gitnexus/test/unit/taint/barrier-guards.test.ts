@@ -38,8 +38,13 @@ function exclusionsFor(
   imports: readonly ParsedImport[],
   repo: readonly ProtoGuardRef[] | undefined,
   fromFile: string,
+  extraFilePaths: readonly string[] = [],
 ): ReadonlySet<string> {
-  const allFilePaths = new Set([fromFile, ...(repo ?? []).map((r) => r.filePath)]);
+  const allFilePaths = new Set([
+    fromFile,
+    ...(repo ?? []).map((r) => r.filePath),
+    ...extraFilePaths,
+  ]);
   return resolveBarrierExclusions(cfgs, imports, repo, (imp) =>
     resolveTsTarget(imp.targetRaw ?? '', { fromFile, allFilePaths }),
   );
@@ -50,8 +55,13 @@ function validatorsFor(
   imports: readonly ParsedImport[],
   repo: readonly BarrierValidator[] | undefined,
   fromFile: string,
+  extraFilePaths: readonly string[] = [],
 ): readonly BarrierValidator[] {
-  const allFilePaths = new Set([fromFile, ...(repo ?? []).map((r) => r.filePath)]);
+  const allFilePaths = new Set([
+    fromFile,
+    ...(repo ?? []).map((r) => r.filePath),
+    ...extraFilePaths,
+  ]);
   return resolveVisibleValidators(cfgs, imports, repo, (imp) =>
     resolveTsTarget(imp.targetRaw ?? '', { fromFile, allFilePaths }),
   );
@@ -106,9 +116,15 @@ function analyze(
   const repoValidators =
     opts?.repoValidators ??
     (opts?.extraCfgs ? discoverBarrierValidators(opts.extraCfgs) : undefined);
+  const extraPaths = [
+    ...(opts?.extraCfgs ?? []).map((c) => c.filePath),
+    ...(opts?.repoValidators ?? []).map((v) => v.filePath),
+    ...(opts?.repoProtoGuards ?? []).map((r) => r.filePath),
+  ];
   const excludeBarrierCallees =
-    opts?.excludeBarrierCallees ?? exclusionsFor(cfgs, imports, repoProto, cfg.filePath);
-  const validators = validatorsFor(cfgs, imports, repoValidators, cfg.filePath);
+    opts?.excludeBarrierCallees ??
+    exclusionsFor(cfgs, imports, repoProto, cfg.filePath, extraPaths);
+  const validators = validatorsFor(cfgs, imports, repoValidators, cfg.filePath, extraPaths);
   const barrierOptions =
     excludeBarrierCallees.size > 0 || validators.length > 0
       ? {
@@ -332,6 +348,21 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     `);
     expect(flows.findings.length).toBeGreaterThanOrEqual(1);
   });
+
+  it.each(['req.body++', '++req.body'])(
+    'does not suppress after a member update (%s) before the sink',
+    (update) => {
+      const { flows } = analyze(`
+      function f(req: any) {
+        if (!isValidHostName(req.body)) return;
+        ${update};
+        exec(req.body);
+      }
+    `);
+      expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+      expect(flows.kills).toHaveLength(0);
+    },
+  );
 
   it('barrier kill records only the suppressed sink kind', () => {
     const { flows } = analyze(`
@@ -755,6 +786,24 @@ describe('barrier-guards __proto__ callee + filter (#3913 §2)', () => {
     expect(flows.findings.length).toBeGreaterThanOrEqual(1);
   });
 
+  it('discovers true/false proto reject helpers and keeps the finding', () => {
+    const code = `
+      function isValidKey(key: string) {
+        if (key !== "__proto__") return true;
+        return false;
+      }
+      function write(req: any) {
+        if (!isValidKey(req.body)) return;
+        exec(req.body);
+      }
+    `;
+    expect(functionContainsProtoGuard(cfgsOf(code)[0])).toBe(true);
+    expect([...discoverProtoGuardCallees(cfgsOf(code))]).toContain('isValidKey');
+    const { flows } = analyze(code, 1);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
   it('does not kind-blind suppress qualified call to same-file proto-only helper', () => {
     const code = `
       function isValidKey(key: string) {
@@ -819,7 +868,9 @@ describe('barrier-guards __proto__ callee + filter (#3913 §2)', () => {
     ];
     expect(repo.some((r) => r.name === 'isValidKey' && r.filePath === 'proto.ts')).toBe(true);
     expect(repo.some((r) => r.filePath === 'validators.ts')).toBe(false);
-    const excluded = exclusionsFor(cfgsOf(caller), importsFor(caller), repo, 'fixture.ts');
+    const excluded = exclusionsFor(cfgsOf(caller), importsFor(caller), repo, 'fixture.ts', [
+      'validators.ts',
+    ]);
     expect([...excluded]).not.toContain('isValidKey');
     const { flows } = analyze(caller, 0, {
       repoProtoGuards: repo,

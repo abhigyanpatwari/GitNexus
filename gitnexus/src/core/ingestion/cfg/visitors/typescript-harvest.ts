@@ -1383,6 +1383,22 @@ function decodeLineContinuation(raw: string, at: number): number | undefined {
  * Decode a JS/TS string literal's contents (`"isValid\u004bey"` → `isValidKey`).
  * Under-kill: returns undefined when the literal cannot be decoded safely.
  */
+/** Decode one `\` escape at `at`; returns undefined when the escape is incomplete. */
+function decodeOneEscape(raw: string, at: number): DecodedEscape | undefined {
+  if (raw[at + 1] === undefined) return undefined;
+  const unicode = decodeUnicodeEscape(raw, at);
+  if (unicode) return unicode;
+  const hexOct = decodeHexOrOctalEscape(raw, at);
+  if (hexOct) return hexOct;
+  const next = raw[at + 1]!;
+  const simple = SIMPLE_STRING_ESCAPES[next];
+  if (simple !== undefined) return { chars: simple, consumed: 2 };
+  const lineCont = decodeLineContinuation(raw, at);
+  if (lineCont !== undefined) return { chars: '', consumed: lineCont };
+  // Unknown escape — keep the escaped char (JS behavior for many).
+  return { chars: next, consumed: 2 };
+}
+
 function decodeJsStringLiteral(raw: string): string | undefined {
   if (raw.length < 2) return undefined;
   const quote = raw[0];
@@ -1397,34 +1413,10 @@ function decodeJsStringLiteral(raw: string): string | undefined {
       i += 1;
       continue;
     }
-    if (raw[i + 1] === undefined) return undefined;
-    const unicode = decodeUnicodeEscape(raw, i);
-    if (unicode) {
-      out += unicode.chars;
-      i += unicode.consumed;
-      continue;
-    }
-    const hexOct = decodeHexOrOctalEscape(raw, i);
-    if (hexOct) {
-      out += hexOct.chars;
-      i += hexOct.consumed;
-      continue;
-    }
-    const next = raw[i + 1]!;
-    const simple = SIMPLE_STRING_ESCAPES[next];
-    if (simple !== undefined) {
-      out += simple;
-      i += 2;
-      continue;
-    }
-    const lineCont = decodeLineContinuation(raw, i);
-    if (lineCont !== undefined) {
-      i += lineCont;
-      continue;
-    }
-    // Unknown escape — keep the escaped char (JS behavior for many).
-    out += next;
-    i += 2;
+    const decoded = decodeOneEscape(raw, i);
+    if (!decoded) return undefined;
+    out += decoded.chars;
+    i += decoded.consumed;
   }
   return out;
 }
@@ -1454,6 +1446,30 @@ function staticTsKeyName(key: SyntaxNode | null | undefined): string | undefined
   }
 }
 
+const VALUE_WRAPPER_PARENT_TYPES = new Set([
+  'parenthesized_expression',
+  'as_expression',
+  'satisfies_expression',
+  'non_null_expression',
+  'type_assertion',
+  'await_expression',
+]);
+
+/** Name from an assignment LHS (`id`, `obj.prop`, `obj['prop']`). */
+function nameFromAssignmentLeft(left: SyntaxNode | null): string | undefined {
+  if (left?.type === 'identifier') return left.text;
+  // validators.isValidKey = function helper() { … } → isValidKey (call-site leaf)
+  if (left?.type === 'member_expression') {
+    return staticTsKeyName(left.childForFieldName('property'));
+  }
+  // validators['isValidKey'] / validators["isValid\u004bey"] = …
+  if (left?.type === 'subscript_expression') {
+    const index = left.childForFieldName('index');
+    if (index?.type === 'string') return decodeJsStringLiteral(index.text);
+  }
+  return undefined;
+}
+
 /**
  * Enclosing binding name for an expression assigned to a variable/field
  * (`const isValidKey = function helper() {}` → `isValidKey`).
@@ -1462,38 +1478,18 @@ function enclosingTsBindingName(fnNode: SyntaxNode): string | undefined {
   let parent = fnNode.parent;
   // Skip value wrappers (same set as VALUE_WRAPPER_TYPES + type_assertion):
   // const f = (x => …), await (async function…), (fn) as T, fn!, <T>fn
-  while (
-    parent &&
-    (parent.type === 'parenthesized_expression' ||
-      parent.type === 'as_expression' ||
-      parent.type === 'satisfies_expression' ||
-      parent.type === 'non_null_expression' ||
-      parent.type === 'type_assertion' ||
-      parent.type === 'await_expression')
-  ) {
+  while (parent && VALUE_WRAPPER_PARENT_TYPES.has(parent.type)) {
     parent = parent.parent;
   }
   if (!parent) return undefined;
 
   if (parent.type === 'variable_declarator') {
     const declName = parent.childForFieldName('name');
-    if (declName?.type === 'identifier') return declName.text;
-    return undefined;
+    return declName?.type === 'identifier' ? declName.text : undefined;
   }
 
   if (parent.type === 'assignment_expression') {
-    const left = parent.childForFieldName('left');
-    if (left?.type === 'identifier') return left.text;
-    // validators.isValidKey = function helper() { … } → isValidKey (call-site leaf)
-    if (left?.type === 'member_expression') {
-      return staticTsKeyName(left.childForFieldName('property'));
-    }
-    // validators['isValidKey'] / validators["isValid\u004bey"] = …
-    if (left?.type === 'subscript_expression') {
-      const index = left.childForFieldName('index');
-      if (index?.type === 'string') return decodeJsStringLiteral(index.text);
-    }
-    return undefined;
+    return nameFromAssignmentLeft(parent.childForFieldName('left'));
   }
 
   // public safeKey = (key) => …  /  safeKey: (key) => …  /  "isValidKey": …  /  ['isValidKey']: …
@@ -1545,7 +1541,7 @@ function alphabetFromRegexTestCall(expr: SyntaxNode, param: string): string | un
   if (node.type !== 'call_expression') return undefined;
   const fn = node.childForFieldName('function') ?? node.namedChildren[0];
   const args = node.childForFieldName('arguments');
-  if (!fn || fn.type !== 'member_expression' || !args) return undefined;
+  if (fn?.type !== 'member_expression' || !args) return undefined;
   const prop = fn.childForFieldName('property');
   if (prop?.type !== 'property_identifier' || prop.text !== 'test') return undefined;
   const object = fn.childForFieldName('object');
@@ -1554,9 +1550,9 @@ function alphabetFromRegexTestCall(expr: SyntaxNode, param: string): string | un
   const flagsNode = object.childForFieldName('flags') ?? object.namedChildren[1];
   const flags = flagsNode?.type === 'regex_flags' ? flagsNode.text : '';
   if (!barrierRegexFlagsOk(flags)) return undefined;
-  if (!pattern || pattern.type !== 'regex_pattern') return undefined;
+  if (pattern?.type !== 'regex_pattern') return undefined;
   const arg0 = args.namedChildren[0];
-  if (!arg0 || arg0.type !== 'identifier' || arg0.text !== param) return undefined;
+  if (arg0?.type !== 'identifier' || arg0.text !== param) return undefined;
   if (args.namedChildCount !== 1) return undefined;
   return alphabetFromAnchoredPattern(pattern.text);
 }

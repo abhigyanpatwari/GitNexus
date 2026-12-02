@@ -72,18 +72,32 @@ export interface BarrierGuardOptions {
   readonly cdgEdges?: readonly ControlDepEdge[];
 }
 
+/** Safe read of CFG identity fields — throwing getters must not abort discovery. */
+function cfgIdentity(
+  cfg: FunctionCfg,
+): { name: string; filePath: string; alphabet?: string } | undefined {
+  try {
+    const name = cfg.functionName;
+    if (!name) return undefined;
+    return {
+      name,
+      filePath: cfg.filePath,
+      ...(cfg.barrierAlphabet ? { alphabet: cfg.barrierAlphabet } : {}),
+    };
+  } catch {
+    return undefined;
+  }
+}
+
 /** Discover CFGs that harvested a barrier alphabet. */
 export function discoverBarrierValidators(
   cfgs: readonly FunctionCfg[],
 ): readonly BarrierValidator[] {
   const out: BarrierValidator[] = [];
   for (const cfg of cfgs) {
-    if (!cfg.functionName || !cfg.barrierAlphabet) continue;
-    out.push({
-      name: cfg.functionName,
-      filePath: cfg.filePath,
-      alphabet: cfg.barrierAlphabet,
-    });
+    const id = cfgIdentity(cfg);
+    if (!id?.alphabet) continue;
+    out.push({ name: id.name, filePath: id.filePath, alphabet: id.alphabet });
   }
   return out;
 }
@@ -126,6 +140,30 @@ export function resolveValidatorAlphabet(
  * Validators callable from `localCfgs`' file: same-file alphabets, plus
  * uniquely imported named/alias/namespace bindings remapped to local call names.
  */
+/** Remap one uniquely resolved import to local callable validator name(s). */
+function validatorsFromImport(
+  imp: ParsedImport,
+  filePath: string,
+  file: string,
+  repoValidators: readonly BarrierValidator[],
+): BarrierValidator[] {
+  if (imp.kind === 'named' || imp.kind === 'alias') {
+    const imported = imp.importedName;
+    if (!imported) return [];
+    const hits = repoValidators.filter((r) => r.name === imported && r.filePath === file);
+    if (hits.length !== 1) return [];
+    const local = imp.kind === 'alias' ? imp.localName : (imp.localName ?? imported);
+    if (!local) return [];
+    return [{ name: local, filePath, alphabet: hits[0].alphabet }];
+  }
+  if (imp.kind !== 'namespace') return [];
+  const ns = imp.localName;
+  if (!ns) return [];
+  return repoValidators
+    .filter((r) => r.filePath === file)
+    .map((r) => ({ name: `${ns}.${r.name}`, filePath, alphabet: r.alphabet }));
+}
+
 export function resolveVisibleValidators(
   localCfgs: readonly FunctionCfg[],
   imports: readonly ParsedImport[],
@@ -134,34 +172,19 @@ export function resolveVisibleValidators(
 ): readonly BarrierValidator[] {
   const filePath = localCfgs[0]?.filePath;
   if (!filePath) return [];
-  const out: BarrierValidator[] = [];
-  for (const v of discoverBarrierValidators(localCfgs)) {
-    out.push({ name: v.name, filePath, alphabet: v.alphabet });
-  }
-  if (!repoValidators || repoValidators.length === 0 || !resolveImport) return out;
+  const out: BarrierValidator[] = discoverBarrierValidators(localCfgs).map((v) => ({
+    name: v.name,
+    filePath,
+    alphabet: v.alphabet,
+  }));
+  if (!repoValidators?.length || !resolveImport) return out;
   for (const imp of imports) {
     if (imp.kind !== 'named' && imp.kind !== 'alias' && imp.kind !== 'namespace') continue;
     if (imp.typeOnly === true) continue;
     const resolved = resolveImport(imp);
     const files = typeof resolved === 'string' ? [resolved] : (resolved ?? []);
     if (files.length !== 1) continue;
-    const file = files[0];
-    if (imp.kind === 'named' || imp.kind === 'alias') {
-      const imported = imp.importedName;
-      if (!imported) continue;
-      const hits = repoValidators.filter((r) => r.name === imported && r.filePath === file);
-      if (hits.length !== 1) continue;
-      const local = imp.kind === 'alias' ? imp.localName : (imp.localName ?? imported);
-      if (!local) continue;
-      out.push({ name: local, filePath, alphabet: hits[0].alphabet });
-    } else {
-      const ns = imp.localName;
-      if (!ns) continue;
-      for (const r of repoValidators) {
-        if (r.filePath !== file) continue;
-        out.push({ name: `${ns}.${r.name}`, filePath, alphabet: r.alphabet });
-      }
-    }
+    out.push(...validatorsFromImport(imp, filePath, files[0], repoValidators));
   }
   return out;
 }
@@ -191,7 +214,7 @@ export function calleeLeaf(callee: string): string {
   return callee.includes('.') ? (callee.split('.').pop() ?? callee) : callee;
 }
 
-const PROTO_LIT = String.raw`['"]__proto__['"]`;
+const PROTO_LIT = `['"]__proto__['"]`;
 
 const RE_PROTO_LIT = new RegExp(PROTO_LIT);
 const RE_BANG_INCLUDES_PROTO = new RegExp(
@@ -206,17 +229,34 @@ const RE_INDEXOF_PROTO_MINUS1 = new RegExp(
 const RE_INDEXOF_PROTO_LT0 = new RegExp(
   String.raw`\.\s*indexOf\s*\(\s*` + PROTO_LIT + String.raw`\s*\)\s*<\s*0`,
 );
-const RE_DENYLIST_INCLUDES_PROTO = new RegExp(
-  String.raw`\[[^\]]*` + PROTO_LIT + String.raw`[^\]]*\]\s*\.\s*includes\s*\(`,
-);
-const RE_NEQ_PROTO = new RegExp(String.raw`!==\s*` + PROTO_LIT);
-const RE_NE_PROTO = new RegExp(String.raw`(?<![=!])!=(?!=)\s*` + PROTO_LIT);
-const RE_PROTO_NEQ = new RegExp(PROTO_LIT + String.raw`\s*!==`);
-const RE_PROTO_NE = new RegExp(PROTO_LIT + String.raw`\s*!=(?!=)`);
-const RE_EQ3_PROTO = new RegExp(String.raw`(?<![=!])===\s*` + PROTO_LIT);
-const RE_EQ2_PROTO = new RegExp(String.raw`(?<![=!])==(?!=)\s*` + PROTO_LIT);
-const RE_PROTO_EQ3 = new RegExp(PROTO_LIT + String.raw`\s*===`);
-const RE_PROTO_EQ2 = new RegExp(PROTO_LIT + String.raw`\s*==(?!=)`);
+const RE_NEQ_PROTO = new RegExp(`!==\\s*${PROTO_LIT}`);
+const RE_NE_PROTO = new RegExp(`(?<![=!])!=(?!=)\\s*${PROTO_LIT}`);
+const RE_PROTO_NEQ = new RegExp(`${PROTO_LIT}\\s*!==`);
+const RE_PROTO_NE = new RegExp(`${PROTO_LIT}\\s*!=(?!=)`);
+const RE_EQ3_PROTO = new RegExp(`(?<![=!])===\\s*${PROTO_LIT}`);
+const RE_EQ2_PROTO = new RegExp(`(?<![=!])==(?!=)\\s*${PROTO_LIT}`);
+const RE_PROTO_EQ3 = new RegExp(`${PROTO_LIT}\\s*===`);
+const RE_PROTO_EQ2 = new RegExp(`${PROTO_LIT}\\s*==(?!=)`);
+
+/**
+ * Denylist haystack: `["__proto__", ...].includes(key)`.
+ * Linear scan — avoids nested `[^\]]*` backtracking (S8786).
+ */
+function rejectsProtoViaDenylistIncludes(text: string): boolean {
+  let from = 0;
+  while (from < text.length) {
+    const open = text.indexOf('[', from);
+    if (open < 0) return false;
+    const close = text.indexOf(']', open + 1);
+    if (close < 0) return false;
+    if (RE_PROTO_LIT.test(text.slice(open, close + 1))) {
+      const rest = text.slice(close + 1).replace(/^\s*/, '');
+      if (/^\.\s*includes\s*\(/.test(rest)) return true;
+    }
+    from = open + 1;
+  }
+  return false;
+}
 
 /**
  * True when includes/indexOf is used to *reject* `__proto__`
@@ -230,8 +270,7 @@ function rejectsProtoViaIncludesOrIndexOf(text: string): boolean {
     RE_BANG_INDEXOF_PROTO.test(text) ||
     RE_INDEXOF_PROTO_MINUS1.test(text) ||
     RE_INDEXOF_PROTO_LT0.test(text) ||
-    // Denylist haystack: ["__proto__", ...].includes(key)
-    RE_DENYLIST_INCLUDES_PROTO.test(text)
+    rejectsProtoViaDenylistIncludes(text)
   );
 }
 
@@ -242,19 +281,25 @@ function unwrapOuterParens(text: string): string {
   return s;
 }
 
-/** True when `text` affirms the key is not `__proto__` (return or expr body). */
-function isAffirmingProtoRejectReturn(text: string): boolean {
-  if (!RE_PROTO_LIT.test(text)) return false;
-  // Inverted acceptors return false when key !== "__proto__" — not a guard.
-  if (/\breturn\s+false\b/.test(text)) return false;
-  const rejectsProto =
+/** True when `text` has a `!==` / `!=` / includes-reject against `__proto__`. */
+function hasProtoInequality(text: string): boolean {
+  return (
     RE_NEQ_PROTO.test(text) ||
     RE_NE_PROTO.test(text) ||
     RE_PROTO_NEQ.test(text) ||
     RE_PROTO_NE.test(text) ||
-    rejectsProtoViaIncludesOrIndexOf(text);
-  if (!rejectsProto) return false;
-  // `return key !== "__proto__"` (possibly with &&).
+    rejectsProtoViaIncludesOrIndexOf(text)
+  );
+}
+
+/** True when `text` affirms the key is not `__proto__` (return or expr body). */
+function isAffirmingProtoRejectReturn(text: string): boolean {
+  if (!RE_PROTO_LIT.test(text) || !hasProtoInequality(text)) return false;
+  // Inverted acceptors: `return false` without a companion `return true`
+  // (e.g. `if (key !== "__proto__") return false`). The true/false form
+  // `if (key !== "__proto__") return true; return false;` is a real guard.
+  if (/\breturn\s+false\b/.test(text) && !/\breturn\s+true\b/.test(text)) return false;
+  // `return key !== "__proto__"` / `return true` after inequality.
   if (/\breturn\b/.test(text)) return true;
   // Expression-bodied arrow: `key => key !== "__proto__"`. Parenthesized
   // if-conditions (`(key !== "__proto__")`) are not whole-body predicates —
@@ -288,30 +333,49 @@ function isProtoRejectAction(text: string): boolean {
   return /\breturn\s+false\b/.test(text) || /\bthrow\b/.test(text);
 }
 
+/** True when a block accepts the key via `return true`. */
+function isProtoAcceptAction(text: string): boolean {
+  return /\breturn\s+true\b/.test(text);
+}
+
+/** CDG true-branch dependence from `controller` onto a matching dependent. */
+function hasTrueBranchDep(
+  cdg: readonly ControlDepEdge[],
+  controllerIndex: number,
+  depIndex: number,
+): boolean {
+  return cdg.some(
+    (e) =>
+      e.controllerBlock === controllerIndex && e.dependentBlock === depIndex && e.label === 'T',
+  );
+}
+
 /**
  * True when a function CFG body *rejects* the `__proto__` key.
- * Under-kill: affirming `return … !== "__proto__"`, or
- * `if (key === "__proto__") return false` / `throw …` where the reject
- * action is control-dependent on the equality's true branch (not merely
- * co-present). Throw and return-false are equivalent rejection forms.
+ * Under-kill: affirming `return … !== "__proto__"`,
+ * `if (key !== "__proto__") return true; return false`,
+ * or `if (key === "__proto__") return false` / `throw …` on the equality's
+ * true branch. Throw and return-false are equivalent rejection forms.
  */
 export function functionContainsProtoGuard(cfg: FunctionCfg): boolean {
   for (const block of cfg.blocks) {
     if (isAffirmingProtoRejectReturn(block.text)) return true;
   }
   const equalityControllers = cfg.blocks.filter((b) => hasProtoEquality(b.text));
-  if (equalityControllers.length === 0) return false;
+  const inequalityControllers = cfg.blocks.filter((b) => hasProtoInequality(b.text));
+  if (equalityControllers.length === 0 && inequalityControllers.length === 0) return false;
   const cdg = computeControlDependence(cfg).edges;
   for (const controller of equalityControllers) {
     for (const dep of cfg.blocks) {
       if (!isProtoRejectAction(dep.text)) continue;
-      const onTrue = cdg.some(
-        (e) =>
-          e.controllerBlock === controller.index &&
-          e.dependentBlock === dep.index &&
-          e.label === 'T',
-      );
-      if (onTrue) return true;
+      if (hasTrueBranchDep(cdg, controller.index, dep.index)) return true;
+    }
+  }
+  // `if (key !== "__proto__") return true;` — accept on the inequality's T branch.
+  for (const controller of inequalityControllers) {
+    for (const dep of cfg.blocks) {
+      if (!isProtoAcceptAction(dep.text)) continue;
+      if (hasTrueBranchDep(cdg, controller.index, dep.index)) return true;
     }
   }
   return false;
@@ -331,10 +395,11 @@ export interface ProtoGuardRef {
 export function discoverProtoGuardRefs(cfgs: readonly FunctionCfg[]): readonly ProtoGuardRef[] {
   const out: ProtoGuardRef[] = [];
   for (const cfg of cfgs) {
-    if (!cfg.functionName) continue;
+    const id = cfgIdentity(cfg);
+    if (!id) continue;
     try {
       if (functionContainsProtoGuard(cfg)) {
-        out.push({ name: cfg.functionName, filePath: cfg.filePath });
+        out.push({ name: id.name, filePath: id.filePath });
       }
     } catch {
       // Malformed CFG — skip (same isolation intent as emit-safe filtering).
@@ -353,10 +418,11 @@ export function discoverProtoGuardCallees(cfgs: readonly FunctionCfg[]): Readonl
   const proto = new Set<string>();
   const nonProto = new Set<string>();
   for (const cfg of cfgs) {
-    if (!cfg.functionName) continue;
+    const id = cfgIdentity(cfg);
+    if (!id) continue;
     try {
-      if (functionContainsProtoGuard(cfg)) proto.add(cfg.functionName);
-      else nonProto.add(cfg.functionName);
+      if (functionContainsProtoGuard(cfg)) proto.add(id.name);
+      else nonProto.add(id.name);
     } catch {
       // Malformed CFG — skip.
     }
@@ -395,6 +461,34 @@ export function calleeIsExcludedBarrier(
  * single file (named local / alias local only — never the exported name for
  * aliases; namespace as `ns.name` only).
  */
+/** Add exclusion names for one uniquely resolved import of a proto helper. */
+function addImportedProtoExclusions(
+  out: Set<string>,
+  imp: ParsedImport,
+  file: string,
+  repoProtoGuards: readonly ProtoGuardRef[],
+): void {
+  if (imp.kind === 'named' || imp.kind === 'alias') {
+    const imported = imp.importedName;
+    if (!imported) return;
+    const hit = repoProtoGuards.some((r) => r.name === imported && r.filePath === file);
+    if (!hit) return;
+    // Alias: only the local binding is callable here — do not exclude the
+    // exported name (a separate local `isValidKey` must remain a barrier).
+    if (imp.kind === 'alias') out.add(imp.localName);
+    else out.add(imp.localName ?? imported);
+    return;
+  }
+  if (imp.kind !== 'namespace') return;
+  // import * as guards → exclude only `guards.isValidKey`, not bare leaf
+  // (a separate validators.isValidKey must remain a barrier).
+  const ns = imp.localName;
+  if (!ns) return;
+  for (const r of repoProtoGuards) {
+    if (r.filePath === file) out.add(`${ns}.${r.name}`);
+  }
+}
+
 export function resolveBarrierExclusions(
   localCfgs: readonly FunctionCfg[],
   imports: readonly ParsedImport[],
@@ -402,7 +496,7 @@ export function resolveBarrierExclusions(
   resolveImport?: BarrierImportResolver,
 ): ReadonlySet<string> {
   const out = new Set(discoverProtoGuardCallees(localCfgs));
-  if (!repoProtoGuards || repoProtoGuards.length === 0 || !resolveImport) return out;
+  if (!repoProtoGuards?.length || !resolveImport) return out;
   for (const imp of imports) {
     if (imp.kind !== 'named' && imp.kind !== 'alias' && imp.kind !== 'namespace') continue;
     if (imp.typeOnly === true) continue;
@@ -410,28 +504,7 @@ export function resolveBarrierExclusions(
     const files = typeof resolved === 'string' ? [resolved] : (resolved ?? []);
     // Unresolved or ambiguous imports exclude nothing.
     if (files.length !== 1) continue;
-    const file = files[0];
-    if (imp.kind === 'named' || imp.kind === 'alias') {
-      const imported = imp.importedName;
-      if (!imported) continue;
-      const hit = repoProtoGuards.some((r) => r.name === imported && r.filePath === file);
-      if (!hit) continue;
-      // Alias: only the local binding is callable here — do not exclude the
-      // exported name (a separate local `isValidKey` must remain a barrier).
-      if (imp.kind === 'alias') {
-        out.add(imp.localName);
-      } else {
-        out.add(imp.localName ?? imported);
-      }
-    } else {
-      // import * as guards → exclude only `guards.isValidKey`, not bare leaf
-      // (a separate validators.isValidKey must remain a barrier).
-      const ns = imp.localName;
-      if (!ns) continue;
-      for (const r of repoProtoGuards) {
-        if (r.filePath === file) out.add(`${ns}.${r.name}`);
-      }
-    }
+    addImportedProtoExclusions(out, imp, files[0], repoProtoGuards);
   }
   return out;
 }
@@ -506,7 +579,9 @@ export function isSimpleValidatorCondition(blockText: string, callee: string): b
   const s = compactConditionText(blockText);
   const escaped = escapeRegExpLiteral(leaf);
   // [!][qual.]*leaf(simpleArg) — supports `!validators.isValidHostName(x)`.
-  const m = new RegExp(`^!*${QUALIFIED_PREFIX}${escaped}\\(([^)]*)\\)$`).exec(s);
+  const m = new RegExp(
+    String.raw`^!*` + QUALIFIED_PREFIX + escaped + String.raw`\(([^)]*)\)$`,
+  ).exec(s);
   if (!m) return false;
   return isSimpleValidatorArg(m[1]);
 }
@@ -526,7 +601,7 @@ export function validatedLabelForCondition(
   const s = compactConditionText(blockText);
   const escaped = escapeRegExpLiteral(leaf);
   // Capture leading bangs before any `qual.` chain + leaf.
-  const m = new RegExp(`^(!*)${QUALIFIED_PREFIX}${escaped}\\(`).exec(s);
+  const m = new RegExp(String.raw`^(!*)` + QUALIFIED_PREFIX + escaped + String.raw`\(`).exec(s);
   if (!m) return undefined;
   return m[1].length % 2 === 0 ? 'T' : 'F';
 }
@@ -593,40 +668,44 @@ export function memberPropertiesAtArg(
   return [...props];
 }
 
+interface CallSiteControllerCtx {
+  readonly cfg: FunctionCfg;
+  readonly block: FunctionCfg['blocks'][number];
+  readonly statementIndex: number;
+  readonly siteIndex: number;
+  readonly site: SiteRecord;
+  readonly sites: readonly SiteRecord[];
+  readonly excludeBarrierCallees: ReadonlySet<string>;
+  readonly validators: readonly BarrierValidator[];
+}
+
 /**
  * Try to form barrier controller(s) for one call site. Returns [] when the
  * callee is not a resolved alphabet validator in a simple condition.
  */
-function controllersForCallSite(
-  cfg: FunctionCfg,
-  block: FunctionCfg['blocks'][number],
-  statementIndex: number,
-  siteIndex: number,
-  site: SiteRecord,
-  sites: readonly SiteRecord[],
-  excludeBarrierCallees: ReadonlySet<string>,
-  validators: readonly BarrierValidator[],
-): BarrierController[] {
+function controllersForCallSite(ctx: CallSiteControllerCtx): BarrierController[] {
+  const { site } = ctx;
   if (site.kind !== 'call' || !site.callee) return [];
   // Name shape gates cheap rejection; body alphabet is required to kill.
   if (!isBarrierCalleeName(site.callee)) return [];
-  if (calleeIsExcludedBarrier(site.callee, excludeBarrierCallees)) return [];
+  if (calleeIsExcludedBarrier(site.callee, ctx.excludeBarrierCallees)) return [];
   // Skip `.filter(…)` — not a CDG validator call (and not a kind-safe kill).
   if (isFilterCallee(site.callee)) return [];
-  const alphabet = resolveValidatorAlphabet(site.callee, cfg, validators);
+  const alphabet = resolveValidatorAlphabet(site.callee, ctx.cfg, ctx.validators);
   if (!alphabet) return []; // unresolved / external / shadowed / no body evidence
-  const subjects = primaryArgSubjects(sites, siteIndex, site);
+  const subjects = primaryArgSubjects(ctx.sites, ctx.siteIndex, site);
   if (subjects.length === 0) return [];
-  const validatedLabel = validatedLabelForCondition(block.text, site.callee);
+  const validatedLabel = validatedLabelForCondition(ctx.block.text, site.callee);
   if (validatedLabel === undefined) return []; // compound / non-simple condition
+  const callee = site.callee;
   return subjects.map((subject) => ({
-    controllerBlock: block.index,
+    controllerBlock: ctx.block.index,
     subjectBinding: subject.binding,
     ...(subject.property !== undefined ? { subjectProperty: subject.property } : {}),
     validatedLabel,
-    siteIndex,
-    statementIndex,
-    callee: site.callee!,
+    siteIndex: ctx.siteIndex,
+    statementIndex: ctx.statementIndex,
+    callee,
     alphabet,
   }));
 }
@@ -646,16 +725,16 @@ export function collectBarrierControllers(
       if (!sites) continue;
       for (let siteIndex = 0; siteIndex < sites.length; siteIndex++) {
         out.push(
-          ...controllersForCallSite(
+          ...controllersForCallSite({
             cfg,
             block,
             statementIndex,
             siteIndex,
-            sites[siteIndex],
+            site: sites[siteIndex],
             sites,
             excludeBarrierCallees,
             validators,
-          ),
+          }),
         );
       }
     }
@@ -708,7 +787,7 @@ function sinkCallTextIndex(
   const stmt = block.statements?.[sinkPoint.stmtIndex];
   const sites = stmt?.sites ?? [];
   const call = sites[sinkSiteIndex];
-  if (!call || call.kind !== 'call' || !call.callee) return -1;
+  if (call?.kind !== 'call' || !call.callee) return -1;
 
   // Harvester `at` is the call-expression start — most precise when present.
   if (call.at) {
@@ -751,6 +830,36 @@ const ASSIGN_OP = String.raw`(?:\+|-|\*|/|%|\*\*|<<|>>>|>>|&|\||\^|&&|\|\||\?\?)
  * share one program point — compare bare-binding assign vs sink-call text
  * order (mirrors {@link memberPropertyAssignedOnValidatedPath}).
  */
+/** Earliest index of a bare-binding assign/update for `receiver` in `text`. */
+function bareBindingWriteIndex(text: string, receiver: string): number {
+  const escaped = escapeRegExpLiteral(receiver);
+  const assignRe = new RegExp(`(?<![A-Za-z0-9_$])${escaped}\\s*${ASSIGN_OP}`);
+  const updateRe = new RegExp(
+    String.raw`(?:\+\+|--)\s*` +
+      escaped +
+      String.raw`\b|(?<![A-Za-z0-9_$])` +
+      escaped +
+      String.raw`\s*(?:\+\+|--)`,
+  );
+  const a = text.search(assignRe);
+  const u = text.search(updateRe);
+  if (a < 0) return u;
+  if (u < 0) return a;
+  return Math.min(a, u);
+}
+
+function statementsDefineBinding(
+  stmts: readonly { defs: readonly number[]; mayDefs?: readonly number[] }[],
+  binding: number,
+  untilExclusive?: number,
+): boolean {
+  const end = untilExclusive ?? stmts.length;
+  for (let i = 0; i < end && i < stmts.length; i++) {
+    if (statementDefines(stmts[i], binding)) return true;
+  }
+  return false;
+}
+
 export function subjectBindingAssignedOnValidatedPath(
   cfg: FunctionCfg,
   index: BarrierGuardIndex,
@@ -760,28 +869,16 @@ export function subjectBindingAssignedOnValidatedPath(
 ): boolean {
   const b = controller.subjectBinding;
   const receiver = cfg.bindings?.[b]?.name;
-  // Bare binding assign only — `req.body =` / `req[k] =` are member writes.
-  const assignRe =
-    receiver !== undefined
-      ? new RegExp(
-          String.raw`(?<![A-Za-z0-9_$])` +
-            escapeRegExpLiteral(receiver) +
-            String.raw`\s*` +
-            ASSIGN_OP,
-        )
-      : null;
 
   for (const blockIndex of validatedRegionBlocks(index, controller)) {
     const block = cfg.blocks[blockIndex];
     const stmts = block?.statements;
     if (!stmts) continue;
     if (block.index === sinkPoint.blockIndex) {
-      for (let i = 0; i < sinkPoint.stmtIndex && i < stmts.length; i++) {
-        if (statementDefines(stmts[i], b)) return true;
-      }
+      if (statementsDefineBinding(stmts, b, sinkPoint.stmtIndex)) return true;
       // Same statement: rebind and sink share one point (comma / sequence).
-      if (sinkSiteIndex !== undefined && assignRe && block.text) {
-        const assignIdx = block.text.search(assignRe);
+      if (sinkSiteIndex !== undefined && receiver && block.text) {
+        const assignIdx = bareBindingWriteIndex(block.text, receiver);
         if (assignIdx >= 0) {
           const sinkIdx = sinkCallTextIndex(block, sinkPoint, sinkSiteIndex);
           if (sinkIdx < 0 || assignIdx < sinkIdx) return true;
@@ -789,11 +886,7 @@ export function subjectBindingAssignedOnValidatedPath(
       }
       continue;
     }
-    if (blockMayPrecedeSink(block, sinkPoint)) {
-      for (const stmt of stmts) {
-        if (statementDefines(stmt, b)) return true;
-      }
-    }
+    if (blockMayPrecedeSink(block, sinkPoint) && statementsDefineBinding(stmts, b)) return true;
   }
   return false;
 }
@@ -805,6 +898,34 @@ export function subjectBindingAssignedOnValidatedPath(
  * `.body =` on a different object. In the sink block, compares assign vs
  * *this* sink-call position in `block.text` (not the first call).
  */
+/** Earliest index of a member assign / update / destructure write in `text`. */
+function memberPropertyWriteIndex(text: string, receiver: string, prop: string): number {
+  const escapedProp = escapeRegExpLiteral(prop);
+  const escapedRecv = escapeRegExpLiteral(receiver);
+  // Identifier start boundary — not `\b`, which fails before `$`-prefixed
+  // names (`$req.body =` has no word boundary before `$`). Include compound
+  // assignments (`+=`, `||=`, …) and updates (`req.body++` / `++req.body`).
+  const memberAccess = `(\\.${escapedProp}|\\[['"]${escapedProp}['"]\\])`;
+  const member = `(?<![A-Za-z0-9_$])${escapedRecv}\\s*${memberAccess}`;
+  const assignRe = new RegExp(`${member}\\s*${ASSIGN_OP}`);
+  const updateRe = new RegExp(
+    String.raw`(?:\+\+|--)\s*` + member + String.raw`|` + member + String.raw`\s*(?:\+\+|--)`,
+  );
+  // Destructuring target: `({body: req.body} = …)` writes `req.body` but the
+  // member is followed by `}` / `,`, not `=`.
+  const destructureRe = new RegExp(
+    String.raw`\{[^}]*:\s*` +
+      escapedRecv +
+      String.raw`\s*` +
+      memberAccess +
+      String.raw`[^}]*\}\s*=`,
+  );
+  const idxs = [text.search(assignRe), text.search(updateRe), text.search(destructureRe)].filter(
+    (i) => i >= 0,
+  );
+  return idxs.length === 0 ? -1 : Math.min(...idxs);
+}
+
 export function memberPropertyAssignedOnValidatedPath(
   cfg: FunctionCfg,
   index: BarrierGuardIndex,
@@ -816,51 +937,18 @@ export function memberPropertyAssignedOnValidatedPath(
   if (!prop) return false;
   const receiver = cfg.bindings?.[controller.subjectBinding]?.name;
   if (!receiver) return false;
-  const escapedProp = escapeRegExpLiteral(prop);
-  const escapedRecv = escapeRegExpLiteral(receiver);
-  // Identifier start boundary — not `\b`, which fails before `$`-prefixed
-  // names (`$req.body =` has no word boundary before `$`). Include compound
-  // assignments (`+=`, `||=`, …): `req.body += req.query` reintroduces taint.
-  const memberAccess = `(\\.${escapedProp}|\\[['"]${escapedProp}['"]\\])`;
-  const assignRe = new RegExp(
-    String.raw`(?<![A-Za-z0-9_$])` +
-      escapedRecv +
-      String.raw`\s*` +
-      memberAccess +
-      String.raw`\s*` +
-      ASSIGN_OP,
-  );
-  // Destructuring target: `({body: req.body} = …)` writes `req.body` but the
-  // member is followed by `}` / `,`, not `=`.
-  const destructureRe = new RegExp(
-    String.raw`\{[^}]*:\s*` +
-      escapedRecv +
-      String.raw`\s*` +
-      memberAccess +
-      String.raw`[^}]*\}\s*=`,
-  );
-  const writeIdx = (text: string): number => {
-    const a = text.search(assignRe);
-    const d = text.search(destructureRe);
-    if (a < 0) return d;
-    if (d < 0) return a;
-    return Math.min(a, d);
-  };
-  const hasWrite = (text: string): boolean => writeIdx(text) >= 0;
   for (const blockIndex of validatedRegionBlocks(index, controller)) {
     const block = cfg.blocks[blockIndex];
     if (!block?.text) continue;
+    const assignIdx = memberPropertyWriteIndex(block.text, receiver, prop);
+    if (assignIdx < 0) continue;
     if (block.index === sinkPoint.blockIndex) {
-      const assignIdx = writeIdx(block.text);
-      if (assignIdx < 0) continue;
       const sinkIdx = sinkCallTextIndex(block, sinkPoint, sinkSiteIndex);
-      // Assign before sink call in source text (same-line / multiline safe).
+      // Assign/update before sink call in source text (same-line / multiline).
       if (sinkIdx < 0 || assignIdx < sinkIdx) return true;
       continue;
     }
-    if (blockMayPrecedeSink(block, sinkPoint)) {
-      if (hasWrite(block.text)) return true;
-    }
+    if (blockMayPrecedeSink(block, sinkPoint)) return true;
   }
   return false;
 }

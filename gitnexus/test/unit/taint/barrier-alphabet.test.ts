@@ -15,7 +15,10 @@ import {
 
 describe('expandCharClassBody', () => {
   it('expands ranges and literals', () => {
-    expect(expandCharClassBody('a-c0-1._')).toBe('.01_abc');
+    const expanded = expandCharClassBody('a-c0-1._');
+    expect(expanded).toBeDefined();
+    expect([...expanded!].sort((a, b) => a.localeCompare(b)).join('')).toBe(expanded);
+    expect(new Set(expanded)).toEqual(new Set('.01_abc'));
     expect(expandCharClassBody('a-z0-9.-')).toContain('-');
     expect(expandCharClassBody('a-z0-9.-')).toContain('.');
   });

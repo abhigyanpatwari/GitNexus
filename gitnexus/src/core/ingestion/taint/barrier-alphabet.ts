@@ -25,8 +25,8 @@ export function expandCharClassBody(body: string): string | undefined {
     const ch = body[i];
     if (ch === '\\') return undefined; // refuse all escapes in the class
     if (ch === '-' && i > 0 && i < body.length - 1) {
-      const from = body.charCodeAt(i - 1);
-      const to = body.charCodeAt(i + 1);
+      const from = body.codePointAt(i - 1)!;
+      const to = body.codePointAt(i + 1)!;
       if (to < from) return undefined;
       for (let c = from; c <= to; c++) chars.add(String.fromCodePoint(c));
       // range replaces the prior single-char add; remove duplicate endpoints later
@@ -36,7 +36,7 @@ export function expandCharClassBody(body: string): string | undefined {
     chars.add(ch);
   }
   if (chars.size === 0) return undefined;
-  return [...chars].sort().join('');
+  return [...chars].sort((a, b) => a.localeCompare(b)).join('');
 }
 
 /**

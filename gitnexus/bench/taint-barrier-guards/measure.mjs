@@ -1,8 +1,8 @@
 /**
  * Build-free barrier-guard scaling bench (#3913).
  *
- * Times the per-CFG taint pipeline (site safety + match + reaching-defs +
- * `computeTaintFlows`) over guarded vs unguarded synthetic corpora at two
+ * Prepares site safety, matching, and reaching-defs off the clock, then times
+ * `computeTaintFlows` only over guarded vs unguarded synthetic corpora at two
  * sizes. Reports a scaling ratio `(t_large/t_small)/(N_large/N_small)` and an
  * order-independent finding-count fingerprint so `--check` gates both cost and
  * correctness (guarded corpus stays clean; unguarded keeps findings).
