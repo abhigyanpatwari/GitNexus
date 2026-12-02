@@ -1308,6 +1308,9 @@ class FactAccumulator {
   }
 }
 
+/** Sloppy-mode legacy octal escape digits after `\` (`141` → `a`, `0` → NUL, `400` → space + `0`). */
+const LEGACY_OCTAL_ESCAPE = /^(?:[0-3][0-7]{0,2}|[4-7][0-7]?)/;
+
 /**
  * Decode a JS/TS string literal's contents (`"isValid\u004bey"` → `isValidKey`).
  * Under-kill: returns undefined when the literal cannot be decoded safely.
@@ -1350,6 +1353,12 @@ function decodeJsStringLiteral(raw: string): string | undefined {
       i += 3;
       continue;
     }
+    const octal = LEGACY_OCTAL_ESCAPE.exec(raw.slice(i + 1, i + 4))?.[0];
+    if (octal) {
+      out += String.fromCharCode(parseInt(octal, 8));
+      i += octal.length;
+      continue;
+    }
     const simple: Record<string, string> = {
       n: '\n',
       r: '\r',
@@ -1357,7 +1366,6 @@ function decodeJsStringLiteral(raw: string): string | undefined {
       b: '\b',
       f: '\f',
       v: '\v',
-      '0': '\0',
       '\\': '\\',
       "'": "'",
       '"': '"',
@@ -1382,6 +1390,31 @@ function decodeJsStringLiteral(raw: string): string | undefined {
     i += 1;
   }
   return out;
+}
+
+/**
+ * Static name of a property key or declared name: `isValidKey`,
+ * `"isValidKey"`, or a computed string key `['isValidKey']`. Non-literal
+ * computed keys (`[k]`) have no static name.
+ */
+function staticTsKeyName(key: SyntaxNode | null | undefined): string | undefined {
+  if (!key) return undefined;
+  switch (key.type) {
+    case 'identifier':
+    case 'property_identifier':
+    case 'private_property_identifier':
+      return key.text;
+    case 'string':
+      return decodeJsStringLiteral(key.text);
+    case 'computed_property_name': {
+      const inner = key.namedChildren;
+      return inner.length === 1 && inner[0].type === 'string'
+        ? decodeJsStringLiteral(inner[0].text)
+        : undefined;
+    }
+    default:
+      return undefined;
+  }
 }
 
 /**
@@ -1414,16 +1447,7 @@ function enclosingTsBindingName(fnNode: SyntaxNode): string | undefined {
     if (left?.type === 'identifier') return left.text;
     // validators.isValidKey = function helper() { … } → isValidKey (call-site leaf)
     if (left?.type === 'member_expression') {
-      const prop = left.childForFieldName('property');
-      if (
-        prop &&
-        (prop.type === 'property_identifier' ||
-          prop.type === 'identifier' ||
-          prop.type === 'private_property_identifier')
-      ) {
-        return prop.text;
-      }
-      return undefined;
+      return staticTsKeyName(left.childForFieldName('property'));
     }
     // validators['isValidKey'] / validators["isValid\u004bey"] = …
     if (left?.type === 'subscript_expression') {
@@ -1433,21 +1457,13 @@ function enclosingTsBindingName(fnNode: SyntaxNode): string | undefined {
     return undefined;
   }
 
-  // public safeKey = (key) => …  /  safeKey: (key) => …  /  "isValidKey": …
+  // public safeKey = (key) => …  /  safeKey: (key) => …  /  "isValidKey": …  /  ['isValidKey']: …
   if (parent.type === 'public_field_definition' || parent.type === 'pair') {
-    const key =
+    return staticTsKeyName(
       parent.childForFieldName('name') ??
-      parent.childForFieldName('key') ??
-      parent.namedChildren[0];
-    if (
-      key &&
-      (key.type === 'identifier' ||
-        key.type === 'property_identifier' ||
-        key.type === 'private_property_identifier')
-    ) {
-      return key.text;
-    }
-    if (key?.type === 'string') return decodeJsStringLiteral(key.text);
+        parent.childForFieldName('key') ??
+        parent.namedChildren[0],
+    );
   }
 
   return undefined;
@@ -1463,18 +1479,7 @@ function enclosingTsBindingName(fnNode: SyntaxNode): string | undefined {
 export function resolveTsFunctionName(fnNode: SyntaxNode): string | undefined {
   const fromEnclosing = enclosingTsBindingName(fnNode);
   if (fromEnclosing) return fromEnclosing;
-
-  const nameNode = fnNode.childForFieldName('name');
-  if (
-    nameNode &&
-    (nameNode.type === 'identifier' ||
-      nameNode.type === 'property_identifier' ||
-      nameNode.type === 'private_property_identifier')
-  ) {
-    return nameNode.text;
-  }
-
-  return undefined;
+  return staticTsKeyName(fnNode.childForFieldName('name'));
 }
 
 /** Trim trailing empty arg positions; drop `args` entirely when all-empty. */

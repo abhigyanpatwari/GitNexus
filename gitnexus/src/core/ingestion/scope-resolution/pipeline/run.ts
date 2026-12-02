@@ -2499,6 +2499,14 @@ export function runScopeResolution(
             pf,
             refine,
             repoProtoGuards,
+            (imp) =>
+              provider.resolveImportTarget(
+                imp.targetRaw ?? '',
+                pf.filePath,
+                allFilePaths,
+                resolutionConfig,
+                { parsedFiles, parsedImport: imp },
+              ),
           );
           if (PROF) taintMs += performance.now() - t1;
           taintTotals.analyzed += taint.functionsAnalyzed;

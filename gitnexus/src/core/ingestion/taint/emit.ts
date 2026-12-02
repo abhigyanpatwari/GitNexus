@@ -81,7 +81,11 @@ import {
 import type { BindingEntry, FunctionCfg } from '../cfg/types.js';
 import { hasTaintSafeSites } from './site-safety.js';
 import { buildTaintImportIndex, matchFunctionSites } from './match.js';
-import { resolveBarrierExclusions, type ProtoGuardRef } from './barrier-guards.js';
+import {
+  resolveBarrierExclusions,
+  type BarrierImportResolver,
+  type ProtoGuardRef,
+} from './barrier-guards.js';
 import {
   computeTaintFlows,
   DEFAULT_PDG_MAX_TAINT_FINDINGS_PER_FUNCTION,
@@ -176,6 +180,8 @@ export function emitFileTaint(
    * apply only when this file imports that module (named/alias/namespace).
    */
   repoProtoGuards?: readonly ProtoGuardRef[],
+  /** This file's imports → workspace files, from the owning provider. */
+  resolveImport?: BarrierImportResolver,
 ): TaintEmitResult {
   const result: TaintEmitResult = {
     functionsAnalyzed: 0,
@@ -197,9 +203,7 @@ export function emitFileTaint(
   const maxHops = limits?.maxHops ?? DEFAULT_PDG_MAX_TAINT_HOPS;
   const maxFacts = limits?.maxFacts ?? DEFAULT_PDG_MAX_REACHING_DEF_FACTS_PER_FUNCTION;
   // Proto-reject helpers (even if named isValid*) must not KIND_ORDER-suppress.
-  // Resolve relative imports against this file's path (parsed or CFG anchor).
-  const importerFilePath = parsed?.filePath ?? cfgs.find((c) => c.filePath)?.filePath;
-  const excluded = resolveBarrierExclusions(cfgs, parsedImports, repoProtoGuards, importerFilePath);
+  const excluded = resolveBarrierExclusions(cfgs, parsedImports, repoProtoGuards, resolveImport);
   const barrierOptions = excluded.size > 0 ? { excludeBarrierCallees: excluded } : undefined;
 
   // Defensive cross-CFG id guard: finding identity is unique WITHIN a

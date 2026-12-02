@@ -23,6 +23,21 @@ import {
   validatedLabelForCondition,
 } from '../../../src/core/ingestion/taint/barrier-guards.js';
 import type { FunctionCfg } from '../../../src/core/ingestion/cfg/types.js';
+import { resolveTsTarget } from '../../../src/core/ingestion/languages/typescript/import-target.js';
+import type { ParsedImport } from 'gitnexus-shared';
+
+/** Production wiring: the TS provider resolves `fromFile`'s imports over the fixture files. */
+function exclusionsFor(
+  cfgs: readonly FunctionCfg[],
+  imports: readonly ParsedImport[],
+  repo: readonly ProtoGuardRef[] | undefined,
+  fromFile: string,
+): ReadonlySet<string> {
+  const allFilePaths = new Set([fromFile, ...(repo ?? []).map((r) => r.filePath)]);
+  return resolveBarrierExclusions(cfgs, imports, repo, (imp) =>
+    resolveTsTarget(imp.targetRaw ?? '', { fromFile, allFilePaths }),
+  );
+}
 
 /** Retarget CFG filePath for cross-module exclusion tests. */
 function withFilePath(cfgs: readonly FunctionCfg[], filePath: string): FunctionCfg[] {
@@ -58,8 +73,7 @@ function analyze(
   const repoProto =
     opts?.repoProtoGuards ?? (opts?.extraCfgs ? discoverProtoGuardRefs(opts.extraCfgs) : undefined);
   const excludeBarrierCallees =
-    opts?.excludeBarrierCallees ??
-    resolveBarrierExclusions(cfgs, importsFor(code), repoProto, cfg.filePath);
+    opts?.excludeBarrierCallees ?? exclusionsFor(cfgs, importsFor(code), repoProto, cfg.filePath);
   return {
     cfg,
     flows: computeTaintFlows(
@@ -668,8 +682,10 @@ describe('barrier-guards __proto__ callee + filter (#3913 §2)', () => {
     expect([...discoverProtoGuardCallees(cfgs)]).toEqual(['safeKey']);
   });
 
-  it('does not kind-blind suppress command-injection for proto-only safeKey', () => {
-    // Proto-only names vouch for key shape, not shell safety.
+  it('never treats a non-validator-named proto guard (safeKey) as a barrier', () => {
+    // Name heuristic, not proto exclusion: `safeKey` is never a barrier
+    // candidate. The isValidKey case below exercises proto exclusion.
+    expect(isBarrierCalleeName('safeKey')).toBe(false);
     const code = `
       function safeKey(key: string) {
         return key !== "__proto__" && key !== "constructor";
@@ -682,6 +698,7 @@ describe('barrier-guards __proto__ callee + filter (#3913 §2)', () => {
     `;
     const { flows } = analyze(code, 1);
     expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
   });
 
   it('does not kind-blind suppress isValidKey that only rejects __proto__', () => {
@@ -762,12 +779,7 @@ describe('barrier-guards __proto__ callee + filter (#3913 §2)', () => {
     ];
     expect(repo.some((r) => r.name === 'isValidKey' && r.filePath === 'proto.ts')).toBe(true);
     expect(repo.some((r) => r.filePath === 'validators.ts')).toBe(false);
-    const excluded = resolveBarrierExclusions(
-      cfgsOf(caller),
-      importsFor(caller),
-      repo,
-      'fixture.ts',
-    );
+    const excluded = exclusionsFor(cfgsOf(caller), importsFor(caller), repo, 'fixture.ts');
     expect([...excluded]).not.toContain('isValidKey');
     const { flows } = analyze(caller, 0, { repoProtoGuards: repo });
     expect(flows.findings).toHaveLength(0);
@@ -790,14 +802,14 @@ describe('barrier-guards __proto__ callee + filter (#3913 §2)', () => {
       ...discoverProtoGuardRefs(withFilePath(cfgsOf(proto), 'current/guards.ts')),
       ...discoverProtoGuardRefs(withFilePath(cfgsOf(proto), 'other/guards.ts')),
     ];
-    const fromCurrent = resolveBarrierExclusions(
+    const fromCurrent = exclusionsFor(
       withFilePath(cfgsOf(caller), 'current/app.ts'),
       importsFor(caller),
       repo,
       'current/app.ts',
     );
     expect([...fromCurrent]).toContain('isValidKey');
-    const fromOther = resolveBarrierExclusions(
+    const fromOther = exclusionsFor(
       withFilePath(cfgsOf(caller), 'elsewhere/app.ts'),
       importsFor(caller),
       repo,
@@ -843,12 +855,7 @@ describe('barrier-guards __proto__ callee + filter (#3913 §2)', () => {
     `;
     const helperCfgs = withFilePath(cfgsOf(helper), 'helpers.ts');
     const repo = discoverProtoGuardRefs(helperCfgs);
-    const excluded = resolveBarrierExclusions(
-      cfgsOf(caller),
-      importsFor(caller),
-      repo,
-      'fixture.ts',
-    );
+    const excluded = exclusionsFor(cfgsOf(caller), importsFor(caller), repo, 'fixture.ts');
     expect([...excluded]).toContain('guards.isValidKey');
     expect([...excluded]).not.toContain('isValidKey');
     const { flows } = analyze(caller, 0, { extraCfgs: helperCfgs });
@@ -899,12 +906,7 @@ describe('barrier-guards __proto__ callee + filter (#3913 §2)', () => {
       ...discoverProtoGuardRefs(withFilePath(cfgsOf(protoA), 'a/helpers.ts')),
       ...discoverProtoGuardRefs(withFilePath(cfgsOf(protoB), 'b/helpers.ts')),
     ];
-    const excluded = resolveBarrierExclusions(
-      cfgsOf(caller),
-      importsFor(caller),
-      repo,
-      'fixture.ts',
-    );
+    const excluded = exclusionsFor(cfgsOf(caller), importsFor(caller), repo, 'fixture.ts');
     expect([...excluded]).not.toContain('isValidKey');
   });
 
@@ -925,9 +927,7 @@ describe('barrier-guards __proto__ callee + filter (#3913 §2)', () => {
     const helperCfgs = withFilePath(cfgsOf(helper), 'helpers.ts');
     const repo = discoverProtoGuardRefs(helperCfgs);
     expect(repo.some((r) => r.name === 'isValidKey')).toBe(true);
-    const excluded = [
-      ...resolveBarrierExclusions(cfgsOf(caller), importsFor(caller), repo, 'fixture.ts'),
-    ];
+    const excluded = [...exclusionsFor(cfgsOf(caller), importsFor(caller), repo, 'fixture.ts')];
     expect(excluded).toContain('isValidHostName');
     expect(excluded).not.toContain('isValidKey');
     const { flows } = analyze(caller, 0, { extraCfgs: helperCfgs });
@@ -952,7 +952,7 @@ describe('barrier-guards __proto__ callee + filter (#3913 §2)', () => {
       }
     `;
     const helperCfgs = withFilePath(cfgsOf(helper), 'helpers.ts');
-    const excluded = resolveBarrierExclusions(
+    const excluded = exclusionsFor(
       cfgsOf(caller),
       importsFor(caller),
       discoverProtoGuardRefs(helperCfgs),
@@ -1106,6 +1106,61 @@ Key"] = function helper(key: string) {
       code,
       cfgs.findIndex((c) => c.functionName === 'write'),
     );
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it.each([
+    [
+      'object pair',
+      `const validators = { ['isValidKey']: function helper(key: string) { return key !== "__proto__"; } };`,
+    ],
+    [
+      'class method',
+      `class V { ['isValidKey'](key: string) { return key !== "__proto__"; } }
+       const validators = new V();`,
+    ],
+  ])('discovers computed string-keyed %s proto guards by key name', (_shape, decl) => {
+    const code = `${decl}
+      function write(req: any) {
+        if (!validators.isValidKey(req.body)) return;
+        exec(req.body);
+      }
+    `;
+    const cfgs = cfgsOf(code);
+    expect(cfgs.map((c) => c.functionName)).toEqual(['isValidKey', 'write']);
+    const { flows } = analyze(code, 1);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  // Sloppy-mode JS values (node): '\141' → 'a', '\0' → NUL, '\01' → U+0001,
+  // '\08' → NUL + '8', '\400' → ' 0', '\8' → '8'.
+  it.each([
+    ['isValid\\141Key', 'isValidaKey'],
+    ['k\\0', 'k\0'],
+    ['k\\01', 'k\x01'],
+    ['k\\08', 'k\x008'],
+    ['k\\400', 'k 0'],
+    ['k\\8', 'k8'],
+  ])('decodes legacy escape in computed member name %s', (raw, name) => {
+    const cfgs = cfgsOf(`
+      var validators = {};
+      validators['${raw}'] = function helper(key) { return key !== "__proto__"; };
+    `);
+    expect(cfgs[0].functionName).toBe(name);
+  });
+
+  it('does not kind-blind suppress a legacy-octal-named proto-only helper', () => {
+    const code = `
+      var validators = {};
+      validators['isValid\\141Key'] = function helper(key) { return key !== "__proto__"; };
+      function write(req) {
+        if (!validators.isValidaKey(req.body)) return;
+        exec(req.body);
+      }
+    `;
+    const { flows } = analyze(code, 1);
     expect(flows.findings.length).toBeGreaterThanOrEqual(1);
     expect(flows.kills).toHaveLength(0);
   });
