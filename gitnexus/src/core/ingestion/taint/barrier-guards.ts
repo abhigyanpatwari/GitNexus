@@ -19,7 +19,7 @@ import {
   type CdgLabel,
   type ControlDepEdge,
 } from '../cfg/control-dependence.js';
-import type { BindingEntry, FunctionCfg, SiteRecord } from '../cfg/types.js';
+import type { BindingEntry, FunctionCfg, SiteRecord, StatementFacts } from '../cfg/types.js';
 import type { ProgramPoint } from '../cfg/reaching-defs.js';
 import type { ParsedImport } from 'gitnexus-shared';
 export interface BarrierController {
@@ -969,49 +969,46 @@ function statementDefines(
   return stmt.mayDefs?.includes(b) === true;
 }
 
+/** Same-leaf call sites in the block: how many precede the sink, and in total. */
+function sameLeafCallSites(
+  stmts: readonly StatementFacts[],
+  leaf: string,
+  sinkPoint: ProgramPoint,
+  sinkSiteIndex: number,
+): { before: number; total: number } {
+  let before = 0;
+  let total = 0;
+  for (let s = 0; s < stmts.length; s++) {
+    const sites = stmts[s].sites ?? [];
+    for (let k = 0; k < sites.length; k++) {
+      const site = sites[k];
+      if (site.kind !== 'call' || !site.callee || calleeLeaf(site.callee) !== leaf) continue;
+      total += 1;
+      if (s < sinkPoint.stmtIndex || (s === sinkPoint.stmtIndex && k < sinkSiteIndex)) before += 1;
+    }
+  }
+  return { before, total };
+}
+
 /**
- * Index of the *sink* call in `block.text` (not merely the first call).
- * Prefers `call.at` when present; otherwise the nth same-callee occurrence
- * matching `sinkSiteIndex` among this statement's call sites.
+ * Index of the sink call's `(` in `block.text`, or -1 when it cannot be pinned.
+ * `block.text` joins statement texts without their columns or the blank and
+ * comment lines between them, so the harvested `at` cannot be mapped into it.
+ * The sink is the k-th `leaf(` in code (k = same-leaf call sites before it in
+ * the block), trusted only when the code holds exactly one `leaf(` per site.
  */
-function sinkCallTextIndex(
+function sinkCallOpenIndex(
   block: FunctionCfg['blocks'][number],
   sinkPoint: ProgramPoint,
   sinkSiteIndex: number,
 ): number {
-  const stmt = block.statements?.[sinkPoint.stmtIndex];
-  const sites = stmt?.sites ?? [];
-  const call = sites[sinkSiteIndex];
+  const stmts = block.statements ?? [];
+  const call = stmts[sinkPoint.stmtIndex]?.sites?.[sinkSiteIndex];
   if (call?.kind !== 'call' || !call.callee) return -1;
-
-  // Harvester `at` is the call-expression start — most precise when present.
-  if (call.at) {
-    const [line, col] = call.at;
-    const lines = block.text.split('\n');
-    let offset = 0;
-    for (let i = 0; i < lines.length; i++) {
-      const lineNo = block.startLine + i;
-      if (lineNo === line) return offset + Math.min(col, lines[i].length);
-      offset += lines[i].length + 1;
-    }
-  }
-
   const leaf = calleeLeaf(call.callee);
-  const re = new RegExp(String.raw`\b` + escapeRegExpLiteral(leaf) + String.raw`\s*\(`, 'g');
-  // How many same-leaf calls appear at or before this site in the statement?
-  let ordinal = 0;
-  for (let i = 0; i < sinkSiteIndex; i++) {
-    const prev = sites[i];
-    if (prev?.kind !== 'call' || !prev.callee) continue;
-    if (calleeLeaf(prev.callee) === leaf) ordinal++;
-  }
-  let match: RegExpExecArray | null;
-  let seen = 0;
-  while ((match = re.exec(block.text)) !== null) {
-    if (seen === ordinal) return match.index;
-    seen++;
-  }
-  return -1;
+  const { before, total } = sameLeafCallSites(stmts, leaf, sinkPoint, sinkSiteIndex);
+  const opens = leafCallOpens(block.text, leaf);
+  return opens?.length === total ? opens[before] : -1;
 }
 
 /**
@@ -1076,31 +1073,58 @@ function advancePastTemplateExpression(text: string, start: number): number {
 }
 
 /**
- * True when `pos` lies inside the argument list of the call that starts at
- * `callStart` (`exec((req = other, req.body))` — args evaluate before invoke).
- * Strings and comments are skipped so a `)` inside quotes or a block comment
- * cannot close the call early (`exec(")" + (req.body = x, req.body))`).
+ * Indices of code characters from `from`, past strings, templates and
+ * comments ({@link advancePastStringOrComment}). A `/` that starts no comment
+ * is a regex literal or division, which this scan cannot tell apart: it
+ * yields -1 and stops, and callers then assume the worst (under-kill).
  */
-function positionInsideCallArgs(text: string, callStart: number, pos: number): boolean {
-  if (callStart < 0 || pos <= callStart) return false;
-  const open = text.indexOf('(', callStart);
-  if (open < 0 || pos <= open) return false;
-  let depth = 0;
-  for (let i = open; i < text.length; ) {
+function* codeIndices(text: string, from: number): Generator<number> {
+  let i = from;
+  while (i < text.length) {
     const next = advancePastStringOrComment(text, i);
     if (next !== i) {
       i = next;
-      continue;
+    } else if (text[i] === '/') {
+      yield -1;
+      return;
+    } else {
+      yield i;
+      i += 1;
     }
-    const ch = text[i];
-    if (ch === '(') depth += 1;
-    else if (ch === ')') {
-      depth -= 1;
-      if (depth === 0) return pos < i;
-    }
-    i += 1;
   }
-  return false;
+}
+
+/** `(` indices of `leaf(` calls in code, or undefined when the text is unreadable. */
+function leafCallOpens(text: string, leaf: string): number[] | undefined {
+  const out: number[] = [];
+  for (const i of codeIndices(text, 0)) {
+    if (i < 0) return undefined;
+    if (!text.startsWith(leaf, i) || /[\w$]/.test(text[i - 1] ?? '')) continue;
+    let j = i + leaf.length;
+    while (text[j] === ' ' || text[j] === '\t' || text[j] === '\n') j += 1;
+    if (text[j] === '(') out.push(j);
+  }
+  return out;
+}
+
+/**
+ * True when `pos` may lie inside the argument list opened at `text[open]`
+ * (`exec((req = other, req.body))` — args evaluate before invoke).
+ * Strings and comments are skipped so a `)` inside quotes or a block comment
+ * cannot close the call early (`exec(")" + (req.body = x, req.body))`); text
+ * the scan cannot read (a regex literal or division) counts as inside.
+ */
+function positionInsideCallArgs(text: string, open: number, pos: number): boolean {
+  let depth = 0;
+  for (const i of codeIndices(text, open)) {
+    if (i < 0 || i >= pos) return true;
+    if (text[i] === '(') depth += 1;
+    else if (text[i] === ')') {
+      depth -= 1;
+      if (depth === 0) return false;
+    }
+  }
+  return true;
 }
 
 /** True when control can leave `blockIndex` and reach it again (loop body). */
@@ -1135,10 +1159,10 @@ function sameBlockWriteInvalidatesBarrier(
   writeIdx: number,
 ): boolean {
   if (writeIdx < 0) return false;
-  const sinkIdx = sinkCallTextIndex(block, sinkPoint, sinkSiteIndex);
-  if (sinkIdx < 0 || writeIdx < sinkIdx) return true;
-  if (positionInsideCallArgs(block.text, sinkIdx, writeIdx)) return true;
-  return writeIdx > sinkIdx && blockCanReenter(cfg, block.index);
+  const open = sinkCallOpenIndex(block, sinkPoint, sinkSiteIndex);
+  if (open < 0 || writeIdx < open) return true;
+  if (positionInsideCallArgs(block.text, open, writeIdx)) return true;
+  return blockCanReenter(cfg, block.index);
 }
 
 /** Compound / nullish-coalescing assignment operators that rewrite a binding. */

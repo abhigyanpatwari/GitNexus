@@ -522,6 +522,38 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     expect(flows.findings).toHaveLength(0);
   });
 
+  // Rows carry their own indentation: the sink-call anchor used to depend on it.
+  it.each([
+    ['a ")" string', '  exec(")" + (req.body = req.query, req.body));'],
+    ['a ")" template', '  exec(`)` + (req.body = req.query, req.body));'],
+    ['a ")" comment', '  exec(/* ) */ "" + (req.body = req.query, req.body));'],
+    ['a ")" regex', String.raw`  exec(/\)/.source + (req.body = req.query, req.body));`],
+    ['an earlier nested call', '        exec((g(), req.body = req.query, req.body));'],
+    [
+      'a blank line after an earlier exec',
+      '  exec("ls");\n\n  exec((req.body = req.query, req.body));',
+    ],
+    [
+      'a comment line after an earlier exec',
+      '  exec("ls");\n  // then\n  exec((req.body = req.query, req.body));',
+    ],
+  ])('does not suppress a member overwrite inside the sink arguments behind %s', (_l, sink) => {
+    const guard = '  if (!isValidHostName(req.body)) return;';
+    const { flows } = analyze(`function f(req: any) {\n${guard}\n${sink}\n}`);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it.each([
+    ['a ")" string', '  exec(")" + (host = req.query, host));'],
+    ['a blank line after an earlier exec', '  exec("ls");\n\n  exec((host = req.query, host));'],
+  ])('does not suppress a rebinding inside the sink arguments behind %s', (_l, sink) => {
+    const guard = '  let host = req.body;\n  if (!isValidHostName(host)) return;';
+    const { flows } = analyze(`function f(req: any) {\n${guard}\n${sink}\n}`);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
   it('does not suppress after the validated object binding is rebound', () => {
     const { flows } = analyze(`
       function f(req: any) {
