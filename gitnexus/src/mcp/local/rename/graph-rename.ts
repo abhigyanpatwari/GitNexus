@@ -413,10 +413,13 @@ export async function planGraphRename(
       const id = `${source.path}:${edit.start}:${edit.length}`;
       const previous = edits.get(id);
       if (previous && previous.new_text !== edit.new_text) {
-        throw new RenameFailure(
-          'unsupported_occurrence',
-          'Two symbol identities require incompatible source rewrites.',
-          'unsupported',
+        throw markFault(
+          new RenameFailure(
+            'unsupported_occurrence',
+            'Two symbol identities require incompatible source rewrites.',
+            'unsupported',
+          ),
+          'server',
         );
       }
       edits.set(id, edit);
@@ -664,7 +667,7 @@ export async function planGraphRename(
       replacement && updatedSource && familyIds.has(original!.nodeId)
         ? (
             occurrenceIndex(updatedSource).byDefinitionId.get(replacement.nodeId) ??
-            occurrenceAt(updatedSource, replacement.nameRange)
+            rewrittenOccurrenceAt(updatedSource, replacement.nameRange)
           ).name
         : node.properties.name;
     return replacement
@@ -918,6 +921,19 @@ function occurrenceAt(source: RenameSource, range: Range | undefined): RenameOcc
     );
   }
   return matches[0]!;
+}
+
+/**
+ * `occurrenceAt` in a source this plan rewrote. The rename produced that name,
+ * so a provider that cannot find it there is the planner's or the provider's
+ * failure, not the code's.
+ */
+function rewrittenOccurrenceAt(source: RenameSource, range: Range | undefined): RenameOccurrence {
+  try {
+    return occurrenceAt(source, range);
+  } catch (error) {
+    throw markFault(error, 'server');
+  }
 }
 
 /** Edits of one file with the cumulative length change before each, so a

@@ -342,11 +342,37 @@ describe('rename failures a language provider causes', () => {
         ]),
       /^Provider source rewrites overlap\.$/,
     ],
+    [
+      'different rewrites of one span for two identities',
+      (() => {
+        let calls = 0;
+        return ({ source: renamed }) => {
+          const start = renamed.content.indexOf('target');
+          return [{ start, length: 6, oldText: 'target', newText: calls++ ? 'other' : 'renamed' }];
+        };
+      })(),
+      /^Two symbol identities require incompatible source rewrites\.$/,
+    ],
   ])('a provider that returns %s is a server fault', async (_label, rewrite, error) => {
     const { result, fault } = await previewWith(rewrite);
     expect(result).toMatchObject({ status: 'error', code: 'unsupported_occurrence' });
     expect(result.error).toMatch(error);
     expect(fault).toBe('server');
+  });
+
+  it('a provider that cannot find the new name in the rewritten source is a server fault', async () => {
+    const parseSource = provider.parseSource.bind(provider);
+    vi.spyOn(provider, 'parseSource').mockImplementation(async (input) => {
+      const parsed = await parseSource(input);
+      return input.content.includes('renamed') ? { ...parsed, occurrences: [] } : parsed;
+    });
+    const scope = createFaultScope();
+    const result = await scope.run(() =>
+      renameSymbol(root, symbol, { new_name: 'renamed', dry_run: true }, nodes),
+    );
+    expect(result).toMatchObject({ status: 'error', code: 'unsupported_occurrence' });
+    expect(result.error).toMatch(/^The provider has no exact source-name span in model\.ts\.$/);
+    expect(scope.fault()).toBe('server');
   });
 
   it('a provider that cannot prove a reference is a client fault', async () => {
