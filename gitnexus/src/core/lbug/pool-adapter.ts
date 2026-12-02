@@ -799,8 +799,10 @@ const QUOTED_SEGMENT_RE = /"(?:[A-Za-z]:[\\/]|\\\\|\/)[^"]*"|'(?:[A-Za-z]:[\\/]|
 // The bounded scheme keeps the scan linear: an unbounded one restarts at every
 // letter of a long word. A longer scheme still loses its URL from a later start.
 const URL_RE = /[a-z][a-z0-9+.-]{0,31}:\/\/[^\s"')]+/gi;
-const PATH_START_RE = /(?:[A-Za-z]:[\\/]|\\\\|(?<=^|[\s"'(:])\/(?!\/))/;
-const PROSE_BOUNDARY_RE = /(?:\r?\n|[:.;)]\s|[()])/g;
+// `)/` starts path text because `)` before a separator is not a prose boundary.
+const PATH_START_RE = /(?:[A-Za-z]:[\\/]|\\\\|(?<=^|[\s"'():])\/(?!\/))/;
+// A parenthesis touching a path separator belongs to a path segment, `\(x)\`.
+const PROSE_BOUNDARY_RE = /(?:\r?\n|[:.;)]\s|(?<![\\/])\(|\)(?![\\/]))/g;
 
 const escapeRegExp = (value: string): string =>
   value.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
