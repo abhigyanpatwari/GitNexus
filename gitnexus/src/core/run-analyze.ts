@@ -3626,7 +3626,9 @@ async function runFullAnalysisInner(
     const matchesIdentity =
       marker.model === embeddingIdentityForRun.model &&
       marker.dimensions === embeddingIdentityForRun.dimensions &&
-      marker.provider === embeddingIdentityForRun.provider;
+      marker.provider === embeddingIdentityForRun.provider &&
+      (embeddingIdentityForRun.provider !== 'local' ||
+        marker.runtimeVersion === embeddingIdentityForRun.runtimeVersion);
     if (matchesIdentity && stagedRecovery.schemaFingerprint === SCHEMA_FINGERPRINT) {
       // A force-discarded pending decision must not turn a known incomplete
       // inherited group into a reusable cache merely because its hash matches.

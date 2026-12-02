@@ -1521,24 +1521,15 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
           let searchResults: any[];
           let ftsAvailable: boolean | undefined;
           const metadata = mode === 'bm25' ? null : await loadMeta(entry.storagePath);
-          const snapshot =
-            metadata &&
-            (metadata.graphGeneration || metadata.vectorGeneration || metadata.embeddingJob)
-              ? { metadataDirectory: entry.storagePath, metadata, graphPath: lbugPath }
-              : undefined;
+          // Legacy graphs also need the vector-space gate: omitting the
+          // snapshot would let old unchecked GPU vectors bypass validation.
+          const snapshot = { metadataDirectory: entry.storagePath, metadata, graphPath: lbugPath };
           const semanticReady =
             mode !== 'bm25' && (await import('../core/embeddings/embedder.js')).isEmbedderReady();
           const semanticLane = async (execute: typeof executeQuery, text: string, count = 10) => {
             const { semanticSearch } = await import('../core/embeddings/embedding-pipeline.js');
-            return semanticSearch(
-              execute,
-              text,
-              count,
-              undefined,
-              snapshot,
-              snapshot
-                ? async (input) => (await import('../mcp/core/embedder.js')).embedQuery(input)
-                : undefined,
+            return semanticSearch(execute, text, count, undefined, snapshot, async (input) =>
+              (await import('../mcp/core/embedder.js')).embedQuery(input),
             );
           };
 
