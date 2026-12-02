@@ -215,6 +215,10 @@ const typescriptScopeResolver: ScopeResolver = {
   // behavior: explicit return-type annotations flow across `export`
   // boundaries and resolve chained member calls).
   fieldFallbackOnMethodLookup: false,
+  // `(x as Svc).run()` reaches the resolver as `(Svc) x`; peel it to the cast type.
+  // A TypeScript cast is a type assertion, so the resolver treats it as one.
+  stripReceiverCastExpressions: true,
+  castsAreTypeAssertions: true,
   // Untyped reads still contribute inference diagnostics. An enum member is
   // reached through its enum and cannot explain an unrelated property name.
   excludeEnumMembersFromNameFallback: true,

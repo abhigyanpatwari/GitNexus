@@ -2266,6 +2266,16 @@ export interface ScopeResolver {
   readonly stripReceiverCastExpressions?: boolean;
 
   /**
+   * Optional: with `stripReceiverCastExpressions`, the cast is a static type assertion
+   * (TypeScript `x as T`): the target is looked up in the type namespace, a receiver
+   * known to be constructed as `A` stays `A`, and a target that names no class
+   * resolves nothing, rather than the operand's own declared type. So does a field or
+   * call-chain operand whose own class differs from the target. A recognized but
+   * unsupported outer cast target stays unresolved regardless. Default `false`.
+   */
+  readonly castsAreTypeAssertions?: boolean;
+
+  /**
    * Optional: detect structural (duck-typing) interface implementations.
    * Languages like Go use structural typing — a struct satisfies an
    * interface if its method set is a superset, without an explicit
