@@ -1563,6 +1563,7 @@ describe('local agent CLI calls', () => {
 
   afterEach(() => {
     vi.restoreAllMocks();
+    vi.unstubAllEnvs();
     delete process.env.OPENCODE;
     delete process.env.OPENCODE_PID;
     delete process.env.OPENCODE_PROCESS_ROLE;
@@ -1611,7 +1612,9 @@ describe('local agent CLI calls', () => {
     await expect(callOpenCodeLLM('hello', {})).rejects.toThrow('OpenCode CLI not found');
   });
 
-  it('spawns OpenCode run, strips only credential env vars, and parses JSON text events', async () => {
+  it('runs OpenCode from the selected repository and parses JSON text events', async () => {
+    const workingDirectory = path.join(process.cwd(), 'selected repository');
+    vi.stubEnv('PWD', process.cwd());
     process.env.OPENCODE = '1';
     process.env.OPENCODE_PID = '4242';
     process.env.OPENCODE_PROCESS_ROLE = 'worker';
@@ -1641,7 +1644,7 @@ describe('local agent CLI calls', () => {
 
     const spawnSpy = vi.fn<typeof import('node:child_process').spawn>(() => child);
     vi.doMock('child_process', () => ({
-      execFileSync: vi.fn().mockReturnValue('opencode 1.15.13'),
+      execFileSync: vi.fn().mockReturnValue('opencode v2.4.3'),
       spawn: spawnSpy,
     }));
 
@@ -1649,7 +1652,7 @@ describe('local agent CLI calls', () => {
 
     const response = await callOpenCodeLLM(
       'hello',
-      { model: 'openai/gpt-5.4-mini', workingDirectory: process.cwd() },
+      { model: 'openai/gpt-5.4-mini', workingDirectory },
       'system prompt',
     );
 
@@ -1660,12 +1663,14 @@ describe('local agent CLI calls', () => {
     expect(args).toContain('run');
     expect(args).toContain('--format');
     expect(args).toContain('json');
-    expect(args).toContain('--dir');
-    expect(args).toContain(process.cwd());
+    expect(args).not.toContain('--dir');
     expect(args).toContain('--model');
     expect(args).toContain('openai/gpt-5.4-mini');
 
-    const spawnOptions = spawnSpy.mock.calls[0][2] as { env: Record<string, string | undefined> };
+    const spawnOptions = spawnSpy.mock.calls[0][2] as { cwd: string; env: NodeJS.ProcessEnv };
+    expect(spawnOptions.cwd).toBe(workingDirectory);
+    expect(spawnOptions.env.PWD).toBe(workingDirectory);
+    expect(process.env.PWD).toBe(process.cwd());
     expect(spawnOptions.env.OPENCODE).toBe('1');
     expect(spawnOptions.env.OPENCODE_PID).toBe('4242');
     expect(spawnOptions.env.OPENCODE_PROCESS_ROLE).toBe('worker');
