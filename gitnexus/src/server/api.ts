@@ -756,17 +756,20 @@ const sendSourceUnavailable = (
 
 /**
  * Parse an optional 0-based `/api/file` line bound. Absent means "not
- * given"; anything else must be a plain non-negative integer. `Number()`
+ * given"; anything else must be a plain non-negative safe integer. `Number()`
  * alone let `-2` through, and `Array.prototype.slice` reads a negative end
- * as an offset from the end of the file.
+ * as an offset from the end of the file. Digit strings past
+ * `Number.MAX_SAFE_INTEGER` are rejected too: they would round, or become
+ * `Infinity` and serialize as `null` in the response metadata.
  */
 const parseLineParam = (value: unknown, name: 'startLine' | 'endLine'): number | undefined => {
   if (value === undefined) return undefined;
   const raw = assertString(value, name).trim();
-  if (!/^(0|[1-9]\d*)$/.test(raw)) {
+  const parsed = /^(0|[1-9]\d*)$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!Number.isSafeInteger(parsed)) {
     throw new BadRequestError(`Parameter "${name}" must be a non-negative integer`);
   }
-  return Number(raw);
+  return parsed;
 };
 
 /**
@@ -834,7 +837,8 @@ export const handleFileRequest = async (
     }
 
     // Optional line-range support: ?startLine=10&endLine=50 (0-indexed,
-    // inclusive). Validated before the read so a bad range never costs I/O.
+    // inclusive). Validated after the path checks but before readFile, so a
+    // bad range never reads the file's content.
     const startLine = parseLineParam(req.query.startLine, 'startLine');
     const endLine = parseLineParam(req.query.endLine, 'endLine');
     if (startLine !== undefined && endLine !== undefined && endLine < startLine) {

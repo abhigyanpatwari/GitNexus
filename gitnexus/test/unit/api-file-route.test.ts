@@ -218,6 +218,16 @@ describe('handleFileRequest — line range (#4386)', () => {
     expect(body).toEqual({ content: 'l3\nl4', startLine: 3, endLine: 4, totalLines: 5 });
   });
 
+  it('accepts endLine = Number.MAX_SAFE_INTEGER and clamps it', async () => {
+    const { status, body } = await invoke({
+      path: 'five.txt',
+      startLine: '4',
+      endLine: String(Number.MAX_SAFE_INTEGER),
+    });
+    expect(status).toBe(200);
+    expect(body).toEqual({ content: 'l4', startLine: 4, endLine: 4, totalLines: 5 });
+  });
+
   it('returns an empty range with consistent metadata when startLine is past the end', async () => {
     // A file edited since indexing can make the web UI ask for lines that no
     // longer exist; that stays a 200, reported as an empty inclusive range.
@@ -235,6 +245,9 @@ describe('handleFileRequest — line range (#4386)', () => {
     ['endLine', { startLine: '0', endLine: '-2' }],
     ['endLine', { endLine: '0x10' }],
     ['endLine', { startLine: '0', endLine: ['1', '2'] }],
+    // Past Number.MAX_SAFE_INTEGER: would round, or become Infinity → null.
+    ['endLine', { startLine: '0', endLine: '9007199254740992' }],
+    ['startLine', { startLine: '9'.repeat(400) }],
   ])('returns 400 naming %s for %j', async (name, range) => {
     const { status, body } = await invoke({ path: 'five.txt', ...range });
     expect(status).toBe(400);
