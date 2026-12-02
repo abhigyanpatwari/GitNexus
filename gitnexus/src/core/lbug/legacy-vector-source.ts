@@ -13,6 +13,7 @@ import {
   type StoredVectorChunk,
 } from './vector-store.js';
 import { assertValidGraphNodeId } from '../graph/node-identity.js';
+import { inSeries } from '../../lib/utils.js';
 import type { EmbeddingIdentity } from '../embeddings/embedding-identity.js';
 import { isEmbeddingRuntimeCompatible } from '../embeddings/embedding-job-identity.js';
 import { resolveEmbeddingConfig } from '../embeddings/config.js';
@@ -284,11 +285,12 @@ export class LegacyVectorSource {
       this.options.sourceIdentity,
       requests.map((request) => request.nodeId),
     );
-    for (const { nodeId, contentHash, options } of requests) {
+    // One legacy read is active at a time; validation stays in order.
+    await inSeries(requests, async ({ nodeId, contentHash, options }) => {
       const group = groups.get(nodeId);
       const receipt = group && (await this.validateGroup(group, contentHash, options));
       if (receipt) found.set(nodeId, receipt);
-    }
+    });
     return found;
   }
 

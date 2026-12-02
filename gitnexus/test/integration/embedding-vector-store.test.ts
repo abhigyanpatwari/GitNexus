@@ -2,7 +2,11 @@ import path from 'node:path';
 import fs from 'node:fs/promises';
 import lbug from '@ladybugdb/core';
 import { afterEach, describe, expect, it, vi } from 'vitest';
-import { VectorStore, type VectorStoreOptions } from '../../src/core/lbug/vector-store.js';
+import {
+  VectorStore,
+  type VectorNodeReceipt,
+  type VectorStoreOptions,
+} from '../../src/core/lbug/vector-store.js';
 import { resolveAnalysisResourceBudget } from '../../src/core/analysis-resource-budget.js';
 import { openLbugConnection, closeLbugConnection } from '../../src/core/lbug/lbug-config.js';
 import { createTempDir, type TestDBHandle } from '../helpers/test-db.js';
@@ -40,6 +44,17 @@ const chunk = (chunkIndex: number) => ({
   startLine: 1,
   endLine: 2,
   embedding: [0.1, 0.2, 0.3, 0.4],
+});
+/** A reuse source whose unit lookup answers each node independently. */
+const reuseEach = (receipt: (nodeId: string, contentHash: string) => VectorNodeReceipt | null) => ({
+  async reusableNodes(requests: ReadonlyArray<{ nodeId: string; contentHash: string }>) {
+    const found = new Map<string, VectorNodeReceipt>();
+    for (const { nodeId, contentHash } of requests) {
+      const match = receipt(nodeId, contentHash);
+      if (match) found.set(nodeId, match);
+    }
+    return found;
+  },
 });
 async function setup() {
   temporary = await createTempDir();
@@ -366,9 +381,13 @@ describe('bounded durable embedding runner', () => {
       queueBytes: 512 * 1024,
       reuse: {
         options: { batchBytes: 64 * 1024 },
-        async reusable(nodeId: string, contentHash: string) {
-          return { nodeId, contentHash, chunks: 1, complete: true, sourceStartLine: 1 };
-        },
+        ...reuseEach((nodeId, contentHash) => ({
+          nodeId,
+          contentHash,
+          chunks: 1,
+          complete: true,
+          sourceStartLine: 1,
+        })),
         async readChunks() {
           return [chunk(0)];
         },
@@ -388,11 +407,11 @@ describe('bounded durable embedding runner', () => {
       queueBytes: 512 * 1024,
       reuse: {
         options: { batchBytes: 64 * 1024 },
-        async reusable(nodeId: string, contentHash: string) {
-          return Number(nodeId.slice(-5)) < 33
+        ...reuseEach((nodeId, contentHash) =>
+          Number(nodeId.slice(-5)) < 33
             ? { nodeId, contentHash, chunks: 1, complete: true, sourceStartLine: 1 }
-            : null;
-        },
+            : null,
+        ),
         async readChunks() {
           return [chunk(0)];
         },
@@ -418,9 +437,13 @@ describe('bounded durable embedding runner', () => {
       });
       const reuse = {
         options: { batchBytes: 64 * 1024 },
-        async reusable(nodeId: string, contentHash: string) {
-          return { nodeId, contentHash, chunks: 1, complete: true, sourceStartLine: 1 };
-        },
+        ...reuseEach((nodeId, contentHash) => ({
+          nodeId,
+          contentHash,
+          chunks: 1,
+          complete: true,
+          sourceStartLine: 1,
+        })),
         async readChunks(receipt: { nodeId: string }) {
           if (fail && receipt.nodeId.endsWith('n00055')) {
             if (fault === 'read') throw new Error('injected reuse failure');

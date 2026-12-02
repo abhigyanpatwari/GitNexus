@@ -202,9 +202,10 @@ describe('verified legacy vector reuse', () => {
     const ids = Array.from({ length: 64 }, (_, i) => `Const:large.ts:n${49_970 + i}`);
     const execute = vi.spyOn(lbug.Connection.prototype, 'execute');
     const groups = await index.legacyReuseGroups(f.options.sourceIdentity, ids);
-    expect(execute.mock.calls.length).toBe(1);
+    expect(execute.mock.calls).toHaveLength(1);
     execute.mockRestore();
-    expect([...groups.keys()]).toEqual(ids.slice(0, 31));
+    // The lookup has no ORDER BY, so compare membership, not order.
+    expect([...groups.keys()].sort()).toEqual(ids.slice(0, 31));
     expect(groups.get(ids[30])).toMatchObject({ contentHash: 'hash', chunks: 1 });
   }, 120_000);
 

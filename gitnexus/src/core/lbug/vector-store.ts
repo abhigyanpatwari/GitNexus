@@ -13,6 +13,7 @@ import { embeddingJobDirectory } from '../../storage/embedding-job.js';
 import { getExactScanLimit } from '../platform/capabilities.js';
 import type { EmbeddingReuseOptions } from '../embeddings/embedding-inputs.js';
 import { logger } from '../logger.js';
+import { chunk, inSeries } from '../../lib/utils.js';
 
 export const VECTOR_STORE_SCHEMA = 'gitnexus-vector-store-v2';
 const BLOCK_ROWS = 256;
@@ -325,14 +326,15 @@ export class VectorStore {
       if (!inputs.length) return retained;
       const stored = await this.receipts(inputs.map((input) => input.nodeId));
       const matched: Array<{ previous: VectorNodeReceipt; next: VectorNodeReceipt }> = [];
-      for (const input of inputs) {
+      // Hash resolution may read and hash a node's source, so it stays in order.
+      await inSeries(inputs, async (input) => {
         const previous = stored.get(input.nodeId);
-        if (!previous?.complete || previous.chunks < 1) continue;
+        if (!previous?.complete || previous.chunks < 1) return;
         const contentHash =
           previous.contentHash === input.contentHash
             ? input.contentHash
             : await resolveHash?.(input, previous.contentHash);
-        if (!contentHash) continue;
+        if (!contentHash) return;
         matched.push({
           previous,
           next: {
@@ -342,7 +344,7 @@ export class VectorStore {
             sourceEndLine: input.sourceEndLine ?? 0,
           },
         });
-      }
+      });
       await this.verify(matched.map(({ previous }) => previous));
       const moved = matched.filter(
         ({ previous, next }) =>
@@ -363,40 +365,37 @@ export class VectorStore {
   private async relocate(
     groups: ReadonlyArray<{ previous: VectorNodeReceipt; next: VectorNodeReceipt }>,
   ): Promise<void> {
-    const block = {
-      ids: [] as string[],
-      deltas: [] as number[],
-      oldEnds: [] as number[],
-      endLines: [] as number[],
-      hashes: [] as string[],
-    };
-    const flush = async () => {
-      if (!block.ids.length) return;
+    const rows = groups.flatMap(({ previous, next }) => {
+      const delta = (next.sourceStartLine ?? 0) - (previous.sourceStartLine ?? 0);
+      return Array.from({ length: previous.chunks }, (_, ordinal) => ({
+        id: `${next.nodeId}:${ordinal}`,
+        delta,
+        oldEnd: previous.sourceEndLine ?? 0,
+        endLine: next.sourceEndLine ?? 0,
+        hash: next.contentHash,
+      }));
+    });
+    // Blocks may span several groups; each is one bounded native statement.
+    await inSeries(chunk(rows, BLOCK_ROWS), async (block) => {
+      const ids = block.map((row) => row.id);
       await this.query(
         'UNWIND range(1, size($ids)) AS i WITH $ids[i] AS id, $deltas[i] AS delta, $oldEnds[i] AS oldEnd, $endLines[i] AS endLine, $hashes[i] AS hash MATCH (e:CodeEmbedding {id:id}) SET e.contentHash=hash, e.startLine=e.startLine+delta, e.endLine=CASE WHEN e.endLine=oldEnd THEN endLine ELSE e.endLine+delta END',
-        block,
+        {
+          ids,
+          deltas: block.map((row) => row.delta),
+          oldEnds: block.map((row) => row.oldEnd),
+          endLines: block.map((row) => row.endLine),
+          hashes: block.map((row) => row.hash),
+        },
       );
       const invalid = await this.query(
         'UNWIND $ids AS id MATCH (e:CodeEmbedding {id:id}) WHERE e.startLine < 0 OR e.endLine < e.startLine RETURN count(e) AS invalid',
-        { ids: block.ids },
+        { ids },
       );
       if (count(invalid[0].invalid)) throw new Error('Invalid relocated vector lines');
-      for (const values of Object.values(block)) values.length = 0;
-    };
-    for (const { previous, next } of groups) {
-      const delta = (next.sourceStartLine ?? 0) - (previous.sourceStartLine ?? 0);
-      for (let ordinal = 0; ordinal < previous.chunks; ordinal++) {
-        block.ids.push(`${next.nodeId}:${ordinal}`);
-        block.deltas.push(delta);
-        block.oldEnds.push(previous.sourceEndLine ?? 0);
-        block.endLines.push(next.sourceEndLine ?? 0);
-        block.hashes.push(next.contentHash);
-        if (block.ids.length === BLOCK_ROWS) await flush();
-      }
-    }
-    await flush();
-    for (let start = 0; start < groups.length; start += BLOCK_ROWS) {
-      const receipts = groups.slice(start, start + BLOCK_ROWS).map(({ next }) => next);
+    });
+    await inSeries(chunk(groups, BLOCK_ROWS), async (block) => {
+      const receipts = block.map(({ next }) => next);
       await this.query(
         'UNWIND range(1, size($ids)) AS i WITH $ids[i] AS id, $hashes[i] AS hash, $startLines[i] AS startLine, $endLines[i] AS endLine MATCH (n:EmbeddingNodeReceipt {nodeId:id}) SET n.contentHash=hash, n.sourceStartLine=startLine, n.sourceEndLine=endLine',
         {
@@ -406,7 +405,7 @@ export class VectorStore {
           endLines: receipts.map((receipt) => receipt.sourceEndLine ?? 0),
         },
       );
-    }
+    });
   }
 
   private async ensureSelectionTable(): Promise<void> {
@@ -801,7 +800,7 @@ export class VectorStore {
       const found = new Map<string, VectorNodeReceipt>();
       if (!requests.length) return found;
       const receipts = await this.receipts(requests.map((request) => request.nodeId));
-      for (const { nodeId, contentHash, options } of requests) {
+      await inSeries(requests, async ({ nodeId, contentHash, options }) => {
         const receipt = receipts.get(nodeId);
         if (
           receipt?.complete &&
@@ -810,7 +809,7 @@ export class VectorStore {
             (await options?.matchesHash?.(receipt.contentHash)))
         )
           found.set(nodeId, receipt);
-      }
+      });
       await this.verify([...found.values()]);
       return found;
     });

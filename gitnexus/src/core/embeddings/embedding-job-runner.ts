@@ -30,13 +30,8 @@ import type { embedBatch } from './embedder.js';
 export interface EmbeddingReuseSource {
   options: { batchBytes: number };
   requiresInputValidation?: boolean;
-  reusable(
-    nodeId: string,
-    contentHash: string,
-    options: EmbeddingReuseOptions,
-  ): Promise<VectorNodeReceipt | null>;
-  /** Optional unit form of reusable; same decisions, fewer native lookups. */
-  reusableNodes?(
+  /** Complete groups the source can copy for one manifest unit. */
+  reusableNodes(
     requests: ReadonlyArray<{
       nodeId: string;
       contentHash: string;
@@ -109,13 +104,7 @@ async function findReusableGroups(
     contentHash: input.contentHash,
     options: { node, matchesHash, ...inputOptions(node) },
   }));
-  if (reuse.reusableNodes) return reuse.reusableNodes(requests);
-  const found = new Map<string, VectorNodeReceipt>();
-  for (const { nodeId, contentHash, options } of requests) {
-    const receipt = await reuse.reusable(nodeId, contentHash, options);
-    if (receipt) found.set(nodeId, receipt);
-  }
-  return found;
+  return reuse.reusableNodes(requests);
 }
 
 /** Caller owns the job lock and closes all handles, including on rejection. */

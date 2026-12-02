@@ -198,3 +198,19 @@ export async function mapConcurrent<T, R>(
   }
   return results;
 }
+
+/**
+ * Applies `action` to each item strictly one after another, in order.
+ *
+ * For work that must not overlap: steps sharing one native connection, an
+ * exclusive store, or a byte budget reserved per step. `Promise.all` would
+ * start them together.
+ */
+export const inSeries = <T>(
+  items: Iterable<T>,
+  action: (item: T) => Promise<void>,
+): Promise<void> =>
+  Array.from(items).reduce<Promise<void>>(
+    (previous, item) => previous.then(() => action(item)),
+    Promise.resolve(),
+  );

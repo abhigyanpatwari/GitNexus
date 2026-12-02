@@ -1,5 +1,5 @@
 import { describe, it, expect, vi } from 'vitest';
-import { generateId, mapConcurrent } from '../../src/lib/utils.js';
+import { generateId, inSeries, mapConcurrent } from '../../src/lib/utils.js';
 
 describe('generateId', () => {
   it('creates id from label and name', () => {
@@ -166,5 +166,38 @@ describe('mapConcurrent', () => {
       RangeError,
     );
     expect(run).not.toHaveBeenCalled();
+  });
+});
+
+describe('inSeries', () => {
+  it('runs each step after the previous one settles, in order', async () => {
+    const events: string[] = [];
+    let active = 0;
+    let peak = 0;
+    await inSeries([30, 0, 10], async (delay) => {
+      active++;
+      peak = Math.max(peak, active);
+      events.push(`start ${delay}`);
+      await new Promise((resolve) => setTimeout(resolve, delay));
+      events.push(`end ${delay}`);
+      active--;
+    });
+    expect(peak).toBe(1);
+    expect(events).toEqual(['start 30', 'end 30', 'start 0', 'end 0', 'start 10', 'end 10']);
+  });
+
+  it('stops at the first failure without starting later steps', async () => {
+    const seen: number[] = [];
+    await expect(
+      inSeries([1, 2, 3], async (n) => {
+        seen.push(n);
+        if (n === 2) throw new Error('step 2 failed');
+      }),
+    ).rejects.toThrow('step 2 failed');
+    expect(seen).toEqual([1, 2]);
+  });
+
+  it('resolves immediately for no items', async () => {
+    await expect(inSeries([], async () => {})).resolves.toBeUndefined();
   });
 });
