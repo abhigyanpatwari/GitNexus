@@ -797,6 +797,7 @@ function buildDefFromDeclarationMatch(
   const isExplicit = parseBooleanCapture(match['@declaration.is-explicit']);
   const isDeleted = parseBooleanCapture(match['@declaration.is-deleted']);
   const isSynthetic = parseBooleanCapture(match['@declaration.is-synthetic']);
+  const restrictedVisibility = match['@declaration.restricted-visibility']?.text;
   // Tri-state on purpose: only a producer that saw the file's export surface
   // emits the marker, and both `true` and `false` are verdicts (see
   // `SymbolDefinition.isExported`). Absent stays absent.
@@ -832,6 +833,7 @@ function buildDefFromDeclarationMatch(
     ...(isOverloadSignature ? { isOverloadSignature: true } : {}),
     ...(isDeleted === true ? { isDeleted: true } : {}),
     ...(isSynthetic === true ? { isSynthetic: true } : {}),
+    ...(restrictedVisibility !== undefined ? { restrictedVisibility } : {}),
     ...(match['@declaration.property-owner-origin']
       ? { propertyOwnerOrigin: match['@declaration.property-owner-origin'].range }
       : {}),
