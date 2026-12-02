@@ -229,6 +229,19 @@ describe('verified legacy vector reuse', () => {
       f.open({ path: '/missing', recordedInputIdentity: 'd'.repeat(64) }),
     ).rejects.toThrow('input provenance differs');
   });
+  it('retains unchecked legacy vectors rather than importing them into the validated local space', async () => {
+    const { LOCAL_EMBEDDING_VALIDATION_VERSION } =
+      await import('../../src/core/embeddings/embedding-job-identity.js');
+    const validated = { ...identity, runtimeVersion: LOCAL_EMBEDDING_VALIDATION_VERSION };
+    expect(legacyVectorCompatibility(identity, validated)).toContain(
+      'validation provenance differs',
+    );
+    expect(legacyVectorCompatibility(validated, validated)).toBeUndefined();
+    const f = await fixture(node('Const'));
+    await expect(f.open({ path: '/missing', expectedIdentity: validated })).rejects.toThrow(
+      'validation provenance differs',
+    );
+  });
   it('validates a whole multi-chunk group, copies bounded batches, and relocates with zero provider calls', async () => {
     const original = node(
       'File',
