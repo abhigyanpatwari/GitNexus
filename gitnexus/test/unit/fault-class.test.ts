@@ -220,6 +220,20 @@ describe('fault scope', () => {
     expect(classify('Binder exception: x', 'client', [])).toBe('client');
   });
 
+  it('reportCaughtFault records a server fault when reading the message throws', () => {
+    const err = markEngineFault(markQueryStage(new Error('x'), 'execute'), 'unrecognized');
+    Object.defineProperty(err, 'message', {
+      get() {
+        throw new Error('hostile message');
+      },
+    });
+    const scope = createFaultScope();
+    expect(() =>
+      scope.run(() => reportCaughtFault(err, { clientQuery: true, missingParameters: ['x'] })),
+    ).not.toThrow();
+    expect(scope.fault()).toBe('server');
+  });
+
   it('reads the engine class from the error itself, not from its cause', () => {
     const engine = markEngineFault(new Error('Connection exception: read-only'), 'server');
     const wrapper = new Error('Write operations are not allowed.', { cause: engine });

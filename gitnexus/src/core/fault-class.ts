@@ -89,6 +89,15 @@ const CLIENT_PATH_ERROR_CODES = new Set([
   'ERR_INVALID_ARG_VALUE',
 ]);
 
+/** `value[key]`, or undefined when reading it throws (a getter or proxy trap). */
+function propertyOf(value: unknown, key: 'code' | 'message'): unknown {
+  try {
+    return (value as Record<string, unknown> | null)?.[key];
+  } catch {
+    return undefined;
+  }
+}
+
 /**
  * Mark an error from opening a path the caller supplied: a missing, malformed
  * or wrong-kind path is a client fault, decided by `code`. Permission, I/O and
@@ -96,12 +105,7 @@ const CLIENT_PATH_ERROR_CODES = new Set([
  * classify as server faults.
  */
 export function markPathFault<T>(err: T): T {
-  let code: unknown;
-  try {
-    code = (err as { code?: unknown } | null)?.code;
-  } catch {
-    return err;
-  }
+  const code = propertyOf(err, 'code');
   return typeof code === 'string' && CLIENT_PATH_ERROR_CODES.has(code)
     ? markFault(err, 'client')
     : err;
@@ -218,7 +222,7 @@ export function reportCaughtFault(
       reportFault(engine ?? 'client');
       return;
     }
-    const message = (err as { message?: unknown } | null)?.message;
+    const message = propertyOf(err, 'message');
     reportFault(
       engineMissingParameter(message, options.missingParameters ?? []) ? 'client' : 'server',
     );
