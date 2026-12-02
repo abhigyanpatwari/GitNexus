@@ -277,14 +277,14 @@ const RE_INDEXOF_PROTO_MINUS1 = new RegExp(
 const RE_INDEXOF_PROTO_LT0 = new RegExp(
   String.raw`\.\s*indexOf\s*\(\s*` + PROTO_LIT + String.raw`\s*\)\s*<\s*0`,
 );
-const RE_NEQ_PROTO = new RegExp(`!==\\s*${PROTO_LIT}`);
-const RE_NE_PROTO = new RegExp(`(?<![=!])!=(?!=)\\s*${PROTO_LIT}`);
-const RE_PROTO_NEQ = new RegExp(`${PROTO_LIT}\\s*!==`);
-const RE_PROTO_NE = new RegExp(`${PROTO_LIT}\\s*!=(?!=)`);
-const RE_EQ3_PROTO = new RegExp(`(?<![=!])===\\s*${PROTO_LIT}`);
-const RE_EQ2_PROTO = new RegExp(`(?<![=!])==(?!=)\\s*${PROTO_LIT}`);
-const RE_PROTO_EQ3 = new RegExp(`${PROTO_LIT}\\s*===`);
-const RE_PROTO_EQ2 = new RegExp(`${PROTO_LIT}\\s*==(?!=)`);
+const RE_NEQ_PROTO = new RegExp(String.raw`!==\s*${PROTO_LIT}`);
+const RE_NE_PROTO = new RegExp(String.raw`(?<![=!])!=(?!=)\s*${PROTO_LIT}`);
+const RE_PROTO_NEQ = new RegExp(String.raw`${PROTO_LIT}\s*!==`);
+const RE_PROTO_NE = new RegExp(String.raw`${PROTO_LIT}\s*!=(?!=)`);
+const RE_EQ3_PROTO = new RegExp(String.raw`(?<![=!])===\s*${PROTO_LIT}`);
+const RE_EQ2_PROTO = new RegExp(String.raw`(?<![=!])==(?!=)\s*${PROTO_LIT}`);
+const RE_PROTO_EQ3 = new RegExp(String.raw`${PROTO_LIT}\s*===`);
+const RE_PROTO_EQ2 = new RegExp(String.raw`${PROTO_LIT}\s*==(?!=)`);
 
 /**
  * Denylist haystack: `["__proto__", ...].includes(key)`.
@@ -401,6 +401,22 @@ function hasTrueBranchDep(
   );
 }
 
+/** True when a block satisfying `isAction` sits on some controller's true branch. */
+function controllerTrueBranchRuns(
+  cfg: FunctionCfg,
+  cdg: readonly ControlDepEdge[],
+  controllers: readonly FunctionCfg['blocks'][number][],
+  isAction: (text: string) => boolean,
+): boolean {
+  for (const controller of controllers) {
+    for (const dep of cfg.blocks) {
+      if (!isAction(dep.text)) continue;
+      if (hasTrueBranchDep(cdg, controller.index, dep.index)) return true;
+    }
+  }
+  return false;
+}
+
 /**
  * True when a function CFG body *rejects* the `__proto__` key.
  * Under-kill: affirming `return … !== "__proto__"`,
@@ -416,20 +432,9 @@ export function functionContainsProtoGuard(cfg: FunctionCfg): boolean {
   const inequalityControllers = cfg.blocks.filter((b) => hasProtoInequality(b.text));
   if (equalityControllers.length === 0 && inequalityControllers.length === 0) return false;
   const cdg = computeControlDependence(cfg).edges;
-  for (const controller of equalityControllers) {
-    for (const dep of cfg.blocks) {
-      if (!isProtoRejectAction(dep.text)) continue;
-      if (hasTrueBranchDep(cdg, controller.index, dep.index)) return true;
-    }
-  }
+  if (controllerTrueBranchRuns(cfg, cdg, equalityControllers, isProtoRejectAction)) return true;
   // `if (key !== "__proto__") return true;` — accept on the inequality's T branch.
-  for (const controller of inequalityControllers) {
-    for (const dep of cfg.blocks) {
-      if (!isProtoAcceptAction(dep.text)) continue;
-      if (hasTrueBranchDep(cdg, controller.index, dep.index)) return true;
-    }
-  }
-  return false;
+  return controllerTrueBranchRuns(cfg, cdg, inequalityControllers, isProtoAcceptAction);
 }
 
 /** Proto-reject helper keyed by declared name + defining file. */
@@ -512,6 +517,21 @@ export function calleeIsExcludedBarrier(
  * single file (named local / alias local only — never the exported name for
  * aliases; namespace as `ns.name` only).
  */
+/** Local name a named / alias import binds to a proto helper of `file`, if any. */
+function importedProtoGuardLocal(
+  imp: Extract<ParsedImport, { kind: 'named' | 'alias' }>,
+  file: string,
+  repoProtoGuards: readonly ProtoGuardRef[],
+): string | undefined {
+  const imported = imp.importedName;
+  if (!imported) return undefined;
+  const hit = repoProtoGuards.some((r) => r.name === imported && r.filePath === file);
+  if (!hit) return undefined;
+  // Alias: only the local binding is callable here — do not exclude the
+  // exported name (a separate local `isValidKey` must remain a barrier).
+  return imp.kind === 'alias' ? imp.localName : (imp.localName ?? imported);
+}
+
 /** Add exclusion names for one uniquely resolved import of a proto helper. */
 function addImportedProtoExclusions(
   out: Set<string>,
@@ -521,13 +541,7 @@ function addImportedProtoExclusions(
   boundInFile: ReadonlySet<string>,
 ): void {
   if (imp.kind === 'named' || imp.kind === 'alias') {
-    const imported = imp.importedName;
-    if (!imported) return;
-    const hit = repoProtoGuards.some((r) => r.name === imported && r.filePath === file);
-    if (!hit) return;
-    // Alias: only the local binding is callable here — do not exclude the
-    // exported name (a separate local `isValidKey` must remain a barrier).
-    const local = imp.kind === 'alias' ? imp.localName : (imp.localName ?? imported);
+    const local = importedProtoGuardLocal(imp, file, repoProtoGuards);
     if (!local) return;
     // Nested `function isValidKey` / param shadow must keep its own barrier —
     // do not file-wide exclude the import's local name over that binding.
@@ -613,7 +627,7 @@ const QUALIFIED_PREFIX = String.raw`(?:[A-Za-z_$][\w$]*\.)*`;
 
 /** Escape a literal for use inside a RegExp source. */
 function escapeRegExpLiteral(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  return s.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
 }
 
 /**
@@ -643,9 +657,7 @@ export function isSimpleValidatorCondition(blockText: string, callee: string): b
   const s = compactConditionText(blockText);
   const escaped = escapeRegExpLiteral(leaf);
   // [!][qual.]*leaf(simpleArg) — supports `!validators.isValidHostName(x)`.
-  const m = new RegExp(
-    String.raw`^!*` + QUALIFIED_PREFIX + escaped + String.raw`\(([^)]*)\)$`,
-  ).exec(s);
+  const m = new RegExp('^!*' + QUALIFIED_PREFIX + escaped + String.raw`\(([^)]*)\)$`).exec(s);
   if (!m) return false;
   return isSimpleValidatorArg(m[1]);
 }
@@ -665,7 +677,7 @@ export function validatedLabelForCondition(
   const s = compactConditionText(blockText);
   const escaped = escapeRegExpLiteral(leaf);
   // Capture leading bangs before any `qual.` chain + leaf.
-  const m = new RegExp(String.raw`^(!*)` + QUALIFIED_PREFIX + escaped + String.raw`\(`).exec(s);
+  const m = new RegExp('^(!*)' + QUALIFIED_PREFIX + escaped + String.raw`\(`).exec(s);
   if (!m) return undefined;
   return m[1].length % 2 === 0 ? 'T' : 'F';
 }
@@ -958,12 +970,12 @@ function bareBindingWriteIndex(text: string, receiver: string): number {
   // Refuse `req.other =` / `++req.other` — `\b` matches before `.`, which is
   // a member write (handled by memberPropertyWriteIndex), not a rebind of `req`.
   const notMember = String.raw`(?![\w$.\[])`;
-  const assignRe = new RegExp(`(?<![A-Za-z0-9_$])${escaped}\\s*${ASSIGN_OP}`);
+  const assignRe = new RegExp(String.raw`(?<![A-Za-z0-9_$])${escaped}\s*${ASSIGN_OP}`);
   const updateRe = new RegExp(
     String.raw`(?:\+\+|--)\s*` +
       escaped +
       notMember +
-      String.raw`|(?<![A-Za-z0-9_$])` +
+      '|(?<![A-Za-z0-9_$])' +
       escaped +
       String.raw`\s*(?:\+\+|--)`,
   );
@@ -986,6 +998,22 @@ function statementsDefineBinding(
   return false;
 }
 
+/**
+ * Same statement as the sink: a bare-binding write to `receiver` before or
+ * inside the sink call, or after it in a block that can re-enter.
+ */
+function sameStatementRebindsReceiver(
+  cfg: FunctionCfg,
+  block: FunctionCfg['blocks'][number],
+  receiver: string | undefined,
+  sinkPoint: ProgramPoint,
+  sinkSiteIndex: number | undefined,
+): boolean {
+  if (sinkSiteIndex === undefined || !receiver || !block.text) return false;
+  const assignIdx = bareBindingWriteIndex(block.text, receiver);
+  return sameBlockWriteInvalidatesBarrier(cfg, block, sinkPoint, sinkSiteIndex, assignIdx);
+}
+
 export function subjectBindingAssignedOnValidatedPath(
   cfg: FunctionCfg,
   index: BarrierGuardIndex,
@@ -1001,13 +1029,12 @@ export function subjectBindingAssignedOnValidatedPath(
     const stmts = block?.statements;
     if (!stmts) continue;
     if (block.index === sinkPoint.blockIndex) {
-      if (statementsDefineBinding(stmts, b, sinkPoint.stmtIndex)) return true;
-      // Same statement: rebind before/inside the sink call, or after it in a loop.
-      if (sinkSiteIndex !== undefined && receiver && block.text) {
-        const assignIdx = bareBindingWriteIndex(block.text, receiver);
-        if (sameBlockWriteInvalidatesBarrier(cfg, block, sinkPoint, sinkSiteIndex, assignIdx)) {
-          return true;
-        }
+      if (
+        statementsDefineBinding(stmts, b, sinkPoint.stmtIndex) ||
+        // Same statement: rebind before/inside the sink call, or after it in a loop.
+        sameStatementRebindsReceiver(cfg, block, receiver, sinkPoint, sinkSiteIndex)
+      ) {
+        return true;
       }
       continue;
     }
@@ -1030,11 +1057,11 @@ function memberPropertyWriteIndex(text: string, receiver: string, prop: string):
   // Identifier start boundary — not `\b`, which fails before `$`-prefixed
   // names (`$req.body =` has no word boundary before `$`). Include compound
   // assignments (`+=`, `||=`, …) and updates (`req.body++` / `++req.body`).
-  const memberAccess = `(\\.${escapedProp}|\\[['"]${escapedProp}['"]\\])`;
-  const member = `(?<![A-Za-z0-9_$])${escapedRecv}\\s*${memberAccess}`;
-  const assignRe = new RegExp(`${member}\\s*${ASSIGN_OP}`);
+  const memberAccess = String.raw`(\.${escapedProp}|\[['"]${escapedProp}['"]\])`;
+  const member = String.raw`(?<![A-Za-z0-9_$])${escapedRecv}\s*${memberAccess}`;
+  const assignRe = new RegExp(String.raw`${member}\s*${ASSIGN_OP}`);
   const updateRe = new RegExp(
-    String.raw`(?:\+\+|--)\s*` + member + String.raw`|` + member + String.raw`\s*(?:\+\+|--)`,
+    String.raw`(?:\+\+|--)\s*` + member + '|' + member + String.raw`\s*(?:\+\+|--)`,
   );
   // Destructuring target: `({body: req.body} = …)` writes `req.body` but the
   // member is followed by `}` / `,`, not `=`.

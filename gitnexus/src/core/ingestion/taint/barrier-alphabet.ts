@@ -34,27 +34,39 @@ export function expandCharClassBody(body: string): string | undefined {
   if (!body || body.startsWith('^')) return undefined;
   const chars = new Set<string>();
   for (let i = 0; i < body.length; ) {
-    if (body[i] === '\\') return undefined; // refuse all escapes in the class
-    // ClassAtom - ClassAtom when both ends are present (trailing/lone `-` is literal).
-    if (i + 2 < body.length && body[i + 1] === '-') {
-      if (body[i + 2] === '\\') return undefined;
-      const from = body.codePointAt(i)!;
-      const to = body.codePointAt(i + 2)!;
-      if (to < from) return undefined;
-      // Refuse non-BMP endpoints and huge spans (indexing DoS / multi-unit atoms).
-      if (from > 0xffff || to > 0xffff) return undefined;
-      if (to - from + 1 > MAX_CHAR_CLASS_RANGE) return undefined;
-      for (let c = from; c <= to; c++) chars.add(String.fromCodePoint(c));
-      if (chars.size > MAX_CHAR_CLASS_SIZE) return undefined;
-      i += 3;
-      continue;
-    }
-    chars.add(body[i]);
-    if (chars.size > MAX_CHAR_CLASS_SIZE) return undefined;
-    i += 1;
+    const consumed = addClassAtom(body, i, chars);
+    if (consumed === 0 || chars.size > MAX_CHAR_CLASS_SIZE) return undefined;
+    i += consumed;
   }
   if (chars.size === 0) return undefined;
   return [...chars].sort((a, b) => a.localeCompare(b)).join('');
+}
+
+/**
+ * Add the class atom at `body[i]`, or the range it starts, to `chars`.
+ * Returns how many characters of `body` it consumed; 0 refuses the class.
+ */
+function addClassAtom(body: string, i: number, chars: Set<string>): number {
+  if (body[i] === '\\') return 0; // refuse all escapes in the class
+  // ClassAtom - ClassAtom when both ends are present (trailing/lone `-` is literal).
+  if (i + 2 < body.length && body[i + 1] === '-') {
+    return addClassRange(body, i, chars) ? 3 : 0;
+  }
+  chars.add(body[i]);
+  return 1;
+}
+
+/** Add the range `body[i]-body[i + 2]` to `chars`; false refuses the class. */
+function addClassRange(body: string, i: number, chars: Set<string>): boolean {
+  if (body[i + 2] === '\\') return false;
+  const from = body.codePointAt(i)!;
+  const to = body.codePointAt(i + 2)!;
+  if (to < from) return false;
+  // Refuse non-BMP endpoints and huge spans (indexing DoS / multi-unit atoms).
+  if (from > 0xffff || to > 0xffff) return false;
+  if (to - from + 1 > MAX_CHAR_CLASS_RANGE) return false;
+  for (let c = from; c <= to; c++) chars.add(String.fromCodePoint(c));
+  return true;
 }
 
 /**

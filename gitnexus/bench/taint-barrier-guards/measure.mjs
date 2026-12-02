@@ -42,9 +42,9 @@ const SPEC = {
 
 function corpus(kind, n) {
   const parts = [
-    `function isValidHostName(h: string) { return /^[a-z0-9.-]+(?![\\s\\S])/i.test(h); }`,
+    String.raw`function isValidHostName(h: string) { return /^[a-z0-9.-]+(?![\s\S])/i.test(h); }`,
     // Value-vouching key check (not proto-only — those are excluded from barriers).
-    `function isValidKey(key: string) { return /^[a-z0-9._-]+(?![\\s\\S])/i.test(key); }`,
+    String.raw`function isValidKey(key: string) { return /^[a-z0-9._-]+(?![\s\S])/i.test(key); }`,
   ];
   for (let i = 0; i < n; i++) {
     if (kind === 'guarded') {
