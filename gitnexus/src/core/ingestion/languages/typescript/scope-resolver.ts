@@ -38,7 +38,7 @@ import { canonicalizeEcmaWorkspaceBindings } from './canonicalize-bindings.js';
 import { tsQualifiedTypeLookupSpelling } from './interpret.js';
 import { simpleKey } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { typescriptProvider } from '../typescript.js';
+import { typescriptProvider, javascriptProvider } from '../typescript.js';
 import {
   ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
   bindModuleFormatExports,
@@ -59,6 +59,7 @@ import {
   loadNuxtAutoImports,
   type NuxtAutoImportConfig,
 } from './nuxt-auto-imports.js';
+import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js';
 
 /** Shape the orchestrator threads in via `RunScopeResolutionInput.resolutionConfig`. */
 interface TypescriptResolutionConfig {
@@ -153,6 +154,25 @@ const typescriptScopeResolver: ScopeResolver = {
 
   resolveImportTarget: makeTsResolveImportTarget(),
   moduleExports: typescriptModuleExports,
+
+  /**
+   * Expand the scope-resolution file universe with JavaScript files
+   * imported from TypeScript files (and transitively from those), so
+   * TS → JS imports resolve to IMPORTS/CALLS edges instead of staying
+   * unresolved (#4252). Mixed TS/JS codebases (`allowJs`, gradual
+   * migrations, TS apps consuming untyped JS utilities) import across
+   * the boundary constantly, but the phase partitions files by
+   * language, so without this hook the TS pass never sees the `.js`
+   * target. Mirrors Vue's `.vue` → TS/JS closure.
+   */
+  collectScopeContextPaths: (options) =>
+    collectJsFamilyScopeContextPaths({
+      resolveImportTarget: typescriptScopeResolver.resolveImportTarget,
+      provider: typescriptProvider,
+      siblingProvider: javascriptProvider,
+      siblingLanguage: SupportedLanguages.JavaScript,
+      ...options,
+    }),
 
   // Threaded into `resolveImportTarget` so tsconfig path aliases
   // (`@/services/user`, `~/x`, ...) resolve through the same standard

@@ -1014,6 +1014,23 @@ export type ClassBindingLookup = IndexedNameLookupOptions & {
   readonly qualifiedTypeSpellings?: boolean;
 };
 
+/** Filter a workspace name before testing uniqueness; explicit bindings use the full index. */
+export function qualifiedNameFallbackIds(
+  name: string,
+  fromScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): readonly string[] {
+  const ids = scopes.qualifiedNames.get(name);
+  const files = scopes.nameFallbackFiles;
+  if (files === undefined || ids.length === 0) return ids;
+  const caller = scopes.scopeTree.getScope(fromScope)?.filePath;
+  if (caller === undefined || !files.has(caller)) return [];
+  return ids.filter((id) => {
+    const def = scopes.defs.get(id);
+    return def !== undefined && files.has(def.filePath);
+  });
+}
+
 export function findClassBindingInScope(
   startScope: ScopeId,
   receiverName: string,
@@ -1142,7 +1159,7 @@ export function findClassBindingInScope(
   // Constructor-form free calls opt out — a unique type name is a guess,
   // not proof the type is in scope (see `ClassBindingLookup`).
   if (lookup?.uniqueQualifiedNameFallback !== false) {
-    const qnames = scopes.qualifiedNames.get(receiverName);
+    const qnames = qualifiedNameFallbackIds(receiverName, startScope, scopes);
     if (qnames.length === 1) {
       const def = scopes.defs.get(qnames[0]!);
       if (
@@ -1160,7 +1177,7 @@ export function findClassBindingInScope(
     if (receiverName.includes('.')) {
       const simple = receiverName.slice(receiverName.lastIndexOf('.') + 1);
       if (simple.length > 0 && simple !== receiverName) {
-        const simpleIds = scopes.qualifiedNames.get(simple);
+        const simpleIds = qualifiedNameFallbackIds(simple, startScope, scopes);
         if (simpleIds.length === 1) {
           const def = scopes.defs.get(simpleIds[0]!);
           if (
@@ -1892,7 +1909,7 @@ export function resolveAmbiguousInheritanceBaseViaImports(
   // class qualifiedName IS the simple name (C++, C#, etc.) this is the full
   // candidate set. A single candidate is not "ambiguous" — leave it to the
   // existing single-match fast path (this fallback shouldn't have been called).
-  const candidateIds = scopes.qualifiedNames.get(baseName);
+  const candidateIds = qualifiedNameFallbackIds(baseName, startScope, scopes);
   if (candidateIds.length < 2) return undefined;
   const candidates: SymbolDefinition[] = [];
   for (const id of candidateIds) {
