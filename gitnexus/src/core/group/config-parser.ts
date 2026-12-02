@@ -185,6 +185,18 @@ export async function groupFileMissing(groupDir: string, fileName: string): Prom
   return !(await groupPathBlocked(fsp, path, groupDir));
 }
 
+/**
+ * Whether `fileName`, a file group sync writes, is absent because the group at
+ * `groupDir` was never synced: it is missing on intact storage and so is the
+ * bridge's `meta.json`. A sync writes that metadata only after the registry and
+ * the bridge, so with it present a missing file was lost, not never written.
+ */
+export async function groupNeverSynced(groupDir: string, fileName: string): Promise<boolean> {
+  return (
+    (await groupFileMissing(groupDir, fileName)) && (await groupFileMissing(groupDir, 'meta.json'))
+  );
+}
+
 export async function loadGroupConfig(groupDir: string): Promise<GroupConfig> {
   const fsp = await import('node:fs/promises');
   const path = await import('node:path');

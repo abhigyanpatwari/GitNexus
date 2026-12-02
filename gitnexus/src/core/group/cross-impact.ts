@@ -17,7 +17,7 @@ import type {
   OutOfScopeLink,
 } from './types.js';
 import type { GroupRepoHandle, GroupToolPort } from './service.js';
-import { GroupNotFoundError, groupFileMissing, loadGroupConfig } from './config-parser.js';
+import { GroupNotFoundError, groupNeverSynced, loadGroupConfig } from './config-parser.js';
 import { reportCaughtFault, reportFault } from '../fault-class.js';
 import {
   fileMatchesServicePrefix,
@@ -517,7 +517,7 @@ export async function ensureBridgeReady(
     // A group that was never synced has no bridge yet; group_sync creates it.
     const neverSynced =
       (e as NodeJS.ErrnoException).code === 'ENOENT' &&
-      (await groupFileMissing(groupDir, 'bridge.lbug'));
+      (await groupNeverSynced(groupDir, 'bridge.lbug'));
     reportFault(neverSynced ? 'client' : 'server');
     return {
       error: `No bridge.lbug in this group directory. Run gitnexus group sync (schema ${BRIDGE_SCHEMA_VERSION}).`,

@@ -18,6 +18,7 @@ import { Client } from '@modelcontextprotocol/sdk/client/index.js';
 import { InMemoryTransport } from '@modelcontextprotocol/sdk/inMemory.js';
 import { CallToolResultSchema } from '@modelcontextprotocol/sdk/types.js';
 import { createMCPServer, MCP_FAULT_META_KEY } from '../../src/mcp/server.js';
+import { BRIDGE_SCHEMA_VERSION } from '../../src/core/group/bridge-schema.js';
 
 // Fails the next read of a group.yaml with an injected error code, so each code
 // is checked where it is born whatever this platform's filesystem would report.
@@ -566,6 +567,30 @@ describe('group service fault classes', () => {
           error: expect.stringMatching(/^No (contracts\.json|bridge\.lbug)/),
         });
         expect(fault).toBe('client');
+      },
+    );
+
+    // A sync writes meta.json after contracts.json and bridge.lbug, so with it
+    // present a missing one was lost rather than never written.
+    it.each(syncedFiles)(
+      'a missing %s next to the metadata of a past sync is a server fault',
+      async (_file, read) => {
+        const { result, fault } = await faultOfGroupCall(
+          (dir) =>
+            fs.writeFile(
+              path.join(dir, 'meta.json'),
+              JSON.stringify({
+                version: BRIDGE_SCHEMA_VERSION,
+                generatedAt: '2026-01-01T00:00:00.000Z',
+                missingRepos: [],
+              }),
+            ),
+          read,
+        );
+        expect(result).toMatchObject({
+          error: expect.stringMatching(/^No (contracts\.json|bridge\.lbug)/),
+        });
+        expect(fault).toBe('server');
       },
     );
 
