@@ -1759,6 +1759,47 @@ Key"] = function helper(key: string) {
     expect(cfg?.barrierAlphabet).toBe(expandCharClassBody('a-z0-9.-'));
   });
 
+  it.each([
+    ['const arrow', `const isValidHostName = (h: string) => /^[a-z0-9.-]+(?![\\s\\S])/i.test(h);`],
+    [
+      'const function expression',
+      `const isValidHostName = function (h: string) { return /^[a-z0-9.-]+(?![\\s\\S])/i.test(h); };`,
+    ],
+    [
+      'multiline const arrow',
+      `const isValidHostName =\n      (h: string) => /^[a-z0-9.-]+(?![\\s\\S])/i.test(h);`,
+    ],
+  ])('barriers a nested %s validator for callers in the same function', (_label, decl) => {
+    const { flows } = analyze(`
+      function f(req: any) {
+        ${decl}
+        if (!isValidHostName(req.body)) return;
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings).toHaveLength(0);
+    expect(flows.kills).toHaveLength(1);
+  });
+
+  it('does not let a non-function const shadow borrow a later top-level alphabet', () => {
+    // `const isValidHostName = v` must not make the file-scope function's
+    // alphabet visible inside outer (boundFunction requires a nestled init).
+    const { flows } = analyze(
+      `
+      function outer(v: any, req: any) {
+        const isValidHostName = v;
+        if (!isValidHostName(req.body)) return;
+        exec(req.body);
+      }
+      ${HOST_VALIDATOR}
+    `,
+      0,
+      { omitHostValidator: true },
+    );
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
   it('set-value: .filter(protoKey) does not suppress command-injection findings', () => {
     // Kind contract: rejecting __proto__ must not kind-blind kill shell taint.
     const code = `

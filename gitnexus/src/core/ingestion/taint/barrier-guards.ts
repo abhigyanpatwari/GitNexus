@@ -221,23 +221,74 @@ function declaredFunction(
 }
 
 /**
+ * True when `child`'s start lies inside `parent`'s source span (nested arrow /
+ * function expression inside the binder's enclosing CFG).
+ */
+function cfgNestledIn(parent: FunctionCfg, child: FunctionCfg): boolean {
+  if (child.functionStartLine < parent.functionStartLine) return false;
+  if (
+    child.functionStartLine === parent.functionStartLine &&
+    child.functionStartColumn < parent.functionStartColumn
+  ) {
+    return false;
+  }
+  return child.functionStartLine <= parent.functionEndLine;
+}
+
+/**
+ * The function a `const/let/var name = <fn>` binding initializes: the unique
+ * same-named CFG nested in the binder's enclosing function and starting after
+ * the binding name (`const isValidHostName = h => …`). A same-named top-level
+ * `function` later in the file is not nestled and must not match (shadow
+ * `const isValidHostName = v` must not borrow that alphabet).
+ */
+function boundFunction(
+  functions: readonly FunctionCfg[],
+  binding: BindingEntry,
+  parent: FunctionCfg,
+): FunctionCfg | undefined {
+  let found: FunctionCfg | undefined;
+  for (const f of functions) {
+    if (!cfgNestledIn(parent, f)) continue;
+    const after =
+      f.functionStartLine > binding.declLine ||
+      (f.functionStartLine === binding.declLine && f.functionStartColumn > binding.declColumn);
+    if (!after) continue;
+    if (found) return undefined; // two initializers — under-kill
+    found = f;
+  }
+  return found;
+}
+
+/**
  * Where a bare call reaches validator `v`. CFGs carry no lexical-scope links,
  * so this is decided file-wide. With no in-function binding of the name, `v`
- * is file scope when it is the only function so named. With exactly one, a
- * nested `function` declaring `v` itself, only calls in that function reach
- * it. Any other binding (param, local, catch, class, a second declaration)
- * may shadow `v` on some call path: undefined.
- * ponytail: scope-blind, so a same-named binding in an unrelated function also
+ * is file scope when it is the only function so named. With exactly one binder:
+ * a nested `function` declaring `v`, or a `const`/`let`/`var` whose initializer
+ * is `v` (harvested alphabet arrows / function expressions), only calls in the
+ * binder's enclosing function reach it. Any other binding (param, catch, class,
+ * a second declaration) may shadow `v` on some call path: undefined.
+ * Note: scope-blind, so a same-named binding in an unrelated function also
  * drops `v` (under-kill); a span-based scope walk would keep it.
  */
-function bareCallReach(v: FunctionCfg, d: NameDeclarations): { scope?: string } | undefined {
+function bareCallReach(
+  v: FunctionCfg,
+  d: NameDeclarations,
+  localCfgs: readonly FunctionCfg[],
+): { scope?: string } | undefined {
   if (d.binders.length === 0) return d.functions.length === 1 ? {} : undefined;
   if (d.binders.length > 1) return undefined;
   const [{ binding, scope }] = d.binders;
-  if (binding.kind !== 'function' || declaredFunction(d.functions, binding) !== v) {
-    return undefined;
+  if (binding.kind === 'function') {
+    if (declaredFunction(d.functions, binding) !== v) return undefined;
+    return { scope };
   }
-  return { scope };
+  if (binding.kind === 'const' || binding.kind === 'let' || binding.kind === 'var') {
+    const parent = localCfgs.find((c) => cfgAnchor(c) === scope);
+    if (!parent || boundFunction(d.functions, binding, parent) !== v) return undefined;
+    return { scope };
+  }
+  return undefined;
 }
 
 /** Same-file validators, each scoped to where a bare call reaches it. */
@@ -262,7 +313,7 @@ function localBarrierValidators(
   const out: BarrierValidator[] = [];
   for (const v of found) {
     const d = decls.get(v.name);
-    const reach = d && bareCallReach(v.cfg, d);
+    const reach = d && bareCallReach(v.cfg, d, localCfgs);
     if (reach) out.push({ name: v.name, filePath, alphabet: v.alphabet, ...reach });
   }
   return out;
@@ -288,13 +339,19 @@ export function resolveValidatorAlphabet(
     const hits = validators.filter((v) => v.filePath === cfg.filePath && v.name === callee);
     return hits.length === 1 ? hits[0].alphabet : undefined;
   }
-  if (calleeNameShadowed(cfg, callee)) return undefined;
   const scope = cfgAnchor(cfg);
+  // Nested `const/let/var name = <validator>` (and nested `function name`) are
+  // scoped to this CFG. Prefer them before the shadow check: a const binder is
+  // otherwise treated as always-shadowing and would hide its own alphabet.
+  const scoped = validators.filter(
+    (v) => v.filePath === cfg.filePath && v.name === callee && v.scope === scope,
+  );
+  if (scoped.length === 1) return scoped[0].alphabet;
+  if (scoped.length > 1) return undefined;
+  // File-scope / imported names: a local param/const/let/var hides them.
+  if (calleeNameShadowed(cfg, callee)) return undefined;
   const hits = validators.filter(
-    (v) =>
-      v.filePath === cfg.filePath &&
-      v.name === callee &&
-      (v.scope === undefined || v.scope === scope),
+    (v) => v.filePath === cfg.filePath && v.name === callee && v.scope === undefined,
   );
   return hits.length === 1 ? hits[0].alphabet : undefined;
 }
