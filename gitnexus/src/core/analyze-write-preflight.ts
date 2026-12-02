@@ -310,6 +310,7 @@ export interface EvaluateAnalyzeWriteNeedInput {
    * Gates that require native DB, parser provenance, analyzer identity, or
    * git working-tree hashing. Omit (or leave fields `undefined`) on the CLI
    * preflight so unknown cases return `'unknown'` instead of probing early.
+   * A gate known to be `true` still decides the write.
    */
   expensiveGates?: ExpensiveAnalyzeGates;
 }
@@ -323,10 +324,10 @@ export type WriteNeedVerdict =
  * Shared pre-pipeline "needs a write" evaluator used by both `cli/analyze.ts`
  * and `core/run-analyze.ts`.
  *
- * Returns `{ needsWrite: true, reasons }` whenever any cheaply-known rebuild or
- * write gate fires; `{ needsWrite: 'unknown' }` if cheap gates pass and any
- * expensive gate is omitted/`undefined`; or `{ needsWrite: false }` when all
- * gates are evaluated and satisfied.
+ * Returns `{ needsWrite: true, reasons }` whenever any known rebuild or write
+ * gate fires, cheap or expensive; `{ needsWrite: 'unknown' }` if none fires
+ * and any expensive gate is omitted/`undefined`; or `{ needsWrite: false }`
+ * when all gates are evaluated and satisfied.
  */
 export function evaluateAnalyzeWriteNeed(input: EvaluateAnalyzeWriteNeedInput): WriteNeedVerdict {
   const { existingMeta } = input;
@@ -471,8 +472,18 @@ function environmentReasons(
   return reasons;
 }
 
-/** Reasons from the costly gates, or `undefined` while any of them is unknown. */
+/**
+ * Reasons from the costly gates known to fire, or `undefined` when none fires
+ * while any of them is unknown.
+ */
 function expensiveGateReasons(expensive: ExpensiveAnalyzeGates | undefined): string[] | undefined {
+  const reasons: string[] = [];
+  if (expensive?.parserIdentityMismatch) reasons.push('parser-identity');
+  if (expensive?.runnerIdentityMismatch) reasons.push('runner-identity');
+  if (expensive?.ftsModeChanged) reasons.push('fts-mode-changed');
+  if (expensive?.storageCompactionNeeded) reasons.push('storage-compaction');
+  if (expensive?.workingTreeNeedsWrite) reasons.push('working-tree-dirty');
+  if (reasons.length > 0) return reasons;
   if (
     expensive?.parserIdentityMismatch === undefined ||
     expensive.runnerIdentityMismatch === undefined ||
@@ -482,11 +493,5 @@ function expensiveGateReasons(expensive: ExpensiveAnalyzeGates | undefined): str
   ) {
     return undefined;
   }
-  const reasons: string[] = [];
-  if (expensive.parserIdentityMismatch) reasons.push('parser-identity');
-  if (expensive.runnerIdentityMismatch) reasons.push('runner-identity');
-  if (expensive.ftsModeChanged) reasons.push('fts-mode-changed');
-  if (expensive.storageCompactionNeeded) reasons.push('storage-compaction');
-  if (expensive.workingTreeNeedsWrite) reasons.push('working-tree-dirty');
   return reasons;
 }

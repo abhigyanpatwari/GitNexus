@@ -177,13 +177,14 @@ describe('shouldSkipWritablePreflight', () => {
 });
 
 const tempRoots: string[] = [];
-const cleanupActions: Array<() => void> = [];
+const cleanupActions: Array<() => void | Promise<void>> = [];
 
 afterEach(async () => {
   while (cleanupActions.length > 0) {
     const fn = cleanupActions.pop();
     try {
-      fn?.();
+      // Restore permissions before the roots below are removed.
+      await fn?.();
     } catch {
       /* best-effort */
     }
@@ -229,9 +230,7 @@ async function makeReadOnly(target: string): Promise<void> {
     });
   } else {
     await fs.chmod(target, 0o555);
-    cleanupActions.push(() => {
-      void fs.chmod(target, 0o755).catch(() => undefined);
-    });
+    cleanupActions.push(() => fs.chmod(target, 0o755));
   }
 }
 
@@ -432,7 +431,7 @@ describe('evaluateAnalyzeWriteNeed reasons', () => {
     expect(verdict).toMatchObject({ needsWrite: true, reasons: expect.arrayContaining([reason]) });
   });
 
-  it('decides on the costly gates only once all of them are known', () => {
+  it('reports a known costly mismatch, and rules a write out only once every costly gate is known', () => {
     const ask = (expensiveGates: Record<string, boolean | undefined>) =>
       evaluateAnalyzeWriteNeed({
         existingMeta: upToDateMeta(),
@@ -454,6 +453,10 @@ describe('evaluateAnalyzeWriteNeed reasons', () => {
       needsWrite: true,
       reasons: ['parser-identity', 'fts-mode-changed'],
     });
+    // A known mismatch already decides the write; an unknown gate cannot undo it.
+    expect(
+      ask({ ...known, parserIdentityMismatch: true, workingTreeNeedsWrite: undefined }),
+    ).toMatchObject({ needsWrite: true, reasons: ['parser-identity'] });
   });
 });
 

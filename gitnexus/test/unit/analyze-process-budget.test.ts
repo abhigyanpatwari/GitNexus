@@ -140,9 +140,11 @@ describe('analyzeCommand process-detection budget (#3313)', () => {
   it('hands the writable preflight the budget resolved from the flags', async () => {
     const { analyzeCommand } = await import('../../src/cli/analyze.js');
     const { preflightAnalyzeStorage } = await import('../../src/core/analyze-write-preflight.js');
-    const { resolveProcessDetectionBudget } =
+    const { PROCESS_DETECTION_ENV, resolveProcessDetectionBudget } =
       await import('../../src/core/ingestion/process-detection-budget.js');
     runFullAnalysisMock.mockResolvedValue(upToDate);
+    // The CLI also reads these from process.env; an inherited value would move the budget.
+    for (const name of Object.values(PROCESS_DETECTION_ENV)) vi.stubEnv(name, undefined);
 
     await analyzeCommand(undefined, { maxProcessTraceDepth: '4' });
 
