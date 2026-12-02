@@ -31,7 +31,13 @@ import {
   REPO_SCOPED_TOOLS,
 } from './tools.js';
 import { installGlobalStdoutSentinel } from './stdio-context.js';
-import { createFaultScope, faultOf, markFault } from '../core/fault-class.js';
+import {
+  createFaultScope,
+  faultOf,
+  markFault,
+  type FaultClass,
+  type FaultScope,
+} from '../core/fault-class.js';
 import type { LocalBackend, McpToolCallContext } from './local/local-backend.js';
 import { getResourceDefinitions, getResourceTemplates, readResource } from './resources.js';
 import {
@@ -79,6 +85,44 @@ function hasToolError(value: unknown): boolean {
     'error' in value &&
     (value as { error?: unknown }).error !== undefined
   );
+}
+
+/**
+ * `shapeImpactForAgent`, with the class of a budget it cannot meet: the
+ * caller's only when the call set `maxTokens`; the
+ * GITNEXUS_MCP_DEFAULT_MAX_TOKENS default is the operator's.
+ */
+function shapeImpactWithFault<T>(
+  result: T,
+  maxTokens: number | undefined,
+  reservedBytes: number,
+  args: Record<string, unknown> | undefined,
+): T {
+  try {
+    return shapeImpactForAgent(result, maxTokens, reservedBytes);
+  } catch (error) {
+    if (error instanceof ImpactBudgetExceededError) {
+      markFault(error, args?.maxTokens !== undefined ? 'client' : 'server');
+    }
+    throw error;
+  }
+}
+
+/**
+ * The `_meta` of a returned result: a returned error is the caller's unless
+ * the tool reported a server fault, and a result without one has no `_meta`.
+ */
+function returnedFaultMeta(
+  result: unknown,
+  scope: FaultScope,
+): { _meta?: Record<string, FaultClass> } {
+  if (!hasToolError(result)) return {};
+  return { _meta: { [MCP_FAULT_META_KEY]: scope.fault() === 'server' ? 'server' : 'client' } };
+}
+
+/** The `_meta` of a thrown error: its class, or server for an unclassified one. */
+function thrownFaultMeta(error: unknown): Record<string, FaultClass> {
+  return { [MCP_FAULT_META_KEY]: faultOf(error) ?? 'server' };
 }
 
 /**
@@ -390,19 +434,9 @@ export function createMCPServer(
       );
       // Trim whole impact records to the budget so the JSON stays valid; the
       // byte cap below remains the backstop for everything else.
-      let result = rawResult;
-      if (isImpact) {
-        try {
-          result = shapeImpactForAgent(rawResult, maxTokens, Buffer.byteLength(hint, 'utf8'));
-        } catch (error) {
-          // The budget is the caller's only when the call set maxTokens; the
-          // GITNEXUS_MCP_DEFAULT_MAX_TOKENS default is the operator's.
-          if (error instanceof ImpactBudgetExceededError) {
-            markFault(error, typedArgs?.maxTokens !== undefined ? 'client' : 'server');
-          }
-          throw error;
-        }
-      }
+      const result = isImpact
+        ? shapeImpactWithFault(rawResult, maxTokens, Buffer.byteLength(hint, 'utf8'), typedArgs)
+        : rawResult;
       const resultText =
         name === 'query' && result !== null && typeof result === 'object' && !Array.isArray(result)
           ? JSON.stringify({ ...result, next: hint })
@@ -415,14 +449,7 @@ export function createMCPServer(
             text: applyMcpMaxTokens(resultText, maxTokens),
           },
         ],
-        // A returned error is the caller's unless the tool reported a server fault.
-        ...(hasToolError(rawResult)
-          ? {
-              _meta: {
-                [MCP_FAULT_META_KEY]: faultScope.fault() === 'server' ? 'server' : 'client',
-              },
-            }
-          : {}),
+        ...returnedFaultMeta(rawResult, faultScope),
       };
     } catch (error) {
       return {
@@ -436,8 +463,7 @@ export function createMCPServer(
           },
         ],
         isError: true,
-        // A thrown error carries its class; an unclassified one is unexpected.
-        _meta: { [MCP_FAULT_META_KEY]: faultOf(error) ?? 'server' },
+        _meta: thrownFaultMeta(error),
       };
     }
   });
