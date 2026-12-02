@@ -478,6 +478,23 @@ describe('evaluateAnalyzeWriteNeed reasons', () => {
     expect(verdict).toMatchObject({ needsWrite: true, reasons: expect.arrayContaining([reason]) });
   });
 
+  it('counts a published checkpoint as a write until the run resumes it', () => {
+    const ask = (resumesEmbeddingCheckpoint?: boolean) =>
+      evaluateAnalyzeWriteNeed({
+        existingMeta: upToDateMeta({ embeddingCheckpoint: { recovery: undefined } }),
+        currentCommit: 'abc123',
+        storagePath: '',
+        options: { graphPublication: 'auto' },
+        resumesEmbeddingCheckpoint,
+      });
+    const written = { needsWrite: true, reasons: ['embedding-checkpoint'] };
+    // Before the lock nobody knows yet; either way the run or the embedding phase writes.
+    expect(ask()).toMatchObject(written);
+    expect(ask(false)).toMatchObject(written);
+    // A resumed checkpoint is the embedding phase's, not a reason to skip the up-to-date return.
+    expect(ask(true)).toEqual({ needsWrite: 'unknown' });
+  });
+
   it('compares a run that keeps the existing PDG layer with that layer, as the locked run does', () => {
     const ask = (
       pdg: ReturnType<typeof resolvePdgConfig>,

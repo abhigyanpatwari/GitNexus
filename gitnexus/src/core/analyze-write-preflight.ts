@@ -326,7 +326,9 @@ export interface EvaluateAnalyzeWriteNeedInput {
   /**
    * Whether this run resumes the index's embedding checkpoint, as decided
    * under the lock. A published run hands only a resumed checkpoint to the
-   * embedding phase. Leave `undefined` before that decision.
+   * embedding phase. Leave `undefined` before that decision: a pending
+   * checkpoint then counts as a write, since the run clears it or the
+   * embedding phase records the resumed work.
    */
   resumesEmbeddingCheckpoint?: boolean;
   /**
@@ -398,7 +400,7 @@ function runStateReasons(
   if (existingMeta.lastCommit !== currentCommit) reasons.push('commit-mismatch');
   const checkpoint = existingMeta.embeddingCheckpoint;
   const handedOn =
-    options.graphPublication && resumesEmbeddingCheckpoint !== false && !checkpoint?.recovery;
+    options.graphPublication && resumesEmbeddingCheckpoint === true && !checkpoint?.recovery;
   if (checkpoint && !handedOn) reasons.push('embedding-checkpoint');
   return reasons;
 }

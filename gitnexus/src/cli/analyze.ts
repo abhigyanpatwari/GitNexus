@@ -1273,6 +1273,8 @@ const analyzeCommandImpl = async (
   // Resolved once: the preflight must compare the index against the budget
   // this run will use, not the default.
   const processDetectionBudget = resolveProcessDetectionBudget(processDetectionFromFlags);
+  // The run's publication mode; the preflight judges the index under the same one.
+  const graphPublication = 'auto' as const;
 
   // Preflight storage writability before heap respawn, globbing, and pipeline
   // work. A run that may not write skips the probe: on Linux and Windows the
@@ -1299,6 +1301,7 @@ const analyzeCommandImpl = async (
             repairFts: options.repairFts,
             useParseCache: options.parseCache !== false,
             dropEmbeddings: options.dropEmbeddings,
+            graphPublication,
             pdg: options.pdg,
             routeHookConfig: {
               routeFrameworkAliases: options.routeFrameworkAliases,
@@ -1822,7 +1825,7 @@ const analyzeCommandImpl = async (
     const skipAgentsMd = skipAll || options.skipAgentsMd;
     const skipSkills = skipAll || options.skipSkills;
     const runOptions = {
-      graphPublication: 'auto' as const,
+      graphPublication,
       resources,
       // The user's own --force only. --skills (skill generation needs a fresh
       // pipelineResult) and --no-parse-cache (bypassing parser output means
