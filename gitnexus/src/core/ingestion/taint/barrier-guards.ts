@@ -105,13 +105,28 @@ export function discoverBarrierValidators(
 ): readonly BarrierValidator[] {
   const byFile = new Map<string, FunctionCfg[]>();
   for (const cfg of cfgs) {
-    const file = byFile.get(cfg.filePath);
+    let filePath: string;
+    try {
+      filePath = cfg.filePath;
+    } catch {
+      // A CFG whose path cannot be read could shadow a validator in any file,
+      // so none is provably importable (under-kill) — and discovery goes on.
+      return [];
+    }
+    const file = byFile.get(filePath);
     if (file) file.push(cfg);
-    else byFile.set(cfg.filePath, [cfg]);
+    else byFile.set(filePath, [cfg]);
   }
-  return [...byFile].flatMap(([filePath, fileCfgs]) =>
-    localBarrierValidators(fileCfgs, filePath).filter((v) => v.scope === undefined),
-  );
+  return [...byFile].flatMap(([filePath, fileCfgs]) => fileScopeValidators(fileCfgs, filePath));
+}
+
+/** One file's file-scope validators; none when any of its CFGs cannot be read. */
+function fileScopeValidators(fileCfgs: FunctionCfg[], filePath: string): BarrierValidator[] {
+  try {
+    return localBarrierValidators(fileCfgs, filePath).filter((v) => v.scope === undefined);
+  } catch {
+    return [];
+  }
 }
 
 /**
@@ -760,13 +775,17 @@ export function resolveBarrierExclusions(
 
 /** True when `block` may execute before `sinkPoint` (line, then block index). */
 function blockMayPrecedeSink(
+  cfg: FunctionCfg,
   block: { index: number; endLine: number },
   sinkPoint: ProgramPoint,
 ): boolean {
   if (block.endLine < sinkPoint.line) return true;
   // Same-line distinct CFG blocks (e.g. `if (r) req.body = q; exec(req.body)`):
   // endLine alone is not ordered — use block index.
-  return block.endLine === sinkPoint.line && block.index < sinkPoint.blockIndex;
+  if (block.endLine === sinkPoint.line && block.index < sinkPoint.blockIndex) return true;
+  // A later block that reaches the sink — a loop body's tail runs before the
+  // next iteration's sink.
+  return blockReaches(cfg, block.index, sinkPoint.blockIndex);
 }
 
 /**
@@ -1196,19 +1215,26 @@ function positionInsideCallArgs(text: string, open: number, pos: number): boolea
 
 /** True when control can leave `blockIndex` and reach it again (loop body). */
 function blockCanReenter(cfg: FunctionCfg, blockIndex: number): boolean {
+  return blockReaches(cfg, blockIndex, blockIndex);
+}
+
+/** True when a path of one or more CFG edges leads from block `from` to block `to`. */
+function blockReaches(cfg: FunctionCfg, from: number, to: number): boolean {
   const seen = new Set<number>();
   const stack: number[] = [];
   for (const e of cfg.edges) {
-    if (e.from === blockIndex) stack.push(e.to);
+    if (e.from === from) stack.push(e.to);
   }
-  while (stack.length > 0) {
-    const n = stack.pop()!;
-    if (n === blockIndex) return true;
-    if (seen.has(n)) continue;
-    seen.add(n);
-    for (const e of cfg.edges) {
-      if (e.from === n) stack.push(e.to);
+  let n = stack.pop();
+  while (n !== undefined) {
+    if (n === to) return true;
+    if (!seen.has(n)) {
+      seen.add(n);
+      for (const e of cfg.edges) {
+        if (e.from === n) stack.push(e.to);
+      }
     }
+    n = stack.pop();
   }
   return false;
 }
@@ -1317,7 +1343,8 @@ export function subjectBindingAssignedOnValidatedPath(
       }
       continue;
     }
-    if (blockMayPrecedeSink(block, sinkPoint) && statementsDefineBinding(stmts, b)) return true;
+    if (statementsDefineBinding(stmts, b) && blockMayPrecedeSink(cfg, block, sinkPoint))
+      return true;
   }
   return false;
 }
@@ -1383,7 +1410,7 @@ export function memberPropertyAssignedOnValidatedPath(
       }
       continue;
     }
-    if (blockMayPrecedeSink(block, sinkPoint)) return true;
+    if (blockMayPrecedeSink(cfg, block, sinkPoint)) return true;
   }
   return false;
 }

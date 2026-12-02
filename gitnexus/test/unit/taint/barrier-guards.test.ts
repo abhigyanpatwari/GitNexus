@@ -27,6 +27,7 @@ import {
   validatedLabelForCondition,
 } from '../../../src/core/ingestion/taint/barrier-guards.js';
 import type { FunctionCfg } from '../../../src/core/ingestion/cfg/types.js';
+import { isEmitSafeCfg } from '../../../src/core/ingestion/cfg/emit.js';
 import { resolveTsTarget } from '../../../src/core/ingestion/languages/typescript/import-target.js';
 import type { ParsedImport } from 'gitnexus-shared';
 
@@ -402,6 +403,22 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
         while (again) {
           exec(req.body);
           req.body = req.query;
+        }
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it('does not suppress when a later loop-body block rewrites the member', () => {
+    // The write sits on a later line, in its own block, yet the next
+    // iteration's sink reads it.
+    const { flows } = analyze(`
+      function f(req: any, again: any, c: any) {
+        if (!isValidHostName(req.body)) return;
+        while (again) {
+          exec(req.body);
+          if (c) req.body = req.query;
         }
       }
     `);
@@ -1882,6 +1899,24 @@ describe('repo-wide validator discovery survives an unreadable CFG', () => {
     const readable = withFilePath(cfgsOf(HOST_VALIDATOR), 'good.ts');
     const found = discoverBarrierValidators([...unreadable, ...readable]);
     expect(found.map((v) => v.filePath)).toEqual(['good.ts']);
+  });
+
+  it('survives a path getter that throws after the emit-safety check', () => {
+    // run.ts filters with isEmitSafeCfg, then discovers validators outside the
+    // per-file try. An unreadable path could belong to any file, so no
+    // validator is importable (under-kill) — and scope resolution goes on.
+    let armed = false;
+    const [cfg] = cfgsOf(HOST_VALIDATOR);
+    const flaky = Object.defineProperty({ ...cfg }, 'filePath', {
+      get() {
+        if (armed) throw new Error('hostile getter');
+        return 'flaky.ts';
+      },
+    });
+    expect(isEmitSafeCfg(flaky)).toBe(true);
+    armed = true;
+    const readable = withFilePath(cfgsOf(HOST_VALIDATOR), 'good.ts');
+    expect(discoverBarrierValidators([...readable, flaky])).toEqual([]);
   });
 });
 
