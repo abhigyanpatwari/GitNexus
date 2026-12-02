@@ -25,7 +25,7 @@ From `gitnexus/`:
 | `npm run test:conformance:java` | javac comparisons and GitNexus product checks      | After building the CLI (JDK 21)       |
 | `npm run test:conformance:typescript` | TypeScript compiler comparisons and Node module checks | After building the CLI |
 | `npm run test:coverage`         | Full suite + v8 coverage with thresholds           | Checking coverage impact              |
-| `npm run test:parity`           | Scope-resolution parity for all migrated languages | After changing resolver or scope code |
+| `npm test -- test/integration/resolvers/c.test.ts` | One resolver integration suite (C shown; substitute the affected suite) | After building the CLI with resolver changes |
 | `npm run test:cross-platform`   | Platform-sensitive subset only                     | Debugging a Windows/macOS issue       |
 | `npm run test:watch`            | Vitest in watch mode                               | Active development                    |
 | `npm run test:dupes`            | Duplicate-test scan of lines changed vs `main`     | Before adding tests or benchmarks     |
@@ -82,7 +82,7 @@ Skip with `git commit --no-verify` (use sparingly).
 | `cli-e2e` | `skills-e2e.test.ts`                               | Sequential  | CLI process spawning requires serial execution      |
 | `default` | Everything else                                    | Parallel    | Fast execution for pure logic and parser tests      |
 
-When adding a new test that uses native LadybugDB (`@ladybugdb/core`), add it to the `lbug-db` project's explicit include list and the `default` project's exclude list.
+When adding a new test that uses native LadybugDB (`@ladybugdb/core`), add it once to `LBUG_DB_TESTS` in `gitnexus/vitest.config.ts`: the `lbug-db` project includes that list and the `default` project excludes it.
 
 ## Test categories
 
@@ -102,6 +102,19 @@ From a built `gitnexus/` checkout, run `npm run test:conformance:typescript` to 
 Adding a language: register its `ScopeResolver` in `scope-resolution/pipeline/registry.ts` (`SCOPE_RESOLVERS`) and add the resolver test file — no workflow or config edit needed.
 
 ## Cross-platform testing
+
+### Windows checkouts
+
+Git for Windows can report `Filename too long` when a deeply nested checkout
+contains the Java conformance fixtures. Use a shorter checkout path or enable
+`core.longpaths` for the checkout command without changing global Git settings.
+For example, from an existing checkout:
+
+```powershell
+git -c core.longpaths=true worktree add --detach C:/src/gitnexus-java HEAD
+```
+
+### CI coverage
 
 Release CI runs the platform-sensitive subset on Windows and macOS. PRs that select the CLI suite run sharded coverage on Ubuntu.
 
@@ -171,15 +184,19 @@ PRs compare the checked-out merge commit with its first parent. The `Select CI c
 | Shared package | CLI, web, Java and TypeScript conformance, and Chromium |
 | Eval | Locked pytest suite and workflow evidence preflight |
 | Docker server | Docker-server integration tests |
-| Documentation alone | CI status and CodeQL check names, without package coverage or scanner setup |
+| Documentation alone | CI status, CodeQL check names, SonarQube Cloud and Java static analysis |
 
-Code PRs also run formatting, lint, and the shared language-boundary check. Changes to root agent instructions and package configuration select the tests that read those files. Parser, ingestion, package and backend changes select additional ABI, Java or browser checks as applicable. Same-repository code PRs run SonarQube with coverage for the selected packages. The coverage merge enforces each package's thresholds. The `CI Gate` requires the selected jobs to succeed.
+Code PRs also run formatting, lint, and the shared language-boundary check. Changes to root agent instructions and package configuration select the tests that read those files. Parser, ingestion, package and backend changes select additional ABI, conformance or browser checks as applicable. SonarQube Cloud and the SpotBugs check for the Java conformance tools run on every PR, including forks. The `CI Gate` requires the selected jobs, the Java check, and Sonar's check on the PR head commit to succeed.
+
+At the end of testing, Vitest enforces each selected package's configured thresholds. On PRs that change at least 20 lines in eligible CLI and web sources, Actions also requires 80% of the changed executable lines and branch outcomes, counted together, to be covered by Vitest.
+
+The `lcov` PR artifact contains each selected package's `coverage/lcov.info`, even after a threshold failure when the reports are available. On PRs that run compiler conformance, `gitnexus/coverage/lcov.info` also includes those compiler runs. Use `gitnexus/coverage/vitest-lcov.info` for the CLI input to the 80% check on those PRs. Releases publish package reports in `coverage-reports`.
 
 Release CI starts when a maintainer requests an RC with `gh workflow run publish.yml --ref main` or pushes a stable `vX.Y.Z` tag. Publish runs the native Windows and macOS shards, packaged installs, containment tests, benchmarks, tool accuracy and the full execution audit. It also runs any PR suites missing for that commit. To reuse a check, Publish verifies a merged same-repository PR, the successful CI jobs, and the tree and parents of the merge revision GitHub recorded for the reusable workflow. A squash merge can qualify even though its commit SHA changed. A different base, a direct push without matching CI, or an unavailable lookup triggers fresh checks. Publish reruns a suite when its receipt is missing, has an unreadable expiry, or has less than 24 hours left. If a delayed release loses a receipt after planning, use **Re-run all jobs** to select fresh checks. **Re-run failed jobs** keeps the original plan.
 
 Paired benchmarks compare against the nearest earlier first-parent RC marker with a successful main Publish run that passed all seven benchmark jobs. Stable Docker images build after npm publication for the same commit.
 
-Reused package reports and eval receipts feed the same release audit as fresh results. After a manual RC run executes CI on `main`, the main-branch SonarQube scan reads both package reports from that run. The six legacy three-shard platform check names summarize the full native matrix on releases.
+Reused package reports and eval receipts feed the same release audit as fresh results. SonarQube Cloud automatically analyzes pushes to `main`. The six legacy three-shard platform check names summarize the full native matrix on releases.
 
 ### Complete execution, including platform and benchmark tests
 
