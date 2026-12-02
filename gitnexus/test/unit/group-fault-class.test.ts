@@ -594,6 +594,32 @@ describe('group service fault classes', () => {
       },
     );
 
+    // Any one file a sync writes shows a sync ran, so another one missing is lost.
+    it.each([
+      [
+        'bridge.lbug',
+        'contracts.json',
+        (_svc: GroupService, dir: string) => ensureBridgeReady(dir),
+      ],
+      [
+        'contracts.json',
+        'bridge.lbug',
+        (svc: GroupService) => svc.groupContracts({ name: 'test-group' }),
+      ],
+    ] as const)(
+      'a missing %s after a sync that wrote %s is a server fault',
+      async (_missing, written, read) => {
+        const { result, fault } = await faultOfGroupCall(
+          (dir) => fs.writeFile(path.join(dir, written), 'x'),
+          read,
+        );
+        expect(result).toMatchObject({
+          error: expect.stringMatching(/^No (contracts\.json|bridge\.lbug)/),
+        });
+        expect(fault).toBe('server');
+      },
+    );
+
     it.each([
       ['the group directory', (dir: string) => dir],
       ['the groups root', (dir: string) => path.dirname(dir)],

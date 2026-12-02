@@ -516,8 +516,7 @@ export async function ensureBridgeReady(
   } catch (e) {
     // A group that was never synced has no bridge yet; group_sync creates it.
     const neverSynced =
-      (e as NodeJS.ErrnoException).code === 'ENOENT' &&
-      (await groupNeverSynced(groupDir, 'bridge.lbug'));
+      (e as NodeJS.ErrnoException).code === 'ENOENT' && (await groupNeverSynced(groupDir));
     reportFault(neverSynced ? 'client' : 'server');
     return {
       error: `No bridge.lbug in this group directory. Run gitnexus group sync (schema ${BRIDGE_SCHEMA_VERSION}).`,

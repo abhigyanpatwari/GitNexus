@@ -305,7 +305,7 @@ async function loadContractRegistryResilient(
     // A group that was never synced has no registry yet; group_sync creates it.
     const missing = (e as NodeJS.ErrnoException).code === 'ENOENT';
     const callerFault =
-      (missing && (await groupNeverSynced(groupDir, 'contracts.json'))) ||
+      (missing && (await groupNeverSynced(groupDir))) ||
       groupNameTooLong(e, path.basename(groupDir));
     reportFault(callerFault ? 'client' : 'server');
     if (missing) {
