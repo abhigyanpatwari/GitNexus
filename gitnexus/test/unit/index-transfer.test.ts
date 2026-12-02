@@ -123,8 +123,10 @@ describe('validateManifestShape', () => {
       branch: 'main',
       remoteUrl: 'https://example.com/org/repo',
       graphSha256: 'b'.repeat(64),
+      contentRetentionSchemaVersion: CONTENT_RETENTION_SCHEMA_VERSION,
     });
     expect(validateManifestShape(manifest).format).toBe(INDEX_BUNDLE_FORMAT);
+    expect(manifest.contentRetentionSchemaVersion).toBe(CONTENT_RETENTION_SCHEMA_VERSION);
   });
 
   it('rejects wrong format and digests', () => {
