@@ -48,12 +48,14 @@ import {
   McpRepositoryPolicy,
   mcpRepositoryPolicyConfigured,
 } from './repository-policy.js';
-import { applyMcpMaxTokens, resolveMcpMaxTokens, withoutMcpBudgetArg } from './output-budget.js';
 import {
-  ImpactBudgetExceededError,
-  shapeImpactForAgent,
-  withImpactAgentDefaults,
-} from './impact-agent-output.js';
+  applyMcpMaxTokens,
+  McpBudgetExceededError,
+  resolveMcpMaxTokens,
+  withoutMcpBudgetArg,
+} from './output-budget.js';
+import { shapeImpactForAgent, withImpactAgentDefaults } from './impact-agent-output.js';
+import { fitListsToTokenBudget } from './response-list-budget.js';
 import { assertKnownMcpToolArguments, schemaSourceToolName } from './tool-arguments.js';
 import {
   applyMcpResponseFilter,
@@ -100,7 +102,7 @@ export function getNextStepHint(
       return `Use context({uid: "<id>"${repoParam}}) for a symbol's references and processes.${args?.include_content === true ? ` Source previews marked content_truncated are incomplete; use context({uid: "<id>", include_content: true${repoParam}}) or read_file with a bounded line range for more.` : ''}`;
 
     case 'context':
-      return `\n\n---\n**Next:** If planning changes, use impact({target: "${args?.name || '<name>'}", direction: "upstream"${repoParam}}) to check blast radius. To see execution flows, READ gitnexus://repo/${repoPath}/processes.`;
+      return `If planning changes, use impact({target: "${args?.name || '<name>'}", direction: "upstream"${repoParam}}) to check blast radius. To see execution flows, READ gitnexus://repo/${repoPath}/processes.`;
 
     case 'impact': {
       const depthOne =
@@ -369,13 +371,25 @@ export function createMCPServer(
         readOnly,
         rawResult,
       );
-      // Trim whole impact records to the budget so the JSON stays valid; the
-      // byte cap below remains the backstop for everything else.
-      const result = isImpact
-        ? shapeImpactForAgent(rawResult, maxTokens, Buffer.byteLength(hint, 'utf8'))
-        : rawResult;
+      // query and context carry the hint inside their JSON as "next", so the
+      // whole text item parses; other tools append it.
+      const nextInJson = name === 'query' || name === 'context';
+      // Trim whole records to the budget so the JSON stays valid; the byte cap
+      // below remains the backstop for plain-text and error results.
+      const hintBytes = Buffer.byteLength(
+        nextInJson ? `,"next":${JSON.stringify(hint)}` : hint,
+        'utf8',
+      );
+      let result: unknown = rawResult;
+      if (isImpact) {
+        result = shapeImpactForAgent(rawResult, maxTokens, hintBytes);
+      } else if (schemaSource === 'context') {
+        result = fitListsToTokenBudget('context', rawResult, maxTokens, hintBytes);
+      } else if (schemaSource === 'query') {
+        result = fitListsToTokenBudget('query', rawResult, maxTokens, hintBytes);
+      }
       const resultText =
-        name === 'query' && result !== null && typeof result === 'object' && !Array.isArray(result)
+        nextInJson && result !== null && typeof result === 'object' && !Array.isArray(result)
           ? JSON.stringify({ ...result, next: hint })
           : (typeof result === 'string' ? result : JSON.stringify(result)) + hint;
 
@@ -393,7 +407,7 @@ export function createMCPServer(
           {
             type: 'text',
             text:
-              error instanceof ImpactBudgetExceededError
+              error instanceof McpBudgetExceededError
                 ? error.toJSONText()
                 : applyMcpMaxTokens(formatMcpToolError(error), maxTokens),
           },
