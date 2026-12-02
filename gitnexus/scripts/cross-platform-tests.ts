@@ -323,7 +323,7 @@ const LBUG_NATIVE = [
   'test/unit/incremental-index-extension-dml-gate.test.ts',
   // MCP tool error fault class: tool calls against a real graph with engine
   // failures injected below the native pool, and a group bridge.lbug the
-  // native engine fails to open (plus real group.yaml reads, see FILESYSTEM).
+  // native engine fails to open, plus real group.yaml reads in the group test.
   'test/integration/mcp-tool-fault-class.test.ts',
   'test/unit/group-fault-class.test.ts',
 ];
