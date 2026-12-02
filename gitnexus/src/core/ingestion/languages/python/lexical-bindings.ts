@@ -567,14 +567,12 @@ export function applyPythonLexicalBindings(
             ? pythonSelfReturnClassName(node)
             : null;
         const selfWritten = match['@type-binding.type']?.text.trim() ?? '';
+        const selfAt =
+          futureAnnotations || isQuoted(selfWritten) ? undefined : mapRange(range(node));
         const selfClass =
           spelledSelf !== null &&
           env.parent !== undefined &&
-          namesTypingSelf(
-            env.parent,
-            selfWritten,
-            futureAnnotations || isQuoted(selfWritten) ? undefined : mapRange(range(node)),
-          )
+          namesTypingSelf(env.parent, selfWritten, selfAt)
             ? spelledSelf
             : null;
         if (selfClass !== null) {
