@@ -93,6 +93,8 @@ function analyze(
     extraCfgs?: readonly FunctionCfg[];
     repoProtoGuards?: readonly ProtoGuardRef[];
     repoValidators?: readonly BarrierValidator[];
+    /** Override the default command-injection mech (sanitizer refusal tests). */
+    mech?: SourceSinkSanitizerSpec;
     /** Skip auto-appending a resolved isValidHostName body. */
     omitHostValidator?: boolean;
   },
@@ -111,7 +113,8 @@ function analyze(
   expect(hasTaintSafeSites(cfg)).toBe(true);
   const defUse = computeReachingDefs(cfg);
   const imports = importsFor(source);
-  const matches = matchFunctionSites(cfg, MECH, buildTaintImportIndex(imports));
+  const mech = opts?.mech ?? MECH;
+  const matches = matchFunctionSites(cfg, mech, buildTaintImportIndex(imports));
   const repoProto =
     opts?.repoProtoGuards ?? (opts?.extraCfgs ? discoverProtoGuardRefs(opts.extraCfgs) : undefined);
   const repoValidators =
@@ -404,6 +407,19 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     expect(flows.findings.length).toBeGreaterThanOrEqual(1);
   });
 
+  it('still suppresses when a different property of the object is prefix-updated', () => {
+    // ++req.other must not count as rebinding `req` (bareBindingWriteIndex).
+    const { flows } = analyze(`
+      function f(req: any) {
+        if (!isValidHostName(req.body)) return;
+        ++req.other;
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings).toHaveLength(0);
+    expect(flows.kills.length).toBeGreaterThan(0);
+  });
+
   it('still suppresses when a different object writes the same property name', () => {
     // Fresh local `other` cannot alias `req` — documents binding-sensitive
     // write matching without encoding a same-object parameter alias FN.
@@ -520,6 +536,8 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
   it('does not suppress after a kind-partial sanitizer transform into the sink', () => {
     // escape neutralizes xss only; barrier must still refuse — validated
     // pre-escape value ≠ sink arg (sanitizer hop or args-narrow miss).
+    // Uses analyze() so HOST_VALIDATOR + validators are wired — otherwise
+    // there is no barrier to refuse and the assertion is vacuous.
     const mech: SourceSinkSanitizerSpec = {
       ...MECH,
       sanitizers: [{ name: 'escape', neutralizes: ['xss'], global: true }],
@@ -539,13 +557,9 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
       }
     `,
     ]) {
-      const cfgs = cfgsOf(code);
-      const cfg = cfgs[0];
-      expect(hasTaintSafeSites(cfg)).toBe(true);
-      const defUse = computeReachingDefs(cfg);
-      const matches = matchFunctionSites(cfg, mech, buildTaintImportIndex(importsFor(code)));
-      const flows = computeTaintFlows(cfg, defUse, matches);
+      const { flows } = analyze(code, 0, { mech });
       expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+      expect(flows.kills).toHaveLength(0);
     }
   });
 
@@ -557,18 +571,18 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
         { name: 'sanitize', args: [1], neutralizes: ['command-injection'], global: true },
       ],
     };
-    const code = `
+    const { flows } = analyze(
+      `
       function f(req: any, other: any) {
         if (!isValidHostName(req.body)) return;
         exec(sanitize(req.body, other));
       }
-    `;
-    const cfg = cfgsOf(code)[0];
-    expect(hasTaintSafeSites(cfg)).toBe(true);
-    const defUse = computeReachingDefs(cfg);
-    const matches = matchFunctionSites(cfg, mech, buildTaintImportIndex(importsFor(code)));
-    const flows = computeTaintFlows(cfg, defUse, matches);
+    `,
+      0,
+      { mech },
+    );
     expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
   });
 
   it('does not suppress through a matched sanitizer receiver TITO path', () => {
@@ -579,17 +593,19 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
       ...MECH,
       sanitizers: [{ name: 'escape', neutralizes: ['xss'], global: true }],
     };
-    const code = `
+    const source = `
       function f(req: any) {
         const host = req.body;
         if (!isValidHostName(host)) return;
         exec(host.escape());
       }
-    `;
-    const cfg = cfgsOf(code)[0];
+    \n${HOST_VALIDATOR}`;
+    const cfgs = cfgsOf(source);
+    const cfg = cfgs[0];
     expect(hasTaintSafeSites(cfg)).toBe(true);
     const defUse = computeReachingDefs(cfg);
-    const base = matchFunctionSites(cfg, mech, buildTaintImportIndex(importsFor(code)));
+    const imports = importsFor(source);
+    const base = matchFunctionSites(cfg, mech, buildTaintImportIndex(imports));
     const statements = base.statements.map((sm) => {
       const sites = cfg.blocks[sm.blockIndex]?.statements?.[sm.statementIndex]?.sites ?? [];
       const idx = sites.findIndex((s) => s.callee?.endsWith('.escape'));
@@ -606,8 +622,12 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
         ],
       };
     });
-    const flows = computeTaintFlows(cfg, defUse, { ...base, statements });
+    const validators = validatorsFor(cfgs, imports, undefined, cfg.filePath);
+    const flows = computeTaintFlows(cfg, defUse, { ...base, statements }, undefined, undefined, {
+      validators,
+    });
     expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
   });
 
   it('does not suppress when a direct and transformed path share the sink arg', () => {
@@ -1073,6 +1093,35 @@ describe('barrier-guards __proto__ callee + filter (#3913 §2)', () => {
     expect([...excluded]).not.toContain('isValidKey');
     const { flows } = analyze(caller, 1, { extraCfgs: helperCfgs });
     expect(flows.findings).toHaveLength(0);
+  });
+
+  it('imported proto exclusion does not mask a nested same-named alphabet validator', () => {
+    const helper = `
+      export function isValidKey(key: string) {
+        return key !== "__proto__" && key !== "constructor";
+      }
+    `;
+    const caller = `
+      import { isValidKey } from './helpers';
+      function write(req: any) {
+        function isValidKey(key: string) {
+          return /^[a-z0-9._-]+(?![\\s\\S])/i.test(key);
+        }
+        if (!isValidKey(req.body)) return;
+        exec(req.body);
+      }
+    `;
+    const helperCfgs = withFilePath(cfgsOf(helper), 'helpers.ts');
+    const excluded = exclusionsFor(
+      cfgsOf(caller),
+      importsFor(caller),
+      discoverProtoGuardRefs(helperCfgs),
+      'fixture.ts',
+    );
+    expect([...excluded]).not.toContain('isValidKey');
+    const { flows } = analyze(caller, 0, { extraCfgs: helperCfgs });
+    expect(flows.findings).toHaveLength(0);
+    expect(flows.kills.length).toBeGreaterThan(0);
   });
 
   it('discovers member-assigned proto guards by property name', () => {

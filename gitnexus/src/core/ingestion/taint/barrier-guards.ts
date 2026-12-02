@@ -515,6 +515,7 @@ function addImportedProtoExclusions(
   imp: ParsedImport,
   file: string,
   repoProtoGuards: readonly ProtoGuardRef[],
+  boundInFile: ReadonlySet<string>,
 ): void {
   if (imp.kind === 'named' || imp.kind === 'alias') {
     const imported = imp.importedName;
@@ -523,8 +524,12 @@ function addImportedProtoExclusions(
     if (!hit) return;
     // Alias: only the local binding is callable here — do not exclude the
     // exported name (a separate local `isValidKey` must remain a barrier).
-    if (imp.kind === 'alias') out.add(imp.localName);
-    else out.add(imp.localName ?? imported);
+    const local = imp.kind === 'alias' ? imp.localName : (imp.localName ?? imported);
+    if (!local) return;
+    // Nested `function isValidKey` / param shadow must keep its own barrier —
+    // do not file-wide exclude the import's local name over that binding.
+    if (boundInFile.has(local)) return;
+    out.add(local);
     return;
   }
   if (imp.kind !== 'namespace') return;
@@ -532,6 +537,7 @@ function addImportedProtoExclusions(
   // (a separate validators.isValidKey must remain a barrier).
   const ns = imp.localName;
   if (!ns) return;
+  if (boundInFile.has(ns)) return;
   for (const r of repoProtoGuards) {
     if (r.filePath === file) out.add(`${ns}.${r.name}`);
   }
@@ -545,6 +551,7 @@ export function resolveBarrierExclusions(
 ): ReadonlySet<string> {
   const out = new Set(discoverProtoGuardCallees(localCfgs));
   if (!repoProtoGuards?.length || !resolveImport) return out;
+  let boundInFile: ReadonlySet<string> | undefined;
   for (const imp of imports) {
     if (imp.kind !== 'named' && imp.kind !== 'alias' && imp.kind !== 'namespace') continue;
     if (imp.typeOnly === true) continue;
@@ -552,7 +559,8 @@ export function resolveBarrierExclusions(
     const files = typeof resolved === 'string' ? [resolved] : (resolved ?? []);
     // Unresolved or ambiguous imports exclude nothing.
     if (files.length !== 1) continue;
-    addImportedProtoExclusions(out, imp, files[0], repoProtoGuards);
+    boundInFile ??= namesBoundInFile(localCfgs);
+    addImportedProtoExclusions(out, imp, files[0], repoProtoGuards, boundInFile);
   }
   return out;
 }
@@ -886,11 +894,15 @@ const ASSIGN_OP = String.raw`(?:\+|-|\*|/|%|\*\*|<<|>>>|>>|&|\||\^|&&|\|\||\?\?)
 /** Earliest index of a bare-binding assign/update for `receiver` in `text`. */
 function bareBindingWriteIndex(text: string, receiver: string): number {
   const escaped = escapeRegExpLiteral(receiver);
+  // Refuse `req.other =` / `++req.other` — `\b` matches before `.`, which is
+  // a member write (handled by memberPropertyWriteIndex), not a rebind of `req`.
+  const notMember = String.raw`(?![\w$.\[])`;
   const assignRe = new RegExp(`(?<![A-Za-z0-9_$])${escaped}\\s*${ASSIGN_OP}`);
   const updateRe = new RegExp(
     String.raw`(?:\+\+|--)\s*` +
       escaped +
-      String.raw`\b|(?<![A-Za-z0-9_$])` +
+      notMember +
+      String.raw`|(?<![A-Za-z0-9_$])` +
       escaped +
       String.raw`\s*(?:\+\+|--)`,
   );
