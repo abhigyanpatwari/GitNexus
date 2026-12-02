@@ -83,7 +83,9 @@ import { hasTaintSafeSites } from './site-safety.js';
 import { buildTaintImportIndex, matchFunctionSites } from './match.js';
 import {
   resolveBarrierExclusions,
+  resolveVisibleValidators,
   type BarrierImportResolver,
+  type BarrierValidator,
   type ProtoGuardRef,
 } from './barrier-guards.js';
 import {
@@ -182,6 +184,11 @@ export function emitFileTaint(
   repoProtoGuards?: readonly ProtoGuardRef[],
   /** This file's imports → workspace files, from the owning provider. */
   resolveImport?: BarrierImportResolver,
+  /**
+   * Repo-wide validators with harvested alphabets. Scoped per file via
+   * {@link resolveVisibleValidators} (same-file + uniquely imported).
+   */
+  repoValidators?: readonly BarrierValidator[],
 ): TaintEmitResult {
   const result: TaintEmitResult = {
     functionsAnalyzed: 0,
@@ -204,7 +211,14 @@ export function emitFileTaint(
   const maxFacts = limits?.maxFacts ?? DEFAULT_PDG_MAX_REACHING_DEF_FACTS_PER_FUNCTION;
   // Proto-reject helpers (even if named isValid*) must not KIND_ORDER-suppress.
   const excluded = resolveBarrierExclusions(cfgs, parsedImports, repoProtoGuards, resolveImport);
-  const barrierOptions = excluded.size > 0 ? { excludeBarrierCallees: excluded } : undefined;
+  const validators = resolveVisibleValidators(cfgs, parsedImports, repoValidators, resolveImport);
+  const barrierOptions =
+    excluded.size > 0 || validators.length > 0
+      ? {
+          ...(excluded.size > 0 ? { excludeBarrierCallees: excluded } : {}),
+          ...(validators.length > 0 ? { validators } : {}),
+        }
+      : undefined;
 
   // Defensive cross-CFG id guard: finding identity is unique WITHIN a
   // function by construction (the propagation engine dedups), so a repeat can

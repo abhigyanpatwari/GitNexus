@@ -24,6 +24,7 @@ import { hasTaintSafeSites } from '../../src/core/ingestion/taint/site-safety.ts
 import { buildTaintImportIndex, matchFunctionSites } from '../../src/core/ingestion/taint/match.ts';
 import { computeTaintFlows } from '../../src/core/ingestion/taint/propagate.ts';
 import { TS_JS_TAINT_MODEL } from '../../src/core/ingestion/taint/typescript-model.ts';
+import { resolveVisibleValidators } from '../../src/core/ingestion/taint/barrier-guards.ts';
 
 const __dirname = path.dirname(fileURLToPath(import.meta.url));
 const BASELINE_PATH = path.resolve(__dirname, 'baseline.json');
@@ -109,6 +110,8 @@ function buildCfgs(source) {
 
 function analyzeAll(cfgs) {
   const importIndex = buildTaintImportIndex([]);
+  const validators = resolveVisibleValidators(cfgs, []);
+  const barrierOptions = validators.length > 0 ? { validators } : undefined;
   let findings = 0;
   let kills = 0;
   let analyzed = 0;
@@ -123,7 +126,7 @@ function analyzeAll(cfgs) {
   }
   const t0 = performance.now();
   for (const { cfg, matches, defUse } of prepared) {
-    const flows = computeTaintFlows(cfg, defUse, matches);
+    const flows = computeTaintFlows(cfg, defUse, matches, undefined, undefined, barrierOptions);
     if (flows.status !== 'computed') continue;
     analyzed++;
     findings += flows.findings.length;
@@ -179,7 +182,8 @@ const report = run();
 
 if (process.argv.includes('--check')) {
   const baseline = JSON.parse(fs.readFileSync(BASELINE_PATH, 'utf8'));
-  assert.deepEqual(Object.keys(report).sort(), Object.keys(baseline).sort());
+  const byLocale = (a, b) => a.localeCompare(b);
+  assert.deepEqual(Object.keys(report).sort(byLocale), Object.keys(baseline).sort(byLocale));
   for (const [kind, arm] of Object.entries(report)) {
     const expected = baseline[kind];
     assert(

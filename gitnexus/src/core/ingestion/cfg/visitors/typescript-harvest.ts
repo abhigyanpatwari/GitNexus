@@ -48,6 +48,7 @@ import type { FunctionCfg } from '../types.js';
 import type { StatementValueFacts, ValueExpression } from '../../taint/value-refinement.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { BindingEntry, SiteArgOccurrence, SiteRecord, StatementFacts } from '../types.js';
+import { alphabetFromAnchoredPattern, barrierRegexFlagsOk } from '../../taint/barrier-alphabet.js';
 
 /** Node types that own a nested CFG — their subtrees are opaque to harvesting. */
 const NESTED_FUNCTION_TYPES = new Set([
@@ -218,12 +219,18 @@ export class TsHarvester {
 
   decorate(cfg: FunctionCfg): FunctionCfg {
     const functionName = resolveTsFunctionName(this.fnNode);
-    const withName = functionName ? { functionName } : {};
-    if (!this.refinementSafe) return { ...cfg, ...withName, refinementSafe: false };
-    if (!this.hasRefinementFacts) return functionName ? { ...cfg, functionName } : cfg;
+    const barrierAlphabet = harvestTsBarrierAlphabet(this.fnNode);
+    const extras = {
+      ...(functionName ? { functionName } : {}),
+      ...(barrierAlphabet ? { barrierAlphabet } : {}),
+    };
+    if (!this.refinementSafe) return { ...cfg, ...extras, refinementSafe: false };
+    if (!this.hasRefinementFacts) {
+      return Object.keys(extras).length > 0 ? { ...cfg, ...extras } : cfg;
+    }
     return {
       ...cfg,
-      ...withName,
+      ...extras,
       refinementSafe: this.refinementSafe,
       ...(this.primitiveBindings?.size ? { primitiveBindings: [...this.primitiveBindings] } : {}),
     };
@@ -1311,6 +1318,67 @@ class FactAccumulator {
 /** Sloppy-mode legacy octal escape digits after `\` (`141` → `a`, `0` → NUL, `400` → space + `0`). */
 const LEGACY_OCTAL_ESCAPE = /^(?:[0-3][0-7]{0,2}|[4-7][0-7]?)/;
 
+const SIMPLE_STRING_ESCAPES: Readonly<Record<string, string>> = {
+  n: '\n',
+  r: '\r',
+  t: '\t',
+  b: '\b',
+  f: '\f',
+  v: '\v',
+  '\\': '\\',
+  "'": "'",
+  '"': '"',
+};
+
+/** One decoded escape: character(s) plus total source chars consumed including `\`. */
+type DecodedEscape = { readonly chars: string; readonly consumed: number };
+
+function decodeUnicodeEscape(raw: string, at: number): DecodedEscape | undefined {
+  // `at` points at `\`.
+  if (raw[at + 1] !== 'u') return undefined;
+  if (raw[at + 2] === '{') {
+    const end = raw.indexOf('}', at + 3);
+    if (end <= at + 3) return undefined;
+    const hex = raw.slice(at + 3, end);
+    if (!/^[0-9a-fA-F]{1,6}$/.test(hex)) return undefined;
+    const cp = Number.parseInt(hex, 16);
+    if (cp > 0x10ffff) return undefined;
+    return { chars: String.fromCodePoint(cp), consumed: end - at + 1 };
+  }
+  const hex4 = raw.slice(at + 2, at + 6);
+  if (!/^[0-9a-fA-F]{4}$/.test(hex4)) return undefined;
+  return {
+    chars: String.fromCodePoint(Number.parseInt(hex4, 16)),
+    consumed: 6, // \ u X X X X
+  };
+}
+
+function decodeHexOrOctalEscape(raw: string, at: number): DecodedEscape | undefined {
+  const next = raw[at + 1];
+  if (next === 'x') {
+    const hex2 = raw.slice(at + 2, at + 4);
+    if (!/^[0-9a-fA-F]{2}$/.test(hex2)) return undefined;
+    return {
+      chars: String.fromCodePoint(Number.parseInt(hex2, 16)),
+      consumed: 4, // \ x H H
+    };
+  }
+  const octal = LEGACY_OCTAL_ESCAPE.exec(raw.slice(at + 1, at + 4))?.[0];
+  if (!octal) return undefined;
+  return {
+    chars: String.fromCodePoint(Number.parseInt(octal, 8)),
+    consumed: 1 + octal.length,
+  };
+}
+
+/** Source chars to skip for a line-continuation escape (including `\`). */
+function decodeLineContinuation(raw: string, at: number): number | undefined {
+  const next = raw[at + 1];
+  if (next === '\n' || next === '\u2028' || next === '\u2029') return 2;
+  if (next !== '\r') return undefined;
+  return raw[at + 2] === '\n' ? 3 : 2;
+}
+
 /**
  * Decode a JS/TS string literal's contents (`"isValid\u004bey"` → `isValidKey`).
  * Under-kill: returns undefined when the literal cannot be decoded safely.
@@ -1318,76 +1386,45 @@ const LEGACY_OCTAL_ESCAPE = /^(?:[0-3][0-7]{0,2}|[4-7][0-7]?)/;
 function decodeJsStringLiteral(raw: string): string | undefined {
   if (raw.length < 2) return undefined;
   const quote = raw[0];
-  if ((quote !== '"' && quote !== "'") || raw[raw.length - 1] !== quote) return undefined;
+  if ((quote !== '"' && quote !== "'") || !raw.endsWith(quote)) return undefined;
   let out = '';
-  for (let i = 1; i < raw.length - 1; i++) {
+  let i = 1;
+  const last = raw.length - 1;
+  while (i < last) {
     const ch = raw[i];
     if (ch !== '\\') {
       out += ch;
-      continue;
-    }
-    const next = raw[i + 1];
-    if (next === undefined) return undefined;
-    // \u{1F600} code-point form (must precede fixed-width \uXXXX).
-    if (next === 'u' && raw[i + 2] === '{') {
-      const end = raw.indexOf('}', i + 3);
-      if (end > i + 3) {
-        const hex = raw.slice(i + 3, end);
-        if (/^[0-9a-fA-F]{1,6}$/.test(hex)) {
-          const cp = parseInt(hex, 16);
-          if (cp <= 0x10ffff) {
-            out += String.fromCodePoint(cp);
-            i = end;
-            continue;
-          }
-        }
-      }
-    }
-    if (next === 'u' && /^[0-9a-fA-F]{4}/.test(raw.slice(i + 2, i + 6))) {
-      out += String.fromCharCode(parseInt(raw.slice(i + 2, i + 6), 16));
-      i += 5;
-      continue;
-    }
-    if (next === 'x' && /^[0-9a-fA-F]{2}/.test(raw.slice(i + 2, i + 4))) {
-      out += String.fromCharCode(parseInt(raw.slice(i + 2, i + 4), 16));
-      i += 3;
-      continue;
-    }
-    const octal = LEGACY_OCTAL_ESCAPE.exec(raw.slice(i + 1, i + 4))?.[0];
-    if (octal) {
-      out += String.fromCharCode(parseInt(octal, 8));
-      i += octal.length;
-      continue;
-    }
-    const simple: Record<string, string> = {
-      n: '\n',
-      r: '\r',
-      t: '\t',
-      b: '\b',
-      f: '\f',
-      v: '\v',
-      '\\': '\\',
-      "'": "'",
-      '"': '"',
-    };
-    if (simple[next] !== undefined) {
-      out += simple[next];
       i += 1;
       continue;
     }
-    // Line continuation: backslash + LS/PS/CR/LF is removed (ECMAScript).
-    if (next === '\n' || next === '\u2028' || next === '\u2029') {
-      i += 1;
+    if (raw[i + 1] === undefined) return undefined;
+    const unicode = decodeUnicodeEscape(raw, i);
+    if (unicode) {
+      out += unicode.chars;
+      i += unicode.consumed;
       continue;
     }
-    if (next === '\r') {
-      i += 1;
-      if (raw[i + 1] === '\n') i += 1;
+    const hexOct = decodeHexOrOctalEscape(raw, i);
+    if (hexOct) {
+      out += hexOct.chars;
+      i += hexOct.consumed;
+      continue;
+    }
+    const next = raw[i + 1]!;
+    const simple = SIMPLE_STRING_ESCAPES[next];
+    if (simple !== undefined) {
+      out += simple;
+      i += 2;
+      continue;
+    }
+    const lineCont = decodeLineContinuation(raw, i);
+    if (lineCont !== undefined) {
+      i += lineCont;
       continue;
     }
     // Unknown escape — keep the escaped char (JS behavior for many).
     out += next;
-    i += 1;
+    i += 2;
   }
   return out;
 }
@@ -1469,6 +1506,81 @@ function enclosingTsBindingName(fnNode: SyntaxNode): string | undefined {
   }
 
   return undefined;
+}
+
+/**
+ * First formal parameter name (identifier only — destructured/rest refused).
+ */
+function firstFormalName(fnNode: SyntaxNode): string | undefined {
+  const params =
+    fnNode.childForFieldName('parameters') ??
+    fnNode.namedChildren.find((c) => c.type === 'formal_parameters');
+  if (!params) return undefined;
+  for (let i = 0; i < params.namedChildCount; i++) {
+    const p = params.namedChild(i);
+    if (!p) continue;
+    if (p.type === 'required_parameter' || p.type === 'optional_parameter') {
+      const pattern = p.childForFieldName('pattern') ?? p.namedChildren[0];
+      if (pattern?.type === 'identifier') return pattern.text;
+      return undefined;
+    }
+    if (p.type === 'identifier') return p.text;
+    return undefined;
+  }
+  return undefined;
+}
+
+/**
+ * If `expr` is `regex.test(param)`, return the proven alphabet; else undefined.
+ */
+function alphabetFromRegexTestCall(expr: SyntaxNode, param: string): string | undefined {
+  let node = expr;
+  while (
+    node.type === 'parenthesized_expression' ||
+    node.type === 'as_expression' ||
+    node.type === 'non_null_expression'
+  ) {
+    node = node.namedChildren[0] ?? node;
+  }
+  if (node.type !== 'call_expression') return undefined;
+  const fn = node.childForFieldName('function') ?? node.namedChildren[0];
+  const args = node.childForFieldName('arguments');
+  if (!fn || fn.type !== 'member_expression' || !args) return undefined;
+  const prop = fn.childForFieldName('property');
+  if (prop?.type !== 'property_identifier' || prop.text !== 'test') return undefined;
+  const object = fn.childForFieldName('object');
+  if (object?.type !== 'regex') return undefined;
+  const pattern = object.childForFieldName('pattern') ?? object.namedChildren[0];
+  const flagsNode = object.childForFieldName('flags') ?? object.namedChildren[1];
+  const flags = flagsNode?.type === 'regex_flags' ? flagsNode.text : '';
+  if (!barrierRegexFlagsOk(flags)) return undefined;
+  if (!pattern || pattern.type !== 'regex_pattern') return undefined;
+  const arg0 = args.namedChildren[0];
+  if (!arg0 || arg0.type !== 'identifier' || arg0.text !== param) return undefined;
+  if (args.namedChildCount !== 1) return undefined;
+  return alphabetFromAnchoredPattern(pattern.text);
+}
+
+/**
+ * Harvest `barrierAlphabet` when the body is solely
+ * `return /^[class]$/i.test(param0)` or an expression-bodied equivalent.
+ */
+export function harvestTsBarrierAlphabet(fnNode: SyntaxNode): string | undefined {
+  const param = firstFormalName(fnNode);
+  if (!param) return undefined;
+  const body = fnNode.childForFieldName('body') ?? fnNode.namedChildren.at(-1);
+  if (!body) return undefined;
+  if (body.type === 'statement_block') {
+    const stmts = body.namedChildren.filter(
+      (c) => c.type !== 'comment' && c.type !== 'empty_statement',
+    );
+    if (stmts.length !== 1 || stmts[0].type !== 'return_statement') return undefined;
+    const ret = stmts[0].namedChildren[0];
+    if (!ret) return undefined;
+    return alphabetFromRegexTestCall(ret, param);
+  }
+  // Expression-bodied arrow: `param => /^…$/.test(param)`
+  return alphabetFromRegexTestCall(body, param);
 }
 
 /**

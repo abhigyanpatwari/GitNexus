@@ -13,18 +13,24 @@ import {
 import { computeTaintFlows } from '../../../src/core/ingestion/taint/propagate.js';
 import {
   buildBarrierGuardIndex,
+  discoverBarrierValidators,
   discoverProtoGuardCallees,
   discoverProtoGuardRefs,
   functionContainsProtoGuard,
   isBarrierCalleeName,
   isBarrierGuarded,
   resolveBarrierExclusions,
+  resolveVisibleValidators,
+  type BarrierValidator,
   type ProtoGuardRef,
   validatedLabelForCondition,
 } from '../../../src/core/ingestion/taint/barrier-guards.js';
 import type { FunctionCfg } from '../../../src/core/ingestion/cfg/types.js';
 import { resolveTsTarget } from '../../../src/core/ingestion/languages/typescript/import-target.js';
 import type { ParsedImport } from 'gitnexus-shared';
+
+/** Resolved hostname alphabet — mechanics tests must not rely on name alone. */
+const HOST_VALIDATOR = `function isValidHostName(h: string) { return /^[a-z0-9.-]+$/i.test(h); }`;
 
 /** Production wiring: the TS provider resolves `fromFile`'s imports over the fixture files. */
 function exclusionsFor(
@@ -35,6 +41,18 @@ function exclusionsFor(
 ): ReadonlySet<string> {
   const allFilePaths = new Set([fromFile, ...(repo ?? []).map((r) => r.filePath)]);
   return resolveBarrierExclusions(cfgs, imports, repo, (imp) =>
+    resolveTsTarget(imp.targetRaw ?? '', { fromFile, allFilePaths }),
+  );
+}
+
+function validatorsFor(
+  cfgs: readonly FunctionCfg[],
+  imports: readonly ParsedImport[],
+  repo: readonly BarrierValidator[] | undefined,
+  fromFile: string,
+): readonly BarrierValidator[] {
+  const allFilePaths = new Set([fromFile, ...(repo ?? []).map((r) => r.filePath)]);
+  return resolveVisibleValidators(cfgs, imports, repo, (imp) =>
     resolveTsTarget(imp.targetRaw ?? '', { fromFile, allFilePaths }),
   );
 }
@@ -63,27 +81,44 @@ function analyze(
     excludeBarrierCallees?: ReadonlySet<string>;
     extraCfgs?: readonly FunctionCfg[];
     repoProtoGuards?: readonly ProtoGuardRef[];
+    repoValidators?: readonly BarrierValidator[];
+    /** Skip auto-appending a resolved isValidHostName body. */
+    omitHostValidator?: boolean;
   },
 ) {
-  const cfgs = cfgsOf(code);
-  const cfg = cfgs[fnIndex] ?? cfgOf(code, fnIndex);
+  // Mechanics tests that call isValidHostName need a proven alphabet body so
+  // write/rebinding cases cannot pass from a name-only false negative.
+  const source =
+    opts?.omitHostValidator ||
+    !/\bisValidHostName\b/.test(code) ||
+    /function\s+isValidHostName\b/.test(code) ||
+    /(?:const|let|var)\s+isValidHostName\b/.test(code)
+      ? code
+      : `${code}\n${HOST_VALIDATOR}`;
+  const cfgs = cfgsOf(source);
+  const cfg = cfgs[fnIndex] ?? cfgOf(source, fnIndex);
   expect(hasTaintSafeSites(cfg)).toBe(true);
   const defUse = computeReachingDefs(cfg);
-  const matches = matchFunctionSites(cfg, MECH, buildTaintImportIndex(importsFor(code)));
+  const imports = importsFor(source);
+  const matches = matchFunctionSites(cfg, MECH, buildTaintImportIndex(imports));
   const repoProto =
     opts?.repoProtoGuards ?? (opts?.extraCfgs ? discoverProtoGuardRefs(opts.extraCfgs) : undefined);
+  const repoValidators =
+    opts?.repoValidators ??
+    (opts?.extraCfgs ? discoverBarrierValidators(opts.extraCfgs) : undefined);
   const excludeBarrierCallees =
-    opts?.excludeBarrierCallees ?? exclusionsFor(cfgs, importsFor(code), repoProto, cfg.filePath);
+    opts?.excludeBarrierCallees ?? exclusionsFor(cfgs, imports, repoProto, cfg.filePath);
+  const validators = validatorsFor(cfgs, imports, repoValidators, cfg.filePath);
+  const barrierOptions =
+    excludeBarrierCallees.size > 0 || validators.length > 0
+      ? {
+          ...(excludeBarrierCallees.size > 0 ? { excludeBarrierCallees } : {}),
+          ...(validators.length > 0 ? { validators } : {}),
+        }
+      : undefined;
   return {
     cfg,
-    flows: computeTaintFlows(
-      cfg,
-      defUse,
-      matches,
-      undefined,
-      undefined,
-      excludeBarrierCallees.size > 0 ? { excludeBarrierCallees } : undefined,
-    ),
+    flows: computeTaintFlows(cfg, defUse, matches, undefined, undefined, barrierOptions),
   };
 }
 
@@ -136,14 +171,19 @@ describe('barrier-guards name + polarity helpers', () => {
 
 describe('barrier-guards CDG index', () => {
   it('guards the fall-through after if (!isValid(x)) return', () => {
-    const cfg = cfgOf(`
+    const code = `
       function f(req: any) {
         const hostname = req.body;
         if (!isValidHostName(hostname)) return;
         exec(hostname);
       }
-    `);
-    const index = buildBarrierGuardIndex(cfg);
+      ${HOST_VALIDATOR}
+    `;
+    const cfgs = cfgsOf(code);
+    const cfg = cfgs[0];
+    const index = buildBarrierGuardIndex(cfg, {
+      validators: resolveVisibleValidators(cfgs, importsFor(code)),
+    });
     const hostname = (cfg.bindings ?? []).findIndex((b) => b.name === 'hostname');
     const sinkBlock = cfg.blocks.find((b) => b.text.includes('exec(hostname)'));
     expect(sinkBlock).toBeDefined();
@@ -154,8 +194,7 @@ describe('barrier-guards CDG index', () => {
 
 describe('barrier-guards via computeTaintFlows (#3913)', () => {
   it('suppresses dns-sync early-return shape', () => {
-    // #3913: name-heuristic barriers (`isValid*`) intentionally do not require
-    // a resolvable callee body — patched CVE shapes use opaque validators.
+    // #3913: barriers require a resolved alphabet body (auto-appended HOST).
     const { flows } = analyze(`
       function f(req: any) {
         const hostname = req.body;
@@ -773,15 +812,19 @@ describe('barrier-guards __proto__ callee + filter (#3913 §2)', () => {
         exec(req.body);
       }
     `;
+    const genuineCfgs = withFilePath(cfgsOf(genuineMod), 'validators.ts');
     const repo = [
       ...discoverProtoGuardRefs(withFilePath(cfgsOf(protoMod), 'proto.ts')),
-      ...discoverProtoGuardRefs(withFilePath(cfgsOf(genuineMod), 'validators.ts')),
+      ...discoverProtoGuardRefs(genuineCfgs),
     ];
     expect(repo.some((r) => r.name === 'isValidKey' && r.filePath === 'proto.ts')).toBe(true);
     expect(repo.some((r) => r.filePath === 'validators.ts')).toBe(false);
     const excluded = exclusionsFor(cfgsOf(caller), importsFor(caller), repo, 'fixture.ts');
     expect([...excluded]).not.toContain('isValidKey');
-    const { flows } = analyze(caller, 0, { repoProtoGuards: repo });
+    const { flows } = analyze(caller, 0, {
+      repoProtoGuards: repo,
+      extraCfgs: genuineCfgs,
+    });
     expect(flows.findings).toHaveLength(0);
   });
 
@@ -1377,7 +1420,9 @@ Key"] = function helper(key: string) {
     expect(functionContainsProtoGuard(cfgs[0])).toBe(false);
   });
 
-  it('suppresses qualified !validators.isValidHostName early-return', () => {
+  it('does not barrier a member-receiver validators.isValidHostName call', () => {
+    // Member receivers never form a barrier (#3913 review) — even with a
+    // same-file alphabet body for the bare name.
     const { flows } = analyze(`
       function f(req: any) {
         const hostname = req.body;
@@ -1385,7 +1430,30 @@ Key"] = function helper(key: string) {
         exec(hostname);
       }
     `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it('suppresses a namespace-imported validator with a proven alphabet', () => {
+    const mod = `
+      export function isValidHostName(h: string) {
+        return /^[a-z0-9.-]+$/i.test(h);
+      }
+    `;
+    const caller = `
+      import * as guards from './validators';
+      function f(req: any) {
+        const hostname = req.body;
+        if (!guards.isValidHostName(hostname)) return;
+        exec(hostname);
+      }
+    `;
+    const { flows } = analyze(caller, 0, {
+      omitHostValidator: true,
+      extraCfgs: withFilePath(cfgsOf(mod), 'validators.ts'),
+    });
     expect(flows.findings).toHaveLength(0);
+    expect(flows.kills.length).toBeGreaterThan(0);
   });
 
   it('set-value: .filter(protoKey) does not suppress command-injection findings', () => {

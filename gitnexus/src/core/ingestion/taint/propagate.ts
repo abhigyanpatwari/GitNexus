@@ -121,6 +121,7 @@ import {
   subjectBindingAssignedOnValidatedPath,
   type BarrierGuardOptions,
 } from './barrier-guards.js';
+import { alphabetSupportsSink } from './barrier-alphabet.js';
 import type { FunctionCfg, SiteRecord, StatementFacts } from '../cfg/types.js';
 import { pointKey } from '../cfg/reaching-defs.js';
 import type { DefUseFact, FunctionDefUse, ProgramPoint } from '../cfg/reaching-defs.js';
@@ -598,8 +599,9 @@ export function computeTaintFlows(
    * `taintDefPoint` refuses suppression when the reaching value was assigned
    * after the check. Records a kill so SANITIZES evidence still surfaces.
    *
-   * Controllers are name-heuristic validators only (`isValid*` / `validate*` /
-   * `validX`); proto-only callees never enter the index.
+   * Controllers require a resolved body alphabet that covers `kind`; name
+   * heuristics alone never kill. Proto-only / unsafe-regex callees never enter
+   * the index.
    */
   const suppressedByBarrier = (
     bindingIdx: number,
@@ -617,6 +619,8 @@ export function computeTaintFlows(
       sinkProperty,
     );
     if (!controller) return false;
+    // Kind gate: a hostname alphabet must not barrier sql/code-injection.
+    if (!alphabetSupportsSink(controller.alphabet, kind)) return false;
     // Member writes (`req.body = …`) and object rebinding (`req = other`)
     // before the sink invalidate the barrier (not always visible as taintDefPoint).
     if (

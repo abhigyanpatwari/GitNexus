@@ -6,11 +6,10 @@
  * exec(x)`). When the sink use of binding `b` is control-dependent on such a
  * predicate over `b` on the *validated* branch sense, suppress the finding.
  *
- * Controllers are name-heuristic only (`isValid*` / `validate*` / `validX`).
- * Same-file affirming `__proto__` reject helpers are *excluded* from that set
- * even when named `isValid*` (rejecting `__proto__` must not kind-blind kill
- * command-injection). Compound validator args and post-check member writes
- * also under-kill.
+ * Controllers require a *resolved* callee body that proves `param0` lies in a
+ * known alphabet (`barrierAlphabet` on {@link FunctionCfg}), and only suppress
+ * sink kinds that alphabet covers. Name heuristics alone never kill. Compound
+ * validator args and post-check member writes also under-kill.
  *
  * PURE AND DETERMINISTIC: no I/O, no logger. Under-kill only — unknown or
  * non-dominating predicates never kill.
@@ -23,7 +22,6 @@ import {
 import type { FunctionCfg, SiteRecord } from '../cfg/types.js';
 import type { ProgramPoint } from '../cfg/reaching-defs.js';
 import type { ParsedImport } from 'gitnexus-shared';
-
 export interface BarrierController {
   readonly controllerBlock: number;
   readonly subjectBinding: number;
@@ -39,6 +37,8 @@ export interface BarrierController {
   readonly siteIndex: number;
   readonly statementIndex: number;
   readonly callee: string;
+  /** Proven alphabet from the resolved validator body. */
+  readonly alphabet: string;
 }
 
 export interface BarrierGuardIndex {
@@ -46,6 +46,13 @@ export interface BarrierGuardIndex {
   readonly bySubject: ReadonlyMap<number, readonly BarrierController[]>;
   /** CDG edges for this function (empty when CDG is unavailable/empty). */
   readonly cdg: readonly ControlDepEdge[];
+}
+
+/** Resolved validator with a harvested alphabet (#3913 body evidence). */
+export interface BarrierValidator {
+  readonly name: string;
+  readonly filePath: string;
+  readonly alphabet: string;
 }
 
 export interface BarrierGuardOptions {
@@ -56,8 +63,107 @@ export interface BarrierGuardOptions {
    * kill command-injection.
    */
   readonly excludeBarrierCallees?: ReadonlySet<string>;
+  /**
+   * Validators with proven alphabets visible to this function (same-file and
+   * uniquely imported). Unresolved / external / shadowed names never barrier.
+   */
+  readonly validators?: readonly BarrierValidator[];
   /** Precomputed CDG edges (tests); otherwise computed when needed. */
   readonly cdgEdges?: readonly ControlDepEdge[];
+}
+
+/** Discover CFGs that harvested a barrier alphabet. */
+export function discoverBarrierValidators(
+  cfgs: readonly FunctionCfg[],
+): readonly BarrierValidator[] {
+  const out: BarrierValidator[] = [];
+  for (const cfg of cfgs) {
+    if (!cfg.functionName || !cfg.barrierAlphabet) continue;
+    out.push({
+      name: cfg.functionName,
+      filePath: cfg.filePath,
+      alphabet: cfg.barrierAlphabet,
+    });
+  }
+  return out;
+}
+
+/** True when `name` is bound as a param/local in `cfg` (call-site shadow). */
+function calleeNameShadowed(cfg: FunctionCfg, name: string): boolean {
+  for (const b of cfg.bindings ?? []) {
+    if (b.name !== name) continue;
+    if (b.kind === 'param' || b.kind === 'let' || b.kind === 'const' || b.kind === 'var') {
+      return true;
+    }
+  }
+  return false;
+}
+
+/**
+ * Resolve `callee` to exactly one validator alphabet among `validators`
+ * already scoped to this file (see {@link resolveVisibleValidators}).
+ * Member-receiver forms that are not a namespace-import `ns.name` never match.
+ */
+export function resolveValidatorAlphabet(
+  callee: string,
+  cfg: FunctionCfg,
+  validators: readonly BarrierValidator[],
+): string | undefined {
+  if (!callee) return undefined;
+  if (callee.includes('.')) {
+    // Namespace import form only (`guards.isValidHostName`); other receivers never.
+    const receiver = callee.slice(0, callee.indexOf('.'));
+    if (!receiver || calleeNameShadowed(cfg, receiver)) return undefined;
+    const hits = validators.filter((v) => v.filePath === cfg.filePath && v.name === callee);
+    return hits.length === 1 ? hits[0].alphabet : undefined;
+  }
+  if (calleeNameShadowed(cfg, callee)) return undefined;
+  const hits = validators.filter((v) => v.filePath === cfg.filePath && v.name === callee);
+  return hits.length === 1 ? hits[0].alphabet : undefined;
+}
+
+/**
+ * Validators callable from `localCfgs`' file: same-file alphabets, plus
+ * uniquely imported named/alias/namespace bindings remapped to local call names.
+ */
+export function resolveVisibleValidators(
+  localCfgs: readonly FunctionCfg[],
+  imports: readonly ParsedImport[],
+  repoValidators?: readonly BarrierValidator[],
+  resolveImport?: BarrierImportResolver,
+): readonly BarrierValidator[] {
+  const filePath = localCfgs[0]?.filePath;
+  if (!filePath) return [];
+  const out: BarrierValidator[] = [];
+  for (const v of discoverBarrierValidators(localCfgs)) {
+    out.push({ name: v.name, filePath, alphabet: v.alphabet });
+  }
+  if (!repoValidators || repoValidators.length === 0 || !resolveImport) return out;
+  for (const imp of imports) {
+    if (imp.kind !== 'named' && imp.kind !== 'alias' && imp.kind !== 'namespace') continue;
+    if (imp.typeOnly === true) continue;
+    const resolved = resolveImport(imp);
+    const files = typeof resolved === 'string' ? [resolved] : (resolved ?? []);
+    if (files.length !== 1) continue;
+    const file = files[0];
+    if (imp.kind === 'named' || imp.kind === 'alias') {
+      const imported = imp.importedName;
+      if (!imported) continue;
+      const hits = repoValidators.filter((r) => r.name === imported && r.filePath === file);
+      if (hits.length !== 1) continue;
+      const local = imp.kind === 'alias' ? imp.localName : (imp.localName ?? imported);
+      if (!local) continue;
+      out.push({ name: local, filePath, alphabet: hits[0].alphabet });
+    } else {
+      const ns = imp.localName;
+      if (!ns) continue;
+      for (const r of repoValidators) {
+        if (r.filePath !== file) continue;
+        out.push({ name: `${ns}.${r.name}`, filePath, alphabet: r.alphabet });
+      }
+    }
+  }
+  return out;
 }
 
 /**
@@ -85,7 +191,32 @@ export function calleeLeaf(callee: string): string {
   return callee.includes('.') ? (callee.split('.').pop() ?? callee) : callee;
 }
 
-const PROTO_LIT = `['"]__proto__['"]`;
+const PROTO_LIT = String.raw`['"]__proto__['"]`;
+
+const RE_PROTO_LIT = new RegExp(PROTO_LIT);
+const RE_BANG_INCLUDES_PROTO = new RegExp(
+  String.raw`!\s*[\w$.]*\.\s*includes\s*\(\s*` + PROTO_LIT + String.raw`\s*\)`,
+);
+const RE_BANG_INDEXOF_PROTO = new RegExp(
+  String.raw`!\s*[\w$.]*\.\s*indexOf\s*\(\s*` + PROTO_LIT + String.raw`\s*\)`,
+);
+const RE_INDEXOF_PROTO_MINUS1 = new RegExp(
+  String.raw`\.\s*indexOf\s*\(\s*` + PROTO_LIT + String.raw`\s*\)\s*===?\s*-1`,
+);
+const RE_INDEXOF_PROTO_LT0 = new RegExp(
+  String.raw`\.\s*indexOf\s*\(\s*` + PROTO_LIT + String.raw`\s*\)\s*<\s*0`,
+);
+const RE_DENYLIST_INCLUDES_PROTO = new RegExp(
+  String.raw`\[[^\]]*` + PROTO_LIT + String.raw`[^\]]*\]\s*\.\s*includes\s*\(`,
+);
+const RE_NEQ_PROTO = new RegExp(String.raw`!==\s*` + PROTO_LIT);
+const RE_NE_PROTO = new RegExp(String.raw`(?<![=!])!=(?!=)\s*` + PROTO_LIT);
+const RE_PROTO_NEQ = new RegExp(PROTO_LIT + String.raw`\s*!==`);
+const RE_PROTO_NE = new RegExp(PROTO_LIT + String.raw`\s*!=(?!=)`);
+const RE_EQ3_PROTO = new RegExp(String.raw`(?<![=!])===\s*` + PROTO_LIT);
+const RE_EQ2_PROTO = new RegExp(String.raw`(?<![=!])==(?!=)\s*` + PROTO_LIT);
+const RE_PROTO_EQ3 = new RegExp(PROTO_LIT + String.raw`\s*===`);
+const RE_PROTO_EQ2 = new RegExp(PROTO_LIT + String.raw`\s*==(?!=)`);
 
 /**
  * True when includes/indexOf is used to *reject* `__proto__`
@@ -94,29 +225,33 @@ const PROTO_LIT = `['"]__proto__['"]`;
  * acceptor and must not count.
  */
 function rejectsProtoViaIncludesOrIndexOf(text: string): boolean {
-  if (new RegExp(`!\\s*[\\w$.]*\\.\\s*includes\\s*\\(\\s*${PROTO_LIT}\\s*\\)`).test(text))
-    return true;
-  if (new RegExp(`!\\s*[\\w$.]*\\.\\s*indexOf\\s*\\(\\s*${PROTO_LIT}\\s*\\)`).test(text))
-    return true;
-  if (new RegExp(`\\.\\s*indexOf\\s*\\(\\s*${PROTO_LIT}\\s*\\)\\s*===?\\s*-1`).test(text))
-    return true;
-  if (new RegExp(`\\.\\s*indexOf\\s*\\(\\s*${PROTO_LIT}\\s*\\)\\s*<\\s*0`).test(text)) return true;
-  // Denylist haystack: ["__proto__", ...].includes(key)
-  if (new RegExp(`\\[[^\\]]*${PROTO_LIT}[^\\]]*\\]\\s*\\.\\s*includes\\s*\\(`).test(text))
-    return true;
-  return false;
+  return (
+    RE_BANG_INCLUDES_PROTO.test(text) ||
+    RE_BANG_INDEXOF_PROTO.test(text) ||
+    RE_INDEXOF_PROTO_MINUS1.test(text) ||
+    RE_INDEXOF_PROTO_LT0.test(text) ||
+    // Denylist haystack: ["__proto__", ...].includes(key)
+    RE_DENYLIST_INCLUDES_PROTO.test(text)
+  );
+}
+
+/** Strip balanced outer parentheses from a condition text. */
+function unwrapOuterParens(text: string): string {
+  let s = text.trim();
+  while (s.startsWith('(') && s.endsWith(')')) s = s.slice(1, -1).trim();
+  return s;
 }
 
 /** True when `text` affirms the key is not `__proto__` (return or expr body). */
 function isAffirmingProtoRejectReturn(text: string): boolean {
-  if (!new RegExp(PROTO_LIT).test(text)) return false;
+  if (!RE_PROTO_LIT.test(text)) return false;
   // Inverted acceptors return false when key !== "__proto__" — not a guard.
   if (/\breturn\s+false\b/.test(text)) return false;
   const rejectsProto =
-    new RegExp(`!==\\s*${PROTO_LIT}`).test(text) ||
-    new RegExp(`(?<![=!])!=(?!=)\\s*${PROTO_LIT}`).test(text) ||
-    new RegExp(`${PROTO_LIT}\\s*!==`).test(text) ||
-    new RegExp(`${PROTO_LIT}\\s*!=(?!=)`).test(text) ||
+    RE_NEQ_PROTO.test(text) ||
+    RE_NE_PROTO.test(text) ||
+    RE_PROTO_NEQ.test(text) ||
+    RE_PROTO_NE.test(text) ||
     rejectsProtoViaIncludesOrIndexOf(text);
   if (!rejectsProto) return false;
   // `return key !== "__proto__"` (possibly with &&).
@@ -124,10 +259,9 @@ function isAffirmingProtoRejectReturn(text: string): boolean {
   // Expression-bodied arrow: `key => key !== "__proto__"`. Parenthesized
   // if-conditions (`(key !== "__proto__")`) are not whole-body predicates —
   // only accept those when compounded / includes-reject.
-  let s = text.trim();
-  if (s.startsWith('(') && s.endsWith(')')) {
-    while (s.startsWith('(') && s.endsWith(')')) s = s.slice(1, -1).trim();
-    const compact = s.replace(/\s+/g, '');
+  const trimmed = text.trim();
+  if (trimmed.startsWith('(') && trimmed.endsWith(')')) {
+    const compact = unwrapOuterParens(trimmed).replace(/\s+/g, '');
     if (
       !compact.includes('&&') &&
       !compact.includes('||') &&
@@ -142,10 +276,10 @@ function isAffirmingProtoRejectReturn(text: string): boolean {
 /** True when `text` has a real `===`/`==` against `__proto__` (not `!==`/`!=`). */
 function hasProtoEquality(text: string): boolean {
   return (
-    new RegExp(`(?<![=!])===\\s*${PROTO_LIT}`).test(text) ||
-    new RegExp(`(?<![=!])==(?!=)\\s*${PROTO_LIT}`).test(text) ||
-    new RegExp(`${PROTO_LIT}\\s*===`).test(text) ||
-    new RegExp(`${PROTO_LIT}\\s*==(?!=)`).test(text)
+    RE_EQ3_PROTO.test(text) ||
+    RE_EQ2_PROTO.test(text) ||
+    RE_PROTO_EQ3.test(text) ||
+    RE_PROTO_EQ2.test(text)
   );
 }
 
@@ -343,7 +477,12 @@ function validatedRegionBlocks(
 }
 
 /** Optional `qual.qual.` prefix before a callee leaf. */
-const QUALIFIED_PREFIX = '(?:[A-Za-z_$][\\w$]*\\.)*';
+const QUALIFIED_PREFIX = String.raw`(?:[A-Za-z_$][\w$]*\.)*`;
+
+/** Escape a literal for use inside a RegExp source. */
+function escapeRegExpLiteral(s: string): string {
+  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+}
 
 /**
  * True when the condition is ONLY the validator call (optional parens / !,
@@ -355,16 +494,19 @@ function isSimpleValidatorArg(arg: string): boolean {
   return /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/.test(arg);
 }
 
+function compactConditionText(blockText: string): string {
+  return unwrapOuterParens(blockText.replace(/\s+/g, ''));
+}
+
 export function isSimpleValidatorCondition(blockText: string, callee: string): boolean {
   const leaf = calleeLeaf(callee);
   if (!leaf || !blockText.includes(leaf)) return false;
   if (blockText.includes('||') || blockText.includes('&&') || blockText.includes('??'))
     return false;
-  let s = blockText.replace(/\s+/g, '');
-  while (s.startsWith('(') && s.endsWith(')')) s = s.slice(1, -1);
-  const escaped = leaf.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const s = compactConditionText(blockText);
+  const escaped = escapeRegExpLiteral(leaf);
   // [!][qual.]*leaf(simpleArg) — supports `!validators.isValidHostName(x)`.
-  const m = s.match(new RegExp(`^!*${QUALIFIED_PREFIX}${escaped}\\(([^)]*)\\)$`));
+  const m = new RegExp(`^!*${QUALIFIED_PREFIX}${escaped}\\(([^)]*)\\)$`).exec(s);
   if (!m) return false;
   return isSimpleValidatorArg(m[1]);
 }
@@ -381,11 +523,10 @@ export function validatedLabelForCondition(
 ): CdgLabel | undefined {
   if (!isSimpleValidatorCondition(blockText, callee)) return undefined;
   const leaf = calleeLeaf(callee);
-  let s = blockText.replace(/\s+/g, '');
-  while (s.startsWith('(') && s.endsWith(')')) s = s.slice(1, -1);
-  const escaped = leaf.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const s = compactConditionText(blockText);
+  const escaped = escapeRegExpLiteral(leaf);
   // Capture leading bangs before any `qual.` chain + leaf.
-  const m = s.match(new RegExp(`^(!*)${QUALIFIED_PREFIX}${escaped}\\(`));
+  const m = new RegExp(`^(!*)${QUALIFIED_PREFIX}${escaped}\\(`).exec(s);
   if (!m) return undefined;
   return m[1].length % 2 === 0 ? 'T' : 'F';
 }
@@ -452,56 +593,86 @@ export function memberPropertiesAtArg(
   return [...props];
 }
 
+/**
+ * Try to form barrier controller(s) for one call site. Returns [] when the
+ * callee is not a resolved alphabet validator in a simple condition.
+ */
+function controllersForCallSite(
+  cfg: FunctionCfg,
+  block: FunctionCfg['blocks'][number],
+  statementIndex: number,
+  siteIndex: number,
+  site: SiteRecord,
+  sites: readonly SiteRecord[],
+  excludeBarrierCallees: ReadonlySet<string>,
+  validators: readonly BarrierValidator[],
+): BarrierController[] {
+  if (site.kind !== 'call' || !site.callee) return [];
+  // Name shape gates cheap rejection; body alphabet is required to kill.
+  if (!isBarrierCalleeName(site.callee)) return [];
+  if (calleeIsExcludedBarrier(site.callee, excludeBarrierCallees)) return [];
+  // Skip `.filter(…)` — not a CDG validator call (and not a kind-safe kill).
+  if (isFilterCallee(site.callee)) return [];
+  const alphabet = resolveValidatorAlphabet(site.callee, cfg, validators);
+  if (!alphabet) return []; // unresolved / external / shadowed / no body evidence
+  const subjects = primaryArgSubjects(sites, siteIndex, site);
+  if (subjects.length === 0) return [];
+  const validatedLabel = validatedLabelForCondition(block.text, site.callee);
+  if (validatedLabel === undefined) return []; // compound / non-simple condition
+  return subjects.map((subject) => ({
+    controllerBlock: block.index,
+    subjectBinding: subject.binding,
+    ...(subject.property !== undefined ? { subjectProperty: subject.property } : {}),
+    validatedLabel,
+    siteIndex,
+    statementIndex,
+    callee: site.callee!,
+    alphabet,
+  }));
+}
+
 /** Collect validating-predicate controllers from CFG call sites. */
 export function collectBarrierControllers(
   cfg: FunctionCfg,
   excludeBarrierCallees: ReadonlySet<string> = new Set(),
+  validators: readonly BarrierValidator[] = [],
 ): BarrierController[] {
   const out: BarrierController[] = [];
   for (const block of cfg.blocks) {
     const statements = block.statements;
     if (!statements) continue;
     for (let statementIndex = 0; statementIndex < statements.length; statementIndex++) {
-      const stmt = statements[statementIndex];
-      const sites = stmt.sites;
+      const sites = statements[statementIndex].sites;
       if (!sites) continue;
       for (let siteIndex = 0; siteIndex < sites.length; siteIndex++) {
-        const site = sites[siteIndex];
-        if (site.kind !== 'call' || !site.callee) continue;
-        // Name-heuristic validators only. Proto-reject helpers are excluded by
-        // bare leaf (local / named import) or exact qualified form (namespace
-        // import `guards.isValidKey`).
-        if (!isBarrierCalleeName(site.callee)) continue;
-        if (calleeIsExcludedBarrier(site.callee, excludeBarrierCallees)) continue;
-        // Skip `.filter(…)` — not a CDG validator call (and not a kind-safe kill).
-        if (isFilterCallee(site.callee)) continue;
-        const subjects = primaryArgSubjects(sites, siteIndex, site);
-        if (subjects.length === 0) continue;
-        const validatedLabel = validatedLabelForCondition(block.text, site.callee);
-        if (validatedLabel === undefined) continue; // compound / non-simple condition
-        for (const subject of subjects) {
-          out.push({
-            controllerBlock: block.index,
-            subjectBinding: subject.binding,
-            ...(subject.property !== undefined ? { subjectProperty: subject.property } : {}),
-            validatedLabel,
-            siteIndex,
+        out.push(
+          ...controllersForCallSite(
+            cfg,
+            block,
             statementIndex,
-            callee: site.callee,
-          });
-        }
+            siteIndex,
+            sites[siteIndex],
+            sites,
+            excludeBarrierCallees,
+            validators,
+          ),
+        );
       }
     }
   }
   return out;
 }
 
-/** Build a per-function barrier index (CDG + name-heuristic controllers). */
+/** Build a per-function barrier index (CDG + resolved alphabet controllers). */
 export function buildBarrierGuardIndex(
   cfg: FunctionCfg,
   options?: BarrierGuardOptions,
 ): BarrierGuardIndex {
-  const controllers = collectBarrierControllers(cfg, options?.excludeBarrierCallees ?? new Set());
+  const controllers = collectBarrierControllers(
+    cfg,
+    options?.excludeBarrierCallees ?? new Set(),
+    options?.validators ?? [],
+  );
   const bySubject = new Map<number, BarrierController[]>();
   for (const c of controllers) {
     const list = bySubject.get(c.subjectBinding);
@@ -551,20 +722,14 @@ function sinkCallTextIndex(
     }
   }
 
-  const leaf = call.callee.includes('.')
-    ? (call.callee.split('.').pop() ?? call.callee)
-    : call.callee;
-  const escaped = leaf.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const re = new RegExp(`\\b${escaped}\\s*\\(`, 'g');
+  const leaf = calleeLeaf(call.callee);
+  const re = new RegExp(String.raw`\b` + escapeRegExpLiteral(leaf) + String.raw`\s*\(`, 'g');
   // How many same-leaf calls appear at or before this site in the statement?
   let ordinal = 0;
   for (let i = 0; i < sinkSiteIndex; i++) {
     const prev = sites[i];
     if (prev?.kind !== 'call' || !prev.callee) continue;
-    const prevLeaf = prev.callee.includes('.')
-      ? (prev.callee.split('.').pop() ?? prev.callee)
-      : prev.callee;
-    if (prevLeaf === leaf) ordinal++;
+    if (calleeLeaf(prev.callee) === leaf) ordinal++;
   }
   let match: RegExpExecArray | null;
   let seen = 0;
@@ -574,6 +739,9 @@ function sinkCallTextIndex(
   }
   return -1;
 }
+
+/** Compound / nullish-coalescing assignment operators that rewrite a binding. */
+const ASSIGN_OP = String.raw`(?:\+|-|\*|/|%|\*\*|<<|>>>|>>|&|\||\^|&&|\|\||\?\?)?=(?!=)`;
 
 /**
  * True when the subject object binding is redefined on the validated branch
@@ -592,12 +760,15 @@ export function subjectBindingAssignedOnValidatedPath(
 ): boolean {
   const b = controller.subjectBinding;
   const receiver = cfg.bindings?.[b]?.name;
-  const escapedRecv = receiver?.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
   // Bare binding assign only — `req.body =` / `req[k] =` are member writes.
-  const assignOp = '(?:\\+|-|\\*|\\/|%|\\*\\*|<<|>>>|>>|&|\\||\\^|&&|\\|\\||\\?\\?)?=(?!=)';
   const assignRe =
-    escapedRecv !== undefined
-      ? new RegExp(`(?<![A-Za-z0-9_$])${escapedRecv}\\s*${assignOp}`)
+    receiver !== undefined
+      ? new RegExp(
+          String.raw`(?<![A-Za-z0-9_$])` +
+            escapeRegExpLiteral(receiver) +
+            String.raw`\s*` +
+            ASSIGN_OP,
+        )
       : null;
 
   for (const blockIndex of validatedRegionBlocks(index, controller)) {
@@ -645,17 +816,29 @@ export function memberPropertyAssignedOnValidatedPath(
   if (!prop) return false;
   const receiver = cfg.bindings?.[controller.subjectBinding]?.name;
   if (!receiver) return false;
-  const escapedProp = prop.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-  const escapedRecv = receiver.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
+  const escapedProp = escapeRegExpLiteral(prop);
+  const escapedRecv = escapeRegExpLiteral(receiver);
   // Identifier start boundary — not `\b`, which fails before `$`-prefixed
   // names (`$req.body =` has no word boundary before `$`). Include compound
   // assignments (`+=`, `||=`, …): `req.body += req.query` reintroduces taint.
   const memberAccess = `(\\.${escapedProp}|\\[['"]${escapedProp}['"]\\])`;
-  const assignOp = '(?:\\+|-|\\*|\\/|%|\\*\\*|<<|>>>|>>|&|\\||\\^|&&|\\|\\||\\?\\?)?=(?!=)';
-  const assignRe = new RegExp(`(?<![A-Za-z0-9_$])${escapedRecv}\\s*${memberAccess}\\s*${assignOp}`);
+  const assignRe = new RegExp(
+    String.raw`(?<![A-Za-z0-9_$])` +
+      escapedRecv +
+      String.raw`\s*` +
+      memberAccess +
+      String.raw`\s*` +
+      ASSIGN_OP,
+  );
   // Destructuring target: `({body: req.body} = …)` writes `req.body` but the
   // member is followed by `}` / `,`, not `=`.
-  const destructureRe = new RegExp(`\\{[^}]*:\\s*${escapedRecv}\\s*${memberAccess}[^}]*\\}\\s*=`);
+  const destructureRe = new RegExp(
+    String.raw`\{[^}]*:\s*` +
+      escapedRecv +
+      String.raw`\s*` +
+      memberAccess +
+      String.raw`[^}]*\}\s*=`,
+  );
   const writeIdx = (text: string): number => {
     const a = text.search(assignRe);
     const d = text.search(destructureRe);

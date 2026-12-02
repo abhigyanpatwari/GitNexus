@@ -266,6 +266,12 @@ export interface FunctionCfg {
    * Omit-when-absent — pre-upgrade channels and hand-built CFGs stay valid.
    */
   readonly functionName?: string;
+  /**
+   * Sorted unique characters that `param0` is proven to lie in (#3913), when
+   * the body is `return /^[class]$/i.test(param0)` (or an expression-bodied
+   * equivalent) with a refused-form-free class. Omit-when-absent.
+   */
+  readonly barrierAlphabet?: string;
   /** Source span of the owning function — anchors the BasicBlock node ids. */
   readonly functionStartLine: number;
   readonly functionEndLine: number;
