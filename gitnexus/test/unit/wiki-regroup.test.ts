@@ -660,6 +660,31 @@ describe('wiki runs that group the files again', () => {
     expect((await savedTree()).at(-1)).toMatchObject({ slug: 'other-2', files: ['jobs/new.ts'] });
   });
 
+  it.each([true, false])(
+    'takes back a new catch-all page when its metadata cannot be saved (saved tree: %s)',
+    async (hadTree) => {
+      await generate(API, { Api: API });
+      if (!hadTree) await fs.rm(path.join(wikiPath, 'module_tree.json'));
+      await commit('jobs/new.ts');
+      const writeFile = fs.writeFile;
+      let rejectMeta = true;
+      const spy = vi.spyOn(fs, 'writeFile').mockImplementation((...args) => {
+        if (rejectMeta && String(args[0]).endsWith('meta.json')) {
+          rejectMeta = false;
+          return Promise.reject(new Error('meta.json not saved'));
+        }
+        return writeFile(...args);
+      });
+
+      await expect(run()).rejects.toThrow('meta.json not saved');
+      spy.mockRestore();
+      await run();
+
+      expect(await pages()).toEqual(['api.md', 'other.md', 'overview.md']);
+      expect(await savedTree()).toEqual((await meta()).moduleTree);
+    },
+  );
+
   it('keeps new files and pending review edits when forcing regeneration', async () => {
     await generate(API, { Api: API });
     const tree = await savedTree();

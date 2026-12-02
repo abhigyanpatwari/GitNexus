@@ -1360,15 +1360,18 @@ export class WikiGenerator {
 
     // Save updated metadata
     this.onProgress('incremental', 95, 'Saving metadata...');
-    if (treeToSave) await this.saveModuleTree(treeToSave);
-    await this.saveWikiMeta({
-      ...existingMeta,
-      fromCommit: currentCommit,
-      generatedAt: new Date().toISOString(),
-      model: this.llmConfig.model,
-      lang: this.effectiveLang(),
-      failedModules: [...this.failedModules],
-    });
+    await this.publishUpdate(
+      {
+        ...existingMeta,
+        fromCommit: currentCommit,
+        generatedAt: new Date().toISOString(),
+        model: this.llmConfig.model,
+        lang: this.effectiveLang(),
+        failedModules: [...this.failedModules],
+      },
+      treeToSave,
+      newOtherPage,
+    );
 
     this.onProgress('done', 100, 'Incremental update complete');
     return { pagesGenerated, mode: 'incremental', failedModules: [...this.failedModules] };
@@ -1739,6 +1742,40 @@ export class WikiGenerator {
       JSON.stringify(meta, null, 2),
       'utf-8',
     );
+  }
+
+  /**
+   * Save the metadata of an incremental update, and the tree it added new files
+   * to. Until meta.json records the update, the previous metadata owns neither
+   * the new page nor the saved tree: a failed save takes both back, so a retry
+   * does not find its own page occupying the name or its own tree looking like
+   * a review edit.
+   */
+  private async publishUpdate(
+    meta: WikiMeta,
+    tree: ModuleTreeNode[] | null,
+    newPage: string | undefined,
+  ): Promise<void> {
+    const treePath = path.join(this.wikiDir, 'module_tree.json');
+    /** The saved tree before this save: null when there was none, undefined while unread. */
+    let previousTree: string | null | undefined;
+    try {
+      if (tree) {
+        previousTree = await fs
+          .readFile(treePath, 'utf-8')
+          .catch((error: NodeJS.ErrnoException) => {
+            if (error.code === 'ENOENT') return null;
+            throw error;
+          });
+        await this.saveModuleTree(tree);
+      }
+      await this.saveWikiMeta(meta);
+    } catch (error) {
+      if (newPage) await fs.rm(newPage, { force: true });
+      if (previousTree === null) await fs.rm(treePath, { force: true });
+      else if (previousTree !== undefined) await fs.writeFile(treePath, previousTree, 'utf-8');
+      throw error;
+    }
   }
 
   private async saveModuleTree(tree: ModuleTreeNode[]): Promise<void> {
