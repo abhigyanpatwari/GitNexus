@@ -578,6 +578,8 @@ export interface RepoMeta {
     dimensions: number;
     /** `local` or a secret-free SHA-256 fingerprint of the HTTP endpoint identity. */
     provider: string;
+    /** Local runtime validation provenance; absent on pre-validation indexes. */
+    runtimeVersion?: string;
     /**
      * Which situation wrote this marker. Absent ≡ `'interrupted'`, so markers
      * written by older versions keep the stricter behavior.
