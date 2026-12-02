@@ -292,6 +292,8 @@ export class LegacyVectorSource {
       this.options.sourceIdentity,
       requests.map((request) => request.nodeId),
     );
+    // An abort during the lookup must not pass when no group needs validation.
+    this.options.signal?.throwIfAborted();
     // One legacy read is active at a time; validation stays in order.
     await inSeries(requests, async ({ nodeId, contentHash, options }) => {
       const group = groups.get(nodeId);
