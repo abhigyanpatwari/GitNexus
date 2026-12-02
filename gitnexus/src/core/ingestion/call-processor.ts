@@ -832,22 +832,10 @@ const matchSpecificity = (fetchURL: string, routeURL: string): number => {
     ).length;
 };
 
-/**
- * Whether a matching call adds to its file's `fetches:` count. The readings of
- * one call share a `site` and count once per route URL: two readings that
- * reach one route are one request, and two that reach two routes leave the
- * accessed keys with two candidate routes, as two requests would.
- */
-const countsForItsFile = (
-  counted: Set<string>,
-  call: ExtractedFetchCall,
-  routeURL: string,
-): boolean => {
-  if (call.site === undefined) return true;
-  const key = `${call.site}\0${routeURL}`;
-  if (counted.has(key)) return false;
-  counted.add(key);
-  return true;
+/** Whether a normalized fetch URL matches a route, linked or tied with another. */
+const matchesSomeRoute = (normalized: string, routeUrlToKeys: Map<string, string[]>): boolean => {
+  for (const routeURL of routeUrlToKeys.keys()) if (routeMatches(normalized, routeURL)) return true;
+  return false;
 };
 
 /**
@@ -903,19 +891,35 @@ export const processNextjsFetchRoutes = (
   // Pre-count how many route URLs each consumer file matches (for confidence
   // attribution). Counts once per call that matches any URL — independent of how
   // many verbs share that URL — so the multi-fetch heuristic is unchanged.
+  //
+  // The readings of one request share a `site`, and count by the routes they
+  // link, the ones the edges below are drawn to: once when they link one route
+  // or none, twice when they link two, which leaves the accessed keys with two
+  // candidate routes as two requests would. The order of the routes plays no part.
   const routeCountByFile = new Map<string, number>();
-  const countedSites = new Set<string>();
-  for (const call of fetchCalls) {
+  const count = (filePath: string, requests: number) =>
+    routeCountByFile.set(filePath, (routeCountByFile.get(filePath) ?? 0) + requests);
+  const linkedRoutes: (string[] | undefined)[] = [];
+  const sites = new Map<number, { filePath: string; routes: Set<string> }>();
+  fetchCalls.forEach((call, index) => {
     const normalized = normalizeFetchURL(call.fetchURL);
-    if (!normalized) continue;
-    for (const routeURL of routeUrlToKeys.keys()) {
-      if (routeMatches(normalized, routeURL)) {
-        if (countsForItsFile(countedSites, call, routeURL))
-          routeCountByFile.set(call.filePath, (routeCountByFile.get(call.filePath) ?? 0) + 1);
-        break;
-      }
+    if (!normalized) return;
+    const routeKeys = matchFetchRouteKeys(normalized, routeUrlToKeys);
+    linkedRoutes[index] = routeKeys;
+    if (!routeKeys && !matchesSomeRoute(normalized, routeUrlToKeys)) return;
+    if (call.site === undefined) {
+      count(call.filePath, 1);
+      return;
     }
-  }
+    let site = sites.get(call.site);
+    if (!site) {
+      site = { filePath: call.filePath, routes: new Set() };
+      sites.set(call.site, site);
+    }
+    // The keys of one URL, one per verb: the first names the URL.
+    if (routeKeys) site.routes.add(routeKeys[0]);
+  });
+  for (const { filePath, routes } of sites.values()) count(filePath, Math.max(routes.size, 1));
 
   const callables = new EnclosingCallableIndex(graph, new Set(fetchCalls.map((c) => c.filePath)));
 
@@ -926,11 +930,8 @@ export const processNextjsFetchRoutes = (
     string,
     { sourceId: string; targetId: string; filePath: string; via: Set<string> }
   >();
-  for (const call of fetchCalls) {
-    const normalized = normalizeFetchURL(call.fetchURL);
-    if (!normalized) continue;
-
-    const routeKeys = matchFetchRouteKeys(normalized, routeUrlToKeys);
+  for (const [index, call] of fetchCalls.entries()) {
+    const routeKeys = linkedRoutes[index];
     if (!routeKeys) continue;
     const sourceId = generateId('File', call.filePath);
     const callable = callables.of(call);

@@ -98,6 +98,57 @@ describe('FETCHES consumer attribution (#3644)', () => {
     expect(reasons(graph)).toEqual(['fetch-url-match|fetches:2', 'fetch-url-match|fetches:2']);
   });
 
+  it.each([
+    { label: 'the catch-all first', order: ['/api/[...path]', '/api/api/status'] },
+    { label: 'the catch-all last', order: ['/api/api/status', '/api/[...path]'] },
+  ])('counts by the routes the readings link, with $label', ({ order }) => {
+    const graph = createKnowledgeGraph();
+    // As written the request reaches the catch-all; under its base, the route
+    // that spells the whole path. Both match the catch-all.
+    const written: ExtractedFetchCall = { ...site(3, FILE, '`${API}/api/status`'), site: 0 };
+    const based: ExtractedFetchCall = { ...written, fetchURL: '`/api/api/status`' };
+
+    processNextjsFetchRoutes(graph, [written, based], new Map(order.map((url) => [url, [url]])));
+
+    expect(reasons(graph)).toEqual(['fetch-url-match|fetches:2', 'fetch-url-match|fetches:2']);
+  });
+
+  it('counts one request when one of its readings ties and links no route', () => {
+    const graph = createKnowledgeGraph();
+    const written: ExtractedFetchCall = { ...site(3, FILE, '`${API}/items/${id}`'), site: 0 };
+    const based: ExtractedFetchCall = { ...written, fetchURL: '`/api/items/${id}`' };
+    const routes = new Map([
+      // The URL as written matches both, with nothing to tell them apart.
+      ['/items/a', ['GET /items/a']],
+      ['/items/b', ['GET /items/b']],
+      ['/api/items/:id', ['GET /api/items/:id']],
+    ]);
+
+    processNextjsFetchRoutes(graph, [written, based], routes);
+
+    // One edge, so no `fetches:` field.
+    expect(reasons(graph)).toEqual(['fetch-url-match']);
+  });
+
+  it('counts a request whose readings both tie once, as a call without a base', () => {
+    const graph = createKnowledgeGraph();
+    const written: ExtractedFetchCall = { ...site(3, FILE, '`${API}/items/${id}`'), site: 0 };
+    const based: ExtractedFetchCall = { ...written, fetchURL: '`/api/items/${id}`' };
+    const other = site(9);
+    const routes = new Map([
+      ['/items/a', ['GET /items/a']],
+      ['/items/b', ['GET /items/b']],
+      ['/api/items/a', ['GET /api/items/a']],
+      ['/api/items/b', ['GET /api/items/b']],
+      ['/api/repos', ['GET /api/repos']],
+    ]);
+
+    processNextjsFetchRoutes(graph, [written, based, other], routes);
+
+    // The tied request and the linked one: two requests, one edge.
+    expect(reasons(graph)).toEqual(['fetch-url-match|fetches:2']);
+  });
+
   it('counts two calls that share no site as two, readings or not', () => {
     const graph = createKnowledgeGraph();
     const first: ExtractedFetchCall = { ...site(3), site: 0 };

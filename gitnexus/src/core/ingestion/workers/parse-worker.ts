@@ -316,7 +316,7 @@ export interface ExtractedFetchCall {
   /**
    * Set by the routes phase on the readings of one call, the URL as written
    * and the URL under its base path. `fetches:` counts a site once per route
-   * URL it matches, so two readings that reach one route are one request.
+   * its readings link, so two readings that link one route are one request.
    */
   site?: number;
 }
