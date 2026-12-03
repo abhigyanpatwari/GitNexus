@@ -628,6 +628,49 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
     ]);
     expect(edges('CALLS', 'App/ImplicitInit.swift')).toEqual(['setup@Drop/Setup.swift']);
   });
+
+  /** Edges of an importer that land in `file`: none for the shapes below. */
+  const landingIn = (importer: string, file: string) =>
+    ['CALLS', 'ACCESSES', 'EXTENDS', 'IMPLEMENTS'].flatMap((type) =>
+      edges(type, importer).filter((edge) => edge.endsWith(`@${file}`)),
+    );
+
+  it.each([
+    // swiftc: `GapHolder.gapRunner` then `GapRunner.run()`; the property's
+    // type is inferred from `GapRunner.shared`.
+    ['a property whose type is inferred', 'GapChainMember', ['GapHolder', 'GapRunner']],
+    // swiftc: `GapHolder.gapRunners` is `[GapRunner]`, so is `map { $0 }`.
+    ['a closure result and a subscript', 'GapChainClosure', ['GapHolder', 'GapRunner']],
+    // swiftc: `GapWrap.gapMap` and `GapWrap.gapValue` bind `T` to `GapRunner`.
+    [
+      'the generic results of a generic type',
+      'GapChainGeneric',
+      ['GapRunner', 'GapWrap', 'GapWrapHolder'],
+    ],
+  ])(
+    'keeps the file of a member applied through %s, where no edge records it',
+    (_shape, importer, kept) => {
+      const file = `App/${importer}.swift`;
+      expect(importTargets(result()).get(file)).toEqual(kept.map((name) => `Gap/${name}.swift`));
+      expect(landingIn(file, 'Gap/GapRunner.swift')).toEqual([]);
+    },
+  );
+
+  it('keeps every file of the module for an implicit `.init(...)` of a type nothing tells', () => {
+    // swiftc: `GapCfg.init(x:)` and `GapCfgDefaulted.init(a:b:)`, the element
+    // type of `GapStore`'s lists, which the importer never spells.
+    const module = Object.keys(DROPS_FIXTURE)
+      .filter((file) => file.startsWith('Gap/'))
+      .sort(compareCodeUnits);
+    for (const [importer, target] of [
+      ['GapInitLabels', 'Gap/GapCfg.swift'],
+      ['GapInitDefaulted', 'Gap/GapCfgDefaulted.swift'],
+    ] as const) {
+      const file = `App/${importer}.swift`;
+      expect(importTargets(result()).get(file)).toEqual(module);
+      expect(landingIn(file, target)).toEqual([]);
+    }
+  });
 });
 
 /** CALLS that leave a matrix importer, recorded on upstream/main before the

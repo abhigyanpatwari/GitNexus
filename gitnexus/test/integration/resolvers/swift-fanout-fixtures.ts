@@ -242,6 +242,34 @@ export const DROPS_FIXTURE: Record<string, string> = {
   'App/ImplicitInit.swift': 'import Drop\n\nfunc use() {\n    setup(.init(x: 1))\n}\n',
   'App/Inferred.swift':
     'import Drop\n\nfunc use() {\n    let r = makeRunner()\n    r.run()\n    _ = r.state\n}\n',
+  // Values only the type checker types (compiled with swiftc 6.4.3; each
+  // `-dump-ast` binds the member to the module's declaration): a member
+  // reached through a chain whose value walk cannot follow a link (a property
+  // whose type is inferred, a generic result), and an implicit `.init(...)`
+  // that no parameter or member type tells.
+  'Gap/GapRunner.swift':
+    'public struct GapRunner {\n    public static let shared = GapRunner()\n    public init() {}\n    public func run() {}\n}\n',
+  'Gap/GapHolder.swift':
+    'public struct GapHolder {\n    public var gapRunner = GapRunner.shared\n    public var gapRunners = [GapRunner.shared]\n    public init() {}\n}\n',
+  'Gap/GapWrap.swift':
+    'public struct GapWrap<T> {\n    public var gapValue: T\n    public init(_ value: T) { self.gapValue = value }\n    public func gapMap<U>(_ f: (T) -> U) -> GapWrap<U> { GapWrap<U>(f(gapValue)) }\n}\n',
+  'Gap/GapWrapHolder.swift':
+    'public struct GapWrapHolder {\n    public var gapWrap = GapWrap(GapRunner.shared)\n    public init() {}\n}\n',
+  'Gap/GapCfg.swift': 'public struct GapCfg {\n    public init(x: Int) {}\n}\n',
+  'Gap/GapCfgDefaulted.swift':
+    'public struct GapCfgDefaulted {\n    public init(a: Int, b: Int = 0) {}\n}\n',
+  'Gap/GapStore.swift':
+    'public struct GapStore {\n    public var gapList = [GapCfg(x: 0)]\n    public var gapDefaulted = [GapCfgDefaulted(a: 0)]\n    public init() {}\n}\n',
+  'App/GapChainMember.swift':
+    'import Gap\n\nfunc chainMember(_ h: GapHolder) {\n    h.gapRunner.run()\n}\n',
+  'App/GapChainClosure.swift':
+    'import Gap\n\nfunc chainClosure(_ h: GapHolder) {\n    h.gapRunners.map { $0 }[0].run()\n}\n',
+  'App/GapChainGeneric.swift':
+    'import Gap\n\nfunc chainGeneric(_ h: GapWrapHolder) {\n    h.gapWrap.gapMap { $0 }.gapValue.run()\n}\n',
+  'App/GapInitLabels.swift':
+    'import Gap\n\nfunc initLabels(_ s: inout GapStore) {\n    s.gapList.append(.init(x: 1))\n}\n',
+  'App/GapInitDefaulted.swift':
+    'import Gap\n\nfunc initDefaulted(_ s: inout GapStore) {\n    s.gapDefaulted.append(.init(a: 1))\n}\n',
 };
 
 /** A type the importer uses only through a `typealias`, in every shape the

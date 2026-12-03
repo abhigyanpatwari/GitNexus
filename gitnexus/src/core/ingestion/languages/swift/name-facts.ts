@@ -199,6 +199,14 @@ export interface SwiftUsedNames {
    *  facts cannot tell: the member, then the names whose declared types
    *  would tell them (none: no name could). */
   readonly untypedMembers?: readonly (readonly string[])[];
+  /** Members (and `subscript`) the file applies through a chain: the member,
+   *  then the members its receiver chain passes through (`?` for a link the
+   *  syntax does not name), root excluded. */
+  readonly chains?: readonly (readonly string[])[];
+  /** Implicit `.init(...)` the file writes that no spelled type tells, by
+   *  the context that could tell it: `call:f` (an argument of `f`), `set:m`
+   *  (assigned to `m`) or `none`. */
+  readonly inits?: readonly string[];
 }
 
 /** Why a file's declarations are unknown. */
@@ -208,11 +216,12 @@ export type SwiftUnknownDeclarations =
   | 'unterminated-to-eof'
   | 'unknown-node'
   | 'unnamed-extended-type'
-  | 'failure';
+  | 'failure'
+  | 'aliases-lost';
 
 /** The version of the recorded name facts; facts of another version are
  *  not read. */
-export const SWIFT_NAME_FACTS_VERSION = 20;
+export const SWIFT_NAME_FACTS_VERSION = 21;
 
 export interface SwiftCaptureSideChannel {
   readonly kind: 'swift';
@@ -251,6 +260,9 @@ export interface SwiftNameFacts {
     readonly extTypes: ReadonlySet<string>;
   };
   readonly aliases: readonly SwiftAlias[];
+  /** True when gathering failed and the file's aliases could not be read
+   *  either: what its aliases stand for is unknown. */
+  readonly aliasesLost?: true;
   readonly uses?: {
     readonly ids: ReadonlySet<string>;
     readonly implicit: ReadonlySet<string>;
@@ -258,6 +270,8 @@ export interface SwiftNameFacts {
     readonly literals: ReadonlySet<string>;
     readonly untypedOps: ReadonlyMap<string, ReadonlySet<string>>;
     readonly untypedMembers: ReadonlyMap<string, ReadonlySet<string>>;
+    readonly chains: ReadonlyMap<string, ReadonlySet<string>>;
+    readonly inits: ReadonlySet<string>;
   };
 }
 
@@ -1866,6 +1880,8 @@ function collectUses(root: SyntaxNode): SwiftUsedNames {
     types: new Set(),
     applications: new Map(),
     memberApplications: new Map(),
+    chains: new Map(),
+    inits: new Set(),
     parents: [],
     starts: [],
     ends: [],
@@ -1908,6 +1924,10 @@ interface UseState {
   /** Members and subscripts applied to values the syntax does not type, by
    *  member (`subscript` for `x[i]`). */
   readonly memberApplications: Map<string, Application[]>;
+  /** The members each member is applied through, by member. */
+  readonly chains: Map<string, Set<string>>;
+  /** The contexts of implicit `.init(...)` no spelled type tells. */
+  readonly inits: Set<string>;
   /** The types of the nodes above the cursor, and where they start and
    *  end. */
   readonly parents: string[];
@@ -2050,6 +2070,7 @@ interface Application {
  *  applications of an expression. */
 function visitTyping(cursor: ReturnType<SyntaxNode['walk']>, type: string, state: UseState): void {
   if (recordBindings(cursor, type, state)) return;
+  if (type === 'prefix_expression') recordImplicitInit(cursor.currentNode, state);
   const at = cursor.startIndex;
   const record = (token: string, operands: readonly OperandKind[]) =>
     recordApplication(state.applications, token, operands, at);
@@ -2070,30 +2091,52 @@ function visitTyping(cursor: ReturnType<SyntaxNode['walk']>, type: string, state
       );
   } else if (type === 'call_expression') {
     // `x[i]`: a call whose arguments are bracketed is a subscript of `x`.
-    const args = cursor.currentNode.namedChildren.at(-1)?.namedChildren[0];
-    if (args?.type === 'value_arguments' && args.text.startsWith('['))
+    if (isSubscriptCall(cursor.currentNode))
       recordMemberUse(state, 'subscript', cursor.currentNode.namedChildren[0] ?? null, at);
   }
 }
 
+/** Whether `call` is a subscript, a call whose arguments are bracketed. */
+function isSubscriptCall(call: SyntaxNode): boolean {
+  const args = call.namedChildren.at(-1)?.namedChildren[0];
+  return args?.type === 'value_arguments' && args.text.startsWith('[');
+}
+
 /** Record a member (or `subscript`) applied to `receiver` at `at`, unless the
- *  syntax types the receiver; with the names that could type it. */
+ *  syntax types the receiver; with the names that could type it. The members
+ *  its receiver chain passes through are recorded either way: the value walk
+ *  follows them only where candidate files type them. */
 function recordMemberUse(
   state: UseState,
   member: string,
   receiver: SyntaxNode | null,
   at: number,
 ): void {
-  const kind = receiverKind(receiver);
+  const links: string[] = [];
+  const kind = receiverKind(receiver, links);
   if (typeof kind === 'object') pushTo(state.memberApplications, member, { at, names: kind.names });
+  for (const link of links) {
+    const known = state.chains.get(member);
+    if (known === undefined) state.chains.set(member, new Set([link]));
+    else known.add(link);
+  }
+}
+
+/** The name a member access names: `?` for a suffix that is no identifier
+ *  (`t.0`). */
+function memberLink(navigation: SyntaxNode): string {
+  const name = navigation.childForFieldName('suffix')?.namedChildren[0];
+  return name?.type === 'simple_identifier' ? identifierText(name.text) : '?';
 }
 
 /** How a member's receiver is typed: a chain (`a.b.c`, `a.b()`, `a[i]`) by
  *  its root, whose members the value walk follows (an operator chain the
  *  grammar runs on by its last operand); a capitalized name as a
  *  type (`Type.shared`, a static access); a call by its callee; anything
- *  else as an operator's operand. */
-function receiverKind(receiver: SyntaxNode | null): OperandKind {
+ *  else as an operator's operand. The members the chain passes through, root
+ *  excluded, are added to `links` (`subscript` for `[i]`, `?` for the result
+ *  of a call of a call). */
+function receiverKind(receiver: SyntaxNode | null, links?: string[]): OperandKind {
   let node = receiver;
   // The grammar attaches a member to a whole operator chain (`a + b.c` reads
   // as `(a + b).c`): the receiver is the chain's last operand.
@@ -2102,18 +2145,95 @@ function receiverKind(receiver: SyntaxNode | null): OperandKind {
     ;
     fields = BINARY_OPERANDS[node?.type ?? '']
   ) {
-    if (node?.type === 'navigation_expression') node = node.childForFieldName('target');
-    else if (fields !== undefined) node = node?.childForFieldName(fields[1]) ?? null;
+    if (node?.type === 'navigation_expression') {
+      links?.push(memberLink(node));
+      node = node.childForFieldName('target');
+    } else if (fields !== undefined) node = node?.childForFieldName(fields[1]) ?? null;
     else break;
   }
-  if (node?.type === 'call_expression') {
-    const callee = node.namedChildren[0] ?? null;
-    return callee?.type === 'navigation_expression' || callee?.type === 'call_expression'
-      ? receiverKind(callee)
-      : calleeKind(callee);
-  }
+  if (node?.type === 'call_expression') return callReceiverKind(node, links);
   if (node?.type === 'simple_identifier' && /^[A-Z]/.test(node.text)) return 'typed';
   return operandKind(node);
+}
+
+/** How the result of a call types a member's receiver: by its callee, whose
+ *  own chain is read too. */
+function callReceiverKind(call: SyntaxNode, links?: string[]): OperandKind {
+  const callee = call.namedChildren[0] ?? null;
+  if (isSubscriptCall(call)) links?.push('subscript');
+  else if (callee?.type === 'call_expression') links?.push('?');
+  return callee?.type === 'navigation_expression' || callee?.type === 'call_expression'
+    ? receiverKind(callee, links)
+    : calleeKind(callee);
+}
+
+/** Nodes an implicit member passes through with the type its context gives
+ *  it: a `return`, a branch, an element of a literal. */
+const CONTEXT_TRANSPARENT: ReadonlySet<string> = new Set([
+  'statements',
+  'function_body',
+  'computed_property',
+  'control_transfer_statement',
+  'if_statement',
+  'switch_entry',
+  'ternary_expression',
+  'array_literal',
+  'dictionary_literal',
+  'tuple_expression',
+  'try_expression',
+  'await_expression',
+]);
+
+/** Record the context of an implicit `.init(...)` (`prefix` is its `.init`)
+ *  unless a type the file spells tells it. */
+function recordImplicitInit(prefix: SyntaxNode, state: UseState): void {
+  if (prefix.childForFieldName('operation')?.type !== '.') return;
+  if (prefix.childForFieldName('target')?.text !== 'init') return;
+  const context = initContext(prefix.parent?.type === 'call_expression' ? prefix.parent : prefix);
+  if (context !== undefined) state.inits.add(context);
+}
+
+/** The context that tells the type `.init(...)` builds: `call:f` when it is
+ *  an argument of `f`, `set:m` when it is assigned to `m`, `none` when
+ *  nothing the syntax names tells it; undefined when a type the file spells
+ *  does (an annotated property, a declared result). */
+function initContext(expression: SyntaxNode): string | undefined {
+  let child = expression;
+  let parent = child.parent;
+  while (parent !== null && CONTEXT_TRANSPARENT.has(parent.type)) {
+    child = parent;
+    parent = child.parent;
+  }
+  switch (parent?.type) {
+    case 'value_argument':
+      return contextOf('call', calleeOfArgument(parent));
+    case 'assignment':
+      return contextOf('set', accessedName(parent.childForFieldName('target')?.namedChildren[0]));
+    case 'property_declaration':
+      return parent.namedChildren.some((c) => c?.type === 'type_annotation') ? undefined : 'none';
+    case 'function_declaration':
+    case 'subscript_declaration':
+      return parent.children.some((c) => c?.type === '->') ? undefined : 'none';
+    default:
+      return 'none';
+  }
+}
+
+const contextOf = (kind: string, name: string): string =>
+  name === '' ? 'none' : `${kind}:${name}`;
+
+/** The name a member access or an identifier ends in; empty for anything
+ *  else. */
+function accessedName(node: SyntaxNode | null | undefined): string {
+  if (node?.type === 'simple_identifier') return identifierText(node.text);
+  const link = node?.type === 'navigation_expression' ? memberLink(node) : '';
+  return link === '?' ? '' : link;
+}
+
+/** The callee of the call a `value_argument` belongs to. */
+function calleeOfArgument(argument: SyntaxNode): string {
+  const call = argument.parent?.parent?.parent;
+  return call?.type === 'call_expression' ? accessedName(call.namedChildren[0]) : '';
 }
 
 /** Declarations whose parameters are visible in their own range. */
@@ -2429,7 +2549,7 @@ function calleeKind(callee: SyntaxNode | null | undefined): OperandKind {
     : UNTYPED;
 }
 /** Standard types: a literal's, and the wrappers. */
-const STANDARD_TYPES: ReadonlySet<string> = new Set([
+export const STANDARD_TYPES: ReadonlySet<string> = new Set([
   ...Object.values(LITERAL_TYPES).flat(),
   ...WRAPPER_TYPES,
 ]);
@@ -2595,6 +2715,8 @@ function usedNames(state: UseState): SwiftUsedNames {
   const literalList = sorted(state.literals);
   const untyped = untypedApplications(state.applications, state);
   const untypedMembers = untypedApplications(state.memberApplications, state);
+  const chainRows = state.chains.size === 0 ? undefined : sortedRows(state.chains);
+  const initList = sorted(state.inits);
   return {
     ids: idList,
     ...(implicitIndices ? { implicit: implicitIndices } : {}),
@@ -2602,7 +2724,21 @@ function usedNames(state: UseState): SwiftUsedNames {
     ...(literalList ? { literals: literalList } : {}),
     ...(untyped.size ? { untypedOps: sortedRows(untyped) } : {}),
     ...(untypedMembers.size ? { untypedMembers: sortedRows(untypedMembers) } : {}),
+    ...(chainRows ? { chains: chainRows } : {}),
+    ...(initList ? { inits: initList } : {}),
   };
+}
+
+/** A file whose gathering failed: its declarations are unknown, and its
+ *  aliases are read the way an unknown file's are, so a type reached through
+ *  one is still reached. When that fails too, what its aliases stand for is
+ *  lost. */
+function failedDeclarations(root: SyntaxNode): ReturnType<typeof collectDeclarations> {
+  try {
+    return { declares: null, unknown: 'failure', aliases: collectAnyAliases(root) };
+  } catch {
+    return { declares: null, unknown: 'aliases-lost' };
+  }
 }
 
 /** Record the name facts of `filePath` from its syntax tree. Gathering never
@@ -2614,7 +2750,7 @@ export function recordSwiftNameFacts(filePath: string, root: SyntaxNode): void {
   try {
     declared = collectDeclarations(root);
   } catch {
-    declared = { declares: null, unknown: 'failure' };
+    declared = failedDeclarations(root);
   }
   try {
     // Imports are top-level statements: decide before walking the whole tree.
@@ -2702,7 +2838,9 @@ const isUsedNames = (uses: Partial<SwiftUsedNames> | undefined): boolean =>
     isNameList(uses.ops) &&
     isNameList(uses.literals) &&
     isRowList(uses.untypedOps) &&
-    isRowList(uses.untypedMembers));
+    isRowList(uses.untypedMembers) &&
+    isRowList(uses.chains) &&
+    isNameList(uses.inits));
 
 const nameSet = (names: readonly string[] | undefined): Set<string> => new Set(names ?? []);
 
@@ -2739,6 +2877,8 @@ const usedSets = (uses: SwiftUsedNames): NonNullable<SwiftNameFacts['uses']> => 
   literals: nameSet(uses.literals),
   untypedOps: rowMap(uses.untypedOps),
   untypedMembers: rowMap(uses.untypedMembers),
+  chains: rowMap(uses.chains),
+  inits: nameSet(uses.inits),
 });
 
 const factsByPayload = new WeakMap<object, SwiftNameFacts | null>();
@@ -2764,6 +2904,7 @@ export function readSwiftNameFacts(parsed: ParsedFile): SwiftNameFacts | undefin
     read = {
       ...(declares === null ? {} : { declares: declaredSets(declares) }),
       aliases: facts.aliases ?? [],
+      ...(facts.unknown === 'aliases-lost' ? { aliasesLost: true as const } : {}),
       ...(uses === undefined ? {} : { uses: usedSets(uses) }),
     };
   factsByPayload.set(payload, read);

@@ -129,20 +129,9 @@
  *     price of keeping candidates for operands the facts cannot type.
  * Known drops (the edge is dropped while resolution still sees the file),
  * each where resolution records no CALLS or ACCESSES into the file either:
- *   - a type-body instance member reached through a chain whose root the
- *     syntax types (a parameter with a written type, a static access) when
- *     the value walk cannot follow the chain's member types (a closure's or
- *     a generic function's result in the middle of the chain), and
- *     resolution records no edge either; an untyped root is not a drop;
- *   - an implicit `.init(...)` whose type is neither a parameter type of a
- *     reached function or initializer, nor a written member's declared type,
- *     nor told otherwise (`let c: Cfg = .init(x: 1)` reaches `Cfg` by name);
- *   - an extension subscript without a label, used through such a chain;
  *   - peers of a macro applied in a file whose macro declaration is in no
  *     file of the run (an SDK macro), and what a macro's expansion uses
- *     beyond its `named` peers when its names are not `arbitrary`;
- *   - a type reached through an alias in a candidate file whose gathering
- *     failed (an extractor failure, which no Swift input is known to cause);
+ *     beyond its `named` peers when its names are not `arbitrary`.
  * A peer a macro adds is declared where the macro is applied (`named`,
  * `prefixed`, `suffixed`, `overloaded` names; `arbitrary` keeps the applying
  * file for every importer). An importer applying a macro keeps the files
@@ -151,7 +140,24 @@
  * A member or subscript applied to a value whose type neither the syntax nor
  * a candidate declaration tells (`visit { $0.run() }`, a chain's member, a
  * generic result) keeps every file declaring or extending a member of that
- * name, never the whole module.
+ * name, never the whole module. So does one applied through a chain with a
+ * link the value walk cannot follow, though its root is typed: a member a
+ * candidate file declares without a type (`var runner = Runner.shared`) or
+ * with one the walk does not follow (a generic parameter, an associated
+ * type, an alias, an SDK type), a member no file declares that the standard
+ * library does not give the chain as it is (`map { }`), or the result of a
+ * call of a call. An element, a wrapped value or a count is followed as it
+ * is, as is a member declared with types the walk follows.
+ * An implicit `.init(...)` no spelled type tells (an annotated constant, a
+ * declared result) is told by the function whose argument it is, when a
+ * candidate file declares one by that name, and by the member it is assigned
+ * to, when a candidate file declares one with types the walk follows. For
+ * any other context the importer keeps every file of its candidate modules,
+ * since the initializer may be an implicit memberwise or default one no file
+ * declares.
+ * A file whose gathering failed has its aliases read the way an unknown
+ * file's are; when that fails too, what they stand for is lost, and every
+ * importer of its module keeps every file of it.
  * An importer with a parse error, or whose uses failed to gather, keeps every
  * edge of its imports, as `main` does.
  * The same name in different Unicode normal forms (NFC/NFD) is no drop:
@@ -163,6 +169,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import { onDemandTargetLists } from '../../scope-resolution/graph-bridge/on-demand-targets.js';
 import {
   readSwiftNameFacts,
+  STANDARD_TYPES,
   WRAPPER_TYPES,
   type SwiftAlias,
   type SwiftNameFacts,
@@ -228,6 +235,17 @@ interface ListIndex {
   readonly subs: Map<string, Set<string>>;
   /** The aliases of the list's files, by alias name. */
   readonly aliases: ReadonlyMap<string, readonly IndexedAlias[]>;
+  /** What the members of a name declare, whatever their owners: whether one
+   *  has no declared type, and the types of the others. */
+  readonly memberTypes: Map<string, MemberTypes>;
+  /** Whether a file of the list lost its aliases (gathering failed twice). */
+  lostAliases: boolean;
+}
+
+/** The declared types of the members of one name. */
+interface MemberTypes {
+  bare: boolean;
+  readonly types: Set<string>;
 }
 
 function addFile(index: FilesByName, name: string, file: string): void {
@@ -275,10 +293,13 @@ function indexList(
     byMember: new Map() as FilesByName,
     subs: new Map<string, Set<string>>(),
     aliases: new Map<string, IndexedAlias[]>(),
+    memberTypes: new Map<string, MemberTypes>(),
+    lostAliases: false,
   };
   for (const file of new Set(list)) {
     const facts = factsOf(file);
     for (const alias of facts?.aliases ?? []) pushTo(index.aliases, alias.name, { ...alias, file });
+    if (facts?.aliasesLost === true) index.lostAliases = true;
     const declares = facts?.declares;
     if (declares === undefined) index.unknown.push(file);
     else {
@@ -418,7 +439,7 @@ function keepDeclaringModules(
 
 /** Index what one file of known declarations declares. */
 function indexDeclarations(
-  index: Omit<ListIndex, 'unknown' | 'aliases'>,
+  index: Omit<ListIndex, 'unknown' | 'aliases' | 'lostAliases'>,
   declares: NonNullable<SwiftNameFacts['declares']>,
   file: string,
 ): void {
@@ -433,10 +454,7 @@ function indexDeclarations(
   addAll(index.byExtended, declares.extended, file);
   addAll(index.byExtType, declares.extTypes, file);
   addRows(index.params, declares.params);
-  for (const [key, types] of declares.members) {
-    addMember(index.members, key, types, file);
-    addFile(index.byMember, key.slice(key.indexOf('.') + 1), file);
-  }
+  for (const [key, types] of declares.members) indexMember(index, key, types, file);
   addAll(index.anyOperand, declares.anyOps, file);
   addAll(index.byToken, declares.anyOps, file);
   for (const token of declares.retypeOps) index.retypes.add(token);
@@ -554,7 +572,7 @@ export function swiftOnDemandImportTargets(
   ];
   const lists = [...candidates, ...ownModuleIndexes(run, parsed, indexes, factsOf)];
   const kept = new Set<string>();
-  keepSpelledNames(lists, uses, kept);
+  keepSpelledNames(candidates, lists, uses, kept);
   const reached = reachNames(lists, uses.ids, kept);
   keepAppliedMacros(candidates, lists, uses.ids, macros, kept);
   // The declared results of what it reaches, in candidate files and, for a
@@ -569,6 +587,8 @@ export function swiftOnDemandImportTargets(
   // An implicit `.init(...)` may be of a parameter type of what it reaches.
   if (uses.implicit.has('init')) addParameterTypes(reached, scope, values);
   keepValueMembers(lists, reached, values, kept);
+  keepOpaqueChains(lists, uses.chains, kept);
+  keepUntoldInits(candidates, lists, uses.inits, kept);
   keepOverloads(lists, uses, reached, results, kept);
   keepConformanceDefaults(lists, facts?.declares, uses.ids, kept);
   // A file resolution reached (a member through a value of a type the
@@ -579,14 +599,18 @@ export function swiftOnDemandImportTargets(
   return kept;
 }
 
-/** Keep the files without known declarations, the files declaring an
- *  implicit member the importer writes, and those declaring an operator it
- *  uses. */
+/** Keep the files without known declarations (and every file of a module
+ *  with a file whose aliases are lost), the files declaring an implicit
+ *  member the importer writes, and those declaring an operator it uses. */
 function keepSpelledNames(
+  candidates: readonly ListIndex[],
   lists: readonly ListIndex[],
   uses: NonNullable<SwiftNameFacts['uses']>,
   kept: Set<string>,
 ): void {
+  // What an alias of a file that lost them stands for is unknown: every file
+  // of its module may be what the importer reaches through it.
+  for (const index of candidates) if (index.lostAliases) keepAll(kept, index.files);
   for (const index of lists) {
     keepAll(kept, index.unknown);
     for (const name of uses.implicit) keepAll(kept, index.byImplicit.get(name));
@@ -621,8 +645,21 @@ function ownModuleIndexes(
   factsOf: (file: string) => SwiftNameFacts | undefined,
 ): ListIndex[] {
   return (swiftModuleFilesOf(indexes, parsed.filePath) ?? []).map((files) => {
-    const { aliases, supers, bases, results, params, members } = indexFor(run, files, factsOf);
-    return { ...indexList([], factsOf), aliases, supers, bases, results, params, members };
+    const { aliases, supers, bases, results, params, members, memberTypes } = indexFor(
+      run,
+      files,
+      factsOf,
+    );
+    return {
+      ...indexList([], factsOf),
+      aliases,
+      supers,
+      bases,
+      results,
+      params,
+      members,
+      memberTypes,
+    };
   });
 }
 
@@ -631,6 +668,26 @@ function ownModuleIndexes(
 interface MemberEntry {
   readonly files: Set<string>;
   readonly types: Set<string>;
+}
+
+/** Index a member of a type body or extension: its owner's table, the files
+ *  declaring a member of its name, and what members of its name declare. */
+function indexMember(
+  index: Pick<ListIndex, 'members' | 'byMember' | 'memberTypes'>,
+  key: string,
+  types: ReadonlySet<string>,
+  file: string,
+): void {
+  addMember(index.members, key, types, file);
+  const name = key.slice(key.indexOf('.') + 1);
+  addFile(index.byMember, name, file);
+  let declared = index.memberTypes.get(name);
+  if (declared === undefined) {
+    declared = { bare: false, types: new Set() };
+    index.memberTypes.set(name, declared);
+  }
+  if (types.size === 0) declared.bare = true;
+  for (const type of types) declared.types.add(type);
 }
 
 function addMember(
@@ -822,9 +879,137 @@ function keepUntypedMembers(
   kept: Set<string>,
 ): void {
   for (const [member, names] of untypedMembers) {
-    if (names.size > 0 && [...names].every((name) => typesName(lists, name))) continue;
-    for (const index of lists) keepAll(kept, index.byMember.get(member));
+    if (names.size > 0 && [...names].every((name) => walksName(lists, name))) continue;
+    keepMembers(lists, member, kept);
   }
+}
+
+/** Keep the files declaring or extending a member of this name. */
+function keepMembers(lists: readonly ListIndex[], member: string, kept: Set<string>): void {
+  for (const index of lists) keepAll(kept, index.byMember.get(member));
+}
+
+/** Whether the value walk follows a value `name` stands for: a candidate
+ *  file types it (`typesName`), by types the walk follows. */
+function walksName(lists: readonly ListIndex[], name: string): boolean {
+  if (!typesName(lists, name)) return false;
+  for (const index of lists)
+    for (const types of index.results.get(name) ?? [])
+      for (const type of types) if (!walksType(lists, type)) return false;
+  return true;
+}
+
+/** Whether the value walk follows a value of declared type `type`: a type
+ *  a candidate file declares (not an alias, whose right side it does not
+ *  read) or a standard one. A generic parameter, an associated type or an
+ *  SDK type is none of them. */
+function walksType(lists: readonly ListIndex[], type: string): boolean {
+  if (STANDARD_TYPES.has(type)) return true;
+  if (lists.some((index) => index.aliases.has(type))) return false;
+  return lists.some((index) => index.types.has(type) || index.members.has(type));
+}
+
+/** Members the standard library gives a value without leaving the module
+ *  types the chain went through: an element, the wrapped value, a count.
+ *  A chain through one is followed as it is. */
+const TRANSPARENT_LINKS: ReadonlySet<string> = new Set([
+  'self',
+  'subscript',
+  'first',
+  'last',
+  'min',
+  'max',
+  'count',
+  'isEmpty',
+  'indices',
+  'lazy',
+  'values',
+  'keys',
+  'filter',
+  'sorted',
+  'reversed',
+  'shuffled',
+  'prefix',
+  'suffix',
+  'dropFirst',
+  'dropLast',
+  'randomElement',
+  'unsafelyUnwrapped',
+  'description',
+]);
+
+/** Whether the value walk cannot follow a link of a chain: the member is
+ *  declared by candidate files without a type, or with types it does not
+ *  follow; a member no file declares and the standard library does not give
+ *  the chain as it is (a closure's or a generic function's result); a link
+ *  the syntax does not name (`?`). */
+function opaqueLink(lists: readonly ListIndex[], link: string): boolean {
+  if (link === '?') return true;
+  let declared = false;
+  for (const index of lists) {
+    const info = index.memberTypes.get(link);
+    if (info === undefined) continue;
+    declared = true;
+    if (info.bare || [...info.types].some((type) => !walksType(lists, type))) return true;
+  }
+  return (
+    !declared && !TRANSPARENT_LINKS.has(link) && !CAPITALIZED.test(link) && !isStatic(lists, link)
+  );
+}
+
+/** Whether a candidate file declares an enum case or a static member of this
+ *  name that no member entry records (`Kind.alpha.label`): a value of its
+ *  owner, which the importer spells. */
+function isStatic(lists: readonly ListIndex[], name: string): boolean {
+  return lists.some((index) => index.byImplicit.has(name));
+}
+
+/** A capitalized link of a chain names a type (`Svc.Model.shared`), which
+ *  the importer writes. */
+const CAPITALIZED = /^[A-Z]/;
+
+/** A member applied through a chain with a link the value walk cannot follow
+ *  is applied to a value nothing types: the files declaring or extending a
+ *  member of its name stay (`h.runner.run()`, with `runner` inferred). */
+function keepOpaqueChains(
+  lists: readonly ListIndex[],
+  chains: ReadonlyMap<string, ReadonlySet<string>>,
+  kept: Set<string>,
+): void {
+  for (const [member, links] of chains)
+    if ([...links].some((link) => opaqueLink(lists, link))) keepMembers(lists, member, kept);
+}
+
+/** An implicit `.init(...)` no spelled type tells builds the type its
+ *  context gives it. An argument of a function a candidate file declares, or
+ *  a member it declares with a type the walk follows, tells it (the walk
+ *  reaches those types); any other context may need an initializer the
+ *  facts do not index, including the memberwise and default ones nothing
+ *  declares, so the importer keeps every file of its candidate lists. */
+function keepUntoldInits(
+  candidates: readonly ListIndex[],
+  lists: readonly ListIndex[],
+  contexts: ReadonlySet<string>,
+  kept: Set<string>,
+): void {
+  for (const context of contexts) {
+    if (initTold(lists, context)) continue;
+    for (const index of candidates) keepAll(kept, index.files);
+    return;
+  }
+}
+
+/** Whether candidate files tell the type of an implicit `.init(...)` in
+ *  `context` (`call:f`, `set:m`, `none`). */
+function initTold(lists: readonly ListIndex[], context: string): boolean {
+  const colon = context.indexOf(':');
+  const name = context.slice(colon + 1);
+  if (context.startsWith('call:')) return lists.some((index) => index.params.has(name));
+  return (
+    context.startsWith('set:') &&
+    lists.some((index) => index.memberTypes.has(name)) &&
+    !opaqueLink(lists, name)
+  );
 }
 
 /** A token applied to an operand whose type the facts cannot tell keeps

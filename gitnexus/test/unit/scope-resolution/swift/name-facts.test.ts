@@ -70,6 +70,24 @@ function reaches(use: string, target: string): boolean {
   return kept?.has(targetFile) ?? false;
 }
 
+/** A parsed file of `source` (none: a file without facts). */
+const parsedOf = (filePath: string, source: string | undefined): ParsedFile => {
+  if (source !== undefined) emitSwiftScopeCaptures(source, filePath);
+  return {
+    filePath,
+    moduleScope: `scope:${filePath}`,
+    captureSideChannel: source === undefined ? undefined : collectSwiftCaptureSideChannel(filePath),
+  } as unknown as ParsedFile;
+};
+/** The indexes of an importer whose one `import Mod` has `targets` as files. */
+const indexesFor = (targets: readonly string[]) =>
+  ({
+    imports: {
+      statementsAt: () => targets.map((file) => ({ kind: 'namespace', targetFile: file })),
+      groupTargets: () => undefined,
+    },
+  }) as unknown as ScopeResolutionIndexes;
+
 describe.skipIf(!swiftAvailable)('Swift declared names, by how another file reaches them', () => {
   it.each([
     ['struct', 'public struct Model {}', 'Model'],
@@ -836,6 +854,59 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
     expect(rows).toEqual(members);
   });
 
+  it.each([
+    ['a property of a typed parameter', 'func f(_ h: H) { h.runner.run() }', [['run', 'runner']]],
+    [
+      'a closure result and a subscript in the chain',
+      'func f(_ h: H) { h.items.map { $0 }[0].run() }',
+      [
+        ['map', 'items'],
+        ['run', 'items', 'map', 'subscript'],
+        ['subscript', 'items', 'map'],
+      ],
+    ],
+    ['a static chain on a type', 'let v = Type0.shared.data', [['data', 'shared']]],
+    ['a call of a call', 'func f(_ h: H) { h.make()().run() }', [['run', '?', 'make']]],
+    ['a member of the parameter itself', 'func f(_ h: H) { h.run() }', []],
+  ])('records the members a chain passes through for %s', (_shape, source, rows) => {
+    const chains = [...importer(source).chains].map(([member, links]) => [
+      member,
+      ...[...links].sort(compareCodeUnits),
+    ]);
+    expect(chains).toEqual(rows);
+  });
+
+  it.each([
+    [
+      'an argument of a call',
+      'func f(_ s: inout S) { s.list.append(.init(x: 1)) }',
+      ['call:append'],
+    ],
+    ['an argument of a function', 'func f() { setup(.init(x: 1)) }', ['call:setup']],
+    ['a value assigned to a member', 'func f(_ h: H) { h.cfg = .init(x: 1) }', ['set:cfg']],
+    [
+      'a value assigned to a variable',
+      'func f() { var c = Cfg(x: 0); c = .init(x: 1) }',
+      ['set:c'],
+    ],
+    ['a value nothing tells', 'func f() { _ = .init(x: 1) }', ['set:_']],
+    ['an operand', 'func f(_ c: Cfg) -> Bool { c == .init(x: 1) }', ['none']],
+    ['a closure result', 'func f() { run { .init(x: 1) } }', ['none']],
+    ['the member `.init` itself, not called', 'func f() { let g: (Int) -> Cfg = .init }', []],
+    ['an annotated constant', 'func f() { let c: Cfg = .init(x: 1) }', []],
+    ['an annotated array element', 'func f() { let c: [Cfg] = [.init(x: 1), .init(x: 2)] }', []],
+    ['a declared result', 'func f() -> Cfg { .init(x: 1) }', []],
+    [
+      'a returned branch',
+      'func f(_ b: Bool) -> Cfg {\n    if b { return .init(x: 1) }\n    return b ? .init(x: 2) : .init(x: 3)\n}',
+      [],
+    ],
+    ['an annotated computed property', 'struct W { var c: Cfg { .init(x: 1) } }', []],
+    ['a call of `Cfg.init`, which names its type', 'func f() { _ = Cfg.init(x: 1) }', []],
+  ])('records the context of an implicit `.init(...)` as %s', (_shape, source, contexts) => {
+    expect([...importer(source).inits]).toEqual(contexts);
+  });
+
   it('records `~=` for a `case` pattern, which matches through it unwritten', () => {
     expect(
       importer(
@@ -1280,7 +1351,10 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms they do not model are 
     expect(facts).toBeDefined();
     expect(facts?.declares).toBeUndefined();
     expect(facts?.uses).toBeUndefined();
-    expect(collectSwiftCaptureSideChannel('Mod/Broken.swift')?.nameFacts.unknown).toBe('failure');
+    // Its aliases could not be read either.
+    expect(collectSwiftCaptureSideChannel('Mod/Broken.swift')?.nameFacts.unknown).toBe(
+      'aliases-lost',
+    );
   });
 
   it('reads uses without parent or sibling lookups, whose cost grows with depth', () => {
@@ -1364,23 +1438,6 @@ describe.skipIf(!swiftAvailable)('Swift name facts: file-private declarations', 
 });
 
 describe.skipIf(!swiftAvailable)('swiftOnDemandImportTargets fails open', () => {
-  const parsedOf = (filePath: string, source: string | undefined): ParsedFile => {
-    if (source !== undefined) emitSwiftScopeCaptures(source, filePath);
-    return {
-      filePath,
-      moduleScope: `scope:${filePath}`,
-      captureSideChannel:
-        source === undefined ? undefined : collectSwiftCaptureSideChannel(filePath),
-    } as unknown as ParsedFile;
-  };
-  const indexesFor = (targets: readonly string[]) =>
-    ({
-      imports: {
-        statementsAt: () => targets.map((file) => ({ kind: 'namespace', targetFile: file })),
-        groupTargets: () => undefined,
-      },
-    }) as unknown as ScopeResolutionIndexes;
-
   it('keeps every edge of an importer without facts', () => {
     const importer = parsedOf('App/U.swift', undefined);
     expect(
@@ -1414,10 +1471,13 @@ describe.skipIf(!swiftAvailable)('swiftOnDemandImportTargets fails open', () => 
     const kept = swiftOnDemandImportTargets(importer, indexesFor([...files.keys()]), (file) =>
       files.get(file),
     );
+    // A file whose gathering threw lost its aliases, which may stand for any
+    // file: the whole module is kept.
     expect([...(kept ?? [])].sort(compareCodeUnits)).toEqual([
       'Mod/Broken.swift',
       'Mod/NoFacts.swift',
       'Mod/Threw.swift',
+      'Mod/Unused.swift',
       'Mod/Used.swift',
     ]);
   });
@@ -1463,5 +1523,174 @@ describe.skipIf(!swiftAvailable)('swiftOnDemandImportTargets fails open', () => 
     expect(keptFor('let m: Svc.Model? = nil')).toEqual(['Mod/Svc.swift', 'Mod/User.swift']);
     // `Model` alone is another type's name: the owner is not reached.
     expect(keptFor('struct Model {}\nlet m: Model? = nil')).toEqual([]);
+  });
+});
+
+/**
+ * Values only the type checker types. Each module below compiles with swiftc
+ * 6.4.3 (the `-dump-ast` of the importer binds the member to the module's
+ * declaration), and resolution records no edge for it, so the persisted
+ * import edge is the only record of the dependency.
+ */
+describe.skipIf(!swiftAvailable)('Swift import X: values only the type checker types', () => {
+  /** The files of `files` an importer writing `use` keeps. */
+  const keptOf = (files: Map<string, ParsedFile>, use: string): string[] => {
+    const kept = swiftOnDemandImportTargets(
+      parsedOf('App/U.swift', `import Mod\n\n${use}\n`),
+      indexesFor([...files.keys()]),
+      (file) => files.get(file),
+    );
+    return [...(kept ?? [])].sort(compareCodeUnits);
+  };
+  const keptFor = (module: Record<string, string>, use: string): string[] =>
+    keptOf(
+      new Map(Object.entries(module).map(([file, source]) => [file, parsedOf(file, source)])),
+      use,
+    );
+
+  const CHAINS: Record<string, string> = {
+    'Mod/Runner.swift':
+      'public struct Runner {\n    public static let shared = Runner()\n    public func run() {}\n}\n',
+    // Declares a `run` of its own: kept for a receiver nothing types.
+    'Mod/Other.swift': 'public struct Other {\n    public func run() {}\n}\n',
+    'Mod/Holder.swift':
+      'public struct Holder {\n    public var runner = Runner.shared\n    public var runners = [Runner.shared]\n    public var typed: Runner = Runner.shared\n    public var list: [Runner] = []\n}\n',
+    'Mod/Wrap.swift':
+      'public struct Wrap<T> {\n    public var value: T\n    public func map<U>(_ f: (T) -> U) -> Wrap<U> { fatalError() }\n}\n',
+    'Mod/WrapHolder.swift':
+      'public struct WrapHolder {\n    public var wrap = Wrap(value: Runner.shared)\n}\n',
+    // An enum whose case is a link of a chain, and a decoy declaring `label`.
+    'Mod/Kind.swift':
+      'public enum Kind {\n    case alpha\n    public struct Inner {\n        public static let label = 1\n    }\n    public var label: Int { 0 }\n}\n',
+    'Mod/Decoy.swift': 'public struct Decoy {\n    public var label = 0\n}\n',
+  };
+
+  it.each([
+    [
+      'a property whose type is inferred',
+      'func f(_ h: Holder) { h.runner.run() }',
+      ['Mod/Holder.swift', 'Mod/Other.swift', 'Mod/Runner.swift'],
+    ],
+    [
+      'a closure result and a subscript, through a property whose type is inferred',
+      'func f(_ h: Holder) { h.runners.map { $0 }[0].run() }',
+      // `Wrap.map` too: `map` is applied to the same untyped `runners`.
+      ['Mod/Holder.swift', 'Mod/Other.swift', 'Mod/Runner.swift', 'Mod/Wrap.swift'],
+    ],
+    [
+      'the generic results of a generic type',
+      'func f(_ h: WrapHolder) { h.wrap.map { $0 }.value.run() }',
+      ['Mod/Other.swift', 'Mod/Runner.swift', 'Mod/Wrap.swift', 'Mod/WrapHolder.swift'],
+    ],
+  ])('keeps the files declaring the member applied through %s', (_shape, use, kept) => {
+    expect(keptFor(CHAINS, use)).toEqual(kept);
+  });
+
+  it.each([
+    [
+      'a property with a declared type',
+      'func f(_ h: Holder) { h.typed.run() }',
+      ['Mod/Holder.swift', 'Mod/Runner.swift'],
+    ],
+    [
+      'an element of a standard collection',
+      'func f(_ h: Holder) { h.list[0].run() }',
+      ['Mod/Holder.swift', 'Mod/Runner.swift'],
+    ],
+    ['an enum case', 'let v = Kind.alpha.label', ['Mod/Kind.swift']],
+    ['a nested type', 'let v = Kind.Inner.label', ['Mod/Kind.swift']],
+  ])('follows the chain through %s, and keeps only the types reached', (_shape, use, kept) => {
+    expect(keptFor(CHAINS, use)).toEqual(kept);
+  });
+
+  const CONFIGS: Record<string, string> = {
+    'Mod/Cfg.swift': 'public struct Cfg {\n    public init(x: Int) {}\n}\n',
+    'Mod/Store.swift':
+      'public struct Store {\n    public var list = [Cfg(x: 0)]\n    public var cfg: Cfg = Cfg(x: 0)\n}\n',
+    'Mod/Setup.swift': 'public func setup(_ c: Cfg) {}\n',
+    'Mod/Unused.swift': 'public struct Unused {}\n',
+  };
+
+  it.each([
+    [
+      'an argument of a standard function',
+      'func f(_ s: inout Store) { s.list.append(.init(x: 1)) }',
+    ],
+    ['an operand', 'func f(_ c: Cfg) -> Bool { c == .init(x: 1) }'],
+    ['a closure result', 'func f() { run { .init(x: 1) } }'],
+  ])('keeps every file of the module for an implicit `.init(...)` as %s', (_shape, use) => {
+    expect(keptFor(CONFIGS, use)).toEqual(Object.keys(CONFIGS).sort(compareCodeUnits));
+  });
+
+  it.each([
+    [
+      'an argument of a function a file declares',
+      'func f() { setup(.init(x: 1)) }',
+      ['Mod/Cfg.swift', 'Mod/Setup.swift'],
+    ],
+    [
+      'a value assigned to a member declared with a type',
+      'func f(_ s: inout Store) { s.cfg = .init(x: 1) }',
+      ['Mod/Cfg.swift', 'Mod/Store.swift'],
+    ],
+    ['an annotated constant', 'func f() { let c: Cfg = .init(x: 1) }', ['Mod/Cfg.swift']],
+    ['a declared result', 'func f() -> Cfg { .init(x: 1) }', ['Mod/Cfg.swift']],
+  ])('keeps only the type an implicit `.init(...)` is told by, as %s', (_shape, use, kept) => {
+    expect(keptFor(CONFIGS, use)).toEqual(kept);
+  });
+
+  /** A parsed file whose gathering throws on its root's children, and, with
+   *  `lost`, on a walk of its tree too. */
+  const failing = (filePath: string, source: string, lost: boolean): ParsedFile => {
+    const root = getSwiftParser().parse(source).rootNode as unknown as SyntaxNode;
+    recordSwiftNameFacts(
+      filePath,
+      new Proxy(root, {
+        get(target, key) {
+          if (key === 'children' || (lost && key === 'walk')) throw new Error('boom');
+          const value = Reflect.get(target, key, target);
+          return typeof value === 'function' ? value.bind(target) : value;
+        },
+      }),
+    );
+    return {
+      filePath,
+      moduleScope: `scope:${filePath}`,
+      captureSideChannel: collectSwiftCaptureSideChannel(filePath),
+    } as unknown as ParsedFile;
+  };
+  const ALIAS_SOURCE = 'public typealias Handle = Resource\n';
+
+  it('reads the aliases of a file whose gathering failed, so a type reached through one is kept', () => {
+    const alias = failing('Mod/Alias.swift', ALIAS_SOURCE, false);
+    expect(collectSwiftCaptureSideChannel('Mod/Alias.swift')?.nameFacts.unknown).toBe('failure');
+    expect(readSwiftNameFacts(alias)?.aliases).toEqual([{ name: 'Handle', of: ['Resource'] }]);
+    const files = new Map<string, ParsedFile>([
+      ['Mod/Alias.swift', alias],
+      [
+        'Mod/Resource.swift',
+        parsedOf(
+          'Mod/Resource.swift',
+          'public struct Resource {\n    public static func make() {}\n}\n',
+        ),
+      ],
+      ['Mod/Unrelated.swift', parsedOf('Mod/Unrelated.swift', 'public struct Unrelated {}\n')],
+    ]);
+    expect(keptOf(files, 'func f() { Handle.make() }')).toEqual([
+      'Mod/Alias.swift',
+      'Mod/Resource.swift',
+    ]);
+  });
+
+  it('keeps every file of a module with a file whose aliases are lost, for every importer', () => {
+    const files = new Map<string, ParsedFile>([
+      ['Mod/Alias.swift', failing('Mod/Alias.swift', ALIAS_SOURCE, true)],
+      ['Mod/Resource.swift', parsedOf('Mod/Resource.swift', 'public struct Resource {}\n')],
+      ['Mod/Unrelated.swift', parsedOf('Mod/Unrelated.swift', 'public struct Unrelated {}\n')],
+    ]);
+    expect(readSwiftNameFacts(files.get('Mod/Alias.swift')!)?.aliasesLost).toBe(true);
+    expect(keptOf(files, 'func f() { Handle.make() }')).toEqual(
+      [...files.keys()].sort(compareCodeUnits),
+    );
   });
 });
