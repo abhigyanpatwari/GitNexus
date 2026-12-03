@@ -2426,7 +2426,8 @@ function expandWildcard(
       expanded.push(expandedEdge(name, def, via === OWN_ITEM_VIA ? undefined : via));
     }
   }
-  return expanded;
+  // Every name hidden from this importer: the statement still imports the file.
+  return expanded.length === 0 ? [edge] : expanded;
 
   function expandedEdge(
     name: string,
