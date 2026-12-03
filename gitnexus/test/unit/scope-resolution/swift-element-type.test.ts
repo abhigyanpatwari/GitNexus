@@ -19,7 +19,13 @@ describe('Swift elementTypeOf', () => {
     ['[[User]]', '[User]'],
     ['[String: User]', undefined],
     ['[Int: User]', undefined],
-    ['Array<User>', undefined],
+    ['Array<User>', 'User'],
+    ['Array<User>?', 'User'],
+    ['Swift.Array<User>', 'User'],
+    ['Array<[User]>', '[User]'],
+    ['Dictionary<Int, User>', undefined],
+    ['Set<User>', undefined],
+    ['ContiguousArray<User>', undefined],
     ['User', undefined],
   ])('index route on %s reads %s', (type, element) => {
     expect(elementTypeOf?.(type, { kind: 'index' })).toBe(element);

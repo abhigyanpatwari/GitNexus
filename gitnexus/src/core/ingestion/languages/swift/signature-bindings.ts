@@ -42,7 +42,10 @@ export function synthesizeSwiftSignatureBindings(fnNode: SyntaxNode): CaptureMat
     if (bodyNode !== null) {
       for (const p of params) {
         if (p.type === null || p.name === '') continue;
-        out.push(buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, p.type));
+        // `p.type` keeps only `Array` of `Array<User>`; the written spelling is
+        // what the index step reads for the element.
+        const written = p.rawType && p.rawType !== p.type ? p.rawType : undefined;
+        out.push(buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, p.type, written));
       }
     }
   }
@@ -70,11 +73,18 @@ function buildBindingMatch(
   sourceTag: '@type-binding.parameter' | '@type-binding.return',
   name: string,
   typeText: string,
+  declaredSpelling?: string,
 ): CaptureMatch {
   const m: Record<string, Capture> = {
     [sourceTag]: nodeToCapture(sourceTag, anchorNode),
     '@type-binding.name': syntheticCapture('@type-binding.name', anchorNode, name),
     '@type-binding.type': syntheticCapture('@type-binding.type', anchorNode, typeText),
   };
+  if (declaredSpelling !== undefined)
+    m['@type-binding.declared-spelling'] = syntheticCapture(
+      '@type-binding.declared-spelling',
+      anchorNode,
+      declaredSpelling,
+    );
   return m;
 }

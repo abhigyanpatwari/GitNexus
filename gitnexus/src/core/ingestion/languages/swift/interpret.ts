@@ -62,7 +62,13 @@ export function interpretSwiftTypeBinding(captures: CaptureMatch): ParsedTypeBin
   else if (captures['@type-binding.alias'] !== undefined) source = 'assignment-inferred';
   else if (captures['@type-binding.return'] !== undefined) source = 'return-annotation';
 
-  return { boundName: nameCap.text, rawTypeName: rawType, source };
+  const declaredSpelling = captures['@type-binding.declared-spelling']?.text;
+  return {
+    boundName: nameCap.text,
+    rawTypeName: rawType,
+    ...(declaredSpelling === undefined ? {} : { declaredSpelling }),
+    source,
+  };
 }
 
 export function normalizeSwiftTypeName(text: string): string {
@@ -99,15 +105,16 @@ function stripArraySugar(text: string): string {
 /**
  * `elementTypeOf` for Swift: `repos[0]` on `[User]` (or `[User]?` / `[User]!`,
  * indexed through `?[` / `![`) yields `User`. A dictionary (`[K: V]`) is keyed
- * and yields `V?`, so it declines, as does any other spelling. `Array<User>`
- * is not answered: parameter capture keeps only `Array`. A range subscript
+ * and yields `V?`, so it declines. `Array<User>` (also `Swift.Array<User>`)
+ * yields `User`; every other generic declines. A range subscript
  * (`repos[0..<2]`) never reaches here: the chain walker mints no index step for it.
  */
 export function swiftElementType(type: string, via: ElementAccessRoute): string | undefined {
   if (via.kind !== 'index') return undefined;
   const container = stripOptional(type.trim());
   const element = stripArraySugar(container);
-  return element === container ? undefined : element;
+  if (element !== container) return element;
+  return /^(?:Swift\.)?Array<(.+)>$/.exec(container)?.[1].trim();
 }
 
 /**
