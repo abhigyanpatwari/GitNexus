@@ -345,6 +345,36 @@ function builtinMutationImports(file: ParsedFile): Map<string, string> {
   return builtinImports;
 }
 
+/** Whether a name no scope binds is one of `builtins`. */
+function unboundBuiltin(
+  current: Name,
+  member: string | undefined,
+  builtins: ReadonlySet<string>,
+): boolean {
+  return !member && builtins.has(current.name);
+}
+
+/** Whether a star import starts after `range`; `;` can put one on the same line. */
+function starImportAfter(context: WriteContext, { startLine, startCol }: Range): boolean {
+  return context.starImports.some(
+    ({ line, col }) => line > startLine || (line === startLine && col > startCol),
+  );
+}
+
+/** Whether the import at `key` binding `current` names one of `builtins`. */
+function importedBuiltin(
+  context: WriteContext,
+  current: Name,
+  member: string | undefined,
+  builtins: ReadonlySet<string>,
+  key: string,
+): boolean {
+  const imported = context.builtinImports.get(current.name + '\0' + key);
+  return member
+    ? imported === 'builtins' && builtins.has(member)
+    : imported !== undefined && builtins.has(imported);
+}
+
 /** One step from a callee spelling: a verdict, or the name it was copied from. */
 function builtinStep(
   context: WriteContext,
@@ -356,20 +386,14 @@ function builtinStep(
   const scope = scopeAt(context, current.range);
   if (!scope) return false;
   const claim = claimAt(context, scope, current);
-  if (claim.status === 'absent') return !member && builtins.has(current.name);
+  if (claim.status === 'absent') return unboundBuiltin(current, member, builtins);
   const selected = claim.claims.length === 1 ? claim.claims[0] : undefined;
   if (!selected || claim.scope?.filePath !== context.file.filePath) return false;
   const key = sourceRangeKey(selected.range);
   if (selected.kind === 'import') {
     // Lexical lookup keeps the explicit import; CPython binds the later star import's name.
-    const { startLine, startCol } = selected.range;
-    const later = ({ line, col }: { line: number; col: number }) =>
-      line > startLine || (line === startLine && col > startCol);
-    if (rebindable && context.starImports.some(later)) return false;
-    const imported = context.builtinImports.get(current.name + '\0' + key);
-    return member
-      ? imported === 'builtins' && builtins.has(member)
-      : imported !== undefined && builtins.has(imported);
+    if (rebindable && starImportAfter(context, selected.range)) return false;
+    return importedBuiltin(context, current, member, builtins, key);
   }
   const rhs = context.assignments.get(key);
   if (rhs?.kind !== 'name' || (member && rhs.member)) return false;
