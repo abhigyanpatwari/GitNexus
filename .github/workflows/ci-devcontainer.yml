@@ -54,7 +54,6 @@ jobs:
         run: |
           bash -n .devcontainer/install-deps.sh
           bash -n .devcontainer/post-create.sh
-          bash -n .devcontainer/seed-codex.sh
           bash -n .devcontainer/tune-9p.sh
 
   # initialize-volumes.cjs runs on developer hosts before the container exists,
@@ -103,13 +102,15 @@ jobs:
       # Builds the image the same way a developer's "Reopen in Container" does.
       # @devcontainers/cli reads devcontainer.json (jsonc format), resolves
       # build.args (including BUN_VERSION), and runs the Dockerfile. This smoke
-      # catches Dockerfile regressions, including native CLI installation.
-      # The lifecycle hooks (post-create.sh) do not
-      # run here. They need the host config mounts, and CI has none.
+      # catches Dockerfile regressions, including the checksum-verified Bun
+      # download. The image does not install Claude Code, Codex or Cursor, so the
+      # build needs no vendor release. Those install at container start, in
+      # post-create.sh, which does not run here: it needs the host config
+      # mounts, and CI has none.
       #
       # ARCH COVERAGE: this runs on an x64 runner with no --platform or QEMU, so
-      # it builds only amd64. Native CLI installers also support arm64, but that
-      # path is not built here. Add QEMU and a linux/arm64 matrix leg if needed.
+      # it builds only amd64. The arm64 Bun checksum is not exercised here. Add
+      # QEMU and a linux/arm64 matrix leg if needed.
       #
       # The @devcontainers/cli version is pinned on purpose. A bare
       # `npx --yes @devcontainers/cli` would resolve @latest at run time. A

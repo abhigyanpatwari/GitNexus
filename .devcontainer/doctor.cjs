@@ -3,6 +3,7 @@ const path = require('node:path');
 const os = require('node:os');
 const { execFileSync } = require('node:child_process');
 const { read, workerBudget } = require('./resources.cjs');
+const { CLIS, manualCommand } = require('./agent-clis.cjs');
 
 const root = path.resolve(process.argv[2] || '/workspace');
 console.log(
@@ -36,4 +37,17 @@ try {
   console.log('[doctor] Husky hooks verified');
 } catch (error) {
   console.log(`[doctor] Husky: ${error.message}`);
+}
+// The CLIs install at container start and a failed install only warns.
+for (const cli of CLIS) {
+  try {
+    const version = execFileSync(cli.launcher, ['--version'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: 20_000,
+    });
+    console.log(`[doctor] ${cli.name}: ${version.trim()}`);
+  } catch {
+    console.log(`[doctor] ${cli.name}: not installed; install it with: ${manualCommand(cli)}`);
+  }
 }
