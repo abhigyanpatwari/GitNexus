@@ -70,14 +70,24 @@ export const templateLinksPhase: PipelinePhase<TemplateLinksOutput> = {
     deps: ReadonlyMap<string, PhaseResult<unknown>>,
   ): Promise<TemplateLinksOutput> {
     const { scannedFiles, allPathSet } = getPhaseOutput<StructureOutput>(deps, 'structure');
+    // One read for every linker's templates, so no provider waits on another's I/O.
+    const linkers = Object.values(providers).flatMap((p) =>
+      p.templateLinker ? [p.templateLinker] : [],
+    );
+    const templates = linkers.map((linker) => ({
+      linker,
+      paths: scannedFiles.map((f) => f.path).filter((p) => linker.isTemplate(p)),
+    }));
+    const wanted = [...new Set(templates.flatMap((t) => t.paths))];
+    const contents =
+      wanted.length > 0 ? await readFileContents(ctx.repoPath, wanted) : new Map<string, string>();
     let links = 0;
-    for (const provider of Object.values(providers)) {
-      const linker = provider.templateLinker;
-      if (!linker) continue;
-      const paths = scannedFiles.map((f) => f.path).filter((p) => linker.isTemplate(p));
-      if (paths.length === 0) continue;
-      const contents = await readFileContents(ctx.repoPath, paths);
-      const files = [...contents].map(([path, content]) => ({ path, content }));
+    for (const { linker, paths } of templates) {
+      const files = paths.flatMap((path) => {
+        const content = contents.get(path);
+        return content === undefined ? [] : [{ path, content }];
+      });
+      if (files.length === 0) continue;
       const added = linkTemplates(ctx.graph, linker, files, allPathSet);
       if (isDev) logger.info(`  Templates: ${added} links from ${files.length} templates`);
       links += added;
