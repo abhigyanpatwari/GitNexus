@@ -120,6 +120,7 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
         location: string;
         sources: string;
         score: string;
+        confidence: string;
         connections: string;
         clusterLabel: string;
         processes: ProcessInfo[];
@@ -133,6 +134,15 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
         const location = r.startLine ? ` (lines ${r.startLine}-${r.endLine})` : '';
         const sources = r.sources?.join('+') || 'hybrid';
         const score = r.score ? ` [score: ${r.score.toFixed(2)}]` : '';
+        const confTag =
+          r.confidence === 'high'
+            ? 'HIGH'
+            : r.confidence === 'medium'
+              ? 'MED'
+              : r.confidence === 'low'
+                ? 'LOW'
+                : '';
+        const confidence = confTag ? ` [${confTag}${r.matchType ? ` · ${r.matchType}` : ''}]` : '';
 
         // Format connections from enriched result
         let connections = '';
@@ -167,6 +177,7 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
           location,
           sources,
           score,
+          confidence,
           connections,
           clusterLabel,
           processes,
@@ -177,7 +188,7 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
         const stepLabel = stepInfo?.step
           ? ` (step ${stepInfo.step}/${stepInfo.stepCount ?? '?'})`
           : '';
-        return `[${r.idx}] ${r.label}: ${r.name}${r.score}${stepLabel}\n    ID: ${r.nodeId}\n    File: ${r.filePath}${r.location}\n    Cluster: ${r.clusterLabel}\n    Found by: ${r.sources}${r.connections}`;
+        return `[${r.idx}] ${r.label}: ${r.name}${r.confidence}${r.score}${stepLabel}\n    ID: ${r.nodeId}\n    File: ${r.filePath}${r.location}\n    Cluster: ${r.clusterLabel}\n    Found by: ${r.sources}${r.connections}`;
       };
 
       if (!shouldGroup) {

@@ -66,6 +66,7 @@ import { toDisplayLine } from './line-display.js';
 import { shapeQueryProcessAttaches } from './query-process-attaches.js';
 import { LBUG_ID_PROBE_BATCH_SIZE, LBUG_QUERY_BATCH_SIZE } from '../../core/lbug/query-batch.js';
 import type { BM25SearchResult } from '../../core/search/bm25-index.js';
+import { classifySearchConfidence } from '../../core/search/hybrid-search.js';
 import { chunk, mapConcurrent } from '../../lib/utils.js';
 import { pathSuffixOf } from './path-predicate.js';
 import type {
@@ -1678,9 +1679,7 @@ const isMissingRouteOptionalPropertyError = (error: unknown): boolean => {
  * form; any guard failure returns `{ error }`.
  */
 type ApiImpactResult =
-  | ApiImpactRoute
-  | { routes: ApiImpactRoute[]; total: number }
-  | { error: string };
+  ApiImpactRoute | { routes: ApiImpactRoute[]; total: number } | { error: string };
 
 /**
  * One repository entry as returned by {@link LocalBackend.listRepos} and in each
@@ -3882,7 +3881,16 @@ export class LocalBackend {
 
     // Merge via reciprocal rank fusion
     timer.start('merge');
-    const scoreMap = new Map<string, { score: number; data: any }>();
+    const scoreMap = new Map<
+      string,
+      {
+        score: number;
+        data: any;
+        sources: ('bm25' | 'semantic')[];
+        bm25Score?: number;
+        semanticScore?: number;
+      }
+    >();
 
     for (let i = 0; i < bm25Results.length; i++) {
       const result = bm25Results[i];
@@ -3892,11 +3900,23 @@ export class LocalBackend {
       assertIdentityFields(result.name, result.type, result.filePath);
       const key = result.nodeId || result.filePath;
       const rrfScore = 1 / (60 + i);
+      const bm25Score = typeof result.bm25Score === 'number' ? result.bm25Score : undefined;
       const existing = scoreMap.get(key);
       if (existing) {
         existing.score += rrfScore;
+        if (
+          bm25Score !== undefined &&
+          (existing.bm25Score === undefined || bm25Score > existing.bm25Score)
+        ) {
+          existing.bm25Score = bm25Score;
+        }
       } else {
-        scoreMap.set(key, { score: rrfScore, data: result });
+        scoreMap.set(key, {
+          score: rrfScore,
+          data: result,
+          sources: ['bm25'],
+          bm25Score,
+        });
       }
     }
 
@@ -3907,11 +3927,26 @@ export class LocalBackend {
       assertIdentityFields(result.name, result.type, result.filePath);
       const key = result.nodeId || result.filePath;
       const rrfScore = 1 / (60 + i);
+      const semanticScore = typeof result.distance === 'number' ? 1 - result.distance : undefined;
       const existing = scoreMap.get(key);
       if (existing) {
         existing.score += rrfScore;
+        if (!existing.sources.includes('semantic')) {
+          existing.sources.push('semantic');
+        }
+        if (
+          semanticScore !== undefined &&
+          (existing.semanticScore === undefined || semanticScore > existing.semanticScore)
+        ) {
+          existing.semanticScore = semanticScore;
+        }
       } else {
-        scoreMap.set(key, { score: rrfScore, data: result });
+        scoreMap.set(key, {
+          score: rrfScore,
+          data: result,
+          sources: ['semantic'],
+          semanticScore,
+        });
       }
     }
 
@@ -4036,12 +4071,24 @@ export class LocalBackend {
     // definitions order, and the item.score association exactly.
     for (const [_, item] of merged) {
       const sym = item.data;
+      const { matchType, confidence } = classifySearchConfidence({
+        query: searchQuery,
+        filePath: sym.filePath ?? '',
+        sources: item.sources,
+        name: sym.name,
+        label: sym.type,
+        bm25Score: item.bm25Score,
+        semanticScore: item.semanticScore,
+      });
+
       if (!sym.nodeId) {
         // File-level results go to definitions
         definitions.push({
           name: sym.name,
           type: sym.type || 'File',
           filePath: sym.filePath,
+          matchType,
+          confidence,
         });
         continue;
       }
@@ -4059,6 +4106,8 @@ export class LocalBackend {
         startLine: toDisplayLine(sym.startLine),
         endLine: toDisplayLine(sym.endLine),
         ...(module ? { module } : {}),
+        matchType,
+        confidence,
       };
 
       if (processRows.length === 0) {
@@ -7442,8 +7491,7 @@ export class LocalBackend {
     }
 
     let keywordCheck:
-      | import('../../core/analysis/call-compatibility.js').CallCompatibilityReport
-      | undefined;
+      import('../../core/analysis/call-compatibility.js').CallCompatibilityReport | undefined;
     if (targetsByChecker.size) {
       try {
         const unavailable = await this.fullSourceUnavailable(repo);
@@ -10476,8 +10524,7 @@ export class LocalBackend {
             'individual indexed repository instead.',
           target: groupRejectTarget,
           direction: (params.direction === 'downstream' ? 'downstream' : 'upstream') as
-            | 'upstream'
-            | 'downstream',
+            'upstream' | 'downstream',
         });
         return pdgErr;
       }
