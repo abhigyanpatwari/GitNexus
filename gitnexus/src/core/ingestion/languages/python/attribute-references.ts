@@ -52,8 +52,9 @@ const CONTEXTS = `
 
 let contextQuery: Parser.Query | undefined;
 /** Per parse tree, by node id: ANNOTATED for every identifier and attribute
- * inside a `type` node, otherwise the access kinds of attribute and subscript
- * targets. */
+ * inside a `type` node, otherwise the access kinds of the attribute and
+ * subscript nodes the CONTEXTS patterns capture: assignment targets, and
+ * call callees and decorators, which are recorded with no access kind. */
 const accessMemo = new WeakMap<Parser.Tree, Map<number, AccessKinds>>();
 
 /** A captured target can wrap several destinations, as in tuple unpacking. */
