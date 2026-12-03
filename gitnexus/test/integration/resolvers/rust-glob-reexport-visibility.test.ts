@@ -224,6 +224,58 @@ pub fn call() -> &'static str { Meters(1) }
 pub fn literal() -> &'static str { let m = Meters { v: 2 }; m.show() }
 `,
 };
+// G2 with named imports: the fn and the braced struct bind one name in two namespaces.
+const G2N: Files = {
+  ...G2,
+  'Cargo.toml': G2['Cargo.toml'].replace('"g2"', '"g2n"'),
+  'src/user.rs': `use crate::conv::Meters;
+use crate::shapes::Meters;
+pub fn call() -> &'static str { Meters(1) }
+pub fn literal() -> &'static str { let m = Meters { v: 2 }; m.show() }
+`,
+};
+// G2 typing `m` by the associated fn's result, not by the fn `Meters`.
+const G2V: Files = {
+  ...G2,
+  'Cargo.toml': G2['Cargo.toml'].replace('"g2"', '"g2v"'),
+  'src/main.rs': `mod conv;
+mod decoy;
+mod shapes;
+mod user;
+fn main() {
+    println!("{}", user::via_new());
+    println!("{} {}", conv::Meters(1), decoy::Meters(0));
+}
+`,
+  'src/shapes.rs': `pub struct Meters { pub v: u32 }
+impl Meters {
+    pub fn new(v: u32) -> Self { Meters { v } }
+    pub fn show(&self) -> &'static str { "shapes::Meters::show" }
+}
+`,
+  'src/user.rs': `use crate::conv::*;
+use crate::shapes::*;
+pub fn via_new() -> &'static str { let m = Meters::new(2); m.show() }
+`,
+};
+// NEGATIVE fixture: `Meters(1)` is the fn, so `x.show()` is rustc's E0599.
+const G2X_NEG: Files = {
+  ...G2,
+  'Cargo.toml': G2['Cargo.toml'].replace('"g2"', '"g2x"'),
+  'src/main.rs': `mod conv;
+mod decoy;
+mod shapes;
+mod user;
+fn main() {
+    println!("{}", user::value());
+    println!("{}", decoy::Meters(0));
+}
+`,
+  'src/user.rs': `use crate::conv::*;
+use crate::shapes::*;
+pub fn value() -> &'static str { let x = Meters(1); x.show() }
+`,
+};
 const G3: Files = {
   'Cargo.toml': `[package]
 name = "g3"
@@ -857,13 +909,39 @@ describe.each(MODES)('Rust restricted glob shadowing (#4391) %s', (_label, withC
 });
 
 // A2/C2: a braced struct names a type only, so a glob-imported fn of its name is
-// no E0659. rustc: call prints "conv::Meters", literal "shapes::Meters::show".
+// no E0659, and named imports of both are no E0252. rustc (glob and named): call
+// prints "conv::Meters", literal "shapes::Meters::show".
 describe.each(MODES)('Rust braced struct beside a glob fn (#4391) %s', (_label, withCargo) => {
-  const result = useFixture('rust-braced-struct-glob', inMode(G2, withCargo));
+  const results = {
+    glob: useFixture('rust-braced-struct-glob', inMode(G2, withCargo)),
+    named: useFixture('rust-braced-struct-named', inMode(G2N, withCargo)),
+    assoc: useFixture('rust-braced-struct-assoc', inMode(G2V, withCargo)),
+    value: useFixture('rust-braced-struct-value', inMode(G2X_NEG, withCargo)),
+  };
 
-  it('binds the fn call to the fn and the literal to the struct', () => {
-    expect(callsFrom(result(), 'call')).toEqual(['src/user.rs:call -> src/conv.rs:Meters']);
-    expect(callsFrom(result(), 'literal')).toContain('src/user.rs:literal -> src/shapes.rs:Meters');
+  it.each(['glob', 'named'] as const)(
+    '%s: binds the call to the fn, the literal to the struct',
+    (fixture) => {
+      const result = results[fixture];
+      expect(callsFrom(result(), 'call')).toEqual(['src/user.rs:call -> src/conv.rs:Meters']);
+      expect(callsFrom(result(), 'literal')).toEqual([
+        'src/user.rs:literal -> src/shapes.rs:Meters',
+        'src/user.rs:literal -> src/shapes.rs:show',
+      ]);
+    },
+  );
+
+  it('types `Meters::new(2)` by the struct (rustc: "shapes::Meters::show")', () => {
+    expect(callsFrom(results.assoc(), 'via_new')).toEqual([
+      'src/user.rs:via_new -> src/shapes.rs:new',
+      'src/user.rs:via_new -> src/shapes.rs:show',
+    ]);
+  });
+
+  it('types `Meters(1)` by the fn, so no `show` (E0599)', () => {
+    expect(callsFrom(results.value(), 'value')).toEqual([
+      'src/user.rs:value -> src/conv.rs:Meters',
+    ]);
   });
 });
 

@@ -440,8 +440,21 @@ export function followChainPostFinalize(
       position: current.lookupPosition,
       purpose: current.lookupPurpose,
     });
-    let next = claim.typeBinding;
-    if (next === undefined || claim.bindings.some((binding) => binding.origin !== 'local')) {
+    // A TYPE read that finds a type has its answer. A callable's return fact
+    // keyed by the same spelling (typeBindings keep one map for both namespaces)
+    // answers a call of that name, never the type: a function and a struct may
+    // share a name when the language keeps values and types apart.
+    const namesType =
+      current.lookupPurpose === 'type' &&
+      claim.bindings.some((binding) => isClassLike(binding.def.type));
+    let next =
+      namesType && claim.typeBinding?.source === 'return-annotation'
+        ? undefined
+        : claim.typeBinding;
+    if (
+      !namesType &&
+      (next === undefined || claim.bindings.some((binding) => binding.origin !== 'local'))
+    ) {
       const candidates = new Map<string, TypeRef>();
       for (const binding of producerCandidateBindings(claim.bindings, scopes)) {
         // A member exposed through an import bucket must not replace a

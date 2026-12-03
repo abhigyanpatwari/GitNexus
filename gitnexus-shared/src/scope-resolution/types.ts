@@ -494,6 +494,13 @@ export interface ParsedTypeBinding {
    */
   readonly declaredSpelling?: string;
   readonly source: TypeRef['source'];
+  /**
+   * Optional override for `TypeRef.lookupPurpose`. The extractor reads an
+   * inferred binding's name as a VALUE (`new User()`, `make()`); a grammar whose
+   * inferred form names a TYPE (a struct literal `User { .. }`) sets
+   * `'type'`, so a value of the same name cannot type the binding.
+   */
+  readonly lookupPurpose?: LookupPurpose;
 }
 
 /**

@@ -1283,6 +1283,11 @@ function pass4CollectTypeBindings(
       match['@type.lookup-deferred'] === undefined
         ? { lookupPosition: { startLine: anchor.range.startLine, startCol: anchor.range.startCol } }
         : {};
+    const lookupPurpose =
+      parsed.lookupPurpose ??
+      (parsed.source === 'constructor-inferred' || parsed.source === 'assignment-inferred'
+        ? 'value'
+        : 'type');
     const typeRef: TypeRef =
       declaredSpelling === undefined
         ? {
@@ -1292,10 +1297,7 @@ function pass4CollectTypeBindings(
             bindingRange: anchor.range,
             declaredAtScope: match['@type.lookup-scope']?.text ?? host.id,
             ...lookupPosition,
-            lookupPurpose:
-              parsed.source === 'constructor-inferred' || parsed.source === 'assignment-inferred'
-                ? 'value'
-                : 'type',
+            lookupPurpose,
             source: parsed.source,
           }
         : {
@@ -1306,10 +1308,7 @@ function pass4CollectTypeBindings(
             bindingRange: anchor.range,
             declaredAtScope: match['@type.lookup-scope']?.text ?? host.id,
             ...lookupPosition,
-            lookupPurpose:
-              parsed.source === 'constructor-inferred' || parsed.source === 'assignment-inferred'
-                ? 'value'
-                : 'type',
+            lookupPurpose,
             source: parsed.source,
           };
     // Prefer stronger sources when multiple matches fire for the same

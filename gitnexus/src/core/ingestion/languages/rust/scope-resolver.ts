@@ -195,6 +195,8 @@ export const rustScopeResolver: ScopeResolver = {
   // A qualified initializer may name either a module factory or an associated
   // function. Restore the constructor's type only after lexical type ownership
   // is known, before imported-return propagation follows the remaining paths.
+  // The owner was found as a type, so it is read as one: a fn of its name is
+  // another namespace.
   populateNamespaceSiblings: (parsedFiles, scopes) => {
     populateRustMacroScopes(parsedFiles, scopes);
     for (const parsed of parsedFiles) {
@@ -211,7 +213,11 @@ export const rustScopeResolver: ScopeResolver = {
               position: ref.lookupPosition ?? ref.bindingRange,
             }) !== undefined
           ) {
-            (scope.typeBindings as Map<string, TypeRef>).set(name, { ...ref, rawName: owner });
+            (scope.typeBindings as Map<string, TypeRef>).set(name, {
+              ...ref,
+              rawName: owner,
+              lookupPurpose: 'type',
+            });
           }
         }
       }

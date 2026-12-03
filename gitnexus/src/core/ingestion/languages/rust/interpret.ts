@@ -87,8 +87,14 @@ export function interpretRustTypeBinding(captures: CaptureMatch): ParsedTypeBind
     source = 'self';
     normalizedType = normalizeRustTypeName(type);
   } else if (captures['@type-binding.constructor'] !== undefined) {
-    source = 'constructor-inferred';
-    normalizedType = normalizeRustTypeName(type);
+    // A struct literal names its struct by a TYPE path; a fn of that name is
+    // another namespace and must not type the binding.
+    return {
+      boundName: name,
+      rawTypeName: normalizeRustTypeName(type),
+      source: 'constructor-inferred',
+      lookupPurpose: 'type',
+    };
   } else if (captures['@type-binding.call-return'] !== undefined) {
     if (ENUM_VARIANT_NAMES.has(type)) return null;
     source = 'constructor-inferred';
