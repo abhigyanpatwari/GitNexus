@@ -142,8 +142,8 @@ function workspaceFor(context: ImportResolutionContext): ImportWorkspace {
  * A file's defs of a name also hold impl methods and items of inline `mod`
  * blocks, neither nameable through `m::*`. So a name passes when the file's
  * module declares it itself, and then binds those items alone
- * (`rustModuleItemsNamed`); or when the file has no def of it, in which case
- * it can only have come from the file's own `pub use` re-exports.
+ * (`rustModuleItemsNamed`); or when the file's module republishes it through a
+ * `pub use` of its own, whatever an inline module or impl calls that name.
  *
  * A restricted item is offered too, because this list is shared by every
  * importer and the modules its visibility reaches do see it; for any other
@@ -158,9 +158,16 @@ export function rustWildcardNames(
   const file = workspace.filesByModuleScope.get(targetModuleScope);
   if (file === undefined) return [];
   const definitions = workspace.definitionsByFile.get(file.filePath);
+  const reexports = workspace.reexportsByFile.get(file.filePath);
+  const globReexports = workspace.globReexportsByFile.get(file.filePath)?.get('') ?? [];
   return availableNames.filter((name) => {
     const defs = definitions?.get(name);
-    return defs === undefined || defs.some((def) => workspace.fileModuleItems.has(def.nodeId));
+    return (
+      defs === undefined ||
+      defs.some((def) => workspace.fileModuleItems.has(def.nodeId)) ||
+      globReexports.length > 0 ||
+      reexports?.get(name)?.some((reexport) => reexport.module === '') === true
+    );
   });
 }
 

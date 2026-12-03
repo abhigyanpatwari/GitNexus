@@ -2415,9 +2415,12 @@ function expandWildcard(
   const targetModuleScope = edge.targetModuleScope;
   for (const name of names) {
     // The module's own items win their namespaces; what it re-exports fills the
-    // others. A def the importer cannot see is not brought in.
+    // others. A def the importer cannot see is not brought in. Where the
+    // provider names a module's own items, a same-name def it leaves out (an
+    // inline module's item) is not one, so the simple-name winner does not stand.
+    const winner = itemsNamed === undefined ? localExports.get(name) : undefined;
     const entry = namespaceEntry(
-      namedDefs(target, name, itemsNamed, targetClosure, localExports.get(name)),
+      namedDefs(target, name, itemsNamed, targetClosure, winner),
       hooks.wildcardCollisionNamespaces,
       importingFile,
     );
