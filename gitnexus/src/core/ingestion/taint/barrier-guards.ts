@@ -939,6 +939,19 @@ export function memberPropertiesAtArg(
   return [...props];
 }
 
+/** True when any member-read into this arg continues past its recorded property. */
+function argHasDeeperMemberRead(
+  sites: readonly SiteRecord[],
+  siteIndex: number,
+  argPos: number,
+): boolean {
+  for (const s of sites) {
+    if (s.kind !== 'member-read' || s.deeper !== true) continue;
+    if (s.parent?.[0] === siteIndex && s.parent?.[1] === argPos) return true;
+  }
+  return false;
+}
+
 /**
  * Bindings that appear as bare identifiers in call `siteIndex` arg `argPos`
  * (`exec(data)` / `exec(data.host + data)`). Absent/`[]` when the harvest
@@ -959,9 +972,9 @@ export function bareBindingsAtArg(
  * call arg `argPos`, or `undefined` to under-kill (#4399).
  *
  * - No member reads → plain binding (controller without subjectProperty).
- * - Exactly one member property and `b` is NOT a bare identifier in the arg
- *   → pure `b.prop` use; match that property.
- * - Otherwise (mixed `b.prop + b`, multiple props) → under-kill.
+ * - Exactly one member property, not `deeper`, and `b` is NOT a bare
+ *   identifier in the arg → pure `b.prop` use; match that property.
+ * - Otherwise (mixed `b.prop + b`, multiple props, or `b.prop.x`) → under-kill.
  */
 export function sinkPropertyForBarrierArg(
   sites: readonly SiteRecord[],
@@ -972,6 +985,9 @@ export function sinkPropertyForBarrierArg(
   const props = memberPropertiesAtArg(sites, siteIndex, argPos);
   if (props.length === 0) return undefined;
   if (props.length > 1) return undefined; // signal: caller must under-kill
+  // `exec(data.host.foo)`: property is still `host`, but the value is deeper
+  // than what a `data.host` barrier proved (#4137 `deeper` + #4399).
+  if (argHasDeeperMemberRead(sites, siteIndex, argPos)) return undefined;
   if (bareBindingsAtArg(sites, siteIndex, argPos).includes(bindingIdx)) return undefined;
   return props[0];
 }
@@ -1393,6 +1409,72 @@ export function subjectBindingAssignedOnValidatedPath(
  * `.body =` on a different object. In the sink block, compares assign vs
  * *this* sink-call position in `block.text` (not the first call).
  */
+/**
+ * Index of `]` that balances the `[` at `open`, or -1. Skips strings so a
+ * `]` inside quotes cannot close the key early.
+ */
+function balancedBracketClose(text: string, open: number): number {
+  if (text[open] !== '[') return -1;
+  let depth = 0;
+  for (let i = open; i < text.length; ) {
+    const next = advancePastStringOrComment(text, i);
+    if (next !== i) {
+      i = next;
+      continue;
+    }
+    const ch = text[i];
+    if (ch === '[') depth += 1;
+    else if (ch === ']') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/**
+ * Earliest `recv[…]=` / update whose key is not a lone string literal
+ * (`req[k]`, `req[a[b]]`, `req[a[b[c]]]` — any depth). Under-kill: the key
+ * may evaluate to the validated property name.
+ */
+function computedMemberWriteIndex(text: string, receiver: string): number {
+  const escapedRecv = escapeRegExpLiteral(receiver);
+  const startRe = new RegExp(String.raw`(?<![A-Za-z0-9_$])${escapedRecv}\s*\[`, 'g');
+  const idxs: number[] = [];
+  for (const m of text.matchAll(startRe)) {
+    const recvAt = m.index ?? -1;
+    if (recvAt < 0) continue;
+    const open = text.indexOf('[', recvAt);
+    if (open < 0) continue;
+    const close = balancedBracketClose(text, open);
+    if (close < 0) continue;
+    const inner = text.slice(open + 1, close);
+    // Lone string key (`["body"]`) is handled by the exact-prop arm.
+    if (/^\s*['"][^'"\]]*['"]\s*$/.test(inner)) continue;
+    const after = text.slice(close + 1);
+    if (new RegExp(String.raw`^\s*${ASSIGN_OP}`).test(after)) idxs.push(recvAt);
+    else if (/^\s*(?:\+\+|--)/.test(after)) idxs.push(recvAt);
+  }
+  // Prefix update: `++recv[…]` / `--recv[…]`.
+  const prefixRe = new RegExp(
+    String.raw`(?:\+\+|--)\s*(?<![A-Za-z0-9_$])${escapedRecv}\s*\[`,
+    'g',
+  );
+  for (const m of text.matchAll(prefixRe)) {
+    const at = m.index ?? -1;
+    if (at < 0) continue;
+    const open = text.indexOf('[', at);
+    if (open < 0) continue;
+    const close = balancedBracketClose(text, open);
+    if (close < 0) continue;
+    const inner = text.slice(open + 1, close);
+    if (/^\s*['"][^'"\]]*['"]\s*$/.test(inner)) continue;
+    idxs.push(at);
+  }
+  return idxs.length === 0 ? -1 : Math.min(...idxs);
+}
+
 /** Earliest index of a member assign / update / destructure write in `text`. */
 function memberPropertyWriteIndex(text: string, receiver: string, prop: string): number {
   const escapedProp = escapeRegExpLiteral(prop);
@@ -1400,11 +1482,9 @@ function memberPropertyWriteIndex(text: string, receiver: string, prop: string):
   // Identifier start boundary — not `\b`, which fails before `$`-prefixed
   // names (`$req.body =` has no word boundary before `$`). Include compound
   // assignments (`+=`, `||=`, …) and updates (`req.body++` / `++req.body`).
-  // A computed key other than a lone string literal (`req[k]`, `req[a[b]]`)
-  // may name `prop`, so it counts as a write of it too (under-kill). Nested
-  // brackets need balanced matching — `[^\]]*` stops at the first `]` (#4399).
-  const computedKey = String.raw`\[(?!\s*['"][^'"\]]*['"]\s*\])[^[\]]*(?:\[[^[\]]*\][^[\]]*)*\]`;
-  const memberAccess = String.raw`(\.${escapedProp}|\[['"]${escapedProp}['"]\]|${computedKey})`;
+  // Computed keys (`req[k]`, nested `req[a[b[c]]]`) use
+  // {@link computedMemberWriteIndex} — balanced brackets, any depth (#4399).
+  const memberAccess = String.raw`(\.${escapedProp}|\[['"]${escapedProp}['"]\])`;
   const member = String.raw`(?<![A-Za-z0-9_$])${escapedRecv}\s*${memberAccess}`;
   const assignRe = new RegExp(String.raw`${member}\s*${ASSIGN_OP}`);
   const updateRe = new RegExp(
@@ -1419,9 +1499,12 @@ function memberPropertyWriteIndex(text: string, receiver: string, prop: string):
       memberAccess +
       String.raw`[^}]*\}\s*=`,
   );
-  const idxs = [text.search(assignRe), text.search(updateRe), text.search(destructureRe)].filter(
-    (i) => i >= 0,
-  );
+  const idxs = [
+    text.search(assignRe),
+    text.search(updateRe),
+    text.search(destructureRe),
+    computedMemberWriteIndex(text, receiver),
+  ].filter((i) => i >= 0);
   return idxs.length === 0 ? -1 : Math.min(...idxs);
 }
 

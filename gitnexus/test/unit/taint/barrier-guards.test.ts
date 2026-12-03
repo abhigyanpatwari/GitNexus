@@ -638,12 +638,27 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     expect(flows.kills.length).toBeGreaterThanOrEqual(1);
   });
 
+  it('does not suppress a deeper read past a property-validated local (#4399)', () => {
+    // `data.host.foo` still records property `host`, but SiteRecord.deeper
+    // means the sink value is past what the barrier proved.
+    const { flows } = analyze(`
+      function f(req: any) {
+        const data = req.body;
+        if (!isValidHostName(data.host)) return;
+        exec(data.host.foo);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
   it.each([
     ['Object.assign', 'Object.assign(req, attacker);'],
     ['delete', 'delete req.body;'],
     ['alias write', 'const r = req; r.body = req.query;'],
     ['mutating call', 'mutate(req);'],
     ['nested computed key', 'req[a[b]] = req.query;'],
+    ['deeply nested computed key', 'req[a[b[c]]] = req.query;'],
   ])('does not suppress after %s on the validated object (#4399)', (_label, stmt) => {
     const { flows } = analyze(`
       function f(req: any, attacker: any, a: any, b: any) {
