@@ -125,7 +125,7 @@ export const zhCN = {
   'tool.stalePolicy.behind': '索引落后 HEAD {{count}} 个提交',
   'tool.stalePolicy.behind_one': '索引落后 HEAD {{count}} 个提交',
   'tool.stalePolicy.behind_other': '索引落后 HEAD {{count}} 个提交',
-  'tool.stalePolicy.diverged': '索引不在 HEAD 上（已分叉）',
+  'tool.stalePolicy.diverged': '索引不在 HEAD 上',
   'tool.warn.unknownKind':
     "--kind '{{kind}}' 不是已知的符号类型（如 Function、Class、Method），不会用于缩小结果范围。",
   'tool.detectChanges.noChanges': '未检测到变更。',

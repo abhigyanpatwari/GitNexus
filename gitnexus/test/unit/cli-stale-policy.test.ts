@@ -147,7 +147,7 @@ describe('reportStalePolicy', () => {
 
   it('names a diverged index', () => {
     reportStalePolicy(applyStalePolicy(diverged, 'error'));
-    expect(stderr).toHaveBeenCalledWith('Index is not at HEAD (diverged)\n');
+    expect(stderr).toHaveBeenCalledWith('Index is not at HEAD\n');
     expect(process.exitCode).toBe(1);
   });
 

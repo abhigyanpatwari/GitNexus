@@ -594,7 +594,7 @@ describe('direct CLI tool commands', () => {
 
       await impactCommand('auth', { stalePolicy: 'error' });
 
-      expect(stderrText()).toContain('Index is not at HEAD (diverged)\n');
+      expect(stderrText()).toContain('Index is not at HEAD\n');
       expect(process.exitCode).toBe(1);
     });
 

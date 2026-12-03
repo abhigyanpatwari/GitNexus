@@ -134,7 +134,7 @@ export const en = {
   'tool.stalePolicy.behind': 'Index is {{count}} commits behind HEAD',
   'tool.stalePolicy.behind_one': 'Index is {{count}} commit behind HEAD',
   'tool.stalePolicy.behind_other': 'Index is {{count}} commits behind HEAD',
-  'tool.stalePolicy.diverged': 'Index is not at HEAD (diverged)',
+  'tool.stalePolicy.diverged': 'Index is not at HEAD',
   'tool.warn.unknownKind':
     "--kind '{{kind}}' is not a known symbol kind (e.g. Function, Class, Method); it will not narrow the result.",
   'tool.detectChanges.noChanges': 'No changes detected.',
