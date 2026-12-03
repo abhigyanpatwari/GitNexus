@@ -4,9 +4,10 @@ import {
   typeTagForId,
   arityForIdFromInfo,
   constTagForId,
+  parameterShapeIdTag,
 } from '../../src/core/ingestion/utils/method-props.js';
 import type { MethodInfo } from '../../src/core/ingestion/method-types.js';
-import { SupportedLanguages } from 'gitnexus-shared';
+import { SupportedLanguages, type ParameterTypeClass } from 'gitnexus-shared';
 
 function makeMethodInfo(
   name: string,
@@ -272,5 +273,28 @@ describe('constTagForId', () => {
     const map = buildMethodMap([m]);
 
     expect(constTagForId(map, 'clear', 0, m)).toBe('');
+  });
+});
+
+describe('parameterShapeIdTag', () => {
+  const refClass: ParameterTypeClass = {
+    base: 'int',
+    cv: 'none',
+    indirection: 'lvalue-ref',
+    pointerDepth: 0,
+  };
+  const constRefClass: ParameterTypeClass = {
+    base: 'int',
+    cv: 'const',
+    indirection: 'lvalue-ref',
+    pointerDepth: 0,
+  };
+
+  it('keeps concrete non-template shapes empty by default and emits distinct tags when includeConcreteShapes is enabled', () => {
+    expect(parameterShapeIdTag(['int'], [refClass])).toBe('');
+    expect(parameterShapeIdTag(['int'], [refClass], true)).toBe('~shape:int:none:lvalue-ref:0');
+    expect(parameterShapeIdTag(['int'], [constRefClass], true)).toBe(
+      '~shape:int:const:lvalue-ref:0',
+    );
   });
 });

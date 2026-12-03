@@ -8,7 +8,11 @@ import type {
   MethodVisibility,
 } from '../../method-types.js';
 import { hasKeyword } from '../../field-extractors/configs/helpers.js';
-import { classifyCppParameterType } from '../../languages/cpp/arity-metadata.js';
+import {
+  classifyCppParameterType,
+  extractCppOperatorCastTargetType,
+  findCppOperatorCast,
+} from '../../languages/cpp/arity-metadata.js';
 import { extractSimpleTypeName } from '../../type-extractors/shared.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
@@ -57,6 +61,8 @@ function hasSpecialMethodClause(node: SyntaxNode, clauseType: string): boolean {
  * field_identifier, but can be a destructor_name (~ClassName) or operator name.
  */
 function extractCppMethodName(node: SyntaxNode): string | undefined {
+  const opCast = findCppOperatorCast(node);
+  if (opCast) return opCast.text;
   const funcDecl = findFunctionDeclarator(node);
   if (!funcDecl) return undefined;
 
@@ -75,6 +81,8 @@ function extractCppMethodName(node: SyntaxNode): string | undefined {
  * and function_definition nodes.
  */
 function extractCppReturnType(node: SyntaxNode): string | undefined {
+  const opCast = findCppOperatorCast(node);
+  if (opCast) return extractCppOperatorCastTargetType(opCast);
   const typeNode = node.childForFieldName('type');
   if (typeNode) {
     const typeText = typeNode.text?.trim();
@@ -368,17 +376,27 @@ export const cppMethodConfig: MethodExtractionConfig = {
     // after the parameter_list: e.g. `int size() const` → funcDecl has
     // type_qualifier child with text "const". Not to be confused with return-type
     // const (e.g. `const int& begin()`) which is at a different AST level.
-    const funcDecl = findFunctionDeclarator(node);
-    if (!funcDecl) return false;
-    for (let i = 0; i < funcDecl.namedChildCount; i++) {
-      const child = funcDecl.namedChild(i);
+    let qualContainer: SyntaxNode | null = findFunctionDeclarator(node);
+    if (!qualContainer) {
+      let decl = findCppOperatorCast(node)?.childForFieldName('declarator') ?? null;
+      while (decl && decl.type !== 'abstract_function_declarator') {
+        decl = decl.childForFieldName('declarator') ?? decl.firstNamedChild;
+      }
+      qualContainer = decl;
+    }
+    if (!qualContainer) return false;
+    for (let i = 0; i < qualContainer.namedChildCount; i++) {
+      const child = qualContainer.namedChild(i);
       if (child?.type === 'type_qualifier' && child.text === 'const') return true;
     }
     return false;
   },
 
   isDeleted(node) {
-    return hasSpecialMethodClause(node, 'delete_method_clause');
+    return (
+      hasSpecialMethodClause(node, 'delete_method_clause') ||
+      hasSpecialMethodClause(node, 'delete_expression')
+    );
   },
 };
 

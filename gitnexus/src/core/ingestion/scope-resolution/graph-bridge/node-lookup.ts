@@ -215,7 +215,7 @@ export function buildGraphNodeLookup(
       }
       const pClasses = (props as { parameterTypeClasses?: readonly ParameterTypeClass[] })
         .parameterTypeClasses;
-      const shapeTag = parameterShapeIdTag(pTypes, pClasses);
+      const shapeTag = parameterShapeIdTag(pTypes, pClasses, true);
       if (shapeTag !== '' && isOverloadableCallable(node.label)) {
         const shapeKey = qualifiedKey(props.filePath, node.label, `${keyQualified}${shapeTag}`);
         if (!lookup.has(shapeKey)) lookup.set(shapeKey, node.id);

@@ -21,7 +21,11 @@
  */
 
 import type { ParameterTypeClass } from 'gitnexus-shared';
-import { normalizeCppParamType } from './arity-metadata.js';
+import {
+  cvConversionCost,
+  isCppPointerTypeClass,
+  normalizeCppParamType,
+} from './arity-metadata.js';
 import { hasCppUserDefinedConversion } from './user-defined-conversions.js';
 
 /** Set of normalized arithmetic types that support implicit conversion. */
@@ -85,16 +89,24 @@ export function cppConversionRank(
     return bracedInitConversionRank(paramType, bracedInitType, paramTypeClass);
   }
   if (argType === paramType) {
-    return exactShapeCompatible(argTypeClass, paramTypeClass) ? 0 : Infinity;
+    if (!exactShapeCompatible(argTypeClass, paramTypeClass)) return Infinity;
+    return cvConversionCost(argTypeClass, paramTypeClass);
   }
   if (paramType === '...') return 5;
   if (INTEGRAL_PROMOTION.get(argType) === paramType) return 1;
   if (ARITHMETIC.has(argType) && ARITHMETIC.has(paramType)) return 2;
-  if (argType === 'null' && isPointer(paramTypeClass)) return 2;
+  if (argType === 'null' && isCppPointerTypeClass(paramTypeClass)) return 2;
   if (argType === 'null' && paramType === 'bool') return 3;
-  if (isPointer(argTypeClass) && paramType === 'bool') return 2;
-  if (isPointer(argTypeClass) && isPointer(paramTypeClass) && paramType === 'void') return 2;
-  if (hasCppUserDefinedConversion(argType, paramType)) return 4;
+  if (isCppPointerTypeClass(argTypeClass) && paramType === 'bool') return 2;
+  if (
+    isCppPointerTypeClass(argTypeClass) &&
+    isCppPointerTypeClass(paramTypeClass) &&
+    paramType === 'void'
+  ) {
+    const cvCost = cvConversionCost(argTypeClass, paramTypeClass);
+    return Number.isFinite(cvCost) ? 2 + cvCost : Infinity;
+  }
+  if (hasCppUserDefinedConversion(argType, paramType, paramTypeClass)) return 4;
   return Infinity;
 }
 
@@ -171,10 +183,6 @@ function bracedInitTargetBase(paramType: string): string {
   return normalizeCppParamType(paramType);
 }
 
-function isPointer(typeClass: ParameterTypeClass | undefined): boolean {
-  return typeClass?.indirection === 'pointer' && typeClass.pointerDepth > 0;
-}
-
 function exactShapeCompatible(
   argTypeClass: ParameterTypeClass | undefined,
   paramTypeClass: ParameterTypeClass | undefined,
@@ -183,5 +191,5 @@ function exactShapeCompatible(
   if (argTypeClass.indirection === 'unknown' || paramTypeClass.indirection === 'unknown') {
     return true;
   }
-  return isPointer(argTypeClass) === isPointer(paramTypeClass);
+  return isCppPointerTypeClass(argTypeClass) === isCppPointerTypeClass(paramTypeClass);
 }

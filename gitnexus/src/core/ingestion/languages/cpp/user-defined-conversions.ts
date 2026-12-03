@@ -1,15 +1,28 @@
-import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
-import type { ScopeId } from 'gitnexus-shared';
-import { normalizeCppParamType } from './arity-metadata.js';
+import type { ParameterTypeClass, ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import {
+  classifyCppParameterType,
+  cvConversionCost,
+  isCppPointerTypeClass,
+  normalizeCppParamType,
+} from './arity-metadata.js';
 
-const userDefinedConversions = new Set<string>();
+const userDefinedConversions = new Map<string, Array<ParameterTypeClass | undefined>>();
 const pendingUserDefinedConversions: PendingUserDefinedConversion[] = [];
 const classIdentitiesBySimpleName = new Map<string, Set<string>>();
+
+const NON_CONVERSION_SPACE_OPERATORS = new Set([
+  'operator new',
+  'operator new[]',
+  'operator delete',
+  'operator delete[]',
+  'operator co_await',
+]);
 
 interface PendingUserDefinedConversion {
   readonly argType: string;
   readonly paramType: string;
   readonly ownerClassName: string;
+  readonly targetTypeClass?: ParameterTypeClass;
 }
 
 export function clearCppUserDefinedConversions(): void {
@@ -18,8 +31,20 @@ export function clearCppUserDefinedConversions(): void {
   classIdentitiesBySimpleName.clear();
 }
 
-export function hasCppUserDefinedConversion(argType: string, paramType: string): boolean {
-  return userDefinedConversions.has(conversionKey(argType, paramType));
+export function hasCppUserDefinedConversion(
+  argType: string,
+  paramType: string,
+  paramTypeClass?: ParameterTypeClass,
+): boolean {
+  const targets = userDefinedConversions.get(conversionKey(argType, paramType));
+  if (targets === undefined || targets.length === 0) return false;
+  for (const targetTypeClass of targets) {
+    if (targetTypeClass === undefined) return true;
+    if (paramTypeClass === undefined || paramTypeClass.indirection === 'unknown') return true;
+    if (isCppPointerTypeClass(targetTypeClass) !== isCppPointerTypeClass(paramTypeClass)) continue;
+    if (Number.isFinite(cvConversionCost(targetTypeClass, paramTypeClass))) return true;
+  }
+  return false;
 }
 
 export function populateCppUserDefinedConversions(parsed: ParsedFile): void {
@@ -41,10 +66,20 @@ export function populateCppUserDefinedConversions(parsed: ParsedFile): void {
 
     const methodDefs = collectClassMethodDefs(classScope.id, parsed, scopesById);
     for (const def of methodDefs) {
+      if (def.isExplicit === true || def.isDeleted === true) continue;
       const simpleName = simpleNameOf(def);
       if (simpleName === className && def.parameterTypes?.length === 1) {
-        if (def.isExplicit === true) continue;
         registerPendingCppUserDefinedConversion(def.parameterTypes[0], className, className);
+        continue;
+      }
+      const convTarget = conversionOperatorTarget(def, simpleName);
+      if (convTarget !== undefined) {
+        registerPendingCppUserDefinedConversion(
+          className,
+          convTarget.targetType,
+          className,
+          convTarget.targetTypeClass,
+        );
       }
     }
   }
@@ -52,10 +87,14 @@ export function populateCppUserDefinedConversions(parsed: ParsedFile): void {
   rebuildCppUserDefinedConversions();
 }
 
-export function registerCppUserDefinedConversion(argType: string, paramType: string): void {
+export function registerCppUserDefinedConversion(
+  argType: string,
+  paramType: string,
+  targetTypeClass?: ParameterTypeClass,
+): void {
   if (argType === '' || paramType === '') return;
   if (argType === paramType) return;
-  userDefinedConversions.add(conversionKey(argType, paramType));
+  addUserDefinedConversionEntry(argType, paramType, targetTypeClass);
 }
 
 function collectClassMethodDefs(
@@ -88,17 +127,51 @@ function registerPendingCppUserDefinedConversion(
   argType: string,
   paramType: string,
   ownerClassName: string,
+  targetTypeClass?: ParameterTypeClass,
 ): void {
   if (argType === '' || paramType === '') return;
   if (argType === paramType) return;
-  pendingUserDefinedConversions.push({ argType, paramType, ownerClassName });
+  pendingUserDefinedConversions.push({ argType, paramType, ownerClassName, targetTypeClass });
+}
+
+function addUserDefinedConversionEntry(
+  argType: string,
+  paramType: string,
+  targetTypeClass?: ParameterTypeClass,
+): void {
+  const key = conversionKey(argType, paramType);
+  const bucket = userDefinedConversions.get(key) ?? [];
+  bucket.push(targetTypeClass);
+  userDefinedConversions.set(key, bucket);
+}
+
+function conversionOperatorTarget(
+  def: SymbolDefinition,
+  simpleName: string,
+): { targetType: string; targetTypeClass: ParameterTypeClass } | undefined {
+  if (!simpleName.startsWith('operator ') || NON_CONVERSION_SPACE_OPERATORS.has(simpleName)) {
+    return undefined;
+  }
+  if (def.parameterCount !== undefined && def.parameterCount !== 0) return undefined;
+  const rawReturnType = def.returnType?.trim();
+  if (rawReturnType === undefined || rawReturnType === '') return undefined;
+  const targetType = normalizeCppParamType(rawReturnType);
+  if (targetType === '') return undefined;
+  return {
+    targetType,
+    targetTypeClass: classifyCppParameterType(rawReturnType),
+  };
 }
 
 function rebuildCppUserDefinedConversions(): void {
   userDefinedConversions.clear();
   for (const conversion of pendingUserDefinedConversions) {
     if (isAmbiguousClassName(conversion.ownerClassName)) continue;
-    userDefinedConversions.add(conversionKey(conversion.argType, conversion.paramType));
+    addUserDefinedConversionEntry(
+      conversion.argType,
+      conversion.paramType,
+      conversion.targetTypeClass,
+    );
   }
 }
 

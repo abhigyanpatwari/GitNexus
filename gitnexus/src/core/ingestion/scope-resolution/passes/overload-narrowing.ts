@@ -300,14 +300,25 @@ function exactTypeSlotMatches(
   paramTypeClass?: ParameterTypeClass,
 ): boolean {
   if (argType !== paramType) return false;
-  // C++ normalizes away pointer markers (`int*` -> `int`). When both sides
-  // provide shape sidecars, do not let that collapse make `int` exactly match
-  // `int*`. Unknown sidecar evidence preserves the previous string-only path.
+  // C++ normalizes away pointer/reference/cv markers (`const int&` -> `int`).
+  // When both sides provide shape sidecars, do not let that collapse make `int`
+  // match `int*`, or conflate cv-qualified indirect parameters (`int&` vs
+  // `const int&`, `int*` vs `const int*`) — let `conversionRankFn` rank
+  // qualification adjustments and reject cv loss.
   if (argTypeClass === undefined || paramTypeClass === undefined) return true;
   if (argTypeClass.indirection === 'unknown' || paramTypeClass.indirection === 'unknown') {
     return true;
   }
-  return isPointerShape(argTypeClass) === isPointerShape(paramTypeClass);
+  if (isPointerShape(argTypeClass) !== isPointerShape(paramTypeClass)) return false;
+  if (
+    paramTypeClass.indirection !== 'value' &&
+    argTypeClass.cv !== 'unknown' &&
+    paramTypeClass.cv !== 'unknown' &&
+    argTypeClass.cv !== paramTypeClass.cv
+  ) {
+    return false;
+  }
+  return true;
 }
 
 function isPointerShape(typeClass: ParameterTypeClass): boolean {

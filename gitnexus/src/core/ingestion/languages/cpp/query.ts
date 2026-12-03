@@ -135,6 +135,8 @@ const CPP_SCOPE_QUERY = `
 (function_definition
   declarator: [
     (function_declarator declarator: [(qualified_identifier) (parenthesized_declarator)])
+    (qualified_identifier name: (operator_cast))
+    (qualified_identifier name: (qualified_identifier name: (operator_cast)))
     (pointer_declarator)
     (reference_declarator)
     (parenthesized_declarator)
@@ -156,6 +158,16 @@ const CPP_SCOPE_QUERY = `
 (function_definition
   declarator: (function_declarator
     declarator: (operator_name) @declaration.name)) @declaration.method
+
+;; Inline conversion operator in class body: operator double() const { ... }
+(field_declaration_list
+  (function_definition
+    declarator: (operator_cast) @declaration.name) @declaration.method)
+
+;; Conversion operator prototype in class body: operator double() const;
+(field_declaration_list
+  (declaration
+    declarator: (operator_cast) @declaration.name) @declaration.method)
 
 ;; ─── Declarations — inline method with pointer return (field_identifier) ──
 ;; Covers: User* lookup(int id) { ... } inside a class body

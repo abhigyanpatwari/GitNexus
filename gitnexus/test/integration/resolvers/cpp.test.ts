@@ -4611,3 +4611,144 @@ describe('C++ structural receiver chain through a pointer base', () => {
     });
   });
 });
+
+describe('C++ overload resolution — conversion operators (#1893 A3)', () => {
+  const fixture = useFixture('cpp-overload-conversion-operator', {
+    'main.cpp': `#include <string>
+
+struct Celsius {
+  operator double() const { return 20.0; }
+};
+
+struct ExplicitCelsius {
+  explicit operator double() const { return 20.0; }
+};
+
+struct DeletedCelsius {
+  operator double() const = delete;
+};
+
+struct DualTag {
+  operator int() const { return 1; }
+  operator double() const { return 1.0; }
+};
+
+struct PtrHolder {
+  operator const char*() const { return "ok"; }
+};
+
+struct OutOfLineConv {
+  operator double() const;
+};
+OutOfLineConv::operator double() const { return 3.5; }
+
+void take(double value) {}
+void take(std::string value) {}
+
+void preferExact(Celsius value) {}
+void preferExact(double value) {}
+
+void dual(int value) {}
+void dual(double value) {}
+
+void send(const char* value) {}
+void send(int value) {}
+
+void callBracedTemp() { take(Celsius{}); }
+void callParenTemp() { take(Celsius()); }
+void callLocalVar() { Celsius c; take(c); }
+void callOutOfLineTemp() { take(OutOfLineConv{}); }
+void callExplicitNeg() { take(ExplicitCelsius{}); }
+void callDeletedNeg() { take(DeletedCelsius{}); }
+void callExactBeatsUdc() { preferExact(Celsius{}); }
+void callAmbiguousDual() { dual(DualTag{}); }
+void callPtrConv() { send(PtrHolder{}); }
+`,
+  });
+
+  const targetParamTypes = (caller: string, callee: string) => {
+    const res = fixture();
+    return getRelationships(res, 'CALLS')
+      .filter((c) => c.source === caller && c.target === callee)
+      .map((c) => res.graph.getNode(c.rel.targetId)?.properties.parameterTypes);
+  };
+
+  it('resolves braced temporary, paren temporary, local variable, and out-of-line operator double()', () => {
+    expect(targetParamTypes('callBracedTemp', 'take')).toEqual([['double']]);
+    expect(targetParamTypes('callParenTemp', 'take')).toEqual([['double']]);
+    expect(targetParamTypes('callLocalVar', 'take')).toEqual([['double']]);
+    expect(targetParamTypes('callOutOfLineTemp', 'take')).toEqual([['double']]);
+  });
+
+  it('excludes explicit and deleted conversion operators', () => {
+    expect(targetParamTypes('callExplicitNeg', 'take')).toEqual([]);
+    expect(targetParamTypes('callDeletedNeg', 'take')).toEqual([]);
+  });
+
+  it('prefers exact match over conversion operator and suppresses tied dual conversions', () => {
+    expect(targetParamTypes('callExactBeatsUdc', 'preferExact')).toEqual([['Celsius']]);
+    expect(targetParamTypes('callAmbiguousDual', 'dual')).toEqual([]);
+  });
+
+  it('resolves pointer conversion operators with matching const qualification', () => {
+    expect(targetParamTypes('callPtrConv', 'send')).toEqual([['char']]);
+  });
+});
+
+describe('C++ overload resolution — cv-qualified references and pointers (#1893 A4)', () => {
+  const fixture = useFixture('cpp-overload-cv-qualifiers', {
+    'main.cpp': `void f(int& value) {}
+void f(const int& value) {}
+
+void p(int* value) {}
+void p(const int* value) {}
+
+void q(const int& value) {}
+void q(double value) {}
+
+void noLoss(int& value) {}
+void noLoss(double value) {}
+
+void run() {
+  int x = 1;
+  const int cx = 2;
+  int* ptr = &x;
+  const int* cptr = &cx;
+
+  f(x);
+  f(cx);
+  p(ptr);
+  p(cptr);
+  q(x);
+  noLoss(cx);
+}
+`,
+  });
+
+  const resolvedClassMap = (callee: string) => {
+    const res = fixture();
+    return getRelationships(res, 'CALLS')
+      .filter((c) => c.source === 'run' && c.target === callee)
+      .map((c) => res.graph.getNode(c.rel.targetId)?.properties.parameterTypeClasses);
+  };
+
+  it('selects int& vs const int& and int* vs const int* overloads', () => {
+    expect(resolvedClassMap('f')).toEqual([
+      [{ base: 'int', cv: 'none', indirection: 'lvalue-ref', pointerDepth: 0 }],
+      [{ base: 'int', cv: 'const', indirection: 'lvalue-ref', pointerDepth: 0 }],
+    ]);
+    expect(resolvedClassMap('p')).toEqual([
+      [{ base: 'int', cv: 'none', indirection: 'pointer', pointerDepth: 1 }],
+      [{ base: 'int', cv: 'const', indirection: 'pointer', pointerDepth: 1 }],
+    ]);
+  });
+
+  it('ranks added const ahead of standard conversion and rejects cv-loss in favor of arithmetic fallback', () => {
+    expect(resolvedClassMap('q')).toEqual([
+      [{ base: 'int', cv: 'const', indirection: 'lvalue-ref', pointerDepth: 0 }],
+    ]);
+    expect(resolvedClassMap('noLoss')).toEqual([
+      [{ base: 'double', cv: 'none', indirection: 'value', pointerDepth: 0 }],
+    ]);
+  });
+});

@@ -666,3 +666,96 @@ describe('written operator positions', () => {
     }
   });
 });
+
+describe('C++ conversion operators and temporary arg types (#1893 A3)', () => {
+  it('captures inline, prototype, out-of-line, explicit, and deleted conversion operators', () => {
+    const matches = emitCppScopeCaptures(
+      `
+        struct Celsius {
+          operator double() const { return 1.0; }
+          operator int() const;
+          explicit operator bool() const;
+          operator long() const = delete;
+        };
+        Celsius::operator int() const { return 1; }
+      `,
+      'ops.cpp',
+    );
+
+    const methods = matches
+      .filter((m) => m['@declaration.method'] !== undefined)
+      .map((m) => ({
+        name: m['@declaration.name']?.text,
+        qualifiedName: m['@declaration.qualified_name']?.text,
+        returnType: m['@declaration.return-type']?.text,
+        explicit: m['@declaration.is-explicit']?.text,
+        deleted: m['@declaration.is-deleted']?.text,
+        paramCount: m['@declaration.parameter-count']?.text,
+      }));
+
+    expect(methods).toContainEqual({
+      name: 'operator double() const',
+      qualifiedName: undefined,
+      returnType: 'double',
+      explicit: undefined,
+      deleted: undefined,
+      paramCount: '0',
+    });
+    expect(methods).toContainEqual({
+      name: 'operator int() const',
+      qualifiedName: undefined,
+      returnType: 'int',
+      explicit: undefined,
+      deleted: undefined,
+      paramCount: '0',
+    });
+    expect(methods).toContainEqual({
+      name: 'operator bool() const',
+      qualifiedName: undefined,
+      returnType: 'bool',
+      explicit: 'true',
+      deleted: undefined,
+      paramCount: '0',
+    });
+    expect(methods).toContainEqual({
+      name: 'operator long() const',
+      qualifiedName: undefined,
+      returnType: 'long',
+      explicit: undefined,
+      deleted: 'true',
+      paramCount: '0',
+    });
+    expect(methods).toContainEqual({
+      name: 'operator int() const',
+      qualifiedName: 'Celsius.operator int() const',
+      returnType: 'int',
+      explicit: undefined,
+      deleted: undefined,
+      paramCount: '0',
+    });
+  });
+
+  it('infers constructed class temporary argument types for braced and paren temporaries', () => {
+    const matches = emitCppScopeCaptures(
+      `
+        struct Celsius {};
+        void log(double);
+        void test() {
+          log(Celsius{});
+          log(Celsius());
+        }
+      `,
+      'temps.cpp',
+    );
+    const argTypes = matches
+      .filter(
+        (m) =>
+          m['@reference.call.free'] !== undefined &&
+          m['@reference.name']?.text === 'log' &&
+          m['@reference.parameter-types'] !== undefined,
+      )
+      .map((m) => JSON.parse(m['@reference.parameter-types']?.text ?? '[]'));
+
+    expect(argTypes).toEqual([['Celsius'], ['Celsius']]);
+  });
+});
