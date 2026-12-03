@@ -228,6 +228,34 @@ describe('read_file path errors', () => {
     }
   });
 
+  // The path resolved, then the file or the whole checkout went before the read.
+  it.each([
+    ['file', 'client'],
+    ['checkout', 'server'],
+  ] as const)('a %s removed after the path resolves is a %s fault', async (removed, fault) => {
+    const moved = `${root}.moved`;
+    const readFile = fs.readFile;
+    const spy = vi.spyOn(fs, 'readFile').mockImplementation((async (target, ...rest) => {
+      if (String(target).endsWith(path.join('src', 'auth.ts'))) {
+        if (removed === 'file') await fs.rename(String(target), `${String(target)}.moved`);
+        else await fs.rename(root, moved);
+      }
+      return readFile(target, ...rest);
+    }) as typeof fs.readFile);
+    try {
+      const response = await callTool('read_file', { repo: NAME, path: 'src/auth.ts' });
+      expect(response.isError).toBe(true);
+      expect(response.text.startsWith('Error [ENOENT]: ')).toBe(true);
+      expect(response.meta?.[KEY]).toBe(fault);
+      expect(spy).toHaveBeenCalled();
+    } finally {
+      spy.mockRestore();
+      if (removed === 'checkout') await fs.rename(moved, root);
+      else
+        await fs.rename(path.join(root, 'src', 'auth.ts.moved'), path.join(root, 'src', 'auth.ts'));
+    }
+  });
+
   it('a missing file stays a soft client fault and a real file reads', async () => {
     const missing = await callTool('read_file', { repo: NAME, path: 'nope.txt' });
     expect(missing).not.toHaveProperty('isError');

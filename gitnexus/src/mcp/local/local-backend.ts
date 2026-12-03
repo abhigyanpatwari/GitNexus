@@ -11053,8 +11053,10 @@ export class LocalBackend {
     try {
       raw = await fs.readFile(realFull, 'utf-8');
     } catch (err) {
-      // A directory or other non-file path is the caller's; I/O and permissions are not.
-      throw markPathFault(err);
+      // A directory, or a file removed since it resolved, is the caller's while
+      // the checkout is still a directory; a checkout that is gone, I/O and
+      // permissions are not.
+      throw (await missingUnderLiveRoot(err, realRoot)) ? markFault(err, 'client') : err;
     }
     const lines = raw.split('\n');
     if (startLine !== undefined) {
