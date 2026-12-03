@@ -76,7 +76,7 @@ function verdict(
     rawQualifiedName,
   });
   if (!targets) throw new Error(`constructor lookup unexpectedly deferred for ${rawQualifiedName}`);
-  return targets.includes(candidate);
+  return targets.flat().includes(candidate);
 }
 
 describe('C#: a qualified constructor only binds a type its written path names', () => {
@@ -256,7 +256,7 @@ namespace N2 { class C { void M() { var t = new T.Type(); } } }
         },
       },
     });
-    expect(targets).toEqual([TYPE]);
+    expect(targets).toEqual([[TYPE]]);
   });
 
   it('defers when the call site has no established namespace', () => {
@@ -291,7 +291,7 @@ describe('C#: a constructor path defers to the usual lookup when project ownersh
   const known = (file = '') => (file === 'Wrong.cs' ? ['Other.csproj'] : ['App.csproj']);
 
   it('keeps the hit and the refusal while every file has a known project', () => {
-    expect(lookup('TrackerPro.Rect', known)).toEqual([RECT]);
+    expect(lookup('TrackerPro.Rect', known)).toEqual([[RECT]]);
     expect(lookup('UnityEngine.Rect', known)).toEqual([]);
   });
 
@@ -307,6 +307,31 @@ describe('C#: a constructor path defers to the usual lookup when project ownersh
   it('defers a miss, but not a hit, while another file has an unknown project', () => {
     const owners = (file: string) => (file === 'Wrong.cs' ? undefined : known());
     expect(lookup('UnityEngine.Rect', owners)).toBeUndefined();
-    expect(lookup('TrackerPro.Rect', owners)).toEqual([RECT]);
+    expect(lookup('TrackerPro.Rect', owners)).toEqual([[RECT]]);
+  });
+
+  it('selects one declaration list per type bound by the compilations of a shared file', () => {
+    const left = parse('namespace Twin { public class Widget { } }', 'Left.cs');
+    const right = parse('namespace Twin { public class Widget { } }', 'Right.cs');
+    const shared = parse('namespace Twin { class C { void M() { } } }', 'Shared.cs');
+    const widgets = [classDef(left, 'Widget', 'Twin'), classDef(right, 'Widget', 'Twin')];
+    const bind = (owners: Record<string, string[]>, files: ParsedFile[]) =>
+      resolveCsharpQualifiedConstructor({
+        callerParsed: shared,
+        callerScope: classScope(shared, 'C'),
+        rawQualifiedName: 'Twin.Widget',
+        workspaceParsedFiles: files,
+        resolutionConfig: {
+          constructorProjects: {
+            owners: (file: string) => owners[file],
+            references: () => new Set(),
+          },
+        },
+      });
+    const twice = { 'Left.cs': ['L'], 'Right.cs': ['R'], 'Shared.cs': ['L', 'R'] };
+    expect(bind(twice, [left, right, shared])).toEqual([[widgets[0]], [widgets[1]]]);
+    // Both compilations see the same declaration, so there is one type.
+    const once = { 'Left.cs': ['L', 'R'], 'Right.cs': [], 'Shared.cs': ['L', 'R'] };
+    expect(bind(once, [left, right, shared])).toEqual([[widgets[0]]]);
   });
 });

@@ -72,6 +72,21 @@ const sources = {
     `<PropertyGroup>${disable(false)}</PropertyGroup><PropertyGroup>${disable(true)}</PropertyGroup>${reference('Bridge')}`,
   ),
   'Chain/Blocked/Probe.cs': `public static class BlockedProbe { public static string Link() => new Chains.Link(1).Origin; }`,
+  // One source file compiled by two projects binds the same written name to a different type in
+  // each compilation, so the call constructs both.
+  'Twin/Left/Left.csproj': project(
+    'Exe',
+    '<ItemGroup><Compile Include="../Shared/Probe.cs" /></ItemGroup>',
+  ),
+  'Twin/Left/Widget.cs': part('Twin', 'Widget', 'Twin/Left/Widget.cs'),
+  'Twin/Left/Program.cs': main('TwinProbe.Bound()'),
+  'Twin/Right/Right.csproj': project(
+    'Exe',
+    '<ItemGroup><Compile Include="../Shared/Probe.cs" /></ItemGroup>',
+  ),
+  'Twin/Right/Widget.cs': part('Twin', 'Widget', 'Twin/Right/Widget.cs'),
+  'Twin/Right/Program.cs': main('TwinProbe.Bound()'),
+  'Twin/Shared/Probe.cs': `public static class TwinProbe { public static string Bound() => new Twin.Widget(1).Origin; }`,
   'Chain/Aliased/Aliased.csproj': project('Library', reference('Bridge')),
   'Chain/Aliased/Probe.cs': `public static class AliasedProbe { public static string Link() => new LeafAlias.Link(1).Origin; }`,
 };
@@ -83,6 +98,8 @@ const endpoints = {
   retiredBolt: 'Constructor:Gears/Retired/Bolt.cs:Bolt.Bolt#1',
   leafLink: 'Constructor:Chain/Leaf/Link.cs:Link.Link#1',
   unlinkedLink: 'Constructor:Chain/Unlinked/Link.cs:Link.Link#1',
+  leftWidget: 'Constructor:Twin/Left/Widget.cs:Widget.Widget#1',
+  rightWidget: 'Constructor:Twin/Right/Widget.cs:Widget.Widget#1',
 } as const;
 
 type Endpoint = (typeof endpoints)[keyof typeof endpoints];
@@ -121,5 +138,13 @@ describe('C# constructors follow the compiler source set and reference flow', ()
     );
     expect(missing, 'declarations absent from the persisted graph').toEqual([]);
     expect(calls.targetsOf(caller)).toEqual(targets);
+  });
+
+  it('constructs the type each compilation binds for a source file compiled by two projects', () => {
+    const caller = 'Method:Twin/Shared/Probe.cs:TwinProbe.Bound#0';
+    const both = [endpoints.leftWidget, endpoints.rightWidget];
+    const missing = [caller, ...both].filter((id) => !calls.declarations.has(id));
+    expect(missing, 'declarations absent from the persisted graph').toEqual([]);
+    expect(calls.targetsOf(caller)).toEqual(both);
   });
 });

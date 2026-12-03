@@ -7,7 +7,8 @@ import { mapConcurrent } from '../../../../lib/utils.js';
 export interface CsharpConstructorProjects {
   /**
    * Repository-relative .csproj paths whose compilations certainly contain this file. A file is
-   * compiled once per project that includes it; the list is empty when no project compiles it.
+   * compiled once per project that includes it, so the list is sorted by path; it is empty when no
+   * project compiles it.
    * Undefined when a candidate project's membership cannot be established from its manifest.
    */
   owners(filePath: string): readonly string[] | undefined;
@@ -217,9 +218,12 @@ function applyCompileValue(
   edit: { included: boolean; conditional: boolean },
 ): void {
   if (!globCharacters.test(value)) {
-    // MSBuild compares item specs without regard to case.
-    const file = itemPath(root, project, value).toLowerCase();
-    manifest.files.set(file, edit.conditional ? undefined : edit.included);
+    const file = itemPath(root, project, value);
+    // An Include names exactly this file. MSBuild matches a Remove without regard to case, so it
+    // also drops a sibling that differs only by case.
+    if (edit.included || edit.conditional)
+      manifest.files.set(file, edit.conditional ? undefined : true);
+    else removeMatching(manifest, new RegExp(`^${segmentSource(file)}$`, 'i'));
     return;
   }
   const pattern = edit.included || edit.conditional ? undefined : removalPattern(project, value);
@@ -406,7 +410,7 @@ function candidateProjects(
     if (dir === '.') break;
     dir = path.posix.dirname(dir);
   }
-  for (const project of linked.get(file.toLowerCase()) ?? []) candidates.add(project);
+  for (const project of linked.get(file) ?? []) candidates.add(project);
   return candidates;
 }
 
@@ -417,14 +421,13 @@ function compilingProjects(
   directories: Map<string, string[]>,
   linked: Map<string, Set<string>>,
 ): readonly string[] | undefined {
-  const key = file.toLowerCase();
   const found: string[] = [];
   for (const project of candidateProjects(file, directories, linked)) {
-    const included = membership(manifests.get(project), key);
+    const included = membership(manifests.get(project), file);
     if (included === undefined) return undefined;
     if (included) found.push(project);
   }
-  return found;
+  return found.sort((a, b) => Number(a > b) - Number(a < b));
 }
 
 /** SDK transitive references get the global alias even across aliased edges. */

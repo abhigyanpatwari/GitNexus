@@ -1,14 +1,16 @@
 import { describe, expect, it } from 'vitest';
 import { usePersistedMethodCalls } from '../../helpers/persisted-method-calls.js';
 
-// Both fixtures were compiled with the real toolchain, and each Exe printed the Origin of the type
-// its call constructed. Where project ownership cannot be read from the sources, the qualified
-// constructor lookup must leave the call to the usual resolution instead of dropping its edge.
+// Built with `dotnet build`, with each Exe printing the Origin of the type its call constructed.
+// The plain directory has no project file: Lib.cs, Probe.cs and Program.cs compile and run
+// together, while Invalid.cs is deliberately rejected by the compiler (CS0234) and is built
+// separately with Lib.cs, so the complete directory is not one compilable program. Where project
+// ownership cannot be read from the sources, the qualified constructor lookup must leave the call
+// to the usual resolution instead of dropping its edge.
 const origin = (namespace: string, name: string, file: string) =>
   `namespace ${namespace} { public class ${name} { public string Origin = "${file}"; public ${name}(int id) {} } }`;
 
-// A directory without any project file is one loose compilation of its sources. Bound builds with
-// Lib.cs; Missing is the compiler-rejected path (Gadget lives in Other, not Lib) kept in Invalid.cs.
+// A directory without any project file is one loose compilation of its sources.
 const plainSources = {
   'Plain/Lib.cs': `${origin('Lib', 'Widget', 'Plain/Lib.cs')}\n${origin('Other', 'Gadget', 'Plain/Lib.cs')}`,
   'Plain/Probe.cs': `public static class Probe { public static string Bound() => new Lib.Widget(1).Origin; }`,

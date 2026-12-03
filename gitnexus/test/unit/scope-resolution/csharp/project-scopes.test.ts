@@ -1,7 +1,7 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import {
   loadCsharpConstructorProjects,
   repoPath,
@@ -317,4 +317,40 @@ describe('C# constructor compilation scope', () => {
       }
     },
   );
+
+  // MSBuild matches a Remove without regard to case but an Include names exactly one file, so on a
+  // case-sensitive file system Foo.cs and foo.cs stay distinct. Checked with
+  // `dotnet msbuild -getItem:Compile` on Linux: Include Foo.cs gives [Foo.cs], Remove foo.cs gives [].
+  it.skipIf(process.platform === 'win32')(
+    'keeps files that differ only by case apart unless a Remove matches them',
+    async () => {
+      const scope = await projects({
+        'Pick/Pick.csproj': `${explicit}<ItemGroup><Compile Include="Foo.cs"/></ItemGroup>`,
+        'Drop/Drop.csproj': '<ItemGroup><Compile Remove="foo.cs"/></ItemGroup>',
+      });
+      expect(scope.owners('Pick/Foo.cs')).toEqual(['Pick/Pick.csproj']);
+      expect(scope.owners('Pick/foo.cs')).toEqual([]);
+      expect(scope.owners('Drop/Foo.cs')).toEqual([]);
+      expect(scope.owners('Drop/foo.cs')).toEqual([]);
+      expect(scope.owners('Drop/Other.cs')).toEqual(['Drop/Drop.csproj']);
+    },
+  );
+
+  it('lists colocated owners by path whatever order the directory is enumerated in', async () => {
+    const readdir = fs.readdir.bind(fs) as (...args: unknown[]) => Promise<unknown[]>;
+    const reversed = vi
+      .spyOn(fs, 'readdir')
+      .mockImplementation((async (...args: unknown[]) =>
+        (await readdir(...args)).reverse()) as never);
+    try {
+      const scope = await projects({
+        'Both/A.csproj': '',
+        'Both/B.csproj': '',
+        'Both/C.csproj': '',
+      });
+      expectIds(scope.owners('Both/File.cs'), ['Both/A.csproj', 'Both/B.csproj', 'Both/C.csproj']);
+    } finally {
+      reversed.mockRestore();
+    }
+  });
 });

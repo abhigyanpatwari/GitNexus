@@ -349,21 +349,23 @@ class CsharpConstructorNames {
   }
 
   /**
-   * Types a constructor name binds to. A file compiled in several projects is looked up in each;
-   * the call constructs a type per compilation, and an ambiguous name in any of them refuses.
+   * Types a constructor name binds to, as declaration lists. A file compiled in several projects
+   * is looked up in each; the call constructs a type per compilation, and an ambiguous name in any
+   * of them refuses.
    * Undefined defers to the usual lookup when the compilation cannot be established: the caller
    * has no known project, or nothing was found while some file's membership is unknown.
    */
-  targets(raw: string, start: NameScope): readonly SymbolDefinition[] | undefined {
+  targets(raw: string, start: NameScope): readonly (readonly SymbolDefinition[])[] | undefined {
     const owners = this.ownersOf(start.file);
     if (!owners?.length) return undefined;
-    const found = new Set<SymbolDefinition>();
+    const types = new Map<string, readonly SymbolDefinition[]>();
     for (const owner of owners) {
       const bound = this.lookup(raw, start, owner);
       if (bound === null) return [];
-      for (const def of bound?.types ?? []) found.add(def);
+      // One entry per distinct type; compilations that bind the same declarations share it.
+      if (bound?.types) types.set(bound.types.map((def) => def.nodeId).join('|'), bound.types);
     }
-    return found.size === 0 && this.unknownMembership ? undefined : [...found];
+    return types.size === 0 && this.unknownMembership ? undefined : [...types.values()];
   }
 
   private lookup(

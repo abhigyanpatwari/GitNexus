@@ -1214,8 +1214,10 @@ export interface ScopeResolver {
 
   /**
    * Resolve a written constructor path in the caller's lexical scope and compilation.
-   * Return the declarations of the selected type (which can span files), an empty
-   * list for an unresolved path, or undefined to defer to the usual lookup.
+   * Returns one list of declarations per selected type (a type split across files is one
+   * list; a file compiled several times can select a different type in each compilation,
+   * and the call constructs each), an empty list for an unresolved path, or undefined to
+   * defer to the usual lookup.
    */
   readonly resolveQualifiedConstructor?: (ctx: {
     readonly callerParsed: ParsedFile;
@@ -1223,7 +1225,7 @@ export interface ScopeResolver {
     readonly workspaceParsedFiles: readonly ParsedFile[];
     readonly rawQualifiedName: string;
     readonly resolutionConfig?: unknown;
-  }) => readonly SymbolDefinition[] | undefined;
+  }) => readonly (readonly SymbolDefinition[])[] | undefined;
 
   /**
    * When true, the CALLS edge emitted for a constructor-form site
