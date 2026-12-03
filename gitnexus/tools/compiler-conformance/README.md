@@ -124,7 +124,7 @@ On pull requests, each `compiler-conformance` run records which `src/**/*.ts` li
 
 To add a provider, change these places. `gitnexus/test/unit/conformance-providers.test.ts` fails with a message naming any that is missing.
 
-1. `.github/scripts/conformance-providers.cjs`: add `{ id, label }`. `ci-plan.cjs` derives the `tests / <label> compiler conformance` check name and the test-path pattern from it.
+1. `.github/scripts/conformance-providers.cjs`: add `{ id, label }`, where `id` is the provider's directory name under `src/core/ingestion/languages/`. `ci-plan.cjs` derives the `tests / <label> compiler conformance` check name and the test-path pattern from it.
 2. `gitnexus/package.json`: add the script `test:conformance:<id>`.
 3. `.github/workflows/ci-tests.yml`, job `compiler-conformance`: add `{ provider: <id>, label: <label> }` to the matrix.
-4. `.github/workflows/ci-tests.yml`, job `coverage-merge`: add a `Download <label> conformance coverage` step (name `<id>-conformance-coverage`, path `${{ runner.temp }}/<id>-conformance-coverage`) and add `<id>` to the `CONFORMANCE_PROVIDERS` value.
+4. `.github/workflows/ci-tests.yml`, job `coverage-merge`: add a `Download <label> conformance coverage` step with an `id` (name `<id>-conformance-coverage`, path `${{ runner.temp }}/<id>-conformance-coverage`), add that step's outcome to the condition of `Add compiler conformance to the CLI LCOV report`, and add `<id>` to the `CONFORMANCE_PROVIDERS` value.

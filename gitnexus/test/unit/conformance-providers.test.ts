@@ -1,4 +1,4 @@
-import { readFileSync } from 'node:fs';
+import { existsSync, readFileSync } from 'node:fs';
 import { createRequire } from 'node:module';
 import path from 'node:path';
 import { load } from 'js-yaml';
@@ -16,7 +16,13 @@ const plan = require('../../../.github/scripts/ci-plan.cjs') as {
   checks: Record<string, string[]>;
   affected(paths: string[]): Set<string>;
 };
-type Step = { name?: string; uses?: string; with?: Record<string, string> };
+type Step = {
+  name?: string;
+  id?: string;
+  if?: string;
+  uses?: string;
+  with?: Record<string, string>;
+};
 type Job = {
   name?: string;
   env?: Record<string, string>;
@@ -88,6 +94,37 @@ it('downloads each provider coverage artifact in the coverage job', () => {
     name: '${{ matrix.provider }}-conformance-coverage',
     path: 'gitnexus/coverage/conformance/',
   });
+  expectNoProblems(problems);
+});
+
+it('appends conformance LCOV only after every provider download succeeded', () => {
+  const append = merge.steps.find(
+    (s) => s.name === 'Add compiler conformance to the CLI LCOV report',
+  );
+  const problems: string[] = [];
+  for (const { label } of providers) {
+    const name = `Download ${label} conformance coverage`;
+    const id = merge.steps.find((s) => s.name === name)?.id;
+    if (!id) problems.push(`Give the "${name}" step an id`);
+    else if (!append?.if?.includes(`steps.${id}.outcome == 'success'`)) {
+      problems.push(
+        `Add steps.${id}.outcome == 'success' to the condition of "Add compiler conformance to the CLI LCOV report"`,
+      );
+    }
+  }
+  expectNoProblems(problems);
+});
+
+it('uses provider ids that name a language provider directory', () => {
+  const problems: string[] = [];
+  for (const { id } of providers) {
+    // The id is used unquoted in a shell loop and inside a pattern in ci-plan.cjs.
+    if (!/^[a-z][a-z0-9-]*$/.test(id))
+      problems.push(`Provider id ${id} must match [a-z][a-z0-9-]*`);
+    // The conformance job requires covered lines under this directory.
+    const directory = `gitnexus/src/core/ingestion/languages/${id}`;
+    if (!existsSync(path.join(root, directory))) problems.push(`${directory} does not exist`);
+  }
   expectNoProblems(problems);
 });
 
