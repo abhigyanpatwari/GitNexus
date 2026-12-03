@@ -74,11 +74,16 @@ RUN --mount=type=cache,target=/root/.npm \
 
 COPY bootstrap-native.cjs /usr/local/share/gitnexus-devcontainer/bootstrap-native.cjs
 
-# Create and chown the named-volume mount points (~/.npm, /commandhistory) and
-# ~/.local up front. That way an empty volume inherits `node:node` ownership the
-# first time it is mounted, and the CLI installers can write their launchers to
-# ~/.local/bin at container start. post-create.sh handles ownership on the CLI
-# config volumes (~/.claude, ~/.codex, ~/.cursor), including reused ones.
+# Create and chown the named-volume mount points (~/.npm, ~/.local,
+# /commandhistory) up front. That way an empty volume inherits `node:node`
+# ownership the first time it is mounted. post-create.sh handles ownership on the
+# CLI config volumes (~/.claude, ~/.codex, ~/.cursor) and ~/.local, including
+# reused ones.
+#
+# ~/.local is a per-container named volume holding what the CLI installers put
+# there (launchers in ~/.local/bin, packages in ~/.local/share), so they install
+# once and survive rebuilds. A reused volume hides anything a newer image puts
+# under ~/.local, so keep image-owned files out of it (Bun lives in ~/.bun).
 RUN mkdir -p \
         /home/${USERNAME}/.npm \
         /home/${USERNAME}/.local/bin \

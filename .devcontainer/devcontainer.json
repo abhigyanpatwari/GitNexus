@@ -53,7 +53,8 @@
   "workspaceFolder": "/workspace",
 
   // Existing writable config, session, dependency and cache volumes retain
-  // their names. /host and identity directories are read-only Linux snapshots.
+  // their names. agent-local holds the CLIs installed at container start.
+  // /host and identity directories are read-only Linux snapshots.
   // Snapshot credentials seed missing files only; container logins persist.
   // Session volumes overlay config volumes so resetting config preserves history.
   "mounts": [
@@ -70,6 +71,7 @@
     "source=${localWorkspaceFolderBasename}-cursor-projects-${devcontainerId},target=/home/node/.cursor/projects,type=volume",
     "source=commandhistory-${devcontainerId},target=/commandhistory,type=volume",
     "source=npm-cache-${devcontainerId},target=/home/node/.npm,type=volume",
+    "source=agent-local-${devcontainerId},target=/home/node/.local,type=volume",
     "source=gitnexus-store-${devcontainerId},target=/home/node/.gitnexus,type=volume",
     "source=${localWorkspaceFolderBasename}-root-node-modules-${devcontainerId},target=/workspace/node_modules,type=volume",
     "source=${localWorkspaceFolderBasename}-gitnexus-node-modules-${devcontainerId},target=/workspace/gitnexus/node_modules,type=volume",
