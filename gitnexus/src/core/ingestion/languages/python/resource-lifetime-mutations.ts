@@ -345,12 +345,17 @@ function builtinMutationImports(file: ParsedFile): Map<string, string> {
   return builtinImports;
 }
 
-/** Whether a name no scope binds is one of `builtins`. */
+/** Whether a name no scope binds is one of `builtins`. Under `rebindable` a star
+ * import doubts it: a module the index cannot resolve claims nothing yet can
+ * bind the name, and functions run after every module statement. */
 function unboundBuiltin(
+  context: WriteContext,
   current: Name,
   member: string | undefined,
   builtins: ReadonlySet<string>,
+  rebindable: boolean,
 ): boolean {
+  if (rebindable && context.starImports.length > 0) return false;
   return !member && builtins.has(current.name);
 }
 
@@ -386,7 +391,8 @@ function builtinStep(
   const scope = scopeAt(context, current.range);
   if (!scope) return false;
   const claim = claimAt(context, scope, current);
-  if (claim.status === 'absent') return unboundBuiltin(current, member, builtins);
+  if (claim.status === 'absent')
+    return unboundBuiltin(context, current, member, builtins, rebindable);
   const selected = claim.claims.length === 1 ? claim.claims[0] : undefined;
   if (!selected || claim.scope?.filePath !== context.file.filePath) return false;
   const key = sourceRangeKey(selected.range);
