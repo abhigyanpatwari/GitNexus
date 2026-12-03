@@ -18,7 +18,7 @@ const NATIVE_REPORTER = path.join(GO_DIR, '../java/native-reporter.mjs');
 const DECLARATION_KINDS = new Set(['Struct', 'Interface', 'Function', 'Method']);
 
 function normalizePath(filePath) {
-  return String(filePath).replace(/\\/g, '/').replace(/^\.\//, '');
+  return String(filePath).replaceAll('\\', '/').replace(/^\.\//, '');
 }
 
 function readJson(filePath) {
@@ -32,8 +32,12 @@ function formatRangePoint(line, col) {
 function compareSets(label, expectedItems, actualItems, format = (item) => item) {
   const expected = new Set(expectedItems);
   const actual = new Set(actualItems);
-  const missing = [...expected].filter((item) => !actual.has(item)).sort();
-  const unexpected = [...actual].filter((item) => !expected.has(item)).sort();
+  const missing = [...expected]
+    .filter((item) => !actual.has(item))
+    .sort((a, b) => a.localeCompare(b));
+  const unexpected = [...actual]
+    .filter((item) => !expected.has(item))
+    .sort((a, b) => a.localeCompare(b));
   if (missing.length === 0 && unexpected.length === 0) return;
 
   const lines = [`${label} mismatch:`];
@@ -48,56 +52,42 @@ function compareSets(label, expectedItems, actualItems, format = (item) => item)
   throw new Error(lines.join('\n'));
 }
 
-export function extractGitNexusGoSnapshot(result, observation) {
-  const nodeLookup = buildGraphNodeLookup(result.graph);
-  const defCanonicalById = new Map();
-  const graphIdToCanonical = new Map();
-  const propertyKeyByGraphId = new Map();
-  const declarations = new Map();
-
-  for (const parsed of observation.parsedFiles) {
-    const relFile = normalizePath(parsed.filePath);
-    for (const def of parsed.localDefs) {
-      const graphId = resolveDefGraphId(parsed.filePath, def, nodeLookup);
-      if (def.type === 'Property') {
-        if (graphId) {
-          const propKey = def.qualifiedName
-            ? `${relFile}#${def.qualifiedName}`
-            : `${relFile}#${def.name}`;
-          propertyKeyByGraphId.set(graphId, propKey);
-        }
-        continue;
-      }
-      if (!DECLARATION_KINDS.has(def.type) || !def.declarationRange) continue;
-      const canonical = `${relFile}#${def.declarationRange.startLine}:${def.declarationRange.startCol}`;
-      defCanonicalById.set(def.nodeId, canonical);
-      if (graphId) {
-        graphIdToCanonical.set(graphId, canonical);
-      }
-      const graphNode = graphId ? result.graph.getNode(graphId) : undefined;
-      const simpleName =
-        graphNode?.properties?.name ??
-        (typeof def.qualifiedName === 'string' ? def.qualifiedName.split('.').pop() : undefined);
-      declarations.set(canonical, {
-        id: canonical,
-        kind: def.type,
-        name: simpleName,
-        file: relFile,
-        isExported: graphNode?.properties?.isExported ?? undefined,
-      });
+function recordLocalDecl(parsedFilePath, relFile, def, graph, nodeLookup, state) {
+  const graphId = resolveDefGraphId(parsedFilePath, def, nodeLookup);
+  if (def.type === 'Property') {
+    if (graphId) {
+      const propName = def.qualifiedName ?? def.name;
+      state.propertyKeyByGraphId.set(graphId, `${relFile}#${propName}`);
     }
+    return;
   }
+  if (!DECLARATION_KINDS.has(def.type) || !def.declarationRange) return;
+  const canonical = `${relFile}#${def.declarationRange.startLine}:${def.declarationRange.startCol}`;
+  state.defCanonicalById.set(def.nodeId, canonical);
+  if (graphId) {
+    state.graphIdToCanonical.set(graphId, canonical);
+  }
+  const graphNode = graphId ? graph.getNode(graphId) : undefined;
+  const fallbackName =
+    typeof def.qualifiedName === 'string' ? def.qualifiedName.split('.').pop() : undefined;
+  state.declarations.set(canonical, {
+    id: canonical,
+    kind: def.type,
+    name: graphNode?.properties?.name ?? fallbackName,
+    file: relFile,
+    isExported: graphNode?.properties?.isExported ?? undefined,
+  });
+}
 
-  // Fallback for any graph node not already registered
-  for (const node of result.graph.iterNodes()) {
-    if (!DECLARATION_KINDS.has(node.label)) continue;
-    if (graphIdToCanonical.has(node.id)) continue;
+function registerFallbackDeclarations(graph, state) {
+  for (const node of graph.iterNodes()) {
+    if (!DECLARATION_KINDS.has(node.label) || state.graphIdToCanonical.has(node.id)) continue;
     const relFile = normalizePath(node.properties.filePath);
     const col = Number.isInteger(node.properties.startColumn) ? node.properties.startColumn : 0;
     const canonical = `${relFile}#${(node.properties.startLine ?? 0) + 1}:${col}`;
-    graphIdToCanonical.set(node.id, canonical);
-    if (!declarations.has(canonical)) {
-      declarations.set(canonical, {
+    state.graphIdToCanonical.set(node.id, canonical);
+    if (!state.declarations.has(canonical)) {
+      state.declarations.set(canonical, {
         id: canonical,
         kind: node.label,
         name: node.properties.name,
@@ -106,77 +96,73 @@ export function extractGitNexusGoSnapshot(result, observation) {
       });
     }
   }
+}
 
-  const callsSites = [];
-  const callEdges = [];
-  const imports = [];
-  const heritage = [];
-  const methodImpls = [];
-  const accesses = [];
-  const methodOwners = new Map();
+function resolveSiteFile(site) {
+  const directFile = normalizePath(site.filePath ?? '');
+  if (directFile) return directFile;
+  // ReferenceSite carries inScope whose prefix is `scope:<file>#...` when filePath is omitted
+  if (typeof site.inScope !== 'string' || !site.inScope.startsWith('scope:')) return '';
+  const rest = site.inScope.slice('scope:'.length);
+  const hash = rest.indexOf('#');
+  return hash >= 0 ? normalizePath(rest.slice(0, hash)) : '';
+}
 
+function collectCallSites(observation, defCanonicalById) {
+  const sites = [];
   for (const [site, binding] of observation.referenceBindings) {
     if (site.kind !== 'call') continue;
     const start = formatRangePoint(site.atRange.startLine, site.atRange.startCol);
     const end = formatRangePoint(site.atRange.endLine, site.atRange.endCol);
-    const file = normalizePath(site.filePath ?? '');
-    // ReferenceSite carries inScope whose prefix is `scope:<file>#...` when filePath is omitted
-    let siteFile = file;
-    if (!siteFile && typeof site.inScope === 'string' && site.inScope.startsWith('scope:')) {
-      const rest = site.inScope.slice('scope:'.length);
-      const hash = rest.indexOf('#');
-      if (hash >= 0) siteFile = normalizePath(rest.slice(0, hash));
-    }
+    const file = resolveSiteFile(site);
 
     if (binding.status === 'ambiguous') {
-      callsSites.push({ file: siteFile, start, end, status: 'ambiguous' });
+      sites.push({ file, start, end, status: 'ambiguous' });
       continue;
     }
     if (binding.status !== 'resolved') continue;
 
     for (const targetDefId of binding.targetDefIds ?? []) {
       const target = defCanonicalById.get(targetDefId);
-      if (!target) continue;
-      callsSites.push({
-        file: siteFile,
-        start,
-        end,
-        status: 'resolved',
-        target,
-      });
+      if (target) {
+        sites.push({ file, start, end, status: 'resolved', target });
+      }
     }
   }
+  return sites;
+}
 
+function collectFileIds(graph) {
   const fileIdToRel = new Map();
-  for (const node of result.graph.iterNodes()) {
+  for (const node of graph.iterNodes()) {
     if (node.label === 'File') {
       fileIdToRel.set(node.id, normalizePath(node.properties.filePath));
     }
   }
+  return fileIdToRel;
+}
 
-  for (const rel of result.graph.iterRelationships()) {
-    if (rel.type === 'CALLS') {
-      if (rel.reason === 'interface-dispatch') continue;
+function recordRelationship(rel, graphIdToCanonical, fileIdToRel, propertyKeyByGraphId, out) {
+  switch (rel.type) {
+    case 'CALLS': {
+      if (rel.reason === 'interface-dispatch') return;
       const from = graphIdToCanonical.get(rel.sourceId);
       const to = graphIdToCanonical.get(rel.targetId);
-      if (from && to) {
-        callEdges.push({ from, to });
-      }
-      continue;
+      if (from && to) out.callEdges.push({ from, to });
+      return;
     }
-    if (rel.type === 'IMPORTS') {
+    case 'IMPORTS': {
       const from = fileIdToRel.get(rel.sourceId);
       const to = fileIdToRel.get(rel.targetId);
-      if (from && to) {
-        imports.push(`${from} -> ${to}`);
-      }
-      continue;
+      if (from && to) out.imports.push(`${from} -> ${to}`);
+      return;
     }
-    if (rel.type === 'EXTENDS' || rel.type === 'IMPLEMENTS') {
+    case 'EXTENDS':
+    case 'IMPLEMENTS': {
       const from = graphIdToCanonical.get(rel.sourceId);
       const to = graphIdToCanonical.get(rel.targetId);
       if (from && to) {
-        heritage.push({
+        out.heritage.push({
           key: `${rel.type}: ${from} -> ${to}`,
           from,
           to,
@@ -184,50 +170,147 @@ export function extractGitNexusGoSnapshot(result, observation) {
           reason: rel.reason ?? '',
         });
       }
-      continue;
+      return;
     }
-    if (rel.type === 'HAS_METHOD') {
+    case 'HAS_METHOD': {
       const owner = graphIdToCanonical.get(rel.sourceId);
       const method = graphIdToCanonical.get(rel.targetId);
-      if (owner && method) {
-        methodOwners.set(method, owner);
-      }
-      continue;
+      if (owner && method) out.methodOwners.set(method, owner);
+      return;
     }
-    if (rel.type === 'METHOD_IMPLEMENTS') {
+    case 'METHOD_IMPLEMENTS': {
       const from = graphIdToCanonical.get(rel.sourceId);
       const to = graphIdToCanonical.get(rel.targetId);
-      if (from && to) {
-        methodImpls.push(`${from} -> ${to}`);
-      }
-      continue;
+      if (from && to) out.methodImpls.push(`${from} -> ${to}`);
+      return;
     }
-    if (rel.type === 'ACCESSES') {
+    case 'ACCESSES': {
       const from = graphIdToCanonical.get(rel.sourceId);
       const propKey = propertyKeyByGraphId.get(rel.targetId);
-      if (from && propKey) {
-        accesses.push({
-          from,
-          propKey,
-          reason: rel.reason ?? '',
-        });
-      }
+      if (from && propKey) out.accesses.push({ from, propKey, reason: rel.reason ?? '' });
+      return;
     }
+    default:
+  }
+}
+
+export function extractGitNexusGoSnapshot(result, observation) {
+  const nodeLookup = buildGraphNodeLookup(result.graph);
+  const state = {
+    defCanonicalById: new Map(),
+    graphIdToCanonical: new Map(),
+    propertyKeyByGraphId: new Map(),
+    declarations: new Map(),
+  };
+
+  for (const parsed of observation.parsedFiles) {
+    const relFile = normalizePath(parsed.filePath);
+    for (const def of parsed.localDefs) {
+      recordLocalDecl(parsed.filePath, relFile, def, result.graph, nodeLookup, state);
+    }
+  }
+  registerFallbackDeclarations(result.graph, state);
+
+  const callsSites = collectCallSites(observation, state.defCanonicalById);
+  const fileIdToRel = collectFileIds(result.graph);
+  const relOut = {
+    callEdges: [],
+    imports: [],
+    heritage: [],
+    methodImpls: [],
+    accesses: [],
+    methodOwners: new Map(),
+  };
+
+  for (const rel of result.graph.iterRelationships()) {
+    recordRelationship(
+      rel,
+      state.graphIdToCanonical,
+      fileIdToRel,
+      state.propertyKeyByGraphId,
+      relOut,
+    );
   }
 
   return {
-    declarations,
-    methodOwners,
+    declarations: state.declarations,
+    methodOwners: relOut.methodOwners,
     callReport: {
       producer: 'GitNexus Go analysis',
       sites: callsSites,
-      edges: callEdges,
+      edges: relOut.callEdges,
     },
-    imports,
-    heritage,
-    methodImpls,
-    accesses,
+    imports: relOut.imports,
+    heritage: relOut.heritage,
+    methodImpls: relOut.methodImpls,
+    accesses: relOut.accesses,
   };
+}
+
+function applyNullTargetOverride(ov, sites, edges, projectName) {
+  assert.equal(
+    sites.some((s) => s.file === ov.file && s.start === ov.start && s.end === ov.end),
+    false,
+    `Stale null-target callOverride in ${projectName}: ${ov.file}:${ov.start}..${ov.end} now exists in compiler output`,
+  );
+  if (ov.actualTarget) {
+    sites.push({
+      file: ov.file,
+      start: ov.start,
+      end: ov.end,
+      status: 'resolved',
+      target: ov.actualTarget,
+    });
+  }
+  const edgeTarget = ov.actualEdgeTarget ?? ov.actualTarget;
+  if (ov.caller && edgeTarget) {
+    edges.push({ from: ov.caller, to: edgeTarget });
+  }
+}
+
+function updateEdgeForOverride(ov, siteKeys, siteIdx, edges, projectName) {
+  if (!ov.caller) return;
+  const remainingSameCallerEdge = siteKeys.some(
+    (s, idx) =>
+      idx !== siteIdx &&
+      s.caller === ov.caller &&
+      s.target === ov.compilerTarget &&
+      !(s.file === ov.file && s.start === ov.start && s.end === ov.end),
+  );
+  if (remainingSameCallerEdge) return;
+
+  const edgeIdx = edges.findIndex((e) => e.from === ov.caller && e.to === ov.compilerTarget);
+  assert.ok(
+    edgeIdx >= 0,
+    `Stale edge callOverride in ${projectName}: missing ${ov.caller} -> ${ov.compilerTarget}`,
+  );
+  const replacementTarget =
+    ov.actualEdgeTarget !== undefined ? ov.actualEdgeTarget : ov.actualTarget;
+  if (replacementTarget === null) {
+    edges.splice(edgeIdx, 1);
+  } else {
+    edges[edgeIdx] = { from: ov.caller, to: replacementTarget };
+  }
+}
+
+function applyReplacementOverride(ov, siteKeys, sites, edges, projectName) {
+  const siteIdx = sites.findIndex(
+    (s) =>
+      s.file === ov.file &&
+      s.start === ov.start &&
+      s.end === ov.end &&
+      s.target === ov.compilerTarget,
+  );
+  assert.ok(
+    siteIdx >= 0,
+    `Stale callOverride in ${projectName}: compiler no longer emits ${ov.file}:${ov.start}..${ov.end} -> ${ov.compilerTarget}`,
+  );
+  if (ov.actualTarget === null) {
+    sites.splice(siteIdx, 1);
+  } else {
+    sites[siteIdx] = { ...sites[siteIdx], target: ov.actualTarget };
+  }
+  updateEdgeForOverride(ov, siteKeys, siteIdx, edges, projectName);
 }
 
 function applyCallOverrides(oracle, overrides, projectName) {
@@ -239,78 +322,14 @@ function applyCallOverrides(oracle, overrides, projectName) {
   const edges = report.edges.map((e) => ({ ...e }));
 
   for (const ov of overrides) {
-    const matchSite = (s) =>
-      s.file === ov.file &&
-      s.start === ov.start &&
-      s.end === ov.end &&
-      (ov.compilerTarget === null ? true : s.target === ov.compilerTarget);
-
     if (ov.compilerTarget === null) {
-      assert.equal(
-        sites.some((s) => s.file === ov.file && s.start === ov.start && s.end === ov.end),
-        false,
-        `Stale null-target callOverride in ${projectName}: ${ov.file}:${ov.start}..${ov.end} now exists in compiler output`,
-      );
-      if (ov.actualTarget) {
-        sites.push({
-          file: ov.file,
-          start: ov.start,
-          end: ov.end,
-          status: 'resolved',
-          target: ov.actualTarget,
-        });
-      }
-      const edgeTarget = ov.actualEdgeTarget ?? ov.actualTarget;
-      if (ov.caller && edgeTarget) {
-        edges.push({ from: ov.caller, to: edgeTarget });
-      }
-      continue;
-    }
-
-    const siteIdx = sites.findIndex(matchSite);
-    assert.ok(
-      siteIdx >= 0,
-      `Stale callOverride in ${projectName}: compiler no longer emits ${ov.file}:${ov.start}..${ov.end} -> ${ov.compilerTarget}`,
-    );
-    if (ov.actualTarget === null) {
-      sites.splice(siteIdx, 1);
+      applyNullTargetOverride(ov, sites, edges, projectName);
     } else {
-      sites[siteIdx] = {
-        ...sites[siteIdx],
-        target: ov.actualTarget,
-      };
-    }
-
-    if (ov.caller) {
-      const remainingSameCallerEdge = siteKeys.some(
-        (s, idx) =>
-          idx !== siteIdx &&
-          s.caller === ov.caller &&
-          s.target === ov.compilerTarget &&
-          !(s.file === ov.file && s.start === ov.start && s.end === ov.end),
-      );
-      if (!remainingSameCallerEdge) {
-        const edgeIdx = edges.findIndex((e) => e.from === ov.caller && e.to === ov.compilerTarget);
-        assert.ok(
-          edgeIdx >= 0,
-          `Stale edge callOverride in ${projectName}: missing ${ov.caller} -> ${ov.compilerTarget}`,
-        );
-        const replacementTarget =
-          ov.actualEdgeTarget !== undefined ? ov.actualEdgeTarget : ov.actualTarget;
-        if (replacementTarget === null) {
-          edges.splice(edgeIdx, 1);
-        } else {
-          edges[edgeIdx] = { from: ov.caller, to: replacementTarget };
-        }
-      }
+      applyReplacementOverride(ov, siteKeys, sites, edges, projectName);
     }
   }
 
-  return {
-    producer: report.producer,
-    sites,
-    edges,
-  };
+  return { producer: report.producer, sites, edges };
 }
 
 export async function compareGoProject(projectDir, options = {}) {
@@ -443,6 +462,42 @@ function runControls() {
   );
 }
 
+async function evaluateGoProject(projectDir, opts, summary) {
+  const name = path.basename(projectDir);
+  const expectedDiagnostics = opts.diagnosticsMap[name] ?? [];
+  const diagnosticsOnly = opts.useManifestSkips && opts.diagnosticsOnlySet.has(name);
+  const callOverrides = opts.manifest.callOverrides?.[name] ?? [];
+  const expectedMissingImports = opts.manifest.missingImports?.[name]?.edges ?? [];
+  try {
+    const stats = await compareGoProject(projectDir, {
+      expectedDiagnostics,
+      diagnosticsOnly,
+      callOverrides,
+      expectedMissingImports,
+    });
+    if (stats.skipped) {
+      summary.skipped++;
+      console.log(`SKIP (diagnosticsOnly): ${name}`);
+      return;
+    }
+    summary.passed++;
+    if (!opts.auditMode) {
+      console.log(
+        `PASS: ${name} (${stats.declarations} decls, ${stats.sites} sites, ${stats.heritage} heritage, ${stats.methodImpls} methodImpls, ${stats.imports} imports)`,
+      );
+    }
+  } catch (error) {
+    summary.failures.push({ name, error });
+    console.error(`FAIL: ${name}\n${error.message}\n`);
+  }
+}
+
+async function runProjectsInOrder(projectDirs, index, opts, summary) {
+  if (index >= projectDirs.length) return;
+  await evaluateGoProject(projectDirs[index], opts, summary);
+  return runProjectsInOrder(projectDirs, index + 1, opts, summary);
+}
+
 async function main() {
   const cliArgs = process.argv.slice(2);
   const manifest = readJson(path.join(GO_DIR, 'projects.json'));
@@ -461,42 +516,24 @@ async function main() {
       ? positional.map((p) => path.resolve(process.cwd(), p))
       : discoverGoProjects();
 
-  const failures = [];
-  let passed = 0;
-  let skipped = 0;
+  const summary = { failures: [], passed: 0, skipped: 0 };
+  await runProjectsInOrder(
+    projectDirs,
+    0,
+    {
+      manifest,
+      diagnosticsMap,
+      diagnosticsOnlySet,
+      auditMode,
+      useManifestSkips: positional.length === 0,
+    },
+    summary,
+  );
 
-  for (const projectDir of projectDirs) {
-    const name = path.basename(projectDir);
-    const expectedDiagnostics = diagnosticsMap[name] ?? [];
-    const diagnosticsOnly = positional.length === 0 && diagnosticsOnlySet.has(name);
-    const callOverrides = manifest.callOverrides?.[name] ?? [];
-    const expectedMissingImports = manifest.missingImports?.[name]?.edges ?? [];
-    try {
-      const stats = await compareGoProject(projectDir, {
-        expectedDiagnostics,
-        diagnosticsOnly,
-        callOverrides,
-        expectedMissingImports,
-      });
-      if (stats.skipped) {
-        skipped++;
-        console.log(`SKIP (diagnosticsOnly): ${name}`);
-      } else {
-        passed++;
-        if (!auditMode) {
-          console.log(
-            `PASS: ${name} (${stats.declarations} decls, ${stats.sites} sites, ${stats.heritage} heritage, ${stats.methodImpls} methodImpls, ${stats.imports} imports)`,
-          );
-        }
-      }
-    } catch (error) {
-      failures.push({ name, error });
-      console.error(`FAIL: ${name}\n${error.message}\n`);
-    }
-  }
-
-  console.log(`\nSummary: ${passed} passed, ${skipped} diagnosticsOnly, ${failures.length} failed`);
-  if (failures.length > 0) {
+  console.log(
+    `\nSummary: ${summary.passed} passed, ${summary.skipped} diagnosticsOnly, ${summary.failures.length} failed`,
+  );
+  if (summary.failures.length > 0) {
     process.exitCode = 1;
   }
 }

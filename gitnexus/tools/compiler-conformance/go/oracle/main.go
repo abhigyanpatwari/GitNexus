@@ -195,6 +195,12 @@ type structRecord struct {
 	embedded map[string]string // targetTypeDeclID -> kind ("EXTENDS"|"IMPLEMENTS")
 }
 
+const (
+	testFileSuffix = "_test.go"
+	edgeExtends    = "EXTENDS"
+	edgeImplements = "IMPLEMENTS"
+)
+
 func normSlash(p string) string {
 	return filepath.ToSlash(filepath.Clean(p))
 }
@@ -230,14 +236,40 @@ func unquoteToken(s string) string {
 	return s
 }
 
-func parseGoWork(workDir string, content string) map[string]bool {
+func addGoWorkUseToken(use map[string]bool, workDir, tok string) {
+	cleaned := normSlash(filepath.Join(workDir, unquoteToken(tok)))
+	if cleaned == "." {
+		cleaned = ""
+	}
+	use[cleaned] = true
+}
+
+func stripGoComment(raw string) string {
+	if idx := strings.Index(raw, "//"); idx >= 0 {
+		raw = raw[:idx]
+	}
+	return strings.TrimSpace(raw)
+}
+
+func parseGoWorkUseStart(use map[string]bool, workDir, rest string) bool {
+	if strings.HasPrefix(rest, "(") {
+		after := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(rest, "("), ")"))
+		if after != "" {
+			addGoWorkUseToken(use, workDir, after)
+		}
+		return !strings.Contains(rest, ")")
+	}
+	if fields := strings.Fields(rest); len(fields) > 0 {
+		addGoWorkUseToken(use, workDir, fields[0])
+	}
+	return false
+}
+
+func parseGoWork(workDir, content string) map[string]bool {
 	use := map[string]bool{}
 	inBlock := false
 	for _, raw := range strings.Split(content, "\n") {
-		if idx := strings.Index(raw, "//"); idx >= 0 {
-			raw = raw[:idx]
-		}
-		line := strings.TrimSpace(raw)
+		line := stripGoComment(raw)
 		if line == "" {
 			continue
 		}
@@ -247,39 +279,12 @@ func parseGoWork(workDir string, content string) map[string]bool {
 				continue
 			}
 			for _, tok := range strings.Fields(line) {
-				cleaned := normSlash(filepath.Join(workDir, unquoteToken(tok)))
-				if cleaned == "." {
-					cleaned = ""
-				}
-				use[cleaned] = true
+				addGoWorkUseToken(use, workDir, tok)
 			}
 			continue
 		}
 		if strings.HasPrefix(line, "use") {
-			rest := strings.TrimSpace(strings.TrimPrefix(line, "use"))
-			if strings.HasPrefix(rest, "(") {
-				inBlock = true
-				after := strings.TrimSpace(strings.TrimSuffix(strings.TrimPrefix(rest, "("), ")"))
-				if after != "" {
-					cleaned := normSlash(filepath.Join(workDir, unquoteToken(after)))
-					if cleaned == "." {
-						cleaned = ""
-					}
-					use[cleaned] = true
-				}
-				if strings.Contains(rest, ")") {
-					inBlock = false
-				}
-				continue
-			}
-			fields := strings.Fields(rest)
-			if len(fields) > 0 {
-				cleaned := normSlash(filepath.Join(workDir, unquoteToken(fields[0])))
-				if cleaned == "." {
-					cleaned = ""
-				}
-				use[cleaned] = true
-			}
+			inBlock = parseGoWorkUseStart(use, workDir, strings.TrimSpace(strings.TrimPrefix(line, "use")))
 		}
 	}
 	return use
@@ -406,6 +411,127 @@ func firstSegment(p string) string {
 	return p
 }
 
+func (w *workspace) recordParseError(abs string, src []byte, err error) {
+	rel := w.fileRel[normSlash(abs)]
+	if errList, ok := err.(scanner.ErrorList); ok {
+		for _, e := range errList {
+			col := utf8ColToUTF16(src, e.Pos.Line, e.Pos.Column-1)
+			w.addDiagnostic(rel, e.Pos.Line, col, "parse", e.Msg, "error")
+		}
+		return
+	}
+	w.addDiagnostic(rel, 1, 0, "parse", err.Error(), "error")
+}
+
+func (w *workspace) parseUnitFiles(u *pkgUnit) ([]*ast.File, error) {
+	var parsed []*ast.File
+	for _, abs := range u.files {
+		src, err := os.ReadFile(abs)
+		if err != nil {
+			return nil, err
+		}
+		normAbs := normSlash(abs)
+		w.fileBytes[normAbs] = src
+		af, err := parser.ParseFile(w.fset, normAbs, src, parser.ParseComments)
+		if err != nil {
+			w.recordParseError(abs, src, err)
+		}
+		if af != nil {
+			parsed = append(parsed, af)
+		}
+	}
+	return parsed, nil
+}
+
+func (w *workspace) importXTestBase(u *pkgUnit, importPath string) (*types.Package, bool, error) {
+	if !u.isXTest || importPath != u.importPath {
+		return nil, false, nil
+	}
+	for _, cand := range w.byImport[importPath] {
+		if !cand.isXTest && !cand.isTest {
+			pkg, err := w.checkUnit(cand)
+			return pkg, true, err
+		}
+	}
+	return nil, false, nil
+}
+
+func (w *workspace) importLocalUnit(u *pkgUnit, importPath string) (*types.Package, bool, error) {
+	cands, ok := w.byImport[importPath]
+	if !ok {
+		return nil, false, nil
+	}
+	var matches []*types.Package
+	for _, cand := range cands {
+		if cand.isTest || cand.isXTest || !w.canImportUnit(u.moduleDir, u.dirRel, cand) {
+			continue
+		}
+		pkg, err := w.checkUnit(cand)
+		if pkg != nil {
+			matches = append(matches, pkg)
+		} else if err != nil {
+			return nil, true, err
+		}
+	}
+	if len(matches) == 1 {
+		return matches[0], true, nil
+	}
+	if len(matches) > 1 {
+		return nil, true, fmt.Errorf("ambiguous local package import %q", importPath)
+	}
+	return nil, false, nil
+}
+
+func (w *workspace) importStdlibPackage(importPath string) (*types.Package, error) {
+	if cached, ok := w.stdlibCache[importPath]; ok {
+		return cached, nil
+	}
+	if !isStdlibPath(importPath) {
+		return nil, fmt.Errorf("could not import %s (external package not available offline)", importPath)
+	}
+	pkg, err := w.stdlibImp.Import(importPath)
+	if err == nil {
+		w.stdlibCache[importPath] = pkg
+		return pkg, nil
+	}
+	// Fallback to source importer if default importer failed
+	srcImp := importer.ForCompiler(w.fset, "source", nil)
+	if pkg2, err2 := srcImp.Import(importPath); err2 == nil {
+		w.stdlibCache[importPath] = pkg2
+		return pkg2, nil
+	}
+	return nil, err
+}
+
+func (w *workspace) newUnitImporter(u *pkgUnit) types.Importer {
+	return importerFunc(func(importPath string) (*types.Package, error) {
+		if importPath == "unsafe" {
+			return types.Unsafe, nil
+		}
+		if pkg, handled, err := w.importXTestBase(u, importPath); handled {
+			return pkg, err
+		}
+		if pkg, handled, err := w.importLocalUnit(u, importPath); handled {
+			return pkg, err
+		}
+		return w.importStdlibPackage(importPath)
+	})
+}
+
+func (w *workspace) recordTypeError(u *pkgUnit, err error) {
+	te, ok := err.(types.Error)
+	if !ok {
+		w.addDiagnostic(u.dirRel, 1, 0, "typecheck", err.Error(), "error")
+		return
+	}
+	f, l, c := w.utf16Loc(te.Pos)
+	code := "typecheck"
+	if te.Soft {
+		code = "typecheck-soft"
+	}
+	w.addDiagnostic(f, l, c, code, te.Msg, "error")
+}
+
 func (w *workspace) checkUnit(u *pkgUnit) (*types.Package, error) {
 	if u.checked {
 		return u.pkg, nil
@@ -416,32 +542,11 @@ func (w *workspace) checkUnit(u *pkgUnit) (*types.Package, error) {
 	u.checking = true
 	defer func() { u.checking = false }()
 
-	var parsed []*ast.File
-	for _, abs := range u.files {
-		src, err := os.ReadFile(abs)
-		if err != nil {
-			return nil, err
-		}
-		w.fileBytes[normSlash(abs)] = src
-		af, err := parser.ParseFile(w.fset, normSlash(abs), src, parser.ParseComments)
-		if err != nil {
-			if errList, ok := err.(scanner.ErrorList); ok {
-				for _, e := range errList {
-					f := w.fileRel[normSlash(abs)]
-					col := utf8ColToUTF16(src, e.Pos.Line, e.Pos.Column-1)
-					w.addDiagnostic(f, e.Pos.Line, col, "parse", e.Msg, "error")
-				}
-			} else {
-				f := w.fileRel[normSlash(abs)]
-				w.addDiagnostic(f, 1, 0, "parse", err.Error(), "error")
-			}
-		}
-		if af != nil {
-			parsed = append(parsed, af)
-		}
+	parsed, err := w.parseUnitFiles(u)
+	if err != nil {
+		return nil, err
 	}
 	u.astFiles = parsed
-
 	u.info = &types.Info{
 		Types:      make(map[ast.Expr]types.TypeAndValue),
 		Defs:       make(map[*ast.Ident]types.Object),
@@ -451,81 +556,14 @@ func (w *workspace) checkUnit(u *pkgUnit) (*types.Package, error) {
 		Scopes:     make(map[ast.Node]*types.Scope),
 	}
 
-	imp := importerFunc(func(path string) (*types.Package, error) {
-		if path == "unsafe" {
-			return types.Unsafe, nil
-		}
-		if u.isXTest && path == u.importPath {
-			for _, cand := range w.byImport[path] {
-				if !cand.isXTest && !cand.isTest {
-					return w.checkUnit(cand)
-				}
-			}
-		}
-		if cands, ok := w.byImport[path]; ok {
-			var matches []*types.Package
-			for _, cand := range cands {
-				if cand.isTest || cand.isXTest {
-					continue
-				}
-				if w.canImportUnit(u.moduleDir, u.dirRel, cand) {
-					pkg, err := w.checkUnit(cand)
-					if pkg != nil {
-						matches = append(matches, pkg)
-					} else if err != nil {
-						return nil, err
-					}
-				}
-			}
-			if len(matches) == 1 {
-				return matches[0], nil
-			}
-			if len(matches) > 1 {
-				return nil, fmt.Errorf("ambiguous local package import %q", path)
-			}
-		}
-		if cached, ok := w.stdlibCache[path]; ok {
-			return cached, nil
-		}
-		if !isStdlibPath(path) {
-			return nil, fmt.Errorf("could not import %s (external package not available offline)", path)
-		}
-		pkg, err := w.stdlibImp.Import(path)
-		if err != nil {
-			// Fallback to source importer if default importer failed
-			srcImp := importer.ForCompiler(w.fset, "source", nil)
-			pkg2, err2 := srcImp.Import(path)
-			if err2 == nil {
-				w.stdlibCache[path] = pkg2
-				return pkg2, nil
-			}
-			return nil, err
-		}
-		w.stdlibCache[path] = pkg
-		return pkg, nil
-	})
-
 	pkgPath := u.importPath
 	if u.isXTest {
 		pkgPath = u.importPath + "_test"
 	}
-
 	conf := types.Config{
-		Importer: imp,
-		Error: func(err error) {
-			if te, ok := err.(types.Error); ok {
-				f, l, c := w.utf16Loc(te.Pos)
-				code := "typecheck"
-				if te.Soft {
-					code = "typecheck-soft"
-				}
-				w.addDiagnostic(f, l, c, code, te.Msg, "error")
-			} else {
-				w.addDiagnostic(u.dirRel, 1, 0, "typecheck", err.Error(), "error")
-			}
-		},
+		Importer: w.newUnitImporter(u),
+		Error:    func(err error) { w.recordTypeError(u, err) },
 	}
-
 	pkg, _ := conf.Check(pkgPath, w.fset, parsed, u.info)
 	u.pkg = pkg
 	u.checked = true
@@ -538,7 +576,7 @@ func (f importerFunc) Import(path string) (*types.Package, error) {
 	return f(path)
 }
 
-func utf8ColToUTF16(content []byte, line1Based int, col0BasedBytes int) int {
+func utf8ColToUTF16(content []byte, line1Based, col0BasedBytes int) int {
 	lines := strings.SplitAfter(string(content), "\n")
 	if line1Based < 1 || line1Based > len(lines) {
 		if col0BasedBytes < 0 {
@@ -603,91 +641,196 @@ func exprNamedType(info *types.Info, expr ast.Expr) *types.Named {
 	return nil
 }
 
-func collectWorkspace(root string) (*workspace, error) {
-	absRoot, err := filepath.Abs(root)
-	if err != nil {
-		return nil, err
-	}
-	w := &workspace{
+func newWorkspace(absRoot string) *workspace {
+	return &workspace{
 		root:         normSlash(absRoot),
 		fset:         token.NewFileSet(),
 		fileBytes:    map[string][]byte{},
 		fileRel:      map[string]string{},
 		byImport:     map[string][]*pkgUnit{},
 		byDir:        map[string]*pkgFiles{},
+		stdlibImp:    importer.Default(),
 		stdlibCache:  map[string]*types.Package{},
 		diagSeen:     map[string]bool{},
 		declByPos:    map[token.Pos]*Declaration{},
 		declByObjLoc: map[string]*Declaration{},
 		funcAstByPos: map[token.Pos]funcAstInfo{},
 	}
-	w.stdlibImp = importer.Default()
+}
 
+func shouldSkipWorkspaceDir(name string) bool {
+	return name == ".git" || name == "node_modules" || name == "vendor" || (name != "." && strings.HasPrefix(name, "."))
+}
+
+func computeDirRel(absRoot, p string) (string, string) {
+	relRaw, _ := filepath.Rel(absRoot, p)
+	rel := normSlash(relRaw)
+	dirRel := normSlash(filepath.Dir(relRaw))
+	if dirRel == "." {
+		dirRel = ""
+	}
+	return rel, dirRel
+}
+
+func (w *workspace) recordWorkspaceFile(
+	absRoot, p string,
+	d fs.DirEntry,
+	dirFiles map[string][]string,
+	goMods *[]ModuleInfo,
+	goWorks *[]WorkFile,
+) error {
+	name := d.Name()
+	if d.IsDir() {
+		if shouldSkipWorkspaceDir(name) {
+			return filepath.SkipDir
+		}
+		return nil
+	}
+	rel, dirRel := computeDirRel(absRoot, p)
+	switch {
+	case name == "go.mod":
+		if data, err := os.ReadFile(p); err == nil {
+			if modPath := parseGoMod(string(data)); modPath != "" {
+				*goMods = append(*goMods, ModuleInfo{Dir: dirRel, ModulePath: modPath})
+			}
+		}
+	case name == "go.work":
+		if data, err := os.ReadFile(p); err == nil {
+			*goWorks = append(*goWorks, WorkFile{Dir: dirRel, Use: parseGoWork(dirRel, string(data))})
+		}
+	case strings.HasSuffix(name, ".go"):
+		normPath := normSlash(p)
+		w.fileRel[normPath] = rel
+		dirFiles[dirRel] = append(dirFiles[dirRel], normPath)
+	}
+	return nil
+}
+
+func lessDirOrder(dirA, dirB string) bool {
+	if len(dirA) != len(dirB) {
+		return len(dirA) > len(dirB)
+	}
+	return dirA < dirB
+}
+
+func (w *workspace) scanWorkspaceTree(absRoot string) (map[string][]string, error) {
 	var goMods []ModuleInfo
 	var goWorks []WorkFile
 	dirFiles := map[string][]string{}
 
-	err = filepath.WalkDir(absRoot, func(p string, d fs.DirEntry, walkErr error) error {
+	err := filepath.WalkDir(absRoot, func(p string, d fs.DirEntry, walkErr error) error {
 		if walkErr != nil {
 			return walkErr
 		}
-		name := d.Name()
-		if d.IsDir() {
-			if name == ".git" || name == "node_modules" || name == "vendor" || (name != "." && strings.HasPrefix(name, ".")) {
-				return filepath.SkipDir
-			}
-			return nil
-		}
-		relRaw, _ := filepath.Rel(absRoot, p)
-		rel := normSlash(relRaw)
-		dirRel := normSlash(filepath.Dir(relRaw))
-		if dirRel == "." {
-			dirRel = ""
-		}
-
-		if name == "go.mod" {
-			data, rerr := os.ReadFile(p)
-			if rerr == nil {
-				modPath := parseGoMod(string(data))
-				if modPath != "" {
-					goMods = append(goMods, ModuleInfo{Dir: dirRel, ModulePath: modPath})
-				}
-			}
-			return nil
-		}
-		if name == "go.work" {
-			data, rerr := os.ReadFile(p)
-			if rerr == nil {
-				goWorks = append(goWorks, WorkFile{Dir: dirRel, Use: parseGoWork(dirRel, string(data))})
-			}
-			return nil
-		}
-		if strings.HasSuffix(name, ".go") {
-			w.fileRel[normSlash(p)] = rel
-			dirFiles[dirRel] = append(dirFiles[dirRel], normSlash(p))
-		}
-		return nil
+		return w.recordWorkspaceFile(absRoot, p, d, dirFiles, &goMods, &goWorks)
 	})
 	if err != nil {
 		return nil, err
 	}
 
-	sort.Slice(goMods, func(i, j int) bool {
-		if len(goMods[i].Dir) != len(goMods[j].Dir) {
-			return len(goMods[i].Dir) > len(goMods[j].Dir)
-		}
-		return goMods[i].Dir < goMods[j].Dir
-	})
-	sort.Slice(goWorks, func(i, j int) bool {
-		if len(goWorks[i].Dir) != len(goWorks[j].Dir) {
-			return len(goWorks[i].Dir) > len(goWorks[j].Dir)
-		}
-		return goWorks[i].Dir < goWorks[j].Dir
-	})
+	sort.Slice(goMods, func(i, j int) bool { return lessDirOrder(goMods[i].Dir, goMods[j].Dir) })
+	sort.Slice(goWorks, func(i, j int) bool { return lessDirOrder(goWorks[i].Dir, goWorks[j].Dir) })
 	w.modules = goMods
 	w.workFiles = goWorks
+	return dirFiles, nil
+}
 
-	var dirs []string
+func buildDirImportPath(dirRel, modDir, modPath string) string {
+	if modPath == "" {
+		if dirRel == "" {
+			return "."
+		}
+		return dirRel
+	}
+	if dirRel == modDir {
+		return modPath
+	}
+	if modDir == "" {
+		return modPath + "/" + dirRel
+	}
+	return modPath + "/" + strings.TrimPrefix(dirRel, modDir+"/")
+}
+
+func classifyDirFile(buildCtx build.Context, pf *pkgFiles, abs string) {
+	absDir := filepath.Dir(filepath.FromSlash(abs))
+	base := filepath.Base(abs)
+	if match, merr := buildCtx.MatchFile(absDir, base); merr == nil && !match {
+		return
+	}
+	f, _ := parser.ParseFile(token.NewFileSet(), abs, nil, parser.PackageClauseOnly)
+	if f == nil || f.Name == nil {
+		return
+	}
+	pkgName := f.Name.Name
+	if !strings.HasSuffix(base, testFileSuffix) {
+		if pf.PkgName == "" {
+			pf.PkgName = pkgName
+		}
+		pf.GoFiles = append(pf.GoFiles, abs)
+		return
+	}
+	if strings.HasSuffix(pkgName, "_test") {
+		pf.XTestFiles = append(pf.XTestFiles, abs)
+		return
+	}
+	if pf.PkgName == "" {
+		pf.PkgName = pkgName
+	}
+	pf.TestFiles = append(pf.TestFiles, abs)
+}
+
+func (w *workspace) registerDirPackageUnits(pf *pkgFiles) {
+	if len(pf.GoFiles) == 0 && len(pf.TestFiles) == 0 && len(pf.XTestFiles) == 0 {
+		return
+	}
+	w.byDir[pf.DirRel] = pf
+
+	if len(pf.GoFiles) > 0 {
+		u := &pkgUnit{
+			id:         pf.DirRel + ":" + pf.ImportPath,
+			importPath: pf.ImportPath,
+			dirRel:     pf.DirRel,
+			moduleDir:  pf.ModuleDir,
+			files:      pf.GoFiles,
+		}
+		w.byImport[pf.ImportPath] = append(w.byImport[pf.ImportPath], u)
+		w.allUnits = append(w.allUnits, u)
+	}
+	if len(pf.TestFiles) > 0 {
+		combined := append(append([]string{}, pf.GoFiles...), pf.TestFiles...)
+		w.allUnits = append(w.allUnits, &pkgUnit{
+			id:         pf.DirRel + ":" + pf.ImportPath + "[test]",
+			importPath: pf.ImportPath,
+			dirRel:     pf.DirRel,
+			moduleDir:  pf.ModuleDir,
+			isTest:     true,
+			files:      combined,
+		})
+	}
+	if len(pf.XTestFiles) > 0 {
+		w.allUnits = append(w.allUnits, &pkgUnit{
+			id:         pf.DirRel + ":" + pf.ImportPath + "[xtest]",
+			importPath: pf.ImportPath,
+			dirRel:     pf.DirRel,
+			moduleDir:  pf.ModuleDir,
+			isXTest:    true,
+			files:      pf.XTestFiles,
+		})
+	}
+}
+
+func collectWorkspace(root string) (*workspace, error) {
+	absRoot, err := filepath.Abs(root)
+	if err != nil {
+		return nil, err
+	}
+	w := newWorkspace(absRoot)
+	dirFiles, err := w.scanWorkspaceTree(absRoot)
+	if err != nil {
+		return nil, err
+	}
+
+	dirs := make([]string, 0, len(dirFiles))
 	for d := range dirFiles {
 		dirs = append(dirs, d)
 	}
@@ -697,93 +840,16 @@ func collectWorkspace(root string) (*workspace, error) {
 	for _, dirRel := range dirs {
 		files := dirFiles[dirRel]
 		sort.Strings(files)
-
 		modDir, modPath := w.nearestModuleDir(dirRel)
-		importPath := dirRel
-		if modPath != "" {
-			if dirRel == modDir {
-				importPath = modPath
-			} else if modDir == "" {
-				importPath = modPath + "/" + dirRel
-			} else {
-				importPath = modPath + "/" + strings.TrimPrefix(dirRel, modDir+"/")
-			}
-		} else if importPath == "" {
-			importPath = "."
-		}
-
 		pf := &pkgFiles{
 			DirRel:     dirRel,
-			ImportPath: importPath,
+			ImportPath: buildDirImportPath(dirRel, modDir, modPath),
 			ModuleDir:  modDir,
 		}
 		for _, abs := range files {
-			absDir := filepath.Dir(filepath.FromSlash(abs))
-			base := filepath.Base(abs)
-			match, merr := buildCtx.MatchFile(absDir, base)
-			if merr == nil && !match {
-				continue
-			}
-			f, _ := parser.ParseFile(token.NewFileSet(), abs, nil, parser.PackageClauseOnly)
-			if f == nil || f.Name == nil {
-				continue
-			}
-			pkgName := f.Name.Name
-			if strings.HasSuffix(base, "_test.go") {
-				if strings.HasSuffix(pkgName, "_test") {
-					pf.XTestFiles = append(pf.XTestFiles, abs)
-				} else {
-					if pf.PkgName == "" {
-						pf.PkgName = pkgName
-					}
-					pf.TestFiles = append(pf.TestFiles, abs)
-				}
-			} else {
-				if pf.PkgName == "" {
-					pf.PkgName = pkgName
-				}
-				pf.GoFiles = append(pf.GoFiles, abs)
-			}
+			classifyDirFile(buildCtx, pf, abs)
 		}
-		if len(pf.GoFiles) == 0 && len(pf.TestFiles) == 0 && len(pf.XTestFiles) == 0 {
-			continue
-		}
-		w.byDir[dirRel] = pf
-
-		if len(pf.GoFiles) > 0 {
-			u := &pkgUnit{
-				id:         dirRel + ":" + pf.ImportPath,
-				importPath: pf.ImportPath,
-				dirRel:     dirRel,
-				moduleDir:  pf.ModuleDir,
-				files:      pf.GoFiles,
-			}
-			w.byImport[pf.ImportPath] = append(w.byImport[pf.ImportPath], u)
-			w.allUnits = append(w.allUnits, u)
-		}
-		if len(pf.TestFiles) > 0 {
-			combined := append(append([]string{}, pf.GoFiles...), pf.TestFiles...)
-			u := &pkgUnit{
-				id:         dirRel + ":" + pf.ImportPath + "[test]",
-				importPath: pf.ImportPath,
-				dirRel:     dirRel,
-				moduleDir:  pf.ModuleDir,
-				isTest:     true,
-				files:      combined,
-			}
-			w.allUnits = append(w.allUnits, u)
-		}
-		if len(pf.XTestFiles) > 0 {
-			u := &pkgUnit{
-				id:         dirRel + ":" + pf.ImportPath + "[xtest]",
-				importPath: pf.ImportPath,
-				dirRel:     dirRel,
-				moduleDir:  pf.ModuleDir,
-				isXTest:    true,
-				files:      pf.XTestFiles,
-			}
-			w.allUnits = append(w.allUnits, u)
-		}
+		w.registerDirPackageUnits(pf)
 	}
 
 	return w, nil
@@ -810,240 +876,395 @@ func (w *workspace) lookupDecl(pos token.Pos) *Declaration {
 	return w.declByObjLoc[declKey(f, l, c)]
 }
 
+func declaredNamedType(u *pkgUnit, ident *ast.Ident) *types.Named {
+	if obj := u.info.Defs[ident]; obj != nil {
+		if n, ok := obj.Type().(*types.Named); ok {
+			return n.Origin()
+		}
+	}
+	return nil
+}
+
+func (w *workspace) extractEmbeddedEdgeKind(info *types.Info, expr ast.Expr) (*Declaration, string, bool) {
+	target := exprNamedType(info, expr)
+	if target == nil || target.Obj() == nil {
+		return nil, "", false
+	}
+	tgtDecl := w.lookupDecl(target.Obj().Pos())
+	if tgtDecl == nil {
+		return nil, "", false
+	}
+	if _, isIface := target.Underlying().(*types.Interface); isIface {
+		return tgtDecl, edgeImplements, true
+	}
+	return tgtDecl, edgeExtends, true
+}
+
+func (w *workspace) indexStructFieldNames(
+	u *pkgUnit,
+	td *Declaration,
+	f *ast.Field,
+	isTestFile bool,
+	seenID map[string]bool,
+) {
+	_, pel, pec := w.utf16Loc(f.End())
+	for _, fn := range f.Names {
+		pf, pl, pc := w.utf16Loc(fn.Pos())
+		pid := declKey(pf, pl, pc)
+		if seenID[pid] {
+			continue
+		}
+		seenID[pid] = true
+		pd := &Declaration{
+			ID:         pid,
+			Kind:       "Property",
+			Name:       fn.Name,
+			Package:    u.importPath,
+			OwnerID:    td.ID,
+			OwnerName:  td.Name,
+			File:       pf,
+			Line:       pl,
+			Column:     pc,
+			EndLine:    pel,
+			EndColumn:  pec,
+			IsExported: ast.IsExported(fn.Name),
+			IsTest:     isTestFile,
+		}
+		w.declarations = append(w.declarations, pd)
+		w.registerDecl(fn.Pos(), pd)
+	}
+}
+
+func (w *workspace) indexStructDetails(
+	u *pkgUnit,
+	td *Declaration,
+	st *ast.StructType,
+	named *types.Named,
+	isTestFile bool,
+	seenID map[string]bool,
+) {
+	emb := map[string]string{}
+	if st.Fields != nil {
+		for _, f := range st.Fields.List {
+			if len(f.Names) == 0 {
+				if tgtDecl, ek, ok := w.extractEmbeddedEdgeKind(u.info, f.Type); ok {
+					emb[tgtDecl.ID] = ek
+				}
+				continue
+			}
+			w.indexStructFieldNames(u, td, f, isTestFile, seenID)
+		}
+	}
+	if named != nil {
+		w.structDecls = append(w.structDecls, &structRecord{
+			decl:     td,
+			named:    named,
+			unit:     u,
+			embedded: emb,
+		})
+	}
+}
+
+func (w *workspace) indexInterfaceMethodField(
+	u *pkgUnit,
+	af *ast.File,
+	td *Declaration,
+	f *ast.Field,
+	isTestFile bool,
+	seenID map[string]bool,
+	ifaceMethods map[token.Pos]*Declaration,
+) {
+	if len(f.Names) == 0 {
+		return
+	}
+	mn := f.Names[0]
+	mf, ml, mc := w.utf16Loc(mn.Pos())
+	_, mel, mec := w.utf16Loc(f.End())
+	mid := declKey(mf, ml, mc)
+	if seenID[mid] {
+		return
+	}
+	seenID[mid] = true
+	md := &Declaration{
+		ID:         mid,
+		Kind:       "Method",
+		Name:       mn.Name,
+		Package:    u.importPath,
+		OwnerID:    td.ID,
+		OwnerName:  td.Name,
+		File:       mf,
+		Line:       ml,
+		Column:     mc,
+		EndLine:    mel,
+		EndColumn:  mec,
+		IsExported: ast.IsExported(mn.Name),
+		IsTest:     isTestFile,
+	}
+	w.declarations = append(w.declarations, md)
+	w.registerDecl(mn.Pos(), md)
+	ifaceMethods[mn.Pos()] = md
+	if ft, ok := f.Type.(*ast.FuncType); ok {
+		w.funcAstByPos[mn.Pos()] = funcAstInfo{file: af, unit: u, ftype: ft}
+	}
+}
+
+func (w *workspace) indexInterfaceMethods(
+	u *pkgUnit,
+	af *ast.File,
+	td *Declaration,
+	it *ast.InterfaceType,
+	named *types.Named,
+	isTestFile bool,
+	seenID map[string]bool,
+) {
+	ifaceMethods := map[token.Pos]*Declaration{}
+	var ifaceT *types.Interface
+	if named != nil {
+		if under, ok := named.Underlying().(*types.Interface); ok {
+			ifaceT = under
+		}
+	}
+	if it.Methods != nil {
+		for _, f := range it.Methods.List {
+			w.indexInterfaceMethodField(u, af, td, f, isTestFile, seenID, ifaceMethods)
+		}
+	}
+	if named != nil && ifaceT != nil {
+		w.ifaceDecls = append(w.ifaceDecls, &ifaceRecord{
+			decl:      td,
+			named:     named,
+			ifaceType: ifaceT,
+			methods:   ifaceMethods,
+		})
+	}
+}
+
+func (w *workspace) indexTypeSpec(
+	u *pkgUnit,
+	af *ast.File,
+	ts *ast.TypeSpec,
+	isTestFile bool,
+	seenID map[string]bool,
+) {
+	if ts.Name == nil || ts.Assign.IsValid() {
+		// Type alias `type X = Y` is not emitted as Struct/Interface in GitNexus Go
+		return
+	}
+	var kind string
+	switch ts.Type.(type) {
+	case *ast.StructType:
+		kind = "Struct"
+	case *ast.InterfaceType:
+		kind = "Interface"
+	default:
+		return
+	}
+	sf, sl, sc := w.utf16Loc(ts.Name.Pos())
+	_, el, ec := w.utf16Loc(ts.End())
+	id := declKey(sf, sl, sc)
+	if seenID[id] {
+		return
+	}
+	seenID[id] = true
+
+	named := declaredNamedType(u, ts.Name)
+	td := &Declaration{
+		ID:         id,
+		Kind:       kind,
+		Name:       ts.Name.Name,
+		Package:    u.importPath,
+		File:       sf,
+		Line:       sl,
+		Column:     sc,
+		EndLine:    el,
+		EndColumn:  ec,
+		IsExported: ast.IsExported(ts.Name.Name),
+		IsTest:     isTestFile,
+	}
+	w.declarations = append(w.declarations, td)
+	w.registerDecl(ts.Name.Pos(), td)
+
+	if st, ok := ts.Type.(*ast.StructType); ok {
+		w.indexStructDetails(u, td, st, named, isTestFile, seenID)
+	} else if it, ok := ts.Type.(*ast.InterfaceType); ok {
+		w.indexInterfaceMethods(u, af, td, it, named, isTestFile, seenID)
+	}
+}
+
+func (w *workspace) indexFuncDecl(
+	u *pkgUnit,
+	af *ast.File,
+	d *ast.FuncDecl,
+	isTestFile bool,
+	seenID map[string]bool,
+) {
+	if d.Name == nil {
+		return
+	}
+	if d.Type != nil {
+		w.funcAstByPos[d.Name.Pos()] = funcAstInfo{file: af, unit: u, ftype: d.Type}
+	}
+	ff, fl, fc := w.utf16Loc(d.Pos())
+	_, fel, fec := w.utf16Loc(d.End())
+	id := declKey(ff, fl, fc)
+	if seenID[id] {
+		return
+	}
+	seenID[id] = true
+
+	kind := "Function"
+	ownerID := ""
+	ownerName := ""
+	recvKind := ""
+	if d.Recv != nil && len(d.Recv.List) > 0 {
+		kind = "Method"
+		rt := d.Recv.List[0].Type
+		if _, isPtr := rt.(*ast.StarExpr); isPtr {
+			recvKind = "pointer"
+		} else {
+			recvKind = "value"
+		}
+		if target := exprNamedType(u.info, rt); target != nil && target.Obj() != nil {
+			ownerName = target.Obj().Name()
+			if ownerDecl := w.lookupDecl(target.Obj().Pos()); ownerDecl != nil {
+				ownerID = ownerDecl.ID
+			}
+		}
+	}
+	fd := &Declaration{
+		ID:         id,
+		Kind:       kind,
+		Name:       d.Name.Name,
+		Package:    u.importPath,
+		OwnerID:    ownerID,
+		OwnerName:  ownerName,
+		File:       ff,
+		Line:       fl,
+		Column:     fc,
+		EndLine:    fel,
+		EndColumn:  fec,
+		IsExported: ast.IsExported(d.Name.Name),
+		IsTest:     isTestFile,
+		Receiver:   recvKind,
+	}
+	w.declarations = append(w.declarations, fd)
+	w.registerDecl(d.Name.Pos(), fd)
+}
+
+func (w *workspace) indexUnitFileDeclarations(
+	u *pkgUnit,
+	af *ast.File,
+	isTestFile bool,
+	seenID map[string]bool,
+) {
+	for _, decl := range af.Decls {
+		switch d := decl.(type) {
+		case *ast.GenDecl:
+			if d.Tok != token.TYPE {
+				continue
+			}
+			for _, spec := range d.Specs {
+				if ts, ok := spec.(*ast.TypeSpec); ok {
+					w.indexTypeSpec(u, af, ts, isTestFile, seenID)
+				}
+			}
+		case *ast.FuncDecl:
+			w.indexFuncDecl(u, af, d, isTestFile, seenID)
+		}
+	}
+}
+
+func (w *workspace) backfillStructEmbedded(
+	u *pkgUnit,
+	ts *ast.TypeSpec,
+	structByID map[string]*structRecord,
+) {
+	if ts.Name == nil {
+		return
+	}
+	td := w.lookupDecl(ts.Name.Pos())
+	st, ok := ts.Type.(*ast.StructType)
+	if td == nil || !ok || st.Fields == nil {
+		return
+	}
+	sr := structByID[td.ID]
+	if sr == nil {
+		return
+	}
+	for _, f := range st.Fields.List {
+		if len(f.Names) != 0 {
+			continue
+		}
+		if tgtDecl, ek, ok := w.extractEmbeddedEdgeKind(u.info, f.Type); ok {
+			sr.embedded[tgtDecl.ID] = ek
+		}
+	}
+}
+
+func (w *workspace) backfillMethodOwner(u *pkgUnit, d *ast.FuncDecl) {
+	if d.Name == nil || d.Recv == nil || len(d.Recv.List) == 0 {
+		return
+	}
+	fd := w.lookupDecl(d.Name.Pos())
+	if fd == nil || fd.OwnerID != "" {
+		return
+	}
+	if target := exprNamedType(u.info, d.Recv.List[0].Type); target != nil && target.Obj() != nil {
+		fd.OwnerName = target.Obj().Name()
+		if ownerDecl := w.lookupDecl(target.Obj().Pos()); ownerDecl != nil {
+			fd.OwnerID = ownerDecl.ID
+		}
+	}
+}
+
+func (w *workspace) backfillUnitFile(
+	u *pkgUnit,
+	af *ast.File,
+	structByID map[string]*structRecord,
+) {
+	for _, decl := range af.Decls {
+		switch d := decl.(type) {
+		case *ast.GenDecl:
+			if d.Tok != token.TYPE {
+				continue
+			}
+			for _, spec := range d.Specs {
+				if ts, ok := spec.(*ast.TypeSpec); ok {
+					w.backfillStructEmbedded(u, ts, structByID)
+				}
+			}
+		case *ast.FuncDecl:
+			w.backfillMethodOwner(u, d)
+		}
+	}
+}
+
+func (w *workspace) indexPrimaryUnit(u *pkgUnit, seenID map[string]bool) {
+	for _, af := range u.astFiles {
+		tf := w.fset.File(af.Pos())
+		if tf == nil {
+			continue
+		}
+		isTestFile := strings.HasSuffix(w.fileRel[tf.Name()], testFileSuffix)
+		if u.isTest && !isTestFile {
+			continue
+		}
+		w.indexUnitFileDeclarations(u, af, isTestFile, seenID)
+	}
+}
+
+func (w *workspace) backfillUnitDeclarations(u *pkgUnit, structByID map[string]*structRecord) {
+	for _, af := range u.astFiles {
+		if w.fset.File(af.Pos()) != nil {
+			w.backfillUnitFile(u, af, structByID)
+		}
+	}
+}
+
 func (w *workspace) indexDeclarations() {
 	seenID := map[string]bool{}
 	for _, u := range w.allUnits {
-		if u.isTest {
-			// Skip duplicate GoFiles declarations from augmented internal test unit;
-			// record only declarations originating in *_test.go files for u.isTest.
-		}
-		for _, af := range u.astFiles {
-			tf := w.fset.File(af.Pos())
-			if tf == nil {
-				continue
-			}
-			fileRel := w.fileRel[tf.Name()]
-			isTestFile := strings.HasSuffix(fileRel, "_test.go")
-			if u.isTest && !isTestFile {
-				continue
-			}
-
-			for _, decl := range af.Decls {
-				switch d := decl.(type) {
-				case *ast.GenDecl:
-					if d.Tok != token.TYPE {
-						continue
-					}
-					for _, spec := range d.Specs {
-						ts, ok := spec.(*ast.TypeSpec)
-						if !ok || ts.Name == nil {
-							continue
-						}
-						if ts.Assign.IsValid() {
-							// Type alias `type X = Y` is not emitted as Struct/Interface in GitNexus Go
-							continue
-						}
-						kind := ""
-						switch ts.Type.(type) {
-						case *ast.StructType:
-							kind = "Struct"
-						case *ast.InterfaceType:
-							kind = "Interface"
-						default:
-							continue
-						}
-						sf, sl, sc := w.utf16Loc(ts.Name.Pos())
-						_, el, ec := w.utf16Loc(ts.End())
-						id := declKey(sf, sl, sc)
-						if seenID[id] {
-							continue
-						}
-						seenID[id] = true
-
-						var named *types.Named
-						if obj := u.info.Defs[ts.Name]; obj != nil {
-							if n, ok := obj.Type().(*types.Named); ok {
-								named = n.Origin()
-							}
-						}
-
-						td := &Declaration{
-							ID:         id,
-							Kind:       kind,
-							Name:       ts.Name.Name,
-							Package:    u.importPath,
-							File:       sf,
-							Line:       sl,
-							Column:     sc,
-							EndLine:    el,
-							EndColumn:  ec,
-							IsExported: ast.IsExported(ts.Name.Name),
-							IsTest:     isTestFile,
-						}
-						w.declarations = append(w.declarations, td)
-						w.registerDecl(ts.Name.Pos(), td)
-
-						if st, ok := ts.Type.(*ast.StructType); ok {
-							emb := map[string]string{}
-							if st.Fields != nil {
-								for _, f := range st.Fields.List {
-									if len(f.Names) == 0 {
-										// Embedded field
-										if target := exprNamedType(u.info, f.Type); target != nil && target.Obj() != nil {
-											if tgtDecl := w.lookupDecl(target.Obj().Pos()); tgtDecl != nil {
-												ek := "EXTENDS"
-												if _, isIface := target.Underlying().(*types.Interface); isIface {
-													ek = "IMPLEMENTS"
-												}
-												emb[tgtDecl.ID] = ek
-											}
-										}
-										continue
-									}
-									for _, fn := range f.Names {
-										pf, pl, pc := w.utf16Loc(fn.Pos())
-										_, pel, pec := w.utf16Loc(f.End())
-										pid := declKey(pf, pl, pc)
-										if !seenID[pid] {
-											seenID[pid] = true
-											pd := &Declaration{
-												ID:         pid,
-												Kind:       "Property",
-												Name:       fn.Name,
-												Package:    u.importPath,
-												OwnerID:    td.ID,
-												OwnerName:  td.Name,
-												File:       pf,
-												Line:       pl,
-												Column:     pc,
-												EndLine:    pel,
-												EndColumn:  pec,
-												IsExported: ast.IsExported(fn.Name),
-												IsTest:     isTestFile,
-											}
-											w.declarations = append(w.declarations, pd)
-											w.registerDecl(fn.Pos(), pd)
-										}
-									}
-								}
-							}
-							if named != nil {
-								w.structDecls = append(w.structDecls, &structRecord{
-									decl:     td,
-									named:    named,
-									unit:     u,
-									embedded: emb,
-								})
-							}
-						} else if it, ok := ts.Type.(*ast.InterfaceType); ok {
-							ifaceMethods := map[token.Pos]*Declaration{}
-							var ifaceT *types.Interface
-							if named != nil {
-								if under, ok := named.Underlying().(*types.Interface); ok {
-									ifaceT = under
-								}
-							}
-							if it.Methods != nil {
-								for _, f := range it.Methods.List {
-									if len(f.Names) == 0 {
-										continue
-									}
-									mn := f.Names[0]
-									mf, ml, mc := w.utf16Loc(mn.Pos())
-									_, mel, mec := w.utf16Loc(f.End())
-									mid := declKey(mf, ml, mc)
-									if !seenID[mid] {
-										seenID[mid] = true
-										md := &Declaration{
-											ID:         mid,
-											Kind:       "Method",
-											Name:       mn.Name,
-											Package:    u.importPath,
-											OwnerID:    td.ID,
-											OwnerName:  td.Name,
-											File:       mf,
-											Line:       ml,
-											Column:     mc,
-											EndLine:    mel,
-											EndColumn:  mec,
-											IsExported: ast.IsExported(mn.Name),
-											IsTest:     isTestFile,
-										}
-										w.declarations = append(w.declarations, md)
-										w.registerDecl(mn.Pos(), md)
-										ifaceMethods[mn.Pos()] = md
-										if ft, ok := f.Type.(*ast.FuncType); ok {
-											w.funcAstByPos[mn.Pos()] = funcAstInfo{file: af, unit: u, ftype: ft}
-										}
-									}
-								}
-							}
-							if named != nil && ifaceT != nil {
-								w.ifaceDecls = append(w.ifaceDecls, &ifaceRecord{
-									decl:      td,
-									named:     named,
-									ifaceType: ifaceT,
-									methods:   ifaceMethods,
-								})
-							}
-						}
-					}
-
-				case *ast.FuncDecl:
-					if d.Name == nil {
-						continue
-					}
-					if d.Type != nil {
-						w.funcAstByPos[d.Name.Pos()] = funcAstInfo{file: af, unit: u, ftype: d.Type}
-					}
-					ff, fl, fc := w.utf16Loc(d.Pos())
-					_, fel, fec := w.utf16Loc(d.End())
-					id := declKey(ff, fl, fc)
-					if seenID[id] {
-						continue
-					}
-					seenID[id] = true
-
-					kind := "Function"
-					ownerID := ""
-					ownerName := ""
-					recvKind := ""
-					if d.Recv != nil && len(d.Recv.List) > 0 {
-						kind = "Method"
-						rt := d.Recv.List[0].Type
-						if _, isPtr := rt.(*ast.StarExpr); isPtr {
-							recvKind = "pointer"
-						} else {
-							recvKind = "value"
-						}
-						if target := exprNamedType(u.info, rt); target != nil && target.Obj() != nil {
-							ownerName = target.Obj().Name()
-							if ownerDecl := w.lookupDecl(target.Obj().Pos()); ownerDecl != nil {
-								ownerID = ownerDecl.ID
-							}
-						}
-					}
-					fd := &Declaration{
-						ID:         id,
-						Kind:       kind,
-						Name:       d.Name.Name,
-						Package:    u.importPath,
-						OwnerID:    ownerID,
-						OwnerName:  ownerName,
-						File:       ff,
-						Line:       fl,
-						Column:     fc,
-						EndLine:    fel,
-						EndColumn:  fec,
-						IsExported: ast.IsExported(d.Name.Name),
-						IsTest:     isTestFile,
-						Receiver:   recvKind,
-					}
-					w.declarations = append(w.declarations, fd)
-					w.registerDecl(d.Name.Pos(), fd)
-				}
-			}
-		}
+		w.indexPrimaryUnit(u, seenID)
 	}
 
 	// Second pass: fill struct embedded targets and Method ownerIDs if a method or struct
@@ -1053,64 +1274,7 @@ func (w *workspace) indexDeclarations() {
 		structByID[sr.decl.ID] = sr
 	}
 	for _, u := range w.allUnits {
-		for _, af := range u.astFiles {
-			tf := w.fset.File(af.Pos())
-			if tf == nil {
-				continue
-			}
-			for _, decl := range af.Decls {
-				switch d := decl.(type) {
-				case *ast.GenDecl:
-					if d.Tok != token.TYPE {
-						continue
-					}
-					for _, spec := range d.Specs {
-						ts, ok := spec.(*ast.TypeSpec)
-						if !ok || ts.Name == nil {
-							continue
-						}
-						td := w.lookupDecl(ts.Name.Pos())
-						if td == nil {
-							continue
-						}
-						if st, ok := ts.Type.(*ast.StructType); ok && st.Fields != nil {
-							sr := structByID[td.ID]
-							if sr == nil {
-								continue
-							}
-							for _, f := range st.Fields.List {
-								if len(f.Names) != 0 {
-									continue
-								}
-								if target := exprNamedType(u.info, f.Type); target != nil && target.Obj() != nil {
-									if tgtDecl := w.lookupDecl(target.Obj().Pos()); tgtDecl != nil {
-										ek := "EXTENDS"
-										if _, isIface := target.Underlying().(*types.Interface); isIface {
-											ek = "IMPLEMENTS"
-										}
-										sr.embedded[tgtDecl.ID] = ek
-									}
-								}
-							}
-						}
-					}
-				case *ast.FuncDecl:
-					if d.Name == nil || d.Recv == nil || len(d.Recv.List) == 0 {
-						continue
-					}
-					fd := w.lookupDecl(d.Name.Pos())
-					if fd == nil || fd.OwnerID != "" {
-						continue
-					}
-					if target := exprNamedType(u.info, d.Recv.List[0].Type); target != nil && target.Obj() != nil {
-						fd.OwnerName = target.Obj().Name()
-						if ownerDecl := w.lookupDecl(target.Obj().Pos()); ownerDecl != nil {
-							fd.OwnerID = ownerDecl.ID
-						}
-					}
-				}
-			}
-		}
+		w.backfillUnitDeclarations(u, structByID)
 	}
 }
 
@@ -1132,60 +1296,124 @@ func collectLHSWrittenSelectors(stmt ast.Stmt) map[*ast.SelectorExpr]bool {
 	return res
 }
 
-func (w *workspace) buildReport() Report {
-	w.indexDeclarations()
+type reportBuilder struct {
+	w              *workspace
+	sites          []Site
+	edges          []Edge
+	imports        []ImportEdge
+	accesses       []AccessEdge
+	heritage       []HeritageEdge
+	methodImpls    []MethodImplEdge
+	edgeSeen       map[string]bool
+	importSeen     map[string]bool
+	accessSeen     map[string]bool
+	heritageSeen   map[string]bool
+	methodImplSeen map[string]bool
+}
 
-	var sites []Site
-	var edges []Edge
-	var imports []ImportEdge
-	var accesses []AccessEdge
-	var heritage []HeritageEdge
-	var methodImpls []MethodImplEdge
-
-	edgeSeen := map[string]bool{}
-	addEdge := func(from, to, kind string) {
-		k := from + "|" + to + "|" + kind
-		if edgeSeen[k] {
-			return
-		}
-		edgeSeen[k] = true
-		edges = append(edges, Edge{From: from, To: to, Kind: kind})
+func newReportBuilder(w *workspace) *reportBuilder {
+	return &reportBuilder{
+		w:              w,
+		edgeSeen:       map[string]bool{},
+		importSeen:     map[string]bool{},
+		accessSeen:     map[string]bool{},
+		heritageSeen:   map[string]bool{},
+		methodImplSeen: map[string]bool{},
 	}
+}
 
-	importSeen := map[string]bool{}
-	addImport := func(fromFile, toFile string, blank bool) {
-		k := fmt.Sprintf("%s->%s|%v", fromFile, toFile, blank)
-		if importSeen[k] {
-			return
-		}
-		importSeen[k] = true
-		imports = append(imports, ImportEdge{From: fromFile, To: toFile, Blank: blank})
+func (rb *reportBuilder) addEdge(from, to, kind string) {
+	k := from + "|" + to + "|" + kind
+	if rb.edgeSeen[k] {
+		return
 	}
+	rb.edgeSeen[k] = true
+	rb.edges = append(rb.edges, Edge{From: from, To: to, Kind: kind})
+}
 
-	accessSeen := map[string]bool{}
-	addAccess := func(a AccessEdge) {
-		k := a.File + "#" + a.Start + ".." + a.End + "|" + a.To + "|" + a.AccessKind
-		if accessSeen[k] {
-			return
-		}
-		accessSeen[k] = true
-		accesses = append(accesses, a)
+func (rb *reportBuilder) addImport(fromFile, toFile string, blank bool) {
+	k := fmt.Sprintf("%s->%s|%v", fromFile, toFile, blank)
+	if rb.importSeen[k] {
+		return
 	}
+	rb.importSeen[k] = true
+	rb.imports = append(rb.imports, ImportEdge{From: fromFile, To: toFile, Blank: blank})
+}
 
-	// Heritage + structural interface satisfaction
-	heritageSeen := map[string]bool{}
-	addHeritage := func(h HeritageEdge) {
-		k := h.From + "|" + h.To + "|" + h.Kind
-		if heritageSeen[k] {
-			return
-		}
-		heritageSeen[k] = true
-		heritage = append(heritage, h)
+func (rb *reportBuilder) addAccess(a AccessEdge) {
+	k := a.File + "#" + a.Start + ".." + a.End + "|" + a.To + "|" + a.AccessKind
+	if rb.accessSeen[k] {
+		return
 	}
+	rb.accessSeen[k] = true
+	rb.accesses = append(rb.accesses, a)
+}
 
-	for _, sr := range w.structDecls {
+func (rb *reportBuilder) addHeritage(h HeritageEdge) {
+	k := h.From + "|" + h.To + "|" + h.Kind
+	if rb.heritageSeen[k] {
+		return
+	}
+	rb.heritageSeen[k] = true
+	rb.heritage = append(rb.heritage, h)
+}
+
+func (rb *reportBuilder) addMethodImpl(m MethodImplEdge) {
+	k := m.From + "->" + m.To
+	if rb.methodImplSeen[k] {
+		return
+	}
+	rb.methodImplSeen[k] = true
+	rb.methodImpls = append(rb.methodImpls, m)
+}
+
+func (rb *reportBuilder) collectInterfaceSpecEmbeds(u *pkgUnit, spec ast.Spec) {
+	ts, ok := spec.(*ast.TypeSpec)
+	if !ok || ts.Name == nil {
+		return
+	}
+	it, ok := ts.Type.(*ast.InterfaceType)
+	if !ok || it.Methods == nil {
+		return
+	}
+	fromDecl := rb.w.lookupDecl(ts.Name.Pos())
+	if fromDecl == nil {
+		return
+	}
+	for _, f := range it.Methods.List {
+		if len(f.Names) != 0 {
+			continue
+		}
+		toDecl, ek, ok := rb.w.extractEmbeddedEdgeKind(u.info, f.Type)
+		if ok && ek == edgeImplements && toDecl.ID != fromDecl.ID {
+			rb.addHeritage(HeritageEdge{
+				From:   fromDecl.ID,
+				To:     toDecl.ID,
+				Kind:   edgeImplements,
+				Reason: "embedded-interface",
+			})
+		}
+	}
+}
+
+func (rb *reportBuilder) collectUnitInterfaceEmbeds(u *pkgUnit) {
+	for _, af := range u.astFiles {
+		for _, decl := range af.Decls {
+			gd, ok := decl.(*ast.GenDecl)
+			if !ok || gd.Tok != token.TYPE {
+				continue
+			}
+			for _, spec := range gd.Specs {
+				rb.collectInterfaceSpecEmbeds(u, spec)
+			}
+		}
+	}
+}
+
+func (rb *reportBuilder) collectEmbeddedHeritage() {
+	for _, sr := range rb.w.structDecls {
 		for tgtID, ek := range sr.embedded {
-			addHeritage(HeritageEdge{
+			rb.addHeritage(HeritageEdge{
 				From:   sr.decl.ID,
 				To:     tgtID,
 				Kind:   ek,
@@ -1193,402 +1421,372 @@ func (w *workspace) buildReport() Report {
 			})
 		}
 	}
+	for _, u := range rb.w.allUnits {
+		rb.collectUnitInterfaceEmbeds(u)
+	}
+}
 
-	// Embedded interfaces inside interfaces
-	for _, u := range w.allUnits {
-		for _, af := range u.astFiles {
-			for _, decl := range af.Decls {
-				gd, ok := decl.(*ast.GenDecl)
-				if !ok || gd.Tok != token.TYPE {
-					continue
-				}
-				for _, spec := range gd.Specs {
-					ts, ok := spec.(*ast.TypeSpec)
-					if !ok || ts.Name == nil {
-						continue
-					}
-					it, ok := ts.Type.(*ast.InterfaceType)
-					if !ok || it.Methods == nil {
-						continue
-					}
-					fromDecl := w.lookupDecl(ts.Name.Pos())
-					if fromDecl == nil {
-						continue
-					}
-					for _, f := range it.Methods.List {
-						if len(f.Names) != 0 {
-							continue
-						}
-						if target := exprNamedType(u.info, f.Type); target != nil && target.Obj() != nil {
-							if _, isIface := target.Underlying().(*types.Interface); isIface {
-								if toDecl := w.lookupDecl(target.Obj().Pos()); toDecl != nil && toDecl.ID != fromDecl.ID {
-									addHeritage(HeritageEdge{
-										From:   fromDecl.ID,
-										To:     toDecl.ID,
-										Kind:   "IMPLEMENTS",
-										Reason: "embedded-interface",
-									})
-								}
-							}
-						}
-					}
-				}
-			}
+func (rb *reportBuilder) recordInterfaceMethodImpls(sr *structRecord, ir *ifaceRecord, mset *types.MethodSet) {
+	for i := 0; i < ir.ifaceType.NumMethods(); i++ {
+		im := ir.ifaceType.Method(i)
+		imDecl := rb.w.lookupDecl(im.Origin().Pos())
+		sel := mset.Lookup(im.Pkg(), im.Name())
+		if imDecl == nil || sel == nil {
+			continue
+		}
+		cmFunc, ok := sel.Obj().(*types.Func)
+		if !ok {
+			continue
+		}
+		cmDecl := rb.w.lookupDecl(cmFunc.Origin().Pos())
+		if cmDecl != nil {
+			rb.addMethodImpl(MethodImplEdge{
+				From:      cmDecl.ID,
+				To:        imDecl.ID,
+				StructID:  sr.decl.ID,
+				Interface: ir.decl.ID,
+			})
 		}
 	}
+}
 
-	methodImplSeen := map[string]bool{}
-	for _, sr := range w.structDecls {
-		if sr.named.TypeParams() != nil && sr.named.TypeParams().Len() > 0 {
-			// Uninstantiated generic type: check instantiated or skip unless no free type params conflict
-		}
+func (rb *reportBuilder) checkStructIfacePair(
+	sr *structRecord,
+	ir *ifaceRecord,
+	valType, ptrType types.Type,
+	valMset, ptrMset *types.MethodSet,
+) {
+	// Exclude empty interfaces (every type implements them) and uninstantiated parameterized interfaces.
+	if ir.ifaceType.NumMethods() == 0 || !ir.ifaceType.IsMethodSet() {
+		return
+	}
+	implVal := types.Implements(valType, ir.ifaceType)
+	implPtr := types.Implements(ptrType, ir.ifaceType)
+	if !implVal && !implPtr {
+		return
+	}
+	mset := ptrMset
+	reason := "go-structural-implements-pointer"
+	if implVal {
+		mset = valMset
+		reason = "go-structural-implements"
+	}
+	// Guard against go/types collapsing unresolved offline external imports to
+	// singleton types.Invalid, which can falsely equate distinct packages.
+	if !rb.w.methodsCompatibleWithInvalidGuard(ir.ifaceType, mset) {
+		return
+	}
+	rb.addHeritage(HeritageEdge{
+		From:              sr.decl.ID,
+		To:                ir.decl.ID,
+		Kind:              edgeImplements,
+		Reason:            reason,
+		ImplementsValue:   implVal,
+		ImplementsPointer: implPtr,
+	})
+	rb.recordInterfaceMethodImpls(sr, ir, mset)
+}
+
+func (rb *reportBuilder) collectStructuralImplements() {
+	for _, sr := range rb.w.structDecls {
 		valType := types.Type(sr.named)
 		ptrType := types.NewPointer(sr.named)
 		valMset := types.NewMethodSet(valType)
 		ptrMset := types.NewMethodSet(ptrType)
+		for _, ir := range rb.w.ifaceDecls {
+			rb.checkStructIfacePair(sr, ir, valType, ptrType, valMset, ptrMset)
+		}
+	}
+}
 
-		for _, ir := range w.ifaceDecls {
-			if ir.ifaceType.NumMethods() == 0 {
-				// Empty interfaces (interface{} / any) are satisfied by every Go type;
-				// exclude from structural IMPLEMENTS graph comparison.
+func (rb *reportBuilder) collectFileImports(u *pkgUnit, af *ast.File, fileRel string) {
+	for _, imp := range af.Imports {
+		if imp.Path == nil {
+			continue
+		}
+		impPath := unquoteToken(imp.Path.Value)
+		isBlank := imp.Name != nil && imp.Name.Name == "_"
+		for _, cand := range rb.w.byImport[impPath] {
+			if cand.isTest || cand.isXTest || !rb.w.canImportUnit(u.moduleDir, u.dirRel, cand) {
 				continue
 			}
-			// Skip parameterized interfaces where uninstantiated type params prevent direct Implements()
-			if !ir.ifaceType.IsMethodSet() {
-				continue
+			for _, targetAbs := range cand.files {
+				if tr, ok := rb.w.fileRel[targetAbs]; ok {
+					rb.addImport(fileRel, tr, isBlank)
+				}
 			}
-			implVal := types.Implements(valType, ir.ifaceType)
-			implPtr := types.Implements(ptrType, ir.ifaceType)
-			if !implVal && !implPtr {
-				continue
-			}
+		}
+	}
+}
 
-			mset := ptrMset
-			if implVal {
-				mset = valMset
-			}
-			// Guard against go/types collapsing unresolved offline external imports to
-			// singleton types.Invalid, which can falsely equate distinct packages
-			// (alpha-vendor/client vs beta-vendor/client) or undecided dot imports.
-			if !w.methodsCompatibleWithInvalidGuard(ir.ifaceType, mset) {
-				continue
-			}
+type unitASTWalker struct {
+	rb           *reportBuilder
+	u            *pkgUnit
+	funcStack    []string
+	writtenStack []map[*ast.SelectorExpr]bool
+}
 
-			reason := "go-structural-implements-pointer"
-			if implVal {
-				reason = "go-structural-implements"
+func (aw *unitASTWalker) currentCaller() string {
+	if len(aw.funcStack) == 0 {
+		return ""
+	}
+	return aw.funcStack[len(aw.funcStack)-1]
+}
+
+func (aw *unitASTWalker) isWritten(sel *ast.SelectorExpr) bool {
+	for i := len(aw.writtenStack) - 1; i >= 0; i-- {
+		if aw.writtenStack[i][sel] {
+			return true
+		}
+	}
+	return false
+}
+
+func (aw *unitASTWalker) walkFuncDecl(n *ast.FuncDecl) {
+	prev := aw.funcStack
+	if n.Name != nil {
+		if d := aw.rb.w.lookupDecl(n.Name.Pos()); d != nil {
+			aw.funcStack = append(aw.funcStack, d.ID)
+		}
+	}
+	if n.Body != nil {
+		aw.walk(n.Body)
+	}
+	aw.funcStack = prev
+}
+
+func (aw *unitASTWalker) walkAssignStmt(n *ast.AssignStmt) {
+	aw.writtenStack = append(aw.writtenStack, collectLHSWrittenSelectors(n))
+	for _, e := range n.Lhs {
+		aw.walk(e)
+	}
+	for _, e := range n.Rhs {
+		aw.walk(e)
+	}
+	aw.writtenStack = aw.writtenStack[:len(aw.writtenStack)-1]
+}
+
+func (aw *unitASTWalker) walkIncDecStmt(n *ast.IncDecStmt) {
+	aw.writtenStack = append(aw.writtenStack, collectLHSWrittenSelectors(n))
+	aw.walk(n.X)
+	aw.writtenStack = aw.writtenStack[:len(aw.writtenStack)-1]
+}
+
+func (aw *unitASTWalker) recordSiteAndEdge(n ast.Node, targetDecl *Declaration, kind string) {
+	caller := aw.currentCaller()
+	sf, sl, sc := aw.rb.w.utf16Loc(n.Pos())
+	_, el, ec := aw.rb.w.utf16Loc(n.End())
+	aw.rb.sites = append(aw.rb.sites, Site{
+		File:        sf,
+		Start:       fmt.Sprintf("%d:%d", sl, sc),
+		End:         fmt.Sprintf("%d:%d", el, ec),
+		Status:      "resolved",
+		Target:      targetDecl.ID,
+		Description: targetDecl.Name,
+		Kind:        kind,
+		Caller:      caller,
+	})
+	if caller != "" {
+		aw.rb.addEdge(caller, targetDecl.ID, kind)
+	}
+}
+
+func (aw *unitASTWalker) walkCallExpr(n *ast.CallExpr) {
+	if targetObj := resolveCallTarget(aw.u.info, n); targetObj != nil {
+		if targetDecl := aw.rb.w.lookupDecl(targetObj.Origin().Pos()); targetDecl != nil {
+			aw.recordSiteAndEdge(n, targetDecl, "call")
+		}
+	}
+	aw.walk(n.Fun)
+	for _, arg := range n.Args {
+		aw.walk(arg)
+	}
+}
+
+func (aw *unitASTWalker) walkCompositeLit(n *ast.CompositeLit) {
+	if n.Type != nil {
+		if named := exprNamedType(aw.u.info, n.Type); named != nil && named.Obj() != nil {
+			if _, isStruct := named.Underlying().(*types.Struct); isStruct {
+				if targetDecl := aw.rb.w.lookupDecl(named.Obj().Pos()); targetDecl != nil {
+					aw.recordSiteAndEdge(n, targetDecl, "constructor")
+				}
 			}
-			addHeritage(HeritageEdge{
-				From:              sr.decl.ID,
-				To:                ir.decl.ID,
-				Kind:              "IMPLEMENTS",
-				Reason:            reason,
-				ImplementsValue:   implVal,
-				ImplementsPointer: implPtr,
+		}
+		aw.walk(n.Type)
+	}
+	for _, el := range n.Elts {
+		aw.walk(el)
+	}
+}
+
+func (aw *unitASTWalker) walkSelectorExpr(n *ast.SelectorExpr) {
+	caller := aw.currentCaller()
+	sel, ok := aw.u.info.Selections[n]
+	if caller != "" && ok && sel.Kind() == types.FieldVal && sel.Obj() != nil {
+		if targetDecl := aw.rb.w.lookupDecl(sel.Obj().Pos()); targetDecl != nil {
+			sf, sl, sc := aw.rb.w.utf16Loc(n.Pos())
+			_, el, ec := aw.rb.w.utf16Loc(n.End())
+			ak := "read"
+			if aw.isWritten(n) {
+				ak = "write"
+			}
+			aw.rb.addAccess(AccessEdge{
+				From:       caller,
+				To:         targetDecl.ID,
+				OwnerID:    targetDecl.OwnerID,
+				FieldName:  targetDecl.Name,
+				AccessKind: ak,
+				File:       sf,
+				Start:      fmt.Sprintf("%d:%d", sl, sc),
+				End:        fmt.Sprintf("%d:%d", el, ec),
 			})
-			for i := 0; i < ir.ifaceType.NumMethods(); i++ {
-				im := ir.ifaceType.Method(i)
-				imDecl := w.lookupDecl(im.Origin().Pos())
-				if imDecl == nil {
-					continue
-				}
-				sel := mset.Lookup(im.Pkg(), im.Name())
-				if sel == nil {
-					continue
-				}
-				cmFunc, ok := sel.Obj().(*types.Func)
-				if !ok {
-					continue
-				}
-				cmDecl := w.lookupDecl(cmFunc.Origin().Pos())
-				if cmDecl == nil {
-					continue
-				}
-				k := cmDecl.ID + "->" + imDecl.ID
-				if !methodImplSeen[k] {
-					methodImplSeen[k] = true
-					methodImpls = append(methodImpls, MethodImplEdge{
-						From:      cmDecl.ID,
-						To:        imDecl.ID,
-						StructID:  sr.decl.ID,
-						Interface: ir.decl.ID,
-					})
-				}
-			}
 		}
 	}
+	aw.walk(n.X)
+}
 
-	// File imports + AST expressions (calls, composite literals, field accesses)
+func (aw *unitASTWalker) walk(node ast.Node) {
+	if node == nil {
+		return
+	}
+	switch n := node.(type) {
+	case *ast.FuncDecl:
+		aw.walkFuncDecl(n)
+		return
+	case *ast.AssignStmt:
+		aw.walkAssignStmt(n)
+		return
+	case *ast.IncDecStmt:
+		aw.walkIncDecStmt(n)
+		return
+	case *ast.CallExpr:
+		aw.walkCallExpr(n)
+		return
+	case *ast.CompositeLit:
+		aw.walkCompositeLit(n)
+		return
+	case *ast.SelectorExpr:
+		aw.walkSelectorExpr(n)
+		return
+	}
+	ast.Inspect(node, func(child ast.Node) bool {
+		if child == node {
+			return true
+		}
+		if child == nil {
+			return false
+		}
+		switch child.(type) {
+		case *ast.FuncDecl, *ast.AssignStmt, *ast.IncDecStmt, *ast.CallExpr, *ast.CompositeLit, *ast.SelectorExpr:
+			aw.walk(child)
+			return false
+		}
+		return true
+	})
+}
+
+func (rb *reportBuilder) collectUnitASTActivity(u *pkgUnit) {
+	for _, af := range u.astFiles {
+		tf := rb.w.fset.File(af.Pos())
+		if tf == nil {
+			continue
+		}
+		fileRel := rb.w.fileRel[tf.Name()]
+		isTestFile := strings.HasSuffix(fileRel, testFileSuffix)
+		if u.isTest && !isTestFile {
+			continue
+		}
+		rb.collectFileImports(u, af, fileRel)
+		walker := &unitASTWalker{rb: rb, u: u}
+		for _, decl := range af.Decls {
+			walker.walk(decl)
+		}
+	}
+}
+
+func lessDiagnostic(a, b Diagnostic) bool {
+	if a.File != b.File {
+		return a.File < b.File
+	}
+	if a.Line != b.Line {
+		return a.Line < b.Line
+	}
+	if a.Column != b.Column {
+		return a.Column < b.Column
+	}
+	return a.Message < b.Message
+}
+
+func lessSite(a, b Site) bool {
+	if a.File != b.File {
+		return a.File < b.File
+	}
+	if a.Start != b.Start {
+		return a.Start < b.Start
+	}
+	if a.End != b.End {
+		return a.End < b.End
+	}
+	return a.Target < b.Target
+}
+
+func lessPair(fromA, toA, fromB, toB string) bool {
+	if fromA != fromB {
+		return fromA < fromB
+	}
+	return toA < toB
+}
+
+func lessTriple(a1, a2, a3, b1, b2, b3 string) bool {
+	if a1 != b1 {
+		return a1 < b1
+	}
+	if a2 != b2 {
+		return a2 < b2
+	}
+	return a3 < b3
+}
+
+func (rb *reportBuilder) sortAll() {
+	sort.Slice(rb.w.diagnostics, func(i, j int) bool {
+		return lessDiagnostic(rb.w.diagnostics[i], rb.w.diagnostics[j])
+	})
+	sort.Slice(rb.w.declarations, func(i, j int) bool {
+		return rb.w.declarations[i].ID < rb.w.declarations[j].ID
+	})
+	sort.Slice(rb.sites, func(i, j int) bool { return lessSite(rb.sites[i], rb.sites[j]) })
+	sort.Slice(rb.edges, func(i, j int) bool {
+		return lessPair(rb.edges[i].From, rb.edges[i].To, rb.edges[j].From, rb.edges[j].To)
+	})
+	sort.Slice(rb.heritage, func(i, j int) bool {
+		return lessTriple(
+			rb.heritage[i].From, rb.heritage[i].To, rb.heritage[i].Kind,
+			rb.heritage[j].From, rb.heritage[j].To, rb.heritage[j].Kind,
+		)
+	})
+	sort.Slice(rb.methodImpls, func(i, j int) bool {
+		return lessPair(rb.methodImpls[i].From, rb.methodImpls[i].To, rb.methodImpls[j].From, rb.methodImpls[j].To)
+	})
+	sort.Slice(rb.imports, func(i, j int) bool {
+		return lessPair(rb.imports[i].From, rb.imports[i].To, rb.imports[j].From, rb.imports[j].To)
+	})
+	sort.Slice(rb.accesses, func(i, j int) bool {
+		return lessTriple(
+			rb.accesses[i].From, rb.accesses[i].To, rb.accesses[i].AccessKind,
+			rb.accesses[j].From, rb.accesses[j].To, rb.accesses[j].AccessKind,
+		)
+	})
+}
+
+func (w *workspace) buildReport() Report {
+	w.indexDeclarations()
+	rb := newReportBuilder(w)
+	rb.collectEmbeddedHeritage()
+	rb.collectStructuralImplements()
 	for _, u := range w.allUnits {
-		for _, af := range u.astFiles {
-			tf := w.fset.File(af.Pos())
-			if tf == nil {
-				continue
-			}
-			fileRel := w.fileRel[tf.Name()]
-			isTestFile := strings.HasSuffix(fileRel, "_test.go")
-			if u.isTest && !isTestFile {
-				continue
-			}
-
-			// File-level IMPORTS
-			for _, imp := range af.Imports {
-				if imp.Path == nil {
-					continue
-				}
-				impPath := unquoteToken(imp.Path.Value)
-				cands := w.byImport[impPath]
-				for _, cand := range cands {
-					if cand.isTest || cand.isXTest {
-						continue
-					}
-					if !w.canImportUnit(u.moduleDir, u.dirRel, cand) {
-						continue
-					}
-					for _, targetAbs := range cand.files {
-						if tr, ok := w.fileRel[targetAbs]; ok {
-							isBlank := imp.Name != nil && imp.Name.Name == "_"
-							addImport(fileRel, tr, isBlank)
-						}
-					}
-				}
-			}
-
-			// Walk declarations to track current caller scope stack
-			var funcStack []string
-			var writtenStack []map[*ast.SelectorExpr]bool
-			isWritten := func(sel *ast.SelectorExpr) bool {
-				for i := len(writtenStack) - 1; i >= 0; i-- {
-					if writtenStack[i][sel] {
-						return true
-					}
-				}
-				return false
-			}
-
-			var walk func(node ast.Node)
-			walk = func(node ast.Node) {
-				if node == nil {
-					return
-				}
-				switch n := node.(type) {
-				case *ast.FuncDecl:
-					prev := funcStack
-					if n.Name != nil {
-						if d := w.lookupDecl(n.Name.Pos()); d != nil {
-							funcStack = append(funcStack, d.ID)
-						}
-					}
-					if n.Body != nil {
-						walk(n.Body)
-					}
-					funcStack = prev
-					return
-
-				case *ast.AssignStmt:
-					wm := collectLHSWrittenSelectors(n)
-					writtenStack = append(writtenStack, wm)
-					for _, e := range n.Lhs {
-						walk(e)
-					}
-					for _, e := range n.Rhs {
-						walk(e)
-					}
-					writtenStack = writtenStack[:len(writtenStack)-1]
-					return
-
-				case *ast.IncDecStmt:
-					wm := collectLHSWrittenSelectors(n)
-					writtenStack = append(writtenStack, wm)
-					walk(n.X)
-					writtenStack = writtenStack[:len(writtenStack)-1]
-					return
-
-				case *ast.CallExpr:
-					caller := ""
-					if len(funcStack) > 0 {
-						caller = funcStack[len(funcStack)-1]
-					}
-					if targetObj := resolveCallTarget(u.info, n); targetObj != nil {
-						if targetDecl := w.lookupDecl(targetObj.Origin().Pos()); targetDecl != nil {
-							sf, sl, sc := w.utf16Loc(n.Pos())
-							_, el, ec := w.utf16Loc(n.End())
-							sites = append(sites, Site{
-								File:        sf,
-								Start:       fmt.Sprintf("%d:%d", sl, sc),
-								End:         fmt.Sprintf("%d:%d", el, ec),
-								Status:      "resolved",
-								Target:      targetDecl.ID,
-								Description: targetDecl.Name,
-								Kind:        "call",
-								Caller:      caller,
-							})
-							if caller != "" {
-								addEdge(caller, targetDecl.ID, "call")
-							}
-						}
-					}
-					walk(n.Fun)
-					for _, arg := range n.Args {
-						walk(arg)
-					}
-					return
-
-				case *ast.CompositeLit:
-					if n.Type != nil {
-						caller := ""
-						if len(funcStack) > 0 {
-							caller = funcStack[len(funcStack)-1]
-						}
-						if named := exprNamedType(u.info, n.Type); named != nil && named.Obj() != nil {
-							if _, isStruct := named.Underlying().(*types.Struct); isStruct {
-								if targetDecl := w.lookupDecl(named.Obj().Pos()); targetDecl != nil {
-									sf, sl, sc := w.utf16Loc(n.Pos())
-									_, el, ec := w.utf16Loc(n.End())
-									sites = append(sites, Site{
-										File:        sf,
-										Start:       fmt.Sprintf("%d:%d", sl, sc),
-										End:         fmt.Sprintf("%d:%d", el, ec),
-										Status:      "resolved",
-										Target:      targetDecl.ID,
-										Description: targetDecl.Name,
-										Kind:        "constructor",
-										Caller:      caller,
-									})
-									if caller != "" {
-										addEdge(caller, targetDecl.ID, "constructor")
-									}
-								}
-							}
-						}
-					}
-					if n.Type != nil {
-						walk(n.Type)
-					}
-					for _, el := range n.Elts {
-						walk(el)
-					}
-					return
-
-				case *ast.SelectorExpr:
-					if sel, ok := u.info.Selections[n]; ok && sel.Kind() == types.FieldVal {
-						if obj := sel.Obj(); obj != nil {
-							if targetDecl := w.lookupDecl(obj.Pos()); targetDecl != nil {
-								caller := ""
-								if len(funcStack) > 0 {
-									caller = funcStack[len(funcStack)-1]
-								}
-								sf, sl, sc := w.utf16Loc(n.Pos())
-								_, el, ec := w.utf16Loc(n.End())
-								ak := "read"
-								if isWritten(n) {
-									ak = "write"
-								}
-								if caller != "" {
-									addAccess(AccessEdge{
-										From:       caller,
-										To:         targetDecl.ID,
-										OwnerID:    targetDecl.OwnerID,
-										FieldName:  targetDecl.Name,
-										AccessKind: ak,
-										File:       sf,
-										Start:      fmt.Sprintf("%d:%d", sl, sc),
-										End:        fmt.Sprintf("%d:%d", el, ec),
-									})
-								}
-							}
-						}
-					}
-					walk(n.X)
-					return
-				}
-
-				ast.Inspect(node, func(child ast.Node) bool {
-					if child == node {
-						return true
-					}
-					if child == nil {
-						return false
-					}
-					switch child.(type) {
-					case *ast.FuncDecl, *ast.AssignStmt, *ast.IncDecStmt, *ast.CallExpr, *ast.CompositeLit, *ast.SelectorExpr:
-						walk(child)
-						return false
-					}
-					return true
-				})
-			}
-
-			for _, decl := range af.Decls {
-				walk(decl)
-			}
-		}
+		rb.collectUnitASTActivity(u)
 	}
-
-	sort.Slice(w.diagnostics, func(i, j int) bool {
-		a, b := w.diagnostics[i], w.diagnostics[j]
-		if a.File != b.File {
-			return a.File < b.File
-		}
-		if a.Line != b.Line {
-			return a.Line < b.Line
-		}
-		if a.Column != b.Column {
-			return a.Column < b.Column
-		}
-		return a.Message < b.Message
-	})
-	sort.Slice(w.declarations, func(i, j int) bool {
-		return w.declarations[i].ID < w.declarations[j].ID
-	})
-	sort.Slice(sites, func(i, j int) bool {
-		if sites[i].File != sites[j].File {
-			return sites[i].File < sites[j].File
-		}
-		if sites[i].Start != sites[j].Start {
-			return sites[i].Start < sites[j].Start
-		}
-		if sites[i].End != sites[j].End {
-			return sites[i].End < sites[j].End
-		}
-		return sites[i].Target < sites[j].Target
-	})
-	sort.Slice(edges, func(i, j int) bool {
-		if edges[i].From != edges[j].From {
-			return edges[i].From < edges[j].From
-		}
-		return edges[i].To < edges[j].To
-	})
-	sort.Slice(heritage, func(i, j int) bool {
-		if heritage[i].From != heritage[j].From {
-			return heritage[i].From < heritage[j].From
-		}
-		if heritage[i].To != heritage[j].To {
-			return heritage[i].To < heritage[j].To
-		}
-		return heritage[i].Kind < heritage[j].Kind
-	})
-	sort.Slice(methodImpls, func(i, j int) bool {
-		if methodImpls[i].From != methodImpls[j].From {
-			return methodImpls[i].From < methodImpls[j].From
-		}
-		return methodImpls[i].To < methodImpls[j].To
-	})
-	sort.Slice(imports, func(i, j int) bool {
-		if imports[i].From != imports[j].From {
-			return imports[i].From < imports[j].From
-		}
-		return imports[i].To < imports[j].To
-	})
-	sort.Slice(accesses, func(i, j int) bool {
-		if accesses[i].From != accesses[j].From {
-			return accesses[i].From < accesses[j].From
-		}
-		if accesses[i].To != accesses[j].To {
-			return accesses[i].To < accesses[j].To
-		}
-		return accesses[i].AccessKind < accesses[j].AccessKind
-	})
+	rb.sortAll()
 
 	return Report{
 		Producer:     fmt.Sprintf("Go compiler (%s / go/types)", runtime.Version()),
@@ -1596,51 +1794,81 @@ func (w *workspace) buildReport() Report {
 		Modules:      nonNil(w.modules),
 		Diagnostics:  nonNil(w.diagnostics),
 		Declarations: nonNil(w.declarations),
-		Sites:        nonNil(sites),
-		Edges:        nonNil(edges),
-		Heritage:     nonNil(heritage),
-		MethodImpls:  nonNil(methodImpls),
-		Imports:      nonNil(imports),
-		Accesses:     nonNil(accesses),
+		Sites:        nonNil(rb.sites),
+		Edges:        nonNil(rb.edges),
+		Heritage:     nonNil(rb.heritage),
+		MethodImpls:  nonNil(rb.methodImpls),
+		Imports:      nonNil(rb.imports),
+		Accesses:     nonNil(rb.accesses),
 	}
+}
+
+func unwrapCallFun(expr ast.Expr) ast.Expr {
+	fun := ast.Unparen(expr)
+	// Strip generic instantiation fn[T](...)
+	switch f := fun.(type) {
+	case *ast.IndexExpr:
+		return ast.Unparen(f.X)
+	case *ast.IndexListExpr:
+		return ast.Unparen(f.X)
+	}
+	return fun
+}
+
+func resolveSelectorCall(info *types.Info, selExpr *ast.SelectorExpr) *types.Func {
+	if sel, ok := info.Selections[selExpr]; ok {
+		if fn, isFn := sel.Obj().(*types.Func); isFn {
+			return fn
+		}
+	}
+	if fn, ok := info.Uses[selExpr.Sel].(*types.Func); ok {
+		return fn
+	}
+	return nil
 }
 
 func resolveCallTarget(info *types.Info, call *ast.CallExpr) *types.Func {
 	if info == nil || call == nil || call.Fun == nil {
 		return nil
 	}
-	fun := ast.Unparen(call.Fun)
-	// Strip generic instantiation fn[T](...)
-	switch f := fun.(type) {
-	case *ast.IndexExpr:
-		fun = ast.Unparen(f.X)
-	case *ast.IndexListExpr:
-		fun = ast.Unparen(f.X)
-	}
+	fun := unwrapCallFun(call.Fun)
 	// Conversions like User(x) or string(b) have tv.IsType() == true
 	if tv, ok := info.Types[fun]; ok && tv.IsType() {
 		return nil
 	}
 	switch f := fun.(type) {
 	case *ast.Ident:
-		if obj := info.Uses[f]; obj != nil {
-			if fn, ok := obj.(*types.Func); ok {
-				return fn
-			}
+		if fn, ok := info.Uses[f].(*types.Func); ok {
+			return fn
 		}
 	case *ast.SelectorExpr:
-		if sel, ok := info.Selections[f]; ok {
-			if fn, ok := sel.Obj().(*types.Func); ok {
-				return fn
-			}
-		}
-		if obj := info.Uses[f.Sel]; obj != nil {
-			if fn, ok := obj.(*types.Func); ok {
-				return fn
-			}
-		}
+		return resolveSelectorCall(info, f)
 	}
 	return nil
+}
+
+func tupleContainsInvalid(tuple *types.Tuple) bool {
+	if tuple == nil {
+		return false
+	}
+	for i := 0; i < tuple.Len(); i++ {
+		if typeContainsInvalid(tuple.At(i).Type()) {
+			return true
+		}
+	}
+	return false
+}
+
+func typeArgsContainInvalid(args *types.TypeList) bool {
+	if args == nil {
+		return false
+	}
+	for i := 0; i < args.Len(); i++ {
+		if typeContainsInvalid(args.At(i)) {
+			return true
+		}
+	}
+	return false
 }
 
 func typeContainsInvalid(t types.Type) bool {
@@ -1661,30 +1889,11 @@ func typeContainsInvalid(t types.Type) bool {
 	case *types.Chan:
 		return typeContainsInvalid(v.Elem())
 	case *types.Signature:
-		for i := 0; i < v.Params().Len(); i++ {
-			if typeContainsInvalid(v.Params().At(i).Type()) {
-				return true
-			}
-		}
-		for i := 0; i < v.Results().Len(); i++ {
-			if typeContainsInvalid(v.Results().At(i).Type()) {
-				return true
-			}
-		}
+		return tupleContainsInvalid(v.Params()) || tupleContainsInvalid(v.Results())
 	case *types.Tuple:
-		for i := 0; i < v.Len(); i++ {
-			if typeContainsInvalid(v.At(i).Type()) {
-				return true
-			}
-		}
+		return tupleContainsInvalid(v)
 	case *types.Named:
-		if v.TypeArgs() != nil {
-			for i := 0; i < v.TypeArgs().Len(); i++ {
-				if typeContainsInvalid(v.TypeArgs().At(i)) {
-					return true
-				}
-			}
-		}
+		return typeArgsContainInvalid(v.TypeArgs())
 	}
 	return false
 }
@@ -1761,85 +1970,108 @@ func (w *workspace) canonicalTypeExpr(info *types.Info, imports map[string]strin
 	return "", false
 }
 
-func (w *workspace) canonicalInvalidSignature(pos token.Pos) ([]string, bool) {
-	fi, ok := w.funcAstByPos[pos]
-	if !ok || fi.ftype == nil || fi.file == nil || fi.unit == nil {
-		return nil, false
-	}
+func (w *workspace) collectFileImportAliases(file *ast.File) (map[string]string, bool) {
 	imports := map[string]string{}
 	hasUnresolvedDot := false
-	for _, imp := range fi.file.Imports {
+	for _, imp := range file.Imports {
 		if imp.Path == nil {
 			continue
 		}
 		p := unquoteToken(imp.Path.Value)
-		if imp.Name != nil && imp.Name.Name == "." {
+		name := ""
+		if imp.Name != nil {
+			name = imp.Name.Name
+		}
+		if name == "." {
 			if _, local := w.byImport[p]; !local && !isStdlibPath(p) {
 				hasUnresolvedDot = true
 			}
 			continue
 		}
-		if imp.Name != nil && imp.Name.Name == "_" {
+		if name == "_" {
 			continue
 		}
-		localName := ""
-		if imp.Name != nil {
-			localName = imp.Name.Name
-		} else {
-			localName = goImportLocalQualifier(p)
+		if name == "" {
+			name = goImportLocalQualifier(p)
 		}
-		imports[localName] = p
+		imports[name] = p
 	}
+	return imports, hasUnresolvedDot
+}
 
-	var sig []string
-	collectList := func(prefix string, fl *ast.FieldList) bool {
-		if fl == nil {
-			return true
-		}
-		for _, f := range fl.List {
-			ts, ok := w.canonicalTypeExpr(fi.unit.info, imports, hasUnresolvedDot, f.Type)
-			if !ok {
-				return false
-			}
-			count := len(f.Names)
-			if count == 0 {
-				count = 1
-			}
-			for i := 0; i < count; i++ {
-				sig = append(sig, prefix+ts)
-			}
-		}
-		return true
+func (w *workspace) appendFieldListSignature(
+	sig []string,
+	prefix string,
+	fl *ast.FieldList,
+	info *types.Info,
+	imports map[string]string,
+	hasUnresolvedDot bool,
+) ([]string, bool) {
+	if fl == nil {
+		return sig, true
 	}
-	if !collectList("P:", fi.ftype.Params) || !collectList("R:", fi.ftype.Results) {
-		return nil, false
+	for _, f := range fl.List {
+		ts, ok := w.canonicalTypeExpr(info, imports, hasUnresolvedDot, f.Type)
+		if !ok {
+			return nil, false
+		}
+		count := len(f.Names)
+		if count == 0 {
+			count = 1
+		}
+		for i := 0; i < count; i++ {
+			sig = append(sig, prefix+ts)
+		}
 	}
 	return sig, true
 }
 
+func (w *workspace) canonicalInvalidSignature(pos token.Pos) ([]string, bool) {
+	fi, ok := w.funcAstByPos[pos]
+	if !ok || fi.ftype == nil || fi.file == nil || fi.unit == nil {
+		return nil, false
+	}
+	imports, hasUnresolvedDot := w.collectFileImportAliases(fi.file)
+	sig, ok := w.appendFieldListSignature(nil, "P:", fi.ftype.Params, fi.unit.info, imports, hasUnresolvedDot)
+	if !ok {
+		return nil, false
+	}
+	return w.appendFieldListSignature(sig, "R:", fi.ftype.Results, fi.unit.info, imports, hasUnresolvedDot)
+}
+
+func signaturesMatch(a, b []string) bool {
+	if len(a) != len(b) {
+		return false
+	}
+	for i := range a {
+		if a[i] != b[i] {
+			return false
+		}
+	}
+	return true
+}
+
+func (w *workspace) methodPairCompatible(im *types.Func, mset *types.MethodSet) bool {
+	sel := mset.Lookup(im.Pkg(), im.Name())
+	if sel == nil {
+		return false
+	}
+	cmFunc, ok := sel.Obj().(*types.Func)
+	if !ok {
+		return false
+	}
+	if !typeContainsInvalid(im.Type()) && !typeContainsInvalid(cmFunc.Type()) {
+		return true
+	}
+	iSig, ok1 := w.canonicalInvalidSignature(im.Origin().Pos())
+	cSig, ok2 := w.canonicalInvalidSignature(cmFunc.Origin().Pos())
+	return ok1 && ok2 && signaturesMatch(iSig, cSig)
+}
+
 func (w *workspace) methodsCompatibleWithInvalidGuard(iface *types.Interface, mset *types.MethodSet) bool {
 	for i := 0; i < iface.NumMethods(); i++ {
-		im := iface.Method(i)
-		sel := mset.Lookup(im.Pkg(), im.Name())
-		if sel == nil {
+		if !w.methodPairCompatible(iface.Method(i), mset) {
 			return false
-		}
-		cmFunc, ok := sel.Obj().(*types.Func)
-		if !ok {
-			return false
-		}
-		if !typeContainsInvalid(im.Type()) && !typeContainsInvalid(cmFunc.Type()) {
-			continue
-		}
-		iSig, ok1 := w.canonicalInvalidSignature(im.Origin().Pos())
-		cSig, ok2 := w.canonicalInvalidSignature(cmFunc.Origin().Pos())
-		if !ok1 || !ok2 || len(iSig) != len(cSig) {
-			return false
-		}
-		for j := range iSig {
-			if iSig[j] != cSig[j] {
-				return false
-			}
 		}
 	}
 	return true

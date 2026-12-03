@@ -321,7 +321,8 @@ function extractSelectorChainText(node: SyntaxNode): string | null {
   }
   if (cursor?.type !== 'identifier') return null;
   parts.push(cursor.text);
-  return parts.reverse().join('.');
+  parts.reverse();
+  return parts.join('.');
 }
 
 /** Extract the type/signature node from a RHS expression. */
