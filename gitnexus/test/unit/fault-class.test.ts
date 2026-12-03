@@ -9,6 +9,7 @@ import {
   markFault,
   markPathFault,
   markQueryStage,
+  markStatementRefusal,
   queryStageOf,
   reportCaughtFault,
   reportFault,
@@ -160,15 +161,27 @@ describe('fault scope', () => {
     expect(unmarked.fault()).toBe('server');
   });
 
-  it('reportCaughtFault with clientQuery classifies a staged error as client', () => {
-    const staged = markFault(markQueryStage(new Error('Parser exception'), 'prepare'), 'server');
+  it("reportCaughtFault with clientQuery makes a statement the pool refused the caller's", () => {
+    const refused = markFault(
+      markStatementRefusal(markQueryStage(new Error('Query timed out'), 'prepare')),
+      'server',
+    );
     const query = createFaultScope();
-    query.run(() => reportCaughtFault(staged, { clientQuery: true }));
+    query.run(() => reportCaughtFault(refused, { clientQuery: true }));
     expect(query.fault()).toBe('client');
 
     const internal = createFaultScope();
-    internal.run(() => reportCaughtFault(staged));
+    internal.run(() => reportCaughtFault(refused));
     expect(internal.fault()).toBe('server');
+
+    // Staged, but neither an engine error nor a refusal: it keeps its own mark.
+    const plain = createFaultScope();
+    plain.run(() =>
+      reportCaughtFault(markFault(markQueryStage(new TypeError('x'), 'execute'), 'server'), {
+        clientQuery: true,
+      }),
+    );
+    expect(plain.fault()).toBe('server');
 
     const unstaged = createFaultScope();
     unstaged.run(() =>
@@ -187,10 +200,14 @@ describe('fault scope', () => {
       markFault(markEngineFault(markQueryStage(new Error('engine'), 'execute'), fault), 'server');
     expect(classify(engineError('server'))).toBe('server');
     expect(classify(engineError('client'))).toBe('client');
-    // An error the adapter raised at that stage (a timeout) has no engine class.
-    expect(classify(markFault(markQueryStage(new Error('timed out'), 'execute'), 'server'))).toBe(
-      'client',
-    );
+    // An error the adapter raised at that stage has no engine class: the
+    // caller's only when it is the adapter's refusal of the statement.
+    const adapterError = (refused: boolean) => {
+      const error = markQueryStage(new Error('timed out'), 'execute');
+      return markFault(refused ? markStatementRefusal(error) : error, 'server');
+    };
+    expect(classify(adapterError(true))).toBe('client');
+    expect(classify(adapterError(false))).toBe('server');
   });
 
   it("reportCaughtFault with missingParameters makes only the engine's missing-parameter report the caller's", () => {

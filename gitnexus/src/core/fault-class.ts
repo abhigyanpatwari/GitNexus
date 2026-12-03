@@ -26,6 +26,7 @@ export type QueryStage = 'prepare' | 'execute';
 const FAULT_CLASS = Symbol.for('gitnexus.faultClass');
 const QUERY_STAGE = Symbol.for('gitnexus.queryStage');
 const ENGINE_FAULT = Symbol.for('gitnexus.engineFault');
+const STATEMENT_REFUSAL = Symbol.for('gitnexus.statementRefusal');
 const MAX_CAUSE_DEPTH = 5;
 
 /**
@@ -143,17 +144,32 @@ export function carryEngineFault<T>(wrapper: T, source: unknown): T {
   return wrapper;
 }
 
-/** The engine mark on `value` itself, not along its `cause` chain. */
-function ownEngineMark(value: unknown): EngineFault | undefined {
+/** The mark under `key` on `value` itself, not along its `cause` chain. */
+function ownMark(value: unknown, key: symbol): unknown {
   try {
     if (value === null || (typeof value !== 'object' && typeof value !== 'function')) {
       return undefined;
     }
-    const mark = Object.getOwnPropertyDescriptor(value, ENGINE_FAULT)?.value;
-    return mark === 'client' || mark === 'server' || mark === 'unrecognized' ? mark : undefined;
+    return Object.getOwnPropertyDescriptor(value, key)?.value;
   } catch {
     return undefined;
   }
+}
+
+/** The engine mark on `value` itself, not along its `cause` chain. */
+function ownEngineMark(value: unknown): EngineFault | undefined {
+  const mark = ownMark(value, ENGINE_FAULT);
+  return mark === 'client' || mark === 'server' || mark === 'unrecognized' ? mark : undefined;
+}
+
+/**
+ * Mark an error the read pool raises itself to refuse the caller's statement:
+ * the query timeout and the read-only refusal. Under the caller's own query
+ * it is the caller's; anywhere else it keeps its server mark.
+ */
+export function markStatementRefusal<T>(value: T): T {
+  setMark(value, STATEMENT_REFUSAL, 'refused');
+  return value;
 }
 
 /**
@@ -208,9 +224,11 @@ export function reportFault(fault: FaultClass): void {
  * read pool carries. An engine error without a recognized category is the
  * caller's only when it is exactly the engine's `Parameter <name> not found.`
  * for one of `missingParameters`, the parameters the statement names that the
- * call did not pass. An error the adapter raises at that stage (the query
- * timeout, the read-only refusal) has no engine class and is the caller's.
- * Anything else keeps its mark, and an unmarked error is a server fault.
+ * call did not pass. An error the read pool raises itself to refuse the
+ * statement (the query timeout, the read-only refusal, see
+ * markStatementRefusal) is the caller's; any other error at that stage without
+ * an engine class keeps its own mark. Anything else keeps its mark, and an
+ * unmarked error is a server fault.
  */
 export function reportCaughtFault(
   err: unknown,
@@ -218,8 +236,12 @@ export function reportCaughtFault(
 ): void {
   if (options?.clientQuery && queryStageOf(err) !== undefined) {
     const engine = ownEngineMark(err);
+    if (engine === undefined) {
+      reportFault(ownMark(err, STATEMENT_REFUSAL) ? 'client' : (faultOf(err) ?? 'server'));
+      return;
+    }
     if (engine !== 'unrecognized') {
-      reportFault(engine ?? 'client');
+      reportFault(engine);
       return;
     }
     const message = propertyOf(err, 'message');

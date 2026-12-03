@@ -403,4 +403,50 @@ describe('engine classes on read pool errors', () => {
     expect(timeout.message).toBe('Query timed out after 30000ms');
     expect(engineFaultOf(timeout)).toBeUndefined();
   });
+
+  const classOf = (error: unknown, clientQuery: boolean) => {
+    const scope = createFaultScope();
+    scope.run(() => reportCaughtFault(error, clientQuery ? { clientQuery } : undefined));
+    return scope.fault();
+  };
+
+  it("a JS error while running the caller's statement is not the caller's", async () => {
+    execute.mockResolvedValueOnce({ getAll: async () => undefined, close: vi.fn() });
+    const error = await query();
+    expect(error).toBeInstanceOf(TypeError);
+    expect(queryStageOf(error)).toBe('execute');
+    expect(classOf(error, true)).toBe('server');
+  });
+
+  // The pool's own refusals of a statement: the caller's only under its own query.
+  it('the read-only refusal and both timeouts are client only under clientQuery', async () => {
+    readOnly.mockReturnValueOnce(true);
+    execute.mockRejectedValueOnce(
+      new Error('Connection exception: Cannot execute write operations in a read-only database!'),
+    );
+    const readOnlyError = await query();
+
+    let release!: (value: unknown) => void;
+    prepare.mockReturnValueOnce(new Promise((resolve) => (release = resolve)));
+    const pendingDeadline = query();
+    await vi.waitFor(() => expect(prepare).toHaveBeenCalled());
+    const now = vi.spyOn(performance, 'now').mockReturnValue(Number.MAX_SAFE_INTEGER);
+    release({ isSuccess: () => true });
+    const deadlineError = await pendingDeadline;
+    now.mockRestore();
+    expect(deadlineError.message).toBe('Query timed out after 30000ms');
+    expect(queryStageOf(deadlineError)).toBe('prepare');
+
+    vi.useFakeTimers();
+    execute.mockReturnValueOnce(new Promise((resolve) => (release = resolve)));
+    const pendingRace = query();
+    await vi.advanceTimersByTimeAsync(30_001);
+    release({ getAll: async () => [], close: vi.fn() });
+    const raceError = await pendingRace;
+    expect(raceError.message).toBe('Query timed out after 30000ms');
+
+    for (const error of [readOnlyError, deadlineError, raceError]) {
+      expect([classOf(error, true), classOf(error, false)]).toEqual(['client', 'server']);
+    }
+  });
 });

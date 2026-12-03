@@ -24,6 +24,7 @@ import {
   markEngineFault,
   markFault,
   markQueryStage,
+  markStatementRefusal,
   type QueryStage,
 } from '../fault-class.js';
 import { engineExceptionFault, PREPARE_FAILED } from './engine-exception.js';
@@ -1450,11 +1451,14 @@ function checkin(entry: PoolEntry, conn: lbug.Connection): void {
  * Execute a query on a specific repo's connection pool.
  * Automatically checks out a connection, runs the query, and returns it.
  */
-/** Race a promise against a timeout */
+/** Race a query against its timeout, a refusal of the caller's statement. */
 function withTimeout<T>(promise: Promise<T>, ms: number, label: string): Promise<T> {
   let timer: ReturnType<typeof setTimeout>;
   const timeout = new Promise<never>((_, reject) => {
-    timer = setTimeout(() => reject(new Error(`${label} timed out after ${ms}ms`)), ms);
+    timer = setTimeout(
+      () => reject(markStatementRefusal(new Error(`${label} timed out after ${ms}ms`))),
+      ms,
+    );
   });
   return Promise.race([promise, timeout]).finally(() => clearTimeout(timer));
 }
@@ -1539,11 +1543,15 @@ const executeParameterizedUnmarked = async (
   const deadline = performance.now() + QUERY_TIMEOUT_MS;
   const checkDeadline = () => {
     if (performance.now() >= deadline) {
-      throw staged(new Error(`Query timed out after ${QUERY_TIMEOUT_MS}ms`), stage);
+      throw staged(
+        markStatementRefusal(new Error(`Query timed out after ${QUERY_TIMEOUT_MS}ms`)),
+        stage,
+      );
     }
   };
   // Errors raised while preparing or running the statement carry their stage,
-  // and engine errors also their engine class (engineCall), so a tool running a
+  // engine errors also their engine class (engineCall) and the pool's own
+  // refusals of the statement a refusal mark, so a tool running a
   // caller-written query can tell them from pool failures,
   // unless a vector query runs on a Database without VECTOR: then nothing about
   // the text is at fault.
@@ -1574,9 +1582,11 @@ const executeParameterizedUnmarked = async (
         // Preserve the native error as `cause` so the original frame/message is
         // not lost behind the friendly read-only message (#2068 follow-up).
         throw staged(
-          new Error('Write operations are not allowed. The pool adapter is read-only.', {
-            cause: err,
-          }),
+          markStatementRefusal(
+            new Error('Write operations are not allowed. The pool adapter is read-only.', {
+              cause: err,
+            }),
+          ),
           'execute',
         );
       }
