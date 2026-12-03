@@ -181,7 +181,9 @@ export class IndexLockTimeoutError extends Error {
    * {@link readProcStartTime}). False when it holds a foreign-host record, whose
    * liveness is unknowable here, or a record whose start time cannot be
    * compared, where a live pid may be a reused one; when no record or an
-   * unreadable one is there; and for a stuck acquisition guard.
+   * unreadable one is there; and for a stuck acquisition guard (the timeout
+   * that carries `guardPath`, when the guard wait itself ran out). A guard wait
+   * cut short by the overall deadline reads the lock file like any timeout.
    */
   readonly liveHolder: boolean;
   constructor(
