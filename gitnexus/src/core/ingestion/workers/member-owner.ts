@@ -8,7 +8,7 @@
  */
 
 import type { LanguageProvider } from '../language-provider.js';
-import type { EnclosingClassInfo, SyntaxNode } from '../utils/ast-helpers.js';
+import { singleLineName, type EnclosingClassInfo, type SyntaxNode } from '../utils/ast-helpers.js';
 import { stripTemplateArguments } from '../utils/template-arguments.js';
 import { classNodeIndex } from './class-node-index.js';
 
@@ -38,14 +38,19 @@ export const getQualifiedOwnerNameForProvider = (
  * The detached owner (an out-of-line definition's written class) names a
  * callable only for languages that opt into qualified member ids, so callables
  * in every other language keep the ids they had before that opt-in existed.
+ * The written owner can span lines, so it is named on one line like the
+ * in-class owner (#4384).
  */
 export const detachedMemberOwner = (
   provider: LanguageProvider,
   node: SyntaxNode,
-): string | undefined =>
-  provider.classExtractor?.qualifiedMemberIds === true
-    ? provider.resolveDetachedOwnerName?.(node)
-    : undefined;
+): string | undefined => {
+  const owner =
+    provider.classExtractor?.qualifiedMemberIds === true
+      ? provider.resolveDetachedOwnerName?.(node)
+      : undefined;
+  return owner === undefined ? undefined : singleLineName(owner);
+};
 
 /** The owner name a member id is qualified by (the qualified name when the language opts in). */
 export const memberOwnerName = (info: EnclosingClassInfo | null | undefined): string | undefined =>
