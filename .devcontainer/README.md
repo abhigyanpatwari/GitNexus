@@ -1,6 +1,6 @@
 # GitNexus Devcontainer
 
-A cross-platform Dev Container with Claude Code, OpenAI Codex CLI, Cursor CLI, Bun, and the native build chain. Every declared mount uses **Linux Docker volumes**. Windows bind mounts, `/workspace-host`, `SYS_ADMIN`, and automatic 9P tuning have been removed.
+A cross-platform Dev Container with Bun and the native build chain. Claude Code, OpenAI Codex CLI and Cursor CLI are installed when the container starts. Every declared mount uses **Linux Docker volumes**. Windows bind mounts, `/workspace-host`, `SYS_ADMIN`, and automatic 9P tuning have been removed.
 
 ## Quick start
 
@@ -193,6 +193,20 @@ VS Code can still copy `~/.gitconfig` and forward credential/SSH-agent helpers s
 
 The legacy `tune-9p.sh` and host-directory helper remain for their existing tests and CI checks. No runtime profile invokes them.
 
+## Installing the CLIs
+
+The image does not contain Claude Code, Codex or Cursor. `post-create.sh` installs them with `agent-clis.cjs` when the container is created, using each vendor's official installer over HTTPS, so you always get the current release and the image build never depends on a vendor release. **The first start needs network access and takes longer.** A CLI that already runs (`~/.local/bin/claude`, `codex`, `cursor-agent`) is skipped.
+
+`~/.local` is part of the container, not a named volume, so a recreated container installs the CLIs again. The CLIs update themselves afterwards.
+
+A failed install never fails container creation. It prints one warning per CLI and carries on with the others:
+
+```text
+[agent-clis] WARNING: could not install Codex (download failed: curl: (6) Could not resolve host: chatgpt.com). The container works without it; install it later with: curl --proto =https --proto-redir =https -fsSL --retry 3 --max-time 120 https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh
+```
+
+Run that command, or `node .devcontainer/agent-clis.cjs` to retry all three, then `node .devcontainer/agent-setup.cjs` to configure what was missing. `node .devcontainer/doctor.cjs` lists each CLI's version or the command to install it. The installers inherit the container's environment, so a CA bundle in `CURL_CA_BUNDLE` or `SSL_CERT_FILE` applies to them; see Troubleshooting.
+
 ## First-time CLI authentication
 
 A host login present when snapshots are first created can seed the container. Otherwise log in inside it. In-container credentials persist in writable volumes and do not flow back to the host.
@@ -203,7 +217,7 @@ A host login present when snapshots are first created can seed the container. Ot
 claude login
 ```
 
-Opens a browser auth flow. VS Code's port forwarding handles the OAuth callback automatically. After auth, `~/.claude/` is populated in the container volume. The `DISABLE_AUTOUPDATER=1` env var prevents the in-container CLI from auto-updating — rebuild the container to pick up a newer Claude Code.
+Opens a browser auth flow. VS Code's port forwarding handles the OAuth callback automatically. After auth, `~/.claude/` is populated in the container volume. The CLI updates itself; recreating the container installs the current release.
 
 ### OpenAI Codex CLI
 
@@ -316,19 +330,26 @@ claude plugin test .devcontainer/agent-assets/side-panels
 
 ## Bumping CLI versions
 
-Claude Code, Codex, and Cursor install the latest available release at image build time using their official shell installers. Rebuild without the Docker cache to refresh those image layers. Bun's version is pinned by `BUN_VERSION` in `.devcontainer/devcontainer.json` `build.args`; the Node base image is pinned by digest in the Dockerfile.
+Claude Code, Codex, and Cursor are not pinned and not part of the image: they install the latest release when the container is created (see Installing the CLIs). Bun's version is pinned by `BUN_VERSION` in `.devcontainer/devcontainer.json` `build.args`; the Node base image is pinned by digest in the Dockerfile.
 
-The Dockerfile checks the four installer scripts against pinned SHA-256 hashes before running them. If an upstream script changes, review the new script from the official HTTPS URL before updating its hash.
+The Dockerfile downloads Bun's release artifact for `BUN_VERSION` and checks it against the SHA-256 values of the `linux-x64` and `linux-aarch64` builds in that release's published `SHASUMS256.txt` (`https://github.com/oven-sh/bun/releases/download/bun-v<version>/SHASUMS256.txt`). When you change `BUN_VERSION`, replace both values in the Dockerfile from that file.
 
-Codex uses the [official standalone installer](https://developers.openai.com/codex/cli/) (`curl -fsSL https://chatgpt.com/codex/install.sh | sh`) rather than npm. The build runs it non-interactively and checks `codex --version`. Its native packages normally live under `~/.codex/packages/standalone`, inside the persistent config volume. The image keeps a package seed outside that mount; `post-create.sh` restores it when Codex cannot run, including when rebuilding with a config volume created by the previous npm-based image. A working standalone release already in the volume is kept. This avoids another download during setup and leaves credentials, configuration, and sessions intact.
+Codex's standalone packages live under `~/.codex/packages/standalone`, inside the persistent config volume; its launcher is `~/.local/bin/codex`. A config volume reused from an older image keeps its packages; running the installer again restores the `~/.local/bin/codex` launcher. The older image's `~/.local/share/codex-standalone` seed is no longer used.
 
 ## Troubleshooting
 
-If an installer fails with `curl: (60) SSL certificate problem`, make sure the
+If the image build fails with `curl: (60) SSL certificate problem`, make sure the
 host VS Code process has `NODE_EXTRA_CA_CERTS` set to the path of your trusted
 PEM CA bundle. Restart VS Code if you changed its environment, then run
 **Dev Containers: Rebuild Container**. BuildKit mounts the bundle only during
 the download steps, which keep TLS verification enabled.
+
+That bundle is **not** available in the running container, so the CLI installs at
+container start do not use it. Behind a TLS-intercepting proxy they warn with the
+same `SSL certificate problem` and the manual command. To make them work, put the
+PEM bundle (system roots plus yours) somewhere inside the container and export
+`CURL_CA_BUNDLE` and `SSL_CERT_FILE` to it before running the command or
+`node .devcontainer/agent-clis.cjs`.
 
 If a native addon fails with `GLIBCXX_3.4.31 not found`, run **Dev Containers:
 Rebuild Container** after updating this checkout. The image uses Debian 13
