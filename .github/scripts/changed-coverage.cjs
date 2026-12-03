@@ -3,6 +3,7 @@ const { createReadStream } = require('node:fs');
 const path = require('node:path');
 const { createInterface } = require('node:readline');
 const { gitExecutable } = require('./git-executable.cjs');
+const { supplementJavaCoverage } = require('./java-coverage-evidence.cjs');
 
 // Production sources instrumented by the two vitest.config.ts files, with
 // tests and fixtures excluded as they were in the scanner's coverage scope.
@@ -144,7 +145,12 @@ async function readReport(report, pkg, files) {
 
 async function main() {
   const files = changedSources();
-  if (process.env.CLI === 'true') await readReport(process.argv[2], 'gitnexus', files);
+  if (process.env.CLI === 'true') {
+    await readReport(process.argv[2], 'gitnexus', files);
+    if (process.env.JAVA_CONFORMANCE === 'true') {
+      supplementJavaCoverage(files, process.argv[4], process.argv[5]);
+    }
+  }
   if (process.env.WEB === 'true') await readReport(process.argv[3], 'gitnexus-web', files);
   let changed = 0;
   let covered = 0;
