@@ -1211,3 +1211,95 @@ describe.each(['js', 'ts'])('private class members in a .%s file (#1646)', (ext)
     });
   }
 });
+
+// ---------------------------------------------------------------------------
+// JSDoc @extends / @augments / @implements inheritance (#1646)
+// ---------------------------------------------------------------------------
+
+describe('JavaScript JSDoc @extends and @implements inheritance (#1646)', () => {
+  const result = useFixture('jsdoc-heritage', {
+    'contracts.ts': `
+export interface Printable {
+  render(): string;
+}
+export interface Serializable {
+  serialize(): string;
+}
+`,
+    'base.js': `
+export class BaseService {
+  ping() {
+    return 'pong';
+  }
+  dispose() {
+    return true;
+  }
+}
+`,
+    'service.js': `
+import { BaseService } from './base.js';
+
+/**
+ * @extends {BaseService}
+ * @implements {import('./contracts').Printable}
+ */
+export class AnnotatedChild {
+  run() {
+    return this.ping();
+  }
+  dispose() {
+    return false;
+  }
+}
+`,
+    'impl.js': `
+import { Printable, Serializable } from './contracts.js';
+import { BaseService } from './base.js';
+
+/**
+ * @augments BaseService
+ * @implements {Printable}
+ * @implements Serializable
+ */
+export class MultiImpl {
+  render() {
+    return 'ok';
+  }
+  serialize() {
+    return '{}';
+  }
+}
+
+/** @extends {BaseService | MultiImpl} */
+export class AmbiguousUnionChild {}
+
+/** @param {MultiImpl} svc */
+export function invoke(svc) {
+  return svc.ping();
+}
+`,
+  });
+
+  it('emits EXTENDS edges from JSDoc @extends and @augments and suppresses unions', () => {
+    const extendsEdges = edgeSet(getRelationships(result(), 'EXTENDS'));
+    expect(extendsEdges).toEqual(['AnnotatedChild → BaseService', 'MultiImpl → BaseService']);
+    expect(extendsEdges.some((e) => e.startsWith('AmbiguousUnionChild'))).toBe(false);
+  });
+
+  it('emits IMPLEMENTS edges from JSDoc @implements against imported TS interfaces', () => {
+    const implementsEdges = edgeSet(getRelationships(result(), 'IMPLEMENTS'));
+    expect(implementsEdges).toEqual(['MultiImpl → Printable', 'MultiImpl → Serializable']);
+  });
+
+  it('feeds buildMro for inherited calls, METHOD_OVERRIDES, and METHOD_IMPLEMENTS', () => {
+    const calls = edgeSet(getRelationships(result(), 'CALLS'));
+    expect(calls).toContain('run → ping');
+    expect(calls).toContain('invoke → ping');
+
+    const overrides = edgeSet(getRelationships(result(), 'METHOD_OVERRIDES'));
+    expect(overrides).toEqual(['AnnotatedChild → dispose']);
+
+    const methodImpls = edgeSet(getRelationships(result(), 'METHOD_IMPLEMENTS'));
+    expect(methodImpls).toEqual(['render → render', 'serialize → serialize']);
+  });
+});
