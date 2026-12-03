@@ -5290,3 +5290,372 @@ class Config:
     ]);
   });
 });
+
+// ---------------------------------------------------------------------------
+// PEP 673 `-> Self`: the result of a method annotated `Self` is typed as the
+// class the method is defined in, so calls on it get a CALLS edge.
+// ---------------------------------------------------------------------------
+
+describe('Python `-> Self` return annotations', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'python-self-return-type'), () => {});
+  }, 60000);
+
+  const buildCallers = (): string[] =>
+    getRelationships(result, 'CALLS')
+      .filter((c) => c.sourceFilePath === 'app.py' && c.target === 'build')
+      .map((c) => `${c.source}->${c.rel.targetId}`)
+      .sort();
+
+  it('types the result of `Self`, `typing.Self`, quoted `"Self"`, classmethod and chained calls', () => {
+    expect(buildCallers()).toEqual([
+      'use_chain->Method:builder.py:Builder.build#0',
+      'use_classmethod->Method:builder.py:Builder.build#0',
+      'use_instance->Method:builder.py:Builder.build#0',
+      'use_qualified->Method:builder.py:Builder.build#0',
+      'use_quoted->Method:builder.py:Builder.build#0',
+    ]);
+  });
+
+  it('does not bind `Self` outside a class', () => {
+    expect(buildCallers().some((edge) => edge.startsWith('use_outside_class->'))).toBe(false);
+  });
+});
+
+// `Self` is PEP 673's only when it is typing's (or typing_extensions'): a
+// project class named `Self` keeps its own identity. And it is relative to the
+// receiver: a subclass instance calling an inherited `-> Self` method stays
+// that subclass.
+describe('Python `-> Self` provenance and receiver-relative results', () => {
+  let repoDir: string;
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-python-self-provenance-'));
+    writeFixtureRepo(repoDir, {
+      'collision.py': `class Self:
+    def done(self) -> bool:
+        return True
+
+
+class Factory:
+    def make(self) -> Self:
+        return Self()
+
+    def done(self) -> bool:
+        return False
+
+
+def use_collision():
+    Factory().make().done()
+`,
+      'shapes.py': `class Self:
+    def done(self) -> bool:
+        return True
+`,
+      'shadow.py': `from shapes import Self
+
+
+class Maker:
+    def make(self) -> Self:
+        return Self()
+
+    def done(self) -> bool:
+        return False
+
+
+def use_shadowed():
+    Maker().make().done()
+`,
+      'aliased.py': `import typing as t
+from typing import Self as S
+
+
+class Base:
+    def copy(self) -> t.Self:
+        return self
+
+    def clone(self) -> S:
+        return self
+
+    def marker(self) -> bool:
+        return True
+
+
+class Child(Base):
+    def marker(self) -> bool:
+        return False
+
+
+def use_aliased_module():
+    Child().copy().marker()
+
+
+def use_aliased_name():
+    Child().clone().marker()
+`,
+      'aliased_control.py': `import shapes as t
+
+
+class Factory:
+    def make(self) -> t.Self:
+        return t.Self()
+
+    def done(self) -> bool:
+        return False
+
+
+def use_aliased_control():
+    Factory().make().done()
+`,
+      'self_rebound.py': `from typing import Self
+
+
+class Other:
+    def marker(self) -> bool:
+        return True
+
+
+class Base:
+    def copy(self) -> Self:
+        return self
+
+    def marker(self) -> bool:
+        return True
+
+
+class Child(Base):
+    def marker(self) -> bool:
+        return False
+
+
+def use_eager_rebound():
+    Child().copy().marker()
+
+
+Self = Other
+`,
+      'inherit.py': `from typing import Self
+
+
+class Base:
+    def copy(self) -> Self:
+        return self
+
+    def marker(self) -> bool:
+        return True
+
+
+class Child(Base):
+    def marker(self) -> bool:
+        return False
+
+    def child_only(self) -> bool:
+        return True
+
+
+def use_inherited():
+    Child().copy().marker()
+    Child().copy().child_only()
+
+
+def use_inherited_assigned():
+    copied = Child().copy()
+    copied.marker()
+
+
+def use_base():
+    Base().copy().marker()
+`,
+      'spaced.py': `import typing
+import typing as t
+
+
+class Base:
+    def copy(self) -> typing . Self:
+        return self
+
+    def clone(self) -> t .Self:
+        return self
+
+    def marker(self) -> bool:
+        return True
+
+
+class Child(Base):
+    def marker(self) -> bool:
+        return False
+
+
+def use_spaced_module():
+    Child().copy().marker()
+
+
+def use_spaced_alias():
+    Child().clone().marker()
+`,
+      'spaced_control.py': `import shapes as t
+
+
+class Factory:
+    def make(self) -> t . Self:
+        return t.Self()
+
+    def done(self) -> bool:
+        return False
+
+
+def use_spaced_control():
+    Factory().make().done()
+`,
+      'nested.py': `from typing import Self
+
+
+class Other:
+    def marker(self) -> bool:
+        return True
+
+
+def rebinds():
+    class RBase:
+        def copy(self) -> Self:
+            return self
+
+        def marker(self) -> bool:
+            return True
+
+    class RChild(RBase):
+        def marker(self) -> bool:
+            return False
+
+    def use_nested_rebound():
+        RChild().copy().marker()
+
+    Self = Other
+    return use_nested_rebound
+
+
+def keeps():
+    class KBase:
+        def copy(self) -> Self:
+            return self
+
+        def marker(self) -> bool:
+            return True
+
+    class KChild(KBase):
+        def marker(self) -> bool:
+            return False
+
+    def use_nested():
+        KChild().copy().marker()
+
+    return use_nested
+`,
+    });
+    result = await runPipelineFromRepo(repoDir, () => {});
+  }, 60000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  const callsFrom = (source: string): string[] =>
+    [
+      ...new Set(
+        getRelationships(result, 'CALLS')
+          .filter((c) => c.source === source && c.rel.targetId.startsWith('Method:'))
+          .map((c) => c.rel.targetId),
+      ),
+    ].sort();
+
+  it('keeps a project class named `Self` declared in the same module', () => {
+    expect(callsFrom('use_collision')).toEqual([
+      'Method:collision.py:Factory.make#0',
+      'Method:collision.py:Self.done#0',
+    ]);
+  });
+
+  it('keeps a project class named `Self` imported over the typing name', () => {
+    expect(callsFrom('use_shadowed')).toEqual([
+      'Method:shadow.py:Maker.make#0',
+      'Method:shapes.py:Self.done#0',
+    ]);
+  });
+
+  it('types an inherited `-> Self` call as the subclass receiver', () => {
+    expect(callsFrom('use_inherited')).toEqual([
+      'Method:inherit.py:Base.copy#0',
+      'Method:inherit.py:Child.child_only#0',
+      'Method:inherit.py:Child.marker#0',
+    ]);
+    expect(callsFrom('use_inherited_assigned')).toEqual([
+      'Method:inherit.py:Base.copy#0',
+      'Method:inherit.py:Child.marker#0',
+    ]);
+  });
+
+  it('still types the declaring class when it is the receiver', () => {
+    expect(callsFrom('use_base')).toEqual([
+      'Method:inherit.py:Base.copy#0',
+      'Method:inherit.py:Base.marker#0',
+    ]);
+  });
+
+  it('types an aliased typing `Self` as the subclass receiver', () => {
+    expect(callsFrom('use_aliased_module')).toEqual([
+      'Method:aliased.py:Base.copy#0',
+      'Method:aliased.py:Child.marker#0',
+    ]);
+    expect(callsFrom('use_aliased_name')).toEqual([
+      'Method:aliased.py:Base.clone#0',
+      'Method:aliased.py:Child.marker#0',
+    ]);
+  });
+
+  it('reads an eager `-> Self` at the def, before a later module-level `Self = Other`', () => {
+    expect(callsFrom('use_eager_rebound')).toEqual([
+      'Method:self_rebound.py:Base.copy#0',
+      'Method:self_rebound.py:Child.marker#0',
+    ]);
+  });
+
+  it('keeps `t.Self` from a project module aliased `t` as that class', () => {
+    expect(callsFrom('use_aliased_control')).toEqual([
+      'Method:aliased_control.py:Factory.make#0',
+      'Method:shapes.py:Self.done#0',
+    ]);
+  });
+
+  it('types a typing `Self` with white space around the dot as the subclass receiver', () => {
+    expect(callsFrom('use_spaced_module')).toEqual([
+      'Method:spaced.py:Base.copy#0',
+      'Method:spaced.py:Child.marker#0',
+    ]);
+    expect(callsFrom('use_spaced_alias')).toEqual([
+      'Method:spaced.py:Base.clone#0',
+      'Method:spaced.py:Child.marker#0',
+    ]);
+  });
+
+  it('does not take a spaced `t . Self` from a project module aliased `t` for typing', () => {
+    const calls = callsFrom('use_spaced_control');
+    expect(calls).toContain('Method:spaced_control.py:Factory.make#0');
+    expect(calls).not.toContain('Method:spaced_control.py:Factory.done#0');
+  });
+
+  // A function that binds `Self` anywhere makes it local: unbound at the nested
+  // class's `def` (NameError), so the module's typing `Self` is not read.
+  it('does not read typing `Self` past a function that binds `Self` after a nested class', () => {
+    expect(callsFrom('use_nested_rebound')).toEqual(['Method:nested.py:RBase.copy#0']);
+  });
+
+  it('types `-> Self` in a class nested in a function that does not bind `Self`', () => {
+    expect(callsFrom('use_nested')).toEqual([
+      'Method:nested.py:KBase.copy#0',
+      'Method:nested.py:KChild.marker#0',
+    ]);
+  });
+});

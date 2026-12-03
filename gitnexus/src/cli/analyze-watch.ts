@@ -64,9 +64,14 @@ export function isRelevantWatchPath(filePath: string): boolean {
   );
 }
 
-function isIgnoreControlPath(filePath: string): boolean {
-  const normalized = posixWatchPath(filePath);
-  return normalized === '.gitignore' || normalized === '.gitnexusignore';
+function isGitIgnorePath(filePath: string): boolean {
+  return path.posix.basename(posixWatchPath(filePath)) === '.gitignore';
+}
+
+function isIgnoreControlPath(filePath: string, noGitignore: boolean): boolean {
+  return (
+    posixWatchPath(filePath) === '.gitnexusignore' || (!noGitignore && isGitIgnorePath(filePath))
+  );
 }
 
 /**
@@ -318,18 +323,21 @@ export async function startWatchFileLoop(
   onWatcherError: (error: unknown) => void = (error) => onError(error, []),
   /** Absolute `GITNEXUS_RC` path; its edits, replacements and removal reload config. */
   externalConfigPath?: string,
+  /** Use the same Git ignore policy for filtering paths and reloading controls. */
+  noGitignore = Boolean(process.env.GITNEXUS_NO_GITIGNORE),
 ): Promise<WatchFileLoop> {
   const watch = await loadWatch();
-  let ignorePath = await createWatchIgnorePredicate(repoPath);
+  const isIgnoreControl = (filePath: string) => isIgnoreControlPath(filePath, noGitignore);
+  let ignorePath = await createWatchIgnorePredicate(repoPath, { noGitignore });
   let ignoreControlValid = true;
   let rearmPending = false;
   let closed = false;
   const queue = new WatchRefreshQueue(
     async (paths) => {
-      if (paths.some(isIgnoreControlPath) || !ignoreControlValid) {
+      if (paths.some(isIgnoreControl) || !ignoreControlValid) {
         const retryingInvalidControls = !ignoreControlValid;
         try {
-          ignorePath = await createWatchIgnorePredicate(repoPath);
+          ignorePath = await createWatchIgnorePredicate(repoPath, { noGitignore });
           ignoreControlValid = true;
           rearmPending = true;
         } catch (error) {
@@ -359,7 +367,7 @@ export async function startWatchFileLoop(
       maxWaitMs: Math.max(2_000, debounceMs * 10),
       maxPendingPaths: 1_000,
       holdEventsUntilInitialRefresh: true,
-      isPriorityPath: (filePath) => isIgnoreControlPath(filePath) || isConfigControlPath(filePath),
+      isPriorityPath: (filePath) => isIgnoreControl(filePath) || isConfigControlPath(filePath),
     },
   );
 
@@ -372,10 +380,15 @@ export async function startWatchFileLoop(
       ignored: (candidate, stats) => {
         const relative = repoRelativeWatchPath(repoPath, candidate);
         if (relative !== null && isAnalyzerOwnedWatchPath(relative)) return true;
-        if (relative !== null && (isIgnoreControlPath(relative) || isConfigControlPath(relative))) {
+        if (relative !== null && isGitIgnorePath(relative)) return noGitignore;
+        if (relative !== null && (isIgnoreControl(relative) || isConfigControlPath(relative))) {
           return false;
         }
-        return ignorePath(candidate, stats?.isDirectory() ?? false);
+        // Chokidar may ask before lstat. A directory-only rule or negation
+        // must not prematurely prune the other interpretation of the path.
+        return stats
+          ? ignorePath(candidate, stats.isDirectory())
+          : ignorePath(candidate, false) && ignorePath(candidate, true);
       },
     });
     // Events from an instance being retired are kept: they overlap with the
