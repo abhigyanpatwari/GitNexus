@@ -1198,6 +1198,7 @@ export function runScopeResolution(
   }
   const filterWildcardNames = provider.filterWildcardNames;
   const moduleItemsNamed = provider.moduleItemsNamed;
+  const wildcardItems = provider.wildcardItems;
   const wildcardCollisionNamespaces = provider.wildcardCollisionNamespaces;
   const importWorkspace = { parsedFiles, allFilePaths, resolutionConfig };
   const diskScopeSetting = process.env.GITNEXUS_DISK_SCOPE_INDEX?.trim() || undefined;
@@ -1248,6 +1249,11 @@ export function runScopeResolution(
         moduleItemsNamed === undefined
           ? undefined
           : (targetModuleScope, name) => moduleItemsNamed(targetModuleScope, name, parsedFiles),
+      wildcardItems:
+        wildcardItems === undefined
+          ? undefined
+          : (parsedImport, targetFile, importingFile) =>
+              wildcardItems(parsedImport, targetFile, importingFile, parsedFiles),
       namedImportsBindTopLevelOnly: provider.namedImportsBindTopLevelOnly === true,
       wildcardReexportExcludedNames: provider.wildcardReexportExcludedNames,
     },

@@ -219,6 +219,20 @@ export interface FinalizeHooks {
   ) => readonly SymbolDefinition[];
 
   /**
+   * The declarations a wildcard import binds, by name, when it names a module
+   * declared inside `targetFile` rather than the file's own module (Rust's
+   * `use inner::*` of an inline `mod inner { … }`). Each name is then admitted
+   * per namespace and visibility like any wildcard's, without the file's other
+   * items or re-exports. `undefined`: the file's module, as usual.
+   */
+  readonly wildcardItems?: (
+    parsedImport: ParsedImport,
+    targetFile: string,
+    importingFile: string,
+    workspaceIndex: WorkspaceIndex,
+  ) => ReadonlyMap<string, readonly SymbolDefinition[]> | undefined;
+
+  /**
    * Export names a wildcard re-export never carries into the re-exporting
    * module's closure, although the source module publishes them and a named
    * re-export may still forward them. ECMAScript: `export * from M` skips
@@ -642,6 +656,7 @@ export function finalize(input: FinalizeInput, hooks: FinalizeHooks): FinalizeOu
         // Produce one `wildcard-expanded` ImportEdge per exported name.
         const expanded = expandWildcard(
           edge,
+          d.source,
           byFilePath,
           hooks,
           input.workspaceIndex,
@@ -2366,6 +2381,7 @@ export function importNameFiltersAllow(
 
 function expandWildcard(
   edge: ImportEdge,
+  source: ParsedImport,
   byFilePath: Map<string, FinalizeFile>,
   hooks: FinalizeHooks,
   workspace: WorkspaceIndex,
@@ -2379,16 +2395,25 @@ function expandWildcard(
   const target = byFilePath.get(edge.targetFile);
   if (target === undefined) return [edge];
 
+  // A module nested in the target file binds its own items alone.
+  const nestedItems = hooks.wildcardItems?.(source, edge.targetFile, importingFile, workspace);
   const targetClosure =
-    hooks.filterWildcardNames === undefined
+    hooks.filterWildcardNames === undefined || nestedItems !== undefined
       ? undefined
       : getReexportClosures(edge.targetFile).get(edge.targetFile);
   const published =
-    hooks.filterWildcardNames?.(
-      edge.targetModuleScope,
-      [...new Set([...localExportsByName(target, false).keys(), ...(targetClosure?.keys() ?? [])])],
-      workspace,
-    ) ?? hooks.expandsWildcardTo(edge.targetModuleScope, workspace);
+    nestedItems !== undefined
+      ? [...nestedItems.keys()]
+      : (hooks.filterWildcardNames?.(
+          edge.targetModuleScope,
+          [
+            ...new Set([
+              ...localExportsByName(target, false).keys(),
+              ...(targetClosure?.keys() ?? []),
+            ]),
+          ],
+          workspace,
+        ) ?? hooks.expandsWildcardTo(edge.targetModuleScope, workspace));
   // The statement's own name filters decide which of the target's names THIS
   // import brings in. They are applied here, where the names of a wildcard are
   // produced, so every binding below is one the statement admits; the target's
@@ -2420,7 +2445,9 @@ function expandWildcard(
     // inline module's item) is not one, so the simple-name winner does not stand.
     const winner = itemsNamed === undefined ? localExports.get(name) : undefined;
     const entry = namespaceEntry(
-      namedDefs(target, name, itemsNamed, targetClosure, winner),
+      nestedItems === undefined
+        ? namedDefs(target, name, itemsNamed, targetClosure, winner)
+        : (nestedItems.get(name) ?? []).map((def) => ({ def, via: OWN_ITEM_VIA })),
       hooks.wildcardCollisionNamespaces,
       importingFile,
     );

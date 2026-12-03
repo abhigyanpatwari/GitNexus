@@ -10,6 +10,7 @@ import {
   resolveRustImportTarget,
   rustWildcardCollisionNamespaces,
   rustModuleItemsNamed,
+  rustWildcardItems,
   rustWildcardNames,
 } from './index.js';
 import { populateRustOwners } from './method-owners.js';
@@ -179,6 +180,8 @@ export const rustScopeResolver: ScopeResolver = {
   exclusiveWildcardReexports: true,
   wildcardCollisionNamespaces: rustWildcardCollisionNamespaces,
   moduleItemsNamed: rustModuleItemsNamed,
+  // A glob of an inline `mod` binds that module's own items, not its file's.
+  wildcardItems: rustWildcardItems,
 
   mergeBindings: (existing, incoming, scopeId) => rustMergeBindings(existing, incoming, scopeId),
 

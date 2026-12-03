@@ -27,6 +27,14 @@ interface ImportWorkspace {
   readonly moduleOf: (scopeId: string) => string;
   /** `#[macro_export]` macros by name: items of their crate root, not of their module. */
   readonly exportedMacros: ReadonlyMap<string, readonly SymbolDefinition[]>;
+  /** Globs resolved to an inline `mod` (`inlineGlobTarget`), by statement. */
+  readonly inlineGlobs: Map<ParsedImport, InlineGlob>;
+}
+
+/** An inline `mod` a glob names: its host file and the module's scope. */
+interface InlineGlob {
+  readonly file: string;
+  readonly scope: Scope;
 }
 
 interface ScopedReexport {
@@ -142,6 +150,7 @@ function workspaceFor(context: ImportResolutionContext): ImportWorkspace {
     filesByModuleScope: new Map(context.parsedFiles.map((file) => [file.moduleScope, file])),
     fileModuleItems,
     moduleOf: moduleAt,
+    inlineGlobs: new Map(),
   };
   importWorkspace.set(context.parsedFiles, workspace);
   return workspace;
@@ -304,6 +313,49 @@ export function rustModuleItemsNamed(
     ...defs.filter((def) => workspace.fileModuleItems.has(def.nodeId)),
     ...exportedMacrosOf(file.filePath, name, workspace, files),
   ];
+}
+
+/**
+ * What a glob of an inline `mod` binds (`FinalizeHooks.wildcardItems`): the
+ * module's own items. In the host file, an item private to the module
+ * (`self::inner`) is visible only inside it; for another file the shared
+ * visibility check (`rustWildcardCollisionNamespaces`) decides. `undefined` for
+ * a glob `resolveRustImportTarget` did not resolve to an inline module.
+ */
+export function rustWildcardItems(
+  parsedImport: ParsedImport,
+  targetFile: string,
+  importingFile: string,
+  parsedFiles: readonly ParsedFile[],
+): ReadonlyMap<string, readonly SymbolDefinition[]> | undefined {
+  const workspace = workspaceFor({ parsedFiles });
+  const inline = workspace.inlineGlobs.get(parsedImport);
+  if (inline?.file !== targetFile) return undefined;
+  const importer =
+    importingFile === targetFile
+      ? workspace.moduleOf(
+          parsedImport.declaredAtScope ?? workspace.files.get(importingFile)?.moduleScope ?? '',
+        )
+      : undefined;
+  const items = new Map<string, readonly SymbolDefinition[]>();
+  for (const [name, bindings] of inline.scope.bindings) {
+    const defs = bindings
+      .filter(
+        (binding) =>
+          binding.origin === 'local' &&
+          (importer === undefined || inRestriction(binding.def.restrictedVisibility, importer)),
+      )
+      .map((binding) => binding.def);
+    if (defs.length > 0) items.set(name, defs);
+  }
+  return items;
+}
+
+/** Is the inline module `module` (`a::b`) inside `restriction`, both read from one file's module? */
+function inRestriction(restriction: string | undefined, module: string): boolean {
+  if (!restriction?.startsWith('self::')) return true;
+  const reach = restriction.slice('self::'.length);
+  return module === reach || module.startsWith(`${reach}::`);
 }
 
 /** Named imports can use Cargo's exact root and #[path] topology. */
@@ -810,9 +862,16 @@ function layoutParent(
     return null;
   }
   const dir = at.dir.slice(0, Math.max(0, at.dir.lastIndexOf('/')));
+  return { file: moduleFileIn(dir, workspace, files), dir };
+}
+
+/** The file of the module whose child modules sit in `dir`, if it has one. */
+function moduleFileIn(dir: string, workspace: ImportWorkspace, files: ReadonlySet<string>) {
   const roots = layoutRootsIn(dir, workspace, files);
-  const candidates = [joinPath(dir, 'mod.rs'), ...roots, ...(dir === '' ? [] : [`${dir}.rs`])];
-  return { file: firstExisting(candidates, files), dir };
+  return firstExisting(
+    [joinPath(dir, 'mod.rs'), ...roots, ...(dir === '' ? [] : [`${dir}.rs`])],
+    files,
+  );
 }
 
 /**
@@ -831,11 +890,30 @@ function fileLayoutGlobTarget(
   allFilePaths: ReadonlySet<string>,
   context: ImportResolutionContext,
 ): { readonly target: string | null } | undefined {
-  const imported = context.parsedImport;
   const head = segments[0];
-  if (imported?.kind !== 'wildcard' || (head !== 'self' && head !== 'super' && head !== 'crate')) {
+  if (context.parsedImport?.kind !== 'wildcard' || !LAYOUT_PATH_HEADS.includes(head ?? '')) {
     return undefined;
   }
+  const location = layoutGlobLocation(segments, fromFile, allFilePaths, context);
+  return location === undefined
+    ? undefined
+    : { target: location?.module === '' ? location.file : null };
+}
+
+const LAYOUT_PATH_HEADS: readonly string[] = ['self', 'super', 'crate'];
+
+/**
+ * The module a `self`/`super`/`crate` glob path names by the file layout, as
+ * {@link fileLayoutGlobTarget} reads it, inline `mod` blocks included;
+ * `undefined` for a file outside the workspace.
+ */
+function layoutGlobLocation(
+  segments: readonly string[],
+  fromFile: string,
+  allFilePaths: ReadonlySet<string>,
+  context: ImportResolutionContext,
+): LayoutLocation | null | undefined {
+  const head = segments[0];
   const workspace = workspaceFor(context);
   const parsed = workspace.files.get(fromFile);
   if (parsed === undefined) return undefined;
@@ -851,9 +929,11 @@ function fileLayoutGlobTarget(
         ? layoutModuleOf(outsideSrc, workspace, allFilePaths)
         : { file: firstExisting(crateRoot, allFilePaths), dir: srcRoot };
   const inline =
-    head === 'crate' ? '' : workspace.moduleOf(imported.declaredAtScope ?? parsed.moduleScope);
+    head === 'crate'
+      ? ''
+      : workspace.moduleOf(context.parsedImport?.declaredAtScope ?? parsed.moduleScope);
   const path = head === 'super' ? segments : segments.slice(1);
-  return { target: walkLayout(start, path, inline, workspace, allFilePaths) };
+  return walkLayoutModule(start, path, inline, workspace, allFilePaths);
 }
 
 /** `file`'s own module: the file and the directory of its child modules. */
@@ -896,11 +976,7 @@ function layoutNamedTarget(
   return moduleHomonymTargets(target, parent, path.at(-1), context) ?? target;
 }
 
-/**
- * The file module `path` names from `start`, whose glob sits in the inline
- * `mod` blocks `inline` (`a::b`): `super` first leaves those blocks, then
- * steps up file modules. `null` where no file module answers.
- */
+/** The file module `path` names from `start` ({@link walkLayoutModule}); `null` if inline or none. */
 function walkLayout(
   start: LayoutModule,
   path: readonly string[],
@@ -908,6 +984,30 @@ function walkLayout(
   workspace: ImportWorkspace,
   files: ReadonlySet<string>,
 ): string | null {
+  const location = walkLayoutModule(start, path, inline, workspace, files);
+  return location?.module === '' ? location.file : null;
+}
+
+/** A module the layout walk reaches: its file and the inline `mod` blocks (`a::b`) in it. */
+interface LayoutLocation {
+  readonly file: string;
+  readonly module: string;
+}
+
+/**
+ * The module `path` names from `start`, whose glob sits in the inline `mod`
+ * blocks `inline` (`a::b`): `super` first leaves those blocks, then steps up
+ * file modules, a directory without a module file being a block of a file
+ * above (`src/host/inner/` is `mod inner { … }` in `src/host.rs`). A segment
+ * names a child file module, else an inline block. `null` where neither answers.
+ */
+function walkLayoutModule(
+  start: LayoutModule,
+  path: readonly string[],
+  inline: string,
+  workspace: ImportWorkspace,
+  files: ReadonlySet<string>,
+): LayoutLocation | null {
   const blocks = inline.split('::').filter(Boolean);
   let at: LayoutModule | null = start;
   let rest = path;
@@ -916,14 +1016,114 @@ function walkLayout(
     at = layoutParent(at, workspace, files);
     // `super` above a crate root does not exist.
     if (at === null) return null;
+    if (at.file === null) {
+      const owner = inlineOwner(at.dir, workspace, files);
+      if (owner === null) return null;
+      at = owner.at;
+      blocks.push(...owner.blocks);
+    }
   }
   for (const segment of rest) {
-    // Below an inline `mod` the target is inline too: no file scope to expand.
-    if (blocks.length > 0 || at.file === null) return null;
-    const dir = joinPath(at.dir, segment);
-    at = { file: firstExisting([`${dir}.rs`, joinPath(dir, 'mod.rs')], files), dir };
+    if (at.file === null) return null;
+    const dir = [at.dir, ...blocks, segment].filter(Boolean).join('/');
+    const file = firstExisting([`${dir}.rs`, joinPath(dir, 'mod.rs')], files);
+    if (
+      file === null &&
+      inlineModuleScope(workspace, at.file, [...blocks, segment]) !== undefined
+    ) {
+      blocks.push(segment);
+    } else {
+      at = { file, dir };
+      blocks.length = 0;
+    }
   }
-  return blocks.length > 0 ? null : at.file;
+  return at.file === null ? null : { file: at.file, module: blocks.join('::') };
+}
+
+/** The file and inline blocks a module directory without a module file stands for. */
+function inlineOwner(
+  dir: string,
+  workspace: ImportWorkspace,
+  files: ReadonlySet<string>,
+): { readonly at: LayoutModule; readonly blocks: readonly string[] } | null {
+  const blocks: string[] = [];
+  let parent = dir;
+  while (parent !== '') {
+    const slash = parent.lastIndexOf('/');
+    blocks.unshift(parent.slice(slash + 1));
+    parent = slash === -1 ? '' : parent.slice(0, slash);
+    const file = moduleFileIn(parent, workspace, files);
+    if (file === null) continue;
+    return inlineModuleScope(workspace, file, blocks) === undefined
+      ? null
+      : { at: { file, dir: parent }, blocks };
+  }
+  return null;
+}
+
+/** The scope of the inline `mod` blocks `module` of `file`, outside any fn body. */
+function inlineModuleScope(
+  workspace: ImportWorkspace,
+  file: string,
+  module: readonly string[],
+): Scope | undefined {
+  const path = module.join('::');
+  const isModuleItem = (scope: Scope): boolean => {
+    const parent = scope.parent === null ? undefined : workspace.scopes.get(scope.parent);
+    return parent?.kind === 'Module' || (parent?.kind === 'Namespace' && isModuleItem(parent));
+  };
+  return workspace.files
+    .get(file)
+    ?.scopes.find(
+      (scope) =>
+        scope.kind === 'Namespace' && workspace.moduleOf(scope.id) === path && isModuleItem(scope),
+    );
+}
+
+/**
+ * The inline `mod` a private or restricted glob names when it names no file
+ * module: `use inner::*`, `use self::inner::*`, `use super::*` from a file
+ * below `mod inner { … }`. Recorded for {@link rustWildcardItems}, which binds
+ * that module's own items. A `pub use` glob of one stays unresolved: the
+ * shared re-export closure is per file and would republish the whole file.
+ */
+function inlineGlobTarget(
+  targetRaw: string,
+  fromFile: string,
+  allFilePaths: ReadonlySet<string>,
+  config: unknown,
+  context: ImportResolutionContext,
+): InlineGlob | undefined {
+  const imported = context.parsedImport;
+  if (imported?.kind !== 'wildcard' || imported.reexportsName !== false) return undefined;
+  const workspace = workspaceFor(context);
+  const parsed = workspace.files.get(fromFile);
+  if (parsed === undefined) return undefined;
+  const segments = targetRaw.split('::').filter(Boolean);
+  let locations: readonly { readonly file: string; readonly module: string }[] | undefined;
+  if (rustUsesRelativeImportPaths(config, fromFile) === undefined) {
+    // A bare path names a module of the glob's own first, as the 2018 layout does.
+    const path = LAYOUT_PATH_HEADS.includes(segments[0] ?? '') ? segments : ['self', ...segments];
+    const location = layoutGlobLocation(path, fromFile, allFilePaths, context);
+    locations = location ? [location] : undefined;
+  } else {
+    locations = rustCargoImportedModules(
+      config,
+      fromFile,
+      segments,
+      workspace.moduleOf(imported.declaredAtScope ?? parsed.moduleScope),
+      targetRaw.startsWith('::'),
+    );
+  }
+  const [location, ...others] = (locations ?? []).filter(
+    (candidate) => candidate.module !== '' && allFilePaths.has(candidate.file),
+  );
+  if (location === undefined || others.length > 0) return undefined;
+  const scope = inlineModuleScope(workspace, location.file, location.module.split('::'));
+  if (scope === undefined) return undefined;
+  const inline = { file: location.file, scope };
+  workspace.inlineGlobs.set(imported, inline);
+  return inline;
 }
 
 /** A declared module is evidence; a similarly named file elsewhere is not. */
@@ -1028,9 +1228,15 @@ export function resolveRustImportTarget(
     context,
     visited,
   );
-  return context === undefined
-    ? target
-    : withRestrictedGlobs(target, fromFile, allFilePaths, resolutionConfig, context, visited);
+  if (context === undefined) return target;
+  const inline =
+    target === null
+      ? inlineGlobTarget(targetRaw, fromFile, allFilePaths, resolutionConfig, context)
+      : undefined;
+  return (
+    inline?.file ??
+    withRestrictedGlobs(target, fromFile, allFilePaths, resolutionConfig, context, visited)
+  );
 }
 
 function resolveRustImportTargetOnce(

@@ -1112,6 +1112,18 @@ export interface ScopeResolver {
   ) => readonly SymbolDefinition[];
 
   /**
+   * The declarations a wildcard import binds when it names a module declared
+   * inside `targetFile`, not the file's own module (Rust's glob of an inline
+   * `mod`). Forwarded to `FinalizeHooks.wildcardItems`.
+   */
+  readonly wildcardItems?: (
+    parsedImport: ParsedImport,
+    targetFile: string,
+    importingFile: string,
+    parsedFiles: readonly ParsedFile[],
+  ) => ReadonlyMap<string, readonly SymbolDefinition[]> | undefined;
+
+  /**
    * A named import or named re-export can only bind to a MODULE-LEVEL
    * declaration of the target file — ECMAScript semantics, where
    * `import { x }` never reaches a class member. Opt-in: languages that bind

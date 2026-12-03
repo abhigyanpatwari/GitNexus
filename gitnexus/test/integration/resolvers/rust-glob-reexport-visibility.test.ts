@@ -720,6 +720,56 @@ pub fn u() -> &'static str { "user::u" }
 `,
 };
 
+const GLI: Files = {
+  'Cargo.toml': `[package]
+name = "lc_inline"
+version = "0.1.0"
+edition = "2021"
+`,
+  'src/decoy.rs': `pub fn pick() -> &'static str { "decoy::pick" }
+pub fn hidden() -> &'static str { "decoy::hidden" }
+`,
+  'src/host_a.rs': `mod one {
+    pub fn pick() -> &'static str { "host_a::one::pick" }
+    #[allow(dead_code)]
+    fn hidden() -> &'static str { "host_a::one::hidden" }
+    pub mod deeper {
+        use super::*;
+        pub fn via_deeper() -> &'static str { hidden() }
+    }
+}
+mod two {
+    pub fn pick() -> &'static str { "host_a::two::pick" }
+}
+mod sib {
+    use super::two::*;
+    pub fn via_sibling() -> &'static str { pick() }
+}
+use one::*;
+pub use deeper::via_deeper;
+pub use sib::via_sibling;
+pub fn via_bare() -> &'static str { pick() }
+`,
+  'src/host_b.rs': `#[allow(dead_code)]
+mod one {
+    pub fn pick() -> &'static str { "host_b::one::pick" }
+}
+mod two {
+    pub fn pick() -> &'static str { "host_b::two::pick" }
+}
+use self::two::*;
+pub fn via_self() -> &'static str { pick() }
+`,
+  'src/main.rs': `mod decoy;
+mod host_a;
+mod host_b;
+fn main() {
+    let r = [host_a::via_bare(), host_a::via_sibling(), host_a::via_deeper(), host_b::via_self(), decoy::pick(), decoy::hidden()];
+    println!("{:?}", r);
+}
+`,
+};
+
 // A1: `pub(crate) use crate::source::*` republishes source's items to the whole
 // crate. rustc: via_glob and via_named both print "source::f".
 describe.each(MODES)('Rust pub(crate) glob barrel (#4391) %s', (_label, withCargo) => {
@@ -797,7 +847,8 @@ describe.each(MODES)('Rust re-export beside an inline homonym (#4391) %s', (_lab
 });
 
 // A4/B1: an inline module's private item is not visible to its parent or its
-// siblings. rustc: parent_hidden and from_sibling print "visible::hidden".
+// siblings, but is to its file child's `use super::*`. rustc: parent_hidden and
+// from_sibling print "visible::hidden", from_file_child "host::inner::hidden".
 describe.each(MODES)('Rust private item of an inline module (#4391) %s', (_label, withCargo) => {
   const result = useFixture('rust-inline-private', inMode(G4, withCargo));
 
@@ -806,6 +857,7 @@ describe.each(MODES)('Rust private item of an inline module (#4391) %s', (_label
     ['from_sibling', 'src/host.rs:from_sibling -> src/visible.rs:hidden'],
     ['from_parent', 'src/host.rs:from_parent -> src/host.rs:shown'],
     ['sib_shown', 'src/host.rs:sib_shown -> src/host.rs:shown'],
+    ['kid_call', 'src/host/inner/kid.rs:kid_call -> src/host.rs:hidden'],
   ])('%s binds what rustc binds', (source, row) => {
     expect(callsFrom(result(), source)).toEqual([row]);
   });
@@ -881,6 +933,29 @@ describe.each(MODES)('Rust build script crate root (#4391) %s', (_label, withCar
     ['via_super', 'helper.rs:via_super -> buildutil.rs:make'],
   ])('%s calls the build script module', (source, row) => {
     expect(callsFrom(result(), source).filter((r) => r.endsWith(':make'))).toEqual([row]);
+  });
+});
+
+// A glob of an inline `mod` binds that module's own items, the private ones only
+// inside it. rustc: ["host_a::one::pick", "host_a::two::pick",
+// "host_a::one::hidden", "host_b::two::pick", "decoy::pick", "decoy::hidden"].
+describe.each(MODES)('Rust glob of an inline module (#4391) %s', (_label, withCargo) => {
+  const result = useFixture('rust-inline-glob', inMode(GLI, withCargo));
+
+  it.each([
+    ['via_bare', 'src/host_a.rs:via_bare -> src/host_a.rs:pick', 'host_a::one::pick'],
+    ['via_sibling', 'src/host_a.rs:via_sibling -> src/host_a.rs:pick', 'host_a::two::pick'],
+    ['via_deeper', 'src/host_a.rs:via_deeper -> src/host_a.rs:hidden', 'host_a::one::hidden'],
+    ['via_self', 'src/host_b.rs:via_self -> src/host_b.rs:pick', 'host_b::two::pick'],
+  ])('%s binds %s', (source, row, item) => {
+    expect(callsFrom(result(), source)).toEqual([row]);
+    // Two inline modules of one host declare `pick`: the edge names rustc's.
+    const file = row.slice(row.indexOf(' -> ') + 4, row.lastIndexOf(':'));
+    const line = (GLI[file] ?? '').split('\n').findIndex((text) => text.includes(`"${item}"`));
+    const targets = getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === source)
+      .map((c) => result().graph.getNode(c.rel.targetId)?.properties.startLine);
+    expect(targets).toEqual([line]);
   });
 });
 

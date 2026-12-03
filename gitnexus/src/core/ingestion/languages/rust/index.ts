@@ -21,6 +21,7 @@ export {
 export {
   resolveRustImportTarget,
   rustModuleItemsNamed,
+  rustWildcardItems,
   rustWildcardNames,
   type RustResolveContext,
 } from './import-target.js';
