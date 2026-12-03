@@ -75,6 +75,37 @@ describe('findEnclosingClassInfo qualifiedClassName', () => {
     expect(named(null)).toBeUndefined();
   });
 
+  it.each([
+    ['CRLF', '\r\n'],
+    ['LF', '\n'],
+  ])('names the owner of a specialization split across lines on one line (%s, #4384)', (_, eol) => {
+    const source = (namespaced: boolean) =>
+      [
+        ...(namespaced ? ['namespace fmt {'] : []),
+        'template <typename Char, typename Duration>',
+        'struct formatter<std::chrono::time_point<std::chrono::system_clock, Duration>,',
+        '                 Char> : formatter<std::tm, Char> {',
+        '  void save();',
+        '};',
+        ...(namespaced ? ['}'] : []),
+      ].join(eol);
+    const owner = 'formatter<std::chrono::time_point<std::chrono::system_clock, Duration>, Char>';
+
+    const bare = memberInfo(cpp, parse(Cpp, source(false)), 'field_declaration');
+    expect(bare?.className).toBe(owner);
+    expect(memberOwnerName(bare)).toBe(owner);
+
+    const namespaced = memberInfo(cpp, parse(Cpp, source(true)), 'field_declaration');
+    expect(namespaced?.className).toBe(owner);
+    expect(memberOwnerName(namespaced)).toBe(`fmt.${owner}`);
+
+    // The owner ids already drop the whitespace through extractTemplateArguments.
+    for (const id of [bare?.classId, namespaced?.classId, namespaced?.qualifiedClassId]) {
+      expect(id).toMatch(/~std::chrono::time_point<std::chrono::system_clock,Duration>,Char$/);
+      expect(id).not.toMatch(/[\r\n]/);
+    }
+  });
+
   it('qualifies a member nested in a module', () => {
     const root = parse(Ruby, 'module N\n  class Box\n    def save; end\n  end\nend\n');
     expect(memberInfo(ruby, root, 'method')?.qualifiedClassName).toBe('N.Box');
@@ -111,6 +142,32 @@ describe('detachedMemberOwner', () => {
       ),
     ).toBeUndefined();
     expect(detachedMemberOwner({} as LanguageProvider, def)).toBeUndefined();
+  });
+
+  it.each([
+    ['CRLF', '\r\n'],
+    ['LF', '\n'],
+  ])('names an out-of-line owner written across lines on one line (%s, #4384)', (_, eol) => {
+    const root = parse(
+      Cpp,
+      [
+        'namespace N {',
+        'template <> struct Pair<int,',
+        '                        bool> { void save(); };',
+        '}',
+        'void N::Pair<int,',
+        '             bool>::save() { save(); }',
+      ].join(eol),
+    );
+    const def = last(root, 'function_definition');
+    const owner = 'N.Pair<int, bool>';
+    // The definition, its body and the in-class declaration share one owner,
+    // so the declaration and the definition stay one node.
+    expect(memberOwnerName(memberInfo(cpp, root, 'field_declaration'))).toBe(owner);
+    expect(detachedMemberOwner(cpp, def)).toBe(owner);
+    expect(memberInfo(cpp, root, 'call_expression')?.className).toBe(owner);
+    // The class lookup still matches the owner as written.
+    expect(findClassNodeByQualifiedName(def, cpp)?.startPosition.row).toBe(1);
   });
 });
 
