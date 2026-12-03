@@ -495,6 +495,14 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
     expect(edges('ACCESSES', 'App/Inferred.swift')).toEqual(['state@Drop/Runner.swift']);
   });
 
+  it('keeps a result-builder method in an extension, called unnamed in a builder body', () => {
+    // swiftc: `Sum extension.buildOptional` in Sum+Optional.swift.
+    expect(importTargets(result()).get('App/BuilderUse.swift')).toEqual([
+      'Drop/Sum+Optional.swift',
+      'Drop/Sum.swift',
+    ]);
+  });
+
   it('keeps a type-body member reached through a member chain on a type the importer never spells', () => {
     expect(importTargets(result()).get('App/MemberChain.swift')).toEqual([
       'Drop/Holder.swift',

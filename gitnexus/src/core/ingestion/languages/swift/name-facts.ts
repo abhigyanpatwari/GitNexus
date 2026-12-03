@@ -1091,6 +1091,20 @@ function collectExtensionMember(
   }
 }
 
+/** Extension methods the compiler calls without their name being written. */
+const CALLED_UNNAMED: ReadonlySet<string> = new Set([
+  'callAsFunction',
+  'buildBlock',
+  'buildPartialBlock',
+  'buildExpression',
+  'buildOptional',
+  'buildEither',
+  'buildArray',
+  'buildLimitedAvailability',
+  'buildFinalResult',
+  'buildIf',
+]);
+
 /** A function of an extension body; true when it is used through a value of
  *  the extended type without writing its name. */
 function collectExtensionFunction(
@@ -1103,8 +1117,9 @@ function collectExtensionFunction(
   if (name?.type === 'simple_identifier') {
     facts.ext.add(identifierText(name.text));
     recordParams(facts, identifierText(name.text), member);
-    // `t()` calls it through a value of T without writing its name.
-    return identifierText(name.text) === 'callAsFunction';
+    // `t()` calls it through a value of T without writing its name, and a
+    // `@T` body calls a result builder's `build*` methods unnamed.
+    return CALLED_UNNAMED.has(identifierText(name.text));
   }
   const op = customOperatorOf(name);
   if (op !== undefined) {

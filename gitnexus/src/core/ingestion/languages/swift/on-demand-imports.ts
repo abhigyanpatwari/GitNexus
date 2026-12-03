@@ -69,7 +69,8 @@
  *   - the superclass of a reached class, through chains of them
  *     (`Sub().configure()` reaches `Base`, whose member it calls);
  *   - an extension that adds a conformance, an initializer, a subscript,
- *     `callAsFunction` or a standard-operator overload (or nothing), by
+ *     `callAsFunction`, a result builder's `build*` method or a
+ *     standard-operator overload (or nothing), by
  *     spelling the extended type, or by having a value of it from the
  *     declared result of a reached top-level function or variable
  *     (`label()[0]` with `label() -> String`);
@@ -134,9 +135,8 @@
  *     or a literal-protocol chain that runs through another import's files;
  *   - an extension subscript without a label, used through a value whose type
  *     the importer never writes and no reached function or variable declares;
- *   - names the compiler synthesizes or calls on the importer's behalf: `$x`
- *     and `_x` of a wrapped global, peers of attached macros, result-builder
- *     `build*` statics in an extension;
+ *   - peers of attached macros, which the compiler synthesizes on the
+ *     importer's behalf;
  *   - a type reached through an alias declared in the importer's own module
  *     rather than in an imported one (the alias's file keeps its own edge to
  *     the type, and shares a module with the importer), in a file whose

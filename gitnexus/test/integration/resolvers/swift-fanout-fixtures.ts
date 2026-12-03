@@ -160,6 +160,14 @@ export const DROPS_FIXTURE: Record<string, string> = {
   // spells (swiftc references `Holder.runner` and `Runner.state`).
   'Drop/Holder.swift':
     'public struct Holder {\n    public var runner = Runner()\n    public init() {}\n}\n',
+  // A result builder whose `buildOptional` is in an extension: swiftc calls
+  // it for an `if` without `else` in a `@Sum` body, unnamed.
+  'Drop/Sum.swift':
+    '@resultBuilder\npublic struct Sum {\n    public static func buildBlock(_ parts: Int...) -> Int { parts.reduce(0, +) }\n}\n',
+  'Drop/Sum+Optional.swift':
+    'extension Sum {\n    public static func buildOptional(_ part: Int?) -> Int { part ?? 0 }\n}\n',
+  'App/BuilderUse.swift':
+    'import Drop\n\n@Sum func total(_ flag: Bool) -> Int {\n    1\n    if flag { 2 }\n}\n',
   'App/MemberChain.swift':
     'import Drop\n\nfunc use(_ h: Holder) -> Int {\n    let n = h.runner.state\n    return n + n\n}\n',
   'Drop/Label.swift': 'public func label() -> String { "" }\n',
