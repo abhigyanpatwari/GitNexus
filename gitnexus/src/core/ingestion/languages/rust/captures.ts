@@ -41,8 +41,8 @@ const NON_ITEM_DECLARATION_TAGS: ReadonlySet<string> = new Set([
  * The module item a declaration match anchors, with the module its visibility
  * restricts it to (`SymbolDefinition.restrictedVisibility`), relative to the
  * file's module: a glob in a module outside that one does not import it.
- * Null for an unrestricted item (`pub`, `pub(crate)`) and for a declaration
- * that is no module item (a method, a fn in a body).
+ * Null for an unrestricted item (`pub`) and for a declaration that is no
+ * module item (a method, a fn in a body).
  */
 function rustRestrictedItem(
   nodeMap: Readonly<Record<string, SyntaxNode>>,
@@ -72,15 +72,15 @@ function rustInlineModulePath(node: SyntaxNode): readonly string[] | null {
 const rustModuleName = (segment: string): string => segment.replace(/^r#/, '');
 
 /**
- * `self`, `self::m…`, `super…` or `crate::…`: the module an item's visibility
- * reaches, relative to its file's module. Null where it reaches the crate.
+ * `self`, `self::m…`, `super…`, `crate` or `crate::…`: the module an item's
+ * visibility reaches, relative to its file's module. Null for `pub`.
  */
 function rustVisibilityRestriction(item: SyntaxNode, inline: readonly string[]): string | null {
   const modifier = item.namedChildren.find((child) => child.type === 'visibility_modifier');
   const written = modifier?.text.replaceAll(/\s+/g, '');
   if (written === undefined || written === 'pub(self)') return relativeModule(['self'], inline);
   if (written === 'pub(super)') return relativeModule(['super'], inline);
-  // `pub`, `pub(crate)`.
+  if (written === 'pub(crate)') return 'crate';
   if (!written.startsWith('pub(in')) return null;
   // 2015 reads a path without `crate`/`self`/`super` from the crate root (2018
   // rejects one), as it does a leading `::`.
@@ -91,8 +91,7 @@ function rustVisibilityRestriction(item: SyntaxNode, inline: readonly string[]):
     .map(rustModuleName);
   if (segments[0] === 'self' || segments[0] === 'super') return relativeModule(segments, inline);
   if (segments[0] !== 'crate') segments.unshift('crate');
-  // `pub(in crate)`.
-  return segments.length === 1 ? null : segments.join('::');
+  return segments.join('::');
 }
 
 /**

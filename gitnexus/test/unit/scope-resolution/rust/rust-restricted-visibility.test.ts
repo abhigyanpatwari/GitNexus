@@ -52,7 +52,8 @@ describe('Rust restricted visibility', () => {
   it.each([
     ['private', 'self'],
     ['public', undefined],
-    ['crate_wide', undefined],
+    // `pub(crate)` stops at its crate: a glob in another crate skips it.
+    ['crate_wide', 'crate'],
     ['own', 'self'],
     ['parent', 'super'],
     ['grandparent', 'super::super'],

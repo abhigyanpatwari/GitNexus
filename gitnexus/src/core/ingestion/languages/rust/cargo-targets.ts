@@ -374,6 +374,14 @@ function cargoRootImports(
   return result;
 }
 
+/** The Cargo target roots whose crates hold `file`; undefined without that proof. */
+export function rustCargoTargetRoots(
+  config: unknown,
+  file: string,
+): ReadonlySet<string> | undefined {
+  return config instanceof RustCargoTargets ? config.targetsByFile.get(file) : undefined;
+}
+
 /** Undefined means no complete membership proof; never interpret it as disjoint. */
 export function rustFilesShareCargoTarget(
   config: unknown,

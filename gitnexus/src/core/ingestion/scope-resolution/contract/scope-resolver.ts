@@ -346,6 +346,14 @@ export interface ImportResolutionContext {
   readonly parsedImport?: ParsedImport;
 }
 
+/** What `resolveImportTarget` resolves against: the workspace's files, their
+ *  paths, and the opaque value `loadResolutionConfig` returned. */
+export interface ImportResolutionWorkspace {
+  readonly parsedFiles: readonly ParsedFile[];
+  readonly allFilePaths: ReadonlySet<string>;
+  readonly resolutionConfig: unknown;
+}
+
 /** Re-exported for ScopeResolver consumers — same shape as
  *  `RegistryProviders.constraintCompatibility`'s third parameter. */
 export type { ConstraintContext } from 'gitnexus-shared';
@@ -1082,12 +1090,14 @@ export interface ScopeResolver {
    * namespace (Rust's types, values and macros), and a declaration the
    * importer cannot see (`[]`) is not brought in by a wildcard, so it takes no
    * part. Omitted, every declaration is visible and shares one namespace.
-   * Forwarded to
+   * `workspace` is what `resolveImportTarget` sees, so visibility can be judged
+   * by the same module and crate layout. Forwarded to
    * `FinalizeHooks.wildcardCollisionNamespaces`.
    */
   readonly wildcardCollisionNamespaces?: (
     def: SymbolDefinition,
     importingFile: string,
+    workspace: ImportResolutionWorkspace,
   ) => readonly string[];
 
   /**

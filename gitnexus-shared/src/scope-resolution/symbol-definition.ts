@@ -137,8 +137,8 @@ export interface SymbolDefinition {
    *  that is narrower than everywhere its module is reachable: a path in the
    *  language's own spelling, relative to the declaring FILE's module unless
    *  absolute. Rust: `self` for a private item, `super` for `pub(super)`,
-   *  `self::m` for a private item of an inline `mod m`, `crate::a` for
-   *  `pub(in crate::a)`. Absent says nothing. */
+   *  `self::m` for a private item of an inline `mod m`, `crate` for
+   *  `pub(crate)`, `crate::a` for `pub(in crate::a)`. Absent says nothing. */
   restrictedVisibility?: string;
   /**
    * Whether the producing language saw EXPORT EVIDENCE on this declaration —

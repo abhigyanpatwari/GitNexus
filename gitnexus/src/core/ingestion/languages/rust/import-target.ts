@@ -533,6 +533,28 @@ function isLayoutCrateRoot(file: string, workspace: ImportWorkspace, files: Read
   return !declared;
 }
 
+/**
+ * The crate root `file` belongs to by the file layout, for a file outside any
+ * `src/`: the nearest crate root in its directory or above (`[lib] path =
+ * "custom/lib.rs"`). Null where there is none.
+ */
+export function rustNearestLayoutCrateRoot(
+  file: string,
+  context: ImportResolutionContext,
+  files: ReadonlySet<string>,
+): string | null {
+  const workspace = workspaceFor(context);
+  let dir = file.replaceAll('\\', '/');
+  do {
+    dir = dir.slice(0, Math.max(0, dir.lastIndexOf('/')));
+    const root = [joinPath(dir, 'lib.rs'), joinPath(dir, 'main.rs')].find(
+      (candidate) => files.has(candidate) && isLayoutCrateRoot(candidate, workspace, files),
+    );
+    if (root !== undefined) return root;
+  } while (dir !== '');
+  return null;
+}
+
 /** Directory holding a file module's child modules (`a/b.rs` → `a/b`). */
 function childModuleDir(file: string, isCrateRoot: boolean): string {
   const slash = file.lastIndexOf('/');

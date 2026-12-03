@@ -141,6 +141,77 @@ pub fn via_raw() -> &'static str { pick() }
   'src/visible.rs': `pub fn pick() -> &'static str { "visible::pick" }
 `,
 };
+const G11: Files = {
+  'Cargo.toml': `[workspace]
+members = ["liba", "app"]
+resolver = "2"
+`,
+  'app/Cargo.toml': `[package]
+name = "app"
+version = "0.1.0"
+edition = "2021"
+
+[dependencies]
+liba = { path = "../liba" }
+`,
+  'liba/Cargo.toml': `[package]
+name = "liba"
+version = "0.1.0"
+edition = "2021"
+`,
+  'app/src/main.rs': `mod user;
+mod visible;
+fn main() {
+    println!("{}", user::u());
+    println!("{}", user::o());
+    println!("{}", liba::use_internal());
+}
+`,
+  'app/src/user.rs': `use crate::visible::*;
+use liba::m::*;
+pub fn u() -> &'static str { pick() }
+pub fn o() -> &'static str { open() }
+`,
+  'app/src/visible.rs': `pub fn pick() -> &'static str { "app::visible::pick" }
+`,
+  'liba/src/lib.rs': `pub mod m;
+pub fn use_internal() -> &'static str { m::pick() }
+`,
+  'liba/src/m.rs': `pub(crate) fn pick() -> &'static str { "liba::m::pick" }
+pub fn open() -> &'static str { "liba::m::open" }
+`,
+};
+const G12: Files = {
+  'Cargo.toml': `[package]
+name = "g12"
+version = "0.1.0"
+edition = "2021"
+
+[lib]
+path = "custom/lib.rs"
+`,
+  'custom/a.rs': `pub mod inner;
+pub mod kid;
+pub fn outside() -> &'static str { crate::visible::pick() }
+`,
+  'custom/a/inner.rs': `pub(in crate::a) fn pick() -> &'static str { "a::inner::pick" }
+`,
+  'custom/a/kid.rs': `use super::inner::*;
+pub fn from_kid() -> &'static str { pick() }
+`,
+  'custom/lib.rs': `pub mod a;
+pub mod visible;
+pub fn run() -> String {
+    let k = a::kid::from_kid();
+    let o = a::outside();
+    format!("{} {}", k, o)
+}
+`,
+  'custom/visible.rs': `pub fn pick() -> &'static str { "visible::pick" }
+`,
+  'src/main.rs': `fn main() { println!("{}", g12::run()); }
+`,
+};
 const G14: Files = {
   'Cargo.toml': `[package]
 name = "g14"
@@ -200,6 +271,32 @@ describe.each(MODES)('Rust raw identifier in a visibility path (#4391) %s', (_la
   it.each([
     ['via_raw', 'src/type/sib.rs:via_raw -> src/type/inner.rs:pick'],
     ['outside', 'src/type.rs:outside -> src/visible.rs:pick'],
+  ])('%s binds what rustc binds', (source, row) => {
+    expect(callsFrom(result(), source)).toEqual([row]);
+  });
+});
+
+// B8/C5: `pub(crate)` stops at its crate. rustc: u prints "app::visible::pick".
+describe.each(MODES)('Rust pub(crate) across crates (#4391) %s', (_label, withCargo) => {
+  const result = useFixture('rust-crate-visibility', inMode(G11, withCargo));
+
+  it.each([
+    ['u', 'app/src/user.rs:u -> app/src/visible.rs:pick'],
+    ['o', 'app/src/user.rs:o -> liba/src/m.rs:open'],
+    ['use_internal', 'liba/src/lib.rs:use_internal -> liba/src/m.rs:pick'],
+  ])('%s binds what rustc binds', (source, row) => {
+    expect(callsFrom(result(), source)).toEqual([row]);
+  });
+});
+
+// B10: a crate rooted at custom/lib.rs reads `crate::a` as custom/a.rs.
+// rustc: "a::inner::pick visible::pick".
+describe.each(MODES)('Rust crate rooted outside src/ (#4391) %s', (_label, withCargo) => {
+  const result = useFixture('rust-custom-root', inMode(G12, withCargo));
+
+  it.each([
+    ['from_kid', 'custom/a/kid.rs:from_kid -> custom/a/inner.rs:pick'],
+    ['outside', 'custom/a.rs:outside -> custom/visible.rs:pick'],
   ])('%s binds what rustc binds', (source, row) => {
     expect(callsFrom(result(), source)).toEqual([row]);
   });

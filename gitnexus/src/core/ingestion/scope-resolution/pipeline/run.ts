@@ -1197,6 +1197,8 @@ export function runScopeResolution(
   }
   const filterWildcardNames = provider.filterWildcardNames;
   const moduleItemsNamed = provider.moduleItemsNamed;
+  const wildcardCollisionNamespaces = provider.wildcardCollisionNamespaces;
+  const importWorkspace = { parsedFiles, allFilePaths, resolutionConfig };
   const diskScopeSetting = process.env.GITNEXUS_DISK_SCOPE_INDEX?.trim() || undefined;
   const scopeStorePath = input.scopeIndexStorePath?.trim() ? input.scopeIndexStorePath : undefined;
   const forceScopeSpill = parseTruthyEnv(diskScopeSetting);
@@ -1236,7 +1238,11 @@ export function runScopeResolution(
         provider.mergeBindings(existing, incoming, scopeId),
       mergeBindingsAreAssociative: provider.mergeBindingsAreAssociative,
       wildcardCollisionIsAmbiguous: provider.exclusiveWildcardReexports === true,
-      wildcardCollisionNamespaces: provider.wildcardCollisionNamespaces,
+      wildcardCollisionNamespaces:
+        wildcardCollisionNamespaces === undefined
+          ? undefined
+          : (def, importingFile) =>
+              wildcardCollisionNamespaces(def, importingFile, importWorkspace),
       moduleItemsNamed:
         moduleItemsNamed === undefined
           ? undefined

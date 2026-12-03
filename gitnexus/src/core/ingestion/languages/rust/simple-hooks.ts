@@ -7,6 +7,9 @@ import type {
   SymbolDefinition,
   TypeRef,
 } from 'gitnexus-shared';
+import type { ImportResolutionWorkspace } from '../../scope-resolution/contract/scope-resolver.js';
+import { rustCargoTargetRoots, rustFilesShareCargoTarget } from './cargo-targets.js';
+import { rustNearestLayoutCrateRoot } from './import-target.js';
 
 const RUST_TYPE_NAMESPACE: ReadonlySet<string> = new Set([
   'Namespace',
@@ -34,8 +37,9 @@ const INVISIBLE: readonly string[] = [];
 export function rustWildcardCollisionNamespaces(
   def: SymbolDefinition,
   importingFile: string,
+  workspace: ImportResolutionWorkspace,
 ): readonly string[] {
-  if (!rustVisibilityAdmits(def, importingFile)) return INVISIBLE;
+  if (!rustVisibilityAdmits(def, importingFile, workspace)) return INVISIBLE;
   if (def.type === 'Struct') return TYPE_AND_VALUE;
   if (RUST_TYPE_NAMESPACE.has(def.type)) return TYPE;
   return def.type === 'Macro' ? MACRO : VALUE;
@@ -43,22 +47,44 @@ export function rustWildcardCollisionNamespaces(
 
 /**
  * Is `file` inside the module `def`'s visibility reaches
- * (`SymbolDefinition.restrictedVisibility`), by the file layout? A `mod.rs`,
+ * (`SymbolDefinition.restrictedVisibility`)? Cargo says which files share a
+ * crate and where its root sits; otherwise the file layout does. A `mod.rs`,
  * `lib.rs`, `main.rs` or `build.rs` holds its directory's modules, `a.rs`
  * those under `a/`, and a crate root at the repository root every file. The
- * declaring file itself is inside, inline modules included. `#[path]` and a
- * crate root elsewhere read as outside.
+ * declaring file itself is inside, inline modules included. `#[path]` reads as
+ * outside.
  */
-function rustVisibilityAdmits(def: SymbolDefinition, file: string): boolean {
+function rustVisibilityAdmits(
+  def: SymbolDefinition,
+  file: string,
+  workspace: ImportResolutionWorkspace,
+): boolean {
   const restriction = def.restrictedVisibility;
   if (restriction === undefined || file === def.filePath) return true;
   const [head, ...rest] = restriction.split('::');
-  let dir = head === 'crate' ? rustCrateDir(def.filePath) : rustModuleDir(def.filePath);
-  for (const segment of head === 'crate' ? rest : [head!, ...rest]) {
+  if (head !== 'crate') return isWithin(file, rustModuleDir(def.filePath), [head!, ...rest]);
+  const shared = rustFilesShareCargoTarget(workspace.resolutionConfig, def.filePath, file);
+  if (shared === false || (shared === true && rest.length === 0)) return shared;
+  return rustCrateDirs(def.filePath, workspace).some((dir) => isWithin(file, dir, rest));
+}
+
+/** Is `file` in the module `path` names from the module whose files are in `dir`? */
+function isWithin(file: string, dir: string, path: readonly string[]): boolean {
+  for (const segment of path) {
     if (segment === 'super') dir = dir.slice(0, dir.lastIndexOf('/', dir.length - 2) + 1);
     else if (segment !== 'self') dir += `${segment}/`;
   }
   return file.startsWith(dir) || (dir !== '' && file === `${dir.slice(0, -1)}.rs`);
+}
+
+/** The directories `file`'s crates keep their root modules in. */
+function rustCrateDirs(file: string, workspace: ImportResolutionWorkspace): readonly string[] {
+  const roots = rustCargoTargetRoots(workspace.resolutionConfig, file);
+  if (roots !== undefined) return [...roots].map(rustModuleDir);
+  const dir = rustCrateDir(file);
+  if (dir !== '') return [dir];
+  const root = rustNearestLayoutCrateRoot(file, workspace, workspace.allFilePaths);
+  return [root === null ? '' : rustModuleDir(root)];
 }
 
 /** The directory holding the files of `moduleFile`'s child modules. */
@@ -73,6 +99,7 @@ function rustModuleDir(moduleFile: string): string {
  * The directory a file's crate keeps its modules in, by the layout: the `src/`
  * its crate root sits in, or `src/bin/<name>/` for a file of the binary crate
  * `src/bin/<name>.rs` (or `src/bin/<name>/main.rs`), as `module-path.ts` reads it.
+ * `''` for a file outside any `src/`.
  */
 function rustCrateDir(file: string): string {
   const src = file.lastIndexOf('/src/');
