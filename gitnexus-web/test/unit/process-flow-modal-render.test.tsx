@@ -76,18 +76,24 @@ describe('ProcessFlowModal render lifecycle', () => {
     renderMermaid.mockReturnValueOnce(pending.promise);
     const { unmount } = render(<ProcessFlowModal process={diagram('closing')} onClose={vi.fn()} />);
     expect(renderMermaid).toHaveBeenCalledTimes(1);
-    unmount();
-
-    await act(async () => pending.reject(new Error('Late parse error')));
-    expect(screen.queryByTestId('process-modal')).not.toBeInTheDocument();
+    const log = vi.spyOn(console, 'error').mockImplementation(() => {});
+    try {
+      unmount();
+      await act(async () => pending.reject(new Error('Late parse error')));
+      expect(log).not.toHaveBeenCalled();
+    } finally {
+      log.mockRestore();
+    }
   });
 
   it('still reports a render failure for the current diagram', async () => {
-    renderMermaid.mockRejectedValueOnce(new Error('Current parse error'));
+    const failure = new Error('Current parse error');
+    renderMermaid.mockRejectedValueOnce(failure);
     const log = vi.spyOn(console, 'error').mockImplementation(() => {});
     try {
       render(<ProcessFlowModal process={diagram('invalid')} onClose={vi.fn()} />);
       expect(await screen.findByText('graph:processFlow.renderError')).toBeInTheDocument();
+      expect(log).toHaveBeenCalledWith('Mermaid render error:', failure);
     } finally {
       log.mockRestore();
     }
