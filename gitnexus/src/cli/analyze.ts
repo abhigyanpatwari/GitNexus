@@ -16,6 +16,7 @@ import { readNodeSizeFlag } from '../lib/node-size-flag.js';
 import cliProgress from 'cli-progress';
 import { formatAnalyzeFtsSkipSummary } from '../core/search/fts-policy.js';
 import { isLbugReady, LbugWipeError } from '../core/lbug/lbug-adapter.js';
+import { isStorageWriteRefusal, preflightAnalyzeStorage } from '../core/analyze-write-preflight.js';
 import { findUndeclaredRelationPairError } from '../core/lbug/rel-pair-routing.js';
 import { causeChain } from '../lib/utils.js';
 import {
@@ -1258,6 +1259,68 @@ const analyzeCommandImpl = async (
     process.env.GITNEXUS_WAL_CHECKPOINT_THRESHOLD = String(parsed);
   }
 
+  const processDetectionFromFlags = parseProcessDetectionBudgetStrings(
+    {
+      maxProcesses: options.maxProcesses,
+      maxProcessBranching: options.maxProcessBranching,
+      maxProcessTraceDepth: options.maxProcessTraceDepth,
+      maxEntryPointCandidates: options.maxEntryPointCandidates,
+    },
+    (flag, raw) => {
+      cliWarn(`  ${formatInvalidProcessDetectionOverride(flag, raw)}\n`);
+    },
+  );
+  // Resolved once: the preflight must compare the index against the budget
+  // this run will use, not the default.
+  const processDetectionBudget = resolveProcessDetectionBudget(processDetectionFromFlags);
+  // The run's publication mode; the preflight judges the index under the same one.
+  const graphPublication = 'auto' as const;
+
+  // Preflight storage writability before heap respawn, globbing, and pipeline
+  // work. A run that may not write skips the probe: on Linux and Windows the
+  // index lock needs no write access, so a read-only up-to-date index still
+  // reaches the `Already up to date` fast path there. The file lock used on
+  // other platforms needs a writable index directory and refuses it.
+  if (process.env.GITNEXUS_ANALYSIS_CONTINUATION !== '1') {
+    try {
+      await preflightAnalyzeStorage(
+        repoPath,
+        {
+          force: options.force,
+          skills: options.skills,
+          useParseCache: options.parseCache !== false,
+          noShare: options.share === false,
+          shareWith: options.shareWith,
+          branch: cliOptions?.branch,
+          repoHasGit,
+        },
+        {
+          options: {
+            force: options.force,
+            skills: options.skills,
+            repairFts: options.repairFts,
+            useParseCache: options.parseCache !== false,
+            dropEmbeddings: options.dropEmbeddings,
+            graphPublication,
+            pdg: options.pdg,
+            routeHookConfig: {
+              routeFrameworkAliases: options.routeFrameworkAliases,
+              routeHandlerWrappers: options.routeHandlerWrappers,
+            },
+            springActuatorPath: options.springActuator,
+            asyncApiSpecPath: options.asyncapiSpec,
+          },
+          processDetectionBudget,
+        },
+      );
+    } catch (err) {
+      if (!isStorageWriteRefusal(err)) throw err;
+      cliError(`  ${err.message}\n`);
+      process.exitCode = 1;
+      return;
+    }
+  }
+
   // `--workers` is threaded through `runFullAnalysis` options → PipelineOptions
   // → createWorkerPool, intentionally bypassing the GITNEXUS_WORKER_POOL_SIZE
   // env channel so this CLI surface never mutates `process.env` for pool size.
@@ -1279,18 +1342,6 @@ const analyzeCommandImpl = async (
       return;
     }
   }
-
-  const processDetectionFromFlags = parseProcessDetectionBudgetStrings(
-    {
-      maxProcesses: options.maxProcesses,
-      maxProcessBranching: options.maxProcessBranching,
-      maxProcessTraceDepth: options.maxProcessTraceDepth,
-      maxEntryPointCandidates: options.maxEntryPointCandidates,
-    },
-    (flag, raw) => {
-      cliWarn(`  ${formatInvalidProcessDetectionOverride(flag, raw)}\n`);
-    },
-  );
 
   // Parse `--embeddings [limit]`: `true` → default cap, string → numeric cap
   // (0 disables the cap entirely). Validated up here so failures match the
@@ -1653,9 +1704,7 @@ const analyzeCommandImpl = async (
   if (maxFileSizeBanner) {
     console.log(`${maxFileSizeBanner}\n`);
   }
-  const processDetectionBanner = formatProcessDetectionBudgetBanner(
-    resolveProcessDetectionBudget(processDetectionFromFlags),
-  );
+  const processDetectionBanner = formatProcessDetectionBudgetBanner(processDetectionBudget);
   if (processDetectionBanner) {
     console.log(`${processDetectionBanner}\n`);
   }
@@ -1776,7 +1825,7 @@ const analyzeCommandImpl = async (
     const skipAgentsMd = skipAll || options.skipAgentsMd;
     const skipSkills = skipAll || options.skipSkills;
     const runOptions = {
-      graphPublication: 'auto' as const,
+      graphPublication,
       resources,
       // The user's own --force only. --skills (skill generation needs a fresh
       // pipelineResult) and --no-parse-cache (bypassing parser output means
@@ -2393,6 +2442,12 @@ const analyzeCommandImpl = async (
       cliError(`  ${msg.replace(/\n/g, '\n  ')}\n`, {
         recoveryHint: 'embedding-dims-invalid',
       });
+      process.exitCode = 1;
+      return;
+    }
+
+    if (isStorageWriteRefusal(err)) {
+      cliError(`  ${err.message}\n`);
       process.exitCode = 1;
       return;
     }
