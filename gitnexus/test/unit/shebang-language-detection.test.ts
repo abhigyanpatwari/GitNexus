@@ -168,40 +168,55 @@ describe('shebang language classification (#2707)', () => {
 describe('readFileHead', () => {
   const tempDir = () => fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-head-'));
 
-  it('checks the type on the opened handle, never on the path first', async () => {
+  it('reads nothing when the path names another file by the time it is opened', async () => {
     const dir = await tempDir();
     const script = path.join(dir, 'deploy');
+    const other = path.join(dir, 'other');
     await fs.writeFile(script, '#!/usr/bin/env python3\n');
-    const stat = vi.spyOn(fs, 'stat');
+    await fs.writeFile(other, 'data\n');
+    expect(await readFileHead(script)).toBe('#!/usr/bin/env python3\n');
+    // Simulates a swap between the path check and the open: the check saw `other`.
+    const checked = await fs.stat(other);
+    const stat = vi.spyOn(fs, 'stat').mockResolvedValueOnce(checked);
     try {
-      expect(await readFileHead(script)).toBe('#!/usr/bin/env python3\n');
-      expect(stat).not.toHaveBeenCalled();
+      expect(await readFileHead(script)).toBe('');
     } finally {
       stat.mockRestore();
       await fs.rm(dir, { recursive: true, force: true });
     }
   });
   it.skipIf(process.platform === 'win32')(
-    'reads nothing from a device reached through a symlink',
+    'does not open a device reached through a symlink',
     async () => {
       const dir = await tempDir();
       const link = path.join(dir, 'deploy');
       await fs.symlink('/dev/zero', link);
+      const open = vi.spyOn(fs, 'open');
       try {
         expect(await readFileHead(link)).toBe('');
+        expect(open).not.toHaveBeenCalled();
       } finally {
+        open.mockRestore();
         await fs.rm(dir, { recursive: true, force: true });
       }
     },
   );
   it.skipIf(process.platform === 'win32')(
-    'does not block on a FIFO',
+    'does not block on a FIFO, even one swapped in after the path check',
     async () => {
       const dir = await tempDir();
-      execFileSync('mkfifo', [path.join(dir, 'deploy')]);
+      const fifo = path.join(dir, 'deploy');
+      const regular = path.join(dir, 'regular');
+      execFileSync('mkfifo', [fifo]);
+      await fs.writeFile(regular, 'data\n');
+      expect(await readFileHead(fifo)).toBe('');
+      // The check saw a regular file; the open then meets the FIFO.
+      const checked = await fs.stat(regular);
+      const stat = vi.spyOn(fs, 'stat').mockResolvedValueOnce(checked);
       try {
-        expect(await readFileHead(path.join(dir, 'deploy'))).toBe('');
+        expect(await readFileHead(fifo)).toBe('');
       } finally {
+        stat.mockRestore();
         await fs.rm(dir, { recursive: true, force: true });
       }
     },

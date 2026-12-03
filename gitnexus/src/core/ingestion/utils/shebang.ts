@@ -1,4 +1,4 @@
-import { constants } from 'node:fs';
+import { constants, type Stats } from 'node:fs';
 import fs, { type FileHandle } from 'node:fs/promises';
 import { getLanguageFromFilename } from 'gitnexus-shared';
 
@@ -18,14 +18,27 @@ export function isExtensionlessPath(filePath: string): boolean {
 /** A shebang is read from at most this many leading bytes. */
 export const SHEBANG_HEAD_BYTES = 256;
 
-/** Open errors that mean "no regular file here": vanished, a non-directory or
+/** Errors that mean "no regular file here": vanished, a non-directory or
  * looping path component, a directory (Windows), or a socket (ENXIO). */
 const NOT_A_FILE = new Set(['ENOENT', 'ENOTDIR', 'ELOOP', 'EISDIR', 'ENXIO']);
 
-/** An entry that cannot be opened is still left out when it is not a file. */
-async function notAFile(absolutePath: string): Promise<boolean> {
-  const stat = await fs.stat(absolutePath).catch(() => undefined);
-  return stat !== undefined && !stat.isFile();
+const isNotAFileError = (error: unknown): boolean => {
+  const code = (error as NodeJS.ErrnoException).code;
+  return code !== undefined && NOT_A_FILE.has(code);
+};
+
+/**
+ * The stat of the regular file at `absolutePath`; `null` when the entry is
+ * anything else or has vanished; `undefined` when its type cannot be read
+ * (for example no search access on a parent directory).
+ */
+async function regularFileStat(absolutePath: string): Promise<Stats | null | undefined> {
+  try {
+    const stat = await fs.stat(absolutePath);
+    return stat.isFile() ? stat : null;
+  } catch (error) {
+    return isNotAFileError(error) ? null : undefined;
+  }
 }
 
 /**
@@ -34,22 +47,28 @@ async function notAFile(absolutePath: string): Promise<boolean> {
  * vanished. A file that cannot be opened, such as one with no read access, throws.
  */
 export async function readFileHead(absolutePath: string): Promise<string> {
+  // Check the type on the path first, so a device, FIFO or socket is never
+  // opened. Check it again on the handle, so the read cannot be redirected to
+  // another file between the check and the open.
+  const checked = await regularFileStat(absolutePath);
+  if (checked === null) return '';
   let handle: FileHandle;
   try {
-    // Open once and check the type on the handle, so the check and the read see
-    // the same file. O_NONBLOCK keeps a FIFO from blocking the open; O_NOCTTY
-    // keeps a terminal from becoming the controlling one.
+    // O_NONBLOCK keeps a FIFO swapped in after the check from blocking the open;
+    // O_NOCTTY keeps a terminal from becoming the controlling one.
     handle = await fs.open(
       absolutePath,
       constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0),
     );
   } catch (error) {
-    const code = (error as NodeJS.ErrnoException).code;
-    if ((code && NOT_A_FILE.has(code)) || (await notAFile(absolutePath))) return '';
+    if (isNotAFileError(error)) return '';
     throw error;
   }
   try {
-    if (!(await handle.stat()).isFile()) return '';
+    const opened = await handle.stat();
+    const sameFile =
+      checked === undefined || (opened.dev === checked.dev && opened.ino === checked.ino);
+    if (!opened.isFile() || !sameFile) return '';
     const buffer = Buffer.alloc(SHEBANG_HEAD_BYTES);
     const { bytesRead } = await handle.read(buffer, 0, buffer.length, 0);
     return buffer.toString('utf8', 0, bytesRead);
