@@ -68,7 +68,18 @@ describe('Cargo manifest target metadata', () => {
     const imports = emitRustScopeCaptures(`use ${keyword}::*;`, 'fixture.rs')
       .map(interpretRustImport)
       .filter((entry) => entry !== null);
-    expect(imports).toEqual([{ kind: 'wildcard', targetRaw: keyword }]);
+    expect(imports).toEqual([{ kind: 'wildcard', targetRaw: keyword, reexportsName: false }]);
+  });
+
+  it.each([
+    ['pub use m::*;', [{ kind: 'wildcard', targetRaw: 'm' }]],
+    ['pub(crate) use m::*;', [{ kind: 'wildcard', targetRaw: 'm', reexportsName: false }]],
+    ['use m::*;', [{ kind: 'wildcard', targetRaw: 'm', reexportsName: false }]],
+  ])('only an unrestricted `pub` glob republishes its names: %s', (src, expected) => {
+    const imports = emitRustScopeCaptures(src, 'fixture.rs')
+      .map(interpretRustImport)
+      .filter((entry) => entry !== null);
+    expect(imports).toEqual(expected);
   });
   const files = new Set([
     'src/lib.rs',

@@ -797,6 +797,7 @@ function buildDefFromDeclarationMatch(
   const isExplicit = parseBooleanCapture(match['@declaration.is-explicit']);
   const isDeleted = parseBooleanCapture(match['@declaration.is-deleted']);
   const isSynthetic = parseBooleanCapture(match['@declaration.is-synthetic']);
+  const restrictedVisibility = match['@declaration.restricted-visibility']?.text;
   // Tri-state on purpose: only a producer that saw the file's export surface
   // emits the marker, and both `true` and `false` are verdicts (see
   // `SymbolDefinition.isExported`). Absent stays absent.
@@ -832,6 +833,7 @@ function buildDefFromDeclarationMatch(
     ...(isOverloadSignature ? { isOverloadSignature: true } : {}),
     ...(isDeleted === true ? { isDeleted: true } : {}),
     ...(isSynthetic === true ? { isSynthetic: true } : {}),
+    ...(restrictedVisibility !== undefined ? { restrictedVisibility } : {}),
     ...(match['@declaration.property-owner-origin']
       ? { propertyOwnerOrigin: match['@declaration.property-owner-origin'].range }
       : {}),
@@ -1271,14 +1273,25 @@ function pass4CollectTypeBindings(
     // The binding holds the AWAITED result of the callee it names — a generic
     // sub-tag any emitter may set; see `TypeRef.awaited`.
     const awaited = match['@type-binding.awaited'] !== undefined;
+    // The binding is the receiver's own class — see `TypeRef.receiverRelative`.
+    const receiverRelative = match['@type-binding.receiver-relative'] !== undefined;
+    // Where the written type is looked up. A provider marks a type whose
+    // evaluation is deferred past its declaration (`@type.lookup-deferred`),
+    // and that one is read with no position: a name bound later in the file
+    // is as visible to it as to a call inside a function body.
+    const lookupPosition =
+      match['@type.lookup-deferred'] === undefined
+        ? { lookupPosition: { startLine: anchor.range.startLine, startCol: anchor.range.startCol } }
+        : {};
     const typeRef: TypeRef =
       declaredSpelling === undefined
         ? {
             rawName: parsed.rawTypeName,
             ...(awaited ? { awaited: true as const } : {}),
+            ...(receiverRelative ? { receiverRelative: true as const } : {}),
             bindingRange: anchor.range,
             declaredAtScope: match['@type.lookup-scope']?.text ?? host.id,
-            lookupPosition: { startLine: anchor.range.startLine, startCol: anchor.range.startCol },
+            ...lookupPosition,
             lookupPurpose:
               parsed.source === 'constructor-inferred' || parsed.source === 'assignment-inferred'
                 ? 'value'
@@ -1289,9 +1302,10 @@ function pass4CollectTypeBindings(
             rawName: parsed.rawTypeName,
             declaredSpelling,
             ...(awaited ? { awaited: true as const } : {}),
+            ...(receiverRelative ? { receiverRelative: true as const } : {}),
             bindingRange: anchor.range,
             declaredAtScope: match['@type.lookup-scope']?.text ?? host.id,
-            lookupPosition: { startLine: anchor.range.startLine, startCol: anchor.range.startCol },
+            ...lookupPosition,
             lookupPurpose:
               parsed.source === 'constructor-inferred' || parsed.source === 'assignment-inferred'
                 ? 'value'
