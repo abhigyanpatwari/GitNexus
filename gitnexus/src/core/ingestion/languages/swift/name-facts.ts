@@ -61,7 +61,10 @@
  *       protocol or extension lists (an enum's standard raw type aside), so
  *       an operand of the type is also one of its supertypes and protocols,
  *       and a literal is an operand of a type conforming to its
- *       `ExpressibleBy…Literal` protocol.
+ *       `ExpressibleBy…Literal` protocol;
+ *     - `bases`: the first name a class's inheritance clause lists (its
+ *       superclass, which Swift requires first), so a value of the class
+ *       has the members of the base's body.
  *   Instance members of a type body are not listed: they are reached through
  *   the type, whose name is in `top`. `private` and `fileprivate`
  *   declarations are not listed: no other file can name them.
@@ -138,6 +141,8 @@ export interface SwiftDeclaredNames {
   /** Top-level types, protocols and extended types: the name, then the
    *  names its inheritance clauses list. */
   readonly supers?: readonly (readonly string[])[];
+  /** Classes: the name, then the first name their inheritance clause lists. */
+  readonly bases?: readonly (readonly string[])[];
   readonly ext?: readonly string[];
   readonly statics?: readonly string[];
   readonly extTypes?: readonly string[];
@@ -175,7 +180,7 @@ export type SwiftUnknownDeclarations =
 
 /** The version of the recorded name facts; facts of another version are
  *  not read. */
-export const SWIFT_NAME_FACTS_VERSION = 14;
+export const SWIFT_NAME_FACTS_VERSION = 15;
 
 export interface SwiftCaptureSideChannel {
   readonly kind: 'swift';
@@ -203,6 +208,7 @@ export interface SwiftNameFacts {
     readonly types: ReadonlySet<string>;
     readonly results: ReadonlyMap<string, ReadonlySet<string>>;
     readonly supers: ReadonlyMap<string, ReadonlySet<string>>;
+    readonly bases: ReadonlyMap<string, ReadonlySet<string>>;
     readonly ext: ReadonlySet<string>;
     readonly statics: ReadonlySet<string>;
     readonly extTypes: ReadonlySet<string>;
@@ -759,6 +765,8 @@ interface DeclCollector {
   /** Top-level types, protocols and extended types, by name: the names
    *  their inheritance clauses list. */
   readonly supers: Map<string, Set<string>>;
+  /** Classes, by name: the first name their inheritance clause lists. */
+  readonly bases: Map<string, Set<string>>;
   readonly ext: Set<string>;
   readonly statics: Set<string>;
   readonly extTypes: Set<string>;
@@ -833,6 +841,8 @@ function collectTypeMember(
     case 'class_declaration': {
       // A parse error in a nested type's header can hide what follows.
       assertParsed(member);
+      const name = member.childForFieldName('name');
+      if (name?.type === 'type_identifier') recordSupers(member, facts, identifierText(name.text));
       const nested = member.childForFieldName('body');
       if (declarationKind(member) !== 'extension' && nested !== null) bodies.push(nested);
       break;
@@ -1208,6 +1218,7 @@ const emptyCollector = (topLevel?: TopLevelTypes): DeclCollector => ({
   ...(topLevel ?? standardTopLevel()),
   results: new Map(),
   supers: new Map(),
+  bases: new Map(),
   ext: new Set(),
   statics: new Set(),
   extTypes: new Set(),
@@ -1501,6 +1512,7 @@ function collectTopLevelProtocolOrAlias(decl: SyntaxNode, facts: DeclCollector):
  *  enum's standard raw type (`enum Size: Int` is no `Int`). */
 function recordSupers(decl: SyntaxNode, facts: DeclCollector, type: string): void {
   const isEnum = declarationKind(decl) === 'enum';
+  let base = declarationKind(decl) === 'class';
   for (const clause of decl.namedChildren) {
     if (clause?.type !== 'inheritance_specifier') continue;
     const names = clause.namedChildren[0]?.namedChildren.filter(
@@ -1510,6 +1522,8 @@ function recordSupers(decl: SyntaxNode, facts: DeclCollector, type: string): voi
     if (name === undefined || name === null) continue;
     const text = identifierText(name.text);
     if (isEnum && STANDARD_TYPES.has(text)) continue;
+    if (base) facts.bases.set(type, new Set([text]));
+    base = false;
     let known = facts.supers.get(type);
     if (known === undefined) {
       known = new Set();
@@ -1583,6 +1597,7 @@ function recordedDeclarations(facts: DeclCollector): SwiftDeclaredNames {
     ...(facts.ops.size ? { ops: sorted(facts.ops) } : {}),
     ...(facts.results.size ? { results: sortedRows(facts.results) } : {}),
     ...(facts.supers.size ? { supers: sortedRows(facts.supers) } : {}),
+    ...(facts.bases.size ? { bases: sortedRows(facts.bases) } : {}),
     ...(facts.stdOps.size ? { stdOps: sortedRows(facts.stdOps) } : {}),
     ...(facts.anyOps.size ? { anyOps: sorted(facts.anyOps) } : {}),
     ...(facts.retypeOps.size ? { retypeOps: sorted(facts.retypeOps) } : {}),
@@ -2367,6 +2382,7 @@ const isDeclaredNames = (declares: Partial<SwiftDeclaredNames>): boolean =>
   isNameList(declares.ops) &&
   isRowList(declares.results) &&
   isRowList(declares.supers) &&
+  isRowList(declares.bases) &&
   isRowList(declares.stdOps) &&
   isNameList(declares.anyOps) &&
   isNameList(declares.retypeOps) &&
@@ -2402,6 +2418,7 @@ const declaredSets = (declares: SwiftDeclaredNames): NonNullable<SwiftNameFacts[
   types: nameSet(declares.types),
   results: rowMap(declares.results),
   supers: rowMap(declares.supers),
+  bases: rowMap(declares.bases),
   ext: nameSet(declares.ext),
   statics: nameSet(declares.statics),
   extTypes: nameSet(declares.extTypes),

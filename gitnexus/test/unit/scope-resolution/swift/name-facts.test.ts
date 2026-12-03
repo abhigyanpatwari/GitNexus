@@ -499,10 +499,23 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
     // An enum's raw type is no supertype.
     ['public enum Size: Int, Codable { case small }', [['Size', 'Codable']]],
     ['public struct Plain {}', undefined],
+    ['public struct Outer {\n    public class Mine: Base {}\n}', [['Mine', 'Base']]],
   ])('lists the inherited names of `%s`', (source, supers) => {
     emitSwiftScopeCaptures(source, 'Mod/Types.swift');
     expect(collectSwiftCaptureSideChannel('Mod/Types.swift')?.nameFacts.declares?.supers).toEqual(
       supers,
+    );
+  });
+
+  it.each([
+    ['public final class Derived: Base {}', [['Derived', 'Base']]],
+    ['open class G: Mod.Base<Int>, P {}', [['G', 'Base']]],
+    ['public struct Celsius: ExpressibleByIntegerLiteral {}', undefined],
+    ['public struct Outer {\n    public class Mine: Base {}\n}', [['Mine', 'Base']]],
+  ])('lists the base of the classes in `%s`', (source, bases) => {
+    emitSwiftScopeCaptures(source, 'Mod/Types.swift');
+    expect(collectSwiftCaptureSideChannel('Mod/Types.swift')?.nameFacts.declares?.bases).toEqual(
+      bases,
     );
   });
 

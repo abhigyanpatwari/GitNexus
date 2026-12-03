@@ -506,9 +506,13 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
     ]);
   });
 
-  it('keeps a superclass member reached through a subclass where CALLS reaches it; drops it chained', () => {
-    // Chained, nothing records the superclass file.
-    expect(importTargets(result()).get('App/Inherited.swift')).toEqual(['Drop/Sub.swift']);
+  it('keeps a superclass member reached through a subclass, also chained', () => {
+    // Chained, no CALLS reaches the superclass file; spelling `Sub` reaches
+    // what its inheritance clause names (swiftc: `Base.configure()`).
+    expect(importTargets(result()).get('App/Inherited.swift')).toEqual([
+      'Drop/Base.swift',
+      'Drop/Sub.swift',
+    ]);
     expect(edges('CALLS', 'App/Inherited.swift')).toEqual(['Sub@Drop/Sub.swift']);
     // Through a local, a parameter or inside a subclass, CALLS reaches the
     // superclass member, and the superclass file is kept.

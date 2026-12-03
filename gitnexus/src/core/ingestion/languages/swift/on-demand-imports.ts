@@ -60,6 +60,8 @@
  *     comparison's is `Bool`. A chain of operators is regrouped by the
  *     standard precedence groups, so `a.id == b.id && done` applies `==` to
  *     members' results and `&&` to `Bool`s;
+ *   - the superclass of a reached class, through chains of them
+ *     (`Sub().configure()` reaches `Base`, whose member it calls);
  *   - an extension that adds a conformance, an initializer, a subscript,
  *     `callAsFunction` or a standard-operator overload (or nothing), by
  *     spelling the extended type;
@@ -112,8 +114,8 @@
  * Known drops (the edge is dropped while resolution still sees the file),
  * each where resolution records no CALLS or ACCESSES into the file either:
  *   - a type-body instance member reached through a value whose type neither
- *     the importer spells nor resolution tells (`Sub().configure()`, chained,
- *     reaches the superclass member);
+ *     the importer spells, nor a class it spells inherits from, nor
+ *     resolution tells;
  *   - a protocol-extension default the importer never names, taken through a
  *     conformance (IMPLEMENTS to the protocol remains);
  *   - an implicit `.init(...)` of an inferred type;
@@ -180,6 +182,8 @@ interface ListIndex {
   readonly results: Map<string, ReadonlySet<string>[]>;
   /** The names a type's (or protocol's) inheritance clauses list, by type. */
   readonly supers: Map<string, Set<string>>;
+  /** A class's superclass (the first name its clause lists), by class. */
+  readonly bases: Map<string, Set<string>>;
   /** The types conforming to a literal protocol, through chains of
    *  inheritance clauses, by the standard type of that literal. */
   readonly literalTypes: Map<string, Set<string>>;
@@ -222,6 +226,7 @@ function indexList(
     types: new Set<string>(),
     results: new Map<string, ReadonlySet<string>[]>(),
     supers: new Map<string, Set<string>>(),
+    bases: new Map<string, Set<string>>(),
     literalTypes: new Map<string, Set<string>>(),
     aliases: new Map<string, IndexedAlias[]>(),
   };
@@ -290,6 +295,8 @@ function indexDeclarations(
   for (const [name, types] of declares.results) pushTo(index.results, name, types);
   for (const [type, names] of declares.supers)
     for (const name of names) addTo(index.supers, type, name);
+  for (const [type, names] of declares.bases)
+    for (const name of names) addTo(index.bases, type, name);
   addAll(index.anyOperand, declares.anyOps, file);
   addAll(index.byToken, declares.anyOps, file);
   for (const token of declares.retypeOps) index.retypes.add(token);
@@ -417,6 +424,9 @@ function reachNames(
     for (const index of lists) {
       keepAll(kept, index.byId.get(name));
       expandAliases(index.aliases.get(name), reached, reach, waiting, kept);
+      // A value of a class has its superclass's members (`Sub().configure()`
+      // calls `Base.configure()`), so its base is reached too.
+      for (const base of index.bases.get(name) ?? []) reach(base);
     }
     const released = waiting.get(name);
     if (released !== undefined) {
