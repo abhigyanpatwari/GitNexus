@@ -314,11 +314,19 @@ export interface ExtractedFetchCall {
    */
   urlBase?: FetchUrlBase;
   /**
-   * Set by the routes phase on the readings of one call, the URL as written
-   * and the URL under its base path. `fetches:` counts a site once per route
-   * its readings link, so two readings that link one route are one request.
+   * Set by the routes phase on the readings of one request, the URL as written
+   * and the URL under its base path: a number no other request of the run
+   * has. `fetches:` counts a site once per route its readings link, so two
+   * readings that link one route are one request.
    */
   site?: number;
+  /**
+   * Set by the routes phase on the reading under a base path:
+   * `<name>=<path>`, the name the URL opens with and the path it holds. The
+   * edge that reading links carries it, so a reader of the edge can find the
+   * request in the client file.
+   */
+  underBase?: string;
 }
 
 export interface FetchWrapperDef extends FetchWrapperFacts {
@@ -3193,7 +3201,8 @@ const processFileGroupFiles = (
           (result.fetchWrapperReexports ??= []).push(reexport);
         if (urlConstants?.length) {
           result.fetchUrlConstants ??= [];
-          result.fetchUrlConstants.push(...urlConstants);
+          // A loop, not spread arguments: a generated file may export thousands.
+          for (const constant of urlConstants) result.fetchUrlConstants.push(constant);
         }
         if (routeFacts)
           (result.routeFacts ??= []).push({

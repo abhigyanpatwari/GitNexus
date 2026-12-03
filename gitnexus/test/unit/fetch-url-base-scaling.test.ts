@@ -73,4 +73,36 @@ describe('reading URL bases as a file grows', () => {
       expect(read).toHaveBeenCalledTimes(exported + 1);
     },
   );
+
+  it.each([{ forwards: 100 }, { forwards: 1000 }, { forwards: 4000 }])(
+    'finds the `export` statement of each of $forwards forwards by bisection',
+    ({ forwards }) => {
+      const lines = Array.from(
+        { length: forwards },
+        (_, index) => `export { value${index} } from './module${index}';`,
+      );
+      const { tree, context: ctx } = contextOf(lines.join('\n'));
+      // Count the positions read while the records are built: a scan of every
+      // statement for every forward reads `forwards` of them each time.
+      let prototype = Object.getPrototypeOf(tree.rootNode);
+      while (!Object.getOwnPropertyDescriptor(prototype, 'startPosition'))
+        prototype = Object.getPrototypeOf(prototype);
+      const descriptor = Object.getOwnPropertyDescriptor(prototype, 'startPosition')!;
+      let reads = 0;
+      Object.defineProperty(prototype, 'startPosition', {
+        ...descriptor,
+        get(this: Parser.SyntaxNode) {
+          reads++;
+          return descriptor.get!.call(this);
+        },
+      });
+      try {
+        expect(ctx.reexports()).toHaveLength(forwards);
+      } finally {
+        Object.defineProperty(prototype, 'startPosition', descriptor);
+      }
+      expect(reads).toBeGreaterThan(0);
+      expect(reads).toBeLessThanOrEqual(forwards * (Math.ceil(Math.log2(forwards)) + 2));
+    },
+  );
 });

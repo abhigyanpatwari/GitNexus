@@ -11,6 +11,7 @@ import { toZeroBasedLine } from '../../ingestion/utils/line-base.js';
 import { logger } from '../../logger.js';
 import { DATA_ROUTE_TABLE_SOURCE } from '../../ingestion/route-extractors/data-route-table.js';
 import { stripLeadingTemplatePrefix } from '../../ingestion/route-extractors/route-path.js';
+import { urlBaseLabel, withUrlBasePath } from '../../ingestion/route-extractors/fetch-url-base.js';
 import {
   getPluginForFile,
   HTTP_SCAN_GLOB,
@@ -455,44 +456,43 @@ function normalizeConsumerPath(url: string): string | null {
 }
 
 /**
- * Whether a consumer URL that opens with `${…}` requests `routePath` once a
- * base path stands for that part: `${API_BASE}/orders` for `/api/orders`, and
- * `${API_BASE}/` for the route at the base path itself.
+ * The requests of a file an edge to `routePath` may come from: the ones
+ * written with that path, and the ones the edge says it links under a base.
+ * `bases` holds what the edge names, a path for each name a URL may open
+ * with: `${API_BASE}/orders` is a request of the edge to `/api/orders` when
+ * the edge names `API_BASE=/api`, and of no edge that does not name it.
  */
-function requestsUnderBase(url: string, routePath: string): boolean {
-  if (!url.trim().startsWith('${')) return false;
-  const written = normalizeConsumerPath(url);
-  return written !== null && (written === '/' || routePath.endsWith(written));
+function requestsOfEdge(
+  consumers: HttpDetection[],
+  routePath: string,
+  bases: ReadonlyMap<string, readonly string[]>,
+): HttpDetection[] {
+  return consumers.filter((d) => {
+    if (normalizeConsumerPath(d.path) === routePath) return true;
+    const url = d.path.trim();
+    const paths = bases.get(urlBaseLabel(url) ?? '') ?? [];
+    return paths.some((path) => {
+      const based = withUrlBasePath(url, path);
+      return based !== undefined && normalizeConsumerPath(based) === routePath;
+    });
+  });
 }
 
 /**
- * The requests an edge under a base path may come from: the ones whose URL
- * opens with a substitution and whose path ends the route's. Two bases may
- * give two requests the same written path (`${API}/orders`,
- * `${ADMIN}/orders`): the edge names the callables that hold its requests,
- * which tells them apart when different functions send them.
+ * The bases a `FETCHES` edge names in its reason, one `|base:<name>=<path>`
+ * field each: the name a request URL opens with, and the path under which the
+ * ingestion linked that request to the route.
  */
-async function consumersUnderBase(
-  consumers: HttpDetection[],
-  routePath: string,
-  fetchReason: string,
-  resolve: (d: HttpDetection) => Promise<ResolvedSymbol | null>,
-): Promise<HttpDetection[]> {
-  const candidates = consumers.filter((d) => requestsUnderBase(d.path, routePath));
-  const callers = callablesOfEdge(fetchReason);
-  if (candidates.length <= 1 || callers.size === 0) return candidates;
-  const held: HttpDetection[] = [];
-  for (const candidate of candidates) {
-    const symbol = await resolve(candidate);
-    if (symbol && callers.has(symbol.uid)) held.push(candidate);
+function basesOfEdge(reason: unknown): Map<string, string[]> {
+  const bases = new Map<string, string[]>();
+  if (typeof reason !== 'string') return bases;
+  for (const field of reason.split('|')) {
+    const separator = field.lastIndexOf('=');
+    if (!field.startsWith('base:') || separator < 0) continue;
+    const name = field.slice('base:'.length, separator);
+    bases.set(name, [...(bases.get(name) ?? []), field.slice(separator + 1)]);
   }
-  return held;
-}
-
-/** The callables a `FETCHES` edge names in its reason, one `|via:<id>` field each. */
-function callablesOfEdge(reason: string): Set<string> {
-  const fields = reason.split('|').filter((field) => field.startsWith('via:'));
-  return new Set(fields.map((field) => field.slice('via:'.length)));
+  return bases;
 }
 
 function contractIdFor(method: string, pathNorm: string): string {
@@ -1242,18 +1242,15 @@ export class HttpRouteExtractor implements ContractExtractor {
       // method. With no upstream method signal here, refuse to guess
       // when candidates are ambiguous — leave `method` at its
       // conservative 'GET' default.
-      const consumers = detections.filter((d) => d.role === 'consumer');
-      let consumerCandidates = consumers.filter((d) => normalizeConsumerPath(d.path) === pathNorm);
       // The ingestion also links a request under the path its base constant
-      // holds: `${API_BASE}/orders` to `/api/orders`. No request of the file is
-      // written with that path.
-      if (consumerCandidates.length === 0)
-        consumerCandidates = await consumersUnderBase(
-          consumers,
-          pathNorm,
-          String(row.fetchReason ?? ''),
-          (d) => resolveSymbol(filePath, d),
-        );
+      // holds, `${API_BASE}/orders` to `/api/orders`, and says so on the edge.
+      // That request is a candidate too, though it is not written with the
+      // route's path.
+      const consumerCandidates = requestsOfEdge(
+        detections.filter((d) => d.role === 'consumer'),
+        pathNorm,
+        basesOfEdge(row.fetchReason),
+      );
       if (consumerCandidates.length === 1) {
         method = consumerCandidates[0].method;
       }

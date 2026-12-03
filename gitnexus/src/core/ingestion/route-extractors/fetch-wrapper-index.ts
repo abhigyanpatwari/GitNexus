@@ -350,14 +350,24 @@ export function resolveFetchWrapperTargets(
     found: Map<string, CalleeTarget>;
     /** A branch stopped at an export already on this walk, so the result is not reusable. */
     partial: boolean;
+    /** Whether every candidate is a loose forward, asked once on a strict walk. */
+    unknown?: boolean;
   }
   type ExportStep = { frame: ExportFrame } | { value: CalleeTarget | undefined; partial?: true };
   // Fully explored exports, shared by every walk: calls that enter a chain at
   // different hops reuse the hops below, keeping the work linear in the chain.
-  const resolvedExports = new Map<string, CalleeTarget | undefined>();
+  // The walk of a wrapper and the strict walk of a constant are kept apart.
+  const resolvedByWalk = [
+    new Map<string, CalleeTarget | undefined>(),
+    new Map<string, CalleeTarget | undefined>(),
+  ];
+  // Set by `resolve` for the walk it starts: a strict walk, the one of a
+  // constant, stops at a loose forward, which the module may not end with.
+  let strict = false;
   // Explicit frames instead of recursion, so long re-export chains cannot
   // exhaust the call stack. One walk shares `seen` across all of its branches.
   const exporter = (startFile: string, startName: string): CalleeTarget | undefined => {
+    const resolvedExports = resolvedByWalk[strict ? 1 : 0];
     const seen = new Set<string>();
     const open = (filePath: string, name: string): ExportStep => {
       const key = `${filePath}\0${name}`;
@@ -389,11 +399,18 @@ export function resolveFetchWrapperTargets(
       let nested: ExportFrame | undefined;
       let local = false;
       while (frame.cursor < frame.candidates.length) {
-        const { from } = frame.candidates[frame.cursor++];
+        const { from, loose } = frame.candidates[frame.cursor++];
         // A local export that declares no wrapper shadows every forwarded name.
         if (!from) {
           local = true;
           break;
+        }
+        // Beside a record that is shown, a loose forward is one the module
+        // does not end with; alone, it leaves the name unknown.
+        if (strict && loose) {
+          frame.unknown ??= frame.candidates.every((other) => other.loose);
+          if (frame.unknown) record(frame, { kind: 'blocked' });
+          continue;
         }
         const targets = moduleTargets(frame.filePath, from.specifier);
         if (targets.length !== 1) continue;
@@ -427,11 +444,12 @@ export function resolveFetchWrapperTargets(
     }
     return finished;
   };
-  const resolve = (filePath: string, target: CalleeTarget): CalleeTarget => {
+  const resolve = (filePath: string, target: CalleeTarget, constant = false): CalleeTarget => {
     if (target.kind !== 'import') return target;
     const targets = moduleTargets(filePath, target.specifier);
     if (targets.length === 0) return target;
     if (targets.length !== 1) return { kind: 'blocked' };
+    strict = constant;
     return (
       exporter(targets[0], target.importedName) ?? {
         kind: 'resolved-import',
@@ -502,7 +520,7 @@ export function resolveFetchWrapperTargets(
         : call,
     ),
     resolveImport: (fromFile, specifier, importedName) => {
-      const target = resolve(fromFile, { kind: 'import', specifier, importedName });
+      const target = resolve(fromFile, { kind: 'import', specifier, importedName }, true);
       return target.kind === 'resolved-import'
         ? { filePath: target.filePath, importedName: target.importedName }
         : undefined;

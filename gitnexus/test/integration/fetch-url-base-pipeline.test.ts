@@ -12,6 +12,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import type { GraphRelationship } from 'gitnexus-shared';
+import { HttpRouteExtractor } from '../../src/core/group/extractors/http-route-extractor.js';
 import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
 import type { PipelineResult } from '../../src/types/pipeline.js';
 
@@ -35,6 +36,15 @@ app.get('/api/diamond', (req, res) => res.json({ ok: true }));
 app.get('/api/scoped', (req, res) => res.json({ ok: true }));
 app.get('/internal/scoped', (req, res) => res.json({ ok: true }));
 app.get('/api/conflict', (req, res) => res.json({ ok: true }));
+app.get('/api/mixed', (req, res) => res.json({ ok: true }));
+app.get('/api/shadowed', (req, res) => res.json({ ok: true }));
+app.get('/api/starred', (req, res) => res.json({ ok: true }));
+app.get('/api/loose', (req, res) => res.json({ ok: true }));
+app.get('/api/loose-wrapped', (req, res) => res.json({ ok: true }));
+app.get('/api/v1/mirror', (req, res) => res.json({ ok: true }));
+app.get('/internal/v1/mirror', (req, res) => res.json({ ok: true }));
+app.get('/api/v1/retried', (req, res) => res.json({ ok: true }));
+app.get('/api/v1/rooted', (req, res) => res.json({ ok: true }));
 
 module.exports = app;
 `;
@@ -148,6 +158,67 @@ const SOURCES: Record<string, string> = {
   'web/src/diamond/conflict.js': `export * from './a';\nexport * from './c';\n`,
   'web/src/diamond/conflict-client.js':
     "import { BASE } from './conflict';\nexport const loadConflict = () => fetch(`${BASE}/conflict`);\n",
+  // A star export that gives the name another meaning: a function, not a base.
+  'web/src/diamond/fn.js': `export function BASE() {}\n`,
+  'web/src/diamond/mixed.js': `export * from './a';\nexport * from './fn';\n`,
+  'web/src/diamond/mixed-client.js':
+    "import { BASE } from './mixed';\nexport const loadMixed = () => fetch(`${BASE}/mixed`);\n",
+  // A class of the barrel shadows the constant a star export gives the name.
+  'web/src/shadow/base.ts': `export const BASE = '/api';\n`,
+  'web/src/shadow/index.ts': `export * from './base';\nexport class BASE {}\n`,
+  'web/src/shadow/client.ts':
+    "import { BASE } from './index';\nexport const loadShadowed = () => fetch(`${BASE}/shadowed`);\n",
+  // `export * as BASE` exports a module under the name: it shadows the constant.
+  'web/src/star-as/base.js': `export const BASE = '/api';\n`,
+  'web/src/star-as/other.js': `export const unrelated = 1;\n`,
+  'web/src/star-as/index.js': `export * as BASE from './other';\nexport * from './base';\n`,
+  'web/src/star-as/client.js':
+    "import { BASE } from './index';\nexport const loadStarred = () => fetch(`${BASE}/starred`);\n",
+  // A barrel that forwards only in a branch: it may end without the export.
+  'web/src/cjs/loose-barrel.js':
+    "const { API_BASE } = require('./constants');\nif (process.env.LEGACY) {\n  exports.API_BASE = API_BASE;\n}\n",
+  'web/src/cjs/through-loose.js':
+    "const { API_BASE } = require('./loose-barrel');\nexports.loadLoose = () => fetch(`${API_BASE}/loose`);\n",
+  // A wrapper is followed through such a forward, as it was before bases.
+  'web/src/cjs/http.js':
+    'function getJson(url) {\n  return fetch(url).then((res) => res.json());\n}\nmodule.exports = { getJson };\n',
+  'web/src/cjs/loose-http.js':
+    "const { getJson } = require('./http');\nif (process.env.LEGACY) {\n  exports.getJson = getJson;\n}\n",
+  'web/src/cjs/through-loose-http.js':
+    "const { getJson } = require('./loose-http');\nexports.loadLooseWrapped = () => getJson('/api/loose-wrapped');\n",
+  // A wrapper that sends two requests for each call.
+  'web/src/mirror.js': [
+    'export function mirror(path) {',
+    "  fetch('/internal' + path);",
+    "  return fetch('/api' + path);",
+    '}',
+    '',
+  ].join('\n'),
+  'web/src/mirror-literal.js':
+    "import { mirror } from './mirror';\nexport const mirrorLiteral = () => mirror('/v1/mirror');\n",
+  'web/src/mirror-base.js':
+    "import { mirror } from './mirror';\nconst V1 = '/v1';\nexport const mirrorUnderBase = () => mirror(`${V1}/mirror`);\n",
+  // A wrapper whose two requests reach one route.
+  'web/src/retry.js': [
+    'export function retrying(url) {',
+    '  fetch(url);',
+    "  return fetch(url + '?retry=1');",
+    '}',
+    '',
+  ].join('\n'),
+  'web/src/retry-literal.js':
+    "import { retrying } from './retry';\nexport const retryLiteral = () => retrying('/api/v1/retried');\n",
+  'web/src/retry-base.js':
+    "import { retrying } from './retry';\nconst V1 = '/api/v1';\nexport const retryUnderBase = () => retrying(`${V1}/retried`);\n",
+  // A wrapper that reads its URL only when it knows how the URL opens.
+  'web/src/rooted.js': [
+    'export function rooted(url) {',
+    "  return fetch(url.startsWith('/') ? url : `/${url}`);",
+    '}',
+    '',
+  ].join('\n'),
+  'web/src/rooted-base.js':
+    "import { rooted } from './rooted';\nconst V1 = '/api/v1';\nexport const rootedUnderBase = () => rooted(`${V1}/rooted`);\n",
   // A dynamic route of the same repository, which any two segments fill.
   'app/api/[tenant]/[scope]/ledger/route.ts':
     'export async function GET() {\n  return Response.json({ ledger: [] });\n}\n',
@@ -189,6 +260,28 @@ describe('a request URL that opens with a base constant', () => {
       .filter((rel) => rel.type === 'FETCHES' && rel.targetId === `Route:${identity}`)
       .map((rel) => String(result.graph.getNode(rel.sourceId)?.properties.filePath))
       .sort();
+
+  /** The routes `file` has a FETCHES edge to. */
+  const routesOf = (file: string) =>
+    relationships
+      .filter(
+        (rel) =>
+          rel.type === 'FETCHES' &&
+          String(result.graph.getNode(rel.sourceId)?.properties.filePath) === file,
+      )
+      .map((rel) => rel.targetId)
+      .sort();
+
+  /** The `base:` fields of the FETCHES edge from `file` to the route `identity`. */
+  const basesOf = (file: string, identity: string) =>
+    relationships
+      .filter(
+        (rel) =>
+          rel.type === 'FETCHES' &&
+          rel.targetId === `Route:${identity}` &&
+          String(result.graph.getNode(rel.sourceId)?.properties.filePath) === file,
+      )
+      .flatMap((rel) => rel.reason.split('|').filter((field) => field.startsWith('base:')));
 
   /** Files with a FETCHES edge to any route. */
   const linkedFiles = () =>
@@ -268,6 +361,16 @@ describe('a request URL that opens with a base constant', () => {
     // that reaches one route carries no count.
     expect(fetchCountsOf('web/src/sync.js')).toEqual(['fetches:2', 'fetches:2']);
     expect(fetchCountsOf('web/src/imported.ts')).toEqual([undefined]);
+    // The edge drawn under the base names it; the edge of the written URL does not.
+    expect(basesOf('web/src/sync.js', 'POST /api/ext/sync')).toEqual(['base:API_BASE=/api']);
+    expect(basesOf('web/src/sync.js', 'POST /ext/sync')).toEqual([]);
+    expect(basesOf('web/src/versioned.js', 'GET /api/v1/users')).toEqual([
+      'base:VERSIONED=/api/v1',
+    ]);
+    expect(basesOf('web/src/literal.js', 'GET /api/users')).toEqual([]);
+    // A wrapper call linked under its base names it as a direct request does.
+    expect(basesOf('web/src/wrapper.js', 'GET /api/users')).toEqual(['base:API_BASE=/api']);
+    expect(basesOf('web/src/prefixing-wrapper.js', 'GET /api/v1/users')).toEqual(['base:V1=/v1']);
     // A proven consumer is not counted a second time as an unverified one.
     for (const identity of ['POST /api/ext/sync', 'POST /ext/sync'])
       expect(
@@ -282,6 +385,33 @@ describe('a request URL that opens with a base constant', () => {
       'web/src/worker.js',
       'web/src/wrapper-proxy.js',
     ]);
+    for (const file of ['web/src/proxy.js', 'web/src/worker.js', 'web/src/wrapper-proxy.js']) {
+      expect(routesOf(file)).toEqual(['Route:GET /jobs']);
+      expect(basesOf(file, 'GET /jobs')).toEqual([]);
+    }
+  });
+
+  it('counts each request of a wrapper that sends two, with a base as without', () => {
+    // The wrapper prepends its own prefix: only the path under the base is served.
+    const both = ['Route:GET /api/v1/mirror', 'Route:GET /internal/v1/mirror'];
+    for (const file of ['web/src/mirror-literal.js', 'web/src/mirror-base.js']) {
+      expect(routesOf(file)).toEqual(both);
+      expect(fetchCountsOf(file)).toEqual(['fetches:2', 'fetches:2']);
+    }
+    // Two requests that reach one route are two requests still.
+    for (const file of ['web/src/retry-literal.js', 'web/src/retry-base.js']) {
+      expect(routesOf(file)).toEqual(['Route:GET /api/v1/retried']);
+      expect(fetchCountsOf(file)).toEqual(['fetches:2']);
+    }
+  });
+
+  it('links a wrapper call whose URL the wrapper reads under the base alone', () => {
+    // As written, the URL opens with `${V1}` and the wrapper cannot tell
+    // whether it opens with a slash: the two readings do not pair up.
+    const file = 'web/src/rooted-base.js';
+    expect(routesOf(file)).toEqual(['Route:GET /api/v1/rooted']);
+    expect(basesOf(file, 'GET /api/v1/rooted')).toEqual(['base:V1=/api/v1']);
+    expect(fetchCountsOf(file)).toEqual([undefined]);
   });
 
   it('does not read a parameter that shadows the import, nor guess a package module', () => {
@@ -292,6 +422,22 @@ describe('a request URL that opens with a base constant', () => {
 
   it('reads no base from a name two star exports give two constants', () => {
     expect(consumersOf('GET /api/conflict')).toEqual([]);
+  });
+
+  it('reads no base from a name that another export of the barrel claims', () => {
+    // A function behind the second star export, and a class declared in the barrel.
+    expect(consumersOf('GET /api/mixed')).toEqual([]);
+    expect(consumersOf('GET /api/shadowed')).toEqual([]);
+  });
+
+  it('reads no base from a name `export * as` gives a module', () => {
+    expect(consumersOf('GET /api/starred')).toEqual([]);
+  });
+
+  it('reads no base through a CommonJS forward made in a branch', () => {
+    expect(consumersOf('GET /api/loose')).toEqual([]);
+    // The wrapper behind the same kind of forward is still followed.
+    expect(consumersOf('GET /api/loose-wrapped')).toEqual(['web/src/cjs/through-loose-http.js']);
   });
 
   it('reads no base from a member of a namespace', () => {
@@ -341,6 +487,9 @@ describe('one request whose two readings reach one route', () => {
         'export const loadStatusThroughWrapper = () => getJson(`${API}/api/status`);',
         '',
       ].join('\n'),
+      // Only the path under the base reaches the route, the one of this repository.
+      'web/under-base.js':
+        "const V1 = '/api/v1';\nexport const loadV1Status = () => fetch(`${V1}/status`);\n",
     };
     for (const [file, source] of Object.entries(sources)) {
       await fs.mkdir(path.dirname(path.join(repo, file)), { recursive: true });
@@ -368,6 +517,17 @@ describe('one request whose two readings reach one route', () => {
     expect(edges[0].reason).not.toContain('fetches:');
   });
 
+  it('reads a base in a repository that has a single route', () => {
+    const edges = relationships.filter(
+      (rel) =>
+        rel.type === 'FETCHES' &&
+        String(result.graph.getNode(rel.sourceId)?.properties.filePath) === 'web/under-base.js',
+    );
+    expect(edges.map((rel) => rel.reason)).toEqual([
+      expect.stringMatching(/^fetch-url-match\|.*base:V1=\/api\/v1$/),
+    ]);
+  });
+
   it('counts two requests of one file as two', () => {
     const [edge, ...others] = relationships.filter(
       (rel) =>
@@ -376,5 +536,99 @@ describe('one request whose two readings reach one route', () => {
     );
     expect(others).toEqual([]);
     expect(edge.reason.split('|')).toContain('fetches:2');
+  });
+});
+
+describe('the group contracts of requests linked under a base', () => {
+  let repo: string;
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    repo = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-fetch-url-base-group-'));
+    const sources: Record<string, string> = {
+      'server/index.js': [
+        `const express = require('express');`,
+        'const app = express();',
+        `app.post('/api/orders', (req, res) => res.json({ ok: true }));`,
+        `app.delete('/api/sessions', (req, res) => res.json({ ok: true }));`,
+        'module.exports = app;',
+        '',
+      ].join('\n'),
+      'web/constants.js': `export const API_BASE = '/api';\n`,
+      'web/client.js': [
+        `import { API_BASE } from './constants';`,
+        'export async function createOrder(body) {',
+        "  return fetch(`${API_BASE}/orders`, { method: 'POST', body });",
+        '}',
+        'export async function endSession() {',
+        "  return fetch(`${API_BASE}/sessions`, { method: 'DELETE' });",
+        '}',
+        '',
+      ].join('\n'),
+    };
+    for (const [file, source] of Object.entries(sources)) {
+      await fs.mkdir(path.dirname(path.join(repo, file)), { recursive: true });
+      await fs.writeFile(path.join(repo, file), source);
+    }
+    result = await runPipelineFromRepo(repo, () => {}, {});
+  }, 120_000);
+
+  afterAll(async () => {
+    await fs.rm(repo, { recursive: true, force: true });
+  });
+
+  it('gives each contract the method and the function of its request', async () => {
+    // The rows the extractor asks the graph for, from the pipeline's own graph.
+    const edges: Record<string, unknown>[] = [];
+    result.graph.forEachRelationship((rel) => {
+      if (rel.type !== 'FETCHES') return;
+      edges.push({
+        fileId: rel.sourceId,
+        filePath: result.graph.getNode(rel.sourceId)?.properties.filePath,
+        routePath: result.graph.getNode(rel.targetId)?.properties.name,
+        routeId: rel.targetId,
+        fetchReason: rel.reason,
+      });
+    });
+    const symbols: Record<string, unknown>[] = [];
+    for (const node of result.graph.iterNodes())
+      if (node.label === 'Function')
+        symbols.push({
+          uid: node.id,
+          name: node.properties.name,
+          filePath: node.properties.filePath,
+          startLine: node.properties.startLine,
+          endLine: node.properties.endLine,
+          labels: [node.label],
+        });
+    expect(edges.map((edge) => `${edge.routePath} ${edge.fetchReason}`).sort()).toEqual([
+      expect.stringMatching(/^\/api\/orders fetch-url-match\|.*base:API_BASE=\/api$/),
+      expect.stringMatching(/^\/api\/sessions fetch-url-match\|.*base:API_BASE=\/api$/),
+    ]);
+
+    const rows = async (query: string, params?: Record<string, unknown>) => {
+      if (query.includes('HANDLES_ROUTE')) return [];
+      if (query.includes("'FETCHES'")) return edges;
+      if (!query.includes('UNION ALL')) return [];
+      const asked = Array.isArray(params?.filePaths)
+        ? params.filePaths.map(String)
+        : [String(params?.filePath ?? '')];
+      return symbols.filter((symbol) => asked.includes(String(symbol.filePath)));
+    };
+    const contracts = await new HttpRouteExtractor().extract(rows, repo, {
+      id: 'web',
+      path: 'web',
+      repoPath: repo,
+      storagePath: path.join(repo, '.gitnexus'),
+    });
+    expect(
+      contracts
+        .filter((c) => c.role === 'consumer' && c.meta.extractionStrategy === 'graph_assisted')
+        .map((c) => [c.contractId, c.symbolName])
+        .sort(),
+    ).toEqual([
+      ['http::DELETE::/api/sessions', 'endSession'],
+      ['http::POST::/api/orders', 'createOrder'],
+    ]);
   });
 });

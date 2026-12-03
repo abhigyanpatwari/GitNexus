@@ -2,6 +2,10 @@
  * A base constant lives in one module and the requests through it in others.
  * When only the constant changes, an incremental analyze must move the links
  * of the unchanged clients, and agree with a full analyze of the same commit.
+ *
+ * The test opens the graph database, so it runs in the `lbug-db` project
+ * (`vitest.config.ts`, and `scripts/cross-platform-tests.ts` for the other
+ * platforms).
  */
 import fs from 'node:fs/promises';
 import path from 'node:path';

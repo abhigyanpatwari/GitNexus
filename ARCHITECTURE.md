@@ -247,7 +247,10 @@ under the path the constant holds (`/api/users`) as well as written, where the
 leading `${…}` is read as an origin. The path is read per file in
 `route-extractors/fetch-url-base.ts`; an imported base is resolved through the
 same export walk as a wrapper. Both readings are kept because a proxy may drop
-the prefix; a base that holds no path leaves only the URL as written.
+the prefix; a base that holds no path leaves only the URL as written. The edge
+drawn under the base adds `|base:<name>=<path>` to its reason: the route's path
+is then not the path the request is written with, and the group extractor finds
+a direct request by that name to give the contract its method and its function.
 
 A `FETCHES` edge is file-level. Its reason also names the callables whose spans
 contain the request sites (`|via:<id>`, under the same containment rule as the

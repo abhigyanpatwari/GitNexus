@@ -121,12 +121,12 @@ describe('FETCHES consumer attribution (#3644)', () => {
       // The URL as written matches both, with nothing to tell them apart.
       ['/items/a', ['GET /items/a']],
       ['/items/b', ['GET /items/b']],
-      ['/api/items/:id', ['GET /api/items/:id']],
+      ['/api/items/[id]', ['GET /api/items/[id]']],
     ]);
 
     processNextjsFetchRoutes(graph, [written, based], routes);
 
-    // One edge, so no `fetches:` field.
+    // One request, and one route linked: no `fetches:` field.
     expect(reasons(graph)).toEqual(['fetch-url-match']);
   });
 
@@ -147,6 +147,48 @@ describe('FETCHES consumer attribution (#3644)', () => {
 
     // The tied request and the linked one: two requests, one edge.
     expect(reasons(graph)).toEqual(['fetch-url-match|fetches:2']);
+  });
+
+  it('names on the edge the base its request was linked under', () => {
+    const graph = createKnowledgeGraph();
+    const written: ExtractedFetchCall = { ...site(3, FILE, '`${API}/repos`'), site: 0 };
+    const based: ExtractedFetchCall = {
+      ...written,
+      fetchURL: '`/api/repos`',
+      underBase: 'API=/api',
+    };
+    const other: ExtractedFetchCall = {
+      ...site(9, FILE, '`/api/repos`'),
+      site: 1,
+      underBase: 'ADMIN_API=/api',
+    };
+    // A name that holds the field separator cannot be carried.
+    const piped: ExtractedFetchCall = { ...site(12, FILE, '`/api/repos`'), underBase: 'A|B=/api' };
+    const routes = new Map([
+      ['/api/repos', ['GET /api/repos']],
+      ['/repos', ['GET /repos']],
+    ]);
+
+    processNextjsFetchRoutes(graph, [written, based, other, piped], routes);
+
+    // The edge the written URL links names no base; the other names both, sorted.
+    expect(reasons(graph).sort()).toEqual([
+      'fetch-url-match|fetches:4',
+      'fetch-url-match|fetches:4|base:ADMIN_API=/api|base:API=/api',
+    ]);
+  });
+
+  it('counts nothing for a request that matches no route', () => {
+    for (const unserved of [
+      site(8, FILE, '/api/unserved'),
+      // A reading under a base that no route serves, of a request of its own.
+      { ...site(8, FILE, '/api/unserved'), site: 1 },
+    ]) {
+      const graph = createKnowledgeGraph();
+      processNextjsFetchRoutes(graph, [site(3), unserved], REPOS);
+      // One request reaches the route: the file is no multi-fetch consumer.
+      expect(reasons(graph)).toEqual(['fetch-url-match']);
+    }
   });
 
   it('counts two calls that share no site as two, readings or not', () => {

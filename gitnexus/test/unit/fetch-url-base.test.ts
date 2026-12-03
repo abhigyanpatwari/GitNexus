@@ -7,13 +7,22 @@ import { describe, expect, it } from 'vitest';
 import Parser from 'tree-sitter';
 import JavaScript from 'tree-sitter-javascript';
 import TypeScript from 'tree-sitter-typescript';
-import { createFetchWrapperContext } from '../../src/core/ingestion/route-extractors/fetch-wrapper.js';
 import {
+  createFetchWrapperContext,
+  type FetchWrapperCall,
+  type FetchWrapperReexport,
+} from '../../src/core/ingestion/route-extractors/fetch-wrapper.js';
+import { resolveFetchWrapperTargets } from '../../src/core/ingestion/route-extractors/fetch-wrapper-index.js';
+import type { FetchWrapperDef } from '../../src/core/ingestion/workers/parse-worker.js';
+import {
+  readUrlBasePath,
   resolveFetchUrlBases,
+  urlBaseLabel,
   urlBaseName,
   withUrlBasePath,
   type FetchUrlBase,
   type FetchUrlConstant,
+  type UrlBaseScope,
 } from '../../src/core/ingestion/route-extractors/fetch-url-base.js';
 import { normalizeFetchURL } from '../../src/core/ingestion/route-extractors/nextjs.js';
 import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
@@ -141,7 +150,7 @@ for (const [name, grammar, provider, filePath] of grammars) {
         expected: '/api',
       },
       {
-        label: 'a default beside a write to a local process',
+        label: 'a default beside a local process write',
         declaration:
           "function setEnv(process) { process.env.OTHER = 'x'; }\nconst API = process.env.API_URL || '/api';",
         expected: '/api',
@@ -318,6 +327,166 @@ for (const [name, grammar, provider, filePath] of grammars) {
       },
       { label: 'a let never assigned again', declaration: `let API = '/api';`, expected: '/api' },
       { label: 'a var never assigned again', declaration: `var API = '/api';`, expected: '/api' },
+      {
+        label: 'a version written as a number',
+        declaration: 'const VERSION = 2;\nconst API = `/api/v${VERSION}`;',
+        expected: '/api/v2',
+      },
+      {
+        label: 'a call given a key of the environment',
+        declaration: "const API = `${Deno.env.get('API_URL')}/api`;",
+        expected: '/api',
+      },
+      {
+        label: 'an origin trimmed by a pattern',
+        declaration: "const API = location.origin.replace(/\\/$/, '') + '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'an origin cut by numbers',
+        declaration: 'const API = `${location.href.slice(0, -1)}/api`;',
+        expected: '/api',
+      },
+      {
+        label: 'a choice between two origins',
+        declaration: "const API = (window.API_HOST || location.origin) + '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'an awaited call of a global',
+        declaration: "const API = (await getOrigin()) + '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'a default read through an alias',
+        declaration: "const env = process.env;\nconst API = env.API_URL || '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'a default beside a destructured read',
+        declaration:
+          "const { NODE_ENV } = process.env;\nconst API = process.env.API_URL || '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'a default after a globalThis read',
+        declaration: "const API = globalThis.process.env.API_URL || '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'a default after a keyed process read',
+        declaration: "const API = process['env'].API_URL || '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'an origin beside a write to another name',
+        declaration: "window.TITLE = 'x';\nconst API = `${location.origin}/api`;",
+        expected: '/api',
+      },
+      {
+        label: 'the highest port',
+        declaration: "const API = 'http://localhost:65535/api';",
+        expected: '/api',
+      },
+      {
+        label: 'a port joined to strings',
+        declaration: "const PORT = 3001;\nconst API = 'http://localhost:' + PORT + '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'a default port',
+        declaration: 'const API = `http://localhost:${process.env.PORT || 3001}/api`;',
+        expected: '/api',
+      },
+      {
+        label: 'two numbers side by side',
+        declaration: 'const MAJOR = 1;\nconst MINOR = 2;\nconst API = `/api/v${MAJOR}${MINOR}`;',
+        expected: '/api/v12',
+      },
+      {
+        label: 'a loopback URL with an empty port',
+        declaration: "const API = 'http://localhost:/api';",
+        expected: '/api',
+      },
+      {
+        label: 'a zero',
+        declaration: 'const MAJOR = 0;\nconst API = `/api/v${MAJOR}`;',
+        expected: '/api/v0',
+      },
+      {
+        label: 'a default beside an assigned read',
+        declaration:
+          "let mode;\nmode = process.env.NODE_ENV;\nconst API = process.env.API_URL || '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'a default beside an appended read',
+        declaration:
+          "let log = '';\nlog += process.env.NODE_ENV;\nconst API = process.env.API_URL || '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'a keyed member of a global',
+        declaration: "const API = `${window['API_HOST']}/api`;",
+        expected: '/api',
+      },
+      {
+        label: 'a member of a choice between globals',
+        declaration: 'const API = `${(window.settings ?? self.settings).host}/api`;',
+        expected: '/api',
+      },
+      {
+        label: 'a member of either of two globals',
+        declaration: 'const API = `${(window.settings || self.settings).host}/api`;',
+        expected: '/api',
+      },
+      {
+        label: 'a number joined to a string',
+        declaration: "const VERSION = 2;\nconst API = `/api/v${VERSION + '-beta'}`;",
+        expected: '/api/v2-beta',
+      },
+      {
+        label: 'a number after a number and a string',
+        declaration: "const VERSION = 2;\nconst API = `/api/v${VERSION + '.' + 1}`;",
+        expected: '/api/v2.1',
+      },
+      {
+        label: 'a default after a nullish chain of reads',
+        declaration: "const API = (process.env.A_URL ?? process.env.B_URL) || '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'a default after two reads joined by &&',
+        declaration: "const API = (process.env.A_HOST && process.env.B_PATH) || '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'a default beside a typeof guard',
+        declaration:
+          "if (typeof process !== 'undefined') boot();\nconst API = process.env.API_URL || '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'a default beside other uses of process',
+        declaration: "const cwd = process.cwd();\nconst API = process.env.API_URL || '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'a default beside the URL of the module',
+        declaration:
+          "const here = new URL('.', import.meta.url);\nconst API = import.meta.env.VITE_API || '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'a global beside a member of that name',
+        declaration: "const state = {};\nstate.origin = 'x';\nconst API = origin + '/api';",
+        expected: '/api',
+      },
+      {
+        label: 'a name the body of a function declares',
+        declaration: "const API = '/api';\nfunction load() {\n  function API() {}\n}",
+        expected: '/api',
+      },
     ])('reads $label', ({ declaration, expected }) => {
       expect(baseOf(`${declaration}\n${use}`)).toEqual(path(expected));
     });
@@ -414,6 +583,14 @@ for (const [name, grammar, provider, filePath] of grammars) {
       {
         label: 'an element of an array of the file',
         declaration: "const roots = ['/api'];\nconst API = `${roots[0]}/v1`;",
+      },
+      {
+        label: 'a member of an empty object of the file',
+        declaration: 'const config = {};\nconst API = `${config.api}/v1`;',
+      },
+      {
+        label: 'an element of an empty array of the file',
+        declaration: 'const hosts = [];\nconst API = `${hosts[0]}/v1`;',
       },
       {
         label: 'a member of an object literal',
@@ -578,6 +755,350 @@ for (const [name, grammar, provider, filePath] of grammars) {
         label: 'a parent segment joined from parts',
         declaration: `const ROOT = '/api/..';\nconst API = ROOT + '/admin';`,
       },
+      { label: 'a port out of range', declaration: "const API = 'http://localhost:99999/api';" },
+      { label: 'a port of six digits', declaration: "const API = 'http://localhost:123456/api';" },
+      {
+        label: 'a number with a leading zero',
+        declaration: 'const VERSION = 010;\nconst API = `/api/v${VERSION}`;',
+      },
+      {
+        label: 'a number with a separator',
+        declaration: 'const PORT = 3_001;\nconst API = `http://localhost:${PORT}/api`;',
+      },
+      {
+        label: 'a hexadecimal number',
+        declaration: 'const VERSION = 0x10;\nconst API = `/api/v${VERSION}`;',
+      },
+      {
+        label: 'a number too long to be exact',
+        declaration: 'const ID = 12345678901234567890;\nconst API = `/api/${ID}`;',
+      },
+      { label: 'a call given a path', declaration: "const API = `${readEnv('/v2')}/api`;" },
+      {
+        label: 'a call given an origin and a word',
+        declaration: "const API = `${join(location.origin, 'v2')}/api`;",
+      },
+      { label: 'a call given two keys', declaration: "const API = `${pick('api', 'v2')}/v1`;" },
+      {
+        label: 'an origin rewritten by words',
+        declaration: "const API = location.origin.replace('http:', 'https:') + '/api';",
+      },
+      {
+        label: 'a conditional of an origin and a path',
+        declaration: "const API = (flag ? location.origin : '/v2') + '/api';",
+      },
+      {
+        label: 'a member the file writes',
+        declaration: "window.API_ROOT = '/v2';\nconst API = `${window.API_ROOT}/v1`;",
+      },
+      {
+        label: 'a member the file appends to',
+        declaration: "window.API_ROOT += '/v2';\nconst API = `${window.API_ROOT}/v1`;",
+      },
+      {
+        label: 'a member the file updates',
+        declaration: 'state.count++;\nconst API = `${state.host}/api`;',
+      },
+      {
+        label: 'a member Object.assign writes',
+        declaration:
+          "Object.assign(window, { API_ROOT: '/v2' });\nconst API = `${window.API_ROOT}/v1`;",
+      },
+      {
+        label: 'a member Object.defineProperty writes',
+        declaration:
+          "Object.defineProperty(window.config, 'root', { value: '/v2' });\nconst API = `${window.config.root}/v1`;",
+      },
+      {
+        label: 'a name written with an escape',
+        declaration: "const ROOT = '/v2';\nconst API = `${\\u0052OOT}/v1`;",
+      },
+      {
+        label: 'a part declared by var in a branch',
+        declaration: "if (flag) {\n  var ROOT = '/api';\n}\nconst API = `${ROOT}/v1`;",
+      },
+      { label: 'a var declared in a branch', declaration: "if (flag) {\n  var API = '/api';\n}" },
+      {
+        label: 'a var declared in a loop',
+        declaration: "for (const item of items) {\n  var API = '/api';\n}",
+      },
+      {
+        label: 'a var declared in a try block',
+        declaration: "try {\n  var API = '/api';\n} catch {}",
+      },
+      { label: 'a var declared in a block', declaration: "{\n  var API = '/api';\n}" },
+      { label: 'a var declared in a loop head', declaration: "for (var API = '/api'; ; ) break;" },
+      { label: 'a base beside a call to eval', declaration: "eval(code);\nconst API = '/api';" },
+      {
+        label: 'a variable set through an alias',
+        declaration:
+          "const env = process.env;\nenv.API_URL = '/v2';\nconst API = process.env.API_URL || '/api';",
+      },
+      {
+        label: 'an alias of a written environment',
+        declaration:
+          "const env = import.meta.env;\nimport.meta.env.VITE_API = '/v2';\nconst API = `${env.VITE_API}/api`;",
+      },
+      {
+        label: 'an environment given to a call',
+        declaration:
+          "Object.assign(process.env, { API_URL: '/v2' });\nconst API = process.env.API_URL || '/api';",
+      },
+      {
+        label: 'an environment alias given to a call',
+        declaration: "const env = process.env;\nsetup(env);\nconst API = env.API_URL || '/api';",
+      },
+      {
+        label: 'an environment alias exported whole',
+        declaration:
+          "const env = process.env;\nmodule.exports = { env };\nconst API = env.API_URL || '/api';",
+      },
+      {
+        label: 'an alias of an environment alias',
+        declaration:
+          "const env = process.env;\nconst other = env;\nother.API_URL = '/v2';\nconst API = process.env.API_URL || '/api';",
+      },
+      {
+        label: 'a variable set by a key of process',
+        declaration:
+          "process['env'].API_URL = '/v2';\nconst API = `${globalThis.process.env.API_URL}/api`;",
+      },
+      {
+        label: 'a variable set through globalThis',
+        declaration:
+          "globalThis.process.env.API_URL = '/v2';\nconst API = process['env'].API_URL + '/api';",
+      },
+      {
+        label: 'an environment variable the file deletes',
+        declaration: "delete process.env.API_URL;\nconst API = process.env.API_URL || '/api';",
+      },
+      {
+        label: 'a variable set by a pattern',
+        declaration: "[process.env.API_URL] = list;\nconst API = process.env.API_URL || '/api';",
+      },
+      {
+        label: 'a default after a computed variable',
+        declaration: "const API = process.env[name] || '/api';",
+      },
+      {
+        label: 'an origin read by a computed key',
+        declaration: 'const API = `${process.env[name]}/api`;',
+      },
+      {
+        label: 'the base URL Vite sets, by an alias',
+        declaration: 'const env = import.meta.env;\nconst API = `${env.BASE_URL}/api`;',
+      },
+      { label: 'the mode Vite sets', declaration: 'const API = `${import.meta.env.MODE}/api`;' },
+      {
+        label: 'a default after the base URL Vite sets',
+        declaration: "const API = import.meta.env.BASE_URL || '/api';",
+      },
+      {
+        label: 'an environment of an object of the file',
+        declaration:
+          "const host = { process: { env: {} } };\nconst API = host.process.env.API_URL || '/api';",
+      },
+      {
+        label: 'a sum of two numbers',
+        declaration: 'const MAJOR = 1;\nconst MINOR = 2;\nconst API = `/api/v${MAJOR + MINOR}`;',
+      },
+      {
+        label: 'a number chosen by its value',
+        declaration: 'const VERSION = 0;\nconst API = `/api/v${VERSION || 2}`;',
+      },
+      {
+        label: 'a default port plus one',
+        declaration: 'const API = `http://localhost:${(process.env.PORT || 3000) + 1}/api`;',
+      },
+      {
+        label: 'a local process behind globalThis',
+        declaration:
+          "var process = { env: {} };\nconst API = globalThis.process.env.API_URL || '/api';",
+      },
+      {
+        label: 'a variable the file counts up',
+        declaration: "process.env.RETRIES++;\nconst API = process.env.API_URL || '/api';",
+      },
+      {
+        label: 'a variable set by an object pattern',
+        declaration:
+          "({ api: process.env.API_URL } = settings);\nconst API = process.env.API_URL || '/api';",
+      },
+      {
+        label: 'a variable set by a rest pattern',
+        declaration: "[...process.env.API_URL] = list;\nconst API = process.env.API_URL || '/api';",
+      },
+      {
+        label: 'a variable set by a pattern default',
+        declaration:
+          "[process.env.API_URL = '/v2'] = list;\nconst API = process.env.API_URL || '/api';",
+      },
+      {
+        label: 'a variable set by a loop',
+        declaration:
+          "for (process.env.API_URL of list) break;\nconst API = process.env.API_URL || '/api';",
+      },
+      {
+        label: 'an environment used as a key',
+        declaration:
+          "const seen = registry[process.env];\nconst API = process.env.API_URL || '/api';",
+      },
+      {
+        label: 'a URL built on a path',
+        declaration: "const API = `${new URL('/v2', location.origin)}/api`;",
+      },
+      { label: 'a call given a negation', declaration: 'const API = `${getHost(!secure)}/api`;' },
+      {
+        label: 'a sum with an assigned number',
+        declaration: 'let major;\nconst API = `/api/v${(major = 1) + 2}`;',
+      },
+      {
+        label: 'a member Object.defineProperties writes',
+        declaration:
+          "Object.defineProperties(window, { API_ROOT: { value: '/v2' } });\nconst API = `${window.API_ROOT}/v1`;",
+      },
+      {
+        label: 'a member Reflect.set writes',
+        declaration:
+          "Reflect.set(window, 'API_ROOT', '/v2');\nconst API = `${window.API_ROOT}/v1`;",
+      },
+      {
+        label: 'a member Reflect.defineProperty writes',
+        declaration:
+          "Reflect.defineProperty(window, 'API_ROOT', { value: '/v2' });\nconst API = `${window.API_ROOT}/v1`;",
+      },
+      {
+        label: 'a global the file assigns',
+        declaration: "API_ROOT = '/v2';\nconst API = `${API_ROOT}/v1`;",
+      },
+      {
+        label: 'a global the file appends to',
+        declaration: "API_ROOT += '/v2';\nconst API = `${API_ROOT}/v1`;",
+      },
+      {
+        label: 'a member an array pattern writes',
+        declaration: "[window.API_ROOT] = ['/v2'];\nconst API = `${window.API_ROOT}/v1`;",
+      },
+      {
+        label: 'a member an object pattern writes',
+        declaration:
+          '({ root: window.API_ROOT } = settings);\nconst API = `${window.API_ROOT}/v1`;',
+      },
+      {
+        label: 'a global a shorthand pattern writes',
+        declaration: '({ API_ROOT } = settings);\nconst API = `${API_ROOT}/v1`;',
+      },
+      {
+        label: 'an environment destructured from process',
+        declaration:
+          "const { env } = process;\nenv.API_URL = '/v2';\nconst API = process.env.API_URL || '/api';",
+      },
+      {
+        label: 'a process under another name',
+        declaration:
+          "const proc = process;\nproc.env.API_URL = '/v2';\nconst API = process.env.API_URL || '/api';",
+      },
+      {
+        label: 'a default read through a renamed process',
+        declaration: "const proc = process;\nconst API = proc.env.API_URL || '/api';",
+      },
+      {
+        label: 'a process given to a call',
+        declaration: "setup(process);\nconst API = process.env.API_URL || '/api';",
+      },
+      {
+        label: 'a process destructured from a global',
+        declaration:
+          "const { process: proc } = globalThis;\nproc.env.API_URL = '/v2';\nconst API = process.env.API_URL || '/api';",
+      },
+      {
+        label: 'a process taken whole from a global',
+        declaration:
+          "const { process } = globalThis;\nconst API = globalThis.process.env.API_URL || '/api';",
+      },
+      {
+        label: 'a variable set through a renamed global',
+        declaration:
+          "const root = globalThis;\nroot.process.env.API_URL = '/v2';\nconst API = process.env.API_URL || '/api';",
+      },
+      {
+        label: 'a variable set by an escaped property',
+        declaration:
+          "process.\\u0065nv.API_URL = '/v2';\nconst API = process.env.API_URL || '/api';",
+      },
+      {
+        label: 'a computed member of process',
+        declaration: "process[`env`].API_URL = '/v2';\nconst API = process.env.API_URL || '/api';",
+      },
+      {
+        label: 'import.meta under another name',
+        declaration: 'const meta = import.meta;\nconst API = `${meta.env.BASE_URL}/api`;',
+      },
+      {
+        label: 'a default read through a renamed meta',
+        declaration: "const meta = import.meta;\nconst API = meta.env.VITE_API || '/api';",
+      },
+      {
+        label: 'import.meta given to a call',
+        declaration: "setup(import.meta);\nconst API = import.meta.env.VITE_API || '/api';",
+      },
+      {
+        label: 'a member a loop assigns',
+        declaration: 'for (window.API_ROOT of roots) break;\nconst API = `${window.API_ROOT}/v1`;',
+      },
+      {
+        label: 'a member written through an alias',
+        declaration:
+          "const page = window;\npage.API_ROOT = '/v2';\nconst API = `${window.API_ROOT}/v1`;",
+      },
+      {
+        label: 'a member written through two aliases',
+        declaration:
+          "const page = window;\nconst view = page;\nview.API_ROOT = '/v2';\nconst API = `${window.API_ROOT}/v1`;",
+      },
+      {
+        label: 'a member of another name of the global',
+        declaration: "window.API_ROOT = '/v2';\nconst API = `${globalThis.API_ROOT}/v1`;",
+      },
+      {
+        label: 'a global written as a member',
+        declaration: "window.API_ROOT = '/v2';\nconst API = `${API_ROOT}/v1`;",
+      },
+      {
+        label: 'a member of a global assigned bare',
+        declaration: "API_ROOT = '/v2';\nconst API = `${window.API_ROOT}/v1`;",
+      },
+      {
+        label: 'a member written through a part of it',
+        declaration:
+          "const settings = config.api;\nsettings.origin = '/v2';\nconst API = `${config.api.origin}/v1`;",
+      },
+      {
+        label: 'a default beside a destructured process',
+        declaration:
+          "function setup() { const { process } = globalThis; process.env.API_URL = '/v2'; }\nconst API = process.env.API_URL || '/api';",
+      },
+      {
+        label: 'a sum of numbers inside the value',
+        declaration: "const API = '/v' + (1 + 2 + '');",
+      },
+      {
+        label: 'a number that names itself',
+        declaration: "const n = n + 1;\nconst API = '/v' + n;",
+      },
+      {
+        label: 'a global an array pattern assigns',
+        declaration: "[host] = ['/v2'];\nconst API = host + '/api';",
+      },
+      {
+        label: 'a global a pair of a pattern assigns',
+        declaration: "({ a: host } = settings);\nconst API = host + '/api';",
+      },
+      {
+        label: 'an origin a block function also names',
+        declaration:
+          "var host = location.origin;\n{ function host() {} }\nconst API = host + '/api';",
+      },
     ])('declines $label', ({ declaration }) => {
       expect(baseOf(`${declaration}\n${use}`)).toBeUndefined();
     });
@@ -593,8 +1114,131 @@ for (const [name, grammar, provider, filePath] of grammars) {
       { label: 'a brace inside the substitution', url: '`${/* } */ API}/users`' },
       { label: 'a string URL', url: `'/api/users'` },
       { label: 'a concatenation', url: `API + '/users'` },
+      { label: 'a parent segment in the path', url: '`${API}/../admin`' },
+      { label: 'a current segment in the path', url: '`${API}/./users`' },
+      { label: 'an escape in the path', url: '`${API}/\\x2e\\x2e/admin`' },
+      { label: 'a line break in the path', url: '`${API}/\n../admin`' },
+      { label: 'a tab in the path', url: '`${API}/\t../admin`' },
+      {
+        label: 'a parent segment after a later part',
+        url: '`${API}/files${suffix("}?")}/../admin`',
+      },
+      { label: 'a parent segment before a query', url: '`${API}/../admin?x=1`' },
     ])('declines $label', ({ url }) => {
-      expect(baseOf(`const API = '/api';\nconst HOST = '';\nrequest(${url});`)).toBeUndefined();
+      expect(
+        baseOf(`const API = '/api';\nconst HOST = '/host';\nrequest(${url});`),
+      ).toBeUndefined();
+    });
+
+    it.each([
+      { label: 'a brace in a later substitution', url: '`${API}/files${suffix("}?")}/users`' },
+      { label: 'a query added by a later substitution', url: '`${API}/list${q ? `?q=${q}` : ""}`' },
+      { label: 'a parent segment in the query', url: '`${API}/users?next=/../admin`' },
+      { label: 'an escape in the query', url: '`${API}/users?name=a\\\\tb`' },
+      { label: 'a query that opens a later part', url: '`${API}/users/${id}?next=/../admin`' },
+      {
+        label: 'a parent segment after a query part',
+        url: '`${API}/users/${id}?next=${next}/../admin`',
+      },
+    ])('reads the base before $label', ({ url }) => {
+      expect(baseOf(`const API = '/api';\nrequest(${url});`)).toEqual(path('/api'));
+    });
+
+    it('declines a base declared below the name of a member that requests through it', () => {
+      const below = "\nvar API = '/api';";
+      // A computed name runs when the class or the object is created.
+      expect(baseOf(`class Client { [request(\`\${API}/users\`)]() {} }${below}`)).toBeUndefined();
+      expect(baseOf(`const client = { [request(\`\${API}/users\`)]: 1 };${below}`)).toBeUndefined();
+      // The body of a member runs when it is called.
+      expect(baseOf(`class Client { load() { return ${use} } }${below}`)).toEqual(path('/api'));
+      expect(baseOf(`const client = { load: () => request(\`\${API}/users\`) };${below}`)).toEqual(
+        path('/api'),
+      );
+    });
+
+    it('declines a name a script binds otherwise than a module does', () => {
+      // A function expression names itself until the `var` of that name runs.
+      expect(
+        baseOf('const load = function API() {\n  ' + use + "\n  var API = '/api';\n};"),
+      ).toBeUndefined();
+      expect(
+        baseOf("const load = function named() {\n  var API = '/api';\n  " + use + '\n};'),
+      ).toEqual(path('/api'));
+      // A function declared in a block is hoisted out of it.
+      expect(
+        baseOf("const API = '/api';\nfunction load() {\n  { function API() {} }\n  " + use + '\n}'),
+      ).toBeUndefined();
+      // A member of the global object is the `var` of that name.
+      expect(baseOf("var API = '/api';\nwindow.API = '/v2';\n" + use)).toBeUndefined();
+      expect(baseOf("var API = '/api';\nwindow.OTHER = '/v2';\n" + use)).toEqual(path('/api'));
+      // `arguments` writes the parameters of its function, through an arrow too.
+      const load = (statement: string) =>
+        `function load(root) { ${statement} const API = \`\${root}/api\`; return ${use} }`;
+      expect(baseOf(load(''))).toEqual(path('/api'));
+      expect(baseOf(load("arguments[0] = '/v2';"))).toBeUndefined();
+      expect(baseOf(load("const reset = () => { arguments[0] = '/v2'; };"))).toBeUndefined();
+      // A member name runs in the function that creates the class, as what the class extends does.
+      expect(baseOf(load("class Model { [(arguments[0] = '/v2')]() {} }"))).toBeUndefined();
+      expect(baseOf(load("class Model extends (arguments[0] = '/v2', Base) {}"))).toBeUndefined();
+    });
+
+    it('stops at a value nested or spread beyond its limits', () => {
+      const chained = (links: number) =>
+        [
+          "const A0 = '/api';",
+          ...Array.from({ length: links }, (_, index) => `const A${index + 1} = A${index};`),
+          `const API = A${links};`,
+          use,
+        ].join('\n');
+      expect(baseOf(chained(31))).toEqual(path('/api'));
+      expect(baseOf(chained(32))).toBeUndefined();
+      const nested = (levels: number) => {
+        let value = "'/api'";
+        for (let level = 0; level < levels; level++) value = `\`\${${value}}\``;
+        return `const API = ${value};\n${use}`;
+      };
+      expect(baseOf(nested(32))).toEqual(path('/api'));
+      expect(baseOf(nested(33))).toBeUndefined();
+      const spread = (parts: number) => `const API = \`/api${"${''}".repeat(parts)}\`;\n${use}`;
+      expect(baseOf(spread(255))).toEqual(path('/api'));
+      expect(baseOf(spread(256))).toBeUndefined();
+      // A concatenation nests to the left, or to the right when grouped; a
+      // member chain and a call nest inward.
+      const joined = (parts: number) => `const API = '/api'${" + ''".repeat(parts - 1)};\n${use}`;
+      expect(baseOf(joined(33))).toEqual(path('/api'));
+      expect(baseOf(joined(34))).toBeUndefined();
+      const grouped = (parts: number) =>
+        `const API = '/api'${" + (''".repeat(parts - 1)}${')'.repeat(parts - 1)};\n${use}`;
+      expect(baseOf(grouped(33))).toEqual(path('/api'));
+      expect(baseOf(grouped(34))).toBeUndefined();
+      const members = (links: number) =>
+        `const API = \`\${window${'.next'.repeat(links)}}/api\`;\n${use}`;
+      expect(baseOf(members(32))).toEqual(path('/api'));
+      expect(baseOf(members(33))).toBeUndefined();
+      const wrapped = (calls: number) =>
+        `const API = \`\${${'wrap('.repeat(calls)}origin${')'.repeat(calls)}}/api\`;\n${use}`;
+      expect(baseOf(wrapped(32))).toEqual(path('/api'));
+      expect(baseOf(wrapped(33))).toBeUndefined();
+      // A number is one through any chain of bindings: the sum is not joined as text.
+      const summed = (links: number) =>
+        [
+          'const N0 = 1;',
+          ...Array.from({ length: links }, (_, index) => `const N${index + 1} = N${index};`),
+          `const API = \`/api/v\${N${links} + 1}\`;`,
+          use,
+        ].join('\n');
+      expect(baseOf(summed(1))).toBeUndefined();
+      expect(baseOf(summed(20))).toBeUndefined();
+    });
+
+    it('reads a var declared in the body of a function, and none declared deeper', () => {
+      const request = 'return request(`${API}/users`);';
+      expect(baseOf(`function load() { var API = '/api'; ${request} }`)).toEqual(path('/api'));
+      expect(baseOf(`const load = () => { var API = '/api'; ${request} };`)).toEqual(path('/api'));
+      expect(baseOf(`export var API = '/api';\n${use}`)).toEqual(path('/api'));
+      expect(
+        baseOf(`function load() { if (ready) { var API = '/api'; } ${request} }`),
+      ).toBeUndefined();
     });
 
     it('reads the base from a comment-wrapped or parenthesized name', () => {
@@ -605,7 +1249,7 @@ for (const [name, grammar, provider, filePath] of grammars) {
       );
     });
 
-    it('declines a part given by a parameter that has a default, or named process', () => {
+    it('declines a parameter with a default, and an env that is not the environment', () => {
       expect(
         baseOf(
           "function load(base = '/api') { const API = `${base}/v2`; return request(`${API}/users`); }",
@@ -664,6 +1308,15 @@ for (const [name, grammar, provider, filePath] of grammars) {
           .context.calls()
           .map((call) => call.urlBase),
       ).toEqual([path('/api')]);
+    });
+
+    it('takes no URL from a wrapped argument, in an instance field or elsewhere', () => {
+      // Only a string or a template that is the argument itself is a candidate.
+      const calls = (source: string) => context(source).context.calls();
+      expect(
+        calls("class Client { users = request((`${API}/users`)); }\nconst API = '/api';"),
+      ).toEqual([]);
+      expect(calls("const API = '/api';\nrequest((`${API}/users`));")).toEqual([]);
     });
 
     it('declines a base declared after a request made in a static field', () => {
@@ -742,7 +1395,7 @@ for (const [name, grammar, provider, filePath] of grammars) {
       ).toBeUndefined();
     });
 
-    it('declines a member of a namespace import', () => {
+    it('declines a URL that opens with a member of a namespace import', () => {
       expect(
         baseOf("import * as constants from './constants';\nrequest(`${constants.API}/users`);"),
       ).toBeUndefined();
@@ -800,6 +1453,52 @@ for (const [name, grammar, provider, filePath] of grammars) {
       expect(ctx.urlConstants().every((constant) => constant.filePath === filePath)).toBe(true);
     });
 
+    it('records every export of the module, a base or not', () => {
+      const names = (source: string) =>
+        context(source)
+          .context.reexports()
+          .map((entry) => (entry.from ? `${entry.exportedName} forwarded` : entry.exportedName))
+          .sort();
+      expect(
+        names(
+          [
+            'export const version = 3;',
+            'export function load() {}',
+            'export class Client {}',
+            'const hidden = 1;',
+            'let later;',
+            'export { later, hidden as shown };',
+            "export { helper } from './helper';",
+          ].join('\n'),
+        ),
+      ).toEqual(['Client', 'helper forwarded', 'later', 'load', 'shown', 'version']);
+      // A CommonJS export too, whatever it is given and wherever it is assigned.
+      expect(
+        names(
+          [
+            'exports.version = 3;',
+            'module.exports.load = () => {};',
+            'if (legacy) exports.late = compute();',
+            'function helper() {}',
+            'exports.helper = helper;',
+          ].join('\n'),
+        ),
+      ).toEqual(['helper', 'late', 'load', 'version']);
+      expect(names('module.exports = { version: 3, load() {}, [key]: 1 };')).toEqual(['version']);
+      // A member of another object is no export.
+      expect(names('settings.version = 3;')).toEqual([]);
+    });
+
+    it('reads the name a string gives an export', () => {
+      const { context: ctx } = context("const base = '/api';\nexport { base as 'API' };");
+      expect(ctx.urlConstants()).toEqual([{ filePath, exportedNames: ['API'], path: '/api' }]);
+      expect(ctx.reexports()).toEqual([{ filePath, exportedName: 'API' }]);
+      // The empty string is a name too.
+      expect(
+        context("const base = '/api';\nexport { base as '' };").context.urlConstants(),
+      ).toEqual([{ filePath, exportedNames: [''], path: '/api' }]);
+    });
+
     it('lists a base exported as a default value', () => {
       const { context: ctx } = context(`export default process.env.API_URL || '/api';`);
       expect(ctx.urlConstants()).toEqual([{ filePath, exportedNames: ['default'], path: '/api' }]);
@@ -840,11 +1539,6 @@ for (const [name, grammar, provider, filePath] of grammars) {
         expected: ['API /api/v1'],
       },
       {
-        label: 'a whole-module value',
-        source: `module.exports = '/api';`,
-        expected: ['default /api'],
-      },
-      {
         label: 'a parenthesized object',
         source: `module.exports = ({ API: '/api' });`,
         expected: ['API /api'],
@@ -868,11 +1562,6 @@ for (const [name, grammar, provider, filePath] of grammars) {
         label: 'the object, not an earlier alias write',
         source: `exports.API = '/v2';\nmodule.exports = { API: '/api' };`,
         expected: ['API /api'],
-      },
-      {
-        label: 'both names of a chained assignment',
-        source: `exports.a = exports.b = '/api';`,
-        expected: ['a /api', 'b /api'],
       },
       {
         label: 'exports beside an export statement',
@@ -900,23 +1589,43 @@ for (const [name, grammar, provider, filePath] of grammars) {
         expected: ['V2 /v2'],
       },
       {
-        label: 'a parenthesized assignment',
-        source: `(module.exports.API = '/api');`,
-        expected: ['API /api'],
-      },
-      {
-        label: 'assignments in a sequence',
-        source: `exports.API = '/api', exports.V2 = '/v2';`,
-        expected: ['API /api', 'V2 /v2'],
-      },
-      {
         label: 'an empty key beside a name',
         source: `module.exports = { '': '/empty', API: '/api' };`,
         expected: [' /empty', 'API /api'],
       },
       {
+        label: 'exports beside a class that uses this',
+        source: `class Client {\n  constructor() {\n    this.base = 1;\n  }\n}\nexports.API = '/api';`,
+        expected: ['API /api'],
+      },
+      {
+        label: 'exports beside a function that returns',
+        source: `function one() {\n  return arguments.length;\n}\nexports.API = '/api';`,
+        expected: ['API /api'],
+      },
+      {
         label: 'a comment among the members',
         source: `module.exports = { /* base */ API: '/api' };`,
+        expected: ['API /api'],
+      },
+      {
+        label: 'exports beside a key a method computes',
+        source: `exports.API = '/api';\nclass Model {\n  key() {\n    return { [this.id]: arguments[0] };\n  }\n}`,
+        expected: ['API /api'],
+      },
+      {
+        label: 'exports beside a key a pattern computes',
+        source: `exports.API = '/api';\nclass Model {\n  read(row) {\n    const { [this.id]: value } = row;\n    return value;\n  }\n}`,
+        expected: ['API /api'],
+      },
+      {
+        label: 'exports beside a member a class names',
+        source: `exports.API = '/api';\nfunction model() {\n  class Base { [this.name]() {} }\n  return Base;\n}`,
+        expected: ['API /api'],
+      },
+      {
+        label: 'exports beside a member a function names',
+        source: `exports.API = '/api';\nfunction model() {\n  return class { [this.name]() {} };\n}`,
         expected: ['API /api'],
       },
     ])('lists the CommonJS bases of $label', ({ source, expected }) => {
@@ -1008,20 +1717,355 @@ for (const [name, grammar, provider, filePath] of grammars) {
         source: `module.exports = { API: getBase(), HOST: 'https://api.example.com/v1' };`,
       },
       { label: 'a required value', source: `module.exports = { API: require('./other').API };` },
-      { label: 'an empty assignment target', source: `module.exports = undefined;` },
+      { label: 'a whole-module value', source: `module.exports = '/api';` },
+      { label: 'a member named default', source: `exports.default = '/api';` },
+      { label: 'a key named default', source: `module.exports = { default: '/api' };` },
+      {
+        label: 'members of a non-object replacement',
+        source: `module.exports = app;\nmodule.exports.API = '/api';`,
+      },
+      { label: 'a parenthesized assignment', source: `(module.exports.API = '/api');` },
+      { label: 'assignments in a sequence', source: `exports.API = '/api', exports.V2 = '/v2';` },
+      { label: 'a chained assignment', source: `exports.a = exports.b = '/api';` },
+      {
+        label: 'an assignment inside another',
+        source: `exports.API = (exports.API = '/inner', '/outer');`,
+      },
+      { label: 'a write through this', source: `exports.API = '/api';\nthis.API = '/other';` },
+      {
+        label: 'a write through an arrow that keeps this',
+        source: `exports.API = '/api';\nconst reset = () => { this.API = '/other'; };`,
+      },
+      {
+        label: 'a write through arguments',
+        source: `exports.API = '/api';\narguments[0].API = '/other';`,
+      },
+      { label: 'a call to eval', source: `exports.API = '/api';\neval(code);` },
+      { label: 'an early return', source: `if (skip) return;\nexports.API = '/api';` },
+      {
+        label: 'a destructured exports',
+        source: `({ exports } = { exports: {} });\nexports.API = '/detached';`,
+      },
+      {
+        label: 'a write through require',
+        source: `exports.API = '/api';\nrequire('./self').API = '/other';`,
+      },
+      { label: 'an undefined whole-module value', source: `module.exports = undefined;` },
+      {
+        label: 'this written in a member name',
+        source: `exports.API = '/api';\nconst model = { [(this.API = '/other')]() {} };`,
+      },
+      {
+        label: 'this taken for a member name',
+        source: `exports.API = '/api';\nclass Model { [this]() {} }`,
+      },
+      {
+        label: 'arguments written in a member name',
+        source: `exports.API = '/api';\nclass Model { [(arguments[0].API = '/other')]() {} }`,
+      },
+      {
+        label: 'this written in a decorator',
+        source: `exports.API = '/api';\nclass Model { @register((this.API = '/other')) load() {} }`,
+      },
+      { label: 'a member of another object', source: `const API = '/api';\nsettings.API = API;` },
     ])('lists no CommonJS base for $label', ({ source }) => {
       expect(context(source).context.urlConstants()).toEqual([]);
     });
 
-    it('lists one default base when two forms export it, and drops it downstream', () => {
-      const { context: ctx } = context(`export default '/api';\nmodule.exports = '/v2';`);
+    it('lists a name under neither form when an `export` and CommonJS both give it', () => {
+      // Which of the two holds depends on how the file is compiled and run.
+      const constants = (source: string) =>
+        context(source)
+          .context.urlConstants()
+          .map((constant) => `${constant.exportedNames.join(',')} ${constant.path}`)
+          .sort();
+      expect(constants("export const API = '/api';\nexports.API = '/v2';")).toEqual([]);
+      expect(constants("export const API = '/api';\nexports.API = compute();")).toEqual([]);
+      expect(constants("export const API = '/api';\nif (legacy) exports.API = '/v2';")).toEqual([]);
+      // Two names, one from each form.
+      expect(constants("export const API = '/api';\nexports.V2 = '/v2';")).toEqual([
+        'API /api',
+        'V2 /v2',
+      ]);
+      // A replacement of `module.exports` drops what an `export` declared.
+      expect(constants("export const API = '/api';\nmodule.exports = { V2: '/v2' };")).toEqual([
+        'V2 /v2',
+      ]);
+      expect(constants("export default '/api';\nmodule.exports = { V2: '/v2' };")).toEqual([
+        'V2 /v2',
+      ]);
+      expect(constants("export default '/api';\nexports.default = '/v2';")).toEqual([]);
       expect(
-        ctx
-          .urlConstants()
-          .map((constant) => constant.path)
-          .sort(),
-      ).toEqual(['/api', '/v2']);
-      expect(ctx.reexports()).toEqual([{ filePath, exportedName: 'default' }]);
+        context("export const API = '/api';\nexports.API = '/v2';").context.reexports(),
+      ).toEqual([{ filePath, exportedName: 'API' }]);
+    });
+
+    it('reads only a `const` from a file with a parse error', () => {
+      const broken = '\nconst = ;';
+      const constants = (source: string) =>
+        context(source + broken)
+          .context.urlConstants()
+          .map((constant) => `${constant.exportedNames.join(',')} ${constant.path}`);
+      expect(constants("export const API = '/api';")).toEqual(['API /api']);
+      // Recovered syntax may hide a write to these, or join two statements.
+      expect(constants("export let API = '/api';")).toEqual([]);
+      expect(constants("export var API = '/api';")).toEqual([]);
+      expect(constants("export default '/api';")).toEqual([]);
+      expect(constants("exports.API = '/api';")).toEqual([]);
+      expect(constants("const ROOT = '/api';\nexport const API = `${ROOT}/v1`;")).toEqual([
+        'API /api/v1',
+      ]);
+      expect(constants("let ROOT = '/api';\nexport const API = `${ROOT}/v1`;")).toEqual([]);
+      expect(baseOf(`const API = '/api';${broken}\n${use}`)).toEqual(path('/api'));
+      expect(baseOf(`var API = '/api';${broken}\n${use}`)).toBeUndefined();
+      // The write the grammar does not parse: without the rule, `/kb` is listed.
+      expect(
+        context("let B = '/kb';\n[(B)] = ['/w'];\nexport { B as API };").context.urlConstants(),
+      ).toEqual([]);
+    });
+
+    it('declines a base where `with` decides what a name reads', () => {
+      // Not a module, where `with` is a syntax error.
+      expect(baseOf("const API = '/api';\nwith (config) {\n  " + use + '\n}')).toBeUndefined();
+    });
+
+    it('declines a destructured parameter that has a default of its own', () => {
+      const load = (parameter: string) =>
+        `function load(${parameter}) { const API = \`\${host}/v1\`; return request(\`\${API}/users\`); }`;
+      expect(baseOf(load("{ host = '/api' }"))).toBeUndefined();
+      expect(baseOf(load("[host = '/api']"))).toBeUndefined();
+      expect(baseOf(load('{ host }'))).toEqual(path('/v1'));
+    });
+
+    it('declines a base destructured from a require below the request', () => {
+      const required = "const { API } = require('./constants');";
+      expect(baseOf(`${use}\n${required}`)).toBeUndefined();
+      // A function runs after the module body, as for a constant declared below it.
+      expect(baseOf(`function load() { return ${use} }\n${required}`)).toEqual({
+        kind: 'import',
+        specifier: './constants',
+        importedName: 'API',
+      });
+      expect(baseOf(`${required}\n${use}`)).toEqual({
+        kind: 'import',
+        specifier: './constants',
+        importedName: 'API',
+      });
+      // A dynamic import is a call too.
+      const imported = "const { API } = await import('./constants');";
+      expect(baseOf(`${use}\n${imported}`)).toBeUndefined();
+      expect(baseOf(`${imported}\n${use}`)).toEqual({
+        kind: 'import',
+        specifier: './constants',
+        importedName: 'API',
+      });
+    });
+
+    it('declines an imported base in a file that calls eval', () => {
+      const imported = "import { API } from './constants';\n";
+      expect(baseOf(imported + use)).toEqual({
+        kind: 'import',
+        specifier: './constants',
+        importedName: 'API',
+      });
+      expect(baseOf(`${imported}eval(code);\n${use}`)).toBeUndefined();
+    });
+
+    it('lists a default export of a name only where the name is readable', () => {
+      const constants = (source: string) => context(source).context.urlConstants();
+      const listed = [{ filePath, exportedNames: ['default'], path: '/api' }];
+      expect(constants("const API = '/api';\nexport default API;")).toEqual(listed);
+      expect(constants("var API = '/api';\nexport default (API);")).toEqual(listed);
+      // The statement reads the binding where it stands: undefined, or an error.
+      expect(constants("export default API;\nvar API = '/api';")).toEqual([]);
+      expect(constants("export default API;\nconst API = '/api';")).toEqual([]);
+      // `export { API }` exports the binding, which holds its value once imported.
+      expect(constants("export { API };\nconst API = '/api';")).toEqual([
+        { filePath, exportedNames: ['API'], path: '/api' },
+      ]);
+    });
+
+    it.each([
+      {
+        label: 'a var declared in a branch',
+        source: "if (flag) {\n  var API = '/api';\n}\nexport { API };",
+      },
+      { label: 'a file that calls eval', source: "export const API = '/api';\neval(code);" },
+      { label: 'a default value beside eval', source: "eval(code);\nexport default '/api';" },
+      { label: 'a CommonJS export beside eval', source: "eval(code);\nexports.API = '/api';" },
+    ])('lists no base for $label', ({ source }) => {
+      expect(context(source).context.urlConstants()).toEqual([]);
+    });
+
+    it('marks a CommonJS forward the module is not shown to end with', () => {
+      const required = "const { API } = require('./constants');\n";
+      const forward = {
+        filePath,
+        exportedName: 'API',
+        from: { specifier: './constants', importedName: 'API' },
+      };
+      const records = (source: string) => context(required + source).context.reexports();
+      expect(records('module.exports = { API };')).toEqual([forward]);
+      expect(records('module.exports.API = API;')).toEqual([forward]);
+      expect(records('exports.API = API;')).toEqual([forward]);
+      const loose = [{ ...forward, loose: true }];
+      expect(records('if (flag) exports.API = API;')).toEqual(loose);
+      expect(records('flag && (module.exports.API = API);')).toEqual(loose);
+      expect(records('function late() { exports.API = API; }')).toEqual(loose);
+      expect(records('exports.API = API;\nmodule.exports = {};')).toEqual(loose);
+      // The value assigned last is a local export, where the walk ends.
+      expect(records('exports.API = API;\nmodule.exports.API = fallback();')).toEqual([
+        ...loose,
+        { filePath, exportedName: 'API' },
+      ]);
+      expect(records('exports.API = API;\nregister(module);')).toEqual(loose);
+      expect(records('exports.API = API;\neval(code);')).toEqual(loose);
+      // No export named `default` is read from CommonJS, by a forward either.
+      expect(records('exports.default = API;')).toEqual([
+        { ...forward, exportedName: 'default', loose: true },
+      ]);
+    });
+
+    it('marks loose the forward a later assignment of the name replaces', () => {
+      const records = context(
+        "const { API, OTHER } = require('./constants');\nexports.API = API;\nexports.API = OTHER;",
+      ).context.reexports();
+      const from = (importedName: string) => ({ specifier: './constants', importedName });
+      expect(records).toContainEqual({ filePath, exportedName: 'API', from: from('OTHER') });
+      expect(records).toContainEqual({
+        filePath,
+        exportedName: 'API',
+        from: from('API'),
+        loose: true,
+      });
+    });
+
+    it('tells an `export` from a CommonJS assignment by where each stands', () => {
+      const required = "const { API } = require('./constants');\n";
+      const forward = {
+        filePath,
+        exportedName: 'API',
+        from: { specifier: './constants', importedName: 'API' },
+      };
+      const records = (source: string) =>
+        context(source)
+          .context.reexports()
+          .filter((entry) => entry.exportedName === 'API');
+      // `eval` leaves every CommonJS forward loose; an `export` stays shown.
+      const unknown = '\neval(code);';
+      for (const assignment of [
+        // An `export` statement on the line above, and one on the line below.
+        'export const above = 1;\nmodule.exports.API = API;\nexport const below = 1;',
+        // On the same line, after an `export` statement and before one.
+        'export const before = 1;module.exports.API = API;',
+        'module.exports.API = API; export const after = 1;',
+      ])
+        expect(records(required + assignment + unknown)).toEqual([{ ...forward, loose: true }]);
+      expect(records(`export { API } from './constants';${unknown}`)).toEqual([forward]);
+      expect(records(`export {\n  API,\n} from './constants';${unknown}`)).toEqual([forward]);
+      // The `export` declares what the assignment in a branch only may give.
+      expect(
+        records(`${required}export { API } from './constants';\nif (flag) exports.API = API;`),
+      ).toEqual([forward]);
+    });
+
+    it('takes `export * as` for a local export, and a namespace import for none', () => {
+      expect(context("export * as API from './other';").context.reexports()).toEqual([
+        { filePath, exportedName: 'API' },
+      ]);
+      expect(context("import * as api from './api';\nrequest(api);").context.reexports()).toEqual(
+        [],
+      );
+    });
+
+    it('marks loose the forward of a binding the file may give another value', () => {
+      const forward = {
+        filePath,
+        exportedName: 'API',
+        from: { specifier: './constants', importedName: 'API' },
+      };
+      const records = (source: string) => context(source).context.reexports();
+      const required = "{ API } = require('./constants');";
+      expect(records(`const ${required}\nmodule.exports = { API };`)).toEqual([forward]);
+      const loose = [{ ...forward, loose: true }];
+      expect(
+        records(`let ${required}\nif (legacy) API = '/legacy';\nmodule.exports = { API };`),
+      ).toEqual(loose);
+      expect(records(`let ${required}\nAPI += '/v2';\nexports.API = API;`)).toEqual(loose);
+      // The assignment runs before the `require`, or the `require` may not run.
+      expect(records(`exports.API = API;\nvar ${required}`)).toEqual(loose);
+      expect(records(`if (ready) {\n  var ${required}\n}\nexports.API = API;`)).toEqual(loose);
+    });
+
+    it.each([
+      {
+        label: 'a write through a module required whole',
+        source: "exports.API = '/a';\nconst self = require('./self');\nself.API = '/b';",
+      },
+      {
+        label: 'a member of a require appended to',
+        source: "exports.API = '/a';\nrequire('./self').API += '/b';",
+      },
+      {
+        label: 'a member of a require counted up',
+        source: "exports.API = '/a';\nrequire('./self').count++;",
+      },
+      {
+        label: 'Object.assign on a require',
+        source: "exports.API = '/a';\nObject.assign(require('./self'), { API: '/b' });",
+      },
+      {
+        label: 'a pattern that writes through a require',
+        source: "exports.API = '/a';\n[require('./self').API] = ['/b'];",
+      },
+      {
+        label: 'an entry of require.cache',
+        source: "exports.API = '/a';\nrequire.cache[__filename].exports = { API: '/b' };",
+      },
+      {
+        label: 'a property written with an escape',
+        source: "exports.API = '/a';\nexports.\\u0041PI = '/b';",
+      },
+      {
+        label: 'a prototype given as a member',
+        source: "module.exports = { __proto__: '/api' };",
+      },
+    ])('lists no CommonJS base beside $label', ({ source }) => {
+      expect(context(source).context.urlConstants()).toEqual([]);
+    });
+
+    it('reads a require the file only resolves or reads from', () => {
+      const listed = [{ filePath, exportedNames: ['API'], path: '/a' }];
+      const constants = (source: string) => context(source).context.urlConstants();
+      expect(constants("exports.API = '/a';\nconst root = require.resolve('./root');")).toEqual(
+        listed,
+      );
+      expect(constants("exports.API = '/a';\nconst { name } = require('./package');")).toEqual(
+        listed,
+      );
+      expect(constants("const config = require('./config');\nexports.API = '/a';")).toEqual(listed);
+    });
+
+    it('gives one record for an export read two ways, the one that is shown', () => {
+      const forward = {
+        filePath,
+        exportedName: 'API',
+        from: { specifier: './constants', importedName: 'API' },
+      };
+      const records = (source: string) => context(source).context.reexports();
+      expect(records("import { API } from './constants';\nexport { API };")).toEqual([forward]);
+      expect(
+        records("export { API } from './constants';\nexport { API } from './constants';"),
+      ).toEqual([forward]);
+      // The `export` declares what the conditional assignment only may give.
+      expect(
+        records(
+          "import { API } from './constants';\nexport { API };\nif (flag) exports.API = API;",
+        ),
+      ).toEqual([forward]);
+      expect(records("export const API = '/api';\nexports.API = API;")).toEqual([
+        { filePath, exportedName: 'API' },
+      ]);
     });
 
     it('records the base on each candidate call', () => {
@@ -1046,7 +2090,7 @@ for (const [name, grammar, provider, filePath] of grammars) {
   });
 }
 
-describe('TypeScript: the path of a URL base', () => {
+describe('TypeScript only: the path of a URL base', () => {
   const { baseOf, context } = harness(TypeScript.typescript, typescriptProvider, 'client.ts');
 
   it.each([
@@ -1080,6 +2124,157 @@ describe('TypeScript: the path of a URL base', () => {
     ).toBeUndefined();
   });
 
+  it('declines a part an import alias names', () => {
+    expect(baseOf('import ROOT = Config.api;\nconst API = `${ROOT}/v1`;\n' + use)).toBeUndefined();
+    expect(baseOf('import API = Config.api;\n' + use)).toBeUndefined();
+  });
+
+  it('reads a name by the namespace block that holds it', () => {
+    const outer = "const API = '/api';\n";
+    // The member of the block the request is in.
+    expect(baseOf(`${outer}namespace Legacy { export const API = '/v2'; ${use} }`)).toEqual(
+      path('/v2'),
+    );
+    // Another block of a namespace exports the name: the blocks of one
+    // namespace share their exports, so the outer constant may not be read.
+    expect(
+      baseOf(`${outer}namespace Legacy { export const API = '/v2'; }\nnamespace Legacy { ${use} }`),
+    ).toBeUndefined();
+    expect(
+      baseOf(
+        `${outer}namespace Legacy { export const API = '/v2'; }\nnamespace Legacy { const V1 = \`\${API}/v1\`; request(\`\${V1}/users\`); }`,
+      ),
+    ).toBeUndefined();
+    // A member that is not exported stays in its block.
+    expect(
+      baseOf(`${outer}namespace Legacy { const API = '/v2'; }\nnamespace Legacy { ${use} }`),
+    ).toEqual(path('/api'));
+    expect(baseOf(`${outer}namespace Legacy { export const API = '/v2'; }\n${use}`)).toEqual(
+      path('/api'),
+    );
+  });
+
+  it('declines a namespace member the namespace object can be assigned through', () => {
+    const member = (kind: string) =>
+      `namespace Config {\n  export ${kind} API = '/api';\n  export const load = () => ${use}\n}`;
+    expect(baseOf(member('const'))).toEqual(path('/api'));
+    // `Config.API = '/v2'` assigns it.
+    expect(baseOf(member('let'))).toBeUndefined();
+    expect(baseOf(member('var'))).toBeUndefined();
+  });
+
+  it('declines a base declared below a decorator that requests through it', () => {
+    expect(
+      baseOf("@register(request(`${API}/users`))\nclass Client {}\nvar API = '/api';"),
+    ).toBeUndefined();
+  });
+
+  it('resolves a wrapper behind a barrel by the same records', () => {
+    // `http.ts` declares the wrapper `request`; `app.ts` imports it from the barrel.
+    const wrapper: FetchWrapperDef = {
+      filePath: 'http.ts',
+      functionName: 'request',
+      definitionId: 'request',
+      bindingId: 'request',
+      moduleScope: true,
+      exportedNames: ['request'],
+      seed: true,
+      forwardsUrl: false,
+      forwardsTo: [],
+    };
+    const call: FetchWrapperCall = {
+      filePath: 'app.ts',
+      functionName: 'request',
+      target: { kind: 'import', specifier: './barrel', importedName: 'request' },
+      fetchURL: '/users',
+      lineNumber: 1,
+      callPosition: { row: 0, column: 0 },
+    };
+    const through = (barrel: string) =>
+      resolveFetchWrapperTargets(
+        [wrapper],
+        [call],
+        (_fromFile, specifier) => [specifier === './barrel' ? 'client.ts' : 'http.ts'],
+        context(barrel).context.reexports(),
+      ).calls[0].target;
+    const followed = { kind: 'resolved-import', filePath: 'http.ts', importedName: 'request' };
+    const shadowed = { kind: 'resolved-import', filePath: 'client.ts', importedName: 'request' };
+    const star = "export * from './http';\n";
+    expect(through(star)).toEqual(followed);
+    // An export of the barrel shadows the star: a class, a module under that name.
+    expect(through(`${star}export class request {}`)).toEqual(shadowed);
+    expect(through(`export * as request from './other';\n${star}`)).toEqual(shadowed);
+    // A type and a member of a namespace are no export of that name.
+    expect(through(`${star}export type { request } from './types';`)).toEqual(followed);
+    expect(through(`${star}export interface request {}`)).toEqual(followed);
+    expect(through(`namespace Legacy {\n  export const request = 1;\n}\n${star}`)).toEqual(
+      followed,
+    );
+  });
+
+  it('takes an exported class or enum for a local export, and no type', () => {
+    const names = (source: string) =>
+      context(source)
+        .context.reexports()
+        .map((entry) => entry.exportedName);
+    expect(names('export class API {}')).toEqual(['API']);
+    expect(names('export abstract class API {}')).toEqual(['API']);
+    expect(names('export enum API { A }')).toEqual(['API']);
+    // A type is erased: it shadows no value a star export gives the name.
+    expect(names('export interface API {}')).toEqual([]);
+    expect(names('export type API = string;')).toEqual([]);
+  });
+
+  it('takes a namespace, an import alias and an ambient value for local exports', () => {
+    const names = (source: string) =>
+      context(source)
+        .context.reexports()
+        .map((entry) => entry.exportedName);
+    expect(names('export namespace Config {}')).toEqual(['Config']);
+    expect(names('export module Legacy {}')).toEqual(['Legacy']);
+    // `export namespace A.B {}` exports `A`.
+    expect(names('export namespace A.B {}')).toEqual(['A']);
+    expect(names('export import API = Config.api;')).toEqual(['API']);
+    expect(names('export declare const API: string;')).toEqual(['API']);
+    expect(names('export declare function load(): void;')).toEqual(['load']);
+    expect(names('export declare namespace Ambient {}')).toEqual(['Ambient']);
+    // An export written in `declare global` is a member of that block, as one
+    // written in a namespace is, whichever keyword opens it.
+    expect(names('declare global { export const API: string; }')).toEqual([]);
+    expect(names("module Legacy { export const API = '/api'; }")).toEqual([]);
+    expect(names('namespace Config { export namespace API {} }')).toEqual([]);
+  });
+
+  it('lists no base for a type of the same name, nor for a type-only export', () => {
+    const constants = (source: string) => context(source).context.urlConstants();
+    const records = (source: string) => context(source).context.reexports();
+    const listed = [{ filePath: 'client.ts', exportedNames: ['API'], path: '/api' }];
+    expect(constants("const API = '/api';\nexport { API };")).toEqual(listed);
+    for (const source of [
+      "const API = '/api';\nexport interface API {}",
+      "const API = '/api';\nexport type API = string;",
+      "const API = '/api';\nexport type { API };",
+      "const API = '/api';\nexport { type API };",
+      'export declare const API: string;',
+    ])
+      expect(constants(source)).toEqual([]);
+    expect(records("const API = '/api';\nexport type { API };")).toEqual([]);
+    expect(records("const API = '/api';\nexport { type API };")).toEqual([]);
+  });
+
+  it('reads the CommonJS exports beside a member name an abstract class computes', () => {
+    const source = [
+      "exports.API = '/api';",
+      'function model() {',
+      '  abstract class Base { [this.name]() {} }',
+      '  return Base;',
+      '}',
+    ].join('\n');
+    expect(context(source).context.urlConstants()).toEqual([
+      { filePath: 'client.ts', exportedNames: ['API'], path: '/api' },
+    ]);
+  });
+
   it('lists an export of the module, not of a namespace', () => {
     const constants = (source: string) => context(source).context.urlConstants();
     expect(
@@ -1098,6 +2293,48 @@ describe('TypeScript: the path of a URL base', () => {
     expect(context(`export const API: string = '/api';`).context.urlConstants()).toEqual([
       { filePath: 'client.ts', exportedNames: ['API'], path: '/api' },
     ]);
+  });
+});
+
+describe('readUrlBasePath', () => {
+  const parser = new Parser();
+  parser.setLanguage(JavaScript);
+  /** The expression of the last statement of the source, read in a scope that binds `values`. */
+  const read = (source: string, values = new Map<string, Parser.SyntaxNode>()) => {
+    const scope: UrlBaseScope = {
+      binding: (name) => {
+        const value = values.get(name.text);
+        return value && { id: name.text, value };
+      },
+      assignsThrough: () => false,
+      readsEnvironmentOnly: () => true,
+    };
+    return readUrlBasePath(parser.parse(source).rootNode.lastNamedChild?.firstNamedChild, scope);
+  };
+
+  it('takes for an origin no name that loads or evaluates code, nor one written with an escape', () => {
+    // Nothing is bound: every name is a global.
+    expect(read("(getOrigin() + '/api');")).toBe('/api');
+    expect(read("(require('./config') + '/api');")).toBeUndefined();
+    expect(read("(eval(code) + '/api');")).toBeUndefined();
+    expect(read("(\\u0068ost + '/api');")).toBeUndefined();
+  });
+
+  it('ends on names a scope binds to each other', () => {
+    const source = "var a = b;\nvar b = a;\n(a.env.API_URL || '/api');";
+    const [a, b] = parser
+      .parse(source)
+      .rootNode.descendantsOfType('variable_declarator')
+      .flatMap((declarator) => declarator.childForFieldName('value') ?? []);
+    expect(
+      read(
+        source,
+        new Map([
+          ['a', a],
+          ['b', b],
+        ]),
+      ),
+    ).toBeUndefined();
   });
 });
 
@@ -1125,6 +2362,29 @@ describe('urlBaseName', () => {
   });
 });
 
+describe('urlBaseLabel', () => {
+  it.each([
+    { label: 'a bare template', url: '${API}/users', expected: 'API' },
+    { label: 'a quoted template', url: '`${API}/users`', expected: 'API' },
+    { label: 'spaces in the substitution', url: '`${ API }/users`', expected: 'API' },
+    { label: 'a member', url: '${config.api}/users', expected: 'config.api' },
+    { label: 'a name of one letter', url: '${A}/users', expected: 'A' },
+  ])('names what opens $label', ({ url, expected }) => {
+    expect(urlBaseLabel(url)).toBe(expected);
+  });
+
+  it.each([
+    { label: 'a literal path', url: '/users' },
+    { label: 'a quoted literal path', url: '`/users`' },
+    { label: 'an interpolation that is not leading', url: '/users/${id}' },
+    { label: 'text before the substitution', url: 'x${API}/users' },
+    { label: 'an unclosed substitution', url: '${API/users' },
+    { label: 'an empty URL', url: '' },
+  ])('names nothing for $label', ({ url }) => {
+    expect(urlBaseLabel(url)).toBeUndefined();
+  });
+});
+
 describe('withUrlBasePath', () => {
   it.each([
     { label: 'a bare template', url: '${API}/users', expected: '/api/users' },
@@ -1141,6 +2401,31 @@ describe('withUrlBasePath', () => {
       expected: '/api/.well-known/keys',
     },
     { label: 'dots inside a segment', url: '`${API}/a..b/..c/d.`', expected: '`/api/a..b/..c/d.`' },
+    {
+      label: 'a query that holds dots',
+      url: '${API}/users?next=/../admin',
+      expected: '/api/users?next=/../admin',
+    },
+    {
+      label: 'a fragment that holds dots',
+      url: '${API}/users#/../admin',
+      expected: '/api/users#/../admin',
+    },
+    {
+      label: 'dots inside an interpolation',
+      url: '`${API}/files/${dir + "/../x"}`',
+      expected: '`/api/files/${dir + "/../x"}`',
+    },
+    {
+      label: 'dots inside a nested template',
+      url: '`${API}/files${q ? `?next=/../${q}` : ""}`',
+      expected: '`/api/files${q ? `?next=/../${q}` : ""}`',
+    },
+    {
+      label: 'a dollar sign in the path',
+      url: '${API}/cost$/users',
+      expected: '/api/cost$/users',
+    },
   ])('splices the path into $label', ({ url, expected }) => {
     expect(withUrlBasePath(url, '/api')).toBe(expected);
   });
@@ -1161,6 +2446,11 @@ describe('withUrlBasePath', () => {
     { label: 'a parent segment before a fragment', url: '${API}/..#top' },
     { label: 'a current segment after the base', url: '${API}/./users' },
     { label: 'an encoded parent segment', url: '${API}/%2E%2e/admin' },
+    { label: 'a parent segment an interpolation ends', url: '`${API}/..${suffix}`' },
+    { label: 'a parent segment after an interpolation', url: '`${API}/${dir}/../admin`' },
+    { label: 'a parent segment before a backslash', url: '${API}/..\\admin' },
+    { label: 'a parent segment after a dollar sign', url: '${API}/cost$/../admin' },
+    { label: 'a parent segment after a brace', url: '${API}/a{b/../admin' },
   ])('leaves $label alone', ({ url }) => {
     expect(withUrlBasePath(url, '/api')).toBeUndefined();
   });
@@ -1295,4 +2585,177 @@ describe('resolveFetchUrlBases', () => {
       expect(resolutions).toBe(files);
     },
   );
+});
+
+describe('the module an imported base is read from', () => {
+  const forward = (
+    filePath: string,
+    exportedName: string,
+    specifier: string,
+    loose = false,
+  ): FetchWrapperReexport => ({
+    filePath,
+    exportedName,
+    from: { specifier, importedName: exportedName },
+    ...(loose ? { loose: true as const } : {}),
+  });
+  // What the module that declares the base records for it.
+  const declaration: FetchWrapperReexport = { filePath: 'constants.js', exportedName: 'API' };
+  /** `constants.js` declares the base `API` and the wrapper `request`; `client.js` imports both from `./barrel`. */
+  const resolve = (reexports: FetchWrapperReexport[]) => {
+    const wrapper: FetchWrapperDef = {
+      filePath: 'constants.js',
+      functionName: 'request',
+      definitionId: 'request',
+      bindingId: 'request',
+      moduleScope: true,
+      exportedNames: ['request'],
+      seed: true,
+      forwardsUrl: false,
+      forwardsTo: [],
+    };
+    const call: FetchWrapperCall = {
+      filePath: 'client.js',
+      functionName: 'request',
+      target: { kind: 'import', specifier: './barrel', importedName: 'request' },
+      fetchURL: '/users',
+      lineNumber: 1,
+      callPosition: { row: 0, column: 0 },
+    };
+    const resolved = resolveFetchWrapperTargets(
+      [wrapper],
+      [call],
+      (_fromFile, specifier) => [`${specifier.slice(2)}.js`],
+      [...reexports, declaration],
+      [{ filePath: 'constants.js', exportedNames: ['API'] }],
+    );
+    return {
+      base: resolved.resolveImport('client.js', './barrel', 'API'),
+      wrapper: resolved.calls[0].target,
+    };
+  };
+  const declared = { filePath: 'constants.js', importedName: 'API' };
+  const wrapperAt = { kind: 'resolved-import', filePath: 'constants.js', importedName: 'request' };
+
+  it('follows a forward the barrel is shown to end with', () => {
+    expect(resolve([forward('barrel.js', 'API', './constants')]).base).toEqual(declared);
+  });
+
+  it('stops at a loose forward, which a wrapper is still followed through', () => {
+    const { base, wrapper } = resolve([
+      forward('barrel.js', 'API', './constants', true),
+      forward('barrel.js', 'request', './constants', true),
+    ]);
+    expect(base).toBeUndefined();
+    expect(wrapper).toEqual(wrapperAt);
+  });
+
+  it('stops at a loose forward further down the chain', () => {
+    const chain = (loose: boolean) =>
+      resolve([
+        forward('barrel.js', 'API', './middle'),
+        forward('middle.js', 'API', './constants', loose),
+      ]).base;
+    expect(chain(false)).toEqual(declared);
+    expect(chain(true)).toBeUndefined();
+  });
+
+  it('follows the forward that is shown beside a loose one', () => {
+    // The module is shown to end with the first: the other was assigned before it.
+    const shown = forward('barrel.js', 'API', './constants');
+    const loose = forward('barrel.js', 'API', './other', true);
+    expect(resolve([shown, loose]).base).toEqual(declared);
+    expect(resolve([loose, shown]).base).toEqual(declared);
+    // Whatever the loose one leads to.
+    const other: FetchWrapperReexport = { filePath: 'other.js', exportedName: 'API' };
+    expect(resolve([shown, loose, other]).base).toEqual(declared);
+    // Two loose forwards leave the name unknown.
+    expect(resolve([forward('barrel.js', 'API', './constants', true), loose]).base).toBeUndefined();
+  });
+
+  it('takes two export names of one base for one candidate', () => {
+    // `constants.js` exports one base as `API` and as `API_BASE`; two barrels
+    // forward one name each as `BASE`, and a third joins them with stars.
+    const records: FetchWrapperReexport[] = [
+      { filePath: 'constants.js', exportedName: 'API' },
+      { filePath: 'constants.js', exportedName: 'API_BASE' },
+      {
+        filePath: 'a.js',
+        exportedName: 'BASE',
+        from: { specifier: './constants', importedName: 'API' },
+      },
+      {
+        filePath: 'b.js',
+        exportedName: 'BASE',
+        from: { specifier: './constants', importedName: 'API_BASE' },
+      },
+      { filePath: 'barrel.js', exportedName: '*', from: { specifier: './a', importedName: '*' } },
+      { filePath: 'barrel.js', exportedName: '*', from: { specifier: './b', importedName: '*' } },
+    ];
+    const through = (exportedNames: string[][]) =>
+      resolveFetchWrapperTargets(
+        [],
+        [],
+        (_fromFile, specifier) => [`${specifier.slice(2)}.js`],
+        records,
+        exportedNames.map((names) => ({ filePath: 'constants.js', exportedNames: names })),
+      ).resolveImport('client.js', './barrel', 'BASE');
+    expect(through([['API', 'API_BASE']])).toEqual({
+      filePath: 'constants.js',
+      importedName: 'API',
+    });
+    // Two bases of that module: the name is ambiguous.
+    expect(through([['API'], ['API_BASE']])).toBeUndefined();
+  });
+
+  it('ends at a local export beside a loose forward', () => {
+    const local = { filePath: 'barrel.js', exportedName: 'API' };
+    const ended = { filePath: 'barrel.js', importedName: 'API' };
+    const loose = forward('barrel.js', 'API', './constants', true);
+    expect(resolve([loose, local]).base).toEqual(ended);
+    expect(resolve([local, loose]).base).toEqual(ended);
+  });
+
+  it('reads no base from a name another star export gives a value that is no base', () => {
+    const star = (specifier: string): FetchWrapperReexport => ({
+      filePath: 'barrel.js',
+      exportedName: '*',
+      from: { specifier, importedName: '*' },
+    });
+    expect(resolve([star('./constants')]).base).toEqual(declared);
+    // `other.js` exports an `API` of its own, a number or a function: every
+    // export of a module is recorded, a base or not, so the name is ambiguous.
+    const other: FetchWrapperReexport = { filePath: 'other.js', exportedName: 'API' };
+    expect(resolve([star('./constants'), star('./other'), other]).base).toBeUndefined();
+    expect(resolve([star('./other'), star('./constants'), other]).base).toBeUndefined();
+  });
+
+  it('keeps what the walk of a wrapper found from the walk of a constant', () => {
+    // The wrapper is resolved first, through the same loose forward.
+    const { base, wrapper } = resolve([
+      forward('barrel.js', 'request', './constants', true),
+      forward('barrel.js', 'API', './request-barrel'),
+      forward('request-barrel.js', 'API', './constants', true),
+    ]);
+    expect(wrapper).toEqual(wrapperAt);
+    expect(base).toBeUndefined();
+    const shared = resolveFetchWrapperTargets(
+      [],
+      [
+        {
+          filePath: 'client.js',
+          functionName: 'API',
+          target: { kind: 'import', specifier: './barrel', importedName: 'API' },
+          fetchURL: '/users',
+          lineNumber: 1,
+          callPosition: { row: 0, column: 0 },
+        },
+      ],
+      (_fromFile, specifier) => [`${specifier.slice(2)}.js`],
+      [forward('barrel.js', 'API', './constants', true), declaration],
+      [{ filePath: 'constants.js', exportedNames: ['API'] }],
+    );
+    expect(shared.calls[0].target).toEqual({ ...wrapperAt, importedName: 'API' });
+    expect(shared.resolveImport('client.js', './barrel', 'API')).toBeUndefined();
+  });
 });
