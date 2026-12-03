@@ -65,8 +65,11 @@ function rustInlineModulePath(node: SyntaxNode): readonly string[] | null {
   if (module?.type !== 'mod_item') return null;
   const outer = rustInlineModulePath(module);
   const name = module.childForFieldName('name')?.text;
-  return outer === null || name === undefined ? null : [...outer, name];
+  return outer === null || name === undefined ? null : [...outer, rustModuleName(name)];
 }
+
+/** A module's name as paths spell it: `mod r#type` is the module `type`. */
+const rustModuleName = (segment: string): string => segment.replace(/^r#/, '');
 
 /**
  * `self`, `self::m…`, `super…` or `crate::…`: the module an item's visibility
@@ -77,13 +80,19 @@ function rustVisibilityRestriction(item: SyntaxNode, inline: readonly string[]):
   const written = modifier?.text.replaceAll(/\s+/g, '');
   if (written === undefined || written === 'pub(self)') return relativeModule(['self'], inline);
   if (written === 'pub(super)') return relativeModule(['super'], inline);
-  const path = written.startsWith('pub(in') ? written.slice('pub(in'.length, -1) : '';
-  if (path.startsWith('crate::')) return path;
-  const segments = path.split('::');
-  // `pub`, `pub(crate)`, `pub(in crate)`; a 2015 crate-relative path is not read.
-  return segments[0] === 'self' || segments[0] === 'super'
-    ? relativeModule(segments, inline)
-    : null;
+  // `pub`, `pub(crate)`.
+  if (!written.startsWith('pub(in')) return null;
+  // 2015 reads a path without `crate`/`self`/`super` from the crate root (2018
+  // rejects one), as it does a leading `::`.
+  const segments = written
+    .slice('pub(in'.length, -1)
+    .replace(/^::/, '')
+    .split('::')
+    .map(rustModuleName);
+  if (segments[0] === 'self' || segments[0] === 'super') return relativeModule(segments, inline);
+  if (segments[0] !== 'crate') segments.unshift('crate');
+  // `pub(in crate)`.
+  return segments.length === 1 ? null : segments.join('::');
 }
 
 /**

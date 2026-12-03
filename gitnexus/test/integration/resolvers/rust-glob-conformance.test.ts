@@ -86,6 +86,61 @@ pub use a::via_named_reexport;
 pub use b::via_glob_reexport;
 `,
 };
+const G5: Files = {
+  'Cargo.toml': `[package]
+name = "g5"
+version = "0.1.0"
+`,
+  'src/a/b/c.rs': `pub(in a::b) fn pick() -> &'static str { "a::b::c::pick" }
+`,
+  'src/a/b/d.rs': `use a::b::c::*;
+pub fn inside() -> &'static str { pick() }
+`,
+  'src/a/b/mod.rs': `pub mod c;
+pub mod d;
+`,
+  'src/a/mod.rs': `pub mod b;
+`,
+  'src/main.rs': `mod a;
+mod outside;
+mod visible;
+fn main() {
+    println!("{}", a::b::d::inside());
+    println!("{}", outside::outside());
+}
+`,
+  'src/outside.rs': `use a::b::c::*;
+use visible::*;
+pub fn outside() -> &'static str { pick() }
+`,
+  'src/visible.rs': `pub fn pick() -> &'static str { "visible::pick" }
+`,
+};
+const G8: Files = {
+  'Cargo.toml': `[package]
+name = "g8"
+version = "0.1.0"
+edition = "2021"
+`,
+  'src/main.rs': `mod r#type;
+mod visible;
+fn main() {
+    println!("{}", r#type::sib::via_raw());
+    println!("{}", r#type::outside());
+}
+`,
+  'src/type.rs': `pub mod inner;
+pub mod sib;
+pub fn outside() -> &'static str { crate::visible::pick() }
+`,
+  'src/type/inner.rs': `pub(in crate::r#type) fn pick() -> &'static str { "type::inner::pick" }
+`,
+  'src/type/sib.rs': `use super::inner::*;
+pub fn via_raw() -> &'static str { pick() }
+`,
+  'src/visible.rs': `pub fn pick() -> &'static str { "visible::pick" }
+`,
+};
 const G14: Files = {
   'Cargo.toml': `[package]
 name = "g14"
@@ -121,6 +176,32 @@ describe.each(MODES)('Rust re-export beside an inline homonym (#4391) %s', (_lab
     expect(importsOf(result(), 'src/user.rs')).toEqual(
       expect.arrayContaining(['src/barrel.rs', 'src/globbarrel.rs']),
     );
+  });
+});
+
+// A5: Cargo's default edition is 2015, where `pub(in a::b)` is crate-relative.
+// rustc: inside prints "a::b::c::pick", outside "visible::pick".
+describe.each(MODES)('Rust 2015 pub(in path) visibility (#4391) %s', (_label, withCargo) => {
+  const result = useFixture('rust-2015-pub-in', inMode(G5, withCargo));
+
+  it.each([
+    ['inside', 'src/a/b/d.rs:inside -> src/a/b/c.rs:pick'],
+    ['outside', 'src/outside.rs:outside -> src/visible.rs:pick'],
+  ])('%s binds what rustc binds', (source, row) => {
+    expect(callsFrom(result(), source)).toEqual([row]);
+  });
+});
+
+// B5: `pub(in crate::r#type)` names the module whose files live in `type/`.
+// rustc: via_raw prints "type::inner::pick", outside "visible::pick".
+describe.each(MODES)('Rust raw identifier in a visibility path (#4391) %s', (_label, withCargo) => {
+  const result = useFixture('rust-raw-visibility', inMode(G8, withCargo));
+
+  it.each([
+    ['via_raw', 'src/type/sib.rs:via_raw -> src/type/inner.rs:pick'],
+    ['outside', 'src/type.rs:outside -> src/visible.rs:pick'],
+  ])('%s binds what rustc binds', (source, row) => {
+    expect(callsFrom(result(), source)).toEqual([row]);
   });
 });
 

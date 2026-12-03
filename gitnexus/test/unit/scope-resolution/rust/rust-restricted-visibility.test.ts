@@ -28,6 +28,11 @@ pub mod supervisor {
         pub(in super::super::supervisor) fn back_to_supervisor() {}
     }
 }
+pub(in a) fn legacy_relative() {}
+pub(in crate::r#type) fn raw_path() {}
+pub mod r#type {
+    fn raw_private() {}
+}
 pub struct Widget;
 impl Widget {
     fn method() {}
@@ -62,6 +67,11 @@ describe('Rust restricted visibility', () => {
     ['three_up', 'super'],
     ['back_to_m', 'self::m'],
     ['back_to_supervisor', 'self::supervisor'],
+    // Rust 2015 reads a bare path from the crate root (2018 rejects one).
+    ['legacy_relative', 'crate::a'],
+    // `r#type` is the module `type`, whose files live in `type/`.
+    ['raw_path', 'crate::type'],
+    ['raw_private', 'self::type'],
     ['Widget', undefined],
     // A method is no module item: impls decide where it is reachable.
     ['method', undefined],
