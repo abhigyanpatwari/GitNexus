@@ -154,7 +154,9 @@ function closesStatementHead(before: string): boolean {
   for (let i = before.length - 1; i >= 0; i--) {
     if (before[i] === ')') depth++;
     else if (before[i] === '(' && --depth === 0) {
-      const head = before.slice(Math.max(0, i - 16), i).trimEnd();
+      let end = i;
+      while (end > 0 && /\s/.test(before[end - 1])) end--;
+      const head = before.slice(Math.max(0, end - 32), end);
       return /(?:^|[^\w$])(?:if|while|for(?:\s+await)?|with)$/.test(head);
     }
   }
@@ -360,6 +362,7 @@ describe('MCP fault report guard', () => {
       // A `/` after the head of an `if` starts a regex; after any other `)` it divides.
       'async function ac() { try { await x(); } catch (e) { if (a) /}reportFault(1)/.test(s); return { error: e }; } }',
       'async function ad() { try { await x(); } catch (e) { const h = (a) / 2 / b; return { error: e }; } }',
+      "async function ae() { try { await x(); } catch (e) { if                    (a) /;reportFault('server');/.test(s); return { error: e }; } }",
     ].join('\n');
     expect(catchToResultSites('fixture.ts', src)).toEqual([
       { location: 'fixture.ts:1', reports: false },
@@ -388,6 +391,7 @@ describe('MCP fault report guard', () => {
       { location: 'fixture.ts:28', reports: false },
       { location: 'fixture.ts:29', reports: false },
       { location: 'fixture.ts:30', reports: false },
+      { location: 'fixture.ts:31', reports: false },
     ]);
   });
 
