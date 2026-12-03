@@ -268,9 +268,11 @@
  *   - Node identity: same `generateId(...)` helper, same qualified-name
  *     keyspace, same File/Folder/Method/Class node labels.
  *   - Edge vocabulary: `'import-resolved' | 'global' | 'local-call' |
- *     'same-file' | 'interface-dispatch' | 'read' | 'write' |
- *     'global-name-fallback'` (see `passes/receiver-bound-calls.ts` /
- *     `passes/free-call-fallback.ts` for the scope-resolution emitters).
+ *     'same-file' | 'interface-dispatch' | 'interface-dispatch-self' |
+ *     'read' | 'write' | 'global-name-fallback'` (see
+ *     `passes/receiver-bound-calls.ts` / `passes/free-call-fallback.ts`
+ *     for the scope-resolution emitters; `interface-dispatch-self` is the
+ *     over-approx self-loop form of interface-dispatch — #2836).
  *   - Overload disambiguation: resolvers use
  *     `generateId('Method', ...)` suffixed with `parameterTypes` when a
  *     method has overloads — see `graph-bridge/ids.ts`.
@@ -889,8 +891,8 @@ export interface ScopeResolver {
   // ─── Optional toggles ──────────────────────────────────────────────────────
 
   /**
-   * Source-text retention policy for post-extraction hooks that receive a
-   * `fileContents` context (`populateWorkspaceOwners`,
+   * Source-text retention policy for scope-context discovery and
+   * post-extraction hooks that receive a `fileContents` context (`populateWorkspaceOwners`,
    * `populateNamespaceSiblings`, `populateRangeBindings`, and
    * `emitPostResolutionEdges`).
    *
@@ -938,6 +940,16 @@ export interface ScopeResolver {
    * check.
    */
   readonly fieldFallbackOnMethodLookup?: boolean;
+
+  /**
+   * Whether the unique-name property fallback skips enum members — `Property`
+   * nodes owned only by an `Enum`. Default `false`. A language whose enum
+   * members are reached only through the enum itself (`Mode.Off`, which the
+   * precise passes resolve) sets `true`: an untyped `x.Off` is then no
+   * evidence of the member, and as a candidate the member would also make a
+   * same-named object key elsewhere ambiguous and drop that key's edge (#4216).
+   */
+  readonly excludeEnumMembersFromNameFallback?: boolean;
 
   /**
    * Element type of a container, reached either by a subscript (`repos[0]`) or
@@ -1059,9 +1071,37 @@ export interface ScopeResolver {
    * and refusing it would delete real edges (C++ arity-narrowed overloads
    * across two headers). With unfiltered wildcards, finalize builds the module's
    * public export surface and uses it for namespace chains and named imports.
-   * Forwarded to `FinalizeHooks.wildcardCollisionIsAmbiguous`.
+   * Also refuses a name two wildcards in one binding scope supply as different
+   * declarations (Rust glob imports). Forwarded to
+   * `FinalizeHooks.wildcardCollisionIsAmbiguous`.
    */
   readonly exclusiveWildcardReexports?: boolean;
+
+  /**
+   * The namespaces a declaration's name occupies as `importingFile` sees it,
+   * for the binding-scope collisions `exclusiveWildcardReexports` refuses: two
+   * wildcard bindings of one name in one scope collide only within a shared
+   * namespace (Rust's types, values and macros), and a declaration the
+   * importer cannot see (`[]`) is not brought in by a wildcard, so it takes no
+   * part. Omitted, every declaration is visible and shares one namespace.
+   * Forwarded to
+   * `FinalizeHooks.wildcardCollisionNamespaces`.
+   */
+  readonly wildcardCollisionNamespaces?: (
+    def: SymbolDefinition,
+    importingFile: string,
+  ) => readonly string[];
+
+  /**
+   * The declarations the module scope publishes under `name` by itself, one
+   * per namespace it keeps apart (Rust's `pub mod x;` beside `pub fn x()`).
+   * Forwarded to `FinalizeHooks.moduleItemsNamed`.
+   */
+  readonly moduleItemsNamed?: (
+    targetModuleScope: ScopeId,
+    name: string,
+    parsedFiles: readonly ParsedFile[],
+  ) => readonly SymbolDefinition[];
 
   /**
    * A named import or named re-export can only bind to a MODULE-LEVEL
@@ -2256,6 +2296,16 @@ export interface ScopeResolver {
   readonly stripReceiverCastExpressions?: boolean;
 
   /**
+   * Optional: with `stripReceiverCastExpressions`, the cast is a static type assertion
+   * (TypeScript `x as T`): the target is looked up in the type namespace, a receiver
+   * known to be constructed as `A` stays `A`, and a target that names no class
+   * resolves nothing, rather than the operand's own declared type. So does a field or
+   * call-chain operand whose own class differs from the target. A recognized but
+   * unsupported outer cast target stays unresolved regardless. Default `false`.
+   */
+  readonly castsAreTypeAssertions?: boolean;
+
+  /**
    * Optional: detect structural (duck-typing) interface implementations.
    * Languages like Go use structural typing — a struct satisfies an
    * interface if its method set is a superset, without an explicit
@@ -2326,16 +2376,17 @@ export interface ScopeResolver {
    * Optional hook to expand the set of file paths handed to the scope-
    * resolution run for this language.
    *
-   * Called once per language with:
-   *   - `primaryFilePaths`      — files whose `getLanguageFromFilename` === this
-   *                               resolver's `language` (e.g. all `.vue` files).
-   *   - `preExtractedByPath`    — ParsedFile cache from the parse phase.
-   *   - `entryFileContents`     — raw source text of the primary files.
+   * Called first for the language's primary files, then for each batch of
+   * newly discovered paths until all reachable files have been expanded:
+   *   - `primaryFilePaths`      — the paths to expand in this batch.
+   *   - `preExtractedByPath`    — stored ParsedFiles for this batch.
+   *   - `entryFileContents`     — batch source selected by the resolver's
+   *                               `postExtractSourceTextPolicy`.
    *   - `allScannedPaths`       — complete set of paths in the repository.
    *   - `resolutionConfig`      — language-specific config (tsconfig paths, …).
    *
-   * Return value: the full set of paths to include in the scope-resolution
-   * run.  May be a superset of `primaryFilePaths`.
+   * Return the paths to include. The orchestrator retains previously
+   * discovered paths and loads each new path's inputs before the next call.
    *
    * Vue uses this hook to collect the transitive TS/JS import closure of
    * every `.vue` file so that cross-file imports (`import { fn } from './api'`)
