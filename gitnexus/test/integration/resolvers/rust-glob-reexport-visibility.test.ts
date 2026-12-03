@@ -381,6 +381,17 @@ pub fn via_type() -> &'static str {
 }
 `,
 };
+// G6 through a named import, no glob: decoy::Meters still declares `new` and `show`.
+const G6N: Files = {
+  ...G6,
+  'Cargo.toml': G6['Cargo.toml'].replace('"g6"', '"g6n"'),
+  'src/user.rs': `use crate::shapes::Meters;
+pub fn via_type() -> &'static str {
+    let m: Meters = Meters::new(1);
+    m.show()
+}
+`,
+};
 const G7: Files = {
   'Cargo.toml': `[package]
 name = "g7"
@@ -906,16 +917,23 @@ describe.each(MODES)('Rust 2015 pub(in path) visibility (#4391) %s', (_label, wi
 });
 
 // B2: a tuple struct beside a glob fn of its name is ambiguous only as a value;
-// its type binding stands. rustc: via_type prints "shapes::Meters::show".
-// (`Meters::new` through a glob is unresolved even without the fn: not asserted.)
+// its type binding stands, and `Meters::new` names its associated fn, through the
+// glob as through a named import. rustc (both): via_type prints "shapes::Meters::show".
 describe.each(MODES)('Rust tuple struct type beside a glob fn (#4391) %s', (_label, withCargo) => {
-  const result = useFixture('rust-tuple-struct-type', inMode(G6, withCargo));
+  const results = {
+    glob: useFixture('rust-tuple-struct-type', inMode(G6, withCargo)),
+    named: useFixture('rust-tuple-struct-type-named', inMode(G6N, withCargo)),
+  };
 
-  it('resolves the method through the struct type', () => {
-    expect(callsFrom(result(), 'via_type').filter((row) => row.endsWith(':show'))).toEqual([
-      'src/user.rs:via_type -> src/shapes.rs:show',
-    ]);
-  });
+  it.each(['glob', 'named'] as const)(
+    '%s: resolves the associated fn and the method',
+    (fixture) => {
+      expect(callsFrom(results[fixture](), 'via_type')).toEqual([
+        'src/user.rs:via_type -> src/shapes.rs:new',
+        'src/user.rs:via_type -> src/shapes.rs:show',
+      ]);
+    },
+  );
 });
 
 // B3/C1: `use super::gear` and `use self::gear` bind the module and the fn of

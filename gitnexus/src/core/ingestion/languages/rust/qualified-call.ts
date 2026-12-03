@@ -36,6 +36,7 @@ import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shar
 import { perFileSet } from '../../utils/per-file-set.js';
 import { isOverloadableCallable } from '../../utils/callable-labels.js';
 import {
+  findClassBindingInScope,
   isClassLike,
   lookupBindingsAt,
   lookupNameClaim,
@@ -73,7 +74,7 @@ const RUST_PATH_TAIL_RE = /::\s*((?:r#)?[_\p{XID_Start}][\p{XID_Continue}]*)\s*$
  * (`rp::make` in `let x = rp::make()` or `rp::make().m()`), resolved over the
  * module tree exactly like the free call itself, so the call's type and its
  * CALLS edge cannot disagree (#3498). A type-qualified path (`Foo::new`)
- * names no module and is refused.
+ * names the type's associated fn (`findAssociatedFn`).
  */
 export function resolveRustQualifiedCallee(
   calleeText: string,
@@ -118,9 +119,11 @@ export function resolveRustQualifiedFreeCall(
     .split('::')
     .map((s) => s.trim())
     .filter((s) => s.length > 0);
-  // Everything before the callee name names modules.
+  // Everything before the callee name names modules, or a type (`Meters::new`).
   const qualifier = segments.slice(0, -1);
   if (qualifier.length === 0) return undefined;
+  const associated = findAssociatedFn(qualifier, site, scopes);
+  if (associated !== undefined) return associated;
 
   // Cheap rejection before the candidate SEARCH. The capture that carries
   // `rawQualifiedName` matches every `scoped_identifier` callee, so this hook is
@@ -170,6 +173,37 @@ export function resolveRustQualifiedFreeCall(
     if (hit !== undefined) return hit;
   }
   return undefined;
+}
+
+/**
+ * The associated fn a type-qualified path names (`Meters::new`): rustc resolves
+ * the head in the type namespace and the tail among the items of that type's
+ * impls, so a homonym on another type, or the name reaching this file through a
+ * glob rather than a named `use`, changes nothing. Refuses on a miss or a tie
+ * (an inherent and a trait fn of one name), so an enum variant or a type outside
+ * the workspace falls through unchanged.
+ */
+function findAssociatedFn(
+  qualifier: readonly string[],
+  site: { readonly name: string; readonly inScope: ScopeId },
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  // ponytail: a bare type head only; `m::Type::f()` and `Type::<T>::f()` add when needed.
+  const [head] = qualifier;
+  if (qualifier.length !== 1 || head === undefined) return undefined;
+  const owner = findClassBindingInScope(site.inScope, head, scopes, undefined, {
+    purpose: 'type',
+    uniqueQualifiedNameFallback: false,
+  });
+  if (owner === undefined) return undefined;
+  let unique: SymbolDefinition | undefined;
+  for (const defId of scopes.qualifiedNames.get(site.name)) {
+    const def = scopes.defs.get(defId);
+    if (def?.ownerId !== owner.nodeId || !isOverloadableCallable(def.type)) continue;
+    if (unique !== undefined) return undefined;
+    unique = def;
+  }
+  return unique;
 }
 
 /**

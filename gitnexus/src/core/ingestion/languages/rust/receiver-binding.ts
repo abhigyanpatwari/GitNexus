@@ -4,7 +4,8 @@ import type { SyntaxNode } from '../../utils/ast-helpers.js';
 
 /**
  * Given a function_item node that is inside an impl_item, synthesize a
- * self-type-binding capture if the function has a `self_parameter`.
+ * self-type-binding capture if the function has a `self_parameter`, or is an
+ * associated fn of the impl (`fn new() -> Self`).
  *
  * The impl_item structure:
  *   impl [TraitName for] TypeName { fn method(&self) { ... } }
@@ -26,7 +27,12 @@ export function synthesizeRustReceiverBinding(
       break;
     }
   }
-  if (!hasSelf) return null;
+  // An associated fn has no `self`, yet it is an item of the impl's type all the
+  // same: binding the type lets `populateRustImplOwners` own it, which is what
+  // `Type::new()` resolves through. `self` cannot be named in it (E0424), so the
+  // binding types no read. Only a direct item of the impl: a fn nested in a
+  // method body belongs to no type.
+  if (!hasSelf && fnNode.parent?.parent?.id !== implNode.id) return null;
 
   const implType = getImplTargetType(implNode);
   if (implType === null) return null;
