@@ -82,7 +82,7 @@ Skip with `git commit --no-verify` (use sparingly).
 | `cli-e2e` | `skills-e2e.test.ts`                               | Sequential  | CLI process spawning requires serial execution      |
 | `default` | Everything else                                    | Parallel    | Fast execution for pure logic and parser tests      |
 
-When adding a new test that uses native LadybugDB (`@ladybugdb/core`), add it to the `lbug-db` project's explicit include list and the `default` project's exclude list.
+When adding a new test that uses native LadybugDB (`@ladybugdb/core`), add it once to `LBUG_DB_TESTS` in `gitnexus/vitest.config.ts`: the `lbug-db` project includes that list and the `default` project excludes it.
 
 ## Test categories
 
@@ -188,9 +188,9 @@ PRs compare the checked-out merge commit with its first parent. The `Select CI c
 
 Code PRs also run formatting, lint, and the shared language-boundary check. Changes to root agent instructions and package configuration select the tests that read those files. Parser, ingestion, package and backend changes select additional ABI, conformance or browser checks as applicable. SonarQube Cloud and the SpotBugs check for the Java conformance tools run on every PR, including forks. The `CI Gate` requires the selected jobs, the Java check, and Sonar's check on the PR head commit to succeed.
 
-At the end of testing, Vitest enforces each selected package's configured thresholds. On PRs that change at least 20 lines in eligible CLI and web sources, Actions also requires 80% of the changed executable lines and branch outcomes, counted together, to be covered by Vitest.
+At the end of testing, Vitest enforces each selected package's configured thresholds. On PRs that change at least 20 lines in eligible CLI and web sources, Actions also requires 80% of the changed executable lines and branch outcomes, counted together, to be covered. Vitest supplies the items to cover. Java compiler-conformance runs can also cover a Vitest item when the source line or the unique branch kind and source start positions match. Java evidence skips modules whose emitted import paths were rewritten after source-map generation.
 
-The `lcov` PR artifact contains each selected package's `coverage/lcov.info`, even after a threshold failure when the reports are available. On PRs that run compiler conformance, `gitnexus/coverage/lcov.info` also includes those compiler runs. Use `gitnexus/coverage/vitest-lcov.info` for the CLI input to the 80% check on those PRs. Releases publish package reports in `coverage-reports`.
+The `lcov` PR artifact contains each selected package's `coverage/lcov.info`, even after a threshold failure when the reports are available. On PRs that run compiler conformance, `gitnexus/coverage/lcov.info` also includes those compiler runs. On those PRs the 80% check uses `gitnexus/coverage/vitest-lcov.info` as the CLI baseline and matches the separate Java coverage report against Vitest’s source locations. Releases publish package reports in `coverage-reports`.
 
 Release CI starts when a maintainer requests an RC with `gh workflow run publish.yml --ref main` or pushes a stable `vX.Y.Z` tag. Publish runs the native Windows and macOS shards, packaged installs, containment tests, benchmarks, tool accuracy and the full execution audit. It also runs any PR suites missing for that commit. To reuse a check, Publish verifies a merged same-repository PR, the successful CI jobs, and the tree and parents of the merge revision GitHub recorded for the reusable workflow. A squash merge can qualify even though its commit SHA changed. A different base, a direct push without matching CI, or an unavailable lookup triggers fresh checks. Publish reruns a suite when its receipt is missing, has an unreadable expiry, or has less than 24 hours left. If a delayed release loses a receipt after planning, use **Re-run all jobs** to select fresh checks. **Re-run failed jobs** keeps the original plan.
 

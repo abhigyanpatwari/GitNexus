@@ -113,7 +113,7 @@ for (const entry of cases) {
     assert.equal(typeof text, 'string');
     const currentText = text as string;
     const hint = getNextStepHint(entry.tool, entry.args, false, entry.result);
-    if (entry.tool === 'query') {
+    if (entry.tool === 'query' || entry.tool === 'context') {
       const { next, ...body } = JSON.parse(currentText);
       assert.equal(next, hint);
       assert.deepEqual(body, entry.result);

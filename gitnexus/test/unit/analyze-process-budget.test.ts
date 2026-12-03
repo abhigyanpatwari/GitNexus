@@ -136,4 +136,45 @@ describe('analyzeCommand process-detection budget (#3313)', () => {
     const opts = runFullAnalysisMock.mock.calls[0][1] as { maxProcesses?: number };
     expect(opts.maxProcesses).toBeUndefined();
   });
+
+  it('hands the writable preflight the budget resolved from the flags', async () => {
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    const { preflightAnalyzeStorage } = await import('../../src/core/analyze-write-preflight.js');
+    const { PROCESS_DETECTION_ENV, resolveProcessDetectionBudget } =
+      await import('../../src/core/ingestion/process-detection-budget.js');
+    runFullAnalysisMock.mockResolvedValue(upToDate);
+    // The CLI also reads these from process.env; an inherited value would move the budget.
+    for (const name of Object.values(PROCESS_DETECTION_ENV)) vi.stubEnv(name, undefined);
+
+    await analyzeCommand(undefined, { maxProcessTraceDepth: '4' });
+
+    const writeNeed = vi.mocked(preflightAnalyzeStorage).mock.lastCall?.[2];
+    expect(writeNeed?.processDetectionBudget).toEqual(
+      resolveProcessDetectionBudget({ maxProcessTraceDepth: 4 }, {}),
+    );
+  });
+
+  it('tells the writable preflight that --drop-embeddings writes', async () => {
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    const { preflightAnalyzeStorage } = await import('../../src/core/analyze-write-preflight.js');
+    runFullAnalysisMock.mockResolvedValue(upToDate);
+
+    await analyzeCommand(undefined, { dropEmbeddings: true });
+
+    const writeNeed = vi.mocked(preflightAnalyzeStorage).mock.lastCall?.[2];
+    expect(writeNeed?.options).toMatchObject({ dropEmbeddings: true });
+  });
+
+  it('hands the writable preflight the publication mode the run uses', async () => {
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    const { preflightAnalyzeStorage } = await import('../../src/core/analyze-write-preflight.js');
+    runFullAnalysisMock.mockResolvedValue(upToDate);
+
+    await analyzeCommand(undefined, {});
+
+    const run = runFullAnalysisMock.mock.calls[0][1] as { graphPublication?: string };
+    const writeNeed = vi.mocked(preflightAnalyzeStorage).mock.lastCall?.[2];
+    expect(run.graphPublication).toBe('auto');
+    expect(writeNeed?.options.graphPublication).toBe(run.graphPublication);
+  });
 });
