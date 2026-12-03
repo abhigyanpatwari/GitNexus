@@ -5,6 +5,7 @@ import { pythonProvider } from '../../../../src/core/ingestion/languages/python.
 import { emitPythonScopeCaptures } from '../../../../src/core/ingestion/languages/python/captures.js';
 import { expandPythonWildcardNames } from '../../../../src/core/ingestion/languages/python/expand-wildcards.js';
 import type { PythonCaptureSideChannel } from '../../../../src/core/ingestion/languages/python/module-accessors.js';
+import { mapCleanupWrites } from '../../../../src/core/ingestion/languages/python/resource-lifetime-mutations.js';
 import { pythonScopeResolver } from '../../../../src/core/ingestion/languages/python/scope-resolver.js';
 import { collectPythonSubtypeDispatchSideChannel } from '../../../../src/core/ingestion/languages/python/subtype-dispatch.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
@@ -273,6 +274,45 @@ describe('Python module accessor capture facts', () => {
       ['b', 'next', 'namespaced_generator'],
       ['step', undefined, 'copied_generator'],
       ['advance', undefined, 'walrus_generator'],
+    ]);
+  });
+
+  it('maps a next receiver copied from builtins.next with its callee and iterator call', () => {
+    // CPython 3.13 runs this: `advance is next`, and value is the yielded Box.
+    capture(
+      [
+        'import builtins as b',
+        'class Box:',
+        '    pass',
+        'def make():',
+        '    yield Box()',
+        'advance = b.next',
+        'value = advance(make())',
+        'value.close = None',
+      ].join('\n'),
+      'mapped.py',
+    );
+    const writes = snapshot('mapped.py')?.cleanupWrites;
+    if (!writes) throw new Error('Missing cleanup writes');
+    const shift = <T extends { startLine: number; endLine: number }>(range: T): T => ({
+      ...range,
+      startLine: range.startLine + 10,
+      endLine: range.endLine + 10,
+    });
+    const values = mapCleanupWrites(writes, shift).assignments.map(({ value }) => value);
+    expect(values).toEqual([
+      expect.objectContaining({ kind: 'name', name: 'b', member: 'next' }),
+      expect.objectContaining({
+        kind: 'next',
+        callee: expect.objectContaining({
+          name: 'advance',
+          range: expect.objectContaining({ startLine: 17 }),
+        }),
+        iterator: expect.objectContaining({
+          kind: 'call',
+          range: expect.objectContaining({ startLine: 17 }),
+        }),
+      }),
     ]);
   });
 
