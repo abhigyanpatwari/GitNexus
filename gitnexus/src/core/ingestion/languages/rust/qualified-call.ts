@@ -255,7 +255,7 @@ function declaredModuleTarget(
   const leaf = segments.at(-1)!;
   const parents = rustModuleLocations(callerFile, inline, segments.slice(0, -1), false, workspace);
   const children = parents?.map((parent) => parent.children.get(leaf));
-  if (!children?.length || children.some((entries) => entries === undefined)) return undefined;
+  if (!children?.length || children.includes(undefined)) return undefined;
   const first = children[0]?.[0];
   if (!first || !workspace.allFilePaths.has(first.file)) return null;
   if (

@@ -475,6 +475,15 @@ function captureStructNamespaces(
 function rustScopeCapture(tag: string, node: SyntaxNode): Capture {
   if (tag === '@declaration.type-parameters') return rustTypeListCapture(tag, node);
   if (
+    tag === '@reference.name' &&
+    node.type === 'scoped_identifier' &&
+    node.parent?.type === 'macro_invocation'
+  ) {
+    const path = rustVisibilityTokens(node);
+    if (path.startsWith('crate::')) return syntheticCapture(tag, node, path);
+    return nodeToCapture(tag, node.childForFieldName('name') ?? node);
+  }
+  if (
     node.type === 'scoped_identifier' &&
     (tag === '@reference.qualified-name' || tag === '@type-binding.type')
   ) {

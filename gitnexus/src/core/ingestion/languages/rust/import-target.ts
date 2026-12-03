@@ -29,6 +29,8 @@ import {
 } from './inline-imports.js';
 import type { RustMacroFacts } from './captures.js';
 
+type RustImportTarget = string | readonly string[] | null;
+
 interface ImportWorkspace {
   readonly files: ReadonlyMap<string, ParsedFile>;
   readonly scopes: ReadonlyMap<string, Scope>;
@@ -281,6 +283,44 @@ export function rustCrateMacros(
   return exportedMacrosOf(root, name, workspaceFor(context), files);
 }
 
+/** Visible imports of the requested macro in the module named by its path. */
+export function rustMacroPathImports(
+  file: string,
+  read: ParsedImport & { importedName: string },
+  context: ImportResolutionWorkspace,
+): readonly { scope: Scope; source: ParsedImport }[] {
+  const workspace = workspaceFor(context);
+  const name = canonicalRustIdent(read.importedName);
+  const modules = importModules(
+    read.targetRaw.split('::').slice(0, -1).map(canonicalRustIdent),
+    read,
+    file,
+    context,
+  );
+  return (modules ?? []).flatMap((at) => {
+    const scope = projections(workspace).modules.get(moduleKey(at.file, at.module));
+    if (scope === undefined) return [];
+    const named = workspace.importsByScope.get(scope.id);
+    const imports = [
+      ...(named?.get(name) ?? []),
+      ...(named?.get(`r#${name}`) ?? []),
+      ...moduleGlobs(at, workspace),
+    ];
+    return imports
+      .filter((source) =>
+        rustRestrictionAdmits(
+          source.restrictedVisibility,
+          at.file,
+          file,
+          context,
+          read.declaredAtScope,
+          read,
+        ),
+      )
+      .map((source) => ({ scope, source }));
+  });
+}
+
 /**
  * Names a glob `use m::*` brings in from the file whose module scope is
  * `targetModuleScope`, out of the shared finalizer's candidates (the file's
@@ -300,13 +340,13 @@ export function rustWildcardNames(
   targetModuleScope: string,
   availableNames: readonly string[],
   parsedFiles: readonly ParsedFile[],
+  inherited?: { has(name: string): boolean },
 ): readonly string[] {
   const workspace = workspaceFor({ parsedFiles });
   const file = workspace.filesByModuleScope.get(targetModuleScope);
   if (file === undefined) return [];
   const definitions = workspace.definitionsByFile.get(file.filePath);
   const reexports = workspace.reexportsByFile.get(file.filePath);
-  const globReexports = workspace.globReexportsByFile.get(file.filePath)?.get('') ?? [];
   const files = projections(workspace).filePaths;
   const rootMacros = exportedMacrosOf(file.filePath, undefined, workspace, files).map(
     (def) => def.qualifiedName?.split('.').pop() ?? '',
@@ -314,9 +354,8 @@ export function rustWildcardNames(
   const names = availableNames.filter((name) => {
     const defs = definitions?.get(name);
     return (
-      defs === undefined ||
-      defs.some((def) => workspace.fileModuleItems.has(def.nodeId)) ||
-      globReexports.length > 0 ||
+      inherited?.has(name) ||
+      defs?.some((def) => workspace.fileModuleItems.has(def.nodeId)) ||
       reexports?.get(name)?.some((reexport) => reexport.module === '') === true
     );
   });
@@ -480,7 +519,7 @@ export function rustNamedItems(
   context: ImportResolutionWorkspace,
 ): readonly ImportItem[] | undefined {
   const at = projectedModule(workspaceFor(context), source);
-  if (at === undefined || at.file !== targetFile || !('importedName' in source)) return undefined;
+  if (at?.file !== targetFile || !('importedName' in source)) return undefined;
   return inlineProjection(context).named(at, canonicalRustIdent(source.importedName));
 }
 
@@ -495,7 +534,7 @@ export function rustWildcardItems(
   const variants = workspace.inlineGlobs.get(source);
   if (variants?.file === targetFile && variants.variants) return variants.variants;
   const at = projectedModule(workspace, source);
-  if (at === undefined || at.file !== targetFile) return undefined;
+  if (at?.file !== targetFile) return undefined;
   return inlineProjection(
     context ?? {
       parsedFiles,
@@ -551,7 +590,7 @@ function importModules(
   if (cargo !== undefined) return cargo;
   const logical = rustModuleLocations(from, at, path, absolute, context);
   if (logical !== undefined) return logical;
-  if (!LAYOUT_PATH_HEADS.includes(path[0] ?? '')) return undefined;
+  if (!LAYOUT_PATH_HEADS.has(path[0] ?? '')) return undefined;
   const location = layoutGlobLocation(path, from, context.allFilePaths, {
     parsedFiles: context.parsedFiles,
     parsedImport: source,
@@ -565,7 +604,7 @@ function namedModuleTarget(
   imported: ParsedImport & { importedName: string },
   from: string,
   context: ImportResolutionWorkspace,
-): string | readonly string[] | null {
+): RustImportTarget {
   const workspace = workspaceFor(context);
   if (at.module !== '') {
     rememberModule(workspace, imported, at);
@@ -663,7 +702,7 @@ function publishesOpaqueModule(
       continue;
     const path = next.source.targetRaw.split('::').filter(Boolean).map(canonicalRustIdent);
     const modules = importModules(path, next.source, next.at.file, context);
-    if (!modules?.length && !LAYOUT_PATH_HEADS.includes(path[0])) return true;
+    if (!modules?.length && !LAYOUT_PATH_HEADS.has(path[0])) return true;
     for (const child of modules ?? []) {
       const imports = moduleGlobs(child, workspace);
       stack.push(...imports.map((source) => ({ at: child, source })));
@@ -672,7 +711,7 @@ function publishesOpaqueModule(
   return false;
 }
 
-function uniqueTargets(targets: readonly string[]): string | readonly string[] | null {
+function uniqueTargets(targets: readonly string[]): RustImportTarget {
   const unique = [...new Set(targets)];
   if (unique.length > 1) return unique;
   return unique[0] ?? null;
@@ -684,7 +723,7 @@ function hasValueHomonym(workspace: ImportWorkspace, at: RustImportModule, name:
   );
 }
 
-function targetFiles(target: string | readonly string[] | null): readonly string[] {
+function targetFiles(target: RustImportTarget): readonly string[] {
   if (typeof target === 'string') return [target];
   return target ?? [];
 }
@@ -720,7 +759,7 @@ function exactNamed(
   from: string,
   source: ParsedImport & { importedName: string },
   context: ImportResolutionWorkspace,
-): { target: string | readonly string[] | null } | undefined {
+): { target: RustImportTarget } | undefined {
   const parent = importModules(segments.slice(0, -1), source, from, context);
   if (
     parent === undefined ||
@@ -825,12 +864,12 @@ function exactImport(
   from: string,
   source: ParsedImport,
   context: ImportResolutionWorkspace,
-): { target: string | readonly string[] | null } | undefined {
+): { target: RustImportTarget } | undefined {
   const head = segments[0];
   if (head === undefined) return undefined;
   if (
     !source.targetRaw.startsWith('::') &&
-    !LAYOUT_PATH_HEADS.includes(head) &&
+    !LAYOUT_PATH_HEADS.has(head) &&
     lexicalPathBlocked(head, source, from, workspaceFor(context))
   )
     return { target: null };
@@ -854,7 +893,7 @@ function exactWildcard(
   from: string,
   source: ParsedImport,
   context: ImportResolutionWorkspace,
-): { target: string | readonly string[] | null } | undefined {
+): { target: RustImportTarget } | undefined {
   let at = importModules(segments, source, from, context);
   if (!at?.length) {
     const enumTarget = enumGlobTarget(segments, from, source, context);
@@ -892,8 +931,8 @@ function onlyModuleItems(
  * only when every def of `x` in `m`'s file is such an item.
  */
 function moduleHomonymTargets(
-  target: string | readonly string[] | null,
-  parent: string | readonly string[] | null,
+  target: RustImportTarget,
+  parent: RustImportTarget,
   name: string | undefined,
   context: ImportResolutionContext | undefined,
 ): readonly string[] | null {
@@ -1012,7 +1051,7 @@ function moduleFileIn(dir: string, workspace: ImportWorkspace, files: ReadonlySe
   );
 }
 
-const LAYOUT_PATH_HEADS: readonly string[] = ['self', 'super', 'crate'];
+const LAYOUT_PATH_HEADS = new Set(['self', 'super', 'crate']);
 
 /**
  * The module a `self`/`super`/`crate` glob path names by the file layout, as
@@ -1200,7 +1239,7 @@ function declaredRelativeTarget(
   allFilePaths: ReadonlySet<string>,
   resolutionConfig: unknown,
   context: ImportResolutionContext,
-): { readonly target: string | readonly string[] | null } | undefined {
+): { readonly target: RustImportTarget } | undefined {
   const workspace = workspaceFor(context);
   const parsed = workspace.files.get(fromFile);
   if (parsed === undefined) return undefined;
@@ -1244,7 +1283,7 @@ function relativeModuleFiles(
   modulePath: string[],
   files: ReadonlySet<string>,
   config: unknown,
-): string | readonly string[] | null {
+): RustImportTarget {
   const from = fromFile.replaceAll('\\', '/');
   const slash = from.lastIndexOf('/');
   const directory = slash === -1 ? '' : from.slice(0, slash);
@@ -1277,7 +1316,7 @@ export function resolveRustImportTarget(
   allFilePaths: ReadonlySet<string>,
   resolutionConfig?: unknown,
   context?: ImportResolutionContext,
-): string | readonly string[] | null {
+): RustImportTarget {
   const segments = targetRaw.split('::').filter(Boolean).map(canonicalRustIdent);
   if (segments.length === 0) return null;
   const source = context?.parsedImport;
@@ -1309,7 +1348,7 @@ function legacyCrateTarget(
   fromNormalized: string,
   allFilePaths: ReadonlySet<string>,
   context?: ImportResolutionContext,
-): string | readonly string[] | null {
+): RustImportTarget {
   const cratePath = segments.slice(1);
   const srcRoot = findSrcRoot(fromNormalized);
   const target = resolveModulePath(cratePath, srcRoot, allFilePaths);
@@ -1342,7 +1381,7 @@ function legacyRelativeTarget(
   fromNormalized: string,
   allFilePaths: ReadonlySet<string>,
   context?: ImportResolutionContext,
-): string | readonly string[] | null {
+): RustImportTarget {
   const fromDir = fromNormalized.includes('/')
     ? fromNormalized.slice(0, fromNormalized.lastIndexOf('/'))
     : '';
@@ -1369,7 +1408,7 @@ function legacyExternalTarget(
   allFilePaths: ReadonlySet<string>,
   resolutionConfig?: unknown,
   context?: ImportResolutionContext,
-): string | readonly string[] | null {
+): RustImportTarget {
   const relativeMode = rustUsesRelativeImportPaths(resolutionConfig, fromFile);
   const relative =
     relativeMode !== false && !targetRaw.startsWith('::') && context !== undefined
@@ -1401,7 +1440,7 @@ function resolveModulePath(
   pathSegments: string[],
   baseDir: string,
   allFilePaths: ReadonlySet<string>,
-): string | readonly string[] | null {
+): RustImportTarget {
   if (pathSegments.length === 0) return firstExisting([joinPath(baseDir, 'mod.rs')], allFilePaths);
   // A final component can be an item or an inline module: use the longest
   // file prefix of the path, preserving file.rs before file/mod.rs.

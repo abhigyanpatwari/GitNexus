@@ -417,6 +417,36 @@ describe('lexical name ownership', () => {
     });
     expect(write.status).toBe('blocked');
   });
+  it('reads an annotation without an explicit purpose in the type namespace', () => {
+    const inner = scope('fn', 'module');
+    const returned: TypeRef = {
+      rawName: 'Other',
+      declaredAtScope: 'module',
+      source: 'return-annotation',
+    };
+    const outer = scope('module', null, {
+      bindings: new Map([
+        [
+          'Pick',
+          [
+            { origin: 'local', def: { ...target, nodeId: 'type:Pick', type: 'Struct' } },
+            { origin: 'local', def: { ...target, nodeId: 'fn:Pick' } },
+          ],
+        ],
+      ]),
+      typeBindings: new Map([['Pick', returned]]),
+    });
+    const read: TypeRef = {
+      rawName: 'Pick',
+      declaredAtScope: 'module',
+      source: 'parameter-annotation',
+    };
+    const state = indexes(inner, outer);
+    expect(followChainPostFinalize(read, inner.id, state)).toBe(read);
+    expect(followChainPostFinalize({ ...read, lookupPurpose: 'value' }, inner.id, state)).toEqual(
+      returned,
+    );
+  });
   it('joins a hoisted return annotation to the selected declaration anchor', () => {
     const method: SymbolDefinition = {
       nodeId: 'def:caller.ts#4:0:Method:helper',

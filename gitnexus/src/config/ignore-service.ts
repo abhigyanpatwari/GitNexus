@@ -772,10 +772,10 @@ export const createIgnoreFilter = async (repoPath: string, options?: IgnoreOptio
   const policy = await createPathPolicy(repoPath, options);
   return {
     ignored(p: Path): boolean {
-      return policy.ignored(p.relative().replace(/\\/g, '/'), false);
+      return policy.ignored(p.relative().replaceAll('\\', '/'), false);
     },
     childrenIgnored(p: Path): boolean {
-      return policy.ignored(p.relative().replace(/\\/g, '/'), true);
+      return policy.ignored(p.relative().replaceAll('\\', '/'), true);
     },
   };
 };

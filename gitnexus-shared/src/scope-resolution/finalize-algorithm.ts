@@ -173,6 +173,7 @@ export interface FinalizeHooks {
     targetModuleScope: ScopeId,
     availableNames: readonly string[],
     workspaceIndex: WorkspaceIndex,
+    reexports?: { has(name: string): boolean },
   ) => readonly string[];
 
   /**
@@ -644,6 +645,15 @@ export function finalize(input: FinalizeInput, hooks: FinalizeHooks): FinalizeOu
     const ambiguousHere = bindingAmbiguousByFile.get(file.filePath) ?? EMPTY_NAME_SET;
     // The wildcard edge each expanded edge came from, for collision refusals.
     const expandedFrom = new Map<ImportEdge, ImportEdge>();
+    const expansion = {
+      byFilePath,
+      getReexportClosures,
+      namespacesOf,
+      itemsNamed,
+      importingFile: file.filePath,
+      hooks,
+      workspace: input.workspaceIndex,
+    };
     for (const d of drafts) {
       placeGroups();
       draftsPlaced++;
@@ -663,18 +673,7 @@ export function finalize(input: FinalizeInput, hooks: FinalizeHooks): FinalizeOu
         edge.linkStatus !== 'unresolved'
       ) {
         // Produce one `wildcard-expanded` ImportEdge per exported name.
-        const expanded = expandWildcard(
-          edge,
-          d,
-          namespacesOf,
-          byFilePath,
-          hooks,
-          input.workspaceIndex,
-          getReexportClosures,
-          itemsNamed,
-          file.filePath,
-          d.fromScope,
-        );
+        const expanded = expandWildcard(edge, d, expansion);
         for (const e of expanded) {
           if (
             d.fromScope === file.moduleScope &&
@@ -689,16 +688,7 @@ export function finalize(input: FinalizeInput, hooks: FinalizeHooks): FinalizeOu
       } else {
         finalized.push(edge);
         entries?.push(edge);
-        for (const e of namespaceCompanionEdges(
-          d,
-          edge,
-          byFilePath,
-          getReexportClosures,
-          namespacesOf,
-          itemsNamed,
-          file.filePath,
-          d.fromScope,
-        )) {
+        for (const e of namespaceCompanionEdges(d, edge, expansion)) {
           finalized.push(e);
           entries?.push(e);
         }
@@ -1349,13 +1339,15 @@ function ownNamedCandidates(
 function namespaceCompanionEdges(
   draft: ImportEdgeDraft,
   edge: ImportEdge,
-  byFilePath: ReadonlyMap<string, FinalizeFile>,
-  getReexportClosures: (targetFile: string) => ReadonlyMap<string, FileReexportClosure>,
-  namespacesOf: NamespacesOf,
-  itemsNamed: ItemsNamed | undefined,
-  importingFile: string,
-  importingScope: ScopeId,
+  {
+    byFilePath,
+    getReexportClosures,
+    namespacesOf,
+    itemsNamed,
+    importingFile,
+  }: ImportExpansionContext,
 ): readonly ImportEdge[] {
+  const importingScope = draft.fromScope;
   if (namespacesOf === undefined) return [];
   const targetFile = draft.targetFile;
   if (targetFile === null || edge.targetDefId === undefined) return [];
@@ -2112,6 +2104,7 @@ function publishWildcardSurface(
         target.moduleScope,
         [...new Set([...local.keys(), ...(inherited?.keys() ?? [])])],
         sources.workspace,
+        inherited,
       ),
     );
   const included = (name: string) =>
@@ -2161,19 +2154,11 @@ function populateFileClosure(
   const fileScope = byFilePath.get(filePath)?.moduleScope;
   const available = (name: string) =>
     !ambiguous.has(name) && (namespacesOf !== undefined || !myClosure.has(name));
+  const admission = { ambiguous, namespacesOf, file: filePath, scope: fileScope };
   const place: PlaceClosureDefs = (name, defs, draft) => {
     let entry = myClosure.get(name);
     for (const def of defs) {
-      const candidate = admittedCandidate(
-        def,
-        name,
-        ambiguous,
-        namespacesOf,
-        filePath,
-        fileScope,
-        draft.source,
-        draft.source.kind !== 'wildcard',
-      );
+      const candidate = admittedCandidate(def, name, draft.source, admission);
       if (!candidate) continue;
       const next =
         entry === undefined
@@ -2238,18 +2223,25 @@ function equivalentBoundaries(a: ClosureRestriction, b: ClosureRestriction): boo
 function admittedCandidate(
   candidate: ClosureDef,
   name: string,
-  ambiguous: ReadonlySet<string>,
-  namespacesOf: NamespacesOf,
-  file: string,
-  scope: ScopeId | undefined,
   source: ParsedImport,
-  allowExplicit: boolean,
+  {
+    ambiguous,
+    namespacesOf,
+    file,
+    scope,
+  }: {
+    readonly ambiguous: ReadonlySet<string>;
+    readonly namespacesOf: NamespacesOf;
+    readonly file: string;
+    readonly scope: ScopeId | undefined;
+  },
 ): ClosureDef | undefined {
   if (!namespacesOf) return candidate;
   const available = namespacesOf(candidate, file, scope, source);
-  const surviving = allowExplicit
-    ? available
-    : available.filter((ns) => !ambiguous.has(`${name}\0${ns}`));
+  const surviving =
+    source.kind !== 'wildcard'
+      ? available
+      : available.filter((ns) => !ambiguous.has(`${name}\0${ns}`));
   if (!surviving.length) return undefined;
   return surviving.length === available.length
     ? candidate
@@ -2597,7 +2589,7 @@ function publishedWildcardNames(
       ...localExportsByName(target, false).keys(),
       ...(closure?.keys() ?? []),
     ]);
-    published = hooks.filterWildcardNames(edge.targetModuleScope, [...names], workspace);
+    published = hooks.filterWildcardNames(edge.targetModuleScope, [...names], workspace, closure);
   } else published = hooks.expandsWildcardTo(edge.targetModuleScope, workspace);
   return edge.nameFilters
     ? published.filter((name) => importNameFiltersAllow(edge.nameFilters, name))
@@ -2626,18 +2618,30 @@ function expandedEdge(
   };
 }
 
+interface ImportExpansionContext {
+  readonly byFilePath: ReadonlyMap<string, FinalizeFile>;
+  readonly getReexportClosures: (targetFile: string) => ReadonlyMap<string, FileReexportClosure>;
+  readonly namespacesOf: NamespacesOf;
+  readonly itemsNamed: ItemsNamed | undefined;
+  readonly importingFile: string;
+  readonly hooks: FinalizeHooks;
+  readonly workspace: WorkspaceIndex;
+}
+
 function expandWildcard(
   edge: ImportEdge,
   draft: ImportEdgeDraft,
-  namespacesOf: NamespacesOf,
-  byFilePath: Map<string, FinalizeFile>,
-  hooks: FinalizeHooks,
-  workspace: WorkspaceIndex,
-  getReexportClosures: (targetFile: string) => ReadonlyMap<string, FileReexportClosure>,
-  itemsNamed: ItemsNamed | undefined,
-  importingFile: string,
-  importingScope: ScopeId,
+  {
+    namespacesOf,
+    byFilePath,
+    hooks,
+    workspace,
+    getReexportClosures,
+    itemsNamed,
+    importingFile,
+  }: ImportExpansionContext,
 ): readonly ImportEdge[] {
+  const importingScope = draft.fromScope;
   if (edge.targetModuleScope === undefined || edge.targetFile === null) {
     return [edge]; // unresolvable wildcard survives as a single unlinked edge
   }
@@ -2709,21 +2713,27 @@ function dropCollidingWildcardNames(
   const competing = edges.filter(
     (edge) => edge.kind === 'wildcard-expanded' && colliding.has(edge.localName),
   );
-  const keysOf =
-    namespacesOf === undefined
-      ? (edge: ImportEdge): readonly string[] => [edge.localName]
-      : (edge: ImportEdge): readonly string[] =>
-          namespacesOf(edge, importingFile, importingScope).map((ns) => `${edge.localName}\0${ns}`);
-  const ambiguous = collidingWildcardKeys(competing, keysOf);
-  const refused = new Set(
-    competing.filter((edge) => {
-      const keys = keysOf(edge);
-      return keys.every((key) => ambiguous.has(key));
-    }),
-  );
-  if (refused.size === 0) return edges;
-  recordWildcardRefusals(refusals, importingScope, refused);
-  return retainWildcardFileEdges(edges, expandedFrom, refused);
+  const narrowed = new Map<ImportEdge, ImportEdge>();
+  const refused = new Set(competing);
+  if (namespacesOf !== undefined) {
+    const namespaces = new Map(
+      competing.map((edge) => [edge, namespacesOf(edge, importingFile, importingScope)]),
+    );
+    const key = (edge: ImportEdge, ns: string) => `${edge.localName}\0${ns}`;
+    const ambiguous = collidingWildcardKeys(competing, (edge) =>
+      (namespaces.get(edge) ?? []).map((ns) => key(edge, ns)),
+    );
+    for (const [edge, available] of namespaces) {
+      const remaining = available.filter((ns) => !ambiguous.has(key(edge, ns)));
+      if (remaining.length === 0) continue;
+      refused.delete(edge);
+      if (remaining.length < available.length)
+        narrowed.set(edge, { ...edge, bindingNamespaces: remaining });
+    }
+  }
+  if (refused.size > 0) recordWildcardRefusals(refusals, importingScope, refused);
+  const kept = refused.size > 0 ? retainWildcardFileEdges(edges, expandedFrom, refused) : edges;
+  return narrowed.size > 0 ? kept.map((edge) => narrowed.get(edge) ?? edge) : kept;
 }
 
 function retainWildcardFileEdges(

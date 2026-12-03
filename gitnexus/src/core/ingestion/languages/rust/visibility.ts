@@ -55,12 +55,17 @@ function cfgOperands(tree: SyntaxNode): SyntaxNode[][] {
   return groups;
 }
 
-export function isExcludedRustItem(node: SyntaxNode): boolean {
+export function* rustCfgAttributes(node: SyntaxNode): Generator<SyntaxNode> {
   for (let attr = node.previousNamedSibling; attr; attr = attr.previousNamedSibling) {
     if (isComment(attr)) continue;
     if (attr.type !== 'attribute_item') break;
     const spec = attr.firstNamedChild;
-    if (spec?.firstNamedChild?.text !== 'cfg') continue;
+    if (spec?.firstNamedChild?.text === 'cfg') yield spec;
+  }
+}
+
+export function isExcludedRustItem(node: SyntaxNode): boolean {
+  for (const spec of rustCfgAttributes(node)) {
     const args = spec.childForFieldName('arguments');
     if (args && cfgPredicate(cfgOperands(args)[0] ?? []) === false) return true;
   }

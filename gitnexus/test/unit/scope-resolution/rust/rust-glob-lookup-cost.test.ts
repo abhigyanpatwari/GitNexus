@@ -93,10 +93,11 @@ describe('Rust import resolver operation counts', () => {
     expect(reads).toBeLessThanOrEqual(4 * count);
   });
 
-  it('links one file for a named import through a restricted-glob diamond', () => {
+  it('resolves a named import through a restricted-glob diamond without revisiting its leaves', () => {
     const depth = 11;
+    const root = file('lib');
     const files = [
-      file('lib'),
+      root,
       file('reader'),
       file(
         'tip',
@@ -111,29 +112,42 @@ describe('Rust import resolver operation counts', () => {
         ],
       ),
     ];
+    const terminalReads = new Map<string, number>();
+    const terminal = (side: string): ParsedImport => ({
+      ...glob('tip'),
+      get targetRaw() {
+        terminalReads.set(side, (terminalReads.get(side) ?? 0) + 1);
+        return 'crate::tip';
+      },
+    });
     for (let i = 0; i < depth; i++) {
       for (const side of ['a', 'b'])
         files.push(
           file(
             `${side}${i}`,
-            i + 1 === depth ? [glob('tip')] : [glob(`a${i + 1}`), glob(`b${i + 1}`)],
+            i + 1 === depth ? [terminal(side)] : [glob(`a${i + 1}`), glob(`b${i + 1}`)],
           ),
         );
     }
-    let terminalProbes = 0;
-    class Paths extends Set<string> {
-      override has(key: string) {
-        if (key === 'src/tip/answer.rs') terminalProbes++;
-        return super.has(key);
-      }
-    }
-    const paths = new Paths(files.map((file) => file.filePath));
+    files[0] = {
+      ...root,
+      captureSideChannel: {
+        moduleDeclarations: files.slice(1).map((child) => ({
+          name: child.filePath.slice(4, -3),
+          owner: '',
+          inline: false,
+        })),
+      },
+    };
+    const paths = new Set(files.map((file) => file.filePath));
     const imp = named('a0', 'answer');
     const target = resolveRustImportTarget(imp.targetRaw, 'src/reader.rs', paths, undefined, {
       parsedFiles: files,
       parsedImport: imp,
     });
-    expect(terminalProbes).toBeLessThanOrEqual(2);
+    // Each terminal import is read to split its path and check its root.
+    expect([...terminalReads.keys()].sort()).toEqual(['a', 'b']);
+    for (const reads of terminalReads.values()) expect(reads).toBeLessThanOrEqual(2);
     expect(target).toEqual('src/a0.rs');
   });
 

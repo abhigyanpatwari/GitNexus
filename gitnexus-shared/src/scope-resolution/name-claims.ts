@@ -86,7 +86,7 @@ const compare = (a: SourcePosition, b: SourcePosition): number =>
 /** What a frozen binding array holds, scanned once: a frozen array never changes. */
 interface FrozenBindingFacts {
   readonly anyAvailableFrom: boolean;
-  readonly anyTypeOnly: boolean;
+  readonly anyImportRestriction: boolean;
 }
 const frozenBindingFacts = new WeakMap<readonly BindingRef[], FrozenBindingFacts>();
 
@@ -100,12 +100,12 @@ function frozenFacts(bindings: readonly BindingRef[]): FrozenBindingFacts | unde
   let facts = frozenBindingFacts.get(bindings);
   if (facts === undefined) {
     let anyAvailableFrom = false;
-    let anyTypeOnly = false;
+    let anyImportRestriction = false;
     for (const binding of bindings) {
       if (binding.availableFrom !== undefined) anyAvailableFrom = true;
-      if (binding.via?.typeOnly === true) anyTypeOnly = true;
+      if (binding.via?.typeOnly || binding.via?.bindingNamespaces) anyImportRestriction = true;
     }
-    facts = { anyAvailableFrom, anyTypeOnly };
+    facts = { anyAvailableFrom, anyImportRestriction };
     frozenBindingFacts.set(bindings, facts);
   }
   return facts;
@@ -133,9 +133,23 @@ function usableBindings(
   purpose: NameLookupOptions['purpose'],
 ): readonly BindingRef[] {
   if (bindings.length === 0) return NO_BINDINGS;
-  if ((purpose ?? 'value') !== 'value' || frozenFacts(bindings)?.anyTypeOnly === false)
-    return bindings;
-  return bindings.filter((b) => b.via?.typeOnly !== true);
+  if (frozenFacts(bindings)?.anyImportRestriction === false) return bindings;
+  const namespace = purpose ?? 'value';
+  return bindings.filter(
+    ({ via }) =>
+      (namespace !== 'value' || !via?.typeOnly) &&
+      (via?.bindingNamespaces?.includes(namespace) ?? true),
+  );
+}
+
+/** Expose provenance only in namespaces retained by the import path. */
+function usableImports(
+  imports: readonly ImportEdge[],
+  purpose: NameLookupOptions['purpose'],
+): readonly ImportEdge[] {
+  const namespace = purpose ?? 'value';
+  if (!imports.some((edge) => edge.bindingNamespaces !== undefined)) return imports;
+  return imports.filter((edge) => edge.bindingNamespaces?.includes(namespace) ?? true);
 }
 
 export function rangesOverlap(a: Range, b: Range): boolean {
@@ -438,6 +452,7 @@ export function lookupLexicalName(
       )
         typeBinding = carriedConstructor;
       const usable = usableBindings(bindings, options.purpose);
+      imports = usableImports(imports, options.purpose);
       return {
         status:
           usable.length > 0 ||

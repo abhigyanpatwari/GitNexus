@@ -21,7 +21,7 @@
 
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { rustQualifiedPathClaimsType } from './qualified-call.js';
-import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedFile, ParsedImport, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import {
   rustFilesShareCargoTarget,
   rustImportNamesCargoRoot,
@@ -106,6 +106,25 @@ function rustUsePathOf(targetRaw: string, callerFilePath: string): string {
   }
   while (segments.length > 0 && RUST_USE_ROOT_PREFIXES.has(segments[0]!)) segments.shift();
   return segments.join('::');
+}
+
+function globExcludesNestedItem(
+  source: ParsedImport,
+  candidate: SymbolDefinition,
+  scope: ScopeId,
+  indexes?: ScopeResolutionIndexes,
+): boolean {
+  if (!candidate.namespacePrefix || !source.atRange || !indexes) return false;
+  const { startLine, startCol } = source.atRange;
+  const edges = indexes.imports
+    .edgesAt(scope)
+    ?.filter(
+      (edge) =>
+        edge.atRange?.startLine === startLine &&
+        edge.atRange.startCol === startCol &&
+        edge.targetFile === candidate.filePath,
+    );
+  return !!edges?.length && !edges.some((edge) => edge.targetDefId === candidate.nodeId);
 }
 
 export function rustIsGlobalNameFallbackPlausible(ctx: {
@@ -329,6 +348,15 @@ export function rustIsGlobalNameFallbackPlausible(ctx: {
     // Only a glob introduces every bare item of a module. A named import must
     // match both the candidate's original name and the call's local spelling.
     if (imp.kind === 'wildcard') {
+      if (
+        globExcludesNestedItem(
+          imp,
+          ctx.candidate,
+          imp.declaredAtScope ?? ctx.callerParsed.moduleScope,
+          ctx.scopes,
+        )
+      )
+        continue;
       if (importedRoot || candidateModule === '' || modulePathReaches(usePath, candidateModule))
         return true;
       continue;

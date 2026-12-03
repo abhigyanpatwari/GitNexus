@@ -262,7 +262,10 @@ export function createDeclaredSourcePaths(
   const gather = (source: SourceRule) => {
     const evidence = gatherDeclarations(repoRoot, source, ownerIgnored, defaultIgnores, (path) => {
       let owners = dependents.get(path);
-      if (!owners) dependents.set(path, (owners = new Set()));
+      if (!owners) {
+        owners = new Set();
+        dependents.set(path, owners);
+      }
       owners.add(source.owner);
     });
     cache.set(source.owner, { source, evidence });

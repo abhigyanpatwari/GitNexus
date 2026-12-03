@@ -1,4 +1,4 @@
-import type { ParsedFile, TypeRef } from 'gitnexus-shared';
+import type { ParsedFile, Scope, TypeRef } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
@@ -170,6 +170,28 @@ function buildRustMro(
   return baseMro;
 }
 
+function restoreConstructorTypes(scope: Scope, scopes: ScopeResolutionIndexes): void {
+  for (const [name, ref] of scope.typeBindings) {
+    if (ref.source !== 'constructor-inferred') continue;
+    const separator = ref.rawName.lastIndexOf('::');
+    if (separator < 1) continue;
+    const owner = ref.rawName.slice(0, separator);
+    if (
+      findClassBindingInScope(ref.declaredAtScope, owner, scopes, undefined, {
+        uniqueQualifiedNameFallback: false,
+        purpose: 'type',
+        position: ref.lookupPosition ?? ref.bindingRange,
+      }) !== undefined
+    ) {
+      (scope.typeBindings as Map<string, TypeRef>).set(name, {
+        ...ref,
+        rawName: owner,
+        lookupPurpose: 'type',
+      });
+    }
+  }
+}
+
 export const rustScopeResolver: ScopeResolver = {
   language: SupportedLanguages.Rust,
   languageProvider: rustProvider,
@@ -209,29 +231,9 @@ export const rustScopeResolver: ScopeResolver = {
   // another namespace.
   populateNamespaceSiblings: (parsedFiles, scopes, { resolutionConfig }) => {
     prepareRustQualifiedCalls(parsedFiles, scopes, resolutionConfig);
-    populateRustMacroScopes(parsedFiles, scopes);
+    populateRustMacroScopes(parsedFiles, scopes, resolutionConfig);
     for (const parsed of parsedFiles) {
-      for (const scope of parsed.scopes) {
-        for (const [name, ref] of scope.typeBindings) {
-          if (ref.source !== 'constructor-inferred') continue;
-          const separator = ref.rawName.lastIndexOf('::');
-          if (separator < 1) continue;
-          const owner = ref.rawName.slice(0, separator);
-          if (
-            findClassBindingInScope(ref.declaredAtScope, owner, scopes, undefined, {
-              uniqueQualifiedNameFallback: false,
-              purpose: 'type',
-              position: ref.lookupPosition ?? ref.bindingRange,
-            }) !== undefined
-          ) {
-            (scope.typeBindings as Map<string, TypeRef>).set(name, {
-              ...ref,
-              rawName: owner,
-              lookupPurpose: 'type',
-            });
-          }
-        }
-      }
+      for (const scope of parsed.scopes) restoreConstructorTypes(scope, scopes);
     }
   },
 

@@ -57,7 +57,10 @@ function declarationsByFile(
     declarations.set(file, byOwner);
     for (const declaration of entries) {
       let items = byOwner.get(declaration.owner);
-      if (items === undefined) byOwner.set(declaration.owner, (items = []));
+      if (items === undefined) {
+        items = [];
+        byOwner.set(declaration.owner, items);
+      }
       items.push(declaration);
     }
   }
@@ -198,7 +201,10 @@ function addRoot(
   for (const node of nodes) {
     const key = keyOf(node.file, node.module);
     let found = tree.locations.get(key);
-    if (found === undefined) tree.locations.set(key, (found = []));
+    if (found === undefined) {
+      found = [];
+      tree.locations.set(key, found);
+    }
     found.push(node);
   }
 }
@@ -345,7 +351,8 @@ export function rustImportRestrictionKey(
   const node = targets.values().next().value!;
   const names: string[] = [];
   for (let at: Module | undefined = node; at?.parent; at = at.parent) names.push(at.segment!);
-  return JSON.stringify([node.root, ...names.reverse()]);
+  names.reverse();
+  return JSON.stringify([node.root, ...names]);
 }
 
 function selectedDeclaration(
@@ -362,12 +369,14 @@ function selectedDeclaration(
     ? importStarts(viewer, head, source.targetRaw.startsWith('::'), workspace, tree)
     : [];
   if (starts.length > 0 && !starts.some((at) => at.root === viewer.root)) return [];
-  const reached = step(starts, tail).map((location) => {
-    let at = location;
-    while (at.module !== '' && at.parent) at = at.parent;
-    return at;
-  });
-  const exact = declarations.filter((at) => reached.includes(at));
+  const reached = new Set(
+    step(starts, tail).map((location) => {
+      let at = location;
+      while (at.module !== '' && at.parent) at = at.parent;
+      return at;
+    }),
+  );
+  const exact = declarations.filter((at) => reached.has(at));
   return exact.length > 0 ? exact : declarations;
 }
 

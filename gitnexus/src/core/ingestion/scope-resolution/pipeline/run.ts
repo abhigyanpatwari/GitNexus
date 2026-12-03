@@ -1234,8 +1234,8 @@ export function runScopeResolution(
       filterWildcardNames:
         filterWildcardNames === undefined
           ? undefined
-          : (targetModuleScope, names) =>
-              filterWildcardNames(targetModuleScope, names, parsedFiles),
+          : (targetModuleScope, names, _workspace, reexports) =>
+              filterWildcardNames(targetModuleScope, names, parsedFiles, reexports),
       mergeBindings: (existing, incoming, scopeId) =>
         provider.mergeBindings(existing, incoming, scopeId),
       mergeBindingsAreAssociative: provider.mergeBindingsAreAssociative,

@@ -76,7 +76,7 @@ export class RustInlineImports {
     const active = new Set([key]);
     let answer = EMPTY;
     while (pending.length > 0) {
-      const frame = pending[pending.length - 1]!;
+      const frame = pending.at(-1)!;
       const step = frame.dependencies.next(answer);
       if (step.done === true) {
         answer = step.value;
@@ -158,7 +158,10 @@ export class RustInlineImports {
     for (const item of globs) {
       for (const ns of this.namespaces(item, at)) {
         let ids = owners.get(ns);
-        if (ids === undefined) owners.set(ns, (ids = new Set()));
+        if (ids === undefined) {
+          ids = new Set();
+          owners.set(ns, ids);
+        }
         ids.add(item.def.nodeId);
       }
     }

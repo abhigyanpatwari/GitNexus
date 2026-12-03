@@ -3,6 +3,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { glob, escape } from 'glob';
 import { parse } from 'smol-toml';
+import { canonicalRustIdent } from './visibility.js';
 import Parser from 'tree-sitter';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { getLanguageGrammar } from '../../../tree-sitter/parser-loader.js';
@@ -455,7 +456,7 @@ function globMaySupply(
   names: ReadonlySet<string>,
   seen = new Set<string>(),
 ): boolean {
-  const parts = path.split('::').filter(Boolean);
+  const parts = path.split('::').filter(Boolean).map(canonicalRustIdent);
   const locations = rustCargoImportedModules(config, file, parts, module, path.startsWith('::'));
   if (locations === undefined || locations.length === 0) return true;
   return locations.some((location) => {
@@ -466,7 +467,7 @@ function globMaySupply(
     const own = namesByModule.get(key);
     if (own === undefined || [...names].some((name) => own.names.has(name))) return true;
     return own.globs.some((glob) => {
-      const head = glob.split('::').find(Boolean) ?? '';
+      const head = canonicalRustIdent(glob.split('::').find(Boolean) ?? '');
       if (['std', 'core', 'alloc'].includes(head) && !own.names.has(head)) return false;
       return globMaySupply(
         config,
@@ -718,30 +719,16 @@ export async function loadRustCargoTargets(repoPath: string): Promise<unknown> {
           const missing = new Set<string>();
           const moduleLinks: RustModuleLink[] = [];
           const checks: RustGlobCheck[] = [];
-          let result = rustModuleFiles(
-            tree.rootNode,
-            file,
-            ownsDirectory,
-            files,
-            missing,
-            file === target,
-            moduleLinks,
-            checks,
-          );
+          const options = { isCrateRoot: file === target, moduleLinks, globChecks: checks };
+          let result = rustModuleFiles(tree.rootNode, file, ownsDirectory, files, {
+            ...options,
+            missingFiles: missing,
+          });
           if (result === undefined && missing.size > 0) {
             await discover(missing);
             moduleLinks.length = 0;
             checks.length = 0;
-            result = rustModuleFiles(
-              tree.rootNode,
-              file,
-              ownsDirectory,
-              files,
-              undefined,
-              file === target,
-              moduleLinks,
-              checks,
-            );
+            result = rustModuleFiles(tree.rootNode, file, ownsDirectory, files, options);
           }
           if (result === undefined) return undefined;
           publicUsesByFile.set(file, rustPublicUses(tree.rootNode));

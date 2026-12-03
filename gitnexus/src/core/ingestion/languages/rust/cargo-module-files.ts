@@ -154,7 +154,10 @@ export function rustModuleNames(root: Parser.SyntaxNode): ReadonlyMap<string, Ru
   const modules = new Map<string, { names: Set<string>; globs: string[] }>();
   const of = (module: string) => {
     let own = modules.get(module);
-    if (own === undefined) modules.set(module, (own = { names: new Set(), globs: [] }));
+    if (own === undefined) {
+      own = { names: new Set(), globs: [] };
+      modules.set(module, own);
+    }
     return own;
   };
   of('');
@@ -172,7 +175,7 @@ export function rustModuleNames(root: Parser.SyntaxNode): ReadonlyMap<string, Ru
       const imported = capture['@import.name']?.text;
       if (capture['@import.kind']?.text === 'wildcard') {
         own.globs.push(capture['@import.source']?.text ?? '');
-      } else if (imported) own.names.add(imported);
+      } else if (imported) own.names.add(canonicalRustIdent(imported));
     }
   });
   return modules;
@@ -247,10 +250,17 @@ export function rustModuleFiles(
   file: string,
   ownsDirectory: boolean,
   files: ReadonlySet<string>,
-  missingFiles?: Set<string>,
-  isCrateRoot = false,
-  moduleLinks?: RustModuleLink[],
-  globChecks?: RustGlobCheck[],
+  {
+    missingFiles,
+    isCrateRoot = false,
+    moduleLinks,
+    globChecks,
+  }: {
+    readonly missingFiles?: Set<string>;
+    readonly isCrateRoot?: boolean;
+    readonly moduleLinks?: RustModuleLink[];
+    readonly globChecks?: RustGlobCheck[];
+  } = {},
 ): readonly { file: string; ownsDirectory: boolean }[] | undefined {
   if (root.hasError) return undefined;
   // Built-in spellings are not proof when an import/local macro can shadow
@@ -273,7 +283,7 @@ export function rustModuleFiles(
         if (capture['@import.kind']?.text === 'wildcard')
           globs.push({ node, path: capture['@import.source']?.text ?? '' });
         const name = capture['@import.name']?.text;
-        if (name) shadowed.add(name);
+        if (name) shadowed.add(canonicalRustIdent(name));
       }
     }
     if (node.type !== 'macro_definition' && node.type !== 'token_tree')

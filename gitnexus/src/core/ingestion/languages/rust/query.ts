@@ -217,22 +217,10 @@ const RUST_SCOPE_QUERY = `
 (macro_invocation
   macro: (identifier) @reference.name) @reference.macro
 
-;; Scoped macro invocation (log::info!(…)) — capture the tail identifier,
-;; mirroring the scoped free-call pattern above, so the resolved name is
-;; the tail (info), not the full path (log::info).
+;; Crate-qualified macros use the whole path. Other scoped invocations
+;; retain the tail-name lookup in rustScopeCapture.
 (macro_invocation
-  macro: (scoped_identifier
-    path: (_) @_macro_path
-    name: (identifier) @reference.name)
-  (#not-eq? @_macro_path "crate")) @reference.macro
-
-;; crate::m!(…) names a #[macro_export] macro at the crate root, which no
-;; lexical binding holds: the whole path is the name, bound per file by the
-;; provider (rust/macro-scope.ts), so a bare m! keeps its own resolution.
-(macro_invocation
-  macro: (scoped_identifier
-    path: (crate) @_macro_path
-    name: (identifier)) @reference.name) @reference.macro
+  macro: (scoped_identifier) @reference.name) @reference.macro
 
 ;; References — field reads
 (field_expression

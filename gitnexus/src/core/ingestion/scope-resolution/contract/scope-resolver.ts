@@ -542,6 +542,7 @@ export interface ScopeResolver {
     targetModuleScope: ScopeId,
     availableNames: readonly string[],
     parsedFiles: readonly ParsedFile[],
+    reexports?: { has(name: string): boolean },
   ) => readonly string[];
 
   /**

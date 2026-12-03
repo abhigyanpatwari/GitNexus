@@ -436,17 +436,19 @@ export function followChainPostFinalize(
       current = followedStep(start, returned, depth === 0 ? awaited : undefined);
       continue;
     }
-    const claim = lookupNameClaim(lookupScope, current.rawName, scopes, {
-      position: current.lookupPosition,
-      purpose: current.lookupPurpose,
-    });
+    const purpose =
+      current.lookupPurpose ??
+      (current.source === 'constructor-inferred' || current.source === 'assignment-inferred'
+        ? 'value'
+        : 'type');
+    const lookup = { purpose, position: current.lookupPosition };
+    const claim = lookupNameClaim(lookupScope, current.rawName, scopes, lookup);
     // A TYPE read that finds a type has its answer. A callable's return fact
     // keyed by the same spelling (typeBindings keep one map for both namespaces)
     // answers a call of that name, never the type: a function and a struct may
     // share a name when the language keeps values and types apart.
     const namesType =
-      current.lookupPurpose === 'type' &&
-      claim.bindings.some((binding) => isClassLike(binding.def.type));
+      purpose === 'type' && claim.bindings.some((binding) => isClassLike(binding.def.type));
     let next =
       namesType && claim.typeBinding?.source === 'return-annotation'
         ? undefined
@@ -471,10 +473,7 @@ export function followChainPostFinalize(
     }
     if (claim.status !== 'absent' && next === undefined) return current;
     if (claim.status === 'absent')
-      next = findReceiverTypeBinding(lookupScope, current.rawName, scopes, {
-        position: current.lookupPosition,
-        purpose: current.lookupPurpose,
-      });
+      next = findReceiverTypeBinding(lookupScope, current.rawName, scopes, lookup);
     if (next === current) next = undefined;
     // Scope-independent fallbacks (#1871), mirroring findReceiverTypeBinding's
     // precedence: named namespaces accessible from this file

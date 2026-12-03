@@ -21,6 +21,8 @@ import { describe, it, expect } from 'vitest';
 import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import { finalizeScopeModel } from '../../../src/core/ingestion/finalize-orchestrator.js';
 
+import { lookupNameClaim } from '../../../src/core/ingestion/scope-resolution/scope/walkers.js';
+
 const mkScope = (id: ScopeId, filePath: string): Scope => ({
   id,
   parent: null,
@@ -362,6 +364,21 @@ describe('wildcard collisions confined to their namespace', () => {
         wildcardCollisionNamespaces: withTuple,
       },
     });
+    for (const consumer of [directConsumer, barrelConsumer]) {
+      const lookup = (purpose: 'type' | 'value') =>
+        lookupNameClaim(consumer.moduleScope, 'Meters', out, { purpose }).bindings.map(
+          (b) => b.def.nodeId,
+        );
+      expect(lookup('type')).toEqual(['s:M']);
+      expect(lookup('value')).toEqual([]);
+      expect(
+        lookupNameClaim(consumer.moduleScope, 'Meters', out, { purpose: 'value' }).imports,
+      ).toEqual([]);
+      expect(
+        (out.imports.edgesAt(consumer.moduleScope) ?? []).find((edge) => edge.targetDefId === 's:M')
+          ?.bindingNamespaces,
+      ).toEqual(['type']);
+    }
     const directEdges = out.imports.edgesAt(directConsumer.moduleScope) ?? [];
     expect(
       directEdges.filter((e) => e.targetDefId !== undefined).map((e) => e.targetDefId),

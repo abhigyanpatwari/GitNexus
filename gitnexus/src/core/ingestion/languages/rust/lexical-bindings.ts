@@ -1,5 +1,6 @@
 import type { NameClaim } from 'gitnexus-shared';
 import { nodeToCapture, walkNamedTree, type SyntaxNode } from '../../utils/ast-helpers.js';
+import { rustCfgAttributes } from './visibility.js';
 import { splitRustUseDeclaration } from './import-decomposer.js';
 
 const SCOPE_TYPES = new Set([
@@ -47,15 +48,6 @@ function patternNames(pattern: SyntaxNode): string[] {
   );
 }
 
-/** A `use` under `#[cfg(..)]`: one of exclusive alternatives, not a coexisting import. */
-function isCfgGated(node: SyntaxNode): boolean {
-  for (let prev = node.previousNamedSibling; prev?.type === 'attribute_item'; ) {
-    if (/^#\[\s*cfg\s*\(/.test(prev.text)) return true;
-    prev = prev.previousNamedSibling;
-  }
-  return false;
-}
-
 const rangeKey = (range: NameClaim['range']): string => `${range.startLine}:${range.startCol}`;
 
 function ownerOf(node: SyntaxNode | null): SyntaxNode | null {
@@ -95,7 +87,8 @@ export function collectRustNameClaims(root: SyntaxNode): ReadonlyMap<number, rea
           match['@import.name'] === undefined ? [] : [match['@import.name'].text],
         );
       add(ownerOf(node.parent), names, node, { kind: 'import', purpose: 'both', hoisted: true });
-      if (isCfgGated(node)) cfgGatedUses.add(rangeKey(nodeToCapture('', node).range));
+      if (!rustCfgAttributes(node).next().done)
+        cfgGatedUses.add(rangeKey(nodeToCapture('', node).range));
     } else if (node.type === 'let_declaration') {
       const pattern = node.childForFieldName('pattern');
       if (pattern !== null)
