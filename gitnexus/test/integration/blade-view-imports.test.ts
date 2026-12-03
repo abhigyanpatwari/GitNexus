@@ -94,6 +94,8 @@ describe('Blade view imports — ingestion pipeline (#1853)', () => {
         `Method:${controller}:aliased -> ${VIEWS}/posts/row.blade.php`,
         // view("posts\x2eempty"): the escape decodes to posts.empty.
         `Method:${controller}:escaped -> ${VIEWS}/posts/empty.blade.php`,
+        // view(data: …, view: 'posts.row'): PHP binds the named $view argument.
+        `Method:${controller}:named -> ${VIEWS}/posts/row.blade.php`,
         // Route::view at file scope: no enclosing method, so the file renders it.
         `File:routes/web.php:web.php -> ${VIEWS}/partials/promo.blade.php`,
         // ReportController: only the fully qualified \view(); its unqualified

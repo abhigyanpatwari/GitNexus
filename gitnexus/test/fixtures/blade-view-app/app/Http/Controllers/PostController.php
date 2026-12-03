@@ -39,6 +39,12 @@ class PostController
         return view("posts\x2eempty");
     }
 
+    public function named(object $post)
+    {
+        // A named argument binds to the helper's $view parameter, in any order.
+        return view(data: ['post' => $post], view: 'posts.row');
+    }
+
     public function dynamic(string $name)
     {
         return view($name);

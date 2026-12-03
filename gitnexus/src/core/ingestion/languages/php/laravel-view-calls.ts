@@ -8,10 +8,11 @@
  *   View::make('posts.show')           response()->view('errors.404', [], 404)
  *   Route::view('/welcome', 'welcome')
  *
- * Only a plain string literal is accepted as the view name. A name built at
- * runtime (`$view`, `"{$prefix}.nav"`, `'a' . $b`), a package view
- * (`mail::message`), and a named argument are skipped rather than guessed,
- * matching the Blade processor's rule for view-to-view links.
+ * Only a plain string literal is accepted as the view name, passed by
+ * position or as the named `view:` argument. A name built at runtime
+ * (`$view`, `"{$prefix}.nav"`, `'a' . $b`, `...$args`) and a package view
+ * (`mail::message`) are skipped rather than guessed, matching the Blade
+ * processor's rule for view-to-view links.
  */
 
 import type Parser from 'tree-sitter';
@@ -197,20 +198,28 @@ const isFacade = (ref: SyntaxNode, name: string, scope: NamespaceScope): boolean
   return written === facade || written === name;
 };
 
-/** The positional arguments of a call, or null when any argument is named or unpacked. */
-const positionalArguments = (call: SyntaxNode): SyntaxNode[] | null => {
+/**
+ * The argument PHP binds to the view parameter: the one at `index` by
+ * position, or the one named `view` (every entry point names it `$view`;
+ * names are case-sensitive). Undefined once an argument is unpacked
+ * (`...$args`), whose values are only known at runtime.
+ */
+const viewArgument = (call: SyntaxNode, index: number): SyntaxNode | undefined => {
   const args = call.childForFieldName('arguments');
-  if (!args) return null;
-  const values: SyntaxNode[] = [];
+  if (!args) return undefined;
+  let position = 0;
   for (const arg of args.namedChildren) {
     if (arg.type !== 'argument') continue;
-    // `view(view: 'x')` or `view(...$args)`: the position no longer says which value is the view.
-    if (arg.childForFieldName('name') || arg.children.some((c) => c.type === '...')) return null;
-    const value = arg.namedChildren[0];
-    if (!value) return null;
-    values.push(value);
+    if (arg.children.some((c) => c.type === '...')) return undefined;
+    const name = arg.childForFieldName('name')?.text;
+    const value = arg.namedChildren.at(-1);
+    if (name !== undefined) {
+      if (name === 'view') return value;
+    } else if (position++ === index) {
+      return value;
+    }
   }
-  return values;
+  return undefined;
 };
 
 /** Single-character PHP escapes. Single-quoted strings only ever hold `\'` and `\\`. */
@@ -321,7 +330,7 @@ const viewCallAt = (
 ): LaravelViewCall | null => {
   const match = classify(node, scopeAt(scopes, node));
   if (!match) return null;
-  const viewName = staticString(positionalArguments(node)?.[match.argIndex]);
+  const viewName = staticString(viewArgument(node, match.argIndex));
   if (!viewName || !STATIC_VIEW_NAME_RE.test(viewName)) return null;
   const call: LaravelViewCall = {
     viewName,

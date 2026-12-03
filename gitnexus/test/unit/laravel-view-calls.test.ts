@@ -267,13 +267,18 @@ Route::view('/x', $view);
     ).toEqual([]);
   });
 
-  it('skips named and unpacked arguments', () => {
+  it('binds a named view argument as PHP does, but skips unpacked arguments', () => {
+    // Every entry point names the parameter $view; names are case-sensitive.
     expect(
       extract(`<?php
 view(view: 'posts.show');
+view(data: [], view: 'posts.second');
+Route::view(view: 'a.named', uri: '/x');
+Route::view('/y', view: 'a.mixed');
+view(VIEW: 'posts.upper');
 view(...$args);
-`),
-    ).toEqual([]);
+`).map((c) => c.viewName),
+    ).toEqual(['posts.show', 'posts.second', 'a.named', 'a.mixed']);
   });
 
   it('ignores look-alike calls that do not render a view', () => {
