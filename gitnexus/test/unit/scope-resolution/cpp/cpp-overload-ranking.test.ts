@@ -340,8 +340,12 @@ describe('cppConversionRank cv-qualifier ranking (#1893 A4)', () => {
     expect(cppConversionRank('int', 'int', lvalueRef('int'), lvalueRef('int'))).toBe(0);
     expect(cppConversionRank('int', 'int', lvalueRef('int'), constRef('int'))).toBeLessThan(1);
     expect(cppConversionRank('int', 'int', lvalueRef('int'), constRef('int'))).toBeGreaterThan(0);
-    // Top-level const on a pointer parameter/local (int* const p) is discarded on copy.
+    // Top-level const on a pointer parameter/local (int* const p) is discarded on copy,
+    // while reference-to-const-pointer (int* const& p) preserves the const qualifier.
     expect(classifyCppParameterType('int', '* const p', 'int* const p')).toEqual(pointer('int'));
+    expect(classifyCppParameterType('int', '* const& p', 'int* const& p')).toEqual(
+      constPointer('int'),
+    );
     expect(
       cppConversionRank(
         'int',
@@ -444,6 +448,22 @@ describe('conversion operator UDC registration (#1893 A3)', () => {
     populateCppUserDefinedConversions(parsed);
 
     expect(hasCppUserDefinedConversion('Celsius', 'double', value('double'))).toBe(true);
+    expect(
+      hasCppUserDefinedConversion('Celsius', 'double', {
+        base: 'double',
+        cv: 'const',
+        indirection: 'lvalue-ref',
+        pointerDepth: 0,
+      }),
+    ).toBe(true);
+    expect(
+      hasCppUserDefinedConversion('Celsius', 'double', {
+        base: 'double',
+        cv: 'none',
+        indirection: 'lvalue-ref',
+        pointerDepth: 0,
+      }),
+    ).toBe(false);
     expect(cppConversionRank('Celsius', 'double', value('Celsius'), value('double'))).toBe(4);
     expect(hasCppUserDefinedConversion('Celsius', 'char', constPointer('char'))).toBe(true);
     expect(hasCppUserDefinedConversion('Celsius', 'char', pointer('char'))).toBe(false);

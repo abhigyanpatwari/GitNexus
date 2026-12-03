@@ -188,9 +188,11 @@ export function classifyCppParameterType(
   const pointerDepth = (source.match(/\*/g) ?? []).length;
   // For pointer declarations (`T* const p` vs `const T* p`), C++ discards
   // top-level cv-qualifiers on the pointer value itself when passing by value;
-  // only pointee qualifiers before the last `*` constrain pointer conversions.
+  // when a reference follows `*` (`int* const& p`), post-`*` cv stays intact.
   const lastStar = pointerDepth > 0 ? source.lastIndexOf('*') : -1;
-  const cvSource = lastStar >= 0 ? source.slice(0, lastStar) : source;
+  const hasRefAfterLastStar =
+    lastStar >= 0 && /&/.test(source.slice(lastStar + 1).split('=', 1)[0] ?? '');
+  const cvSource = lastStar >= 0 && !hasRefAfterLastStar ? source.slice(0, lastStar) : source;
   const hasConst = /\bconst\b/.test(cvSource);
   const hasVolatile = /\bvolatile\b/.test(cvSource);
   const cv: ParameterTypeClass['cv'] =

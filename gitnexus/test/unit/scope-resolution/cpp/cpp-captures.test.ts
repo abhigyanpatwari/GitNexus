@@ -771,10 +771,12 @@ describe('C++ conversion operators and temporary arg types (#1893 A3)', () => {
     const matches = emitCppScopeCaptures(
       `
         struct Celsius {};
+        union TempUnion {};
         void log(double);
         void test() {
           log(Celsius{});
           log(Celsius());
+          log(TempUnion());
         }
       `,
       'temps.cpp',
@@ -788,6 +790,6 @@ describe('C++ conversion operators and temporary arg types (#1893 A3)', () => {
       )
       .map((m) => JSON.parse(m['@reference.parameter-types']?.text ?? '[]'));
 
-    expect(argTypes).toEqual([['Celsius'], ['Celsius']]);
+    expect(argTypes).toEqual([['Celsius'], ['Celsius'], ['TempUnion']]);
   });
 });

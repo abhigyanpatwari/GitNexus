@@ -1824,7 +1824,11 @@ function collectNodeTypeNames(
   if (nameNode === null) return;
   if (cur.type === 'enum_specifier') {
     enumNames.add(nameNode.text);
-  } else if (cur.type === 'class_specifier' || cur.type === 'struct_specifier') {
+  } else if (
+    cur.type === 'class_specifier' ||
+    cur.type === 'struct_specifier' ||
+    cur.type === 'union_specifier'
+  ) {
     classNames.add(normalizeCppParamType(nameNode.text));
   }
 }

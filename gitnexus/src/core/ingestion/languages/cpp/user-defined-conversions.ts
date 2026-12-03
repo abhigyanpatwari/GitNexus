@@ -49,6 +49,17 @@ export function hasCppUserDefinedConversion(
     if (paramTypeClass === undefined || paramTypeClass.indirection === 'unknown') return true;
     if (isCppPointerTypeClass(targetTypeClass) !== isCppPointerTypeClass(paramTypeClass)) continue;
     if (targetTypeClass.pointerDepth !== paramTypeClass.pointerDepth) continue;
+    // A prvalue/rvalue conversion operator result cannot bind to a non-const lvalue reference.
+    if (
+      paramTypeClass.indirection === 'lvalue-ref' &&
+      paramTypeClass.cv !== 'unknown' &&
+      paramTypeClass.cv !== 'const' &&
+      paramTypeClass.cv !== 'const volatile' &&
+      targetTypeClass.indirection !== 'unknown' &&
+      targetTypeClass.indirection !== 'lvalue-ref'
+    ) {
+      continue;
+    }
     if (Number.isFinite(cvConversionCost(targetTypeClass, paramTypeClass))) return true;
   }
   return false;
