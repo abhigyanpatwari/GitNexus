@@ -806,10 +806,11 @@ it('follows builtins.next under an alias, a namespace, a copy and a walrus (CPyt
   ]);
 }, 120_000);
 
-// Negative fixtures: `python3.13 run.py` shows the later star import rebinds the
+// Negative fixtures: `python3.13 run.py` shows the star import rebinds the
 // name, so the write lands on a Decoy from helpers rather than a yielded instance.
-it.each(['alias', 'named'])(
-  'leaves a builtins.next import that a later star import rebinds unresolved (%s)',
+// `unindexed` star-imports a module outside the index, which may define `next`.
+it.each(['alias', 'named', 'same-line', 'no-import', 'unindexed'])(
+  'leaves a next that a star import may rebind unresolved (%s)',
   async (variant) => {
     const repo = fileURLToPath(
       new URL(`../fixtures/python-builtin-next-star-rebound/${variant}/`, import.meta.url),

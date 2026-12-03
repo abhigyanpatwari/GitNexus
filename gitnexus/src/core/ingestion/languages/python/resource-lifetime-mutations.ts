@@ -308,7 +308,8 @@ interface WriteContext {
   readonly assignments: ReadonlyMap<string, Value>;
   readonly builtinImports: ReadonlyMap<string, string>;
   /** Lines of `from module import *`, which can rebind any name imported before them. */
-  readonly starImportLines: readonly number[];
+  /** Where each star import starts; `;` can put one after an import on its line. */
+  readonly starImports: readonly { line: number; col: number }[];
   readonly targetAt: (range: Range) => SymbolDefinition | null | undefined;
 }
 
@@ -342,6 +343,41 @@ function builtinMutationImports(file: ParsedFile): Map<string, string> {
     }
   }
   return builtinImports;
+}
+
+/** Whether a name no scope binds is one of `builtins`. Under `rebindable` a star
+ * import doubts it: a module the index cannot resolve claims nothing yet can
+ * bind the name, and functions run after every module statement. */
+function unboundBuiltin(
+  context: WriteContext,
+  current: Name,
+  member: string | undefined,
+  builtins: ReadonlySet<string>,
+  rebindable: boolean,
+): boolean {
+  if (rebindable && context.starImports.length > 0) return false;
+  return !member && builtins.has(current.name);
+}
+
+/** Whether a star import starts after `range`; `;` can put one on the same line. */
+function starImportAfter(context: WriteContext, { startLine, startCol }: Range): boolean {
+  return context.starImports.some(
+    ({ line, col }) => line > startLine || (line === startLine && col > startCol),
+  );
+}
+
+/** Whether the import at `key` binding `current` names one of `builtins`. */
+function importedBuiltin(
+  context: WriteContext,
+  current: Name,
+  member: string | undefined,
+  builtins: ReadonlySet<string>,
+  key: string,
+): boolean {
+  const imported = context.builtinImports.get(current.name + '\0' + key);
+  return member
+    ? imported === 'builtins' && builtins.has(member)
+    : imported !== undefined && builtins.has(imported);
 }
 
 /** Whether a star import after the explicit import and before the call rebinds
@@ -379,21 +415,19 @@ function builtinStep(
   const scope = scopeAt(context, current.range);
   if (!scope) return false;
   const claim = claimAt(context, scope, current);
-  if (claim.status === 'absent') return !member && builtins.has(current.name);
+  if (claim.status === 'absent')
+    return unboundBuiltin(context, current, member, builtins, rebindable);
   const selected = claim.claims.length === 1 ? claim.claims[0] : undefined;
   if (!selected || claim.scope?.filePath !== context.file.filePath) return false;
   const key = sourceRangeKey(selected.range);
   if (selected.kind === 'import') {
     // Lexical lookup keeps the explicit import; CPython binds the later star import's name.
     if (
-      context.starImportLines.some((line) => line > selected.range.startLine) &&
+      starImportAfter(context, selected.range) &&
       (rebindable || starImportRebinds(context, claim.scope, current, selected.range))
     )
       return false;
-    const imported = context.builtinImports.get(current.name + '\0' + key);
-    return member
-      ? imported === 'builtins' && builtins.has(member)
-      : imported !== undefined && builtins.has(imported);
+    return importedBuiltin(context, current, member, builtins, key);
   }
   const rhs = context.assignments.get(key);
   if (rhs?.kind !== 'name' || (member && rhs.member)) return false;
@@ -511,9 +545,13 @@ export function cleanupWriteTargets(
     ),
     builtinImports: builtinMutationImports(file),
     // A star import with no recorded position may follow any import.
-    starImportLines: file.parsedImports.flatMap((imp) =>
+    starImports: file.parsedImports.flatMap((imp) =>
       imp.kind === 'wildcard' && imp.targetRaw !== 'builtins'
-        ? [imp.atRange?.startLine ?? Number.POSITIVE_INFINITY]
+        ? [
+            imp.atRange
+              ? { line: imp.atRange.startLine, col: imp.atRange.startCol }
+              : { line: Number.POSITIVE_INFINITY, col: 0 },
+          ]
         : [],
     ),
     targetAt,
