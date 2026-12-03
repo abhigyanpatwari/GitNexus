@@ -1460,6 +1460,35 @@ export function createFetchWrapperContext(
     }
     return low > 0 && !reached(exportStatements[low - 1].endPosition);
   };
+  // The record of an import statement that exports what it names, if it does.
+  const forwardOf = (
+    imported: (typeof parsedFile.parsedImports)[number],
+  ): FetchWrapperReexport | undefined => {
+    if ('typeOnly' in imported && imported.typeOnly) return undefined;
+    if (imported.kind === 'reexport') {
+      const from = { specifier: imported.targetRaw, importedName: imported.importedName };
+      const exportedName = imported.localName;
+      // `exports.x = imported` is recorded as a re-export too: as loose a
+      // forward as the one `ownExports` gives for the same assignment.
+      const shown =
+        !imported.atRange ||
+        inExportStatement(imported.atRange.startLine, imported.atRange.startCol) ||
+        endsForwarding(exportedName, from);
+      return shown
+        ? { filePath, exportedName, from }
+        : { filePath, exportedName, from, loose: true };
+    }
+    if (imported.kind === 'wildcard')
+      return {
+        filePath,
+        exportedName: '*',
+        from: { specifier: imported.targetRaw, importedName: '*' },
+      };
+    // `export * as api from './api'` exports the module object under that name.
+    if (imported.kind === 'namespace' && 'exportsOnly' in imported && imported.exportsOnly)
+      return { filePath, exportedName: imported.localName };
+    return undefined;
+  };
   // The exports the module declares itself: each name a binding is exported
   // under, then each exported value that holds a base and each export with no
   // value to read, local exports too. A name may have a forward and a local
@@ -1498,33 +1527,11 @@ export function createFetchWrapperContext(
     reexports: () => {
       const result: FetchWrapperReexport[] = [];
       for (const imported of parsedFile.parsedImports) {
-        if ('typeOnly' in imported && imported.typeOnly) continue;
-        if (imported.kind === 'reexport') {
-          const from = { specifier: imported.targetRaw, importedName: imported.importedName };
-          const exportedName = imported.localName;
-          // `exports.x = imported` is recorded as a re-export too: as loose a
-          // forward as the one `ownExports` gives for the same assignment.
-          const shown =
-            !imported.atRange ||
-            inExportStatement(imported.atRange.startLine, imported.atRange.startCol) ||
-            endsForwarding(exportedName, from);
-          result.push(
-            shown
-              ? { filePath, exportedName, from }
-              : { filePath, exportedName, from, loose: true },
-          );
-        } else if (imported.kind === 'wildcard')
-          result.push({
-            filePath,
-            exportedName: '*',
-            from: { specifier: imported.targetRaw, importedName: '*' },
-          });
-        // `export * as api from './api'` exports the module object under that name.
-        else if (imported.kind === 'namespace' && 'exportsOnly' in imported && imported.exportsOnly)
-          result.push({ filePath, exportedName: imported.localName });
+        const forward = forwardOf(imported);
+        if (forward) result.push(forward);
       }
       // One record for each export: an `export` of an imported binding is read
-      // both ways above, and a forward that is shown stands for its loose twin.
+      // both ways, and a forward that is shown stands for its loose twin.
       const records = new Map<string, FetchWrapperReexport>();
       for (const record of result.concat(ownExports())) {
         const { exportedName, from } = record;

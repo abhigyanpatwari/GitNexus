@@ -895,8 +895,9 @@ export const processNextjsFetchRoutes = (
   consumerContents?: Map<string, string>, // filePath → file content
 ) => {
   // Pre-count how many route URLs each consumer file matches (for confidence
-  // attribution). Counts once per call that matches any URL — independent of how
-  // many verbs share that URL — so the multi-fetch heuristic is unchanged.
+  // attribution). A call without a site counts once when it matches any URL —
+  // independent of how many verbs share that URL — so the multi-fetch heuristic
+  // is unchanged.
   //
   // The readings of one request share a `site`, and count by the routes they
   // link, the ones the edges below are drawn to: once when they link one
