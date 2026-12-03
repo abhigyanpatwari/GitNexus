@@ -883,6 +883,15 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
     ]);
   });
 
+  it('reads an alias right side that runs over several lines while a bracket is open', () => {
+    expect(aliasesInText('typealias Handler = (\n    Payload\n) -> Void\nlet x = 1')).toEqual([
+      { name: 'Handler', right: '(\n    Payload\n) -> Void' },
+    ]);
+    expect(aliasesInText('typealias Map = Dictionary<String, (Int) -> Bool>\nModel')).toEqual([
+      { name: 'Map', right: 'Dictionary<String, (Int) -> Bool>' },
+    ]);
+  });
+
   it('lists every alias of a file whose declarations are unknown, also one inside a parse error', () => {
     const facts = factsOf(
       [

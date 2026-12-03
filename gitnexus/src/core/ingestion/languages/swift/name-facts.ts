@@ -1479,10 +1479,23 @@ function aliasAt(
   while (text[i] === ' ' || text[i] === '\t') i++;
   if (text[i] === '\n') i++;
   // The right side ends at the line's end or at a `;`, after which another
-  // declaration (another `typealias`) can follow on the same line.
+  // declaration (another `typealias`) can follow on the same line; it runs
+  // over the line's end while a bracket is open (`(\n    Payload\n) -> Void`).
   let end = i;
-  while (end < text.length && text[end] !== '\n' && text[end] !== ';') end++;
+  let open = 0;
+  for (; end < text.length && text[end] !== ';' && (text[end] !== '\n' || open > 0); end++)
+    open += bracketStep(text, end, open);
   return { alias: { name, right: text.slice(i, end) }, resume: end };
+}
+
+/** How the character at `at` changes the open-bracket count (`open`): an
+ *  opening `(`, `[` or `<` adds one, a closing one (not the `>` of `->`)
+ *  removes one. */
+function bracketStep(text: string, at: number, open: number): number {
+  const c = text[at];
+  if (c === '(' || c === '[' || c === '<') return 1;
+  if (open === 0 || (c === '>' && text[at - 1] === '-')) return 0;
+  return c === ')' || c === ']' || c === '>' ? -1 : 0;
 }
 
 /** Every alias of a file whose declarations are unknown, without owners: a
