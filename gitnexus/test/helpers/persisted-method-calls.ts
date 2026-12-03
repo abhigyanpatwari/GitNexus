@@ -30,8 +30,12 @@ export function usePersistedMethodCalls(files: Record<string, string>) {
       );
       for (const { caller, target } of rows) calls.push({ caller, target });
     } finally {
-      await closeLbug();
-      await temp.cleanup();
+      // Remove the fixture directory even when closing the database rejects.
+      try {
+        await closeLbug();
+      } finally {
+        await temp.cleanup();
+      }
     }
   }, 120_000);
   return {

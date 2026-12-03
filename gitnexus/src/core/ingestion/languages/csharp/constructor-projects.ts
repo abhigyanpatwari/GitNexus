@@ -7,9 +7,10 @@ import { mapConcurrent } from '../../../../lib/utils.js';
 export interface CsharpConstructorProjects {
   /**
    * Repository-relative .csproj paths whose compilations certainly contain this file. A file is
-   * compiled once per project that includes it; the list is empty when any membership is unknown.
+   * compiled once per project that includes it; the list is empty when no project compiles it.
+   * Undefined when a candidate project's membership cannot be established from its manifest.
    */
-  owners(filePath: string): readonly string[];
+  owners(filePath: string): readonly string[] | undefined;
   /** Referenced projects exposed under this compiler reference alias, excluding the compiling project. */
   references(owner: string, alias: string): ReadonlySet<string>;
 }
@@ -64,13 +65,19 @@ function items(array: unknown): XmlItem[] {
     : [];
 }
 
-function repoPath(root: string, filePath: string): string {
+/** Repository-relative, slash-separated, and lowercased where the file system ignores case. */
+export function repoPath(
+  root: string,
+  filePath: string,
+  platform: NodeJS.Platform = process.platform,
+): string {
+  const flavor = platform === 'win32' ? path.win32 : path.posix;
   const slash = filePath.replaceAll('\\', '/');
-  const relative = path.isAbsolute(slash)
-    ? path.relative(root, slash).replaceAll('\\', '/')
+  const relative = flavor.isAbsolute(slash)
+    ? flavor.relative(root, slash).replaceAll('\\', '/')
     : slash;
   const normalized = path.posix.normalize(relative);
-  return process.platform === 'win32' ? normalized.toLowerCase() : normalized;
+  return platform === 'win32' ? normalized.toLowerCase() : normalized;
 }
 
 /** Missing metadata uses MSBuild defaults. Conditional or computed metadata has no literal value. */
@@ -141,21 +148,24 @@ function defaultCompileItems(properties: XmlItem[]): boolean | undefined {
 
 /** A project without an SDK has no default globs; its Compile items are the whole source set. */
 function usesSdk(project: XmlItem): boolean {
-  return (
-    '@Sdk' in project ||
-    'Sdk' in project ||
-    [project.Import]
-      .flat()
-      .some((entry) => typeof entry === 'object' && entry !== null && '@Sdk' in entry)
-  );
+  return '@Sdk' in project || sdkNames(project).length > 0;
+}
+
+/** The SDK may be named by the Sdk attribute, a child `<Sdk Name=…>`, or `<Import Sdk=…>`. */
+function sdkNames(project: XmlItem): string[] {
+  const names: string[] = [];
+  const attribute = project['@Sdk'];
+  if (typeof attribute === 'string') names.push(...attribute.split(';'));
+  for (const entry of [project.Sdk, project.Import].flat()) {
+    if (typeof entry !== 'object' || entry === null) continue;
+    const named = (entry as XmlItem)['@Name'] ?? (entry as XmlItem)['@Sdk'];
+    if (typeof named === 'string') names.push(...named.split(';'));
+  }
+  return names;
 }
 
 function isMicrosoftSdk(project: XmlItem): boolean {
-  const sdk = project['@Sdk'];
-  return (
-    typeof sdk === 'string' &&
-    sdk.split(';').some((name) => /^Microsoft\.NET\.Sdk(?:\.|\/|$)/i.test(name))
-  );
+  return sdkNames(project).some((name) => /^Microsoft\.NET\.Sdk(?:\.|\/|$)/i.test(name.trim()));
 }
 
 function segmentSource(segment: string): string {
@@ -400,18 +410,18 @@ function candidateProjects(
   return candidates;
 }
 
-/** Every project that certainly compiles the file; empty when any candidate's membership is unknown. */
+/** Every project that certainly compiles the file; undefined when a candidate's membership is unknown. */
 function compilingProjects(
   file: string,
   manifests: Map<string, ProjectManifest>,
   directories: Map<string, string[]>,
   linked: Map<string, Set<string>>,
-): readonly string[] {
+): readonly string[] | undefined {
   const key = file.toLowerCase();
   const found: string[] = [];
   for (const project of candidateProjects(file, directories, linked)) {
     const included = membership(manifests.get(project), key);
-    if (included === undefined) return noOwners;
+    if (included === undefined) return undefined;
     if (included) found.push(project);
   }
   return found;
@@ -444,16 +454,14 @@ export async function loadCsharpConstructorProjects(
   if (configs.length === 0) return undefined;
   const { directories, manifests } = await readProjects(root, configs);
   const linked = linkFiles(manifests);
-  const owned = new Map<string, readonly string[]>();
+  const owned = new Map<string, readonly string[] | undefined>();
   return {
     owners(filePath) {
       const file = repoPath(root, filePath);
       if (file === '..' || file.startsWith('../')) return noOwners;
-      const cached = owned.get(file);
-      if (cached) return cached;
-      const result = compilingProjects(file, manifests, directories, linked);
-      owned.set(file, result);
-      return result;
+      if (!owned.has(file))
+        owned.set(file, compilingProjects(file, manifests, directories, linked));
+      return owned.get(file);
     },
     references(owner, alias) {
       const project = manifests.get(owner);

@@ -2,7 +2,10 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it } from 'vitest';
-import { loadCsharpConstructorProjects } from '../../../../src/core/ingestion/languages/csharp/constructor-projects.js';
+import {
+  loadCsharpConstructorProjects,
+  repoPath,
+} from '../../../../src/core/ingestion/languages/csharp/constructor-projects.js';
 
 let root: string;
 
@@ -31,6 +34,12 @@ async function projects(manifests: Record<string, string>) {
   return scope;
 }
 
+// Project ids are repository paths, which the reader lowercases where the platform ignores case.
+const id = (project: string) => (process.platform === 'win32' ? project.toLowerCase() : project);
+function expectIds(actual: Iterable<string> | undefined, expected: readonly string[] | undefined) {
+  expect(actual && [...actual]).toEqual(expected?.map(id));
+}
+
 const explicit =
   '<PropertyGroup><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup>';
 
@@ -44,12 +53,12 @@ describe('C# constructor compilation scope', () => {
       'Both/B.csproj': '',
     });
     const nested = ['Nested/App.csproj', 'Root.csproj'];
-    expect(scope.owners('RootFile.cs')).toEqual(['Root.csproj']);
-    expect(scope.owners('Nestedish/Type.cs')).toEqual(['Root.csproj']);
-    expect(scope.owners('Nested\\Inside\\Type.cs')).toEqual(nested);
-    expect(scope.owners(path.join(root, 'Nested', 'File.cs'))).toEqual(nested);
-    expect(scope.owners('Both/File.cs')).toEqual(['Both/A.csproj', 'Both/B.csproj', 'Root.csproj']);
-    expect(scope.owners('../Other/File.cs')).toEqual([]);
+    expectIds(scope.owners('RootFile.cs'), ['Root.csproj']);
+    expectIds(scope.owners('Nestedish/Type.cs'), ['Root.csproj']);
+    expectIds(scope.owners('Nested\\Inside\\Type.cs'), nested);
+    expectIds(scope.owners(path.join(root, 'Nested', 'File.cs')), nested);
+    expectIds(scope.owners('Both/File.cs'), ['Both/A.csproj', 'Both/B.csproj', 'Root.csproj']);
+    expectIds(scope.owners('../Other/File.cs'), []);
   });
 
   it('assigns linked files and separates colocated explicit projects by their Compile items', async () => {
@@ -66,17 +75,17 @@ describe('C# constructor compilation scope', () => {
         '<ItemGroup><Compile Include="A.cs;Both.cs;Gone.cs"/><Compile Remove="Gone.cs"/></ItemGroup>',
       'Split/B.csproj': explicit + '<ItemGroup><Compile Include="B.cs;Both.cs"/></ItemGroup>',
     });
-    expect(scope.owners('Consumer/Globals.cs')).toEqual(['Producer/Producer.csproj']);
-    expect(scope.owners('Consumer/Use.cs')).toEqual(['Consumer/Consumer.csproj']);
-    expect(scope.owners('Consumer/Shared.cs')).toEqual([
+    expectIds(scope.owners('Consumer/Globals.cs'), ['Producer/Producer.csproj']);
+    expectIds(scope.owners('Consumer/Use.cs'), ['Consumer/Consumer.csproj']);
+    expectIds(scope.owners('Consumer/Shared.cs'), [
       'Consumer/Consumer.csproj',
       'Producer/Producer.csproj',
     ]);
-    expect(scope.owners('Producer/Unlisted.cs')).toEqual([]);
-    expect(scope.owners('Split/A.cs')).toEqual(['Split/A.csproj']);
-    expect(scope.owners('Split/B.cs')).toEqual(['Split/B.csproj']);
-    expect(scope.owners('Split/Both.cs')).toEqual(['Split/A.csproj', 'Split/B.csproj']);
-    expect(scope.owners('Split/Gone.cs')).toEqual([]);
+    expectIds(scope.owners('Producer/Unlisted.cs'), []);
+    expectIds(scope.owners('Split/A.cs'), ['Split/A.csproj']);
+    expectIds(scope.owners('Split/B.cs'), ['Split/B.csproj']);
+    expectIds(scope.owners('Split/Both.cs'), ['Split/A.csproj', 'Split/B.csproj']);
+    expectIds(scope.owners('Split/Gone.cs'), []);
   });
 
   it('preserves direct reference aliases and models transitive SDK references for this consumer', async () => {
@@ -93,17 +102,19 @@ describe('C# constructor compilation scope', () => {
       'Override/Override.csproj': `<ItemGroup>${bridge}<ProjectReference Include="../Leaf/Leaf.csproj" Aliases="Pick"/></ItemGroup>`,
       'Disabled/Disabled.csproj': `<PropertyGroup><DisableTransitiveProjectReferences>true</DisableTransitiveProjectReferences></PropertyGroup><ItemGroup>${bridge}</ItemGroup>`,
     });
-    expect([...scope.references('Bridge/Bridge.csproj', 'Inner')]).toEqual(['Leaf/Leaf.csproj']);
-    expect([...scope.references('Top/Top.csproj', 'Outer')]).toEqual(['Bridge/Bridge.csproj']);
-    expect([...scope.references('Top/Top.csproj', 'global')]).toEqual(['Leaf/Leaf.csproj']);
-    expect([...scope.references('Top/Top.csproj', 'Inner')]).toEqual([]);
-    expect([...scope.references('Override/Override.csproj', 'global')]).toEqual([
-      'Bridge/Bridge.csproj',
-    ]);
-    expect([...scope.references('Override/Override.csproj', 'Pick')]).toEqual(['Leaf/Leaf.csproj']);
-    expect([...scope.references('Disabled/Disabled.csproj', 'global')]).toEqual([
-      'Bridge/Bridge.csproj',
-    ]);
+    expectIds([...scope.references(id('Bridge/Bridge.csproj'), 'Inner')], ['Leaf/Leaf.csproj']);
+    expectIds([...scope.references(id('Top/Top.csproj'), 'Outer')], ['Bridge/Bridge.csproj']);
+    expectIds([...scope.references(id('Top/Top.csproj'), 'global')], ['Leaf/Leaf.csproj']);
+    expectIds([...scope.references(id('Top/Top.csproj'), 'Inner')], []);
+    expectIds(
+      [...scope.references(id('Override/Override.csproj'), 'global')],
+      ['Bridge/Bridge.csproj'],
+    );
+    expectIds([...scope.references(id('Override/Override.csproj'), 'Pick')], ['Leaf/Leaf.csproj']);
+    expectIds(
+      [...scope.references(id('Disabled/Disabled.csproj'), 'global')],
+      ['Bridge/Bridge.csproj'],
+    );
   });
 
   it('uses only unconditional, literal source membership and assembly references', async () => {
@@ -121,13 +132,13 @@ describe('C# constructor compilation scope', () => {
         explicit +
         '<ItemGroup><Compile Include="$(SharedSources)"/><Compile Include="Certain.cs"/></ItemGroup>',
     });
-    expect(scope.owners('App/Maybe.cs')).toEqual([]);
-    expect(scope.owners('App/Definite.cs')).toEqual(['App/App.csproj']);
-    expect(scope.owners('Wildcard/Unknown.cs')).toEqual([]);
-    expect(scope.owners('Wildcard/Certain.cs')).toEqual(['Wildcard/Wildcard.csproj']);
-    expect([...scope.references('App/App.csproj', 'global')]).toEqual([]);
-    expect([...scope.references('App/App.csproj', 'Maybe')]).toEqual([]);
-    expect([...scope.references('Missing.csproj', 'global')]).toEqual([]);
+    expectIds(scope.owners('App/Maybe.cs'), undefined);
+    expectIds(scope.owners('App/Definite.cs'), ['App/App.csproj']);
+    expectIds(scope.owners('Wildcard/Unknown.cs'), undefined);
+    expectIds(scope.owners('Wildcard/Certain.cs'), ['Wildcard/Wildcard.csproj']);
+    expectIds([...scope.references(id('App/App.csproj'), 'global')], []);
+    expectIds([...scope.references(id('App/App.csproj'), 'Maybe')], []);
+    expectIds([...scope.references(id('Missing.csproj'), 'global')], []);
   });
 
   it('compiles nested project files in each ancestor SDK project that does not remove them', async () => {
@@ -142,18 +153,18 @@ describe('C# constructor compilation scope', () => {
       'Opaque/Opaque.csproj': '<ItemGroup><Compile Remove="Weird**/*.cs" /></ItemGroup>',
       'Opaque/Child/Child.csproj': '',
     });
-    expect(scope.owners('Outer/Main.cs')).toEqual(['Outer/Outer.csproj']);
-    expect(scope.owners('Outer/Inner/Cog.cs')).toEqual([
+    expectIds(scope.owners('Outer/Main.cs'), ['Outer/Outer.csproj']);
+    expectIds(scope.owners('Outer/Inner/Cog.cs'), [
       'Outer/Inner/Inner.csproj',
       'Outer/Outer.csproj',
     ]);
-    expect(scope.owners('Outer/Retired/Bolt.cs')).toEqual(['Outer/Retired/Retired.csproj']);
+    expectIds(scope.owners('Outer/Retired/Bolt.cs'), ['Outer/Retired/Retired.csproj']);
     // Without an SDK a project compiles only its own Compile items.
-    expect(scope.owners('Legacy/Own.cs')).toEqual(['Legacy/Legacy.csproj']);
-    expect(scope.owners('Legacy/Other.cs')).toEqual([]);
-    expect(scope.owners('Legacy/Nested/Type.cs')).toEqual(['Legacy/Nested/Nested.csproj']);
+    expectIds(scope.owners('Legacy/Own.cs'), ['Legacy/Legacy.csproj']);
+    expectIds(scope.owners('Legacy/Other.cs'), []);
+    expectIds(scope.owners('Legacy/Nested/Type.cs'), ['Legacy/Nested/Nested.csproj']);
     // A pattern this reader does not model leaves every file below that project unknown.
-    expect(scope.owners('Opaque/Child/Type.cs')).toEqual([]);
+    expectIds(scope.owners('Opaque/Child/Type.cs'), undefined);
   });
 
   // Each row lists the files that `dotnet msbuild -getItem:Compile` no longer reports once the
@@ -191,7 +202,7 @@ describe('C# constructor compilation scope', () => {
     ['<Compile Include="Sub/W.cs" /><Compile Remove="Sub/**" />', subtree],
   ])('matches MSBuild Compile membership for %s', async (items, removed) => {
     const scope = await projects({ 'P/P.csproj': `<ItemGroup>${items}</ItemGroup>` });
-    const compiled = tree.filter((file) => scope.owners(`P/${file}`).length > 0);
+    const compiled = tree.filter((file) => scope.owners(`P/${file}`)?.length);
     expect(compiled).toEqual(tree.filter((file) => !removed.includes(file)));
   });
 
@@ -210,7 +221,7 @@ describe('C# constructor compilation scope', () => {
       const scope = await projects({
         'P/P.csproj': `<PropertyGroup><EnableDefaultCompileItems>${value}</EnableDefaultCompileItems></PropertyGroup>`,
       });
-      expect(scope.owners('P/Main.cs')).toEqual(compiled ? ['P/P.csproj'] : []);
+      expectIds(scope.owners('P/Main.cs'), compiled ? ['P/P.csproj'] : []);
     },
   );
 
@@ -220,7 +231,8 @@ describe('C# constructor compilation scope', () => {
       'Q/Q.csproj': '<ItemGroup><Compile Remove="../Q/Sub/**" /></ItemGroup>',
       'R/R.csproj': `<ItemGroup Condition="'$(Config)' == 'Debug'"><Compile Remove="Sub/**" /></ItemGroup>`,
     });
-    for (const project of ['P', 'Q', 'R']) expect(scope.owners(`${project}/Main.cs`)).toEqual([]);
+    for (const project of ['P', 'Q', 'R'])
+      expect(scope.owners(`${project}/Main.cs`)).toBeUndefined();
   });
 
   // Rows are the PropertyGroup content of a project that references a bridge to a leaf. The
@@ -256,10 +268,53 @@ describe('C# constructor compilation scope', () => {
           '<ItemGroup><ProjectReference Include="../Leaf/Leaf.csproj"/></ItemGroup>',
         'Top/Top.csproj': `${groups}<ItemGroup><ProjectReference Include="../Bridge/Bridge.csproj"/></ItemGroup>`,
       });
-      const visible = [...scope.references('Top/Top.csproj', 'global')];
-      expect(visible).toEqual(
+      const visible = [...scope.references(id('Top/Top.csproj'), 'global')];
+      expectIds(
+        visible,
         flows ? ['Bridge/Bridge.csproj', 'Leaf/Leaf.csproj'] : ['Bridge/Bridge.csproj'],
       );
+    },
+  );
+
+  it('normalizes repository paths as each platform does', () => {
+    expect(repoPath('C:\\Repo', 'C:\\Repo\\Src\\App.CS', 'win32')).toBe('src/app.cs');
+    expect(repoPath('C:\\Repo', 'Src\\Sub\\..\\App.cs', 'win32')).toBe('src/app.cs');
+    expect(repoPath('/repo', '/repo/Src/App.CS', 'linux')).toBe('Src/App.CS');
+    expect(repoPath('/repo', 'Src\\App.cs', 'linux')).toBe('Src/App.cs');
+    expect(repoPath('/repo', '../Other/App.cs', 'darwin')).toBe('../Other/App.cs');
+  });
+
+  // Each form was built with `dotnet build` in a Top -> Bridge -> Leaf chain: the SDK declared by
+  // the attribute, a child `<Sdk Name>`, or `<Import Sdk>` all let Top use a type of Leaf.
+  const sdkForms: [string, (body: string) => string][] = [
+    ['an Sdk attribute', (body) => `<Project Sdk="Microsoft.NET.Sdk">${body}</Project>`],
+    ['a child Sdk element', (body) => `<Project><Sdk Name="Microsoft.NET.Sdk" />${body}</Project>`],
+    [
+      'an Import Sdk',
+      (body) =>
+        `<Project><Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk" />${body}<Import Project="Sdk.targets" Sdk="Microsoft.NET.Sdk" /></Project>`,
+    ],
+  ];
+  it.each(sdkForms)(
+    'flows transitive references through a project declaring %s',
+    async (_form, wrap) => {
+      const reference = (name: string) =>
+        `<ItemGroup><ProjectReference Include="../${name}/${name}.csproj"/></ItemGroup>`;
+      for (const [bridge, top] of [
+        [wrap(reference('Leaf')), wrap(reference('Bridge'))],
+        [sdkForms[0][1](reference('Leaf')), wrap(reference('Bridge'))],
+        [wrap(reference('Leaf')), sdkForms[0][1](reference('Bridge'))],
+      ]) {
+        const scope = await projects({
+          'Leaf/Leaf.csproj': '',
+          'Bridge/Bridge.csproj': bridge,
+          'Top/Top.csproj': top,
+        });
+        expectIds(scope.references(id('Top/Top.csproj'), 'global'), [
+          'Bridge/Bridge.csproj',
+          'Leaf/Leaf.csproj',
+        ]);
+      }
     },
   );
 });

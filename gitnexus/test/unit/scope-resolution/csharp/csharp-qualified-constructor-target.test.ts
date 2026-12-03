@@ -270,3 +270,43 @@ namespace N2 { class C { void M() { var t = new T.Type(); } } }
     ).toBeUndefined();
   });
 });
+
+describe('C#: a constructor path defers to the usual lookup when project ownership is unknown', () => {
+  const caller = parse(
+    'using TrackerPro;\nnamespace MyGame { class C { void M() { var r = new TrackerPro.Rect(1); } } }',
+    'Caller.cs',
+  );
+  const lookup = (
+    rawQualifiedName: string,
+    owners: (file: string) => readonly string[] | undefined,
+  ) =>
+    resolveCsharpQualifiedConstructor({
+      callerParsed: caller,
+      callerScope: classScope(caller, 'C'),
+      rawQualifiedName,
+      workspaceParsedFiles: [LIB, WRONG_LIB, caller],
+      resolutionConfig: { constructorProjects: { owners, references: () => new Set<string>() } },
+    });
+  // Wrong.cs is a separate, unreferenced project, so its Rect is not in the caller's compilation.
+  const known = (file = '') => (file === 'Wrong.cs' ? ['Other.csproj'] : ['App.csproj']);
+
+  it('keeps the hit and the refusal while every file has a known project', () => {
+    expect(lookup('TrackerPro.Rect', known)).toEqual([RECT]);
+    expect(lookup('UnityEngine.Rect', known)).toEqual([]);
+  });
+
+  it('defers when the caller file has an unknown or no project', () => {
+    expect(lookup('UnityEngine.Rect', (file) => (file === 'Caller.cs' ? undefined : known()))).toBe(
+      undefined,
+    );
+    expect(lookup('TrackerPro.Rect', (file) => (file === 'Caller.cs' ? [] : known()))).toBe(
+      undefined,
+    );
+  });
+
+  it('defers a miss, but not a hit, while another file has an unknown project', () => {
+    const owners = (file: string) => (file === 'Wrong.cs' ? undefined : known());
+    expect(lookup('UnityEngine.Rect', owners)).toBe(undefined);
+    expect(lookup('TrackerPro.Rect', owners)).toEqual([RECT]);
+  });
+});

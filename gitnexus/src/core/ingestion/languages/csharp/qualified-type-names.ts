@@ -301,18 +301,22 @@ type Step = { readonly result: BoundName | null | undefined } | undefined;
 /** Lookup is ordered by lexical scope. Once the head binds, a missing member ends lookup. */
 class CsharpConstructorNames {
   private readonly compilations = new Map<Project, Compilation>();
+  /** A file whose project membership is unknown may declare any type a lookup misses. */
+  private readonly unknownMembership: boolean = false;
 
   constructor(
     files: readonly ParsedFile[],
     private readonly projects?: CsharpConstructorProjects,
   ) {
     for (const file of files) {
-      for (const owner of this.ownersOf(file.filePath)) this.add(owner, file);
+      const owners = this.ownersOf(file.filePath);
+      if (!owners) this.unknownMembership = true;
+      for (const owner of owners ?? []) this.add(owner, file);
     }
   }
 
   /** A file is part of every compilation that includes it. Without projects there is one. */
-  private ownersOf(file: string): readonly Project[] {
+  private ownersOf(file: string): readonly Project[] | undefined {
     return this.projects ? this.projects.owners(file) : [undefined];
   }
 
@@ -347,15 +351,19 @@ class CsharpConstructorNames {
   /**
    * Types a constructor name binds to. A file compiled in several projects is looked up in each;
    * the call constructs a type per compilation, and an ambiguous name in any of them refuses.
+   * Undefined defers to the usual lookup when the compilation cannot be established: the caller
+   * has no known project, or nothing was found while some file's membership is unknown.
    */
-  targets(raw: string, start: NameScope): readonly SymbolDefinition[] {
+  targets(raw: string, start: NameScope): readonly SymbolDefinition[] | undefined {
+    const owners = this.ownersOf(start.file);
+    if (!owners?.length) return undefined;
     const found = new Set<SymbolDefinition>();
-    for (const owner of this.ownersOf(start.file)) {
+    for (const owner of owners) {
       const bound = this.lookup(raw, start, owner);
       if (bound === null) return [];
       for (const def of bound?.types ?? []) found.add(def);
     }
-    return [...found];
+    return found.size === 0 && this.unknownMembership ? undefined : [...found];
   }
 
   private lookup(
