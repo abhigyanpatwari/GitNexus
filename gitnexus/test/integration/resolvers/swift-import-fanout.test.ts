@@ -532,6 +532,13 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
     ]);
   });
 
+  it('keeps the files declaring a member applied to a value nothing types (`$0.run()`)', () => {
+    expect(importTargets(result()).get('App/ClosureUse.swift')).toEqual([
+      'Chain/Visit.swift',
+      'Chain/Worker.swift',
+    ]);
+  });
+
   it("keeps what a written member's declared type reaches, where no edge records it", () => {
     // swiftc: `Runner3.init(fast:)`, `Worker.run()`, `Bag extension.subscript(_:)`.
     expect(importTargets(result()).get('App/PropInit.swift')).toEqual([

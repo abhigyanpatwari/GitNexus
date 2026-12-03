@@ -186,6 +186,10 @@ export interface SwiftUsedNames {
    *  cannot tell: the token, then the names whose declared types would tell
    *  them (none: no name could). */
   readonly untypedOps?: readonly (readonly string[])[];
+  /** Members (and `subscript`) the file applies to values whose types the
+   *  facts cannot tell: the member, then the names whose declared types
+   *  would tell them (none: no name could). */
+  readonly untypedMembers?: readonly (readonly string[])[];
 }
 
 /** Why a file's declarations are unknown. */
@@ -199,7 +203,7 @@ export type SwiftUnknownDeclarations =
 
 /** The version of the recorded name facts; facts of another version are
  *  not read. */
-export const SWIFT_NAME_FACTS_VERSION = 18;
+export const SWIFT_NAME_FACTS_VERSION = 19;
 
 export interface SwiftCaptureSideChannel {
   readonly kind: 'swift';
@@ -242,6 +246,7 @@ export interface SwiftNameFacts {
     readonly ops: ReadonlySet<string>;
     readonly literals: ReadonlySet<string>;
     readonly untypedOps: ReadonlyMap<string, ReadonlySet<string>>;
+    readonly untypedMembers: ReadonlyMap<string, ReadonlySet<string>>;
   };
 }
 
@@ -893,6 +898,9 @@ function collectTypeMember(
       recordParams(facts, owner, member);
       recordMember(facts, owner, 'init', member);
       break;
+    case 'subscript_declaration':
+      recordMember(facts, owner, 'subscript', member);
+      break;
     case 'class_declaration': {
       // A parse error in a nested type's header can hide what follows.
       assertParsed(member);
@@ -1124,6 +1132,7 @@ function collectExtensionMember(
       // `xs[safe: 3]` reaches it through a value whose type it may never
       // write; the label is written.
       subscriptLabels(member, facts.ext);
+      recordMember(facts, typeName, 'subscript', member);
       return { reachedThroughType: true };
     case 'init_declaration':
       if (isFilePrivate(member)) return { reachedThroughType: false };
@@ -1757,6 +1766,7 @@ function collectUses(root: SyntaxNode): SwiftUsedNames {
     bindings: new Map(),
     types: new Set(),
     applications: new Map(),
+    memberApplications: new Map(),
     parents: [],
     starts: [],
     ends: [],
@@ -1796,6 +1806,9 @@ interface UseState {
    *  by token: each application's position and the names that could tell
    *  it. */
   readonly applications: Map<string, Application[]>;
+  /** Members and subscripts applied to values the syntax does not type, by
+   *  member (`subscript` for `x[i]`). */
+  readonly memberApplications: Map<string, Application[]>;
   /** The types of the nodes above the cursor, and where they start and
    *  end. */
   readonly parents: string[];
@@ -1947,7 +1960,61 @@ function visitTyping(cursor: ReturnType<SyntaxNode['walk']>, type: string, state
     readChain(cursor.currentNode, misparsedHead(state, at), record);
   } else if (OTHER_OPERANDS[type] !== undefined) {
     recordOtherApplication(cursor.currentNode, type, misparsedHead(state, at), record);
+  } else if (type === 'navigation_expression') {
+    const name = cursor.currentNode.childForFieldName('suffix')?.namedChildren[0];
+    if (name?.type === 'simple_identifier')
+      recordMemberUse(
+        state,
+        identifierText(name.text),
+        cursor.currentNode.childForFieldName('target'),
+        at,
+      );
+  } else if (type === 'call_expression') {
+    // `x[i]`: a call whose arguments are bracketed is a subscript of `x`.
+    const args = cursor.currentNode.namedChildren.at(-1)?.namedChildren[0];
+    if (args?.type === 'value_arguments' && args.text.startsWith('['))
+      recordMemberUse(state, 'subscript', cursor.currentNode.namedChildren[0] ?? null, at);
   }
+}
+
+/** Record a member (or `subscript`) applied to `receiver` at `at`, unless the
+ *  syntax types the receiver; with the names that could type it. */
+function recordMemberUse(
+  state: UseState,
+  member: string,
+  receiver: SyntaxNode | null,
+  at: number,
+): void {
+  const kind = receiverKind(receiver);
+  if (typeof kind === 'object') pushTo(state.memberApplications, member, { at, names: kind.names });
+}
+
+/** How a member's receiver is typed: a chain (`a.b.c`, `a.b()`, `a[i]`) by
+ *  its root, whose members the value walk follows (an operator chain the
+ *  grammar runs on by its last operand); a capitalized name as a
+ *  type (`Type.shared`, a static access); a call by its callee; anything
+ *  else as an operator's operand. */
+function receiverKind(receiver: SyntaxNode | null): OperandKind {
+  let node = receiver;
+  // The grammar attaches a member to a whole operator chain (`a + b.c` reads
+  // as `(a + b).c`): the receiver is the chain's last operand.
+  for (
+    let fields = BINARY_OPERANDS[node?.type ?? ''];
+    ;
+    fields = BINARY_OPERANDS[node?.type ?? '']
+  ) {
+    if (node?.type === 'navigation_expression') node = node.childForFieldName('target');
+    else if (fields !== undefined) node = node?.childForFieldName(fields[1]) ?? null;
+    else break;
+  }
+  if (node?.type === 'call_expression') {
+    const callee = node.namedChildren[0] ?? null;
+    return callee?.type === 'navigation_expression' || callee?.type === 'call_expression'
+      ? receiverKind(callee)
+      : calleeKind(callee);
+  }
+  if (node?.type === 'simple_identifier' && /^[A-Z]/.test(node.text)) return 'typed';
+  return operandKind(node);
 }
 
 /** Declarations whose parameters are visible in their own range. */
@@ -2325,9 +2392,12 @@ function wrappedOperand(node: SyntaxNode): SyntaxNode | null {
  *  By token, the names left (none when no name could type an application);
  *  a local bound without a type stands for no name, since it shadows any
  *  module declaration of it. */
-function untypedOperators(state: UseState): Map<string, Set<string>> {
+function untypedApplications(
+  byToken: ReadonlyMap<string, readonly Application[]>,
+  state: UseState,
+): Map<string, Set<string>> {
   const untyped = new Map<string, Set<string>>();
-  for (const [token, applications] of state.applications) {
+  for (const [token, applications] of byToken) {
     let names: Set<string> | undefined;
     for (const application of applications) {
       const left = untypedNames(application, state);
@@ -2424,13 +2494,15 @@ function usedNames(state: UseState): SwiftUsedNames {
       : [...state.implicit].map((name) => index.get(name)!).sort((a, b) => a - b);
   const opList = sorted(state.ops);
   const literalList = sorted(state.literals);
-  const untyped = untypedOperators(state);
+  const untyped = untypedApplications(state.applications, state);
+  const untypedMembers = untypedApplications(state.memberApplications, state);
   return {
     ids: idList,
     ...(implicitIndices ? { implicit: implicitIndices } : {}),
     ...(opList ? { ops: opList } : {}),
     ...(literalList ? { literals: literalList } : {}),
     ...(untyped.size ? { untypedOps: sortedRows(untyped) } : {}),
+    ...(untypedMembers.size ? { untypedMembers: sortedRows(untypedMembers) } : {}),
   };
 }
 
@@ -2528,7 +2600,8 @@ const isUsedNames = (uses: Partial<SwiftUsedNames> | undefined): boolean =>
     isIndexList(uses.implicit, uses.ids.length) &&
     isNameList(uses.ops) &&
     isNameList(uses.literals) &&
-    isRowList(uses.untypedOps));
+    isRowList(uses.untypedOps) &&
+    isRowList(uses.untypedMembers));
 
 const nameSet = (names: readonly string[] | undefined): Set<string> => new Set(names ?? []);
 
@@ -2562,6 +2635,7 @@ const usedSets = (uses: SwiftUsedNames): NonNullable<SwiftNameFacts['uses']> => 
   ops: nameSet(uses.ops),
   literals: nameSet(uses.literals),
   untypedOps: rowMap(uses.untypedOps),
+  untypedMembers: rowMap(uses.untypedMembers),
 });
 
 const factsByPayload = new WeakMap<object, SwiftNameFacts | null>();

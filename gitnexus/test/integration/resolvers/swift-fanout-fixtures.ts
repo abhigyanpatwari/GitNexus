@@ -192,6 +192,11 @@ export const DROPS_FIXTURE: Record<string, string> = {
   'Chain/Bag+Index.swift': 'extension Bag {\n    public subscript(i: Int) -> Int { i }\n}\n',
   'Chain/Factory3.swift':
     'public struct Factory3 {\n    public init() {}\n    public func make() -> Worker { Worker() }\n    public func items() -> Bag { Bag() }\n}\n',
+  // A member applied to a closure parameter only the type checker types
+  // (`$0` is a `Worker` through `visit`'s parameter): swiftc binds
+  // `Worker.run()`.
+  'Chain/Visit.swift': 'public func visit(_ body: (Worker) -> Void) {\n    body(Worker())\n}\n',
+  'App/ClosureUse.swift': 'import Chain\n\nfunc runAll() {\n    visit { $0.run() }\n}\n',
   'App/PropInit.swift':
     'import Chain\n\nfunc reset(_ h: inout Holder3) {\n    h.runner = .init(fast: true)\n}\n',
   'App/MethodChain.swift': 'import Chain\n\nfunc chain() {\n    Factory3().make().run()\n}\n',

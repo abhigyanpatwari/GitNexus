@@ -333,9 +333,16 @@ describe.skipIf(!swiftAvailable)('Swift import X selection, one target at a time
       false,
     ],
     [
-      'an instance member of a type it never spells',
+      // `x` is a value nothing types: the files declaring a member `id` stay.
+      'an instance member applied to a value nothing types',
       'struct T { var id = 0 }',
       'let i = x.id',
+      true,
+    ],
+    [
+      'an instance member applied to a value of a type it spells elsewhere',
+      'struct T { var id = 0 }',
+      'func f(_ x: Other) -> Int { x.id }',
       false,
     ],
     [
@@ -796,6 +803,20 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
     expect(
       importer('enum Local {\n    case one, two\n    indirect case three(Local)\n}').ops,
     ).not.toContain('~=');
+  });
+
+  it.each([
+    ['a member of a closure parameter', 'func f() { visit { $0.run() } }', [['run', '$0']]],
+    [
+      'members of a typed parameter, inside an operator chain',
+      'func f(_ t: T) -> Int { t.id + t.value }',
+      [],
+    ],
+    ['a static chain on a type', 'let v = Type0.shared.data', []],
+    ['a subscript of a call', 'func f() -> Int { make()[0] }', [['subscript', 'make']]],
+  ])('records %s as an untyped member use, or not', (_shape, source, members) => {
+    const rows = [...importer(source).untypedMembers].map(([member, names]) => [member, ...names]);
+    expect(rows).toEqual(members);
   });
 
   it('records `~=` for a `case` pattern, which matches through it unwritten', () => {

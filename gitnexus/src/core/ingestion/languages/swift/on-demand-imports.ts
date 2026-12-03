@@ -141,6 +141,10 @@
  *     importer's behalf;
  *   - a type reached through an alias in a candidate file whose gathering
  *     failed (an extractor failure, which no Swift input is known to cause);
+ * A member or subscript applied to a value whose type neither the syntax nor
+ * a candidate declaration tells (`visit { $0.run() }`, a chain's member, a
+ * generic result) keeps every file declaring or extending a member of that
+ * name, never the whole module.
  * An importer with a parse error, or whose uses failed to gather, keeps every
  * edge of its imports, as `main` does.
  * The same name in different Unicode normal forms (NFC/NFD) is no drop:
@@ -205,6 +209,8 @@ interface ListIndex {
   readonly byExtType: FilesByName;
   /** Parameter types of functions (by name) and initializers (by type). */
   readonly params: Map<string, Set<string>>;
+  /** Files declaring or extending a member (or `subscript`), by its name. */
+  readonly byMember: FilesByName;
   /** Members of type bodies and extensions, by owner then member: the
    *  files declaring them and their declared types. */
   readonly members: Map<string, Map<string, MemberEntry>>;
@@ -255,6 +261,7 @@ function indexList(
     byExtType: new Map() as FilesByName,
     params: new Map<string, Set<string>>(),
     members: new Map<string, Map<string, MemberEntry>>(),
+    byMember: new Map() as FilesByName,
     subs: new Map<string, Set<string>>(),
     aliases: new Map<string, IndexedAlias[]>(),
   };
@@ -343,7 +350,10 @@ function indexDeclarations(
   addAll(index.byExtType, declares.extTypes, file);
   for (const [name, types] of declares.params)
     for (const type of types) addTo(index.params, name, type);
-  for (const [key, types] of declares.members) addMember(index.members, key, types, file);
+  for (const [key, types] of declares.members) {
+    addMember(index.members, key, types, file);
+    addFile(index.byMember, key.slice(key.indexOf('.') + 1), file);
+  }
   addAll(index.anyOperand, declares.anyOps, file);
   addAll(index.byToken, declares.anyOps, file);
   for (const token of declares.retypeOps) index.retypes.add(token);
@@ -658,6 +668,23 @@ function keepOverloads(
     for (const op of uses.ops) keepAll(kept, index.anyOperand.get(op));
   }
   keepUntypedOverloads(lists, uses.untypedOps, kept);
+  keepUntypedMembers(lists, uses.untypedMembers, kept);
+}
+
+/** A member (or subscript) applied to a value whose type the facts cannot
+ *  tell keeps every file declaring or extending a member of that name
+ *  (`visit { $0.run() }` keeps the files declaring `run`), unless each name
+ *  that could tell the value is typed by a candidate file (`typesName`), in
+ *  which case the value walk follows it. */
+function keepUntypedMembers(
+  lists: readonly ListIndex[],
+  untypedMembers: ReadonlyMap<string, ReadonlySet<string>>,
+  kept: Set<string>,
+): void {
+  for (const [member, names] of untypedMembers) {
+    if (names.size > 0 && [...names].every((name) => typesName(lists, name))) continue;
+    for (const index of lists) keepAll(kept, index.byMember.get(member));
+  }
 }
 
 /** A token applied to an operand whose type the facts cannot tell keeps
