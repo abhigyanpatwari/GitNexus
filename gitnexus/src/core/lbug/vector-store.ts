@@ -1142,7 +1142,7 @@ export class VectorStore {
       if (kind === 'exact' && totalChunks > getExactScanLimit()) {
         logger.warn(
           { chunks: totalChunks, bufferPoolBytes: this.options.bufferPoolBytes },
-          'Vector index is pending beyond the exact-scan limit. Increase --resource-budget and retry; completed vectors will be reused.',
+          'Vector index is pending beyond the exact-scan limit. Increase --resource-budget to grow the vector pool and retry; completed vectors will be reused. To publish without an index, set GITNEXUS_SEMANTIC_EXACT_SCAN_LIMIT to at least the chunk count on analyze and on every read process.',
         );
         return kind;
       }
