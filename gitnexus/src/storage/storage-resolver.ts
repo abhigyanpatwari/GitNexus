@@ -955,6 +955,30 @@ const findNearestExistingDir = async (startDir: string): Promise<string> => {
  */
 export const probeStoragePathWritable = async (storagePath: string): Promise<void> => {
   const resolved = validateConfiguredStoragePath(storagePath);
+
+  // Reject dangling symlinks before probing their nearest existing ancestor.
+  try {
+    const linkStat = await fsp.lstat(resolved);
+    if (linkStat.isSymbolicLink()) {
+      try {
+        await fsp.stat(resolved);
+      } catch (err) {
+        if (isMissingFilesystemError(err)) {
+          throw new InvalidStoragePathError(
+            `Index storage path is a dangling symbolic link: ${resolved}`,
+          );
+        }
+        throw err;
+      }
+    }
+  } catch (err) {
+    if (err instanceof InvalidStoragePathError) throw err;
+    if (isNonWritableFsError(err)) {
+      throw new StorageNotWritableError(resolved, err);
+    }
+    if (!isMissingFilesystemError(err)) throw err;
+  }
+
   let stat: fs.Stats;
   try {
     stat = await fsp.stat(resolved);
