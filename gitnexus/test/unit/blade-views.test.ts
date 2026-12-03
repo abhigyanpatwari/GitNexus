@@ -426,6 +426,24 @@ describe('processBlade', () => {
     ]);
   });
 
+  it('links a template the compiler breaks exactly as it compiles', () => {
+    // Compiled PHP fails php -l: the tag breaks `@include('a.outer', …)`, and
+    // Blade resumes after the tag, so the quoted include there compiles.
+    const paths = [
+      'resources/views/home.blade.php',
+      'resources/views/a/outer.blade.php',
+      'resources/views/b/inner.blade.php',
+      'resources/views/c/next.blade.php',
+      'resources/views/components/icon.blade.php',
+    ];
+    const content = `@include('a.outer', ['x' => '<x-icon />', 'y' => "@include('b.inner')"]) @include('c.next')`;
+    expect(linksOf(paths, 'resources/views/home.blade.php', content)).toEqual([
+      'resources/views/b/inner.blade.php',
+      'resources/views/c/next.blade.php',
+      'resources/views/components/icon.blade.php',
+    ]);
+  });
+
   it('links a component class named after its folder before the anonymous view', () => {
     // ComponentTagCompiler tries App\View\Components\Card, then App\View\Components\Card\Card.
     const paths = [
@@ -695,6 +713,48 @@ const COMPILER_CHECKED: {
     views: ['c.d'],
     components: [],
     validPhp: false,
+  },
+  {
+    name: 'attribute value opening PHP',
+    template: '<x-code t="<?php" /> @include(\'z.after\')',
+    views: [],
+    components: ['code'],
+    validPhp: false,
+  },
+  {
+    name: 'attribute named data opening PHP',
+    template: '<x-code data="<?php" /> @include(\'z.after2\')',
+    views: [],
+    components: ['code'],
+    validPhp: false,
+  },
+  {
+    name: 'plain attributes, then an include',
+    template: "<x-a t=\"v\" title='It''s' /> @include('z.plain')",
+    views: ['z.plain'],
+    components: [],
+    validPhp: true,
+  },
+  {
+    name: 'bound attribute with parentheses in arguments',
+    template: "@include('a.b', ['x' => '<x-a :t=\"f(1)\" />']) @include('z.next')",
+    views: ['z.next'],
+    components: ['a'],
+    validPhp: false,
+  },
+  {
+    name: 'attribute with a quote, then an include',
+    template: "<x-a t=\"it's\" /> @include('z.quote')",
+    views: ['z.quote'],
+    components: ['a'],
+    validPhp: true,
+  },
+  {
+    name: 'echo in an attribute, then an include',
+    template: '<x-a t="{{ $v }}" /> @include(\'z.echo\')',
+    views: ['z.echo'],
+    components: ['a'],
+    validPhp: true,
   },
 ];
 
