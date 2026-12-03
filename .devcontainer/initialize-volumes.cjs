@@ -47,6 +47,36 @@ const IDENTITIES = {
   git: '.config/git',
 };
 
+// The host's NODE_EXTRA_CA_CERTS bundle, kept in the /host snapshot so the CLI
+// installs at container start can trust it (agent-clis.cjs). Only those
+// downloads use it; the image never contains it.
+const HOST_CA_FILE = '.devcontainer-extra-ca.pem';
+const MAX_CA_BYTES = 4 * 1024 ** 2;
+
+/** Reads the bundle NODE_EXTRA_CA_CERTS names: `{}` when unset, `{ warning }` when unusable. */
+function readHostCa(env = process.env) {
+  const file = env.NODE_EXTRA_CA_CERTS;
+  if (!file) return {};
+  try {
+    const stat = fs.statSync(file);
+    if (!stat.isFile()) return { warning: `${file} is not a regular file` };
+    if (stat.size > MAX_CA_BYTES)
+      return { warning: `${file} is larger than ${MAX_CA_BYTES} bytes` };
+    const pem = fs.readFileSync(file);
+    const text = pem.toString('latin1');
+    if (
+      pem.length > MAX_CA_BYTES ||
+      pem.includes(0) ||
+      !text.includes('-----BEGIN CERTIFICATE-----') ||
+      !text.includes('-----END CERTIFICATE-----')
+    )
+      return { warning: `${file} is not a PEM certificate bundle` };
+    return { pem };
+  } catch (error) {
+    return { warning: `${file} cannot be read: ${error.message}` };
+  }
+}
+
 function snapshotState(root) {
   const marker = path.join(root, SNAPSHOT_MARKER);
   return fs.existsSync(marker) && fs.lstatSync(marker).isFile() ? 'ready' : 'stale';
@@ -389,6 +419,31 @@ async function initialize(
         fresh ? 'fresh' : 'kept',
       ]);
     }
+    // Retaken on every start, unlike the snapshots: the variable can change, and
+    // an unset or unusable bundle must not leave an earlier copy behind. This never
+    // fails initialization.
+    try {
+      const target = `/host/${HOST_CA_FILE}`;
+      docker('exec', name, 'rm', '-f', target);
+      const ca = readHostCa();
+      if (ca.warning)
+        console.warn(`[volumes] NODE_EXTRA_CA_CERTS not passed to the container: ${ca.warning}`);
+      if (ca.pem) {
+        const staged = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-ca-'));
+        try {
+          // A copy of the bytes just checked, so a symlinked bundle is not copied as a link.
+          fs.writeFileSync(path.join(staged, HOST_CA_FILE), ca.pem, { mode: 0o600 });
+          docker('cp', path.join(staged, HOST_CA_FILE), `${name}:${target}`);
+        } finally {
+          fs.rmSync(staged, { recursive: true, force: true });
+        }
+        docker('exec', name, 'chown', `${uid}:${gid}`, target);
+        docker('exec', name, 'chmod', '600', target);
+        console.log('[volumes] NODE_EXTRA_CA_CERTS passed to the container for the CLI installs');
+      }
+    } catch (error) {
+      console.warn(`[volumes] NODE_EXTRA_CA_CERTS not passed to the container: ${error.message}`);
+    }
     console.log('[volumes] Linux volumes ready. Host files are not synchronized.');
   } finally {
     // Only the disposable helper is removed, never any volume or host file.
@@ -401,6 +456,8 @@ module.exports = {
   tarStream,
   startProgress,
   snapshotState,
+  readHostCa,
+  HOST_CA_FILE,
   HOST_PATHS,
 };
 if (require.main === module) {

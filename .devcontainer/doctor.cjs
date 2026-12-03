@@ -48,6 +48,8 @@ for (const cli of CLIS) {
     });
     console.log(`[doctor] ${cli.name}: ${version.trim()}`);
   } catch {
-    console.log(`[doctor] ${cli.name}: not installed; install it with: ${manualCommand(cli)}`);
+    console.log(
+      `[doctor] ${cli.name}: not installed; run node .devcontainer/agent-clis.cjs, or the vendor installer: ${manualCommand(cli)}`,
+    );
   }
 }
