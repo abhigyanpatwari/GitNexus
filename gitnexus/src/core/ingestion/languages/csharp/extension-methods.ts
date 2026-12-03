@@ -23,7 +23,9 @@
  *      does not hide `Tag(this Order, int)` for `order.Tag(7)`), this hook
  *      declines and the shared lookup runs unchanged.
  *   2. Candidates are extension methods by that name whose `this` parameter
- *      names the receiver type or one of its base classes (by simple name), whose
+ *      names the receiver type or one of its base classes (resolved to a full
+ *      name where the extension is declared, so `this Shop.Legacy.Order` never
+ *      matches `Shop.Models.Order`, and partial parts are one type), whose
  *      arity accepts the call plus the receiver argument, and whose declaring
  *      namespace is visible at the call (the caller's own or an enclosing
  *      namespace, or one imported by `using` — the same
@@ -49,7 +51,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
-import { findClassBindingInScope } from '../../scope-resolution/scope/walkers.js';
+import { findClassBindingInScope, isClassLike } from '../../scope-resolution/scope/walkers.js';
 import { csharpArityCompatibility } from './arity.js';
 
 const THIS_PARAMETER = /^this\s+/u;
@@ -58,9 +60,10 @@ interface ExtensionCandidate {
   readonly def: SymbolDefinition;
   /** Simple name of the `this` parameter's type (`Order` for `this Order?`). */
   readonly receiverType: string;
-  /** Node id of the class the `this` type resolves to from the extension's
-   *  own scope, so same-named types in other namespaces never match. */
-  readonly receiverTypeId: string;
+  /** Full name (namespace plus type name) of the class the `this` type
+   *  resolves to from the extension's own scope, so same-named types in other
+   *  namespaces never match and the parts of a partial class are one type. */
+  readonly receiverTypeKey: string;
   /** Namespace declaring the extension class; `''` for the global namespace. */
   readonly namespace: string;
 }
@@ -94,6 +97,25 @@ function simpleName(def: SymbolDefinition): string | undefined {
   return def.qualifiedName?.split('.').at(-1);
 }
 
+/** Full name of a type: its namespace plus its (possibly nested) name, so
+ *  every part of a partial class maps to the same key. */
+function typeKey(def: SymbolDefinition): string | undefined {
+  const name = def.qualifiedName;
+  if (name === undefined || name.length === 0) return undefined;
+  const namespace = def.namespacePrefix ?? '';
+  return namespace.length > 0 ? `${namespace}.${name}` : name;
+}
+
+/** Full names of every class-like type declared in the workspace. */
+function workspaceTypeKeys(scopes: ScopeResolutionIndexes): ReadonlySet<string> {
+  const keys = new Set<string>();
+  for (const def of scopes.defs.byId.values()) {
+    const key = isClassLike(def.type) ? typeKey(def) : undefined;
+    if (key !== undefined) keys.add(key);
+  }
+  return keys;
+}
+
 function namespaceOfClass(owner: SymbolDefinition): string {
   if (owner.namespacePrefix !== undefined) return owner.namespacePrefix;
   // Without the sidecar, a qualified name `A.B.Ext` names its namespace `A.B`.
@@ -102,20 +124,41 @@ function namespaceOfClass(owner: SymbolDefinition): string {
   return dot > 0 ? q.slice(0, dot) : '';
 }
 
-/** The class a `this` type spelling names, resolved from the scope that
- *  declares the extension method (its usings and enclosing namespaces). A
- *  qualified spelling is looked up by its full name. `undefined` when the
- *  type is not declared in the workspace or the name is ambiguous. */
-function resolveReceiverTypeId(
+/** Full name of the class a qualified `this` spelling names. As in C#
+ *  namespace lookup, `Models.Order` declared inside `namespace Shop.Extensions`
+ *  is tried as `Shop.Extensions.Models.Order`, then `Shop.Models.Order`, then
+ *  `Models.Order`. Using aliases are not followed. */
+function resolveQualifiedTypeKey(
+  spelling: string,
+  declaringNamespace: string,
+  typeKeys: ReadonlySet<string>,
+): string | undefined {
+  const segments = declaringNamespace.length > 0 ? declaringNamespace.split('.') : [];
+  for (let depth = segments.length; depth >= 0; depth--) {
+    const prefix = segments.slice(0, depth).join('.');
+    const key = prefix.length > 0 ? `${prefix}.${spelling}` : spelling;
+    if (typeKeys.has(key)) return key;
+  }
+  return undefined;
+}
+
+/** Full name of the class a `this` type spelling names, resolved where the
+ *  extension method is declared. A simple name binds through that scope's
+ *  usings and enclosing namespaces; a qualified name is matched by namespace,
+ *  never by its last segment alone. `undefined` when the type is not declared
+ *  in the workspace. */
+function resolveReceiverTypeKey(
   spelling: string,
   declaringScope: ScopeId,
+  declaringNamespace: string,
   scopes: ScopeResolutionIndexes,
+  typeKeys: ReadonlySet<string>,
 ): string | undefined {
   if (spelling.includes('.')) {
-    const ids = scopes.qualifiedNames.get(spelling);
-    return ids.length === 1 ? ids[0] : undefined;
+    return resolveQualifiedTypeKey(spelling, declaringNamespace, typeKeys);
   }
-  return findClassBindingInScope(declaringScope, spelling, scopes)?.nodeId;
+  const def = findClassBindingInScope(declaringScope, spelling, scopes);
+  return def === undefined ? undefined : typeKey(def);
 }
 
 /** Scope that owns each definition, for resolving names where it was declared. */
@@ -135,9 +178,12 @@ function toCandidate(
   def: SymbolDefinition,
   scopes: ScopeResolutionIndexes,
   declaringScopes: ReadonlyMap<string, ScopeId>,
+  typeKeys: ReadonlySet<string>,
 ): { readonly name: string; readonly candidate: ExtensionCandidate } | undefined {
   if (def.type !== 'Method') return undefined;
-  const first = def.parameterTypes?.[0];
+  // `parameterTypes` keeps only the simple name (`this Order` for
+  // `this Shop.Legacy.Order`); the declared spelling keeps the namespace.
+  const first = def.declaredParameterTypes?.[0] ?? def.parameterTypes?.[0];
   const spelling = first === undefined ? undefined : extensionReceiverTypeSpelling(first);
   const receiverType = spelling?.split('.').at(-1);
   if (spelling === undefined || receiverType === undefined) return undefined;
@@ -150,19 +196,24 @@ function toCandidate(
   const owner = def.ownerId === undefined ? undefined : scopes.defs.get(def.ownerId);
   const declaringScope = declaringScopes.get(def.nodeId);
   if (name === undefined || owner === undefined || declaringScope === undefined) return undefined;
-  const receiverTypeId = resolveReceiverTypeId(spelling, declaringScope, scopes);
-  if (receiverTypeId === undefined) return undefined;
-  return {
-    name,
-    candidate: { def, receiverType, receiverTypeId, namespace: namespaceOfClass(owner) },
-  };
+  const namespace = namespaceOfClass(owner);
+  const receiverTypeKey = resolveReceiverTypeKey(
+    spelling,
+    declaringScope,
+    namespace,
+    scopes,
+    typeKeys,
+  );
+  if (receiverTypeKey === undefined) return undefined;
+  return { name, candidate: { def, receiverType, receiverTypeKey, namespace } };
 }
 
 function buildTable(scopes: ScopeResolutionIndexes): ExtensionTable {
   const table = new Map<string, ExtensionCandidate[]>();
   const declaringScopes = owningScopes(scopes);
+  const typeKeys = workspaceTypeKeys(scopes);
   for (const def of scopes.defs.byId.values()) {
-    const entry = toCandidate(def, scopes, declaringScopes);
+    const entry = toCandidate(def, scopes, declaringScopes, typeKeys);
     if (entry === undefined) continue;
     const bucket = table.get(entry.name);
     if (bucket === undefined) table.set(entry.name, [entry.candidate]);
@@ -197,19 +248,25 @@ function visibleNamespaces(
   return undefined;
 }
 
-/** Node ids of the types the receiver converts to by an implicit reference
+/** Full names of the types the receiver converts to by an implicit reference
  *  conversion along its base-class chain (itself first), each mapped to the
- *  ids of ITS base classes so candidate `this` types can be compared.
+ *  full names of ITS base classes so candidate `this` types can be compared.
+ *  Keyed by full name, so any part of a partial class stands for the type.
  *  Implemented interfaces are not in `mroFor` for C# (they are IMPLEMENTS
  *  edges, not EXTENDS), so `this IFoo` extensions are not matched. */
-function supertypeIds(
-  defId: string,
+function supertypeKeys(
+  ownerDef: SymbolDefinition,
   scopes: ScopeResolutionIndexes,
 ): ReadonlyMap<string, ReadonlySet<string>> {
-  const ids = [defId, ...scopes.methodDispatch.mroFor(defId)];
+  const keys = [
+    ownerDef,
+    ...scopes.methodDispatch.mroFor(ownerDef.nodeId).map((id) => scopes.defs.get(id)),
+  ]
+    .map((def) => (def === undefined ? undefined : typeKey(def)))
+    .filter((key): key is string => key !== undefined);
   const result = new Map<string, ReadonlySet<string>>();
-  ids.forEach((id, index) => {
-    if (!result.has(id)) result.set(id, new Set(ids.slice(index + 1)));
+  keys.forEach((key, index) => {
+    if (!result.has(key)) result.set(key, new Set(keys.slice(index + 1).filter((k) => k !== key)));
   });
   return result;
 }
@@ -336,7 +393,7 @@ function applicableCandidates(
   const visible = visibleNamespaces(site.inScope, scopes);
   return candidates.filter(
     (candidate) =>
-      supertypes.has(candidate.receiverTypeId) &&
+      supertypes.has(candidate.receiverTypeKey) &&
       // A namespace is in scope only when the namespace-sibling hook says so.
       // Without that record only global-namespace extensions are accepted.
       (candidate.namespace === '' || visible?.has(candidate.namespace) === true) &&
@@ -373,13 +430,13 @@ function pickBetterConversion(
   applicable: readonly ExtensionCandidate[],
   supertypes: ReadonlyMap<string, ReadonlySet<string>>,
 ): ReceiverMemberResolution | undefined {
-  const types = [...new Set(applicable.map((candidate) => candidate.receiverTypeId))];
+  const types = [...new Set(applicable.map((candidate) => candidate.receiverTypeKey))];
   const mostSpecific = types.filter((type) =>
     types.every((other) => other === type || supertypes.get(type)?.has(other) === true),
   );
   const best =
     mostSpecific.length === 1
-      ? applicable.filter((candidate) => candidate.receiverTypeId === mostSpecific[0])
+      ? applicable.filter((candidate) => candidate.receiverTypeKey === mostSpecific[0])
       : applicable;
   const [only, ...rest] = best;
   if (only === undefined) return undefined;
@@ -413,7 +470,7 @@ export function resolveCsharpExtensionMember(
   if (hasApplicableInstanceMember(ownerDef, memberName, site, scopes, model)) {
     return undefined;
   }
-  const supertypes = supertypeIds(ownerDef.nodeId, scopes);
+  const supertypes = supertypeKeys(ownerDef, scopes);
   return pickBetterConversion(
     narrowByArgumentTypes(applicableCandidates(candidates, supertypes, site, scopes), site),
     supertypes,

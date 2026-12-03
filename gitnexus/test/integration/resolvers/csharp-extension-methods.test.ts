@@ -227,6 +227,64 @@ namespace Shop.Billing
     public class LegacyBilling
     {
         public bool OtherOrder(Order order) => order.IsLarge();
+        public string RetireLegacyOrder(Order order) => order.Retire();
+    }
+}
+`;
+
+// A partial class split across two files: both parts are one type, so an
+// extension on it applies whichever part the receiver binds to.
+const SHIPMENT_A = `namespace Shop.Models
+{
+    public partial class Shipment
+    {
+        public int Weight { get; set; }
+    }
+}
+`;
+
+const SHIPMENT_B = `namespace Shop.Models
+{
+    public partial class Shipment
+    {
+        public string Carrier { get; set; }
+    }
+}
+`;
+
+// \`this\` types spelled with a namespace. A qualified spelling names exactly
+// one type: \`this Shop.Legacy.Order\` must not match \`Shop.Models.Order\`
+// just because \`using Shop.Models;\` makes the simple name \`Order\` bind there.
+const QUALIFIED_EXT = `using Shop.Models;
+
+namespace Shop.Extensions
+{
+    public static class QualifiedExtensions
+    {
+        public static string Track(this Shop.Models.Shipment shipment) => "partial";
+        public static string Seal(this Shipment shipment) => "partial-simple";
+        public static string Ship(this Shop.Models.Order order) => "qualified";
+        public static string Mark(this global::Shop.Models.Order order) => "global";
+        // Partially qualified: \`Models.Order\` binds through the enclosing \`Shop\`.
+        public static string Note(this Models.Order order) => "relative";
+        public static string Retire(this Shop.Legacy.Order order) => "legacy";
+    }
+}
+`;
+
+const DISPATCH = `using Shop.Models;
+using Shop.Extensions;
+
+namespace Shop.App
+{
+    public class Dispatch
+    {
+        public string TrackShipment(Shipment shipment) => shipment.Track();
+        public string SealShipment(Shipment shipment) => shipment.Seal();
+        public string ShipOrder(Order order) => order.Ship();
+        public string MarkOrder(Order order) => order.Mark();
+        public string NoteOrder(Order order) => order.Note();
+        public string RetireModelOrder(Order order) => order.Retire();
     }
 }
 `;
@@ -241,6 +299,7 @@ interface Row {
 const ORDER_EXT = 'Extensions/OrderExtensions.cs';
 const OTHER_EXT = 'Other/MoreOrderExtensions.cs';
 const MODELS_FILE = 'Models/Models.cs';
+const QUALIFIED_FILE = 'Extensions/QualifiedExtensions.cs';
 
 const ROWS: readonly Row[] = [
   {
@@ -336,6 +395,39 @@ const ROWS: readonly Row[] = [
     member: 'Archive',
     targets: [`Method:${OTHER_EXT}:MoreOrderExtensions.Archive#1`],
   },
+  // Partial class: both parts are one receiver type.
+  {
+    source: 'TrackShipment',
+    member: 'Track',
+    targets: [`Method:${QUALIFIED_FILE}:QualifiedExtensions.Track#1`],
+  },
+  {
+    source: 'SealShipment',
+    member: 'Seal',
+    targets: [`Method:${QUALIFIED_FILE}:QualifiedExtensions.Seal#1`],
+  },
+  // Qualified \`this\` spellings name the type by namespace, not simple name.
+  {
+    source: 'ShipOrder',
+    member: 'Ship',
+    targets: [`Method:${QUALIFIED_FILE}:QualifiedExtensions.Ship#1`],
+  },
+  {
+    source: 'MarkOrder',
+    member: 'Mark',
+    targets: [`Method:${QUALIFIED_FILE}:QualifiedExtensions.Mark#1`],
+  },
+  {
+    source: 'NoteOrder',
+    member: 'Note',
+    targets: [`Method:${QUALIFIED_FILE}:QualifiedExtensions.Note#1`],
+  },
+  { source: 'RetireModelOrder', member: 'Retire', targets: [] },
+  {
+    source: 'RetireLegacyOrder',
+    member: 'Retire',
+    targets: [`Method:${QUALIFIED_FILE}:QualifiedExtensions.Retire#1`],
+  },
   {
     source: 'Enclosing',
     member: 'IsLarge',
@@ -356,6 +448,10 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(
       'GlobalCaller.cs': GLOBAL_CALLER,
       'Legacy/Order.cs': LEGACY,
       'Billing/LegacyBilling.cs': LEGACY_CALLER,
+      'Models/Shipment.cs': SHIPMENT_A,
+      'Models/Shipment.Tracking.cs': SHIPMENT_B,
+      [QUALIFIED_FILE]: QUALIFIED_EXT,
+      'App/Dispatch.cs': DISPATCH,
     });
 
     it.each(ROWS)('$member called from $source reaches $targets', ({ source, member, targets }) => {
