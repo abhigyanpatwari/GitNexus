@@ -882,3 +882,62 @@ it.each([
   },
   120_000,
 );
+
+// `python3.13 run.py` in each fixture. A bare `next` is builtins.next unless a
+// star import binds it. The index may only call it the builtin when every star
+// import resolves to indexed modules that cannot bind it. The doubted rows end
+// with `unknown` because the index cannot read the binding (or the module).
+it.each([
+  ['plain', true],
+  ['hidden', true],
+  ['binds', false],
+  ['via-star', false],
+  ['dynamic-all', false],
+  ['globals', false],
+  ['stdlib', false],
+  ['via-unindexed', false],
+] as const)(
+  'trusts a bare next only when no star import can bind it (%s)',
+  async (variant, trusted) => {
+    const repo = fileURLToPath(
+      new URL(`../fixtures/python-builtin-next-star-index/${variant}/`, import.meta.url),
+    );
+    const { graph } = await runPipelineFromRepo(repo, () => {}, {});
+    const edgesOf = (name: string) => {
+      const owner = graph.nodes.find((node) => node.properties.name === name);
+      if (!owner) throw new Error(`Missing ${name}`);
+      return graph.relationships.filter((edge) => edge.sourceId === owner.id);
+    };
+    const reasons = ['owner_Subject', 'owner_Bystander'].map((name) =>
+      edgesOf(name)
+        .filter((edge) => edge.reason.includes('ownership unknown'))
+        .map((edge) => edge.reason),
+    );
+    const unresolved =
+      'cleanup call site (ownership unknown): cleanup method may be replaced through an unresolved receiver';
+    expect(reasons).toEqual(
+      trusted
+        ? [
+            ['cleanup call site (ownership unknown): indexed code can replace the cleanup method'],
+            [],
+          ]
+        : [[unresolved], [unresolved]],
+    );
+    const owned = edgesOf('owner_Bystander').filter((edge) => edge.type === 'OWNS_RESOURCE');
+    expect(edgesOf('owner_Subject').filter((edge) => edge.type === 'OWNS_RESOURCE')).toEqual([]);
+    if (!trusted) {
+      expect(owned).toEqual([]);
+      return;
+    }
+    expect(owned.map((edge) => graph.getNode(edge.targetId)?.properties)).toEqual([
+      expect.objectContaining({ name: 'resource', filePath: 'dependencies.py' }),
+    ]);
+    const cleanup = graph.relationships.filter(
+      (edge) => edge.sourceId === owned[0].targetId && edge.type === 'CLEANUP_AT',
+    );
+    expect(cleanup.map((edge) => graph.getNode(edge.targetId)?.properties)).toEqual([
+      expect.objectContaining({ name: 'explicit close', filePath: 'dependencies.py' }),
+    ]);
+  },
+  120_000,
+);

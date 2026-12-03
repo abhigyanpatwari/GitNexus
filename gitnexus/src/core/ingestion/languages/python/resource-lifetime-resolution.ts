@@ -98,11 +98,16 @@ function cleanupMethodWrites(
 ) {
   const changed = new Map<string, Set<string>>();
   const unknownWrites = new Set<string>();
+  const workspace = new Map(files.map((file) => [file.filePath, file]));
   for (const file of files) {
     const writes = data(file)?.cleanupWrites;
     if (!writes) continue;
-    const found = cleanupWriteTargets(file, writes, indexes, (span) =>
-      targets.get(key(file.filePath, span)),
+    const found = cleanupWriteTargets(
+      file,
+      writes,
+      indexes,
+      (span) => targets.get(key(file.filePath, span)),
+      workspace,
     );
     for (const { method, receiver } of found) {
       const target = writeTarget(receiver);

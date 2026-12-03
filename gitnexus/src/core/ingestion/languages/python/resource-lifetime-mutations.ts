@@ -8,6 +8,7 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import { lookupBindingsAt, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { isPythonSubscriptWrite, pythonAttributeAccessKinds } from './attribute-references.js';
+import { readLiteralAll } from './expand-wildcards.js';
 import { pythonStringLiteral } from './string-literal.js';
 
 type Value =
@@ -19,6 +20,8 @@ type Value =
 type Name = Extract<Value, { kind: 'name' }>;
 const mutators = new Set(['setattr', 'delattr']);
 const nextBuiltin = new Set(['next']);
+/** Free calls that can bind a module-level name the index never sees assigned. */
+const namespaceWriters = new Set(['globals', 'locals', 'vars', 'exec', 'eval', 'setattr']);
 
 export interface CleanupWrites {
   writes: { method: string; receiver: Value; callee?: Name }[];
@@ -310,6 +313,7 @@ interface WriteContext {
   /** Lines of `from module import *`, which can rebind any name imported before them. */
   /** Where each star import starts; `;` can put one after an import on its line. */
   readonly starImports: readonly { line: number; col: number }[];
+  readonly workspace: ReadonlyMap<string, ParsedFile>;
   readonly targetAt: (range: Range) => SymbolDefinition | null | undefined;
 }
 
@@ -346,8 +350,8 @@ function builtinMutationImports(file: ParsedFile): Map<string, string> {
 }
 
 /** Whether a name no scope binds is one of `builtins`. Under `rebindable` a star
- * import doubts it: a module the index cannot resolve claims nothing yet can
- * bind the name, and functions run after every module statement. */
+ * import that may bind the name doubts it, and functions run after every module
+ * statement, so one anywhere in the file counts. */
 function unboundBuiltin(
   context: WriteContext,
   current: Name,
@@ -355,8 +359,76 @@ function unboundBuiltin(
   builtins: ReadonlySet<string>,
   rebindable: boolean,
 ): boolean {
-  if (rebindable && context.starImports.length > 0) return false;
+  if (rebindable && starImportsMayBind(context, context.file, current.name)) return false;
   return !member && builtins.has(current.name);
+}
+
+/** Statement start of an import, which pairs a parsed star import with its edges. */
+const statementKey = ({ startLine, startCol }: Range) => `${startLine}:${startCol}`;
+
+/** Whether `module` may bind `name` for a `from module import *`, judged from
+ * the indexed module alone. Anything the index cannot read counts as binding it:
+ * a namespace-writing call, or a star import it cannot trace. */
+function moduleMayExport(
+  context: WriteContext,
+  module: ParsedFile,
+  name: string,
+  seen: Set<string>,
+): boolean {
+  if (seen.has(module.filePath)) return false;
+  seen.add(module.filePath);
+  if (
+    module.referenceSites.some(
+      (site) => site.kind === 'call' && site.callForm === 'free' && namespaceWriters.has(site.name),
+    )
+  )
+    return true;
+  const listed = readLiteralAll(module);
+  if (listed) return listed.has(name);
+  // A computed `__all__` leaves no literal, so a module that binds the name is doubted.
+  const scope = module.scopes.find((s) => s.id === module.moduleScope);
+  return scope?.bindings.has(name) || starImportsMayBind(context, module, name, undefined, seen);
+}
+
+/** Whether a star import of `file` (after `after`, when given) may bind `name`.
+ * A star import the index did not resolve to an indexed module may bind it. */
+function starImportsMayBind(
+  context: WriteContext,
+  file: ParsedFile,
+  name: string,
+  after?: Range,
+  seen = new Set<string>(),
+): boolean {
+  const stars = file.parsedImports.filter(
+    (imp) =>
+      imp.kind === 'wildcard' &&
+      imp.targetRaw !== 'builtins' &&
+      (!after || !imp.atRange || positionAfter(imp.atRange, after)),
+  );
+  if (stars.length === 0) return false;
+  const targets = new Map<string, string[]>();
+  context.indexes.imports.forEachTarget(file.moduleScope, (targetFile, via) => {
+    if (via.kind !== 'wildcard-expanded' || !via.atRange) return;
+    const key = statementKey(via.atRange);
+    targets.set(key, [...(targets.get(key) ?? []), targetFile]);
+  });
+  return stars.some((imp) => {
+    const files = imp.atRange && targets.get(statementKey(imp.atRange));
+    return (
+      !files ||
+      files.some((path) => {
+        const module = context.workspace.get(path);
+        return !module || moduleMayExport(context, module, name, seen);
+      })
+    );
+  });
+}
+
+/** Whether `range` starts after `anchor`; `;` can put both on one line. */
+function positionAfter(range: Range, { startLine, startCol }: Range): boolean {
+  return (
+    range.startLine > startLine || (range.startLine === startLine && range.startCol > startCol)
+  );
 }
 
 /** Whether a star import starts after `range`; `;` can put one on the same line. */
@@ -423,8 +495,10 @@ function builtinStep(
   if (selected.kind === 'import') {
     // Lexical lookup keeps the explicit import; CPython binds the later star import's name.
     if (
-      starImportAfter(context, selected.range) &&
-      (rebindable || starImportRebinds(context, claim.scope, current, selected.range))
+      rebindable
+        ? starImportsMayBind(context, context.file, current.name, selected.range)
+        : starImportAfter(context, selected.range) &&
+          starImportRebinds(context, claim.scope, current, selected.range)
     )
       return false;
     return importedBuiltin(context, current, member, builtins, key);
@@ -535,6 +609,7 @@ export function cleanupWriteTargets(
   writes: CleanupWrites,
   indexes: ScopeResolutionIndexes,
   targetAt: (range: Range) => SymbolDefinition | null | undefined,
+  workspace: ReadonlyMap<string, ParsedFile> = new Map(),
 ) {
   const context: WriteContext = {
     file,
@@ -554,6 +629,7 @@ export function cleanupWriteTargets(
           ]
         : [],
     ),
+    workspace,
     targetAt,
   };
   return writes.writes
