@@ -36,15 +36,21 @@ const serverIdentity = (serverUrl: string): string => {
 };
 
 /**
- * The key a conversation is saved under: the server it came from plus the
- * repo's identity on that server (its path, or its name when the server
- * reports no path). Two servers can each report a repo at the same path, so
- * the repo alone is not enough: one server's code excerpts would show up in,
- * and be replayed to the agent of, the other's chat. Empty when either part
- * is missing, which loads and saves nothing.
+ * The key a conversation is saved under: the server it came from, the repo's
+ * identity on that server (its path, or its name when the server reports no
+ * path) and the branch its index was built from (`BackendRepo.branch`, absent
+ * on legacy and non-git entries). Each part keeps apart transcripts that would
+ * otherwise share a key, so that one index's code excerpts never show up in,
+ * or get replayed to the agent of, another's chat:
+ * - two servers can each report a repo at the same path;
+ * - since #3199 a branch-pinned analyze registers its own entry for the same
+ *   path, and only `branch` tells those entries apart.
+ * Empty when the server or repo is missing, which loads and saves nothing.
  */
-export const chatHistoryKey = (serverUrl: string, repoIdentity: string): string =>
-  serverUrl && repoIdentity ? JSON.stringify([serverIdentity(serverUrl), repoIdentity]) : '';
+export const chatHistoryKey = (serverUrl: string, repoIdentity: string, branch?: string): string =>
+  serverUrl && repoIdentity
+    ? JSON.stringify([serverIdentity(serverUrl), repoIdentity, branch ?? ''])
+    : '';
 
 const getStorage = (): Storage | null => {
   try {

@@ -139,9 +139,10 @@ const AppContent = () => {
       const repoIdentity = repoPath || projectName;
       setProjectName(projectName);
       setCurrentRepo(repoIdentity);
-      // Bring back this repo's conversation after a reload (#432), keyed by
-      // the server connectToServer just loaded it from as well as the repo.
-      restoreChatHistory(getBackendUrl(), repoIdentity);
+      // Bring back this index's conversation after a reload (#432), keyed by
+      // the server connectToServer just loaded it from, the repo, and the
+      // branch that tells apart two indexes of one repo path (#3199).
+      restoreChatHistory(getBackendUrl(), repoIdentity, result.repoInfo.branch);
 
       // Build KnowledgeGraph from server data for visualization. In chat-only
       // mode the graph download was skipped, so the shared builder keeps an

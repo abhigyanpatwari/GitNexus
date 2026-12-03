@@ -217,6 +217,13 @@ describe('chatHistoryKey', () => {
     );
   });
 
+  it('gives two branch indexes of one repo path different keys', () => {
+    const server = 'http://localhost:4747';
+    expect(chatHistoryKey(server, REPO, 'main')).not.toBe(chatHistoryKey(server, REPO, 'release'));
+    // A legacy entry with no branch is a third, separate index.
+    expect(chatHistoryKey(server, REPO)).not.toBe(chatHistoryKey(server, REPO, 'main'));
+  });
+
   it('gives one server spelled differently the same key', () => {
     const key = chatHistoryKey('http://localhost:4747', REPO);
     expect(chatHistoryKey('HTTP://LocalHost:4747/', REPO)).toBe(key);

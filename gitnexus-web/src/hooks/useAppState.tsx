@@ -241,12 +241,13 @@ interface AppState {
   stopChatResponse: () => void;
   clearChat: () => void;
   /**
-   * Show the history saved this session for `repoIdentity` (the repo's path,
-   * or its name when the server reports no path) on the server at
-   * `serverUrl`, and save the chat under that server and repo from now on
-   * (#432).
+   * Show the history saved this session for one index: `repoIdentity` (the
+   * repo's path, or its name when the server reports no path) at `branch`
+   * (the connected entry's `BackendRepo.branch`) on the server at
+   * `serverUrl`, and save the chat under that index from now on (#432). The
+   * conversation being left is stopped and saved under its own key first.
    */
-  restoreChatHistory: (serverUrl: string, repoIdentity: string) => void;
+  restoreChatHistory: (serverUrl: string, repoIdentity: string, branch?: string) => void;
 
   // Code References Panel
   codeReferences: CodeReference[];
@@ -262,6 +263,33 @@ interface AppState {
 }
 
 const AppStateContext = createContext<AppState | null>(null);
+
+const markToolCallStopped = (tc: ToolCallInfo, stoppedLabel: string): ToolCallInfo =>
+  tc.status === 'running' || tc.status === 'pending'
+    ? { ...tc, status: 'stopped', result: stoppedLabel }
+    : tc;
+
+/**
+ * `messages` with the tool calls the latest reply still has running or pending
+ * marked stopped. Used by Stop, and for the copy of a conversation saved while
+ * its reply streams: a reload never resumes that reply, so a restored tool
+ * call must not show as running forever.
+ */
+const markReplyStopped = (messages: ChatMessage[], stoppedLabel: string): ChatMessage[] => {
+  const lastAssistantIdx = messages.findLastIndex((m) => m.role === 'assistant');
+  if (lastAssistantIdx === -1) return messages;
+  const message = messages[lastAssistantIdx];
+  const updated: ChatMessage = {
+    ...message,
+    toolCalls: message.toolCalls?.map((tc) => markToolCallStopped(tc, stoppedLabel)),
+    steps: message.steps?.map((step) =>
+      step.type === 'tool_call' && step.toolCall
+        ? { ...step, toolCall: markToolCallStopped(step.toolCall, stoppedLabel) }
+        : step,
+    ),
+  };
+  return messages.map((m, i) => (i === lastAssistantIdx ? updated : m));
+};
 
 export const AppStateProvider = ({ children }: { children: ReactNode }) => (
   <GraphStateProvider>
@@ -413,6 +441,16 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
   // sets it, in the same update as the messages, so the save effect below
   // never writes one repo's messages under another repo's (or server's) key.
   const [chatStorageKey, setChatStorageKey] = useState<string | null>(null);
+  // The last rendered key and its messages, for the saves that happen outside
+  // a render: leaving a conversation (restoreChatHistory) and leaving the page.
+  // One object, so a key is never paired with another conversation's messages.
+  const chatSnapshotRef = useRef<{ key: string | null; messages: ChatMessage[] }>({
+    key: null,
+    messages: [],
+  });
+  useEffect(() => {
+    chatSnapshotRef.current = { key: chatStorageKey, messages: chatMessages };
+  }, [chatStorageKey, chatMessages]);
   const [isChatLoading, setIsChatLoading] = useState(false);
   const [currentToolCalls, setCurrentToolCalls] = useState<ToolCallInfo[]>([]);
 
@@ -1227,34 +1265,8 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     chatAbortRef.current = null;
 
     const stoppedLabel = i18n.t('chat:stopped');
-    const markStoppedToolCall = (tc: ToolCallInfo): ToolCallInfo =>
-      tc.status === 'running' || tc.status === 'pending'
-        ? { ...tc, status: 'stopped', result: stoppedLabel }
-        : tc;
-
-    setCurrentToolCalls((prev) => prev.map(markStoppedToolCall));
-
-    setChatMessages((prev) => {
-      const lastAssistantIdx = [...prev]
-        .map((m, i) => (m.role === 'assistant' ? i : -1))
-        .filter((i) => i >= 0)
-        .pop();
-      if (lastAssistantIdx === undefined) return prev;
-
-      const message = prev[lastAssistantIdx];
-
-      const updated: ChatMessage = {
-        ...message,
-        toolCalls: message.toolCalls?.map(markStoppedToolCall),
-        steps: message.steps?.map((step) =>
-          step.type === 'tool_call' && step.toolCall
-            ? { ...step, toolCall: markStoppedToolCall(step.toolCall) }
-            : step,
-        ),
-      };
-      return prev.map((m, i) => (i === lastAssistantIdx ? updated : m));
-    });
-
+    setCurrentToolCalls((prev) => prev.map((tc) => markToolCallStopped(tc, stoppedLabel)));
+    setChatMessages((prev) => markReplyStopped(prev, stoppedLabel));
     setIsChatLoading(false);
   }, []);
 
@@ -1268,33 +1280,78 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     setIsChatLoading(false);
   }, []);
 
-  const restoreChatHistory = useCallback((serverUrl: string, repoIdentity: string) => {
-    // Stop a reply still streaming for the previous repo; otherwise it keeps
-    // appending to this repo's conversation and gets saved under its key.
-    // As with Stop, the reply's own `finally` returns the chat to idle, so a
-    // message sent right after the switch can't be reset by that cleanup.
-    if (chatStateRef.current === 'streaming') {
-      chatStateRef.current = 'aborting';
-      chatAbortRef.current?.abort();
-      chatAbortRef.current = null;
-    }
-    const key = chatHistoryKey(serverUrl, repoIdentity);
-    setChatStorageKey(key);
-    setChatMessages(loadChatHistory(key));
+  // The current conversation as it stands, saved under its own key, with a
+  // reply still streaming saved as stopped. For leaving a conversation while
+  // a reply streams: the save effects below would otherwise only write it
+  // once that reply settles, under whatever key is current by then.
+  const saveStreamingChat = useCallback(() => {
+    if (chatStateRef.current !== 'streaming') return;
+    const { key, messages } = chatSnapshotRef.current;
+    if (key) saveChatHistory(key, markReplyStopped(messages, i18n.t('chat:stopped')));
   }, []);
 
-  // Save the conversation once each turn settles. Skipped while a reply
-  // streams, so a long answer is written once rather than on every token.
-  // Clearing the chat saves an empty list, which removes the stored copy.
+  // Leaving the current conversation (a repo switch or a new connect) while a
+  // reply streams: save its partial turn under its own key, then stop the
+  // reply, or its late chunks land in whatever is shown next (messages, code
+  // references, highlights). As with Stop, the reply's own `finally` returns
+  // the chat to idle, so a message sent right after can't be reset by it.
+  const leaveStreamingChat = useCallback(() => {
+    if (chatStateRef.current !== 'streaming') return;
+    saveStreamingChat();
+    stopChatResponse();
+  }, [saveStreamingChat, stopChatResponse]);
+
+  const restoreChatHistory = useCallback(
+    (serverUrl: string, repoIdentity: string, branch?: string) => {
+      leaveStreamingChat();
+      const key = chatHistoryKey(serverUrl, repoIdentity, branch);
+      setChatStorageKey(key);
+      setChatMessages(loadChatHistory(key));
+    },
+    [leaveStreamingChat],
+  );
+
+  // Save the conversation once each turn settles, so a long answer is
+  // written once rather than on every token. Clearing the chat saves an
+  // empty list, which removes the stored copy.
   useEffect(() => {
     if (!chatStorageKey || isChatLoading) return;
     saveChatHistory(chatStorageKey, chatMessages);
   }, [chatStorageKey, chatMessages, isChatLoading]);
 
+  // While a reply streams, also save each time a message is added: the
+  // question as soon as it is sent, then the reply as it starts. This is what
+  // a reload mid-reply restores; the page-leave save below adds the reply's
+  // latest text when the browser gives it the chance.
+  const chatMessageCount = chatMessages.length;
+  useEffect(() => {
+    if (!chatStorageKey || !isChatLoading) return;
+    saveChatHistory(
+      chatStorageKey,
+      markReplyStopped(chatSnapshotRef.current.messages, i18n.t('chat:stopped')),
+    );
+  }, [chatStorageKey, chatMessageCount, isChatLoading]);
+
+  // A reload or tab close in the middle of a reply: save what it has so far.
+  useEffect(() => {
+    window.addEventListener('pagehide', saveStreamingChat);
+    window.addEventListener('beforeunload', saveStreamingChat);
+    return () => {
+      window.removeEventListener('pagehide', saveStreamingChat);
+      window.removeEventListener('beforeunload', saveStreamingChat);
+    };
+  }, [saveStreamingChat]);
+
   // Switch to a different repo on the connected server
   const switchRepo = useCallback(
     async (repoName: string) => {
       if (!serverBaseUrl) return;
+
+      // Stop the old repo's reply (saving what it has so far) before anything
+      // else: the connect below can take a while (hold queue), and until the
+      // reply is aborted its late chunks would add citations and highlights
+      // again after they are cleared just below.
+      leaveStreamingChat();
 
       setProgress({
         phase: 'extracting',
@@ -1430,10 +1487,12 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       // a reload after a switch finds the same history (#432).
       agentRef.current = null;
       setIsAgentReady(false);
-      // getBackendUrl() is the server connectToServer just loaded it from.
+      // getBackendUrl() is the server connectToServer just loaded it from, and
+      // `branch` tells apart two indexes of one repo path (#3199).
       restoreChatHistory(
         getBackendUrl(),
         (connectedRepo?.repoPath ?? connectedRepo?.path) || pNameStr,
+        connectedRepo?.branch,
       );
 
       // Re-initialize agent with the new repo's graph context
@@ -1473,6 +1532,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       setCodeReferences,
       setCodePanelOpen,
       setCodeReferenceFocus,
+      leaveStreamingChat,
       restoreChatHistory,
       setCurrentRepo,
     ],

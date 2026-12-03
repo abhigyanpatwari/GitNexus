@@ -1,9 +1,10 @@
-import { beforeEach, describe, expect, it, vi } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { act, renderHook, waitFor } from '@testing-library/react';
 import { AppStateProvider, useAppState } from '../../src/hooks/useAppState';
 import {
   CHAT_HISTORY_STORAGE_PREFIX,
   chatHistoryKey,
+  loadChatHistory,
   saveChatHistory,
 } from '../../src/core/llm/chat-history-store';
 import { getActiveProviderConfig } from '../../src/core/llm/settings-service';
@@ -11,26 +12,57 @@ import type { CodebaseContext } from '../../src/core/llm/context-builder';
 import type { ChatMessage } from '../../src/core/llm/types';
 import type { KnowledgeGraph } from '../../src/core/graph/types';
 
-// A stream the test drives: one chunk, then it waits for `release()`. After
-// release it yields `cancelled` if aborted, unless `chunkAfterAbort` asks it
-// to emit one more chunk first (a frame already in flight at abort time).
+// A stream the test drives: optionally a running tool call, then one chunk,
+// then it waits to be released. After release it yields `cancelled` if
+// aborted, unless `chunkAfterAbort` asks it to emit one more chunk first (a
+// frame already in flight at abort time). `waiting` is the release handle of
+// the stream that is waiting now, and null once it has been released, so a
+// test can wait for the next stream's own handle instead of calling a stale
+// one. Each stream records the history it was given.
 const stream = vi.hoisted(() => ({
-  release: () => {},
+  waiting: null as (() => void) | null,
   chunkAfterAbort: false,
+  toolCallFirst: false,
+  moreBeforeWait: false,
+  histories: [] as unknown[][],
 }));
 
 const nextFrame = () => new Promise<void>((resolve) => requestAnimationFrame(() => resolve()));
+
+// The release handle of the stream waiting now, once that stream has
+// installed it; taking it clears it, so the next call waits for a new stream.
+const nextRelease = async (): Promise<() => void> => {
+  const release = await waitFor(() => {
+    expect(stream.waiting).not.toBeNull();
+    return stream.waiting as () => void;
+  });
+  stream.waiting = null;
+  return release;
+};
 
 vi.mock('../../src/core/llm/agent', () => ({
   createGraphRAGAgent: vi.fn(() => ({})),
   streamAgentResponse: vi.fn(async function* (
     _agent: unknown,
-    _history: unknown,
+    history: unknown[],
     options?: { signal?: AbortSignal },
   ) {
+    stream.histories.push(history);
+    if (stream.toolCallFirst) {
+      yield {
+        type: 'tool_call',
+        toolCall: { id: 'tc-1', name: 'search', args: {}, status: 'running' },
+      };
+    }
     yield { type: 'content', content: 'answer for a' };
+    if (stream.moreBeforeWait) {
+      // Arrives after the reply is already showing, so no message is added.
+      await nextFrame();
+      await nextFrame();
+      yield { type: 'content', content: ' and more' };
+    }
     await new Promise<void>((resolve) => {
-      stream.release = resolve;
+      stream.waiting = resolve;
     });
     if (options?.signal?.aborted && !stream.chunkAfterAbort) {
       yield { type: 'cancelled' };
@@ -88,10 +120,13 @@ const turn = (question: string, answer: string, at: number): ChatMessage[] => [
   { id: `a-${at}`, role: 'assistant', content: answer, timestamp: at + 1 },
 ];
 
-const storedFor = (repo: string, server = SERVER) =>
-  sessionStorage.getItem(`${CHAT_HISTORY_STORAGE_PREFIX}${chatHistoryKey(server, repo)}`);
+const storedFor = (repo: string, server = SERVER, branch?: string) =>
+  sessionStorage.getItem(`${CHAT_HISTORY_STORAGE_PREFIX}${chatHistoryKey(server, repo, branch)}`);
 const save = (repo: string, messages: ChatMessage[], server = SERVER) =>
   saveChatHistory(chatHistoryKey(server, repo), messages);
+const storedContents = (repo: string, branch?: string) =>
+  loadChatHistory(chatHistoryKey(SERVER, repo, branch)).map((m) => m.content);
+const contentsOf = (messages: readonly ChatMessage[]) => messages.map((m) => m.content);
 
 const renderAppState = () => renderHook(() => useAppState(), { wrapper: AppStateProvider });
 
@@ -170,16 +205,92 @@ describe('chat history persistence (#432)', () => {
   });
 });
 
-describe('switching repos while a reply streams (#432 review)', () => {
+const useStreamingAgent = () => {
   beforeEach(() => {
     sessionStorage.clear();
+    stream.waiting = null;
     stream.chunkAfterAbort = false;
+    stream.toolCallFirst = false;
+    stream.moreBeforeWait = false;
+    stream.histories = [];
     vi.mocked(getActiveProviderConfig).mockReturnValue({
       provider: 'openai',
       model: 'gpt-4o',
       apiKey: 'test-key',
     });
   });
+  afterEach(() => {
+    vi.unstubAllGlobals();
+    // switchRepo writes the selected repo into the URL.
+    window.history.replaceState(null, '', '/');
+  });
+};
+
+type AppStateHook = ReturnType<typeof renderAppState>;
+
+// Connect the hook to repo A on SERVER with a ready agent.
+const startInRepoA = async (hook: AppStateHook) => {
+  act(() => hook.result.current.setGraph(graphWithLateFile));
+  act(() => hook.result.current.restoreChatHistory(SERVER, REPO_A));
+  await act(async () => {
+    await hook.result.current.initializeAgent('app', { repo: REPO_A });
+  });
+};
+
+// Send a message and wait until the start of its reply is showing. Returns
+// the send in an object: returned bare, the async function would wait for it.
+const sendUntilReplyShows = async (
+  hook: AppStateHook,
+  text: string,
+): Promise<{ sending: Promise<void> }> => {
+  let sending: Promise<void> = Promise.resolve();
+  act(() => {
+    sending = hook.result.current.sendChatMessage(text);
+  });
+  await waitFor(() =>
+    expect(contentsOf(hook.result.current.chatMessages)).toContain('answer for a'),
+  );
+  return { sending };
+};
+
+// Let the waiting reply finish.
+const finishReply = async (sending: Promise<void>) => {
+  const release = await nextRelease();
+  await act(async () => {
+    release();
+    await sending;
+    await nextFrame();
+  });
+};
+
+// A server that answers /api/repo with `repoInfo()` once `gate` resolves.
+// The stats put the repo past the graph threshold, so switchRepo connects in
+// chat-only mode without a graph download.
+const stubServer = (repoInfo: () => Record<string, unknown>, gate?: Promise<void>) => {
+  const json = (body: unknown) =>
+    new Response(JSON.stringify(body), {
+      status: 200,
+      headers: { 'Content-Type': 'application/json' },
+    });
+  vi.stubGlobal(
+    'fetch',
+    vi.fn(async (url: string) => {
+      if (url.includes('/api/repo')) {
+        await gate;
+        return json({
+          name: 'app',
+          indexedAt: '2026-11-01T00:00:00Z',
+          stats: { nodes: 300_000, edges: 600_000 },
+          ...repoInfo(),
+        });
+      }
+      return json({});
+    }),
+  );
+};
+
+describe('switching repos while a reply streams (#432 review)', () => {
+  useStreamingAgent();
 
   // Start a reply in repo A, wait until it shows, then switch to repo B.
   const switchMidReply = async () => {
@@ -203,11 +314,7 @@ describe('switching repos while a reply streams (#432 review)', () => {
     );
 
     act(() => hook.result.current.restoreChatHistory(SERVER, REPO_B));
-    await act(async () => {
-      stream.release();
-      await sending;
-      await nextFrame();
-    });
+    await finishReply(sending);
 
     return { ...hook, historyB, savedB };
   };
@@ -218,6 +325,25 @@ describe('switching repos while a reply streams (#432 review)', () => {
     expect(result.current.chatMessages).toEqual(historyB);
     expect(storedFor(REPO_B)).toBe(savedB);
     expect(result.current.isChatLoading).toBe(false);
+    // The turn that was in progress is kept, under repo A's own key.
+    expect(storedContents(REPO_A)).toEqual(['question for a', 'answer for a']);
+  });
+
+  it('saves the reply so far under the repo being left', async () => {
+    stream.moreBeforeWait = true;
+    const hook = renderAppState();
+    await startInRepoA(hook);
+    const { sending } = await sendUntilReplyShows(hook, 'question for a');
+    await waitFor(() =>
+      expect(contentsOf(hook.result.current.chatMessages)).toContain('answer for a and more'),
+    );
+
+    act(() => hook.result.current.restoreChatHistory(SERVER, REPO_B));
+    await finishReply(sending);
+
+    // Text that arrived after the last message was added is kept too.
+    expect(storedContents(REPO_A)).toEqual(['question for a', 'answer for a and more']);
+    expect(hook.result.current.chatMessages).toEqual([]);
   });
 
   it('ignores a chunk of the old reply that arrives after the abort', async () => {
@@ -248,10 +374,7 @@ describe('switching repos while a reply streams (#432 review)', () => {
     await waitFor(() =>
       expect(result.current.chatMessages.map((m) => m.content)).toContain('answer for a'),
     );
-    await act(async () => {
-      stream.release();
-      await sending;
-    });
+    await finishReply(sending);
 
     expect(result.current.codeReferences.map((r) => r.filePath)).toEqual(['src/late.ts']);
   });
@@ -267,9 +390,132 @@ describe('switching repos while a reply streams (#432 review)', () => {
     await waitFor(() =>
       expect(result.current.chatMessages.map((m) => m.content)).toContain('follow-up for b'),
     );
-    await act(async () => {
-      stream.release();
-      await sending;
+    // Waits for the follow-up's own stream: the switched-away reply's handle
+    // was already taken, so it can't be released here by mistake.
+    await finishReply(sending);
+
+    expect(result.current.isChatLoading).toBe(false);
+    expect(stream.histories).toHaveLength(2);
+  });
+
+  it('switchRepo aborts the reply before connecting, so nothing of it lands meanwhile', async () => {
+    const historyB = turn('question for b', 'answer for b', 10);
+    save(REPO_B, historyB);
+    let finishConnect: () => void = () => {};
+    const connecting = new Promise<void>((resolve) => {
+      finishConnect = resolve;
     });
+    stubServer(() => ({ path: REPO_B, repoPath: REPO_B }), connecting);
+
+    const hook = renderAppState();
+    act(() => hook.result.current.setServerBaseUrl(SERVER));
+    await startInRepoA(hook);
+    const { sending } = await sendUntilReplyShows(hook, 'question for a');
+
+    let switching: Promise<void> = Promise.resolve();
+    act(() => {
+      switching = hook.result.current.switchRepo(REPO_B);
+    });
+    // The old reply's next chunk, which cites a file, arrives while the
+    // connect to B is still pending.
+    await finishReply(sending);
+
+    expect(hook.result.current.codeReferences).toEqual([]);
+    expect(hook.result.current.isCodePanelOpen).toBe(false);
+
+    await act(async () => {
+      finishConnect();
+      await switching;
+    });
+
+    expect(hook.result.current.chatMessages).toEqual(historyB);
+    expect(hook.result.current.codeReferences).toEqual([]);
+    expect(storedContents(REPO_A)).toEqual(['question for a', 'answer for a']);
+  });
+});
+
+describe('a reply in progress when the page goes away (#432 review)', () => {
+  useStreamingAgent();
+
+  it('has saved the question and the reply’s start as they appeared', async () => {
+    const hook = renderAppState();
+    await startInRepoA(hook);
+    const { sending } = await sendUntilReplyShows(hook, 'question for a');
+
+    // A reload with no chance to run page-leave handlers.
+    hook.unmount();
+    const reloaded = renderAppState();
+    act(() => reloaded.result.current.restoreChatHistory(SERVER, REPO_A));
+
+    expect(contentsOf(reloaded.result.current.chatMessages)).toEqual([
+      'question for a',
+      'answer for a',
+    ]);
+    await finishReply(sending);
+  });
+
+  it('saves the reply so far, with running tool calls stopped, on pagehide', async () => {
+    stream.toolCallFirst = true;
+    stream.moreBeforeWait = true;
+    const hook = renderAppState();
+    await startInRepoA(hook);
+    const { sending } = await sendUntilReplyShows(hook, 'question for a');
+    await waitFor(() =>
+      expect(contentsOf(hook.result.current.chatMessages)).toContain('answer for a and more'),
+    );
+    // No message was added for the latest text, so only leaving saves it.
+    expect(storedContents(REPO_A)).toEqual(['question for a', 'answer for a']);
+
+    act(() => {
+      window.dispatchEvent(new Event('pagehide'));
+    });
+    hook.unmount();
+
+    const reloaded = renderAppState();
+    act(() => reloaded.result.current.restoreChatHistory(SERVER, REPO_A));
+    const [, reply] = reloaded.result.current.chatMessages;
+    expect(reply.content).toBe('answer for a and more');
+    // The reply won't resume after the reload, so it can't show as running.
+    expect(reply.toolCalls?.map((tc) => tc.status)).toEqual(['stopped']);
+    expect(reply.steps?.find((step) => step.type === 'tool_call')?.toolCall?.status).toBe(
+      'stopped',
+    );
+    await finishReply(sending);
+  });
+});
+
+describe('two indexes of one repo path (#3199)', () => {
+  useStreamingAgent();
+
+  it('keeps each branch’s transcript apart and never replays one to the other', async () => {
+    let branch = 'main';
+    stubServer(() => ({ path: REPO_A, repoPath: REPO_A, branch }));
+    const hook = renderAppState();
+    act(() => hook.result.current.setServerBaseUrl(SERVER));
+    act(() => hook.result.current.setGraph(graphWithLateFile));
+
+    await act(async () => {
+      await hook.result.current.switchRepo(REPO_A);
+    });
+    await finishReply((await sendUntilReplyShows(hook, 'question on main')).sending);
+    expect(storedContents(REPO_A, 'main')).toContain('question on main');
+
+    branch = 'release';
+    await act(async () => {
+      await hook.result.current.switchRepo(REPO_A);
+    });
+    expect(hook.result.current.chatMessages).toEqual([]);
+
+    await finishReply((await sendUntilReplyShows(hook, 'question on release')).sending);
+    const replayed = (stream.histories.at(-1) ?? []) as { content: string }[];
+    expect(replayed.map((m) => m.content)).toEqual(['question on release']);
+    expect(storedContents(REPO_A, 'release')).not.toContain('question on main');
+
+    branch = 'main';
+    await act(async () => {
+      await hook.result.current.switchRepo(REPO_A);
+    });
+    expect(contentsOf(hook.result.current.chatMessages)).toContain('question on main');
+    expect(contentsOf(hook.result.current.chatMessages)).not.toContain('question on release');
   });
 });
