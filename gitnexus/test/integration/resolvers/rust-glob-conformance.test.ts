@@ -190,6 +190,79 @@ pub fn outside() -> &'static str { pick() }
   'src/visible.rs': `pub fn pick() -> &'static str { "visible::pick" }
 `,
 };
+const G7: Files = {
+  'Cargo.toml': `[package]
+name = "g7"
+version = "0.1.0"
+edition = "2021"
+`,
+  'src/both.rs': `pub mod gear;
+pub mod kid;
+pub fn gear() -> &'static str { "both::gear" }
+pub fn via_self() -> String {
+    use self::gear;
+    let f = gear();
+    let m = gear::cog();
+    format!("{} {}", f, m)
+}
+`,
+  'src/both/gear.rs': `pub fn cog() -> &'static str { "both::gear::cog" }
+`,
+  'src/both/kid.rs': `use super::gear;
+pub fn via_super() -> String {
+    let f = gear();
+    let m = gear::cog();
+    format!("{} {}", f, m)
+}
+`,
+  'src/decoy.rs': `pub fn gear() -> &'static str { "decoy::gear" }
+pub fn cog() -> &'static str { "decoy::cog" }
+`,
+  'src/main.rs': `mod both;
+mod decoy;
+fn main() {
+    println!("{}", both::kid::via_super());
+    println!("{}", both::via_self());
+    println!("{} {}", decoy::gear(), decoy::cog());
+}
+`,
+};
+const G7B: Files = {
+  'Cargo.toml': `[package]
+name = "g7b"
+version = "0.1.0"
+edition = "2021"
+`,
+  'src/both/gear.rs': `pub fn cog() -> &'static str { "both::gear::cog" }
+`,
+  'src/both/kid/mod.rs': `use super::gear;
+pub fn via_super() -> String {
+    let f = gear();
+    let m = gear::cog();
+    format!("{} {}", f, m)
+}
+`,
+  'src/both/mod.rs': `pub mod gear;
+pub mod kid;
+pub fn gear() -> &'static str { "both::gear" }
+pub fn via_self() -> String {
+    use self::gear;
+    let f = gear();
+    let m = gear::cog();
+    format!("{} {}", f, m)
+}
+`,
+  'src/decoy.rs': `pub fn gear() -> &'static str { "decoy::gear" }
+pub fn cog() -> &'static str { "decoy::cog" }
+`,
+  'src/main.rs': `mod both;
+mod decoy;
+fn main() {
+    let r = [both::kid::via_super(), both::via_self(), decoy::gear().to_string(), decoy::cog().to_string()];
+    println!("{:?}", r);
+}
+`,
+};
 const G8: Files = {
   'Cargo.toml': `[package]
 name = "g8"
@@ -360,6 +433,26 @@ describe.each(MODES)('Rust 2015 pub(in path) visibility (#4391) %s', (_label, wi
     ['outside', 'src/outside.rs:outside -> src/visible.rs:pick'],
   ])('%s binds what rustc binds', (source, row) => {
     expect(callsFrom(result(), source)).toEqual([row]);
+  });
+});
+
+// B3/C1: `use super::gear` and `use self::gear` bind the module and the fn of
+// that name alike. rustc: both print "both::gear both::gear::cog".
+describe.each(MODES)('Rust self/super homonym import (#4391) %s', (_label, withCargo) => {
+  const layouts = {
+    'a.rs': useFixture('rust-super-homonym', inMode(G7, withCargo)),
+    'mod.rs': useFixture('rust-super-homonym-mod', inMode(G7B, withCargo)),
+  };
+
+  it.each([
+    ['a.rs', 'via_super', 'src/both/kid.rs', 'src/both.rs'],
+    ['a.rs', 'via_self', 'src/both.rs', 'src/both.rs'],
+    ['mod.rs', 'via_super', 'src/both/kid/mod.rs', 'src/both/mod.rs'],
+    ['mod.rs', 'via_self', 'src/both/mod.rs', 'src/both/mod.rs'],
+  ] as const)('%s layout: %s binds both namespaces', (layout, source, from, parent) => {
+    expect(callsFrom(layouts[layout](), source)).toEqual(
+      [`${from}:${source} -> src/both/gear.rs:cog`, `${from}:${source} -> ${parent}:gear`].sort(),
+    );
   });
 });
 

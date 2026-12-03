@@ -623,11 +623,51 @@ function fileLayoutGlobTarget(
   const start: LayoutModule =
     head === 'crate'
       ? { file: firstExisting(crateRoot, allFilePaths), dir: srcRoot }
-      : { file: from, dir: childModuleDir(from, isLayoutCrateRoot(from, workspace, allFilePaths)) };
+      : layoutModuleOf(from, workspace, allFilePaths);
   const inline =
     head === 'crate' ? '' : workspace.moduleOf(imported.declaredAtScope ?? parsed.moduleScope);
   const path = head === 'super' ? segments : segments.slice(1);
   return { target: walkLayout(start, path, inline, workspace, allFilePaths) };
+}
+
+/** `file`'s own module: the file and the directory of its child modules. */
+function layoutModuleOf(
+  file: string,
+  workspace: ImportWorkspace,
+  files: ReadonlySet<string>,
+): LayoutModule {
+  return { file, dir: childModuleDir(file, isLayoutCrateRoot(file, workspace, files)) };
+}
+
+/**
+ * A named `self::…`/`super::…` import read off the file layout, as
+ * {@link fileLayoutGlobTarget} reads a glob: the item's module file, and with it
+ * the file of a module of the item's name (`pub mod gear;` beside `pub fn
+ * gear()`), whose namespaces bind together. `undefined` where the walk meets an
+ * inline module or no file, for the legacy resolution to answer.
+ */
+function layoutNamedTarget(
+  segments: readonly string[],
+  fromFile: string,
+  allFilePaths: ReadonlySet<string>,
+  context: ImportResolutionContext,
+): string | readonly string[] | undefined {
+  const imported = context.parsedImport;
+  if (imported === undefined || !['named', 'alias', 'reexport'].includes(imported.kind)) {
+    return undefined;
+  }
+  const workspace = workspaceFor(context);
+  const parsed = workspace.files.get(fromFile);
+  if (parsed === undefined) return undefined;
+  const start = layoutModuleOf(fromFile.replaceAll('\\', '/'), workspace, allFilePaths);
+  const inline = workspace.moduleOf(imported.declaredAtScope ?? parsed.moduleScope);
+  const path = segments[0] === 'super' ? segments : segments.slice(1);
+  if (path.length === 0 || path.at(-1) === 'super') return undefined;
+  const parent = walkLayout(start, path.slice(0, -1), inline, workspace, allFilePaths);
+  if (parent === null) return undefined;
+  const target = walkLayout(start, path, inline, workspace, allFilePaths);
+  if (target === null) return parent;
+  return moduleHomonymTargets(target, parent, path.at(-1), context) ?? target;
 }
 
 /**
@@ -804,6 +844,11 @@ export function resolveRustImportTarget(
   }
 
   if (segments[0] === 'super' || segments[0] === 'self') {
+    const layout =
+      context === undefined
+        ? undefined
+        : layoutNamedTarget(segments, fromNormalized, allFilePaths, context);
+    if (layout !== undefined) return layout;
     let baseDir = fromDir;
     if (segments[0] === 'super') {
       baseDir = fromDir.includes('/') ? fromDir.slice(0, fromDir.lastIndexOf('/')) : '';
