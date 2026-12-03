@@ -102,11 +102,17 @@ ENV PATH=/home/${USERNAME}/.local/bin:${BUN_INSTALL}/bin:${PATH}
 # installer script, whose contents change independently of the release. The
 # SHA-256 values are the glibc builds' entries in that release's published
 # SHASUMS256.txt (https://github.com/oven-sh/bun/releases/download/bun-v<version>/SHASUMS256.txt).
-# When BUN_VERSION changes, replace both values from the new release's file.
+# x64 takes the baseline build when the build machine has no AVX2 (the default
+# build would crash with an illegal instruction), as bun.sh's installer did.
+# When BUN_VERSION changes, replace all three values from the new release's file.
 RUN --mount=type=secret,id=NODE_EXTRA_CA_CERTS,uid=1000 \
     source /usr/local/share/gitnexus-devcontainer/build-ca.sh \
     && case "$(dpkg --print-architecture)" in \
-        amd64) bun_target=linux-x64; bun_sha256=951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f ;; \
+        amd64) if grep -qw avx2 /proc/cpuinfo; then \
+                bun_target=linux-x64; bun_sha256=951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f; \
+            else \
+                bun_target=linux-x64-baseline; bun_sha256=a063908ae08b7852ca10939bbdc6ceed3ddabce8fb9402dce83d65d73b36e6c7; \
+            fi ;; \
         arm64) bun_target=linux-aarch64; bun_sha256=a27ffb63a8310375836e0d6f668ae17fa8d8d18b88c37c821c65331973a19a3b ;; \
         *) echo "unsupported architecture for Bun: $(dpkg --print-architecture)" >&2; exit 1 ;; \
     esac \
