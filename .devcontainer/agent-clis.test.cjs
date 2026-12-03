@@ -2,6 +2,9 @@
 
 const test = require('node:test');
 const assert = require('node:assert/strict');
+const fs = require('node:fs');
+const os = require('node:os');
+const path = require('node:path');
 const { CLIS, installAgentClis, manualCommand } = require('./agent-clis.cjs');
 
 const HOME = '/home/fake';
@@ -12,7 +15,7 @@ const launcherOf = (name) => `${HOME}/.local/bin/${name}`;
  * stage (download | installer | version) to the failure. A successful installer
  * makes its launcher work, as the real one does.
  */
-function world({ have = [], fail = {} } = {}) {
+function world({ have = [], fail = {}, hostCa = '/nonexistent/host-ca.pem', systemCa } = {}) {
   const installed = new Set(have);
   const calls = [];
   let downloaded; // the installer script run next is the one fetched last
@@ -22,8 +25,11 @@ function world({ have = [], fail = {} } = {}) {
     if (command === 'bash' || command === 'sh') return ['installer', downloaded];
     return ['version', CLIS.find((cli) => launcherOf(cli.launcher) === command)];
   };
+  const bundles = []; // [path, contents] of every bundle a child was given, read while it ran
   const run = (command, args, options = {}) => {
     calls.push({ command, args, env: options.env });
+    const bundle = options.env?.CURL_CA_BUNDLE;
+    if (bundle) bundles.push([bundle, fs.readFileSync(bundle, 'utf8')]);
     const [stage, cli] = stageOf(command, args);
     if (stage === 'version') {
       const ok = installed.has(cli.launcher) && fail[cli.launcher] !== 'version';
@@ -34,8 +40,21 @@ function world({ have = [], fail = {} } = {}) {
     return { ok: true, output: '' };
   };
   const logs = [];
-  const result = installAgentClis({ home: HOME, run, log: (line) => logs.push(line) });
-  return { result, calls, logs, downloads: calls.filter((call) => call.command === 'curl') };
+  const result = installAgentClis({
+    home: HOME,
+    run,
+    log: (line) => logs.push(line),
+    hostCa,
+    systemCa,
+  });
+  return {
+    result,
+    calls,
+    logs,
+    bundles,
+    downloads: calls.filter((call) => call.command === 'curl'),
+    installers: calls.filter((call) => call.command === 'bash' || call.command === 'sh'),
+  };
 }
 
 test('downloads nothing when all three CLIs already run', () => {
@@ -107,6 +126,72 @@ test('installers are downloaded over HTTPS only and Codex runs non-interactively
     ['bash', 'sh', 'bash'],
   );
   assert.equal(installers[1].env.CODEX_NON_INTERACTIVE, '1');
-  assert.equal(installers[0].env, undefined);
+  assert.equal(installers[0].env.CODEX_NON_INTERACTIVE, undefined);
   assert.match(manualCommand(CLIS[1]), /\| CODEX_NON_INTERACTIVE=1 sh$/);
+});
+
+function caFiles(t, hostPem = 'HOST-CA\n') {
+  const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-agent-clis-ca-'));
+  t.after(() => fs.rmSync(dir, { recursive: true, force: true }));
+  const hostCa = path.join(dir, 'host-ca.pem');
+  const systemCa = path.join(dir, 'system.pem');
+  fs.writeFileSync(hostCa, hostPem);
+  fs.writeFileSync(systemCa, 'SYSTEM-ROOTS\n');
+  return { hostCa, systemCa };
+}
+
+const TRUST = ['CURL_CA_BUNDLE', 'SSL_CERT_FILE', 'NODE_EXTRA_CA_CERTS'];
+
+test('a host CA in the snapshot reaches both the download and the installer', (t) => {
+  const ca = caFiles(t);
+  const w = world({ ...ca });
+  assert.deepEqual(w.result, []);
+  for (const call of [...w.downloads, ...w.installers]) {
+    assert.equal(call.env.CURL_CA_BUNDLE, call.env.SSL_CERT_FILE);
+    assert.equal(call.env.NODE_EXTRA_CA_CERTS, ca.hostCa);
+  }
+  assert.equal(w.installers[1].env.CODEX_NON_INTERACTIVE, '1');
+  assert.equal(w.bundles.length, 6, 'each of the three downloads and installers saw a bundle');
+  for (const [, contents] of w.bundles) assert.equal(contents, 'SYSTEM-ROOTS\n\nHOST-CA\n');
+  assert.ok(w.logs.some((line) => /trusting the host CA bundle/.test(line)));
+});
+
+test('without a usable host CA the children get no trust variables', (t) => {
+  const empty = caFiles(t, '');
+  for (const ca of [{}, empty]) {
+    const w = world({ ...ca });
+    assert.deepEqual(w.result, []);
+    for (const call of [...w.downloads, ...w.installers])
+      for (const key of TRUST) assert.equal(call.env?.[key], undefined, `${key} leaked`);
+    assert.equal(
+      w.logs.some((line) => /host CA/.test(line)),
+      false,
+    );
+  }
+});
+
+test('the temporary bundle is removed after success and after every failure stage', (t) => {
+  for (const fail of [{}, { claude: 'download' }, { claude: 'installer' }, { claude: 'version' }]) {
+    const w = world({ ...caFiles(t), fail });
+    assert.ok(w.bundles.length > 0);
+    for (const [bundle] of w.bundles)
+      assert.equal(fs.existsSync(bundle), false, `${bundle} left behind (${JSON.stringify(fail)})`);
+  }
+});
+
+test('an unreadable system bundle is a warning, not a crash, and the bundle dir is removed', (t) => {
+  const ca = caFiles(t);
+  fs.rmSync(ca.systemCa);
+  const w = world({ ...ca });
+  assert.deepEqual(w.result, ['Claude Code', 'Codex', 'Cursor']);
+  assert.equal(w.downloads.length, 0);
+});
+
+test('the warning leads with the retry that applies the CA and keeps the raw vendor command second', () => {
+  const w = world({ fail: { codex: 'download' } });
+  const warning = w.logs.find((line) => /WARNING: could not install Codex/.test(line));
+  const retry = warning.indexOf('node .devcontainer/agent-clis.cjs');
+  const raw = warning.indexOf(manualCommand(CLIS[1]));
+  assert.ok(retry > 0 && raw > retry, warning);
+  assert.match(warning, /CURL_CA_BUNDLE and SSL_CERT_FILE/);
 });

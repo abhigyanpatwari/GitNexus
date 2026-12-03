@@ -5,7 +5,13 @@ const fs = require('node:fs');
 const os = require('node:os');
 const path = require('node:path');
 const { execFileSync, spawnSync } = require('node:child_process');
-const { tarStream, snapshotState, HOST_PATHS } = require('./initialize-volumes.cjs');
+const {
+  tarStream,
+  snapshotState,
+  readHostCa,
+  HOST_CA_FILE,
+  HOST_PATHS,
+} = require('./initialize-volumes.cjs');
 const {
   archiveEntries,
   commitStaged,
@@ -273,6 +279,10 @@ const helper = {
   },
   mkdir: (target) => fs.mkdirSync(target),
   touch: (target) => fs.writeFileSync(target, ''),
+  rm: (flag, target) => fs.rmSync(target, { force: true }),
+  // Only root can hand files to another owner; the adapter keeps its own.
+  chown: () => {},
+  chmod: (mode, target) => process.platform !== 'win32' && fs.chmodSync(target, parseInt(mode, 8)),
   node(script, ...rest) {
     if (rest[0] !== '--snapshot-finish') return run(process.execPath, [script, ...rest]);
     const [, target, , , state] = rest;
@@ -299,7 +309,11 @@ const helper = {
     case 'cp': {
       const dest = map(args[2].split(':').slice(1).join(':'));
       if (args[1] !== '-') {
-        fs.copyFileSync(args[1], dest);
+        if (process.env.IMPORT_FAIL_CA && dest.endsWith('.devcontainer-extra-ca.pem')) process.exit(5);
+        // Without -L, docker cp copies a symlink as a link.
+        if (fs.lstatSync(args[1]).isSymbolicLink())
+          fs.symlinkSync(fs.readlinkSync(args[1]), dest);
+        else fs.copyFileSync(args[1], dest);
         break;
       }
       if (process.env.IMPORT_FAIL_COPY) process.exit(3);
@@ -379,6 +393,7 @@ function dockerFixture(t) {
           ...process.env,
           GITNEXUS_IMPORT_DOCKER: JSON.stringify([process.execPath, adapter]),
           IMPORT_TEST_STATE: state,
+          NODE_EXTRA_CA_CERTS: '', // a developer's own setting must not leak into the fixture
           ...extra,
         },
       },
@@ -588,4 +603,138 @@ test('seed markers stay unpublished until the host snapshot is complete', posixO
   fs.writeFileSync(snapshotMarker, 'complete');
   run();
   assert.deepEqual(seeded(), [true, true]);
+});
+
+// The host's NODE_EXTRA_CA_CERTS bundle travels to the container in the /host
+// snapshot, for the CLI installs at container start.
+const PEM = '-----BEGIN CERTIFICATE-----\nMIIBfixture\n-----END CERTIFICATE-----\n';
+
+function caFile(t, content = PEM, name = 'corp-ca.pem') {
+  const file = path.join(temporary(t), name);
+  fs.writeFileSync(file, content);
+  return file;
+}
+
+test('readHostCa accepts a PEM bundle and says why it rejects anything else', (t) => {
+  assert.deepEqual(readHostCa({}), {});
+  assert.deepEqual(readHostCa({ NODE_EXTRA_CA_CERTS: '' }), {});
+  assert.equal(readHostCa({ NODE_EXTRA_CA_CERTS: caFile(t) }).pem.toString(), PEM);
+  const missing = path.join(temporary(t), 'missing.pem');
+  const rejected = [
+    [missing, /cannot be read/],
+    [temporary(t), /not a regular file/],
+    [caFile(t, 'just some text'), /not a PEM certificate bundle/],
+    [caFile(t, PEM.split('\n')[0]), /not a PEM certificate bundle/],
+    [caFile(t, PEM.split('\n').at(-2)), /not a PEM certificate bundle/],
+    [caFile(t, ''), /not a PEM certificate bundle/],
+    [caFile(t, `${PEM}\0binary`), /not a PEM certificate bundle/],
+    [caFile(t, PEM + 'x'.repeat(4 * 1024 ** 2)), /larger than/],
+  ];
+  for (const [file, reason] of rejected) {
+    const result = readHostCa({ NODE_EXTRA_CA_CERTS: file });
+    assert.equal(result.pem, undefined, file);
+    assert.match(result.warning, reason);
+  }
+});
+
+test(
+  'the host CA is copied into the host snapshot, retaken each start, and never left stale',
+  symlinks,
+  (t) => {
+    const { state, run } = dockerFixture(t);
+    const copied = path.join(state, 'host', HOST_CA_FILE);
+    const first = run('source', { NODE_EXTRA_CA_CERTS: caFile(t) });
+    assert.equal(first.status, 0, first.stderr);
+    assert.equal(fs.readFileSync(copied, 'utf8'), PEM);
+    assert.match(first.stdout, /NODE_EXTRA_CA_CERTS passed to the container/);
+    const commands = fs
+      .readFileSync(path.join(state, 'commands'), 'utf8')
+      .split('\n')
+      .filter(Boolean)
+      .map((line) => JSON.parse(line));
+    assert.ok(
+      commands.some((c) => c[0] === 'exec' && c[2] === 'chown' && c[4] === `/host/${HOST_CA_FILE}`),
+    );
+    assert.ok(commands.some((c) => c[0] === 'exec' && c[2] === 'chmod' && c[3] === '600'));
+    const staged = commands.find(
+      (c) => c[0] === 'cp' && c[2].endsWith(`:/host/${HOST_CA_FILE}`),
+    )[1];
+    assert.equal(fs.existsSync(staged), false, 'the staged copy is removed');
+    // A changed bundle replaces the old one on the next start.
+    const next = run('source', {
+      NODE_EXTRA_CA_CERTS: caFile(t, PEM.replace('fixture', 'second')),
+    });
+    assert.equal(next.status, 0, next.stderr);
+    assert.match(fs.readFileSync(copied, 'utf8'), /second/);
+  },
+);
+
+test(
+  'a host CA left from an earlier start is removed once the snapshot is committed and kept',
+  containerSide,
+  (t) => {
+    const { state, run } = dockerFixture(t);
+    const copied = path.join(state, 'host', HOST_CA_FILE);
+    assert.equal(run('source', { NODE_EXTRA_CA_CERTS: caFile(t) }).status, 0);
+    assert.equal(fs.existsSync(copied), true);
+    // Once the workspace is committed the snapshots are kept, not retaken, so only
+    // the explicit removal can clear the old bundle.
+    commitStaged(path.join(state, 'seed'), path.join(state, 'workspace'));
+    const kept = run('source', { NODE_EXTRA_CA_CERTS: caFile(t, PEM.replace('fixture', 'kept')) });
+    assert.equal(kept.status, 0, kept.stderr);
+    assert.match(fs.readFileSync(copied, 'utf8'), /kept/);
+    const unset = run('source', { NODE_EXTRA_CA_CERTS: '' });
+    assert.equal(unset.status, 0, unset.stderr);
+    assert.equal(fs.existsSync(copied), false);
+    assert.doesNotMatch(unset.stderr, /NODE_EXTRA_CA_CERTS/);
+    assert.equal(run('source', { NODE_EXTRA_CA_CERTS: caFile(t) }).status, 0);
+    const rejected = run('source', { NODE_EXTRA_CA_CERTS: caFile(t, 'not a certificate') });
+    assert.equal(rejected.status, 0, rejected.stderr);
+    assert.equal(fs.existsSync(copied), false);
+  },
+);
+
+test('a failing copy of the host CA warns and leaves initialization green', symlinks, (t) => {
+  const { state, run } = dockerFixture(t);
+  const result = run('source', { NODE_EXTRA_CA_CERTS: caFile(t), IMPORT_FAIL_CA: '1' });
+  assert.equal(result.status, 0, result.stderr);
+  assert.match(result.stderr, /NODE_EXTRA_CA_CERTS not passed to the container/);
+  assert.equal(fs.existsSync(path.join(state, 'host', HOST_CA_FILE)), false);
+  assert.match(result.stdout, /Linux volumes ready/);
+});
+
+test(
+  'an unusable host CA warns, removes any earlier copy, and never fails initialization',
+  symlinks,
+  (t) => {
+    const { state, run } = dockerFixture(t);
+    const copied = path.join(state, 'host', HOST_CA_FILE);
+    const missing = path.join(temporary(t), 'missing.pem');
+    const unusable = [
+      [missing, /cannot be read/],
+      [temporary(t), /not a regular file/],
+      [caFile(t, 'not a certificate'), /not a PEM certificate bundle/],
+      [caFile(t, PEM + 'x'.repeat(4 * 1024 ** 2)), /larger than/],
+    ];
+    for (const [file, reason] of unusable) {
+      assert.equal(run('source', { NODE_EXTRA_CA_CERTS: caFile(t) }).status, 0);
+      assert.equal(fs.existsSync(copied), true);
+      const result = run('source', { NODE_EXTRA_CA_CERTS: file });
+      assert.equal(result.status, 0, result.stderr);
+      assert.match(result.stderr, /NODE_EXTRA_CA_CERTS not passed to the container/);
+      assert.match(result.stderr, reason);
+      assert.equal(fs.existsSync(copied), false, `a stale copy survived ${file}`);
+    }
+  },
+);
+
+test('a bundle that is a symlink is copied as its contents', symlinks, (t) => {
+  const { state, run } = dockerFixture(t);
+  const link = path.join(temporary(t), 'link.pem');
+  fs.symlinkSync(caFile(t), link);
+  const result = run('source', { NODE_EXTRA_CA_CERTS: link });
+  assert.equal(result.status, 0, result.stderr);
+  const copied = path.join(state, 'host', HOST_CA_FILE);
+  assert.equal(fs.lstatSync(copied).isFile(), true);
+  assert.equal(fs.readFileSync(copied, 'utf8'), PEM);
 });
