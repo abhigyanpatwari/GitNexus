@@ -70,7 +70,9 @@ const workflowDocument = load(workflow) as {
     string,
     {
       steps?: Array<{
+        id?: string;
         name?: string;
+        uses?: string;
         env?: Record<string, string>;
         run?: unknown;
         with?: Record<string, unknown> & { script?: unknown };
@@ -691,11 +693,17 @@ describe('gitnexus review-agent workflow security contract', () => {
       'actions/setup-node@949feb2413d6458794dcd2491c4babbbce0c15c1',
       'actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9',
       'actions/download-artifact@9000827ccba6bdab643e8b6fd33ac0654aef8333',
-      'anthropics/claude-code-action/base-action@4d75e5f390ee76b2e09c1980ecc99ff3a2e088c8',
     ];
 
     for (const pin of expectedPins) {
       expect(workflow).toContain(pin);
+    }
+
+    const expectedClaudeAction =
+      'anthropics/claude-code-action/base-action@4411a9e9b0283becf4b924f7bce360fd7756c78c';
+    for (const id of ['claude', 'claude-repair']) {
+      const step = workflowDocument.jobs?.analyze?.steps?.find((candidate) => candidate.id === id);
+      expect(step?.uses, id).toBe(expectedClaudeAction);
     }
 
     const uses = [...workflow.matchAll(/^\s*-?\s*uses:\s*([^\s#]+)/gm)].map((match) => match[1]);
@@ -2142,6 +2150,12 @@ describe('gitnexus review-agent workflow security contract', () => {
         { mode: 0o755 },
       );
       writeFileSync(path.join(dir, 'sleep'), '#!/usr/bin/env bash\nexit 0\n', { mode: 0o755 });
+      // The helper wraps each attempt in `timeout`, which macOS does not ship, so
+      // without a stub the loop fails at 127 before the stub npm ever runs and the
+      // retry behaviour this test exists to check is never exercised.
+      writeFileSync(path.join(dir, 'timeout'), '#!/usr/bin/env bash\nshift\nexec "$@"\n', {
+        mode: 0o755,
+      });
       const result = spawnSync('bash', [script, 'test runtime', dir, path.join(dir, '.npmrc')], {
         encoding: 'utf8',
         env: { ...process.env, PATH: `${dir}:${process.env.PATH ?? ''}` },
