@@ -446,6 +446,8 @@ export interface RepoMeta {
    * Map keys are repo-relative paths.
    */
   fileHashes?: Record<string, string>;
+  /** Provider parse tags used by the last published graph, independent of source hashes. */
+  fileParseContexts?: Record<string, string>;
   /**
    * Digest of the graph rows the index holds for each file, recorded only for
    * repositories with an incremental resolution group. A group member whose
@@ -470,6 +472,8 @@ export interface RepoMeta {
      */
     includeDotDirs?: string[];
     dirtyPaths?: string[];
+    /** Digest of the input scan's non-managed paths, before hashing or parsing. */
+    scannedPathDigest?: string;
   };
   /**
    * Set when a run finished but the persisted edge count came back far short
@@ -576,6 +580,8 @@ export interface RepoMeta {
     dimensions: number;
     /** `local` or a secret-free SHA-256 fingerprint of the HTTP endpoint identity. */
     provider: string;
+    /** Local runtime validation provenance; absent on pre-validation indexes. */
+    runtimeVersion?: string;
     /**
      * Which situation wrote this marker. Absent ≡ `'interrupted'`, so markers
      * written by older versions keep the stricter behavior.

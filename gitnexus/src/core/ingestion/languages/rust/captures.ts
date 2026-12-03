@@ -29,6 +29,83 @@ const RUST_CALLABLE_CAPTURE_OPTIONS = {
   normalizeQualifiedName: (raw: string) => raw.replaceAll('::', '.'),
 } as const;
 
+/** Declaration tags that do not anchor an item. */
+const NON_ITEM_DECLARATION_TAGS: ReadonlySet<string> = new Set([
+  '@declaration.name',
+  '@declaration.field',
+  '@declaration.field-type',
+  '@declaration.type-parameters',
+]);
+
+/**
+ * The module item a declaration match anchors, with the module its visibility
+ * restricts it to (`SymbolDefinition.restrictedVisibility`), relative to the
+ * file's module: a glob in a module outside that one does not import it.
+ * Null for an unrestricted item (`pub`, `pub(crate)`) and for a declaration
+ * that is no module item (a method, a fn in a body).
+ */
+function rustRestrictedItem(
+  nodeMap: Readonly<Record<string, SyntaxNode>>,
+): { readonly node: SyntaxNode; readonly restriction: string } | null {
+  for (const [tag, node] of Object.entries(nodeMap)) {
+    if (!tag.startsWith('@declaration.') || NON_ITEM_DECLARATION_TAGS.has(tag)) continue;
+    const inline = rustInlineModulePath(node);
+    if (inline === null) return null;
+    const restriction = rustVisibilityRestriction(node, inline);
+    return restriction === null ? null : { node, restriction };
+  }
+  return null;
+}
+
+/** The inline modules (`mod a { mod b { … } }`) an item sits in; null if no module item. */
+function rustInlineModulePath(node: SyntaxNode): readonly string[] | null {
+  const parent = node.parent;
+  if (parent?.type === 'source_file') return [];
+  const module = parent?.type === 'declaration_list' ? parent.parent : null;
+  if (module?.type !== 'mod_item') return null;
+  const outer = rustInlineModulePath(module);
+  const name = module.childForFieldName('name')?.text;
+  return outer === null || name === undefined ? null : [...outer, name];
+}
+
+/**
+ * `self`, `self::m…`, `super…` or `crate::…`: the module an item's visibility
+ * reaches, relative to its file's module. Null where it reaches the crate.
+ */
+function rustVisibilityRestriction(item: SyntaxNode, inline: readonly string[]): string | null {
+  const modifier = item.namedChildren.find((child) => child.type === 'visibility_modifier');
+  const written = modifier?.text.replaceAll(/\s+/g, '');
+  if (written === undefined || written === 'pub(self)') return relativeModule(['self'], inline);
+  if (written === 'pub(super)') return relativeModule(['super'], inline);
+  const path = written.startsWith('pub(in') ? written.slice('pub(in'.length, -1) : '';
+  if (path.startsWith('crate::')) return path;
+  const segments = path.split('::');
+  // `pub`, `pub(crate)`, `pub(in crate)`; a 2015 crate-relative path is not read.
+  return segments[0] === 'self' || segments[0] === 'super'
+    ? relativeModule(segments, inline)
+    : null;
+}
+
+/**
+ * The module a `self`/`super` path names from inside the inline modules
+ * `inline`, relative to the file's module. A path names an ancestor
+ * (`pub(in super::super::m)`), so a name after `super` leads back down.
+ */
+function relativeModule(path: readonly string[], inline: readonly string[]): string {
+  const module = [...inline];
+  let ups = 0;
+  for (const segment of path) {
+    if (segment === 'super') {
+      if (module.pop() === undefined) ups++;
+    } else if (segment !== 'self') {
+      if (ups > 0) ups--;
+      else module.push(segment);
+    }
+  }
+  if (ups > 0) return Array.from({ length: ups }, () => 'super').join('::');
+  return ['self', ...module].join('::');
+}
+
 export function emitRustScopeCaptures(
   sourceText: string,
   _filePath: string,
@@ -59,7 +136,10 @@ export function emitRustScopeCaptures(
     for (const c of m.captures) {
       const tag = '@' + c.name;
       if (tag.startsWith('@_')) continue;
-      grouped[tag] = nodeToCapture(tag, c.node);
+      grouped[tag] =
+        tag === '@declaration.type-parameters'
+          ? rustTypeListCapture(tag, c.node)
+          : nodeToCapture(tag, c.node);
       nodeMap[tag] = c.node;
     }
     if (Object.keys(grouped).length === 0) continue;
@@ -84,6 +164,15 @@ export function emitRustScopeCaptures(
         out.push(...splitRustUseDeclaration(useNode));
         continue;
       }
+    }
+
+    const restricted = rustRestrictedItem(nodeMap);
+    if (restricted !== null) {
+      grouped['@declaration.restricted-visibility'] = syntheticCapture(
+        '@declaration.restricted-visibility',
+        restricted.node,
+        restricted.restriction,
+      );
     }
 
     // Synthesize self receiver bindings for methods inside impl blocks
@@ -229,6 +318,20 @@ export function emitRustScopeCaptures(
   return out;
 }
 
+/** Hide nested block comments before the shared type-list reader scans their punctuation. */
+function rustTypeListCapture(tag: string, node: SyntaxNode): Capture {
+  const capture = nodeToCapture(tag, node);
+  if (!capture.text.includes('/*')) return capture;
+  let start = 0;
+  let text = '';
+  for (const comment of node.descendantsOfType('block_comment')) {
+    if (!comment.text.includes('/*', 2)) continue;
+    text += capture.text.slice(start, comment.startIndex - node.startIndex) + ' ';
+    start = comment.endIndex - node.startIndex;
+  }
+  return start === 0 ? capture : { ...capture, text: text + capture.text.slice(start) };
+}
+
 /**
  * Synthesize `@reference.inherits` captures from Rust trait `impl` blocks so
  * the registry-primary scope-resolution path can emit the IMPLEMENTS edge for
@@ -282,7 +385,10 @@ function synthesizeRustInheritanceReferences(root: SyntaxNode): CaptureMatch[] {
       ...(traitArguments === null
         ? {}
         : {
-            '@reference.type-arguments': nodeToCapture('@reference.type-arguments', traitArguments),
+            '@reference.type-arguments': rustTypeListCapture(
+              '@reference.type-arguments',
+              traitArguments,
+            ),
           }),
     });
   });
