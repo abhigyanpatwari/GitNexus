@@ -93,9 +93,9 @@ export async function readRenameSourceVersion(file: string): Promise<RenameSourc
 /**
  * The first bytes of an extensionless file (#2707). A file that cannot be checked
  * or read might be a script referring to the symbol, so it fails, unless the
- * index shows it was plain data at analyze time and, when it can be stat'ed, the
- * on-disk size still matches that snapshot and it was not modified after analyze:
- * then it reads as '' and stays out of scope.
+ * index shows it was plain data at analyze time, its on-disk size still matches
+ * that snapshot and its change time predates analyze: then it reads as '' and
+ * stays out of scope.
  */
 export async function extensionlessHead(
   absolutePath: string,
@@ -107,18 +107,20 @@ export async function extensionlessHead(
   try {
     return await readFileHead(absolutePath);
   } catch (error) {
+    // A file that cannot even be stat'ed shows nothing about its bytes.
     const stat = await fs.stat(absolutePath).catch(() => undefined);
-    // An equal size does not prove equal bytes, so a write after analyze also counts.
-    // A missing or invalid analyze time compares false against NaN and fails closed.
-    // ponytail: indexedAt is stamped when analyze finishes, so a write that preserves
-    // mtime (cp -p, touch -r), one in the same tick on a coarse-mtime filesystem, or
-    // one during the analyze run after the file was read still passes; a per-file
-    // stat stored at analyze would close all three.
-    const unchangedSinceAnalyze =
-      stat !== undefined &&
-      stat.mtimeMs < (indexedAtMs ?? Number.NaN) &&
-      (typeof indexedContentBytes !== 'number' || stat.size === indexedContentBytes);
-    if (stat?.isFile() && !unchangedSinceAnalyze) {
+    if (!stat?.isFile()) unreadableScriptRisk(filePath, error);
+    // An equal size does not prove equal bytes, so a change after analyze also
+    // counts. The change time, unlike the mtime (touch -d, touch -r, cp -p), cannot
+    // be set back; a chmod moves it too. A missing or invalid analyze time compares
+    // false against NaN and fails closed.
+    // ponytail: indexedAt is stamped when analyze finishes, so a change during the
+    // analyze run after the file was read still passes; a stat stored per file when
+    // analyze reads it would close that.
+    if (
+      !(stat.ctimeMs < (indexedAtMs ?? Number.NaN)) ||
+      (typeof indexedContentBytes === 'number' && stat.size !== indexedContentBytes)
+    ) {
       unreadableChangedSinceAnalyze(filePath, error);
     }
     if (typeof indexedHead === 'string' && indexedHead !== '') {

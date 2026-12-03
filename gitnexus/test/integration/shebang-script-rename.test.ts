@@ -1,9 +1,9 @@
 /**
  * #2707: an extensionless file that cannot be read may be a shebang script that
  * refers to the renamed symbol, so a rename must not silently plan without it.
- * Data and binary files stay out of scope when readable, or when unreadable and
- * the index still matches (stored head and body size, or a binary snapshot).
- * A data file that became a script since analyze must fail closed if unreadable.
+ * Data and binary files stay out of scope when readable. An unreadable one
+ * fails closed unless its change time predates analyze: a write, chmod or
+ * mtime set back (touch -d) all move it, and no user can set it back.
  */
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
@@ -21,7 +21,6 @@ interface RenamePreview {
   code?: string;
   error?: string;
   total_edits: number;
-  plan_token?: string;
 }
 
 const cleanups: (() => Promise<void>)[] = [];
@@ -59,6 +58,7 @@ async function indexedRepo(sources: Record<string, string | Buffer>) {
   let backend = new LocalBackend();
   expect(await backend.init()).toBe(true);
   return {
+    root: repo,
     /** Re-runs analyze; returns its error, if any, instead of throwing. */
     async reanalyze(): Promise<unknown> {
       const error = await analyze().then(
@@ -88,17 +88,13 @@ async function indexedRepo(sources: Record<string, string | Buffer>) {
         dry_run: true,
       })) as RenamePreview;
     },
-    async apply(uid: string, planToken: string | undefined): Promise<RenamePreview> {
-      return (await backend.callTool('rename', {
-        repo: 'app',
-        symbol_uid: uid,
-        new_name: 'renamed',
-        dry_run: false,
-        plan_token: planToken,
-      })) as RenamePreview;
-    },
     async write(file: string, source: string): Promise<void> {
       await fs.writeFile(path.join(repo, file), source);
+    },
+    /** Sets the mtime an hour back, before analyze, as `touch -d` can. */
+    async backdate(file: string): Promise<void> {
+      const hourAgo = new Date(Date.now() - 3_600_000);
+      await fs.utimes(path.join(repo, file), hourAgo, hourAgo);
     },
     async lock(file: string): Promise<void> {
       const absolute = path.join(repo, file);
@@ -162,11 +158,12 @@ it.skipIf(skipUnlessPermissionsApply)(
 const laterScript = '#!/usr/bin/env python3\nfrom model import target\n';
 
 it.skipIf(skipUnlessPermissionsApply).each([
-  ['a different', 'unrelated data\n'],
-  ['the same', 'd'.repeat(Buffer.byteLength(laterScript) - 1) + '\n'],
+  ['a different', 'unrelated data\n', false],
+  ['the same', 'd'.repeat(Buffer.byteLength(laterScript) - 1) + '\n', false],
+  ['the same (mtime set back)', 'd'.repeat(Buffer.byteLength(laterScript) - 1) + '\n', true],
 ])(
   'fails when a data file became a script of %s size since analyze and is unreadable (#2707)',
-  async (_size, indexedData) => {
+  async (_size, indexedData, backdate) => {
     const app = await indexedRepo({
       'model.py': 'def target():\n    return 1\n',
       'scripts/run': indexedData,
@@ -174,6 +171,7 @@ it.skipIf(skipUnlessPermissionsApply).each([
     const uid = await app.symbolId('target', 'model.py');
 
     await app.write('scripts/run', laterScript);
+    if (backdate) await app.backdate('scripts/run');
     await app.lock('scripts/run');
     expect(await app.preview(uid)).toMatchObject({
       status: 'error',
@@ -209,7 +207,7 @@ it.skipIf(skipUnlessPermissionsApply)(
 );
 
 it.skipIf(skipUnlessPermissionsApply)(
-  'keeps unreadable data and binary files out of scope by their indexed text (#2707)',
+  'fails closed for unreadable data and binary files whose change time moved after analyze (#2707)',
   async () => {
     const app = await indexedRepo({
       'model.py': 'def target():\n    return 1\n',
@@ -219,15 +217,18 @@ it.skipIf(skipUnlessPermissionsApply)(
     });
     const uid = await app.symbolId('target', 'model.py');
 
-    // The index stored them as data and binary at analyze time.
-    await app.lock('scripts/data');
-    await app.lock('scripts/tool');
-    const preview = await app.preview(uid);
-    expect(preview).toMatchObject({ status: 'success', total_edits: 2 });
-    expect(await app.apply(uid, preview.plan_token)).toMatchObject({
-      status: 'success',
-      applied: true,
-    });
+    // The index stored them as data and binary, but a chmod after analyze moves
+    // the change time exactly as a rewrite whose mtime was set back would.
+    for (const file of ['scripts/data', 'scripts/tool']) {
+      await app.lock(file);
+      expect(await app.preview(uid)).toMatchObject({
+        status: 'error',
+        code: 'incomplete_semantics',
+        error: expect.stringContaining('changed since the last analyze'),
+        total_edits: 0,
+      });
+      await fs.chmod(path.join(app.root, file), 0o644);
+    }
   },
   120_000,
 );
