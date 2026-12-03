@@ -68,6 +68,10 @@ existing group bridge. They do not mutate per-repository `CALLS` edges. Single-r
 `context`/`impact` remain local; use group impact for the cross-repository boundary.
 Interface declarations and implementations are both provider anchors for the
 same RPC contract, so either can lead back to the real calling method.
+Each calling method keeps its own stored contract and link endpoints, including
+when multiple methods in one file call the same RPC. After upgrading from an
+earlier build of this feature, re-run `gitnexus group sync accounts` to rebuild
+the bridge with those distinct symbol identities.
 
 ## Current boundaries
 
@@ -83,7 +87,8 @@ Source scans honor the repository ignore rules and file-size limit, reject
 symlink escapes, and release native parser trees between batches. Group discovery
 shares plain source facts, while each member resolves symbols using its own
 leased database connection. Unreadable graph members use the existing group
-sync completeness diagnostics.
+sync completeness diagnostics. A parser timeout logs the affected source file
+and skips that file; healthy files and other group members are still scanned.
 
 ## Verification
 
@@ -92,13 +97,14 @@ After `cd gitnexus && npm ci && npm run build`:
 ```sh
 node --import tsx --test tools/compiler-conformance/java/test/provider/dubbo-contracts.ts
 node --import tsx --test tools/compiler-conformance/java/product/dubbo-cross-repo.ts
+node --experimental-test-module-mocks --import tsx --test tools/compiler-conformance/java/test/provider/dubbo-parse-timeout.ts
 npm test -- test/unit/group
 npx tsc --noEmit
 npx tsc --noEmit -p tsconfig.test.json
 ```
 
-Both new suites are discovered by `npm run test:conformance:java`. The product
+These suites are discovered by `npm run test:conformance:java`. The product
 test creates and indexes three separate Git repositories, runs production sync,
 queries the persisted bridge, and checks group impact from the interface and
-implementation back to the consumer. It requires no embedding provider or
-external Java project.
+implementation back to both callers in one consumer file. It requires no
+embedding provider or external Java project.

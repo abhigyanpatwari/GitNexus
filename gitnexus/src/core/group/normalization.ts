@@ -7,18 +7,32 @@ function contractKey(contract: StoredContract): string {
 }
 
 function endpointKey(endpoint: CrossLinkEndpoint): string {
-  return [
-    endpoint.repo,
-    endpoint.service ?? '',
-    endpoint.symbolRef.filePath,
-    endpoint.symbolRef.name,
-  ].join('\0');
+  return [endpoint.repo, endpoint.service ?? '', endpoint.symbolRef.filePath].join('\0');
+}
+
+/** Resolve a name-only twin only when that name identifies exactly one UID. */
+function symbolKeys<T extends CrossLinkEndpoint>(items: T[], scopeKey: (item: T) => string) {
+  const resolvedByRef = new Map<string, string | null>();
+  const refKey = (item: T) => JSON.stringify([scopeKey(item), item.symbolRef.name]);
+  for (const item of items) {
+    if (!item.symbolUid) continue;
+    const key = refKey(item);
+    const existing = resolvedByRef.get(key);
+    resolvedByRef.set(
+      key,
+      existing === undefined || existing === item.symbolUid ? item.symbolUid : null,
+    );
+  }
+  return (item: T): string => {
+    const uid = item.symbolUid || resolvedByRef.get(refKey(item));
+    return JSON.stringify([scopeKey(item), uid ? 'uid' : 'name', uid || item.symbolRef.name]);
+  };
 }
 
 /**
  * Score a contract by how much information it carries, so `dedupeContracts`
  * can prefer the "richer" record when two contracts collide on the same
- * `(repo, contractId, role, filePath)` key.
+ * `(repo, contractId, role, filePath, symbol)` key.
  *
  * Weights express a priority ordering, not calibrated probabilities:
  *   +3 — `symbolUid` resolved (tier 1 of the downstream lookup — highest
@@ -81,13 +95,13 @@ function mergeEndpoints(
   };
 }
 
-function crossLinkKey(link: CrossLink): string {
+function crossLinkKey(link: CrossLink, symbolKey: (endpoint: CrossLinkEndpoint) => string): string {
   return [
     link.type,
     link.contractId,
     link.matchType,
-    endpointKey(link.from),
-    endpointKey(link.to),
+    symbolKey(link.from),
+    symbolKey(link.to),
   ].join('\0');
 }
 
@@ -147,9 +161,10 @@ export function applyDegradedFlag(link: CrossLink): CrossLink {
 }
 
 export function dedupeContracts(items: StoredContract[]): StoredContract[] {
+  const keyFor = symbolKeys(items, contractKey);
   const deduped = new Map<string, StoredContract>();
   for (const contract of items) {
-    const key = contractKey(contract);
+    const key = keyFor(contract);
     const existing = deduped.get(key);
     deduped.set(key, existing ? mergeContracts(existing, contract) : contract);
   }
@@ -157,9 +172,13 @@ export function dedupeContracts(items: StoredContract[]): StoredContract[] {
 }
 
 export function dedupeCrossLinks(items: CrossLink[]): CrossLink[] {
+  const keyFor = symbolKeys(
+    items.flatMap((link) => [link.from, link.to]),
+    endpointKey,
+  );
   const deduped = new Map<string, CrossLink>();
   for (const link of items) {
-    const key = crossLinkKey(link);
+    const key = crossLinkKey(link, keyFor);
     const existing = deduped.get(key);
     if (!existing) {
       deduped.set(key, link);

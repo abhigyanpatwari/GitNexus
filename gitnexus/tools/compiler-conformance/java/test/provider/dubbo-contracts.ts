@@ -6,8 +6,8 @@ import {
   buildDubboSites,
   dubboContractId,
   scanDubboJava,
-} from '../../../../../src/core/ingestion/languages/java/dubbo-source.js';
-import { parseGroupConfig } from '../../../../../src/core/group/config-parser.js';
+} from '../../../../../dist/core/ingestion/languages/java/dubbo-source.js';
+import { parseGroupConfig } from '../../../../../dist/core/group/config-parser.js';
 
 const API = `package api;
 public interface Account {

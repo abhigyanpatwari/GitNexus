@@ -414,8 +414,16 @@ export function contractNodeId(
   contractId: string,
   role: string,
   filePath: string,
+  symbolUid = '',
+  symbolName = '',
 ): string {
-  return createHash('sha256').update(`${repo}\0${contractId}\0${role}\0${filePath}`).digest('hex');
+  const anchor =
+    symbolUid || symbolName
+      ? `\0${JSON.stringify([symbolUid ? 'uid' : 'name', symbolUid || symbolName])}`
+      : '';
+  return createHash('sha256')
+    .update(`${repo}\0${contractId}\0${role}\0${filePath}${anchor}`)
+    .digest('hex');
 }
 
 /* ------------------------------------------------------------------ */
@@ -1187,7 +1195,14 @@ export async function writeBridgeUnlocked(
       // that can't be serialized). The whole sync must not fail because one
       // contract is broken.
       for (const c of contracts) {
-        const id = contractNodeId(c.repo, c.contractId, c.role, c.symbolRef.filePath);
+        const id = contractNodeId(
+          c.repo,
+          c.contractId,
+          c.role,
+          c.symbolRef.filePath,
+          c.symbolUid,
+          c.symbolRef.name,
+        );
         try {
           await queryBridge(
             handle,

@@ -1,10 +1,11 @@
 import path from 'node:path';
 import { glob } from 'glob';
 import Parser from 'tree-sitter';
+import { logger } from '../../logger.js';
 import { createIgnoreFilter } from '../../../config/ignore-service.js';
 import { getMaxFileSizeBytes } from '../../ingestion/utils/max-file-size.js';
 import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
-import { parseSourceSafe } from '../../tree-sitter/safe-parse.js';
+import { ParseTimeoutError, parseSourceSafe } from '../../tree-sitter/safe-parse.js';
 import type { ContractExtractor, CypherExecutor } from '../contract-extractor.js';
 import type { ExtractedContract, RepoHandle } from '../types.js';
 import { readSafeBounded } from './fs-utils.js';
@@ -59,7 +60,15 @@ export class DubboExtractor implements ContractExtractor {
         const source = await readSafeBounded(repoPath, rel, getMaxFileSizeBytes());
         if (source === null) continue;
         await releaseTrees();
-        const tree = parseSourceSafe(parser, source);
+        let tree: Parser.Tree;
+        const file = path.join(repoPath, rel);
+        try {
+          tree = parseSourceSafe(parser, source, undefined, undefined, file);
+        } catch (err) {
+          if (!(err instanceof ParseTimeoutError)) throw err;
+          logger.warn({ file, err }, 'Dubbo source scan skipped file after parse timeout');
+          continue;
+        }
         if (tree.rootNode.hasError) continue;
         sources.set(scanSource(rel.replace(/\\/g, '/'), tree.rootNode), path.resolve(repoPath));
       }

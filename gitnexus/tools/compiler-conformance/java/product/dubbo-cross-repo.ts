@@ -9,7 +9,11 @@ import { parseGroupConfig } from '../../../../dist/core/group/config-parser.js';
 import { syncGroup } from '../../../../dist/core/group/sync.js';
 import { closeLbug, executeParameterized } from '../../../../dist/core/lbug/pool-adapter.js';
 import { DUBBO_SYMBOL_QUERY } from '../../../../dist/core/group/extractors/dubbo-extractor.js';
-import { closeAllCachedBridges, closeBridgeDb } from '../../../../dist/core/group/bridge-db.js';
+import {
+  closeAllCachedBridges,
+  closeBridgeDb,
+  queryBridge,
+} from '../../../../dist/core/group/bridge-db.js';
 import {
   ensureBridgeReady,
   resolveBridgeNeighbors,
@@ -43,13 +47,14 @@ public class Facade {
     account = null;
     return result;
   }
+  public String reload(Long id) { return account.get(id); }
 }`,
 };
 // Persisted graph coordinates are zero-based, including declaration annotations.
 const EXPECTED_START_LINES: Record<string, Record<string, number>> = {
   api: { Account: 1, get: 2 },
   provider: { AccountService: 3, get: 5 },
-  consumer: { load: 5 },
+  consumer: { load: 5, reload: 11 },
 };
 
 test(
@@ -122,13 +127,36 @@ detect:
       assert.deepEqual(synced.missingRepos, []);
       assert.deepEqual(synced.unreadableRepos, []);
       const methods = synced.contracts.filter((c) => c.meta.method === 'get');
-      assert.equal(methods.length, 3, 'one interface method, one implementation, one real caller');
+      assert.equal(methods.length, 4, 'one interface method, one implementation, two real callers');
       assert.ok(methods.every((c) => c.symbolUid && !c.symbolUid.startsWith('source-scan::')));
-      const caller = methods.find((c) => c.repo === 'consumer');
-      assert.ok(caller);
-      assert.equal(caller.symbolRef.name, 'load');
+      const callers = methods.filter((c) => c.repo === 'consumer');
+      assert.deepEqual(callers.map((c) => c.symbolRef.name).sort(), ['load', 'reload']);
+      const callerUids = callers.map((c) => c.symbolUid).sort();
+      assert.equal(new Set(callerUids).size, 2);
+      const contractId = callers[0].contractId;
       assert.equal(new Set(methods.map((c) => c.contractId)).size, 1);
-      assert.equal(synced.crossLinks.filter((l) => l.contractId === caller.contractId).length, 2);
+      const methodLinks = synced.crossLinks.filter((l) => l.contractId === contractId);
+      assert.equal(methodLinks.length, 4);
+      for (const target of methods.filter((c) => c.role === 'provider')) {
+        assert.deepEqual(
+          methodLinks
+            .filter((l) => l.to.symbolUid === target.symbolUid)
+            .map((l) => l.from.symbolUid)
+            .sort(),
+          callerUids,
+        );
+      }
+      const stored = JSON.parse(await fs.readFile(path.join(groupDir, 'contracts.json'), 'utf8'));
+      assert.deepEqual(
+        stored.contracts
+          .filter(
+            (c: { repo: string; contractId: string }) =>
+              c.repo === 'consumer' && c.contractId === contractId,
+          )
+          .map((c: { symbolUid: string }) => c.symbolUid)
+          .sort(),
+        callerUids,
+      );
 
       for (const contract of synced.contracts) {
         const poolId = `dubbo-${contract.repo}`;
@@ -156,6 +184,12 @@ detect:
       const bridge = await ensureBridgeReady(groupDir);
       if ('error' in bridge) assert.fail(bridge.error);
       try {
+        const persistedCallers = await queryBridge<{ uid: string }>(
+          bridge.handle,
+          'MATCH (c:Contract) WHERE c.repo = $repo AND c.contractId = $id RETURN c.symbolUid AS uid',
+          { repo: 'consumer', id: contractId },
+        );
+        assert.deepEqual(persistedCallers.map((c) => c.uid).sort(), callerUids);
         for (const repo of ['api', 'provider']) {
           const target = methods.find((c) => c.repo === repo);
           assert.ok(target);
@@ -164,21 +198,26 @@ detect:
             uids: [target.symbolUid],
             direction: 'upstream',
           });
-          assert.ok(
-            neighbors.some(
-              (n) => n.neighborRepo === 'consumer' && n.neighborUid === caller.symbolUid,
-            ),
+          assert.deepEqual(
+            [
+              ...new Set(
+                neighbors.filter((n) => n.neighborRepo === 'consumer').map((n) => n.neighborUid),
+              ),
+            ].sort(),
+            callerUids,
           );
         }
-        const downstream = await resolveBridgeNeighbors(bridge.handle, {
-          localRepo: 'consumer',
-          uids: [caller.symbolUid],
-          direction: 'downstream',
-        });
-        assert.deepEqual([...new Set(downstream.map((n) => n.neighborRepo))].sort(), [
-          'api',
-          'provider',
-        ]);
+        for (const caller of callers) {
+          const downstream = await resolveBridgeNeighbors(bridge.handle, {
+            localRepo: 'consumer',
+            uids: [caller.symbolUid],
+            direction: 'downstream',
+          });
+          assert.deepEqual([...new Set(downstream.map((n) => n.neighborRepo))].sort(), [
+            'api',
+            'provider',
+          ]);
+        }
         const backend = new LocalBackend();
         try {
           assert.equal(await backend.init(), true);
