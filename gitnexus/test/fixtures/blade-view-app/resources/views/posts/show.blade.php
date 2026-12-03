@@ -9,5 +9,6 @@
     $note = <<<'TXT'
         ?> @include('partials.nav')
         TXT;
+    /* Blade still compiles <x-alert /> here, before PHP runs. */
     ?>
 @endsection
