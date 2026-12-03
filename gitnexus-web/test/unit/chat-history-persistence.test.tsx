@@ -292,8 +292,9 @@ const stubServer = (repoInfo: () => Record<string, unknown>, gate?: Promise<void
 describe('switching repos while a reply streams (#432 review)', () => {
   useStreamingAgent();
 
-  // Start a reply in repo A, wait until it shows, then switch to repo B.
-  const switchMidReply = async () => {
+  // Start a reply in repo A, wait until it shows, then switch to repo B. The
+  // aborted reply is left waiting: `sending` settles once it is released.
+  const switchWhileReplyWaits = async () => {
     const historyB = turn('question for b', 'answer for b', 10);
     save(REPO_B, historyB);
     const savedB = storedFor(REPO_B);
@@ -314,9 +315,15 @@ describe('switching repos while a reply streams (#432 review)', () => {
     );
 
     act(() => hook.result.current.restoreChatHistory(SERVER, REPO_B));
-    await finishReply(sending);
 
-    return { ...hook, historyB, savedB };
+    return { ...hook, historyB, savedB, sending };
+  };
+
+  // The same, then let the aborted reply unwind.
+  const switchMidReply = async () => {
+    const switched = await switchWhileReplyWaits();
+    await finishReply(switched.sending);
+    return switched;
   };
 
   it('stops the reply so it never lands in or is saved as the new repo’s history', async () => {
@@ -379,23 +386,63 @@ describe('switching repos while a reply streams (#432 review)', () => {
     expect(result.current.codeReferences.map((r) => r.filePath)).toEqual(['src/late.ts']);
   });
 
-  it('lets a new message go out right after the switch', async () => {
-    const { result } = await switchMidReply();
+  it('lets a new message go out right after the switch, while the old reply unwinds', async () => {
+    const { result, historyB, sending: switchedAway } = await switchWhileReplyWaits();
+    // Hold the switched-away reply's handle, so it is still unwinding when the
+    // follow-up is sent, and the follow-up's own handle can't be mistaken for it.
+    const releaseSwitchedAway = await nextRelease();
 
+    // The Send button is back, so the user can send at once.
     expect(result.current.isChatLoading).toBe(false);
     let sending: Promise<void> = Promise.resolve();
     act(() => {
       sending = result.current.sendChatMessage('follow-up for b');
     });
     await waitFor(() =>
-      expect(result.current.chatMessages.map((m) => m.content)).toContain('follow-up for b'),
+      expect(contentsOf(result.current.chatMessages)).toContain('follow-up for b'),
     );
-    // Waits for the follow-up's own stream: the switched-away reply's handle
-    // was already taken, so it can't be released here by mistake.
-    await finishReply(sending);
-
-    expect(result.current.isChatLoading).toBe(false);
     expect(stream.histories).toHaveLength(2);
+    // The follow-up is asked in repo B's conversation, not repo A's.
+    expect((stream.histories[1] as { content: string }[]).map((m) => m.content)).toEqual([
+      ...contentsOf(historyB),
+      'follow-up for b',
+    ]);
+
+    // The old reply unwinds now; that must not end the follow-up's reply.
+    await act(async () => {
+      releaseSwitchedAway();
+      await switchedAway;
+      await nextFrame();
+    });
+    expect(result.current.isChatLoading).toBe(true);
+
+    await finishReply(sending);
+    expect(result.current.isChatLoading).toBe(false);
+    expect(contentsOf(result.current.chatMessages)).toContain('follow-up for b');
+  });
+
+  it('lets a message sent right after Clear stream on while the cleared reply unwinds', async () => {
+    const hook = renderAppState();
+    await startInRepoA(hook);
+    const { sending: cleared } = await sendUntilReplyShows(hook, 'question for a');
+    const releaseCleared = await nextRelease();
+
+    act(() => hook.result.current.clearChat());
+    let sending: Promise<void> = Promise.resolve();
+    act(() => {
+      sending = hook.result.current.sendChatMessage('new question');
+    });
+    await waitFor(() => expect(stream.histories).toHaveLength(2));
+
+    await act(async () => {
+      releaseCleared();
+      await cleared;
+      await nextFrame();
+    });
+    expect(hook.result.current.isChatLoading).toBe(true);
+
+    await finishReply(sending);
+    expect(hook.result.current.isChatLoading).toBe(false);
   });
 
   it('switchRepo aborts the reply before connecting, so nothing of it lands meanwhile', async () => {

@@ -170,9 +170,26 @@ describe('chat-history-store', () => {
   });
 
   it('drops malformed optional fields but keeps the message', () => {
+    const toolCall = {
+      id: 't1',
+      name: 'search',
+      args: { query: 'auth' },
+      result: 'found',
+      status: 'completed',
+    };
     const valid = {
       ...msg(1),
-      steps: [{ id: 's1', type: 'content', content: 'ok' }],
+      steps: [
+        { id: 's0', type: 'reasoning', content: 'looking' },
+        { id: 's1', type: 'tool_call', toolCall },
+        // `result` is optional: a call stopped mid-run has none.
+        {
+          id: 's2',
+          type: 'tool_call',
+          toolCall: { id: 't2', name: 'grep', args: {}, status: 'stopped' },
+        },
+        { id: 's3', type: 'content', content: 'ok' },
+      ],
       historyMessages: [
         { role: 'assistant', content: 'ok' },
         {
@@ -220,6 +237,24 @@ describe('chat-history-store', () => {
           ...msg(16),
           historyMessages: [{ role: 'tool', content: 'r', toolCallId: 'c', name: { x: 1 } }],
         },
+        // The chat panel renders a step's fields as they are: an object where
+        // it expects text throws while rendering (ToolCallCard shows `result`).
+        {
+          ...msg(17),
+          steps: [{ id: 's', type: 'tool_call', toolCall: { ...toolCall, result: {} } }],
+        },
+        {
+          ...msg(18),
+          steps: [{ id: 's', type: 'tool_call', toolCall: { ...toolCall, args: 'q' } }],
+        },
+        {
+          ...msg(19),
+          steps: [{ id: 's', type: 'tool_call', toolCall: { ...toolCall, status: 'done' } }],
+        },
+        { ...msg(20), steps: [{ id: 's', type: 'tool_call', toolCall: { ...toolCall, name: 1 } }] },
+        { ...msg(21), steps: [{ id: 's', type: 'tool_call', toolCall: 'search' }] },
+        { ...msg(22), steps: [{ id: 's', type: 'content', content: { text: 'answer' } }] },
+        { ...msg(23), steps: [{ id: 's', type: 'video', content: 'answer' }] },
       ]),
     );
 
@@ -227,9 +262,7 @@ describe('chat-history-store', () => {
 
     expect(loaded[1]).toEqual(valid);
     // Each malformed entry survives with only its required fields.
-    expect(loaded.slice(2)).toEqual(
-      [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16].map((n) => msg(n)),
-    );
+    expect(loaded.slice(2)).toEqual(Array.from({ length: 22 }, (_, i) => msg(i + 2)));
   });
 
   it('fails soft without persisting when storage access throws', () => {

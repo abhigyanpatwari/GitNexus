@@ -815,7 +815,10 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
 
   const sendChatMessage = useCallback(
     async (message: string): Promise<void> => {
-      if (chatStateRef.current !== 'idle') return;
+      // A stopped reply that is still unwinding ('aborting') does not block
+      // a new message: Stop hands the Send button back at once, and that
+      // reply's `finally` leaves the chat state alone once another has begun.
+      if (chatStateRef.current === 'streaming') return;
 
       // Refresh Code panel for the new question: keep user-pinned refs, clear old AI citations
       clearAICodeReferences();
@@ -1238,9 +1241,16 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
           cancelAnimationFrame(rafHandle);
           rafHandle = null;
         }
-        chatStateRef.current = 'idle';
-        setIsChatLoading(false);
-        setCurrentToolCalls([]);
+        // Only the current reply returns the chat to idle. One that was
+        // stopped (Stop, Clear, or leaving the conversation) may still be
+        // unwinding after a new message went out, and must not end that one.
+        // Stop and Clear null the ref, and a new send replaces it.
+        const current = chatAbortRef.current;
+        if (current === null || current === chatAbortController) {
+          chatStateRef.current = 'idle';
+          setIsChatLoading(false);
+          setCurrentToolCalls([]);
+        }
       }
     },
     [
@@ -1294,8 +1304,8 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
   // Leaving the current conversation (a repo switch or a new connect) while a
   // reply streams: save its partial turn under its own key, then stop the
   // reply, or its late chunks land in whatever is shown next (messages, code
-  // references, highlights). As with Stop, the reply's own `finally` returns
-  // the chat to idle, so a message sent right after can't be reset by it.
+  // references, highlights). As with Stop, a message can go out right away:
+  // the stopped reply's `finally` leaves a newer reply's state alone.
   const leaveStreamingChat = useCallback(() => {
     if (chatStateRef.current !== 'streaming') return;
     saveStreamingChat();

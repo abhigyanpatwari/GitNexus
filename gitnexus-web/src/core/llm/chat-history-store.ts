@@ -77,11 +77,37 @@ const isObject = (value: unknown): value is Fields =>
 const arrayOf = (value: unknown, isItem: (item: Fields) => boolean): unknown[] | undefined =>
   Array.isArray(value) && value.every((item) => isObject(item) && isItem(item)) ? value : undefined;
 
-const isStep = (s: Fields) => typeof s.id === 'string' && typeof s.type === 'string';
-
 /** Absent, or a value of type `type`. */
 const isOptional = (value: unknown, type: 'string'): boolean =>
   value === undefined || typeof value === type;
+
+const STEP_TYPES: ReadonlySet<string> = new Set(['reasoning', 'tool_call', 'content']);
+const TOOL_CALL_STATUSES: ReadonlySet<string> = new Set([
+  'pending',
+  'running',
+  'completed',
+  'error',
+  'stopped',
+]);
+
+// A ToolCallInfo. ToolCallCard renders `name`, `result` and the status label
+// as they are, so a non-string there would throw while the chat renders.
+const isToolCallInfo = (value: unknown): boolean =>
+  isObject(value) &&
+  typeof value.id === 'string' &&
+  typeof value.name === 'string' &&
+  isObject(value.args) &&
+  isOptional(value.result, 'string') &&
+  typeof value.status === 'string' &&
+  TOOL_CALL_STATUSES.has(value.status);
+
+// A MessageStep. The chat panel renders `content` and `toolCall` as they are.
+const isStep = (s: Fields) =>
+  typeof s.id === 'string' &&
+  typeof s.type === 'string' &&
+  STEP_TYPES.has(s.type) &&
+  isOptional(s.content, 'string') &&
+  (s.toolCall === undefined || isToolCallInfo(s.toolCall));
 
 // An AgentToolCall as normalizeToolCalls writes it: `id` can be missing and
 // `type` is whatever the provider sent, but `name` and `args` are always set.
