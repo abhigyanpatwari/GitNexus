@@ -197,15 +197,23 @@ The legacy `tune-9p.sh` and host-directory helper remain for their existing test
 
 The image does not contain Claude Code, Codex or Cursor. `post-create.sh` installs them with `agent-clis.cjs` when the container is created, using each vendor's official installer over HTTPS, so you always get the current release and the image build never depends on a vendor release. **The first start needs network access and takes longer.** A CLI that already runs (`~/.local/bin/claude`, `codex`, `cursor-agent`) is skipped.
 
-`~/.local` is part of the container, not a named volume, so a recreated container installs the CLIs again. The CLIs update themselves afterwards.
+`~/.local` is the named volume `agent-local-<id>`, so the CLIs install once: a rebuild or recreation reuses the volume and finds them in place, and they update themselves afterwards. To force a reinstall of one CLI, delete its launcher in `~/.local/bin` and run `node .devcontainer/agent-clis.cjs`; to reinstall all of them, remove the container, then only the `agent-local-<id>` volume, and create the container again. Anything under `~/.local` persists, so the image keeps its own files elsewhere (Bun is in `~/.bun`).
 
 A failed install never fails container creation. It prints one warning per CLI and carries on with the others:
 
 ```text
-[agent-clis] WARNING: could not install Codex (download failed: curl: (6) Could not resolve host: chatgpt.com). The container works without it; install it later with: curl --proto =https --proto-redir =https -fsSL --retry 3 --max-time 120 https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh
+[agent-clis] WARNING: could not install Codex (download failed: curl: (6) Could not resolve host: chatgpt.com). The container works without it. Install it later with: node .devcontainer/agent-clis.cjs (applies the host CA bundle, if one was passed in). Or run the vendor installer directly: curl --proto =https --proto-redir =https -fsSL --retry 3 --max-time 120 https://chatgpt.com/codex/install.sh | CODEX_NON_INTERACTIVE=1 sh (behind a TLS-intercepting proxy, first point CURL_CA_BUNDLE and SSL_CERT_FILE at a PEM bundle that includes your CA).
 ```
 
-Run that command, or `node .devcontainer/agent-clis.cjs` to retry all three, then `node .devcontainer/agent-setup.cjs` to configure what was missing. `node .devcontainer/doctor.cjs` lists each CLI's version or the command to install it. The installers inherit the container's environment, so a CA bundle in `CURL_CA_BUNDLE` or `SSL_CERT_FILE` applies to them; see Troubleshooting.
+Run `node .devcontainer/agent-clis.cjs` to retry all three (it skips what is installed), then `node .devcontainer/agent-setup.cjs` to configure what was missing. `node .devcontainer/doctor.cjs` lists each CLI's version or how to install it.
+
+### Behind a TLS-intercepting proxy
+
+When the host has `NODE_EXTRA_CA_CERTS` set to a PEM bundle, the CLI installs trust it too. `initialize-volumes.cjs` copies the file into the read-only `/host` snapshot as `/host/.devcontainer-extra-ca.pem`, and `agent-clis.cjs` builds a temporary bundle of the system roots plus that file, as `build-ca.sh` does for the image build. It sets `CURL_CA_BUNDLE`, `SSL_CERT_FILE` and `NODE_EXTRA_CA_CERTS` for the download and the installer only, then deletes the bundle. TLS verification stays on, and the image never contains the bundle. The log shows `[agent-clis] <CLI>: trusting the host CA bundle (NODE_EXTRA_CA_CERTS)`.
+
+The file is accepted when it is a regular file (a symlink is followed and copied as its contents) of at most 4 MiB that holds a PEM certificate. Anything else prints `[volumes] NODE_EXTRA_CA_CERTS not passed to the container: <reason>` on the host and is skipped without failing initialization. With the variable unset or unusable, an earlier copy is removed.
+
+`initializeCommand` runs on the host at every container start, so the copy is refreshed each time. VS Code must have been started with the variable set (restart it after changing its environment). The installs themselves run at container creation, so after changing the bundle either rebuild/recreate the container, or restart it and run `node .devcontainer/agent-clis.cjs` in the existing one.
 
 ## First-time CLI authentication
 
@@ -320,7 +328,7 @@ claude plugin test .devcontainer/agent-assets/side-panels
 
 ## Rebuild / reset
 
-- **Rebuild Container** reuses source, snapshots, credentials, sessions, dependencies, and caches. An initialized source volume is never re-seeded.
+- **Rebuild Container** reuses source, snapshots, credentials, sessions, dependencies, caches, and the installed CLIs (`agent-local-<id>`). An initialized source volume is never re-seeded.
 - **Rebuild Container Without Cache** refreshes image layers while retaining volumes.
 - For ownership errors, first rebuild: source preparation runs as root, and lifecycle hooks repair writable config and dependency volumes.
 - To reset a CLI, back up its container-only configuration/plugins, then remove only its `<cli>-config-<id>` volume after removing the container. Reopening seeds from the existing snapshot. Separate session volumes remain.
@@ -332,9 +340,14 @@ claude plugin test .devcontainer/agent-assets/side-panels
 
 Claude Code, Codex, and Cursor are not pinned and not part of the image: they install the latest release when the container is created (see Installing the CLIs). Bun's version is pinned by `BUN_VERSION` in `.devcontainer/devcontainer.json` `build.args`; the Node base image is pinned by digest in the Dockerfile.
 
-The Dockerfile downloads Bun's release artifact for `BUN_VERSION` and checks it against the SHA-256 values of the `linux-x64` and `linux-aarch64` builds in that release's published `SHASUMS256.txt` (`https://github.com/oven-sh/bun/releases/download/bun-v<version>/SHASUMS256.txt`). When you change `BUN_VERSION`, replace both values in the Dockerfile from that file.
+The Dockerfile downloads Bun's release artifact for `BUN_VERSION` and checks it against the SHA-256 values of the `linux-x64`, `linux-x64-baseline` and `linux-aarch64` builds in that release's published `SHASUMS256.txt` (x64 takes the baseline build when the build machine has no AVX2, as Bun's own installer does) (`https://github.com/oven-sh/bun/releases/download/bun-v<version>/SHASUMS256.txt`). When you change `BUN_VERSION`, replace all three values in the Dockerfile from that file.
 
-Codex's standalone packages live under `~/.codex/packages/standalone`, inside the persistent config volume; its launcher is `~/.local/bin/codex`. A config volume reused from an older image keeps its packages; running the installer again restores the `~/.local/bin/codex` launcher. The older image's `~/.local/share/codex-standalone` seed is no longer used.
+Codex's standalone packages live under `~/.codex/packages/standalone`, inside the persistent config volume; its launcher is `~/.local/bin/codex`, inside `agent-local-<id>`. Reused volumes behave as follows:
+
+- **Both volumes kept** (the usual rebuild): the launcher runs, nothing is downloaded.
+- **`agent-local-<id>` is new** (first rebuild after this change, or after removing it) and `codex-config-<id>` has packages from an older image: the launcher is missing, so the installer runs once and restores it, reusing the packages if it finds them or downloading a newer release. Credentials, config and sessions are not touched.
+- **`codex-config-<id>` reset but `agent-local-<id>` kept**: the launcher is a dangling link, `codex --version` fails, and the installer reinstalls.
+- The older image's `~/.local/share/codex-standalone` seed is gone with that image and is no longer used.
 
 ## Troubleshooting
 
@@ -344,12 +357,7 @@ PEM CA bundle. Restart VS Code if you changed its environment, then run
 **Dev Containers: Rebuild Container**. BuildKit mounts the bundle only during
 the download steps, which keep TLS verification enabled.
 
-That bundle is **not** available in the running container, so the CLI installs at
-container start do not use it. Behind a TLS-intercepting proxy they warn with the
-same `SSL certificate problem` and the manual command. To make them work, put the
-PEM bundle (system roots plus yours) somewhere inside the container and export
-`CURL_CA_BUNDLE` and `SSL_CERT_FILE` to it before running the command or
-`node .devcontainer/agent-clis.cjs`.
+The same bundle is used for the CLI installs at container start; see Installing the CLIs. If they still report `SSL certificate problem`, check the `[volumes]` output of the last start for a rejected bundle.
 
 If a native addon fails with `GLIBCXX_3.4.31 not found`, run **Dev Containers:
 Rebuild Container** after updating this checkout. The image uses Debian 13
