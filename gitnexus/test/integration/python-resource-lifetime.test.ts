@@ -763,3 +763,45 @@ describe('cleanup replacement the syntax cannot place', () => {
     120_000,
   );
 });
+
+it('follows builtins.next under an alias, a namespace, a copy and a walrus (CPython 3.13)', async () => {
+  // `python3.13 run.py` in the fixture asserts every spelling is builtins.next:
+  // the patched generators' cleanup runs the replacement, owner_Untouched's
+  // runs its declared close. Unresolved spellings used to mark every `close`
+  // lifetime unknown, owner_Untouched's included.
+  const repo = fileURLToPath(new URL('../fixtures/python-builtin-next-aliases/', import.meta.url));
+  const { graph } = await runPipelineFromRepo(repo, () => {}, {});
+  const edgesOf = (name: string) => {
+    const owner = graph.nodes.find((node) => node.properties.name === `owner_${name}`);
+    if (!owner) throw new Error(`Missing owner_${name}`);
+    return graph.relationships.filter((edge) => edge.sourceId === owner.id);
+  };
+  for (const name of ['Aliased', 'Namespaced', 'Copied', 'Walrus']) {
+    const edges = edgesOf(name);
+    expect(
+      edges.filter((edge) => edge.type === 'OWNS_RESOURCE'),
+      name,
+    ).toEqual([]);
+    const unknown = edges.filter((edge) => edge.reason.includes('ownership unknown'));
+    expect(
+      unknown.map((edge) => edge.reason),
+      name,
+    ).toEqual([
+      'cleanup call site (ownership unknown): indexed code can replace the cleanup method',
+    ]);
+    expect(graph.getNode(unknown[0].targetId)?.properties).toMatchObject({
+      name: 'close call',
+      filePath: 'dependencies.py',
+    });
+  }
+  const owned = edgesOf('Untouched').filter((edge) => edge.type === 'OWNS_RESOURCE');
+  expect(owned.map((edge) => [edge.confidence, graph.getNode(edge.targetId)?.properties])).toEqual([
+    [0.85, expect.objectContaining({ name: 'resource', filePath: 'dependencies.py' })],
+  ]);
+  const cleanup = graph.relationships.filter(
+    (edge) => edge.sourceId === owned[0].targetId && edge.type === 'CLEANUP_AT',
+  );
+  expect(cleanup.map((edge) => graph.getNode(edge.targetId)?.properties)).toEqual([
+    expect.objectContaining({ name: 'explicit close', filePath: 'dependencies.py' }),
+  ]);
+}, 120_000);

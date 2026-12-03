@@ -13,11 +13,12 @@ import { pythonStringLiteral } from './string-literal.js';
 type Value =
   | { kind: 'name'; name: string; range: Range; member?: string }
   | { kind: 'call'; range: Range }
-  | { kind: 'next'; range: Range; iterator: Value }
+  | { kind: 'next'; callee: Name; iterator: Value }
   | { kind: 'unknown' };
 
 type Name = Extract<Value, { kind: 'name' }>;
 const mutators = new Set(['setattr', 'delattr']);
+const nextBuiltin = new Set(['next']);
 
 export interface CleanupWrites {
   writes: { method: string; receiver: Value; callee?: Name }[];
@@ -36,7 +37,8 @@ const special = new Set([
   '__setattr__',
 ]);
 
-function value(node: SyntaxNode | null): Value {
+/** `nextNames` are the spellings that may denote the builtin `next`. */
+function value(node: SyntaxNode | null, nextNames: ReadonlySet<string> = nextBuiltin): Value {
   if (node?.type === 'identifier') return { kind: 'name', name: node.text, range: span(node) };
   if (node?.type === 'attribute') {
     const object = node.childForFieldName('object');
@@ -45,14 +47,18 @@ function value(node: SyntaxNode | null): Value {
       return { kind: 'name', name: object.text, range: span(object), member: member.text };
   }
   if (node?.type === 'call') {
-    const fn = node.childForFieldName('function');
+    const callee = value(node.childForFieldName('function'));
     const args = node.childForFieldName('arguments');
-    if (fn?.type === 'identifier' && fn.text === 'next' && args?.namedChildCount === 1) {
+    if (
+      callee.kind === 'name' &&
+      (callee.member ? nextBuiltin.has(callee.member) : nextNames.has(callee.name)) &&
+      args?.namedChildCount === 1
+    ) {
       const iterator = args.firstNamedChild;
       if (iterator?.type === 'identifier')
-        return { kind: 'next', range: span(fn), iterator: value(iterator) };
+        return { kind: 'next', callee, iterator: value(iterator) };
       if (iterator?.type === 'call')
-        return { kind: 'next', range: span(fn), iterator: { kind: 'call', range: span(iterator) } };
+        return { kind: 'next', callee, iterator: { kind: 'call', range: span(iterator) } };
     }
     return { kind: 'call', range: span(node) };
   }
@@ -66,35 +72,36 @@ function bindingSides(node: SyntaxNode): [SyntaxNode | null, SyntaxNode | null] 
     : [node.childForFieldName('left'), node.childForFieldName('right')];
 }
 
-/** A mutator bound under another name, or a plain name copied from another. */
-function mutationBinding(
+/** A builtin bound under another name, or a plain name copied from another. */
+function builtinBinding(
   node: SyntaxNode,
-): { name: string; mutator: true } | { name: string; source: string } | undefined {
+  builtins: ReadonlySet<string>,
+): { name: string; builtin: true } | { name: string; source: string } | undefined {
   if (node.type === 'aliased_import') {
     const imported = node.childForFieldName('name');
     const alias = node.childForFieldName('alias');
-    return alias && imported && mutators.has(imported.text)
-      ? { name: alias.text, mutator: true }
+    return alias && imported && builtins.has(imported.text)
+      ? { name: alias.text, builtin: true }
       : undefined;
   }
   const [name, rhs] = bindingSides(node);
   if (name?.type !== 'identifier') return;
   if (rhs?.type === 'attribute') {
     const member = rhs.childForFieldName('attribute');
-    return member && mutators.has(member.text) ? { name: name.text, mutator: true } : undefined;
+    return member && builtins.has(member.text) ? { name: name.text, builtin: true } : undefined;
   }
   return rhs?.type === 'identifier' ? { name: name.text, source: rhs.text } : undefined;
 }
 
 /** A syntax prefilter keeps ordinary calls out of the durable side channel.
  * Lexical lookup below decides whether a candidate actually denotes the builtin. */
-function mutationNames(bindings: readonly SyntaxNode[]): Set<string> {
-  const names = new Set(mutators);
+function builtinNames(bindings: readonly SyntaxNode[], builtins: ReadonlySet<string>): Set<string> {
+  const names = new Set(builtins);
   const aliases = new Map<string, string[]>();
   for (const node of bindings) {
-    const binding = mutationBinding(node);
+    const binding = builtinBinding(node, builtins);
     if (binding === undefined) continue;
-    if ('mutator' in binding) {
+    if ('builtin' in binding) {
       names.add(binding.name);
       continue;
     }
@@ -211,13 +218,16 @@ function recordMutatorCall(node: SyntaxNode, names: ReadonlySet<string>, record:
   }
 }
 
-function valueAssignments(bindings: readonly SyntaxNode[]): CleanupWrites['assignments'] {
+function valueAssignments(
+  bindings: readonly SyntaxNode[],
+  nextNames: ReadonlySet<string>,
+): CleanupWrites['assignments'] {
   const assignments: CleanupWrites['assignments'] = [];
   for (const assignment of bindings) {
     if (assignment.type === 'aliased_import') continue;
     const [name, right] = bindingSides(assignment);
     if (name?.type !== 'identifier') continue;
-    const rhs = value(right);
+    const rhs = value(right, nextNames);
     // Lexical claims span an assignment statement, but only a walrus's name.
     const declaration = assignment.type === 'named_expression' ? name : assignment;
     if (rhs.kind !== 'unknown')
@@ -231,11 +241,12 @@ function valueAssignments(bindings: readonly SyntaxNode[]): CleanupWrites['assig
 export function pythonCleanupWrites(root: SyntaxNode): CleanupWrites | undefined {
   const writes: CleanupWrites['writes'] = [];
   const bindings = root.descendantsOfType(['aliased_import', 'assignment', 'named_expression']);
-  const names = mutationNames(bindings);
+  const names = builtinNames(bindings, mutators);
+  const nextNames = builtinNames(bindings, nextBuiltin);
   const record: RecordWrite = (receiver, attribute, callee) => {
     const method = attribute === undefined || special.has(attribute) ? '*' : attribute;
     if (method === '*' || method === 'close' || method === 'aclose')
-      writes.push({ method, receiver: value(receiver), ...(callee && { callee }) });
+      writes.push({ method, receiver: value(receiver, nextNames), ...(callee && { callee }) });
   };
   for (const node of root.descendantsOfType(['attribute', 'call', 'subscript'])) {
     if (node.type === 'attribute') recordAttributeWrite(node, record);
@@ -243,7 +254,7 @@ export function pythonCleanupWrites(root: SyntaxNode): CleanupWrites | undefined
     else recordMutatorCall(node, names, record);
   }
   if (!writes.length) return;
-  return { writes, assignments: valueAssignments(bindings) };
+  return { writes, assignments: valueAssignments(bindings, nextNames) };
 }
 
 /** Move every recorded range, e.g. from an extracted notebook buffer to the
@@ -252,17 +263,18 @@ export function mapCleanupWrites(
   writes: CleanupWrites,
   map: (range: Range) => Range,
 ): CleanupWrites {
+  const name = (item: Name): Name => ({ ...item, range: map(item.range) });
   const move = (item: Value): Value => {
     if (item.kind === 'unknown') return item;
     if (item.kind === 'next')
-      return { ...item, range: map(item.range), iterator: move(item.iterator) };
+      return { ...item, callee: name(item.callee), iterator: move(item.iterator) };
     return { ...item, range: map(item.range) };
   };
   return {
     writes: writes.writes.map((write) => ({
       ...write,
       receiver: move(write.receiver),
-      ...(write.callee && { callee: { ...write.callee, range: map(write.callee.range) } }),
+      ...(write.callee && { callee: name(write.callee) }),
     })),
     assignments: writes.assignments.map((assignment) => ({
       declarationRange: map(assignment.declarationRange),
@@ -326,32 +338,38 @@ function builtinMutationImports(file: ParsedFile): Map<string, string> {
 }
 
 /** One step from a callee spelling: a verdict, or the name it was copied from. */
-function mutationStep(context: WriteContext, current: Name, member: string | undefined) {
+function builtinStep(
+  context: WriteContext,
+  current: Name,
+  member: string | undefined,
+  builtins: ReadonlySet<string>,
+) {
   const scope = scopeAt(context, current.range);
   if (!scope) return false;
   const claim = claimAt(context, scope, current);
-  if (claim.status === 'absent') return !member && mutators.has(current.name);
+  if (claim.status === 'absent') return !member && builtins.has(current.name);
   const selected = claim.claims.length === 1 ? claim.claims[0] : undefined;
   if (!selected || claim.scope?.filePath !== context.file.filePath) return false;
   const key = sourceRangeKey(selected.range);
   if (selected.kind === 'import') {
     const imported = context.builtinImports.get(current.name + '\0' + key);
     return member
-      ? imported === 'builtins' && mutators.has(member)
-      : imported !== undefined && mutators.has(imported);
+      ? imported === 'builtins' && builtins.has(member)
+      : imported !== undefined && builtins.has(imported);
   }
   const rhs = context.assignments.get(key);
   if (rhs?.kind !== 'name' || (member && rhs.member)) return false;
   return rhs;
 }
 
-function isMutationBuiltin(context: WriteContext, start: Name): boolean {
+/** Whether a callee spelling denotes one of `builtins`, through imports and copies. */
+function isBuiltin(context: WriteContext, start: Name, builtins: ReadonlySet<string>): boolean {
   let current = start;
   let member = start.member;
   const seen = new Set<Name>();
   while (!seen.has(current)) {
     seen.add(current);
-    const step = mutationStep(context, current, member);
+    const step = builtinStep(context, current, member, builtins);
     if (typeof step === 'boolean') return step;
     member ??= step.member;
     current = step;
@@ -410,16 +428,6 @@ function callTarget(context: WriteContext, range: Range, yielded: boolean) {
   return target?.type === expected ? target : undefined;
 }
 
-/** Whether `next` at this position is the builtin: unbound, or imported from
- * builtins under that name. */
-function isBuiltinNext(context: WriteContext, scope: Scope, position: Range): boolean {
-  const claim = lookupNameClaim(scope, 'next', context.indexes, { position, purpose: 'value' });
-  if (claim.status === 'absent') return true;
-  const selected = claim.claims.length === 1 ? claim.claims[0] : undefined;
-  if (selected?.kind !== 'import' || claim.scope?.filePath !== context.file.filePath) return false;
-  return context.builtinImports.get('next\0' + sourceRangeKey(selected.range)) === 'next';
-}
-
 function resolveWriteReceiver(context: WriteContext, start: Value): SymbolDefinition | undefined {
   let current = start;
   let yielded = false;
@@ -427,15 +435,14 @@ function resolveWriteReceiver(context: WriteContext, start: Value): SymbolDefini
   while (current.kind !== 'unknown' && !visited.has(current)) {
     visited.add(current);
     if (current.kind === 'call') return callTarget(context, current.range, yielded);
-    const position = current.range;
-    const scope = scopeAt(context, position);
-    if (!scope) return;
     if (current.kind === 'next') {
-      if (yielded || !isBuiltinNext(context, scope, position)) return;
+      if (yielded || !isBuiltin(context, current.callee, nextBuiltin)) return;
       yielded = true;
       current = current.iterator;
       continue;
     }
+    const scope = scopeAt(context, current.range);
+    if (!scope) return;
     const step = receiverNameStep(context, scope, current, yielded);
     if ('done' in step) return step.done;
     current = step.next;
@@ -461,6 +468,6 @@ export function cleanupWriteTargets(
     targetAt,
   };
   return writes.writes
-    .filter((w) => !w.callee || isMutationBuiltin(context, w.callee))
+    .filter((w) => !w.callee || isBuiltin(context, w.callee, mutators))
     .map((w) => ({ method: w.method, receiver: resolveWriteReceiver(context, w.receiver) }));
 }
