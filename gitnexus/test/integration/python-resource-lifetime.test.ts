@@ -808,7 +808,7 @@ it('follows builtins.next under an alias, a namespace, a copy and a walrus (CPyt
 
 // Negative fixtures: `python3.13 run.py` shows the later star import rebinds the
 // name, so the write lands on a Decoy from helpers rather than a yielded instance.
-it.each(['alias', 'named'])(
+it.each(['alias', 'named', 'same-line'])(
   'leaves a builtins.next import that a later star import rebinds unresolved (%s)',
   async (variant) => {
     const repo = fileURLToPath(
