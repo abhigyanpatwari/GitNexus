@@ -756,6 +756,78 @@ const COMPILER_CHECKED: {
     components: ['a'],
     validPhp: true,
   },
+  {
+    name: 'arguments padded with characters PHP does not read as whitespace',
+    template:
+      "@include( 'z.nbsp') @include('z.ls' ) @include(﻿'z.bom') @includeWhen($c, \v'z.vt') @include(\f'z.ff') @include('z.after')",
+    views: ['z.after'],
+    components: [],
+    validPhp: false,
+  },
+  {
+    name: 'arguments padded with tabs and line breaks',
+    template: "@include(\t'z.tab'\n) @include(\r\n'z.crlf')",
+    views: ['z.crlf', 'z.tab'],
+    components: [],
+    validPhp: true,
+  },
+  {
+    name: 'array( split from its parenthesis by a vertical tab, a form feed, a newline',
+    template:
+      "@includeFirst(array\v('z.vt')) @includeFirst(array\f('z.ff')) @includeFirst(array\n('z.nl'))",
+    views: ['z.nl'],
+    components: [],
+    validPhp: false,
+  },
+  {
+    name: 'unquoted value ending in a backslash before a space',
+    template: "<x-a b=c\\ d /> @include('z.after')",
+    views: [],
+    components: ['a'],
+    validPhp: false,
+  },
+  {
+    name: 'unquoted value with a backslash and a no-break space (one value)',
+    template: "<x-a b=c\\ d /> @include('z.after')",
+    views: ['z.after'],
+    components: ['a'],
+    validPhp: true,
+  },
+  {
+    name: 'unquoted value with a backslash and a vertical tab (two attributes)',
+    template: "<x-a b=c\\\vd /> @include('z.after')",
+    views: [],
+    components: ['a'],
+    validPhp: false,
+  },
+  {
+    name: 'attribute bag without whitespace before it is an echo, whose quote stays open',
+    template: "<x-a b=\"x{{ $attributes ' }}\" /> @include('z.after')",
+    views: [],
+    components: ['a'],
+    validPhp: false,
+  },
+  {
+    name: 'attribute bag opened with a no-break space is an echo too',
+    template: "<x-a b=\"x {{ $attributes ' }}\" /> @include('z.after')",
+    views: [],
+    components: ['a'],
+    validPhp: false,
+  },
+  {
+    name: 'echo with a stray quote in an attribute',
+    template: "<x-a b=\"{{ $v ' }}\" /> @include('z.after')",
+    views: [],
+    components: ['a'],
+    validPhp: false,
+  },
+  {
+    name: 'a repeated attribute keeps its last value',
+    template: '<x-a b="x" b=c\\ /> @include(\'z.after\')',
+    views: [],
+    components: ['a'],
+    validPhp: false,
+  },
 ];
 
 describe('extractBladeViewReferences matches the compiled template', () => {
@@ -776,6 +848,19 @@ describe('extractBladeViewReferences on adversarial templates', () => {
   it('matches a slot name with tens of thousands of dashed words without overflowing the stack', () => {
     const template = `<x-slot:a${'-b'.repeat(20_000)}>@include('z.in')</x-slot>`;
     expect(extractBladeViewReferences(template).views).toEqual(['z.in']);
+  });
+
+  it.each([
+    ['unclosed @class(', '@class(', 8_000],
+    ['@a(( ) pairs that never close', '@a(( ) ', 8_000],
+    ['@include( with an open string', "@include('a.b' ", 8_000],
+    ['@extends( footers whose list never closes', '@extends(( ) ', 4_000],
+    ['@extendsFirst([ arrays that never close', '@extendsFirst([() ', 4_000],
+    ['<x-a @class( tags', '<x-a @class(', 8_000],
+  ])('reads a run of %s in linear time', (_name, piece, count) => {
+    const started = performance.now();
+    expect(extractBladeViewReferences(piece.repeat(count)).views).toEqual([]);
+    expect(performance.now() - started).toBeLessThan(3_000);
   });
 
   it('finds the end of attribute-bag candidates in linear time', () => {

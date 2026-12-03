@@ -20,6 +20,7 @@
 import { isBladeTemplateFilename } from 'gitnexus-shared';
 import type { TemplateLinker } from '../../language-provider.js';
 import { compileComponentTags } from './blade-component-tags.js';
+import { inlineHtmlSegments, skipQuoted } from './php-inline-html.js';
 import { BLADE_VIEW_REFERENCE_REASON } from './query-provider.js';
 
 /** Laravel's default view directory, relative to the application root. */
@@ -58,6 +59,18 @@ const VIEW_ARGUMENT_INDEXES: Readonly<Record<string, readonly number[]>> = {
 const VIEW_ARRAY_DIRECTIVES = new Set(['extendsFirst', 'includeFirst', 'componentFirst']);
 const STRING_LITERAL_RE = /^(['"])([^'"]*)\1$/;
 const OPENERS = '([{';
+
+/** PHP's whitespace between tokens: space, tab, newline and carriage return (not `\v`, `\f`, NBSP…). */
+const isPhpSpace = (ch: string): boolean => ch === ' ' || ch === '\t' || ch === '\n' || ch === '\r';
+
+/** `trim()` for PHP's whitespace, not JavaScript's (which also strips NBSP, U+2028, U+FEFF…). */
+const trimPhp = (text: string): string => {
+  let from = 0;
+  let to = text.length;
+  while (from < to && isPhpSpace(text[from])) from++;
+  while (to > from && isPhpSpace(text[to - 1])) to--;
+  return text.slice(from, to);
+};
 const CLOSERS = ')]}';
 /** `x-dynamic-component` is Laravel's own `DynamicComponent` class, never a project file. */
 const FRAMEWORK_COMPONENTS = new Set(['dynamic-component']);
@@ -79,8 +92,6 @@ const BLADE_VERBATIM_RE = /(?<!@)@verbatim[\s\S]*?@endverbatim/g;
  * pattern.
  */
 const BLADE_PHP_BLOCK_RE = /(?<!@)@php[\s\S]*?@endphp/g;
-/** Opens a raw PHP section, which ends at its closing `?>` (see `rawPhpEnd`). */
-const RAW_PHP_OPEN_RE = /<\?(?:php\b|=)/g;
 /** Letters, digits, `_`, `-`, `.` and `/` only: rejects `$var`, `{$x}` and `namespace::name`. */
 const STATIC_VIEW_NAME_RE = /^[\w\-./]+$/;
 
@@ -103,15 +114,6 @@ const skipPhpComment = (text: string, i: number): number => {
   return -1;
 };
 
-/** Index just past a quoted string starting at `i`, or -1 when no quote starts there. */
-const skipQuoted = (text: string, i: number): number => {
-  const quote = text[i];
-  if (quote !== "'" && quote !== '"') return -1;
-  let j = i + 1;
-  while (j < text.length && text[j] !== quote) j += text[j] === '\\' ? 2 : 1;
-  return Math.min(j + 1, text.length);
-};
-
 interface ArgumentScan {
   args: string[];
   current: string;
@@ -121,11 +123,11 @@ interface ArgumentScan {
 /** Feed one code character to the scan; true when it closes the argument list. */
 const stepArgument = (scan: ArgumentScan, ch: string): boolean => {
   if (scan.depth === 0 && CLOSERS.includes(ch)) {
-    scan.args.push(scan.current.trim());
+    scan.args.push(trimPhp(scan.current));
     return true;
   }
   if (scan.depth === 0 && ch === ',') {
-    scan.args.push(scan.current.trim());
+    scan.args.push(trimPhp(scan.current));
     scan.current = '';
     return false;
   }
@@ -163,6 +165,88 @@ const scanArgumentList = (text: string, start: number): ArgumentScan & { end: nu
   return { ...scan, end: -1 };
 };
 
+/** The scan tables of one text (see `buildArgumentIndex`). */
+interface ArgumentIndex {
+  /** For a boundary `p`: the index just past the first closer at depth 0 on a scan from `p`, or -1. */
+  closeEnd: Int32Array;
+  /** For a boundary `p`: the first comma at depth 0 on a scan from `p` that has not closed by then, or -1. */
+  topComma: Int32Array;
+  /** The last index of a character that can start a comment (`#` or `/`), or -1. */
+  lastCommentChar: number;
+  /** Index just past the quoted string or PHP comment starting at `p`, or -1 when none starts there. */
+  literalEnd: (p: number) => number;
+}
+
+/**
+ * The index of the quoted strings and comments of `text`: where the quote loop
+ * of `skipQuoted` stops from every position (hopping over `\x`), the next
+ * newline and the next block-comment close, in one right to left pass.
+ */
+const buildLiteralEnd = (text: string): ((p: number) => number) => {
+  const n = text.length;
+  const quoteStop = { "'": new Int32Array(n + 2), '"': new Int32Array(n + 2) };
+  const nextNewline = new Int32Array(n + 1).fill(n);
+  const nextBlockClose = new Int32Array(n + 3).fill(-1);
+  quoteStop["'"][n] = quoteStop['"'][n] = n;
+  quoteStop["'"][n + 1] = quoteStop['"'][n + 1] = n + 1;
+  for (let p = n - 1; p >= 0; p--) {
+    const ch = text[p];
+    const hop = Math.min(p + (ch === '\\' ? 2 : 1), n + 1);
+    nextNewline[p] = ch === '\n' ? p : nextNewline[p + 1];
+    nextBlockClose[p] = ch === '*' && text[p + 1] === '/' ? p : nextBlockClose[p + 1];
+    quoteStop["'"][p] = ch === "'" ? p : quoteStop["'"][hop];
+    quoteStop['"'][p] = ch === '"' ? p : quoteStop['"'][hop];
+  }
+  /** `skipPhpComment`, from the tables. */
+  const commentEnd = (p: number): number => {
+    const [ch, next] = [text[p], text[p + 1]];
+    if ((ch === '/' && next === '/') || (ch === '#' && next !== '[')) return nextNewline[p];
+    if (ch !== '/' || next !== '*') return -1;
+    return nextBlockClose[p + 2] === -1 ? n : nextBlockClose[p + 2] + 2;
+  };
+  return (p) => {
+    const ch = text[p];
+    if (ch === "'" || ch === '"') return Math.min(quoteStop[ch][p + 1] + 1, n);
+    return commentEnd(p);
+  };
+};
+
+/**
+ * What `scanArgumentList` computes from every starting point, in one right to
+ * left pass: how a scan from `p` tokenises (quotes and comments are skipped as
+ * one piece, everything else a character at a time) and where it ends. The end
+ * of a scan from `p` is a function of `p` alone: past a closer, or, after an
+ * opener, past the end of its group and then on from there. A run of unclosed
+ * `@directive(` therefore costs one lookup each, not a rescan to the end of
+ * the text each time.
+ */
+const buildArgumentIndex = (text: string): ArgumentIndex => {
+  const n = text.length;
+  const literalEnd = buildLiteralEnd(text);
+  const closeEnd = new Int32Array(n + 1);
+  const topComma = new Int32Array(n + 1);
+  closeEnd[n] = topComma[n] = -1;
+  let lastCommentChar = -1;
+  for (let p = n - 1; p >= 0; p--) {
+    const ch = text[p];
+    if (lastCommentChar === -1 && COMMENT_START_RE.test(ch)) lastCommentChar = p;
+    const literal = literalEnd(p);
+    const next = literal === -1 ? p + 1 : literal;
+    // Where the scan goes on: past a quote or comment, or past the group an opener starts (-1: unclosed).
+    const resume = OPENERS.includes(ch) ? closeEnd[next] : next;
+    if (CLOSERS.includes(ch)) {
+      closeEnd[p] = p + 1;
+      topComma[p] = -1;
+    } else if (resume === -1) {
+      closeEnd[p] = topComma[p] = -1;
+    } else {
+      closeEnd[p] = closeEnd[resume];
+      topComma[p] = ch === ',' ? p : topComma[resume];
+    }
+  }
+  return { closeEnd, topComma, lastCommentChar, literalEnd };
+};
+
 /**
  * The value of one array element: `'k' => 'v'` → `'v'`, `'v'` → `'v'`. The
  * key of an associative element is never a view, so only the part after a
@@ -181,23 +265,15 @@ const arrayElementValue = (element: string): string => {
     if (OPENERS.includes(ch)) depth++;
     else if (CLOSERS.includes(ch)) depth--;
     else if (depth === 0 && ch === '=' && element[i + 1] === '>') {
-      return element.slice(i + 2).trim();
+      return trimPhp(element.slice(i + 2));
     }
     i++;
   }
   return element;
 };
 
-/**
- * The string-literal values of an array literal (`[…]` or `array(…)`), for the
- * `…First` directives, whose candidate views are the array's values. Anything
- * else (a variable, a function call) yields nothing.
- */
-const arrayLiteralStrings = (arg: string): string[] => {
-  const open = arg.startsWith('[') ? 1 : /^array\s*\(/i.exec(arg)?.[0].length;
-  if (open === undefined) return [];
-  // An array cut short (see `segmentViews`) still yields the elements completed before the cut.
-  const elements = scanArgumentList(arg, open).args;
+/** The string literals among the elements of an array literal (`'k' => 'v'` counts as `'v'`). */
+const elementStrings = (elements: readonly string[]): string[] => {
   const strings: string[] = [];
   for (const element of elements) {
     const literal = STRING_LITERAL_RE.exec(arrayElementValue(element));
@@ -206,109 +282,16 @@ const arrayLiteralStrings = (arg: string): string[] => {
   return strings;
 };
 
-/** A heredoc (`<<<EOT`, `<<<"EOT"`) or nowdoc (`<<<'EOT'`) opener, matched at one position. */
-const HEREDOC_OPEN_RE = /<<<[ \t]*(['"]?)([A-Za-z_\x80-￿][\w\x80-￿]*)\1\r?\n/y;
-
-/** A character that can continue a PHP label. */
-const LABEL_CHAR_RE = /[\w\x80-￿]/;
-
 /**
- * Index just past the first line, from `from` on, that starts (after spaces
- * or tabs) with `label` not followed by another label character; the end of
- * the text when there is none.
+ * The string-literal values of an array literal (`[…]` or `array(…)`), for the
+ * `…First` directives, whose candidate views are the array's values. Anything
+ * else (a variable, a function call) yields nothing.
  */
-const closingLabelEnd = (text: string, from: number, label: string): number => {
-  let line = from;
-  while (line < text.length) {
-    let j = line;
-    while (text[j] === ' ' || text[j] === '\t') j++;
-    const after = j + label.length;
-    if (text.startsWith(label, j) && !LABEL_CHAR_RE.test(text[after] ?? '')) return after;
-    const newline = text.indexOf('\n', j);
-    if (newline === -1) return text.length;
-    line = newline + 1;
-  }
-  return text.length;
-};
-
-/**
- * Index just past a heredoc or nowdoc string starting at `i`, or -1 when none
- * starts there. Its body is literal text, `?>` and quotes included, up to the
- * line that starts with the closing label (indented since PHP 7.3); unclosed,
- * it runs to the end of the text.
- */
-const skipHeredoc = (text: string, i: number): number => {
-  HEREDOC_OPEN_RE.lastIndex = i;
-  const open = HEREDOC_OPEN_RE.exec(text);
-  if (open === null) return -1;
-  return closingLabelEnd(text, HEREDOC_OPEN_RE.lastIndex, open[2]);
-};
-
-/**
- * Index of the end of a `//` or `#` line comment starting at `i` (its newline,
- * or the `?>` that also ends it), or -1 when none starts there. `#[` opens a
- * PHP 8 attribute, not a comment.
- */
-const skipLineComment = (text: string, i: number): number => {
-  const isComment = text.startsWith('//', i) || (text[i] === '#' && text[i + 1] !== '[');
-  if (!isComment) return -1;
-  const newline = text.indexOf('\n', i);
-  const tag = text.indexOf('?>', i);
-  const ends = [newline, tag].filter((index) => index !== -1);
-  return ends.length === 0 ? text.length : Math.min(...ends);
-};
-
-/**
- * Index just past the PHP literal or comment starting at `i` that can hold
- * a `?>` which does not end the section (a quoted string, heredoc, nowdoc or
- * block comment), or the end of a line comment; -1 when none starts there.
- */
-const skipPhpLiteral = (text: string, i: number): number => {
-  const quoted = skipQuoted(text, i);
-  if (quoted !== -1) return quoted;
-  const heredoc = skipHeredoc(text, i);
-  if (heredoc !== -1) return heredoc;
-  return skipLineComment(text, i);
-};
-
-/**
- * Index just past the `?>` that closes a raw PHP section whose code starts
- * at `start`, or the end of the text. A `?>` inside a quoted string, a
- * heredoc or nowdoc, or a block comment does not close it; PHP ends line
- * comments at `?>` too.
- */
-const rawPhpEnd = (text: string, start: number): number => {
-  let i = start;
-  while (i < text.length) {
-    const literal = skipPhpLiteral(text, i);
-    if (literal !== -1) {
-      i = literal;
-    } else if (text.startsWith('/*', i)) {
-      const close = text.indexOf('*/', i + 2);
-      i = close === -1 ? text.length : close + 2;
-    } else if (text.startsWith('?>', i)) {
-      return i + 2;
-    } else {
-      i++;
-    }
-  }
-  return text.length;
-};
-
-/**
- * The stretches of inline HTML between raw `<?php … ?>` / `<?= … ?>` sections:
- * Blade compiles directives in each one separately (`T_INLINE_HTML` tokens).
- */
-const inlineHtmlSegments = (text: string): string[] => {
-  const segments: string[] = [];
-  let last = 0;
-  for (const match of text.matchAll(RAW_PHP_OPEN_RE)) {
-    if (match.index < last) continue;
-    segments.push(text.slice(last, match.index));
-    last = rawPhpEnd(text, match.index + match[0].length);
-  }
-  segments.push(text.slice(last));
-  return segments;
+const arrayLiteralStrings = (arg: string): string[] => {
+  const open = arg.startsWith('[') ? 1 : /^array[ \t\n\r]*\(/i.exec(arg)?.[0].length;
+  if (open === undefined) return [];
+  // An array cut short (see `segmentViews`) still yields the elements completed before the cut.
+  return elementStrings(scanArgumentList(arg, open).args);
 };
 
 /**
@@ -343,6 +326,74 @@ const directiveViews = (directive: string, args: readonly string[]): string[] =>
   return views;
 };
 
+const COMMENT_START_RE = /[#/]/;
+
+/** The end of the whitespace and comments from `i` on. */
+const skipTrivia = (text: string, i: number, index: ArgumentIndex): number => {
+  let j = i;
+  while (j < text.length) {
+    const comment = text[j] === "'" || text[j] === '"' ? -1 : index.literalEnd(j);
+    if (comment !== -1) j = comment;
+    else if (isPhpSpace(text[j])) j++;
+    else break;
+  }
+  return j;
+};
+
+/**
+ * The elements `scanArgumentList` completes in an array that never closes: the
+ * pieces between the commas at its top level, read from the index.
+ */
+const unclosedArrayElements = (text: string, open: number, index: ArgumentIndex): string[] => {
+  const elements: string[] = [];
+  for (let from = open, comma = index.topComma[from]; comma !== -1; comma = index.topComma[from]) {
+    elements.push(trimPhp(text.slice(from, comma)));
+    from = comma + 1;
+  }
+  return elements;
+};
+
+/**
+ * The views of a footer directive whose argument list never closes: those of
+ * the arguments `scanArgumentList` completes before the end of the text, of
+ * which only the first can name a view, a string literal (`extends`) or an
+ * array literal (`extendsFirst`). Reading on to the end of the text for every
+ * such directive is quadratic, so a lone string is recognised from the index,
+ * and so is an array, closed or not, when no comment can change how it reads.
+ */
+const cutShortString = (text: string, first: number, index: ArgumentIndex): string => {
+  if (text[first] !== "'" && text[first] !== '"') return '';
+  const end = index.literalEnd(first);
+  const after = skipTrivia(text, end, index);
+  // A longer argument (`'a' . $b`) is no literal; a comma or the end of the text ends this one.
+  return after === text.length || text[after] === ',' ? text.slice(first, end) : '';
+};
+
+const cutShortArray = (text: string, start: number, index: ArgumentIndex): string[] => {
+  const first = skipTrivia(text, start, index);
+  const arrayEnd = text[first] === '[' ? index.closeEnd[first + 1] : -1;
+  if (text[first] === '[' && arrayEnd === -1 && index.lastCommentChar < first) {
+    return elementStrings(unclosedArrayElements(text, first + 1, index));
+  }
+  const array = arrayEnd === -1 ? '' : text.slice(start, arrayEnd);
+  if (arrayEnd !== -1 && !COMMENT_START_RE.test(array)) {
+    return arrayLiteralStrings(trimPhp(scanArgumentList(array, 0).current));
+  }
+  const scan = scanArgumentList(text, start);
+  return arrayLiteralStrings(scan.args.length > 0 ? scan.args[0] : trimPhp(scan.current));
+};
+
+const cutShortViews = (
+  text: string,
+  start: number,
+  directive: string,
+  index: ArgumentIndex,
+): string[] => {
+  if (VIEW_ARRAY_DIRECTIVES.has(directive)) return cutShortArray(text, start, index);
+  const literal = cutShortString(text, skipTrivia(text, start, index), index);
+  return directiveViews(directive, [literal]);
+};
+
 /**
  * The view names one stretch of inline HTML compiles to, as Blade's statement
  * compiler finds them. A directive whose argument list does not close inside
@@ -354,23 +405,26 @@ const directiveViews = (directive: string, args: readonly string[]): string[] =>
 const segmentViews = (segment: string): string[] => {
   const views: string[] = [];
   const directives = new RegExp(DIRECTIVE_RE);
+  const lastParen = segment.lastIndexOf(')');
+  let index: ArgumentIndex | undefined;
   let match: RegExpExecArray | null;
   while ((match = directives.exec(segment)) !== null) {
     const name = match[1];
     const start = directives.lastIndex;
-    const scan = scanArgumentList(segment, start);
-    const isView = Object.hasOwn(VIEW_ARGUMENT_INDEXES, name);
-    if (scan.end !== -1) {
-      if (isView) views.push(...directiveViews(name, scan.args));
+    index ??= buildArgumentIndex(segment);
+    if (index.closeEnd[start] !== -1) {
+      const scan = scanArgumentList(segment, start);
+      if (Object.hasOwn(VIEW_ARGUMENT_INDEXES, name)) {
+        views.push(...directiveViews(name, scan.args));
+      }
       directives.lastIndex = scan.end;
       continue;
     }
     // Without any `)` Blade compiles no argument list; keep scanning after the name.
-    const close = segment.indexOf(')', start);
+    const close = start > lastParen ? -1 : segment.indexOf(')', start);
     if (close === -1) continue;
     if (FOOTER_DIRECTIVES.has(name)) {
-      const partial = scan.args.length > 0 ? scan.args : [scan.current.trim()];
-      views.push(...directiveViews(name, partial));
+      views.push(...cutShortViews(segment, start, name, index));
     }
     directives.lastIndex = close + 1;
   }
