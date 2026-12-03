@@ -336,6 +336,14 @@ export function cvConversionCost(
   if ((argMask & ~paramMask) !== 0) return Infinity;
   const added = paramMask & ~argMask;
   if (added === 0) return 0;
+  // Adding cv at multi-level pointer depth (e.g. `int**` -> `const int**`)
+  // is invalid in C++ [conv.qual] unless intermediate pointer levels are const.
+  if (
+    paramTypeClass.pointerDepth > 1 &&
+    argTypeClass.pointerDepth === paramTypeClass.pointerDepth
+  ) {
+    return Infinity;
+  }
   const addedCount =
     ((added & CV_CONST_BIT) !== 0 ? 1 : 0) + ((added & CV_VOLATILE_BIT) !== 0 ? 1 : 0);
   return addedCount * 0.25;

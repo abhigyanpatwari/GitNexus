@@ -772,11 +772,14 @@ describe('C++ conversion operators and temporary arg types (#1893 A3)', () => {
       `
         struct Celsius {};
         union TempUnion {};
+        struct Widget {};
+        namespace factory { int Widget(); }
         void log(double);
         void test() {
           log(Celsius{});
           log(Celsius());
           log(TempUnion());
+          log(factory::Widget());
         }
       `,
       'temps.cpp',
@@ -790,6 +793,6 @@ describe('C++ conversion operators and temporary arg types (#1893 A3)', () => {
       )
       .map((m) => JSON.parse(m['@reference.parameter-types']?.text ?? '[]'));
 
-    expect(argTypes).toEqual([['Celsius'], ['Celsius'], ['TempUnion']]);
+    expect(argTypes).toEqual([['Celsius'], ['Celsius'], ['TempUnion'], ['']]);
   });
 });

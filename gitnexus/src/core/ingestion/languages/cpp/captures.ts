@@ -1399,9 +1399,8 @@ function getTypeIdentifierName(node: SyntaxNode): string {
  * Infer argument types from a call_expression or new_expression node.
  * Used for overload disambiguation by parameter types.
  *
- * Only literal types are inferred — identifiers and complex expressions
- * return empty string (unknown) so narrowOverloadCandidates treats them
- * as any-match.
+ * Infers literals, in-scope declared identifiers, and constructed class
+ * temporaries; other complex expressions return empty string (unknown).
  */
 function inferCppCallArgTypes(node: SyntaxNode): string[] | undefined {
   const argList = node.childForFieldName('arguments');
@@ -1480,19 +1479,15 @@ function isBuiltinOperatorType(node: SyntaxNode): boolean {
   );
 }
 
-function qualifiedSimpleNameForTemporary(callee: SyntaxNode): string | undefined {
-  if (callee.type !== 'qualified_identifier') return undefined;
-  const leaf = unwrapCppQualifiedNameNode(callee);
-  return leaf === null ? '' : normalizeCppParamType(leaf.text);
-}
-
 function inferCppCallTemporaryType(node: SyntaxNode): string {
   const callee = node.childForFieldName('function');
   if (callee === null) return '';
   const candidate = normalizeCppParamType(callee.text);
   if (candidate === '') return '';
-  const lookupName = qualifiedSimpleNameForTemporary(callee) ?? candidate;
-  return lookupName !== '' && isKnownClassName(node, lookupName) ? candidate : '';
+  if (callee.type === 'qualified_identifier') {
+    return isKnownQualifiedClassName(node, candidate) ? candidate : '';
+  }
+  return isKnownClassName(node, candidate) ? candidate : '';
 }
 
 function inferCppTemporaryConstructedType(node: SyntaxNode): string {
@@ -1608,6 +1603,7 @@ function inferCppBracedInitType(node: SyntaxNode): string {
 interface CppFileLookupIndex {
   enumNames: Set<string> | null;
   classNames: Set<string> | null;
+  qualifiedClassNames: Set<string> | null;
   scopeDecls: Map<number, Map<string, SyntaxNode>>;
   fnParams: Map<number, Map<string, SyntaxNode> | null>;
 }
@@ -1615,6 +1611,7 @@ interface CppFileLookupIndex {
 let fileLookupIndex: CppFileLookupIndex = {
   enumNames: null,
   classNames: null,
+  qualifiedClassNames: null,
   scopeDecls: new Map(),
   fnParams: new Map(),
 };
@@ -1623,6 +1620,7 @@ function resetCppFileLookupIndex(): void {
   fileLookupIndex = {
     enumNames: null,
     classNames: null,
+    qualifiedClassNames: null,
     scopeDecls: new Map(),
     fnParams: new Map(),
   };
@@ -1820,10 +1818,31 @@ function normalizeCppTypeText(text: string): string {
   return t;
 }
 
+function enclosingCppTypeScopeParts(node: SyntaxNode): string[] {
+  const parts: string[] = [];
+  let cur: SyntaxNode | null = node.parent ?? null;
+  while (cur !== null) {
+    if (
+      cur.type === 'namespace_definition' ||
+      cur.type === 'class_specifier' ||
+      cur.type === 'struct_specifier' ||
+      cur.type === 'union_specifier'
+    ) {
+      const nameNode = cur.childForFieldName('name');
+      if (nameNode !== null && nameNode.text !== '') {
+        parts.unshift(normalizeCppParamType(nameNode.text));
+      }
+    }
+    cur = cur.parent;
+  }
+  return parts;
+}
+
 function collectNodeTypeNames(
   cur: SyntaxNode,
   enumNames: Set<string>,
   classNames: Set<string>,
+  qualifiedClassNames: Set<string>,
 ): void {
   const nameNode = cur.childForFieldName('name');
   if (nameNode === null) return;
@@ -1834,26 +1853,39 @@ function collectNodeTypeNames(
     cur.type === 'struct_specifier' ||
     cur.type === 'union_specifier'
   ) {
-    classNames.add(normalizeCppParamType(nameNode.text));
+    const simpleName = normalizeCppParamType(nameNode.text);
+    classNames.add(simpleName);
+    const scopeParts = enclosingCppTypeScopeParts(cur);
+    qualifiedClassNames.add([...scopeParts, simpleName].join('::'));
   }
 }
 
 function ensureTypeNamesIndexed(node: SyntaxNode): {
   enumNames: Set<string>;
   classNames: Set<string>;
+  qualifiedClassNames: Set<string>;
 } {
-  if (fileLookupIndex.enumNames !== null && fileLookupIndex.classNames !== null) {
-    return { enumNames: fileLookupIndex.enumNames, classNames: fileLookupIndex.classNames };
+  if (
+    fileLookupIndex.enumNames !== null &&
+    fileLookupIndex.classNames !== null &&
+    fileLookupIndex.qualifiedClassNames !== null
+  ) {
+    return {
+      enumNames: fileLookupIndex.enumNames,
+      classNames: fileLookupIndex.classNames,
+      qualifiedClassNames: fileLookupIndex.qualifiedClassNames,
+    };
   }
   let root: SyntaxNode = node;
   while (root.parent !== null) root = root.parent;
   const enumNames = new Set<string>();
   const classNames = new Set<string>();
+  const qualifiedClassNames = new Set<string>();
   const stack: SyntaxNode[] = [root];
   while (stack.length > 0) {
     const cur = stack.pop();
     if (cur === undefined) continue;
-    collectNodeTypeNames(cur, enumNames, classNames);
+    collectNodeTypeNames(cur, enumNames, classNames, qualifiedClassNames);
     for (let i = 0; i < cur.childCount; i++) {
       const child = cur.child(i);
       if (child !== null) stack.push(child);
@@ -1861,7 +1893,8 @@ function ensureTypeNamesIndexed(node: SyntaxNode): {
   }
   fileLookupIndex.enumNames = enumNames;
   fileLookupIndex.classNames = classNames;
-  return { enumNames, classNames };
+  fileLookupIndex.qualifiedClassNames = qualifiedClassNames;
+  return { enumNames, classNames, qualifiedClassNames };
 }
 
 function isKnownEnumName(node: SyntaxNode, typeName: string): boolean {
@@ -1875,6 +1908,21 @@ function isKnownEnumName(node: SyntaxNode, typeName: string): boolean {
 function isKnownClassName(node: SyntaxNode, typeName: string): boolean {
   if (typeName === '' || typeName === 'unknown') return false;
   return ensureTypeNamesIndexed(node).classNames.has(typeName);
+}
+
+function isKnownQualifiedClassName(node: SyntaxNode, qualifiedName: string): boolean {
+  const { qualifiedClassNames } = ensureTypeNamesIndexed(node);
+  const trimmed = qualifiedName.replace(/^::/, '');
+  if (trimmed === '') return false;
+  if (qualifiedName.startsWith('::')) return qualifiedClassNames.has(trimmed);
+
+  const scopeParts = enclosingCppTypeScopeParts(node);
+  for (let depth = scopeParts.length; depth >= 0; depth--) {
+    const prefix = scopeParts.slice(0, depth).join('::');
+    const fullName = prefix === '' ? trimmed : `${prefix}::${trimmed}`;
+    if (qualifiedClassNames.has(fullName)) return true;
+  }
+  return false;
 }
 
 /**

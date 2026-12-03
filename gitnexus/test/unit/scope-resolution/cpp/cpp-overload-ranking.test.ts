@@ -363,6 +363,13 @@ describe('cppConversionRank cv-qualifier ranking (#1893 A4)', () => {
     // const T* cannot lose const when converting to void*, only const void*.
     expect(cppConversionRank('int', 'void', constPointer('int'), pointer('void'))).toBe(Infinity);
     expect(cppConversionRank('int', 'void', constPointer('int'), constPointer('void'))).toBe(2);
+    // Multi-level pointer cv additions (int** -> const int**) are invalid in C++ [conv.qual],
+    // while identical multi-level cv (const int** -> const int**) remains exact.
+    const dblPtr = classifyCppParameterType('int', '** p', 'int** p');
+    const dblConstPtr = classifyCppParameterType('int', '** p', 'const int** p');
+    expect(cppConversionRank('int', 'int', dblPtr, dblConstPtr)).toBe(Infinity);
+    expect(cppConversionRank('int', 'int', dblConstPtr, dblConstPtr)).toBe(0);
+    expect(cppConversionRank('int', 'void', dblPtr, constPointer('void'))).toBe(2.25);
   });
 
   it('selects int& vs const int& and T* vs const T* overloads accurately', () => {
