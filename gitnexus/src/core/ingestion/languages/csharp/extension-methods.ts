@@ -28,8 +28,10 @@
  *      `accessibleNamespacesByScope` gate the namespace-sibling channel uses).
  *   3. Better conversion: a candidate wins only when its `this` type converts
  *      to every other applicable candidate's `this` type (`this Order` beats
- *      `this Entity` for an `Order` receiver). Two candidates on the same type
- *      are reported ambiguous, mirroring CS0121, so no guessed edge is written.
+ *      `this Entity` for an `Order` receiver). Known argument types narrow
+ *      same-arity overloads first, as for instance methods. Candidates still
+ *      tied on the same type are reported ambiguous, mirroring CS0121, so no
+ *      guessed edge is written.
  *
  * Not handled here, all keeping the shared behavior (no edge):
  *   - receivers whose type is not declared in the workspace (`"text".Shout()`,
@@ -44,6 +46,7 @@ import type { ReferenceSite, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
+import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import { findClassBindingInScope } from '../../scope-resolution/scope/walkers.js';
 import { csharpArityCompatibility } from './arity.js';
 
@@ -286,6 +289,27 @@ function applicableCandidates(
   );
 }
 
+/** Keep the candidates whose parameters match the call's known argument
+ *  types, using the same narrowing as instance overloads (`Pad(this Order,
+ *  int)` for `order.Pad(4)`). The receiver slot is left unknown: it was
+ *  already matched by type. Without argument types every candidate stays. */
+function narrowByArgumentTypes(
+  applicable: readonly ExtensionCandidate[],
+  site: ReferenceSite,
+): readonly ExtensionCandidate[] {
+  if (applicable.length < 2 || site.argumentTypes === undefined) return applicable;
+  const arity = site.arity === undefined ? undefined : site.arity + 1;
+  const kept = new Set(
+    narrowOverloadCandidates(
+      applicable.map((candidate) => candidate.def),
+      arity,
+      ['', ...site.argumentTypes],
+    ),
+  );
+  const narrowed = applicable.filter((candidate) => kept.has(candidate.def));
+  return narrowed.length > 0 ? narrowed : applicable;
+}
+
 /** Better conversion: a candidate wins only when its `this` type converts to
  *  every other candidate's `this` type (`Order` beats `Entity`). Otherwise,
  *  or with two candidates on one type, the call is ambiguous, as the compiler
@@ -336,7 +360,7 @@ export function resolveCsharpExtensionMember(
   }
   const supertypes = supertypeIds(ownerDef.nodeId, scopes);
   return pickBetterConversion(
-    applicableCandidates(candidates, supertypes, site, scopes),
+    narrowByArgumentTypes(applicableCandidates(candidates, supertypes, site, scopes), site),
     supertypes,
   );
 }

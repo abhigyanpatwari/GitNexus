@@ -63,6 +63,9 @@ namespace Shop.Extensions
         public static bool IsLarge(this Order order) => order.Total > 1000m;
         public static string Describe(this Order order) => "extension";
         public static string Label(this Order order) => "order";
+        // Same receiver type, same arity: the argument type picks one.
+        public static string Pad(this Order order, int width) => "width";
+        public static string Pad(this Order order, string pattern) => "pattern";
     }
 
     public static class EntityExtensions
@@ -136,6 +139,12 @@ namespace Shop.App
         }
 
         public decimal SameNameParameter(Order Order) => Order.WithTax(0.1m);
+
+        // Same-arity overloads on one receiver type: \`int\` and \`string\`
+        // arguments select different extensions, as for instance overloads.
+        public string PadByWidth(Order order) => order.Pad(4);
+
+        public string PadByPattern(Order order) => order.Pad("##");
 
         // Compound receivers: a property access and a call result.
         public decimal PropertyReceiver(Cart cart) => cart.Current.WithTax(0.1m);
@@ -273,6 +282,18 @@ const ROWS: readonly Row[] = [
   },
   // Same simple name, different class: no edge to Shop.Models.Order's extension.
   { source: 'OtherOrder', member: 'IsLarge', targets: [] },
+  // Same receiver type and arity: the literal argument type selects the
+  // overload, as it does for instance methods.
+  {
+    source: 'PadByWidth',
+    member: 'Pad',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.Pad#2~Order,int`],
+  },
+  {
+    source: 'PadByPattern',
+    member: 'Pad',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.Pad#2~Order,string`],
+  },
   // Compound receivers reach the hook through the shared all-calls path.
   {
     source: 'PropertyReceiver',
