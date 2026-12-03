@@ -55,8 +55,6 @@ import { findClassBindingInScope, isClassLike } from '../../scope-resolution/sco
 import { csharpArityCompatibility } from './arity.js';
 
 const THIS_PARAMETER = /^this\s+/u;
-/** A type ending in an array rank (`Order[]`, `Order[,]?`, `Box<int>[]`). */
-const ARRAY_TYPE = /\]\s*\??\s*$/u;
 
 interface ExtensionCandidate {
   readonly def: SymbolDefinition;
@@ -74,6 +72,14 @@ type ExtensionTable = ReadonlyMap<string, readonly ExtensionCandidate[]>;
 
 const tables = new WeakMap<ScopeResolutionIndexes, ExtensionTable>();
 
+/** Whether a type ends in an array rank (`Order[]`, `Order[,]?`,
+ *  `Box<int>[]`). String checks instead of a regex keep this linear. */
+function isArrayType(type: string): boolean {
+  const trimmed = type.trimEnd();
+  const withoutNullable = trimmed.endsWith('?') ? trimmed.slice(0, -1).trimEnd() : trimmed;
+  return withoutNullable.endsWith(']');
+}
+
 /** The `this` parameter's type as written, without `this`, `global::`,
  *  generic arguments or nullability (`Shop.Models.Order` for
  *  `this global::Shop.Models.Order?`). `undefined` when it is not a `this`
@@ -82,7 +88,7 @@ const tables = new WeakMap<ScopeResolutionIndexes, ExtensionTable>();
 function extensionReceiverTypeSpelling(parameterType: string): string | undefined {
   if (!THIS_PARAMETER.test(parameterType)) return undefined;
   let type = parameterType.replace(THIS_PARAMETER, '').trim();
-  if (ARRAY_TYPE.test(type)) return undefined;
+  if (isArrayType(type)) return undefined;
   type = type.replace(/^global\s*::\s*/u, '');
   const generic = type.indexOf('<');
   if (generic >= 0) type = type.slice(0, generic);

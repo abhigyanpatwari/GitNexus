@@ -272,6 +272,7 @@ namespace Shop.Extensions
         public static int Count(this Order[] orders) => orders.Length;
         public static int Cells(this Order[,] grid) => grid.Length;
         public static int Slots(this Order?[] orders) => orders.Length;
+        public static int Rows(this Order[] ? orders) => orders?.Length ?? 0;
     }
 }
 `;
@@ -292,6 +293,7 @@ namespace Shop.App
         public int CountOne(Order order) => order.Count();
         public int CellsOne(Order order) => order.Cells();
         public int SlotsOne(Order order) => order.Slots();
+        public int RowsOne(Order order) => order.Rows();
     }
 }
 `;
@@ -434,6 +436,7 @@ const ROWS: readonly Row[] = [
   { source: 'CountOne', member: 'Count', targets: [] },
   { source: 'CellsOne', member: 'Cells', targets: [] },
   { source: 'SlotsOne', member: 'Slots', targets: [] },
+  { source: 'RowsOne', member: 'Rows', targets: [] },
   {
     source: 'RetireLegacyOrder',
     member: 'Retire',
