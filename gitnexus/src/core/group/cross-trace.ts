@@ -539,10 +539,13 @@ async function resolveAcrossMembers(
         if (!resolveSymbol) return null;
         try {
           return { member, outcome: await resolveSymbol(member.handle, query) };
-        } catch {
+        } catch (err) {
           // A throw means the member's DB could not be queried — NOT that the
           // symbol is absent. Record it so a not_found can be flagged as
-          // possibly-incomplete rather than asserting the symbol does not exist.
+          // possibly-incomplete rather than asserting the symbol does not exist,
+          // and report it like an unreachable member: a later error result ran
+          // on incomplete group data.
+          reportCaughtFault(err);
           return { member, failed: true };
         }
       },

@@ -280,19 +280,38 @@ describe('group service fault classes', () => {
       ({ result }) => result as { result: Record<string, unknown>; meta?: Record<string, unknown> },
     );
 
+  const reachableBackend = async (registryName?: string) => ({
+    id: registryName,
+    name: registryName,
+    repoPath: `/${registryName}`,
+    storagePath: `/${registryName}/.gitnexus`,
+  });
   const unreachableBackend = async (registryName?: string) => {
     if (registryName === 'test-backend') throw new Error('registry read failed');
-    return {
-      id: registryName,
-      name: registryName,
-      repoPath: `/${registryName}`,
-      storagePath: `/${registryName}/.gitnexus`,
-    };
+    return reachableBackend(registryName);
   };
   const symbolIn = (id: string) => ({
     kind: 'ok' as const,
     symbol: { id, name: id, type: 'Function', filePath: 'src/x.ts', startLine: 1, endLine: 2 },
   });
+  /** Adds a third member, so the two endpoints can resolve in different repos. */
+  const addWorker = async (dir: string) => {
+    const file = path.join(dir, 'group.yaml');
+    const yaml = await fs.readFile(file, 'utf8');
+    await fs.writeFile(
+      file,
+      yaml.replace(
+        '  app/frontend: test-frontend\n',
+        '  app/frontend: test-frontend\n  app/worker: test-worker\n',
+      ),
+    );
+  };
+  /** `a` resolves in the frontend and `b` in the worker; anything else is not found. */
+  const endpointsAcrossRepos = async (handle: { id: string }, query: { name?: string }) =>
+    (handle.id === 'test-frontend' && query.name === 'a') ||
+    (handle.id === 'test-worker' && query.name === 'b')
+      ? symbolIn(`${handle.id}:${query.name}`)
+      : { kind: 'not_found' as const };
 
   it.each([
     ['not_found', async () => ({ kind: 'not_found' as const })],
@@ -314,29 +333,29 @@ describe('group service fault classes', () => {
   it('one unreachable member makes a later error result a server fault', async () => {
     // A third member resolves too, so the trace reaches the bridge, which was
     // never synced: alone, that error is the caller's.
-    const { result, meta } = await traceThroughServer(
-      async (dir) => {
-        const file = path.join(dir, 'group.yaml');
-        const yaml = await fs.readFile(file, 'utf8');
-        await fs.writeFile(
-          file,
-          yaml.replace(
-            '  app/frontend: test-frontend\n',
-            '  app/frontend: test-frontend\n  app/worker: test-worker\n',
-          ),
-        );
-      },
-      {
-        resolveRepo: unreachableBackend,
-        trace: vi.fn(),
-        resolveSymbol: vi.fn(async (handle: { id: string }, query: { name?: string }) =>
-          (handle.id === 'test-frontend' && query.name === 'a') ||
-          (handle.id === 'test-worker' && query.name === 'b')
-            ? symbolIn(`${handle.id}:${query.name}`)
-            : { kind: 'not_found' as const },
-        ),
-      },
-    );
+    const { result, meta } = await traceThroughServer(addWorker, {
+      resolveRepo: unreachableBackend,
+      trace: vi.fn(),
+      resolveSymbol: vi.fn(endpointsAcrossRepos),
+    });
+    expect(result).toMatchObject({
+      status: 'error',
+      error: expect.stringMatching(/^No bridge\.lbug/),
+    });
+    expect(meta?.[MCP_FAULT_META_KEY]).toBe('server');
+  });
+
+  it('a member whose symbol lookup fails makes a later error result a server fault', async () => {
+    // The other two members resolve one endpoint each, so the trace reaches the
+    // bridge, which was never synced: alone, that error is the caller's.
+    const { result, meta } = await traceThroughServer(addWorker, {
+      resolveRepo: reachableBackend,
+      trace: vi.fn(),
+      resolveSymbol: vi.fn(async (handle: { id: string }, query: { name?: string }) => {
+        if (handle.id === 'test-backend') throw new Error('symbol lookup failed');
+        return endpointsAcrossRepos(handle, query);
+      }),
+    });
     expect(result).toMatchObject({
       status: 'error',
       error: expect.stringMatching(/^No bridge\.lbug/),
