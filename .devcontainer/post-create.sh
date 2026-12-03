@@ -11,12 +11,13 @@ set -euo pipefail
 SCRIPT_DIR="$(cd "$(dirname "${BASH_SOURCE[0]}")" && pwd)"
 
 echo "[post-create] 1/4: chown AI CLI named-volume mount points"
-# Fix ownership on the named volumes (~/.claude, ~/.codex, ~/.cursor,
+# Fix ownership on the named volumes (~/.claude, ~/.codex, ~/.cursor, ~/.local,
 # /commandhistory). When they first mount, they take the user ID baked into the
 # image, before any realignment. Then `updateRemoteUserUID: true` shifts the
 # `node` user to a new ID. Now the volumes are owned by the old, stale ID, and
-# writes into them fail. (~/.local is a directory in the image, not a volume.
-# We chown it too, just to be safe.) install-deps.sh fixes the workspace side.
+# writes into them fail. (~/.local holds the installed CLIs, which update
+# themselves there, so it needs this fix as much as the config volumes.) install-deps.sh fixes the
+# workspace side.
 # This script fixes the AI CLI side, so each lifecycle hook handles its own part.
 #
 # There are two separate guards here, and they do different things. `-xdev`
