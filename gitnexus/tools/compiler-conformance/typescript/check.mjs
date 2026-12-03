@@ -42,7 +42,8 @@ export function publishedPropertyAccess(edge) {
   const statedKind = edge.reason?.split(': ').at(-1);
   if (statedKind === 'read' || statedKind === 'write')
     assert.equal(kind, statedKind, 'Conflicting property access direction: ' + edge.id);
-  if (edge.reason === 'interface-dispatch') return undefined;
+  if (edge.reason === 'interface-dispatch' || edge.reason === 'interface-dispatch-self')
+    return undefined;
   return { kind, start: line + ':' + col, end: endLine + ':' + endCol };
 }
 
@@ -171,7 +172,7 @@ function reportedRelation(relation, edge, to) {
 }
 
 function recordRelationship(result, graph, relation, edge, context) {
-  if (edge.reason === 'interface-dispatch') return;
+  if (edge.reason === 'interface-dispatch' || edge.reason === 'interface-dispatch-self') return;
   if (
     relation === 'USES' &&
     !['scope-resolution: value-ref', 'scope-resolution: type-reference'].includes(edge.reason)
