@@ -7889,7 +7889,11 @@ export class LocalBackend {
     // planner. labels(n) is the node's single label as a string on LadybugDB
     // (labels(n)[0] is unreliable); it also tolerates an index with no BasicBlock table.
     // An extensionless File also carries the start of its indexed text, which
-    // classifies it if it cannot be read at rename time (#2707).
+    // classifies it if it cannot be read at rename time (#2707), with the time
+    // analyze began reading file contents: NaN, and so refused, if unrecorded.
+    const contentReadAfter = Date.parse(
+      (await this.readToolMetadata(repo))?.fileContentReadAfter ?? '',
+    );
     const rows = await executeQuery(
       repo.lbugPath,
       `MATCH (n) WHERE n.filePath IS NOT NULL AND n.filePath <> ''
@@ -7898,10 +7902,7 @@ export class LocalBackend {
               n.startLine AS startLine, n.endLine AS endLine,
               n.isExported AS isExported,
               CASE WHEN n.id STARTS WITH 'File:' AND NOT n.name CONTAINS '.'
-                THEN substring(n.content, 1, ${SHEBANG_HEAD_BYTES}) END AS indexedHead,
-              CASE WHEN n.id STARTS WITH 'File:' AND NOT n.name CONTAINS '.'
-                AND n.content <> '[Binary file - content not stored]'
-                THEN size(n.content) END AS indexedContentBytes`,
+                THEN substring(n.content, 1, ${SHEBANG_HEAD_BYTES}) END AS indexedHead`,
     );
     const graphNodes: GraphNode[] = rows.map((row: any) => ({
       id: row.id,
@@ -7916,10 +7917,7 @@ export class LocalBackend {
         // indexed sources (R rename's second privacy check). Absent on tables without the column.
         ...(typeof row.isExported === 'boolean' ? { isExported: row.isExported } : {}),
         ...(typeof row.indexedHead === 'string'
-          ? { indexedHead: row.indexedHead, indexedAtMs: Date.parse(repo.indexedAt) }
-          : {}),
-        ...(typeof row.indexedContentBytes === 'number'
-          ? { indexedContentBytes: row.indexedContentBytes }
+          ? { indexedHead: row.indexedHead, indexedAtMs: contentReadAfter }
           : {}),
       },
     }));

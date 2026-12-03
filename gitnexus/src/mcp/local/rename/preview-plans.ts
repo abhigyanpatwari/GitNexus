@@ -17,7 +17,6 @@ import { readFileHead } from '../../../core/ingestion/utils/shebang.js';
 import { mapConcurrent } from '../../../lib/utils.js';
 import { validateRenameResolution, type RenameResolutionVersion } from './resolution-version.js';
 
-const BINARY_INDEXED_CONTENT = '[Binary file - content not stored]';
 const UNREADABLE_CHANGED =
   ', and it changed since the last analyze, so rename coverage is incomplete. Make it readable, re-analyze, then preview again.';
 const UNREADABLE_SCRIPT_RISK =
@@ -91,53 +90,55 @@ export async function readRenameSourceVersion(file: string): Promise<RenameSourc
 }
 
 /**
+ * Throws unless the file is a regular file whose change time predates
+ * `contentReadAfter`, the moment analyze began reading file contents: then its
+ * bytes are the ones the index stored. Unlike the mtime (touch -d, touch -r,
+ * cp -p), the change time cannot be set back, and a chmod moves it too. A file
+ * that cannot be stat'ed, or a missing analyze time, proves nothing.
+ */
+async function assertUnchangedSinceRead(
+  absolutePath: string,
+  filePath: string,
+  contentReadAfter: number | undefined,
+  error: unknown,
+): Promise<void> {
+  const stat = await fs.stat(absolutePath).catch(() => undefined);
+  if (!stat?.isFile()) unreadableScriptRisk(filePath, error);
+  if (
+    typeof contentReadAfter !== 'number' ||
+    !Number.isFinite(contentReadAfter) ||
+    stat.ctimeMs >= contentReadAfter
+  ) {
+    unreadableChangedSinceAnalyze(filePath, error);
+  }
+}
+
+/**
  * The first bytes of an extensionless file (#2707). A file that cannot be checked
- * or read might be a script referring to the symbol, so it fails, unless the
- * index shows it was plain data at analyze time, its on-disk size still matches
- * that snapshot and its change time predates analyze: then it reads as '' and
- * stays out of scope.
+ * or read might be a script referring to the symbol, so it fails, unless it is
+ * unchanged since analyze read it and the index stored it as plain data or a
+ * binary: then it reads as '' and stays out of scope.
  */
 export async function extensionlessHead(
   absolutePath: string,
   filePath: string,
   indexedHead: unknown,
-  indexedContentBytes?: number,
   indexedAtMs?: number,
 ): Promise<string> {
   try {
     return await readFileHead(absolutePath);
   } catch (error) {
-    // A file that cannot even be stat'ed shows nothing about its bytes.
-    const stat = await fs.stat(absolutePath).catch(() => undefined);
-    if (!stat?.isFile()) unreadableScriptRisk(filePath, error);
-    // An equal size does not prove equal bytes, so a change after analyze also
-    // counts. The change time, unlike the mtime (touch -d, touch -r, cp -p), cannot
-    // be set back; a chmod moves it too. A missing or invalid analyze time compares
-    // false against NaN and fails closed.
-    // ponytail: indexedAt is stamped when analyze finishes, so a change during the
-    // analyze run after the file was read still passes; a stat stored per file when
-    // analyze reads it would close that.
-    if (
-      !(stat.ctimeMs < (indexedAtMs ?? Number.NaN)) ||
-      (typeof indexedContentBytes === 'number' && stat.size !== indexedContentBytes)
-    ) {
-      unreadableChangedSinceAnalyze(filePath, error);
+    await assertUnchangedSinceRead(absolutePath, filePath, indexedAtMs, error);
+    if (typeof indexedHead !== 'string' || indexedHead === '')
+      unreadableScriptRisk(filePath, error);
+    // The index stores search-normalized text: line breaks fold into spaces, so
+    // a script's first line runs into its body. Any stored `#!` may be a script.
+    const { getLanguageForFileContent } =
+      await import('../../../core/ingestion/languages/index.js');
+    if (indexedHead.startsWith('#!') || getLanguageForFileContent(filePath, indexedHead) !== null) {
+      unreadableScriptRisk(filePath, error);
     }
-    if (typeof indexedHead === 'string' && indexedHead !== '') {
-      const { getLanguageForFileContent } =
-        await import('../../../core/ingestion/languages/index.js');
-      if (getLanguageForFileContent(filePath, indexedHead) !== null) {
-        unreadableScriptRisk(filePath, error);
-      }
-      if (
-        !indexedHead.startsWith(BINARY_INDEXED_CONTENT) &&
-        typeof indexedContentBytes !== 'number'
-      ) {
-        unreadableScriptRisk(filePath, error);
-      }
-      return '';
-    }
-    unreadableScriptRisk(filePath, error);
+    return '';
   }
 }
 
@@ -183,7 +184,6 @@ export async function renameSourceInventory(
             path.join(root, file),
             file,
             props?.indexedHead,
-            props?.indexedContentBytes,
             props?.indexedAtMs,
           );
         },

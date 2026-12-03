@@ -246,7 +246,6 @@ describe('graph and SemanticModel rename', () => {
               name: 'PG_DATA',
               filePath: 'PG_DATA',
               indexedHead: data.slice(0, 256),
-              indexedContentBytes: Buffer.byteLength(data),
               indexedAtMs,
             },
           },

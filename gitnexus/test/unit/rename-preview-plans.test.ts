@@ -256,13 +256,12 @@ describe('immutable rename preview capabilities', () => {
       const indexed = (
         filePath: string,
         indexedHead: string,
-        indexedContentBytes: number,
         analyze: { indexedAtMs?: number } = { indexedAtMs: analyzedAt },
       ) =>
         ({
           id: `File:${filePath}`,
           label: 'File',
-          properties: { name: filePath, filePath, indexedHead, indexedContentBytes, ...analyze },
+          properties: { name: filePath, filePath, indexedHead, ...analyze },
         }) as GraphNode;
       const lock = async (file: string, source: string, mtimeBeforeAnalyze = false) => {
         const target = path.join(root, file);
@@ -278,15 +277,34 @@ describe('immutable rename preview capabilities', () => {
         // analyze could read what rename cannot): not a source, so it stays out.
         const data = 'data\n';
         await lock('PG_DATA', data);
-        const pgData = indexed('PG_DATA', data.slice(0, 256), Buffer.byteLength(data), {
-          indexedAtMs: Date.now() + 60_000,
-        });
+        const unchanged = { indexedAtMs: Date.now() + 60_000 };
+        const pgData = indexed('PG_DATA', data.slice(0, 256), unchanged);
         expect(await renameSourceInventory(root, [pgData])).toEqual(['a.ts']);
-        // Without the analyze time nothing shows it is unchanged.
+        // Unchanged multibyte, multi-line data. The index keeps search-normalized
+        // text (`[\r\n\t]+` folded to one space), so neither its characters nor
+        // its bytes measure the file.
+        await lock('NOTES', 'café\n\nnoted\n');
+        const notes = indexed('NOTES', 'café noted ', unchanged);
+        // The size the index reports for it is `size(n.content)`: 11 characters, not 13 bytes.
+        notes.properties.indexedContentBytes = 'café noted '.length;
+        expect(await renameSourceInventory(root, [pgData, notes])).toEqual(['a.ts']);
+        await fs.chmod(path.join(root, 'NOTES'), 0o644);
+        // That folding also runs a script's first line into its body: any stored
+        // `#!` may be a script, whatever its interpreter word now reads as.
+        await lock('flat', '#!/usr/bin/env python3\nfrom x import y\n');
         await expect(
           renameSourceInventory(root, [
-            indexed('PG_DATA', data.slice(0, 256), Buffer.byteLength(data), {}),
+            pgData,
+            indexed('flat', '#!/usr/bin/env python3 from x import y ', unchanged),
           ]),
+        ).rejects.toMatchObject({
+          code: 'incomplete_semantics',
+          message: expect.stringContaining('flat'),
+        });
+        await fs.chmod(path.join(root, 'flat'), 0o644);
+        // Without the analyze time nothing shows it is unchanged.
+        await expect(
+          renameSourceInventory(root, [indexed('PG_DATA', data.slice(0, 256), {})]),
         ).rejects.toMatchObject({
           code: 'incomplete_semantics',
           message: expect.stringContaining('PG_DATA'),
@@ -296,9 +314,7 @@ describe('immutable rename preview capabilities', () => {
         await fs.writeFile(path.join(root, 'mutated'), mutated);
         await fs.chmod(path.join(root, 'mutated'), 0o000);
         await expect(
-          renameSourceInventory(root, [
-            indexed('mutated', stale.slice(0, 256), Buffer.byteLength(stale)),
-          ]),
+          renameSourceInventory(root, [indexed('mutated', stale.slice(0, 256))]),
         ).rejects.toMatchObject({
           code: 'incomplete_semantics',
           message: expect.stringMatching(/mutated|changed since/),
@@ -309,10 +325,7 @@ describe('immutable rename preview capabilities', () => {
         const sameSizeData = 'd'.repeat(Buffer.byteLength(sameSize) - 1) + '\n';
         await lock('resized', sameSize);
         await expect(
-          renameSourceInventory(root, [
-            pgData,
-            indexed('resized', sameSizeData, Buffer.byteLength(sameSizeData)),
-          ]),
+          renameSourceInventory(root, [pgData, indexed('resized', sameSizeData)]),
         ).rejects.toMatchObject({
           code: 'incomplete_semantics',
           message: expect.stringContaining('resized'),
@@ -322,10 +335,7 @@ describe('immutable rename preview capabilities', () => {
         // change time cannot be set back, so it still shows the write.
         await lock('backdated', sameSize, true);
         await expect(
-          renameSourceInventory(root, [
-            pgData,
-            indexed('backdated', sameSizeData, Buffer.byteLength(sameSizeData)),
-          ]),
+          renameSourceInventory(root, [pgData, indexed('backdated', sameSizeData)]),
         ).rejects.toMatchObject({
           code: 'incomplete_semantics',
           message: expect.stringContaining('backdated'),
@@ -334,17 +344,14 @@ describe('immutable rename preview capabilities', () => {
         // Stored as a script, or not stored at all: it cannot be left out.
         await lock('deploy', '#!/usr/bin/env python3\n');
         for (const stored of ['#!/usr/bin/env python3 ', '']) {
-          const nodes = [
-            pgData,
-            ...(stored ? [indexed('deploy', stored, Buffer.byteLength(stored))] : []),
-          ];
+          const nodes = [pgData, ...(stored ? [indexed('deploy', stored)] : [])];
           await expect(renameSourceInventory(root, nodes)).rejects.toMatchObject({
             code: 'incomplete_semantics',
             message: expect.stringContaining('deploy'),
           });
         }
       } finally {
-        for (const file of ['PG_DATA', 'resized', 'backdated', 'deploy'])
+        for (const file of ['PG_DATA', 'NOTES', 'flat', 'resized', 'backdated', 'deploy'])
           await fs.chmod(path.join(root, file), 0o644).catch(() => {});
       }
     },
@@ -372,7 +379,6 @@ describe('immutable rename preview capabilities', () => {
             name: 'run',
             filePath: 'scripts/run',
             indexedHead: stored,
-            indexedContentBytes: Buffer.byteLength(stored),
             indexedAtMs: Date.now() + 60_000,
           },
         } as GraphNode;

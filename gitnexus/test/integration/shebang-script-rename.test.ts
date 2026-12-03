@@ -6,6 +6,7 @@
  * mtime set back (touch -d) all move it, and no user can set it back.
  */
 import { execFileSync } from 'node:child_process';
+import { chmodSync, writeFileSync } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, expect, it, vi } from 'vitest';
@@ -31,7 +32,11 @@ afterEach(async () => {
 });
 
 /** Analyzes `sources` into a real index; previews renames as the MCP tool does. */
-async function indexedRepo(sources: Record<string, string | Buffer>) {
+/** `onProgress` sees the first analyze, with the repository path. */
+async function indexedRepo(
+  sources: Record<string, string | Buffer>,
+  onProgress: (repo: string, message: string) => void = () => {},
+) {
   const temp = await createTempDir();
   cleanups.push(() => temp.cleanup());
   const root = await fs.realpath(temp.dbPath);
@@ -52,7 +57,7 @@ async function indexedRepo(sources: Record<string, string | Buffer>) {
     runFullAnalysis(
       repo,
       { skipAgentsMd: true, skipSkills: true, skipFts: true, registryName: 'app' },
-      { onProgress: () => {} },
+      { onProgress: (_phase, _percent, message) => onProgress(repo, message) },
     );
   await analyze();
   let backend = new LocalBackend();
@@ -173,6 +178,35 @@ it.skipIf(skipUnlessPermissionsApply).each([
     await app.write('scripts/run', laterScript);
     if (backdate) await app.backdate('scripts/run');
     await app.lock('scripts/run');
+    expect(await app.preview(uid)).toMatchObject({
+      status: 'error',
+      code: 'incomplete_semantics',
+      error: expect.stringContaining('scripts/run'),
+      total_edits: 0,
+    });
+  },
+  120_000,
+);
+
+it.skipIf(skipUnlessPermissionsApply)(
+  'fails when a data file became an unreadable script after analyze read it, before it finished (#2707)',
+  async () => {
+    const indexedData = 'd'.repeat(Buffer.byteLength(laterScript) - 1) + '\n';
+    let rewritten = false;
+    // The graph, file contents included, is written before the metadata.
+    const app = await indexedRepo(
+      { 'model.py': 'def target():\n    return 1\n', 'scripts/run': indexedData },
+      (repo, message) => {
+        if (message !== 'Saving metadata...') return;
+        const script = path.join(repo, 'scripts/run');
+        writeFileSync(script, laterScript);
+        chmodSync(script, 0o000);
+        cleanups.push(() => fs.chmod(script, 0o644));
+        rewritten = true;
+      },
+    );
+    const uid = await app.symbolId('target', 'model.py');
+    expect(rewritten).toBe(true);
     expect(await app.preview(uid)).toMatchObject({
       status: 'error',
       code: 'incomplete_semantics',

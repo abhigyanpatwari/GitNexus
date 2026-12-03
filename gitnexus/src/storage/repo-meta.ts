@@ -164,6 +164,12 @@ export interface RepoMeta {
   };
   lastCommit: string;
   indexedAt: string;
+  /**
+   * Every File content in the graph was read after this time (#2707). Set when
+   * a run begins; an incremental run keeps the previous value, since its
+   * unchanged files were read by an earlier run.
+   */
+  fileContentReadAfter?: string;
   /** Missing on legacy metadata means the upstream-compatible `full` profile. */
   contentRetention?: ContentRetention;
   contentRetentionSchemaVersion?: number;
