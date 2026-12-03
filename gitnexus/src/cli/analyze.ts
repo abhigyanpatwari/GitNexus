@@ -1233,8 +1233,17 @@ const analyzeCommandImpl = async (
     process.env.GITNEXUS_VERBOSE = '1';
   }
 
-  if (options.maxFileSize) {
-    process.env.GITNEXUS_MAX_FILE_SIZE = options.maxFileSize;
+  if (options.maxFileSize !== undefined) {
+    try {
+      process.env.GITNEXUS_MAX_FILE_SIZE = String(
+        parseIntegerOption(options.maxFileSize, '--max-file-size', { minimum: 1 }),
+      );
+    } catch (error) {
+      if (!(error instanceof IntegerOptionError)) throw error;
+      cliError(`  ${error.message}.\n`);
+      process.exitCode = 1;
+      return;
+    }
   }
 
   if (options.workerTimeout) {
