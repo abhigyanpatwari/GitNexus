@@ -1255,6 +1255,7 @@ export class AnnotatedChild {
     'impl.js': `
 import { Printable, Serializable } from './contracts.js';
 import { BaseService } from './base.js';
+import * as baseNs from './base.js';
 
 /**
  * @augments BaseService
@@ -1270,6 +1271,9 @@ export class MultiImpl {
   }
 }
 
+/** @extends {baseNs.BaseService} */
+export class NamespacedChild {}
+
 /** @extends {BaseService | MultiImpl} */
 export class AmbiguousUnionChild {}
 
@@ -1282,7 +1286,11 @@ export function invoke(svc) {
 
   it('emits EXTENDS edges from JSDoc @extends and @augments and suppresses unions', () => {
     const extendsEdges = edgeSet(getRelationships(result(), 'EXTENDS'));
-    expect(extendsEdges).toEqual(['AnnotatedChild → BaseService', 'MultiImpl → BaseService']);
+    expect(extendsEdges).toEqual([
+      'AnnotatedChild → BaseService',
+      'MultiImpl → BaseService',
+      'NamespacedChild → BaseService',
+    ]);
     expect(extendsEdges.some((e) => e.startsWith('AmbiguousUnionChild'))).toBe(false);
   });
 

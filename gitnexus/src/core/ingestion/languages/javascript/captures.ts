@@ -275,18 +275,17 @@ function parseJsDocType(text: string): string | null {
 
 interface JsDocHeritageEntry {
   readonly heritageKind: 'EXTENDS' | 'IMPLEMENTS';
-  readonly simpleName: string;
+  /** Trailing identifier used only to deduplicate against ES6 `extends`. */
+  readonly bareName: string;
+  /** Emitted as `@reference.name` (qualified `ns.Base` when present, matching TS). */
+  readonly emitName: string;
   readonly qualifiedName: string | undefined;
   readonly typeArguments: string;
 }
 
-/** Single (non-union) type reference, optionally qualified and generic. */
-const JSDOC_SINGLE_HERITAGE_RE =
-  /^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)(?:\s*<([\w$.,<>\s]*)>)?$/;
-
-/** Candidate unbraced reference at the start of a JSDoc tag payload. */
-const JSDOC_UNBRACED_HERITAGE_RE =
-  /^([A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*)(?:\s*<([\w$.,<>\s]*)>)?(.*)$/;
+const JSDOC_IDENT_PATH_RE = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/;
+const JSDOC_GENERIC_ARGS_RE = /^<[\w$.,<>\s]*>$/;
+const UNBRACED_STOP_TRAILING = new Set(['|', '&', '(', '.', '[']);
 
 function parseSingleJsDocHeritageType(
   raw: string,
@@ -294,18 +293,61 @@ function parseSingleJsDocHeritageType(
 ): JsDocHeritageEntry | null {
   const trimmed = raw.trim();
   if (trimmed === '' || trimmed.length > JSDOC_TYPE_MAX_LENGTH) return null;
-  const match = JSDOC_SINGLE_HERITAGE_RE.exec(trimmed);
-  if (match === null) return null;
-  const fullPath = match[1];
-  const rawArgs = match[2]?.trim();
+
+  const lt = trimmed.indexOf('<');
+  const fullPath = lt === -1 ? trimmed : trimmed.slice(0, lt).trim();
+  const typeArguments = lt === -1 ? '' : trimmed.slice(lt).trim();
+  if (!JSDOC_IDENT_PATH_RE.test(fullPath)) return null;
+  if (typeArguments !== '' && !JSDOC_GENERIC_ARGS_RE.test(typeArguments)) return null;
+
   const dot = fullPath.lastIndexOf('.');
-  const simpleName = dot === -1 ? fullPath : fullPath.slice(dot + 1);
+  const bareName = dot === -1 ? fullPath : fullPath.slice(dot + 1);
   return {
     heritageKind,
-    simpleName,
+    bareName,
+    emitName: fullPath,
     qualifiedName: dot === -1 ? undefined : fullPath,
-    typeArguments: rawArgs ? `<${rawArgs}>` : '',
+    typeArguments,
   };
+}
+
+function scanBalancedGenericsEnd(line: string, start: number): number {
+  let depth = 0;
+  for (let i = start; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '<') depth++;
+    else if (ch === '>') {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+function parseUnbracedJsDocHeritage(
+  rawLine: string,
+  heritageKind: 'EXTENDS' | 'IMPLEMENTS',
+): JsDocHeritageEntry | null {
+  const line = rawLine.trim();
+  if (line === '' || line.length > JSDOC_TYPE_MAX_LENGTH) return null;
+
+  let end = 0;
+  while (end < line.length && /[A-Za-z0-9_$.]/.test(line[end])) end++;
+  if (end === 0) return null;
+
+  let afterWs = end;
+  while (afterWs < line.length && (line[afterWs] === ' ' || line[afterWs] === '\t')) afterWs++;
+  if (line[afterWs] === '<') {
+    const genEnd = scanBalancedGenericsEnd(line, afterWs);
+    if (genEnd === -1) return null;
+    end = genEnd;
+    afterWs = end;
+    while (afterWs < line.length && (line[afterWs] === ' ' || line[afterWs] === '\t')) afterWs++;
+  }
+
+  // Reject unbraced unions/intersections/calls (`A | B`, `A & B`, `import(...)`).
+  if (afterWs < line.length && UNBRACED_STOP_TRAILING.has(line[afterWs])) return null;
+  return parseSingleJsDocHeritageType(line.slice(0, end), heritageKind);
 }
 
 /**
@@ -315,29 +357,16 @@ function parseSingleJsDocHeritageType(
  * Unions, inline `import(...)`, and structural/record types are declined.
  */
 function parseJsDocHeritage(text: string): readonly JsDocHeritageEntry[] {
-  const body = text.replace(/^\/\*\*/, '').replace(/\*\/$/, '');
+  const body = text.slice(3, text.endsWith('*/') ? -2 : undefined);
   const results: JsDocHeritageEntry[] = [];
   const tagRe = /@(extends|augments|implements)\b[ \t]+(?:\{([^}]*)\}|([^\r\n@{}]+))/g;
   let m: RegExpExecArray | null;
   while ((m = tagRe.exec(body)) !== null) {
-    const tag = m[1];
-    const heritageKind: 'EXTENDS' | 'IMPLEMENTS' = tag === 'implements' ? 'IMPLEMENTS' : 'EXTENDS';
-    const braced = m[2];
-    if (braced !== undefined) {
-      const entry = parseSingleJsDocHeritageType(braced, heritageKind);
-      if (entry !== null) results.push(entry);
-      continue;
-    }
-
-    const unbracedLine = m[3].trim();
-    if (unbracedLine === '' || unbracedLine.length > JSDOC_TYPE_MAX_LENGTH) continue;
-    const candidate = JSDOC_UNBRACED_HERITAGE_RE.exec(unbracedLine);
-    if (candidate === null) continue;
-    // Reject unions/intersections/calls written without braces (`A | B`, `A & B`, `import(...)`).
-    const trailing = candidate[3];
-    if (/^\s*[|&(.\[]/.test(trailing)) continue;
-    const rawType = candidate[2] !== undefined ? `${candidate[1]}<${candidate[2]}>` : candidate[1];
-    const entry = parseSingleJsDocHeritageType(rawType, heritageKind);
+    const heritageKind: 'EXTENDS' | 'IMPLEMENTS' = m[1] === 'implements' ? 'IMPLEMENTS' : 'EXTENDS';
+    const entry =
+      m[2] !== undefined
+        ? parseSingleJsDocHeritageType(m[2], heritageKind)
+        : parseUnbracedJsDocHeritage(m[3], heritageKind);
     if (entry !== null) results.push(entry);
   }
   return results;
@@ -853,17 +882,14 @@ function synthesizeJsInheritanceReferences(root: SyntaxNode, out: CaptureMatch[]
     const nameAnchor = node.childForFieldName('name') ?? anonymousDefaultClassKeyword(node) ?? node;
     const seen = new Set<string>();
     for (const entry of entries) {
-      if (entry.heritageKind === 'EXTENDS' && emittedExtendsNames.has(entry.simpleName)) continue;
-      const key = `${entry.heritageKind}:${entry.qualifiedName ?? entry.simpleName}`;
+      if (entry.heritageKind === 'EXTENDS' && emittedExtendsNames.has(entry.bareName)) continue;
+      const key = `${entry.heritageKind}:${entry.emitName}`;
       if (seen.has(key)) continue;
       seen.add(key);
       out.push({
         '@reference.inherits': nodeToCapture('@reference.inherits', node),
-        '@reference.name': syntheticCapture(
-          '@reference.name',
-          nameAnchor,
-          entry.qualifiedName ?? entry.simpleName,
-        ),
+        // Matches emitTsInheritanceBase so qualified bases resolve via namespace imports.
+        '@reference.name': syntheticCapture('@reference.name', nameAnchor, entry.emitName),
         ...(entry.qualifiedName !== undefined && {
           '@reference.qualified-name': syntheticCapture(
             '@reference.qualified-name',
