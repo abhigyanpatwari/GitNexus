@@ -136,8 +136,8 @@ function defaultCompileItems(properties: XmlItem[]): boolean | undefined {
   const flags = ['EnableDefaultItems', 'EnableDefaultCompileItems'].map((name) =>
     propertyFlag(properties, name),
   );
-  if (flags.some((flag) => flag === false)) return false;
-  return flags.some((flag) => flag === undefined) ? undefined : true;
+  if (flags.includes(false)) return false;
+  return flags.includes(undefined) ? undefined : true;
 }
 
 /** A project without an SDK has no default globs; its Compile items are the whole source set. */
