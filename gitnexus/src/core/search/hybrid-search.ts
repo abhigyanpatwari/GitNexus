@@ -145,9 +145,10 @@ export const formatHybridResults = (results: HybridSearchResult[]): string => {
 
   const formatted = results.map((r, i) => {
     const sources = r.sources.join(' + ');
-    const location = r.startLine ? ` (lines ${r.startLine}-${r.endLine})` : '';
+    const location =
+      r.startLine !== undefined ? ` (lines ${r.startLine}-${r.endLine ?? r.startLine})` : '';
     const label = r.label ? `${r.label}: ` : 'File: ';
-    const name = r.name || r.filePath.split('/').pop() || r.filePath;
+    const name = r.name || r.filePath.split(/[/\\]/).pop() || r.filePath;
 
     return `[${i + 1}] ${label}${name}
     File: ${r.filePath}${location}
