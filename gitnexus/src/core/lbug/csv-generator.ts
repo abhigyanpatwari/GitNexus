@@ -665,16 +665,11 @@ export const streamAllCSVsToDisk = async (
       'id,name,filePath,startLine,endLine,content,description,declaredType,isDetail';
     const multiLangWriters = new Map<string, BufferedCSVWriter>();
     for (const t of MULTI_LANG_TYPES) {
+      let header = t === 'Property' ? propertyHeader : multiLangHeader;
+      if (hasNodeTableLayout(t)) header = getNodeTableCsvHeader(t);
       multiLangWriters.set(
         t,
-        new BufferedCSVWriter(
-          path.join(csvDir, `${t.toLowerCase()}.csv`),
-          hasNodeTableLayout(t)
-            ? getNodeTableCsvHeader(t)
-            : t === 'Property'
-              ? propertyHeader
-              : multiLangHeader,
-        ),
+        new BufferedCSVWriter(path.join(csvDir, `${t.toLowerCase()}.csv`), header),
       );
     }
 
@@ -877,11 +872,12 @@ export const streamAllCSVsToDisk = async (
         default: {
           // Code element nodes (Function, Class, Interface, CodeElement)
           const writer = codeWriterMap[node.label];
-          if (writer && hasNodeTableLayout(node.label)) {
+          if (writer) {
             const content = await extractContent(node, contentCache, contentRetention);
-            pending = writer.addRow(buildLayoutNodeRow(node.label, node, content));
-          } else if (writer) {
-            const content = await extractContent(node, contentCache, contentRetention);
+            if (hasNodeTableLayout(node.label)) {
+              pending = writer.addRow(buildLayoutNodeRow(node.label, node, content));
+              break;
+            }
             const row = [
               escapeCSVField(node.id),
               escapeCSVField(node.properties.name || ''),
@@ -899,11 +895,12 @@ export const streamAllCSVsToDisk = async (
           } else {
             // Multi-language node types (Struct, Impl, Trait, Macro, etc.)
             const mlWriter = multiLangWriters.get(node.label);
-            if (mlWriter && hasNodeTableLayout(node.label)) {
+            if (mlWriter) {
               const content = await extractContent(node, contentCache, contentRetention);
-              pending = mlWriter.addRow(buildLayoutNodeRow(node.label, node, content));
-            } else if (mlWriter) {
-              const content = await extractContent(node, contentCache, contentRetention);
+              if (hasNodeTableLayout(node.label)) {
+                pending = mlWriter.addRow(buildLayoutNodeRow(node.label, node, content));
+                break;
+              }
               pending = mlWriter.addRow(
                 [
                   escapeCSVField(node.id),
