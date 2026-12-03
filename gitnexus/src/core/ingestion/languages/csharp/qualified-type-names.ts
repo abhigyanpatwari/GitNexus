@@ -99,33 +99,41 @@ export function csharpFrameworkTypeNeedsScope(type: string): boolean {
   return false;
 }
 
+interface PathState {
+  path: string;
+  depth: number;
+  arity: number;
+}
+
+function advancePath(state: PathState, token: string): void {
+  const { depth } = state;
+  if (token === '<') {
+    state.depth++;
+    if (depth === 0) state.arity = 1;
+  } else if (token === '>' && depth > 0) {
+    state.depth--;
+    if (depth === 1) state.path += '`' + state.arity;
+  } else if (depth === 0) {
+    state.path += token;
+  } else if (token === ',' && depth === 1) {
+    state.arity++;
+  } else if (token === '(' || token === '[') {
+    state.depth++;
+  } else if (token === ')' || token === ']') {
+    state.depth--;
+  }
+}
+
 /** Metadata names preserve the arity of each segment, including enclosing generic types. */
 function writtenCsharpTypePath(raw: string): { alias?: string; rooted: boolean; path: string } {
   const name = raw.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|\s+/gu, '');
   const qualifier = /^(@?[\p{ID_Continue}\\]+)::/u.exec(name);
-  const rest = name.slice(qualifier?.[0].length ?? 0);
-  let path = '';
-  let depth = 0;
-  let arity = 0;
-  for (const token of rest) {
-    if (token === '<') {
-      if (depth++ === 0) arity = 1;
-    } else if (token === '>' && depth > 0) {
-      if (--depth === 0) path += '`' + arity;
-    } else if (depth === 0) {
-      path += token;
-    } else if (token === ',' && depth === 1) {
-      arity++;
-    } else if (token === '(' || token === '[') {
-      depth++;
-    } else if (token === ')' || token === ']') {
-      depth--;
-    }
-  }
+  const state: PathState = { path: '', depth: 0, arity: 0 };
+  for (const token of name.slice(qualifier?.[0].length ?? 0)) advancePath(state, token);
   return {
     rooted: qualifier?.[1] === 'global',
     alias: qualifier ? canonicalName(qualifier[1]) : undefined,
-    path: path.split('.').map(canonicalName).join('.'),
+    path: state.path.split('.').map(canonicalName).join('.'),
   };
 }
 
@@ -166,12 +174,50 @@ interface NameScope {
 
 const scopeCache = new WeakMap<ParsedFile, ReadonlyMap<ScopeId, NameScope>>();
 
+type ParsedScope = ParsedFile['scopes'][number];
+
+/** The namespace or type declaration that names this scope, when it has a qualified name. */
+function declaredName(scope: ParsedScope): SymbolDefinition | undefined {
+  if (scope.kind !== 'Namespace' && scope.kind !== 'Class') return undefined;
+  const def = scope.ownedDefs.find((d) =>
+    scope.kind === 'Namespace' ? d.type === 'Namespace' : isTypeDef(d),
+  );
+  return def?.qualifiedName ? def : undefined;
+}
+
+function classSegment(def: SymbolDefinition, qualifiedName: string): string {
+  const name = canonicalName(qualifiedName.slice(qualifiedName.lastIndexOf('.') + 1));
+  return def.typeParameters?.length ? name + '`' + def.typeParameters.length : name;
+}
+
+function declaredScope(
+  parsed: ParsedFile,
+  scope: ParsedScope,
+  parent: NameScope,
+  def: SymbolDefinition,
+  qualifiedName: string,
+): NameScope {
+  const namespace = scope.kind === 'Namespace';
+  const name = namespace
+    ? writtenCsharpTypePath(qualifiedName).path
+    : classSegment(def, qualifiedName);
+  const path = joinName(parent.path, name);
+  return {
+    path,
+    def,
+    kind: namespace ? 'Namespace' : 'Class',
+    parent,
+    file: parsed.filePath,
+    namespace: namespace ? path : parent.namespace,
+    imports: [],
+  };
+}
+
 function csharpNameScopes(parsed: ParsedFile): ReadonlyMap<ScopeId, NameScope> {
   const cached = scopeCache.get(parsed);
   if (cached) return cached;
   const scopes = new Map<ScopeId, NameScope>();
   for (const scope of parsed.scopes) {
-    const parent = scope.parent === null ? undefined : scopes.get(scope.parent);
     if (scope.kind === 'Module') {
       scopes.set(scope.id, {
         kind: 'Module',
@@ -182,29 +228,13 @@ function csharpNameScopes(parsed: ParsedFile): ReadonlyMap<ScopeId, NameScope> {
       });
       continue;
     }
+    const parent = scope.parent === null ? undefined : scopes.get(scope.parent);
     if (!parent) continue;
-    const def = scope.ownedDefs.find((d) =>
-      scope.kind === 'Namespace' ? d.type === 'Namespace' : scope.kind === 'Class' && isTypeDef(d),
+    const def = declaredName(scope);
+    scopes.set(
+      scope.id,
+      def?.qualifiedName ? declaredScope(parsed, scope, parent, def, def.qualifiedName) : parent,
     );
-    if (!def?.qualifiedName || (scope.kind !== 'Namespace' && scope.kind !== 'Class')) {
-      scopes.set(scope.id, parent);
-      continue;
-    }
-    const name =
-      scope.kind === 'Namespace'
-        ? writtenCsharpTypePath(def.qualifiedName).path
-        : canonicalName(def.qualifiedName.slice(def.qualifiedName.lastIndexOf('.') + 1)) +
-          (def.typeParameters?.length ? '`' + def.typeParameters.length : '');
-    const path = joinName(parent.path, name);
-    scopes.set(scope.id, {
-      path,
-      def,
-      kind: scope.kind,
-      parent,
-      file: parsed.filePath,
-      namespace: scope.kind === 'Namespace' ? path : parent.namespace,
-      imports: [],
-    });
   }
   for (const directive of parsed.parsedImports) {
     const scope = scopes.get(directive.declaredAtScope ?? parsed.moduleScope);
@@ -241,6 +271,33 @@ function descend(
   return base;
 }
 
+function addScope(compilation: Compilation, scope: NameScope): void {
+  if (scope.kind === 'Class' && scope.def) {
+    const parts = compilation.types.get(scope.path);
+    if (parts) parts.push(scope.def);
+    else compilation.types.set(scope.path, [scope.def]);
+  } else if (scope.kind === 'Namespace') {
+    for (let ns = scope.path; ns && !compilation.namespaces.has(ns); ns = parentName(ns))
+      compilation.namespaces.add(ns);
+  } else if (scope.kind === 'Module') {
+    compilation.globals.push(...scope.imports.filter(({ directive }) => directive.global));
+  }
+}
+
+/** One lexical lookup of a written name in one compilation. */
+interface Query {
+  readonly alias?: string;
+  readonly head: string;
+  readonly rest: readonly string[];
+  readonly space: NameSpace;
+  readonly owner: Project;
+  readonly start: NameScope;
+  readonly insideDirective: boolean;
+}
+
+/** A lexical scope either ends the lookup with a result or defers to its parent. */
+type Step = { readonly result: BoundName | null | undefined } | undefined;
+
 /** Lookup is ordered by lexical scope. Once the head binds, a missing member ends lookup. */
 class CsharpConstructorNames {
   private readonly compilations = new Map<Project, Compilation>();
@@ -250,30 +307,25 @@ class CsharpConstructorNames {
     private readonly projects?: CsharpConstructorProjects,
   ) {
     for (const file of files) {
-      const owner = projects?.owner(file.filePath);
-      if (projects && owner === undefined) continue;
-      let compilation = this.compilations.get(owner);
-      if (!compilation) {
-        compilation = { types: new Map(), namespaces: new Set(), globals: [] };
-        this.compilations.set(owner, compilation);
-      }
-      for (const scope of new Set(csharpNameScopes(file).values())) {
-        if (scope.kind === 'Class' && scope.def) {
-          const parts = compilation.types.get(scope.path);
-          if (parts) parts.push(scope.def);
-          else compilation.types.set(scope.path, [scope.def]);
-        } else if (scope.kind === 'Namespace') {
-          for (let ns = scope.path; ns && !compilation.namespaces.has(ns); ns = parentName(ns))
-            compilation.namespaces.add(ns);
-        }
-        if (scope.kind === 'Module')
-          compilation.globals.push(...scope.imports.filter(({ directive }) => directive.global));
-      }
+      for (const owner of this.ownersOf(file.filePath)) this.add(owner, file);
     }
   }
 
-  private space(file: string, alias = 'global'): NameSpace {
-    const owner = this.projects?.owner(file);
+  /** A file is part of every compilation that includes it. Without projects there is one. */
+  private ownersOf(file: string): readonly Project[] {
+    return this.projects ? this.projects.owners(file) : [undefined];
+  }
+
+  private add(owner: Project, file: ParsedFile): void {
+    let compilation = this.compilations.get(owner);
+    if (!compilation) {
+      compilation = { types: new Map(), namespaces: new Set(), globals: [] };
+      this.compilations.set(owner, compilation);
+    }
+    for (const scope of new Set(csharpNameScopes(file).values())) addScope(compilation, scope);
+  }
+
+  private space(owner: Project, alias = 'global'): NameSpace {
     const references: Compilation[] = [];
     if (owner !== undefined && this.projects) {
       for (const ref of this.projects.references(owner, alias)) {
@@ -284,70 +336,113 @@ class CsharpConstructorNames {
     return { local: alias === 'global' ? this.compilations.get(owner) : undefined, references };
   }
 
-  private directiveTarget(site: DirectiveSite): BoundName | null | undefined {
+  private directiveTarget(site: DirectiveSite, owner: Project): BoundName | null | undefined {
     const { directive, scope } = site;
     if (directive.kind !== 'alias' && directive.kind !== 'namespace') return undefined;
     if (directive.externalAlias)
-      return { path: '', space: this.space(scope.file, canonicalName(directive.localName)) };
-    return this.lookup(directive.writtenTarget ?? directive.targetRaw, scope, true);
+      return { path: '', space: this.space(owner, canonicalName(directive.localName)) };
+    return this.lookup(directive.writtenTarget ?? directive.targetRaw, scope, owner, true);
   }
 
-  lookup(raw: string, start: NameScope, insideDirective = false): BoundName | null | undefined {
+  /**
+   * Types a constructor name binds to. A file compiled in several projects is looked up in each;
+   * the call constructs a type per compilation, and an ambiguous name in any of them refuses.
+   */
+  targets(raw: string, start: NameScope): readonly SymbolDefinition[] {
+    const found = new Set<SymbolDefinition>();
+    for (const owner of this.ownersOf(start.file)) {
+      const bound = this.lookup(raw, start, owner);
+      if (bound === null) return [];
+      for (const def of bound?.types ?? []) found.add(def);
+    }
+    return [...found];
+  }
+
+  private lookup(
+    raw: string,
+    start: NameScope,
+    owner: Project,
+    insideDirective = false,
+  ): BoundName | null | undefined {
     const { alias, rooted, path } = writtenCsharpTypePath(raw);
     const [head, ...rest] = path.split('.');
-    const space = this.space(start.file);
+    const space = this.space(owner);
     if (rooted) return descend({ path: '', space }, [head, ...rest]);
-    const globals = space.local?.globals ?? [];
+    const query: Query = { alias, head, rest, space, owner, start, insideDirective };
     for (let scope: NameScope | undefined = start; scope; scope = scope.parent) {
-      const imports =
-        scope.kind === 'Module'
-          ? [...scope.imports.filter(({ directive }) => !directive.global), ...globals]
-          : scope.imports;
-      // A using directive only sees sibling extern aliases. Its enclosing scopes remain visible.
-      const visible =
-        insideDirective && scope === start
-          ? imports.filter(({ directive }) => directive.externalAlias)
-          : imports;
-      const aliases = visible.filter(
-        ({ directive }) =>
-          directive.kind === 'alias' && canonicalName(directive.localName) === (alias ?? head),
-      );
-      const direct = alias === undefined ? member(space, joinName(scope.path, head)) : undefined;
-      const [aliasSite] = aliases;
-      if (aliasSite) {
-        if (aliases.length !== 1 || direct !== undefined) return null;
-        const target = this.directiveTarget(aliasSite);
-        if (alias !== undefined && target?.types) return null;
-        return descend(target, alias === undefined ? rest : [head, ...rest]);
-      }
-      if (alias !== undefined) continue;
-      if (direct !== undefined) return descend(direct, rest);
-      let imported: BoundName | undefined;
-      for (const site of visible) {
-        if (site.directive.kind !== 'namespace') continue;
-        const target = this.directiveTarget(site);
-        if (!target || Boolean(target.types) !== Boolean(site.directive.importsMembers)) continue;
-        const type = member(target.space, joinName(target.path, head));
-        if (type === null) return null;
-        if (!type?.types) continue;
-        if (imported && imported.types !== type.types) return null;
-        imported = type;
-      }
-      if (imported) return descend(imported, rest);
-      // A dotted namespace declaration introduces implicit enclosing namespaces.
-      if (scope.kind === 'Namespace') {
-        for (
-          let ns = parentName(scope.path);
-          ns && ns !== scope.parent?.path;
-          ns = parentName(ns)
-        ) {
-          const ancestor = member(space, joinName(ns, head));
-          if (ancestor !== undefined) return descend(ancestor, rest);
-        }
-      }
+      const step = this.lookupScope(scope, query);
+      if (step) return step.result;
     }
     return undefined;
   }
+
+  private lookupScope(scope: NameScope, query: Query): Step {
+    const { alias, head, rest, space } = query;
+    const visible = this.visibleImports(scope, query);
+    const aliases = visible.filter(
+      ({ directive }) =>
+        directive.kind === 'alias' && canonicalName(directive.localName) === (alias ?? head),
+    );
+    const direct = alias === undefined ? member(space, joinName(scope.path, head)) : undefined;
+    if (aliases.length > 0) return { result: this.viaAlias(aliases, direct, query) };
+    if (alias !== undefined) return undefined;
+    if (direct !== undefined) return { result: descend(direct, rest) };
+    const imported = this.viaImports(visible, query);
+    if (imported !== undefined) return { result: imported && descend(imported, rest) };
+    return viaEnclosingNamespaces(scope, query);
+  }
+
+  private visibleImports(scope: NameScope, query: Query): DirectiveSite[] {
+    const globals = query.space.local?.globals ?? [];
+    const imports =
+      scope.kind === 'Module'
+        ? [...scope.imports.filter(({ directive }) => !directive.global), ...globals]
+        : scope.imports;
+    // A using directive only sees sibling extern aliases. Its enclosing scopes remain visible.
+    return query.insideDirective && scope === query.start
+      ? imports.filter(({ directive }) => directive.externalAlias)
+      : imports;
+  }
+
+  private viaAlias(
+    aliases: readonly DirectiveSite[],
+    direct: BoundName | null | undefined,
+    { alias, head, rest, owner }: Query,
+  ): BoundName | null | undefined {
+    if (aliases.length !== 1 || direct !== undefined) return null;
+    const target = this.directiveTarget(aliases[0], owner);
+    if (alias !== undefined && target?.types) return null;
+    return descend(target, alias === undefined ? rest : [head, ...rest]);
+  }
+
+  /** The type every namespace import supplies, null when two import different types. */
+  private viaImports(
+    visible: readonly DirectiveSite[],
+    { head, owner }: Query,
+  ): BoundName | null | undefined {
+    let imported: BoundName | undefined;
+    for (const site of visible) {
+      if (site.directive.kind !== 'namespace') continue;
+      const target = this.directiveTarget(site, owner);
+      if (!target || Boolean(target.types) !== Boolean(site.directive.importsMembers)) continue;
+      const type = member(target.space, joinName(target.path, head));
+      if (type === null) return null;
+      if (!type?.types) continue;
+      if (imported && imported.types !== type.types) return null;
+      imported = type;
+    }
+    return imported;
+  }
+}
+
+/** A dotted namespace declaration introduces implicit enclosing namespaces. */
+function viaEnclosingNamespaces(scope: NameScope, { head, rest, space }: Query): Step {
+  if (scope.kind !== 'Namespace') return undefined;
+  for (let ns = parentName(scope.path); ns && ns !== scope.parent?.path; ns = parentName(ns)) {
+    const ancestor = member(space, joinName(ns, head));
+    if (ancestor !== undefined) return { result: descend(ancestor, rest) };
+  }
+  return undefined;
 }
 
 const constructorNames = new WeakMap<readonly ParsedFile[], CsharpConstructorNames>();
@@ -363,7 +458,7 @@ export const resolveCsharpQualifiedConstructor: NonNullable<
     names = new CsharpConstructorNames(ctx.workspaceParsedFiles, config?.constructorProjects);
     constructorNames.set(ctx.workspaceParsedFiles, names);
   }
-  return names.lookup(ctx.rawQualifiedName, scope)?.types ?? [];
+  return names.targets(ctx.rawQualifiedName, scope);
 };
 
 export function csharpOverrideTypeNeedsScope(type: string): boolean {

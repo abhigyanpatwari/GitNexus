@@ -2,10 +2,14 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { XMLParser } from 'fast-xml-parser';
 import type { CSharpProjectConfig } from '../../language-config.js';
+import { mapConcurrent } from '../../../../lib/utils.js';
 
 export interface CsharpConstructorProjects {
-  /** Repository-relative .csproj path for an unambiguous source compilation. */
-  owner(filePath: string): string | undefined;
+  /**
+   * Repository-relative .csproj paths whose compilations certainly contain this file. A file is
+   * compiled once per project that includes it; the list is empty when any membership is unknown.
+   */
+  owners(filePath: string): readonly string[];
   /** Referenced projects exposed under this compiler reference alias, excluding the compiling project. */
   references(owner: string, alias: string): ReadonlySet<string>;
 }
@@ -18,8 +22,11 @@ interface ProjectReference {
 }
 
 interface ProjectManifest {
-  /** Default SDK membership and literal Compile-item edits, in MSBuild declaration order. */
+  /** Default SDK membership of files below the project directory. */
   defaults?: boolean;
+  /** Literal `Compile Remove` patterns that apply to default membership. */
+  removed: RegExp[];
+  /** Literal Compile-item edits, in MSBuild declaration order. */
   files: Map<string, boolean | undefined>;
   references: ProjectReference[];
   transitive: boolean;
@@ -27,6 +34,10 @@ interface ProjectManifest {
 }
 
 const noProjects: ReadonlySet<string> = new Set();
+const noOwners: readonly string[] = [];
+const READ_CONCURRENCY = 32;
+const computedValue = /[$@%]\(/;
+const globCharacters = /[*?]/;
 const arrays = new Set([
   'Project.ItemGroup',
   'Project.PropertyGroup',
@@ -38,9 +49,14 @@ const xml = new XMLParser({
   attributeNamePrefix: '@',
   parseTagValue: false,
   processEntities: false,
+  trimValues: false, // MSBuild compares a property value untrimmed.
   removeNSPrefix: true,
   isArray: (_name, xmlPath) => typeof xmlPath === 'string' && arrays.has(xmlPath),
 });
+
+function emptyManifest(): ProjectManifest {
+  return { files: new Map(), removed: [], references: [], transitive: false, resolved: new Map() };
+}
 
 function items(array: unknown): XmlItem[] {
   return Array.isArray(array)
@@ -60,7 +76,7 @@ function repoPath(root: string, filePath: string): string {
 /** Missing metadata uses MSBuild defaults. Conditional or computed metadata has no literal value. */
 function literal(item: XmlItem, name: string): string | undefined {
   const value = item[name] ?? item['@' + name] ?? '';
-  return typeof value === 'string' && !/[$@%]\(/.test(value) ? value.trim() : undefined;
+  return typeof value === 'string' && !computedValue.test(value) ? value.trim() : undefined;
 }
 
 function itemPath(root: string, project: string, value: string): string {
@@ -70,20 +86,153 @@ function itemPath(root: string, project: string, value: string): string {
   );
 }
 
-function defaultCompileItems(properties: XmlItem[]): boolean | undefined {
-  const values = ['EnableDefaultItems', 'EnableDefaultCompileItems'].map((name) => {
-    let enabled: boolean | undefined = true;
-    for (const group of properties) {
-      if (!(name in group)) continue;
-      const value = literal(group, name)?.toLowerCase();
-      enabled =
-        !('@Condition' in group) && (value === 'true' || value === 'false')
-          ? value === 'true'
-          : undefined;
+function hasCondition(group: XmlItem, element: unknown): boolean {
+  return (
+    '@Condition' in group ||
+    (typeof element === 'object' && element !== null && '@Condition' in element)
+  );
+}
+
+function propertyText(element: unknown): string | undefined {
+  const text =
+    typeof element === 'object' && element !== null ? (element as XmlItem)['#text'] : element;
+  return typeof text === 'string' && !computedValue.test(text) ? text.toLowerCase() : undefined;
+}
+
+/**
+ * MSBuild evaluates property assignments in order, so the last one wins. A conditional assignment
+ * may or may not run, so the earlier values stay possible; a computed one is unknown (undefined).
+ */
+function propertyValues(properties: XmlItem[], name: string): Set<string | undefined> {
+  let values = new Set<string | undefined>(['']);
+  for (const group of properties) {
+    if (!(name in group)) continue;
+    for (const element of [group[name]].flat()) {
+      const assigned = propertyText(element);
+      values = new Set(hasCondition(group, element) ? [...values, assigned] : [assigned]);
     }
-    return enabled;
+  }
+  return values;
+}
+
+/** The answer every possible value gives; undefined when they disagree or one is unknown. */
+function agreed(
+  values: ReadonlySet<string | undefined>,
+  test: (value: string) => boolean,
+): boolean | undefined {
+  const answers = new Set([...values].map((value) => value !== undefined && test(value)));
+  return answers.size === 1 && !values.has(undefined) ? [...answers][0] : undefined;
+}
+
+/** The SDK defaults a blank property to `true`, then compares the untrimmed value with `true`. */
+function propertyFlag(properties: XmlItem[], name: string): boolean | undefined {
+  return agreed(
+    propertyValues(properties, name),
+    (value) => value.trim() === '' || value === 'true',
+  );
+}
+
+function defaultCompileItems(properties: XmlItem[]): boolean | undefined {
+  const flags = ['EnableDefaultItems', 'EnableDefaultCompileItems'].map((name) =>
+    propertyFlag(properties, name),
+  );
+  if (flags.some((flag) => flag === false)) return false;
+  return flags.some((flag) => flag === undefined) ? undefined : true;
+}
+
+/** A project without an SDK has no default globs; its Compile items are the whole source set. */
+function usesSdk(project: XmlItem): boolean {
+  return (
+    '@Sdk' in project ||
+    'Sdk' in project ||
+    [project.Import]
+      .flat()
+      .some((entry) => typeof entry === 'object' && entry !== null && '@Sdk' in entry)
+  );
+}
+
+function isMicrosoftSdk(project: XmlItem): boolean {
+  const sdk = project['@Sdk'];
+  return (
+    typeof sdk === 'string' &&
+    sdk.split(';').some((name) => /^Microsoft\.NET\.Sdk(?:\.|\/|$)/i.test(name))
+  );
+}
+
+function segmentSource(segment: string): string {
+  return segment
+    .replaceAll(/[$()+.[\\\]^{|}]/g, String.raw`\$&`)
+    .replaceAll('*', '[^/]*')
+    .replaceAll('?', '[^/]');
+}
+
+/**
+ * MSBuild globs are case-insensitive and relative to the project directory. `**` is only a
+ * recursive wildcard as a whole path segment; any other form is left unknown.
+ */
+function removalPattern(project: string, value: string): RegExp | undefined {
+  const spec = path.posix.normalize(value.trim().replaceAll('\\', '/'));
+  const segments = spec.split('/');
+  const unsupported =
+    spec.startsWith('../') ||
+    path.posix.isAbsolute(spec) ||
+    segments.includes('') ||
+    segments.some((segment) => segment.includes('**') && segment !== '**');
+  if (unsupported) return undefined;
+  const directory = path.posix.dirname(project);
+  let source = directory === '.' ? '' : segmentSource(directory) + '/';
+  segments.forEach((segment, index) => {
+    const last = index === segments.length - 1;
+    if (segment === '**') source += last ? '.*' : '(?:.*/)?';
+    else source += segmentSource(segment) + (last ? '' : '/');
   });
-  return values.includes(false) ? false : values.includes(undefined) ? undefined : true;
+  return new RegExp(`^${source}$`, 'i');
+}
+
+/** A computed pattern can affect earlier items as well as default membership. */
+function forgetMembership(manifest: ProjectManifest): void {
+  manifest.defaults = undefined;
+  for (const file of manifest.files.keys()) manifest.files.set(file, undefined);
+}
+
+function removeMatching(manifest: ProjectManifest, pattern: RegExp): void {
+  manifest.removed.push(pattern);
+  for (const file of manifest.files.keys()) if (pattern.test(file)) manifest.files.set(file, false);
+}
+
+function applyCompileValue(
+  root: string,
+  project: string,
+  manifest: ProjectManifest,
+  value: string,
+  edit: { included: boolean; conditional: boolean },
+): void {
+  if (!globCharacters.test(value)) {
+    // MSBuild compares item specs without regard to case.
+    const file = itemPath(root, project, value).toLowerCase();
+    manifest.files.set(file, edit.conditional ? undefined : edit.included);
+    return;
+  }
+  const pattern = edit.included || edit.conditional ? undefined : removalPattern(project, value);
+  if (pattern) removeMatching(manifest, pattern);
+  else forgetMembership(manifest);
+}
+
+function readCompileItem(
+  root: string,
+  project: string,
+  manifest: ProjectManifest,
+  item: XmlItem,
+  conditionalGroup: boolean,
+): void {
+  const included = '@Include' in item;
+  if (!included && !('@Remove' in item)) return; // Update changes metadata only.
+  const source = literal(item, included ? 'Include' : 'Remove');
+  if (!source) return forgetMembership(manifest);
+  const conditional = conditionalGroup || '@Condition' in item || '@Exclude' in item;
+  for (const value of source.split(';').filter((value) => value.trim())) {
+    applyCompileValue(root, project, manifest, value, { included, conditional });
+  }
 }
 
 function readCompileItems(
@@ -91,114 +240,127 @@ function readCompileItems(
   project: string,
   manifest: ProjectManifest,
   groups: XmlItem[],
-) {
+): void {
   for (const group of groups) {
     for (const item of items(group.Compile)) {
-      const included = '@Include' in item;
-      if (!included && !('@Remove' in item)) continue; // Update changes metadata only.
-      const source = literal(item, included ? 'Include' : 'Remove');
-      if (!source || /[*?]/.test(source)) {
-        // A computed pattern can affect earlier items as well as default membership.
-        manifest.defaults = undefined;
-        for (const file of manifest.files.keys()) manifest.files.set(file, undefined);
-        continue;
-      }
-      const conditional = '@Condition' in group || '@Condition' in item || '@Exclude' in item;
-      for (const value of source.split(';').filter((value) => value.trim())) {
-        manifest.files.set(itemPath(root, project, value), conditional ? undefined : included);
-      }
+      readCompileItem(root, project, manifest, item, '@Condition' in group);
     }
   }
 }
 
+const aliasName = /^[_\p{ID_Start}][_\p{ID_Continue}]*$/u;
+
+function referenceAliases(item: XmlItem): string[] | undefined {
+  const aliases = literal(item, 'Aliases');
+  if (aliases === undefined) return undefined;
+  const names = aliases === '' ? ['global'] : aliases.split(',').map((name) => name.trim());
+  return names.every((name) => aliasName.test(name)) ? names : undefined;
+}
+
+/** Only an unconditional reference that contributes its assembly under literal metadata is modeled. */
+function isPlainReference(item: XmlItem, include: string | undefined): include is string {
+  const output = literal(item, 'ReferenceOutputAssembly')?.toLowerCase();
+  return (
+    !('@Condition' in item) &&
+    !!include &&
+    !globCharacters.test(include) &&
+    (output === '' || output === 'true') &&
+    ['ExcludeAssets', 'IncludeAssets', 'Exclude'].every((name) => literal(item, name) === '')
+  );
+}
+
+function readReference(
+  root: string,
+  project: string,
+  item: XmlItem,
+  sdk: boolean,
+): ProjectReference[] {
+  const include = literal(item, 'Include');
+  const aliases = isPlainReference(item, include) ? referenceAliases(item) : undefined;
+  if (!aliases || !include) return [];
+  const privateAssets = literal(item, 'PrivateAssets')?.toLowerCase();
+  const exported = sdk && (privateAssets === '' || privateAssets === 'none');
+  return include
+    .split(';')
+    .filter((includePath) => includePath.trim())
+    .map((includePath) => ({ target: itemPath(root, project, includePath), aliases, exported }));
+}
+
+function readReferences(
+  root: string,
+  project: string,
+  groups: XmlItem[],
+  sdk: boolean,
+): ProjectReference[] {
+  return groups
+    .filter((group) => !('@Condition' in group))
+    .flatMap((group) => items(group.ProjectReference))
+    .flatMap((item) => readReference(root, project, item, sdk));
+}
+
+function fillManifest(root: string, project: string, manifest: ProjectManifest, parsed: XmlItem) {
+  const groups = items(parsed.ItemGroup);
+  const properties = items(parsed.PropertyGroup);
+  manifest.defaults = usesSdk(parsed) ? defaultCompileItems(properties) : false;
+  readCompileItems(root, project, manifest, groups);
+  // An Update/Remove or item-definition default can change the aliases of an earlier Include.
+  const redefinesItems = groups.some((group) =>
+    items(group.ProjectReference).some((item) => '@Update' in item || '@Remove' in item),
+  );
+  if (parsed.ItemDefinitionGroup || redefinesItems) return;
+  const sdk = isMicrosoftSdk(parsed);
+  // Transitive flow is on unless the last applicable assignment is `true`; restore trims it.
+  const disabled = agreed(
+    propertyValues(properties, 'DisableTransitiveProjectReferences'),
+    (value) => value.trim() === 'true',
+  );
+  manifest.transitive = sdk && disabled === false;
+  manifest.references = readReferences(root, project, groups, sdk);
+}
+
 async function readManifest(root: string, project: string): Promise<ProjectManifest> {
-  const manifest: ProjectManifest = {
-    files: new Map(),
-    references: [],
-    transitive: false,
-    resolved: new Map(),
-  };
+  const manifest = emptyManifest();
   try {
     const file = path.join(root, project);
     if ((await fs.stat(file)).size > 4 * 1024 * 1024) return manifest;
     // eslint-disable-next-line gitnexus/require-safe-parse -- This parser reads MSBuild XML.
     const parsed = xml.parse(await fs.readFile(file, 'utf8'), true).Project;
-    const groups = items(parsed?.ItemGroup);
-    const properties = items(parsed?.PropertyGroup);
-    manifest.defaults = defaultCompileItems(properties);
-    readCompileItems(root, project, manifest, groups);
-    // An Update/Remove or item-definition default can change the aliases of an earlier Include.
-    const redefinesItems = groups.some((group) =>
-      items(group.ProjectReference).some((item) => '@Update' in item || '@Remove' in item),
-    );
-    if (parsed?.ItemDefinitionGroup || redefinesItems) return manifest;
-    const sdk =
-      typeof parsed?.['@Sdk'] === 'string' &&
-      parsed['@Sdk']
-        .split(';')
-        .some((name: string) => /^Microsoft\.NET\.Sdk(?:\.|\/|$)/i.test(name));
-    manifest.transitive =
-      sdk &&
-      properties.every(
-        (group) =>
-          !('DisableTransitiveProjectReferences' in group) ||
-          literal(group, 'DisableTransitiveProjectReferences')?.toLowerCase() === 'false',
-      );
-    for (const group of groups) {
-      if ('@Condition' in group) continue;
-      for (const item of items(group.ProjectReference)) {
-        const include = literal(item, 'Include');
-        const aliases = literal(item, 'Aliases');
-        const output = literal(item, 'ReferenceOutputAssembly')?.toLowerCase();
-        if (
-          '@Condition' in item ||
-          !include ||
-          /[*?]/.test(include) ||
-          aliases === undefined ||
-          (output !== '' && output !== 'true') ||
-          literal(item, 'ExcludeAssets') !== '' ||
-          literal(item, 'IncludeAssets') !== '' ||
-          literal(item, 'Exclude') !== ''
-        )
-          continue;
-        const names = aliases === '' ? ['global'] : aliases.split(',').map((name) => name.trim());
-        if (names.some((name) => !/^[_\p{ID_Start}][_\p{ID_Continue}]*$/u.test(name))) continue;
-        const privateAssets = literal(item, 'PrivateAssets')?.toLowerCase();
-        const exported = sdk && (privateAssets === '' || privateAssets === 'none');
-        for (const includePath of include.split(';')) {
-          if (!includePath.trim()) continue;
-          const target = itemPath(root, project, includePath);
-          manifest.references.push({ target, aliases: names, exported });
-        }
-      }
-    }
+    if (typeof parsed === 'object' && parsed !== null)
+      fillManifest(root, project, manifest, parsed);
+    else manifest.defaults = undefined;
   } catch {
     manifest.defaults = undefined;
     manifest.files.clear();
+    manifest.removed.length = 0;
     manifest.references.length = 0;
   }
   return manifest;
 }
 
-/** Read only manifest directories found by the shared project/namespace scan. */
-export async function loadCsharpConstructorProjects(
-  root: string,
-  configs: readonly CSharpProjectConfig[],
-): Promise<CsharpConstructorProjects | undefined> {
-  if (configs.length === 0) return undefined;
-  const directories = new Map<string, string[]>();
-  const manifests = new Map<string, ProjectManifest>();
-  for (const { projectDir } of configs) {
-    const dir = repoPath(root, projectDir);
-    if (directories.has(dir)) continue;
-    const entries = await fs.readdir(path.join(root, dir), { withFileTypes: true }).catch(() => []);
-    const projects = entries
-      .filter((entry) => entry.isFile() && entry.name.endsWith('.csproj'))
-      .map((entry) => repoPath(root, path.posix.join(dir, entry.name)));
-    directories.set(dir, projects);
-    for (const project of projects) manifests.set(project, await readManifest(root, project));
-  }
+async function projectsIn(root: string, dir: string): Promise<string[]> {
+  const entries = await fs.readdir(path.join(root, dir), { withFileTypes: true }).catch(() => []);
+  return entries
+    .filter((entry) => entry.isFile() && entry.name.endsWith('.csproj'))
+    .map((entry) => repoPath(root, path.posix.join(dir, entry.name)));
+}
 
+/** Read only manifest directories found by the shared project/namespace scan, in bounded waves. */
+async function readProjects(root: string, configs: readonly CSharpProjectConfig[]) {
+  const dirs = [...new Set(configs.map(({ projectDir }) => repoPath(root, projectDir)))];
+  const listings = await mapConcurrent(dirs, (dir) => projectsIn(root, dir), {
+    concurrency: READ_CONCURRENCY,
+  });
+  const directories = new Map(dirs.map((dir, index) => [dir, listings[index] ?? []]));
+  const names = [...new Set([...directories.values()].flat())];
+  const read = await mapConcurrent(names, (name) => readManifest(root, name), {
+    concurrency: READ_CONCURRENCY,
+  });
+  const manifests = new Map(names.map((name, index) => [name, read[index] ?? emptyManifest()]));
+  return { directories, manifests };
+}
+
+/** Files that a project compiles by an explicit literal Compile item, keyed by file. */
+function linkFiles(manifests: Map<string, ProjectManifest>): Map<string, Set<string>> {
   const linked = new Map<string, Set<string>>();
   for (const [owner, manifest] of manifests) {
     manifest.references = manifest.references.filter(
@@ -206,50 +368,104 @@ export async function loadCsharpConstructorProjects(
     );
     for (const [file, included] of manifest.files) {
       if (included === false) continue;
-      let owners = linked.get(file);
-      if (!owners) linked.set(file, (owners = new Set()));
-      owners.add(owner);
+      const owners = linked.get(file) ?? new Set<string>();
+      linked.set(file, owners.add(owner));
     }
   }
+  return linked;
+}
+
+/** Included, excluded, or unknown (undefined) for one project. */
+function membership(manifest: ProjectManifest | undefined, file: string): boolean | undefined {
+  if (!manifest) return undefined;
+  if (manifest.files.has(file)) return manifest.files.get(file);
+  return manifest.defaults && manifest.removed.some((pattern) => pattern.test(file))
+    ? false
+    : manifest.defaults;
+}
+
+/** SDK default globs reach every descendant directory, so each ancestor project is a candidate. */
+function candidateProjects(
+  file: string,
+  directories: Map<string, string[]>,
+  linked: Map<string, Set<string>>,
+): Set<string> {
+  const candidates = new Set<string>();
+  let dir = path.posix.dirname(file);
+  for (;;) {
+    for (const project of directories.get(dir) ?? []) candidates.add(project);
+    if (dir === '.') break;
+    dir = path.posix.dirname(dir);
+  }
+  for (const project of linked.get(file.toLowerCase()) ?? []) candidates.add(project);
+  return candidates;
+}
+
+/** Every project that certainly compiles the file; empty when any candidate's membership is unknown. */
+function compilingProjects(
+  file: string,
+  manifests: Map<string, ProjectManifest>,
+  directories: Map<string, string[]>,
+  linked: Map<string, Set<string>>,
+): readonly string[] {
+  const key = file.toLowerCase();
+  const found: string[] = [];
+  for (const project of candidateProjects(file, directories, linked)) {
+    const included = membership(manifests.get(project), key);
+    if (included === undefined) return noOwners;
+    if (included) found.push(project);
+  }
+  return found;
+}
+
+/** SDK transitive references get the global alias even across aliased edges. */
+function transitiveTargets(
+  manifests: Map<string, ProjectManifest>,
+  owner: string,
+  project: ProjectManifest,
+): Set<string> {
+  // An explicit direct reference keeps its own aliases if reached again transitively.
+  const direct = new Set(project.references.map((ref) => ref.target));
+  const pending = new Set(direct);
+  const found = new Set<string>();
+  for (const target of pending) {
+    for (const ref of manifests.get(target)?.references ?? []) {
+      if (!ref.exported || ref.target === owner) continue;
+      if (!direct.has(ref.target)) found.add(ref.target);
+      pending.add(ref.target);
+    }
+  }
+  return found;
+}
+
+export async function loadCsharpConstructorProjects(
+  root: string,
+  configs: readonly CSharpProjectConfig[],
+): Promise<CsharpConstructorProjects | undefined> {
+  if (configs.length === 0) return undefined;
+  const { directories, manifests } = await readProjects(root, configs);
+  const linked = linkFiles(manifests);
+  const owned = new Map<string, readonly string[]>();
   return {
-    owner(filePath) {
+    owners(filePath) {
       const file = repoPath(root, filePath);
-      if (file === '..' || file.startsWith('../')) return undefined;
-      let dir = path.posix.dirname(file);
-      while (!directories.has(dir) && dir !== '.') dir = path.posix.dirname(dir);
-      const candidates = new Set([...(directories.get(dir) ?? []), ...(linked.get(file) ?? [])]);
-      let selected: string | undefined;
-      for (const project of candidates) {
-        const manifest = manifests.get(project);
-        if (!manifest) return undefined;
-        const included = manifest.files.has(file) ? manifest.files.get(file) : manifest.defaults;
-        if (included === false) continue;
-        if (included === undefined || selected !== undefined) return undefined;
-        selected = project;
-      }
-      return selected;
+      if (file === '..' || file.startsWith('../')) return noOwners;
+      const cached = owned.get(file);
+      if (cached) return cached;
+      const result = compilingProjects(file, manifests, directories, linked);
+      owned.set(file, result);
+      return result;
     },
     references(owner, alias) {
       const project = manifests.get(owner);
       if (!project) return noProjects;
-
       const cached = project.resolved.get(alias);
       if (cached) return cached;
       const result = new Set(
         project.references.filter((ref) => ref.aliases.includes(alias)).map((ref) => ref.target),
       );
       if (alias === 'global' && project.transitive) {
-        // SDK transitive references get the global alias even across aliased edges.
-        // An explicit direct reference keeps its own aliases if reached again transitively.
-        const direct = new Set(project.references.map((ref) => ref.target));
-        const pending = new Set(direct);
-        for (const target of pending) {
-          for (const ref of manifests.get(target)?.references ?? []) {
-            if (!ref.exported || ref.target === owner) continue;
-            if (!direct.has(ref.target)) result.add(ref.target);
-            pending.add(ref.target);
-          }
-        }
+        for (const target of transitiveTargets(manifests, owner, project)) result.add(target);
       }
       project.resolved.set(alias, result);
       return result;

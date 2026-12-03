@@ -64,8 +64,11 @@ function parseUsingDirective(node: SyntaxNode): ImportSpec | null {
   const raw = pathNode.text;
   const source = stripGenericArgs(unwrapGlobalAlias(raw));
   if (!source) return null;
+  let kind: ImportKind = 'namespace';
+  if (aliasField) kind = 'alias';
+  else if (isStatic) kind = 'static';
   return {
-    kind: aliasField ? 'alias' : isStatic ? 'static' : 'namespace',
+    kind,
     source,
     name: aliasField?.text ?? (isStatic ? '*' : (source.split('.').pop() ?? source)),
     ...(aliasField ? { alias: aliasField.text } : {}),

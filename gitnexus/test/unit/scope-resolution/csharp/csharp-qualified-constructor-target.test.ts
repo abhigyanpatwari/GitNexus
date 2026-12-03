@@ -251,7 +251,7 @@ namespace N2 { class C { void M() { var t = new T.Type(); } } }
       workspaceParsedFiles: [caller, LIB, WRONG_LIB],
       resolutionConfig: {
         constructorProjects: {
-          owner: (file: string) => file,
+          owners: (file: string) => [file],
           references: (_owner: string, alias: string) => new Set(alias === 'X' ? ['Lib.cs'] : []),
         },
       },
