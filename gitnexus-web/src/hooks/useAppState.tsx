@@ -273,7 +273,9 @@ const markToolCallStopped = (tc: ToolCallInfo, stoppedLabel: string): ToolCallIn
  * `messages` with the tool calls the latest reply still has running or pending
  * marked stopped. Used by Stop, and for the copy of a conversation saved while
  * its reply streams: a reload never resumes that reply, so a restored tool
- * call must not show as running forever.
+ * call must not show as running forever. Only `steps` is updated: every tool
+ * call is a step, and the chat panel renders the deprecated `toolCalls` only
+ * for a message without steps, which never has tool calls.
  */
 const markReplyStopped = (messages: ChatMessage[], stoppedLabel: string): ChatMessage[] => {
   const lastAssistantIdx = messages.findLastIndex((m) => m.role === 'assistant');
@@ -281,7 +283,6 @@ const markReplyStopped = (messages: ChatMessage[], stoppedLabel: string): ChatMe
   const message = messages[lastAssistantIdx];
   const updated: ChatMessage = {
     ...message,
-    toolCalls: message.toolCalls?.map((tc) => markToolCallStopped(tc, stoppedLabel)),
     steps: message.steps?.map((step) =>
       step.type === 'tool_call' && step.toolCall
         ? { ...step, toolCall: markToolCallStopped(step.toolCall, stoppedLabel) }

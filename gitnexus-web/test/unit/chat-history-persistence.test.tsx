@@ -476,7 +476,6 @@ describe('a reply in progress when the page goes away (#432 review)', () => {
     const [, reply] = reloaded.result.current.chatMessages;
     expect(reply.content).toBe('answer for a and more');
     // The reply won't resume after the reload, so it can't show as running.
-    expect(reply.toolCalls?.map((tc) => tc.status)).toEqual(['stopped']);
     expect(reply.steps?.find((step) => step.type === 'tool_call')?.toolCall?.status).toBe(
       'stopped',
     );

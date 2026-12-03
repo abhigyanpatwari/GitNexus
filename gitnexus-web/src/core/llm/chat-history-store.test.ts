@@ -159,11 +159,20 @@ describe('chat-history-store', () => {
     expect(loadChatHistory(REPO)).toEqual([msg(0), msg(1)]);
   });
 
+  it('stores tool calls only as steps, leaving out the deprecated toolCalls', () => {
+    const toolCall = { id: 't1', name: 'search', args: {}, status: 'completed' as const };
+    const steps: ChatMessage['steps'] = [{ id: 's1', type: 'tool_call', toolCall }];
+
+    saveChatHistory(REPO, [msg(0), { ...msg(1), steps, toolCalls: [toolCall] }]);
+
+    expect(sessionStorage.getItem(KEY)).not.toContain('"toolCalls"');
+    expect(loadChatHistory(REPO)).toEqual([msg(0), { ...msg(1), steps }]);
+  });
+
   it('drops malformed optional fields but keeps the message', () => {
     const valid = {
       ...msg(1),
       steps: [{ id: 's1', type: 'content', content: 'ok' }],
-      toolCalls: [{ id: 't1', name: 'search', args: {}, status: 'completed' }],
       historyMessages: [
         { role: 'assistant', content: 'ok' },
         { role: 'tool', content: 'result', toolCallId: 'call-1' },

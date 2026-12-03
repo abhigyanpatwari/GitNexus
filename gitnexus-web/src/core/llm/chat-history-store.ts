@@ -19,6 +19,13 @@ const ROLES: ReadonlySet<string> = new Set(['user', 'assistant', 'tool']);
 
 const storageKey = (repoKey: string): string => `${CHAT_HISTORY_STORAGE_PREFIX}${repoKey}`;
 
+/** `value` without its trailing slashes; a scan, so linear on any input. */
+const withoutTrailingSlashes = (value: string): string => {
+  let end = value.length;
+  while (end > 0 && value[end - 1] === '/') end--;
+  return value.slice(0, end);
+};
+
 /**
  * `serverUrl` reduced to origin plus base path, so spellings of one server
  * (`HTTP://Host:80/`, `http://host`) share a key and credentials never enter
@@ -29,9 +36,9 @@ const serverIdentity = (serverUrl: string): string => {
   try {
     const base = typeof location === 'undefined' ? undefined : location.href;
     const url = new URL(trimmed, base);
-    return `${url.origin}${url.pathname.replace(/\/+$/, '')}`;
+    return `${url.origin}${withoutTrailingSlashes(url.pathname)}`;
   } catch {
-    return trimmed.replace(/\/+$/, '');
+    return withoutTrailingSlashes(trimmed);
   }
 };
 
@@ -71,8 +78,6 @@ const arrayOf = (value: unknown, isItem: (item: Fields) => boolean): unknown[] |
   Array.isArray(value) && value.every((item) => isObject(item) && isItem(item)) ? value : undefined;
 
 const isStep = (s: Fields) => typeof s.id === 'string' && typeof s.type === 'string';
-const isToolCall = (t: Fields) =>
-  typeof t.id === 'string' && typeof t.name === 'string' && typeof t.status === 'string';
 // Matches AgentHistoryMessage: only assistant turns and tool results, and a
 // tool result must name the call it answers. The agent replays any other role
 // as an assistant message, so anything else is rejected rather than replayed.
@@ -81,11 +86,29 @@ const isHistoryMessage = (h: Fields) =>
   (h.role === 'assistant' || (h.role === 'tool' && typeof h.toolCallId === 'string'));
 
 /**
+ * The fields of a message that are stored. The deprecated `toolCalls` is left
+ * out: every tool call is also a `steps` entry, and the chat panel renders
+ * `toolCalls` only for a message without steps, which never has tool calls.
+ */
+const toStoredMessage = (m: ChatMessage): ChatMessage => {
+  const stored: ChatMessage = {
+    id: m.id,
+    role: m.role,
+    content: m.content,
+    timestamp: m.timestamp,
+  };
+  if (m.steps) stored.steps = m.steps;
+  if (m.historyMessages) stored.historyMessages = m.historyMessages;
+  if (m.toolCallId !== undefined) stored.toolCallId = m.toolCallId;
+  return stored;
+};
+
+/**
  * A stored entry as a ChatMessage, or null if its required fields are
- * missing. The optional `steps`, `toolCalls` and `historyMessages` are kept
- * only when they are arrays of the right shape: the chat panel maps over them
- * and the agent replays `historyMessages`, so a malformed one is dropped
- * rather than allowed to break rendering or the next turn.
+ * missing. The optional `steps` and `historyMessages` are kept only when they
+ * are arrays of the right shape: the chat panel maps over `steps` and the
+ * agent replays `historyMessages`, so a malformed one is dropped rather than
+ * allowed to break rendering or the next turn.
  */
 const toChatMessage = (value: unknown): ChatMessage | null => {
   if (!isObject(value)) return null;
@@ -107,8 +130,6 @@ const toChatMessage = (value: unknown): ChatMessage | null => {
   };
   const steps = arrayOf(value.steps, isStep);
   if (steps) message.steps = steps as ChatMessage['steps'];
-  const toolCalls = arrayOf(value.toolCalls, isToolCall);
-  if (toolCalls) message.toolCalls = toolCalls as ChatMessage['toolCalls'];
   const historyMessages = arrayOf(value.historyMessages, isHistoryMessage);
   if (historyMessages) message.historyMessages = historyMessages as ChatMessage['historyMessages'];
   if (typeof value.toolCallId === 'string') message.toolCallId = value.toolCallId;
@@ -157,7 +178,7 @@ export const saveChatHistory = (repoKey: string, messages: readonly ChatMessage[
   const storage = getStorage();
   if (!storage || !repoKey) return;
   const key = storageKey(repoKey);
-  const toStore = trimChatHistory(messages);
+  const toStore = trimChatHistory(messages).map(toStoredMessage);
   if (toStore.length === 0) {
     try {
       storage.removeItem(key);
