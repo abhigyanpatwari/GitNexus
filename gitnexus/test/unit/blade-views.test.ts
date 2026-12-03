@@ -983,3 +983,24 @@ describe('extractBladeViewReferences matches the compiled template', () => {
     expect([...new Set(result.components)].sort()).toEqual(components);
   });
 });
+
+describe('extractBladeViewReferences on adversarial templates', () => {
+  it('matches a tag with tens of thousands of attributes without overflowing the stack', () => {
+    const template = `<x-a ${'k '.repeat(20_000)}/> @include('z.after')`;
+    const result = extractBladeViewReferences(template);
+    expect(result).toEqual({ views: ['z.after'], components: ['a'] });
+  });
+
+  it('matches a slot name with tens of thousands of dashed words without overflowing the stack', () => {
+    const template = `<x-slot:a${'-b'.repeat(20_000)}>@include('z.in')</x-slot>`;
+    expect(extractBladeViewReferences(template).views).toEqual(['z.in']);
+  });
+
+  it('finds the end of attribute-bag candidates in linear time', () => {
+    const bags = '{{ $attributes '.repeat(40_000);
+    const started = performance.now();
+    const result = extractBladeViewReferences(`<x-a b="${bags}" /> @include('z.bags')`);
+    expect(result).toEqual({ views: ['z.bags'], components: ['a'] });
+    expect(performance.now() - started).toBeLessThan(5_000);
+  });
+});

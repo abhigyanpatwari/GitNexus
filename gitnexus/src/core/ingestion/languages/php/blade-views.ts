@@ -451,7 +451,7 @@ const componentClassPaths = (tag: string, root: string): string[] => {
   const classes = `${root.slice(0, -VIEWS_DIR.length)}app/View/Components`;
   const segments = tag.split('.').map(studlySegment);
   const name = segments.join('/');
-  const last = segments[segments.length - 1];
+  const last = segments.at(-1);
   return [`${classes}/${name}.php`, `${classes}/${name}/${last}.php`];
 };
 
