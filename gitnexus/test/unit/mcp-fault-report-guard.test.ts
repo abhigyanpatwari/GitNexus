@@ -32,11 +32,9 @@
  *   or assigned in parentheses (`r = ({ error })`);
  * - a named callback (`p.catch(toError)`) or a call with type arguments
  *   (`p.then<A, B>(ok, onError)`);
- * - regex literals, found from the token before the `/`: one right after `)`
- *   (`if (x) /re/`) is read as code, so a `reportFault(` in it counts as a
- *   report and a `}` in it ends the block early; a division right after a
- *   postfix `++` or `--` (`i++ / 2`) is read as a regex and hides the rest of
- *   the line;
+ * - regex literals, found from the token before the `/`: a division right
+ *   after a postfix `++` or `--` (`i++ / 2`) is read as a regex and hides the
+ *   rest of the line;
  * - whether a report is reached at run time (loops, early `throw`, a report in
  *   another `case` of the same `switch`).
  * The per-file site counts below are pinned, but they count only the sites
@@ -139,10 +137,28 @@ function maskSource(src: string): string {
 function startsRegex(before: string): boolean {
   const trimmed = before.trimEnd();
   if (trimmed === '') return true;
+  if (trimmed.endsWith(')')) return closesStatementHead(trimmed);
   const word = /[A-Za-z_$]+$/.exec(trimmed)?.[0];
   return (
     REGEX_PREFIX_CHARS.includes(trimmed[trimmed.length - 1]) || REGEX_PREFIX_WORDS.has(word ?? '')
   );
+}
+
+/**
+ * Whether the `)` that ends `before` closes the head of an `if`, `while`, `for`
+ * or `with` statement, after which a `/` starts a regex; after any other `)` it
+ * is a division.
+ */
+function closesStatementHead(before: string): boolean {
+  let depth = 0;
+  for (let i = before.length - 1; i >= 0; i--) {
+    if (before[i] === ')') depth++;
+    else if (before[i] === '(' && --depth === 0) {
+      const head = before.slice(Math.max(0, i - 16), i).trimEnd();
+      return /(?:^|[^\w$])(?:if|while|for(?:\s+await)?|with)$/.test(head);
+    }
+  }
+  return false;
 }
 
 /** Index just past the bracket that closes the one at `open`. */
@@ -341,6 +357,9 @@ describe('MCP fault report guard', () => {
       // The callback's own arrow or function body, not an arrow nested in it.
       'const aa = p.catch((e = (() => {})) => { return { error: e }; });',
       "const ab = p.then((v) => v, function (e) { const h = () => { reportFault('server'); return { error: e }; }; return { error: e }; });",
+      // A `/` after the head of an `if` starts a regex; after any other `)` it divides.
+      'async function ac() { try { await x(); } catch (e) { if (a) /}reportFault(1)/.test(s); return { error: e }; } }',
+      'async function ad() { try { await x(); } catch (e) { const h = (a) / 2 / b; return { error: e }; } }',
     ].join('\n');
     expect(catchToResultSites('fixture.ts', src)).toEqual([
       { location: 'fixture.ts:1', reports: false },
@@ -367,6 +386,8 @@ describe('MCP fault report guard', () => {
       { location: 'fixture.ts:26', reports: false },
       { location: 'fixture.ts:27', reports: false },
       { location: 'fixture.ts:28', reports: false },
+      { location: 'fixture.ts:29', reports: false },
+      { location: 'fixture.ts:30', reports: false },
     ]);
   });
 
