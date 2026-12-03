@@ -343,7 +343,7 @@ describe('rename failures a language provider causes', () => {
       /^Provider source rewrites overlap\.$/,
     ],
     [
-      'different rewrites of one span for two identities',
+      'different rewrites of one span for two occurrences of one symbol',
       (() => {
         let calls = 0;
         return ({ source: renamed }) => {
