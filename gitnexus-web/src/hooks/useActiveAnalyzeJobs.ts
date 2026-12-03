@@ -32,8 +32,12 @@ export function useActiveAnalyzeJobs(enabled: boolean, onJobComplete?: () => voi
   const pausedUntilRef = useRef(0);
   // Per repo, the newest job whose outcome has been applied. A result from an
   // older job (a retried lookup landing late) can't overwrite it, and the same
-  // job's outcome is applied only once.
-  const appliedRef = useRef(new Map<string, { jobId: string; startedAt: number }>());
+  // job's outcome is applied only once. `fromLatest` marks an outcome the
+  // server's snapshot chose: it alone orders jobs that started in the same
+  // millisecond, so a lookup can't replace it on a tie.
+  const appliedRef = useRef(
+    new Map<string, { jobId: string; startedAt: number; fromLatest: boolean }>(),
+  );
   // The first snapshot's outcomes are a baseline: analyses that finished
   // before polling began don't mark repos Ready.
   const baselineTakenRef = useRef(false);
@@ -48,20 +52,24 @@ export function useActiveAnalyzeJobs(enabled: boolean, onJobComplete?: () => voi
       jobId: string,
       startedAt: number,
       complete: boolean,
+      fromLatest: boolean,
     ) => {
       const shown = repoId ? appliedRef.current.get(repoId) : undefined;
       if (shown?.jobId === jobId) return; // already applied
       if (complete) onJobCompleteRef.current?.(); // any newly seen completion refreshes repos
-      if (!repoId || (shown && startedAt < shown.startedAt)) return;
-      appliedRef.current.set(repoId, { jobId, startedAt });
+      if (!repoId) return;
+      const older =
+        shown !== undefined &&
+        (startedAt < shown.startedAt ||
+          (startedAt === shown.startedAt && shown.fromLatest && !fromLatest));
+      if (older) return;
+      appliedRef.current.set(repoId, { jobId, startedAt, fromLatest });
       // A failed or cancelled newest run clears an earlier Ready.
-      setReadyRepoIds((ids) =>
-        complete
-          ? ids.includes(repoId)
-            ? ids
-            : [...ids, repoId]
-          : ids.filter((id) => id !== repoId),
-      );
+      setReadyRepoIds((ids) => {
+        const others = ids.filter((id) => id !== repoId);
+        if (!complete) return others;
+        return ids.includes(repoId) ? ids : [...others, repoId];
+      });
     };
 
     const poll = async () => {
@@ -83,11 +91,12 @@ export function useActiveAnalyzeJobs(enabled: boolean, onJobComplete?: () => voi
         for (const outcome of snapshot.latest) {
           if (baselineTakenRef.current) {
             const { repoId, jobId, startedAt, status } = outcome;
-            applyOutcome(repoId, jobId, startedAt, status === 'complete');
+            applyOutcome(repoId, jobId, startedAt, status === 'complete', true);
           } else {
             appliedRef.current.set(outcome.repoId, {
               jobId: outcome.jobId,
               startedAt: outcome.startedAt,
+              fromLatest: true,
             });
           }
         }
@@ -101,25 +110,25 @@ export function useActiveAnalyzeJobs(enabled: boolean, onJobComplete?: () => voi
         setJobs(current);
         // A job that left the list either completed or failed; look it up in
         // case the server's snapshot can't place it (no repo ID yet).
-        for (const [index, job] of finished.entries()) {
-          // Closed mid-loop: keep the rest for the next time polling starts.
-          if (cancelled) {
-            unconfirmedRef.current.push(...finished.slice(index));
+        const results = await Promise.allSettled(finished.map((job) => getAnalyzeStatus(job.id)));
+        // Closed while looking up: keep them for the next time polling starts.
+        if (cancelled) {
+          unconfirmedRef.current.push(...finished);
+          return;
+        }
+        results.forEach((result, index) => {
+          const job = finished[index];
+          if (result.status === 'rejected') {
+            // A 404 means the job is gone (TTL sweep or server restart): drop it.
+            const gone =
+              result.reason instanceof BackendError && result.reason.code === 'not_found';
+            if (!gone) unconfirmedRef.current.push(job);
             return;
           }
-          let final;
-          try {
-            final = await getAnalyzeStatus(job.id);
-          } catch (err) {
-            // A 404 means the job is gone (TTL sweep or server restart): drop it.
-            if (!(err instanceof BackendError && err.code === 'not_found')) {
-              unconfirmedRef.current.push(job);
-            }
-            continue;
-          }
+          const final = result.value;
           const repoId = final.repoId ?? job.repoId;
-          applyOutcome(repoId, job.id, job.startedAt, final.status === 'complete');
-        }
+          applyOutcome(repoId, job.id, job.startedAt, final.status === 'complete', false);
+        });
       } finally {
         inFlight = false;
       }

@@ -115,11 +115,14 @@ afterEach(() => {
 
 const analyzeJobs = (): JobManager => captured.managers[0]!;
 
-const invokeList = (): { statusCode: number; body: any } => {
+const invokeGet = (
+  path: string,
+  params: Record<string, string> = {},
+): { statusCode: number; body: any } => {
   const layer = app.router.stack.find(
-    (item: any) => item.route?.path === '/api/analyze' && item.route.methods?.get,
+    (item: any) => item.route?.path === path && item.route.methods?.get,
   );
-  expect(layer, 'GET /api/analyze').toBeDefined();
+  expect(layer, `GET ${path}`).toBeDefined();
   const handler = layer.route.stack.at(-1).handle;
   const res = {
     statusCode: 200,
@@ -133,9 +136,11 @@ const invokeList = (): { statusCode: number; body: any } => {
       return this;
     },
   };
-  handler({} as express.Request, res as unknown as express.Response, vi.fn());
+  handler({ params } as unknown as express.Request, res as unknown as express.Response, vi.fn());
   return res;
 };
+
+const invokeList = () => invokeGet('/api/analyze');
 
 describe('GET /api/analyze', () => {
   it('returns an empty list when nothing is running', () => {
@@ -250,6 +255,19 @@ describe('GET /api/analyze', () => {
         startedAt: 5_000,
       },
     ]);
+  });
+
+  it("GET /api/analyze/:jobId includes the job's public repo ID, not its path", () => {
+    const jobs = analyzeJobs();
+    const job = jobs.createJob({ repoPath: '/tmp/status-repo-id' });
+    jobs.updateJob(job.id, { status: 'complete' });
+
+    const res = invokeGet('/api/analyze/:jobId', { jobId: job.id });
+
+    expect(res.statusCode).toBe(200);
+    expect(res.body).toMatchObject({ id: job.id, repoId: publicRepoId('/tmp/status-repo-id') });
+    expect(res.body).not.toHaveProperty('repoPath');
+    expect(JSON.stringify(res.body)).not.toContain('/tmp/status-repo-id');
   });
 
   it('never exposes the repo URL, path or branch', () => {

@@ -597,6 +597,28 @@ describe('Header', () => {
       expect(fetchRepos).not.toHaveBeenCalled();
     });
 
+    it("keeps the snapshot's newer failure over a same-millisecond older success", async () => {
+      vi.useFakeTimers();
+      vi.mocked(fetchActiveAnalyzeJobs)
+        .mockResolvedValueOnce([runningJob({ id: 'job-old', startedAt: 5 })])
+        .mockResolvedValue([]);
+      // The older job's lookup fails once, so its success lands after the
+      // snapshot has already applied the newer failure with the same start time.
+      vi.mocked(getAnalyzeStatus)
+        .mockRejectedValueOnce(new BackendError('Network down', 0, 'network'))
+        .mockResolvedValue({ ...runningJob({ id: 'job-old', startedAt: 5 }), status: 'complete' });
+      vi.mocked(fetchRepos).mockResolvedValue(repos());
+      render(<Header availableRepos={repos()} />);
+
+      fireEvent.click(screen.getByRole('button', { name: /reels/i }));
+      await act(() => vi.advanceTimersByTimeAsync(0));
+      latestOutcomes = [{ repoId: 'id-1', jobId: 'job-new', status: 'failed', startedAt: 5 }];
+      await act(() => vi.advanceTimersByTimeAsync(ACTIVE_ANALYZE_POLL_MS * 2));
+
+      expect(getAnalyzeStatus).toHaveBeenCalledTimes(2);
+      expect(screen.queryByTestId('repo-status-ready')).not.toBeInTheDocument();
+    });
+
     it('retries the outcome lookup after a transient failure and still shows Ready', async () => {
       vi.useFakeTimers();
       vi.mocked(fetchActiveAnalyzeJobs).mockResolvedValueOnce([runningJob()]).mockResolvedValue([]);
