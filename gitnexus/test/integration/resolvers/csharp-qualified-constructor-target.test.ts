@@ -15,6 +15,7 @@ namespace Gen { public class Bag<T> { } }
 namespace A.B { public class Type { } }
 `,
     'App/GlobalAlias.cs': `global using GAlias = TrackerPro;`,
+    // Compiler-negative controls live alongside the positive controls in this fixture.
     'App/Ui.cs': `
 using TrackerPro;
 using TP = TrackerPro;
@@ -77,5 +78,55 @@ namespace X.A {
     expect(callersOf('Rect')).toEqual(['Alias', 'Full', 'Global', 'GlobalAlias', 'Plain']);
     expect(callersOf('Bag')).toEqual(['GenericExact', 'NamespaceAlias']);
     expect(callersOf('Type')).toEqual(['NestedRelative', 'Relative']);
+    const edges = getRelationships(run(), 'CALLS').filter((edge) => edge.target === 'Type');
+    expect(edges.map((edge) => [edge.rel.sourceId, edge.rel.targetId]).sort()).toEqual([
+      ['Method:App/SameNamespace.cs:InA.Relative#0', 'Class:Lib/Types.cs:Type'],
+      ['Method:App/SameNamespace.cs:InAC.NestedRelative#0', 'Class:Lib/Types.cs:Type'],
+    ]);
+  });
+});
+
+describe('C#: aliases bind in their declaring scope', () => {
+  const run = useFixture('csharp-qualified-constructor-alias-scopes', {
+    'Lib.cs': `
+namespace Real.Nested { public class Spaced { } }
+namespace Left.Impl { public class Leftie { } }
+namespace Right.Impl { public class Rightie { } }
+namespace Exact { public class Box { } }
+namespace Elsewhere { public class Sib { } }
+namespace Shared { public class Everywhere { } public class Commented { } }`,
+    'Globals.cs': 'global using All = Shared;\nglobal /* note */ using Noted = Shared;',
+    'Use.cs': `
+using Choice = Real . Nested;
+namespace Left { using T = Left.Impl; public class L { public void Make() { var x = new T.Leftie(); } } }
+namespace Right { using T = Right.Impl; public class R { public void Make() { var x = new T.Rightie(); } } }
+namespace App {
+  using Exact = Elsewhere;
+  public class U {
+    public void Spaced() { var x = new Choice.Spaced(); }
+    public void Absolute() { var x = new global::Exact.Box(); }
+    public void FromGlobal() { var x = new All.Everywhere(); }
+    public void FromCommentedGlobal() { var x = new Noted.Commented(); }
+  }
+}`,
+  });
+
+  it.each([
+    ['L.Make', 'Leftie'],
+    ['R.Make', 'Rightie'],
+    ['U.Spaced', 'Spaced'],
+    ['U.Absolute', 'Box'],
+    ['U.FromGlobal', 'Everywhere'],
+    ['U.FromCommentedGlobal', 'Commented'],
+  ])('links %s to the class %s', (method, type) => {
+    const edges = getRelationships(run(), 'CALLS');
+    const caller = `Method:Use.cs:${method}#0`;
+    const target = `Class:Lib.cs:${type}`;
+    expect(
+      edges.filter((edge) => edge.rel.sourceId === caller).map((edge) => edge.rel.targetId),
+    ).toEqual([target]);
+    expect(
+      edges.filter((edge) => edge.rel.targetId === target).map((edge) => edge.rel.sourceId),
+    ).toEqual([caller]);
   });
 });
