@@ -8,14 +8,25 @@
 /** Opens a raw PHP section, which ends at its closing `?>` (see `rawPhpEnd`). */
 const RAW_PHP_OPEN_RE = /<\?(?:php\b|=)/g;
 
-/** Index just past a quoted string starting at `i`, or -1 when no quote starts there. */
-export const skipQuoted = (text: string, i: number): number => {
+/** Index just past the string that the delimiter at `i` opens, with `\\` escaping one character. */
+const skipDelimited = (text: string, i: number): number => {
   const quote = text[i];
-  if (quote !== "'" && quote !== '"') return -1;
   let j = i + 1;
   while (j < text.length && text[j] !== quote) j += text[j] === '\\' ? 2 : 1;
   return Math.min(j + 1, text.length);
 };
+
+/** Index just past a quoted string starting at `i`, or -1 when no quote starts there. */
+export const skipQuoted = (text: string, i: number): number =>
+  text[i] === "'" || text[i] === '"' ? skipDelimited(text, i) : -1;
+
+/**
+ * Index just past a backtick (shell-execution) string starting at `i`, or -1
+ * when none starts there. PHP lexes it like a double-quoted string, so a `?>`
+ * inside it does not end the section.
+ */
+const skipBacktick = (text: string, i: number): number =>
+  text[i] === '`' ? skipDelimited(text, i) : -1;
 
 /** A heredoc (`<<<EOT`, `<<<"EOT"`) or nowdoc (`<<<'EOT'`) opener, matched at one position. */
 const HEREDOC_OPEN_RE = /<<<[ \t]*(['"]?)([A-Za-z_\x80-￿][\w\x80-￿]*)\1\r?\n/y;
@@ -71,12 +82,14 @@ const skipLineComment = (text: string, i: number): number => {
 
 /**
  * Index just past the PHP literal or comment starting at `i` that can hold
- * a `?>` which does not end the section (a quoted string, heredoc, nowdoc or
+ * a `?>` which does not end the section (a quoted or backtick string, heredoc, nowdoc or
  * block comment), or the end of a line comment; -1 when none starts there.
  */
 const skipPhpLiteral = (text: string, i: number): number => {
   const quoted = skipQuoted(text, i);
   if (quoted !== -1) return quoted;
+  const shell = skipBacktick(text, i);
+  if (shell !== -1) return shell;
   const heredoc = skipHeredoc(text, i);
   if (heredoc !== -1) return heredoc;
   return skipLineComment(text, i);
