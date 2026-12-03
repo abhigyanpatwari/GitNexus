@@ -31,6 +31,9 @@ vi.mock('node:fs', async (importOriginal) => {
 });
 const actualFs = await vi.importActual<typeof import('node:fs')>('node:fs');
 
+// Longer than this host's name, so never equal to it.
+const FOREIGN_HOST = `${os.hostname()}-foreign`;
+
 const holder: LockRecord = {
   v: 1,
   pid: 1234,
@@ -167,11 +170,9 @@ describe('group sync lock timeouts on the file lock', () => {
     const error = await syncAgainstRecord({
       pid: process.pid,
       startTime: '4242',
-      hostname: 'another-host.invalid',
+      hostname: FOREIGN_HOST,
     });
-    expect((error as Error).message).toContain(
-      `Held by pid ${process.pid} on another-host.invalid`,
-    );
+    expect((error as Error).message).toContain(`Held by pid ${process.pid} on ${FOREIGN_HOST}`);
     expect(faultOf(error)).toBe('server');
   });
 
@@ -201,7 +202,7 @@ describe('group sync lock timeouts on the file lock', () => {
   // holder the wait saw; the class follows the one that holds the lock now.
   it.each([
     ['another holder proven alive', 'client', {}],
-    ['a holder from another host', 'server', { hostname: 'another-host.invalid' }],
+    ['a holder from another host', 'server', { hostname: FOREIGN_HOST }],
   ] as const)(
     'a lock taken over by %s before the guard wait timed out names the earlier holder and gives a %s fault',
     async (_label, expected, next) => {
