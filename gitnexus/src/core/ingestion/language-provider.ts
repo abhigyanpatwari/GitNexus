@@ -757,6 +757,7 @@ interface LanguageProviderConfig {
   readonly resolveRouteFacts?: (
     files: readonly { filePath: string; facts: unknown }[],
     context: {
+      readonly graph?: KnowledgeGraph;
       readonly routeHookConfig?: RouteHookConfig;
       resolveImportTargets: (fromFile: string, moduleSpecifier: string) => readonly string[];
     },

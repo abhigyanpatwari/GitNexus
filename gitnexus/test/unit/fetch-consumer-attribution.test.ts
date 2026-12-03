@@ -43,6 +43,19 @@ const reasons = (graph: KnowledgeGraph): string[] =>
   [...graph.iterRelationshipsByType('FETCHES')].map((r) => r.reason);
 
 describe('FETCHES consumer attribution (#3644)', () => {
+  it('selects the most specific path that accepts the request method', () => {
+    const graph = createKnowledgeGraph();
+    const routes = new Map([
+      ['/api/repos', ['GET /api/repos']],
+      ['/api/[name]', ['POST /api/[name]']],
+    ]);
+    processNextjsFetchRoutes(graph, [{ ...site(3), httpMethod: 'POST' }], routes);
+
+    expect([...graph.iterRelationshipsByType('FETCHES')].map((edge) => edge.targetId)).toEqual([
+      'Route:POST /api/[name]',
+    ]);
+  });
+
   it('names the callable whose span contains the request site', () => {
     const graph = createKnowledgeGraph();
     addCallable(graph, 'Function:src/client.ts:fetchRepos', 2, 6);

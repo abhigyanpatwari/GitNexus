@@ -47,6 +47,7 @@ import {
   mergeRepositoryQueries,
   type RepositoryQueryResult,
 } from './multi-repo-query.js';
+import { changedRouteConsumers, type ChangedRouteConsumer } from './changed-route-consumers.js';
 import { queryClassBeanMetadata } from './bean-metadata.js';
 import { GUARD_TAINT_LIMITATION } from '../taint-limitations.js';
 import { querySpringAopMetadata } from './aop-metadata.js';
@@ -7567,6 +7568,18 @@ export class LocalBackend {
       }
     }
 
+    let routeConsumers: ChangedRouteConsumer[] = [];
+    try {
+      const ids = [...changedSymbols.values()]
+        .filter((symbol) => ['Function', 'Method', 'Constructor'].includes(symbol.type))
+        .map((symbol) => symbol.id);
+      routeConsumers = await changedRouteConsumers(repo.lbugPath, ids, (batch) =>
+        this.fetchRequestFunctionCallers(repo.lbugPath, batch),
+      );
+    } catch (error) {
+      queryDegraded = true;
+      logQueryError('detect-changes:route-consumers', error);
+    }
     const processCount = affectedProcesses.size;
     const processRisk =
       processCount > 15
@@ -7625,6 +7638,7 @@ export class LocalBackend {
         incompatible_calls: brokenCalls.slice(0, DETECT_CHANGES_MAX_LISTED_SYMBOLS),
       }),
       affected_processes: Array.from(affectedProcesses.values()),
+      ...(routeConsumers.length && { affected_route_consumers: routeConsumers }),
       ...(unmappedFiles.length > 0 && { unmapped_files: unmappedFiles }),
       // Failed queries or unmapped source files leave counts/risk incomplete;
       // the safety gate must not treat that as a clean result (#2283).

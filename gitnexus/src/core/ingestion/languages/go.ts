@@ -25,6 +25,7 @@ import { createMethodExtractor } from '../method-extractors/generic.js';
 import { goMethodConfig } from '../method-extractors/configs/go.js';
 import { createVariableExtractor } from '../variable-extractors/generic.js';
 import { goVariableConfig } from '../variable-extractors/configs/go.js';
+import { extractKratosRoutes } from './go/kratos-routes.js';
 import { resolveGoRouteHandler } from './go/route-handler.js';
 import { extractGoRouteFacts, resolveGoRouteFacts } from './go/route-facts.js';
 import { goPackageDir } from './go/package-clause.js';
@@ -163,6 +164,7 @@ export const goProvider = defineLanguage({
   }),
   builtInNames: GO_BUILT_INS,
   resolveRouteHandler: resolveGoRouteHandler,
+  extractDecoratorRoutes: extractKratosRoutes,
   // One config-free collection for direct engines and wrapper-package roots.
   extractRouteFacts: extractGoRouteFacts,
   resolveRouteFacts: resolveGoRouteFacts,
