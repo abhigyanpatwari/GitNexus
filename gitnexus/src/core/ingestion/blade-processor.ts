@@ -23,7 +23,6 @@ import type { KnowledgeGraph } from '../graph/types.js';
 
 /** Laravel's default view directory, relative to the application root. */
 const VIEWS_DIR = 'resources/views/';
-const BLADE_EXTENSION = '.blade.php';
 
 /**
  * Any directive with an argument list, as Blade's compiler finds them: `@`
@@ -34,22 +33,28 @@ const BLADE_EXTENSION = '.blade.php';
  */
 const DIRECTIVE_RE = /(?<![\w@])@(@?\w+(?:::\w+)?)[ \t]*\(/g;
 /**
- * Which arguments hold view names. `@includeWhen` / `@includeUnless` take a
- * condition first. `@includeFirst` takes an array, and every listed view is a
- * dependency because whichever exists first is rendered. `@each` names the
- * item view first and, optionally, the view rendered for an empty collection
- * fourth (a `raw|…` fallback is text, and fails the static-name check).
+ * Which arguments hold view names: every directive Laravel compiles to a view
+ * lookup. `@includeWhen` / `@includeUnless` take a condition first. The
+ * `…First` directives take an array, and every listed view is a dependency
+ * because whichever exists first is rendered. `@each` names the item view
+ * first and, optionally, the view rendered for an empty collection fourth (a
+ * `raw|…` fallback is text, and fails the static-name check).
  */
 const VIEW_ARGUMENT_INDEXES: Readonly<Record<string, readonly number[]>> = {
   extends: [0],
+  extendsFirst: [0],
   include: [0],
   includeIf: [0],
   includeFirst: [0],
+  includeIsolated: [0],
   component: [0],
+  componentFirst: [0],
   each: [0, 3],
   includeWhen: [1],
   includeUnless: [1],
 };
+/** Directives whose view argument is an array of candidate views. */
+const VIEW_ARRAY_DIRECTIVES = new Set(['extendsFirst', 'includeFirst', 'componentFirst']);
 const STRING_LITERAL_RE = /^(['"])([^'"]*)\1$/;
 const OPENERS = '([{';
 const CLOSERS = ')]}';
@@ -66,16 +71,17 @@ const BLADE_COMMENT_RE = /\{\{--[\s\S]*?--\}\}/g;
 /**
  * `@verbatim … @endverbatim` is output as literal text, so directives and
  * component tags inside it are not dependencies. Blade stores these blocks
- * before it strips comments, and they are removed here in the same order.
+ * before it strips comments, and they are removed here in the same order,
+ * with Laravel's own pattern (`storeVerbatimBlocks`).
  */
-const BLADE_VERBATIM_RE = /(?<!@)@verbatim\b[\s\S]*?@endverbatim\b/g;
+const BLADE_VERBATIM_RE = /(?<!@)@verbatim[\s\S]*?@endverbatim/g;
 /**
- * `@php … @endphp` blocks and raw `<?php … ?>` sections hold PHP, not Blade,
- * so directive-like text inside them is not a dependency. The block pattern
- * skips the inline form `@php(…)`, so an inline expression followed later by
- * a block cannot swallow the markup between them.
+ * `@php … @endphp` blocks hold PHP, not Blade. Laravel's `storePhpBlocks`
+ * stores everything from `@php` to the next `@endphp`, so an inline `@php(…)`
+ * followed later by a block takes the markup between them along; this is its
+ * pattern.
  */
-const BLADE_PHP_BLOCK_RE = /(?<!@)@php(?!\s*\()[\s\S]*?@endphp\b/g;
+const BLADE_PHP_BLOCK_RE = /(?<!@)@php[\s\S]*?@endphp/g;
 /** An inline `@php(…)` expression; removed through its matching `)`. */
 const INLINE_PHP_RE = /(?<!@)@php\s*\(/g;
 /** Opens a raw PHP section; it is removed through its closing `?>` (see `rawPhpEnd`). */
@@ -197,9 +203,9 @@ const arrayElementValue = (element: string): string => {
 };
 
 /**
- * The string-literal values of an array literal (`[…]` or `array(…)`), for
- * `@includeFirst`, whose candidate views are the array's values. Anything else
- * (a variable, a function call) yields nothing.
+ * The string-literal values of an array literal (`[…]` or `array(…)`), for the
+ * `…First` directives, whose candidate views are the array's values. Anything
+ * else (a variable, a function call) yields nothing.
  */
 const arrayLiteralStrings = (arg: string): string[] => {
   const open = arg.startsWith('[') ? 1 : /^array\s*\(/i.exec(arg)?.[0].length;
@@ -329,18 +335,15 @@ const removeInlinePhp = (text: string): string => {
 };
 
 /**
- * The template with everything that is not Blade markup removed, in Blade's
- * own order: verbatim and `@php` blocks are stored before comments go.
+ * The template as Blade's component-tag compiler sees it, in Blade's own
+ * order: verbatim and `@php` blocks are stored, then comments go. Component
+ * tags compile everywhere else, raw PHP and inline `@php(…)` included.
  */
-const bladeMarkupOnly = (content: string): string =>
-  removeRawPhp(
-    removeInlinePhp(
-      content
-        .replace(BLADE_VERBATIM_RE, '')
-        .replace(BLADE_PHP_BLOCK_RE, '')
-        .replace(BLADE_COMMENT_RE, ''),
-    ),
-  );
+const componentTagText = (content: string): string =>
+  content
+    .replace(BLADE_VERBATIM_RE, '')
+    .replace(BLADE_PHP_BLOCK_RE, '')
+    .replace(BLADE_COMMENT_RE, '');
 
 /** The static view names in one directive's arguments. */
 const directiveViews = (directive: string, args: readonly string[]): string[] => {
@@ -348,7 +351,7 @@ const directiveViews = (directive: string, args: readonly string[]): string[] =>
   for (const index of VIEW_ARGUMENT_INDEXES[directive]) {
     const arg = args[index];
     if (arg === undefined) continue;
-    if (directive === 'includeFirst') {
+    if (VIEW_ARRAY_DIRECTIVES.has(directive)) {
       views.push(...arrayLiteralStrings(arg));
       continue;
     }
@@ -375,7 +378,9 @@ const componentNames = (text: string): string[] => {
 export const extractBladeViewReferences = (
   content: string,
 ): { views: string[]; components: string[] } => {
-  const text = bladeMarkupOnly(content);
+  const tagText = componentTagText(content);
+  // Directives compile only in inline HTML: not in raw PHP or inline `@php(…)`.
+  const text = removeRawPhp(removeInlinePhp(tagText));
   const views: string[] = [];
   const directives = new RegExp(DIRECTIVE_RE);
   let match: RegExpExecArray | null;
@@ -391,27 +396,38 @@ export const extractBladeViewReferences = (
   }
   return {
     views: views.filter((name) => STATIC_VIEW_NAME_RE.test(name)),
-    components: componentNames(text),
+    components: componentNames(tagText),
   };
 };
 
 /**
- * View roots to try for a template, nearest first: the `resources/views/` folder
- * the template itself lives in (so an app in a subfolder resolves to its own
- * views), then the repository's top-level `resources/views/`.
+ * The views root a template's names resolve against: the `resources/views/`
+ * folder of the app it lives in (an app in a subfolder has its own, and
+ * Laravel never looks in another app's). A template outside any
+ * `resources/views/` falls back to the repository's top-level one.
  */
 const viewRootsFor = (filePath: string): string[] => {
-  const roots: string[] = [];
   const index = filePath.lastIndexOf(VIEWS_DIR);
   if (index === 0 || (index > 0 && filePath[index - 1] === '/')) {
-    roots.push(filePath.slice(0, index + VIEWS_DIR.length));
+    return [filePath.slice(0, index + VIEWS_DIR.length)];
   }
-  if (!roots.includes(VIEWS_DIR)) roots.push(VIEWS_DIR);
-  return roots;
+  return [VIEWS_DIR];
 };
 
 /** `layouts.app` → `layouts/app`. Laravel accepts both separators. */
 const viewNameToPath = (name: string): string => name.replaceAll('.', '/');
+
+const BLADE_EXTENSION = '.blade.php';
+
+/** The Blade file for a view path (`layouts/app`) under one root, if it exists. */
+const findViewFile = (
+  root: string,
+  viewPath: string,
+  allPathSet: ReadonlySet<string>,
+): string | null => {
+  const file = `${root}${viewPath}${BLADE_EXTENSION}`;
+  return allPathSet.has(file) ? file : null;
+};
 
 const resolveView = (
   name: string,
@@ -419,8 +435,8 @@ const resolveView = (
   allPathSet: ReadonlySet<string>,
 ): string | null => {
   for (const root of roots) {
-    const candidate = `${root}${viewNameToPath(name)}${BLADE_EXTENSION}`;
-    if (allPathSet.has(candidate)) return candidate;
+    const file = findViewFile(root, viewNameToPath(name), allPathSet);
+    if (file !== null) return file;
   }
   return null;
 };
@@ -433,23 +449,27 @@ const studlySegment = (segment: string): string =>
     .join('');
 
 /**
- * `<x-forms.date-picker>` → `app/View/Components/Forms/DatePicker.php`, the
- * class Laravel looks for first, beside the views root's application.
+ * The classes Laravel tries for `<x-forms.date-picker>`, beside the views
+ * root's application: `app/View/Components/Forms/DatePicker.php`, then the
+ * class named after its folder, `app/View/Components/Forms/DatePicker/DatePicker.php`.
  */
-const componentClassPath = (tag: string, root: string): string =>
-  `${root.slice(0, -VIEWS_DIR.length)}app/View/Components/${tag
-    .split('.')
-    .map(studlySegment)
-    .join('/')}.php`;
+const componentClassPaths = (tag: string, root: string): string[] => {
+  const classes = `${root.slice(0, -VIEWS_DIR.length)}app/View/Components`;
+  const segments = tag.split('.').map(studlySegment);
+  const name = segments.join('/');
+  const last = segments[segments.length - 1];
+  return [`${classes}/${name}.php`, `${classes}/${name}/${last}.php`];
+};
 
 /**
- * Laravel's component lookup order: a class component first
- * (`<x-forms.input>` → `app/View/Components/Forms/Input.php`), which renders
- * the view its own `render()` returns. Only without one, the anonymous view:
+ * Laravel's component lookup order (`ComponentTagCompiler::componentClass`):
+ * a class component first (`<x-forms.input>` →
+ * `app/View/Components/Forms/Input.php`, else the class named after its
+ * folder, `Forms/Input/Input.php`), which renders the view its own `render()`
+ * returns. Only without one, the anonymous view:
  * `components/forms/input.blade.php`, else
  * `components/forms/input/index.blade.php`, else
- * `components/forms/input/input.blade.php`, including the folder holding a
- * same-named file.
+ * `components/forms/input/input.blade.php`.
  */
 const resolveComponent = (
   tag: string,
@@ -459,14 +479,12 @@ const resolveComponent = (
   const base = `components/${viewNameToPath(tag)}`;
   const last = base.slice(base.lastIndexOf('/') + 1);
   for (const root of roots) {
-    const classPath = componentClassPath(tag, root);
-    if (allPathSet.has(classPath)) return classPath;
-    for (const candidate of [
-      `${root}${base}${BLADE_EXTENSION}`,
-      `${root}${base}/index${BLADE_EXTENSION}`,
-      `${root}${base}/${last}${BLADE_EXTENSION}`,
-    ]) {
+    for (const candidate of componentClassPaths(tag, root)) {
       if (allPathSet.has(candidate)) return candidate;
+    }
+    for (const viewPath of [base, `${base}/index`, `${base}/${last}`]) {
+      const file = findViewFile(root, viewPath, allPathSet);
+      if (file !== null) return file;
     }
   }
   return null;

@@ -73,25 +73,41 @@ describe('extractBladeViewReferences', () => {
     expect(views).toEqual(['partials.after']);
   });
 
-  it('ignores directive-like text inside inline @php(...) expressions', () => {
+  it('ignores directive-like text inside inline @php(...) expressions, but not component tags', () => {
     const { views, components } = extractBladeViewReferences(`
 @php($text = "@include('partials.in-inline-php') <x-fake />")
 @php ($nested = f('a', ['b' => ")"]))
 @include('partials.after-inline')
 `);
     expect(views).toEqual(['partials.after-inline']);
-    expect(components).toEqual([]);
+    // Blade compiles component tags before directives, inside @php(...) too.
+    expect(components).toEqual(['fake']);
   });
 
-  it('keeps markup between an inline @php(...) and a later @php block', () => {
+  it('stores everything from an inline @php(...) to the next @endphp, as Blade does', () => {
+    // Laravel's storePhpBlocks matches /@php(.*?)@endphp/s, inline form included.
     const { views } = extractBladeViewReferences(`
 @php($count = 1)
 @include('partials.between')
 @php
   // @include('partials.in-block')
 @endphp
+@include('partials.after')
 `);
-    expect(views).toEqual(['partials.between']);
+    expect(views).toEqual(['partials.after']);
+  });
+
+  it('reads component tags inside raw PHP, which Blade compiles before PHP runs', () => {
+    const result = extractBladeViewReferences(`
+<?php
+$doc = <<<'HTML'
+<x-alert /> @include('partials.in-nowdoc')
+HTML;
+/* <x-card /> */
+?>
+<x-badge />
+`);
+    expect(result).toEqual({ views: [], components: ['alert', 'card', 'badge'] });
   });
 
   it('does not end a raw PHP section at ?> inside a string or block comment', () => {
@@ -159,6 +175,17 @@ $x = 1; ?>
 <x-badge />
 `);
     expect(result).toEqual({ views: ['partials.nav'], components: ['badge'] });
+  });
+
+  it('ends a @verbatim block at the first @endverbatim, as Blade does', () => {
+    // Laravel's storeVerbatimBlocks matches /@verbatim(\s*)(.*?)@endverbatim/s, no word boundary.
+    const { views } = extractBladeViewReferences(`
+@verbatim
+@include('a.inside')
+@endverbatimx
+@include('b.after')
+`);
+    expect(views).toEqual(['b.after']);
   });
 
   it('reads anonymous component tags and ignores Blade built-in tags', () => {
@@ -363,6 +390,51 @@ describe('processBlade', () => {
     expect(importsFrom(graph, 'backend/resources/views/home.blade.php')).toEqual([
       'backend/resources/views/layouts/app.blade.php',
     ]);
+  });
+
+  /** What one template among `paths` links to. */
+  const linksOf = (paths: string[], path: string, content: string) => {
+    const graph = graphWithFiles(paths);
+    processBlade(graph, [{ path, content }], new Set(paths));
+    return importsFrom(graph, path);
+  };
+
+  it('links the views of @extendsFirst, @includeIsolated and @componentFirst', () => {
+    const paths = [
+      'resources/views/home.blade.php',
+      'resources/views/layouts/app.blade.php',
+      'resources/views/partials/isolated.blade.php',
+      'resources/views/components/alert.blade.php',
+    ];
+    const content = `@extendsFirst(['layouts.custom', 'layouts.app'])
+@includeIsolated('partials.isolated', ['x' => 1])
+@componentFirst(['components.custom', 'components.alert']) body @endcomponent`;
+    expect(linksOf(paths, 'resources/views/home.blade.php', content)).toEqual([
+      'resources/views/components/alert.blade.php',
+      'resources/views/layouts/app.blade.php',
+      'resources/views/partials/isolated.blade.php',
+    ]);
+  });
+
+  it('links a component class named after its folder before the anonymous view', () => {
+    // ComponentTagCompiler tries App\View\Components\Card, then App\View\Components\Card\Card.
+    const paths = [
+      'resources/views/home.blade.php',
+      'app/View/Components/Card/Card.php',
+      'resources/views/components/card/card.blade.php',
+    ];
+    expect(linksOf(paths, 'resources/views/home.blade.php', `<x-card />`)).toEqual([
+      'app/View/Components/Card/Card.php',
+    ]);
+  });
+
+  it('never falls back to the views folder of another app', () => {
+    const paths = [
+      'backend/resources/views/home.blade.php',
+      'resources/views/layouts/only-root.blade.php',
+    ];
+    const home = 'backend/resources/views/home.blade.php';
+    expect(linksOf(paths, home, `@extends('layouts.only-root')`)).toEqual([]);
   });
 
   it('ignores files that are not Blade templates', () => {

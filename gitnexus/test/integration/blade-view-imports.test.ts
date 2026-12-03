@@ -56,9 +56,12 @@ describe('Blade view imports — ingestion pipeline (#1853)', () => {
         `${VIEWS}/posts/archive.blade.php -> ${VIEWS}/partials/nav.blade.php`,
         `${VIEWS}/posts/archive.blade.php -> ${VIEWS}/posts/empty.blade.php`,
         `${VIEWS}/posts/archive.blade.php -> ${VIEWS}/posts/row.blade.php`,
+        // show: <x-alert /> inside its raw-PHP section, which Blade compiles
+        // before PHP runs. Not linked: partials.nav in the nowdoc there, as
+        // directives compile only outside raw PHP.
+        `${VIEWS}/posts/show.blade.php -> ${VIEWS}/components/alert.blade.php`,
         `${VIEWS}/posts/show.blade.php -> ${VIEWS}/layouts/app.blade.php`,
         `${VIEWS}/posts/show.blade.php -> ${VIEWS}/partials/promo.blade.php`,
-        // Not linked: partials.nav inside show's nowdoc, after a literal ?>.
       ].sort(),
     );
   });
