@@ -180,8 +180,43 @@ export interface FinalizeHooks {
    * redeclaration of one function, or a per-file `init` — legal, and resolved
    * downstream by arity or by definition. Only a language that opts in has
    * its collisions refused and reported via `ambiguousWildcardExports`.
+   *
+   * The same rule holds inside one binding scope: two wildcards there that
+   * expand one name to different declarations bind neither (Rust's E0659).
    */
   readonly wildcardCollisionIsAmbiguous?: boolean;
+
+  /**
+   * The namespaces a declaration's name occupies as `importingFile` sees it.
+   * One name carries one declaration per namespace: two wildcard bindings of
+   * it collide (`wildcardCollisionIsAmbiguous`) only within a shared
+   * namespace, and a re-export closure entry keeps a declaration of each
+   * (`ReexportClosureEntry.alsoDefs`). A declaration the importer cannot see
+   * (`[]`) is not brought in by a wildcard at all, so it takes no part in a
+   * collision either. Rust keeps types, values and macros apart, so a `mod x`
+   * from one glob and a `fn x` from another bind side by side, while a tuple
+   * struct `X` names a type and a value; its globs skip items whose visibility
+   * excludes the importer. Omitted, every declaration is visible and shares
+   * one namespace.
+   */
+  readonly wildcardCollisionNamespaces?: (
+    def: SymbolDefinition,
+    importingFile: string,
+  ) => readonly string[];
+
+  /**
+   * The declarations a module publishes under `name` by itself, not through
+   * its re-exports. Where namespaces are kept apart one file can give one name
+   * to several (Rust's `pub mod x;` beside `pub fn x()`), and the simple-name
+   * winner binds only one of them; with this hook wildcard imports, named
+   * imports and re-export closures bind each that the importer sees and whose
+   * namespaces are still free. Omitted, the winner stands.
+   */
+  readonly moduleItemsNamed?: (
+    targetModuleScope: ScopeId,
+    name: string,
+    workspaceIndex: WorkspaceIndex,
+  ) => readonly SymbolDefinition[];
 
   /**
    * Export names a wildcard re-export never carries into the re-exporting
@@ -391,6 +426,11 @@ export function finalize(input: FinalizeInput, hooks: FinalizeHooks): FinalizeOu
     }
   }
   const topLevelOnly = hooks.namedImportsBindTopLevelOnly === true;
+  const moduleItemsNamed = hooks.moduleItemsNamed;
+  const itemsNamed: ItemsNamed | undefined =
+    moduleItemsNamed === undefined
+      ? undefined
+      : (moduleScope, name) => moduleItemsNamed(moduleScope, name, input.workspaceIndex);
   // Filtered wildcards keep their provider's name selection and propagation rules.
   const moduleExports =
     hooks.wildcardCollisionIsAmbiguous === true && hooks.filterWildcardNames === undefined
@@ -411,11 +451,25 @@ export function finalize(input: FinalizeInput, hooks: FinalizeHooks): FinalizeOu
           moduleEdgeIndex,
           hooks.wildcardCollisionIsAmbiguous === true,
           topLevelOnly,
+          hooks.wildcardCollisionNamespaces,
+          itemsNamed,
         )
       : new Map<string, ReadonlyMap<string, ReexportAmbiguity>>();
   const ambiguousByFile = new Map<string, Set<string>>();
+  // Names a file's own module scope must not bind either. With namespaces, a
+  // wildcard-vs-wildcard collision there is the binding-scope rule's to judge
+  // (`dropCollidingWildcardNames`), which keeps a `mod x` beside a `fn x`.
+  const bindingAmbiguousByFile =
+    hooks.wildcardCollisionNamespaces === undefined
+      ? ambiguousByFile
+      : new Map<string, ReadonlySet<string>>();
   for (const [filePath, byName] of ambiguityByFile) {
-    ambiguousByFile.set(filePath, new Set(byName.keys()));
+    // A wildcard collision refuses only its namespaces' keys (`closureAdmits`).
+    const refused = [...byName.values()].flatMap((ambiguity) => ambiguity.refusedKeys);
+    ambiguousByFile.set(filePath, new Set(refused));
+    if (bindingAmbiguousByFile === ambiguousByFile) continue;
+    const named = [...byName].filter(([, ambiguity]) => ambiguity.kind !== 'wildcard');
+    if (named.length > 0) bindingAmbiguousByFile.set(filePath, new Set(named.map(([n]) => n)));
   }
   for (const { filePath, name } of moduleExports?.ambiguities ?? []) {
     let names = ambiguousByFile.get(filePath);
@@ -450,6 +504,8 @@ export function finalize(input: FinalizeInput, hooks: FinalizeHooks): FinalizeOu
         hooks.filterWildcardNames,
         hooks.wildcardReexportExcludedNames,
         input.workspaceIndex,
+        hooks.wildcardCollisionNamespaces,
+        itemsNamed,
       );
       input.onProgress?.('reexports-end');
     }
@@ -529,6 +585,7 @@ export function finalize(input: FinalizeInput, hooks: FinalizeHooks): FinalizeOu
   // input order within each file, and wildcard-expand where applicable.
   const entriesByScope =
     groupIndex.size === 0 ? undefined : new Map<ScopeId, readonly ImportEntry[]>();
+  const namespacesOfEdge = edgeNamespaces(input.files, hooks.wildcardCollisionNamespaces);
   for (const file of input.files) {
     const drafts = edgeIndex.get(file.filePath);
     if (drafts === undefined) continue;
@@ -561,7 +618,9 @@ export function finalize(input: FinalizeInput, hooks: FinalizeHooks): FinalizeOu
     // suppressing them only in the closure would leave this binding standing,
     // and it was this binding, not the closure, that produced the published
     // `import-resolved` guess.
-    const ambiguousHere = ambiguousByFile.get(file.filePath) ?? EMPTY_NAME_SET;
+    const ambiguousHere = bindingAmbiguousByFile.get(file.filePath) ?? EMPTY_NAME_SET;
+    // The wildcard edge each expanded edge came from, for collision refusals.
+    const expandedFrom = new Map<ImportEdge, ImportEdge>();
     for (const d of drafts) {
       placeGroups();
       draftsPlaced++;
@@ -587,6 +646,8 @@ export function finalize(input: FinalizeInput, hooks: FinalizeHooks): FinalizeOu
           hooks,
           input.workspaceIndex,
           getReexportClosures,
+          itemsNamed,
+          file.filePath,
         );
         for (const e of expanded) {
           if (
@@ -595,18 +656,35 @@ export function finalize(input: FinalizeInput, hooks: FinalizeHooks): FinalizeOu
             ambiguousHere.has(e.localName)
           )
             continue;
+          if (hooks.wildcardCollisionIsAmbiguous === true) expandedFrom.set(e, edge);
           finalized.push(e);
           entries?.push(e);
         }
       } else {
         finalized.push(edge);
         entries?.push(edge);
+        for (const e of namespaceCompanionEdges(
+          d,
+          edge,
+          byFilePath,
+          getReexportClosures,
+          hooks.wildcardCollisionNamespaces,
+          itemsNamed,
+          file.filePath,
+        )) {
+          finalized.push(e);
+          entries?.push(e);
+        }
       }
       if (edge.linkStatus !== 'unresolved') linkedEdges++;
     }
     placeGroups();
     for (const [scopeId, edges] of finalizedByScope) {
-      const frozen = Object.freeze(edges);
+      const frozen = Object.freeze(
+        hooks.wildcardCollisionIsAmbiguous === true
+          ? dropCollidingWildcardNames(edges, expandedFrom, namespacesOfEdge, file.filePath)
+          : edges,
+      );
       linkedByScope.set(scopeId, frozen);
       entriesByScope?.set(scopeId, Object.freeze(entriesHere?.get(scopeId) ?? frozen));
     }
@@ -1186,6 +1264,70 @@ function tryFinalize(
   return resolvedDefinitionEdge(draft, targetModule, followed.def, transitiveVia);
 }
 
+/**
+ * The same statement bound to every other def its name carries in a namespace
+ * the bound one does not hold: Rust's `use m::x` imports each `x` that `m`
+ * publishes, its own `mod x` and `fn x` alike, and those it re-exports
+ * (`ReexportClosureEntry.alsoDefs`). The bound def stays first, whatever the
+ * importer sees of it; the others join only where `importingFile` sees them.
+ */
+function namespaceCompanionEdges(
+  draft: ImportEdgeDraft,
+  edge: ImportEdge,
+  byFilePath: ReadonlyMap<string, FinalizeFile>,
+  getReexportClosures: (targetFile: string) => ReadonlyMap<string, FileReexportClosure>,
+  namespacesOf: FinalizeHooks['wildcardCollisionNamespaces'],
+  itemsNamed: ItemsNamed | undefined,
+  importingFile: string,
+): readonly ImportEdge[] {
+  if (namespacesOf === undefined) return [];
+  const targetFile = draft.targetFile;
+  if (targetFile === null || edge.targetDefId === undefined) return [];
+  if (draft.source.kind === 'wildcard' || draft.base.kind === 'namespace') return [];
+  if (draft.source.exportsOnly === true) return [];
+  const target = byFilePath.get(targetFile);
+  if (target === undefined) return [];
+  const importedName = extractExportedName(draft.source);
+  const candidates = namedDefs(
+    target,
+    importedName,
+    itemsNamed,
+    getReexportClosures(targetFile).get(targetFile),
+  );
+  const bound = candidates.find((candidate) => candidate.def.nodeId === edge.targetDefId);
+  if (bound === undefined) return [];
+  const entry = namespaceEntry(candidates, namespacesOf, importingFile, bound);
+  return (entry?.alsoDefs ?? []).map((also) => {
+    const companion = { ...edge, targetDefId: also.def.nodeId };
+    // The target's own item is reached without a re-export hop.
+    if (also.via === OWN_ITEM_VIA) Reflect.deleteProperty(companion, 'transitiveVia');
+    else Object.assign(companion, { transitiveVia: extendVia(targetFile, also.via) });
+    return companion;
+  });
+}
+
+/**
+ * Every def `target` publishes under `name`, as closure defs: its own items
+ * first (`FinalizeHooks.moduleItemsNamed`), then what its closure re-exports.
+ * Without the hook, or for a def the module does not declare itself (an
+ * inline module's item a named import reaches), the simple-name winner stands.
+ */
+function namedDefs(
+  target: FinalizeFile,
+  name: string,
+  itemsNamed: ItemsNamed | undefined,
+  targetClosure: ReadonlyMap<string, ReexportClosureEntry> | undefined,
+  winner?: SymbolDefinition,
+): readonly ClosureDef[] {
+  let own = itemsNamed?.(target.moduleScope, name) ?? [];
+  if (own.length === 0 && winner !== undefined) own = [winner];
+  const inherited = targetClosure?.get(name);
+  return [
+    ...own.map((def) => ({ def, via: OWN_ITEM_VIA })),
+    ...(inherited === undefined ? [] : [inherited, ...(inherited.alsoDefs ?? [])]),
+  ];
+}
+
 function resolvedDefinitionEdge(
   draft: ImportEdgeDraft,
   targetModule: FinalizeFile,
@@ -1211,7 +1353,17 @@ function resolvedDefinitionEdge(
  *
  * Built once per finalize pass. Lookups are O(1).
  */
-type ReexportClosureEntry = { readonly def: SymbolDefinition; readonly via: readonly string[] };
+type ClosureDef = { readonly def: SymbolDefinition; readonly via: readonly string[] };
+/** `FinalizeHooks.moduleItemsNamed` over this pass's workspace. */
+type ItemsNamed = (moduleScope: ScopeId, name: string) => readonly SymbolDefinition[];
+/** The `via` of a module's own declaration: reached without a re-export hop. */
+const OWN_ITEM_VIA: readonly string[] = Object.freeze([]);
+/**
+ * `alsoDefs`: declarations the name also carries in other namespaces
+ * (`FinalizeHooks.wildcardCollisionNamespaces`), e.g. a Rust `mod x` and
+ * `fn x` republished under one name. Absent without that hook.
+ */
+type ReexportClosureEntry = ClosureDef & { readonly alsoDefs?: readonly ClosureDef[] };
 type FileReexportClosure = ReadonlyMap<string, ReexportClosureEntry>;
 const EMPTY_REEXPORT_CLOSURES: ReadonlyMap<string, FileReexportClosure> = new Map();
 
@@ -1291,6 +1443,8 @@ function buildReexportClosures(
   filterWildcardNames: FinalizeHooks['filterWildcardNames'],
   excludedNames: FinalizeHooks['wildcardReexportExcludedNames'],
   workspace: WorkspaceIndex,
+  namespacesOf: FinalizeHooks['wildcardCollisionNamespaces'],
+  itemsNamed: ItemsNamed | undefined,
 ): ReadonlyMap<string, FileReexportClosure> {
   const closures = new Map<string, Map<string, ReexportClosureEntry>>();
   for (const file of files) closures.set(file.filePath, new Map());
@@ -1336,6 +1490,8 @@ function buildReexportClosures(
           filterWildcardNames,
           excludedNames,
           workspace,
+          namespacesOf,
+          itemsNamed,
         );
       }
       continue;
@@ -1361,6 +1517,8 @@ function buildReexportClosures(
             filterWildcardNames,
             excludedNames,
             workspace,
+            namespacesOf,
+            itemsNamed,
           )
         ) {
           progressed = true;
@@ -1453,6 +1611,8 @@ function isNamedReexport(draft: ImportEdgeDraft): draft is ImportEdgeDraft & {
 interface ReexportAmbiguity {
   readonly kind: 'named' | 'wildcard';
   readonly candidateDefIds: readonly string[];
+  /** Re-export closure keys refused: the name, or `WildcardCollision.keys`. */
+  readonly refusedKeys: readonly string[];
 }
 
 function collectAmbiguityByFile(
@@ -1461,6 +1621,8 @@ function collectAmbiguityByFile(
   edgeIndex: ReadonlyMap<string, ImportEdgeDraft[]>,
   wildcardCollisionIsAmbiguous: boolean,
   topLevelOnly: boolean,
+  namespacesOf: FinalizeHooks['wildcardCollisionNamespaces'],
+  itemsNamed: ItemsNamed | undefined,
 ): ReadonlyMap<string, ReadonlyMap<string, ReexportAmbiguity>> {
   const out = new Map<string, ReadonlyMap<string, ReexportAmbiguity>>();
   for (const file of files) {
@@ -1471,14 +1633,26 @@ function collectAmbiguityByFile(
       byName.set(name, {
         kind: 'named',
         candidateDefIds: namedReexportCandidates(drafts, byFilePath, name, topLevelOnly),
+        refusedKeys: [name],
       });
     }
     // Wildcard-vs-wildcard is a language rule (`FinalizeHooks.
     // wildcardCollisionIsAmbiguous`): ECMAScript excludes the name, C++
     // overloads it. Without the opt-in this half stays first-wins.
     if (wildcardCollisionIsAmbiguous) {
-      for (const [name, ids] of collectAmbiguousWildcards(file, drafts, byFilePath)) {
-        if (!byName.has(name)) byName.set(name, { kind: 'wildcard', candidateDefIds: ids });
+      for (const [name, { ids, keys }] of collectAmbiguousWildcards(
+        file,
+        drafts,
+        byFilePath,
+        namespacesOf,
+        itemsNamed,
+      )) {
+        if (byName.has(name)) continue;
+        byName.set(name, {
+          kind: 'wildcard',
+          candidateDefIds: Object.freeze(ids),
+          refusedKeys: Object.freeze(keys),
+        });
       }
     }
     if (byName.size === 0) continue;
@@ -1612,7 +1786,9 @@ function collectAmbiguousWildcards(
   file: FinalizeFile,
   drafts: readonly ImportEdgeDraft[],
   byFilePath: ReadonlyMap<string, FinalizeFile>,
-): ReadonlyMap<string, readonly string[]> {
+  namespacesOf: FinalizeHooks['wildcardCollisionNamespaces'],
+  itemsNamed: ItemsNamed | undefined,
+): ReadonlyMap<string, WildcardCollision> {
   const shadowed = new Set<string>();
   for (const def of file.localDefs) {
     if (!canShadowWildcard(def)) continue;
@@ -1623,8 +1799,16 @@ function collectAmbiguousWildcards(
     if (isNamedReexport(draft)) shadowed.add(draft.source.localName);
   }
 
-  // name → (target file → declaring def ids), in declaration order.
-  const providers = new Map<string, Map<string, string[]>>();
+  // name → (target file → declaring def ids), in declaration order. With
+  // namespaces, only providers of one namespace compete, as this file sees them.
+  const providers = new Map<
+    string,
+    { readonly name: string; readonly byTarget: Map<string, string[]> }
+  >();
+  const keysOf = (def: SymbolDefinition, name: string): readonly string[] =>
+    namespacesOf === undefined
+      ? [name]
+      : namespacesOf(def, file.filePath).map((ns) => `${name}\0${ns}`);
   for (const draft of drafts) {
     if (draft.source.kind !== 'wildcard' || draft.source.reexportsName === false) continue;
     const targetFile = draft.targetFile;
@@ -1635,25 +1819,47 @@ function collectAmbiguousWildcards(
       if (!isWildcardPublishable(def)) continue;
       const name = deriveSimpleName(def);
       if (name === null || shadowed.has(name)) continue;
-      let byTarget = providers.get(name);
-      if (byTarget === undefined) {
-        byTarget = new Map<string, string[]>();
-        providers.set(name, byTarget);
+      // Only what the module publishes under the name competes, not an inline
+      // module's item or a method that shares it.
+      if (itemsNamed?.(target.moduleScope, name).some((d) => d.nodeId === def.nodeId) === false) {
+        continue;
       }
-      const ids = byTarget.get(targetFile);
-      if (ids === undefined) byTarget.set(targetFile, [def.nodeId]);
-      else ids.push(def.nodeId);
+      for (const key of keysOf(def, name)) {
+        let provider = providers.get(key);
+        if (provider === undefined) {
+          provider = { name, byTarget: new Map<string, string[]>() };
+          providers.set(key, provider);
+        }
+        const ids = provider.byTarget.get(targetFile);
+        if (ids === undefined) provider.byTarget.set(targetFile, [def.nodeId]);
+        else ids.push(def.nodeId);
+      }
     }
   }
-  const conflicting = new Map<string, readonly string[]>();
-  for (const [name, byTarget] of providers) {
+  const conflicting = new Map<string, WildcardCollision>();
+  for (const [key, { name, byTarget }] of providers) {
     // Two DIFFERENT source files declaring the name. The same file declaring
     // it twice (overloads, a declaration merged with its namespace) is one
     // provider and not a collision.
     if (byTarget.size < 2) continue;
-    conflicting.set(name, Object.freeze([...byTarget.values()].flat()));
+    const collision = conflicting.get(name) ?? { ids: [], keys: [] };
+    for (const id of [...byTarget.values()].flat()) {
+      if (!collision.ids.includes(id)) collision.ids.push(id);
+    }
+    collision.keys.push(key);
+    conflicting.set(name, collision);
   }
   return conflicting;
+}
+
+/**
+ * A name two wildcard sources collide on: the declarations involved, and the
+ * closure keys refused — the name, or with namespaces `name\0namespace` for
+ * each namespace the collision is in, leaving the others to bind.
+ */
+interface WildcardCollision {
+  readonly ids: string[];
+  readonly keys: string[];
 }
 
 function collectAmbiguousReexports(
@@ -1699,17 +1905,36 @@ function populateFileClosure(
   filterWildcardNames: FinalizeHooks['filterWildcardNames'],
   excludedNames: FinalizeHooks['wildcardReexportExcludedNames'],
   workspace: WorkspaceIndex,
+  namespacesOf: FinalizeHooks['wildcardCollisionNamespaces'],
+  itemsNamed: ItemsNamed | undefined,
 ): boolean {
   const myClosure = closures.get(filePath);
   if (myClosure === undefined) return false;
-  const before = myClosure.size;
   const drafts = edgeIndex.get(filePath);
   if (drafts === undefined) return false;
+  let grew = false;
   // Fixed for the whole run — see `collectAmbiguousReexports`. Consulted in
   // both loops below: suppressing only the named one would let a later
   // `import *` refill the name and reinstate an arbitrary winner.
   const ambiguous = ambiguousByFile.get(filePath) ?? EMPTY_NAME_SET;
-
+  // First-wins per name; with namespaces, a later def in namespaces the name
+  // does not hold yet stands beside the winner instead of being dropped, and a
+  // def this file cannot see is not republished.
+  const taken = (name: string): boolean => namespacesOf === undefined && myClosure.has(name);
+  const place = (name: string, defs: readonly ClosureDef[]): void => {
+    let entry = myClosure.get(name);
+    for (const candidate of defs) {
+      if (!closureAdmits(candidate.def, name, ambiguous, namespacesOf, filePath)) continue;
+      const next =
+        entry === undefined
+          ? candidate
+          : withNamespaceCompanion(entry, candidate, namespacesOf, filePath);
+      if (next === entry) continue;
+      entry = next;
+      grew = true;
+    }
+    if (entry !== undefined) myClosure.set(name, entry);
+  };
   // Named re-exports — precedence over wildcards, declaration order
   // first-wins for duplicates of the same exported name.
   for (const draft of drafts) {
@@ -1720,21 +1945,31 @@ function populateFileClosure(
     if (targetModule === undefined) continue;
 
     const localName = draft.source.localName;
-    if (ambiguous.has(localName) || myClosure.has(localName)) continue;
+    if (ambiguous.has(localName) || taken(localName)) continue;
 
     const importedName = draft.source.importedName;
+    if (itemsNamed !== undefined) {
+      // Every namespace of the name: the target's own items, then its re-exports.
+      const defs = namedDefs(
+        targetModule,
+        importedName,
+        itemsNamed,
+        closures.get(targetFile),
+        findExportByName(targetModule, importedName, topLevelOnly),
+      );
+      place(
+        localName,
+        defs.map((d) => hopFrom(targetFile, d)),
+      );
+      continue;
+    }
     const direct = findExportByName(targetModule, importedName, topLevelOnly);
     if (direct !== undefined) {
-      myClosure.set(localName, { def: direct, via: Object.freeze([targetFile]) });
+      place(localName, [{ def: direct, via: Object.freeze([targetFile]) }]);
       continue;
     }
     const inherited = closures.get(targetFile)?.get(importedName);
-    if (inherited !== undefined) {
-      myClosure.set(localName, {
-        def: inherited.def,
-        via: extendVia(targetFile, inherited.via),
-      });
-    }
+    if (inherited !== undefined) place(localName, inheritedDefs(targetFile, inherited));
     // Else: target's closure is still empty (in-SCC, awaiting next
     // iteration). Outer loop will revisit.
   }
@@ -1781,23 +2016,104 @@ function populateFileClosure(
     for (const [name, def] of localExports) {
       if (allowedNames !== undefined && !allowedNames.has(name)) continue;
       if (excludedNames?.has(name) === true) continue;
-      if (ambiguous.has(name) || myClosure.has(name)) continue;
-      myClosure.set(name, { def, via: Object.freeze([targetFile]) });
+      if (ambiguous.has(name) || taken(name)) continue;
+      const own = itemsNamed === undefined ? [def] : itemsNamed(targetModule.moduleScope, name);
+      place(
+        name,
+        own.map((item) => ({ def: item, via: Object.freeze([targetFile]) })),
+      );
     }
     if (targetClosure !== undefined) {
       for (const [name, entry] of targetClosure) {
         if (allowedNames !== undefined && !allowedNames.has(name)) continue;
         if (excludedNames?.has(name) === true) continue;
-        if (ambiguous.has(name) || myClosure.has(name)) continue;
-        myClosure.set(name, {
-          def: entry.def,
-          via: extendVia(targetFile, entry.via),
-        });
+        if (ambiguous.has(name) || taken(name)) continue;
+        place(name, inheritedDefs(targetFile, entry));
       }
     }
   }
 
-  return myClosure.size > before;
+  return grew;
+}
+
+/**
+ * May `filePath`'s closure carry `def` under `name`? Not a def the file cannot
+ * see, nor one in a namespace two of its wildcards collide on there
+ * (`name\0namespace` in `ambiguous`); the name's other namespaces still bind.
+ */
+function closureAdmits(
+  def: SymbolDefinition,
+  name: string,
+  ambiguous: ReadonlySet<string>,
+  namespacesOf: FinalizeHooks['wildcardCollisionNamespaces'],
+  filePath: string,
+): boolean {
+  if (namespacesOf === undefined) return true;
+  const namespaces = namespacesOf(def, filePath);
+  return namespaces.length > 0 && !namespaces.some((ns) => ambiguous.has(`${name}\0${ns}`));
+}
+
+/** Every def an inherited closure entry carries, one hop further from `head`. */
+function inheritedDefs(head: string, entry: ReexportClosureEntry): readonly ClosureDef[] {
+  return [entry, ...(entry.alsoDefs ?? [])].map((d) => hopFrom(head, d));
+}
+
+/** `d` reached from `head`: a declaration of `head` itself, or one more hop. */
+function hopFrom(head: string, d: ClosureDef): ClosureDef {
+  return {
+    def: d.def,
+    via: d.via === OWN_ITEM_VIA ? Object.freeze([head]) : extendVia(head, d.via),
+  };
+}
+
+/**
+ * `entry` with `candidate` beside it when the candidate sits only in namespaces
+ * none of the entry's defs hold, as `filePath` sees them; else `entry` itself.
+ */
+function withNamespaceCompanion(
+  entry: ReexportClosureEntry,
+  candidate: ClosureDef,
+  namespacesOf: FinalizeHooks['wildcardCollisionNamespaces'],
+  filePath: string,
+): ReexportClosureEntry {
+  if (namespacesOf === undefined) return entry;
+  const held = [entry, ...(entry.alsoDefs ?? [])];
+  if (held.some((d) => d.def.nodeId === candidate.def.nodeId)) return entry;
+  const occupied = new Set(held.flatMap((d) => namespacesOf(d.def, filePath)));
+  const wanted = namespacesOf(candidate.def, filePath);
+  if (wanted.length === 0 || wanted.some((ns) => occupied.has(ns))) return entry;
+  return { ...entry, alsoDefs: Object.freeze([...(entry.alsoDefs ?? []), candidate]) };
+}
+
+/** Does `viewer` see `def`? Under namespaces, one it occupies none of it does not. */
+function visibleTo(
+  def: SymbolDefinition,
+  namespacesOf: FinalizeHooks['wildcardCollisionNamespaces'],
+  viewer: string,
+): boolean {
+  return namespacesOf === undefined || namespacesOf(def, viewer).length > 0;
+}
+
+/**
+ * `defs` as one entry for `viewer`: `first` (else the first def it sees), with
+ * each later def it sees beside it in namespaces still free. Without
+ * namespaces, the first alone.
+ */
+function namespaceEntry(
+  defs: readonly ClosureDef[],
+  namespacesOf: FinalizeHooks['wildcardCollisionNamespaces'],
+  viewer: string,
+  first?: ClosureDef,
+): ReexportClosureEntry | undefined {
+  let entry: ReexportClosureEntry | undefined = first;
+  for (const candidate of defs) {
+    if (!visibleTo(candidate.def, namespacesOf, viewer)) continue;
+    entry =
+      entry === undefined
+        ? candidate
+        : withNamespaceCompanion(entry, candidate, namespacesOf, viewer);
+  }
+  return entry;
 }
 
 /**
@@ -2054,6 +2370,8 @@ function expandWildcard(
   hooks: FinalizeHooks,
   workspace: WorkspaceIndex,
   getReexportClosures: (targetFile: string) => ReadonlyMap<string, FileReexportClosure>,
+  itemsNamed: ItemsNamed | undefined,
+  importingFile: string,
 ): readonly ImportEdge[] {
   if (edge.targetModuleScope === undefined || edge.targetFile === null) {
     return [edge]; // unresolvable wildcard survives as a single unlinked edge
@@ -2093,20 +2411,36 @@ function expandWildcard(
 
   const expanded: ImportEdge[] = [];
   const localExports = localExportsByName(target, false);
+  const targetFile = edge.targetFile;
+  const targetModuleScope = edge.targetModuleScope;
   for (const name of names) {
-    const inherited = targetClosure?.get(name);
-    const def = localExports.get(name) ?? inherited?.def;
-    if (def === undefined) continue;
-    expanded.push({
+    // The module's own items win their namespaces; what it re-exports fills the
+    // others. A def the importer cannot see is not brought in.
+    const entry = namespaceEntry(
+      namedDefs(target, name, itemsNamed, targetClosure, localExports.get(name)),
+      hooks.wildcardCollisionNamespaces,
+      importingFile,
+    );
+    if (entry === undefined) continue;
+    for (const { def, via } of [entry, ...(entry.alsoDefs ?? [])]) {
+      expanded.push(expandedEdge(name, def, via === OWN_ITEM_VIA ? undefined : via));
+    }
+  }
+  return expanded;
+
+  function expandedEdge(
+    name: string,
+    def: SymbolDefinition,
+    via: readonly string[] | undefined,
+  ): ImportEdge {
+    return {
       localName: name,
-      targetFile: edge.targetFile,
+      targetFile,
       targetExportedName: name,
       kind: 'wildcard-expanded',
-      targetModuleScope: edge.targetModuleScope,
+      targetModuleScope,
       targetDefId: def.nodeId,
-      ...(localExports.has(name) || inherited === undefined
-        ? {}
-        : { transitiveVia: extendVia(edge.targetFile, inherited.via) }),
+      ...(via === undefined ? {} : { transitiveVia: extendVia(targetFile, via) }),
       // Every expanded edge inherits the presence facts of the ONE statement it
       // came from. They are built fresh rather than spread from `edge` because
       // `localName`, `targetExportedName` and `targetDefId` all differ per name
@@ -2130,9 +2464,102 @@ function expandWildcard(
       // Publication-only wildcards skip expansion. Other expansions preserve
       // the statement's erasure fact with the rest of its presence flags.
       ...carriedPresenceFlags(edge),
-    });
+    };
   }
-  return expanded;
+}
+
+/**
+ * One binding scope's edges without the names its wildcards collide on: two
+ * expanded edges binding one name to DIFFERENT declarations have no winner
+ * where wildcard collisions are ambiguous (Rust E0659), so neither binds. An
+ * explicit import or a local of that name is not a wildcard edge and still
+ * binds; the same declaration reached through two wildcards is no collision,
+ * and neither are two declarations in different namespaces (`namespacesOf`).
+ * A declaration the importer cannot see takes no part, and loses to one it can.
+ *
+ * A wildcard statement whose every name is refused still imports its file, as
+ * one that expands to no name does (`expandWildcard`): its own edge stays.
+ */
+function dropCollidingWildcardNames(
+  edges: ImportEdge[],
+  expandedFrom: ReadonlyMap<ImportEdge, ImportEdge>,
+  namespacesOf: ((edge: ImportEdge, importingFile: string) => readonly string[]) | undefined,
+  importingFile: string,
+): ImportEdge[] {
+  const colliding = collidingWildcardKeys(edges, (edge) => [edge.localName]);
+  if (colliding.size === 0) return edges;
+  // Rare, so namespaces are looked up only for the names that collide at all.
+  const competing = edges.filter(
+    (edge) => edge.kind === 'wildcard-expanded' && colliding.has(edge.localName),
+  );
+  const keysOf =
+    namespacesOf === undefined
+      ? (edge: ImportEdge): readonly string[] => [edge.localName]
+      : (edge: ImportEdge): readonly string[] =>
+          namespacesOf(edge, importingFile).map((ns) => `${edge.localName}\0${ns}`);
+  const ambiguous = collidingWildcardKeys(competing, keysOf);
+  const refused = new Set(
+    competing.filter((edge) => {
+      const keys = keysOf(edge);
+      return keys.length === 0 || keys.some((key) => ambiguous.has(key));
+    }),
+  );
+  if (refused.size === 0) return edges;
+  const surviving = new Set(
+    edges.filter((edge) => !refused.has(edge)).map((e) => expandedFrom.get(e)),
+  );
+  const kept: ImportEdge[] = [];
+  for (const edge of edges) {
+    if (!refused.has(edge)) {
+      kept.push(edge);
+      continue;
+    }
+    const origin = expandedFrom.get(edge);
+    if (origin !== undefined && !surviving.has(origin)) {
+      surviving.add(origin);
+      kept.push(origin);
+    }
+  }
+  return kept;
+}
+
+/** Keys that two wildcard-expanded edges bind to different declarations. */
+function collidingWildcardKeys(
+  edges: readonly ImportEdge[],
+  keysOf: (edge: ImportEdge) => readonly string[],
+): ReadonlySet<string> {
+  const defsByKey = new Map<string, Set<string>>();
+  for (const edge of edges) {
+    if (edge.kind !== 'wildcard-expanded' || edge.targetDefId === undefined) continue;
+    for (const key of keysOf(edge)) {
+      const defs = defsByKey.get(key) ?? new Set<string>();
+      defs.add(edge.targetDefId);
+      defsByKey.set(key, defs);
+    }
+  }
+  const colliding = new Set<string>();
+  for (const [key, defs] of defsByKey) if (defs.size > 1) colliding.add(key);
+  return colliding;
+}
+
+/**
+ * An edge's namespaces under the provider's `wildcardCollisionNamespaces`. The
+ * def index is built on first use: a wildcard edge's def may come through a
+ * re-export closure from a file other than `targetFile`.
+ */
+function edgeNamespaces(
+  files: readonly FinalizeFile[],
+  namespacesOf: FinalizeHooks['wildcardCollisionNamespaces'],
+): ((edge: ImportEdge, importingFile: string) => readonly string[]) | undefined {
+  if (namespacesOf === undefined) return undefined;
+  let defById: Map<string, SymbolDefinition> | undefined;
+  return (edge, importingFile) => {
+    defById ??= new Map(
+      files.flatMap((file) => file.localDefs.map((def) => [def.nodeId, def] as const)),
+    );
+    const def = edge.targetDefId === undefined ? undefined : defById.get(edge.targetDefId);
+    return def === undefined ? [''] : namespacesOf(def, importingFile);
+  };
 }
 
 // ─── Internal: bindings materialization (phase 5) ───────────────────────────

@@ -268,9 +268,11 @@
  *   - Node identity: same `generateId(...)` helper, same qualified-name
  *     keyspace, same File/Folder/Method/Class node labels.
  *   - Edge vocabulary: `'import-resolved' | 'global' | 'local-call' |
- *     'same-file' | 'interface-dispatch' | 'read' | 'write' |
- *     'global-name-fallback'` (see `passes/receiver-bound-calls.ts` /
- *     `passes/free-call-fallback.ts` for the scope-resolution emitters).
+ *     'same-file' | 'interface-dispatch' | 'interface-dispatch-self' |
+ *     'read' | 'write' | 'global-name-fallback'` (see
+ *     `passes/receiver-bound-calls.ts` / `passes/free-call-fallback.ts`
+ *     for the scope-resolution emitters; `interface-dispatch-self` is the
+ *     over-approx self-loop form of interface-dispatch — #2836).
  *   - Overload disambiguation: resolvers use
  *     `generateId('Method', ...)` suffixed with `parameterTypes` when a
  *     method has overloads — see `graph-bridge/ids.ts`.
@@ -1069,9 +1071,37 @@ export interface ScopeResolver {
    * and refusing it would delete real edges (C++ arity-narrowed overloads
    * across two headers). With unfiltered wildcards, finalize builds the module's
    * public export surface and uses it for namespace chains and named imports.
-   * Forwarded to `FinalizeHooks.wildcardCollisionIsAmbiguous`.
+   * Also refuses a name two wildcards in one binding scope supply as different
+   * declarations (Rust glob imports). Forwarded to
+   * `FinalizeHooks.wildcardCollisionIsAmbiguous`.
    */
   readonly exclusiveWildcardReexports?: boolean;
+
+  /**
+   * The namespaces a declaration's name occupies as `importingFile` sees it,
+   * for the binding-scope collisions `exclusiveWildcardReexports` refuses: two
+   * wildcard bindings of one name in one scope collide only within a shared
+   * namespace (Rust's types, values and macros), and a declaration the
+   * importer cannot see (`[]`) is not brought in by a wildcard, so it takes no
+   * part. Omitted, every declaration is visible and shares one namespace.
+   * Forwarded to
+   * `FinalizeHooks.wildcardCollisionNamespaces`.
+   */
+  readonly wildcardCollisionNamespaces?: (
+    def: SymbolDefinition,
+    importingFile: string,
+  ) => readonly string[];
+
+  /**
+   * The declarations the module scope publishes under `name` by itself, one
+   * per namespace it keeps apart (Rust's `pub mod x;` beside `pub fn x()`).
+   * Forwarded to `FinalizeHooks.moduleItemsNamed`.
+   */
+  readonly moduleItemsNamed?: (
+    targetModuleScope: ScopeId,
+    name: string,
+    parsedFiles: readonly ParsedFile[],
+  ) => readonly SymbolDefinition[];
 
   /**
    * A named import or named re-export can only bind to a MODULE-LEVEL
