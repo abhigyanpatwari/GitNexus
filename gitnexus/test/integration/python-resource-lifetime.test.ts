@@ -805,3 +805,31 @@ it('follows builtins.next under an alias, a namespace, a copy and a walrus (CPyt
     expect.objectContaining({ name: 'explicit close', filePath: 'dependencies.py' }),
   ]);
 }, 120_000);
+
+// Negative fixtures: `python3.13 run.py` shows the later star import rebinds the
+// name, so the write lands on a Decoy from helpers rather than a yielded instance.
+it.each(['alias', 'named'])(
+  'leaves a builtins.next import that a later star import rebinds unresolved (%s)',
+  async (variant) => {
+    const repo = fileURLToPath(
+      new URL(`../fixtures/python-builtin-next-star-rebound/${variant}/`, import.meta.url),
+    );
+    const { graph } = await runPipelineFromRepo(repo, () => {}, {});
+    for (const name of ['owner_Rebound', 'owner_Decoy']) {
+      const owner = graph.nodes.find((node) => node.properties.name === name);
+      if (!owner) throw new Error(`Missing ${name}`);
+      const edges = graph.relationships.filter((edge) => edge.sourceId === owner.id);
+      expect(
+        edges.filter((edge) => edge.type === 'OWNS_RESOURCE'),
+        name,
+      ).toEqual([]);
+      expect(
+        edges.filter((edge) => edge.reason.includes('ownership unknown')).map((e) => e.reason),
+        name,
+      ).toEqual([
+        'cleanup call site (ownership unknown): cleanup method may be replaced through an unresolved receiver',
+      ]);
+    }
+  },
+  120_000,
+);

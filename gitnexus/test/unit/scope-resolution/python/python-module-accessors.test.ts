@@ -1,3 +1,4 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { ParsedFile } from 'gitnexus-shared';
 import { pythonProvider } from '../../../../src/core/ingestion/languages/python.js';
@@ -253,6 +254,26 @@ describe('Python module accessor capture facts', () => {
     pythonScopeResolver.applyCaptureSideChannel!({ filePath: 'accessors.py' } as ParsedFile);
     expect(snapshot('accessors.py')).toBeUndefined();
     expect(collectPythonSubtypeDispatchSideChannel('accessors.py')).toBeUndefined();
+  });
+
+  it('records builtins.next under an alias, a namespace, a copy and a walrus as next', () => {
+    // The fixture runs under python3.13, where every spelling is builtins.next.
+    const source = readFileSync(
+      new URL('../../../fixtures/python-builtin-next-aliases/patches.py', import.meta.url),
+      'utf8',
+    );
+    capture(source, 'patches.py');
+    const nexts = snapshot('patches.py')?.cleanupWrites?.assignments.flatMap(({ value }) =>
+      value.kind === 'next' && value.iterator.kind === 'name'
+        ? [[value.callee.name, value.callee.member, value.iterator.name]]
+        : [],
+    );
+    expect(nexts).toEqual([
+      ['get_next', undefined, 'aliased_generator'],
+      ['b', 'next', 'namespaced_generator'],
+      ['step', undefined, 'copied_generator'],
+      ['advance', undefined, 'walrus_generator'],
+    ]);
   });
 
   it('round-trips cleanup declarations, generator sites, and writes independently of later captures', () => {

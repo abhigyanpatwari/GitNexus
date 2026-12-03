@@ -302,6 +302,8 @@ interface WriteContext {
   readonly indexes: ScopeResolutionIndexes;
   readonly assignments: ReadonlyMap<string, Value>;
   readonly builtinImports: ReadonlyMap<string, string>;
+  /** Lines of `from module import *`, which can rebind any name imported before them. */
+  readonly starImportLines: readonly number[];
   readonly targetAt: (range: Range) => SymbolDefinition | null | undefined;
 }
 
@@ -343,6 +345,7 @@ function builtinStep(
   current: Name,
   member: string | undefined,
   builtins: ReadonlySet<string>,
+  rebindable: boolean,
 ) {
   const scope = scopeAt(context, current.range);
   if (!scope) return false;
@@ -352,6 +355,9 @@ function builtinStep(
   if (!selected || claim.scope?.filePath !== context.file.filePath) return false;
   const key = sourceRangeKey(selected.range);
   if (selected.kind === 'import') {
+    // Lexical lookup keeps the explicit import; CPython binds the later star import's name.
+    if (rebindable && context.starImportLines.some((line) => line > selected.range.startLine))
+      return false;
     const imported = context.builtinImports.get(current.name + '\0' + key);
     return member
       ? imported === 'builtins' && builtins.has(member)
@@ -362,14 +368,20 @@ function builtinStep(
   return rhs;
 }
 
-/** Whether a callee spelling denotes one of `builtins`, through imports and copies. */
-function isBuiltin(context: WriteContext, start: Name, builtins: ReadonlySet<string>): boolean {
+/** Whether a callee spelling denotes one of `builtins`, through imports and copies.
+ * `rebindable` doubts an import a later star import may rebind. */
+function isBuiltin(
+  context: WriteContext,
+  start: Name,
+  builtins: ReadonlySet<string>,
+  rebindable = false,
+): boolean {
   let current = start;
   let member = start.member;
   const seen = new Set<Name>();
   while (!seen.has(current)) {
     seen.add(current);
-    const step = builtinStep(context, current, member, builtins);
+    const step = builtinStep(context, current, member, builtins, rebindable);
     if (typeof step === 'boolean') return step;
     member ??= step.member;
     current = step;
@@ -436,7 +448,8 @@ function resolveWriteReceiver(context: WriteContext, start: Value): SymbolDefini
     visited.add(current);
     if (current.kind === 'call') return callTarget(context, current.range, yielded);
     if (current.kind === 'next') {
-      if (yielded || !isBuiltin(context, current.callee, nextBuiltin)) return;
+      // A wrong `next` would move the write to the wrong owner, so doubt is unknown.
+      if (yielded || !isBuiltin(context, current.callee, nextBuiltin, true)) return;
       yielded = true;
       current = current.iterator;
       continue;
@@ -465,6 +478,12 @@ export function cleanupWriteTargets(
       writes.assignments.map((a) => [sourceRangeKey(a.declarationRange), a.value]),
     ),
     builtinImports: builtinMutationImports(file),
+    // A star import with no recorded position may follow any import.
+    starImportLines: file.parsedImports.flatMap((imp) =>
+      imp.kind === 'wildcard' && imp.targetRaw !== 'builtins'
+        ? [imp.atRange?.startLine ?? Number.POSITIVE_INFINITY]
+        : [],
+    ),
     targetAt,
   };
   return writes.writes
