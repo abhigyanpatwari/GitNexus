@@ -6,6 +6,7 @@ import {
   rustUsesRelativeImportPaths,
 } from './cargo-targets.js';
 import { rustRestrictionAdmits } from './simple-hooks.js';
+import type { RustMacroFacts } from './captures.js';
 
 interface ImportWorkspace {
   readonly files: ReadonlyMap<string, ParsedFile>;
@@ -24,6 +25,8 @@ interface ImportWorkspace {
   readonly fileModuleItems: ReadonlySet<string>;
   /** Inline module path (`a::b`) of a scope inside its file; `''` at file level. */
   readonly moduleOf: (scopeId: string) => string;
+  /** `#[macro_export]` macros by name: items of their crate root, not of their module. */
+  readonly exportedMacros: ReadonlyMap<string, readonly SymbolDefinition[]>;
 }
 
 interface ScopedReexport {
@@ -117,7 +120,17 @@ function workspaceFor(context: ImportResolutionContext): ImportWorkspace {
       }
     }
   }
+  const exportedMacros = new Map<string, SymbolDefinition[]>();
+  for (const file of context.parsedFiles) {
+    for (const def of rustMacroDefs(file, (fact) => fact.exported)) {
+      fileModuleItems.delete(def.nodeId);
+      moduleDefinitions.delete(def.nodeId);
+      const name = def.qualifiedName?.split('.').pop() ?? '';
+      exportedMacros.set(name, [...(exportedMacros.get(name) ?? []), def]);
+    }
+  }
   workspace = {
+    exportedMacros,
     files: new Map(context.parsedFiles.map((file) => [file.filePath, file])),
     scopes,
     definitionsByFile,
@@ -132,6 +145,102 @@ function workspaceFor(context: ImportResolutionContext): ImportWorkspace {
   };
   importWorkspace.set(context.parsedFiles, workspace);
   return workspace;
+}
+
+/** A file's module-level macro facts (`captures.ts`), when its capture pass recorded them. */
+export function rustMacroFactsOf(file: ParsedFile): RustMacroFacts {
+  const facts = file.captureSideChannel as Partial<RustMacroFacts> | undefined;
+  return Array.isArray(facts?.macros) && Array.isArray(facts?.mods)
+    ? (facts as RustMacroFacts)
+    : { macros: [], mods: [] };
+}
+
+/** The module-level `macro_rules!` defs of `file` whose facts pass `keep`. */
+export function rustMacroDefs(
+  file: ParsedFile,
+  keep: (fact: RustMacroFacts['macros'][number]) => boolean = () => true,
+): readonly SymbolDefinition[] {
+  return rustMacroFactsOf(file).macros.flatMap((fact) => {
+    if (!keep(fact)) return [];
+    const def = file.localDefs.find(
+      (candidate) =>
+        candidate.type === 'Macro' &&
+        candidate.qualifiedName?.split('.').pop() === fact.name &&
+        candidate.declarationRange?.startLine === fact.line,
+    );
+    return def === undefined ? [] : [def];
+  });
+}
+
+/**
+ * The `#[macro_export]` macros named `name` (any name when absent) of the crate
+ * `root` is the layout root of: `crate::name` there names them.
+ */
+function exportedMacrosOf(
+  root: string,
+  name: string | undefined,
+  workspace: ImportWorkspace,
+  files: ReadonlySet<string>,
+): readonly SymbolDefinition[] {
+  const defs =
+    name === undefined
+      ? [...workspace.exportedMacros.values()].flat()
+      : (workspace.exportedMacros.get(name) ?? []);
+  return defs.filter((def) => layoutCrateRootOf(def.filePath, workspace, files) === root);
+}
+
+/** The crate root `file` belongs to by the layout's module tree; null for none. */
+function layoutCrateRootOf(
+  file: string,
+  workspace: ImportWorkspace,
+  files: ReadonlySet<string>,
+): string | null {
+  let at: LayoutModule | null = layoutModuleOf(file, workspace, files);
+  for (let guard = 0; at !== null && guard < 64; guard++) {
+    if (at.file !== null && isLayoutCrateRoot(at.file, workspace, files)) return at.file;
+    at = layoutParent(at, workspace, files);
+  }
+  return null;
+}
+
+/** The layout's parent file module of `file`, or null at or above a crate root. */
+export function rustLayoutParentFile(
+  file: string,
+  context: ImportResolutionContext,
+  files: ReadonlySet<string>,
+): string | null {
+  const workspace = workspaceFor(context);
+  return layoutParent(layoutModuleOf(file, workspace, files), workspace, files)?.file ?? null;
+}
+
+/** The file of the module `name` that `file` declares (`mod name;`), by the layout. */
+export function rustLayoutChildFile(
+  file: string,
+  name: string,
+  context: ImportResolutionContext,
+  files: ReadonlySet<string>,
+): string | null {
+  const workspace = workspaceFor(context);
+  return walkLayout(layoutModuleOf(file, workspace, files), [name], '', workspace, files);
+}
+
+/** The layout crate root of `file`, or null. */
+export function rustLayoutCrateRootOf(
+  file: string,
+  context: ImportResolutionContext,
+  files: ReadonlySet<string>,
+): string | null {
+  return layoutCrateRootOf(file, workspaceFor(context), files);
+}
+
+/** `#[macro_export]` macros named `name` of `root`'s crate. */
+export function rustCrateMacros(
+  root: string,
+  name: string,
+  context: ImportResolutionContext,
+  files: ReadonlySet<string>,
+): readonly SymbolDefinition[] {
+  return exportedMacrosOf(root, name, workspaceFor(context), files);
 }
 
 /**
@@ -160,7 +269,11 @@ export function rustWildcardNames(
   const definitions = workspace.definitionsByFile.get(file.filePath);
   const reexports = workspace.reexportsByFile.get(file.filePath);
   const globReexports = workspace.globReexportsByFile.get(file.filePath)?.get('') ?? [];
-  return availableNames.filter((name) => {
+  const files = new Set(workspace.files.keys());
+  const rootMacros = exportedMacrosOf(file.filePath, undefined, workspace, files).map(
+    (def) => def.qualifiedName?.split('.').pop() ?? '',
+  );
+  const names = availableNames.filter((name) => {
     const defs = definitions?.get(name);
     return (
       defs === undefined ||
@@ -169,6 +282,7 @@ export function rustWildcardNames(
       reexports?.get(name)?.some((reexport) => reexport.module === '') === true
     );
   });
+  return [...new Set([...names, ...rootMacros])];
 }
 
 /**
@@ -185,7 +299,11 @@ export function rustModuleItemsNamed(
   const file = workspace.filesByModuleScope.get(targetModuleScope);
   if (file === undefined) return [];
   const defs = workspace.definitionsByFile.get(file.filePath)?.get(name) ?? [];
-  return defs.filter((def) => workspace.fileModuleItems.has(def.nodeId));
+  const files = new Set(workspace.files.keys());
+  return [
+    ...defs.filter((def) => workspace.fileModuleItems.has(def.nodeId)),
+    ...exportedMacrosOf(file.filePath, name, workspace, files),
+  ];
 }
 
 /** Named imports can use Cargo's exact root and #[path] topology. */
@@ -287,6 +405,14 @@ function cargoNamedTarget(
     if (definitions.length === 0) {
       const reexports =
         workspace.reexportsByFile.get(location.file)?.get(imported.importedName) ?? [];
+      const macros =
+        location.module === ''
+          ? exportedMacrosOf(location.file, imported.importedName, workspace, allFilePaths)
+          : [];
+      if (reexports.length === 0 && macros.length > 0) {
+        for (const def of macros) candidates.add(def.filePath);
+        continue;
+      }
       if (reexports.length === 0) {
         // No def and no named re-export: the name can still arrive through a
         // glob written in this very module (#821).
@@ -955,8 +1081,18 @@ function resolveRustImportTargetOnce(
       allFilePaths,
     );
     // `crate::X` with no module file for X names an item the crate root
-    // declares or re-exports (`pub use a::X;` in lib.rs) — #821.
-    if (target === null && cratePath.length === 1) return root;
+    // declares or re-exports (`pub use a::X;` in lib.rs) — #821 — or a
+    // `#[macro_export]` macro of the crate.
+    if (target === null && cratePath.length === 1) {
+      const [name] = cratePath;
+      const macros =
+        root === null || context === undefined || name === undefined
+          ? []
+          : exportedMacrosOf(root, name, workspaceFor(context), allFilePaths);
+      const [only, ...more] = [...new Set(macros.map((def) => def.filePath))];
+      if (only === undefined) return root;
+      return more.length === 0 ? only : [only, ...more];
+    }
     const parent =
       cratePath.length === 1
         ? root

@@ -76,6 +76,9 @@ const rustModuleName = (segment: string): string => segment.replace(/^r#/, '');
  * visibility reaches, relative to its file's module. Null for `pub`.
  */
 function rustVisibilityRestriction(item: SyntaxNode, inline: readonly string[]): string | null {
+  // `#[macro_export]` makes a macro an item of the crate root, public to every
+  // crate; it is no item of its own module (`crate::a::m!` is E0433).
+  if (item.type === 'macro_definition' && hasAttribute(item, 'macro_export')) return null;
   const modifier = item.namedChildren.find((child) => child.type === 'visibility_modifier');
   const written = modifier?.text.replaceAll(/\s+/g, '');
   if (written === undefined || written === 'pub(self)') return relativeModule(['self'], inline);
@@ -137,9 +140,64 @@ function withGlobRestriction(captures: CaptureMatch[], useNode: SyntaxNode): Cap
   );
 }
 
+/** Is `item` preceded by the outer attribute `#[name]` or `#[name(…)]`? */
+function hasAttribute(item: SyntaxNode, name: string): boolean {
+  for (let node = item.previousNamedSibling; node !== null; node = node.previousNamedSibling) {
+    if (node.type === 'line_comment' || node.type === 'block_comment') continue;
+    if (node.type !== 'attribute_item') return false;
+    if (node.namedChildren[0]?.namedChildren[0]?.text === name) return true;
+  }
+  return false;
+}
+
+/**
+ * A file's module-level macro facts the resolver needs across files, which no
+ * declaration capture carries: each `macro_rules!` (and whether
+ * `#[macro_export]` makes it a crate-root item) and each `mod x;` (and whether
+ * `#[macro_use]` lends `x`'s macros to the rest of this module). Lines are
+ * 1-based, as capture ranges are, so textual order can be compared.
+ */
+export interface RustMacroFacts {
+  readonly macros: readonly {
+    readonly name: string;
+    readonly line: number;
+    readonly exported: boolean;
+  }[];
+  readonly mods: readonly {
+    readonly name: string;
+    readonly line: number;
+    readonly macroUse: boolean;
+  }[];
+}
+
+const macroFactsByFile = new Map<string, RustMacroFacts>();
+
+function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
+  const macros: { name: string; line: number; exported: boolean }[] = [];
+  const mods: { name: string; line: number; macroUse: boolean }[] = [];
+  for (const node of root.namedChildren) {
+    const name = node.childForFieldName('name')?.text;
+    if (name === undefined) continue;
+    const line = node.startPosition.row + 1;
+    if (node.type === 'macro_definition') {
+      macros.push({ name, line, exported: hasAttribute(node, 'macro_export') });
+    } else if (node.type === 'mod_item' && node.childForFieldName('body') === null) {
+      mods.push({ name: name.replace(/^r#/, ''), line, macroUse: hasAttribute(node, 'macro_use') });
+    }
+  }
+  return { macros, mods };
+}
+
+/** `LanguageProvider.collectCaptureSideChannel`: the facts the last capture pass recorded. */
+export function collectRustCaptureSideChannel(filePath: string): RustMacroFacts | undefined {
+  const facts = macroFactsByFile.get(filePath);
+  macroFactsByFile.delete(filePath);
+  return facts;
+}
+
 export function emitRustScopeCaptures(
   sourceText: string,
-  _filePath: string,
+  filePath: string,
   cachedTree?: unknown,
 ): readonly CaptureMatch[] {
   let tree = cachedTree as ReturnType<ReturnType<typeof getRustParser>['parse']> | undefined;
@@ -152,6 +210,8 @@ export function emitRustScopeCaptures(
     recordRustCacheHit();
   }
 
+  const facts = rustMacroFacts(tree.rootNode);
+  if (facts.macros.length > 0 || facts.mods.length > 0) macroFactsByFile.set(filePath, facts);
   const rawMatches = getRustScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
   const nameClaims = collectRustNameClaims(tree.rootNode);

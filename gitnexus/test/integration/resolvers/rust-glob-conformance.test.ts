@@ -30,6 +30,12 @@ const callsFrom = (result: PipelineResult, source: string): string[] =>
     .map((c) => `${c.sourceFilePath}:${c.source} -> ${c.targetFilePath}:${c.target}`)
     .sort();
 
+const usesFrom = (result: PipelineResult, source: string): string[] =>
+  getRelationships(result, 'USES')
+    .filter((u) => u.source === source && u.targetLabel === 'Macro')
+    .map((u) => `${u.sourceFilePath}:${u.source} -> ${u.targetFilePath}:${u.target}`)
+    .sort();
+
 const importsOf = (result: PipelineResult, file: string): string[] => [
   ...new Set(
     getRelationships(result, 'IMPORTS')
@@ -575,6 +581,124 @@ pub fn run() -> String {
   'src/main.rs': `fn main() { println!("{}", g12::run()); }
 `,
 };
+const G13: Files = {
+  'Cargo.toml': `[package]
+name = "g13"
+version = "0.1.0"
+edition = "2021"
+`,
+  'src/a.rs': `#[macro_export]
+macro_rules! shout { () => { "a::shout" }; }
+pub fn same_file() -> &'static str { shout!() }
+`,
+  'src/decoy.rs': `#[allow(unused_macros)]
+macro_rules! shout { () => { "decoy::shout" }; }
+`,
+  'src/main.rs': `mod a;
+mod decoy;
+mod user;
+fn main() {
+    println!("{}", user::via_root_glob());
+    println!("{}", user::via_path());
+    println!("{}", user::via_named());
+    println!("{}", a::same_file());
+}
+`,
+  'src/user.rs': `pub fn via_root_glob() -> &'static str {
+    use crate::*;
+    shout!()
+}
+pub fn via_path() -> &'static str { crate::shout!() }
+pub fn via_named() -> &'static str {
+    use crate::shout;
+    shout!()
+}
+`,
+};
+const G13_NEG: Files = {
+  'Cargo.toml': `[package]
+name = "g13_neg"
+version = "0.1.0"
+edition = "2021"
+`,
+  'src/a.rs': `#[macro_export]
+macro_rules! shout { () => { "a::shout" }; }
+`,
+  'src/decoy.rs': `#[allow(unused_macros)]
+macro_rules! shout { () => { "decoy::shout" }; }
+`,
+  'src/main.rs': `mod a;
+mod decoy;
+mod user;
+fn main() {
+    println!("{}", user::via_root_glob());
+    println!("{}", user::via_path());
+    println!("{}", user::via_named());
+}
+`,
+  'src/user.rs': `pub fn via_module_glob() -> &'static str {
+    use crate::a::*;
+    shout!()
+}
+pub fn via_module_path() -> &'static str { crate::a::shout!() }
+pub fn via_root_glob() -> &'static str { "" }
+pub fn via_path() -> &'static str { "" }
+pub fn via_named() -> &'static str { "" }
+`,
+};
+const G16: Files = {
+  'Cargo.toml': `[package]
+name = "g16"
+version = "0.1.0"
+edition = "2021"
+`,
+  'src/decoy.rs': `#[allow(unused_macros)]
+macro_rules! early { () => { "decoy::early" }; }
+#[allow(unused_macros)]
+macro_rules! loud { () => { "decoy::loud" }; }
+`,
+  'src/kid.rs': `pub fn k() -> &'static str { early!() }
+pub fn l() -> &'static str { loud!() }
+`,
+  'src/macros.rs': `macro_rules! loud { () => { "macros::loud" }; }
+`,
+  'src/main.rs': `#[macro_use]
+mod macros;
+macro_rules! early { () => { "main::early" }; }
+mod decoy;
+mod kid;
+fn main() {
+    let a = kid::k();
+    let b = kid::l();
+    let c = local();
+    println!("{} {} {}", a, b, c);
+}
+fn local() -> &'static str { early!() }
+`,
+};
+const G16_NEG: Files = {
+  'Cargo.toml': `[package]
+name = "g16_neg"
+version = "0.1.0"
+edition = "2021"
+`,
+  'src/before.rs': `pub fn b() -> &'static str { early!() }
+pub fn c() -> &'static str { loud!() }
+`,
+  'src/decoy.rs': `#[allow(unused_macros)]
+macro_rules! early { () => { "decoy::early" }; }
+#[allow(unused_macros)]
+macro_rules! loud { () => { "decoy::loud" }; }
+`,
+  'src/macros.rs': `macro_rules! loud { () => { "macros::loud" }; }
+`,
+  'src/main.rs': `mod macros;
+mod before;
+macro_rules! early { () => { "main::early" }; }
+mod decoy;
+fn main() { println!("{} {}", before::b(), before::c()); }
+`,
+};
 const G14: Files = {
   'Cargo.toml': `[package]
 name = "g14"
@@ -781,6 +905,39 @@ describe.each(MODES)('Rust crate rooted outside src/ (#4391) %s', (_label, withC
     ['outside', 'custom/a.rs:outside -> custom/visible.rs:pick'],
   ])('%s binds what rustc binds', (source, row) => {
     expect(callsFrom(result(), source)).toEqual([row]);
+  });
+});
+
+// C3: `#[macro_export]` makes a macro an item of the crate root (`crate::shout`,
+// `use crate::*`), not of its module; a `macro_rules!` is also in textual scope
+// after its definition, in the modules declared after it, and through
+// `#[macro_use] mod`. rustc: g13 prints "a::shout" four times; g16 prints
+// "main::early macros::loud main::early". NEGATIVE fixtures: G13_NEG is E0433
+// (`crate::a::shout!`) and "cannot find macro" (`use crate::a::*`); G16_NEG is
+// "cannot find macro" for a module declared before the definition and for a
+// module without `#[macro_use]`.
+describe.each(MODES)('Rust macro scopes (#4391) %s', (_label, withCargo) => {
+  const results = {
+    exported: useFixture('rust-macro-export', inMode(G13, withCargo)),
+    exportedNeg: useFixture('rust-macro-export-neg', inMode(G13_NEG, withCargo)),
+    textual: useFixture('rust-macro-textual', inMode(G16, withCargo)),
+    textualNeg: useFixture('rust-macro-textual-neg', inMode(G16_NEG, withCargo)),
+  };
+
+  it.each([
+    ['exported', 'via_root_glob', ['src/user.rs:via_root_glob -> src/a.rs:shout']],
+    ['exported', 'via_path', ['src/user.rs:via_path -> src/a.rs:shout']],
+    ['exported', 'via_named', ['src/user.rs:via_named -> src/a.rs:shout']],
+    ['exported', 'same_file', ['src/a.rs:same_file -> src/a.rs:shout']],
+    ['exportedNeg', 'via_module_glob', []],
+    ['exportedNeg', 'via_module_path', []],
+    ['textual', 'k', ['src/kid.rs:k -> src/main.rs:early']],
+    ['textual', 'l', ['src/kid.rs:l -> src/macros.rs:loud']],
+    ['textual', 'local', ['src/main.rs:local -> src/main.rs:early']],
+    ['textualNeg', 'b', []],
+    ['textualNeg', 'c', []],
+  ] as const)('%s: %s uses what rustc expands', (fixture, source, rows) => {
+    expect(usesFrom(results[fixture](), source)).toEqual(rows);
   });
 });
 

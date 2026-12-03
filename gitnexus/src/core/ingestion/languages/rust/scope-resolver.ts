@@ -13,6 +13,7 @@ import {
   rustWildcardNames,
 } from './index.js';
 import { populateRustOwners } from './method-owners.js';
+import { populateRustMacroScopes } from './macro-scope.js';
 import { resolveRustQualifiedCallee, resolveRustQualifiedFreeCall } from './qualified-call.js';
 import { populateRustRangeBindings } from './range-binding.js';
 import {
@@ -192,6 +193,7 @@ export const rustScopeResolver: ScopeResolver = {
   // function. Restore the constructor's type only after lexical type ownership
   // is known, before imported-return propagation follows the remaining paths.
   populateNamespaceSiblings: (parsedFiles, scopes) => {
+    populateRustMacroScopes(parsedFiles, scopes);
     for (const parsed of parsedFiles) {
       for (const scope of parsed.scopes) {
         for (const [name, ref] of scope.typeBindings) {

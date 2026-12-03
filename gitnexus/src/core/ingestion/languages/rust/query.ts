@@ -217,7 +217,17 @@ const RUST_SCOPE_QUERY = `
 ;; the tail (info), not the full path (log::info).
 (macro_invocation
   macro: (scoped_identifier
-    name: (identifier) @reference.name)) @reference.macro
+    path: (_) @_macro_path
+    name: (identifier) @reference.name)
+  (#not-eq? @_macro_path "crate")) @reference.macro
+
+;; crate::m!(…) names a #[macro_export] macro at the crate root, which no
+;; lexical binding holds: the whole path is the name, bound per file by the
+;; provider (rust/macro-scope.ts), so a bare m! keeps its own resolution.
+(macro_invocation
+  macro: (scoped_identifier
+    path: (crate) @_macro_path
+    name: (identifier)) @reference.name) @reference.macro
 
 ;; References — field reads
 (field_expression
