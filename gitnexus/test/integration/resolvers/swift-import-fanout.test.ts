@@ -495,6 +495,15 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
     expect(edges('ACCESSES', 'App/Inferred.swift')).toEqual(['state@Drop/Runner.swift']);
   });
 
+  it("keeps what declarations of the importer's own module type: aliases and a superclass", () => {
+    expect(importTargets(result()).get('Own/AliasUse.swift')).toEqual(['Drop/Runner.swift']);
+    expect(importTargets(result()).get('Own/SelfAlias.swift')).toEqual(['Drop/Holder.swift']);
+    expect(importTargets(result()).get('Own/ConvUse.swift')).toEqual([
+      'Conv/Shape2.swift',
+      'Conv/Shape2Plus.swift',
+    ]);
+  });
+
   it('keeps a result-builder method in an extension, called unnamed in a builder body', () => {
     // swiftc: `Sum extension.buildOptional` in Sum+Optional.swift.
     expect(importTargets(result()).get('App/BuilderUse.swift')).toEqual([

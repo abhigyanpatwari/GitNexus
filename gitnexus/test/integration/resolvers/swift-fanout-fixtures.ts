@@ -168,6 +168,17 @@ export const DROPS_FIXTURE: Record<string, string> = {
     'extension Sum {\n    public static func buildOptional(_ part: Int?) -> Int { part ?? 0 }\n}\n',
   'App/BuilderUse.swift':
     'import Drop\n\n@Sum func total(_ flag: Bool) -> Int {\n    1\n    if flag { 2 }\n}\n',
+  // Declarations in the importer's own module (`Own`) that type what it
+  // writes: an alias in a sibling file and in its own file, and a class in
+  // a sibling file whose superclass has an operator overload (swiftc binds
+  // `Conv.+` in Shape2Plus.swift for `a + b` on `Mine`s).
+  'Conv/Shape2.swift': 'open class Shape2 {\n    public init() {}\n}\n',
+  'Conv/Shape2Plus.swift': 'public func + (lhs: Shape2, rhs: Shape2) -> Shape2 { lhs }\n',
+  'Own/Mine.swift': 'import Conv\n\nfinal class Mine: Shape2 {}\n',
+  'Own/ConvUse.swift': 'import Conv\n\nfunc convUse(_ a: Mine, _ b: Mine) {\n    _ = a + b\n}\n',
+  'Own/Alias.swift': 'import Drop\n\ntypealias RunnerAlias = Runner\n',
+  'Own/AliasUse.swift': 'import Drop\n\nfunc aliasUse(_ r: RunnerAlias) -> RunnerAlias { r }\n',
+  'Own/SelfAlias.swift': 'import Drop\n\ntypealias Kept = Holder\n\nfunc selfAlias(_ h: Kept) {}\n',
   'App/MemberChain.swift':
     'import Drop\n\nfunc use(_ h: Holder) -> Int {\n    let n = h.runner.state\n    return n + n\n}\n',
   'Drop/Label.swift': 'public func label() -> String { "" }\n',

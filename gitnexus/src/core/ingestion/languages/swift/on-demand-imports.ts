@@ -87,6 +87,9 @@
  *     its CALLS, ACCESSES, EXTENDS and IMPLEMENTS edges), such as a member
  *     reached through a value of a type it never spells (`h.runner.state`,
  *     `let t = make(); t.run()`) or an inherited member (`s.configure()`).
+ * The aliases, inheritance clauses and bases of the importer's own module's
+ * files, its own file included, are followed as a candidate file's are,
+ * though those files are never targets.
  * The answer for a pair depends on the importer, the target, the alias files
  * the importer reaches, the files of the top-level functions and variables
  * whose declared types it reaches, and the files its resolved references
@@ -128,20 +131,15 @@
  *   - an implicit `.init(...)` whose type is neither a parameter type of a
  *     reached function or initializer nor told otherwise (`let c: Cfg =
  *     .init(x: 1)` reaches `Cfg` by its name);
- *   - an overload of a standard operator reached through a conversion the
- *     candidate files do not state: a supertype or protocol of a type that
- *     the importer's own module, or a type nested in a type body, inherits
- *     (`class Mine: Base` beside the importer, `a + b` with `a, b: Mine`),
- *     or a literal-protocol chain that runs through another import's files;
+ *   - an overload of a standard operator reached through a literal-protocol
+ *     chain that runs through another import's files;
  *   - an extension subscript without a label, used through a value whose type
  *     the importer never writes and no reached function or variable declares;
  *   - peers of attached macros, which the compiler synthesizes on the
  *     importer's behalf;
- *   - a type reached through an alias declared in the importer's own module
- *     rather than in an imported one (the alias's file keeps its own edge to
- *     the type, and shares a module with the importer), in a file whose
- *     gathering failed, or written over several lines inside a parse error
- *     (only the first line of its right side is read);
+ *   - a type reached through an alias in a file whose gathering failed, or
+ *     written over several lines inside a parse error (only the first line
+ *     of its right side is read);
  *   - a name the importer writes only inside a parse error the grammar keeps
  *     as structure (bare words left as error leaves are recorded);
  *   - the same name spelled in different Unicode normal forms (NFC/NFD).
@@ -157,6 +155,7 @@ import {
   type SwiftNameFacts,
 } from './name-facts.js';
 import { swiftSharedModuleAnswer } from './import-target.js';
+import { swiftModuleFilesOf } from './target-siblings.js';
 
 /** The edge kind of `import X`; `import struct X.Y` is `named` and always kept. */
 export const SWIFT_ON_DEMAND_IMPORT_KINDS: readonly ImportEdge['kind'][] = ['namespace'];
@@ -412,6 +411,7 @@ export function swiftOnDemandImportTargets(
     ...new Set(
       onDemandTargetLists(parsed, indexes, KINDS).map((list) => indexFor(run, list, factsOf)),
     ),
+    ...ownModuleIndex(run, parsed, indexes, factsOf),
   ];
   const kept = new Set<string>();
   for (const index of lists) {
@@ -436,6 +436,24 @@ export function swiftOnDemandImportTargets(
   // An importer answered from its module's shared index never targets itself.
   kept.delete(parsed.filePath);
   return kept;
+}
+
+/** What the files of the importer's own module (its own file included) say
+ *  about the names it writes: their aliases, inheritance clauses and bases,
+ *  as a candidate file's would (`typealias RunnerAlias = Runner`,
+ *  `class Mine: Shape2` beside it). Nothing else of them counts: they are
+ *  never targets of its imports. Indexed once per module and run; none
+ *  before the module's files are known. */
+function ownModuleIndex(
+  run: RunIndexes,
+  parsed: ParsedFile,
+  indexes: ScopeResolutionIndexes,
+  factsOf: (file: string) => SwiftNameFacts | undefined,
+): readonly ListIndex[] {
+  const files = swiftModuleFilesOf(indexes, parsed.filePath);
+  if (files === undefined) return [];
+  const { aliases, supers, bases } = indexFor(run, files, factsOf);
+  return [{ ...indexList([], factsOf), aliases, supers, bases }];
 }
 
 /** Every name the importer writes, and every name an alias it reaches stands
