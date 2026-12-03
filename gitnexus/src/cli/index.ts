@@ -527,7 +527,7 @@ const stalePolicyOption = () =>
 type ToolModule = typeof import('./tool.js');
 
 /** Finish an index-reading tool command: `--stale-policy`, then its action in tool.ts. */
-function addToolAction(command: Command, exportName: string & keyof ToolModule): void {
+function addToolAction(command: Command, exportName: keyof ToolModule): void {
   command
     .addOption(stalePolicyOption())
     .action(createLbugLazyAction(() => import('./tool.js'), exportName));
