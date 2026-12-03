@@ -37,7 +37,7 @@ import type { StalePolicy } from './stale-policy-choices.js';
 
 let _backend: LocalBackend | null = null;
 
-/** Apply the CLI policy to the index generation selected during this call. */
+/** Apply the CLI policy to the index generation this call read. */
 async function stalePolicy(
   backend: LocalBackend,
   method: string,

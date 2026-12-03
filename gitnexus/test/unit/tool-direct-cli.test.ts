@@ -644,23 +644,35 @@ describe('direct CLI tool commands', () => {
       expect(process.exitCode).toBe(1);
     });
 
-    it('checks the generation trace read even when the index is refreshed during the call', async () => {
-      const indexed = { repoPath: '/repo', lastCommit: 'old' };
+    // The backend reports the generation its reader opened once the tool has
+    // returned (calltool-index-read.test.ts); the CLI measures that one.
+    it('checks the generation the backend reports for trace, not the selected one', async () => {
+      const indexed = { repoPath: '/repo', lastCommit: 'selected' };
       selectToolRepositoryMock.mockResolvedValue(indexed);
       callToolMock.mockImplementation((_tool, _params, context) => {
+        indexed.lastCommit = 'opened';
         context?.onIndexRead?.(indexed);
-        indexed.lastCommit = 'new';
+        indexed.lastCommit = 'later';
         return { status: 'found', path: [] };
       });
       checkStalenessAsyncMock.mockImplementation(async (_path, commit) =>
-        commit === 'old'
+        commit === 'opened'
           ? { isStale: true, commitsBehind: 1, status: 'behind' }
           : { isStale: false, commitsBehind: 0, status: 'current' },
       );
       const { traceCommand } = await import('../../src/cli/tool.js');
       await traceCommand('a', 'b', { stalePolicy: 'error' });
-      expect(checkStalenessAsyncMock).toHaveBeenCalledWith('/repo', 'old');
+      expect(checkStalenessAsyncMock.mock.calls).toEqual([['/repo', 'opened']]);
       expect(process.exitCode).toBe(1);
+    });
+
+    it('passes trace when the backend reports no generation (unknown)', async () => {
+      callToolMock.mockResolvedValue({ status: 'found', path: [] });
+      const { traceCommand } = await import('../../src/cli/tool.js');
+      await traceCommand('a', 'b', { stalePolicy: 'error' });
+      expect(checkStalenessAsyncMock).not.toHaveBeenCalled();
+      expect(process.exitCode).toBeUndefined();
+      expect(stderrText()).toBe('');
     });
 
     it('error covers check in prose mode, after the prose is printed', async () => {

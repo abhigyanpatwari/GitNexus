@@ -1303,7 +1303,11 @@ function orderReindexRegistrations(entries: DiscoveredRegistryEntry[]): Discover
 
 /** Per-call extras the MCP server hands to {@link LocalBackend.callTool}. */
 export interface McpToolCallContext {
-  /** Index selected for this call. A direct CLI command can check the generation it read. */
+  /**
+   * Index generation this call read, reported once the tool has returned. A
+   * direct CLI command can check it. Not called when no reader was bound or
+   * the generation is unknown.
+   */
   onIndexRead?: (repo: Pick<RepoHandle, 'repoPath' | 'lastCommit'>) => void;
   /** The validated, request-scoped list used by the eval server to select this checkout. */
   reindexTargets?: ReadonlyArray<Pick<RepoListing, 'name' | 'path'>>;
@@ -1338,6 +1342,22 @@ interface RepoHandle {
   /** Per-tool snapshot; never shared with the registry's cached handle. */
   poolIdentity?: Awaited<ReturnType<typeof statDbIdentity>>;
   generationUnknown?: boolean;
+}
+
+/**
+ * The index generation a tool read through `repo`, once `ensureInitialized` has
+ * bound it to the native reader. Undefined when no reader was bound, when the
+ * generation is unknown, or when the reader changed while the tool ran: none of
+ * those name a commit the result came from.
+ */
+function boundIndexGeneration(
+  repo: RepoHandle,
+): Pick<RepoHandle, 'repoPath' | 'lastCommit'> | undefined {
+  if (repo.poolIdentity === undefined || repo.generationUnknown || !repo.lastCommit) {
+    return undefined;
+  }
+  if (dbIdentityChanged(repo.poolIdentity, getLbugDbIdentity(repo.lbugPath))) return undefined;
+  return { repoPath: repo.repoPath, lastCommit: repo.lastCommit };
 }
 
 /** Resolve symlinks for path comparison; falls back to path.resolve on error.
@@ -2012,14 +2032,10 @@ export class LocalBackend {
     const observe = (repo: RepoHandle): void => {
       // ensureInitialized binds the handle to the native reader, which can still
       // be on an older generation after another process has published an index.
-      if (
-        repo.poolIdentity !== undefined &&
-        !repo.generationUnknown &&
-        repo.lastCommit &&
-        observed.get(repo.repoPath) !== repo.lastCommit
-      ) {
-        observed.set(repo.repoPath, repo.lastCommit);
-        onIndexRead?.({ repoPath: repo.repoPath, lastCommit: repo.lastCommit });
+      const read = boundIndexGeneration(repo);
+      if (read && observed.get(read.repoPath) !== read.lastCommit) {
+        observed.set(read.repoPath, read.lastCommit);
+        onIndexRead?.(read);
       }
     };
     const read = async <T>(
@@ -3416,8 +3432,21 @@ export class LocalBackend {
             : method !== 'rename' || p.dry_run === undefined || p.dry_run === true,
       },
     );
-    context.onIndexRead?.(repo);
+    const result = await this.callRepoTool(method, p, repo, context);
+    // The tool binds its reader in ensureInitialized, which can move the handle
+    // to the generation it actually opened, so report the read only now.
+    const read = context.onIndexRead && boundIndexGeneration(repo);
+    if (read) context.onIndexRead?.(read);
+    return result;
+  }
 
+  /** Run a single-repository tool on the handle callTool selected. */
+  private async callRepoTool(
+    method: string,
+    p: Record<string, unknown>,
+    repo: RepoHandle,
+    context: McpToolCallContext,
+  ): Promise<unknown> {
     switch (method) {
       case 'query':
         return this.withToolStaleness(repo, await this.query(repo, p), true);

@@ -122,8 +122,9 @@ function needsProbe(result: unknown): boolean {
 
 /**
  * {@link applyStalePolicy}, plus a git check under `error` for a result that
- * does not say how fresh its index is. The caller captures the index generation
- * at dispatch. An unavailable generation or probe leaves the outcome as it was.
+ * does not say how fresh its index is. `indexes` are the generations the backend
+ * reported reading (`onIndexRead`). No generation (unknown, or no reader bound)
+ * or an unavailable probe leaves the outcome as it was.
  */
 export async function applyStalePolicyProbed<T>(
   result: T,

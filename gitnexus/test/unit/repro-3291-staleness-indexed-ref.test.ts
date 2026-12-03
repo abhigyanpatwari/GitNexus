@@ -244,9 +244,15 @@ describe('#3291 — tool staleness names the indexed ref', () => {
       handleFor(mainClone, twoBack, 'main') as never,
     );
     vi.spyOn(
-      backend as unknown as { impact: () => Promise<typeof IMPACT_RESULT> },
+      backend as unknown as {
+        impact: (repo: { poolIdentity?: null }) => Promise<typeof IMPACT_RESULT>;
+      },
       'impact',
-    ).mockResolvedValue(IMPACT_RESULT as never);
+    ).mockImplementation(async (repo) => {
+      // ensureInitialized binds the handle to a reader; onIndexRead reports only then.
+      repo.poolIdentity = null;
+      return IMPACT_RESULT;
+    });
 
     const onIndexRead = vi.fn();
     const result = (await backend.callTool(
