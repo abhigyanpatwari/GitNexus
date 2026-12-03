@@ -279,6 +279,7 @@ export function createClassExtractor(
   return {
     language: config.language,
     qualifiedNodeId: config.qualifiedNodeId ?? false,
+    qualifiedMemberIds: (config.qualifiedNodeId && config.qualifiedMemberIds) ?? false,
 
     isTypeDeclaration(node: SyntaxNode): boolean {
       return typeDeclarationSet.has(node.type);
