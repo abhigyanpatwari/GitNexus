@@ -248,6 +248,45 @@ describe('watch filesystem integration', () => {
     15_000,
   );
 
+  it('does not refresh for Git ignore edits when Git ignore rules are disabled', async () => {
+    vi.stubEnv('GITNEXUS_NO_GITIGNORE', '1');
+    const repo = await makeRepo();
+    await fs.mkdir(path.join(repo, 'pkg'));
+    const rootIgnore = path.join(repo, '.gitignore');
+    const nestedIgnore = path.join(repo, 'pkg', '.gitignore');
+    const nexusIgnore = path.join(repo, '.gitnexusignore');
+    await fs.writeFile(rootIgnore, 'ignored-by-git.ts\n');
+    await fs.writeFile(nestedIgnore, 'ignored-by-git.ts\n');
+    await fs.writeFile(nexusIgnore, '!**/.gitignore\nblocked.ts\n');
+
+    const batches: string[][] = [];
+    const loop = await startWatchFileLoop(
+      repo,
+      25,
+      async (paths) => {
+        batches.push([...paths]);
+      },
+      (error) => {
+        throw error;
+      },
+    );
+    loops.push(loop);
+
+    await fs.writeFile(rootIgnore, 'still-ignored-by-git.ts\n');
+    await fs.writeFile(nestedIgnore, 'still-ignored-by-git.ts\n');
+    await fs.writeFile(path.join(repo, 'still-ignored-by-git.ts'), 'export {};');
+    await waitFor(() => batches.flat().includes('still-ignored-by-git.ts'));
+    await new Promise((resolve) => setTimeout(resolve, 200));
+    await loop.waitForIdle();
+    expect(batches.flat()).not.toContain('.gitignore');
+    expect(batches.flat()).not.toContain('pkg/.gitignore');
+
+    await fs.writeFile(nexusIgnore, '');
+    await waitFor(() => batches.flat().includes('.gitnexusignore'));
+    await fs.writeFile(path.join(repo, 'blocked.ts'), 'export {};');
+    await waitFor(() => batches.flat().includes('blocked.ts'));
+  }, 15_000);
+
   it('reports writes issued the instant a gitignore reload re-arms the watcher', async () => {
     const repo = await makeRepo();
     await fs.writeFile(path.join(repo, '.gitignore'), 'blocked.ts\n', 'utf8');
