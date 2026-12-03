@@ -89,20 +89,55 @@ describe('Dubbo cross-repository source facts', () => {
     assert.deepEqual(consumers, []);
   });
 
-  it('links an implicitly imported Runnable signature across repositories', () => {
-    const endpoints = sites(
-      CONSUMER.replace('account.list()', 'account.submit(() -> {})'),
-      PROVIDER.replace(
-        'public String list()',
-        'public String submit(java.lang.Runnable task) { return ""; }\n  public String list()',
-      ),
-      API.replace('String list();', 'String submit(Runnable task);\n  String list();'),
-    );
+  for (const typeName of [
+    'Runnable',
+    'RuntimeException',
+    'Thread',
+    'StackWalker',
+    'WrongThreadException',
+  ])
+    it(`links an implicitly imported ${typeName} signature across repositories`, () => {
+      const endpoints = sites(
+        CONSUMER.replace('account.list()', 'account.submit(null)'),
+        PROVIDER.replace(
+          'public String list()',
+          `public String submit(java.lang.${typeName} task) { return ""; }\n  public String list()`,
+        ),
+        API.replace('String list();', `String submit(${typeName} task);\n  String list();`),
+      );
 
-    assert.deepEqual(
-      endpoints.map((contracts) => contracts.find((site) => site.method === 'submit')?.parameters),
-      [['java.lang.Runnable'], ['java.lang.Runnable'], ['java.lang.Runnable']],
+      assert.deepEqual(
+        endpoints.map(
+          (contracts) => contracts.find((site) => site.method === 'submit')?.parameters,
+        ),
+        Array.from({ length: 3 }, () => [`java.lang.${typeName}`]),
+      );
+    });
+
+  for (const call of [
+    'account.list(/* note */)',
+    'account.get(/* note */ 1L)',
+    'account.get(// note\n 1L)',
+  ])
+    it(`ignores comment nodes in call arity: ${call}`, () => {
+      const [, , consumers] = sites(
+        CONSUMER.replace('account.list()', call),
+        PROVIDER,
+        API.replace('String get(String id);', ''),
+      );
+      assert.deepEqual(
+        consumers.map((site) => site.method),
+        [call.includes('.list(') ? 'list' : 'get', ''],
+      );
+    });
+
+  it('ignores comments in method parameter declarations', () => {
+    const [, , consumers] = sites(
+      CONSUMER.replace('account.list()', 'account.get(1L)'),
+      PROVIDER,
+      API.replace('String get(String id);', '').replace('Long id', '/* note */ Long id'),
     );
+    assert.deepEqual(consumers.find((s) => s.method === 'get')?.parameters, ['java.lang.Long']);
   });
 
   it('resolves overloads with different arities', () => {
@@ -135,7 +170,7 @@ describe('Dubbo cross-repository source facts', () => {
     });
 
   for (const key of ['group', 'version'])
-    for (const value of ['team$blue', 'team{blue}', 'team}blue'])
+    for (const value of ['team$blue', 'team{blue}', 'team}blue', 'team*blue'])
       it(`preserves a static ${key} containing literal punctuation: ${value}`, () => {
         const previous = `${key} = "${key === 'group' ? 'accounts' : '1'}"`;
         const next = `${key} = "${value}"`;

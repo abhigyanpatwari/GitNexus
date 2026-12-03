@@ -1,4 +1,5 @@
 import Parser from 'tree-sitter';
+import { platformPackageHasType } from './platform-packages.js';
 
 type Node = Parser.SyntaxNode;
 
@@ -65,24 +66,6 @@ const ANNOTATIONS = new Map([
   ['org.apache.dubbo.config.annotation.Service', 'provider'],
   ['com.alibaba.dubbo.config.annotation.Service', 'provider'],
 ]);
-const JAVA_LANG = new Set([
-  'String',
-  'Object',
-  'Boolean',
-  'Byte',
-  'Character',
-  'Short',
-  'Integer',
-  'Long',
-  'Float',
-  'Double',
-  'Void',
-  'Number',
-  'CharSequence',
-  'Runnable',
-  'Throwable',
-  'Exception',
-]);
 const PRIMITIVE = /^(?:boolean|byte|char|short|int|long|float|double|void)$/;
 
 /** Iterative traversal, stopping at nested types (which have a different field scope). */
@@ -106,53 +89,70 @@ function field(node: Node, name: string): string {
   return node.childForFieldName(name)?.text ?? '';
 }
 
+type BindReference = (scope: Node | null, name: string, start: number) => void;
+
+function parameterName(param: Node): string {
+  if (param.type === 'identifier') return param.text;
+  return (
+    field(param, 'name') ||
+    field(param.namedChildren.find((n) => n.type === 'variable_declarator') ?? param, 'name')
+  );
+}
+
+function bindParameters(params: Node | null, scope: Node | null, bind: BindReference): void {
+  if (!params || !scope) return;
+  const entries = params.type === 'identifier' ? [params] : params.namedChildren;
+  for (const param of entries) bind(scope, parameterName(param), scope.startIndex);
+}
+
+function bindLocalDeclaration(node: Node, bind: BindReference): void {
+  const parent = node.parent;
+  const scope = parent?.type === 'switch_block_statement_group' ? parent.parent : parent;
+  if (!scope || !['block', 'for_statement', 'switch_block'].includes(scope.type)) return;
+  for (const decl of node.namedChildren.filter((n) => n.type === 'variable_declarator'))
+    bind(scope, field(decl, 'name'), decl.startIndex);
+}
+
+function bindResources(node: Node, bind: BindReference): void {
+  const body = node.parent?.childForFieldName('body');
+  for (const resource of node.namedChildren) {
+    bind(node, field(resource, 'name'), resource.startIndex);
+    if (body) bind(body, field(resource, 'name'), body.startIndex);
+  }
+}
+
 /** Index lexical bindings once per executable member, retaining declaration positions. */
 function referenceBindings(member: Node, nodes: Node[]): Map<number, Map<string, number>> {
   const scopes = new Map<number, Map<string, number>>();
-  const bind = (scope: Node | null, name: string, start: number) => {
+  const bind: BindReference = (scope, name, start) => {
     if (!scope || !name) return;
     const names = scopes.get(scope.id) ?? new Map<string, number>();
     names.set(name, Math.min(names.get(name) ?? start, start));
     scopes.set(scope.id, names);
   };
-  const parameters = (params: Node | null, scope: Node | null) => {
-    if (!params || !scope) return;
-    const entries = params.type === 'identifier' ? [params] : params.namedChildren;
-    for (const param of entries) {
-      const name =
-        param.type === 'identifier'
-          ? param.text
-          : field(param, 'name') ||
-            field(
-              param.namedChildren.find((n) => n.type === 'variable_declarator') ?? param,
-              'name',
-            );
-      bind(scope, name, scope.startIndex);
-    }
-  };
-  parameters(member.childForFieldName('parameters'), member);
+  bindParameters(member.childForFieldName('parameters'), member, bind);
   for (const node of nodes) {
-    if (node.type === 'local_variable_declaration') {
-      const parent = node.parent;
-      const scope = parent?.type === 'switch_block_statement_group' ? parent.parent : parent;
-      if (!scope || !['block', 'for_statement', 'switch_block'].includes(scope.type)) continue;
-      for (const decl of node.namedChildren.filter((n) => n.type === 'variable_declarator'))
-        bind(scope, field(decl, 'name'), decl.startIndex);
-    } else if (node.type === 'lambda_expression') {
-      parameters(node.childForFieldName('parameters'), node.childForFieldName('body'));
-    } else if (node.type === 'catch_clause') {
-      const param = node.namedChildren.find((n) => n.type === 'catch_formal_parameter');
-      const body = node.childForFieldName('body');
-      if (param && body) bind(body, field(param, 'name'), body.startIndex);
-    } else if (node.type === 'enhanced_for_statement') {
-      const body = node.childForFieldName('body');
-      if (body) bind(body, field(node, 'name'), body.startIndex);
-    } else if (node.type === 'resource_specification') {
-      const body = node.parent?.childForFieldName('body');
-      for (const resource of node.namedChildren) {
-        bind(node, field(resource, 'name'), resource.startIndex);
-        if (body) bind(body, field(resource, 'name'), body.startIndex);
+    switch (node.type) {
+      case 'local_variable_declaration':
+        bindLocalDeclaration(node, bind);
+        break;
+      case 'lambda_expression':
+        bindParameters(node.childForFieldName('parameters'), node.childForFieldName('body'), bind);
+        break;
+      case 'catch_clause': {
+        const param = node.namedChildren.find((n) => n.type === 'catch_formal_parameter');
+        const body = node.childForFieldName('body');
+        if (param && body) bind(body, field(param, 'name'), body.startIndex);
+        break;
       }
+      case 'enhanced_for_statement': {
+        const body = node.childForFieldName('body');
+        if (body) bind(body, field(node, 'name'), body.startIndex);
+        break;
+      }
+      case 'resource_specification':
+        bindResources(node, bind);
+        break;
     }
   }
   return scopes;
@@ -171,20 +171,20 @@ function referenceIsShadowed(
 }
 
 function literal(node: Node | undefined): string | null {
-  if (!node || node.type !== 'string_literal') return null;
+  if (node?.type !== 'string_literal') return null;
   try {
     // Consume whole escapes so a doubled backslash stays literal.
     const jsonLiteral = node.text.replace(
       /\\(?:([0-3][0-7]{0,2}|[4-7][0-7]?)|.)/g,
       (escape, octal?: string) => {
-        if (escape === "\\'") return "'";
-        if (escape === '\\s') return ' ';
+        if (escape === String.raw`\'`) return "'";
+        if (escape === String.raw`\s`) return ' ';
         if (octal === undefined) return escape;
-        return `\\u${Number.parseInt(octal, 8).toString(16).padStart(4, '0')}`;
+        return String.raw`\u${Number.parseInt(octal, 8).toString(16).padStart(4, '0')}`;
       },
     );
     const value: unknown = JSON.parse(jsonLiteral);
-    return typeof value === 'string' && !/\$\{|\*/.test(value) ? value : null;
+    return typeof value === 'string' && value !== '*' && !value.includes('${') ? value : null;
   } catch {
     return null;
   }
@@ -211,6 +211,15 @@ function annotation(node: Node, file: JavaFile, role: string): Map<string, Node>
   return null;
 }
 
+function selectedService(args: Map<string, Node>, fallback: string): string | null {
+  if (args.has('interfaceClass')) {
+    const value = args.get('interfaceClass');
+    return value?.type === 'class_literal' ? value.text.replace(/\.class$/, '') : null;
+  }
+  if (args.has('interfaceName')) return literal(args.get('interfaceName'));
+  return fallback;
+}
+
 function serviceKey(args: Map<string, Node>, fallback: string): DubboServiceKey | null {
   if (args.has('export') && args.get('export')?.text !== 'true') return null;
   if (args.has('generic') && args.get('generic')?.text !== 'false') return null;
@@ -218,17 +227,155 @@ function serviceKey(args: Map<string, Node>, fallback: string): DubboServiceKey 
   const group = args.has('group') ? literal(args.get('group')) : '';
   const version = args.has('version') ? literal(args.get('version')) : '';
   if (group === null || version === null) return null;
-  let service = fallback;
-  if (args.has('interfaceClass')) {
-    const value = args.get('interfaceClass');
-    if (!value || value.type !== 'class_literal') return null;
-    service = value.text.replace(/\.class$/, '');
-  } else if (args.has('interfaceName')) {
-    const value = literal(args.get('interfaceName'));
-    if (!value) return null;
-    service = value;
-  }
+  const service = selectedService(args, fallback);
   return service && service !== 'void' ? { service, group, version } : null;
+}
+
+function isComment(node: Node): boolean {
+  return node.type === 'block_comment' || node.type === 'line_comment';
+}
+
+function scanImports(root: Node, file: JavaFile): void {
+  for (const node of root.namedChildren) {
+    if (node.type === 'package_declaration') file.packageName = node.namedChildren[0]?.text ?? '';
+    if (node.type !== 'import_declaration' || /\bstatic\b/.test(node.text)) continue;
+    const name = node.namedChildren.find((n) => n.type !== 'asterisk')?.text ?? '';
+    if (node.namedChildren.some((n) => n.type === 'asterisk')) file.wildcards.push(name);
+    else if (name) file.imports.set(name.split('.').at(-1) ?? name, name);
+  }
+}
+
+function scanReference(member: Node, file: JavaFile, type: JavaType): void {
+  if (member.type !== 'field_declaration') return;
+  const args = annotation(member, file, 'consumer');
+  if (!args) return;
+  const key = serviceKey(args, field(member, 'type'));
+  if (!key) return;
+  for (const decl of member.namedChildren.filter((n) => n.type === 'variable_declarator')) {
+    type.references.push({ ...key, field: field(decl, 'name'), fieldType: field(member, 'type') });
+  }
+}
+
+function scanMethod(member: Node, type: JavaType): void {
+  if (member.type !== 'method_declaration') return;
+  const modifiers = member.namedChildren.find((n) => n.type === 'modifiers');
+  if (/\b(?:static|private|protected)\b/.test(modifiers?.text ?? '')) return;
+  const params = (member.childForFieldName('parameters')?.namedChildren ?? []).filter(
+    (n) => n.type !== 'receiver_parameter' && !isComment(n),
+  );
+  // Varargs and generic methods need invocation/type inference; do not guess.
+  if (
+    member.childForFieldName('type_parameters') ||
+    params.some((n) => n.type !== 'formal_parameter')
+  ) {
+    const variadic = params.some((n) => n.type === 'spread_parameter');
+    type.unsupportedMethods.push({
+      name: field(member, 'name'),
+      arity: params.length - (variadic ? 1 : 0),
+      variadic,
+    });
+    return;
+  }
+  type.methods.push({
+    name: field(member, 'name'),
+    line: member.startPosition.row,
+    parameters: params.map(
+      (n) => field(n, 'type') + (n.childForFieldName('dimensions')?.text ?? ''),
+    ),
+  });
+}
+
+function referenceTarget(node: Node | null): { name: string; explicit: boolean } | null {
+  if (node?.type === 'identifier') return { name: node.text, explicit: false };
+  if (node?.type === 'field_access' && field(node, 'object') === 'this')
+    return { name: field(node, 'field'), explicit: true };
+  return null;
+}
+
+function recordAssignment(
+  node: Node,
+  bindings: Map<number, Map<string, number>>,
+  assigned: Set<string>,
+): void {
+  const target = referenceTarget(node.childForFieldName('left'));
+  if (target?.name && (target.explicit || !referenceIsShadowed(node, target.name, bindings)))
+    assigned.add(target.name);
+}
+
+function recordCall(
+  call: Node,
+  member: Node,
+  type: JavaType,
+  bindings: Map<number, Map<string, number>>,
+): void {
+  const target = referenceTarget(call.childForFieldName('object'));
+  if (!target?.name || (!target.explicit && referenceIsShadowed(call, target.name, bindings)))
+    return;
+  type.calls.push({
+    field: target.name,
+    method: field(call, 'name'),
+    arity:
+      call.childForFieldName('arguments')?.namedChildren.filter((n) => !isComment(n)).length ?? 0,
+    caller: field(member, 'name'),
+    line: member.startPosition.row,
+  });
+}
+
+function scanExecutable(member: Node, type: JavaType, assigned: Set<string>): void {
+  // Nested types have their own fields; only this type's executable members participate.
+  if (
+    ![
+      'method_declaration',
+      'constructor_declaration',
+      'field_declaration',
+      'block',
+      'static_initializer',
+    ].includes(member.type)
+  )
+    return;
+  const nodes = descendants(member);
+  const bindings = referenceBindings(member, nodes);
+  for (const node of nodes) {
+    if (node.type === 'assignment_expression') recordAssignment(node, bindings, assigned);
+    // Private helpers are consumers too; provider visibility does not apply here.
+    if (member.type === 'method_declaration' && node.type === 'method_invocation')
+      recordCall(node, member, type, bindings);
+  }
+}
+
+function scanType(node: Node, file: JavaFile): JavaType | null {
+  if (node.type !== 'class_declaration' && node.type !== 'interface_declaration') return null;
+  // Generic service types require substitution and are outside this extractor.
+  if (node.childForFieldName('type_parameters')) return null;
+  const body = node.childForFieldName('body');
+  if (!body) return null;
+  const supers =
+    node.childForFieldName('interfaces')?.namedChildren[0]?.namedChildren.map((n) => n.text) ??
+    node.namedChildren
+      .find((n) => n.type === 'extends_interfaces')
+      ?.namedChildren.map((n) => n.text) ??
+    [];
+  const type: JavaType = {
+    name: field(node, 'name'),
+    line: node.startPosition.row,
+    isInterface: node.type === 'interface_declaration',
+    supers,
+    methods: [],
+    unsupportedMethods: [],
+    references: [],
+    calls: [],
+  };
+  const provider = annotation(node, file, 'provider');
+  if (provider)
+    type.provider = serviceKey(provider, supers.length === 1 ? supers[0] : '') ?? undefined;
+  for (const member of body.namedChildren) {
+    scanReference(member, file, type);
+    scanMethod(member, type);
+  }
+  const assigned = new Set<string>();
+  for (const member of body.namedChildren) scanExecutable(member, type, assigned);
+  type.references = type.references.filter((r) => !assigned.has(r.field));
+  return type;
 }
 
 /** Copy only plain facts out of the tree; the group catalog never retains native nodes. */
@@ -240,128 +387,10 @@ export function scanDubboJava(filePath: string, root: Node): JavaFile {
     wildcards: [],
     types: [],
   };
+  scanImports(root, file);
   for (const node of root.namedChildren) {
-    if (node.type === 'package_declaration') file.packageName = node.namedChildren[0]?.text ?? '';
-    if (node.type !== 'import_declaration' || /\bstatic\b/.test(node.text)) continue;
-    const name = node.namedChildren.find((n) => n.type !== 'asterisk')?.text ?? '';
-    if (node.namedChildren.some((n) => n.type === 'asterisk')) file.wildcards.push(name);
-    else if (name) file.imports.set(name.split('.').at(-1) ?? name, name);
-  }
-  for (const node of root.namedChildren) {
-    if (node.type !== 'class_declaration' && node.type !== 'interface_declaration') continue;
-    // A type parameter can shadow a concrete name (including java.lang.String).
-    // Generic service types require substitution and are outside this extractor.
-    if (node.childForFieldName('type_parameters')) continue;
-    const body = node.childForFieldName('body');
-    if (!body) continue;
-    const name = field(node, 'name');
-    const supers =
-      node.childForFieldName('interfaces')?.namedChildren[0]?.namedChildren.map((n) => n.text) ??
-      node.namedChildren
-        .find((n) => n.type === 'extends_interfaces')
-        ?.namedChildren.map((n) => n.text) ??
-      [];
-    const type: JavaType = {
-      name,
-      line: node.startPosition.row,
-      isInterface: node.type === 'interface_declaration',
-      supers,
-      methods: [],
-      unsupportedMethods: [],
-      references: [],
-      calls: [],
-    };
-    const provider = annotation(node, file, 'provider');
-    if (provider)
-      type.provider = serviceKey(provider, supers.length === 1 ? supers[0] : '') ?? undefined;
-    for (const member of body.namedChildren) {
-      if (member.type === 'field_declaration') {
-        const args = annotation(member, file, 'consumer');
-        if (!args) continue;
-        const key = serviceKey(args, field(member, 'type'));
-        if (!key) continue;
-        for (const decl of member.namedChildren.filter((n) => n.type === 'variable_declarator')) {
-          type.references.push({
-            ...key,
-            field: field(decl, 'name'),
-            fieldType: field(member, 'type'),
-          });
-        }
-      }
-      if (member.type !== 'method_declaration') continue;
-      const modifiers = member.namedChildren.find((n) => n.type === 'modifiers');
-      if (/\b(?:static|private|protected)\b/.test(modifiers?.text ?? '')) continue;
-      const params = (member.childForFieldName('parameters')?.namedChildren ?? []).filter(
-        (n) => n.type !== 'receiver_parameter',
-      );
-      // Varargs and generic methods need invocation/type inference; do not guess.
-      if (
-        member.childForFieldName('type_parameters') ||
-        params.some((n) => n.type !== 'formal_parameter')
-      ) {
-        const variadic = params.some((n) => n.type === 'spread_parameter');
-        type.unsupportedMethods.push({
-          name: field(member, 'name'),
-          arity: params.length - (variadic ? 1 : 0),
-          variadic,
-        });
-        continue;
-      }
-      type.methods.push({
-        name: field(member, 'name'),
-        line: member.startPosition.row,
-        parameters: params.map(
-          (n) => field(n, 'type') + (n.childForFieldName('dimensions')?.text ?? ''),
-        ),
-      });
-    }
-    const assigned = new Set<string>();
-    for (const member of body.namedChildren) {
-      // Nested types have their own fields. Only inspect this type's executable members.
-      if (
-        ![
-          'method_declaration',
-          'constructor_declaration',
-          'field_declaration',
-          'block',
-          'static_initializer',
-        ].includes(member.type)
-      )
-        continue;
-      const nodes = descendants(member);
-      const bindings = referenceBindings(member, nodes);
-      for (const assignment of nodes.filter((n) => n.type === 'assignment_expression')) {
-        const left = assignment.childForFieldName('left');
-        const explicit = left?.type === 'field_access' && field(left, 'object') === 'this';
-        const name =
-          explicit && left ? field(left, 'field') : left?.type === 'identifier' ? left.text : '';
-        if (name && (explicit || !referenceIsShadowed(assignment, name, bindings)))
-          assigned.add(name);
-      }
-      // Calls in private helpers are consumers too; provider visibility does not apply here.
-      if (member.type !== 'method_declaration') continue;
-      for (const call of nodes.filter((n) => n.type === 'method_invocation')) {
-        const object = call.childForFieldName('object');
-        const explicit = object?.type === 'field_access' && field(object, 'object') === 'this';
-        const receiver =
-          explicit && object
-            ? field(object, 'field')
-            : object?.type === 'identifier'
-              ? object.text
-              : '';
-        if (!receiver || (!explicit && referenceIsShadowed(call, receiver, bindings))) continue;
-        type.calls.push({
-          field: receiver,
-          method: field(call, 'name'),
-          arity: call.childForFieldName('arguments')?.namedChildCount ?? 0,
-          caller: field(member, 'name'),
-          line: member.startPosition.row,
-        });
-      }
-    }
-    // A reassigned proxy is no longer proven to refer to the annotated remote service.
-    type.references = type.references.filter((r) => !assigned.has(r.field));
-    file.types.push(type);
+    const type = scanType(node, file);
+    if (type) file.types.push(type);
   }
   return file;
 }
@@ -372,8 +401,14 @@ export function resolveJavaType(
   file: JavaFile,
   knownTypes: Set<string>,
 ): string | null {
-  const erased = raw.replace(/<.*>/g, '').replace(/\s/g, '');
-  const base = erased.replace(/(?:\[\])+$/, '');
+  const opening = raw.indexOf('<');
+  const closing = raw.lastIndexOf('>');
+  const withoutArguments =
+    opening >= 0 && closing > opening ? raw.slice(0, opening) + raw.slice(closing + 1) : raw;
+  const erased = withoutArguments.replace(/\s/g, '');
+  let end = erased.length;
+  while (erased.endsWith('[]', end)) end -= 2;
+  const base = erased.slice(0, end);
   const suffix = erased.slice(base.length);
   if (!base || !/^[\w.$]+$/.test(base)) return null;
   if (PRIMITIVE.test(base) || base.includes('.')) return base + suffix;
@@ -381,7 +416,7 @@ export function resolveJavaType(
   if (imported) return imported + suffix;
   const local = file.packageName ? `${file.packageName}.${base}` : base;
   if (knownTypes.has(local)) return local + suffix;
-  if (JAVA_LANG.has(base)) return `java.lang.${base}${suffix}`;
+  if (platformPackageHasType('java.lang', base) === true) return `java.lang.${base}${suffix}`;
   const candidates = file.wildcards.map((p) => `${p}.${base}`).filter((n) => knownTypes.has(n));
   if (candidates.length === 1) return candidates[0] + suffix;
   // Unknown wildcard imports/type variables are not evidence for a concrete type.
@@ -397,104 +432,125 @@ export function dubboContractId(
   return `dubbo::${JSON.stringify([key.service, key.group, key.version, method, parameters])}`;
 }
 
-export function buildDubboSites(files: JavaFile[]): Map<JavaFile, DubboSite[]> {
-  const known = new Set(
-    files.flatMap((f) =>
-      f.types.map((t) => (f.packageName ? `${f.packageName}.${t.name}` : t.name)),
-    ),
-  );
-  const interfaces = new Map<
-    string,
-    { file: JavaFile; type: JavaType; methods: JavaMethod[]; unsupported: UnsupportedMethod[] }[]
-  >();
-  const output = new Map(files.map((f) => [f, [] as DubboSite[]]));
-  for (const file of files)
+interface InterfaceEntry {
+  file: JavaFile;
+  type: JavaType;
+  methods: JavaMethod[];
+  unsupported: UnsupportedMethod[];
+}
+type InterfaceCatalog = Map<string, InterfaceEntry[]>;
+type SiteSink = (
+  key: DubboServiceKey,
+  method: JavaMethod | null,
+  role: 'provider' | 'consumer',
+  name: string,
+  line: number,
+) => void;
+
+function collectInterfaceMethods(
+  file: JavaFile,
+  type: JavaType,
+  known: Set<string>,
+): InterfaceEntry {
+  const unsupported = [...type.unsupportedMethods];
+  const methods = type.methods.flatMap((method) => {
+    const parameters = method.parameters.map((p) => resolveJavaType(p, file, known));
+    if (parameters.includes(null)) {
+      unsupported.push({ name: method.name, arity: method.parameters.length, variadic: false });
+      return [];
+    }
+    return [{ ...method, parameters: parameters as string[] }];
+  });
+  return { file, type, methods, unsupported };
+}
+
+function interfaceCatalog(files: JavaFile[], known: Set<string>): InterfaceCatalog {
+  const interfaces: InterfaceCatalog = new Map();
+  for (const file of files) {
     for (const type of file.types) {
       if (!type.isInterface || type.supers.length) continue;
       const service = file.packageName ? `${file.packageName}.${type.name}` : type.name;
-      const unsupported = [...type.unsupportedMethods];
-      const methods = type.methods.flatMap((m) => {
-        const params = m.parameters.map((p) => resolveJavaType(p, file, known));
-        if (params.some((p) => p === null)) {
-          unsupported.push({ name: m.name, arity: m.parameters.length, variadic: false });
-          return [];
-        }
-        return [{ ...m, parameters: params as string[] }];
-      });
       const entries = interfaces.get(service) ?? [];
-      entries.push({ file, type, methods, unsupported });
+      entries.push(collectInterfaceMethods(file, type, known));
       interfaces.set(service, entries);
     }
-  const used = new Map<string, DubboServiceKey>();
-  for (const file of files)
-    for (const type of file.types) {
-      const add = (
-        key: DubboServiceKey,
-        method: JavaMethod | null,
-        role: 'provider' | 'consumer',
-        name: string,
-        line: number,
-      ) => {
-        output.get(file)?.push({
-          ...key,
-          filePath: file.filePath,
-          role,
-          name,
-          line,
-          method: method?.name ?? '',
-          parameters: method?.parameters ?? [],
-        });
-        used.set(dubboContractId(key), key);
-      };
-      const bind = (key: DubboServiceKey) => {
-        const service = resolveJavaType(key.service, file, known);
-        if (!service) return null;
-        const declarations = interfaces.get(service);
-        // Duplicate interface definitions across members are ambiguous, even with identical simple names.
-        return declarations?.length === 1
-          ? { key: { ...key, service }, declaration: declarations[0] }
-          : null;
-      };
-      if (type.provider) {
-        const binding = bind(type.provider);
-        if (
-          binding &&
-          type.supers.some((s) => resolveJavaType(s, file, known) === binding.key.service)
-        ) {
-          for (const method of type.methods) {
-            const params = method.parameters.map((p) => resolveJavaType(p, file, known));
-            if (params.some((p) => p === null)) continue;
-            const declared = binding.declaration.methods.find(
-              (m) =>
-                m.name === method.name && JSON.stringify(m.parameters) === JSON.stringify(params),
-            );
-            if (declared) add(binding.key, declared, 'provider', method.name, method.line);
-          }
-          add(binding.key, null, 'provider', type.name, type.line);
-        }
-      }
-      for (const reference of type.references) {
-        const binding = bind(reference);
-        if (!binding) continue;
-        if (resolveJavaType(reference.fieldType, file, known) !== binding.key.service) continue;
-        for (const call of type.calls.filter((c) => c.field === reference.field)) {
-          const candidates = binding.declaration.methods.filter(
-            (m) => m.name === call.method && m.parameters.length === call.arity,
-          );
-          const ambiguous = binding.declaration.unsupported.some(
-            (m) =>
-              m.name === call.method &&
-              (m.variadic ? call.arity >= m.arity : call.arity === m.arity),
-          );
-          if (candidates.length !== 1 || ambiguous) continue;
-          add(binding.key, candidates[0], 'consumer', call.caller, call.line);
-          add(binding.key, null, 'consumer', call.caller, call.line);
-        }
-      }
+  }
+  return interfaces;
+}
+
+function bindService(
+  key: DubboServiceKey,
+  file: JavaFile,
+  known: Set<string>,
+  interfaces: InterfaceCatalog,
+) {
+  const service = resolveJavaType(key.service, file, known);
+  if (!service) return null;
+  const declarations = interfaces.get(service);
+  // Even identical simple names cannot disambiguate duplicate definitions across members.
+  return declarations?.length === 1
+    ? { key: { ...key, service }, declaration: declarations[0] }
+    : null;
+}
+
+function providerSites(
+  file: JavaFile,
+  type: JavaType,
+  known: Set<string>,
+  interfaces: InterfaceCatalog,
+  add: SiteSink,
+): void {
+  if (!type.provider) return;
+  const binding = bindService(type.provider, file, known, interfaces);
+  if (!binding || !type.supers.some((s) => resolveJavaType(s, file, known) === binding.key.service))
+    return;
+  for (const method of type.methods) {
+    const parameters = method.parameters.map((p) => resolveJavaType(p, file, known));
+    if (parameters.includes(null)) continue;
+    const declared = binding.declaration.methods.find(
+      (m) => m.name === method.name && JSON.stringify(m.parameters) === JSON.stringify(parameters),
+    );
+    if (declared) add(binding.key, declared, 'provider', method.name, method.line);
+  }
+  add(binding.key, null, 'provider', type.name, type.line);
+}
+
+function calledMethod(declaration: InterfaceEntry, name: string, arity: number): JavaMethod | null {
+  const candidates = declaration.methods.filter(
+    (m) => m.name === name && m.parameters.length === arity,
+  );
+  const ambiguous = declaration.unsupported.some(
+    (m) => m.name === name && (m.variadic ? arity >= m.arity : arity === m.arity),
+  );
+  return candidates.length === 1 && !ambiguous ? candidates[0] : null;
+}
+
+function consumerSites(
+  file: JavaFile,
+  type: JavaType,
+  known: Set<string>,
+  interfaces: InterfaceCatalog,
+  add: SiteSink,
+): void {
+  for (const reference of type.references) {
+    const binding = bindService(reference, file, known, interfaces);
+    if (!binding || resolveJavaType(reference.fieldType, file, known) !== binding.key.service)
+      continue;
+    for (const call of type.calls.filter((c) => c.field === reference.field)) {
+      const method = calledMethod(binding.declaration, call.method, call.arity);
+      if (!method) continue;
+      add(binding.key, method, 'consumer', call.caller, call.line);
+      add(binding.key, null, 'consumer', call.caller, call.line);
     }
-  // A contract-only repository participates using its actual Interface/Method UIDs.
-  // Only interfaces referenced by a proven Dubbo annotation receive contracts.
-  for (const key of used.values()) {
+  }
+}
+
+function interfaceSites(
+  used: Iterable<DubboServiceKey>,
+  interfaces: InterfaceCatalog,
+  output: Map<JavaFile, DubboSite[]>,
+): void {
+  for (const key of used) {
     const declaration = interfaces.get(key.service)?.[0];
     if (!declaration) continue;
     const sites = output.get(declaration.file);
@@ -519,5 +575,36 @@ export function buildDubboSites(files: JavaFile[]): Map<JavaFile, DubboSite[]> {
       parameters: [],
     });
   }
+}
+
+export function buildDubboSites(files: JavaFile[]): Map<JavaFile, DubboSite[]> {
+  const known = new Set(
+    files.flatMap((f) =>
+      f.types.map((t) => (f.packageName ? `${f.packageName}.${t.name}` : t.name)),
+    ),
+  );
+  const interfaces = interfaceCatalog(files, known);
+  const output = new Map(files.map((f) => [f, [] as DubboSite[]]));
+  const used = new Map<string, DubboServiceKey>();
+  for (const file of files) {
+    for (const type of file.types) {
+      const add: SiteSink = (key, method, role, name, line) => {
+        output.get(file)?.push({
+          ...key,
+          filePath: file.filePath,
+          role,
+          name,
+          line,
+          method: method?.name ?? '',
+          parameters: method?.parameters ?? [],
+        });
+        used.set(dubboContractId(key), key);
+      };
+      providerSites(file, type, known, interfaces, add);
+      consumerSites(file, type, known, interfaces, add);
+    }
+  }
+  // Contract-only repositories participate through their actual interface/method symbols.
+  interfaceSites(used.values(), interfaces, output);
   return output;
 }

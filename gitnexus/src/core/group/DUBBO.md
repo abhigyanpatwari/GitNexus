@@ -81,7 +81,8 @@ method/bean injection, XML configuration, generic `$invoke` calls, remote
 interfaces available only as JARs, or runtime-selected group/version values.
 Reassigned proxy fields are skipped conservatively. Parameter and local-variable
 shadowing is checked in the lexical scope of each call. Runtime
-placeholders and wildcard service selectors are also skipped.
+placeholders and whole-value `*` service selectors are also skipped. Embedded
+asterisks in concrete group/version values are retained, as in `team*blue`.
 
 Source scans honor the repository ignore rules and file-size limit, reject
 symlink escapes, and release native parser trees between batches. Group discovery

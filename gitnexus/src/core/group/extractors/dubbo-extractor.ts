@@ -1,4 +1,6 @@
 import path from 'node:path';
+import { forEachSequential } from '../../../lib/for-each-sequential.js';
+import { compareCodeUnits } from '../../../lib/utils.js';
 import { glob } from 'glob';
 import Parser from 'tree-sitter';
 import { logger } from '../../logger.js';
@@ -48,31 +50,22 @@ export class DubboExtractor implements ContractExtractor {
     const parser = new Parser();
     parser.setLanguage(DUBBO_LANGUAGE);
     const releaseTrees = createTreeReleaser();
-    for (const repoPath of [...new Set(await this.repoPaths())].sort()) {
-      const ignore = await createIgnoreFilter(repoPath);
-      const files = await glob(DUBBO_SCAN_GLOB, {
-        cwd: repoPath,
-        ignore,
-        nodir: true,
-        follow: false,
-      });
-      for (const rel of files.sort()) {
-        const source = await readSafeBounded(repoPath, rel, getMaxFileSizeBytes());
-        if (source === null) continue;
-        await releaseTrees();
-        let tree: Parser.Tree;
-        const file = path.join(repoPath, rel);
-        try {
-          tree = parseSourceSafe(parser, source, undefined, undefined, file);
-        } catch (err) {
-          if (!(err instanceof ParseTimeoutError)) throw err;
-          logger.warn({ file, err }, 'Dubbo source scan skipped file after parse timeout');
-          continue;
-        }
-        if (tree.rootNode.hasError) continue;
-        sources.set(scanSource(rel.replace(/\\/g, '/'), tree.rootNode), path.resolve(repoPath));
-      }
-    }
+    await forEachSequential(
+      [...new Set(await this.repoPaths())].sort(compareCodeUnits),
+      async (repoPath) => {
+        const ignore = await createIgnoreFilter(repoPath);
+        const files = await glob(DUBBO_SCAN_GLOB, {
+          cwd: repoPath,
+          ignore,
+          nodir: true,
+          follow: false,
+        });
+        await forEachSequential(files.sort(compareCodeUnits), async (rel) => {
+          const file = await this.scanFile(repoPath, rel, parser, releaseTrees);
+          if (file) sources.set(file, path.resolve(repoPath));
+        });
+      },
+    );
     const sitesByRepo = new Map<string, DubboSite[]>();
     for (const [file, sites] of buildSites([...sources.keys()])) {
       const repoPath = sources.get(file);
@@ -82,6 +75,27 @@ export class DubboExtractor implements ContractExtractor {
       sitesByRepo.set(repoPath, list);
     }
     return sitesByRepo;
+  }
+
+  private async scanFile(
+    repoPath: string,
+    rel: string,
+    parser: Parser,
+    releaseTrees: ReturnType<typeof createTreeReleaser>,
+  ): Promise<SourceFile | null> {
+    const source = await readSafeBounded(repoPath, rel, getMaxFileSizeBytes());
+    if (source === null) return null;
+    await releaseTrees();
+    const file = path.join(repoPath, rel);
+    let tree: Parser.Tree;
+    try {
+      tree = parseSourceSafe(parser, source, undefined, undefined, file);
+    } catch (err) {
+      if (!(err instanceof ParseTimeoutError)) throw err;
+      logger.warn({ file, err }, 'Dubbo source scan skipped file after parse timeout');
+      return null;
+    }
+    return tree.rootNode.hasError ? null : scanSource(rel.replaceAll('\\', '/'), tree.rootNode);
   }
 
   async extract(
@@ -94,7 +108,7 @@ export class DubboExtractor implements ContractExtractor {
     const sites = (await this.sites).get(path.resolve(repoPath)) ?? [];
     const symbols = new Map<string, string | null>();
     const contracts = new Map<string, ExtractedContract>();
-    for (const site of sites) {
+    await forEachSequential(sites, async (site) => {
       const coordinate = JSON.stringify([site.filePath, site.name, site.line]);
       if (!symbols.has(coordinate)) {
         const rows = await execute(DUBBO_SYMBOL_QUERY, {
@@ -108,7 +122,7 @@ export class DubboExtractor implements ContractExtractor {
         );
       }
       const symbolUid = symbols.get(coordinate);
-      if (!symbolUid) continue;
+      if (!symbolUid) return;
       const contractId = dubboContractId(site, site.method, site.parameters);
       const contract: ExtractedContract = {
         contractId,
@@ -129,7 +143,7 @@ export class DubboExtractor implements ContractExtractor {
         },
       };
       contracts.set(`${contractId}|${site.role}|${symbolUid}`, contract);
-    }
+    });
     return [...contracts.values()];
   }
 }
