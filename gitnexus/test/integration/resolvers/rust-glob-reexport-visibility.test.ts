@@ -1,9 +1,11 @@
 /**
- * Rust glob imports, re-exports and visibility, checked against rustc (#4391).
+ * Regression tests for Rust glob imports, re-exports, visibility and macro
+ * scopes (#4391), on inline fixtures checked against rustc 1.100.1 locally.
  *
- * Each fixture is a Cargo project built and run with rustc 1.100: its `main`
- * prints which item every call reaches, and the rows below assert the CALLS
- * and IMPORTS edges GitNexus persists for that same source, at both ends.
+ * Each fixture is a Cargo project that was built and run with rustc: its `main`
+ * prints which item every call reaches, and the rows below assert the CALLS,
+ * USES and IMPORTS edges GitNexus persists for that same source, at both ends.
+ * Nothing here invokes rustc or cargo.
  * A NEGATIVE fixture does not compile; its comment names rustc's error. Calls
  * inside `println!`/`format!` are token trees GitNexus does not parse, so every
  * asserted call sits outside a macro.
