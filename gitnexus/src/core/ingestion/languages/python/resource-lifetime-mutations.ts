@@ -46,23 +46,28 @@ function value(node: SyntaxNode | null, nextNames: ReadonlySet<string> = nextBui
     if (object?.type === 'identifier' && member)
       return { kind: 'name', name: object.text, range: span(object), member: member.text };
   }
-  if (node?.type === 'call') {
-    const callee = value(node.childForFieldName('function'));
-    const args = node.childForFieldName('arguments');
-    if (
-      callee.kind === 'name' &&
-      (callee.member ? nextBuiltin.has(callee.member) : nextNames.has(callee.name)) &&
-      args?.namedChildCount === 1
-    ) {
-      const iterator = args.firstNamedChild;
-      if (iterator?.type === 'identifier')
-        return { kind: 'next', callee, iterator: value(iterator) };
-      if (iterator?.type === 'call')
-        return { kind: 'next', callee, iterator: { kind: 'call', range: span(iterator) } };
-    }
-    return { kind: 'call', range: span(node) };
-  }
+  if (node?.type === 'call') return callValue(node, nextNames);
   return { kind: 'unknown' };
+}
+
+/** The iterator of a `next(...)` call, when it names a value or a call. */
+function nextIterator(iterator: SyntaxNode | null): Value | undefined {
+  if (iterator?.type === 'identifier') return value(iterator);
+  if (iterator?.type === 'call') return { kind: 'call', range: span(iterator) };
+  return undefined;
+}
+
+/** A call, or a `next(...)` call when its callee may denote the builtin. */
+function callValue(node: SyntaxNode, nextNames: ReadonlySet<string>): Value {
+  const callee = value(node.childForFieldName('function'));
+  const args = node.childForFieldName('arguments');
+  const mayBeNext =
+    callee.kind === 'name' &&
+    (callee.member ? nextBuiltin.has(callee.member) : nextNames.has(callee.name));
+  const iterator =
+    mayBeNext && args?.namedChildCount === 1 ? nextIterator(args.firstNamedChild) : undefined;
+  if (callee.kind === 'name' && iterator) return { kind: 'next', callee, iterator };
+  return { kind: 'call', range: span(node) };
 }
 
 /** The bound name and its value: `x = v` or the walrus `(x := v)`. */
