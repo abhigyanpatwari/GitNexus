@@ -1,6 +1,7 @@
 import { afterEach, describe, expect, it, vi } from 'vitest';
 import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
+import net from 'node:net';
 import os from 'node:os';
 import path from 'node:path';
 import { SupportedLanguages } from 'gitnexus-shared';
@@ -165,39 +166,73 @@ describe('shebang language classification (#2707)', () => {
 });
 
 describe('readFileHead', () => {
+  const tempDir = () => fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-head-'));
+
+  it('checks the type on the opened handle, never on the path first', async () => {
+    const dir = await tempDir();
+    const script = path.join(dir, 'deploy');
+    await fs.writeFile(script, '#!/usr/bin/env python3\n');
+    const stat = vi.spyOn(fs, 'stat');
+    try {
+      expect(await readFileHead(script)).toBe('#!/usr/bin/env python3\n');
+      expect(stat).not.toHaveBeenCalled();
+    } finally {
+      stat.mockRestore();
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
   it.skipIf(process.platform === 'win32')(
-    'does not open a device reached through a symlink',
+    'reads nothing from a device reached through a symlink',
     async () => {
-      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-head-'));
+      const dir = await tempDir();
       const link = path.join(dir, 'deploy');
-      await fs.symlink('/dev/null', link);
-      const open = vi.spyOn(fs, 'open');
+      await fs.symlink('/dev/zero', link);
       try {
         expect(await readFileHead(link)).toBe('');
-        expect(open).not.toHaveBeenCalled();
       } finally {
-        open.mockRestore();
         await fs.rm(dir, { recursive: true, force: true });
       }
     },
   );
   it.skipIf(process.platform === 'win32')(
-    'does not block on a FIFO even when a path check calls it a file',
+    'does not block on a FIFO',
     async () => {
-      const dir = await fs.mkdtemp(path.join(os.tmpdir(), 'gitnexus-head-'));
-      const fifo = path.join(dir, 'deploy');
-      execFileSync('mkfifo', [fifo]);
-      // Simulates a FIFO swapped in after a path-based check.
-      const stat = vi
-        .spyOn(fs, 'stat')
-        .mockResolvedValue({ isFile: () => true } as Awaited<ReturnType<typeof fs.stat>>);
+      const dir = await tempDir();
+      execFileSync('mkfifo', [path.join(dir, 'deploy')]);
       try {
-        expect(await readFileHead(fifo)).toBe('');
+        expect(await readFileHead(path.join(dir, 'deploy'))).toBe('');
       } finally {
-        stat.mockRestore();
         await fs.rm(dir, { recursive: true, force: true });
       }
     },
     5_000,
+  );
+  it.skipIf(process.platform === 'win32')('reads nothing from a socket', async () => {
+    const dir = await tempDir();
+    const socket = path.join(dir, 'deploy');
+    const server = net.createServer();
+    await new Promise<void>((resolve) => server.listen(socket, resolve));
+    try {
+      expect(await readFileHead(socket)).toBe('');
+    } finally {
+      await new Promise((resolve) => server.close(resolve));
+      await fs.rm(dir, { recursive: true, force: true });
+    }
+  });
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'leaves out a FIFO it cannot open, and throws for a file it cannot open',
+    async () => {
+      const dir = await tempDir();
+      const fifo = path.join(dir, 'pipe');
+      const file = path.join(dir, 'deploy');
+      execFileSync('mkfifo', ['-m', '000', fifo]);
+      await fs.writeFile(file, '#!/usr/bin/env python3\n', { mode: 0o000 });
+      try {
+        expect(await readFileHead(fifo)).toBe('');
+        await expect(readFileHead(file)).rejects.toMatchObject({ code: 'EACCES' });
+      } finally {
+        await fs.rm(dir, { recursive: true, force: true });
+      }
+    },
   );
 });

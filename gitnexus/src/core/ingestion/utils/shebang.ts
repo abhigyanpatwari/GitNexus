@@ -18,33 +18,34 @@ export function isExtensionlessPath(filePath: string): boolean {
 /** A shebang is read from at most this many leading bytes. */
 export const SHEBANG_HEAD_BYTES = 256;
 
+/** Open errors that mean "no regular file here": vanished, a non-directory or
+ * looping path component, a directory (Windows), or a socket (ENXIO). */
+const NOT_A_FILE = new Set(['ENOENT', 'ENOTDIR', 'ELOOP', 'EISDIR', 'ENXIO']);
+
+/** An entry that cannot be opened is still left out when it is not a file. */
+async function notAFile(absolutePath: string): Promise<boolean> {
+  const stat = await fs.stat(absolutePath).catch(() => undefined);
+  return stat !== undefined && !stat.isFile();
+}
+
 /**
  * The first SHEBANG_HEAD_BYTES of a file, or '' when the path is not a regular
  * file (directory, FIFO, socket, device, broken or looping symlink) or has
- * vanished. A path that cannot be checked or opened, such as one with no read
- * access, throws.
+ * vanished. A file that cannot be opened, such as one with no read access, throws.
  */
 export async function readFileHead(absolutePath: string): Promise<string> {
-  // Directories, FIFOs, sockets and devices are rejected without being opened:
-  // opening a device can have side effects, and opening a FIFO blocks.
-  const stat = await fs.stat(absolutePath).catch((error: NodeJS.ErrnoException) => {
-    if (error.code === 'ENOENT' || error.code === 'ENOTDIR' || error.code === 'ELOOP') {
-      return undefined;
-    }
-    throw error;
-  });
-  if (!stat?.isFile()) return '';
   let handle: FileHandle;
   try {
-    // The path can still be swapped after that check, so open without blocking
-    // or adopting a terminal, and confirm the type on the handle itself.
+    // Open once and check the type on the handle, so the check and the read see
+    // the same file. O_NONBLOCK keeps a FIFO from blocking the open; O_NOCTTY
+    // keeps a terminal from becoming the controlling one.
     handle = await fs.open(
       absolutePath,
       constants.O_RDONLY | (constants.O_NONBLOCK ?? 0) | (constants.O_NOCTTY ?? 0),
     );
   } catch (error) {
     const code = (error as NodeJS.ErrnoException).code;
-    if (code === 'ENOENT' || code === 'ENOTDIR' || code === 'ELOOP' || code === 'EISDIR') return '';
+    if ((code && NOT_A_FILE.has(code)) || (await notAFile(absolutePath))) return '';
     throw error;
   }
   try {
