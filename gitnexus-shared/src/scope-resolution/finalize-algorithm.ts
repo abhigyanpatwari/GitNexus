@@ -202,6 +202,7 @@ export interface FinalizeHooks {
   readonly wildcardCollisionNamespaces?: (
     def: SymbolDefinition,
     importingFile: string,
+    importingScope?: ScopeId,
   ) => readonly string[];
 
   /**
@@ -567,10 +568,12 @@ export function finalize(input: FinalizeInput, hooks: FinalizeHooks): FinalizeOu
           if (draft.finalized !== null) continue;
           const finalized = tryFinalize(
             draft,
+            filePath,
             byFilePath,
             getReexportClosures,
             topLevelOnly,
             moduleExports,
+            hooks.wildcardCollisionNamespaces,
           );
           if (finalized !== null) {
             draft.finalized = finalized;
@@ -663,6 +666,7 @@ export function finalize(input: FinalizeInput, hooks: FinalizeHooks): FinalizeOu
           getReexportClosures,
           itemsNamed,
           file.filePath,
+          d.fromScope,
         );
         for (const e of expanded) {
           if (
@@ -686,6 +690,7 @@ export function finalize(input: FinalizeInput, hooks: FinalizeHooks): FinalizeOu
           hooks.wildcardCollisionNamespaces,
           itemsNamed,
           file.filePath,
+          d.fromScope,
         )) {
           finalized.push(e);
           entries?.push(e);
@@ -697,7 +702,13 @@ export function finalize(input: FinalizeInput, hooks: FinalizeHooks): FinalizeOu
     for (const [scopeId, edges] of finalizedByScope) {
       const frozen = Object.freeze(
         hooks.wildcardCollisionIsAmbiguous === true
-          ? dropCollidingWildcardNames(edges, expandedFrom, namespacesOfEdge, file.filePath)
+          ? dropCollidingWildcardNames(
+              edges,
+              expandedFrom,
+              namespacesOfEdge,
+              file.filePath,
+              scopeId,
+            )
           : edges,
       );
       linkedByScope.set(scopeId, frozen);
@@ -1188,10 +1199,12 @@ function finalizePublishedImport(
 
 function tryFinalize(
   draft: ImportEdgeDraft,
+  importingFile: string,
   byFilePath: Map<string, FinalizeFile>,
   getReexportClosures: (targetFile: string) => ReadonlyMap<string, FileReexportClosure>,
   topLevelOnly: boolean,
   moduleExports: ExclusiveModuleExports | undefined,
+  namespacesOf: FinalizeHooks['wildcardCollisionNamespaces'],
 ): ImportEdge | null {
   const targetFile = draft.targetFile;
   if (targetFile === null) return draft.base; // already terminal
@@ -1269,14 +1282,18 @@ function tryFinalize(
     // re-export inside the target's SCC surfaces it in a later iteration.
     return null;
   }
+  const visible = [followed, ...(followed.alsoDefs ?? [])].find((candidate) =>
+    isClosureDefVisible(candidate, namespacesOf, importingFile, draft.fromScope),
+  );
+  if (visible === undefined) return null;
 
   // Capped here too, not just inside the closure: this is the last hop, the
   // one the emitted edge carries.
-  const viaFiles = extendVia(targetFile, followed.via);
+  const viaFiles = extendVia(targetFile, visible.via);
   const transitiveVia =
     draft.source.kind === 'reexport' || viaFiles.length > 1 ? viaFiles : undefined;
 
-  return resolvedDefinitionEdge(draft, targetModule, followed.def, transitiveVia);
+  return resolvedDefinitionEdge(draft, targetModule, visible.def, transitiveVia);
 }
 
 /**
@@ -1294,6 +1311,7 @@ function namespaceCompanionEdges(
   namespacesOf: FinalizeHooks['wildcardCollisionNamespaces'],
   itemsNamed: ItemsNamed | undefined,
   importingFile: string,
+  importingScope: ScopeId,
 ): readonly ImportEdge[] {
   if (namespacesOf === undefined) return [];
   const targetFile = draft.targetFile;
@@ -1311,7 +1329,7 @@ function namespaceCompanionEdges(
   );
   const bound = candidates.find((candidate) => candidate.def.nodeId === edge.targetDefId);
   if (bound === undefined) return [];
-  const entry = namespaceEntry(candidates, namespacesOf, importingFile, bound);
+  const entry = namespaceEntry(candidates, namespacesOf, importingFile, importingScope, bound);
   return (entry?.alsoDefs ?? []).map((also) => {
     const companion = { ...edge, targetDefId: also.def.nodeId };
     // The target's own item is reached without a re-export hop.
@@ -1368,7 +1386,12 @@ function resolvedDefinitionEdge(
  *
  * Built once per finalize pass. Lookups are O(1).
  */
-type ClosureDef = { readonly def: SymbolDefinition; readonly via: readonly string[] };
+type ClosureRestriction = { readonly filePath: string; readonly visibility: string };
+type ClosureDef = {
+  readonly def: SymbolDefinition;
+  readonly via: readonly string[];
+  readonly restrictedFrom?: ClosureRestriction;
+};
 /** `FinalizeHooks.moduleItemsNamed` over this pass's workspace. */
 type ItemsNamed = (moduleScope: ScopeId, name: string) => readonly SymbolDefinition[];
 /** The `via` of a module's own declaration: reached without a re-export hop. */
@@ -1823,7 +1846,7 @@ function collectAmbiguousWildcards(
   const keysOf = (def: SymbolDefinition, name: string): readonly string[] =>
     namespacesOf === undefined
       ? [name]
-      : namespacesOf(def, file.filePath).map((ns) => `${name}\0${ns}`);
+      : namespacesOf(def, file.filePath, file.moduleScope).map((ns) => `${name}\0${ns}`);
   for (const draft of drafts) {
     if (draft.source.kind !== 'wildcard' || draft.source.reexportsName === false) continue;
     const targetFile = draft.targetFile;
@@ -1932,6 +1955,7 @@ function populateFileClosure(
   // both loops below: suppressing only the named one would let a later
   // `import *` refill the name and reinstate an arbitrary winner.
   const ambiguous = ambiguousByFile.get(filePath) ?? EMPTY_NAME_SET;
+  const fileScope = byFilePath.get(filePath)?.moduleScope;
   // First-wins per name; with namespaces, a later def in namespaces the name
   // does not hold yet stands beside the winner instead of being dropped, and a
   // def this file cannot see is not republished.
@@ -1939,11 +1963,11 @@ function populateFileClosure(
   const place = (name: string, defs: readonly ClosureDef[]): void => {
     let entry = myClosure.get(name);
     for (const candidate of defs) {
-      if (!closureAdmits(candidate.def, name, ambiguous, namespacesOf, filePath)) continue;
+      if (!closureAdmits(candidate, name, ambiguous, namespacesOf, filePath, fileScope)) continue;
       const next =
         entry === undefined
           ? candidate
-          : withNamespaceCompanion(entry, candidate, namespacesOf, filePath);
+          : withNamespaceCompanion(entry, candidate, namespacesOf, filePath, fileScope);
       if (next === entry) continue;
       entry = next;
       grew = true;
@@ -2028,6 +2052,10 @@ function populateFileClosure(
               workspace,
             ),
           );
+    const draftRestriction: ClosureRestriction | undefined =
+      draft.source.kind === 'wildcard' && draft.source.restrictedVisibility !== undefined
+        ? { filePath, visibility: draft.source.restrictedVisibility }
+        : undefined;
     for (const [name, def] of localExports) {
       if (allowedNames !== undefined && !allowedNames.has(name)) continue;
       if (excludedNames?.has(name) === true) continue;
@@ -2035,7 +2063,11 @@ function populateFileClosure(
       const own = itemsNamed === undefined ? [def] : itemsNamed(targetModule.moduleScope, name);
       place(
         name,
-        own.map((item) => ({ def: item, via: Object.freeze([targetFile]) })),
+        own.map((item) => ({
+          def: item,
+          via: Object.freeze([targetFile]),
+          ...(draftRestriction === undefined ? {} : { restrictedFrom: draftRestriction }),
+        })),
       );
     }
     if (targetClosure !== undefined) {
@@ -2043,7 +2075,7 @@ function populateFileClosure(
         if (allowedNames !== undefined && !allowedNames.has(name)) continue;
         if (excludedNames?.has(name) === true) continue;
         if (ambiguous.has(name) || taken(name)) continue;
-        place(name, inheritedDefs(targetFile, entry));
+        place(name, inheritedDefs(targetFile, entry, draftRestriction));
       }
     }
   }
@@ -2051,33 +2083,73 @@ function populateFileClosure(
   return grew;
 }
 
+function effectiveNamespaces(
+  candidate: ClosureDef,
+  namespacesOf: NonNullable<FinalizeHooks['wildcardCollisionNamespaces']>,
+  viewerFile: string,
+  viewerScope?: ScopeId,
+): readonly string[] {
+  const own = namespacesOf(candidate.def, viewerFile, viewerScope);
+  if (own.length === 0 || candidate.restrictedFrom === undefined) return own;
+  const via = namespacesOf(
+    {
+      ...candidate.def,
+      filePath: candidate.restrictedFrom.filePath,
+      restrictedVisibility: candidate.restrictedFrom.visibility,
+      namespacePrefix: undefined,
+    },
+    viewerFile,
+    viewerScope,
+  );
+  return via.length === 0 ? [] : own;
+}
+
+function isClosureDefVisible(
+  candidate: ClosureDef,
+  namespacesOf: FinalizeHooks['wildcardCollisionNamespaces'],
+  viewerFile: string,
+  viewerScope?: ScopeId,
+): boolean {
+  return (
+    namespacesOf === undefined ||
+    effectiveNamespaces(candidate, namespacesOf, viewerFile, viewerScope).length > 0
+  );
+}
+
 /**
- * May `filePath`'s closure carry `def` under `name`? Not a def the file cannot
- * see, nor one in a namespace two of its wildcards collide on there
- * (`name\0namespace` in `ambiguous`); the name's other namespaces still bind.
+ * May `filePath`'s closure carry `candidate` under `name`? Not a def the file
+ * cannot see, nor one whose every namespace collides on `name\0namespace` in
+ * `ambiguous`; a surviving unambiguous namespace still binds.
  */
 function closureAdmits(
-  def: SymbolDefinition,
+  candidate: ClosureDef,
   name: string,
   ambiguous: ReadonlySet<string>,
   namespacesOf: FinalizeHooks['wildcardCollisionNamespaces'],
   filePath: string,
+  fileScope?: ScopeId,
 ): boolean {
   if (namespacesOf === undefined) return true;
-  const namespaces = namespacesOf(def, filePath);
-  return namespaces.length > 0 && !namespaces.some((ns) => ambiguous.has(`${name}\0${ns}`));
+  const namespaces = effectiveNamespaces(candidate, namespacesOf, filePath, fileScope);
+  return namespaces.length > 0 && !namespaces.every((ns) => ambiguous.has(`${name}\0${ns}`));
 }
 
 /** Every def an inherited closure entry carries, one hop further from `head`. */
-function inheritedDefs(head: string, entry: ReexportClosureEntry): readonly ClosureDef[] {
-  return [entry, ...(entry.alsoDefs ?? [])].map((d) => hopFrom(head, d));
+function inheritedDefs(
+  head: string,
+  entry: ReexportClosureEntry,
+  restrictedFrom?: ClosureRestriction,
+): readonly ClosureDef[] {
+  return [entry, ...(entry.alsoDefs ?? [])].map((d) => hopFrom(head, d, restrictedFrom));
 }
 
 /** `d` reached from `head`: a declaration of `head` itself, or one more hop. */
-function hopFrom(head: string, d: ClosureDef): ClosureDef {
+function hopFrom(head: string, d: ClosureDef, restrictedFrom?: ClosureRestriction): ClosureDef {
+  const effectiveRestriction = d.restrictedFrom ?? restrictedFrom;
   return {
     def: d.def,
     via: d.via === OWN_ITEM_VIA ? Object.freeze([head]) : extendVia(head, d.via),
+    ...(effectiveRestriction === undefined ? {} : { restrictedFrom: effectiveRestriction }),
   };
 }
 
@@ -2090,23 +2162,17 @@ function withNamespaceCompanion(
   candidate: ClosureDef,
   namespacesOf: FinalizeHooks['wildcardCollisionNamespaces'],
   filePath: string,
+  fileScope?: ScopeId,
 ): ReexportClosureEntry {
   if (namespacesOf === undefined) return entry;
   const held = [entry, ...(entry.alsoDefs ?? [])];
   if (held.some((d) => d.def.nodeId === candidate.def.nodeId)) return entry;
-  const occupied = new Set(held.flatMap((d) => namespacesOf(d.def, filePath)));
-  const wanted = namespacesOf(candidate.def, filePath);
+  const occupied = new Set(
+    held.flatMap((d) => effectiveNamespaces(d, namespacesOf, filePath, fileScope)),
+  );
+  const wanted = effectiveNamespaces(candidate, namespacesOf, filePath, fileScope);
   if (wanted.length === 0 || wanted.some((ns) => occupied.has(ns))) return entry;
   return { ...entry, alsoDefs: Object.freeze([...(entry.alsoDefs ?? []), candidate]) };
-}
-
-/** Does `viewer` see `def`? Under namespaces, one it occupies none of it does not. */
-function visibleTo(
-  def: SymbolDefinition,
-  namespacesOf: FinalizeHooks['wildcardCollisionNamespaces'],
-  viewer: string,
-): boolean {
-  return namespacesOf === undefined || namespacesOf(def, viewer).length > 0;
 }
 
 /**
@@ -2118,15 +2184,16 @@ function namespaceEntry(
   defs: readonly ClosureDef[],
   namespacesOf: FinalizeHooks['wildcardCollisionNamespaces'],
   viewer: string,
+  viewerScope?: ScopeId,
   first?: ClosureDef,
 ): ReexportClosureEntry | undefined {
   let entry: ReexportClosureEntry | undefined = first;
   for (const candidate of defs) {
-    if (!visibleTo(candidate.def, namespacesOf, viewer)) continue;
+    if (!isClosureDefVisible(candidate, namespacesOf, viewer, viewerScope)) continue;
     entry =
       entry === undefined
         ? candidate
-        : withNamespaceCompanion(entry, candidate, namespacesOf, viewer);
+        : withNamespaceCompanion(entry, candidate, namespacesOf, viewer, viewerScope);
   }
   return entry;
 }
@@ -2168,12 +2235,8 @@ function lookupReexportedName(
   closures: ReadonlyMap<string, FileReexportClosure>,
   filePath: string,
   name: string,
-): { def: SymbolDefinition; via: readonly string[] } | null {
-  const closure = closures.get(filePath);
-  if (closure === undefined) return null;
-  const entry = closure.get(name);
-  if (entry === undefined) return null;
-  return { def: entry.def, via: entry.via };
+): ReexportClosureEntry | null {
+  return closures.get(filePath)?.get(name) ?? null;
 }
 
 /**
@@ -2388,6 +2451,7 @@ function expandWildcard(
   getReexportClosures: (targetFile: string) => ReadonlyMap<string, FileReexportClosure>,
   itemsNamed: ItemsNamed | undefined,
   importingFile: string,
+  importingScope: ScopeId,
 ): readonly ImportEdge[] {
   if (edge.targetModuleScope === undefined || edge.targetFile === null) {
     return [edge]; // unresolvable wildcard survives as a single unlinked edge
@@ -2450,6 +2514,7 @@ function expandWildcard(
         : (nestedItems.get(name) ?? []).map((def) => ({ def, via: OWN_ITEM_VIA })),
       hooks.wildcardCollisionNamespaces,
       importingFile,
+      importingScope,
     );
     if (entry === undefined) continue;
     for (const { def, via } of [entry, ...(entry.alsoDefs ?? [])]) {
@@ -2517,8 +2582,11 @@ function expandWildcard(
 function dropCollidingWildcardNames(
   edges: ImportEdge[],
   expandedFrom: ReadonlyMap<ImportEdge, ImportEdge>,
-  namespacesOf: ((edge: ImportEdge, importingFile: string) => readonly string[]) | undefined,
+  namespacesOf:
+    | ((edge: ImportEdge, importingFile: string, importingScope?: ScopeId) => readonly string[])
+    | undefined,
   importingFile: string,
+  importingScope: ScopeId,
 ): ImportEdge[] {
   const colliding = collidingWildcardKeys(edges, (edge) => [edge.localName]);
   if (colliding.size === 0) return edges;
@@ -2530,7 +2598,7 @@ function dropCollidingWildcardNames(
     namespacesOf === undefined
       ? (edge: ImportEdge): readonly string[] => [edge.localName]
       : (edge: ImportEdge): readonly string[] =>
-          namespacesOf(edge, importingFile).map((ns) => `${edge.localName}\0${ns}`);
+          namespacesOf(edge, importingFile, importingScope).map((ns) => `${edge.localName}\0${ns}`);
   const ambiguous = collidingWildcardKeys(competing, keysOf);
   const refused = new Set(
     competing.filter((edge) => {
@@ -2584,15 +2652,17 @@ function collidingWildcardKeys(
 function edgeNamespaces(
   files: readonly FinalizeFile[],
   namespacesOf: FinalizeHooks['wildcardCollisionNamespaces'],
-): ((edge: ImportEdge, importingFile: string) => readonly string[]) | undefined {
+):
+  | ((edge: ImportEdge, importingFile: string, importingScope?: ScopeId) => readonly string[])
+  | undefined {
   if (namespacesOf === undefined) return undefined;
   let defById: Map<string, SymbolDefinition> | undefined;
-  return (edge, importingFile) => {
+  return (edge, importingFile, importingScope) => {
     defById ??= new Map(
       files.flatMap((file) => file.localDefs.map((def) => [def.nodeId, def] as const)),
     );
     const def = edge.targetDefId === undefined ? undefined : defById.get(edge.targetDefId);
-    return def === undefined ? [''] : namespacesOf(def, importingFile);
+    return def === undefined ? [''] : namespacesOf(def, importingFile, importingScope);
   };
 }
 

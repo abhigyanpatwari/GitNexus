@@ -33,6 +33,9 @@ export function interpretRustImport(captures: CaptureMatch): ParsedImport | null
   if (kind === 'wildcard') {
     if (captures['@import.reexport'] !== undefined) return { kind: 'wildcard', targetRaw: source };
     const restrictedVisibility = captures['@import.restricted-visibility']?.text;
+    if (restrictedVisibility === 'crate') {
+      return { kind: 'wildcard', targetRaw: source, restrictedVisibility };
+    }
     return {
       kind: 'wildcard',
       targetRaw: source,

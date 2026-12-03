@@ -140,6 +140,8 @@ export interface SymbolDefinition {
    *  `self::m` for a private item of an inline `mod m`, `crate` for
    *  `pub(crate)`, `crate::a` for `pub(in crate::a)`. Absent says nothing. */
   restrictedVisibility?: string;
+  /** The declaration contributes a type binding without a value constructor. */
+  typeNamespaceOnly?: boolean;
   /**
    * Whether the producing language saw EXPORT EVIDENCE on this declaration —
    * an `export` modifier, a later `export { name }` specifier, an `export

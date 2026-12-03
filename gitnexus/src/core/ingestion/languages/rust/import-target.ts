@@ -569,7 +569,12 @@ function globNamedTarget(
   const workspace = workspaceFor(context);
   const follow = (globs: readonly ParsedImport[]) =>
     followGlobs(globs, name, location.file, allFilePaths, config, context, visited);
-  const published = workspace.globReexportsByFile.get(location.file)?.get(location.module) ?? [];
+  const visibility = { parsedFiles: context.parsedFiles, allFilePaths, resolutionConfig: config };
+  const published = (
+    workspace.globReexportsByFile.get(location.file)?.get(location.module) ?? []
+  ).filter((glob) =>
+    rustRestrictionAdmits(glob.restrictedVisibility, location.file, fromFile, visibility),
+  );
   const hits = follow(
     visibleRestrictedGlobs(location.file, location.module, fromFile, allFilePaths, config, context),
   );

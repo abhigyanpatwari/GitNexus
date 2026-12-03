@@ -23,6 +23,7 @@ const NON_EXPANDING_ATTRIBUTES = new Set([
   'should_panic',
   'ignore',
   'automatically_derived',
+  'macro_export',
   'proc_macro',
   'proc_macro_derive',
   'proc_macro_attribute',

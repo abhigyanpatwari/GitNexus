@@ -2,7 +2,13 @@ import { describe, expect, it } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
-import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from './helpers.js';
+import {
+  getRelationships,
+  runPipelineFromRepo,
+  useFixture,
+  writeFixtureRepo,
+  type PipelineResult,
+} from './helpers.js';
 
 async function callsFor(
   source: string,
@@ -160,5 +166,69 @@ pub fn denied() { localHelper(); }
 `);
     expect(calls.filter((edge) => edge.source === 'allowed')).toHaveLength(1);
     expect(calls.filter((edge) => edge.source === 'denied')).toEqual([]);
+  });
+});
+
+const targets = (result: PipelineResult, from: string, kind: 'CALLS' | 'IMPORTS') =>
+  [...result.graph.iterRelationships()]
+    .filter((edge) => edge.sourceId === from && edge.type === kind)
+    .map((edge) => edge.targetId)
+    .sort();
+
+const manifest = (name: string) =>
+  `[package]\nname = "${name}"\nversion = "0.1.0"\nedition = "2021"\n`;
+
+describe('namespaces across glob re-exports', () => {
+  const result = useFixture('rust-glob-namespace-collisions', {
+    'Cargo.toml': manifest('namespace_collision'),
+    'src/lib.rs': 'mod shapes; mod values; mod decoy; mod barrel; mod consumer;',
+    'src/shapes.rs': `pub struct Boxed {}
+pub struct Meters(pub u32);
+impl Meters { pub fn val(&self) -> u32 { self.0 } }`,
+    'src/values.rs': `pub fn Boxed(_: u32) -> u32 { 7 }
+pub fn Meters(v: u32) -> u32 { v }`,
+    'src/decoy.rs': `pub fn Meters(v: u32) -> u32 { v + 1 }
+pub fn Boxed(_: u32) -> u32 { 9 }
+pub struct Decoy;
+impl Decoy { pub fn val(&self) -> u32 { 99 } }`,
+    'src/barrel.rs': 'pub use crate::shapes::*; pub use crate::values::*;',
+    'src/consumer.rs': `use crate::barrel::*;
+pub fn braced_fn() -> u32 { Boxed(1) }
+pub fn tuple_type(m: Meters) -> u32 { m.val() }
+// Compiler-negative: E0659. Both globs supply the value Meters.
+pub fn tuple_value() { let _ = Meters(1); }`,
+  });
+
+  it('binds the value function alongside the empty braced type', () => {
+    expect(targets(result(), 'Function:src/consumer.rs:braced_fn', 'CALLS')).toEqual([
+      'Function:src/values.rs:Boxed',
+    ]);
+  });
+
+  it('retains the tuple type through the barrel and refuses its ambiguous value', () => {
+    expect(targets(result(), 'Function:src/consumer.rs:tuple_type', 'CALLS')).toEqual([
+      'Function:src/shapes.rs:Meters.val#0',
+    ]);
+    expect(targets(result(), 'Function:src/consumer.rs:tuple_value', 'CALLS')).toEqual([]);
+  });
+});
+
+describe('crate-restricted re-export across packages', () => {
+  const result = useFixture('rust-cross-crate-restricted-glob', {
+    'Cargo.toml': '[workspace]\nmembers = ["a", "b"]\nresolver = "2"\n',
+    'a/Cargo.toml': manifest('a'),
+    'a/src/lib.rs': 'mod inner; pub(crate) use inner::*; pub fn local() { crate_only_glob_fn(); }',
+    'a/src/inner.rs': 'pub fn crate_only_glob_fn() {}',
+    'b/Cargo.toml': manifest('b') + '[dependencies]\na = { path = "../a" }\n',
+    // Compiler-negative: E0603. The named import crosses the package's crate boundary.
+    'b/src/lib.rs': 'use a::crate_only_glob_fn; pub fn rejected() { crate_only_glob_fn(); }',
+  });
+
+  it('keeps the legal local call and rejects the external named import and call', () => {
+    expect(targets(result(), 'Function:a/src/lib.rs:local', 'CALLS')).toEqual([
+      'Function:a/src/inner.rs:crate_only_glob_fn',
+    ]);
+    expect(targets(result(), 'Function:b/src/lib.rs:rejected', 'CALLS')).toEqual([]);
+    expect(targets(result(), 'File:b/src/lib.rs', 'IMPORTS')).toEqual([]);
   });
 });

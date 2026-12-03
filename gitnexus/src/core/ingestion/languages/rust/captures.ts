@@ -266,6 +266,20 @@ export function emitRustScopeCaptures(
       );
     }
 
+    const structNode = nodeMap['@declaration.struct'];
+    if (
+      structNode !== undefined &&
+      (structNode.type === 'union_item' ||
+        (structNode.type === 'struct_item' &&
+          structNode.childForFieldName('body')?.type === 'field_declaration_list'))
+    ) {
+      grouped['@declaration.type-namespace-only'] = syntheticCapture(
+        '@declaration.type-namespace-only',
+        structNode,
+        'true',
+      );
+    }
+
     // Synthesize self receiver bindings for methods inside impl blocks
     let cachedImplLookup: { fnNode: SyntaxNode; implNode: SyntaxNode | null } | undefined;
     if (grouped['@scope.function'] !== undefined) {

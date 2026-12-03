@@ -76,15 +76,12 @@ describe('Cargo manifest target metadata', () => {
 
   it.each([
     ['pub use m::*;', [{ kind: 'wildcard', targetRaw: 'm' }]],
-    [
-      'pub(crate) use m::*;',
-      [{ kind: 'wildcard', targetRaw: 'm', reexportsName: false, restrictedVisibility: 'crate' }],
-    ],
+    ['pub(crate) use m::*;', [{ kind: 'wildcard', targetRaw: 'm', restrictedVisibility: 'crate' }]],
     [
       'use m::*;',
       [{ kind: 'wildcard', targetRaw: 'm', reexportsName: false, restrictedVisibility: 'self' }],
     ],
-  ])('only an unrestricted `pub` glob republishes its names: %s', (src, expected) => {
+  ])('preserves each glob re-export visibility: %s', (src, expected) => {
     const imports = emitRustScopeCaptures(src, 'fixture.rs')
       .map(interpretRustImport)
       .filter((entry) => entry !== null);
