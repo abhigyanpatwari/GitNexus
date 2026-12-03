@@ -221,7 +221,7 @@ export type SwiftUnknownDeclarations =
 
 /** The version of the recorded name facts; facts of another version are
  *  not read. */
-export const SWIFT_NAME_FACTS_VERSION = 21;
+export const SWIFT_NAME_FACTS_VERSION = 22;
 
 export interface SwiftCaptureSideChannel {
   readonly kind: 'swift';
@@ -768,8 +768,17 @@ function typeNames(node: SyntaxNode, into: Set<string>): void {
 /** The declared type of a top-level function (its result) or variable (its
  *  annotation, or the type it is constructed from). */
 function recordResult(facts: DeclCollector, name: string, decl: SyntaxNode): void {
-  addTypes(facts.results, name, declaredTypes(decl));
+  const types = declaredTypes(decl);
+  // A result that is one of the function's own generic parameters (`func
+  // id<T>(_ x: T) -> T`) is the type of its argument: it tells nothing.
+  const generic = genericParameters(decl);
+  if ([...types].some((type) => generic.has(type))) types.add(UNTOLD_RESULT);
+  addTypes(facts.results, name, types);
 }
+
+/** Recorded among the declared types of a top-level function whose result is
+ *  one of its generic parameters. It is no identifier, so it names no type. */
+export const UNTOLD_RESULT = '?';
 
 /** Record a member of `owner`'s body or extension, with its declared
  *  types (none for an initializer). */
@@ -914,6 +923,7 @@ function collectTypeMember(
       break;
     case 'protocol_declaration':
       protocolAliases(member, facts, owner);
+      protocolRequirements(member, facts, owner);
       break;
     case 'function_declaration':
       collectTypeFunction(member, facts, owner);
@@ -1486,6 +1496,24 @@ function protocolAliases(decl: SyntaxNode, facts: DeclCollector, owner: string):
     if (member?.type === 'typealias_declaration') recordAlias(member, facts, owner);
 }
 
+/** The requirements of a protocol body, as members of `owner`: a call through
+ *  a value of the protocol is bound to them, whatever type conforms. */
+function protocolRequirements(decl: SyntaxNode, facts: DeclCollector, owner: string): void {
+  for (const member of decl.childForFieldName('body')?.namedChildren ?? []) {
+    if (member === null) continue;
+    if (member.type === 'protocol_property_declaration') {
+      const names = new Set<string>();
+      boundNames(member, names);
+      for (const name of names) recordMember(facts, owner, name, member);
+    } else if (member.type === 'protocol_function_declaration') {
+      const name = functionName(member);
+      if (name?.type === 'simple_identifier')
+        recordMember(facts, owner, identifierText(name.text), member);
+    } else if (member.type === 'subscript_declaration')
+      recordMember(facts, owner, 'subscript', member);
+  }
+}
+
 const WORD = /[A-Za-z_]\w*/g;
 const isWordChar = (char: string | undefined): boolean => char !== undefined && /\w/.test(char);
 const isSpace = (char: string | undefined): boolean => char !== undefined && /\s/.test(char);
@@ -1738,6 +1766,7 @@ function collectTopLevelProtocolOrAlias(decl: SyntaxNode, facts: DeclCollector):
   if (decl.type === 'protocol_declaration' && name?.type === 'type_identifier') {
     recordSupers(decl, facts, identifierText(name.text));
     protocolAliases(decl, facts, identifierText(name.text));
+    protocolRequirements(decl, facts, identifierText(name.text));
   }
 }
 

@@ -1603,6 +1603,72 @@ describe.skipIf(!swiftAvailable)('Swift import X: values only the type checker t
     expect(keptFor(CHAINS, use)).toEqual(kept);
   });
 
+  const OPERATORS: Record<string, string> = {
+    'Mod/Id.swift': 'public func id<T>(_ x: T) -> T { x }\n',
+    'Mod/V.swift': 'public struct V {}\n',
+    'Mod/VPlus.swift': 'public func + (l: V, r: V) -> V { l }\n',
+    'Mod/W.swift': 'public struct W {}\n',
+    'Mod/WPlus.swift': 'public func + (l: W, r: W) -> W { l }\n',
+    'Mod/VExt.swift': 'extension V {\n    public static func - (l: V, r: V) -> V { l }\n}\n',
+    'Mod/Src.swift': 'public struct Src {\n    public var v = V()\n}\n',
+    'Mod/Make.swift': 'public func makeV() -> V { V() }\n',
+  };
+
+  it.each([
+    [
+      'a generic function the importer reaches a value of an unspelled type through',
+      'func f(_ s: Src) { _ = id(s.v) + id(s.v) }',
+      ['Mod/Id.swift', 'Mod/Src.swift', 'Mod/VExt.swift', 'Mod/VPlus.swift', 'Mod/WPlus.swift'],
+    ],
+    [
+      'a generic function, on an extension overload',
+      'func f(_ s: Src) { _ = id(s.v) - id(s.v) }',
+      ['Mod/Id.swift', 'Mod/Src.swift', 'Mod/VExt.swift'],
+    ],
+    [
+      'a function with a declared result, which tells the overloads of its type only',
+      'func f() { _ = makeV() + makeV() }',
+      ['Mod/Make.swift', 'Mod/VExt.swift', 'Mod/VPlus.swift'],
+    ],
+  ])('keeps the overloads of an operator applied through %s', (_shape, use, kept) => {
+    expect(keptFor(OPERATORS, use)).toEqual(kept);
+  });
+
+  it('records a result that is a generic parameter of its function as telling nothing', () => {
+    const results = declares(
+      'func id<T>(_ x: T) -> T { x }\nfunc make() -> V { V() }\nfunc wrap<T>(_ x: T) -> Box<T> { Box() }\n',
+    ).results;
+    expect([...results].map(([name, types]) => [name, ...list(types)])).toEqual([
+      ['id', '?', 'T'],
+      ['make', 'V'],
+      ['wrap', '?', 'Box', 'T'],
+    ]);
+  });
+
+  it('records the requirements of a protocol as its members', () => {
+    const members = declares(
+      'protocol P {\n    func make() -> W\n    var thing: W { get }\n    subscript(i: Int) -> W { get }\n}\n',
+    ).members;
+    expect([...members].map(([key, types]) => [key, ...list(types)])).toEqual([
+      ['P.make', 'W'],
+      ['P.subscript', 'W'],
+      ['P.thing', 'W'],
+    ]);
+  });
+
+  const PROTOCOLS: Record<string, string> = {
+    'Mod/Widget.swift': 'public struct Widget {\n    public func render() {}\n}\n',
+    'Mod/Provider.swift': 'public protocol Provider {\n    func make() -> Widget\n}\n',
+    'Mod/Host.swift': 'public struct Host {\n    public var providers: [Provider] = []\n}\n',
+    'Mod/Unused.swift': 'public struct Unused {}\n',
+  };
+
+  it('keeps the protocol that declares a requirement called through a value of it', () => {
+    expect(
+      keptFor(PROTOCOLS, 'func f(_ h: Host) { h.providers.map { $0 }[0].make().render() }'),
+    ).toEqual(['Mod/Host.swift', 'Mod/Provider.swift', 'Mod/Widget.swift']);
+  });
+
   const CONFIGS: Record<string, string> = {
     'Mod/Cfg.swift': 'public struct Cfg {\n    public init(x: Int) {}\n}\n',
     'Mod/Store.swift':

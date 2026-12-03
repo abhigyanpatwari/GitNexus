@@ -656,6 +656,63 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
     },
   );
 
+  it.each([
+    // swiftc: `opId` and `OpSrc.opV`, and `+` in OpVPlus.swift or `-` in
+    // OpVExt.swift. A value of `OpV` also takes what extensions of it add.
+    [
+      'a top-level operator, through a generic function',
+      'OpIdPlus',
+      ['OpId', 'OpSrc', 'OpVExt', 'OpVPlus'],
+      'OpVPlus',
+    ],
+    [
+      'an extension operator, through a generic function',
+      'OpIdMinus',
+      ['OpId', 'OpSrc', 'OpVExt'],
+      'OpVExt',
+    ],
+    [
+      'a top-level operator, through a generic result of an array',
+      'OpFirstPlus',
+      ['OpId', 'OpSrc', 'OpVPlus'],
+      'OpVPlus',
+    ],
+    [
+      'an extension operator, through a generic result of an array',
+      'OpFirstMinus',
+      ['OpId', 'OpSrc', 'OpVExt'],
+      'OpVExt',
+    ],
+  ])(
+    'keeps the overload of %s, on a type the importer never spells',
+    (_shape, importer, kept, overload) => {
+      const file = `App/${importer}.swift`;
+      expect(importTargets(result()).get(file)).toEqual(kept.map((name) => `Op/${name}.swift`));
+      expect(landingIn(file, `Op/${overload}.swift`)).toEqual([]);
+    },
+  );
+
+  it('keeps the overload of the declared result of a function called through a generic one', () => {
+    // swiftc: `opMakeV`, `opId` and `+` in OpVPlus.swift.
+    expect(importTargets(result()).get('App/OpIdMake.swift')).toEqual([
+      'Op/OpId.swift',
+      'Op/OpMake.swift',
+      'Op/OpVExt.swift',
+      'Op/OpVPlus.swift',
+    ]);
+  });
+
+  it('keeps the protocol that declares a requirement called through a value of it', () => {
+    // swiftc: `OpHost.opProviders`, `OpProvider.opMake()` and `OpWidget.opRender()`.
+    const file = 'App/OpProtocolCall.swift';
+    expect(importTargets(result()).get(file)).toEqual([
+      'Op/OpHost.swift',
+      'Op/OpProvider.swift',
+      'Op/OpWidget.swift',
+    ]);
+    expect(landingIn(file, 'Op/OpProvider.swift')).toEqual([]);
+  });
+
   it('keeps every file of the module for an implicit `.init(...)` of a type nothing tells', () => {
     // swiftc: `GapCfg.init(x:)` and `GapCfgDefaulted.init(a:b:)`, the element
     // type of `GapStore`'s lists, which the importer never spells.

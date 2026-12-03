@@ -170,6 +170,7 @@ import { onDemandTargetLists } from '../../scope-resolution/graph-bridge/on-dema
 import {
   readSwiftNameFacts,
   STANDARD_TYPES,
+  UNTOLD_RESULT,
   WRAPPER_TYPES,
   type SwiftAlias,
   type SwiftNameFacts,
@@ -1030,12 +1031,17 @@ function keepUntypedOverloads(
  *  function or variable with declared types; for a capitalized name, a type
  *  a candidate file declares or extends (not an extension member); for an
  *  operator's value (`resultOfOperator`), no candidate overload of the token
- *  returns a type none of its operands has. */
+ *  returns a type none of its operands has. A function whose result is one of
+ *  its own generic parameters tells nothing. */
 function typesName(lists: readonly ListIndex[], name: string): boolean {
   if (name.startsWith('(')) {
     const token = name.slice(1, -1);
     return !lists.some((i) => i.retypes.has(token));
   }
+  // The result of a function that is one of its generic parameters is the
+  // type of its argument: it tells nothing.
+  const untold = (i: ListIndex) => i.results.get(name)?.some((types) => types.has(UNTOLD_RESULT));
+  if (lists.some(untold)) return false;
   const capitalized = /^[A-Z]/.test(name);
   return lists.some((i) => i.results.has(name) || (capitalized && i.types.has(name)));
 }

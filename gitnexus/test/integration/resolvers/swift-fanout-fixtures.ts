@@ -270,6 +270,35 @@ export const DROPS_FIXTURE: Record<string, string> = {
     'import Gap\n\nfunc initLabels(_ s: inout GapStore) {\n    s.gapList.append(.init(x: 1))\n}\n',
   'App/GapInitDefaulted.swift':
     'import Gap\n\nfunc initDefaulted(_ s: inout GapStore) {\n    s.gapDefaulted.append(.init(a: 1))\n}\n',
+  // An operator applied to the results of generic functions, on a type the
+  // importer never spells (swiftc binds `+` in OpVPlus.swift and `-` in
+  // OpVExt.swift), and a protocol requirement called through a value of the
+  // protocol (swiftc binds `OpProvider.opMake()` in OpProvider.swift).
+  'Op/OpId.swift':
+    'public func opId<T>(_ x: T) -> T { x }\npublic func opFirst<T>(_ xs: [T]) -> T { xs[0] }\n',
+  'Op/OpV.swift': 'public struct OpV {\n    public init() {}\n}\n',
+  'Op/OpVPlus.swift': 'public func + (l: OpV, r: OpV) -> OpV { l }\n',
+  'Op/OpVExt.swift': 'extension OpV {\n    public static func - (l: OpV, r: OpV) -> OpV { l }\n}\n',
+  'Op/OpSrc.swift':
+    'public struct OpSrc {\n    public var opV = OpV()\n    public var opVs = [OpV()]\n    public init() {}\n}\n',
+  'Op/OpMake.swift': 'public func opMakeV() -> OpV { OpV() }\n',
+  'Op/OpWidget.swift':
+    'public struct OpWidget {\n    public init() {}\n    public func opRender() {}\n}\n',
+  'Op/OpProvider.swift': 'public protocol OpProvider {\n    func opMake() -> OpWidget\n}\n',
+  'Op/OpHost.swift':
+    'public struct OpHost {\n    public var opProviders: [OpProvider]\n    public init(_ p: OpProvider) { opProviders = [p] }\n}\n',
+  'App/OpIdPlus.swift':
+    'import Op\n\nfunc opIdPlus(_ s: OpSrc) {\n    _ = opId(s.opV) + opId(s.opV)\n}\n',
+  'App/OpIdMinus.swift':
+    'import Op\n\nfunc opIdMinus(_ s: OpSrc) {\n    _ = opId(s.opV) - opId(s.opV)\n}\n',
+  'App/OpFirstPlus.swift':
+    'import Op\n\nfunc opFirstPlus(_ s: OpSrc) {\n    _ = opFirst(s.opVs) + opFirst(s.opVs)\n}\n',
+  'App/OpFirstMinus.swift':
+    'import Op\n\nfunc opFirstMinus(_ s: OpSrc) {\n    _ = opFirst(s.opVs) - opFirst(s.opVs)\n}\n',
+  'App/OpIdMake.swift':
+    'import Op\n\nfunc opIdMake() {\n    _ = opId(opMakeV()) + opId(opMakeV())\n}\n',
+  'App/OpProtocolCall.swift':
+    'import Op\n\nfunc opProtocolCall(_ h: OpHost) {\n    h.opProviders.map { $0 }[0].opMake().opRender()\n}\n',
 };
 
 /** A type the importer uses only through a `typealias`, in every shape the
