@@ -51,8 +51,9 @@ Impact defaults to 30 symbols per depth when pagination is omitted. Use `--limit
 analysis, then debounces scanner-admitted working-tree changes for 300 ms by
 default and applies serialized incremental refreshes. Events arriving during a
 refresh remain queued, and retryable failures retain the same batch with bounded
-backoff. Invalid `.gitnexusrc` or ignore-file reloads pause ordinary refreshes
-until the control file is fixed. Stop the watcher with Ctrl+C.
+backoff. Changes to root or nested `.gitignore` files refresh watch coverage
+unless Git ignore handling is disabled. Invalid `.gitnexusrc` or root ignore-file
+reloads pause ordinary refreshes until the control file is fixed. Stop the watcher with Ctrl+C.
 
 Watch mode accepts `--debounce`, `--workers`, `--worker-timeout`,
 `--max-file-size`, `--max-processes`, `--max-process-branching`,
@@ -410,6 +411,12 @@ Embedding thread settings are validated only when embeddings are requested or pe
 
 `status --json` reports `index.graphStatus` for a checkout,
 `index.graphIncompleteReasons`, `index.embeddingProgress` and `index.capabilities`.
+For a checkout with recorded scan settings, a previously indexed file that no
+longer matches the scan (for example, after adding it to `.gitnexusignore`)
+is reported in `contentDrift.deleted` and makes the index stale, even if the
+file is still on disk. If the scan cannot list an included directory,
+`contentDrift` reports `unmeasurable` with reason `scan-failed` instead.
+
 Progress includes its phase, completed/reused/failed nodes and pending units;
 `excludedNodes` records permanently rejected inputs. Stored metadata separately
 names `graphGeneration`, `vectorGeneration` and `embeddingJob`.

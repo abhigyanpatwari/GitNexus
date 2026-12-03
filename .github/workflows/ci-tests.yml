@@ -34,6 +34,8 @@ jobs:
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
+          # Coverage evidence is limited to sources changed in the tested merge tree.
+          fetch-depth: 2
           persist-credentials: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         if: matrix.provider == 'java'
@@ -66,11 +68,17 @@ jobs:
                /^SF:/ { provider = index($0, prefix) == 1 }
                provider && /^DA:[0-9]+,[1-9][0-9]*$/ { hit = 1 }
                END { exit !hit }' coverage/conformance/lcov.info
+      - name: Record Java conformance source coverage
+        if: github.event_name == 'pull_request' && matrix.provider == 'java'
+        working-directory: gitnexus
+        run: >-
+          node tools/compiler-conformance/report-java-coverage.mjs
+          "$RUNNER_TEMP/conformance-v8" coverage/conformance/java-source-coverage.json
       - name: Upload compiler conformance LCOV
         uses: ./.github/actions/upload-test-artifact
         with:
           name: ${{ matrix.provider }}-conformance-coverage
-          path: gitnexus/coverage/conformance/lcov.info
+          path: gitnexus/coverage/conformance/
 
   java-platform-conformance:
     if: fromJSON(inputs.plan).release
@@ -611,12 +619,12 @@ jobs:
           --outputFile=test-results.json
           --coverage
           --coverage.reporter=lcovonly
+          ${{ github.event_name == 'pull_request' && fromJSON(inputs.plan).run.conformance && '--coverage.reporter=json' || '' }}
           --coverage.thresholds.autoUpdate=false
         working-directory: gitnexus
       - name: Preserve Vitest CLI LCOV for changed-code coverage
         if: ${{ !cancelled() && github.event_name == 'pull_request' && fromJSON(inputs.plan).run.conformance }}
-        # c8 remaps compiler runs differently from Vitest, so keep the original
-        # line and branch identities for the gate before appending c8 evidence.
+        # Keep Vitest's line and branch inventory separate from the combined Sonar LCOV.
         run: install -D -m 644 gitnexus/coverage/lcov.info "$RUNNER_TEMP/lcov/gitnexus/coverage/vitest-lcov.info"
       - name: Download Java conformance LCOV
         id: java-lcov-download
@@ -730,9 +738,11 @@ jobs:
           CLI: ${{ contains(fromJSON(inputs.plan).packages, 'cli') }}
           WEB: ${{ contains(fromJSON(inputs.plan).packages, 'web') }}
           CLI_REPORT: ${{ fromJSON(inputs.plan).run.conformance && 'vitest-lcov.info' || 'lcov.info' }}
+          JAVA_CONFORMANCE: ${{ fromJSON(inputs.plan).run.conformance }}
         run: >-
           node .github/scripts/changed-coverage.cjs
           "$RUNNER_TEMP/lcov/gitnexus/coverage/$CLI_REPORT" "$RUNNER_TEMP/lcov/gitnexus-web/coverage/lcov.info"
+          gitnexus/coverage/coverage-final.json "$RUNNER_TEMP/java-conformance-coverage/java-source-coverage.json"
 
   # Single source of truth for the platform-sensitive shard count. TOTAL below
   # generates both the shard index list (the matrix) and the /N denominator (job
@@ -1929,6 +1939,13 @@ jobs:
         run: node --import tsx bench/inline-taint/measure.cjs --check
         working-directory: gitnexus
 
+      - name: Taint barrier-guard scaling / cleanliness (#3913)
+        if: ${{ !cancelled() }}
+        # Build-free: guarded corpus stays finding-free; unguarded keeps findings;
+        # scaling ratio gated vs baseline.json.
+        run: node --import tsx bench/taint-barrier-guards/measure.mjs --check
+        working-directory: gitnexus
+
       - name: Staged publication durability / scaling guards (#3591)
         if: ${{ !cancelled() }}
         run: node --import tsx bench/staged-publication/measure.cjs --check
@@ -2314,6 +2331,7 @@ jobs:
           tests/test_oracle_assets.py::test_hidden_vitest_config_executes_sibling_oracle_against_candidate_checkout
           tests/test_oracle_assets.py::test_shipped_oracles_reject_task_base_and_accept_reference_fixes
           tests/test_oracle_assets.py::test_in_flight_retry_oracle_rejects_startup_only_repairs
+          tests/test_oracle_assets.py::test_list_repos_oracle_rejects_a_filter_on_the_repository_path
           -q --junitxml="$JUNIT_REPORT"
         working-directory: eval
       - name: Upload pytest execution report
