@@ -555,6 +555,17 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
     ]);
   });
 
+  it('keeps the file a macro adds a peer to, and a macro module with arbitrary names', () => {
+    // swiftc: `decl="Mac.(file).makeThing()"`, a peer of `@AddMaker` in Thing.swift.
+    expect(importTargets(result()).get('App/MakerUse.swift')).toEqual(['Mac/Thing.swift']);
+    // `@Anything` may add any name: the whole module is kept, as `main` does.
+    expect(importTargets(result()).get('App/ApplyUse.swift')).toEqual([
+      'Mac/Macros.swift',
+      'Mac/Other.swift',
+      'Mac/Thing.swift',
+    ]);
+  });
+
   it('keeps a result-builder method in an extension, called unnamed in a builder body', () => {
     // swiftc: `Sum extension.buildOptional` in Sum+Optional.swift.
     expect(importTargets(result()).get('App/BuilderUse.swift')).toEqual([

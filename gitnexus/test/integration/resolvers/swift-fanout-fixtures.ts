@@ -216,6 +216,16 @@ export const DROPS_FIXTURE: Record<string, string> = {
   // parse error. What it writes inside the error cannot be read, so it keeps
   // every file of the module, as `main` does.
   'App/BrokenUse.swift': 'import Drop\n\nfunc use( {\n    _ = Runner()\n}\n',
+  // Attached macros (compiled with swiftc 6.4.3 and the offline peer-macro
+  // plugin in /tmp/wt/4224-conf/macro): `@AddMaker` adds a peer
+  // `makeThing()` to Mac/Thing.swift that MakerUse calls; ApplyUse applies a
+  // member macro whose names are `arbitrary` (its expansion uses `Other`).
+  'Mac/Macros.swift':
+    '@attached(peer, names: prefixed(make))\npublic macro AddMaker() = #externalMacro(module: "PeerPlugin", type: "AddMakerMacro")\n\n@attached(member, names: arbitrary)\npublic macro Anything() = #externalMacro(module: "PeerPlugin", type: "AddMembersMacro")\n',
+  'Mac/Thing.swift': '@AddMaker\npublic struct Thing {\n    public init() {}\n}\n',
+  'Mac/Other.swift': 'public struct Other {\n    public init() {}\n}\n',
+  'App/MakerUse.swift': 'import Mac\n\nfunc use() {\n    _ = makeThing()\n}\n',
+  'App/ApplyUse.swift': 'import Mac\n\n@Anything\npublic struct Local {\n    public init() {}\n}\n',
   'App/MemberChain.swift':
     'import Drop\n\nfunc use(_ h: Holder) -> Int {\n    let n = h.runner.state\n    return n + n\n}\n',
   'Drop/Label.swift': 'public func label() -> String { "" }\n',

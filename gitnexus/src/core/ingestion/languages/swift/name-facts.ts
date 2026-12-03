@@ -75,7 +75,11 @@
  *       `init`), keyed `Owner.member`, with their declared types (a method's
  *       result, a property's type), so a member an importer writes on a
  *       value of a type it has is found, and typed in turn
- *       (`Factory().make().run()`, `h.runner = .init(fast: true)`).
+ *       (`Factory().make().run()`, `h.runner = .init(fast: true)`);
+ *     - `macros`: the names a macro's `names:` clauses let it introduce
+ *       (`named:x`, `prefixed:p`, `suffixed:s`, `overloaded`, `arbitrary`),
+ *       and `applied`: the custom attributes on top-level declarations, so
+ *       a peer a macro adds is found where the macro is applied.
  *   Instance members of a type body are not listed: they are reached through
  *   the type, whose name is in `top`. `private` and `fileprivate`
  *   declarations are not listed: no other file can name them.
@@ -162,6 +166,11 @@ export interface SwiftDeclaredNames {
   /** Type-body and extension members: `Owner.member`, then its declared
    *  types. */
   readonly members?: readonly (readonly string[])[];
+  /** Macros: the name, then what its `names:` clauses introduce. */
+  readonly macros?: readonly (readonly string[])[];
+  /** Custom attributes on top-level declarations: the attribute, then the
+   *  declarations' names. */
+  readonly applied?: readonly (readonly string[])[];
   readonly ext?: readonly string[];
   readonly statics?: readonly string[];
   readonly extTypes?: readonly string[];
@@ -203,7 +212,7 @@ export type SwiftUnknownDeclarations =
 
 /** The version of the recorded name facts; facts of another version are
  *  not read. */
-export const SWIFT_NAME_FACTS_VERSION = 19;
+export const SWIFT_NAME_FACTS_VERSION = 20;
 
 export interface SwiftCaptureSideChannel {
   readonly kind: 'swift';
@@ -235,6 +244,8 @@ export interface SwiftNameFacts {
     readonly extended: ReadonlySet<string>;
     readonly params: ReadonlyMap<string, ReadonlySet<string>>;
     readonly members: ReadonlyMap<string, ReadonlySet<string>>;
+    readonly macros: ReadonlyMap<string, ReadonlySet<string>>;
+    readonly applied: ReadonlyMap<string, ReadonlySet<string>>;
     readonly ext: ReadonlySet<string>;
     readonly statics: ReadonlySet<string>;
     readonly extTypes: ReadonlySet<string>;
@@ -819,6 +830,10 @@ interface DeclCollector {
   /** Type-body and extension members, keyed `Owner.member`: their
    *  declared types. */
   readonly members: Map<string, Set<string>>;
+  /** Macros, by name: what their `names:` clauses introduce. */
+  readonly macros: Map<string, Set<string>>;
+  /** Custom attributes, by name: the top-level declarations they mark. */
+  readonly applied: Map<string, Set<string>>;
   readonly ext: Set<string>;
   readonly statics: Set<string>;
   readonly extTypes: Set<string>;
@@ -1334,6 +1349,8 @@ const emptyCollector = (topLevel?: TopLevelTypes): DeclCollector => ({
   extended: new Set(),
   params: new Map(),
   members: new Map(),
+  macros: new Map(),
+  applied: new Map(),
   ext: new Set(),
   statics: new Set(),
   extTypes: new Set(),
@@ -1592,6 +1609,7 @@ function collectVisibleTopLevel(decl: SyntaxNode, facts: DeclCollector): void {
       facts.top.add(owner);
       facts.types.add(owner);
       recordSupers(decl, facts, owner);
+      recordApplied(decl, facts, [owner]);
       collectTypeBody(decl.childForFieldName('body'), facts, owner);
       break;
     }
@@ -1603,11 +1621,17 @@ function collectVisibleTopLevel(decl: SyntaxNode, facts: DeclCollector): void {
     case 'precedence_group_declaration': {
       const name = decl.namedChildren.find((child) => child?.type === 'simple_identifier');
       if (name) facts.top.add(identifierText(name.text));
+      if (name && decl.type === 'macro_declaration')
+        recordMacro(decl, facts, identifierText(name.text));
       break;
     }
-    case 'function_declaration':
+    case 'function_declaration': {
       collectTopLevelFunction(decl, facts);
+      const name = functionName(decl);
+      if (name?.type === 'simple_identifier')
+        recordApplied(decl, facts, [identifierText(name.text)]);
       break;
+    }
     case 'property_declaration': {
       const names = new Set<string>();
       boundNames(decl, names);
@@ -1615,9 +1639,60 @@ function collectVisibleTopLevel(decl: SyntaxNode, facts: DeclCollector): void {
         facts.top.add(name);
         recordResult(facts, name, decl);
       }
+      recordApplied(decl, facts, names);
       break;
     }
   }
+}
+
+/** The attributes in `decl`'s modifiers. */
+function attributesOf(decl: SyntaxNode): SyntaxNode[] {
+  const attributes: SyntaxNode[] = [];
+  for (const modifiers of decl.namedChildren)
+    if (modifiers?.type === 'modifiers')
+      for (const attribute of modifiers.namedChildren)
+        if (attribute?.type === 'attribute') attributes.push(attribute);
+  return attributes;
+}
+
+/** Record the custom attributes (`@AddMaker`) on the declarations `names`. */
+function recordApplied(decl: SyntaxNode, facts: DeclCollector, names: Iterable<string>): void {
+  const declared = new Set(names);
+  for (const attribute of attributesOf(decl)) {
+    const type = attribute.namedChildren[0];
+    const last = type?.type === 'user_type' ? type.namedChildren.at(-1) : undefined;
+    if (last?.type === 'type_identifier')
+      addTypes(facts.applied, identifierText(last.text), declared);
+  }
+}
+
+const MACRO_NAME_KINDS: ReadonlySet<string> = new Set(['named', 'prefixed', 'suffixed']);
+
+/** Record what a macro's `names:` clauses (`@attached(peer, names:
+ *  prefixed(make))`) let it introduce: `named:x`, `prefixed:p`,
+ *  `suffixed:s`, `overloaded` or `arbitrary`; a clause it cannot read counts
+ *  as `arbitrary`. */
+function recordMacro(decl: SyntaxNode, facts: DeclCollector, name: string): void {
+  const specs = new Set<string>();
+  for (const attribute of attributesOf(decl)) {
+    let afterNames = false;
+    for (const part of attribute.namedChildren) {
+      if (part?.type === 'simple_identifier') {
+        if (part.text === 'names') afterNames = true;
+        else if (afterNames) specs.add(part.text === 'overloaded' ? 'overloaded' : 'arbitrary');
+      } else if (afterNames && part?.type === 'call_expression') {
+        const kind = part.namedChildren[0]?.text ?? '';
+        const argument =
+          part.namedChildren[1]?.namedChildren[0]?.namedChildren[0]?.namedChildren[0];
+        specs.add(
+          MACRO_NAME_KINDS.has(kind) && argument?.type === 'simple_identifier'
+            ? `${kind}:${identifierText(argument.text)}`
+            : 'arbitrary',
+        );
+      }
+    }
+  }
+  if (specs.size > 0) addTypes(facts.macros, name, specs);
 }
 
 function collectTopLevelProtocolOrAlias(decl: SyntaxNode, facts: DeclCollector): void {
@@ -1730,6 +1805,8 @@ function recordedDeclarations(facts: DeclCollector): SwiftDeclaredNames {
     ...(facts.extended.size ? { extended: sorted(facts.extended) } : {}),
     ...(facts.params.size ? { params: sortedRows(facts.params) } : {}),
     ...(facts.members.size ? { members: sortedRows(facts.members) } : {}),
+    ...(facts.macros.size ? { macros: sortedRows(facts.macros) } : {}),
+    ...(facts.applied.size ? { applied: sortedRows(facts.applied) } : {}),
     ...(facts.stdOps.size ? { stdOps: sortedRows(facts.stdOps) } : {}),
     ...(facts.anyOps.size ? { anyOps: sorted(facts.anyOps) } : {}),
     ...(facts.retypeOps.size ? { retypeOps: sorted(facts.retypeOps) } : {}),
@@ -2583,6 +2660,8 @@ const isDeclaredNames = (declares: Partial<SwiftDeclaredNames>): boolean =>
   isNameList(declares.extended) &&
   isRowList(declares.params) &&
   isRowList(declares.members) &&
+  isRowList(declares.macros) &&
+  isRowList(declares.applied) &&
   isRowList(declares.stdOps) &&
   isNameList(declares.anyOps) &&
   isNameList(declares.retypeOps) &&
@@ -2623,6 +2702,8 @@ const declaredSets = (declares: SwiftDeclaredNames): NonNullable<SwiftNameFacts[
   extended: nameSet(declares.extended),
   params: rowMap(declares.params),
   members: rowMap(declares.members),
+  macros: rowMap(declares.macros),
+  applied: rowMap(declares.applied),
   ext: nameSet(declares.ext),
   statics: nameSet(declares.statics),
   extTypes: nameSet(declares.extTypes),

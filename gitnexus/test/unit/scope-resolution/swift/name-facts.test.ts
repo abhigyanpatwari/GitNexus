@@ -601,6 +601,23 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
     ).toEqual(members);
   });
 
+  const declaresOf = (source: string) => {
+    emitSwiftScopeCaptures(source, 'Mod/Macros.swift');
+    return collectSwiftCaptureSideChannel('Mod/Macros.swift')?.nameFacts.declares;
+  };
+  it('lists what a macro may introduce, and the attributes applied at the top level', () => {
+    const facts = declaresOf(
+      '@attached(peer, names: prefixed(make), named(shared), overloaded, arbitrary)\npublic macro M() = #externalMacro(module: "P", type: "T")\n\n@M\npublic struct Thing {}\n@Wrap public var level = 1\n',
+    );
+    expect(facts?.macros).toEqual([
+      ['M', 'arbitrary', 'named:shared', 'overloaded', 'prefixed:make'],
+    ]);
+    expect(facts?.applied).toEqual([
+      ['M', 'Thing'],
+      ['Wrap', 'level'],
+    ]);
+  });
+
   it.each([
     ['public func == <T: Shape>(lhs: T, rhs: T) -> Bool { true }', ['==']],
     ['public func + (lhs: some Shape, rhs: any Shape) -> Int { 0 }', ['+']],

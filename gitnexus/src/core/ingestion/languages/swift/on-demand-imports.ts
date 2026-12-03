@@ -137,10 +137,16 @@
  *     nor told otherwise (`let c: Cfg = .init(x: 1)` reaches `Cfg` by name);
  *   - an extension subscript without a label, used through a value whose type
  *     the importer never writes and nothing it reaches declares;
- *   - peers of attached macros, which the compiler synthesizes on the
- *     importer's behalf;
+ *   - peers of a macro applied in a file whose macro declaration is in no
+ *     file of the run (an SDK macro), and what a macro's expansion uses
+ *     beyond its `named` peers when its names are not `arbitrary`;
  *   - a type reached through an alias in a candidate file whose gathering
  *     failed (an extractor failure, which no Swift input is known to cause);
+ * A peer a macro adds is declared where the macro is applied (`named`,
+ * `prefixed`, `suffixed`, `overloaded` names; `arbitrary` keeps the applying
+ * file for every importer). An importer applying a macro keeps the files
+ * declaring its `named` peers, and the macro's whole module when it may add
+ * `arbitrary` names, as `main` does.
  * A member or subscript applied to a value whose type neither the syntax nor
  * a candidate declaration tells (`visit { $0.run() }`, a chain's member, a
  * generic result) keeps every file declaring or extending a member of that
@@ -177,6 +183,8 @@ type IndexedAlias = SwiftAlias & { readonly file: string };
 
 /** One candidate list, indexed by the names that reach its files. */
 interface ListIndex {
+  /** The list's files. */
+  readonly files: readonly string[];
   /** Files without known declarations: kept for every importer. */
   readonly unknown: readonly string[];
   /** Reached by an identifier: top-level names, extended types, extension
@@ -243,8 +251,10 @@ function pushTo<T>(map: Map<string, T[]>, key: string, value: T): void {
 function indexList(
   list: readonly string[],
   factsOf: (file: string) => SwiftNameFacts | undefined,
+  macros: ReadonlyMap<string, ReadonlySet<string>> = new Map(),
 ): ListIndex {
   const index = {
+    files: list,
     unknown: [] as string[],
     byId: new Map() as FilesByName,
     byImplicit: new Map() as FilesByName,
@@ -270,7 +280,10 @@ function indexList(
     for (const alias of facts?.aliases ?? []) pushTo(index.aliases, alias.name, { ...alias, file });
     const declares = facts?.declares;
     if (declares === undefined) index.unknown.push(file);
-    else indexDeclarations(index, declares, file);
+    else {
+      indexDeclarations(index, declares, file);
+      addMacroPeers(index, declares.applied, macros, file);
+    }
   }
   for (const [type, names] of index.supers) for (const name of names) addTo(index.subs, name, type);
   return index;
@@ -330,6 +343,66 @@ function supertypesOf(types: Iterable<string>, lists: readonly ListIndex[]): Set
   return found;
 }
 
+/** The names a macro applied in `file` adds (`@AddMaker struct Thing` adds
+ *  `makeThing`), declared by `file`; a macro that may add any name keeps
+ *  `file` for every importer. */
+function addMacroPeers(
+  index: { readonly unknown: string[]; readonly byId: FilesByName },
+  applied: ReadonlyMap<string, ReadonlySet<string>>,
+  macros: ReadonlyMap<string, ReadonlySet<string>>,
+  file: string,
+): void {
+  for (const [attribute, declared] of applied)
+    for (const spec of macros.get(attribute) ?? []) {
+      if (spec === 'arbitrary') index.unknown.push(file);
+      else for (const name of peerNames(spec, declared)) addFile(index.byId, name, file);
+    }
+}
+
+/** The names one `names:` spec introduces for the declarations `declared`. */
+function peerNames(spec: string, declared: ReadonlySet<string>): string[] {
+  const colon = spec.indexOf(':');
+  if (colon < 0) return [...declared];
+  const kind = spec.slice(0, colon);
+  const affix = spec.slice(colon + 1);
+  if (kind === 'named') return [affix];
+  return [...declared].map((name) => (kind === 'prefixed' ? affix + name : name + affix));
+}
+
+/** Every macro of the run (all files' facts, read once per run). */
+function runMacros(
+  run: RunIndexes,
+  indexes: ScopeResolutionIndexes,
+  factsOf: (file: string) => SwiftNameFacts | undefined,
+): ReadonlyMap<string, ReadonlySet<string>> {
+  if (run.macros !== undefined) return run.macros;
+  const macros = new Map<string, Set<string>>();
+  for (const file of indexes.moduleScopes?.byFilePath.keys() ?? [])
+    for (const [name, specs] of factsOf(file)?.declares?.macros ?? [])
+      for (const spec of specs) addTo(macros, name, spec);
+  run.macros = macros;
+  return macros;
+}
+
+/** A macro the importer applies (it writes its name) may expand to uses of
+ *  what its `named(…)` peers name, and, with `arbitrary` names, of anything
+ *  of the module declaring it: those files are kept. */
+function keepAppliedMacros(
+  candidates: readonly ListIndex[],
+  lists: readonly ListIndex[],
+  written: ReadonlySet<string>,
+  macros: ReadonlyMap<string, ReadonlySet<string>>,
+  kept: Set<string>,
+): void {
+  for (const name of written)
+    for (const spec of macros.get(name) ?? []) {
+      if (spec.startsWith('named:'))
+        for (const index of lists) keepAll(kept, index.byId.get(spec.slice('named:'.length)));
+      else if (spec === 'arbitrary')
+        for (const index of candidates) if (index.byId.has(name)) keepAll(kept, index.files);
+    }
+}
+
 /** Index what one file of known declarations declares. */
 function indexDeclarations(
   index: Omit<ListIndex, 'unknown' | 'aliases'>,
@@ -377,6 +450,10 @@ function indexDeclarations(
 interface RunIndexes {
   readonly byList: WeakMap<readonly string[], ListIndex>;
   readonly seen: WeakSet<readonly string[]>;
+  /** Every macro of the run with what its `names:` clauses introduce,
+   *  read once: a macro is usually declared in a module its users' importers
+   *  never import. */
+  macros?: ReadonlyMap<string, ReadonlySet<string>>;
 }
 const runIndexes = new WeakMap<object, RunIndexes>();
 
@@ -405,7 +482,7 @@ function indexFor(
   const key = shared ?? list;
   const known = run.byList.get(key);
   if (known !== undefined) return known;
-  const index = indexList(key, factsOf);
+  const index = indexList(key, factsOf, run.macros);
   if (shared !== undefined || run.seen.has(key)) run.byList.set(key, index);
   else run.seen.add(key);
   return index;
@@ -438,6 +515,7 @@ export function swiftOnDemandImportTargets(
     const target = parsedFileOf(file);
     return target === undefined ? undefined : readSwiftNameFacts(target);
   };
+  const macros = runMacros(run, indexes, factsOf);
   const candidates = [
     ...new Set(
       onDemandTargetLists(parsed, indexes, KINDS).map((list) => indexFor(run, list, factsOf)),
@@ -451,6 +529,7 @@ export function swiftOnDemandImportTargets(
     for (const op of uses.ops) keepAll(kept, index.byOp.get(op));
   }
   const reached = reachNames(lists, uses.ids, kept);
+  keepAppliedMacros(candidates, lists, uses.ids, macros, kept);
   // The declared results of what it reaches, in candidate files and, for a
   // name it does not declare itself (a call of its own name binds there), in
   // its own modules' files: operands of its operators, and values it has.
