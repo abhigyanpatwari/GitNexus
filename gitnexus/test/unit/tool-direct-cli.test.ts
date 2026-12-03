@@ -598,6 +598,22 @@ describe('direct CLI tool commands', () => {
       expect(process.exitCode).toBe(1);
     });
 
+    it('error still reports a stale index when impact exceeds its token budget', async () => {
+      callToolMock.mockResolvedValue({
+        impactedCount: 1,
+        byDepth: { 1: [{ id: 'caller' }] },
+        affected_processes: [{ name: 'x'.repeat(10_000) }],
+        staleness: { status: 'behind', lastCommit: 'abc123', indexedAt: 'x', commitsBehind: 2 },
+      });
+      const { impactCommand } = await import('../../src/cli/tool.js');
+
+      await impactCommand('auth', { maxTokens: '100', stalePolicy: 'error' });
+
+      expect(JSON.parse(writeSyncMock.mock.calls[0][1]).error).toContain('Increase maxTokens');
+      expect(stderrText()).toBe('Index is 2 commits behind HEAD\n');
+      expect(process.exitCode).toBe(1);
+    });
+
     // The backend attaches no staleness field to check, detect_changes or trace,
     // so `error` measures the index itself — and only under `error`.
     const returnsFromIndex = (result: unknown, lastCommit = 'abc123') => {

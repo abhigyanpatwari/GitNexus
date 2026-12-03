@@ -348,6 +348,7 @@ export async function impactCommand(
     cliWarnKey('tool.warn.unknownKind', { kind: options.kind });
   }
 
+  let staled: Awaited<ReturnType<typeof stalePolicy>> | undefined;
   try {
     const backend = await getBackend();
     const parsedLimit = parseLimit(options?.limit);
@@ -378,7 +379,7 @@ export async function impactCommand(
       offset: parsedOffset,
       summaryOnly: options?.summaryOnly ?? undefined,
     });
-    const staled = await stalePolicy(backend, 'impact', impactArgs, options);
+    staled = await stalePolicy(backend, 'impact', impactArgs, options);
     const result = staled.result;
     // Client-side cap of the affected-list payload to --limit (parity with the
     // other tool commands). The backend already paginates byDepth per level to
@@ -399,6 +400,8 @@ export async function impactCommand(
     if (err instanceof ImpactBudgetExceededError) {
       output(err.toJSONText());
       process.exitCode = 1;
+      // The result was read before the budget check, so its index can still fail the policy.
+      if (staled) reportStalePolicy(staled);
       return;
     }
     // Belt-and-suspenders: catch infrastructure failures (getBackend, callTool transport)
