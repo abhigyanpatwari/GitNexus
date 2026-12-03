@@ -9,13 +9,19 @@ import {
   rustMergeBindings,
   resolveRustImportTarget,
   rustWildcardCollisionNamespaces,
+  rustRestrictionAdmits,
+  rustNamedItems,
   rustModuleItemsNamed,
   rustWildcardItems,
   rustWildcardNames,
 } from './index.js';
-import { populateRustOwners } from './method-owners.js';
+import { populateRustOwners, populateRustWorkspaceOwners } from './method-owners.js';
 import { populateRustMacroScopes } from './macro-scope.js';
-import { resolveRustQualifiedCallee, resolveRustQualifiedFreeCall } from './qualified-call.js';
+import {
+  prepareRustQualifiedCalls,
+  resolveRustQualifiedCallee,
+  resolveRustQualifiedFreeCall,
+} from './qualified-call.js';
 import { populateRustRangeBindings } from './range-binding.js';
 import {
   isClassLike,
@@ -29,7 +35,8 @@ import type { HeritageTypeArgumentSink } from '../../scope-resolution/utils/gene
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import { generateId } from '../../../../lib/utils.js';
 import { rustIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
-import { loadRustCargoTargets } from './cargo-targets.js';
+import { rustImportRestrictionKey } from './module-tree.js';
+import { loadRustResolutionConfig } from './cargo-targets.js';
 
 /**
  * Emit Rust `S IMPLEMENTS T` edges from `impl T for S` trait implementations.
@@ -167,7 +174,7 @@ export const rustScopeResolver: ScopeResolver = {
   language: SupportedLanguages.Rust,
   languageProvider: rustProvider,
   importEdgeReason: 'rust-scope: use',
-  loadResolutionConfig: loadRustCargoTargets,
+  loadResolutionConfig: loadRustResolutionConfig,
 
   resolveImportTarget: (targetRaw, fromFile, allFilePaths, resolutionConfig, context) =>
     resolveRustImportTarget(targetRaw, fromFile, allFilePaths, resolutionConfig, context),
@@ -179,6 +186,9 @@ export const rustScopeResolver: ScopeResolver = {
   filterWildcardNames: rustWildcardNames,
   exclusiveWildcardReexports: true,
   wildcardCollisionNamespaces: rustWildcardCollisionNamespaces,
+  importRestrictionAdmits: rustRestrictionAdmits,
+  importRestrictionKey: rustImportRestrictionKey,
+  namedItems: rustNamedItems,
   moduleItemsNamed: rustModuleItemsNamed,
   // A glob of an inline `mod` binds that module's own items, not its file's.
   wildcardItems: rustWildcardItems,
@@ -197,7 +207,8 @@ export const rustScopeResolver: ScopeResolver = {
   // is known, before imported-return propagation follows the remaining paths.
   // The owner was found as a type, so it is read as one: a fn of its name is
   // another namespace.
-  populateNamespaceSiblings: (parsedFiles, scopes) => {
+  populateNamespaceSiblings: (parsedFiles, scopes, { resolutionConfig }) => {
+    prepareRustQualifiedCalls(parsedFiles, scopes, resolutionConfig);
     populateRustMacroScopes(parsedFiles, scopes);
     for (const parsed of parsedFiles) {
       for (const scope of parsed.scopes) {
@@ -230,6 +241,7 @@ export const rustScopeResolver: ScopeResolver = {
     emitRustTraitImplEdges(graph, parsedFiles, nodeLookup, scopes, recordTypeArguments),
 
   populateOwners: (parsed: ParsedFile) => populateRustOwners(parsed),
+  populateWorkspaceOwners: populateRustWorkspaceOwners,
 
   isSuperReceiver: () => false,
 

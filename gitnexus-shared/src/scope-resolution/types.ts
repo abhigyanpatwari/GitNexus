@@ -117,10 +117,7 @@ export type ParsedImport = ParsedImportSyntax & {
   readonly bindsAtLexicalScope?: boolean;
   /** An export dependency publishes names without importing them locally. */
   readonly exportsOnly?: boolean;
-  /** The module the names this import binds are visible within, when narrower
-   *  than everywhere its module is reachable: the spelling of
-   *  `SymbolDefinition.restrictedVisibility` (Rust: `self` for a private `use`,
-   *  `crate` for `pub(crate) use`). Absent says nothing. */
+  /** Provider-defined module boundary for names published by this import. */
   readonly restrictedVisibility?: string;
   /** Ordered namespace filters retained from the source declaration. */
   readonly nameFilters?: readonly {
@@ -494,12 +491,7 @@ export interface ParsedTypeBinding {
    */
   readonly declaredSpelling?: string;
   readonly source: TypeRef['source'];
-  /**
-   * Optional override for `TypeRef.lookupPurpose`. The extractor reads an
-   * inferred binding's name as a VALUE (`new User()`, `make()`); a grammar whose
-   * inferred form names a TYPE (a struct literal `User { .. }`) sets
-   * `'type'`, so a value of the same name cannot type the binding.
-   */
+  /** The namespace in which the source expression identifies its inferred type. */
   readonly lookupPurpose?: LookupPurpose;
 }
 
@@ -545,6 +537,8 @@ export interface Callsite {
  * bounded-fixpoint linking (RFC §3.2).
  */
 export interface ImportEdge {
+  /** Namespace subset surviving the import path and its collisions. */
+  readonly bindingNamespaces?: readonly string[];
   readonly nameFilters?: ParsedImport['nameFilters'];
   readonly atRange?: Range;
   /** How this scope sees the imported name (after alias). */

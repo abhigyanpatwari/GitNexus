@@ -16,11 +16,13 @@ export {
   rustBindingScopeFor,
   rustImportOwningScope,
   rustWildcardCollisionNamespaces,
+  rustRestrictionAdmits,
   rustReceiverBinding,
 } from './simple-hooks.js';
 export {
   resolveRustImportTarget,
   rustModuleItemsNamed,
+  rustNamedItems,
   rustWildcardItems,
   rustWildcardNames,
   type RustResolveContext,

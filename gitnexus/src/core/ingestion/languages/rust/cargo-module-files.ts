@@ -1,6 +1,7 @@
 import path from 'node:path';
 import type Parser from 'tree-sitter';
 import { splitRustUseDeclaration } from './import-decomposer.js';
+import { canonicalRustIdent, isExcludedRustItem } from './visibility.js';
 
 export interface RustModuleLink {
   readonly module: string;
@@ -91,6 +92,11 @@ function hasExpandingArguments(tokens: Parser.SyntaxNode): boolean {
   return false;
 }
 
+function moduleName(node: Parser.SyntaxNode): string | undefined {
+  const name = node.childForFieldName('name')?.text;
+  return name === undefined ? undefined : canonicalRustIdent(name);
+}
+
 /** Visit every item of a file's modules: its own and its inline `mod` blocks'. */
 function forEachModuleItem(
   root: Parser.SyntaxNode,
@@ -100,10 +106,11 @@ function forEachModuleItem(
   while (pending.length > 0) {
     const { node, module } = pending.pop()!;
     for (const child of node.namedChildren) {
+      if (isExcludedRustItem(child)) continue;
       visit(child, module);
       if (child.type !== 'mod_item') continue;
       const body = child.childForFieldName('body');
-      const name = child.childForFieldName('name')?.text;
+      const name = moduleName(child);
       if (body && name)
         pending.push({ node: body, module: [module, name].filter(Boolean).join('::') });
     }
@@ -153,7 +160,8 @@ export function rustModuleNames(root: Parser.SyntaxNode): ReadonlyMap<string, Ru
   of('');
   forEachModuleItem(root, (child, module) => {
     const own = of(module);
-    const name = (child.childForFieldName('alias') ?? child.childForFieldName('name'))?.text;
+    const raw = (child.childForFieldName('alias') ?? child.childForFieldName('name'))?.text;
+    const name = raw === undefined ? undefined : canonicalRustIdent(raw);
     if (name) own.names.add(name);
     // An empty inline module still answers for its (absent) names.
     if (child.type === 'mod_item' && name && child.childForFieldName('body')) {
@@ -195,6 +203,44 @@ function literalPath(text: string): string | undefined {
   }
 }
 
+export interface RustModuleDeclaration {
+  readonly owner: string;
+  readonly name: string;
+  readonly inline: boolean;
+  readonly path?: string;
+  readonly resolvedFile?: string;
+}
+
+/** Module discovery facts retained by the single-file parser. A dynamic or
+ * malformed path cannot establish a relationship to a conventional file. */
+export function rustModuleDeclarations(root: Parser.SyntaxNode): readonly RustModuleDeclaration[] {
+  const declarations: RustModuleDeclaration[] = [];
+  forEachModuleItem(root, (item, owner) => {
+    if (item.type !== 'mod_item') return;
+    const name = moduleName(item);
+    if (name === undefined) return;
+    const attrs: Parser.SyntaxNode[] = [];
+    for (let node = item.previousNamedSibling; node; node = node.previousNamedSibling) {
+      if (node.type === 'line_comment' || node.type === 'block_comment') continue;
+      if (node.type !== 'attribute_item') break;
+      const attribute = node.namedChildren[0];
+      if (attribute !== undefined) attrs.push(attribute);
+    }
+    if (attrs.some((attr) => attr.namedChildren[0]?.text === 'cfg_attr')) return;
+    const overrides = attrs.filter((attr) => attr.namedChildren[0]?.text === 'path');
+    const value = overrides[0]?.childForFieldName('value')?.text;
+    const override = value === undefined ? undefined : literalPath(value);
+    if (overrides.length > 1 || (overrides.length === 1 && override === undefined)) return;
+    declarations.push({
+      owner,
+      name,
+      inline: item.childForFieldName('body') !== null,
+      ...(override === undefined ? {} : { path: override }),
+    });
+  });
+  return declarations;
+}
+
 /** External modules reachable from one source file; undefined is incomplete. */
 export function rustModuleFiles(
   root: Parser.SyntaxNode,
@@ -214,8 +260,9 @@ export function rustModuleFiles(
   const scan = [root];
   while (scan.length) {
     const node = scan.pop()!;
+    if (isExcludedRustItem(node)) continue;
     if (node.type === 'macro_definition' || node.type === 'mod_item') {
-      const name = node.childForFieldName('name')?.text;
+      const name = moduleName(node);
       if (name) shadowed.add(name);
       // macro_rules textual scope can extend into child module files. Without
       // expansion/scope receipts, do not assume their same-named calls are std.
@@ -242,7 +289,7 @@ export function rustModuleFiles(
     const owner: string[] = [];
     let localModuleScope = true;
     for (let parent = node.parent; parent && parent !== root; parent = parent.parent) {
-      if (parent.type === 'mod_item') owner.unshift(parent.childForFieldName('name')?.text ?? '');
+      if (parent.type === 'mod_item') owner.unshift(moduleName(parent) ?? '');
       if (
         parent.type === 'function_item' ||
         parent.type === 'block' ||
@@ -267,10 +314,7 @@ export function rustModuleFiles(
       for (const part of parts) {
         body =
           body?.namedChildren
-            .find(
-              (child) =>
-                child.type === 'mod_item' && child.childForFieldName('name')?.text === part,
-            )
+            .find((child) => child.type === 'mod_item' && moduleName(child) === part)
             ?.childForFieldName('body') ?? undefined;
       }
       if (parts.length > 0 && body !== undefined) continue;
@@ -327,6 +371,7 @@ export function rustModuleFiles(
       }
       const attrs = attributes;
       attributes = [];
+      if (isExcludedRustItem(node)) continue;
       // The current scope captures do not carry extern-crate aliases. Do not
       // certify a negative import-root proof from an incomplete namespace view.
       if (node.type === 'extern_crate_declaration' && node.childForFieldName('alias') !== null) {
@@ -377,7 +422,7 @@ export function rustModuleFiles(
         }
         continue;
       }
-      const name = node.childForFieldName('name')?.text;
+      const name = moduleName(node);
       if (!name) return undefined;
       let override: string | undefined;
       for (const attr of attrs) {

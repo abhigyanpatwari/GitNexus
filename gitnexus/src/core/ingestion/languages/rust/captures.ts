@@ -15,6 +15,8 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+import { isExcludedRustItem, rustVisibilityTokens, canonicalRustIdent } from './visibility.js';
+import { rustModuleDeclarations, type RustModuleDeclaration } from './cargo-module-files.js';
 import { collectRustNameClaims } from './lexical-bindings.js';
 
 const RUST_CALLABLE_CAPTURE_OPTIONS = {
@@ -65,11 +67,8 @@ function rustInlineModulePath(node: SyntaxNode): readonly string[] | null {
   if (module?.type !== 'mod_item') return null;
   const outer = rustInlineModulePath(module);
   const name = module.childForFieldName('name')?.text;
-  return outer === null || name === undefined ? null : [...outer, rustModuleName(name)];
+  return outer === null || name === undefined ? null : [...outer, canonicalRustIdent(name)];
 }
-
-/** A module's name as paths spell it: `mod r#type` is the module `type`. */
-const rustModuleName = (segment: string): string => segment.replace(/^r#/, '');
 
 /**
  * `self`, `self::m…`, `super…`, `crate` or `crate::…`: the module an item's
@@ -80,7 +79,14 @@ function rustVisibilityRestriction(item: SyntaxNode, inline: readonly string[]):
   // crate; it is no item of its own module (`crate::a::m!` is E0433).
   if (item.type === 'macro_definition' && hasAttribute(item, 'macro_export')) return null;
   const modifier = item.namedChildren.find((child) => child.type === 'visibility_modifier');
-  const written = modifier?.text.replaceAll(/\s+/g, '');
+  return restrictionOfModifier(modifier, inline);
+}
+
+function restrictionOfModifier(
+  modifier: SyntaxNode | undefined,
+  inline: readonly string[],
+): string | null {
+  const written = modifier && rustVisibilityTokens(modifier);
   if (written === undefined || written === 'pub(self)') return relativeModule(['self'], inline);
   if (written === 'pub(super)') return relativeModule(['super'], inline);
   if (written === 'pub(crate)') return 'crate';
@@ -91,7 +97,7 @@ function rustVisibilityRestriction(item: SyntaxNode, inline: readonly string[]):
     .slice('pub(in'.length, -1)
     .replace(/^::/, '')
     .split('::')
-    .map(rustModuleName);
+    .map(canonicalRustIdent);
   if (segments[0] === 'self' || segments[0] === 'super') return relativeModule(segments, inline);
   if (segments[0] !== 'crate') segments.unshift('crate');
   return segments.join('::');
@@ -126,18 +132,14 @@ function withGlobRestriction(captures: CaptureMatch[], useNode: SyntaxNode): Cap
   const inline = rustInlineModulePath(useNode);
   const restriction = inline === null ? null : rustVisibilityRestriction(useNode, inline);
   if (restriction === null) return captures;
-  return captures.map((capture) =>
-    capture['@import.kind']?.text === 'wildcard'
-      ? {
-          ...capture,
-          '@import.restricted-visibility': syntheticCapture(
-            '@import.restricted-visibility',
-            useNode,
-            restriction,
-          ),
-        }
-      : capture,
-  );
+  return captures.map((capture) => ({
+    ...capture,
+    '@import.restricted-visibility': syntheticCapture(
+      '@import.restricted-visibility',
+      useNode,
+      restriction,
+    ),
+  }));
 }
 
 /** Is `item` preceded by the outer attribute `#[name]` or `#[name(…)]`? */
@@ -158,6 +160,7 @@ function hasAttribute(item: SyntaxNode, name: string): boolean {
  * 1-based, as capture ranges are, so textual order can be compared.
  */
 export interface RustMacroFacts {
+  readonly moduleDeclarations?: readonly RustModuleDeclaration[];
   readonly macros: readonly {
     readonly name: string;
     readonly line: number;
@@ -185,7 +188,7 @@ function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
       mods.push({ name: name.replace(/^r#/, ''), line, macroUse: hasAttribute(node, 'macro_use') });
     }
   }
-  return { macros, mods };
+  return { macros, mods, moduleDeclarations: rustModuleDeclarations(root) };
 }
 
 /** `LanguageProvider.collectCaptureSideChannel`: the facts the last capture pass recorded. */
@@ -211,7 +214,12 @@ export function emitRustScopeCaptures(
   }
 
   const facts = rustMacroFacts(tree.rootNode);
-  if (facts.macros.length > 0 || facts.mods.length > 0) macroFactsByFile.set(filePath, facts);
+  if (
+    facts.macros.length > 0 ||
+    facts.mods.length > 0 ||
+    (facts.moduleDeclarations?.length ?? 0) > 0
+  )
+    macroFactsByFile.set(filePath, facts);
   const rawMatches = getRustScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
   const nameClaims = collectRustNameClaims(tree.rootNode);
@@ -227,10 +235,7 @@ export function emitRustScopeCaptures(
     for (const c of m.captures) {
       const tag = '@' + c.name;
       if (tag.startsWith('@_')) continue;
-      grouped[tag] =
-        tag === '@declaration.type-parameters'
-          ? rustTypeListCapture(tag, c.node)
-          : nodeToCapture(tag, c.node);
+      grouped[tag] = rustScopeCapture(tag, c.node);
       nodeMap[tag] = c.node;
     }
     if (Object.keys(grouped).length === 0) continue;
@@ -252,6 +257,7 @@ export function emitRustScopeCaptures(
     if (grouped['@import.statement'] !== undefined) {
       const useNode = nodeIfType(nodeMap['@import.statement'], 'use_declaration');
       if (useNode !== null) {
+        if (isExcludedRustItem(useNode)) continue;
         out.push(...withGlobRestriction(splitRustUseDeclaration(useNode), useNode));
         continue;
       }
@@ -266,19 +272,8 @@ export function emitRustScopeCaptures(
       );
     }
 
-    const structNode = nodeMap['@declaration.struct'];
-    if (
-      structNode !== undefined &&
-      (structNode.type === 'union_item' ||
-        (structNode.type === 'struct_item' &&
-          structNode.childForFieldName('body')?.type === 'field_declaration_list'))
-    ) {
-      grouped['@declaration.type-namespace-only'] = syntheticCapture(
-        '@declaration.type-namespace-only',
-        structNode,
-        'true',
-      );
-    }
+    captureStructNamespaces(grouped, nodeMap['@declaration.struct']);
+    captureVariantArity(grouped, nodeMap['@declaration.constructor']);
 
     // Synthesize self receiver bindings for methods inside impl blocks
     let cachedImplLookup: { fnNode: SyntaxNode; implNode: SyntaxNode | null } | undefined;
@@ -421,6 +416,76 @@ export function emitRustScopeCaptures(
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, RUST_CALLABLE_CAPTURE_OPTIONS));
 
   return out;
+}
+
+function captureVariantArity(
+  grouped: Record<string, Capture>,
+  variant: SyntaxNode | undefined,
+): void {
+  if (!variant) return;
+  const body = variant.childForFieldName('body');
+  if (body?.type !== 'ordered_field_declaration_list') return;
+  const count = String(body.childrenForFieldName('type').length);
+  grouped['@declaration.parameter-count'] = syntheticCapture(
+    '@declaration.parameter-count',
+    variant,
+    count,
+  );
+}
+
+function captureStructNamespaces(
+  grouped: Record<string, Capture>,
+  item: SyntaxNode | undefined,
+): void {
+  if (!item) return;
+  const body = item.childForFieldName('body');
+  if (item.type === 'union_item' || body?.type === 'field_declaration_list') {
+    grouped['@declaration.type-namespace-only'] = syntheticCapture(
+      '@declaration.type-namespace-only',
+      item,
+      'true',
+    );
+    return;
+  }
+  if (body?.type !== 'ordered_field_declaration_list') return;
+  const inline = rustInlineModulePath(item) ?? [];
+  const restrictions = new Set<string>();
+  const fields = body.childrenForFieldName('type');
+  for (const field of fields) {
+    let previous = field.previousNamedSibling;
+    while (previous?.type === 'block_comment' || previous?.type === 'line_comment')
+      previous = previous.previousNamedSibling;
+    const modifier = previous?.type === 'visibility_modifier' ? previous : undefined;
+    const boundary = restrictionOfModifier(modifier, inline);
+    if (boundary !== null) restrictions.add(boundary);
+  }
+  grouped['@declaration.tuple-constructor-arity'] = syntheticCapture(
+    '@declaration.tuple-constructor-arity',
+    item,
+    String(fields.length),
+  );
+  if (restrictions.size)
+    grouped['@declaration.value-namespace-restrictions'] = syntheticCapture(
+      '@declaration.value-namespace-restrictions',
+      item,
+      JSON.stringify([...restrictions]),
+    );
+}
+
+function rustScopeCapture(tag: string, node: SyntaxNode): Capture {
+  if (tag === '@declaration.type-parameters') return rustTypeListCapture(tag, node);
+  if (
+    node.type === 'scoped_identifier' &&
+    (tag === '@reference.qualified-name' || tag === '@type-binding.type')
+  ) {
+    // Type arguments specialize the owner, leaving its declaration and member
+    // unchanged. Their AST boundaries also handle nested paths and const expressions.
+    const path = node.childForFieldName('path');
+    const owner = path?.type === 'generic_type' ? path.childForFieldName('type') : undefined;
+    const name = node.childForFieldName('name');
+    if (owner && name) return syntheticCapture(tag, node, owner.text + '::' + name.text);
+  }
+  return nodeToCapture(tag, node);
 }
 
 /** Hide nested block comments before the shared type-list reader scans their punctuation. */

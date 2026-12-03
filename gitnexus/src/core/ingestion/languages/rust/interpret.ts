@@ -28,52 +28,34 @@ export function interpretRustImport(captures: CaptureMatch): ParsedImport | null
   const alias = captures['@import.alias']?.text;
   if (kind === undefined || source === undefined) return null;
 
-  // A private or restricted `use m::*` binds m's names here and republishes them
-  // only within its own visibility, which the import target follows.
+  // The parser marks a module-level use with the boundary it can publish to.
+  // Function-local imports bind locally and do not enter a module's export closure.
+  const restriction = captures['@import.restricted-visibility']?.text;
   if (kind === 'wildcard') {
     if (captures['@import.reexport'] !== undefined) return { kind: 'wildcard', targetRaw: source };
-    const restrictedVisibility = captures['@import.restricted-visibility']?.text;
-    if (restrictedVisibility === 'crate') {
-      return { kind: 'wildcard', targetRaw: source, restrictedVisibility };
-    }
-    return {
-      kind: 'wildcard',
-      targetRaw: source,
-      reexportsName: false,
-      ...(restrictedVisibility === undefined ? {} : { restrictedVisibility }),
-    };
+    if (restriction !== undefined)
+      return { kind: 'wildcard', targetRaw: source, restrictedVisibility: restriction };
+    return { kind: 'wildcard', targetRaw: source, reexportsName: false };
   }
-  if (kind === 'namespace') {
-    if (name === undefined) return null;
-    return { kind: 'namespace', localName: name, importedName: name, targetRaw: source };
-  }
-  if (kind === 'reexport') {
-    if (name === undefined) return null;
-    const originalName = captures['@import.original-name']?.text;
-    return {
-      kind: 'reexport',
-      localName: alias ?? name,
-      importedName: originalName ?? name,
-      targetRaw: source,
-    };
-  }
-  // kind === 'named'
   if (name === undefined) return null;
-  const originalName = captures['@import.original-name']?.text;
-  if (alias !== undefined)
+  const visibility =
+    restriction === undefined ? {} : { restrictedVisibility: restriction, reexportsName: true };
+  if (kind === 'namespace')
     return {
-      kind: 'alias',
-      localName: alias,
-      importedName: originalName ?? name,
-      alias,
+      kind: 'namespace',
+      localName: name,
+      importedName: name,
       targetRaw: source,
+      ...visibility,
     };
-  return {
-    kind: 'named',
-    localName: name,
-    importedName: originalName ?? name,
+  const base = {
+    localName: alias ?? name,
+    importedName: captures['@import.original-name']?.text ?? name,
     targetRaw: source,
+    ...visibility,
   };
+  if (kind === 'reexport') return { ...base, kind: 'reexport' };
+  return alias === undefined ? { ...base, kind: 'named' } : { ...base, kind: 'alias', alias };
 }
 
 // ─── interpretTypeBinding ─────────────────────────────────────────────────

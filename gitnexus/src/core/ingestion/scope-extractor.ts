@@ -799,6 +799,10 @@ function buildDefFromDeclarationMatch(
   const isSynthetic = parseBooleanCapture(match['@declaration.is-synthetic']);
   const restrictedVisibility = match['@declaration.restricted-visibility']?.text;
   const typeNamespaceOnly = match['@declaration.type-namespace-only'] !== undefined;
+  const valueNamespaceRestrictions = parseJsonStringArrayCapture(
+    match['@declaration.value-namespace-restrictions'],
+  );
+  const tupleConstructorArity = parseIntCapture(match['@declaration.tuple-constructor-arity']);
   // Tri-state on purpose: only a producer that saw the file's export surface
   // emits the marker, and both `true` and `false` are verdicts (see
   // `SymbolDefinition.isExported`). Absent stays absent.
@@ -836,6 +840,8 @@ function buildDefFromDeclarationMatch(
     ...(isSynthetic === true ? { isSynthetic: true } : {}),
     ...(restrictedVisibility !== undefined ? { restrictedVisibility } : {}),
     ...(typeNamespaceOnly ? { typeNamespaceOnly: true as const } : {}),
+    ...(valueNamespaceRestrictions && { valueNamespaceRestrictions }),
+    ...(tupleConstructorArity !== undefined && { tupleConstructorArity }),
     ...(match['@declaration.property-owner-origin']
       ? { propertyOwnerOrigin: match['@declaration.property-owner-origin'].range }
       : {}),
@@ -2092,6 +2098,9 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@reference.arity',
   '@reference.parameter-types',
   '@reference.parameter-type-classes',
+  '@declaration.tuple-constructor-arity',
+  '@declaration.value-namespace-restrictions',
+  '@declaration.type-namespace-only',
   '@declaration.parameter-count',
   '@declaration.required-parameter-count',
   '@declaration.parameter-types',

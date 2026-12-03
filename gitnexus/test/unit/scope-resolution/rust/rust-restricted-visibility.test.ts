@@ -29,8 +29,8 @@ pub mod supervisor {
     }
 }
 pub(in a) fn legacy_relative() {}
-pub(in crate::r#type) fn raw_path() {}
 pub mod r#type {
+    pub(in crate::a::b::r#type) fn raw_path() {}
     fn raw_private() {}
 }
 pub struct Widget;
@@ -71,7 +71,7 @@ describe('Rust restricted visibility', () => {
     // Rust 2015 reads a bare path from the crate root (2018 rejects one).
     ['legacy_relative', 'crate::a'],
     // `r#type` is the module `type`, whose files live in `type/`.
-    ['raw_path', 'crate::type'],
+    ['raw_path', 'crate::a::b::type'],
     ['raw_private', 'self::type'],
     ['Widget', undefined],
     // A method is no module item: impls decide where it is reachable.

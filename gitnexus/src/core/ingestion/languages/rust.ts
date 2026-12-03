@@ -1,4 +1,5 @@
 import { rustRenameProvider } from './rust/rename.js';
+import { rustBuildModuleDirectory } from './rust/build-module-directory.js';
 /**
  * Rust Language Provider
  *
@@ -130,6 +131,7 @@ export const rustProvider = defineLanguage({
   rename: rustRenameProvider,
   id: SupportedLanguages.Rust,
   extensions: ['.rs'],
+  declaredSourceDirectory: rustBuildModuleDirectory,
   entryPointPatterns: [/^(get|post|put|delete)_handler$/i, /^handle_/, /^new$/, /^run$/, /^spawn/],
   astFrameworkPatterns: [
     {
@@ -165,7 +167,9 @@ export const rustProvider = defineLanguage({
       patterns: ['#[tokio::main]', '#[tokio::test]'],
     },
   ] satisfies AstFrameworkPatternConfig[],
-  treeSitterQueries: RUST_QUERIES,
+  treeSitterQueries:
+    RUST_QUERIES +
+    `\n(enum_variant name: (identifier) @name body: (ordered_field_declaration_list)) @definition.constructor\n`,
   typeConfig: rustConfig,
   exportChecker: rustExportChecker,
   mroStrategy: 'qualified-syntax',

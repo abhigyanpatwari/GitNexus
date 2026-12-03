@@ -9,7 +9,8 @@ import type {
 } from 'gitnexus-shared';
 import type { ImportResolutionWorkspace } from '../../scope-resolution/contract/scope-resolver.js';
 import { rustCargoTargetRoots, rustFilesShareCargoTarget } from './cargo-targets.js';
-import { rustNearestLayoutCrateRoot } from './import-target.js';
+import { rustNearestLayoutCrateRoot, rustInlineScopePath } from './import-target.js';
+import { rustLogicalVisibility } from './module-tree.js';
 
 const RUST_TYPE_NAMESPACE: ReadonlySet<string> = new Set([
   'Namespace',
@@ -35,70 +36,98 @@ export function rustWildcardCollisionNamespaces(
   def: SymbolDefinition,
   importingFile: string,
   workspace: ImportResolutionWorkspace,
+  importingScope?: ScopeId,
+  source?: ParsedImport,
 ): readonly string[] {
-  if (!rustVisibilityAdmits(def, importingFile, workspace)) return INVISIBLE;
+  if (
+    !rustRestrictionAdmits(
+      def.restrictedVisibility,
+      def.filePath,
+      importingFile,
+      workspace,
+      importingScope,
+      source,
+    )
+  )
+    return INVISIBLE;
   if (def.type === 'Struct') {
-    return def.typeNamespaceOnly === true ? TYPE : TYPE_AND_VALUE;
+    if (def.typeNamespaceOnly) return TYPE;
+    const restricted = def.valueNamespaceRestrictions?.some(
+      (restriction) =>
+        !rustRestrictionAdmits(
+          restriction,
+          def.filePath,
+          importingFile,
+          workspace,
+          importingScope,
+          source,
+        ),
+    );
+    return restricted ? TYPE : TYPE_AND_VALUE;
   }
   if (RUST_TYPE_NAMESPACE.has(def.type)) return TYPE;
   return def.type === 'Macro' ? MACRO : VALUE;
 }
 
-/**
- * Is `file` inside the module `def`'s visibility reaches
- * (`SymbolDefinition.restrictedVisibility`)? Cargo says which files share a
- * crate and where its root sits; otherwise the file layout does. A `mod.rs`,
- * `lib.rs`, `main.rs` or `build.rs` holds its directory's modules, `a.rs`
- * those under `a/`, and a crate root at the repository root every file. The
- * declaring file itself is inside, inline modules included. `#[path]` reads as
- * outside.
- */
-function rustVisibilityAdmits(
-  def: SymbolDefinition,
-  file: string,
-  workspace: ImportResolutionWorkspace,
-): boolean {
-  return rustRestrictionAdmits(def.restrictedVisibility, def.filePath, file, workspace);
-}
-
-/** Is `file` inside `restriction`, a visibility written in `declaringFile`? */
+/** Visibility first follows the logical module under its selected crate root.
+ * Standalone files without module declarations retain their layout context. */
 export function rustRestrictionAdmits(
   restriction: string | undefined,
   declaringFile: string,
   file: string,
   workspace: ImportResolutionWorkspace,
+  importingScope?: ScopeId,
+  source?: ParsedImport,
 ): boolean {
-  if (restriction === undefined || file === declaringFile) return true;
-  const [head, ...rest] = restriction.split('::');
-  if (head !== 'crate') return isWithin(file, rustModuleDir(declaringFile), [head!, ...rest]);
+  if (restriction === undefined) return true;
+  const inline = rustInlineScopePath(importingScope, workspace.parsedFiles);
+  const logical = rustLogicalVisibility(
+    restriction,
+    declaringFile,
+    file,
+    inline,
+    source,
+    workspace,
+  );
+  if (logical !== undefined) return logical;
   const shared = rustFilesShareCargoTarget(workspace.resolutionConfig, declaringFile, file);
-  if (shared === false || (shared === true && rest.length === 0)) return shared;
-  return rustCrateDirs(declaringFile, workspace).some((dir) => isWithin(file, dir, rest));
+  if (shared === false) return false;
+  if (shared === undefined && rustCrateDir(file) !== rustCrateDir(declaringFile)) return false;
+  const [head, ...rest] = restriction.split('::');
+  if (head === 'crate' && rest.length === 0 && shared === true) return true;
+  if (head === 'crate')
+    return rustCrateDirs(declaringFile, workspace).some((dir) => isWithin(file, inline, dir, rest));
+  return isWithin(file, inline, rustModuleDir(declaringFile, workspace), [head!, ...rest]);
 }
 
-/** Is `file` in the module `path` names from the module whose files are in `dir`? */
-function isWithin(file: string, dir: string, path: readonly string[]): boolean {
+function isWithin(file: string, inline: string, dir: string, path: readonly string[]): boolean {
   for (const segment of path) {
     if (segment === 'super') dir = dir.slice(0, dir.lastIndexOf('/', dir.length - 2) + 1);
     else if (segment !== 'self') dir += `${segment}/`;
   }
-  return file.startsWith(dir) || (dir !== '' && file === `${dir.slice(0, -1)}.rs`);
+  const moduleDir = file.replace(/(?:\/|^)(?:mod|lib|main)\.rs$/, '/').replace(/\.rs$/, '/');
+  return `${moduleDir}${inline.replaceAll('::', '/')}/`.startsWith(dir);
 }
 
 /** The directories `file`'s crates keep their root modules in. */
 function rustCrateDirs(file: string, workspace: ImportResolutionWorkspace): readonly string[] {
   const roots = rustCargoTargetRoots(workspace.resolutionConfig, file);
-  if (roots !== undefined) return [...roots].map(rustModuleDir);
+  if (roots !== undefined)
+    return [...roots].map((root) => root.slice(0, root.lastIndexOf('/') + 1));
   const dir = rustCrateDir(file);
   if (dir !== '') return [dir];
   const root = rustNearestLayoutCrateRoot(file, workspace, workspace.allFilePaths);
-  return [root === null ? '' : rustModuleDir(root)];
+  return [root === null ? '' : root.slice(0, root.lastIndexOf('/') + 1)];
 }
 
 /** The directory holding the files of `moduleFile`'s child modules. */
-function rustModuleDir(moduleFile: string): string {
+function rustModuleDir(moduleFile: string, workspace: ImportResolutionWorkspace): string {
   const slash = moduleFile.lastIndexOf('/');
-  return ['mod.rs', 'lib.rs', 'main.rs', 'build.rs'].includes(moduleFile.slice(slash + 1))
+  const name = moduleFile.slice(slash + 1);
+  const root = rustCargoTargetRoots(workspace.resolutionConfig, moduleFile)?.has(moduleFile);
+  return root ||
+    ['mod.rs', 'lib.rs', 'main.rs'].includes(name) ||
+    (name === 'build.rs' && rustCrateDir(moduleFile) === '')
     ? moduleFile.slice(0, slash + 1)
     : `${moduleFile.slice(0, -'.rs'.length)}/`;
 }

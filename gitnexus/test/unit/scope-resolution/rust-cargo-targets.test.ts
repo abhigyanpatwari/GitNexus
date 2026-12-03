@@ -70,17 +70,14 @@ describe('Cargo manifest target metadata', () => {
       .filter((entry) => entry !== null);
     // A private glob republishes only within its module (`self`).
     expect(imports).toEqual([
-      { kind: 'wildcard', targetRaw: keyword, reexportsName: false, restrictedVisibility: 'self' },
+      { kind: 'wildcard', targetRaw: keyword, restrictedVisibility: 'self' },
     ]);
   });
 
   it.each([
     ['pub use m::*;', [{ kind: 'wildcard', targetRaw: 'm' }]],
     ['pub(crate) use m::*;', [{ kind: 'wildcard', targetRaw: 'm', restrictedVisibility: 'crate' }]],
-    [
-      'use m::*;',
-      [{ kind: 'wildcard', targetRaw: 'm', reexportsName: false, restrictedVisibility: 'self' }],
-    ],
+    ['use m::*;', [{ kind: 'wildcard', targetRaw: 'm', restrictedVisibility: 'self' }]],
   ])('preserves each glob re-export visibility: %s', (src, expected) => {
     const imports = emitRustScopeCaptures(src, 'fixture.rs')
       .map(interpretRustImport)

@@ -82,12 +82,16 @@ export function populateRustMacroScopes(
     return result;
   };
 
-  for (const file of parsedFiles) {
+  const bindTextualMacros = (file: ParsedFile): void => {
     const own = new Set(rustMacroFactsOf(file).macros.map((fact) => fact.name));
     for (const def of [...inheritedBy(file.filePath), ...macroUseChildren(file, Infinity)]) {
       const name = def.qualifiedName?.split('.').pop();
       if (name !== undefined && !own.has(name)) bind(file, name, def);
     }
+  };
+
+  for (const file of parsedFiles) {
+    bindTextualMacros(file);
     const root = rustLayoutCrateRootOf(file.filePath, context, files);
     if (root === null) continue;
     for (const site of file.referenceSites) {

@@ -13,6 +13,7 @@ import {
   rustModuleNames,
   rustPublicUses,
   type RustGlobCheck,
+  type RustModuleDeclaration,
   type RustModuleLink,
   type RustModuleNames,
 } from './cargo-module-files.js';
@@ -233,6 +234,56 @@ export function rustUsesRelativeImportPaths(
   file: string,
 ): boolean | null | undefined {
   return config instanceof RustCargoTargets ? config.relativeUseByFile.get(file) : undefined;
+}
+
+/** Read Cargo's existing logical child links, including files omitted by the graph scanner. */
+export function rustCargoModuleDeclarations(
+  config: unknown,
+): ReadonlyMap<string, readonly RustModuleDeclaration[]> | undefined {
+  if (!(config instanceof RustCargoTargets)) return undefined;
+  const files = new Map<string, RustModuleDeclaration[]>();
+  for (const file of config.targetsByFile.keys()) files.set(file, []);
+  for (const [key, children] of config.moduleChildren) {
+    const [file, module] = JSON.parse(key) as [string, string];
+    const parts = module.split('::');
+    const name = parts.pop()!;
+    const owner = parts.join('::');
+    for (const child of children) {
+      files.get(file)?.push({ name, owner, inline: child.module !== '', resolvedFile: child.file });
+    }
+  }
+  return files;
+}
+
+/** A repository directory can supply the conventional crate name of a sibling library. */
+export class RustLayoutCrateName {
+  constructor(readonly name: string) {}
+}
+
+export function isRustCargoTargetConfig(config: unknown): boolean {
+  return config instanceof RustCargoTargets;
+}
+
+export async function loadRustResolutionConfig(repoPath: string): Promise<unknown> {
+  const targets = await loadRustCargoTargets(repoPath);
+  if (targets !== undefined) return targets;
+  // An unsupported manifest can name its targets independently of the directory.
+  const manifestMissing = await fs.lstat(path.join(repoPath, 'Cargo.toml')).then(
+    () => false,
+    (err: NodeJS.ErrnoException) => err.code === 'ENOENT',
+  );
+  if (!manifestMissing) return undefined;
+  return new RustLayoutCrateName(path.basename(path.resolve(repoPath)).replaceAll('-', '_'));
+}
+
+/** External crate roots available under this name for this target. */
+export function rustCargoExternalRoots(
+  config: unknown,
+  root: string,
+  name: string,
+): ReadonlySet<string> | undefined {
+  if (!(config instanceof RustCargoTargets)) return undefined;
+  return config.rootImports.get(root)?.get(name) ?? new Set();
 }
 
 /** Exact public-use evidence, independent of the capture's coarse reexport kind. */

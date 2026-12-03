@@ -19,6 +19,8 @@
  * to the caller's module before comparison.
  */
 
+import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
+import { rustQualifiedPathClaimsType } from './qualified-call.js';
 import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import {
   rustFilesShareCargoTarget,
@@ -110,6 +112,7 @@ export function rustIsGlobalNameFallbackPlausible(ctx: {
   readonly callerParsed: ParsedFile;
   readonly candidate: SymbolDefinition;
   readonly resolutionConfig?: unknown;
+  readonly scopes?: ScopeResolutionIndexes;
   readonly parsedFileOf?: (filePath: string) => ParsedFile | undefined;
   readonly site: {
     readonly name: string;
@@ -117,12 +120,10 @@ export function rustIsGlobalNameFallbackPlausible(ctx: {
     readonly inScope?: ScopeId;
   };
 }): boolean {
+  if (ctx.site.rawQualifiedName !== undefined) {
+    return !rustQualifiedPathClaimsType(ctx.scopes, ctx.site.inScope, ctx.site.rawQualifiedName);
+  }
   if (ctx.candidate.filePath === ctx.callerParsed.filePath) return true;
-  // A PATH-QUALIFIED call (`User::new(...)`, `crate::a::helper()`) reaches this
-  // tier when the qualifier could not be followed, carrying only its tail name.
-  // It is not a bare-name guess: the source named the path, so the module rule
-  // below would refuse an edge the code spells out.
-  if (ctx.site.rawQualifiedName !== undefined) return true;
 
   const candidateModule = rustModulePathOf(ctx.candidate.filePath);
   const sharesTarget = rustFilesShareCargoTarget(

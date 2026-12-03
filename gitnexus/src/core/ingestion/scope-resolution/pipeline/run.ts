@@ -1198,7 +1198,7 @@ export function runScopeResolution(
   }
   const filterWildcardNames = provider.filterWildcardNames;
   const moduleItemsNamed = provider.moduleItemsNamed;
-  const wildcardItems = provider.wildcardItems;
+  const { wildcardItems, namedItems, importRestrictionAdmits, importRestrictionKey } = provider;
   const wildcardCollisionNamespaces = provider.wildcardCollisionNamespaces;
   const importWorkspace = { parsedFiles, allFilePaths, resolutionConfig };
   const diskScopeSetting = process.env.GITNEXUS_DISK_SCOPE_INDEX?.trim() || undefined;
@@ -1243,8 +1243,26 @@ export function runScopeResolution(
       wildcardCollisionNamespaces:
         wildcardCollisionNamespaces === undefined
           ? undefined
-          : (def, importingFile) =>
-              wildcardCollisionNamespaces(def, importingFile, importWorkspace),
+          : (def, importingFile, scope, source) =>
+              wildcardCollisionNamespaces(def, importingFile, importWorkspace, scope, source),
+      importRestrictionKey:
+        importRestrictionKey &&
+        ((restriction, file) => importRestrictionKey(restriction, file, importWorkspace)),
+      importRestrictionAdmits:
+        importRestrictionAdmits &&
+        ((restriction, declaringFile, file, scope, source) =>
+          importRestrictionAdmits(
+            restriction,
+            declaringFile,
+            file,
+            importWorkspace,
+            scope,
+            source,
+          )),
+      namedItems:
+        namedItems &&
+        ((source, targetFile, fromFile) =>
+          namedItems(source, targetFile, fromFile, importWorkspace)),
       moduleItemsNamed:
         moduleItemsNamed === undefined
           ? undefined
@@ -1253,7 +1271,7 @@ export function runScopeResolution(
         wildcardItems === undefined
           ? undefined
           : (parsedImport, targetFile, importingFile) =>
-              wildcardItems(parsedImport, targetFile, importingFile, parsedFiles),
+              wildcardItems(parsedImport, targetFile, importingFile, parsedFiles, importWorkspace),
       namedImportsBindTopLevelOnly: provider.namedImportsBindTopLevelOnly === true,
       wildcardReexportExcludedNames: provider.wildcardReexportExcludedNames,
     },

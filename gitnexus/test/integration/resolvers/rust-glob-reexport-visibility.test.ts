@@ -1,50 +1,46 @@
 /**
- * Regression tests for Rust glob imports, re-exports, visibility and macro
- * scopes (#4391), on inline fixtures checked against rustc 1.100.1 locally.
- *
- * Each fixture is a Cargo project that was built and run with rustc: its `main`
- * prints which item every call reaches, and the rows below assert the CALLS,
- * USES and IMPORTS edges GitNexus persists for that same source, at both ends.
- * Nothing here invokes rustc or cargo.
- * A NEGATIVE fixture does not compile; its comment names rustc's error. Calls
- * inside `println!`/`format!` are token trees GitNexus does not parse, so every
- * asserted call sits outside a macro.
+ * Rust glob, visibility, and macro regressions (#4391). These projects were
+ * checked against rustc 1.100.1 locally. Each row asserts all graph targets
+ * of the indicated relationship kind from a specific source ID.
  */
-import { describe, it, expect } from 'vitest';
-import { getRelationships, useFixture, type PipelineResult } from './helpers.js';
+import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
+import { isRustCargoTargetConfig } from '../../../src/core/ingestion/languages/rust/cargo-targets.js';
+import { rustScopeResolver } from '../../../src/core/ingestion/languages/rust/scope-resolver.js';
+import { useFixture, type PipelineResult } from './helpers.js';
 
 type Files = Record<string, string>;
+type Mode = 'cargo' | 'layout' | 'fallback';
 
 const MODES = [
-  ['with Cargo metadata', true],
-  ['from the file layout alone', false],
+  ['with Cargo metadata', 'cargo'],
+  ['from the file layout alone', 'layout'],
 ] as const;
+const cargoLoader = vi.spyOn(rustScopeResolver, 'loadResolutionConfig');
+afterAll(() => cargoLoader.mockRestore());
 
-/** Without its manifests GitNexus reads the crate from the file layout alone. */
-const inMode = (files: Files, withCargo: boolean): Files =>
-  withCargo
-    ? files
-    : Object.fromEntries(Object.entries(files).filter(([file]) => !file.endsWith('Cargo.toml')));
+function useRustFixture(prefix: string, files: Files, mode: Mode) {
+  const sources =
+    mode === 'layout'
+      ? Object.fromEntries(Object.entries(files).filter(([file]) => !file.endsWith('Cargo.toml')))
+      : files;
+  const result = useFixture(prefix, sources);
+  beforeAll(async () => {
+    const index = cargoLoader.mock.calls.findIndex(([root]) => root === result().repoPath);
+    expect(index, prefix + ' did not run the Rust target loader').toBeGreaterThanOrEqual(0);
+    const config = await cargoLoader.mock.results[index]!.value;
+    expect(isRustCargoTargetConfig(config), prefix + ' target model').toBe(mode === 'cargo');
+  });
+  return result;
+}
 
-const callsFrom = (result: PipelineResult, source: string): string[] =>
-  getRelationships(result, 'CALLS')
-    .filter((c) => c.source === source)
-    .map((c) => `${c.sourceFilePath}:${c.source} -> ${c.targetFilePath}:${c.target}`)
-    .sort();
-
-const usesFrom = (result: PipelineResult, source: string): string[] =>
-  getRelationships(result, 'USES')
-    .filter((u) => u.source === source && u.targetLabel === 'Macro')
-    .map((u) => `${u.sourceFilePath}:${u.source} -> ${u.targetFilePath}:${u.target}`)
-    .sort();
-
-const importsOf = (result: PipelineResult, file: string): string[] => [
-  ...new Set(
-    getRelationships(result, 'IMPORTS')
-      .filter((r) => r.sourceFilePath === file)
-      .map((r) => r.targetFilePath),
-  ),
-];
+function targets(result: PipelineResult, kind: 'CALLS' | 'USES' | 'IMPORTS', sourceId: string) {
+  expect(result.graph.getNode(sourceId), sourceId).toBeDefined();
+  const ids = new Set<string>();
+  for (const edge of result.graph.iterRelationshipsByType(kind)) {
+    if (edge.sourceId === sourceId) ids.add(edge.targetId);
+  }
+  return [...ids].sort();
+}
 
 const G1A: Files = {
   'Cargo.toml': `[package]
@@ -864,223 +860,241 @@ pub fn call() -> &'static str { f() }
 
 // A1: `pub(crate) use crate::source::*` republishes source's items to the whole
 // crate. rustc: via_glob and via_named both print "source::f".
-describe.each(MODES)('Rust pub(crate) glob barrel (#4391) %s', (_label, withCargo) => {
-  const result = useFixture('rust-crate-glob-barrel', inMode(G1A, withCargo));
+describe.each(MODES)('Rust pub(crate) glob barrel (#4391) %s', (_label, mode) => {
+  const result = useRustFixture('rust-crate-glob-barrel', G1A, mode);
 
-  it.each(['via_glob', 'via_named'])('%s reaches source::f through the barrel', (source) => {
-    expect(callsFrom(result(), source)).toEqual([`src/user.rs:${source} -> src/source.rs:f`]);
+  it.each([
+    ['Function:src/user.rs:globbed.via_glob', ['Function:src/source.rs:f']],
+    ['Function:src/user.rs:via_named', ['Function:src/source.rs:f']],
+  ] as const)('%s binds the expected targets', (source, expected) => {
+    expect(targets(result(), 'CALLS', source)).toEqual(expected);
   });
 });
 
 // B4: a private `use crate::inner::*` is visible in `hidden` and its descendants.
 // NEGATIVE fixture: rustc runs child.rs ("inner::hidden_fn") and rejects peek.rs
 // with E0603 (function import `hidden_fn` is private).
-describe.each(MODES)('Rust private glob import (#4391) %s', (_label, withCargo) => {
-  const result = useFixture('rust-private-glob', inMode(G1B_NEG, withCargo));
+describe.each(MODES)('Rust private glob import (#4391) %s', (_label, mode) => {
+  const result = useRustFixture('rust-private-glob', G1B_NEG, mode);
 
-  it('a descendant module names the item through the private glob', () => {
-    expect(callsFrom(result(), 'from_descendant')).toEqual([
-      'src/hidden/child.rs:from_descendant -> src/inner.rs:hidden_fn',
-    ]);
-  });
-
-  it('a module outside it does not (E0603)', () => {
-    expect(callsFrom(result(), 'outside')).toEqual([]);
+  it.each([
+    ['Function:src/hidden/child.rs:from_descendant', ['Function:src/inner.rs:hidden_fn']],
+    ['Function:src/peek.rs:outside', []],
+  ] as const)('%s binds the expected targets', (source, expected) => {
+    expect(targets(result(), 'CALLS', source)).toEqual(expected);
   });
 });
 
 // A1/B4: a restricted glob brings in only what its own module does not shadow,
 // and a named import follows one only to a file that declares the name.
 // rustc: c prints "real::f", u "barrel::f", y "a::x".
-describe.each(MODES)('Rust restricted glob shadowing (#4391) %s', (_label, withCargo) => {
+describe.each(MODES)('Rust restricted glob shadowing (#4391) %s', (_label, mode) => {
   const results = {
-    named: useFixture('rust-restricted-glob-named', inMode(GR1, withCargo)),
-    own: useFixture('rust-restricted-glob-own-item', inMode(GR2, withCargo)),
-    chain: useFixture('rust-restricted-glob-super-chain', inMode(GR3, withCargo)),
+    named: useRustFixture('rust-restricted-glob-named', GR1, mode),
+    own: useRustFixture('rust-restricted-glob-own-item', GR2, mode),
+    chain: useRustFixture('rust-restricted-glob-super-chain', GR3, mode),
   };
 
   it.each([
-    ['named', 'c', 'src/m/child.rs:c -> src/real.rs:f'],
-    ['own', 'u', 'src/user.rs:u -> src/barrel.rs:f'],
-    ['chain', 'y', 'src/a/b.rs:y -> src/a.rs:x'],
-  ] as const)('%s: %s binds what rustc binds', (fixture, source, row) => {
-    expect(callsFrom(results[fixture](), source)).toEqual([row]);
+    ['named', 'Function:src/m/child.rs:c', ['Function:src/real.rs:f']],
+    ['own', 'Function:src/user.rs:u', ['Function:src/barrel.rs:f']],
+    ['chain', 'Function:src/a/b.rs:y', ['Function:src/a.rs:x']],
+  ] as const)('%s: %s binds the expected targets', (fixture, source, expected) => {
+    expect(targets(results[fixture](), 'CALLS', source)).toEqual(expected);
   });
 });
 
 // A2/C2: a braced struct names a type only, so a glob-imported fn of its name is
 // no E0659, and named imports of both are no E0252. rustc (glob and named): call
 // prints "conv::Meters", literal "shapes::Meters::show".
-describe.each(MODES)('Rust braced struct beside a glob fn (#4391) %s', (_label, withCargo) => {
+describe.each(MODES)('Rust braced struct beside a glob fn (#4391) %s', (_label, mode) => {
   const results = {
-    glob: useFixture('rust-braced-struct-glob', inMode(G2, withCargo)),
-    named: useFixture('rust-braced-struct-named', inMode(G2N, withCargo)),
-    assoc: useFixture('rust-braced-struct-assoc', inMode(G2V, withCargo)),
-    value: useFixture('rust-braced-struct-value', inMode(G2X_NEG, withCargo)),
+    glob: useRustFixture('rust-braced-struct-glob', G2, mode),
+    named: useRustFixture('rust-braced-struct-named', G2N, mode),
+    assoc: useRustFixture('rust-braced-struct-assoc', G2V, mode),
+    value: useRustFixture('rust-braced-struct-value', G2X_NEG, mode),
   };
 
-  it.each(['glob', 'named'] as const)(
-    '%s: binds the call to the fn, the literal to the struct',
-    (fixture) => {
-      const result = results[fixture];
-      expect(callsFrom(result(), 'call')).toEqual(['src/user.rs:call -> src/conv.rs:Meters']);
-      expect(callsFrom(result(), 'literal')).toEqual([
-        'src/user.rs:literal -> src/shapes.rs:Meters',
-        'src/user.rs:literal -> src/shapes.rs:show',
-      ]);
-    },
-  );
-
-  it('types `Meters::new(2)` by the struct (rustc: "shapes::Meters::show")', () => {
-    expect(callsFrom(results.assoc(), 'via_new')).toEqual([
-      'src/user.rs:via_new -> src/shapes.rs:new',
-      'src/user.rs:via_new -> src/shapes.rs:show',
-    ]);
-  });
-
-  it('types `Meters(1)` by the fn, so no `show` (E0599)', () => {
-    expect(callsFrom(results.value(), 'value')).toEqual([
-      'src/user.rs:value -> src/conv.rs:Meters',
-    ]);
+  it.each([
+    ['glob', 'Function:src/user.rs:call', ['Function:src/conv.rs:Meters']],
+    [
+      'glob',
+      'Function:src/user.rs:literal',
+      ['Function:src/shapes.rs:Meters.show#0', 'Struct:src/shapes.rs:Meters'],
+    ],
+    ['named', 'Function:src/user.rs:call', ['Function:src/conv.rs:Meters']],
+    [
+      'named',
+      'Function:src/user.rs:literal',
+      ['Function:src/shapes.rs:Meters.show#0', 'Struct:src/shapes.rs:Meters'],
+    ],
+    [
+      'assoc',
+      'Function:src/user.rs:via_new',
+      ['Function:src/shapes.rs:Meters.new#1', 'Function:src/shapes.rs:Meters.show#0'],
+    ],
+    ['value', 'Function:src/user.rs:value', ['Function:src/conv.rs:Meters']],
+  ] as const)('%s: %s binds the expected targets', (fixture, source, expected) => {
+    expect(targets(results[fixture](), 'CALLS', source)).toEqual(expected);
   });
 });
 
 // A3/B9: a root-level `pub use` names the module's item even when an inline
 // module declares a homonym. rustc: "real::f" and "real::g".
-describe.each(MODES)('Rust re-export beside an inline homonym (#4391) %s', (_label, withCargo) => {
-  const result = useFixture('rust-reexport-inline-homonym', inMode(G3, withCargo));
+describe.each(MODES)('Rust re-export beside an inline homonym (#4391) %s', (_label, mode) => {
+  const result = useRustFixture('rust-reexport-inline-homonym', G3, mode);
 
   it.each([
-    ['via_named_reexport', 'src/real.rs:f'],
-    ['via_glob_reexport', 'src/real.rs:g'],
-  ])('%s binds %s through the barrel', (source, target) => {
-    expect(callsFrom(result(), source)).toEqual([`src/user.rs:${source} -> ${target}`]);
+    ['Function:src/user.rs:a.via_named_reexport', ['Function:src/real.rs:f']],
+    ['Function:src/user.rs:b.via_glob_reexport', ['Function:src/real.rs:g']],
+  ] as const)('%s binds the expected targets', (source, expected) => {
+    expect(targets(result(), 'CALLS', source)).toEqual(expected);
   });
 
   it('imports both barrels', () => {
-    expect(importsOf(result(), 'src/user.rs')).toEqual(
-      expect.arrayContaining(['src/barrel.rs', 'src/globbarrel.rs']),
-    );
+    expect(targets(result(), 'IMPORTS', 'File:src/user.rs')).toEqual([
+      'File:src/barrel.rs',
+      'File:src/globbarrel.rs',
+    ]);
   });
 });
 
 // A4/B1: an inline module's private item is not visible to its parent or its
 // siblings, but is to its file child's `use super::*`. rustc: parent_hidden and
 // from_sibling print "visible::hidden", from_file_child "host::inner::hidden".
-describe.each(MODES)('Rust private item of an inline module (#4391) %s', (_label, withCargo) => {
-  const result = useFixture('rust-inline-private', inMode(G4, withCargo));
+describe.each(MODES)('Rust private item of an inline module (#4391) %s', (_label, mode) => {
+  const result = useRustFixture('rust-inline-private', G4, mode);
 
   it.each([
-    ['parent_hidden', 'src/host.rs:parent_hidden -> src/visible.rs:hidden'],
-    ['from_sibling', 'src/host.rs:from_sibling -> src/visible.rs:hidden'],
-    ['from_parent', 'src/host.rs:from_parent -> src/host.rs:shown'],
-    ['sib_shown', 'src/host.rs:sib_shown -> src/host.rs:shown'],
-    ['kid_call', 'src/host/inner/kid.rs:kid_call -> src/host.rs:hidden'],
-  ])('%s binds what rustc binds', (source, row) => {
-    expect(callsFrom(result(), source)).toEqual([row]);
+    ['Function:src/host.rs:parent_hidden', ['Function:src/visible.rs:hidden']],
+    ['Function:src/host.rs:sib.from_sibling', ['Function:src/visible.rs:hidden']],
+    ['Function:src/host.rs:from_parent', ['Function:src/host.rs:inner.shown']],
+    ['Function:src/host.rs:sib.sib_shown', ['Function:src/host.rs:inner.shown']],
+    ['Function:src/host/inner/kid.rs:kid_call', ['Function:src/host.rs:inner.hidden']],
+  ] as const)('%s binds the expected targets', (source, expected) => {
+    expect(targets(result(), 'CALLS', source)).toEqual(expected);
   });
 });
 
 // A5: Cargo's default edition is 2015, where `pub(in a::b)` is crate-relative.
 // rustc: inside prints "a::b::c::pick", outside "visible::pick".
-describe.each(MODES)('Rust 2015 pub(in path) visibility (#4391) %s', (_label, withCargo) => {
-  const result = useFixture('rust-2015-pub-in', inMode(G5, withCargo));
+describe.each(MODES)('Rust 2015 pub(in path) visibility (#4391) %s', (_label, mode) => {
+  const result = useRustFixture('rust-2015-pub-in', G5, mode);
 
   it.each([
-    ['inside', 'src/a/b/d.rs:inside -> src/a/b/c.rs:pick'],
-    ['outside', 'src/outside.rs:outside -> src/visible.rs:pick'],
-  ])('%s binds what rustc binds', (source, row) => {
-    expect(callsFrom(result(), source)).toEqual([row]);
+    ['Function:src/a/b/d.rs:inside', ['Function:src/a/b/c.rs:pick']],
+    ['Function:src/outside.rs:outside', ['Function:src/visible.rs:pick']],
+  ] as const)('%s binds the expected targets', (source, expected) => {
+    expect(targets(result(), 'CALLS', source)).toEqual(expected);
   });
 });
 
 // B2: a tuple struct beside a glob fn of its name is ambiguous only as a value;
 // its type binding stands, and `Meters::new` names its associated fn, through the
 // glob as through a named import. rustc (both): via_type prints "shapes::Meters::show".
-describe.each(MODES)('Rust tuple struct type beside a glob fn (#4391) %s', (_label, withCargo) => {
+describe.each(MODES)('Rust tuple struct type beside a glob fn (#4391) %s', (_label, mode) => {
   const results = {
-    glob: useFixture('rust-tuple-struct-type', inMode(G6, withCargo)),
-    named: useFixture('rust-tuple-struct-type-named', inMode(G6N, withCargo)),
+    glob: useRustFixture('rust-tuple-struct-type', G6, mode),
+    named: useRustFixture('rust-tuple-struct-type-named', G6N, mode),
   };
 
-  it.each(['glob', 'named'] as const)(
-    '%s: resolves the associated fn and the method',
-    (fixture) => {
-      expect(callsFrom(results[fixture](), 'via_type')).toEqual([
-        'src/user.rs:via_type -> src/shapes.rs:new',
-        'src/user.rs:via_type -> src/shapes.rs:show',
-      ]);
-    },
-  );
+  it.each([
+    [
+      'glob',
+      'Function:src/user.rs:via_type',
+      ['Function:src/shapes.rs:Meters.new#1', 'Function:src/shapes.rs:Meters.show#0'],
+    ],
+    [
+      'named',
+      'Function:src/user.rs:via_type',
+      ['Function:src/shapes.rs:Meters.new#1', 'Function:src/shapes.rs:Meters.show#0'],
+    ],
+  ] as const)('%s: %s binds the expected targets', (fixture, source, expected) => {
+    expect(targets(results[fixture](), 'CALLS', source)).toEqual(expected);
+  });
 });
 
 // B3/C1: `use super::gear` and `use self::gear` bind the module and the fn of
 // that name alike. rustc: both print "both::gear both::gear::cog".
-describe.each(MODES)('Rust self/super homonym import (#4391) %s', (_label, withCargo) => {
-  const layouts = {
-    'a.rs': useFixture('rust-super-homonym', inMode(G7, withCargo)),
-    'mod.rs': useFixture('rust-super-homonym-mod', inMode(G7B, withCargo)),
+describe.each(MODES)('Rust self/super homonym import (#4391) %s', (_label, mode) => {
+  const results = {
+    'a.rs': useRustFixture('rust-super-homonym', G7, mode),
+    'mod.rs': useRustFixture('rust-super-homonym-mod', G7B, mode),
   };
 
   it.each([
-    ['a.rs', 'via_super', 'src/both/kid.rs', 'src/both.rs'],
-    ['a.rs', 'via_self', 'src/both.rs', 'src/both.rs'],
-    ['mod.rs', 'via_super', 'src/both/kid/mod.rs', 'src/both/mod.rs'],
-    ['mod.rs', 'via_self', 'src/both/mod.rs', 'src/both/mod.rs'],
-  ] as const)('%s layout: %s binds both namespaces', (layout, source, from, parent) => {
-    expect(callsFrom(layouts[layout](), source)).toEqual(
-      [`${from}:${source} -> src/both/gear.rs:cog`, `${from}:${source} -> ${parent}:gear`].sort(),
-    );
+    [
+      'a.rs',
+      'Function:src/both/kid.rs:via_super',
+      ['Function:src/both.rs:gear', 'Function:src/both/gear.rs:cog'],
+    ],
+    [
+      'a.rs',
+      'Function:src/both.rs:via_self',
+      ['Function:src/both.rs:gear', 'Function:src/both/gear.rs:cog'],
+    ],
+    [
+      'mod.rs',
+      'Function:src/both/kid/mod.rs:via_super',
+      ['Function:src/both/gear.rs:cog', 'Function:src/both/mod.rs:gear'],
+    ],
+    [
+      'mod.rs',
+      'Function:src/both/mod.rs:via_self',
+      ['Function:src/both/gear.rs:cog', 'Function:src/both/mod.rs:gear'],
+    ],
+  ] as const)('%s: %s binds the expected targets', (fixture, source, expected) => {
+    expect(targets(results[fixture](), 'CALLS', source)).toEqual(expected);
   });
 });
 
 // B5: `pub(in crate::r#type)` names the module whose files live in `type/`.
 // rustc: via_raw prints "type::inner::pick", outside "visible::pick".
-describe.each(MODES)('Rust raw identifier in a visibility path (#4391) %s', (_label, withCargo) => {
-  const result = useFixture('rust-raw-visibility', inMode(G8, withCargo));
+describe.each(MODES)('Rust raw identifier in a visibility path (#4391) %s', (_label, mode) => {
+  const result = useRustFixture('rust-raw-visibility', G8, mode);
 
   it.each([
-    ['via_raw', 'src/type/sib.rs:via_raw -> src/type/inner.rs:pick'],
-    ['outside', 'src/type.rs:outside -> src/visible.rs:pick'],
-  ])('%s binds what rustc binds', (source, row) => {
-    expect(callsFrom(result(), source)).toEqual([row]);
+    ['Function:src/type/sib.rs:via_raw', ['Function:src/type/inner.rs:pick']],
+    ['Function:src/type.rs:outside', ['Function:src/visible.rs:pick']],
+  ] as const)('%s binds the expected targets', (source, expected) => {
+    expect(targets(result(), 'CALLS', source)).toEqual(expected);
   });
 });
 
 // B7: build.rs is a crate root; its `mod x;` files sit beside it. rustc (the
 // build script's cargo:warning): "build buildutil::make" three times.
-describe.each(MODES)('Rust build script crate root (#4391) %s', (_label, withCargo) => {
-  const result = useFixture('rust-build-script', inMode(G10, withCargo));
+describe.each(MODES)('Rust build script crate root (#4391) %s', (_label, mode) => {
+  const result = useRustFixture('rust-build-script', G10, mode);
 
   it.each([
-    ['main', 'build.rs:main -> buildutil.rs:make'],
-    ['via_crate', 'helper.rs:via_crate -> buildutil.rs:make'],
-    ['via_super', 'helper.rs:via_super -> buildutil.rs:make'],
-  ])('%s calls the build script module', (source, row) => {
-    expect(callsFrom(result(), source).filter((r) => r.endsWith(':make'))).toEqual([row]);
+    [
+      'Function:build.rs:main',
+      [
+        'Function:buildutil.rs:make',
+        'Function:helper.rs:via_crate',
+        'Function:helper.rs:via_super',
+      ],
+    ],
+    ['Function:helper.rs:via_crate', ['Function:buildutil.rs:make']],
+    ['Function:helper.rs:via_super', ['Function:buildutil.rs:make']],
+  ] as const)('%s binds the expected targets', (source, expected) => {
+    expect(targets(result(), 'CALLS', source)).toEqual(expected);
   });
 });
 
 // A glob of an inline `mod` binds that module's own items, the private ones only
 // inside it. rustc: ["host_a::one::pick", "host_a::two::pick",
 // "host_a::one::hidden", "host_b::two::pick", "decoy::pick", "decoy::hidden"].
-describe.each(MODES)('Rust glob of an inline module (#4391) %s', (_label, withCargo) => {
-  const result = useFixture('rust-inline-glob', inMode(GLI, withCargo));
+describe.each(MODES)('Rust glob of an inline module (#4391) %s', (_label, mode) => {
+  const result = useRustFixture('rust-inline-glob', GLI, mode);
 
   it.each([
-    ['via_bare', 'src/host_a.rs:via_bare -> src/host_a.rs:pick', 'host_a::one::pick'],
-    ['via_sibling', 'src/host_a.rs:via_sibling -> src/host_a.rs:pick', 'host_a::two::pick'],
-    ['via_deeper', 'src/host_a.rs:via_deeper -> src/host_a.rs:hidden', 'host_a::one::hidden'],
-    ['via_self', 'src/host_b.rs:via_self -> src/host_b.rs:pick', 'host_b::two::pick'],
-  ])('%s binds %s', (source, row, item) => {
-    expect(callsFrom(result(), source)).toEqual([row]);
-    // Two inline modules of one host declare `pick`: the edge names rustc's.
-    const file = row.slice(row.indexOf(' -> ') + 4, row.lastIndexOf(':'));
-    const line = (GLI[file] ?? '').split('\n').findIndex((text) => text.includes(`"${item}"`));
-    const targets = getRelationships(result(), 'CALLS')
-      .filter((c) => c.source === source)
-      .map((c) => result().graph.getNode(c.rel.targetId)?.properties.startLine);
-    expect(targets).toEqual([line]);
+    ['Function:src/host_a.rs:via_bare', ['Function:src/host_a.rs:one.pick']],
+    ['Function:src/host_a.rs:sib.via_sibling', ['Function:src/host_a.rs:two.pick']],
+    ['Function:src/host_a.rs:one.deeper.via_deeper', ['Function:src/host_a.rs:one.hidden']],
+    ['Function:src/host_b.rs:via_self', ['Function:src/host_b.rs:two.pick']],
+  ] as const)('%s binds the expected targets', (source, expected) => {
+    expect(targets(result(), 'CALLS', source)).toEqual(expected);
   });
 });
 
@@ -1088,36 +1102,39 @@ describe.each(MODES)('Rust glob of an inline module (#4391) %s', (_label, withCa
 // a name the file invokes. Only Cargo knows `#[path] mod imp`; without it the
 // call stays unbound. rustc: "imp::f util::helper other::f".
 describe('Rust Cargo-only module beside a glob and println! (#4391)', () => {
-  const result = useFixture('rust-cargo-glob-macro', GLC);
+  const result = useRustFixture('rust-cargo-glob-macro', GLC, 'cargo');
 
-  it('call reaches the #[path] module', () => {
-    expect(callsFrom(result(), 'call')).toEqual(['src/user.rs:call -> src/impls/real.rs:f']);
-  });
+  it.each([['Function:src/user.rs:call', ['Function:src/impls/real.rs:f']]] as const)(
+    '%s binds the expected targets',
+    (source, expected) => {
+      expect(targets(result(), 'CALLS', source)).toEqual(expected);
+    },
+  );
 });
 
 // B8/C5: `pub(crate)` stops at its crate. rustc: u prints "app::visible::pick".
-describe.each(MODES)('Rust pub(crate) across crates (#4391) %s', (_label, withCargo) => {
-  const result = useFixture('rust-crate-visibility', inMode(G11, withCargo));
+describe.each(MODES)('Rust pub(crate) across crates (#4391) %s', (_label, mode) => {
+  const result = useRustFixture('rust-crate-visibility', G11, mode);
 
   it.each([
-    ['u', 'app/src/user.rs:u -> app/src/visible.rs:pick'],
-    ['o', 'app/src/user.rs:o -> liba/src/m.rs:open'],
-    ['use_internal', 'liba/src/lib.rs:use_internal -> liba/src/m.rs:pick'],
-  ])('%s binds what rustc binds', (source, row) => {
-    expect(callsFrom(result(), source)).toEqual([row]);
+    ['Function:app/src/user.rs:u', ['Function:app/src/visible.rs:pick']],
+    ['Function:app/src/user.rs:o', ['Function:liba/src/m.rs:open']],
+    ['Function:liba/src/lib.rs:use_internal', ['Function:liba/src/m.rs:pick']],
+  ] as const)('%s binds the expected targets', (source, expected) => {
+    expect(targets(result(), 'CALLS', source)).toEqual(expected);
   });
 });
 
 // B10: a crate rooted at custom/lib.rs reads `crate::a` as custom/a.rs.
 // rustc: "a::inner::pick visible::pick".
-describe.each(MODES)('Rust crate rooted outside src/ (#4391) %s', (_label, withCargo) => {
-  const result = useFixture('rust-custom-root', inMode(G12, withCargo));
+describe.each(MODES)('Rust crate rooted outside src/ (#4391) %s', (_label, mode) => {
+  const result = useRustFixture('rust-custom-root', G12, mode);
 
   it.each([
-    ['from_kid', 'custom/a/kid.rs:from_kid -> custom/a/inner.rs:pick'],
-    ['outside', 'custom/a.rs:outside -> custom/visible.rs:pick'],
-  ])('%s binds what rustc binds', (source, row) => {
-    expect(callsFrom(result(), source)).toEqual([row]);
+    ['Function:custom/a/kid.rs:from_kid', ['Function:custom/a/inner.rs:pick']],
+    ['Function:custom/a.rs:outside', ['Function:custom/visible.rs:pick']],
+  ] as const)('%s binds the expected targets', (source, expected) => {
+    expect(targets(result(), 'CALLS', source)).toEqual(expected);
   });
 });
 
@@ -1129,37 +1146,340 @@ describe.each(MODES)('Rust crate rooted outside src/ (#4391) %s', (_label, withC
 // (`crate::a::shout!`) and "cannot find macro" (`use crate::a::*`); G16_NEG is
 // "cannot find macro" for a module declared before the definition and for a
 // module without `#[macro_use]`.
-describe.each(MODES)('Rust macro scopes (#4391) %s', (_label, withCargo) => {
+describe.each([
+  ['with manifest and layout fallback', 'fallback'],
+  ['without a manifest', 'layout'],
+] as const)('Rust macro scopes (#4391) %s', (_label, mode) => {
   const results = {
-    exported: useFixture('rust-macro-export', inMode(G13, withCargo)),
-    exportedNeg: useFixture('rust-macro-export-neg', inMode(G13_NEG, withCargo)),
-    textual: useFixture('rust-macro-textual', inMode(G16, withCargo)),
-    textualNeg: useFixture('rust-macro-textual-neg', inMode(G16_NEG, withCargo)),
+    exported: useRustFixture('rust-macro-export', G13, mode),
+    exportedNeg: useRustFixture('rust-macro-export-neg', G13_NEG, mode),
+    textual: useRustFixture('rust-macro-textual', G16, mode),
+    textualNeg: useRustFixture('rust-macro-textual-neg', G16_NEG, mode),
   };
 
   it.each([
-    ['exported', 'via_root_glob', ['src/user.rs:via_root_glob -> src/a.rs:shout']],
-    ['exported', 'via_path', ['src/user.rs:via_path -> src/a.rs:shout']],
-    ['exported', 'via_named', ['src/user.rs:via_named -> src/a.rs:shout']],
-    ['exported', 'same_file', ['src/a.rs:same_file -> src/a.rs:shout']],
-    ['exportedNeg', 'via_module_glob', []],
-    ['exportedNeg', 'via_module_path', []],
-    ['textual', 'k', ['src/kid.rs:k -> src/main.rs:early']],
-    ['textual', 'l', ['src/kid.rs:l -> src/macros.rs:loud']],
-    ['textual', 'local', ['src/main.rs:local -> src/main.rs:early']],
-    ['textualNeg', 'b', []],
-    ['textualNeg', 'c', []],
-  ] as const)('%s: %s uses what rustc expands', (fixture, source, rows) => {
-    expect(usesFrom(results[fixture](), source)).toEqual(rows);
+    ['exported', 'Function:src/user.rs:via_root_glob', ['Macro:src/a.rs:shout']],
+    ['exported', 'Function:src/user.rs:via_path', ['Macro:src/a.rs:shout']],
+    ['exported', 'Function:src/user.rs:via_named', ['Macro:src/a.rs:shout']],
+    ['exported', 'Function:src/a.rs:same_file', ['Macro:src/a.rs:shout']],
+    ['exportedNeg', 'Function:src/user.rs:via_module_glob', []],
+    ['exportedNeg', 'Function:src/user.rs:via_module_path', []],
+    ['textual', 'Function:src/kid.rs:k', ['Macro:src/main.rs:early']],
+    ['textual', 'Function:src/kid.rs:l', ['Macro:src/macros.rs:loud']],
+    ['textual', 'Function:src/main.rs:local', ['Macro:src/main.rs:early']],
+    ['textualNeg', 'Function:src/before.rs:b', []],
+    ['textualNeg', 'Function:src/before.rs:c', []],
+  ] as const)('%s: %s binds the expected targets', (fixture, source, expected) => {
+    expect(targets(results[fixture](), 'USES', source)).toEqual(expected);
   });
 });
 
 // C4: a glob that brings in no visible item still imports its module; rustc
 // resolves `use crate::secret::*` (warning: unused import) and runs.
-describe.each(MODES)('Rust glob of only invisible items (#4391) %s', (_label, withCargo) => {
-  const result = useFixture('rust-invisible-glob', inMode(G14, withCargo));
+describe.each(MODES)('Rust glob of only invisible items (#4391) %s', (_label, mode) => {
+  const result = useRustFixture('rust-invisible-glob', G14, mode);
+
+  it.each([['Function:src/user.rs:u', []]] as const)(
+    '%s binds the expected targets',
+    (source, expected) => {
+      expect(targets(result(), 'CALLS', source)).toEqual(expected);
+    },
+  );
 
   it('keeps the file-level import', () => {
-    expect(importsOf(result(), 'src/user.rs')).toContain('src/secret.rs');
+    expect(targets(result(), 'IMPORTS', 'File:src/user.rs')).toEqual(['File:src/secret.rs']);
+  });
+});
+
+const QUALIFIED: Files = {
+  'Cargo.toml': `[package]
+name = "qualified"
+version = "0.1.0"
+edition = "2021"
+`,
+  'src/decoy.rs': `pub struct Token<T>(pub T);
+impl<T> Token<T> { pub fn stamp() -> &'static str { "decoy::Token::stamp" } }
+pub struct Dial;
+impl Dial {
+    pub fn stamp() -> &'static str { "decoy::Dial::stamp" }
+    pub fn read(&self) -> &'static str { "decoy::Dial::read" }
+}
+`,
+  'src/impls.rs': `use crate::shapes::Dial;
+impl Dial {
+    pub fn stamp() -> &'static str { "impls::Dial::stamp" }
+    pub fn read(&self) -> &'static str { Self::stamp() }
+}
+`,
+  'src/main.rs': `#![allow(dead_code)]
+mod decoy;
+mod impls;
+mod shapes;
+use shapes::{Dial, Token};
+fn via_module() -> &'static str { shapes::Local::stamp() }
+fn via_turbofish() -> &'static str { Token::<Option<u8>>::stamp() }
+fn via_qualified_turbofish() -> &'static str { shapes::Token::<u8>::stamp() }
+fn via_imported_impl() -> &'static str { Dial::stamp() }
+fn via_receiver(dial: &Dial) -> &'static str { dial.read() }
+fn main() {
+    let calls = [via_module(), via_turbofish(), via_qualified_turbofish(), Token::<u8>::via_self(), via_imported_impl(), via_receiver(&Dial)];
+    println!("{:?}", calls);
+}
+`,
+  'src/shapes.rs': `pub struct Token<T>(pub T);
+impl<T> Token<T> {
+    pub fn stamp() -> &'static str { "shapes::Token::stamp" }
+    pub fn via_self() -> &'static str {
+        fn stamp() -> &'static str { "local::stamp" }
+        Self::stamp()
+    }
+}
+pub struct Dial;
+pub struct Local;
+impl Local { pub fn stamp() -> &'static str { "shapes::Local::stamp" } }
+`,
+};
+
+describe.each(MODES)('Rust associated calls and their impl owners %s', (_label, mode) => {
+  const result = useRustFixture('rust-qualified-impl-owner', QUALIFIED, mode);
+
+  it.each([
+    ['Function:src/main.rs:via_module', 'Function:src/shapes.rs:Local.stamp#0'],
+    ['Function:src/main.rs:via_turbofish', 'Function:src/shapes.rs:Token.stamp#0'],
+    ['Function:src/main.rs:via_qualified_turbofish', 'Function:src/shapes.rs:Token.stamp#0'],
+    ['Function:src/shapes.rs:Token.via_self#0', 'Function:src/shapes.rs:Token.stamp#0'],
+    ['Function:src/main.rs:via_imported_impl', 'Function:src/impls.rs:Dial.stamp#0'],
+    ['Function:src/main.rs:via_receiver', 'Function:src/impls.rs:Dial.read#0'],
+    ['Function:src/impls.rs:Dial.read#0', 'Function:src/impls.rs:Dial.stamp#0'],
+  ])('%s reaches its implementation', (source, target) => {
+    expect(targets(result(), 'CALLS', source)).toEqual([target]);
+  });
+});
+
+const TYPE_BARREL: Files = {
+  'Cargo.toml': `[package]
+name = "i-type-barrel"
+version = "0.1.0"
+edition = "2021"
+`,
+  'src/accidental.rs': `pub struct Slot(pub u8);
+impl Slot { pub fn reveal(&self) -> &'static str { "accidental/Slot::reveal" } }
+`,
+  'src/callable.rs': `pub fn Slot(_x: u8) -> &'static str { "callable/Slot" }
+`,
+  'src/facade.rs': `pub use crate::callable::*;
+pub use crate::metal::*;
+`,
+  'src/main.rs': `#![allow(dead_code, unused_imports, ambiguous_glob_reexports, non_snake_case)]
+mod metal;
+mod callable;
+mod accidental;
+mod facade;
+mod read;
+fn main() {
+    let v = metal::Slot(7);
+    let s = read::witness_type_barrel(v);
+    println!("{s}");
+}
+`,
+  'src/metal.rs': `pub struct Slot(pub u8);
+impl Slot { pub fn reveal(&self) -> &'static str { "metal/Slot::reveal" } }
+`,
+  'src/read.rs': `use crate::facade::*;
+pub fn witness_type_barrel(v: Slot) -> &'static str { v.reveal() }
+`,
+};
+
+describe.each(MODES)('Rust tuple constructor and public type re-export %s', (_label, mode) => {
+  const result = useRustFixture('rust-tuple-type-barrel', TYPE_BARREL, mode);
+
+  it('resolves the qualified constructor even beside a same-named function', () => {
+    expect(targets(result(), 'CALLS', 'Function:src/main.rs:main')).toEqual([
+      'Function:src/read.rs:witness_type_barrel',
+      'Struct:src/metal.rs:Slot',
+    ]);
+  });
+
+  it('resolves the receiver through the surviving type namespace', () => {
+    expect(targets(result(), 'CALLS', 'Function:src/read.rs:witness_type_barrel')).toEqual([
+      'Function:src/metal.rs:Slot.reveal#0',
+    ]);
+  });
+});
+
+const PRIVATE_TUPLE: Files = {
+  'Cargo.toml': `[package]
+name = "qualified-denied"
+version = "0.1.0"
+edition = "2021"
+`,
+  'src/callable.rs': `#[allow(non_snake_case)]
+pub fn Slot(x: u8) -> u8 { x }
+`,
+  'src/main.rs': `mod callable;
+mod metal;
+fn denied() { let _ = metal::Slot(7); }
+fn main() { denied(); }
+`,
+  'src/metal.rs': `pub struct Slot(u8);
+`,
+};
+
+describe.each(MODES)('Rust inaccessible qualified constructor %s', (_label, mode) => {
+  const result = useRustFixture('rust-private-qualified-tuple', PRIVATE_TUPLE, mode);
+  it('refuses the private constructor and the unrelated function (E0603)', () => {
+    expect(targets(result(), 'CALLS', 'Function:src/main.rs:denied')).toEqual([]);
+  });
+});
+
+// rustc prints ["ink.draw", "pen.draw"]. The declared child inherits its parent's private import.
+const BUILD_MODULE: Files = {
+  'Cargo.toml': `[package]
+name = "v-build-module"
+version = "0.1.0"
+edition = "2021"
+`,
+  'src/build/proof.rs': `use super::*;
+pub fn child_build_mod() -> &'static str { draw() }
+`,
+  'src/build.rs': `pub mod proof;
+use crate::ink::*;
+`,
+  'src/client.rs': `use crate::build::*;
+use crate::pen::*;
+pub fn peer_build_mod() -> &'static str { draw() }
+`,
+  'src/ink.rs': `pub fn draw() -> &'static str { "ink.draw" }
+`,
+  'src/main.rs': `mod build;
+mod ink;
+mod pen;
+mod client;
+fn main(){ let status = [build::proof::child_build_mod(),client::peer_build_mod()]; println!("{:?}",status); }
+`,
+  'src/pen.rs': `pub fn draw() -> &'static str { "pen.draw" }
+`,
+};
+
+describe.each(MODES)('Rust source inside a declared build module %s', (_label, mode) => {
+  const result = useRustFixture('rust-declared-build-module', BUILD_MODULE, mode);
+
+  it('resolves the declared child, its imports and its peer', () => {
+    expect(targets(result(), 'CALLS', 'Function:src/build/proof.rs:child_build_mod')).toEqual([
+      'Function:src/ink.rs:draw',
+    ]);
+    expect(targets(result(), 'IMPORTS', 'File:src/build/proof.rs')).toEqual(['File:src/build.rs']);
+    expect(targets(result(), 'IMPORTS', 'File:src/build.rs')).toEqual(['File:src/ink.rs']);
+    expect(targets(result(), 'CALLS', 'Function:src/client.rs:peer_build_mod')).toEqual([
+      'Function:src/pen.rs:draw',
+    ]);
+  });
+});
+
+// A path attribute resolves beside the containing file; the conventional module
+// lives under its directory. Both modules declare a free function named marker.
+const REMAPPED_MARKER: Files = {
+  'Cargo.toml': `[package]
+name="scan-module"
+version="0.1.0"
+edition="2021"
+`,
+  'src/build/cache/deep/output.rs': `pub fn value() {}`,
+  'src/build/copied.rs': `pub fn value() {}`,
+  'src/build/disabled.rs': `pub fn value() {}`,
+  'src/build/moved.rs': `pub fn value() {}`,
+  'src/build/proof.rs': `pub fn marker() -> &'static str { "src/build/proof.rs" }
+`,
+  'src/build.rs': `pub mod proof;
+// mod copied;
+#[path = "elsewhere.rs"] mod moved;
+#[cfg(any())] mod disabled;
+pub fn mapped_marker() -> &'static str { moved::marker() }
+`,
+  'src/elsewhere.rs': `pub fn marker() -> &'static str { "src/elsewhere.rs" }
+`,
+  'src/main.rs': `mod build;
+fn main() {
+    let proof = build::proof::marker();
+    let mapped = build::mapped_marker();
+    println!("{proof} + {mapped}");
+}
+`,
+};
+
+describe.each(MODES)('Rust calls through a declared path attribute %s', (_label, mode) => {
+  const valid = useRustFixture('rust-remapped-call', REMAPPED_MARKER, mode);
+  it('resolves both same-named functions through their declared modules', () => {
+    expect(targets(valid(), 'CALLS', 'Function:src/main.rs:main')).toEqual([
+      'Function:src/build.rs:mapped_marker',
+      'Function:src/build/proof.rs:marker',
+    ]);
+    expect(targets(valid(), 'CALLS', 'Function:src/build.rs:mapped_marker')).toEqual([
+      'Function:src/elsewhere.rs:marker',
+    ]);
+  });
+});
+
+describe.each(MODES)('Rust ambiguous declared module %s', (_label, mode) => {
+  const invalid = useRustFixture(
+    'rust-ambiguous-module-call',
+    {
+      ...REMAPPED_MARKER,
+      'src/build/proof/mod.rs': `pub fn marker() -> &'static str { "src/build/proof/mod.rs" }
+`,
+    },
+    mode,
+  );
+  it('refuses the competing proof modules (E0761) and keeps the separate lawful call', () => {
+    expect(targets(invalid(), 'CALLS', 'Function:src/main.rs:main')).toEqual([
+      'Function:src/build.rs:mapped_marker',
+    ]);
+    expect(targets(invalid(), 'CALLS', 'Function:src/build.rs:mapped_marker')).toEqual([
+      'Function:src/elsewhere.rs:marker',
+    ]);
+  });
+});
+
+const CUSTOM_PROOF_ROOT: Files = {
+  ...REMAPPED_MARKER,
+  'Cargo.toml': `[package]
+name="different-root"
+version="0.1.0"
+edition="2021"
+autobins=false
+[[bin]]
+name="proof-root"
+path="src/build.rs"
+`,
+  'src/main.rs': `fn main() {}
+`,
+  'src/build.rs': `mod proof; fn main() { let source = proof::origin(); println!("{source}"); }`,
+  'src/proof.rs': `pub fn origin() -> &'static str { "src/proof.rs" }`,
+  'src/build/proof.rs': `pub fn origin() -> &'static str { "src/build/proof.rs" }`,
+};
+
+describe.each(MODES)('Rust standalone module root %s', (_label, mode) => {
+  const result = useRustFixture('rust-custom-proof-root', CUSTOM_PROOF_ROOT, mode);
+  it('resolves proof relative to the custom binary root', () => {
+    expect(targets(result(), 'CALLS', 'Function:src/build.rs:main')).toEqual([
+      'Function:src/proof.rs:origin',
+    ]);
+  });
+});
+
+describe.each(MODES)('Rust conflicting module owners %s', (_label, mode) => {
+  const result = useRustFixture(
+    'rust-ambiguous-proof-owner',
+    {
+      ...CUSTOM_PROOF_ROOT,
+      'Cargo.toml': REMAPPED_MARKER['Cargo.toml']!,
+      'src/main.rs': `mod build; fn main() {}
+`,
+      'src/build/mod.rs': `mod proof;`,
+    },
+    mode,
+  );
+  it('refuses the unrelated crate-root function when build has two possible owners (E0761)', () => {
+    expect(targets(result(), 'CALLS', 'Function:src/build.rs:main')).toEqual([]);
   });
 });

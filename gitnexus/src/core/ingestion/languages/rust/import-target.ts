@@ -1,11 +1,32 @@
-import type { ParsedFile, ParsedImport, Scope, SymbolDefinition } from 'gitnexus-shared';
-import type { ImportResolutionContext } from '../../scope-resolution/contract/scope-resolver.js';
+import type {
+  ImportItem,
+  ParsedFile,
+  ParsedImport,
+  Scope,
+  SymbolDefinition,
+} from 'gitnexus-shared';
+import type {
+  ImportResolutionContext,
+  ImportResolutionWorkspace,
+} from '../../scope-resolution/contract/scope-resolver.js';
 import {
+  RustLayoutCrateName,
   rustCargoImportedModules,
   rustIsExclusiveCargoRoot,
   rustUsesRelativeImportPaths,
 } from './cargo-targets.js';
-import { rustRestrictionAdmits } from './simple-hooks.js';
+import { rustRestrictionAdmits, rustWildcardCollisionNamespaces } from './simple-hooks.js';
+import { canonicalRustIdent } from './visibility.js';
+import {
+  rustAmbiguousLayoutCrate,
+  rustImportRestrictionKey,
+  rustModuleLocations,
+} from './module-tree.js';
+import {
+  RustInlineImports,
+  type RustImportModule,
+  type RustModuleItems,
+} from './inline-imports.js';
 import type { RustMacroFacts } from './captures.js';
 
 interface ImportWorkspace {
@@ -35,6 +56,7 @@ interface ImportWorkspace {
 interface InlineGlob {
   readonly file: string;
   readonly scope: Scope;
+  readonly variants?: ReadonlyMap<string, readonly SymbolDefinition[]>;
 }
 
 interface ScopedReexport {
@@ -154,6 +176,13 @@ function workspaceFor(context: ImportResolutionContext): ImportWorkspace {
   };
   importWorkspace.set(context.parsedFiles, workspace);
   return workspace;
+}
+
+export function rustInlineScopePath(
+  scope: string | undefined,
+  parsedFiles: readonly ParsedFile[],
+): string {
+  return scope === undefined ? '' : moduleOf(workspaceFor({ parsedFiles }), scope);
 }
 
 /** A file's module-level macro facts (`captures.ts`), when its capture pass recorded them. */
@@ -278,7 +307,7 @@ export function rustWildcardNames(
   const definitions = workspace.definitionsByFile.get(file.filePath);
   const reexports = workspace.reexportsByFile.get(file.filePath);
   const globReexports = workspace.globReexportsByFile.get(file.filePath)?.get('') ?? [];
-  const files = new Set(workspace.files.keys());
+  const files = projections(workspace).filePaths;
   const rootMacros = exportedMacrosOf(file.filePath, undefined, workspace, files).map(
     (def) => def.qualifiedName?.split('.').pop() ?? '',
   );
@@ -307,212 +336,546 @@ export function rustModuleItemsNamed(
   const workspace = workspaceFor({ parsedFiles });
   const file = workspace.filesByModuleScope.get(targetModuleScope);
   if (file === undefined) return [];
-  const defs = workspace.definitionsByFile.get(file.filePath)?.get(name) ?? [];
-  const files = new Set(workspace.files.keys());
+  const defs = definitionsNamed(canonicalRustIdent(name), file.filePath, workspace);
+  const files = projections(workspace).filePaths;
   return [
     ...defs.filter((def) => workspace.fileModuleItems.has(def.nodeId)),
     ...exportedMacrosOf(file.filePath, name, workspace, files),
   ];
 }
 
-/**
- * What a glob of an inline `mod` binds (`FinalizeHooks.wildcardItems`): the
- * module's own items. In the host file, an item private to the module
- * (`self::inner`) is visible only inside it; for another file the shared
- * visibility check (`rustWildcardCollisionNamespaces`) decides. `undefined` for
- * a glob `resolveRustImportTarget` did not resolve to an inline module.
- */
-export function rustWildcardItems(
-  parsedImport: ParsedImport,
-  targetFile: string,
-  importingFile: string,
-  parsedFiles: readonly ParsedFile[],
-): ReadonlyMap<string, readonly SymbolDefinition[]> | undefined {
-  const workspace = workspaceFor({ parsedFiles });
-  const inline = workspace.inlineGlobs.get(parsedImport);
-  if (inline?.file !== targetFile) return undefined;
-  const importer =
-    importingFile === targetFile
-      ? workspace.moduleOf(
-          parsedImport.declaredAtScope ?? workspace.files.get(importingFile)?.moduleScope ?? '',
-        )
-      : undefined;
-  const items = new Map<string, readonly SymbolDefinition[]>();
-  for (const [name, bindings] of inline.scope.bindings) {
-    const defs = bindings
-      .filter(
-        (binding) =>
-          binding.origin === 'local' &&
-          (importer === undefined || inRestriction(binding.def.restrictedVisibility, importer)),
-      )
-      .map((binding) => binding.def);
-    if (defs.length > 0) items.set(name, defs);
+const moduleKey = (file: string, module: string) => `${file}\0${module}`;
+
+function moduleOf(workspace: ImportWorkspace, scopeId: string): string {
+  return workspace.moduleOf(scopeId).split('::').map(canonicalRustIdent).join('::');
+}
+
+interface ProjectionIndex {
+  readonly modules: ReadonlyMap<string, Scope>;
+  readonly filePaths: ReadonlySet<string>;
+}
+
+const projectionIndexes = new WeakMap<ImportWorkspace, ProjectionIndex>();
+function projections(workspace: ImportWorkspace): ProjectionIndex {
+  const cached = projectionIndexes.get(workspace);
+  if (cached) return cached;
+  const modules = new Map<string, Scope>();
+  const namespaceScopes = new Map<string, boolean>();
+  const isModuleItem = (scope: Scope): boolean => {
+    const cached = namespaceScopes.get(scope.id);
+    if (cached !== undefined) return cached;
+    const parent = workspace.scopes.get(scope.parent ?? '');
+    const eligible =
+      scope.kind === 'Module' ||
+      (scope.kind === 'Namespace' && parent !== undefined && isModuleItem(parent));
+    namespaceScopes.set(scope.id, eligible);
+    return eligible;
+  };
+  for (const [file, parsed] of workspace.files) {
+    modules.set(moduleKey(file, ''), workspace.scopes.get(parsed.moduleScope)!);
+    for (const scope of parsed.scopes) {
+      if (scope.kind === 'Namespace' && isModuleItem(scope))
+        modules.set(moduleKey(file, moduleOf(workspace, scope.id)), scope);
+    }
   }
-  return items;
+  const index = { modules, filePaths: new Set(workspace.files.keys()) };
+  projectionIndexes.set(workspace, index);
+  return index;
 }
 
-/** Is the inline module `module` (`a::b`) inside `restriction`, both read from one file's module? */
-function inRestriction(restriction: string | undefined, module: string): boolean {
-  if (!restriction?.startsWith('self::')) return true;
-  const reach = restriction.slice('self::'.length);
-  return module === reach || module.startsWith(`${reach}::`);
+function rememberModule(
+  workspace: ImportWorkspace,
+  source: ParsedImport,
+  at: RustImportModule,
+): void {
+  const scope = projections(workspace).modules.get(moduleKey(at.file, at.module));
+  if (scope !== undefined) workspace.inlineGlobs.set(source, { file: at.file, scope });
 }
 
-/** Named imports can use Cargo's exact root and #[path] topology. */
-function cargoNamedTarget(
-  segments: readonly string[],
-  targetRaw: string,
-  fromFile: string,
-  allFilePaths: ReadonlySet<string>,
-  config: unknown,
-  context: ImportResolutionContext,
-  visited: ReadonlySet<ParsedImport>,
-): { readonly target: string | readonly string[] | null } | undefined {
-  const imported = context.parsedImport;
-  if (
-    imported === undefined ||
-    !['named', 'alias', 'reexport'].includes(imported.kind) ||
-    !('importedName' in imported)
-  )
-    return undefined;
-  if (rustUsesRelativeImportPaths(config, fromFile) === undefined) return undefined;
+function projectedModule(
+  workspace: ImportWorkspace,
+  source: ParsedImport,
+): RustImportModule | undefined {
+  const at = workspace.inlineGlobs.get(source);
+  return at === undefined ? undefined : { file: at.file, module: moduleOf(workspace, at.scope.id) };
+}
+
+function definitionsNamed(
+  name: string,
+  file: string,
+  workspace: ImportWorkspace,
+): readonly SymbolDefinition[] {
+  const definitions = workspace.definitionsByFile.get(file);
+  return definitions?.get(name) ?? definitions?.get(`r#${name}`) ?? [];
+}
+
+/** Each scoped lookup is tied to one immutable resolution workspace. */
+const inlineLookups = new WeakMap<
+  ImportWorkspace,
+  { config: unknown; lookup: RustInlineImports }
+>();
+
+function inlineProjection(context: ImportResolutionWorkspace): RustInlineImports {
   const workspace = workspaceFor(context);
-  const parsed = workspace.files.get(fromFile);
-  if (parsed === undefined) return undefined;
-  if (
-    !targetRaw.startsWith('::') &&
-    !['crate', '$crate', 'self', 'super'].includes(segments[0] ?? '')
-  ) {
-    let lexical = workspace.scopes.get(imported.declaredAtScope ?? parsed.moduleScope);
-    while (lexical !== undefined) {
-      // A lexical alias owns this path head even when its target is unknown.
-      // Cargo's extern-prelude name must not bypass that binding.
-      if (
-        workspace.importsByScope
-          .get(lexical.id)
-          ?.get(segments[0])
-          ?.some((imp) => imp !== imported)
-      ) {
-        return { target: null };
-      }
-      const localTypes = (lexical.bindings.get(segments[0]) ?? []).filter(
-        (binding) =>
-          binding.origin === 'local' &&
-          ['Namespace', 'Class', 'Struct', 'Enum', 'Trait', 'TypeAlias', 'Union'].includes(
-            binding.def.type,
-          ),
-      );
-      if (localTypes.length > 0) {
-        if (localTypes.some((binding) => binding.def.type !== 'Namespace')) return { target: null };
-        // Function/block-local modules are not published in Cargo's module tree.
-        if (lexical.kind !== 'Module' && lexical.kind !== 'Namespace') return undefined;
-        break;
-      }
-      if (lexical.kind === 'Namespace') break;
-      lexical = lexical.parent === null ? undefined : workspace.scopes.get(lexical.parent);
+  const previous = inlineLookups.get(workspace);
+  if (previous !== undefined && previous.config === context.resolutionConfig)
+    return previous.lookup;
+  const surfaces = new Map<string, RustModuleItems>();
+  const items = (at: RustImportModule): RustModuleItems | undefined => {
+    const key = moduleKey(at.file, at.module);
+    const cached = surfaces.get(key);
+    if (cached !== undefined) return cached;
+    const scope = projections(workspace).modules.get(key);
+    if (scope === undefined) return undefined;
+    const own = new Map<string, SymbolDefinition[]>();
+    for (const [name, bindings] of scope.bindings) {
+      const defs = bindings
+        .filter(
+          (binding) =>
+            binding.origin === 'local' && workspace.moduleDefinitions.has(binding.def.nodeId),
+        )
+        .map((binding) => binding.def);
+      if (defs.length > 0) own.set(canonicalRustIdent(name), defs);
     }
-  }
-  const owner: string[] = [];
-  let scope = workspace.scopes.get(imported.declaredAtScope ?? parsed.moduleScope);
+    const spelled = workspace.moduleOf(scope.id);
+    const named = new Map(
+      [...(workspace.importsByScope.get(scope.id) ?? [])].map(([name, imports]) => [
+        canonicalRustIdent(name),
+        imports,
+      ]),
+    );
+    const surface = {
+      own,
+      named,
+      globs: [
+        ...(workspace.globReexportsByFile.get(at.file)?.get(spelled) ?? []),
+        ...(workspace.restrictedGlobsByFile.get(at.file)?.get(spelled) ?? []),
+      ],
+    };
+    surfaces.set(key, surface);
+    return surface;
+  };
+  const scopeOf = (at: RustImportModule) =>
+    projections(workspace).modules.get(moduleKey(at.file, at.module))?.id;
+  const lookup = new RustInlineImports({
+    items,
+    restrictionKey: (file, visibility) =>
+      rustImportRestrictionKey(visibility, file, context) ?? JSON.stringify([file, visibility]),
+    namespaces: (def, at) => rustWildcardCollisionNamespaces(def, at.file, context, scopeOf(at)),
+    visible: (item, at, source) => itemAdmitted(item, at.file, scopeOf(at), source, context),
+    targets: (at, source) => {
+      const path = source.targetRaw.split('::').filter(Boolean).map(canonicalRustIdent);
+      if (source.kind !== 'wildcard') path.pop();
+      return importModules(path, source, at.file, context) ?? [];
+    },
+  });
+  inlineLookups.set(workspace, { config: context.resolutionConfig, lookup });
+  return lookup;
+}
+
+export function rustNamedItems(
+  source: ParsedImport,
+  targetFile: string,
+  _importer: string,
+  context: ImportResolutionWorkspace,
+): readonly ImportItem[] | undefined {
+  const at = projectedModule(workspaceFor(context), source);
+  if (at === undefined || at.file !== targetFile || !('importedName' in source)) return undefined;
+  return inlineProjection(context).named(at, canonicalRustIdent(source.importedName));
+}
+
+export function rustWildcardItems(
+  source: ParsedImport,
+  targetFile: string,
+  _importer: string,
+  parsedFiles: readonly ParsedFile[],
+  context?: ImportResolutionWorkspace,
+): ReadonlyMap<string, readonly (ImportItem | SymbolDefinition)[]> | undefined {
+  const workspace = workspaceFor({ parsedFiles });
+  const variants = workspace.inlineGlobs.get(source);
+  if (variants?.file === targetFile && variants.variants) return variants.variants;
+  const at = projectedModule(workspace, source);
+  if (at === undefined || at.file !== targetFile) return undefined;
+  return inlineProjection(
+    context ?? {
+      parsedFiles,
+      allFilePaths: projections(workspace).filePaths,
+      resolutionConfig: undefined,
+    },
+  ).wildcard(at);
+}
+
+function lexicalPathBlocked(
+  head: string,
+  imported: ParsedImport,
+  fromFile: string,
+  workspace: ImportWorkspace,
+): boolean {
+  const file = workspace.files.get(fromFile);
+  if (file === undefined) return false;
+  let scope = workspace.scopes.get(imported.declaredAtScope ?? file.moduleScope);
   while (scope !== undefined) {
-    if (scope.kind === 'Namespace') {
-      const name = scope.ownedDefs
-        .find((def) => def.type === 'Namespace')
-        ?.qualifiedName?.split('.')
-        .pop();
-      if (name) owner.unshift(name);
-    }
+    if (
+      workspace.importsByScope
+        .get(scope.id)
+        ?.get(head)
+        ?.some((other) => other !== imported)
+    )
+      return true;
+    const local = (scope.bindings.get(head) ?? []).filter((b) => b.origin === 'local');
+    if (
+      local.some((b) =>
+        ['Class', 'Struct', 'Enum', 'Trait', 'TypeAlias', 'Union'].includes(b.def.type),
+      )
+    )
+      return true;
+    if (scope.kind === 'Namespace' || local.some((b) => b.def.type === 'Namespace')) break;
     scope = scope.parent === null ? undefined : workspace.scopes.get(scope.parent);
   }
-  const modules = rustCargoImportedModules(
-    config,
-    fromFile,
-    segments.slice(0, -1),
-    owner.join('::'),
-    targetRaw.startsWith('::'),
+  return false;
+}
+
+function importModules(
+  path: readonly string[],
+  source: ParsedImport,
+  from: string,
+  context: ImportResolutionWorkspace,
+): readonly RustImportModule[] | undefined {
+  const workspace = workspaceFor(context);
+  const at = moduleOf(
+    workspace,
+    source.declaredAtScope ?? workspace.files.get(from)?.moduleScope ?? '',
   );
-  if (modules === undefined) return undefined;
-  const candidates = new Set<string>();
-  for (const location of modules) {
-    if (!allFilePaths.has(location.file)) continue;
-    const definitions =
-      workspace.definitionsByFile.get(location.file)?.get(imported.importedName) ?? [];
-    // The shared finalizer matches a file-wide simple name. A precise module
-    // receipt must not let it pick a different namespace or a same-file homonym.
-    // File-level items alone (`pub mod x;` beside `pub fn x()`) are one name
-    // it binds whole (`rustModuleItemsNamed`).
-    if (definitions.length > 1) {
-      if (location.module !== '' || !onlyModuleItems(definitions, workspace)) {
-        return { target: null };
-      }
-      candidates.add(location.file);
-      continue;
-    }
+  const absolute = source.targetRaw.startsWith('::');
+  const cargo = rustCargoImportedModules(context.resolutionConfig, from, path, at, absolute);
+  if (cargo !== undefined) return cargo;
+  const logical = rustModuleLocations(from, at, path, absolute, context);
+  if (logical !== undefined) return logical;
+  if (!LAYOUT_PATH_HEADS.includes(path[0] ?? '')) return undefined;
+  const location = layoutGlobLocation(path, from, context.allFilePaths, {
+    parsedFiles: context.parsedFiles,
+    parsedImport: source,
+  });
+  if (location === undefined) return undefined;
+  return location === null ? [] : [location];
+}
+
+function namedModuleTarget(
+  at: RustImportModule,
+  imported: ParsedImport & { importedName: string },
+  from: string,
+  context: ImportResolutionWorkspace,
+): string | readonly string[] | null {
+  const workspace = workspaceFor(context);
+  if (at.module !== '') {
+    rememberModule(workspace, imported, at);
+    return at.file;
+  }
+  const name = canonicalRustIdent(imported.importedName);
+  const own = rustModuleItemsNamed(
+    workspace.files.get(at.file)?.moduleScope ?? '',
+    name,
+    context.parsedFiles,
+  );
+  if (own.some((def) => def.filePath !== at.file))
+    return uniqueTargets(own.map((def) => def.filePath));
+  if (own.length > 0) {
     if (
-      definitions.length === 1 &&
-      (!workspace.moduleDefinitions.has(definitions[0]!.nodeId) ||
-        (definitions[0]!.namespacePrefix ?? '').replaceAll('.', '::') !== location.module)
+      !own.some(
+        (def) =>
+          rustWildcardCollisionNamespaces(def, from, context, imported.declaredAtScope, imported)
+            .length > 0,
+      )
+    )
+      return null;
+    if (definitionsNamed(name, at.file, workspace).length !== own.length)
+      rememberModule(workspace, imported, at);
+    return at.file;
+  }
+  const byScope = workspace.files.get(at.file)?.moduleScope;
+  const imports = workspace.importsByScope.get(byScope ?? '');
+  const named = imports?.get(name) ?? imports?.get(`r#${name}`);
+  const visible = (source: ParsedImport) =>
+    rustRestrictionAdmits(
+      source.restrictedVisibility,
+      at.file,
+      from,
+      context,
+      imported.declaredAtScope,
+      imported,
+    );
+  if (named !== undefined) {
+    if (!named.some(visible)) return null;
+    if (named.length > 1 || named.some((entry) => entry.kind !== 'reexport'))
+      rememberModule(workspace, imported, at);
+    return at.file;
+  }
+  return fileGlobImportTarget(at, name, from, imported, visible, context);
+}
+
+function moduleGlobs(at: RustImportModule, workspace: ImportWorkspace): readonly ParsedImport[] {
+  return [
+    ...(workspace.globReexportsByFile.get(at.file)?.get(at.module) ?? []),
+    ...(workspace.restrictedGlobsByFile.get(at.file)?.get(at.module) ?? []),
+  ];
+}
+
+function fileGlobImportTarget(
+  at: RustImportModule,
+  name: string,
+  from: string,
+  imported: ParsedImport,
+  visible: (publication: ParsedImport) => boolean,
+  context: ImportResolutionWorkspace,
+): string | null {
+  const published = moduleGlobs(at, workspaceFor(context)).filter(visible);
+  if (!published.length) return null;
+  if (visibleNamedItem(at, name, from, imported, context)) return at.file;
+  return publishesOpaqueModule(at, published, from, imported, context) ? at.file : null;
+}
+
+/** An external module can publish names outside this index. A closed local
+ * module cannot supply a missing name merely by containing a glob. */
+function publishesOpaqueModule(
+  at: RustImportModule,
+  published: readonly ParsedImport[],
+  viewer: string,
+  imported: ParsedImport,
+  context: ImportResolutionWorkspace,
+): boolean {
+  const workspace = workspaceFor(context);
+  const stack = published.map((source) => ({ at, source }));
+  const seen = new Set<ParsedImport>();
+  while (stack.length) {
+    const next = stack.pop()!;
+    if (seen.has(next.source)) continue;
+    seen.add(next.source);
+    if (
+      !rustRestrictionAdmits(
+        next.source.restrictedVisibility,
+        next.at.file,
+        viewer,
+        context,
+        imported.declaredAtScope,
+        imported,
+      )
     )
       continue;
-    if (definitions.length === 0) {
-      const reexports =
-        workspace.reexportsByFile.get(location.file)?.get(imported.importedName) ?? [];
-      const macros =
-        location.module === ''
-          ? exportedMacrosOf(location.file, imported.importedName, workspace, allFilePaths)
-          : [];
-      if (reexports.length === 0 && macros.length > 0) {
-        for (const def of macros) candidates.add(def.filePath);
-        continue;
-      }
-      if (reexports.length === 0) {
-        // No def and no named re-export: the name can still arrive through a
-        // glob written in this very module (#821).
-        const files = globNamedTarget(
-          location,
-          imported.importedName,
-          fromFile,
-          allFilePaths,
-          config,
-          context,
-          visited,
-        );
-        if (files === null) return { target: null };
-        for (const file of files) candidates.add(file);
-        continue;
-      }
-      // The closure is file-wide too. Explicit re-exports in the named module
-      // are the identity evidence it needs; same-name re-exports in other
-      // modules of the file cannot safely be collapsed to one file-wide name.
-      // rustc admits two in one module only in different namespaces (E0252),
-      // which the closure and the receipts below keep apart.
-      const here = reexports.filter((reexport) => reexport.module === location.module);
-      if (here.length === 0) continue;
-      if (here.length !== reexports.length) return { target: null };
-      if (location.module !== '') {
-        // Namespace-scoped exports deliberately do not enter the shared
-        // file-level closure. Follow these exact receipts instead. A file-only
-        // target cannot communicate an alias's changed symbol spelling.
-        for (const reexport of here) {
-          if (reexport.imported.importedName !== imported.importedName) return { target: null };
-          const target = resolveRustImportTarget(
-            reexport.imported.targetRaw,
-            location.file,
-            allFilePaths,
-            config,
-            { parsedFiles: context.parsedFiles, parsedImport: reexport.imported },
-            visited,
-          );
-          if (target === null) return { target: null };
-          for (const file of typeof target === 'string' ? [target] : target) candidates.add(file);
-        }
-        continue;
-      }
+    const path = next.source.targetRaw.split('::').filter(Boolean).map(canonicalRustIdent);
+    const modules = importModules(path, next.source, next.at.file, context);
+    if (!modules?.length && !LAYOUT_PATH_HEADS.includes(path[0])) return true;
+    for (const child of modules ?? []) {
+      const imports = moduleGlobs(child, workspace);
+      stack.push(...imports.map((source) => ({ at: child, source })));
     }
-    candidates.add(location.file);
   }
-  const files = [...candidates];
-  return { target: files.length === 0 ? null : files.length === 1 ? files[0] : files };
+  return false;
+}
+
+function uniqueTargets(targets: readonly string[]): string | readonly string[] | null {
+  const unique = [...new Set(targets)];
+  if (unique.length > 1) return unique;
+  return unique[0] ?? null;
+}
+
+function hasValueHomonym(workspace: ImportWorkspace, at: RustImportModule, name: string): boolean {
+  return definitionsNamed(canonicalRustIdent(name), at.file, workspace).some(
+    (def) => def.type !== 'Namespace' && workspace.fileModuleItems.has(def.nodeId),
+  );
+}
+
+function targetFiles(target: string | readonly string[] | null): readonly string[] {
+  if (typeof target === 'string') return [target];
+  return target ?? [];
+}
+
+function visibleNamedItem(
+  at: RustImportModule,
+  name: string,
+  from: string,
+  source: ParsedImport,
+  context: ImportResolutionWorkspace,
+): boolean {
+  const items = inlineProjection(context).named(at, name);
+  return items.some((item) => itemAdmitted(item, from, source.declaredAtScope, source, context));
+}
+
+function itemAdmitted(
+  item: ImportItem,
+  viewer: string,
+  scope: string | undefined,
+  source: ParsedImport | undefined,
+  context: ImportResolutionWorkspace,
+): boolean {
+  const namespaces = rustWildcardCollisionNamespaces(item.def, viewer, context, scope, source);
+  if (!namespaces.some((ns) => item.namespaces === undefined || item.namespaces.includes(ns)))
+    return false;
+  return (item.restrictions ?? []).every((r) =>
+    rustRestrictionAdmits(r.visibility, r.filePath, viewer, context, scope, source),
+  );
+}
+
+function exactNamed(
+  segments: readonly string[],
+  from: string,
+  source: ParsedImport & { importedName: string },
+  context: ImportResolutionWorkspace,
+): { target: string | readonly string[] | null } | undefined {
+  const parent = importModules(segments.slice(0, -1), source, from, context);
+  if (
+    parent === undefined ||
+    (parent.length === 0 &&
+      rustUsesRelativeImportPaths(context.resolutionConfig, from) === undefined)
+  )
+    return undefined;
+  if (
+    parent.some((at) => at.module !== '') &&
+    new Set(parent.map((at) => moduleKey(at.file, at.module))).size > 1
+  )
+    return { target: null };
+  const config = context.resolutionConfig;
+  if (
+    config instanceof RustLayoutCrateName &&
+    segments[0] === config.name &&
+    !parent.some((at) =>
+      visibleNamedItem(at, canonicalRustIdent(source.importedName), from, source, context),
+    )
+  )
+    return { target: null };
+  const modules = importModules(segments, source, from, context) ?? [];
+  // A file module is itself an importable entity. Its parent can declare a
+  // value of that same name, in which case both files are real targets.
+  const children = modules.filter((at) => at.module === '').map((at) => at.file);
+  const targets = new Set(children);
+  const workspace = workspaceFor(context);
+  for (const at of parent) {
+    if (children.length > 0 && !hasValueHomonym(workspace, at, source.importedName)) continue;
+    for (const file of targetFiles(namedModuleTarget(at, source, from, context))) targets.add(file);
+  }
+  return { target: uniqueTargets([...targets]) };
+}
+
+const enumSurfaces = new WeakMap<ParsedFile, ReadonlyMap<string, InlineGlob>>();
+function enumSurface(file: ParsedFile, id: string): InlineGlob | undefined {
+  const cached = enumSurfaces.get(file);
+  if (cached) return cached.get(id);
+  const entries = new Map<string, InlineGlob>();
+  const byName = new Map<string, Map<string, SymbolDefinition[]>>();
+  for (const scope of file.scopes) {
+    const owner =
+      scope.kind === 'Class' ? scope.ownedDefs.find((def) => def.type === 'Enum') : undefined;
+    if (!owner?.qualifiedName) continue;
+    const variants = new Map<string, SymbolDefinition[]>();
+    byName.set(owner.qualifiedName, variants);
+    entries.set(owner.nodeId, { file: file.filePath, scope, variants });
+    for (const [name, bindings] of scope.bindings) {
+      const members = bindings.filter(
+        (binding) => binding.origin === 'local' && binding.def.type === 'Constructor',
+      );
+      if (members.length > 0)
+        variants.set(
+          canonicalRustIdent(name),
+          members.map((binding) => binding.def),
+        );
+    }
+  }
+  for (const def of file.localDefs) {
+    if (def.type !== 'Constructor' || !def.qualifiedName) continue;
+    const split = def.qualifiedName.lastIndexOf('.');
+    byName
+      .get(def.qualifiedName.slice(0, split))
+      ?.set(canonicalRustIdent(def.qualifiedName.slice(split + 1)), [def]);
+  }
+  enumSurfaces.set(file, entries);
+  return entries.get(id);
+}
+
+/** A glob of an enum exposes its variants, each owned by the enum's class scope. */
+function enumGlobTarget(
+  segments: readonly string[],
+  from: string,
+  source: ParsedImport,
+  context: ImportResolutionWorkspace,
+): string | undefined {
+  const name = segments.at(-1);
+  if (name === undefined) return undefined;
+  const parent = importModules(segments.slice(0, -1), source, from, context);
+  if (parent?.length !== 1) return undefined;
+  const at = parent[0]!;
+  const workspace = workspaceFor(context);
+  const owners = definitionsNamed(name, at.file, workspace).filter(
+    (def) => def.type === 'Enum' && (def.namespacePrefix ?? '').replaceAll('.', '::') === at.module,
+  );
+  if (owners.length !== 1) return undefined;
+  const owner = owners[0]!;
+  if (
+    rustWildcardCollisionNamespaces(owner, from, context, source.declaredAtScope, source).length ===
+    0
+  )
+    return undefined;
+  const file = workspace.files.get(at.file);
+  const surface = file && enumSurface(file, owner.nodeId);
+  if (!surface) return undefined;
+  workspace.inlineGlobs.set(source, surface);
+  return at.file;
+}
+
+function exactImport(
+  segments: readonly string[],
+  from: string,
+  source: ParsedImport,
+  context: ImportResolutionWorkspace,
+): { target: string | readonly string[] | null } | undefined {
+  const head = segments[0];
+  if (head === undefined) return undefined;
+  if (
+    !source.targetRaw.startsWith('::') &&
+    !LAYOUT_PATH_HEADS.includes(head) &&
+    lexicalPathBlocked(head, source, from, workspaceFor(context))
+  )
+    return { target: null };
+  if (
+    rustAmbiguousLayoutCrate(
+      head,
+      from,
+      rustInlineScopePath(source.declaredAtScope, context.parsedFiles),
+      source.targetRaw.startsWith('::'),
+      context,
+    )
+  )
+    return { target: null };
+  if (source.kind !== 'wildcard')
+    return 'importedName' in source ? exactNamed(segments, from, source, context) : undefined;
+  return exactWildcard(segments, from, source, context);
+}
+
+function exactWildcard(
+  segments: readonly string[],
+  from: string,
+  source: ParsedImport,
+  context: ImportResolutionWorkspace,
+): { target: string | readonly string[] | null } | undefined {
+  let at = importModules(segments, source, from, context);
+  if (!at?.length) {
+    const enumTarget = enumGlobTarget(segments, from, source, context);
+    if (enumTarget !== undefined) return { target: enumTarget };
+  }
+  if (at === undefined && !source.targetRaw.startsWith('::')) {
+    at = importModules(['self', ...segments], source, from, context);
+    if (at?.length === 0) return undefined;
+  }
+  if (at === undefined) return undefined;
+  const inline = at.filter((location) => location.module !== '');
+  if (inline.length > 0) {
+    if (!at.every((entry) => entry.file === inline[0]!.file && entry.module === inline[0]!.module))
+      return { target: null };
+    rememberModule(workspaceFor(context), source, inline[0]!);
+  }
+  return {
+    target: uniqueTargets(
+      at.filter((entry) => context.allFilePaths.has(entry.file)).map((entry) => entry.file),
+    ),
+  };
 }
 
 function onlyModuleItems(
@@ -547,236 +910,6 @@ function moduleHomonymTargets(
   const defs = workspace.definitionsByFile.get(parent)?.get(name) ?? [];
   const homonym = defs.some((def) => def.type !== 'Namespace') && onlyModuleItems(defs, workspace);
   return homonym ? [target, parent] : null;
-}
-
-/**
- * Files `name` reaches through the globs written in `location`'s module, for
- * a named import that found no def or named re-export there; `null` refuses.
- *
- * A `pub use …::*` republishes to every importer. A `pub(crate)`, `pub(super)`
- * or private glob republishes only where the glob itself is visible (E0603
- * elsewhere), so only an importer there follows it ({@link visibleRestrictedGlobs}).
- */
-function globNamedTarget(
-  location: { readonly file: string; readonly module: string },
-  name: string,
-  fromFile: string,
-  allFilePaths: ReadonlySet<string>,
-  config: unknown,
-  context: ImportResolutionContext,
-  visited: ReadonlySet<ParsedImport>,
-): readonly string[] | null {
-  const workspace = workspaceFor(context);
-  const follow = (globs: readonly ParsedImport[]) =>
-    followGlobs(globs, name, location.file, allFilePaths, config, context, visited);
-  const visibility = { parsedFiles: context.parsedFiles, allFilePaths, resolutionConfig: config };
-  const published = (
-    workspace.globReexportsByFile.get(location.file)?.get(location.module) ?? []
-  ).filter((glob) =>
-    rustRestrictionAdmits(glob.restrictedVisibility, location.file, fromFile, visibility),
-  );
-  const hits = follow(
-    visibleRestrictedGlobs(location.file, location.module, fromFile, allFilePaths, config, context),
-  );
-  // File-level `pub use …::*` are edges of the shared re-export closure, which
-  // follows chains and cycles and refuses glob-vs-glob collisions. The module
-  // is the target only if one of them can supply `name`.
-  if (hits.size === 0 && location.module === '') {
-    const opaque = (glob: ParsedImport) =>
-      resolveRustImportTarget(
-        glob.targetRaw,
-        location.file,
-        allFilePaths,
-        config,
-        { parsedFiles: context.parsedFiles, parsedImport: glob },
-        visited,
-      ) === null;
-    return globsSupply(published, follow, opaque) ? [location.file] : null;
-  }
-  // Inline `mod` globs stay out of that closure, and a restricted glob's
-  // receipt must be weighed against the published ones: rustc rejects a name
-  // two globs supply as different items (E0659), so two different hits refuse.
-  for (const [key, files] of follow(published)) hits.set(key, files);
-  const [hit, ...others] = hits.values();
-  return hit === undefined || others.length > 0 ? null : hit;
-}
-
-/** The restricted globs of `file`'s `module` whose visibility reaches `importer`. */
-function visibleRestrictedGlobs(
-  file: string,
-  module: string,
-  importer: string,
-  allFilePaths: ReadonlySet<string>,
-  resolutionConfig: unknown,
-  context: ImportResolutionContext,
-): readonly ParsedImport[] {
-  const workspace = { parsedFiles: context.parsedFiles, allFilePaths, resolutionConfig };
-  return (workspaceFor(context).restrictedGlobsByFile.get(file)?.get(module) ?? []).filter((glob) =>
-    rustRestrictionAdmits(glob.restrictedVisibility, file, importer, workspace),
-  );
-}
-
-/**
- * A restricted glob republishes into its module only where it is visible, which
- * the shared re-export closure, one per file, cannot express. So for an
- * importer there, a glob of the module also expands the restricted globs'
- * targets (`use crate::barrel::*` reaches barrel's `pub(crate) use
- * crate::source::*`), and a named import its module answers through such a
- * glob alone follows it. Without the layout's crate, `globNamedTarget` does
- * this for Cargo workspaces.
- */
-function withRestrictedGlobs(
-  target: string | readonly string[] | null,
-  fromFile: string,
-  allFilePaths: ReadonlySet<string>,
-  config: unknown,
-  context: ImportResolutionContext,
-  visited: ReadonlySet<ParsedImport>,
-): string | readonly string[] | null {
-  const imported = context.parsedImport;
-  if (target === null || imported === undefined) return target;
-  const globsOf = (file: string): readonly ParsedImport[] =>
-    visibleRestrictedGlobs(file, '', fromFile, allFilePaths, config, context).filter(
-      (glob) => !visited.has(glob),
-    );
-  const workspace = workspaceFor(context);
-  if (imported.kind === 'wildcard') {
-    const files = typeof target === 'string' ? [target] : [...target];
-    // `for…of` also visits the targets appended while it runs.
-    for (const file of files) {
-      const own = moduleItemNames(file, workspace);
-      for (const glob of globsOf(file)) {
-        const next = resolveRustImportTargetOnce(
-          glob.targetRaw,
-          file,
-          allFilePaths,
-          config,
-          { parsedFiles: context.parsedFiles, parsedImport: glob },
-          visited,
-        );
-        for (const reached of next === null ? [] : typeof next === 'string' ? [next] : next) {
-          // The module's own item shadows its glob's name, which a whole-file
-          // target cannot leave out: such a target stays out altogether.
-          const shadowed = [...moduleItemNames(reached, workspace)].some((name) => own.has(name));
-          if (!shadowed && !files.includes(reached)) files.push(reached);
-        }
-      }
-    }
-    return files.length === (typeof target === 'string' ? 1 : target.length) ? target : files;
-  }
-  if (typeof target !== 'string' || !('importedName' in imported)) return target;
-  const name = imported.importedName;
-  const declares = (file: string): boolean =>
-    moduleItemNames(file, workspace).has(name) ||
-    workspace.reexportsByFile
-      .get(file)
-      ?.get(name)
-      ?.some((reexport) => reexport.module === '') === true;
-  if (declares(target) || workspace.reexportsByFile.get(target)?.has(name)) return target;
-  const hits = followGlobs(globsOf(target), name, target, allFilePaths, config, context, visited);
-  const [hit, ...others] = hits.values();
-  // Without Cargo a path's module file stands in for an item it may not
-  // declare: follow a glob only to a file that does.
-  return hit === undefined || others.length > 0 || !hit.some(declares) ? target : hit;
-}
-
-/** The names `file`'s module declares itself. */
-function moduleItemNames(file: string, workspace: ImportWorkspace): ReadonlySet<string> {
-  const names = new Set<string>();
-  for (const [name, defs] of workspace.definitionsByFile.get(file) ?? []) {
-    if (defs.some((def) => workspace.fileModuleItems.has(def.nodeId))) names.add(name);
-  }
-  return names;
-}
-
-/**
- * Can one of `globs` supply a name: following them reaches it, or one names a
- * module outside the workspace, whose items are unknown.
- */
-function globsSupply(
-  globs: readonly ParsedImport[],
-  follow: (globs: readonly ParsedImport[]) => ReadonlyMap<string, readonly string[]>,
-  opaque: (glob: ParsedImport) => boolean,
-): boolean {
-  return globs.length > 0 && (follow(globs).size > 0 || globs.some(opaque));
-}
-
-/** The files each glob's receipt for `name` resolves to, one entry per distinct result. */
-function followGlobs(
-  globs: readonly ParsedImport[],
-  name: string,
-  file: string,
-  allFilePaths: ReadonlySet<string>,
-  config: unknown,
-  context: ImportResolutionContext,
-  visited: ReadonlySet<ParsedImport>,
-): Map<string, readonly string[]> {
-  const hits = new Map<string, readonly string[]>();
-  for (const glob of globs) {
-    // Glob cycles are legal Rust; a glob already on this chain adds nothing.
-    if (visited.has(glob)) continue;
-    const via: ParsedImport = {
-      kind: 'named',
-      localName: name,
-      importedName: name,
-      targetRaw: `${glob.targetRaw}::${name}`,
-      ...(glob.declaredAtScope === undefined ? {} : { declaredAtScope: glob.declaredAtScope }),
-    };
-    const target = resolveRustImportTarget(
-      via.targetRaw,
-      file,
-      allFilePaths,
-      config,
-      { parsedFiles: context.parsedFiles, parsedImport: via },
-      new Set([...visited, glob]),
-    );
-    if (target === null) continue;
-    const files =
-      typeof target === 'string' ? [target] : [...target].sort((a, b) => a.localeCompare(b));
-    hits.set(files.join('\n'), files);
-  }
-  return hits;
-}
-
-/**
- * A glob `use m::*` names a module, so it resolves over Cargo's module tree as
- * a whole path — the legacy file walk reads `super`/`self` from the file's
- * directory, which is one level off for any file that is not `mod.rs`.
- *
- * Finalize expands a glob over a whole file's module scope, so only a file
- * module is a usable target. An inline `mod` target resolves to no file rather
- * than to its host file, whose top-level items the glob does not import.
- */
-function cargoGlobTarget(
-  segments: readonly string[],
-  targetRaw: string,
-  fromFile: string,
-  allFilePaths: ReadonlySet<string>,
-  config: unknown,
-  context: ImportResolutionContext,
-): { readonly target: string | readonly string[] | null } | undefined {
-  const imported = context.parsedImport;
-  if (imported?.kind !== 'wildcard') return undefined;
-  if (rustUsesRelativeImportPaths(config, fromFile) === undefined) return undefined;
-  const workspace = workspaceFor(context);
-  const parsed = workspace.files.get(fromFile);
-  if (parsed === undefined) return undefined;
-  const modules = rustCargoImportedModules(
-    config,
-    fromFile,
-    segments,
-    workspace.moduleOf(imported.declaredAtScope ?? parsed.moduleScope),
-    targetRaw.startsWith('::'),
-  );
-  if (modules === undefined) return undefined;
-  const files = [
-    ...new Set(
-      modules
-        .filter((location) => location.module === '' && allFilePaths.has(location.file))
-        .map((location) => location.file),
-    ),
-  ];
-  return { target: files.length > 1 ? files : (files[0] ?? null) };
 }
 
 /**
@@ -879,32 +1012,6 @@ function moduleFileIn(dir: string, workspace: ImportWorkspace, files: ReadonlySe
   );
 }
 
-/**
- * The same whole-module glob target as {@link cargoGlobTarget}, for a crate
- * without Cargo metadata, read off Rust's file layout. A `self`/`super`/`crate`
- * path is walked exactly: `super` first leaves the inline `mod` blocks the glob
- * sits in, then steps to the parent file module (`a/b.rs` and `a/b/mod.rs` are
- * both children of `a`). The legacy walk took `super` from the file's directory
- * and fell back to a path prefix for unknown tails — fine for an item import,
- * where a prefix file may declare the item, but a glob names a module, so a
- * prefix is a different module. Other path heads keep the legacy resolution.
- */
-function fileLayoutGlobTarget(
-  segments: readonly string[],
-  fromFile: string,
-  allFilePaths: ReadonlySet<string>,
-  context: ImportResolutionContext,
-): { readonly target: string | null } | undefined {
-  const head = segments[0];
-  if (context.parsedImport?.kind !== 'wildcard' || !LAYOUT_PATH_HEADS.includes(head ?? '')) {
-    return undefined;
-  }
-  const location = layoutGlobLocation(segments, fromFile, allFilePaths, context);
-  return location === undefined
-    ? undefined
-    : { target: location?.module === '' ? location.file : null };
-}
-
 const LAYOUT_PATH_HEADS: readonly string[] = ['self', 'super', 'crate'];
 
 /**
@@ -927,12 +1034,11 @@ function layoutGlobLocation(
   const crateRoot = [joinPath(srcRoot, 'lib.rs'), joinPath(srcRoot, 'main.rs')];
   const outsideSrc =
     srcRoot === '' ? rustNearestLayoutCrateRoot(from, context, allFilePaths) : null;
-  const start: LayoutModule =
-    head !== 'crate'
-      ? layoutModuleOf(from, workspace, allFilePaths)
-      : outsideSrc !== null
-        ? layoutModuleOf(outsideSrc, workspace, allFilePaths)
-        : { file: firstExisting(crateRoot, allFilePaths), dir: srcRoot };
+  const startFile = head === 'crate' ? outsideSrc : from;
+  const start =
+    startFile === null
+      ? { file: firstExisting(crateRoot, allFilePaths), dir: srcRoot }
+      : layoutModuleOf(startFile, workspace, allFilePaths);
   const inline =
     head === 'crate'
       ? ''
@@ -1015,19 +1121,16 @@ function walkLayoutModule(
 ): LayoutLocation | null {
   const blocks = inline.split('::').filter(Boolean);
   let at: LayoutModule | null = start;
-  let rest = path;
-  for (; rest[0] === 'super'; rest = rest.slice(1)) {
+  let climbs = 0;
+  while (path[climbs] === 'super') {
+    climbs++;
     if (blocks.pop() !== undefined) continue;
-    at = layoutParent(at, workspace, files);
-    // `super` above a crate root does not exist.
-    if (at === null) return null;
-    if (at.file === null) {
-      const owner = inlineOwner(at.dir, workspace, files);
-      if (owner === null) return null;
-      at = owner.at;
-      blocks.push(...owner.blocks);
-    }
+    const parent = enclosingLayoutModule(at, workspace, files);
+    if (parent === null) return null;
+    at = parent.at;
+    blocks.push(...parent.blocks);
   }
+  const rest = path.slice(climbs);
   for (const segment of rest) {
     if (at.file === null) return null;
     const dir = [at.dir, ...blocks, segment].filter(Boolean).join('/');
@@ -1043,6 +1146,19 @@ function walkLayoutModule(
     }
   }
   return at.file === null ? null : { file: at.file, module: blocks.join('::') };
+}
+
+/** The next file or inline module a leading `super` would enter. */
+function enclosingLayoutModule(
+  at: LayoutModule,
+  workspace: ImportWorkspace,
+  files: ReadonlySet<string>,
+): { readonly at: LayoutModule; readonly blocks: readonly string[] } | null {
+  const parent = layoutParent(at, workspace, files);
+  if (parent === null) return null;
+  return parent.file === null
+    ? inlineOwner(parent.dir, workspace, files)
+    : { at: parent, blocks: [] };
 }
 
 /** The file and inline blocks a module directory without a module file stands for. */
@@ -1072,63 +1188,9 @@ function inlineModuleScope(
   file: string,
   module: readonly string[],
 ): Scope | undefined {
-  const path = module.join('::');
-  const isModuleItem = (scope: Scope): boolean => {
-    const parent = scope.parent === null ? undefined : workspace.scopes.get(scope.parent);
-    return parent?.kind === 'Module' || (parent?.kind === 'Namespace' && isModuleItem(parent));
-  };
-  return workspace.files
-    .get(file)
-    ?.scopes.find(
-      (scope) =>
-        scope.kind === 'Namespace' && workspace.moduleOf(scope.id) === path && isModuleItem(scope),
-    );
-}
-
-/**
- * The inline `mod` a private or restricted glob names when it names no file
- * module: `use inner::*`, `use self::inner::*`, `use super::*` from a file
- * below `mod inner { … }`. Recorded for {@link rustWildcardItems}, which binds
- * that module's own items. A `pub use` glob of one stays unresolved: the
- * shared re-export closure is per file and would republish the whole file.
- */
-function inlineGlobTarget(
-  targetRaw: string,
-  fromFile: string,
-  allFilePaths: ReadonlySet<string>,
-  config: unknown,
-  context: ImportResolutionContext,
-): InlineGlob | undefined {
-  const imported = context.parsedImport;
-  if (imported?.kind !== 'wildcard' || imported.reexportsName !== false) return undefined;
-  const workspace = workspaceFor(context);
-  const parsed = workspace.files.get(fromFile);
-  if (parsed === undefined) return undefined;
-  const segments = targetRaw.split('::').filter(Boolean);
-  let locations: readonly { readonly file: string; readonly module: string }[] | undefined;
-  if (rustUsesRelativeImportPaths(config, fromFile) === undefined) {
-    // A bare path names a module of the glob's own first, as the 2018 layout does.
-    const path = LAYOUT_PATH_HEADS.includes(segments[0] ?? '') ? segments : ['self', ...segments];
-    const location = layoutGlobLocation(path, fromFile, allFilePaths, context);
-    locations = location ? [location] : undefined;
-  } else {
-    locations = rustCargoImportedModules(
-      config,
-      fromFile,
-      segments,
-      workspace.moduleOf(imported.declaredAtScope ?? parsed.moduleScope),
-      targetRaw.startsWith('::'),
-    );
-  }
-  const [location, ...others] = (locations ?? []).filter(
-    (candidate) => candidate.module !== '' && allFilePaths.has(candidate.file),
+  return projections(workspace).modules.get(
+    moduleKey(file, module.map(canonicalRustIdent).join('::')),
   );
-  if (location === undefined || others.length > 0) return undefined;
-  const scope = inlineModuleScope(workspace, location.file, location.module.split('::'));
-  if (scope === undefined) return undefined;
-  const inline = { file: location.file, scope };
-  workspace.inlineGlobs.set(imported, inline);
-  return inline;
 }
 
 /** A declared module is evidence; a similarly named file elsewhere is not. */
@@ -1162,50 +1224,42 @@ function declaredRelativeTarget(
     );
     if (declarations.size > 0) {
       if (declarations.size !== 1) return { target: null };
-      const inline: string[] = [];
-      let owner: Scope | undefined = scope;
-      while (owner !== undefined) {
-        if (owner.kind === 'Namespace') {
-          const name = owner.ownedDefs
-            .find((def) => def.type === 'Namespace')
-            ?.qualifiedName?.split('.')
-            .pop();
-          if (name !== undefined) inline.unshift(name);
-        }
-        owner = owner.parent === null ? undefined : workspace.scopes.get(owner.parent);
-      }
-      const normalized = fromFile.replace(/\\/g, '/');
-      const slash = normalized.lastIndexOf('/');
-      const directory = slash === -1 ? '' : normalized.slice(0, slash);
-      const filename = normalized.slice(slash + 1);
-      const ownsDirectory =
-        ['lib.rs', 'main.rs', 'mod.rs'].includes(filename) ||
-        rustIsExclusiveCargoRoot(resolutionConfig, fromFile);
-      const base = ownsDirectory ? directory : normalized.replace(/\.rs$/, '');
-      const modulePath = [...inline, ...segments];
-      const target = resolveModulePath(modulePath, base, allFilePaths);
-      if (ownsDirectory || rustUsesRelativeImportPaths(resolutionConfig, fromFile) !== undefined) {
-        return { target };
-      }
-      // A standalone source may be passed directly to rustc as a custom crate
-      // root. Without Cargo membership, both its module layout and that root
-      // layout are possible; keep ambiguity when both contain the module.
-      const rootTarget = resolveModulePath(modulePath, directory, allFilePaths);
-      const candidates = [
-        ...new Set(
-          [target, rootTarget].flatMap((candidate) =>
-            candidate === null ? [] : typeof candidate === 'string' ? [candidate] : candidate,
-          ),
-        ),
-      ];
+      const inline = moduleOf(workspace, scope.id).split('::').filter(Boolean);
       return {
-        target:
-          candidates.length === 0 ? null : candidates.length === 1 ? candidates[0] : candidates,
+        target: relativeModuleFiles(
+          fromFile,
+          [...inline, ...segments],
+          allFilePaths,
+          resolutionConfig,
+        ),
       };
     }
     scope = scope.parent === null ? undefined : workspace.scopes.get(scope.parent);
   }
   return undefined;
+}
+
+function relativeModuleFiles(
+  fromFile: string,
+  modulePath: string[],
+  files: ReadonlySet<string>,
+  config: unknown,
+): string | readonly string[] | null {
+  const from = fromFile.replaceAll('\\', '/');
+  const slash = from.lastIndexOf('/');
+  const directory = slash === -1 ? '' : from.slice(0, slash);
+  const filename = from.slice(slash + 1);
+  const ownsDirectory =
+    ['lib.rs', 'main.rs', 'mod.rs'].includes(filename) ||
+    rustIsExclusiveCargoRoot(config, fromFile);
+  const base = ownsDirectory ? directory : from.replace(/\.rs$/, '');
+  const target = resolveModulePath(modulePath, base, files);
+  if (ownsDirectory || rustUsesRelativeImportPaths(config, fromFile) !== undefined) return target;
+  // A standalone source may be a custom crate root; retain both supported layouts.
+  return uniqueTargets([
+    ...targetFiles(target),
+    ...targetFiles(resolveModulePath(modulePath, directory, files)),
+  ]);
 }
 
 /**
@@ -1223,111 +1277,99 @@ export function resolveRustImportTarget(
   allFilePaths: ReadonlySet<string>,
   resolutionConfig?: unknown,
   context?: ImportResolutionContext,
-  visited: ReadonlySet<ParsedImport> = new Set(),
 ): string | readonly string[] | null {
-  const target = resolveRustImportTargetOnce(
+  const segments = targetRaw.split('::').filter(Boolean).map(canonicalRustIdent);
+  if (segments.length === 0) return null;
+  const source = context?.parsedImport;
+  if (source && context) {
+    const exact = exactImport(segments, fromFile, source, {
+      parsedFiles: context.parsedFiles,
+      allFilePaths,
+      resolutionConfig,
+    });
+    if (exact !== undefined) return exact.target;
+  }
+  const fromNormalized = fromFile.replaceAll('\\', '/');
+  if (segments[0] === 'crate')
+    return legacyCrateTarget(segments, fromNormalized, allFilePaths, context);
+  if (segments[0] === 'super' || segments[0] === 'self')
+    return legacyRelativeTarget(segments, fromNormalized, allFilePaths, context);
+  return legacyExternalTarget(
     targetRaw,
+    segments,
     fromFile,
     allFilePaths,
     resolutionConfig,
     context,
-    visited,
-  );
-  if (context === undefined) return target;
-  const inline =
-    target === null
-      ? inlineGlobTarget(targetRaw, fromFile, allFilePaths, resolutionConfig, context)
-      : undefined;
-  return (
-    inline?.file ??
-    withRestrictedGlobs(target, fromFile, allFilePaths, resolutionConfig, context, visited)
   );
 }
 
-function resolveRustImportTargetOnce(
+function legacyCrateTarget(
+  segments: string[],
+  fromNormalized: string,
+  allFilePaths: ReadonlySet<string>,
+  context?: ImportResolutionContext,
+): string | readonly string[] | null {
+  const cratePath = segments.slice(1);
+  const srcRoot = findSrcRoot(fromNormalized);
+  const target = resolveModulePath(cratePath, srcRoot, allFilePaths);
+  const root = firstExisting(
+    [joinPath(srcRoot, 'lib.rs'), joinPath(srcRoot, 'main.rs')],
+    allFilePaths,
+  );
+  // `crate::X` with no module file for X names an item the crate root
+  // declares or re-exports (`pub use a::X;` in lib.rs) — #821 — or a
+  // `#[macro_export]` macro of the crate.
+  if (target === null && cratePath.length === 1) {
+    const [name] = cratePath;
+    const macros =
+      root === null || context === undefined || name === undefined
+        ? []
+        : exportedMacrosOf(root, name, workspaceFor(context), allFilePaths);
+    const [only, ...more] = [...new Set(macros.map((def) => def.filePath))];
+    if (only === undefined) return root;
+    return more.length === 0 ? only : [only, ...more];
+  }
+  const parent =
+    cratePath.length === 1
+      ? root
+      : resolveModulePath(cratePath.slice(0, -1), srcRoot, allFilePaths);
+  return moduleHomonymTargets(target, parent, cratePath.at(-1), context) ?? target;
+}
+
+function legacyRelativeTarget(
+  segments: string[],
+  fromNormalized: string,
+  allFilePaths: ReadonlySet<string>,
+  context?: ImportResolutionContext,
+): string | readonly string[] | null {
+  const fromDir = fromNormalized.includes('/')
+    ? fromNormalized.slice(0, fromNormalized.lastIndexOf('/'))
+    : '';
+  const layout =
+    context === undefined
+      ? undefined
+      : layoutNamedTarget(segments, fromNormalized, allFilePaths, context);
+  if (layout !== undefined) return layout;
+  let baseDir = fromDir;
+  if (segments[0] === 'super') {
+    baseDir = fromDir.includes('/') ? fromDir.slice(0, fromDir.lastIndexOf('/')) : '';
+  }
+  const restPath = segments.slice(1);
+  const target = resolveModulePath(restPath, baseDir, allFilePaths);
+  const parent =
+    restPath.length > 1 ? resolveModulePath(restPath.slice(0, -1), baseDir, allFilePaths) : null;
+  return moduleHomonymTargets(target, parent, restPath.at(-1), context) ?? target;
+}
+
+function legacyExternalTarget(
   targetRaw: string,
+  segments: string[],
   fromFile: string,
   allFilePaths: ReadonlySet<string>,
   resolutionConfig?: unknown,
   context?: ImportResolutionContext,
-  visited: ReadonlySet<ParsedImport> = new Set(),
 ): string | readonly string[] | null {
-  if (!targetRaw) return null;
-
-  const segments = targetRaw.split('::').filter(Boolean);
-  if (segments.length === 0) return null;
-
-  if (context !== undefined) {
-    // Inline re-export chains are a provider-only supplement to the shared
-    // SCC closure. Cycles and excessive depth conservatively stay unresolved.
-    const imported = context.parsedImport;
-    if (imported !== undefined && (visited.has(imported) || visited.size >= 64)) return null;
-    const nextVisited = imported === undefined ? visited : new Set([...visited, imported]);
-    const exact =
-      cargoNamedTarget(
-        segments,
-        targetRaw,
-        fromFile,
-        allFilePaths,
-        resolutionConfig,
-        context,
-        nextVisited,
-      ) ??
-      cargoGlobTarget(segments, targetRaw, fromFile, allFilePaths, resolutionConfig, context) ??
-      fileLayoutGlobTarget(segments, fromFile, allFilePaths, context);
-    if (exact !== undefined) return exact.target;
-  }
-
-  const fromNormalized = fromFile.replace(/\\/g, '/');
-  const fromDir = fromNormalized.includes('/')
-    ? fromNormalized.slice(0, fromNormalized.lastIndexOf('/'))
-    : '';
-
-  if (segments[0] === 'crate') {
-    const cratePath = segments.slice(1);
-    const srcRoot = findSrcRoot(fromNormalized);
-    const target = resolveModulePath(cratePath, srcRoot, allFilePaths);
-    const root = firstExisting(
-      [joinPath(srcRoot, 'lib.rs'), joinPath(srcRoot, 'main.rs')],
-      allFilePaths,
-    );
-    // `crate::X` with no module file for X names an item the crate root
-    // declares or re-exports (`pub use a::X;` in lib.rs) — #821 — or a
-    // `#[macro_export]` macro of the crate.
-    if (target === null && cratePath.length === 1) {
-      const [name] = cratePath;
-      const macros =
-        root === null || context === undefined || name === undefined
-          ? []
-          : exportedMacrosOf(root, name, workspaceFor(context), allFilePaths);
-      const [only, ...more] = [...new Set(macros.map((def) => def.filePath))];
-      if (only === undefined) return root;
-      return more.length === 0 ? only : [only, ...more];
-    }
-    const parent =
-      cratePath.length === 1
-        ? root
-        : resolveModulePath(cratePath.slice(0, -1), srcRoot, allFilePaths);
-    return moduleHomonymTargets(target, parent, cratePath.at(-1), context) ?? target;
-  }
-
-  if (segments[0] === 'super' || segments[0] === 'self') {
-    const layout =
-      context === undefined
-        ? undefined
-        : layoutNamedTarget(segments, fromNormalized, allFilePaths, context);
-    if (layout !== undefined) return layout;
-    let baseDir = fromDir;
-    if (segments[0] === 'super') {
-      baseDir = fromDir.includes('/') ? fromDir.slice(0, fromDir.lastIndexOf('/')) : '';
-    }
-    const restPath = segments.slice(1);
-    const target = resolveModulePath(restPath, baseDir, allFilePaths);
-    const parent =
-      restPath.length > 1 ? resolveModulePath(restPath.slice(0, -1), baseDir, allFilePaths) : null;
-    return moduleHomonymTargets(target, parent, restPath.at(-1), context) ?? target;
-  }
-
   const relativeMode = rustUsesRelativeImportPaths(resolutionConfig, fromFile);
   const relative =
     relativeMode !== false && !targetRaw.startsWith('::') && context !== undefined
@@ -1340,18 +1382,11 @@ function resolveRustImportTargetOnce(
   // External crate — try workspace-level resolution
   const workspaceResult = resolveWorkspaceCrate(segments, allFilePaths);
   const legacyTarget =
-    workspaceResult ?? resolveModulePath(segments, findSrcRoot(fromNormalized), allFilePaths);
+    workspaceResult ?? resolveModulePath(segments, findSrcRoot(fromFile), allFilePaths);
   if (relative === undefined) return legacyTarget;
   // A file shared by 2015 and modern targets has both interpretations. Keep
   // every possible target instead of selecting an edition by visitation order.
-  const candidates = [
-    ...new Set(
-      [relative.target, legacyTarget].flatMap((target) =>
-        target === null ? [] : typeof target === 'string' ? [target] : target,
-      ),
-    ),
-  ];
-  return candidates.length === 0 ? null : candidates.length === 1 ? candidates[0] : candidates;
+  return uniqueTargets([...targetFiles(relative.target), ...targetFiles(legacyTarget)]);
 }
 
 function findSrcRoot(filePath: string): string {
@@ -1367,42 +1402,14 @@ function resolveModulePath(
   baseDir: string,
   allFilePaths: ReadonlySet<string>,
 ): string | readonly string[] | null {
-  if (pathSegments.length === 0) {
-    const modPath = baseDir ? `${baseDir}/mod.rs` : 'mod.rs';
-    if (allFilePaths.has(modPath)) return modPath;
-    return null;
+  if (pathSegments.length === 0) return firstExisting([joinPath(baseDir, 'mod.rs')], allFilePaths);
+  // A final component can be an item or an inline module: use the longest
+  // file prefix of the path, preserving file.rs before file/mod.rs.
+  for (let count = pathSegments.length; count > 0; count--) {
+    const prefix = joinPath(baseDir, pathSegments.slice(0, count).join('/'));
+    const target = firstExisting([`${prefix}.rs`, joinPath(prefix, 'mod.rs')], allFilePaths);
+    if (target !== null) return target;
   }
-
-  const modulePath = pathSegments.join('/');
-
-  // Try direct file
-  const directFile = baseDir ? `${baseDir}/${modulePath}.rs` : `${modulePath}.rs`;
-  if (allFilePaths.has(directFile)) return directFile;
-
-  // Try mod.rs inside directory
-  const modFile = baseDir ? `${baseDir}/${modulePath}/mod.rs` : `${modulePath}/mod.rs`;
-  if (allFilePaths.has(modFile)) return modFile;
-
-  // Try partial path resolution: for `use crate::models::User` where
-  // User is a type inside models.rs, resolve to `src/models.rs`
-  if (pathSegments.length >= 2) {
-    const parentPath = pathSegments.slice(0, -1).join('/');
-    const parentFile = baseDir ? `${baseDir}/${parentPath}.rs` : `${parentPath}.rs`;
-    if (allFilePaths.has(parentFile)) return parentFile;
-
-    const parentModFile = baseDir ? `${baseDir}/${parentPath}/mod.rs` : `${parentPath}/mod.rs`;
-    if (allFilePaths.has(parentModFile)) return parentModFile;
-  }
-
-  // Fallback: try increasingly shorter path prefixes
-  for (let i = pathSegments.length - 2; i >= 1; i--) {
-    const prefix = pathSegments.slice(0, i).join('/');
-    const prefixFile = baseDir ? `${baseDir}/${prefix}.rs` : `${prefix}.rs`;
-    if (allFilePaths.has(prefixFile)) return prefixFile;
-    const prefixModFile = baseDir ? `${baseDir}/${prefix}/mod.rs` : `${prefix}/mod.rs`;
-    if (allFilePaths.has(prefixModFile)) return prefixModFile;
-  }
-
   return null;
 }
 

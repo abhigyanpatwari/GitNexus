@@ -296,6 +296,7 @@ import type {
   ScopeId,
   SupportedLanguages,
   SymbolDefinition,
+  ImportItem,
   TypeRef,
 } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
@@ -1083,45 +1084,50 @@ export interface ScopeResolver {
    */
   readonly exclusiveWildcardReexports?: boolean;
 
-  /**
-   * The namespaces a declaration's name occupies as `importingFile` sees it,
-   * for the binding-scope collisions `exclusiveWildcardReexports` refuses: two
-   * wildcard bindings of one name in one scope collide only within a shared
-   * namespace (Rust's types, values and macros), and a declaration the
-   * importer cannot see (`[]`) is not brought in by a wildcard, so it takes no
-   * part. Omitted, every declaration is visible and shares one namespace.
-   * `workspace` is what `resolveImportTarget` sees, so visibility can be judged
-   * by the same module and crate layout. Forwarded to
-   * `FinalizeHooks.wildcardCollisionNamespaces`.
-   */
+  /** Namespaces occupied by a declaration at the importing site. */
   readonly wildcardCollisionNamespaces?: (
     def: SymbolDefinition,
     importingFile: string,
     workspace: ImportResolutionWorkspace,
+    importingScope?: ScopeId,
+    source?: ParsedImport,
   ) => readonly string[];
-
-  /**
-   * The declarations the module scope publishes under `name` by itself, one
-   * per namespace it keeps apart (Rust's `pub mod x;` beside `pub fn x()`).
-   * Forwarded to `FinalizeHooks.moduleItemsNamed`.
-   */
+  /** Stable identity of an equivalent restriction across publication paths. */
+  readonly importRestrictionKey?: (
+    restriction: string,
+    file: string,
+    workspace: ImportResolutionWorkspace,
+  ) => string | undefined;
+  /** Evaluate a boundary introduced by an import along a re-export chain. */
+  readonly importRestrictionAdmits?: (
+    restriction: string,
+    declaringFile: string,
+    importingFile: string,
+    workspace: ImportResolutionWorkspace,
+    importingScope?: ScopeId,
+    source?: ParsedImport,
+  ) => boolean;
+  /** Declarations contributed by the module itself under this name. */
   readonly moduleItemsNamed?: (
     targetModuleScope: ScopeId,
     name: string,
     parsedFiles: readonly ParsedFile[],
   ) => readonly SymbolDefinition[];
-
-  /**
-   * The declarations a wildcard import binds when it names a module declared
-   * inside `targetFile`, not the file's own module (Rust's glob of an inline
-   * `mod`). Forwarded to `FinalizeHooks.wildcardItems`.
-   */
+  /** An exact selection for a named import into a nested module. */
+  readonly namedItems?: (
+    parsedImport: ParsedImport,
+    targetFile: string,
+    importingFile: string,
+    workspace: ImportResolutionWorkspace,
+  ) => readonly (SymbolDefinition | ImportItem)[] | undefined;
+  /** The named surface of a wildcard's target scope. */
   readonly wildcardItems?: (
     parsedImport: ParsedImport,
     targetFile: string,
     importingFile: string,
     parsedFiles: readonly ParsedFile[],
-  ) => ReadonlyMap<string, readonly SymbolDefinition[]> | undefined;
+    workspace: ImportResolutionWorkspace,
+  ) => ReadonlyMap<string, readonly (SymbolDefinition | ImportItem)[]> | undefined;
 
   /**
    * A named import or named re-export can only bind to a MODULE-LEVEL
@@ -1170,6 +1176,7 @@ export interface ScopeResolver {
    * and allow.
    */
   readonly isGlobalNameFallbackPlausible?: (ctx: {
+    readonly scopes?: ScopeResolutionIndexes;
     readonly callerParsed: ParsedFile;
     readonly candidate: SymbolDefinition;
     /** Opaque workspace metadata from this provider's loadResolutionConfig. */
