@@ -86,6 +86,47 @@ pub use a::via_named_reexport;
 pub use b::via_glob_reexport;
 `,
 };
+const G4: Files = {
+  'Cargo.toml': `[package]
+name = "g4"
+version = "0.1.0"
+edition = "2021"
+`,
+  'src/decoy.rs': `pub fn shown() -> &'static str { "decoy::shown" }
+`,
+  'src/host.rs': `mod inner {
+    #[allow(dead_code)]
+    fn hidden() -> &'static str { "host::inner::hidden" }
+    pub fn shown() -> &'static str { "host::inner::shown" }
+    pub mod kid;
+}
+mod sib {
+    use super::inner::*;
+    use crate::visible::*;
+    pub fn from_sibling() -> &'static str { hidden() }
+    pub fn sib_shown() -> &'static str { shown() }
+}
+use crate::visible::*;
+use inner::*;
+pub use sib::{from_sibling, sib_shown};
+pub fn from_parent() -> &'static str { shown() }
+pub fn parent_hidden() -> &'static str { hidden() }
+pub fn from_file_child() -> &'static str { inner::kid::kid_call() }
+`,
+  'src/host/inner/kid.rs': `use super::*;
+pub fn kid_call() -> &'static str { hidden() }
+`,
+  'src/main.rs': `mod decoy;
+mod host;
+mod visible;
+fn main() {
+    let r = [host::from_sibling(), host::sib_shown(), host::from_parent(), host::parent_hidden(), host::from_file_child(), decoy::shown()];
+    println!("{:?}", r);
+}
+`,
+  'src/visible.rs': `pub fn hidden() -> &'static str { "visible::hidden" }
+`,
+};
 const G5: Files = {
   'Cargo.toml': `[package]
 name = "g5"
@@ -247,6 +288,21 @@ describe.each(MODES)('Rust re-export beside an inline homonym (#4391) %s', (_lab
     expect(importsOf(result(), 'src/user.rs')).toEqual(
       expect.arrayContaining(['src/barrel.rs', 'src/globbarrel.rs']),
     );
+  });
+});
+
+// A4/B1: an inline module's private item is not visible to its parent or its
+// siblings. rustc: parent_hidden and from_sibling print "visible::hidden".
+describe.each(MODES)('Rust private item of an inline module (#4391) %s', (_label, withCargo) => {
+  const result = useFixture('rust-inline-private', inMode(G4, withCargo));
+
+  it.each([
+    ['parent_hidden', 'src/host.rs:parent_hidden -> src/visible.rs:hidden'],
+    ['from_sibling', 'src/host.rs:from_sibling -> src/visible.rs:hidden'],
+    ['from_parent', 'src/host.rs:from_parent -> src/host.rs:shown'],
+    ['sib_shown', 'src/host.rs:sib_shown -> src/host.rs:shown'],
+  ])('%s binds what rustc binds', (source, row) => {
+    expect(callsFrom(result(), source)).toEqual([row]);
   });
 });
 

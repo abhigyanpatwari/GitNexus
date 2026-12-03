@@ -21,6 +21,11 @@ export function rustMergeBindings(
     )
     .filter((binding) => {
       if (seen.has(binding.def.nodeId)) return false;
+      // The shared surface lifts inline modules' items into their file's module
+      // scope; one private to an inline module (`self::m`) is not visible there.
+      if (binding.origin === 'local' && binding.def.restrictedVisibility?.startsWith('self::')) {
+        return false;
+      }
       seen.add(binding.def.nodeId);
       return true;
     });
