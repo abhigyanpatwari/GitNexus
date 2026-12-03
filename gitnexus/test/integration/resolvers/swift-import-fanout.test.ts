@@ -442,6 +442,12 @@ describe.skipIf(!swiftAvailable)('Swift import X: uses only through a standard o
       ['Lit/Celsius.swift', 'Lit/CelsiusPlus.swift'],
       ['Lit/CelsiusPlus.swift'],
     ],
+    [
+      'an overload on a type conforming to a literal protocol through another import',
+      'ChainLiteralOp',
+      ['LitC/Kelvin.swift', 'LitC/KelvinPlus.swift'],
+      ['LitC/KelvinPlus.swift'],
+    ],
   ])('keeps the file of %s', (_shape, importer, kept, onlyThroughOperator) => {
     const file = `App/${importer}.swift`;
     expect(importTargets(result()).get(file)).toEqual(kept);

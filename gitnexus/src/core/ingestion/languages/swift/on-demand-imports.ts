@@ -131,8 +131,6 @@
  *   - an implicit `.init(...)` whose type is neither a parameter type of a
  *     reached function or initializer nor told otherwise (`let c: Cfg =
  *     .init(x: 1)` reaches `Cfg` by its name);
- *   - an overload of a standard operator reached through a literal-protocol
- *     chain that runs through another import's files;
  *   - an extension subscript without a label, used through a value whose type
  *     the importer never writes and no reached function or variable declares;
  *   - peers of attached macros, which the compiler synthesizes on the
@@ -203,9 +201,9 @@ interface ListIndex {
   readonly byExtType: FilesByName;
   /** Parameter types of functions (by name) and initializers (by type). */
   readonly params: Map<string, Set<string>>;
-  /** The types conforming to a literal protocol, through chains of
-   *  inheritance clauses, by the standard type of that literal. */
-  readonly literalTypes: Map<string, Set<string>>;
+  /** The types (and protocols) whose inheritance clauses list a name, by
+   *  that name: `supers` reversed. */
+  readonly subs: Map<string, Set<string>>;
   /** The aliases of the list's files, by alias name. */
   readonly aliases: ReadonlyMap<string, readonly IndexedAlias[]>;
 }
@@ -249,7 +247,7 @@ function indexList(
     byExtended: new Map() as FilesByName,
     byExtType: new Map() as FilesByName,
     params: new Map<string, Set<string>>(),
-    literalTypes: new Map<string, Set<string>>(),
+    subs: new Map<string, Set<string>>(),
     aliases: new Map<string, IndexedAlias[]>(),
   };
   for (const file of new Set(list)) {
@@ -259,9 +257,7 @@ function indexList(
     if (declares === undefined) index.unknown.push(file);
     else indexDeclarations(index, declares, file);
   }
-  for (const type of index.supers.keys())
-    for (const name of supertypesOf([type], [index]))
-      addTo(index.literalTypes, LITERAL_PROTOCOLS.get(name), type);
+  for (const [type, names] of index.supers) for (const name of names) addTo(index.subs, name, type);
   return index;
 }
 
@@ -286,6 +282,22 @@ function addTo(map: Map<string, Set<string>>, key: string | undefined, value: st
   const values = map.get(key);
   if (values === undefined) map.set(key, new Set([value]));
   else values.add(value);
+}
+
+/** Every type of `lists` whose inheritance clauses list one of `names`,
+ *  through chains of them across the lists (`Kelvin: Temp` in one import,
+ *  `Temp: ExpressibleByIntegerLiteral` in another). */
+function conformersOf(names: Iterable<string>, lists: readonly ListIndex[]): Set<string> {
+  const found = new Set<string>();
+  const pending = [...names];
+  for (let name = pending.pop(); name !== undefined; name = pending.pop())
+    for (const index of lists)
+      for (const sub of index.subs.get(name) ?? [])
+        if (!found.has(sub)) {
+          found.add(sub);
+          pending.push(sub);
+        }
+  return found;
 }
 
 /** Every name the inheritance clauses of `types` list in `lists`, through
@@ -554,9 +566,10 @@ function keepOverloads(
   followOperandAliases(lists, operands, reached, kept);
   // The conversions swiftc applies to an operand: a literal to a conforming
   // module type, and a value to its supertypes and protocols.
-  for (const index of lists)
-    for (const literal of uses.literals)
-      for (const type of index.literalTypes.get(literal) ?? []) operands.add(type);
+  const literalProtocols: string[] = [];
+  for (const [protocol, literal] of LITERAL_PROTOCOLS)
+    if (uses.literals.has(literal)) literalProtocols.push(protocol);
+  for (const type of conformersOf(literalProtocols, lists)) operands.add(type);
   for (const type of supertypesOf([...reached, ...operands], lists)) operands.add(type);
   for (const index of lists) {
     keepOverloadsOn(index, reached, uses.ops, kept);

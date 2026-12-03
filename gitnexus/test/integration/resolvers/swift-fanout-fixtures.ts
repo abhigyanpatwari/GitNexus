@@ -400,6 +400,15 @@ export const OPERATORS_FIXTURE: Record<string, string> = {
   'Lit/CelsiusPlus.swift':
     'extension Celsius {\n    public static func + (lhs: Celsius, rhs: Celsius) -> Celsius { lhs }\n}\n',
   'App/LiteralTypedOp.swift': 'import Lit\n\nfunc use() {\n    record(1 + 2)\n}\n',
+  // A literal-protocol chain across two imports: `Temp` refines
+  // `ExpressibleByIntegerLiteral` in `LitP`; `Kelvin: Temp` in `LitC`
+  // (swiftc binds `1 + 2` to `Kelvin.+`).
+  'LitP/Temp.swift': 'public protocol Temp: ExpressibleByIntegerLiteral {}\n',
+  'LitC/Kelvin.swift':
+    'import LitP\n\npublic struct Kelvin: Temp {\n    public var v: Int\n    public init(integerLiteral value: Int) { v = value }\n}\n\npublic func log(_ k: Kelvin) {}\n',
+  'LitC/KelvinPlus.swift':
+    'extension Kelvin {\n    public static func + (lhs: Kelvin, rhs: Kelvin) -> Kelvin { lhs }\n}\n',
+  'App/ChainLiteralOp.swift': 'import LitP\nimport LitC\n\nfunc use() {\n    log(1 + 2)\n}\n',
   'App/StringLiteralOp.swift': 'import Lit\n\nfunc use() -> String {\n    "a" + "b"\n}\n',
 };
 
