@@ -531,6 +531,24 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
   });
 
   it.each([
+    ['public func setup(_ c: Cfg) {}', [['setup', 'Cfg']]],
+    ['public func pick<T>(_ x: T, _ y: Mode) {}', [['pick', 'Mode']]],
+    [
+      'public struct Foo {\n    public init(cfg: Cfg) {}\n    public func run(_ m: Mode) {}\n}',
+      [
+        ['Foo', 'Cfg'],
+        ['run', 'Mode'],
+      ],
+    ],
+    ['extension Foo {\n    public init(other: Other) {}\n}', [['Foo', 'Other']]],
+  ])('lists the parameter types of `%s`', (source, params) => {
+    emitSwiftScopeCaptures(source, 'Mod/Params.swift');
+    expect(collectSwiftCaptureSideChannel('Mod/Params.swift')?.nameFacts.declares?.params).toEqual(
+      params,
+    );
+  });
+
+  it.each([
     ['public func == <T: Shape>(lhs: T, rhs: T) -> Bool { true }', ['==']],
     ['public func + (lhs: some Shape, rhs: any Shape) -> Int { 0 }', ['+']],
     [

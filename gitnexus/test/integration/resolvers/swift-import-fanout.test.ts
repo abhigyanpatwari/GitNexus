@@ -541,8 +541,12 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
     expect(edges('IMPLEMENTS', 'App/Conforms.swift')).toEqual(['P@Drop/P.swift']);
   });
 
-  it('drops the type of an implicit `.init(...)`; no edge records it', () => {
-    expect(importTargets(result()).get('App/ImplicitInit.swift')).toEqual(['Drop/Setup.swift']);
+  it('keeps the type of an implicit `.init(...)` passed to a reached function', () => {
+    // swiftc: `.init(x: 1)` is `Cfg.init(x:)` in Cfg.swift, typed by `setup(_: Cfg)`.
+    expect(importTargets(result()).get('App/ImplicitInit.swift')).toEqual([
+      'Drop/Cfg.swift',
+      'Drop/Setup.swift',
+    ]);
     expect(edges('CALLS', 'App/ImplicitInit.swift')).toEqual(['setup@Drop/Setup.swift']);
   });
 });

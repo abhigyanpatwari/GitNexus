@@ -10,6 +10,8 @@
  *   - an extension member, by writing its name anywhere (after a dot, or bare
  *     through an implicit `self`), and an extension subscript by its argument
  *     label (`xs[safe: 3]`);
+ *   - the type of an implicit `.init(...)`, by a parameter type of a reached
+ *     function (any depth, by name) or initializer (by its type);
  *   - a static member or enum case of a type body, by an implicit member
  *     (`.primary`, `case .large:`, `if case .large = size`, `.true`);
  *   - a custom operator, by using its token;
@@ -122,7 +124,9 @@
  *   - a type-body instance member reached through a value whose type neither
  *     the importer spells, nor a class it spells inherits from, nor
  *     resolution tells;
- *   - an implicit `.init(...)` of an inferred type;
+ *   - an implicit `.init(...)` whose type is neither a parameter type of a
+ *     reached function or initializer nor told otherwise (`let c: Cfg =
+ *     .init(x: 1)` reaches `Cfg` by its name);
  *   - an overload of a standard operator reached through a conversion the
  *     candidate files do not state: a supertype or protocol of a type that
  *     the importer's own module, or a type nested in a type body, inherits
@@ -198,6 +202,8 @@ interface ListIndex {
   /** Files whose extension of a type is used through a value of it without
    *  a name (`extTypes`), by the extended type. */
   readonly byExtType: FilesByName;
+  /** Parameter types of functions (by name) and initializers (by type). */
+  readonly params: Map<string, Set<string>>;
   /** The types conforming to a literal protocol, through chains of
    *  inheritance clauses, by the standard type of that literal. */
   readonly literalTypes: Map<string, Set<string>>;
@@ -243,6 +249,7 @@ function indexList(
     bases: new Map<string, Set<string>>(),
     byExtended: new Map() as FilesByName,
     byExtType: new Map() as FilesByName,
+    params: new Map<string, Set<string>>(),
     literalTypes: new Map<string, Set<string>>(),
     aliases: new Map<string, IndexedAlias[]>(),
   };
@@ -315,6 +322,8 @@ function indexDeclarations(
     for (const name of names) addTo(index.bases, type, name);
   addAll(index.byExtended, declares.extended, file);
   addAll(index.byExtType, declares.extTypes, file);
+  for (const [name, types] of declares.params)
+    for (const type of types) addTo(index.params, name, type);
   addAll(index.anyOperand, declares.anyOps, file);
   addAll(index.byToken, declares.anyOps, file);
   for (const token of declares.retypeOps) index.retypes.add(token);
@@ -411,6 +420,14 @@ export function swiftOnDemandImportTargets(
     for (const op of uses.ops) keepAll(kept, index.byOp.get(op));
   }
   const reached = reachNames(lists, uses.ids, kept);
+  // An implicit `.init(...)` is of a parameter type of the reached function
+  // or initializer it is passed to (`setup(.init(x: 1))`, `setup(_: Cfg)`).
+  if (uses.implicit.has('init')) {
+    const types = new Set<string>();
+    for (const name of reached)
+      for (const index of lists) for (const type of index.params.get(name) ?? []) types.add(type);
+    reachNames(lists, types, kept);
+  }
   keepOverloads(lists, uses, reached, kept);
   keepConformanceDefaults(lists, facts?.declares?.supers, kept);
   // A file resolution reached (a member through a value of a type the

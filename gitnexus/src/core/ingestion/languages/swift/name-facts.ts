@@ -67,7 +67,10 @@
  *       has the members of the base's body;
  *     - `extended`: every type the file extends, so a type of the importer
  *       that conforms to a protocol takes the protocol's default
- *       implementations from the files extending it.
+ *       implementations from the files extending it;
+ *     - `params`: the types a function's parameters are written with, by
+ *       its name (at any depth), and an initializer's, by its type, so an
+ *       implicit `.init(...)` passed to it is typed (`setup(.init(x: 1))`).
  *   Instance members of a type body are not listed: they are reached through
  *   the type, whose name is in `top`. `private` and `fileprivate`
  *   declarations are not listed: no other file can name them.
@@ -148,6 +151,9 @@ export interface SwiftDeclaredNames {
   readonly bases?: readonly (readonly string[])[];
   /** Every type the file extends (not in a `private extension`). */
   readonly extended?: readonly string[];
+  /** Functions by name, initializers by type: the name, then the types
+   *  their parameters are written with. */
+  readonly params?: readonly (readonly string[])[];
   readonly ext?: readonly string[];
   readonly statics?: readonly string[];
   readonly extTypes?: readonly string[];
@@ -185,7 +191,7 @@ export type SwiftUnknownDeclarations =
 
 /** The version of the recorded name facts; facts of another version are
  *  not read. */
-export const SWIFT_NAME_FACTS_VERSION = 16;
+export const SWIFT_NAME_FACTS_VERSION = 17;
 
 export interface SwiftCaptureSideChannel {
   readonly kind: 'swift';
@@ -215,6 +221,7 @@ export interface SwiftNameFacts {
     readonly supers: ReadonlyMap<string, ReadonlySet<string>>;
     readonly bases: ReadonlyMap<string, ReadonlySet<string>>;
     readonly extended: ReadonlySet<string>;
+    readonly params: ReadonlyMap<string, ReadonlySet<string>>;
     readonly ext: ReadonlySet<string>;
     readonly statics: ReadonlySet<string>;
     readonly extTypes: ReadonlySet<string>;
@@ -775,6 +782,8 @@ interface DeclCollector {
   readonly bases: Map<string, Set<string>>;
   /** Every type the file extends. */
   readonly extended: Set<string>;
+  /** Functions by name, initializers by type: their parameter types. */
+  readonly params: Map<string, Set<string>>;
   readonly ext: Set<string>;
   readonly statics: Set<string>;
   readonly extTypes: Set<string>;
@@ -846,6 +855,9 @@ function collectTypeMember(
     case 'function_declaration':
       collectTypeFunction(member, facts, owner);
       break;
+    case 'init_declaration':
+      recordParams(facts, owner, member);
+      break;
     case 'class_declaration': {
       // A parse error in a nested type's header can hide what follows.
       assertParsed(member);
@@ -866,8 +878,26 @@ function collectTypeFunction(member: SyntaxNode, facts: DeclCollector, owner: st
   const std = standardOperatorOf(name);
   if (op !== undefined) facts.ops.add(op);
   else if (std !== undefined) recordStandardOperator(facts, member, std, [owner]);
-  else if (name?.type === 'simple_identifier' && isStaticMember(member))
-    facts.statics.add(identifierText(name.text));
+  else if (name?.type === 'simple_identifier') {
+    if (isStaticMember(member)) facts.statics.add(identifierText(name.text));
+    recordParams(facts, identifierText(name.text), member);
+  }
+}
+
+/** Record the types `decl`'s parameters are written with under `name` (a
+ *  function's name, an initializer's type), without its generic
+ *  parameters. */
+function recordParams(facts: DeclCollector, name: string, decl: SyntaxNode): void {
+  const generic = genericParameters(decl);
+  for (const type of parameterTypeNames(decl)) {
+    if (generic.has(type) || type === 'Self') continue;
+    let known = facts.params.get(name);
+    if (known === undefined) {
+      known = new Set();
+      facts.params.set(name, known);
+    }
+    known.add(type);
+  }
 }
 
 /** The name an extension's extended type is spelled by: the trailing
@@ -1053,7 +1083,9 @@ function collectExtensionMember(
       subscriptLabels(member, facts.ext);
       return { reachedThroughType: true };
     case 'init_declaration':
-      return { reachedThroughType: !isFilePrivate(member) };
+      if (isFilePrivate(member)) return { reachedThroughType: false };
+      recordParams(facts, typeName, member);
+      return { reachedThroughType: true };
     default:
       return undefined;
   }
@@ -1070,6 +1102,7 @@ function collectExtensionFunction(
   const name = functionName(member);
   if (name?.type === 'simple_identifier') {
     facts.ext.add(identifierText(name.text));
+    recordParams(facts, identifierText(name.text), member);
     // `t()` calls it through a value of T without writing its name.
     return identifierText(name.text) === 'callAsFunction';
   }
@@ -1229,6 +1262,7 @@ const emptyCollector = (topLevel?: TopLevelTypes): DeclCollector => ({
   supers: new Map(),
   bases: new Map(),
   extended: new Set(),
+  params: new Map(),
   ext: new Set(),
   statics: new Set(),
   extTypes: new Set(),
@@ -1552,6 +1586,7 @@ function collectTopLevelFunction(decl: SyntaxNode, facts: DeclCollector): void {
   if (name?.type === 'simple_identifier') {
     facts.top.add(identifierText(name.text));
     recordResult(facts, identifierText(name.text), decl);
+    recordParams(facts, identifierText(name.text), decl);
   } else if (op !== undefined) facts.ops.add(op);
   else if (std !== undefined) recordStandardOperator(facts, decl, std);
 }
@@ -1609,6 +1644,7 @@ function recordedDeclarations(facts: DeclCollector): SwiftDeclaredNames {
     ...(facts.supers.size ? { supers: sortedRows(facts.supers) } : {}),
     ...(facts.bases.size ? { bases: sortedRows(facts.bases) } : {}),
     ...(facts.extended.size ? { extended: sorted(facts.extended) } : {}),
+    ...(facts.params.size ? { params: sortedRows(facts.params) } : {}),
     ...(facts.stdOps.size ? { stdOps: sortedRows(facts.stdOps) } : {}),
     ...(facts.anyOps.size ? { anyOps: sorted(facts.anyOps) } : {}),
     ...(facts.retypeOps.size ? { retypeOps: sorted(facts.retypeOps) } : {}),
@@ -2395,6 +2431,7 @@ const isDeclaredNames = (declares: Partial<SwiftDeclaredNames>): boolean =>
   isRowList(declares.supers) &&
   isRowList(declares.bases) &&
   isNameList(declares.extended) &&
+  isRowList(declares.params) &&
   isRowList(declares.stdOps) &&
   isNameList(declares.anyOps) &&
   isNameList(declares.retypeOps) &&
@@ -2432,6 +2469,7 @@ const declaredSets = (declares: SwiftDeclaredNames): NonNullable<SwiftNameFacts[
   supers: rowMap(declares.supers),
   bases: rowMap(declares.bases),
   extended: nameSet(declares.extended),
+  params: rowMap(declares.params),
   ext: nameSet(declares.ext),
   statics: nameSet(declares.statics),
   extTypes: nameSet(declares.extTypes),
