@@ -117,6 +117,11 @@ export type ParsedImport = ParsedImportSyntax & {
   readonly bindsAtLexicalScope?: boolean;
   /** An export dependency publishes names without importing them locally. */
   readonly exportsOnly?: boolean;
+  /** The module the names this import binds are visible within, when narrower
+   *  than everywhere its module is reachable: the spelling of
+   *  `SymbolDefinition.restrictedVisibility` (Rust: `self` for a private `use`,
+   *  `crate` for `pub(crate) use`). Absent says nothing. */
+  readonly restrictedVisibility?: string;
   /** Ordered namespace filters retained from the source declaration. */
   readonly nameFilters?: readonly {
     readonly kind: 'show' | 'hide';

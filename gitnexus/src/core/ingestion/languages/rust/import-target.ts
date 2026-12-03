@@ -2,10 +2,10 @@ import type { ParsedFile, ParsedImport, Scope, SymbolDefinition } from 'gitnexus
 import type { ImportResolutionContext } from '../../scope-resolution/contract/scope-resolver.js';
 import {
   rustCargoImportedModules,
-  rustFilesShareCargoTarget,
   rustIsExclusiveCargoRoot,
   rustUsesRelativeImportPaths,
 } from './cargo-targets.js';
+import { rustRestrictionAdmits } from './simple-hooks.js';
 
 interface ImportWorkspace {
   readonly files: ReadonlyMap<string, ParsedFile>;
@@ -376,11 +376,8 @@ function moduleHomonymTargets(
  * a named import that found no def or named re-export there; `null` refuses.
  *
  * A `pub use …::*` republishes to every importer. A `pub(crate)`, `pub(super)`
- * or private glob republishes only inside its crate: rustc accepts
- * `crate::m::name` only where that glob is visible, so valid code names it only
- * from there, and a same-crate importer may follow it. Glob importers do not:
- * `use crate::m::*` sees a restricted glob's names only where it is visible,
- * which a per-file export surface cannot express.
+ * or private glob republishes only where the glob itself is visible (E0603
+ * elsewhere), so only an importer there follows it ({@link visibleRestrictedGlobs}).
  */
 function globNamedTarget(
   location: { readonly file: string; readonly module: string },
@@ -395,10 +392,9 @@ function globNamedTarget(
   const follow = (globs: readonly ParsedImport[]) =>
     followGlobs(globs, name, location.file, allFilePaths, config, context, visited);
   const published = workspace.globReexportsByFile.get(location.file)?.get(location.module) ?? [];
-  const hits =
-    rustFilesShareCargoTarget(config, fromFile, location.file) === true
-      ? follow(workspace.restrictedGlobsByFile.get(location.file)?.get(location.module) ?? [])
-      : new Map<string, readonly string[]>();
+  const hits = follow(
+    visibleRestrictedGlobs(location.file, location.module, fromFile, allFilePaths, config, context),
+  );
   // File-level `pub use …::*` are edges of the shared re-export closure, which
   // follows chains and cycles and refuses glob-vs-glob collisions. The module
   // is the target only if one of them can supply `name`.
@@ -420,6 +416,94 @@ function globNamedTarget(
   for (const [key, files] of follow(published)) hits.set(key, files);
   const [hit, ...others] = hits.values();
   return hit === undefined || others.length > 0 ? null : hit;
+}
+
+/** The restricted globs of `file`'s `module` whose visibility reaches `importer`. */
+function visibleRestrictedGlobs(
+  file: string,
+  module: string,
+  importer: string,
+  allFilePaths: ReadonlySet<string>,
+  resolutionConfig: unknown,
+  context: ImportResolutionContext,
+): readonly ParsedImport[] {
+  const workspace = { parsedFiles: context.parsedFiles, allFilePaths, resolutionConfig };
+  return (workspaceFor(context).restrictedGlobsByFile.get(file)?.get(module) ?? []).filter((glob) =>
+    rustRestrictionAdmits(glob.restrictedVisibility, file, importer, workspace),
+  );
+}
+
+/**
+ * A restricted glob republishes into its module only where it is visible, which
+ * the shared re-export closure, one per file, cannot express. So for an
+ * importer there, a glob of the module also expands the restricted globs'
+ * targets (`use crate::barrel::*` reaches barrel's `pub(crate) use
+ * crate::source::*`), and a named import its module answers through such a
+ * glob alone follows it. Without the layout's crate, `globNamedTarget` does
+ * this for Cargo workspaces.
+ */
+function withRestrictedGlobs(
+  target: string | readonly string[] | null,
+  fromFile: string,
+  allFilePaths: ReadonlySet<string>,
+  config: unknown,
+  context: ImportResolutionContext,
+  visited: ReadonlySet<ParsedImport>,
+): string | readonly string[] | null {
+  const imported = context.parsedImport;
+  if (target === null || imported === undefined) return target;
+  const globsOf = (file: string): readonly ParsedImport[] =>
+    visibleRestrictedGlobs(file, '', fromFile, allFilePaths, config, context).filter(
+      (glob) => !visited.has(glob),
+    );
+  const workspace = workspaceFor(context);
+  if (imported.kind === 'wildcard') {
+    const files = typeof target === 'string' ? [target] : [...target];
+    // `for…of` also visits the targets appended while it runs.
+    for (const file of files) {
+      const own = moduleItemNames(file, workspace);
+      for (const glob of globsOf(file)) {
+        const next = resolveRustImportTargetOnce(
+          glob.targetRaw,
+          file,
+          allFilePaths,
+          config,
+          { parsedFiles: context.parsedFiles, parsedImport: glob },
+          visited,
+        );
+        for (const reached of next === null ? [] : typeof next === 'string' ? [next] : next) {
+          // The module's own item shadows its glob's name, which a whole-file
+          // target cannot leave out: such a target stays out altogether.
+          const shadowed = [...moduleItemNames(reached, workspace)].some((name) => own.has(name));
+          if (!shadowed && !files.includes(reached)) files.push(reached);
+        }
+      }
+    }
+    return files.length === (typeof target === 'string' ? 1 : target.length) ? target : files;
+  }
+  if (typeof target !== 'string' || !('importedName' in imported)) return target;
+  const name = imported.importedName;
+  const declares = (file: string): boolean =>
+    moduleItemNames(file, workspace).has(name) ||
+    workspace.reexportsByFile
+      .get(file)
+      ?.get(name)
+      ?.some((reexport) => reexport.module === '') === true;
+  if (declares(target) || workspace.reexportsByFile.get(target)?.has(name)) return target;
+  const hits = followGlobs(globsOf(target), name, target, allFilePaths, config, context, visited);
+  const [hit, ...others] = hits.values();
+  // Without Cargo a path's module file stands in for an item it may not
+  // declare: follow a glob only to a file that does.
+  return hit === undefined || others.length > 0 || !hit.some(declares) ? target : hit;
+}
+
+/** The names `file`'s module declares itself. */
+function moduleItemNames(file: string, workspace: ImportWorkspace): ReadonlySet<string> {
+  const names = new Set<string>();
+  for (const [name, defs] of workspace.definitionsByFile.get(file) ?? []) {
+    if (defs.some((def) => workspace.fileModuleItems.has(def.nodeId))) names.add(name);
+  }
+  return names;
 }
 
 /**
@@ -803,6 +887,27 @@ function declaredRelativeTarget(
  *   - External crate imports (no `crate::`/`super::`/`self::`) → null
  */
 export function resolveRustImportTarget(
+  targetRaw: string,
+  fromFile: string,
+  allFilePaths: ReadonlySet<string>,
+  resolutionConfig?: unknown,
+  context?: ImportResolutionContext,
+  visited: ReadonlySet<ParsedImport> = new Set(),
+): string | readonly string[] | null {
+  const target = resolveRustImportTargetOnce(
+    targetRaw,
+    fromFile,
+    allFilePaths,
+    resolutionConfig,
+    context,
+    visited,
+  );
+  return context === undefined
+    ? target
+    : withRestrictedGlobs(target, fromFile, allFilePaths, resolutionConfig, context, visited);
+}
+
+function resolveRustImportTargetOnce(
   targetRaw: string,
   fromFile: string,
   allFilePaths: ReadonlySet<string>,

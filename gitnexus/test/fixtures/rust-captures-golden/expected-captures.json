@@ -501,7 +501,7 @@
   },
   "rust-import-glob-ambiguous/src/main.rs": {
     "captureGroups": 20,
-    "digest": "070f9bbb26d41d10adc5c31c0ec3e7c1247d9884b13b82d46af0d3b2e504977e"
+    "digest": "f2ef040d74406b27d44d98493c8691cdd19656371e608105bc8ad4cd08922e3f"
   },
   "rust-import-glob-ambiguous/src/t_a.rs": {
     "captureGroups": 14,
@@ -517,7 +517,7 @@
   },
   "rust-import-glob-local-shadows/src/main.rs": {
     "captureGroups": 31,
-    "digest": "bc3f978fcc73a5bcba919482b508795b7e97cb7f27fdbbf47c16855c9700f884"
+    "digest": "2c9ffc22d7dbd36bc2750529cfd1d603f72c07eeb8c3c6c35d586cb27fe19d22"
   },
   "rust-import-glob-local-shadows/src/t_a.rs": {
     "captureGroups": 14,
@@ -533,7 +533,7 @@
   },
   "rust-import-glob-return/src/main.rs": {
     "captureGroups": 19,
-    "digest": "3b1309a8b2cdbe52e10ae14ea1944ea1a9e7998afcfe89f1eca1bf241937b1df"
+    "digest": "bba954c2438ac71089f82aee32054615ef4f148cb173c2cc1eb6ffb0a91af8eb"
   },
   "rust-import-glob-return/src/t_a.rs": {
     "captureGroups": 14,

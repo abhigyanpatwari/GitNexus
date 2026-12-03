@@ -28,11 +28,18 @@ export function interpretRustImport(captures: CaptureMatch): ParsedImport | null
   const alias = captures['@import.alias']?.text;
   if (kind === undefined || source === undefined) return null;
 
-  // A private `use m::*` binds m's names here but does not republish them.
-  if (kind === 'wildcard')
-    return captures['@import.reexport'] === undefined
-      ? { kind: 'wildcard', targetRaw: source, reexportsName: false }
-      : { kind: 'wildcard', targetRaw: source };
+  // A private or restricted `use m::*` binds m's names here and republishes them
+  // only within its own visibility, which the import target follows.
+  if (kind === 'wildcard') {
+    if (captures['@import.reexport'] !== undefined) return { kind: 'wildcard', targetRaw: source };
+    const restrictedVisibility = captures['@import.restricted-visibility']?.text;
+    return {
+      kind: 'wildcard',
+      targetRaw: source,
+      reexportsName: false,
+      ...(restrictedVisibility === undefined ? {} : { restrictedVisibility }),
+    };
+  }
   if (kind === 'namespace') {
     if (name === undefined) return null;
     return { kind: 'namespace', localName: name, importedName: name, targetRaw: source };

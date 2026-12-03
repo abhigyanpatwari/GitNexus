@@ -114,6 +114,29 @@ function relativeModule(path: readonly string[], inline: readonly string[]): str
   return ['self', ...module].join('::');
 }
 
+/**
+ * A module-level glob `use` republishes its names only as far as the `use`
+ * itself is visible (`pub(crate) use m::*`, a private `use m::*`): tag its
+ * captures with that module, as `rustRestrictedItem` tags an item.
+ */
+function withGlobRestriction(captures: CaptureMatch[], useNode: SyntaxNode): CaptureMatch[] {
+  const inline = rustInlineModulePath(useNode);
+  const restriction = inline === null ? null : rustVisibilityRestriction(useNode, inline);
+  if (restriction === null) return captures;
+  return captures.map((capture) =>
+    capture['@import.kind']?.text === 'wildcard'
+      ? {
+          ...capture,
+          '@import.restricted-visibility': syntheticCapture(
+            '@import.restricted-visibility',
+            useNode,
+            restriction,
+          ),
+        }
+      : capture,
+  );
+}
+
 export function emitRustScopeCaptures(
   sourceText: string,
   _filePath: string,
@@ -169,7 +192,7 @@ export function emitRustScopeCaptures(
     if (grouped['@import.statement'] !== undefined) {
       const useNode = nodeIfType(nodeMap['@import.statement'], 'use_declaration');
       if (useNode !== null) {
-        out.push(...splitRustUseDeclaration(useNode));
+        out.push(...withGlobRestriction(splitRustUseDeclaration(useNode), useNode));
         continue;
       }
     }

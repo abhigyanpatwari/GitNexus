@@ -93,13 +93,22 @@ function rustVisibilityAdmits(
   file: string,
   workspace: ImportResolutionWorkspace,
 ): boolean {
-  const restriction = def.restrictedVisibility;
-  if (restriction === undefined || file === def.filePath) return true;
+  return rustRestrictionAdmits(def.restrictedVisibility, def.filePath, file, workspace);
+}
+
+/** Is `file` inside `restriction`, a visibility written in `declaringFile`? */
+export function rustRestrictionAdmits(
+  restriction: string | undefined,
+  declaringFile: string,
+  file: string,
+  workspace: ImportResolutionWorkspace,
+): boolean {
+  if (restriction === undefined || file === declaringFile) return true;
   const [head, ...rest] = restriction.split('::');
-  if (head !== 'crate') return isWithin(file, rustModuleDir(def.filePath), [head!, ...rest]);
-  const shared = rustFilesShareCargoTarget(workspace.resolutionConfig, def.filePath, file);
+  if (head !== 'crate') return isWithin(file, rustModuleDir(declaringFile), [head!, ...rest]);
+  const shared = rustFilesShareCargoTarget(workspace.resolutionConfig, declaringFile, file);
   if (shared === false || (shared === true && rest.length === 0)) return shared;
-  return rustCrateDirs(def.filePath, workspace).some((dir) => isWithin(file, dir, rest));
+  return rustCrateDirs(declaringFile, workspace).some((dir) => isWithin(file, dir, rest));
 }
 
 /** Is `file` in the module `path` names from the module whose files are in `dir`? */

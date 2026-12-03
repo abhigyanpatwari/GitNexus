@@ -38,6 +38,151 @@ const importsOf = (result: PipelineResult, file: string): string[] => [
   ),
 ];
 
+const G1A: Files = {
+  'Cargo.toml': `[package]
+name = "g1a"
+version = "0.1.0"
+edition = "2021"
+`,
+  'src/barrel.rs': `pub(crate) use crate::source::*;
+`,
+  'src/decoy.rs': `pub fn f() -> &'static str { "decoy::f" }
+`,
+  'src/main.rs': `mod barrel;
+mod decoy;
+mod source;
+mod user;
+fn main() {
+    println!("{}", user::via_glob());
+    println!("{}", user::via_named());
+    println!("{}", decoy::f());
+}
+`,
+  'src/source.rs': `pub fn f() -> &'static str { "source::f" }
+`,
+  'src/user.rs': `mod globbed {
+    use crate::barrel::*;
+    pub fn via_glob() -> &'static str { f() }
+}
+pub use globbed::via_glob;
+pub fn via_named() -> &'static str {
+    use crate::barrel::f;
+    f()
+}
+`,
+};
+// NEGATIVE fixture: src/peek.rs is rustc's E0603.
+const G1B_NEG: Files = {
+  'Cargo.toml': `[package]
+name = "g1b_neg"
+version = "0.1.0"
+edition = "2021"
+`,
+  'src/decoy.rs': `pub fn hidden_fn() -> &'static str { "decoy::hidden_fn" }
+`,
+  'src/hidden.rs': `pub mod child;
+use crate::inner::*;
+`,
+  'src/hidden/child.rs': `use super::hidden_fn;
+pub fn from_descendant() -> &'static str { hidden_fn() }
+`,
+  'src/inner.rs': `pub fn hidden_fn() -> &'static str { "inner::hidden_fn" }
+`,
+  'src/main.rs': `mod decoy;
+mod hidden;
+mod inner;
+mod peek;
+fn main() {
+    println!("{}", hidden::child::from_descendant());
+    println!("{}", decoy::hidden_fn());
+}
+`,
+  'src/peek.rs': `use crate::hidden::hidden_fn;
+pub fn outside() -> &'static str { hidden_fn() }
+`,
+};
+const GR1: Files = {
+  'Cargo.toml': `[package]
+name = "r1"
+version = "0.1.0"
+edition = "2021"
+`,
+  'src/decoy.rs': `pub fn f() -> &'static str { "decoy::f" }
+`,
+  'src/m.rs': `pub mod child;
+pub use crate::real::*;
+#[allow(unused_imports)]
+use crate::other::*;
+`,
+  'src/m/child.rs': `use crate::m::f;
+pub fn c() -> &'static str { f() }
+`,
+  'src/main.rs': `mod decoy;
+mod m;
+mod other;
+mod real;
+fn main() {
+    let a = m::child::c();
+    println!("{} {} {}", a, decoy::f(), other::g());
+}
+`,
+  'src/other.rs': `pub fn g() -> &'static str { "other::g" }
+`,
+  'src/real.rs': `pub fn f() -> &'static str { "real::f" }
+`,
+};
+const GR2: Files = {
+  'Cargo.toml': `[package]
+name = "r2"
+version = "0.1.0"
+edition = "2021"
+`,
+  'src/barrel.rs': `#[allow(unused_imports)]
+pub(crate) use crate::source::*;
+pub fn f() -> &'static str { "barrel::f" }
+`,
+  'src/decoy.rs': `pub fn f() -> &'static str { "decoy::f" }
+`,
+  'src/main.rs': `mod barrel;
+mod decoy;
+mod source;
+mod user;
+fn main() {
+    let a = user::u();
+    println!("{} {} {}", a, decoy::f(), source::f());
+}
+`,
+  'src/source.rs': `pub fn f() -> &'static str { "source::f" }
+`,
+  'src/user.rs': `use crate::barrel::*;
+pub fn u() -> &'static str { f() }
+`,
+};
+const GR3: Files = {
+  'Cargo.toml': `[package]
+name = "r3"
+version = "0.1.0"
+edition = "2021"
+`,
+  'src/a.rs': `pub mod b;
+#[allow(unused_imports)]
+use super::*;
+pub fn x() -> &'static str { "a::x" }
+`,
+  'src/a/b.rs': `use super::*;
+pub fn y() -> &'static str { x() }
+`,
+  'src/decoy.rs': `pub fn x() -> &'static str { "decoy::x" }
+`,
+  'src/main.rs': `mod a;
+mod decoy;
+fn x() -> &'static str { "root::x" }
+fn main() {
+    let r = a::b::y();
+    println!("{} {} {}", r, decoy::x(), x());
+}
+`,
+};
 const G2: Files = {
   'Cargo.toml': `[package]
 name = "g2"
@@ -410,6 +555,52 @@ use crate::secret::*;
 pub fn u() -> &'static str { "user::u" }
 `,
 };
+
+// A1: `pub(crate) use crate::source::*` republishes source's items to the whole
+// crate. rustc: via_glob and via_named both print "source::f".
+describe.each(MODES)('Rust pub(crate) glob barrel (#4391) %s', (_label, withCargo) => {
+  const result = useFixture('rust-crate-glob-barrel', inMode(G1A, withCargo));
+
+  it.each(['via_glob', 'via_named'])('%s reaches source::f through the barrel', (source) => {
+    expect(callsFrom(result(), source)).toEqual([`src/user.rs:${source} -> src/source.rs:f`]);
+  });
+});
+
+// B4: a private `use crate::inner::*` is visible in `hidden` and its descendants.
+// NEGATIVE fixture: rustc runs child.rs ("inner::hidden_fn") and rejects peek.rs
+// with E0603 (function import `hidden_fn` is private).
+describe.each(MODES)('Rust private glob import (#4391) %s', (_label, withCargo) => {
+  const result = useFixture('rust-private-glob', inMode(G1B_NEG, withCargo));
+
+  it('a descendant module names the item through the private glob', () => {
+    expect(callsFrom(result(), 'from_descendant')).toEqual([
+      'src/hidden/child.rs:from_descendant -> src/inner.rs:hidden_fn',
+    ]);
+  });
+
+  it('a module outside it does not (E0603)', () => {
+    expect(callsFrom(result(), 'outside')).toEqual([]);
+  });
+});
+
+// A1/B4: a restricted glob brings in only what its own module does not shadow,
+// and a named import follows one only to a file that declares the name.
+// rustc: c prints "real::f", u "barrel::f", y "a::x".
+describe.each(MODES)('Rust restricted glob shadowing (#4391) %s', (_label, withCargo) => {
+  const results = {
+    named: useFixture('rust-restricted-glob-named', inMode(GR1, withCargo)),
+    own: useFixture('rust-restricted-glob-own-item', inMode(GR2, withCargo)),
+    chain: useFixture('rust-restricted-glob-super-chain', inMode(GR3, withCargo)),
+  };
+
+  it.each([
+    ['named', 'c', 'src/m/child.rs:c -> src/real.rs:f'],
+    ['own', 'u', 'src/user.rs:u -> src/barrel.rs:f'],
+    ['chain', 'y', 'src/a/b.rs:y -> src/a.rs:x'],
+  ] as const)('%s: %s binds what rustc binds', (fixture, source, row) => {
+    expect(callsFrom(results[fixture](), source)).toEqual([row]);
+  });
+});
 
 // A2/C2: a braced struct names a type only, so a glob-imported fn of its name is
 // no E0659. rustc: call prints "conv::Meters", literal "shapes::Meters::show".
