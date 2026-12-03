@@ -40,6 +40,7 @@ const LBUG_DB_TESTS = [
   'test/integration/go-incremental-method-owners.test.ts',
   incrementalFetchRoutesTest,
   'test/integration/r-namespace-edit-incremental.test.ts',
+  'test/integration/shebang-script-rename.test.ts',
   'test/integration/r-virtual-placeholder-incremental.test.ts',
   'test/integration/server-route-hook-config.test.ts',
   'test/integration/query-symbol-integrity.test.ts',

@@ -143,6 +143,11 @@ export type NodeProperties = {
   /** BasicBlock: space-joined leaf callee names invoked in the block — the
    *  statement-precise inter-procedural reach substrate for impact mode. */
   callees?: string;
+  /** Leading text of an extensionless file as the index stored it (#2707). */
+  indexedHead?: string;
+  /** When analyze began reading file contents (epoch ms). An unreadable file whose
+   *  change time (ctime) is earlier still has the bytes that text was read from. */
+  indexedAtMs?: number;
   // Extensible
   [key: string]: unknown;
 };
