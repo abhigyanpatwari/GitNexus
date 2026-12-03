@@ -1058,7 +1058,10 @@ export class TsHarvester {
       innermost?.prop !== undefined &&
       !(skipFinalRead && accesses.length === 1)
     ) {
-      acc.addMemberRead(rootIdx, innermost.prop);
+      // The value read goes past `innermost` (`req.body.cmd`) unless the only
+      // further access is a callee / write target, which is not read.
+      const readDepth = accesses.length - (skipFinalRead ? 1 : 0);
+      acc.addMemberRead(rootIdx, innermost.prop, readDepth > 1);
     }
     const path =
       rootSegment !== undefined && accesses.every((a) => a.prop !== undefined)
@@ -1081,6 +1084,8 @@ interface MutableSite {
   requireArg?: string;
   object?: number;
   property?: string;
+  /** Member read past `property` — see {@link SiteRecord.deeper}. */
+  deeper?: true;
   /** Call-site anchor position — see {@link SiteRecord.at}. Call/new only. */
   at?: [number, number];
 }
@@ -1110,7 +1115,7 @@ class FactAccumulator {
   private readonly sites: MutableSite[] = [];
   /** Composite (object|property|parent) keys of recorded member-read sites, so
    *  dedup is O(1) instead of a rescan of `sites` per read. */
-  private readonly memberReadKeys = new Set<string>();
+  private readonly memberReadKeys = new Map<string, MutableSite>();
   /** Stack of open call/new sites — the occurrence fan-out targets. */
   private readonly frames: SiteFrame[] = [];
 
@@ -1244,15 +1249,21 @@ class FactAccumulator {
    * DIFFERENT argument positions stay distinct (`exec(req.body, req.body)`
    * is two occurrences — KTD6 finding identity needs both).
    */
-  addMemberRead(object: number, property: string): void {
+  addMemberRead(object: number, property: string, deeper = false): void {
     const parent = this.innermostArgPosition();
     const dedupKey = `${object}|${property}|${parent ? `${parent[0]}:${parent[1]}` : 'top'}`;
-    if (this.memberReadKeys.has(dedupKey)) return;
-    this.memberReadKeys.add(dedupKey);
+    const seen = this.memberReadKeys.get(dedupKey);
+    if (seen) {
+      // `req.body + req.body.cmd` share one site: it must stay marked deeper.
+      if (deeper) seen.deeper = true;
+      return;
+    }
     const site: MutableSite = { kind: 'member-read' };
     if (parent) site.parent = parent;
     site.object = object;
     site.property = property;
+    if (deeper) site.deeper = true;
+    this.memberReadKeys.set(dedupKey, site);
     this.sites.push(site);
   }
 

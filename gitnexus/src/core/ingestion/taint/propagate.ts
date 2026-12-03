@@ -900,9 +900,12 @@ export function computeTaintFlows(
             const localBinding = srcSite.object as number;
             // Statement-local: omit taintDefPoint; pass property. Refuse when
             // the value reaches the sink through a nested call — unmodeled or
-            // a kind-partial sanitizer (escape ≠ command-safe).
+            // a kind-partial sanitizer (escape ≠ command-safe) — or when the
+            // sink reads past the property (`req.body.cmd`): a check of
+            // `req.body` says nothing about its parts.
             if (
               !pathMayTransform(sofar) &&
+              srcSite.deeper !== true &&
               suppressedByBarrier(
                 localBinding,
                 ctx.point,

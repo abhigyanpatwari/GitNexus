@@ -143,6 +143,12 @@ export interface SiteRecord {
    */
   readonly property?: string;
   /**
+   * Member read that continues past `property` (`req.body.cmd`, `req.body[k]`):
+   * the value read is part of `object.property`, not the property itself.
+   * Omit-when-absent; a harvester that does not track chain depth leaves it unset.
+   */
+  readonly deeper?: true;
+  /**
    * Call-site anchor source position `[line (1-based), column (0-based)]` for
    * call/new sites only — member-read sites omit it (the resolved-id join only
    * consumes call/new). Recorded by the harvester at the call/new node where it

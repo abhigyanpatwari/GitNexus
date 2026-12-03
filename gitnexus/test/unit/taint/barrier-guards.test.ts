@@ -288,6 +288,20 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     expect(flows.kills).toHaveLength(0);
   });
 
+  it.each([
+    ['a nested property', 'exec(req.body.cmd);'],
+    ['a computed nested key', 'exec(req.body[k]);'],
+    ['a string-literal nested key', 'exec(req.body["cmd"]);'],
+    ['the property beside a nested read', 'exec(req.body + req.body.cmd);'],
+  ])('a req.body check does not cover %s', (_l, sink) => {
+    // The check tests String(req.body); it says nothing about req.body.cmd.
+    const { flows } = analyze(
+      `function f(req: any, k: string) {\n  if (!isValidHostName(req.body)) return;\n  ${sink}\n}`,
+    );
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
   it('does not suppress when a sink arg mixes validated and unvalidated members', () => {
     const { flows } = analyze(`
       function f(req: any) {
@@ -381,16 +395,15 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
 
   it.each([
     ['string literal', 'exec(")" + (req.body = attackerInput, req.body))'],
-    ['block comment', 'exec(/* ) */, (req.body = attackerInput, req.body))'],
+    ['block comment', 'exec(/* ) */ (req.body = attackerInput, req.body))'],
   ])('does not suppress an in-arg member write after a %s that contains )', (_label, sink) => {
     // A raw paren scan would treat the quoted/commented `)` as closing the
-    // call, miss the write, and keep the barrier kill.
-    const { flows } = analyze(`
-      function f(req: any, attackerInput: any) {
-        if (!isValidHostName(req.body)) return;
-        ${sink};
-      }
-    `);
+    // call, miss the write, and keep the barrier kill. The sink sits at a
+    // shallow indent: a deeper one let the old column-based sink anchor start
+    // scanning past the decoy, so the row passed without testing the scan.
+    const { flows } = analyze(
+      `function f(req: any, attackerInput: any) {\n  if (!isValidHostName(req.body)) return;\n  ${sink};\n}`,
+    );
     expect(flows.findings.length).toBeGreaterThanOrEqual(1);
     expect(flows.kills).toHaveLength(0);
   });
