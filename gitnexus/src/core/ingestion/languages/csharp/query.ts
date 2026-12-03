@@ -148,6 +148,7 @@ const CSHARP_SCOPE_QUERY = `
 
 ;; Imports — single anchor per directive; interpretCsharpImport classifies
 (using_directive) @import.statement
+(extern_alias_directive name: (identifier) @import.external-alias) @import.statement
 
 ;; Type bindings — parameter annotations: \`void F(User u)\`
 (parameter

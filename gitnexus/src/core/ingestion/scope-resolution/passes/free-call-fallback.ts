@@ -88,10 +88,7 @@ export function emitFreeCallFallback(
     /** Per-language veto on a name guess — see
      *  `ScopeResolver.isGlobalNameFallbackPlausible`. */
     readonly isGlobalNameFallbackPlausible?: ScopeResolver['isGlobalNameFallbackPlausible'];
-    /** Per-language veto on a qualified constructor resolving to a
-     *  same-simple-name class — see
-     *  `ScopeResolver.isQualifiedConstructorTargetPlausible`. */
-    readonly isQualifiedConstructorTargetPlausible?: ScopeResolver['isQualifiedConstructorTargetPlausible'];
+    readonly resolveQualifiedConstructor?: ScopeResolver['resolveQualifiedConstructor'];
     readonly resolutionConfig?: unknown;
     /** Raw source lookup handed to `isGlobalNameFallbackPlausible` (optional). */
     readonly sourceTextOf?: (filePath: string) => string | undefined;
@@ -325,7 +322,26 @@ export function emitFreeCallFallback(
         site.rawQualifiedName !== undefined
           ? options.resolveQualifiedFreeCall(site, parsed, scopes, workspaceIndex, allFilePaths())
           : undefined;
-      if (blocksCall && qualifiedFnDef === undefined) {
+      const constructorOwners =
+        site.callForm === 'constructor' && site.rawQualifiedName !== undefined
+          ? options.resolveQualifiedConstructor?.({
+              callerParsed: parsed,
+              callerScope: site.inScope,
+              workspaceParsedFiles: parsedFiles,
+              rawQualifiedName: site.rawQualifiedName,
+              resolutionConfig: options.resolutionConfig,
+            })
+          : undefined;
+      if (constructorOwners?.length === 0) {
+        options.recordSourceBinding?.(site, {
+          status: 'blocked',
+          targetDefIds: [],
+          basis: 'qualified-constructor',
+        });
+        handledSites.add(siteKey(parsed.filePath, site));
+        continue;
+      }
+      if (blocksCall && qualifiedFnDef === undefined && constructorOwners === undefined) {
         options.recordSourceBinding?.(site, {
           status: 'blocked',
           targetDefIds: [],
@@ -393,7 +409,11 @@ export function emitFreeCallFallback(
             : undefined;
         const declared =
           publications?.size === 1 ? publications.values().next().value?.def : undefined;
-        if (publications !== undefined && declared?.type !== 'Class') {
+        if (
+          constructorOwners === undefined &&
+          publications !== undefined &&
+          declared?.type !== 'Class'
+        ) {
           options.recordSourceBinding?.(site, {
             status: publications && publications.size > 1 ? 'ambiguous' : 'blocked',
             targetDefIds: publications && publications.size > 1 ? [...publications.keys()] : [],
@@ -403,6 +423,7 @@ export function emitFreeCallFallback(
           continue;
         }
         let classDef =
+          constructorOwners?.[0] ??
           declared ??
           (namespaceConstructor && site.rawQualifiedName
             ? findClassBindingInScope(
@@ -445,27 +466,6 @@ export function emitFreeCallFallback(
           }
         }
         if (classDef !== undefined && classDef.type !== 'Interface') {
-          // A qualified constructor names its type in source. A provider that
-          // can read that path must veto a same-simple-name class the qualifier
-          // cannot reach (`new UnityEngine.Rect()` with `using TrackerPro;`).
-          if (
-            site.rawQualifiedName !== undefined &&
-            options.isQualifiedConstructorTargetPlausible?.({
-              callerParsed: parsed,
-              callerScope: site.inScope,
-              workspaceParsedFiles: parsedFiles,
-              rawQualifiedName: site.rawQualifiedName,
-              candidate: classDef,
-            }) === false
-          ) {
-            options.recordSourceBinding?.(site, {
-              status: 'blocked',
-              targetDefIds: [],
-              basis: 'qualified-constructor',
-            });
-            handledSites.add(siteKey(parsed.filePath, site));
-            continue;
-          }
           writtenDefinition = classDef;
           // Most languages link `Type(...)` to the explicit Constructor def
           // when one exists (else the Class). Languages that model the call
@@ -474,7 +474,12 @@ export function emitFreeCallFallback(
           if (options.constructorCallTargetsClass) {
             fnDef = classDef;
           } else {
-            const constructors = explicitConstructors(classDef, workspaceIndex, scopes);
+            const constructors =
+              constructorOwners && constructorOwners.length > 1
+                ? constructorOwners.flatMap((owner) =>
+                    explicitConstructors(owner, workspaceIndex, scopes),
+                  )
+                : explicitConstructors(classDef, workspaceIndex, scopes);
             if (constructors.length > 0)
               resolution = options.resolveConstructorCall?.(
                 classDef,

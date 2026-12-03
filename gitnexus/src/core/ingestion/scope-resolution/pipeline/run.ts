@@ -1879,7 +1879,7 @@ export function runScopeResolution(
           allowGlobalFallback: provider.allowGlobalFreeCallFallback === true,
           language: provider.language,
           isGlobalNameFallbackPlausible: provider.isGlobalNameFallbackPlausible,
-          isQualifiedConstructorTargetPlausible: provider.isQualifiedConstructorTargetPlausible,
+          resolveQualifiedConstructor: provider.resolveQualifiedConstructor,
           resolutionConfig,
           sourceTextOf:
             provider.isGlobalNameFallbackPlausible !== undefined

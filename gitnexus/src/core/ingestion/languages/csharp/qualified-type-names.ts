@@ -1,17 +1,8 @@
-/**
- * Tag C# file-level type defs with their enclosing-namespace path on the
- * sidecar `namespacePrefix` field — WITHOUT touching `qualifiedName` (mutating
- * it corrupts simple-name heritage / base resolution; #2046 regression).
- *
- * `tagNamespacePrefixes` (shared) only reaches defs whose scope chain includes
- * a Namespace scope. C# file-scoped `namespace X;` gives the Namespace scope a
- * 1-line range, so top-level types land under the Module scope and are missed.
- * This pass covers both block- and file-scoped namespaces so the qualified
- * constructor resolver can break a same-tail collision (`new B.Foo()` with both
- * `A.Foo` and `B.Foo`) by matching the explicit qualifier against the sidecar.
- */
 import { csharpParameterMode, renderCsharpHeritageType } from './heritage-type-shape.js';
-import { csharpSystemKeyword, isCsharpReservedTypeKeyword } from './identifiers.js';
+import { canonicalName, csharpSystemKeyword, isCsharpReservedTypeKeyword } from './identifiers.js';
+import type { CsharpConstructorProjects } from './constructor-projects.js';
+import type { CsharpResolutionConfig } from './resolution-config.js';
+import type { CsharpParsedImport } from './interpret.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import type { ParsedFile, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import { isClassLike } from '../../scope-resolution/scope/walkers.js';
@@ -20,51 +11,11 @@ function isTypeDef(def: SymbolDefinition): boolean {
   return isClassLike(def.type) || def.type === 'Enum';
 }
 
+/** Attach the lexical namespace to each class without changing its qualified-name index key. */
 export function populateCsharpNamespacePrefixes(parsed: ParsedFile): void {
-  const scopesById = new Map<ScopeId, ParsedFile['scopes'][number]>();
-  for (const scope of parsed.scopes) scopesById.set(scope.id, scope);
-
-  // The file's declared namespace (file-scoped `namespace X;`). First Namespace
-  // scope's own def qualifiedName; undefined when the file is namespace-free.
-  const fileNamespace = ((): string | undefined => {
-    for (const scope of parsed.scopes) {
-      if (scope.kind !== 'Namespace') continue;
-      const nsDef = scope.ownedDefs.find((d) => d.type === 'Namespace');
-      const q = nsDef?.qualifiedName;
-      if (q !== undefined && q.length > 0) return q;
-    }
-    return undefined;
-  })();
-
-  // Enclosing namespace path for a scope: nearest ancestor Namespace scope's
-  // full qualifiedName, else the file-scoped namespace (Module-parented types).
-  const namespaceOf = (scope: ParsedFile['scopes'][number]): string | undefined => {
-    let parentId = scope.parent;
-    while (parentId !== null) {
-      const parent = scopesById.get(parentId);
-      if (parent === undefined) break;
-      if (parent.kind === 'Namespace') {
-        const nsDef = parent.ownedDefs.find((d) => d.type === 'Namespace');
-        const q = nsDef?.qualifiedName;
-        if (q !== undefined && q.length > 0) return q;
-      }
-      if (parent.kind === 'Module') return fileNamespace;
-      parentId = parent.parent;
-    }
-    return fileNamespace;
-  };
-
-  for (const scope of parsed.scopes) {
-    if (scope.kind !== 'Class') continue;
-    const prefix = namespaceOf(scope);
-    if (prefix === undefined || prefix.length === 0) continue;
-    for (const def of scope.ownedDefs) {
-      if (!isTypeDef(def)) continue;
-      if (def.namespacePrefix !== undefined) continue;
-      const q = def.qualifiedName;
-      if (q === prefix || (q !== undefined && q.startsWith(`${prefix}.`))) continue;
-      def.namespacePrefix = prefix;
-    }
+  for (const scope of new Set(csharpNameScopes(parsed).values())) {
+    if (scope.kind === 'Class' && scope.def && scope.namespace)
+      scope.def.namespacePrefix = scope.namespace;
   }
 }
 
@@ -148,406 +99,271 @@ export function csharpFrameworkTypeNeedsScope(type: string): boolean {
   return false;
 }
 
-/** A written type path with the syntax that changes what it names removed. */
-interface CsharpWrittenTypePath {
-  readonly path: string;
-  /** `global::` makes the path relative to the global namespace. */
-  readonly rooted: boolean;
-  /** An extern alias (`X::Y`) names a reference the parse does not resolve. */
-  readonly externAlias: boolean;
-}
-
-/** Drop generic arguments, including nested ones: `Gen.Bag<List<int>>` → `Gen.Bag`. */
-function withoutCsharpGenericArguments(text: string): string {
+/** Metadata names preserve the arity of each segment, including enclosing generic types. */
+function writtenCsharpTypePath(raw: string): { alias?: string; rooted: boolean; path: string } {
+  const name = raw.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*|\s+/gu, '');
+  const qualifier = /^(@?[\p{ID_Continue}\\]+)::/u.exec(name);
+  const rest = name.slice(qualifier?.[0].length ?? 0);
+  let path = '';
   let depth = 0;
-  let out = '';
-  for (const character of text) {
-    if (character === '<') {
-      depth++;
-    } else if (character === '>') {
-      if (depth > 0) depth--;
+  let arity = 0;
+  for (const token of rest) {
+    if (token === '<') {
+      if (depth++ === 0) arity = 1;
+    } else if (token === '>' && depth > 0) {
+      if (--depth === 0) path += '`' + arity;
     } else if (depth === 0) {
-      out += character;
+      path += token;
+    } else if (token === ',' && depth === 1) {
+      arity++;
+    } else if (token === '(' || token === '[') {
+      depth++;
+    } else if (token === ')' || token === ']') {
+      depth--;
     }
   }
-  return out;
-}
-
-/** Normalize a type path as written: no escapes, white space, generics or `global::`. */
-function writtenCsharpTypePath(raw: string): CsharpWrittenTypePath {
-  let text = raw.replaceAll(/\s+/g, '').replaceAll('@', '');
-  const rooted = text.startsWith('global::');
-  if (rooted) text = text.slice('global::'.length);
-  const path = withoutCsharpGenericArguments(text);
-  return { path, rooted, externAlias: !rooted && path.includes('::') };
-}
-
-/**
- * The names of a declaration that matter to a written path: its full spelling,
- * its namespace, and the part below the namespace (`Outer.Nested` for a nested
- * type, `Rect` for a top-level one).
- */
-function csharpTypeNameParts(
-  def: SymbolDefinition,
-  simpleName: string,
-): { readonly full: string; readonly namespace?: string; readonly remainder: string } | undefined {
-  const name = withoutCsharpGenericArguments(
-    (def.qualifiedName ?? simpleName).replaceAll(/\s+/g, '').replaceAll('@', ''),
-  );
-  if (name.length === 0) return undefined;
-  const namespace = (def.namespacePrefix ?? '').replaceAll(/\s+/g, '').replaceAll('@', '');
-  if (namespace.length === 0) return { full: name, remainder: name };
-  const full =
-    name === namespace || name.startsWith(`${namespace}.`) ? name : `${namespace}.${name}`;
-  const remainder = full.startsWith(`${namespace}.`) ? full.slice(namespace.length + 1) : full;
-  return { full, namespace, remainder };
-}
-
-/**
- * Namespace imports marked `global using` anywhere in the run. They apply to
- * every file of the compilation unit, so a call site cannot see them in its
- * own `parsedImports`.
- */
-const workspaceGlobalNamespaceCache = new WeakMap<readonly ParsedFile[], ReadonlySet<string>>();
-
-function workspaceGlobalNamespaces(
-  parsedFiles: readonly ParsedFile[] | undefined,
-): ReadonlySet<string> {
-  if (parsedFiles === undefined) return new Set();
-  const cached = workspaceGlobalNamespaceCache.get(parsedFiles);
-  if (cached !== undefined) return cached;
-  const namespaces = new Set<string>();
-  for (const parsed of parsedFiles) {
-    for (const imp of parsed.parsedImports) {
-      if (imp.kind !== 'namespace' || imp.global !== true) continue;
-      const target = writtenCsharpTypePath(imp.targetRaw).path;
-      if (target.length > 0) namespaces.add(target);
-    }
-  }
-  workspaceGlobalNamespaceCache.set(parsedFiles, namespaces);
-  return namespaces;
-}
-
-/** The namespace spellings a namespace import adds when it is visible at the call site. */
-function namespaceImportSpellings(
-  parsed: ParsedFile,
-  imp: ParsedFile['parsedImports'][number],
-  callerScope: ScopeId | undefined,
-  scopesById: () => ReadonlyMap<ScopeId, ParsedFile['scopes'][number]>,
-): readonly string[] | undefined {
-  if (imp.kind !== 'namespace') return undefined;
-  if (imp.declaredAtScope !== undefined && callerScope !== undefined) {
-    if (!isScopeWithin(imp.declaredAtScope, callerScope, scopesById())) return undefined;
-  }
-  const target = writtenCsharpTypePath(imp.targetRaw).path;
-  if (target.length === 0) return undefined;
-  // `using B;` inside `namespace N` names `N.B` when that namespace exists.
-  return [...reachableCsharpTypePaths(target, namespaceAtImport(parsed, imp.declaredAtScope))];
-}
-
-/** The namespaces a call site can name: its own and its ancestors, plus visible `using` targets. */
-function csharpNamespacesInScope(
-  parsed: ParsedFile,
-  callerScope: ScopeId | undefined,
-  callerNamespace: string | undefined,
-  workspaceParsedFiles?: readonly ParsedFile[],
-): Set<string> {
-  const namespaces = new Set<string>();
-  if (callerNamespace !== undefined && callerNamespace.length > 0) {
-    const parts = callerNamespace.split('.');
-    for (let count = parts.length; count >= 1; count--) {
-      namespaces.add(parts.slice(0, count).join('.'));
-    }
-  }
-  let scopes: Map<ScopeId, ParsedFile['scopes'][number]> | undefined;
-  const scopesById = (): ReadonlyMap<ScopeId, ParsedFile['scopes'][number]> =>
-    (scopes ??= new Map(parsed.scopes.map((scope) => [scope.id, scope])));
-  for (const imp of parsed.parsedImports) {
-    const spellings = namespaceImportSpellings(parsed, imp, callerScope, scopesById);
-    if (spellings === undefined) continue;
-    for (const spelling of spellings) namespaces.add(spelling);
-  }
-  for (const namespace of workspaceGlobalNamespaces(workspaceParsedFiles)) {
-    namespaces.add(namespace);
-  }
-  return namespaces;
-}
-
-/** Every namespace-relative spelling of `path` that the caller's namespace can reach. */
-function reachableCsharpTypePaths(path: string, namespace: string | undefined): Set<string> {
-  const reachable = new Set<string>([path]);
-  if (namespace === undefined || namespace.length === 0) return reachable;
-  const parts = namespace.split('.');
-  for (let count = parts.length; count >= 1; count--) {
-    reachable.add(`${parts.slice(0, count).join('.')}.${path}`);
-  }
-  return reachable;
-}
-
-/** A class scope's namespace sidecar; undefined is the global namespace. */
-function classScopeCsharpNamespace(scope: ParsedFile['scopes'][number]): string | undefined {
-  const namespace = scope.ownedDefs.find((def) => isClassLike(def.type))?.namespacePrefix;
-  return namespace !== undefined && namespace.length > 0 ? namespace : undefined;
-}
-
-/** A namespace scope's declared name; undefined is the global namespace. */
-function namespaceScopeCsharpName(scope: ParsedFile['scopes'][number]): string | undefined {
-  const namespace = scope.ownedDefs.find((def) => def.type === 'Namespace')?.qualifiedName;
-  return namespace !== undefined && namespace.length > 0 ? namespace : undefined;
-}
-
-function knownCsharpNamespace(namespace: string | undefined): {
-  readonly known: true;
-  readonly namespace?: string;
-} {
-  return namespace === undefined ? { known: true } : { known: true, namespace };
-}
-
-/**
- * The namespace a call site is in. A class's namespace sidecar is the exact
- * answer for a body nested in a namespace block or a file-scoped namespace;
- * the walk only has to reach the class. With no class, top-level statements
- * are in the global namespace, while a file with namespace declarations and
- * no enclosing class is a shape this walk cannot place — report it unknown so
- * the caller fails open rather than refusing a real edge.
- */
-function callSiteCsharpNamespace(
-  parsed: ParsedFile,
-  callerScope: ScopeId | undefined,
-): { readonly known: boolean; readonly namespace?: string } {
-  if (callerScope === undefined) return { known: false };
-  const scopesById = new Map(parsed.scopes.map((scope) => [scope.id, scope]));
-  let scope = scopesById.get(callerScope);
-  if (scope === undefined) return { known: false };
-  const visited = new Set<ScopeId>();
-  while (!visited.has(scope.id)) {
-    visited.add(scope.id);
-    if (scope.kind === 'Class') return knownCsharpNamespace(classScopeCsharpNamespace(scope));
-    if (scope.kind === 'Namespace') return knownCsharpNamespace(namespaceScopeCsharpName(scope));
-    if (scope.parent === null) break;
-    const parent = scopesById.get(scope.parent);
-    if (parent === undefined) return { known: false };
-    scope = parent;
-  }
-  return { known: !parsed.scopes.some((candidate) => candidate.kind === 'Namespace') };
-}
-
-/** The namespace a `using` target is resolved in; undefined is the global namespace. */
-function namespaceAtImport(
-  parsed: ParsedFile,
-  declaredAtScope: ScopeId | undefined,
-): string | undefined {
-  if (declaredAtScope === undefined) return undefined;
-  const scope = parsed.scopes.find((candidate) => candidate.id === declaredAtScope);
-  // A compilation-unit `using` is resolved in the global namespace, even when
-  // another declaration in the file opens a namespace.
-  if (scope?.kind === 'Module') return undefined;
-  return callSiteCsharpNamespace(parsed, declaredAtScope).namespace;
-}
-
-/** Whether `scope` is `ancestor` or sits inside it. */
-function isScopeWithin(
-  ancestor: ScopeId,
-  scope: ScopeId,
-  scopesById: ReadonlyMap<ScopeId, ParsedFile['scopes'][number]>,
-): boolean {
-  const visited = new Set<ScopeId>();
-  let current: ScopeId | null = scope;
-  while (current !== null && !visited.has(current)) {
-    if (current === ancestor) return true;
-    visited.add(current);
-    current = scopesById.get(current)?.parent ?? null;
-  }
-  return false;
-}
-
-type CsharpAliasImport = Extract<ParsedFile['parsedImports'][number], { kind: 'alias' }>;
-
-/** A `using X = …` target and the namespace context its target resolves in. */
-interface CsharpAliasTarget {
-  readonly target: CsharpWrittenTypePath;
-  /** Namespace the target is resolved in; undefined is the global namespace. */
-  readonly declarationNamespace?: string;
-  /** Namespace spellings visible where the alias was declared. */
-  readonly declarationNamespaces: ReadonlySet<string>;
-}
-
-/** A visible alias target, with the rest of the written path joined to it. */
-interface CsharpAliasResolution extends CsharpWrittenTypePath {
-  /** The target as written, before the rest of the path. */
-  readonly targetPath: string;
-  readonly declarationNamespace?: string;
-  readonly declarationNamespaces: ReadonlySet<string>;
-}
-
-/**
- * `global using X = …` targets by local name across a run. Only the parser's
- * `global` marker brings an alias here: a file-level `using` is local to its
- * file, and treating it as a workspace alias would refuse a real qualifier
- * that merely shares its name.
- */
-const workspaceAliasCache = new WeakMap<
-  readonly ParsedFile[],
-  ReadonlyMap<string, readonly CsharpAliasTarget[]>
->();
-
-function aliasTargetFor(
-  parsed: ParsedFile,
-  alias: CsharpAliasImport,
-  workspaceParsedFiles?: readonly ParsedFile[],
-): CsharpAliasTarget {
-  const declarationNamespace = namespaceAtImport(parsed, alias.declaredAtScope);
   return {
-    target: writtenCsharpTypePath(alias.targetRaw),
-    ...(declarationNamespace !== undefined ? { declarationNamespace } : {}),
-    declarationNamespaces: csharpNamespacesInScope(
-      parsed,
-      alias.declaredAtScope,
-      declarationNamespace,
-      workspaceParsedFiles,
-    ),
+    rooted: qualifier?.[1] === 'global',
+    alias: qualifier ? canonicalName(qualifier[1]) : undefined,
+    path: path.split('.').map(canonicalName).join('.'),
   };
 }
 
-function workspaceAliasTargets(
-  parsedFiles: readonly ParsedFile[] | undefined,
-): ReadonlyMap<string, readonly CsharpAliasTarget[]> {
-  if (parsedFiles === undefined) return new Map();
-  const cached = workspaceAliasCache.get(parsedFiles);
-  if (cached !== undefined) return cached;
-  const targets = new Map<string, CsharpAliasTarget[]>();
-  for (const parsed of parsedFiles) {
-    for (const imp of parsed.parsedImports) {
-      if (imp.kind !== 'alias' || imp.global !== true) continue;
-      const list = targets.get(imp.localName) ?? [];
-      list.push(aliasTargetFor(parsed, imp, parsedFiles));
-      targets.set(imp.localName, list);
+type Directive = CsharpParsedImport;
+type Project = string | undefined;
+interface Compilation {
+  readonly types: Map<string, SymbolDefinition[]>;
+  readonly namespaces: Set<string>;
+  readonly globals: DirectiveSite[];
+}
+interface DirectiveSite {
+  readonly directive: Directive;
+  readonly scope: NameScope;
+}
+interface NameSpace {
+  readonly local?: Compilation;
+  readonly references: readonly Compilation[];
+}
+interface BoundName {
+  readonly path: string;
+  readonly space: NameSpace;
+  /** Absent for a namespace. Multiple declarations may form one partial type. */
+  readonly types?: readonly SymbolDefinition[];
+}
+
+const joinName = (prefix: string, name: string) => (prefix ? prefix + '.' + name : name);
+const parentName = (path: string) => path.slice(0, Math.max(0, path.lastIndexOf('.')));
+
+interface NameScope {
+  readonly path: string;
+  readonly file: string;
+  readonly parent?: NameScope;
+  readonly kind: 'Class' | 'Namespace' | 'Module';
+  readonly def?: SymbolDefinition;
+  readonly namespace: string;
+  readonly imports: DirectiveSite[];
+}
+
+const scopeCache = new WeakMap<ParsedFile, ReadonlyMap<ScopeId, NameScope>>();
+
+function csharpNameScopes(parsed: ParsedFile): ReadonlyMap<ScopeId, NameScope> {
+  const cached = scopeCache.get(parsed);
+  if (cached) return cached;
+  const scopes = new Map<ScopeId, NameScope>();
+  for (const scope of parsed.scopes) {
+    const parent = scope.parent === null ? undefined : scopes.get(scope.parent);
+    if (scope.kind === 'Module') {
+      scopes.set(scope.id, {
+        kind: 'Module',
+        path: '',
+        namespace: '',
+        file: parsed.filePath,
+        imports: [],
+      });
+      continue;
+    }
+    if (!parent) continue;
+    const def = scope.ownedDefs.find((d) =>
+      scope.kind === 'Namespace' ? d.type === 'Namespace' : scope.kind === 'Class' && isTypeDef(d),
+    );
+    if (!def?.qualifiedName || (scope.kind !== 'Namespace' && scope.kind !== 'Class')) {
+      scopes.set(scope.id, parent);
+      continue;
+    }
+    const name =
+      scope.kind === 'Namespace'
+        ? writtenCsharpTypePath(def.qualifiedName).path
+        : canonicalName(def.qualifiedName.slice(def.qualifiedName.lastIndexOf('.') + 1)) +
+          (def.typeParameters?.length ? '`' + def.typeParameters.length : '');
+    const path = joinName(parent.path, name);
+    scopes.set(scope.id, {
+      path,
+      def,
+      kind: scope.kind,
+      parent,
+      file: parsed.filePath,
+      namespace: scope.kind === 'Namespace' ? path : parent.namespace,
+      imports: [],
+    });
+  }
+  for (const directive of parsed.parsedImports) {
+    const scope = scopes.get(directive.declaredAtScope ?? parsed.moduleScope);
+    if (scope) scope.imports.push({ directive, scope });
+  }
+  scopeCache.set(parsed, scopes);
+  return scopes;
+}
+
+function member(space: NameSpace, path: string): BoundName | null | undefined {
+  const local = space.local?.types.get(path);
+  if (local) return { path, types: local, space: { local: space.local, references: [] } };
+  let match: BoundName | undefined;
+  for (const ref of space.references) {
+    const types = ref.types.get(path);
+    if (!types) continue;
+    if (match) return null;
+    match = { path, types, space: { local: ref, references: [] } };
+  }
+  if (match) return match;
+  if (space.local?.namespaces.has(path) || space.references.some((ref) => ref.namespaces.has(path)))
+    return { path, space };
+  return undefined;
+}
+
+function descend(
+  base: BoundName | null | undefined,
+  names: readonly string[],
+): BoundName | null | undefined {
+  for (const name of names) {
+    if (!base) return base;
+    base = member(base.space, joinName(base.path, name));
+  }
+  return base;
+}
+
+/** Lookup is ordered by lexical scope. Once the head binds, a missing member ends lookup. */
+class CsharpConstructorNames {
+  private readonly compilations = new Map<Project, Compilation>();
+
+  constructor(
+    files: readonly ParsedFile[],
+    private readonly projects?: CsharpConstructorProjects,
+  ) {
+    for (const file of files) {
+      const owner = projects?.owner(file.filePath);
+      if (projects && owner === undefined) continue;
+      let compilation = this.compilations.get(owner);
+      if (!compilation) {
+        compilation = { types: new Map(), namespaces: new Set(), globals: [] };
+        this.compilations.set(owner, compilation);
+      }
+      for (const scope of new Set(csharpNameScopes(file).values())) {
+        if (scope.kind === 'Class' && scope.def) {
+          const parts = compilation.types.get(scope.path);
+          if (parts) parts.push(scope.def);
+          else compilation.types.set(scope.path, [scope.def]);
+        } else if (scope.kind === 'Namespace') {
+          for (let ns = scope.path; ns && !compilation.namespaces.has(ns); ns = parentName(ns))
+            compilation.namespaces.add(ns);
+        }
+        if (scope.kind === 'Module')
+          compilation.globals.push(...scope.imports.filter(({ directive }) => directive.global));
+      }
     }
   }
-  workspaceAliasCache.set(parsedFiles, targets);
-  return targets;
+
+  private space(file: string, alias = 'global'): NameSpace {
+    const owner = this.projects?.owner(file);
+    const references: Compilation[] = [];
+    if (owner !== undefined && this.projects) {
+      for (const ref of this.projects.references(owner, alias)) {
+        const compilation = this.compilations.get(ref);
+        if (compilation) references.push(compilation);
+      }
+    }
+    return { local: alias === 'global' ? this.compilations.get(owner) : undefined, references };
+  }
+
+  private directiveTarget(site: DirectiveSite): BoundName | null | undefined {
+    const { directive, scope } = site;
+    if (directive.kind !== 'alias' && directive.kind !== 'namespace') return undefined;
+    if (directive.externalAlias)
+      return { path: '', space: this.space(scope.file, canonicalName(directive.localName)) };
+    return this.lookup(directive.writtenTarget ?? directive.targetRaw, scope, true);
+  }
+
+  lookup(raw: string, start: NameScope, insideDirective = false): BoundName | null | undefined {
+    const { alias, rooted, path } = writtenCsharpTypePath(raw);
+    const [head, ...rest] = path.split('.');
+    const space = this.space(start.file);
+    if (rooted) return descend({ path: '', space }, [head, ...rest]);
+    const globals = space.local?.globals ?? [];
+    for (let scope: NameScope | undefined = start; scope; scope = scope.parent) {
+      const imports =
+        scope.kind === 'Module'
+          ? [...scope.imports.filter(({ directive }) => !directive.global), ...globals]
+          : scope.imports;
+      // A using directive only sees sibling extern aliases. Its enclosing scopes remain visible.
+      const visible =
+        insideDirective && scope === start
+          ? imports.filter(({ directive }) => directive.externalAlias)
+          : imports;
+      const aliases = visible.filter(
+        ({ directive }) =>
+          directive.kind === 'alias' && canonicalName(directive.localName) === (alias ?? head),
+      );
+      const direct = alias === undefined ? member(space, joinName(scope.path, head)) : undefined;
+      const [aliasSite] = aliases;
+      if (aliasSite) {
+        if (aliases.length !== 1 || direct !== undefined) return null;
+        const target = this.directiveTarget(aliasSite);
+        if (alias !== undefined && target?.types) return null;
+        return descend(target, alias === undefined ? rest : [head, ...rest]);
+      }
+      if (alias !== undefined) continue;
+      if (direct !== undefined) return descend(direct, rest);
+      let imported: BoundName | undefined;
+      for (const site of visible) {
+        if (site.directive.kind !== 'namespace') continue;
+        const target = this.directiveTarget(site);
+        if (!target || Boolean(target.types) !== Boolean(site.directive.importsMembers)) continue;
+        const type = member(target.space, joinName(target.path, head));
+        if (type === null) return null;
+        if (!type?.types) continue;
+        if (imported && imported.types !== type.types) return null;
+        imported = type;
+      }
+      if (imported) return descend(imported, rest);
+      // A dotted namespace declaration introduces implicit enclosing namespaces.
+      if (scope.kind === 'Namespace') {
+        for (
+          let ns = parentName(scope.path);
+          ns && ns !== scope.parent?.path;
+          ns = parentName(ns)
+        ) {
+          const ancestor = member(space, joinName(ns, head));
+          if (ancestor !== undefined) return descend(ancestor, rest);
+        }
+      }
+    }
+    return undefined;
+  }
 }
 
-/** One resolution context; aliases with the same target and context are interchangeable. */
-function aliasTargetKey(alias: CsharpAliasTarget): string {
-  return JSON.stringify([
-    alias.target.rooted,
-    alias.target.path,
-    alias.declarationNamespace ?? '',
-    [...alias.declarationNamespaces].sort((a, b) => a.localeCompare(b)),
-  ]);
-}
+const constructorNames = new WeakMap<readonly ParsedFile[], CsharpConstructorNames>();
 
-/**
- * A `using X = …` target for the head of `path`, resolved from the caller's
- * own file when the directive is visible there, and from the workspace when
- * it is not (a `global using` in another file). Returns `null` when the head
- * is not an alias, `undefined` when the answer is not provable (aliases
- * disagree, an extern alias, or a chained alias), and the target otherwise.
- */
-function visibleCsharpAlias(
-  parsed: ParsedFile,
-  path: string,
-  callerScope: ScopeId | undefined,
-  workspaceParsedFiles: readonly ParsedFile[] | undefined,
-): CsharpAliasResolution | null | undefined {
-  const head = path.split('.', 1)[0];
-  if (head === undefined || head.length === 0) return null;
-  const localAliases = parsed.parsedImports.filter(
-    (imp): imp is CsharpAliasImport => imp.kind === 'alias' && imp.localName === head,
-  );
-  let scopesById: Map<ScopeId, ParsedFile['scopes'][number]> | undefined;
-  const visible = localAliases.filter((alias) => {
-    if (alias.declaredAtScope === undefined || callerScope === undefined) return true;
-    scopesById ??= new Map(parsed.scopes.map((scope) => [scope.id, scope]));
-    return isScopeWithin(alias.declaredAtScope, callerScope, scopesById);
-  });
-  if (visible.length > 1) return undefined;
-  const local = visible[0];
-  const targets =
-    local !== undefined
-      ? [aliasTargetFor(parsed, local, workspaceParsedFiles)]
-      : workspaceAliasTargets(workspaceParsedFiles).get(head);
-  if (targets === undefined || targets.length === 0) return null;
-  const distinct = new Map(targets.map((target) => [aliasTargetKey(target), target] as const));
-  if (distinct.size !== 1) return undefined;
-  const target = distinct.values().next().value;
-  if (target === undefined) return undefined;
-  const rest = path.slice(head.length);
-  const substituted: CsharpAliasResolution = {
-    ...target.target,
-    path: `${target.target.path}${rest}`,
-    targetPath: target.target.path,
-    ...(target.declarationNamespace !== undefined
-      ? { declarationNamespace: target.declarationNamespace }
-      : {}),
-    declarationNamespaces: target.declarationNamespaces,
-  };
-  // A target the parse cannot resolve (an extern alias) keeps every candidate.
-  if (substituted.externAlias || substituted.path.length === 0) return undefined;
-  // `using A = X.Y; using T = A.B;` — the target's head names another alias,
-  // which this one-level resolver cannot follow. Keep every candidate.
-  const targetHead = substituted.targetPath.split('.', 1)[0];
-  const targetIsAlias =
-    targetHead !== undefined &&
-    targetHead !== head &&
-    (parsed.parsedImports.some((imp) => imp.kind === 'alias' && imp.localName === targetHead) ||
-      workspaceAliasTargets(workspaceParsedFiles).has(targetHead));
-  if (targetIsAlias) return undefined;
-  return substituted;
-}
-
-/**
- * C# namespaces are not a suffix namespace index. `using TrackerPro;` imports
- * the types of TrackerPro, not the namespace name `TrackerPro`; `using A.B;`
- * does not make `B.Type` name `A.B.Type`; and `global::Rect` names `Rect` in
- * the global namespace, not a same-simple-name type in any namespace. Only an
- * exact path, a namespace alias, or a path relative to the caller's namespace
- * (or one of its ancestors) may name the candidate.
- */
-export const isCsharpQualifiedConstructorTarget: NonNullable<
-  ScopeResolver['isQualifiedConstructorTargetPlausible']
+export const resolveCsharpQualifiedConstructor: NonNullable<
+  ScopeResolver['resolveQualifiedConstructor']
 > = (ctx) => {
-  const written = writtenCsharpTypePath(ctx.rawQualifiedName);
-  if (written.externAlias) return true;
-  const simpleName = written.path.split('.').pop() ?? '';
-  const candidate = csharpTypeNameParts(ctx.candidate, simpleName);
-  if (candidate === undefined) return true;
-  // `global::Foo.Bar` names Foo.Bar from the global namespace. It bypasses
-  // aliases and relative lookup entirely.
-  if (written.rooted) return candidate.full === written.path;
-
-  const caller = callSiteCsharpNamespace(ctx.callerParsed, ctx.callerScope);
-  const alias = visibleCsharpAlias(
-    ctx.callerParsed,
-    written.path,
-    ctx.callerScope,
-    ctx.workspaceParsedFiles,
-  );
-  if (alias === undefined) return true;
-  const path = alias?.path ?? written.path;
-  if (path.length === 0) return true;
-  if (candidate.full === path) return true;
-  // An alias rooted with `global::` cannot be relative.
-  if (alias?.rooted === true) return false;
-  if (!caller.known) return true;
-  const relativeNamespace = alias === null ? caller.namespace : alias.declarationNamespace;
-  if (reachableCsharpTypePaths(path, relativeNamespace).has(candidate.full)) return true;
-  // A qualified path also names a nested type through a type of an imported or
-  // enclosing namespace (`using X; new Alias.Type()` → `X.Alias.Type`), while
-  // the namespace imports themselves bind no namespace name (`using A.B;` does
-  // not make `B.Type` mean `A.B.Type` outside `A`).
-  if (candidate.namespace === undefined || candidate.namespace.length === 0) return false;
-  const namespacesInScope =
-    alias === null
-      ? csharpNamespacesInScope(
-          ctx.callerParsed,
-          ctx.callerScope,
-          caller.namespace,
-          ctx.workspaceParsedFiles,
-        )
-      : alias.declarationNamespaces;
-  return candidate.remainder === path && namespacesInScope.has(candidate.namespace);
+  const scope = ctx.callerScope && csharpNameScopes(ctx.callerParsed).get(ctx.callerScope);
+  if (!scope) return undefined;
+  let names = constructorNames.get(ctx.workspaceParsedFiles);
+  if (!names) {
+    const config = ctx.resolutionConfig as CsharpResolutionConfig | undefined;
+    names = new CsharpConstructorNames(ctx.workspaceParsedFiles, config?.constructorProjects);
+    constructorNames.set(ctx.workspaceParsedFiles, names);
+  }
+  return names.lookup(ctx.rawQualifiedName, scope)?.types ?? [];
 };
 
 export function csharpOverrideTypeNeedsScope(type: string): boolean {

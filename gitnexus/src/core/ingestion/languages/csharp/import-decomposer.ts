@@ -11,7 +11,7 @@
  *   using System.Collections.Generic;       → namespace
  *   using Foo = System.Bar;                 → alias
  *   using static System.Math;               → static
- *   global using System.IO;                 → namespace (treated as file-scoped)
+ *   global using System.IO;                 → namespace visible throughout the compilation
  *   using global::System.IO;                → namespace (global:: alias stripped)
  */
 
@@ -29,7 +29,8 @@ interface ImportSpec {
   readonly name: string;
   /** Present iff `kind === 'alias'`. */
   readonly alias?: string;
-  /** `global using`: the directive applies to every file of the compilation unit. */
+  readonly writtenTarget?: string;
+  /** `global using`: the directive applies to every file of the compilation. */
   readonly global?: boolean;
   /** Node to anchor the synthesized captures (range-wise). */
   readonly atNode: SyntaxNode;
@@ -42,60 +43,9 @@ export function splitUsingDirective(stmtNode: SyntaxNode): CaptureMatch | null {
   return buildImportMatch(stmtNode, spec);
 }
 
-/** The modifiers a using directive starts with, read past comments and white space. */
-interface DirectiveModifiers {
-  readonly global: boolean;
-  readonly static: boolean;
-}
-
-/**
- * Read the leading `global`/`using`/`static` keywords of a directive. C#
- * allows comments and any white space between tokens, so a linear scanner
- * avoids the backtracking a nested-quantifier regex causes.
- */
-function directiveModifiers(raw: string): DirectiveModifiers {
-  let index = 0;
-  const skipTrivia = (): void => {
-    while (index < raw.length) {
-      const character = raw[index];
-      if (character !== undefined && /\s/.test(character)) {
-        index++;
-      } else if (raw.startsWith('/*', index)) {
-        const end = raw.indexOf('*/', index + 2);
-        index = end === -1 ? raw.length : end + 2;
-      } else if (raw.startsWith('//', index)) {
-        const end = raw.slice(index).search(/[\r\n]/);
-        index = end === -1 ? raw.length : index + end;
-      } else {
-        break;
-      }
-    }
-  };
-  const keywordAt = (keyword: string): boolean => {
-    if (!raw.startsWith(keyword, index)) return false;
-    const next = raw[index + keyword.length];
-    return next === undefined || !/[\p{ID_Continue}_]/u.test(next);
-  };
-  skipTrivia();
-  const global = keywordAt('global');
-  if (global) {
-    index += 'global'.length;
-    skipTrivia();
-  }
-  if (!keywordAt('using')) return { global, static: false };
-  index += 'using'.length;
-  skipTrivia();
-  return { global, static: keywordAt('static') };
-}
-
 function parseUsingDirective(node: SyntaxNode): ImportSpec | null {
-  // tree-sitter-c-sharp's using_directive exposes named children
-  // corresponding to the parts of the directive but omits keyword tokens
-  // (`using`, `static`, `global`) from the named-child list. We inspect
-  // the raw source text to detect the flavor — the grammar doesn't give
-  // us a cleaner signal.
-  const raw = node.text;
-  const { global, static: isStatic } = directiveModifiers(raw);
+  const global = node.children.some((child) => child?.type === 'global');
+  const isStatic = node.children.some((child) => child?.type === 'static');
 
   // Named child layout:
   //   namespace form:  [pathNode]
@@ -109,36 +59,17 @@ function parseUsingDirective(node: SyntaxNode): ImportSpec | null {
   );
   if (children.length === 0) return null;
 
-  // Alias form — the `name:` field is the alias identifier; the
-  // remaining named child is the type/namespace path.
-  if (aliasField !== null) {
-    const pathNode = children.find((child) => child.startIndex !== aliasField.startIndex);
-    if (pathNode === undefined) return null;
-    return {
-      kind: 'alias',
-      source: stripGenericArgs(unwrapGlobalAlias(pathNode.text)),
-      name: aliasField.text,
-      alias: aliasField.text,
-      ...(global ? { global: true } : {}),
-      atNode: node,
-    };
-  }
-
-  const pathNode = children[0];
-  if (pathNode === undefined) return null;
-  const source = stripGenericArgs(unwrapGlobalAlias(pathNode.text));
-  if (source === '') return null;
-  const lastSegment = source.split('.').pop() ?? source;
-
-  // `using static X.Y;` / `global using static X.Y;`, comments included.
-  if (isStatic) {
-    return { kind: 'static', source, name: '*', ...(global ? { global: true } : {}), atNode: node };
-  }
-
+  const pathNode = children.find((child) => child.startIndex !== aliasField?.startIndex);
+  if (!pathNode) return null;
+  const raw = pathNode.text;
+  const source = stripGenericArgs(unwrapGlobalAlias(raw));
+  if (!source) return null;
   return {
-    kind: 'namespace',
+    kind: aliasField ? 'alias' : isStatic ? 'static' : 'namespace',
     source,
-    name: lastSegment,
+    name: aliasField?.text ?? (isStatic ? '*' : (source.split('.').pop() ?? source)),
+    ...(aliasField ? { alias: aliasField.text } : {}),
+    ...(raw !== source ? { writtenTarget: raw } : {}),
     ...(global ? { global: true } : {}),
     atNode: node,
   };
@@ -165,6 +96,13 @@ function buildImportMatch(stmtNode: SyntaxNode, spec: ImportSpec): CaptureMatch 
   };
   if (spec.alias !== undefined) {
     m['@import.alias'] = syntheticCapture('@import.alias', spec.atNode, spec.alias);
+  }
+  if (spec.writtenTarget !== undefined) {
+    m['@import.written-target'] = syntheticCapture(
+      '@import.written-target',
+      spec.atNode,
+      spec.writtenTarget,
+    );
   }
   if (spec.global === true) {
     m['@import.global'] = syntheticCapture('@import.global', spec.atNode, 'true');

@@ -4,7 +4,7 @@ import { extractParsedFile } from '../../../../src/core/ingestion/scope-extracto
 import { csharpProvider } from '../../../../src/core/ingestion/languages/csharp.js';
 import { populateClassOwnedMembers } from '../../../../src/core/ingestion/scope-resolution/scope/walkers.js';
 import {
-  isCsharpQualifiedConstructorTarget,
+  resolveCsharpQualifiedConstructor,
   populateCsharpNamespacePrefixes,
 } from '../../../../src/core/ingestion/languages/csharp/qualified-type-names.js';
 
@@ -50,10 +50,7 @@ namespace N.B { public class Alias { public class Type { } } }
 `,
   'Lib.cs',
 );
-// A global type is parsed on its own: a block namespace earlier in the same
-// file makes populateCsharpNamespacePrefixes treat later top-level types as
-// part of that namespace, which would hide the case this test is about.
-const GLOBAL_LIB = parse(`public class GlobalThing { }`, 'Global.cs');
+const GLOBAL_LIB = parse(`public class GlobalThing { }`, 'GlobalThing.cs');
 const WRONG_LIB = parse(`namespace MyGame.TrackerPro { public class Rect { } }`, 'Wrong.cs');
 
 const RECT = classDef(LIB, 'Rect', 'TrackerPro');
@@ -65,14 +62,21 @@ const NESTED_ALIAS_TYPE = classDef(LIB, 'Alias.Type', 'N.B');
 const GLOBAL = classDef(GLOBAL_LIB, 'GlobalThing');
 const WRONG_RECT = classDef(WRONG_LIB, 'Rect', 'MyGame.TrackerPro');
 
-function verdict(src: string, rawQualifiedName: string, candidate: SymbolDefinition): boolean {
-  const caller = parse(src, 'Caller.cs');
-  return isCsharpQualifiedConstructorTarget({
+function verdict(
+  source: string | ParsedFile,
+  rawQualifiedName: string,
+  candidate: SymbolDefinition,
+  ...additionalFiles: ParsedFile[]
+): boolean {
+  const caller = typeof source === 'string' ? parse(source, 'Caller.cs') : source;
+  const targets = resolveCsharpQualifiedConstructor({
     callerParsed: caller,
     callerScope: classScope(caller, 'C'),
+    workspaceParsedFiles: [LIB, GLOBAL_LIB, caller, ...additionalFiles],
     rawQualifiedName,
-    candidate,
   });
+  if (!targets) throw new Error(`constructor lookup unexpectedly deferred for ${rawQualifiedName}`);
+  return targets.includes(candidate);
 }
 
 describe('C#: a qualified constructor only binds a type its written path names', () => {
@@ -121,9 +125,15 @@ describe('C#: a qualified constructor only binds a type its written path names',
     expect(block.parsedImports[0]?.global).toBe(true);
     const line = parse(`global // comment\nusing G = TrackerPro;`, 'GlobalLine.cs');
     expect(line.parsedImports[0]?.global).toBe(true);
-    const staticImport = parse(`global /* comment */ using static N.B;`, 'GlobalStatic.cs');
-    expect(staticImport.parsedImports[0]?.global).toBe(true);
-    expect(staticImport.parsedImports[0]?.importedName).toBe('N.B');
+    const staticImport = parse(
+      'global /* comment */ using static N.B; namespace N { public static class B {} }',
+      'GlobalStatic.cs',
+    );
+    expect(staticImport.parsedImports[0]).toMatchObject({
+      kind: 'namespace',
+      importedName: 'N.B',
+      global: true,
+    });
   });
 
   it('uses a global namespace using from another file', () => {
@@ -132,15 +142,7 @@ describe('C#: a qualified constructor only binds a type its written path names',
       `namespace MyGame { class C { void M() { var t = new Alias.Type(); } } }`,
       'Caller.cs',
     );
-    expect(
-      isCsharpQualifiedConstructorTarget({
-        callerParsed: caller,
-        callerScope: classScope(caller, 'C'),
-        workspaceParsedFiles: [globals, caller],
-        rawQualifiedName: 'Alias.Type',
-        candidate: NESTED_ALIAS_TYPE,
-      }),
-    ).toBe(true);
+    expect(verdict(caller, 'Alias.Type', NESTED_ALIAS_TYPE, globals)).toBe(true);
   });
 
   it('does not use a file-level namespace using from another file', () => {
@@ -149,15 +151,7 @@ describe('C#: a qualified constructor only binds a type its written path names',
       `namespace MyGame { class C { void M() { var t = new Alias.Type(); } } }`,
       'Caller.cs',
     );
-    expect(
-      isCsharpQualifiedConstructorTarget({
-        callerParsed: caller,
-        callerScope: classScope(caller, 'C'),
-        workspaceParsedFiles: [other, caller],
-        rawQualifiedName: 'Alias.Type',
-        candidate: NESTED_ALIAS_TYPE,
-      }),
-    ).toBe(false);
+    expect(verdict(caller, 'Alias.Type', NESTED_ALIAS_TYPE, other)).toBe(false);
   });
 
   it('resolves a global using alias declared in another file', () => {
@@ -166,15 +160,7 @@ describe('C#: a qualified constructor only binds a type its written path names',
       `namespace MyGame { class C { void M() { var r = new TP.Rect(); } } }`,
       'Caller.cs',
     );
-    expect(
-      isCsharpQualifiedConstructorTarget({
-        callerParsed: caller,
-        callerScope: classScope(caller, 'C'),
-        workspaceParsedFiles: [globals, caller],
-        rawQualifiedName: 'TP.Rect',
-        candidate: RECT,
-      }),
-    ).toBe(true);
+    expect(verdict(caller, 'TP.Rect', RECT, globals)).toBe(true);
   });
 
   it('does not make a global alias target relative to the caller namespace', () => {
@@ -183,15 +169,7 @@ describe('C#: a qualified constructor only binds a type its written path names',
       `namespace MyGame { class C { void M() { var r = new G.Rect(); } } }`,
       'Caller.cs',
     );
-    expect(
-      isCsharpQualifiedConstructorTarget({
-        callerParsed: caller,
-        callerScope: classScope(caller, 'C'),
-        workspaceParsedFiles: [globals, caller],
-        rawQualifiedName: 'G.Rect',
-        candidate: WRONG_RECT,
-      }),
-    ).toBe(false);
+    expect(verdict(caller, 'G.Rect', WRONG_RECT, globals, WRONG_LIB)).toBe(false);
   });
 
   it('resolves a namespace import inside a namespace relative to that namespace', () => {
@@ -200,7 +178,7 @@ describe('C#: a qualified constructor only binds a type its written path names',
   });
 
   it('resolves a nested type when the alias names a type imported by a using', () => {
-    const caller = `using TrackerPro;\nusing R = Rect;\nnamespace MyGame { class C { void M() { var r = new R.Inner(); } } }`;
+    const caller = `using TrackerPro;\nnamespace MyGame { using R = Rect; class C { void M() { var r = new R.Inner(); } } }`;
     expect(verdict(caller, 'R.Inner', RECT_INNER)).toBe(true);
   });
 
@@ -235,15 +213,7 @@ describe('C#: a qualified constructor only binds a type its written path names',
   it('resolves a nested type through its namespace alias', () => {
     const nested = classDef(LIB, 'Sub.Type', 'N');
     const caller = `namespace N { using T = N.Sub; class C { void M() { var t = new T.Type(); } } }`;
-    const callerParsed = parse(caller, 'Caller.cs');
-    expect(
-      isCsharpQualifiedConstructorTarget({
-        callerParsed,
-        callerScope: classScope(callerParsed, 'C'),
-        rawQualifiedName: 'T.Type',
-        candidate: nested,
-      }),
-    ).toBe(true);
+    expect(verdict(caller, 'T.Type', nested)).toBe(true);
   });
 
   it('does not use an alias declared in another namespace of the caller', () => {
@@ -251,16 +221,7 @@ describe('C#: a qualified constructor only binds a type its written path names',
 namespace N1 { using T = A.B; class Hidden { } }
 namespace N2 { class C { void M() { var t = new T.Type(); } } }
 `;
-    const callerParsed = parse(caller, 'Caller.cs');
-    expect(
-      isCsharpQualifiedConstructorTarget({
-        callerParsed,
-        callerScope: classScope(callerParsed, 'C'),
-        workspaceParsedFiles: [callerParsed],
-        rawQualifiedName: 'T.Type',
-        candidate: TYPE,
-      }),
-    ).toBe(false);
+    expect(verdict(caller, 'T.Type', TYPE)).toBe(false);
   });
 
   it('does not use an ordinary file-level alias from another file as a global alias', () => {
@@ -269,15 +230,7 @@ namespace N2 { class C { void M() { var t = new T.Type(); } } }
       `namespace N2 { class C { void M() { var t = new T.Type(); } } }`,
       'Caller.cs',
     );
-    expect(
-      isCsharpQualifiedConstructorTarget({
-        callerParsed: caller,
-        callerScope: classScope(caller, 'C'),
-        workspaceParsedFiles: [other, caller],
-        rawQualifiedName: 'T.Type',
-        candidate: TYPE,
-      }),
-    ).toBe(false);
+    expect(verdict(caller, 'T.Type', TYPE, other)).toBe(false);
   });
 
   it('does not use a namespace-scoped alias from another file as a global alias', () => {
@@ -286,29 +239,34 @@ namespace N2 { class C { void M() { var t = new T.Type(); } } }
       `namespace N2 { class C { void M() { var t = new T.Type(); } } }`,
       'Caller.cs',
     );
-    expect(
-      isCsharpQualifiedConstructorTarget({
-        callerParsed: caller,
-        callerScope: classScope(caller, 'C'),
-        workspaceParsedFiles: [other, caller],
-        rawQualifiedName: 'T.Type',
-        candidate: TYPE,
-      }),
-    ).toBe(false);
+    expect(verdict(caller, 'T.Type', TYPE, other)).toBe(false);
   });
 
-  it('keeps an extern-alias path undecidable instead of refusing it', () => {
-    expect(verdict(`namespace MyGame { class C { } }`, 'X::Y.Type', TYPE)).toBe(true);
+  it('keeps a type supplied by the declared extern alias', () => {
+    const caller = parse('extern alias X; namespace MyGame { class C {} }', 'Caller.cs');
+    const targets = resolveCsharpQualifiedConstructor({
+      callerParsed: caller,
+      callerScope: classScope(caller, 'C'),
+      rawQualifiedName: 'X::A.B.Type',
+      workspaceParsedFiles: [caller, LIB, WRONG_LIB],
+      resolutionConfig: {
+        constructorProjects: {
+          owner: (file: string) => file,
+          references: (_owner: string, alias: string) => new Set(alias === 'X' ? ['Lib.cs'] : []),
+        },
+      },
+    });
+    expect(targets).toEqual([TYPE]);
   });
 
-  it('fails open when the call site has no established namespace', () => {
-    const caller = parse(`class C { void M() { var r = new UnityEngine.Rect(1); } }`, 'Caller.cs');
+  it('defers when the call site has no established namespace', () => {
+    const caller = parse('class C {}', 'Caller.cs');
     expect(
-      isCsharpQualifiedConstructorTarget({
+      resolveCsharpQualifiedConstructor({
         callerParsed: caller,
+        workspaceParsedFiles: [caller, LIB],
         rawQualifiedName: 'UnityEngine.Rect',
-        candidate: RECT,
       }),
-    ).toBe(true);
+    ).toBeUndefined();
   });
 });

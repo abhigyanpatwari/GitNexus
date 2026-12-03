@@ -1,5 +1,5 @@
 import { describe, expect, it } from 'vitest';
-import { getRelationships, useFixture } from './helpers.js';
+import { usePersistedMethodCalls } from '../../helpers/persisted-method-calls.js';
 
 /**
  * A qualified constructor names its type in source. With `using TrackerPro;`
@@ -8,7 +8,7 @@ import { getRelationships, useFixture } from './helpers.js';
  * namespace name `B` available outside `A`.
  */
 describe('C#: a qualified constructor only binds a type its written path names', () => {
-  const run = useFixture('csharp-qualified-constructor-target', {
+  const calls = usePersistedMethodCalls({
     'Lib/Types.cs': `
 namespace TrackerPro { public class Rect { public Rect(int x) { } } }
 namespace Gen { public class Bag<T> { } }
@@ -61,33 +61,43 @@ namespace X.A {
 `,
   });
 
-  const callersOf = (target: string) =>
-    getRelationships(run(), 'CALLS')
-      .filter((edge) => edge.target === target)
-      .map((edge) => edge.source)
-      .sort();
+  const ui = (method: string) => `Method:App/Ui.cs:Ui.${method}#0`;
 
   it('drops the edges whose qualifier cannot name the candidate', () => {
-    const callers = getRelationships(run(), 'CALLS');
-    for (const caller of ['Unity', 'Other', 'Beta', 'BareGlobal', 'OutsideRelative']) {
-      expect(callers.some((edge) => edge.source === caller)).toBe(false);
+    for (const caller of [
+      ...['Unity', 'Other', 'Beta', 'BareGlobal'].map(ui),
+      'Method:App/SameNamespace.cs:Outside.OutsideRelative#0',
+    ]) {
+      expect(calls.declarations.has(caller)).toBe(true);
+      expect(calls.targetsOf(caller)).toEqual([]);
     }
   });
 
   it('keeps every path that does name the candidate', () => {
-    expect(callersOf('Rect')).toEqual(['Alias', 'Full', 'Global', 'GlobalAlias', 'Plain']);
-    expect(callersOf('Bag')).toEqual(['GenericExact', 'NamespaceAlias']);
-    expect(callersOf('Type')).toEqual(['NestedRelative', 'Relative']);
-    const edges = getRelationships(run(), 'CALLS').filter((edge) => edge.target === 'Type');
-    expect(edges.map((edge) => [edge.rel.sourceId, edge.rel.targetId]).sort()).toEqual([
-      ['Method:App/SameNamespace.cs:InA.Relative#0', 'Class:Lib/Types.cs:Type'],
-      ['Method:App/SameNamespace.cs:InAC.NestedRelative#0', 'Class:Lib/Types.cs:Type'],
-    ]);
+    const paths = [
+      [
+        'Constructor:Lib/Types.cs:Rect.Rect#1',
+        ['Alias', 'Full', 'Global', 'GlobalAlias', 'Plain'].map(ui),
+      ],
+      ['Class:Lib/Types.cs:Bag', ['GenericExact', 'NamespaceAlias'].map(ui)],
+      [
+        'Class:Lib/Types.cs:Type',
+        [
+          'Method:App/SameNamespace.cs:InA.Relative#0',
+          'Method:App/SameNamespace.cs:InAC.NestedRelative#0',
+        ],
+      ],
+    ] as const;
+    for (const [target, callers] of paths) {
+      expect(calls.declarations.has(target)).toBe(true);
+      expect(calls.callersOf(target)).toEqual(callers);
+      for (const caller of callers) expect(calls.targetsOf(caller)).toEqual([target]);
+    }
   });
 });
 
 describe('C#: aliases bind in their declaring scope', () => {
-  const run = useFixture('csharp-qualified-constructor-alias-scopes', {
+  const calls = usePersistedMethodCalls({
     'Lib.cs': `
 namespace Real.Nested { public class Spaced { } }
 namespace Left.Impl { public class Leftie { } }
@@ -95,6 +105,10 @@ namespace Right.Impl { public class Rightie { } }
 namespace Exact { public class Box { } }
 namespace Elsewhere { public class Sib { } }
 namespace Shared { public class Everywhere { } public class Commented { } }`,
+    'Decoys.cs': `
+namespace Right.Impl { public class Leftie { } }
+namespace Left.Impl { public class Rightie { } }
+namespace Elsewhere { public class Spaced { } public class Box { } public class Everywhere { } public class Commented { } }`,
     'Globals.cs': 'global using All = Shared;\nglobal /* note */ using Noted = Shared;',
     'Use.cs': `
 using Choice = Real . Nested;
@@ -119,14 +133,12 @@ namespace App {
     ['U.FromGlobal', 'Everywhere'],
     ['U.FromCommentedGlobal', 'Commented'],
   ])('links %s to the class %s', (method, type) => {
-    const edges = getRelationships(run(), 'CALLS');
     const caller = `Method:Use.cs:${method}#0`;
     const target = `Class:Lib.cs:${type}`;
-    expect(
-      edges.filter((edge) => edge.rel.sourceId === caller).map((edge) => edge.rel.targetId),
-    ).toEqual([target]);
-    expect(
-      edges.filter((edge) => edge.rel.targetId === target).map((edge) => edge.rel.sourceId),
-    ).toEqual([caller]);
+    for (const id of [caller, target, `Class:Decoys.cs:${type}`]) {
+      expect(calls.declarations.has(id), `missing persisted declaration ${id}`).toBe(true);
+    }
+    expect(calls.targetsOf(caller)).toEqual([target]);
+    expect(calls.callersOf(target)).toEqual([caller]);
   });
 });
