@@ -343,27 +343,23 @@ function readEnvOption(
 
 /** Whether a word ends the options, is `--`, an option, or cannot be told apart (it may vanish or start with a variable). */
 function optionWordKind(word: EnvWord | undefined): 'option' | 'end' | 'terminator' | 'unknown' {
-  if (word === undefined || !word.solid || word.text[0] === VARIABLE) return 'unknown';
+  if (word === undefined || !word.solid || word.text.startsWith(VARIABLE)) return 'unknown';
   if (word.text === '--') return 'terminator';
-  return word.text[0] === '-' && word.text !== '-' ? 'option' : 'end';
+  return word.text.startsWith('-') && word.text !== '-' ? 'option' : 'end';
 }
 
 /**
- * The command GNU `env` runs for these words, followed by its arguments, or
- * undefined when env runs nothing or the answer depends on a variable's value.
- * Order matters: options, then an optional `-`, then `NAME=VALUE` words (any word
- * containing `=`), then the command. `-S` splices its split words in place.
+ * Consumes env's leading options (and a `--`), splicing each `-S` string in place.
+ * Returns the words and the index of the first word after them, or undefined when
+ * an option is malformed or a word cannot be told apart from one.
  */
-function envCommand(words: EnvWord[]): EnvWord[] | undefined {
+function skipEnvOptions(words: EnvWord[]): { queue: EnvWord[]; i: number } | undefined {
   let queue = words;
   let i = 0;
   for (;;) {
     const kind = optionWordKind(queue[i]);
     if (kind === 'unknown') return undefined;
-    if (kind !== 'option') {
-      if (kind === 'terminator') i++;
-      break;
-    }
+    if (kind !== 'option') return { queue, i: kind === 'terminator' ? i + 1 : i };
     const option = readEnvOption(queue, i);
     if (option === undefined) return undefined;
     if (option.split) {
@@ -373,6 +369,19 @@ function envCommand(words: EnvWord[]): EnvWord[] | undefined {
       i += option.used;
     }
   }
+}
+
+/**
+ * The command GNU `env` runs for these words, followed by its arguments, or
+ * undefined when env runs nothing or the answer depends on a variable's value.
+ * Order matters: options, then an optional `-`, then `NAME=VALUE` words (any word
+ * containing `=`), then the command. `-S` splices its split words in place.
+ */
+function envCommand(words: EnvWord[]): EnvWord[] | undefined {
+  const skipped = skipEnvOptions(words);
+  if (!skipped) return undefined;
+  const { queue } = skipped;
+  let { i } = skipped;
   if (queue[i]?.text === '-') i++;
   while (queue[i]?.text.includes('=')) i++;
   const command = queue[i];
@@ -384,7 +393,7 @@ function runnerCommand(args: EnvWord[]): EnvWord | undefined {
   let i = 0;
   while (i < args.length) {
     const { text, solid } = args[i];
-    if (!solid || text[0] === VARIABLE) return undefined;
+    if (!solid || text.startsWith(VARIABLE)) return undefined;
     if (!text.startsWith('-')) return args[i];
     const takesValue = RUNNER_OPTIONS_WITH_ARGUMENT.has(text);
     if (takesValue && !args[i + 1]?.solid) return undefined;

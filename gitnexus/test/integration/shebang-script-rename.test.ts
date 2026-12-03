@@ -62,6 +62,9 @@ async function indexedRepo(
   await analyze();
   let backend = new LocalBackend();
   expect(await backend.init()).toBe(true);
+  // Runs before the temp directory is removed (cleanups run last-in first). Closing
+  // the pool also closes the connections of the backends that reanalyze replaced.
+  cleanups.push(() => backend.dispose());
   return {
     root: repo,
     /** Re-runs analyze; returns its error, if any, instead of throwing. */

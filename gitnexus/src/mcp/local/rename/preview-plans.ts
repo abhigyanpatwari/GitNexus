@@ -1,5 +1,5 @@
 import { createHash, randomBytes } from 'node:crypto';
-import { createReadStream } from 'node:fs';
+import { createReadStream, type Stats } from 'node:fs';
 import fs from 'node:fs/promises';
 import path from 'node:path';
 import {
@@ -94,14 +94,15 @@ export async function readRenameSourceVersion(file: string): Promise<RenameSourc
  * `contentReadAfter`, the moment analyze began reading file contents: then its
  * bytes are the ones the index stored. Unlike the mtime (touch -d, touch -r,
  * cp -p), the change time cannot be set back, and a chmod moves it too. A file
- * that cannot be stat'ed, or a missing analyze time, proves nothing.
+ * that cannot be stat'ed, or a missing analyze time, proves nothing. Returns
+ * the stat, whose size then is the size analyze saw.
  */
 async function assertUnchangedSinceRead(
   absolutePath: string,
   filePath: string,
   contentReadAfter: number | undefined,
   error: unknown,
-): Promise<void> {
+): Promise<Stats> {
   const stat = await fs.stat(absolutePath).catch(() => undefined);
   if (!stat?.isFile()) unreadableScriptRisk(filePath, error);
   if (
@@ -111,13 +112,14 @@ async function assertUnchangedSinceRead(
   ) {
     unreadableChangedSinceAnalyze(filePath, error);
   }
+  return stat;
 }
 
 /**
  * The first bytes of an extensionless file (#2707). A file that cannot be checked
  * or read might be a script referring to the symbol, so it fails, unless it is
- * unchanged since analyze read it and the index stored it as plain data or a
- * binary: then it reads as '' and stays out of scope.
+ * unchanged since analyze read it and it is empty or the index stored it as plain
+ * data or a binary: then it reads as '' and stays out of scope.
  */
 export async function extensionlessHead(
   absolutePath: string,
@@ -128,7 +130,10 @@ export async function extensionlessHead(
   try {
     return await readFileHead(absolutePath);
   } catch (error) {
-    await assertUnchangedSinceRead(absolutePath, filePath, indexedAtMs, error);
+    const stat = await assertUnchangedSinceRead(absolutePath, filePath, indexedAtMs, error);
+    // Nothing to run or refer to. The stored head cannot say so: '' is also what
+    // analyze stores for a file it could not read, or under reduced content retention.
+    if (stat.size === 0) return '';
     if (typeof indexedHead !== 'string' || indexedHead === '')
       unreadableScriptRisk(filePath, error);
     // The index stores search-normalized text: line breaks fold into spaces, so

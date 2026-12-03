@@ -341,6 +341,13 @@ describe('immutable rename preview capabilities', () => {
           message: expect.stringContaining('backdated'),
         });
         await fs.chmod(path.join(root, 'backdated'), 0o644);
+        // Empty and unchanged since analyze read it: nothing to refer to, whatever
+        // head was stored ('' is also stored for a file analyze could not read).
+        await lock('empty', '');
+        expect(
+          await renameSourceInventory(root, [pgData, indexed('empty', '', unchanged)]),
+        ).toEqual(['a.ts']);
+        await fs.chmod(path.join(root, 'empty'), 0o644);
         // Stored as a script, or not stored at all: it cannot be left out.
         await lock('deploy', '#!/usr/bin/env python3\n');
         for (const stored of ['#!/usr/bin/env python3 ', '']) {
@@ -351,7 +358,7 @@ describe('immutable rename preview capabilities', () => {
           });
         }
       } finally {
-        for (const file of ['PG_DATA', 'NOTES', 'flat', 'resized', 'backdated', 'deploy'])
+        for (const file of ['PG_DATA', 'NOTES', 'flat', 'resized', 'backdated', 'deploy', 'empty'])
           await fs.chmod(path.join(root, file), 0o644).catch(() => {});
       }
     },
