@@ -412,17 +412,16 @@ const viewRootsFor = (filePath: string): string[] => {
 /** `layouts.app` → `layouts/app`. Laravel accepts both separators. */
 const viewNameToPath = (name: string): string => name.replaceAll('.', '/');
 
-const BLADE_EXTENSION = '.blade.php';
+/** The file extensions Laravel's `FileViewFinder` tries, in its order. */
+const VIEW_EXTENSIONS = ['.blade.php', '.php', '.css', '.html'];
 
-/** The Blade file for a view path (`layouts/app`) under one root, if it exists. */
+/** The file `FileViewFinder` finds for a view path (`layouts/app`) under one root. */
 const findViewFile = (
   root: string,
   viewPath: string,
   allPathSet: ReadonlySet<string>,
-): string | null => {
-  const file = `${root}${viewPath}${BLADE_EXTENSION}`;
-  return allPathSet.has(file) ? file : null;
-};
+): string | null =>
+  VIEW_EXTENSIONS.map((ext) => `${root}${viewPath}${ext}`).find((p) => allPathSet.has(p)) ?? null;
 
 const resolveView = (
   name: string,
@@ -461,10 +460,9 @@ const componentClassPaths = (tag: string, root: string): string[] => {
  * a class component first (`<x-forms.input>` →
  * `app/View/Components/Forms/Input.php`, else the class named after its
  * folder, `Forms/Input/Input.php`), which renders the view its own `render()`
- * returns. Only without one, the anonymous view:
- * `components/forms/input.blade.php`, else
- * `components/forms/input/index.blade.php`, else
- * `components/forms/input/input.blade.php`.
+ * returns. Only without one, the anonymous view: `components.forms.input`,
+ * else `components.forms.input.index`, else `components.forms.input.input`,
+ * each found as `FileViewFinder` finds views.
  */
 const resolveComponent = (
   tag: string,

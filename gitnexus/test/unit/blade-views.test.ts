@@ -446,6 +446,23 @@ describe('processBlade', () => {
     expect(linksOf(paths, home, `@extends('layouts.only-root')`)).toEqual([]);
   });
 
+  it('finds views by every extension Laravel tries, in its order', () => {
+    // FileViewFinder tries blade.php, php, css, then html, for component views too.
+    const paths = [
+      'resources/views/home.blade.php',
+      'resources/views/partials/plain.php',
+      'resources/views/partials/both.blade.php',
+      'resources/views/partials/both.php',
+      'resources/views/components/legacy.php',
+    ];
+    const content = `@include('partials.plain') @include('partials.both') <x-legacy />`;
+    expect(linksOf(paths, 'resources/views/home.blade.php', content)).toEqual([
+      'resources/views/components/legacy.php',
+      'resources/views/partials/both.blade.php',
+      'resources/views/partials/plain.php',
+    ]);
+  });
+
   it('ignores files that are not Blade templates', () => {
     const paths = ['app/Http/Kernel.php', 'resources/views/layouts/app.blade.php'];
     const graph = graphWithFiles(paths);
