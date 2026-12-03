@@ -530,8 +530,12 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
     expect(edges('CALLS', 'App/UnlabelledSubscript.swift')).toEqual(['label@Drop/Label.swift']);
   });
 
-  it('drops a protocol-extension default taken only through a conformance; IMPLEMENTS remains', () => {
-    expect(importTargets(result()).get('App/Conforms.swift')).toEqual(['Drop/P.swift']);
+  it('keeps a protocol-extension default taken only through a conformance', () => {
+    // swiftc: the witness table for `S: P` takes `req` from PDefault.swift.
+    expect(importTargets(result()).get('App/Conforms.swift')).toEqual([
+      'Drop/P.swift',
+      'Drop/PDefault.swift',
+    ]);
     expect(edges('IMPLEMENTS', 'App/Conforms.swift')).toEqual(['P@Drop/P.swift']);
   });
 

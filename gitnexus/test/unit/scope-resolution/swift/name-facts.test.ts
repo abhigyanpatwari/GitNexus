@@ -520,6 +520,17 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
   });
 
   it.each([
+    ['extension P {\n    public func req() {}\n}', ['P']],
+    ['extension Array where Element == Int {\n    public var total: Int { 0 }\n}', ['Array']],
+    ['private extension P {\n    func hidden() {}\n}', undefined],
+  ])('lists the extended types of `%s`', (source, extended) => {
+    emitSwiftScopeCaptures(source, 'Mod/Ext.swift');
+    expect(collectSwiftCaptureSideChannel('Mod/Ext.swift')?.nameFacts.declares?.extended).toEqual(
+      extended,
+    );
+  });
+
+  it.each([
     ['public func == <T: Shape>(lhs: T, rhs: T) -> Bool { true }', ['==']],
     ['public func + (lhs: some Shape, rhs: any Shape) -> Int { 0 }', ['+']],
     [

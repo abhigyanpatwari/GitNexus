@@ -64,7 +64,10 @@
  *       `ExpressibleBy…Literal` protocol;
  *     - `bases`: the first name a class's inheritance clause lists (its
  *       superclass, which Swift requires first), so a value of the class
- *       has the members of the base's body.
+ *       has the members of the base's body;
+ *     - `extended`: every type the file extends, so a type of the importer
+ *       that conforms to a protocol takes the protocol's default
+ *       implementations from the files extending it.
  *   Instance members of a type body are not listed: they are reached through
  *   the type, whose name is in `top`. `private` and `fileprivate`
  *   declarations are not listed: no other file can name them.
@@ -143,6 +146,8 @@ export interface SwiftDeclaredNames {
   readonly supers?: readonly (readonly string[])[];
   /** Classes: the name, then the first name their inheritance clause lists. */
   readonly bases?: readonly (readonly string[])[];
+  /** Every type the file extends (not in a `private extension`). */
+  readonly extended?: readonly string[];
   readonly ext?: readonly string[];
   readonly statics?: readonly string[];
   readonly extTypes?: readonly string[];
@@ -180,7 +185,7 @@ export type SwiftUnknownDeclarations =
 
 /** The version of the recorded name facts; facts of another version are
  *  not read. */
-export const SWIFT_NAME_FACTS_VERSION = 15;
+export const SWIFT_NAME_FACTS_VERSION = 16;
 
 export interface SwiftCaptureSideChannel {
   readonly kind: 'swift';
@@ -209,6 +214,7 @@ export interface SwiftNameFacts {
     readonly results: ReadonlyMap<string, ReadonlySet<string>>;
     readonly supers: ReadonlyMap<string, ReadonlySet<string>>;
     readonly bases: ReadonlyMap<string, ReadonlySet<string>>;
+    readonly extended: ReadonlySet<string>;
     readonly ext: ReadonlySet<string>;
     readonly statics: ReadonlySet<string>;
     readonly extTypes: ReadonlySet<string>;
@@ -767,6 +773,8 @@ interface DeclCollector {
   readonly supers: Map<string, Set<string>>;
   /** Classes, by name: the first name their inheritance clause lists. */
   readonly bases: Map<string, Set<string>>;
+  /** Every type the file extends. */
+  readonly extended: Set<string>;
   readonly ext: Set<string>;
   readonly statics: Set<string>;
   readonly extTypes: Set<string>;
@@ -917,6 +925,7 @@ function collectExtension(decl: SyntaxNode, facts: DeclCollector): void {
     isProtocol: extendsProtocol(facts, typeName, wrapper),
   };
   recordSupers(decl, facts, typeName);
+  facts.extended.add(typeName);
   let reachedThroughType = decl.namedChildren.some(
     (child) => child?.type === 'inheritance_specifier',
   );
@@ -1219,6 +1228,7 @@ const emptyCollector = (topLevel?: TopLevelTypes): DeclCollector => ({
   results: new Map(),
   supers: new Map(),
   bases: new Map(),
+  extended: new Set(),
   ext: new Set(),
   statics: new Set(),
   extTypes: new Set(),
@@ -1598,6 +1608,7 @@ function recordedDeclarations(facts: DeclCollector): SwiftDeclaredNames {
     ...(facts.results.size ? { results: sortedRows(facts.results) } : {}),
     ...(facts.supers.size ? { supers: sortedRows(facts.supers) } : {}),
     ...(facts.bases.size ? { bases: sortedRows(facts.bases) } : {}),
+    ...(facts.extended.size ? { extended: sorted(facts.extended) } : {}),
     ...(facts.stdOps.size ? { stdOps: sortedRows(facts.stdOps) } : {}),
     ...(facts.anyOps.size ? { anyOps: sorted(facts.anyOps) } : {}),
     ...(facts.retypeOps.size ? { retypeOps: sorted(facts.retypeOps) } : {}),
@@ -2383,6 +2394,7 @@ const isDeclaredNames = (declares: Partial<SwiftDeclaredNames>): boolean =>
   isRowList(declares.results) &&
   isRowList(declares.supers) &&
   isRowList(declares.bases) &&
+  isNameList(declares.extended) &&
   isRowList(declares.stdOps) &&
   isNameList(declares.anyOps) &&
   isNameList(declares.retypeOps) &&
@@ -2419,6 +2431,7 @@ const declaredSets = (declares: SwiftDeclaredNames): NonNullable<SwiftNameFacts[
   results: rowMap(declares.results),
   supers: rowMap(declares.supers),
   bases: rowMap(declares.bases),
+  extended: nameSet(declares.extended),
   ext: nameSet(declares.ext),
   statics: nameSet(declares.statics),
   extTypes: nameSet(declares.extTypes),

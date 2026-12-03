@@ -60,6 +60,10 @@
  *     comparison's is `Bool`. A chain of operators is regrouped by the
  *     standard precedence groups, so `a.id == b.id && done` applies `==` to
  *     members' results and `&&` to `Bool`s;
+ *   - for a protocol a type of the importer conforms to (in its declaration
+ *     or an extension, also through chains of inheritance clauses), every
+ *     file extending the protocol, whose defaults the conformance may take
+ *     unnamed (`struct S: P {}`);
  *   - the superclass of a reached class, through chains of them
  *     (`Sub().configure()` reaches `Base`, whose member it calls);
  *   - an extension that adds a conformance, an initializer, a subscript,
@@ -116,8 +120,6 @@
  *   - a type-body instance member reached through a value whose type neither
  *     the importer spells, nor a class it spells inherits from, nor
  *     resolution tells;
- *   - a protocol-extension default the importer never names, taken through a
- *     conformance (IMPLEMENTS to the protocol remains);
  *   - an implicit `.init(...)` of an inferred type;
  *   - an overload of a standard operator reached through a conversion the
  *     candidate files do not state: a supertype or protocol of a type that
@@ -184,6 +186,8 @@ interface ListIndex {
   readonly supers: Map<string, Set<string>>;
   /** A class's superclass (the first name its clause lists), by class. */
   readonly bases: Map<string, Set<string>>;
+  /** Files extending a type, by the extended type. */
+  readonly byExtended: FilesByName;
   /** The types conforming to a literal protocol, through chains of
    *  inheritance clauses, by the standard type of that literal. */
   readonly literalTypes: Map<string, Set<string>>;
@@ -227,6 +231,7 @@ function indexList(
     results: new Map<string, ReadonlySet<string>[]>(),
     supers: new Map<string, Set<string>>(),
     bases: new Map<string, Set<string>>(),
+    byExtended: new Map() as FilesByName,
     literalTypes: new Map<string, Set<string>>(),
     aliases: new Map<string, IndexedAlias[]>(),
   };
@@ -297,6 +302,7 @@ function indexDeclarations(
     for (const name of names) addTo(index.supers, type, name);
   for (const [type, names] of declares.bases)
     for (const name of names) addTo(index.bases, type, name);
+  addAll(index.byExtended, declares.extended, file);
   addAll(index.anyOperand, declares.anyOps, file);
   addAll(index.byToken, declares.anyOps, file);
   for (const token of declares.retypeOps) index.retypes.add(token);
@@ -373,7 +379,8 @@ export function swiftOnDemandImportTargets(
   parsedFileOf: (filePath: string) => ParsedFile | undefined,
   resolvedFilesOf?: (filePath: string) => ReadonlySet<string>,
 ): ReadonlySet<string> | undefined {
-  const uses = readSwiftNameFacts(parsed)?.uses;
+  const facts = readSwiftNameFacts(parsed);
+  const uses = facts?.uses;
   if (uses === undefined) return undefined;
   const run = runFor(indexes);
   const factsOf = (file: string) => {
@@ -393,6 +400,7 @@ export function swiftOnDemandImportTargets(
   }
   const reached = reachNames(lists, uses.ids, kept);
   keepOverloads(lists, uses, reached, kept);
+  keepConformanceDefaults(lists, facts?.declares?.supers, kept);
   // A file resolution reached (a member through a value of a type the
   // importer never spells, an inherited member) is kept by that evidence.
   for (const file of resolvedFilesOf?.(parsed.filePath) ?? []) kept.add(file);
@@ -438,6 +446,22 @@ function reachNames(
     }
   }
   return reached;
+}
+
+/** A type the importer declares or extends takes, for each protocol it
+ *  conforms to (also through chains of inheritance clauses), the default
+ *  implementations of the files extending it (`struct S: P {}` takes `req`
+ *  from `extension P`, unnamed). */
+function keepConformanceDefaults(
+  lists: readonly ListIndex[],
+  supers: ReadonlyMap<string, ReadonlySet<string>> | undefined,
+  kept: Set<string>,
+): void {
+  if (supers === undefined || supers.size === 0) return;
+  const named = new Set<string>();
+  for (const names of supers.values()) for (const name of names) named.add(name);
+  for (const name of supertypesOf(named, lists)) named.add(name);
+  for (const name of named) for (const index of lists) keepAll(kept, index.byExtended.get(name));
 }
 
 /** Expand the aliases named like a reached name; one in a type body waits
