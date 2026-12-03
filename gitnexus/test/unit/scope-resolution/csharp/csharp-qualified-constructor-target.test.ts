@@ -296,17 +296,17 @@ describe('C#: a constructor path defers to the usual lookup when project ownersh
   });
 
   it('defers when the caller file has an unknown or no project', () => {
-    expect(lookup('UnityEngine.Rect', (file) => (file === 'Caller.cs' ? undefined : known()))).toBe(
-      undefined,
-    );
-    expect(lookup('TrackerPro.Rect', (file) => (file === 'Caller.cs' ? [] : known()))).toBe(
-      undefined,
-    );
+    expect(
+      lookup('UnityEngine.Rect', (file) => (file === 'Caller.cs' ? undefined : known())),
+    ).toBeUndefined();
+    expect(
+      lookup('TrackerPro.Rect', (file) => (file === 'Caller.cs' ? [] : known())),
+    ).toBeUndefined();
   });
 
   it('defers a miss, but not a hit, while another file has an unknown project', () => {
     const owners = (file: string) => (file === 'Wrong.cs' ? undefined : known());
-    expect(lookup('UnityEngine.Rect', owners)).toBe(undefined);
+    expect(lookup('UnityEngine.Rect', owners)).toBeUndefined();
     expect(lookup('TrackerPro.Rect', owners)).toEqual([RECT]);
   });
 });
