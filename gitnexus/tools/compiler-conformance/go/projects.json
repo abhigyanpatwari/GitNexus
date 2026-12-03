@@ -1,0 +1,56 @@
+{
+  "diagnosticsOnly": [],
+  "callOverrides": {
+    "go-structural-interface-dispatch": [
+      {
+        "file": "repository.go",
+        "start": "44:1",
+        "end": "44:16",
+        "compilerTarget": "repository.go#9:1",
+        "actualTarget": "repository.go#18:0",
+        "caller": "repository.go#42:0",
+        "reason": "GitNexus narrows `var repo Repository = SqlRepository{}` to SqlRepository.Save (`go.test.ts`)."
+      }
+    ],
+    "go-structural-interface-cross-package": [
+      {
+        "file": "cmd/main.go",
+        "start": "11:1",
+        "end": "11:17",
+        "compilerTarget": "api/repository.go#9:1",
+        "actualTarget": "store/repository.go#14:0",
+        "caller": "cmd/main.go#9:0",
+        "reason": "GitNexus narrows `var saver api.Saver = store.GoodStore{}` to GoodStore.Save (`go.test.ts`)."
+      }
+    ],
+    "go-make-builtin": [
+      {
+        "file": "main.go",
+        "start": "8:1",
+        "end": "8:17",
+        "compilerTarget": null,
+        "actualTarget": "models.go#8:0",
+        "caller": "main.go#3:0",
+        "reason": "Non-addressable map element pointer call `m[\"key\"].Greet()` is rejected by `go/types` (`diagnostics.json`) but intentionally resolved by GitNexus (`go.test.ts`)."
+      }
+    ],
+    "go-map-range": [
+      {
+        "file": "main.go",
+        "start": "7:2",
+        "end": "7:13",
+        "compilerTarget": "models/user.go#7:0",
+        "actualTarget": null,
+        "caller": "main.go#5:0",
+        "actualEdgeTarget": "models/user.go#7:0",
+        "reason": "Non-module fixture uses single-segment `import \"models\"`, skipped by GOPATH suffix resolution (`import-target.ts`), leaving binding at `receiver-name-fallback` while emitting the `CALLS` edge."
+      }
+    ]
+  },
+  "missingImports": {
+    "go-map-range": {
+      "edges": ["main.go -> models/repo.go", "main.go -> models/user.go"],
+      "reason": "Single-segment non-module `import \"models\"` is excluded by GOPATH suffix resolution (`import-target.ts`)."
+    }
+  }
+}

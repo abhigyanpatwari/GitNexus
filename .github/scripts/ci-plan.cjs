@@ -14,6 +14,7 @@ const checks = {
     (os) => `tests / tree-sitter ABI (${os})`,
   ),
   conformance: [
+    'tests / Go compiler conformance',
     'tests / Java compiler conformance',
     'tests / TypeScript compiler conformance',
     coverage,
@@ -27,7 +28,7 @@ function cliLanes(file) {
   const install = /^package(?:-lock)?\.json$/.test(file);
   if (
     install ||
-    /^(src\/|tools\/compiler-conformance\/|test\/.*\b(?:compiler-conformance|java|typescript)(?:\b|[A-Z])|scripts\/|vendor\/)/.test(
+    /^(src\/|tools\/compiler-conformance\/|test\/.*\b(?:compiler-conformance|go|java|typescript)(?:\b|[A-Z])|scripts\/|vendor\/)/.test(
       file,
     )
   )

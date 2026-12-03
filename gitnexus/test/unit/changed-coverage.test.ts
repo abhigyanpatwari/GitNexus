@@ -262,7 +262,7 @@ it.skipIf(process.platform !== 'linux').each([
       // c8 marks the comment lines as executed and reports differently
       // numbered branches. Retain this data for download, outside the gate.
       const conformance = lcov(file, Array<number>(45).fill(1), ['1,19,0,1']);
-      for (const provider of ['java', 'typescript'])
+      for (const provider of ['go', 'java', 'typescript'])
         write(`runner/${provider}-conformance-coverage/lcov.info`, conformance);
       expect(shell(merge, path.join(cwd, 'gitnexus')).status).toBe(0);
     }

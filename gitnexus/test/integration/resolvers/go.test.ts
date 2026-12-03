@@ -1391,6 +1391,17 @@ describe('Go method chain binding via unified fixpoint (Phase 9C)', () => {
     );
     expect(saveCall).toBeDefined();
   });
+
+  it('resolves addr.GetCity() via field-alias short var decl addr := user.Address', () => {
+    const calls = getRelationships(result, 'CALLS');
+    const getCityCall = calls.find(
+      (c) =>
+        c.target === 'GetCity' &&
+        c.source === 'processChain' &&
+        c.targetFilePath.includes('models'),
+    );
+    expect(getCityCall).toBeDefined();
+  });
 });
 
 // ---------------------------------------------------------------------------

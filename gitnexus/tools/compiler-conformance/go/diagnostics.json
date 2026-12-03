@@ -1,0 +1,124 @@
+{
+  "go-extern-qualified-signatures": [
+    {
+      "file": "alpha/alpha.go",
+      "line": 3,
+      "column": 7,
+      "code": "typecheck",
+      "message": "could not import example.com/alpha-vendor/client (could not import example.com/alpha-vendor/client (external package not available offline))",
+      "category": "error"
+    },
+    {
+      "file": "beta/beta.go",
+      "line": 3,
+      "column": 7,
+      "code": "typecheck",
+      "message": "could not import example.com/beta-vendor/client (could not import example.com/beta-vendor/client (external package not available offline))",
+      "category": "error"
+    },
+    {
+      "file": "memory/memory.go",
+      "line": 6,
+      "column": 1,
+      "code": "typecheck",
+      "message": "could not import github.com/foo/bar/v2 (could not import github.com/foo/bar/v2 (external package not available offline))",
+      "category": "error"
+    },
+    {
+      "file": "memory/memory.go",
+      "line": 15,
+      "column": 28,
+      "code": "typecheck",
+      "message": "undefined: bar",
+      "category": "error"
+    },
+    {
+      "file": "memory/memory.go",
+      "line": 24,
+      "column": 30,
+      "code": "typecheck",
+      "message": "undefined: bar",
+      "category": "error"
+    },
+    {
+      "file": "store/store.go",
+      "line": 6,
+      "column": 1,
+      "code": "typecheck",
+      "message": "could not import github.com/foo/bar/v2 (could not import github.com/foo/bar/v2 (external package not available offline))",
+      "category": "error"
+    },
+    {
+      "file": "store/store.go",
+      "line": 16,
+      "column": 15,
+      "code": "typecheck",
+      "message": "undefined: bar",
+      "category": "error"
+    }
+  ],
+  "go-make-builtin": [
+    {
+      "file": "main.go",
+      "line": 8,
+      "column": 10,
+      "code": "typecheck",
+      "message": "cannot call pointer method Greet on User",
+      "category": "error"
+    }
+  ],
+  "go-qualified-declared-types": [
+    {
+      "file": "services/foreign.go",
+      "line": 4,
+      "column": 1,
+      "code": "typecheck",
+      "message": "could not import example.com/elsewhere/ext (could not import example.com/elsewhere/ext (external package not available offline))",
+      "category": "error"
+    },
+    {
+      "file": "services/foreign.go",
+      "line": 5,
+      "column": 1,
+      "code": "typecheck",
+      "message": "could not import example.com/elsewhere/gadgets (could not import example.com/elsewhere/gadgets (external package not available offline))",
+      "category": "error"
+    }
+  ],
+  "go-type-assertion": [
+    {
+      "file": "main.go",
+      "line": 4,
+      "column": 9,
+      "code": "typecheck",
+      "message": "impossible type assertion: s.(User)\n\tUser does not implement Saver (method Save has pointer receiver)",
+      "category": "error"
+    }
+  ],
+  "go-undecided-satisfaction": [
+    {
+      "file": "repo.go",
+      "line": 6,
+      "column": 9,
+      "code": "typecheck",
+      "message": "could not import example.com/vendor/shapes (could not import example.com/vendor/shapes (external package not available offline))",
+      "category": "error"
+    },
+    {
+      "file": "repo.go",
+      "line": 9,
+      "column": 8,
+      "code": "typecheck",
+      "message": "undefined: shapes",
+      "category": "error"
+    },
+    {
+      "file": "repo.go",
+      "line": 14,
+      "column": 24,
+      "code": "typecheck",
+      "message": "undefined: shapes",
+      "category": "error"
+    }
+  ]
+}

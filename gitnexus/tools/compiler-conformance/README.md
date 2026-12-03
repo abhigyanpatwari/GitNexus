@@ -117,3 +117,9 @@ To use the TypeScript producer with another analyzer, run the following from `gi
 node tools/compiler-conformance/typescript/compiler-report.mjs path/to/project CALLS > compiler.json
 node tools/compiler-conformance/compare.mjs compiler.json analyzer.json
 ```
+
+## Go fixtures
+
+After `npm run build`, run `node tools/compiler-conformance/go/check.mjs` (or `npm run test:conformance:go`) from `gitnexus/` with Go 1.23+ on `PATH` (or `GO=/path/to/go`). It runs the oracle unit and negative controls (`controls.test.mjs`), then compares every `go-*` project under `test/fixtures/compiler-conformance/` and `test/fixtures/lang-resolution/`. Pass one or more project directories to compare only those fixtures.
+
+See [the Go conformance guide](go/README.md) for report fields, offline stdlib loading, diagnostics pinning (`go/diagnostics.json`), and site overrides (`go/projects.json`).
