@@ -288,6 +288,39 @@ pub fn via_raw() -> &'static str { pick() }
   'src/visible.rs': `pub fn pick() -> &'static str { "visible::pick" }
 `,
 };
+const G10: Files = {
+  'Cargo.toml': `[package]
+name = "g10"
+version = "0.1.0"
+edition = "2021"
+`,
+  'build.rs': `mod buildutil;
+mod helper;
+use self::buildutil::*;
+fn main() {
+    let own = make();
+    let via_crate = helper::via_crate();
+    let via_super = helper::via_super();
+    println!("cargo:warning=build {} {} {}", own, via_crate, via_super);
+}
+`,
+  'buildutil.rs': `pub fn make() -> &'static str { "buildutil::make" }
+`,
+  'helper.rs': `pub fn via_crate() -> &'static str {
+    use crate::buildutil::*;
+    make()
+}
+pub fn via_super() -> &'static str {
+    use super::buildutil::*;
+    make()
+}
+`,
+  'src/decoy.rs': `pub fn make() -> &'static str { "decoy::make" }
+`,
+  'src/main.rs': `mod decoy;
+fn main() { println!("{}", decoy::make()); }
+`,
+};
 const G11: Files = {
   'Cargo.toml': `[workspace]
 members = ["liba", "app"]
@@ -466,6 +499,20 @@ describe.each(MODES)('Rust raw identifier in a visibility path (#4391) %s', (_la
     ['outside', 'src/type.rs:outside -> src/visible.rs:pick'],
   ])('%s binds what rustc binds', (source, row) => {
     expect(callsFrom(result(), source)).toEqual([row]);
+  });
+});
+
+// B7: build.rs is a crate root; its `mod x;` files sit beside it. rustc (the
+// build script's cargo:warning): "build buildutil::make" three times.
+describe.each(MODES)('Rust build script crate root (#4391) %s', (_label, withCargo) => {
+  const result = useFixture('rust-build-script', inMode(G10, withCargo));
+
+  it.each([
+    ['main', 'build.rs:main -> buildutil.rs:make'],
+    ['via_crate', 'helper.rs:via_crate -> buildutil.rs:make'],
+    ['via_super', 'helper.rs:via_super -> buildutil.rs:make'],
+  ])('%s calls the build script module', (source, row) => {
+    expect(callsFrom(result(), source).filter((r) => r.endsWith(':make'))).toEqual([row]);
   });
 });
 

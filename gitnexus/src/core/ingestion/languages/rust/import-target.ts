@@ -513,16 +513,19 @@ function cargoGlobTarget(
 }
 
 /**
- * Whether the file layout makes `file` a crate root. `lib.rs` and `main.rs`
- * are roots unless the parent module file declares them: `lib` and `main` are
- * ordinary module names, so `src/a/lib.rs` is the module `a::lib` when
- * `src/a.rs` or `src/a/mod.rs` says `mod lib;`. Without Cargo metadata a
- * `#[path]` module is not visible here; the Cargo-aware walk models it.
+ * Whether the file layout makes `file` a crate root. `lib.rs`, `main.rs` and,
+ * outside `src/`, a build script's `build.rs` are roots unless the parent module file declares
+ * them: `lib` and `main` are ordinary module names, so `src/a/lib.rs` is the
+ * module `a::lib` when `src/a.rs` or `src/a/mod.rs` says `mod lib;`. Without
+ * Cargo metadata a `#[path]` module is not visible here; the Cargo-aware walk
+ * models it.
  */
 function isLayoutCrateRoot(file: string, workspace: ImportWorkspace, files: ReadonlySet<string>) {
   const slash = file.lastIndexOf('/');
   const name = file.slice(slash + 1);
-  if (name !== 'lib.rs' && name !== 'main.rs') return false;
+  if (!LAYOUT_ROOT_NAMES.includes(name)) return false;
+  // A build script sits beside its manifest; `src/build.rs` is a module.
+  if (name === 'build.rs' && findSrcRoot(file) !== '') return false;
   if (slash === -1) return true;
   const dir = file.slice(0, slash);
   const parent = firstExisting([joinPath(dir, 'mod.rs'), `${dir}.rs`], files);
@@ -547,12 +550,23 @@ export function rustNearestLayoutCrateRoot(
   let dir = file.replaceAll('\\', '/');
   do {
     dir = dir.slice(0, Math.max(0, dir.lastIndexOf('/')));
-    const root = [joinPath(dir, 'lib.rs'), joinPath(dir, 'main.rs')].find(
-      (candidate) => files.has(candidate) && isLayoutCrateRoot(candidate, workspace, files),
-    );
+    const [root] = layoutRootsIn(dir, workspace, files);
     if (root !== undefined) return root;
   } while (dir !== '');
   return null;
+}
+
+const LAYOUT_ROOT_NAMES: readonly string[] = ['lib.rs', 'main.rs', 'build.rs'];
+
+/** The files of `dir` that the layout makes crate roots, in precedence order. */
+function layoutRootsIn(
+  dir: string,
+  workspace: ImportWorkspace,
+  files: ReadonlySet<string>,
+): readonly string[] {
+  return LAYOUT_ROOT_NAMES.map((name) => joinPath(dir, name)).filter(
+    (root) => files.has(root) && isLayoutCrateRoot(root, workspace, files),
+  );
 }
 
 /** Directory holding a file module's child modules (`a/b.rs` → `a/b`). */
@@ -586,9 +600,7 @@ function layoutParent(
     return null;
   }
   const dir = at.dir.slice(0, Math.max(0, at.dir.lastIndexOf('/')));
-  const roots = [joinPath(dir, 'lib.rs'), joinPath(dir, 'main.rs')].filter((root) =>
-    isLayoutCrateRoot(root, workspace, files),
-  );
+  const roots = layoutRootsIn(dir, workspace, files);
   const candidates = [joinPath(dir, 'mod.rs'), ...roots, ...(dir === '' ? [] : [`${dir}.rs`])];
   return { file: firstExisting(candidates, files), dir };
 }
@@ -620,10 +632,14 @@ function fileLayoutGlobTarget(
   const from = fromFile.replaceAll('\\', '/');
   const srcRoot = findSrcRoot(from);
   const crateRoot = [joinPath(srcRoot, 'lib.rs'), joinPath(srcRoot, 'main.rs')];
+  const outsideSrc =
+    srcRoot === '' ? rustNearestLayoutCrateRoot(from, context, allFilePaths) : null;
   const start: LayoutModule =
-    head === 'crate'
-      ? { file: firstExisting(crateRoot, allFilePaths), dir: srcRoot }
-      : layoutModuleOf(from, workspace, allFilePaths);
+    head !== 'crate'
+      ? layoutModuleOf(from, workspace, allFilePaths)
+      : outsideSrc !== null
+        ? layoutModuleOf(outsideSrc, workspace, allFilePaths)
+        : { file: firstExisting(crateRoot, allFilePaths), dir: srcRoot };
   const inline =
     head === 'crate' ? '' : workspace.moduleOf(imported.declaredAtScope ?? parsed.moduleScope);
   const path = head === 'super' ? segments : segments.slice(1);
