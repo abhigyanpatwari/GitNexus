@@ -485,6 +485,28 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
   });
 
   it.each([
+    ['public final class Derived: Base {}', [['Derived', 'Base']]],
+    ['open class G: Mod.Base<Int>, P {}', [['G', 'Base', 'P']]],
+    [
+      'public struct Celsius: ExpressibleByIntegerLiteral {}',
+      [['Celsius', 'ExpressibleByIntegerLiteral']],
+    ],
+    [
+      'public protocol Temp: ExpressibleByIntegerLiteral {}',
+      [['Temp', 'ExpressibleByIntegerLiteral']],
+    ],
+    ['extension Celsius: Equatable {}', [['Celsius', 'Equatable']]],
+    // An enum's raw type is no supertype.
+    ['public enum Size: Int, Codable { case small }', [['Size', 'Codable']]],
+    ['public struct Plain {}', undefined],
+  ])('lists the inherited names of `%s`', (source, supers) => {
+    emitSwiftScopeCaptures(source, 'Mod/Types.swift');
+    expect(collectSwiftCaptureSideChannel('Mod/Types.swift')?.nameFacts.declares?.supers).toEqual(
+      supers,
+    );
+  });
+
+  it.each([
     ['public func == <T: Shape>(lhs: T, rhs: T) -> Bool { true }', ['==']],
     ['public func + (lhs: some Shape, rhs: any Shape) -> Int { 0 }', ['+']],
     [

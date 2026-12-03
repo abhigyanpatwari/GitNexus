@@ -359,6 +359,23 @@ export const OPERATORS_FIXTURE: Record<string, string> = {
   'App/UpperFnOp.swift': 'import Mem\n\nfunc use() {\n    _ = Pair() + Pair()\n}\n',
   'App/InferredLocalOp.swift':
     'import Mem\n\nfunc use() {\n    let v = Factory().make()\n    _ = v + v\n}\n',
+  // Conversions swiftc applies to an operand of a told type: a subclass value
+  // to its superclass (`a + b` picks `+ (Base, Base)`), and integer literals
+  // to a module type conforming to `ExpressibleByIntegerLiteral` (`record`
+  // takes a `Celsius`, so `1 + 2` picks `Celsius.+`). Controls: a subclass
+  // without the token, and string literals.
+  'Sub/Base.swift':
+    'open class Base {\n    public init() {}\n}\n\npublic final class Derived: Base {}\n',
+  'Sub/BasePlus.swift': 'public func + (lhs: Base, rhs: Base) -> Base { lhs }\n',
+  'App/SubclassOp.swift':
+    'import Sub\n\nfunc use(_ a: Derived, _ b: Derived) {\n    _ = a + b\n}\n',
+  'App/SubclassNoOp.swift': 'import Sub\n\nfunc use(_ a: Derived) -> Derived {\n    a\n}\n',
+  'Lit/Celsius.swift':
+    'public struct Celsius: ExpressibleByIntegerLiteral {\n    public var degrees: Int\n    public init(integerLiteral value: Int) { degrees = value }\n}\n\npublic func record(_ c: Celsius) {}\n',
+  'Lit/CelsiusPlus.swift':
+    'extension Celsius {\n    public static func + (lhs: Celsius, rhs: Celsius) -> Celsius { lhs }\n}\n',
+  'App/LiteralTypedOp.swift': 'import Lit\n\nfunc use() {\n    record(1 + 2)\n}\n',
+  'App/StringLiteralOp.swift': 'import Lit\n\nfunc use() -> String {\n    "a" + "b"\n}\n',
 };
 
 /** One declaration per target file, next to an unrelated `struct Keep_k`, and an

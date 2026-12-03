@@ -56,7 +56,12 @@
  *     - `results`: the declared types of top-level functions (the result)
  *       and variables (the annotation, or the type a value is constructed
  *       from), so an importer that reaches the name also has operands of
- *       those types.
+ *       those types;
+ *     - `supers`: the names the inheritance clause of a top-level type,
+ *       protocol or extension lists (an enum's standard raw type aside), so
+ *       an operand of the type is also one of its supertypes and protocols,
+ *       and a literal is an operand of a type conforming to its
+ *       `ExpressibleBy…Literal` protocol.
  *   Instance members of a type body are not listed: they are reached through
  *   the type, whose name is in `top`. `private` and `fileprivate`
  *   declarations are not listed: no other file can name them.
@@ -130,6 +135,9 @@ export interface SwiftDeclaredNames {
   readonly types?: readonly string[];
   /** Top-level functions and variables: the name, then its declared types. */
   readonly results?: readonly (readonly string[])[];
+  /** Top-level types, protocols and extended types: the name, then the
+   *  names its inheritance clauses list. */
+  readonly supers?: readonly (readonly string[])[];
   readonly ext?: readonly string[];
   readonly statics?: readonly string[];
   readonly extTypes?: readonly string[];
@@ -167,7 +175,7 @@ export type SwiftUnknownDeclarations =
 
 /** The version of the recorded name facts; facts of another version are
  *  not read. */
-export const SWIFT_NAME_FACTS_VERSION = 13;
+export const SWIFT_NAME_FACTS_VERSION = 14;
 
 export interface SwiftCaptureSideChannel {
   readonly kind: 'swift';
@@ -194,6 +202,7 @@ export interface SwiftNameFacts {
     readonly retypeOps: ReadonlySet<string>;
     readonly types: ReadonlySet<string>;
     readonly results: ReadonlyMap<string, ReadonlySet<string>>;
+    readonly supers: ReadonlyMap<string, ReadonlySet<string>>;
     readonly ext: ReadonlySet<string>;
     readonly statics: ReadonlySet<string>;
     readonly extTypes: ReadonlySet<string>;
@@ -747,6 +756,9 @@ interface DeclCollector {
   readonly concreteTypes: ReadonlySet<string>;
   /** Top-level functions and variables, by name: their declared types. */
   readonly results: Map<string, Set<string>>;
+  /** Top-level types, protocols and extended types, by name: the names
+   *  their inheritance clauses list. */
+  readonly supers: Map<string, Set<string>>;
   readonly ext: Set<string>;
   readonly statics: Set<string>;
   readonly extTypes: Set<string>;
@@ -894,6 +906,7 @@ function collectExtension(decl: SyntaxNode, facts: DeclCollector): void {
     operands: extensionSelfOperands(decl, typeName, wrapper),
     isProtocol: extendsProtocol(facts, typeName, wrapper),
   };
+  recordSupers(decl, facts, typeName);
   let reachedThroughType = decl.namedChildren.some(
     (child) => child?.type === 'inheritance_specifier',
   );
@@ -1194,6 +1207,7 @@ const emptyCollector = (topLevel?: TopLevelTypes): DeclCollector => ({
   types: new Set(),
   ...(topLevel ?? standardTopLevel()),
   results: new Map(),
+  supers: new Map(),
   ext: new Set(),
   statics: new Set(),
   extTypes: new Set(),
@@ -1438,6 +1452,7 @@ function collectVisibleTopLevel(decl: SyntaxNode, facts: DeclCollector): void {
       const owner = identifierText(name.text);
       facts.top.add(owner);
       facts.types.add(owner);
+      recordSupers(decl, facts, owner);
       collectTypeBody(decl.childForFieldName('body'), facts, owner);
       break;
     }
@@ -1475,8 +1490,33 @@ function collectTopLevelProtocolOrAlias(decl: SyntaxNode, facts: DeclCollector):
   if (decl.type === 'typealias_declaration') recordAlias(decl, facts);
   const body = decl.childForFieldName('body');
   if (body !== null) assertParsed(body);
-  if (decl.type === 'protocol_declaration' && name?.type === 'type_identifier')
+  if (decl.type === 'protocol_declaration' && name?.type === 'type_identifier') {
+    recordSupers(decl, facts, identifierText(name.text));
     protocolAliases(decl, facts, identifierText(name.text));
+  }
+}
+
+/** Record the names `decl`'s inheritance clauses list for `type`: the
+ *  trailing identifier of each (`Mod.Base<Int>` is `Base`), without an
+ *  enum's standard raw type (`enum Size: Int` is no `Int`). */
+function recordSupers(decl: SyntaxNode, facts: DeclCollector, type: string): void {
+  const isEnum = declarationKind(decl) === 'enum';
+  for (const clause of decl.namedChildren) {
+    if (clause?.type !== 'inheritance_specifier') continue;
+    const names = clause.namedChildren[0]?.namedChildren.filter(
+      (child) => child?.type === 'type_identifier',
+    );
+    const name = names?.at(-1);
+    if (name === undefined || name === null) continue;
+    const text = identifierText(name.text);
+    if (isEnum && STANDARD_TYPES.has(text)) continue;
+    let known = facts.supers.get(type);
+    if (known === undefined) {
+      known = new Set();
+      facts.supers.set(type, known);
+    }
+    known.add(text);
+  }
 }
 
 /** A top-level function: a name (with its result type), a custom operator,
@@ -1542,6 +1582,7 @@ function recordedDeclarations(facts: DeclCollector): SwiftDeclaredNames {
     ...(facts.top.size ? { top: sorted(facts.top) } : {}),
     ...(facts.ops.size ? { ops: sorted(facts.ops) } : {}),
     ...(facts.results.size ? { results: sortedRows(facts.results) } : {}),
+    ...(facts.supers.size ? { supers: sortedRows(facts.supers) } : {}),
     ...(facts.stdOps.size ? { stdOps: sortedRows(facts.stdOps) } : {}),
     ...(facts.anyOps.size ? { anyOps: sorted(facts.anyOps) } : {}),
     ...(facts.retypeOps.size ? { retypeOps: sorted(facts.retypeOps) } : {}),
@@ -2325,6 +2366,7 @@ const isDeclaredNames = (declares: Partial<SwiftDeclaredNames>): boolean =>
   isNameList(declares.top) &&
   isNameList(declares.ops) &&
   isRowList(declares.results) &&
+  isRowList(declares.supers) &&
   isRowList(declares.stdOps) &&
   isNameList(declares.anyOps) &&
   isNameList(declares.retypeOps) &&
@@ -2359,6 +2401,7 @@ const declaredSets = (declares: SwiftDeclaredNames): NonNullable<SwiftNameFacts[
   retypeOps: nameSet(declares.retypeOps),
   types: nameSet(declares.types),
   results: rowMap(declares.results),
+  supers: rowMap(declares.supers),
   ext: nameSet(declares.ext),
   statics: nameSet(declares.statics),
   extTypes: nameSet(declares.extTypes),

@@ -430,10 +430,27 @@ describe.skipIf(!swiftAvailable)('Swift import X: uses only through a standard o
       ['Mem/MakeVec2.swift', 'Mem/Vec2.swift'],
       ['Mem/Vec2.swift'],
     ],
+    [
+      'an overload on a superclass, on values of a subclass',
+      'SubclassOp',
+      ['Sub/Base.swift', 'Sub/BasePlus.swift'],
+      ['Sub/BasePlus.swift'],
+    ],
+    [
+      'an overload on a type conforming to `ExpressibleByIntegerLiteral`, on integer literals',
+      'LiteralTypedOp',
+      ['Lit/Celsius.swift', 'Lit/CelsiusPlus.swift'],
+      ['Lit/CelsiusPlus.swift'],
+    ],
   ])('keeps the file of %s', (_shape, importer, kept, onlyThroughOperator) => {
     const file = `App/${importer}.swift`;
     expect(importTargets(result()).get(file)).toEqual(kept);
     expect(resolvedInto(file).filter((target) => onlyThroughOperator.includes(target))).toEqual([]);
+  });
+
+  it('keeps no superclass overload without its token, and no integer-literal overload for string literals', () => {
+    expect(importTargets(result()).get('App/SubclassNoOp.swift')).toEqual(['Sub/Base.swift']);
+    expect(importTargets(result()).get('App/StringLiteralOp.swift')).toBeUndefined();
   });
 
   it('keeps no overload on `Foo.Array` for an importer that adds standard arrays', () => {

@@ -19,6 +19,11 @@
  *     type of a literal it writes, or the declared type of a top-level
  *     function or variable it reaches (`makeVec() + makeVec()`), followed
  *     through aliases (`-> Ints` with `typealias Ints = [Int]`). An operand
+ *     of a type is also one of the supertypes and protocols its inheritance
+ *     clauses list, through chains of them (`a + b`, `a, b: Sub`, keeps
+ *     `+ (Base, Base)`), and a literal is also an operand of each module type
+ *     conforming to its `ExpressibleBy…Literal` protocol (`record(1 + 2)`
+ *     keeps `Celsius.+`). An operand
  *     `M?`, `[M]`, `Set<M>` or `[K: M]` is an `M` (or `K`) operand, since
  *     every importer has optionals and arrays. An overload in an extension
  *     of a wrapper on `Self`, or over a wrapper of generic types only, is an
@@ -110,11 +115,11 @@
  *   - a protocol-extension default the importer never names, taken through a
  *     conformance (IMPLEMENTS to the protocol remains);
  *   - an implicit `.init(...)` of an inferred type;
- *   - an overload of a standard operator on a supertype of an operand whose
- *     type the facts tell (`a + b`, `a, b: Sub`, an overload
- *     `+ (Base, Base)`), or on a module type the importer has only through a
- *     literal of it (a type conforming to an `ExpressibleBy…Literal`
- *     protocol that the importer never names);
+ *   - an overload of a standard operator reached through a conversion the
+ *     candidate files do not state: a supertype or protocol of a type that
+ *     the importer's own module, or a type nested in a type body, inherits
+ *     (`class Mine: Base` beside the importer, `a + b` with `a, b: Mine`),
+ *     or a literal-protocol chain that runs through another import's files;
  *   - an extension subscript without a label, used through a value whose type
  *     the importer never writes;
  *   - names the compiler synthesizes or calls on the importer's behalf: `$x`
@@ -171,6 +176,11 @@ interface ListIndex {
   readonly types: Set<string>;
   /** Declared types of top-level functions and variables, by name. */
   readonly results: Map<string, ReadonlySet<string>[]>;
+  /** The names a type's (or protocol's) inheritance clauses list, by type. */
+  readonly supers: Map<string, Set<string>>;
+  /** The types conforming to a literal protocol, through chains of
+   *  inheritance clauses, by the standard type of that literal. */
+  readonly literalTypes: Map<string, Set<string>>;
   /** The aliases of the list's files, by alias name. */
   readonly aliases: ReadonlyMap<string, readonly IndexedAlias[]>;
 }
@@ -209,6 +219,8 @@ function indexList(
     retypes: new Set<string>(),
     types: new Set<string>(),
     results: new Map<string, ReadonlySet<string>[]>(),
+    supers: new Map<string, Set<string>>(),
+    literalTypes: new Map<string, Set<string>>(),
     aliases: new Map<string, IndexedAlias[]>(),
   };
   for (const file of new Set(list)) {
@@ -218,7 +230,48 @@ function indexList(
     if (declares === undefined) index.unknown.push(file);
     else indexDeclarations(index, declares, file);
   }
+  for (const type of index.supers.keys())
+    for (const name of supertypesOf([type], [index]))
+      addTo(index.literalTypes, LITERAL_PROTOCOLS.get(name), type);
   return index;
+}
+
+/** Literal protocols, by the standard type their literals have
+ *  (`uses.literals`). */
+const LITERAL_PROTOCOLS: ReadonlyMap<string, string> = new Map([
+  ['ExpressibleByIntegerLiteral', 'Int'],
+  ['ExpressibleByFloatLiteral', 'Double'],
+  ['ExpressibleByBooleanLiteral', 'Bool'],
+  ['ExpressibleByStringLiteral', 'String'],
+  ['ExpressibleByStringInterpolation', 'String'],
+  ['ExpressibleByExtendedGraphemeClusterLiteral', 'String'],
+  ['ExpressibleByUnicodeScalarLiteral', 'String'],
+  ['ExpressibleByArrayLiteral', 'Array'],
+  ['ExpressibleByDictionaryLiteral', 'Dictionary'],
+  ['ExpressibleByNilLiteral', 'Optional'],
+]);
+
+/** Add `value` to the set `map` holds for `key`, when there is a key. */
+function addTo(map: Map<string, Set<string>>, key: string | undefined, value: string): void {
+  if (key === undefined) return;
+  const values = map.get(key);
+  if (values === undefined) map.set(key, new Set([value]));
+  else values.add(value);
+}
+
+/** Every name the inheritance clauses of `types` list in `lists`, through
+ *  chains of them, without `types` themselves. */
+function supertypesOf(types: Iterable<string>, lists: readonly ListIndex[]): Set<string> {
+  const found = new Set<string>();
+  const pending = [...types];
+  for (let name = pending.pop(); name !== undefined; name = pending.pop())
+    for (const index of lists)
+      for (const sup of index.supers.get(name) ?? [])
+        if (!found.has(sup)) {
+          found.add(sup);
+          pending.push(sup);
+        }
+  return found;
 }
 
 /** Index what one file of known declarations declares. */
@@ -233,6 +286,8 @@ function indexDeclarations(
   addAll(index.byImplicit, declares.statics, file);
   addAll(index.byOp, declares.ops, file);
   for (const [name, types] of declares.results) pushTo(index.results, name, types);
+  for (const [type, names] of declares.supers)
+    for (const name of names) addTo(index.supers, type, name);
   addAll(index.anyOperand, declares.anyOps, file);
   addAll(index.byToken, declares.anyOps, file);
   for (const token of declares.retypeOps) index.retypes.add(token);
@@ -402,6 +457,12 @@ function keepOverloads(
   for (const name of reached)
     for (const index of lists) addResultTypes(index.results.get(name), operands);
   followOperandAliases(lists, operands, reached, kept);
+  // The conversions swiftc applies to an operand: a literal to a conforming
+  // module type, and a value to its supertypes and protocols.
+  for (const index of lists)
+    for (const literal of uses.literals)
+      for (const type of index.literalTypes.get(literal) ?? []) operands.add(type);
+  for (const type of supertypesOf([...reached, ...operands], lists)) operands.add(type);
   for (const index of lists) {
     keepOverloadsOn(index, reached, uses.ops, kept);
     keepOverloadsOn(index, operands, uses.ops, kept);
