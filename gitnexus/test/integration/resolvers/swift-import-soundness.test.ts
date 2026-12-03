@@ -106,19 +106,7 @@ const FIXTURES: readonly { readonly name: string; readonly files: () => Record<s
 
 /** Pairs the narrowing drops on purpose (`on-demand-imports.ts`), as
  *  `fixture|importer|target`. */
-const DOCUMENTED_DROPS: ReadonlyMap<string, string> = new Map([
-  [
-    'fanout: documented drops|App/Inferred.swift|Drop/Runner.swift',
-    'type-body member reached through a value of inferred type',
-  ],
-  ...['InheritedLocal', 'InheritedParam', 'InheritedInside'].map(
-    (importer) =>
-      [
-        `fanout: documented drops|App/${importer}.swift|Drop/Base.swift`,
-        'superclass member reached through a subclass; CALLS remains',
-      ] as const,
-  ),
-]);
+const DOCUMENTED_DROPS: ReadonlyMap<string, string> = new Map();
 
 interface Analysis {
   readonly kept: ReadonlySet<string>;

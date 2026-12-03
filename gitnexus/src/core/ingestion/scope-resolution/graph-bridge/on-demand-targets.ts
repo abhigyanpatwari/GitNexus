@@ -18,7 +18,8 @@
  * released both.
  */
 
-import type { ImportEdge, ParsedFile } from 'gitnexus-shared';
+import type { ImportEdge, ParsedFile, RelationshipType } from 'gitnexus-shared';
+import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 
 /** The candidate files of `parsed`'s imports whose edge kind is in `kinds`.
@@ -61,4 +62,38 @@ export function onDemandTargetLists(
   }
   if (own.length > 0) lists.push(own);
   return lists;
+}
+
+/** Edges that record a reference resolved into another file. */
+const RESOLVED_REFERENCES: readonly RelationshipType[] = [
+  'CALLS',
+  'ACCESSES',
+  'EXTENDS',
+  'IMPLEMENTS',
+];
+const NO_FILES: ReadonlySet<string> = new Set();
+
+/** `resolvedFilesOf` for `ScopeResolver.onDemandImportTargets`: the files the
+ *  resolved references of a file land in (its CALLS, ACCESSES, EXTENDS and
+ *  IMPLEMENTS edges in `graph`). Read once, on the first call, after the run
+ *  has emitted its references; a provider that never asks pays nothing. */
+export function resolvedFilesReader(
+  graph: KnowledgeGraph,
+): (filePath: string) => ReadonlySet<string> {
+  let byFile: Map<string, Set<string>> | undefined;
+  return (filePath) => {
+    if (byFile === undefined) {
+      byFile = new Map();
+      for (const type of RESOLVED_REFERENCES)
+        for (const rel of graph.iterRelationshipsByType(type)) {
+          const from = graph.getNode(rel.sourceId)?.properties.filePath;
+          const to = graph.getNode(rel.targetId)?.properties.filePath;
+          if (!from || !to || from === to) continue;
+          const files = byFile.get(from);
+          if (files === undefined) byFile.set(from, new Set([to]));
+          else files.add(to);
+        }
+    }
+    return byFile.get(filePath) ?? NO_FILES;
+  };
 }

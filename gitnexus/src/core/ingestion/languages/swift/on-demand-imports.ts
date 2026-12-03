@@ -71,11 +71,15 @@
  *     files of the aliased type. An alias in a type body, a protocol body or
  *     an extension counts once the importer also reaches that type (the
  *     extended type, for an extension); an alias in a file whose
- *     declarations are unknown counts by its name alone.
+ *     declarations are unknown counts by its name alone;
+ *   - any file the importer's resolved references land in (`resolvedFilesOf`:
+ *     its CALLS, ACCESSES, EXTENDS and IMPLEMENTS edges), such as a member
+ *     reached through a value of a type it never spells (`h.runner.state`,
+ *     `let t = make(); t.run()`) or an inherited member (`s.configure()`).
  * The answer for a pair depends on the importer, the target, the alias files
- * the importer reaches, and the files of the top-level functions and
- * variables whose declared types it reaches; it keeps all of those, and
- * nothing else decides. A target without
+ * the importer reaches, the files of the top-level functions and variables
+ * whose declared types it reaches, and the files its resolved references
+ * land in; it keeps all of those, and nothing else decides. A target without
  * facts, or whose declarations the facts do not fully model (a parse error
  * that can hide declarations, an unknown declaration form, a failure while
  * gathering), is kept for every importer. Finalized imports, and so name
@@ -105,13 +109,11 @@
  *     that overloads it. A file overloading a common token (`==`, `+`) in a
  *     widely imported module is then kept by most of its importers: the
  *     price of keeping candidates for operands the facts cannot type.
- * Known drops (the edge is dropped while resolution still sees the file); a
- * CALLS or ACCESSES edge into the file remains only where noted:
- *   - a type-body instance member reached through a value of an inferred type
- *     (`let t = make(); t.run()`; CALLS/ACCESSES remain);
- *   - a superclass member reached through a subclass (`Sub().configure()`;
- *     CALLS/ACCESSES into the superclass file often remain, with no IMPORTS
- *     pair);
+ * Known drops (the edge is dropped while resolution still sees the file),
+ * each where resolution records no CALLS or ACCESSES into the file either:
+ *   - a type-body instance member reached through a value whose type neither
+ *     the importer spells nor resolution tells (`Sub().configure()`, chained,
+ *     reaches the superclass member);
  *   - a protocol-extension default the importer never names, taken through a
  *     conformance (IMPLEMENTS to the protocol remains);
  *   - an implicit `.init(...)` of an inferred type;
@@ -362,6 +364,7 @@ export function swiftOnDemandImportTargets(
   parsed: ParsedFile,
   indexes: ScopeResolutionIndexes,
   parsedFileOf: (filePath: string) => ParsedFile | undefined,
+  resolvedFilesOf?: (filePath: string) => ReadonlySet<string>,
 ): ReadonlySet<string> | undefined {
   const uses = readSwiftNameFacts(parsed)?.uses;
   if (uses === undefined) return undefined;
@@ -383,6 +386,9 @@ export function swiftOnDemandImportTargets(
   }
   const reached = reachNames(lists, uses.ids, kept);
   keepOverloads(lists, uses, reached, kept);
+  // A file resolution reached (a member through a value of a type the
+  // importer never spells, an inherited member) is kept by that evidence.
+  for (const file of resolvedFilesOf?.(parsed.filePath) ?? []) kept.add(file);
   // An importer answered from its module's shared index never targets itself.
   kept.delete(parsed.filePath);
   return kept;

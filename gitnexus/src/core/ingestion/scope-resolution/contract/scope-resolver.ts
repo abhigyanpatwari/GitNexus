@@ -448,6 +448,11 @@ export interface ScopeResolver {
     parsed: ParsedFile,
     indexes: ScopeResolutionIndexes,
     parsedFileOf: (filePath: string) => ParsedFile | undefined,
+    /** The files the resolved references (CALLS, ACCESSES, EXTENDS,
+     *  IMPLEMENTS) of a file land in: a provider that selects by its own
+     *  facts can keep these too, so a reference resolution proves is never
+     *  left without its import edge. */
+    resolvedFilesOf?: (filePath: string) => ReadonlySet<string>,
   ) => ReadonlySet<string> | undefined;
 
   /** Finalized import-edge kinds whose persisted File→File edges

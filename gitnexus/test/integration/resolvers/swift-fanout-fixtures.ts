@@ -156,6 +156,12 @@ export const DROPS_FIXTURE: Record<string, string> = {
   'Drop/Runner.swift':
     'public struct Runner {\n    public init() {}\n    public func run() {}\n    public var state = 0\n}\n',
   'Drop/Make.swift': 'public func makeRunner() -> Runner { Runner() }\n',
+  // A member reached through a member chain, on a type the importer never
+  // spells (swiftc references `Holder.runner` and `Runner.state`).
+  'Drop/Holder.swift':
+    'public struct Holder {\n    public var runner = Runner()\n    public init() {}\n}\n',
+  'App/MemberChain.swift':
+    'import Drop\n\nfunc use(_ h: Holder) -> Int {\n    let n = h.runner.state\n    return n + n\n}\n',
   'Drop/Label.swift': 'public func label() -> String { "" }\n',
   'Drop/StringIndex.swift':
     'extension String {\n    public subscript(i: Int) -> Character { first! }\n}\n',

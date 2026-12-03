@@ -114,6 +114,7 @@ import {
   type CalleeIdAccumulator,
 } from '../graph-bridge/callee-id-sink.js';
 import { emitImportEdges } from '../graph-bridge/imports-to-edges.js';
+import { resolvedFilesReader } from '../graph-bridge/on-demand-targets.js';
 import {
   callableFlowSiteKey,
   collectDeferredIndirectCollection,
@@ -2226,13 +2227,19 @@ export function runScopeResolution(
     provider.onDemandImportEdgeKinds === undefined
       ? undefined
       : new Set(provider.onDemandImportEdgeKinds);
+  const resolvedFilesOf = resolvedFilesReader(graph);
   const onDemandTargetsOf =
     onDemandImportTargets === undefined || importSources === undefined
       ? undefined
       : (sourceFile: string) => {
           const parsed = importSources.get(sourceFile);
           if (parsed === undefined) return undefined;
-          return onDemandImportTargets(parsed, indexes, (file) => importSources.get(file));
+          return onDemandImportTargets(
+            parsed,
+            indexes,
+            (file) => importSources.get(file),
+            resolvedFilesOf,
+          );
         };
   const importsEmitted = callableFlowOnly
     ? 0

@@ -483,8 +483,11 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
       .map((e) => `${e.target}@${e.targetFilePath}`)
       .sort(compareCodeUnits);
 
-  it('drops a type-body member reached through a value of inferred type; CALLS and ACCESSES remain', () => {
-    expect(importTargets(result()).get('App/Inferred.swift')).toEqual(['Drop/Make.swift']);
+  it('keeps a type-body member reached through a value of inferred type, through its CALLS and ACCESSES', () => {
+    expect(importTargets(result()).get('App/Inferred.swift')).toEqual([
+      'Drop/Make.swift',
+      'Drop/Runner.swift',
+    ]);
     expect(edges('CALLS', 'App/Inferred.swift')).toEqual([
       'makeRunner@Drop/Make.swift',
       'run@Drop/Runner.swift',
@@ -492,15 +495,26 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
     expect(edges('ACCESSES', 'App/Inferred.swift')).toEqual(['state@Drop/Runner.swift']);
   });
 
-  it('drops a superclass member reached through a subclass; a CALLS into the superclass file can remain', () => {
+  it('keeps a type-body member reached through a member chain on a type the importer never spells', () => {
+    expect(importTargets(result()).get('App/MemberChain.swift')).toEqual([
+      'Drop/Holder.swift',
+      'Drop/Runner.swift',
+    ]);
+    expect(edges('ACCESSES', 'App/MemberChain.swift')).toEqual([
+      'runner@Drop/Holder.swift',
+      'state@Drop/Runner.swift',
+    ]);
+  });
+
+  it('keeps a superclass member reached through a subclass where CALLS reaches it; drops it chained', () => {
     // Chained, nothing records the superclass file.
     expect(importTargets(result()).get('App/Inherited.swift')).toEqual(['Drop/Sub.swift']);
     expect(edges('CALLS', 'App/Inherited.swift')).toEqual(['Sub@Drop/Sub.swift']);
     // Through a local, a parameter or inside a subclass, CALLS reaches the
-    // superclass member with no IMPORTS pair.
+    // superclass member, and the superclass file is kept.
     for (const importer of ['InheritedLocal', 'InheritedParam', 'InheritedInside']) {
       const file = `App/${importer}.swift`;
-      expect(importTargets(result()).get(file)).toEqual(['Drop/Sub.swift']);
+      expect(importTargets(result()).get(file)).toEqual(['Drop/Base.swift', 'Drop/Sub.swift']);
       expect(edges('CALLS', file)).toContain('configure@Drop/Base.swift');
     }
   });
