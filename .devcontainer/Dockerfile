@@ -27,8 +27,10 @@ FROM mcr.microsoft.com/devcontainers/typescript-node@sha256:e17cfac65d32af8e488f
 
 SHELL ["/bin/bash", "-o", "pipefail", "-c"]
 
-# Bun's release version is pinned. The four official installer scripts are
-# pinned by SHA-256 below.
+# Bun's release version is pinned, and its release artifact is verified by
+# SHA-256 below. Claude Code, Codex and Cursor are not installed here: they
+# change with every vendor release, so post-create.sh installs them at container
+# start (agent-clis.cjs). The image build never depends on those vendors.
 ARG BUN_VERSION
 ARG TZ=UTC
 ARG USERNAME=node
@@ -72,10 +74,11 @@ RUN --mount=type=cache,target=/root/.npm \
 
 COPY bootstrap-native.cjs /usr/local/share/gitnexus-devcontainer/bootstrap-native.cjs
 
-# Create and chown the named-volume mount points (~/.npm, ~/.local,
-# /commandhistory) up front. That way an empty volume inherits `node:node`
-# ownership the first time it is mounted. post-create.sh handles ownership on
-# the CLI config volumes (~/.claude, ~/.codex, ~/.cursor), including reused ones.
+# Create and chown the named-volume mount points (~/.npm, /commandhistory) and
+# ~/.local up front. That way an empty volume inherits `node:node` ownership the
+# first time it is mounted, and the CLI installers can write their launchers to
+# ~/.local/bin at container start. post-create.sh handles ownership on the CLI
+# config volumes (~/.claude, ~/.codex, ~/.cursor), including reused ones.
 RUN mkdir -p \
         /home/${USERNAME}/.npm \
         /home/${USERNAME}/.local/bin \
@@ -87,38 +90,30 @@ RUN mkdir -p \
 
 USER ${USERNAME}
 
-# Native CLI installers use this directory for their launchers.
+# The CLI installers run at container start and put their launchers here.
 ENV PATH=/home/${USERNAME}/.local/bin:${BUN_INSTALL}/bin:${PATH}
 
-# Verify the official installers before executing them. Claude Code, Codex,
-# and Cursor select the current native release. Bun receives its release tag.
-# Keep the standalone Codex package seed outside ~/.codex so post-create.sh
-# can restore it when the runtime config volume hides the image's package.
+# Install Bun from its release artifact for BUN_VERSION, not from the bun.sh
+# installer script, whose contents change independently of the release. The
+# SHA-256 values are the glibc builds' entries in that release's published
+# SHASUMS256.txt (https://github.com/oven-sh/bun/releases/download/bun-v<version>/SHASUMS256.txt).
+# When BUN_VERSION changes, replace both values from the new release's file.
 RUN --mount=type=secret,id=NODE_EXTRA_CA_CERTS,uid=1000 \
     source /usr/local/share/gitnexus-devcontainer/build-ca.sh \
-    && installer_dir=$(mktemp -d) \
-    && cd "$installer_dir" \
-    && curl --proto '=https' --proto-redir '=https' --fail-early -fsSL --retry 3 --max-time 120 \
-        https://claude.ai/install.sh -o claude.sh \
-        https://chatgpt.com/codex/install.sh -o codex.sh \
-        https://cursor.com/install -o cursor.sh \
-        https://bun.sh/install -o bun.sh \
-    && printf '%s\n' \
-        '2c5506d110560bf618bbe88f678f2c2a0047c86a9c6585fc84976120b1de0b44  claude.sh' \
-        'a1b306ce2341477eb7d1394055936020e2e1e2889ef02381b2265b57b37b991d  codex.sh' \
-        'a9a6a6c3fee47aed2375626c6eee43e8545007dc5eea3c6a2d05e30ab39e79e7  cursor.sh' \
-        '04882bf41679d49d9af108657a1e5515bf04fdf2940d12c0d0b1e5d79dc53be8  bun.sh' \
-        | sha256sum --check --strict \
-    && bash ./claude.sh \
-    && "/home/${USERNAME}/.local/bin/claude" --version \
-    && CODEX_NON_INTERACTIVE=1 sh ./codex.sh \
-    && "/home/${USERNAME}/.local/bin/codex" --version \
-    && mkdir -p "/home/${USERNAME}/.local/share" \
-    && mv "/home/${USERNAME}/.codex/packages/standalone" "/home/${USERNAME}/.local/share/codex-standalone" \
-    && bash ./cursor.sh \
-    && "/home/${USERNAME}/.local/bin/cursor-agent" --version \
-    && bash ./bun.sh "bun-v${BUN_VERSION}" \
-    && [[ -x "${BUN_INSTALL}/bin/bun" ]] \
-    && rm claude.sh codex.sh cursor.sh bun.sh \
+    && case "$(dpkg --print-architecture)" in \
+        amd64) bun_target=linux-x64; bun_sha256=951ee2aee855f08595aeec6225226a298d3fea83a3dcd6465c09cbccdf7e848f ;; \
+        arm64) bun_target=linux-aarch64; bun_sha256=a27ffb63a8310375836e0d6f668ae17fa8d8d18b88c37c821c65331973a19a3b ;; \
+        *) echo "unsupported architecture for Bun: $(dpkg --print-architecture)" >&2; exit 1 ;; \
+    esac \
+    && bun_dir=$(mktemp -d) \
+    && cd "$bun_dir" \
+    && curl --proto '=https' --proto-redir '=https' -fsSL --retry 3 --max-time 120 \
+        "https://github.com/oven-sh/bun/releases/download/bun-v${BUN_VERSION}/bun-${bun_target}.zip" -o bun.zip \
+    && echo "${bun_sha256}  bun.zip" | sha256sum --check --strict \
+    && unzip -q bun.zip \
+    && mkdir -p "${BUN_INSTALL}/bin" \
+    && install -m 755 "bun-${bun_target}/bun" "${BUN_INSTALL}/bin/bun" \
+    && ln -sf bun "${BUN_INSTALL}/bin/bunx" \
+    && [[ "$("${BUN_INSTALL}/bin/bun" --version)" == "${BUN_VERSION}" ]] \
     && cd / \
-    && rmdir "$installer_dir"
+    && rm -rf "$bun_dir"

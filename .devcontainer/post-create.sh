@@ -3,7 +3,7 @@
 # created. devcontainer.json wires it up via `postCreateCommand`. Workspace
 # dependencies are installed elsewhere, in install-deps.sh (`updateContentCommand`).
 # That script runs BEFORE this one — that is the order the devcontainer spec
-# defines. This script prepares AI CLI binaries and seeds configuration from
+# defines. This script installs the AI CLI binaries and seeds configuration from
 # the read-only Linux snapshot at /host into writable container volumes.
 
 set -euo pipefail
@@ -70,11 +70,6 @@ for d in "${DIRS[@]}"; do
     # Avoid chown syscalls for the already-correct entries on reused volumes.
     sudo find "$d" -xdev \( ! -user node -o ! -group node \) -exec chown -h node:node {} +
 done
-
-# The standalone installer stores Codex under ~/.codex, which a reused config
-# volume hides. Restore the image's native package without downloading it again
-# or overwriting a working standalone installation already in that volume.
-bash "$SCRIPT_DIR/seed-codex.sh"
 
 echo "[post-create] 2/4: seed missing AI CLI credentials from the Linux snapshot"
 # Clean up after an older devcontainer design (Option B). Back then these paths
@@ -327,6 +322,14 @@ if [ -f /host/.claude-mem/claude-mem.db ] && [ ! -f /home/node/.claude-mem/.clau
 else
     echo "[post-create]   skipping claude-mem seed (already seeded, or host has no store)"
 fi
+
+# Install Claude Code, Codex and Cursor (the image no longer carries them, so
+# the build never depends on vendor releases). A CLI that already runs is kept;
+# a failed install is a warning with the command to run by hand, never a failed
+# container creation. This runs after seeding so the installers see the seeded
+# config, and before agent-setup, which configures the CLIs it finds.
+node "$SCRIPT_DIR/agent-clis.cjs" || \
+    echo "[post-create]   WARNING: CLI install did not finish; re-run: node .devcontainer/agent-clis.cjs"
 
 # Make the seeded Claude Code / Codex setup work in this Linux container and
 # install the repo's agent tooling (host-only config entries, Codex sandbox

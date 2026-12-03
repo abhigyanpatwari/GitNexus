@@ -1,5 +1,6 @@
-// Devcontainer for GitNexus. It pre-installs Claude Code, the OpenAI Codex
-// CLI, and the Cursor CLI, plus the Node.js native build chain. It works on
+// Devcontainer for GitNexus. It installs Claude Code, the OpenAI Codex CLI and
+// the Cursor CLI when the container starts (post-create.sh; the first start
+// needs network), and carries Bun plus the Node.js native build chain. It works on
 // macOS, Linux, Windows via WSL2, and Windows native. Host prerequisites:
 // Docker and Node.js on PATH. All workspace and configuration mounts use
 // Linux-native Docker volumes. See .devcontainer/README.md.
@@ -19,10 +20,11 @@
       "id=NODE_EXTRA_CA_CERTS,src=${localEnv:NODE_EXTRA_CA_CERTS:,env=NODE_EXTRA_CA_CERTS}"
     ],
     "args": {
-      // Bun: pinned by version. The verified bun.sh installer accepts
-      // the release tag as its first positional argument.
-      // To bump: pick a tag from github.com/oven-sh/bun/releases and update
-      // this value.
+      // Bun: pinned by version. The Dockerfile downloads this release's
+      // artifact and checks it against the SHA-256 values it carries.
+      // To bump: pick a tag from github.com/oven-sh/bun/releases, update this
+      // value, and replace both checksums in the Dockerfile from the release's
+      // SHASUMS256.txt.
       "BUN_VERSION": "1.3.14",
       "TZ": "${localEnv:TZ:UTC}"
     }
