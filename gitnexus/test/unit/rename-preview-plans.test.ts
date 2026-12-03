@@ -330,6 +330,7 @@ describe('immutable rename preview capabilities', () => {
           code: 'incomplete_semantics',
           message: expect.stringContaining('backdated'),
         });
+        await fs.chmod(path.join(root, 'backdated'), 0o644);
         // Stored as a script, or not stored at all: it cannot be left out.
         await lock('deploy', '#!/usr/bin/env python3\n');
         for (const stored of ['#!/usr/bin/env python3 ', '']) {
