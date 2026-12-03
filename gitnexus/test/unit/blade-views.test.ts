@@ -2,7 +2,7 @@ import { describe, expect, it } from 'vitest';
 import {
   extractBladeViewReferences,
   processBlade,
-} from '../../src/core/ingestion/blade-processor.js';
+} from '../../src/core/ingestion/languages/php/blade-views.js';
 import { BLADE_VIEW_REFERENCE_REASON } from '../../src/core/graph/edge-reasons.js';
 import { createKnowledgeGraph } from '../../src/core/graph/graph.js';
 import { generateId } from '../../src/lib/utils.js';

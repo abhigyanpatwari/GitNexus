@@ -17,9 +17,9 @@
  */
 
 import { isBladeTemplateFilename } from 'gitnexus-shared';
-import { BLADE_VIEW_REFERENCE_REASON } from '../graph/edge-reasons.js';
-import { generateId } from '../../lib/utils.js';
-import type { KnowledgeGraph } from '../graph/types.js';
+import { BLADE_VIEW_REFERENCE_REASON } from '../../../graph/edge-reasons.js';
+import { generateId } from '../../../../lib/utils.js';
+import type { KnowledgeGraph } from '../../../graph/types.js';
 
 /** Laravel's default view directory, relative to the application root. */
 const VIEWS_DIR = 'resources/views/';

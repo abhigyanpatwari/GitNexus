@@ -13,7 +13,7 @@
 import { isBladeTemplateFilename } from 'gitnexus-shared';
 import type { PipelinePhase, PipelineContext, PhaseResult } from './types.js';
 import { getPhaseOutput } from './types.js';
-import { processBlade } from '../blade-processor.js';
+import { processBlade } from '../languages/php/blade-views.js';
 import { readFileContents } from '../filesystem-walker.js';
 import type { StructureOutput } from './structure.js';
 import { isDev } from '../utils/env.js';
