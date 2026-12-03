@@ -117,11 +117,13 @@ describe('impact on a Blade view reaches the rendering method', () => {
   });
 
   it('persists only the real view edges of posts/show, not the include inside its nowdoc', async () => {
+    // components/alert: the <x-alert /> in show's raw PHP, which Blade compiles.
     expect(
       await persisted(
         `MATCH (s:File {filePath: 'resources/views/posts/show.blade.php'})-[r:CodeRelation {type: 'IMPORTS', reason: '${BLADE_VIEW_REFERENCE_REASON}'}]->(t:File) RETURN s.filePath AS source, t.filePath AS target ORDER BY target`,
       ),
     ).toEqual([
+      'resources/views/posts/show.blade.php | resources/views/components/alert.blade.php',
       'resources/views/posts/show.blade.php | resources/views/layouts/app.blade.php',
       'resources/views/posts/show.blade.php | resources/views/partials/promo.blade.php',
     ]);
