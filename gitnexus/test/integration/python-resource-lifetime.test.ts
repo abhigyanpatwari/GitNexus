@@ -833,3 +833,51 @@ it.each(['alias', 'named'])(
   },
   120_000,
 );
+
+// `python3.13 run.py` in the fixtures: a star import that exports the name as a
+// `def` rebinds it, so the builtin mutator never runs and the declared cleanup
+// stays. Every other spelling keeps builtins.setattr and replaces the cleanup
+// (controls: the star import cannot be shown to rebind the name).
+const starRebound = ['Named', 'Alias'];
+const starControls = [
+  ['StarFirst', 'python-setattr-star-rebound'],
+  ['AfterCall', 'python-setattr-star-rebound'],
+  ['NotExported', 'python-setattr-star-rebound'],
+  ['ReexportAssign', 'python-setattr-star-rebound'],
+  ['ReexportImport', 'python-setattr-star-rebound'],
+  ['Redefined', 'python-setattr-star-rebound'],
+  ['ConditionalStar', 'python-setattr-star-rebound'],
+  ['ConditionalDef', 'python-setattr-star-rebound'],
+  ['Forwarded', 'python-setattr-star-forwarded'],
+];
+it.each([
+  ...starRebound.map((name) => [name, 'python-setattr-star-rebound', true] as const),
+  ...starControls.map(([name, dir]) => [name, dir, false] as const),
+])(
+  'keeps a builtin setattr only where a later star import is shown to rebind it (%s)',
+  async (name, dir, rebound) => {
+    const repo = fileURLToPath(new URL(`../fixtures/${dir}/`, import.meta.url));
+    const { graph } = await runPipelineFromRepo(repo, () => {}, {});
+    const owner = graph.nodes.find((node) => node.properties.name === `owner_${name}`);
+    if (!owner) throw new Error(`Missing owner_${name}`);
+    const edges = graph.relationships.filter((edge) => edge.sourceId === owner.id);
+    const owned = edges.filter((edge) => edge.type === 'OWNS_RESOURCE');
+    const unknown = edges.filter((edge) => edge.reason.includes('ownership unknown'));
+    if (!rebound) {
+      expect(owned).toEqual([]);
+      expect(unknown).toHaveLength(1);
+      return;
+    }
+    expect(unknown).toEqual([]);
+    expect(owned.map((edge) => graph.getNode(edge.targetId)?.properties)).toEqual([
+      expect.objectContaining({ name: 'resource', filePath: 'dependencies.py' }),
+    ]);
+    const cleanup = graph.relationships.filter(
+      (edge) => edge.sourceId === owned[0].targetId && edge.type === 'CLEANUP_AT',
+    );
+    expect(cleanup.map((edge) => graph.getNode(edge.targetId)?.properties)).toEqual([
+      expect.objectContaining({ name: 'explicit close', filePath: 'dependencies.py' }),
+    ]);
+  },
+  120_000,
+);

@@ -9,6 +9,7 @@ import patches
 assert patches.get_next is patches.b.next is patches.step is patches.advance is builtins.next
 for name in ("aliased", "namespaced", "copied", "walrus"):
     getattr(patches, name + "_generator").close()
+    # patches.py set an instance `close` no-op, so the finally block never runs Class.close.
     assert not hasattr(getattr(patches, name), "closed"), name
 generator = dependencies.owner_Untouched()
 resource = next(generator)

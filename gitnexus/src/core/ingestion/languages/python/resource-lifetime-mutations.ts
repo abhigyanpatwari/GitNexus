@@ -5,7 +5,7 @@ import {
   type SymbolDefinition,
 } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
+import { lookupBindingsAt, lookupNameClaim } from '../../scope-resolution/scope/walkers.js';
 import { sourceRangeKey, syntheticCapture, type SyntaxNode } from '../../utils/ast-helpers.js';
 import { isPythonSubscriptWrite, pythonAttributeAccessKinds } from './attribute-references.js';
 import { pythonStringLiteral } from './string-literal.js';
@@ -344,6 +344,30 @@ function builtinMutationImports(file: ParsedFile): Map<string, string> {
   return builtinImports;
 }
 
+/** Whether a star import after the explicit import and before the call rebinds
+ * the name to a module-level `def`. Only a statement at column 0 always runs, so
+ * an indented import or `def` (inside `if` or `try`) is not counted, and a
+ * re-exported variable or import may still be the builtin. Doubt keeps it. */
+function starImportRebinds(
+  context: WriteContext,
+  scope: Claim['scope'],
+  current: Name,
+  imported: Range,
+): boolean {
+  if (scope?.id !== context.file.moduleScope) return false;
+  const stars = lookupBindingsAt(scope.id, current.name, context.indexes).filter(
+    ({ origin, via }) =>
+      origin === 'wildcard' &&
+      via?.atRange?.startCol === 0 &&
+      via.atRange.startLine > imported.startLine &&
+      via.atRange.startLine < current.range.startLine,
+  );
+  return (
+    stars.length > 0 &&
+    stars.every(({ def }) => def.type === 'Function' && def.declarationRange?.startCol === 0)
+  );
+}
+
 /** One step from a callee spelling: a verdict, or the name it was copied from. */
 function builtinStep(
   context: WriteContext,
@@ -361,7 +385,10 @@ function builtinStep(
   const key = sourceRangeKey(selected.range);
   if (selected.kind === 'import') {
     // Lexical lookup keeps the explicit import; CPython binds the later star import's name.
-    if (rebindable && context.starImportLines.some((line) => line > selected.range.startLine))
+    if (
+      context.starImportLines.some((line) => line > selected.range.startLine) &&
+      (rebindable || starImportRebinds(context, claim.scope, current, selected.range))
+    )
       return false;
     const imported = context.builtinImports.get(current.name + '\0' + key);
     return member
