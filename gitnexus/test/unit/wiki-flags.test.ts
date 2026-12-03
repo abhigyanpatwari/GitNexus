@@ -840,7 +840,7 @@ describe('wikiCommand --retries validation', () => {
   );
 });
 
-describe('wikiCommand --timeout mapping', () => {
+describe('wikiCommand option mapping and validation', () => {
   const originalExitCode = process.exitCode;
 
   beforeEach(() => {
@@ -861,6 +861,7 @@ describe('wikiCommand --timeout mapping', () => {
 
   async function loadWikiCommandHarness() {
     let capturedConfig: Record<string, unknown> | undefined;
+    let capturedOptions: Record<string, unknown> | undefined;
     const resolveLLMConfig = vi.fn().mockImplementation((overrides = {}) =>
       Promise.resolve({
         apiKey: 'sk-test',
@@ -874,8 +875,9 @@ describe('wikiCommand --timeout mapping', () => {
     );
     const generatorCtor = vi
       .fn()
-      .mockImplementation(function (_repoPath, _storagePath, _lbugPath, config) {
+      .mockImplementation(function (_repoPath, _storagePath, _lbugPath, config, options) {
         capturedConfig = config;
+        capturedOptions = options;
         return {
           run: vi.fn().mockResolvedValue({ mode: 'up-to-date', pagesGenerated: 0 }),
         };
@@ -929,6 +931,7 @@ describe('wikiCommand --timeout mapping', () => {
       generatorCtor,
       consoleSpy,
       getCapturedConfig: () => capturedConfig,
+      getCapturedOptions: () => capturedOptions,
       resolveLLMConfig,
     };
   }
@@ -958,6 +961,31 @@ describe('wikiCommand --timeout mapping', () => {
 
     expect(harness.generatorCtor).toHaveBeenCalledTimes(1);
     expect(harness.getCapturedConfig()?.maxAttempts).toBe(5);
+  });
+
+  it.each(['0', '-1', 'abc', '2x', '1.5'])(
+    'rejects invalid --concurrency value %s before starting generation',
+    async (concurrency) => {
+      const harness = await loadWikiCommandHarness();
+
+      await harness.wikiCommand('/tmp/repo', { concurrency });
+
+      expect(process.exitCode).toBe(1);
+      expect(harness.generatorCtor).not.toHaveBeenCalled();
+      expect(harness.resolveLLMConfig).not.toHaveBeenCalled();
+      expect(harness.consoleSpy).toHaveBeenCalledWith(
+        '  Error: --concurrency must be a positive integer\n',
+      );
+    },
+  );
+
+  it('maps --concurrency to WikiGenerator options', async () => {
+    const harness = await loadWikiCommandHarness();
+
+    await harness.wikiCommand('/tmp/repo', { concurrency: '3' });
+
+    expect(harness.generatorCtor).toHaveBeenCalledTimes(1);
+    expect(harness.getCapturedOptions()?.concurrency).toBe(3);
   });
 
   it('passes --max-completion-tokens through to the LLM config', async () => {
