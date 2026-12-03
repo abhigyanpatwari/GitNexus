@@ -9,8 +9,8 @@
  * `@class(…)` / `@style(…)` groups included, trying alternatives in the order
  * PCRE does, and runs its four passes in order: slots, self-closing tags,
  * opening tags, closing tags. Each component tag is replaced with text shaped
- * like Laravel's expansion: a `@component(…)` line, then `<?php … ?>` blocks
- * that keep the tag's attribute text inside a PHP string.
+ * like Laravel's expansion: a `@component(…)` line holding its attributes as
+ * data, then `<?php … ?>` blocks.
  */
 
 const isSpace = (c: string | undefined): boolean =>
@@ -162,22 +162,15 @@ const openingTag = (s: string, i: number): TagMatch | null => {
   return end === -1 ? null : { end, name: s.slice(n, e), attributes: s.slice(e, end - 1) };
 };
 
-/** Ends of `(?:-\w+)*` at `p`, in PCRE's order. */
-function* dashWordEnds(s: string, p: number): Generator<number> {
-  if (s[p] === '-' && isWordChar(s[p + 1])) {
+/**
+ * Ends of an optional `<lead>\w+(?:-\w+)*` at `p`, in PCRE's order: a slot's
+ * `:inlineName` (lead `:`), and each `-word` after the first word (lead `-`).
+ */
+function* leadWordEnds(s: string, p: number, lead: string): Generator<number> {
+  if (s[p] === lead && isWordChar(s[p + 1])) {
     let w = p + 1;
     while (isWordChar(s[w])) w++;
-    for (let e = w; e > p + 1; e--) yield* dashWordEnds(s, e);
-  }
-  yield p;
-}
-
-/** Ends of the optional `:inlineName` (`\:\w+(?:-\w+)*`) of a slot at `p`. */
-function* inlineNameEnds(s: string, p: number): Generator<number> {
-  if (s[p] === ':' && isWordChar(s[p + 1])) {
-    let w = p + 1;
-    while (isWordChar(s[w])) w++;
-    for (let e = w; e > p + 1; e--) yield* dashWordEnds(s, e);
+    for (let e = w; e > p + 1; e--) yield* leadWordEnds(s, e, '-');
   }
   yield p;
 }
@@ -202,7 +195,7 @@ function* slotNameEnds(s: string, p: number, prefix: string): Generator<number> 
 const slotTag = (s: string, i: number): TagMatch | null => {
   const n = tagNameStart(s, i);
   if (n === -1 || !s.startsWith('slot', n)) return null;
-  for (const a of inlineNameEnds(s, n + 4)) {
+  for (const a of leadWordEnds(s, n + 4, ':')) {
     for (const b of slotNameEnds(s, a, 'name=')) {
       for (const c of slotNameEnds(s, b, ':name=')) {
         const end = matchAttributes(s, c, true, openingEnd(s));
@@ -235,20 +228,79 @@ const replaceTags = (
   return out + s.slice(last);
 };
 
-/** A PHP single-quoted string holding `text`. */
-const phpString = (text: string): string => `'${text.replace(/[\\']/g, '\\$&')}'`;
+/** Laravel's attribute pattern in `getAttributesFromAttributeString`. */
+const ATTRIBUTE_PAIR_RE = /([\w\-:.@%]+)(?:=("[^"]+"|'[^']+'|[^\s>]+))?/g;
+/** Opens a PHP block inside an attribute value. */
+const PHP_OPEN_RE = /<\?(?:php\b|=)/g;
+
+/** `'` escaped outside PHP blocks, as `escapeSingleQuotesOutsideOfPhpBlocks` does. */
+const escapeQuotesOutsidePhp = (value: string): string => {
+  let out = '';
+  let last = 0;
+  for (const match of value.matchAll(PHP_OPEN_RE)) {
+    if (match.index < last) continue;
+    out += value.slice(last, match.index).replaceAll("'", "\\'");
+    const close = value.indexOf('?>', match.index);
+    last = close === -1 ? value.length : close + 2;
+    out += value.slice(match.index, last);
+  }
+  return out + value.slice(last).replaceAll("'", "\\'");
+};
+
+/** `@class(…)` / `@style(…)` rewritten as the bound attribute Laravel makes of it. */
+const bindConditionalGroups = (attributes: string): string => {
+  let out = '';
+  let i = 0;
+  for (const match of attributes.matchAll(/@(class|style)(?=\()/g)) {
+    if (match.index < i) continue;
+    const end = balancedGroupEnd(attributes, match.index + match[0].length);
+    if (end === -1) continue;
+    const helper = match[1] === 'class' ? 'toCssClasses' : 'toCssStyles';
+    const group = attributes.slice(match.index + match[0].length, end);
+    out += `${attributes.slice(i, match.index)}bind:${match[1]}="\\Illuminate\\Support\\Arr::${helper}${group}"`;
+    i = end;
+  }
+  return out + attributes.slice(i);
+};
+
+/**
+ * A tag's attributes as `attributesToString` renders them for an anonymous
+ * component (all of them are its data): `'name' => 'value'` with quotes
+ * escaped outside PHP blocks, a bound `:name="expr"` as the bare expression.
+ */
+const renderAttributes = (attributeString: string): string => {
+  const prepared = bindConditionalGroups(attributeString)
+    .replaceAll(/(^|\s):\$(\w+)/g, '$1bind:$2="$$$2"')
+    .replaceAll(
+      /\{\{\s*\$attributes(?:[^}]+?)?\s*\}\}/g,
+      (bag) => ` bind:attributes="${bag.slice(2, -2).trim()}"`,
+    )
+    .replaceAll(/(^|\s):(?!:)([\w\-:.@%]+)=/g, '$1bind:$2=');
+  const pairs: string[] = [];
+  for (const [, rawName, rawValue] of prepared.matchAll(ATTRIBUTE_PAIR_RE)) {
+    const bound = rawValue === undefined || rawName.startsWith('bind:');
+    let value = rawValue ?? 'true';
+    if (value.startsWith('"') || value.startsWith("'")) value = value.slice(1, -1);
+    let name = rawName.startsWith('bind:') ? rawName.slice(5) : rawName;
+    if (name.startsWith('::')) name = name.slice(1);
+    pairs.push(`'${name}' => ${bound ? value : `'${escapeQuotesOutsidePhp(value)}'`}`);
+  }
+  return pairs.join(',');
+};
 
 /**
  * What `componentString` emits for a tag, as far as the rest of the compiler
- * can tell: a `@component(…)` line, then PHP blocks; the attribute text stays
- * inside a PHP string, where later passes still find tags in it.
+ * can tell: a `@component(…)` line holding the attributes as the component's
+ * data (inline HTML, where later passes and the statement compiler still see
+ * them), then PHP blocks.
  */
 const componentExpansion = (name: string, attributes: string): string =>
-  `##BEGIN-COMPONENT-CLASS##@component('Illuminate\\View\\AnonymousComponent', '${name}', [])\n` +
+  `##BEGIN-COMPONENT-CLASS##@component('Illuminate\\View\\AnonymousComponent', '${name}', ` +
+  `['view' => 'components.${name}','data' => [${renderAttributes(attributes)}]])\n` +
   '<?php if (isset($attributes) && $attributes instanceof Illuminate\\View\\ComponentAttributeBag): ?>\n' +
   '<?php $attributes = $attributes->except(\\Illuminate\\View\\AnonymousComponent::ignoredParameterNames()); ?>\n' +
   '<?php endif; ?>\n' +
-  `<?php $component->withAttributes([${phpString(attributes)}]); ?>`;
+  '<?php $component->withAttributes([]); ?>';
 
 /**
  * The template after Blade's component-tag pass, and the name of every
