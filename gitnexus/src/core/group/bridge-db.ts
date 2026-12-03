@@ -447,6 +447,8 @@ export interface ContractLookupIndex {
   byUid: Map<string, string>;
   /** tier 2: `repo + role + filePath + symbolName` → contract node id */
   byRef: Map<string, string>;
+  /** Unique resolved UID per reference; null means multiple distinct graph symbols. */
+  byRefUid: Map<string, string | null>;
   /** tier 3: `repo + role + filePath` → list of contract node ids in that file */
   byFile: Map<string, string[]>;
 }
@@ -455,6 +457,7 @@ export function createContractLookupIndex(): ContractLookupIndex {
   return {
     byUid: new Map(),
     byRef: new Map(),
+    byRefUid: new Map(),
     byFile: new Map(),
   };
 }
@@ -484,10 +487,7 @@ export function indexContract(
   if (contract.symbolUid) {
     index.byUid.set(uidKey(contract.repo, contract.role, contract.symbolUid), nodeId);
   }
-  index.byRef.set(
-    refKey(contract.repo, contract.role, contract.symbolRef.filePath, contract.symbolRef.name),
-    nodeId,
-  );
+  indexReference(index, contract, nodeId);
   const fk = fileKey(contract.repo, contract.role, contract.symbolRef.filePath);
   const existing = index.byFile.get(fk);
   if (existing) {
@@ -495,6 +495,30 @@ export function indexContract(
   } else {
     index.byFile.set(fk, [nodeId]);
   }
+}
+
+function indexReference(
+  index: ContractLookupIndex,
+  contract: StoredContract,
+  nodeId: string,
+): void {
+  const key = refKey(
+    contract.repo,
+    contract.role,
+    contract.symbolRef.filePath,
+    contract.symbolRef.name,
+  );
+  const previous = index.byRefUid.get(key);
+  if (previous === null) return;
+  if (previous && contract.symbolUid && previous !== contract.symbolUid) {
+    index.byRefUid.set(key, null);
+    index.byRef.delete(key);
+    return;
+  }
+  // A name-only record must not displace the uniquely resolved symbol.
+  if (previous && !contract.symbolUid) return;
+  index.byRefUid.set(key, contract.symbolUid);
+  index.byRef.set(key, nodeId);
 }
 
 /**
@@ -525,7 +549,9 @@ export function findContractNode(
     if (uidHit !== undefined) return uidHit;
   }
 
-  const refHit = index.byRef.get(refKey(repo, role, filePath, symbolName));
+  const reference = refKey(repo, role, filePath, symbolName);
+  if (index.byRefUid.get(reference) === null) return null;
+  const refHit = index.byRef.get(reference);
   if (refHit !== undefined) return refHit;
 
   const fileCandidates = index.byFile.get(fileKey(repo, role, filePath));

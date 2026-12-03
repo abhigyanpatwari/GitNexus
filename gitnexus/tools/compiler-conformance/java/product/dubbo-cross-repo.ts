@@ -33,7 +33,7 @@ const CLI = fileURLToPath(new URL('../../../../dist/cli/index.js', import.meta.u
 const SOURCES = {
   api: `package api;
 public interface Account {
-  String get(Long id);
+  @SuppressWarnings("private") String get(Long id);
   <T> String get(T id, String tenant);
 }`,
   provider: `package impl;
@@ -41,7 +41,7 @@ import api.Account;
 import org.apache.dubbo.config.annotation.DubboService;
 @DubboService(interfaceClass = Account.class, group = "accounts", version = "1")
 public class AccountService implements Account {
-  public String get(Long id) { return "account"; }
+  @SuppressWarnings("private") public String get(Long id) { return "account"; }
   public <T> String get(T id, String tenant) { return tenant; }
 }`,
   consumer: `package app;

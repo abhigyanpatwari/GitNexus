@@ -237,9 +237,12 @@ function isComment(node: Node): boolean {
 
 function scanImports(root: Node, file: JavaFile): void {
   for (const node of root.namedChildren) {
-    if (node.type === 'package_declaration') file.packageName = node.namedChildren[0]?.text ?? '';
-    if (node.type !== 'import_declaration' || /\bstatic\b/.test(node.text)) continue;
-    const name = node.namedChildren.find((n) => n.type !== 'asterisk')?.text ?? '';
+    const name =
+      node.namedChildren.find((n) => ['identifier', 'scoped_identifier'].includes(n.type))?.text ??
+      '';
+    if (node.type === 'package_declaration') file.packageName = name;
+    if (node.type !== 'import_declaration' || node.children.some((n) => n.type === 'static'))
+      continue;
     if (node.namedChildren.some((n) => n.type === 'asterisk')) file.wildcards.push(name);
     else if (name) file.imports.set(name.split('.').at(-1) ?? name, name);
   }
@@ -259,7 +262,7 @@ function scanReference(member: Node, file: JavaFile, type: JavaType): void {
 function scanMethod(member: Node, type: JavaType): void {
   if (member.type !== 'method_declaration') return;
   const modifiers = member.namedChildren.find((n) => n.type === 'modifiers');
-  if (/\b(?:static|private|protected)\b/.test(modifiers?.text ?? '')) return;
+  if (modifiers?.children.some((n) => ['static', 'private', 'protected'].includes(n.type))) return;
   const params = (member.childForFieldName('parameters')?.namedChildren ?? []).filter(
     (n) => n.type !== 'receiver_parameter' && !isComment(n),
   );
@@ -534,8 +537,8 @@ function consumerSites(
 ): void {
   for (const reference of type.references) {
     const binding = bindService(reference, file, known, interfaces);
-    if (!binding || resolveJavaType(reference.fieldType, file, known) !== binding.key.service)
-      continue;
+    const service = binding?.key.service;
+    if (!service || resolveJavaType(reference.fieldType, file, known) !== service) continue;
     for (const call of type.calls.filter((c) => c.field === reference.field)) {
       const method = calledMethod(binding.declaration, call.method, call.arity);
       if (!method) continue;

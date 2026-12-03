@@ -140,6 +140,39 @@ describe('Dubbo cross-repository source facts', () => {
     assert.deepEqual(consumers.find((s) => s.method === 'get')?.parameters, ['java.lang.Long']);
   });
 
+  for (const word of ['private', 'protected', 'static'])
+    for (const owner of ['interface', 'implementation'])
+      it(`keeps public ${owner} methods whose annotation contains ${word}`, () => {
+        const provider =
+          owner === 'implementation'
+            ? PROVIDER.replace(
+                'public String list()',
+                `@SuppressWarnings("${word}") public String list()`,
+              )
+            : PROVIDER;
+        const api =
+          owner === 'interface'
+            ? API.replace('String list();', `@SuppressWarnings("${word}") String list();`)
+            : API;
+        assert.deepEqual(
+          sites(CONSUMER, provider, api).map((s) => s.filter((c) => c.method === 'list').length),
+          [1, 1, 1],
+        );
+      });
+
+  it('reads package and import names independently of comment text', () => {
+    const consumer = CONSUMER.replace(
+      'import api.Account;',
+      'import /* static context */ api.Account;',
+    );
+    const provider = PROVIDER.replace(
+      'import api.Account;',
+      'import /* static context */ api.Account;',
+    );
+    const api = API.replace('package api;', 'package /* package context */ api;');
+    assert.deepEqual(sites(consumer, provider, api), sites());
+  });
+
   it('resolves overloads with different arities', () => {
     const [, , consumers] = sites(
       CONSUMER.replace('account.list()', 'account.get(1L)'),
