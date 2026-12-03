@@ -1385,6 +1385,12 @@ function emitReceiverBoundCallsInPass(
    * edge, and skipped WITHOUT descending, because its own subtypes inherit the
    * mismatch.
    * Every uncertainty keeps the target — see `generic-instantiation.ts`.
+   *
+   * When a collected target is the enclosing caller itself (decorator holding
+   * its own interface-typed delegate, recursive structure walking an
+   * interface-typed child, …), the edge is KEPT and emitted with reason
+   * `interface-dispatch-self` so cycle/impact consumers can filter the
+   * over-approx self-loop without losing a nested-decorator target (#2836).
    */
   const emitInterfaceDispatchFor = (
     ownerDef: SymbolDefinition,
