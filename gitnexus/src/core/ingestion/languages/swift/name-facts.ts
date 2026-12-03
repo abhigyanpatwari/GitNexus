@@ -450,7 +450,7 @@ function standardOperatorOf(name: SyntaxNode | null): string | undefined {
  *  that writes `?`, `nil` or `[...]` has the wrapper itself; only a wrapper
  *  over generic types (`[Element]`, `Self` of `extension Array`) is an
  *  operand of the wrapper type. */
-const WRAPPER_TYPES: ReadonlySet<string> = new Set([
+export const WRAPPER_TYPES: ReadonlySet<string> = new Set([
   'Optional',
   'ImplicitlyUnwrappedOptional',
   'Array',

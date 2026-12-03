@@ -68,7 +68,9 @@
  *     (`Sub().configure()` reaches `Base`, whose member it calls);
  *   - an extension that adds a conformance, an initializer, a subscript,
  *     `callAsFunction` or a standard-operator overload (or nothing), by
- *     spelling the extended type;
+ *     spelling the extended type, or by having a value of it from the
+ *     declared result of a reached top-level function or variable
+ *     (`label()[0]` with `label() -> String`);
  *   - what a `typealias` of a candidate file stands for, once the importer
  *     writes the alias's name: the names on the alias's right count as
  *     written by the importer, through chains of aliases in any of its
@@ -127,7 +129,7 @@
  *     (`class Mine: Base` beside the importer, `a + b` with `a, b: Mine`),
  *     or a literal-protocol chain that runs through another import's files;
  *   - an extension subscript without a label, used through a value whose type
- *     the importer never writes;
+ *     the importer never writes and no reached function or variable declares;
  *   - names the compiler synthesizes or calls on the importer's behalf: `$x`
  *     and `_x` of a wrapped global, peers of attached macros, result-builder
  *     `build*` statics in an extension;
@@ -144,7 +146,12 @@
 import type { ImportEdge, ParsedFile } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { onDemandTargetLists } from '../../scope-resolution/graph-bridge/on-demand-targets.js';
-import { readSwiftNameFacts, type SwiftAlias, type SwiftNameFacts } from './name-facts.js';
+import {
+  readSwiftNameFacts,
+  WRAPPER_TYPES,
+  type SwiftAlias,
+  type SwiftNameFacts,
+} from './name-facts.js';
 import { swiftSharedModuleAnswer } from './import-target.js';
 
 /** The edge kind of `import X`; `import struct X.Y` is `named` and always kept. */
@@ -188,6 +195,9 @@ interface ListIndex {
   readonly bases: Map<string, Set<string>>;
   /** Files extending a type, by the extended type. */
   readonly byExtended: FilesByName;
+  /** Files whose extension of a type is used through a value of it without
+   *  a name (`extTypes`), by the extended type. */
+  readonly byExtType: FilesByName;
   /** The types conforming to a literal protocol, through chains of
    *  inheritance clauses, by the standard type of that literal. */
   readonly literalTypes: Map<string, Set<string>>;
@@ -232,6 +242,7 @@ function indexList(
     supers: new Map<string, Set<string>>(),
     bases: new Map<string, Set<string>>(),
     byExtended: new Map() as FilesByName,
+    byExtType: new Map() as FilesByName,
     literalTypes: new Map<string, Set<string>>(),
     aliases: new Map<string, IndexedAlias[]>(),
   };
@@ -303,6 +314,7 @@ function indexDeclarations(
   for (const [type, names] of declares.bases)
     for (const name of names) addTo(index.bases, type, name);
   addAll(index.byExtended, declares.extended, file);
+  addAll(index.byExtType, declares.extTypes, file);
   addAll(index.anyOperand, declares.anyOps, file);
   addAll(index.byToken, declares.anyOps, file);
   for (const token of declares.retypeOps) index.retypes.add(token);
@@ -493,9 +505,17 @@ function keepOverloads(
   reached: ReadonlySet<string>,
   kept: Set<string>,
 ): void {
-  const operands = new Set<string>(uses.literals);
+  const results = new Set<string>();
   for (const name of reached)
-    for (const index of lists) addResultTypes(index.results.get(name), operands);
+    for (const index of lists) addResultTypes(index.results.get(name), results);
+  // A value a reached function or variable gives reaches what an extension
+  // of its type adds without a name (`label()[0]`: a subscript of
+  // `extension String`, with `label() -> String`). A standard wrapper's
+  // extensions count by their elements, as operator overloads do.
+  for (const type of results)
+    if (!WRAPPER_TYPES.has(type))
+      for (const index of lists) keepAll(kept, index.byExtType.get(type));
+  const operands = new Set<string>([...uses.literals, ...results]);
   followOperandAliases(lists, operands, reached, kept);
   // The conversions swiftc applies to an operand: a literal to a conforming
   // module type, and a value to its supertypes and protocols.

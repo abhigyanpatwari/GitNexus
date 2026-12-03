@@ -523,9 +523,11 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
     }
   });
 
-  it('drops an unlabelled extension subscript used through a type the importer never writes', () => {
+  it("keeps an unlabelled extension subscript used on a reached function's result", () => {
+    // swiftc: `label()[0]` is `String extension.subscript(_:)` in StringIndex.swift.
     expect(importTargets(result()).get('App/UnlabelledSubscript.swift')).toEqual([
       'Drop/Label.swift',
+      'Drop/StringIndex.swift',
     ]);
     expect(edges('CALLS', 'App/UnlabelledSubscript.swift')).toEqual(['label@Drop/Label.swift']);
   });
