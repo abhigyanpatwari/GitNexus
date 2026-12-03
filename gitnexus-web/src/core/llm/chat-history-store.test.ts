@@ -175,7 +175,17 @@ describe('chat-history-store', () => {
       steps: [{ id: 's1', type: 'content', content: 'ok' }],
       historyMessages: [
         { role: 'assistant', content: 'ok' },
-        { role: 'tool', content: 'result', toolCallId: 'call-1' },
+        {
+          role: 'assistant',
+          content: '',
+          reasoningContent: 'thinking',
+          // As normalizeToolCalls writes them: a provider may omit the id.
+          toolCalls: [
+            { id: 'call-1', name: 'search', args: { q: 'auth' }, type: 'tool_call' },
+            { name: 'grep', args: {}, type: 'tool_call' },
+          ],
+        },
+        { role: 'tool', content: 'result', toolCallId: 'call-1', name: 'search' },
       ],
       toolCallId: 'call-1',
     };
@@ -196,6 +206,20 @@ describe('chat-history-store', () => {
         { ...msg(10), historyMessages: [{ role: 'user', content: 'not a transcript role' }] },
         // A tool result must say which call it answers.
         { ...msg(11), historyMessages: [{ role: 'tool', content: 'orphan result' }] },
+        // Assistant tool calls and reasoning are passed to the model as stored.
+        { ...msg(12), historyMessages: [{ role: 'assistant', content: '', toolCalls: 'x' }] },
+        { ...msg(13), historyMessages: [{ role: 'assistant', content: '', toolCalls: [{}] }] },
+        {
+          ...msg(14),
+          historyMessages: [
+            { role: 'assistant', content: '', toolCalls: [{ name: 'search', args: 'q=auth' }] },
+          ],
+        },
+        { ...msg(15), historyMessages: [{ role: 'assistant', content: '', reasoningContent: 1 }] },
+        {
+          ...msg(16),
+          historyMessages: [{ role: 'tool', content: 'r', toolCallId: 'c', name: { x: 1 } }],
+        },
       ]),
     );
 
@@ -203,7 +227,9 @@ describe('chat-history-store', () => {
 
     expect(loaded[1]).toEqual(valid);
     // Each malformed entry survives with only its required fields.
-    expect(loaded.slice(2)).toEqual([2, 3, 4, 5, 6, 7, 8, 9, 10, 11].map((n) => msg(n)));
+    expect(loaded.slice(2)).toEqual(
+      [2, 3, 4, 5, 6, 7, 8, 9, 10, 11, 12, 13, 14, 15, 16].map((n) => msg(n)),
+    );
   });
 
   it('fails soft without persisting when storage access throws', () => {

@@ -78,12 +78,34 @@ const arrayOf = (value: unknown, isItem: (item: Fields) => boolean): unknown[] |
   Array.isArray(value) && value.every((item) => isObject(item) && isItem(item)) ? value : undefined;
 
 const isStep = (s: Fields) => typeof s.id === 'string' && typeof s.type === 'string';
+
+/** Absent, or a value of type `type`. */
+const isOptional = (value: unknown, type: 'string'): boolean =>
+  value === undefined || typeof value === type;
+
+// An AgentToolCall as normalizeToolCalls writes it: `id` can be missing and
+// `type` is whatever the provider sent, but `name` and `args` are always set.
+const isAgentToolCall = (t: Fields) =>
+  typeof t.name === 'string' &&
+  isObject(t.args) &&
+  isOptional(t.id, 'string') &&
+  isOptional(t.type, 'string');
+
 // Matches AgentHistoryMessage: only assistant turns and tool results, and a
 // tool result must name the call it answers. The agent replays any other role
-// as an assistant message, so anything else is rejected rather than replayed.
-const isHistoryMessage = (h: Fields) =>
-  typeof h.content === 'string' &&
-  (h.role === 'assistant' || (h.role === 'tool' && typeof h.toolCallId === 'string'));
+// as an assistant message, and passes an assistant turn's `toolCalls` and
+// `reasoningContent` to the model as they are, so anything that does not have
+// that shape is rejected rather than replayed.
+const isHistoryMessage = (h: Fields) => {
+  if (typeof h.content !== 'string') return false;
+  if (h.role === 'assistant') {
+    return (
+      isOptional(h.reasoningContent, 'string') &&
+      (h.toolCalls === undefined || arrayOf(h.toolCalls, isAgentToolCall) !== undefined)
+    );
+  }
+  return h.role === 'tool' && typeof h.toolCallId === 'string' && isOptional(h.name, 'string');
+};
 
 /**
  * The fields of a message that are stored. The deprecated `toolCalls` is left
