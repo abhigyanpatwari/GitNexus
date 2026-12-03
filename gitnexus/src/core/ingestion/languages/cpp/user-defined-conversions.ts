@@ -31,38 +31,57 @@ export function clearCppUserDefinedConversions(): void {
   classIdentitiesBySimpleName.clear();
 }
 
+function lookupConversionTargets(
+  argType: string,
+  paramType: string,
+): Array<ParameterTypeClass | undefined> | undefined {
+  const exact = userDefinedConversions.get(conversionKey(argType, paramType));
+  if (exact !== undefined) return exact;
+  if (!argType.includes('::')) return undefined;
+  const simpleArgType = argType.split('::').pop() ?? '';
+  if (simpleArgType === '' || isAmbiguousClassName(simpleArgType)) return undefined;
+  return userDefinedConversions.get(conversionKey(simpleArgType, paramType));
+}
+
+function isPrvalueToNonConstLvalueRef(
+  targetTypeClass: ParameterTypeClass,
+  paramTypeClass: ParameterTypeClass,
+): boolean {
+  return (
+    paramTypeClass.indirection === 'lvalue-ref' &&
+    paramTypeClass.cv !== 'unknown' &&
+    paramTypeClass.cv !== 'const' &&
+    paramTypeClass.cv !== 'const volatile' &&
+    targetTypeClass.indirection !== 'unknown' &&
+    targetTypeClass.indirection !== 'lvalue-ref'
+  );
+}
+
+function conversionTargetMatchesParam(
+  targetTypeClass: ParameterTypeClass | undefined,
+  paramTypeClass: ParameterTypeClass | undefined,
+): boolean {
+  if (targetTypeClass === undefined) return true;
+  if (paramTypeClass === undefined || paramTypeClass.indirection === 'unknown') return true;
+  if (isCppPointerTypeClass(targetTypeClass) !== isCppPointerTypeClass(paramTypeClass)) {
+    return false;
+  }
+  if (targetTypeClass.pointerDepth !== paramTypeClass.pointerDepth) return false;
+  // A prvalue/rvalue conversion operator result cannot bind to a non-const lvalue reference.
+  if (isPrvalueToNonConstLvalueRef(targetTypeClass, paramTypeClass)) return false;
+  return Number.isFinite(cvConversionCost(targetTypeClass, paramTypeClass));
+}
+
 export function hasCppUserDefinedConversion(
   argType: string,
   paramType: string,
   paramTypeClass?: ParameterTypeClass,
 ): boolean {
-  let targets = userDefinedConversions.get(conversionKey(argType, paramType));
-  if (targets === undefined && argType.includes('::')) {
-    const simpleArgType = argType.split('::').pop() ?? '';
-    if (simpleArgType !== '' && !isAmbiguousClassName(simpleArgType)) {
-      targets = userDefinedConversions.get(conversionKey(simpleArgType, paramType));
-    }
-  }
-  if (targets === undefined || targets.length === 0) return false;
-  for (const targetTypeClass of targets) {
-    if (targetTypeClass === undefined) return true;
-    if (paramTypeClass === undefined || paramTypeClass.indirection === 'unknown') return true;
-    if (isCppPointerTypeClass(targetTypeClass) !== isCppPointerTypeClass(paramTypeClass)) continue;
-    if (targetTypeClass.pointerDepth !== paramTypeClass.pointerDepth) continue;
-    // A prvalue/rvalue conversion operator result cannot bind to a non-const lvalue reference.
-    if (
-      paramTypeClass.indirection === 'lvalue-ref' &&
-      paramTypeClass.cv !== 'unknown' &&
-      paramTypeClass.cv !== 'const' &&
-      paramTypeClass.cv !== 'const volatile' &&
-      targetTypeClass.indirection !== 'unknown' &&
-      targetTypeClass.indirection !== 'lvalue-ref'
-    ) {
-      continue;
-    }
-    if (Number.isFinite(cvConversionCost(targetTypeClass, paramTypeClass))) return true;
-  }
-  return false;
+  const targets = lookupConversionTargets(argType, paramType);
+  if (targets === undefined) return false;
+  return targets.some((targetTypeClass) =>
+    conversionTargetMatchesParam(targetTypeClass, paramTypeClass),
+  );
 }
 
 export function populateCppUserDefinedConversions(parsed: ParsedFile): void {
@@ -167,7 +186,11 @@ function conversionOperatorTarget(
   def: SymbolDefinition,
   simpleName: string,
 ): { targetType: string; targetTypeClass: ParameterTypeClass } | undefined {
-  if (!simpleName.startsWith('operator ') || NON_CONVERSION_SPACE_OPERATORS.has(simpleName)) {
+  if (
+    !simpleName.startsWith('operator ') ||
+    simpleName.startsWith('operator ""') ||
+    NON_CONVERSION_SPACE_OPERATORS.has(simpleName)
+  ) {
     return undefined;
   }
   if (def.parameterCount !== undefined && def.parameterCount !== 0) return undefined;

@@ -177,46 +177,43 @@ export function normalizeCppParamType(raw: string): string {
   return STD_MAP[t] ?? t;
 }
 
-export function classifyCppParameterType(
-  rawType: string,
-  declaratorText?: string,
-  fullParameterText?: string,
-): ParameterTypeClass {
-  const source = fullParameterText ?? `${rawType} ${declaratorText ?? ''}`.trim();
-  if (rawType === 'unknown') return unknownTypeClass('unknown');
-
-  const pointerDepth = (source.match(/\*/g) ?? []).length;
-  // For pointer declarations (`T* const p` vs `const T* p`), C++ discards
-  // top-level cv-qualifiers on the pointer value itself when passing by value;
-  // when a reference follows `*` (`int* const& p`), post-`*` cv stays intact.
+function classifyParameterCv(source: string, pointerDepth: number): ParameterTypeClass['cv'] {
   const lastStar = pointerDepth > 0 ? source.lastIndexOf('*') : -1;
+  // For pointer parameters passed by value (`int* const p` vs `const int* p`),
+  // C++ discards top-level pointer cv-qualifiers; when a reference follows `*`
+  // (`int* const& p`), the cv-qualifier binds the referenced pointer and stays.
   const hasRefAfterLastStar =
     lastStar >= 0 && /&/.test(source.slice(lastStar + 1).split('=', 1)[0] ?? '');
   const cvSource = lastStar >= 0 && !hasRefAfterLastStar ? source.slice(0, lastStar) : source;
   const hasConst = /\bconst\b/.test(cvSource);
   const hasVolatile = /\bvolatile\b/.test(cvSource);
-  const cv: ParameterTypeClass['cv'] =
-    hasConst && hasVolatile
-      ? 'const volatile'
-      : hasConst
-        ? 'const'
-        : hasVolatile
-          ? 'volatile'
-          : 'none';
+  if (hasConst && hasVolatile) return 'const volatile';
+  if (hasConst) return 'const';
+  return hasVolatile ? 'volatile' : 'none';
+}
 
-  const indirection: ParameterTypeClass['indirection'] =
-    pointerDepth > 0
-      ? 'pointer'
-      : /&&/.test(source)
-        ? 'rvalue-ref'
-        : /&/.test(source)
-          ? 'lvalue-ref'
-          : 'value';
+function classifyParameterIndirection(
+  source: string,
+  pointerDepth: number,
+): ParameterTypeClass['indirection'] {
+  if (pointerDepth > 0) return 'pointer';
+  if (/&&/.test(source)) return 'rvalue-ref';
+  return /&/.test(source) ? 'lvalue-ref' : 'value';
+}
+
+export function classifyCppParameterType(
+  rawType: string,
+  declaratorText?: string,
+  fullParameterText?: string,
+): ParameterTypeClass {
+  if (rawType === 'unknown') return unknownTypeClass('unknown');
+  const source = fullParameterText ?? `${rawType} ${declaratorText ?? ''}`.trim();
+  const pointerDepth = (source.match(/\*/g) ?? []).length;
 
   return {
     base: normalizeCppParamType(rawType),
-    cv,
-    indirection,
+    cv: classifyParameterCv(source, pointerDepth),
+    indirection: classifyParameterIndirection(source, pointerDepth),
     pointerDepth,
     ...templateArgumentsFor(`${source} ${rawType} ${declaratorText ?? ''}`),
   };

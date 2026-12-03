@@ -1480,23 +1480,28 @@ function isBuiltinOperatorType(node: SyntaxNode): boolean {
   );
 }
 
+function qualifiedSimpleNameForTemporary(callee: SyntaxNode): string | undefined {
+  if (callee.type !== 'qualified_identifier') return undefined;
+  const leaf = unwrapCppQualifiedNameNode(callee);
+  return leaf === null ? '' : normalizeCppParamType(leaf.text);
+}
+
+function inferCppCallTemporaryType(node: SyntaxNode): string {
+  const callee = node.childForFieldName('function');
+  if (callee === null) return '';
+  const candidate = normalizeCppParamType(callee.text);
+  if (candidate === '') return '';
+  const lookupName = qualifiedSimpleNameForTemporary(callee) ?? candidate;
+  return lookupName !== '' && isKnownClassName(node, lookupName) ? candidate : '';
+}
+
 function inferCppTemporaryConstructedType(node: SyntaxNode): string {
   if (node.type === 'compound_literal_expression') {
     const typeNode = node.childForFieldName('type');
-    if (typeNode === null) return '';
-    return normalizeCppParamType(typeNode.text);
+    return typeNode === null ? '' : normalizeCppParamType(typeNode.text);
   }
   if (node.type === 'call_expression') {
-    const callee = node.childForFieldName('function');
-    if (callee === null) return '';
-    const candidate = normalizeCppParamType(callee.text);
-    if (candidate === '') return '';
-    if (callee.type === 'qualified_identifier') {
-      const leaf = unwrapCppQualifiedNameNode(callee);
-      const simpleName = leaf !== null ? normalizeCppParamType(leaf.text) : '';
-      return simpleName !== '' && isKnownClassName(node, simpleName) ? candidate : '';
-    }
-    if (isKnownClassName(node, candidate)) return candidate;
+    return inferCppCallTemporaryType(node);
   }
   return '';
 }
