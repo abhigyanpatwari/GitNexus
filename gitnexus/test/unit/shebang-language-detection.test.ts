@@ -15,20 +15,29 @@ import {
   shebangInterpreter,
 } from '../../src/core/ingestion/utils/shebang.js';
 
+// Expectations follow Linux execve: the kernel passes everything after the
+// interpreter as one argument, so `env` splits words only under `-S`, and `\r`
+// stays part of the name. Checked against GNU env 9.7 with PATH wrappers.
 describe('shebangInterpreter', () => {
   it.each([
     ['#!/usr/bin/python3\n', 'python3'],
+    ['#!/usr/bin/python3.13\n', 'python3.13'],
+    ['#!/usr/bin/python3 -u\n', 'python3'],
     ['#!/usr/bin/env python3\n', 'python3'],
     ['#! /usr/bin/env python3\n', 'python3'],
+    ['#!\t/usr/bin/python3\n', 'python3'],
     ['#!/usr/bin/env -S python3 -u\n', 'python3'],
-    ['#!/usr/bin/env PYTHONUTF8=1 python3\n', 'python3'],
-    ['#!/usr/bin/env -u HOME ruby\n', 'ruby'],
-    ['#!/usr/bin/env -C /tmp python3\n', 'python3'],
-    ['#!/usr/bin/env -S "python3 -u"\n', 'python3'],
-    ["#!/usr/bin/env -S 'python3 -u'\n", 'python3'],
-    ['#!/usr/bin/env --chdir /tmp python3\n', 'python3'],
-    ['#!/usr/bin/env --chdir=/tmp python3\n', 'python3'],
-    ['#!/usr/bin/env node\r\nconsole.log(1)\r\n', 'node'],
+    ['#!/usr/bin/env -Spython3\n', 'python3'],
+    ['#!/usr/bin/env -vS python3\n', 'python3'],
+    ['#!/usr/bin/env --split-string=python3 -u\n', 'python3'],
+    ['#!/usr/bin/env -S PYTHONUTF8=1 python3\n', 'python3'],
+    ['#!/usr/bin/env -S -u HOME ruby\n', 'ruby'],
+    ['#!/usr/bin/env -S -C /tmp python3\n', 'python3'],
+    ['#!/usr/bin/env -S --chdir /tmp python3\n', 'python3'],
+    ['#!/usr/bin/env -S --chdir=/tmp python3\n', 'python3'],
+    // -a sets the command's argv[0]; env still runs node.
+    ['#!/usr/bin/env -S -a python3 node\n', 'node'],
+    ['#!/usr/bin/env -S python3 -u\r\n', 'python3'],
     ['#!/bin/bash\n', 'bash'],
     ['#!/usr/bin/env -S npx tsx\n', 'tsx'],
     ['#!/usr/bin/env -S npx --yes ts-node\n', 'ts-node'],
@@ -37,16 +46,31 @@ describe('shebangInterpreter', () => {
     ['#!/usr/bin/env -S bunx tsx\n', 'tsx'],
     ['#!/usr/bin/env -S FOO="a b" python3\n', 'python3'],
     ["#!/usr/bin/env -S FOO='a b' BAR=1 node\n", 'node'],
-  ])('reads %j as %s', (source, expected) => {
+    // Names env cannot find: they run nothing, so no provider claims them.
+    ['#!/usr/bin/env python3 -u\n', 'python3 -u'],
+    ['#!/usr/bin/env -S "python3 -u"\n', 'python3 -u'],
+    ["#!/usr/bin/env -S 'python3 -u'\n", 'python3 -u'],
+    ['#!/usr/bin/env npx tsx\n', 'npx tsx'],
+    ['#!/usr/bin/env node\r\nconsole.log(1)\r\n', 'node\r'],
+    ['#!/usr/bin/python3\r\n', 'python3\r'],
+  ])('reads %j as %j', (source, expected) => {
     expect(shebangInterpreter(source)).toBe(expected);
   });
 
-  it.each([[''], ['#!\n'], ['#!/usr/bin/env\n'], ['# comment\n#!/usr/bin/env python3\n']])(
-    'finds no interpreter in %j',
-    (source) => {
-      expect(shebangInterpreter(source)).toBeUndefined();
-    },
-  );
+  it.each([
+    [''],
+    ['#!\n'],
+    ['#!/usr/bin/env\n'],
+    ['# comment\n#!/usr/bin/env python3\n'],
+    // Without -S, env reads the whole rest of the line as one option or assignment.
+    ['#!/usr/bin/env PYTHONUTF8=1 python3\n'],
+    ['#!/usr/bin/env -u HOME ruby\n'],
+    ['#!/usr/bin/env -C /tmp python3\n'],
+    ['#!/usr/bin/env --chdir=/tmp python3\n'],
+    ['#!/usr/bin/env -i python3\n'],
+  ])('finds no interpreter in %j', (source) => {
+    expect(shebangInterpreter(source)).toBeUndefined();
+  });
 });
 
 describe('isExtensionlessPath', () => {
@@ -77,7 +101,6 @@ describe('shebang language classification (#2707)', () => {
     ['#!/usr/bin/env pypy3\n', SupportedLanguages.Python],
     ['#!/usr/bin/env pypy3.10\n', SupportedLanguages.Python],
     ['#!/usr/bin/env python3.13t\n', SupportedLanguages.Python],
-    ['#!/usr/bin/env -S "python3 -u"\n', SupportedLanguages.Python],
     ['#!/usr/local/bin/ruby -w\n', SupportedLanguages.Ruby],
     ['#!/usr/bin/env jruby\n', SupportedLanguages.Ruby],
     ['#!/usr/bin/env node\n', SupportedLanguages.JavaScript],
@@ -97,6 +120,8 @@ describe('shebang language classification (#2707)', () => {
     ['#!/usr/bin/env deno run\n'],
     ['#!/usr/bin/env bun\n'],
     ['#!/usr/bin/env -S npx prettier\n'],
+    ['#!/usr/bin/env -S "python3 -u"\n'],
+    ['#!/usr/bin/env python3\r\nprint(1)\r\n'],
     ['#!/usr/bin/env pythonista\n'],
     ['def main():\n    pass\n'],
   ])('leaves %j unclassified', (source) => {
