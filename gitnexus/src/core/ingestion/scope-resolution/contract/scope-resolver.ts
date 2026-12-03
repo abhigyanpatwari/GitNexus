@@ -268,9 +268,11 @@
  *   - Node identity: same `generateId(...)` helper, same qualified-name
  *     keyspace, same File/Folder/Method/Class node labels.
  *   - Edge vocabulary: `'import-resolved' | 'global' | 'local-call' |
- *     'same-file' | 'interface-dispatch' | 'read' | 'write' |
- *     'global-name-fallback'` (see `passes/receiver-bound-calls.ts` /
- *     `passes/free-call-fallback.ts` for the scope-resolution emitters).
+ *     'same-file' | 'interface-dispatch' | 'interface-dispatch-self' |
+ *     'read' | 'write' | 'global-name-fallback'` (see
+ *     `passes/receiver-bound-calls.ts` / `passes/free-call-fallback.ts`
+ *     for the scope-resolution emitters; `interface-dispatch-self` is the
+ *     over-approx self-loop form of interface-dispatch — #2836).
  *   - Overload disambiguation: resolvers use
  *     `generateId('Method', ...)` suffixed with `parameterTypes` when a
  *     method has overloads — see `graph-bridge/ids.ts`.
