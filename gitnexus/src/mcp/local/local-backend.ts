@@ -10398,8 +10398,10 @@ export class LocalBackend {
     } catch {
       return null;
     }
-    onIndexRead?.(repo);
-    if (!rows?.length) return null;
+    if (!rows?.length) {
+      onIndexRead?.(repo);
+      return null;
+    }
 
     const sym = rows[0];
     const labelRaw = sym.type ?? sym[3];
@@ -10445,7 +10447,7 @@ export class LocalBackend {
       // fan.byDepth to populate group by_depth), so summaryOnly would wrongly
       // drop it. Group callers do not consume byDepth[].processes, so skipping
       // only that enrichment is the correct, targeted suppression.
-      return await this._runImpactBFS(repo, sym, symType, dir, {
+      const impact = await this._runImpactBFS(repo, sym, symType, dir, {
         maxDepth: opts.maxDepth,
         relationTypes,
         includeTests: opts.includeTests,
@@ -10457,6 +10459,9 @@ export class LocalBackend {
         skipEpistemic: true,
         hasExplicitRelationTypes: opts.relationTypes.length > 0,
       });
+      // Report after the traversal, so a reader replaced mid-BFS reports nothing.
+      onIndexRead?.(repo);
+      return impact;
     } catch {
       return null;
     }

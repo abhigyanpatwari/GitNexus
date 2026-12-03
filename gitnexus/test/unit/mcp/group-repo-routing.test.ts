@@ -13,6 +13,8 @@ const { lbugMocks } = vi.hoisted(() => ({
     executeParameterized: vi.fn().mockResolvedValue([]),
     closeLbug: vi.fn().mockResolvedValue(undefined),
     isLbugReady: vi.fn().mockReturnValue(true),
+    // No real pool opens here, so the serving reader's identity is unknown by default.
+    getLbugDbIdentity: vi.fn().mockReturnValue(null),
   },
 }));
 
@@ -195,6 +197,49 @@ repos:
       [{ repoPath: '/neighbor', lastCommit: 'opened-neighbor' }],
     ]);
     expect(neighbor.lastCommit).toBe('selected');
+  });
+
+  it('does not report a neighbor whose reader changed during its UID traversal', async () => {
+    const backend = new LocalBackend();
+    const neighbor = member('neighbor');
+    const local = backend as unknown as {
+      repos: Map<string, MemberHandle>;
+      refreshRepos(): Promise<void>;
+      ensureInitialized(repo: MemberHandle): Promise<void>;
+      _runImpactBFS(repo: MemberHandle): Promise<unknown>;
+    };
+    vi.spyOn(local, 'refreshRepos').mockResolvedValue(undefined);
+    vi.spyOn(backend, 'resolveRepo').mockImplementation(async (name) => member(name!));
+    local.repos.set(neighbor.id, neighbor);
+    const opened = { ino: 1, mtimeMs: 1, size: 1 } as NonNullable<MemberHandle['poolIdentity']>;
+    const republished = { ...opened, ino: 2 };
+    lbugMocks.getLbugDbIdentity.mockReturnValue(opened);
+    vi.spyOn(local, 'ensureInitialized').mockImplementation(async (repo) => {
+      repo.poolIdentity = opened;
+      repo.lastCommit = 'opened-neighbor';
+    });
+    lbugMocks.executeParameterized.mockResolvedValueOnce([
+      { id: 'first', name: 'fn', filePath: 'a.ts', type: 'Function' },
+    ]);
+    vi.spyOn(local, '_runImpactBFS').mockImplementation(async () => {
+      // Another process publishes a new index and the pool reopens on it mid-traversal.
+      lbugMocks.getLbugDbIdentity.mockReturnValue(republished);
+      return { byDepth: {} };
+    });
+    groupSpyImpact.mockImplementation(async function (this: GroupService) {
+      const { port } = this as unknown as { port: GroupToolPort };
+      const options = { maxDepth: 1, relationTypes: [], minConfidence: 0, includeTests: false };
+      return port.impactByUid('neighbor', 'first', 'upstream', options);
+    });
+    const onIndexRead = vi.fn();
+    await backend.callTool(
+      'impact',
+      { repo: '@g1', target: 'fn', direction: 'upstream' },
+      { onIndexRead },
+    );
+    lbugMocks.getLbugDbIdentity.mockReturnValue(null);
+    expect(local._runImpactBFS).toHaveBeenCalledOnce();
+    expect(onIndexRead).not.toHaveBeenCalled();
   });
 
   it('routes impact to groupImpact with resolved repo member path', async () => {
