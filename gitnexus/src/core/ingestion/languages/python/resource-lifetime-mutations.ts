@@ -308,7 +308,8 @@ interface WriteContext {
   readonly assignments: ReadonlyMap<string, Value>;
   readonly builtinImports: ReadonlyMap<string, string>;
   /** Lines of `from module import *`, which can rebind any name imported before them. */
-  readonly starImportLines: readonly number[];
+  /** Where each star import starts; `;` can put one after an import on its line. */
+  readonly starImports: readonly { line: number; col: number }[];
   readonly targetAt: (range: Range) => SymbolDefinition | null | undefined;
 }
 
@@ -361,8 +362,10 @@ function builtinStep(
   const key = sourceRangeKey(selected.range);
   if (selected.kind === 'import') {
     // Lexical lookup keeps the explicit import; CPython binds the later star import's name.
-    if (rebindable && context.starImportLines.some((line) => line > selected.range.startLine))
-      return false;
+    const { startLine, startCol } = selected.range;
+    const later = ({ line, col }: { line: number; col: number }) =>
+      line > startLine || (line === startLine && col > startCol);
+    if (rebindable && context.starImports.some(later)) return false;
     const imported = context.builtinImports.get(current.name + '\0' + key);
     return member
       ? imported === 'builtins' && builtins.has(member)
@@ -484,9 +487,13 @@ export function cleanupWriteTargets(
     ),
     builtinImports: builtinMutationImports(file),
     // A star import with no recorded position may follow any import.
-    starImportLines: file.parsedImports.flatMap((imp) =>
+    starImports: file.parsedImports.flatMap((imp) =>
       imp.kind === 'wildcard' && imp.targetRaw !== 'builtins'
-        ? [imp.atRange?.startLine ?? Number.POSITIVE_INFINITY]
+        ? [
+            imp.atRange
+              ? { line: imp.atRange.startLine, col: imp.atRange.startCol }
+              : { line: Number.POSITIVE_INFINITY, col: 0 },
+          ]
         : [],
     ),
     targetAt,
