@@ -26,27 +26,47 @@ afterEach(async () => {
   }
 });
 
+const makeDanglingLink = async (skip: (note?: string) => void): Promise<string> => {
+  const repo = await makeTempDir('gx-dangling-link-');
+  try {
+    await fs.symlink(path.join(repo, 'missing-target'), path.join(repo, 'link'), 'dir');
+  } catch (err) {
+    const code = (err as NodeJS.ErrnoException).code;
+    if (process.platform === 'win32' && ['EPERM', 'EACCES', 'UNKNOWN'].includes(code ?? '')) {
+      skip('Directory symlink creation is not permitted on this Windows environment');
+    }
+    throw err;
+  }
+  return repo;
+};
+
 describe('probeStoragePathWritable (dangling symlink)', () => {
   it('rejects a dangling symlink at the configured storage path', async ({ skip }) => {
-    const repo = await makeTempDir('gx-dangling-link-');
-    const storagePath = path.join(repo, '.gitnexus');
-    const missingTarget = path.join(repo, 'missing-target');
+    const repo = await makeDanglingLink(skip);
 
-    try {
-      await fs.symlink(missingTarget, storagePath, 'dir');
-    } catch (err) {
-      const code = (err as NodeJS.ErrnoException).code;
-      if (process.platform === 'win32' &&
-          ['EPERM', 'EACCES', 'UNKNOWN'].includes(code ?? '')) {
-        skip('Directory symlink creation is not permitted on this Windows environment');
-      }
-      throw err;
-    }
+    await expect(probeStoragePathWritable(path.join(repo, 'link'))).rejects.toBeInstanceOf(
+      InvalidStoragePathError,
+    );
+  });
 
-    await expect(probeStoragePathWritable(storagePath))
-      .rejects.toBeInstanceOf(InvalidStoragePathError);
+  it('rejects a dangling symlink in a parent component of the storage path', async ({ skip }) => {
+    const repo = await makeDanglingLink(skip);
+
+    await expect(
+      probeStoragePathWritable(path.join(repo, 'link', 'nested', '.gitnexus')),
+    ).rejects.toBeInstanceOf(InvalidStoragePathError);
+  });
+
+  it('accepts a missing storage path below a symlink whose target exists', async ({ skip }) => {
+    const repo = await makeDanglingLink(skip);
+    await fs.mkdir(path.join(repo, 'missing-target'));
+
+    await expect(
+      probeStoragePathWritable(path.join(repo, 'link', 'nested', '.gitnexus')),
+    ).resolves.toBeUndefined();
   });
 });
+
 const isPosixNonRoot = process.platform !== 'win32' && process.getuid?.() !== 0;
 
 describe.runIf(isPosixNonRoot)('probeStoragePathWritable (POSIX chmod)', () => {
