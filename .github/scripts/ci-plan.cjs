@@ -20,7 +20,7 @@ const checks = {
 const lanes = Object.keys(checks);
 const providerIds = providers.map(({ id }) => id).join('|');
 const conformanceInputs = new RegExp(
-  `^(src/|tools/compiler-conformance/|test/.*\\b(?:compiler-conformance|${providerIds})(?:\\b|[A-Z])|scripts/|vendor/)`,
+  String.raw`^(src/|tools/compiler-conformance/|test/.*\b(?:compiler-conformance|${providerIds})(?:\b|[A-Z])|scripts/|vendor/)`,
 );
 
 function cliLanes(file) {
