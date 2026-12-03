@@ -263,12 +263,17 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
   }
   const { lbugPath } = getStoragePaths(repoPath, undefined, storagePath);
 
+  let concurrency: number | undefined;
   let timeoutSeconds: number | undefined;
   let retries: number | undefined;
   let allowedInsecureHttpHosts: string[] | undefined;
   let maxCompletionTokens: number | undefined;
   let contextWindow: number | undefined;
   try {
+    concurrency =
+      options?.concurrency === undefined
+        ? undefined
+        : parseIntegerOption(options.concurrency, '--concurrency', { minimum: 1 });
     timeoutSeconds =
       options?.timeout === undefined
         ? undefined
@@ -680,7 +685,7 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
   // ── Run generator ───────────────────────────────────────────────────
   const wikiOptions: WikiOptions = {
     force: options?.force,
-    concurrency: options?.concurrency ? parseInt(options.concurrency, 10) : undefined,
+    concurrency,
     reviewOnly: options?.review,
     lang: options?.lang,
   };
