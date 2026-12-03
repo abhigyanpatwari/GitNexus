@@ -1,9 +1,10 @@
 /**
- * Blade Processor
+ * Laravel Blade views
  *
- * Links Laravel Blade views to the views (and component classes) they name, using regex over the
- * template text (no tree-sitter dependency, like the Markdown processor).
- * Creates one IMPORTS edge (File → File) per referenced view for:
+ * The files a Blade view references, found in the template text the way
+ * Laravel's BladeCompiler compiles it and resolved the way its view finder
+ * and component compiler resolve them (no tree-sitter dependency). The
+ * template-links phase turns each into an IMPORTS edge (File → File):
  *
  *   @extends('layouts.app')          @include('partials.nav')
  *   @includeIf('partials.promo')     @includeWhen($cond, 'partials.admin')
@@ -17,9 +18,8 @@
  */
 
 import { isBladeTemplateFilename } from 'gitnexus-shared';
-import { BLADE_VIEW_REFERENCE_REASON } from '../../../graph/edge-reasons.js';
-import { generateId } from '../../../../lib/utils.js';
-import type { KnowledgeGraph } from '../../../graph/types.js';
+import type { TemplateLinker } from '../../language-provider.js';
+import { BLADE_VIEW_REFERENCE_REASON } from './query-provider.js';
 
 /** Laravel's default view directory, relative to the application root. */
 const VIEWS_DIR = 'resources/views/';
@@ -88,11 +88,6 @@ const INLINE_PHP_RE = /(?<!@)@php\s*\(/g;
 const RAW_PHP_OPEN_RE = /<\?(?:php\b|=)/g;
 /** Letters, digits, `_`, `-`, `.` and `/` only: rejects `$var`, `{$x}` and `namespace::name`. */
 const STATIC_VIEW_NAME_RE = /^[\w\-./]+$/;
-
-interface BladeFile {
-  path: string;
-  content: string;
-}
 
 /**
  * Index just past a PHP comment starting at `i` (`//` or `#` to the end of
@@ -490,47 +485,30 @@ const resolveComponent = (
   return null;
 };
 
-export const processBlade = (
-  graph: KnowledgeGraph,
-  files: BladeFile[],
+/**
+ * The files a Blade view references, resolved as Laravel resolves them: each
+ * view name and component tag once, never the view itself.
+ */
+const bladeReferences = (
+  filePath: string,
+  content: string,
   allPathSet: ReadonlySet<string>,
-): { links: number } => {
-  let totalLinks = 0;
-
-  for (const file of files) {
-    if (!isBladeTemplateFilename(file.path)) continue;
-
-    const sourceId = generateId('File', file.path);
-    if (!graph.getNode(sourceId)) continue;
-
-    const roots = viewRootsFor(file.path);
-    const { views, components } = extractBladeViewReferences(file.content);
-    const targets = [
-      ...views.map((name) => resolveView(name, roots, allPathSet)),
-      ...components.map((tag) => resolveComponent(tag, roots, allPathSet)),
-    ];
-
-    const seen = new Set<string>();
-    for (const targetPath of targets) {
-      if (targetPath === null || targetPath === file.path || seen.has(targetPath)) continue;
-      seen.add(targetPath);
-
-      const targetId = generateId('File', targetPath);
-      if (!graph.getNode(targetId)) continue;
-
-      const linkKey = `${sourceId}->${targetId}`;
-      graph.addRelationship({
-        id: generateId('IMPORTS', linkKey),
-        type: 'IMPORTS',
-        sourceId,
-        targetId,
-        // Below 1.0: `config/view.php` can add view paths this scan does not read.
-        confidence: 0.9,
-        reason: BLADE_VIEW_REFERENCE_REASON,
-      });
-      totalLinks++;
-    }
+): string[] => {
+  const roots = viewRootsFor(filePath);
+  const { views, components } = extractBladeViewReferences(content);
+  const targets = new Set<string>();
+  for (const target of [
+    ...views.map((name) => resolveView(name, roots, allPathSet)),
+    ...components.map((tag) => resolveComponent(tag, roots, allPathSet)),
+  ]) {
+    if (target !== null && target !== filePath) targets.add(target);
   }
+  return [...targets];
+};
 
-  return { links: totalLinks };
+/** Laravel Blade templates for the template-links phase. */
+export const bladeTemplateLinker: TemplateLinker = {
+  isTemplate: isBladeTemplateFilename,
+  reason: BLADE_VIEW_REFERENCE_REASON,
+  references: bladeReferences,
 };

@@ -1,11 +1,20 @@
 import { describe, expect, it } from 'vitest';
 import {
+  bladeTemplateLinker,
   extractBladeViewReferences,
-  processBlade,
 } from '../../src/core/ingestion/languages/php/blade-views.js';
-import { BLADE_VIEW_REFERENCE_REASON } from '../../src/core/graph/edge-reasons.js';
+import { BLADE_VIEW_REFERENCE_REASON } from '../../src/core/ingestion/languages/php/query-provider.js';
+import { linkTemplates } from '../../src/core/ingestion/pipeline-phases/template-links.js';
+import type { KnowledgeGraph } from '../../src/core/graph/types.js';
 import { createKnowledgeGraph } from '../../src/core/graph/graph.js';
 import { generateId } from '../../src/lib/utils.js';
+
+/** Blade links as the template-links phase adds them with the PHP provider's linker. */
+const processBlade = (
+  graph: KnowledgeGraph,
+  files: { path: string; content: string }[],
+  allPathSet: ReadonlySet<string>,
+) => ({ links: linkTemplates(graph, bladeTemplateLinker, files, allPathSet) });
 
 describe('extractBladeViewReferences', () => {
   it('reads the view name from each directive', () => {

@@ -68,7 +68,7 @@ const FULL_ORDER = [
   'structure',
   'springConfig',
   'markdown',
-  'blade',
+  'templateLinks',
   'cobol',
   'parse',
   'routes',

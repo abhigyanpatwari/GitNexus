@@ -3,6 +3,7 @@ import { COBOL_EXTENSIONS, JCL_EXTENSIONS } from '../cobol/file-types.js';
 import type { LanguageProvider } from '../language-provider.js';
 import { isTemplateRouteCandidate } from '../utils/template-file.js';
 import { dartQueryHooks } from './dart/query-provider.js';
+import { phpQueryHooks } from './php/query-provider.js';
 import { pythonQueryHooks } from './python/query-provider.js';
 import { swiftQueryHooks } from './swift/query-provider.js';
 import { tsJsHooks } from './typescript/query-provider.js';
@@ -22,6 +23,7 @@ type QueryLanguageProvider = QueryLanguageHooks & Pick<LanguageProvider, 'id'>;
 const hooks: Partial<Record<SupportedLanguages, QueryLanguageHooks>> = {
   [SupportedLanguages.Python]: pythonQueryHooks,
   [SupportedLanguages.Dart]: dartQueryHooks,
+  [SupportedLanguages.PHP]: phpQueryHooks,
   [SupportedLanguages.Cobol]: { additionalIndexedExtensions: JCL_EXTENSIONS },
   [SupportedLanguages.TypeScript]: tsJsHooks,
   [SupportedLanguages.JavaScript]: tsJsHooks,
