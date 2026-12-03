@@ -8,6 +8,7 @@
  * the dispatch and error handling logic in isolation.
  */
 import { describe, it, expect, vi, beforeEach, afterEach, afterAll } from 'vitest';
+import { generateGitNexusContent } from '../../src/cli/ai-context.js';
 import type { StalenessInfo } from '../../src/core/git-staleness.js';
 import { mkdirSync, mkdtempSync, rmSync, writeFileSync } from 'fs';
 import fsPromises from 'fs/promises';
@@ -83,6 +84,15 @@ vi.mock('../../src/core/search/bm25-index.js', () => ({
 vi.mock('../../src/mcp/core/embedder.js', () => ({
   embedQuery: vi.fn().mockResolvedValue([]),
   getEmbeddingDims: vi.fn().mockReturnValue(384),
+}));
+// Unproven local legacy vectors are refused before any model call; the
+// in-graph legacy reader still serves HTTP providers, so it is pinned under one.
+vi.mock('../../src/core/embeddings/embedding-identity.js', () => ({
+  resolveEmbeddingIdentity: () => ({
+    provider: `http:${'a'.repeat(64)}`,
+    model: 'm',
+    dimensions: 384,
+  }),
 }));
 
 // #2175: lets the @group-forward path be exercised without real group.yaml infra.
@@ -4293,6 +4303,32 @@ describe('LocalBackend.resolveRepo', () => {
       cwdSpy.mockRestore();
     }
   });
+
+  it.each(['renamed-app', 'app'])(
+    'resolves the absolute path from list_repos when generated MCP guidance describes alias %s',
+    async (localAlias) => {
+      const { dirA: checkout, dirB, entries } = makeSharedPrefixFixture(localAlias, 'app');
+      vi.mocked(listRegisteredRepos).mockResolvedValue(entries);
+      vi.mocked(getGitRoot).mockReturnValue(null);
+      const backend = new LocalBackend();
+      await backend.init();
+
+      const generated = generateGitNexusContent('app', {});
+      expect(generated).toContain(
+        '> MCP `<repo>`: match the intended repo via active server `list_repos` (local absolute path;',
+      );
+      expect(generated).toContain('context({name: "symbolName", repo: "<repo>"})');
+
+      // A repo named "app" also exists at a different path. Neither the
+      // generated project label nor the registry alias identifies this checkout.
+      const repos = await backend.listRepos();
+      expect(repos.map((repo) => repo.path)).toContain(dirB);
+      const matches = repos.filter((repo) => repo.path === checkout);
+      expect(matches).toHaveLength(1);
+      const resolved = await backend.resolveRepo(matches[0].path);
+      expect(resolved.repoPath).toBe(checkout);
+    },
+  );
 
   it('resolves repo by name parameter', async () => {
     setupMultipleRepos();

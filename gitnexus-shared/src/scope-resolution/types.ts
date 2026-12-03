@@ -23,7 +23,7 @@
  */
 
 import type { NodeLabel } from '../graph/types.js';
-import type { SymbolDefinition } from './symbol-definition.js';
+import type { SymbolDefinition, TypeParameter } from './symbol-definition.js';
 // Type-only, so the `reference-site.ts` → `types.ts` import cycle is erased
 // at compile time.
 import type { CallForm } from './reference-site.js';
@@ -676,6 +676,14 @@ export interface TypeRef {
    * `false`) for every other binding, so an older ParsedFile reads the same.
    */
   readonly awaited?: true;
+  /**
+   * The binding names the class of the RECEIVER a member is called on, not a
+   * fixed class (PEP 673 `-> Self`). `rawName` names the declaring class, the
+   * answer when no receiver is known; a lookup through a subclass receiver
+   * answers that subclass. Set by the scope extractor from a
+   * `@type-binding.receiver-relative` capture. Absent (never `false`) otherwise.
+   */
+  readonly receiverRelative?: true;
   /** Anchor for resolving `rawName` — the scope where the annotation/inference was written. */
   readonly declaredAtScope: ScopeId;
   readonly source:
@@ -703,6 +711,8 @@ export type LookupPurpose = 'value' | 'type';
 /** Provider-owned name ownership; a claim does not require an indexed target. */
 export interface NameClaim {
   readonly name: string;
+  /** This lexical binding receives the corresponding invocation argument. */
+  readonly isParameter?: true;
   readonly range: Range;
   readonly kind: 'binding' | 'import' | 'blocked';
   /** Proven compatible declarations may accumulate their import paths. */
@@ -761,6 +771,8 @@ export interface NameLookupOptions {
  * — deterministic, stable across reparses of the same source, interned.
  */
 export interface Scope {
+  /** Type parameters introduced by this scope, including computed and unnamed signatures. */
+  readonly typeParameters?: readonly TypeParameter[];
   readonly nameClaims?: readonly NameClaim[];
   readonly lookupPolicy?: ScopeLookupPolicy;
   readonly id: ScopeId;

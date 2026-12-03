@@ -870,6 +870,10 @@ function typeParameterNamesInScope(
     const id = chain[i]!;
     const scope = scopes.scopeTree.getScope(id);
     let own: Set<string> | undefined;
+    if (scope?.typeParameters?.length) {
+      own = new Set(inherited);
+      for (const parameter of scope.typeParameters) own.add(parameter.name);
+    }
     for (const def of scope?.ownedDefs ?? []) {
       if (def.typeParameters === undefined) continue;
       if (scope === undefined || !declarationOpenedScope(def, scope)) continue;
@@ -937,6 +941,8 @@ function typeParameterAt(
   while (cursor !== null && !seen.has(cursor)) {
     seen.add(cursor);
     const scope = scopes.scopeTree.getScope(cursor);
+    const local = scope?.typeParameters?.find((parameter) => parameter.name === name);
+    if (local) return local;
     for (const def of scope?.ownedDefs ?? []) {
       const hit = def.typeParameters?.find((parameter) => parameter.name === name);
       if (hit !== undefined) return hit;
@@ -1007,6 +1013,23 @@ export type ClassBindingLookup = IndexedNameLookupOptions & {
    */
   readonly qualifiedTypeSpellings?: boolean;
 };
+
+/** Filter a workspace name before testing uniqueness; explicit bindings use the full index. */
+export function qualifiedNameFallbackIds(
+  name: string,
+  fromScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+): readonly string[] {
+  const ids = scopes.qualifiedNames.get(name);
+  const files = scopes.nameFallbackFiles;
+  if (files === undefined || ids.length === 0) return ids;
+  const caller = scopes.scopeTree.getScope(fromScope)?.filePath;
+  if (caller === undefined || !files.has(caller)) return [];
+  return ids.filter((id) => {
+    const def = scopes.defs.get(id);
+    return def !== undefined && files.has(def.filePath);
+  });
+}
 
 export function findClassBindingInScope(
   startScope: ScopeId,
@@ -1136,7 +1159,7 @@ export function findClassBindingInScope(
   // Constructor-form free calls opt out — a unique type name is a guess,
   // not proof the type is in scope (see `ClassBindingLookup`).
   if (lookup?.uniqueQualifiedNameFallback !== false) {
-    const qnames = scopes.qualifiedNames.get(receiverName);
+    const qnames = qualifiedNameFallbackIds(receiverName, startScope, scopes);
     if (qnames.length === 1) {
       const def = scopes.defs.get(qnames[0]!);
       if (
@@ -1154,7 +1177,7 @@ export function findClassBindingInScope(
     if (receiverName.includes('.')) {
       const simple = receiverName.slice(receiverName.lastIndexOf('.') + 1);
       if (simple.length > 0 && simple !== receiverName) {
-        const simpleIds = scopes.qualifiedNames.get(simple);
+        const simpleIds = qualifiedNameFallbackIds(simple, startScope, scopes);
         if (simpleIds.length === 1) {
           const def = scopes.defs.get(simpleIds[0]!);
           if (
@@ -1886,7 +1909,7 @@ export function resolveAmbiguousInheritanceBaseViaImports(
   // class qualifiedName IS the simple name (C++, C#, etc.) this is the full
   // candidate set. A single candidate is not "ambiguous" — leave it to the
   // existing single-match fast path (this fallback shouldn't have been called).
-  const candidateIds = scopes.qualifiedNames.get(baseName);
+  const candidateIds = qualifiedNameFallbackIds(baseName, startScope, scopes);
   if (candidateIds.length < 2) return undefined;
   const candidates: SymbolDefinition[] = [];
   for (const id of candidateIds) {
@@ -2252,7 +2275,7 @@ export function populateClassOwnedMembers(parsed: ParsedFile): void {
   const qualify = (def: SymbolDefinition, classDef: SymbolDefinition): void => {
     const q = def.qualifiedName;
     if (q === undefined || q.length === 0) return;
-    if (q.includes('.')) return; // already qualified (dotted)
+    if (q.includes('.') && q !== def.literalMemberName) return; // already qualified
     // A synthesized anonymous-class def (Java `$`-chain binary name,
     // #2550/#2555 — `M3$2`, `EnumWrap$Mode$1`) already carries its
     // COMPLETE name. Prefixing it (`M3.M3$2`) desyncs from the
