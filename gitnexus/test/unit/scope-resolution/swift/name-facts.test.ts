@@ -549,6 +549,22 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
   });
 
   it.each([
+    [
+      'public struct Factory3 {\n    public init() {}\n    public func make() -> Worker { Worker() }\n    public var count = 0\n}',
+      [['Factory3.count'], ['Factory3.init'], ['Factory3.make', 'Worker']],
+    ],
+    [
+      'extension Bag {\n    public var size: Size { Size() }\n    public init(n: Int) {}\n}',
+      [['Bag.init'], ['Bag.size', 'Size']],
+    ],
+  ])('lists the members of `%s` with their declared types', (source, members) => {
+    emitSwiftScopeCaptures(source, 'Mod/Members.swift');
+    expect(
+      collectSwiftCaptureSideChannel('Mod/Members.swift')?.nameFacts.declares?.members,
+    ).toEqual(members);
+  });
+
+  it.each([
     ['public func == <T: Shape>(lhs: T, rhs: T) -> Bool { true }', ['==']],
     ['public func + (lhs: some Shape, rhs: any Shape) -> Int { 0 }', ['+']],
     [

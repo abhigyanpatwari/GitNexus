@@ -10,7 +10,9 @@
  *   - an extension member, by writing its name anywhere (after a dot, or bare
  *     through an implicit `self`), and an extension subscript by its argument
  *     label (`xs[safe: 3]`);
- *   - the type of an implicit `.init(...)`, by a parameter type of a reached
+ *   - the declared type of a member the importer writes (a method's result,
+ *     a property's type: `Factory().make().run()` reaches `Worker`), and the
+ *     type of an implicit `.init(...)`, by a parameter type of a reached
  *     function (any depth, by name) or initializer (by its type);
  *   - a static member or enum case of a type body, by an implicit member
  *     (`.primary`, `case .large:`, `if case .large = size`, `.true`);
@@ -126,13 +128,13 @@
  * Known drops (the edge is dropped while resolution still sees the file),
  * each where resolution records no CALLS or ACCESSES into the file either:
  *   - a type-body instance member reached through a value whose type neither
- *     the importer spells, nor a class it spells inherits from, nor
- *     resolution tells;
+ *     the importer spells, nor a class it spells inherits from, nor a member
+ *     or function it writes declares, nor resolution tells;
  *   - an implicit `.init(...)` whose type is neither a parameter type of a
- *     reached function or initializer nor told otherwise (`let c: Cfg =
- *     .init(x: 1)` reaches `Cfg` by its name);
+ *     reached function or initializer, nor a written member's declared type,
+ *     nor told otherwise (`let c: Cfg = .init(x: 1)` reaches `Cfg` by name);
  *   - an extension subscript without a label, used through a value whose type
- *     the importer never writes and no reached function or variable declares;
+ *     the importer never writes and nothing it reaches declares;
  *   - peers of attached macros, which the compiler synthesizes on the
  *     importer's behalf;
  *   - a type reached through an alias in a file whose gathering failed, or
@@ -201,6 +203,9 @@ interface ListIndex {
   readonly byExtType: FilesByName;
   /** Parameter types of functions (by name) and initializers (by type). */
   readonly params: Map<string, Set<string>>;
+  /** Members of type bodies and extensions, by owner then member: the
+   *  files declaring them and their declared types. */
+  readonly members: Map<string, Map<string, MemberEntry>>;
   /** The types (and protocols) whose inheritance clauses list a name, by
    *  that name: `supers` reversed. */
   readonly subs: Map<string, Set<string>>;
@@ -247,6 +252,7 @@ function indexList(
     byExtended: new Map() as FilesByName,
     byExtType: new Map() as FilesByName,
     params: new Map<string, Set<string>>(),
+    members: new Map<string, Map<string, MemberEntry>>(),
     subs: new Map<string, Set<string>>(),
     aliases: new Map<string, IndexedAlias[]>(),
   };
@@ -335,6 +341,7 @@ function indexDeclarations(
   addAll(index.byExtType, declares.extTypes, file);
   for (const [name, types] of declares.params)
     for (const type of types) addTo(index.params, name, type);
+  for (const [key, types] of declares.members) addMember(index.members, key, types, file);
   addAll(index.anyOperand, declares.anyOps, file);
   addAll(index.byToken, declares.anyOps, file);
   for (const token of declares.retypeOps) index.retypes.add(token);
@@ -432,15 +439,11 @@ export function swiftOnDemandImportTargets(
     for (const op of uses.ops) keepAll(kept, index.byOp.get(op));
   }
   const reached = reachNames(lists, uses.ids, kept);
-  // An implicit `.init(...)` is of a parameter type of the reached function
-  // or initializer it is passed to (`setup(.init(x: 1))`, `setup(_: Cfg)`).
-  if (uses.implicit.has('init')) {
-    const types = new Set<string>();
-    for (const name of reached)
-      for (const index of lists) for (const type of index.params.get(name) ?? []) types.add(type);
-    reachNames(lists, types, kept);
-  }
-  keepOverloads(lists, uses, reached, kept);
+  const results = new Set<string>();
+  for (const name of reached)
+    for (const index of lists) addResultTypes(index.results.get(name), results);
+  keepValueMembers(lists, reached, results, uses.implicit.has('init'), kept);
+  keepOverloads(lists, uses, reached, results, kept);
   keepConformanceDefaults(lists, facts?.declares?.supers, kept);
   // A file resolution reached (a member through a value of a type the
   // importer never spells, an inherited member) is kept by that evidence.
@@ -466,6 +469,72 @@ function ownModuleIndex(
   if (files === undefined) return [];
   const { aliases, supers, bases } = indexFor(run, files, factsOf);
   return [{ ...indexList([], factsOf), aliases, supers, bases }];
+}
+
+/** A member of a type body or extension: the files declaring it, and its
+ *  declared types. */
+interface MemberEntry {
+  readonly files: Set<string>;
+  readonly types: Set<string>;
+}
+
+function addMember(
+  members: Map<string, Map<string, MemberEntry>>,
+  key: string,
+  types: ReadonlySet<string>,
+  file: string,
+): void {
+  const dot = key.indexOf('.');
+  const owner = key.slice(0, dot);
+  const name = key.slice(dot + 1);
+  let byName = members.get(owner);
+  if (byName === undefined) members.set(owner, (byName = new Map()));
+  let entry = byName.get(name);
+  if (entry === undefined) byName.set(name, (entry = { files: new Set(), types: new Set() }));
+  entry.files.add(file);
+  for (const type of types) entry.types.add(type);
+}
+
+/** Follow the values the importer has: of the types it spells, of the
+ *  declared results of the functions and variables it reaches (`results`),
+ *  and, when it writes an implicit `.init(...)`, of the parameter types of
+ *  the functions and initializers it reaches. A member it writes on such a
+ *  value keeps the files declaring the member and gives a value of the
+ *  member's declared type (`Factory3().make().run()` keeps `Worker.run`'s
+ *  file; `h.runner = .init(fast: true)` keeps `Runner3.init`'s). A value's
+ *  type it never spells also keeps what extensions of the type add without
+ *  a name (`label()[0]`, `items()[0]`). Standard wrappers count by their
+ *  elements. */
+function keepValueMembers(
+  lists: readonly ListIndex[],
+  reached: ReadonlySet<string>,
+  results: ReadonlySet<string>,
+  implicitInit: boolean,
+  kept: Set<string>,
+): void {
+  const have = new Set<string>();
+  const pending: string[] = [];
+  const add = (type: string) => {
+    if (WRAPPER_TYPES.has(type) || reached.has(type) || have.has(type)) return;
+    have.add(type);
+    pending.push(type);
+  };
+  const visit = (type: string, spelled: boolean) => {
+    for (const index of lists) {
+      if (!spelled) keepAll(kept, index.byExtType.get(type));
+      for (const [member, entry] of index.members.get(type) ?? []) {
+        if (!reached.has(member)) continue;
+        for (const file of entry.files) kept.add(file);
+        for (const memberType of entry.types) add(memberType);
+      }
+    }
+  };
+  for (const type of results) add(type);
+  if (implicitInit)
+    for (const name of reached)
+      for (const index of lists) for (const type of index.params.get(name) ?? []) add(type);
+  for (const name of reached) visit(name, true);
+  for (let type = pending.pop(); type !== undefined; type = pending.pop()) visit(type, false);
 }
 
 /** Every name the importer writes, and every name an alias it reaches stands
@@ -550,18 +619,9 @@ function keepOverloads(
   lists: readonly ListIndex[],
   uses: NonNullable<SwiftNameFacts['uses']>,
   reached: ReadonlySet<string>,
+  results: ReadonlySet<string>,
   kept: Set<string>,
 ): void {
-  const results = new Set<string>();
-  for (const name of reached)
-    for (const index of lists) addResultTypes(index.results.get(name), results);
-  // A value a reached function or variable gives reaches what an extension
-  // of its type adds without a name (`label()[0]`: a subscript of
-  // `extension String`, with `label() -> String`). A standard wrapper's
-  // extensions count by their elements, as operator overloads do.
-  for (const type of results)
-    if (!WRAPPER_TYPES.has(type))
-      for (const index of lists) keepAll(kept, index.byExtType.get(type));
   const operands = new Set<string>([...uses.literals, ...results]);
   followOperandAliases(lists, operands, reached, kept);
   // The conversions swiftc applies to an operand: a literal to a conforming

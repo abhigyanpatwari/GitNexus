@@ -70,7 +70,12 @@
  *       implementations from the files extending it;
  *     - `params`: the types a function's parameters are written with, by
  *       its name (at any depth), and an initializer's, by its type, so an
- *       implicit `.init(...)` passed to it is typed (`setup(.init(x: 1))`).
+ *       implicit `.init(...)` passed to it is typed (`setup(.init(x: 1))`);
+ *     - `members`: the members of type bodies and extensions (initializers as
+ *       `init`), keyed `Owner.member`, with their declared types (a method's
+ *       result, a property's type), so a member an importer writes on a
+ *       value of a type it has is found, and typed in turn
+ *       (`Factory().make().run()`, `h.runner = .init(fast: true)`).
  *   Instance members of a type body are not listed: they are reached through
  *   the type, whose name is in `top`. `private` and `fileprivate`
  *   declarations are not listed: no other file can name them.
@@ -154,6 +159,9 @@ export interface SwiftDeclaredNames {
   /** Functions by name, initializers by type: the name, then the types
    *  their parameters are written with. */
   readonly params?: readonly (readonly string[])[];
+  /** Type-body and extension members: `Owner.member`, then its declared
+   *  types. */
+  readonly members?: readonly (readonly string[])[];
   readonly ext?: readonly string[];
   readonly statics?: readonly string[];
   readonly extTypes?: readonly string[];
@@ -191,7 +199,7 @@ export type SwiftUnknownDeclarations =
 
 /** The version of the recorded name facts; facts of another version are
  *  not read. */
-export const SWIFT_NAME_FACTS_VERSION = 17;
+export const SWIFT_NAME_FACTS_VERSION = 18;
 
 export interface SwiftCaptureSideChannel {
   readonly kind: 'swift';
@@ -222,6 +230,7 @@ export interface SwiftNameFacts {
     readonly bases: ReadonlyMap<string, ReadonlySet<string>>;
     readonly extended: ReadonlySet<string>;
     readonly params: ReadonlyMap<string, ReadonlySet<string>>;
+    readonly members: ReadonlyMap<string, ReadonlySet<string>>;
     readonly ext: ReadonlySet<string>;
     readonly statics: ReadonlySet<string>;
     readonly extTypes: ReadonlySet<string>;
@@ -729,6 +738,30 @@ function typeNames(node: SyntaxNode, into: Set<string>): void {
 /** The declared type of a top-level function (its result) or variable (its
  *  annotation, or the type it is constructed from). */
 function recordResult(facts: DeclCollector, name: string, decl: SyntaxNode): void {
+  addTypes(facts.results, name, declaredTypes(decl));
+}
+
+/** Record a member of `owner`'s body or extension, with its declared
+ *  types (none for an initializer). */
+function recordMember(facts: DeclCollector, owner: string, name: string, decl: SyntaxNode): void {
+  const key = `${owner}.${name}`;
+  if (!facts.members.has(key)) facts.members.set(key, new Set());
+  if (name !== 'init') addTypes(facts.members, key, declaredTypes(decl));
+}
+
+function addTypes(into: Map<string, Set<string>>, name: string, types: ReadonlySet<string>): void {
+  if (types.size === 0) return;
+  let known = into.get(name);
+  if (known === undefined) {
+    known = new Set();
+    into.set(name, known);
+  }
+  for (const type of types) known.add(type);
+}
+
+/** A function's result types, or a variable's annotation or the type its
+ *  value is constructed from. */
+function declaredTypes(decl: SyntaxNode): Set<string> {
   const types = new Set<string>();
   let afterArrow = false;
   for (const child of decl.children) {
@@ -740,13 +773,7 @@ function recordResult(facts: DeclCollector, name: string, decl: SyntaxNode): voi
   const value = decl.childForFieldName('value');
   const callee = value?.type === 'call_expression' ? value.namedChildren[0] : undefined;
   if (callee?.type === 'simple_identifier') types.add(identifierText(callee.text));
-  if (types.size === 0) return;
-  let known = facts.results.get(name);
-  if (known === undefined) {
-    known = new Set();
-    facts.results.set(name, known);
-  }
-  for (const type of types) known.add(type);
+  return types;
 }
 
 /** An operator function's token, when it names a custom operator. */
@@ -784,6 +811,9 @@ interface DeclCollector {
   readonly extended: Set<string>;
   /** Functions by name, initializers by type: their parameter types. */
   readonly params: Map<string, Set<string>>;
+  /** Type-body and extension members, keyed `Owner.member`: their
+   *  declared types. */
+  readonly members: Map<string, Set<string>>;
   readonly ext: Set<string>;
   readonly statics: Set<string>;
   readonly extTypes: Set<string>;
@@ -843,9 +873,13 @@ function collectTypeMember(
       for (const name of member.childrenForFieldName('name'))
         if (name.type === 'simple_identifier') facts.statics.add(identifierText(name.text));
       break;
-    case 'property_declaration':
+    case 'property_declaration': {
       if (isStaticMember(member)) boundNames(member, facts.statics);
+      const names = new Set<string>();
+      boundNames(member, names);
+      for (const name of names) recordMember(facts, owner, name, member);
       break;
+    }
     case 'typealias_declaration':
       recordAlias(member, facts, owner);
       break;
@@ -857,6 +891,7 @@ function collectTypeMember(
       break;
     case 'init_declaration':
       recordParams(facts, owner, member);
+      recordMember(facts, owner, 'init', member);
       break;
     case 'class_declaration': {
       // A parse error in a nested type's header can hide what follows.
@@ -881,6 +916,7 @@ function collectTypeFunction(member: SyntaxNode, facts: DeclCollector, owner: st
   else if (name?.type === 'simple_identifier') {
     if (isStaticMember(member)) facts.statics.add(identifierText(name.text));
     recordParams(facts, identifierText(name.text), member);
+    recordMember(facts, owner, identifierText(name.text), member);
   }
 }
 
@@ -1067,10 +1103,17 @@ function collectExtensionMember(
 ): { readonly reachedThroughType: boolean } | undefined {
   switch (member.type) {
     case 'function_declaration':
-      return { reachedThroughType: collectExtensionFunction(member, facts, self) };
-    case 'property_declaration':
-      if (!isFilePrivate(member)) boundNames(member, facts.ext);
+      return { reachedThroughType: collectExtensionFunction(member, facts, typeName, self) };
+    case 'property_declaration': {
+      if (isFilePrivate(member)) return { reachedThroughType: false };
+      const names = new Set<string>();
+      boundNames(member, names);
+      for (const name of names) {
+        facts.ext.add(name);
+        recordMember(facts, typeName, name, member);
+      }
       return { reachedThroughType: false };
+    }
     case 'class_declaration':
     case 'protocol_declaration':
     case 'typealias_declaration':
@@ -1085,6 +1128,7 @@ function collectExtensionMember(
     case 'init_declaration':
       if (isFilePrivate(member)) return { reachedThroughType: false };
       recordParams(facts, typeName, member);
+      recordMember(facts, typeName, 'init', member);
       return { reachedThroughType: true };
     default:
       return undefined;
@@ -1110,6 +1154,7 @@ const CALLED_UNNAMED: ReadonlySet<string> = new Set([
 function collectExtensionFunction(
   member: SyntaxNode,
   facts: DeclCollector,
+  typeName: string,
   self: ExtensionSelf,
 ): boolean {
   if (isFilePrivate(member)) return false;
@@ -1117,6 +1162,7 @@ function collectExtensionFunction(
   if (name?.type === 'simple_identifier') {
     facts.ext.add(identifierText(name.text));
     recordParams(facts, identifierText(name.text), member);
+    recordMember(facts, typeName, identifierText(name.text), member);
     // `t()` calls it through a value of T without writing its name, and a
     // `@T` body calls a result builder's `build*` methods unnamed.
     return CALLED_UNNAMED.has(identifierText(name.text));
@@ -1278,6 +1324,7 @@ const emptyCollector = (topLevel?: TopLevelTypes): DeclCollector => ({
   bases: new Map(),
   extended: new Set(),
   params: new Map(),
+  members: new Map(),
   ext: new Set(),
   statics: new Set(),
   extTypes: new Set(),
@@ -1660,6 +1707,7 @@ function recordedDeclarations(facts: DeclCollector): SwiftDeclaredNames {
     ...(facts.bases.size ? { bases: sortedRows(facts.bases) } : {}),
     ...(facts.extended.size ? { extended: sorted(facts.extended) } : {}),
     ...(facts.params.size ? { params: sortedRows(facts.params) } : {}),
+    ...(facts.members.size ? { members: sortedRows(facts.members) } : {}),
     ...(facts.stdOps.size ? { stdOps: sortedRows(facts.stdOps) } : {}),
     ...(facts.anyOps.size ? { anyOps: sorted(facts.anyOps) } : {}),
     ...(facts.retypeOps.size ? { retypeOps: sorted(facts.retypeOps) } : {}),
@@ -2447,6 +2495,7 @@ const isDeclaredNames = (declares: Partial<SwiftDeclaredNames>): boolean =>
   isRowList(declares.bases) &&
   isNameList(declares.extended) &&
   isRowList(declares.params) &&
+  isRowList(declares.members) &&
   isRowList(declares.stdOps) &&
   isNameList(declares.anyOps) &&
   isNameList(declares.retypeOps) &&
@@ -2485,6 +2534,7 @@ const declaredSets = (declares: SwiftDeclaredNames): NonNullable<SwiftNameFacts[
   bases: rowMap(declares.bases),
   extended: nameSet(declares.extended),
   params: rowMap(declares.params),
+  members: rowMap(declares.members),
   ext: nameSet(declares.ext),
   statics: nameSet(declares.statics),
   extTypes: nameSet(declares.extTypes),

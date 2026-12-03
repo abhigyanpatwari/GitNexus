@@ -179,6 +179,24 @@ export const DROPS_FIXTURE: Record<string, string> = {
   'Own/Alias.swift': 'import Drop\n\ntypealias RunnerAlias = Runner\n',
   'Own/AliasUse.swift': 'import Drop\n\nfunc aliasUse(_ r: RunnerAlias) -> RunnerAlias { r }\n',
   'Own/SelfAlias.swift': 'import Drop\n\ntypealias Kept = Holder\n\nfunc selfAlias(_ h: Kept) {}\n',
+  // Values typed by a member's declared type, where resolution records no
+  // edge: an implicit `.init` assigned to a property, a method's result
+  // used through a member, and through an unlabelled extension subscript.
+  'Chain/Runner3.swift':
+    'public struct Runner3 {\n    public init() {}\n    public init(fast: Bool) {}\n}\n',
+  'Chain/Holder3.swift':
+    'public struct Holder3 {\n    public var runner = Runner3()\n    public init() {}\n}\n',
+  'Chain/Worker.swift':
+    'public struct Worker {\n    public init() {}\n    public func run() {}\n}\n',
+  'Chain/Bag.swift': 'public struct Bag {\n    public init() {}\n}\n',
+  'Chain/Bag+Index.swift': 'extension Bag {\n    public subscript(i: Int) -> Int { i }\n}\n',
+  'Chain/Factory3.swift':
+    'public struct Factory3 {\n    public init() {}\n    public func make() -> Worker { Worker() }\n    public func items() -> Bag { Bag() }\n}\n',
+  'App/PropInit.swift':
+    'import Chain\n\nfunc reset(_ h: inout Holder3) {\n    h.runner = .init(fast: true)\n}\n',
+  'App/MethodChain.swift': 'import Chain\n\nfunc chain() {\n    Factory3().make().run()\n}\n',
+  'App/MethodSubscript.swift':
+    'import Chain\n\nfunc first() -> Int {\n    Factory3().items()[0]\n}\n',
   'App/MemberChain.swift':
     'import Drop\n\nfunc use(_ h: Holder) -> Int {\n    let n = h.runner.state\n    return n + n\n}\n',
   'Drop/Label.swift': 'public func label() -> String { "" }\n',

@@ -510,6 +510,22 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
     ]);
   });
 
+  it("keeps what a written member's declared type reaches, where no edge records it", () => {
+    // swiftc: `Runner3.init(fast:)`, `Worker.run()`, `Bag extension.subscript(_:)`.
+    expect(importTargets(result()).get('App/PropInit.swift')).toEqual([
+      'Chain/Holder3.swift',
+      'Chain/Runner3.swift',
+    ]);
+    expect(importTargets(result()).get('App/MethodChain.swift')).toEqual([
+      'Chain/Factory3.swift',
+      'Chain/Worker.swift',
+    ]);
+    expect(importTargets(result()).get('App/MethodSubscript.swift')).toEqual([
+      'Chain/Bag+Index.swift',
+      'Chain/Factory3.swift',
+    ]);
+  });
+
   it('keeps a result-builder method in an extension, called unnamed in a builder body', () => {
     // swiftc: `Sum extension.buildOptional` in Sum+Optional.swift.
     expect(importTargets(result()).get('App/BuilderUse.swift')).toEqual([
