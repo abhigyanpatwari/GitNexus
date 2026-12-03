@@ -160,6 +160,8 @@ export interface PendingRegrouping {
 }
 
 export interface ModuleTreeNode {
+  /** Generated destination for newly indexed files, retained across review edits. */
+  catchAll?: true;
   name: string;
   slug: string;
   files: string[];
@@ -694,6 +696,9 @@ export class WikiGenerator {
       tree.push(node);
     }
 
+    const catchAll = tree.find((node) => node.name === 'Other');
+    if (catchAll) catchAll.catchAll = true;
+
     // Save immutable snapshot for resumability
     await fs.writeFile(snapshotPath, JSON.stringify(tree, null, 2), 'utf-8');
     this.onProgress('grouping', 28, `Created ${tree.length} modules`);
@@ -1218,18 +1223,76 @@ export class WikiGenerator {
       return { ...fullResult, mode: 'incremental' };
     }
 
-    // Add new files to nearest module or "Other"
+    const moduleTree = existingMeta.moduleTree;
+    let treeToSave: ModuleTreeNode[] | null = null;
+    let newOtherPage: string | undefined;
     if (newFiles.length > 0) {
-      if (!existingMeta.moduleFiles['Other']) {
-        existingMeta.moduleFiles['Other'] = [];
+      const reviewedTree = (await this.keepsSavedTree(existingMeta))
+        ? await this.readSavedTree('module_tree.json')
+        : null;
+      const filenames = await fs.readdir(this.wikiDir);
+      const occupied = new Set(filenames.map((name) => name.toLowerCase()));
+      const { leaves, parents } = this.flattenModuleTree([...moduleTree, ...(reviewedTree ?? [])]);
+      for (const { slug } of [...leaves, ...parents]) occupied.add(`${slug.toLowerCase()}.md`);
+
+      // Older generated trees have no marker. Their original snapshot records the grouping.
+      const isLegacyOther = (node: ModuleTreeNode) => !node.catchAll && node.slug === 'other';
+      const legacyOther =
+        [...parents, ...leaves].some(isLegacyOther) &&
+        (await this.readSavedTree('first_module_tree.json'))?.some(
+          (node) => node.name === 'Other' && isLegacyOther(node),
+        );
+      const findCatchAll = (tree: ModuleTreeNode[]) => {
+        const { leaves, parents } = this.flattenModuleTree(tree);
+        const nodes = [...parents, ...leaves];
+        return (
+          nodes.find((node) => node.catchAll) ??
+          (legacyOther ? nodes.find(isLegacyOther) : undefined)
+        );
+      };
+      const addFiles = (
+        tree: ModuleTreeNode[],
+        files: string[],
+        other: ModuleTreeNode | undefined,
+      ): ModuleTreeNode => {
+        if (!other) {
+          let slug = 'other';
+          let suffix = 2;
+          while (occupied.has(`${slug}.md`)) {
+            slug = `other-${suffix}`;
+            suffix++;
+          }
+          let name = 'Other';
+          let number = 2;
+          while (this.findNodeByName(tree, name)) name = `Other ${number++}`;
+          other = { name, slug, files: [] };
+          tree.push(other);
+        }
+        other.catchAll = true;
+        const leaf = other.children?.at(-1) ?? other;
+        leaf.files.push(...files);
+        return leaf;
+      };
+
+      const hadOther = findCatchAll(moduleTree);
+      const leaf = addFiles(moduleTree, newFiles, hadOther);
+      if (!hadOther) newOtherPage = path.join(this.wikiDir, `${leaf.slug}.md`);
+      affectedModules.add(leaf.name);
+      for (const parent of moduleTree) {
+        if (parent.children?.includes(leaf)) affectedModules.add(parent.name);
       }
-      existingMeta.moduleFiles['Other'].push(...newFiles);
-      affectedModules.add('Other');
+      existingMeta.moduleFiles = this.extractModuleFiles(moduleTree);
+
+      if (reviewedTree) {
+        const reviewedFiles = new Set(Object.values(this.extractModuleFiles(reviewedTree)).flat());
+        const missing = newFiles.filter((file) => !reviewedFiles.has(file));
+        if (missing.length > 0) addFiles(reviewedTree, missing, findCatchAll(reviewedTree));
+      }
+      treeToSave = reviewedTree ?? moduleTree;
     }
 
     // Regenerate affected module pages (parallel)
     let pagesGenerated = 0;
-    const moduleTree = existingMeta.moduleTree;
     const affectedArray = Array.from(affectedModules);
 
     this.onProgress('incremental', 20, `Regenerating ${affectedArray.length} module(s)...`);
@@ -1285,20 +1348,30 @@ export class WikiGenerator {
     // Regenerate overview if any pages changed
     if (pagesGenerated > 0) {
       this.onProgress('incremental', 85, 'Updating overview...');
-      await this.generateOverview(moduleTree);
+      try {
+        await this.generateOverview(moduleTree);
+      } catch (error) {
+        // The new page has no owner in the previous metadata until the update completes.
+        if (newOtherPage) await fs.rm(newOtherPage, { force: true });
+        throw error;
+      }
       pagesGenerated++;
     }
 
     // Save updated metadata
     this.onProgress('incremental', 95, 'Saving metadata...');
-    await this.saveWikiMeta({
-      ...existingMeta,
-      fromCommit: currentCommit,
-      generatedAt: new Date().toISOString(),
-      model: this.llmConfig.model,
-      lang: this.effectiveLang(),
-      failedModules: [...this.failedModules],
-    });
+    await this.publishUpdate(
+      {
+        ...existingMeta,
+        fromCommit: currentCommit,
+        generatedAt: new Date().toISOString(),
+        model: this.llmConfig.model,
+        lang: this.effectiveLang(),
+        failedModules: [...this.failedModules],
+      },
+      treeToSave,
+      newOtherPage,
+    );
 
     this.onProgress('done', 100, 'Incremental update complete');
     return { pagesGenerated, mode: 'incremental', failedModules: [...this.failedModules] };
@@ -1579,15 +1652,18 @@ export class WikiGenerator {
    * module a page name that does not come from its name.
    */
   private findModule(tree: ModuleTreeNode[], name: string): ModuleTreeNode | null {
-    const byName = (nodes: ModuleTreeNode[]): ModuleTreeNode | null => {
-      for (const node of nodes) {
-        if (node.name === name) return node;
-        const found = byName(node.children ?? []);
+    return this.findNodeByName(tree, name) ?? this.findNodeBySlug(tree, this.slugify(name));
+  }
+
+  private findNodeByName(tree: ModuleTreeNode[], name: string): ModuleTreeNode | null {
+    for (const node of tree) {
+      if (node.name === name) return node;
+      if (node.children) {
+        const found = this.findNodeByName(node.children, name);
         if (found) return found;
       }
-      return null;
-    };
-    return byName(tree) ?? this.findNodeBySlug(tree, this.slugify(name));
+    }
+    return null;
   }
 
   private findNodeBySlug(tree: ModuleTreeNode[], slug: string): ModuleTreeNode | null {
@@ -1666,6 +1742,40 @@ export class WikiGenerator {
       JSON.stringify(meta, null, 2),
       'utf-8',
     );
+  }
+
+  /**
+   * Save the metadata of an incremental update, and the tree it added new files
+   * to. Until meta.json records the update, the previous metadata owns neither
+   * the new page nor the saved tree: a failed save takes both back, so a retry
+   * does not find its own page occupying the name or its own tree looking like
+   * a review edit.
+   */
+  private async publishUpdate(
+    meta: WikiMeta,
+    tree: ModuleTreeNode[] | null,
+    newPage: string | undefined,
+  ): Promise<void> {
+    const treePath = path.join(this.wikiDir, 'module_tree.json');
+    /** The saved tree before this save: null when there was none, undefined while unread. */
+    let previousTree: string | null | undefined;
+    try {
+      if (tree) {
+        previousTree = await fs
+          .readFile(treePath, 'utf-8')
+          .catch((error: NodeJS.ErrnoException) => {
+            if (error.code === 'ENOENT') return null;
+            throw error;
+          });
+        await this.saveModuleTree(tree);
+      }
+      await this.saveWikiMeta(meta);
+    } catch (error) {
+      if (newPage) await fs.rm(newPage, { force: true });
+      if (previousTree === null) await fs.rm(treePath, { force: true });
+      else if (previousTree !== undefined) await fs.writeFile(treePath, previousTree, 'utf-8');
+      throw error;
+    }
   }
 
   private async saveModuleTree(tree: ModuleTreeNode[]): Promise<void> {
