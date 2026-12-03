@@ -397,11 +397,23 @@ function keepAppliedMacros(
 ): void {
   for (const name of written)
     for (const spec of macros.get(name) ?? []) {
-      if (spec.startsWith('named:'))
-        for (const index of lists) keepAll(kept, index.byId.get(spec.slice('named:'.length)));
-      else if (spec === 'arbitrary')
-        for (const index of candidates) if (index.byId.has(name)) keepAll(kept, index.files);
+      if (spec.startsWith('named:')) keepDeclaring(lists, spec.slice('named:'.length), kept);
+      else if (spec === 'arbitrary') keepDeclaringModules(candidates, name, kept);
     }
+}
+
+/** Keep the files of `lists` declaring `name`. */
+function keepDeclaring(lists: readonly ListIndex[], name: string, kept: Set<string>): void {
+  for (const index of lists) keepAll(kept, index.byId.get(name));
+}
+
+/** Keep every file of each candidate list declaring `name`. */
+function keepDeclaringModules(
+  candidates: readonly ListIndex[],
+  name: string,
+  kept: Set<string>,
+): void {
+  for (const index of candidates) if (index.byId.has(name)) keepAll(kept, index.files);
 }
 
 /** Index what one file of known declarations declares. */
@@ -416,14 +428,11 @@ function indexDeclarations(
   addAll(index.byImplicit, declares.statics, file);
   addAll(index.byOp, declares.ops, file);
   for (const [name, types] of declares.results) pushTo(index.results, name, types);
-  for (const [type, names] of declares.supers)
-    for (const name of names) addTo(index.supers, type, name);
-  for (const [type, names] of declares.bases)
-    for (const name of names) addTo(index.bases, type, name);
+  addRows(index.supers, declares.supers);
+  addRows(index.bases, declares.bases);
   addAll(index.byExtended, declares.extended, file);
   addAll(index.byExtType, declares.extTypes, file);
-  for (const [name, types] of declares.params)
-    for (const type of types) addTo(index.params, name, type);
+  addRows(index.params, declares.params);
   for (const [key, types] of declares.members) {
     addMember(index.members, key, types, file);
     addFile(index.byMember, key.slice(key.indexOf('.') + 1), file);
@@ -433,17 +442,38 @@ function indexDeclarations(
   for (const token of declares.retypeOps) index.retypes.add(token);
   for (const type of declares.types) index.types.add(type);
   for (const type of declares.extTypes) index.types.add(type);
-  for (const [op, types] of declares.stdOps) {
+  indexStandardOperators(index, declares.stdOps, file);
+}
+
+/** Add each name of each row to the set `into` holds for the row's key. */
+function addRows(
+  into: Map<string, Set<string>>,
+  rows: ReadonlyMap<string, ReadonlySet<string>>,
+): void {
+  for (const [key, names] of rows) for (const name of names) addTo(into, key, name);
+}
+
+/** Index the standard-operator overloads of a file: by token, and by token
+ *  within each operand type. */
+function indexStandardOperators(
+  index: Pick<ListIndex, 'byToken' | 'byOperand'>,
+  stdOps: ReadonlyMap<string, ReadonlySet<string>>,
+  file: string,
+): void {
+  for (const [op, types] of stdOps) {
     addFile(index.byToken, op, file);
-    for (const type of types) {
-      let byToken = index.byOperand.get(type);
-      if (byToken === undefined) {
-        byToken = new Map();
-        index.byOperand.set(type, byToken);
-      }
-      addFile(byToken, op, file);
-    }
+    for (const type of types) addFile(operandIndex(index.byOperand, type), op, file);
   }
+}
+
+/** The overloads of one operand type, by token (created when absent). */
+function operandIndex(byOperand: Map<string, FilesByName>, type: string): FilesByName {
+  let byToken = byOperand.get(type);
+  if (byToken === undefined) {
+    byToken = new Map();
+    byOperand.set(type, byToken);
+  }
+  return byToken;
 }
 
 /** Per run (one `indexes` per run, so an index lives only while its run
@@ -524,27 +554,20 @@ export function swiftOnDemandImportTargets(
   ];
   const lists = [...candidates, ...ownModuleIndexes(run, parsed, indexes, factsOf)];
   const kept = new Set<string>();
-  for (const index of lists) {
-    keepAll(kept, index.unknown);
-    for (const name of uses.implicit) keepAll(kept, index.byImplicit.get(name));
-    for (const op of uses.ops) keepAll(kept, index.byOp.get(op));
-  }
+  keepSpelledNames(lists, uses, kept);
   const reached = reachNames(lists, uses.ids, kept);
   keepAppliedMacros(candidates, lists, uses.ids, macros, kept);
   // The declared results of what it reaches, in candidate files and, for a
   // name it does not declare itself (a call of its own name binds there), in
   // its own modules' files: operands of its operators, and values it has.
   const declared = facts?.declares?.top;
+  const scope = (name: string) => (declared?.has(name) === true ? candidates : lists);
   const results = new Set<string>();
   for (const name of reached)
-    for (const index of declared?.has(name) === true ? candidates : lists)
-      addResultTypes(index.results.get(name), results);
+    for (const index of scope(name)) addResultTypes(index.results.get(name), results);
   const values = new Set(results);
   // An implicit `.init(...)` may be of a parameter type of what it reaches.
-  if (uses.implicit.has('init'))
-    for (const name of reached)
-      for (const index of declared?.has(name) === true ? candidates : lists)
-        for (const type of index.params.get(name) ?? []) values.add(type);
+  if (uses.implicit.has('init')) addParameterTypes(reached, scope, values);
   keepValueMembers(lists, reached, values, kept);
   keepOverloads(lists, uses, reached, results, kept);
   keepConformanceDefaults(lists, facts?.declares, uses.ids, kept);
@@ -554,6 +577,33 @@ export function swiftOnDemandImportTargets(
   // An importer answered from its module's shared index never targets itself.
   kept.delete(parsed.filePath);
   return kept;
+}
+
+/** Keep the files without known declarations, the files declaring an
+ *  implicit member the importer writes, and those declaring an operator it
+ *  uses. */
+function keepSpelledNames(
+  lists: readonly ListIndex[],
+  uses: NonNullable<SwiftNameFacts['uses']>,
+  kept: Set<string>,
+): void {
+  for (const index of lists) {
+    keepAll(kept, index.unknown);
+    for (const name of uses.implicit) keepAll(kept, index.byImplicit.get(name));
+    for (const op of uses.ops) keepAll(kept, index.byOp.get(op));
+  }
+}
+
+/** Add to `values` the parameter types of each function (by name) and
+ *  initializer (by type) the importer reaches. */
+function addParameterTypes(
+  reached: ReadonlySet<string>,
+  scope: (name: string) => readonly ListIndex[],
+  values: Set<string>,
+): void {
+  for (const name of reached)
+    for (const index of scope(name))
+      for (const type of index.params.get(name) ?? []) values.add(type);
 }
 
 /** What the files of the importer's own modules (its own file included)
@@ -671,16 +721,26 @@ function reachNames(
       // calls `Base.configure()`), so its base is reached too.
       for (const base of index.bases.get(name) ?? []) reach(base);
     }
-    const released = waiting.get(name);
-    if (released !== undefined) {
-      waiting.delete(name);
-      for (const alias of released) {
-        kept.add(alias.file);
-        for (const name of alias.of) reach(name);
-      }
-    }
+    releaseWaiting(waiting, name, reach, kept);
   }
   return reached;
+}
+
+/** An alias in a type body waited on its owner `name`, which is reached now:
+ *  its file is kept and what it stands for is reached. */
+function releaseWaiting(
+  waiting: Map<string, IndexedAlias[]>,
+  name: string,
+  reach: (name: string) => void,
+  kept: Set<string>,
+): void {
+  const released = waiting.get(name);
+  if (released === undefined) return;
+  waiting.delete(name);
+  for (const alias of released) {
+    kept.add(alias.file);
+    for (const stands of alias.of) reach(stands);
+  }
 }
 
 /** A type the importer declares or extends takes, for each protocol it

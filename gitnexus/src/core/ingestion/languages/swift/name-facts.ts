@@ -890,16 +890,11 @@ function collectTypeMember(
   if (isFilePrivate(member)) return;
   switch (member.type) {
     case 'enum_entry':
-      for (const name of member.childrenForFieldName('name'))
-        if (name.type === 'simple_identifier') facts.statics.add(identifierText(name.text));
+      recordEnumCases(member, facts);
       break;
-    case 'property_declaration': {
-      if (isStaticMember(member)) boundNames(member, facts.statics);
-      const names = new Set<string>();
-      boundNames(member, names);
-      for (const name of names) recordMember(facts, owner, name, member);
+    case 'property_declaration':
+      recordTypeProperty(member, facts, owner);
       break;
-    }
     case 'typealias_declaration':
       recordAlias(member, facts, owner);
       break;
@@ -916,20 +911,38 @@ function collectTypeMember(
     case 'subscript_declaration':
       recordMember(facts, owner, 'subscript', member);
       break;
-    case 'class_declaration': {
-      // A parse error in a nested type's header can hide what follows.
-      assertParsed(member);
-      const name = member.childForFieldName('name');
-      if (name?.type === 'type_identifier') recordSupers(member, facts, identifierText(name.text));
-      const nested = member.childForFieldName('body');
-      if (declarationKind(member) !== 'extension' && nested !== null) bodies.push(nested);
+    case 'class_declaration':
+      collectNestedType(member, facts, bodies);
       break;
-    }
   }
 }
 
-/** A function of a type body: a custom operator, a standard-operator
- *  overload, or a static method. */
+/** The cases of an `enum_entry`. */
+function recordEnumCases(entry: SyntaxNode, facts: DeclCollector): void {
+  for (const name of entry.childrenForFieldName('name'))
+    if (name.type === 'simple_identifier') facts.statics.add(identifierText(name.text));
+}
+
+/** A stored or computed property of a type body: a static one is reached by
+ *  an implicit member, any one as a member of `owner`. */
+function recordTypeProperty(member: SyntaxNode, facts: DeclCollector, owner: string): void {
+  if (isStaticMember(member)) boundNames(member, facts.statics);
+  const names = new Set<string>();
+  boundNames(member, names);
+  for (const name of names) recordMember(facts, owner, name, member);
+}
+
+/** A type nested in a type body: its inheritance clauses, and its body
+ *  (an extension's has none to walk). */
+function collectNestedType(member: SyntaxNode, facts: DeclCollector, bodies: SyntaxNode[]): void {
+  // A parse error in a nested type's header can hide what follows.
+  assertParsed(member);
+  const name = member.childForFieldName('name');
+  if (name?.type === 'type_identifier') recordSupers(member, facts, identifierText(name.text));
+  const nested = member.childForFieldName('body');
+  if (declarationKind(member) !== 'extension' && nested !== null) bodies.push(nested);
+}
+
 function collectTypeFunction(member: SyntaxNode, facts: DeclCollector, owner: string): void {
   const name = functionName(member);
   const op = customOperatorOf(name);
@@ -1674,25 +1687,29 @@ const MACRO_NAME_KINDS: ReadonlySet<string> = new Set(['named', 'prefixed', 'suf
  *  as `arbitrary`. */
 function recordMacro(decl: SyntaxNode, facts: DeclCollector, name: string): void {
   const specs = new Set<string>();
-  for (const attribute of attributesOf(decl)) {
-    let afterNames = false;
-    for (const part of attribute.namedChildren) {
-      if (part?.type === 'simple_identifier') {
-        if (part.text === 'names') afterNames = true;
-        else if (afterNames) specs.add(part.text === 'overloaded' ? 'overloaded' : 'arbitrary');
-      } else if (afterNames && part?.type === 'call_expression') {
-        const kind = part.namedChildren[0]?.text ?? '';
-        const argument =
-          part.namedChildren[1]?.namedChildren[0]?.namedChildren[0]?.namedChildren[0];
-        specs.add(
-          MACRO_NAME_KINDS.has(kind) && argument?.type === 'simple_identifier'
-            ? `${kind}:${identifierText(argument.text)}`
-            : 'arbitrary',
-        );
-      }
-    }
-  }
+  for (const attribute of attributesOf(decl)) macroNameSpecs(attribute, specs);
   if (specs.size > 0) addTypes(facts.macros, name, specs);
+}
+
+/** The specs of the `names:` clauses in one attribute of a macro. */
+function macroNameSpecs(attribute: SyntaxNode, specs: Set<string>): void {
+  let afterNames = false;
+  for (const part of attribute.namedChildren) {
+    if (part?.type === 'simple_identifier') {
+      if (part.text === 'names') afterNames = true;
+      else if (afterNames) specs.add(part.text === 'overloaded' ? 'overloaded' : 'arbitrary');
+    } else if (afterNames && part?.type === 'call_expression') specs.add(macroCallSpec(part));
+  }
+}
+
+/** The spec of one `named(x)`, `prefixed(x)` or `suffixed(x)` clause; any
+ *  other form counts as `arbitrary`. */
+function macroCallSpec(call: SyntaxNode): string {
+  const kind = call.namedChildren[0]?.text ?? '';
+  const argument = call.namedChildren[1]?.namedChildren[0]?.namedChildren[0]?.namedChildren[0];
+  return MACRO_NAME_KINDS.has(kind) && argument?.type === 'simple_identifier'
+    ? `${kind}:${identifierText(argument.text)}`
+    : 'arbitrary';
 }
 
 function collectTopLevelProtocolOrAlias(decl: SyntaxNode, facts: DeclCollector): void {
@@ -1796,25 +1813,30 @@ function collectDeclarations(root: SyntaxNode): {
 /** The collected declarations as recorded facts: sorted, empty categories
  *  omitted. */
 function recordedDeclarations(facts: DeclCollector): SwiftDeclaredNames {
-  return {
-    ...(facts.top.size ? { top: sorted(facts.top) } : {}),
-    ...(facts.ops.size ? { ops: sorted(facts.ops) } : {}),
-    ...(facts.results.size ? { results: sortedRows(facts.results) } : {}),
-    ...(facts.supers.size ? { supers: sortedRows(facts.supers) } : {}),
-    ...(facts.bases.size ? { bases: sortedRows(facts.bases) } : {}),
-    ...(facts.extended.size ? { extended: sorted(facts.extended) } : {}),
-    ...(facts.params.size ? { params: sortedRows(facts.params) } : {}),
-    ...(facts.members.size ? { members: sortedRows(facts.members) } : {}),
-    ...(facts.macros.size ? { macros: sortedRows(facts.macros) } : {}),
-    ...(facts.applied.size ? { applied: sortedRows(facts.applied) } : {}),
-    ...(facts.stdOps.size ? { stdOps: sortedRows(facts.stdOps) } : {}),
-    ...(facts.anyOps.size ? { anyOps: sorted(facts.anyOps) } : {}),
-    ...(facts.retypeOps.size ? { retypeOps: sorted(facts.retypeOps) } : {}),
-    ...(facts.types.size ? { types: sorted(facts.types) } : {}),
-    ...(facts.ext.size ? { ext: sorted(facts.ext) } : {}),
-    ...(facts.statics.size ? { statics: sorted(facts.statics) } : {}),
-    ...(facts.extTypes.size ? { extTypes: sorted(facts.extTypes) } : {}),
-  };
+  const rows = (entries: ReadonlyMap<string, ReadonlySet<string>>) =>
+    entries.size === 0 ? undefined : sortedRows(entries);
+  const categories: [keyof SwiftDeclaredNames, readonly unknown[] | undefined][] = [
+    ['top', sorted(facts.top)],
+    ['ops', sorted(facts.ops)],
+    ['results', rows(facts.results)],
+    ['supers', rows(facts.supers)],
+    ['bases', rows(facts.bases)],
+    ['extended', sorted(facts.extended)],
+    ['params', rows(facts.params)],
+    ['members', rows(facts.members)],
+    ['macros', rows(facts.macros)],
+    ['applied', rows(facts.applied)],
+    ['stdOps', rows(facts.stdOps)],
+    ['anyOps', sorted(facts.anyOps)],
+    ['retypeOps', sorted(facts.retypeOps)],
+    ['types', sorted(facts.types)],
+    ['ext', sorted(facts.ext)],
+    ['statics', sorted(facts.statics)],
+    ['extTypes', sorted(facts.extTypes)],
+  ];
+  return Object.fromEntries(
+    categories.filter(([, value]) => value !== undefined),
+  ) as SwiftDeclaredNames;
 }
 
 /** Parents of a `.` that is not an implicit member: a member access, a

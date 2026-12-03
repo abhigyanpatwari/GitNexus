@@ -868,7 +868,7 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
   it('records no uses for a file with a parse error (`consume x`), so it keeps every edge', () => {
     expect(
       factsOf('import Mod\n\nfunc f() {\n    let y = consume xval\n}', 'App/U.swift').uses,
-    ).toBe(undefined);
+    ).toBeUndefined();
   });
 
   it.each([
