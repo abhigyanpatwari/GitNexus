@@ -42,15 +42,19 @@ function importedMacros(
   // A local macro enters path scope through its use, including a renamed use.
   if (!('importedName' in source) || source.targetRaw !== source.importedName) return [];
   const local = scope.bindings.get(source.importedName) ?? [];
-  const last = local
-    .filter(
-      ({ def }) =>
-        def.type === 'Macro' &&
-        def.declarationRange !== undefined &&
-        source.atRange !== undefined &&
-        precedes(def.declarationRange, source.atRange),
-    )
-    .at(-1);
+  // The last matching declaration wins (the target library has no findLast).
+  let last: (typeof local)[number] | undefined;
+  for (const binding of local) {
+    const { def } = binding;
+    if (
+      def.type === 'Macro' &&
+      def.declarationRange !== undefined &&
+      source.atRange !== undefined &&
+      precedes(def.declarationRange, source.atRange)
+    ) {
+      last = binding;
+    }
+  }
   return last === undefined ? [] : [last.def];
 }
 

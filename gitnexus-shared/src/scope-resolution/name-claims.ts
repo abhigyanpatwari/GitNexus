@@ -145,11 +145,10 @@ function usableBindings(
 /** Expose provenance only in namespaces retained by the import path. */
 function usableImports(
   imports: readonly ImportEdge[],
-  purpose: NameLookupOptions['purpose'],
+  purpose: NonNullable<NameLookupOptions['purpose']> = 'value',
 ): readonly ImportEdge[] {
-  const namespace = purpose ?? 'value';
   if (!imports.some((edge) => edge.bindingNamespaces !== undefined)) return imports;
-  return imports.filter((edge) => edge.bindingNamespaces?.includes(namespace) ?? true);
+  return imports.filter((edge) => edge.bindingNamespaces?.includes(purpose) ?? true);
 }
 
 export function rangesOverlap(a: Range, b: Range): boolean {
