@@ -81,7 +81,7 @@ const basename = (arg: string) => arg.slice(arg.lastIndexOf('/') + 1);
 // ponytail: no `\` escapes, `${VAR}` expansion, `#` comments or unterminated-quote
 // errors; add them when a real shebang needs one.
 const splitString = (text: string): string[] =>
-  (text.match(/(?:[^\s"']+|"[^"]*"|'[^']*')+/g) ?? []).map((arg) => arg.replace(/["']/g, ''));
+  (text.match(/(?:[^\s"']|"[^"]*"|'[^']*')+/g) ?? []).map((arg) => arg.replace(/["']/g, ''));
 
 /** The index past the options from `start`, skipping the arguments of `withArgument` options. */
 function skipOptions(
@@ -107,8 +107,11 @@ function skipOptions(
 export function shebangInterpreter(sourceText: string): string | undefined {
   if (!sourceText.startsWith('#!')) return undefined;
   const line = sourceText.slice(2, SHEBANG_HEAD_BYTES).split('\n', 1)[0];
-  const [, interpreter, argument] = /^[ \t]*([^ \t]+)[ \t]*(.*?)[ \t]*$/s.exec(line) ?? [];
+  // ponytail: rejoining the argument's words with one space changes only spacing
+  // inside it, which no interpreter name or option depends on.
+  const [interpreter, ...rest] = line.split(/[ \t]+/).filter(Boolean);
   if (interpreter === undefined) return undefined;
+  const argument = rest.join(' ');
   let command: string | undefined = interpreter;
   let args = argument ? [argument] : [];
   if (basename(interpreter) === 'env') {
