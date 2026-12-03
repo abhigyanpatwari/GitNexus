@@ -4722,32 +4722,41 @@ void run() {
   q(x);
   noLoss(cx);
 }
+
+void callTopConstPtr() {
+  int x = 1;
+  int* const topConstPtr = &x;
+  p(topConstPtr);
+}
 `,
   });
 
-  const resolvedClassMap = (callee: string) => {
+  const resolvedClassMap = (caller: string, callee: string) => {
     const res = fixture();
     return getRelationships(res, 'CALLS')
-      .filter((c) => c.source === 'run' && c.target === callee)
+      .filter((c) => c.source === caller && c.target === callee)
       .map((c) => res.graph.getNode(c.rel.targetId)?.properties.parameterTypeClasses);
   };
 
-  it('selects int& vs const int& and int* vs const int* overloads', () => {
-    expect(resolvedClassMap('f')).toEqual([
+  it('selects int& vs const int& and int* vs const int* overloads (including int* const)', () => {
+    expect(resolvedClassMap('run', 'f')).toEqual([
       [{ base: 'int', cv: 'none', indirection: 'lvalue-ref', pointerDepth: 0 }],
       [{ base: 'int', cv: 'const', indirection: 'lvalue-ref', pointerDepth: 0 }],
     ]);
-    expect(resolvedClassMap('p')).toEqual([
+    expect(resolvedClassMap('run', 'p')).toEqual([
       [{ base: 'int', cv: 'none', indirection: 'pointer', pointerDepth: 1 }],
       [{ base: 'int', cv: 'const', indirection: 'pointer', pointerDepth: 1 }],
+    ]);
+    expect(resolvedClassMap('callTopConstPtr', 'p')).toEqual([
+      [{ base: 'int', cv: 'none', indirection: 'pointer', pointerDepth: 1 }],
     ]);
   });
 
   it('ranks added const ahead of standard conversion and rejects cv-loss in favor of arithmetic fallback', () => {
-    expect(resolvedClassMap('q')).toEqual([
+    expect(resolvedClassMap('run', 'q')).toEqual([
       [{ base: 'int', cv: 'const', indirection: 'lvalue-ref', pointerDepth: 0 }],
     ]);
-    expect(resolvedClassMap('noLoss')).toEqual([
+    expect(resolvedClassMap('run', 'noLoss')).toEqual([
       [{ base: 'double', cv: 'none', indirection: 'value', pointerDepth: 0 }],
     ]);
   });

@@ -36,12 +36,19 @@ export function hasCppUserDefinedConversion(
   paramType: string,
   paramTypeClass?: ParameterTypeClass,
 ): boolean {
-  const targets = userDefinedConversions.get(conversionKey(argType, paramType));
+  let targets = userDefinedConversions.get(conversionKey(argType, paramType));
+  if (targets === undefined && argType.includes('::')) {
+    const simpleArgType = argType.split('::').pop() ?? '';
+    if (simpleArgType !== '' && !isAmbiguousClassName(simpleArgType)) {
+      targets = userDefinedConversions.get(conversionKey(simpleArgType, paramType));
+    }
+  }
   if (targets === undefined || targets.length === 0) return false;
   for (const targetTypeClass of targets) {
     if (targetTypeClass === undefined) return true;
     if (paramTypeClass === undefined || paramTypeClass.indirection === 'unknown') return true;
     if (isCppPointerTypeClass(targetTypeClass) !== isCppPointerTypeClass(paramTypeClass)) continue;
+    if (targetTypeClass.pointerDepth !== paramTypeClass.pointerDepth) continue;
     if (Number.isFinite(cvConversionCost(targetTypeClass, paramTypeClass))) return true;
   }
   return false;

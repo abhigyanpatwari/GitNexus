@@ -1484,17 +1484,19 @@ function inferCppTemporaryConstructedType(node: SyntaxNode): string {
   if (node.type === 'compound_literal_expression') {
     const typeNode = node.childForFieldName('type');
     if (typeNode === null) return '';
-    return normalizeCppParamType(normalizeCppTypeText(typeNode.text));
+    return normalizeCppParamType(typeNode.text);
   }
   if (node.type === 'call_expression') {
     const callee = node.childForFieldName('function');
     if (callee === null) return '';
-    const rawName =
-      callee.type === 'qualified_identifier'
-        ? (callee.childForFieldName('name')?.text ?? '')
-        : callee.text;
-    const candidate = normalizeCppParamType(rawName);
-    if (candidate !== '' && isKnownClassName(node, candidate)) return candidate;
+    const candidate = normalizeCppParamType(callee.text);
+    if (candidate === '') return '';
+    if (callee.type === 'qualified_identifier') {
+      const leaf = unwrapCppQualifiedNameNode(callee);
+      const simpleName = leaf !== null ? normalizeCppParamType(leaf.text) : '';
+      return simpleName !== '' && isKnownClassName(node, simpleName) ? candidate : '';
+    }
+    if (isKnownClassName(node, candidate)) return candidate;
   }
   return '';
 }
@@ -1813,6 +1815,20 @@ function normalizeCppTypeText(text: string): string {
   return t;
 }
 
+function collectNodeTypeNames(
+  cur: SyntaxNode,
+  enumNames: Set<string>,
+  classNames: Set<string>,
+): void {
+  const nameNode = cur.childForFieldName('name');
+  if (nameNode === null) return;
+  if (cur.type === 'enum_specifier') {
+    enumNames.add(nameNode.text);
+  } else if (cur.type === 'class_specifier' || cur.type === 'struct_specifier') {
+    classNames.add(normalizeCppParamType(nameNode.text));
+  }
+}
+
 function ensureTypeNamesIndexed(node: SyntaxNode): {
   enumNames: Set<string>;
   classNames: Set<string>;
@@ -1828,13 +1844,7 @@ function ensureTypeNamesIndexed(node: SyntaxNode): {
   while (stack.length > 0) {
     const cur = stack.pop();
     if (cur === undefined) continue;
-    if (cur.type === 'enum_specifier') {
-      const name = cur.childForFieldName('name');
-      if (name !== null) enumNames.add(name.text);
-    } else if (cur.type === 'class_specifier' || cur.type === 'struct_specifier') {
-      const name = cur.childForFieldName('name');
-      if (name !== null) classNames.add(normalizeCppParamType(name.text));
-    }
+    collectNodeTypeNames(cur, enumNames, classNames);
     for (let i = 0; i < cur.childCount; i++) {
       const child = cur.child(i);
       if (child !== null) stack.push(child);

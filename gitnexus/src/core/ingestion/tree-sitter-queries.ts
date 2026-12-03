@@ -1830,9 +1830,11 @@ export const CPP_QUERIES = `
 ; Destructors (destructor_name is distinct from identifier in tree-sitter-cpp)
 (function_definition declarator: (function_declarator declarator: (qualified_identifier name: (destructor_name) @name))) @definition.method
 
-; Out-of-class conversion operators (Celsius::operator double() const {})
+; Out-of-class conversion operators (Celsius::operator double(), A::B::Celsius::operator double())
 (function_definition declarator: (qualified_identifier name: (operator_cast) @name)) @definition.method
 (function_definition declarator: (qualified_identifier name: (qualified_identifier name: (operator_cast) @name))) @definition.method
+(function_definition declarator: (qualified_identifier name: (qualified_identifier name: (qualified_identifier name: (operator_cast) @name)))) @definition.method
+(function_definition declarator: (qualified_identifier name: (qualified_identifier name: (qualified_identifier name: (qualified_identifier name: (operator_cast) @name))))) @definition.method
 
 ; Nested qualifiers (void N::Box::save() {}, Outer::Inner::~Inner()): the
 ; provider's detached-owner hook derives the owner; the capture names the leaf.

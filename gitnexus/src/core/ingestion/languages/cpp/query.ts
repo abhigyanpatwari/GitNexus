@@ -132,11 +132,12 @@ const CPP_SCOPE_QUERY = `
 
 ;; Unwrap return-type declarators in the provider. An ordinary function with
 ;; a bare name has its own query above and needs no detached-owner lookup.
+;; Matching (qualified_identifier) directly captures out-of-line conversion
+;; operators (A::B::C::operator T() const {}) at arbitrary qualifier depth.
 (function_definition
   declarator: [
     (function_declarator declarator: [(qualified_identifier) (parenthesized_declarator)])
-    (qualified_identifier name: (operator_cast))
-    (qualified_identifier name: (qualified_identifier name: (operator_cast)))
+    (qualified_identifier)
     (pointer_declarator)
     (reference_declarator)
     (parenthesized_declarator)

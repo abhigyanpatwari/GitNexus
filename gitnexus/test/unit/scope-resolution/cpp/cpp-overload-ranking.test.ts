@@ -1,5 +1,6 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ParameterTypeClass, SymbolDefinition } from 'gitnexus-shared';
+import { classifyCppParameterType } from '../../../../src/core/ingestion/languages/cpp/arity-metadata.js';
 import {
   CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES,
   cppConversionRank,
@@ -336,9 +337,19 @@ describe('narrowOverloadCandidates with C++ template partial ordering (#1635)', 
 
 describe('cppConversionRank cv-qualifier ranking (#1893 A4)', () => {
   it('scores cv-preserving matches ahead of added const and rejects cv loss', () => {
-    expect(cppConversionRank('int', 'int', value('int'), lvalueRef('int'))).toBe(0);
-    expect(cppConversionRank('int', 'int', value('int'), constRef('int'))).toBeLessThan(1);
-    expect(cppConversionRank('int', 'int', value('int'), constRef('int'))).toBeGreaterThan(0);
+    expect(cppConversionRank('int', 'int', lvalueRef('int'), lvalueRef('int'))).toBe(0);
+    expect(cppConversionRank('int', 'int', lvalueRef('int'), constRef('int'))).toBeLessThan(1);
+    expect(cppConversionRank('int', 'int', lvalueRef('int'), constRef('int'))).toBeGreaterThan(0);
+    // Top-level const on a pointer parameter/local (int* const p) is discarded on copy.
+    expect(classifyCppParameterType('int', '* const p', 'int* const p')).toEqual(pointer('int'));
+    expect(
+      cppConversionRank(
+        'int',
+        'int',
+        classifyCppParameterType('int', '* const p', 'int* const p'),
+        pointer('int'),
+      ),
+    ).toBe(0);
     expect(cppConversionRank('int', 'int', constValue('int'), lvalueRef('int'))).toBe(Infinity);
     expect(cppConversionRank('int', 'int', constPointer('int'), pointer('int'))).toBe(Infinity);
     expect(cppConversionRank('int', 'int', pointer('int'), constPointer('int'))).toBeGreaterThan(0);
@@ -355,9 +366,10 @@ describe('cppConversionRank cv-qualifier ranking (#1893 A4)', () => {
     const byConstRef = mkDef('f:cref', ['int'], [constRef('int')]);
     const byDouble = mkDef('f:double', ['double'], [value('double')]);
 
+    // Explicitly model an lvalue reference argument (non-const lvalue binds to int&).
     expect(
       narrowOverloadCandidates([byRef, byConstRef], 1, ['int'], {
-        argumentTypeClasses: [value('int')],
+        argumentTypeClasses: [lvalueRef('int')],
         conversionRankFn: cppConversionRank,
       }).map((d) => d.nodeId),
     ).toEqual(['f:ref']);
@@ -372,7 +384,7 @@ describe('cppConversionRank cv-qualifier ranking (#1893 A4)', () => {
     // Added const qualification still beats standard conversion (double).
     expect(
       narrowOverloadCandidates([byConstRef, byDouble], 1, ['int'], {
-        argumentTypeClasses: [value('int')],
+        argumentTypeClasses: [lvalueRef('int')],
         conversionRankFn: cppConversionRank,
       }).map((d) => d.nodeId),
     ).toEqual(['f:cref']);
@@ -387,9 +399,16 @@ describe('cppConversionRank cv-qualifier ranking (#1893 A4)', () => {
 
     const byPtr = mkDef('p:ptr', ['int'], [pointer('int')]);
     const byConstPtr = mkDef('p:cptr', ['int'], [constPointer('int')]);
+    const topConstPtr = classifyCppParameterType('int', '* const p', 'int* const p');
     expect(
       narrowOverloadCandidates([byPtr, byConstPtr], 1, ['int'], {
         argumentTypeClasses: [pointer('int')],
+        conversionRankFn: cppConversionRank,
+      }).map((d) => d.nodeId),
+    ).toEqual(['p:ptr']);
+    expect(
+      narrowOverloadCandidates([byPtr, byConstPtr], 1, ['int'], {
+        argumentTypeClasses: [topConstPtr],
         conversionRankFn: cppConversionRank,
       }).map((d) => d.nodeId),
     ).toEqual(['p:ptr']);
@@ -410,6 +429,7 @@ describe('conversion operator UDC registration (#1893 A3)', () => {
         struct Celsius {
           operator double() const { return 1.0; }
           operator const char*() const { return "c"; }
+          operator int*() const { return nullptr; }
         };
         struct ExplicitCelsius {
           explicit operator double() const { return 2.0; }
@@ -428,6 +448,15 @@ describe('conversion operator UDC registration (#1893 A3)', () => {
     expect(hasCppUserDefinedConversion('Celsius', 'char', constPointer('char'))).toBe(true);
     expect(hasCppUserDefinedConversion('Celsius', 'char', pointer('char'))).toBe(false);
     expect(hasCppUserDefinedConversion('Celsius', 'char', value('char'))).toBe(false);
+    expect(hasCppUserDefinedConversion('Celsius', 'int', pointer('int'))).toBe(true);
+    expect(
+      hasCppUserDefinedConversion('Celsius', 'int', {
+        base: 'int',
+        cv: 'none',
+        indirection: 'pointer',
+        pointerDepth: 2,
+      }),
+    ).toBe(false);
     expect(hasCppUserDefinedConversion('ExplicitCelsius', 'double', value('double'))).toBe(false);
     expect(hasCppUserDefinedConversion('DeletedCelsius', 'int', value('int'))).toBe(false);
   });

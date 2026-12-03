@@ -185,8 +185,14 @@ export function classifyCppParameterType(
   const source = fullParameterText ?? `${rawType} ${declaratorText ?? ''}`.trim();
   if (rawType === 'unknown') return unknownTypeClass('unknown');
 
-  const hasConst = /\bconst\b/.test(source);
-  const hasVolatile = /\bvolatile\b/.test(source);
+  const pointerDepth = (source.match(/\*/g) ?? []).length;
+  // For pointer declarations (`T* const p` vs `const T* p`), C++ discards
+  // top-level cv-qualifiers on the pointer value itself when passing by value;
+  // only pointee qualifiers before the last `*` constrain pointer conversions.
+  const lastStar = pointerDepth > 0 ? source.lastIndexOf('*') : -1;
+  const cvSource = lastStar >= 0 ? source.slice(0, lastStar) : source;
+  const hasConst = /\bconst\b/.test(cvSource);
+  const hasVolatile = /\bvolatile\b/.test(cvSource);
   const cv: ParameterTypeClass['cv'] =
     hasConst && hasVolatile
       ? 'const volatile'
@@ -196,7 +202,6 @@ export function classifyCppParameterType(
           ? 'volatile'
           : 'none';
 
-  const pointerDepth = (source.match(/\*/g) ?? []).length;
   const indirection: ParameterTypeClass['indirection'] =
     pointerDepth > 0
       ? 'pointer'

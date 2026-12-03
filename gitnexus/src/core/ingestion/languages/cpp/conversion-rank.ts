@@ -7,14 +7,15 @@
  * graph IDs, so pointer/nullptr rules must consult `ParameterTypeClass`.
  *
  * Post-normalization ranking:
- *   - rank 0: exact (same normalized type)
+ *   - rank 0: exact (same normalized type, matching shape & qualifiers)
+ *   - rank (0, 1): qualification adjustment (+0.25 per added const/volatile)
  *   - rank 1: integral promotion (char -> int, bool -> int)
- *   - rank 2: standard conversion (arithmetic, nullptr -> T*, T* -> bool,
+ *   - rank 2 (+cv): standard conversion (arithmetic, nullptr -> T*, T* -> bool,
  *             T* -> void*)
  *   - rank 3: nullptr -> bool (kept worse than nullptr -> T*)
  *   - rank 4: user-defined conversion (one-step, conservative)
  *   - rank 5: ellipsis conversion (worst viable)
- *   - Infinity: mismatch (string -> int, user types, unsupported shapes)
+ *   - Infinity: mismatch (cv loss, string -> int, user types, unsupported shapes)
  *
  * This function is intentionally C++-specific. Other languages may define
  * their own `ConversionRankFn` in the future.
@@ -63,10 +64,9 @@ interface BracedInitArgType {
 /**
  * Return the conversion rank from `argType` to `paramType`.
  *
- * @returns 0 for exact match, 1 for integral promotion, 2 for standard
- *          conversion, 3 for nullptr -> bool, 4 for user-defined conversion,
- *          5 for ellipsis, Infinity
- *          for mismatch.
+ * @returns 0 for exact match, (0, 1) for added cv-qualification, 1 for
+ *          integral promotion, 2 (+cv) for standard conversion, 3 for nullptr -> bool,
+ *          4 for user-defined conversion, 5 for ellipsis, Infinity for mismatch.
  */
 export function cppConversionRank(
   argType: string,

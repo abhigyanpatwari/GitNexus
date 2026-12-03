@@ -735,6 +735,38 @@ describe('C++ conversion operators and temporary arg types (#1893 A3)', () => {
     });
   });
 
+  it('captures deeply nested out-of-line conversion operators and qualified temporaries', () => {
+    const matches = emitCppScopeCaptures(
+      `
+        namespace a { namespace b { struct Widget { operator double() const; }; } }
+        a::b::Widget::operator double() const { return 1.0; }
+        void log(double);
+        void test() {
+          log(a::b::Widget{});
+          log(a::b::Widget());
+        }
+      `,
+      'temps.cpp',
+    );
+    const qualifiedOutOfLine = matches.find(
+      (m) =>
+        m['@declaration.method'] !== undefined &&
+        m['@declaration.qualified_name']?.text === 'a.b.Widget.operator double() const',
+    );
+    expect(qualifiedOutOfLine).toBeDefined();
+
+    const argTypes = matches
+      .filter(
+        (m) =>
+          m['@reference.call.free'] !== undefined &&
+          m['@reference.name']?.text === 'log' &&
+          m['@reference.parameter-types'] !== undefined,
+      )
+      .map((m) => JSON.parse(m['@reference.parameter-types']?.text ?? '[]'));
+
+    expect(argTypes).toEqual([['a::b::Widget'], ['a::b::Widget']]);
+  });
+
   it('infers constructed class temporary argument types for braced and paren temporaries', () => {
     const matches = emitCppScopeCaptures(
       `
