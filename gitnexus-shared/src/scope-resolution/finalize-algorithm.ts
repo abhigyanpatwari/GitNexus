@@ -2480,6 +2480,9 @@ function expandWildcard(
  * binds; the same declaration reached through two wildcards is no collision,
  * and neither are two declarations in different namespaces (`namespacesOf`).
  * A declaration the importer cannot see takes no part, and loses to one it can.
+ * Each namespace is judged on its own: a declaration keeps its binding while
+ * one of its namespaces is unambiguous (a Rust tuple struct beside a glob fn of
+ * its name is still the type), since code can then use the name only there.
  *
  * A wildcard statement whose every name is refused still imports its file, as
  * one that expands to no name does (`expandWildcard`): its own edge stays.
@@ -2505,7 +2508,7 @@ function dropCollidingWildcardNames(
   const refused = new Set(
     competing.filter((edge) => {
       const keys = keysOf(edge);
-      return keys.length === 0 || keys.some((key) => ambiguous.has(key));
+      return keys.length === 0 || keys.every((key) => ambiguous.has(key));
     }),
   );
   if (refused.size === 0) return edges;

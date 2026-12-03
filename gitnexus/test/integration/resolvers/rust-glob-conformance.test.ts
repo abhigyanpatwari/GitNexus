@@ -335,6 +335,44 @@ pub fn outside() -> &'static str { pick() }
   'src/visible.rs': `pub fn pick() -> &'static str { "visible::pick" }
 `,
 };
+const G6: Files = {
+  'Cargo.toml': `[package]
+name = "g6"
+version = "0.1.0"
+edition = "2021"
+`,
+  'src/conv.rs': `#[allow(non_snake_case)]
+pub fn Meters(v: u32) -> u32 { v }
+`,
+  'src/decoy.rs': `pub struct Meters;
+impl Meters {
+    pub fn new(_v: u32) -> Self { Meters }
+    pub fn show(&self) -> &'static str { "decoy::Meters::show" }
+}
+`,
+  'src/main.rs': `mod conv;
+mod decoy;
+mod shapes;
+mod user;
+fn main() {
+    println!("{}", user::via_type());
+    println!("{} {}", conv::Meters(3), decoy::Meters::new(0).show());
+}
+`,
+  'src/shapes.rs': `pub struct Meters(pub u32);
+impl Meters {
+    pub fn new(v: u32) -> Self { Meters(v) }
+    pub fn show(&self) -> &'static str { "shapes::Meters::show" }
+}
+`,
+  'src/user.rs': `use crate::conv::*;
+use crate::shapes::*;
+pub fn via_type() -> &'static str {
+    let m: Meters = Meters::new(1);
+    m.show()
+}
+`,
+};
 const G7: Files = {
   'Cargo.toml': `[package]
 name = "g7"
@@ -657,6 +695,19 @@ describe.each(MODES)('Rust 2015 pub(in path) visibility (#4391) %s', (_label, wi
     ['outside', 'src/outside.rs:outside -> src/visible.rs:pick'],
   ])('%s binds what rustc binds', (source, row) => {
     expect(callsFrom(result(), source)).toEqual([row]);
+  });
+});
+
+// B2: a tuple struct beside a glob fn of its name is ambiguous only as a value;
+// its type binding stands. rustc: via_type prints "shapes::Meters::show".
+// (`Meters::new` through a glob is unresolved even without the fn: not asserted.)
+describe.each(MODES)('Rust tuple struct type beside a glob fn (#4391) %s', (_label, withCargo) => {
+  const result = useFixture('rust-tuple-struct-type', inMode(G6, withCargo));
+
+  it('resolves the method through the struct type', () => {
+    expect(callsFrom(result(), 'via_type').filter((row) => row.endsWith(':show'))).toEqual([
+      'src/user.rs:via_type -> src/shapes.rs:show',
+    ]);
   });
 });
 
