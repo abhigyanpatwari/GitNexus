@@ -538,11 +538,15 @@ export const processBlade = (
 };
 
 /**
- * View roots for PHP code that renders a view, nearest first: the
- * `resources/views/` folder of each enclosing directory (so a controller in an
- * app subfolder resolves to that app's views), ending at the top-level one.
+ * View roots for PHP code that renders a view. In a Laravel app (its root
+ * holds `artisan`) that is the app's own `resources/views/` alone: Laravel's
+ * view finder never looks in another app's. Outside one, nearest first: the
+ * `resources/views/` folder of each enclosing directory, ending at the
+ * top-level one.
  */
-const viewRootsForCaller = (filePath: string): string[] => {
+const viewRootsForCaller = (filePath: string, appRootOf: AppRootOf): string[] => {
+  const appRoot = appRootOf(filePath);
+  if (appRoot !== null) return [appRoot === '' ? VIEWS_DIR : `${appRoot}/${VIEWS_DIR}`];
   const roots: string[] = [];
   let dir = filePath.includes('/') ? filePath.slice(0, filePath.lastIndexOf('/')) : '';
   for (;;) {
@@ -723,7 +727,11 @@ export const processBladeViewRenders = (
     if (!STATIC_VIEW_NAME_RE.test(call.viewName)) continue;
     // `view()` calls the app's own `view` (namespaced or global) when it declares one.
     if (isShadowed(call, shadowed, appRootOf)) continue;
-    const targetPath = resolveView(call.viewName, viewRootsForCaller(call.filePath), allPathSet);
+    const targetPath = resolveView(
+      call.viewName,
+      viewRootsForCaller(call.filePath, appRootOf),
+      allPathSet,
+    );
     if (targetPath === null || targetPath === call.filePath) continue;
 
     const targetId = generateId('File', targetPath);

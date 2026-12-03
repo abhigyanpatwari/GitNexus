@@ -589,8 +589,11 @@ describe('processBladeViewRenders', () => {
       admin.controller,
     ];
 
-    /** Render edges as `<caller file> -> <view file>`, given where `view()` is declared. */
-    const renders = (declaredIn: string[]) => {
+    /**
+     * Render edges as `<caller file> -> <view file>`, given where `view()` is
+     * declared, for both apps calling `view(viewName)` among `allPaths` and `extraPaths`.
+     */
+    const renders = (declaredIn: string[], viewName = 'home', extraPaths: string[] = []) => {
       const graph = graphWith(
         declaredIn.map((filePath) => ({
           label: 'Function',
@@ -600,7 +603,7 @@ describe('processBladeViewRenders', () => {
           filePath,
         })),
       );
-      for (const filePath of allPaths) {
+      for (const filePath of [...allPaths, ...extraPaths]) {
         graph.addNode({
           id: generateId('File', filePath),
           label: 'File',
@@ -609,7 +612,7 @@ describe('processBladeViewRenders', () => {
       }
       const call = (filePath: string) => ({
         filePath,
-        viewName: 'home',
+        viewName,
         lineNumber: 5,
         enclosingId: null,
         language: SupportedLanguages.PHP,
@@ -618,7 +621,7 @@ describe('processBladeViewRenders', () => {
       processBladeViewRenders(
         graph,
         [call(shop.controller), call(admin.controller)],
-        new Set([...allPaths, ...declaredIn]),
+        new Set([...allPaths, ...declaredIn, ...extraPaths]),
       );
       return [...graph.iterRelationshipsByType('IMPORTS')]
         .map(
@@ -636,6 +639,11 @@ describe('processBladeViewRenders', () => {
 
     it('lets a view() declared outside every app shadow all of them', () => {
       expect(renders(['shared/helpers.php'])).toEqual([]);
+    });
+
+    it("never resolves a view outside the caller's own app", () => {
+      // Laravel's FileViewFinder for apps/shop looks only in apps/shop/resources/views.
+      expect(renders([], 'only-root', ['resources/views/only-root.blade.php'])).toEqual([]);
     });
 
     it('links every app when none declares its own view()', () => {
