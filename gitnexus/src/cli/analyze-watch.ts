@@ -64,12 +64,13 @@ export function isRelevantWatchPath(filePath: string): boolean {
   );
 }
 
+function isGitIgnorePath(filePath: string): boolean {
+  return path.posix.basename(posixWatchPath(filePath)) === '.gitignore';
+}
+
 function isIgnoreControlPath(filePath: string, noGitignore: boolean): boolean {
-  const normalized = posixWatchPath(filePath);
   return (
-    normalized === '.gitnexusignore' ||
-    normalized === '.gitignore' ||
-    (!noGitignore && path.posix.basename(normalized) === '.gitignore')
+    posixWatchPath(filePath) === '.gitnexusignore' || (!noGitignore && isGitIgnorePath(filePath))
   );
 }
 
@@ -379,6 +380,7 @@ export async function startWatchFileLoop(
       ignored: (candidate, stats) => {
         const relative = repoRelativeWatchPath(repoPath, candidate);
         if (relative !== null && isAnalyzerOwnedWatchPath(relative)) return true;
+        if (relative !== null && isGitIgnorePath(relative)) return noGitignore;
         if (relative !== null && (isIgnoreControl(relative) || isConfigControlPath(relative))) {
           return false;
         }
