@@ -269,6 +269,36 @@ describe.skipIf(!swiftAvailable)('Swift name facts payload', () => {
   });
 });
 
+describe.skipIf(!swiftAvailable)('Swift import X selection and resolved references', () => {
+  it('keeps a target the importer reaches only through a resolved reference', () => {
+    const parsedOf = (filePath: string, source: string) => {
+      emitSwiftScopeCaptures(source, filePath);
+      return {
+        filePath,
+        moduleScope: `scope:${filePath}`,
+        captureSideChannel: collectSwiftCaptureSideChannel(filePath),
+      } as unknown as ParsedFile;
+    };
+    const target = parsedOf('Mod/Resolved.swift', 'struct T { func run() {} }');
+    const importer = parsedOf('App/R.swift', 'import Mod\n\nlet quiet = 1');
+    const indexes = {
+      imports: {
+        statementsAt: () => [{ kind: 'namespace', targetFile: 'Mod/Resolved.swift' }],
+        groupTargets: () => undefined,
+      },
+    } as unknown as ScopeResolutionIndexes;
+    const select = (resolved: ReadonlySet<string>) =>
+      swiftOnDemandImportTargets(
+        importer,
+        indexes,
+        () => target,
+        () => resolved,
+      );
+    expect(select(new Set())?.has('Mod/Resolved.swift')).toBe(false);
+    expect(select(new Set(['Mod/Resolved.swift']))?.has('Mod/Resolved.swift')).toBe(true);
+  });
+});
+
 describe.skipIf(!swiftAvailable)('Swift import X selection, one target at a time', () => {
   it.each([
     ['a top-level name it spells', 'public struct Model {}', 'let m: Model? = nil', true],

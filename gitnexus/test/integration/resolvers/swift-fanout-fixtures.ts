@@ -197,6 +197,16 @@ export const DROPS_FIXTURE: Record<string, string> = {
   'App/MethodChain.swift': 'import Chain\n\nfunc chain() {\n    Factory3().make().run()\n}\n',
   'App/MethodSubscript.swift':
     'import Chain\n\nfunc first() -> Int {\n    Factory3().items()[0]\n}\n',
+  // Sibling declarations of the importer's own module that type a value:
+  // a function's result and a function's parameter (`.init`); and an
+  // importer whose own declarations are unknown (`#warning` in a type
+  // body) still takes `P`'s defaults for its conformance.
+  'Own/HelperBag.swift': 'import Chain\n\nfunc helperBag() -> Bag { Bag() }\n',
+  'Own/HelperUse.swift': 'import Chain\n\nfunc firstItem() -> Int {\n    helperBag()[0]\n}\n',
+  'Own/LocalSetup.swift': 'import Chain\n\nfunc localSetup(_ r: Runner3) {}\n',
+  'Own/LocalSetupUse.swift':
+    'import Chain\n\nfunc callSetup() {\n    localSetup(.init(fast: true))\n}\n',
+  'App/ConformsWarn.swift': 'import Drop\n\nstruct W: P {\n    #warning("todo")\n}\n',
   'App/MemberChain.swift':
     'import Drop\n\nfunc use(_ h: Holder) -> Int {\n    let n = h.runner.state\n    return n + n\n}\n',
   'Drop/Label.swift': 'public func label() -> String { "" }\n',
@@ -427,6 +437,12 @@ export const OPERATORS_FIXTURE: Record<string, string> = {
   'LitC/KelvinPlus.swift':
     'extension Kelvin {\n    public static func + (lhs: Kelvin, rhs: Kelvin) -> Kelvin { lhs }\n}\n',
   'App/ChainLiteralOp.swift': 'import LitP\nimport LitC\n\nfunc use() {\n    log(1 + 2)\n}\n',
+  // A conversion to a protocol (not a superclass): `Pt: Scalable` in
+  // another file, `+ (Scalable, Scalable)` (swiftc erases `Pt`s to it).
+  'Proto/Scalable.swift': 'public protocol Scalable {}\n',
+  'Proto/Pt.swift': 'public struct Pt: Scalable {\n    public init() {}\n}\n',
+  'Proto/ScalablePlus.swift': 'public func + (lhs: Scalable, rhs: Scalable) -> Int { 0 }\n',
+  'App/ProtoConvOp.swift': 'import Proto\n\nfunc use(_ a: Pt, _ b: Pt) -> Int {\n    a + b\n}\n',
   'App/StringLiteralOp.swift': 'import Lit\n\nfunc use() -> String {\n    "a" + "b"\n}\n',
 };
 

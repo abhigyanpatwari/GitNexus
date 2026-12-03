@@ -45,6 +45,12 @@ const BOX = 'Sources/DTO/Box.swift';
 const BOX_USER = 'Sources/App/BoxUser.swift';
 const OPS = 'Sources/DTO/Ops.swift';
 const OP_USER = 'Sources/App/OpUser.swift';
+const OWN_ALIAS = 'Sources/App/OwnAlias.swift';
+const OWN_ALIAS_USER = 'Sources/App/OwnAliasUser.swift';
+const MAKER = 'Sources/DTO/Maker.swift';
+const MADE = 'Sources/DTO/Made.swift';
+const MADE_USE = 'Sources/DTO/Made+Use.swift';
+const MAKER_USER = 'Sources/App/MakerUser.swift';
 
 const MANIFEST = `// swift-tools-version:5.7
 import PackageDescription
@@ -286,6 +292,40 @@ it.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
       await analyzeBoth([MODEL, OTHER], [EXTRAS, UTIL], aliasUser, {
         ...others,
         [OP_USER]: [MOVED],
+      });
+
+      // Declarations the unchanged importers do not hold type what they
+      // write: an alias beside them in their own module, and a method's
+      // result whose member they call. Retargeting the alias, or moving the
+      // member into an extension, moves their edges.
+      await write(OWN_ALIAS, 'import DTO\n\ntypealias Picked = Target\n');
+      await write(OWN_ALIAS_USER, 'import DTO\n\nfunc pick(_ p: Picked) {}\n');
+      await write(
+        MAKER,
+        'public struct Maker {\n    public init() {}\n    public func make() -> Made { Made() }\n}\n',
+      );
+      await write(
+        MADE,
+        'public struct Made {\n    public init() {}\n    public func use() {}\n}\n',
+      );
+      await write(MAKER_USER, 'import DTO\n\nfunc makeAndUse() {\n    Maker().make().use()\n}\n');
+      commit('add an own-module alias, a maker and their users');
+      const later = { ...others, [OP_USER]: [MOVED] };
+      expect(
+        await analyzeBoth([MODEL, OTHER], [EXTRAS, UTIL], aliasUser, {
+          ...later,
+          [OWN_ALIAS_USER]: [TARGET],
+          [MAKER_USER]: [MADE, MAKER],
+        }),
+      ).toMatchObject({ writeMode: 'incremental' });
+      await write(OWN_ALIAS, 'import DTO\n\ntypealias Picked = Second\n');
+      await write(MADE, 'public struct Made {\n    public init() {}\n}\n');
+      await write(MADE_USE, 'extension Made {\n    public func use() {}\n}\n');
+      commit('retarget the own-module alias; move use() into an extension');
+      await analyzeBoth([MODEL, OTHER], [EXTRAS, UTIL], aliasUser, {
+        ...later,
+        [OWN_ALIAS_USER]: [MOVED],
+        [MAKER_USER]: [MADE_USE, MAKER],
       });
     } finally {
       await closeLbug();

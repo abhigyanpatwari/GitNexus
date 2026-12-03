@@ -419,10 +419,10 @@ describe.skipIf(!swiftAvailable)('Swift import X: uses only through a standard o
       ['Ret/Box.swift'],
     ],
     [
-      'every overload of the token used on results of a function no module declares',
+      "only the overloads on the declared result of a function of the importer's own module",
       'UpperFnOp',
-      ['Mem/Vec2.swift', 'Mem/Vec3.swift'],
-      ['Mem/Vec2.swift', 'Mem/Vec3.swift'],
+      ['Mem/Vec2.swift'],
+      ['Mem/Vec2.swift'],
     ],
     [
       "only the overloads on a function's declared result type",
@@ -447,6 +447,12 @@ describe.skipIf(!swiftAvailable)('Swift import X: uses only through a standard o
       'ChainLiteralOp',
       ['LitC/Kelvin.swift', 'LitC/KelvinPlus.swift'],
       ['LitC/KelvinPlus.swift'],
+    ],
+    [
+      'an overload on a protocol, on values of a conforming struct',
+      'ProtoConvOp',
+      ['Proto/Pt.swift', 'Proto/ScalablePlus.swift'],
+      ['Proto/ScalablePlus.swift'],
     ],
   ])('keeps the file of %s', (_shape, importer, kept, onlyThroughOperator) => {
     const file = `App/${importer}.swift`;
@@ -499,6 +505,19 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
       'run@Drop/Runner.swift',
     ]);
     expect(edges('ACCESSES', 'App/Inferred.swift')).toEqual(['state@Drop/Runner.swift']);
+  });
+
+  it("keeps what sibling functions of the importer's own module type: results and parameters", () => {
+    // swiftc: `Bag extension.subscript(_:)`, `Runner3.init(fast:)`.
+    expect(importTargets(result()).get('Own/HelperUse.swift')).toEqual(['Chain/Bag+Index.swift']);
+    expect(importTargets(result()).get('Own/LocalSetupUse.swift')).toEqual(['Chain/Runner3.swift']);
+  });
+
+  it('keeps conformance defaults for an importer whose own declarations are unknown', () => {
+    expect(importTargets(result()).get('App/ConformsWarn.swift')).toEqual([
+      'Drop/P.swift',
+      'Drop/PDefault.swift',
+    ]);
   });
 
   it("keeps what declarations of the importer's own module type: aliases and a superclass", () => {

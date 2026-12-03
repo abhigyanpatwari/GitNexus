@@ -50,16 +50,17 @@ export function grantSwiftModuleAccess(
   }
 }
 
-/** Per run (`indexes`): each file's module files, over every module it is
- *  a member of. One shared array per module. */
-const moduleFilesByRun = new WeakMap<object, Map<string, readonly string[]>>();
+/** Per run (`indexes`): each file's modules, as their file lists. One
+ *  shared array per module, so a file in several modules (Xcode targets)
+ *  shares each list with the module's other files. */
+const moduleFilesByRun = new WeakMap<object, Map<string, (readonly string[])[]>>();
 
-/** The files of the modules `filePath` belongs to in this run, itself
- *  included; undefined before `populateSwiftTargetSiblings` ran. */
+/** The file lists of the modules `filePath` belongs to in this run, itself
+ *  included in each; undefined before `populateSwiftTargetSiblings` ran. */
 export function swiftModuleFilesOf(
   indexes: object,
   filePath: string,
-): readonly string[] | undefined {
+): readonly (readonly string[])[] | undefined {
   return moduleFilesByRun.get(indexes)?.get(filePath);
 }
 
@@ -87,13 +88,14 @@ export function populateSwiftTargetSiblings(
     ctx.resolutionConfig,
     { allMemberships: true },
   );
-  const moduleFiles = new Map<string, readonly string[]>();
+  const moduleFiles = new Map<string, (readonly string[])[]>();
   moduleFilesByRun.set(indexes, moduleFiles);
   for (const [moduleKey, members] of modules) {
     const files = members.map((parsed) => parsed.filePath);
     for (const file of files) {
-      const known = moduleFiles.get(file);
-      moduleFiles.set(file, known === undefined ? files : [...new Set([...known, ...files])]);
+      const lists = moduleFiles.get(file);
+      if (lists === undefined) moduleFiles.set(file, [files]);
+      else lists.push(files);
     }
     if (members.length < 2) continue; // no file siblings to share
     const namespace = swiftModuleNamespace(moduleKey);

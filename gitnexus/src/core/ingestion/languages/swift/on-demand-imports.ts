@@ -89,9 +89,11 @@
  *     its CALLS, ACCESSES, EXTENDS and IMPLEMENTS edges), such as a member
  *     reached through a value of a type it never spells (`h.runner.state`,
  *     `let t = make(); t.run()`) or an inherited member (`s.configure()`).
- * The aliases, inheritance clauses and bases of the importer's own module's
- * files, its own file included, are followed as a candidate file's are,
- * though those files are never targets.
+ * The aliases, inheritance clauses and bases of the importer's own modules'
+ * files, its own file included, are followed as a candidate file's are, and
+ * so are their functions' results and parameter types and their types'
+ * members for the values the importer has, though those files are never
+ * targets.
  * The answer for a pair depends on the importer, the target, the alias files
  * the importer reaches, the files of the top-level functions and variables
  * whose declared types it reaches, and the files its resolved references
@@ -427,12 +429,12 @@ export function swiftOnDemandImportTargets(
     const target = parsedFileOf(file);
     return target === undefined ? undefined : readSwiftNameFacts(target);
   };
-  const lists = [
+  const candidates = [
     ...new Set(
       onDemandTargetLists(parsed, indexes, KINDS).map((list) => indexFor(run, list, factsOf)),
     ),
-    ...ownModuleIndex(run, parsed, indexes, factsOf),
   ];
+  const lists = [...candidates, ...ownModuleIndexes(run, parsed, indexes, factsOf)];
   const kept = new Set<string>();
   for (const index of lists) {
     keepAll(kept, index.unknown);
@@ -440,12 +442,23 @@ export function swiftOnDemandImportTargets(
     for (const op of uses.ops) keepAll(kept, index.byOp.get(op));
   }
   const reached = reachNames(lists, uses.ids, kept);
+  // The declared results of what it reaches, in candidate files and, for a
+  // name it does not declare itself (a call of its own name binds there), in
+  // its own modules' files: operands of its operators, and values it has.
+  const declared = facts?.declares?.top;
   const results = new Set<string>();
   for (const name of reached)
-    for (const index of lists) addResultTypes(index.results.get(name), results);
-  keepValueMembers(lists, reached, results, uses.implicit.has('init'), kept);
+    for (const index of declared?.has(name) === true ? candidates : lists)
+      addResultTypes(index.results.get(name), results);
+  const values = new Set(results);
+  // An implicit `.init(...)` may be of a parameter type of what it reaches.
+  if (uses.implicit.has('init'))
+    for (const name of reached)
+      for (const index of declared?.has(name) === true ? candidates : lists)
+        for (const type of index.params.get(name) ?? []) values.add(type);
+  keepValueMembers(lists, reached, values, kept);
   keepOverloads(lists, uses, reached, results, kept);
-  keepConformanceDefaults(lists, facts?.declares?.supers, kept);
+  keepConformanceDefaults(lists, facts?.declares, uses.ids, kept);
   // A file resolution reached (a member through a value of a type the
   // importer never spells, an inherited member) is kept by that evidence.
   for (const file of resolvedFilesOf?.(parsed.filePath) ?? []) kept.add(file);
@@ -454,22 +467,24 @@ export function swiftOnDemandImportTargets(
   return kept;
 }
 
-/** What the files of the importer's own module (its own file included) say
- *  about the names it writes: their aliases, inheritance clauses and bases,
- *  as a candidate file's would (`typealias RunnerAlias = Runner`,
- *  `class Mine: Shape2` beside it). Nothing else of them counts: they are
- *  never targets of its imports. Indexed once per module and run; none
- *  before the module's files are known. */
-function ownModuleIndex(
+/** What the files of the importer's own modules (its own file included)
+ *  say about the names it writes: their aliases, inheritance clauses and
+ *  bases, as a candidate file's would (`typealias RunnerAlias = Runner`,
+ *  `class Mine: Shape2` beside it), and, for the values it has, their
+ *  functions' results and parameter types and their types' members
+ *  (`helperBag()[0]`). Nothing else of them counts: they are never targets
+ *  of its imports. One view per module list, each indexed once per run;
+ *  none before the modules' files are known. */
+function ownModuleIndexes(
   run: RunIndexes,
   parsed: ParsedFile,
   indexes: ScopeResolutionIndexes,
   factsOf: (file: string) => SwiftNameFacts | undefined,
-): readonly ListIndex[] {
-  const files = swiftModuleFilesOf(indexes, parsed.filePath);
-  if (files === undefined) return [];
-  const { aliases, supers, bases } = indexFor(run, files, factsOf);
-  return [{ ...indexList([], factsOf), aliases, supers, bases }];
+): ListIndex[] {
+  return (swiftModuleFilesOf(indexes, parsed.filePath) ?? []).map((files) => {
+    const { aliases, supers, bases, results, params, members } = indexFor(run, files, factsOf);
+    return { ...indexList([], factsOf), aliases, supers, bases, results, params, members };
+  });
 }
 
 /** A member of a type body or extension: the files declaring it, and its
@@ -489,17 +504,23 @@ function addMember(
   const owner = key.slice(0, dot);
   const name = key.slice(dot + 1);
   let byName = members.get(owner);
-  if (byName === undefined) members.set(owner, (byName = new Map()));
+  if (byName === undefined) {
+    byName = new Map();
+    members.set(owner, byName);
+  }
   let entry = byName.get(name);
-  if (entry === undefined) byName.set(name, (entry = { files: new Set(), types: new Set() }));
+  if (entry === undefined) {
+    entry = { files: new Set(), types: new Set() };
+    byName.set(name, entry);
+  }
   entry.files.add(file);
   for (const type of types) entry.types.add(type);
 }
 
-/** Follow the values the importer has: of the types it spells, of the
- *  declared results of the functions and variables it reaches (`results`),
- *  and, when it writes an implicit `.init(...)`, of the parameter types of
- *  the functions and initializers it reaches. A member it writes on such a
+/** Follow the values the importer has: of the types it spells, and of
+ *  `values` (the declared results of the functions and variables it
+ *  reaches, and, when it writes an implicit `.init(...)`, the parameter
+ *  types of the functions and initializers it reaches). A member it writes on such a
  *  value keeps the files declaring the member and gives a value of the
  *  member's declared type (`Factory3().make().run()` keeps `Worker.run`'s
  *  file; `h.runner = .init(fast: true)` keeps `Runner3.init`'s). A value's
@@ -509,8 +530,7 @@ function addMember(
 function keepValueMembers(
   lists: readonly ListIndex[],
   reached: ReadonlySet<string>,
-  results: ReadonlySet<string>,
-  implicitInit: boolean,
+  values: ReadonlySet<string>,
   kept: Set<string>,
 ): void {
   const have = new Set<string>();
@@ -530,10 +550,7 @@ function keepValueMembers(
       }
     }
   };
-  for (const type of results) add(type);
-  if (implicitInit)
-    for (const name of reached)
-      for (const index of lists) for (const type of index.params.get(name) ?? []) add(type);
+  for (const type of values) add(type);
   for (const name of reached) visit(name, true);
   for (let type = pending.pop(); type !== undefined; type = pending.pop()) visit(type, false);
 }
@@ -580,15 +597,19 @@ function reachNames(
 /** A type the importer declares or extends takes, for each protocol it
  *  conforms to (also through chains of inheritance clauses), the default
  *  implementations of the files extending it (`struct S: P {}` takes `req`
- *  from `extension P`, unnamed). */
+ *  from `extension P`, unnamed). When the importer's own declarations are
+ *  unknown, every name it writes may be such a protocol. */
 function keepConformanceDefaults(
   lists: readonly ListIndex[],
-  supers: ReadonlyMap<string, ReadonlySet<string>> | undefined,
+  declares: SwiftNameFacts['declares'],
+  written: ReadonlySet<string>,
   kept: Set<string>,
 ): void {
-  if (supers === undefined || supers.size === 0) return;
-  const named = new Set<string>();
-  for (const names of supers.values()) for (const name of names) named.add(name);
+  // An importer whose own declarations are unknown may conform to anything
+  // it writes.
+  const named = new Set<string>(declares === undefined ? written : []);
+  for (const names of declares?.supers.values() ?? []) for (const name of names) named.add(name);
+  if (named.size === 0) return;
   for (const name of supertypesOf(named, lists)) named.add(name);
   for (const name of named) for (const index of lists) keepAll(kept, index.byExtended.get(name));
 }
