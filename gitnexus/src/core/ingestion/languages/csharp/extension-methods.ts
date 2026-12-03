@@ -18,8 +18,10 @@
  * this index can decide:
  *
  *   1. An applicable instance member wins. If the receiver type or any
- *      ancestor declares a member by that name whose arity accepts the call,
- *      this hook declines and the shared lookup runs unchanged.
+ *      ancestor declares a member by that name whose arity accepts the call
+ *      and whose parameters no literal argument rules out (`Tag(string)`
+ *      does not hide `Tag(this Order, int)` for `order.Tag(7)`), this hook
+ *      declines and the shared lookup runs unchanged.
  *   2. Candidates are extension methods by that name whose `this` parameter
  *      names the receiver type or one of its base classes (by simple name), whose
  *      arity accepts the call plus the receiver argument, and whose declaring
@@ -217,6 +219,57 @@ function acceptsCall(def: SymbolDefinition, arity: number | undefined, shift: nu
   return csharpArityCompatibility(def, { arity: arity + shift }) !== 'incompatible';
 }
 
+/** Built-in parameter types each literal argument type converts to
+ *  implicitly (C# §10.2.3, §10.2.11). An integer literal may be any
+ *  integral or real type (constant conversions and suffixes), so it only
+ *  rules out `bool`, `string` and `char`. `double` is left out: the
+ *  capture labels `0.18m` and `1f` as `double` too. */
+const INTEGER_TARGETS = ['sbyte', 'byte', 'short', 'ushort', 'int', 'uint', 'long', 'ulong'];
+const REAL_TARGETS = ['float', 'double', 'decimal'];
+const LITERAL_TARGETS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
+  ['int', new Set([...INTEGER_TARGETS, 'nint', 'nuint', ...REAL_TARGETS])],
+  [
+    'char',
+    new Set(['char', 'ushort', 'int', 'uint', 'long', 'ulong', 'nint', 'nuint', ...REAL_TARGETS]),
+  ],
+  ['bool', new Set(['bool'])],
+  ['string', new Set(['string'])],
+]);
+const PREDEFINED_PARAMETER_TYPES: ReadonlySet<string> = new Set([
+  ...INTEGER_TARGETS,
+  ...REAL_TARGETS,
+  'nint',
+  'nuint',
+  'char',
+  'bool',
+  'string',
+]);
+
+/** Whether a known literal argument type provably cannot convert to a
+ *  built-in parameter type (`7` to `string`). Anything else, including
+ *  `object`, interfaces, workspace types and `ref`/`params` slots, is
+ *  treated as possibly applicable. */
+function literalRulesOut(argumentType: string, parameterType: string): boolean {
+  const targets = LITERAL_TARGETS.get(argumentType);
+  if (targets === undefined) return false;
+  // `int?` accepts an `int` argument like `int` does.
+  const parameter = parameterType.trim().replace(/\?$/u, '');
+  return PREDEFINED_PARAMETER_TYPES.has(parameter) && !targets.has(parameter);
+}
+
+/** Whether `member` accepts the call: arity first, then no argument whose
+ *  literal type rules out its parameter. */
+function acceptsInstanceCall(member: SymbolDefinition, site: ReferenceSite): boolean {
+  if (!acceptsCall(member, site.arity, 0)) return false;
+  const parameters = member.parameterTypes;
+  const argumentTypes = site.argumentTypes;
+  if (parameters === undefined || argumentTypes === undefined) return true;
+  return !argumentTypes.some((argumentType, index) => {
+    const parameter = parameters[index];
+    return parameter !== undefined && literalRulesOut(argumentType, parameter);
+  });
+}
+
 /** Whether `name` is a variable (local, parameter, or a typed field binding)
  *  visible at `scopeId`, read from the scope chain's type bindings. */
 function isValueBinding(name: string, scopeId: ScopeId, scopes: ScopeResolutionIndexes): boolean {
@@ -250,11 +303,13 @@ function isInstanceReceiverCall(
 }
 
 /** C# §12.8.10.3: extension invocation is tried only when ordinary member
- *  lookup finds nothing applicable on the receiver type or its bases. */
+ *  lookup finds nothing applicable on the receiver type or its bases. A
+ *  method counts as applicable unless its arity or a literal argument type
+ *  rules it out (`Tag(string)` for `order.Tag(7)`). */
 function hasApplicableInstanceMember(
   ownerDef: SymbolDefinition,
   memberName: string,
-  arity: number | undefined,
+  site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
   model: SemanticModel,
 ): boolean {
@@ -263,7 +318,7 @@ function hasApplicableInstanceMember(
     (ownerId) =>
       model.methods
         .lookupAllByOwner(ownerId, memberName)
-        .some((member) => acceptsCall(member, arity, 0)) ||
+        .some((member) => acceptsInstanceCall(member, site)) ||
       model.fields.lookupFieldByOwner(ownerId, memberName) !== undefined,
   );
 }
@@ -355,7 +410,7 @@ export function resolveCsharpExtensionMember(
   if (!isInstanceReceiverCall(ownerDef, site, scopes)) return undefined;
   const candidates = extensionTable(scopes).get(memberName);
   if (candidates === undefined || candidates.length === 0) return undefined;
-  if (hasApplicableInstanceMember(ownerDef, memberName, site.arity, scopes, model)) {
+  if (hasApplicableInstanceMember(ownerDef, memberName, site, scopes, model)) {
     return undefined;
   }
   const supertypes = supertypeIds(ownerDef.nodeId, scopes);

@@ -35,6 +35,10 @@ const MODELS = `namespace Shop.Models
         public decimal Total { get; set; }
         // An instance member hides the same-named extension below.
         public string Describe() { return "order"; }
+        // Not applicable to an int argument, so it does not hide Tag(this Order, int).
+        public string Tag(string label) { return label; }
+        // Applicable to an int argument (implicit int -> long), so it hides Weigh(this Order, int).
+        public decimal Weigh(long grams) { return grams; }
     }
 
     public interface IAuditable
@@ -66,6 +70,8 @@ namespace Shop.Extensions
         // Same receiver type, same arity: the argument type picks one.
         public static string Pad(this Order order, int width) => "width";
         public static string Pad(this Order order, string pattern) => "pattern";
+        public static string Tag(this Order order, int code) => "code";
+        public static decimal Weigh(this Order order, int grams) => grams;
     }
 
     public static class EntityExtensions
@@ -145,6 +151,14 @@ namespace Shop.App
         public string PadByWidth(Order order) => order.Pad(4);
 
         public string PadByPattern(Order order) => order.Pad("##");
+
+        // Instance Tag(string) cannot take an int, so the extension applies.
+        public string TagByCode(Order order) => order.Tag(7);
+
+        public string TagByLabel(Order order) => order.Tag("vip");
+
+        // Instance Weigh(long) accepts an int, so it wins over the extension.
+        public decimal WeighInstance(Order order) => order.Weigh(5);
 
         // Compound receivers: a property access and a call result.
         public decimal PropertyReceiver(Cart cart) => cart.Current.WithTax(0.1m);
@@ -293,6 +307,15 @@ const ROWS: readonly Row[] = [
     source: 'PadByPattern',
     member: 'Pad',
     targets: [`Method:${ORDER_EXT}:OrderExtensions.Pad#2~Order,string`],
+  },
+  // An instance member hides an extension only when it accepts the
+  // arguments: Tag(string) does not accept an int literal; Weigh(long) does.
+  { source: 'TagByCode', member: 'Tag', targets: [`Method:${ORDER_EXT}:OrderExtensions.Tag#2`] },
+  { source: 'TagByLabel', member: 'Tag', targets: [`Method:${MODELS_FILE}:Order.Tag#1`] },
+  {
+    source: 'WeighInstance',
+    member: 'Weigh',
+    targets: [`Method:${MODELS_FILE}:Order.Weigh#1`],
   },
   // Compound receivers reach the hook through the shared all-calls path.
   {
