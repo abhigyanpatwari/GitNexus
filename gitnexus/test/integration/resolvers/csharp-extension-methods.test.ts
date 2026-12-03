@@ -268,6 +268,10 @@ namespace Shop.Extensions
         // Partially qualified: \`Models.Order\` binds through the enclosing \`Shop\`.
         public static string Note(this Models.Order order) => "relative";
         public static string Retire(this Shop.Legacy.Order order) => "legacy";
+        // Array receivers: these extend \`Order[]\`, not \`Order\`.
+        public static int Count(this Order[] orders) => orders.Length;
+        public static int Cells(this Order[,] grid) => grid.Length;
+        public static int Slots(this Order?[] orders) => orders.Length;
     }
 }
 `;
@@ -285,6 +289,9 @@ namespace Shop.App
         public string MarkOrder(Order order) => order.Mark();
         public string NoteOrder(Order order) => order.Note();
         public string RetireModelOrder(Order order) => order.Retire();
+        public int CountOne(Order order) => order.Count();
+        public int CellsOne(Order order) => order.Cells();
+        public int SlotsOne(Order order) => order.Slots();
     }
 }
 `;
@@ -423,6 +430,10 @@ const ROWS: readonly Row[] = [
     targets: [`Method:${QUALIFIED_FILE}:QualifiedExtensions.Note#1`],
   },
   { source: 'RetireModelOrder', member: 'Retire', targets: [] },
+  // An array \`this\` type does not extend its element type.
+  { source: 'CountOne', member: 'Count', targets: [] },
+  { source: 'CellsOne', member: 'Cells', targets: [] },
+  { source: 'SlotsOne', member: 'Slots', targets: [] },
   {
     source: 'RetireLegacyOrder',
     member: 'Retire',

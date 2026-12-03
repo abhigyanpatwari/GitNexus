@@ -55,6 +55,8 @@ import { findClassBindingInScope, isClassLike } from '../../scope-resolution/sco
 import { csharpArityCompatibility } from './arity.js';
 
 const THIS_PARAMETER = /^this\s+/u;
+/** A type ending in an array rank (`Order[]`, `Order[,]?`, `Box<int>[]`). */
+const ARRAY_TYPE = /\]\s*\??\s*$/u;
 
 interface ExtensionCandidate {
   readonly def: SymbolDefinition;
@@ -73,21 +75,23 @@ type ExtensionTable = ReadonlyMap<string, readonly ExtensionCandidate[]>;
 const tables = new WeakMap<ScopeResolutionIndexes, ExtensionTable>();
 
 /** The `this` parameter's type as written, without `this`, `global::`,
- *  generic arguments, nullability or array ranks (`Shop.Models.Order` for
+ *  generic arguments or nullability (`Shop.Models.Order` for
  *  `this global::Shop.Models.Order?`). `undefined` when it is not a `this`
- *  parameter. */
+ *  parameter, or when it is an array type: `this Order[]` extends `Order[]`,
+ *  not `Order`, and an array receiver never resolves to a workspace class. */
 function extensionReceiverTypeSpelling(parameterType: string): string | undefined {
   if (!THIS_PARAMETER.test(parameterType)) return undefined;
   let type = parameterType.replace(THIS_PARAMETER, '').trim();
+  if (ARRAY_TYPE.test(type)) return undefined;
   type = type.replace(/^global\s*::\s*/u, '');
   const generic = type.indexOf('<');
   if (generic >= 0) type = type.slice(0, generic);
-  type = type.replace(/[?\s]|\[[,\s]*\]/gu, '');
+  type = type.replace(/[?\s]/gu, '');
   return type.length > 0 ? type : undefined;
 }
 
 /** Simple type name of a parameter spelling: drops `this`, qualification,
- *  generic arguments, nullability and array ranks. */
+ *  generic arguments and nullability. `undefined` for array types. */
 export function extensionReceiverTypeName(parameterType: string): string | undefined {
   const simple = extensionReceiverTypeSpelling(parameterType)?.split('.').at(-1);
   return simple !== undefined && simple.length > 0 ? simple : undefined;
