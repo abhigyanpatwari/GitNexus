@@ -79,6 +79,7 @@ import { createNamespaceTargetCache } from '../scope/namespace-target-cache.js';
 import {
   bindsTypeParameter,
   findClassBindingInScope,
+  qualifiedNameFallbackIds,
   findEnclosingClassDef,
   isReceiverOwnedButUnbound,
   findExportedDef,
@@ -226,6 +227,7 @@ type ReceiverBoundProviderSubset = Pick<
   | 'reportedUnboundReceiverNames'
   | 'hoistedTypeBindingsRequireOwner'
   | 'stripReceiverCastExpressions'
+  | 'castsAreTypeAssertions'
   | 'constructionSyntax'
   | 'isTypeApplicationCall'
   | 'stripTypePreservingDecoration'
@@ -1115,6 +1117,7 @@ function emitReceiverBoundCallsInPass(
     lookupOwnedMethods: (ownerId: string, memberName: string) =>
       model.methods.lookupAllByOwner(ownerId, memberName),
     stripReceiverCastExpressions: provider.stripReceiverCastExpressions === true,
+    castsAreTypeAssertions: provider.castsAreTypeAssertions === true,
     constructionSyntax: provider.constructionSyntax,
     isTypeApplicationCall: provider.isTypeApplicationCall,
     stripTypePreservingDecoration: provider.stripTypePreservingDecoration,
@@ -1381,6 +1384,12 @@ function emitReceiverBoundCallsInPass(
    * edge, and skipped WITHOUT descending, because its own subtypes inherit the
    * mismatch.
    * Every uncertainty keeps the target — see `generic-instantiation.ts`.
+   *
+   * When a collected target is the enclosing caller itself (decorator holding
+   * its own interface-typed delegate, recursive structure walking an
+   * interface-typed child, …), the edge is KEPT and emitted with reason
+   * `interface-dispatch-self` so cycle/impact consumers can filter the
+   * over-approx self-loop without losing a nested-decorator target (#2836).
    */
   const emitInterfaceDispatchFor = (
     ownerDef: SymbolDefinition,
@@ -3096,6 +3105,7 @@ function emitReceiverBoundCallsInPass(
                 typeLookup,
                 namespaceMemberVisible,
               ));
+        let rejectedContextType = false;
         let ownerDef =
           qualifiedOwner === undefined
             ? classBindingOfSimpleType(typeRef, typeApplication ?? typeRef.rawName, typeLookup)
@@ -3115,7 +3125,11 @@ function emitReceiverBoundCallsInPass(
         // have named it at all. The lookup above already answered that case on
         // grounds; re-asking it here without any would undo them.
         if (ownerDef === undefined && qualifiedOwner !== null && typeApplication === undefined) {
-          const qnameIds = scopes.qualifiedNames.get(typeRef.rawName);
+          const qnameIds = qualifiedNameFallbackIds(typeRef.rawName, site.inScope, scopes);
+          // Do not let the final reference emitter reconnect a receiver whose
+          // only name matches belong to context files outside this pass.
+          rejectedContextType =
+            qnameIds.length === 0 && scopes.qualifiedNames.get(typeRef.rawName).length > 0;
           if (qnameIds.length === 1) {
             const qdef = scopes.defs.get(qnameIds[0]!);
             if (qdef !== undefined && isClassLike(qdef.type)) {
@@ -3154,11 +3168,14 @@ function emitReceiverBoundCallsInPass(
             { ...fileCompoundOpts, receiverChain: site.receiverChain },
           );
         }
-        // A qualified type or type application could not resolve to a visible
+        // A context-only or qualified type could not resolve to a visible
         // declaration. Mark the site handled so the fallback reference emitter
         // cannot reconnect it by bare name. Record the unresolved receiver, but
         // omit receiverOrigin because no declaration was established.
-        if (ownerDef === undefined && (qualifiedOwner === null || typeApplication !== undefined)) {
+        if (
+          ownerDef === undefined &&
+          (rejectedContextType || qualifiedOwner === null || typeApplication !== undefined)
+        ) {
           options.recordResolutionOutcome?.({
             kind: 'suppressed',
             reason: 'receiver-unresolved',

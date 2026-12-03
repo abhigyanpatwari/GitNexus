@@ -907,7 +907,6 @@ export const RepoAnalyzer = ({ variant, onComplete, onCancel }: RepoAnalyzerProp
           <input
             ref={folderInputRef}
             type="file"
-            // @ts-expect-error -- webkitdirectory is non-standard but widely supported
             webkitdirectory=""
             multiple
             className="hidden"
