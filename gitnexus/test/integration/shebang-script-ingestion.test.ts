@@ -100,13 +100,19 @@ describe('extensionless shebang scripts (#2707)', () => {
       .map((node) => node.id.split(filePath).join('<file>'))
       .sort();
 
-  const callEdgeLabel = (id: string) => id.replace(/scripts\/[^:\s]+/g, '<file>');
-
-  const callsIn = (filePath: string): string[] =>
-    getRelationships(result, 'CALLS')
+  // Both endpoints keep their file: a call that lands in the twin's identically
+  // named helper must differ from one that stays in the file. The file itself
+  // is written as <file> so a script and its twin compare equal.
+  const callsIn = (filePath: string): string[] => {
+    const where = (edgeFile: string) => (edgeFile === filePath ? '<file>' : edgeFile);
+    return getRelationships(result, 'CALLS')
       .filter((edge) => edge.sourceFilePath === filePath)
-      .map((edge) => `${callEdgeLabel(edge.source)}->${callEdgeLabel(edge.target)}`)
+      .map(
+        (edge) =>
+          `${edge.source}@${where(edge.sourceFilePath)}->${edge.target}@${where(edge.targetFilePath)}`,
+      )
       .sort();
+  };
 
   it.each(SCRIPTS)('indexes the $shebang script like its $ext twin', ({ name, ext }) => {
     const script = `scripts/${name}`;
