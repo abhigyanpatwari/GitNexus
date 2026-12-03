@@ -90,39 +90,95 @@ function hasExpandingArguments(tokens: Parser.SyntaxNode): boolean {
   return false;
 }
 
-/** Public use evidence from the same AST used for membership. Keeps restricted
- * and private globs distinct without changing the shared import/cache shape. */
-export function rustPublicUses(root: Parser.SyntaxNode): ReadonlySet<string> {
-  const uses = new Set<string>();
+/** Visit every item of a file's modules: its own and its inline `mod` blocks'. */
+function forEachModuleItem(
+  root: Parser.SyntaxNode,
+  visit: (item: Parser.SyntaxNode, module: string) => void,
+): void {
   const pending = [{ node: root, module: '' }];
   while (pending.length > 0) {
     const { node, module } = pending.pop()!;
     for (const child of node.namedChildren) {
-      if (child.type === 'mod_item') {
-        const body = child.childForFieldName('body');
-        const name = child.childForFieldName('name')?.text;
-        if (body && name)
-          pending.push({ node: body, module: [module, name].filter(Boolean).join('::') });
-      } else if (
-        child.type === 'use_declaration' &&
-        child.namedChildren.some(
-          (part) => part.type === 'visibility_modifier' && part.text === 'pub',
-        )
-      ) {
-        for (const capture of splitRustUseDeclaration(child)) {
-          uses.add(
-            JSON.stringify([
-              module,
-              capture['@import.source']?.text,
-              capture['@import.kind']?.text,
-              capture['@import.name']?.text,
-            ]),
-          );
-        }
-      }
+      visit(child, module);
+      if (child.type !== 'mod_item') continue;
+      const body = child.childForFieldName('body');
+      const name = child.childForFieldName('name')?.text;
+      if (body && name)
+        pending.push({ node: body, module: [module, name].filter(Boolean).join('::') });
     }
   }
+}
+
+/** Public use evidence from the same AST used for membership. Keeps restricted
+ * and private globs distinct without changing the shared import/cache shape. */
+export function rustPublicUses(root: Parser.SyntaxNode): ReadonlySet<string> {
+  const uses = new Set<string>();
+  forEachModuleItem(root, (child, module) => {
+    if (
+      child.type !== 'use_declaration' ||
+      !child.namedChildren.some(
+        (part) => part.type === 'visibility_modifier' && part.text === 'pub',
+      )
+    )
+      return;
+    for (const capture of splitRustUseDeclaration(child)) {
+      uses.add(
+        JSON.stringify([
+          module,
+          capture['@import.source']?.text,
+          capture['@import.kind']?.text,
+          capture['@import.name']?.text,
+        ]),
+      );
+    }
+  });
   return uses;
+}
+
+/** The names a module gives its own items and imports, and the paths it globs. */
+export interface RustModuleNames {
+  readonly names: ReadonlySet<string>;
+  readonly globs: readonly string[];
+}
+
+/** {@link RustModuleNames} of each module of a file, by inline path (`''`, `a::b`). */
+export function rustModuleNames(root: Parser.SyntaxNode): ReadonlyMap<string, RustModuleNames> {
+  const modules = new Map<string, { names: Set<string>; globs: string[] }>();
+  const of = (module: string) => {
+    let own = modules.get(module);
+    if (own === undefined) modules.set(module, (own = { names: new Set(), globs: [] }));
+    return own;
+  };
+  of('');
+  forEachModuleItem(root, (child, module) => {
+    const own = of(module);
+    const name = (child.childForFieldName('alias') ?? child.childForFieldName('name'))?.text;
+    if (name) own.names.add(name);
+    // An empty inline module still answers for its (absent) names.
+    if (child.type === 'mod_item' && name && child.childForFieldName('body')) {
+      of([module, name].filter(Boolean).join('::'));
+    }
+    if (child.type !== 'use_declaration') return;
+    for (const capture of splitRustUseDeclaration(child)) {
+      const imported = capture['@import.name']?.text;
+      if (capture['@import.kind']?.text === 'wildcard') {
+        own.globs.push(capture['@import.source']?.text ?? '');
+      } else if (imported) own.names.add(imported);
+    }
+  });
+  return modules;
+}
+
+/**
+ * A glob whose target only Cargo's whole module tree names: the file reads
+ * `names` as built-in macros or derives, which holds if that target supplies
+ * none of them.
+ */
+export interface RustGlobCheck {
+  /** The glob's path (`self::m`), written in the inline module `module`. */
+  readonly path: string;
+  readonly module: string;
+  readonly names: ReadonlySet<string>;
 }
 
 /** Decode a literal path without mistaking strings/comments for Rust syntax. */
@@ -147,6 +203,7 @@ export function rustModuleFiles(
   missingFiles?: Set<string>,
   isCrateRoot = false,
   moduleLinks?: RustModuleLink[],
+  globChecks?: RustGlobCheck[],
 ): readonly { file: string; ownsDirectory: boolean }[] | undefined {
   if (root.hasError) return undefined;
   // Built-in spellings are not proof when an import/local macro can shadow
@@ -174,15 +231,17 @@ export function rustModuleFiles(
     if (node.type !== 'macro_definition' && node.type !== 'token_tree')
       scan.push(...node.namedChildren);
   }
-  const wildcard = globs.some(({ node, path: imported }) => {
+  const unproven: { path: string; module: string; lexical: boolean }[] = [];
+  for (const { node, path: imported } of globs) {
     const parts = imported.split('::').filter(Boolean);
+    const head = parts[0] ?? '';
     // Cargo aliases for these names are rejected by the loader. A local
     // module/import can still shadow a standard-library path in this file.
-    if (['std', 'core', 'alloc'].includes(parts[0] ?? '') && !shadowed.has(parts[0]!)) return false;
-    let depth = 0;
+    if (['std', 'core', 'alloc'].includes(head) && !shadowed.has(head)) continue;
+    const owner: string[] = [];
     let localModuleScope = true;
     for (let parent = node.parent; parent && parent !== root; parent = parent.parent) {
-      if (parent.type === 'mod_item') depth++;
+      if (parent.type === 'mod_item') owner.unshift(parent.childForFieldName('name')?.text ?? '');
       if (
         parent.type === 'function_item' ||
         parent.type === 'block' ||
@@ -196,9 +255,9 @@ export function rustModuleFiles(
       localModuleScope &&
       parts.length > 0 &&
       parts.every((part) => part === 'super') &&
-      parts.length <= depth
+      parts.length <= owner.length
     )
-      return false;
+      continue;
     // At a Cargo root, bare/self/crate paths to inline modules have the same
     // meaning across editions. Do not extend this assumption to file modules.
     if (isCrateRoot && node.parent === root) {
@@ -213,11 +272,20 @@ export function rustModuleFiles(
             )
             ?.childForFieldName('body') ?? undefined;
       }
-      if (parts.length > 0 && body !== undefined) return false;
+      if (parts.length > 0 && body !== undefined) continue;
     }
+    unproven.push({ path: imported, module: owner.join('::'), lexical: !localModuleScope });
+  }
+  // A name read as built-in despite such a glob is deferred to `globChecks`,
+  // proven once the whole module tree is loaded. A glob in a fn body may name
+  // a block's own module, which that proof does not see.
+  const deferred = new Set<string>();
+  const defers = globChecks !== undefined && unproven.every((glob) => !glob.lexical);
+  const builtin = (name: string): boolean => {
+    if (shadowed.has(name) || (unproven.length > 0 && !defers)) return false;
+    if (unproven.length > 0) deferred.add(name);
     return true;
-  });
-  const builtin = (name: string): boolean => !wildcard && !shadowed.has(name);
+  };
   const fileDir = path.posix.dirname(file);
   const moduleDir =
     ownsDirectory || path.posix.basename(file) === 'mod.rs'
@@ -360,5 +428,9 @@ export function rustModuleFiles(
       }
     }
   }
-  return unresolved ? undefined : result;
+  if (unresolved) return undefined;
+  if (deferred.size > 0) {
+    globChecks?.push(...unproven.map(({ path, module }) => ({ path, module, names: deferred })));
+  }
+  return result;
 }

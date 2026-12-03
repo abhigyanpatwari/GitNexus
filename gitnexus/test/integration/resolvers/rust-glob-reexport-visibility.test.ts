@@ -769,6 +769,35 @@ fn main() {
 }
 `,
 };
+const GLC: Files = {
+  'Cargo.toml': `[package]
+name = "lc_cargo"
+version = "0.1.0"
+edition = "2021"
+`,
+  'src/impls/real.rs': `pub fn f() -> &'static str { "imp::f" }
+`,
+  'src/main.rs': `#[path = "impls/real.rs"]
+mod imp;
+mod other;
+mod user;
+mod util;
+use util::*;
+fn main() {
+    let a = user::call();
+    let b = helper();
+    let c = other::f();
+    println!("{} {} {}", a, b, c);
+}
+`,
+  'src/other.rs': `pub fn f() -> &'static str { "other::f" }
+`,
+  'src/user.rs': `use crate::imp::f;
+pub fn call() -> &'static str { f() }
+`,
+  'src/util.rs': `pub fn helper() -> &'static str { "util::helper" }
+`,
+};
 
 // A1: `pub(crate) use crate::source::*` republishes source's items to the whole
 // crate. rustc: via_glob and via_named both print "source::f".
@@ -956,6 +985,17 @@ describe.each(MODES)('Rust glob of an inline module (#4391) %s', (_label, withCa
       .filter((c) => c.source === source)
       .map((c) => result().graph.getNode(c.rel.targetId)?.properties.startLine);
     expect(targets).toEqual([line]);
+  });
+});
+
+// The Cargo loader reads past a glob whose in-crate target supplies no macro of
+// a name the file invokes. Only Cargo knows `#[path] mod imp`; without it the
+// call stays unbound. rustc: "imp::f util::helper other::f".
+describe('Rust Cargo-only module beside a glob and println! (#4391)', () => {
+  const result = useFixture('rust-cargo-glob-macro', GLC);
+
+  it('call reaches the #[path] module', () => {
+    expect(callsFrom(result(), 'call')).toEqual(['src/user.rs:call -> src/impls/real.rs:f']);
   });
 });
 
