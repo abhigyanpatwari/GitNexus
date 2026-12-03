@@ -139,11 +139,10 @@
  *     the importer never writes and nothing it reaches declares;
  *   - peers of attached macros, which the compiler synthesizes on the
  *     importer's behalf;
- *   - a type reached through an alias in a file whose gathering failed (an
- *     extractor failure, which no Swift input is known to cause);
- *   - a name the importer writes only inside a parse error the grammar keeps
- *     as structure (bare words left as error leaves are recorded): a parser
- *     limit, met on valid Swift only where tree-sitter-swift misparses it.
+ *   - a type reached through an alias in a candidate file whose gathering
+ *     failed (an extractor failure, which no Swift input is known to cause);
+ * An importer with a parse error, or whose uses failed to gather, keeps every
+ * edge of its imports, as `main` does.
  * The same name in different Unicode normal forms (NFC/NFD) is no drop:
  * swiftc 6.4.3 does not unify them either (`cannot find 'café' in scope`).
  */

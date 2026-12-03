@@ -207,6 +207,10 @@ export const DROPS_FIXTURE: Record<string, string> = {
   'Own/LocalSetupUse.swift':
     'import Chain\n\nfunc callSetup() {\n    localSetup(.init(fast: true))\n}\n',
   'App/ConformsWarn.swift': 'import Drop\n\nstruct W: P {\n    #warning("todo")\n}\n',
+  // NEGATIVE FIXTURE (does not compile, on purpose): an importer with a
+  // parse error. What it writes inside the error cannot be read, so it keeps
+  // every file of the module, as `main` does.
+  'App/BrokenUse.swift': 'import Drop\n\nfunc use( {\n    _ = Runner()\n}\n',
   'App/MemberChain.swift':
     'import Drop\n\nfunc use(_ h: Holder) -> Int {\n    let n = h.runner.state\n    return n + n\n}\n',
   'Drop/Label.swift': 'public func label() -> String { "" }\n',

@@ -2447,7 +2447,9 @@ export function recordSwiftNameFacts(filePath: string, root: SyntaxNode): void {
   }
   try {
     // Imports are top-level statements: decide before walking the whole tree.
-    if (root.namedChildren.some((child) => child?.type === 'import_declaration'))
+    // A file with a parse error records no uses: what it writes inside the
+    // error cannot be read, so every edge of its imports is kept.
+    if (!root.hasError && root.namedChildren.some((child) => child?.type === 'import_declaration'))
       uses = collectUses(root);
   } catch {
     uses = undefined;

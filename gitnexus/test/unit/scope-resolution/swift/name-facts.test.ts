@@ -804,7 +804,7 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
         'func f(_ x: Int) {\n    switch x {\n    case 1: break\n    default: break\n    }\n}',
       ).ops,
     ).toContain('~=');
-    expect(importer('func f(_ x: Int) {\n    if case 1 = x {}\n}').ops).toContain('~=');
+    expect(importer('func f(_ x: E) {\n    if case .one = x { print(x) }\n}').ops).toContain('~=');
   });
 
   it.each([
@@ -827,8 +827,10 @@ describe.skipIf(!swiftAvailable)('Swift name facts: forms that reach a declarati
     expect(importer(`func f() {\n    ${statement}\n}`).ops).toContain(op);
   });
 
-  it('records a word that error recovery leaves as a bare error leaf (`consume x`)', () => {
-    expect(importer('func f() {\n    let y = consume xval\n}').ids).toContain('xval');
+  it('records no uses for a file with a parse error (`consume x`), so it keeps every edge', () => {
+    expect(
+      factsOf('import Mod\n\nfunc f() {\n    let y = consume xval\n}', 'App/U.swift').uses,
+    ).toBe(undefined);
   });
 
   it.each([

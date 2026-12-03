@@ -513,11 +513,14 @@ describe.skipIf(!swiftAvailable)('Swift import X: documented drops', () => {
     expect(importTargets(result()).get('Own/LocalSetupUse.swift')).toEqual(['Chain/Runner3.swift']);
   });
 
-  it('keeps conformance defaults for an importer whose own declarations are unknown', () => {
-    expect(importTargets(result()).get('App/ConformsWarn.swift')).toEqual([
-      'Drop/P.swift',
-      'Drop/PDefault.swift',
-    ]);
+  it('keeps every module file for an importer with a parse error, as main does', () => {
+    // App/BrokenUse.swift is a negative fixture; App/ConformsWarn.swift is
+    // valid Swift (`#warning` in a type body) that the grammar misparses.
+    const module = Object.keys(DROPS_FIXTURE)
+      .filter((file) => file.startsWith('Drop/'))
+      .sort(compareCodeUnits);
+    expect(importTargets(result()).get('App/BrokenUse.swift')).toEqual(module);
+    expect(importTargets(result()).get('App/ConformsWarn.swift')).toEqual(module);
   });
 
   it("keeps what declarations of the importer's own module type: aliases and a superclass", () => {
