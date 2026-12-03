@@ -883,6 +883,30 @@ it.each([
   120_000,
 );
 
+// `python3.13 run.py`: the later of two star imports binds setattr to a `def`
+// that replaces another class's close, so Apparent keeps its cleanup and Other
+// loses it. Mixed candidates keep the builtin write, so Apparent stays unknown,
+// and the helper's own write must keep Other from a certified OWNS_RESOURCE.
+it('never certifies a class that a star-imported setattr replaces (mixed candidates)', async () => {
+  const repo = fileURLToPath(new URL('../fixtures/python-setattr-star-mixed/', import.meta.url));
+  const { graph } = await runPipelineFromRepo(repo, () => {}, {});
+  for (const name of ['owner_Apparent', 'owner_Other']) {
+    const owner = graph.nodes.find((node) => node.properties.name === name);
+    if (!owner) throw new Error(`Missing ${name}`);
+    const edges = graph.relationships.filter((edge) => edge.sourceId === owner.id);
+    expect(
+      edges.filter((edge) => edge.type === 'OWNS_RESOURCE'),
+      name,
+    ).toEqual([]);
+    expect(
+      edges.filter((edge) => edge.reason.includes('ownership unknown')).map((e) => e.reason),
+      name,
+    ).toEqual([
+      'cleanup call site (ownership unknown): indexed code can replace the cleanup method',
+    ]);
+  }
+}, 120_000);
+
 // `python3.13 run.py` in each fixture. A bare `next` is builtins.next unless a
 // star import binds it. The index may only call it the builtin when every star
 // import resolves to indexed modules that cannot bind it. The doubted rows end
