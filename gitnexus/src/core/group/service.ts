@@ -781,10 +781,7 @@ export class GroupService {
     };
   }
 
-  async groupQuery(
-    params: Record<string, unknown>,
-    onIndexRead?: (index: { repoPath: string; lastCommit: string }) => void,
-  ): Promise<unknown> {
+  async groupQuery(params: Record<string, unknown>): Promise<unknown> {
     const name = String(params.name ?? '').trim();
     const queryText = String(params.query ?? '').trim();
     if (!name || !queryText) return { error: 'name and query are required' };
@@ -838,10 +835,6 @@ export class GroupService {
         async ([repoPath, registryName]) => {
           try {
             const repoObj = await this.port.resolveRepo(registryName);
-            const indexed =
-              onIndexRead && repoObj.lastCommit
-                ? { repoPath: repoObj.repoPath, lastCommit: repoObj.lastCommit }
-                : undefined;
             const queryResult = (await this.port.query(repoObj, {
               query: queryText,
               limit,
@@ -868,7 +861,6 @@ export class GroupService {
             const processes = servicePrefix
               ? filterQueryByServicePrefix(queryResult, servicePrefix).processes
               : queryResult.processes || [];
-            if (indexed && !queryResult.error) onIndexRead?.(indexed);
             const scored = processes.map((p, idx) => ({
               ...p,
               _rrf_score: 1 / (idx + 1 + 60),
