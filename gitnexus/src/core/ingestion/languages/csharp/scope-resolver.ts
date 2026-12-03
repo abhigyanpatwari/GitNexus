@@ -151,6 +151,9 @@ const csharpScopeResolver: ScopeResolver = {
   // `Order` declares no applicable member of that name. See
   // `extension-methods.ts` for the lookup rules.
   resolveReceiverMember: resolveCsharpExtensionMember,
+  // Also run it for compound receivers (`cart.Current.WithTax(..)`,
+  // `cart.Latest().IsLarge()`); the hook declines for `base.` itself.
+  receiverMemberLookupCoversAllCalls: true,
 
   // The inheritance pre-pass runs before those siblings exist, so a base
   // declared in another file of the SAME named namespace binds here. Exact

@@ -44,6 +44,12 @@ const MODELS = `namespace Shop.Models
     public class Invoice : Entity, IAuditable
     {
     }
+
+    public class Cart
+    {
+        public Order Current { get; set; }
+        public Order Latest() => Current;
+    }
 }
 `;
 
@@ -130,6 +136,11 @@ namespace Shop.App
         }
 
         public decimal SameNameParameter(Order Order) => Order.WithTax(0.1m);
+
+        // Compound receivers: a property access and a call result.
+        public decimal PropertyReceiver(Cart cart) => cart.Current.WithTax(0.1m);
+
+        public bool CallResultReceiver(Cart cart) => cart.Latest().IsLarge();
 
         // \`Shop.Other\` is not imported here, so Archive is not visible.
         public void NotImported(Order order) => order.Archive();
@@ -262,6 +273,17 @@ const ROWS: readonly Row[] = [
   },
   // Same simple name, different class: no edge to Shop.Models.Order's extension.
   { source: 'OtherOrder', member: 'IsLarge', targets: [] },
+  // Compound receivers reach the hook through the shared all-calls path.
+  {
+    source: 'PropertyReceiver',
+    member: 'WithTax',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.WithTax#2`],
+  },
+  {
+    source: 'CallResultReceiver',
+    member: 'IsLarge',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.IsLarge#1`],
+  },
   { source: 'WrongArity', member: 'WithTax', targets: [] },
   { source: 'NotImported', member: 'Archive', targets: [] },
   { source: 'Ambiguous', member: 'IsLarge', targets: [] },
