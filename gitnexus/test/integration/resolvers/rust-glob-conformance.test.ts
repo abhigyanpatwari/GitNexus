@@ -38,6 +38,39 @@ const importsOf = (result: PipelineResult, file: string): string[] => [
   ),
 ];
 
+const G2: Files = {
+  'Cargo.toml': `[package]
+name = "g2"
+version = "0.1.0"
+edition = "2021"
+`,
+  'src/conv.rs': `#[allow(non_snake_case)]
+pub fn Meters(_v: u32) -> &'static str { "conv::Meters" }
+`,
+  'src/decoy.rs': `#[allow(non_snake_case)]
+pub fn Meters(_v: u32) -> &'static str { "decoy::Meters" }
+`,
+  'src/main.rs': `mod conv;
+mod decoy;
+mod shapes;
+mod user;
+fn main() {
+    println!("{}", user::call());
+    println!("{}", user::literal());
+    println!("{}", decoy::Meters(0));
+}
+`,
+  'src/shapes.rs': `pub struct Meters { pub v: u32 }
+impl Meters {
+    pub fn show(&self) -> &'static str { "shapes::Meters::show" }
+}
+`,
+  'src/user.rs': `use crate::conv::*;
+use crate::shapes::*;
+pub fn call() -> &'static str { Meters(1) }
+pub fn literal() -> &'static str { let m = Meters { v: 2 }; m.show() }
+`,
+};
 const G3: Files = {
   'Cargo.toml': `[package]
 name = "g3"
@@ -271,6 +304,17 @@ use crate::secret::*;
 pub fn u() -> &'static str { "user::u" }
 `,
 };
+
+// A2/C2: a braced struct names a type only, so a glob-imported fn of its name is
+// no E0659. rustc: call prints "conv::Meters", literal "shapes::Meters::show".
+describe.each(MODES)('Rust braced struct beside a glob fn (#4391) %s', (_label, withCargo) => {
+  const result = useFixture('rust-braced-struct-glob', inMode(G2, withCargo));
+
+  it('binds the fn call to the fn and the literal to the struct', () => {
+    expect(callsFrom(result(), 'call')).toEqual(['src/user.rs:call -> src/conv.rs:Meters']);
+    expect(callsFrom(result(), 'literal')).toContain('src/user.rs:literal -> src/shapes.rs:Meters');
+  });
+});
 
 // A3/B9: a root-level `pub use` names the module's item even when an inline
 // module declares a homonym. rustc: "real::f" and "real::g".

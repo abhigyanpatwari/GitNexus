@@ -1,6 +1,8 @@
 import type {
   CaptureMatch,
+  ParsedFile,
   ParsedImport,
+  Range,
   Scope,
   ScopeId,
   ScopeTree,
@@ -20,9 +22,9 @@ const RUST_TYPE_NAMESPACE: ReadonlySet<string> = new Set([
 const TYPE: readonly string[] = ['type'];
 const VALUE: readonly string[] = ['value'];
 const MACRO: readonly string[] = ['macro'];
-// A unit or tuple struct also names its constructor. The def does not say which
-// shape it has, so a struct claims both, and a braced one may refuse a homonym
-// fn another glob supplies: an edge lost, never a wrong one.
+// A unit or tuple struct also names its constructor; a braced one does not.
+// `struct X {}`, with no named field to show it, claims both: it may refuse a
+// homonym fn another glob supplies, an edge lost, never a wrong one.
 const TYPE_AND_VALUE: readonly string[] = ['type', 'value'];
 const INVISIBLE: readonly string[] = [];
 
@@ -40,10 +42,42 @@ export function rustWildcardCollisionNamespaces(
   workspace: ImportResolutionWorkspace,
 ): readonly string[] {
   if (!rustVisibilityAdmits(def, importingFile, workspace)) return INVISIBLE;
-  if (def.type === 'Struct') return TYPE_AND_VALUE;
+  if (def.type === 'Struct') {
+    return bracedStructs(workspace.parsedFiles).has(def.nodeId) ? TYPE : TYPE_AND_VALUE;
+  }
   if (RUST_TYPE_NAMESPACE.has(def.type)) return TYPE;
   return def.type === 'Macro' ? MACRO : VALUE;
 }
+
+const BRACED_STRUCTS = new WeakMap<readonly ParsedFile[], ReadonlySet<string>>();
+
+/** Structs with a named field, which only a braced struct has. */
+function bracedStructs(parsedFiles: readonly ParsedFile[]): ReadonlySet<string> {
+  let braced = BRACED_STRUCTS.get(parsedFiles);
+  if (braced !== undefined) return braced;
+  braced = new Set(
+    parsedFiles.flatMap((file) => {
+      const fields = file.localDefs.flatMap((def) =>
+        def.type === 'Property' && def.declarationRange !== undefined ? [def.declarationRange] : [],
+      );
+      return file.localDefs
+        .filter(
+          (def) =>
+            def.type === 'Struct' &&
+            fields.some((field) => def.declarationRange && contains(def.declarationRange, field)),
+        )
+        .map((def) => def.nodeId);
+    }),
+  );
+  BRACED_STRUCTS.set(parsedFiles, braced);
+  return braced;
+}
+
+const contains = (outer: Range, inner: Range): boolean =>
+  (outer.startLine < inner.startLine ||
+    (outer.startLine === inner.startLine && outer.startCol <= inner.startCol)) &&
+  (inner.endLine < outer.endLine ||
+    (inner.endLine === outer.endLine && inner.endCol <= outer.endCol));
 
 /**
  * Is `file` inside the module `def`'s visibility reaches
