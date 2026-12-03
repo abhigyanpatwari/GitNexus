@@ -247,16 +247,17 @@ export async function contextCommand(
   output(result);
 }
 
-/** Parse the hop limit once, before loading an index or running a tool. */
-function parseToolDepth(
+/** Parse a numeric tool flag before loading an index or running a tool. */
+function parsePositiveToolInteger(
   raw: string | undefined,
+  flag: '--depth' | '--line',
   usage: 'tool.usage.impact' | 'tool.usage.trace',
 ): number | undefined {
   if (raw === undefined) return undefined;
   try {
-    // Trace and impact accept legacy zero-padded decimal depths.
+    // Preserve the CLI's existing acceptance of zero-padded decimal values.
     const normalized = raw.trim().replace(/^0+(?=\d)/, '');
-    return parseIntegerOption(normalized, '--depth', { minimum: 1 });
+    return parseIntegerOption(normalized, flag, { minimum: 1 });
   } catch (err) {
     if (!(err instanceof IntegerOptionError)) throw err;
     // English reason as for analyze's integer flags; the usage line stays localized.
@@ -298,7 +299,8 @@ export async function impactCommand(
     cliErrorKey('tool.usage.impact');
     process.exit(1);
   }
-  const maxDepth = parseToolDepth(options?.depth, 'tool.usage.impact');
+  const maxDepth = parsePositiveToolInteger(options?.depth, '--depth', 'tool.usage.impact');
+  const line = parsePositiveToolInteger(options?.line, '--line', 'tool.usage.impact');
   // Soft-validate --kind: an unknown kind is a no-op hint (the backend scores
   // it but it matches nothing), so warn and proceed rather than rejecting —
   // parity with the lenient MCP surface and forward-compatible with new labels.
@@ -310,12 +312,6 @@ export async function impactCommand(
     const backend = await getBackend();
     const parsedLimit = parseLimit(options?.limit);
     const parsedOffset = parseOffset(options?.offset);
-    // `--line` is a PDG-only statement anchor (1-based source line). Parse it to
-    // an integer when provided and thread it ONLY when present, so the backend's
-    // line-without-pdg / non-positive-integer validation fires on the real value
-    // rather than on a silently-dropped flag. A non-numeric `--line` parses to
-    // NaN, which the backend rejects as a non-positive integer (loud, not silent).
-    const parsedLine = options?.line !== undefined ? parseInt(options.line, 10) : undefined;
     const maxTokens = resolveMcpMaxTokens('impact', { maxTokens: options?.maxTokens }, {});
     const impactArgs = withImpactAgentDefaults({
       target: target || undefined,
@@ -327,7 +323,7 @@ export async function impactCommand(
       // and treats the default 'callgraph' identically to an omitted mode.
       mode: options?.mode,
       // PDG-only statement anchor — forwarded only when --line was given.
-      ...(parsedLine !== undefined ? { line: parsedLine } : {}),
+      ...(line !== undefined ? { line } : {}),
       maxDepth,
       includeTests: options?.includeTests ?? false,
       repo: options?.repo,
@@ -538,7 +534,7 @@ export async function traceCommand(
     cliErrorKey('tool.usage.trace');
     process.exit(1);
   }
-  const maxDepth = parseToolDepth(options?.depth, 'tool.usage.trace');
+  const maxDepth = parsePositiveToolInteger(options?.depth, '--depth', 'tool.usage.trace');
 
   try {
     const backend = await getBackend();
