@@ -32,7 +32,7 @@ import {
   type ScanOutput,
   structurePhase,
   markdownPhase,
-  bladePhase,
+  templateLinksPhase,
   cobolPhase,
   parsePhase,
   routesPhase,
@@ -336,7 +336,7 @@ export interface PipelineOptions {
  *
  * Phase dependency graph:
  *
- *   scan → structure → [springConfig, markdown, cobol] → parse → [routes, tools, orm, blade]
+ *   scan → structure → [springConfig, markdown, cobol] → parse → [routes, tools, orm, templateLinks]
  *     → crossFile → scopeResolution → [springAutoConfiguration, springAop,
  *       springDestinations] → pruneLocalSymbols
  *     → mro → springAopInheritance → di → communities → processes
@@ -365,7 +365,7 @@ export function buildPhaseList(options?: PipelineOptions): PipelinePhase[] {
       .register(ormPhase)
       // Needs parse (render calls) as well as structure; the runner sorts by
       // deps either way, but registering it after parse keeps the list honest.
-      .register(bladePhase)
+      .register(templateLinksPhase)
       .register(crossFilePhase)
       .register(scopeResolutionPhase)
       .register(springAutoConfigurationPhase)

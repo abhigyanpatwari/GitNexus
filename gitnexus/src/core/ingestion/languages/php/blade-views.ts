@@ -1,9 +1,10 @@
 /**
- * Blade Processor
+ * Laravel Blade views
  *
- * Links Laravel Blade views to the views (and component classes) they name, using regex over the
- * template text (no tree-sitter dependency, like the Markdown processor).
- * Creates one IMPORTS edge (File → File) per referenced view for:
+ * The files a Blade view references, found in the template text the way
+ * Laravel's BladeCompiler compiles it and resolved the way its view finder
+ * and component compiler resolve them (no tree-sitter dependency). The
+ * template-links phase turns each into an IMPORTS edge (File → File):
  *
  *   @extends('layouts.app')          @include('partials.nav')
  *   @includeIf('partials.promo')     @includeWhen($cond, 'partials.admin')
@@ -17,11 +18,11 @@
  */
 
 import { isBladeTemplateFilename, type GraphNode } from 'gitnexus-shared';
-import { BLADE_VIEW_REFERENCE_REASON, BLADE_VIEW_RENDER_REASON } from '../graph/edge-reasons.js';
-import { EnclosingCallableIndex } from './enclosing-callable.js';
-import type { ExtractedViewRenderCall } from './workers/parse-worker.js';
-import { generateId } from '../../lib/utils.js';
-import type { KnowledgeGraph } from '../graph/types.js';
+import type { KnowledgeGraph } from '../../../graph/types.js';
+import type { TemplateLinker } from '../../language-provider.js';
+import type { ExtractedViewRenderCall } from '../../workers/parse-worker.js';
+import { compileComponentTags } from './blade-component-tags.js';
+import { BLADE_VIEW_REFERENCE_REASON, BLADE_VIEW_RENDER_REASON } from './query-provider.js';
 
 /** Laravel's default view directory, relative to the application root. */
 const VIEWS_DIR = 'resources/views/';
@@ -60,14 +61,10 @@ const VIEW_ARRAY_DIRECTIVES = new Set(['extendsFirst', 'includeFirst', 'componen
 const STRING_LITERAL_RE = /^(['"])([^'"]*)\1$/;
 const OPENERS = '([{';
 const CLOSERS = ')]}';
-/**
- * Anonymous component tags. The name runs to the end of the tag name, so a
- * namespaced `<x-mail::message>` is read whole (and skipped below) rather
- * than cut to `mail`.
- */
-const COMPONENT_TAG_RE = /<x-([a-z0-9][\w.:-]*)(?=[\s/>])/gi;
-/** `x-slot` (also `x-slot:name`) and `x-dynamic-component` are Blade built-ins, not files. */
-const BUILT_IN_COMPONENT_TAGS = new Set(['slot', 'dynamic-component']);
+/** `x-dynamic-component` is Laravel's own `DynamicComponent` class, never a project file. */
+const FRAMEWORK_COMPONENTS = new Set(['dynamic-component']);
+/** Directives Blade compiles into the template's footer, so a broken argument list still lands there. */
+const FOOTER_DIRECTIVES = new Set(['extends', 'extendsFirst']);
 /** `{{-- … --}}` comments are never rendered, so references inside them are not dependencies. */
 const BLADE_COMMENT_RE = /\{\{--[\s\S]*?--\}\}/g;
 /**
@@ -84,17 +81,10 @@ const BLADE_VERBATIM_RE = /(?<!@)@verbatim[\s\S]*?@endverbatim/g;
  * pattern.
  */
 const BLADE_PHP_BLOCK_RE = /(?<!@)@php[\s\S]*?@endphp/g;
-/** An inline `@php(…)` expression; removed through its matching `)`. */
-const INLINE_PHP_RE = /(?<!@)@php\s*\(/g;
-/** Opens a raw PHP section; it is removed through its closing `?>` (see `rawPhpEnd`). */
+/** Opens a raw PHP section, which ends at its closing `?>` (see `rawPhpEnd`). */
 const RAW_PHP_OPEN_RE = /<\?(?:php\b|=)/g;
 /** Letters, digits, `_`, `-`, `.` and `/` only: rejects `$var`, `{$x}` and `namespace::name`. */
 const STATIC_VIEW_NAME_RE = /^[\w\-./]+$/;
-
-interface BladeFile {
-  path: string;
-  content: string;
-}
 
 /**
  * Index just past a PHP comment starting at `i` (`//` or `#` to the end of
@@ -151,10 +141,10 @@ const stepArgument = (scan: ArgumentScan, ch: string): boolean => {
  * Walk a directive's arguments, starting just after its `(`, splitting on
  * the commas that are not inside brackets, quotes or PHP comments, so
  * `in_array($a, $b)` stays one argument and a commented-out `, 'x'` adds
- * none. Returns the arguments and the index just past the closing `)`, or
- * null when it is missing.
+ * none. `end` is the index just past the closing `)`, or -1 when the text
+ * ends first; `args` then holds the arguments completed before that.
  */
-const scanArguments = (text: string, start: number): { args: string[]; end: number } | null => {
+const scanArgumentList = (text: string, start: number): ArgumentScan & { end: number } => {
   const scan: ArgumentScan = { args: [], current: '', depth: 0 };
   let i = start;
   while (i < text.length) {
@@ -169,15 +159,11 @@ const scanArguments = (text: string, start: number): { args: string[]; end: numb
       i = comment;
       continue;
     }
-    if (stepArgument(scan, text[i])) return { args: scan.args, end: i + 1 };
+    if (stepArgument(scan, text[i])) return { ...scan, end: i + 1 };
     i++;
   }
-  return null;
+  return { ...scan, end: -1 };
 };
-
-/** The arguments of a directive whose `(` ends just before `start`. Exported for unit tests. */
-export const splitDirectiveArguments = (text: string, start: number): string[] | null =>
-  scanArguments(text, start)?.args ?? null;
 
 /**
  * The value of one array element: `'k' => 'v'` → `'v'`, `'v'` → `'v'`. The
@@ -212,7 +198,8 @@ const arrayElementValue = (element: string): string => {
 const arrayLiteralStrings = (arg: string): string[] => {
   const open = arg.startsWith('[') ? 1 : /^array\s*\(/i.exec(arg)?.[0].length;
   if (open === undefined) return [];
-  const elements = splitDirectiveArguments(arg, open) ?? [];
+  // An array cut short (see `segmentViews`) still yields the elements completed before the cut.
+  const elements = scanArgumentList(arg, open).args;
   const strings: string[] = [];
   for (const element of elements) {
     const literal = STRING_LITERAL_RE.exec(arrayElementValue(element));
@@ -310,42 +297,37 @@ const rawPhpEnd = (text: string, start: number): number => {
   return text.length;
 };
 
-/** Remove raw `<?php … ?>` / `<?= … ?>` sections; their contents are PHP, not Blade. */
-const removeRawPhp = (text: string): string => {
-  let out = '';
+/**
+ * The stretches of inline HTML between raw `<?php … ?>` / `<?= … ?>` sections:
+ * Blade compiles directives in each one separately (`T_INLINE_HTML` tokens).
+ */
+const inlineHtmlSegments = (text: string): string[] => {
+  const segments: string[] = [];
   let last = 0;
   for (const match of text.matchAll(RAW_PHP_OPEN_RE)) {
     if (match.index < last) continue;
-    out += text.slice(last, match.index);
+    segments.push(text.slice(last, match.index));
     last = rawPhpEnd(text, match.index + match[0].length);
   }
-  return out + text.slice(last);
-};
-
-/** Remove each inline `@php(…)` expression; its contents are PHP, not Blade. */
-const removeInlinePhp = (text: string): string => {
-  let out = '';
-  let last = 0;
-  for (const match of text.matchAll(INLINE_PHP_RE)) {
-    if (match.index < last) continue;
-    const scanned = scanArguments(text, match.index + match[0].length);
-    if (scanned === null) continue;
-    out += text.slice(last, match.index);
-    last = scanned.end;
-  }
-  return out + text.slice(last);
+  segments.push(text.slice(last));
+  return segments;
 };
 
 /**
- * The template as Blade's component-tag compiler sees it, in Blade's own
- * order: verbatim and `@php` blocks are stored, then comments go. Component
- * tags compile everywhere else, raw PHP and inline `@php(…)` included.
+ * The template as Blade compiles it before any directive, in Blade's own
+ * order: verbatim and `@php` blocks stored (as `@__raw_block_N__@`), then
+ * comments stripped, then component tags compiled.
  */
-const componentTagText = (content: string): string =>
-  content
-    .replace(BLADE_VERBATIM_RE, '')
-    .replace(BLADE_PHP_BLOCK_RE, '')
-    .replace(BLADE_COMMENT_RE, '');
+const precompile = (content: string): { text: string; components: string[] } => {
+  let block = 0;
+  const store = () => `@__raw_block_${block++}__@`;
+  return compileComponentTags(
+    content
+      .replace(BLADE_VERBATIM_RE, store)
+      .replace(BLADE_PHP_BLOCK_RE, store)
+      .replace(BLADE_COMMENT_RE, ''),
+  );
+};
 
 /** The static view names in one directive's arguments. */
 const directiveViews = (directive: string, args: readonly string[]): string[] => {
@@ -363,42 +345,53 @@ const directiveViews = (directive: string, args: readonly string[]): string[] =>
   return views;
 };
 
-/** Anonymous component names; named slots and package components are skipped. */
-const componentNames = (text: string): string[] => {
-  const components: string[] = [];
-  for (const match of text.matchAll(COMPONENT_TAG_RE)) {
-    const name = match[1];
-    const lower = name.toLowerCase();
-    // `x-slot:title` is a named slot; `x-package::name` is a package component.
-    if (BUILT_IN_COMPONENT_TAGS.has(lower) || name.includes(':')) continue;
-    components.push(name);
-  }
-  return components;
-};
-
-/** Every view name the template names. Exported for unit tests. */
-export const extractBladeViewReferences = (
-  content: string,
-): { views: string[]; components: string[] } => {
-  const tagText = componentTagText(content);
-  // Directives compile only in inline HTML: not in raw PHP or inline `@php(…)`.
-  const text = removeRawPhp(removeInlinePhp(tagText));
+/**
+ * The view names one stretch of inline HTML compiles to, as Blade's statement
+ * compiler finds them. A directive whose argument list does not close inside
+ * the stretch (a component tag in its arguments expanded into PHP, say) is
+ * never replaced: Blade's lazy match stops at the first `)`, where scanning
+ * resumes, and only a footer directive's compiled expression survives, with
+ * the arguments completed before the cut.
+ */
+const segmentViews = (segment: string): string[] => {
   const views: string[] = [];
   const directives = new RegExp(DIRECTIVE_RE);
   let match: RegExpExecArray | null;
-  while ((match = directives.exec(text)) !== null) {
-    // Without a closing `)` Blade compiles no argument list; keep scanning after the name.
-    const scanned = scanArguments(text, directives.lastIndex);
-    if (scanned === null) continue;
-    if (Object.hasOwn(VIEW_ARGUMENT_INDEXES, match[1])) {
-      views.push(...directiveViews(match[1], scanned.args));
+  while ((match = directives.exec(segment)) !== null) {
+    const name = match[1];
+    const start = directives.lastIndex;
+    const scan = scanArgumentList(segment, start);
+    const isView = Object.hasOwn(VIEW_ARGUMENT_INDEXES, name);
+    if (scan.end !== -1) {
+      if (isView) views.push(...directiveViews(name, scan.args));
+      directives.lastIndex = scan.end;
+      continue;
     }
-    // Resume after the arguments, never inside them.
-    directives.lastIndex = scanned.end;
+    // Without any `)` Blade compiles no argument list; keep scanning after the name.
+    const close = segment.indexOf(')', start);
+    if (close === -1) continue;
+    if (FOOTER_DIRECTIVES.has(name)) {
+      const partial = scan.args.length > 0 ? scan.args : [scan.current.trim()];
+      views.push(...directiveViews(name, partial));
+    }
+    directives.lastIndex = close + 1;
   }
+  return views;
+};
+
+/**
+ * Every view name and component tag the template compiles to, as Laravel's
+ * BladeCompiler compiles it. Exported for unit tests.
+ */
+export const extractBladeViewReferences = (
+  content: string,
+): { views: string[]; components: string[] } => {
+  const { text, components } = precompile(content);
+  const views = inlineHtmlSegments(text).flatMap(segmentViews);
   return {
     views: views.filter((name) => STATIC_VIEW_NAME_RE.test(name)),
-    components: componentNames(tagText),
+    // `package::name` resolves through a registered namespace, never a project file.
+    components: components.filter((tag) => !FRAMEWORK_COMPONENTS.has(tag) && !tag.includes('::')),
   };
 };
 
@@ -419,17 +412,16 @@ const viewRootsFor = (filePath: string): string[] => {
 /** `layouts.app` → `layouts/app`. Laravel accepts both separators. */
 const viewNameToPath = (name: string): string => name.replaceAll('.', '/');
 
-const BLADE_EXTENSION = '.blade.php';
+/** The file extensions Laravel's `FileViewFinder` tries, in its order. */
+const VIEW_EXTENSIONS = ['.blade.php', '.php', '.css', '.html'];
 
-/** The Blade file for a view path (`layouts/app`) under one root, if it exists. */
+/** The file `FileViewFinder` finds for a view path (`layouts/app`) under one root. */
 const findViewFile = (
   root: string,
   viewPath: string,
   allPathSet: ReadonlySet<string>,
-): string | null => {
-  const file = `${root}${viewPath}${BLADE_EXTENSION}`;
-  return allPathSet.has(file) ? file : null;
-};
+): string | null =>
+  VIEW_EXTENSIONS.map((ext) => `${root}${viewPath}${ext}`).find((p) => allPathSet.has(p)) ?? null;
 
 const resolveView = (
   name: string,
@@ -468,10 +460,9 @@ const componentClassPaths = (tag: string, root: string): string[] => {
  * a class component first (`<x-forms.input>` →
  * `app/View/Components/Forms/Input.php`, else the class named after its
  * folder, `Forms/Input/Input.php`), which renders the view its own `render()`
- * returns. Only without one, the anonymous view:
- * `components/forms/input.blade.php`, else
- * `components/forms/input/index.blade.php`, else
- * `components/forms/input/input.blade.php`.
+ * returns. Only without one, the anonymous view: `components.forms.input`,
+ * else `components.forms.input.index`, else `components.forms.input.input`,
+ * each found as `FileViewFinder` finds views.
  */
 const resolveComponent = (
   tag: string,
@@ -492,49 +483,25 @@ const resolveComponent = (
   return null;
 };
 
-export const processBlade = (
-  graph: KnowledgeGraph,
-  files: BladeFile[],
+/**
+ * The files a Blade view references, resolved as Laravel resolves them: each
+ * view name and component tag once, never the view itself.
+ */
+const bladeReferences = (
+  filePath: string,
+  content: string,
   allPathSet: ReadonlySet<string>,
-): { links: number } => {
-  let totalLinks = 0;
-
-  for (const file of files) {
-    if (!isBladeTemplateFilename(file.path)) continue;
-
-    const sourceId = generateId('File', file.path);
-    if (!graph.getNode(sourceId)) continue;
-
-    const roots = viewRootsFor(file.path);
-    const { views, components } = extractBladeViewReferences(file.content);
-    const targets = [
-      ...views.map((name) => resolveView(name, roots, allPathSet)),
-      ...components.map((tag) => resolveComponent(tag, roots, allPathSet)),
-    ];
-
-    const seen = new Set<string>();
-    for (const targetPath of targets) {
-      if (targetPath === null || targetPath === file.path || seen.has(targetPath)) continue;
-      seen.add(targetPath);
-
-      const targetId = generateId('File', targetPath);
-      if (!graph.getNode(targetId)) continue;
-
-      const linkKey = `${sourceId}->${targetId}`;
-      graph.addRelationship({
-        id: generateId('IMPORTS', linkKey),
-        type: 'IMPORTS',
-        sourceId,
-        targetId,
-        // Below 1.0: `config/view.php` can add view paths this scan does not read.
-        confidence: 0.9,
-        reason: BLADE_VIEW_REFERENCE_REASON,
-      });
-      totalLinks++;
-    }
+): string[] => {
+  const roots = viewRootsFor(filePath);
+  const { views, components } = extractBladeViewReferences(content);
+  const targets = new Set<string>();
+  for (const target of [
+    ...views.map((name) => resolveView(name, roots, allPathSet)),
+    ...components.map((tag) => resolveComponent(tag, roots, allPathSet)),
+  ]) {
+    if (target !== null && target !== filePath) targets.add(target);
   }
-
-  return { links: totalLinks };
+  return [...targets];
 };
 
 /**
@@ -705,53 +672,37 @@ const isShadowed = (
 };
 
 /**
- * Link PHP code to the Blade views it renders: one IMPORTS edge per
- * (renderer, view file). The renderer is the callable that holds the call,
- * under the same attribution as FETCHES edges (the parser's enclosing
- * callable, else the innermost span), so `impact` on a view reaches the
- * rendering method and only the routes that method handles. A call outside
- * any callable (a routes file's `Route::view`) is attributed to its file.
+ * The Blade view each PHP render call renders, resolved as Laravel resolves
+ * it: nothing when the app shadows the helper the call names, and the name
+ * looked up only in the caller's own app.
  */
-export const processBladeViewRenders = (
-  graph: KnowledgeGraph,
+const resolveBladeRenders = (
   calls: readonly ExtractedViewRenderCall[],
+  graph: KnowledgeGraph,
   allPathSet: ReadonlySet<string>,
-): { links: number } => {
-  if (calls.length === 0) return { links: 0 };
-  const callables = new EnclosingCallableIndex(graph, new Set(calls.map((c) => c.filePath)));
-  const seen = new Set<string>();
+): Map<ExtractedViewRenderCall, string> => {
+  const targets = new Map<ExtractedViewRenderCall, string>();
+  if (calls.length === 0) return targets;
   const appRootOf = appRootResolver(allPathSet);
   const shadowed = shadowingFunctions(graph, calls, appRootOf);
-
   for (const call of calls) {
     if (!STATIC_VIEW_NAME_RE.test(call.viewName)) continue;
     // `view()` calls the app's own `view` (namespaced or global) when it declares one.
     if (isShadowed(call, shadowed, appRootOf)) continue;
-    const targetPath = resolveView(
+    const target = resolveView(
       call.viewName,
       viewRootsForCaller(call.filePath, appRootOf),
       allPathSet,
     );
-    if (targetPath === null || targetPath === call.filePath) continue;
-
-    const targetId = generateId('File', targetPath);
-    const sourceId = callables.of(call) ?? generateId('File', call.filePath);
-    if (!graph.getNode(sourceId) || !graph.getNode(targetId)) continue;
-
-    const id = generateId('IMPORTS', `${sourceId}->${targetId}`);
-    if (seen.has(id)) continue;
-    seen.add(id);
-    graph.addRelationship({
-      id,
-      type: 'IMPORTS',
-      sourceId,
-      targetId,
-      // Below 1.0 for the same reason as view-to-view links: `config/view.php`
-      // can add view paths this scan does not read.
-      confidence: 0.9,
-      reason: BLADE_VIEW_RENDER_REASON,
-    });
+    if (target !== null && target !== call.filePath) targets.set(call, target);
   }
+  return targets;
+};
 
-  return { links: seen.size };
+/** Laravel Blade templates for the template-links phase. */
+export const bladeTemplateLinker: TemplateLinker = {
+  isTemplate: isBladeTemplateFilename,
+  reason: BLADE_VIEW_REFERENCE_REASON,
+  references: bladeReferences,
+  renders: { reason: BLADE_VIEW_RENDER_REASON, resolve: resolveBladeRenders },
 };

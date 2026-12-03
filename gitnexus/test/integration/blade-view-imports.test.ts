@@ -14,7 +14,7 @@ import { runPipelineFromRepo } from '../../src/core/ingestion/pipeline.js';
 import {
   BLADE_VIEW_REFERENCE_REASON,
   BLADE_VIEW_RENDER_REASON,
-} from '../../src/core/graph/edge-reasons.js';
+} from '../../src/core/ingestion/languages/php/query-provider.js';
 import type { PipelineResult } from '../../src/types/pipeline.js';
 
 const FIXTURE = path.resolve(__dirname, '..', 'fixtures', 'blade-view-app');

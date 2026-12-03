@@ -13,7 +13,7 @@ import { afterAll, beforeAll, describe, expect, it, vi } from 'vitest';
 import {
   BLADE_VIEW_REFERENCE_REASON,
   BLADE_VIEW_RENDER_REASON,
-} from '../../src/core/graph/edge-reasons.js';
+} from '../../src/core/ingestion/languages/php/query-provider.js';
 import * as adapter from '../../src/core/lbug/lbug-adapter.js';
 import { runFullAnalysis } from '../../src/core/run-analyze.js';
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';

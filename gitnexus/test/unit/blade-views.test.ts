@@ -1,13 +1,36 @@
 import { describe, expect, it } from 'vitest';
 import {
+  bladeTemplateLinker,
   extractBladeViewReferences,
-  processBlade,
-  processBladeViewRenders,
-} from '../../src/core/ingestion/blade-processor.js';
-import { BLADE_VIEW_REFERENCE_REASON } from '../../src/core/graph/edge-reasons.js';
+} from '../../src/core/ingestion/languages/php/blade-views.js';
+import { BLADE_VIEW_REFERENCE_REASON } from '../../src/core/ingestion/languages/php/query-provider.js';
+import {
+  linkTemplates,
+  linkViewRenders,
+} from '../../src/core/ingestion/pipeline-phases/template-links.js';
+import type { ExtractedViewRenderCall } from '../../src/core/ingestion/workers/parse-worker.js';
+import type { KnowledgeGraph } from '../../src/core/graph/types.js';
 import { createKnowledgeGraph } from '../../src/core/graph/graph.js';
 import { generateId } from '../../src/lib/utils.js';
 import { SupportedLanguages } from 'gitnexus-shared';
+
+/** Blade links as the template-links phase adds them with the PHP provider's linker. */
+const processBlade = (
+  graph: KnowledgeGraph,
+  files: { path: string; content: string }[],
+  allPathSet: ReadonlySet<string>,
+) => ({ links: linkTemplates(graph, bladeTemplateLinker, files, allPathSet) });
+
+/** Render links as the template-links phase adds them with the PHP provider's resolver. */
+const processBladeViewRenders = (
+  graph: KnowledgeGraph,
+  calls: readonly ExtractedViewRenderCall[],
+  allPathSet: ReadonlySet<string>,
+) => {
+  const renders = bladeTemplateLinker.renders;
+  if (!renders) throw new Error('the PHP provider resolves render calls');
+  return { links: linkViewRenders(graph, renders, calls, allPathSet) };
+};
 
 describe('extractBladeViewReferences', () => {
   it('reads the view name from each directive', () => {
@@ -195,7 +218,8 @@ $x = 1; ?>
       `<x-alert type="error"><x-slot name="title">Hi</x-slot></x-alert>
 <x-forms.input name="q" /><x-user-card /><x-dynamic-component :component="$c" />`,
     );
-    expect(components).toEqual(['alert', 'forms.input', 'user-card']);
+    // In Blade's compile order: self-closing tags first, then opening tags.
+    expect(components).toEqual(['forms.input', 'user-card', 'alert']);
   });
 
   it('keeps namespaced component tags whole and skips them, along with named slots', () => {
@@ -439,6 +463,23 @@ describe('processBlade', () => {
     expect(linksOf(paths, home, `@extends('layouts.only-root')`)).toEqual([]);
   });
 
+  it('finds views by every extension Laravel tries, in its order', () => {
+    // FileViewFinder tries blade.php, php, css, then html, for component views too.
+    const paths = [
+      'resources/views/home.blade.php',
+      'resources/views/partials/plain.php',
+      'resources/views/partials/both.blade.php',
+      'resources/views/partials/both.php',
+      'resources/views/components/legacy.php',
+    ];
+    const content = `@include('partials.plain') @include('partials.both') <x-legacy />`;
+    expect(linksOf(paths, 'resources/views/home.blade.php', content)).toEqual([
+      'resources/views/components/legacy.php',
+      'resources/views/partials/both.blade.php',
+      'resources/views/partials/plain.php',
+    ]);
+  });
+
   it('ignores files that are not Blade templates', () => {
     const paths = ['app/Http/Kernel.php', 'resources/views/layouts/app.blade.php'];
     const graph = graphWithFiles(paths);
@@ -652,5 +693,233 @@ describe('processBladeViewRenders', () => {
         `${shop.controller} -> ${shop.view}`,
       ]);
     });
+  });
+});
+
+/**
+ * Templates checked against Laravel's own BladeCompiler (illuminate/view v13.45.0):
+ * `views` and `components` are what its compiled PHP references, including for
+ * templates whose compiled PHP does not parse (`validPhp: false`, per `php -l`).
+ * Components that never resolve to a project file (`x-dynamic-component`,
+ * `package::name`) are left out, as GitNexus leaves them out.
+ */
+const COMPILER_CHECKED: {
+  name: string;
+  template: string;
+  views: string[];
+  components: string[];
+  validPhp: boolean;
+}[] = [
+  {
+    name: 'closing tag in arguments',
+    template: "@include('a.close', ['x' => '</x-panel>'])",
+    views: ['a.close'],
+    components: [],
+    validPhp: true,
+  },
+  {
+    name: 'opening slot in arguments',
+    template: "@include('a.slot', ['x' => '<x-slot name=\"t\">'])",
+    views: ['a.slot'],
+    components: [],
+    validPhp: false,
+  },
+  {
+    name: 'tag in arguments, then a quoted include and a later include',
+    template:
+      "@include('a.outer', ['x' => '<x-icon />', 'y' => \"@include('b.inner')\"]) @include('c.next')",
+    views: ['b.inner', 'c.next'],
+    components: ['icon'],
+    validPhp: false,
+  },
+  {
+    name: 'tag in @includeIf arguments',
+    template: "@includeIf('a.if', ['x' => '<x-icon />'])",
+    views: [],
+    components: ['icon'],
+    validPhp: false,
+  },
+  {
+    name: 'tag in @includeUnless arguments',
+    template: "@includeUnless($no, 'a.unless', ['x' => '<x-icon />'])",
+    views: [],
+    components: ['icon'],
+    validPhp: false,
+  },
+  {
+    name: 'tag in @includeFirst arguments',
+    template: "@includeFirst(['a.first', 'a.second'], ['x' => '<x-icon />'])",
+    views: [],
+    components: ['icon'],
+    validPhp: false,
+  },
+  {
+    name: "tag in the second @each's arguments",
+    template: "@each('a.each', $items, 'item', 'a.empty') @each('a.each2', ['<x-icon />'], 'item')",
+    views: ['a.each', 'a.empty'],
+    components: ['icon'],
+    validPhp: false,
+  },
+  {
+    name: 'tag in @component arguments',
+    template: "@component('a.comp', ['x' => '<x-icon />']) body @endcomponent",
+    views: [],
+    components: ['icon'],
+    validPhp: false,
+  },
+  {
+    name: 'tag in @extendsFirst arguments',
+    template: "@extendsFirst(['a.ext1', 'a.ext2'], ['x' => '<x-icon />'])",
+    views: ['a.ext1', 'a.ext2'],
+    components: ['icon'],
+    validPhp: false,
+  },
+  {
+    name: 'opening tag in arguments',
+    template: "@include('a.open', ['x' => '<x-panel>'])",
+    views: [],
+    components: ['panel'],
+    validPhp: true,
+  },
+  {
+    name: 'concatenated tag text in raw PHP',
+    template: '<?php $s = "<x-alert " . $attrs . ">"; ?>\n<x-badge />',
+    views: [],
+    components: ['badge'],
+    validPhp: true,
+  },
+  {
+    name: 'tag in a double-quoted argument',
+    template: "@include('a.one', ['label' => \"<x-icon/>\"])",
+    views: [],
+    components: ['icon'],
+    validPhp: false,
+  },
+  {
+    name: 'tag in @extends arguments',
+    template: "@extends('a.six', ['x' => '<x-icon />'])",
+    views: ['a.six'],
+    components: ['icon'],
+    validPhp: false,
+  },
+  {
+    name: 'tag between directives',
+    template: "@include('a.seven') <x-icon /> @include('a.eight')",
+    views: ['a.eight', 'a.seven'],
+    components: ['icon'],
+    validPhp: true,
+  },
+  {
+    name: 'self-closing named slot in arguments',
+    template: "@include('a.nine', ['x' => '<x-slot:title />'])",
+    views: [],
+    components: ['slot:title'],
+    validPhp: false,
+  },
+  {
+    name: 'dynamic component in arguments',
+    template: "@include('a.ten', ['x' => '<x-dynamic-component component=\"icon\" />'])",
+    views: [],
+    components: [],
+    validPhp: false,
+  },
+  {
+    name: 'tag in a quoted array value',
+    template: "@include('partial', ['label' => '<x-admin-only />'])",
+    views: [],
+    components: ['admin-only'],
+    validPhp: false,
+  },
+  {
+    name: "tag inside another tag's attribute",
+    template: '<x-a title="<x-b>"/>',
+    views: [],
+    components: ['a', 'b'],
+    validPhp: false,
+  },
+  {
+    name: 'tag inside an @extendsFirst array',
+    template: "@extendsFirst(['a.first', '<x-i/>', 'a.third'])",
+    views: ['a.first'],
+    components: ['i'],
+    validPhp: false,
+  },
+  {
+    name: 'include after a tag in @section arguments',
+    template: "@section('t', '<x-a/>' . \"@include('z.after')\")",
+    views: ['z.after'],
+    components: ['a'],
+    validPhp: false,
+  },
+  {
+    name: 'directive text in a bound attribute',
+    template: '<x-a :title="@include(\'z.attr\')"/>',
+    views: [],
+    components: ['a'],
+    validPhp: true,
+  },
+  {
+    name: '@extends without a closing parenthesis',
+    template: "@extends('a.b', f(x)\n<p>x</p>",
+    views: ['a.b'],
+    components: [],
+    validPhp: false,
+  },
+  {
+    name: '@include without a closing parenthesis',
+    template: "@include('a.b', f(x)\n<p>x</p>",
+    views: [],
+    components: [],
+    validPhp: true,
+  },
+  {
+    name: 'uppercase X is not a tag',
+    template: '<X-alert/> <x-ok/>',
+    views: [],
+    components: ['ok'],
+    validPhp: true,
+  },
+  {
+    name: '@class with nested parentheses',
+    template: "<x-a @class(['p' => ($x)]) /><x-b @class(['q' => (]) />",
+    views: [],
+    components: ['a'],
+    validPhp: true,
+  },
+  {
+    name: 'attribute bag echo',
+    template: "<x-a {{ $attributes->merge(['c' => 1]) }} /><x-b {{ $attributes }}>",
+    views: [],
+    components: ['a', 'b'],
+    validPhp: false,
+  },
+  {
+    name: 'unquoted value cut at >',
+    template: '<x-a b=c>d/> <x-e f=g/>',
+    views: [],
+    components: ['a', 'e'],
+    validPhp: false,
+  },
+  {
+    name: 'slot forms',
+    template: '<x-card><x-slot:title>T</x-slot><x-slot name="foot" class="x">F</x-slot></x-card>',
+    views: [],
+    components: ['card'],
+    validPhp: true,
+  },
+  {
+    name: 'raw PHP between directive arguments',
+    template: "@include('a.b'<?php echo 1; ?>) @include('c.d')",
+    views: ['c.d'],
+    components: [],
+    validPhp: false,
+  },
+];
+
+describe('extractBladeViewReferences matches the compiled template', () => {
+  it.each(COMPILER_CHECKED)('$name (valid PHP: $validPhp)', ({ template, views, components }) => {
+    const result = extractBladeViewReferences(template);
+    expect([...new Set(result.views)].sort()).toEqual(views);
+    expect([...new Set(result.components)].sort()).toEqual(components);
   });
 });

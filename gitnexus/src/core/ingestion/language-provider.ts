@@ -57,7 +57,11 @@ import type {
   FetchWrapperFacts,
   FetchWrapperReexport,
 } from './route-extractors/fetch-wrapper.js';
-import type { ExtractedDecoratorRoute, ExtractedToolDef } from './workers/parse-worker.js';
+import type {
+  ExtractedDecoratorRoute,
+  ExtractedToolDef,
+  ExtractedViewRenderCall,
+} from './workers/parse-worker.js';
 import type { ElementAccessRoute } from './scope-resolution/contract/scope-resolver.js';
 import type { SemanticModel } from './model/semantic-model.js';
 
@@ -711,10 +715,17 @@ interface LanguageProviderConfig {
   readonly extractTextRoutes?: (filePath: string, content: string) => ExtractedRoute[];
 
   /** Calls that render a template by name (e.g. Laravel `view('posts.show')`).
-   *  The parse worker records each with its enclosing callable; the blade
-   *  phase links that callable (or the file, outside any callable) to the
+   *  The parse worker records each with its enclosing callable; the
+   *  template-links phase links that callable (or the file, outside any callable) to the
    *  template. Default: undefined. */
   readonly extractViewRenderCalls?: (tree: Parser.Tree) => ViewRenderSite[];
+
+  /**
+   * Template files this provider's frameworks own, read as text, and the files
+   * each one references (layouts, partials, components). The template-links
+   * phase adds one IMPORTS edge per resolved file. Default: undefined.
+   */
+  readonly templateLinker?: TemplateLinker;
 
   /** Extract tool registrations after captures, using only emitted callable identities.
    * The map keys are declaration-name AST node IDs, local to this parsed tree. */
@@ -1509,6 +1520,39 @@ export interface ViewRenderSite {
    * same language.
    */
   shadowedBy?: string[];
+}
+
+/** A framework's template files and what each one references, for {@link LanguageProviderConfig.templateLinker}. */
+export interface TemplateLinker {
+  /** Whether a scanned path is one of these templates. */
+  readonly isTemplate: (filePath: string) => boolean;
+  /** Persisted reason of the template-to-file IMPORTS edges. */
+  readonly reason: string;
+  /**
+   * The existing files a template references, resolved the way its framework
+   * resolves them; `allPathSet` holds every scanned path.
+   */
+  readonly references: (
+    filePath: string,
+    content: string,
+    allPathSet: ReadonlySet<string>,
+  ) => readonly string[];
+  /**
+   * Code that renders these templates by name ({@link LanguageProviderConfig.extractViewRenderCalls}):
+   * the file each recorded call renders, resolved the way the framework
+   * resolves it. A call missing from the result renders no project file (its
+   * helper is shadowed, or no file matches). The template-links phase sources
+   * each edge at the call's enclosing callable, else its file.
+   */
+  readonly renders?: {
+    /** Persisted reason of the code-to-template IMPORTS edges. */
+    readonly reason: string;
+    readonly resolve: (
+      calls: readonly ExtractedViewRenderCall[],
+      graph: KnowledgeGraph,
+      allPathSet: ReadonlySet<string>,
+    ) => ReadonlyMap<ExtractedViewRenderCall, string>;
+  };
 }
 
 /** Runtime type — same as LanguageProviderConfig but with defaults guaranteed present. */
