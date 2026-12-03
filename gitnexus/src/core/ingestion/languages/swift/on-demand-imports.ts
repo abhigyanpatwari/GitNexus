@@ -129,14 +129,15 @@
  *     price of keeping candidates for operands the facts cannot type.
  * Known drops (the edge is dropped while resolution still sees the file),
  * each where resolution records no CALLS or ACCESSES into the file either:
- *   - a type-body instance member reached through a value whose type neither
- *     the importer spells, nor a class it spells inherits from, nor a member
- *     or function it writes declares, nor resolution tells;
+ *   - a type-body instance member reached through a chain whose root the
+ *     syntax types (a parameter with a written type, a static access) when
+ *     the value walk cannot follow the chain's member types (a closure's or
+ *     a generic function's result in the middle of the chain), and
+ *     resolution records no edge either; an untyped root is not a drop;
  *   - an implicit `.init(...)` whose type is neither a parameter type of a
  *     reached function or initializer, nor a written member's declared type,
  *     nor told otherwise (`let c: Cfg = .init(x: 1)` reaches `Cfg` by name);
- *   - an extension subscript without a label, used through a value whose type
- *     the importer never writes and nothing it reaches declares;
+ *   - an extension subscript without a label, used through such a chain;
  *   - peers of a macro applied in a file whose macro declaration is in no
  *     file of the run (an SDK macro), and what a macro's expansion uses
  *     beyond its `named` peers when its names are not `arbitrary`;
