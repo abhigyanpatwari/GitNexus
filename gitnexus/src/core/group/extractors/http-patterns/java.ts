@@ -1086,7 +1086,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       feign: boolean,
     ): boolean => {
       const nearest = findNearestTypeDeclaration(methodNode);
-      if (nearest === null || nearest.id !== owner.id) {
+      if (nearest?.id !== owner.id) {
         return (nearest === null || !hasTypeLevelPrefix(nearest)) && !hasTypeLevelPrefix(owner);
       }
       // On a Feign interface a literal `@FeignClient(path)` wins; an unread

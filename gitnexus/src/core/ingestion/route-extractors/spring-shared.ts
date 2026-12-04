@@ -310,29 +310,29 @@ function annotationMemberValues(
   return out;
 }
 
-function classifyPrefixValues(values: readonly Parser.SyntaxNode[]): TypePrefixSpelling {
-  const isLiteral = (node: Parser.SyntaxNode): boolean =>
-    node.type === 'string_literal' && unquoteSpringLiteral(node.text) !== null;
-  let literals = 0;
-  let others = 0;
-  let array = false;
-  for (const value of values) {
-    if (value.type === 'element_value_array_initializer') {
-      array = true;
-      for (const element of value.namedChildren) {
-        if (isCommentNode(element)) continue;
-        if (isLiteral(element)) literals += 1;
-        else others += 1;
-      }
-    } else if (isLiteral(value)) {
-      literals += 1;
-    } else {
-      others += 1;
-    }
-  }
+const isPrefixLiteral = (node: Parser.SyntaxNode): boolean =>
+  node.type === 'string_literal' && unquoteSpringLiteral(node.text) !== null;
+
+/**
+ * The prefix elements one member value spells: an array's elements (comments
+ * skipped), or the value itself.
+ */
+function prefixElements(value: Parser.SyntaxNode): readonly Parser.SyntaxNode[] {
+  if (value.type !== 'element_value_array_initializer') return [value];
+  return value.namedChildren.filter((element) => !isCommentNode(element));
+}
+
+function spellingFromCounts(literals: number, others: number, array: boolean): TypePrefixSpelling {
   if (literals === 0 && others === 0) return 'none';
   if (others === 0) return array || literals > 1 ? 'literalArray' : 'literal';
   return literals > 0 ? 'mixed' : 'unknown';
+}
+
+function classifyPrefixValues(values: readonly Parser.SyntaxNode[]): TypePrefixSpelling {
+  const elements = values.flatMap(prefixElements);
+  const literals = elements.filter(isPrefixLiteral).length;
+  const array = values.some((value) => value.type === 'element_value_array_initializer');
+  return spellingFromCounts(literals, elements.length - literals, array);
 }
 
 /** How the type's class-level `@RequestMapping` prefix is spelled. */

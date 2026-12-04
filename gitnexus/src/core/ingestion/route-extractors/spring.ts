@@ -249,11 +249,9 @@ export function extractSpringRoutes(
     owner: Parser.SyntaxNode | null,
   ): boolean => {
     const nearest = findNearestTypeDeclaration(methodNode);
-    if (nearest === null || owner === null || nearest.id !== owner.id) {
-      return (
-        (nearest === null || !hasTypeLevelPrefix(nearest)) &&
-        (owner === null || !hasTypeLevelPrefix(owner))
-      );
+    if (owner === null) return nearest === null || !hasTypeLevelPrefix(nearest);
+    if (nearest?.id !== owner.id) {
+      return (nearest === null || !hasTypeLevelPrefix(nearest)) && !hasTypeLevelPrefix(owner);
     }
     return classifyTypeMapping(owner) === 'none' || prefixByClassId.has(owner.id);
   };
