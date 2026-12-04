@@ -33,6 +33,7 @@ import {
   extractJavaModuleConstants,
   foldJavaOperands,
 } from '../../../../../src/core/ingestion/route-extractors/java-const-resolver.js';
+import { normalizeExtractedRoutePath } from '../../../../../src/core/ingestion/route-extractors/route-path.js';
 
 const parser = new Parser();
 const parseSource = (p: Parser, src: string): Parser.Tree => {
@@ -60,7 +61,11 @@ async function groupProviders(files: Record<string, string>): Promise<string[]> 
   return out.sort(compareCodeUnits);
 }
 
-/** Ingestion side: extract routes, then fold operands against the same map. */
+/**
+ * Ingestion side: extract routes, fold operands against the same map, then
+ * join prefix and path with the production `normalizeExtractedRoutePath`, the
+ * helper that builds the Route node identity.
+ */
 function ingestionRoutes(files: Record<string, string>): string[] {
   const repo = new Map<string, ReturnType<typeof extractJavaModuleConstants>>();
   for (const [rel, src] of Object.entries(files)) {
@@ -76,8 +81,7 @@ function ingestionRoutes(files: Record<string, string>): string[] {
         ? foldJavaOperands(rel, route.routePathOperands, repo)
         : route.routePath;
       if (path === null) continue;
-      const routePath = `${route.prefix ?? ''}${path}`.replace(/\/{2,}/g, '/');
-      out.push(`${route.httpMethod} ${routePath}`);
+      out.push(`${route.httpMethod} ${normalizeExtractedRoutePath(path, route.prefix ?? null)}`);
     }
   }
   return out.sort(compareCodeUnits);
@@ -304,9 +308,9 @@ public class OrderController {
 describe('an empty-valued constant route matches its literal spelling', () => {
   // Before this fix the two spellings diverged: `@GetMapping("")` was kept and
   // `@GetMapping(ApiPaths.ROOT)` with `ROOT = ""` was dropped, because the fold
-  // collapsed a resolved-empty result into the skip floor. The class-level
-  // prefix is what makes an empty method path meaningful, so the parity is
-  // asserted with one present.
+  // collapsed a resolved-empty result into the skip floor. The parity is
+  // asserted under a class-level prefix, where an empty method path resolves
+  // to the prefix itself, and without one, where it resolves to the root.
   const ROOT_CONSTS = `package com.example;
 public class ApiPaths {
   public static final String ROOT = "";
@@ -346,5 +350,24 @@ public class RootController {
     const files = { [CONSTS]: ROOT_CONSTS, [CTL]: controller('ApiPaths.ROOT') };
     assert.deepEqual(await groupProviders(files), ['GET /api/v1/']);
     assert.deepEqual(ingestionRoutes(files), ['GET /api/v1']);
+  });
+
+  it('resolves the constant spelling as the literal one without a class prefix', async () => {
+    // No type-level prefix: the empty method path is the root itself, and both
+    // spellings must still agree on each side.
+    const bare = (mapping: string): string => `package com.example;
+import com.example.ApiPaths;
+public class RootController {
+  @GetMapping(${mapping})
+  public void root() {}
+}`;
+    const literal = { [CTL]: bare('""') };
+    const constant = { [CONSTS]: ROOT_CONSTS, [CTL]: bare('ApiPaths.ROOT') };
+
+    assert.deepEqual(await groupProviders(literal), ['GET /']);
+    assert.deepEqual(ingestionRoutes(literal), ['GET /']);
+
+    assert.deepEqual(await groupProviders(constant), ['GET /']);
+    assert.deepEqual(ingestionRoutes(constant), ['GET /']);
   });
 });
