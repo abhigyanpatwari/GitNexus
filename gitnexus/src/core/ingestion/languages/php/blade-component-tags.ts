@@ -414,7 +414,7 @@ const parseAttributes = (attributeString: string, existing?: TagAttributes): Tag
 };
 
 /** The part of a PHP numeric string before its exponent: `1`, `1.`, `1.5` or `.5`, signed. */
-const MANTISSA_RE = /^[+-]?(?:\d+\.?\d*|\.\d+)$/;
+const MANTISSA_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
 /** The part after the `e` or `E`. */
 const EXPONENT_RE = /^[+-]?\d+$/;
 

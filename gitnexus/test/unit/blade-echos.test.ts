@@ -15,6 +15,11 @@ const LARAVEL_ROWS: readonly [input: string, compiled: string][] = [
   ['{{ a {{ $x }}', "'.e(a {{ $x).'"],
   ['a {{}} {{ $x }}', "a '.e(}} {{ $x).'"],
   ['{{ a }} {{ b', "'.e(a).' {{ b"],
+  // wrapInEchoHandler trims with Str::trim: Unicode whitespace (PHP's /u sets
+  // UCP), NUL and Str::INVISIBLE_CHARACTERS such as U+200B, never the inside.
+  ['{{\u00a0$a\u00a0$b\u200b }}', "'.e($a\u00a0$b).'"],
+  ['{{ \0$x\ufeff }}', "'.e($x).'"],
+  ['{!! \u{1d159}$x; !!}', "'.$x.'"],
 ];
 
 describe('compileAttributeEchos', () => {

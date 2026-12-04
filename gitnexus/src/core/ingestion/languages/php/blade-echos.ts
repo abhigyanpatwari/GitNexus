@@ -18,9 +18,39 @@ interface EchoTags {
   keepsAt: boolean;
 }
 
+/** `Str::INVISIBLE_CHARACTERS`, which `Str::trim` strips besides whitespace. */
+const INVISIBLE_CHARACTERS = new Set(
+  [
+    0x0009, 0x0020, 0x00a0, 0x00ad, 0x034f, 0x061c, 0x115f, 0x1160, 0x17b4, 0x17b5, 0x180e, 0x2000,
+    0x2001, 0x2002, 0x2003, 0x2004, 0x2005, 0x2006, 0x2007, 0x2008, 0x2009, 0x200a, 0x200b, 0x200c,
+    0x200d, 0x200e, 0x200f, 0x202f, 0x205f, 0x2060, 0x2061, 0x2062, 0x2063, 0x2064, 0x2065, 0x206a,
+    0x206b, 0x206c, 0x206d, 0x206e, 0x206f, 0x3000, 0x2800, 0x3164, 0xfeff, 0xffa0, 0x1d159,
+    0x1d173, 0x1d174, 0x1d175, 0x1d176, 0x1d177, 0x1d178, 0x1d179, 0x1d17a, 0xe0020,
+  ].map((code) => String.fromCodePoint(code)),
+);
+
+/**
+ * Whether `Str::trim` strips this character: its `/u` pattern's `\s` (PHP sets
+ * UCP with `u`, so Unicode separators and tab, LF, VT, FF, CR: JavaScript's
+ * `\s` without U+FEFF, which the invisible list holds anyway), `\0`, and
+ * `Str::INVISIBLE_CHARACTERS`.
+ */
+const isTrimmed = (char: string): boolean =>
+  /^\s$/u.test(char) || char === '\0' || INVISIBLE_CHARACTERS.has(char);
+
+/** `Str::trim` with no character list, code point by code point. */
+const laravelTrim = (value: string): string => {
+  const chars = [...value];
+  let from = 0;
+  let to = chars.length;
+  while (from < to && isTrimmed(chars[from])) from++;
+  while (to > from && isTrimmed(chars[to - 1])) to--;
+  return chars.slice(from, to).join('');
+};
+
 /** `wrapInEchoHandler`: the expression trimmed, and cut at its last `;` when it ends with one. */
 const expressionOf = (content: string): string => {
-  const trimmed = content.trim();
+  const trimmed = laravelTrim(content);
   return content.endsWith(';') ? trimmed.slice(0, trimmed.lastIndexOf(';')) : trimmed;
 };
 

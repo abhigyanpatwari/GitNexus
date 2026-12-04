@@ -37,8 +37,8 @@ const DIRECTIVE_RE = /(?<![\w@])@(@?\w+(?:::\w+)?)[ \t]*\(/g;
 /**
  * Which arguments hold view names: every directive Laravel compiles to a view
  * lookup. `@includeWhen` / `@includeUnless` take a condition first. The
- * `…First` directives take an array, and every listed view is a dependency
- * because whichever exists first is rendered. `@each` names the item view
+ * `…First` directives take an array of candidates, of which Laravel renders
+ * only the first that exists (`ViewFactory::first`). `@each` names the item view
  * first and, optionally, the view rendered for an empty collection fourth (a
  * `raw|…` fallback is text, and fails the static-name check).
  */
@@ -310,18 +310,25 @@ const precompile = (content: string): { text: string; components: string[] } => 
   );
 };
 
+/**
+ * Views a template renders, each as its candidates in Laravel's order: one
+ * name for `@include('x')`, the static names of a `…First` array, of which
+ * only the first that exists is rendered.
+ */
+type ViewCandidates = string[];
+
 /** The static view names in one directive's arguments. */
-const directiveViews = (directive: string, args: readonly string[]): string[] => {
-  const views: string[] = [];
+const directiveViews = (directive: string, args: readonly string[]): ViewCandidates[] => {
+  const views: ViewCandidates[] = [];
   for (const index of VIEW_ARGUMENT_INDEXES[directive]) {
     const arg = args[index];
     if (arg === undefined) continue;
     if (VIEW_ARRAY_DIRECTIVES.has(directive)) {
-      views.push(...arrayLiteralStrings(arg));
+      views.push(arrayLiteralStrings(arg));
       continue;
     }
     const literal = STRING_LITERAL_RE.exec(arg);
-    if (literal) views.push(literal[2]);
+    if (literal) views.push([literal[2]]);
   }
   return views;
 };
@@ -388,8 +395,8 @@ const cutShortViews = (
   start: number,
   directive: string,
   index: ArgumentIndex,
-): string[] => {
-  if (VIEW_ARRAY_DIRECTIVES.has(directive)) return cutShortArray(text, start, index);
+): ViewCandidates[] => {
+  if (VIEW_ARRAY_DIRECTIVES.has(directive)) return [cutShortArray(text, start, index)];
   const literal = cutShortString(text, skipTrivia(text, start, index), index);
   return directiveViews(directive, [literal]);
 };
@@ -402,8 +409,8 @@ const cutShortViews = (
  * resumes, and only a footer directive's compiled expression survives, with
  * the arguments completed before the cut.
  */
-const segmentViews = (segment: string): string[] => {
-  const views: string[] = [];
+const segmentViews = (segment: string): ViewCandidates[] => {
+  const views: ViewCandidates[] = [];
   const directives = new RegExp(DIRECTIVE_RE);
   const lastParen = segment.lastIndexOf(')');
   let index: ArgumentIndex | undefined;
@@ -432,19 +439,31 @@ const segmentViews = (segment: string): string[] => {
 };
 
 /**
+ * The view lookups and component tags the template compiles to, as Laravel's
+ * BladeCompiler compiles it: each lookup's static candidates in order, so a
+ * `…First` directive resolves to its first existing view only.
+ */
+const bladeLookups = (content: string): { views: ViewCandidates[]; components: string[] } => {
+  const { text, components } = precompile(content);
+  return {
+    views: inlineHtmlSegments(text)
+      .flatMap(segmentViews)
+      .map((names) => names.filter((name) => STATIC_VIEW_NAME_RE.test(name)))
+      .filter((names) => names.length > 0),
+    // `package::name` resolves through a registered namespace, never a project file.
+    components: components.filter((tag) => !FRAMEWORK_COMPONENTS.has(tag) && !tag.includes('::')),
+  };
+};
+
+/**
  * Every view name and component tag the template compiles to, as Laravel's
  * BladeCompiler compiles it. Exported for unit tests.
  */
 export const extractBladeViewReferences = (
   content: string,
 ): { views: string[]; components: string[] } => {
-  const { text, components } = precompile(content);
-  const views = inlineHtmlSegments(text).flatMap(segmentViews);
-  return {
-    views: views.filter((name) => STATIC_VIEW_NAME_RE.test(name)),
-    // `package::name` resolves through a registered namespace, never a project file.
-    components: components.filter((tag) => !FRAMEWORK_COMPONENTS.has(tag) && !tag.includes('::')),
-  };
+  const { views, components } = bladeLookups(content);
+  return { views: views.flat(), components };
 };
 
 /**
@@ -545,10 +564,17 @@ const bladeReferences = (
   allPathSet: ReadonlySet<string>,
 ): string[] => {
   const roots = viewRootsFor(filePath);
-  const { views, components } = extractBladeViewReferences(content);
+  const { views, components } = bladeLookups(content);
+  const firstExisting = (names: ViewCandidates): string | null => {
+    for (const name of names) {
+      const file = resolveView(name, roots, allPathSet);
+      if (file !== null) return file;
+    }
+    return null;
+  };
   const targets = new Set<string>();
   for (const target of [
-    ...views.map((name) => resolveView(name, roots, allPathSet)),
+    ...views.map(firstExisting),
     ...components.map((tag) => resolveComponent(tag, roots, allPathSet)),
   ]) {
     if (target !== null && target !== filePath) targets.add(target);
