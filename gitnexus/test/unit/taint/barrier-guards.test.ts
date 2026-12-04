@@ -656,13 +656,16 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     ['Object.assign', 'Object.assign(req, attacker);'],
     ['delete', 'delete req.body;'],
     ['alias write', 'const r = req; r.body = req.query;'],
+    ['parenthesized alias write', 'const r = (req); r.body = req.query;'],
     ['mutating call', 'mutate(req);'],
+    ['mutating call via alias', 'const r = req; mutate(r);'],
     ['mutating call with nested args', 'mutate(makeArg(), req);'],
     ['nested computed key', 'req[a[b]] = req.query;'],
     ['deeply nested computed key', 'req[a[b[c]]] = req.query;'],
+    ['computed destructuring write', '({x: req[k]} = attacker);'],
   ])('does not suppress after %s on the validated object (#4399)', (_label, stmt) => {
     const { flows } = analyze(`
-      function f(req: any, attacker: any, a: any, b: any, c: any) {
+      function f(req: any, attacker: any, a: any, b: any, c: any, k: any) {
         if (!isValidHostName(req.body)) return;
         ${stmt}
         exec(req.body);
@@ -700,8 +703,8 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
 
   it('does not let an unpinable sink self-invalidate via the call channel (#4399)', () => {
     // A `/` in the sink block makes leafCallOpens unreadable (regex vs division),
-    // so the sink `(` cannot be pinned. excludeLeaves still skips exec(…) while
-    // keeping other call mutations visible.
+    // so the sink `(` cannot be pinned. roughLeafCallOpens excludes only the
+    // last same-leaf open so the sink does not self-match.
     const { flows } = analyze(`
       function f(req: any, a: number, b: number) {
         if (!isValidHostName(req.body)) return;

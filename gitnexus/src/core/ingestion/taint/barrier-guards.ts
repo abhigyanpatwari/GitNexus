@@ -1456,10 +1456,46 @@ function balancedCloserIndex(text: string, open: number, openCh: '[' | '(', clos
 }
 
 /**
+ * Record a `recv[…]` write at `at` when the key is not a lone string literal.
+ * Covers assign/update and destructuring targets (`{…: recv[k]} = …`).
+ */
+function pushComputedMemberWrite(
+  text: string,
+  idxs: number[],
+  at: number,
+  openFrom: number,
+  opts: { requireAssignOrUpdate: boolean },
+): void {
+  const open = text.indexOf('[', openFrom);
+  if (open < 0) return;
+  const close = balancedCloserIndex(text, open, '[', ']');
+  if (close < 0) {
+    // Unreadable key (regex/division) — assume it may name the validated prop.
+    idxs.push(at);
+    return;
+  }
+  const inner = text.slice(open + 1, close);
+  // Lone string key (`["body"]`) is handled by the exact-prop arm.
+  if (/^\s*['"][^'"\]]*['"]\s*$/.test(inner)) return;
+  if (!opts.requireAssignOrUpdate) {
+    idxs.push(at);
+    return;
+  }
+  const after = text.slice(close + 1);
+  if (new RegExp(String.raw`^\s*(?:${ASSIGN_OP}|(?:\+\+|--))`).test(after)) {
+    idxs.push(at);
+    return;
+  }
+  // Destructuring: `{body: req[k]} = …` — `]` followed by `}`/`,` then `}=`.
+  if (/^\s*[},]/.test(after) && /\}\s*=/.test(text.slice(close))) idxs.push(at);
+}
+
+/**
  * Earliest `recv[…]=` / update whose key is not a lone string literal
  * (`req[k]`, `req[a[b]]`, `req[a[b[c]]]` — any depth). Under-kill: the key
  * may evaluate to the validated property name. If brackets cannot be balanced
  * (e.g. a regex literal inside the key), still count the `recv[` as a write.
+ * Also covers computed destructuring targets (`{…: req[k]} = …`).
  */
 function computedMemberWriteIndex(text: string, receiver: string): number {
   const escapedRecv = escapeRegExpLiteral(receiver);
@@ -1468,20 +1504,7 @@ function computedMemberWriteIndex(text: string, receiver: string): number {
   for (const m of text.matchAll(startRe)) {
     const recvAt = m.index ?? -1;
     if (recvAt < 0) continue;
-    const open = text.indexOf('[', recvAt);
-    if (open < 0) continue;
-    const close = balancedCloserIndex(text, open, '[', ']');
-    if (close < 0) {
-      // Unreadable key (regex/division) — assume it may name the validated prop.
-      idxs.push(recvAt);
-      continue;
-    }
-    const inner = text.slice(open + 1, close);
-    // Lone string key (`["body"]`) is handled by the exact-prop arm.
-    if (/^\s*['"][^'"\]]*['"]\s*$/.test(inner)) continue;
-    const after = text.slice(close + 1);
-    if (new RegExp(String.raw`^\s*${ASSIGN_OP}`).test(after)) idxs.push(recvAt);
-    else if (/^\s*(?:\+\+|--)/.test(after)) idxs.push(recvAt);
+    pushComputedMemberWrite(text, idxs, recvAt, recvAt, { requireAssignOrUpdate: true });
   }
   // Prefix update: `++recv[…]` / `--recv[…]`.
   const prefixRe = new RegExp(
@@ -1491,16 +1514,7 @@ function computedMemberWriteIndex(text: string, receiver: string): number {
   for (const m of text.matchAll(prefixRe)) {
     const at = m.index ?? -1;
     if (at < 0) continue;
-    const open = text.indexOf('[', at);
-    if (open < 0) continue;
-    const close = balancedCloserIndex(text, open, '[', ']');
-    if (close < 0) {
-      idxs.push(at);
-      continue;
-    }
-    const inner = text.slice(open + 1, close);
-    if (/^\s*['"][^'"\]]*['"]\s*$/.test(inner)) continue;
-    idxs.push(at);
+    pushComputedMemberWrite(text, idxs, at, at, { requireAssignOrUpdate: false });
   }
   return idxs.length === 0 ? -1 : Math.min(...idxs);
 }
@@ -1576,9 +1590,7 @@ type CallChannelScan = { kind: 'all' } | { kind: 'excludeOpens'; opens: readonly
 
 /** Identifier boundary match for `receiver` (works for `$req`, not only `\b`). */
 function receiverNamePattern(receiver: string): RegExp {
-  return new RegExp(
-    String.raw`(?<![A-Za-z0-9_$])${escapeRegExpLiteral(receiver)}(?![A-Za-z0-9_$])`,
-  );
+  return new RegExp(`(?<![A-Za-z0-9_$])${escapeRegExpLiteral(receiver)}(?![A-Za-z0-9_$])`);
 }
 
 /**
@@ -1620,10 +1632,8 @@ function callIndicesMentioningReceiver(
   callChannel: CallChannelScan,
 ): number[] {
   const recvRe = receiverNamePattern(receiver);
-  const callStartRe = new RegExp(
-    String.raw`(?<![\w$])(?:[A-Za-z_$][\w$]*\s*\.\s*)*[A-Za-z_$][\w$]*\s*\(`,
-    'g',
-  );
+  // Fresh `/g` each call — avoid shared lastIndex across invocations.
+  const callStartRe = /(?<![\w$])(?:[A-Za-z_$][\w$]*\s*\.\s*)*[A-Za-z_$][\w$]*\s*\(/g;
   const excludedOpens = callChannel.kind === 'excludeOpens' ? new Set(callChannel.opens) : null;
   const idxs: number[] = [];
   for (const m of text.matchAll(callStartRe)) {
@@ -1656,6 +1666,25 @@ function callIndicesMentioningReceiver(
  * Call-channel under-kill is deliberate and broad. The sink’s own call must
  * not count — see `callChannel`.
  */
+/** Object.assign / delete / call channels for one name (receiver or alias). */
+function pushNameMutationChannels(
+  text: string,
+  name: string,
+  callChannel: CallChannelScan,
+  idxs: number[],
+): void {
+  const recv = escapeRegExpLiteral(name);
+  const push = (re: RegExp) => {
+    const i = text.search(re);
+    if (i >= 0) idxs.push(i);
+  };
+  // Object.assign(name, …) — first arg is enough (`$req` safe: no leading `\b`).
+  push(new RegExp(String.raw`Object\s*\.\s*assign\s*\(\s*${recv}(?![A-Za-z0-9_$])`));
+  // delete name / delete name.prop / delete name[…]
+  push(new RegExp(String.raw`\bdelete\s+${recv}(?![A-Za-z0-9_$])`));
+  idxs.push(...callIndicesMentioningReceiver(text, name, callChannel));
+}
+
 function otherChannelMutationIndex(
   text: string,
   receiver: string,
@@ -1663,20 +1692,12 @@ function otherChannelMutationIndex(
   aliasNames: readonly string[],
   callChannel: CallChannelScan,
 ): number {
-  const recv = escapeRegExpLiteral(receiver);
   const idxs: number[] = [];
-  const push = (re: RegExp) => {
-    const i = text.search(re);
-    if (i >= 0) idxs.push(i);
-  };
-  // Object.assign(recv, …) — first arg is enough (`$req` safe: no leading `\b`).
-  push(new RegExp(String.raw`Object\s*\.\s*assign\s*\(\s*${recv}(?![A-Za-z0-9_$])`));
-  // delete recv / delete recv.prop / delete recv[…]
-  push(new RegExp(String.raw`\bdelete\s+${recv}(?![A-Za-z0-9_$])`));
-  idxs.push(...callIndicesMentioningReceiver(text, receiver, callChannel));
-  // Alias member writes: `r.body =` after `const r = recv`.
+  pushNameMutationChannels(text, receiver, callChannel, idxs);
+  // Aliases: same call/assign/delete arms, plus member / bare writes (`r.body =`).
   for (const alias of aliasNames) {
     if (alias === receiver) continue;
+    pushNameMutationChannels(text, alias, callChannel, idxs);
     if (prop) {
       const i = memberPropertyWriteIndex(text, alias, prop);
       if (i >= 0) idxs.push(i);
@@ -1710,16 +1731,20 @@ function callChannelForBlock(
   const opens = leafCallOpens(block.text, leaf);
   if (opens !== undefined) return { kind: 'excludeOpens', opens };
   const rough = roughLeafCallOpens(block.text, leaf);
-  if (rough.length === 0) return { kind: 'all' };
-  return { kind: 'excludeOpens', opens: [rough[rough.length - 1]] };
+  const last = rough.at(-1);
+  if (last === undefined) return { kind: 'all' };
+  return { kind: 'excludeOpens', opens: [last] };
 }
 
-/** Locals assigned from `receiver` in `text` (`const r = req`, `r = req`). */
+/**
+ * Locals assigned from `receiver` in `text` (`const r = req`, `r = (req)`).
+ * Optional parentheses around the RHS so parenthesized aliases still count.
+ */
 function aliasNamesOfReceiver(text: string, receiver: string): string[] {
   const recv = escapeRegExpLiteral(receiver);
   const out: string[] = [];
   const re = new RegExp(
-    String.raw`(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=\s*${recv}\b`,
+    String.raw`(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=\s*\(*\s*${recv}(?![A-Za-z0-9_$])\s*\)*`,
     'g',
   );
   for (const m of text.matchAll(re)) {
@@ -1727,6 +1752,22 @@ function aliasNamesOfReceiver(text: string, receiver: string): string[] {
     if (name && name !== receiver && !out.includes(name)) out.push(name);
   }
   return out;
+}
+
+/** Aliases of `receiver` declared anywhere on the controller's validated path. */
+function aliasesOnValidatedPath(
+  cfg: FunctionCfg,
+  index: BarrierGuardIndex,
+  controller: BarrierController,
+  receiver: string,
+): string[] {
+  const aliases = new Set<string>();
+  for (const blockIndex of validatedRegionBlocks(index, controller)) {
+    const block = cfg.blocks[blockIndex];
+    if (!block?.text) continue;
+    for (const a of aliasNamesOfReceiver(block.text, receiver)) aliases.add(a);
+  }
+  return [...aliases];
 }
 
 /**
@@ -1744,14 +1785,7 @@ export function subjectMutatedThroughOtherChannels(
   const receiver = cfg.bindings?.[controller.subjectBinding]?.name;
   if (!receiver) return false;
   const prop = controller.subjectProperty;
-  // Collect aliases declared anywhere on the validated path (text-level).
-  const aliases = new Set<string>();
-  for (const blockIndex of validatedRegionBlocks(index, controller)) {
-    const block = cfg.blocks[blockIndex];
-    if (!block?.text) continue;
-    for (const a of aliasNamesOfReceiver(block.text, receiver)) aliases.add(a);
-  }
-  const aliasList = [...aliases];
+  const aliasList = aliasesOnValidatedPath(cfg, index, controller, receiver);
   for (const blockIndex of validatedRegionBlocks(index, controller)) {
     const block = cfg.blocks[blockIndex];
     if (!block?.text) continue;
