@@ -1266,7 +1266,7 @@ export class WikiGenerator {
        * file. With no directory in common, the last sub-module, as before.
        */
       const closestChild = (children: ModuleTreeNode[], file: string): ModuleTreeNode => {
-        let best = children[children.length - 1];
+        let best = children.at(-1) ?? children[0];
         let bestShared = 0;
         for (const child of children) {
           for (const existing of child.files) {
