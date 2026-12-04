@@ -931,8 +931,11 @@ const rejectDanglingSymlink = async (target: string): Promise<void> => {
   let link: fs.Stats | undefined;
   try {
     link = await fsp.lstat(target);
-  } catch {
-    return;
+  } catch (err) {
+    // Gone between the two calls: nothing to reject. Any other failure is real.
+    if (isMissingFilesystemError(err)) return;
+    if (isNonWritableFsError(err)) throw new StorageNotWritableError(target, err);
+    throw err;
   }
   if (link?.isSymbolicLink()) {
     throw new InvalidStoragePathError(
