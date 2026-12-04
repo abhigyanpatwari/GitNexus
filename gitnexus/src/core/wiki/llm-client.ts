@@ -32,6 +32,8 @@ export const MINIMAX_OPENAI_BASE_URLS = {
 
 export const MINIMAX_MODEL_IDS = ['MiniMax-M3', 'MiniMax-M2.7'] as const;
 
+export const OPENAI_WIKI_DEFAULT_MODEL = 'gpt-6-luna';
+
 export const ANTHROPIC_BASE_URL = 'https://api.anthropic.com/v1';
 export const ANTHROPIC_DEFAULT_MODEL = 'claude-opus-5-5';
 /** `anthropic-version` header sent with every Messages API request. */
@@ -397,6 +399,7 @@ export function isAzureProvider(baseUrl: string): boolean {
  */
 export function isReasoningModel(model: string, override?: boolean): boolean {
   if (override !== undefined) return override;
+  if (model === OPENAI_WIKI_DEFAULT_MODEL) return true;
   // Match known bare reasoning models (o1, o3) and any o-series with -mini/-preview suffix
   return /^o[1-9]\d*(-mini|-preview)$|^o1$|^o3$/i.test(model);
 }
