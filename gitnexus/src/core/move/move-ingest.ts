@@ -262,11 +262,22 @@ export function createMoveIngestPhase(
         let callGraphData: CallGraphMap;
         let factsMap: MoveFactsMap;
         try {
+          // A first build that fetches git dependencies can run for minutes, so
+          // report that it is still going before the timeout ends it.
+          const stillCompiling = {
+            onStillRunning: (elapsedSeconds: number) =>
+              ctx.onProgress({
+                phase: 'moveIngest',
+                percent: 18,
+                message: `still compiling ${path.basename(pkgRoot)} (${elapsedSeconds}s elapsed)`,
+                stats: { filesProcessed: 0, totalFiles, nodesCreated: ctx.graph.nodeCount },
+              }),
+          };
           // The pinned move-flow server processes one stdin request at a time
           // on Linux. Keep the two package queries serialized so a single
           // client never has concurrent protocol requests in flight.
-          callGraphData = await client.callGraph(pkgRoot);
-          factsMap = await client.facts(pkgRoot);
+          callGraphData = await client.callGraph(pkgRoot, stillCompiling);
+          factsMap = await client.facts(pkgRoot, stillCompiling);
         } catch (err) {
           // A Move package that does not build (bad manifest, missing
           // dependency, unresolved address) is an operator problem, not a code

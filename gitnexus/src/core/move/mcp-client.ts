@@ -57,11 +57,20 @@ const JSON_RPC_INVALID_PARAMS = -32602;
 /** Real Aptos packages may need several minutes for a cold compiler build. */
 const DEFAULT_MOVE_FLOW_TOOL_TIMEOUT_MS = 300_000;
 
-function resolveMoveFlowToolTimeoutMs(): number {
+/** How often a package query that has not answered yet reports how long it has run. */
+export const MOVE_FLOW_STILL_RUNNING_INTERVAL_MS = 30_000;
+
+function resolveMoveFlowToolTimeoutMs(): { timeoutMs: number; isDefault: boolean } {
   const configured = Number(process.env.GITNEXUS_MOVE_FLOW_TIMEOUT_MS);
   return Number.isSafeInteger(configured) && configured > 0
-    ? configured
-    : DEFAULT_MOVE_FLOW_TOOL_TIMEOUT_MS;
+    ? { timeoutMs: configured, isDefault: false }
+    : { timeoutMs: DEFAULT_MOVE_FLOW_TOOL_TIMEOUT_MS, isDefault: true };
+}
+
+/** Options for a package query, which builds the package and can take minutes. */
+export interface MoveFlowPackageQueryOptions {
+  /** Called every 30 s while the query has not answered, with the seconds it has run. */
+  onStillRunning?: (elapsedSeconds: number) => void;
 }
 
 /**
@@ -116,9 +125,9 @@ export class MoveFlowTransportError extends Error {
  */
 export interface MoveFlowClient {
   /** Full-fidelity per-module facts (move_package_query query:"facts"). */
-  facts(packagePath: string): Promise<MoveFactsMap>;
+  facts(packagePath: string, opts?: MoveFlowPackageQueryOptions): Promise<MoveFactsMap>;
   /** Function-level call graph (caller qualified name → callee qualified names). */
-  callGraph(packagePath: string): Promise<CallGraphMap>;
+  callGraph(packagePath: string, opts?: MoveFlowPackageQueryOptions): Promise<CallGraphMap>;
   /** Direct/transitive calls and closure captures for one function. */
   functionUsage(packagePath: string, functionName: string): Promise<MoveFunctionUsage>;
   /**
@@ -514,19 +523,35 @@ export class MoveFlowMcpClient implements MoveFlowClient {
   private async callTool(
     toolName: string,
     args: Record<string, unknown>,
-    opts?: { retryOnTransport?: boolean },
+    opts: { retryOnTransport?: boolean } & MoveFlowPackageQueryOptions = {},
   ): Promise<unknown> {
-    const timeoutMs = resolveMoveFlowToolTimeoutMs();
-    const result = await this.request(
-      'tools/call',
-      { name: toolName, arguments: args },
-      timeoutMs,
-      new MoveFlowTimeoutError(
-        `move-flow '${toolName}' timed out after ${timeoutMs}ms ` +
-          '(raise GITNEXUS_MOVE_FLOW_TIMEOUT_MS for large packages)',
-      ),
-      opts,
-    );
+    const { timeoutMs, isDefault } = resolveMoveFlowToolTimeoutMs();
+    const packagePath = typeof args.package_path === 'string' ? ` on ${args.package_path}` : '';
+    const { onStillRunning } = opts;
+    let intervals = 0;
+    const stillRunning =
+      onStillRunning === undefined
+        ? undefined
+        : setInterval(() => {
+            intervals += 1;
+            onStillRunning((intervals * MOVE_FLOW_STILL_RUNNING_INTERVAL_MS) / 1000);
+          }, MOVE_FLOW_STILL_RUNNING_INTERVAL_MS);
+    let result: unknown;
+    try {
+      result = await this.request(
+        'tools/call',
+        { name: toolName, arguments: args },
+        timeoutMs,
+        new MoveFlowTimeoutError(
+          `move-flow '${toolName}' timed out after ${timeoutMs}ms${packagePath}. ` +
+            `GITNEXUS_MOVE_FLOW_TIMEOUT_MS is ${timeoutMs}${isDefault ? ' (the default)' : ''}; ` +
+            'raise it for large packages, such as a first build that fetches git dependencies.',
+        ),
+        { retryOnTransport: opts.retryOnTransport },
+      );
+    } finally {
+      if (stillRunning !== undefined) clearInterval(stillRunning);
+    }
     if (!isMcpCallToolResult(result)) return result;
     if (result.isError === true) {
       const text =
@@ -543,18 +568,20 @@ export class MoveFlowMcpClient implements MoveFlowClient {
     }
   }
 
-  async callGraph(packagePath: string): Promise<CallGraphMap> {
-    return (await this.callTool('move_package_query', {
-      package_path: packagePath,
-      query: 'call_graph',
-    })) as CallGraphMap;
+  async callGraph(packagePath: string, opts?: MoveFlowPackageQueryOptions): Promise<CallGraphMap> {
+    return (await this.callTool(
+      'move_package_query',
+      { package_path: packagePath, query: 'call_graph' },
+      opts,
+    )) as CallGraphMap;
   }
 
-  async facts(packagePath: string): Promise<MoveFactsMap> {
-    return (await this.callTool('move_package_query', {
-      package_path: packagePath,
-      query: 'facts',
-    })) as MoveFactsMap;
+  async facts(packagePath: string, opts?: MoveFlowPackageQueryOptions): Promise<MoveFactsMap> {
+    return (await this.callTool(
+      'move_package_query',
+      { package_path: packagePath, query: 'facts' },
+      opts,
+    )) as MoveFactsMap;
   }
 
   async functionUsage(packagePath: string, functionName: string): Promise<MoveFunctionUsage> {
