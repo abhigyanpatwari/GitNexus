@@ -283,9 +283,10 @@ public class ConsumesOnlyController {
     // full cross-product. This is a KNOWN gap (#2280), pinned here so the
     // suppression can't silently regress into emitting wrong unprefixed routes.
     // Ingestion suppresses scalar method paths and pathless mappings under such
-    // a class too. A class array with no literal element suppresses the routes
-    // on both sides, and a mixed literal-and-constant array keeps its literal
-    // arm on the group side; `java-const-route-parity.ts` pins those rows.
+    // a class too. A class array whose elements are all constants suppresses
+    // the routes on both sides, a mixed literal-and-constant array keeps its
+    // literal arm on the group side, and an empty `{}` is no prefix at all;
+    // `java-const-route-parity.ts` pins those rows.
     const src = `package com.example;
 import org.springframework.web.bind.annotation.*;
 

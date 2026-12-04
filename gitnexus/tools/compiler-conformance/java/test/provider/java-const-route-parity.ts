@@ -638,8 +638,8 @@ public class BooksController {
 describe('an array-form class prefix is not a known single prefix', () => {
   // `@RequestMapping({...})` registers every method under each element. The
   // group side emits that cross-product for the literal elements; a constant
-  // element is unknown, so its half is missing, and with no literal element
-  // at all nothing is emitted. Ingestion has no cross-product at all, so it
+  // element is unknown, so its half is missing, and when every element is a
+  // constant nothing is emitted. Ingestion has no cross-product at all, so it
   // must not emit the methods unprefixed, whatever the method path shape.
 
   it('suppresses every route under an array of constants on both sides', async () => {
