@@ -129,7 +129,7 @@ function stripGeneric(text: string, optionalOnly = false): string {
   const pattern = optionalOnly
     ? /^(?:[A-Za-z_][A-Za-z0-9_.]*\.)?Optional<([^,<>]+)>$/
     : /^(?:[A-Za-z_][A-Za-z0-9_.]*\.)?(?:Array|Optional|Set|ContiguousArray|ArraySlice)<([^,<>]+)>$/;
-  const single = text.match(pattern);
+  const single = pattern.exec(text);
   if (single !== null) return single[1].trim();
   return text;
 }
