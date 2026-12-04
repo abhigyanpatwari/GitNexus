@@ -207,7 +207,10 @@ describe('C# constructor compilation scope', () => {
     ['<Compile Include="Sub/W.cs" /><Compile Remove="Sub/**" />', subtree],
   ])('matches MSBuild Compile membership for %s', async (items, removed) => {
     const scope = await projects({ 'P/P.csproj': `<ItemGroup>${items}</ItemGroup>` });
-    const compiled = tree.filter((file) => scope.owners(`P/${file}`)?.length);
+    // Every file here has a known answer: an unknown one must not read as excluded.
+    const owners = tree.map((file) => scope.owners(`P/${file}`));
+    expect(owners).not.toContain(undefined);
+    const compiled = tree.filter((_file, index) => owners[index]?.length);
     expect(compiled).toEqual(tree.filter((file) => !removed.includes(file)));
   });
 
@@ -480,13 +483,35 @@ describe('C# constructor compilation scope', () => {
         'P/P.csproj': '',
       },
     ],
+    [
+      'a project without an SDK that imports its targets',
+      { 'P/P.csproj': '<Project><Import Project="$(MSBuildToolsPath)/Microsoft.CSharp.targets"/>' },
+    ],
   ])('leaves default membership unknown for %s', async (_name, manifests) => {
+    const body = `${manifests['P/P.csproj']}<ItemGroup><Compile Include="Listed.cs"/></ItemGroup>`;
     const scope = await projects({
       ...manifests,
-      'P/P.csproj': `${manifests['P/P.csproj']}<ItemGroup><Compile Include="Listed.cs"/></ItemGroup>`,
+      'P/P.csproj': body.startsWith('<Project') ? `${body}</Project>` : body,
     });
     expect(scope.owners('P/Default.cs')).toBeUndefined();
     expectIds(scope.owners('P/Listed.cs'), ['P/P.csproj']);
+  });
+
+  it('reports unknown inputs for an opaque project and for every project that reaches it', async () => {
+    const reference = (target: string) =>
+      `<ItemGroup><ProjectReference Include="../${target}/${target}.csproj"/></ItemGroup>`;
+    const scope = await projects({
+      'Opaque/Opaque.csproj': '<Import Project="../x.props"/>',
+      'Direct/Direct.csproj': reference('Opaque'),
+      'Indirect/Indirect.csproj': reference('Direct'),
+      'Apart/Apart.csproj': reference('Leaf'),
+      'Leaf/Leaf.csproj': '',
+      'Dangling/Dangling.csproj': reference('Missing'),
+    });
+    const unknown = ['Opaque', 'Direct', 'Indirect', 'Apart', 'Leaf', 'Dangling'].filter((name) =>
+      scope.inputsUnknown(id(`${name}/${name}.csproj`)),
+    );
+    expect(unknown).toEqual(['Opaque', 'Direct', 'Indirect', 'Dangling']);
   });
 
   it('keeps default membership when a Directory.Build file touches no input', async () => {

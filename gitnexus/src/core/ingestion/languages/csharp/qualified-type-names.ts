@@ -354,11 +354,15 @@ class CsharpConstructorNames {
    * is looked up in each; the call constructs a type per compilation, and an ambiguous name in any
    * of them refuses.
    * Undefined defers to the usual lookup when the compilation cannot be established: the caller
-   * has no known project, or nothing was found while some file's membership is unknown.
+   * has no known project, its project or one it references has inputs the manifests do not show,
+   * or nothing was found while some file's membership is unknown.
    */
   targets(raw: string, start: NameScope): readonly (readonly SymbolDefinition[])[] | undefined {
     const owners = this.ownersOf(start.file);
     if (!owners?.length) return undefined;
+    // Inputs the manifests do not show can add or remove a type, so no answer here is certain.
+    if (owners.some((owner) => owner !== undefined && this.projects?.inputsUnknown(owner)))
+      return undefined;
     const types = new Map<string, readonly SymbolDefinition[]>();
     for (const owner of owners) {
       const bound = this.lookup(raw, start, owner);

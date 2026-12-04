@@ -253,6 +253,7 @@ namespace N2 { class C { void M() { var t = new T.Type(); } } }
         constructorProjects: {
           owners: (file: string) => [file],
           references: (_owner: string, alias: string) => new Set(alias === 'X' ? ['Lib.cs'] : []),
+          inputsUnknown: () => false,
         },
       },
     });
@@ -285,7 +286,13 @@ describe('C#: a constructor path defers to the usual lookup when project ownersh
       callerScope: classScope(caller, 'C'),
       rawQualifiedName,
       workspaceParsedFiles: [LIB, WRONG_LIB, caller],
-      resolutionConfig: { constructorProjects: { owners, references: () => new Set<string>() } },
+      resolutionConfig: {
+        constructorProjects: {
+          owners,
+          references: () => new Set<string>(),
+          inputsUnknown: () => false,
+        },
+      },
     });
   // Wrong.cs is a separate, unreferenced project, so its Rect is not in the caller's compilation.
   const known = (file = '') => (file === 'Wrong.cs' ? ['Other.csproj'] : ['App.csproj']);
@@ -295,18 +302,30 @@ describe('C#: a constructor path defers to the usual lookup when project ownersh
     expect(lookup('UnityEngine.Rect', known)).toEqual([]);
   });
 
+  const askOpaque = (name: string, inputsUnknown: boolean) =>
+    resolveCsharpQualifiedConstructor({
+      callerParsed: caller,
+      callerScope: classScope(caller, 'C'),
+      rawQualifiedName: name,
+      workspaceParsedFiles: [LIB, caller],
+      resolutionConfig: {
+        constructorProjects: {
+          owners: known,
+          references: () => new Set<string>(),
+          opaque: true,
+          inputsUnknown: (owner: string) => inputsUnknown && owner === 'App.csproj',
+        },
+      },
+    });
+
   it('defers a miss while an opaque project may compile any file', () => {
-    const projects = { owners: known, references: () => new Set<string>(), opaque: true };
-    const ask = (name: string) =>
-      resolveCsharpQualifiedConstructor({
-        callerParsed: caller,
-        callerScope: classScope(caller, 'C'),
-        rawQualifiedName: name,
-        workspaceParsedFiles: [LIB, caller],
-        resolutionConfig: { constructorProjects: projects },
-      });
-    expect(ask('UnityEngine.Rect')).toBeUndefined();
-    expect(ask('TrackerPro.Rect')).toEqual([[RECT]]);
+    expect(askOpaque('UnityEngine.Rect', false)).toBeUndefined();
+    expect(askOpaque('TrackerPro.Rect', false)).toEqual([[RECT]]);
+  });
+
+  it('defers a hit as well when the caller project has inputs the manifests do not show', () => {
+    expect(askOpaque('TrackerPro.Rect', true)).toBeUndefined();
+    expect(askOpaque('UnityEngine.Rect', true)).toBeUndefined();
   });
 
   it('defers when the caller file has an unknown or no project', () => {
@@ -339,6 +358,7 @@ describe('C#: a constructor path defers to the usual lookup when project ownersh
           constructorProjects: {
             owners: (file: string) => owners[file],
             references: () => new Set(),
+            inputsUnknown: () => false,
           },
         },
       });

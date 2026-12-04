@@ -16,6 +16,11 @@ export interface CsharpConstructorProjects {
   readonly opaque: boolean;
   /** Referenced projects exposed under this compiler reference alias, excluding the compiling project. */
   references(owner: string, alias: string): ReadonlySet<string>;
+  /**
+   * True when this project, or one it references, has inputs its manifest does not show. Its
+   * compilation can then gain or lose a type, so nothing looked up from it is certain.
+   */
+  inputsUnknown(owner: string): boolean;
 }
 
 type XmlItem = Record<string, unknown>;
@@ -217,10 +222,10 @@ function forgetMembership(manifest: ProjectManifest): void {
   for (const file of manifest.files.keys()) manifest.files.set(file, undefined);
 }
 
-/** An import can switch the default items off, so only literal Compile items stay known. */
+/** An import can add Compile items or switch the default ones off, so only literal items stay known. */
 function markImportedInputs(manifest: ProjectManifest): void {
   manifest.opaque = true;
-  if (manifest.defaults) manifest.defaults = undefined;
+  manifest.defaults = undefined;
 }
 
 function removeMatching(manifest: ProjectManifest, pattern: RegExp): void {
@@ -497,9 +502,10 @@ function referencesUnscannedProject(manifests: Map<string, ProjectManifest>): bo
 function linkFiles(manifests: Map<string, ProjectManifest>): Map<string, Set<string>> {
   const linked = new Map<string, Set<string>>();
   for (const [owner, manifest] of manifests) {
-    manifest.references = manifest.references.filter(
-      (ref) => ref.target !== owner && manifests.has(ref.target),
-    );
+    const scanned = manifest.references.filter((ref) => manifests.has(ref.target));
+    // The sources of a project the scan did not find are in no known compilation.
+    if (scanned.length < manifest.references.length) manifest.opaque = true;
+    manifest.references = scanned.filter((ref) => ref.target !== owner);
     for (const [file, included] of manifest.files) {
       if (included === false) continue;
       const owners = linked.get(file) ?? new Set<string>();
@@ -551,6 +557,17 @@ function compilingProjects(
   return found.sort((a, b) => Number(a > b) - Number(a < b));
 }
 
+/** Whether the project, or any project it reaches through references, has inputs its manifest does not show. */
+function hasUnknownInputs(manifests: Map<string, ProjectManifest>, owner: string): boolean {
+  const reached = new Set([owner]);
+  for (const project of reached) {
+    const manifest = manifests.get(project);
+    if (!manifest || manifest.opaque || manifest.defaults === undefined) return true;
+    for (const ref of manifest.references) reached.add(ref.target);
+  }
+  return false;
+}
+
 /** SDK transitive references get the global alias even across aliased edges. */
 function transitiveTargets(
   manifests: Map<string, ProjectManifest>,
@@ -589,8 +606,13 @@ export async function loadCsharpConstructorProjects(
     [...manifests.values()].some((manifest) => manifest.opaque || manifest.defaults === undefined);
   const linked = linkFiles(manifests);
   const owned = new Map<string, readonly string[] | undefined>();
+  const unknownInputs = new Map<string, boolean>();
   return {
     opaque,
+    inputsUnknown(owner) {
+      if (!unknownInputs.has(owner)) unknownInputs.set(owner, hasUnknownInputs(manifests, owner));
+      return unknownInputs.get(owner) === true;
+    },
     owners(filePath) {
       const file = repoPath(root, filePath);
       if (file === '..' || file.startsWith('../')) return noOwners;

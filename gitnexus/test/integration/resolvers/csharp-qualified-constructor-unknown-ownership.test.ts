@@ -151,13 +151,37 @@ const excludedSources = {
   'Lib/Widget.cs': origin('Lib', 'Widget', 'Lib/Widget.cs'),
 };
 
+// The project file lists its own sources, and imported props add Shared/Widget.cs from outside the
+// project. That file and the referenced Lib both declare Lib.Widget; the compiled source wins over
+// the reference (CS0436 warning) and the program prints Shared/Widget.cs. Main records no target
+// for the two same-named types, and this head must not pick the referenced one.
+const shadowedSources = {
+  'P/Directory.Build.props': `<Project>
+  <ItemGroup><Compile Include="$(MSBuildThisFileDirectory)../Shared/Widget.cs" /></ItemGroup>
+</Project>`,
+  'P/P.csproj': `<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup><Compile Include="Probe.cs;Program.cs" /></ItemGroup>
+  <ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup>
+</Project>`,
+  'P/Probe.cs': probe,
+  'P/Program.cs': program,
+  'Shared/Widget.cs': origin('Lib', 'Widget', 'Shared/Widget.cs'),
+  'Lib/Lib.csproj': library(),
+  'Lib/Widget.cs': origin('Lib', 'Widget', 'Lib/Widget.cs'),
+};
+
 // The scan stops at 24 directories deep, so the referenced Lib.csproj below is never found.
 const depth = Array.from({ length: 26 }, (_, index) => `d${index + 1}`).join('/');
 const deepSources = {
   [`${depth}/Lib/Lib.csproj`]: `<Project Sdk="Microsoft.NET.Sdk">
   <PropertyGroup><TargetFramework>net11.0</TargetFramework></PropertyGroup>
 </Project>`,
-  [`${depth}/Lib/Widget.cs`]: origin('Lib', 'Widget', 'deep/Lib/Widget.cs'),
+  [`${depth}/Lib/Widget.cs`]: origin('Lib', 'Widget', `${depth}/Lib/Widget.cs`),
   'App/App.csproj': exe(
     `<ItemGroup><ProjectReference Include="../${depth}/Lib/Lib.csproj" /></ItemGroup>`,
   ),
@@ -175,6 +199,7 @@ describe('C# qualified constructors keep their edge when project ownership is un
   const viaTargets = usePersistedMethodCalls(targetsSources);
   const rejected = usePersistedMethodCalls(rejectedSources);
   const excluded = usePersistedMethodCalls(excludedSources);
+  const shadowed = usePersistedMethodCalls(shadowedSources);
   const deep = usePersistedMethodCalls(deepSources);
 
   it('binds in a directory without project files and still refuses the wrong namespace', () => {
@@ -223,6 +248,13 @@ describe('C# qualified constructors keep their edge when project ownership is un
     const real = 'Constructor:Lib/Widget.cs:Widget.Widget#1';
     expect(excluded.declarations.has(skipped) && excluded.declarations.has(real)).toBe(true);
     expect(excluded.targetsOf('Method:App/Probe.cs:Probe.Bound#0')).toEqual([]);
+  });
+
+  it('does not bind a referenced type that an imported Compile item shadows', () => {
+    const local = 'Constructor:Shared/Widget.cs:Widget.Widget#1';
+    const referenced = 'Constructor:Lib/Widget.cs:Widget.Widget#1';
+    expect(shadowed.declarations.has(local) && shadowed.declarations.has(referenced)).toBe(true);
+    expect(shadowed.targetsOf('Method:P/Probe.cs:Probe.Bound#0')).toEqual([]);
   });
 
   it('binds through a project reference the depth-capped scan never found', () => {
