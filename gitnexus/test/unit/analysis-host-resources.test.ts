@@ -41,10 +41,15 @@ beforeEach(() => {
 afterEach(() => vi.unstubAllEnvs());
 
 it('reserves local model capacity only for invocations that may embed', () => {
-  expect(resolveHostAnalysisResources({ includeEmbeddings: false }).embedding.modelBytes).toBe(0);
-  expect(resolveHostAnalysisResources({ includeEmbeddings: true }).embedding.modelBytes).toBe(
-    2048 * 1024 ** 2,
-  );
+  const idle = resolveHostAnalysisResources({ includeEmbeddings: false });
+  expect(idle.embedding.modelBytes).toBe(0);
+  expect(idle.embedding.vectorPoolBytes).toBe(0);
+  expect(idle.embedding.queueBytes).toBe(0);
+  expect(idle.embedding.reservedBytes).toBe(0);
+  const local = resolveHostAnalysisResources({ includeEmbeddings: true });
+  expect(local.embedding.modelBytes).toBe(2048 * 1024 ** 2);
+  expect(local.embedding.vectorPoolBytes).toBeGreaterThan(0);
+  expect(local.embedding.reservedBytes).toBeGreaterThan(local.mainHeapMb * 1024 ** 2);
   vi.stubEnv('GITNEXUS_EMBEDDING_URL', 'http://localhost:1234/v1');
   vi.stubEnv('GITNEXUS_EMBEDDING_MODEL', 'remote');
   expect(resolveHostAnalysisResources({ includeEmbeddings: true }).embedding.modelBytes).toBe(0);

@@ -141,6 +141,63 @@ describe('detectIndexContentDrift', () => {
     });
   });
 
+  it('reports a newly ignored file as removed from coverage without deleting it', async () => {
+    const coverage = { maxFileSizeBytes: 512 * 1024 };
+    const repo = makeRepo({
+      'src/keep.js': 'export const keep = 1;\n',
+      'src/omit.js': 'export const omit = 1;\n',
+    });
+    const recorded = await recordCoverage(repo, coverage);
+    expect(recorded).toHaveProperty(['src/omit.js']);
+
+    fs.writeFileSync(path.join(repo, '.gitnexusignore'), 'src/omit.js\n');
+
+    const rescanned = await recordCoverage(repo, coverage);
+    expect(rescanned).not.toHaveProperty(['src/omit.js']);
+    expect(fs.existsSync(path.join(repo, 'src/omit.js'))).toBe(true);
+    expect(await detectIndexContentDrift(repo, recorded, coverage)).toEqual({
+      kind: 'drifted',
+      changed: [],
+      added: [],
+      deleted: ['src/omit.js'],
+    });
+    expect(await detectIndexContentDrift(repo, rescanned, coverage)).toEqual({
+      kind: 'current',
+      coveredFileCount: 1,
+    });
+  });
+
+  it.skipIf(process.platform === 'win32' || process.getuid?.() === 0)(
+    'reports an incomplete directory scan as unmeasurable instead of deleting coverage',
+    async () => {
+      const coverage = { maxFileSizeBytes: 512 * 1024 };
+      const repo = makeRepo({
+        'visible.js': 'export const visible = 1;\n',
+        'hidden/covered.js': 'export const covered = 1;\n',
+      });
+      const recorded = await recordCoverage(repo, coverage);
+      expect(recorded).toHaveProperty(['hidden/covered.js']);
+
+      const directory = path.join(repo, 'hidden');
+      fs.chmodSync(directory, 0o100);
+      try {
+        // The path is known and the file is readable, but glob cannot list its directory.
+        expect(() => fs.readdirSync(directory)).toThrow();
+        expect(fs.readFileSync(path.join(directory, 'covered.js'), 'utf8')).toContain('covered');
+        expect(await detectIndexContentDrift(repo, recorded, coverage)).toEqual({
+          kind: 'unmeasurable',
+          reason: 'scan-failed',
+        });
+      } finally {
+        fs.chmodSync(directory, 0o700);
+      }
+      expect(await detectIndexContentDrift(repo, recorded, coverage)).toEqual({
+        kind: 'current',
+        coveredFileCount: 2,
+      });
+    },
+  );
+
   it('reports a removed covered file as deleted', async () => {
     const repo = makeRepo({ 'a.js': 'export const a = 1;\n', 'b.js': 'export const b = 2;\n' });
     const recorded = await recordCoverage(repo);
