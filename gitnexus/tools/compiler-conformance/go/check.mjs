@@ -142,55 +142,60 @@ function collectFileIds(graph) {
   return fileIdToRel;
 }
 
+function resolvePair(idMap, sourceId, targetId) {
+  const from = idMap.get(sourceId);
+  const to = idMap.get(targetId);
+  return from && to ? [from, to] : null;
+}
+
+function recordHeritageRelationship(rel, graphIdToCanonical, out) {
+  const pair = resolvePair(graphIdToCanonical, rel.sourceId, rel.targetId);
+  if (!pair) return;
+  const [from, to] = pair;
+  out.heritage.push({
+    key: `${rel.type}: ${from} -> ${to}`,
+    from,
+    to,
+    kind: rel.type,
+    reason: rel.reason ?? '',
+  });
+}
+
+const RELATIONSHIP_RECORDERS = {
+  CALLS(rel, graphIdToCanonical, _fileIdToRel, _propertyKeyByGraphId, out) {
+    if (rel.reason === 'interface-dispatch') return;
+    const pair = resolvePair(graphIdToCanonical, rel.sourceId, rel.targetId);
+    if (pair) out.callEdges.push({ from: pair[0], to: pair[1] });
+  },
+  IMPORTS(rel, _graphIdToCanonical, fileIdToRel, _propertyKeyByGraphId, out) {
+    const pair = resolvePair(fileIdToRel, rel.sourceId, rel.targetId);
+    if (pair) out.imports.push(`${pair[0]} -> ${pair[1]}`);
+  },
+  EXTENDS(rel, graphIdToCanonical, _fileIdToRel, _propertyKeyByGraphId, out) {
+    recordHeritageRelationship(rel, graphIdToCanonical, out);
+  },
+  IMPLEMENTS(rel, graphIdToCanonical, _fileIdToRel, _propertyKeyByGraphId, out) {
+    recordHeritageRelationship(rel, graphIdToCanonical, out);
+  },
+  HAS_METHOD(rel, graphIdToCanonical, _fileIdToRel, _propertyKeyByGraphId, out) {
+    const pair = resolvePair(graphIdToCanonical, rel.sourceId, rel.targetId);
+    if (pair) out.methodOwners.set(pair[1], pair[0]);
+  },
+  METHOD_IMPLEMENTS(rel, graphIdToCanonical, _fileIdToRel, _propertyKeyByGraphId, out) {
+    const pair = resolvePair(graphIdToCanonical, rel.sourceId, rel.targetId);
+    if (pair) out.methodImpls.push(`${pair[0]} -> ${pair[1]}`);
+  },
+  ACCESSES(rel, graphIdToCanonical, _fileIdToRel, propertyKeyByGraphId, out) {
+    const from = graphIdToCanonical.get(rel.sourceId);
+    const propKey = propertyKeyByGraphId.get(rel.targetId);
+    if (from && propKey) out.accesses.push({ from, propKey, reason: rel.reason ?? '' });
+  },
+};
+
 function recordRelationship(rel, graphIdToCanonical, fileIdToRel, propertyKeyByGraphId, out) {
-  switch (rel.type) {
-    case 'CALLS': {
-      if (rel.reason === 'interface-dispatch') return;
-      const from = graphIdToCanonical.get(rel.sourceId);
-      const to = graphIdToCanonical.get(rel.targetId);
-      if (from && to) out.callEdges.push({ from, to });
-      return;
-    }
-    case 'IMPORTS': {
-      const from = fileIdToRel.get(rel.sourceId);
-      const to = fileIdToRel.get(rel.targetId);
-      if (from && to) out.imports.push(`${from} -> ${to}`);
-      return;
-    }
-    case 'EXTENDS':
-    case 'IMPLEMENTS': {
-      const from = graphIdToCanonical.get(rel.sourceId);
-      const to = graphIdToCanonical.get(rel.targetId);
-      if (from && to) {
-        out.heritage.push({
-          key: `${rel.type}: ${from} -> ${to}`,
-          from,
-          to,
-          kind: rel.type,
-          reason: rel.reason ?? '',
-        });
-      }
-      return;
-    }
-    case 'HAS_METHOD': {
-      const owner = graphIdToCanonical.get(rel.sourceId);
-      const method = graphIdToCanonical.get(rel.targetId);
-      if (owner && method) out.methodOwners.set(method, owner);
-      return;
-    }
-    case 'METHOD_IMPLEMENTS': {
-      const from = graphIdToCanonical.get(rel.sourceId);
-      const to = graphIdToCanonical.get(rel.targetId);
-      if (from && to) out.methodImpls.push(`${from} -> ${to}`);
-      return;
-    }
-    case 'ACCESSES': {
-      const from = graphIdToCanonical.get(rel.sourceId);
-      const propKey = propertyKeyByGraphId.get(rel.targetId);
-      if (from && propKey) out.accesses.push({ from, propKey, reason: rel.reason ?? '' });
-      return;
-    }
-    default:
+  const recorder = RELATIONSHIP_RECORDERS[rel.type];
+  if (recorder) {
+    recorder(rel, graphIdToCanonical, fileIdToRel, propertyKeyByGraphId, out);
   }
 }
 

@@ -1499,23 +1499,31 @@ func (rb *reportBuilder) collectStructuralImplements() {
 	}
 }
 
-func (rb *reportBuilder) collectFileImports(u *pkgUnit, af *ast.File, fileRel string) {
-	for _, imp := range af.Imports {
-		if imp.Path == nil {
+func (rb *reportBuilder) collectImportCandidateFiles(cand *pkgUnit, fileRel string, isBlank bool) {
+	for _, targetAbs := range cand.files {
+		if tr, ok := rb.w.fileRel[targetAbs]; ok {
+			rb.addImport(fileRel, tr, isBlank)
+		}
+	}
+}
+
+func (rb *reportBuilder) collectFileImportSpec(u *pkgUnit, imp *ast.ImportSpec, fileRel string) {
+	if imp.Path == nil {
+		return
+	}
+	impPath := unquoteToken(imp.Path.Value)
+	isBlank := imp.Name != nil && imp.Name.Name == "_"
+	for _, cand := range rb.w.byImport[impPath] {
+		if cand.isTest || cand.isXTest || !rb.w.canImportUnit(u.moduleDir, u.dirRel, cand) {
 			continue
 		}
-		impPath := unquoteToken(imp.Path.Value)
-		isBlank := imp.Name != nil && imp.Name.Name == "_"
-		for _, cand := range rb.w.byImport[impPath] {
-			if cand.isTest || cand.isXTest || !rb.w.canImportUnit(u.moduleDir, u.dirRel, cand) {
-				continue
-			}
-			for _, targetAbs := range cand.files {
-				if tr, ok := rb.w.fileRel[targetAbs]; ok {
-					rb.addImport(fileRel, tr, isBlank)
-				}
-			}
-		}
+		rb.collectImportCandidateFiles(cand, fileRel, isBlank)
+	}
+}
+
+func (rb *reportBuilder) collectFileImports(u *pkgUnit, af *ast.File, fileRel string) {
+	for _, imp := range af.Imports {
+		rb.collectFileImportSpec(u, imp, fileRel)
 	}
 }
 
