@@ -117,7 +117,12 @@ export type ProcessDetectionCoverageStatus =
     }
   | {
       status: 'unknown';
-      reason: 'analysis-in-progress' | 'uncertified' | 'missing' | 'invalid' | 'generation-mismatch';
+      reason:
+        | 'analysis-in-progress'
+        | 'uncertified'
+        | 'missing'
+        | 'invalid'
+        | 'generation-mismatch';
     };
 
 export type ProcessDetectionCoverageSource = {
@@ -163,12 +168,12 @@ const isProcessDetectionCoverage = (value: unknown): value is ProcessDetectionCo
   const limits = coverage.effectiveLimits;
   return Boolean(
     limits &&
-      isSafePositiveInteger(limits.maxProcesses) &&
-      limits.maxProcesses <= Math.floor(Number.MAX_SAFE_INTEGER / 2) &&
-      isSafePositiveInteger(limits.maxProcessBranching) &&
-      isSafePositiveInteger(limits.maxProcessTraceDepth) &&
-      isSafePositiveInteger(limits.maxEntryPointCandidates) &&
-      limits.maxProcessTraces === limits.maxProcesses * 2,
+    isSafePositiveInteger(limits.maxProcesses) &&
+    limits.maxProcesses <= Math.floor(Number.MAX_SAFE_INTEGER / 2) &&
+    isSafePositiveInteger(limits.maxProcessBranching) &&
+    isSafePositiveInteger(limits.maxProcessTraceDepth) &&
+    isSafePositiveInteger(limits.maxEntryPointCandidates) &&
+    limits.maxProcessTraces === limits.maxProcesses * 2,
   );
 };
 

@@ -187,5 +187,4 @@ describe('formatDetectChangesResult — zero-symbol honesty (#3131)', () => {
     expect(text).toContain(note);
     expect(text).not.toContain('PARTIAL RESULT');
   });
-
 });

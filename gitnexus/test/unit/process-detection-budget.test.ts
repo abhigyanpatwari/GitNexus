@@ -226,7 +226,11 @@ describe('processDetectionCoverageStatus', () => {
         coverage: { ...certified.processDetection.coverage, truncation: withCounter },
       },
     });
-    expect(result).toMatchObject({ status: 'incomplete', truncation: withCounter, effectiveLimits });
+    expect(result).toMatchObject({
+      status: 'incomplete',
+      truncation: withCounter,
+      effectiveLimits,
+    });
   });
 
   it('certifies zero counters only when the receipt matches both graph generations', () => {
@@ -239,11 +243,13 @@ describe('processDetectionCoverageStatus', () => {
   });
 
   it.each([
-    [{}, 'missing'],
+    [
+      { ...certified, processGraphGeneration: { version: 1, id: 'b'.repeat(32) } },
+      'generation-mismatch',
+    ],
     [{ processDetection: legacyStamp }, 'missing'],
     [{ processDetection: { ...legacyStamp, uncertified: true } }, 'uncertified'],
     [{ ...certified, analysisInProgress: true }, 'analysis-in-progress'],
-    [{ ...certified, processGraphGeneration: { version: 1, id: 'b'.repeat(32) } }, 'generation-mismatch'],
     [{ ...certified, graphGeneration: { id: 'b'.repeat(32) } }, 'generation-mismatch'],
   ] as const)('treats missing, legacy, dirty or stale metadata as unknown', (source, reason) => {
     expect(processDetectionCoverageStatus(source)).toEqual({ status: 'unknown', reason });

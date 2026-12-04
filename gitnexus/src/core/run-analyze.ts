@@ -5989,9 +5989,14 @@ async function runFullAnalysisInner(
     );
     logNameFallbackSummary(nameFallbackSummary);
 
+    const processDetectionCoverageToReuse = preserveDerivedLayer
+      ? existingMeta?.processDetection?.coverage
+      : undefined;
     const processGraphGenerationId = pipelineResult.processResult
       ? randomUUID().replaceAll('-', '')
-      : undefined;
+      : processDetectionCoverageToReuse
+        ? existingMeta?.processGraphGeneration?.id
+        : undefined;
 
     // Annotated so the capabilities stamp below is compile-checked against
     // RepoMeta's status unions (tri-review 4669518496 P1/U3) — an unannotated
@@ -6216,6 +6221,7 @@ async function runFullAnalysisInner(
       // literal (no spread of existingMeta), so omission is what CLEARS the
       // stamp after an on→off flip; the next pdgModeMismatch then compares
       // off==off and incremental eligibility is restored.
+      pdg: resolvePdgConfig(options),
       processGraphGeneration: processGraphGenerationId
         ? { version: 1, id: processGraphGenerationId }
         : undefined,
@@ -6230,7 +6236,14 @@ async function runFullAnalysisInner(
                 effectiveLimits: pipelineResult.processResult.effectiveLimits,
               },
             }
-          : { uncertified: true as const }),
+          : processDetectionCoverageToReuse && processGraphGenerationId
+            ? {
+                coverage: {
+                  ...processDetectionCoverageToReuse,
+                  generation: processGraphGenerationId,
+                },
+              }
+            : { uncertified: true as const }),
       },
     };
     // Re-resolve at the commit boundary. Long analyses can overlap an npm

@@ -216,7 +216,10 @@ describe('process coverage in detect_changes', () => {
 
     const result = await runDetectChanges('all');
 
-    expect(result.process_coverage).toMatchObject({ status: 'complete', truncation: zeroTruncation });
+    expect(result.process_coverage).toMatchObject({
+      status: 'complete',
+      truncation: zeroTruncation,
+    });
     expect(result.process_coverage?.effective_limits).toEqual({
       maxProcesses: 20,
       maxProcessBranching: 4,

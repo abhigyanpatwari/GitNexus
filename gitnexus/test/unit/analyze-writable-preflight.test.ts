@@ -422,9 +422,7 @@ describe.skipIf(posixRoot)(
         const budget = resolveProcessDetectionBudget({ maxProcessTraceDepth: 4 }, {});
         await fs.writeFile(
           path.join(storageDir, 'gitnexus.json'),
-          JSON.stringify(
-            upToDateMeta({ lastCommit: head, ...processCoverageFor(budget) }),
-          ),
+          JSON.stringify(upToDateMeta({ lastCommit: head, ...processCoverageFor(budget) })),
         );
         await makeReadOnly(storageDir);
         const preflight = (processDetectionBudget?: typeof budget) =>
