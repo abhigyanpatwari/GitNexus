@@ -41,6 +41,11 @@ const MODELS = `namespace Shop.Models
         public decimal Weigh(long grams) { return grams; }
         // Takes a \`decimal\` literal but not a \`double\` or \`float\` one.
         public decimal Scale(decimal factor) { return factor; }
+        // Not invocable, so they do not hide Priority() and Caption() below.
+        public int Priority;
+        public string Caption { get; set; }
+        // A delegate field is invocable: \`order.Score()\` calls it.
+        public System.Func<int> Score;
     }
 
     public interface IAuditable
@@ -75,6 +80,9 @@ namespace Shop.Extensions
         public static string Tag(this Order order, int code) => "code";
         public static decimal Weigh(this Order order, int grams) => grams;
         public static double Scale(this Order order, double factor) => factor;
+        public static int Priority(this Order order) => 1;
+        public static string Caption(this Order order) => "caption";
+        public static int Score(this Order order) => 0;
     }
 
     public static class EntityExtensions
@@ -170,6 +178,15 @@ namespace Shop.App
         public double ScaleByDouble(Order order) => order.Scale(1.5);
 
         public double ScaleByFloat(Order order) => order.Scale(1.5f);
+
+        // Member lookup for an invocation skips non-invocable members
+        // (C# §12.5), so an \`int\` field or \`string\` property does not
+        // hide the extension; a delegate field does.
+        public int PriorityField(Order order) => order.Priority();
+
+        public string CaptionProperty(Order order) => order.Caption();
+
+        public int ScoreDelegate(Order order) => order.Score();
 
         // Compound receivers: a property access and a call result.
         public decimal PropertyReceiver(Cart cart) => cart.Current.WithTax(0.1m);
@@ -411,6 +428,22 @@ const ROWS: readonly Row[] = [
     source: 'ScaleByFloat',
     member: 'Scale',
     targets: [`Method:${ORDER_EXT}:OrderExtensions.Scale#2`],
+  },
+  // Same-named fields: only an invocable (delegate) one hides the extension.
+  {
+    source: 'PriorityField',
+    member: 'Priority',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.Priority#1`],
+  },
+  {
+    source: 'CaptionProperty',
+    member: 'Caption',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.Caption#1`],
+  },
+  {
+    source: 'ScoreDelegate',
+    member: 'Score',
+    targets: [`Property:${MODELS_FILE}:Order.Score`],
   },
   // Compound receivers reach the hook through the shared all-calls path.
   {

@@ -46,7 +46,7 @@
  *   - extension classes brought in only by `using static`.
  */
 
-import type { ReferenceSite, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type { ReferenceSite, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ReceiverMemberResolution } from '../../scope-resolution/contract/scope-resolver.js';
@@ -372,10 +372,43 @@ function isInstanceReceiverCall(
   return receiverName !== ownerName || isValueBinding(receiverName, site.inScope, scopes);
 }
 
+/** The scope that declares `member`, searched below its file's module scope. */
+function declaringScope(
+  member: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+): Scope | undefined {
+  const moduleScope = scopes.moduleScopes.get(member.filePath);
+  const pending: ScopeId[] = moduleScope === undefined ? [] : [moduleScope];
+  for (let id = pending.pop(); id !== undefined; id = pending.pop()) {
+    const scope = scopes.scopeTree.getScope(id);
+    if (scope === undefined) continue;
+    if (scope.ownedDefs.some((def) => def.nodeId === member.nodeId)) return scope;
+    pending.push(...scopes.scopeTree.getChildren(scope.id));
+  }
+  return undefined;
+}
+
+/** Whether a field or property can be invoked like a method. Member lookup
+ *  for an invocation drops non-invocable members (C# §12.5), so `int Rank`
+ *  does not hide `Rank(this Order)` but a `Func<int> Rank` does. The capture
+ *  binds a member's type only for named, generic, qualified and nullable
+ *  spellings (`dynamic` included), so an unbound member has a predefined,
+ *  array or tuple type and is not invocable. Unsafe function-pointer fields
+ *  are not bound either and are treated the same way. */
+function isInvocableField(
+  field: SymbolDefinition,
+  memberName: string,
+  scopes: ScopeResolutionIndexes,
+): boolean {
+  const scope = declaringScope(field, scopes);
+  return scope === undefined || scope.typeBindings.has(memberName);
+}
+
 /** C# §12.8.10.3: extension invocation is tried only when ordinary member
  *  lookup finds nothing applicable on the receiver type or its bases. A
  *  method counts as applicable unless its arity or a literal argument type
- *  rules it out (`Tag(string)` for `order.Tag(7)`). */
+ *  rules it out (`Tag(string)` for `order.Tag(7)`); a field or property
+ *  counts only when it is invocable. */
 function hasApplicableInstanceMember(
   ownerDef: SymbolDefinition,
   memberName: string,
@@ -389,7 +422,9 @@ function hasApplicableInstanceMember(
       model.methods
         .lookupAllByOwner(ownerId, memberName)
         .some((member) => acceptsInstanceCall(member, site)) ||
-      model.fields.lookupFieldByOwner(ownerId, memberName) !== undefined,
+      model.fields
+        .lookupAllByOwner(ownerId, memberName)
+        .some((field) => isInvocableField(field, memberName, scopes)),
   );
 }
 
