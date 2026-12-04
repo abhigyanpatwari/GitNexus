@@ -1865,6 +1865,36 @@ function emitReceiverBoundCallsInPass(
         );
       };
 
+      // Cases 0.5, 2, 4 and 6 emit a resolved member the same way. For read/write
+      // ACCESSES, mirror the legacy DAG's reason convention so consumers asserting
+      // `reason === 'write'` keep working. Returns the edge's confidence so
+      // interface dispatch fans out at the same value. Case 5 keeps its own
+      // emission because it targets an explicit node id.
+      const emitResolvedMember = (memberDef: SymbolDefinition): number => {
+        const reason =
+          site.kind === 'write' || site.kind === 'read'
+            ? site.kind
+            : memberDef.filePath !== parsed.filePath
+              ? 'import-resolved'
+              : 'global';
+        const confidence = receiverAccessConfidence(site.kind);
+        recordMember(memberDef);
+        const ok = tryEmitEdge(
+          graph,
+          scopes,
+          nodeLookup,
+          site,
+          memberDef,
+          reason,
+          seen,
+          confidence,
+          collapse,
+          calleeCapture,
+        );
+        if (ok) emitted++;
+        return confidence;
+      };
+
       const namespaces = namespaceCache.requiresLexicalLookup
         ? namespaceContext(site.inScope, site.atRange)
         : fileNamespaces;
@@ -2366,27 +2396,7 @@ function emitReceiverBoundCallsInPass(
               handledSites.add(siteKey);
               continue;
             }
-            const reason =
-              site.kind === 'write' || site.kind === 'read'
-                ? site.kind
-                : memberDef.filePath !== parsed.filePath
-                  ? 'import-resolved'
-                  : 'global';
-            const confidence = receiverAccessConfidence(site.kind);
-            recordMember(memberDef);
-            const ok = tryEmitEdge(
-              graph,
-              scopes,
-              nodeLookup,
-              site,
-              memberDef,
-              reason,
-              seen,
-              confidence,
-              collapse,
-              calleeCapture,
-            );
-            if (ok) emitted++;
+            emitResolvedMember(memberDef);
             handledSites.add(siteKey);
             continue;
           }
@@ -2475,27 +2485,7 @@ function emitReceiverBoundCallsInPass(
               handledSites.add(siteKey);
               continue;
             }
-            const reason =
-              site.kind === 'write' || site.kind === 'read'
-                ? site.kind
-                : memberDef.filePath !== parsed.filePath
-                  ? 'import-resolved'
-                  : 'global';
-            const confidence = receiverAccessConfidence(site.kind);
-            recordMember(memberDef);
-            const ok = tryEmitEdge(
-              graph,
-              scopes,
-              nodeLookup,
-              site,
-              memberDef,
-              reason,
-              seen,
-              confidence,
-              collapse,
-              calleeCapture,
-            );
-            if (ok) emitted++;
+            emitResolvedMember(memberDef);
             handledSites.add(siteKey);
             continue;
           }
@@ -2877,27 +2867,7 @@ function emitReceiverBoundCallsInPass(
             handledSites.add(siteKey);
             continue;
           }
-          const reason =
-            site.kind === 'write' || site.kind === 'read'
-              ? site.kind
-              : memberDef.filePath !== parsed.filePath
-                ? 'import-resolved'
-                : 'global';
-          const confidence = receiverAccessConfidence(site.kind);
-          recordMember(memberDef);
-          const ok = tryEmitEdge(
-            graph,
-            scopes,
-            nodeLookup,
-            site,
-            memberDef,
-            reason,
-            seen,
-            confidence,
-            collapse,
-            calleeCapture,
-          );
-          if (ok) emitted++;
+          emitResolvedMember(memberDef);
           handledSites.add(siteKey);
           continue;
         }
@@ -3326,30 +3296,7 @@ function emitReceiverBoundCallsInPass(
               handledSites.add(siteKey);
               continue;
             }
-            // For read/write ACCESSES, mirror the legacy DAG's reason
-            // convention so consumers asserting `reason === 'write'`
-            // keep working.
-            const reason =
-              site.kind === 'write' || site.kind === 'read'
-                ? site.kind
-                : memberDef.filePath !== parsed.filePath
-                  ? 'import-resolved'
-                  : 'global';
-            const confidence = receiverAccessConfidence(site.kind);
-            recordMember(memberDef);
-            const ok = tryEmitEdge(
-              graph,
-              scopes,
-              nodeLookup,
-              site,
-              memberDef,
-              reason,
-              seen,
-              confidence,
-              collapse,
-              calleeCapture,
-            );
-            if (ok) emitted++;
+            const confidence = emitResolvedMember(memberDef);
             // Interface dispatch: when the primary owner is an
             // Interface, emit secondary CALLS edges to every
             // implementing class's same-named method.
@@ -3867,27 +3814,7 @@ function emitReceiverBoundCallsInPass(
                 handledSites.add(siteKey);
                 continue;
               }
-              const reason =
-                site.kind === 'write' || site.kind === 'read'
-                  ? site.kind
-                  : memberDef.filePath !== parsed.filePath
-                    ? 'import-resolved'
-                    : 'global';
-              const confidence = receiverAccessConfidence(site.kind);
-              recordMember(memberDef);
-              const ok = tryEmitEdge(
-                graph,
-                scopes,
-                nodeLookup,
-                site,
-                memberDef,
-                reason,
-                seen,
-                confidence,
-                collapse,
-                calleeCapture,
-              );
-              if (ok) emitted++;
+              const confidence = emitResolvedMember(memberDef);
               // The receiver's declared type can be an Interface exactly as
               // in Cases 0/3b/4 — an interface-typed static field is the
               // canonical service-locator shape — so it fans out the same
