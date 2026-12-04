@@ -644,17 +644,23 @@ describe('matchedRanges association cap and truncation', () => {
   it('bounds total matchedRanges associations and reports exact total in truncation', () => {
     const file = 'src/a.ts';
     const resolved = new Map<string, PathResolution>([[file, { indexedPath: file }]]);
-    const rows = [row('Function:src/a.ts:f1', file, 0, 5), row('Function:src/a.ts:f2', file, 6, 10)];
-    const ranges = [
-      range(0, file, 1, 11),
-      range(1, file, 1, 11),
-      range(2, file, 1, 11),
+    const rows = [
+      row('Function:src/a.ts:f1', file, 0, 5),
+      row('Function:src/a.ts:f2', file, 6, 10),
     ];
+    const ranges = [range(0, file, 1, 11), range(1, file, 1, 11), range(2, file, 1, 11)];
     const matched = matchRangesToSymbols(ranges, resolved, rows, 3);
     expect(matched.totalMatchedRanges).toBe(6);
     const kept = matched.symbols.reduce((sum, s) => sum + s.matchedRanges.length, 0);
     expect(kept).toBe(3);
-    expect(buildSymbolsTruncation(matched.symbols, matched.symbols.length, matched.totalMatchedRanges, 3)).toEqual({
+    expect(
+      buildSymbolsTruncation(
+        matched.symbols,
+        matched.symbols.length,
+        matched.totalMatchedRanges,
+        3,
+      ),
+    ).toEqual({
       matchedRanges: { returned: 3, total: 6 },
     });
   });
