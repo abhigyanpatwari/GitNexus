@@ -170,6 +170,11 @@ export interface ModuleTreeNode {
 
 export type ProgressCallback = (phase: string, percent: number, detail?: string) => void;
 
+interface MissingWikiPages {
+  modules: Set<string>;
+  overview: boolean;
+}
+
 export interface WikiRunResult {
   pagesGenerated: number;
   mode: 'full' | 'incremental' | 'up-to-date';
@@ -389,16 +394,7 @@ export class WikiGenerator {
     const existingMeta = await this.loadWikiMeta();
     const currentCommit = this.getCurrentCommit();
     const forceMode = this.options.force;
-
-    // Up-to-date check (skip if --force)
-    if (
-      !forceMode &&
-      currentCommit &&
-      existingMeta &&
-      existingMeta.fromCommit === currentCommit &&
-      !existingMeta.failedModules?.length &&
-      !existingMeta.regrouping
-    ) {
+    if (!forceMode && existingMeta?.fromCommit) {
       const currentLang = this.effectiveLang();
       const metaLang = existingMeta.lang ?? '';
       if (currentLang !== metaLang) {
@@ -408,6 +404,31 @@ export class WikiGenerator {
           `Wiki was generated in ${prevDisplay}; use --force to regenerate in ${nextDisplay}.`,
         );
       }
+    }
+
+    // Review and interrupted regrouping own their output plans; repair only a
+    // previously published wiki during normal generation.
+    const missingPages =
+      !forceMode &&
+      !this.options.reviewOnly &&
+      !this.options.useSavedTree &&
+      existingMeta?.fromCommit &&
+      !existingMeta.regrouping &&
+      Array.isArray(existingMeta.moduleTree)
+        ? await this.findMissingPages(existingMeta.moduleTree)
+        : undefined;
+
+    // Up-to-date check (skip if --force)
+    if (
+      !forceMode &&
+      currentCommit &&
+      existingMeta &&
+      existingMeta.fromCommit === currentCommit &&
+      !existingMeta.failedModules?.length &&
+      !existingMeta.regrouping &&
+      !missingPages?.modules.size &&
+      !missingPages?.overview
+    ) {
       // Still regenerate the HTML viewer in case it's missing
       await this.ensureHTMLViewer();
       return { pagesGenerated: 0, mode: 'up-to-date', failedModules: [] };
@@ -438,16 +459,7 @@ export class WikiGenerator {
     let result: WikiRunResult;
     try {
       if (!forceMode && existingMeta && existingMeta.fromCommit) {
-        const currentLang = this.effectiveLang();
-        const metaLang = existingMeta.lang ?? '';
-        if (currentLang !== metaLang) {
-          const prevDisplay = metaLang || 'english (default)';
-          const nextDisplay = currentLang || 'english (default)';
-          throw new Error(
-            `Wiki was generated in ${prevDisplay}; use --force to regenerate in ${nextDisplay}.`,
-          );
-        }
-        result = await this.incrementalUpdate(existingMeta, currentCommit);
+        result = await this.incrementalUpdate(existingMeta, currentCommit, missingPages);
       } else {
         result = await this.fullGeneration(currentCommit);
       }
@@ -1137,9 +1149,26 @@ export class WikiGenerator {
 
   // ─── Incremental Updates ────────────────────────────────────────────
 
+  private async findMissingPages(tree: ModuleTreeNode[]): Promise<MissingWikiPages> {
+    const files = new Set(await fs.readdir(this.wikiDir));
+    const modules = new Set<string>();
+    for (const node of tree) {
+      let needsParent = !files.has(`${node.slug}.md`);
+      for (const child of node.children ?? []) {
+        if (!files.has(`${child.slug}.md`)) {
+          modules.add(child.name);
+          needsParent = true;
+        }
+      }
+      if (needsParent) modules.add(node.name);
+    }
+    return { modules, overview: !files.has('overview.md') };
+  }
+
   private async incrementalUpdate(
     existingMeta: WikiMeta,
     currentCommit: string,
+    missingPages?: MissingWikiPages,
   ): Promise<WikiRunResult> {
     this.onProgress('incremental', 5, 'Detecting changes...');
 
@@ -1169,7 +1198,12 @@ export class WikiGenerator {
       return { ...fullResult, mode: 'incremental' };
     }
 
-    if (changedFiles.length === 0 && !existingMeta.failedModules?.length) {
+    if (
+      changedFiles.length === 0 &&
+      !existingMeta.failedModules?.length &&
+      !missingPages?.modules.size &&
+      !missingPages?.overview
+    ) {
       // No file changes but commit differs (e.g. merge commit)
       await this.saveWikiMeta({
         ...existingMeta,
@@ -1184,6 +1218,7 @@ export class WikiGenerator {
 
     // Determine affected modules
     const affectedModules = new Set(existingMeta.failedModules ?? []);
+    for (const name of missingPages?.modules ?? []) affectedModules.add(name);
     const newFiles: string[] = [];
     // A file no module lists is new when the graph indexes it and its path did
     // not exist at the last generation. An edit to a file a reviewed tree left
@@ -1345,8 +1380,8 @@ export class WikiGenerator {
       pagesGenerated += await regenerateNode(node);
     }
 
-    // Regenerate overview if any pages changed
-    if (pagesGenerated > 0) {
+    // Refresh the overview when pages changed, or restore it if it was removed.
+    if (pagesGenerated > 0 || missingPages?.overview) {
       this.onProgress('incremental', 85, 'Updating overview...');
       try {
         await this.generateOverview(moduleTree);
