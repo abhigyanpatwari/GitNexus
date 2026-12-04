@@ -2005,6 +2005,16 @@ Old content here.
     expect(content).not.toContain('.claude/skills/generated/');
   });
 
+  it('names the guide skill for the remaining resources only when skills are installed', () => {
+    const stats = { nodes: 50, edges: 100, processes: 5 };
+    const installed = generateGitNexusContent('TestProject', stats, {});
+    const skipped = generateGitNexusContent('TestProject', stats, { skipSkills: true });
+    expect(installed).toContain('`contracts`/`status` URIs: see `gitnexus-guide`.');
+    // With --skip-skills the guide is not installed, so nothing may point to it.
+    expect(skipped).toContain('`contracts`/`status` URIs are also available.');
+    expect(skipped).not.toContain('gitnexus-guide');
+  });
+
   it.each(['AGENTS.md', 'CLAUDE.md'] as const)(
     'reports only the selected %s as skipped',
     async (instructionFile) => {

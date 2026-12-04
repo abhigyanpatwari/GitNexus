@@ -311,7 +311,7 @@ ${MCP_CHECKOUT_GUIDANCE}
 | \`gitnexus://repo/${projectName}/process/{processName}\` | Step-by-step execution trace |
 | \`gitnexus://repo/${projectName}/schema\` | Graph schema for Cypher |
 
-\`gitnexus://repos\`, \`gitnexus://setup\`, \`gitnexus://repo/${projectName}/cluster/{clusterName}\`, and group \`contracts\`/\`status\` URIs: see \`gitnexus-guide\`.
+\`gitnexus://repos\`, \`gitnexus://setup\`, \`gitnexus://repo/${projectName}/cluster/{clusterName}\`, and group \`contracts\`/\`status\` URIs${skipSkills ? ' are also available' : ': see \`gitnexus-guide\`'}.
 
 ${
   groupNames && groupNames.length > 0
