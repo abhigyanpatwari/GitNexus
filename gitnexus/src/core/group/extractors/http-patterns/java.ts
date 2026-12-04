@@ -1111,10 +1111,15 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     // would miss the annotation's primary use. The `RequestLine` name is itself
     // a strong, framework-specific signal, so a structural interface check is
     // enough to keep false positives away. A `@FeignClient(path=...)` prefix is
-    // still applied when present (rare, but harmless).
+    // still applied when present (rare, but harmless). A prefix that cannot be
+    // folded suppresses these consumers too, with the same owner check as the
+    // Spring mappings above.
     for (const requestLine of requestLines) {
       const enclosingInterface = findEnclosingInterface(requestLine.methodNode);
       if (!enclosingInterface) continue;
+      if (typesWithUnfoldablePrefix.has(enclosingInterface.id)) continue;
+      const owner = findEnclosingClass(requestLine.methodNode);
+      if (owner && typesWithUnfoldablePrefix.has(owner.id)) continue;
       const prefixes = feignPrefixByInterfaceId.get(enclosingInterface.id) ?? [''];
       for (const prefix of prefixes) {
         out.push({

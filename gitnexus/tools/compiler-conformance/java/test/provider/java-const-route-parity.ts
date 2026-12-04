@@ -484,6 +484,35 @@ describe('a Feign interface prefix that cannot be folded suppresses its consumer
       'PUT /a/',
     ]);
   });
+
+  it('emits no native @RequestLine consumer under @FeignClient(path = ApiPaths.V1)', async () => {
+    // `@RequestLine` routes take the same interface prefix as the Spring
+    // mappings beside them, so an unknown prefix hides both.
+    const client = (feignClientAnnotation: string): string => `package com.example;
+import com.example.ApiPaths;
+${feignClientAnnotation}
+public interface BooksClient {
+  @RequestLine("GET /rl")
+  String rl();
+  @GetMapping("/gm")
+  String gm();
+}`;
+    // Premise: under a literal path both routes are consumers.
+    assert.deepEqual(
+      await groupConsumers({
+        [CONSTS]: SHAPES_CONSTS,
+        [CLIENT]: client('@FeignClient(name = "books", path = "/lit")'),
+      }),
+      ['GET /lit/gm', 'GET /lit/rl'],
+    );
+    assert.deepEqual(
+      await groupConsumers({
+        [CONSTS]: SHAPES_CONSTS,
+        [CLIENT]: client('@FeignClient(name = "books", path = ApiPaths.V1)'),
+      }),
+      [],
+    );
+  });
 });
 
 const shapesController = (annotations: string): string => `package com.example;
