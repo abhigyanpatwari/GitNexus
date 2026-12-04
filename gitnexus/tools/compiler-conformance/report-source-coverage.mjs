@@ -1,4 +1,4 @@
-// Convert Java conformance V8 counters with the same AST mapper as Vitest.
+// Convert conformance-run V8 counters with the same AST mapper as Vitest.
 // The per-source report supplements Vitest's line and branch inventory in CI.
 import { execFileSync } from 'node:child_process';
 import { mkdirSync, readFileSync, readdirSync, writeFileSync } from 'node:fs';
@@ -51,7 +51,7 @@ const entries = await Promise.all(
       coverage: mergeScriptCovs(records),
     });
     const evidence = data[path.resolve(source)];
-    if (!evidence) throw new Error(`Missing remapped Java coverage for ${source}`);
+    if (!evidence) throw new Error(`Missing remapped coverage for ${source}`);
     const { statementMap, s, branchMap, b } = evidence;
     return [source, { statementMap, s, branchMap, b }];
   }),
