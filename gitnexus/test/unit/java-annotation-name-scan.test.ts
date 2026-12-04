@@ -24,6 +24,16 @@ describe('writtenJavaAnnotationNames', () => {
       expected: ['lombok.Data'],
     },
     {
+      shape: 'a lone CR after a line comment',
+      source: '@ // note\rData class Model {}',
+      expected: ['Data'],
+    },
+    {
+      shape: 'CRLF after a line comment',
+      source: '@ // note\r\nData class Model {}',
+      expected: ['Data'],
+    },
+    {
       shape: 'a URL in the trailing comment',
       source: '@Slf4j // see https://a.b/c//d\nclass A {}',
       expected: ['Slf4j'],

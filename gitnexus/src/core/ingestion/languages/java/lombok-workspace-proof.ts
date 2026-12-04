@@ -48,12 +48,13 @@ const TYPE_NODES = new Set([
 /**
  * Whitespace or a comment, as Java allows between `@`, name parts and dots.
  * Each comment has one extent, as in javac: a block comment ends at its first
- * `*\/` and a line comment at the end of its line. Letting a line comment stop
- * early, or a block comment run on to a later `*\/`, gave a failed match an
- * exponential number of ways to split `@Slf4j` followed by a `////` separator
- * line or a run of block comments, and analyze never left the scan (#4447).
+ * `*\/` and a line comment at the end of its line (CR, LF or CRLF). Letting a
+ * line comment stop early, or a block comment run on to a later `*\/`, gave a
+ * failed match an exponential number of ways to split `@Slf4j` followed by a
+ * `////` separator line or a run of block comments, and analyze never left the
+ * scan (#4447).
  */
-const GAP = String.raw`(?:\s|/\*(?:[^*]|\*(?!/))*\*/|//[^\n]*(?=\n|$))*`;
+const GAP = String.raw`(?:\s|/\*(?:[^*]|\*(?!/))*\*/|//[^\r\n]*(?=\r\n|\r|\n|$))*`;
 const NAME_PART = `[${JAVA_IDENTIFIER_PART_CHARS}]+`;
 const ANNOTATION_NAME = new RegExp(
   String.raw`@${GAP}(${NAME_PART}(?:${GAP}\.${GAP}${NAME_PART})*)`,
