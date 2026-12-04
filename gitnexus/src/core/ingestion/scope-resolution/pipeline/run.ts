@@ -32,6 +32,7 @@ import {
   makeScopeId,
   type CallResultAssignmentSite,
   type ParsedFile,
+  type GroupedImportKind,
   type ReferenceSite,
   type RegistryProviders,
   type Scope,
@@ -114,6 +115,7 @@ import {
   type CalleeIdAccumulator,
 } from '../graph-bridge/callee-id-sink.js';
 import { emitImportEdges } from '../graph-bridge/imports-to-edges.js';
+import { resolvedFilesReader } from '../graph-bridge/on-demand-targets.js';
 import {
   callableFlowSiteKey,
   collectDeferredIndirectCollection,
@@ -1197,6 +1199,10 @@ export function runScopeResolution(
     }
   }
   const filterWildcardNames = provider.filterWildcardNames;
+  const groupedImportKinds = new Set<GroupedImportKind>([
+    ...(provider.groupsWildcardImportTargets === true ? (['wildcard'] as const) : []),
+    ...(provider.groupsImportTargetKinds ?? []),
+  ]);
   const moduleItemsNamed = provider.moduleItemsNamed;
   const diskScopeSetting = process.env.GITNEXUS_DISK_SCOPE_INDEX?.trim() || undefined;
   const scopeStorePath = input.scopeIndexStorePath?.trim() ? input.scopeIndexStorePath : undefined;
@@ -1217,8 +1223,8 @@ export function runScopeResolution(
       // `GITNEXUS_DISABLE_IMPORT_GROUPS=1` restores one edge per imported file,
       // for comparing the two storage forms on the same build.
       groupsWildcardTargets:
-        provider.groupsWildcardImportTargets === true &&
-        !parseTruthyEnv(process.env.GITNEXUS_DISABLE_IMPORT_GROUPS),
+        groupedImportKinds.size > 0 && !parseTruthyEnv(process.env.GITNEXUS_DISABLE_IMPORT_GROUPS),
+      groupedImportKinds,
       resolveImportTarget: (targetRaw, fromFile, _workspaceIndex, parsedImport) =>
         provider.resolveImportTarget(targetRaw, fromFile, allFilePaths, resolutionConfig, {
           parsedFiles,
@@ -2219,6 +2225,24 @@ export function runScopeResolution(
     onDemandImportTargets === undefined
       ? undefined
       : new Map(emitParsedFiles.map((parsed) => [parsed.filePath, parsed]));
+  const onDemandKinds =
+    provider.onDemandImportEdgeKinds === undefined
+      ? undefined
+      : new Set(provider.onDemandImportEdgeKinds);
+  const resolvedFilesOf = resolvedFilesReader(graph);
+  const onDemandTargetsOf =
+    onDemandImportTargets === undefined || importSources === undefined
+      ? undefined
+      : (sourceFile: string) => {
+          const parsed = importSources.get(sourceFile);
+          if (parsed === undefined) return undefined;
+          return onDemandImportTargets(
+            parsed,
+            indexes,
+            (file) => importSources.get(file),
+            resolvedFilesOf,
+          );
+        };
   const importsEmitted = callableFlowOnly
     ? 0
     : emitImportEdges(
@@ -2226,12 +2250,8 @@ export function runScopeResolution(
         indexes.imports,
         indexes.scopeTree,
         provider.importEdgeReason,
-        onDemandImportTargets === undefined
-          ? undefined
-          : (sourceFile) => {
-              const parsed = importSources?.get(sourceFile);
-              return parsed === undefined ? undefined : onDemandImportTargets(parsed, indexes);
-            },
+        onDemandTargetsOf,
+        onDemandKinds,
       );
   probeEmit('imports-end', `emitted=${importsEmitted}`);
 
