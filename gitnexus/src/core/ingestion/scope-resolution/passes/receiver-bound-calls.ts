@@ -69,7 +69,7 @@ import type {
   SymbolDefinition,
   TypeRef,
 } from 'gitnexus-shared';
-import { EdgeConfidence } from 'gitnexus-shared';
+import { EdgeConfidence, importEdgeFiles, importEdgeNamesFiles } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
@@ -80,6 +80,7 @@ import { createNamespaceTargetCache } from '../scope/namespace-target-cache.js';
 import {
   bindsTypeParameter,
   findClassBindingInScope,
+  qualifiedNameFallbackIds,
   findEnclosingClassDef,
   isReceiverOwnedButUnbound,
   findExportedDef,
@@ -233,6 +234,7 @@ type ReceiverBoundProviderSubset = Pick<
   | 'reportedUnboundReceiverNames'
   | 'hoistedTypeBindingsRequireOwner'
   | 'stripReceiverCastExpressions'
+  | 'castsAreTypeAssertions'
   | 'constructionSyntax'
   | 'isTypeApplicationCall'
   | 'stripTypePreservingDecoration'
@@ -475,8 +477,11 @@ function namesLibraryType(
  *   unresolved third-party package and an in-program module the resolver
  *   missed look the same here.
  * - `bound` — anything else: a parameter, a local, a resolved import.
+ *
+ * Exported for the reader-parity tests, which compare grouped and per-file
+ * import storage.
  */
-function baseRooting(
+export function baseRooting(
   inScope: ScopeId,
   base: string,
   scopes: ScopeResolutionIndexes,
@@ -487,10 +492,32 @@ function baseRooting(
   const owner = claim.scope;
   if (owner === undefined || claim.bindings.length > 0) return 'bound';
   const edges = claim.imports;
-  if (edges.length === 0 || edges.some((edge) => edge.targetFile !== null)) return 'bound';
+  if (edges.length === 0 || edges.some((edge) => importEdgeNamesFiles(edge))) return 'bound';
   return evidence.importsLibraryModule?.(owner.filePath, base) === true
     ? 'library-import'
     : 'unresolved-import';
+}
+
+/** The files a module scope imports as a namespace under `name`, in
+ * statement order, each once. */
+export function namespaceImportTargets(
+  moduleScope: ScopeId,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+): readonly string[] {
+  // A module import can name hundreds of files: dedupe through a set, not by
+  // scanning the list, while keeping first-seen order.
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const edge of scopes.imports.statementsAt(moduleScope) ?? []) {
+    if (edge.kind !== 'namespace' || edge.localName !== name) continue;
+    for (const targetFile of importEdgeFiles(edge, scopes.imports)) {
+      if (seen.has(targetFile)) continue;
+      seen.add(targetFile);
+      out.push(targetFile);
+    }
+  }
+  return out;
 }
 
 /**
@@ -937,14 +964,7 @@ function emitReceiverBoundCallsInPass(
       return namespaceTarget === undefined ? [] : [namespaceTarget];
     }
     const moduleScope = index.moduleScopeByFile.get(file);
-    if (moduleScope === undefined) return [];
-    const out: string[] = [];
-    for (const edge of scopes.imports.edgesAt(moduleScope.id) ?? []) {
-      if (edge.kind !== 'namespace' || edge.localName !== name || edge.targetFile === null)
-        continue;
-      if (!out.includes(edge.targetFile)) out.push(edge.targetFile);
-    }
-    return out;
+    return moduleScope === undefined ? [] : namespaceImportTargets(moduleScope.id, name, scopes);
   };
   type ChainCursor =
     | { readonly files: readonly string[] }
@@ -1122,6 +1142,7 @@ function emitReceiverBoundCallsInPass(
     lookupOwnedMethods: (ownerId: string, memberName: string) =>
       model.methods.lookupAllByOwner(ownerId, memberName),
     stripReceiverCastExpressions: provider.stripReceiverCastExpressions === true,
+    castsAreTypeAssertions: provider.castsAreTypeAssertions === true,
     constructionSyntax: provider.constructionSyntax,
     isTypeApplicationCall: provider.isTypeApplicationCall,
     stripTypePreservingDecoration: provider.stripTypePreservingDecoration,
@@ -1388,6 +1409,12 @@ function emitReceiverBoundCallsInPass(
    * edge, and skipped WITHOUT descending, because its own subtypes inherit the
    * mismatch.
    * Every uncertainty keeps the target — see `generic-instantiation.ts`.
+   *
+   * When a collected target is the enclosing caller itself (decorator holding
+   * its own interface-typed delegate, recursive structure walking an
+   * interface-typed child, …), the edge is KEPT and emitted with reason
+   * `interface-dispatch-self` so cycle/impact consumers can filter the
+   * over-approx self-loop without losing a nested-decorator target (#2836).
    */
   const emitInterfaceDispatchFor = (
     ownerDef: SymbolDefinition,
@@ -3103,6 +3130,7 @@ function emitReceiverBoundCallsInPass(
                 typeLookup,
                 namespaceMemberVisible,
               ));
+        let rejectedContextType = false;
         let ownerDef =
           qualifiedOwner === undefined
             ? classBindingOfSimpleType(typeRef, typeApplication ?? typeRef.rawName, typeLookup)
@@ -3122,7 +3150,11 @@ function emitReceiverBoundCallsInPass(
         // have named it at all. The lookup above already answered that case on
         // grounds; re-asking it here without any would undo them.
         if (ownerDef === undefined && qualifiedOwner !== null && typeApplication === undefined) {
-          const qnameIds = scopes.qualifiedNames.get(typeRef.rawName);
+          const qnameIds = qualifiedNameFallbackIds(typeRef.rawName, site.inScope, scopes);
+          // Do not let the final reference emitter reconnect a receiver whose
+          // only name matches belong to context files outside this pass.
+          rejectedContextType =
+            qnameIds.length === 0 && scopes.qualifiedNames.get(typeRef.rawName).length > 0;
           if (qnameIds.length === 1) {
             const qdef = scopes.defs.get(qnameIds[0]!);
             if (qdef !== undefined && isClassLike(qdef.type)) {
@@ -3161,11 +3193,14 @@ function emitReceiverBoundCallsInPass(
             { ...fileCompoundOpts, receiverChain: site.receiverChain },
           );
         }
-        // A qualified type or type application could not resolve to a visible
+        // A context-only or qualified type could not resolve to a visible
         // declaration. Mark the site handled so the fallback reference emitter
         // cannot reconnect it by bare name. Record the unresolved receiver, but
         // omit receiverOrigin because no declaration was established.
-        if (ownerDef === undefined && (qualifiedOwner === null || typeApplication !== undefined)) {
+        if (
+          ownerDef === undefined &&
+          (rejectedContextType || qualifiedOwner === null || typeApplication !== undefined)
+        ) {
           options.recordResolutionOutcome?.({
             kind: 'suppressed',
             reason: 'receiver-unresolved',

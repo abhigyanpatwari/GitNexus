@@ -219,6 +219,39 @@ function classifyPythonExplicitNewReceiver(fnNode: SyntaxNode): PythonBoundRecei
   return { kind: 'class', parameter, name, className };
 }
 
+/** A Python identifier (PEP 3131). */
+const PYTHON_IDENTIFIER = /^[\p{XID_Start}_]\p{XID_Continue}*$/u;
+
+/**
+ * The dotted names of an annotation as written, quotes removed: `typing.Self`,
+ * `"typing.Self"` and `typing . Self` all give `['typing', 'Self']`, since
+ * Python allows white space around the dot.
+ */
+export function pythonAnnotationNames(written: string): string[] {
+  const text = written.trim();
+  const unquoted = /^(["'])(.*)\1$/s.exec(text)?.[2] ?? text;
+  return unquoted.split('.').map((name) => name.trim());
+}
+
+/**
+ * The enclosing class name when `fnNode` is a method whose return annotation
+ * has the shape of PEP 673 `Self` — a bare name (`Self`, or `S` after
+ * `from typing import Self as S`) or `<module>.Self` (`typing.Self`, or
+ * `t.Self` after `import typing as t`) — or `null` otherwise. The shape is
+ * not proof: the caller confirms the name is bound to typing's `Self`.
+ * `Self` is the class the method is defined in, so callers type the result
+ * exactly as they type `self`.
+ */
+export function pythonSelfReturnClassName(fnNode: SyntaxNode): string | null {
+  const written = fnNode.childForFieldName('return_type')?.text;
+  if (written === undefined) return null;
+  const [head = '', member, ...rest] = pythonAnnotationNames(written);
+  if (!PYTHON_IDENTIFIER.test(head) || rest.length > 0 || (member ?? 'Self') !== 'Self')
+    return null;
+  const enclosingClass = findEnclosingClassDefinition(fnNode);
+  return enclosingClass === null ? null : classDefinitionName(enclosingClass);
+}
+
 /**
  * Build a `@type-binding.self` (instance method) or `@type-binding.cls`
  * (`@classmethod`) match for `fnNode`, or `null` if `fnNode` is not a

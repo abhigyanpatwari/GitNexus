@@ -146,16 +146,20 @@ export { createGroupedImportVisibility } from './scope-resolution/import-groups.
 export {
   createEagerImportVisibility,
   importTargetDirectory,
+  importEdgeFiles,
+  importEdgeNamesFiles,
   isSelectableImport,
 } from './scope-resolution/import-visibility.js';
 export type {
   FinalizeInput,
   FinalizeFile,
   FinalizeHooks,
+  ImportItem,
   FinalizeOutput,
   FinalizedScc,
   FinalizeStats,
   AmbiguousWildcardExport,
+  GroupedImportKind,
 } from './scope-resolution/finalize-algorithm.js';
 
 // Scope-aware registries + 7-step lookup (RFC §4; Ring 2 SHARED #917)
