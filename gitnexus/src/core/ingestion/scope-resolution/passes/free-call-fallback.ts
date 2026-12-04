@@ -88,6 +88,7 @@ export function emitFreeCallFallback(
     /** Per-language veto on a name guess — see
      *  `ScopeResolver.isGlobalNameFallbackPlausible`. */
     readonly isGlobalNameFallbackPlausible?: ScopeResolver['isGlobalNameFallbackPlausible'];
+    readonly resolveQualifiedConstructor?: ScopeResolver['resolveQualifiedConstructor'];
     readonly resolutionConfig?: unknown;
     /** Raw source lookup handed to `isGlobalNameFallbackPlausible` (optional). */
     readonly sourceTextOf?: (filePath: string) => string | undefined;
@@ -321,7 +322,29 @@ export function emitFreeCallFallback(
         site.rawQualifiedName !== undefined
           ? options.resolveQualifiedFreeCall(site, parsed, scopes, workspaceIndex, allFilePaths())
           : undefined;
-      if (blocksCall && qualifiedFnDef === undefined) {
+      const constructorTypes =
+        site.callForm === 'constructor' && site.rawQualifiedName !== undefined
+          ? options.resolveQualifiedConstructor?.({
+              callerParsed: parsed,
+              callerScope: site.inScope,
+              workspaceParsedFiles: parsedFiles,
+              rawQualifiedName: site.rawQualifiedName,
+              resolutionConfig: options.resolutionConfig,
+            })
+          : undefined;
+      // The first selected type drives the usual construction path below; the others, bound by
+      // other compilations of the same file, each get their own edge.
+      const constructorOwners = constructorTypes?.[0];
+      if (constructorTypes?.length === 0) {
+        options.recordSourceBinding?.(site, {
+          status: 'blocked',
+          targetDefIds: [],
+          basis: 'qualified-constructor',
+        });
+        handledSites.add(siteKey(parsed.filePath, site));
+        continue;
+      }
+      if (blocksCall && qualifiedFnDef === undefined && constructorOwners === undefined) {
         options.recordSourceBinding?.(site, {
           status: 'blocked',
           targetDefIds: [],
@@ -389,7 +412,11 @@ export function emitFreeCallFallback(
             : undefined;
         const declared =
           publications?.size === 1 ? publications.values().next().value?.def : undefined;
-        if (publications !== undefined && declared?.type !== 'Class') {
+        if (
+          constructorOwners === undefined &&
+          publications !== undefined &&
+          declared?.type !== 'Class'
+        ) {
           options.recordSourceBinding?.(site, {
             status: publications && publications.size > 1 ? 'ambiguous' : 'blocked',
             targetDefIds: publications && publications.size > 1 ? [...publications.keys()] : [],
@@ -399,6 +426,7 @@ export function emitFreeCallFallback(
           continue;
         }
         let classDef =
+          constructorOwners?.[0] ??
           declared ??
           (namespaceConstructor && site.rawQualifiedName
             ? findClassBindingInScope(
@@ -449,7 +477,12 @@ export function emitFreeCallFallback(
           if (options.constructorCallTargetsClass) {
             fnDef = classDef;
           } else {
-            const constructors = explicitConstructors(classDef, workspaceIndex, scopes);
+            const constructors =
+              constructorOwners && constructorOwners.length > 1
+                ? constructorOwners.flatMap((owner) =>
+                    explicitConstructors(owner, workspaceIndex, scopes),
+                  )
+                : explicitConstructors(classDef, workspaceIndex, scopes);
             if (constructors.length > 0)
               resolution = options.resolveConstructorCall?.(
                 classDef,
@@ -919,9 +952,11 @@ export function emitFreeCallFallback(
           scopes.nameFallbackFiles?.has(parsed.filePath) === false ||
           scopes.nameFallbackFiles?.has(vetoCandidate.filePath) === false ||
           importsPrivateDeclaration ||
+          refusedWildcardCandidate(scopes, site, vetoCandidate.nodeId) ||
           // Re-exports publish names without binding them in the barrel.
           scopes.moduleExports?.isReexported(parsed.filePath, site.name) ||
           options.isGlobalNameFallbackPlausible?.({
+            scopes,
             callerParsed: parsed,
             candidate: vetoCandidate,
             resolutionConfig: options.resolutionConfig,
@@ -1066,7 +1101,6 @@ export function emitFreeCallFallback(
         nodeLookup,
         site.atRange,
       );
-      const tgtGraphId = resolveDefGraphId(fnDef.filePath, fnDef, nodeLookup);
       if (options.selectedCalls || options.onSelectedCall) {
         const returnSource =
           resolution?.kind === 'implementation' ? (resolution.commonReturnSource ?? null) : fnDef;
@@ -1086,78 +1120,85 @@ export function emitFreeCallFallback(
           ),
         );
       }
-      if (callerGraphId === undefined || tgtGraphId === undefined) continue;
-      // Always mark the site as handled — even when the dedup-collapse
-      // means we don't add a new edge — so `emit-references` skips its
-      // potentially-wrong fallback for the same site.
-      handledSites.add(siteKey(parsed.filePath, site));
-      // Resolved-callee-id capture (#2227 U2/KTD6/R8): record this CALLS site's
-      // resolved target BEFORE the collapsed `seen` dedup. The free-call dedup
-      // key drops the line (one edge per caller→target), so capturing after
-      // `seen.has` would lose every same-target call past the first — capture
-      // here, per site, keyed on `site.atRange` (byte-equal to U1's
-      // SiteRecord.at: 1-based line / 0-based col).
-      options.calleeIdSink?.add(
-        parsed.filePath,
-        site.atRange.startLine,
-        site.atRange.startCol,
-        tgtGraphId,
-      );
-      if (fnDefFromGlobalNameFallback) {
-        options.recordResolutionOutcome?.({
-          kind: 'fallback-guessed',
-          targetId: fnDef.nodeId,
-          language: options.language,
-          phase: 'free-call-fallback',
-          filePath: parsed.filePath,
-          name: site.name,
-          range: site.atRange,
-        });
-      }
-      const relId = `rel:CALLS:${callerGraphId}->${tgtGraphId}`;
-      // One edge per (caller, callee): `staticGated` is the AND over every site
-      // that collapses into it, so a callee reached from one live site and one
-      // dead site stays live whichever site the walk meets first. Emission is
-      // deferred to the end of this file's sites for that reason.
-      const preciseHere = fnDefFromGlobalNameFallback
-        ? undefined
-        : {
-            confidence: 0.85,
-            // Match legacy DAG's reason convention so consumers that
-            // assert `reason === 'import-resolved'` keep working. The
-            // construction-site marker is opt-in for the same reason.
-            reason: constructionSiteReason(
-              fnDef.filePath !== parsed.filePath ? 'import-resolved' : 'local-call',
-              site,
-              options.markConstructionSites,
-            ),
-          };
-      const pendingRel = pending.get(relId);
-      if (pendingRel !== undefined) {
-        if (site.staticGated !== true) pendingRel.gatedAll = false;
-        // The edge's label is decided at flush time from EVERY site that
-        // collapsed into it, not from whichever the walk met first. One site
-        // resolved through a real binding PROVES the dependency; a guessed
-        // site for the same pair is then redundant evidence, not a taint.
-        if (pendingRel.precise === undefined) pendingRel.precise = preciseHere;
-        continue;
-      }
-      if (seen.has(relId)) continue;
-      seen.add(relId);
-      pending.set(relId, {
-        gatedAll: site.staticGated === true,
-        precise: preciseHere,
-        rel: {
-          id: relId,
-          sourceId: callerGraphId,
-          targetId: tgtGraphId,
-          type: 'CALLS',
-          // Guess values as placeholders; decided at flush from `precise`.
-          confidence: 0.5,
-          reason: GLOBAL_NAME_FALLBACK_REASON,
-        },
+      const extraTargets = (constructorTypes?.slice(1) ?? []).flatMap((group) => {
+        const picked = constructionTargetOf(group, options, site, scopes, model, workspaceIndex);
+        return picked === undefined ? [] : [picked];
       });
-      emitted++;
+      for (const target of new Set([fnDef, ...extraTargets])) {
+        const tgtGraphId = resolveDefGraphId(target.filePath, target, nodeLookup);
+        if (tgtGraphId === undefined || callerGraphId === undefined) continue;
+        // Always mark the site as handled — even when the dedup-collapse
+        // means we don't add a new edge — so `emit-references` skips its
+        // potentially-wrong fallback for the same site.
+        handledSites.add(siteKey(parsed.filePath, site));
+        // Resolved-callee-id capture (#2227 U2/KTD6/R8): record this CALLS site's
+        // resolved target BEFORE the collapsed `seen` dedup. The free-call dedup
+        // key drops the line (one edge per caller→target), so capturing after
+        // `seen.has` would lose every same-target call past the first — capture
+        // here, per site, keyed on `site.atRange` (byte-equal to U1's
+        // SiteRecord.at: 1-based line / 0-based col).
+        options.calleeIdSink?.add(
+          parsed.filePath,
+          site.atRange.startLine,
+          site.atRange.startCol,
+          tgtGraphId,
+        );
+        if (fnDefFromGlobalNameFallback) {
+          options.recordResolutionOutcome?.({
+            kind: 'fallback-guessed',
+            targetId: target.nodeId,
+            language: options.language,
+            phase: 'free-call-fallback',
+            filePath: parsed.filePath,
+            name: site.name,
+            range: site.atRange,
+          });
+        }
+        const relId = `rel:CALLS:${callerGraphId}->${tgtGraphId}`;
+        // One edge per (caller, callee): `staticGated` is the AND over every site
+        // that collapses into it, so a callee reached from one live site and one
+        // dead site stays live whichever site the walk meets first. Emission is
+        // deferred to the end of this file's sites for that reason.
+        const preciseHere = fnDefFromGlobalNameFallback
+          ? undefined
+          : {
+              confidence: 0.85,
+              // Match legacy DAG's reason convention so consumers that
+              // assert `reason === 'import-resolved'` keep working. The
+              // construction-site marker is opt-in for the same reason.
+              reason: constructionSiteReason(
+                target.filePath !== parsed.filePath ? 'import-resolved' : 'local-call',
+                site,
+                options.markConstructionSites,
+              ),
+            };
+        const pendingRel = pending.get(relId);
+        if (pendingRel !== undefined) {
+          if (site.staticGated !== true) pendingRel.gatedAll = false;
+          // The edge's label is decided at flush time from EVERY site that
+          // collapsed into it, not from whichever the walk met first. One site
+          // resolved through a real binding PROVES the dependency; a guessed
+          // site for the same pair is then redundant evidence, not a taint.
+          if (pendingRel.precise === undefined) pendingRel.precise = preciseHere;
+          continue;
+        }
+        if (seen.has(relId)) continue;
+        seen.add(relId);
+        pending.set(relId, {
+          gatedAll: site.staticGated === true,
+          precise: preciseHere,
+          rel: {
+            id: relId,
+            sourceId: callerGraphId,
+            targetId: tgtGraphId,
+            type: 'CALLS',
+            // Guess values as placeholders; decided at flush from `precise`.
+            confidence: 0.5,
+            reason: GLOBAL_NAME_FALLBACK_REASON,
+          },
+        });
+        emitted++;
+      }
     }
     for (const { rel, gatedAll, precise } of pending.values()) {
       // A name guess is not an import resolution and must not be spelled like
@@ -1522,6 +1563,29 @@ function logicalCallableKey(def: SymbolDefinition): string {
   ].join('\0');
 }
 
+/** The constructor, or the type itself, that a construction of `group` selects, if any. */
+function constructionTargetOf(
+  group: readonly SymbolDefinition[],
+  options: Parameters<typeof emitFreeCallFallback>[8],
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  model: SemanticModel,
+  workspaceIndex: WorkspaceResolutionIndex,
+): SymbolDefinition | undefined {
+  const [classDef] = group;
+  if (classDef === undefined) return undefined;
+  if (options.constructorCallTargetsClass) return classDef;
+  const constructors = group.flatMap((owner) =>
+    explicitConstructors(owner, workspaceIndex, scopes),
+  );
+  const resolution =
+    constructors.length > 0
+      ? options.resolveConstructorCall?.(classDef, constructors, site, scopes, model)
+      : undefined;
+  if (resolution === undefined) return pickConstructorOrClass(classDef, constructors, site.arity);
+  return resolution.kind === 'resolved' ? resolution.definition : undefined;
+}
+
 function explicitConstructors(
   classDef: SymbolDefinition,
   workspaceIndex: WorkspaceResolutionIndex,
@@ -1554,6 +1618,23 @@ function pickConstructorOrClass(
     if (narrowed !== undefined) return narrowed;
   }
   return ctors[0]!;
+}
+
+/** Whether a wildcard binding of this name to `id` was refused in the call's scope or an enclosing one. */
+function refusedWildcardCandidate(
+  scopes: ScopeResolutionIndexes,
+  site: { readonly name: string; readonly inScope: string; readonly rawQualifiedName?: string },
+  id: string,
+): boolean {
+  const refusals = scopes.stats.refusedWildcardBindings;
+  if (!refusals || site.rawQualifiedName !== undefined) return false;
+  let scope = scopes.scopeTree.getScope(site.inScope);
+  while (scope) {
+    if (refusals.get(scope.id)?.get(site.name)?.has(id)) return true;
+    if (scope.parent === null) break;
+    scope = scopes.scopeTree.getScope(scope.parent);
+  }
+  return false;
 }
 
 /** Find a unique workspace-wide class-like def by simple name, for a
