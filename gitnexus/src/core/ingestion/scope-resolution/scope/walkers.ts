@@ -21,6 +21,8 @@
  */
 
 import {
+  importEdgeFiles,
+  importEdgeNamesFiles,
   importNameFiltersAllow,
   importTargetDirectory,
   lookupLexicalName,
@@ -30,6 +32,7 @@ import type {
   NameLookupOptions,
   NameClaimResult,
   BindingRef,
+  ImportEdge,
   ParsedFile,
   Scope,
   ScopeId,
@@ -86,7 +89,8 @@ export function lookupNameClaim(
     name,
     {
       scopes: scopes.scopeTree,
-      importsAt: (scope) => scopes.imports?.edgesAt(scope.id) ?? scope.imports,
+      // A grouped module import is one statement edge here (`statementsAt`).
+      importsAt: (scope) => scopes.imports?.statementsAt(scope.id) ?? scope.imports,
       bindingsAt: (scope, spelling) => {
         const local = compatibleClassBindings(
           scope.bindings.get(spelling) ?? EMPTY_BINDINGS,
@@ -463,7 +467,7 @@ export function isNamespaceNameShadowed(
   if (hasExplicitNameClaim(claim, rootName)) {
     return !claim.imports.some(
       (edge) =>
-        edge.kind === 'namespace' && edge.targetFile !== null && edge.linkStatus !== 'unresolved',
+        edge.kind === 'namespace' && importEdgeNamesFiles(edge) && edge.linkStatus !== 'unresolved',
     );
   }
   let currentId: ScopeId | null = inScope;
@@ -1082,11 +1086,7 @@ export function findClassBindingInScope(
       // A selected namespace import licenses types only from its target files.
       // A non-namespace or unresolved owner still blocks the global name index.
       const targetFiles = new Set(
-        rootClaim.imports.flatMap((edge) =>
-          edge.kind === 'namespace' && edge.targetFile !== null && edge.linkStatus !== 'unresolved'
-            ? [edge.namespaceTargetFile ?? edge.targetFile]
-            : [],
-        ),
+        rootClaim.imports.flatMap((edge) => namespaceLicensedFiles(edge, scopes)),
       );
       const candidates = new Map<string, SymbolDefinition>();
       const memberName = receiverName.slice(rootName.length).replace(/^[.:]+/, '');
@@ -1999,10 +1999,15 @@ export function resolveSameNamespaceInheritanceBase(
  *
  * Exact imported file (`#include "user.h"`) and a finalize-resolved
  * `targetDefId` (named `use` / `pub use` followed to the def) are
- * precise. An import that *names* this class (`targetExportedName`)
- * is also precise — a barrel's `targetFile` is the re-exporting module,
- * not the defining file. A sibling-file import of a *different* name
- * is not: `use crate::a::bar` does not make `Foo` in `a/foo.rs` visible.
+ * precise, and a linked import grounds only the definition it links. An
+ * unlinked import that *names* this class (`targetExportedName`) is also
+ * precise — a barrel's `targetFile` is the re-exporting module, not the
+ * defining file — except a namespace import, whose exported name is the
+ * module's: it grounds only through the files it reaches or the definition
+ * it binds, so a class of an unrelated module that shares the module's name
+ * (or the name a linked import binds) is not grounded. A sibling-file
+ * import of a *different* name is not: `use crate::a::bar` does not make
+ * `Foo` in `a/foo.rs` visible.
  *
  * Directory-only matching is intentionally omitted. The same-directory
  * tier on `resolveAmbiguousInheritanceBaseViaImports` is for picking
@@ -2020,9 +2025,24 @@ export function isClassFileImportGrounded(
   if (callerFile !== undefined && classDef.filePath === callerFile) return true;
   if (callerModule === null) return false;
   if (scopes.imports.reaches(callerModule, classDef.filePath)) return true;
-  for (const edge of scopes.imports.edgesAt(callerModule) ?? []) {
-    if (edge.targetDefId !== undefined && edge.targetDefId === classDef.nodeId) return true;
+  const statements = scopes.imports.statementsAt(callerModule) ?? [];
+  // A statement linked through any of its files names that definition: it
+  // is evidence for it, and for no other class of the same name, also
+  // through the statement's other (unresolved) files.
+  const linked = new Set<string>();
+  for (const edge of statements) {
+    if (edge.targetDefId === undefined) continue;
+    if (edge.targetDefId === classDef.nodeId) return true;
+    linked.add(importStatementKey(edge));
+  }
+  for (const edge of statements) {
+    if (edge.targetDefId !== undefined || linked.has(importStatementKey(edge))) continue;
+    // A namespace import names a module, not a definition: a class named like
+    // the module is not evidence (a grouped statement binds no name at all).
+    // It grounds a class only through a file it reaches (above) or the
+    // definition it binds (`targetDefId`).
     if (
+      edge.kind !== 'namespace' &&
       edge.targetFile !== null &&
       importedName.length > 0 &&
       edge.targetExportedName === importedName
@@ -2030,6 +2050,24 @@ export function isClassFileImportGrounded(
       return true;
   }
   return false;
+}
+
+/** The files a selected namespace import licenses types from: the module
+ *  object it forwards, or the files it names; none for any other import. */
+function namespaceLicensedFiles(
+  edge: ImportEdge,
+  scopes: ScopeResolutionIndexes,
+): readonly string[] {
+  if (edge.kind !== 'namespace' || edge.linkStatus === 'unresolved') return [];
+  if (edge.targetFile !== null && edge.namespaceTargetFile !== undefined)
+    return [edge.namespaceTargetFile];
+  return importEdgeFiles(edge, scopes.imports);
+}
+
+/** One import statement: its local name at its position. The per-file edges
+ *  and groups of one statement share both. */
+function importStatementKey(edge: ImportEdge): string {
+  return `${edge.localName}\u0000${edge.atRange?.startLine ?? ''}:${edge.atRange?.startCol ?? ''}`;
 }
 
 /**
@@ -2579,7 +2617,8 @@ export function namespaceImportAllowsMember(
 ): boolean {
   const imports = lookupNameClaim(inScope, prefix, scopes, { position }).imports.filter(
     (edge) =>
-      edge.kind === 'namespace' && (targetFile === undefined || edge.targetFile === targetFile),
+      edge.kind === 'namespace' &&
+      (targetFile === undefined || importEdgeFiles(edge, scopes.imports).includes(targetFile)),
   );
   return (
     imports.length === 0 || imports.some((edge) => importNameFiltersAllow(edge.nameFilters, member))
