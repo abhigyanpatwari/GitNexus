@@ -442,6 +442,31 @@ describe('processBlade', () => {
     ]);
   });
 
+  it('links only the first existing candidate of a …First directive, as Laravel renders it', () => {
+    const home = 'resources/views/home.blade.php';
+    const paths = [
+      home,
+      'resources/views/custom/header.blade.php',
+      'resources/views/partials/header.blade.php',
+      'resources/views/layouts/app.blade.php',
+      'resources/views/layouts/fallback.blade.php',
+      'resources/views/partials/footer.blade.php',
+    ];
+    const content = `@extendsFirst(['layouts.app', 'layouts.fallback'])
+@includeFirst(['custom.header', 'partials.header'])
+@includeFirst(['custom.missing', 'partials.footer', 'partials.header'])
+@includeFirst([$theme, 'partials.header'])`;
+    expect(linksOf(paths, home, content)).toEqual([
+      // Both exist: only the first is rendered, never layouts.fallback.
+      'resources/views/custom/header.blade.php',
+      'resources/views/layouts/app.blade.php',
+      // custom.missing has no file, so partials.footer is the first that exists.
+      'resources/views/partials/footer.blade.php',
+      // A dynamic candidate is unknown here, so the first static one that exists.
+      'resources/views/partials/header.blade.php',
+    ]);
+  });
+
   it('links a template the compiler breaks exactly as it compiles', () => {
     // Compiled PHP fails php -l: the tag breaks `@include('a.outer', …)`, and
     // Blade resumes after the tag, so the quoted include there compiles.

@@ -243,16 +243,21 @@ function* leadWordEnds(s: string, p: number, lead: string): Generator<number> {
   if (!last) yield p;
 }
 
+/** End of the `"[^"]+"` or `'[^']+'` value at `v`, or -1 when no such quoted value starts there. */
+const quotedValueEnd = (s: string, v: number): number => {
+  const quote = s[v];
+  if (quote !== '"' && quote !== "'") return -1;
+  const close = s.indexOf(quote, v + 1);
+  return close > v + 1 ? close + 1 : -1;
+};
+
 /** Ends of the optional `\s+<prefix>("[^"]+"|'[^']+'|[^\s>]+)` of a slot at `p`. */
 function* slotNameEnds(s: string, p: number, prefix: string): Generator<number> {
   const k = skipSpaces(s, p);
   if (k > p && s.startsWith(prefix, k)) {
     const v = k + prefix.length;
-    const quote = s[v];
-    if (quote === '"' || quote === "'") {
-      const close = s.indexOf(quote, v + 1);
-      if (close > v + 1) yield close + 1;
-    }
+    const quoted = quotedValueEnd(s, v);
+    if (quoted !== -1) yield quoted;
     let u = v;
     while (u < s.length && !isSpace(s[u]) && s[u] !== '>') u++;
     for (let e = u; e > v; e--) yield e;
@@ -260,23 +265,31 @@ function* slotNameEnds(s: string, p: number, prefix: string): Generator<number> 
   yield p;
 }
 
+/**
+ * The ends `[a, b, c]` of a slot's inline name, `name=` and `:name=` parts, in
+ * the order PCRE backtracks through them.
+ */
+function* slotPartEnds(s: string, n: number): Generator<[number, number, number]> {
+  for (const a of leadWordEnds(s, n + 4, ':')) {
+    for (const b of slotNameEnds(s, a, 'name=')) {
+      for (const c of slotNameEnds(s, b, ':name=')) yield [a, b, c];
+    }
+  }
+}
+
 const slotTag = (s: string, i: number): TagMatch | null => {
   const n = tagNameStart(s, i);
   if (n === -1 || !s.startsWith('slot', n)) return null;
   const failed = new Set<number>();
-  for (const a of leadWordEnds(s, n + 4, ':')) {
-    for (const b of slotNameEnds(s, a, 'name=')) {
-      for (const c of slotNameEnds(s, b, ':name=')) {
-        const end = matchAttributes(s, c, true, openingEnd(s), failed);
-        if (end === -1) continue;
-        const slot = {
-          inline: s.slice(n + 5, a),
-          name: b > a ? s.slice(skipSpaces(s, a) + 'name='.length, b) : '',
-          bound: c > b ? s.slice(skipSpaces(s, b) + ':name='.length, c) : '',
-        };
-        return { end, name: 'slot', attributes: s.slice(c, end - 1), slot };
-      }
-    }
+  for (const [a, b, c] of slotPartEnds(s, n)) {
+    const end = matchAttributes(s, c, true, openingEnd(s), failed);
+    if (end === -1) continue;
+    const slot = {
+      inline: s.slice(n + 5, a),
+      name: b > a ? s.slice(skipSpaces(s, a) + 'name='.length, b) : '',
+      bound: c > b ? s.slice(skipSpaces(s, b) + ':name='.length, c) : '',
+    };
+    return { end, name: 'slot', attributes: s.slice(c, end - 1), slot };
   }
   return null;
 };
@@ -386,10 +399,8 @@ const addAttribute = (into: TagAttributes, rawName: string, rawValue: string | u
  * their whitespace is PCRE's `\s`. `into` adds to the attributes of the same
  * tag (Laravel's `array_merge`, and one `boundAttributes` per tag).
  */
-const parseAttributes = (
-  attributeString: string,
-  into: TagAttributes = { values: new Map(), bound: new Set() },
-): TagAttributes => {
+const parseAttributes = (attributeString: string, existing?: TagAttributes): TagAttributes => {
+  const into = existing ?? { values: new Map<string, string>(), bound: new Set<string>() };
   const shortSyntax = attributeString.replaceAll(/[ \t\n\r\f\v]:\$(\w+)/g, ' :$1="$$$1"');
   const grouped = bindConditionalGroups(
     bindConditionalGroups(bindAttributeBags(shortSyntax), 'class'),
@@ -402,8 +413,24 @@ const parseAttributes = (
   return into;
 };
 
-/** PHP's `is_numeric`, for the strings a tag attribute can hold. */
-const NUMERIC_RE = /^[ \t\n\r\v\f]*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?[ \t\n\r\v\f]*$/;
+/** The part of a PHP numeric string before its exponent: `1`, `1.`, `1.5` or `.5`, signed. */
+const MANTISSA_RE = /^[+-]?(?:\d+(?:\.\d*)?|\.\d+)$/;
+/** The part after the `e` or `E`. */
+const EXPONENT_RE = /^[+-]?\d+$/;
+
+/**
+ * PHP's `is_numeric`, for the strings a tag attribute can hold. The whitespace
+ * it allows around the number (space, `\t`, `\n`, `\r`, `\v`, `\f`) is PCRE's
+ * ASCII `\s`, so `trimSpaces` strips exactly that.
+ */
+const isNumeric = (value: string): boolean => {
+  const [mantissa, exponent, ...rest] = trimSpaces(value).split(/[eE]/);
+  return (
+    rest.length === 0 &&
+    MANTISSA_RE.test(mantissa) &&
+    (exponent === undefined || EXPONENT_RE.test(exponent))
+  );
+};
 
 /**
  * `attributesToString`: `'name' => value` pairs, a bound value that is not
@@ -413,8 +440,7 @@ const NUMERIC_RE = /^[ \t\n\r\v\f]*[+-]?(?:\d+(?:\.\d*)?|\.\d+)(?:[eE][+-]?\d+)?
 const attributesToString = ({ values, bound }: TagAttributes, escapeBound: boolean): string =>
   [...values]
     .map(([name, value]) => {
-      const sanitize =
-        escapeBound && bound.has(name) && value !== 'true' && !NUMERIC_RE.test(value);
+      const sanitize = escapeBound && bound.has(name) && value !== 'true' && !isNumeric(value);
       const shown = sanitize
         ? String.raw`\Illuminate\View\Compilers\BladeCompiler::sanitizeComponentAttribute(${value})`
         : value;
