@@ -68,6 +68,30 @@ import { LBUG_ID_PROBE_BATCH_SIZE, LBUG_QUERY_BATCH_SIZE } from '../../core/lbug
 import type { BM25SearchResult } from '../../core/search/bm25-index.js';
 import { chunk, mapConcurrent } from '../../lib/utils.js';
 import { pathSuffixOf } from './path-predicate.js';
+import {
+  MAX_OUTPUT_MATCHED_RANGES,
+  MAX_OUTPUT_SYMBOLS,
+  MAX_SYMBOL_QUERY_ROWS,
+  SYMBOLS_FOR_RANGES_SCHEMA_VERSION,
+  boundsPerFile,
+  buildSymbolsTruncation,
+  dedupeSymbolRows,
+  evaluateIndexProvenance,
+  groupBoundsByPath,
+  itemsOfFailedBatches,
+  markIndexedPathsFailed,
+  markRequestedPathsFailed,
+  matchRangesToSymbols,
+  parseSymbolsForRangesRequest,
+  resolveRequestedPaths,
+  type SymbolRow,
+} from './symbols-for-ranges.js';
+import {
+  IMPACT_FOR_SYMBOLS_SCHEMA_VERSION,
+  MAX_OUTPUT_PROCESSES,
+  groupProcessRows,
+  parseImpactForSymbolsRequest,
+} from './impact-for-symbols.js';
 import type {
   CallCompatibilityProvider,
   CallCompatibilityTarget,
@@ -784,6 +808,20 @@ function isBenignMissingTableError(err: unknown): boolean {
   );
 }
 
+/**
+ * A missing `Process` TABLE specifically: a repo analyzed without processes
+ * (LadybugDB: `Binder exception: Table Process does not exist.`). Narrower than
+ * `isBenignMissingTableError`, which also matches any other missing table or a
+ * missing column or property (for example `stepCount` on Process); those are
+ * real index problems, not "no processes".
+ */
+function isMissingProcessTableError(err: unknown): boolean {
+  let msg = '';
+  if (err instanceof Error) msg = err.message;
+  else if (typeof err === 'string') msg = err;
+  return /\bTable Process does not exist\b/i.test(msg);
+}
+
 const isReadOnlyDbError = (err: unknown): boolean => {
   // Walk the `cause` chain (bounded) so a wrapped read-only error (e.g. the
   // pool adapter's `{ cause }` wrapper) is still detected here — this is the
@@ -1448,6 +1486,7 @@ interface ProcessRow {
   nodeId: string;
   pid: string;
   label: string;
+  processLabel?: string | null;
   processType: string;
   stepCount: number;
   step: number;
@@ -3403,6 +3442,10 @@ export class LocalBackend {
         );
       case 'detect_changes':
         return this.detectChanges(repo, p);
+      case 'symbols_for_ranges':
+        return this.symbolsForRanges(repo, p);
+      case 'impact_for_symbols':
+        return this.impactForSymbols(repo, p);
       case 'check':
         return this.check(repo, p);
       case 'rename':
@@ -7103,6 +7146,349 @@ export class LocalBackend {
   }
 
   /**
+   * `symbols-for-ranges` (#1901): map caller-supplied line ranges to the
+   * indexed symbols they overlap. The contract, line-base conversion and
+   * matching rules live in `symbols-for-ranges.ts`; this method does the two
+   * graph reads.
+   *
+   * Paths resolve against `File` nodes first, NOT against the symbol rows the
+   * overlap query returns: those rows cannot tell a file the index never saw
+   * from a range that misses every symbol, and they hide an ambiguous suffix
+   * when only one of the matching files has a symbol in range.
+   *
+   * A failed read sets `partial: true` instead of returning an empty result
+   * that a caller would take for "nothing touched", and the ranges whose file
+   * sat in a failed batch come back as `lookup-failed`.
+   */
+  /**
+   * Read overlapping symbol rows for `bounds` in batches, with an unordered
+   * `LIMIT` of `MAX_SYMBOL_QUERY_ROWS + 1` so a single broad range never
+   * materialises an unbounded row set in LadybugDB. When a multi-file batch
+   * hits the limit, its files are re-queried individually so one huge file
+   * does not drop sibling files in the same batch; any file that still exceeds
+   * the limit is reported in `cappedPaths` (fail-closed) rather than returning
+   * an incomplete, unordered subset.
+   */
+  private async querySymbolBounds(
+    repo: RepoHandle,
+    bounds: { path: string; lo: number; hi: number }[],
+  ): Promise<{ rows: SymbolRow[]; failedPaths: string[]; cappedPaths: string[] }> {
+    // `n.filePath IN $paths` is the batch-wide prefilter `detectChanges`
+    // documents: redundant with `= b.path`, but it keeps the engine from
+    // materialising the whole node table under the UNWIND cross product.
+    // determinism: probe — overflow rows (> MAX_SYMBOL_QUERY_ROWS) are discarded and retried per file or marked lookup-failed; when the limit does not bind, every matching row is returned
+    const query = `UNWIND $bounds AS b
+      MATCH (n) WHERE n.filePath IN $paths
+        AND n.filePath = b.path
+        AND NOT n.id STARTS WITH 'BasicBlock:'
+        AND n.startLine IS NOT NULL AND n.endLine IS NOT NULL
+        AND n.startLine <= b.hi AND n.endLine >= b.lo
+      RETURN n.id AS id, n.name AS name, labels(n) AS type,
+             n.filePath AS filePath, n.startLine AS startLine, n.endLine AS endLine
+      LIMIT ${MAX_SYMBOL_QUERY_ROWS + 1}`;
+    const runBatch = (batch: { path: string; lo: number; hi: number }[]) =>
+      executeParameterized(repo.lbugPath, query, {
+        bounds: batch,
+        paths: [...new Set(batch.map((b) => b.path))],
+      });
+    const onError = (error: unknown) => logQueryError('symbols-for-ranges:symbols', error);
+
+    const boundBatches = chunk(bounds, LBUG_QUERY_BATCH_SIZE);
+    const batchResults = await mapConcurrent(boundBatches, runBatch, { onError });
+
+    const rows: SymbolRow[] = [];
+    const failedPaths: string[] = [];
+    const cappedPaths: string[] = [];
+    const retryByFile: { path: string; lo: number; hi: number }[][] = [];
+
+    for (let i = 0; i < boundBatches.length; i++) {
+      const batch = boundBatches[i];
+      const result = batchResults[i];
+      if (result === undefined) {
+        failedPaths.push(...batch.map((b) => b.path));
+        continue;
+      }
+      const batchRows = result as SymbolRow[];
+      if (batchRows.length <= MAX_SYMBOL_QUERY_ROWS) {
+        rows.push(...batchRows);
+        continue;
+      }
+      const byPath = groupBoundsByPath(batch);
+      if (byPath.length === 1) cappedPaths.push(byPath[0][0].path);
+      else retryByFile.push(...byPath);
+    }
+
+    if (retryByFile.length > 0) {
+      await this.retryOverflowedSymbolFiles(
+        retryByFile,
+        runBatch,
+        onError,
+        rows,
+        failedPaths,
+        cappedPaths,
+      );
+    }
+    return { rows, failedPaths, cappedPaths };
+  }
+
+  private async retryOverflowedSymbolFiles(
+    fileBatches: { path: string; lo: number; hi: number }[][],
+    runBatch: (batch: { path: string; lo: number; hi: number }[]) => Promise<unknown[]>,
+    onError: (error: unknown) => void,
+    rows: SymbolRow[],
+    failedPaths: string[],
+    cappedPaths: string[],
+  ): Promise<void> {
+    const results = await mapConcurrent(fileBatches, runBatch, { onError });
+    for (let i = 0; i < fileBatches.length; i++) {
+      const filePath = fileBatches[i][0].path;
+      const result = results[i];
+      if (result === undefined) failedPaths.push(filePath);
+      else if ((result as SymbolRow[]).length > MAX_SYMBOL_QUERY_ROWS) cappedPaths.push(filePath);
+      else rows.push(...(result as SymbolRow[]));
+    }
+  }
+
+  private async symbolsForRanges(
+    repo: RepoHandle,
+    params: { ranges?: unknown; side?: unknown },
+  ): Promise<Record<string, unknown>> {
+    const parsed = parseSymbolsForRangesRequest(params.ranges, params.side);
+    if ('error' in parsed) return parsed;
+    await this.ensureInitialized(repo);
+
+    let partial = false;
+    const meta = await this.readToolMetadata(repo);
+    const provenance = evaluateIndexProvenance(
+      parsed.expectedCommit,
+      repo.lastCommit,
+      meta?.indexCoverage?.dirtyPaths,
+    );
+    const warnings: { code: string; message: string; [key: string]: unknown }[] = [
+      ...provenance.warnings,
+    ];
+
+    const requestedPaths = [...new Set(parsed.ranges.map((r) => r.filePath))];
+    const pathBatches = chunk(requestedPaths, LBUG_QUERY_BATCH_SIZE);
+    const fileBatches = await mapConcurrent(
+      pathBatches,
+      (paths) =>
+        executeParameterized(
+          repo.lbugPath,
+          `MATCH (f:File)
+           WHERE f.filePath IN $paths OR ANY(s IN $suffixes WHERE f.filePath ENDS WITH s)
+           RETURN DISTINCT f.filePath AS filePath`,
+          { paths, suffixes: paths.map(pathSuffixOf) },
+        ),
+      { onError: (error) => logQueryError('symbols-for-ranges:files', error) },
+    );
+    if (fileBatches.includes(undefined)) partial = true;
+    const resolutions = resolveRequestedPaths(
+      requestedPaths,
+      fileBatches.flatMap((rows) => (rows ?? []).map((row: { filePath: string }) => row.filePath)),
+    );
+    // A failed batch's paths have unknown candidates: no answer, not `file-not-indexed`.
+    markRequestedPathsFailed(resolutions, itemsOfFailedBatches(pathBatches, fileBatches));
+
+    const bounds = boundsPerFile(parsed.ranges, resolutions);
+    const {
+      rows: rawSymbolRows,
+      failedPaths,
+      cappedPaths,
+    } = await this.querySymbolBounds(repo, bounds);
+    if (failedPaths.length > 0 || cappedPaths.length > 0) partial = true;
+    // Their rows are missing or capped, so those files' ranges have no answer, not `no-symbol-in-range`.
+    markIndexedPathsFailed(resolutions, [...failedPaths, ...cappedPaths]);
+    if (cappedPaths.length > 0) {
+      const cappedCount = new Set(cappedPaths).size;
+      warnings.push({
+        code: 'symbol-query-row-limit',
+        message: `Symbol lookup exceeded the ${MAX_SYMBOL_QUERY_ROWS}-row query limit for ${cappedCount} file(s); narrow the line ranges for those files.`,
+        limit: MAX_SYMBOL_QUERY_ROWS,
+        fileCount: cappedCount,
+      });
+    }
+
+    // A row without a usable id cannot be named to any later graph lookup
+    // (#3931). Skip it, and say so: the range it sat in may now look empty.
+    const rows: SymbolRow[] = [];
+    let unusable = 0;
+    // A file's bounds can return one symbol several times, so drop repeats first.
+    const symbolRows = dedupeSymbolRows(rawSymbolRows);
+    for (const row of symbolRows) {
+      if (hasSymbolIdentity(row.id)) rows.push(row);
+      else unusable++;
+    }
+    if (unusable > 0) {
+      partial = true;
+      logQueryError('symbols-for-ranges:symbol-identity', new SymbolIdentityError());
+      warnings.push({
+        code: 'unusable-symbol-id',
+        message: 'Symbols without a usable id were skipped. Re-run analyze to rebuild the index.',
+        count: unusable,
+      });
+    }
+
+    const matched = matchRangesToSymbols(
+      parsed.ranges,
+      resolutions,
+      rows,
+      MAX_OUTPUT_MATCHED_RANGES,
+    );
+    const returnedSymbols = matched.symbols.slice(0, MAX_OUTPUT_SYMBOLS);
+    const unmatchedRanges = [...parsed.unmatched, ...matched.unmatched].sort(
+      (a, b) => a.index - b.index,
+    );
+    return {
+      schemaVersion: SYMBOLS_FOR_RANGES_SCHEMA_VERSION,
+      repo: repo.name,
+      indexedCommit: repo.lastCommit ?? null,
+      indexedWorkingTree: provenance.indexedWorkingTree,
+      side: parsed.side,
+      symbols: returnedSymbols,
+      unmatchedRanges,
+      warnings,
+      truncation: buildSymbolsTruncation(
+        returnedSymbols,
+        matched.symbols.length,
+        matched.totalMatchedRanges,
+        MAX_OUTPUT_MATCHED_RANGES,
+      ),
+      ...(partial && { partial: true }),
+    };
+  }
+
+  /**
+   * `STEP_IN_PROCESS` membership rows for a list of node ids, shared by
+   * `detectChanges` and `impactForSymbols`.
+   *
+   * Chunked, like every other caller-sized id list: this one is bound (not
+   * spliced), but a bound list is still materialised per query — a repo-wide
+   * diff measured 1,238 MB at 100k ids and 4,002 MB at 500k (#2915). Callers
+   * merge rows by process id, so a process reached from two chunks simply
+   * accumulates its steps.
+   * `LBUG_ID_PROBE_BATCH_SIZE`, not the hunk query's size: this is a pure
+   * `id IN $ids` probe with no scan to amortise, so it wants a batch an
+   * order of magnitude larger — 20k ids measured 617ms at 100 against 266ms
+   * at 1,000. The contrast is documented on both constants.
+   *
+   * `failed` is true when any chunk failed (its rows are missing). `onlyMissingTable`
+   * is true when every failure was a missing `Process` table, a repo analyzed
+   * without processes; any other failure is a real error.
+   */
+  private async processMembershipRows(
+    repo: RepoHandle,
+    ids: string[],
+    logContext: string,
+  ): Promise<{ rows: ProcessRow[]; failed: boolean; onlyMissingTable: boolean }> {
+    const processQuery = `
+          MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
+          WHERE n.id IN $ids
+          RETURN n.id AS nodeId, p.id AS pid, p.heuristicLabel AS label,
+                 p.label AS processLabel, p.processType AS processType,
+                 p.stepCount AS stepCount, r.step AS step
+        `;
+    let onlyMissingTable = true;
+    const batches = await mapConcurrent(
+      chunk(ids, LBUG_ID_PROBE_BATCH_SIZE),
+      (batch) => executeParameterized(repo.lbugPath, processQuery, { ids: batch }),
+      {
+        onError: (error) => {
+          if (!isMissingProcessTableError(error)) onlyMissingTable = false;
+          logQueryError(logContext, error);
+        },
+      },
+    );
+    const failed = batches.includes(undefined);
+    return {
+      rows: batches.flatMap((batch) => (batch ?? []) as ProcessRow[]),
+      failed,
+      onlyMissingTable: failed && onlyMissingTable,
+    };
+  }
+
+  /**
+   * `impact-for-symbols` (#1901): the processes a caller-supplied list of
+   * symbol ids take part in (`direct` mode). The contract and ordering live in
+   * `impact-for-symbols.ts`; this method does the graph reads.
+   *
+   * An id that is no node in the index is reported as unknown, never as "no
+   * impact". A failed read sets `partial: true`; a repo without a Process table
+   * is a normal configuration and only adds a warning.
+   */
+  private async impactForSymbols(
+    repo: RepoHandle,
+    params: { symbolIds?: unknown; mode?: unknown; expectedCommit?: unknown },
+  ): Promise<Record<string, unknown>> {
+    const parsed = parseImpactForSymbolsRequest(params);
+    if ('error' in parsed) return { error: parsed.error };
+    await this.ensureInitialized(repo);
+
+    let partial = false;
+    const meta = await this.readToolMetadata(repo);
+    const provenance = evaluateIndexProvenance(
+      parsed.expectedCommit,
+      repo.lastCommit,
+      meta?.indexCoverage?.dirtyPaths,
+    );
+    const warnings: { code: string; message: string; [key: string]: unknown }[] = [
+      ...provenance.warnings,
+    ];
+
+    const idChunks = chunk(parsed.symbolIds, LBUG_ID_PROBE_BATCH_SIZE);
+    const probeBatches = await mapConcurrent(
+      idChunks,
+      (ids) =>
+        executeParameterized(
+          repo.lbugPath,
+          'MATCH (n) WHERE n.id IN $ids RETURN n.id AS id, n.name AS name',
+          { ids },
+        ),
+      { onError: (error) => logQueryError('impact-for-symbols:probe', error) },
+    );
+    if (probeBatches.includes(undefined)) partial = true;
+    const nameById = new Map<string, string | null>();
+    for (const row of probeBatches.flatMap(
+      (b) => (b ?? []) as { id: string; name: string | null }[],
+    )) {
+      nameById.set(row.id, row.name ?? null);
+    }
+    // Ids of a failed probe chunk are neither known nor unknown: `partial` says so.
+    const unknownSymbolIds = parsed.symbolIds.filter(
+      (id, i) => probeBatches[Math.floor(i / LBUG_ID_PROBE_BATCH_SIZE)] && !nameById.has(id),
+    );
+
+    const membership = await this.processMembershipRows(
+      repo,
+      [...nameById.keys()],
+      'impact-for-symbols:process-lookup',
+    );
+    if (membership.onlyMissingTable) {
+      warnings.push({
+        code: 'processes-not-indexed',
+        message: 'The index has no processes, so no process membership could be reported.',
+      });
+    } else if (membership.failed) {
+      partial = true;
+    }
+
+    const { processes, total } = groupProcessRows(membership.rows, nameById, MAX_OUTPUT_PROCESSES);
+    return {
+      schemaVersion: IMPACT_FOR_SYMBOLS_SCHEMA_VERSION,
+      repo: repo.name,
+      indexedCommit: repo.lastCommit ?? null,
+      indexedWorkingTree: provenance.indexedWorkingTree,
+      mode: parsed.mode,
+      processes,
+      unknownSymbolIds,
+      warnings,
+      truncation:
+        total > MAX_OUTPUT_PROCESSES ? { processes: { returned: processes.length, total } } : null,
+      ...(partial && { partial: true }),
+    };
+  }
+
+  /**
    * Detect changes — git-diff based impact analysis.
    * Maps changed lines to indexed symbols, then finds affected processes.
    */
@@ -7517,53 +7903,36 @@ export class LocalBackend {
     // Find affected processes -- batched queries instead of N+1
     const affectedProcesses = new Map<string, any>();
     if (changedSymbols.size > 0) {
-      const processQuery = `
-          MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
-          WHERE n.id IN $ids
-          RETURN n.id AS nodeId, p.id AS pid, p.heuristicLabel AS label,
-                 p.processType AS processType, p.stepCount AS stepCount, r.step AS step
-        `;
-      // Chunked, like every other caller-sized id list: this one is bound (not
-      // spliced), but a bound list is still materialised per query — a repo-wide
-      // diff measured 1,238 MB at 100k ids and 4,002 MB at 500k (#2915). The
-      // merge below is a Map upsert keyed by process id, so a process reached
-      // from two chunks simply accumulates its steps.
-      // `LBUG_ID_PROBE_BATCH_SIZE`, not the hunk query's size: this is a pure
-      // `id IN $ids` probe with no scan to amortise, so it wants a batch an
-      // order of magnitude larger — 20k ids measured 617ms at 100 against 266ms
-      // at 1,000. The contrast is documented on both constants.
-      const processBatches = await mapConcurrent(
-        chunk(Array.from(changedSymbols.keys()), LBUG_ID_PROBE_BATCH_SIZE),
-        (ids) => executeParameterized(repo.lbugPath, processQuery, { ids }),
-        { onError: (error) => logQueryError('detect-changes:process-lookup', error) },
+      const membership = await this.processMembershipRows(
+        repo,
+        Array.from(changedSymbols.keys()),
+        'detect-changes:process-lookup',
       );
       // Same reasoning as the symbol query above: a failed chunk drops processes
       // from the result, so it is `partial` — not the clean "nothing to worry
       // about" it would otherwise look like.
-      if (processBatches.includes(undefined)) queryDegraded = true;
+      if (membership.failed) queryDegraded = true;
       // Read by alias only. The rows are `getAll()` records (`pool-adapter.ts`),
       // so the `proc.label || proc[2]` positional fallbacks this loop used to
       // carry could never fire — and where a column IS legitimately falsy they
       // turned it into `undefined`: an empty heuristicLabel or a step numbered
       // 0 lost its own value. Same reason `graph-queries.ts` moved these
       // defaults from `||` to `??`; here there is nothing left to default to.
-      for (const procs of processBatches) {
-        for (const proc of (procs ?? []) as ProcessRow[]) {
-          const pid = proc.pid;
-          if (!affectedProcesses.has(pid)) {
-            affectedProcesses.set(pid, {
-              id: pid,
-              name: proc.label,
-              process_type: proc.processType,
-              step_count: proc.stepCount,
-              changed_steps: [],
-            });
-          }
-          affectedProcesses.get(pid)!.changed_steps.push({
-            symbol: changedSymbols.get(proc.nodeId)?.name ?? proc.nodeId,
-            step: proc.step,
+      for (const proc of membership.rows) {
+        const pid = proc.pid;
+        if (!affectedProcesses.has(pid)) {
+          affectedProcesses.set(pid, {
+            id: pid,
+            name: proc.label,
+            process_type: proc.processType,
+            step_count: proc.stepCount,
+            changed_steps: [],
           });
         }
+        affectedProcesses.get(pid)!.changed_steps.push({
+          symbol: changedSymbols.get(proc.nodeId)?.name ?? proc.nodeId,
+          step: proc.step,
+        });
       }
     }
 
