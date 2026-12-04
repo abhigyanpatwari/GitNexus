@@ -163,7 +163,7 @@ function recordHeritageRelationship(rel, graphIdToCanonical, out) {
 
 const RELATIONSHIP_RECORDERS = {
   CALLS(rel, graphIdToCanonical, _fileIdToRel, _propertyKeyByGraphId, out) {
-    if (rel.reason === 'interface-dispatch') return;
+    if (rel.reason === 'interface-dispatch' || rel.reason === 'interface-dispatch-self') return;
     const pair = resolvePair(graphIdToCanonical, rel.sourceId, rel.targetId);
     if (pair) out.callEdges.push({ from: pair[0], to: pair[1] });
   },

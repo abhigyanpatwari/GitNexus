@@ -123,3 +123,14 @@ node tools/compiler-conformance/compare.mjs compiler.json analyzer.json
 After `npm run build`, run `node tools/compiler-conformance/go/check.mjs` (or `npm run test:conformance:go`) from `gitnexus/` with Go 1.23+ on `PATH` (or `GO=/path/to/go`). It runs the oracle unit and negative controls (`controls.test.mjs`), then compares every `go-*` project under `test/fixtures/compiler-conformance/` and `test/fixtures/lang-resolution/`. Pass one or more project directories to compare only those fixtures.
 
 See [the Go conformance guide](go/README.md) for report fields, offline stdlib loading, diagnostics pinning (`go/diagnostics.json`), and site overrides (`go/projects.json`).
+
+## Coverage credit and adding a provider
+
+On pull requests, each `compiler-conformance` run records which `src/**/*.ts` lines and branches it executed, and the changed-code coverage gate counts them with the Vitest results. A run writes two files to its `<id>-conformance-coverage` artifact. `lcov.info` is appended to the CLI LCOV that SonarCloud reads. `source-coverage.json` comes from `report-source-coverage.mjs`, which maps the run's V8 counters through the `dist` source maps with the mapper Vitest uses. `.github/scripts/conformance-coverage-evidence.cjs` ORs the lines and uniquely matched branch outcomes of every report into the Vitest baseline. Gate runs with no report, or with a listed report that is missing, fail.
+
+To add a provider, change these places. `gitnexus/test/unit/conformance-providers.test.ts` fails with a message naming any that is missing.
+
+1. `.github/scripts/conformance-providers.cjs`: add `{ id, label }`, where `id` is the provider's directory name under `src/core/ingestion/languages/`. `ci-plan.cjs` derives the `tests / <label> compiler conformance` check name and the test-path pattern from it.
+2. `gitnexus/package.json`: add the script `test:conformance:<id>`.
+3. `.github/workflows/ci-tests.yml`, job `compiler-conformance`: add `{ provider: <id>, label: <label> }` to the matrix.
+4. `.github/workflows/ci-tests.yml`, job `coverage-merge`: add a `Download <label> conformance coverage` step with an `id` (name `<id>-conformance-coverage`, path `${{ runner.temp }}/<id>-conformance-coverage`), add that step's outcome to the condition of `Add compiler conformance to the CLI LCOV report`, and add `<id>` to the `CONFORMANCE_PROVIDERS` value.
