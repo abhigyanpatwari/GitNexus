@@ -54,7 +54,8 @@ import { parseJavaConstOperands } from './java-const-resolver.js';
  * an array-form class prefix can't be resolved to a single string, so every
  * method route under that class is suppressed rather than emitted with a
  * dropped prefix (a wrong route). Full class-array cross-product support is left
- * to a follow-up (#2280); the group layer already emits it for literal arrays.
+ * to a follow-up (#2280); the group layer already emits it for the literal
+ * elements.
  *
  * The class-level `@value_expr` branches exist for the same reason: a
  * CONSTANT-valued class prefix (`@RequestMapping(ApiPaths.BASE)`, or an array

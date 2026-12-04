@@ -550,7 +550,10 @@ interface RouteAnnotationScan {
    * `extractSpringRoutes` applies the identical rule to classes — R4 parity — and
    * never emits interface routes directly. `collectSpringTypes` still checks
    * classes only, so an interface's unknown prefix is not yet seen by the
-   * inheritance view.
+   * inheritance view. An array-form `@RequestMapping` lands here only when none
+   * of its elements is a literal: a mixed array keeps its literal elements in
+   * `prefixByTypeId`, because Spring serves those paths, and only the constant's
+   * half is missing.
    */
   typesWithUnfoldablePrefix: Set<number>;
   /** Resolved Spring shortcut/`@RequestMapping` routes — paths × verbs yield one entry each. */
@@ -590,6 +593,10 @@ function scanRouteAnnotations(tree: Parser.Tree): RouteAnnotationScan {
   // Interface `@RequestMapping` prefixes rank below `@FeignClient(path)`;
   // collect them and apply only after the FeignClient pass below.
   const interfaceRequestMappingPrefixes: Array<{ id: number; prefix: string }> = [];
+  // Types whose array-form `@RequestMapping` holds a non-literal element. Such
+  // a prefix is unknown only when no element is a literal; resolved after the
+  // loop, once every literal element has been seen.
+  const typesWithNonLiteralArrayElement = new Set<number>();
   // `pushPrefix` (the de-duping accumulator) is shared from
   // spring-consumer-shared.ts so Java and Kotlin build prefix maps identically.
 
@@ -694,7 +701,11 @@ function scanRouteAnnotations(tree: Parser.Tree): RouteAnnotationScan {
       if (!isRouteMemberKey(keyNode)) continue;
       if (!valueNode) {
         // Constant-valued class prefix — see `typesWithUnfoldablePrefix`.
-        typesWithUnfoldablePrefix.add(node.id);
+        if (valueExprNode?.parent?.type === 'element_value_array_initializer') {
+          typesWithNonLiteralArrayElement.add(node.id);
+        } else {
+          typesWithUnfoldablePrefix.add(node.id);
+        }
         continue;
       }
       const prefix = unquoteLiteral(valueNode.text);
@@ -721,6 +732,13 @@ function scanRouteAnnotations(tree: Parser.Tree): RouteAnnotationScan {
       const prefix = valueNode ? unquoteLiteral(valueNode.text) : null;
       if (prefix !== null) pushPrefix(httpExchangePrefixByTypeId, node.id, prefix);
     }
+  }
+
+  // A mixed array (`{"/a", ApiPaths.V2}`) keeps its literal arm: Spring serves
+  // every method under `/a`, so only the constant's half is missing, the safe
+  // direction. With no literal element at all there is no known prefix.
+  for (const id of typesWithNonLiteralArrayElement) {
+    if (!prefixByTypeId.has(id)) typesWithUnfoldablePrefix.add(id);
   }
 
   const classHttpMethodsByTypeId = new Map<number, readonly string[]>();
@@ -879,9 +897,10 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
   // ingestion does NOT emit a Route node for any method route nested under a
   // class-level array-form `@RequestMapping`, array-form or scalar (ingestion
   // suppresses it rather than drop the prefix; array methods under no prefix or
-  // a scalar prefix ARE now emitted — see #2280). Interface-inherited Spring routes ARE now emitted by
-  // ingestion (#2288), and same-URL multi-verb routes are now per-`(method,url)`
-  // Route nodes (#2289), so they are no longer coverage gaps. Declaring
+  // a scalar prefix ARE now emitted — see #2280), while this scan emits the
+  // literal elements' cross-product. Interface-inherited Spring routes ARE now
+  // emitted by ingestion (#2288), and same-URL multi-verb routes are now
+  // per-`(method,url)` Route nodes (#2289), so they are no longer coverage gaps. Declaring
   // 'complete' here would let the parse-skip drop the remaining group-only
   // providers (the array-prefix gap above). Java flips to 'complete' only once
   // ingestion provider extraction matches this scan — class-level array-form

@@ -16,6 +16,12 @@
  *   • without a repo context the group side emits nothing (the documented skip
  *     floor, and the branch that makes the 1-arg guards blind);
  *   • an empty-valued constant behaves as the literal `""` on each side;
+ *   • a Feign interface whose prefix is a constant (`@RequestMapping` or
+ *     `@FeignClient(path)`) publishes no consumer;
+ *   • under an array-form class prefix ingestion emits nothing; the group side
+ *     emits the cross-product of the LITERAL elements, and nothing only when
+ *     no element is a literal (a mixed array keeps its literal arm, as `main`
+ *     does);
  *   • literal routes are untouched.
  */
 
@@ -434,6 +440,18 @@ describe('a Feign interface prefix that cannot be folded suppresses its consumer
     assert.deepEqual(await groupConsumers(files), []);
   });
 
+  it('emits no consumer when a constant @FeignClient(path) overrides a literal @RequestMapping', async () => {
+    // `@FeignClient(path)` wins over `@RequestMapping`, so the literal is not
+    // the prefix Feign uses: the real one is the unknown constant.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CLIENT]: feignClient(
+        '@FeignClient(name = "books", path = ApiPaths.V1)\n@RequestMapping("/lit")',
+      ),
+    };
+    assert.deepEqual(await groupConsumers(files), []);
+  });
+
   it('keeps every consumer under a literal prefix, the constant spelling included', async () => {
     // The control: a literal interface prefix stays foldable, and the
     // empty-valued constant behaves as the literal `""` under it.
@@ -447,6 +465,23 @@ describe('a Feign interface prefix that cannot be folded suppresses its consumer
       'PATCH /lit/items',
       'POST /lit/',
       'PUT /lit/',
+    ]);
+  });
+
+  it('keeps the literal arm of a mixed literal-and-constant array prefix', async () => {
+    // Spring serves the methods under `/a` as well as under the constant's
+    // value, so the `/a` consumers are real; only the constant half is
+    // unknown. `main` publishes the `/a` arm, and so must this.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CLIENT]: feignClient('@FeignClient(name = "books")\n@RequestMapping({"/a", ApiPaths.V2})'),
+    };
+    assert.deepEqual(await groupConsumers(files), [
+      'DELETE /a/x',
+      'GET /a/',
+      'PATCH /a/items',
+      'POST /a/',
+      'PUT /a/',
     ]);
   });
 });
@@ -469,9 +504,10 @@ public class BooksController {
 
 describe('an array-form class prefix is not a known single prefix', () => {
   // `@RequestMapping({...})` registers every method under each element. The
-  // group side can emit that cross-product only when every element is a
-  // literal. Ingestion has no cross-product at all, so it must not emit the
-  // methods unprefixed, whatever the method path shape.
+  // group side emits that cross-product for the literal elements; a constant
+  // element is unknown, so its half is missing, and with no literal element
+  // at all nothing is emitted. Ingestion has no cross-product at all, so it
+  // must not emit the methods unprefixed, whatever the method path shape.
 
   it('suppresses every route under an array of constants on both sides', async () => {
     const files = {
@@ -482,12 +518,20 @@ describe('an array-form class prefix is not a known single prefix', () => {
     assert.deepEqual(ingestionRoutes(files), []);
   });
 
-  it('suppresses every route under a mixed literal-and-constant array on both sides', async () => {
+  it('keeps the group literal arm of a mixed literal-and-constant array; ingestion emits nothing', async () => {
+    // Spring serves every method under `/a`, so the group side keeps that arm,
+    // as `main` does; only the constant's half stays missing.
     const files = {
       [CONSTS]: SHAPES_CONSTS,
       [CTL]: shapesController('@RequestMapping({"/a", ApiPaths.V2})'),
     };
-    assert.deepEqual(await groupProviders(files), []);
+    assert.deepEqual(await groupProviders(files), [
+      'DELETE /a/x',
+      'GET /a/',
+      'PATCH /a/items',
+      'POST /a/',
+      'PUT /a/',
+    ]);
     assert.deepEqual(ingestionRoutes(files), []);
   });
 
