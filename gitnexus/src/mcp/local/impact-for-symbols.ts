@@ -47,6 +47,7 @@ export interface ProcessMembershipRow {
   nodeId: string;
   pid: string;
   label: string;
+  processLabel?: string | null;
   processType: string;
   stepCount: number;
   step: number;
@@ -133,7 +134,7 @@ export function groupProcessRows(
     if (!process) {
       process = {
         id: row.pid,
-        name: row.label,
+        name: row.label || row.processLabel || '',
         processType: row.processType,
         stepCount: row.stepCount,
         changedSteps: [],

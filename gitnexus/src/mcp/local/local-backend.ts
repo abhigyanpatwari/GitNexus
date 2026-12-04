@@ -1435,6 +1435,7 @@ interface ProcessRow {
   nodeId: string;
   pid: string;
   label: string;
+  processLabel?: string | null;
   processType: string;
   stepCount: number;
   step: number;
@@ -7173,7 +7174,8 @@ export class LocalBackend {
           MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
           WHERE n.id IN $ids
           RETURN n.id AS nodeId, p.id AS pid, p.heuristicLabel AS label,
-                 p.processType AS processType, p.stepCount AS stepCount, r.step AS step
+                 p.label AS processLabel, p.processType AS processType,
+                 p.stepCount AS stepCount, r.step AS step
         `;
     let onlyMissingTable = true;
     const batches = await mapConcurrent(

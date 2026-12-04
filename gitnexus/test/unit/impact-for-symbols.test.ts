@@ -137,6 +137,20 @@ describe('groupProcessRows', () => {
     expect(processes[0].changedSteps.map((s) => s.step)).toEqual([1, 2]);
   });
 
+  it('falls back to processLabel when heuristicLabel is empty', () => {
+    const { processes } = groupProcessRows(
+      [
+        { ...row('p1', 'n1', 1), label: '', processLabel: 'Fallback P1' },
+        { ...row('p2', 'n1', 1), label: '', processLabel: '' },
+      ],
+      names,
+    );
+    expect(processes.map((p) => [p.id, p.name])).toEqual([
+      ['p1', 'Fallback P1'],
+      ['p2', ''],
+    ]);
+  });
+
   it('cuts the listing at the cap but keeps the total', () => {
     const rows = ['p3', 'p1', 'p2', 'p4'].map((pid) => row(pid, 'n1', 1));
     const { processes, total } = groupProcessRows(rows, names, 2);

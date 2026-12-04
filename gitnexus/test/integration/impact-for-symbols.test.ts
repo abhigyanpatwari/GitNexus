@@ -26,11 +26,14 @@ const SEED = [
   `CREATE (f:Function {id: 'Function:a.ts:a', name: 'a', filePath: 'a.ts', startLine: 0, endLine: 3, isExported: true})`,
   `CREATE (f:Function {id: 'Function:b.ts:b', name: 'b', filePath: 'b.ts', startLine: 0, endLine: 3, isExported: true})`,
   `CREATE (f:Function {id: 'Function:c.ts:c', name: 'c', filePath: 'c.ts', startLine: 0, endLine: 3, isExported: true})`,
+  `CREATE (f:Function {id: 'Function:d.ts:d', name: 'd', filePath: 'd.ts', startLine: 0, endLine: 3, isExported: true})`,
   `CREATE (p:Process {id: 'proc-2', label: 'L2', heuristicLabel: 'Second Flow', processType: 'cross_community', stepCount: 2, communities: []})`,
   `CREATE (p:Process {id: 'proc-1', label: 'L1', heuristicLabel: 'First Flow', processType: 'intra_community', stepCount: 3, communities: []})`,
+  `CREATE (p:Process {id: 'proc-3', label: 'Fallback L3', heuristicLabel: '', processType: 'intra_community', stepCount: 1, communities: []})`,
   step('Function:b.ts:b', 'proc-2', 2),
   step('Function:a.ts:a', 'proc-2', 1),
   step('Function:a.ts:a', 'proc-1', 3),
+  step('Function:d.ts:d', 'proc-3', 1),
 ];
 
 type Result = {
@@ -114,6 +117,22 @@ withTestLbugDB(
       ]);
       expect(typeof result.processes[0].stepCount).toBe('number');
       expect(typeof result.processes[0].changedSteps[0].step).toBe('number');
+    });
+
+    it('falls back to the process label when heuristicLabel is empty', async () => {
+      const result = (await backend().callTool('impact_for_symbols', {
+        symbolIds: ['Function:d.ts:d'],
+      })) as Result;
+      expect(result.error).toBeUndefined();
+      expect(result.processes).toEqual([
+        {
+          id: 'proc-3',
+          name: 'Fallback L3',
+          processType: 'intra_community',
+          stepCount: 1,
+          changedSteps: [{ symbolId: 'Function:d.ts:d', symbolName: 'd', step: 1 }],
+        },
+      ]);
     });
 
     it('warns on a commit mismatch', async () => {
