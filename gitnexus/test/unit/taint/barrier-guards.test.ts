@@ -726,6 +726,44 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     expect(flows.kills).toHaveLength(0);
   });
 
+  it('still sees an earlier same-callee call in an unreadable sink block (#4424)', () => {
+    // exclude only the last rough `exec(` — a prior exec(req) still mutates.
+    const { flows } = analyze(`
+      function f(req: any, a: number, b: number) {
+        if (!isValidHostName(req.body)) return;
+        exec(req);
+        const ratio = a / b;
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it('does not suppress after a method call on the validated receiver (#4424)', () => {
+    const { flows } = analyze(`
+      function f(req: any) {
+        if (!isValidHostName(req.body)) return;
+        req.mutate();
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it('does not suppress after mutate($req) for a $prefixed receiver (#4424)', () => {
+    const { flows } = analyze(`
+      function f($req: any) {
+        if (!isValidHostName($req.body)) return;
+        mutate($req);
+        exec($req.body);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
   it('does not suppress after the validated object binding is rebound', () => {
     const { flows } = analyze(`
       function f(req: any) {

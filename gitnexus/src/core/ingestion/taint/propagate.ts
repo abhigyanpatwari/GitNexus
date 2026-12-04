@@ -116,9 +116,8 @@ import {
   barrierControllerPoint,
   buildBarrierGuardIndex,
   isBarrierGuarded,
-  memberPropertiesAtArg,
   memberPropertyAssignedOnValidatedPath,
-  sinkPropertyForBarrierArg,
+  sinkBarrierArgMatch,
   subjectBindingAssignedOnValidatedPath,
   subjectMutatedThroughOtherChannels,
   type BarrierGuardOptions,
@@ -1031,19 +1030,13 @@ export function computeTaintFlows(
               if (findingsByIdentity.has(findingKey(kind, t.source, sinkOcc))) continue;
               // Transform paths in this argument (unmodeled call / kind-partial
               // sanitizer) must not let a direct path win. Property-path: a
-              // pure `b.prop` use can match a `b.prop` barrier; mixed
-              // `b.prop + b` or multi-prop args under-kill (#4399).
+              // pure `b.prop` use can match a `b.prop` barrier; mixed /
+              // deeper args under-kill without falling through as plain (#4424).
               if (!paths.some(pathMayTransform)) {
-                const sinkProps = memberPropertiesAtArg(ctx.sites, siteIndex, argPos);
-                if (sinkProps.length <= 1) {
-                  const sinkProp = sinkPropertyForBarrierArg(ctx.sites, siteIndex, argPos, b);
-                  // sinkProps.length === 1 with bare `b` → sinkProp undefined and
-                  // no host-property controller matches (under-kill). Plain `b`
-                  // → sinkProp undefined matches a whole-binding controller.
-                  if (
-                    (sinkProps.length === 0 || sinkProp !== undefined) &&
-                    suppressedByBarrier(b, ctx.point, kind, t.point, sinkProp, siteIndex)
-                  )
+                const match = sinkBarrierArgMatch(ctx.sites, siteIndex, argPos, b);
+                if (match.kind !== 'underKill') {
+                  const sinkProp = match.kind === 'property' ? match.property : undefined;
+                  if (suppressedByBarrier(b, ctx.point, kind, t.point, sinkProp, siteIndex))
                     continue;
                 }
               }

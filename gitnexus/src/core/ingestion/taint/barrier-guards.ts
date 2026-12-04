@@ -968,13 +968,39 @@ export function bareBindingsAtArg(
 }
 
 /**
- * Sink property to match against a barrier controller for binding `b` at
- * call arg `argPos`, or `undefined` to under-kill (#4399).
+ * How a sink argument should match a barrier controller for binding `b`.
+ * Distinguishes plain binding (no member reads) from under-kill cases that
+ * must not fall through as `sinkProperty === undefined` (#4424).
+ */
+export type SinkBarrierArgMatch =
+  | { kind: 'plain' }
+  | { kind: 'property'; property: string }
+  | { kind: 'underKill' };
+
+/**
+ * Classify sink arg `argPos` of `siteIndex` for barrier matching on `bindingIdx`.
  *
- * - No member reads → plain binding (controller without subjectProperty).
- * - Exactly one member property, not `deeper`, and `b` is NOT a bare
- *   identifier in the arg → pure `b.prop` use; match that property.
- * - Otherwise (mixed `b.prop + b`, multiple props, or `b.prop.x`) → under-kill.
+ * - `plain` — no member reads (`exec(data)`).
+ * - `property` — pure `b.prop` (not deeper, not mixed with bare `b`).
+ * - `underKill` — mixed / multi-prop / deeper (`data.host + data`, `data.host.foo`).
+ */
+export function sinkBarrierArgMatch(
+  sites: readonly SiteRecord[],
+  siteIndex: number,
+  argPos: number,
+  bindingIdx: number,
+): SinkBarrierArgMatch {
+  const props = memberPropertiesAtArg(sites, siteIndex, argPos);
+  if (props.length === 0) return { kind: 'plain' };
+  if (props.length > 1) return { kind: 'underKill' };
+  if (argHasDeeperMemberRead(sites, siteIndex, argPos)) return { kind: 'underKill' };
+  if (bareBindingsAtArg(sites, siteIndex, argPos).includes(bindingIdx)) return { kind: 'underKill' };
+  return { kind: 'property', property: props[0] };
+}
+
+/**
+ * @deprecated Prefer {@link sinkBarrierArgMatch} — `undefined` conflated plain
+ * with under-kill. Kept as a thin wrapper for any residual callers.
  */
 export function sinkPropertyForBarrierArg(
   sites: readonly SiteRecord[],
@@ -982,14 +1008,8 @@ export function sinkPropertyForBarrierArg(
   argPos: number,
   bindingIdx: number,
 ): string | undefined {
-  const props = memberPropertiesAtArg(sites, siteIndex, argPos);
-  if (props.length === 0) return undefined;
-  if (props.length > 1) return undefined; // signal: caller must under-kill
-  // `exec(data.host.foo)`: property is still `host`, but the value is deeper
-  // than what a `data.host` barrier proved (#4137 `deeper` + #4399).
-  if (argHasDeeperMemberRead(sites, siteIndex, argPos)) return undefined;
-  if (bareBindingsAtArg(sites, siteIndex, argPos).includes(bindingIdx)) return undefined;
-  return props[0];
+  const m = sinkBarrierArgMatch(sites, siteIndex, argPos, bindingIdx);
+  return m.kind === 'property' ? m.property : undefined;
 }
 
 interface CallSiteControllerCtx {
@@ -1549,45 +1569,62 @@ export function memberPropertyAssignedOnValidatedPath(
 /**
  * How the broad “call mentioning recv” arm treats calls in this block.
  * - `all` — every matching call counts (non-sink blocks).
- * - `excludeOpens` — skip listed `(` indices (pinned sink / same-leaf opens).
- * - `excludeLeaves` — skip calls whose callee leaf matches (unreadable sink
- *   block: still see `mutate(req)` while ignoring `exec(req…)` self-matches).
+ * - `excludeOpens` — skip listed `(` indices (pinned sink / best-effort last
+ *   same-leaf open when the sink block is unreadable).
  */
-type CallChannelScan =
-  | { kind: 'all' }
-  | { kind: 'excludeOpens'; opens: readonly number[] }
-  | { kind: 'excludeLeaves'; leaves: readonly string[] };
+type CallChannelScan = { kind: 'all' } | { kind: 'excludeOpens'; opens: readonly number[] };
 
-/**
- * Callee leaf for a `name(` / `a.b(` match starting at `callAt` (index of the
- * first identifier char), or undefined when the span is not a simple call.
- */
-function calleeLeafAtCall(text: string, callAt: number, open: number): string | undefined {
-  const head = text.slice(callAt, open).replace(/\s+/g, '');
-  if (!head || head.endsWith('.')) return undefined;
-  const parts = head.split('.');
-  const leaf = parts[parts.length - 1];
-  return /^[A-Za-z_$][\w$]*$/.test(leaf) ? leaf : undefined;
+/** Identifier boundary match for `receiver` (works for `$req`, not only `\b`). */
+function receiverNamePattern(receiver: string): RegExp {
+  return new RegExp(
+    String.raw`(?<![A-Za-z0-9_$])${escapeRegExpLiteral(receiver)}(?![A-Za-z0-9_$])`,
+  );
 }
 
 /**
- * Indices of calls that pass `receiver` (or `receiver.prop`) as an argument,
- * including nested-arg shapes like `mutate(makeArg(), req)`. Object.assign is
- * handled separately. Unreadable arg lists (regex/division `/`) under-kill.
+ * Best-effort `leaf(` opens even when `/` appears in the block (regex vs
+ * division). Unlike {@link leafCallOpens}, skips a `/` and continues so an
+ * unreadable sink block can still exclude only the last same-leaf call.
+ */
+function roughLeafCallOpens(text: string, leaf: string): number[] {
+  const out: number[] = [];
+  let i = 0;
+  while (i < text.length) {
+    const next = advancePastStringOrComment(text, i);
+    if (next !== i) {
+      i = next;
+      continue;
+    }
+    if (text[i] === '/') {
+      i += 1; // skip; may mis-count — under-approximate opens
+      continue;
+    }
+    if (text.startsWith(leaf, i) && !/[A-Za-z0-9_$]/.test(text[i - 1] ?? '')) {
+      let j = i + leaf.length;
+      while (text[j] === ' ' || text[j] === '\t' || text[j] === '\n') j += 1;
+      if (text[j] === '(') out.push(j);
+    }
+    i += 1;
+  }
+  return out;
+}
+
+/**
+ * Indices of calls that mention `receiver` in the callee or args
+ * (`mutate(req)`, `mutate(makeArg(), req)`, `req.mutate()`). Object.assign is
+ * handled separately. Unreadable spans under-kill.
  */
 function callIndicesMentioningReceiver(
   text: string,
   receiver: string,
   callChannel: CallChannelScan,
 ): number[] {
-  const recvRe = new RegExp(String.raw`\b${escapeRegExpLiteral(receiver)}\b`);
+  const recvRe = receiverNamePattern(receiver);
   const callStartRe = new RegExp(
     String.raw`(?<![\w$])(?:[A-Za-z_$][\w$]*\s*\.\s*)*[A-Za-z_$][\w$]*\s*\(`,
     'g',
   );
   const excludedOpens = callChannel.kind === 'excludeOpens' ? new Set(callChannel.opens) : null;
-  const excludedLeaves =
-    callChannel.kind === 'excludeLeaves' ? new Set(callChannel.leaves) : null;
   const idxs: number[] = [];
   for (const m of text.matchAll(callStartRe)) {
     const at = m.index ?? -1;
@@ -1597,15 +1634,14 @@ function callIndicesMentioningReceiver(
     // Object.assign(recv, …) is the dedicated first-arg arm.
     if (/Object\s*\.\s*assign\s*$/.test(text.slice(Math.max(0, at - 1), open))) continue;
     if (excludedOpens?.has(open)) continue;
-    const leaf = calleeLeafAtCall(text, at, open);
-    if (leaf && excludedLeaves?.has(leaf)) continue;
     const close = balancedCloserIndex(text, open, '(', ')');
     if (close < 0) {
-      // Cannot read args — assume recv may be passed (under-kill).
+      // Cannot read the call span — assume recv may be involved (under-kill).
       idxs.push(at);
       continue;
     }
-    if (recvRe.test(text.slice(open + 1, close))) idxs.push(at);
+    // Whole call (callee + args): catches `req.mutate()` and `mutate(…, req)`.
+    if (recvRe.test(text.slice(at, close))) idxs.push(at);
   }
   return idxs;
 }
@@ -1633,10 +1669,10 @@ function otherChannelMutationIndex(
     const i = text.search(re);
     if (i >= 0) idxs.push(i);
   };
-  // Object.assign(recv, …) — first arg is enough.
-  push(new RegExp(String.raw`Object\s*\.\s*assign\s*\(\s*${recv}\b`));
+  // Object.assign(recv, …) — first arg is enough (`$req` safe: no leading `\b`).
+  push(new RegExp(String.raw`Object\s*\.\s*assign\s*\(\s*${recv}(?![A-Za-z0-9_$])`));
   // delete recv / delete recv.prop / delete recv[…]
-  push(new RegExp(String.raw`\bdelete\s+${recv}\b`));
+  push(new RegExp(String.raw`\bdelete\s+${recv}(?![A-Za-z0-9_$])`));
   idxs.push(...callIndicesMentioningReceiver(text, receiver, callChannel));
   // Alias member writes: `r.body =` after `const r = recv`.
   for (const alias of aliasNames) {
@@ -1655,10 +1691,10 @@ function otherChannelMutationIndex(
 /**
  * Call-channel scan mode for one validated-path block relative to the sink.
  *
- * When the sink `(` cannot be pinned, excluding every same-leaf `(` we can
- * still see avoids `exec(recv…)` self-matching. If the block text is
- * unreadable (`/`), still scan other calls but skip the sink's callee leaf
- * so a prior `mutate(req)` is not dropped (#4424).
+ * When the sink `(` cannot be pinned uniquely, exclude every trusted same-leaf
+ * open. If the block is unreadable (`/`), exclude only the *last* rough
+ * same-leaf `(` so an earlier `exec(req)` still counts as a mutation while the
+ * trailing sink does not self-match (#4424).
  */
 function callChannelForBlock(
   block: FunctionCfg['blocks'][number],
@@ -1672,8 +1708,10 @@ function callChannelForBlock(
   if (call?.kind !== 'call' || !call.callee) return { kind: 'all' };
   const leaf = calleeLeaf(call.callee);
   const opens = leafCallOpens(block.text, leaf);
-  if (opens === undefined) return { kind: 'excludeLeaves', leaves: [leaf] };
-  return { kind: 'excludeOpens', opens };
+  if (opens !== undefined) return { kind: 'excludeOpens', opens };
+  const rough = roughLeafCallOpens(block.text, leaf);
+  if (rough.length === 0) return { kind: 'all' };
+  return { kind: 'excludeOpens', opens: [rough[rough.length - 1]] };
 }
 
 /** Locals assigned from `receiver` in `text` (`const r = req`, `r = req`). */
