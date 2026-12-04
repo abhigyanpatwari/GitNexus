@@ -11,7 +11,10 @@ import {
   renameSymbol,
   type RenamePlan,
 } from '../../src/mcp/local/rename/rename-plan.js';
-import { readRenameSourceVersion } from '../../src/mcp/local/rename/preview-plans.js';
+import {
+  readRenameSourceVersion,
+  RenamePreviewPlans,
+} from '../../src/mcp/local/rename/preview-plans.js';
 
 describe('rename failure fault class', () => {
   it('a stale graph is a server fault: the index no longer matches the checkout', () => {
@@ -410,6 +413,70 @@ describe('rename failures a language provider causes', () => {
       expect(result).toMatchObject({
         status: 'error',
         error: expect.stringMatching(/^(ENOENT|EISDIR): /),
+      });
+      expect(scope.fault()).toBe(expected);
+    },
+  );
+
+  it('a preview of a source an index still lists but the checkout lost is a client fault', async () => {
+    await fs.rm(path.join(root, file));
+    const scope = createFaultScope();
+    const result = await scope.run(() =>
+      renameSymbol(root, symbol, { new_name: 'renamed', dry_run: true }, nodes),
+    );
+    expect(result).toMatchObject({
+      status: 'error',
+      error: expect.stringMatching(/^ENOENT: .*realpath/),
+    });
+    expect(scope.fault()).toBe('client');
+  });
+
+  it('a preview whose root is removed as planning resolves a source is a server fault', async () => {
+    const source = path.join(root, file);
+    const realpath = fs.realpath.bind(fs);
+    vi.spyOn(fs, 'realpath').mockImplementation(async (...args: Parameters<typeof fs.realpath>) => {
+      if (args[0] === source) await fs.rm(root, { recursive: true });
+      return realpath(...args);
+    });
+    const scope = createFaultScope();
+    const result = await scope.run(() =>
+      renameSymbol(root, symbol, { new_name: 'renamed', dry_run: true }, nodes),
+    );
+    expect(result).toMatchObject({
+      status: 'error',
+      error: expect.stringMatching(/^ENOENT: .*realpath/),
+    });
+    expect(scope.fault()).toBe('server');
+  });
+
+  // Binding the preview rereads every source after planning succeeded.
+  it.each([
+    ['a planned source is removed', 'client', (dir: string) => fs.rm(path.join(dir, file))],
+    [
+      'an unindexed source is removed',
+      'client',
+      (dir: string) => fs.rm(path.join(dir, 'unindexed.ts')),
+    ],
+    ['the repository root is removed', 'server', (dir: string) => fs.rm(dir, { recursive: true })],
+  ] as const)(
+    'a preview when %s as it is bound is a %s fault',
+    async (_label, expected, change) => {
+      await fs.writeFile(path.join(root, 'unindexed.ts'), 'export {};\n');
+      const remember = RenamePreviewPlans.prototype.remember;
+      vi.spyOn(RenamePreviewPlans.prototype, 'remember').mockImplementation(async function (
+        this: RenamePreviewPlans,
+        ...args
+      ) {
+        await change(root);
+        return remember.apply(this, args);
+      });
+      const scope = createFaultScope();
+      const result = await scope.run(() =>
+        renameSymbol(root, symbol, { new_name: 'renamed', dry_run: true }, nodes),
+      );
+      expect(result).toMatchObject({
+        status: 'error',
+        error: expect.stringMatching(/^ENOENT: /),
       });
       expect(scope.fault()).toBe(expected);
     },
