@@ -452,6 +452,40 @@ describe('a Feign interface prefix that cannot be folded suppresses its consumer
     assert.deepEqual(await groupConsumers(files), []);
   });
 
+  it('emits no consumer for a constant @FeignClient(path) written after a literal @RequestMapping', async () => {
+    // Same pair as above in the other annotation order: the decision must not
+    // depend on which annotation the scan meets first.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CLIENT]: feignClient(
+        '@RequestMapping("/lit")\n@FeignClient(name = "books", path = ApiPaths.V1)',
+      ),
+    };
+    assert.deepEqual(await groupConsumers(files), []);
+  });
+
+  for (const [order, annotations] of [
+    ['path first', '@FeignClient(name = "books", path = "/lit")\n@RequestMapping(ApiPaths.V1)'],
+    ['path last', '@RequestMapping(ApiPaths.V1)\n@FeignClient(name = "books", path = "/lit")'],
+    [
+      'array, path first',
+      '@FeignClient(name = "books", path = "/lit")\n@RequestMapping({ApiPaths.V1})',
+    ],
+  ]) {
+    it(`keeps every consumer under a literal @FeignClient(path) over a constant @RequestMapping (${order})`, async () => {
+      // `@FeignClient(path)` wins over `@RequestMapping`, so the constant is
+      // not the prefix Feign uses and hides nothing: the literal path is known.
+      const files = { [CONSTS]: SHAPES_CONSTS, [CLIENT]: feignClient(annotations) };
+      assert.deepEqual(await groupConsumers(files), [
+        'DELETE /lit/x',
+        'GET /lit/',
+        'PATCH /lit/items',
+        'POST /lit/',
+        'PUT /lit/',
+      ]);
+    });
+  }
+
   it('keeps every consumer under a literal prefix, the constant spelling included', async () => {
     // The control: a literal interface prefix stays foldable, and the
     // empty-valued constant behaves as the literal `""` under it.

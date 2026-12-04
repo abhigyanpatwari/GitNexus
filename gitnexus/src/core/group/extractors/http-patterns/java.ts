@@ -553,7 +553,9 @@ interface RouteAnnotationScan {
    * inheritance view. An array-form `@RequestMapping` lands here only when none
    * of its elements is a literal: a mixed array keeps its literal elements in
    * `prefixByTypeId`, because Spring serves those paths, and only the constant's
-   * half is missing.
+   * half is missing. On a Feign interface a literal `@FeignClient(path)` wins
+   * over `@RequestMapping`, so a constant `@RequestMapping` beside it does not
+   * land here.
    */
   typesWithUnfoldablePrefix: Set<number>;
   /** Resolved Spring shortcut/`@RequestMapping` routes — paths × verbs yield one entry each. */
@@ -597,6 +599,9 @@ function scanRouteAnnotations(tree: Parser.Tree): RouteAnnotationScan {
   // a prefix is unknown only when no element is a literal; resolved after the
   // loop, once every literal element has been seen.
   const typesWithNonLiteralArrayElement = new Set<number>();
+  // Types whose `@RequestMapping` prefix is unknown. Resolved after the loop
+  // too: on a Feign interface a literal `@FeignClient(path)` may still win.
+  const typesWithUnfoldableRequestMapping = new Set<number>();
   // `pushPrefix` (the de-duping accumulator) is shared from
   // spring-consumer-shared.ts so Java and Kotlin build prefix maps identically.
 
@@ -700,11 +705,11 @@ function scanRouteAnnotations(tree: Parser.Tree): RouteAnnotationScan {
     if (isClassLevelMappingAnnotation(ann)) {
       if (!isRouteMemberKey(keyNode)) continue;
       if (!valueNode) {
-        // Constant-valued class prefix — see `typesWithUnfoldablePrefix`.
+        // Constant-valued type prefix — see `typesWithUnfoldablePrefix`.
         if (valueExprNode?.parent?.type === 'element_value_array_initializer') {
           typesWithNonLiteralArrayElement.add(node.id);
         } else {
-          typesWithUnfoldablePrefix.add(node.id);
+          typesWithUnfoldableRequestMapping.add(node.id);
         }
         continue;
       }
@@ -738,7 +743,15 @@ function scanRouteAnnotations(tree: Parser.Tree): RouteAnnotationScan {
   // every method under `/a`, so only the constant's half is missing, the safe
   // direction. With no literal element at all there is no known prefix.
   for (const id of typesWithNonLiteralArrayElement) {
-    if (!prefixByTypeId.has(id)) typesWithUnfoldablePrefix.add(id);
+    if (!prefixByTypeId.has(id)) typesWithUnfoldableRequestMapping.add(id);
+  }
+  // Path wins: on a Feign interface a literal `@FeignClient(path)` is the
+  // prefix Feign uses, so an unknown `@RequestMapping` beside it hides nothing.
+  // The reverse pair (constant `path`, literal `@RequestMapping`) is already in
+  // `typesWithUnfoldablePrefix` from the `path` branch above. Deciding here,
+  // after the loop, keeps the result independent of annotation order.
+  for (const id of typesWithUnfoldableRequestMapping) {
+    if (!feignPrefixByInterfaceId.has(id)) typesWithUnfoldablePrefix.add(id);
   }
 
   const classHttpMethodsByTypeId = new Map<number, readonly string[]>();
