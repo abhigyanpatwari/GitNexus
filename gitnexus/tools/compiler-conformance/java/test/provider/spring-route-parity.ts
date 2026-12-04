@@ -282,6 +282,9 @@ public class ConsumesOnlyController {
     // rather than emit it unprefixed (a wrong signal). The group layer emits the
     // full cross-product. This is a KNOWN gap (#2280), pinned here so the
     // suppression can't silently regress into emitting wrong unprefixed routes.
+    // Ingestion suppresses scalar method paths and pathless mappings under such
+    // a class too, and a class array holding a constant element suppresses the
+    // routes on both sides; `java-const-route-parity.ts` pins those rows.
     const src = `package com.example;
 import org.springframework.web.bind.annotation.*;
 

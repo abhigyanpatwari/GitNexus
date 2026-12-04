@@ -51,17 +51,17 @@ import { parseJavaConstOperands } from './java-const-resolver.js';
  * `java.ts` query so the two Spring extractors stay in parity (#2138 follow-up;
  * the divergence here was the root of the #2265 array-form gap). The class-level
  * `@RequestMapping` branches also match the array form, but only to *detect* it:
- * an array-form class prefix can't be resolved to a single string, so Phase 2
- * suppresses that class's method-level array routes rather than emit them with a
+ * an array-form class prefix can't be resolved to a single string, so every
+ * method route under that class is suppressed rather than emitted with a
  * dropped prefix (a wrong route). Full class-array cross-product support is left
- * to a follow-up (#2280).
+ * to a follow-up (#2280); the group layer already emits it for literal arrays.
  *
  * The class-level `@value_expr` branches exist for the same reason: a
- * CONSTANT-valued class prefix (`@RequestMapping(ApiPaths.BASE)`) cannot be
- * folded here — the repo-wide constant map only exists in the parse phase — so
- * they only DETECT it, and Phase 2 suppresses every method route under such a
- * class. Without them the prefix was invisible and the method route was emitted
- * unprefixed, i.e. at a path the application does not serve.
+ * CONSTANT-valued class prefix (`@RequestMapping(ApiPaths.BASE)`, or an array
+ * holding one) cannot be folded here — the repo-wide constant map only exists in
+ * the parse phase — so they only DETECT it, and every method route under such a
+ * class is suppressed. Without them the prefix was invisible and the method
+ * route was emitted unprefixed, i.e. at a path the application does not serve.
  */
 const ROUTE_ANNOTATION_QUERY = `
   [
@@ -104,7 +104,9 @@ const ROUTE_ANNOTATION_QUERY = `
           arguments: (annotation_argument_list
             [(identifier) @value_expr
              (field_access) @value_expr
-             (binary_expression) @value_expr])))) @node
+             (binary_expression) @value_expr
+             (element_value_array_initializer
+               [(identifier) (field_access) (binary_expression)] @value_expr)])))) @node
     (class_declaration
       (modifiers
         (annotation
@@ -114,7 +116,9 @@ const ROUTE_ANNOTATION_QUERY = `
               key: (identifier) @key
               value: [(identifier) @value_expr
                       (field_access) @value_expr
-                      (binary_expression) @value_expr]))))) @node
+                      (binary_expression) @value_expr
+                      (element_value_array_initializer
+                        [(identifier) (field_access) (binary_expression)] @value_expr)]))))) @node
     (method_declaration
       (modifiers
         (annotation
@@ -164,9 +168,9 @@ export function extractSpringRoutes(
   // A scalar prefix (`@RequestMapping("/base")`) is stored in prefixByClassId.
   // A class whose @RequestMapping uses the array form (`@RequestMapping({...})`)
   // is instead recorded in classesWithArrayPrefix: there is no single prefix to
-  // store, and Phase 2 uses this to suppress that class's method-level array
-  // routes rather than emit them unprefixed (a wrong route — see #2280). Full
-  // class-array cross-product support is out of scope here.
+  // store, and Phase 2 and the pathless loop use this to suppress every method
+  // route of that class rather than emit it unprefixed (a wrong route — see
+  // #2280). Full class-array cross-product support is out of scope here.
   const prefixByClassId = new Map<number, string>();
   const classesWithArrayPrefix = new Set<number>();
   // Classes whose `@RequestMapping` prefix is a constant reference or concat.
@@ -266,20 +270,18 @@ export function extractSpringRoutes(
       methodMethods,
     );
     if (httpMethods.length === 0) continue;
-    // Suppress a method-level *array-form* route nested under a class-level
-    // array-form @RequestMapping. The class prefix is one of several values that
-    // cannot be resolved to a single string here, so emitting the route would
-    // drop the prefix and yield a wrong unprefixed Route (a false signal, worse
-    // than a missing one). Skipping keeps ingestion a strict subset of the group
-    // scan — safe under routeCoverage:'partial'. Full class-array cross-product
-    // support is tracked in #2280. (Scalar method paths under an array class
-    // prefix are left unchanged: that pre-existing divergence is out of scope.)
-    const isArrayElement = valueNode?.parent?.type === 'element_value_array_initializer';
-    if (isArrayElement && enclosingClass && classesWithArrayPrefix.has(enclosingClass.id)) {
+    // Suppress every method route, scalar or array-form, nested under a
+    // class-level array-form @RequestMapping. The class prefix is one of several
+    // values that cannot be resolved to a single string here, so emitting the
+    // route would drop the prefix and yield a wrong unprefixed Route (a false
+    // signal, worse than a missing one). Skipping keeps ingestion a strict subset
+    // of the group scan — safe under routeCoverage:'partial'. Full class-array
+    // cross-product support is tracked in #2280.
+    if (enclosingClass && classesWithArrayPrefix.has(enclosingClass.id)) {
       continue;
     }
-    // Same rule for a CONSTANT-valued class prefix (`@RequestMapping(ApiPaths.BASE)`),
-    // and for every method route under it — not just array-form ones. The prefix
+    // Same rule for a CONSTANT-valued class prefix (`@RequestMapping(ApiPaths.BASE)`,
+    // or an array holding a constant element). The prefix
     // needs the repo-wide constant map, which does not exist at extraction time,
     // so the prefix would simply be dropped and the route emitted at a path the
     // application never serves. On base such a route was not emitted at all;
@@ -335,8 +337,11 @@ export function extractSpringRoutes(
     // `routePath: ''` and no prefix, i.e. an empty-path Route. The Phase 2 loop
     // above already suppresses these classes; this loop needs the same guard, or
     // the suppression is one-sided and the group side (which routes both shapes
-    // through `methodRoutes`) disagrees with ingestion.
-    if (classesWithUnfoldablePrefix.has(typeNode.id)) continue;
+    // through `methodRoutes`) disagrees with ingestion. An array-form class
+    // prefix has no single value either, so it takes the same guard.
+    if (classesWithUnfoldablePrefix.has(typeNode.id) || classesWithArrayPrefix.has(typeNode.id)) {
+      continue;
+    }
     const classPrefix = prefixByClassId.get(typeNode.id) ?? '';
     const classMethods = classHttpMethodsById.get(typeNode.id) ?? ['*'];
     for (const methodNode of directMethods(typeNode)) {

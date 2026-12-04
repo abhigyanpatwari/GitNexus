@@ -450,3 +450,74 @@ describe('a Feign interface prefix that cannot be folded suppresses its consumer
     ]);
   });
 });
+
+const shapesController = (annotations: string): string => `package com.example;
+import com.example.ApiPaths;
+${annotations}
+public class BooksController {
+  @GetMapping("")
+  public void litEmpty() {}
+  @PostMapping(ApiPaths.ROOT)
+  public void constEmpty() {}
+  @PutMapping
+  public void noArg() {}
+  @DeleteMapping("/x")
+  public void litX() {}
+  @PatchMapping(ApiPaths.ITEMS)
+  public void constItems() {}
+}`;
+
+describe('an array-form class prefix is not a known single prefix', () => {
+  // `@RequestMapping({...})` registers every method under each element. The
+  // group side can emit that cross-product only when every element is a
+  // literal. Ingestion has no cross-product at all, so it must not emit the
+  // methods unprefixed, whatever the method path shape.
+
+  it('suppresses every route under an array of constants on both sides', async () => {
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesController('@RequestMapping({ApiPaths.V1, ApiPaths.V2})'),
+    };
+    assert.deepEqual(await groupProviders(files), []);
+    assert.deepEqual(ingestionRoutes(files), []);
+  });
+
+  it('suppresses every route under a mixed literal-and-constant array on both sides', async () => {
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesController('@RequestMapping({"/a", ApiPaths.V2})'),
+    };
+    assert.deepEqual(await groupProviders(files), []);
+    assert.deepEqual(ingestionRoutes(files), []);
+  });
+
+  it('keeps the group cross-product under an array of literals; ingestion emits nothing', async () => {
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesController('@RequestMapping({"/a", "/b"})'),
+    };
+    assert.deepEqual(await groupProviders(files), [
+      'DELETE /a/x',
+      'DELETE /b/x',
+      'GET /a/',
+      'GET /b/',
+      'PATCH /a/items',
+      'PATCH /b/items',
+      'POST /a/',
+      'POST /b/',
+      'PUT /a/',
+      'PUT /b/',
+    ]);
+    assert.deepEqual(ingestionRoutes(files), []);
+  });
+
+  it('keeps every route without a class prefix, the empty constant as the literal', async () => {
+    // The control: with no type-level prefix nothing is unknown, so nothing is
+    // suppressed, and `POST` (constant `ROOT = ""`) lands where `GET` (literal
+    // `""`) does.
+    const files = { [CONSTS]: SHAPES_CONSTS, [CTL]: shapesController('') };
+    const expected = ['DELETE /x', 'GET /', 'PATCH /items', 'POST /', 'PUT /'];
+    assert.deepEqual(await groupProviders(files), expected);
+    assert.deepEqual(ingestionRoutes(files), expected);
+  });
+});
