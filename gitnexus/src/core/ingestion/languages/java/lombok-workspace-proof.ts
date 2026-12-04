@@ -500,11 +500,12 @@ export function reconcileJavaLombokWorkspaceProof(
     const linesByRoot = new Map<string, number[]>();
     let cursor = 0,
       line = 1;
-    for (const { name, index } of writtenJavaAnnotationNames(source)) {
+    for (const match of writtenJavaAnnotationNames(source)) {
+      const name = match.name;
       if (!LOMBOK_ANNOTATION_NAMES.has(name.split('.').pop()!)) continue;
       // One forward scan for every relevant annotation, never prefix slicing
       // per site. Tree-sitter rows and this filter both advance on LF.
-      while (cursor < index) if (source.charCodeAt(cursor++) === 10) line++;
+      while (cursor < match.index) if (source.charCodeAt(cursor++) === 10) line++;
       annotations.push(name);
       annotationLines.push(line);
       const root = name.split('.')[0]!;
