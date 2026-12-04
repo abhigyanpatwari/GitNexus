@@ -1410,11 +1410,12 @@ export function subjectBindingAssignedOnValidatedPath(
  * *this* sink-call position in `block.text` (not the first call).
  */
 /**
- * Index of `]` that balances the `[` at `open`, or -1. Skips strings so a
- * `]` inside quotes cannot close the key early.
+ * Index of the closer that balances `text[open]` (`[`→`]` or `(`→`)`), or -1.
+ * Skips strings/comments/templates. A bare `/` (regex vs division — same as
+ * {@link codeIndices}) aborts as unreadable → -1 so callers under-kill.
  */
-function balancedBracketClose(text: string, open: number): number {
-  if (text[open] !== '[') return -1;
+function balancedCloserIndex(text: string, open: number, openCh: '[' | '(', closeCh: ']' | ')'): number {
+  if (text[open] !== openCh) return -1;
   let depth = 0;
   for (let i = open; i < text.length; ) {
     const next = advancePastStringOrComment(text, i);
@@ -1422,9 +1423,10 @@ function balancedBracketClose(text: string, open: number): number {
       i = next;
       continue;
     }
+    if (text[i] === '/') return -1; // regex or division — unreadable
     const ch = text[i];
-    if (ch === '[') depth += 1;
-    else if (ch === ']') {
+    if (ch === openCh) depth += 1;
+    else if (ch === closeCh) {
       depth -= 1;
       if (depth === 0) return i;
     }
@@ -1436,7 +1438,8 @@ function balancedBracketClose(text: string, open: number): number {
 /**
  * Earliest `recv[…]=` / update whose key is not a lone string literal
  * (`req[k]`, `req[a[b]]`, `req[a[b[c]]]` — any depth). Under-kill: the key
- * may evaluate to the validated property name.
+ * may evaluate to the validated property name. If brackets cannot be balanced
+ * (e.g. a regex literal inside the key), still count the `recv[` as a write.
  */
 function computedMemberWriteIndex(text: string, receiver: string): number {
   const escapedRecv = escapeRegExpLiteral(receiver);
@@ -1447,8 +1450,12 @@ function computedMemberWriteIndex(text: string, receiver: string): number {
     if (recvAt < 0) continue;
     const open = text.indexOf('[', recvAt);
     if (open < 0) continue;
-    const close = balancedBracketClose(text, open);
-    if (close < 0) continue;
+    const close = balancedCloserIndex(text, open, '[', ']');
+    if (close < 0) {
+      // Unreadable key (regex/division) — assume it may name the validated prop.
+      idxs.push(recvAt);
+      continue;
+    }
     const inner = text.slice(open + 1, close);
     // Lone string key (`["body"]`) is handled by the exact-prop arm.
     if (/^\s*['"][^'"\]]*['"]\s*$/.test(inner)) continue;
@@ -1466,8 +1473,11 @@ function computedMemberWriteIndex(text: string, receiver: string): number {
     if (at < 0) continue;
     const open = text.indexOf('[', at);
     if (open < 0) continue;
-    const close = balancedBracketClose(text, open);
-    if (close < 0) continue;
+    const close = balancedCloserIndex(text, open, '[', ']');
+    if (close < 0) {
+      idxs.push(at);
+      continue;
+    }
     const inner = text.slice(open + 1, close);
     if (/^\s*['"][^'"\]]*['"]\s*$/.test(inner)) continue;
     idxs.push(at);
@@ -1537,25 +1547,78 @@ export function memberPropertyAssignedOnValidatedPath(
 }
 
 /**
- * How the broad “call mentioning recv” arm treats `(` indices in this block.
- * - `all` — every match counts (non-sink blocks on the validated path).
- * - `excludeOpens` — skip listed `(` indices (pinned sink, or every same-leaf
- *   open when the sink cannot be pinned uniquely).
- * - `off` — do not scan calls (unreadable block text: `/` regex-or-division).
+ * How the broad “call mentioning recv” arm treats calls in this block.
+ * - `all` — every matching call counts (non-sink blocks).
+ * - `excludeOpens` — skip listed `(` indices (pinned sink / same-leaf opens).
+ * - `excludeLeaves` — skip calls whose callee leaf matches (unreadable sink
+ *   block: still see `mutate(req)` while ignoring `exec(req…)` self-matches).
  */
-type CallChannelScan = { kind: 'all' } | { kind: 'off' } | { kind: 'excludeOpens'; opens: readonly number[] };
+type CallChannelScan =
+  | { kind: 'all' }
+  | { kind: 'excludeOpens'; opens: readonly number[] }
+  | { kind: 'excludeLeaves'; leaves: readonly string[] };
+
+/**
+ * Callee leaf for a `name(` / `a.b(` match starting at `callAt` (index of the
+ * first identifier char), or undefined when the span is not a simple call.
+ */
+function calleeLeafAtCall(text: string, callAt: number, open: number): string | undefined {
+  const head = text.slice(callAt, open).replace(/\s+/g, '');
+  if (!head || head.endsWith('.')) return undefined;
+  const parts = head.split('.');
+  const leaf = parts[parts.length - 1];
+  return /^[A-Za-z_$][\w$]*$/.test(leaf) ? leaf : undefined;
+}
+
+/**
+ * Indices of calls that pass `receiver` (or `receiver.prop`) as an argument,
+ * including nested-arg shapes like `mutate(makeArg(), req)`. Object.assign is
+ * handled separately. Unreadable arg lists (regex/division `/`) under-kill.
+ */
+function callIndicesMentioningReceiver(
+  text: string,
+  receiver: string,
+  callChannel: CallChannelScan,
+): number[] {
+  const recvRe = new RegExp(String.raw`\b${escapeRegExpLiteral(receiver)}\b`);
+  const callStartRe = new RegExp(
+    String.raw`(?<![\w$])(?:[A-Za-z_$][\w$]*\s*\.\s*)*[A-Za-z_$][\w$]*\s*\(`,
+    'g',
+  );
+  const excludedOpens = callChannel.kind === 'excludeOpens' ? new Set(callChannel.opens) : null;
+  const excludedLeaves =
+    callChannel.kind === 'excludeLeaves' ? new Set(callChannel.leaves) : null;
+  const idxs: number[] = [];
+  for (const m of text.matchAll(callStartRe)) {
+    const at = m.index ?? -1;
+    if (at < 0) continue;
+    const open = text.indexOf('(', at);
+    if (open < 0) continue;
+    // Object.assign(recv, …) is the dedicated first-arg arm.
+    if (/Object\s*\.\s*assign\s*$/.test(text.slice(Math.max(0, at - 1), open))) continue;
+    if (excludedOpens?.has(open)) continue;
+    const leaf = calleeLeafAtCall(text, at, open);
+    if (leaf && excludedLeaves?.has(leaf)) continue;
+    const close = balancedCloserIndex(text, open, '(', ')');
+    if (close < 0) {
+      // Cannot read args — assume recv may be passed (under-kill).
+      idxs.push(at);
+      continue;
+    }
+    if (recvRe.test(text.slice(open + 1, close))) idxs.push(at);
+  }
+  return idxs;
+}
 
 /**
  * Earliest index of a post-validation channel that can rewrite the validated
  * object without a direct `recv.prop =` shape (#4399): `Object.assign(recv,…)`,
  * `delete recv.prop` / `delete recv[…]`, a call that takes `recv` as an
- * argument (`mutate(recv)`), or a member write through a same-block alias
- * (`const r = recv; r.prop = …`).
+ * argument (`mutate(recv)` / `mutate(makeArg(), req)`), or a member write
+ * through a same-block alias (`const r = recv; r.prop = …`).
  *
- * Call-channel under-kill is deliberate and broad: any `fn(…recv…)` /
- * `fn(…recv.prop…)` can escape the validated object (`mutate(req)`,
- * `log(req.body)`, an earlier `exec(req.body)`). The sink’s own `(` must not
- * count — see `callChannel`.
+ * Call-channel under-kill is deliberate and broad. The sink’s own call must
+ * not count — see `callChannel`.
  */
 function otherChannelMutationIndex(
   text: string,
@@ -1574,23 +1637,7 @@ function otherChannelMutationIndex(
   push(new RegExp(String.raw`Object\s*\.\s*assign\s*\(\s*${recv}\b`));
   // delete recv / delete recv.prop / delete recv[…]
   push(new RegExp(String.raw`\bdelete\s+${recv}\b`));
-  if (callChannel.kind !== 'off') {
-    const excluded =
-      callChannel.kind === 'excludeOpens' ? new Set(callChannel.opens) : null;
-    // Broad on purpose (#4399): recv as any arg, including `recv.prop` inside
-    // the arg list. Object.assign is handled above (first-arg shape).
-    const callRe = new RegExp(
-      String.raw`(?<![\w$])(?!Object\s*\.\s*assign)(?:[A-Za-z_$][\w$]*\s*\.\s*)*[A-Za-z_$][\w$]*\s*\((?:[^()]*?\b)?${recv}\b`,
-      'g',
-    );
-    for (const m of text.matchAll(callRe)) {
-      const i = m.index ?? -1;
-      if (i < 0) continue;
-      const open = text.indexOf('(', i);
-      if (open >= 0 && excluded?.has(open)) continue;
-      idxs.push(i);
-    }
-  }
+  idxs.push(...callIndicesMentioningReceiver(text, receiver, callChannel));
   // Alias member writes: `r.body =` after `const r = recv`.
   for (const alias of aliasNames) {
     if (alias === receiver) continue;
@@ -1609,10 +1656,9 @@ function otherChannelMutationIndex(
  * Call-channel scan mode for one validated-path block relative to the sink.
  *
  * When the sink `(` cannot be pinned, excluding every same-leaf `(` we can
- * still see avoids `exec(recv…)` self-matching through the broad call regex
- * (and then `sameBlockWriteInvalidatesBarrier` treating `open < 0` as a hit).
- * Unreadable text drops the call arm for that block only — assign/delete/alias
- * still apply.
+ * still see avoids `exec(recv…)` self-matching. If the block text is
+ * unreadable (`/`), still scan other calls but skip the sink's callee leaf
+ * so a prior `mutate(req)` is not dropped (#4424).
  */
 function callChannelForBlock(
   block: FunctionCfg['blocks'][number],
@@ -1623,9 +1669,10 @@ function callChannelForBlock(
   const sinkOpen = sinkCallOpenIndex(block, sinkPoint, sinkSiteIndex);
   if (sinkOpen >= 0) return { kind: 'excludeOpens', opens: [sinkOpen] };
   const call = block.statements?.[sinkPoint.stmtIndex]?.sites?.[sinkSiteIndex];
-  if (call?.kind !== 'call' || !call.callee) return { kind: 'off' };
-  const opens = leafCallOpens(block.text, calleeLeaf(call.callee));
-  if (opens === undefined) return { kind: 'off' };
+  if (call?.kind !== 'call' || !call.callee) return { kind: 'all' };
+  const leaf = calleeLeaf(call.callee);
+  const opens = leafCallOpens(block.text, leaf);
+  if (opens === undefined) return { kind: 'excludeLeaves', leaves: [leaf] };
   return { kind: 'excludeOpens', opens };
 }
 

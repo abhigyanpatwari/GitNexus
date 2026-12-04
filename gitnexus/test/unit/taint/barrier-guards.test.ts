@@ -657,13 +657,27 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     ['delete', 'delete req.body;'],
     ['alias write', 'const r = req; r.body = req.query;'],
     ['mutating call', 'mutate(req);'],
+    ['mutating call with nested args', 'mutate(makeArg(), req);'],
     ['nested computed key', 'req[a[b]] = req.query;'],
     ['deeply nested computed key', 'req[a[b[c]]] = req.query;'],
   ])('does not suppress after %s on the validated object (#4399)', (_label, stmt) => {
     const { flows } = analyze(`
-      function f(req: any, attacker: any, a: any, b: any) {
+      function f(req: any, attacker: any, a: any, b: any, c: any) {
         if (!isValidHostName(req.body)) return;
         ${stmt}
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it('does not suppress after a computed write whose key contains a regex (#4424)', () => {
+    // balancedCloser cannot read `/…/`; under-kill the barrier on recv[.
+    const { flows } = analyze(`
+      function f(req: any) {
+        if (!isValidHostName(req.body)) return;
+        req[/[\\]]/.source] = req.query;
         exec(req.body);
       }
     `);
@@ -686,8 +700,8 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
 
   it('does not let an unpinable sink self-invalidate via the call channel (#4399)', () => {
     // A `/` in the sink block makes leafCallOpens unreadable (regex vs division),
-    // so the sink `(` cannot be pinned. The broad fn(recv) arm must not treat
-    // exec(req.body) itself as a mutation when open < 0.
+    // so the sink `(` cannot be pinned. excludeLeaves still skips exec(…) while
+    // keeping other call mutations visible.
     const { flows } = analyze(`
       function f(req: any, a: number, b: number) {
         if (!isValidHostName(req.body)) return;
@@ -697,6 +711,19 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     `);
     expect(flows.findings).toHaveLength(0);
     expect(flows.kills.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('still sees mutate(req) in an unreadable sink block (#4424)', () => {
+    const { flows } = analyze(`
+      function f(req: any, a: number, b: number) {
+        if (!isValidHostName(req.body)) return;
+        mutate(req);
+        const ratio = a / b;
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
   });
 
   it('does not suppress after the validated object binding is rebound', () => {
