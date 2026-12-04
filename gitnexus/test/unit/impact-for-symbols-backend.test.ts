@@ -57,7 +57,9 @@ type Result = {
 };
 type Internals = {
   ensureInitialized(): Promise<void>;
-  readToolMetadata(repo: typeof handle): Promise<{ indexCoverage?: { dirtyPaths?: string[] } } | null>;
+  readToolMetadata(
+    repo: typeof handle,
+  ): Promise<{ indexCoverage?: { dirtyPaths?: string[] } } | null>;
   impactForSymbols(repo: typeof handle, params: object): Promise<Result>;
 };
 
