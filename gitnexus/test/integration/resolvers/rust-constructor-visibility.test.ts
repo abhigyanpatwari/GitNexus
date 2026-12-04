@@ -2,6 +2,7 @@ import { describe, expect, it } from 'vitest';
 import { useFixture, type PipelineResult } from './helpers.js';
 
 function calls(result: PipelineResult, from: string) {
+  expect(result.graph.getNode(from), from).toBeDefined();
   return [...result.graph.iterRelationships()]
     .filter((edge) => edge.type === 'CALLS' && edge.sourceId === from)
     .map((edge) => edge.targetId)
@@ -42,6 +43,11 @@ for (const withManifest of [true, false]) {
       expect(calls(valid(), 'Function:src/consumer.rs:probe')).toEqual([
         'Function:src/build.rs:Part',
       ]);
+    });
+    it('requires a captured caller when checking a refusal', () => {
+      expect(() => calls(invalid(), 'Function:src/consumer.rs:missing_caller')).toThrow(
+        'Function:src/consumer.rs:missing_caller',
+      );
     });
     it('refuses the ambiguous value even when there is just one same-named function', () => {
       expect(calls(invalid(), 'Function:src/consumer.rs:illegal_constructor')).toEqual([]);

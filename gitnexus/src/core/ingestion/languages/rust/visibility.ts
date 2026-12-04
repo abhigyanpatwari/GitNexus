@@ -74,13 +74,37 @@ function* cfgGates(
   }
 }
 
-export function* rustCfgAttributes(node: SyntaxNode): Generator<boolean | undefined> {
+function* outerAttributes(node: SyntaxNode): Generator<SyntaxNode> {
   for (let attr = node.previousNamedSibling; attr; attr = attr.previousNamedSibling) {
     if (isComment(attr)) continue;
     if (attr.type !== 'attribute_item') break;
     const spec = attr.firstNamedChild;
-    yield* cfgGates(spec?.firstNamedChild?.text, spec?.childForFieldName('arguments'));
+    if (spec) yield spec;
   }
+}
+
+function exportsMacro(name: string | undefined, args?: SyntaxNode | null): boolean {
+  if (name === 'macro_export') return true;
+  if (name !== 'cfg_attr' || !args) return false;
+  const [predicate, ...attributes] = cfgOperands(args);
+  return (
+    cfgPredicate(predicate ?? []) === true &&
+    attributes.some(([attr, tree]) => exportsMacro(attr?.text, tree))
+  );
+}
+
+export function rustExportsMacro(node: SyntaxNode): boolean {
+  for (const spec of outerAttributes(node)) {
+    if (exportsMacro(spec.firstNamedChild?.text, spec.childForFieldName('arguments'))) {
+      return !isExcludedRustItem(node);
+    }
+  }
+  return false;
+}
+
+export function* rustCfgAttributes(node: SyntaxNode): Generator<boolean | undefined> {
+  for (const spec of outerAttributes(node))
+    yield* cfgGates(spec.firstNamedChild?.text, spec.childForFieldName('arguments'));
 }
 
 export function isExcludedRustItem(node: SyntaxNode): boolean {

@@ -1174,6 +1174,35 @@ describe.each([
   });
 });
 
+describe.each([
+  ['custom/root.rs', 'custom/root.rs', '#[macro_export]', true],
+  ['custom/root.rs', 'custom/macros.rs', '#[macro_export]', true],
+  ['src/main.rs', 'src/main.rs', '#[cfg_attr(all(), macro_export)]', true],
+  ['src/main.rs', 'src/macros.rs', '#[cfg_attr(all(), macro_export)]', true],
+  ['src/main.rs', 'src/macros.rs', '#[cfg_attr(any(), macro_export)]', false],
+  ['src/main.rs', 'src/macros.rs', '#[cfg_attr(all(), cfg(any()), macro_export)]', false],
+] as const)(
+  'crate-qualified macro from %s defined in %s with %s',
+  (root, definition, attr, visible) => {
+    const macro = attr + '\nmacro_rules! chant { () => { 41 }; }';
+    const files = {
+      'Cargo.toml': `[package]\nname="macro_probe"\nversion="0.1.0"\nedition="2021"\n[[bin]]\nname="macro_probe"\npath="${root}"\n`,
+      [definition]: macro,
+      [root]: [
+        definition === root ? macro : 'mod macros;',
+        'fn probe() -> u8 { crate::chant!() }',
+        'fn main() { println!("{}", probe()); }',
+      ].join('\n'),
+    };
+    const result = useRustFixture('rust-crate-qualified-macro', files, 'fallback');
+    it('binds only the exported macro', () => {
+      expect(targets(result(), 'USES', `Function:${root}:probe`)).toEqual(
+        visible ? [`Macro:${definition}:chant`] : [],
+      );
+    });
+  },
+);
+
 // C4: a glob that brings in no visible item still imports its module; rustc
 // resolves `use crate::secret::*` (warning: unused import) and runs.
 describe.each(MODES)('Rust glob of only invisible items (#4391) %s', (_label, mode) => {

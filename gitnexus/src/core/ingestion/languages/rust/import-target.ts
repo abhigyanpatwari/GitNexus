@@ -212,21 +212,25 @@ export function rustMacroDefs(
   });
 }
 
-/**
- * The `#[macro_export]` macros named `name` (any name when absent) of the crate
- * `root` is the layout root of: `crate::name` there names them.
- */
+function macroRootsOf(file: string, context: ImportResolutionWorkspace): ReadonlySet<string> {
+  const locations = rustModuleLocations(file, '', ['crate'], false, context);
+  if (locations !== undefined) return new Set(locations.map((root) => root.file));
+  const root = rustLayoutCrateRootOf(file, context, context.allFilePaths);
+  return new Set(root === null ? [] : [root]);
+}
+
+/** Exported macros published by the crate whose entry file is `root`. */
 function exportedMacrosOf(
   root: string,
   name: string | undefined,
-  workspace: ImportWorkspace,
-  files: ReadonlySet<string>,
+  context: ImportResolutionWorkspace,
 ): readonly SymbolDefinition[] {
+  const workspace = workspaceFor(context);
   const defs =
     name === undefined
       ? [...workspace.exportedMacros.values()].flat()
       : (workspace.exportedMacros.get(name) ?? []);
-  return defs.filter((def) => layoutCrateRootOf(def.filePath, workspace, files) === root);
+  return defs.filter((def) => macroRootsOf(def.filePath, context).has(root));
 }
 
 /** The crate root `file` belongs to by the layout's module tree; null for none. */
@@ -273,14 +277,22 @@ export function rustLayoutCrateRootOf(
   return layoutCrateRootOf(file, workspaceFor(context), files);
 }
 
-/** `#[macro_export]` macros named `name` of `root`'s crate. */
+/** A qualified invocation must reach the same definition in every target compiling the caller. */
 export function rustCrateMacros(
-  root: string,
+  caller: string,
   name: string,
-  context: ImportResolutionContext,
-  files: ReadonlySet<string>,
+  context: ImportResolutionWorkspace,
 ): readonly SymbolDefinition[] {
-  return exportedMacrosOf(root, name, workspaceFor(context), files);
+  const defs = workspaceFor(context).exportedMacros.get(name);
+  if (!defs) return [];
+  const roots = macroRootsOf(caller, context);
+  return defs.filter((def) => {
+    if (def.filePath === caller) return true;
+    if (!roots.size) return false;
+    const owners = macroRootsOf(def.filePath, context);
+    for (const root of roots) if (!owners.has(root)) return false;
+    return true;
+  });
 }
 
 /** Visible imports of the requested macro in the module named by its path. */
@@ -348,9 +360,11 @@ export function rustWildcardNames(
   const definitions = workspace.definitionsByFile.get(file.filePath);
   const reexports = workspace.reexportsByFile.get(file.filePath);
   const files = projections(workspace).filePaths;
-  const rootMacros = exportedMacrosOf(file.filePath, undefined, workspace, files).map(
-    (def) => def.qualifiedName?.split('.').pop() ?? '',
-  );
+  const rootMacros = exportedMacrosOf(file.filePath, undefined, {
+    parsedFiles,
+    allFilePaths: files,
+    resolutionConfig: undefined,
+  }).map((def) => def.qualifiedName?.split('.').pop() ?? '');
   const names = availableNames.filter((name) => {
     const defs = definitions?.get(name);
     return (
@@ -379,7 +393,11 @@ export function rustModuleItemsNamed(
   const files = projections(workspace).filePaths;
   return [
     ...defs.filter((def) => workspace.fileModuleItems.has(def.nodeId)),
-    ...exportedMacrosOf(file.filePath, name, workspace, files),
+    ...exportedMacrosOf(file.filePath, name, {
+      parsedFiles,
+      allFilePaths: files,
+      resolutionConfig: undefined,
+    }),
   ];
 }
 
@@ -1364,7 +1382,11 @@ function legacyCrateTarget(
     const macros =
       root === null || context === undefined || name === undefined
         ? []
-        : exportedMacrosOf(root, name, workspaceFor(context), allFilePaths);
+        : exportedMacrosOf(root, name, {
+            parsedFiles: context.parsedFiles,
+            allFilePaths,
+            resolutionConfig: undefined,
+          });
     const [only, ...more] = [...new Set(macros.map((def) => def.filePath))];
     if (only === undefined) return root;
     return more.length === 0 ? only : [only, ...more];

@@ -11,7 +11,6 @@ import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexe
 import {
   rustCrateMacros,
   rustLayoutChildFile,
-  rustLayoutCrateRootOf,
   rustLayoutParentFile,
   rustMacroDefs,
   rustMacroFactsOf,
@@ -236,8 +235,6 @@ export function populateRustMacroScopes(
   };
 
   const bindPathMacros = (file: ParsedFile): void => {
-    const root = rustLayoutCrateRootOf(file.filePath, context, files);
-    if (root === null) return;
     const invoked = new Set<string>();
     for (const site of file.referenceSites) {
       if (site.kind !== 'macro') continue;
@@ -247,7 +244,7 @@ export function populateRustMacroScopes(
       const name = canonicalRustIdent(tail.split('::').at(-1) ?? tail);
       const defs = tail.includes('::')
         ? qualifiedMacros(crateMacroRead(site, name), file, indexes, context)
-        : rustCrateMacros(root, name, context, files);
+        : rustCrateMacros(file.filePath, name, context);
       for (const def of defs) bind(site.inScope, site.name, def);
     }
     bindRawMacroAliases(file, invoked);

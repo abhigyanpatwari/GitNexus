@@ -444,13 +444,19 @@ describe('wildcard collisions confined to their namespace', () => {
     const consumer = mkFile('consumer', {
       parsedImports: [{ kind: 'wildcard', targetRaw: 'hidden', reexportsName: false }],
     });
+    const checked: [string, string][] = [];
     const out = finalizeScopeModel([hidden, consumer], {
       hooks: {
         resolveImportTarget: (targetRaw) => targetRaw,
         wildcardCollisionIsAmbiguous: true,
-        wildcardCollisionNamespaces: () => [],
+        filterWildcardNames: (_scope, names) => names,
+        wildcardCollisionNamespaces: (definition, importingFile) => {
+          checked.push([definition.nodeId, importingFile]);
+          return [];
+        },
       },
     });
+    expect(checked).toContainEqual(['hidden:secret', consumer.filePath]);
     const edges = out.imports.edgesAt(consumer.moduleScope) ?? [];
     expect(
       edges.map((e) => ({ kind: e.kind, targetFile: e.targetFile, targetDefId: e.targetDefId })),

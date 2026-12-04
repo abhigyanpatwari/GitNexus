@@ -16,7 +16,12 @@ import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
-import { isExcludedRustItem, rustVisibilityTokens, canonicalRustIdent } from './visibility.js';
+import {
+  isExcludedRustItem,
+  rustExportsMacro,
+  rustVisibilityTokens,
+  canonicalRustIdent,
+} from './visibility.js';
 import { rustModuleDeclarations, type RustModuleDeclaration } from './cargo-module-files.js';
 import { collectRustNameClaims } from './lexical-bindings.js';
 
@@ -78,7 +83,7 @@ function rustInlineModulePath(node: SyntaxNode): readonly string[] | null {
 function rustVisibilityRestriction(item: SyntaxNode, inline: readonly string[]): string | null {
   // `#[macro_export]` makes a macro an item of the crate root, public to every
   // crate; it is no item of its own module (`crate::a::m!` is E0433).
-  if (item.type === 'macro_definition' && hasAttribute(item, 'macro_export')) return null;
+  if (item.type === 'macro_definition' && rustExportsMacro(item)) return null;
   const modifier = item.namedChildren.find((child) => child.type === 'visibility_modifier');
   return restrictionOfModifier(modifier, inline);
 }
@@ -185,7 +190,7 @@ function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
     if (name === undefined) continue;
     const line = node.startPosition.row + 1;
     if (node.type === 'macro_definition') {
-      macros.push({ name, line, exported: hasAttribute(node, 'macro_export') });
+      macros.push({ name, line, exported: rustExportsMacro(node) });
     } else if (node.type === 'mod_item' && node.childForFieldName('body') === null) {
       mods.push({
         name: name.replace(/^r#/, ''),
