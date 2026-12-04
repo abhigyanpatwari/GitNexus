@@ -15,6 +15,7 @@ export {
   EMBEDDING_TABLE_NAME,
 } from './lbug/schema-constants.js';
 export type { NodeTableName, RelType } from './lbug/schema-constants.js';
+export { escapeCypherString } from './lbug/cypher-escape.js';
 
 // Language support
 export { SupportedLanguages } from './languages.js';
@@ -144,6 +145,8 @@ export { createGroupedImportVisibility } from './scope-resolution/import-groups.
 export {
   createEagerImportVisibility,
   importTargetDirectory,
+  importEdgeFiles,
+  importEdgeNamesFiles,
   isSelectableImport,
 } from './scope-resolution/import-visibility.js';
 export type {
@@ -154,6 +157,7 @@ export type {
   FinalizedScc,
   FinalizeStats,
   AmbiguousWildcardExport,
+  GroupedImportKind,
 } from './scope-resolution/finalize-algorithm.js';
 
 // Scope-aware registries + 7-step lookup (RFC §4; Ring 2 SHARED #917)
