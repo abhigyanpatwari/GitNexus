@@ -231,6 +231,9 @@ export function generateGitNexusContent(
         .map((skill) => `| ${skill.agentTableTask} | \`.claude/skills/${skill.name}/SKILL.md\` |`)
         .join('\n');
 
+  // The guide skill is part of that install, so it is named only when skills are present.
+  const guidePointer = skipSkills ? ' are also available' : ': see `gitnexus-guide`';
+
   const tableBody = [standardSkillsRows, generatedRows].filter(Boolean).join('\n');
   const skillsTable = tableBody
     ? `| Task | Read this skill file |
@@ -311,7 +314,7 @@ ${MCP_CHECKOUT_GUIDANCE}
 | \`gitnexus://repo/${projectName}/process/{processName}\` | Step-by-step execution trace |
 | \`gitnexus://repo/${projectName}/schema\` | Graph schema for Cypher |
 
-\`gitnexus://repos\`, \`gitnexus://setup\`, \`gitnexus://repo/${projectName}/cluster/{clusterName}\`, and group \`contracts\`/\`status\` URIs${skipSkills ? ' are also available' : ': see \`gitnexus-guide\`'}.
+\`gitnexus://repos\`, \`gitnexus://setup\`, \`gitnexus://repo/${projectName}/cluster/{clusterName}\`, and group \`contracts\`/\`status\` URIs${guidePointer}.
 
 ${
   groupNames && groupNames.length > 0
