@@ -539,7 +539,16 @@ export interface ImportEdge {
   readonly localName: string;
   /** Namespace-import alias syntax, retained for providers whose unaliased imports bind a path prefix. */
   readonly explicitAlias?: boolean;
-  /** Exporting file; `null` only when `kind === 'dynamic-unresolved'`. */
+  /**
+   * Exporting file; `null` when the edge names no single file: a
+   * `dynamic-unresolved` import, an import whose target file could not be
+   * found (`resolveImportTarget` returned `null`; the edge is also
+   * `linkStatus: 'unresolved'`), a grouped namespace statement edge
+   * (`groupsFiles`, files from `ImportVisibility.groupTargets`), or the
+   * `via` edge of a grouped wildcard (no `groupsFiles`; its files are
+   * reached through `ImportVisibility.forEachTarget`). An edge whose file was found but whose name did not link
+   * keeps its file.
+   */
   readonly targetFile: string | null;
   /** The module object a forwarded namespace denotes. The dependency still names targetFile. */
   readonly namespaceTargetFile?: string;
@@ -593,6 +602,14 @@ export interface ImportEdge {
   readonly runsOnlyWhenCalled?: boolean;
   /** Set to `'unresolved'` when the SCC fixpoint could not link this edge. */
   readonly linkStatus?: 'unresolved';
+  /**
+   * The edge is a module import statement stored once for a list of files
+   * (an import group, see `import-groups.ts`). It names no single file:
+   * `targetFile` is null and `ImportVisibility.groupTargets` returns the
+   * files. Ask `importEdgeNamesFiles` / `importEdgeFiles` rather than testing
+   * `targetFile` directly.
+   */
+  readonly groupsFiles?: true;
 }
 
 // ─── §2.3 BindingRef ────────────────────────────────────────────────────────
@@ -676,6 +693,14 @@ export interface TypeRef {
    * `false`) for every other binding, so an older ParsedFile reads the same.
    */
   readonly awaited?: true;
+  /**
+   * The binding names the class of the RECEIVER a member is called on, not a
+   * fixed class (PEP 673 `-> Self`). `rawName` names the declaring class, the
+   * answer when no receiver is known; a lookup through a subclass receiver
+   * answers that subclass. Set by the scope extractor from a
+   * `@type-binding.receiver-relative` capture. Absent (never `false`) otherwise.
+   */
+  readonly receiverRelative?: true;
   /** Anchor for resolving `rawName` — the scope where the annotation/inference was written. */
   readonly declaredAtScope: ScopeId;
   readonly source:

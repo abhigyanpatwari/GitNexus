@@ -72,6 +72,9 @@ export interface EsmExportEvidence {
    *  wrapper call (`export default memo(<id>)`): exported as a runtime value,
    *  so a type of the same name stays private. */
   readonly wrappedDefaultLocal?: string;
+  /** The local an aliased default names (`const Wrapped = memo(Card); export
+   *  default Wrapped`): exported, as the default's value, but under no name. */
+  readonly defaultAlias?: string;
 }
 
 /** Read binding patterns, never initializer expressions or property keys. */
@@ -333,6 +336,49 @@ function wrappedDefaultLocal(call: SyntaxNode, root: SyntaxNode): string | undef
     : undefined;
 }
 
+/** A local published as the default. `wrapped`: only its runtime value is. */
+interface PublishedDefault {
+  readonly local: string;
+  readonly wrapped: boolean;
+  /** The spelled local when it is an alias of `local`. */
+  readonly alias?: string;
+}
+
+/**
+ * A default naming `name` (`export default Wrapped`, `export { Wrapped as
+ * default }`) publishes the local component it is an alias of
+ * (`const Wrapped = memo(Card)` → `Card`), or else `name` itself.
+ */
+function namedDefault(root: SyntaxNode, name: string): PublishedDefault {
+  const component = resolveLocalComponent(root, name);
+  return component === undefined || component === name
+    ? { local: name, wrapped: false }
+    : { local: component, wrapped: true, alias: name };
+}
+
+/** `f` in `export default f`, `(f)`, `f as T` and TS `export = f`. */
+function exportedIdentifier(value: SyntaxNode): string | undefined {
+  const target = unwrapTransparentExpression(value);
+  return target.type === 'identifier' ? decodeIdentifierEscapes(target.text) : undefined;
+}
+
+/**
+ * The local `export default <value>` publishes: `f` or what it is an alias
+ * of, or the top-level component a wrapper call stands for (`memo(Card)` →
+ * `Card`). Also under `as` / `satisfies` / parentheses.
+ */
+function defaultExportLocal(stmt: SyntaxNode, root: SyntaxNode): PublishedDefault | undefined {
+  const value = stmt.childForFieldName('value');
+  if (value === null || !isDefaultExportStatement(stmt)) return undefined;
+  const target = unwrapTransparentExpression(value);
+  if (target.type === 'call_expression') {
+    const local = wrappedDefaultLocal(target, root);
+    return local === undefined ? undefined : { local, wrapped: true };
+  }
+  const name = exportedIdentifier(target);
+  return name === undefined ? undefined : namedDefault(root, name);
+}
+
 /** Static dot and bracket spellings of the same CommonJS export object. */
 function isModuleExportsReference(node: SyntaxNode): boolean {
   const object = node.childForFieldName('object');
@@ -496,8 +542,7 @@ export function collectEsmExportEvidence(
   const namedLocals = new Set<string>();
   let localSpecifiers: Map<string, LocalExportSpecifier[]> | undefined;
   // Every local named as the default; two different ones (invalid input) name none.
-  const defaultLocals = new Set<string>();
-  let wrappedLocal: string | undefined;
+  const defaults: PublishedDefault[] = [];
   // Any CommonJS export surface anywhere in the file — a direct `module.exports
   // = …`, an alias (`const m = module.exports; m.x = …`), an `exports.x` — means
   // "not under `export`" says nothing.
@@ -520,38 +565,32 @@ export function collectEsmExportEvidence(
             }
             entries.push({ publicName, typeOnly });
             if (!typeOnly && canonicalModuleExportName(publicName.text) === 'default')
-              defaultLocals.add(name);
+              defaults.push(namedDefault(root, name));
           }
-        } else if (child.type === 'identifier') {
+        } else {
           // `export default f;` and TS `export = f;`. Only the former names a
           // default: `export =` binds `import X from` only under esModuleInterop.
-          namedLocals.add(decodeIdentifierEscapes(child.text));
-          if (isDefaultExportStatement(stmt))
-            defaultLocals.add(decodeIdentifierEscapes(child.text));
-        } else if (isDefaultExportStatement(stmt)) {
-          // `export default memo(Card)`, also under `as` / `satisfies` / parentheses.
-          const value = unwrapTransparentExpression(child);
-          const wrapped =
-            value.type === 'call_expression' ? wrappedDefaultLocal(value, root) : undefined;
-          if (wrapped !== undefined) {
-            defaultLocals.add(wrapped);
-            wrappedLocal = wrapped;
-          }
+          const name = exportedIdentifier(child);
+          if (name !== undefined) namedLocals.add(name);
         }
       }
+      const published = defaultExportLocal(stmt, root);
+      if (published !== undefined) defaults.push(published);
     } else if (format !== 'esm' && hasTopLevelThisExportAssignment(stmt)) {
       commonJs = true;
     }
   }
+  const defaultLocals = new Set(defaults.map(({ local }) => local));
   const [defaultLocal] = defaultLocals.size === 1 ? defaultLocals : [];
+  const wrapped = defaults.find(
+    (published) => published.wrapped && published.local === defaultLocal,
+  );
   return {
     namedLocals,
     localSpecifiers,
     commonJs,
     defaultLocal,
-    ...(wrappedLocal !== undefined && wrappedLocal === defaultLocal
-      ? { wrappedDefaultLocal: wrappedLocal }
-      : {}),
+    ...(wrapped && { wrappedDefaultLocal: wrapped.local, defaultAlias: wrapped.alias }),
     ...(commonJs &&
       format !== 'commonjs' && {
         conditionalEsmExports: {
@@ -616,8 +655,11 @@ export function namedEsmPublications(
   evidence: EsmExportEvidence,
   isDefault: boolean,
 ): { namedExports: string[]; typeOnlyExports?: string[] } | undefined {
-  const specifiers = evidence.localSpecifiers?.get(decodeIdentifierEscapes(nameNode.text));
-  if (!isDefault && !specifiers) return undefined;
+  const name = decodeIdentifierEscapes(nameNode.text);
+  const specifiers = evidence.localSpecifiers?.get(name);
+  // An aliased default publishes its value as the default, not its own name.
+  const defaultOnly = isDefault || evidence.defaultAlias === name;
+  if (!defaultOnly && !specifiers) return undefined;
   const names = new Set<string>();
   const erased = new Set<string>();
   for (const { publicName, typeOnly } of specifiers ?? []) {
@@ -629,7 +671,7 @@ export function namedEsmPublications(
   if (hasNamedExportDeclaration(nameNode)) names.add(nameNode.text);
   if (isDefault) erased.delete('default');
   removeValueExports(erased, names);
-  if (!isDefault && erased.size === 0 && names.size === 1 && names.has(nameNode.text))
+  if (!defaultOnly && erased.size === 0 && names.size === 1 && names.has(nameNode.text))
     return undefined;
   return {
     namedExports: [...names],

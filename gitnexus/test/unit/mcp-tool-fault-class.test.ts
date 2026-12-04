@@ -141,7 +141,7 @@ describe('tools/call fault class', () => {
     expect(response.meta?.[KEY]).toBe('client');
   });
 
-  it('U5 (compat): returned { error } text is the result JSON plus the hint', async () => {
+  it('U5 (compat): returned { error } text is the result JSON with the hint as next', async () => {
     const result = { error: 'Symbol not found' };
     const args = { name: 'auth' };
     const response = await callTool(
@@ -152,7 +152,7 @@ describe('tools/call fault class', () => {
     expect(response).not.toHaveProperty('isError');
     expect(response.contentCount).toBe(1);
     expect(response.text).toBe(
-      '{"error":"Symbol not found"}\n\n---\n**Next:** If planning changes, use impact({target: "auth", direction: "upstream"}) to check blast radius. To see execution flows, READ gitnexus://repo/{name}/processes.',
+      '{"error":"Symbol not found","next":"If planning changes, use impact({target: \\"auth\\", direction: \\"upstream\\"}) to check blast radius. To see execution flows, READ gitnexus://repo/{name}/processes."}',
     );
   });
 
@@ -211,6 +211,31 @@ describe('tools/call fault class', () => {
     expect(response).toMatchObject({ isError: true, text: '{"error":"Increase maxTokens"}' });
     expect(response.meta?.[KEY]).toBe('server');
   });
+
+  // query and context trim their lists to the budget too, with the same error
+  // when what remains cannot fit.
+  it.each([
+    ['query', { search_query: 'auth', maxTokens: 1 }, 'client'],
+    ['context', { name: 'auth', maxTokens: 1 }, 'client'],
+    ['query', { search_query: 'auth' }, 'server'],
+    ['context', { name: 'auth' }, 'server'],
+  ] as const)(
+    'a %s budget too small for the result (%j) is a %s fault',
+    async (tool, args, fault) => {
+      if (!('maxTokens' in args)) vi.stubEnv('GITNEXUS_MCP_DEFAULT_MAX_TOKENS', '1');
+      const response = await callTool(
+        mockBackend(async () => ({
+          status: 'found',
+          symbol: { uid: 'Function:auth', name: 'auth', filePath: 'x'.repeat(4000) },
+          processes: [{ summary: 'x'.repeat(4000) }],
+        })),
+        tool,
+        args,
+      );
+      expect(response.isError).toBe(true);
+      expect(response.meta?.[KEY]).toBe(fault);
+    },
+  );
 
   it('U8 (compat): impact budget error text', async () => {
     const response = await callTool(

@@ -268,9 +268,11 @@
  *   - Node identity: same `generateId(...)` helper, same qualified-name
  *     keyspace, same File/Folder/Method/Class node labels.
  *   - Edge vocabulary: `'import-resolved' | 'global' | 'local-call' |
- *     'same-file' | 'interface-dispatch' | 'read' | 'write' |
- *     'global-name-fallback'` (see `passes/receiver-bound-calls.ts` /
- *     `passes/free-call-fallback.ts` for the scope-resolution emitters).
+ *     'same-file' | 'interface-dispatch' | 'interface-dispatch-self' |
+ *     'read' | 'write' | 'global-name-fallback'` (see
+ *     `passes/receiver-bound-calls.ts` / `passes/free-call-fallback.ts`
+ *     for the scope-resolution emitters; `interface-dispatch-self` is the
+ *     over-approx self-loop form of interface-dispatch — #2836).
  *   - Overload disambiguation: resolvers use
  *     `generateId('Method', ...)` suffixed with `parameterTypes` when a
  *     method has overloads — see `graph-bridge/ids.ts`.
@@ -290,6 +292,8 @@ import type {
   CallResultAssignmentSite,
   Callsite,
   ConstraintContext,
+  GroupedImportKind,
+  ImportEdge,
   ParsedFile,
   ParsedImport,
   ReferenceSite,
@@ -418,24 +422,47 @@ export interface ScopeResolver {
   readonly importEdgeReason: string;
 
   /** Name the files that supply what a source file takes through its on-demand
-   * (wildcard) imports. Only languages whose wildcards do not execute their
-   * targets may opt in. The finalizer's imports remain intact for lookup; this
-   * narrows persisted File→File edges only.
+   * imports: a wildcard, or a module or package import that makes every file
+   * of the module visible without binding a name per file. Only languages
+   * whose on-demand imports do not execute their targets may opt in. The
+   * finalizer's imports remain intact for lookup; this narrows persisted
+   * File→File edges only.
    *
-   * The answer governs EVERY `wildcard-expanded` import edge of the file,
-   * whatever statement produced it: an edge whose target is absent from the
-   * returned set is not persisted, so an empty set drops them all. A provider
-   * that cannot decide one kind of wildcard must put that wildcard's targets
-   * in the set. Return undefined when capture or binding evidence is
-   * incomplete; every edge of the file is then kept.
+   * The answer governs EVERY import edge of the file whose kind is listed in
+   * `onDemandImportEdgeKinds`, whatever statement produced it: an edge whose
+   * target is absent from the returned set is not persisted, so an empty set
+   * drops them all. A provider that cannot decide one such import must put
+   * that import's targets in the set, and so must it for a target whose own
+   * evidence is missing or incomplete (facts that met a form they do not
+   * model, or failed to gather). Return undefined when the source file's
+   * capture or binding evidence is incomplete; every edge of the file is then
+   * kept.
+   * `parsedFileOf` returns the parsed file of a target in the same pass, so
+   * a provider can read facts the target recorded about itself
+   * (`graph-bridge/on-demand-targets.ts` lists the candidates, one shared
+   * list per group, so a provider can index each list once; a statement
+   * split around files that bind its name yields several lists).
    *
    * Facts must survive ParsedFile hydration. The hook receives no source text,
-   * must never reparse a cached file, and must not read `parsed.scopes`: the
-   * emit phase may already have released them to disk. */
+   * must never reparse a cached file, and must not read `scopes` of any parsed
+   * file: the emit phase may already have released them to disk. */
   readonly onDemandImportTargets?: (
     parsed: ParsedFile,
     indexes: ScopeResolutionIndexes,
+    parsedFileOf: (filePath: string) => ParsedFile | undefined,
+    /** The files the resolved references (CALLS, ACCESSES, EXTENDS,
+     *  IMPLEMENTS) of a file land in: a provider that selects by its own
+     *  facts can keep these too, so a reference resolution proves is never
+     *  left without its import edge. */
+    resolvedFilesOf?: (filePath: string) => ReadonlySet<string>,
   ) => ReadonlySet<string> | undefined;
+
+  /** Finalized import-edge kinds whose persisted File→File edges
+   * `onDemandImportTargets` governs. Default `['wildcard-expanded']`. A
+   * language whose ordinary import makes every declaration of a multi-file
+   * module or package visible, without binding names per file, lists the kind
+   * its edges carry. Edges of any other kind are always persisted. */
+  readonly onDemandImportEdgeKinds?: readonly ImportEdge['kind'][];
 
   /** Store a wildcard import that `resolveImportTarget` answers with a list
    * of files as ONE group over that list, instead of one import edge per
@@ -452,6 +479,29 @@ export interface ScopeResolver {
    * longer lists a grouped import. Compare both forms through the pipeline
    * before opting in. Default: one edge per file. */
   readonly groupsWildcardImportTargets?: boolean;
+
+  /** `ParsedImport` kinds whose statements finalize may store as groups (only
+   * `namespace` besides `wildcard`), under the rules of
+   * `FinalizeHooks.groupsWildcardTargets`.
+   * A file through which a `namespace` statement binds a definition (one
+   * named after the import) keeps its own per-file edge; the runs of files
+   * between such files are stored as groups. A group is left out of
+   * `ImportVisibility.edgesAt`; readers that select imports by name or kind
+   * read `statementsAt`, which lists each group as one statement edge, and
+   * `importEdgeFiles` / `groupTargets` for its files. A provider hook that
+   * reads namespace targets from `edgesAt` must move to those first. Return
+   * the same array for every importer of the same module, so the module is
+   * stored once; an importer inside the module it imports may get its own
+   * list (the module's files without itself), which is stored apart.
+   *
+   * Comparing the two forms through the pipeline
+   * (`GITNEXUS_DISABLE_IMPORT_GROUPS=1`) is not enough before opting in: a
+   * reader's answer can differ without changing the graph (a claim's status,
+   * for example). Run the reader-parity harness
+   * (`test/integration/resolvers/import-reader-parity.test.ts`) and the rename
+   * parity test (`test/unit/rename-swift-module-import.test.ts`) over the
+   * provider's shapes. Default: none. */
+  readonly groupsImportTargetKinds?: readonly GroupedImportKind[];
 
   // ─── Pipeline hooks ────────────────────────────────────────────────────────
 
@@ -1069,9 +1119,37 @@ export interface ScopeResolver {
    * and refusing it would delete real edges (C++ arity-narrowed overloads
    * across two headers). With unfiltered wildcards, finalize builds the module's
    * public export surface and uses it for namespace chains and named imports.
-   * Forwarded to `FinalizeHooks.wildcardCollisionIsAmbiguous`.
+   * Also refuses a name two wildcards in one binding scope supply as different
+   * declarations (Rust glob imports). Forwarded to
+   * `FinalizeHooks.wildcardCollisionIsAmbiguous`.
    */
   readonly exclusiveWildcardReexports?: boolean;
+
+  /**
+   * The namespaces a declaration's name occupies as `importingFile` sees it,
+   * for the binding-scope collisions `exclusiveWildcardReexports` refuses: two
+   * wildcard bindings of one name in one scope collide only within a shared
+   * namespace (Rust's types, values and macros), and a declaration the
+   * importer cannot see (`[]`) is not brought in by a wildcard, so it takes no
+   * part. Omitted, every declaration is visible and shares one namespace.
+   * Forwarded to
+   * `FinalizeHooks.wildcardCollisionNamespaces`.
+   */
+  readonly wildcardCollisionNamespaces?: (
+    def: SymbolDefinition,
+    importingFile: string,
+  ) => readonly string[];
+
+  /**
+   * The declarations the module scope publishes under `name` by itself, one
+   * per namespace it keeps apart (Rust's `pub mod x;` beside `pub fn x()`).
+   * Forwarded to `FinalizeHooks.moduleItemsNamed`.
+   */
+  readonly moduleItemsNamed?: (
+    targetModuleScope: ScopeId,
+    name: string,
+    parsedFiles: readonly ParsedFile[],
+  ) => readonly SymbolDefinition[];
 
   /**
    * A named import or named re-export can only bind to a MODULE-LEVEL
