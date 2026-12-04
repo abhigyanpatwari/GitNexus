@@ -135,6 +135,22 @@ public static class Probe {
   'App/Program.cs': program,
 };
 
+// Props switch the default items off, so App does not compile its own Skipped.cs and the call
+// binds the type in the referenced Lib: the program prints Lib/Widget.cs. Main records no target
+// for the two same-named types, and this head must not pick the file the compiler leaves out.
+const excludedSources = {
+  'App/Directory.Build.props': `<Project>
+  <PropertyGroup><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup>
+  <ItemGroup><Compile Include="$(MSBuildProjectDirectory)/Probe.cs;$(MSBuildProjectDirectory)/Program.cs" /></ItemGroup>
+</Project>`,
+  'App/App.csproj': exe('<ItemGroup><ProjectReference Include="../Lib/Lib.csproj" /></ItemGroup>'),
+  'App/Skipped.cs': origin('Lib', 'Widget', 'App/Skipped.cs'),
+  'App/Probe.cs': probe,
+  'App/Program.cs': program,
+  'Lib/Lib.csproj': library(),
+  'Lib/Widget.cs': origin('Lib', 'Widget', 'Lib/Widget.cs'),
+};
+
 // The scan stops at 24 directories deep, so the referenced Lib.csproj below is never found.
 const depth = Array.from({ length: 26 }, (_, index) => `d${index + 1}`).join('/');
 const deepSources = {
@@ -158,6 +174,7 @@ describe('C# qualified constructors keep their edge when project ownership is un
   const conditional = usePersistedMethodCalls(conditionalSources);
   const viaTargets = usePersistedMethodCalls(targetsSources);
   const rejected = usePersistedMethodCalls(rejectedSources);
+  const excluded = usePersistedMethodCalls(excludedSources);
   const deep = usePersistedMethodCalls(deepSources);
 
   it('binds in a directory without project files and still refuses the wrong namespace', () => {
@@ -199,6 +216,13 @@ describe('C# qualified constructors keep their edge when project ownership is un
     expect(rejected.targetsOf('Method:App/Own.cs:Probe.Bound#0')).toEqual([real]);
     // The compiler rejects this call (CS0234); main also links the name, and so does this head.
     expect(rejected.targetsOf('Method:App/Own.cs:Probe.Rejected#0')).toEqual([ghost]);
+  });
+
+  it('does not bind a file that imported props leave out of the compilation', () => {
+    const skipped = 'Constructor:App/Skipped.cs:Widget.Widget#1';
+    const real = 'Constructor:Lib/Widget.cs:Widget.Widget#1';
+    expect(excluded.declarations.has(skipped) && excluded.declarations.has(real)).toBe(true);
+    expect(excluded.targetsOf('Method:App/Probe.cs:Probe.Bound#0')).toEqual([]);
   });
 
   it('binds through a project reference the depth-capped scan never found', () => {

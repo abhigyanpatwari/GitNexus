@@ -468,6 +468,35 @@ describe('C# constructor compilation scope', () => {
     expect((await projects(manifests)).opaque).toBe(opaque);
   });
 
+  // An import can switch the default items off, so a file the project would compile by default
+  // has no known owner. A literal Compile item is still known.
+  it.each<[string, Record<string, string>]>([
+    ['an import without an SDK', { 'P/P.csproj': '<Import Project="../x.props"/>' }],
+    [
+      'a Directory.Build.targets that turns the default items off',
+      {
+        'P/Directory.Build.targets':
+          '<Project><PropertyGroup><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup></Project>',
+        'P/P.csproj': '',
+      },
+    ],
+  ])('leaves default membership unknown for %s', async (_name, manifests) => {
+    const scope = await projects({
+      ...manifests,
+      'P/P.csproj': `${manifests['P/P.csproj']}<ItemGroup><Compile Include="Listed.cs"/></ItemGroup>`,
+    });
+    expect(scope.owners('P/Default.cs')).toBeUndefined();
+    expectIds(scope.owners('P/Listed.cs'), ['P/P.csproj']);
+  });
+
+  it('keeps default membership when a Directory.Build file touches no input', async () => {
+    const scope = await projects({
+      'Directory.Build.props': '<Project><PropertyGroup><A>1</A></PropertyGroup></Project>',
+      'P/P.csproj': '',
+    });
+    expectIds(scope.owners('P/Default.cs'), ['P/P.csproj']);
+  });
+
   it('reports opaque when the shared scan was truncated, even without projects', async () => {
     expect((await projects({ 'P/P.csproj': '' }, { truncated: true })).opaque).toBe(true);
     const empty = await loadCsharpConstructorProjects(root, [], true);

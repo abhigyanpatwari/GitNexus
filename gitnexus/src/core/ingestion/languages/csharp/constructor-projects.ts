@@ -217,6 +217,12 @@ function forgetMembership(manifest: ProjectManifest): void {
   for (const file of manifest.files.keys()) manifest.files.set(file, undefined);
 }
 
+/** An import can switch the default items off, so only literal Compile items stay known. */
+function markImportedInputs(manifest: ProjectManifest): void {
+  manifest.opaque = true;
+  if (manifest.defaults) manifest.defaults = undefined;
+}
+
 function removeMatching(manifest: ProjectManifest, pattern: RegExp): void {
   manifest.removed.push(pattern);
   for (const file of manifest.files.keys()) if (pattern.test(file)) manifest.files.set(file, false);
@@ -350,7 +356,7 @@ function fillManifest(root: string, project: string, manifest: ProjectManifest, 
   const groups = items(parsed.ItemGroup);
   const properties = items(parsed.PropertyGroup);
   manifest.defaults = usesSdk(parsed) ? defaultCompileItems(properties) : false;
-  manifest.opaque = importsWithoutSdk(parsed);
+  if (importsWithoutSdk(parsed)) markImportedInputs(manifest);
   readCompileItems(root, project, manifest, groups);
   // An Update/Remove or item-definition default can change the aliases of an earlier Include.
   const redefinesItems = groups.some((group) =>
@@ -457,7 +463,7 @@ async function markImportedCompileInputs(
   });
   const risky = new Set(files.filter((_file, index) => mayCompile[index] !== false));
   for (const [project, manifest] of manifests) {
-    if (propsFilesFor(project).some((file) => risky.has(file))) manifest.opaque = true;
+    if (propsFilesFor(project).some((file) => risky.has(file))) markImportedInputs(manifest);
   }
 }
 
