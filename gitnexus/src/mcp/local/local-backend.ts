@@ -7031,6 +7031,7 @@ export class LocalBackend {
     // `n.filePath IN $paths` is the batch-wide prefilter `detectChanges`
     // documents: redundant with `= b.path`, but it keeps the engine from
     // materialising the whole node table under the UNWIND cross product.
+    // determinism: probe — overflow rows (> MAX_SYMBOL_QUERY_ROWS) are discarded and retried per file or marked lookup-failed; when the limit does not bind, every matching row is returned
     const query = `UNWIND $bounds AS b
       MATCH (n) WHERE n.filePath IN $paths
         AND n.filePath = b.path
