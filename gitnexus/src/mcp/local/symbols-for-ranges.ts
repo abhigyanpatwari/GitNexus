@@ -402,7 +402,7 @@ export function clusterSpans(
 ): { lo: number; hi: number }[] {
   const clusters: { lo: number; hi: number }[] = [];
   for (const span of [...spans].sort((a, b) => a.lo - b.lo)) {
-    const last = clusters[clusters.length - 1];
+    const last = clusters.at(-1);
     if (last && span.lo <= last.hi + 1) last.hi = Math.max(last.hi, span.hi);
     else clusters.push({ ...span });
   }
@@ -420,7 +420,8 @@ export function clusterSpans(
   );
   const merged: { lo: number; hi: number }[] = [];
   clusters.forEach((cluster, i) => {
-    if (i > 0 && closed.has(i - 1)) merged[merged.length - 1].hi = cluster.hi;
+    const prev = merged.at(-1);
+    if (prev && closed.has(i - 1)) prev.hi = cluster.hi;
     else merged.push(cluster);
   });
   return merged;
