@@ -27,6 +27,12 @@ export const MAX_INPUT_RANGES = 10_000;
 /** Output cap. A cut is reported in `truncation`. */
 export const MAX_OUTPUT_SYMBOLS = 10_000;
 /**
+ * Cap on total `matchedRanges` entries across all returned symbols. Prevents
+ * overlapping inputs from expanding memory and output as `ranges * symbols`.
+ * A cut is reported in `truncation.matchedRanges`.
+ */
+export const MAX_OUTPUT_MATCHED_RANGES = 50_000;
+/**
  * Row cap per symbol-overlap graph query. Queries ask for one extra row
  * (`LIMIT MAX_SYMBOL_QUERY_ROWS + 1`, unordered) so an overflow is detected
  * without materialising every overlapping symbol of a broad range.
@@ -505,11 +511,41 @@ export function dedupeSymbolRows<T extends SymbolRow>(rows: T[]): T[] {
  *
  * `rows` must already exclude unusable ids; their lines are 0-based.
  */
+interface AssociationBudget {
+  kept: number;
+  total: number;
+  readonly cap: number;
+}
+
+function recordPrimaryHits(
+  matches: Map<string, Match>,
+  hits: SymbolRow[],
+  range: RangeRequest,
+  lo: number,
+  hi: number,
+  budget: AssociationBudget,
+): void {
+  for (const { row, enclosing } of primaryHits(hits, lo, hi)) {
+    budget.total++;
+    if (budget.kept >= budget.cap) continue;
+    budget.kept++;
+    const match = matchFor(matches, row);
+    match.symbol.matchedRanges.push({
+      index: range.index,
+      startLine: range.startLine,
+      endLine: range.endLine,
+      overlapLines: Math.min(hi, row.endLine) - Math.max(lo, row.startLine) + 1,
+    });
+    for (const outer of enclosing) match.parents.set(outer.id, outer);
+  }
+}
+
 export function matchRangesToSymbols(
   ranges: RangeRequest[],
   resolutions: Map<string, PathResolution>,
   rows: SymbolRow[],
-): { symbols: MatchedSymbol[]; unmatched: UnmatchedRange[] } {
+  maxMatchedRanges: number = MAX_OUTPUT_MATCHED_RANGES,
+): { symbols: MatchedSymbol[]; unmatched: UnmatchedRange[]; totalMatchedRanges: number } {
   const rowsByPath = new Map<string, SymbolRow[]>();
   for (const row of rows) {
     const list = rowsByPath.get(row.filePath) ?? [];
@@ -524,6 +560,7 @@ export function matchRangesToSymbols(
 
   const matches = new Map<string, Match>();
   const unmatched: UnmatchedRange[] = [];
+  const budget: AssociationBudget = { kept: 0, total: 0, cap: maxMatchedRanges };
   for (const range of ranges) {
     const echo = {
       index: range.index,
@@ -552,16 +589,7 @@ export function matchRangesToSymbols(
       unmatched.push({ ...echo, reason: 'no-symbol-in-range' });
       continue;
     }
-    for (const { row, enclosing } of primaryHits(hits, lo, hi)) {
-      const match = matchFor(matches, row);
-      match.symbol.matchedRanges.push({
-        index: range.index,
-        startLine: range.startLine,
-        endLine: range.endLine,
-        overlapLines: Math.min(hi, row.endLine) - Math.max(lo, row.startLine) + 1,
-      });
-      for (const outer of enclosing) match.parents.set(outer.id, outer);
-    }
+    recordPrimaryHits(matches, hits, range, lo, hi, budget);
   }
 
   for (const { symbol, parents } of matches.values()) {
@@ -575,7 +603,83 @@ export function matchRangesToSymbols(
         a.startLine - b.startLine ||
         compareCodeUnits(a.id, b.id),
     );
-  return { symbols: sorted, unmatched };
+  return { symbols: sorted, unmatched, totalMatchedRanges: budget.total };
+}
+
+export interface SymbolsTruncation {
+  symbols?: { returned: number; total: number };
+  matchedRanges?: { returned: number; total: number };
+}
+
+/**
+ * Build the `truncation` envelope field when either the returned symbol list
+ * or total `matchedRanges` associations hit their cap.
+ */
+export function buildSymbolsTruncation(
+  returnedSymbols: readonly MatchedSymbol[],
+  totalSymbols: number,
+  totalMatchedRanges: number,
+  maxMatchedRanges: number = MAX_OUTPUT_MATCHED_RANGES,
+): SymbolsTruncation | null {
+  const symbolsCut = totalSymbols > returnedSymbols.length;
+  const rangesCut = totalMatchedRanges > maxMatchedRanges;
+  if (!symbolsCut && !rangesCut) return null;
+  const returnedMatchedRanges = returnedSymbols.reduce(
+    (sum, sym) => sum + sym.matchedRanges.length,
+    0,
+  );
+  return {
+    ...(symbolsCut && { symbols: { returned: returnedSymbols.length, total: totalSymbols } }),
+    ...(rangesCut && {
+      matchedRanges: { returned: returnedMatchedRanges, total: totalMatchedRanges },
+    }),
+  };
+}
+
+export type IndexedWorkingTreeState = 'clean' | 'dirty' | 'unknown';
+
+export interface IndexProvenanceWarning {
+  code: 'index-commit-mismatch' | 'index-dirty-working-tree';
+  message: string;
+  [key: string]: unknown;
+}
+
+/**
+ * Derive working-tree provenance from `meta.indexCoverage?.dirtyPaths` and
+ * emit warnings when `expectedCommit` mismatches or when the index was built
+ * from a dirty working tree. Shared by `symbols-for-ranges` and
+ * `impact-for-symbols` (#1901).
+ */
+export function evaluateIndexProvenance(
+  expectedCommit: string | undefined,
+  indexedCommit: string | undefined,
+  dirtyPaths: readonly string[] | undefined,
+): { indexedWorkingTree: IndexedWorkingTreeState; warnings: IndexProvenanceWarning[] } {
+  let indexedWorkingTree: IndexedWorkingTreeState = 'unknown';
+  let dirtyFileCount = 0;
+  if (Array.isArray(dirtyPaths)) {
+    dirtyFileCount = dirtyPaths.length;
+    indexedWorkingTree = dirtyFileCount === 0 ? 'clean' : 'dirty';
+  }
+  const warnings: IndexProvenanceWarning[] = [];
+  if (expectedCommit && !commitMatches(expectedCommit, indexedCommit)) {
+    warnings.push({
+      code: 'index-commit-mismatch',
+      message: 'The index was built from a different commit than expectedCommit.',
+      expectedCommit,
+      indexedCommit: indexedCommit ?? null,
+    });
+  }
+  if (indexedWorkingTree === 'dirty') {
+    warnings.push({
+      code: 'index-dirty-working-tree',
+      message:
+        'The index was built from a dirty working tree, so indexed results may differ from indexedCommit.',
+      indexedCommit: indexedCommit ?? null,
+      dirtyFileCount,
+    });
+  }
+  return { indexedWorkingTree, warnings };
 }
 
 /**
