@@ -1,13 +1,73 @@
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { createServer } from 'node:http';
+import { createServer, type IncomingMessage } from 'node:http';
 import { execFileSync, fork, spawn } from 'node:child_process';
 import { fileURLToPath } from 'node:url';
 import { expect, it } from 'vitest';
 import { loadMeta } from '../../src/storage/repo-manager.js';
 import { createAutoSyncAnalysisRunner } from '../../src/core/auto-sync/analysis-worker-launch.js';
 import { resolveAnalysisResourceBudget } from '../../src/core/analysis-resource-budget.js';
+
+/**
+ * The request body, or undefined when the client withdrew the request before it was read.
+ * When a 503 trips the failure guard, the pipeline aborts the rest of its request window.
+ * Node then destroys a request whose handler has not read it yet with `aborted`/ECONNRESET,
+ * even when its whole body arrived. That abort is the client's, not a fixture failure.
+ */
+async function readBody(request: IncomingMessage): Promise<string | undefined> {
+  let body = '';
+  try {
+    for await (const chunk of request) body += chunk;
+  } catch (error) {
+    if ((error as NodeJS.ErrnoException).code === 'ECONNRESET') return undefined;
+    throw error;
+  }
+  return body;
+}
+
+it.each([
+  { when: 'before its body arrived', bodyComplete: false },
+  { when: 'after its whole body arrived', bodyComplete: true },
+])('reads no body from a request the client aborted $when', async ({ bodyComplete }) => {
+  const client = new AbortController();
+  const server = createServer();
+  const read = new Promise<{ completeAtAbort: boolean; body: string | undefined }>(
+    (resolve, reject) => {
+      server.once('request', (request: IncomingMessage) => {
+        // Like a window's last request, still in loadMeta when a neighbour's 503 ends the run.
+        const abort = () => {
+          const completeAtAbort = request.complete;
+          request.once('close', () =>
+            readBody(request).then((body) => resolve({ completeAtAbort, body }), reject),
+          );
+          client.abort();
+        };
+        const abortOnceBodyArrived = () => {
+          if (request.complete) abort();
+          else setImmediate(abortOnceBodyArrived);
+        };
+        if (bodyComplete) abortOnceBodyArrived();
+        else abort();
+      });
+    },
+  );
+  await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
+  try {
+    const address = server.address();
+    if (!address || typeof address === 'string') throw new Error('Missing fixture port');
+    await expect(
+      fetch(`http://127.0.0.1:${address.port}/v1/embeddings`, {
+        method: 'POST',
+        body: JSON.stringify({ input: ['alpha'] }),
+        signal: client.signal,
+      }),
+    ).rejects.toThrow();
+    await expect(read).resolves.toEqual({ completeAtAbort: bodyComplete, body: undefined });
+  } finally {
+    await new Promise<void>((resolve) => server.close(() => resolve()));
+  }
+});
 
 it.each(['CLI', 'CLI pinned heap', 'auto-sync', 'embeddings sync'] as const)(
   '%s publishes after writer exit and resumes only unfinished HTTP embeddings',
@@ -39,8 +99,8 @@ it.each(['CLI', 'CLI pinned heap', 'auto-sync', 'embeddings sync'] as const)(
           code: 'ENOENT',
         });
         observations.push(meta?.graphGeneration?.id);
-        let body = '';
-        for await (const chunk of request) body += chunk;
+        const body = await readBody(request);
+        if (body === undefined) return;
         const input: string[] = JSON.parse(body).input;
         if (fail && accepted.length >= 64) {
           response.writeHead(503).end('outage');
