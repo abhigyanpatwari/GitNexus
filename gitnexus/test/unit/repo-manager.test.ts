@@ -1830,6 +1830,18 @@ describe('resolveRegistryEntry (#664)', () => {
     // Its path still names it, so it stays removable.
     expect(resolveRegistryEntry([unnamed], pathW)).toBe(unnamed);
   });
+
+  it('an empty target is a miss when a registry row has no name at all', () => {
+    // The lenient reader returns such a row as it is. The miss reads every
+    // name to build its hint, and threw a TypeError on this one.
+    const nameless = { ...entries[0], name: undefined } as unknown as RegistryEntry;
+    expect(() => resolveRegistryEntry([nameless, entries[2]], '')).toThrow(RegistryNotFoundError);
+    try {
+      resolveRegistryEntry([nameless, entries[2]], '');
+    } catch (e) {
+      expect((e as RegistryNotFoundError).availableNames).toEqual(['website']);
+    }
+  });
 });
 
 // ─── canonicalizePath (#1003 review — @evander-wang / @magyargergo) ──

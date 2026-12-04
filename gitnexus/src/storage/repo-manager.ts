@@ -1640,15 +1640,18 @@ export const assertSafeStoragePath = async (entry: RegistryEntry): Promise<void>
  * The miss of {@link resolveRegistryEntry}, with the names the caller could
  * have meant. resolveRepo-style disambiguated labels (`app (/path)`) are
  * applied when the same name appears in multiple entries so the user sees
- * the same hint shape as `-r <name>` errors.
+ * the same hint shape as `-r <name>` errors. A row the lenient reader let
+ * through without a name has none to offer, and must not turn the miss into
+ * a TypeError.
  */
 const registryMiss = (entries: RegistryEntry[], target: string): RegistryNotFoundError => {
+  const named = entries.filter((e) => typeof e.name === 'string');
   const nameCounts = new Map<string, number>();
-  for (const e of entries) {
+  for (const e of named) {
     const key = e.name.toLowerCase();
     nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
   }
-  const availableNames = entries.map((e) =>
+  const availableNames = named.map((e) =>
     (nameCounts.get(e.name.toLowerCase()) ?? 0) > 1 ? `${e.name} (${e.path})` : e.name,
   );
   return new RegistryNotFoundError(target, availableNames);
