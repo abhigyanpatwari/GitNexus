@@ -685,6 +685,7 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
 
   it.each([
     ['Object.assign', 'Object.assign(req, attacker);'],
+    ['Object.assign on member', 'Object.assign(req.body, attacker);'],
     ['delete', 'delete req.body;'],
     ['alias write', 'const r = req; r.body = req.query;'],
     ['parenthesized alias write', 'const r = (req); r.body = req.query;'],

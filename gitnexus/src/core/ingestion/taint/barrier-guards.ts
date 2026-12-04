@@ -1758,10 +1758,9 @@ function otherChannelMutationIndex(
 /**
  * Call-channel scan mode for one validated-path block relative to the sink.
  *
- * When the sink `(` cannot be pinned uniquely, exclude every trusted same-leaf
- * open. If the block is unreadable (`/`), exclude only the *last* rough
- * same-leaf `(` so an earlier `exec(req)` still counts as a mutation while the
- * trailing sink does not self-match (#4424).
+ * When the sink `(` cannot be pinned, exclude only the *last* same-leaf `(`
+ * (trusted or rough) so an earlier same-leaf mutation still invalidates while
+ * the trailing sink does not self-match (#4424).
  */
 function callChannelForBlock(
   block: FunctionCfg['blocks'][number],
@@ -1775,9 +1774,8 @@ function callChannelForBlock(
   if (call?.kind !== 'call' || !call.callee) return { kind: 'all' };
   const leaf = calleeLeaf(call.callee);
   const opens = leafCallOpens(block.text, leaf);
-  if (opens !== undefined) return { kind: 'excludeOpens', opens };
-  const rough = roughLeafCallOpens(block.text, leaf);
-  const last = rough.at(-1);
+  const candidates = opens ?? roughLeafCallOpens(block.text, leaf);
+  const last = candidates.at(-1);
   if (last === undefined) return { kind: 'all' };
   return { kind: 'excludeOpens', opens: [last] };
 }
@@ -1800,6 +1798,26 @@ function aliasNamesOfReceiver(text: string, receiver: string): string[] {
   return out;
 }
 
+/** One BFS step: aliases of `frontier` names found in `texts`. */
+function expandAliasFrontier(
+  texts: readonly string[],
+  frontier: readonly string[],
+  receiver: string,
+  aliases: Set<string>,
+): string[] {
+  const next: string[] = [];
+  for (const text of texts) {
+    for (const name of frontier) {
+      for (const a of aliasNamesOfReceiver(text, name)) {
+        if (a === receiver || aliases.has(a)) continue;
+        aliases.add(a);
+        next.push(a);
+      }
+    }
+  }
+  return next;
+}
+
 /**
  * Aliases of `receiver` on the validated path, including transitive binds
  * (`const r = req; const s = r` → both `r` and `s`).
@@ -1810,22 +1828,15 @@ function aliasesOnValidatedPath(
   controller: BarrierController,
   receiver: string,
 ): string[] {
+  const texts: string[] = [];
+  for (const blockIndex of validatedRegionBlocks(index, controller)) {
+    const text = cfg.blocks[blockIndex]?.text;
+    if (text) texts.push(text);
+  }
   const aliases = new Set<string>();
   let frontier = [receiver];
   while (frontier.length > 0) {
-    const next: string[] = [];
-    for (const blockIndex of validatedRegionBlocks(index, controller)) {
-      const text = cfg.blocks[blockIndex]?.text;
-      if (!text) continue;
-      for (const name of frontier) {
-        for (const a of aliasNamesOfReceiver(text, name)) {
-          if (a === receiver || aliases.has(a)) continue;
-          aliases.add(a);
-          next.push(a);
-        }
-      }
-    }
-    frontier = next;
+    frontier = expandAliasFrontier(texts, frontier, receiver, aliases);
   }
   return [...aliases];
 }
