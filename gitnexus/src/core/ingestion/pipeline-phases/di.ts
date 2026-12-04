@@ -395,14 +395,15 @@ export const diPhase: PipelinePhase<DIOutput> = {
       }
 
       if (viable.length === 1) {
+        // A named site whose name matched nothing fell back to its type.
+        const typeMatch =
+          namedSelection === undefined
+            ? EdgeConfidence.typedInjection
+            : EdgeConfidence.typeFallbackInjection;
         queueEdge({
           sourceId: edgeSourceId,
           targetId: viable[0],
-          confidence: usedNamedSelection
-            ? EdgeConfidence.namedInjection
-            : namedSelection === undefined
-              ? EdgeConfidence.typedInjection
-              : EdgeConfidence.typeFallbackInjection,
+          confidence: usedNamedSelection ? EdgeConfidence.namedInjection : typeMatch,
           reason: candidate.reason + selectionSuffix,
         });
         continue;
