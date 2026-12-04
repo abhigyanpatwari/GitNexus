@@ -773,6 +773,18 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     expect(flows.kills).toHaveLength(0);
   });
 
+  it('does not suppress after an optional-chained method call on the receiver (#4424)', () => {
+    const { flows } = analyze(`
+      function f(req: any) {
+        if (!isValidHostName(req.body)) return;
+        req?.mutate();
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
   it('does not suppress after mutate($req) for a $prefixed receiver (#4424)', () => {
     const { flows } = analyze(`
       function f($req: any) {

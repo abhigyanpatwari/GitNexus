@@ -1640,7 +1640,10 @@ function callIndicesMentioningReceiver(
 ): number[] {
   const recvRe = receiverNamePattern(receiver);
   // Fresh `/g` each call — avoid shared lastIndex across invocations.
-  const callStartRe = /(?<![\w$])(?:[A-Za-z_$][\w$]*\s*\.\s*)*[A-Za-z_$][\w$]*\s*\(/g;
+  // Include optional chaining (`req?.mutate(`) so the callee span still
+  // starts at the receiver (#4424).
+  const callStartRe =
+    /(?<![\w$])(?:[A-Za-z_$][\w$]*\s*(?:\?\s*\.\s*|\.\s*))*[A-Za-z_$][\w$]*\s*\(/g;
   const excludedOpens = callChannel.kind === 'excludeOpens' ? new Set(callChannel.opens) : null;
   const idxs: number[] = [];
   for (const m of text.matchAll(callStartRe)) {
