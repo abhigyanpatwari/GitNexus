@@ -231,6 +231,9 @@ export function generateGitNexusContent(
         .map((skill) => `| ${skill.agentTableTask} | \`.claude/skills/${skill.name}/SKILL.md\` |`)
         .join('\n');
 
+  // The guide skill is part of that install, so it is named only when skills are present.
+  const guidePointer = skipSkills ? ' are also available' : ': see `gitnexus-guide`';
+
   const tableBody = [standardSkillsRows, generatedRows].filter(Boolean).join('\n');
   const skillsTable = tableBody
     ? `| Task | Read this skill file |
@@ -308,13 +311,16 @@ ${MCP_CHECKOUT_GUIDANCE}
 | \`gitnexus://repo/${projectName}/context\` | Overview and index freshness |
 | \`gitnexus://repo/${projectName}/clusters\` | All functional areas |
 | \`gitnexus://repo/${projectName}/processes\` | All execution flows |
-| \`gitnexus://repo/${projectName}/process/{name}\` | Step-by-step execution trace |
+| \`gitnexus://repo/${projectName}/process/{processName}\` | Step-by-step execution trace |
+| \`gitnexus://repo/${projectName}/schema\` | Graph schema for Cypher |
+
+\`gitnexus://repos\`, \`gitnexus://setup\`, \`gitnexus://repo/${projectName}/cluster/{clusterName}\`, and group \`contracts\`/\`status\` URIs${guidePointer}.
 
 ${
   groupNames && groupNames.length > 0
     ? `## Cross-Repo Groups
 
-This repository is listed under GitNexus **group(s): ${groupNames.join(', ')}** (see \`~/.gitnexus/groups/\`). For cross-repo analysis, use MCP tools \`impact\`, \`query\`, and \`context\` with \`repo\` set to \`@<groupName>\` or \`@<groupName>/<memberPath>\` (paths match keys in that group’s \`group.yaml\`). Use \`group_list\` / \`group_sync\` for membership and sync. From the project root: \`${runner} group list\`, \`${runner} group sync <name>\`, \`${runner} group impact <name> --target <symbol> --repo <group-path>\` (the \`${runnerPath}\` path is repo-root-relative).
+This repository is listed under GitNexus **group(s): ${groupNames.join(', ')}** (see \`~/.gitnexus/groups/\`). For cross-repo analysis, use MCP tools \`impact\`, \`query\`, and \`context\` with \`repo\` set to \`@<groupName>\` or \`@<groupName>/<memberPath>\` (paths match keys in that group’s \`group.yaml\`). Use \`group_list\` / \`group_sync\` for membership and sync. From the project root: \`${runner} group list\`, \`${runner} group sync <name>\`, \`${runner} group impact <name> --target <symbol> --repo <group-path>\` (the \`${runnerPath}\` path is repo-root-relative). **Warning:** \`group sync\` / \`group_sync\` writes the group's contract registry.
 
 `
     : ''
