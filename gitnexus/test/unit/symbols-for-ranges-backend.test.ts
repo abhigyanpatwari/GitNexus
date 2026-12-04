@@ -52,7 +52,9 @@ type Result = {
 /** The private surface this file drives directly. */
 type Internals = {
   ensureInitialized(): Promise<void>;
-  readToolMetadata(repo: typeof handle): Promise<{ indexCoverage?: { dirtyPaths?: string[] } } | null>;
+  readToolMetadata(
+    repo: typeof handle,
+  ): Promise<{ indexCoverage?: { dirtyPaths?: string[] } } | null>;
   symbolsForRanges(repo: typeof handle, params: object): Promise<Result>;
 };
 
