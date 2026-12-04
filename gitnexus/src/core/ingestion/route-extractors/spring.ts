@@ -230,7 +230,10 @@ export function extractSpringRoutes(
     }
   }
 
-  // Safe-direction floor, independent of what the query captured. The prefix
+  // Safe-direction floor, independent of what the query captured. The group
+  // scan has its own copy, which differs where the prefix sets differ: it keeps
+  // a mixed array's literal arm (this side has no cross-product) and has a
+  // Feign branch (see group `typesWithUnfoldablePrefix`). The prefix
   // machinery above reads class declarations and a fixed set of value shapes;
   // anything else (a record or enum carrying a mapping, a parenthesized or
   // ternary element, a shape added later) looks like "no prefix" to it, and

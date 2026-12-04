@@ -855,8 +855,11 @@ function collectSpringTypes(filePath: string, tree: Parser.Tree): SharedSpringTy
   const routesByMethodId = new Map<number, Array<{ method: string; path: string }>>();
   for (const route of methodRoutes) {
     // Constant-valued class prefix: no single prefix string exists here, so the
-    // inheritance view would publish this route unprefixed. Skip — same rule as
-    // scan() and as ingestion (R4 parity).
+    // inheritance view would publish this route unprefixed. Skip. This view
+    // applies the `typesWithUnfoldablePrefix` set only: the type-mapping gate
+    // in scan() and ingestion is not applied to inheritance views (out of
+    // scope), so a prefix no query captures (e.g. parenthesized) still reaches
+    // them as no prefix.
     const owner = findEnclosingClass(route.methodNode);
     if (owner && typesWithUnfoldablePrefix.has(owner.id)) continue;
     // A constant-referencing route still carries `rawPath: ''` here — folding
@@ -912,17 +915,20 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
   name: 'java-http',
   language: Java,
   // routeCoverage intentionally LEFT at the default 'partial' (#2138 Part 2).
-  // The graph provider set is a strict *subset* of this scan()'s provider set —
-  // ingestion does NOT emit a Route node for any method route nested under a
-  // class-level array-form `@RequestMapping` that spells more than one prefix
-  // (or holds a constant), array-form or scalar (ingestion
-  // suppresses it rather than drop the prefix; array methods under no prefix or
-  // a scalar prefix ARE now emitted — see #2280), while this scan emits the
-  // literal elements' cross-product. Interface-inherited Spring routes ARE now
-  // emitted by ingestion (#2288), and same-URL multi-verb routes are now
-  // per-`(method,url)` Route nodes (#2289), so they are no longer coverage gaps. Declaring
-  // 'complete' here would let the parse-skip drop the remaining group-only
-  // providers (the array-prefix gap above). Java flips to 'complete' only once
+  // The graph provider set is a *subset* of this scan()'s provider set, with
+  // one exception: ingestion publishes the routes of a top-level record (or
+  // enum) without a prefix member, which this scan never emits
+  // (`findEnclosingClass` skips records). Ingestion does NOT emit a Route node
+  // for any method route, array-form or scalar, nested under a class-level
+  // array-form `@RequestMapping` that spells more than one prefix or holds a
+  // constant: it suppresses the route rather than drop the prefix, while this
+  // scan emits the literal elements' cross-product. Array methods under no
+  // prefix or a scalar prefix ARE now emitted (#2280). Interface-inherited
+  // Spring routes ARE now emitted by ingestion (#2288), and same-URL
+  // multi-verb routes are now per-`(method,url)` Route nodes (#2289), so they
+  // are no longer coverage gaps. Declaring 'complete' here would let the
+  // parse-skip drop the remaining group-only providers (the array-prefix gap
+  // above). Java flips to 'complete' only once
   // ingestion provider extraction matches this scan — class-level array-form
   // prefix support is the final follow-up tracked in #2280.
   // `hasConsumerSignals` below is kept ready for that flip.
@@ -1062,7 +1068,9 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     };
 
     // Safe-direction floor, independent of what the query captured; ingestion
-    // applies the same rule (`extractSpringRoutes`). The prefix maps above are
+    // has its own copy (`extractSpringRoutes`), which differs where the sets
+    // differ: this side keeps a mixed array's literal arm and applies Feign's
+    // path-wins rule (see `typesWithUnfoldablePrefix`). The prefix maps above are
     // read from class/interface declarations and a fixed set of value shapes,
     // so a record or enum carrying a mapping, or a parenthesized or ternary
     // element, looks like "no prefix" to them. When the method's NEAREST type is
