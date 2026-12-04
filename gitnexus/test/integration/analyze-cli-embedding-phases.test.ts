@@ -26,16 +26,32 @@ async function readBody(request: IncomingMessage): Promise<string | undefined> {
   return body;
 }
 
-it('reads no body from a request the client aborted before the fixture read it', async () => {
+it.each([
+  { when: 'before its body arrived', bodyComplete: false },
+  { when: 'after its whole body arrived', bodyComplete: true },
+])('reads no body from a request the client aborted $when', async ({ bodyComplete }) => {
   const client = new AbortController();
   const server = createServer();
-  const read = new Promise<string | undefined>((resolve, reject) => {
-    server.once('request', (request: IncomingMessage) => {
-      // Like a window's last request, still in loadMeta when a neighbour's 503 ends the run.
-      request.once('close', () => readBody(request).then(resolve, reject));
-      client.abort();
-    });
-  });
+  const read = new Promise<{ completeAtAbort: boolean; body: string | undefined }>(
+    (resolve, reject) => {
+      server.once('request', (request: IncomingMessage) => {
+        // Like a window's last request, still in loadMeta when a neighbour's 503 ends the run.
+        const abort = () => {
+          const completeAtAbort = request.complete;
+          request.once('close', () =>
+            readBody(request).then((body) => resolve({ completeAtAbort, body }), reject),
+          );
+          client.abort();
+        };
+        const abortOnceBodyArrived = () => {
+          if (request.complete) abort();
+          else setImmediate(abortOnceBodyArrived);
+        };
+        if (bodyComplete) abortOnceBodyArrived();
+        else abort();
+      });
+    },
+  );
   await new Promise<void>((resolve) => server.listen(0, '127.0.0.1', resolve));
   try {
     const address = server.address();
@@ -47,7 +63,7 @@ it('reads no body from a request the client aborted before the fixture read it',
         signal: client.signal,
       }),
     ).rejects.toThrow();
-    await expect(read).resolves.toBeUndefined();
+    await expect(read).resolves.toEqual({ completeAtAbort: bodyComplete, body: undefined });
   } finally {
     await new Promise<void>((resolve) => server.close(() => resolve()));
   }
