@@ -252,98 +252,51 @@ export function extractGitNexusGoSnapshot(result, observation) {
   };
 }
 
-function applyNullTargetOverride(ov, sites, edges, projectName) {
+function assertKnownFixtures(names, knownNames, source) {
+  for (const name of names) {
+    assert.ok(knownNames.has(name), `Unknown Go fixture in ${source}: ${name}`);
+  }
+}
+
+function buildExclusionMap(manifest, knownNames) {
+  assert.equal(manifest.callOverrides, undefined, 'callOverrides is not allowed in projects.json');
   assert.equal(
-    sites.some((s) => s.file === ov.file && s.start === ov.start && s.end === ov.end),
-    false,
-    `Stale null-target callOverride in ${projectName}: ${ov.file}:${ov.start}..${ov.end} now exists in compiler output`,
+    manifest.missingImports,
+    undefined,
+    'missingImports is not allowed in projects.json',
   );
-  if (ov.actualTarget) {
-    sites.push({
-      file: ov.file,
-      start: ov.start,
-      end: ov.end,
-      status: 'resolved',
-      target: ov.actualTarget,
-    });
+
+  const entries = Object.entries(manifest.compilerExclusions ?? {});
+  assertKnownFixtures(
+    entries.map(([name]) => name),
+    knownNames,
+    'compilerExclusions',
+  );
+  const exclusions = new Map();
+  for (const [name, reason] of entries) {
+    assert.ok(
+      typeof reason === 'string' && reason.trim().length > 0,
+      `compilerExclusions[${name}] must be a non-empty reason string`,
+    );
+    exclusions.set(name, reason.trim());
   }
-  const edgeTarget = ov.actualEdgeTarget ?? ov.actualTarget;
-  if (ov.caller && edgeTarget) {
-    edges.push({ from: ov.caller, to: edgeTarget });
-  }
+  return exclusions;
 }
 
-function updateEdgeForOverride(ov, siteKeys, siteIdx, edges, projectName) {
-  if (!ov.caller) return;
-  const remainingSameCallerEdge = siteKeys.some(
-    (s, idx) =>
-      idx !== siteIdx &&
-      s.caller === ov.caller &&
-      s.target === ov.compilerTarget &&
-      !(s.file === ov.file && s.start === ov.start && s.end === ov.end),
-  );
-  if (remainingSameCallerEdge) return;
-
-  const edgeIdx = edges.findIndex((e) => e.from === ov.caller && e.to === ov.compilerTarget);
-  assert.ok(
-    edgeIdx >= 0,
-    `Stale edge callOverride in ${projectName}: missing ${ov.caller} -> ${ov.compilerTarget}`,
-  );
-  const replacementTarget =
-    ov.actualEdgeTarget !== undefined ? ov.actualEdgeTarget : ov.actualTarget;
-  if (replacementTarget === null) {
-    edges.splice(edgeIdx, 1);
-  } else {
-    edges[edgeIdx] = { from: ov.caller, to: replacementTarget };
+function buildDiagnosticsOnlySet(manifest, exclusions, knownNames) {
+  const names = manifest.diagnosticsOnly ?? [];
+  assertKnownFixtures(names, knownNames, 'diagnosticsOnly');
+  for (const name of names) {
+    assert.ok(
+      !exclusions.has(name),
+      `Go fixture ${name} cannot appear in both diagnosticsOnly and compilerExclusions`,
+    );
   }
-}
-
-function applyReplacementOverride(ov, siteKeys, sites, edges, projectName) {
-  const siteIdx = sites.findIndex(
-    (s) =>
-      s.file === ov.file &&
-      s.start === ov.start &&
-      s.end === ov.end &&
-      s.target === ov.compilerTarget,
-  );
-  assert.ok(
-    siteIdx >= 0,
-    `Stale callOverride in ${projectName}: compiler no longer emits ${ov.file}:${ov.start}..${ov.end} -> ${ov.compilerTarget}`,
-  );
-  if (ov.actualTarget === null) {
-    sites.splice(siteIdx, 1);
-  } else {
-    sites[siteIdx] = { ...sites[siteIdx], target: ov.actualTarget };
-  }
-  updateEdgeForOverride(ov, siteKeys, siteIdx, edges, projectName);
-}
-
-function applyCallOverrides(oracle, overrides, projectName) {
-  const report = goCallReport(oracle);
-  if (!overrides || overrides.length === 0) return report;
-
-  const siteKeys = oracle.sites.map((s) => ({ ...s }));
-  const sites = report.sites.map((s) => ({ ...s }));
-  const edges = report.edges.map((e) => ({ ...e }));
-
-  for (const ov of overrides) {
-    if (ov.compilerTarget === null) {
-      applyNullTargetOverride(ov, sites, edges, projectName);
-    } else {
-      applyReplacementOverride(ov, siteKeys, sites, edges, projectName);
-    }
-  }
-
-  return { producer: report.producer, sites, edges };
+  return new Set(names);
 }
 
 export async function compareGoProject(projectDir, options = {}) {
-  const {
-    expectedDiagnostics = [],
-    diagnosticsOnly = false,
-    callOverrides = [],
-    expectedMissingImports = [],
-  } = options;
+  const { expectedDiagnostics = [], diagnosticsOnly = false } = options;
 
   const projectName = path.basename(projectDir);
   const oracle = runGoOracle(projectDir, { includeTests: true });
@@ -387,7 +340,7 @@ export async function compareGoProject(projectDir, options = {}) {
   checkStep(() => compareSets('Declarations', expectedDeclKeys, actualDeclKeys));
 
   // 2. Direct CALLS & Struct Constructor Literals
-  const expectedCalls = applyCallOverrides(oracle, callOverrides, projectName);
+  const expectedCalls = goCallReport(oracle);
   checkStep(() => {
     if (expectedCalls.sites.length > 0 || expectedCalls.edges.length > 0) {
       compareReports(expectedCalls, actual.callReport);
@@ -398,23 +351,7 @@ export async function compareGoProject(projectDir, options = {}) {
   });
 
   // 3. File Imports (blank `_ "pkg"` imports are excluded per go-imports.test.ts V1 behavior)
-  const expectedImportSet = new Set(
-    oracle.imports.filter((e) => !e.blank).map((e) => `${e.from} -> ${e.to}`),
-  );
-  const actualImportSet = new Set(actual.imports);
-  for (const edge of expectedMissingImports) {
-    assert.ok(
-      expectedImportSet.has(edge),
-      `Stale missingImports entry in ${projectName}: ${edge} no longer expected by compiler`,
-    );
-    assert.equal(
-      actualImportSet.has(edge),
-      false,
-      `Stale missingImports entry in ${projectName}: GitNexus now emits ${edge}`,
-    );
-    expectedImportSet.delete(edge);
-  }
-  const expectedImports = [...expectedImportSet];
+  const expectedImports = oracle.imports.filter((e) => !e.blank).map((e) => `${e.from} -> ${e.to}`);
   checkStep(() => compareSets('Imports', expectedImports, actual.imports));
 
   // 4. Heritage (EXTENDS & IMPLEMENTS)
@@ -469,16 +406,18 @@ function runControls() {
 
 async function evaluateGoProject(projectDir, opts, summary) {
   const name = path.basename(projectDir);
+  if (opts.useManifestSkips && opts.compilerExclusions.has(name)) {
+    summary.excluded++;
+    console.log(`EXCLUDE (${name}): ${opts.compilerExclusions.get(name)}`);
+    return;
+  }
+
   const expectedDiagnostics = opts.diagnosticsMap[name] ?? [];
   const diagnosticsOnly = opts.useManifestSkips && opts.diagnosticsOnlySet.has(name);
-  const callOverrides = opts.manifest.callOverrides?.[name] ?? [];
-  const expectedMissingImports = opts.manifest.missingImports?.[name]?.edges ?? [];
   try {
     const stats = await compareGoProject(projectDir, {
       expectedDiagnostics,
       diagnosticsOnly,
-      callOverrides,
-      expectedMissingImports,
     });
     if (stats.skipped) {
       summary.skipped++;
@@ -507,7 +446,11 @@ async function main() {
   const cliArgs = process.argv.slice(2);
   const manifest = readJson(path.join(GO_DIR, 'projects.json'));
   const diagnosticsMap = readJson(path.join(GO_DIR, 'diagnostics.json'));
-  const diagnosticsOnlySet = new Set(manifest.diagnosticsOnly ?? []);
+  const discoveredDirs = discoverGoProjects();
+  const knownNames = new Set(discoveredDirs.map((dir) => path.basename(dir)));
+  const compilerExclusions = buildExclusionMap(manifest, knownNames);
+  const diagnosticsOnlySet = buildDiagnosticsOnlySet(manifest, compilerExclusions, knownNames);
+  assertKnownFixtures(Object.keys(diagnosticsMap), knownNames, 'diagnostics.json');
 
   const auditMode = cliArgs.includes('--audit');
   const positional = cliArgs.filter((a) => !a.startsWith('--'));
@@ -517,17 +460,15 @@ async function main() {
   }
 
   const projectDirs =
-    positional.length > 0
-      ? positional.map((p) => path.resolve(process.cwd(), p))
-      : discoverGoProjects();
+    positional.length > 0 ? positional.map((p) => path.resolve(process.cwd(), p)) : discoveredDirs;
 
-  const summary = { failures: [], passed: 0, skipped: 0 };
+  const summary = { failures: [], passed: 0, skipped: 0, excluded: 0 };
   await runProjectsInOrder(
     projectDirs,
     0,
     {
-      manifest,
       diagnosticsMap,
+      compilerExclusions,
       diagnosticsOnlySet,
       auditMode,
       useManifestSkips: positional.length === 0,
@@ -536,7 +477,7 @@ async function main() {
   );
 
   console.log(
-    `\nSummary: ${summary.passed} passed, ${summary.skipped} diagnosticsOnly, ${summary.failures.length} failed`,
+    `\nSummary: ${summary.passed} passed, ${summary.skipped} diagnosticsOnly, ${summary.excluded} excluded, ${summary.failures.length} failed`,
   );
   if (summary.failures.length > 0) {
     process.exitCode = 1;

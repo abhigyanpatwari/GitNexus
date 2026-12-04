@@ -17,3 +17,5 @@ func Execute() int {
 	_ = "🚀𝄞"; res := svc.Emit("🎼")
 	_ = "😀"; return helper(res)
 }
+
+func main() {}

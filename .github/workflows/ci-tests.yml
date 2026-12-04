@@ -470,7 +470,9 @@ jobs:
     name: ubuntu / coverage ${{ matrix.shard }}/${{ needs.shard-plan.outputs.cov_total }}
     needs: shard-plan
     runs-on: ubuntu-latest
-    timeout-minutes: 25
+    # The slowest shard takes 19 to 22 minutes on a normal runner; 25 left no
+    # room for a slow one, and a shard cut off there fails the whole run.
+    timeout-minutes: 35
     strategy:
       fail-fast: false
       matrix:
