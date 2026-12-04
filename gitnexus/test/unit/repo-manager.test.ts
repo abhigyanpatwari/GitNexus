@@ -1823,23 +1823,33 @@ describe('resolveRegistryEntry (#664)', () => {
 
   it('an empty target does not match an entry whose name is empty', () => {
     // `analyze --name ""` writes such an entry. The name tier compared the
-    // two empty strings, so `gitnexus remove ""` deleted that index.
+    // two empty strings, so `gitnexus remove ""` resolved to it.
     const unnamed: RegistryEntry = { ...entries[2], name: '' };
     expect(() => resolveRegistryEntry([unnamed], '')).toThrow(RegistryNotFoundError);
     expect(() => resolveRegistryEntry([entries[0], unnamed], '')).toThrow(RegistryNotFoundError);
-    // Its path still names it, so it stays removable.
+    // Its path still names it, so it stays removable, and the miss offers
+    // that path: nothing can be typed to match the empty name.
     expect(resolveRegistryEntry([unnamed], pathW)).toBe(unnamed);
+    try {
+      resolveRegistryEntry([entries[0], unnamed], 'nonexistent');
+    } catch (e) {
+      expect((e as RegistryNotFoundError).availableNames).toEqual(['app', pathW]);
+    }
   });
 
   it('an empty target is a miss when a registry row has no name at all', () => {
     // The lenient reader returns such a row as it is. The miss reads every
     // name to build its hint, and threw a TypeError on this one.
     const nameless = { ...entries[0], name: undefined } as unknown as RegistryEntry;
-    expect(() => resolveRegistryEntry([nameless, entries[2]], '')).toThrow(RegistryNotFoundError);
+    const blank = { ...entries[1], name: undefined, path: undefined } as unknown as RegistryEntry;
+    expect(() => resolveRegistryEntry([nameless, blank, entries[2]], '')).toThrow(
+      RegistryNotFoundError,
+    );
     try {
-      resolveRegistryEntry([nameless, entries[2]], '');
+      resolveRegistryEntry([nameless, blank, entries[2]], '');
     } catch (e) {
-      expect((e as RegistryNotFoundError).availableNames).toEqual(['website']);
+      // By its path when it has one, left out when it has neither.
+      expect((e as RegistryNotFoundError).availableNames).toEqual([pathA, 'website']);
     }
   });
 });

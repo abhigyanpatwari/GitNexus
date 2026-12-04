@@ -175,16 +175,22 @@ describe('cleanCommand named branch empty-dir cleanup (#3331)', () => {
     await expect(fs.access(path.join(storagePath, 'gitnexus.json'))).resolves.toBeUndefined();
   });
 
-  it.each([{ force: true }, { force: false }])(
-    'an empty --branch names no branch and deletes nothing (force: $force)',
-    async ({ force }) => {
+  it.each([
+    { force: true, all: false },
+    { force: false, all: false },
+    { force: true, all: true },
+  ])(
+    'an empty --branch names no branch and deletes nothing (force: $force, all: $all)',
+    async ({ force, all }) => {
       // `--branch "$BRANCH"` with an unset variable. Read as "no --branch", it
-      // fell through to the default arm, which deletes the whole index.
+      // fell through to the arms after it, which take whole indexes: every
+      // registered one with --all, this repository's otherwise (deleted with
+      // --force, previewed without).
       const { readRegistry } = await import('../../src/storage/repo-manager.js');
       const before = await readRegistry();
       expect(before).toHaveLength(1);
 
-      await cleanCommand({ branch: '', force });
+      await cleanCommand({ branch: '', force, all });
 
       await expect(fs.access(path.join(storagePath, 'gitnexus.json'))).resolves.toBeUndefined();
       await expect(fs.access(path.join(storagePath, 'branches'))).resolves.toBeUndefined();

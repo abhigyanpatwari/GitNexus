@@ -1636,25 +1636,34 @@ export const assertSafeStoragePath = async (entry: RegistryEntry): Promise<void>
   }
 };
 
+/** A registry field the lenient reader returned as usable text. */
+const isNonEmptyString = (value: unknown): value is string =>
+  typeof value === 'string' && value !== '';
+
 /**
- * The miss of {@link resolveRegistryEntry}, with the names the caller could
- * have meant. resolveRepo-style disambiguated labels (`app (/path)`) are
+ * The miss of {@link resolveRegistryEntry}, with what the caller could have
+ * typed instead. resolveRepo-style disambiguated labels (`app (/path)`) are
  * applied when the same name appears in multiple entries so the user sees
- * the same hint shape as `-r <name>` errors. A row the lenient reader let
- * through without a name has none to offer, and must not turn the miss into
- * a TypeError.
+ * the same hint shape as `-r <name>` errors.
+ *
+ * The lenient registry reader returns a row as it is. A row with no name, or
+ * with an empty one that no target matches, is offered by its path, which
+ * still resolves it. A row with neither is left out.
  */
 const registryMiss = (entries: RegistryEntry[], target: string): RegistryNotFoundError => {
-  const named = entries.filter((e) => typeof e.name === 'string');
   const nameCounts = new Map<string, number>();
-  for (const e of named) {
+  for (const e of entries) {
+    if (!isNonEmptyString(e.name)) continue;
     const key = e.name.toLowerCase();
     nameCounts.set(key, (nameCounts.get(key) ?? 0) + 1);
   }
-  const availableNames = named.map((e) =>
-    (nameCounts.get(e.name.toLowerCase()) ?? 0) > 1 ? `${e.name} (${e.path})` : e.name,
-  );
-  return new RegistryNotFoundError(target, availableNames);
+  const labelOf = (e: RegistryEntry): string | undefined => {
+    if (!isNonEmptyString(e.name)) return isNonEmptyString(e.path) ? e.path : undefined;
+    const shared = (nameCounts.get(e.name.toLowerCase()) ?? 0) > 1;
+    return shared && isNonEmptyString(e.path) ? `${e.name} (${e.path})` : e.name;
+  };
+  const available = entries.map((e) => labelOf(e)).filter((label) => label !== undefined);
+  return new RegistryNotFoundError(target, available);
 };
 
 /**
@@ -1684,8 +1693,8 @@ const registryMiss = (entries: RegistryEntry[], target: string): RegistryNotFoun
 export const resolveRegistryEntry = (entries: RegistryEntry[], target: string): RegistryEntry => {
   // An empty target names nothing, in either tier. As a path it is the
   // working directory (`path.resolve('')`), and as a name it equals the name
-  // of an entry `analyze --name ""` wrote. `remove ""` would delete the index
-  // of the repository the caller stands in, or of that entry.
+  // of an entry `analyze --name ""` wrote. `remove ""` would resolve to the
+  // repository the caller stands in, or to that entry.
   if (target === '') throw registryMiss(entries, target);
 
   // Tier 1: path match. Canonicalise BOTH sides so symlink and

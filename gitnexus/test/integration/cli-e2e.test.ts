@@ -940,7 +940,7 @@ describe('CLI end-to-end', () => {
   // `gitnexus clean --branch "$BRANCH" --force` and
   // `gitnexus remove "$REPO" --force` with an unset variable. Both commands
   // run with the indexed repository as the working directory: that is the
-  // directory an empty name used to resolve to.
+  // repository an empty name used to select.
   describe('an empty name on a command that deletes', () => {
     it('clean --branch "" and remove "" delete nothing', () => {
       const gnHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-home-empty-name-'));

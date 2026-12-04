@@ -264,7 +264,8 @@ export const cleanCommand = async (options?: {
   // Resolve against the RECORDED branches[] summary (never by slugging the
   // user's raw input, which can disagree with the index-time-sanitized label).
   // An empty name is still a name, one that no index is recorded under: tested
-  // for truthiness, `--branch ""` fell through to the whole-index delete below.
+  // for truthiness, `--branch ""` fell through to the arms below, which take
+  // every indexed repository (`--all`) or the whole index of this one.
   if (options?.branch !== undefined) {
     const owned = await resolveOwnedCwdStorage('Refusing to clean branch index: ');
     if (!owned) return;
