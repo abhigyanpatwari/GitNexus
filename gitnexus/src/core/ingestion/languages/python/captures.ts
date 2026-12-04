@@ -32,6 +32,7 @@ import {
 } from '../../ipynb-extractor.js';
 import {
   synthesizeConstructorFieldTypeBindings,
+  synthesizeImplicitSelfReturnBinding,
   synthesizeReceiverTypeBinding,
 } from './receiver-binding.js';
 import { synthesizeDependsReferences } from './depends-references.js';
@@ -263,6 +264,8 @@ export function emitPythonScopeCaptures(
         }
         const synth = synthesizeReceiverTypeBinding(fnNode);
         if (synth !== null) out.push(synth);
+        const implicitSelfReturn = synthesizeImplicitSelfReturnBinding(fnNode);
+        if (implicitSelfReturn !== null) out.push(implicitSelfReturn);
         out.push(...synthesizeConstructorFieldTypeBindings(fnNode));
         for (const depRef of synthesizeDependsReferences(fnNode)) {
           out.push(depRef);

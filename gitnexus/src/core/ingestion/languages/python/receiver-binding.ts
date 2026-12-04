@@ -252,6 +252,92 @@ export function pythonSelfReturnClassName(fnNode: SyntaxNode): string | null {
   return enclosingClass === null ? null : classDefinitionName(enclosingClass);
 }
 
+/** Nodes whose `return` statements belong to a different callable or scope. */
+const NESTED_RETURN_SCOPES = new Set(['function_definition', 'lambda', 'class_definition']);
+
+/**
+ * The enclosing class name when `fnNode` is an unannotated instance method
+ * that always hands back its own receiver — the fluent-builder shape
+ * `def step(self): ...; return self` — or `null` otherwise.
+ *
+ * Such a method returns exactly what `-> Self` describes, so callers type its
+ * result the same way: `Builder().step().build()` reaches `Builder.build`.
+ * Only a provable shape qualifies, so an unrelated return never borrows the
+ * class:
+ * - no return annotation (an annotation, `-> Self` included, keeps its own path);
+ * - a bound instance receiver (not `@classmethod`, `@staticmethod`, or a
+ *   free function);
+ * - not `async` and not a generator, whose call results are not the receiver;
+ * - every `return` in the method's own body returns the receiver by name,
+ *   and the last top-level statement is such a `return`, so no path falls
+ *   through to an implicit `None`;
+ * - the receiver name is never rebound in the body.
+ */
+export function pythonImplicitSelfReturnClassName(fnNode: SyntaxNode): string | null {
+  if (fnNode.childForFieldName('return_type') !== null) return null;
+  if (fnNode.children.some((child) => child.type === 'async')) return null;
+  const receiver = classifyPythonBoundReceiver(fnNode);
+  if (receiver === null || receiver.kind !== 'instance') return null;
+  const body = fnNode.childForFieldName('body');
+  const last = body?.namedChildren.filter((child) => child.type !== 'comment').at(-1);
+  if (body === null || body === undefined || last?.type !== 'return_statement') return null;
+
+  const returnsReceiver = (statement: SyntaxNode): boolean => {
+    const values = statement.namedChildren.filter((child) => child.type !== 'comment');
+    return (
+      values.length === 1 && values[0]!.type === 'identifier' && values[0]!.text === receiver.name
+    );
+  };
+  const rebindsReceiver = (target: SyntaxNode | null): boolean =>
+    target !== null &&
+    (target.type === 'identifier'
+      ? target.text === receiver.name
+      : (target.type === 'pattern_list' || target.type === 'tuple_pattern') &&
+        target.namedChildren.some((child) => rebindsReceiver(child)));
+
+  const pending = [...body.namedChildren];
+  while (pending.length > 0) {
+    const node = pending.pop()!;
+    if (NESTED_RETURN_SCOPES.has(node.type)) continue;
+    switch (node.type) {
+      case 'yield':
+        return null;
+      case 'return_statement':
+        if (!returnsReceiver(node)) return null;
+        break;
+      case 'assignment':
+      case 'augmented_assignment':
+      case 'for_statement':
+        if (rebindsReceiver(node.childForFieldName('left'))) return null;
+        break;
+      case 'named_expression':
+        if (rebindsReceiver(node.childForFieldName('name'))) return null;
+        break;
+    }
+    pending.push(...node.namedChildren);
+  }
+  return receiver.className;
+}
+
+/**
+ * Build the `@type-binding.return` match the query would produce for
+ * `def step(self) -> Self:` when `fnNode` is an unannotated method that
+ * always returns its receiver (see `pythonImplicitSelfReturnClassName`), or
+ * `null` otherwise. The lexical-binding pass then binds it to the enclosing
+ * class, receiver-relative, exactly as it does for a spelled `-> Self`.
+ */
+export function synthesizeImplicitSelfReturnBinding(fnNode: SyntaxNode): CaptureMatch | null {
+  const name = fnNode.childForFieldName('name');
+  if (name === null) return null;
+  const className = pythonImplicitSelfReturnClassName(fnNode);
+  if (className === null) return null;
+  return {
+    '@type-binding.return': nodeToCapture('@type-binding.return', fnNode),
+    '@type-binding.name': nodeToCapture('@type-binding.name', name),
+    '@type-binding.type': syntheticCapture('@type-binding.type', name, className),
+  };
+}
+
 /**
  * Build a `@type-binding.self` (instance method) or `@type-binding.cls`
  * (`@classmethod`) match for `fnNode`, or `null` if `fnNode` is not a
