@@ -32,6 +32,7 @@ import type { UnresolvedReceiverSummary } from '../core/ingestion/scope-resoluti
 import type { UnresolvedOverloadSummary } from '../core/ingestion/scope-resolution/unresolved-overloads.js';
 import type { NameFallbackSummary } from '../core/ingestion/scope-resolution/name-fallback-summary.js';
 import type { UndecidedSatisfactionSummary } from '../core/ingestion/scope-resolution/undecided-satisfaction.js';
+import type { ProcessDetectionCoverage } from '../core/ingestion/process-detection-budget.js';
 import { resolveStoragePath } from './storage-resolver.js';
 import type { ScopeExtractionFailureSummary } from '../core/ingestion/scope-resolution/scope-extraction-failures.js';
 import type { StoredRebuildReason } from '../core/rebuild-reasons.js';
@@ -731,21 +732,20 @@ export interface RepoMeta {
     hasCallSummary?: boolean;
   };
   /**
-   * The process-detection budget this index's Community/Process rows were
-   * built under (#3313). Compared on the next analyze so a budget-only
-   * config change re-detects flows without `--force`. `maxProcesses: null`
-   * means the dynamic `symbols / 10` formula. Absent on pre-#3313 metas:
-   * that absence matches default/dynamic knobs (backfill) and mismatches
-   * any explicit override.
+   * Process-detection budget and coverage certification are recorded together.
+   * The coverage receipt is valid only for `processGraphGeneration`; staged
+   * graph publication also requires it to match `graphGeneration.id`.
    */
   processDetection?: {
     maxProcesses: number | null;
     maxProcessBranching: number;
     maxProcessTraceDepth: number;
     maxEntryPointCandidates: number;
+    coverage?: ProcessDetectionCoverage;
     /** Live Community/Process rows are not certified under this stamp (#3322). */
     uncertified?: true;
   };
+  processGraphGeneration?: { version: 1; id: string };
 }
 
 /**

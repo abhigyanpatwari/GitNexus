@@ -26,6 +26,7 @@ import { contentRetentionFromEnvironment } from '../../src/core/content-retentio
 import { getSearchFTSCjkSegmentation } from '../../src/core/search/cjk-segmentation.js';
 import {
   resolveProcessDetectionBudget,
+  processDetectionEffectiveLimits,
   toProcessDetectionStamp,
 } from '../../src/core/ingestion/process-detection-budget.js';
 
@@ -49,10 +50,36 @@ const shouldSkipWritablePreflight = (
     options: { ...options, useParseCache: options.parseCache !== false },
   }).needsWrite !== true;
 
+const processCoverageFor = (budget = resolveProcessDetectionBudget({}, {})) => {
+  const generation = 'a'.repeat(32);
+  const maxProcesses = budget.maxProcesses ?? 20;
+  return {
+    processGraphGeneration: { version: 1 as const, id: generation },
+    processDetection: {
+      ...toProcessDetectionStamp(budget),
+      coverage: {
+        version: 1 as const,
+        generation,
+        truncation: {
+          truncated: false,
+          entryPointCandidatesDropped: 0,
+          entryPointsUnexplored: 0,
+          walksCutByBudget: 0,
+          tracesDepthCapped: 0,
+          calleesDropped: 0,
+          processesDropped: 0,
+        },
+        effectiveLimits: processDetectionEffectiveLimits(maxProcesses, budget),
+      },
+    },
+  };
+};
+
 const upToDateMeta = (overrides: Record<string, unknown> = {}) => ({
   lastCommit: 'abc123',
   schemaFingerprint: SCHEMA_FINGERPRINT,
   analysisFeatures: resolveAnalysisFeatureVersions(ANALYSIS_FEATURES, []),
+  ...processCoverageFor(),
   ...overrides,
 });
 
@@ -123,6 +150,21 @@ describe('shouldSkipWritablePreflight', () => {
 
   it('skips when commit matches AND schema fingerprint matches the current build', () => {
     expect(shouldSkipWritablePreflight(upToDateMeta(), 'abc123', { force: false })).toBe(true);
+  });
+
+  it('rebuilds legacy indexes with no certified process coverage', () => {
+    const legacy = {
+      ...upToDateMeta(),
+      processDetection: undefined,
+      processGraphGeneration: undefined,
+    };
+    expect(shouldSkipWritablePreflight(legacy, 'abc123', {})).toBe(false);
+
+    const stale = {
+      ...upToDateMeta(),
+      processGraphGeneration: { version: 1 as const, id: 'b'.repeat(32) },
+    };
+    expect(shouldSkipWritablePreflight(stale, 'abc123', {})).toBe(false);
   });
 
   it('probes when --pdg is enabled on a matching commit and schema', () => {
@@ -381,7 +423,7 @@ describe.skipIf(posixRoot)(
         await fs.writeFile(
           path.join(storageDir, 'gitnexus.json'),
           JSON.stringify(
-            upToDateMeta({ lastCommit: head, processDetection: toProcessDetectionStamp(budget) }),
+            upToDateMeta({ lastCommit: head, ...processCoverageFor(budget) }),
           ),
         );
         await makeReadOnly(storageDir);
@@ -409,10 +451,10 @@ describe.skipIf(posixRoot)(
         const storageDir = path.join(repo, '.gitnexus');
         await fs.mkdir(storageDir);
         const budget = resolveProcessDetectionBudget({}, {});
-        const stamp = toProcessDetectionStamp(budget);
+        const processCoverage = processCoverageFor(budget);
         await fs.writeFile(
           path.join(storageDir, 'gitnexus.json'),
-          JSON.stringify(upToDateMeta({ lastCommit: head, branch, processDetection: stamp })),
+          JSON.stringify(upToDateMeta({ lastCommit: head, branch, ...processCoverage })),
         );
         await makeReadOnly(storageDir);
         const preflight = (label: string) =>

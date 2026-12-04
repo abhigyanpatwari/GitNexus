@@ -304,6 +304,8 @@ changed_symbols: [validateUser, AuthService, ...]
 affected_processes: [LoginFlow, RegistrationFlow, ...]
 ```
 
+`process_coverage` is additive and independent from `partial` and `truncated`. `complete` means all six persisted process-detection counters are zero. `incomplete` includes the counters and `effective_limits`; `unknown` covers missing/legacy, invalid, uncertified, in-progress, or generation-mismatched metadata. CLI `detect-changes` exits nonzero for both `incomplete` and `unknown`; neither is a clean process-coverage result.
+
 ### Rename (Graph and Semantic Layer)
 
 ```js

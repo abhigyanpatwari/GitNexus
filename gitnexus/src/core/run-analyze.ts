@@ -265,6 +265,7 @@ import {
 import {
   formatInvalidProcessDetectionOverride,
   processDetectionBudgetMismatch,
+  processDetectionCoverageStatus,
   resolveProcessDetectionBudget,
   toProcessDetectionStamp,
   uncertifyProcessDetectionStamp,
@@ -3017,10 +3018,15 @@ async function runFullAnalysisInner(
       log(formatInvalidProcessDetectionOverride(knob, raw));
     },
   );
-  const processDetectionMismatch = processDetectionBudgetMismatch(
-    existingMeta?.processDetection,
-    processDetectionBudget,
-  );
+  const processCoverage = processDetectionCoverageStatus({
+    processDetection: existingMeta?.processDetection,
+    processGraphGeneration: existingMeta?.processGraphGeneration,
+    graphGeneration: existingMeta?.graphGeneration,
+    analysisInProgress: existingMeta?.incrementalInProgress !== undefined,
+  });
+  const processDetectionMismatch =
+    processCoverage.status === 'unknown' ||
+    processDetectionBudgetMismatch(existingMeta?.processDetection, processDetectionBudget);
 
   // A shared-store slot (#3352) can record HEAD with no graph behind it: a
   // publish interrupted between its renames, or a commit graph reclaimed from
@@ -5983,6 +5989,10 @@ async function runFullAnalysisInner(
     );
     logNameFallbackSummary(nameFallbackSummary);
 
+    const processGraphGenerationId = pipelineResult.processResult
+      ? randomUUID().replaceAll('-', '')
+      : undefined;
+
     // Annotated so the capabilities stamp below is compile-checked against
     // RepoMeta's status unions (tri-review 4669518496 P1/U3) — an unannotated
     // literal widens the vectorSearch.status ternary to `string` and the
@@ -6206,8 +6216,22 @@ async function runFullAnalysisInner(
       // literal (no spread of existingMeta), so omission is what CLEARS the
       // stamp after an on→off flip; the next pdgModeMismatch then compares
       // off==off and incremental eligibility is restored.
-      pdg: resolvePdgConfig(options),
-      processDetection: toProcessDetectionStamp(processDetectionBudget),
+      processGraphGeneration: processGraphGenerationId
+        ? { version: 1, id: processGraphGenerationId }
+        : undefined,
+      processDetection: {
+        ...toProcessDetectionStamp(processDetectionBudget),
+        ...(pipelineResult.processResult && processGraphGenerationId
+          ? {
+              coverage: {
+                version: 1 as const,
+                generation: processGraphGenerationId,
+                truncation: pipelineResult.processResult.stats.truncation,
+                effectiveLimits: pipelineResult.processResult.effectiveLimits,
+              },
+            }
+          : { uncertified: true as const }),
+      },
     };
     // Re-resolve at the commit boundary. Long analyses can overlap an npm
     // upgrade, rebuilt dist tree, or native dependency replacement; stamping
@@ -6385,6 +6409,16 @@ async function runFullAnalysisInner(
         )
       : false;
     if (!options.graphPublication && useAtomicSwap && builtDbExists) {
+      const liveMeta = (await loadMeta(metaDir)) ?? existingMeta;
+      if (liveMeta) {
+        // The new graph is not metadata-certified until the later save. If a
+        // reader or crash lands between the swap and that save, it must not
+        // reuse counters from the previous graph generation.
+        await saveMeta(metaDir, {
+          ...liveMeta,
+          processDetection: uncertifyProcessDetectionStamp(liveMeta.processDetection),
+        });
+      }
       await assertLbugPublicationReady(buildPath);
       const releaseInitLock = await acquireInitLock(lbugPath);
       try {

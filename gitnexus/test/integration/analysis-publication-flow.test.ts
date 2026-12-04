@@ -98,6 +98,19 @@ it('keeps automatic plain graph analysis on its existing publication path', asyn
   await expect(fs.stat(path.join(slot, 'lbug'))).resolves.toBeDefined();
 }, 120_000);
 
+it('publishes process coverage under the graph generation it certifies', async () => {
+  await runFullAnalysis(repo, options, callbacks);
+  const indexed = await meta();
+  const generation = indexed.graphGeneration?.id;
+
+  expect(generation).toBeTruthy();
+  expect(indexed.processGraphGeneration?.id).toBe(generation);
+  expect(indexed.processDetection?.coverage?.generation).toBe(generation);
+  expect(indexed.processDetection?.coverage?.effectiveLimits.maxProcessTraces).toBe(
+    indexed.processDetection?.coverage?.effectiveLimits.maxProcesses * 2,
+  );
+}, 120_000);
+
 it('does not return up to date past an embedding checkpoint it will not resume', async () => {
   await runFullAnalysis(repo, { ...options, graphPublication: 'auto' }, callbacks);
   // An unverified count is abandoned, never resumed: only a run that re-derives it clears it.

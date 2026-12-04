@@ -68,6 +68,7 @@ import { LBUG_ID_PROBE_BATCH_SIZE, LBUG_QUERY_BATCH_SIZE } from '../../core/lbug
 import type { BM25SearchResult } from '../../core/search/bm25-index.js';
 import { chunk, mapConcurrent } from '../../lib/utils.js';
 import { pathSuffixOf } from './path-predicate.js';
+import { processDetectionCoverageStatus } from '../../core/ingestion/process-detection-budget.js';
 import type {
   CallCompatibilityProvider,
   CallCompatibilityTarget,
@@ -7118,6 +7119,23 @@ export class LocalBackend {
     if ('error' in selection) return selection;
     await this.ensureInitialized(repo);
 
+    const processMeta = await this.readToolMetadata(repo);
+    const coverageStatus = processDetectionCoverageStatus({
+      processDetection: processMeta?.processDetection,
+      processGraphGeneration: processMeta?.processGraphGeneration,
+      graphGeneration: processMeta?.graphGeneration,
+      analysisInProgress: processMeta?.incrementalInProgress !== undefined,
+    });
+    const process_coverage =
+      coverageStatus.status === 'unknown'
+        ? { status: coverageStatus.status, reason: coverageStatus.reason }
+        : {
+            status: coverageStatus.status,
+            generation: coverageStatus.generation,
+            truncation: coverageStatus.truncation,
+            effective_limits: coverageStatus.effectiveLimits,
+          };
+
     const { execFileSync } = await import('child_process');
     // Ignore CR-only EOL differences without involving a shell.
     const diffArgs = detectChangesDiffArgs(selection);
@@ -7178,7 +7196,7 @@ export class LocalBackend {
         stdio: ['ignore', 'pipe', 'pipe'],
       });
     } catch (err: any) {
-      return { error: `Git diff failed: ${err.message}` };
+      return { error: `Git diff failed: ${err.message}`, process_coverage };
     }
 
     const { files: fileDiffs, unparsedGitHeaders } = parseDiffHunksResult(diffOutput);
@@ -7200,6 +7218,7 @@ export class LocalBackend {
         },
         changed_symbols: [],
         affected_processes: [],
+        process_coverage,
         ...(parseFailed && { partial: true }),
       };
     }
@@ -7625,6 +7644,7 @@ export class LocalBackend {
         incompatible_calls: brokenCalls.slice(0, DETECT_CHANGES_MAX_LISTED_SYMBOLS),
       }),
       affected_processes: Array.from(affectedProcesses.values()),
+      process_coverage,
       ...(unmappedFiles.length > 0 && { unmapped_files: unmappedFiles }),
       // Failed queries or unmapped source files leave counts/risk incomplete;
       // the safety gate must not treat that as a clean result (#2283).

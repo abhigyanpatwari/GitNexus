@@ -44,6 +44,7 @@ import {
 } from './search/cjk-segmentation.js';
 import {
   processDetectionBudgetMismatch,
+  processDetectionCoverageStatus,
   resolveProcessDetectionBudget,
 } from './ingestion/process-detection-budget.js';
 import { getIncludeDotDirs } from './ingestion/utils/include-dot-dirs.js';
@@ -480,7 +481,16 @@ function environmentReasons(
   }
   const processDetectionBudget =
     input.processDetectionBudget ?? resolveProcessDetectionBudget({}, process.env);
-  if (processDetectionBudgetMismatch(existingMeta.processDetection, processDetectionBudget)) {
+  const processCoverage = processDetectionCoverageStatus({
+    processDetection: existingMeta.processDetection,
+    processGraphGeneration: existingMeta.processGraphGeneration,
+    graphGeneration: existingMeta.graphGeneration,
+    analysisInProgress: existingMeta.incrementalInProgress !== undefined,
+  });
+  if (
+    processCoverage.status === 'unknown' ||
+    processDetectionBudgetMismatch(existingMeta.processDetection, processDetectionBudget)
+  ) {
     reasons.push('process-detection');
   }
   const includeDotDirs = input.includeDotDirs ?? getIncludeDotDirs();

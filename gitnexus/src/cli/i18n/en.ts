@@ -149,6 +149,12 @@ export const en = {
   // `changed_count` was summed from the batches that SUCCEEDED, so it is a floor.
   'tool.detectChanges.truncatedDegraded':
     'LISTING CAPPED: one or more result lists were shortened. The run was incomplete, so the counts are a lower bound.',
+  'tool.detectChanges.processCoverageComplete':
+    'Process coverage: complete (all recorded process-detection truncation counters are zero).',
+  'tool.detectChanges.processCoverageIncomplete':
+    'PROCESS COVERAGE INCOMPLETE: process detection hit one or more limits; inspect process_coverage.truncation and effective_limits.',
+  'tool.detectChanges.processCoverageUnknown':
+    'PROCESS COVERAGE UNKNOWN: no matching successful process-detection receipt; rebuild the index before treating this as a clean check.',
   'tool.detectChanges.changesSummary': 'Changes: {{files}} files, {{symbols}} symbols',
   'tool.detectChanges.affectedProcesses': 'Affected processes: {{count}}',
   'tool.detectChanges.riskLevel': 'Risk level: {{risk}}',

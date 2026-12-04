@@ -288,6 +288,7 @@ describe('direct CLI tool commands', () => {
         affected_count: 1,
         risk_level: 'low',
       },
+      process_coverage: { status: 'complete' },
     });
     const { detectChangesCommand } = await import('../../src/cli/tool.js');
 
@@ -324,6 +325,7 @@ describe('direct CLI tool commands', () => {
   it('prints "No changes detected." when changed_count is 0', async () => {
     callToolMock.mockResolvedValue({
       summary: { changed_files: 0, changed_count: 0, affected_count: 0, risk_level: 'low' },
+      process_coverage: { status: 'complete' },
     });
     const { detectChangesCommand } = await import('../../src/cli/tool.js');
 
@@ -351,12 +353,48 @@ describe('direct CLI tool commands', () => {
     callToolMock.mockResolvedValue({
       partial: true,
       summary: { changed_files: 1, changed_count: 0, affected_count: 0, risk_level: 'low' },
+      process_coverage: { status: 'complete' },
     });
     const { detectChangesCommand } = await import('../../src/cli/tool.js');
 
     await detectChangesCommand({});
 
     expect(writeSyncMock).toHaveBeenCalledWith(1, expect.stringContaining('PARTIAL RESULT'));
+    expect(process.exitCode).toBe(1);
+  });
+
+  it.each(['incomplete', 'unknown'] as const)(
+    'fails the CLI gate for %s process coverage without changing partial/truncated',
+    async (status) => {
+      callToolMock.mockResolvedValue({
+        summary: { changed_files: 0, changed_count: 0, affected_count: 0, risk_level: 'none' },
+        process_coverage: { status },
+      });
+      const { detectChangesCommand } = await import('../../src/cli/tool.js');
+
+      await detectChangesCommand({});
+
+      const output: string = writeSyncMock.mock.calls[0][1];
+      const expectedNote =
+        status === 'incomplete' ? 'PROCESS COVERAGE INCOMPLETE' : 'PROCESS COVERAGE UNKNOWN';
+      expect(output).toContain(expectedNote);
+      expect(output).not.toContain('PARTIAL RESULT');
+      expect(process.exitCode).toBe(1);
+    },
+  );
+
+  it('treats a missing process coverage field as unknown', async () => {
+    callToolMock.mockResolvedValue({
+      summary: { changed_files: 0, changed_count: 0, affected_count: 0, risk_level: 'none' },
+    });
+    const { detectChangesCommand } = await import('../../src/cli/tool.js');
+
+    await detectChangesCommand({});
+
+    expect(writeSyncMock).toHaveBeenCalledWith(
+      1,
+      expect.stringContaining('PROCESS COVERAGE UNKNOWN'),
+    );
     expect(process.exitCode).toBe(1);
   });
 
@@ -368,6 +406,7 @@ describe('direct CLI tool commands', () => {
     callToolMock.mockResolvedValue({
       truncated: true,
       summary: { changed_files: 40, changed_count: 500, affected_count: 3, risk_level: 'high' },
+      process_coverage: { status: 'complete' },
       changed_symbols: [{ type: 'function', name: 'fn0', filePath: 'src/file0.ts' }],
     });
     const { detectChangesCommand } = await import('../../src/cli/tool.js');
@@ -388,6 +427,7 @@ describe('direct CLI tool commands', () => {
     callToolMock.mockResolvedValue({
       summary: { changed_files: 17, changed_count: 17, affected_count: 0, risk_level: 'low' },
       changed_symbols: symbols,
+      process_coverage: { status: 'complete' },
     });
     const { detectChangesCommand } = await import('../../src/cli/tool.js');
 
@@ -408,6 +448,7 @@ describe('direct CLI tool commands', () => {
     callToolMock.mockResolvedValue({
       summary: { changed_files: 1, changed_count: 1, affected_count: 12, risk_level: 'low' },
       affected_processes: processes,
+      process_coverage: { status: 'complete' },
     });
     const { detectChangesCommand } = await import('../../src/cli/tool.js');
 
@@ -503,6 +544,7 @@ describe('direct CLI tool commands', () => {
       affected_processes: [
         { name: 'Auth Flow', step_count: 5, changed_steps: [{ symbol: 'foo' }] },
       ],
+      process_coverage: { status: 'complete' },
     });
     const { detectChangesCommand } = await import('../../src/cli/tool.js');
 
