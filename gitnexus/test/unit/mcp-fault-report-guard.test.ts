@@ -146,8 +146,8 @@ function startsRegex(before: string): boolean {
 
 /**
  * Whether the `)` that ends `before` closes the head of an `if`, `while`, `for`
- * or `with` statement, after which a `/` starts a regex; after any other `)` it
- * is a division.
+ * or `with` statement, after which a `/` starts a regex; after any other `)`,
+ * including a call of a method with one of those names, it is a division.
  */
 function closesStatementHead(before: string): boolean {
   let depth = 0;
@@ -157,7 +157,7 @@ function closesStatementHead(before: string): boolean {
       let end = i;
       while (end > 0 && /\s/.test(before[end - 1])) end--;
       const head = before.slice(Math.max(0, end - 32), end);
-      return /(?:^|[^\w$])(?:if|while|for(?:\s+await)?|with)$/.test(head);
+      return /(?<![\w$]|\.\s*)(?:if|while|for(?:\s+await)?|with)$/.test(head);
     }
   }
   return false;
@@ -363,6 +363,9 @@ describe('MCP fault report guard', () => {
       'async function ac() { try { await x(); } catch (e) { if (a) /}reportFault(1)/.test(s); return { error: e }; } }',
       'async function ad() { try { await x(); } catch (e) { const h = (a) / 2 / b; return { error: e }; } }',
       "async function ae() { try { await x(); } catch (e) { if                    (a) /;reportFault('server');/.test(s); return { error: e }; } }",
+      // A method named like a statement keyword ends a call; the `/` after it divides.
+      "async function af() { try { await x(); } catch (e) { const h = list.with(0, v) / 2; reportFault('server'); return { error: e }; } }",
+      "async function ag() { try { await x(); } catch (e) { const h = a?. for(x) / 2; reportFault('server'); return { error: e }; } }",
       // The body starts after the whole parameter list, not at its first `)`.
       'const ah = p.then((v) => v, function (e = f(), r = { error: e }) { return null; });',
       'const ai = p.then((v) => v, function (e = f()) { return { error: e }; });',
@@ -395,7 +398,9 @@ describe('MCP fault report guard', () => {
       { location: 'fixture.ts:29', reports: false },
       { location: 'fixture.ts:30', reports: false },
       { location: 'fixture.ts:31', reports: false },
-      { location: 'fixture.ts:33', reports: false },
+      { location: 'fixture.ts:32', reports: true },
+      { location: 'fixture.ts:33', reports: true },
+      { location: 'fixture.ts:35', reports: false },
     ]);
   });
 
