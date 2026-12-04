@@ -545,9 +545,11 @@ interface RouteAnnotationScan {
    * interface, `@FeignClient(path)` — is a constant reference or concat rather
    * than a literal. Folding a TYPE-level prefix would need the repo constant map
    * inside `scanRouteAnnotations`, which has no access to it, so `scan()`
-   * suppresses every method route under such a type instead of emitting it with
-   * the prefix silently dropped (a wrong path, not a missing one). Ingestion's
-   * `extractSpringRoutes` applies the identical rule to classes — R4 parity — and
+   * suppresses every Spring-mapping and `@RequestLine` route under such a type
+   * instead of emitting it with the prefix silently dropped (a wrong path, not a
+   * missing one). Ingestion's `extractSpringRoutes` suppresses every class here
+   * too — R4 parity — and more: it also drops a mixed array's literal arm and
+   * any array that spells several prefixes, because it has no cross-product. It
    * never emits interface routes directly. `collectSpringTypes` still checks
    * classes only, so an interface's unknown prefix is not yet seen by the
    * inheritance view. An array-form `@RequestMapping` lands here only when none
@@ -1056,11 +1058,13 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     };
 
     for (const route of methodRoutes) {
-      // A constant-valued TYPE prefix cannot be folded here, so every method
-      // route under such a class or Feign interface is suppressed rather than
-      // emitted at a wrong (unprefixed) path — the same rule ingestion applies
-      // to classes. Both enclosing types are checked: the Feign branch below
-      // takes its prefix from the interface, the provider branch from the class.
+      // A constant-valued TYPE prefix cannot be folded here, so every Spring
+      // mapping under such a class or Feign interface is suppressed rather than
+      // emitted at a wrong (unprefixed) path — ingestion suppresses the same
+      // classes (see `typesWithUnfoldablePrefix`); the `@RequestLine` loop below
+      // applies the same check. Both enclosing types are checked: the Feign
+      // branch below takes its prefix from the interface, the provider branch
+      // from the class.
       const ownerInterface = findEnclosingInterface(route.methodNode);
       if (ownerInterface && typesWithUnfoldablePrefix.has(ownerInterface.id)) continue;
       const owner = findEnclosingClass(route.methodNode);

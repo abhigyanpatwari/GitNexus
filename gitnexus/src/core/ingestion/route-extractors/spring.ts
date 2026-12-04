@@ -55,9 +55,9 @@ import { normalizeExtractedRoutePath } from './route-path.js';
  * an array-form class prefix can't be resolved to a single string, so every
  * method route under that class is suppressed rather than emitted with a
  * dropped prefix (a wrong route). The one exception is an all-literal array
- * whose elements normalize to one prefix (`{"", "/"}`), which is that prefix. Full class-array cross-product support is left
- * to a follow-up (#2280); the group layer already emits it for the literal
- * elements.
+ * whose elements normalize to one prefix (`{"", "/"}`), which is that prefix.
+ * Full class-array cross-product support is left to a follow-up (#2280); the
+ * group layer already emits it for the literal elements.
  *
  * The class-level `@value_expr` branches exist for the same reason: a
  * CONSTANT-valued class prefix (`@RequestMapping(ApiPaths.BASE)`, or an array
@@ -178,10 +178,11 @@ export function extractSpringRoutes(
   // Full class-array cross-product support is out of scope here.
   const prefixByClassId = new Map<number, string>();
   const classesWithArrayPrefix = new Set<number>();
-  // Classes whose `@RequestMapping` prefix is a constant reference or concat.
-  // Same treatment as the array form, for the same reason: no single prefix
-  // string is knowable at extraction time, so emitting the methods below would
-  // publish them at a WRONG (unprefixed) path rather than not at all.
+  // Classes whose `@RequestMapping` prefix is a constant reference or concat,
+  // or an array holding one (mixed arrays included). Same treatment as the
+  // array form, for the same reason: no single prefix string is knowable at
+  // extraction time, so emitting the methods below would publish them at a
+  // WRONG (unprefixed) path rather than not at all.
   const classesWithUnfoldablePrefix = new Set<number>();
   const classHttpMethodsById = new Map<number, readonly string[]>();
   for (const match of getTypeDeclarationQuery().matches(tree.rootNode)) {
@@ -290,12 +291,12 @@ export function extractSpringRoutes(
       continue;
     }
     // Same rule for a CONSTANT-valued class prefix (`@RequestMapping(ApiPaths.BASE)`,
-    // or an array holding a constant element). The prefix
-    // needs the repo-wide constant map, which does not exist at extraction time,
-    // so the prefix would simply be dropped and the route emitted at a path the
-    // application never serves. On base such a route was not emitted at all;
-    // turning a missing fact into a wrong one is the failure this module's skip
-    // floor exists to prevent. Folding class prefixes cross-file is a follow-up.
+    // or an array holding a constant element). The prefix needs the repo-wide
+    // constant map, which does not exist at extraction time, so the prefix would
+    // simply be dropped and the route emitted at a path the application never
+    // serves. Emitting it would turn a missing fact into a wrong one, the
+    // failure this module's skip floor exists to prevent. Folding class
+    // prefixes cross-file is a follow-up.
     if (enclosingClass && classesWithUnfoldablePrefix.has(enclosingClass.id)) {
       continue;
     }
