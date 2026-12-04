@@ -26,6 +26,12 @@ export const SYMBOLS_FOR_RANGES_SCHEMA_VERSION = 1;
 export const MAX_INPUT_RANGES = 10_000;
 /** Output cap. A cut is reported in `truncation`. */
 export const MAX_OUTPUT_SYMBOLS = 10_000;
+/**
+ * Row cap per symbol-overlap graph query. Queries ask for one extra row
+ * (`LIMIT MAX_SYMBOL_QUERY_ROWS + 1`, unordered) so an overflow is detected
+ * without materialising every overlapping symbol of a broad range.
+ */
+export const MAX_SYMBOL_QUERY_ROWS = MAX_OUTPUT_SYMBOLS;
 /** `ambiguous-path` lists at most this many candidates; `candidateCount` has the total. */
 export const MAX_PATH_CANDIDATES = 10;
 
@@ -451,6 +457,21 @@ export function boundsPerFile(
   return [...spansByPath.keys()]
     .sort(compareCodeUnits)
     .flatMap((path) => clusterSpans(spansByPath.get(path)!).map((c) => ({ path, ...c })));
+}
+
+/**
+ * Partition `bounds` by `path`, preserving order of first appearance. Used
+ * when a multi-file symbol batch hits `MAX_SYMBOL_QUERY_ROWS` so each file can
+ * be re-queried on its own without poisoning sibling files.
+ */
+export function groupBoundsByPath<T extends { path: string }>(bounds: readonly T[]): T[][] {
+  const byPath = new Map<string, T[]>();
+  for (const bound of bounds) {
+    const list = byPath.get(bound.path);
+    if (list) list.push(bound);
+    else byPath.set(bound.path, [bound]);
+  }
+  return [...byPath.values()];
 }
 
 /**
