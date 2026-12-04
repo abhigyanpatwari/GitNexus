@@ -396,6 +396,32 @@ public class RootController {
     assert.deepEqual(await groupProviders(constant), ['GET /']);
     assert.deepEqual(ingestionRoutes(constant), ['GET /']);
   });
+
+  it('suppresses the empty constant under a CONSTANT class prefix on both sides', async () => {
+    // `ROOT = ""` resolves to the class prefix itself, and that prefix is a
+    // constant neither side can fold at extraction time, so the route must not
+    // ship as `GET /`.
+    const consts = `package com.example;
+public class ApiPaths {
+  public static final String BASE = "/api/v1";
+  public static final String ROOT = "";
+}`;
+    const controller = (prefix: string): string => `package com.example;
+import com.example.ApiPaths;
+@RequestMapping(${prefix})
+public class RootController {
+  @GetMapping(ApiPaths.ROOT)
+  public void root() {}
+}`;
+    // Premise: under a literal prefix the same route is emitted on each side.
+    const literal = { [CONSTS]: consts, [CTL]: controller('"/api/v1"') };
+    assert.deepEqual(await groupProviders(literal), ['GET /api/v1/']);
+    assert.deepEqual(ingestionRoutes(literal), ['GET /api/v1']);
+
+    const files = { [CONSTS]: consts, [CTL]: controller('ApiPaths.BASE') };
+    assert.deepEqual(await groupProviders(files), []);
+    assert.deepEqual(ingestionRoutes(files), []);
+  });
 });
 
 // The five method shapes every prefix fixture below carries: literal `""`,
