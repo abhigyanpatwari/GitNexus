@@ -892,6 +892,34 @@ export interface PropertyDispatchOptions extends NamespaceTargetOptions {
   readonly externalReceiverNames?: ReadonlySet<string>;
 }
 
+/**
+ * A member call on a built-in or external global (`Promise.all`) whose name no
+ * scope declares: the receiver is the host's object, not a registered owner.
+ * A name some file declares at file scope (a script that redefines the global)
+ * is not skipped, since that declaration is visible to every file.
+ */
+function isUnshadowedGlobalReceiver(
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+  parsedFiles: readonly ParsedFile[],
+  options: PropertyDispatchOptions | undefined,
+  fileScopeDeclared: Map<string, boolean>,
+): boolean {
+  const name = site.explicitReceiver?.name;
+  if (name === undefined) return false;
+  if (options?.isBuiltInName?.(name) !== true && options?.externalReceiverNames?.has(name) !== true)
+    return false;
+  if (lookupNameClaim(site.inScope, name, scopes).status !== 'absent') return false;
+  let declared = fileScopeDeclared.get(name);
+  if (declared === undefined) {
+    declared = parsedFiles.some(
+      (file) => lookupNameClaim(file.moduleScope, name, scopes).status !== 'absent',
+    );
+    fileScopeDeclared.set(name, declared);
+  }
+  return !declared;
+}
+
 export function emitPropertyDispatchCalls(
   graph: KnowledgeGraph,
   scopes: ScopeResolutionIndexes,
@@ -916,6 +944,7 @@ export function emitPropertyDispatchCalls(
   skippedKeyNames: readonly string[];
 } {
   const seen = new Set<string>();
+  const fileScopeDeclared = new Map<string, boolean>();
   let usesEmitted = 0;
   const executionScope = makeExecutionScopeLookup(scopes);
 
@@ -1019,12 +1048,8 @@ export function emitPropertyDispatchCalls(
         calleeIdSink !== undefined ? { sink: calleeIdSink, filePath: parsed.filePath } : undefined;
       for (const site of parsed.referenceSites) {
         if (site.kind !== 'call' || site.callForm !== 'member') continue;
-        const globalReceiver = site.explicitReceiver?.name;
         if (
-          globalReceiver !== undefined &&
-          (namespaceOptions?.isBuiltInName?.(globalReceiver) === true ||
-            namespaceOptions?.externalReceiverNames?.has(globalReceiver) === true) &&
-          lookupNameClaim(site.inScope, globalReceiver, scopes).status === 'absent'
+          isUnshadowedGlobalReceiver(site, scopes, parsedFiles, namespaceOptions, fileScopeDeclared)
         ) {
           continue;
         }

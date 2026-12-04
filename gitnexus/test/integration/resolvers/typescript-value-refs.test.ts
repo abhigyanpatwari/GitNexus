@@ -950,3 +950,39 @@ export function runShadowed(): void {
     expect(shadowedCalls.map((c) => c.target)).toEqual(['allUsers']);
   });
 });
+
+describe('classic scripts that redefine a built-in global keep property-dispatch', () => {
+  let repoDir: string;
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    repoDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-js-script-global-dispatch-'));
+    writeFixtureRepo(repoDir, {
+      'script-a.js': `
+function userGet() {}
+function userAll() {}
+var Reflect = { get: userGet };
+var Promise = { all: userAll };
+`,
+      'script-b.js': `
+function useAll() { return Promise.all([]); }
+function useKeys() { return Reflect.get({}, 'x'); }
+`,
+    });
+    result = await runPipelineFromRepo(repoDir, () => {}, {});
+  }, 120000);
+
+  afterAll(() => {
+    if (repoDir !== undefined) fs.rmSync(repoDir, { recursive: true, force: true });
+  });
+
+  it('links Promise.all and Reflect.get to the functions the script registered', () => {
+    const calls = edgesFrom(getRelationships(result, 'CALLS'), 'script-b.js').filter(
+      (c) => c.rel.reason === DISPATCH_REASON,
+    );
+    expect(calls.map((c) => `${c.source}->${c.target}`).sort()).toEqual([
+      'useAll->userAll',
+      'useKeys->userGet',
+    ]);
+  });
+});
