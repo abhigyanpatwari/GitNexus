@@ -44,6 +44,18 @@ const parse = (src: string): Parser.Tree => parseSource(parser, src);
 
 /** Group side: prepareRepo + a 3-argument scan over every .java file. */
 async function groupProviders(files: Record<string, string>): Promise<string[]> {
+  return groupRoutes(files, 'provider');
+}
+
+/** Group side, OpenFeign and HTTP-interface consumers instead of providers. */
+async function groupConsumers(files: Record<string, string>): Promise<string[]> {
+  return groupRoutes(files, 'consumer');
+}
+
+async function groupRoutes(
+  files: Record<string, string>,
+  role: HttpDetection['role'],
+): Promise<string[]> {
   const ctx = await JAVA_HTTP_PLUGIN.prepareRepo?.({
     repoPath: '/repo',
     files: Object.keys(files),
@@ -55,7 +67,7 @@ async function groupProviders(files: Record<string, string>): Promise<string[]> 
   for (const rel of Object.keys(files)) {
     const detections: HttpDetection[] = JAVA_HTTP_PLUGIN.scan(parse(files[rel]), ctx, rel);
     for (const d of detections) {
-      if (d.role === 'provider') out.push(`${d.method} ${d.path}`);
+      if (d.role === role) out.push(`${d.method} ${d.path}`);
     }
   }
   return out.sort(compareCodeUnits);
@@ -369,5 +381,72 @@ public class RootController {
 
     assert.deepEqual(await groupProviders(constant), ['GET /']);
     assert.deepEqual(ingestionRoutes(constant), ['GET /']);
+  });
+});
+
+// The five method shapes every prefix fixture below carries: literal `""`,
+// empty-valued constant, no-argument mapping, literal `/x`, constant `/items`.
+const SHAPES_CONSTS = `package com.example;
+public class ApiPaths {
+  public static final String V1 = "/api/v1";
+  public static final String V2 = "/api/v2";
+  public static final String ROOT = "";
+  public static final String ITEMS = "/items";
+}`;
+
+const CLIENT = 'src/main/java/com/example/BooksClient.java';
+
+const feignClient = (annotations: string): string => `package com.example;
+import com.example.ApiPaths;
+${annotations}
+public interface BooksClient {
+  @GetMapping("")
+  String litEmpty();
+  @PostMapping(ApiPaths.ROOT)
+  String constEmpty();
+  @PutMapping
+  String noArg();
+  @DeleteMapping("/x")
+  String litX();
+  @PatchMapping(ApiPaths.ITEMS)
+  String constItems();
+}`;
+
+describe('a Feign interface prefix that cannot be folded suppresses its consumers', () => {
+  // The interface-level prefix exists but is a constant, so the group side
+  // cannot know it. Emitting the consumers anyway publishes them at the
+  // unprefixed path, which the remote service does not serve. Ingestion skips
+  // interfaces entirely, so these rows are group-side only.
+
+  it('emits no consumer under @RequestMapping(ApiPaths.V1)', async () => {
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CLIENT]: feignClient('@FeignClient(name = "books")\n@RequestMapping(ApiPaths.V1)'),
+    };
+    assert.deepEqual(await groupConsumers(files), []);
+  });
+
+  it('emits no consumer under @FeignClient(path = ApiPaths.V1)', async () => {
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CLIENT]: feignClient('@FeignClient(name = "books", path = ApiPaths.V1)'),
+    };
+    assert.deepEqual(await groupConsumers(files), []);
+  });
+
+  it('keeps every consumer under a literal prefix, the constant spelling included', async () => {
+    // The control: a literal interface prefix stays foldable, and the
+    // empty-valued constant behaves as the literal `""` under it.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CLIENT]: feignClient('@FeignClient(name = "books")\n@RequestMapping("/lit")'),
+    };
+    assert.deepEqual(await groupConsumers(files), [
+      'DELETE /lit/x',
+      'GET /lit/',
+      'PATCH /lit/items',
+      'POST /lit/',
+      'PUT /lit/',
+    ]);
   });
 });

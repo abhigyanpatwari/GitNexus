@@ -185,6 +185,19 @@ const JAVA_ROUTE_ANNOTATION_PATTERNS = compilePatterns({
                   (element_value_pair
                     key: (identifier) @key
                     value: [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr]))))) @node
+          (interface_declaration
+            (modifiers
+              (annotation
+                name: [(identifier) (scoped_identifier)] @ann
+                arguments: (annotation_argument_list [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr (element_value_array_initializer [(identifier) (field_access) (binary_expression)] @value_expr)])))) @node
+          (interface_declaration
+            (modifiers
+              (annotation
+                name: [(identifier) (scoped_identifier)] @ann
+                arguments: (annotation_argument_list
+                  (element_value_pair
+                    key: (identifier) @key
+                    value: [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr (element_value_array_initializer [(identifier) (field_access) (binary_expression)] @value_expr)]))))) @node
           (method_declaration
             (modifiers
               (annotation
@@ -528,13 +541,16 @@ interface RouteAnnotationScan {
   /** Spring HTTP Interface `@HttpExchange(url|value)` type-level prefixes per class/interface node id. */
   httpExchangePrefixByTypeId: Map<number, string[]>;
   /**
-   * Class node ids whose `@RequestMapping` prefix is a constant reference or
-   * concat rather than a literal. Folding a TYPE-level prefix would need the
-   * repo constant map inside `scanRouteAnnotations`, which has no access to it,
-   * so `scan()` suppresses every method route under such a class instead of
-   * emitting it with the prefix silently dropped (a wrong path, not a missing
-   * one). Ingestion's `extractSpringRoutes` applies the identical rule — R4
-   * parity.
+   * Class and interface node ids whose `@RequestMapping` prefix — or, on a Feign
+   * interface, `@FeignClient(path)` — is a constant reference or concat rather
+   * than a literal. Folding a TYPE-level prefix would need the repo constant map
+   * inside `scanRouteAnnotations`, which has no access to it, so `scan()`
+   * suppresses every method route under such a type instead of emitting it with
+   * the prefix silently dropped (a wrong path, not a missing one). Ingestion's
+   * `extractSpringRoutes` applies the identical rule to classes — R4 parity — and
+   * never emits interface routes directly. `collectSpringTypes` still checks
+   * classes only, so an interface's unknown prefix is not yet seen by the
+   * inheritance view.
    */
   typesWithUnfoldablePrefix: Set<number>;
   /** Resolved Spring shortcut/`@RequestMapping` routes — paths × verbs yield one entry each. */
@@ -691,7 +707,12 @@ function scanRouteAnnotations(tree: Parser.Tree): RouteAnnotationScan {
     } else if (ann === 'FeignClient' && node.type === 'interface_declaration') {
       // Feign's `name`/`value` identify a service, not a path — only `path` is a prefix.
       if (!keyNode || keyNode.text !== 'path') continue;
-      const prefix = valueNode ? unquoteLiteral(valueNode.text) : null;
+      if (!valueNode) {
+        // Constant-valued `path` — see `typesWithUnfoldablePrefix`.
+        typesWithUnfoldablePrefix.add(node.id);
+        continue;
+      }
+      const prefix = unquoteLiteral(valueNode.text);
       if (prefix !== null) pushPrefix(feignPrefixByInterfaceId, node.id, prefix);
     } else if (ann === 'HttpExchange') {
       // Spring HTTP Interface type-level prefix: the path lives in `url`/`value`
@@ -1002,10 +1023,13 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     };
 
     for (const route of methodRoutes) {
-      // A constant-valued CLASS prefix cannot be folded here, so every method
-      // route under such a class is suppressed rather than emitted at a wrong
-      // (unprefixed) path — the same rule `classesWithArrayPrefix` already
-      // encodes for the array form, and the same rule ingestion applies.
+      // A constant-valued TYPE prefix cannot be folded here, so every method
+      // route under such a class or Feign interface is suppressed rather than
+      // emitted at a wrong (unprefixed) path — the same rule ingestion applies
+      // to classes. Both enclosing types are checked: the Feign branch below
+      // takes its prefix from the interface, the provider branch from the class.
+      const ownerInterface = findEnclosingInterface(route.methodNode);
+      if (ownerInterface && typesWithUnfoldablePrefix.has(ownerInterface.id)) continue;
       const owner = findEnclosingClass(route.methodNode);
       if (owner && typesWithUnfoldablePrefix.has(owner.id)) continue;
       // Non-literal route path: fold the operand list against the repo-wide
