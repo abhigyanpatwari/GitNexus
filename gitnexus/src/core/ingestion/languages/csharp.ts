@@ -165,6 +165,13 @@ export const csharpProvider = defineLanguage({
   rename: csharpRenameProvider,
   id: SupportedLanguages.CSharp,
   extensions: ['.cs'],
+  // Same-namespace types are visible without a `using`, so no IMPORTS edge
+  // leads the incremental importer walk to a caller whose binding changes
+  // when a namespace sibling is added, renamed or deleted. A namespace spans
+  // directories and a deleted file has no source to name its namespace, so
+  // the group is the whole language; members are rewritten only when their
+  // graph rows change (incremental/file-row-digests.ts).
+  incrementalResolutionGroup: () => 'workspace',
   entryPointPatterns: [
     /^(Get|Post|Put|Delete|Patch)/,
     /Action$/,
