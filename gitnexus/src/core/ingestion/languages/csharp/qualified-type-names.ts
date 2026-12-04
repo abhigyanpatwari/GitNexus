@@ -302,12 +302,13 @@ type Step = { readonly result: BoundName | null | undefined } | undefined;
 class CsharpConstructorNames {
   private readonly compilations = new Map<Project, Compilation>();
   /** A file whose project membership is unknown may declare any type a lookup misses. */
-  private readonly unknownMembership: boolean = false;
+  private readonly unknownMembership: boolean;
 
   constructor(
     files: readonly ParsedFile[],
     private readonly projects?: CsharpConstructorProjects,
   ) {
+    this.unknownMembership = projects?.opaque === true;
     for (const file of files) {
       const owners = this.ownersOf(file.filePath);
       if (!owners) this.unknownMembership = true;

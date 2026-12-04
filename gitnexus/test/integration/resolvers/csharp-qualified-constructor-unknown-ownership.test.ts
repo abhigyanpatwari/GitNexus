@@ -34,9 +34,32 @@ const opaqueSources = {
   'Opaque/Src/Program.cs': `public static class Program { public static void Main() { System.Console.WriteLine(Probe.Bound()); } }`,
 };
 
+// Project P compiles only sources outside its directory, through a wildcard include, so no file
+// below P is its own. R references P and constructs the type declared under Shared.
+const wildSources = {
+  'Wild/P/P.csproj': `<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <TargetFramework>net11.0</TargetFramework>
+    <EnableDefaultCompileItems>false</EnableDefaultCompileItems>
+  </PropertyGroup>
+  <ItemGroup><Compile Include="../Shared/**/*.cs" /></ItemGroup>
+</Project>`,
+  'Wild/Shared/Widget.cs': origin('Lib', 'Widget', 'Wild/Shared/Widget.cs'),
+  'Wild/R/R.csproj': `<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+  </PropertyGroup>
+  <ItemGroup><ProjectReference Include="../P/P.csproj" /></ItemGroup>
+</Project>`,
+  'Wild/R/Probe.cs': `public static class Probe { public static string Bound() => new Lib.Widget(1).Origin; }`,
+  'Wild/R/Program.cs': `public static class Program { public static void Main() { System.Console.WriteLine(Probe.Bound()); } }`,
+};
+
 describe('C# qualified constructors keep their edge when project ownership is unknown', () => {
   const plain = usePersistedMethodCalls(plainSources);
   const opaque = usePersistedMethodCalls(opaqueSources);
+  const wild = usePersistedMethodCalls(wildSources);
 
   it('binds in a directory without project files and still refuses the wrong namespace', () => {
     const widget = 'Constructor:Plain/Lib.cs:Widget.Widget#1';
@@ -50,5 +73,11 @@ describe('C# qualified constructors keep their edge when project ownership is un
     const widget = 'Constructor:Opaque/Src/Widget.cs:Widget.Widget#1';
     expect(opaque.declarations.has(widget)).toBe(true);
     expect(opaque.targetsOf('Method:Opaque/Src/Probe.cs:Probe.Bound#0')).toEqual([widget]);
+  });
+
+  it('binds a type compiled only through a wildcard include from outside the project', () => {
+    const widget = 'Constructor:Wild/Shared/Widget.cs:Widget.Widget#1';
+    expect(wild.declarations.has(widget)).toBe(true);
+    expect(wild.targetsOf('Method:Wild/R/Probe.cs:Probe.Bound#0')).toEqual([widget]);
   });
 });

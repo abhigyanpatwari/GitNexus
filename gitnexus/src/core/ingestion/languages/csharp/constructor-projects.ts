@@ -12,6 +12,8 @@ export interface CsharpConstructorProjects {
    * Undefined when a candidate project's membership cannot be established from its manifest.
    */
   owners(filePath: string): readonly string[] | undefined;
+  /** True when some project's source set cannot be read from its manifest, so any file may belong to it. */
+  readonly opaque: boolean;
   /** Referenced projects exposed under this compiler reference alias, excluding the compiling project. */
   references(owner: string, alias: string): ReadonlySet<string>;
 }
@@ -472,6 +474,7 @@ export async function loadCsharpConstructorProjects(
   const linked = linkFiles(manifests);
   const owned = new Map<string, readonly string[] | undefined>();
   return {
+    opaque: [...manifests.values()].some((manifest) => manifest.defaults === undefined),
     owners(filePath) {
       const file = repoPath(root, filePath);
       if (file === '..' || file.startsWith('../')) return noOwners;
