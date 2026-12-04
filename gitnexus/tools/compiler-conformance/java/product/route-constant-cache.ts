@@ -20,6 +20,7 @@ public class ApiPaths {
     public static final String USERS = "/api/v1/users";
     public static final String ORDERS = "/api/v1/orders";
     public static final String V1 = "/api/v1";
+    public static final String ROOT = "";
 }
 `;
 
@@ -54,6 +55,11 @@ public class UserController {
     // import table had no coverage anywhere in the suite.
     @PostMapping(V1 + "/orders")
     public void createOrders() {}
+
+    // Empty-valued constant: folds to the empty path (the class prefix itself),
+    // exactly like the literal @GetMapping(""), not to the skip floor.
+    @GetMapping(ApiPaths.ROOT)
+    public void root() {}
 }
 `;
 
@@ -142,17 +148,21 @@ describe('#2980 provider-hook constant harvest — real pipeline (cold + warm)',
       assert.equal(result.usedWorkerPool, true);
       const routes = foldedRoutesOf(result);
 
-      // All three non-literal shapes resolve to folded literals. (The class-level
+      // Every non-literal shape resolves to a folded literal. (The class-level
       // @RequestMapping("/users") prefix join happens in the downstream routes
-      // phase — at this seam we assert the method-level folded paths.)
-      const paths = routes.map((r) => r.path).sort(compareCodeUnits);
-      assert.ok(paths.includes('/api/v1/users')); // qualified ref via import
-      assert.ok(paths.includes('/api/v1/orders')); // FQN multi-segment chain
-      // FQN, wildcard, and concat routes fold to the same literal.
-      assert.ok(paths.filter((p) => p === '/api/v1/orders').length >= 3);
-      // Skip floor: no phantom empty/raw-expr paths.
-      for (const p of paths) {
-        assert.ok(p.length > 1);
+      // phase — at this seam we assert the method-level folded paths.) The
+      // qualified ref folds to `/api/v1/users`; the FQN chain, the wildcard
+      // ref and the concat all fold to `/api/v1/orders`; the empty-valued
+      // constant folds to the empty path.
+      assert.deepEqual(routes.map((r) => `${r.method} ${r.path}`).sort(compareCodeUnits), [
+        'GET ',
+        'GET /api/v1/orders',
+        'GET /api/v1/orders',
+        'POST /api/v1/orders',
+        'POST /api/v1/users',
+      ]);
+      // Skip floor: no raw-expression paths.
+      for (const { path: p } of routes) {
         assert.ok(!p.includes('ApiPaths'));
         assert.ok(!p.includes('com.example'));
       }
