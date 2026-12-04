@@ -1058,8 +1058,43 @@ export interface ScopeResolver {
    * Implementations may return a still-DECORATED element name (Go's `[]*User`
    * yields `*User`): the index step looks the element up through
    * `stripTypePreservingDecoration`, so the pointer resolves.
+   *
+   * A spelling names a type, and the program may declare a type of that name
+   * itself (#4461). See {@link indexedTypeName}: when it does, the index step
+   * never reaches this hook.
    */
   readonly elementTypeOf?: (containerType: string, via: ElementAccessRoute) => string | undefined;
+
+  /**
+   * The type a container spelling applies, by the name a program could declare
+   * (`Array<User>` → `Array`), so the index step can check whether the program
+   * declares that type itself before reading an element off the spelling
+   * (#4461). Return `undefined` for a spelling no declaration can take over:
+   * built-in sugar (`[User]`) or a name qualified by the standard module.
+   *
+   * When the name binds in scope to a type the program declares, the step reads
+   * the element from that type's subscript (see {@link subscriptMemberName}) and
+   * declines when it cannot, instead of trusting `elementTypeOf`: the spelling
+   * `Array<User>` says nothing about what a user-declared `Array` returns. A
+   * scope binding counts. The workspace-wide unique-name lookup counts only for
+   * a type this file can see by `isGlobalNameFallbackPlausible`, because a type
+   * the file cannot see does not shadow the standard one. The step declines
+   * when a qualified name binds nothing (it may name a module the resolver
+   * could not follow), and when the program declares a visible type of that
+   * name the lookup could not pick. Absent ⇒ every index step reads the
+   * spelling, exactly as before.
+   */
+  readonly indexedTypeName?: (containerType: string) => string | undefined;
+
+  /**
+   * The member name under which this language's captures record a type's
+   * subscript declarations, for {@link indexedTypeName}. Only subscripts that
+   * one plain operand can select belong under it, and the recorded return type
+   * is the element. A declaration whose return type the captures left out (for
+   * example a generic parameter) makes the step decline. Absent ⇒ an index on a
+   * program-declared type always declines.
+   */
+  readonly subscriptMemberName?: string;
 
   /**
    * The type of an element reached from a call's result: a call-result

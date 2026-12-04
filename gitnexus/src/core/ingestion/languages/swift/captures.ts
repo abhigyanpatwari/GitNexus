@@ -135,6 +135,107 @@ function swiftEnclosingTypeName(node: SyntaxNode): string | null {
   return tail.length > 0 ? tail : null;
 }
 
+/** The member name a Swift subscript is recorded under (`ScopeResolver.subscriptMemberName`). */
+export const SWIFT_SUBSCRIPT_MEMBER = 'subscript';
+
+/**
+ * A `subscript` declaration as the `subscript` method def an index step on its
+ * type reads (#4461), or null when a plain index (`x[0]`: one unlabeled
+ * integer operand, the only subscript the receiver chain records) cannot select
+ * it: a static subscript, a labeled or multi-parameter one, or one outside a
+ * type body.
+ *
+ * The return type is the element. It is recorded only when it is a concrete
+ * type: a generic parameter (of the subscript, or of any enclosing declaration)
+ * is filled in by the use site, and inside an `extension` the extended type's
+ * parameters are not even declared, so in those cases the def carries no return
+ * type and the index step declines instead of resolving the parameter's name to
+ * some unrelated class.
+ */
+function synthesizeSwiftSubscript(node: SyntaxNode): CaptureMatch | null {
+  const typeDecl = findEnclosingTypeDeclaration(node);
+  const body = node.parent;
+  if (
+    typeDecl === null ||
+    typeDecl.type !== 'class_declaration' ||
+    body === null ||
+    body.parent?.startIndex !== typeDecl.startIndex
+  ) {
+    return null;
+  }
+  if (isStaticSwiftSubscript(node)) return null;
+  const parameters = node.namedChildren.filter((child) => child.type === 'parameter');
+  const [parameter] = parameters;
+  if (parameters.length !== 1 || parameter === undefined) return null;
+  const label = parameter.childForFieldName('external_name');
+  if (label !== null && label.text !== '_') return null;
+  const owner = swiftEnclosingTypeName(node);
+  if (owner === null) return null;
+
+  const match: Record<string, Capture> = {
+    '@declaration.method': nodeToCapture('@declaration.method', node),
+    '@declaration.name': syntheticCapture('@declaration.name', node, SWIFT_SUBSCRIPT_MEMBER),
+    '@declaration.qualified_name': syntheticCapture(
+      '@declaration.qualified_name',
+      node,
+      `${owner}.${SWIFT_SUBSCRIPT_MEMBER}`,
+    ),
+    '@declaration.parameter-count': syntheticCapture('@declaration.parameter-count', node, '1'),
+  };
+  const element = swiftSubscriptElementType(node, typeDecl);
+  if (element !== undefined) {
+    match['@declaration.return-type'] = syntheticCapture('@declaration.return-type', node, element);
+  }
+  return match;
+}
+
+function isStaticSwiftSubscript(node: SyntaxNode): boolean {
+  return node.namedChildren.some(
+    (child) =>
+      child.type === 'modifiers' &&
+      child.namedChildren.some(
+        (modifier) =>
+          modifier.type === 'property_modifier' &&
+          (modifier.text === 'static' || modifier.text === 'class'),
+      ),
+  );
+}
+
+/** The concrete return type of a subscript, or undefined (see `synthesizeSwiftSubscript`). */
+function swiftSubscriptElementType(node: SyntaxNode, typeDecl: SyntaxNode): string | undefined {
+  // An extension's name is a `user_type`; a declaration's is a `type_identifier`.
+  if (typeDecl.childForFieldName('name')?.type !== 'type_identifier') return undefined;
+  if (node.namedChildren.some((child) => child.type === 'type_parameters')) return undefined;
+  let returnType: SyntaxNode | null = null;
+  let afterArrow = false;
+  for (const child of node.children) {
+    if (child === null) continue;
+    if (afterArrow && child.isNamed) {
+      returnType = child;
+      break;
+    }
+    if (child.type === '->') afterArrow = true;
+  }
+  if (returnType === null) return undefined;
+  const generic = new Set<string>(['Self']);
+  for (let cur: SyntaxNode | null = node.parent; cur !== null; cur = cur.parent) {
+    for (const child of cur.namedChildren) {
+      if (child.type !== 'type_parameters') continue;
+      for (const parameter of child.namedChildren) {
+        const name = parameter.namedChildren.find((part) => part.type === 'type_identifier');
+        if (name !== undefined) generic.add(name.text);
+      }
+    }
+  }
+  const names: string[] = [];
+  walkNamedTree(returnType, (child) => {
+    if (child.type === 'type_identifier') names.push(child.text);
+  });
+  if (names.some((name) => generic.has(name))) return undefined;
+  const text = returnType.text.trim();
+  return text === '' ? undefined : text;
+}
+
 /** Declaration anchors that carry function-like arity metadata. */
 const FUNCTION_DECL_TAGS = ['@declaration.method', '@declaration.constructor'] as const;
 
@@ -319,6 +420,14 @@ export function emitSwiftScopeCaptures(
       seenReadSpans.add(span);
       synthesizeSwiftReceiverChain(grouped, nodeMap['@reference.receiver']);
       out.push(grouped);
+      continue;
+    }
+
+    // ── Subscripts (#4461): a `subscript` method def, or nothing. ─────
+    if (grouped['@declaration.subscript'] !== undefined) {
+      const subscriptNode = nodeIfType(nodeMap['@declaration.subscript'], 'subscript_declaration');
+      const synth = subscriptNode === null ? null : synthesizeSwiftSubscript(subscriptNode);
+      if (synth !== null) out.push(synth);
       continue;
     }
 

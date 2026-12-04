@@ -72,7 +72,12 @@ import {
   mirrorSwiftSiblingTypeBindings,
   type SwiftResolveContext,
 } from './index.js';
-import { stripSwiftTypePreservingDecoration, swiftElementType } from './interpret.js';
+import {
+  stripSwiftTypePreservingDecoration,
+  swiftElementType,
+  swiftIndexedTypeName,
+} from './interpret.js';
+import { SWIFT_SUBSCRIPT_MEMBER } from './captures.js';
 import { groupSwiftFilesByModule } from './target-grouping.js';
 import { swiftIsGlobalNameFallbackPlausible } from './name-fallback-visibility.js';
 import { swiftIsCallableVisibleFromCaller } from './callable-visibility.js';
@@ -87,6 +92,10 @@ const swiftScopeResolver: ScopeResolver = {
   language: SupportedLanguages.Swift,
   languageProvider: swiftProvider,
   elementTypeOf: swiftElementType,
+  // An index on a type the program declares (its own `Array<T>`) reads that
+  // type's `subscript`, never the spelling's type arguments (#4461).
+  indexedTypeName: swiftIndexedTypeName,
+  subscriptMemberName: SWIFT_SUBSCRIPT_MEMBER,
   importEdgeReason: 'swift-scope: import',
 
   // `import X` binds no name per file: it makes every file of module X

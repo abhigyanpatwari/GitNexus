@@ -111,6 +111,21 @@ export function swiftElementType(type: string, via: ElementAccessRoute): string 
 }
 
 /**
+ * `indexedTypeName` for Swift (#4461): the type a container spelling names, so
+ * the index step can check whether the program declares that type itself.
+ * `Array<User>` (or `Array<User>?`, or a bare `Array`) → `Array`; `Coll.Array<User>`
+ * → `Coll.Array`. Undefined for spellings no declaration can take over: array
+ * and dictionary sugar (`[User]`, `[String: User]`), and a name qualified by the
+ * standard library module (`Swift.Array<User>`).
+ */
+export function swiftIndexedTypeName(type: string): string | undefined {
+  const container = stripOptional(type.trim());
+  const name = /^([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*(?:<[\s\S]*>)?$/.exec(container)?.[1];
+  if (name === undefined || name.startsWith('Swift.')) return undefined;
+  return name;
+}
+
+/**
  * Unwrap a single-arg generic collection wrapper — `Array<User>`,
  * `Optional<User>`, `Set<User>` — to its element type. Mirrors C#'s
  * `stripGeneric`. Multi-arg generics (`Dictionary<K, V>`,

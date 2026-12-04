@@ -1865,6 +1865,7 @@ export function runScopeResolution(
           isBuiltInName: provider.languageProvider.isBuiltInName,
           externalReceiverNames: provider.languageProvider.externalReceiverNames,
           isExternalModuleSpecifier: provider.languageProvider.isExternalModuleSpecifier,
+          resolutionConfig,
           // What each heritage clause instantiated its base with, so the
           // interface-dispatch fan-out can refuse an incompatible instantiation
           // (#2912). Empty under `callableFlowOnly`, which emits no dispatch.
@@ -1989,6 +1990,7 @@ export function runScopeResolution(
         isBuiltInName: provider.languageProvider.isBuiltInName,
         externalReceiverNames: provider.languageProvider.externalReceiverNames,
         isExternalModuleSpecifier: provider.languageProvider.isExternalModuleSpecifier,
+        resolutionConfig,
         allFilePaths,
         functionLocalValueDefIds,
         heritageTypeArguments,

@@ -30,3 +30,30 @@ describe('Swift elementTypeOf', () => {
     expect(elementTypeOf?.('[User]', { kind: 'accessor', name: 'first' })).toBeUndefined();
   });
 });
+
+// #4461: the index step first checks whether the program declares the type a
+// spelling names. Sugar and `Swift.`-qualified names cannot be redeclared.
+describe('Swift indexedTypeName', () => {
+  const resolver = SCOPE_RESOLVERS.get(SupportedLanguages.Swift);
+
+  it.each([
+    ['Array<User>', 'Array'],
+    ['Array<User>?', 'Array'],
+    ['Array<User>!', 'Array'],
+    ['Array', 'Array'],
+    ['Grid<[User]>', 'Grid'],
+    ['Dictionary<String, User>', 'Dictionary'],
+    ['Coll.Array<User>', 'Coll.Array'],
+    ['Swift.Array<User>', undefined],
+    ['[User]', undefined],
+    ['[User]?', undefined],
+    ['[String: User]', undefined],
+    ['(User, Int)', undefined],
+  ])('%s names %s', (type, name) => {
+    expect(resolver?.indexedTypeName?.(type)).toBe(name);
+  });
+
+  it('records subscripts under `subscript`', () => {
+    expect(resolver?.subscriptMemberName).toBe('subscript');
+  });
+});

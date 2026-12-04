@@ -1,5 +1,8 @@
 import { describe, expect, it } from 'vitest';
 import { emitSwiftScopeCaptures } from '../../src/core/ingestion/languages/swift/captures.js';
+import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
+import { swiftScopeResolver } from '../../src/core/ingestion/languages/swift/scope-resolver.js';
+import { isClassLike } from '../../src/core/ingestion/scope-resolution/scope/walkers.js';
 
 describe('Swift additive call captures', () => {
   it('captures each free call and its own arity in an additive expression', () => {
@@ -64,5 +67,79 @@ describe('Swift subscript receiver chains', () => {
     ['repos[0..<2].first?.save()', '2|repos|i|ffirst|~'],
   ])('%s mints %s', (statement, chain) => {
     expect(chainOf(statement)).toBe(chain);
+  });
+});
+
+describe('Swift subscript declarations', () => {
+  // #4461: a subscript a plain `x[0]` can select becomes a `subscript` method
+  // def, with its return type as the element only when that type is concrete.
+  const subscripts = (source: string) =>
+    emitSwiftScopeCaptures(source, 'subscripts.swift')
+      .filter((capture) => capture['@declaration.name']?.text === 'subscript')
+      .map((capture) => ({
+        kind: capture['@declaration.method'] === undefined ? 'other' : 'method',
+        qualifiedName: capture['@declaration.qualified_name']?.text,
+        parameterCount: capture['@declaration.parameter-count']?.text,
+        returnType: capture['@declaration.return-type']?.text,
+      }));
+
+  it('records an unlabeled one-parameter instance subscript with its element type', () => {
+    expect(subscripts('class Array<T> { subscript(i: Int) -> Address { Address() } }')).toEqual([
+      {
+        kind: 'method',
+        qualifiedName: 'Array.subscript',
+        parameterCount: '1',
+        returnType: 'Address',
+      },
+    ]);
+    expect(
+      subscripts('struct Table { subscript(_ i: Int) -> Cell? { nil } }').map((s) => s.returnType),
+    ).toEqual(['Cell?']);
+  });
+
+  it('skips subscripts a plain index cannot select', () => {
+    expect(
+      subscripts(`struct S {
+    static subscript(i: Int) -> Cell { Cell() }
+    class subscript(j: Int) -> Cell { Cell() }
+    subscript(key k: Int) -> Cell { Cell() }
+    subscript(r: Int, c: Int) -> Cell { Cell() }
+}
+protocol P { subscript(i: Int) -> Cell { get } }`),
+    ).toEqual([]);
+  });
+
+  it('leaves out an element type that a use site or an extended type supplies', () => {
+    const recorded = subscripts(`struct Box<Element> {
+    subscript(i: Int) -> Element { fatalError() }
+    subscript(i: Int) -> [Element] { [] }
+    subscript<U>(i: U) -> U { fatalError() }
+    subscript(i: Int) -> Self { self }
+}
+struct Plain {}
+extension Plain {
+    subscript(i: Int) -> Cell { Cell() }
+}`);
+    expect(recorded.map((s) => [s.qualifiedName, s.returnType])).toEqual([
+      ['Box.subscript', undefined],
+      ['Box.subscript', undefined],
+      ['Box.subscript', undefined],
+      ['Box.subscript', undefined],
+      ['Plain.subscript', undefined],
+    ]);
+  });
+
+  it('declares no type for an extension, so `extension Array` cannot shadow the standard Array', () => {
+    const parsed = extractParsedFile(
+      swiftScopeResolver.languageProvider,
+      'extension Array {\n    subscript(keyPath i: Int) -> Int { 0 }\n    func extra() {}\n}\n',
+      'Extension.swift',
+      () => {},
+    );
+    expect(parsed).toBeDefined();
+    expect(
+      parsed?.localDefs.filter((def) => isClassLike(def.type)).map((def) => def.qualifiedName),
+    ).toEqual([]);
+    expect(parsed?.localDefs.map((def) => def.qualifiedName)).toEqual(['Array.extra']);
   });
 });
