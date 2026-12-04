@@ -138,9 +138,11 @@ function startsRegex(before: string): boolean {
   const trimmed = before.trimEnd();
   if (trimmed === '') return true;
   if (trimmed.endsWith(')')) return closesStatementHead(trimmed);
-  const word = /[A-Za-z_$]+$/.exec(trimmed)?.[0];
+  // A property named like a keyword (`row.of`) is a value, not the keyword.
+  const word = /(\.\s*)?([A-Za-z_$]+)$/.exec(trimmed);
   return (
-    REGEX_PREFIX_CHARS.includes(trimmed[trimmed.length - 1]) || REGEX_PREFIX_WORDS.has(word ?? '')
+    REGEX_PREFIX_CHARS.includes(trimmed[trimmed.length - 1]) ||
+    (word !== null && word[1] === undefined && REGEX_PREFIX_WORDS.has(word[2]))
   );
 }
 
@@ -369,6 +371,8 @@ describe('MCP fault report guard', () => {
       // The body starts after the whole parameter list, not at its first `)`.
       'const ah = p.then((v) => v, function (e = f(), r = { error: e }) { return null; });',
       'const ai = p.then((v) => v, function (e = f()) { return { error: e }; });',
+      // A property named like a keyword that may precede a regex is a value; the `/` after it divides.
+      "async function aj() { try { await x(); } catch (e) { const h = row.of / 2; reportFault('server'); return { error: e }; } }",
     ].join('\n');
     expect(catchToResultSites('fixture.ts', src)).toEqual([
       { location: 'fixture.ts:1', reports: false },
@@ -401,6 +405,7 @@ describe('MCP fault report guard', () => {
       { location: 'fixture.ts:32', reports: true },
       { location: 'fixture.ts:33', reports: true },
       { location: 'fixture.ts:35', reports: false },
+      { location: 'fixture.ts:36', reports: true },
     ]);
   });
 
