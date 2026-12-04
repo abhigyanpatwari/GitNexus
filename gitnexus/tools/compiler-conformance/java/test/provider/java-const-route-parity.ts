@@ -618,6 +618,38 @@ describe('an array-form class prefix is not a known single prefix', () => {
     assert.deepEqual(ingestionRoutes(files), []);
   });
 
+  for (const mapping of ['@RequestMapping({"", "/"})', '@RequestMapping(value = {"", "/"})']) {
+    it(`reads ${mapping} as the one root prefix it spells on both sides`, async () => {
+      // Every element normalizes to the same prefix, so the array is that
+      // scalar prefix: Spring serves `/x` and `/`, and `main` published them.
+      const files = { [CONSTS]: SHAPES_CONSTS, [CTL]: shapesController(mapping) };
+      const expected = ['DELETE /x', 'GET /', 'PATCH /items', 'POST /', 'PUT /'];
+      assert.deepEqual(ingestionRoutes(files), expected);
+      // The group side emits one copy per element; the set is the same.
+      assert.deepEqual([...new Set(await groupProviders(files))], expected);
+    });
+  }
+
+  it('reads {"/a", "/a/"} as the single prefix /a', async () => {
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesController('@RequestMapping({"/a", "/a/"})'),
+    };
+    assert.deepEqual(ingestionRoutes(files), [
+      'DELETE /a/x',
+      'GET /a',
+      'PATCH /a/items',
+      'POST /a',
+      'PUT /a',
+    ]);
+    // Same routes on the group side, up to the pre-existing trailing slash on
+    // an empty method path (see the empty-constant tests above).
+    assert.deepEqual(
+      [...new Set(await groupProviders(files))],
+      ['DELETE /a/x', 'GET /a/', 'PATCH /a/items', 'POST /a/', 'PUT /a/'],
+    );
+  });
+
   it('keeps every route without a class prefix, the empty constant as the literal', async () => {
     // The control: with no type-level prefix nothing is unknown, so nothing is
     // suppressed, and `POST` (constant `ROOT = ""`) lands where `GET` (literal

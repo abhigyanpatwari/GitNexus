@@ -908,7 +908,8 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
   // routeCoverage intentionally LEFT at the default 'partial' (#2138 Part 2).
   // The graph provider set is a strict *subset* of this scan()'s provider set —
   // ingestion does NOT emit a Route node for any method route nested under a
-  // class-level array-form `@RequestMapping`, array-form or scalar (ingestion
+  // class-level array-form `@RequestMapping` that spells more than one prefix
+  // (or holds a constant), array-form or scalar (ingestion
   // suppresses it rather than drop the prefix; array methods under no prefix or
   // a scalar prefix ARE now emitted — see #2280), while this scan emits the
   // literal elements' cross-product. Interface-inherited Spring routes ARE now

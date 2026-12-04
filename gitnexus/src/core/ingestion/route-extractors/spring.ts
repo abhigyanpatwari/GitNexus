@@ -32,6 +32,7 @@ import {
   type SharedSpringType,
 } from './spring-shared.js';
 import { parseJavaConstOperands } from './java-const-resolver.js';
+import { normalizeExtractedRoutePath } from './route-path.js';
 
 /**
  * Single predicate-free tree-sitter query that captures all route annotations
@@ -53,7 +54,8 @@ import { parseJavaConstOperands } from './java-const-resolver.js';
  * `@RequestMapping` branches also match the array form, but only to *detect* it:
  * an array-form class prefix can't be resolved to a single string, so every
  * method route under that class is suppressed rather than emitted with a
- * dropped prefix (a wrong route). Full class-array cross-product support is left
+ * dropped prefix (a wrong route). The one exception is an all-literal array
+ * whose elements normalize to one prefix (`{"", "/"}`), which is that prefix. Full class-array cross-product support is left
  * to a follow-up (#2280); the group layer already emits it for the literal
  * elements.
  *
@@ -171,7 +173,9 @@ export function extractSpringRoutes(
   // is instead recorded in classesWithArrayPrefix: there is no single prefix to
   // store, and Phase 2 and the pathless loop use this to suppress every method
   // route of that class rather than emit it unprefixed (a wrong route — see
-  // #2280). Full class-array cross-product support is out of scope here.
+  // #2280). An all-literal array whose elements normalize to one prefix
+  // (`{"", "/"}`, `{"/a", "/a/"}`) is stored as that scalar prefix instead.
+  // Full class-array cross-product support is out of scope here.
   const prefixByClassId = new Map<number, string>();
   const classesWithArrayPrefix = new Set<number>();
   // Classes whose `@RequestMapping` prefix is a constant reference or concat.
@@ -210,7 +214,11 @@ export function extractSpringRoutes(
         continue;
       }
       if (valueNode.parent?.type === 'element_value_array_initializer') {
-        classesWithArrayPrefix.add(node.id);
+        // An all-literal array whose elements all normalize to one prefix
+        // (`{"", "/"}`, `{"/a", "/a/"}`) IS that scalar prefix.
+        const single = singleLiteralArrayPrefix(valueNode.parent);
+        if (single !== null) prefixByClassId.set(node.id, single);
+        else classesWithArrayPrefix.add(node.id);
         continue;
       }
       const prefix = unquoteSpringLiteral(valueNode.text);
@@ -435,6 +443,31 @@ function annotationRoutePaths(ann: Parser.SyntaxNode): string[] {
     }
   }
   return out;
+}
+
+/**
+ * The one prefix an all-literal array spells, or `null` when it spells several
+ * or holds anything but string literals. Elements are compared through the
+ * Route-identity normalizer, so `""` and `"/"` (or `"/a"` and `"/a/"`) are the
+ * same prefix; the first element is returned as written.
+ */
+function singleLiteralArrayPrefix(array: Parser.SyntaxNode): string | null {
+  let prefix: string | null = null;
+  let normalized: string | null = null;
+  for (const element of array.namedChildren) {
+    if (element.type === 'line_comment' || element.type === 'block_comment') continue;
+    if (element.type !== 'string_literal') return null;
+    const value = unquoteSpringLiteral(element.text);
+    if (value === null) return null;
+    const key = normalizeExtractedRoutePath('', value);
+    if (normalized === null) {
+      prefix = value;
+      normalized = key;
+    } else if (key !== normalized) {
+      return null;
+    }
+  }
+  return prefix;
 }
 
 /** Whether an annotation explicitly supplies a positional or path/value member. */
