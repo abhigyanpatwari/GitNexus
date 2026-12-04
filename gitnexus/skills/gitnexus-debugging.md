@@ -129,7 +129,7 @@ trace({ from: "processCheckout", to: "fetchRates", repo: "my-app" })
 → edges: CALLS (1.0), CALLS (0.95), CALLS (1.0)
 ```
 
-When no path exists, `trace` reports the furthest reachable node — exactly where the chain breaks (dynamic dispatch, reflection, or an external boundary).
+For a single-repository `no_path` result, check `truncated` before diagnosing a broken chain. If it is `true`, the search hit a depth or traversal limit; read `suggestion` for the next step. If `furthest` is present and non-null, inspect that symbol with `context`: it is the last node discovered, not proof of where a runtime call stops.
 
 ## Example: "Payment endpoint returns 500 intermittently"
 
