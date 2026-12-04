@@ -214,7 +214,7 @@ def test_eval_ci_uses_locked_uv_and_blocking_native_containment_jobs():
         step for step in containment["steps"] if str(step.get("uses", "")).startswith("actions/setup-node@")
     )
     claude_lock = json.loads((repo_root / ".github" / "claude-canary-runtime" / "package-lock.json").read_text())
-    setup_uv = "astral-sh/setup-uv@68559e99cc807c1eb7e9238fd43a15bba460eec2"
+    setup_uv = "astral-sh/setup-uv@1db35dd8eee11c5894872e0b383ae6c406cf738d"
     assert workflow.count(setup_uv) >= 3
     assert workflow.count("version: '0.11.23'") >= 3
     assert workflow.count("uv run --locked --extra dev python -m pytest") >= 3
@@ -293,6 +293,7 @@ def test_eval_ci_uses_locked_uv_and_blocking_native_containment_jobs():
         "tests/test_oracle_assets.py::test_hidden_vitest_config_executes_sibling_oracle_against_candidate_checkout",
         "tests/test_oracle_assets.py::test_shipped_oracles_reject_task_base_and_accept_reference_fixes",
         "tests/test_oracle_assets.py::test_in_flight_retry_oracle_rejects_startup_only_repairs",
+        "tests/test_oracle_assets.py::test_list_repos_oracle_rejects_a_filter_on_the_repository_path",
         "-q",
         '--junitxml="$JUNIT_REPORT"',
     ]
@@ -345,7 +346,7 @@ def test_platform_ci_preserves_required_check_names_with_complete_execution_gate
     }
     assert names == {
         f"tests / {platform} (platform-sensitive) {check}/3"
-        for platform in ("windows-latest", "macos-latest")
+        for platform in ("windows-latest", "macos-26")
         for check in (1, 2, 3)
     }
     plan = next(step["run"] for step in jobs["shard-plan"]["steps"] if step.get("id") == "gen")
@@ -420,14 +421,11 @@ def test_test_artifact_retries_cannot_hide_missing_evidence(ci_test_jobs):
             assert step["with"]["name"] and step["with"]["path"]
 
     artifact_names = set()
-    for job_name, job in ci_test_jobs.items():
+    for job in ci_test_jobs.values():
         for step in job.get("steps", []):
             uses = step.get("uses", "")
-            if uses.startswith("actions/upload-artifact@"):
-                # Only the scanner's optional LCOV handoff may bypass the evidence uploader.
-                assert (job_name, step["with"]["name"]) == ("coverage-merge", "sonar-coverage")
-                assert re.fullmatch(r"actions/upload-artifact@[a-f0-9]{40}", uses)
-            elif uses != "./.github/actions/upload-test-artifact":
+            assert not uses.startswith("actions/upload-artifact@"), "Use the evidence uploader"
+            if uses != "./.github/actions/upload-test-artifact":
                 continue
             name = step["with"]["name"]
             assert name not in artifact_names, f"Retry could overwrite another job: {name}"
