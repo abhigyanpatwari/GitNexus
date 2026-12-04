@@ -780,6 +780,45 @@ describe('a type-level mapping the extractor cannot read suppresses its routes',
     assert.equal(group.includes('POST /'), group.includes('GET /'));
   });
 
+  it('keeps a record whose mapping has no path member, as one without a mapping', async () => {
+    // `produces` is not a prefix: the routes sit where they would with no
+    // mapping at all, and `main` published them there.
+    const bare = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesType('@RestController', 'record BooksController(int x)'),
+    };
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesType(
+        '@RestController\n@RequestMapping(produces = "application/json")',
+        'record BooksController(int x)',
+      ),
+    };
+    assert.ok(ingestionRoutes(bare).length > 0);
+    assert.deepEqual(ingestionRoutes(files), ingestionRoutes(bare));
+    assert.deepEqual(await groupProviders(files), await groupProviders(bare));
+  });
+
+  it('keeps a nested record when neither type has a prefix member', async () => {
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: `package com.example;
+import com.example.ApiPaths;
+@RestController
+@RequestMapping(produces = {ApiPaths.JSON})
+public class BooksController {
+  @GetMapping("/outer")
+  public void outer() {}
+  public record Inner(int x) {
+    @GetMapping("/inner")
+    public void inner() {}
+  }
+}`,
+    };
+    assert.deepEqual(await groupProviders(files), ['GET /inner', 'GET /outer']);
+    assert.deepEqual(ingestionRoutes(files), ['GET /inner', 'GET /outer']);
+  });
+
   it('emits nothing from an enum carrying a mapping', async () => {
     const files = {
       [CONSTS]: SHAPES_CONSTS,

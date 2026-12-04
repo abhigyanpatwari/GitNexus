@@ -29,7 +29,7 @@ import {
   findEnclosingType,
   findNearestTypeDeclaration,
   classifyTypeMapping,
-  hasTypeLevelRouteAnnotation,
+  hasTypeLevelPrefix,
   isClassLevelMappingAnnotation,
   unquoteSpringLiteral,
   type SharedSpringType,
@@ -238,8 +238,9 @@ export function extractSpringRoutes(
   // class the prefix is read from, keep the route only if that class has no
   // prefix member or Phase 1 recorded its prefix. When the nearest type is
   // another declaration (a record nested in a controller), keep it only if
-  // neither that type nor the class carries a mapping, the one case where the
-  // prefix in use (none) is provably the right one.
+  // neither that type nor the class spells a prefix member (`produces` or
+  // `method` alone is not one), the one case where the prefix in use (none) is
+  // provably the right one.
   const typeMappingWasRead = (
     methodNode: Parser.SyntaxNode,
     owner: Parser.SyntaxNode | null,
@@ -247,8 +248,8 @@ export function extractSpringRoutes(
     const nearest = findNearestTypeDeclaration(methodNode);
     if (nearest === null || owner === null || nearest.id !== owner.id) {
       return (
-        (nearest === null || !hasTypeLevelRouteAnnotation(nearest)) &&
-        (owner === null || !hasTypeLevelRouteAnnotation(owner))
+        (nearest === null || !hasTypeLevelPrefix(nearest)) &&
+        (owner === null || !hasTypeLevelPrefix(owner))
       );
     }
     return classifyTypeMapping(owner) === 'none' || prefixByClassId.has(owner.id);

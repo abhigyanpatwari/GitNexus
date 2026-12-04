@@ -352,16 +352,12 @@ export function classifyFeignClientPath(typeNode: Parser.SyntaxNode): TypePrefix
 }
 
 /**
- * Whether a type carries anything that shapes the routes of its methods: a
- * class-level mapping annotation (any arguments — `method =` constrains verbs)
- * or an `@FeignClient(path)`.
+ * Whether a type spells a prefix member at all: a class-level mapping with a
+ * positional, `value` or `path` argument, or an `@FeignClient(path)`. A mapping
+ * that only sets `produces`, `method`, … is not a prefix.
  */
-export function hasTypeLevelRouteAnnotation(typeNode: Parser.SyntaxNode): boolean {
-  return typeAnnotations(typeNode).some((annotation) => {
-    const name = annotationSimpleName(annotation);
-    if (isClassLevelMappingAnnotation(name)) return true;
-    return name === 'FeignClient' && classifyFeignClientPath(typeNode) !== 'none';
-  });
+export function hasTypeLevelPrefix(typeNode: Parser.SyntaxNode): boolean {
+  return classifyTypeMapping(typeNode) !== 'none' || classifyFeignClientPath(typeNode) !== 'none';
 }
 
 /**

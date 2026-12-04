@@ -15,7 +15,7 @@ import {
   findNearestTypeDeclaration,
   classifyTypeMapping,
   classifyFeignClientPath,
-  hasTypeLevelRouteAnnotation,
+  hasTypeLevelPrefix,
   isClassLevelMappingAnnotation,
   joinPath,
   type SharedSpringType,
@@ -1069,7 +1069,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     // the owner whose prefix is applied, keep the route only if that owner has
     // no prefix member or its prefix was recorded (a mixed array's literal arm
     // counts). When the nearest type is another declaration (a record nested
-    // in a controller), keep it only if neither type carries a mapping.
+    // in a controller), keep it only if neither type spells a prefix member.
     const typeMappingWasRead = (
       methodNode: Parser.SyntaxNode,
       owner: Parser.SyntaxNode,
@@ -1078,10 +1078,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     ): boolean => {
       const nearest = findNearestTypeDeclaration(methodNode);
       if (nearest === null || nearest.id !== owner.id) {
-        return (
-          (nearest === null || !hasTypeLevelRouteAnnotation(nearest)) &&
-          !hasTypeLevelRouteAnnotation(owner)
-        );
+        return (nearest === null || !hasTypeLevelPrefix(nearest)) && !hasTypeLevelPrefix(owner);
       }
       // On a Feign interface a literal `@FeignClient(path)` wins; an unread
       // `path` hides the prefix whatever `@RequestMapping` says.
