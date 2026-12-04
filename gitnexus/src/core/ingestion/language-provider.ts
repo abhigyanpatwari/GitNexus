@@ -1005,7 +1005,9 @@ interface LanguageProviderConfig {
    * Fold one file's non-literal route-path operand list
    * (`routePathExpr`/`routePathOperands` of an `ExtractedDecoratorRoute`)
    * against the repo-wide, file-path-keyed constant map, or null when it cannot
-   * be fully folded (skip floor — never a phantom path). Languages whose
+   * be fully folded (skip floor — never a phantom path). A fold that resolves to
+   * the empty string returns `''`, a legitimate path (the prefix itself), never
+   * `null`. Languages whose
    * qualified refs resolve through class imports (`Outer.CONST`,
    * `com.example.ApiPaths.USERS`) need this hook because the shared fold has no
    * notion of qualified names; Python's bare-name refs use the shared default.

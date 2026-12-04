@@ -668,13 +668,16 @@ function foldOperands(
  * `fileKey`, or null when any piece is unresolvable (skip floor).
  *
  * An empty result is a SUCCESS, not a skip. `static final String ROOT = "";`
- * folds to `""`, which `joinPath` then resolves against the type-level prefix
- * exactly as it resolves the literal `@GetMapping("")`. Collapsing it into
- * `null` would make a resolved-empty path indistinguishable from an
- * unresolvable one — the skip floor is reserved for "could not fold", and
- * nothing else in the resolver conflates the two: `resolveOperands` in the
- * shared core returns `foldExpr` unfiltered, and `resolveJavaConstant` returns
- * `""` for an empty constant.
+ * folds to `""`, which each caller's joiner then resolves against the
+ * type-level prefix exactly as it resolves the literal `@GetMapping("")`:
+ * `joinPath` on the group side, `normalizeExtractedRoutePath` on the ingestion
+ * side. Collapsing it into `null` would make a resolved-empty path
+ * indistinguishable from an unresolvable one — the skip floor is reserved for
+ * "could not fold". Within the resolver nothing conflates the two:
+ * `resolveOperands` in the shared core returns `foldExpr` unfiltered, and
+ * `resolveJavaConstant` returns `""` for an empty constant. Whether a route may
+ * be emitted at all under a type-level prefix that exists but cannot be folded
+ * is decided a layer above, by `spring.ts` and the group `java.ts` extractor.
  *
  * No operands is not a resolved-empty path: an empty list floors to null.
  */
