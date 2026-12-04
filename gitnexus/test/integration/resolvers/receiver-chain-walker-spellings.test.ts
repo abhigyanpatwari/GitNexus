@@ -124,6 +124,7 @@ class User {
     var address: Address = Address()
     var first: Address = Address()
     func save() {}
+    func append(_ other: User) {}
 }
 
 class Service {
@@ -373,6 +374,14 @@ func labeledIndexElement(repos: [User]) {
 func optionalRangeIndexElement(repos: [User]?) {
     repos?[0..<2].first?.save()
 }
+
+func arrayParameterAppend(_ l: inout [User]) {
+    l.append(User())
+}
+
+func inoutIndexElement(_ l: inout [User]) {
+    l[0].save()
+}
 `,
     },
     rows: [
@@ -503,6 +512,23 @@ func optionalRangeIndexElement(repos: [User]?) {
         member: 'save',
         targets: [],
         drops: ['main.swift:65'],
+      },
+      {
+        // #4457: an un-subscripted member call on an array parameter binds to
+        // `Array.append`, never the element's `User.append`.
+        language: 'swift',
+        source: 'arrayParameterAppend',
+        member: 'append',
+        targets: [],
+        drops: [],
+      },
+      {
+        // Subscripting `inout [User]` still reads `User` via `elementTypeOf`.
+        language: 'swift',
+        source: 'inoutIndexElement',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
       },
     ],
   },
