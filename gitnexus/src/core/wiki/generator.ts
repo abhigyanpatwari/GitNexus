@@ -664,10 +664,12 @@ export class WikiGenerator {
     // Every module, not only split children, gets a unique nonempty slug so
     // later pages are not written to the same .md file as an earlier one.
     const takenSlugs = new Set(['overview']);
-    const moduleSlugs = new Map<string, string>();
-    for (const moduleName of Object.keys(grouping)) {
-      moduleSlugs.set(moduleName, this.allocateSlug(moduleName, takenSlugs));
-    }
+    const moduleSlugs = new Map(
+      Object.keys(grouping).map((moduleName) => [
+        moduleName,
+        this.allocateSlug(moduleName, takenSlugs),
+      ]),
+    );
     for (const [moduleName, modulePaths] of Object.entries(grouping)) {
       const slug = moduleSlugs.get(moduleName)!;
       const node: ModuleTreeNode = { name: moduleName, slug, files: modulePaths };
@@ -1684,7 +1686,8 @@ export class WikiGenerator {
         .normalize('NFC')
         .toLowerCase()
         .replace(/[^\p{L}\p{N}]+/gu, '-')
-        .replace(/^-+|-+$/g, ''),
+        .replace(/^-+/, '')
+        .replace(/-+$/, ''),
     )
       .slice(0, MAX_SLUG_LENGTH)
       .join('');
@@ -1698,9 +1701,11 @@ export class WikiGenerator {
   private allocateSlug(name: string, taken: Set<string>): string {
     const base = this.slugify(name);
     let slug = base;
-    for (let n = 2; taken.has(slug); n++) {
+    let n = 2;
+    while (taken.has(slug)) {
       const suffix = `-${n}`;
       slug = `${base.slice(0, Math.max(1, MAX_SLUG_LENGTH - suffix.length))}${suffix}`;
+      n += 1;
     }
     taken.add(slug);
     return slug;
