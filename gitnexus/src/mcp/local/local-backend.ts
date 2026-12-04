@@ -68,12 +68,14 @@ import type { BM25SearchResult } from '../../core/search/bm25-index.js';
 import { chunk, mapConcurrent } from '../../lib/utils.js';
 import { pathSuffixOf } from './path-predicate.js';
 import {
+  MAX_OUTPUT_MATCHED_RANGES,
   MAX_OUTPUT_SYMBOLS,
   MAX_SYMBOL_QUERY_ROWS,
   SYMBOLS_FOR_RANGES_SCHEMA_VERSION,
   boundsPerFile,
-  commitMatches,
+  buildSymbolsTruncation,
   dedupeSymbolRows,
+  evaluateIndexProvenance,
   groupBoundsByPath,
   itemsOfFailedBatches,
   markIndexedPathsFailed,
@@ -7136,15 +7138,15 @@ export class LocalBackend {
     await this.ensureInitialized(repo);
 
     let partial = false;
-    const warnings: { code: string; message: string; [key: string]: unknown }[] = [];
-    if (parsed.expectedCommit && !commitMatches(parsed.expectedCommit, repo.lastCommit)) {
-      warnings.push({
-        code: 'index-commit-mismatch',
-        message: 'The index was built from a different commit than expectedCommit.',
-        expectedCommit: parsed.expectedCommit,
-        indexedCommit: repo.lastCommit ?? null,
-      });
-    }
+    const meta = await this.readToolMetadata(repo);
+    const provenance = evaluateIndexProvenance(
+      parsed.expectedCommit,
+      repo.lastCommit,
+      meta?.indexCoverage?.dirtyPaths,
+    );
+    const warnings: { code: string; message: string; [key: string]: unknown }[] = [
+      ...provenance.warnings,
+    ];
 
     const requestedPaths = [...new Set(parsed.ranges.map((r) => r.filePath))];
     const pathBatches = chunk(requestedPaths, LBUG_QUERY_BATCH_SIZE);
@@ -7207,8 +7209,13 @@ export class LocalBackend {
       });
     }
 
-    const matched = matchRangesToSymbols(parsed.ranges, resolutions, rows);
-    const total = matched.symbols.length;
+    const matched = matchRangesToSymbols(
+      parsed.ranges,
+      resolutions,
+      rows,
+      MAX_OUTPUT_MATCHED_RANGES,
+    );
+    const returnedSymbols = matched.symbols.slice(0, MAX_OUTPUT_SYMBOLS);
     const unmatchedRanges = [...parsed.unmatched, ...matched.unmatched].sort(
       (a, b) => a.index - b.index,
     );
@@ -7216,12 +7223,17 @@ export class LocalBackend {
       schemaVersion: SYMBOLS_FOR_RANGES_SCHEMA_VERSION,
       repo: repo.name,
       indexedCommit: repo.lastCommit ?? null,
+      indexedWorkingTree: provenance.indexedWorkingTree,
       side: parsed.side,
-      symbols: matched.symbols.slice(0, MAX_OUTPUT_SYMBOLS),
+      symbols: returnedSymbols,
       unmatchedRanges,
       warnings,
-      truncation:
-        total > MAX_OUTPUT_SYMBOLS ? { symbols: { returned: MAX_OUTPUT_SYMBOLS, total } } : null,
+      truncation: buildSymbolsTruncation(
+        returnedSymbols,
+        matched.symbols.length,
+        matched.totalMatchedRanges,
+        MAX_OUTPUT_MATCHED_RANGES,
+      ),
       ...(partial && { partial: true }),
     };
   }

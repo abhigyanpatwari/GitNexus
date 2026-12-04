@@ -11,10 +11,13 @@
  * symbols and unmatched ranges identical to the uncapped ones, and the
  * `LIMIT MAX_SYMBOL_QUERY_ROWS + 1` guard isolates overflowing batches per file
  * so only a truly oversized file fails closed (`lookup-failed` + `partial` +
- * `symbol-query-row-limit` warning).
+ * `symbol-query-row-limit` warning), dirty working-tree provenance is disclosed
+ * even when `expectedCommit` matches, and overlapping inputs cap total
+ * `matchedRanges` associations with explicit `truncation.matchedRanges`.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import {
+  MAX_OUTPUT_MATCHED_RANGES,
   MAX_OUTPUT_SYMBOLS,
   MAX_SYMBOL_QUERY_ROWS,
 } from '../../src/mcp/local/symbols-for-ranges.js';
@@ -39,21 +42,35 @@ const answer = (files: () => unknown, symbols: () => unknown) =>
   });
 
 type Result = {
+  indexedWorkingTree?: string;
   symbols: unknown[];
   unmatchedRanges: { index: number; reason: string }[];
+  warnings?: { code: string; [key: string]: unknown }[];
   truncation: unknown;
   partial?: boolean;
 };
 /** The private surface this file drives directly. */
 type Internals = {
   ensureInitialized(): Promise<void>;
+  readToolMetadata(repo: typeof handle): Promise<{ indexCoverage?: { dirtyPaths?: string[] } } | null>;
   symbolsForRanges(repo: typeof handle, params: object): Promise<Result>;
 };
 
-async function run(ranges: unknown[]): Promise<Result> {
+async function run(
+  ranges: unknown[],
+  opts?: { expectedCommit?: string; dirtyPaths?: string[] },
+): Promise<Result> {
   const backend = new LocalBackend() as unknown as Internals;
   vi.spyOn(backend, 'ensureInitialized').mockResolvedValue(undefined);
-  return backend.symbolsForRanges(handle, { side: 'new', ranges: { ranges } });
+  if (opts?.dirtyPaths !== undefined) {
+    vi.spyOn(backend, 'readToolMetadata').mockResolvedValue({
+      indexCoverage: { dirtyPaths: opts.dirtyPaths },
+    });
+  }
+  return backend.symbolsForRanges(handle, {
+    side: 'new',
+    ranges: { ranges, ...(opts?.expectedCommit && { expectedCommit: opts.expectedCommit }) },
+  });
 }
 
 describe('LocalBackend.symbolsForRanges', () => {
@@ -399,5 +416,63 @@ describe('LocalBackend.symbolsForRanges', () => {
     expect((result as unknown as { warnings: { count: number }[] }).warnings).toMatchObject([
       { code: 'unusable-symbol-id', count: 1 },
     ]);
+  });
+
+  it('discloses dirty working-tree provenance even when expectedCommit matches', async () => {
+    answer(
+      () => [{ filePath: 'a.ts' }],
+      () => [symbolIn('a.ts')],
+    );
+    const dirty = await run([{ filePath: 'a.ts', startLine: 1, endLine: 1 }], {
+      expectedCommit: 'abc1234',
+      dirtyPaths: ['a.ts'],
+    });
+    expect(dirty.indexedWorkingTree).toBe('dirty');
+    expect(dirty.warnings).toEqual([
+      expect.objectContaining({
+        code: 'index-dirty-working-tree',
+        indexedCommit: 'abc1234',
+        dirtyFileCount: 1,
+      }),
+    ]);
+
+    const clean = await run([{ filePath: 'a.ts', startLine: 1, endLine: 1 }], {
+      expectedCommit: 'abc1234',
+      dirtyPaths: [],
+    });
+    expect(clean.indexedWorkingTree).toBe('clean');
+    expect(clean.warnings).toEqual([]);
+  });
+
+  it('caps total matchedRanges associations on overlapping inputs and reports truncation', async () => {
+    // 100 symbols x 600 overlapping ranges = 60,000 associations (> MAX_OUTPUT_MATCHED_RANGES = 50,000)
+    // while symbol count (100) stays well under MAX_OUTPUT_SYMBOLS.
+    const syms = Array.from({ length: 100 }, (_, i) => ({
+      id: `Function:a.ts:f${i}`,
+      name: `f${i}`,
+      type: 'Function',
+      filePath: 'a.ts',
+      startLine: i * 2,
+      endLine: i * 2,
+    }));
+    answer(
+      () => [{ filePath: 'a.ts' }],
+      () => syms,
+    );
+    const overlapping = Array.from({ length: 600 }, () => ({
+      filePath: 'a.ts',
+      startLine: 1,
+      endLine: 200,
+    }));
+    const result = await run(overlapping);
+    const totalKept = (result.symbols as { matchedRanges: unknown[] }[]).reduce(
+      (sum, s) => sum + s.matchedRanges.length,
+      0,
+    );
+    expect(totalKept).toBe(MAX_OUTPUT_MATCHED_RANGES);
+    expect(result.truncation).toEqual({
+      matchedRanges: { returned: MAX_OUTPUT_MATCHED_RANGES, total: 60_000 },
+    });
+    expect(result.partial).toBeUndefined();
   });
 });

@@ -6,8 +6,10 @@
  * slice-and-filter overlap scan, and the `lookup-failed` helpers (failed batches
  * and the resolutions they invalidate), `boundsPerFile` (one bound per cluster
  * of overlapping or adjacent ranges, ordered by path), `clusterSpans` and its
- * per-file cap (smallest gaps merged first, ties by lower `lo`), and
- * `dedupeSymbolRows`. The engine half is `test/integration/symbols-for-ranges.test.ts`.
+ * per-file cap (smallest gaps merged first, ties by lower `lo`),
+ * `dedupeSymbolRows`, `matchedRanges` association capping + `buildSymbolsTruncation`,
+ * and `evaluateIndexProvenance` (clean/dirty/unknown working tree). The engine
+ * half is `test/integration/symbols-for-ranges.test.ts`.
  */
 import { describe, expect, it } from 'vitest';
 import { compareCodeUnits } from '../../src/lib/utils.js';
@@ -16,9 +18,11 @@ import {
   MAX_INPUT_RANGES,
   MAX_PATH_CANDIDATES,
   boundsPerFile,
+  buildSymbolsTruncation,
   clusterSpans,
   commitMatches,
   dedupeSymbolRows,
+  evaluateIndexProvenance,
   itemsOfFailedBatches,
   markIndexedPathsFailed,
   markRequestedPathsFailed,
@@ -633,5 +637,56 @@ describe('dedupeSymbolRows', () => {
       { ...row('Class:a.ts:C', 'a.ts', 0, 99), type: 'Method' },
     ];
     expect(dedupeSymbolRows(rows)).toEqual([rows[0], rows[2], rows[3], rows[4], rows[5]]);
+  });
+});
+
+describe('matchedRanges association cap and truncation', () => {
+  it('bounds total matchedRanges associations and reports exact total in truncation', () => {
+    const file = 'src/a.ts';
+    const resolved = new Map<string, PathResolution>([[file, { indexedPath: file }]]);
+    const rows = [row('Function:src/a.ts:f1', file, 0, 5), row('Function:src/a.ts:f2', file, 6, 10)];
+    const ranges = [
+      range(0, file, 1, 11),
+      range(1, file, 1, 11),
+      range(2, file, 1, 11),
+    ];
+    const matched = matchRangesToSymbols(ranges, resolved, rows, 3);
+    expect(matched.totalMatchedRanges).toBe(6);
+    const kept = matched.symbols.reduce((sum, s) => sum + s.matchedRanges.length, 0);
+    expect(kept).toBe(3);
+    expect(buildSymbolsTruncation(matched.symbols, matched.symbols.length, matched.totalMatchedRanges, 3)).toEqual({
+      matchedRanges: { returned: 3, total: 6 },
+    });
+  });
+
+  it('returns null truncation when neither symbols nor matchedRanges exceed caps', () => {
+    const file = 'src/a.ts';
+    const resolved = new Map<string, PathResolution>([[file, { indexedPath: file }]]);
+    const matched = matchRangesToSymbols([range(0, file, 1, 5)], resolved, [
+      row('Function:src/a.ts:f1', file, 0, 5),
+    ]);
+    expect(
+      buildSymbolsTruncation(matched.symbols, matched.symbols.length, matched.totalMatchedRanges),
+    ).toBeNull();
+  });
+});
+
+describe('evaluateIndexProvenance', () => {
+  it('reports clean, dirty, and unknown working-tree states and warns on dirty even when commit matches', () => {
+    const clean = evaluateIndexProvenance('abc1234', 'abc1234def5678', []);
+    expect(clean).toEqual({ indexedWorkingTree: 'clean', warnings: [] });
+
+    const dirty = evaluateIndexProvenance('abc1234', 'abc1234def5678', ['src/a.ts', 'src/b.ts']);
+    expect(dirty.indexedWorkingTree).toBe('dirty');
+    expect(dirty.warnings).toEqual([
+      expect.objectContaining({
+        code: 'index-dirty-working-tree',
+        indexedCommit: 'abc1234def5678',
+        dirtyFileCount: 2,
+      }),
+    ]);
+
+    const unknown = evaluateIndexProvenance('abc1234', 'abc1234def5678', undefined);
+    expect(unknown).toEqual({ indexedWorkingTree: 'unknown', warnings: [] });
   });
 });
