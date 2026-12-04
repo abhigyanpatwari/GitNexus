@@ -7,11 +7,17 @@
  * suffix match from another batch, a file's bounds split across a failed and a
  * successful symbol batch make every range of that file `lookup-failed`, one
  * bound per cluster of ranges (no gap reads, an enclosing symbol returned once,
- * unusable ids counted once), and the per-file bound cap leaves the matched
- * symbols and unmatched ranges identical to the uncapped ones.
+ * unusable ids counted once), the per-file bound cap leaves the matched
+ * symbols and unmatched ranges identical to the uncapped ones, and the
+ * `LIMIT MAX_SYMBOL_QUERY_ROWS + 1` guard isolates overflowing batches per file
+ * so only a truly oversized file fails closed (`lookup-failed` + `partial` +
+ * `symbol-query-row-limit` warning).
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
-import { MAX_OUTPUT_SYMBOLS } from '../../src/mcp/local/symbols-for-ranges.js';
+import {
+  MAX_OUTPUT_SYMBOLS,
+  MAX_SYMBOL_QUERY_ROWS,
+} from '../../src/mcp/local/symbols-for-ranges.js';
 
 const { executeParameterized } = vi.hoisted(() => ({ executeParameterized: vi.fn() }));
 
@@ -73,11 +79,13 @@ describe('LocalBackend.symbolsForRanges', () => {
   });
 
   it('cuts the symbol list at the cap and reports it in truncation', async () => {
-    const total = MAX_OUTPUT_SYMBOLS + 5;
-    answer(
-      () => [{ filePath: 'a.ts' }],
-      () =>
-        Array.from({ length: total }, (_, i) => ({
+    const first = 6_000;
+    const second = MAX_OUTPUT_SYMBOLS + 5 - first;
+    const total = first + second;
+    const byFile = new Map([
+      [
+        'a.ts',
+        Array.from({ length: first }, (_, i) => ({
           id: `Function:a.ts:f${i}`,
           name: `f${i}`,
           type: 'Function',
@@ -85,11 +93,94 @@ describe('LocalBackend.symbolsForRanges', () => {
           startLine: i,
           endLine: i,
         })),
+      ],
+      [
+        'b.ts',
+        Array.from({ length: second }, (_, i) => ({
+          id: `Function:b.ts:f${i}`,
+          name: `f${i}`,
+          type: 'Function',
+          filePath: 'b.ts',
+          startLine: i,
+          endLine: i,
+        })),
+      ],
+    ]);
+    executeParameterized.mockImplementation(
+      async (_path: string, query?: string, params?: { paths: string[] }) => {
+        if (query?.includes('MATCH (f:File)')) return [{ filePath: 'a.ts' }, { filePath: 'b.ts' }];
+        if (query?.includes('UNWIND $bounds')) {
+          return params!.paths
+            .flatMap((p) => byFile.get(p) ?? [])
+            .slice(0, MAX_SYMBOL_QUERY_ROWS + 1);
+        }
+        return [];
+      },
     );
-    const result = await run([{ filePath: 'a.ts', startLine: 1, endLine: total }]);
+    const result = await run([
+      { filePath: 'a.ts', startLine: 1, endLine: first },
+      { filePath: 'b.ts', startLine: 1, endLine: second },
+    ]);
     expect(result.symbols).toHaveLength(MAX_OUTPUT_SYMBOLS);
     expect(result.truncation).toEqual({ symbols: { returned: MAX_OUTPUT_SYMBOLS, total } });
     expect(result.partial).toBeUndefined();
+  });
+
+  it('caps symbol queries with an unordered LIMIT and isolates an overflowing file from siblings', async () => {
+    const queries: string[] = [];
+    const bigRows = Array.from({ length: MAX_SYMBOL_QUERY_ROWS + 1 }, (_, i) => ({
+      id: `Function:big.ts:f${i}`,
+      name: `f${i}`,
+      type: 'Function',
+      filePath: 'big.ts',
+      startLine: i,
+      endLine: i,
+    }));
+    const okRow = {
+      id: 'Function:ok.ts:f0',
+      name: 'f0',
+      type: 'Function',
+      filePath: 'ok.ts',
+      startLine: 0,
+      endLine: 0,
+    };
+    executeParameterized.mockImplementation(
+      async (_path: string, query?: string, params?: { paths: string[] }) => {
+        if (query?.includes('MATCH (f:File)')) {
+          return [{ filePath: 'big.ts' }, { filePath: 'ok.ts' }];
+        }
+        if (query?.includes('UNWIND $bounds')) {
+          queries.push(query);
+          const rows = params!.paths.flatMap((p) => (p === 'big.ts' ? bigRows : [okRow]));
+          return rows.slice(0, MAX_SYMBOL_QUERY_ROWS + 1);
+        }
+        return [];
+      },
+    );
+    const result = await run([
+      { filePath: 'big.ts', startLine: 1, endLine: MAX_SYMBOL_QUERY_ROWS + 1 },
+      { filePath: 'ok.ts', startLine: 1, endLine: 1 },
+    ]);
+    expect(queries.length).toBeGreaterThan(0);
+    for (const q of queries) {
+      expect(q).toContain(`LIMIT ${MAX_SYMBOL_QUERY_ROWS + 1}`);
+      expect(q).not.toContain('ORDER BY');
+    }
+    expect(result.partial).toBe(true);
+    expect(result.symbols.map((s) => (s as { id: string }).id)).toEqual(['Function:ok.ts:f0']);
+    expect(result.unmatchedRanges).toEqual([
+      expect.objectContaining({ index: 0, filePath: 'big.ts', reason: 'lookup-failed' }),
+    ]);
+    expect(
+      (result as unknown as { warnings: { code: string; limit?: number; fileCount?: number }[] })
+        .warnings,
+    ).toEqual([
+      expect.objectContaining({
+        code: 'symbol-query-row-limit',
+        limit: MAX_SYMBOL_QUERY_ROWS,
+        fileCount: 1,
+      }),
+    ]);
   });
 
   // 101 distinct files: the first 100 form one batch, the last file a second one.
