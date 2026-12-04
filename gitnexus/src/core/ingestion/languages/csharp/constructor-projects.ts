@@ -369,7 +369,8 @@ function fillManifest(root: string, project: string, manifest: ProjectManifest, 
   manifest.transitive = sdk && disabled === false;
   const read = readReferences(root, project, groups, sdk);
   manifest.references = read.references;
-  manifest.opaque ||= read.opaque;
+  // A setting that differs by condition leaves the transitive references unknown.
+  manifest.opaque ||= read.opaque || (sdk && disabled === undefined);
 }
 
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
@@ -423,9 +424,10 @@ async function projectsIn(
 }
 
 const propsFiles = ['Directory.Build.props', 'Directory.Build.targets'];
-const importedCompileInputs = /Compile|EnableDefault|<Import\b/;
+// `ProjectReference` also matches DisableTransitiveProjectReferences and item-definition metadata.
+const importedCompileInputs = /Compile|EnableDefault|ProjectReference|<Import\b/;
 
-/** Whether an imported props/targets file may add Compile items; true when it cannot be read. */
+/** Whether an imported props/targets file may add Compile items or references; true when it cannot be read. */
 async function propsMayCompile(root: string, file: string): Promise<boolean> {
   try {
     const text = await readManifestText(path.join(root, file));
@@ -444,7 +446,7 @@ function propsFilesFor(project: string): string[] {
   }
 }
 
-/** Mark projects opaque when an applicable Directory.Build file may change their Compile items. */
+/** Mark projects opaque when an applicable Directory.Build file may change their Compile items or references. */
 async function markImportedCompileInputs(
   root: string,
   manifests: Map<string, ProjectManifest>,

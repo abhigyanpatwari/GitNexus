@@ -84,6 +84,40 @@ const importSources = {
   'App/Program.cs': program,
 };
 
+// A project reference the manifest alone does not settle. Transitive flow is switched off only in
+// Release, so the default build binds the type in Leaf (Release is CS0246); and a
+// Directory.Build.targets adds the reference to Lib. Both App projects build and print the Origin.
+const library = (items = '') => `<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net11.0</TargetFramework></PropertyGroup>
+${items}
+</Project>`;
+const conditionalSources = {
+  'Leaf/Leaf.csproj': library(),
+  'Leaf/Widget.cs': origin('Lib', 'Widget', 'Leaf/Widget.cs'),
+  'Bridge/Bridge.csproj': library(
+    '<ItemGroup><ProjectReference Include="../Leaf/Leaf.csproj" /></ItemGroup>',
+  ),
+  'Bridge/Bridge.cs': 'public class Bridge {}',
+  'App/App.csproj': exe(`  <PropertyGroup Condition="'$(Configuration)' == 'Release'">
+    <DisableTransitiveProjectReferences>true</DisableTransitiveProjectReferences>
+  </PropertyGroup>
+  <ItemGroup><ProjectReference Include="../Bridge/Bridge.csproj" /></ItemGroup>`),
+  'App/Probe.cs': probe,
+  'App/Program.cs': program,
+};
+const targetsSources = {
+  'Directory.Build.targets': `<Project>
+  <ItemGroup Condition="'$(MSBuildProjectName)' == 'App'">
+    <ProjectReference Include="$(MSBuildThisFileDirectory)Lib/Lib.csproj" />
+  </ItemGroup>
+</Project>`,
+  'Lib/Lib.csproj': library(),
+  'Lib/Widget.cs': origin('Lib', 'Widget', 'Lib/Widget.cs'),
+  'App/App.csproj': exe(),
+  'App/Probe.cs': probe,
+  'App/Program.cs': program,
+};
+
 // Props that turn the default items off leave Skipped.cs out of the compilation, so Rejected is
 // refused by the compiler (CS0234). Main and this head record the same edges for both calls.
 const rejectedSources = {
@@ -121,6 +155,8 @@ describe('C# qualified constructors keep their edge when project ownership is un
   const wild = usePersistedMethodCalls(wildSources);
   const props = usePersistedMethodCalls(propsSources);
   const imported = usePersistedMethodCalls(importSources);
+  const conditional = usePersistedMethodCalls(conditionalSources);
+  const viaTargets = usePersistedMethodCalls(targetsSources);
   const rejected = usePersistedMethodCalls(rejectedSources);
   const deep = usePersistedMethodCalls(deepSources);
 
@@ -145,10 +181,12 @@ describe('C# qualified constructors keep their edge when project ownership is un
   });
 
   it.each([
-    ['an implicit Directory.Build.props', () => props],
-    ['an explicit Import', () => imported],
-  ])('binds a type compiled only through %s', (_form, fixture) => {
-    const widget = 'Constructor:Shared/Widget.cs:Widget.Widget#1';
+    ['an implicit Directory.Build.props', () => props, 'Shared/Widget.cs'],
+    ['an explicit Import', () => imported, 'Shared/Widget.cs'],
+    ['a transitive reference that one configuration disables', () => conditional, 'Leaf/Widget.cs'],
+    ['a project reference from Directory.Build.targets', () => viaTargets, 'Lib/Widget.cs'],
+  ])('binds a type the project sees only through %s', (_form, fixture, file) => {
+    const widget = `Constructor:${file}:Widget.Widget#1`;
     const calls = fixture();
     expect(calls.declarations.has(widget)).toBe(true);
     expect(calls.targetsOf('Method:App/Probe.cs:Probe.Bound#0')).toEqual([widget]);
