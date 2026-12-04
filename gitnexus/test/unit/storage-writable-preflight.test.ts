@@ -187,6 +187,35 @@ describe('probeStoragePathWritable (mocked fs)', () => {
     expect((err as Error).message).toMatch(/GITNEXUS_STORAGE_(PATH|ROOT)/);
   });
 
+  it('reports a permission failure from the dangling-symlink check as not writable', async () => {
+    const target = path.resolve('/repo/.gitnexus');
+    const eacces = Object.assign(new Error('EACCES: permission denied, lstat'), { code: 'EACCES' });
+    fsMocks.stat.mockRejectedValueOnce(enoent());
+    fsMocks.lstat.mockRejectedValueOnce(eacces);
+
+    const err = await probeStoragePathWritable(target).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(StorageNotWritableError);
+    expect((err as StorageNotWritableError).osCode).toBe('EACCES');
+    expect((err as Error).message).toContain(target);
+  });
+
+  it('rethrows an unexpected failure from the dangling-symlink check', async () => {
+    const eio = Object.assign(new Error('EIO: i/o error, lstat'), { code: 'EIO' });
+    fsMocks.stat.mockRejectedValueOnce(enoent());
+    fsMocks.lstat.mockRejectedValueOnce(eio);
+
+    await expect(probeStoragePathWritable(path.resolve('/repo/.gitnexus'))).rejects.toBe(eio);
+  });
+
+  it('treats a path that vanished before the dangling-symlink check as missing', async () => {
+    const target = path.resolve('/repo/.gitnexus');
+    fsMocks.stat.mockRejectedValueOnce(enoent()).mockResolvedValueOnce({ isDirectory: () => true });
+    fsMocks.lstat.mockRejectedValueOnce(enoent());
+    fsMocks.mkdtemp.mockResolvedValueOnce(path.join(path.dirname(target), '.gitnexus-probe-x'));
+
+    await expect(probeStoragePathWritable(target)).resolves.toBeUndefined();
+  });
+
   it('throws StorageNotWritableError when fsp.stat rejects with EPERM on a target ancestor during walk', async () => {
     const ancestor = path.resolve('/restricted');
     const target = path.join(ancestor, '.gitnexus');
