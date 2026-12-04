@@ -18,7 +18,7 @@ vi.mock('../../src/core/lbug/pool-adapter.js', async (importOriginal) => ({
 
 import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 
-const handle = { name: 'r', lbugPath: '/nonexistent/lbug', lastCommit: 'abc1234' };
+const handle = { name: 'r', lbugPath: '/nonexistent/lbug', lastCommit: 'abc1234def5678' };
 
 /** Answers the id probe with `probe`, the membership query with `membership`. */
 const answer = (probe: (ids: string[]) => unknown, membership: (ids: string[]) => unknown) =>
@@ -80,7 +80,7 @@ describe('LocalBackend.impactForSymbols', () => {
     expect(result).toEqual({
       schemaVersion: 1,
       repo: 'r',
-      indexedCommit: 'abc1234',
+      indexedCommit: 'abc1234def5678',
       mode: 'direct',
       processes: [
         {
@@ -178,7 +178,7 @@ describe('LocalBackend.impactForSymbols', () => {
       expect.objectContaining({
         code: 'index-commit-mismatch',
         expectedCommit: 'fffffff',
-        indexedCommit: 'abc1234',
+        indexedCommit: 'abc1234def5678',
       }),
     ]);
     const ok = await run({ symbolIds: ['a'], expectedCommit: 'abc1234' });
