@@ -370,6 +370,11 @@ describe('C# constructor compilation scope', () => {
   it.each<[string, Record<string, string>, boolean]>([
     ['an import without an SDK', { 'P/P.csproj': '<Import Project="../x.props"/>' }, true],
     [
+      'an import without an SDK inside an ImportGroup',
+      { 'P/P.csproj': '<ImportGroup><Import Project="../x.props"/></ImportGroup>' },
+      true,
+    ],
+    [
       'an import of an SDK',
       { 'P/P.csproj': '<Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk"/>' },
       false,

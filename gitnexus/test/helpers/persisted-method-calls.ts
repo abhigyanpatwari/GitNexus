@@ -41,6 +41,8 @@ export function usePersistedMethodCalls(files: Record<string, string>) {
   return {
     declarations,
     targetsOf(caller: string) {
+      // A caller that was never persisted must not read as a caller with no calls.
+      if (!declarations.has(caller)) throw new Error(`No persisted node ${caller}`);
       return calls
         .filter((edge) => edge.caller === caller)
         .map((edge) => edge.target)

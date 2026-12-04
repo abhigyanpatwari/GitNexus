@@ -47,6 +47,7 @@ const globCharacters = /[*?]/;
 const arrays = new Set([
   'Project.ItemGroup',
   'Project.PropertyGroup',
+  'Project.ImportGroup',
   'Project.ItemGroup.ProjectReference',
   'Project.ItemGroup.Compile',
 ]);
@@ -338,7 +339,9 @@ function readReferences(
 
 /** An import without an SDK may add Compile items or properties the manifest does not show. */
 function importsWithoutSdk(project: XmlItem): boolean {
-  return [project.Import]
+  // An import can also sit inside an ImportGroup.
+  const grouped = items(project.ImportGroup).map((group) => group.Import);
+  return [project.Import, ...grouped]
     .flat()
     .some((entry) => typeof entry === 'object' && entry !== null && !('@Sdk' in entry));
 }
