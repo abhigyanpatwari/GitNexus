@@ -27,6 +27,9 @@ import {
   springAnnotationHttpMethods,
   isRouteMemberKey,
   findEnclosingType,
+  findNearestTypeDeclaration,
+  classifyTypeMapping,
+  hasTypeLevelRouteAnnotation,
   isClassLevelMappingAnnotation,
   unquoteSpringLiteral,
   type SharedSpringType,
@@ -227,6 +230,30 @@ export function extractSpringRoutes(
     }
   }
 
+  // Safe-direction floor, independent of what the query captured. The prefix
+  // machinery above reads class declarations and a fixed set of value shapes;
+  // anything else (a record or enum carrying a mapping, a parenthesized or
+  // ternary element, a shape added later) looks like "no prefix" to it, and
+  // the route would ship unprefixed. So: when the method's NEAREST type is the
+  // class the prefix is read from, keep the route only if that class has no
+  // prefix member or Phase 1 recorded its prefix. When the nearest type is
+  // another declaration (a record nested in a controller), keep it only if
+  // neither that type nor the class carries a mapping, the one case where the
+  // prefix in use (none) is provably the right one.
+  const typeMappingWasRead = (
+    methodNode: Parser.SyntaxNode,
+    owner: Parser.SyntaxNode | null,
+  ): boolean => {
+    const nearest = findNearestTypeDeclaration(methodNode);
+    if (nearest === null || owner === null || nearest.id !== owner.id) {
+      return (
+        (nearest === null || !hasTypeLevelRouteAnnotation(nearest)) &&
+        (owner === null || !hasTypeLevelRouteAnnotation(owner))
+      );
+    }
+    return classifyTypeMapping(owner) === 'none' || prefixByClassId.has(owner.id);
+  };
+
   // Phase 2: collect method-level routes and resolve their class prefix
   const routes: ExtractedDecoratorRoute[] = [];
   const httpMethodsByAnnotationId = new Map<number, readonly string[]>();
@@ -274,6 +301,7 @@ export function extractSpringRoutes(
     // the interface route directly would be wrong (unprefixed, wrong owner).
     if (enclosingType?.kind === 'interface') continue;
     const enclosingClass = enclosingType?.kind === 'class' ? enclosingType.node : null;
+    if (!typeMappingWasRead(node, enclosingClass)) continue;
 
     const httpMethods = intersectSpringHttpMethods(
       enclosingClass ? (classHttpMethodsById.get(enclosingClass.id) ?? ['*']) : ['*'],
@@ -357,6 +385,7 @@ export function extractSpringRoutes(
     for (const methodNode of directMethods(typeNode)) {
       const handlerName = methodNode.childForFieldName('name')?.text;
       if (!handlerName) continue;
+      if (!typeMappingWasRead(methodNode, typeNode)) continue;
       for (const annotationNode of declarationAnnotations(methodNode)) {
         const ann = annotationName(annotationNode) ?? '';
         if (annotationHasRouteMember(annotationNode)) continue;

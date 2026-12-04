@@ -26,6 +26,10 @@
  *     when no element is a literal (a mixed array keeps its literal arm, as
  *     `main` does);
  *   • constant arrays under non-route members (`produces`, …) change nothing;
+ *   • a type-level mapping the extractors cannot read (a record or enum
+ *     carrying one, a parenthesized or ternary element, `@FeignClient(path =
+ *     (…))`) suppresses the routes under it, and a nested record does not
+ *     borrow the outer controller's prefix;
  *   • literal routes are untouched.
  */
 
@@ -718,5 +722,116 @@ describe('an array-form class prefix is not a known single prefix', () => {
     const expected = ['DELETE /x', 'GET /', 'PATCH /items', 'POST /', 'PUT /'];
     assert.deepEqual(await groupProviders(files), expected);
     assert.deepEqual(ingestionRoutes(files), expected);
+  });
+});
+
+/** The five shapes in any type declaration: `record R(int x)`, `enum E`, … */
+const shapesType = (annotations: string, declaration: string, firstLine = ''): string =>
+  `package com.example;
+import com.example.ApiPaths;
+${annotations}
+public ${declaration} {${firstLine}
+  @GetMapping("")
+  public void litEmpty() {}
+  @PostMapping(ApiPaths.ROOT)
+  public void constEmpty() {}
+  @PutMapping
+  public void noArg() {}
+  @DeleteMapping("/x")
+  public void litX() {}
+  @PatchMapping(ApiPaths.ITEMS)
+  public void constItems() {}
+}`;
+
+describe('a type-level mapping the extractor cannot read suppresses its routes', () => {
+  // The prefix machinery reads class and interface declarations and a fixed
+  // set of value shapes. Anything else — a record or enum carrying a mapping,
+  // a parenthesized or ternary element — used to look like "no prefix", so
+  // its routes shipped unprefixed. The gate classifies the nearest type's
+  // mapping from the AST and skips when that prefix exists but was not read.
+
+  for (const [name, annotations] of [
+    ['a literal prefix', '@RestController\n@RequestMapping("/api/v1")'],
+    ['a constant prefix', '@RestController\n@RequestMapping(ApiPaths.V1)'],
+    ['an array of constants', '@RestController\n@RequestMapping({ApiPaths.V1, ApiPaths.V2})'],
+  ]) {
+    it(`emits nothing from a record controller under ${name}`, async () => {
+      const files = {
+        [CONSTS]: SHAPES_CONSTS,
+        [CTL]: shapesType(annotations, 'record BooksController(int x)'),
+      };
+      assert.deepEqual(await groupProviders(files), []);
+      assert.deepEqual(ingestionRoutes(files), []);
+    });
+  }
+
+  it('keeps a record controller without a mapping, the empty constant as the literal', async () => {
+    // No type-level prefix: nothing is unknown, so the gate keeps whatever the
+    // extractors emit, and `POST` (constant `ROOT = ""`) lands where `GET`
+    // (literal `""`) does on each side.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesType('@RestController', 'record BooksController(int x)'),
+    };
+    const ingestion = ingestionRoutes(files);
+    assert.ok(ingestion.includes('GET /'), `ingestion: ${ingestion.join(', ')}`);
+    assert.equal(ingestion.includes('POST /'), ingestion.includes('GET /'));
+    const group = await groupProviders(files);
+    assert.equal(group.includes('POST /'), group.includes('GET /'));
+  });
+
+  it('emits nothing from an enum carrying a mapping', async () => {
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesType('@RequestMapping("/e")', 'enum BooksController', '\n  A;'),
+    };
+    assert.deepEqual(await groupProviders(files), []);
+    assert.deepEqual(ingestionRoutes(files), []);
+  });
+
+  for (const mapping of [
+    '@RequestMapping((ApiPaths.V1))',
+    '@RequestMapping({(ApiPaths.V1)})',
+    '@RequestMapping({ApiPaths.V1 == null ? "/a" : "/b"})',
+  ]) {
+    it(`suppresses every route under ${mapping} on both sides`, async () => {
+      const files = { [CONSTS]: SHAPES_CONSTS, [CTL]: shapesController(mapping) };
+      assert.deepEqual(await groupProviders(files), []);
+      assert.deepEqual(ingestionRoutes(files), []);
+    });
+  }
+
+  it('emits no consumer under @FeignClient(path = (ApiPaths.V1))', async () => {
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CLIENT]: feignClient('@FeignClient(name = "books", path = (ApiPaths.V1))'),
+    };
+    assert.deepEqual(await groupConsumers(files), []);
+  });
+
+  it('does not lend an outer controller prefix to a nested record', async () => {
+    // The nearest type decides: the record's routes are not the controller's,
+    // so they must not ship under `/api/v1`. The outer route is unaffected.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: `package com.example;
+import com.example.ApiPaths;
+@RestController
+@RequestMapping("/api/v1")
+public class BooksController {
+  @GetMapping("/outer")
+  public void outer() {}
+  public record Inner(int x) {
+    @GetMapping("/inner")
+    public void inner() {}
+    @PostMapping(ApiPaths.ROOT)
+    public void innerEmpty() {}
+    @PutMapping
+    public void innerNoArg() {}
+  }
+}`,
+    };
+    assert.deepEqual(await groupProviders(files), ['GET /api/v1/outer']);
+    assert.deepEqual(ingestionRoutes(files), ['GET /api/v1/outer']);
   });
 });

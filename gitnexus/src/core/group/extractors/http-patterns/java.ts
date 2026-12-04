@@ -12,6 +12,10 @@ import {
   intersectSpringHttpMethods,
   isRouteMemberKey,
   findEnclosingClass,
+  findNearestTypeDeclaration,
+  classifyTypeMapping,
+  classifyFeignClientPath,
+  hasTypeLevelRouteAnnotation,
   isClassLevelMappingAnnotation,
   joinPath,
   type SharedSpringType,
@@ -1057,6 +1061,36 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       return foldConstants;
     };
 
+    // Safe-direction floor, independent of what the query captured; ingestion
+    // applies the same rule (`extractSpringRoutes`). The prefix maps above are
+    // read from class/interface declarations and a fixed set of value shapes,
+    // so a record or enum carrying a mapping, or a parenthesized or ternary
+    // element, looks like "no prefix" to them. When the method's NEAREST type is
+    // the owner whose prefix is applied, keep the route only if that owner has
+    // no prefix member or its prefix was recorded (a mixed array's literal arm
+    // counts). When the nearest type is another declaration (a record nested
+    // in a controller), keep it only if neither type carries a mapping.
+    const typeMappingWasRead = (
+      methodNode: Parser.SyntaxNode,
+      owner: Parser.SyntaxNode,
+      prefixes: ReadonlyMap<number, readonly string[]>,
+      feign: boolean,
+    ): boolean => {
+      const nearest = findNearestTypeDeclaration(methodNode);
+      if (nearest === null || nearest.id !== owner.id) {
+        return (
+          (nearest === null || !hasTypeLevelRouteAnnotation(nearest)) &&
+          !hasTypeLevelRouteAnnotation(owner)
+        );
+      }
+      // On a Feign interface a literal `@FeignClient(path)` wins; an unread
+      // `path` hides the prefix whatever `@RequestMapping` says.
+      const path = feign ? classifyFeignClientPath(owner) : 'none';
+      if (path === 'unknown' || path === 'mixed') return false;
+      if (path === 'none' && classifyTypeMapping(owner) === 'none') return true;
+      return prefixes.has(owner.id);
+    };
+
     for (const route of methodRoutes) {
       // A constant-valued TYPE prefix cannot be folded here, so every Spring
       // mapping under such a class or Feign interface is suppressed rather than
@@ -1082,6 +1116,11 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       const enclosingInterface = findEnclosingInterface(route.methodNode);
       if (enclosingInterface && hasAnnotation(enclosingInterface, 'FeignClient')) {
         if (!route.feignHttpMethod) continue;
+        if (
+          !typeMappingWasRead(route.methodNode, enclosingInterface, feignPrefixByInterfaceId, true)
+        ) {
+          continue;
+        }
         const prefixes = feignPrefixByInterfaceId.get(enclosingInterface.id) ?? [''];
         for (const prefix of prefixes) {
           out.push({
@@ -1098,6 +1137,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       }
       const enclosingClass = findEnclosingClass(route.methodNode);
       if (!enclosingClass) continue;
+      if (!typeMappingWasRead(route.methodNode, enclosingClass, prefixByTypeId, false)) continue;
       // A multi-element class `@RequestMapping({"/a","/b"})` registers the method
       // under each prefix — emit one provider per (prefix × this route).
       const prefixes = prefixByTypeId.get(enclosingClass.id) ?? [''];
@@ -1138,6 +1178,16 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       if (typesWithUnfoldablePrefix.has(enclosingInterface.id)) continue;
       const owner = findEnclosingClass(requestLine.methodNode);
       if (owner && typesWithUnfoldablePrefix.has(owner.id)) continue;
+      if (
+        !typeMappingWasRead(
+          requestLine.methodNode,
+          enclosingInterface,
+          feignPrefixByInterfaceId,
+          true,
+        )
+      ) {
+        continue;
+      }
       const prefixes = feignPrefixByInterfaceId.get(enclosingInterface.id) ?? [''];
       for (const prefix of prefixes) {
         out.push({
