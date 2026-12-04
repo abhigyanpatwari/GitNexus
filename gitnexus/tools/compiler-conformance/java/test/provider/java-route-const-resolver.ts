@@ -48,6 +48,20 @@ import {
 } from '../../../../../src/core/ingestion/route-extractors/java-const-resolver.js';
 import { javaProvider } from '../../../../../src/core/ingestion/languages/java.js';
 import { unquoteSpringLiteral } from '../../../../../src/core/ingestion/route-extractors/spring-shared.js';
+import { createKnowledgeGraph } from '../../../../../src/core/graph/graph.js';
+import type { KnowledgeGraph } from '../../../../../src/core/graph/types.js';
+import {
+  setJavaSpringMessageProducerFacts,
+  setJavaSpringNonHttpHandlerFacts,
+} from '../../../../../src/core/ingestion/languages/java/capture-side-channel.js';
+import {
+  springDestinationsPhase,
+  type SpringDestinationsOutput,
+} from '../../../../../src/core/ingestion/pipeline-phases/spring-destinations.js';
+import type {
+  PhaseResult,
+  PipelineContext,
+} from '../../../../../src/core/ingestion/pipeline-phases/types.js';
 
 const parser = new Parser();
 parser.setLanguage(Java);
@@ -1090,5 +1104,86 @@ public class Paths { public static final String ROOT = ""; }`,
     });
     assert.equal(resolveJavaConstant(EMPTY, 'ROOT', repo), '');
     assert.equal(foldJavaOperands(EMPTY, [{ kind: 'ref', name: 'ROOT' }], repo), '');
+  });
+});
+
+describe('a Java messaging destination named by an empty constant', () => {
+  // The spring-destinations phase reaches the same fold through the provider's
+  // `foldRoutePathOperands` hook. A resolved-empty constant now folds to `''`
+  // instead of `null`, so the cascade files it as `empty-constant-address`
+  // rather than `unresolved-constant`; either way no address is minted.
+  const FILE = 'src/main/java/com/example/Orders.java';
+  const RANGE = { startLine: 4, startCol: 4, endLine: 6, endCol: 5 } as const;
+
+  async function runPhase(topic: string): Promise<{
+    output: SpringDestinationsOutput;
+    graph: KnowledgeGraph;
+  }> {
+    const moduleConstants = repoOf({
+      [FILE]: `package com.example;
+public class Orders {
+  static final String TOPIC = "${topic}";
+}`,
+    });
+    setJavaSpringNonHttpHandlerFacts(FILE, [
+      {
+        ownerScopeId: `${FILE}#consume` as never,
+        ownerFilePath: FILE,
+        ownerRange: RANGE,
+        annotations: [
+          {
+            name: 'KafkaListener',
+            line: 3,
+            text: '@KafkaListener(topics = TOPIC)',
+            args: [{ name: 'topics', text: 'TOPIC' }],
+          },
+        ],
+      },
+    ]);
+    setJavaSpringMessageProducerFacts(FILE, [
+      {
+        ownerScopeId: `${FILE}#publish` as never,
+        ownerRange: RANGE,
+        template: 'kafka',
+        receiverName: 'kafkaTemplate',
+        methodName: 'send',
+        args: [{ text: 'TOPIC' }, { text: 'payload' }],
+      },
+    ]);
+    const graph = createKnowledgeGraph();
+    const deps = new Map<string, PhaseResult<unknown>>([
+      [
+        'parse',
+        { phaseName: 'parse', durationMs: 0, output: { allPaths: [FILE], moduleConstants } },
+      ],
+      ['scopeResolution', { phaseName: 'scopeResolution', durationMs: 0, output: {} }],
+      ['springConfig', { phaseName: 'springConfig', durationMs: 0, output: {} }],
+    ]);
+    const ctx = {
+      repoPath: '/repo',
+      graph,
+      onProgress: () => {},
+      pipelineStart: 0,
+    } as unknown as PipelineContext;
+    const output = (await springDestinationsPhase.execute(ctx, deps)) as SpringDestinationsOutput;
+    return { output, graph };
+  }
+
+  const addresses = (graph: KnowledgeGraph): unknown[] =>
+    [...graph.iterNodes()]
+      .filter((node) => node.label === 'Destination' && node.properties.address !== undefined)
+      .map((node) => node.properties.address);
+
+  it('resolves a non-empty constant (the premise: the fold is reached)', async () => {
+    const { output, graph } = await runPhase('orders');
+    assert.deepEqual(output.refusalsByReason, {});
+    assert.deepEqual(addresses(graph), ['orders']);
+  });
+
+  it('refuses an empty constant as empty-constant-address and mints no address', async () => {
+    const { output, graph } = await runPhase('');
+    assert.deepEqual(output.refusalsByReason, { 'empty-constant-address': 2 });
+    assert.equal(output.resolvedDestinations, 0);
+    assert.deepEqual(addresses(graph), []);
   });
 });
