@@ -3,8 +3,9 @@
  * the envelope with probe names and unknown ids, membership queried for known
  * ids only, a missing Process table (`processes-not-indexed`, not partial), a
  * non-Process "does not exist" error, a missing Process column and a failed membership read or id probe
- * (`partial`), the `index-commit-mismatch` warning, the output cap with its
- * `truncation` total, and an input error that never touches the graph.
+ * (`partial`), the `index-commit-mismatch` and `index-dirty-working-tree`
+ * provenance warnings (including a matching HEAD with dirty inputs), the output
+ * cap with its `truncation` total, and an input error that never touches the graph.
  */
 import { beforeEach, describe, expect, it, vi } from 'vitest';
 import { MAX_OUTPUT_PROCESSES } from '../../src/mcp/local/impact-for-symbols.js';
@@ -34,6 +35,7 @@ type Result = {
   schemaVersion: number;
   repo: string;
   indexedCommit: string | null;
+  indexedWorkingTree: string;
   mode: string;
   processes: {
     id: string;
@@ -43,19 +45,30 @@ type Result = {
     changedSteps: { symbolId: string; symbolName: string; step: number }[];
   }[];
   unknownSymbolIds: string[];
-  warnings: { code: string; expectedCommit?: string; indexedCommit?: string | null }[];
+  warnings: {
+    code: string;
+    expectedCommit?: string;
+    indexedCommit?: string | null;
+    dirtyFileCount?: number;
+  }[];
   truncation: unknown;
   partial?: boolean;
   error?: { code: string };
 };
 type Internals = {
   ensureInitialized(): Promise<void>;
+  readToolMetadata(repo: typeof handle): Promise<{ indexCoverage?: { dirtyPaths?: string[] } } | null>;
   impactForSymbols(repo: typeof handle, params: object): Promise<Result>;
 };
 
-async function run(params: object): Promise<Result> {
+async function run(params: object, dirtyPaths?: string[]): Promise<Result> {
   const backend = new LocalBackend() as unknown as Internals;
   vi.spyOn(backend, 'ensureInitialized').mockResolvedValue(undefined);
+  if (dirtyPaths !== undefined) {
+    vi.spyOn(backend, 'readToolMetadata').mockResolvedValue({
+      indexCoverage: { dirtyPaths },
+    });
+  }
   return backend.impactForSymbols(handle, params);
 }
 
@@ -81,6 +94,7 @@ describe('LocalBackend.impactForSymbols', () => {
       schemaVersion: 1,
       repo: 'r',
       indexedCommit: 'abc1234def5678',
+      indexedWorkingTree: 'unknown',
       mode: 'direct',
       processes: [
         {
@@ -183,6 +197,26 @@ describe('LocalBackend.impactForSymbols', () => {
     ]);
     const ok = await run({ symbolIds: ['a'], expectedCommit: 'abc1234' });
     expect(ok.warnings).toEqual([]);
+  });
+
+  it('discloses dirty working-tree provenance even when expectedCommit matches HEAD', async () => {
+    answer(
+      (ids) => ids.map((id) => ({ id, name: id })),
+      () => [],
+    );
+    const dirty = await run({ symbolIds: ['a'], expectedCommit: 'abc1234' }, ['src/a.ts']);
+    expect(dirty.indexedWorkingTree).toBe('dirty');
+    expect(dirty.warnings).toEqual([
+      expect.objectContaining({
+        code: 'index-dirty-working-tree',
+        indexedCommit: 'abc1234def5678',
+        dirtyFileCount: 1,
+      }),
+    ]);
+
+    const clean = await run({ symbolIds: ['a'], expectedCommit: 'abc1234' }, []);
+    expect(clean.indexedWorkingTree).toBe('clean');
+    expect(clean.warnings).toEqual([]);
   });
 
   it('cuts the process list at the cap and reports the total in truncation', async () => {

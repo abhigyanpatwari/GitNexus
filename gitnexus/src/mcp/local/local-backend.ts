@@ -7305,15 +7305,15 @@ export class LocalBackend {
     await this.ensureInitialized(repo);
 
     let partial = false;
-    const warnings: { code: string; message: string; [key: string]: unknown }[] = [];
-    if (parsed.expectedCommit && !commitMatches(parsed.expectedCommit, repo.lastCommit)) {
-      warnings.push({
-        code: 'index-commit-mismatch',
-        message: 'The index was built from a different commit than expectedCommit.',
-        expectedCommit: parsed.expectedCommit,
-        indexedCommit: repo.lastCommit ?? null,
-      });
-    }
+    const meta = await this.readToolMetadata(repo);
+    const provenance = evaluateIndexProvenance(
+      parsed.expectedCommit,
+      repo.lastCommit,
+      meta?.indexCoverage?.dirtyPaths,
+    );
+    const warnings: { code: string; message: string; [key: string]: unknown }[] = [
+      ...provenance.warnings,
+    ];
 
     const idChunks = chunk(parsed.symbolIds, LBUG_ID_PROBE_BATCH_SIZE);
     const probeBatches = await mapConcurrent(
@@ -7357,6 +7357,7 @@ export class LocalBackend {
       schemaVersion: IMPACT_FOR_SYMBOLS_SCHEMA_VERSION,
       repo: repo.name,
       indexedCommit: repo.lastCommit ?? null,
+      indexedWorkingTree: provenance.indexedWorkingTree,
       mode: parsed.mode,
       processes,
       unknownSymbolIds,
