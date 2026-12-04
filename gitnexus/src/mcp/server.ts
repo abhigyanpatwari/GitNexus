@@ -90,6 +90,16 @@ function hasToolError(value: unknown): boolean {
 }
 
 /**
+ * Mark a budget the result cannot meet: the caller's only when the call set
+ * `maxTokens`; the GITNEXUS_MCP_DEFAULT_MAX_TOKENS default is the operator's.
+ */
+function markBudgetFault(error: unknown, args: Record<string, unknown> | undefined): void {
+  if (error instanceof McpBudgetExceededError) {
+    markFault(error, args?.maxTokens !== undefined ? 'client' : 'server');
+  }
+}
+
+/**
  * The `_meta` of a returned result: a returned error is the caller's unless
  * the tool reported a server fault, and a result without one has no `_meta`.
  */
@@ -445,16 +455,7 @@ export function createMCPServer(
         ...returnedFaultMeta(rawResult, faultScope),
       };
     } catch (error) {
-      // A budget the result cannot meet is the caller's only when the call set
-      // `maxTokens`; the GITNEXUS_MCP_DEFAULT_MAX_TOKENS default is the operator's.
-      if (error instanceof McpBudgetExceededError) {
-        markFault(
-          error,
-          (args as Record<string, unknown> | undefined)?.maxTokens !== undefined
-            ? 'client'
-            : 'server',
-        );
-      }
+      markBudgetFault(error, args);
       return {
         content: [
           {
