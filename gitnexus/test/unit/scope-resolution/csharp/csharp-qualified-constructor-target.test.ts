@@ -295,6 +295,20 @@ describe('C#: a constructor path defers to the usual lookup when project ownersh
     expect(lookup('UnityEngine.Rect', known)).toEqual([]);
   });
 
+  it('defers a miss while an opaque project may compile any file', () => {
+    const projects = { owners: known, references: () => new Set<string>(), opaque: true };
+    const ask = (name: string) =>
+      resolveCsharpQualifiedConstructor({
+        callerParsed: caller,
+        callerScope: classScope(caller, 'C'),
+        rawQualifiedName: name,
+        workspaceParsedFiles: [LIB, caller],
+        resolutionConfig: { constructorProjects: projects },
+      });
+    expect(ask('UnityEngine.Rect')).toBeUndefined();
+    expect(ask('TrackerPro.Rect')).toEqual([[RECT]]);
+  });
+
   it('defers when the caller file has an unknown or no project', () => {
     expect(
       lookup('UnityEngine.Rect', (file) => (file === 'Caller.cs' ? undefined : known())),

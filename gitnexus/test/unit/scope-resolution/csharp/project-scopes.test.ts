@@ -225,6 +225,11 @@ describe('C# constructor compilation scope', () => {
     },
   );
 
+  it('is not opaque while every project source set is known', async () => {
+    const scope = await projects({ 'P/P.csproj': '', 'Q/Q.csproj': explicit });
+    expect(scope.opaque).toBe(false);
+  });
+
   it('treats a pattern that MSBuild reads differently as unknown', async () => {
     const scope = await projects({
       'P/P.csproj': '<ItemGroup><Compile Remove="Sub/**x" /></ItemGroup>',
@@ -233,6 +238,7 @@ describe('C# constructor compilation scope', () => {
     });
     for (const project of ['P', 'Q', 'R'])
       expect(scope.owners(`${project}/Main.cs`)).toBeUndefined();
+    expect(scope.opaque).toBe(true);
   });
 
   // Rows are the PropertyGroup content of a project that references a bridge to a leaf. The
