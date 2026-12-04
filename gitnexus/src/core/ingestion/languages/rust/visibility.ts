@@ -39,7 +39,7 @@ function cfgPredicate(tokens: readonly SyntaxNode[]): boolean | undefined {
   }
 }
 
-function cfgOperands(tree: SyntaxNode): SyntaxNode[][] {
+export function cfgOperands(tree: SyntaxNode): SyntaxNode[][] {
   const groups: SyntaxNode[][] = [];
   let tokens: SyntaxNode[] = [];
   for (const token of tree.children.slice(1, -1)) {

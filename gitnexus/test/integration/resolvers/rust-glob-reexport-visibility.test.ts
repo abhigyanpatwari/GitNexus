@@ -1688,3 +1688,84 @@ fn main(){println!("{} {}",EARLY,LATE);}`,
     ]);
   });
 });
+
+describe('Rust raw alias shadowing a dependency', () => {
+  const result = useRustFixture(
+    'rust-raw-alias-private-type',
+    {
+      'Cargo.toml': `[package]
+name = "raw_thing"
+version = "0.1.0"
+edition = "2021"
+[dependencies]
+dep = { path = "dep" }
+other_crate = { path = "other_crate" }`,
+      'dep/Cargo.toml': '[package]\nname = "dep"\nversion = "0.1.0"\nedition = "2021"',
+      'dep/src/lib.rs': `pub struct Thing;
+impl Thing { pub fn mark() -> u8 { 10 } }`,
+      'other_crate/Cargo.toml':
+        '[package]\nname = "other_crate"\nversion = "0.1.0"\nedition = "2021"',
+      'other_crate/src/lib.rs': `struct Thing;
+impl Thing { pub fn mark() -> u8 { 11 } }`,
+      'src/main.rs': `use other_crate as r#dep;
+use dep::Thing;
+fn probe() -> u8 { Thing::mark() }
+fn main() { let n = probe(); println!("{n}"); }`,
+    },
+    'cargo',
+  );
+
+  it('omits the shadowed dependency when the aliased type is private (E0603)', () => {
+    expect.soft(targets(result(), 'CALLS', 'Function:src/main.rs:probe')).toEqual([]);
+    expect(targets(result(), 'IMPORTS', 'File:src/main.rs')).toEqual([
+      'File:other_crate/src/lib.rs',
+    ]);
+  });
+});
+
+describe('Rust glob from a module with a conditional lint', () => {
+  const result = useRustFixture(
+    'rust-cfg-attr-glob',
+    {
+      'Cargo.toml':
+        '[package]\nname = "cfg_lint"\nversion = "0.1.0"\nedition = "2021"\n[features]\nx = []',
+      'src/helper.rs': 'pub(crate) fn read() -> u8 { 21 }',
+      'src/rival.rs': 'pub fn read() -> u8 { 20 }',
+      'src/main.rs': `mod rival;
+#[cfg_attr(feature = "x", allow(dead_code))]
+mod helper;
+use crate::helper::*;
+fn probe() -> u8 { read() }
+fn main() { let n = probe(); println!("{n}"); }`,
+    },
+    'fallback',
+  );
+
+  it('keeps the glob import and calls read in the module with the conditional lint', () => {
+    expect
+      .soft(targets(result(), 'CALLS', 'Function:src/main.rs:probe'))
+      .toEqual(['Function:src/helper.rs:read']);
+    expect(targets(result(), 'IMPORTS', 'File:src/main.rs')).toEqual(['File:src/helper.rs']);
+  });
+});
+
+describe('Rust receiverless associated function in a separate impl', () => {
+  const result = useRustFixture(
+    'rust-assoc-without-self',
+    {
+      'Cargo.toml': '[package]\nname = "bad_self"\nversion = "0.1.0"\nedition = "2021"',
+      'src/main.rs': `struct Unit;
+impl Unit { fn member(&self) -> u8 { 61 } }
+impl Unit { fn assoc() -> u8 { self.member() } }
+fn main() { let n = Unit::assoc(); println!("{n}"); }`,
+    },
+    'cargo',
+  );
+
+  it('resolves Unit::assoc but omits its receiverless self.member() call (E0424)', () => {
+    expect(targets(result(), 'CALLS', 'Function:src/main.rs:main')).toEqual([
+      'Function:src/main.rs:Unit.assoc#0',
+    ]);
+    expect(targets(result(), 'CALLS', 'Function:src/main.rs:Unit.assoc#0')).toEqual([]);
+  });
+});

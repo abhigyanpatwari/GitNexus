@@ -22,16 +22,17 @@ export function synthesizeRustReceiverBinding(
 
   let hasSelf = false;
   for (let i = 0; i < params.namedChildCount; i++) {
-    if (params.namedChild(i)?.type === 'self_parameter') {
+    const parameter = params.namedChild(i);
+    if (
+      parameter?.type === 'self_parameter' ||
+      parameter?.childForFieldName('pattern')?.type === 'self'
+    ) {
       hasSelf = true;
       break;
     }
   }
-  // An associated fn has no `self`, yet it is an item of the impl's type all the
-  // same: binding the type lets `populateRustImplOwners` own it, which is what
-  // `Type::new()` resolves through. `self` cannot be named in it (E0424), so the
-  // binding types no read. Only a direct item of the impl: a fn nested in a
-  // method body belongs to no type.
+  // Direct associated functions still belong to the impl type. Only a method
+  // with a receiver introduces the value named `self`.
   if (!hasSelf && fnNode.parent?.parent?.id !== implNode.id) return null;
 
   const implType = getImplTargetType(implNode);
@@ -39,7 +40,7 @@ export function synthesizeRustReceiverBinding(
 
   return {
     '@type-binding.self': syntheticCapture('@type-binding.self', fnNode, 'self'),
-    '@type-binding.name': syntheticCapture('@type-binding.name', fnNode, 'self'),
+    '@type-binding.name': syntheticCapture('@type-binding.name', fnNode, hasSelf ? 'self' : 'Self'),
     '@type-binding.type': syntheticCapture('@type-binding.type', fnNode, implType),
   };
 }

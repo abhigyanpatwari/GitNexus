@@ -572,13 +572,9 @@ function lexicalPathBlocked(
   if (file === undefined) return false;
   let scope = workspace.scopes.get(imported.declaredAtScope ?? file.moduleScope);
   while (scope !== undefined) {
-    if (
-      workspace.importsByScope
-        .get(scope.id)
-        ?.get(head)
-        ?.some((other) => other !== imported)
-    )
-      return true;
+    const names = workspace.importsByScope.get(scope.id);
+    const shadows = (other: ParsedImport) => other !== imported;
+    if (names?.get(head)?.some(shadows) || names?.get(`r#${head}`)?.some(shadows)) return true;
     const local = (scope.bindings.get(head) ?? []).filter((b) => b.origin === 'local');
     if (
       local.some((b) =>

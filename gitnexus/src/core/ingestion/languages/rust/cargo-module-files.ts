@@ -1,7 +1,7 @@
 import path from 'node:path';
 import type Parser from 'tree-sitter';
 import { splitRustUseDeclaration } from './import-decomposer.js';
-import { canonicalRustIdent, isExcludedRustItem } from './visibility.js';
+import { canonicalRustIdent, cfgOperands, isExcludedRustItem } from './visibility.js';
 
 export interface RustModuleLink {
   readonly module: string;
@@ -214,6 +214,24 @@ export interface RustModuleDeclaration {
   readonly resolvedFile?: string;
 }
 
+/** Whether the conditional attributes leave this module and its file in place. */
+function cfgAttrPreservesModule(args: Parser.SyntaxNode | null): boolean {
+  if (args === null) return false;
+  const [predicate, ...attributes] = cfgOperands(args);
+  if (!predicate?.length || attributes.length === 0) return false;
+  return attributes.every(([name, value]) => {
+    if (!name) return false;
+    if (name.text === 'cfg_attr')
+      return value?.type === 'token_tree' && cfgAttrPreservesModule(value);
+    return (
+      name.text !== 'path' &&
+      name.text !== 'cfg' &&
+      NON_EXPANDING_ATTRIBUTES.has(name.text) &&
+      (value === undefined || value.type === 'token_tree' || value.text === '=')
+    );
+  });
+}
+
 /** Module discovery facts retained by the single-file parser. A dynamic or
  * malformed path cannot establish a relationship to a conventional file. */
 export function rustModuleDeclarations(root: Parser.SyntaxNode): readonly RustModuleDeclaration[] {
@@ -229,7 +247,14 @@ export function rustModuleDeclarations(root: Parser.SyntaxNode): readonly RustMo
       const attribute = node.namedChildren[0];
       if (attribute !== undefined) attrs.push(attribute);
     }
-    if (attrs.some((attr) => attr.namedChildren[0]?.text === 'cfg_attr')) return;
+    if (
+      attrs.some(
+        (attr) =>
+          attr.firstNamedChild?.text === 'cfg_attr' &&
+          !cfgAttrPreservesModule(attr.childForFieldName('arguments')),
+      )
+    )
+      return;
     const overrides = attrs.filter((attr) => attr.namedChildren[0]?.text === 'path');
     const value = overrides[0]?.childForFieldName('value')?.text;
     const override = value === undefined ? undefined : literalPath(value);
