@@ -1,0 +1,169 @@
+/**
+ * Kotlin overloads chosen from argument types (#4349).
+ *
+ * Before #4349 an identifier argument was untyped, so an overloaded call with
+ * a variable kept every same-arity candidate and emitted no CALLS edge, and
+ * `5L` was typed `Int`. An identifier argument now takes the type of the
+ * parameter or local it names when that type cannot let another overload
+ * apply; calls whose winner cannot be proven stay unresolved.
+ */
+import { describe, it, expect } from 'vitest';
+import { getRelationships, useFixture } from './helpers.js';
+import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
+import { SupportedLanguages } from '../../../src/config/supported-languages.js';
+
+const TARGETS = `package fx
+
+open class Base
+class LogA : Base()
+class ListB
+
+object S {
+    fun p(log: LogA): Int = 0
+    fun p(items: ListB): Int = 1
+}
+
+object Width {
+    fun t(n: Int): Int = 0
+    fun t(n: Long): Int = 1
+}
+
+object Widen {
+    fun w(n: Long): Int = 0
+    fun w(s: String): Int = 1
+}
+
+object Real {
+    fun f(x: Float): Int = 0
+    fun f(x: Double): Int = 1
+}
+
+object Nullable {
+    fun n(log: LogA): Int = 0
+    fun n(any: Any?): Int = 1
+}
+
+object Mixed {
+    fun m(log: LogA, n: Int): Int = 0
+    fun m(b: Base, n: Long): Int = 1
+}
+
+object Smart {
+    fun s(b: Base): Int = 0
+    fun s(log: LogA): Int = 1
+}
+
+object Named {
+    fun k(a: Any, first: Int): Int = 0
+    fun k(a: LogA, second: Int): Int = 1
+}
+
+fun make(): Base = LogA()
+`;
+
+const CALLERS = `package fx
+
+fun callParam(log: LogA) = S.p(log)
+
+fun callLocal(): Int {
+    val items: ListB = ListB()
+    return S.p(items)
+}
+
+fun callInferred(): Int {
+    val items = ListB()
+    return S.p(items)
+}
+
+fun callCtor() = S.p(ListB())
+
+fun callLambda(logs: List<LogA>) = logs.forEach { entry: LogA -> S.p(entry) }
+
+fun callFor(lists: List<ListB>) {
+    for (entry: ListB in lists) S.p(entry)
+}
+
+fun callLocalFunction(log: LogA): Int {
+    fun inner() = S.p(log)
+    return inner()
+}
+
+// Before #4349 \`5L\` was typed Int and linked to Width.t(Int).
+fun callLongLiteral() = Width.t(5L)
+fun callIntLiteral() = Width.t(5)
+// An integer literal takes Long when Long is the expected type.
+fun callLiteralToLong() = Widen.w(5)
+fun callFloatLiteral() = Real.f(1.0f)
+
+// An Int variable does not convert to Long; only a literal does.
+fun callIntVariable(n: Int) = Widen.w(n)
+// LogA? does not convert to LogA, so Kotlin picks n(Any?).
+fun callNullable(log: LogA?) = Nullable.n(log)
+// make() is untyped: only m(Base, Long) accepts a Base, so the Int slot
+// must not decide the call.
+fun callMixedUnknown() = Mixed.m(make(), 5)
+
+// After \`is LogA\`, b is smart-cast and Kotlin picks s(LogA).
+fun callSmartCast(b: Base): Int {
+    if (b is LogA) return Smart.s(b)
+    return 0
+}
+
+// \`second =\` binds by name: only k(LogA, second) applies.
+fun callNamed(log: LogA) = Named.k(log, second = 1)
+
+// \`later\` is declared after the call reads it.
+fun callBeforeDeclaration(): Int {
+    val r = S.p(later)
+    val later = LogA()
+    return r
+}
+`;
+
+const P_LOG = 'Method:Targets.kt:S.p#1~LogA';
+const P_LIST = 'Method:Targets.kt:S.p#1~ListB';
+
+interface Row {
+  readonly source: string;
+  readonly member: string;
+  /** Every CALLS target id of `member` from `source`, sorted. Empty = no edge. */
+  readonly targets: readonly string[];
+}
+
+const ROWS: readonly Row[] = [
+  { source: 'callParam', member: 'p', targets: [P_LOG] },
+  { source: 'callLocal', member: 'p', targets: [P_LIST] },
+  { source: 'callInferred', member: 'p', targets: [P_LIST] },
+  { source: 'callCtor', member: 'p', targets: [P_LIST] },
+  { source: 'callLambda', member: 'p', targets: [P_LOG] },
+  { source: 'callFor', member: 'p', targets: [P_LIST] },
+  { source: 'inner', member: 'p', targets: [P_LOG] },
+  { source: 'callLongLiteral', member: 't', targets: ['Method:Targets.kt:Width.t#1~Long'] },
+  { source: 'callIntLiteral', member: 't', targets: ['Method:Targets.kt:Width.t#1~Int'] },
+  { source: 'callLiteralToLong', member: 'w', targets: ['Method:Targets.kt:Widen.w#1~Long'] },
+  { source: 'callFloatLiteral', member: 'f', targets: ['Method:Targets.kt:Real.f#1~Float'] },
+  { source: 'callIntVariable', member: 'w', targets: [] },
+  { source: 'callNullable', member: 'n', targets: [] },
+  { source: 'callMixedUnknown', member: 'm', targets: [] },
+  { source: 'callSmartCast', member: 's', targets: [] },
+  { source: 'callNamed', member: 'k', targets: [] },
+  { source: 'callBeforeDeclaration', member: 'p', targets: [] },
+];
+
+describe.skipIf(!isLanguageAvailable(SupportedLanguages.Kotlin))(
+  'Kotlin overload selection from argument types (#4349)',
+  () => {
+    const result = useFixture('kotlin-overload-argument-types', {
+      'Targets.kt': TARGETS,
+      'Callers.kt': CALLERS,
+    });
+
+    it.each(ROWS)('$member called from $source reaches $targets', ({ source, member, targets }) => {
+      const reached = getRelationships(result(), 'CALLS')
+        .filter((edge) => edge.source === source && edge.target === member)
+        .map((edge) => edge.rel.targetId)
+        .sort();
+      expect(reached).toEqual(targets);
+    });
+  },
+);

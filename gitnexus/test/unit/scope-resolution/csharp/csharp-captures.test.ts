@@ -178,3 +178,39 @@ it('records nullable constraints on their type owner and preserves the separate 
     'params',
   ]);
 });
+
+describe('emitCsharpScopeCaptures — identifier argument types', () => {
+  const argTypes = (src: string, callee: string) =>
+    emitCsharpScopeCaptures(src, 'C.cs')
+      .filter((m) => m['@reference.name']?.text === callee)
+      .map((m) => JSON.parse(m['@reference.parameter-types']?.text ?? 'null'));
+
+  it('types identifier arguments from block locals without rescanning the block', () => {
+    // Each identifier argument looks up a local of one long block. A scan of
+    // the statements before every call made this quadratic: ~20s for 1,000
+    // pairs against ~0.2s for the same file with literal arguments.
+    const source = (pairs: number, arg: (i: number) => string) => {
+      const body = Array.from(
+        { length: pairs },
+        (_, i) => `LogA v${i} = new LogA(); Take(${arg(i)});`,
+      );
+      return `class C { void M() {\n${body.join('\n')}\n} }`;
+    };
+    const timed = (src: string) => {
+      const started = performance.now();
+      const types = argTypes(src, 'Take');
+      return { types, ms: performance.now() - started };
+    };
+    timed(source(200, (i) => `v${i}`));
+    const pairs = 2000;
+    const literals = timed(source(pairs, () => '5'));
+    const identifiers = timed(source(pairs, (i) => `v${i}`));
+    expect(identifiers.types).toHaveLength(pairs);
+    expect(identifiers.types.every((t) => t[0] === 'LogA')).toBe(true);
+    expect(identifiers.ms).toBeLessThan(literals.ms * 3 + 500);
+  });
+
+  it('does not see a local declared after the call', () => {
+    expect(argTypes(wrap('Take(v); LogA v = new LogA();'), 'Take')).toEqual([['']]);
+  });
+});

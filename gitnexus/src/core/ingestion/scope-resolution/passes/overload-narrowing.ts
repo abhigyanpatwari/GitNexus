@@ -60,16 +60,35 @@ import type {
  *   - 1 = promotion (e.g. char→int, bool→int in C++)
  *   - 2 = standard conversion (e.g. int→double)
  *   - Infinity = incompatible types
+ *   - undefined = a non-identity conversion whose viability and rank are
+ *     unknown (e.g. between two user types without a hierarchy). Such a
+ *     candidate is never pruned as incompatible and never dominates another;
+ *     it loses only to a fully ranked candidate with an exact match in that slot.
  *
  * Each language provides its own implementation. The function operates
  * on normalized type strings (output of the language's type normalizer).
  */
-export type ConversionRankFn = (
+export type ConversionRankFn = ((
   argType: string,
   paramType: string,
   argTypeClass?: ParameterTypeClass,
   paramTypeClass?: ParameterTypeClass,
-) => number;
+) => number | undefined) & {
+  /**
+   * When true, an unknown (`''`) argument is not an any-match: if candidates
+   * declare different parameter types in its slot, that argument may decide
+   * which overload applies, so narrowing only drops candidates a known
+   * argument rules out and does not pick one by the remaining slots.
+   */
+  readonly unknownArgumentsAreOpaque?: boolean;
+  /**
+   * When true, ranking reads a candidate's `declaredParameterTypes` (which
+   * keep nullability, qualification and generic arguments) instead of the
+   * erased `parameterTypes`, so `bool?` and `bool`, or `Left.Item` and
+   * `Right.Item`, are not ranked as the same parameter type.
+   */
+  readonly ranksDeclaredParameterTypes?: boolean;
+};
 
 /**
  * Optional hook bundle for narrowing extension points. Threaded in
@@ -149,7 +168,17 @@ export function narrowOverloadCandidates(
     arityMatches.length > 0 ? arityMatches : anyUnknownBounds ? overloads : [];
 
   let result: readonly SymbolDefinition[] = candidates;
-  if (argTypes !== undefined && argTypes.length > 0) {
+  const opaqueRankFn =
+    hookCtx?.conversionRankFn?.unknownArgumentsAreOpaque === true
+      ? hookCtx.conversionRankFn
+      : undefined;
+  if (
+    opaqueRankFn !== undefined &&
+    argTypes !== undefined &&
+    hasDivergentUnknownSlot(candidates, argTypes, opaqueRankFn)
+  ) {
+    result = excludeIncompatible(candidates, argTypes, opaqueRankFn, hookCtx?.argumentTypeClasses);
+  } else if (argTypes !== undefined && argTypes.length > 0) {
     const typed = candidates.filter((d) => {
       const params = d.parameterTypes;
       if (params === undefined) return false;
@@ -170,6 +199,13 @@ export function narrowOverloadCandidates(
     });
     if (typed.length > 0) {
       result = typed;
+      // Erased spellings can match several candidates exactly (`bool` for
+      // both `bool` and `bool?`); their declared spellings may still rank one.
+      const rankFn = hookCtx?.conversionRankFn;
+      if (typed.length > 1 && rankFn?.ranksDeclaredParameterTypes === true) {
+        const ranked = rankByConversion(typed, argTypes, rankFn, hookCtx?.argumentTypeClasses);
+        if (ranked.length > 0) result = ranked;
+      }
     } else if (hookCtx?.conversionRankFn !== undefined) {
       // ── Conversion-rank scoring (step 4b) ──────────────────────────
       // The exact-type filter rejected every candidate. Rank via
@@ -285,6 +321,51 @@ export function narrowOverloadCandidates(
   return result;
 }
 
+/** An unknown argument whose slot candidates declare differently. */
+function hasDivergentUnknownSlot(
+  candidates: readonly SymbolDefinition[],
+  argTypes: readonly string[],
+  rankFn: ConversionRankFn,
+): boolean {
+  if (candidates.length < 2) return false;
+  return argTypes.some((argType, index) => {
+    if (argType !== '') return false;
+    const slots = new Set(
+      candidates.map((d) => {
+        const params = rankedParameterTypes(d, rankFn);
+        return params === undefined ? undefined : parameterTypeAt(params, index);
+      }),
+    );
+    return slots.size > 1 || slots.has(undefined);
+  });
+}
+
+/** Drop only candidates that a known argument cannot convert to. */
+function excludeIncompatible(
+  candidates: readonly SymbolDefinition[],
+  argTypes: readonly string[],
+  rankFn: ConversionRankFn,
+  argTypeClasses?: readonly ParameterTypeClass[],
+): readonly SymbolDefinition[] {
+  const applicable = candidates.filter((d) => {
+    const params = rankedParameterTypes(d, rankFn);
+    if (params === undefined) return true;
+    return argTypes.every((argType, index) => {
+      const paramType = parameterTypeAt(params, index);
+      if (paramType === undefined) return false;
+      if (argType === '') return true;
+      const rank = rankFn(
+        argType,
+        paramType,
+        argTypeClasses?.[index],
+        parameterTypeClassAt(d.parameterTypeClasses, index),
+      );
+      return rank === undefined || Number.isFinite(rank);
+    });
+  });
+  return applicable.length > 0 ? applicable : candidates;
+}
+
 function hasConversionOnlyArgType(
   argTypes: readonly string[],
   prefixes: readonly string[] | undefined,
@@ -325,6 +406,10 @@ function isPointerShape(typeClass: ParameterTypeClass): boolean {
  *
  * Candidates with at least one `Infinity`-ranked slot (incompatible
  * type) are excluded before pairwise comparison begins.
+ *
+ * A slot ranked `undefined` is a non-identity conversion of unknown rank
+ * and viability. Its candidate is kept but cannot dominate, and another
+ * candidate dominates it only with an exact (rank 0) match in that slot.
  */
 function rankByConversion(
   candidates: readonly SymbolDefinition[],
@@ -333,11 +418,12 @@ function rankByConversion(
   argTypeClasses?: readonly ParameterTypeClass[],
 ): readonly SymbolDefinition[] {
   // Step 1: compute per-slot ranks and exclude non-viable candidates.
-  const viable: Array<{ def: SymbolDefinition; ranks: number[] }> = [];
+  const viable: Array<{ def: SymbolDefinition; ranks: Array<number | undefined> }> = [];
+  let anyUnranked = false;
   for (const d of candidates) {
-    const params = d.parameterTypes;
+    const params = rankedParameterTypes(d, rankFn);
     if (params === undefined) continue;
-    const ranks: number[] = [];
+    const ranks: Array<number | undefined> = [];
     let ok = true;
     for (let i = 0; i < argTypes.length; i++) {
       const paramType = parameterTypeAt(params, i);
@@ -355,6 +441,11 @@ function rankByConversion(
         argTypeClasses?.[i],
         parameterTypeClassAt(d.parameterTypeClasses, i),
       );
+      if (r === undefined) {
+        anyUnranked = true;
+        ranks.push(undefined);
+        continue;
+      }
       if (!isFinite(r)) {
         ok = false;
         break;
@@ -368,22 +459,65 @@ function rankByConversion(
 
   // Step 2: pairwise dominance — remove candidates dominated by any other.
   const dominated = new Set<number>();
-  for (let i = 0; i < viable.length; i++) {
+  if (anyUnranked) {
+    for (let i = 0; i < viable.length; i++) {
+      for (let j = 0; j < viable.length; j++) {
+        if (i !== j && dominatesWithUnranked(viable[i].ranks, viable[j].ranks)) dominated.add(j);
+      }
+    }
+    return viable.filter((_, idx) => !dominated.has(idx)).map((v) => v.def);
+  }
+  const ranked = viable as Array<{ def: SymbolDefinition; ranks: number[] }>;
+  for (let i = 0; i < ranked.length; i++) {
     if (dominated.has(i)) continue;
-    for (let j = i + 1; j < viable.length; j++) {
+    for (let j = i + 1; j < ranked.length; j++) {
       if (dominated.has(j)) continue;
-      const cmp = pairwiseCompare(viable[i].ranks, viable[j].ranks);
+      const cmp = pairwiseCompare(ranked[i].ranks, ranked[j].ranks);
       if (cmp < 0)
         dominated.add(j); // i dominates j
       else if (cmp > 0) dominated.add(i); // j dominates i
     }
   }
-  return viable.filter((_, idx) => !dominated.has(idx)).map((v) => v.def);
+  return ranked.filter((_, idx) => !dominated.has(idx)).map((v) => v.def);
+}
+
+/** `a` dominates `b` when every slot of `a` is ranked, no slot is worse, and
+ * one is better. An unranked slot of `b` is a non-identity conversion, so only
+ * an exact match in `a` is known to be at least as good there. */
+function dominatesWithUnranked(
+  a: readonly (number | undefined)[],
+  b: readonly (number | undefined)[],
+): boolean {
+  let better = false;
+  const len = Math.min(a.length, b.length);
+  for (let i = 0; i < len; i++) {
+    const ai = a[i];
+    const bi = b[i];
+    if (ai === undefined) return false;
+    if (bi === undefined) {
+      if (ai !== 0) return false;
+      better = true;
+    } else if (ai > bi) return false;
+    else if (ai < bi) better = true;
+  }
+  return better;
+}
+
+function rankedParameterTypes(
+  def: SymbolDefinition,
+  rankFn: ConversionRankFn,
+): readonly string[] | undefined {
+  if (rankFn.ranksDeclaredParameterTypes === true) {
+    return def.declaredParameterTypes ?? def.parameterTypes;
+  }
+  return def.parameterTypes;
 }
 
 function parameterTypeAt(params: readonly string[], argIndex: number): string | undefined {
   if (argIndex < params.length) return params[argIndex];
-  return params[params.length - 1] === '...' ? '...' : undefined;
+  // A trailing variadic marker (`...`, C# `params`) covers every extra argument.
+  const last = params.at(-1);
+  return last === '...' || last === 'params' ? last : undefined;
 }
 
 function parameterTypeClassAt(
