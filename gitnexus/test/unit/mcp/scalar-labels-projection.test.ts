@@ -87,7 +87,7 @@ describe('LadybugDB scalar labels(node) projections', () => {
 
   it('context returns non-empty kind for incoming and outgoing references', async () => {
     lbugMocks.executeParameterized.mockImplementation(async (_db: string, query: string) => {
-      if (query.includes('WHERE n.id = $uid')) {
+      if (query.includes('MATCH (n {id: $uid})')) {
         return [
           {
             id: 'Function:src/target.ts:targetFn:0',
@@ -136,7 +136,7 @@ describe('LadybugDB scalar labels(node) projections', () => {
 
   it('impact returns non-empty type for impacted nodes and process entry points', async () => {
     lbugMocks.executeParameterized.mockImplementation(async (_db: string, query: string) => {
-      if (query.includes('WHERE n.id = $uid')) {
+      if (query.includes('MATCH (n {id: $uid})')) {
         return [
           {
             id: 'Function:src/target.ts:targetFn:0',
@@ -189,15 +189,17 @@ describe('LadybugDB scalar labels(node) projections', () => {
     });
 
     expect(result.byDepth[1][0].type).toBe('Method');
-    expect(result.affected_processes[0].entryPoint.type).toBe('Method');
+    expect(result.affected_processes[0].type).toBe('Method');
   });
 
   it('queryClusterDetail and queryProcessDetail return real node labels', async () => {
     lbugMocks.executeParameterized.mockImplementation(async (_db: string, query: string) => {
       if (query.includes('MATCH (c:Community)')) {
-        return [{ id: 'comm:1', label: 'Auth', heuristicLabel: 'Auth', cohesion: 0.9, symbolCount: 5 }];
+        return [
+          { id: 'comm:1', label: 'Auth', heuristicLabel: 'Auth', cohesion: 0.9, symbolCount: 5 },
+        ];
       }
-      if (query.includes("MEMBER_OF")) {
+      if (query.includes('MEMBER_OF')) {
         return [
           {
             name: 'AuthService',
