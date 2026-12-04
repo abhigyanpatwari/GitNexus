@@ -30,6 +30,9 @@ tester.run('no-inline-confidence', rule, {
     'tryEmitEdge(a, b, c, d, e, f, g, EdgeConfidence.resolvedReference)',
     'tryEmitEdge(a, b, c, d, e, f, g)',
     'otherFn(a, b, c, d, e, f, g, 0.85)',
+    'addRelationship(graph, type, source, target, reason, EdgeConfidence.x)',
+    'addRelationship(graph, type, source, target, reason)',
+    'graph.addRelationship(edge, 0.85)',
   ],
   invalid: [
     { code: 'const edge = { confidence: 0.85 };', errors: [error] },
@@ -69,6 +72,11 @@ tester.run('no-inline-confidence', rule, {
       errors: [error, error],
     },
     { code: 'emitInterfaceDispatchFor(a, b, c, d, 0.85, e)', errors: [error] },
+    { code: 'addRelationship(graph, type, source, target, reason, 0.9)', errors: [error] },
+    {
+      code: 'addRelationship(graph, type, source, target, reason, p ? 0.8 : 0.9)',
+      errors: [error, error],
+    },
   ],
 });
 
@@ -87,4 +95,17 @@ it('reports each inline confidence once with the ingestion ESLint config', async
     .filter(({ ruleId }) => ruleId === 'gitnexus/no-inline-confidence')
     .map(({ line }) => line);
   assert.deepEqual(lines, [1, 2, 3, 4]);
+});
+
+it('applies to the language providers, reference emission and DI', async () => {
+  const eslint = new ESLint({ cwd: fileURLToPath(new URL('..', import.meta.url)) });
+  for (const filePath of [
+    'gitnexus/src/core/ingestion/languages/vue/scope-resolver.ts',
+    'gitnexus/src/core/ingestion/emit-references.ts',
+    'gitnexus/src/core/ingestion/pipeline-phases/di.ts',
+  ]) {
+    const [result] = await eslint.lintText('const edge = { confidence: 0.85 };', { filePath });
+    const ruleIds = result.messages.map(({ ruleId }) => ruleId);
+    assert.ok(ruleIds.includes('gitnexus/no-inline-confidence'), filePath);
+  }
 });

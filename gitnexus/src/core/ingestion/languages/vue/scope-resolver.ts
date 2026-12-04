@@ -52,7 +52,7 @@
  */
 
 import type { ParsedFile } from 'gitnexus-shared';
-import { SupportedLanguages, getLanguageFromFilename } from 'gitnexus-shared';
+import { EdgeConfidence, SupportedLanguages, getLanguageFromFilename } from 'gitnexus-shared';
 import { generateId } from '../../../../lib/utils.js';
 import { typescriptScopeResolver } from '../typescript/scope-resolver.js';
 import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
@@ -285,7 +285,7 @@ const vueScopeResolver: ScopeResolver = {
           sourceId: fileId,
           targetId: targetFileId,
           type: 'CALLS',
-          confidence: 0.9,
+          confidence: EdgeConfidence.namedComponentUse,
           reason: 'vue-template-component',
         });
       }
@@ -299,7 +299,7 @@ const vueScopeResolver: ScopeResolver = {
           sourceId: fileId,
           targetId: handlerNodeId,
           type: 'CALLS',
-          confidence: 0.9,
+          confidence: EdgeConfidence.templateEventHandler,
           reason: 'vue-template-callback',
         });
       }
@@ -319,7 +319,7 @@ const vueScopeResolver: ScopeResolver = {
           sourceId: handlerNodeId,
           targetId: targetFileId,
           type: 'BINDS_EVENT_HANDLER',
-          confidence: 0.9,
+          confidence: EdgeConfidence.componentEventBinding,
           reason: `vue-event: @${eventName}`,
         });
       }
@@ -331,7 +331,7 @@ const vueScopeResolver: ScopeResolver = {
           sourceId: fileId,
           targetId: fileId,
           type: 'EMITS_EVENT',
-          confidence: 0.9,
+          confidence: EdgeConfidence.emittedEvent,
           reason: `vue-emit: ${eventName}`,
         });
       }
@@ -345,7 +345,7 @@ const vueScopeResolver: ScopeResolver = {
           sourceId: fileId,
           targetId: varNodeId,
           type: 'ACCESSES',
-          confidence: 0.8,
+          confidence: EdgeConfidence.templateAttributeBinding,
           reason: 'vue-template-attribute',
         });
       }

@@ -27,6 +27,7 @@ const positionalConfidence = new Map([
   ['tryEmitEdge', 7],
   ['tryEmitEdgeWithExplicitTargetId', 7],
   ['emitInterfaceDispatchFor', 4],
+  ['addRelationship', 5],
 ]);
 
 function confidenceValueKeys(node, visitorKeys, trackCallback) {

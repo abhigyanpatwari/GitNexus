@@ -1,5 +1,5 @@
 import type { ParsedFile, ScopeId } from 'gitnexus-shared';
-import { SupportedLanguages } from 'gitnexus-shared';
+import { EdgeConfidence, SupportedLanguages } from 'gitnexus-shared';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
 import { rubyProvider } from '../ruby.js';
@@ -115,7 +115,7 @@ function emitRubyMixinEdges(
         sourceId: classGraphId,
         targetId: mixinGraphId,
         type: 'IMPLEMENTS',
-        confidence: 0.85,
+        confidence: EdgeConfidence.resolvedInheritance,
         reason: kind!,
       });
     }
@@ -157,7 +157,7 @@ function emitRubyMixinEdges(
         sourceId: classGraphId,
         targetId: propId,
         type: 'HAS_PROPERTY',
-        confidence: 0.9,
+        confidence: EdgeConfidence.macroDeclaredProperty,
         reason: 'attr',
       });
     }

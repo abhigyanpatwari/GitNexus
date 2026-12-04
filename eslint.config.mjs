@@ -164,16 +164,19 @@ export default [
     },
   },
 
-  // Fixed confidence scores in resolution and its ingestion edge producers
-  // come from the shared EdgeConfidence map.
+  // Fixed confidence scores in resolution, the language providers and the
+  // ingestion edge producers listed here come from the shared EdgeConfidence map.
   {
     files: [
       'gitnexus/src/core/ingestion/scope-resolution/**',
+      'gitnexus/src/core/ingestion/languages/**',
       'gitnexus/src/core/ingestion/markdown-processor.ts',
       'gitnexus/src/core/ingestion/mro-processor.ts',
       'gitnexus/src/core/ingestion/workers/parse-worker.ts',
       'gitnexus/src/core/ingestion/call-processor.ts',
       'gitnexus/src/core/ingestion/structure-processor.ts',
+      'gitnexus/src/core/ingestion/emit-references.ts',
+      'gitnexus/src/core/ingestion/pipeline-phases/di.ts',
     ],
     plugins: {
       gitnexus: gitnexusLocalPlugin,
