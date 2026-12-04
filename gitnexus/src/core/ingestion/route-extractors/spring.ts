@@ -316,9 +316,10 @@ export function extractSpringRoutes(
     // class-level array-form @RequestMapping. The class prefix is one of several
     // values that cannot be resolved to a single string here, so emitting the
     // route would drop the prefix and yield a wrong unprefixed Route (a false
-    // signal, worse than a missing one). Skipping keeps ingestion a strict subset
-    // of the group scan — safe under routeCoverage:'partial'. Full class-array
-    // cross-product support is tracked in #2280.
+    // signal, worse than a missing one). Skipping keeps ingestion a subset of
+    // the group scan, with one exception (top-level records, see the group
+    // `routeCoverage` note) — safe under routeCoverage:'partial'. Full
+    // class-array cross-product support is tracked in #2280.
     if (enclosingClass && classesWithArrayPrefix.has(enclosingClass.id)) {
       continue;
     }

@@ -551,10 +551,11 @@ interface RouteAnnotationScan {
    * inside `scanRouteAnnotations`, which has no access to it, so `scan()`
    * suppresses every Spring-mapping route under such a type, and every
    * `@RequestLine` route of such an interface, instead of emitting it with the
-   * prefix silently dropped (a wrong path, not a missing one). Ingestion's `extractSpringRoutes` suppresses every class here
-   * too — R4 parity — and more: it also drops a mixed array's literal arm and
-   * any array that spells several prefixes, because it has no cross-product. It
-   * never emits interface routes directly. `collectSpringTypes` still checks
+   * prefix silently dropped (a wrong path, not a missing one). Ingestion's
+   * `extractSpringRoutes` suppresses every class here too — R4 parity — and
+   * more: it also drops a mixed array's literal arm and any array that spells
+   * several prefixes, because it has no cross-product. It never emits interface
+   * routes directly. `collectSpringTypes` still checks
    * classes only, so an interface's unknown prefix is not yet seen by the
    * inheritance view. An array-form `@RequestMapping` lands here only when none
    * of its elements is a literal: a mixed array keeps its literal elements in
