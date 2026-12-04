@@ -51,8 +51,9 @@ Impact defaults to 30 symbols per depth when pagination is omitted. Use `--limit
 analysis, then debounces scanner-admitted working-tree changes for 300 ms by
 default and applies serialized incremental refreshes. Events arriving during a
 refresh remain queued, and retryable failures retain the same batch with bounded
-backoff. Invalid `.gitnexusrc` or ignore-file reloads pause ordinary refreshes
-until the control file is fixed. Stop the watcher with Ctrl+C.
+backoff. Changes to root or nested `.gitignore` files refresh watch coverage
+unless Git ignore handling is disabled. Invalid `.gitnexusrc` or root ignore-file
+reloads pause ordinary refreshes until the control file is fixed. Stop the watcher with Ctrl+C.
 
 Watch mode accepts `--debounce`, `--workers`, `--worker-timeout`,
 `--max-file-size`, `--max-processes`, `--max-process-branching`,
@@ -72,7 +73,9 @@ restart is required.
 
 ## Authenticated eval-server binding
 
-`gitnexus eval-server` binds to `127.0.0.1` by default. Loopback bindings do not require authentication. Any non-loopback bind, including `0.0.0.0`, a LAN address, or a hostname that resolves to a LAN IPv4 address, requires `GITNEXUS_AUTH_TOKEN`. Every endpoint then requires an exact `Authorization: Bearer <token>` header.
+`gitnexus eval-server` binds to `127.0.0.1` by default. On loopback, `/health` and the tool endpoints can be used without a token when none is configured. Any non-loopback bind, including `0.0.0.0`, a LAN address, or a hostname that resolves to a LAN IPv4 address, requires `GITNEXUS_AUTH_TOKEN`. Once a token is configured, requests must send `Authorization: Bearer <token>`, even on loopback.
+
+`POST /reindex` always requires a token, even on loopback, and must be enabled with `GITNEXUS_MCP_ENABLE_REFRESH=1`. Use a non-browser client: the endpoint rejects requests carrying an `Origin` header.
 
 ```bash
 GITNEXUS_AUTH_TOKEN='replace-me' gitnexus eval-server --host 0.0.0.0
