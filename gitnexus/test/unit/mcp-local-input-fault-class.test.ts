@@ -154,6 +154,9 @@ describe('read_file path errors', () => {
     ['realpath', 'ELOOP'],
     ['realpath', 'EINVAL'],
     ['readFile', 'EISDIR'],
+    // A symlink swapped for a loop, or a name the read rejects, after resolving.
+    ['readFile', 'ELOOP'],
+    ['readFile', 'ENAMETOOLONG'],
   ] as const)('%s failing with %s is a client fault', async (method, code) => {
     const original = fs[method] as (...args: unknown[]) => Promise<unknown>;
     const spy = vi

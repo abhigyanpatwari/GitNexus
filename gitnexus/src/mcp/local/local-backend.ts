@@ -70,7 +70,7 @@ import {
 import { queryConvexDispatchMetadata } from './convex-metadata.js';
 import { isValidQueryParams } from '../../core/lbug/query-params.js';
 import { missingCypherParameters } from './cypher-parameters.js';
-import { missingUnderLiveRoot } from './path-fault.js';
+import { markResolvedReadFault, missingUnderLiveRoot } from './path-fault.js';
 import { toDisplayLine } from './line-display.js';
 import { shapeQueryProcessAttaches } from './query-process-attaches.js';
 import { LBUG_ID_PROBE_BATCH_SIZE, LBUG_QUERY_BATCH_SIZE } from '../../core/lbug/query-batch.js';
@@ -11054,9 +11054,9 @@ export class LocalBackend {
       raw = await fs.readFile(realFull, 'utf-8');
     } catch (err) {
       // A directory, or a file removed since it resolved, is the caller's while
-      // the checkout is still a directory; a checkout that is gone, I/O and
-      // permissions are not.
-      throw (await missingUnderLiveRoot(err, realRoot)) ? markFault(err, 'client') : err;
+      // the checkout is still a directory; other path codes are classed as when
+      // resolving. A checkout that is gone, I/O and permissions are the server's.
+      throw await markResolvedReadFault(err, realRoot);
     }
     const lines = raw.split('\n');
     if (startLine !== undefined) {
