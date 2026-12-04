@@ -37,29 +37,34 @@ function addLineHits(file, { statementMap, s }) {
   }
 }
 
-function addBranchHits(file, baseline, evidence, fileName) {
-  const javaOutcomes = branchOutcomes(evidence);
+// Validate each Vitest outcome once, then credit it when any report hit it.
+// Crediting changes the LCOV state, so a per-report pass would reject the next report.
+function addBranchHits(file, baseline, reports, fileName) {
+  const credited = reports.map(branchOutcomes);
   for (const [key, outcome] of branchOutcomes(baseline)) {
     if (!outcome || !file.branches.has(outcome.id)) continue;
     if (file.branches.get(outcome.id) !== outcome.hit) {
       throw new Error(`Disagreeing Vitest coverage counters for ${fileName}`);
     }
-    if (javaOutcomes.get(key)?.hit) file.branches.set(outcome.id, true);
+    if (credited.some((outcomes) => outcomes.get(key)?.hit)) file.branches.set(outcome.id, true);
   }
 }
 
-function supplementJavaCoverage(files, vitestPath, javaPath) {
+function supplementConformanceCoverage(files, vitestPath, evidencePaths) {
   const vitest = JSON.parse(readFileSync(vitestPath, 'utf8'));
-  const java = JSON.parse(readFileSync(javaPath, 'utf8'));
-  for (const [source, evidence] of Object.entries(java)) {
+  const evidence = evidencePaths.map((evidencePath) =>
+    JSON.parse(readFileSync(evidencePath, 'utf8')),
+  );
+  for (const source of new Set(evidence.flatMap(Object.keys))) {
     const name = `gitnexus/${source}`;
     const file = files.get(name);
     if (!file) continue;
     const baseline = vitest[path.resolve(name)];
     if (!baseline || !file.seen) throw new Error(`Missing Vitest coverage for ${name}`);
-    addLineHits(file, evidence);
-    addBranchHits(file, baseline, evidence, name);
+    const reports = evidence.map((report) => report[source]).filter(Boolean);
+    for (const report of reports) addLineHits(file, report);
+    addBranchHits(file, baseline, reports, name);
   }
 }
 
-module.exports = { supplementJavaCoverage };
+module.exports = { supplementConformanceCoverage };
