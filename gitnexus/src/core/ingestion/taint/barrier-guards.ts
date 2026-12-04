@@ -954,8 +954,9 @@ function argHasDeeperMemberRead(
 
 /**
  * Bindings that appear as bare identifiers in call `siteIndex` arg `argPos`
- * (`exec(data)` / `exec(data.host + data)`). Absent/`[]` when the harvest
- * only saw the binding as a member-read object (`exec(data.host)`).
+ * (`exec(data)` / `exec(data.host + data)`). Empty when the harvest only saw
+ * the binding as a member-read object (`exec(data.host)`), or when the
+ * provider does not populate {@link SiteRecord.argBare}.
  */
 export function bareBindingsAtArg(
   sites: readonly SiteRecord[],
@@ -981,8 +982,10 @@ export type SinkBarrierArgMatch =
  * Classify sink arg `argPos` of `siteIndex` for barrier matching on `bindingIdx`.
  *
  * - `plain` — no member reads (`exec(data)`).
- * - `property` — pure `b.prop` (not deeper, not mixed with bare `b`).
- * - `underKill` — mixed / multi-prop / deeper (`data.host + data`, `data.host.foo`).
+ * - `property` — pure `b.prop` (not deeper, not mixed with bare `b`), only when
+ *   the call site tracks {@link SiteRecord.argBare}.
+ * - `underKill` — mixed / multi-prop / deeper, or member-read without argBare
+ *   metadata (non-TS providers).
  */
 export function sinkBarrierArgMatch(
   sites: readonly SiteRecord[],
@@ -994,6 +997,10 @@ export function sinkBarrierArgMatch(
   if (props.length === 0) return { kind: 'plain' };
   if (props.length > 1) return { kind: 'underKill' };
   if (argHasDeeperMemberRead(sites, siteIndex, argPos)) return { kind: 'underKill' };
+  const site = sites[siteIndex];
+  // Providers that omit argBare cannot prove the arg is a pure property use
+  // (`data.host + data` looks like a lone `host` member-read without bare meta).
+  if (site?.argBare === undefined) return { kind: 'underKill' };
   if (bareBindingsAtArg(sites, siteIndex, argPos).includes(bindingIdx)) return { kind: 'underKill' };
   return { kind: 'property', property: props[0] };
 }

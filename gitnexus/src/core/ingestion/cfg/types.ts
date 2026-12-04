@@ -111,9 +111,10 @@ export interface SiteRecord {
   /**
    * Bindings that appear as bare identifiers in each argument position
    * (`exec(data)` / `exec(data.host + data)`), as opposed to only as the
-   * object of a member-read (`exec(data.host)`). Trailing empties trimmed;
-   * omit-when-absent. Lets barrier guards restore property-path precision
-   * without re-suppressing mixed whole-object uses (#4399).
+   * object of a member-read (`exec(data.host)`). Trailing empties trimmed.
+   * Present (even as `[]`) when the harvester tracks bare-vs-member uses
+   * (TypeScript); absent when the provider does not — barrier matching must
+   * then under-kill property-path suppression (#4399 / #4424).
    */
   readonly argBare?: ReadonlyArray<readonly number[]>;
   /**

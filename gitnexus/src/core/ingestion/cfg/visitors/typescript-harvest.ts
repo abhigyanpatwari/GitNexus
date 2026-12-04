@@ -1189,7 +1189,9 @@ class FactAccumulator {
    * {@link SiteRecord.at}).
    */
   openCallSite(kind: 'call' | 'new', at?: readonly [number, number]): number {
-    const site: MutableSite = { kind };
+    // Always allocate argBare so its presence marks a provider that tracks
+    // bare-vs-member uses; empty means "no bare identifier in any arg" (#4424).
+    const site: MutableSite = { kind, argBare: [] };
     const parent = this.innermostArgPosition();
     if (parent) site.parent = parent;
     if (at) site.at = [at[0], at[1]];
@@ -1661,7 +1663,11 @@ export function resolveTsFunctionName(fnNode: SyntaxNode): string | undefined {
   return staticTsKeyName(fnNode.childForFieldName('name'));
 }
 
-/** Trim trailing empty arg positions; drop `args`/`argBare` when all-empty. */
+/**
+ * Trim trailing empty arg positions; drop `args` when all-empty.
+ * Keep `argBare` even when empty — absence means the provider did not track
+ * bare uses (non-TS harvesters); `[]` means tracked with no bare identifiers.
+ */
 const finalizeSite = (site: MutableSite): SiteRecord => {
   const args = site.args;
   if (args !== undefined) {
@@ -1674,8 +1680,8 @@ const finalizeSite = (site: MutableSite): SiteRecord => {
   if (bare !== undefined) {
     let end = bare.length;
     while (end > 0 && bare[end - 1].length === 0) end--;
-    if (end === 0) delete site.argBare;
-    else if (end < bare.length) site.argBare = bare.slice(0, end);
+    // Preserve empty `[]` as the "tracked, no bare uses" sentinel (#4424).
+    if (end < bare.length) site.argBare = bare.slice(0, end);
   }
   return site as SiteRecord;
 };

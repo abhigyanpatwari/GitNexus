@@ -22,11 +22,12 @@ import {
   isBarrierGuarded,
   resolveBarrierExclusions,
   resolveVisibleValidators,
+  sinkBarrierArgMatch,
   type BarrierValidator,
   type ProtoGuardRef,
   validatedLabelForCondition,
 } from '../../../src/core/ingestion/taint/barrier-guards.js';
-import type { FunctionCfg } from '../../../src/core/ingestion/cfg/types.js';
+import type { FunctionCfg, SiteRecord } from '../../../src/core/ingestion/cfg/types.js';
 import { isEmitSafeCfg } from '../../../src/core/ingestion/cfg/emit.js';
 import { resolveTsTarget } from '../../../src/core/ingestion/languages/typescript/import-target.js';
 import type { ParsedImport } from 'gitnexus-shared';
@@ -636,6 +637,23 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     `);
     expect(flows.findings).toHaveLength(0);
     expect(flows.kills.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('under-kills property matching when the call site omits argBare (#4424)', () => {
+    // Non-TS providers leave argBare absent; a lone member-read must not look
+    // like a pure property use (mixed `data.host + data` would otherwise suppress).
+    const member: SiteRecord = {
+      kind: 'member-read',
+      object: 0,
+      property: 'host',
+      parent: [0, 0],
+    };
+    const callNoBare: SiteRecord = { kind: 'call', callee: 'exec', args: [[0]] };
+    expect(sinkBarrierArgMatch([callNoBare, member], 0, 0, 0).kind).toBe('underKill');
+    // Presence of argBare (even empty) restores property precision.
+    expect(
+      sinkBarrierArgMatch([{ ...callNoBare, argBare: [] }, member], 0, 0, 0),
+    ).toEqual({ kind: 'property', property: 'host' });
   });
 
   it('does not suppress a deeper read past a property-validated local (#4399)', () => {
