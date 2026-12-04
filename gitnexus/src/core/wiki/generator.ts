@@ -1685,9 +1685,9 @@ export class WikiGenerator {
       name
         .normalize('NFC')
         .toLowerCase()
-        .replace(/[^\p{L}\p{N}]+/gu, '-')
-        .replace(/^-+/, '')
-        .replace(/-+$/, ''),
+        .split(/[^\p{L}\p{N}]/gu)
+        .filter(Boolean)
+        .join('-'),
     )
       .slice(0, MAX_SLUG_LENGTH)
       .join('');
