@@ -70,6 +70,8 @@ test('distinguishes value vs pointer receiver method sets and shadowed embedded 
       'type ShadowChild struct{ Base }',
       'func (s ShadowChild) Run(extra int) {}',
       '',
+      'type WrapImpl struct{ Runner }',
+      '',
     ].join('\n'),
   });
   t.after(() => rmSync(dir, { recursive: true, force: true }));
@@ -95,7 +97,23 @@ test('distinguishes value vs pointer receiver method sets and shadowed embedded 
   assert.ok(goodChildEdge);
   assert.equal(goodChildEdge.implementsValue, true);
 
+  const wrapEdge = implMap.get('types.go#19:5->types.go#3:5');
+  assert.ok(wrapEdge);
+  assert.equal(wrapEdge.implementsValue, true);
+  assert.equal(wrapEdge.implementsPointer, true);
+
   assert.equal(implMap.has('types.go#16:5->types.go#3:5'), false);
+
+  const runnerMethod = report.declarations.find(
+    (d) => d.kind === 'Method' && d.ownerName === 'Runner' && d.name === 'Run',
+  );
+  assert.ok(runnerMethod);
+  const runnerImplStructs = new Set(
+    report.methodImpls.filter((m) => m.to === runnerMethod.id).map((m) => m.structId),
+  );
+  assert.equal(runnerImplStructs.has('types.go#11:5'), true);
+  assert.equal(runnerImplStructs.has('types.go#14:5'), true);
+  assert.equal(runnerImplStructs.has('types.go#19:5'), true);
 });
 
 test('enforces module isolation without go.work and resolves cross-module imports with go.work', (t) => {

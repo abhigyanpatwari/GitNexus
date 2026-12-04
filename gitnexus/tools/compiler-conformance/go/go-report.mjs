@@ -1,5 +1,6 @@
 import { execFileSync, spawnSync } from 'node:child_process';
-import { existsSync, mkdirSync, statSync } from 'node:fs';
+import { createHash } from 'node:crypto';
+import { existsSync, mkdirSync, readFileSync } from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { fileURLToPath } from 'node:url';
@@ -41,11 +42,16 @@ export function ensureGoOracleBinary() {
   }
 
   const versionTag = (probe.stdout || 'unknown').trim().replace(/[^a-zA-Z0-9._-]+/g, '_');
-  const srcMtime = Math.trunc(statSync(ORACLE_MAIN).mtimeMs);
+  const srcHash = createHash('sha256')
+    .update(readFileSync(ORACLE_MAIN))
+    .update('\0')
+    .update(readFileSync(path.join(ORACLE_DIR, 'go.mod')))
+    .digest('hex')
+    .slice(0, 16);
   const ext = process.platform === 'win32' ? '.exe' : '';
   const cacheDir = path.join(os.tmpdir(), 'gitnexus-go-conformance');
   mkdirSync(cacheDir, { recursive: true });
-  const binPath = path.join(cacheDir, `go-oracle-${versionTag}-${srcMtime}${ext}`);
+  const binPath = path.join(cacheDir, `go-oracle-${versionTag}-${srcHash}${ext}`);
 
   if (!existsSync(binPath)) {
     execFileSync(goBin, ['build', '-o', binPath, '.'], {

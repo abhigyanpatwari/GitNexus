@@ -1307,7 +1307,7 @@ type reportBuilder struct {
 	edgeSeen       map[string]bool
 	importSeen     map[string]bool
 	accessSeen     map[string]bool
-	heritageSeen   map[string]bool
+	heritageIdx    map[string]int
 	methodImplSeen map[string]bool
 }
 
@@ -1317,7 +1317,7 @@ func newReportBuilder(w *workspace) *reportBuilder {
 		edgeSeen:       map[string]bool{},
 		importSeen:     map[string]bool{},
 		accessSeen:     map[string]bool{},
-		heritageSeen:   map[string]bool{},
+		heritageIdx:    map[string]int{},
 		methodImplSeen: map[string]bool{},
 	}
 }
@@ -1351,15 +1351,17 @@ func (rb *reportBuilder) addAccess(a AccessEdge) {
 
 func (rb *reportBuilder) addHeritage(h HeritageEdge) {
 	k := h.From + "|" + h.To + "|" + h.Kind
-	if rb.heritageSeen[k] {
+	if idx, exists := rb.heritageIdx[k]; exists {
+		rb.heritage[idx].ImplementsValue = rb.heritage[idx].ImplementsValue || h.ImplementsValue
+		rb.heritage[idx].ImplementsPointer = rb.heritage[idx].ImplementsPointer || h.ImplementsPointer
 		return
 	}
-	rb.heritageSeen[k] = true
+	rb.heritageIdx[k] = len(rb.heritage)
 	rb.heritage = append(rb.heritage, h)
 }
 
 func (rb *reportBuilder) addMethodImpl(m MethodImplEdge) {
-	k := m.From + "->" + m.To
+	k := m.StructID + "|" + m.Interface + "|" + m.From + "->" + m.To
 	if rb.methodImplSeen[k] {
 		return
 	}
@@ -1755,6 +1757,19 @@ func lessTriple(a1, a2, a3, b1, b2, b3 string) bool {
 	return a3 < b3
 }
 
+func lessMethodImpl(a, b MethodImplEdge) bool {
+	if a.From != b.From {
+		return a.From < b.From
+	}
+	if a.To != b.To {
+		return a.To < b.To
+	}
+	if a.StructID != b.StructID {
+		return a.StructID < b.StructID
+	}
+	return a.Interface < b.Interface
+}
+
 func (rb *reportBuilder) sortAll() {
 	sort.Slice(rb.w.diagnostics, func(i, j int) bool {
 		return lessDiagnostic(rb.w.diagnostics[i], rb.w.diagnostics[j])
@@ -1773,7 +1788,7 @@ func (rb *reportBuilder) sortAll() {
 		)
 	})
 	sort.Slice(rb.methodImpls, func(i, j int) bool {
-		return lessPair(rb.methodImpls[i].From, rb.methodImpls[i].To, rb.methodImpls[j].From, rb.methodImpls[j].To)
+		return lessMethodImpl(rb.methodImpls[i], rb.methodImpls[j])
 	})
 	sort.Slice(rb.imports, func(i, j int) bool {
 		return lessPair(rb.imports[i].From, rb.imports[i].To, rb.imports[j].From, rb.imports[j].To)
