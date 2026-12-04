@@ -124,6 +124,7 @@ class User {
     var address: Address = Address()
     var first: Address = Address()
     func save() {}
+    func append(_ other: User) {}
 }
 
 class Service {
@@ -392,6 +393,15 @@ func localIndexElement() {
 func fieldRangeIndexElement(holder: Holder) {
     holder.users[0..<2].first?.save()
 }
+
+func fieldArrayMethod(holder: Holder) {
+    holder.users.append(User())
+}
+
+func localArrayMethod() {
+    var users: [User] = []
+    users.append(User())
+}
 `,
     },
     rows: [
@@ -553,6 +563,22 @@ func fieldRangeIndexElement(holder: Holder) {
         member: 'save',
         targets: [],
         drops: ['main.swift:82'],
+      },
+      {
+        // `append` on an array-typed field or local is `Array.append`, never the
+        // `append` of the element class `User`.
+        language: 'swift',
+        source: 'fieldArrayMethod',
+        member: 'append',
+        targets: [],
+        drops: ['main.swift:86'],
+      },
+      {
+        language: 'swift',
+        source: 'localArrayMethod',
+        member: 'append',
+        targets: [],
+        drops: [],
       },
     ],
   },

@@ -1,5 +1,6 @@
 import { describe, expect, it } from 'vitest';
 import { emitSwiftScopeCaptures } from '../../src/core/ingestion/languages/swift/captures.js';
+import { interpretSwiftTypeBinding } from '../../src/core/ingestion/languages/swift/interpret.js';
 
 describe('Swift additive call captures', () => {
   it('captures each free call and its own arity in an additive expression', () => {
@@ -85,5 +86,30 @@ describe('Swift array property bindings', () => {
     ['var users: [String: User] = [:]', undefined],
   ])('%s binds %s', (declaration, type) => {
     expect(typeOf(declaration)).toBe(type);
+  });
+});
+
+describe('Swift array property type names', () => {
+  // `users.append(u)` is `Array.append`: an array-typed property keeps its array
+  // type, so only the index step reads the element and no `User` member matches.
+  const rawTypeOf = (declaration: string) => {
+    const capture = emitSwiftScopeCaptures(
+      `class Holder {\n    ${declaration}\n}`,
+      'fields.swift',
+    ).find(
+      (match) =>
+        match['@type-binding.annotation'] !== undefined &&
+        match['@type-binding.name']?.text === 'users',
+    );
+    return capture && interpretSwiftTypeBinding(capture)?.rawTypeName;
+  };
+
+  it.each([
+    ['var users: [User] = []', '[User]'],
+    ['var users: [User]?', '[User]'],
+    ['var users: User', 'User'],
+    ['var users: User?', 'User'],
+  ])('%s is named %s', (declaration, rawTypeName) => {
+    expect(rawTypeOf(declaration)).toBe(rawTypeName);
   });
 });
