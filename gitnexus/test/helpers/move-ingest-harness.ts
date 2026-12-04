@@ -9,6 +9,7 @@ import type { MoveFlowClient } from '../../src/core/move/mcp-client.js';
 import { createKnowledgeGraph } from '../../src/core/graph/graph.js';
 import type { KnowledgeGraph } from '../../src/core/graph/types.js';
 import type { PhaseResult } from '../../src/core/ingestion/pipeline-phases/types.js';
+import type { PipelineProgress } from 'gitnexus-shared';
 
 export interface MoveFlowClientCallCounts {
   facts: number;
@@ -65,13 +66,13 @@ export function makeMoveFlowClientStub(
   };
   return {
     counts,
-    facts: (pkg) => {
+    facts: (pkg, opts) => {
       counts.facts += 1;
-      return impl.facts(pkg);
+      return impl.facts(pkg, opts);
     },
-    callGraph: (pkg) => {
+    callGraph: (pkg, opts) => {
       counts.callGraph += 1;
-      return impl.callGraph(pkg);
+      return impl.callGraph(pkg, opts);
     },
     functionUsage: (pkg, fn) => {
       counts.functionUsage += 1;
@@ -94,14 +95,16 @@ export async function runMoveIngestPhase(
   client: MoveFlowClient | null,
   repoPath: string,
   filePaths: readonly string[],
+  onProgress: (progress: PipelineProgress) => void = () => {},
 ): Promise<MoveIngestOutput> {
-  return (await runMoveIngestPhaseWithGraph(client, repoPath, filePaths)).output;
+  return (await runMoveIngestPhaseWithGraph(client, repoPath, filePaths, onProgress)).output;
 }
 
 export async function runMoveIngestPhaseWithGraph(
   client: MoveFlowClient | null,
   repoPath: string,
   filePaths: readonly string[],
+  onProgress: (progress: PipelineProgress) => void = () => {},
 ): Promise<{ output: MoveIngestOutput; graph: KnowledgeGraph }> {
   const deps = new Map<string, PhaseResult<unknown>>([
     [
@@ -123,7 +126,7 @@ export async function runMoveIngestPhaseWithGraph(
     {
       repoPath,
       graph,
-      onProgress: () => {},
+      onProgress,
       pipelineStart: Date.now(),
     },
     deps,
