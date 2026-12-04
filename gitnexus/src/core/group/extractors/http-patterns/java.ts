@@ -549,9 +549,9 @@ interface RouteAnnotationScan {
    * interface, `@FeignClient(path)` — is a constant reference or concat rather
    * than a literal. Folding a TYPE-level prefix would need the repo constant map
    * inside `scanRouteAnnotations`, which has no access to it, so `scan()`
-   * suppresses every Spring-mapping and `@RequestLine` route under such a type
-   * instead of emitting it with the prefix silently dropped (a wrong path, not a
-   * missing one). Ingestion's `extractSpringRoutes` suppresses every class here
+   * suppresses every Spring-mapping route under such a type, and every
+   * `@RequestLine` route of such an interface, instead of emitting it with the
+   * prefix silently dropped (a wrong path, not a missing one). Ingestion's `extractSpringRoutes` suppresses every class here
    * too — R4 parity — and more: it also drops a mixed array's literal arm and
    * any array that spells several prefixes, because it has no cross-product. It
    * never emits interface routes directly. `collectSpringTypes` still checks
@@ -1093,7 +1093,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       // mapping under such a class or Feign interface is suppressed rather than
       // emitted at a wrong (unprefixed) path — ingestion suppresses the same
       // classes (see `typesWithUnfoldablePrefix`); the `@RequestLine` loop below
-      // applies the same check. Both enclosing types are checked: the Feign
+      // checks its interface. Both enclosing types are checked here: the Feign
       // branch below takes its prefix from the interface, the provider branch
       // from the class.
       const ownerInterface = findEnclosingInterface(route.methodNode);
@@ -1167,14 +1167,14 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     // a strong, framework-specific signal, so a structural interface check is
     // enough to keep false positives away. A `@FeignClient(path=...)` prefix is
     // still applied when present (rare, but harmless). A prefix that cannot be
-    // folded suppresses these consumers too, with the same owner check as the
-    // Spring mappings above.
+    // folded suppresses these consumers too. Only the interface is checked: its
+    // prefix is the one applied, and an enclosing class's `@RequestMapping` is
+    // not a prefix of a nested interface (the gate covers a nearest type other
+    // than the interface).
     for (const requestLine of requestLines) {
       const enclosingInterface = findEnclosingInterface(requestLine.methodNode);
       if (!enclosingInterface) continue;
       if (typesWithUnfoldablePrefix.has(enclosingInterface.id)) continue;
-      const owner = findEnclosingClass(requestLine.methodNode);
-      if (owner && typesWithUnfoldablePrefix.has(owner.id)) continue;
       if (
         !typeMappingWasRead(
           requestLine.methodNode,

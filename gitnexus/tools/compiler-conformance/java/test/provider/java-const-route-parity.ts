@@ -571,6 +571,26 @@ public interface BooksClient {
       [],
     );
   });
+
+  it('keeps a @RequestLine consumer of an interface nested in a constant-prefixed class', async () => {
+    // The outer class's `@RequestMapping` is not the nested interface's
+    // prefix: the client calls `GET /rl`, as `main` published. Only the
+    // interface whose prefix is applied may suppress it.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: `package com.example;
+import com.example.ApiPaths;
+@RestController
+@RequestMapping(ApiPaths.V1)
+public class Outer {
+  interface Cl {
+    @feign.RequestLine("GET /rl")
+    void rl();
+  }
+}`,
+    };
+    assert.deepEqual(await groupConsumers(files), ['GET /rl']);
+  });
 });
 
 const shapesController = (annotations: string): string => `package com.example;
