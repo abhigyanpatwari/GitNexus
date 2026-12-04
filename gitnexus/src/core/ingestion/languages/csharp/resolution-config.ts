@@ -42,6 +42,10 @@ export async function loadCsharpResolutionConfig(
     csharpConfigs: scan.configs,
     namespaces: csharpScanToEvidence(scan),
     razorViewComponents,
-    constructorProjects: await loadCsharpConstructorProjects(repoRoot, scan.configs),
+    constructorProjects: await loadCsharpConstructorProjects(
+      repoRoot,
+      scan.configs,
+      scan.truncated,
+    ),
   };
 }

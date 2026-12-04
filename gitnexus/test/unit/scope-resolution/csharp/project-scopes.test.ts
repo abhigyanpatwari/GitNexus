@@ -16,7 +16,10 @@ afterEach(async () => {
   await fs.rm(root, { recursive: true, force: true });
 });
 
-async function projects(manifests: Record<string, string>) {
+async function projects(
+  manifests: Record<string, string>,
+  scan: { truncated?: boolean; extraDirs?: string[] } = {},
+) {
   const configs = await Promise.all(
     Object.entries(manifests).map(async ([name, contents]) => {
       const file = path.join(root, name);
@@ -29,7 +32,9 @@ async function projects(manifests: Record<string, string>) {
       return { projectDir: path.dirname(name), rootNamespace: 'Ignored' };
     }),
   );
-  const scope = await loadCsharpConstructorProjects(root, configs);
+  for (const projectDir of scan.extraDirs ?? [])
+    configs.push({ projectDir, rootNamespace: 'Ignored' });
+  const scope = await loadCsharpConstructorProjects(root, configs, scan.truncated);
   if (!scope) throw new Error('Expected the fixture manifests to produce a compilation scope');
   return scope;
 }
@@ -358,5 +363,126 @@ describe('C# constructor compilation scope', () => {
     } finally {
       reversed.mockRestore();
     }
+  });
+
+  // Whenever the manifests cannot show what a project compiles or references, the answer is
+  // opaque so that a lookup that finds nothing defers instead of blocking the call.
+  it.each<[string, Record<string, string>, boolean]>([
+    ['an import without an SDK', { 'P/P.csproj': '<Import Project="../x.props"/>' }, true],
+    [
+      'an import of an SDK',
+      { 'P/P.csproj': '<Import Project="Sdk.props" Sdk="Microsoft.NET.Sdk"/>' },
+      false,
+    ],
+    [
+      'an ancestor Directory.Build.props with Compile items',
+      {
+        'Directory.Build.props':
+          '<Project><ItemGroup><Compile Include="a.cs"/></ItemGroup></Project>',
+        'P/P.csproj': '',
+      },
+      true,
+    ],
+    [
+      'a Directory.Build.targets that turns the default items off',
+      {
+        'P/Directory.Build.targets':
+          '<Project><PropertyGroup><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup></Project>',
+        'P/P.csproj': '',
+      },
+      true,
+    ],
+    [
+      'a Directory.Build.props that imports another file',
+      {
+        'Directory.Build.props': '<Project><Import Project="more.props"/></Project>',
+        'P/P.csproj': '',
+      },
+      true,
+    ],
+    [
+      'a Directory.Build.props that touches no compile input',
+      {
+        'Directory.Build.props': '<Project><PropertyGroup><A>1</A></PropertyGroup></Project>',
+        'P/P.csproj': '',
+      },
+      false,
+    ],
+    [
+      'a conditional project reference',
+      {
+        'P/P.csproj': `<ItemGroup Condition="'$(X)' == ''"><ProjectReference Include="../Q/Q.csproj"/></ItemGroup>`,
+        'Q/Q.csproj': '',
+      },
+      true,
+    ],
+    [
+      'a computed alias',
+      {
+        'P/P.csproj':
+          '<ItemGroup><ProjectReference Include="../Q/Q.csproj" Aliases="$(A)"/></ItemGroup>',
+        'Q/Q.csproj': '',
+      },
+      true,
+    ],
+    [
+      'a wildcard project reference',
+      {
+        'P/P.csproj': '<ItemGroup><ProjectReference Include="../*/Q.csproj"/></ItemGroup>',
+        'Q/Q.csproj': '',
+      },
+      true,
+    ],
+    [
+      'an item definition group',
+      {
+        'P/P.csproj':
+          '<ItemDefinitionGroup><ProjectReference><Aliases>Z</Aliases></ProjectReference></ItemDefinitionGroup>',
+      },
+      true,
+    ],
+    [
+      'a reference that contributes no assembly',
+      {
+        'P/P.csproj':
+          '<ItemGroup><ProjectReference Include="../Q/Q.csproj" ReferenceOutputAssembly="false"/></ItemGroup>',
+        'Q/Q.csproj': '',
+      },
+      false,
+    ],
+    [
+      'a reference to a project the scan did not find',
+      {
+        'P/P.csproj':
+          '<ItemGroup><ProjectReference Include="../Missing/Missing.csproj"/></ItemGroup>',
+      },
+      true,
+    ],
+    ['plain, fully known projects', { 'P/P.csproj': '', 'Q/Q.csproj': '' }, false],
+  ])('reports opaque for %s', async (_name, manifests, opaque) => {
+    expect((await projects(manifests)).opaque).toBe(opaque);
+  });
+
+  it('reports opaque when the shared scan was truncated, even without projects', async () => {
+    expect((await projects({ 'P/P.csproj': '' }, { truncated: true })).opaque).toBe(true);
+    const empty = await loadCsharpConstructorProjects(root, [], true);
+    expect(empty?.opaque).toBe(true);
+    expect(empty?.owners('Any.cs')).toEqual([]);
+  });
+
+  it.skipIf(process.platform === 'win32')(
+    'reports opaque for a project directory that cannot be listed or hides a manifest',
+    async () => {
+      expect((await projects({ 'P/P.csproj': '' }, { extraDirs: ['Gone'] })).opaque).toBe(true);
+      await fs.mkdir(path.join(root, 'Linked'), { recursive: true });
+      await fs.writeFile(path.join(root, 'Linked', 'Real.xml'), '<Project/>');
+      await fs.symlink('Real.xml', path.join(root, 'Linked', 'Linked.csproj'));
+      expect((await projects({ 'P/P.csproj': '' }, { extraDirs: ['Linked'] })).opaque).toBe(true);
+    },
+  );
+
+  it('reports opaque for a Directory.Build file that cannot be read', async () => {
+    await fs.mkdir(path.join(root, 'P', 'Directory.Build.props'), { recursive: true });
+    expect((await projects({ 'P/P.csproj': '' })).opaque).toBe(true);
   });
 });

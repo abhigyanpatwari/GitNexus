@@ -56,10 +56,73 @@ const wildSources = {
   'Wild/R/Program.cs': `public static class Program { public static void Main() { System.Console.WriteLine(Probe.Bound()); } }`,
 };
 
+const exe = (items = '') => `<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup>
+    <OutputType>Exe</OutputType>
+    <TargetFramework>net11.0</TargetFramework>
+  </PropertyGroup>
+${items}
+</Project>`;
+const probe = `public static class Probe { public static string Bound() => new Lib.Widget(1).Origin; }`;
+const program = `public static class Program { public static void Main() { System.Console.WriteLine(Probe.Bound()); } }`;
+const shared = `<Project><ItemGroup><Compile Include="$(MSBuildThisFileDirectory)Shared/Widget.cs" /></ItemGroup></Project>`;
+
+// Imported props add Compile items the project file does not show. App builds and prints the
+// Origin of Shared/Widget.cs for both the implicit Directory.Build.props and an explicit Import.
+const propsSources = {
+  'Directory.Build.props': shared,
+  'Shared/Widget.cs': origin('Lib', 'Widget', 'Shared/Widget.cs'),
+  'App/App.csproj': exe(),
+  'App/Probe.cs': probe,
+  'App/Program.cs': program,
+};
+const importSources = {
+  'shared.props': shared,
+  'Shared/Widget.cs': origin('Lib', 'Widget', 'Shared/Widget.cs'),
+  'App/App.csproj': exe('<Import Project="../shared.props" />'),
+  'App/Probe.cs': probe,
+  'App/Program.cs': program,
+};
+
+// Props that turn the default items off leave Skipped.cs out of the compilation, so Rejected is
+// refused by the compiler (CS0234). Main and this head record the same edges for both calls.
+const rejectedSources = {
+  'Directory.Build.props': `<Project>
+  <PropertyGroup><EnableDefaultCompileItems>false</EnableDefaultCompileItems></PropertyGroup>
+  <ItemGroup><Compile Include="$(MSBuildProjectDirectory)/Own.cs;$(MSBuildProjectDirectory)/Program.cs" /></ItemGroup>
+</Project>`,
+  'App/App.csproj': exe(),
+  'App/Own.cs': `${origin('Lib', 'Real', 'App/Own.cs')}
+public static class Probe {
+  public static string Bound() => new Lib.Real(1).Origin;
+  public static string Rejected() => new Lib.Ghost(1).Origin;
+}`,
+  'App/Skipped.cs': origin('Lib', 'Ghost', 'App/Skipped.cs'),
+  'App/Program.cs': program,
+};
+
+// The scan stops at 24 directories deep, so the referenced Lib.csproj below is never found.
+const depth = Array.from({ length: 26 }, (_, index) => `d${index + 1}`).join('/');
+const deepSources = {
+  [`${depth}/Lib/Lib.csproj`]: `<Project Sdk="Microsoft.NET.Sdk">
+  <PropertyGroup><TargetFramework>net11.0</TargetFramework></PropertyGroup>
+</Project>`,
+  [`${depth}/Lib/Widget.cs`]: origin('Lib', 'Widget', 'deep/Lib/Widget.cs'),
+  'App/App.csproj': exe(
+    `<ItemGroup><ProjectReference Include="../${depth}/Lib/Lib.csproj" /></ItemGroup>`,
+  ),
+  'App/Probe.cs': probe,
+  'App/Program.cs': program,
+};
+
 describe('C# qualified constructors keep their edge when project ownership is unknown', () => {
   const plain = usePersistedMethodCalls(plainSources);
   const opaque = usePersistedMethodCalls(opaqueSources);
   const wild = usePersistedMethodCalls(wildSources);
+  const props = usePersistedMethodCalls(propsSources);
+  const imported = usePersistedMethodCalls(importSources);
+  const rejected = usePersistedMethodCalls(rejectedSources);
+  const deep = usePersistedMethodCalls(deepSources);
 
   it('binds in a directory without project files and still refuses the wrong namespace', () => {
     const widget = 'Constructor:Plain/Lib.cs:Widget.Widget#1';
@@ -79,5 +142,30 @@ describe('C# qualified constructors keep their edge when project ownership is un
     const widget = 'Constructor:Wild/Shared/Widget.cs:Widget.Widget#1';
     expect(wild.declarations.has(widget)).toBe(true);
     expect(wild.targetsOf('Method:Wild/R/Probe.cs:Probe.Bound#0')).toEqual([widget]);
+  });
+
+  it.each([
+    ['an implicit Directory.Build.props', () => props],
+    ['an explicit Import', () => imported],
+  ])('binds a type compiled only through %s', (_form, fixture) => {
+    const widget = 'Constructor:Shared/Widget.cs:Widget.Widget#1';
+    const calls = fixture();
+    expect(calls.declarations.has(widget)).toBe(true);
+    expect(calls.targetsOf('Method:App/Probe.cs:Probe.Bound#0')).toEqual([widget]);
+  });
+
+  it('records the same edges as main when props leave a file out of the compilation', () => {
+    const real = 'Constructor:App/Own.cs:Real.Real#1';
+    const ghost = 'Constructor:App/Skipped.cs:Ghost.Ghost#1';
+    expect(rejected.declarations.has(real) && rejected.declarations.has(ghost)).toBe(true);
+    expect(rejected.targetsOf('Method:App/Own.cs:Probe.Bound#0')).toEqual([real]);
+    // The compiler rejects this call (CS0234); main also links the name, and so does this head.
+    expect(rejected.targetsOf('Method:App/Own.cs:Probe.Rejected#0')).toEqual([ghost]);
+  });
+
+  it('binds through a project reference the depth-capped scan never found', () => {
+    const widget = `Constructor:${depth}/Lib/Widget.cs:Widget.Widget#1`;
+    expect(deep.declarations.has(widget)).toBe(true);
+    expect(deep.targetsOf('Method:App/Probe.cs:Probe.Bound#0')).toEqual([widget]);
   });
 });

@@ -33,6 +33,8 @@ interface ProjectManifest {
   /** Literal Compile-item edits, in MSBuild declaration order. */
   files: Map<string, boolean | undefined>;
   references: ProjectReference[];
+  /** The manifest uses a form this reader does not model, so it may compile or reference more. */
+  opaque: boolean;
   transitive: boolean;
   resolved: Map<string, ReadonlySet<string>>;
 }
@@ -59,7 +61,14 @@ const xml = new XMLParser({
 });
 
 function emptyManifest(): ProjectManifest {
-  return { files: new Map(), removed: [], references: [], transitive: false, resolved: new Map() };
+  return {
+    files: new Map(),
+    removed: [],
+    references: [],
+    opaque: false,
+    transitive: false,
+    resolved: new Map(),
+  };
 }
 
 function items(array: unknown): XmlItem[] {
@@ -280,19 +289,27 @@ function isPlainReference(item: XmlItem, include: string | undefined): include i
     !!include &&
     !globCharacters.test(include) &&
     (output === '' || output === 'true') &&
+    literal(item, 'PrivateAssets') !== undefined &&
     ['ExcludeAssets', 'IncludeAssets', 'Exclude'].every((name) => literal(item, name) === '')
   );
 }
 
+/** The modeled references of one item; undefined when the item may reference more than it shows. */
 function readReference(
   root: string,
   project: string,
   item: XmlItem,
   sdk: boolean,
-): ProjectReference[] {
+): ProjectReference[] | undefined {
   const include = literal(item, 'Include');
+  // An unconditional reference that contributes no assembly adds nothing to the compilation.
+  if (
+    !('@Condition' in item) &&
+    literal(item, 'ReferenceOutputAssembly')?.toLowerCase() === 'false'
+  )
+    return [];
   const aliases = isPlainReference(item, include) ? referenceAliases(item) : undefined;
-  if (!aliases || !include) return [];
+  if (!aliases || !include) return undefined;
   const privateAssets = literal(item, 'PrivateAssets')?.toLowerCase();
   const exported = sdk && (privateAssets === '' || privateAssets === 'none');
   return include
@@ -306,23 +323,40 @@ function readReferences(
   project: string,
   groups: XmlItem[],
   sdk: boolean,
-): ProjectReference[] {
-  return groups
-    .filter((group) => !('@Condition' in group))
-    .flatMap((group) => items(group.ProjectReference))
-    .flatMap((item) => readReference(root, project, item, sdk));
+): { references: ProjectReference[]; opaque: boolean } {
+  const references: ProjectReference[] = [];
+  let opaque = false;
+  for (const group of groups) {
+    for (const item of items(group.ProjectReference)) {
+      const read = '@Condition' in group ? undefined : readReference(root, project, item, sdk);
+      if (read) references.push(...read);
+      else opaque = true;
+    }
+  }
+  return { references, opaque };
+}
+
+/** An import without an SDK may add Compile items or properties the manifest does not show. */
+function importsWithoutSdk(project: XmlItem): boolean {
+  return [project.Import]
+    .flat()
+    .some((entry) => typeof entry === 'object' && entry !== null && !('@Sdk' in entry));
 }
 
 function fillManifest(root: string, project: string, manifest: ProjectManifest, parsed: XmlItem) {
   const groups = items(parsed.ItemGroup);
   const properties = items(parsed.PropertyGroup);
   manifest.defaults = usesSdk(parsed) ? defaultCompileItems(properties) : false;
+  manifest.opaque = importsWithoutSdk(parsed);
   readCompileItems(root, project, manifest, groups);
   // An Update/Remove or item-definition default can change the aliases of an earlier Include.
   const redefinesItems = groups.some((group) =>
     items(group.ProjectReference).some((item) => '@Update' in item || '@Remove' in item),
   );
-  if (parsed.ItemDefinitionGroup || redefinesItems) return;
+  if (parsed.ItemDefinitionGroup || redefinesItems) {
+    manifest.opaque = true;
+    return;
+  }
   const sdk = isMicrosoftSdk(parsed);
   // Transitive flow is on unless the last applicable assignment is `true`; restore trims it.
   const disabled = agreed(
@@ -330,7 +364,9 @@ function fillManifest(root: string, project: string, manifest: ProjectManifest, 
     (value) => value.trim() === 'true',
   );
   manifest.transitive = sdk && disabled === false;
-  manifest.references = readReferences(root, project, groups, sdk);
+  const read = readReferences(root, project, groups, sdk);
+  manifest.references = read.references;
+  manifest.opaque ||= read.opaque;
 }
 
 const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
@@ -365,11 +401,59 @@ async function readManifest(root: string, project: string): Promise<ProjectManif
   return manifest;
 }
 
-async function projectsIn(root: string, dir: string): Promise<string[]> {
-  const entries = await fs.readdir(path.join(root, dir), { withFileTypes: true }).catch(() => []);
-  return entries
-    .filter((entry) => entry.isFile() && entry.name.endsWith('.csproj'))
-    .map((entry) => repoPath(root, path.posix.join(dir, entry.name)));
+/** The project files of one directory; incomplete when the listing failed or hides a manifest. */
+async function projectsIn(
+  root: string,
+  dir: string,
+): Promise<{ projects: string[]; complete: boolean }> {
+  try {
+    const entries = await fs.readdir(path.join(root, dir), { withFileTypes: true });
+    const manifests = entries.filter((entry) => entry.name.endsWith('.csproj'));
+    const files = manifests.filter((entry) => entry.isFile());
+    return {
+      projects: files.map((entry) => repoPath(root, path.posix.join(dir, entry.name))),
+      complete: files.length === manifests.length,
+    };
+  } catch {
+    return { projects: [], complete: false };
+  }
+}
+
+const propsFiles = ['Directory.Build.props', 'Directory.Build.targets'];
+const importedCompileInputs = /Compile|EnableDefault|<Import\b/;
+
+/** Whether an imported props/targets file may add Compile items; true when it cannot be read. */
+async function propsMayCompile(root: string, file: string): Promise<boolean> {
+  try {
+    const text = await readManifestText(path.join(root, file));
+    return text === undefined || importedCompileInputs.test(text);
+  } catch (error) {
+    return (error as NodeJS.ErrnoException).code !== 'ENOENT';
+  }
+}
+
+/** The Directory.Build files that apply to a project: its directory and every ancestor. */
+function propsFilesFor(project: string): string[] {
+  const found: string[] = [];
+  for (let dir = path.posix.dirname(project); ; dir = path.posix.dirname(dir)) {
+    for (const name of propsFiles) found.push(dir === '.' ? name : `${dir}/${name}`);
+    if (dir === '.') return found;
+  }
+}
+
+/** Mark projects opaque when an applicable Directory.Build file may change their Compile items. */
+async function markImportedCompileInputs(
+  root: string,
+  manifests: Map<string, ProjectManifest>,
+): Promise<void> {
+  const files = [...new Set([...manifests.keys()].flatMap(propsFilesFor))];
+  const mayCompile = await mapConcurrent(files, (file) => propsMayCompile(root, file), {
+    concurrency: READ_CONCURRENCY,
+  });
+  const risky = new Set(files.filter((_file, index) => mayCompile[index] !== false));
+  for (const [project, manifest] of manifests) {
+    if (propsFilesFor(project).some((file) => risky.has(file))) manifest.opaque = true;
+  }
 }
 
 /** Read only manifest directories found by the shared project/namespace scan, in bounded waves. */
@@ -378,13 +462,24 @@ async function readProjects(root: string, configs: readonly CSharpProjectConfig[
   const listings = await mapConcurrent(dirs, (dir) => projectsIn(root, dir), {
     concurrency: READ_CONCURRENCY,
   });
-  const directories = new Map(dirs.map((dir, index) => [dir, listings[index] ?? []]));
+  const directories = new Map(
+    dirs.map((dir, index) => [dir, listings[index]?.projects ?? []] as const),
+  );
+  const complete = listings.every((listing) => listing?.complete === true);
   const names = [...new Set([...directories.values()].flat())];
   const read = await mapConcurrent(names, (name) => readManifest(root, name), {
     concurrency: READ_CONCURRENCY,
   });
   const manifests = new Map(names.map((name, index) => [name, read[index] ?? emptyManifest()]));
-  return { directories, manifests };
+  await markImportedCompileInputs(root, manifests);
+  return { directories, manifests, complete };
+}
+
+/** A reference to a project the scan did not find: its sources are in no known compilation. */
+function referencesUnscannedProject(manifests: Map<string, ProjectManifest>): boolean {
+  return [...manifests.entries()].some(([owner, manifest]) =>
+    manifest.references.some((ref) => ref.target !== owner && !manifests.has(ref.target)),
+  );
 }
 
 /** Files that a project compiles by an explicit literal Compile item, keyed by file. */
@@ -465,16 +560,26 @@ function transitiveTargets(
   return found;
 }
 
+/**
+ * `scanTruncated` is the shared scan's own flag: a directory it could not read or a subtree it
+ * pruned may hold projects it never saw, so the result is reported opaque.
+ */
 export async function loadCsharpConstructorProjects(
   root: string,
   configs: readonly CSharpProjectConfig[],
+  scanTruncated = false,
 ): Promise<CsharpConstructorProjects | undefined> {
-  if (configs.length === 0) return undefined;
-  const { directories, manifests } = await readProjects(root, configs);
+  if (configs.length === 0 && !scanTruncated) return undefined;
+  const { directories, manifests, complete } = await readProjects(root, configs);
+  const opaque =
+    scanTruncated ||
+    !complete ||
+    referencesUnscannedProject(manifests) ||
+    [...manifests.values()].some((manifest) => manifest.opaque || manifest.defaults === undefined);
   const linked = linkFiles(manifests);
   const owned = new Map<string, readonly string[] | undefined>();
   return {
-    opaque: [...manifests.values()].some((manifest) => manifest.defaults === undefined),
+    opaque,
     owners(filePath) {
       const file = repoPath(root, filePath);
       if (file === '..' || file.startsWith('../')) return noOwners;
