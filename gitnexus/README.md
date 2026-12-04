@@ -339,6 +339,7 @@ gitnexus context <symbol> [--uid <uid> | --file <path>]       # 360° symbol vie
 gitnexus impact <symbol> [--uid <uid> | --file <path> | --kind <kind>]  # Blast radius; flags disambiguate a shared name
 gitnexus trace [from] [to] [--from-uid <uid>] [--to-uid <uid>]  # Shortest directed path; a UID flag replaces its name
 gitnexus detect-changes          # Map the working-tree diff to affected symbols and execution flows
+gitnexus symbols-for-ranges --input ranges.json --side new  # Map caller-supplied line ranges to indexed symbols (JSON)
 gitnexus check                   # Read-only structural checks against the indexed graph
 gitnexus cypher "<query>"        # Run a raw Cypher query against the knowledge graph
 
