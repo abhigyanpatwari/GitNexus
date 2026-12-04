@@ -35,6 +35,7 @@ const cache = new WeakMap<
   { readonly config: unknown; readonly paths: ReadonlySet<string>; readonly tree: Tree }
 >();
 const keyOf = (file: string, module: string) => `${file}\0${module}`;
+const maxModules = 100_000;
 
 function declarationsByFile(
   workspace: ImportResolutionWorkspace,
@@ -78,16 +79,22 @@ function childFiles(
   return [`${dir}.rs`, path.posix.join(dir, 'mod.rs')];
 }
 
+function inlineDirectory(
+  decl: RustModuleDeclaration,
+  at: Pick<Module, 'childDir' | 'attributeDir'>,
+): string {
+  return decl.path === undefined
+    ? path.posix.join(at.childDir, decl.name)
+    : path.posix.join(at.attributeDir, decl.path);
+}
+
 function childModules(
   at: Module,
   decl: RustModuleDeclaration,
   files: ReadonlySet<string>,
 ): Module[] {
   if (decl.inline) {
-    const dir =
-      decl.path === undefined
-        ? path.posix.join(at.childDir, decl.name)
-        : path.posix.join(at.attributeDir, decl.path);
+    const dir = inlineDirectory(decl, at);
     return [
       {
         ...at,
@@ -118,19 +125,36 @@ function childModules(
     });
 }
 
-function possibleChildren(
+/** A parent may own its directory or its file stem. Follow its inline
+ * declarations under both layouts before classifying external files as roots. */
+function collectPossibleChildren(
   file: string,
-  owner: string,
-  items: readonly RustModuleDeclaration[],
-): readonly string[] {
+  byOwner: ReadonlyMap<string, RustModuleDeclaration[]>,
+  children: Set<string>,
+): boolean {
   const dir = path.posix.dirname(file);
-  const inline = owner.split('::').filter(Boolean);
-  const declarations = items.filter((item) => !item.inline);
-  return [dir, file.slice(0, -3)].flatMap((base) => {
-    const nested = path.posix.join(base, ...inline);
-    const attrs = inline.length === 0 ? dir : nested;
-    return declarations.flatMap((item) => childFiles(item, nested, attrs));
-  });
+  const pending = [dir, file.slice(0, -3)].map((childDir) => ({
+    owner: '',
+    childDir,
+    attributeDir: dir,
+  }));
+  const seen = new Set<string>();
+  for (let at = pending.pop(); at !== undefined; at = pending.pop()) {
+    const key = keyOf(at.owner, at.childDir);
+    if (seen.has(key)) continue;
+    if (seen.size >= 2 * maxModules) return false;
+    seen.add(key);
+    for (const decl of byOwner.get(at.owner) ?? []) {
+      if (decl.inline) {
+        const owner = [at.owner, decl.name].filter(Boolean).join('::');
+        const dir = inlineDirectory(decl, at);
+        pending.push({ owner, childDir: dir, attributeDir: dir });
+      } else {
+        for (const child of childFiles(decl, at.childDir, at.attributeDir)) children.add(child);
+      }
+    }
+  }
+  return true;
 }
 
 /** Known Cargo roots first. Without a manifest a parentless file declaring
@@ -138,7 +162,7 @@ function possibleChildren(
 function rootsFor(
   workspace: ImportResolutionWorkspace,
   declarations: ReturnType<typeof declarationsByFile>,
-): Set<string> {
+): Set<string> | undefined {
   const files = [...declarations.keys()];
   const roots = new Set(
     files.flatMap((file) => [...(rustCargoTargetRoots(workspace.resolutionConfig, file) ?? [])]),
@@ -146,9 +170,7 @@ function rootsFor(
   if (roots.size > 0) return roots;
   const children = new Set<string>();
   for (const [file, byOwner] of declarations) {
-    for (const [owner, items] of byOwner) {
-      for (const child of possibleChildren(file, owner, items)) children.add(child);
-    }
+    if (!collectPossibleChildren(file, byOwner, children)) return undefined;
   }
   for (const [file, byOwner] of declarations) {
     if (children.has(file)) continue;
@@ -214,9 +236,15 @@ function treeFor(workspace: ImportResolutionWorkspace): Tree {
   if (previous?.paths === workspace.allFilePaths && previous.config === workspace.resolutionConfig)
     return previous.tree;
   const declarations = declarationsByFile(workspace);
-  const tree: Tree = { roots: new Map(), locations: new Map(), remaining: 100_000, complete: true };
+  const roots = rootsFor(workspace, declarations);
+  const tree: Tree = {
+    roots: new Map(),
+    locations: new Map(),
+    remaining: maxModules,
+    complete: roots !== undefined,
+  };
   const files = new Set([...workspace.allFilePaths, ...declarations.keys()]);
-  for (const root of rootsFor(workspace, declarations)) addRoot(tree, root, declarations, files);
+  for (const root of roots ?? []) addRoot(tree, root, declarations, files);
   cache.set(workspace.parsedFiles, {
     tree,
     paths: workspace.allFilePaths,

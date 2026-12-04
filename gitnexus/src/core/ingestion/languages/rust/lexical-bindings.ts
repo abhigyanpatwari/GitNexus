@@ -80,15 +80,15 @@ export function collectRustNameClaims(root: SyntaxNode): ReadonlyMap<number, rea
     byScope.set(owner.id, claims);
   };
   const addUse = (node: SyntaxNode) => {
-    const gates = [...rustCfgAttributes(node)];
-    if (gates.includes(false)) return;
+    const gates = new Set(rustCfgAttributes(node));
+    if (gates.has(false)) return;
     const names = splitRustUseDeclaration(node)
       .filter((match) => match['@import.kind']?.text !== 'wildcard')
       .flatMap((match) =>
         match['@import.name'] === undefined ? [] : [match['@import.name'].text],
       );
     add(ownerOf(node.parent), names, node, { kind: 'import', purpose: 'both', hoisted: true });
-    if (gates.includes(undefined)) cfgGatedUses.add(rangeKey(nodeToCapture('', node).range));
+    if (gates.has(undefined)) cfgGatedUses.add(rangeKey(nodeToCapture('', node).range));
   };
   walkNamedTree(root, (node) => {
     if (node.type === 'use_declaration') {

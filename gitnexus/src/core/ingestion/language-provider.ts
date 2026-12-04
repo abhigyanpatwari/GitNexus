@@ -314,7 +314,6 @@ interface LanguageProviderConfig {
   readonly id: SupportedLanguages;
   /** File extensions that map to this language (e.g., ['.ts', '.tsx']) */
   readonly extensions: readonly string[];
-  readonly declaredSourceDirectory?: DeclaredSourceDirectory;
   /** Related inputs that produce graph facts in a standalone phase without using this grammar. */
   readonly additionalIndexedExtensions?: ReadonlySet<string>;
   /** Persisted file-to-file IMPORTS reasons that do not imply initialization order. */

@@ -1,5 +1,4 @@
 import { rustRenameProvider } from './rust/rename.js';
-import { rustBuildModuleDirectory } from './rust/build-module-directory.js';
 /**
  * Rust Language Provider
  *
@@ -131,7 +130,6 @@ export const rustProvider = defineLanguage({
   rename: rustRenameProvider,
   id: SupportedLanguages.Rust,
   extensions: ['.rs'],
-  declaredSourceDirectory: rustBuildModuleDirectory,
   entryPointPatterns: [/^(get|post|put|delete)_handler$/i, /^handle_/, /^new$/, /^run$/, /^spawn/],
   astFrameworkPatterns: [
     {

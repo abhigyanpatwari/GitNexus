@@ -2,7 +2,7 @@ import { execFileSync } from 'node:child_process';
 import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
-import { afterEach, beforeEach, describe, expect, it } from 'vitest';
+import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { createWatchIgnorePredicate } from '../../src/config/ignore-service.js';
 import { walkRepositoryPaths } from '../../src/core/ingestion/filesystem-walker.js';
 
@@ -71,6 +71,22 @@ pub fn mapped_marker() -> &'static str { moved::marker() }
     expect(ignored('src/build/cache', true)).toBe(true);
     expect(ignored('src/build/copied.rs')).toBe(true);
     expect(ignored('public/build', true)).toBe(true);
+  });
+
+  it('initializes and refreshes watch declarations without loading the ingestion providers', async () => {
+    vi.doMock('../../src/core/ingestion/languages/index.js', () => {
+      throw new Error('Watch declarations loaded the full ingestion registry');
+    });
+    try {
+      const ignored = await createWatchIgnorePredicate(repo);
+      expect(ignored(child)).toBe(false);
+      await fs.writeFile(path.join(repo, 'src/build.rs'), 'mod replacement;');
+      expect(ignored.declarationCoverageChanged('src/build.rs')).toBe(true);
+      expect(ignored(child)).toBe(true);
+      expect(ignored('src/build/replacement.rs')).toBe(false);
+    } finally {
+      vi.doUnmock('../../src/core/ingestion/languages/index.js');
+    }
   });
 
   it.each([

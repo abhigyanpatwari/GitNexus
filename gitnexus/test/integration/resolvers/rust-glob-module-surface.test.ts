@@ -2,6 +2,7 @@ import fs from 'node:fs/promises';
 import os from 'node:os';
 import path from 'node:path';
 import { describe, expect, it } from 'vitest';
+import { loadRustCargoTargets } from '../../../src/core/ingestion/languages/rust/cargo-targets.js';
 import { getRelationships, runPipelineFromRepo, useFixture, writeFixtureRepo } from './helpers.js';
 
 const manifest = (name: string) =>
@@ -184,6 +185,34 @@ it('leaves a directory-named library unresolved when another crate can supply th
 });
 
 describe.each([true, false])('Rust module visibility (manifests %s)', (cargo) => {
+  const redirected = useFixture('rust-inline-path', {
+    ...(cargo && { 'Cargo.toml': manifest('inline_path') }),
+    'src/main.rs': `#[path = "redirect"] mod logical { pub mod child; }
+      fn probe() -> u8 { logical::child::entry() }
+      fn main() { println!("{}", probe()); }`,
+    'src/logical/child.rs': 'pub fn entry() -> u8 { 99 }',
+    'src/redirect/child.rs': 'mod deep; pub fn entry() -> u8 { deep::read() }',
+    'src/redirect/child/deep.rs': 'pub(in crate::logical) fn read() -> u8 { 41 }',
+  });
+  it('resolves both calls through a redirected inline module', async () => {
+    const result = redirected();
+    const config = await loadRustCargoTargets(result.repoPath);
+    if (cargo) expect(config).toBeDefined();
+    else expect(config).toBeUndefined();
+    const decoy = 'Function:src/logical/child.rs:entry';
+    expect(result.graph.getNode(decoy)).toBeDefined();
+    const calls = getRelationships(result, 'CALLS');
+    expect(calls.some(({ rel }) => rel.targetId === decoy)).toBe(false);
+    for (const [source, target] of [
+      ['Function:src/main.rs:probe', 'Function:src/redirect/child.rs:entry'],
+      ['Function:src/redirect/child.rs:entry', 'Function:src/redirect/child/deep.rs:read'],
+    ]) {
+      expect(
+        calls.filter(({ rel }) => rel.sourceId === source).map(({ rel }) => rel.targetId),
+      ).toEqual([target]);
+    }
+  });
+
   const projection = useFixture(
     'rust-projection',
     cargo ? { ...moduleSources, 'Cargo.toml': manifest('projection') } : moduleSources,

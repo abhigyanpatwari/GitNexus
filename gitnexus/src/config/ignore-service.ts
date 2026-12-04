@@ -533,10 +533,11 @@ async function createPathPolicy(repoPath: string, options?: IgnoreOptions) {
     if (nested !== false && ig?.ignores(matchPath)) return true;
     return undefined;
   };
-  const { providers } = await import('../core/ingestion/languages/index.js');
+  const { declaredSourceDirectories } =
+    await import('../core/ingestion/languages/declared-source-directories.js');
   const declarations = createDeclaredSourcePaths(
     repoPath,
-    Object.values(providers).flatMap((provider) => provider.declaredSourceDirectory ?? []),
+    declaredSourceDirectories,
     (rel, dir) =>
       userRule(rel, dir) ??
       (dir
