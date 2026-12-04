@@ -1483,3 +1483,179 @@ describe.each(MODES)('Rust conflicting module owners %s', (_label, mode) => {
     expect(targets(result(), 'CALLS', 'Function:src/build.rs:main')).toEqual([]);
   });
 });
+
+describe('Rust namespace ownership across imports', () => {
+  const files = {
+    'Cargo.toml': `[package]
+name="namespace_module"
+version="0.1.0"
+edition="2021"`,
+    'src/domain/facade.rs': `pub(super) use crate::rival::Pick;
+pub use crate::shape::*;`,
+    'src/domain.rs': `pub mod facade;`,
+    'src/main.rs': `mod domain;
+mod model;
+mod rival;
+mod shape;
+use crate::model as Pick;
+fn probe() -> u8 {
+    use domain::facade::*;
+    Pick::mark()
+}
+fn main() { println!("{}",probe()); }`,
+    'src/model.rs': `pub fn mark() -> u8 { 31 }`,
+    'src/rival.rs': `pub struct Pick {}`,
+    'src/shape.rs': `pub struct Pick(pub u8);
+impl Pick { pub fn mark() -> u8 { 99 } }`,
+  };
+  const result = useRustFixture('rust-outer-module', files, 'fallback');
+  // Compiler-negative: the two inner types make the path ambiguous (E0659).
+  const ambiguous = useRustFixture(
+    'rust-ambiguous-inner-type',
+    {
+      ...files,
+      'src/domain/facade.rs': 'pub use crate::rival::*;\npub use crate::shape::*;',
+    },
+    'fallback',
+  );
+
+  it('finds the outer module through an inner value-only glob', () => {
+    expect(targets(result(), 'CALLS', 'Function:src/main.rs:probe')).toEqual([
+      'Function:src/model.rs:mark',
+    ]);
+  });
+  it('blocks the outer module when the inner type namespace is ambiguous', () => {
+    expect(targets(ambiguous(), 'CALLS', 'Function:src/main.rs:probe')).toEqual([]);
+  });
+});
+
+describe('Rust explicit inherited name beside competing globs', () => {
+  const result = useRustFixture(
+    'rust-inherited-name',
+    {
+      'Cargo.toml': `[package]
+name="inherited_name"
+version="0.1.0"
+edition="2021"`,
+      'src/barrel.rs': `pub use crate::left::*;
+pub use crate::right::*;
+pub use crate::facade::ping;`,
+      'src/facade.rs': `pub use crate::selected::ping;`,
+      'src/left.rs': `pub fn ping() -> u8 { 1 }`,
+      'src/main.rs': `mod barrel;
+mod facade;
+mod left;
+mod right;
+mod selected;
+use barrel::ping;
+fn probe() -> u8 { ping() }
+fn main(){println!("{}",probe());}`,
+      'src/right.rs': `pub fn ping() -> u8 { 2 }`,
+      'src/selected.rs': `pub fn ping() -> u8 { 73 }`,
+    },
+    'cargo',
+  );
+
+  it('binds the selected definition without reporting a wildcard collision', () => {
+    expect(targets(result(), 'CALLS', 'Function:src/main.rs:probe')).toEqual([
+      'Function:src/selected.rs:ping',
+    ]);
+    expect(
+      result().resolutionOutcomes.filter((outcome) => outcome.kind === 'reexport-ambiguous'),
+    ).toEqual([]);
+  });
+});
+
+describe('Rust imports gated by conditional attributes', () => {
+  const reader = (first: string, second: string) =>
+    useFixture('rust-conditional-attributes', {
+      'src/main.rs': 'mod left; mod right; mod reader; fn main(){println!("{}",reader::probe());}',
+      'src/left.rs': 'pub fn pick() -> u8 { 11 }',
+      'src/right.rs': 'pub fn pick() -> u8 { 22 }',
+      'src/reader.rs': [
+        first,
+        'use crate::left::pick;',
+        second,
+        'use crate::right::pick;',
+        'pub fn probe() -> u8 { pick() }',
+      ].join('\n'),
+    });
+  const disabled = '#[cfg_attr(all(), allow(unused), cfg(any()))]';
+  const firstDisabled = reader(disabled, '');
+  const lastDisabled = reader('', disabled);
+  const dependent = reader(
+    '#[cfg_attr(feature="flip", cfg(any()))]',
+    '#[cfg_attr(not(feature="flip"), cfg(any()))]',
+  );
+
+  it('omits the disabled file imports in both declaration orders', () => {
+    expect(targets(firstDisabled(), 'IMPORTS', 'File:src/reader.rs')).toEqual([
+      'File:src/right.rs',
+    ]);
+    expect(targets(lastDisabled(), 'IMPORTS', 'File:src/reader.rs')).toEqual(['File:src/left.rs']);
+  });
+
+  it.each([
+    ['first disabled', firstDisabled, 'right'],
+    ['last disabled', lastDisabled, 'left'],
+    ['unknown configuration uses the positional alternative', dependent, 'right'],
+  ] as const)('%s keeps the selected import', (_label, result, module) => {
+    expect(targets(result(), 'CALLS', 'Function:src/reader.rs:probe')).toEqual([
+      `Function:src/${module}.rs:pick`,
+    ]);
+  });
+});
+
+describe('Rust textual order of macro-use modules', () => {
+  // Compiler-negative: stamp! is not yet available in early.
+  const unbound = useFixture('rust-before-macro-use', {
+    'src/defs.rs': 'macro_rules! stamp { () => { 67u8 } }',
+    'src/main.rs':
+      'fn early() -> u8 { stamp!() }\n#[macro_use] mod defs;\nfn late() -> u8 { stamp!() }\nfn main(){println!("{}",late());}',
+  });
+  const shadowed = useRustFixture(
+    'rust-macro-same-line',
+    {
+      'Cargo.toml': `[package]
+name="macro_same_line"
+version="0.1.0"
+edition="2021"`,
+      'src/defs.rs': `macro_rules! stamp { () => { 67u8 } }`,
+      'src/main.rs': `macro_rules! stamp { () => { 17u8 } }
+fn early()->u8 { stamp!() } #[macro_use] mod defs; fn late()->u8 { stamp!() }
+fn main(){println!("{} {}",early(),late());}`,
+    },
+    'fallback',
+  );
+
+  const initializers = useFixture('rust-macro-initializers', {
+    'src/defs.rs': 'macro_rules! stamp { () => { 67u8 } }',
+    'src/main.rs': `macro_rules! stamp { () => { 17u8 } }
+const EARLY:u8 = stamp!();
+#[macro_use] mod defs;
+const LATE:u8 = stamp!();
+fn main(){println!("{} {}",EARLY,LATE);}`,
+  });
+  it('binds both file-level initializers at their invocation positions', () => {
+    expect(targets(initializers(), 'USES', 'File:src/main.rs')).toEqual([
+      'Macro:src/defs.rs:stamp',
+      'Macro:src/main.rs:stamp',
+    ]);
+  });
+
+  it('keeps a macro out of earlier invocations and binds later ones', () => {
+    expect(targets(unbound(), 'USES', 'Function:src/main.rs:early')).toEqual([]);
+    expect(targets(unbound(), 'USES', 'Function:src/main.rs:late')).toEqual([
+      'Macro:src/defs.rs:stamp',
+    ]);
+  });
+
+  it('replaces an earlier definition at the module declaration on the same line', () => {
+    expect(targets(shadowed(), 'USES', 'Function:src/main.rs:early')).toEqual([
+      'Macro:src/main.rs:stamp',
+    ]);
+    expect(targets(shadowed(), 'USES', 'Function:src/main.rs:late')).toEqual([
+      'Macro:src/defs.rs:stamp',
+    ]);
+  });
+});

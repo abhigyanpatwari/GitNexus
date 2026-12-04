@@ -79,16 +79,20 @@ export function collectRustNameClaims(root: SyntaxNode): ReadonlyMap<number, rea
     }
     byScope.set(owner.id, claims);
   };
+  const addUse = (node: SyntaxNode) => {
+    const gates = [...rustCfgAttributes(node)];
+    if (gates.includes(false)) return;
+    const names = splitRustUseDeclaration(node)
+      .filter((match) => match['@import.kind']?.text !== 'wildcard')
+      .flatMap((match) =>
+        match['@import.name'] === undefined ? [] : [match['@import.name'].text],
+      );
+    add(ownerOf(node.parent), names, node, { kind: 'import', purpose: 'both', hoisted: true });
+    if (gates.includes(undefined)) cfgGatedUses.add(rangeKey(nodeToCapture('', node).range));
+  };
   walkNamedTree(root, (node) => {
     if (node.type === 'use_declaration') {
-      const names = splitRustUseDeclaration(node)
-        .filter((match) => match['@import.kind']?.text !== 'wildcard')
-        .flatMap((match) =>
-          match['@import.name'] === undefined ? [] : [match['@import.name'].text],
-        );
-      add(ownerOf(node.parent), names, node, { kind: 'import', purpose: 'both', hoisted: true });
-      if (!rustCfgAttributes(node).next().done)
-        cfgGatedUses.add(rangeKey(nodeToCapture('', node).range));
+      addUse(node);
     } else if (node.type === 'let_declaration') {
       const pattern = node.childForFieldName('pattern');
       if (pattern !== null)

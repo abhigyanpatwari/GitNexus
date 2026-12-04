@@ -151,6 +151,32 @@ describe('lexical name ownership', () => {
       { scopes: { getScope: (id) => [inner, outer].find((s) => s.id === id) } },
       { position: at(line), purpose },
     );
+  it.each([false, true])(
+    'walks past an import confined to another namespace (claimed %s)',
+    (claimed) => {
+      const edge: ImportEdge = {
+        kind: 'namespace',
+        localName: 'helper',
+        targetFile: 'inner',
+        targetExportedName: '',
+        bindingNamespaces: ['value'],
+        atRange: range,
+      };
+      const inner = scope('inner', 'outer', {
+        imports: [edge],
+        bindings: new Map([['helper', [{ ...binding, via: edge }]]]),
+        nameClaims: claimed ? [{ name: 'helper', kind: 'import', range }] : [],
+      });
+      const outer = scope('outer', null, { bindings: new Map([['helper', [binding]]]) });
+      const found = lexical(inner, outer, 6, 'type');
+      expect([found.scope?.id, found.bindings, found.imports]).toEqual([outer.id, [binding], []]);
+      expect(lexical(inner, outer, 6).imports).toEqual([edge]);
+      const collision = { ...edge, ambiguousNamespaces: ['type'] };
+      const refused = { ...inner, imports: [collision] };
+      expect(lexical(refused, outer, 6, 'type').status).toBe('blocked');
+    },
+  );
+
   it('permits the outer callable only when the local name is absent', () => {
     expect(findCallableBindingInScope('fn', 'helper', indexes(scope('fn', 'module')))).toBe(target);
   });

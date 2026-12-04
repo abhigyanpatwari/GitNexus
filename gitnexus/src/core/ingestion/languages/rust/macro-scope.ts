@@ -72,14 +72,44 @@ function qualifiedMacros(
   return defs.size === 1 ? [...defs.values()] : [];
 }
 
-function firstLocalMacroPositions(file: ParsedFile): ReadonlyMap<string, SourcePosition> {
-  const positions = new Map<string, SourcePosition>();
-  for (const def of rustMacroDefs(file)) {
+interface TextualMacro {
+  readonly at: SourcePosition;
+  readonly name: string;
+  readonly def: SymbolDefinition;
+}
+
+const positionOrder = (a: SourcePosition, b: SourcePosition): number =>
+  a.startLine - b.startLine || a.startCol - b.startCol;
+
+function introducedMacros(defs: readonly SymbolDefinition[], at?: SourcePosition): TextualMacro[] {
+  return defs.flatMap((def) => {
     const name = def.qualifiedName?.split('.').at(-1);
-    if (name && def.declarationRange && !positions.has(name))
-      positions.set(name, def.declarationRange);
+    const position = at ?? def.declarationRange;
+    return name && position ? [{ name, def, at: position }] : [];
+  });
+}
+
+function hasNestedMacro(
+  site: ReferenceSite,
+  file: ParsedFile,
+  indexes: ScopeResolutionIndexes,
+): boolean {
+  let scope = indexes.scopeTree.getScope(site.inScope);
+  while (scope && scope.id !== file.moduleScope) {
+    if (
+      scope.bindings
+        .get(site.name)
+        ?.some(
+          ({ def }) =>
+            def.type === 'Macro' &&
+            def.declarationRange &&
+            precedes(def.declarationRange, site.atRange),
+        )
+    )
+      return true;
+    scope = scope.parent === null ? undefined : indexes.scopeTree.getScope(scope.parent);
   }
-  return positions;
+  return false;
 }
 
 function crateMacroRead(
@@ -128,65 +158,66 @@ export function populateRustMacroScopes(
     scope.set(name, refs);
   };
 
-  const lent = new Map<string, readonly SymbolDefinition[]>();
-  /** The macros a `#[macro_use] mod` lends its parent: its own and those it is lent. */
-  const lentBy = (path: string): readonly SymbolDefinition[] => {
-    const cached = lent.get(path);
-    if (cached !== undefined) return cached;
-    lent.set(path, []);
-    const file = byPath.get(path);
-    const own = file === undefined ? [] : rustMacroDefs(file);
-    const result = [...own, ...(file === undefined ? [] : macroUseChildren(file, Infinity))];
-    lent.set(path, result);
-    return result;
+  const introductions = new Map<string, readonly TextualMacro[]>();
+  const eventsOf = (file: ParsedFile): readonly TextualMacro[] => {
+    const cached = introductions.get(file.filePath);
+    if (cached) return cached;
+    introductions.set(file.filePath, []);
+    const events = introducedMacros(rustMacroDefs(file));
+    for (const mod of rustMacroFactsOf(file).mods) {
+      if (!mod.macroUse) continue;
+      const path = rustLayoutChildFile(file.filePath, mod.name, context, files);
+      const child = path === null ? undefined : byPath.get(path);
+      if (!child) continue;
+      const at = { startLine: mod.line, startCol: mod.column ?? 0 };
+      for (const entry of eventsOf(child)) events.push({ ...entry, at });
+    }
+    events.sort((a, b) => positionOrder(a.at, b.at));
+    introductions.set(file.filePath, events);
+    return events;
   };
-  /** Macros `file`'s `#[macro_use]` children declared before `line` lend it. */
-  const macroUseChildren = (file: ParsedFile, line: number): readonly SymbolDefinition[] =>
-    rustMacroFactsOf(file).mods.flatMap((mod) => {
-      if (!mod.macroUse || mod.line >= line) return [];
-      const child = rustLayoutChildFile(file.filePath, mod.name, context, files);
-      return child === null ? [] : lentBy(child);
-    });
 
-  const inherited = new Map<string, readonly SymbolDefinition[]>();
-  /** Macros textually in scope where the parent module declares `path`. */
-  const inheritedBy = (path: string): readonly SymbolDefinition[] => {
+  const inherited = new Map<string, ReadonlyMap<string, SymbolDefinition>>();
+  const inheritedBy = (path: string): ReadonlyMap<string, SymbolDefinition> => {
     const cached = inherited.get(path);
-    if (cached !== undefined) return cached;
-    inherited.set(path, []);
+    if (cached) return cached;
+    const visible = new Map<string, SymbolDefinition>();
+    inherited.set(path, visible);
     const parentPath = rustLayoutParentFile(path, context, files);
     const parent = parentPath === null ? undefined : byPath.get(parentPath);
-    const decl =
-      parent === undefined
-        ? undefined
-        : rustMacroFactsOf(parent).mods.find((mod) => mod.name === rustModuleName(path));
-    const result =
-      parent === undefined || decl === undefined
-        ? []
-        : [
-            ...inheritedBy(parent.filePath),
-            ...rustMacroDefs(parent, (fact) => fact.line < decl.line),
-            ...macroUseChildren(parent, decl.line),
-          ];
-    inherited.set(path, result);
-    return result;
+    if (!parent) return visible;
+    const decl = rustMacroFactsOf(parent).mods.find((m) => m.name === rustModuleName(path));
+    if (!decl) return visible;
+    for (const [name, def] of inheritedBy(parent.filePath)) visible.set(name, def);
+    const at = { startLine: decl.line, startCol: decl.column ?? 0 };
+    for (const event of eventsOf(parent)) {
+      if (!precedes(event.at, at)) break;
+      visible.set(event.name, event.def);
+    }
+    return visible;
   };
 
   const bindTextualMacros = (file: ParsedFile): void => {
-    const firstLocal = firstLocalMacroPositions(file);
-    const inherited = new Map<string, SymbolDefinition>();
-    for (const def of [...inheritedBy(file.filePath), ...macroUseChildren(file, Infinity)]) {
-      const name = def.qualifiedName?.split('.').pop();
-      if (name) inherited.set(name, def);
+    const visible = new Map(inheritedBy(file.filePath));
+    const events = eventsOf(file);
+    const introduced = new Set(events.map((event) => event.name));
+    for (const [name, def] of visible) {
+      if (!introduced.has(name)) bind(file.moduleScope, name, def);
     }
-    for (const [name, def] of inherited) {
-      if (!firstLocal.has(name)) bind(file.moduleScope, name, def);
-    }
-    for (const site of file.referenceSites) {
-      if (site.kind !== 'macro') continue;
-      const local = firstLocal.get(site.name);
-      const def = inherited.get(site.name);
-      if (local && def && precedes(site.atRange, local)) bind(site.inScope, site.name, def);
+    const sites = file.referenceSites.filter(
+      (site) => site.kind === 'macro' && introduced.has(site.name),
+    );
+    sites.sort((a, b) => positionOrder(a.atRange, b.atRange));
+    let next = 0;
+    for (const site of sites) {
+      while (next < events.length && precedes(events[next].at, site.atRange)) {
+        const event = events[next];
+        visible.set(event.name, event.def);
+        next++;
+      }
+      const def = visible.get(site.name);
+      if (def && def.filePath !== file.filePath && !hasNestedMacro(site, file, indexes))
+        bind(site.inScope, site.name, def);
     }
   };
 

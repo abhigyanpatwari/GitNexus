@@ -539,6 +539,8 @@ export interface Callsite {
 export interface ImportEdge {
   /** Namespace subset surviving the import path and its collisions. */
   readonly bindingNamespaces?: readonly string[];
+  /** Namespaces with competing targets still block an enclosing name. */
+  readonly ambiguousNamespaces?: readonly string[];
   readonly nameFilters?: ParsedImport['nameFilters'];
   readonly atRange?: Range;
   /** How this scope sees the imported name (after alias). */

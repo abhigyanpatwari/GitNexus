@@ -18,7 +18,7 @@
  * collides nor binds. Without evidence the prior behaviour is unchanged.
  */
 import { describe, it, expect } from 'vitest';
-import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedImport, ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import { finalizeScopeModel } from '../../../src/core/ingestion/finalize-orchestrator.js';
 
 import { lookupNameClaim } from '../../../src/core/ingestion/scope-resolution/scope/walkers.js';
@@ -297,6 +297,46 @@ describe('export * collisions with export evidence', () => {
 describe('wildcard collisions confined to their namespace', () => {
   const byKind = (d: SymbolDefinition): readonly string[] =>
     d.type === 'Class' ? ['type'] : ['value'];
+
+  it('audits only the namespaces still ambiguous after an inherited explicit export', () => {
+    const sources = ['left', 'right', 'chosen'].map((name) =>
+      mkFile(name, {
+        localDefs: [
+          def(name + ':value', name, 'Function', 'x'),
+          ...(name === 'chosen' ? [] : [def(name + ':type', name, 'Class', 'x')]),
+        ],
+      }),
+    );
+    const publish = (targetRaw: string): ParsedImport => ({
+      kind: 'reexport',
+      importedName: 'x',
+      localName: 'x',
+      targetRaw,
+    });
+    const middle = mkFile('middle', { parsedImports: [publish('chosen')] });
+    const barrel = mkFile('barrel', {
+      parsedImports: [
+        publish('middle'),
+        { kind: 'wildcard', targetRaw: 'left' },
+        { kind: 'wildcard', targetRaw: 'right' },
+      ],
+    });
+    const result = finalizeScopeModel([...sources, middle, barrel], {
+      hooks: {
+        resolveImportTarget: (name) => name,
+        wildcardCollisionIsAmbiguous: true,
+        wildcardCollisionNamespaces: byKind,
+        filterWildcardNames: (_scope, names) => names,
+      },
+    });
+    expect(
+      result.imports.edgesAt(barrel.moduleScope)?.find((edge) => edge.kind === 'reexport')
+        ?.targetDefId,
+    ).toBe('chosen:value');
+    expect(result.stats.ambiguousWildcardExports).toEqual([
+      { filePath: 'barrel', name: 'x', candidateDefIds: ['left:type', 'right:type'] },
+    ]);
+  });
 
   function throughBarrel(namespaces?: (d: SymbolDefinition) => readonly string[]) {
     const sources = [

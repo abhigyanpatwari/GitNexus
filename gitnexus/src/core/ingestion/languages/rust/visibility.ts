@@ -55,19 +55,35 @@ function cfgOperands(tree: SyntaxNode): SyntaxNode[][] {
   return groups;
 }
 
-export function* rustCfgAttributes(node: SyntaxNode): Generator<SyntaxNode> {
+/** A nested cfg applies only when every enclosing cfg_attr predicate holds. */
+function* cfgGates(
+  name: string | undefined,
+  args: SyntaxNode | null | undefined,
+  conditional = false,
+): Generator<boolean | undefined> {
+  if (!args || (name !== 'cfg' && name !== 'cfg_attr')) return;
+  const [predicate, ...attributes] = cfgOperands(args);
+  const enabled = cfgPredicate(predicate ?? []);
+  if (name === 'cfg') {
+    yield conditional && enabled !== true ? undefined : enabled;
+    return;
+  }
+  if (enabled === false) return;
+  for (const [attribute, tree] of attributes) {
+    yield* cfgGates(attribute?.text, tree, conditional || enabled === undefined);
+  }
+}
+
+export function* rustCfgAttributes(node: SyntaxNode): Generator<boolean | undefined> {
   for (let attr = node.previousNamedSibling; attr; attr = attr.previousNamedSibling) {
     if (isComment(attr)) continue;
     if (attr.type !== 'attribute_item') break;
     const spec = attr.firstNamedChild;
-    if (spec?.firstNamedChild?.text === 'cfg') yield spec;
+    yield* cfgGates(spec?.firstNamedChild?.text, spec?.childForFieldName('arguments'));
   }
 }
 
 export function isExcludedRustItem(node: SyntaxNode): boolean {
-  for (const spec of rustCfgAttributes(node)) {
-    const args = spec.childForFieldName('arguments');
-    if (args && cfgPredicate(cfgOperands(args)[0] ?? []) === false) return true;
-  }
+  for (const enabled of rustCfgAttributes(node)) if (enabled === false) return true;
   return false;
 }

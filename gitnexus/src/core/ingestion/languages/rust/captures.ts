@@ -1,5 +1,6 @@
 import type { Capture, CaptureMatch } from 'gitnexus-shared';
 import {
+  findAncestorBeforeBoundary,
   findChild,
   nodeIfType,
   nodeToCapture,
@@ -169,6 +170,7 @@ export interface RustMacroFacts {
   readonly mods: readonly {
     readonly name: string;
     readonly line: number;
+    readonly column?: number;
     readonly macroUse: boolean;
   }[];
 }
@@ -177,7 +179,7 @@ const macroFactsByFile = new Map<string, RustMacroFacts>();
 
 function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
   const macros: { name: string; line: number; exported: boolean }[] = [];
-  const mods: { name: string; line: number; macroUse: boolean }[] = [];
+  const mods: { name: string; line: number; column: number; macroUse: boolean }[] = [];
   for (const node of root.namedChildren) {
     const name = node.childForFieldName('name')?.text;
     if (name === undefined) continue;
@@ -185,7 +187,12 @@ function rustMacroFacts(root: SyntaxNode): RustMacroFacts {
     if (node.type === 'macro_definition') {
       macros.push({ name, line, exported: hasAttribute(node, 'macro_export') });
     } else if (node.type === 'mod_item' && node.childForFieldName('body') === null) {
-      mods.push({ name: name.replace(/^r#/, ''), line, macroUse: hasAttribute(node, 'macro_use') });
+      mods.push({
+        name: name.replace(/^r#/, ''),
+        line,
+        column: node.startPosition.column,
+        macroUse: hasAttribute(node, 'macro_use'),
+      });
     }
   }
   return { macros, mods, moduleDeclarations: rustModuleDeclarations(root) };
@@ -196,6 +203,30 @@ export function collectRustCaptureSideChannel(filePath: string): RustMacroFacts 
   const facts = macroFactsByFile.get(filePath);
   macroFactsByFile.delete(filePath);
   return facts;
+}
+
+const FILE_ROOT = new Set(['source_file']);
+const NESTED_MACRO_SCOPES = new Set([
+  'block',
+  'function_item',
+  'mod_item',
+  'impl_item',
+  'trait_item',
+]);
+
+/** File-level initializers share a module scope across declarations. Give each
+ * such invocation a lookup scope for the textual binding at its position. */
+function appendFileMacroScope(
+  out: CaptureMatch[],
+  lendsMacros: boolean,
+  invocation?: SyntaxNode,
+): void {
+  if (
+    lendsMacros &&
+    invocation &&
+    findAncestorBeforeBoundary(invocation, FILE_ROOT, NESTED_MACRO_SCOPES)
+  )
+    out.push({ '@scope.block': nodeToCapture('@scope.block', invocation) });
 }
 
 export function emitRustScopeCaptures(
@@ -223,6 +254,7 @@ export function emitRustScopeCaptures(
   const rawMatches = getRustScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
   const nameClaims = collectRustNameClaims(tree.rootNode);
+  const lendsMacros = facts.mods.some((mod) => mod.macroUse);
 
   for (const m of rawMatches) {
     const grouped: Record<string, Capture> = {};
@@ -239,6 +271,7 @@ export function emitRustScopeCaptures(
       nodeMap[tag] = c.node;
     }
     if (Object.keys(grouped).length === 0) continue;
+    appendFileMacroScope(out, lendsMacros, nodeMap['@reference.macro']);
 
     const scopeTag = Object.keys(nodeMap).find((tag) => tag.startsWith('@scope.'));
     if (scopeTag !== undefined) {

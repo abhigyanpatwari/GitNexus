@@ -142,6 +142,33 @@ function usableBindings(
   );
 }
 
+/** An import claims only the namespaces its path retained. An unlinked claim
+ * still owns its spelling when no import evidence narrows that declaration. */
+function ownsImportOrBinding(
+  selected: ScopeClaimSelection,
+  bindings: readonly BindingRef[],
+  imports: readonly ImportEdge[],
+  visibleImports: readonly ImportEdge[],
+  purpose: NameLookupOptions['purpose'] = 'value',
+): boolean {
+  if (
+    visibleImports.length > 0 ||
+    imports.some((edge) => edge.ambiguousNamespaces?.includes(purpose))
+  )
+    return true;
+  if (
+    selected.status === 'selected' &&
+    ((imports.length === 0 && bindings.length === 0) ||
+      selected.claims.some((claim) => claim.kind !== 'import'))
+  )
+    return true;
+  return bindings.some(
+    ({ via }) =>
+      via?.ambiguousNamespaces?.includes(purpose) ||
+      (via?.bindingNamespaces?.includes(purpose) ?? true),
+  );
+}
+
 /** Expose provenance only in namespaces retained by the import path. */
 function usableImports(
   imports: readonly ImportEdge[],
@@ -404,10 +431,9 @@ export function lookupLexicalName(
     const typeFactOwnsName =
       ownType !== undefined &&
       !(scope.lookupPolicy?.nameClaimsComplete && isInferredWrite(ownType.source));
+    const visibleImports = usableImports(imports, options.purpose);
     const owns =
-      selected.status === 'selected' ||
-      bindings.length > 0 ||
-      imports.length > 0 ||
+      ownsImportOrBinding(selected, bindings, imports, visibleImports, options.purpose) ||
       scope.ownsReceivers?.has(name) === true ||
       (!hasClaimsForName && (scope.lexicalNames?.has(name) === true || typeFactOwnsName));
     if (owns) {
@@ -451,11 +477,10 @@ export function lookupLexicalName(
       )
         typeBinding = carriedConstructor;
       const usable = usableBindings(bindings, options.purpose);
-      imports = usableImports(imports, options.purpose);
       return {
         status:
           usable.length > 0 ||
-          imports.some(
+          visibleImports.some(
             (e) => e.kind === 'namespace' && e.targetFile !== null && e.linkStatus !== 'unresolved',
           )
             ? 'resolved'
@@ -463,7 +488,7 @@ export function lookupLexicalName(
         scope,
         typeBinding,
         bindings: usable,
-        imports,
+        imports: visibleImports,
         claims: selected.claims,
       };
     }

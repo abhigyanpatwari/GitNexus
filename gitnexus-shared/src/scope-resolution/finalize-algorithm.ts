@@ -107,6 +107,7 @@ export interface ImportItem {
   readonly def: SymbolDefinition;
   readonly restrictions?: readonly ClosureRestriction[];
   readonly namespaces?: readonly string[];
+  readonly ambiguousNamespaces?: readonly string[];
 }
 
 type PublishedItem = SymbolDefinition | ImportItem;
@@ -487,7 +488,9 @@ export function finalize(input: FinalizeInput, hooks: FinalizeHooks): FinalizeOu
       : new Map<string, ReadonlySet<string>>();
   for (const [filePath, byName] of ambiguityByFile) {
     // A wildcard collision refuses only its namespaces' keys (`closureAdmits`).
-    const refused = [...byName.values()].flatMap((ambiguity) => ambiguity.refusedKeys);
+    const refused = [...byName.values()].flatMap((ambiguity) => [
+      ...ambiguity.candidatesByKey.keys(),
+    ]);
     ambiguousByFile.set(filePath, new Set(refused));
     if (bindingAmbiguousByFile === ambiguousByFile) continue;
     const named = [...byName].filter(([, ambiguity]) => ambiguity.kind !== 'wildcard');
@@ -546,15 +549,16 @@ export function finalize(input: FinalizeInput, hooks: FinalizeHooks): FinalizeOu
   // no expanded edge, yet its importers were refused through the closure just
   // the same, and that refusal must still be visible. Named-vs-named conflicts
   // remain refused above but are not export-star collisions in this audit.
-  const ambiguousWildcardExports: AmbiguousWildcardExport[] = [
+  const ambiguousWildcardExports = [
     ...(moduleExports?.ambiguities ?? []),
+    ...reportedWildcardExports(
+      ambiguityByFile,
+      byFilePath,
+      moduleEdgeIndex,
+      namespacesOf,
+      getReexportClosures,
+    ),
   ];
-  for (const [filePath, byName] of ambiguityByFile) {
-    for (const [name, ambiguity] of byName) {
-      if (ambiguity.kind !== 'wildcard') continue;
-      ambiguousWildcardExports.push({ filePath, name, candidateDefIds: ambiguity.candidateDefIds });
-    }
-  }
 
   for (const scc of sccs) {
     const sccFiles = new Set(scc.files);
@@ -1716,9 +1720,7 @@ function isNamedReexport(draft: ImportEdgeDraft): draft is ImportEdgeDraft & {
  */
 interface ReexportAmbiguity {
   readonly kind: 'named' | 'wildcard';
-  readonly candidateDefIds: readonly string[];
-  /** Re-export closure keys refused: the name, or `WildcardCollision.keys`. */
-  readonly refusedKeys: readonly string[];
+  readonly candidatesByKey: ReadonlyMap<string, readonly string[]>;
 }
 
 function collectAmbiguityByFile(
@@ -1738,15 +1740,16 @@ function collectAmbiguityByFile(
     for (const name of collectAmbiguousReexports(drafts, byFilePath)) {
       byName.set(name, {
         kind: 'named',
-        candidateDefIds: namedReexportCandidates(drafts, byFilePath, name, topLevelOnly),
-        refusedKeys: [name],
+        candidatesByKey: new Map([
+          [name, namedReexportCandidates(drafts, byFilePath, name, topLevelOnly)],
+        ]),
       });
     }
     // Wildcard-vs-wildcard is a language rule (`FinalizeHooks.
     // wildcardCollisionIsAmbiguous`): ECMAScript excludes the name, C++
     // overloads it. Without the opt-in this half stays first-wins.
     if (wildcardCollisionIsAmbiguous) {
-      for (const [name, { ids, keys }] of collectAmbiguousWildcards(
+      for (const [name, candidatesByKey] of collectAmbiguousWildcards(
         file,
         drafts,
         byFilePath,
@@ -1756,8 +1759,7 @@ function collectAmbiguityByFile(
         if (byName.has(name)) continue;
         byName.set(name, {
           kind: 'wildcard',
-          candidateDefIds: Object.freeze(ids),
-          refusedKeys: Object.freeze(keys),
+          candidatesByKey,
         });
       }
     }
@@ -1972,9 +1974,8 @@ function conflictingWildcardSources(
     if (byTarget.size < 2) continue;
     const ids = new Set([...byTarget.values()].flatMap((set) => [...set]));
     if (ids.size < 2) continue;
-    const collision = conflicting.get(name) ?? { ids: [], keys: [] };
-    for (const id of ids) if (!collision.ids.includes(id)) collision.ids.push(id);
-    collision.keys.push(key);
+    const collision = conflicting.get(name) ?? new Map<string, readonly string[]>();
+    collision.set(key, [...ids]);
     conflicting.set(name, collision);
   }
   return conflicting;
@@ -2011,14 +2012,53 @@ function collectAmbiguousWildcards(
   return conflictingWildcardSources(providers);
 }
 
-/**
- * A name two wildcard sources collide on: the declarations involved, and the
- * closure keys refused — the name, or with namespaces `name\0namespace` for
- * each namespace the collision is in, leaving the others to bind.
- */
-interface WildcardCollision {
-  readonly ids: string[];
-  readonly keys: string[];
+/** The distinct declarations competing for each refused namespace key. */
+type WildcardCollision = Map<string, readonly string[]>;
+
+function wildcardWitnesses(
+  name: string,
+  ambiguity: ReexportAmbiguity,
+  entry: ReexportClosureEntry | undefined,
+  file: FinalizeFile,
+  namespacesOf: NamespacesOf,
+): string[] {
+  const items = entry ? [entry, ...(entry.alsoDefs ?? [])] : [];
+  const occupied = new Set(items.flatMap((item) => wildcardKeys(name, item, file, namespacesOf)));
+  return [
+    ...new Set(
+      [...ambiguity.candidatesByKey].flatMap(([key, ids]) => (occupied.has(key) ? [] : ids)),
+    ),
+  ];
+}
+
+function reportedWildcardExports(
+  ambiguities: ReadonlyMap<string, ReadonlyMap<string, ReexportAmbiguity>>,
+  files: ReadonlyMap<string, FinalizeFile>,
+  drafts: DraftsByFile,
+  namespacesOf: NamespacesOf,
+  getClosures: (file: string) => ReadonlyMap<string, FileReexportClosure>,
+): AmbiguousWildcardExport[] {
+  const reported: AmbiguousWildcardExport[] = [];
+  for (const [filePath, byName] of ambiguities) {
+    for (const [name, ambiguity] of byName) {
+      if (ambiguity.kind !== 'wildcard') continue;
+      const named =
+        namespacesOf &&
+        drafts.get(filePath)?.some((d) => isNamedReexport(d) && d.source.localName === name);
+      // A wildcard cannot publish a refused namespace. Any surviving entry
+      // there therefore came through the explicit name, possibly several hops away.
+      const entry = named ? getClosures(filePath).get(filePath)?.get(name) : undefined;
+      const candidates = wildcardWitnesses(
+        name,
+        ambiguity,
+        entry,
+        files.get(filePath)!,
+        namespacesOf,
+      );
+      if (candidates.length) reported.push({ filePath, name, candidateDefIds: candidates });
+    }
+  }
+  return reported;
 }
 
 function collectAmbiguousReexports(
@@ -2245,7 +2285,22 @@ function admittedCandidate(
   if (!surviving.length) return undefined;
   return surviving.length === available.length
     ? candidate
-    : { ...candidate, namespaces: surviving };
+    : {
+        ...candidate,
+        namespaces: surviving,
+        ambiguousNamespaces: collisionNamespaces(candidate, available, surviving),
+      };
+}
+
+function collisionNamespaces(
+  item: { readonly ambiguousNamespaces?: readonly string[] },
+  available: readonly string[],
+  surviving: readonly string[],
+): readonly string[] {
+  return [
+    ...(item.ambiguousNamespaces ?? []),
+    ...available.filter((ns) => !surviving.includes(ns)),
+  ];
 }
 
 /** Every def an inherited closure entry carries, one hop further from `head`. */
@@ -2265,12 +2320,15 @@ function hopFrom(head: string, d: ClosureDef, restrictedFrom?: ClosureRestrictio
   return {
     def: d.def,
     namespaces: d.namespaces,
+    ambiguousNamespaces: d.ambiguousNamespaces,
     restrictions: addRestriction ? [...restrictions, restrictedFrom] : d.restrictions,
     via: d.via === OWN_ITEM_VIA ? Object.freeze([head]) : extendVia(head, d.via),
   };
 }
 
 function coversPath(existing: ClosureDef, incoming: ClosureDef): boolean {
+  if (incoming.ambiguousNamespaces?.some((ns) => !existing.ambiguousNamespaces?.includes(ns)))
+    return false;
   if (existing.namespaces && !incoming.namespaces?.every((ns) => existing.namespaces!.includes(ns)))
     return false;
   return (existing.restrictions ?? []).every((a) =>
@@ -2607,6 +2665,7 @@ function expandedEdge(
   const via = item.via === OWN_ITEM_VIA ? undefined : item.via;
   return {
     ...(item.namespaces && { bindingNamespaces: item.namespaces }),
+    ...(item.ambiguousNamespaces && { ambiguousNamespaces: item.ambiguousNamespaces }),
     localName: name,
     targetFile,
     targetExportedName: name,
@@ -2728,7 +2787,11 @@ function dropCollidingWildcardNames(
       if (remaining.length === 0) continue;
       refused.delete(edge);
       if (remaining.length < available.length)
-        narrowed.set(edge, { ...edge, bindingNamespaces: remaining });
+        narrowed.set(edge, {
+          ...edge,
+          bindingNamespaces: remaining,
+          ambiguousNamespaces: collisionNamespaces(edge, available, remaining),
+        });
     }
   }
   if (refused.size > 0) recordWildcardRefusals(refusals, importingScope, refused);
