@@ -161,6 +161,37 @@ Run `gitnexus setup -c opencode` to also install skills and the auto-loaded plug
 }
 ```
 
+### Reasonix
+
+[Reasonix 2.x](https://reasonix.io/docs/) can run GitNexus as a local MCP server. In the repository you want to explore, run `npx -y gitnexus@latest analyze` to build the index.
+
+To register GitNexus in your Reasonix user configuration, run this once:
+
+```bash
+reasonix mcp add gitnexus -- npx -y gitnexus@latest mcp
+```
+
+On Windows, launch npm's `npx.cmd` shim through `cmd.exe`:
+
+```powershell
+reasonix mcp add gitnexus -- cmd.exe /d /c npx.cmd -y gitnexus@latest mcp
+```
+
+For a project-scoped setup, add the following to `.mcp.json` at the repository root. If the file already exists, merge the `gitnexus` entry into `mcpServers`. On Windows, use `"command": "cmd.exe"` and `"args": ["/d", "/c", "npx.cmd", "-y", "gitnexus@latest", "mcp"]` for that entry.
+
+```json
+{
+  "mcpServers": {
+    "gitnexus": {
+      "command": "npx",
+      "args": ["-y", "gitnexus@latest", "mcp"]
+    }
+  }
+}
+```
+
+From the repository root, run `reasonix mcp get gitnexus` to check the effective configuration. For a project-scoped entry, review the command and run `reasonix mcp enable gitnexus` to approve it in that workspace. Start a Reasonix session in the repository and use `/mcp` to check the server status and tools. If GitNexus cannot find the repository, rerun `npx -y gitnexus@latest analyze` from that repository.
+
 ## Install problems? npm 11 crash · slow cold install · no C++ toolchain
 
 > **On npm 11.x?** `npx` can crash during install with `Cannot destructure property 'package' of 'node.target'` (an npm/arborist bug, before GitNexus runs). Use pnpm instead — it builds the native deps explicitly:
