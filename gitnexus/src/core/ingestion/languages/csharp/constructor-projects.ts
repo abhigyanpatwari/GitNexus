@@ -331,13 +331,26 @@ function fillManifest(root: string, project: string, manifest: ProjectManifest, 
   manifest.references = readReferences(root, project, groups, sdk);
 }
 
+const MAX_MANIFEST_BYTES = 4 * 1024 * 1024;
+
+/** The manifest's text, or undefined when it is too large. One handle, so the size checked is the size read. */
+async function readManifestText(file: string): Promise<string | undefined> {
+  const handle = await fs.open(file, 'r');
+  try {
+    if ((await handle.stat()).size > MAX_MANIFEST_BYTES) return undefined;
+    return await handle.readFile('utf8');
+  } finally {
+    await handle.close();
+  }
+}
+
 async function readManifest(root: string, project: string): Promise<ProjectManifest> {
   const manifest = emptyManifest();
   try {
-    const file = path.join(root, project);
-    if ((await fs.stat(file)).size > 4 * 1024 * 1024) return manifest;
+    const text = await readManifestText(path.join(root, project));
+    if (text === undefined) return manifest;
     // eslint-disable-next-line gitnexus/require-safe-parse -- This parser reads MSBuild XML.
-    const parsed = xml.parse(await fs.readFile(file, 'utf8'), true).Project;
+    const parsed = xml.parse(text, true).Project;
     if (typeof parsed === 'object' && parsed !== null)
       fillManifest(root, project, manifest, parsed);
     else manifest.defaults = undefined;
