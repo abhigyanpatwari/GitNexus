@@ -1820,6 +1820,16 @@ describe('resolveRegistryEntry (#664)', () => {
       expect(err.availableNames).toEqual(['here']);
     }
   });
+
+  it('an empty target does not match an entry whose name is empty', () => {
+    // `analyze --name ""` writes such an entry. The name tier compared the
+    // two empty strings, so `gitnexus remove ""` deleted that index.
+    const unnamed: RegistryEntry = { ...entries[2], name: '' };
+    expect(() => resolveRegistryEntry([unnamed], '')).toThrow(RegistryNotFoundError);
+    expect(() => resolveRegistryEntry([entries[0], unnamed], '')).toThrow(RegistryNotFoundError);
+    // Its path still names it, so it stays removable.
+    expect(resolveRegistryEntry([unnamed], pathW)).toBe(unnamed);
+  });
 });
 
 // ─── canonicalizePath (#1003 review — @evander-wang / @magyargergo) ──
