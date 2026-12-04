@@ -900,4 +900,47 @@ public class BooksController {
     assert.deepEqual(await groupProviders(files), ['GET /api/v1/outer']);
     assert.deepEqual(ingestionRoutes(files), ['GET /api/v1/outer']);
   });
+
+  it('reads a comment-only array as no prefix on both sides', async () => {
+    // A comment is not an element: `{ /* none */ }` is the empty array, which
+    // Spring reads as no prefix, and `main` published these routes.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesController('@RequestMapping({ /* none */ })'),
+    };
+    const expected = ['DELETE /x', 'GET /', 'PATCH /items', 'POST /', 'PUT /'];
+    assert.deepEqual(await groupProviders(files), expected);
+    assert.deepEqual(ingestionRoutes(files), expected);
+  });
+
+  it('emits no @RequestLine consumer under @FeignClient(path = (ApiPaths.V1))', async () => {
+    // The parenthesized path is captured by no query, so only the type-mapping
+    // gate sees that the prefix exists.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CLIENT]: `package com.example;
+import com.example.ApiPaths;
+@FeignClient(name = "books", path = (ApiPaths.V1))
+public interface BooksClient {
+  @RequestLine("GET /rl")
+  String rl();
+}`,
+    };
+    assert.deepEqual(await groupConsumers(files), []);
+  });
+
+  it('keeps every route when constant arrays sit only under non-route members', async () => {
+    // No `path`: the mapping has no prefix member at all, so neither side may
+    // read the constant `produces`/`consumes`/`headers`/`params` arrays as an
+    // unknown prefix. `main` published these routes unprefixed, which is right.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesController(
+        '@RequestMapping(produces = {ApiPaths.JSON}, consumes = {ApiPaths.JSON}, headers = {ApiPaths.H}, params = {ApiPaths.P})',
+      ),
+    };
+    const expected = ['DELETE /x', 'GET /', 'PATCH /items', 'POST /', 'PUT /'];
+    assert.deepEqual(await groupProviders(files), expected);
+    assert.deepEqual(ingestionRoutes(files), expected);
+  });
 });
