@@ -780,15 +780,17 @@ describe('a type-level mapping the extractor cannot read suppresses its routes',
         [CONSTS]: SHAPES_CONSTS,
         [CTL]: shapesType(annotations, 'record BooksController(int x)'),
       };
-      assert.deepEqual(await groupProviders(files), []);
       assert.deepEqual(ingestionRoutes(files), []);
+      // The group side emits nothing for a top-level record today, whatever its
+      // mapping: `findEnclosingClass` skips records, so there is no owner.
+      assert.deepEqual(await groupProviders(files), []);
     });
   }
 
   it('keeps a record controller without a mapping, the empty constant as the literal', async () => {
-    // No type-level prefix: nothing is unknown, so the gate keeps whatever the
-    // extractors emit, and `POST` (constant `ROOT = ""`) lands where `GET`
-    // (literal `""`) does on each side.
+    // No type-level prefix: nothing is unknown, so the gate keeps whatever
+    // ingestion emits, and `POST` (constant `ROOT = ""`) lands where `GET`
+    // (literal `""`) does.
     const files = {
       [CONSTS]: SHAPES_CONSTS,
       [CTL]: shapesType('@RestController', 'record BooksController(int x)'),
@@ -796,8 +798,9 @@ describe('a type-level mapping the extractor cannot read suppresses its routes',
     const ingestion = ingestionRoutes(files);
     assert.ok(ingestion.includes('GET /'), `ingestion: ${ingestion.join(', ')}`);
     assert.equal(ingestion.includes('POST /'), ingestion.includes('GET /'));
-    const group = await groupProviders(files);
-    assert.equal(group.includes('POST /'), group.includes('GET /'));
+    // The group side emits nothing for a top-level record today, whatever its
+    // mapping: `findEnclosingClass` skips records, so there is no owner.
+    assert.deepEqual(await groupProviders(files), []);
   });
 
   it('keeps a record whose mapping has no path member, as one without a mapping', async () => {
@@ -816,7 +819,9 @@ describe('a type-level mapping the extractor cannot read suppresses its routes',
     };
     assert.ok(ingestionRoutes(bare).length > 0);
     assert.deepEqual(ingestionRoutes(files), ingestionRoutes(bare));
-    assert.deepEqual(await groupProviders(files), await groupProviders(bare));
+    // The group side emits nothing for a top-level record today, whatever its
+    // mapping: `findEnclosingClass` skips records, so there is no owner.
+    assert.deepEqual(await groupProviders(files), []);
   });
 
   it('keeps a nested record when neither type has a prefix member', async () => {
@@ -844,8 +849,10 @@ public class BooksController {
       [CONSTS]: SHAPES_CONSTS,
       [CTL]: shapesType('@RequestMapping("/e")', 'enum BooksController', '\n  A;'),
     };
-    assert.deepEqual(await groupProviders(files), []);
     assert.deepEqual(ingestionRoutes(files), []);
+    // The group side emits nothing for a top-level enum today, whatever its
+    // mapping: `findEnclosingClass` skips enums, so there is no owner.
+    assert.deepEqual(await groupProviders(files), []);
   });
 
   for (const mapping of [
