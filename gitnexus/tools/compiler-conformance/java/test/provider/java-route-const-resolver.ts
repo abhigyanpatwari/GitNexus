@@ -20,6 +20,8 @@
  *  - same-package simple-name collision floors to skip across Maven modules
  *  - FQN-qualified annotation value (4 occurrences)
  *  - unresolvable references floor to skip (never a phantom path)
+ *  - an empty-valued constant folds to `''` (success), distinct from the
+ *    `null` skip floor
  *
  * NOT covered, deliberately: the vendor alias `@WinPostMapping`. The corpus is
  * dominated by it, but Spring alias recognition is an EXACT-NAME map
@@ -1012,14 +1014,6 @@ describe('an empty fold is a success, not a skip', () => {
   // spelling alone.
   const EMPTY = 'src/main/java/com/example/Paths.java';
 
-  it('folds a constant whose value is the empty string', () => {
-    const repo = repoOf({
-      [EMPTY]: `package com.example;
-public class Paths { public static final String ROOT = ""; }`,
-    });
-    expect(foldJavaOperands(EMPTY, [{ kind: 'ref', name: 'ROOT' }], repo)).toBe('');
-  });
-
   it('concatenating empty constants folds to the empty string', () => {
     const repo = repoOf({
       [EMPTY]: `package com.example;
@@ -1028,7 +1022,7 @@ public class Paths {
   public static final String B = "";
 }`,
     });
-    expect(
+    assert.equal(
       foldJavaOperands(
         EMPTY,
         [
@@ -1037,7 +1031,8 @@ public class Paths {
         ],
         repo,
       ),
-    ).toBe('');
+      '',
+    );
   });
 
   it('still floors to skip when a piece is genuinely unresolvable', () => {
@@ -1047,7 +1042,30 @@ public class Paths {
       [EMPTY]: `package com.example;
 public class Paths { public static final String ROOT = compute(); }`,
     });
-    expect(foldJavaOperands(EMPTY, [{ kind: 'ref', name: 'ROOT' }], repo)).toBeNull();
+    assert.equal(foldJavaOperands(EMPTY, [{ kind: 'ref', name: 'ROOT' }], repo), null);
+  });
+
+  it('floors to skip when an empty piece precedes an unresolvable one', () => {
+    // Order matters: the empty constant comes FIRST, so an empty accumulator
+    // must not mask the later failure.
+    const repo = repoOf({
+      [EMPTY]: `package com.example;
+public class Paths {
+  public static final String ROOT = "";
+  public static final String BAD = compute();
+}`,
+    });
+    assert.equal(
+      foldJavaOperands(
+        EMPTY,
+        [
+          { kind: 'ref', name: 'ROOT' },
+          { kind: 'ref', name: 'BAD' },
+        ],
+        repo,
+      ),
+      null,
+    );
   });
 
   it('agrees with resolveJavaConstant, which never collapsed empty to null', () => {
@@ -1060,7 +1078,7 @@ public class Paths { public static final String ROOT = compute(); }`,
       [EMPTY]: `package com.example;
 public class Paths { public static final String ROOT = ""; }`,
     });
-    expect(resolveJavaConstant(EMPTY, 'ROOT', repo)).toBe('');
-    expect(foldJavaOperands(EMPTY, [{ kind: 'ref', name: 'ROOT' }], repo)).toBe('');
+    assert.equal(resolveJavaConstant(EMPTY, 'ROOT', repo), '');
+    assert.equal(foldJavaOperands(EMPTY, [{ kind: 'ref', name: 'ROOT' }], repo), '');
   });
 });

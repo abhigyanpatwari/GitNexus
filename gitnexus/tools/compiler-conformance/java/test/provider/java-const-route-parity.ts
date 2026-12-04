@@ -15,6 +15,7 @@
  *     unprefixed would publish a path the application does not serve;
  *   • without a repo context the group side emits nothing (the documented skip
  *     floor, and the branch that makes the 1-arg guards blind);
+ *   • an empty-valued constant behaves as the literal `""` on each side;
  *   • literal routes are untouched.
  */
 
@@ -319,15 +320,20 @@ public class RootController {
   public void root() {}
 }`;
 
-  it('resolves the constant spelling to the same path as the literal one', () => {
+  it('resolves the constant spelling to the same path as the literal one', async () => {
     const literal = { [CTL]: controller('""') };
     const constant = { [CONSTS]: ROOT_CONSTS, [CTL]: controller('ApiPaths.ROOT') };
 
-    expect(groupProviders(constant)).toEqual(groupProviders(literal));
-    expect(ingestionRoutes(constant)).toEqual(ingestionRoutes(literal));
+    // Premise: the literal spelling emits the route on each side. Without it,
+    // the comparison below would also pass with both sides empty.
+    assert.deepEqual(await groupProviders(literal), ['GET /api/v1/']);
+    assert.deepEqual(ingestionRoutes(literal), ['GET /api/v1']);
+
+    assert.deepEqual(await groupProviders(constant), await groupProviders(literal));
+    assert.deepEqual(ingestionRoutes(constant), ingestionRoutes(literal));
   });
 
-  it('emits the route on both sides rather than dropping it', () => {
+  it('emits the route on both sides; pins the pre-existing trailing-slash divergence', async () => {
     // Deliberately NOT asserting the two sides produce the same string here.
     // They do not, and they did not before this change either: measured on the
     // LITERAL spelling, which no part of this change touches, the group side
@@ -338,7 +344,7 @@ public class RootController {
     // above is what pins the parity that this change is responsible for —
     // constant behaves as literal, on each side.
     const files = { [CONSTS]: ROOT_CONSTS, [CTL]: controller('ApiPaths.ROOT') };
-    expect(groupProviders(files)).toEqual(['GET /api/v1/']);
-    expect(ingestionRoutes(files)).toEqual(['GET /api/v1']);
+    assert.deepEqual(await groupProviders(files), ['GET /api/v1/']);
+    assert.deepEqual(ingestionRoutes(files), ['GET /api/v1']);
   });
 });
