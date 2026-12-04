@@ -289,8 +289,8 @@ function acceptsCall(def: SymbolDefinition, arity: number | undefined, shift: nu
 /** Built-in parameter types each literal argument type converts to
  *  implicitly (C# §10.2.3, §10.2.11). An integer literal may be any
  *  integral or real type (constant conversions and suffixes), so it only
- *  rules out `bool`, `string` and `char`. `double` is left out: the
- *  capture labels `0.18m` and `1f` as `double` too. */
+ *  rules out `bool`, `string` and `char`. Real literals are typed by
+ *  suffix: `float` widens to `double`, and neither converts to `decimal`. */
 const INTEGER_TARGETS = ['sbyte', 'byte', 'short', 'ushort', 'int', 'uint', 'long', 'ulong'];
 const REAL_TARGETS = ['float', 'double', 'decimal'];
 const LITERAL_TARGETS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
@@ -299,6 +299,9 @@ const LITERAL_TARGETS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
     'char',
     new Set(['char', 'ushort', 'int', 'uint', 'long', 'ulong', 'nint', 'nuint', ...REAL_TARGETS]),
   ],
+  ['float', new Set(['float', 'double'])],
+  ['double', new Set(['double'])],
+  ['decimal', new Set(['decimal'])],
   ['bool', new Set(['bool'])],
   ['string', new Set(['string'])],
 ]);

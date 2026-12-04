@@ -598,6 +598,15 @@ function synthesizePrimaryConstructor(typeNode: SyntaxNode): CaptureMatch | null
 
 type SyntaxNode = ReturnType<ReturnType<typeof getCsharpParser>['parse']>['rootNode'];
 
+/** A real literal's type from its suffix (C# §6.4.5.4): `m` is `decimal`,
+ *  `f` is `float`, and `d` or no suffix is `double`. */
+function realLiteralType(text: string): string {
+  const suffix = text.at(-1)?.toLowerCase();
+  if (suffix === 'm') return 'decimal';
+  if (suffix === 'f') return 'float';
+  return 'double';
+}
+
 /** Infer a C# argument's static type from literal / constructor
  *  patterns. Returns `''` when the arg has no statically-derivable
  *  type (e.g. identifier — would require full type inference). */
@@ -609,7 +618,7 @@ function inferArgType(argNode: SyntaxNode): string {
     case 'integer_literal':
       return 'int';
     case 'real_literal':
-      return 'double';
+      return realLiteralType(expr.text);
     case 'string_literal':
     case 'verbatim_string_literal':
     case 'interpolated_string_expression':

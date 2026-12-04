@@ -39,6 +39,8 @@ const MODELS = `namespace Shop.Models
         public string Tag(string label) { return label; }
         // Applicable to an int argument (implicit int -> long), so it hides Weigh(this Order, int).
         public decimal Weigh(long grams) { return grams; }
+        // Takes a \`decimal\` literal but not a \`double\` or \`float\` one.
+        public decimal Scale(decimal factor) { return factor; }
     }
 
     public interface IAuditable
@@ -72,6 +74,7 @@ namespace Shop.Extensions
         public static string Pad(this Order order, string pattern) => "pattern";
         public static string Tag(this Order order, int code) => "code";
         public static decimal Weigh(this Order order, int grams) => grams;
+        public static double Scale(this Order order, double factor) => factor;
     }
 
     public static class EntityExtensions
@@ -159,6 +162,14 @@ namespace Shop.App
 
         // Instance Weigh(long) accepts an int, so it wins over the extension.
         public decimal WeighInstance(Order order) => order.Weigh(5);
+
+        // Instance Scale(decimal) takes \`1.5m\` but not \`1.5\` or \`1.5f\`:
+        // there is no implicit double -> decimal or float -> decimal conversion.
+        public decimal ScaleByDecimal(Order order) => order.Scale(1.5m);
+
+        public double ScaleByDouble(Order order) => order.Scale(1.5);
+
+        public double ScaleByFloat(Order order) => order.Scale(1.5f);
 
         // Compound receivers: a property access and a call result.
         public decimal PropertyReceiver(Cart cart) => cart.Current.WithTax(0.1m);
@@ -384,6 +395,22 @@ const ROWS: readonly Row[] = [
     source: 'WeighInstance',
     member: 'Weigh',
     targets: [`Method:${MODELS_FILE}:Order.Weigh#1`],
+  },
+  // Real literals by suffix: only \`m\` converts to the instance \`decimal\`.
+  {
+    source: 'ScaleByDecimal',
+    member: 'Scale',
+    targets: [`Method:${MODELS_FILE}:Order.Scale#1`],
+  },
+  {
+    source: 'ScaleByDouble',
+    member: 'Scale',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.Scale#2`],
+  },
+  {
+    source: 'ScaleByFloat',
+    member: 'Scale',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.Scale#2`],
   },
   // Compound receivers reach the hook through the shared all-calls path.
   {
