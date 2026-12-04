@@ -919,9 +919,11 @@ export function emitFreeCallFallback(
           scopes.nameFallbackFiles?.has(parsed.filePath) === false ||
           scopes.nameFallbackFiles?.has(vetoCandidate.filePath) === false ||
           importsPrivateDeclaration ||
+          refusedWildcardCandidate(scopes, site, vetoCandidate.nodeId) ||
           // Re-exports publish names without binding them in the barrel.
           scopes.moduleExports?.isReexported(parsed.filePath, site.name) ||
           options.isGlobalNameFallbackPlausible?.({
+            scopes,
             callerParsed: parsed,
             candidate: vetoCandidate,
             resolutionConfig: options.resolutionConfig,
@@ -1554,6 +1556,23 @@ function pickConstructorOrClass(
     if (narrowed !== undefined) return narrowed;
   }
   return ctors[0]!;
+}
+
+/** Whether a wildcard binding of this name to `id` was refused in the call's scope or an enclosing one. */
+function refusedWildcardCandidate(
+  scopes: ScopeResolutionIndexes,
+  site: { readonly name: string; readonly inScope: string; readonly rawQualifiedName?: string },
+  id: string,
+): boolean {
+  const refusals = scopes.stats.refusedWildcardBindings;
+  if (!refusals || site.rawQualifiedName !== undefined) return false;
+  let scope = scopes.scopeTree.getScope(site.inScope);
+  while (scope) {
+    if (refusals.get(scope.id)?.get(site.name)?.has(id)) return true;
+    if (scope.parent === null) break;
+    scope = scopes.scopeTree.getScope(scope.parent);
+  }
+  return false;
 }
 
 /** Find a unique workspace-wide class-like def by simple name, for a
