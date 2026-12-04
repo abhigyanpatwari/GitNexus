@@ -721,6 +721,36 @@ describe('cleanup replacement the syntax cannot place', () => {
       'from resource import Resource\nsetattr(*(Resource,), *("close", None))\n',
       'CONTAINS',
     ],
+    [
+      'an unbound object.__setattr__ on the instance',
+      'plugin.py',
+      `${yielded}object.__setattr__(item, "close", lambda: None)\n`,
+      'CONTAINS',
+    ],
+    [
+      'a bound __setattr__ on the instance',
+      'plugin.py',
+      `${yielded}item.__setattr__("close", lambda: None)\n`,
+      'CONTAINS',
+    ],
+    [
+      'an unbound type.__delattr__ on the class',
+      'plugin.py',
+      'from resource import Resource\ntype.__delattr__(Resource, "close")\n',
+      'CONTAINS',
+    ],
+    [
+      'a splatted object.__setattr__',
+      'plugin.py',
+      `${yielded}args = (item, "close", None)\nobject.__setattr__(*args)\n`,
+      'CONTAINS',
+    ],
+    [
+      'an object.__setattr__ of an unrelated attribute',
+      'plugin.py',
+      `${yielded}object.__setattr__(item, "note", True)\nitem.__setattr__("note", True)\n`,
+      'OWNS_RESOURCE',
+    ],
     ['an aliased setattr in a module', 'plugin.py', aliased, 'CONTAINS'],
     [
       'an aliased setattr in a notebook cell',

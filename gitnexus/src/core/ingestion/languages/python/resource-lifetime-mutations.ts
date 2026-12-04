@@ -19,6 +19,11 @@ type Value =
 
 type Name = Extract<Value, { kind: 'name' }>;
 const mutators = new Set(['setattr', 'delattr']);
+/** Positional arity of the unbound form, e.g. `object.__setattr__(obj, name, value)`. */
+const dunderMutators = new Map([
+  ['__setattr__', 3],
+  ['__delattr__', 2],
+]);
 const nextBuiltin = new Set(['next']);
 /** Free calls that can bind a module-level name the index never sees assigned. */
 const namespaceWriters = new Set(['globals', 'locals', 'vars', 'exec', 'eval', 'setattr']);
@@ -210,7 +215,34 @@ function mutationArguments(args: SyntaxNode): (SyntaxNode | null)[] {
   return prefix;
 }
 
+/** A `__setattr__`/`__delattr__` call. Arity tells the unbound
+ * `C.__setattr__(obj, name, value)` from the bound `obj.__setattr__(name, value)`. */
+function recordDunderMutatorCall(node: SyntaxNode, record: RecordWrite): boolean {
+  const fn = unparenthesized(node.childForFieldName('function'));
+  const unbound =
+    fn?.type === 'attribute'
+      ? dunderMutators.get(fn.childForFieldName('attribute')?.text ?? '')
+      : undefined;
+  const args = node.childForFieldName('arguments');
+  if (unbound === undefined || !args) return false;
+  const positional = args.namedChildren.filter(
+    (arg) => arg.type !== 'comment' && arg.type !== 'keyword_argument',
+  );
+  const name = (arg: SyntaxNode | undefined) => {
+    const literal = unparenthesized(arg);
+    return literal && pythonStringLiteral(literal);
+  };
+  if (positional.some((arg) => arg.type === 'list_splat' || arg.type === 'dictionary_splat'))
+    record(null, undefined);
+  else if (positional.length === unbound)
+    record(unparenthesized(positional[0]) ?? null, name(positional[1]));
+  else if (positional.length === unbound - 1)
+    record(unparenthesized(fn!.childForFieldName('object')) ?? null, name(positional[0]));
+  return true;
+}
+
 function recordMutatorCall(node: SyntaxNode, names: ReadonlySet<string>, record: RecordWrite) {
+  if (recordDunderMutatorCall(node, record)) return;
   const callee = value(node.childForFieldName('function'));
   if (
     callee.kind !== 'name' ||
