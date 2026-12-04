@@ -378,7 +378,10 @@ describe('matchRangesToSymbols cost and definition', () => {
       };
     };
     let seed = 11;
-    const next = (n: number) => ((seed = (seed * 1103515245 + 12345) % 2 ** 31), seed % n);
+    const next = (n: number) => (
+      (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff),
+      seed % n
+    );
     for (let trial = 0; trial < 200; trial++) {
       const rows = Array.from({ length: 1 + next(25) }, (_, i) => {
         const start = next(40);
@@ -429,7 +432,10 @@ describe('matchRangesToSymbols cost and definition', () => {
         .sort();
     };
     let seed = 7;
-    const next = (n: number) => ((seed = (seed * 1103515245 + 12345) % 2 ** 31), seed % n);
+    const next = (n: number) => (
+      (seed = (Math.imul(seed, 1103515245) + 12345) & 0x7fffffff),
+      seed % n
+    );
     for (let trial = 0; trial < 300; trial++) {
       const rows = Array.from({ length: 1 + next(12) }, (_, i) => {
         const start = next(30);
