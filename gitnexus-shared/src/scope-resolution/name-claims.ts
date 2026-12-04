@@ -11,6 +11,7 @@ import type {
   SourcePosition,
   TypeRef,
 } from './types.js';
+import { importEdgeNamesFiles } from './import-visibility.js';
 
 export interface ScopeClaimSelection {
   readonly status: 'absent' | 'blocked' | 'selected' | 'module';
@@ -86,7 +87,7 @@ const compare = (a: SourcePosition, b: SourcePosition): number =>
 /** What a frozen binding array holds, scanned once: a frozen array never changes. */
 interface FrozenBindingFacts {
   readonly anyAvailableFrom: boolean;
-  readonly anyTypeOnly: boolean;
+  readonly anyImportRestriction: boolean;
 }
 const frozenBindingFacts = new WeakMap<readonly BindingRef[], FrozenBindingFacts>();
 
@@ -100,12 +101,12 @@ function frozenFacts(bindings: readonly BindingRef[]): FrozenBindingFacts | unde
   let facts = frozenBindingFacts.get(bindings);
   if (facts === undefined) {
     let anyAvailableFrom = false;
-    let anyTypeOnly = false;
+    let anyImportRestriction = false;
     for (const binding of bindings) {
       if (binding.availableFrom !== undefined) anyAvailableFrom = true;
-      if (binding.via?.typeOnly === true) anyTypeOnly = true;
+      if (binding.via?.typeOnly || binding.via?.bindingNamespaces) anyImportRestriction = true;
     }
-    facts = { anyAvailableFrom, anyTypeOnly };
+    facts = { anyAvailableFrom, anyImportRestriction };
     frozenBindingFacts.set(bindings, facts);
   }
   return facts;
@@ -133,9 +134,49 @@ function usableBindings(
   purpose: NameLookupOptions['purpose'],
 ): readonly BindingRef[] {
   if (bindings.length === 0) return NO_BINDINGS;
-  if ((purpose ?? 'value') !== 'value' || frozenFacts(bindings)?.anyTypeOnly === false)
-    return bindings;
-  return bindings.filter((b) => b.via?.typeOnly !== true);
+  if (frozenFacts(bindings)?.anyImportRestriction === false) return bindings;
+  const namespace = purpose ?? 'value';
+  return bindings.filter(
+    ({ via }) =>
+      (namespace !== 'value' || !via?.typeOnly) &&
+      (via?.bindingNamespaces?.includes(namespace) ?? true),
+  );
+}
+
+/** An import claims only the namespaces its path retained. An unlinked claim
+ * still owns its spelling when no import evidence narrows that declaration. */
+function ownsImportOrBinding(
+  selected: ScopeClaimSelection,
+  bindings: readonly BindingRef[],
+  imports: readonly ImportEdge[],
+  visibleImports: readonly ImportEdge[],
+  purpose: NameLookupOptions['purpose'] = 'value',
+): boolean {
+  if (
+    visibleImports.length > 0 ||
+    imports.some((edge) => edge.ambiguousNamespaces?.includes(purpose))
+  )
+    return true;
+  if (
+    selected.status === 'selected' &&
+    ((imports.length === 0 && bindings.length === 0) ||
+      selected.claims.some((claim) => claim.kind !== 'import'))
+  )
+    return true;
+  return bindings.some(
+    ({ via }) =>
+      via?.ambiguousNamespaces?.includes(purpose) ||
+      (via?.bindingNamespaces?.includes(purpose) ?? true),
+  );
+}
+
+/** Expose provenance only in namespaces retained by the import path. */
+function usableImports(
+  imports: readonly ImportEdge[],
+  purpose: NonNullable<NameLookupOptions['purpose']> = 'value',
+): readonly ImportEdge[] {
+  if (!imports.some((edge) => edge.bindingNamespaces !== undefined)) return imports;
+  return imports.filter((edge) => edge.bindingNamespaces?.includes(purpose) ?? true);
 }
 
 export function rangesOverlap(a: Range, b: Range): boolean {
@@ -391,10 +432,9 @@ export function lookupLexicalName(
     const typeFactOwnsName =
       ownType !== undefined &&
       !(scope.lookupPolicy?.nameClaimsComplete && isInferredWrite(ownType.source));
+    const visibleImports = usableImports(imports, options.purpose);
     const owns =
-      selected.status === 'selected' ||
-      bindings.length > 0 ||
-      imports.length > 0 ||
+      ownsImportOrBinding(selected, bindings, imports, visibleImports, options.purpose) ||
       scope.ownsReceivers?.has(name) === true ||
       (!hasClaimsForName && (scope.lexicalNames?.has(name) === true || typeFactOwnsName));
     if (owns) {
@@ -441,15 +481,16 @@ export function lookupLexicalName(
       return {
         status:
           usable.length > 0 ||
-          imports.some(
-            (e) => e.kind === 'namespace' && e.targetFile !== null && e.linkStatus !== 'unresolved',
+          visibleImports.some(
+            (e) =>
+              e.kind === 'namespace' && importEdgeNamesFiles(e) && e.linkStatus !== 'unresolved',
           )
             ? 'resolved'
             : 'blocked',
         scope,
         typeBinding,
         bindings: usable,
-        imports,
+        imports: visibleImports,
         claims: selected.claims,
       };
     }

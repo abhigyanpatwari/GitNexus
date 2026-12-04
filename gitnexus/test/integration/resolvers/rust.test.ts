@@ -15,6 +15,7 @@ import {
   findDanglingEdges,
   edgeSet,
   runPipelineFromRepo,
+  useFixture,
   writeFixtureRepo,
   type PipelineResult,
   type RelEdge,
@@ -2737,6 +2738,532 @@ describe('Rust import-disambiguated duplicate resolution (#2514 follow-up)', () 
       expect(edges[0]).toMatchObject({ source: 'drive', target: 'save', targetLabel: 'Function' });
       expect(edges[0].targetFilePath).toContain('main.rs');
     });
+
+    it('links the receiver-producing call to the local make, not the glob (#821)', () => {
+      const edges = getRelationships(result, 'CALLS').filter(
+        (c) => c.source === 'drive' && c.target === 'make',
+      );
+      expect(edges.map((c) => c.targetFilePath)).toEqual(['src/main.rs']);
+    });
+  });
+});
+
+// ---------------------------------------------------------------------------
+// #821 — glob imports and `pub use …::*` re-exports
+//
+// A glob bound no names at all: `use m::*` only produced a file-level IMPORTS
+// edge, so calls through it resolved by global-name guessing or not at all, and
+// a named `use crate::a::f` was refused outright when `a` only had `f` through
+// `pub use b::*`. Every positive callee below has a same-named decoy in
+// `src/other/mod.rs` (or `src/decoy.rs`, `src/visible.rs`, `src/vis5.rs`), so
+// a name-based fallback cannot pass these rows — except `inner_tool`, whose
+// rows are pinned to their import instead; without Cargo metadata,
+// `via_named_barrel` still reaches it only by that fallback.
+// ---------------------------------------------------------------------------
+
+// Run with and without Cargo metadata: a workspace whose manifests GitNexus
+// cannot read resolves from the file layout alone, and must agree.
+describe.each([
+  ['with Cargo metadata', true],
+  ['from the file layout alone', false],
+])('Rust glob imports and glob re-exports (#821) %s', (_label, withCargo) => {
+  let result: PipelineResult;
+  let root: string;
+
+  beforeAll(async () => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-rust-glob-reexports-'));
+    writeFixtureRepo(root, {
+      ...(withCargo
+        ? { 'Cargo.toml': '[package]\nname = "globs"\nversion = "0.1.0"\nedition = "2021"\n' }
+        : {}),
+      // nushell's layout: the directory above holds a mod.rs republishing case::*.
+      'src/text/mod.rs': 'pub mod case;\npub use case::*;\n',
+      'src/text/case/mod.rs': 'pub mod upcase;\npub fn action() -> u32 { 10 }\n',
+      'src/text/case/upcase.rs': `pub fn action() -> u32 { 11 }
+#[cfg(test)]
+mod tests {
+    use super::*;
+    fn upcases() -> u32 { action() }
+}
+`,
+      'src/a/b/mod.rs': `pub fn deep_fn() -> u32 { 1 }
+pub fn named_fn() -> u32 { 2 }
+pub fn picked() -> u32 { 3 }
+pub struct Widget;
+impl Widget { pub fn spin(&self) -> u32 { 4 } }
+mod tests;
+`,
+      // Rust 2018 paths may start at a name declared in the module (`b`, `inner`).
+      'src/a/mod.rs': `pub mod b;
+pub use self::b::picked;
+pub use b::*;
+`,
+      'src/hidden/inner.rs': 'pub fn hidden_fn() -> u32 { 5 }\n',
+      'src/hidden/mod.rs': 'pub mod inner;\npub mod child;\nuse inner::*;\n',
+      // A private glob's names are visible to the module's descendants.
+      'src/hidden/child.rs':
+        'use super::hidden_fn;\npub fn from_descendant() -> u32 { hidden_fn() }\n',
+      'src/crated/inner.rs': 'pub fn crated_fn() -> u32 { 12 }\n',
+      'src/crated/mod.rs': 'pub mod inner;\npub(crate) use inner::*;\n',
+      // `lib` is an ordinary module name below the crate root.
+      'src/nest/mod.rs': 'pub mod lib;\npub fn nest_fn() -> u32 { 13 }\n',
+      'src/nest/lib.rs': 'use super::*;\npub fn from_nested_lib() -> u32 { nest_fn() }\n',
+      'src/cyc/left.rs': 'pub use super::right::*;\npub fn left_fn() -> u32 { 6 }\n',
+      'src/cyc/right.rs': 'pub use super::left::*;\npub fn right_fn() -> u32 { 7 }\n',
+      'src/cyc/mod.rs': 'pub mod left;\npub mod right;\n',
+      // A module and a fn of one name live in different namespaces: no E0659.
+      'src/kinds/mod.rs': 'pub mod tools;\n',
+      'src/kinds/tools.rs': 'pub fn inner_tool() -> u32 { 15 }\n',
+      'src/funcs.rs': 'pub fn tools() -> u32 { 14 }\n',
+      // The same pair republished: the module's own scope binds both too.
+      'src/facade.rs':
+        'pub use crate::kinds::*;\npub use crate::funcs::*;\npub fn facade_calls() -> u32 { tools() }\n',
+      'src/facade2.rs': 'pub use crate::facade::*;\n',
+      // An enum names a type only, so a glob barrel republishes it beside a fn.
+      'src/levels/mod.rs': 'pub mod kind;\npub mod ctor;\n',
+      'src/levels/kind.rs': 'pub enum Level { Low }\n',
+      'src/levels/ctor.rs': '#[allow(non_snake_case)]\npub fn Level() -> u32 { 19 }\n',
+      'src/lvl.rs': 'pub use crate::levels::kind::*;\npub use crate::levels::ctor::*;\n',
+      // Two globs collide on the value `gadgets`; the module `gadgets` does not.
+      'src/gv1.rs': 'pub fn gadgets() -> u32 { 1 }\n',
+      'src/gv2.rs': 'pub fn gadgets() -> u32 { 2 }\n',
+      'src/gkinds.rs': 'pub mod gadgets;\n',
+      'src/gkinds/gadgets.rs': 'pub fn gizmo() -> u32 { 16 }\n',
+      'src/nsbar.rs': 'pub use crate::gv1::*;\npub use crate::gv2::*;\npub use crate::gkinds::*;\n',
+      // Named re-exports may also give one name to a module and a fn.
+      'src/named.rs': 'pub use crate::kinds::tools;\npub use crate::funcs::tools;\n',
+      // A glob skips an item private to a module the importer is not inside.
+      'src/sib/mod.rs': 'pub mod pubside;\npub mod privside;\n',
+      'src/sib/pubside.rs': 'pub fn pick() -> u32 { 16 }\n',
+      'src/sib/privside.rs': 'fn pick() -> u32 { 17 }\npub fn own_pick() -> u32 { pick() }\n',
+      // An ancestor's private item is visible to its descendants: E0659.
+      'src/anc/mod.rs': 'pub mod kid;\nfn pick() -> u32 { 18 }\n',
+      'src/anc/kid.rs':
+        'use super::*;\nuse crate::sib::pubside::*;\npub fn ancestor_private() -> u32 { pick() }\n',
+      // A tuple struct names a value too, so it collides with a fn: E0659.
+      'src/shapes/mod.rs': 'pub mod ctor;\npub mod conv;\n',
+      'src/shapes/ctor.rs': 'pub struct Meters(pub u32);\n',
+      'src/shapes/conv.rs': '#[allow(non_snake_case)]\npub fn Meters(v: u32) -> u32 { v }\n',
+      'src/onlyglob.rs': 'pub use crate::p::*;\n',
+      'src/probe.rs': 'use crate::onlyglob::absent_fn;\n',
+      // A glob of a crate outside the workspace may supply any name.
+      'src/ext.rs': 'pub use std::collections::*;\n',
+      'src/extuser.rs':
+        'use crate::ext::HashMap;\npub fn make() -> usize { HashMap::<u32, u32>::new().len() }\n',
+      'src/p.rs': 'pub fn both() -> u32 { 8 }\n',
+      'src/q.rs': 'pub fn both() -> u32 { 9 }\n',
+      'src/other/mod.rs': `pub fn deep_fn() -> u32 { 90 }
+pub fn named_fn() -> u32 { 91 }
+pub fn picked() -> u32 { 92 }
+pub fn hidden_fn() -> u32 { 93 }
+pub fn left_fn() -> u32 { 94 }
+pub fn right_fn() -> u32 { 95 }
+pub fn spin() -> u32 { 96 }
+pub fn shadowed() -> u32 { 97 }
+pub fn crated_fn() -> u32 { 98 }
+pub fn nest_fn() -> u32 { 99 }
+pub fn tools() -> u32 { 100 }
+#[allow(non_snake_case)]
+pub fn Level() -> u32 { 101 }
+pub fn pick7() -> u32 { 102 }
+pub fn gizmo() -> u32 { 103 }
+pub fn action() -> u32 { 104 }
+pub fn pick() -> u32 { 105 }
+pub fn pick2() -> u32 { 106 }
+pub fn pick4() -> u32 { 107 }
+`,
+      // Restricted visibility: a glob skips what the importer cannot see.
+      'src/vis/mod.rs':
+        'pub mod inner;\npub mod inner2;\nuse self::inner::*;\npub fn parent_sees() -> u32 { pick2() }\n',
+      'src/vis/inner.rs': 'pub(super) fn pick2() -> u32 { 1 }\n',
+      'src/vis/inner2.rs': 'pub(in crate::vis) fn pick4() -> u32 { 1 }\n',
+      // `pub(in super::super::qv)` leads back down to `qv`: `pub(super)`.
+      'src/qv/mod.rs': 'pub mod own;\npub mod sib;\n',
+      'src/qv/own.rs': 'pub(in super::super::qv) fn pick7() -> u32 { 1 }\n',
+      'src/qv/sib.rs': 'use super::own::*;\npub fn inside_qualified_in() -> u32 { pick7() }\n',
+      'src/visible.rs':
+        'pub fn pick2() -> u32 { 2 }\npub fn pick4() -> u32 { 2 }\npub fn pick7() -> u32 { 2 }\n',
+      'src/secret.rs': 'fn helper9() -> u32 { 1 }\npub fn uses_helper() -> u32 { helper9() }\n',
+      // One file giving one name to a module and a fn.
+      'src/both.rs': 'pub mod gear;\npub fn gear() -> u32 { 1 }\n',
+      'src/both/gear.rs': 'pub fn cog() -> u32 { 2 }\n',
+      // A local fn beside a glob-imported module of its name.
+      'src/cogs.rs': 'pub mod wheel;\n',
+      'src/cogs/wheel.rs': 'pub fn spoke() -> u32 { 3 }\n',
+      'src/mixed.rs': 'pub use crate::cogs::*;\npub fn wheel() -> u32 { 4 }\n',
+      'src/decoy.rs':
+        'pub fn gear() -> u32 { 9 }\npub fn cog() -> u32 { 9 }\npub fn wheel() -> u32 { 9 }\npub fn spoke() -> u32 { 9 }\npub fn helper9() -> u32 { 9 }\n',
+      // An inline module's items are not the file's; a barrel republishes neither.
+      'src/inl.rs':
+        'pub mod m {\n    pub fn pick5() -> u32 { 1 }\n    fn pick6() -> u32 { 1 }\n}\n',
+      'src/vis5.rs': 'pub fn pick5() -> u32 { 2 }\npub fn pick6() -> u32 { 2 }\n',
+      'src/bar5.rs': 'pub use crate::inl::*;\npub use crate::vis5::*;\npub use crate::secret::*;\n',
+      'src/lib.rs': `pub mod a;
+pub mod cyc;
+pub mod text;
+pub mod hidden;
+pub mod crated;
+pub mod nest;
+pub mod other;
+pub mod kinds;
+pub mod funcs;
+pub mod facade;
+pub mod facade2;
+pub mod levels;
+pub mod lvl;
+pub mod named;
+pub mod sib;
+pub mod anc;
+pub mod shapes;
+pub mod onlyglob;
+pub mod probe;
+pub mod ext;
+pub mod extuser;
+pub mod p;
+pub mod q;
+pub mod users;
+pub mod vis;
+pub mod visible;
+pub mod secret;
+pub mod both;
+pub mod cogs;
+pub mod mixed;
+pub mod decoy;
+pub mod inl;
+pub mod vis5;
+pub mod bar5;
+pub mod qv;
+pub mod gv1;
+pub mod gv2;
+pub mod gkinds;
+pub mod nsbar;
+pub use crate::a::named_fn;
+pub use crate::a::Widget as Gadget;
+`,
+      'src/users.rs': `use crate::a::deep_fn;
+use crate::named_fn;
+use crate::Gadget;
+use crate::crated::crated_fn;
+use crate::cyc::left::right_fn;
+use crate::cyc::right::left_fn;
+
+pub fn via_glob_reexport() -> u32 { deep_fn() }
+pub fn via_chain() -> u32 { named_fn() }
+pub fn via_alias_type() -> u32 { let g = Gadget; g.spin() }
+pub fn via_crate_glob() -> u32 { crated_fn() }
+pub fn via_cycle_right() -> u32 { right_fn() }
+pub fn via_cycle_left() -> u32 { left_fn() }
+
+pub mod restricted {
+    use crate::vis::inner::*;
+    use crate::vis::inner2::*;
+    use crate::visible::*;
+    pub fn via_pub_super() -> u32 { pick2() }
+    pub fn via_pub_in() -> u32 { pick4() }
+}
+pub mod private_only {
+    use crate::secret::*;
+    pub fn via_private_only() -> u32 { helper9() }
+    pub fn via_private_barrel() -> u32 {
+        use crate::bar5::helper9;
+        helper9()
+    }
+}
+pub mod same_file {
+    pub fn named_same_file() -> u32 {
+        use crate::both::gear;
+        gear() + gear::cog()
+    }
+    pub fn glob_same_file() -> u32 {
+        use crate::both::*;
+        gear() + gear::cog()
+    }
+    pub fn local_and_glob() -> u32 {
+        use crate::mixed::*;
+        wheel() + wheel::spoke()
+    }
+}
+pub mod inline_barrel {
+    use crate::bar5::*;
+    pub fn via_inline_barrel() -> u32 { pick5() + pick6() }
+}
+
+pub mod globbed {
+    use crate::a::*;
+    pub fn glob_of_glob() -> u32 { deep_fn() }
+    pub fn glob_of_named() -> u32 { picked() }
+}
+
+// hidden's private glob is not visible here, so only other supplies the name.
+pub mod peek {
+    use crate::hidden::*;
+    use crate::other::*;
+    pub fn via_private_glob() -> u32 { hidden_fn() }
+}
+
+pub mod mixed {
+    use crate::kinds::*;
+    use crate::funcs::*;
+    pub fn two_namespaces() -> u32 { tools() }
+}
+
+// Consumers of barrels that give one name to a module and a fn.
+pub mod barrels {
+    pub mod glob_of_facade {
+        use crate::facade::*;
+        pub fn via_barrel_glob() -> u32 { tools() + tools::inner_tool() }
+    }
+    pub mod named_from_facade {
+        use crate::facade::tools;
+        pub fn via_barrel_named() -> u32 { tools() + tools::inner_tool() }
+    }
+    pub mod named_from_named {
+        use crate::named::tools;
+        pub fn via_named_barrel() -> u32 { tools() + tools::inner_tool() }
+    }
+    pub mod barrel_of_barrel {
+        use crate::facade2::tools;
+        pub fn via_barrel_chain() -> u32 { tools() }
+    }
+    pub mod type_beside_fn {
+        use crate::lvl::Level;
+        pub fn via_level() -> u32 { Level() }
+    }
+    pub mod glob_of_named {
+        use crate::named::*;
+        pub fn via_named_barrel_glob() -> u32 { tools() }
+    }
+}
+
+pub mod siblings {
+    use crate::sib::pubside::*;
+    use crate::sib::privside::*;
+    pub fn via_visible_glob() -> u32 { pick() }
+}
+
+pub mod shaped {
+    use crate::shapes::ctor::*;
+    use crate::shapes::conv::*;
+    pub fn tuple_ctor() -> u32 { let _ = Meters(1); 0 }
+}
+
+pub mod no_methods {
+    use crate::a::b::*;
+    pub fn bare_method_name() -> u32 { spin() }
+}
+
+pub mod ambiguous {
+    use crate::p::*;
+    use crate::q::*;
+    pub fn two_globs() -> u32 { both() }
+}
+
+pub mod value_collision {
+    use crate::nsbar::*;
+    pub fn mod_beside_value_collision() -> u32 { gadgets::gizmo() }
+}
+
+pub mod qualified_in {
+    use crate::qv::own::*;
+    use crate::visible::*;
+    pub fn via_qualified_in() -> u32 { pick7() }
+}
+
+pub mod shadowing {
+    use crate::other::*;
+    fn shadowed() -> u32 { 0 }
+    pub fn local_wins() -> u32 { shadowed() }
+}
+`,
+      'src/a/b/tests.rs': 'use super::*;\npub fn from_child_file() -> u32 { deep_fn() }\n',
+    });
+    result = await runPipelineFromRepo(root, () => {});
+  }, 60000);
+
+  afterAll(() => {
+    if (root) fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  const targetsOf = (source: string): string[] =>
+    getRelationships(result, 'CALLS')
+      .filter((c) => c.source === source)
+      .map((c) => `${c.targetFilePath}:${c.target}`)
+      .sort();
+
+  it.each([
+    ['via_glob_reexport', 'src/a/b/mod.rs:deep_fn'],
+    ['via_chain', 'src/a/b/mod.rs:named_fn'],
+    ['via_alias_type', 'src/a/b/mod.rs:spin'],
+    ['via_cycle_right', 'src/cyc/right.rs:right_fn'],
+    ['via_cycle_left', 'src/cyc/left.rs:left_fn'],
+    ['glob_of_glob', 'src/a/b/mod.rs:deep_fn'],
+    ['glob_of_named', 'src/a/b/mod.rs:picked'],
+    ['from_child_file', 'src/a/b/mod.rs:deep_fn'],
+    // `super` of an inline `mod tests` is its own file, not the file's parent.
+    ['upcases', 'src/text/case/upcase.rs:action'],
+    ['local_wins', 'src/users.rs:shadowed'],
+    ['from_nested_lib', 'src/nest/mod.rs:nest_fn'],
+    ['two_namespaces', 'src/funcs.rs:tools'],
+    ['facade_calls', 'src/funcs.rs:tools'],
+    ['via_visible_glob', 'src/sib/pubside.rs:pick'],
+    ['via_named_barrel_glob', 'src/funcs.rs:tools'],
+    ['via_barrel_chain', 'src/funcs.rs:tools'],
+    ['via_level', 'src/levels/ctor.rs:Level'],
+    ['parent_sees', 'src/vis/inner.rs:pick2'],
+    ['via_pub_super', 'src/visible.rs:pick2'],
+    ['via_pub_in', 'src/visible.rs:pick4'],
+  ])('%s resolves to %s', (source, target) => {
+    expect(targetsOf(source)).toEqual([target]);
+  });
+
+  // A barrel that gives one name to a module and a fn republishes both.
+  it.each(['via_barrel_glob', 'via_barrel_named', 'via_named_barrel'])(
+    '%s calls both the fn and the module behind one re-exported name',
+    (source) => {
+      expect(targetsOf(source)).toEqual(['src/funcs.rs:tools', 'src/kinds/tools.rs:inner_tool']);
+    },
+  );
+
+  // `inner_tool` has no decoy (see above): these bind it through their imports.
+  it.each(
+    withCargo
+      ? ['via_barrel_glob', 'via_barrel_named', 'via_named_barrel']
+      : ['via_barrel_glob', 'via_barrel_named'],
+  )('%s binds the module half through its import, not the name guess', (source) => {
+    const bound = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === source && c.target === 'inner_tool',
+    );
+    expect(bound.map((c) => `${c.sourceFilePath}->${c.targetFilePath} ${c.rel.reason}`)).toEqual([
+      'src/users.rs->src/kinds/tools.rs import-resolved',
+    ]);
+  });
+
+  it.each([
+    ['named_same_file', ['src/both.rs:gear', 'src/both/gear.rs:cog']],
+    ['glob_same_file', ['src/both.rs:gear', 'src/both/gear.rs:cog']],
+    ['local_and_glob', ['src/cogs/wheel.rs:spoke', 'src/mixed.rs:wheel']],
+    ['via_inline_barrel', ['src/vis5.rs:pick5', 'src/vis5.rs:pick6']],
+  ])('%s binds every namespace of the name it imports', (source, targets) => {
+    expect(targetsOf(source)).toEqual(targets);
+  });
+
+  // Both ends: the caller's file and every callee its globs can see.
+  it.each([
+    ['src/users.rs', 'via_qualified_in', ['src/visible.rs:pick7']],
+    ['src/qv/sib.rs', 'inside_qualified_in', ['src/qv/own.rs:pick7']],
+    ['src/users.rs', 'mod_beside_value_collision', ['src/gkinds/gadgets.rs:gizmo']],
+  ])('%s %s binds only what its globs can see', (file, source, targets) => {
+    const calls = getRelationships(result, 'CALLS').filter((c) => c.source === source);
+    expect(calls.map((c) => c.sourceFilePath)).toEqual(targets.map(() => file));
+    expect(targetsOf(source)).toEqual(targets);
+  });
+
+  it.each(['via_private_only', 'via_private_barrel'])(
+    '%s does not import a private item through a glob outside its module',
+    (source) => {
+      expect(targetsOf(source)).not.toContain('src/secret.rs:helper9');
+    },
+  );
+
+  // rustc accepts `crate::m::name` through a restricted glob only where that
+  // glob is visible; which crate a file belongs to needs Cargo metadata.
+  if (withCargo) {
+    it.each([
+      ['via_crate_glob', 'src/crated/inner.rs:crated_fn'],
+      ['from_descendant', 'src/hidden/inner.rs:hidden_fn'],
+    ])('%s resolves to %s through a restricted glob', (source, target) => {
+      expect(targetsOf(source)).toEqual([target]);
+    });
+
+    it('does not target a module whose globs cannot supply the name', () => {
+      expect(importsOf('src/probe.rs')).not.toContain('src/onlyglob.rs');
+      expect(importsOf('src/extuser.rs')).toContain('src/ext.rs');
+    });
+  }
+
+  it('does not republish names through a private `use m::*`', () => {
+    expect(targetsOf('via_private_glob')).toEqual(['src/other/mod.rs:hidden_fn']);
+  });
+
+  it('does not bind an impl method through a glob', () => {
+    expect(targetsOf('bare_method_name')).not.toContain('src/a/b/mod.rs:spin');
+  });
+
+  it('refuses a name two globs supply', () => {
+    expect(
+      targetsOf('two_globs').filter((t) => t === 'src/p.rs:both' || t === 'src/q.rs:both'),
+    ).toEqual([]);
+  });
+
+  it('refuses an ancestor private item beside a glob-imported one', () => {
+    expect(targetsOf('ancestor_private').filter((t) => t.endsWith(':pick'))).toEqual([]);
+  });
+
+  it('refuses a tuple struct beside a glob-imported fn of its name', () => {
+    // Only the name guess, which ignores imports, may still pick the sole fn.
+    const bound = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'tuple_ctor' && c.rel.reason !== 'global-name-fallback',
+    );
+    expect(bound.map((c) => `${c.targetFilePath}:${c.target}`)).toEqual([]);
+  });
+
+  const importsOf = (file: string): string[] =>
+    getRelationships(result, 'IMPORTS')
+      .filter((r) => r.sourceFilePath === file)
+      .map((r) => r.targetFilePath)
+      .sort();
+
+  it('keeps the file dependency of globs whose every name collides', () => {
+    expect(importsOf('src/users.rs')).toEqual(expect.arrayContaining(['src/p.rs', 'src/q.rs']));
+  });
+});
+
+// A `src/bin/<name>.rs` binary is a crate of its own (#821): its `crate::a` is
+// `src/bin/tool/a.rs`, so `b` inside `a` sees an item `pub(in crate::a)`.
+// `bin/` is a default-ignored build-output name; this repo opts back in.
+describe.each([
+  ['with Cargo metadata', true],
+  ['from the file layout alone', false],
+])('Rust restricted visibility in a binary crate (#821) %s', (_label, withCargo) => {
+  const result = useFixture('rust-bin-visibility', {
+    ...(withCargo
+      ? { 'Cargo.toml': '[package]\nname = "bins"\nversion = "0.1.0"\nedition = "2021"\n' }
+      : {}),
+    '.gitnexusignore': '!src/bin/\n',
+    'src/lib.rs': 'pub fn pick8() -> u32 { 9 }\n',
+    'src/bin/tool.rs': 'mod a;\nfn main() {}\n',
+    'src/bin/tool/a.rs': 'pub mod b;\npub(in crate::a) fn pick8() -> u32 { 1 }\n',
+    'src/bin/tool/a/b.rs': 'use super::*;\npub fn via_bin_crate() -> u32 { pick8() }\n',
+  });
+
+  it('binds an item restricted to a module of the binary from inside that module', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((c) => c.source === 'via_bin_crate');
+    expect(calls.map((c) => `${c.sourceFilePath}->${c.targetFilePath}:${c.target}`)).toEqual([
+      'src/bin/tool/a/b.rs->src/bin/tool/a.rs:pick8',
+    ]);
+  });
+});
+
+// A crate rooted at the repository root (`rustc lib.rs`, or Cargo's
+// `[lib] path = "lib.rs"`) read from the file layout: `crate::gear` names the
+// module file `gear.rs` and the root's `fn gear` alike (#821).
+describe('Rust module homonym in a crate rooted at the repository root (#821)', () => {
+  const result = useFixture('rust-root-homonym', {
+    'lib.rs': 'pub mod gear;\npub mod user;\npub mod decoy;\npub fn gear() -> u32 { 1 }\n',
+    'gear.rs': 'pub fn cog() -> u32 { 2 }\n',
+    'user.rs': 'use crate::gear;\npub fn rooted() -> u32 { gear() + gear::cog() }\n',
+    'decoy.rs': 'pub fn gear() -> u32 { 9 }\npub fn cog() -> u32 { 9 }\n',
+  });
+
+  it('imports and calls both the module file and the root fn', () => {
+    const calls = getRelationships(result(), 'CALLS').filter((c) => c.source === 'rooted');
+    expect(calls.map((c) => `${c.sourceFilePath}->${c.targetFilePath}:${c.target}`).sort()).toEqual(
+      ['user.rs->gear.rs:cog', 'user.rs->lib.rs:gear'],
+    );
+    const imports = getRelationships(result(), 'IMPORTS').filter(
+      (r) => r.sourceFilePath === 'user.rs',
+    );
+    expect(imports.map((r) => r.targetFilePath).sort()).toEqual(['gear.rs', 'lib.rs']);
   });
 });
 
@@ -2954,12 +3481,13 @@ describe('Rust type-qualified calls are not treated as module paths (#2730 revie
     result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2730-type-qualified'), () => {});
   }, 60000);
 
-  it('does not bind ClientBuilder::new() to the module-level new', () => {
+  it('binds ClientBuilder::new() to the associated fn, not the module-level new', () => {
     const edges = getRelationships(result, 'CALLS').filter(
       (c) => c.source === 'build' && c.target === 'new',
     );
-    const moduleLevel = edges.filter((c) => c.targetLabel === 'Function');
-    expect(moduleLevel).toEqual([]);
+    expect(edges.map((c) => c.rel.targetId)).toEqual([
+      'Function:src/client/mod.rs:ClientBuilder.new#0',
+    ]);
   });
 
   it('still resolves a genuine module qualifier', () => {

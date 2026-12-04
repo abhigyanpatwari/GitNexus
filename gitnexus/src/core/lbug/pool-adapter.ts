@@ -680,7 +680,10 @@ async function replayShadowPagesWithWritableOpen(dbPath: string): Promise<void> 
   }
 }
 
-async function openReadOnlyDatabase(dbPath: string): Promise<lbug.Database> {
+async function openReadOnlyDatabase(
+  dbPath: string,
+  safeDbPath: string = toNativeSafePath(dbPath),
+): Promise<lbug.Database> {
   let db: lbug.Database | undefined;
   silenceStdout();
   try {
@@ -690,7 +693,7 @@ async function openReadOnlyDatabase(dbPath: string): Promise<lbug.Database> {
       logger: poolSidecarLogger,
       allowQuarantine: true,
     });
-    db = createLbugDatabase(lbug, toNativeSafePath(dbPath), {
+    db = createLbugDatabase(lbug, safeDbPath, {
       readOnly: true,
       throwOnWalReplayFailure: false,
     });
@@ -716,7 +719,7 @@ async function openReadOnlyDatabase(dbPath: string): Promise<lbug.Database> {
           logger: poolSidecarLogger,
           allowQuarantine: true,
         });
-        db = createLbugDatabase(lbug, toNativeSafePath(dbPath), {
+        db = createLbugDatabase(lbug, safeDbPath, {
           readOnly: true,
           throwOnWalReplayFailure: false,
         });
@@ -730,7 +733,7 @@ async function openReadOnlyDatabase(dbPath: string): Promise<lbug.Database> {
       await db.close().catch(() => {});
       db = undefined;
       await replayShadowPagesWithWritableOpen(dbPath);
-      db = createLbugDatabase(lbug, toNativeSafePath(dbPath), {
+      db = createLbugDatabase(lbug, safeDbPath, {
         readOnly: true,
         throwOnWalReplayFailure: false,
       });
@@ -782,11 +785,107 @@ function withPoolLock<T>(fn: () => Promise<T>): Promise<T> {
   return run;
 }
 
-type InitLbugAttempt = { status: 'done'; reopened: boolean } | { status: 'retry'; error: Error };
+type InitLbugAttempt =
+  | { status: 'done'; reopened: boolean }
+  | { status: 'retry'; error: Error; effectiveDbPath?: string };
 
-function ladybugUnavailableError(
+const NON_ASCII_PATH_RE = /[^\x00-\x7F]/;
+const WINDOWS_CODE_PAGE_ERROR_RE =
+  /no mapping for the unicode character|ERROR_NO_UNICODE_TRANSLATION|target multi-byte code page/i;
+const LOCK_CONTENTION_RE =
+  /could not set lock|could not acquire lock|only one write transaction at a time|database is locked|lock timeout|file is locked|resource busy|being used by another process|another process has locked a portion of the file|lock is held|lock contention|lock conflict|database is busy|already in use by|deadlock detected/i;
+const LOCK_CONTENTION_GLOBAL_RE = new RegExp(LOCK_CONTENTION_RE.source, 'gi');
+const QUOTED_SEGMENT_RE = /"(?:[A-Za-z]:[\\/]|\\\\|\/)[^"]*"|'(?:[A-Za-z]:[\\/]|\\\\|\/)[^']*'/g;
+// The bounded scheme keeps the scan linear: an unbounded one restarts at every
+// letter of a long word. A longer scheme still loses its URL from a later start.
+const URL_RE = /[a-z][a-z0-9+.-]{0,31}:\/\/[^\s"')]+/gi;
+// `)/` starts path text because `)` before a separator is not a prose boundary.
+const PATH_START_RE = /(?:[A-Za-z]:[\\/]|\\\\|(?<=^|[\s"'():])\/(?!\/))/;
+// A parenthesis touching a path separator belongs to a path segment, `\(x)\`.
+const PROSE_BOUNDARY_RE = /(?:\r?\n|[:.;)]\s|(?<![\\/])\(|\)(?![\\/]))/g;
+
+const escapeRegExp = (value: string): string =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
+
+const isPathSep = (ch: string | undefined): boolean => ch === '/' || ch === '\\';
+
+const stripDbPathVariants = (
+  message: string,
+  dbPath: string | undefined,
+  platform: NodeJS.Platform,
+): string => {
+  let stripped = message;
+  if (dbPath) {
+    const variants = Array.from(
+      new Set([dbPath, dbPath.replaceAll('\\', '/'), dbPath.replaceAll('\\', '\\\\')]),
+    )
+      .filter((v) => v.length > 0)
+      .sort((a, b) => b.length - a.length);
+    const flags = platform === 'win32' ? 'gi' : 'g';
+    for (const variant of variants) {
+      stripped = stripped.replace(new RegExp(escapeRegExp(variant), flags), ' ');
+    }
+  }
+  return stripped.replace(QUOTED_SEGMENT_RE, ' ').replace(URL_RE, ' ');
+};
+
+const lastProseBoundaryEnd = (text: string, limit: number): number => {
+  const prefix = text.slice(0, limit);
+  PROSE_BOUNDARY_RE.lastIndex = 0;
+  let lastEnd = 0;
+  let match = PROSE_BOUNDARY_RE.exec(prefix);
+  while (match !== null) {
+    lastEnd = match.index + match[0].length;
+    match = PROSE_BOUNDARY_RE.exec(prefix);
+  }
+  return lastEnd;
+};
+
+const nextProseBoundaryStart = (text: string, from: number): number => {
+  PROSE_BOUNDARY_RE.lastIndex = from;
+  const match = PROSE_BOUNDARY_RE.exec(text);
+  return match ? match.index : text.length;
+};
+
+const isMatchInsidePath = (text: string, start: number, end: number): boolean => {
+  if (isPathSep(text[start - 1]) && isPathSep(text[end])) {
+    return true;
+  }
+  const boundaryStart = lastProseBoundaryEnd(text, start);
+  const beforeMatch = text.slice(boundaryStart, start);
+  if (!PATH_START_RE.test(beforeMatch)) {
+    return false;
+  }
+  const boundaryEnd = nextProseBoundaryStart(text, end);
+  const afterMatch = text.slice(end, boundaryEnd);
+  return afterMatch.includes('/') || afterMatch.includes('\\');
+};
+
+export const isLbugLockContentionError = (
+  err: Error | undefined,
+  dbPath?: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean => {
+  if (!err) return false;
+  const candidate = stripDbPathVariants(err.message || '', dbPath, platform);
+  LOCK_CONTENTION_GLOBAL_RE.lastIndex = 0;
+  let match = LOCK_CONTENTION_GLOBAL_RE.exec(candidate);
+  while (match !== null) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (!isMatchInsidePath(candidate, start, end)) {
+      return true;
+    }
+    match = LOCK_CONTENTION_GLOBAL_RE.exec(candidate);
+  }
+  return false;
+};
+
+export function ladybugUnavailableError(
   repoId: string,
   err: Error | undefined,
+  dbPath?: string,
+  platform: NodeJS.Platform = process.platform,
   originalError: unknown = err,
   message = err ? thrownMessage(err) : '',
 ): Error {
@@ -801,10 +900,26 @@ function ladybugUnavailableError(
       }),
     );
   }
-  return new Error(
-    `LadybugDB unavailable for ${repoId}. Another process may be rebuilding the index. ` +
-      `Retry later. (${err?.message || 'unknown error'})`,
-  );
+  const innerMessage = err?.message || 'unknown error';
+  if (isLbugLockContentionError(err, dbPath, platform)) {
+    return new Error(
+      `LadybugDB unavailable for ${repoId}. Another process may be rebuilding the index. ` +
+        `Retry later. (${innerMessage})`,
+    );
+  }
+  if (
+    platform === 'win32' &&
+    dbPath !== undefined &&
+    NON_ASCII_PATH_RE.test(dbPath) &&
+    WINDOWS_CODE_PAGE_ERROR_RE.test(innerMessage)
+  ) {
+    return new Error(
+      `LadybugDB unavailable for ${repoId}: ${innerMessage}. ` +
+        'This may be caused by a non-ASCII path under the Windows ANSI code page; ' +
+        'move the repo to an ASCII path or use an ASCII junction.',
+    );
+  }
+  return new Error(`LadybugDB unavailable for ${repoId}: ${innerMessage}`);
 }
 
 /**
@@ -840,14 +955,16 @@ export const initLbug = async (
     throw new Error('Invalid vector reader resource reservation');
   const reservation = artifactOptions ? Object.freeze({ ...artifactOptions }) : undefined;
   let lastError: Error | undefined;
+  let lastEffectiveDbPath: string | undefined;
   for (let attempt = 1; attempt <= LOCK_RETRY_ATTEMPTS; attempt++) {
     const result = await withPoolLock(() => initLbugInner(repoId, dbPath, reservation));
     if (result.status === 'done') return result.reopened;
     lastError = result.error;
+    lastEffectiveDbPath = result.effectiveDbPath;
     if (attempt === LOCK_RETRY_ATTEMPTS) break;
     await sleep(LOCK_RETRY_DELAY_MS * attempt);
   }
-  throw ladybugUnavailableError(repoId, lastError);
+  throw ladybugUnavailableError(repoId, lastError, lastEffectiveDbPath ?? dbPath);
 };
 
 const initLbugInner = async (
@@ -1013,10 +1130,11 @@ async function doInitLbug(
     // This allows multiple MCP server instances to read concurrently, and
     // avoids lock conflicts when `gitnexus analyze` is writing. This attempt
     // is one native open; lock-retry backoff lives in initLbug.
+    const effectiveDbPath = toNativeSafePath(dbPath);
     try {
       const db = artifactOptions
         ? await openVectorReadOnlyDatabase(dbPath, artifactOptions)
-        : await openReadOnlyDatabase(dbPath);
+        : await openReadOnlyDatabase(dbPath, effectiveDbPath);
       shared = {
         db,
         refCount: 0,
@@ -1070,13 +1188,17 @@ async function doInitLbug(
         ) {
           throw lastError;
         }
-        if (
-          lastError.message.includes('Could not set lock') ||
-          /\block(\b|ed|ing)/i.test(lastError.message)
-        ) {
-          return { status: 'retry', error: lastError };
+        if (isLbugLockContentionError(lastError, effectiveDbPath)) {
+          return { status: 'retry', error: lastError, effectiveDbPath };
         }
-        throw ladybugUnavailableError(repoId, lastError, err, diagnostic);
+        throw ladybugUnavailableError(
+          repoId,
+          lastError,
+          effectiveDbPath,
+          process.platform,
+          err,
+          diagnostic,
+        );
       }
     }
   }
