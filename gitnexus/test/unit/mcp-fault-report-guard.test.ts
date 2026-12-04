@@ -363,6 +363,9 @@ describe('MCP fault report guard', () => {
       'async function ac() { try { await x(); } catch (e) { if (a) /}reportFault(1)/.test(s); return { error: e }; } }',
       'async function ad() { try { await x(); } catch (e) { const h = (a) / 2 / b; return { error: e }; } }',
       "async function ae() { try { await x(); } catch (e) { if                    (a) /;reportFault('server');/.test(s); return { error: e }; } }",
+      // The body starts after the whole parameter list, not at its first `)`.
+      'const ah = p.then((v) => v, function (e = f(), r = { error: e }) { return null; });',
+      'const ai = p.then((v) => v, function (e = f()) { return { error: e }; });',
     ].join('\n');
     expect(catchToResultSites('fixture.ts', src)).toEqual([
       { location: 'fixture.ts:1', reports: false },
@@ -392,6 +395,7 @@ describe('MCP fault report guard', () => {
       { location: 'fixture.ts:29', reports: false },
       { location: 'fixture.ts:30', reports: false },
       { location: 'fixture.ts:31', reports: false },
+      { location: 'fixture.ts:33', reports: false },
     ]);
   });
 
