@@ -625,6 +625,19 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     expect(flows.kills).toHaveLength(0);
   });
 
+  it('does not suppress when a dynamic index shares the sink argument (#4424)', () => {
+    // `data[key]` is unproven — root is marked bare so the host barrier cannot win.
+    const { flows } = analyze(`
+      function f(req: any, key: string) {
+        const data = req.body;
+        if (!isValidHostName(data.host)) return;
+        exec(data.host + data[key]);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
   it('suppresses a pure property-validated local at the sink (#4399)', () => {
     // Restored precision: bare `data.host` (no whole-object use) matches the
     // `data.host` barrier again.
@@ -675,9 +688,11 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     ['delete', 'delete req.body;'],
     ['alias write', 'const r = req; r.body = req.query;'],
     ['parenthesized alias write', 'const r = (req); r.body = req.query;'],
+    ['second-level alias write', 'const r = req; const s = r; s.body = req.query;'],
     ['mutating call', 'mutate(req);'],
     ['mutating call via alias', 'const r = req; mutate(r);'],
     ['mutating call with nested args', 'mutate(makeArg(), req);'],
+    ['computed method call', "req['mutate']();"],
     ['nested computed key', 'req[a[b]] = req.query;'],
     ['deeply nested computed key', 'req[a[b[c]]] = req.query;'],
     ['computed destructuring write', '({x: req[k]} = attacker);'],

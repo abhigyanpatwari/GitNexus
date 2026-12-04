@@ -1628,10 +1628,47 @@ function roughLeafCallOpens(text: string, leaf: string): number[] {
   return out;
 }
 
+/** Skip ASCII whitespace starting at `i`. */
+function skipAsciiWs(text: string, i: number): number {
+  while (text[i] === ' ' || text[i] === '\t' || text[i] === '\n' || text[i] === '\r') i += 1;
+  return i;
+}
+
+/**
+ * `recv[…](` / `recv?.['m'](` call opens — computed callees the dotted call
+ * regex cannot see (#4424).
+ */
+function computedReceiverCallIndices(
+  text: string,
+  receiver: string,
+  excludedOpens: Set<number> | null,
+): number[] {
+  const idxs: number[] = [];
+  const idRe = new RegExp(receiverNamePattern(receiver).source, 'g');
+  for (const m of text.matchAll(idRe)) {
+    const at = m.index ?? -1;
+    if (at < 0) continue;
+    let i = skipAsciiWs(text, at + receiver.length);
+    if (text.startsWith('?.', i)) i = skipAsciiWs(text, i + 2);
+    else if (text[i] === '!') i = skipAsciiWs(text, i + 1);
+    if (text[i] !== '[') continue;
+    const bracketClose = balancedCloserIndex(text, i, '[', ']');
+    if (bracketClose < 0) {
+      idxs.push(at);
+      continue;
+    }
+    const open = skipAsciiWs(text, bracketClose + 1);
+    if (text[open] !== '(') continue;
+    if (excludedOpens?.has(open)) continue;
+    idxs.push(at);
+  }
+  return idxs;
+}
+
 /**
  * Indices of calls that mention `receiver` in the callee or args
- * (`mutate(req)`, `mutate(makeArg(), req)`, `req.mutate()`). Object.assign is
- * handled separately. Unreadable spans under-kill.
+ * (`mutate(req)`, `mutate(makeArg(), req)`, `req.mutate()`, `req[m]()`).
+ * Object.assign is handled separately. Unreadable spans under-kill.
  */
 function callIndicesMentioningReceiver(
   text: string,
@@ -1640,10 +1677,8 @@ function callIndicesMentioningReceiver(
 ): number[] {
   const recvRe = receiverNamePattern(receiver);
   // Fresh `/g` each call — avoid shared lastIndex across invocations.
-  // Include optional chaining (`req?.mutate(`) so the callee span still
-  // starts at the receiver (#4424).
-  const callStartRe =
-    /(?<![\w$])(?:[A-Za-z_$][\w$]*\s*(?:\?\s*\.\s*|\.\s*))*[A-Za-z_$][\w$]*\s*\(/g;
+  // `?.` / `.` member chains so `req?.mutate(` still starts at `req` (#4424).
+  const callStartRe = /(?<![\w$])(?:[A-Za-z_$][\w$]*(?:\?\.|\.)\s*)*[A-Za-z_$][\w$]*\s*\(/g;
   const excludedOpens = callChannel.kind === 'excludeOpens' ? new Set(callChannel.opens) : null;
   const idxs: number[] = [];
   for (const m of text.matchAll(callStartRe)) {
@@ -1663,6 +1698,7 @@ function callIndicesMentioningReceiver(
     // Whole call (callee + args): catches `req.mutate()` and `mutate(…, req)`.
     if (recvRe.test(text.slice(at, close))) idxs.push(at);
   }
+  idxs.push(...computedReceiverCallIndices(text, receiver, excludedOpens));
   return idxs;
 }
 
@@ -1764,7 +1800,10 @@ function aliasNamesOfReceiver(text: string, receiver: string): string[] {
   return out;
 }
 
-/** Aliases of `receiver` declared anywhere on the controller's validated path. */
+/**
+ * Aliases of `receiver` on the validated path, including transitive binds
+ * (`const r = req; const s = r` → both `r` and `s`).
+ */
 function aliasesOnValidatedPath(
   cfg: FunctionCfg,
   index: BarrierGuardIndex,
@@ -1772,10 +1811,21 @@ function aliasesOnValidatedPath(
   receiver: string,
 ): string[] {
   const aliases = new Set<string>();
-  for (const blockIndex of validatedRegionBlocks(index, controller)) {
-    const block = cfg.blocks[blockIndex];
-    if (!block?.text) continue;
-    for (const a of aliasNamesOfReceiver(block.text, receiver)) aliases.add(a);
+  let frontier = [receiver];
+  while (frontier.length > 0) {
+    const next: string[] = [];
+    for (const blockIndex of validatedRegionBlocks(index, controller)) {
+      const text = cfg.blocks[blockIndex]?.text;
+      if (!text) continue;
+      for (const name of frontier) {
+        for (const a of aliasNamesOfReceiver(text, name)) {
+          if (a === receiver || aliases.has(a)) continue;
+          aliases.add(a);
+          next.push(a);
+        }
+      }
+    }
+    frontier = next;
   }
   return [...aliases];
 }

@@ -91,6 +91,13 @@ const isSafeSiteList = (sites: unknown, bindingCount: number): boolean => {
         }
       }
     }
+    // Bare-arg positions are binding-index lists (no via-tags).
+    if (site.argBare !== undefined) {
+      if (!Array.isArray(site.argBare)) return false;
+      for (const position of site.argBare) {
+        if (!Array.isArray(position) || !position.every(bindingInRange)) return false;
+      }
+    }
     if (site.kind === 'member-read') {
       // The matcher dereferences both unconditionally on member reads.
       if (!bindingInRange(site.object) || typeof site.property !== 'string') return false;

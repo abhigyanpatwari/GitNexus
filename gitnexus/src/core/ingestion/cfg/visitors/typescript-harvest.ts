@@ -1040,9 +1040,12 @@ export class TsHarvester {
     }
     let rootIdx: number | undefined;
     let rootSegment: string | undefined;
+    // Dynamic keys (`data[key]`) are unproven properties — mark the root bare
+    // so property-path barriers cannot treat a mixed arg as pure (#4424).
+    const hasDynamicAccess = accesses.some((a) => a.dynamicIndex !== undefined);
     if (cur.type === 'identifier') {
       rootIdx = this.resolve(cur);
-      acc.addUse(rootIdx);
+      acc.addUse(rootIdx, hasDynamicAccess);
       rootSegment = cur.text;
     } else if (cur.type === 'this' || cur.type === 'super') {
       rootSegment = cur.text; // path segment only — `this`/`super` never bind
