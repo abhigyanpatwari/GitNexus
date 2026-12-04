@@ -1068,6 +1068,16 @@ public class Paths {
     );
   });
 
+  it('floors to skip when there are no operands at all', () => {
+    // No operands is not a resolved-empty path: nothing was folded, so the
+    // empty accumulator must not be reported as a success.
+    const repo = repoOf({
+      [EMPTY]: `package com.example;
+public class Paths { public static final String ROOT = ""; }`,
+    });
+    assert.equal(foldJavaOperands(EMPTY, [], repo), null);
+  });
+
   it('agrees with resolveJavaConstant, which never collapsed empty to null', () => {
     // The binding used to disagree with itself: the single-constant resolver
     // returns `""` (pinned by the 30-level DAG case above, whose every

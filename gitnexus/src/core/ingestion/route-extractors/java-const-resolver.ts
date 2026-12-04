@@ -675,12 +675,15 @@ function foldOperands(
  * nothing else in the resolver conflates the two: `resolveOperands` in the
  * shared core returns `foldExpr` unfiltered, and `resolveJavaConstant` returns
  * `""` for an empty constant.
+ *
+ * No operands is not a resolved-empty path: an empty list floors to null.
  */
 export function foldJavaOperands(
   fileKey: string,
   operands: readonly Operand[],
   repo: RepoConstants,
 ): string | null {
+  if (operands.length === 0) return null;
   return foldOperands(fileKey, operands, newFoldState(repo), 0);
 }
 
