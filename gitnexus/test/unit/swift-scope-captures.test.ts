@@ -66,3 +66,24 @@ describe('Swift subscript receiver chains', () => {
     expect(chainOf(statement)).toBe(chain);
   });
 });
+
+describe('Swift array property bindings', () => {
+  // A `[User]` property or local is a type binding with its written spelling,
+  // which is what the index step reads for the element (SWIFT-05).
+  const typeOf = (declaration: string) =>
+    emitSwiftScopeCaptures(`class Holder {\n    ${declaration}\n}`, 'fields.swift').find(
+      (capture) =>
+        capture['@type-binding.annotation'] !== undefined &&
+        capture['@type-binding.name']?.text === 'users',
+    )?.['@type-binding.type']?.text;
+
+  it.each([
+    ['var users: [User] = []', '[User]'],
+    ['var users: [User]', '[User]'],
+    ['var users: [User]?', '[User]?'],
+    ['let users: [[User]] = []', '[[User]]'],
+    ['var users: [String: User] = [:]', undefined],
+  ])('%s binds %s', (declaration, type) => {
+    expect(typeOf(declaration)).toBe(type);
+  });
+});
