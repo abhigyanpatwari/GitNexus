@@ -38,8 +38,17 @@
  * NOTE: nothing serialized here may carry a field named `nodeId` — the durable
  * parsedfile-store reviver dedups objects keyed on that field name.
  */
+import {
+  hasDefaultShellArguments,
+  readPredicate,
+  readValueExpression,
+  type RefinementFileContext,
+} from './typescript-refinement.js';
+import type { FunctionCfg } from '../types.js';
+import type { StatementValueFacts, ValueExpression } from '../../taint/value-refinement.js';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
 import type { BindingEntry, SiteArgOccurrence, SiteRecord, StatementFacts } from '../types.js';
+import { alphabetFromAnchoredPattern, barrierRegexFlagsOk } from '../../taint/barrier-alphabet.js';
 
 /** Node types that own a nested CFG — their subtrees are opaque to harvesting. */
 const NESTED_FUNCTION_TYPES = new Set([
@@ -114,7 +123,34 @@ interface Scope {
   readonly table: Map<string, number>;
 }
 
+const UNSAFE_REFINEMENT_NODES = new Set([
+  'try_statement',
+  'await_expression',
+  'yield_expression',
+  'with_statement',
+]);
+const PREDICATE_NODES = new Set([
+  'parenthesized_expression',
+  'unary_expression',
+  'binary_expression',
+  'call_expression',
+]);
+
 export class TsHarvester {
+  private refinementSafe = true;
+  private primitiveBindings?: Set<number>;
+  private hasRefinementFacts = false;
+  private needsValueFacts = false;
+  private shapeCount = 0;
+  private predicateCount = 0;
+  private captureShapes = false;
+  private readonly checkDynamicNames: boolean;
+  private readonly hasGuardCandidate: boolean;
+  private activeShapes?: {
+    sites?: Map<number, number>;
+    definitions?: NonNullable<StatementValueFacts['definitions']>[number][];
+    calls?: NonNullable<StatementValueFacts['calls']>[number][];
+  };
   private readonly bindings: BindingEntry[] = [];
   /** Scope-opening node id → its scope. */
   private readonly scopeByNode = new Map<number, Scope>();
@@ -123,13 +159,16 @@ export class TsHarvester {
   private readonly synthetic = new Map<string, number>();
   private readonly fnId: number;
   /**
-   * Innermost enclosing scope per visited node id, filled during the prescan
+   * Innermost enclosing scope per identifier id, filled during the prescan
    * (which already touches every named node once). Makes phase-2 resolution
    * O(scope-chain) instead of O(AST-depth) per identifier — a deeply-chained
    * single-statement expression (generated code) otherwise turns the
    * parent-chain walk quadratic (tri-review perf finding).
    */
   private readonly nearestScopeCache = new Map<number, Scope>();
+  /** Adjacent def/use and value-shape reads share the completed scope tables. */
+  private lastResolvedNodeId?: number;
+  private lastResolvedBinding?: number;
   /**
    * >0 while walking a conditionally-evaluated subexpression (short-circuit
    * right operand, ternary arm, logical-assignment target, case test). Defs
@@ -148,13 +187,29 @@ export class TsHarvester {
    */
   private readonly resultDefTargets = new Map<number, number[]>();
 
-  constructor(private readonly fnNode: SyntaxNode) {
+  constructor(
+    private readonly fnNode: SyntaxNode,
+    private readonly refinementContext?: RefinementFileContext,
+  ) {
+    const source = fnNode.text;
+    this.checkDynamicNames =
+      source.includes('eval') || source.includes('arguments') || source.includes('\\');
+    this.hasGuardCandidate =
+      source.includes('test') || source.includes('===') || source.includes('!==');
+    if (
+      fnNode.type.includes('generator') ||
+      (source.includes('async') && fnNode.children.some((child) => child.type === 'async'))
+    )
+      this.refinementSafe = false;
     this.fnId = fnNode.id;
-    this.scopeByNode.set(fnNode.id, this.root);
+    this.scopeByNode.set(this.fnId, this.root);
     this.declareParams(fnNode);
     const body = fnNode.childForFieldName('body');
     if (body)
-      this.prescan(body, body.type === 'statement_block' ? this.openScope(body) : this.root);
+      this.prescan(
+        body,
+        body.type === 'statement_block' ? this.openScope(body, this.root) : this.root,
+      );
   }
 
   /** The completed binding table — pass to `CfgBuilder.finish`. */
@@ -162,23 +217,41 @@ export class TsHarvester {
     return this.bindings;
   }
 
-  // ── phase 1: declaration pre-scan ────────────────────────────────────────
-
-  private openScope(node: SyntaxNode): Scope {
-    const existing = this.scopeByNode.get(node.id);
-    if (existing) return existing;
-    const scope: Scope = { parent: this.nearestScopeOf(node), table: new Map() };
-    this.scopeByNode.set(node.id, scope);
-    return scope;
+  decorate(cfg: FunctionCfg): FunctionCfg {
+    const functionName = resolveTsFunctionName(this.fnNode);
+    // Async/generator bodies are not synchronous validators — a call returns a
+    // Promise/iterator, so `if (!isValid(x))` does not reject bad input.
+    const barrierAlphabet = harvestTsBarrierAlphabet(this.fnNode);
+    const extras = {
+      ...(functionName ? { functionName } : {}),
+      ...(barrierAlphabet ? { barrierAlphabet } : {}),
+    };
+    if (!this.refinementSafe) return { ...cfg, ...extras, refinementSafe: false };
+    if (!this.hasRefinementFacts) {
+      return Object.keys(extras).length > 0 ? { ...cfg, ...extras } : cfg;
+    }
+    return {
+      ...cfg,
+      ...extras,
+      refinementSafe: this.refinementSafe,
+      ...(this.primitiveBindings?.size ? { primitiveBindings: [...this.primitiveBindings] } : {}),
+    };
   }
 
-  private nearestScopeOf(node: SyntaxNode): Scope {
-    for (let p = node.parent; p; p = p.parent) {
-      const s = this.scopeByNode.get(p.id);
-      if (s) return s;
-      if (p.id === this.fnId) break;
-    }
-    return this.root;
+  private addPrimitiveBinding(binding: number): void {
+    if ((this.primitiveBindings?.size ?? 0) >= 256) this.refinementSafe = false;
+    else (this.primitiveBindings ??= new Set()).add(binding);
+  }
+
+  // ── phase 1: declaration pre-scan ────────────────────────────────────────
+
+  private openScope(node: SyntaxNode, parent: Scope): Scope {
+    const id = node.id;
+    const existing = this.scopeByNode.get(id);
+    if (existing) return existing;
+    const scope: Scope = { parent, table: new Map() };
+    this.scopeByNode.set(id, scope);
+    return scope;
   }
 
   private declare(
@@ -189,6 +262,9 @@ export class TsHarvester {
     formalIndex?: number,
   ): void {
     const target = hoistToRoot ? this.root : scope;
+    // Parameters are outside the body prescan. Their scope is already known;
+    // retain it so parameter facts need not climb through their AST wrappers.
+    if (kind === 'param') this.nearestScopeCache.set(nameNode.id, this.root);
     const name = nameNode.text;
     // `var` multi-declaration (and a param + `var` of the same name) is ONE
     // binding — first declaration in source order is canonical. The dedup is
@@ -196,10 +272,11 @@ export class TsHarvester {
     // `var x` still gets its own entry in its own scope.
     if (target.table.has(name)) return;
     target.table.set(name, this.bindings.length);
+    const position = nameNode.startPosition;
     this.bindings.push({
       name,
-      declLine: nameNode.startPosition.row + 1,
-      declColumn: nameNode.startPosition.column,
+      declLine: position.row + 1,
+      declColumn: position.column,
       kind,
       // Carry the enclosing formal position for params so the PDG call-summary
       // consumer joins by FORMAL slot, never the flattened binding ordinal. A
@@ -220,13 +297,25 @@ export class TsHarvester {
     // several inner names, but ALL inherit this one formal index, so the PDG
     // call-summary never misattributes an inner name to a later formal's slot.
     let formalIndex = 0;
-    for (let i = 0; i < params.namedChildCount; i++) {
+    for (let i = 0, count = params.namedChildCount; i < count; i++) {
       const p = params.namedChild(i);
       if (!p) continue;
       // TS wraps each param (required_parameter/optional_parameter, field
       // `pattern`); plain JS puts the pattern directly in formal_parameters.
       const pattern = p.childForFieldName('pattern') ?? p;
       this.declarePattern(pattern, 'param', this.root, true, formalIndex);
+      // A formal index identifies the argument slot, not a value extracted
+      // from it. Extraction/default/rest effects are not modeled as identity.
+      if (pattern.type !== 'identifier') this.refinementSafe = false;
+      if (
+        this.hasGuardCandidate &&
+        pattern.type === 'identifier' &&
+        p.type === 'required_parameter' &&
+        p.childForFieldName('type')?.text.replace(/\s/g, '') === ':string'
+      ) {
+        this.addPrimitiveBinding(this.root.table.get(pattern.text)!);
+      }
+      if (p.childForFieldName('value')) this.refinementSafe = false;
       formalIndex++;
     }
   }
@@ -280,9 +369,22 @@ export class TsHarvester {
   }
 
   private prescan(node: SyntaxNode, scope: Scope): void {
-    this.nearestScopeCache.set(node.id, scope);
     const t = node.type;
+    // Only names are resolved. Reading native ids and caching scopes for
+    // structural/literal nodes adds work without helping either fact walk.
+    if (t.includes('identifier')) this.nearestScopeCache.set(node.id, scope);
+    if (UNSAFE_REFINEMENT_NODES.has(t)) this.refinementSafe = false;
+    if (this.checkDynamicNames && t === 'identifier') {
+      const name = node.text;
+      // The legacy binding table does not canonicalize escaped identifier spellings.
+      if (name === 'arguments' || name === 'eval' || name.includes('\\'))
+        this.refinementSafe = false;
+    }
+    // Well-formed literal internals contain no declarations/references. Error
+    // recovery can place identifiers inside them; retain that ordinary walk.
+    if (t === 'identifier' || ((t === 'string' || t === 'regex') && !node.hasError)) return;
     if (NESTED_FUNCTION_TYPES.has(t) && node.id !== this.fnId) {
+      this.refinementSafe = false;
       // A nested function's NAME binds in the enclosing scope; its body is opaque.
       if (FUNCTION_DECL_TYPES.has(t)) {
         const name = node.childForFieldName('name');
@@ -292,11 +394,12 @@ export class TsHarvester {
     }
 
     let childScope = scope;
-    if (SCOPE_TYPES.has(t)) childScope = this.openScope(node);
+    if (SCOPE_TYPES.has(t)) childScope = this.openScope(node, scope);
 
     switch (t) {
       case 'lexical_declaration': {
         const kind = node.child(0)?.type === 'const' ? 'const' : 'let';
+        if (kind === 'const') this.needsValueFacts = true;
         this.declareDeclarators(node, kind, childScope, false);
         break;
       }
@@ -329,7 +432,9 @@ export class TsHarvester {
         break;
     }
 
-    for (let i = 0; i < node.namedChildCount; i++) {
+    const childCount = node.namedChildCount;
+    if (t === 'arguments' && childCount > 0) this.needsValueFacts = true;
+    for (let i = 0; i < childCount; i++) {
       const c = node.namedChild(i);
       if (c) this.prescan(c, childScope);
     }
@@ -341,7 +446,7 @@ export class TsHarvester {
     scope: Scope,
     hoistToRoot: boolean,
   ): void {
-    for (let i = 0; i < declNode.namedChildCount; i++) {
+    for (let i = 0, count = declNode.namedChildCount; i < count; i++) {
       const d = declNode.namedChild(i);
       if (d?.type !== 'variable_declarator') continue;
       const name = d.childForFieldName('name');
@@ -357,8 +462,42 @@ export class TsHarvester {
    */
   facts(node: SyntaxNode): StatementFacts {
     const acc = new FactAccumulator(node.startPosition.row + 1);
-    this.walkValue(node, acc);
-    return acc.finish();
+    if (!this.refinementSafe || (!this.hasGuardCandidate && !this.needsValueFacts)) {
+      this.walkValue(node, acc);
+      return acc.finish();
+    }
+    const prior = this.activeShapes;
+    const priorCapture = this.captureShapes;
+    this.activeShapes = undefined;
+    this.captureShapes = true;
+    try {
+      this.walkValue(node, acc);
+      const shapes = this.activeShapes;
+      let predicate =
+        this.hasGuardCandidate && PREDICATE_NODES.has(node.type)
+          ? readPredicate(
+              node,
+              (identifier) => this.resolve(identifier),
+              this.refinementContext,
+              (call) => shapes?.sites?.get(call.id),
+            )
+          : undefined;
+      if (predicate && ++this.predicateCount > 64) {
+        this.refinementSafe = false;
+        predicate = undefined;
+      }
+      if (!predicate && !shapes?.definitions?.length && !shapes?.calls?.length) return acc.finish();
+      this.hasRefinementFacts = true;
+      const refinement: StatementValueFacts = {
+        ...(predicate ? { predicate } : {}),
+        ...(shapes?.definitions?.length ? { definitions: shapes.definitions } : {}),
+        ...(shapes?.calls?.length ? { calls: shapes.calls } : {}),
+      };
+      return acc.finish(refinement);
+    } finally {
+      this.activeShapes = prior;
+      this.captureShapes = priorCapture;
+    }
   }
 
   /**
@@ -391,7 +530,7 @@ export class TsHarvester {
     if (params.type === 'identifier') {
       this.def(params, acc);
     } else {
-      for (let i = 0; i < params.namedChildCount; i++) {
+      for (let i = 0, count = params.namedChildCount; i < count; i++) {
         const p = params.namedChild(i);
         if (!p) continue;
         const pattern = p.childForFieldName('pattern') ?? p;
@@ -413,13 +552,15 @@ export class TsHarvester {
   }
 
   private resolve(nameNode: SyntaxNode): number {
+    const nodeId = nameNode.id;
+    if (nodeId === this.lastResolvedNodeId) return this.lastResolvedBinding!;
     const name = nameNode.text;
-    // Fast path: the prescan cached every visited node's innermost scope, so
+    // Fast path: the prescan cached every visited identifier's innermost scope, so
     // resolution walks the SCOPE chain (shallow), not the AST parent chain
     // (arbitrarily deep in chained expressions). The parent-chain walk remains
     // as fallback for the few nodes the prescan never visits (e.g. a nested
     // function declaration's own name node).
-    const cached = this.nearestScopeCache.get(nameNode.id);
+    const cached = this.nearestScopeCache.get(nodeId);
     let startScope: Scope | null = cached ?? null;
     if (!startScope) {
       for (let p: SyntaxNode | null = nameNode; p; p = p.parent) {
@@ -436,7 +577,11 @@ export class TsHarvester {
     }
     for (let s: Scope | null = startScope; s; s = s.parent) {
       const idx = s.table.get(name);
-      if (idx !== undefined) return idx;
+      if (idx !== undefined) {
+        this.lastResolvedNodeId = nodeId;
+        this.lastResolvedBinding = idx;
+        return idx;
+      }
     }
     // No in-function declaration — synthetic module-level binding, shared by
     // defs and uses so `notDeclared = 1; use(notDeclared)` still forms a fact.
@@ -446,6 +591,8 @@ export class TsHarvester {
       this.synthetic.set(name, idx);
       this.bindings.push({ name, declLine: 0, declColumn: 0, kind: 'module', synthetic: true });
     }
+    this.lastResolvedNodeId = nodeId;
+    this.lastResolvedBinding = idx;
     return idx;
   }
 
@@ -493,6 +640,7 @@ export class TsHarvester {
       return;
     }
 
+    if ((t === 'string' || t === 'regex') && !node.hasError) return;
     switch (t) {
       case 'identifier':
       case 'shorthand_property_identifier':
@@ -500,11 +648,12 @@ export class TsHarvester {
         return;
       case 'lexical_declaration':
       case 'variable_declaration':
-        for (let i = 0; i < node.namedChildCount; i++) {
+        for (let i = 0, count = node.namedChildCount; i < count; i++) {
           const d = node.namedChild(i);
           if (d?.type !== 'variable_declarator') continue;
           const name = d.childForFieldName('name');
           const value = d.childForFieldName('value');
+          let declaredBinding: number | undefined;
           // A bare `var x;` mid-function is hoisted and writes NOTHING at
           // runtime — harvesting it as a def would fabricate a kill of the
           // live def (`x = source(); var x; sink(x)` must keep source→sink;
@@ -512,9 +661,33 @@ export class TsHarvester {
           if (name && (value || t === 'lexical_declaration')) {
             const snap = acc.defSnapshot();
             this.walkDefPattern(name, acc);
-            if (value) this.registerResultDefs(value, acc.defsSince(snap));
+            if (value) {
+              const defs = acc.defsSince(snap);
+              this.registerResultDefs(value, defs);
+              if (defs.length === 1) declaredBinding = defs[0];
+            }
           }
           if (value) this.walkValue(value, acc);
+          if (
+            this.captureShapes &&
+            value &&
+            declaredBinding !== undefined &&
+            this.bindings[declaredBinding]?.kind === 'const' &&
+            name?.type === 'identifier'
+          ) {
+            const shapes = (this.activeShapes ??= {});
+            if (++this.shapeCount > 256) this.refinementSafe = false;
+            else
+              (shapes.definitions ??= []).push({
+                binding: declaredBinding,
+                value: readValueExpression(value, (identifier) => this.resolve(identifier)),
+              });
+            if (
+              this.hasGuardCandidate &&
+              d.childForFieldName('type')?.text.replace(/\s/g, '') === ':string'
+            )
+              this.addPrimitiveBinding(declaredBinding);
+          }
         }
         return;
       case 'assignment_expression': {
@@ -632,7 +805,7 @@ export class TsHarvester {
         // arg 0 with `x` (review fix). Defs/uses stay byte-identical to the old
         // default descent; only the sites layer narrows.
         const operands: SyntaxNode[] = [];
-        for (let i = 0; i < node.namedChildCount; i++) {
+        for (let i = 0, count = node.namedChildCount; i < count; i++) {
           const c = node.namedChild(i);
           if (c) operands.push(c);
         }
@@ -644,7 +817,7 @@ export class TsHarvester {
         return;
       }
       default:
-        for (let i = 0; i < node.namedChildCount; i++) {
+        for (let i = 0, count = node.namedChildCount; i < count; i++) {
           const c = node.namedChild(i);
           if (c) this.walkValue(c, acc);
         }
@@ -735,7 +908,31 @@ export class TsHarvester {
     const argsNode = node.childForFieldName('arguments');
     // `node` IS the call_expression/new_expression — the SAME node the
     // scope-extractor anchors `@reference.call.*` (its `atRange`) on (KTD7).
-    const siteIdx = acc.openCallSite(kind, [node.startPosition.row + 1, node.startPosition.column]);
+    const position = node.startPosition;
+    const siteIdx = acc.openCallSite(kind, [position.row + 1, position.column]);
+    let capturedArgs: SyntaxNode[] | undefined;
+    let argumentValues: ValueExpression[] | undefined;
+    if (argsNode?.type === 'arguments' && argsNode.namedChildCount > 0 && this.captureShapes) {
+      const shapes = (this.activeShapes ??= {});
+      if (this.hasGuardCandidate) (shapes.sites ??= new Map()).set(node.id, siteIdx);
+      if (++this.shapeCount > 256) this.refinementSafe = false;
+      else {
+        const args = (capturedArgs = argsNode.namedChildren.filter(
+          (argument) => argument.type !== 'comment',
+        ));
+        if (args.length > 32) this.refinementSafe = false;
+        else {
+          argumentValues = args.map((argument) =>
+            readValueExpression(argument, (identifier) => this.resolve(identifier)),
+          );
+          (shapes.calls ??= []).push({
+            site: siteIdx,
+            arguments: argumentValues,
+            ...(hasDefaultShellArguments(args) ? { defaultShell: true } : {}),
+          });
+        }
+      }
+    }
     acc.pushFrame(siteIdx);
     let calleePath: string | undefined;
     if (calleeNode) {
@@ -773,9 +970,8 @@ export class TsHarvester {
       this.walkValue(argsNode, acc);
     } else if (argsNode) {
       let pos = 0;
-      for (let i = 0; i < argsNode.namedChildCount; i++) {
-        const arg = argsNode.namedChild(i);
-        if (!arg || arg.type === 'comment') continue;
+      for (const arg of capturedArgs ?? argsNode.namedChildren) {
+        if (arg.type === 'comment') continue;
         acc.setFrameArg(pos);
         if (arg.type === 'spread_element') {
           acc.setSiteSpread(siteIdx, pos);
@@ -787,7 +983,11 @@ export class TsHarvester {
             // resolves require'd aliases like ESM imports (plan KTD7).
             acc.setSiteRequireArg(siteIdx, stringLiteralText(arg));
           }
-          this.walkValue(arg, acc);
+          const value = argumentValues?.[pos];
+          // Value capture already resolved a bare identifier against the same
+          // completed scopes. Still record its use in the active call frame.
+          if (arg.type === 'identifier' && value?.kind === 'binding') acc.addUse(value.binding);
+          else this.walkValue(arg, acc);
         }
         pos++;
       }
@@ -858,7 +1058,10 @@ export class TsHarvester {
       innermost?.prop !== undefined &&
       !(skipFinalRead && accesses.length === 1)
     ) {
-      acc.addMemberRead(rootIdx, innermost.prop);
+      // The value read goes past `innermost` (`req.body.cmd`) unless the only
+      // further access is a callee / write target, which is not read.
+      const readDepth = accesses.length - (skipFinalRead ? 1 : 0);
+      acc.addMemberRead(rootIdx, innermost.prop, readDepth > 1);
     }
     const path =
       rootSegment !== undefined && accesses.every((a) => a.prop !== undefined)
@@ -881,6 +1084,8 @@ interface MutableSite {
   requireArg?: string;
   object?: number;
   property?: string;
+  /** Member read past `property` — see {@link SiteRecord.deeper}. */
+  deeper?: true;
   /** Call-site anchor position — see {@link SiteRecord.at}. Call/new only. */
   at?: [number, number];
 }
@@ -910,7 +1115,7 @@ class FactAccumulator {
   private readonly sites: MutableSite[] = [];
   /** Composite (object|property|parent) keys of recorded member-read sites, so
    *  dedup is O(1) instead of a rescan of `sites` per read. */
-  private readonly memberReadKeys = new Set<string>();
+  private readonly memberReadKeys = new Map<string, MutableSite>();
   /** Stack of open call/new sites — the occurrence fan-out targets. */
   private readonly frames: SiteFrame[] = [];
 
@@ -1044,15 +1249,21 @@ class FactAccumulator {
    * DIFFERENT argument positions stay distinct (`exec(req.body, req.body)`
    * is two occurrences — KTD6 finding identity needs both).
    */
-  addMemberRead(object: number, property: string): void {
+  addMemberRead(object: number, property: string, deeper = false): void {
     const parent = this.innermostArgPosition();
     const dedupKey = `${object}|${property}|${parent ? `${parent[0]}:${parent[1]}` : 'top'}`;
-    if (this.memberReadKeys.has(dedupKey)) return;
-    this.memberReadKeys.add(dedupKey);
+    const seen = this.memberReadKeys.get(dedupKey);
+    if (seen) {
+      // `req.body + req.body.cmd` share one site: it must stay marked deeper.
+      if (deeper) seen.deeper = true;
+      return;
+    }
     const site: MutableSite = { kind: 'member-read' };
     if (parent) site.parent = parent;
     site.object = object;
     site.property = property;
+    if (deeper) site.deeper = true;
+    this.memberReadKeys.set(dedupKey, site);
     this.sites.push(site);
   }
 
@@ -1101,7 +1312,7 @@ class FactAccumulator {
     list.push(via === undefined ? bindingIdx : [bindingIdx, via]);
   }
 
-  finish(): StatementFacts {
+  finish(refinement?: StatementValueFacts): StatementFacts {
     return {
       line: this.line,
       defs: this.defs,
@@ -1112,8 +1323,311 @@ class FactAccumulator {
       // Sites likewise omit-when-empty (#2083 M3 U1): flag-off runs never
       // harvest, and most fact-bearing statements carry no calls.
       ...(this.sites.length > 0 ? { sites: this.sites.map(finalizeSite) } : {}),
+      ...(refinement ? { refinement } : {}),
     };
   }
+}
+
+/** Sloppy-mode legacy octal escape digits after `\` (`141` → `a`, `0` → NUL, `400` → space + `0`). */
+const LEGACY_OCTAL_ESCAPE = /^(?:[0-3][0-7]{0,2}|[4-7][0-7]?)/;
+
+const SIMPLE_STRING_ESCAPES: Readonly<Record<string, string>> = {
+  n: '\n',
+  r: '\r',
+  t: '\t',
+  b: '\b',
+  f: '\f',
+  v: '\v',
+  '\\': '\\',
+  "'": "'",
+  '"': '"',
+};
+
+/** One decoded escape: character(s) plus total source chars consumed including `\`. */
+type DecodedEscape = { readonly chars: string; readonly consumed: number };
+
+function decodeUnicodeEscape(raw: string, at: number): DecodedEscape | undefined {
+  // `at` points at `\`.
+  if (raw[at + 1] !== 'u') return undefined;
+  if (raw[at + 2] === '{') {
+    const end = raw.indexOf('}', at + 3);
+    if (end <= at + 3) return undefined;
+    const hex = raw.slice(at + 3, end);
+    if (!/^[0-9a-fA-F]{1,6}$/.test(hex)) return undefined;
+    const cp = Number.parseInt(hex, 16);
+    if (cp > 0x10ffff) return undefined;
+    return { chars: String.fromCodePoint(cp), consumed: end - at + 1 };
+  }
+  const hex4 = raw.slice(at + 2, at + 6);
+  if (!/^[0-9a-fA-F]{4}$/.test(hex4)) return undefined;
+  return {
+    chars: String.fromCodePoint(Number.parseInt(hex4, 16)),
+    consumed: 6, // \ u X X X X
+  };
+}
+
+function decodeHexOrOctalEscape(raw: string, at: number): DecodedEscape | undefined {
+  const next = raw[at + 1];
+  if (next === 'x') {
+    const hex2 = raw.slice(at + 2, at + 4);
+    if (!/^[0-9a-fA-F]{2}$/.test(hex2)) return undefined;
+    return {
+      chars: String.fromCodePoint(Number.parseInt(hex2, 16)),
+      consumed: 4, // \ x H H
+    };
+  }
+  const octal = LEGACY_OCTAL_ESCAPE.exec(raw.slice(at + 1, at + 4))?.[0];
+  if (!octal) return undefined;
+  return {
+    chars: String.fromCodePoint(Number.parseInt(octal, 8)),
+    consumed: 1 + octal.length,
+  };
+}
+
+/** Source chars to skip for a line-continuation escape (including `\`). */
+function decodeLineContinuation(raw: string, at: number): number | undefined {
+  const next = raw[at + 1];
+  if (next === '\n' || next === '\u2028' || next === '\u2029') return 2;
+  if (next !== '\r') return undefined;
+  return raw[at + 2] === '\n' ? 3 : 2;
+}
+
+/**
+ * Decode a JS/TS string literal's contents (`"isValid\u004bey"` → `isValidKey`).
+ * Under-kill: returns undefined when the literal cannot be decoded safely.
+ */
+/** Decode one `\` escape at `at`; returns undefined when the escape is incomplete. */
+function decodeOneEscape(raw: string, at: number): DecodedEscape | undefined {
+  if (raw[at + 1] === undefined) return undefined;
+  const unicode = decodeUnicodeEscape(raw, at);
+  if (unicode) return unicode;
+  const hexOct = decodeHexOrOctalEscape(raw, at);
+  if (hexOct) return hexOct;
+  const next = raw[at + 1]!;
+  const simple = SIMPLE_STRING_ESCAPES[next];
+  if (simple !== undefined) return { chars: simple, consumed: 2 };
+  const lineCont = decodeLineContinuation(raw, at);
+  if (lineCont !== undefined) return { chars: '', consumed: lineCont };
+  // Unknown escape — keep the escaped char (JS behavior for many).
+  return { chars: next, consumed: 2 };
+}
+
+function decodeJsStringLiteral(raw: string): string | undefined {
+  if (raw.length < 2) return undefined;
+  const quote = raw[0];
+  if ((quote !== '"' && quote !== "'") || !raw.endsWith(quote)) return undefined;
+  let out = '';
+  let i = 1;
+  const last = raw.length - 1;
+  while (i < last) {
+    const ch = raw[i];
+    if (ch !== '\\') {
+      out += ch;
+      i += 1;
+      continue;
+    }
+    const decoded = decodeOneEscape(raw, i);
+    if (!decoded) return undefined;
+    out += decoded.chars;
+    i += decoded.consumed;
+  }
+  return out;
+}
+
+/**
+ * Static name of a property key or declared name: `isValidKey`,
+ * `"isValidKey"`, or a computed string key `['isValidKey']`. Non-literal
+ * computed keys (`[k]`) have no static name.
+ */
+function staticTsKeyName(key: SyntaxNode | null | undefined): string | undefined {
+  if (!key) return undefined;
+  switch (key.type) {
+    case 'identifier':
+    case 'property_identifier':
+    case 'private_property_identifier':
+      return key.text;
+    case 'string':
+      return decodeJsStringLiteral(key.text);
+    case 'computed_property_name': {
+      const inner = key.namedChildren;
+      return inner.length === 1 && inner[0].type === 'string'
+        ? decodeJsStringLiteral(inner[0].text)
+        : undefined;
+    }
+    default:
+      return undefined;
+  }
+}
+
+const VALUE_WRAPPER_PARENT_TYPES = new Set([
+  'parenthesized_expression',
+  'as_expression',
+  'satisfies_expression',
+  'non_null_expression',
+  'type_assertion',
+  'await_expression',
+]);
+
+/** Name from an assignment LHS (`id`, `obj.prop`, `obj['prop']`). */
+function nameFromAssignmentLeft(left: SyntaxNode | null): string | undefined {
+  if (left?.type === 'identifier') return left.text;
+  // validators.isValidKey = function helper() { … } → isValidKey (call-site leaf)
+  if (left?.type === 'member_expression') {
+    return staticTsKeyName(left.childForFieldName('property'));
+  }
+  // validators['isValidKey'] / validators["isValid\u004bey"] = …
+  if (left?.type === 'subscript_expression') {
+    const index = left.childForFieldName('index');
+    if (index?.type === 'string') return decodeJsStringLiteral(index.text);
+  }
+  return undefined;
+}
+
+/** Parent of a function value, past value wrappers (`(fn)`, `fn as T`, `await fn`…). */
+function tsValueParent(fnNode: SyntaxNode): SyntaxNode | null {
+  let parent = fnNode.parent;
+  // Skip value wrappers (same set as VALUE_WRAPPER_TYPES + type_assertion):
+  // const f = (x => …), await (async function…), (fn) as T, fn!, <T>fn
+  while (parent && VALUE_WRAPPER_PARENT_TYPES.has(parent.type)) {
+    parent = parent.parent;
+  }
+  return parent;
+}
+
+/** A `function name` declaration, or a function value bound by `const/let/var name =`. */
+function isTsNameBinding(fnNode: SyntaxNode): boolean {
+  return (
+    fnNode.type === 'function_declaration' || tsValueParent(fnNode)?.type === 'variable_declarator'
+  );
+}
+
+/**
+ * Enclosing binding name for an expression assigned to a variable/field
+ * (`const isValidKey = function helper() {}` → `isValidKey`).
+ */
+function enclosingTsBindingName(fnNode: SyntaxNode): string | undefined {
+  const parent = tsValueParent(fnNode);
+  if (!parent) return undefined;
+
+  if (parent.type === 'variable_declarator') {
+    const declName = parent.childForFieldName('name');
+    return declName?.type === 'identifier' ? declName.text : undefined;
+  }
+
+  if (parent.type === 'assignment_expression') {
+    return nameFromAssignmentLeft(parent.childForFieldName('left'));
+  }
+
+  // public safeKey = (key) => …  /  safeKey: (key) => …  /  "isValidKey": …  /  ['isValidKey']: …
+  if (parent.type === 'public_field_definition' || parent.type === 'pair') {
+    return staticTsKeyName(
+      parent.childForFieldName('name') ??
+        parent.childForFieldName('key') ??
+        parent.namedChildren[0],
+    );
+  }
+
+  return undefined;
+}
+
+/**
+ * First formal parameter name (identifier only — destructured/rest refused).
+ * Mirrors {@link TsHarvester.declareParams}: single-param arrows expose the
+ * name on the `parameter` field (`key => …`), not `parameters` /
+ * `formal_parameters`.
+ */
+function firstFormalName(fnNode: SyntaxNode): string | undefined {
+  const params =
+    fnNode.childForFieldName('parameters') ??
+    fnNode.childForFieldName('parameter') ??
+    fnNode.namedChildren.find((c) => c.type === 'formal_parameters');
+  if (!params) return undefined;
+  if (params.type === 'identifier') return params.text;
+  for (let i = 0; i < params.namedChildCount; i++) {
+    const p = params.namedChild(i);
+    if (!p) continue;
+    if (p.type === 'required_parameter' || p.type === 'optional_parameter') {
+      const pattern = p.childForFieldName('pattern') ?? p.namedChildren[0];
+      if (pattern?.type === 'identifier') return pattern.text;
+      return undefined;
+    }
+    if (p.type === 'identifier') return p.text;
+    return undefined;
+  }
+  return undefined;
+}
+
+/**
+ * If `expr` is `regex.test(param)`, return the proven alphabet; else undefined.
+ */
+function alphabetFromRegexTestCall(expr: SyntaxNode, param: string): string | undefined {
+  let node = expr;
+  while (
+    node.type === 'parenthesized_expression' ||
+    node.type === 'as_expression' ||
+    node.type === 'non_null_expression'
+  ) {
+    node = node.namedChildren[0] ?? node;
+  }
+  if (node.type !== 'call_expression') return undefined;
+  const fn = node.childForFieldName('function') ?? node.namedChildren[0];
+  const args = node.childForFieldName('arguments');
+  if (fn?.type !== 'member_expression' || !args) return undefined;
+  const prop = fn.childForFieldName('property');
+  if (prop?.type !== 'property_identifier' || prop.text !== 'test') return undefined;
+  const object = fn.childForFieldName('object');
+  if (object?.type !== 'regex') return undefined;
+  const pattern = object.childForFieldName('pattern') ?? object.namedChildren[0];
+  const flagsNode = object.childForFieldName('flags') ?? object.namedChildren[1];
+  const flags = flagsNode?.type === 'regex_flags' ? flagsNode.text : '';
+  if (!barrierRegexFlagsOk(flags)) return undefined;
+  if (pattern?.type !== 'regex_pattern') return undefined;
+  const arg0 = args.namedChildren[0];
+  if (arg0?.type !== 'identifier' || arg0.text !== param) return undefined;
+  if (args.namedChildCount !== 1) return undefined;
+  return alphabetFromAnchoredPattern(pattern.text);
+}
+
+/**
+ * Harvest `barrierAlphabet` when the body is solely
+ * `return /^[class]+(?![\s\S])/i.test(param0)` or an expression-bodied
+ * equivalent. Async and generator functions never harvest — their calls are
+ * not synchronous boolean validators. Methods, object keys, class fields and
+ * member assignments never harvest either: their names are not bindings, so a
+ * bare call or import of the same name reaches something else.
+ */
+export function harvestTsBarrierAlphabet(fnNode: SyntaxNode): string | undefined {
+  if (!isTsNameBinding(fnNode)) return undefined;
+  if (fnNode.type.includes('generator')) return undefined;
+  if (fnNode.children.some((child) => child.type === 'async')) return undefined;
+  const param = firstFormalName(fnNode);
+  if (!param) return undefined;
+  const body = fnNode.childForFieldName('body') ?? fnNode.namedChildren.at(-1);
+  if (!body) return undefined;
+  if (body.type === 'statement_block') {
+    const stmts = body.namedChildren.filter(
+      (c) => c.type !== 'comment' && c.type !== 'empty_statement',
+    );
+    if (stmts.length !== 1 || stmts[0].type !== 'return_statement') return undefined;
+    const ret = stmts[0].namedChildren[0];
+    if (!ret) return undefined;
+    return alphabetFromRegexTestCall(ret, param);
+  }
+  // Expression-bodied arrow: `param => /^…(?![\s\S])/.test(param)`
+  return alphabetFromRegexTestCall(body, param);
+}
+
+/**
+ * Function name for CFG decoration (#3913 proto-guard discovery).
+ * Prefers the enclosing binding for assigned expressions so
+ * `const isValidKey = function helper() {}` is discovered/excluded as
+ * `isValidKey` (the call-site name), not the inner `helper`.
+ * Falls back to the node's own `name` for declarations / methods.
+ */
+export function resolveTsFunctionName(fnNode: SyntaxNode): string | undefined {
+  const fromEnclosing = enclosingTsBindingName(fnNode);
+  if (fromEnclosing) return fromEnclosing;
+  return staticTsKeyName(fnNode.childForFieldName('name'));
 }
 
 /** Trim trailing empty arg positions; drop `args` entirely when all-empty. */

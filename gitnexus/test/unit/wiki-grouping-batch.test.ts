@@ -132,7 +132,7 @@ describe('batchFilesForGrouping', () => {
     // Every batch must fit within budget (single-file batches are symbol-truncated)
     for (const batch of batches) {
       const tokens = (gen as any).estimateGroupingPromptTokens(batch);
-      expect(tokens <= 100_000).toBe(true);
+      expect(tokens <= (gen as any).groupingBudget()).toBe(true);
     }
 
     // Every file still present
@@ -152,7 +152,7 @@ describe('batchFilesForGrouping', () => {
       provider: 'openai',
     });
 
-    // One file with 10,000 symbols — well over 100k token budget
+    // One file with 10,000 symbols — well over the grouping budget
     const files = [
       {
         filePath: 'giant/barrel.ts',
@@ -174,7 +174,7 @@ describe('batchFilesForGrouping', () => {
 
     // The batch must now be within budget
     const tokens = (gen as any).estimateGroupingPromptTokens(batches[0]);
-    expect(tokens <= 100_000).toBe(true);
+    expect(tokens <= (gen as any).groupingBudget()).toBe(true);
 
     // The last symbol should be the truncation marker
     const lastSym = batches[0][0].symbols[batches[0][0].symbols.length - 1];
@@ -362,10 +362,9 @@ describe('buildModuleTree batched grouping', () => {
     }));
 
     vi.doMock('child_process', () => ({
-      execSync: vi.fn().mockImplementation(() => {
+      execFileSync: vi.fn().mockImplementation(() => {
         throw new Error('not a git repo');
       }),
-      execFileSync: vi.fn(),
     }));
 
     const llmClient = await import('../../src/core/wiki/llm-client.js');
@@ -438,10 +437,9 @@ describe('buildModuleTree batched grouping', () => {
     }));
 
     vi.doMock('child_process', () => ({
-      execSync: vi.fn().mockImplementation(() => {
+      execFileSync: vi.fn().mockImplementation(() => {
         throw new Error('not a git repo');
       }),
-      execFileSync: vi.fn(),
     }));
 
     const llmClient = await import('../../src/core/wiki/llm-client.js');
@@ -526,10 +524,9 @@ describe('buildModuleTree batched grouping', () => {
     }));
 
     vi.doMock('child_process', () => ({
-      execSync: vi.fn().mockImplementation(() => {
+      execFileSync: vi.fn().mockImplementation(() => {
         throw new Error('not a git repo');
       }),
-      execFileSync: vi.fn(),
     }));
 
     const llmClient = await import('../../src/core/wiki/llm-client.js');

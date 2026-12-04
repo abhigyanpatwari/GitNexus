@@ -7,19 +7,34 @@
  */
 
 import fs from 'fs/promises';
+import * as fsSync from 'node:fs';
+import { createRequire } from 'node:module';
 import path from 'path';
 import os from 'os';
 import { execFile, execFileSync } from 'child_process';
-import { createRequire } from 'module';
 import { promisify } from 'util';
 import { fileURLToPath } from 'url';
-import { parseTree, modify, applyEdits, ParseError, parse as parseJsonc } from 'jsonc-parser';
-import { getGlobalDir } from '../storage/repo-manager.js';
 import {
+  parseTree,
+  findNodeAtLocation,
+  getNodeValue,
+  modify,
+  applyEdits,
+  ParseError,
+  parse as parseJsonc,
+} from 'jsonc-parser';
+import { parse as parseToml, TomlError } from 'smol-toml';
+import { packageVersion } from '../core/package-version.js';
+import { composeWin32Command } from '../core/embeddings/runtime-install.js';
+import { getGlobalDir } from '../storage/repo-manager.js';
+import { writeFileAtomic } from '../storage/fs-atomic.js';
+import {
+  claudeConfigPaths,
   getEditorTargets,
   mcpTarget,
   skillTarget,
   hookTarget,
+  pluginFileTarget,
   detectIndentation,
   isEnoent,
   type EditorId,
@@ -37,9 +52,8 @@ const execFileAsync = promisify(execFile);
 // re-stamped every release by scripts/sync-plugin-manifests.mjs (#2445),
 // since they too execute `gitnexus@<version>` on connect. Only the READMEs
 // stay on `gitnexus@latest` — they're quickstart docs, not executed state.
-const _require = createRequire(import.meta.url);
-const _pkg = _require('../../package.json') as { version?: unknown };
-if (typeof _pkg.version !== 'string' || !_pkg.version) {
+const PKG_VERSION = packageVersion();
+if (!PKG_VERSION) {
   throw new Error(
     'gitnexus/package.json#version is missing or not a string — cannot generate MCP fallback config.',
   );
@@ -47,7 +61,7 @@ if (typeof _pkg.version !== 'string' || !_pkg.version) {
 // Version-pinned ref for the persisted MCP entry — deliberately distinct from
 // the cjs's exported `gitnexus@latest` hint ref (resolve-analyze-cmd.cjs); the
 // two are not unified (see the comment above and that file's MCP_PINNED_REF).
-const MCP_PINNED_REF = `gitnexus@${_pkg.version}`;
+const MCP_PINNED_REF = `gitnexus@${PKG_VERSION}`;
 
 /**
  * Build the `command` string written into an editor's hook settings, which the
@@ -75,13 +89,19 @@ export function formatHookCommand(
   return `node '${hookPath.replace(/'/g, "'\\''")}'`;
 }
 
-// The exact source line each hook adapter ships, rewritten at install time to
+// The exact source line the Antigravity adapter ships, rewritten at install time to
 // point cliPath at the installed CLI. Kept as a named constant so the install
 // patch and its drift guard reference one string — if the adapter source ever
 // changes this literal, the guard records an actionable error instead of
 // silently shipping a hook with an unresolved relative cliPath.
 const CLI_PATH_SOURCE_LITERAL =
   "let cliPath = path.resolve(__dirname, '..', '..', 'dist', 'cli', 'index.js');";
+
+// Same install-time patch contract as CLI_PATH_SOURCE_LITERAL, for the ESM
+// OpenCode plugin (which has no __dirname and resolves from import.meta).
+const OPENCODE_CLI_PATH_SOURCE_LITERAL =
+  "let cliPath = path.resolve(HERE_DIR, '..', '..', 'dist', 'cli', 'index.js');";
+const OPENCODE_RUNTIME_PATH_SOURCE_LITERAL = "let runtimePath = 'node';";
 
 interface SetupResult {
   configured: string[];
@@ -97,6 +117,7 @@ const CODING_AGENT_IDS = {
   codebuddy: 'codebuddy',
   qoder: 'qoder',
   codex: 'codex',
+  droid: 'droid',
 } as const satisfies Record<EditorId, EditorId>;
 const SUPPORTED_CODING_AGENTS = Object.values(CODING_AGENT_IDS);
 
@@ -123,14 +144,147 @@ function selectedCodingAgents(values: string[] | string | undefined): Set<Editor
 }
 
 /**
+ * Detect a Windows batch launcher or a Windows-native LadybugDB installation behind a
+ * GitNexus launcher without executing the launcher or loading its addon.
+ *
+ * Unknown launcher layouts retain the existing resolution behavior.
+ */
+function isWindowsNativeLauncher(launcher: string): boolean {
+  try {
+    const resolved = fsSync.realpathSync.native(launcher);
+    const openFlags = fsSync.constants.O_RDONLY | fsSync.constants.O_NONBLOCK;
+    let cliEntry = resolved;
+
+    if (!resolved.endsWith(path.sep + path.join('dist', 'cli', 'index.js'))) {
+      // Windows npm can expose a POSIX shell shim to WSL.
+      // Inspect its target rather than rejecting mounted paths.
+      const fd = fsSync.openSync(resolved, openFlags);
+      let script: string;
+
+      try {
+        if (!fsSync.fstatSync(fd).isFile()) return false;
+        const buffer = Buffer.alloc(8192);
+        const length = fsSync.readSync(fd, buffer, 0, buffer.length, 0);
+        script = buffer.subarray(0, length).toString('utf8');
+      } finally {
+        fsSync.closeSync(fd);
+      }
+
+      // npm's Windows batch shim cannot be launched as a WSL stdio executable.
+      // Check the header as a Linux program may legitimately use a .cmd filename.
+      if (/\.(?:cmd|bat)$/i.test(resolved) && /^@?echo[ \t]+off(?:\r?\n|$)/i.test(script)) {
+        return true;
+      }
+
+      if (
+        !script.startsWith('#!') ||
+        !(
+          script.includes('$basedir/node_modules/gitnexus/dist/cli/index.js') ||
+          script.includes('${basedir}/node_modules/gitnexus/dist/cli/index.js')
+        )
+      ) {
+        return false;
+      }
+
+      // npm's shell shim computes $basedir from the invoked $0, including symlinks.
+      const invokedDirectory = fsSync.realpathSync.native(path.dirname(launcher));
+      cliEntry = fsSync.realpathSync.native(
+        path.join(invokedDirectory, 'node_modules', 'gitnexus', 'dist', 'cli', 'index.js'),
+      );
+    }
+
+    // Resolve dependencies relative to this candidate installation,
+    // not relative to the currently running GitNexus installation.
+    const coreEntry = createRequire(cliEntry).resolve('@ladybugdb/core');
+    const binaryPath = path.join(path.dirname(coreEntry), 'lbugjs.node');
+
+    const fd = fsSync.openSync(binaryPath, openFlags);
+
+    try {
+      if (!fsSync.fstatSync(fd).isFile()) return false;
+      const header = Buffer.alloc(64);
+
+      if (fsSync.readSync(fd, header, 0, header.length, 0) !== header.length) {
+        return false;
+      }
+
+      if (header[0] !== 0x4d || header[1] !== 0x5a) {
+        return false;
+      }
+
+      const peOffset = header.readUInt32LE(60);
+      if (peOffset < header.length) return false;
+
+      const signature = Buffer.alloc(4);
+
+      return (
+        fsSync.readSync(fd, signature, 0, signature.length, peOffset) === signature.length &&
+        signature.equals(Buffer.from([0x50, 0x45, 0, 0]))
+      );
+    } finally {
+      fsSync.closeSync(fd);
+    }
+  } catch {
+    return false;
+  }
+}
+
+function runningUnderWsl(): boolean {
+  return (
+    process.platform === 'linux' && Boolean(process.env.WSL_DISTRO_NAME || process.env.WSL_INTEROP)
+  );
+}
+
+function isExecutableFile(candidate: string): boolean {
+  try {
+    if (!fsSync.statSync(candidate).isFile()) return false;
+    fsSync.accessSync(candidate, fsSync.constants.X_OK);
+    return true;
+  } catch {
+    return false;
+  }
+}
+
+function* wslPathExecutables(command: string): Generator<string> {
+  for (const directory of process.env.PATH?.split(path.delimiter) ?? []) {
+    let candidate: string;
+    try {
+      // Lexically collapsing '..' across a symlink can select a different installation.
+      const prefix = directory.split(path.sep).includes('..')
+        ? fsSync.realpathSync.native(directory)
+        : directory;
+      candidate = path.resolve(prefix, command);
+    } catch {
+      continue;
+    }
+    if (isExecutableFile(candidate)) yield candidate;
+  }
+}
+
+/**
  * Resolve the absolute path to the `gitnexus` binary if it's installed
  * globally (or via npm -g / yarn global). Returns null when not found.
  */
 function resolveGitnexusBin(): string | null {
+  if (runningUnderWsl()) {
+    let foundWindows = false;
+    for (const candidate of wslPathExecutables('gitnexus')) {
+      if (!isWindowsNativeLauncher(candidate)) return candidate;
+      foundWindows = true;
+    }
+    if (foundWindows) {
+      throw new Error(
+        'Only Windows-native GitNexus installations were found under WSL. ' +
+          'Install GitNexus using Linux npm and a Linux-owned npm prefix, ' +
+          'then run gitnexus setup again.',
+      );
+    }
+    return null;
+  }
+
+  const isWin = process.platform === 'win32';
   try {
-    const isWin = process.platform === 'win32';
-    const cmd = isWin ? 'where' : 'which';
-    const output = execFileSync(cmd, ['gitnexus'], {
+    const output = execFileSync(isWin ? 'where' : 'which', ['gitnexus'], {
       encoding: 'utf-8',
       timeout: 5000,
       stdio: ['ignore', 'pipe', 'ignore'],
@@ -138,20 +292,10 @@ function resolveGitnexusBin(): string | null {
     });
     const lines = output
       .split('\n')
-      .map((l) => l.trim())
+      .map((line) => line.trim())
       .filter(Boolean);
-
-    if (isWin) {
-      // On Windows, npm global installs can surface multiple launchers for the
-      // same package (e.g. a POSIX shell shim plus .cmd/.bat wrappers). Claude
-      // and the other MCP hosts need a directly spawnable command path, so only
-      // accept the Windows wrapper. If it is missing, fall back to the slower
-      // npx entry instead of persisting a non-spawnable shim path.
-      const cmdLine = lines.find((l) => /\.(cmd|bat)$/i.test(l));
-      return cmdLine || null;
-    }
-
-    return lines[0] || null;
+    if (isWin) return lines.find((line) => /\.(cmd|bat)$/i.test(line)) ?? null;
+    return lines[0] ?? null;
   } catch {
     return null;
   }
@@ -214,7 +358,10 @@ async function mergeJsoncFile(
   filePath: string,
   keyPath: string[],
   value: unknown,
-): Promise<boolean> {
+  options?: { preserveHttpEntry?: boolean },
+): Promise<boolean | 'preserved-http'> {
+  const resolveValue = () => (typeof value === 'function' ? value() : value);
+
   let raw: string;
   try {
     raw = await fs.readFile(filePath, 'utf-8');
@@ -230,7 +377,7 @@ async function mergeJsoncFile(
   if (raw.trim().length === 0) {
     await fs.mkdir(path.dirname(filePath), { recursive: true });
     const formattingOptions = { tabSize: 2, insertSpaces: true };
-    const edits = modify('{}', keyPath, value, { formattingOptions });
+    const edits = modify('{}', keyPath, resolveValue(), { formattingOptions });
     const result = applyEdits('{}', edits);
     await fs.writeFile(filePath, result, 'utf-8');
     return true;
@@ -240,8 +387,17 @@ async function mergeJsoncFile(
   const tree = parseTree(raw, parseErrors);
 
   if (tree && tree.type === 'object' && parseErrors.length === 0) {
+    const existingNode = options?.preserveHttpEntry ? findNodeAtLocation(tree, keyPath) : undefined;
+    const existingEntry = existingNode === undefined ? undefined : getNodeValue(existingNode);
+    if (
+      existingEntry !== null &&
+      typeof existingEntry === 'object' &&
+      typeof (existingEntry as Record<string, unknown>).url === 'string'
+    ) {
+      return 'preserved-http';
+    }
     const formattingOptions = detectIndentation(raw);
-    const edits = modify(raw, keyPath, value, { formattingOptions });
+    const edits = modify(raw, keyPath, resolveValue(), { formattingOptions });
     const result = applyEdits(raw, edits);
     await fs.writeFile(filePath, result, 'utf-8');
     return true;
@@ -306,8 +462,12 @@ async function setupCursor(result: SetupResult): Promise<void> {
 
   const { file: mcpPath, keyPath } = mcpTarget('cursor');
   try {
-    const ok = await mergeJsoncFile(mcpPath, keyPath, getMcpEntry());
-    if (ok) {
+    const ok = await mergeJsoncFile(mcpPath, keyPath, getMcpEntry, {
+      preserveHttpEntry: true,
+    });
+    if (ok === 'preserved-http') {
+      result.configured.push('Cursor (existing HTTP MCP entry kept)');
+    } else if (ok) {
       result.configured.push('Cursor');
     } else {
       result.errors.push('Cursor: mcp.json is corrupt — skipping to preserve existing content');
@@ -318,17 +478,21 @@ async function setupCursor(result: SetupResult): Promise<void> {
 }
 
 async function setupClaudeCode(result: SetupResult): Promise<void> {
-  const claudeDir = path.join(os.homedir(), '.claude');
-  if (!(await dirExists(claudeDir))) {
+  // Gate on the config root Claude Code actually reads ($CLAUDE_CONFIG_DIR or ~/.claude).
+  if (!(await dirExists(claudeConfigPaths().dir))) {
     result.skipped.push('Claude Code (not installed)');
     return;
   }
 
-  // Claude Code stores MCP config in ~/.claude.json
+  // Claude Code stores MCP config in ~/.claude.json ($CLAUDE_CONFIG_DIR/.claude.json when set)
   const { file: mcpPath, keyPath } = mcpTarget('claude');
   try {
-    const ok = await mergeJsoncFile(mcpPath, keyPath, getMcpEntry());
-    if (ok) {
+    const ok = await mergeJsoncFile(mcpPath, keyPath, getMcpEntry, {
+      preserveHttpEntry: true,
+    });
+    if (ok === 'preserved-http') {
+      result.configured.push('Claude Code (existing HTTP MCP entry kept)');
+    } else if (ok) {
       result.configured.push('Claude Code');
     } else {
       result.errors.push(
@@ -341,17 +505,16 @@ async function setupClaudeCode(result: SetupResult): Promise<void> {
 }
 
 /**
- * Install GitNexus skills to ~/.claude/skills/ for Claude Code.
+ * Install GitNexus skills to ~/.claude/skills/ (or $CLAUDE_CONFIG_DIR/skills/) for Claude Code.
  */
 async function installClaudeCodeSkills(result: SetupResult): Promise<void> {
-  const claudeDir = path.join(os.homedir(), '.claude');
-  if (!(await dirExists(claudeDir))) return;
+  if (!(await dirExists(claudeConfigPaths().dir))) return;
 
   const skillsDir = skillTarget('claude').dir;
   try {
     const installed = await installSkillsTo(skillsDir);
     if (installed.length > 0) {
-      result.configured.push(`Claude Code skills (${installed.length} skills → ~/.claude/skills/)`);
+      result.configured.push(`Claude Code skills (${installed.length} skills → ${skillsDir})`);
     }
   } catch (err: any) {
     result.errors.push(`Claude Code skills: ${err.message}`);
@@ -451,6 +614,19 @@ const HOOK_HELPERS = [
   'hook-db-lock-probe.cjs',
   'win-rm-list-json.ps1',
   'resolve-analyze-cmd.cjs',
+  'registry-query.cjs',
+  'git-mutation-command.cjs',
+  'search-command-pattern.cjs',
+] as const;
+
+// Only names copied by the former Claude/Codex installer belong to this
+// cleanup list. Future Antigravity helpers must not expand its deletion scope.
+const LEGACY_CLAUDE_HOOK_HELPERS = [
+  'hook-lock.cjs',
+  'hook-db-lock-probe.cjs',
+  'win-rm-list-json.ps1',
+  'resolve-analyze-cmd.cjs',
+  'registry-query.cjs',
 ] as const;
 
 // win-rm-list-json.ps1 is best-effort: it is read (not require()'d) by
@@ -467,8 +643,8 @@ const BEST_EFFORT_HOOK_HELPERS = new Set<string>(['win-rm-list-json.ps1']);
  * setup error, and the names of any failed REQUIRED helpers are returned so the
  * caller can fail closed (skip hook registration) instead of registering a hook
  * that crashes at runtime. `win-rm-list-json.ps1` is best-effort — its absence is
- * recorded but does not gate registration. Both the Claude and Antigravity
- * install paths copy this same list from hooks/claude/ (the canonical source).
+ * recorded but does not gate registration. Antigravity copies this list from
+ * hooks/claude/. Claude-schema hooks load the package entrypoint directly.
  */
 export async function copyHookHelpers(
   srcDir: string,
@@ -491,7 +667,8 @@ export async function copyHookHelpers(
 /**
  * Install GitNexus hooks for editors that use Claude Code's hooks schema.
  *
- * Claude Code registers hooks in ~/.claude/settings.json; Codex uses a
+ * Claude Code registers hooks in ~/.claude/settings.json (under $CLAUDE_CONFIG_DIR when
+ * set); Codex uses a
  * dedicated ~/.codex/hooks.json with the identical {hooks: {Event: [...]}}
  * JSON shape, stdin payload, and hookSpecificOutput response contract
  * (https://developers.openai.com/codex/hooks), so both runtimes share this
@@ -512,7 +689,9 @@ async function installClaudeSchemaHooks(
   // Source hooks bundled within the gitnexus package (hooks/claude/)
   const pluginHooksPath = path.join(__dirname, '..', '..', 'hooks', 'claude');
 
-  // Copy unified hook script to the editor's hooks/gitnexus/ dir
+  // Keep a stable launcher path in editor settings, but execute the package's
+  // entrypoint in place. The launcher can reacquire a pinned package if setup
+  // ran from an npm execution cache that has since been cleared.
   const destHooksDir = hookCfg.scriptDir;
 
   try {
@@ -521,51 +700,88 @@ async function installClaudeSchemaHooks(
     const src = path.join(pluginHooksPath, 'gitnexus-hook.cjs');
     const dest = path.join(destHooksDir, 'gitnexus-hook.cjs');
     try {
-      let content = await fs.readFile(src, 'utf-8');
-      const resolvedCli = path.join(__dirname, '..', 'cli', 'index.js');
-      const normalizedCli = path.resolve(resolvedCli).replace(/\\/g, '/');
-      const jsonCli = JSON.stringify(normalizedCli);
-      if (!content.includes(CLI_PATH_SOURCE_LITERAL)) {
-        result.errors.push(
-          `${label}: gitnexus-hook.cjs no longer contains the cliPath literal to patch — the installed hook may fail to resolve the CLI. Update CLI_PATH_SOURCE_LITERAL in setup.ts.`,
-        );
-      }
-      content = content.replace(CLI_PATH_SOURCE_LITERAL, `let cliPath = ${jsonCli};`);
-      await fs.writeFile(dest, content, 'utf-8');
+      await fs.access(src);
+      const launcher = await fs.readFile(
+        path.join(__dirname, '..', '..', 'dist', 'cli', 'claude-hook-launcher.cjs'),
+        'utf-8',
+      );
+      // Publish complete files with same-directory temp+rename. Config goes
+      // first: existing launchers accept it, and legacy adapters ignore it.
+      // A failed launcher write therefore leaves the old installation usable.
+      await writeFileAtomic(
+        path.join(destHooksDir, 'gitnexus-hook.json'),
+        JSON.stringify({
+          version: packageVersion(),
+          cliPath: path.resolve(__dirname, '..', '..', 'dist', 'cli', 'index.js'),
+        }) + '\n',
+      );
+      await writeFileAtomic(dest, launcher);
     } catch {
-      // Script not found in source — skip
-    }
-
-    // Fail closed: registering the hook without its adapter would crash on every
-    // tool invocation. Mirrors the Antigravity adapter guard below (this path
-    // previously registered regardless of whether the adapter wrote).
-    try {
-      await fs.access(dest);
-    } catch {
-      result.errors.push(`${label}: adapter script was not installed — skipping hook registration`);
-      return;
-    }
-
-    const failedRequired = await copyHookHelpers(pluginHooksPath, destHooksDir, label, result);
-    if (failedRequired.length > 0) {
       result.errors.push(
-        `${label}: required helper(s) ${failedRequired.join(', ')} failed to copy — skipping hook registration`,
+        `${label}: package entrypoint or launcher unavailable — skipping hook registration`,
       );
       return;
+    }
+
+    // Remove artifacts owned by the former copy-based installer. The launcher
+    // above already uses the package; unrelated files in the directory survive.
+    for (const helper of LEGACY_CLAUDE_HOOK_HELPERS) {
+      await fs.rm(path.join(destHooksDir, helper), { force: true });
     }
 
     const hookPath = path.join(destHooksDir, 'gitnexus-hook.cjs').replace(/\\/g, '/');
     const hookCmd = formatHookCommand(hookPath);
 
     // Check which hook events need entries (idempotent: skip if already registered)
+    let rawHooksConfig = '';
+    const hookParseErrors: ParseError[] = [];
     const parsed = await (async () => {
       try {
-        const r = await fs.readFile(settingsPath, 'utf-8');
-        return parseJsonc(r);
+        rawHooksConfig = await fs.readFile(settingsPath, 'utf-8');
+        return parseJsonc(rawHooksConfig, hookParseErrors);
       } catch {
         return null;
       }
     })();
+
+    if (rawHooksConfig.trim() && hookParseErrors.length > 0) {
+      result.errors.push(
+        `${label}: ${path.basename(settingsPath)} is corrupt — skipping to preserve existing content`,
+      );
+      return;
+    }
+
+    // A customized 10s budget is indistinguishable from our former default.
+    // Migrate both and report that explicitly; other budgets stay untouched.
+    let migrationNote = '';
+    if (hookParseErrors.length === 0) {
+      let upgraded = rawHooksConfig;
+      for (const event of ['PreToolUse', 'PostToolUse']) {
+        const entries = parsed?.hooks?.[event];
+        if (!Array.isArray(entries)) continue;
+        entries.forEach((entry, i) => {
+          if (!Array.isArray(entry?.hooks)) return;
+          entry.hooks.forEach((hook: { command?: unknown; timeout?: unknown }, j: number) => {
+            if (
+              typeof hook?.command === 'string' &&
+              hook.command.includes(hookCfg.needle) &&
+              hook.timeout === 10
+            ) {
+              upgraded = applyEdits(
+                upgraded,
+                modify(upgraded, ['hooks', event, i, 'hooks', j, 'timeout'], 150, {
+                  formattingOptions: detectIndentation(rawHooksConfig),
+                }),
+              );
+            }
+          });
+        });
+      }
+      if (upgraded !== rawHooksConfig) {
+        await writeFileAtomic(settingsPath, upgraded);
+        migrationNote = ' — migrated timeout 10s → 150s (including customized 10s values)';
+      }
+    }
 
     const hookEntries: Array<{ eventName: string; value: unknown }> = [];
 
@@ -582,7 +798,7 @@ async function installClaudeSchemaHooks(
             {
               type: 'command',
               command: hookCmd,
-              timeout: 10,
+              timeout: 150,
               statusMessage: 'Enriching with GitNexus graph context...',
             },
           ],
@@ -598,7 +814,7 @@ async function installClaudeSchemaHooks(
             {
               type: 'command',
               command: hookCmd,
-              timeout: 10,
+              timeout: 150,
               statusMessage: 'Checking GitNexus index freshness...',
             },
           ],
@@ -607,13 +823,13 @@ async function installClaudeSchemaHooks(
     }
 
     if (hookEntries.length === 0) {
-      result.configured.push(`${label} (already configured)`);
+      result.configured.push(`${label} (already configured)${migrationNote}`);
       return;
     }
 
     const ok = await mergeHooksJsonc(settingsPath, hookEntries);
     if (ok) {
-      result.configured.push(`${label} (PreToolUse, PostToolUse)`);
+      result.configured.push(`${label} (PreToolUse, PostToolUse)${migrationNote}`);
     } else {
       result.errors.push(
         `${label}: ${path.basename(settingsPath)} is corrupt — skipping to preserve existing content`,
@@ -710,6 +926,28 @@ async function installAntigravityHooks(result: SetupResult): Promise<void> {
   try {
     await fs.mkdir(destHooksDir, { recursive: true });
 
+    // Shared helpers (copied from hooks/claude/). win-rm-list-json.ps1 is
+    // required by hook-db-lock-probe.cjs on Windows — without it, the MCP
+    // server ownership probe silently fails open and the hook may contend
+    // with the MCP server on the LadybugDB.
+    //
+    // They go in before the adapter. The adapter requires them when it loads,
+    // and on an upgrade the hook entry of the previous setup already runs
+    // whatever adapter is on disk: a new adapter next to an old set of helpers
+    // would fail on every tool call.
+    const failedRequired = await copyHookHelpers(
+      pluginClaudeDir,
+      destHooksDir,
+      'Antigravity hooks',
+      result,
+    );
+    if (failedRequired.length > 0) {
+      result.errors.push(
+        `Antigravity hooks: required helper(s) ${failedRequired.join(', ')} failed to copy — skipping hook registration`,
+      );
+      return;
+    }
+
     // Adapter script: rewrite the dist path baked into the file so it resolves
     // to the installed gitnexus CLI rather than the cwd-relative dev path.
     const adapterSrc = path.join(pluginAntigravityDir, 'gitnexus-antigravity-hook.cjs');
@@ -738,23 +976,6 @@ async function installAntigravityHooks(result: SetupResult): Promise<void> {
     } catch {
       result.errors.push(
         'Antigravity hooks: adapter script was not installed — skipping hook registration',
-      );
-      return;
-    }
-
-    // Shared helpers (copied from hooks/claude/). win-rm-list-json.ps1 is
-    // required by hook-db-lock-probe.cjs on Windows — without it, the MCP
-    // server ownership probe silently fails open and the hook may contend
-    // with the MCP server on the LadybugDB.
-    const failedRequired = await copyHookHelpers(
-      pluginClaudeDir,
-      destHooksDir,
-      'Antigravity hooks',
-      result,
-    );
-    if (failedRequired.length > 0) {
-      result.errors.push(
-        `Antigravity hooks: required helper(s) ${failedRequired.join(', ')} failed to copy — skipping hook registration`,
       );
       return;
     }
@@ -955,19 +1176,129 @@ async function installQoderSkills(result: SetupResult): Promise<void> {
 }
 
 /**
+ * Configure the GitNexus MCP server for Factory Droid.
+ *
+ * Factory stores user-scope MCP config in ~/.factory/mcp.json using the same
+ * `{ mcpServers: { <name>: {...} } }` JSONC shape as Cursor/Claude
+ * (https://docs.factory.ai/cli/configuration/mcp), so we reuse mergeJsoncFile
+ * rather than shelling out to `droid mcp add` — that keeps setup working even
+ * when the `droid` binary isn't on PATH.
+ */
+async function setupDroid(result: SetupResult): Promise<void> {
+  const factoryDir = path.join(os.homedir(), '.factory');
+  if (!(await dirExists(factoryDir))) {
+    result.skipped.push('Factory Droid (not installed)');
+    return;
+  }
+
+  const { file: mcpPath, keyPath } = mcpTarget('droid');
+  try {
+    const ok = await mergeJsoncFile(mcpPath, keyPath, getMcpEntry());
+    if (ok) {
+      result.configured.push('Factory Droid');
+    } else {
+      result.errors.push(
+        'Factory Droid: mcp.json is corrupt — skipping to preserve existing content',
+      );
+    }
+  } catch (err: any) {
+    result.errors.push(`Factory Droid: ${err.message}`);
+  }
+}
+
+/**
+ * Install global Factory Droid skills to ~/.factory/skills/{name}/SKILL.md
+ * (https://docs.factory.ai/cli/configuration/skills — same SKILL.md layout as
+ * Claude Code).
+ */
+async function installDroidSkills(result: SetupResult): Promise<void> {
+  const factoryDir = path.join(os.homedir(), '.factory');
+  if (!(await dirExists(factoryDir))) return;
+
+  const skillsDir = skillTarget('droid').dir;
+  try {
+    const installed = await installSkillsTo(skillsDir);
+    if (installed.length > 0) {
+      result.configured.push(
+        `Factory Droid skills (${installed.length} skills → ~/.factory/skills/)`,
+      );
+    }
+  } catch (err: any) {
+    result.errors.push(`Factory Droid skills: ${err.message}`);
+  }
+}
+
+/**
  * Build a TOML section for Codex MCP config (~/.codex/config.toml).
  */
-function getCodexMcpTomlSection(): string {
-  const entry = getMcpEntry();
+function getCodexMcpTomlSection(entry: ReturnType<typeof getMcpEntry>): string {
   const command = JSON.stringify(entry.command);
   const args = `[${entry.args.map((arg) => JSON.stringify(arg)).join(', ')}]`;
   return `[${getEditorTargets().codex.tomlSection}]\ncommand = ${command}\nargs = ${args}\n`;
 }
 
+// A stored shell command and Node can interpret a parent segment on opposite sides
+// of a symlink. Keep that command untouched and show an unambiguous replacement.
+function hasAmbiguousWslLauncherDirectory(command: string): boolean {
+  if (!runningUnderWsl() || !path.isAbsolute(command) || !command.split(path.sep).includes('..')) {
+    return false;
+  }
+  const directory = path.dirname(command);
+  try {
+    return (
+      fsSync.realpathSync.native(directory) !== fsSync.realpathSync.native(path.resolve(directory))
+    );
+  } catch {
+    return true;
+  }
+}
+
+function wslCodexLauncherKind(command: string): 'windows' | 'compatible' | 'missing' | undefined {
+  if (!runningUnderWsl() || !command.trim()) return;
+  if (path.posix.isAbsolute(command)) {
+    if (isWindowsNativeLauncher(command)) return 'windows';
+    return isExecutableFile(command) ? 'compatible' : 'missing';
+  }
+  if (path.win32.isAbsolute(command)) return 'windows';
+  // Codex owns the working directory for a relative path with a slash.
+  if (command.includes('/')) return;
+  const first = wslPathExecutables(command).next();
+  if (first.done) return 'missing';
+  return isWindowsNativeLauncher(first.value) ? 'windows' : 'compatible';
+}
+
+function validateExistingCodexMcpServer(
+  server: Record<string, unknown>,
+  expectedCommand: string,
+  setLauncher: string,
+): void {
+  const command = typeof server.command === 'string' ? server.command : '';
+  if (!command.trim() && !hasCodexHttpUrl(server)) {
+    throw new Error(`The existing gitnexus MCP entry has no command or URL. ${setLauncher}`);
+  }
+  if (hasAmbiguousWslLauncherDirectory(command)) {
+    throw new Error(
+      `The existing stdio command contains '..' and cannot be verified unambiguously. Shell and Node path resolution can launch different installations. ${setLauncher}`,
+    );
+  }
+  const kind = wslCodexLauncherKind(command);
+  if (kind === 'missing') {
+    throw new Error('The saved stdio command is missing or is not executable. ' + setLauncher);
+  }
+  if (command !== expectedCommand && kind === 'windows') {
+    throw new Error(
+      `The existing stdio configuration uses a Windows-native GitNexus launcher. ${setLauncher}`,
+    );
+  }
+}
+
 /**
  * Append GitNexus MCP server config to Codex's config.toml if missing.
  */
-async function upsertCodexConfigToml(configPath: string): Promise<void> {
+async function upsertCodexConfigToml(
+  configPath: string,
+  entry: ReturnType<typeof getMcpEntry>,
+): Promise<boolean> {
   let existing = '';
   try {
     existing = await fs.readFile(configPath, 'utf-8');
@@ -979,30 +1310,123 @@ async function upsertCodexConfigToml(configPath: string): Promise<void> {
     existing = '';
   }
 
-  if (existing.includes(`[${getEditorTargets().codex.tomlSection}]`)) {
-    return;
+  const server = codexMcpServer(existing);
+  const setLauncher = `Set command to ${JSON.stringify(entry.command)} and args to ${JSON.stringify(entry.args)} in ${configPath}.`;
+  if (server) {
+    validateExistingCodexMcpServer(server, entry.command, setLauncher);
+    return false;
   }
 
-  const section = getCodexMcpTomlSection();
+  const section = getCodexMcpTomlSection(entry);
   const nextContent = existing.trim().length > 0 ? `${existing.trimEnd()}\n\n${section}` : section;
+
+  // TOML forbids extending an inline mcp_servers table with a new section.
+  try {
+    parseToml(nextContent);
+  } catch {
+    throw new Error(
+      `Could not append the gitnexus MCP entry to this TOML configuration. ${setLauncher}`,
+    );
+  }
 
   await fs.mkdir(path.dirname(configPath), { recursive: true });
   await fs.writeFile(configPath, `${nextContent.trimEnd()}\n`, 'utf-8');
+  return true;
+}
+
+function codexMcpServer(raw: string): Record<string, unknown> | undefined {
+  const servers = parseToml(raw).mcp_servers;
+  if (!servers || typeof servers !== 'object') return;
+  const entry = (servers as Record<string, unknown>).gitnexus;
+  if (entry && typeof entry === 'object') return entry as Record<string, unknown>;
+}
+
+function hasCodexHttpUrl(server: Record<string, unknown> | undefined): boolean {
+  return typeof server?.url === 'string' && server.url.trim().length > 0;
+}
+
+async function existingCodexMcpStatus(configPath: string): Promise<string | undefined> {
+  let raw: string;
+  try {
+    raw = await fs.readFile(configPath, 'utf-8');
+  } catch (err) {
+    if (isEnoent(err)) return;
+    throw err;
+  }
+  const server = codexMcpServer(raw);
+  if (!server) return;
+  if (hasCodexHttpUrl(server)) return 'Codex (existing HTTP MCP entry kept)';
+  // A pinned WSL launcher can belong to an installation outside the current PATH.
+  const command = server.command;
+  if (
+    typeof command === 'string' &&
+    !hasAmbiguousWslLauncherDirectory(command) &&
+    wslCodexLauncherKind(command) === 'compatible'
+  ) {
+    return 'Codex (existing MCP entry kept)';
+  }
+}
+
+function getCodexErrorMessage(err: unknown): string {
+  if (err instanceof Error) {
+    return `Codex: ${err.message}`;
+  }
+
+  if (typeof err === 'string') {
+    return `Codex: ${err}`;
+  }
+
+  return 'Codex: unexpected error';
 }
 
 async function setupCodex(result: SetupResult): Promise<void> {
-  const codexDir = path.join(os.homedir(), '.codex');
-  if (!(await dirExists(codexDir))) {
+  const configPath = getEditorTargets().codex.configFile;
+  const codexDir = path.dirname(configPath);
+  if (!process.env.CODEX_HOME && !(await dirExists(codexDir))) {
     result.skipped.push('Codex (not installed)');
     return;
   }
 
   try {
-    const entry = getMcpEntry();
-    await execFileAsync('codex', ['mcp', 'add', 'gitnexus', '--', entry.command, ...entry.args], {
-      shell: process.platform === 'win32',
-      windowsHide: true,
-    });
+    const existing = await existingCodexMcpStatus(configPath);
+    if (existing) {
+      result.configured.push(existing);
+      return;
+    }
+  } catch (err) {
+    result.errors.push(
+      err instanceof TomlError
+        ? `Codex: invalid config.toml (line ${err.line}, column ${err.column}); MCP entry unchanged`
+        : getCodexErrorMessage(err),
+    );
+    return;
+  }
+
+  // Resolve the launcher before attempting the Codex CLI fallback.
+  // An incompatible local installation is not a missing Codex executable.
+  let entry: ReturnType<typeof getMcpEntry>;
+  try {
+    entry = getMcpEntry();
+  } catch (err) {
+    result.errors.push(getCodexErrorMessage(err));
+    return;
+  }
+
+  try {
+    const codexArgs = ['mcp', 'add', 'gitnexus', '--', entry.command, ...entry.args];
+    if (process.platform === 'win32') {
+      // `codex` is a `.cmd` shim, so Windows needs a shell (CVE-2024-27980). With
+      // shell:true Node only joins an args array with spaces, so a gitnexus.cmd
+      // under a spaced path (`C:\Program Files\nodejs\`, `C:\Users\Jane Doe\`)
+      // reached codex as two arguments and registered a server that cannot
+      // start. Quote each argument into one command line instead.
+      await execFileAsync(composeWin32Command('codex', codexArgs), [], {
+        shell: true,
+        windowsHide: true,
+      });
+    } else {
+      await execFileAsync('codex', codexArgs, { shell: false, windowsHide: true });
+    }
     result.configured.push('Codex');
     return;
   } catch {
@@ -1010,11 +1434,12 @@ async function setupCodex(result: SetupResult): Promise<void> {
   }
 
   try {
-    const configPath = getEditorTargets().codex.configFile;
-    await upsertCodexConfigToml(configPath);
-    result.configured.push('Codex (MCP added to ~/.codex/config.toml)');
-  } catch (err: any) {
-    result.errors.push(`Codex: ${err.message}`);
+    const changed = await upsertCodexConfigToml(configPath, entry);
+    result.configured.push(
+      changed ? 'Codex (MCP added to active config.toml)' : 'Codex (existing MCP entry kept)',
+    );
+  } catch (err) {
+    result.errors.push(getCodexErrorMessage(err));
   }
 }
 
@@ -1090,14 +1515,30 @@ async function installSkillsTo(targetDir: string): Promise<string[]> {
     const skillDir = path.join(targetDir, skillName);
 
     try {
-      if (source.isDirectory) {
-        const dirSource = path.join(skillsRoot, skillName);
-        await copyDirRecursive(dirSource, skillDir);
-      } else {
-        const flatSource = path.join(skillsRoot, `${skillName}.md`);
-        const content = await fs.readFile(flatSource, 'utf-8');
+      const sourceSkillPath = source.isDirectory
+        ? path.join(skillsRoot, skillName, 'SKILL.md')
+        : path.join(skillsRoot, `${skillName}.md`);
+      const destinationSkillPath = path.join(skillDir, 'SKILL.md');
+      const [sourceSkillContent, destinationSkillContent] = await Promise.all([
+        fs.readFile(sourceSkillPath, 'utf-8'),
+        fs.readFile(destinationSkillPath, 'utf-8').catch((err) => {
+          if (!isEnoent(err)) throw err;
+          return null;
+        }),
+      ]);
+
+      const preserved =
+        destinationSkillContent !== null && destinationSkillContent !== sourceSkillContent;
+      if (preserved && !source.isDirectory) {
+        console.log(
+          `[gitnexus] preserved customized skill ${destinationSkillPath}; ` +
+            'delete the file and rerun setup to refresh it.',
+        );
+      } else if (source.isDirectory) {
+        await copyDirRecursive(path.join(skillsRoot, skillName), skillDir);
+      } else if (!preserved) {
         await fs.mkdir(skillDir, { recursive: true });
-        await fs.writeFile(path.join(skillDir, 'SKILL.md'), content, 'utf-8');
+        await fs.writeFile(destinationSkillPath, sourceSkillContent, 'utf-8');
       }
 
       // A directory superseded by a shipped rename is warned about, never
@@ -1113,7 +1554,7 @@ async function installSkillsTo(targetDir: string): Promise<string[]> {
           );
         }
       }
-      installed.push(skillName);
+      if (!preserved) installed.push(skillName);
     } catch {
       // Source skill not found — skip
     }
@@ -1133,9 +1574,23 @@ async function copyDirRecursive(src: string, dest: string): Promise<void> {
     const destPath = path.join(dest, entry.name);
     if (entry.isDirectory()) {
       await copyDirRecursive(srcPath, destPath);
-    } else {
-      await fs.copyFile(srcPath, destPath);
+      continue;
     }
+    const [srcBuf, destBuf] = await Promise.all([
+      fs.readFile(srcPath),
+      fs.readFile(destPath).catch((err) => {
+        if (!isEnoent(err)) throw err;
+        return null;
+      }),
+    ]);
+    if (destBuf !== null && !destBuf.equals(srcBuf)) {
+      console.log(
+        `[gitnexus] preserved customized skill ${destPath}; ` +
+          'delete the file and rerun setup to refresh it.',
+      );
+      continue;
+    }
+    await fs.writeFile(destPath, srcBuf);
   }
 }
 
@@ -1178,10 +1633,61 @@ async function installOpenCodeSkills(result: SetupResult): Promise<void> {
 }
 
 /**
+ * Install the global OpenCode hooks plugin to ~/.config/opencode/plugins/gitnexus.js.
+ *
+ * Unlike the Claude/Codex/Antigravity adapters (registered as command hooks in
+ * a settings file), OpenCode auto-loads plugin files from its plugins
+ * directory — dropping the file in IS the registration, no config edit
+ * needed (https://opencode.ai/docs/plugins/). The plugin implements
+ * `tool.execute.after`: graph-context augmentation after grep/glob/bash
+ * searches plus a stale-index hint after git mutations.
+ */
+async function installOpenCodePlugin(result: SetupResult): Promise<void> {
+  const opencodeDir = path.join(os.homedir(), '.config', 'opencode');
+  if (!(await dirExists(opencodeDir))) return;
+
+  const dest = pluginFileTarget('opencode').file;
+  const src = path.join(__dirname, '..', '..', 'hooks', 'opencode', 'gitnexus-plugin.js');
+  try {
+    await fs.mkdir(path.dirname(dest), { recursive: true });
+    let content = await fs.readFile(src, 'utf-8');
+    const resolvedCli = path.join(__dirname, '..', 'cli', 'index.js');
+    const normalizedCli = path.resolve(resolvedCli).replace(/\\/g, '/');
+    const jsonCli = JSON.stringify(normalizedCli);
+    if (
+      !content.includes(OPENCODE_CLI_PATH_SOURCE_LITERAL) ||
+      !content.includes(OPENCODE_RUNTIME_PATH_SOURCE_LITERAL)
+    ) {
+      result.errors.push(
+        'OpenCode hooks: gitnexus-plugin.js no longer contains the CLI/runtime path literals to patch — skipping plugin install. Update the OPENCODE_*_SOURCE_LITERAL constants in setup.ts.',
+      );
+      return;
+    }
+    content = content
+      .replace(OPENCODE_CLI_PATH_SOURCE_LITERAL, () => `let cliPath = ${jsonCli};`)
+      .replace(
+        OPENCODE_RUNTIME_PATH_SOURCE_LITERAL,
+        () => `let runtimePath = ${JSON.stringify(process.execPath)};`,
+      );
+    // Sanity: the installed copy must export the plugin initializer OpenCode calls.
+    if (!content.includes('GitNexusPlugin')) {
+      result.errors.push(
+        'OpenCode hooks: gitnexus-plugin.js no longer exports GitNexusPlugin — skipping plugin install',
+      );
+      return;
+    }
+    await fs.writeFile(dest, content, 'utf-8');
+    result.configured.push('OpenCode hooks (plugin → ~/.config/opencode/plugins/gitnexus.js)');
+  } catch (err: any) {
+    result.errors.push(`OpenCode hooks: ${err.message}`);
+  }
+}
+
+/**
  * Install global Codex skills to ~/.agents/skills/gitnexus/
  */
 async function installCodexSkills(result: SetupResult): Promise<void> {
-  const codexDir = path.join(os.homedir(), '.codex');
+  const codexDir = path.dirname(getEditorTargets().codex.configFile);
   if (!(await dirExists(codexDir))) return;
 
   const skillsDir = skillTarget('codex').dir;
@@ -1225,6 +1731,11 @@ export const setupCommand = async (options?: { codingAgent?: string[] | string }
   if (selected.has('codebuddy')) await setupCodeBuddy(result);
   if (selected.has('qoder')) await setupQoder(result);
   if (selected.has('codex')) await setupCodex(result);
+  if (selected.has('droid')) await setupDroid(result);
+
+  // Capture MCP configuration results before installing skills and hooks.
+  const mcpConfigured = [...result.configured];
+  const mcpConfigurationFailed = mcpConfigured.length === 0 && result.errors.length > 0;
 
   // Install global skills for platforms that support them
   if (selected.has('claude')) {
@@ -1236,13 +1747,20 @@ export const setupCommand = async (options?: { codingAgent?: string[] | string }
     await installAntigravityHooks(result);
   }
   if (selected.has('cursor')) await installCursorSkills(result);
-  if (selected.has('opencode')) await installOpenCodeSkills(result);
+  if (selected.has('opencode')) {
+    await installOpenCodeSkills(result);
+    await installOpenCodePlugin(result);
+  }
   if (selected.has('codebuddy')) await installCodeBuddySkills(result);
   if (selected.has('qoder')) await installQoderSkills(result);
   if (selected.has('codex')) {
     await installCodexSkills(result);
     await installClaudeSchemaHooks(result, 'codex');
   }
+  // MCP + skills only. Factory hooks (Execute matcher, PostToolUse) ship in the
+  // standalone gitnexus-factory-plugin instead of the setup path — add a droid
+  // hook target + adapter here if setup-installed hooks are wanted.
+  if (selected.has('droid')) await installDroidSkills(result);
 
   // Print results
   if (result.configured.length > 0) {
@@ -1270,19 +1788,17 @@ export const setupCommand = async (options?: { codingAgent?: string[] | string }
 
   console.log('');
   console.log('  Summary:');
-  console.log(
-    `    MCP configured for: ${result.configured.filter((c) => !c.includes('skills')).join(', ') || 'none'}`,
-  );
+  console.log(`    MCP configured for: ${mcpConfigured.join(', ') || 'none'}`);
   console.log(
     `    Skills installed to: ${result.configured.filter((c) => c.includes('skills')).length > 0 ? result.configured.filter((c) => c.includes('skills')).join(', ') : 'none'}`,
   );
   const configurationSucceeded = result.configured.length > 0;
-  if (explicitSelection && !configurationSucceeded) {
+  if (explicitSelection && (!configurationSucceeded || mcpConfigurationFailed)) {
     process.stderr.write('None of the explicitly selected coding agents were configured.\n');
     process.exitCode = 1;
   }
   console.log('');
-  if (configurationSucceeded) {
+  if (mcpConfigured.length > 0) {
     console.log('  Next steps:');
     console.log('    1. cd into any git repo');
     console.log('    2. Run: gitnexus analyze');

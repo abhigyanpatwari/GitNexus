@@ -6,6 +6,7 @@ import type { ContractExtractor, CypherExecutor } from '../contract-extractor.js
 import type { ExtractedContract, RepoHandle } from '../types.js';
 import { readSafe } from './fs-utils.js';
 import { parseSourceSafe } from '../../tree-sitter/safe-parse.js';
+import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
 import { logger } from '../../logger.js';
 import {
   GRPC_SCAN_GLOB,
@@ -135,9 +136,8 @@ function extractServiceBlocks(content: string): Array<{ name: string; body: stri
   const results: Array<{ name: string; body: string }> = [];
   // Sanitize comments and string literals so braces inside them don't
   // throw off the depth counter. The sanitized copy has the same length
-  // and offsets as the original, so we use it ONLY to scan for service
-  // headers and braces; the service body we return is sliced from the
-  // ORIGINAL content to preserve exact source text for downstream use.
+  // and offsets as the original. Return sanitized bodies too, so downstream
+  // RPC matching cannot mistake commented-out declarations or strings for code.
   const sanitized = stripProtoCommentsAndStrings(content);
   const headerRe = /service\s+(\w+)\s*\{/g;
   let headerMatch: RegExpExecArray | null;
@@ -159,7 +159,7 @@ function extractServiceBlocks(content: string): Array<{ name: string; body: stri
     if (depth !== 0) continue;
 
     // body is between opening { (consumed by regex) and closing } (pos is one past it)
-    const body = content.slice(bodyStart, pos - 1);
+    const body = sanitized.slice(bodyStart, pos - 1);
     results.push({ name: serviceName, body });
   }
 
@@ -469,12 +469,15 @@ export class GrpcExtractor implements ContractExtractor {
     });
 
     const parser = new Parser();
+    const releaseTrees = createTreeReleaser();
     for (const rel of sourceFiles) {
       const plugin = getPluginForFile(rel);
       if (!plugin) continue;
       const content = readSafe(repoPath, rel);
       if (!content) continue;
       let detections: GrpcDetection[] = [];
+      // Lets the previous files' dropped trees be freed (see native-tree-release.ts).
+      await releaseTrees();
       try {
         parser.setLanguage(plugin.language);
         const tree = parseSourceSafe(parser, content);
@@ -655,7 +658,13 @@ export class GrpcExtractor implements ContractExtractor {
 
     // Steps 4 + 5: legacy per-repo proto map resolution (no import).
     const candidates = protoMap.get(d.serviceName) ?? [];
-    const proto = resolveProtoConflict(d.serviceName, filePath, candidates);
+    // A proto detection already knows its defining file; the directory
+    // heuristic is only for sources that name the service by short name.
+    const ownProto =
+      d.source === 'proto'
+        ? candidates.find((c) => c.protoPath === normalizeProtoPath(filePath))
+        : undefined;
+    const proto = ownProto ?? resolveProtoConflict(d.serviceName, filePath, candidates);
     // If there were proto candidates but resolution was ambiguous, skip
     // contract emission rather than fabricating a package-qualified id from
     // an arbitrary candidate. resolveProtoConflict already warned.

@@ -13,7 +13,7 @@
  *     to surface text to the agent. Augmentation therefore runs in AfterTool,
  *     where `hookSpecificOutput.additionalContext` is appended to the tool
  *     result the agent sees.
- *   - Stale-index hints after git commit/merge/rebase/cherry-pick/pull are
+ *   - Stale-index hints after Git mutations are
  *     surfaced via the same `additionalContext` channel (so the agent reads
  *     them, not only the user) and mirrored to stderr for terminal users.
  *   - Stdin uses `tool_name`, `tool_input`, and `tool_response`
@@ -29,6 +29,25 @@ const {
   resolveUnixGuardTimeout,
 } = require('./hook-db-lock-probe.cjs');
 const { formatAnalyzeCommand } = require('./resolve-analyze-cmd.cjs');
+const {
+  gitMutationDirectories,
+  readHead,
+  canSkipMarkdownReindex,
+} = require('./git-mutation-command.cjs');
+const { searchCommandPatterns } = require('./search-command-pattern.cjs');
+const { resolveHookRepo } = (() => {
+  // Installed copies get helpers next to this adapter. The in-tree source
+  // tree only ships the adapter, so fall back to the Claude helper copies.
+  const local = path.join(__dirname, 'registry-query.cjs');
+  return fs.existsSync(local) ? require(local) : require('../claude/registry-query.cjs');
+})();
+
+// run_shell_command goes through `powershell.exe -NoProfile -Command` on
+// Windows and `bash -c` everywhere else.
+const SHELL = process.platform === 'win32' ? 'powershell' : 'bash';
+
+// Index metadata is a file in the repository: only a commit id is echoed.
+const COMMIT_ID = /^[0-9a-f]{4,64}$/i;
 
 function readInput() {
   try {
@@ -39,81 +58,8 @@ function readInput() {
   }
 }
 
-function isGlobalRegistryDir(candidate) {
-  if (
-    fs.existsSync(path.join(candidate, 'gitnexus.json')) ||
-    fs.existsSync(path.join(candidate, 'meta.json'))
-  ) {
-    return false;
-  }
-  return (
-    fs.existsSync(path.join(candidate, 'registry.json')) ||
-    fs.existsSync(path.join(candidate, 'repos'))
-  );
-}
-
-/**
- * Read the index metadata file, preferring `gitnexus.json` (current format)
- * and falling back to the legacy `meta.json` mirror. Returns `null` if
- * neither exists or parses.
- */
-function readIndexMeta(gitNexusDir) {
-  try {
-    return JSON.parse(fs.readFileSync(path.join(gitNexusDir, 'gitnexus.json'), 'utf-8'));
-  } catch {
-    try {
-      return JSON.parse(fs.readFileSync(path.join(gitNexusDir, 'meta.json'), 'utf-8'));
-    } catch {
-      return null;
-    }
-  }
-}
-
-function walkForGitNexusDir(startDir) {
-  let dir = startDir;
-  for (let i = 0; i < 5; i++) {
-    const candidate = path.join(dir, '.gitnexus');
-    if (fs.existsSync(candidate)) {
-      if (!isGlobalRegistryDir(candidate)) return candidate;
-    }
-    const parent = path.dirname(dir);
-    if (parent === dir) break;
-    dir = parent;
-  }
-  return null;
-}
-
-function findCanonicalRepoRoot(cwd) {
-  try {
-    const result = spawnSync('git', ['rev-parse', '--path-format=absolute', '--git-common-dir'], {
-      encoding: 'utf-8',
-      timeout: 2000,
-      cwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    if (result.error || result.status !== 0) return null;
-    const commonDir = (result.stdout || '').trim();
-    if (!commonDir || !path.isAbsolute(commonDir)) return null;
-    return path.dirname(commonDir);
-  } catch {
-    return null;
-  }
-}
-
-function findGitNexusDir(startDir) {
-  const cwd = startDir || process.cwd();
-  const fromCwd = walkForGitNexusDir(cwd);
-  if (fromCwd) return fromCwd;
-  const canonicalRoot = findCanonicalRepoRoot(cwd);
-  if (canonicalRoot && canonicalRoot !== cwd) {
-    return walkForGitNexusDir(canonicalRoot);
-  }
-  return null;
-}
-
-function hasGitNexusServerOwner(gitNexusDir) {
-  return hasGitNexusDbLockedByGitNexusServer(path.join(gitNexusDir, 'lbug'), process.pid);
+function hasGitNexusServerOwner(lbugPath) {
+  return hasGitNexusDbLockedByGitNexusServer(lbugPath, process.pid);
 }
 
 /**
@@ -144,67 +90,31 @@ function extractAugmentContext(stderr) {
 }
 
 /**
- * Extract a usable search token from a tool invocation.
+ * Extract the search patterns from a tool invocation.
  *   - search_file_content / glob: top-level `pattern` (sometimes `query`).
- *   - run_shell_command: parse rg/grep argv, returning the first non-flag
- *     positional ≥ 3 chars.
- * Returns null when the tool is not a recognized search or the pattern is
- * too short.
+ *   - run_shell_command: up to three literal patterns from a leading rg,
+ *     grep or git grep search, including supported wrappers such as npx and
+ *     sudo. The shared helper reads the command using this platform's shell rules.
+ * Returns an empty list when the tool is not a recognized search or the
+ * pattern is too short.
  */
-function extractPattern(toolName, toolInput) {
+function extractPatterns(toolName, toolInput) {
   if (toolName === 'search_file_content') {
     const q = toolInput.pattern || toolInput.query || '';
-    return typeof q === 'string' && q.length >= 3 ? q : null;
+    return typeof q === 'string' && q.length >= 3 ? [q] : [];
   }
 
   if (toolName === 'glob') {
     const raw = toolInput.pattern || '';
     const match = raw.match(/[*\/]([a-zA-Z][a-zA-Z0-9_-]{2,})/);
-    return match ? match[1] : null;
+    return match ? [match[1]] : [];
   }
 
   if (toolName === 'run_shell_command') {
-    const cmd = toolInput.command || '';
-    if (!/\brg\b|\bgrep\b/.test(cmd)) return null;
-
-    const tokens = cmd.split(/\s+/);
-    let foundCmd = false;
-    let skipNext = false;
-    const flagsWithValues = new Set([
-      '-e',
-      '-f',
-      '-m',
-      '-A',
-      '-B',
-      '-C',
-      '-g',
-      '--glob',
-      '-t',
-      '--type',
-      '--include',
-      '--exclude',
-    ]);
-
-    for (const token of tokens) {
-      if (skipNext) {
-        skipNext = false;
-        continue;
-      }
-      if (!foundCmd) {
-        if (/\brg$|\bgrep$/.test(token)) foundCmd = true;
-        continue;
-      }
-      if (token.startsWith('-')) {
-        if (flagsWithValues.has(token)) skipNext = true;
-        continue;
-      }
-      const cleaned = token.replace(/['"]/g, '');
-      return cleaned.length >= 3 ? cleaned : null;
-    }
-    return null;
+    return searchCommandPatterns(toolInput.command, SHELL);
   }
 
-  return null;
+  return [];
 }
 
 function resolveCliPath() {
@@ -348,42 +258,49 @@ function toolSucceeded(toolResponse) {
  * Compute the additionalContext for a tool result, if any.
  *   1. Graph augment for search-like tools (search_file_content, glob,
  *      run_shell_command-with-rg/grep) that completed successfully.
- *   2. Stale-index hint after a successful git commit/merge/rebase/cherry-
- *      pick/pull.
+ *   2. Stale-index hint after a successful Git mutation.
  * Returns null when nothing is to be appended.
  */
 function buildAfterToolContext(input) {
   const cwd = input.cwd || process.cwd();
   if (!path.isAbsolute(cwd)) return null;
-  const gitNexusDir = findGitNexusDir(cwd);
-  if (!gitNexusDir) return null;
 
   const toolName = input.tool_name || '';
   const toolInput = input.tool_input || {};
   const toolResponse = input.tool_response || {};
+  const succeeded = toolSucceeded(toolResponse);
+  const patterns = succeeded ? extractPatterns(toolName, toolInput) : [];
+  const pattern = patterns[0] ?? null;
+  const command = toolName === 'run_shell_command' ? toolInput.command || '' : '';
+  // Where each git mutation ran: the directory of the command, or the one
+  // `git -C` names. `dir_path` is relative to the workspace root.
+  const shellCwd =
+    typeof toolInput.dir_path === 'string' ? path.resolve(cwd, toolInput.dir_path) : cwd;
+  const gitCwds = succeeded ? gitMutationDirectories(command, shellCwd, SHELL) : [];
+  // Cheap tool-result guards first. Registry I/O is only for search augment
+  // or a git mutation that might need a stale-index hint.
+  if (!pattern && gitCwds.length === 0) return null;
+
+  const repo = pattern || gitCwds.includes(cwd) ? resolveHookRepo(cwd) : null;
   const parts = [];
 
-  if (toolSucceeded(toolResponse)) {
-    const pattern = extractPattern(toolName, toolInput);
-    if (pattern) {
-      const augmentText = runAugment(gitNexusDir, cwd, pattern);
-      if (augmentText) parts.push(augmentText);
-    }
+  if (pattern && repo) {
+    const augmentText = runAugment(repo.storagePath, repo.lbugPath, cwd, patterns);
+    if (augmentText) parts.push(augmentText);
   }
 
-  if (toolName === 'run_shell_command' && toolSucceeded(toolResponse)) {
-    const command = toolInput.command || '';
-    if (/\bgit\s+(commit|merge|rebase|cherry-pick|pull)(\s|$)/.test(command)) {
-      const hint = buildStaleIndexHint(gitNexusDir, cwd);
-      if (hint) {
-        // The hint always reaches the agent via additionalContext (parts). Mirror
-        // it to stderr (for terminal users) only under GITNEXUS_DEBUG, so strict
-        // hook runners see no unexpected output on this normal path (#1913). The
-        // claude hook never mirrored this to stderr — this aligns the two adapters.
-        parts.push(hint);
-        if (isDebugEnabled()) {
-          process.stderr.write(`${hint}\n`);
-        }
+  for (const gitCwd of gitCwds) {
+    // The index to check belongs to the repository git ran in.
+    const gitRepo = gitCwd === cwd ? repo : resolveHookRepo(gitCwd, cwd);
+    const hint = gitRepo ? buildStaleIndexHint(gitRepo, gitCwd, cwd) : '';
+    if (hint && !parts.includes(hint)) {
+      // The hint always reaches the agent via additionalContext (parts). Mirror
+      // it to stderr (for terminal users) only under GITNEXUS_DEBUG, so strict
+      // hook runners see no unexpected output on this normal path (#1913). The
+      // claude hook never mirrored this to stderr — this aligns the two adapters.
+      parts.push(hint);
+      if (isDebugEnabled()) {
+        process.stderr.write(`${hint}\n`);
       }
     }
   }
@@ -396,15 +313,17 @@ function buildAfterToolContext(input) {
  * lbug DB write lock the CLI `augment` can't run, so point the agent at the MCP
  * `query` tool instead. Phrased conditionally ("if the MCP tools are live") so it
  * stays truthful on every owner path — a confirmed MCP owner, a `serve` owner, or
- * a fail-closed probe where no server is actually confirmed. `pattern` is embedded
- * verbatim; the caller (writeAdditionalContext) JSON-escapes it structurally.
+ * a fail-closed probe where no server is actually confirmed. Every search pattern
+ * is embedded verbatim; the caller (writeAdditionalContext) JSON-escapes them
+ * structurally.
  */
-function buildMcpQueryHint(pattern) {
+function buildMcpQueryHint(patterns) {
+  const queries = patterns.map((pattern) => `search_query "${pattern}"`).join(', then ');
   return (
-    `[GitNexus] Local augment is unavailable (the graph DB is held by another ` +
-    `GitNexus process). If the GitNexus MCP tools are live in this session, call ` +
+    `[GitNexus] Local augment was skipped because the graph DB may be held by ` +
+    `another GitNexus process. If the GitNexus MCP tools are live in this session, call ` +
     `the GitNexus \`query\` MCP tool (e.g. mcp__gitnexus__query) with ` +
-    `search_query "${pattern}".`
+    `${queries}.`
   );
 }
 
@@ -416,11 +335,11 @@ function buildMcpQueryHint(pattern) {
  * ponytail: per-repo mtime marker, shared across concurrent sessions on the same
  * repo; add per-session dedup only if that sharing becomes a problem.
  */
-function shouldEmitMcpHint(gitNexusDir) {
+function shouldEmitMcpHint(storagePath) {
   const raw = process.env.GITNEXUS_MCP_HINT_THROTTLE_MS;
   const windowMs = raw === undefined || raw === '' ? 600000 : Number(raw);
   if (!Number.isFinite(windowMs) || windowMs <= 0) return true;
-  const marker = path.join(gitNexusDir, '.mcp-hint-shown');
+  const marker = path.join(storagePath, '.mcp-hint-shown');
   try {
     if (Date.now() - fs.statSync(marker).mtimeMs < windowMs) return false;
   } catch {
@@ -434,14 +353,14 @@ function shouldEmitMcpHint(gitNexusDir) {
   return true;
 }
 
-function runAugment(gitNexusDir, cwd, pattern) {
+function runAugment(storagePath, lbugPath, cwd, patterns) {
   // Acquire the per-repo slot BEFORE the DB-owner probe (#2163): the probe
   // itself spawns lsof/ps, so it must be bounded by the same ≤3-per-repo cap
   // as the augment, or concurrent sessions fan out unbounded probe
-  // subprocesses. The cheap guards (extractPattern, gitNexusDir lookup) run in
+  // subprocesses. The cheap guards (extractPatterns, registry lookup) run in
   // buildAfterToolContext before this — moving the acquire any earlier would
   // churn slot files on tool calls that never probe.
-  const release = acquireHookSlot(gitNexusDir);
+  const release = acquireHookSlot(storagePath);
   if (!release) {
     // Normal skip path: all per-repo hook slots are held by concurrent
     // sessions. Stay silent for strict hook runners (issue #1913); surface
@@ -452,7 +371,7 @@ function runAugment(gitNexusDir, cwd, pattern) {
     return '';
   }
   try {
-    if (hasGitNexusServerOwner(gitNexusDir)) {
+    if (hasGitNexusServerOwner(lbugPath)) {
       // #2396: the MCP server holds the DB write lock, so a competing CLI
       // `augment` would only contend on it (LadybugDB is single-writer). The
       // session has the GitNexus MCP tools live — route the augmentation to the
@@ -462,10 +381,10 @@ function runAugment(gitNexusDir, cwd, pattern) {
       if (isDebugEnabled()) {
         process.stderr.write('[GitNexus] augment skipped: MCP server owns DB\n');
       }
-      return shouldEmitMcpHint(gitNexusDir) ? buildMcpQueryHint(pattern) : '';
+      return shouldEmitMcpHint(storagePath) ? buildMcpQueryHint(patterns) : '';
     }
     const cliPath = resolveCliPath();
-    const child = runGitNexusCli(cliPath, ['augment', '--', pattern], cwd, 7000);
+    const child = runGitNexusCli(cliPath, ['augment', '--', ...patterns], cwd, 7000);
     if (!child.error && child.status === 0) {
       return extractAugmentContext(child.stderr || '');
     }
@@ -477,36 +396,35 @@ function runAugment(gitNexusDir, cwd, pattern) {
   return '';
 }
 
-function buildStaleIndexHint(gitNexusDir, cwd) {
-  let currentHead = '';
-  try {
-    const headResult = spawnSync('git', ['rev-parse', 'HEAD'], {
-      encoding: 'utf-8',
-      timeout: 3000,
-      cwd,
-      stdio: ['pipe', 'pipe', 'pipe'],
-      windowsHide: true,
-    });
-    currentHead = (headResult.stdout || '').trim();
-  } catch {
-    return '';
-  }
+function buildStaleIndexHint(repo, gitCwd, cwd) {
+  const meta = repo.metadata;
+  const { head: currentHead, checkout } = readHead(gitCwd, cwd);
   if (!currentHead) return '';
 
   let lastCommit = '';
   let hadEmbeddings = false;
-  const meta = readIndexMeta(gitNexusDir);
   if (meta) {
-    lastCommit = meta.lastCommit || '';
+    lastCommit = typeof meta.lastCommit === 'string' ? meta.lastCommit : '';
     hadEmbeddings = meta.stats && meta.stats.embeddings > 0;
   }
 
-  if (currentHead === lastCommit) return '';
+  if (
+    currentHead === lastCommit ||
+    canSkipMarkdownReindex(gitCwd, cwd, lastCommit, currentHead, resolveCliPath)
+  )
+    return '';
 
   const analyzeCmd = formatAnalyzeCommand({ embeddings: hadEmbeddings, indexOnly: true });
+  const indexed = !lastCommit
+    ? 'never'
+    : COMMIT_ID.test(lastCommit)
+      ? lastCommit.slice(0, 7)
+      : 'unknown';
+  // Name the checkout git ran in when the agent works in another one.
+  const where = checkout ? ` in ${checkout}` : '';
   return (
-    `[GitNexus] index is stale (last indexed: ${lastCommit ? lastCommit.slice(0, 7) : 'never'}). ` +
-    `Run \`${analyzeCmd}\` to refresh the knowledge graph.`
+    `[GitNexus] index is stale (last indexed: ${indexed}). ` +
+    `Run \`${analyzeCmd}\`${where} to refresh the knowledge graph.`
   );
 }
 

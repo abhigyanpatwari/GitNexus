@@ -20,6 +20,9 @@ function makeConfigMock() {
   return {
     queries,
     mock: {
+      readBufferPoolExhaustionRemedy: () => undefined,
+      withReadBufferPoolRemedy: (err: unknown) => err,
+      keepPoolErrorAsIs: (err: unknown) => err,
       openLbugConnection: vi.fn(async () => ({ db, conn })),
       closeLbugConnection: async () => {
         await conn.close();
@@ -32,6 +35,9 @@ function makeConfigMock() {
       resolveNativeSafeStorageDir: (value: string) => value,
       WAL_RECOVERY_SUGGESTION: 'run analyze --force',
       waitForWindowsHandleRelease: vi.fn(async () => true),
+      isStorageVersionMismatchError: vi.fn(() => false),
+      throwIfStorageVersionMismatch: vi.fn(),
+      STORAGE_VERSION_MISMATCH_SUGGESTION: '',
     },
   };
 }

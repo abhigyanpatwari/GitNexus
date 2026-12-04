@@ -6,9 +6,10 @@
  * replaced, produce a smaller KnowledgeGraph that contains:
  *
  *   - Every node whose `properties.filePath` is in `toWriteSet`.
- *   - Every graph-wide node (Community, Process, and Spring metadata
- *     placeholders) — these are regenerated each run and must be fully
- *     rewritten.
+ *   - Graph-wide Community/Process nodes unless `includeDerivedGraphWide`
+ *     is false (#3016 incremental preserve). Spring metadata placeholders
+ *     and `Destination` nodes are always included — their owning phase
+ *     delete-alls them unconditionally before the writeback.
  *   - Every relationship where AT LEAST ONE endpoint is in the writable
  *     set above. Relationships entirely between unchanged-file nodes
  *     are skipped — their rows are still in the DB and re-inserting
@@ -50,6 +51,7 @@
 
 import type { GraphNode, GraphRelationship } from 'gitnexus-shared';
 import { createKnowledgeGraph } from '../graph/graph.js';
+import { GLOBAL_NAME_FALLBACK_REASON } from '../graph/edge-reasons.js';
 import type { KnowledgeGraph } from '../graph/types.js';
 import {
   isSpringAutoConfigurationDeclaration,
@@ -57,9 +59,31 @@ import {
 } from '../ingestion/frameworks/spring/auto-configuration.js';
 import { isSpringAopEvidenceNode } from '../ingestion/frameworks/spring/aop.js';
 
-const isGraphWideNode = (node: GraphNode): boolean =>
+/**
+ * `Destination` is graph-wide for the same reason as the Spring AOP evidence
+ * nodes: the layer is recomputed in full on every run and deleted in full
+ * before the writeback (`deleteAllDestinations`), so it must be re-included in
+ * full or it is simply lost.
+ *
+ * The endpoint-writability rule cannot carry it. A RESOLVED destination stores
+ * no `filePath` at all — deliberately, so an incremental delete keyed on
+ * `filePath IN [...]` cannot cut a node shared across files — and the include
+ * test below starts from exactly that property. The result was a defect in both
+ * directions: a newly added file publishing to a new topic reported
+ * `added=1, exit 0` and silently put neither the destination nor the
+ * publisher's edge into the graph, so after the first index every new topic was
+ * invisible until a full rebuild; and a destination whose last referrer stopped
+ * referring to it survived forever as an edgeless orphan still carrying
+ * `address`, the cross-repository join key.
+ *
+ * Unresolved destinations DO carry a file path and would ride the ordinary
+ * rule, but they are included here too: the delete-all removes them as well, so
+ * anything not re-included would be dropped rather than merely stale.
+ */
+export const isGraphWideNode = (node: GraphNode): boolean =>
   node.label === 'Community' ||
   node.label === 'Process' ||
+  node.label === 'Destination' ||
   isSpringAopEvidenceNode(node) ||
   isSpringAutoConfigurationSyntheticClass(node);
 
@@ -85,7 +109,7 @@ const isGraphWideNode = (node: GraphNode): boolean =>
 // touched, so the endpoint-writability rule would strand a stale
 // consumer→implementer edge (or miss a new one). Always re-extracted from the
 // fresh graph; the orchestrator unconditionally delete-alls the old rows
-// first (`deleteAllInjects`). Crash-recovery: delete-then-COPY is not atomic
+// first (`deleteGlobalResolutionEdges`). Crash-recovery: delete-then-COPY is not atomic
 // by design — a crash between them loses INJECTS edges until the next
 // analyze, and the `incrementalInProgress` dirty flag (saved before any
 // delete) forces a full rebuild on the next run. Temporary absence is
@@ -96,10 +120,14 @@ const isGraphWideNode = (node: GraphNode): boolean =>
 // an unchanged declaration, so they need the same global re-extract contract.
 // DECLARES itself is generic, however: only the two Spring-owned reasons are
 // graph-wide, leaving future metadata systems under their own lifecycle.
-const isGraphWideRelationship = (relationship: GraphRelationship): boolean =>
+export const isGraphWideRelationship = (relationship: GraphRelationship): boolean =>
+  // Adding or removing a third definition changes workspace-wide name uniqueness.
+  (relationship.type === 'CALLS' && relationship.reason === GLOBAL_NAME_FALLBACK_REASON) ||
   relationship.type === 'TAINT_PATH' ||
   relationship.type === 'CALL_SUMMARY' ||
   relationship.type === 'INJECTS' ||
+  // A third route can break or create a tie between unchanged fetch and route files.
+  relationship.type === 'FETCHES' ||
   // Spring pointcut matching (#2416) is repository-wide. A third-file change
   // can alter annotation-name visibility or the set matched by a wildcard,
   // even when neither endpoint file changed.
@@ -122,13 +150,18 @@ const indexNodeFilePaths = (fullGraph: KnowledgeGraph): Map<string, string> => {
 export const extractChangedSubgraph = (
   fullGraph: KnowledgeGraph,
   toWriteSet: ReadonlySet<string>,
+  options?: { includeDerivedGraphWide?: boolean },
 ): KnowledgeGraph => {
   const sub = createKnowledgeGraph();
   const writableNodeIds = new Set<string>();
 
+  const includeDerivedGraphWide = options?.includeDerivedGraphWide !== false;
+
   fullGraph.forEachNode((n: GraphNode) => {
     const filePath = n.properties?.filePath as string | undefined;
-    const include = (filePath && toWriteSet.has(filePath)) || isGraphWideNode(n);
+    const derivedWide =
+      includeDerivedGraphWide || (n.label !== 'Community' && n.label !== 'Process');
+    const include = (filePath && toWriteSet.has(filePath)) || (isGraphWideNode(n) && derivedWide);
     if (include) {
       sub.addNode(n);
       writableNodeIds.add(n.id);

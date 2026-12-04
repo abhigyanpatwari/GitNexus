@@ -9,13 +9,39 @@ import {
   type LanguagePatterns,
   type PatternSpec,
 } from '../tree-sitter-scanner.js';
-import type { HttpDetection, HttpLanguagePlugin, RepoContext } from './types.js';
+import type {
+  HttpDetection,
+  HttpLanguagePlugin,
+  HttpProjectScan,
+  HttpFileDetections,
+  RepoContext,
+} from './types.js';
+import { getProviderForFile } from '../../../ingestion/languages/index.js';
+import { extractParsedFile } from '../../../ingestion/scope-extractor-bridge.js';
+import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
+import { extractFrameworkRouteFacts } from '../../../ingestion/route-extractors/framework-route-facts.js';
+import { resolveFrameworkRoutePaths } from '../../../ingestion/route-extractors/framework-route-paths.js';
+import type {
+  FrameworkRoute,
+  FrameworkRouteFacts,
+} from '../../../ingestion/route-extractors/framework-route-types.js';
+import { typescriptScopeResolver } from '../../../ingestion/languages/typescript/scope-resolver.js';
+import { javascriptScopeResolver } from '../../../ingestion/languages/javascript/scope-resolver.js';
+import { getLanguageFromFilename, SupportedLanguages } from 'gitnexus-shared';
 import { MAX_FOLD_LENGTH } from '../../../ingestion/route-extractors/constant-resolver.js';
 import {
   DATA_ROUTE_TABLE_SOURCE,
+  propertyName,
   scanDataRouteTables,
 } from '../../../ingestion/route-extractors/data-route-table.js';
-import { extractNestRoutes } from '../../../ingestion/route-extractors/nest.js';
+import {
+  extractNestInheritanceFacts,
+  extractNestRoutes,
+} from '../../../ingestion/languages/typescript/nest.js';
+import {
+  resolveNestInheritedRoutes,
+  type NestInheritanceFacts,
+} from '../../../ingestion/route-extractors/nest-inherited-routes.js';
 import { normalizeExtractedRoutePath } from '../../../ingestion/route-extractors/route-path.js';
 import {
   buildJsRepoFacts,
@@ -47,18 +73,6 @@ import {
 
 // NestJS providers are not queried here at all — see the `extractNestRoutes`
 // call in `scanBundle`.
-
-// ─── Provider: Express — router.get/app.post/... ─────────────────────
-const EXPRESS_SPEC: PatternSpec<Record<string, never>> = {
-  meta: {},
-  query: `
-    (call_expression
-      function: (member_expression
-        object: (identifier) @obj (#match? @obj "^(router|app)$")
-        property: (property_identifier) @http_method (#match? @http_method "^(get|post|put|delete|patch)$"))
-      arguments: (arguments . [(string) (template_string)] @path . (_)? @handler))
-  `,
-};
 
 // ─── Consumer: fetch(url) with NO options ─────────────────────────────
 const FETCH_NO_OPTIONS_SPEC: PatternSpec<Record<string, never>> = {
@@ -95,8 +109,8 @@ const FETCH_WITH_OPTIONS_SPEC: PatternSpec<Record<string, never>> = {
 // `scanBundle` admits a match only after PROVING the receiver is an axios
 // instance and resolving the argument to a path.
 //
-// The proof gate is load-bearing, not belt-and-braces: EXPRESS_SPEC above
-// matches `router.get('/x', handler)` / `app.post(...)` as PROVIDERS. A
+// The proof gate is load-bearing: proven Express registrations such as
+// `router.get('/x', handler)` / `app.post(...)` are PROVIDERS. A
 // receiver admitted on spelling alone would re-emit every Express route in the
 // repo as a consumer of itself, on both sides of every cross-repo pair.
 const HTTP_CLIENT_SPEC: PatternSpec<Record<string, never>> = {
@@ -152,17 +166,48 @@ const AXIOS_OBJECT_SPEC: PatternSpec<Record<string, never>> = {
   `,
 };
 
+// ─── Consumer: wrapped client X.request({ url, method }) ────────────
+// Enterprise wrapper shape: an axios instance (or a named request helper)
+// re-exported under a local name — `httpClient.request({ url, method })`
+// from `@winex-plugin/win-request`, `$http.request(...)`. Generic names
+// like `api` need axios.create/import proof (`isHttpClientRef`); spelling
+// alone is too common (graphql-request helpers, domain `api` objects).
+// The member property is `request` (not an HTTP verb), so this cannot
+// collide with the Express provider pattern (`router.get`) or the axios
+// member form (`axios.get`). Option keys are resolved programmatically,
+// same as the jQuery ajax / axios object forms.
+//
+// The query captures the receiver so scan can reject unrelated
+// `.request({ url })` APIs (`cy.request`, `queue.request`).
+const REQUEST_OBJECT_SPEC: PatternSpec<Record<string, never>> = {
+  meta: {},
+  query: `
+    (call_expression
+      function: (member_expression
+        object: (_) @obj
+        property: (property_identifier) @fn (#eq? @fn "request"))
+      arguments: (arguments . (object) @options))
+  `,
+};
+
+/**
+ * Receivers admitted as wrapped HTTP clients without axios.create proof.
+ * Spelling-only: the last identifier in `obj.text` (`this.$http` → `$http`).
+ * Keep this set small — every extra name is a false-positive surface.
+ */
+const WRAPPED_REQUEST_RECEIVERS = new Set(['httpClient', '$http']);
+
 interface NodePatternBundle {
-  express: CompiledPatterns<Record<string, never>>;
   fetchNoOptions: CompiledPatterns<Record<string, never>>;
   fetchWithOptions: CompiledPatterns<Record<string, never>>;
   httpClient: CompiledPatterns<Record<string, never>>;
   jqueryShorthand: CompiledPatterns<Record<string, never>>;
   jqueryAjax: CompiledPatterns<Record<string, never>>;
   axiosObject: CompiledPatterns<Record<string, never>>;
+  requestObject: CompiledPatterns<Record<string, never>>;
 }
 
-function compileBundle(language: unknown, name: string): NodePatternBundle {
+function compileBundle(language: Parser.Language, name: string): NodePatternBundle {
   const mk = (spec: PatternSpec<Record<string, never>>, suffix: string) =>
     compilePatterns({
       name: `${name}-${suffix}`,
@@ -170,13 +215,13 @@ function compileBundle(language: unknown, name: string): NodePatternBundle {
       patterns: [spec],
     } satisfies LanguagePatterns<Record<string, never>>);
   return {
-    express: mk(EXPRESS_SPEC, 'express'),
     fetchNoOptions: mk(FETCH_NO_OPTIONS_SPEC, 'fetch-no-options'),
     fetchWithOptions: mk(FETCH_WITH_OPTIONS_SPEC, 'fetch-with-options'),
     httpClient: mk(HTTP_CLIENT_SPEC, 'http-client'),
     jqueryShorthand: mk(JQUERY_SHORTHAND_SPEC, 'jquery-shorthand'),
     jqueryAjax: mk(JQUERY_AJAX_SPEC, 'jquery-ajax'),
     axiosObject: mk(AXIOS_OBJECT_SPEC, 'axios-object'),
+    requestObject: mk(REQUEST_OBJECT_SPEC, 'request-object'),
   };
 }
 
@@ -190,6 +235,7 @@ const TSX_BUNDLE = compileBundle(TypeScript.tsx, 'tsx-http');
  * of `keyNames`. Returns null when no matching pair is present or the
  * value is not a string literal. Used by the jQuery ajax / axios object
  * consumers to resolve `url` / `method` / `type` keys in any order.
+ * Keys use shared `propertyName` so quoted `"method"` matches `method`.
  */
 function readStringProp(objectNode: Parser.SyntaxNode, keyNames: readonly string[]): string | null {
   for (let i = 0; i < objectNode.namedChildCount; i++) {
@@ -198,12 +244,87 @@ function readStringProp(objectNode: Parser.SyntaxNode, keyNames: readonly string
     const keyNode = pair.childForFieldName('key');
     const valueNode = pair.childForFieldName('value');
     if (!keyNode || !valueNode) continue;
-    if (!keyNames.includes(keyNode.text)) continue;
+    const key = propertyName(keyNode);
+    if (key === null || !keyNames.includes(key)) continue;
     if (valueNode.type !== 'string' && valueNode.type !== 'template_string') continue;
     const lit = unquoteLiteral(valueNode.text);
     if (lit !== null) return lit;
   }
   return null;
+}
+
+/**
+ * Verb for wrapped `X.request({ url, method|type })`. Absent key → GET
+ * (same default as fetch-without-options / jQuery ajax). Present but not a
+ * string/template, supplied only via object spread, or later overwritten by
+ * a duplicate key / spread → `*` so matching can still link without pinning GET.
+ * Later properties win, matching JavaScript object-literal evaluation.
+ */
+function readRequestMethod(
+  objectNode: Parser.SyntaxNode,
+  keyNames: readonly string[] = ['method', 'type'],
+): string {
+  type Verb = { kind: 'absent' } | { kind: 'literal'; value: string } | { kind: 'unknown' };
+  let last: Verb = { kind: 'absent' };
+  for (let i = 0; i < objectNode.namedChildCount; i++) {
+    const child = objectNode.namedChild(i);
+    if (!child) continue;
+    if (child.type === 'spread_element') {
+      last = { kind: 'unknown' };
+      continue;
+    }
+    if (
+      child.type === 'shorthand_property_identifier' ||
+      child.type === 'shorthand_property_identifier_pattern'
+    ) {
+      if (keyNames.includes(child.text)) last = { kind: 'unknown' };
+      continue;
+    }
+    if (child.type !== 'pair') continue;
+    const keyNode = child.childForFieldName('key');
+    const valueNode = child.childForFieldName('value');
+    if (!keyNode) continue;
+    const key = propertyName(keyNode);
+    if (key === null || !keyNames.includes(key)) continue;
+    if (!valueNode || (valueNode.type !== 'string' && valueNode.type !== 'template_string')) {
+      last = { kind: 'unknown' };
+      continue;
+    }
+    const lit = unquoteLiteral(valueNode.text);
+    if (lit === null || lit.includes('${')) {
+      last = { kind: 'unknown' };
+      continue;
+    }
+    last = { kind: 'literal', value: lit };
+  }
+  if (last.kind === 'literal') return last.value.toUpperCase();
+  if (last.kind === 'unknown') return '*';
+  return 'GET';
+}
+
+function wrappedRequestReceiverName(receiver: string): string {
+  const parts = receiver.split('.');
+  return parts[parts.length - 1] ?? receiver;
+}
+
+/** Axios module / axios.create instance, or a registered wrapper identifier. */
+function isAdmittedWrappedRequestReceiver(
+  receiver: string,
+  fileKey: string | undefined,
+  facts: JsRepoFacts | null,
+): boolean {
+  if (WRAPPED_REQUEST_RECEIVERS.has(wrappedRequestReceiverName(receiver))) return true;
+  try {
+    const isModule =
+      facts === null || fileKey === undefined
+        ? receiver === 'axios'
+        : isAxiosNamespace(fileKey, receiver, facts);
+    if (isModule) return true;
+    if (!facts || fileKey === undefined) return false;
+    return isHttpClientRef(fileKey, receiver, facts);
+  } catch {
+    return false;
+  }
 }
 
 /**
@@ -262,6 +383,9 @@ function buildImportMap(tree: Parser.Tree): Map<string, { name: string; module: 
 
 interface NodeRepoContext {
   readonly facts: JsRepoFacts;
+  readonly resolutionConfig: unknown;
+  readonly files: ReadonlySet<string>;
+  readonly configurationAvailable: boolean;
 }
 
 /**
@@ -298,11 +422,13 @@ function grammarForFile(rel: string): unknown | null {
   return null;
 }
 
-function buildNodeRepoContext(args: {
+async function buildNodeRepoContext(args: {
+  repoPath: string;
   files: string[];
   readFile: (rel: string) => string | null;
   parseSource: (parser: Parser, src: string) => Parser.Tree | null;
-}): NodeRepoContext {
+  releaseTrees?: () => Promise<void>;
+}): Promise<NodeRepoContext> {
   const cached = REPO_CONTEXT_BY_FILE_LIST.get(args.files);
   if (cached) return cached;
 
@@ -323,7 +449,7 @@ function buildNodeRepoContext(args: {
   // path for one. A repo where the string `axios` appears nowhere can prove no
   // receiver, so every parse below is dead work — and parsing is the expensive
   // half (measured 4.36 s / +258 MB RSS over 827 TypeScript files, on top of
-  // the parse `getScanInput` already does).
+  // the parse the orchestrator's own scan already does).
   // Only the file's identity is carried between the passes, never its text: a
   // large monorepo's whole source tree held in one array at once is the shape
   // that produced the analyzer's scale problems, and the second read is cheap
@@ -342,10 +468,13 @@ function buildNodeRepoContext(args: {
   }
 
   if (sawAxios) {
+    const releaseTrees = args.releaseTrees ?? createTreeReleaser();
     for (const { rel, language } of eligible) {
       try {
         const content = args.readFile(rel);
         if (content === null) continue;
+        // Lets the previous iterations' dropped trees be freed.
+        await releaseTrees();
         // `parseSource` belongs INSIDE the guard: `safe-parse.ts` throws
         // `ParseTimeoutError` and makes catching it a per-caller obligation, and
         // `prepareRepo` is contractually non-throwing. One escape here left the
@@ -354,7 +483,9 @@ function buildNodeRepoContext(args: {
         // fail the same way before falling back to literal-only scanning.
         const tree = args.parseSource(parserFor(language), content);
         if (!tree) continue;
-        byFile.set(normalizeRel(rel), extractJsModuleFacts(tree));
+        // The context outlives this file; the clone copies the strings sliced
+        // from its source, so they do not keep the whole source alive.
+        byFile.set(normalizeRel(rel), structuredClone(extractJsModuleFacts(tree)));
       } catch {
         // One malformed file must never abort the pre-pass — it simply stays
         // unresolved, exactly as it is without this pass at all.
@@ -362,10 +493,160 @@ function buildNodeRepoContext(args: {
     }
   }
 
-  const ctx: NodeRepoContext = { facts: buildJsRepoFacts(byFile) };
+  // Both Node resolvers consume the same tsconfig/jsconfig/workspace inputs;
+  // their import-target hooks retain their own extension ordering below.
+  let resolutionConfig: unknown;
+  let configurationAvailable = true;
+  try {
+    resolutionConfig = await typescriptScopeResolver.loadResolutionConfig?.(args.repoPath);
+  } catch {
+    configurationAvailable = false;
+  }
+  const ctx: NodeRepoContext = {
+    facts: buildJsRepoFacts(byFile),
+    resolutionConfig,
+    files: new Set(args.files.map(normalizeRel)),
+    configurationAvailable,
+  };
   REPO_CONTEXT_BY_FILE_LIST.set(args.files, ctx);
   return ctx;
 }
+
+/** Adapt exact lexical handler evidence without guessing from a missing name. */
+function frameworkDetection(route: FrameworkRoute, facts: FrameworkRouteFacts): HttpDetection {
+  const call = route.frameworkCall;
+  const handler = call?.arguments.at(-1);
+  // An inline handler's positional name is a graph identity, not a symbol
+  // name; the contract attributes it to the enclosing registrar instead.
+  let name = handler?.kind === 'handler' ? null : (route.handlerName ?? null);
+  let handlerImport: HttpDetection['handlerImport'];
+  if (!name && handler?.kind === 'binding' && !facts.invalidBindings.includes(handler.id)) {
+    const bindings = facts.bindings.filter((binding) => binding.id === handler.id);
+    const value = bindings.length === 1 ? bindings[0].value : undefined;
+    if (value?.kind === 'import' && !['default', '*', 'require'].includes(value.name)) {
+      name = value.name;
+      handlerImport = { name: value.name, module: value.source };
+    }
+  }
+  return {
+    role: 'provider',
+    framework: route.decoratorName?.startsWith('hono.') ? 'hono' : 'express',
+    method: route.httpMethod ?? '*',
+    path: route.routePath,
+    name,
+    ...(handlerImport ? { handlerImport } : { strictHandlerResolution: true }),
+    ...(!name && handler?.kind !== 'handler' ? { unresolvedHandler: true } : {}),
+    line: route.lineNumber + 1,
+    confidence: 0.8,
+  };
+}
+
+/** A NestJS route as a provider detection, with the prefix joined the way ingestion joins it. */
+function nestDetection(route: ReturnType<typeof extractNestRoutes>[number]): HttpDetection {
+  return {
+    role: 'provider',
+    framework: 'nest',
+    method: route.httpMethod,
+    // The prefix travels separately at the ingestion layer, so the join is
+    // ours to do — with ingestion's own joiner, so the two layers cannot
+    // disagree about the URL either.
+    path: normalizeExtractedRoutePath(route.routePath, route.prefix ?? null),
+    // A detection names a symbol of its own file. An inherited handler is
+    // declared in another one, so the name is left out rather than offered to
+    // a lookup that could match an unrelated symbol of the controller's file.
+    name: route.handlerFilePath === undefined ? (route.handlerName ?? null) : null,
+    line: route.lineNumber,
+    confidence: 0.8,
+  };
+}
+
+/**
+ * What `collect` keeps of one JS/TS file: its framework route facts and its
+ * NestJS inheritance facts, each null when it has none. The scope view they
+ * are read from is not kept; the import resolvers need only the file paths.
+ */
+interface NodeFileFacts {
+  readonly filePath: string;
+  readonly facts: FrameworkRouteFacts | null;
+  readonly nest: NestInheritanceFacts | null;
+}
+
+/** Reduce one parsed file to its framework route facts. */
+function collectNodeFileFacts(
+  { filePath: rawPath, tree }: { filePath: string; tree: Parser.Tree },
+  repoContext?: RepoContext,
+): NodeFileFacts {
+  const filePath = normalizeRel(rawPath);
+  const none: NodeFileFacts = { filePath, facts: null, nest: null };
+  const context = repoContext as NodeRepoContext | undefined;
+  if (context?.configurationAvailable === false) return none;
+  const provider = getProviderForFile(filePath);
+  if (!provider) return none;
+  try {
+    const parsed = extractParsedFile(provider, tree.rootNode.text, filePath, undefined, tree);
+    if (!parsed) return none;
+    return {
+      filePath,
+      facts: extractFrameworkRouteFacts(tree, parsed),
+      nest: extractNestInheritanceFacts(tree, filePath, parsed.parsedImports) ?? null,
+    };
+  } catch {
+    // A malformed file contributes no framework facts; other files survive.
+    return none;
+  }
+}
+
+/** One project family for JS, TS and TSX, over the facts collected per file. */
+function resolveNodeProject(
+  collected: readonly NodeFileFacts[],
+  repoContext?: RepoContext,
+): HttpFileDetections[] {
+  const context = repoContext as NodeRepoContext | undefined;
+  if (context?.configurationAvailable === false) return [];
+  const facts = new Map<string, FrameworkRouteFacts>();
+  for (const file of collected) if (file.facts) facts.set(file.filePath, file.facts);
+  const filePaths = context?.files ?? new Set(collected.map((file) => file.filePath));
+  const resolveImportTargets = (fromFile: string, specifier: string): readonly string[] => {
+    const resolver =
+      getLanguageFromFilename(fromFile) === SupportedLanguages.JavaScript
+        ? javascriptScopeResolver
+        : typescriptScopeResolver;
+    const target = resolver.resolveImportTarget(
+      specifier,
+      fromFile,
+      filePaths,
+      context?.resolutionConfig,
+    );
+    return typeof target === 'string' ? [target] : (target ?? []);
+  };
+  const routes = resolveFrameworkRoutePaths([...facts.values()], resolveImportTargets);
+  const detections = new Map<string, HttpDetection[]>();
+  const detect = (filePath: string, detection: HttpDetection): void => {
+    const found = detections.get(filePath) ?? [];
+    found.push(detection);
+    detections.set(filePath, found);
+  };
+  for (const route of routes) {
+    const fileFacts = facts.get(route.filePath);
+    if (fileFacts) detect(route.filePath, frameworkDetection(route, fileFacts));
+  }
+  // The handlers a NestJS controller inherits from a base class in another
+  // file: the per-file scan cannot see them, and ingestion resolves them from
+  // these same facts with this same function. They land on the controller's
+  // file, at the line of the class.
+  const inherited = resolveNestInheritedRoutes(
+    collected.flatMap((file) => (file.nest ? [{ filePath: file.filePath, facts: file.nest }] : [])),
+    resolveImportTargets,
+  );
+  for (const route of inherited) detect(route.filePath, nestDetection(route));
+  return [...detections].map(([filePath, found]) => ({ filePath, detections: found }));
+}
+
+/** Shared by the three JS/TS plugins, so the orchestrator pools them as one family. */
+const NODE_PROJECT_SCAN: HttpProjectScan<NodeFileFacts> = {
+  collect: collectNodeFileFacts,
+  resolve: resolveNodeProject,
+};
 
 /** The repo facts to resolve against, or null when there was no pre-pass. */
 function resolveFactsFor(
@@ -390,9 +671,10 @@ function resolveFactsFor(
  *
  * `/{param}` matches every one-segment provider route in the group, and
  * `matching.exclude_links_param_only_paths` defaults to `false`. A path whose
- * leading term is an unresolved placeholder is refused for the same reason —
- * nothing pins where it starts. (`resolveJsPathExpression` already refuses those
- * it folded itself; this also covers the literal fallback below.)
+ * leading term is an unresolved placeholder is refused unless the next
+ * character is `/` — that is the gateway-prefix shape
+ * `` `${serviceClient}/api/v1/x` `` that `stripLeadingTemplatePrefix` keeps.
+ * Bare `{param}` and `{param}api/x` stay rejected: nothing pins a route.
  */
 function looksLikeHttpPath(path: string): boolean {
   if (path === '') return false;
@@ -404,7 +686,7 @@ function looksLikeHttpPath(path: string): boolean {
   // unresolved term happened to contain a space.
   const shape = path.replace(/\$\{[^}]+\}/g, '{param}');
   if (/\s/.test(shape)) return false;
-  if (shape.startsWith('{param}')) return false;
+  if (shape.startsWith('{param}') && !shape.startsWith('{param}/')) return false;
   // An all-digit string is a path only when it is written as one. A leading
   // slash is that evidence: `client.get('/123')` is a route whose segment the
   // consumer normalizer reads as `{param}`, while a bare `"5000"` folded out of
@@ -489,48 +771,19 @@ function scanBundle(
   // than losing the routes. `lineOffset` is 0: the group scanner parses whole
   // files, so `lineNumber` is already the absolute 1-based line this
   // `HttpDetection.line` wants.
-  for (const route of extractNestRoutes(tree, fileRel ?? '', 0)) {
-    out.push({
-      role: 'provider',
-      framework: 'nest',
-      method: route.httpMethod,
-      // The prefix travels separately at the ingestion layer, so the join is
-      // ours to do — with ingestion's own joiner, so the two layers cannot
-      // disagree about the URL either.
-      path: normalizeExtractedRoutePath(route.routePath, route.prefix ?? null),
-      name: route.handlerName ?? null,
-      line: route.lineNumber,
-      confidence: 0.8,
-    });
-  }
+  for (const route of extractNestRoutes(tree, fileRel ?? '', 0)) out.push(nestDetection(route));
 
-  // Express: router/app.<verb>(...)
-  for (const match of runCompiledPatterns(bundle.express, tree)) {
-    const methodNode = match.captures.http_method;
-    const pathNode = match.captures.path;
-    if (!methodNode || !pathNode) continue;
-    const path = unquoteLiteral(pathNode.text);
-    if (path === null) continue;
-    // Capture the handler argument identifier (`router.get('/x', listUsers)`
-    // → `listUsers`) so a named handler resolves by name. For an inline/anonymous
-    // handler emit `name: null` (NOT the sentinel `'handler'`) so the resolver
-    // does NOT match an unrelated function that happens to be named `handler` —
-    // it uses the registration line for containment instead. When the handler is
-    // an imported (possibly aliased) symbol, carry the resolved import so the
-    // extractor can pin it to the source module rather than the local alias text.
-    const handlerNode = match.captures.handler;
-    const localHandler = handlerNode?.type === 'identifier' ? handlerNode.text : null;
-    const imported = localHandler !== null ? importMap.get(localHandler) : undefined;
-    out.push({
-      role: 'provider',
-      framework: 'express',
-      method: methodNode.text.toUpperCase(),
-      path,
-      name: imported ? imported.name : localHandler,
-      handlerImport: imported,
-      line: (handlerNode ?? pathNode).startPosition.row + 1,
-      confidence: 0.8,
-    });
+  // Bare single-tree callers retain local framework routes. Repository scans
+  // receive only the composed project providers, never a raw-path fallback.
+  if (fileRel === undefined) {
+    const filePath =
+      bundle === JAVASCRIPT_BUNDLE
+        ? 'routes.js'
+        : bundle === TSX_BUNDLE
+          ? 'routes.tsx'
+          : 'routes.ts';
+    const local = NODE_PROJECT_SCAN.resolve([NODE_PROJECT_SCAN.collect({ filePath, tree })]);
+    out.push(...(local[0]?.detections ?? []));
   }
 
   // Consumer: fetch with options { method: 'X' }
@@ -672,8 +925,7 @@ function scanBundle(
     if (!optionsNode) continue;
     const path = readStringProp(optionsNode, ['url']);
     if (path === null) continue;
-    const rawMethod = readStringProp(optionsNode, ['method']);
-    const method = (rawMethod ?? 'GET').toUpperCase();
+    const method = readRequestMethod(optionsNode, ['method']);
     out.push({
       role: 'consumer',
       framework: 'axios',
@@ -682,6 +934,37 @@ function scanBundle(
       name: null,
       line: optionsNode.startPosition.row + 1,
       confidence: 0.7,
+    });
+  }
+
+  // Consumer: wrapped client `X.request({ url, method })` — the shared
+  // enterprise axios-instance shape (`httpClient.request` from
+  // win-request and friends). Emit the raw url (templates intact) so
+  // shared `normalizeConsumerPath` can strip a leading `${…}` gateway
+  // prefix and fold mid/tail interpolations to `{param}`. A plugin-side
+  // longest-slash-segment reducer would truncate those mid-templates
+  // before the shared normalizer ever saw them. This scan drops only
+  // static relative urls (no `${`, no leading `/`, not `https?://`).
+  // That filter is request-wrapper-specific: fetch/axios member forms
+  // already admit absolute urls and leave host stripping to
+  // `normalizeConsumerPath`.
+  for (const match of runCompiledPatterns(bundle.requestObject, tree)) {
+    const optionsNode = match.captures.options;
+    const objNode = match.captures.obj;
+    if (!optionsNode || !objNode) continue;
+    if (!isAdmittedWrappedRequestReceiver(objNode.text, fileKey, facts)) continue;
+    const rawUrl = readStringProp(optionsNode, ['url']);
+    if (rawUrl === null) continue;
+    const url = rawUrl.trim();
+    if (!url.includes('${') && !url.startsWith('/') && !/^https?:\/\//i.test(url)) continue;
+    out.push({
+      role: 'consumer',
+      framework: 'request',
+      method: readRequestMethod(optionsNode),
+      path: url,
+      name: null,
+      line: optionsNode.startPosition.row + 1,
+      confidence: 0.65,
     });
   }
 
@@ -712,6 +995,7 @@ export const JAVASCRIPT_HTTP_PLUGIN: HttpLanguagePlugin = {
   name: 'javascript-http',
   language: JavaScript,
   prepareRepo: buildNodeRepoContext,
+  projectScan: NODE_PROJECT_SCAN,
   scan: (tree, repoContext, fileRel) => scanBundle(JAVASCRIPT_BUNDLE, tree, repoContext, fileRel),
 };
 
@@ -719,6 +1003,7 @@ export const TYPESCRIPT_HTTP_PLUGIN: HttpLanguagePlugin = {
   name: 'typescript-http',
   language: TypeScript.typescript,
   prepareRepo: buildNodeRepoContext,
+  projectScan: NODE_PROJECT_SCAN,
   scan: (tree, repoContext, fileRel) => scanBundle(TYPESCRIPT_BUNDLE, tree, repoContext, fileRel),
 };
 
@@ -726,5 +1011,6 @@ export const TSX_HTTP_PLUGIN: HttpLanguagePlugin = {
   name: 'tsx-http',
   language: TypeScript.tsx,
   prepareRepo: buildNodeRepoContext,
+  projectScan: NODE_PROJECT_SCAN,
   scan: (tree, repoContext, fileRel) => scanBundle(TSX_BUNDLE, tree, repoContext, fileRel),
 };

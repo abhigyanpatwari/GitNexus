@@ -65,6 +65,230 @@ describe('resolveRouteHandlerSymbols — decorator routes', () => {
     expect(out.has(GET_ORDERS)).toBe(false);
   });
 
+  it('looks the handler up in `handlerFilePath` when the route names one', () => {
+    // A NestJS controller serves a handler its base class declares in another
+    // file: the route is the controller's, the method is not.
+    const model = createSemanticModel();
+    model.symbols.add('src/crud.controller.ts', 'list', 'method:CrudController.list', 'Method');
+
+    const out = resolveRouteHandlerSymbols(
+      model,
+      [],
+      [decoratorRoute({ handlerFilePath: 'src/crud.controller.ts' })],
+    );
+
+    expect(out.get(GET_ORDERS)).toBe('method:CrudController.list');
+  });
+
+  it('ignores a same-name symbol of the route file when `handlerFilePath` is set', () => {
+    const model = createSemanticModel();
+    model.symbols.add(FILE, 'list', 'function:list', 'Function');
+    model.symbols.add('src/crud.controller.ts', 'list', 'method:CrudController.list', 'Method');
+
+    const out = resolveRouteHandlerSymbols(
+      model,
+      [],
+      [decoratorRoute({ handlerFilePath: 'src/crud.controller.ts' })],
+    );
+
+    expect(out.get(GET_ORDERS)).toBe('method:CrudController.list');
+  });
+
+  it('ambiguous name in `handlerFilePath` → fail-open, no stamp', () => {
+    const model = createSemanticModel();
+    // The route file would resolve the name; the named file cannot.
+    model.symbols.add(FILE, 'list', 'function:list', 'Function');
+    model.symbols.add('src/crud.controller.ts', 'list', 'method:CrudController.list', 'Method');
+    model.symbols.add('src/crud.controller.ts', 'list', 'method:OtherBase.list', 'Method');
+
+    const out = resolveRouteHandlerSymbols(
+      model,
+      [],
+      [decoratorRoute({ handlerFilePath: 'src/crud.controller.ts' })],
+    );
+
+    expect(out.has(GET_ORDERS)).toBe(false);
+  });
+
+  describe('a name `handlerFilePath` declares twice', () => {
+    const BASE = 'src/crud.controller.ts';
+    type Starts = Record<string, readonly [line: number, column: number]>;
+    // Where the graph says each method starts, both counted from 0.
+    const TWO_CLASSES: Starts = {
+      'method:CrudController.list': [4, 2],
+      'method:OtherBase.list': [11, 2],
+    };
+    // The same two classes in a file written on one line.
+    const ONE_LINE: Starts = {
+      'method:CrudController.list': [2, 31],
+      'method:OtherBase.list': [2, 78],
+    };
+    const context = (starts: Starts) => ({
+      files: [],
+      resolveImportTarget: () => null,
+      isExportedSymbol: () => false,
+      nodeStartLine: (nodeId: string) => starts[nodeId]?.[0],
+      nodeStartColumn: (nodeId: string) => starts[nodeId]?.[1],
+    });
+    const modelWithBothClasses = () => {
+      const model = createSemanticModel();
+      model.symbols.add(BASE, 'list', 'method:CrudController.list', 'Method');
+      model.symbols.add(BASE, 'list', 'method:OtherBase.list', 'Method');
+      return model;
+    };
+    // A declaration range counts lines from 1 and columns from 0.
+    const startingAt = (startLine: number, startCol: number) =>
+      decoratorRoute({
+        handlerFilePath: BASE,
+        handlerRange: { startLine, startCol, endLine: startLine, endCol: startCol + 20 },
+      });
+
+    it.each([
+      { label: 'the first class', at: [5, 2], starts: TWO_CLASSES, expected: 'CrudController' },
+      { label: 'the second class', at: [12, 2], starts: TWO_CLASSES, expected: 'OtherBase' },
+      {
+        label: 'the first method of a line',
+        at: [3, 31],
+        starts: ONE_LINE,
+        expected: 'CrudController',
+      },
+      {
+        label: 'the second method of a line',
+        at: [3, 78],
+        starts: ONE_LINE,
+        expected: 'OtherBase',
+      },
+    ])('stamps $label when the route names its range', ({ at, starts, expected }) => {
+      const out = resolveRouteHandlerSymbols(
+        modelWithBothClasses(),
+        [],
+        [startingAt(at[0], at[1])],
+        context(starts),
+      );
+
+      expect(out.get(GET_ORDERS)).toBe(`method:${expected}.list`);
+    });
+
+    it.each([
+      { label: 'a line before both methods', at: [1, 2] },
+      { label: 'a line between the two methods', at: [8, 2] },
+      { label: 'the 0-based line of a method', at: [4, 2] },
+      { label: 'another column of a method line', at: [5, 9] },
+    ])('stamps nothing for $label', ({ at }) => {
+      // The nearest definition is a different declaration, not a close match.
+      const out = resolveRouteHandlerSymbols(
+        modelWithBothClasses(),
+        [],
+        [startingAt(at[0], at[1])],
+        context(TWO_CLASSES),
+      );
+
+      expect(out.has(GET_ORDERS)).toBe(false);
+    });
+
+    it('reads each same-name declaration once across many hits and misses', () => {
+      const model = createSemanticModel();
+      const starts: Starts = {};
+      const routes: ExtractedDecoratorRoute[] = [];
+      const count = 64;
+      for (let index = 0; index < count; index++) {
+        const id = 'method:owner' + index;
+        starts[id] = [0, index];
+        model.symbols.add(BASE, 'list', id, 'Method');
+        routes.push({ ...startingAt(1, index), routePath: '/hit/' + index });
+        routes.push({ ...startingAt(2, index), routePath: '/miss/' + index });
+      }
+      let lines = 0;
+      let columns = 0;
+      const out = resolveRouteHandlerSymbols(model, [], routes, {
+        ...context(starts),
+        nodeStartLine: (id) => {
+          lines++;
+          return starts[id]?.[0];
+        },
+        nodeStartColumn: (id) => {
+          columns++;
+          return starts[id]?.[1];
+        },
+      });
+      expect(out.size).toBe(count);
+      for (let index = 0; index < count; index++) {
+        expect(out.get('GET /hit/' + index)).toBe('method:owner' + index);
+      }
+      expect(lines).toBeLessThanOrEqual(count);
+      expect(columns).toBeLessThanOrEqual(count);
+    });
+
+    it('reads changed graph positions again on the next resolution', () => {
+      const model = modelWithBothClasses();
+      const route = startingAt(5, 2);
+      expect(
+        resolveRouteHandlerSymbols(model, [], [route], context(TWO_CLASSES)).get(GET_ORDERS),
+      ).toBe('method:CrudController.list');
+      const moved = {
+        'method:CrudController.list': [11, 2],
+        'method:OtherBase.list': [4, 2],
+      } satisfies Starts;
+      expect(resolveRouteHandlerSymbols(model, [], [route], context(moved)).get(GET_ORDERS)).toBe(
+        'method:OtherBase.list',
+      );
+    });
+
+    it('stamps nothing when both methods start at the named position', () => {
+      const out = resolveRouteHandlerSymbols(
+        modelWithBothClasses(),
+        [],
+        [startingAt(5, 2)],
+        context({ 'method:CrudController.list': [4, 2], 'method:OtherBase.list': [4, 2] }),
+      );
+
+      expect(out.has(GET_ORDERS)).toBe(false);
+    });
+
+    it.each([
+      { label: 'no position', readers: undefined },
+      {
+        label: 'no column',
+        readers: { ...context(TWO_CLASSES), nodeStartColumn: undefined },
+      },
+      {
+        label: 'no line',
+        readers: { ...context(TWO_CLASSES), nodeStartLine: undefined },
+      },
+    ])('stamps nothing when $label can be read', ({ readers }) => {
+      const out = resolveRouteHandlerSymbols(
+        modelWithBothClasses(),
+        [],
+        [startingAt(5, 2)],
+        readers,
+      );
+
+      expect(out.has(GET_ORDERS)).toBe(false);
+    });
+
+    it('keeps a name the file declares once, whatever range the route names', () => {
+      const model = createSemanticModel();
+      model.symbols.add(BASE, 'list', 'method:CrudController.list', 'Method');
+
+      const out = resolveRouteHandlerSymbols(model, [], [startingAt(40, 0)], context(TWO_CLASSES));
+
+      expect(out.get(GET_ORDERS)).toBe('method:CrudController.list');
+    });
+  });
+
+  it('treats an empty routePath as a valid root route when resolving its handler', () => {
+    const model = createSemanticModel();
+    model.symbols.add(FILE, 'root', 'method:OrderController.root', 'Method');
+
+    const out = resolveRouteHandlerSymbols(
+      model,
+      [],
+      [decoratorRoute({ routePath: '', handlerName: 'root' })],
+    );
+
+    expect(out.get(routeNodeKey('GET', '/'))).toBe('method:OrderController.root');
+  });
+
   it('same-identity collision: an unresolvable first route reserves the slot so a later resolvable route cannot stamp it', () => {
     const model = createSemanticModel();
     // Only the SECOND route's handler exists in the model.
@@ -224,7 +448,7 @@ describe('resolveRouteHandlerSymbols — decorator routes', () => {
     const owner = model.symbols.add('src/handlers.js', 'auth', 'object:auth', 'Variable');
     model.methods.register(owner.nodeId, 'getCurrentUser', {
       filePath: 'src/handlers.js',
-      name: 'getCurrentUser',
+      qualifiedName: 'getCurrentUser',
       nodeId: 'method:auth.getCurrentUser',
       type: 'Method',
       ownerId: owner.nodeId,
@@ -268,7 +492,7 @@ describe('resolveRouteHandlerSymbols — decorator routes', () => {
     model.symbols.add('src/routes.js', 'auth', 'object:auth', 'Variable');
     model.methods.register('object:auth', 'getCurrentUser', {
       filePath: 'src/routes.js',
-      name: 'getCurrentUser',
+      qualifiedName: 'getCurrentUser',
       nodeId: 'method:auth.getCurrentUser',
       type: 'Method',
       ownerId: 'object:auth',
@@ -313,7 +537,7 @@ describe('resolveRouteHandlerSymbols — decorator routes', () => {
     model.symbols.add('src/routes.js', 'services', 'object:services', 'Variable');
     model.methods.register('object:services', 'getCurrentUser', {
       filePath: 'src/routes.js',
-      name: 'getCurrentUser',
+      qualifiedName: 'getCurrentUser',
       nodeId: 'method:decoy',
       type: 'Method',
       ownerId: 'object:services',
@@ -566,5 +790,96 @@ describe('resolveRouteHandlerSymbols — Laravel framework routes', () => {
     const out = resolveRouteHandlerSymbols(model, [laravelRoute()], []);
 
     expect(out.has(routeNodeKey('GET', '/orders'))).toBe(false);
+  });
+});
+
+describe('resolveRouteHandlerSymbols — provider-owned handler resolution', () => {
+  const GET_X = routeNodeKey('GET', '/x');
+  const ROUTE_FILE = 'app/router/router.go';
+
+  const baseContext = {
+    files: [
+      {
+        filePath: ROUTE_FILE,
+        localDefs: [],
+        parsedImports: [
+          {
+            kind: 'namespace' as const,
+            localName: 'handlers',
+            importedName: 'handlers',
+            targetRaw: 'example.com/app/handlers',
+          },
+        ],
+      },
+    ],
+    resolveImportTarget: () => null,
+    isExportedSymbol: () => false,
+  };
+
+  it('asks the route language hook instead of the same-file lookup', () => {
+    const model = createSemanticModel();
+    // A same-file def the default path would pick — the hook must win.
+    model.symbols.add(ROUTE_FILE, 'Login', 'function:same-file', 'Function');
+
+    const out = resolveRouteHandlerSymbols(
+      model,
+      [],
+      [decoratorRoute({ filePath: ROUTE_FILE, routePath: '/x', handlerName: 'Login' })],
+      { ...baseContext, providerRouteHandler: () => () => 'method:from-hook' },
+    );
+
+    expect(out.get(GET_X)).toBe('method:from-hook');
+  });
+
+  it('hands the hook every file a unique import binding resolves to', () => {
+    const seen: (readonly string[])[] = [];
+    resolveRouteHandlerSymbols(
+      createSemanticModel(),
+      [],
+      [decoratorRoute({ filePath: ROUTE_FILE, routePath: '/x', handlerName: 'handlers.H' })],
+      {
+        ...baseContext,
+        resolveImportTargets: () => ['app/handlers/a.go', 'app/handlers/b.go'],
+        providerRouteHandler: () => (route, ctx) => {
+          seen.push(ctx.importTargetsFor(route.filePath, 'handlers'));
+          seen.push(ctx.importTargetsFor(route.filePath, 'missing'));
+          return undefined;
+        },
+      },
+    );
+
+    expect(seen).toEqual([['app/handlers/a.go', 'app/handlers/b.go'], []]);
+  });
+
+  it('a declined hook still reserves the identity (first-writer-wins)', () => {
+    const model = createSemanticModel();
+    model.symbols.add(FILE, 'list', 'method:later', 'Method');
+
+    const out = resolveRouteHandlerSymbols(
+      model,
+      [],
+      [
+        decoratorRoute({ filePath: ROUTE_FILE, routePath: '/x', handlerName: 'h.List' }),
+        decoratorRoute({ routePath: '/x', handlerName: 'list' }),
+      ],
+      {
+        ...baseContext,
+        providerRouteHandler: (filePath) => (filePath === ROUTE_FILE ? () => undefined : undefined),
+      },
+    );
+
+    expect(out.has(GET_X)).toBe(false);
+  });
+
+  it('keeps the same-file lookup for a language without the hook', () => {
+    const model = createSemanticModel();
+    model.symbols.add(FILE, 'list', 'method:OrderController.list', 'Method');
+
+    const out = resolveRouteHandlerSymbols(model, [], [decoratorRoute()], {
+      ...baseContext,
+      providerRouteHandler: () => undefined,
+    });
+
+    expect(out.get(routeNodeKey('GET', '/orders'))).toBe('method:OrderController.list');
   });
 });

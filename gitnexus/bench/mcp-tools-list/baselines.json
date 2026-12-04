@@ -1,0 +1,20 @@
+{
+  "_what": "Unrestricted MCP discovery and schema introspection on 200 repositories. Each timing ratio divides the fastest of seven calls by the fastest of seven full-fixture Git freshness checks.",
+  "_triage": "Check the repository counts, listing membership and freshness, schema flags, and tool roster first. A listing call during schema introspection fails independently of timing. For timing failures, compare the printed durations on an idle runner.",
+  "n_repos": 200,
+  "count_repos": 200,
+  "list_repos": 200,
+  "tools_listed": 19,
+  "schema_read_only_requires_repo": true,
+  "schema_mutating_requires_repo": true,
+  "_timing": "The former listRepos denominator ran Git for each fixture row. Discovery now skips Git (#3979), so the control measures just that Git work. The 0.30 limits give counting and listing twice their highest observed ratio. A restored Git fan-out would consume about a full control. The tools/list limit remains 0.75.",
+  "count_vs_git_budget": 0.3,
+  "listRepos_vs_git_budget": 0.3,
+  "listTools_vs_git_budget": 0.75,
+  "_measured": {
+    "count_vs_git": [0.142, 0.147, 0.139, 0.138, 0.143],
+    "listRepos_vs_git": [0.142, 0.137, 0.132, 0.133, 0.134],
+    "listTools_vs_git": [0.318, 0.316, 0.322, 0.304, 0.342],
+    "reps_per_run": 7
+  }
+}

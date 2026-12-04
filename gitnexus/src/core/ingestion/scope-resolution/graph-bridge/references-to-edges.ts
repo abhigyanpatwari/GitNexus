@@ -6,7 +6,7 @@
  *      chain looking for an enclosing Function/Method/Class.
  *   2. Resolve `toDef` → target graph-node id via `nodeLookup`.
  *   3. Emit the edge (`CALLS` / `READS` / `WRITES` / `EXTENDS` / `USES`)
- *      with the standard reason format.
+ *      with the standard reason format (`referenceEdgeReason`).
  *
  * Skips (without throwing) when either side fails to map — either side
  * may legitimately not exist as a graph node (e.g. a resolved target
@@ -18,11 +18,11 @@
  * `referenceIndex` output and its own `nodeLookup`.
  */
 
-import type { Reference, ScopeId } from 'gitnexus-shared';
+import { makeScopeId, type Reference, type ScopeId } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { resolveCallerGraphId, resolveDefGraphId } from '../graph-bridge/ids.js';
-import { mapReferenceKindToEdgeType } from '../graph-bridge/edges.js';
+import { mapReferenceKindToEdgeType, referenceEdgeKey } from '../graph-bridge/edges.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
 import type { CalleeIdSink } from '../graph-bridge/callee-id-sink.js';
 import { isValueDefinitionLabel } from '../../utils/ast-helpers.js';
@@ -35,6 +35,36 @@ import { isValueDefinitionLabel } from '../../utils/ast-helpers.js';
  * `${filePath}:${startLine}:${startCol}`.
  */
 type ReferenceSiteSkipSet = ReadonlySet<string>;
+
+export interface EmitReferencesOptions {
+  /** When true, a constructor-form call site's edge gets ` (constructor)`
+   *  appended to its reason. See `ScopeResolver.markConstructionSites`. */
+  readonly markConstructionSites?: boolean;
+}
+
+/**
+ * `reason` of the edge a resolved reference emits: `scope-resolution: <kind>`,
+ * plus ` (constructor)` for a construction site when the provider opted in —
+ * a struct literal (`T{…}` in Zig, `T { .. }` in Rust, `T{}` in Go) or a
+ * `new T()` resolves to the type (or its constructor) as a CALLS edge exactly
+ * like an invocation does, and nothing else on the edge tells the two apart
+ * (PR #1432 review).
+ *
+ * The marker rides in `reason` because relationships carry no arbitrary
+ * properties — adding one would change the relation DDL and move
+ * SCHEMA_FINGERPRINT (see the IMPLEMENTS `-pointer` precedent in
+ * `pipeline/run.ts`). The plain `scope-resolution: call` prefix is kept, so a
+ * consumer matching the prefix still sees every call; one matching the exact
+ * string sees invocations only.
+ */
+export function referenceEdgeReason(
+  ref: Pick<Reference, 'kind' | 'callForm'>,
+  markConstructionSites: boolean | undefined,
+): string {
+  return markConstructionSites === true && ref.kind === 'call' && ref.callForm === 'constructor'
+    ? 'scope-resolution: call (constructor)'
+    : `scope-resolution: ${ref.kind}`;
+}
 
 /**
  * Value labels whose defs MAY be function-local. A reference to one of these is
@@ -76,6 +106,7 @@ export function emitReferencesViaLookup(
    * Optional so callers that never capture bare identifiers are unchanged.
    */
   functionLocalValueDefIds?: ReadonlySet<string>,
+  options?: EmitReferencesOptions,
 ): { emitted: number; skipped: number } {
   let emitted = 0;
   let skipped = 0;
@@ -89,6 +120,22 @@ export function emitReferencesViaLookup(
     }
     const fromScopeMeta = scopes.scopeTree.getScope(fromScope);
     const fromFilePath = fromScopeMeta?.filePath;
+
+    // A type alias owns the types in its signature. Runtime references from
+    // the surrounding scope still belong to their executable caller.
+    const alias =
+      fromScopeMeta?.kind === 'Class' &&
+      fromScopeMeta.ownedDefs.find(
+        (def) =>
+          def.type === 'TypeAlias' &&
+          def.declarationRange &&
+          makeScopeId({
+            filePath: def.filePath,
+            range: def.declarationRange,
+            kind: fromScopeMeta.kind,
+          }) === fromScope,
+      );
+    const aliasId = alias ? resolveDefGraphId(alias.filePath, alias, nodeLookup) : undefined;
 
     for (const ref of refs) {
       if (skipSites !== undefined && fromFilePath !== undefined) {
@@ -143,17 +190,19 @@ export function emitReferencesViaLookup(
         calleeIdSink.add(fromFilePath, ref.atRange.startLine, ref.atRange.startCol, targetGraphId);
       }
 
-      const dedupKey = `${edgeType}:${callerGraphId}->${targetGraphId}:${ref.atRange.startLine}:${ref.atRange.startCol}`;
+      const sourceId = ref.kind === 'type-reference' ? (aliasId ?? callerGraphId) : callerGraphId;
+      const dedupKey = referenceEdgeKey(edgeType, sourceId, targetGraphId, ref);
       if (seen.has(dedupKey)) continue;
       seen.add(dedupKey);
 
       graph.addRelationship({
         id: `rel:${dedupKey}`,
-        sourceId: callerGraphId,
+        sourceId,
         targetId: targetGraphId,
         type: edgeType,
         confidence: ref.confidence,
-        reason: `scope-resolution: ${ref.kind}`,
+        reason: referenceEdgeReason(ref, options?.markConstructionSites),
+        ...(ref.staticGated === true ? { staticGated: true } : {}),
       });
       emitted++;
     }

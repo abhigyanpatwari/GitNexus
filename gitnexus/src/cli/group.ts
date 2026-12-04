@@ -2,10 +2,35 @@
 import { createRequire } from 'node:module';
 import type { Command } from 'commander';
 import type { RegistryWriteOutcome } from '../core/group/sync.js';
+import type { MatchType } from '../core/group/types.js';
 import { logger } from '../core/logger.js';
+import { formatIndexStatusCell } from './group-status-format.js';
+import { IntegerOptionError, parseIntegerOption } from './int-option.js';
 
 const _require = createRequire(import.meta.url);
 const yaml = _require('js-yaml') as typeof import('js-yaml');
+
+type FlagValue = string | boolean | undefined;
+
+/**
+ * Parse an optional numeric flag. Absent/empty → undefined. A bad value throws
+ * IntegerOptionError, which callers report and exit 1 on, instead of silently
+ * dropping it (the backend then falls back to its default) or truncating it.
+ */
+function optionalInt(raw: FlagValue, flag: string, minimum = 1): number | undefined {
+  if (raw === undefined || raw === '') return undefined;
+  return parseIntegerOption(String(raw), flag, { minimum });
+}
+
+function optionalUnitInterval(raw: FlagValue, flag: string): number | undefined {
+  if (raw === undefined || raw === '') return undefined;
+  const text = String(raw).trim();
+  const n = Number(text);
+  if (text === '' || !Number.isFinite(n) || n < 0 || n > 1) {
+    throw new IntegerOptionError(flag, 0, `${flag} must be a number between 0 and 1`);
+  }
+  return n;
+}
 
 export function registerGroupCommands(program: Command): void {
   const group = program
@@ -134,6 +159,7 @@ export function registerGroupCommands(program: Command): void {
           >;
           missingRepos?: string[];
           unreadableRepos?: string[];
+          suppressedMatchStages?: string[];
         };
 
         console.log('  Repo index / contracts staleness:');
@@ -159,9 +185,7 @@ export function registerGroupCommands(program: Command): void {
             console.log(`  ${repoPath.padEnd(25)} MISSING   (no entry in the registry)`);
             continue;
           }
-          const idx = row.indexStale
-            ? `STALE     (${row.commitsBehind ?? '?'} commits behind)`
-            : 'OK        ';
+          const idx = formatIndexStatusCell(row);
           const ctr = row.contractsStale ? ' CONTRACTS_STALE' : '';
           console.log(`  ${repoPath.padEnd(25)} ${idx}${ctr}`);
         }
@@ -188,6 +212,18 @@ export function registerGroupCommands(program: Command): void {
         if ((st.missingRepos || []).length > 0) {
           console.log(`\n  Last sync missing repos: ${st.missingRepos!.join(', ')}`);
         }
+        // Only the populated case prints. Absent means a registry that predates
+        // the field, and empty is the ordinary clean sync — neither is worth a
+        // line, whereas a narrowed registry changes how every later answer
+        // should be read.
+        const skippedStages = st.suppressedMatchStages ?? [];
+        if (skippedStages.length > 0) {
+          console.log(
+            `\n  Last sync skipped matching stages: ${skippedStages.join(', ')}` +
+              `\n     Cross-links those stages would have found are absent by request.` +
+              `\n     Re-run \`gitnexus group sync\` without --exact-only for the complete set.`,
+          );
+        }
       } finally {
         await backend.dispose().catch(() => {});
       }
@@ -196,16 +232,18 @@ export function registerGroupCommands(program: Command): void {
   group
     .command('sync <name>')
     .description('Sync Contract Registry — extract contracts and build cross-links')
-    .option('--skip-embeddings', 'Exact + BM25 only (no embedding fallback)')
-    .option('--exact-only', 'Exact match only')
-    .option('--allow-stale', 'Skip stale index warnings')
-    .option('--verbose', 'Show each cross-link detail')
+    .option(
+      '--exact-only',
+      'Skip wildcard service matching; cross-link on exact contract-id match only (manifest links still apply)',
+    )
+    .option('--verbose', 'Show additional sync diagnostics')
     .option('--json', 'JSON output')
     .action(async (name: string, opts: Record<string, boolean | undefined>) => {
       const { getGroupDir, getDefaultGitnexusDir } = await import('../core/group/storage.js');
       const { loadGroupConfig } = await import('../core/group/config-parser.js');
-      const { syncGroup } = await import('../core/group/sync.js');
+      const { syncGroup, formatGroupSyncAmbiguousError } = await import('../core/group/sync.js');
       const { GroupSyncLockError } = await import('../core/group/group-lock.js');
+      const { RegistryAmbiguousTargetError } = await import('../storage/repo-manager.js');
 
       const groupDir = getGroupDir(getDefaultGitnexusDir(), name);
       const config = await loadGroupConfig(groupDir);
@@ -216,12 +254,15 @@ export function registerGroupCommands(program: Command): void {
       try {
         result = await syncGroup(config, {
           groupDir,
-          allowStale: Boolean(opts.allowStale),
           verbose: Boolean(opts.verbose),
-          skipEmbeddings: Boolean(opts.skipEmbeddings),
           exactOnly: Boolean(opts.exactOnly),
         });
       } catch (err) {
+        if (err instanceof RegistryAmbiguousTargetError) {
+          logger.error(`⚠️ Did not sync group "${name}": ${formatGroupSyncAmbiguousError(err)}`);
+          process.exitCode = 1;
+          return;
+        }
         // A sync that could not take the group's lock did NOT run and wrote
         // nothing (R9 fails closed). That is an operator-actionable outcome, not
         // a crash, so report it as a failed command rather than letting it
@@ -257,10 +298,40 @@ export function registerGroupCommands(program: Command): void {
               `\n     Index them with \`gitnexus analyze\`, or remove them from group.yaml.`,
           );
         }
-        console.log(`\nMatching cascade:`);
-        const exactLinks = result.crossLinks.filter((l) => l.matchType === 'exact');
-        console.log(`  exact:     ${exactLinks.length} cross-links (confidence 1.0)`);
-        console.log(`  unmatched: ${result.unmatched.length} contracts`);
+        // Every stage that produced a link, not just `exact`. This used to print
+        // `Matching cascade:` and then count `exact` alone, while the `Wrote
+        // contracts.json (…)` line below reports `result.crossLinks.length` —
+        // which also includes `manifest` and `wildcard` links. For any group with
+        // those, the two numbers disagreed with nothing on screen explaining why.
+        // Summing the stages here makes them reconcile by construction.
+        console.log(`\nMatching:`);
+        // Exhaustive by construction, same idiom as OUTCOME_LINE below: adding a
+        // MatchType fails the build here instead of silently going uncounted and
+        // reopening the very mismatch this replaced. Every stage prints even at
+        // zero — a stage that is absent reads as "did not apply", not "found none".
+        const STAGE_COUNTS: Record<MatchType, number> = {
+          exact: 0,
+          manifest: 0,
+          wildcard: 0,
+        };
+        for (const link of result.crossLinks) STAGE_COUNTS[link.matchType] += 1;
+        // A stage the sync was told to skip is reported as skipped, not as a
+        // zero count. The two are different facts — "ran, matched nothing" and
+        // "never ran" — and printing both as `0` is the same conflation this
+        // block replaced. Driven by what the sync did (`suppressedMatchStages`)
+        // rather than by what the caller asked for, so it stays correct on the
+        // outcomes where the run ended without writing a registry.
+        for (const stage of Object.keys(STAGE_COUNTS) as MatchType[]) {
+          const count = STAGE_COUNTS[stage];
+          const label = `${stage}:`.padEnd(10);
+          if (result.suppressedMatchStages.includes(stage)) {
+            console.log(`  ${label} skipped (--exact-only)`);
+            continue;
+          }
+          const confidence = stage === 'exact' ? ' (confidence 1.0)' : '';
+          console.log(`  ${label} ${count} cross-links${confidence}`);
+        }
+        console.log(`  ${'unmatched:'.padEnd(10)} ${result.unmatched.length} contracts`);
         // Driven by what actually happened to the file. This line used to be
         // unconditional, so a run that deliberately preserved the previous
         // registry still announced `Wrote contracts.json (0 contracts, 0
@@ -316,6 +387,22 @@ export function registerGroupCommands(program: Command): void {
     .option('--timeout-ms <n>', 'Phase-1 local impact wall time in milliseconds')
     .option('--json', 'JSON output')
     .action(async (name: string, opts: Record<string, string | boolean | undefined>) => {
+      let maxDepth: number | undefined;
+      let crossDepth: number | undefined;
+      let minConfidence: number | undefined;
+      let timeoutMs: number | undefined;
+      try {
+        maxDepth = optionalInt(opts.maxDepth, '--max-depth');
+        crossDepth = optionalInt(opts.crossDepth, '--cross-depth');
+        minConfidence = optionalUnitInterval(opts.minConfidence, '--min-confidence');
+        timeoutMs = optionalInt(opts.timeoutMs, '--timeout-ms');
+      } catch (err) {
+        if (!(err instanceof IntegerOptionError)) throw err;
+        logger.error(err.message);
+        process.exitCode = 1;
+        return;
+      }
+
       const { LocalBackend } = await import('../mcp/local/local-backend.js');
 
       const backend = new LocalBackend();
@@ -330,22 +417,10 @@ export function registerGroupCommands(program: Command): void {
         };
         if (opts.service) payload.service = opts.service;
         if (opts.subgroup) payload.subgroup = opts.subgroup;
-        if (opts.maxDepth !== undefined && opts.maxDepth !== '') {
-          const n = parseInt(String(opts.maxDepth), 10);
-          if (!Number.isNaN(n)) payload.maxDepth = n;
-        }
-        if (opts.crossDepth !== undefined && opts.crossDepth !== '') {
-          const n = parseInt(String(opts.crossDepth), 10);
-          if (!Number.isNaN(n)) payload.crossDepth = n;
-        }
-        if (opts.minConfidence !== undefined && opts.minConfidence !== '') {
-          const n = parseFloat(String(opts.minConfidence));
-          if (!Number.isNaN(n)) payload.minConfidence = n;
-        }
-        if (opts.timeoutMs !== undefined && opts.timeoutMs !== '') {
-          const n = parseInt(String(opts.timeoutMs), 10);
-          if (!Number.isNaN(n)) payload.timeoutMs = n;
-        }
+        if (maxDepth !== undefined) payload.maxDepth = maxDepth;
+        if (crossDepth !== undefined) payload.crossDepth = crossDepth;
+        if (minConfidence !== undefined) payload.minConfidence = minConfidence;
+        if (timeoutMs !== undefined) payload.timeoutMs = timeoutMs;
         if (opts.includeTests) payload.includeTests = true;
 
         const raw = await backend.getGroupService().groupImpact(payload);
@@ -391,11 +466,28 @@ export function registerGroupCommands(program: Command): void {
             // repos — reporting it as crossings understates a fan-out cap the
             // same way #2787's totals did.
             const dropped = (raw as { truncatedRepos?: string[] })?.truncatedRepos ?? [];
-            console.log(
-              dropped.length > 0
-                ? `  risk is a LOWER BOUND — fan-out stopped early; crossings to ${dropped.length} repo(s) not traversed: ${dropped.join(', ')}`
-                : '  risk is a LOWER BOUND — the local impact walk did not complete (every bridge crossing was traversed)',
-            );
+            const reason = (raw as { truncationReason?: string })?.truncationReason;
+            // Keyed on the REASON, not on which incidental fact happens to be
+            // non-empty. `truncatedRepos` is populated for a structural gap too
+            // — the bridge's incomplete repos are unioned into it even when ZERO
+            // crossings were attempted — so branching on its length first
+            // reported "fan-out stopped early" for a run where nothing stopped
+            // early, and omitted the only remedy that works. Same false-cause
+            // shape the contract listing was just re-gated for, one command over.
+            const floorReason = (): string => {
+              if (reason === 'suppressed-stage') {
+                return 'the last sync skipped a matching stage (--exact-only); re-run `gitnexus group sync` without it for the complete graph';
+              }
+              if (reason === 'incomplete-sync') {
+                return dropped.length > 0
+                  ? `the last sync could not account for ${dropped.join(', ')}; their contracts are absent from every query against this bridge — re-run \`gitnexus group sync\``
+                  : 'the last sync could not say which repos it read — re-run `gitnexus group sync`';
+              }
+              return dropped.length > 0
+                ? `fan-out stopped early; crossings to ${dropped.length} repo(s) not traversed: ${dropped.join(', ')}`
+                : 'the local impact walk did not complete (every bridge crossing was traversed)';
+            };
+            console.log(`  risk is a LOWER BOUND — ${floorReason()}`);
           }
         }
       } finally {
@@ -415,9 +507,18 @@ export function registerGroupCommands(program: Command): void {
         queryText: string,
         opts: Record<string, string | boolean | undefined>,
       ) => {
+        let limit: number;
+        try {
+          limit = optionalInt(opts.limit, '--limit') ?? 5;
+        } catch (err) {
+          if (!(err instanceof IntegerOptionError)) throw err;
+          logger.error(err.message);
+          process.exitCode = 1;
+          return;
+        }
+
         const { LocalBackend } = await import('../mcp/local/local-backend.js');
 
-        const limit = parseInt(String(opts.limit ?? '5'), 10) || 5;
         const subgroup = opts.subgroup as string | undefined;
         const backend = new LocalBackend();
         try {
@@ -449,7 +550,7 @@ export function registerGroupCommands(program: Command): void {
             }
           }
         } finally {
-          await backend.dispose().catch(() => {});
+          await backend.disconnect().catch(() => {});
         }
       },
     );
@@ -480,7 +581,15 @@ export function registerGroupCommands(program: Command): void {
           return;
         }
 
-        const { contracts, crossLinks, truncated, unreadableRepos, missingRepos } = raw as {
+        const {
+          contracts,
+          crossLinks,
+          truncated,
+          unreadableRepos,
+          missingRepos,
+          suppressedMatchStages,
+          truncationReason,
+        } = raw as {
           contracts: Array<{
             role: string;
             contractId: string;
@@ -495,6 +604,8 @@ export function registerGroupCommands(program: Command): void {
             contractId: string;
           }>;
           truncated?: boolean;
+          suppressedMatchStages?: string[];
+          truncationReason?: string;
           unreadableRepos?: string[];
           missingRepos?: string[];
         };
@@ -518,7 +629,27 @@ export function registerGroupCommands(program: Command): void {
               `  ${l.from.repo} -> ${l.to.repo}  [${l.matchType}, conf=${l.confidence}]  ${l.contractId}`,
             );
           }
-          if (truncated) {
+          // Separate from `truncated` below, and deliberately so: that one means
+          // the sync could not read something and the remedy is to fix the repo.
+          // This one means the sync was ASKED to skip a stage, and the remedy is
+          // to re-run without the flag. A listing narrowed on purpose is still
+          // narrowed, and without this the human view showed nothing at all.
+          if (suppressedMatchStages && suppressedMatchStages.length > 0) {
+            console.log(
+              `\n⚠️ This listing is a lower bound: the last sync skipped ${suppressedMatchStages.join(', ')} matching` +
+                `\n   (--exact-only), so cross-links that stage would have found are absent.` +
+                `\n   Re-run \`gitnexus group sync\` without --exact-only for the complete set.`,
+            );
+          }
+          // Gated on the REASON, not just the flag. A suppressed stage sets
+          // `truncated` with both repo lists empty, which sent this block down
+          // its else-branch and printed "the last sync did not record which
+          // repos it could read" — a false statement, with the wrong remedy,
+          // about a sync that recorded them fine. The suppressed-stage warning
+          // above already said the true thing. When a repo gap co-occurs the
+          // reason is 'incomplete-sync' (the repo side takes precedence in
+          // `crossRepoCompleteness`), so this block still runs for it.
+          if (truncated && truncationReason !== 'suppressed-stage') {
             // Counts above are a floor, not a census. Name the repos when the
             // registry recorded them, and say so plainly when it did not — a
             // listing that cannot say what it is missing is still incomplete.

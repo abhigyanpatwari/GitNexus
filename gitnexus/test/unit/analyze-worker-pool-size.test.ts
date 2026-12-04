@@ -2,6 +2,32 @@ import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 
 const runFullAnalysisMock = vi.fn();
 
+vi.mock('../../src/core/analyze-write-preflight.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/core/analyze-write-preflight.js')>()),
+  preflightAnalyzeStorage: vi.fn(async () => undefined),
+}));
+vi.mock('node:v8', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:v8')>();
+  const mocked = {
+    ...actual,
+    getHeapStatistics: () => ({ ...actual.getHeapStatistics(), heap_size_limit: 1024 ** 3 }),
+  };
+  return { ...mocked, default: mocked };
+});
+
+vi.mock('node:os', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:os')>();
+  const mocked = { ...actual, availableParallelism: () => 4 };
+  return { ...mocked, default: mocked };
+});
+
+// This suite checks option forwarding, not the host's capacity to run 12
+// workers. Resource admission has its own constrained-host tests.
+vi.mock('../../src/core/ingestion/utils/effective-ram.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/core/ingestion/utils/effective-ram.js')>()),
+  effectiveRamBytes: () => 32 * 1024 ** 3,
+}));
+
 vi.mock('../../src/core/run-analyze.js', () => ({
   runFullAnalysis: runFullAnalysisMock,
 }));
@@ -13,7 +39,12 @@ vi.mock('../../src/core/lbug/lbug-adapter.js', () => ({
 }));
 
 vi.mock('../../src/storage/repo-manager.js', () => ({
-  getStoragePaths: vi.fn(() => ({ storagePath: '.gitnexus', lbugPath: '.gitnexus/lbug' })),
+  loadMeta: vi.fn(async () => null),
+  getStoragePaths: vi.fn(() => ({
+    storagePath: '.gitnexus',
+    lbugPath: '.gitnexus/lbug',
+    metaPath: '.gitnexus/gitnexus.json',
+  })),
   getGlobalRegistryPath: vi.fn(() => 'registry.json'),
   RegistryNameCollisionError: class RegistryNameCollisionError extends Error {},
   AnalysisNotFinalizedError: class AnalysisNotFinalizedError extends Error {},
@@ -85,6 +116,45 @@ describe('analyzeCommand --workers validation', () => {
     expect(runFullAnalysisMock).toHaveBeenCalledWith(
       expect.any(String),
       expect.objectContaining({ workerPoolSize: 12 }),
+      expect.any(Object),
+    );
+  });
+
+  it('threads --spring-actuator through to the core pipeline', async () => {
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    runFullAnalysisMock.mockResolvedValue({
+      repoName: 'repo',
+      repoPath: '/repo',
+      stats: {},
+      alreadyUpToDate: true,
+    });
+
+    await analyzeCommand(undefined, { springActuator: 'snapshots/actuator' });
+
+    expect(runFullAnalysisMock).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ springActuatorPath: 'snapshots/actuator' }),
+      expect.any(Object),
+    );
+  });
+
+  it('threads --asyncapi-spec through to the core pipeline', async () => {
+    // Without this the whole flag is inert-but-green: the option parses, the
+    // phase reads a property nobody sets, and every test still passes because
+    // the phase tests hand-build their own context.
+    const { analyzeCommand } = await import('../../src/cli/analyze.js');
+    runFullAnalysisMock.mockResolvedValue({
+      repoName: 'repo',
+      repoPath: '/repo',
+      stats: {},
+      alreadyUpToDate: true,
+    });
+
+    await analyzeCommand(undefined, { asyncapiSpec: 'docs/asyncapi' });
+
+    expect(runFullAnalysisMock).toHaveBeenCalledWith(
+      expect.any(String),
+      expect.objectContaining({ asyncApiSpecPath: 'docs/asyncapi' }),
       expect.any(Object),
     );
   });

@@ -11,11 +11,14 @@
  * @output  routeRegistry, handlerContents
  */
 
+import type { Range } from 'gitnexus-shared';
 import type { PipelinePhase, PipelineContext, PhaseResult } from './types.js';
 import { getPhaseOutput } from './types.js';
 import type { ParseOutput } from './parse.js';
-import { isBladeTemplateFilename } from 'gitnexus-shared';
+import type { ExtractedFetchCall } from '../workers/parse-worker.js';
+import { isTemplateRouteCandidate } from '../utils/template-file.js';
 import { nextjsFileToRouteURL, normalizeFetchURL } from '../route-extractors/nextjs.js';
+import { buildFetchWrapperIndex } from '../route-extractors/fetch-wrapper-index.js';
 import { expoFileToRouteURL } from '../route-extractors/expo.js';
 import { phpFileToRouteURL } from '../route-extractors/php.js';
 import {
@@ -28,7 +31,7 @@ import {
   compileMatcher,
   compiledMatcherMatchesRoute,
 } from '../route-extractors/middleware.js';
-import { processNextjsFetchRoutes } from '../call-processor.js';
+import { matchFetchRouteKeys, processNextjsFetchRoutes } from '../call-processor.js';
 import { reconcileDispatchGuardRoutes } from '../route-extractors/dispatch-guard.js';
 import { DATA_ROUTE_TABLE_SOURCE } from '../route-extractors/data-route-table.js';
 import {
@@ -41,6 +44,8 @@ import { readFileContents } from '../filesystem-walker.js';
 import { isDev } from '../utils/env.js';
 
 import { logger } from '../../logger.js';
+export { isTemplateRouteCandidate } from '../utils/template-file.js';
+
 const EXPO_NAV_PATTERNS = [
   /router\.(push|replace|navigate)\(\s*['"`]([^'"`]+)['"`]/g,
   /<Link\s+[^>]*href=\s*['"`]([^'"`]+)['"`]/g,
@@ -65,6 +70,14 @@ export interface RouteEntry {
    * from the graph instead of re-parsing the handler source.
    */
   method?: string;
+  /**
+   * File containing the recorded handler range. An inherited NestJS handler
+   * may live in a different file from the controller that mounts the route.
+   * The route, its file edge and its middleware stay with the controller.
+   */
+  handlerFilePath?: string;
+  /** Range of that handler's declaration in `handlerFilePath`. */
+  handlerRange?: Range;
 }
 
 export interface RoutesOutput {
@@ -77,8 +90,66 @@ export interface TemplateFetchCall {
   lineNumber: number;
 }
 
+/** Route node key → files whose calls pass a URL that links to that route. */
+function filesByRouteKey(
+  calls: readonly ExtractedFetchCall[],
+  routeUrlToKeys: Map<string, string[]>,
+): Map<string, Set<string>> {
+  const out = new Map<string, Set<string>>();
+  // The match depends only on the URL, and one URL recurs across call sites.
+  const routeKeysByUrl = new Map<string, string[] | undefined>();
+  for (const call of calls) {
+    if (!routeKeysByUrl.has(call.fetchURL)) {
+      const normalized = normalizeFetchURL(call.fetchURL);
+      routeKeysByUrl.set(
+        call.fetchURL,
+        normalized ? matchFetchRouteKeys(normalized, routeUrlToKeys) : undefined,
+      );
+    }
+    for (const routeKey of routeKeysByUrl.get(call.fetchURL) ?? []) {
+      const files = out.get(routeKey) ?? new Set<string>();
+      files.add(call.filePath);
+      out.set(routeKey, files);
+    }
+  }
+  return out;
+}
+
+/**
+ * A file that passes a route's URL to a function not proven to send requests
+ * may still consume it, so `api_impact` reports its consumer count as a lower
+ * bound (#3488). Proven consumers and the route's own file are not counted.
+ */
+function markUnverifiedConsumers(
+  graph: PipelineContext['graph'],
+  routeUrlToKeys: Map<string, string[]>,
+  provenCalls: readonly ExtractedFetchCall[],
+  unprovenCalls: readonly ExtractedFetchCall[],
+): void {
+  const unproven = filesByRouteKey(unprovenCalls, routeUrlToKeys);
+  if (unproven.size === 0) return;
+  const proven = filesByRouteKey(provenCalls, routeUrlToKeys);
+  for (const [routeKey, files] of unproven) {
+    const route = graph.getNode(generateId('Route', routeKey));
+    if (!route) continue;
+    let count = 0;
+    for (const file of files) {
+      if (file !== route.properties.filePath && !proven.get(routeKey)?.has(file)) count++;
+    }
+    if (count > 0) route.properties.unverifiedConsumers = count;
+  }
+}
+
+/** Per-phase memoization for immutable source inputs. Undefined is a cached result too. */
+function readOnce<T>(cache: Map<string, T>, key: string, read: () => T): T {
+  if (cache.has(key)) return cache.get(key) as T;
+  const value = read();
+  cache.set(key, value);
+  return value;
+}
+
 function handlerSymbolContent(
-  content: string,
+  sourceLines: readonly string[] | undefined,
   handlerNode: { properties: Record<string, unknown> } | undefined,
 ): string | undefined {
   if (handlerNode === undefined) return undefined;
@@ -94,10 +165,22 @@ function handlerSymbolContent(
   ) {
     return undefined;
   }
-  return content
-    .split(/\r?\n/)
-    .slice(startLine, endLine + 1)
-    .join('\n');
+  return sourceLines?.slice(startLine, endLine + 1).join('\n');
+}
+
+/** The text a source range covers: 1-based lines, 0-based columns in UTF-16 units. */
+function rangeContent(
+  sourceLines: readonly string[] | undefined,
+  range: Range,
+): string | undefined {
+  if (sourceLines === undefined) return undefined;
+  const lines = sourceLines.slice(range.startLine - 1, range.endLine);
+  if (lines.length === 0) return undefined;
+  // The end first: on a single line both cuts apply to the same string.
+  const last = lines.length - 1;
+  lines[last] = lines[last].slice(0, range.endCol);
+  lines[0] = lines[0].slice(range.startCol);
+  return lines.join('\n');
 }
 
 const TEMPLATE_URL_PATTERNS: readonly RegExp[] = [
@@ -120,17 +203,6 @@ const TEMPLATE_NAMED_ROUTE_PATTERNS: readonly RegExp[] = [
 function hasRouteParameters(routeUrl: string): boolean {
   return /\{[^}]+\}/.test(routeUrl);
 }
-
-export const isTemplateRouteCandidate = (filePath: string): boolean => {
-  const normalized = filePath.replace(/\\/g, '/').toLowerCase();
-  return (
-    normalized.endsWith('.html') ||
-    normalized.endsWith('.htm') ||
-    normalized.endsWith('.ejs') ||
-    normalized.endsWith('.hbs') ||
-    isBladeTemplateFilename(normalized)
-  );
-};
 
 export function extractTemplateStaticFetchCalls(
   filePath: string,
@@ -170,10 +242,6 @@ export function extractTemplateStaticFetchCalls(
   return calls;
 }
 
-function escapeRegex(s: string): string {
-  return s.replace(/[.*+?^${}()|[\]\\]/g, '\\$&');
-}
-
 export const routesPhase: PipelinePhase<RoutesOutput> = {
   name: 'routes',
   deps: ['parse'],
@@ -186,9 +254,11 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
       allPaths,
       allFetchCalls: parseFetchCalls,
       allFetchWrapperDefs,
+      allFetchWrapperCalls,
       allExtractedRoutes,
       allDecoratorRoutes,
       routeHandlerSymbols,
+      selectedRoutes,
     } = getPhaseOutput<ParseOutput>(deps, 'parse');
 
     // Local copy — routes phase must not mutate upstream ParseOutput
@@ -304,11 +374,14 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
     for (const route of allExtractedRoutes) {
       if (!route.routePath) continue;
       const routeUrl = normalizeExtractedRoutePath(route.routePath, route.prefix);
-      addRoute(routeUrl, {
-        filePath: route.filePath,
-        source: 'framework-route',
-        method: normalizeRouteMethod(route.httpMethod),
-      });
+      if (!selectedRoutes || selectedRoutes.has(route)) {
+        addRoute(routeUrl, {
+          filePath: route.filePath,
+          source: 'framework-route',
+          method: normalizeRouteMethod(route.httpMethod),
+        });
+      }
+      // Losing declarations may still provide distinct named aliases.
       if (route.routeName && !namedRouteRegistry.has(route.routeName)) {
         namedRouteRegistry.set(route.routeName, routeUrl);
       }
@@ -318,6 +391,7 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
     // idiom, which no single file can reconcile. Framework routes are untouched;
     // their verb-less form is a declaration, not a weaker observation.
     for (const dr of reconcileDispatchGuardRoutes(allDecoratorRoutes)) {
+      if (selectedRoutes && !selectedRoutes.has(dr)) continue;
       const url = normalizeExtractedRoutePath(dr.routePath, dr.prefix ?? null);
       const method = normalizeRouteMethod(dr.httpMethod);
       const routeKey = routeNodeKey(method, url);
@@ -331,47 +405,85 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
         // says so (`ExtractedDecoratorRoute.source`).
         source: dr.source ?? `decorator-${dr.decoratorName}`,
         method,
+        ...(dr.handlerRange === undefined
+          ? {}
+          : { handlerFilePath: dr.handlerFilePath ?? dr.filePath, handlerRange: dr.handlerRange }),
       });
     }
 
     let handlerContents: Map<string, string> | undefined;
     if (routeRegistry.size > 0) {
-      const handlerPathFor = (routeKey: string, entry: RouteEntry): string => {
-        if (entry.source !== DATA_ROUTE_TABLE_SOURCE) return entry.filePath;
-        const handlerSymbolId = routeHandlerSymbols.get(routeKey);
-        const resolvedPath = handlerSymbolId
-          ? ctx.graph.getNode(handlerSymbolId)?.properties.filePath
-          : undefined;
-        return typeof resolvedPath === 'string' ? resolvedPath : entry.filePath;
-      };
-      const handlerPaths = [...routeRegistry].map(([key, entry]) => handlerPathFor(key, entry));
-      handlerContents = await readFileContents(ctx.repoPath, handlerPaths);
+      // Resolve once so content attribution, the route stamp, and the edge use
+      // the same live graph node. Pre-seeded routes never own handler symbols.
+      const routes = [...routeRegistry].map(([routeKey, entry]) => {
+        const id = preSeededKeys.has(routeKey) ? undefined : routeHandlerSymbols.get(routeKey);
+        const node = id ? ctx.graph.getNode(id) : undefined;
+        const handlerSymbol = id && node ? { id, node } : undefined;
+        const resolvedPath =
+          entry.source === DATA_ROUTE_TABLE_SOURCE
+            ? handlerSymbol?.node.properties.filePath
+            : undefined;
+        const handlerPath = typeof resolvedPath === 'string' ? resolvedPath : entry.filePath;
+        return { routeKey, entry, handlerSymbol, handlerPath };
+      });
+      const handlerPaths = new Set<string>();
+      const routeCountByPath = new Map<string, number>();
+      for (const { handlerPath, entry } of routes) {
+        handlerPaths.add(handlerPath);
+        if (entry.handlerFilePath !== undefined) handlerPaths.add(entry.handlerFilePath);
+        routeCountByPath.set(handlerPath, (routeCountByPath.get(handlerPath) ?? 0) + 1);
+      }
+      handlerContents = await readFileContents(ctx.repoPath, [...handlerPaths]);
 
-      for (const [routeKey, entry] of routeRegistry) {
+      const linesByPath = new Map<string, string[] | undefined>();
+      const linesFor = (filePath: string) =>
+        readOnce(linesByPath, filePath, () => handlerContents?.get(filePath)?.split(/\r?\n/));
+      const shapes = new Map<string, ReturnType<typeof extractResponseShapes>>();
+      const phpShapes = new Map<string, ReturnType<typeof extractResponseShapes>>();
+      const middlewareChains = new Map<string, string[] | undefined>();
+
+      for (const { routeKey, entry, handlerSymbol, handlerPath } of routes) {
         const { source: routeSource, method: routeMethod, url } = entry;
-        const handlerPath = handlerPathFor(routeKey, entry);
         const content = handlerContents.get(handlerPath);
-        // A pre-seeded route can never legitimately appear in
-        // `routeHandlerSymbols`, so a key that does is a route that LOST (#3049).
-        const handlerSymbolId = preSeededKeys.has(routeKey)
-          ? undefined
-          : routeHandlerSymbols.get(routeKey);
-        const analysisContent =
-          entry.source === DATA_ROUTE_TABLE_SOURCE && content
-            ? handlerSymbolContent(
-                content,
-                handlerSymbolId ? ctx.graph.getNode(handlerSymbolId) : undefined,
-              )
-            : content;
+        const handlerSymbolId = handlerSymbol?.id;
+        const dataRoute = entry.source === DATA_ROUTE_TABLE_SOURCE;
+        const symbolContent = () =>
+          handlerSymbolContent(linesFor(handlerPath), handlerSymbol?.node);
+        const analysisContent = () => (dataRoute && content ? symbolContent() : content);
+        const analysisKey = JSON.stringify([
+          handlerPath,
+          dataRoute,
+          dataRoute ? handlerSymbolId : null,
+        ]);
+        // A table entry's middleware is function-scoped. Other routes use their own
+        // file's middleware even when they inherit the handler from another file.
+        const middleware = readOnce(middlewareChains, analysisKey, () => {
+          const text = analysisContent();
+          return text ? extractMiddlewareChain(text)?.chain : undefined;
+        });
 
-        const { responseKeys, errorKeys } = analysisContent
-          ? handlerPath.endsWith('.php')
-            ? extractPHPResponseShapes(analysisContent)
-            : extractResponseShapes(analysisContent)
-          : { responseKeys: undefined, errorKeys: undefined };
-
-        const mwResult = analysisContent ? extractMiddlewareChain(analysisContent) : undefined;
-        const middleware = mwResult?.chain;
+        const ownMethod =
+          handlerSymbol?.node.properties.filePath === handlerPath &&
+          (routeCountByPath.get(handlerPath) ?? 0) > 1;
+        const base = entry.handlerFilePath;
+        const span = entry.handlerRange;
+        // Reuse a response shape only for the same source selection and parser.
+        // A shared base method can be mounted under many controller prefixes.
+        const shapeKey =
+          base !== undefined && span !== undefined
+            ? JSON.stringify([base, span.startLine, span.startCol, span.endLine, span.endCol])
+            : JSON.stringify([analysisKey, ownMethod ? handlerSymbolId : null]);
+        const shapesFor = (cache: typeof shapes, extract: typeof extractResponseShapes) =>
+          readOnce(cache, shapeKey, () => {
+            let text;
+            if (base !== undefined && span !== undefined) text = rangeContent(linesFor(base), span);
+            else if (content && ownMethod && !dataRoute) text = symbolContent() ?? content;
+            else text = analysisContent();
+            return text ? extract(text) : {};
+          });
+        const { responseKeys, errorKeys } = handlerPath.endsWith('.php')
+          ? shapesFor(phpShapes, extractPHPResponseShapes)
+          : shapesFor(shapes, extractResponseShapes);
 
         const routeNodeId = generateId('Route', routeKey);
         ctx.graph.addNode({
@@ -382,9 +494,9 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
             filePath: handlerPath,
             ...(routeMethod ? { method: routeMethod } : {}),
             ...(handlerSymbolId ? { handlerSymbolId } : {}),
-            ...(responseKeys ? { responseKeys } : {}),
-            ...(errorKeys ? { errorKeys } : {}),
-            ...(middleware && middleware.length > 0 ? { middleware } : {}),
+            ...(responseKeys ? { responseKeys: [...responseKeys] } : {}),
+            ...(errorKeys ? { errorKeys: [...errorKeys] } : {}),
+            ...(middleware && middleware.length > 0 ? { middleware: [...middleware] } : {}),
           },
         });
 
@@ -397,6 +509,19 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
           confidence: 1.0,
           reason: routeSource,
         });
+
+        // Keep the file edge for existing extractor queries; add the live
+        // definition edge for explicit handler-level traversal.
+        if (handlerSymbolId) {
+          ctx.graph.addRelationship({
+            id: generateId('HANDLES_ROUTE', `${handlerSymbolId}->${routeNodeId}`),
+            sourceId: handlerSymbolId,
+            targetId: routeNodeId,
+            type: 'HANDLES_ROUTE',
+            confidence: 1.0,
+            reason: routeSource,
+          });
+        }
       }
 
       if (isDev) {
@@ -486,104 +611,49 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
           while ((match = pattern.exec(content)) !== null) {
             const url = match[2] ?? match[1];
             if (url && url.startsWith('/')) {
-              allFetchCalls.push({ filePath, fetchURL: url, lineNumber: 0 });
+              // 0-based like the AST sites, so the navigation call is attributed
+              // to the component that contains it rather than to whatever spans
+              // line 0.
+              const lineNumber = content.slice(0, match.index).split('\n').length - 1;
+              allFetchCalls.push({ filePath, fetchURL: url, lineNumber });
             }
           }
         }
       }
     }
 
-    // ── Cross-file fetch wrapper consumer extraction ──
-    // When the parse phase discovered functions that internally call fetch(),
-    // scan JS/TS consumer files for calls to those wrapper functions with
-    // URL-like string arguments and add them to allFetchCalls so
-    // processNextjsFetchRoutes can create FETCHES edges.
-    // Wrapper names come from two sources: functions the parse phase
-    // auto-detected as calling the bare global `fetch()`, plus any names the
-    // user declared in `.gitnexusrc` `fetchWrappers` (#1589/#1852 residual).
-    // Config names let an axios/custom-client wrapper — or one named outside the
-    // built-in convention — still produce route_map consumers; without them it
-    // silently falls back to `consumers: []`. Configured names alone are enough
-    // to run the scan even when nothing was auto-detected.
-    // Configured names are already validated/trimmed/de-duped/capped by
-    // analyze-config.ts — trusted as-is (#1589/#1852 review F9, dropped the
-    // redundant re-trim/re-filter). The single filter below guards only the
-    // auto-detected `functionName`s, which have no shape guarantee.
-    const configuredWrappers = ctx.options?.fetchWrappers ?? [];
-    const wrapperNames = new Set<string>(
-      [...(allFetchWrapperDefs ?? []).map((d) => d.functionName), ...configuredWrappers].filter(
-        (n): n is string => typeof n === 'string' && n.trim().length > 0,
-      ),
+    // Match AST candidates only after all wrapper definitions are known. The
+    // provider captures each call's complete callee and first argument during
+    // parsing; no source reread, reparse, or type-argument scanning is needed.
+    // Configured names also cover wrappers built on axios/custom clients.
+    const configuredWrappers = (ctx.options?.fetchWrappers ?? []).filter(
+      (n): n is string => typeof n === 'string' && n.trim().length > 0,
     );
-    if (wrapperNames.size > 0 && routeRegistry.size > 0) {
-      const jsFiles = allPaths.filter((p) => /\.[jt]sx?$/.test(p));
-      if (jsFiles.length > 0) {
-        // Reuse contents already read for handler extraction; only read the
-        // remainder (mirrors the Expo block above). Avoids a second full read of
-        // files we already have in memory.
-        const unreadJsFiles = jsFiles.filter((p) => !handlerContents?.has(p));
-        const extraContents =
-          unreadJsFiles.length > 0
-            ? await readFileContents(ctx.repoPath, unreadJsFiles)
-            : new Map<string, string>();
-        // One alternation regex over every wrapper name per file — O(files), not
-        // O(files × wrappers) (#1852 review F3). Names are escaped and grouped
-        // non-capturing so capture group 1 stays the URL. The left boundary is a
-        // negative lookbehind, not `\b`: a bare configured name like `get` must
-        // match the free call `get('/x')` but NOT a member access `client.get(`
-        // (a `.get(` on an unrelated object), and `apiFetch` must not match
-        // `myApiFetch`. Member-style wrappers are configured with the dot
-        // (`client.get`), where the `.` is part of the pattern. The `u` flag +
-        // Unicode property classes make the boundary cover non-ASCII identifier
-        // characters too — ASCII `\w` would let `caféget('/x')` match `get`
-        // (#1852 review F10).
-        const alternation = [...wrapperNames].map(escapeRegex).join('|');
-        const wrapperCallRegex = new RegExp(
-          `(?<![.\\p{L}\\p{N}_$])(?:${alternation})\\s*\\(\\s*['"\`](/[^'"\`\\s)]+)['"\`]`,
-          'gu',
-        );
-        const scanContent = (filePath: string, content: string): void => {
-          wrapperCallRegex.lastIndex = 0;
-          // 1-based line number via a running newline counter: matches arrive in
-          // ascending index, so accumulate newlines incrementally instead of
-          // re-allocating `content.substring(0, match.index).split('\n')` on
-          // every match (#1852 review F12). Output is identical.
-          let line = 1;
-          let scanned = 0;
-          let match;
-          while ((match = wrapperCallRegex.exec(content)) !== null) {
-            for (; scanned < match.index; scanned++) {
-              if (content.charCodeAt(scanned) === 10 /* '\n' */) line++;
-            }
-            allFetchCalls.push({
-              filePath,
-              fetchURL: match[1],
-              lineNumber: line,
-            });
-          }
-        };
-        for (const [filePath, content] of extraContents) scanContent(filePath, content);
-        // Also scan already-read JS/TS handler files (a handler can itself
-        // consume another route through a wrapper).
-        if (handlerContents) {
-          for (const p of jsFiles) {
-            const cached = handlerContents.get(p);
-            if (cached !== undefined) scanContent(p, cached);
-          }
-        }
+    // The index is only worth building when a candidate call can match a route.
+    const wrapperCalls = allFetchWrapperCalls ?? [];
+    const unprovenCalls: ExtractedFetchCall[] = [];
+    if (routeRegistry.size > 0 && wrapperCalls.length > 0) {
+      const wrappers = buildFetchWrapperIndex(allFetchWrapperDefs ?? [], configuredWrappers);
+      for (const call of wrapperCalls) {
+        const urls = wrappers.urlsForCall(call);
+        if (urls.length === 0 && !wrappers.isWrapperCall(call)) unprovenCalls.push(call);
+        for (const fetchURL of urls) allFetchCalls.push({ ...call, fetchURL });
       }
+    }
+
+    // url → [route node keys at that url] (one per verb). A verb-less fetch()
+    // consumer matches by URL and connects to every Route node at that URL.
+    const routeUrlToKeys = new Map<string, string[]>();
+    for (const [routeKey, entry] of routeRegistry) {
+      const existing = routeUrlToKeys.get(entry.url);
+      if (existing) existing.push(routeKey);
+      else routeUrlToKeys.set(entry.url, [routeKey]);
+    }
+    if (unprovenCalls.length > 0) {
+      markUnverifiedConsumers(ctx.graph, routeUrlToKeys, allFetchCalls, unprovenCalls);
     }
 
     if (routeRegistry.size > 0 && allFetchCalls.length > 0) {
-      // url → [route node keys at that url] (one per verb). A verb-less fetch()
-      // consumer matches by URL and connects to every Route node at that URL.
-      const routeUrlToKeys = new Map<string, string[]>();
-      for (const [routeKey, entry] of routeRegistry) {
-        const existing = routeUrlToKeys.get(entry.url);
-        if (existing) existing.push(routeKey);
-        else routeUrlToKeys.set(entry.url, [routeKey]);
-      }
-
       const consumerPaths = [...new Set(allFetchCalls.map((c) => c.filePath))];
       const consumerContents = await readFileContents(ctx.repoPath, consumerPaths);
 

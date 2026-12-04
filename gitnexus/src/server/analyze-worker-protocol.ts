@@ -24,16 +24,38 @@
  * sites (`analyze-launch.ts`, tests) keep working unchanged.
  */
 import type { AnalyzeOptions } from '../core/run-analyze.js';
+import type { AnalysisPhaseProgress } from '../core/analysis-progress.js';
 import type { AnalyzeResultIpc } from './analyze-worker-ipc.js';
+import type { PreparedAnalysisHandoff } from '../core/analysis-phase-supervisor.js';
 
-/** Parent → child: the single command that starts an analysis run. */
+/** Parent → child: start one analysis run. */
 export interface StartMessage {
   type: 'start';
   repoPath: string;
   options: AnalyzeOptions;
 }
 
-export interface ProgressMessage {
+/** A new process may continue only after the graph writer actually exited. */
+export interface ContinueMessage {
+  type: 'continue';
+  repoPath: string;
+  options: AnalyzeOptions;
+  writerPid: number;
+  prepared: GraphPreparedMessage;
+}
+
+export interface GraphVisibleMessage {
+  type: 'graph-visible';
+}
+
+/** Parent → child: request safe cancellation at the next JS-visible checkpoint. */
+export interface CancelMessage {
+  type: 'cancel';
+}
+
+export type ParentMessage = StartMessage | ContinueMessage | CancelMessage | GraphVisibleMessage;
+
+export interface ProgressMessage extends AnalysisPhaseProgress {
   type: 'progress';
   phase: string;
   percent: number;
@@ -47,20 +69,42 @@ export interface CompleteMessage {
   result: AnalyzeResultIpc;
 }
 
+/** Nonterminal: the graph process still owns its native allocations. */
+export interface GraphPreparedMessage {
+  type: 'graph-prepared';
+  handoff: PreparedAnalysisHandoff;
+  result: AnalyzeResultIpc;
+}
+
+/** Wait for the serving parent to refresh readers before making paid requests. */
+export interface GraphReadyMessage {
+  type: 'graph-ready';
+}
+
 export interface ErrorMessage {
   type: 'error';
   message: string;
   /**
    * Machine-readable failure code for a parent that wants to branch instead of
    * only surfacing the string. `index-lock-timeout` (#2658 review M2) means
-   * another analyze held the single-writer lock past the wait ceiling — a
-   * transient, retryable condition, not a broken build. Absent for a generic
-   * failure.
+   * acquisition waited past a wait ceiling. Ordinary lock contention is
+   * transient (`retryable: true`). An orphan acquisition/reclaim guard
+   * (`IndexLockTimeoutError.guardPath` set) is not — retries re-hit the 30s
+   * cap and need quiesced recovery (RUNBOOK.md), so `retryable` is false.
+   * Absent for a generic failure.
    */
   code?: 'index-lock-timeout';
-  /** True when the failure is expected to clear on retry (e.g. lock contention). */
+  /**
+   * True when the failure is expected to clear on retry (e.g. lock contention).
+   * False when `code` is `index-lock-timeout` because of guard contention.
+   */
   retryable?: boolean;
 }
 
 /** Child → parent IPC messages. Shared with the parent-side launcher. */
-export type WorkerMessage = ProgressMessage | CompleteMessage | ErrorMessage;
+export type WorkerMessage =
+  | ProgressMessage
+  | GraphPreparedMessage
+  | GraphReadyMessage
+  | CompleteMessage
+  | ErrorMessage;

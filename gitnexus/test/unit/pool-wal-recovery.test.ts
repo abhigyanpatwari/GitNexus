@@ -16,6 +16,10 @@ vi.mock('fs/promises', () => ({
     stat: vi.fn().mockResolvedValue({}),
     unlink: vi.fn().mockResolvedValue(undefined),
     rename: vi.fn().mockResolvedValue(undefined),
+    readFile: vi.fn(async () => {
+      const err = Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      throw err;
+    }),
   },
 }));
 
@@ -34,7 +38,8 @@ vi.mock('../../src/core/lbug/lbug-adapter.js', () => ({
   loadVectorExtension: vi.fn().mockResolvedValue(true),
 }));
 
-vi.mock('../../src/core/lbug/lbug-config.js', () => ({
+vi.mock('../../src/core/lbug/lbug-config.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/core/lbug/lbug-config.js')>()),
   createLbugDatabase: vi.fn(),
   toNativeSafePath: vi.fn((p: string) => p),
   LBUG_MAX_DB_SIZE: 1024,
@@ -44,6 +49,10 @@ vi.mock('../../src/core/lbug/lbug-config.js', () => ({
     const msg = err instanceof Error ? err.message : String(err ?? '');
     return /corrupt(ed)?\s+wal|invalid\s+wal\s+record/i.test(msg);
   }),
+  isStorageVersionMismatchError: vi.fn(() => false),
+  throwIfStorageVersionMismatch: vi.fn(),
+  sleep: vi.fn(async () => {}),
+  STORAGE_VERSION_MISMATCH_SUGGESTION: '',
 }));
 
 vi.mock('../../src/mcp/stdio-capture.js', () => ({
@@ -53,16 +62,16 @@ vi.mock('../../src/mcp/stdio-capture.js', () => ({
   getActiveStdoutWrite: vi.fn(() => vi.fn()),
 }));
 
+import { readFileSync } from 'node:fs';
 import fs from 'fs/promises';
 import { createLbugDatabase } from '../../src/core/lbug/lbug-config.js';
 
 const { closeLbug } = await import('../../src/core/lbug/pool-adapter.js');
 
 const mockInit = vi.fn().mockResolvedValue(undefined);
-const mockClose = vi.fn().mockResolvedValue(undefined);
 
 function makeMockDb() {
-  return { init: mockInit, close: mockClose, _isClosed: false } as any;
+  return { init: mockInit, close: vi.fn().mockResolvedValue(undefined), _isClosed: false } as any;
 }
 
 // Path-aware default sidecar state for the pool tests: `.shadow` absent,
@@ -88,15 +97,17 @@ describe('WAL corruption recovery in doInitLbug (#1402)', () => {
     (createLbugDatabase as any).mockReset();
     (fs.stat as any).mockReset();
     (fs.rename as any).mockReset();
+    (fs.readFile as any).mockReset();
+    (fs.readFile as any).mockImplementation(async () => {
+      throw ENOENT_STAT;
+    });
     mockInit.mockReset();
-    mockClose.mockReset();
     connectionQueryMock.mockReset();
     connectionQueryMock.mockResolvedValue({
       getAll: vi.fn().mockResolvedValue([]),
       close: vi.fn(),
     });
     mockInit.mockResolvedValue(undefined);
-    mockClose.mockResolvedValue(undefined);
     (fs.stat as any).mockImplementation(async (p: string) => statTinyOrphanWal(p));
     (fs.rename as any).mockResolvedValue(undefined);
   });
@@ -184,6 +195,33 @@ describe('WAL corruption recovery in doInitLbug (#1402)', () => {
     expect(writableDb.close).toHaveBeenCalled();
     expect(fs.rename).not.toHaveBeenCalled();
   });
+
+  it.each([
+    ['Error', new Error('Buffer pool is full')],
+    ['plain object', { message: 'Buffer pool is full' }],
+  ])(
+    'reports writable CHECKPOINT exhaustion as a writer failure (%s)',
+    async (_label, engineError) => {
+      const { initLbug } = await import('../../src/core/lbug/pool-adapter.js');
+      const writableDb = makeMockDb();
+      connectionQueryMock
+        .mockRejectedValueOnce(new Error("Couldn't replay shadow pages under read-only mode"))
+        .mockResolvedValueOnce({ getAll: vi.fn().mockResolvedValue([]), close: vi.fn() })
+        .mockRejectedValueOnce(engineError);
+      vi.mocked(createLbugDatabase)
+        .mockReturnValueOnce(makeMockDb())
+        .mockReturnValueOnce(writableDb);
+
+      const failure = initLbug('test-writer-pool-full', '/tmp/test-writer-pool-full/lbug');
+      await expect(failure).rejects.toMatchObject({
+        message: expect.stringMatching(/writer buffer pool.*Buffer pool is full/),
+        cause: engineError,
+      });
+      expect(connectionQueryMock).toHaveBeenLastCalledWith('CHECKPOINT');
+      expect(writableDb.close).toHaveBeenCalled();
+      expect(createLbugDatabase).toHaveBeenCalledTimes(2);
+    },
+  );
 
   it('quarantines WAL and reopens read-only when the Ladybug shadow sidecar is missing', async () => {
     const { initLbug } = await import('../../src/core/lbug/pool-adapter.js');
@@ -321,15 +359,17 @@ describe('Pool-adapter missing-shadow quarantine: TOCTOU + permission classifica
     (createLbugDatabase as any).mockReset();
     (fs.stat as any).mockReset();
     (fs.rename as any).mockReset();
+    (fs.readFile as any).mockReset();
+    (fs.readFile as any).mockImplementation(async () => {
+      throw ENOENT_STAT;
+    });
     mockInit.mockReset();
-    mockClose.mockReset();
     connectionQueryMock.mockReset();
     connectionQueryMock.mockResolvedValue({
       getAll: vi.fn().mockResolvedValue([]),
       close: vi.fn(),
     });
     mockInit.mockResolvedValue(undefined);
-    mockClose.mockResolvedValue(undefined);
     (fs.stat as any).mockImplementation(async (p: string) => statTinyOrphanWal(p));
     (fs.rename as any).mockResolvedValue(undefined);
   });
@@ -507,5 +547,44 @@ describe('Pool-adapter missing-shadow quarantine: TOCTOU + permission classifica
 
     await expect(initLbug('test-repo-pool-large-wal', dbPath)).rejects.toThrow(/Rebuild the index/);
     expect(fs.rename).not.toHaveBeenCalled();
+  });
+
+  it('refuses a large orphan WAL with FTS crash evidence before the native open', async () => {
+    const { initLbug } = await import('../../src/core/lbug/pool-adapter.js');
+    const { FtsReaderUnrepairableError } = await import('../../src/core/lbug/sidecar-recovery.js');
+    const dbPath = '/tmp/test-pool-fts-reader-refuse/lbug';
+
+    (fs.stat as any).mockImplementation(async (p: string) => {
+      if (p.endsWith('.shadow')) throw ENOENT_STAT;
+      if (p.endsWith('.wal')) return { size: 8192 };
+      return { size: 0 };
+    });
+    (fs.readFile as any).mockResolvedValue(
+      JSON.stringify({
+        incrementalInProgress: {
+          startedAt: 1,
+          toWriteCount: 0,
+          phase: 'fts',
+          writePlan: 'in-place',
+          checkpointSucceeded: true,
+        },
+      }),
+    );
+
+    await expect(initLbug('test-repo-pool-fts-reader-refuse', dbPath)).rejects.toBeInstanceOf(
+      FtsReaderUnrepairableError,
+    );
+    expect(createLbugDatabase).not.toHaveBeenCalled();
+    expect(fs.rename).not.toHaveBeenCalled();
+    expect(fs.unlink).not.toHaveBeenCalled();
+  });
+
+  it('never threads FTS crash evidence into the pool reader path', () => {
+    const src = readFileSync(
+      new URL('../../src/core/lbug/pool-adapter.ts', import.meta.url),
+      'utf8',
+    );
+    expect(src).toMatch(/Never pass crash evidence/);
+    expect(src).not.toMatch(/fts-inplace-checkpointed/);
   });
 });

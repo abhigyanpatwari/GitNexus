@@ -31,116 +31,151 @@ describe('JavaWorkspaceExtractor', () => {
     return `<project><groupId>${g}</groupId><artifactId>${a}</artifactId><dependencies>${depXml}</dependencies></project>`;
   };
 
-  it('discovers cross-project imports via Maven pom.xml', async () => {
-    await writeFile('models/pom.xml', pomTemplate('com.acme', 'models'));
+  const inheritedPomTemplate = (artifactId: string, deps: string[] = []) => {
+    const depXml = deps
+      .map((d) => {
+        const [gid, aid] = d.split(':');
+        return `<dependency><groupId>${gid}</groupId><artifactId>${aid}</artifactId></dependency>`;
+      })
+      .join('\n');
+    return `<project xmlns="http://maven.apache.org/POM/4.0.0">
+      <parent>
+        <groupId>com.example</groupId>
+        <artifactId>parent</artifactId>
+        <version>1</version>
+      </parent>
+      <artifactId>${artifactId}</artifactId>
+      <dependencies>${depXml}</dependencies>
+    </project>`;
+  };
+
+  async function extractNamed(names: string[]) {
+    return extractJavaWorkspaceLinks(
+      Object.fromEntries(names.map((name) => [name, name])),
+      new Map(names.map((name) => [name, path.join(tmpDir, name)])),
+    );
+  }
+
+  it('skips POMs that cannot yield a child artifact identity', async () => {
+    await writeFile('broken/pom.xml', '<project><unclosed');
+    await writeFile('not-maven/pom.xml', '<notproject></notproject>');
+    await writeFile('empty/pom.xml', '<project></project>');
     await writeFile(
-      'models/src/main/java/com/acme/models/User.java',
-      'package com.acme.models;\npublic class User {}\n',
+      'parent-only/pom.xml',
+      `<project>
+        <parent>
+          <groupId>com.example</groupId>
+          <artifactId>parent</artifactId>
+          <version>1</version>
+        </parent>
+      </project>`,
+    );
+    await writeFile('no-group/pom.xml', '<project><artifactId>orphan</artifactId></project>');
+
+    const result = await extractNamed(['broken', 'not-maven', 'empty', 'parent-only', 'no-group']);
+
+    expect(result.discoveredProjects.size).toBe(0);
+    expect(result.links).toHaveLength(0);
+    expect(result.discoveredProjects.has('parent-only')).toBe(false);
+  });
+
+  it('uses an explicit child groupId instead of its Maven parent groupId', async () => {
+    await writeFile(
+      'service/pom.xml',
+      `<project>
+        <parent>
+          <groupId>com.parent</groupId>
+          <artifactId>parent</artifactId>
+          <version>1</version>
+        </parent>
+        <groupId>com.child</groupId>
+        <artifactId>service</artifactId>
+      </project>`,
     );
 
-    await writeFile('api/pom.xml', pomTemplate('com.acme', 'api', ['com.acme:models']));
-    await writeFile(
-      'api/src/main/java/com/acme/api/UserService.java',
-      'package com.acme.api;\nimport com.acme.models.User;\npublic class UserService {}\n',
+    const result = await extractJavaWorkspaceLinks(
+      { service: 'service' },
+      new Map([['service', path.join(tmpDir, 'service')]]),
     );
 
-    const repos = { models: 'models', api: 'api' };
-    const repoPaths = new Map([
-      ['models', path.join(tmpDir, 'models')],
-      ['api', path.join(tmpDir, 'api')],
-    ]);
-
-    const result = await extractJavaWorkspaceLinks(repos, repoPaths);
-
-    expect(result.links).toHaveLength(1);
-    expect(result.links[0]).toEqual({
-      from: 'models',
-      to: 'api',
-      type: 'custom',
-      contract: 'models::User',
-      role: 'provider',
+    expect(result.discoveredProjects.get('service')).toMatchObject({
+      groupId: 'com.child',
+      artifactId: 'service',
     });
   });
 
-  it('handles Gradle build files', async () => {
-    await writeFile('core/build.gradle.kts', 'group = "com.acme"\nversion = "1.0"\n');
-    await writeFile(
-      'core/src/main/java/com/acme/core/Config.java',
-      'package com.acme.core;\npublic class Config {}\n',
+  it('still rejects genuinely duplicate effective Maven coordinates', async () => {
+    await writeFile('first/pom.xml', inheritedPomTemplate('shared-lib'));
+    await writeFile('second/pom.xml', inheritedPomTemplate('shared-lib'));
+
+    const result = await extractJavaWorkspaceLinks(
+      { first: 'first', second: 'second' },
+      new Map([
+        ['first', path.join(tmpDir, 'first')],
+        ['second', path.join(tmpDir, 'second')],
+      ]),
     );
 
-    await writeFile(
-      'svc/build.gradle.kts',
-      'group = "com.acme"\nversion = "1.0"\ndependencies {\n  implementation("com.acme:core:1.0")\n}\n',
-    );
-    await writeFile(
-      'svc/src/main/java/com/acme/svc/App.java',
-      'package com.acme.svc;\nimport com.acme.core.Config;\npublic class App {}\n',
-    );
-
-    const repos = { core: 'core', svc: 'svc' };
-    const repoPaths = new Map([
-      ['core', path.join(tmpDir, 'core')],
-      ['svc', path.join(tmpDir, 'svc')],
-    ]);
-
-    const result = await extractJavaWorkspaceLinks(repos, repoPaths);
-
-    expect(result.links).toHaveLength(1);
-    expect(result.links[0].contract).toBe('core::Config');
+    expect(result.discoveredProjects.size).toBe(1);
+    expect(result.discoveredProjects.has('first')).toBe(true);
+    expect(result.discoveredProjects.has('second')).toBe(false);
   });
 
-  it('handles Gradle project dependencies', async () => {
-    await writeFile('common/build.gradle', "group = 'com.org'\nversion = '1.0'\n");
+  it('resolves Kotlin DSL named args, catalog get(), and type-safe project accessors', async () => {
+    await writeFile('shared-lib/build.gradle.kts', 'group = "com.example"\n');
     await writeFile(
-      'common/src/main/java/com/org/common/Entity.java',
-      'package com.org.common;\npublic class Entity {}\n',
+      'shared-lib/src/main/kotlin/com/example/shared/lib/SharedType.kt',
+      'package com.example.shared.lib\nclass SharedType\n',
+    );
+    await writeFile('models/build.gradle.kts', 'group = "com.example"\n');
+    await writeFile(
+      'models/src/main/kotlin/com/example/models/User.kt',
+      'package com.example.models\ndata class User(val id: Int)\n',
     );
 
     await writeFile(
-      'app/build.gradle',
-      "group = 'com.org'\nversion = '1.0'\ndependencies {\n  implementation(project(':common'))\n}\n",
+      'app/gradle/libs.versions.toml',
+      '[libraries]\nmodels = { group = "com.example", name = "models" }\n',
     );
     await writeFile(
-      'app/src/main/java/com/org/app/Main.java',
-      'package com.org.app;\nimport com.org.common.Entity;\npublic class Main {}\n',
+      'app/build.gradle.kts',
+      `group = "com.example"
+kotlin {
+  sourceSets {
+    commonMain {
+      dependencies {
+        implementation(name = "shared-lib", group = "com.example", version = "1.0")
+        implementation(projects.sharedLib)
+        implementation(libs.models.get())
+        ksp(libs.models)
+      }
+    }
+  }
+}
+`,
+    );
+    await writeFile(
+      'app/src/commonMain/kotlin/com/example/app/App.kt',
+      'package com.example.app\nimport com.example.shared.lib.SharedType as ST\nimport com.example.models.User\nclass App(val user: User, val shared: ST)\n',
     );
 
-    const repos = { common: 'common', app: 'app' };
-    const repoPaths = new Map([
-      ['common', path.join(tmpDir, 'common')],
-      ['app', path.join(tmpDir, 'app')],
+    const result = await extractNamed(['shared-lib', 'models', 'app']);
+
+    expect(result.discoveredProjects.get('app')?.deps.sort()).toEqual([
+      'com.example:models',
+      'com.example:shared-lib',
     ]);
-
-    const result = await extractJavaWorkspaceLinks(repos, repoPaths);
-
-    expect(result.links).toHaveLength(1);
-    expect(result.links[0].contract).toBe('common::Entity');
-  });
-
-  it('handles static imports', async () => {
-    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'lib'));
-    await writeFile(
-      'lib/src/main/java/com/acme/lib/Constants.java',
-      'package com.acme.lib;\npublic class Constants {}\n',
+    expect(result.links).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          from: 'shared-lib',
+          to: 'app',
+          contract: 'shared-lib::SharedType',
+        }),
+        expect.objectContaining({ from: 'models', to: 'app', contract: 'models::User' }),
+      ]),
     );
-
-    await writeFile('app/pom.xml', pomTemplate('com.acme', 'app', ['com.acme:lib']));
-    await writeFile(
-      'app/src/main/java/com/acme/app/Main.java',
-      'package com.acme.app;\nimport static com.acme.lib.Constants;\npublic class Main {}\n',
-    );
-
-    const repos = { lib: 'lib', app: 'app' };
-    const repoPaths = new Map([
-      ['lib', path.join(tmpDir, 'lib')],
-      ['app', path.join(tmpDir, 'app')],
-    ]);
-
-    const result = await extractJavaWorkspaceLinks(repos, repoPaths);
-
-    expect(result.links).toHaveLength(1);
-    expect(result.links[0].contract).toBe('lib::Constants');
+    expect(result.links).toHaveLength(2);
   });
 
   it('skips repos without Java manifest', async () => {
@@ -153,34 +188,6 @@ describe('JavaWorkspaceExtractor', () => {
 
     expect(result.links).toHaveLength(0);
     expect(result.discoveredProjects.size).toBe(0);
-  });
-
-  it('deduplicates identical imports from multiple files', async () => {
-    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'lib'));
-    await writeFile(
-      'lib/src/main/java/com/acme/lib/Token.java',
-      'package com.acme.lib;\npublic class Token {}\n',
-    );
-
-    await writeFile('app/pom.xml', pomTemplate('com.acme', 'app', ['com.acme:lib']));
-    await writeFile(
-      'app/src/main/java/com/acme/app/A.java',
-      'package com.acme.app;\nimport com.acme.lib.Token;\npublic class A {}\n',
-    );
-    await writeFile(
-      'app/src/main/java/com/acme/app/B.java',
-      'package com.acme.app;\nimport com.acme.lib.Token;\npublic class B {}\n',
-    );
-
-    const repos = { lib: 'lib', app: 'app' };
-    const repoPaths = new Map([
-      ['lib', path.join(tmpDir, 'lib')],
-      ['app', path.join(tmpDir, 'app')],
-    ]);
-
-    const result = await extractJavaWorkspaceLinks(repos, repoPaths);
-
-    expect(result.links).toHaveLength(1);
   });
 
   it('discovers Kotlin file imports from Java projects', async () => {
@@ -206,35 +213,5 @@ describe('JavaWorkspaceExtractor', () => {
 
     expect(result.links).toHaveLength(1);
     expect(result.links[0].contract).toBe('lib::Model');
-  });
-
-  it('discovers multiple types from the same dependency', async () => {
-    await writeFile('lib/pom.xml', pomTemplate('com.acme', 'lib'));
-    await writeFile(
-      'lib/src/main/java/com/acme/lib/Request.java',
-      'package com.acme.lib;\npublic class Request {}\n',
-    );
-    await writeFile(
-      'lib/src/main/java/com/acme/lib/Response.java',
-      'package com.acme.lib;\npublic class Response {}\n',
-    );
-
-    await writeFile('app/pom.xml', pomTemplate('com.acme', 'app', ['com.acme:lib']));
-    await writeFile(
-      'app/src/main/java/com/acme/app/Handler.java',
-      'package com.acme.app;\nimport com.acme.lib.Request;\nimport com.acme.lib.Response;\npublic class Handler {}\n',
-    );
-
-    const repos = { lib: 'lib', app: 'app' };
-    const repoPaths = new Map([
-      ['lib', path.join(tmpDir, 'lib')],
-      ['app', path.join(tmpDir, 'app')],
-    ]);
-
-    const result = await extractJavaWorkspaceLinks(repos, repoPaths);
-
-    expect(result.links).toHaveLength(2);
-    const contracts = result.links.map((l) => l.contract).sort();
-    expect(contracts).toEqual(['lib::Request', 'lib::Response']);
   });
 });

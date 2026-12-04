@@ -1,11 +1,15 @@
 import { checkpointKind } from './embedding-checkpoint.js';
 import type { RepoMeta } from '../storage/repo-manager.js';
+import { scopeExtractionFailureTotal } from './ingestion/scope-resolution/scope-extraction-failures.js';
 
 export const INDEX_INCOMPLETE_REASONS = [
   'incremental-in-progress',
   'embedding-checkpoint-pending',
   'embedding-count-unverified',
+  'embedding-job-pending',
   'graph-write-collapsed',
+  'scope-extraction-unverified',
+  'scope-extraction-failed',
 ] as const;
 
 export type IndexIncompleteReason = (typeof INDEX_INCOMPLETE_REASONS)[number];
@@ -130,7 +134,15 @@ export function detectGraphWriteCollapse(
 /** Stable machine-readable reasons an index cannot be certified complete. */
 export function getIndexIncompleteReasons(
   meta:
-    | Pick<RepoMeta, 'incrementalInProgress' | 'embeddingCheckpoint' | 'graphWriteCollapsed'>
+    | Pick<
+        RepoMeta,
+        | 'incrementalInProgress'
+        | 'embeddingCheckpoint'
+        | 'embeddingJob'
+        | 'graphWriteCollapsed'
+        | 'scopeExtractionFailures'
+        | 'scopeExtractionReceipt'
+      >
     | null
     | undefined,
 ): IndexIncompleteReason[] {
@@ -142,6 +154,13 @@ export function getIndexIncompleteReasons(
   // answers from a graph missing most of its edges, which is indistinguishable
   // from a codebase that genuinely has no such relationships.
   if (meta?.graphWriteCollapsed) reasons.push('graph-write-collapsed');
+  if (meta?.scopeExtractionReceipt !== 1) {
+    reasons.push('scope-extraction-unverified');
+  } else {
+    const total = scopeExtractionFailureTotal(meta.scopeExtractionFailures);
+    if (total === undefined) reasons.push('scope-extraction-unverified');
+    else if (total > 0) reasons.push('scope-extraction-failed');
+  }
   if (meta?.embeddingCheckpoint) {
     // The three checkpoint kinds are not one operator-facing state. GUARDRAILS
     // and the runbook document `embedding-checkpoint-pending` as "N node(s)
@@ -155,5 +174,18 @@ export function getIndexIncompleteReasons(
         : 'embedding-checkpoint-pending',
     );
   }
+  if (meta?.embeddingJob) reasons.push('embedding-job-pending');
   return reasons;
+}
+
+/** Embedding debt does not invalidate a published graph or require parsing. */
+export function getGraphIncompleteReasons(
+  meta: Parameters<typeof getIndexIncompleteReasons>[0],
+): IndexIncompleteReason[] {
+  return getIndexIncompleteReasons(meta).filter(
+    (reason) =>
+      reason !== 'embedding-checkpoint-pending' &&
+      reason !== 'embedding-count-unverified' &&
+      reason !== 'embedding-job-pending',
+  );
 }

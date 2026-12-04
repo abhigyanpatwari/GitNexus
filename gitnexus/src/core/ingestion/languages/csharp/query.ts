@@ -32,7 +32,8 @@
  */
 
 import Parser from 'tree-sitter';
-import CSharp from 'tree-sitter-c-sharp';
+import { SupportedLanguages } from 'gitnexus-shared';
+import { getLanguageGrammar } from '../../../tree-sitter/parser-loader.js';
 
 const CSHARP_SCOPE_QUERY = `
 ;; Scopes
@@ -132,11 +133,12 @@ const CSHARP_SCOPE_QUERY = `
 (indexer_declaration) @declaration.property
 
 ;; Fields — \`int x;\` at class scope. variable_declarator inside
-;; field_declaration carries the name.
+;; field_declaration carries the name. Fields are addressable members, like
+;; properties; local variables remain lexical bindings below.
 (field_declaration
   (variable_declaration
     (variable_declarator
-      name: (identifier) @declaration.name))) @declaration.variable
+      name: (identifier) @declaration.name))) @declaration.property
 
 ;; Local variables — \`int x = 1;\` inside a method body
 (local_declaration_statement
@@ -163,6 +165,53 @@ const CSHARP_SCOPE_QUERY = `
 (parameter
   type: (nullable_type) @type-binding.type
   name: (identifier) @type-binding.name) @type-binding.parameter
+
+(parameter
+  type: (predefined_type) @type-binding.type
+  name: (identifier) @type-binding.name) @type-binding.parameter
+
+;; Array parameters — \`void F(User[] repos)\`. The binding keeps the \`[]\`
+;; spelling and only serves index steps: \`elementTypeOf\` peels \`User[]\` to
+;; \`User\` so \`repos[0].Save()\` resolves (#4098), and a direct call on the
+;; array (\`repos.Save()\`) finds no \`User[]\` type. Two restrictions:
+;;
+;; - the element is an identifier or a predefined type. A generic element
+;;   (\`Box<User>[]\`, \`Cell<User>[,]\`) is not bound, because later spelling
+;;   reductions read the type argument or the generic owner as the receiver;
+;; - the owner is one of the scoped declarations above. Delegate, indexer,
+;;   anonymous-method and lambda parameters have no scope, so their binding
+;;   would land in the enclosing namespace and leak to same-named receivers.
+;;
+;; Not covered: \`params\` (a different node shape), qualified and nullable
+;; elements, primary-constructor parameters. Jagged and rank arrays bind but
+;; the peel does not recognize them, so they stay unresolved.
+[
+  (method_declaration
+    parameters: (parameter_list
+      (parameter
+        type: (array_type type: [(identifier) (predefined_type)]) @type-binding.type
+        name: (identifier) @type-binding.name) @type-binding.parameter))
+  (constructor_declaration
+    parameters: (parameter_list
+      (parameter
+        type: (array_type type: [(identifier) (predefined_type)]) @type-binding.type
+        name: (identifier) @type-binding.name) @type-binding.parameter))
+  (local_function_statement
+    parameters: (parameter_list
+      (parameter
+        type: (array_type type: [(identifier) (predefined_type)]) @type-binding.type
+        name: (identifier) @type-binding.name) @type-binding.parameter))
+  (operator_declaration
+    parameters: (parameter_list
+      (parameter
+        type: (array_type type: [(identifier) (predefined_type)]) @type-binding.type
+        name: (identifier) @type-binding.name) @type-binding.parameter))
+  (conversion_operator_declaration
+    parameters: (parameter_list
+      (parameter
+        type: (array_type type: [(identifier) (predefined_type)]) @type-binding.type
+        name: (identifier) @type-binding.name) @type-binding.parameter))
+]
 
 ;; Type bindings — local variable annotations: \`User u = new User();\`
 ;; Typed local with identifier type + \`new X()\` initializer — shape
@@ -312,6 +361,14 @@ const CSHARP_SCOPE_QUERY = `
     type: (qualified_name) @type-binding.type
     (variable_declarator
       name: (identifier) @type-binding.name))) @type-binding.annotation
+
+;; \`private User? _user;\` — same nullable_type shape that parameters and
+;; properties already bind. Preserve this field's written type ownership.
+(field_declaration
+  (variable_declaration
+    type: (nullable_type) @type-binding.type
+    (variable_declarator
+      name: (identifier) @type-binding.name))) @type-binding.annotation @type-binding.nullable-field
 
 ;; Type bindings — property declaration: \`public User Owner { get; set; }\`.
 (property_declaration
@@ -545,15 +602,18 @@ let _query: Parser.Query | null = null;
 
 export function getCsharpParser(): Parser {
   if (_parser === null) {
-    _parser = new Parser();
-    _parser.setLanguage(CSharp as Parameters<Parser['setLanguage']>[0]);
+    const parser = new Parser();
+    // The upstream ESM wrapper uses top-level await. Keep the provider on the
+    // same synchronous native loader as workers and the compiled CLI.
+    parser.setLanguage(getLanguageGrammar(SupportedLanguages.CSharp));
+    _parser = parser;
   }
   return _parser;
 }
 
 export function getCsharpScopeQuery(): Parser.Query {
   if (_query === null) {
-    _query = new Parser.Query(CSharp as Parameters<Parser['setLanguage']>[0], CSHARP_SCOPE_QUERY);
+    _query = new Parser.Query(getLanguageGrammar(SupportedLanguages.CSharp), CSHARP_SCOPE_QUERY);
   }
   return _query;
 }

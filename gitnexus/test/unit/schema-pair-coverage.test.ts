@@ -13,7 +13,7 @@ import { CALL_TARGET_TYPES } from '../../src/core/ingestion/model/symbol-table.j
 /**
  * `RELATION_SCHEMA` is generated from two cross products plus one hand-written
  * block. This file guards the generated half; a pair drawn from either rule and
- * absent from the DDL does not degrade — `assertDeclaredPair` throws and
+ * absent from the DDL does not degrade — `checkDeclaredPair` fails the run and
  * `analyze` dies mid-phase on whichever codebase first produces it. Failing
  * here means fixing the rule, not the assertion.
  *
@@ -56,13 +56,15 @@ const scopeBridgePairs = (): readonly string[] => {
  * Pin of `NON_DEFINITION_LABELS` — the node tables schema.ts refuses as an
  * attachment anchor. `Route` / `Tool` are here despite sourcing `ENTRY_POINT_OF`
  * to a `Process`: that emitter names both labels as literals, so those two pairs
- * are hand-declared rather than generated.
+ * are hand-declared rather than generated. `Destination` is here for the same
+ * reason — it sources only `Destination→Property`, hand-declared alongside them.
  */
 const NON_DEFINITION_LABELS: readonly NodeTableName[] = [
   'Community',
   'Process',
   'Route',
   'Tool',
+  'Destination',
   'Folder',
   'BasicBlock',
 ];
@@ -82,6 +84,7 @@ const ATTACHMENT_TARGET_LABELS: readonly NodeTableName[] = [
   'Process',
   'Route',
   'Tool',
+  'Destination',
   'File',
   'Record',
 ];

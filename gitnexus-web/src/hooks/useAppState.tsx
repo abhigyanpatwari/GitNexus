@@ -30,22 +30,27 @@ import {
   connectToServer,
   runQuery as backendRunQuery,
   search as backendSearch,
+  searchWithMetadata as backendSearchWithMetadata,
   grep as backendGrep,
   readFile as backendReadFile,
   startEmbeddings as backendStartEmbeddings,
   streamEmbeddingProgress,
   probeBackendStatus,
+  probeQueryService,
   // Aliased: switchRepo declares a local `let repoIdentity` that would shadow
   // a plain named import of this helper.
   repoIdentity as repoIdentityOf,
   type BackendRepo,
   type ConnectResult,
+  type GrepOptions,
   type JobProgress,
+  type SearchOptions,
 } from '../services/backend-client';
-import { ERROR_RESET_DELAY_MS } from '../config/ui-constants';
+import { ERROR_RESET_DELAY_MS, QUERY_READINESS_RETRY_DELAYS_MS } from '../config/ui-constants';
 import i18n from '../i18n';
-import { normalizePath } from '../lib/path-resolution';
+import { normalizePath, resolveUniqueIndexedPath } from '../lib/path-resolution';
 import { FILE_REF_REGEX, NODE_REF_REGEX } from '../lib/grounding-patterns';
+import { debugLog } from '../lib/debug';
 import { GraphStateProvider, useGraphState, type GraphMode } from './app-state/graph';
 
 export const AUTO_START_EMBEDDINGS_STORAGE_KEY = 'gitnexus.autoStartEmbeddings';
@@ -67,6 +72,12 @@ const displayNameForIdentity = (repos: BackendRepo[], identity: string): string 
 export type ViewMode = 'onboarding' | 'loading' | 'exploring';
 export type RightPanelTab = 'code' | 'chat';
 export type EmbeddingStatus = 'idle' | 'loading' | 'embedding' | 'indexing' | 'ready' | 'error';
+
+/**
+ * POST /api/embed 409 "Another job is already active for this repository"
+ * is the shared analyze/embed lock, not proof this repo is embedding.
+ */
+export const embeddingStatusForStartFailure = (_error: unknown): EmbeddingStatus => 'error';
 
 export interface QueryResult {
   rows: Record<string, any>[];
@@ -189,6 +200,9 @@ interface AppState {
   // Worker API (shared across app)
   runQuery: (cypher: string) => Promise<any[]>;
   isDatabaseReady: () => Promise<boolean>;
+  queryReadiness: 'checking' | 'ready' | 'unavailable';
+  serverDisconnected: boolean;
+  setQueryServerConnected: (connected: boolean) => void;
 
   // Embedding state
   embeddingStatus: EmbeddingStatus;
@@ -230,6 +244,8 @@ interface AppState {
   isCodePanelOpen: boolean;
   setCodePanelOpen: (open: boolean) => void;
   addCodeReference: (ref: Omit<CodeReference, 'id'>) => void;
+  /** Resolve a (possibly partial) file path cited by the agent to a real graph file path. */
+  resolveFilePath: (requestedPath: string) => string | null;
   removeCodeReference: (id: string) => void;
   clearAICodeReferences: () => void;
   clearCodeReferences: () => void;
@@ -417,16 +433,8 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
   }, [graph]);
 
   const resolveFilePath = useCallback(
-    (requestedPath: string): string | null => {
-      const normalized = normalizePath(requestedPath);
-      // Exact match
-      if (filePathIndex.has(normalized)) return filePathIndex.get(normalized)!;
-      // Suffix match (partial paths like "src/utils.ts")
-      for (const [key, value] of filePathIndex) {
-        if (key.endsWith(normalized)) return value;
-      }
-      return null;
-    },
+    (requestedPath: string): string | null =>
+      resolveUniqueIndexedPath(filePathIndex, requestedPath),
     [filePathIndex],
   );
 
@@ -515,9 +523,62 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     return backendRunQuery(cypher, repoRef.current);
   }, []);
 
-  const isDatabaseReady = useCallback(async (): Promise<boolean> => {
-    return (await probeBackendStatus()) === 'ok';
+  const [queryReadiness, setQueryReadiness] = useState<AppState['queryReadiness']>('checking');
+  const [serverDisconnected, setServerDisconnected] = useState(false);
+  const serverDisconnectedRef = useRef(false);
+  const queryProbeId = useRef(0);
+  const queryRetryTimer = useRef<ReturnType<typeof setTimeout> | null>(null);
+  const cancelQueryRetry = useCallback(() => {
+    if (queryRetryTimer.current === null) return;
+    clearTimeout(queryRetryTimer.current);
+    queryRetryTimer.current = null;
   }, []);
+
+  const invalidateQueryProbe = useCallback(() => {
+    ++queryProbeId.current;
+    cancelQueryRetry();
+  }, [cancelQueryRetry]);
+
+  const isDatabaseReady = useCallback((): Promise<boolean> => {
+    const probe = async (attempt: number): Promise<boolean> => {
+      cancelQueryRetry();
+      if (serverDisconnectedRef.current) return false;
+      const probeId = ++queryProbeId.current;
+      if (attempt === 0) setQueryReadiness('checking');
+      const ready =
+        (await probeBackendStatus()) === 'ok' && (await probeQueryService(repoRef.current));
+      if (probeId !== queryProbeId.current) return false;
+      setQueryReadiness(ready ? 'ready' : 'unavailable');
+      if (!ready && attempt < QUERY_READINESS_RETRY_DELAYS_MS.length) {
+        queryRetryTimer.current = setTimeout(() => {
+          queryRetryTimer.current = null;
+          void probe(attempt + 1);
+        }, QUERY_READINESS_RETRY_DELAYS_MS[attempt]);
+      }
+      return ready;
+    };
+    return probe(0);
+  }, [cancelQueryRetry]);
+
+  const setQueryServerConnected = useCallback(
+    (connected: boolean) => {
+      serverDisconnectedRef.current = !connected;
+      setServerDisconnected(!connected);
+      if (connected) {
+        void isDatabaseReady();
+      } else {
+        invalidateQueryProbe();
+        setQueryReadiness('unavailable');
+      }
+    },
+    [invalidateQueryProbe, isDatabaseReady],
+  );
+
+  useEffect(() => {
+    if (viewMode !== 'exploring' || !graph) return;
+    void isDatabaseReady();
+    return invalidateQueryProbe;
+  }, [viewMode, graph, currentRepo, serverBaseUrl, invalidateQueryProbe, isDatabaseReady]);
 
   // Embedding methods — now trigger server-side via /api/embed
   const embedAbortRef = useRef<AbortController | null>(null);
@@ -557,13 +618,11 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
           },
         );
       });
-    } catch (error: any) {
-      if (error?.message?.includes('already in progress')) {
-        // Dedup — embeddings already running, just wait
-        setEmbeddingStatus('embedding');
-        return;
-      }
-      setEmbeddingStatus('error');
+    } catch (error: unknown) {
+      // Shared acquireRepoLock 409 is used for both analyze-held and embed-held
+      // locks. Never treat it as in-progress embedding — that hid an analyze
+      // occupant as a successful embed start.
+      setEmbeddingStatus(embeddingStatusForStartFailure(error));
       throw error;
     }
   }, []);
@@ -629,6 +688,14 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
   useEffect(() => {
     graphModeRef.current = graphMode;
   }, [graphMode]);
+  // Same trick for the display name: initializeAgent has empty deps, so a plain
+  // `projectName` read would be trapped at the initial '' for callers that pass
+  // no override (settings-saved re-init, lazy init from sendChatMessage) and
+  // the system prompt would label the codebase the literal 'project'.
+  const projectNameRef = useRef(projectName);
+  useEffect(() => {
+    projectNameRef.current = projectName;
+  }, [projectName]);
 
   const initializeAgent = useCallback(
     async (
@@ -648,7 +715,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       setAgentError(null);
 
       try {
-        const effectiveProjectName = overrideProjectName || projectName || 'project';
+        const effectiveProjectName = overrideProjectName || projectNameRef.current || 'project';
 
         // Sync repoRef so all agent backend calls target the correct repo.
         // initializeAgent can be called from App.tsx (handleServerConnect) which
@@ -670,8 +737,10 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
 
         const backend = {
           executeQuery,
-          search: (query: string, opts?: any) => backendSearch(query, { ...opts, repo }),
-          grep: (pattern: string, limit?: number) => backendGrep(pattern, repo, limit),
+          search: (query: string, opts?: SearchOptions) =>
+            backendSearchWithMetadata(query, { ...opts, repo }),
+          grep: (pattern: string, limit?: number, opts?: GrepOptions) =>
+            backendGrep(pattern, repo, limit, opts),
           readFile: (filePath: string) =>
             backendReadFile(filePath, { repo }).then((r) => r.content),
         };
@@ -679,9 +748,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
         agentRef.current = createGraphRAGAgent(config, backend, codebaseContext, chatOnly);
         setIsAgentReady(true);
         setAgentError(null);
-        if (import.meta.env.DEV) {
-          console.log('✅ Agent initialized successfully');
-        }
+        debugLog('agent', 'agent initialized successfully');
       } catch (error) {
         const message = error instanceof Error ? error.message : String(error);
         setAgentError(message);
@@ -909,10 +976,14 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
 
                   addCodeReference({
                     filePath: resolvedPath,
-                    startLine: node.properties.startLine
-                      ? node.properties.startLine - 1
-                      : undefined,
-                    endLine: node.properties.endLine ? node.properties.endLine - 1 : undefined,
+                    startLine:
+                      typeof node.properties.startLine === 'number'
+                        ? node.properties.startLine
+                        : undefined,
+                    endLine:
+                      typeof node.properties.endLine === 'number'
+                        ? node.properties.endLine
+                        : undefined,
                     nodeId: node.id,
                     label: node.label,
                     name: node.properties.name,
@@ -1124,6 +1195,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
       clearAIToolHighlights,
       graph,
       embeddingStatus,
+      llmSettings.activeProvider,
     ],
   );
 
@@ -1555,6 +1627,9 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     loadGraphAnyway,
     runQuery,
     isDatabaseReady,
+    queryReadiness,
+    serverDisconnected,
+    setQueryServerConnected,
     // Embedding state and methods
     embeddingStatus,
     embeddingProgress,
@@ -1586,6 +1661,7 @@ const AppStateProviderInner = ({ children }: { children: ReactNode }) => {
     isCodePanelOpen,
     setCodePanelOpen,
     addCodeReference,
+    resolveFilePath,
     removeCodeReference,
     clearAICodeReferences,
     clearCodeReferences,

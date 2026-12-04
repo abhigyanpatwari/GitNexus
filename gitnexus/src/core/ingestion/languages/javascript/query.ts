@@ -47,10 +47,16 @@
  */
 
 import Parser from 'tree-sitter';
+import { literalPropertyKeyQuery } from '../typescript/identifiers.js';
+import { unboundCallableQuery } from '../typescript/unbound-callables.js';
+import { propertyAssignmentQuery } from '../typescript/property-assignment-loop.js';
+import { nullTernaryQuery } from '../typescript/null-ternary-query.js';
 import JS from 'tree-sitter-javascript';
 import {
   ARRAY_METHOD_NOT_ANY_OF_PREDICATE,
   DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE,
+  JS_INITIALIZER_WRAPPERS,
+  wrappedCallableDeclarationQueries,
 } from '../../ts-js-hoc-utils.js';
 
 const JS_GRAMMAR = JS as Parameters<Parser['setLanguage']>[0];
@@ -61,6 +67,7 @@ function isJsxFile(filePath: string): boolean {
 }
 
 export const JAVASCRIPT_SCOPE_QUERY = `
+${unboundCallableQuery('declaration.function')}
 ;; Scopes — module / class-likes / function-likes
 (program) @scope.module
 
@@ -99,13 +106,28 @@ export const JAVASCRIPT_SCOPE_QUERY = `
 (class_declaration
   name: (identifier) @declaration.name) @declaration.class
 
-;; Declarations — methods (inside class bodies)
+(class
+  name: (identifier) @declaration.name) @declaration.class @class.expression
+
+(export_statement "default" @declaration.name value: (class !name) @declaration.class)
+(parenthesized_expression (class !name) @declaration.class)
+
+;; Declarations — methods (inside class bodies), including private \`#name\` ones
 (method_definition
   name: (property_identifier) @declaration.name) @declaration.method
+
+(method_definition
+  name: (private_property_identifier) @declaration.name) @declaration.method
+
+(method_definition
+  name: [(string) (number) (computed_property_name ${literalPropertyKeyQuery})] @declaration.name @literal.key) @declaration.method
 
 ;; Declarations — class fields (JS uses field_definition, not public_field_definition)
 (field_definition
   property: (property_identifier) @declaration.name) @declaration.property
+
+(field_definition
+  property: (private_property_identifier) @declaration.name) @declaration.property
 
 ;; Object-literal keys of a NAMED object (A1/A5) — the scope-resolution half of
 ;; the same rule in TYPESCRIPT/JAVASCRIPT_QUERIES. The parse query mints the
@@ -139,6 +161,12 @@ export const JAVASCRIPT_SCOPE_QUERY = `
     name: (identifier) @declaration.name
     value: (function_expression) @declaration.function))
 
+;; Generator expressions have the same callable binding and scope anchor.
+(lexical_declaration
+  (variable_declarator
+    name: (identifier) @declaration.name
+    value: (generator_function) @declaration.function))
+
 (export_statement
   declaration: (lexical_declaration
     (variable_declarator
@@ -160,6 +188,11 @@ export const JAVASCRIPT_SCOPE_QUERY = `
   (variable_declarator
     name: (identifier) @declaration.name
     value: (function_expression) @declaration.function))
+
+(variable_declaration
+  (variable_declarator
+    name: (identifier) @declaration.name
+    value: (generator_function) @declaration.function))
 
 ;; CJS property-assignment exports (#2723): \`exports.foo = function () {}\`,
 ;; \`module.exports.foo = (a) => a\`. The graph node for these comes from
@@ -240,6 +273,200 @@ export const JAVASCRIPT_SCOPE_QUERY = `
 (pair
   key: (string (string_fragment) @declaration.name)
   value: (function_expression) @declaration.function)
+
+;; HOC-wrapped pair values: create: procedure.mutation(async ({ input }) => { ... }).
+;; tRPC, Express route definitions, and similar frameworks use this pattern where
+;; an object property's value is a call_expression (like .mutation()/.query()) that
+;; wraps an arrow_function or function_expression as a callback argument.
+;; Without these patterns, tRPC procedures are invisible — the arrow registers as
+;; anonymous and all calls inside fall back to file-level attribution.
+;;
+;; AST shape:
+;;   pair
+;;     key: property_identifier "create"
+;;     value: call_expression
+;;       function: identifier | member_expression
+;;       arguments: arguments
+;;         arrow_function | function_expression
+;;
+;; Anchor discipline: same as direct pairs — on the inner arrow/function, not
+;; the outer call_expression. The arrow's range matches its @scope.function range,
+;; so pass2AttachDeclarations auto-hoists the binding to the parent scope.
+((pair
+  key: (property_identifier) @declaration.name
+  value: (call_expression
+    function: (identifier) @hoc
+    arguments: (arguments
+      (arrow_function) @declaration.function)))
+  ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE})
+
+((pair
+  key: (property_identifier) @declaration.name
+  value: (call_expression
+    function: (identifier) @hoc
+    arguments: (arguments
+      (function_expression) @declaration.function)))
+  ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE})
+
+; Member-expression variants exclude callback-taking array methods —
+; '{ visible: items.filter(item => item.active) }' is a value holding an
+; array, not a Function — same exclusion as the HOC variable rules below.
+((pair
+  key: (property_identifier) @declaration.name
+  value: (call_expression
+    function: (member_expression
+      property: (property_identifier) @callee)
+    arguments: (arguments
+      (arrow_function) @declaration.function)))
+  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
+
+((pair
+  key: (property_identifier) @declaration.name
+  value: (call_expression
+    function: (member_expression
+      property: (property_identifier) @callee)
+    arguments: (arguments
+      (function_expression) @declaration.function)))
+  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
+
+;; String-key pair variants: { 'create': procedure.mutation(async () => ...) }.
+;; Quoted object keys are identical shapes to the identifier-key pairs above —
+;; a tRPC router that quotes its keys (lint-enforced or JSON-ish style) would
+;; otherwise leave its procedures anonymous and file-level attributed.
+;; Quoted-key identifier callees ({ 'handler': wrap(() => {}) }) match these
+;; string-key rules, not the identifier-key block above; member-expression
+;; callees keep the array-method exclusion.
+((pair
+  key: (string (string_fragment) @declaration.name)
+  value: (call_expression
+    function: (identifier) @hoc
+    arguments: (arguments
+      (arrow_function) @declaration.function)))
+  ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE})
+
+((pair
+  key: (string (string_fragment) @declaration.name)
+  value: (call_expression
+    function: (identifier) @hoc
+    arguments: (arguments
+      (function_expression) @declaration.function)))
+  ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE})
+
+((pair
+  key: (string (string_fragment) @declaration.name)
+  value: (call_expression
+    function: (member_expression
+      property: (property_identifier) @callee)
+    arguments: (arguments
+      (arrow_function) @declaration.function)))
+  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
+
+((pair
+  key: (string (string_fragment) @declaration.name)
+  value: (call_expression
+    function: (member_expression
+      property: (property_identifier) @callee)
+    arguments: (arguments
+      (function_expression) @declaration.function)))
+  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
+
+;; Curried pair HOC: create: publicProcedure.mutation(withAuth(async () => {})).
+;; Existing pair-HOC rules require the arrow to be a DIRECT argument of the
+;; pair's call_expression. They miss mutation's argument being another
+;; call_expression (withAuth(...)). Object-pair only — do NOT add a
+;; variable-level nested-HOC rule (\`const X = memo(forwardRef(...))\` must
+;; stay a Variable; see typescript-hoc-wrapped.test.ts).
+((pair
+  key: (property_identifier) @declaration.name
+  value: (call_expression
+    function: (identifier) @hoc
+    arguments: (arguments
+      (call_expression
+        function: (identifier)
+        arguments: (arguments
+          (arrow_function) @declaration.function)))))
+  ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE})
+
+((pair
+  key: (property_identifier) @declaration.name
+  value: (call_expression
+    function: (identifier) @hoc
+    arguments: (arguments
+      (call_expression
+        function: (identifier)
+        arguments: (arguments
+          (function_expression) @declaration.function)))))
+  ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE})
+
+((pair
+  key: (property_identifier) @declaration.name
+  value: (call_expression
+    function: (member_expression
+      property: (property_identifier) @callee)
+    arguments: (arguments
+      (call_expression
+        function: (identifier)
+        arguments: (arguments
+          (arrow_function) @declaration.function)))))
+  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
+
+((pair
+  key: (property_identifier) @declaration.name
+  value: (call_expression
+    function: (member_expression
+      property: (property_identifier) @callee)
+    arguments: (arguments
+      (call_expression
+        function: (identifier)
+        arguments: (arguments
+          (function_expression) @declaration.function)))))
+  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
+
+((pair
+  key: (string (string_fragment) @declaration.name)
+  value: (call_expression
+    function: (identifier) @hoc
+    arguments: (arguments
+      (call_expression
+        function: (identifier)
+        arguments: (arguments
+          (arrow_function) @declaration.function)))))
+  ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE})
+
+((pair
+  key: (string (string_fragment) @declaration.name)
+  value: (call_expression
+    function: (identifier) @hoc
+    arguments: (arguments
+      (call_expression
+        function: (identifier)
+        arguments: (arguments
+          (function_expression) @declaration.function)))))
+  ${DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE})
+
+((pair
+  key: (string (string_fragment) @declaration.name)
+  value: (call_expression
+    function: (member_expression
+      property: (property_identifier) @callee)
+    arguments: (arguments
+      (call_expression
+        function: (identifier)
+        arguments: (arguments
+          (arrow_function) @declaration.function)))))
+  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
+
+((pair
+  key: (string (string_fragment) @declaration.name)
+  value: (call_expression
+    function: (member_expression
+      property: (property_identifier) @callee)
+    arguments: (arguments
+      (call_expression
+        function: (identifier)
+        arguments: (arguments
+          (function_expression) @declaration.function)))))
+  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
 
 ;; HOC-wrapped variable declarations: const X = HOC((args) => { ... }).
 ;; Covers React.forwardRef, memo, useCallback, useMemo, observer,
@@ -363,6 +590,12 @@ export const JAVASCRIPT_SCOPE_QUERY = `
       arguments: (arguments
         (function_expression) @declaration.function)))
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE})
+
+;; Parenthesized callable initializers (#323): \`const F = (fn)\` and
+;; \`const F = (forwardRef((p, r) => ...))\`. The shapes of the plain and
+;; HOC-wrapped rules above under parentheses (\`JS_INITIALIZER_WRAPPERS\`),
+;; with the same anchors.
+${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@declaration.name', fn: ' @declaration.function', definition: '' })}
 
 ;; HOC-wrapped default exports (JS parity with TS patterns in
 ;; languages/typescript/query.ts). The emit phase rewrites
@@ -492,6 +725,9 @@ export const JAVASCRIPT_SCOPE_QUERY = `
     (call_expression
       function: (member_expression) @type-binding.type))) @type-binding.alias
 
+;; Null ternary: const u = id ? new User() : null / id ? getUser() : null.
+;; See the matching block in typescript/query.ts.
+${nullTernaryQuery('javascript')}
 ;; Member-access alias: const addr = user.address
 (variable_declarator
   name: (identifier) @type-binding.name
@@ -534,8 +770,7 @@ export const JAVASCRIPT_SCOPE_QUERY = `
 
 (for_in_statement
   left: (identifier) @type-binding.name
-  right: (member_expression
-    property: (property_identifier) @type-binding.type)) @type-binding.alias
+  right: (member_expression) @type-binding.type) @type-binding.alias
 
 ;; ── References ────────────────────────────────────────────────────────────
 
@@ -554,12 +789,23 @@ export const JAVASCRIPT_SCOPE_QUERY = `
     object: (_) @reference.receiver
     property: (property_identifier) @reference.name)) @reference.call.member
 
+(call_expression
+  function: (subscript_expression
+    object: (_) @reference.receiver
+    index: ${literalPropertyKeyQuery} @reference.name @literal.key)) @reference.call.member
+
 ;; Awaited member call: await svc.m<T>(...)
 (call_expression
   function: (await_expression
     (member_expression
       object: (_) @reference.receiver
       property: (property_identifier) @reference.name))) @reference.call.member
+
+;; Private member call: this.#m()
+(call_expression
+  function: (member_expression
+    object: (_) @reference.receiver
+    property: (private_property_identifier) @reference.name)) @reference.call.member
 
 ;; Constructor calls: new User() / new ns.User()
 (new_expression
@@ -580,10 +826,24 @@ export const JAVASCRIPT_SCOPE_QUERY = `
     object: (_) @reference.receiver
     property: (property_identifier) @reference.name)) @reference.write.member
 
+(assignment_expression
+  left: (member_expression
+    object: (_) @reference.receiver
+    property: (private_property_identifier) @reference.name)) @reference.write.member
+
+(augmented_assignment_expression
+  left: (member_expression
+    object: (_) @reference.receiver
+    property: (private_property_identifier) @reference.name)) @reference.write.member
+
 ;; Read access: obj.field (in read context; captures.ts filters non-reads).
 (member_expression
   object: (_) @reference.receiver
   property: (property_identifier) @reference.name) @reference.read.member
+
+(member_expression
+  object: (_) @reference.receiver
+  property: (private_property_identifier) @reference.name) @reference.read.member
 
 ;; Value position (#2437): function identifier as object-literal property
 ;; value ({ emitScopeCaptures: emitHook }) or shorthand ({ emitHook }).
@@ -598,6 +858,12 @@ export const JAVASCRIPT_SCOPE_QUERY = `
 
 (object
   (shorthand_property_identifier) @reference.name @reference.property-key @reference.value-ref)
+
+;; Same registration through property assignment (#70): \`api.getUser = getUser\`.
+;; The write.member rule above still records the write; this adds the key so
+;; \`api.getUser()\` in another file dispatches to \`getUser\`. The owner is
+;; captured so dispatch reaches only calls whose receiver binds that object.
+${propertyAssignmentQuery}
 
 ;; Bare-identifier reads (A2). VALUE POSITIONS ONLY — a blanket
 ;; \`(identifier)\` rule would mint a site for every token in the file.
@@ -757,7 +1023,7 @@ export function getJsScopeQuery(filePath?: string): Parser.Query {
 /** Validate that a cached Tree was produced by the JS grammar. */
 export function jsCachedTreeMatchesGrammar(tree: unknown): boolean {
   // eslint-disable-next-line @typescript-eslint/no-explicit-any
-  const lang = (tree as any)?.getLanguage?.();
+  const lang = (tree as any)?.getLanguage?.() ?? (tree as any)?.language;
   if (lang === undefined || lang === null) return true;
   return lang === JS_GRAMMAR;
 }

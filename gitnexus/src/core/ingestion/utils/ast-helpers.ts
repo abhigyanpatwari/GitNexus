@@ -10,8 +10,25 @@ import {
 import { splitQualifiedName } from './qualified-name.js';
 import { isOverloadableCallable } from './callable-labels.js';
 
+/** Stable identity for a source range within one file. */
+export function sourceRangeKey(range: Range): string {
+  return `${range.startLine}:${range.startCol}-${range.endLine}:${range.endCol}`;
+}
+
 /** Tree-sitter AST node. Re-exported for use across ingestion modules. */
 export type SyntaxNode = Parser.SyntaxNode;
+
+/** Keep the same expression while stepping out through grouping parentheses. */
+export function outerParenthesizedExpression(node: SyntaxNode): SyntaxNode {
+  for (
+    let parent = node.parent;
+    parent?.type === 'parenthesized_expression';
+    parent = node.parent
+  ) {
+    node = parent;
+  }
+  return node;
+}
 
 /**
  * Qualify a name by its enclosing `mod_item` scope, so two same-tail items nested
@@ -173,6 +190,8 @@ export const isValueDefinitionLabel = (label: NodeLabel): boolean =>
  * concrete-typedef ranges the loop's separate typedef guard consumes.
  */
 export interface DefinitionPreScan {
+  /** Matches rejected by the provider cannot claim a name or emit a definition. */
+  readonly skippedMatches?: ReadonlySet<QueryMatchLike>;
   /**
    * Keys claimed by any non-value capture — consulted by `Const`/`Static`/
    * `Variable`. Includes `Property`, so an annotated Python attribute still
@@ -235,9 +254,20 @@ export const buildDefinitionPreScan = (
   matches: readonly QueryMatchLike[],
   provider: LanguageProvider,
 ): DefinitionPreScan => {
+  let skippedMatches: Set<QueryMatchLike> | undefined;
   const nonValue = new Set<string>();
   const callable = new Set<string>();
   const concreteTypedefRanges = new Set<string>();
+  const recordNameClaim = (
+    definition: SyntaxNode,
+    name: SyntaxNode | undefined,
+    label: NodeLabel,
+  ) => {
+    if (!name || isValueDefinitionLabel(label)) return;
+    const key = `${definition.startIndex}:${name.text}`;
+    nonValue.add(key);
+    if (isOverloadableCallable(label)) callable.add(key);
+  };
   for (const match of matches) {
     // ONE capture-map build per match feeds both suppression sets. These used
     // to be two independent passes over `matches` (each rebuilding this object)
@@ -254,21 +284,18 @@ export const buildDefinitionPreScan = (
       concreteTypedefRanges.add(nodeRangeKey(definitionNode));
     }
 
-    // No `@name` capture means nothing a lower-ranked capture could collide
-    // with — a value or property pattern always binds a name. Checked before
-    // `getLabelFromCaptures` so a nameless match never pays for label
-    // resolution (which can reach a provider's `labelOverride`).
     const nameNode = captureMap['name'];
-    if (nameNode === undefined) continue;
-
+    if (!nameNode && !provider.shouldSkipDefinitionCapture) continue;
     const label = getLabelFromCaptures(captureMap, provider);
-    if (label === null || isValueDefinitionLabel(label)) continue;
-
-    const key = `${definitionNode.startIndex}:${nameNode.text}`;
-    nonValue.add(key);
-    if (isOverloadableCallable(label)) callable.add(key);
+    if (label === null) continue;
+    if (provider.shouldSkipDefinitionCapture?.(captureMap, label)) {
+      skippedMatches ??= new Set();
+      skippedMatches.add(match);
+      continue;
+    }
+    recordNameClaim(definitionNode, nameNode, label);
   }
-  return { nonValue, callable, concreteTypedefRanges };
+  return { nonValue, callable, concreteTypedefRanges, skippedMatches };
 };
 
 /**
@@ -321,6 +348,9 @@ export const FUNCTION_NODE_TYPES = new Set([
   // Dart
   'function_signature',
   'method_signature',
+  // Zig: `test "…" { }` bodies are callable scopes — calls inside attribute
+  // to the test, not the file. Named via methodExtractor.extractFunctionName.
+  'test_declaration',
 ]);
 
 /**
@@ -360,6 +390,7 @@ export const CLASS_CONTAINER_TYPES = new Set([
   // Dart
   'mixin_declaration',
   'extension_declaration',
+  'extension_type_declaration',
   // Ruby
   'class',
   'module',
@@ -370,6 +401,9 @@ export const CLASS_CONTAINER_TYPES = new Set([
   // Go
   'struct_type',
   'interface_type',
+  // Zig
+  'union_declaration',
+  'opaque_declaration',
 ]);
 
 /**
@@ -424,6 +458,7 @@ export const CONTAINER_TYPE_TO_LABEL: Record<string, string> = {
   protocol_declaration: 'Interface',
   mixin_declaration: 'Mixin',
   extension_declaration: 'Class',
+  extension_type_declaration: 'Class',
   class: 'Class',
   // Ruby `module` declarations map to `Trait` so they participate in the
   // class-like type registry used by `lookupClassByName` / inheritance
@@ -438,6 +473,12 @@ export const CONTAINER_TYPE_TO_LABEL: Record<string, string> = {
   companion_object: 'Class',
   struct_type: 'Struct',
   interface_type: 'Interface',
+  // Zig: tagged and untagged unions are class-like containers, and so is
+  // the fieldless `opaque {}` (may own methods; labelled Struct, see
+  // ZIG_QUERIES). `struct_declaration` and `enum_declaration` are already
+  // present (Dart / generic).
+  union_declaration: 'Union',
+  opaque_declaration: 'Struct',
 };
 
 /**
@@ -446,20 +487,47 @@ export const CONTAINER_TYPE_TO_LABEL: Record<string, string> = {
  * clones that every language's capture-synthesis walker re-implemented (#1956
  * tri-review U6).
  *
- * Iterates by index with a null guard: `node.namedChild(i)` is typed
- * `SyntaxNode | null`, and most callers already guarded it. The Go and C#
- * callers previously iterated `node.namedChildren`; the Go one had no null
- * guard, so this standardizes them onto the guarded indexed form — a deliberate,
- * strictly-safer behavior addition (the traversal *sequence* is identical, so
- * capture output stays byte-identical on well-formed trees; the guard only
- * matters for a null named child, which the fixture corpus never produces).
+ * Iterative (an explicit stack of frames) so syntax depth cannot overflow the
+ * call stack. It reads `namedChild(i)` with a null guard in the same order as
+ * the old recursion, so both the traversal sequence and the per-node
+ * navigation calls are unchanged and capture output stays byte-identical.
  */
 export function walkNamedTree(node: SyntaxNode, cb: (node: SyntaxNode) => void): void {
+  // Syntax depth is input-controlled, and recursion here overflowed V8's stack
+  // near depth 8,000. Each frame is a node and the index of its next named
+  // child: the same namedChild(i) reads, in the same order, as the recursion.
   cb(node);
-  for (let i = 0; i < node.namedChildCount; i++) {
-    const child = node.namedChild(i);
-    if (child !== null) walkNamedTree(child, cb);
+  const frames: { node: SyntaxNode; next: number }[] = [{ node, next: 0 }];
+  while (frames.length > 0) {
+    const frame = frames[frames.length - 1];
+    if (frame.next >= frame.node.namedChildCount) {
+      frames.pop();
+      continue;
+    }
+    const child = frame.node.namedChild(frame.next++);
+    if (child === null) continue;
+    cb(child);
+    frames.push({ node: child, next: 0 });
   }
+}
+
+/**
+ * True when a node is, or contains, tree-sitter error recovery.
+ *
+ * After a syntax error the parser keeps going by guessing node boundaries, so
+ * the surviving tree stays WELL FORMED while describing text that was never
+ * written that way: an unterminated argument list can absorb the source of the
+ * next declaration into an `ERROR` child, and an assignment with no right-hand
+ * side gets a `MISSING` value node whose text is invented. A capture that reads
+ * such a subtree emits facts that look ordinary and are false, which is worse
+ * than emitting nothing — so callers that record source text verbatim should
+ * check this first and fail closed.
+ *
+ * `hasError` covers the subtree; `isMissing` is checked as well because a node
+ * inserted by recovery is the one case where the node itself carries the flag.
+ */
+export function hasRecoveredSyntax(node: SyntaxNode): boolean {
+  return node.hasError || node.isMissing;
 }
 
 /** Return the first matching ancestor unless a boundary ancestor is reached first. */
@@ -562,15 +630,22 @@ export function getLabelFromCaptures(
   const hasDefaultExportHocNameSeed =
     captureMap['definition.function'] !== undefined &&
     (captureMap['hoc'] !== undefined || captureMap['callee'] !== undefined);
-  // Nameless `definition.class` passes through: a class extractor may
-  // synthesize the name (Java anonymous class bodies → `Worker$N`, #2550).
-  // Downstream stays safe — parse-worker skips any nameless definition the
-  // extractor could not name (its `!nameNode && !extractedClassSymbol` gate).
+  // Nameless `definition.class` / `definition.struct` pass through: a class
+  // extractor may synthesize the name (Java anonymous class bodies →
+  // `Worker$N`, #2550; a file-level type named after its file — the
+  // extractor receives the file path for exactly this). Downstream stays
+  // safe — parse-worker skips any nameless definition the extractor could
+  // not name (its `!nameNode && !extractedClassSymbol` gate).
   if (
     !captureMap['name'] &&
     !captureMap['definition.constructor'] &&
     !captureMap['definition.class'] &&
-    !hasDefaultExportHocNameSeed
+    !captureMap['definition.struct'] &&
+    !hasDefaultExportHocNameSeed &&
+    !(
+      captureMap['definition.function'] &&
+      provider.methodExtractor?.extractFunctionName?.(captureMap['definition.function'])?.funcName
+    )
   )
     return null;
 
@@ -616,9 +691,9 @@ export function getLabelFromCaptures(
   return 'CodeElement';
 }
 
-/** Enclosing class info: both the generated node ID and the bare class name. */
+/** Enclosing owner name, and its graph id when the declaration is local. */
 export interface EnclosingClassInfo {
-  classId: string; // e.g. "Class:animal.dart:Animal"
+  classId?: string; // e.g. "Class:animal.dart:Animal"; absent for a detached owner
   className: string; // e.g. "Animal"
   /**
    * The owner node id keyed by the enclosing type's FULLY-QUALIFIED path
@@ -629,10 +704,17 @@ export interface EnclosingClassInfo {
    * node id. When absent, `classId` (the simple-tail key) is unchanged.
    */
   qualifiedClassId?: string;
+  /**
+   * The enclosing type's qualified name (e.g. "N.Box<bool>" or "N.Box")
+   * when `qualifiedNodeId` is enabled and the qualified name adds scope or
+   * normalization beyond `className`. Used to qualify member node IDs.
+   */
+  qualifiedClassName?: string;
 }
 
 /** Walk up AST to find enclosing class/struct/interface/impl, return its ID and name.
- *  For Go method_declaration nodes, extracts receiver type (e.g. `func (u *User) Save()` → User struct).
+ *  Detached owners retain their name for member identity; the workspace
+ *  resolver supplies ownership once the declaration is known.
  *
  *  @param resolveEnclosingOwner  Optional language-specific hook for container remapping.
  *    When provided and a CLASS_CONTAINER_TYPES node is found, this hook is called:
@@ -738,10 +820,50 @@ const javaIdentityCandidatesBelow = (root: SyntaxNode): SyntaxNode[] => {
   return candidates.sort((left, right) => left.startIndex - right.startIndex);
 };
 
+/** Group ordinary declarations by lexical type, including members of a
+ * generated owner. A literal dollar can overlap a binary-name separator. */
+const javaDeclaredBinaryNameMembers = (root: SyntaxNode, generated: readonly SyntaxNode[]) => {
+  const members = new Map<string, SyntaxNode[]>();
+  const named =
+    root.descendantsOfType?.([
+      ...JAVA_NAMED_TYPE_NODE_LABELS.keys(),
+      'annotation_type_declaration',
+    ]) ?? [];
+  if (!named.some((type) => type.childForFieldName?.('name')?.text.includes('$'))) return members;
+  if (JAVA_ANON_HOST_TYPES.has(root.type)) named.unshift(root);
+  const types = new Set([...named, ...generated].map(javaHostKey));
+  for (const type of named) {
+    if (isJavaLocalTypeNode(type)) continue;
+    let owner = type.parent;
+    while (owner && !types.has(javaHostKey(owner))) owner = owner.parent;
+    const key = owner ? javaHostKey(owner) : '';
+    const siblings = members.get(key);
+    if (siblings) siblings.push(type);
+    else members.set(key, [type]);
+  }
+  return members;
+};
+
 const buildJavaTypeIdentityState = (root: SyntaxNode): JavaTypeIdentityState => {
   const ordinalByStart = new Map<number, number>();
   const sequenceCounts = new Map<string, number>();
-  for (const candidate of javaIdentityCandidatesBelow(root)) {
+  const occupied = new Set<string>();
+  const namesByHost = new Map<string, string>();
+  const candidates = javaIdentityCandidatesBelow(root);
+  const members = javaDeclaredBinaryNameMembers(root, candidates);
+
+  // javac enters named members when it enters their owner, before attributing
+  // method bodies. A later source declaration can therefore reserve an ordinal.
+  function enterType(hostKey: string, binaryName: string): void {
+    occupied.add(binaryName);
+    namesByHost.set(hostKey, binaryName);
+    for (const member of members.get(hostKey) ?? []) {
+      const name = member.childForFieldName?.('name')?.text;
+      if (name) enterType(javaHostKey(member), binaryName ? binaryName + '$' + name : name);
+    }
+  }
+  enterType('', '');
+  for (const candidate of candidates) {
     const host = nearestJavaEnclosingType(candidate);
     if (host === null) continue;
     const isAnonymous = isJavaAnonymousBodyNode(candidate);
@@ -749,8 +871,15 @@ const buildJavaTypeIdentityState = (root: SyntaxNode): JavaTypeIdentityState => 
     // Anonymous types deliberately use the empty sequence key; malformed named
     // declarations must not enter that sequence.
     if (!isAnonymous && !bindingName) continue;
-    const sequenceKey = `${javaHostKey(host)}:${bindingName}`;
-    const ordinal = (sequenceCounts.get(sequenceKey) ?? 0) + 1;
+    const hostKey = javaHostKey(host);
+    const sequenceKey = `${hostKey}:${bindingName}`;
+    let ordinal = (sequenceCounts.get(sequenceKey) ?? 0) + 1;
+    const hostName = namesByHost.get(hostKey);
+    if (hostName !== undefined) {
+      const prefix = hostName + '$';
+      while (occupied.has(prefix + ordinal + bindingName)) ordinal++;
+      enterType(javaHostKey(candidate), prefix + ordinal + bindingName);
+    }
     sequenceCounts.set(sequenceKey, ordinal);
     ordinalByStart.set(candidate.startIndex, ordinal);
   }
@@ -785,6 +914,26 @@ const javaBinaryNameOfType = (node: SyntaxNode): string | undefined => {
   const enclosingName = javaBinaryNameOfType(enclosing);
   return enclosingName === undefined ? undefined : `${enclosingName}$${simpleName}`;
 };
+
+/**
+ * For a container node that is the direct `return` value of a function whose
+ * declared return type is the literal `type` (`fn List(comptime T: type) type
+ * { return struct {…}; }`), the function's `name` node; undefined otherwise.
+ * Language-agnostic by shape — today only tree-sitter-zig produces it.
+ */
+function typeConstructorNameNode(container: SyntaxNode): SyntaxNode | undefined {
+  const ret = container.parent;
+  if (ret?.type !== 'return_expression') return undefined;
+  const stmt = ret.parent;
+  if (stmt?.type !== 'expression_statement') return undefined;
+  const block = stmt.parent;
+  if (block?.type !== 'block') return undefined;
+  const fn = block.parent;
+  if (fn?.type !== 'function_declaration') return undefined;
+  if (fn.childForFieldName?.('body')?.id !== block.id) return undefined;
+  if (fn.childForFieldName?.('type')?.text !== 'type') return undefined;
+  return fn.childForFieldName?.('name') ?? undefined;
+}
 
 /**
  * Authoritative Java local/anonymous type identity.
@@ -846,6 +995,16 @@ export const synthesizeJavaTypeIdentity = (
   return identity;
 };
 
+/**
+ * An owner name as one line (#4384). A name the source splits across lines,
+ * such as a C++ specialization `formatter<A,\n    B>`, keeps the line break
+ * and indentation in `node.text`, and a CRLF checkout adds a carriage return
+ * that no node id may contain. Each whitespace run that holds a line break
+ * becomes one space, so a name written on one line is returned unchanged.
+ */
+export const singleLineName = (text: string): string =>
+  /[\r\n]/.test(text) ? text.replace(/\s+/g, (run) => (/[\r\n]/.test(run) ? ' ' : run)) : text;
+
 export const findEnclosingClassInfo = (
   node: SyntaxNode,
   filePath: string,
@@ -860,6 +1019,34 @@ export const findEnclosingClassInfo = (
    * the node-id is built from, guaranteeing owner-id == node-id by construction.
    */
   getQualifiedOwnerName?: (node: SyntaxNode, simpleName: string) => string | null,
+  /**
+   * Optional: the type the whole FILE declares (`LanguageProvider.resolveFileTypeOwner`).
+   * Consulted only when the walk reaches the tree root without meeting a
+   * container, so a member declared at file level can be owned by the file's
+   * own type (Zig file-structs). The name is what the definition phase names
+   * the class-like node, so owner id == node id by construction.
+   */
+  resolveFileTypeOwner?: (
+    root: SyntaxNode,
+    filePath: string,
+  ) => { readonly name: string; readonly label: NodeLabel } | null,
+  /**
+   * Optional: the type a CONTAINER node declares
+   * (`LanguageProvider.resolveContainerTypeOwner`). Consulted for every
+   * `CLASS_CONTAINER_TYPES` node the walk meets, before the generic name-child
+   * derivation, for languages whose containers are named from context (a
+   * binding wrapper, an enclosing callable, an anonymous ordinal). Null falls
+   * through to the generic derivation.
+   */
+  resolveContainerTypeOwner?: LanguageProvider['resolveContainerTypeOwner'],
+  {
+    resolveDetachedOwnerName,
+    qualifiedMemberIds = false,
+  }: {
+    resolveDetachedOwnerName?: LanguageProvider['resolveDetachedOwnerName'];
+    /** Also answer `qualifiedClassName` (`ClassExtractor.qualifiedMemberIds`). */
+    qualifiedMemberIds?: boolean;
+  } = {},
 ): EnclosingClassInfo | null => {
   let current = node.parent;
   let iterations = 0;
@@ -872,27 +1059,8 @@ export const findEnclosingClassInfo = (
       // Bail out rather than hang ingestion.
       return null;
     }
-    // Go: method_declaration has a receiver parameter with the struct type
-    if (current.type === 'method_declaration') {
-      const receiver = current.childForFieldName?.('receiver');
-      if (receiver) {
-        const paramDecl = receiver.namedChildren?.find?.(
-          (c: SyntaxNode) => c.type === 'parameter_declaration',
-        );
-        if (paramDecl) {
-          const typeNode = paramDecl.childForFieldName?.('type');
-          if (typeNode) {
-            const inner = typeNode.type === 'pointer_type' ? typeNode.firstNamedChild : typeNode;
-            if (inner && (inner.type === 'type_identifier' || inner.type === 'identifier')) {
-              return {
-                classId: generateId('Struct', `${filePath}:${inner.text}`),
-                className: inner.text,
-              };
-            }
-          }
-        }
-      }
-    }
+    const detachedOwnerName = resolveDetachedOwnerName?.(current);
+    if (detachedOwnerName !== undefined) return { className: singleLineName(detachedOwnerName) };
     // Go: the `type_spec` IS the declared type (`type User struct { ... }`, and
     // one per member of a grouped `type ( A struct{…}; B struct{…} )` block).
     //
@@ -933,6 +1101,25 @@ export const findEnclosingClassInfo = (
         };
       }
     }
+    // Ruby's class factories wrap their members in a `do_block`, which is also
+    // the shape of ordinary iteration/callback blocks and therefore cannot join
+    // the global container set. Let the Ruby hooks jointly opt an exact factory
+    // shape in; arbitrary blocks fall through to their lexical owner unchanged.
+    if (
+      (current.type === 'do_block' || current.type === 'block') &&
+      resolveEnclosingOwner !== undefined &&
+      resolveContainerTypeOwner !== undefined &&
+      resolveEnclosingOwner(current) === current
+    ) {
+      const syntheticOwner = resolveContainerTypeOwner(current, filePath);
+      if (syntheticOwner === false) return null;
+      if (syntheticOwner !== null) {
+        return {
+          classId: generateId(syntheticOwner.label, `${filePath}:${syntheticOwner.name}`),
+          className: syntheticOwner.name,
+        };
+      }
+    }
     if (CLASS_CONTAINER_TYPES.has(current.type)) {
       // Delegate language-specific container remapping to the provider hook.
       if (resolveEnclosingOwner) {
@@ -954,6 +1141,20 @@ export const findEnclosingClassInfo = (
           // Provider remapped to a different node — re-evaluate from there.
           current = resolved;
           continue;
+        }
+      }
+
+      // A container the PROVIDER names from context (binding wrapper,
+      // enclosing callable, anonymous ordinal — Zig). The name is what the
+      // class-like node is minted under, so owner id == node id.
+      if (resolveContainerTypeOwner !== undefined) {
+        const containerOwner = resolveContainerTypeOwner(current, filePath);
+        if (containerOwner === false) return null;
+        if (containerOwner !== null) {
+          return {
+            classId: generateId(containerOwner.label, `${filePath}:${containerOwner.name}`),
+            className: containerOwner.name,
+          };
         }
       }
 
@@ -1045,7 +1246,27 @@ export const findEnclosingClassInfo = (
             c.type === 'identifier' ||
             c.type === 'name' ||
             c.type === 'constant',
-        );
+        ) ??
+        // An ANONYMOUS container bound by the enclosing declaration —
+        // `const Point = struct { … }` (tree-sitter-zig: struct/enum/union/
+        // opaque nodes carry no name; the binding identifier is the first
+        // named child of the parent `variable_declaration`). Same shape as the
+        // Go `type_spec` branch above: the name lives one level up. Without it
+        // the walk climbed past every Zig container and no member ever got a
+        // HAS_METHOD / HAS_PROPERTY owner. The definition phase names the
+        // container node from the same binding (`@name` on the wrapper), so
+        // the owner id and the node id agree by construction.
+        (current.parent?.type === 'variable_declaration'
+          ? current.parent.namedChildren?.find((c: SyntaxNode) => c.type === 'identifier')
+          : undefined) ??
+        // An anonymous container RETURNED by a type-constructor function —
+        // `pub fn List(comptime T: type) type { return struct { … }; }`
+        // (Zig's only spelling of a generic type). The container's name is
+        // the function's, which is what the definition phase uses too
+        // (`@name` on the fn identifier, anchor on the container), so the
+        // owner id and the node id agree by construction. Only the literal
+        // `return <container>` of a fn returning `type` qualifies.
+        typeConstructorNameNode(current);
       if (nameNode) {
         let label = CONTAINER_TYPE_TO_LABEL[current.type] || 'Class';
         // Kotlin: class_declaration with an anonymous "interface" keyword child
@@ -1084,6 +1305,21 @@ export const findEnclosingClassInfo = (
         // unchanged. (Go receiver / Rust impl branches return earlier and are
         // intentionally untouched here.)
         const qualifiedOwnerName = getQualifiedOwnerName?.(current, nameNode.text);
+        // Member ids keep the class's own template arguments (`N.Box<bool>`)
+        // unless the qualified path already carries them.
+        let qualifiedClassName: string | undefined;
+        if (qualifiedMemberIds && qualifiedOwnerName != null) {
+          const templateSuffix = nameNode.text.slice(stripTemplateArguments(nameNode.text).length);
+          const trailingOwnerSegment = qualifiedOwnerName.slice(
+            qualifiedOwnerName.lastIndexOf('.') + 1,
+          );
+          const memberOwnerName =
+            templateSuffix && !trailingOwnerSegment.includes('<')
+              ? `${qualifiedOwnerName}${templateSuffix}`
+              : qualifiedOwnerName;
+          const ownerName = singleLineName(memberOwnerName);
+          if (ownerName !== singleLineName(nameNode.text)) qualifiedClassName = ownerName;
+        }
         const qualifiedClassId =
           qualifiedOwnerName != null && qualifiedOwnerName !== nameNode.text
             ? generateId(
@@ -1097,8 +1333,20 @@ export const findEnclosingClassInfo = (
             : undefined;
         return {
           classId: generateId(label, `${filePath}:${classIdName}`),
-          className: nameNode.text,
+          className: singleLineName(nameNode.text),
           ...(qualifiedClassId !== undefined ? { qualifiedClassId } : {}),
+          ...(qualifiedClassName !== undefined ? { qualifiedClassName } : {}),
+        };
+      }
+    }
+    if (current.parent === null && resolveFileTypeOwner !== undefined) {
+      // Tree root reached with no container on the way: ask the provider
+      // whether the file itself is the owner.
+      const fileOwner = resolveFileTypeOwner(current, filePath);
+      if (fileOwner !== null) {
+        return {
+          classId: generateId(fileOwner.label, `${filePath}:${fileOwner.name}`),
+          className: fileOwner.name,
         };
       }
     }

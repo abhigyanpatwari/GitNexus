@@ -6,15 +6,17 @@ import type { ContractExtractor, CypherExecutor } from '../contract-extractor.js
 import type { ExtractedContract, RepoHandle } from '../types.js';
 import { readSafe } from './fs-utils.js';
 import { parseSourceSafe } from '../../tree-sitter/safe-parse.js';
+import { createTreeReleaser } from '../../tree-sitter/native-tree-release.js';
 import { toZeroBasedLine } from '../../ingestion/utils/line-base.js';
 import { logger } from '../../logger.js';
 import { DATA_ROUTE_TABLE_SOURCE } from '../../ingestion/route-extractors/data-route-table.js';
+import { stripLeadingTemplatePrefix } from '../../ingestion/route-extractors/route-path.js';
 import {
   getPluginForFile,
   HTTP_SCAN_GLOB,
   type HttpDetection,
   type HttpLanguagePlugin,
-  type HttpScanInput,
+  type HttpProjectScan,
 } from './http-patterns/index.js';
 
 /**
@@ -60,27 +62,142 @@ RETURN callerFile.id AS fileId, callerFile.filePath AS filePath,
        route.name AS routePath, route.id AS routeId,
        r.reason AS fetchReason`;
 
+/** Parallel scans have no row order. Stabilize both output and first-wins
+ * duplicate selection using every projected contract field, before resolving. */
+function orderGraphContractRows(rows: Record<string, unknown>[]): Record<string, unknown>[] {
+  const columns = [
+    'filePath',
+    'fileId',
+    'routePath',
+    'routeMethod',
+    'routeId',
+    'handlerSymbolId',
+    'routeSource',
+    'fetchReason',
+    'responseKeys',
+  ];
+  return rows
+    .map((row) => ({ row, key: JSON.stringify(columns.map((key) => row[key] ?? null)) }))
+    .sort((a, b) => (a.key < b.key ? -1 : a.key > b.key ? 1 : 0))
+    .map(({ row }) => row);
+}
+
 // Function/Method/CodeElement symbols (with line spans) in a file, addressed by
 // repo-relative path so the source-scan paths — which have a path but no graph
 // `fileId` — can resolve the symbol CONTAINING an HTTP call by line-span
 // containment. Matched by `filePath` rather than a File-[DEFINES]->sym edge so
 // it also reaches methods nested in classes (Java/Kotlin), where the File
-// defines the class and the class defines the method.
-const CONTAINING_QUERY = `
+// defines the class and the class defines the method. (Exported, with
+// CONTAINING_FILES_QUERY, so integration tests can compare the two against a
+// real LadybugDB.)
+//
+// No ORDER BY: on a connection with more than one execution thread the engine
+// returns the UNION ALL branches, and the rows inside one branch, in an order
+// that changes from call to call. `ord` is the row's scan offset in its node
+// table; orderFileSymbols sorts on it, so the resolvers never see that order.
+export const CONTAINING_QUERY = `
 MATCH (sym:Function)
 WHERE sym.filePath = $filePath AND sym.startLine IS NOT NULL AND sym.endLine IS NOT NULL
 RETURN sym.id AS uid, sym.name AS name, sym.filePath AS filePath,
-       sym.startLine AS startLine, sym.endLine AS endLine, labels(sym) AS labels
+       sym.startLine AS startLine, sym.endLine AS endLine, labels(sym) AS labels,
+       offset(id(sym)) AS ord
 UNION ALL
 MATCH (sym:Method)
 WHERE sym.filePath = $filePath AND sym.startLine IS NOT NULL AND sym.endLine IS NOT NULL
 RETURN sym.id AS uid, sym.name AS name, sym.filePath AS filePath,
-       sym.startLine AS startLine, sym.endLine AS endLine, labels(sym) AS labels
+       sym.startLine AS startLine, sym.endLine AS endLine, labels(sym) AS labels,
+       offset(id(sym)) AS ord
 UNION ALL
 MATCH (sym:CodeElement)
 WHERE sym.filePath = $filePath AND sym.startLine IS NOT NULL AND sym.endLine IS NOT NULL
 RETURN sym.id AS uid, sym.name AS name, sym.filePath AS filePath,
-       sym.startLine AS startLine, sym.endLine AS endLine, labels(sym) AS labels`;
+       sym.startLine AS startLine, sym.endLine AS endLine, labels(sym) AS labels,
+       offset(id(sym)) AS ord`;
+
+// CONTAINING_QUERY for many files in one query. `filePath` has no index, so
+// each CONTAINING_QUERY scans the three node tables to find one file's rows.
+// Joining the tables to the unwound path list is a hash join in the engine:
+// one scan per table whatever the length of the list, and only the listed
+// files' rows come back. (`sym.filePath IN $filePaths` is a LIST_CONTAINS
+// filter instead, which walks the whole list for every scanned row.) The paths
+// must be distinct, or a file's rows repeat.
+export const CONTAINING_FILES_QUERY = `
+UNWIND $filePaths AS fp MATCH (sym:Function)
+WHERE sym.filePath = fp AND sym.startLine IS NOT NULL AND sym.endLine IS NOT NULL
+RETURN sym.id AS uid, sym.name AS name, sym.filePath AS filePath,
+       sym.startLine AS startLine, sym.endLine AS endLine, labels(sym) AS labels,
+       offset(id(sym)) AS ord
+UNION ALL
+UNWIND $filePaths AS fp MATCH (sym:Method)
+WHERE sym.filePath = fp AND sym.startLine IS NOT NULL AND sym.endLine IS NOT NULL
+RETURN sym.id AS uid, sym.name AS name, sym.filePath AS filePath,
+       sym.startLine AS startLine, sym.endLine AS endLine, labels(sym) AS labels,
+       offset(id(sym)) AS ord
+UNION ALL
+UNWIND $filePaths AS fp MATCH (sym:CodeElement)
+WHERE sym.filePath = fp AND sym.startLine IS NOT NULL AND sym.endLine IS NOT NULL
+RETURN sym.id AS uid, sym.name AS name, sym.filePath AS filePath,
+       sym.startLine AS startLine, sym.endLine AS endLine, labels(sym) AS labels,
+       offset(id(sym)) AS ord`;
+
+const SYMBOL_LABEL_ORDER = ['Function', 'Method', 'CodeElement'];
+
+/**
+ * One file's symbol rows in a fixed order: Function rows, then Method, then
+ * CodeElement, each by scan offset. That is the order a single-thread
+ * CONTAINING_QUERY returns. resolveSymbolByName takes the first name match and
+ * resolveContainingSymbol the first of two equal spans, so without this the
+ * winner of such a tie would depend on the engine's row order and on which
+ * query loaded the file. Rows without `ord` keep their arrival order per label.
+ */
+function orderFileSymbols(rows: Record<string, unknown>[]): Record<string, unknown>[] {
+  const labelRank = (row: Record<string, unknown>): number => {
+    const labels = JSON.stringify(row.labels ?? row[5] ?? '');
+    return SYMBOL_LABEL_ORDER.findIndex((label) => labels.includes(label));
+  };
+  const scanOffset = (row: Record<string, unknown>): number => Number(row.ord ?? row[6] ?? 0) || 0;
+  return [...rows].sort((a, b) => labelRank(a) - labelRank(b) || scanOffset(a) - scanOffset(b));
+}
+
+/**
+ * Load the CONTAINING_QUERY rows of every file in `filePaths` into `cache` with
+ * one CONTAINING_FILES_QUERY. A requested file without rows caches []. A failed
+ * query caches nothing, so the caller falls back to CONTAINING_QUERY.
+ */
+async function prefetchFileSymbols(
+  db: CypherExecutor,
+  filePaths: readonly string[],
+  cache: Map<string, Record<string, unknown>[]>,
+): Promise<void> {
+  let rows: Record<string, unknown>[];
+  try {
+    rows = await db(CONTAINING_FILES_QUERY, { filePaths });
+  } catch (err) {
+    logger.debug(
+      `[http-route-extractor] symbol batch for ${filePaths.length} files failed; using one query per file: ${
+        err instanceof Error ? err.message : String(err)
+      }`,
+    );
+    return;
+  }
+  const byFile = new Map<string, Record<string, unknown>[]>();
+  for (const row of rows) {
+    const filePath = String(row.filePath ?? row[2] ?? '');
+    const list = byFile.get(filePath);
+    if (list) list.push(row);
+    else byFile.set(filePath, [row]);
+  }
+  for (const filePath of filePaths) {
+    if (!cache.has(filePath)) cache.set(filePath, orderFileSymbols(byFile.get(filePath) ?? []));
+  }
+}
+
+/** The CONTAINING_QUERY rows of each file, cached for one extract(). */
+interface FileSymbols {
+  /** Files about to be loaded: the next cache miss fetches them all in one query. */
+  expect(filePaths: Iterable<string>): void;
+  findById(filePath: string, uid: string): Promise<Record<string, unknown> | undefined>;
+}
 
 // Repo-wide lookup of a symbol by exact name. Used to resolve a provider's
 // named handler when it is defined in a file OTHER than its route registration —
@@ -292,13 +409,34 @@ export function normalizeHttpPath(p: string): string {
 }
 
 /**
- * Consumer-side normalization is more aggressive:
- *   - template literals (`${x}`) → `{param}`
- *   - strip protocol + host if the URL is absolute
- *   - numeric segments → `{param}` (so `/api/orders/42` → `/api/orders/{param}`)
+ * Placeholder substituted for `${...}` and `{name}` before WHATWG `URL` parsing so the
+ * parser cannot percent-encode our own `{param}` markers. A genuine encoded
+ * segment like `%7Bfoo%7D` then survives as a literal, instead of being
+ * rewritten into braces and folded into `{param}`.
+ *
+ * Private-use U+E000 cannot appear in a real URL path, so a literal
+ * `__gitnexus_http_param__` segment is not rewritten into `{param}`.
  */
-function normalizeConsumerPath(url: string): string {
-  const templated = url.replace(/\$\{[^}]+\}/g, '{param}').trim();
+const CONSUMER_PARAM_SENTINEL = '\uE000';
+const CONSUMER_PARAM_SENTINEL_ENC = '%ee%80%80';
+
+function restoreConsumerParamSentinel(pathOnly: string): string {
+  return pathOnly
+    .split(CONSUMER_PARAM_SENTINEL)
+    .join('{param}')
+    .replace(new RegExp(CONSUMER_PARAM_SENTINEL_ENC, 'gi'), '{param}');
+}
+
+/** Canonicalize a consumer URL after `stripLeadingTemplatePrefix`. */
+function normalizeConsumerPath(url: string): string | null {
+  const stripped = stripLeadingTemplatePrefix(url.trim());
+  if (stripped === null) return null;
+  const withExpressions = stripped.replace(/\$\{[^}]+\}/g, CONSUMER_PARAM_SENTINEL).trim();
+  // Path variables only. A sentinel in the host makes `new URL` throw.
+  const authority = /^https?:\/\/[^/]*/i.exec(withExpressions)?.[0] ?? '';
+  const templated =
+    authority +
+    withExpressions.slice(authority.length).replace(/\{[^{}/]+\}/g, CONSUMER_PARAM_SENTINEL);
   let pathOnly = templated;
   if (/^https?:\/\//i.test(templated)) {
     try {
@@ -307,6 +445,7 @@ function normalizeConsumerPath(url: string): string {
       pathOnly = templated.replace(/^https?:\/\/[^/]+/i, '');
     }
   }
+  pathOnly = restoreConsumerParamSentinel(pathOnly);
   const normalized = normalizeHttpPath(pathOnly || '/');
   const segments = normalized
     .split('/')
@@ -350,15 +489,18 @@ export class HttpRouteExtractor implements ContractExtractor {
     _repo: RepoHandle,
   ): Promise<ExtractedContract[]> {
     // Parse each file at most once and reuse the plugin results across
-    // both graph-assisted enrichment and source-scan emission.
+    // both graph-assisted enrichment and source-scan emission. Only results
+    // are kept, never trees: a tree lives while its own file is processed.
     const parser = new Parser();
     const cachedDetections = new Map<string, HttpDetection[]>();
-    const cachedInputs = new Map<
-      string,
-      { plugin: HttpLanguagePlugin; input: HttpScanInput; repoContext: unknown } | null
-    >();
+    // A file's own `scan` detections, keyed by the raw rel the file was read
+    // with. An empty entry also marks a file with no plugin or no parse.
+    const ownDetections = new Map<string, HttpDetection[]>();
     const projectDetections = new Map<string, HttpDetection[]>();
-    let projectScanComplete = false;
+    const completedProjectScans = new Set<HttpProjectScan>();
+    // One releaser for the whole extraction; the plugins' `prepareRepo` passes
+    // share it, so their parses and the scans' count together.
+    const releaseTrees = createTreeReleaser();
 
     // Per-plugin cross-file context (e.g. Python's FastAPI router →
     // include_router(prefix=...) map). Built lazily on first
@@ -373,12 +515,13 @@ export class HttpRouteExtractor implements ContractExtractor {
       if (!plugin || typeof plugin.prepareRepo !== 'function') return undefined;
       if (repoContextByPlugin.has(plugin.name)) return repoContextByPlugin.get(plugin.name);
       try {
-        const ctx = plugin.prepareRepo({
+        const ctx = await plugin.prepareRepo({
           repoPath,
           files: await getScannedFiles(),
           parser,
           readFile: (rel) => readSafe(repoPath, rel),
           parseSource: (p, src) => parseSourceSafe(p, src),
+          releaseTrees,
         });
         repoContextByPlugin.set(plugin.name, ctx);
         return ctx;
@@ -388,47 +531,73 @@ export class HttpRouteExtractor implements ContractExtractor {
       }
     };
 
-    const getScanInput = async (
+    // Parse one file, run its plugin's `scan` and, inside a project-scan pass,
+    // the family's `collect`. Synchronous so that the tree is unreachable as
+    // soon as this returns. The detections and facts outlive the file, so both
+    // go through `structuredClone`: it throws if a plugin leaks a tree or a
+    // syntax node into them, and it copies strings sliced from the file's
+    // source so they do not keep it alive.
+    const parseAndScan = (
+      plugin: HttpLanguagePlugin,
       rel: string,
-    ): Promise<{
-      plugin: HttpLanguagePlugin;
-      input: HttpScanInput;
-      repoContext: unknown;
-    } | null> => {
-      if (cachedInputs.has(rel)) return cachedInputs.get(rel) ?? null;
-      const plugin = getPluginForFile(rel);
-      if (!plugin) {
-        cachedInputs.set(rel, null);
-        return null;
-      }
-      const repoContext = await ensureRepoContext(plugin);
-      const content = readSafe(repoPath, rel);
-      if (!content) {
-        cachedInputs.set(rel, null);
-        return null;
-      }
+      content: string,
+      repoContext: unknown,
+      projectScan: HttpProjectScan | undefined,
+    ): { facts: unknown } | null => {
+      let tree: Parser.Tree;
       try {
         parser.setLanguage(plugin.language);
-        const tree = parseSourceSafe(parser, content);
-        const input = { filePath: rel, tree };
-        const item = { plugin, input, repoContext };
-        cachedInputs.set(rel, item);
-        return item;
+        tree = parseSourceSafe(parser, content);
       } catch {
-        cachedInputs.set(rel, null);
         return null;
+      }
+      // A throw here fails the extraction, as before; it names the plugin and
+      // the file, which a bare DataCloneError does not.
+      try {
+        ownDetections.set(rel, structuredClone(plugin.scan(tree, repoContext, rel)));
+        return {
+          facts: projectScan
+            ? structuredClone(projectScan.collect({ filePath: rel, tree }, repoContext))
+            : undefined,
+        };
+      } catch (err) {
+        const reason = err instanceof Error ? err.message : String(err);
+        throw new Error(`HTTP plugin ${plugin.name} failed on ${rel}: ${reason}`, { cause: err });
       }
     };
 
+    const analyzeFile = async (
+      rel: string,
+      projectScan?: HttpProjectScan,
+    ): Promise<{ facts: unknown; repoContext: unknown } | null> => {
+      const plugin = getPluginForFile(rel);
+      const repoContext = plugin ? await ensureRepoContext(plugin) : undefined;
+      const content = plugin ? readSafe(repoPath, rel) : null;
+      // Let the dropped trees' native memory go (see native-tree-release.ts).
+      // Every parse counts, also one that fails or times out.
+      if (content) await releaseTrees();
+      const result =
+        plugin && content ? parseAndScan(plugin, rel, content, repoContext, projectScan) : null;
+      if (!result) {
+        ownDetections.set(rel, []);
+        return null;
+      }
+      return { facts: result.facts, repoContext };
+    };
+
     const getDetections = async (rel: string): Promise<HttpDetection[]> => {
-      const cached = cachedDetections.get(rel);
+      // Graph enrichment needs composed providers too. Resolve only this
+      // project's plugin family; unrelated complete-coverage languages can
+      // still skip parsing when their graph handlers already resolved.
+      const projectScan = getPluginForFile(rel)?.projectScan;
+      if (projectScan && !completedProjectScans.has(projectScan))
+        await collectProjectDetections(await getScannedFiles(), projectScan);
+      const key = normalizeRepoRelPath(rel);
+      const cached = cachedDetections.get(key);
       if (cached) return cached;
-      const scanInput = await getScanInput(rel);
-      const ownDetections = scanInput
-        ? scanInput.plugin.scan(scanInput.input.tree, scanInput.repoContext, rel)
-        : [];
-      const detections = [...ownDetections, ...(projectDetections.get(rel) ?? [])];
-      cachedDetections.set(rel, detections);
+      if (!ownDetections.has(rel)) await analyzeFile(rel);
+      const detections = [...(ownDetections.get(rel) ?? []), ...(projectDetections.get(key) ?? [])];
+      cachedDetections.set(key, detections);
       return detections;
     };
 
@@ -441,27 +610,63 @@ export class HttpRouteExtractor implements ContractExtractor {
       return scannedFiles;
     };
 
-    const collectProjectDetections = async (files: string[]): Promise<void> => {
-      if (projectScanComplete) return;
-      projectScanComplete = true;
-      const byPlugin = new Map<HttpLanguagePlugin, HttpScanInput[]>();
+    // One pass per project family: each file is parsed, scanned and reduced to
+    // its facts in turn, and only the facts reach the cross-file `resolve`.
+    const collectProjectDetections = async (
+      files: string[],
+      onlyScan?: HttpProjectScan,
+    ): Promise<void> => {
+      const byScan = new Map<
+        HttpProjectScan,
+        { facts: unknown[]; repoContext: unknown; plugins: Set<string> }
+      >();
       for (const rel of files) {
-        const scanInput = await getScanInput(rel);
-        if (!scanInput?.plugin.scanProject) continue;
-        const items = byPlugin.get(scanInput.plugin) ?? [];
-        items.push(scanInput.input);
-        byPlugin.set(scanInput.plugin, items);
+        const plugin = getPluginForFile(rel);
+        const projectScan = plugin?.projectScan;
+        if (
+          !plugin ||
+          !projectScan ||
+          completedProjectScans.has(projectScan) ||
+          (onlyScan && onlyScan !== projectScan)
+        )
+          continue;
+        const family = byScan.get(projectScan) ?? {
+          facts: [],
+          repoContext: undefined,
+          plugins: new Set<string>(),
+        };
+        byScan.set(projectScan, family);
+        family.plugins.add(plugin.name);
+        if (ownDetections.has(rel)) continue;
+        const analyzed = await analyzeFile(rel, projectScan);
+        if (!analyzed) continue;
+        // The family resolves against its first parsed file's context.
+        if (family.facts.length === 0) family.repoContext = analyzed.repoContext;
+        family.facts.push(analyzed.facts);
       }
 
-      for (const [plugin, inputs] of byPlugin) {
-        const results = plugin.scanProject?.(inputs) ?? [];
+      // Shared project-scan identity pools grammar variants without teaching
+      // the orchestrator which languages belong to the same project family.
+      for (const [projectScan, { facts, repoContext, plugins }] of byScan) {
+        completedProjectScans.add(projectScan);
+        if (facts.length === 0) continue;
+        let results: ReturnType<HttpProjectScan['resolve']>;
+        try {
+          results = projectScan.resolve(facts, repoContext);
+        } catch (err) {
+          // Fails the extraction, as before, naming the family's plugins.
+          const reason = err instanceof Error ? err.message : String(err);
+          throw new Error(`HTTP project scan of ${[...plugins].join(', ')} failed: ${reason}`, {
+            cause: err,
+          });
+        }
         for (const result of results) {
-          const existing = projectDetections.get(result.filePath) ?? [];
-          projectDetections.set(result.filePath, [...existing, ...result.detections]);
+          const key = normalizeRepoRelPath(result.filePath);
+          const existing = projectDetections.get(key) ?? [];
+          projectDetections.set(key, [...existing, ...result.detections]);
+          cachedDetections.delete(key);
         }
       }
-
-      cachedDetections.clear();
     };
 
     const files = await getScannedFiles();
@@ -474,19 +679,55 @@ export class HttpRouteExtractor implements ContractExtractor {
     // named provider resolves by name even with no `line`; containment needs
     // one); the contract then keeps an empty symbolUid and downstream falls
     // back to file-level boundary matching.
+    //
+    // Files named through `expect` wait in `pendingSymbolFiles`; the first miss
+    // loads them all, and the file asked for, with one CONTAINING_FILES_QUERY.
+    // Every pass names its files before it resolves them, so a healthy
+    // extract() issues a handful of symbol queries however many files it reads.
+    // A file nobody named, or one whose batch failed, gets its own
+    // CONTAINING_QUERY.
     const fileSymbolCache = new Map<string, Record<string, unknown>[]>();
+    const fileSymbolIds = new Map<string, Map<string, Record<string, unknown>>>();
+    const pendingSymbolFiles = new Set<string>();
     const loadFileSymbols = async (filePath: string): Promise<Record<string, unknown>[]> => {
       if (!dbExecutor) return [];
       const cached = fileSymbolCache.get(filePath);
       if (cached) return cached;
+      if (pendingSymbolFiles.size > 0) {
+        pendingSymbolFiles.add(filePath);
+        const batch = [...pendingSymbolFiles].filter((f) => !fileSymbolCache.has(f));
+        pendingSymbolFiles.clear();
+        await prefetchFileSymbols(dbExecutor, batch, fileSymbolCache);
+        const prefetched = fileSymbolCache.get(filePath);
+        if (prefetched) return prefetched;
+      }
       let rows: Record<string, unknown>[] = [];
       try {
         rows = await dbExecutor(CONTAINING_QUERY, { filePath });
       } catch {
         rows = [];
       }
+      rows = orderFileSymbols(rows);
       fileSymbolCache.set(filePath, rows);
       return rows;
+    };
+    const fileSymbols: FileSymbols = {
+      expect: (filePaths) => {
+        if (!dbExecutor) return;
+        for (const f of filePaths) if (f && !fileSymbolCache.has(f)) pendingSymbolFiles.add(f);
+      },
+      findById: async (filePath, uid) => {
+        let ids = fileSymbolIds.get(filePath);
+        if (!ids) {
+          ids = new Map();
+          for (const row of await loadFileSymbols(filePath)) {
+            const id = String(row.uid ?? row[0]);
+            if (!ids.has(id)) ids.set(id, row);
+          }
+          fileSymbolIds.set(filePath, ids);
+        }
+        return ids.get(uid);
+      },
     };
     // Repo-wide UNAMBIGUOUS resolution for a provider handler defined in a file
     // other than its route registration (e.g. `router.get('/x', listUsers)` with
@@ -584,11 +825,17 @@ export class HttpRouteExtractor implements ContractExtractor {
           if (d.strictHandlerResolution) return null;
           return resolveSymbolByNameUnique(d.handlerImport.name);
         }
-        const byName = d.strictHandlerResolution
-          ? resolveFileSymbolByNameUnique(syms, d.name)
-          : resolveSymbolByName(syms, d.name);
-        if (byName) return byName;
-        if (d.strictHandlerResolution) return null;
+        // A qualified designator (`recv.name`) does not prove the handler is
+        // declared in this file, so the file-first rung could bind an
+        // unrelated same-named local symbol: go straight to the unique
+        // repo-wide match.
+        if (!d.qualifiedHandler) {
+          const byName = d.strictHandlerResolution
+            ? resolveFileSymbolByNameUnique(syms, d.name)
+            : resolveSymbolByName(syms, d.name);
+          if (byName) return byName;
+          if (d.strictHandlerResolution) return null;
+        }
         const byGlobal = await resolveSymbolByNameUnique(d.name);
         if (byGlobal) return byGlobal;
         // A NAMED handler we could not resolve by name (neither file-scoped nor
@@ -621,6 +868,7 @@ export class HttpRouteExtractor implements ContractExtractor {
             dbExecutor,
             getDetections,
             resolveDetectionSymbol,
+            fileSymbols,
             coveredFiles,
           )
         : [];
@@ -651,6 +899,16 @@ export class HttpRouteExtractor implements ContractExtractor {
     const scanFiles = files.filter((f) => !coveredFiles.has(f));
 
     await collectProjectDetections(scanFiles);
+    // The source-scan passes and the graph consumer pass resolve a symbol for
+    // each detection, so every scanned file with a detection is about to be
+    // loaded. (getDetections is cached; those passes read the same results.)
+    if (dbExecutor) {
+      const detectionFiles: string[] = [];
+      for (const rel of scanFiles) {
+        if ((await getDetections(rel)).length > 0) detectionFiles.push(normalizeRepoRelPath(rel));
+      }
+      fileSymbols.expect(detectionFiles);
+    }
 
     const providers = this.mergeGraphAndSourceContracts(
       graphProviders,
@@ -690,6 +948,7 @@ export class HttpRouteExtractor implements ContractExtractor {
     db: CypherExecutor,
     getDetections: (rel: string) => Promise<HttpDetection[]>,
     resolveSymbol: (filePath: string, d: HttpDetection) => Promise<ResolvedSymbol | null>,
+    fileSymbols: FileSymbols,
     coveredFiles?: Set<string>,
   ): Promise<ExtractedContract[]> {
     const out: ExtractedContract[] = [];
@@ -700,7 +959,7 @@ export class HttpRouteExtractor implements ContractExtractor {
     const fileAllResolved = new Map<string, boolean>();
     let rows: Record<string, unknown>[];
     try {
-      rows = await db(HANDLES_ROUTE_QUERY);
+      rows = orderGraphContractRows(await db(HANDLES_ROUTE_QUERY));
     } catch (err) {
       // A failure here silently disables the entire graph-assisted HTTP
       // provider path (the source-scan fallback still runs and masks most
@@ -713,6 +972,10 @@ export class HttpRouteExtractor implements ContractExtractor {
       );
       return [];
     }
+    // The loop below reads the symbols of the route files (by handler id, or
+    // through a detection when the row has none), so name them up front and
+    // they load in one query.
+    fileSymbols.expect(rows.map((row) => String(row.filePath ?? '')));
 
     for (const row of rows) {
       const filePath = String(row.filePath ?? '');
@@ -749,15 +1012,10 @@ export class HttpRouteExtractor implements ContractExtractor {
         if (!method) method = 'GET';
         symbolUid = handlerSymbolId;
         if (filePath) {
-          try {
-            const syms = await db(CONTAINING_QUERY, { filePath });
-            const hit = syms.find((s) => String(s.uid ?? s[0]) === handlerSymbolId);
-            if (hit) {
-              symbolName = String(hit.name ?? hit[1]) || symbolName;
-              symPath = String(hit.filePath ?? hit[2]) || filePath;
-            }
-          } catch {
-            /* keep the authoritative uid + basename fallback */
+          const hit = await fileSymbols.findById(filePath, handlerSymbolId);
+          if (hit) {
+            symbolName = String(hit.name ?? hit[1]) || symbolName;
+            symPath = String(hit.filePath ?? hit[2]) || filePath;
           }
         }
       } else {
@@ -919,7 +1177,7 @@ export class HttpRouteExtractor implements ContractExtractor {
     const out: ExtractedContract[] = [];
     let rows: Record<string, unknown>[];
     try {
-      rows = await db(FETCHES_QUERY);
+      rows = orderGraphContractRows(await db(FETCHES_QUERY));
     } catch (err) {
       logger.debug(
         `[http-route-extractor] FETCHES query failed; graph consumers skipped: ${
@@ -1001,6 +1259,12 @@ export class HttpRouteExtractor implements ContractExtractor {
       for (const d of detections) {
         if (d.role !== 'consumer') continue;
         const pathNorm = normalizeConsumerPath(d.path);
+        // A consumer url that cannot be reduced to a routable path (e.g. a
+        // leading template binding that is neither a clean prefix nor a
+        // remainder that starts with `/`) is dropped here rather than emitted
+        // as a never-matching contract — same treatment the plugins give
+        // static relative urls at scan time.
+        if (pathNorm === null) continue;
         // Resolve the function CONTAINING the fetch/axios call so the consumer
         // contract carries a real symbolUid (was always '' — the gap that left
         // cross-repo trace/impact unable to traverse HTTP links).

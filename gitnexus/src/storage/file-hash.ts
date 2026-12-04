@@ -44,23 +44,37 @@ export const computeFileHashes = async (
   repoPath: string,
   relPaths: readonly string[],
 ): Promise<Map<string, string>> => {
-  const out = new Map<string, string>();
+  const { hashes } = await computeFileHashesDetailed(repoPath, relPaths);
+  return hashes;
+};
+
+/** Like {@link computeFileHashes}, but keeps paths whose content could not be read. */
+export const computeFileHashesDetailed = async (
+  repoPath: string,
+  relPaths: readonly string[],
+): Promise<{ hashes: Map<string, string>; unreadable: string[] }> => {
+  const hashes = new Map<string, string>();
+  const unreadable: string[] = [];
   const BATCH = 100;
   for (const batch of chunk(relPaths, BATCH)) {
     const results = await Promise.all(
       batch.map(async (rel) => {
         const h = await computeFileHash(path.join(repoPath, rel));
-        return h ? ([rel, h] as const) : null;
+        return { rel, h };
       }),
     );
-    for (const r of results) if (r) out.set(r[0], r[1]);
+    for (const { rel, h } of results) {
+      if (h) hashes.set(rel, h);
+      else unreadable.push(rel);
+    }
   }
-  return out;
+  unreadable.sort();
+  return { hashes, unreadable };
 };
 
 /** Result of comparing the current on-disk hashes against stored ones. */
 export interface FileHashDiff {
-  /** Files whose content hash differs from stored. */
+  /** Existing files whose source or parse context changed. */
   changed: string[];
   /** Files in the current scan that weren't in the stored map. */
   added: string[];
@@ -79,14 +93,20 @@ export interface FileHashDiff {
 export const diffFileHashes = (
   current: ReadonlyMap<string, string>,
   stored: Readonly<Record<string, string>> | undefined,
+  parseContexts?: {
+    current?: ReadonlyMap<string, string>;
+    stored?: Readonly<Record<string, string>>;
+  },
 ): FileHashDiff => {
   const storedMap = new Map<string, string>(stored ? Object.entries(stored) : []);
+  const storedContexts = parseContexts?.stored && new Map(Object.entries(parseContexts.stored));
   const changed: string[] = [];
   const added: string[] = [];
   for (const [p, h] of current) {
     const prev = storedMap.get(p);
     if (prev === undefined) added.push(p);
-    else if (prev !== h) changed.push(p);
+    else if (prev !== h || parseContexts?.current?.get(p) !== storedContexts?.get(p))
+      changed.push(p);
   }
   const deleted: string[] = [];
   for (const p of storedMap.keys()) {

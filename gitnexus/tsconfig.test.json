@@ -2,9 +2,10 @@
   "extends": "./tsconfig.json",
   "compilerOptions": {
     "rootDir": ".",
+    "rootDirs": ["dist", "src"],
     "noEmit": true,
     "types": ["node", "vitest/globals"]
   },
-  "include": ["src/**/*", "test/**/*"],
-  "exclude": ["test/fixtures/mini-repo/**", "test/fixtures/sample-code/**"]
+  "include": ["src/**/*", "test/**/*", "tools/**/*"],
+  "exclude": ["node_modules", "test/fixtures/**"]
 }

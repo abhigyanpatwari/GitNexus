@@ -1,12 +1,14 @@
+import type { FetchWrapperCall, FetchWrapperReexport } from './route-extractors/fetch-wrapper.js';
 import type { NodeLabel } from 'gitnexus-shared';
 import { KnowledgeGraph } from '../graph/types.js';
 import type { SymbolTableWriter } from './model/index.js';
-import { getLanguageFromFilename } from 'gitnexus-shared';
+import { getLanguageForFileContent } from './languages/index.js';
 
 import { accumulateExportedTypesFromParsedNode, type ExportedTypeMap } from './call-processor.js';
 
 import type { ParsedFile } from 'gitnexus-shared';
 import { WorkerPool } from './workers/worker-pool.js';
+import type { DispatchGroup } from './workers/worker-pool.js';
 import type { SkippedPath } from './workers/clone-safety.js';
 import type { CfgSkipCounts } from './cfg/collect.js';
 import { logger } from '../logger.js';
@@ -36,7 +38,10 @@ export interface WorkerExtractedData {
   routes: ExtractedRoute[];
   fetchCalls: ExtractedFetchCall[];
   fetchWrapperDefs: FetchWrapperDef[];
+  fetchWrapperCalls: FetchWrapperCall[];
+  fetchWrapperReexports: FetchWrapperReexport[];
   decoratorRoutes: ExtractedDecoratorRoute[];
+  routeFacts?: { filePath: string; facts: unknown; routePosition: number }[];
   routerIncludes: ExtractedRouterInclude[];
   routerImports: ExtractedRouterImport[];
   routerConstructorPrefixes: ExtractedRouterConstructorPrefix[];
@@ -56,9 +61,12 @@ export interface WorkerExtractedData {
    * finalize-orchestrator.
    */
   parsedFiles: ParsedFile[];
+  /** Scope-extraction omissions represented by this worker/cache result. */
+  scopeExtractionFailures: string[];
 }
 
 type ParsedGraphNode = ParseWorkerResult['nodes'][number];
+type ParsedGraphRelationship = ParseWorkerResult['relationships'][number];
 
 function compareText(left: string, right: string): number {
   return left < right ? -1 : left > right ? 1 : 0;
@@ -91,6 +99,78 @@ function nodesInSourceOrder(nodes: readonly ParsedGraphNode[]): readonly ParsedG
   return nodes;
 }
 
+function nodeFilePath(node: ParsedGraphNode): string {
+  return typeof node.properties.filePath === 'string' ? node.properties.filePath : '';
+}
+
+/**
+ * Stable path order: files in ordinal path order, each file's items in the
+ * order its parse produced them. Input already in order is returned as is (one
+ * linear check, no copy). Otherwise a sorted copy is returned, so an array the
+ * parse cache may still hold is never reordered in place.
+ */
+function inPathOrder<T>(items: T[], pathOf: (item: T) => string): T[] {
+  for (let index = 1; index < items.length; index++) {
+    if (compareText(pathOf(items[index - 1]), pathOf(items[index])) > 0) {
+      return [...items].sort((left, right) => compareText(pathOf(left), pathOf(right)));
+    }
+  }
+  return items;
+}
+
+/** {@link inPathOrder} for per-file items, which carry their file's path. */
+function byFilePath<T extends { readonly filePath: string }>(items: T[]): T[] {
+  return inPathOrder(items, (item) => item.filePath);
+}
+
+/**
+ * Index of the first item whose file path does not sort before `filePath`, in
+ * an array already in file-path order: where that file's items begin, or would
+ * begin if it has none.
+ */
+function filePathStart(items: readonly { readonly filePath: string }[], filePath: string): number {
+  let low = 0;
+  let high = items.length;
+  while (low < high) {
+    const middle = (low + high) >>> 1;
+    if (compareText(items[middle].filePath, filePath) < 0) low = middle + 1;
+    else high = middle;
+  }
+  return low;
+}
+
+/**
+ * A result's relationships, each with the path of the file whose parse emitted
+ * it. Current workers carry exact origin; old caches fall back to endpoint nodes.
+ */
+function relationshipsByFile(
+  result: ParseWorkerResult,
+): { relationship: ParsedGraphRelationship; filePath: string }[] {
+  const fileOfNode = new Map<string, string>();
+  for (const node of result.nodes) {
+    if (!fileOfNode.has(node.id)) fileOfNode.set(node.id, nodeFilePath(node));
+  }
+  return result.relationships.map((relationship) => ({
+    relationship,
+    filePath:
+      relationship.originFilePath ??
+      fileOfNode.get(relationship.targetId) ??
+      fileOfNode.get(relationship.sourceId) ??
+      '',
+  }));
+}
+
+/** Every result's items as one list; a single result's own array is not copied. */
+function chunkItems<T>(
+  results: readonly ParseWorkerResult[],
+  itemsOf: (r: ParseWorkerResult) => T[] | undefined,
+): T[] {
+  if (results.length === 1) return itemsOf(results[0]) ?? [];
+  const items: T[] = [];
+  for (const result of results) for (const item of itemsOf(result) ?? []) items.push(item);
+  return items;
+}
+
 // ============================================================================
 // Worker-based parallel parsing
 // ============================================================================
@@ -115,7 +195,10 @@ export const mergeChunkResults = (
   const allRoutes: ExtractedRoute[] = [];
   const allFetchCalls: ExtractedFetchCall[] = [];
   const allFetchWrapperDefs: FetchWrapperDef[] = [];
+  const allFetchWrapperCalls: FetchWrapperCall[] = [];
+  const allFetchWrapperReexports: FetchWrapperReexport[] = [];
   const allDecoratorRoutes: ExtractedDecoratorRoute[] = [];
+  const allRouteFacts: { filePath: string; facts: unknown; routePosition: number }[] = [];
   const allRouterIncludes: ExtractedRouterInclude[] = [];
   const allRouterImports: ExtractedRouterImport[] = [];
   const allRouterConstructorPrefixes: ExtractedRouterConstructorPrefix[] = [];
@@ -126,44 +209,71 @@ export const mergeChunkResults = (
   const allORMQueries: ExtractedORMQuery[] = [];
   const fileScopeBindingsByFile: FileScopeBindings[] = [];
   const allParsedFiles: ParsedFile[] = [];
+  const scopeExtractionFailures: string[] = [];
 
-  for (const result of chunkResults) {
-    // Worker jobs and input files are already merged in stable start-index/path
-    // order. Canonicalize the final per-result node boundary once so graph
-    // insertion, cache replay, and first-wins graph indexes share source order.
-    // The common already-ordered path stays allocation-free and linear.
-    for (const node of nodesInSourceOrder(result.nodes)) {
-      graph.addNode({
-        id: node.id,
-        label: node.label as NodeLabel,
-        properties: node.properties,
-      });
+  // A chunk arrives either as a few batched worker results or as one result
+  // per file (the per-file reuse store), and how files are batched depends on
+  // the worker count. A batched result is not in path order: the worker
+  // parses a job's files one grammar at a time, so files that share a
+  // filename language but not a grammar come out grouped by grammar. Graph
+  // nodes, graph relationships, the symbol table and the route registry are
+  // all first-wins, so the chunk is merged in one canonical order however it
+  // arrived: nodes in source order (path, line, id) across the whole chunk,
+  // and relationships, symbols and every per-file list stably by file path.
+  // No result count skips the check; input already in order costs one linear
+  // pass and no copy.
+  const chunkNodes = chunkItems(chunkResults, (result) => result.nodes);
+  const chunkNodesByFile = inPathOrder(chunkNodes, nodeFilePath);
+  for (const node of nodesInSourceOrder(chunkNodes)) {
+    graph.addNode({
+      id: node.id,
+      label: node.label as NodeLabel,
+      properties: node.properties,
+    });
+  }
+  if (chunkNodesByFile === chunkNodes) {
+    // Files arrived in path order, and a result emits its relationships file
+    // by file in the order it emits their nodes: nothing to reorder.
+    for (const result of chunkResults) {
+      for (const { originFilePath: _origin, ...rel } of result.relationships)
+        graph.addRelationship(rel);
     }
-    for (const rel of result.relationships) {
+  } else {
+    const chunkRelationships = chunkResults.flatMap(relationshipsByFile);
+    for (const { relationship } of byFilePath(chunkRelationships)) {
+      const { originFilePath: _origin, ...rel } = relationship;
       graph.addRelationship(rel);
     }
-    for (const sym of result.symbols) {
-      symbolTable.add(sym.filePath, sym.name, sym.nodeId, sym.type, {
-        parameterCount: sym.parameterCount,
-        requiredParameterCount: sym.requiredParameterCount,
-        parameterTypes: sym.parameterTypes,
-        parameterTypeClasses: sym.parameterTypeClasses,
-        returnType: sym.returnType,
-        declaredType: sym.declaredType,
-        templateArguments: sym.templateArguments,
-        ownerId: sym.ownerId,
-        qualifiedName: sym.qualifiedName,
-        isDeleted: sym.isDeleted,
-      });
+  }
+  for (const sym of byFilePath(chunkItems(chunkResults, (result) => result.symbols))) {
+    symbolTable.add(sym.filePath, sym.name, sym.nodeId, sym.type, {
+      parameterCount: sym.parameterCount,
+      requiredParameterCount: sym.requiredParameterCount,
+      parameterTypes: sym.parameterTypes,
+      parameterTypeClasses: sym.parameterTypeClasses,
+      returnType: sym.returnType,
+      declaredType: sym.declaredType,
+      templateArguments: sym.templateArguments,
+      ownerId: sym.ownerId,
+      qualifiedName: sym.qualifiedName,
+      isDeleted: sym.isDeleted,
+    });
+  }
+  if (exportedTypeMap) {
+    // Each file's nodes in the order its parse produced them (a later export
+    // of the same name wins within a file); files in path order.
+    for (const node of chunkNodesByFile) {
+      accumulateExportedTypesFromParsedNode(exportedTypeMap, node, symbolTable);
     }
-    if (exportedTypeMap) {
-      for (const node of result.nodes) {
-        accumulateExportedTypesFromParsedNode(exportedTypeMap, node, symbolTable);
-      }
-    }
+  }
+
+  for (const result of chunkResults) {
     for (const item of result.routes) allRoutes.push(item);
     for (const item of result.fetchCalls) allFetchCalls.push(item);
     for (const item of result.fetchWrapperDefs ?? []) allFetchWrapperDefs.push(item);
+    for (const item of result.fetchWrapperCalls ?? []) allFetchWrapperCalls.push(item);
+    for (const item of result.fetchWrapperReexports ?? []) allFetchWrapperReexports.push(item);
+    for (const item of result.routeFacts ?? []) allRouteFacts.push(item);
     for (const item of result.decoratorRoutes) allDecoratorRoutes.push(item);
     for (const item of result.routerIncludes ?? []) allRouterIncludes.push(item);
     for (const item of result.routerImports ?? []) allRouterImports.push(item);
@@ -178,33 +288,53 @@ export const mergeChunkResults = (
     if (result.fileScopeBindings)
       for (const item of result.fileScopeBindings) fileScopeBindingsByFile.push(item);
     if (result.parsedFiles) for (const item of result.parsedFiles) allParsedFiles.push(item);
+    for (const filePath of result.scopeExtractionFailures ?? []) {
+      scopeExtractionFailures.push(filePath);
+    }
   }
 
+  // A file's route facts resolve into routes inserted at `routePosition`, the
+  // index in this chunk's decorator routes where that file's own decorator
+  // routes begin (the worker records it before extracting them). Reordering the
+  // decorator routes moves those starts, so each position is recomputed against
+  // the final order: the start of the file's routes, or where they would start
+  // when the file has none. That depends only on the paths, never on arrival.
+  // The arriving position is relative to its own result and is not read here.
+  const decoratorRoutes = byFilePath(allDecoratorRoutes);
+  const routeFacts = byFilePath(allRouteFacts).map((item) => ({
+    ...item,
+    routePosition: filePathStart(decoratorRoutes, item.filePath),
+  }));
+
   return {
-    routes: allRoutes,
-    fetchCalls: allFetchCalls,
-    fetchWrapperDefs: allFetchWrapperDefs,
-    decoratorRoutes: allDecoratorRoutes,
-    routerIncludes: allRouterIncludes,
-    routerImports: allRouterImports,
-    routerConstructorPrefixes: allRouterConstructorPrefixes,
-    routerModuleAliases: allRouterModuleAliases,
-    moduleConstants: allModuleConstants,
-    toolDefs: allToolDefs,
-    ormQueries: allORMQueries,
-    springTypes: allSpringTypes,
-    fileScopeBindings: fileScopeBindingsByFile,
-    parsedFiles: allParsedFiles,
+    routes: byFilePath(allRoutes),
+    fetchCalls: byFilePath(allFetchCalls),
+    fetchWrapperDefs: byFilePath(allFetchWrapperDefs),
+    fetchWrapperCalls: byFilePath(allFetchWrapperCalls),
+    fetchWrapperReexports: byFilePath(allFetchWrapperReexports),
+    decoratorRoutes,
+    routeFacts,
+    routerIncludes: byFilePath(allRouterIncludes),
+    routerImports: byFilePath(allRouterImports),
+    routerConstructorPrefixes: byFilePath(allRouterConstructorPrefixes),
+    routerModuleAliases: byFilePath(allRouterModuleAliases),
+    moduleConstants: byFilePath(allModuleConstants),
+    toolDefs: byFilePath(allToolDefs),
+    ormQueries: byFilePath(allORMQueries),
+    springTypes: byFilePath(allSpringTypes),
+    fileScopeBindings: byFilePath(fileScopeBindingsByFile),
+    parsedFiles: byFilePath(allParsedFiles),
+    scopeExtractionFailures: inPathOrder(scopeExtractionFailures, (filePath) => filePath),
   };
 };
 
 /**
- * Dispatch a chunk's files to the worker pool and return the RAW per-worker
- * results, WITHOUT merging them into the graph. Split out from
- * {@link processParsing} so the parse loop can overlap one chunk's
- * merge (main-thread, via {@link mergeChunkResults}) with the NEXT chunk's
- * worker parse — the merge is the only remaining serial main-thread step once
- * ParsedFile serialization moved into the workers (#worker-idle pipelining).
+ * Dispatch ONE chunk's files to the worker pool and return the RAW per-worker
+ * results, WITHOUT merging them into the graph. A thin single-group wrapper
+ * over {@link dispatchChunkParseRound}, used by {@link processParsing}'s
+ * one-shot path. The chunk-to-chunk overlap this once described now lives in
+ * `parse-impl.ts` at ROUND granularity (`startRound` / `drainRound` /
+ * `closeRound`), which batches several chunks into one dispatch.
  * Returns `[]` for an all-unparseable chunk (the caller merges `[]` → empty).
  */
 export const dispatchChunkParse = async (
@@ -220,26 +350,53 @@ export const dispatchChunkParse = async (
    */
   chunkHash?: string,
 ): Promise<ParseWorkerResult[]> => {
-  const parseableFiles: ParseWorkerInput[] = [];
-  for (const file of files) {
-    const lang = getLanguageFromFilename(file.path);
-    if (lang) parseableFiles.push({ path: file.path, content: file.content });
-  }
-  if (parseableFiles.length === 0) return [];
-
-  const total = files.length;
-  const chunkResults = await workerPool.dispatch<ParseWorkerInput, ParseWorkerResult>(
-    parseableFiles,
-    (filesProcessed) => {
-      onFileProgress?.(Math.min(filesProcessed, total), total, 'Parsing...');
-    },
-    chunkHash,
+  const [chunkResults = []] = await dispatchChunkParseRound(
+    [{ items: files, chunkHash }],
+    workerPool,
+    onFileProgress,
   );
 
   // Capture raw results for the incremental parse cache before merging.
   if (outRawResults) {
     for (const r of chunkResults) outRawResults.push(r);
   }
+  return chunkResults;
+};
+
+/**
+ * Dispatch SEVERAL parse-cache chunks as one pool round and return their raw
+ * results, one array per input group in input order.
+ *
+ * `WorkerPool.dispatch` is a barrier, so one round-trip per chunk leaves most
+ * slots idle whenever a chunk is smaller than the pool — which stable
+ * `(language, hash(path) % 128)` packs usually are. Batching chunks into one
+ * `dispatchGroups` call removes those barriers; jobs are still cut at chunk
+ * boundaries, so every result stays attributable to the chunk whose cache key
+ * owns it.
+ */
+export const dispatchChunkParseRound = async (
+  groups: ReadonlyArray<DispatchGroup<ParseWorkerInput>>,
+  workerPool: WorkerPool,
+  onFileProgress?: FileProgressCallback,
+): Promise<ParseWorkerResult[][]> => {
+  const dispatchGroups: DispatchGroup<ParseWorkerInput>[] = groups.map((group) => {
+    const items: ParseWorkerInput[] = [];
+    for (const file of group.items) {
+      const lang = getLanguageForFileContent(file.path, file.content);
+      if (lang) items.push(file);
+    }
+    return { items, chunkHash: group.chunkHash };
+  });
+  const total = groups.reduce((sum, group) => sum + group.items.length, 0);
+  if (dispatchGroups.every((group) => group.items.length === 0)) return groups.map(() => []);
+
+  const perGroup = await workerPool.dispatchGroups<ParseWorkerInput, ParseWorkerResult>(
+    dispatchGroups,
+    (filesProcessed) => {
+      onFileProgress?.(Math.min(filesProcessed, total), total, 'Parsing...');
+    },
+  );
+  const chunkResults = perGroup.flat();
 
   // Skipped-language telemetry (worker output, independent of the merge).
   const skippedLanguages = new Map<string, number>();
@@ -304,7 +461,7 @@ export const dispatchChunkParse = async (
   }
 
   onFileProgress?.(total, total, 'done');
-  return chunkResults;
+  return perGroup;
 };
 
 // ============================================================================

@@ -1,14 +1,14 @@
 import * as fs from 'node:fs';
 import * as fsp from 'node:fs/promises';
 import * as path from 'node:path';
-import * as os from 'node:os';
 import type { ContractRegistry } from './types.js';
 import { writeFileAtomic } from '../../storage/fs-atomic.js';
+import { getGlobalDir } from '../../storage/global-dir.js';
 
 export const CONTRACTS_FILE = 'contracts.json';
 
 export function getDefaultGitnexusDir(): string {
-  return process.env.GITNEXUS_HOME || path.join(os.homedir(), '.gitnexus');
+  return getGlobalDir();
 }
 
 export function getGroupsBaseDir(gitnexusDir?: string): string {
@@ -96,15 +96,11 @@ packages: {}
 
 detect:
   http: true
+  graphql: false
   grpc: true
   topics: true
-  shared_libs: true
-  embedding_fallback: true
 
 matching:
-  bm25_threshold: 0.7
-  embedding_threshold: 0.65
-  max_candidates_per_step: 3
   # exclude_links_paths: [/ping, /health, /healthcheck]
   # exclude_links_param_only_paths: false
 `;
