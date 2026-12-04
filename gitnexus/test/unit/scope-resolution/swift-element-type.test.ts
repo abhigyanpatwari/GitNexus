@@ -1,8 +1,9 @@
 /**
- * Swift's `elementTypeOf` answers only the index route, and only for array
- * sugar: a subscript on `[User]` (also `[User]?` / `[User]!`) reads `User`.
- * A dictionary is keyed and a generic spelling is not parsed, so both decline,
- * as does every other route — the receiver fold then records the call as an
+ * Swift's `elementTypeOf` answers only the index route, and only for an array
+ * spelling: a subscript on `[User]`, `Array<User>` or `Swift.Array<User>` (each
+ * also optional: `?` / `!`) reads `User`. A dictionary is keyed and every other
+ * generic (`Set`, `ContiguousArray`, ...) is not an array, so they decline, as
+ * does every other route — the receiver fold then records the call as an
  * unresolved receiver instead of typing it.
  */
 import { describe, it, expect } from 'vitest';
