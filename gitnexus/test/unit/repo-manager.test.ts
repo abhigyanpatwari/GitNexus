@@ -1796,6 +1796,30 @@ describe('resolveRegistryEntry (#664)', () => {
     expect(hit.path).toBe(pathW);
     expect(hit.name).toBe('website');
   });
+
+  it('an empty target is a miss, even from inside a registered repository', () => {
+    // `path.resolve('')` is the working directory, so the path tier used to
+    // answer `gitnexus remove ""` with the repository the caller stood in.
+    const here: RegistryEntry = {
+      name: 'here',
+      path: process.cwd(),
+      storagePath: path.join(process.cwd(), '.gitnexus'),
+      indexedAt: '2026-04-18T00:00:00.000Z',
+      lastCommit: 'eeeeeee',
+    };
+    // The working directory still resolves when it is named.
+    expect(resolveRegistryEntry([here], '.')).toBe(here);
+    expect(resolveRegistryEntry([here], process.cwd())).toBe(here);
+
+    expect(() => resolveRegistryEntry([here], '')).toThrow(RegistryNotFoundError);
+    try {
+      resolveRegistryEntry([here], '');
+    } catch (e) {
+      const err = e as RegistryNotFoundError;
+      expect(err.target).toBe('');
+      expect(err.availableNames).toEqual(['here']);
+    }
+  });
 });
 
 // ─── canonicalizePath (#1003 review — @evander-wang / @magyargergo) ──

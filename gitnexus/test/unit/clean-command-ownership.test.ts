@@ -9,6 +9,7 @@ import fs from 'node:fs/promises';
 import path from 'node:path';
 import { afterEach, beforeEach, describe, expect, it, vi } from 'vitest';
 import { cleanCommand } from '../../src/cli/clean.js';
+import { t } from '../../src/cli/i18n/index.js';
 import { createTempDir, type TestDBHandle } from '../helpers/test-db.js';
 import { initGitRepo } from '../helpers/temp-git-repo.js';
 
@@ -173,6 +174,27 @@ describe('cleanCommand named branch empty-dir cleanup (#3331)', () => {
     await expect(fs.access(path.join(storagePath, 'branches'))).rejects.toBeTruthy();
     await expect(fs.access(path.join(storagePath, 'gitnexus.json'))).resolves.toBeUndefined();
   });
+
+  it.each([{ force: true }, { force: false }])(
+    'an empty --branch names no branch and deletes nothing (force: $force)',
+    async ({ force }) => {
+      // `--branch "$BRANCH"` with an unset variable. Read as "no --branch", it
+      // fell through to the default arm, which deletes the whole index.
+      const { readRegistry } = await import('../../src/storage/repo-manager.js');
+      const before = await readRegistry();
+      expect(before).toHaveLength(1);
+
+      await cleanCommand({ branch: '', force });
+
+      await expect(fs.access(path.join(storagePath, 'gitnexus.json'))).resolves.toBeUndefined();
+      await expect(fs.access(path.join(storagePath, 'branches'))).resolves.toBeUndefined();
+      expect(await readRegistry()).toEqual(before);
+      // Answered like any other name that no index is recorded under.
+      expect(vi.mocked(console.log).mock.calls).toEqual([
+        [t('clean.branchNotIndexed', { branch: '' })],
+      ]);
+    },
+  );
 
   it.each(['branch', 'stale'])(
     'cleans a damaged generation pointer through %s without following it',

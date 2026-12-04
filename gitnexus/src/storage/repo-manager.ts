@@ -1669,13 +1669,19 @@ export const resolveRegistryEntry = (entries: RegistryEntry[], target: string): 
   // Canonicalising the STORED entry (not just the input) is what gives
   // us backward-compat for registries written by versions that only
   // ran `path.resolve` — both get canonicalised here at compare time.
-  const canonicalTarget = canonicalizePath(target);
-  const pathMatch = entries.find((e) => {
-    const a = canonicalizePath(e.path);
-    const b = canonicalTarget;
-    return registryPathEquals(a, b);
-  });
-  if (pathMatch) return pathMatch;
+  //
+  // An empty target is not a path: `path.resolve('')` is the working
+  // directory, which would make `remove ""` delete the index of whichever
+  // repository the caller stands in.
+  if (target !== '') {
+    const canonicalTarget = canonicalizePath(target);
+    const pathMatch = entries.find((e) => {
+      const a = canonicalizePath(e.path);
+      const b = canonicalTarget;
+      return registryPathEquals(a, b);
+    });
+    if (pathMatch) return pathMatch;
+  }
 
   // Tier 2: name match. Case-insensitive on all platforms — registry
   // name collisions are already filtered case-insensitively in
