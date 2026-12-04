@@ -948,8 +948,14 @@ describe('CLI end-to-end', () => {
       const parent = path.dirname(repo);
 
       try {
-        const analyzed = runCliWithEnv(['analyze'], repo, { GITNEXUS_HOME: gnHome }, 60000);
-        if (analyzed.status === null) return;
+        // A timed-out subprocess fails this test instead of ending it: with no
+        // index there is nothing left for it to check. The setup is retried
+        // first, as `beforeAll` does, so a loaded runner gets three chances.
+        const analyze = () => runCliWithEnv(['analyze'], repo, { GITNEXUS_HOME: gnHome }, 60000);
+        let analyzed = analyze();
+        for (let attempt = 1; attempt < 3 && analyzed.status !== 0; attempt++) {
+          analyzed = analyze();
+        }
         expect(
           analyzed.status,
           [
@@ -973,7 +979,6 @@ describe('CLI end-to-end', () => {
         ];
         for (const { args, says } of runs) {
           const result = runCliWithEnv(args, repo, { GITNEXUS_HOME: gnHome }, 15000);
-          if (result.status === null) return;
           const label = `gitnexus ${args.map((arg) => arg || '""').join(' ')}`;
           const output = `${result.stdout}${result.stderr}`;
           expect(result.status, `${label}\n${output}`).toBe(0);
@@ -987,7 +992,7 @@ describe('CLI end-to-end', () => {
         cleanupTempDirSync(gnHome);
         cleanupTempDirSync(parent);
       }
-    }, 180000); // 3-min budget (1 × ~60s analyze + 4 fast calls)
+    }, 300000); // 5-min budget (up to 3 × 60s analyze + 4 fast calls)
   });
 
   // ─── clean --all: same safety guard applies (#1003 review) ───────
