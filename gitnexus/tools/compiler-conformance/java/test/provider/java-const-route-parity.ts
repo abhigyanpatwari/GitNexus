@@ -17,11 +17,15 @@
  *     floor, and the branch that makes the 1-arg guards blind);
  *   • an empty-valued constant behaves as the literal `""` on each side;
  *   • a Feign interface whose prefix is a constant (`@RequestMapping` or
- *     `@FeignClient(path)`) publishes no consumer;
- *   • under an array-form class prefix ingestion emits nothing; the group side
- *     emits the cross-product of the LITERAL elements, and nothing only when
- *     no element is a literal (a mixed array keeps its literal arm, as `main`
- *     does);
+ *     `@FeignClient(path)`) publishes no consumer, `@RequestLine` included,
+ *     unless a literal `@FeignClient(path)` wins over a constant
+ *     `@RequestMapping`;
+ *   • under an array-form class prefix ingestion emits nothing, unless every
+ *     element is a literal spelling the same prefix (`{"", "/"}`); the group
+ *     side emits the cross-product of the LITERAL elements, and nothing only
+ *     when no element is a literal (a mixed array keeps its literal arm, as
+ *     `main` does);
+ *   • constant arrays under non-route members (`produces`, …) change nothing;
  *   • literal routes are untouched.
  */
 
@@ -398,6 +402,9 @@ public class ApiPaths {
   public static final String V2 = "/api/v2";
   public static final String ROOT = "";
   public static final String ITEMS = "/items";
+  public static final String JSON = "application/json";
+  public static final String H = "X-Api=1";
+  public static final String P = "v=1";
 }`;
 
 const CLIENT = 'src/main/java/com/example/BooksClient.java';
@@ -424,7 +431,19 @@ describe('a Feign interface prefix that cannot be folded suppresses its consumer
   // unprefixed path, which the remote service does not serve. Ingestion skips
   // interfaces entirely, so these rows are group-side only.
 
+  /** Premise for the `[]` rows: the same client without a prefix emits all five. */
+  const assertUnprefixedClientEmits = async (): Promise<void> => {
+    assert.deepEqual(
+      await groupConsumers({
+        [CONSTS]: SHAPES_CONSTS,
+        [CLIENT]: feignClient('@FeignClient(name = "books")'),
+      }),
+      ['DELETE /x', 'GET /', 'PATCH /items', 'POST /', 'PUT /'],
+    );
+  };
+
   it('emits no consumer under @RequestMapping(ApiPaths.V1)', async () => {
+    await assertUnprefixedClientEmits();
     const files = {
       [CONSTS]: SHAPES_CONSTS,
       [CLIENT]: feignClient('@FeignClient(name = "books")\n@RequestMapping(ApiPaths.V1)'),
@@ -433,6 +452,7 @@ describe('a Feign interface prefix that cannot be folded suppresses its consumer
   });
 
   it('emits no consumer under @FeignClient(path = ApiPaths.V1)', async () => {
+    await assertUnprefixedClientEmits();
     const files = {
       [CONSTS]: SHAPES_CONSTS,
       [CLIENT]: feignClient('@FeignClient(name = "books", path = ApiPaths.V1)'),
@@ -573,6 +593,11 @@ describe('an array-form class prefix is not a known single prefix', () => {
   // must not emit the methods unprefixed, whatever the method path shape.
 
   it('suppresses every route under an array of constants on both sides', async () => {
+    // Premise: the same controller without a prefix emits all five routes.
+    const unprefixed = { [CONSTS]: SHAPES_CONSTS, [CTL]: shapesController('') };
+    assert.equal((await groupProviders(unprefixed)).length, 5);
+    assert.equal(ingestionRoutes(unprefixed).length, 5);
+
     const files = {
       [CONSTS]: SHAPES_CONSTS,
       [CTL]: shapesController('@RequestMapping({ApiPaths.V1, ApiPaths.V2})'),
@@ -581,21 +606,56 @@ describe('an array-form class prefix is not a known single prefix', () => {
     assert.deepEqual(ingestionRoutes(files), []);
   });
 
-  it('keeps the group literal arm of a mixed literal-and-constant array; ingestion emits nothing', async () => {
-    // Spring serves every method under `/a`, so the group side keeps that arm,
-    // as `main` does; only the constant's half stays missing.
-    const files = {
+  for (const mapping of [
+    '@RequestMapping({"/a", ApiPaths.V2})',
+    '@RequestMapping({ApiPaths.V2, "/a"})',
+    '@RequestMapping(path = {"/a", ApiPaths.V2})',
+  ]) {
+    it(`keeps the group literal arm of ${mapping}; ingestion emits nothing`, async () => {
+      // Spring serves every method under `/a`, so the group side keeps that
+      // arm, as `main` does; only the constant's half stays missing. Element
+      // order and the named key must not change the answer.
+      const files = { [CONSTS]: SHAPES_CONSTS, [CTL]: shapesController(mapping) };
+      assert.deepEqual(await groupProviders(files), [
+        'DELETE /a/x',
+        'GET /a/',
+        'PATCH /a/items',
+        'POST /a/',
+        'PUT /a/',
+      ]);
+      assert.deepEqual(ingestionRoutes(files), []);
+    });
+  }
+
+  it('ignores constant arrays under the non-route members of the class mapping', async () => {
+    // `produces`, `consumes`, `headers` and `params` are not paths. Their
+    // constant arrays must not make the `/a` prefix look unknown on either side.
+    const literalOnly = {
       [CONSTS]: SHAPES_CONSTS,
-      [CTL]: shapesController('@RequestMapping({"/a", ApiPaths.V2})'),
+      [CTL]: shapesController('@RequestMapping(path = "/a")'),
     };
-    assert.deepEqual(await groupProviders(files), [
+    const withConstants = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesController(
+        '@RequestMapping(path = "/a", produces = {ApiPaths.JSON}, consumes = {ApiPaths.JSON}, headers = {ApiPaths.H}, params = {ApiPaths.P})',
+      ),
+    };
+    assert.deepEqual(await groupProviders(literalOnly), [
       'DELETE /a/x',
       'GET /a/',
       'PATCH /a/items',
       'POST /a/',
       'PUT /a/',
     ]);
-    assert.deepEqual(ingestionRoutes(files), []);
+    assert.deepEqual(ingestionRoutes(literalOnly), [
+      'DELETE /a/x',
+      'GET /a',
+      'PATCH /a/items',
+      'POST /a',
+      'PUT /a',
+    ]);
+    assert.deepEqual(await groupProviders(withConstants), await groupProviders(literalOnly));
+    assert.deepEqual(ingestionRoutes(withConstants), ingestionRoutes(literalOnly));
   });
 
   it('keeps the group cross-product under an array of literals; ingestion emits nothing', async () => {
