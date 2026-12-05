@@ -3180,6 +3180,127 @@ describe('Kotlin package-qualified factory result types (#3498 follow-up)', () =
   });
 });
 
+describe('Kotlin same-package top-level function calls', () => {
+  let result: PipelineResult;
+  const billing = 'src/main/kotlin/com/acme/billing';
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'kotlin-same-package-top-level-calls'),
+      () => {},
+    );
+  }, 60000);
+
+  const targetsOf = (source: string) =>
+    getRelationships(result, 'CALLS')
+      .filter((c) => c.source === source)
+      .map((c) => `${c.target} → ${c.targetFilePath}`)
+      .sort();
+
+  it('resolves unimported calls to top-level functions in a sibling file', () => {
+    expect(targetsOf('render')).toEqual([
+      `computeTotal → ${billing}/Money.kt`,
+      `formatCents → ${billing}/Money.kt`,
+    ]);
+  });
+
+  it('keeps explicit imports and members ahead of same-package functions', () => {
+    expect(targetsOf('print')).toEqual([
+      `computeTotal → ${billing}/Receipt.kt`,
+      'formatCents → src/main/kotlin/com/acme/other/Fmt.kt',
+    ]);
+  });
+
+  it('does not offer a private function to another file', () => {
+    expect(targetsOf('round')).toEqual([]);
+  });
+
+  it('does not offer a test source set function to production code', () => {
+    expect(targetsOf('samples')).toEqual([]);
+  });
+
+  it('prefers a production import over a same-package commonTest function', () => {
+    expect(targetsOf('productionLookup')).toEqual([
+      'testShadow → lib/src/commonMain/kotlin/fallback/Defaults.kt',
+    ]);
+  });
+
+  it('keeps JVM and iOS sibling declarations out of each other’s compilations', () => {
+    const shared = 'lib/src/commonMain/kotlin/fallback/Defaults.kt';
+    expect(targetsOf('jvmPlatformLookup')).toEqual([`iosOnlyName → ${shared}`]);
+    expect(targetsOf('iosPlatformLookup')).toEqual([`jvmOnlyName → ${shared}`]);
+    expect(targetsOf('jvmPlatformControl')).toEqual([
+      'jvmOnlyName → lib/src/jvmMain/kotlin/api/JvmBindings.kt',
+    ]);
+  });
+
+  it.each([
+    ['androidUnitLookup', 'androidUnitTest'],
+    ['androidInstrumentedLookup', 'androidInstrumentedTest'],
+    ['androidDebugLookup', 'androidDebug'],
+  ])('resolves %s from %s to the public commonMain declaration', (caller, sourceSet) => {
+    const calls = getRelationships(result, 'CALLS').filter(({ source }) => source === caller);
+    expect(
+      calls.map(({ sourceFilePath, target, targetFilePath }) => [
+        sourceFilePath,
+        target,
+        targetFilePath,
+      ]),
+    ).toEqual([
+      [
+        `lib/src/${sourceSet}/kotlin/api/Lookup.kt`,
+        'iosOnlyName',
+        'lib/src/commonMain/kotlin/fallback/Defaults.kt',
+      ],
+    ]);
+  });
+
+  it('resolves internal functions only within their Gradle project', () => {
+    expect(targetsOf('foreignLookup')).toEqual([
+      'moduleScoped → lib/src/commonMain/kotlin/fallback/Defaults.kt',
+    ]);
+    expect(targetsOf('localLookup')).toEqual([
+      'localInternal → lib/src/commonMain/kotlin/api/Module.kt',
+    ]);
+    expect(targetsOf('testLookup')).toEqual([
+      'localInternal → lib/src/commonMain/kotlin/api/Module.kt',
+    ]);
+    expect(targetsOf('publicLookup')).toEqual([
+      'publicSibling → other/src/commonMain/kotlin/api/Sibling.kt',
+    ]);
+  });
+
+  it('limits package-star fallback to accessible functions of the imported package', () => {
+    expect(targetsOf('ownWildcardLookup')).toEqual([
+      'wildcardInternal → lib/src/commonMain/kotlin/fallback/Defaults.kt',
+    ]);
+    expect(targetsOf('privateWildcardLookup')).toEqual([]);
+    expect(targetsOf('foreignWildcardLookup')).toEqual([]);
+    expect(targetsOf('objectStarLookup')).toEqual([]);
+  });
+
+  it('recognizes commented generic functions and leaves extensions out of free calls', () => {
+    expect(targetsOf('genericLookup')).toEqual([
+      'identityOf → lib/src/commonMain/kotlin/api/Module.kt',
+    ]);
+    expect(targetsOf('dottedLookup')).toEqual([
+      'dottedName → lib/src/commonMain/kotlin/fallback/Defaults.kt',
+    ]);
+  });
+
+  it('does not bind a call without a receiver to an extension function', () => {
+    expect(targetsOf('label')).toEqual([]);
+  });
+
+  it('lets a test source set call production functions of its package', () => {
+    expect(targetsOf('closes')).toEqual([
+      `computeTotal → ${billing}/Money.kt`,
+      `formatCents → ${billing}/Money.kt`,
+      'sampleAmounts → src/test/kotlin/com/acme/billing/Samples.kt',
+    ]);
+  });
+});
+
 it('matches nullable generic method parameters across inheritance', async () => {
   const { graph } = await runPipelineFromRepo(
     path.join(FIXTURES, '..', 'nullable-heritage', 'kotlin'),
@@ -3271,5 +3392,314 @@ class WrongProjection : Mid<String>() {
         `Method:Valid.kt:Callbacks.select#2~Box<A>?,${callback}`,
       ]),
     ]);
+  });
+});
+
+describe('Kotlin protected nested SAM visibility', () => {
+  const fixture = useFixture('kotlin-protected-sam', {
+    'Base.kt': `package api
+open class Base {
+    protected fun interface Action { fun run(): Int }
+}`,
+    'Child.kt': `package client
+import api.Base
+import api.Base.Action
+class Child : Base() {
+    fun subclassCall(): Int {
+        fun accept(vararg xs: Int, action: Action) = action.run() + xs.size
+        return accept(1) { 10 }
+    }
+}`,
+    'Unrelated.kt': `package client
+import api.Base.Action
+class Unrelated {
+    fun unrelatedCall(): Int {
+        fun accept(vararg xs: Int, action: Action) = action.run() + xs.size
+        return accept(1) { 10 }
+    }
+}`,
+    'Partial.kt': `package client
+import api.Base.Action
+import external.Offsite
+class Partial : Offsite() {
+    fun partialCall(): Int {
+        fun accept(vararg xs: Int, action: Action) = action.run() + xs.size
+        return accept(1) { 12 }
+    }
+}`,
+  });
+
+  it('keeps subclass calls, rejects unrelated owners and leaves missing ancestry undecided', () => {
+    const calls = getRelationships(fixture(), 'CALLS').filter((edge) => edge.target === 'accept');
+    expect(calls.map((edge) => [edge.source, edge.rel.targetId]).sort()).toEqual([
+      ['partialCall', 'Method:Partial.kt:Partial.partialCall.accept@5:8'],
+      ['subclassCall', 'Method:Child.kt:Child.subclassCall.accept@5:8'],
+    ]);
+  });
+});
+
+describe('Kotlin constructor and same-named sibling functions', () => {
+  const fixture = useFixture('kotlin-type-function-arity', {
+    'src/main/kotlin/p/Overloads.kt': `package p
+fun choose(vararg xs: Int, label: String) = label
+fun choose(value: Int) = value
+fun localChoice(value: Int) = choose(value)
+fun pick(vararg xs: Int, label: String) = label
+fun fromVarargFile(value: Int) = pick(value)`,
+    'src/main/kotlin/p/Ordinary.kt': `package p
+fun pick(value: Int) = value
+fun fromOrdinaryNamed() = pick(label = "ok")`,
+    'src/main/kotlin/p/OtherCalls.kt': `package p
+fun siblingChoice(value: Int) = choose(value)
+fun fromThirdFile(value: Int) = pick(value)
+fun namedOnly() = pick(label = "ok")
+fun sameFileOnly() = choose(label = "ok")
+fun wrongName() = pick(other = "invalid")`,
+    'src/main/kotlin/amb/A.kt': `package amb
+fun clash(vararg xs: Int, label: String) = label`,
+    'src/main/kotlin/amb/B.kt': `package amb
+fun clash(value: Int?) = value`,
+    'src/main/kotlin/amb/C.kt': `package amb
+fun clash(value: String?) = value`,
+    'src/main/kotlin/amb/D.kt': `package amb
+fun ambiguousCall() = clash(null)`,
+    'src/main/kotlin/p/CallbackTypes.kt': `package p
+class Payload
+fun pickTail(vararg values: Int, done: StringBuilder) = done.length
+fun interface RemoteRunner { fun run(): Int }
+typealias RemoteRunnerAlias = RemoteRunner
+typealias RemoteDone = () -> Int`,
+    'src/main/kotlin/imported/Callback.kt': `package imported
+fun interface ImportedCallback { fun run(): Int }`,
+    'src/main/kotlin/p/Tails.kt': `package p
+import imported.ImportedCallback as ImportedRun
+typealias Done = () -> Int
+fun interface Runner { fun run(): Int }
+fun trailing(vararg values: Int, required: String) = values.size
+fun defaultTail(vararg values: String, optional: String = "") = values.size
+fun fixedNumber(required: Int, optional: Int = 0) = required + optional
+fun fixedCallback(required: Int, done: () -> Int) = done()
+fun fixedNominal(required: Int, done: RemoteRunner) = done.run()
+fun fixedAny(required: Int, done: Any) = done
+fun fixedExternal(required: Int, done: java.lang.Runnable) = done.run()
+fun fixedPayload(required: Int, done: Payload) = done
+fun externalTail(vararg values: Int, label: String, done: java.lang.Runnable) = done.run()
+fun optionalNumber(vararg values: Int, tail: Int = 0) = tail
+fun optionalCallback(vararg values: Int, done: () -> Int = { 0 }) = done()
+fun optionalSam(vararg values: Int, done: Runner = Runner { 0 }) = done.run()
+fun callbackVararg(vararg values: () -> Int) = values.size
+fun anyTail(vararg values: Int, tail: Any) = tail
+fun arrayTail(vararg values: Int, tail: Array<String>) = tail.size
+fun listTail(vararg values: Int, tail: List<String>) = tail.size
+fun qualifiedListTail(vararg values: Int, tail: kotlin.collections.List<String>?) = tail?.size
+fun callbackArrayTail(vararg values: Int, tail: Array<() -> Unit>) = tail.size
+fun samCallback(vararg values: Int, done: Runner) = done.run()
+fun numberTail(vararg values: Int, tail: Number) = tail
+fun builderTail(vararg values: Int, tail: StringBuilder) = tail.length
+fun payloadTail(vararg values: Int, tail: Payload) = tail
+fun remoteSam(vararg values: Int, done: RemoteRunner) = done.run()
+fun remoteSamAlias(vararg values: Int, done: RemoteRunnerAlias) = done.run()
+fun remoteAlias(vararg values: Int, done: p.RemoteDone?) = done?.invoke()
+fun importedSam(vararg values: Int, done: ImportedRun) = done.run()
+fun pickTail(vararg values: Int, done: () -> Int) = done()
+fun bothCallable(vararg values: Int, done: Runner) = done.run()
+fun bothCallable(vararg values: Int, done: RemoteRunner) = done.run()
+fun primitiveArrayTail(vararg values: Int, tail: kotlin.IntArray?) = tail?.size
+fun callback(vararg values: Int, done: () -> Int) = done()
+fun aliasCallback(vararg values: Int, done: Done) = done()
+fun twoTails(vararg values: Int, label: String, done: () -> Int) = done()
+fun optionalLast(vararg values: Int, label: String, done: () -> Int = { 0 }) = done()`,
+    'src/main/kotlin/p/TailCalls.kt': `package p
+fun validNamed(xs: IntArray) = trailing(*xs, required = "ok")
+fun invalidPositional(xs: IntArray) = trailing(*xs, "extra")
+fun validNoSpread() = trailing(1, required = "ok")
+fun invalidNoSpread() = trailing(1, "extra")
+fun invalidMissing(xs: IntArray) = trailing(*xs)
+fun invalidScalarLambda(xs: IntArray) = trailing(*xs) { 1 }
+fun outsideAny(xs: IntArray) = anyTail(*xs) { 1 }
+fun invalidArrayLambda(xs: IntArray) = arrayTail(*xs) { "x" }
+fun invalidPrimitiveArrayLambda(xs: IntArray) = primitiveArrayTail(*xs) { 1 }
+fun invalidListLambda(xs: IntArray) = listTail(*xs) { "x" }
+fun invalidQualifiedListLambda(xs: IntArray) = qualifiedListTail(*xs) { "x" }
+fun invalidCallbackArrayLambda(xs: IntArray) = callbackArrayTail(*xs) { {} }
+fun samLambda(xs: IntArray) = samCallback(*xs) { 1 }
+fun invalidNumber(xs: IntArray) = numberTail(*xs) { 1 }
+fun invalidBuilder(xs: IntArray) = builderTail(*xs) { 1 }
+fun invalidPayload(xs: IntArray) = payloadTail(*xs) { 1 }
+fun useRemoteSam(xs: IntArray) = remoteSam(*xs) { 1 }
+fun useRemoteSamAlias(xs: IntArray) = remoteSamAlias(*xs) { 1 }
+fun useRemoteAlias(xs: IntArray) = remoteAlias(*xs) { 1 }
+fun useImportedSam(xs: IntArray) = importedSam(*xs) { 1 }
+fun chooseCallable(xs: IntArray) = pickTail(*xs) { 1 }
+fun ambiguousCallback(xs: IntArray) = bothCallable(*xs) { 1 }
+fun namedArray(xs: IntArray, arr: Array<String>) = arrayTail(*xs, tail = arr)
+fun fixedScalarLambda() = fixedNumber(1) { 2 }
+fun fixedDirectLambda() = fixedCallback(1) { 2 }
+fun fixedSamLambda() = fixedNominal(1) { 2 }
+fun fixedAnyLambda() = fixedAny(1) { 2 }
+fun fixedExternalLambda() = fixedExternal(1) {}
+fun externalLambda(xs: IntArray) = externalTail(*xs, label = "ok") {}
+fun externalMissing(xs: IntArray) = externalTail(*xs, "wrong") {}
+fun externalDuplicate(xs: IntArray) = externalTail(*xs, label = "ok", done = Runnable {}) {}
+fun invalidFixedPayload() = fixedPayload(1) {}
+fun invalidDuplicateFixed() = fixedCallback(1, done = { 2 }) { 3 }
+fun badOptionalTail(xs: IntArray) = optionalNumber(*xs) { 1 }
+fun badOptionalNoSpread() = optionalNumber { 1 }
+fun badFunctionVararg() = callbackVararg { 1 }
+fun optionalLambda(xs: IntArray) = optionalCallback(*xs) { 1 }
+fun optionalNominal(xs: IntArray) = optionalSam(*xs) { 1 }
+fun optionalBoth(xs: IntArray) = optionalLast(*xs, label = "ok") { 1 }
+fun duplicateTail(xs: IntArray) = optionalCallback(*xs, done = { 1 }) { 2 }
+fun defaultAllowsExtra(xs: Array<String>) = defaultTail(*xs, "extra")
+fun outsideLambda(xs: IntArray) = callback(*xs) { 1 }
+fun insideLambda(xs: IntArray) = callback(*xs, { 1 })
+fun namedLambda(xs: IntArray) = callback(*xs, done = { 1 })
+fun aliasLambda(xs: IntArray) = aliasCallback(*xs) { 1 }
+fun bothSupplied(xs: IntArray) = twoTails(*xs, label = "ok") { 1 }
+fun requiredMissing(xs: IntArray) = twoTails(*xs, 1) { 1 }
+fun optionalCannotFillRequired(xs: IntArray) = optionalLast(*xs) { 1 }`,
+    'src/main/kotlin/p/Types.kt': `package p
+class KotlinType
+class Configured(val key: String)
+class Variadic(val key: String)`,
+    'src/main/kotlin/p/Functions.kt': `package p
+fun KotlinType(required: Int): Int = required
+fun Configured(required: Int, optional: Int = 1): Int = required + optional
+fun Variadic(vararg values: Int): Int = values.size
+fun Positioned(prefix: String, vararg values: Int): Int = prefix.length + values.size
+fun NamedCase(vararg words: String): Int = words.size`,
+    'src/main/kotlin/p/Other.kt': `package p
+fun Variadic(text: String): Int = text.length
+fun Positioned(vararg values: Int): Int = values.size
+fun NamedCase(vararg values: Int): Int = values.size`,
+    'src/main/kotlin/p/Caller.kt': `package p
+fun emptyCtor() = KotlinType()
+fun oneArg() = KotlinType(2)
+fun useDefault() = Configured(1)
+fun useVararg() = Variadic(1, 2, 3)
+fun useSpread(xs: IntArray) = Variadic(*xs)
+fun useFixed() = Variadic("text")
+fun directSpread(xs: IntArray) = Positioned(*xs, 3)
+fun afterPrefix(xs: IntArray) = Positioned("x", *xs)
+fun namedSpread(xs: IntArray) = NamedCase(values = *xs)`,
+    'src/main/kotlin/stars/Caller.kt': `package stars
+import p.*
+fun starZero() = KotlinType()
+fun starOne() = KotlinType(2)`,
+    'src/main/kotlin/named/Caller.kt': `package named
+import p.KotlinType
+fun importedZero() = KotlinType()
+fun importedOne() = KotlinType(2)`,
+    'src/main/kotlin/alias/Caller.kt': `package alias
+import p.KotlinType as Factory
+fun aliasZero() = Factory()
+fun aliasOne() = Factory(2)`,
+    'src/main/kotlin/literal/Factories.kt': `package literal
+fun interface Runner { fun run(): Int }
+fun Int.Runner(value: Int): Int = this + value
+fun literalReceiver() = 1.Runner(2)`,
+  });
+
+  it('leaves a call unresolved when two sibling overloads both accept null', () => {
+    const calls = getRelationships(fixture(), 'CALLS').filter(
+      ({ source, target }) => source === 'ambiguousCall' && target === 'clash',
+    );
+    expect(calls).toHaveLength(0);
+  });
+
+  it('selects a literal-receiver extension over the same-named SAM constructor', () => {
+    const calls = getRelationships(fixture(), 'CALLS').filter(
+      ({ source, target }) => source === 'literalReceiver' && target === 'Runner',
+    );
+    expect(calls).toHaveLength(1);
+    expect(calls[0].rel.targetId).toBe('Function:src/main/kotlin/literal/Factories.kt:Runner');
+  });
+
+  it('requires names after a vararg and lets an outside lambda bind the final callable parameter', () => {
+    const calls = getRelationships(fixture(), 'CALLS')
+      .filter(
+        ({ sourceFilePath, targetFilePath }) =>
+          sourceFilePath === 'src/main/kotlin/p/TailCalls.kt' &&
+          targetFilePath === 'src/main/kotlin/p/Tails.kt',
+      )
+      .map(({ source, target }) => [source, target])
+      .sort(compareStringTuples);
+    const chosen = getRelationships(fixture(), 'CALLS').filter(
+      ({ source }) => source === 'chooseCallable',
+    );
+    expect(chosen.map(({ targetFilePath }) => targetFilePath)).toEqual([
+      'src/main/kotlin/p/Tails.kt',
+    ]);
+    expect(calls).toEqual([
+      ['aliasLambda', 'aliasCallback'],
+      ['bothSupplied', 'twoTails'],
+      ['chooseCallable', 'pickTail'],
+      ['defaultAllowsExtra', 'defaultTail'],
+      ['externalLambda', 'externalTail'],
+      ['fixedAnyLambda', 'fixedAny'],
+      ['fixedDirectLambda', 'fixedCallback'],
+      ['fixedExternalLambda', 'fixedExternal'],
+      ['fixedSamLambda', 'fixedNominal'],
+      ['namedArray', 'arrayTail'],
+      ['namedLambda', 'callback'],
+      ['optionalBoth', 'optionalLast'],
+      ['optionalLambda', 'optionalCallback'],
+      ['optionalNominal', 'optionalSam'],
+      ['outsideAny', 'anyTail'],
+      ['outsideLambda', 'callback'],
+      ['samLambda', 'samCallback'],
+      ['useImportedSam', 'importedSam'],
+      ['useRemoteAlias', 'remoteAlias'],
+      ['useRemoteSam', 'remoteSam'],
+      ['useRemoteSamAlias', 'remoteSamAlias'],
+      ['validNamed', 'trailing'],
+      ['validNoSpread', 'trailing'],
+    ]);
+  });
+
+  it('selects the applicable ordinary overload beside a vararg with a required named tail', () => {
+    const calls = getRelationships(fixture(), 'CALLS')
+      .filter(({ target }) => target === 'choose' || target === 'pick')
+      .map(({ source, target, targetFilePath }) => [source, target, targetFilePath])
+      .sort(compareStringTuples);
+    expect(calls).toEqual([
+      ['fromOrdinaryNamed', 'pick', 'src/main/kotlin/p/Overloads.kt'],
+      ['fromThirdFile', 'pick', 'src/main/kotlin/p/Ordinary.kt'],
+      ['fromVarargFile', 'pick', 'src/main/kotlin/p/Ordinary.kt'],
+      ['localChoice', 'choose', 'src/main/kotlin/p/Overloads.kt'],
+      ['namedOnly', 'pick', 'src/main/kotlin/p/Overloads.kt'],
+      ['sameFileOnly', 'choose', 'src/main/kotlin/p/Overloads.kt'],
+      ['siblingChoice', 'choose', 'src/main/kotlin/p/Overloads.kt'],
+    ]);
+  });
+
+  it('rejects an inapplicable package function and retains definite and optional-arity calls', () => {
+    const functions = getRelationships(fixture(), 'CALLS')
+      .filter(({ targetFilePath }) => targetFilePath === 'src/main/kotlin/p/Functions.kt')
+      .map(({ source, target }) => [source, target]);
+    const other = getRelationships(fixture(), 'CALLS')
+      .filter(({ targetFilePath }) => targetFilePath === 'src/main/kotlin/p/Other.kt')
+      .map(({ source, target }) => [source, target]);
+    expect(other).toHaveLength(3);
+    expect(other).toEqual(
+      expect.arrayContaining([
+        ['useFixed', 'Variadic'],
+        ['directSpread', 'Positioned'],
+        ['namedSpread', 'NamedCase'],
+      ]),
+    );
+    expect(functions).toHaveLength(8);
+    expect(functions).toEqual(
+      expect.arrayContaining([
+        ['oneArg', 'KotlinType'],
+        ['starOne', 'KotlinType'],
+        ['importedOne', 'KotlinType'],
+        ['aliasOne', 'KotlinType'],
+        ['useDefault', 'Configured'],
+        ['useVararg', 'Variadic'],
+        ['useSpread', 'Variadic'],
+        ['afterPrefix', 'Positioned'],
+      ]),
+    );
   });
 });

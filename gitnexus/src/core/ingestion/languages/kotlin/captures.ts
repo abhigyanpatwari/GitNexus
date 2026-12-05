@@ -1,3 +1,9 @@
+import { captureLambdaType, setKotlinLambdaFacts, type KotlinLambdaFacts } from './lambda-types.js';
+import {
+  collectKotlinClassifier,
+  setKotlinClassifierEntries,
+  type KotlinClassifierEntry,
+} from './classifier-factories.js';
 import { makeScopeId, type Capture, type CaptureMatch, type ScopeId } from 'gitnexus-shared';
 import {
   materializeClassAnnotationFacts,
@@ -12,7 +18,8 @@ import {
 import { kotlinClassIdentity } from '../../class-extractors/configs/jvm.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
-import { computeKotlinArityMetadata } from './arity-metadata.js';
+import { canonicalName } from './identifiers.js';
+import { computeKotlinArityMetadata, type KotlinArityMetadata } from './arity-metadata.js';
 import { splitKotlinImportHeader } from './import-decomposer.js';
 import { recordKotlinCacheHit, recordKotlinCacheMiss } from './cache-stats.js';
 import { KOTLIN_QUALIFIED_CALLEE_TAG, normalizeKotlinType } from './interpret.js';
@@ -22,6 +29,7 @@ import { collectKotlinNameClaims } from './lexical-bindings.js';
 import { markCompanionScope } from './companion-scopes.js';
 import {
   setKotlinClassAnnotationFacts,
+  setKotlinPackageFunctions,
   setKotlinSpringAopFacts,
   setKotlinSpringConditionalFacts,
   setKotlinSpringDiFacts,
@@ -30,7 +38,12 @@ import {
   setKotlinSpringNonHttpHandlerFacts,
   setKotlinSpringConfigConsumerFacts,
 } from './capture-side-channel.js';
-import { captureKotlinPackageFact } from './package-facts.js';
+import {
+  captureKotlinPackageFact,
+  declarationPosition,
+  declarationVisibility,
+} from './package-facts.js';
+import type { JvmFunctionVisibility } from '../jvm/source-visibility.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
 import { synthesizeLombokAccessorCaptures } from './lombok-synthesizer.js';
 import { captureKotlinSpringDiClassFact, type KotlinSpringDiClassFact } from './spring-di.js';
@@ -149,7 +162,6 @@ export function emitKotlinScopeCaptures(
   }
   captureKotlinPackageFact(filePath, tree.rootNode);
 
-  const out: CaptureMatch[] = [];
   const classAnnotations = new Map<ScopeId, Set<string>>();
   const springAopFacts: KotlinSpringAopFact[] = [];
   const springAopTypeNodeIds = new Set<number>();
@@ -160,15 +172,20 @@ export function emitKotlinScopeCaptures(
   const springDiClassNodeIds = new Set<number>();
   const springDynamicLookupFacts: SpringDynamicLookupFact[] = [];
   const springMessageProducerFacts: SpringMessageProducerFact[] = [];
+  const classifiers: KotlinClassifierEntry[] = [];
+  const lambdaFacts: KotlinLambdaFacts = { declarations: [], aliases: [], tails: [] };
+  const packageFunctions: [string, JvmFunctionVisibility][] = [];
   const springMemberCallNodeIds = new Set<number>();
   const returnTypes = collectKotlinReturnTypeTexts(tree.rootNode);
-  out.push(...synthesizeKotlinLocalAssignmentBindings(tree.rootNode, returnTypes));
   const typedLoopVariables = new Set<number>();
-  out.push(...synthesizeKotlinLoopBindings(tree.rootNode, returnTypes, typedLoopVariables));
-  out.push(...synthesizeKotlinSmartCastBindings(tree.rootNode));
-  out.push(...synthesizeKotlinLambdaBindings(tree.rootNode, returnTypes));
-  out.push(...synthesizeKotlinInheritanceReferences(tree.rootNode));
-  out.push(...synthesizeKotlinSecondaryConstructorDeclarations(tree.rootNode));
+  const out: CaptureMatch[] = [
+    ...synthesizeKotlinLocalAssignmentBindings(tree.rootNode, returnTypes),
+    ...synthesizeKotlinLoopBindings(tree.rootNode, returnTypes, typedLoopVariables),
+    ...synthesizeKotlinSmartCastBindings(tree.rootNode),
+    ...synthesizeKotlinLambdaBindings(tree.rootNode, returnTypes),
+    ...synthesizeKotlinInheritanceReferences(tree.rootNode),
+    ...synthesizeKotlinSecondaryConstructorDeclarations(tree.rootNode, lambdaFacts),
+  ];
 
   const matches = getKotlinScopeQuery().matches(tree.rootNode);
   const scopeNodes = new Set<number>();
@@ -216,6 +233,17 @@ export function emitKotlinScopeCaptures(
         JSON.stringify(claims),
       );
     }
+
+    captureLambdaType(
+      lambdaFacts,
+      groupedNodes['@declaration.interface'] ?? groupedNodes['@declaration.type_alias'],
+      grouped['@declaration.name']?.range,
+    );
+    collectKotlinClassifier(
+      classifiers,
+      groupedNodes['@declaration.class'] ?? groupedNodes['@declaration.interface'],
+      grouped['@declaration.name']?.range,
+    );
 
     // One visit per member call node: the same invocation can back several
     // query matches, and both Spring call-shape captures must see it once.
@@ -455,7 +483,16 @@ export function emitKotlinScopeCaptures(
     if (declTag !== undefined) {
       const fnNode = nodeIfType(groupedNodes[declTag], 'function_declaration');
       if (fnNode !== null) {
+        const name = groupedNodes['@declaration.name'];
+        const nameRange = grouped['@declaration.name']?.range;
+        if (name !== undefined && nameRange !== undefined) {
+          const visibility = packageFunctionVisibility(fnNode, name);
+          if (visibility !== undefined) {
+            packageFunctions.push([declarationPosition(nameRange), visibility]);
+          }
+        }
         const arity = computeKotlinArityMetadata(fnNode);
+        captureParameterBinding(grouped, fnNode, arity, lambdaFacts);
         if (arity.parameterCount !== undefined) {
           grouped['@declaration.parameter-count'] = syntheticCapture(
             '@declaration.parameter-count',
@@ -494,6 +531,7 @@ export function emitKotlinScopeCaptures(
       const callNode = nodeIfType(groupedNodes[callTag], 'call_expression');
       if (callNode !== null) {
         const args = callArguments(callNode);
+        captureArgumentBinding(grouped, callNode, args);
         grouped['@reference.arity'] = syntheticCapture(
           '@reference.arity',
           callNode,
@@ -530,9 +568,28 @@ export function emitKotlinScopeCaptures(
     captureKotlinSpringConfigConsumerFacts(tree.rootNode, filePath),
   );
   setKotlinSpringMessageProducerFacts(filePath, springMessageProducerFacts);
+  setKotlinLambdaFacts(filePath, lambdaFacts);
+  setKotlinClassifierEntries(filePath, classifiers);
+  setKotlinPackageFunctions(filePath, packageFunctions);
   out.push(...synthesizeLombokAccessorCaptures(tree.rootNode));
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, KOTLIN_CALLABLE_CAPTURE_OPTIONS));
   return out;
+}
+
+/** A top-level function that another file of the package can call without a
+ *  receiver: `private` makes it file-private, and an extension needs one. */
+function packageFunctionVisibility(
+  fnNode: SyntaxNode,
+  name: SyntaxNode,
+): JvmFunctionVisibility | undefined {
+  if (fnNode.parent?.type !== 'source_file') return;
+  // Kotlin places a dot immediately before an extension's name, with optional comments.
+  // The name is already captured, so we need no second traversal of the receiver type.
+  let previous = name.previousSibling;
+  while (previous?.isExtra) previous = previous.previousSibling;
+  if (previous?.type === '.') return;
+  const visibility = declarationVisibility(fnNode);
+  return visibility === 'private' || visibility === 'protected' ? undefined : visibility;
 }
 
 function isKotlinBeanCandidateClass(classNode: SyntaxNode): boolean {
@@ -653,7 +710,10 @@ function kotlinEnclosingTypeNameNode(node: SyntaxNode): SyntaxNode | null {
  * and the constructor name auto-hoists to the enclosing class scope (exactly the
  * binding shape a normal method declaration produces).
  */
-function synthesizeKotlinSecondaryConstructorDeclarations(rootNode: SyntaxNode): CaptureMatch[] {
+function synthesizeKotlinSecondaryConstructorDeclarations(
+  rootNode: SyntaxNode,
+  lambdaFacts: KotlinLambdaFacts,
+): CaptureMatch[] {
   const out: CaptureMatch[] = [];
   for (const ctorNode of descendantsOfType(rootNode, 'secondary_constructor')) {
     const keyword = ctorNode.namedChildren.find((c) => c.type === 'constructor');
@@ -675,6 +735,7 @@ function synthesizeKotlinSecondaryConstructorDeclarations(rootNode: SyntaxNode):
     };
 
     const arity = computeKotlinArityMetadata(ctorNode);
+    captureParameterBinding(match, ctorNode, arity, lambdaFacts);
     if (arity.parameterCount !== undefined) {
       match['@declaration.parameter-count'] = syntheticCapture(
         '@declaration.parameter-count',
@@ -1639,6 +1700,179 @@ function callArguments(callNode: SyntaxNode): SyntaxNode[] {
   return [...args, ...trailingLambdas];
 }
 
+function captureParameterBinding(
+  grouped: Record<string, Capture>,
+  fnNode: SyntaxNode,
+  {
+    parameterNames,
+    requiredParameterNames,
+    variadicParameter: parameter,
+    lambdaTailType,
+  }: KotlinArityMetadata,
+  lambdaFacts: KotlinLambdaFacts,
+): void {
+  if (parameterNames) {
+    grouped['@declaration.parameter-names'] = syntheticCapture(
+      '@declaration.parameter-names',
+      fnNode,
+      JSON.stringify(parameterNames),
+    );
+  }
+  if (requiredParameterNames) {
+    grouped['@declaration.required-parameter-names'] = syntheticCapture(
+      '@declaration.required-parameter-names',
+      fnNode,
+      JSON.stringify(requiredParameterNames),
+    );
+  }
+  const nameRange = grouped['@declaration.name']?.range;
+  if (lambdaTailType && nameRange) {
+    lambdaFacts.tails.push([declarationPosition(nameRange), lambdaTailType]);
+  }
+  if (!parameter) return;
+  grouped['@declaration.variadic-index'] = syntheticCapture(
+    '@declaration.variadic-index',
+    fnNode,
+    String(parameter.index),
+  );
+  grouped['@declaration.variadic-name'] = syntheticCapture(
+    '@declaration.variadic-name',
+    fnNode,
+    parameter.name,
+  );
+  if (parameter.requiredAfter) {
+    grouped['@declaration.required-after-vararg'] = syntheticCapture(
+      '@declaration.required-after-vararg',
+      fnNode,
+      JSON.stringify(parameter.requiredAfter),
+    );
+  }
+  if (parameter.trailingLambdaName) {
+    grouped['@declaration.trailing-lambda-name'] = syntheticCapture(
+      '@declaration.trailing-lambda-name',
+      fnNode,
+      parameter.trailingLambdaName,
+    );
+  }
+}
+
+function argumentLabel(arg: SyntaxNode): string | undefined {
+  if (arg.childCount < 3) return undefined;
+  let name: SyntaxNode | undefined;
+  for (const child of arg.children) {
+    if (child.type === '=') return name && canonicalName(name.text);
+    if (child.type === 'simple_identifier') name = child;
+  }
+  return undefined;
+}
+
+function isScalarLiteralArgument(arg: SyntaxNode): boolean {
+  if (arg.type !== 'value_argument') return false;
+  let value = arg.lastNamedChild;
+  while (value?.isExtra) value = value.previousNamedSibling;
+  while (value?.type === 'parenthesized_expression') value = value.firstNamedChild;
+  if (value?.type === 'prefix_expression') {
+    const number = value.lastNamedChild;
+    return (
+      number !== null &&
+      ['integer_literal', 'long_literal', 'unsigned_literal', 'real_literal'].includes(number.type)
+    );
+  }
+  return (
+    value !== null &&
+    (value.type === 'null_literal' || value.type === 'unsigned_literal' || isLiteralReceiver(value))
+  );
+}
+
+function captureLambdaArgumentShape(
+  grouped: Record<string, Capture>,
+  call: SyntaxNode,
+  args: readonly SyntaxNode[],
+): void {
+  if (args.length === 1 && isScalarLiteralArgument(args[0])) {
+    grouped['@reference.single-scalar-literal'] = syntheticCapture(
+      '@reference.single-scalar-literal',
+      call,
+      'true',
+    );
+  }
+  if (args.at(-1)?.type === 'annotated_lambda') {
+    grouped['@reference.trailing-lambda'] = syntheticCapture(
+      '@reference.trailing-lambda',
+      call,
+      'true',
+    );
+  }
+}
+
+function captureNamedArguments(
+  grouped: Record<string, Capture>,
+  call: SyntaxNode,
+  args: readonly SyntaxNode[],
+  names: readonly string[],
+  positions: readonly number[],
+): void {
+  if (!names.length) return;
+  grouped['@reference.named-arguments'] = syntheticCapture(
+    '@reference.named-arguments',
+    call,
+    JSON.stringify(names),
+  );
+  const valueCount = args.length - Number(args.at(-1)?.type === 'annotated_lambda');
+  if (positions.length !== valueCount) {
+    grouped['@reference.named-argument-positions'] = syntheticCapture(
+      '@reference.named-argument-positions',
+      call,
+      JSON.stringify(positions),
+    );
+  }
+}
+
+function captureArgumentBinding(
+  grouped: Record<string, Capture>,
+  call: SyntaxNode,
+  args: readonly SyntaxNode[],
+): void {
+  captureLambdaArgumentShape(grouped, call, args);
+  let count = 0;
+  let firstPositional: number | undefined;
+  const names: string[] = [];
+  const namedArguments: string[] = [];
+  const positions: number[] = [];
+  for (const [index, arg] of args.entries()) {
+    if (arg.type !== 'value_argument') continue;
+    const parts = arg.namedChildren;
+    const label = argumentLabel(arg);
+    if (label) {
+      namedArguments.push(label);
+      positions.push(index);
+    }
+    if (!parts.some((part) => part.type === 'spread_expression')) continue;
+    count++;
+    if (label) names.push(label);
+    else firstPositional ??= index;
+  }
+  captureNamedArguments(grouped, call, args, namedArguments, positions);
+  if (count === 0) return;
+  grouped['@reference.spread-count'] = syntheticCapture(
+    '@reference.spread-count',
+    call,
+    String(count),
+  );
+  if (firstPositional !== undefined)
+    grouped['@reference.first-positional-spread'] = syntheticCapture(
+      '@reference.first-positional-spread',
+      call,
+      String(firstPositional),
+    );
+  if (names.length)
+    grouped['@reference.named-spreads'] = syntheticCapture(
+      '@reference.named-spreads',
+      call,
+      JSON.stringify(names),
+    );
+}
+
 function inferArgType(argNode: SyntaxNode): string {
   const value = argNode.namedChild(0) ?? argNode;
   switch (value.type) {
@@ -1685,6 +1919,17 @@ function extensionFreeCallFallback(
     '@reference.call.free': syntheticCapture('@reference.call.free', callNode, callNode.text),
     '@reference.name': syntheticCapture('@reference.name', callNode, name.text),
   };
+  for (const marker of [
+    '@reference.spread-count',
+    '@reference.first-positional-spread',
+    '@reference.named-spreads',
+    '@reference.named-arguments',
+    '@reference.named-argument-positions',
+    '@reference.single-scalar-literal',
+    '@reference.trailing-lambda',
+  ]) {
+    if (grouped[marker]) out[marker] = grouped[marker];
+  }
   if (grouped['@reference.arity'] !== undefined)
     out['@reference.arity'] = grouped['@reference.arity'];
   if (grouped['@reference.parameter-types'] !== undefined) {
