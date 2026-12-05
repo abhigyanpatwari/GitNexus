@@ -1898,6 +1898,7 @@ function emitReceiverBoundCallsInPass(
             provider,
             options.recordSourceBinding,
             outcomeContext,
+            excludeFromInstance,
           );
           handledSites.add(siteKey);
           return true;
@@ -2813,6 +2814,7 @@ function emitReceiverBoundCallsInPass(
             provider,
             options.recordSourceBinding,
             outcomeContext,
+            separateReceiverKinds ? excludeFromClass : undefined,
           );
           handledSites.add(siteKey);
           continue;
@@ -3294,6 +3296,7 @@ function emitReceiverBoundCallsInPass(
               provider,
               options.recordSourceBinding,
               outcomeContext,
+              excludeFromInstance,
             );
             handledSites.add(siteKey);
             continue;
@@ -3844,6 +3847,7 @@ function emitReceiverBoundCallsInPass(
                 provider,
                 options.recordSourceBinding,
                 outcomeContext,
+                provider.isStaticOnly,
               );
               handledSites.add(siteKey);
               continue;
@@ -4275,9 +4279,13 @@ function recordReceiverOverloadSuppression(
   provider: ReceiverBoundProviderSubset,
   recordSourceBinding: SourceBindingRecorder | undefined,
   identityContext: CallOutcomeContext,
+  // The filter the pick used, so the list matches the side the receiver reaches.
+  excludeMember?: (def: SymbolDefinition) => boolean | undefined,
 ): void {
   if (record === undefined && recordSourceBinding === undefined) return;
-  const overloads = model.methods.lookupAllByOwner(ownerId, memberName);
+  const overloads = model.methods
+    .lookupAllByOwner(ownerId, memberName)
+    .filter((def) => excludeMember?.(def) !== true);
   const candidates = narrowOverloadCandidates(overloads, site.arity, site.argumentTypes, {
     argumentTypeClasses: site.argumentTypeClasses,
     conversionRankFn: provider.conversionRankFn,
