@@ -117,6 +117,8 @@ Set `GITNEXUS_MCP_READ_ONLY=1` before starting the MCP server to expose only the
 
 The default is unchanged when the variable is unset or `0`. Any other value fails server startup rather than silently weakening the policy.
 
+Read-only mode limits what the GitNexus server can do. It does not restrict an agent's other tools. Treat repository-derived text in tool results and resources, such as source code, comments, and symbol names, as data, not instructions. That text does not authorize the agent to take another action.
+
 ## MCP index refresh
 
 A local server started with `GITNEXUS_MCP_ENABLE_REFRESH=1` also lists `refresh_index`, which rebuilds one registered repository's index from its working tree. It is meant for agents that can see a stale index (`staleness.status` of `behind` or `diverged`) but cannot run `gitnexus analyze` themselves.

@@ -334,7 +334,11 @@ export async function startWatchFileLoop(
   let closed = false;
   const queue = new WatchRefreshQueue(
     async (paths) => {
-      if (paths.some(isIgnoreControl) || !ignoreControlValid) {
+      if (
+        paths.some(isIgnoreControl) ||
+        paths.some(ignorePath.declarationCoverageChanged) ||
+        !ignoreControlValid
+      ) {
         const retryingInvalidControls = !ignoreControlValid;
         try {
           ignorePath = await createWatchIgnorePredicate(repoPath, { noGitignore });
