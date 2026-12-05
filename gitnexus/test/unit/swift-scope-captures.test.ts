@@ -296,13 +296,13 @@ describe('Swift parameter binding that is both shadowed and spelled', () => {
     ['let (repos, _) = pair', false],
     ['other.forEach { repos in _ = repos }', false],
     ['do { try g() } catch E.x(let repos) { _ = repos }', false],
-  ])('%s keeps the written spelling: %s', (body, kept) => {
+  ])('%s keeps the written spelling: %s (else an opaque one)', (body, kept) => {
     const binding = bindingOf(body);
     expect(binding?.['@type-binding.shadowed']).toBeDefined();
     expect(binding && interpretSwiftTypeBinding(binding)).toEqual({
       boundName: 'repos',
       rawTypeName: 'Array',
-      ...(kept ? { declaredSpelling: 'Array<User>?' } : {}),
+      declaredSpelling: kept ? 'Array<User>?' : 'Any',
       source: 'parameter-annotation',
     });
   });
@@ -311,5 +311,30 @@ describe('Swift parameter binding that is both shadowed and spelled', () => {
     const binding = bindingOf('_ = repos');
     expect(binding?.['@type-binding.shadowed']).toBeUndefined();
     expect(binding?.['@type-binding.declared-spelling']?.text).toBe('Array<User>?');
+  });
+});
+
+describe('Swift rebound parameter spelling beyond Array<T>', () => {
+  const declared = (parameter: string, body: string) => {
+    const binding = emitSwiftScopeCaptures(
+      `func f(${parameter}) { ${body} }`,
+      'rebound-spelling.swift',
+    ).find((capture) => capture['@type-binding.parameter'] !== undefined);
+    return binding?.['@type-binding.declared-spelling']?.text;
+  };
+
+  // The reduced name (`Table`) is not what a rebound name holds, so the index
+  // step must not read that type's own subscript off it.
+  it.each([
+    ['t: Table', 'let t = [User]()', 'Any'],
+    ['t: Table?', 'for t in other { _ = t }', 'Any'],
+    ['t: Table', 'guard let t = other else { return }', 'Any'],
+    ['t: Table', '_ = t', undefined],
+    ['t: Table?', 'guard let t = t else { return }', 'Table?'],
+    // Array sugar is always the standard array, so it keeps its own reading.
+    ['l: [User]', 'let l = [Cell]()', undefined],
+    ['l: [User]?', 'for l in other { _ = l }', undefined],
+  ])('(%s) { %s } hands the index step %s', (parameter, body, expected) => {
+    expect(declared(parameter, body)).toBe(expected);
   });
 });

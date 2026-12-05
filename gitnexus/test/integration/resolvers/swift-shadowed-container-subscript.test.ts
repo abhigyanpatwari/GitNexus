@@ -28,8 +28,8 @@ import {
 import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../../src/config/supported-languages.js';
 
-const PUBLIC_MODELS = `public class User { public func save() {} }
-public class Address { public func save() {} }
+const PUBLIC_MODELS = `public class User { public init() {}; public func save() {} }
+public class Address { public init() {}; public func save() {} }
 `;
 
 /** A module-declared Array whose only subscript takes Int8 and returns User. */
@@ -82,6 +82,24 @@ func dSugar(l: [User]) {
 
 func dQualifiedStandard(l: Swift.Array<User>) {
     l[0].save()
+}
+
+func dShadowRebound(l: Array<User>) {
+    let l = [Cell()]
+    l[0].save()
+}
+
+func dShadowForRebound(l: Array<User>) {
+    for l in [[Cell()]] { l[0].save() }
+}
+
+func dShadowGuard(_ l: Array<User>?) {
+    guard let l = l else { return }
+    l[0].save()
+}
+
+func dShadowIfLetShorthand(_ l: Array<User>?) {
+    if let l { l[0].save() }
 }
 `,
       'Indexers.swift': `class Table {
@@ -144,6 +162,16 @@ extension Mixed {
 func dExtensionOverload(m: Mixed) {
     m[0].save()
 }
+
+func dTableRebound(t: Table) {
+    let t = [User()]
+    t[0].save()
+}
+
+func dTableGuard(_ t: Table?) {
+    guard let t = t else { return }
+    t[0].save()
+}
 `,
     },
     rows: [
@@ -167,9 +195,45 @@ func dExtensionOverload(m: Mixed) {
       },
       {
         source: 'dQualifiedStandard',
+        targets: ['Function:Models.swift:User.save#0'],
+        drops: [],
+        why: '`Swift.Array` is never the module type: its written spelling is read for the standard element (swiftc runs User.save)',
+      },
+      {
+        source: 'dShadowRebound',
         targets: [],
-        drops: ['Shadow.swift:18'],
-        why: '`Swift.Array` is never the module type; the parameter binding keeps only the qualifier today, so the call stays unresolved rather than reaching Address',
+        drops: ['Shadow.swift:23'],
+        why: 'the local `l` is a standard array of Cell (swiftc runs Cell.save); the parameter spelling names nothing once the body rebinds `l`, so the module Array subscript must not answer Address',
+      },
+      {
+        source: 'dShadowForRebound',
+        targets: [],
+        drops: ['Shadow.swift:27'],
+        why: 'a `for l` variable rebinds the name to a Cell array element; the module Array subscript must not answer Address',
+      },
+      {
+        source: 'dShadowGuard',
+        targets: ['Function:Models.swift:Address.save#0'],
+        drops: [],
+        why: '`guard let l = l` unwraps the same value, so the module Array subscript still answers',
+      },
+      {
+        source: 'dShadowIfLetShorthand',
+        targets: ['Function:Models.swift:Address.save#0'],
+        drops: [],
+        why: 'the Swift 5.7 shorthand `if let l` unwraps the same value, so the module Array subscript still answers',
+      },
+      {
+        source: 'dTableRebound',
+        targets: [],
+        drops: ['Indexers.swift:64'],
+        why: 'the local `t` is an array of User (swiftc runs User.save); a rebound name must not read the subscript of the Table it replaced',
+      },
+      {
+        source: 'dTableGuard',
+        targets: ['Function:Models.swift:Cell.save#0'],
+        drops: [],
+        why: '`guard let t = t` unwraps the same Table, so its subscript still answers Cell',
       },
       {
         source: 'dTable',
@@ -233,8 +297,8 @@ let package = Package(
     ]
 )
 `,
-      'Sources/Models/Models.swift': `public class User { public func save() {} }
-public class Address { public func save() {} }
+      'Sources/Models/Models.swift': `public class User { public init() {}; public func save() {} }
+public class Address { public init() {}; public func save() {} }
 `,
       'Sources/Coll/Array.swift': `import Models
 
@@ -287,15 +351,15 @@ func dNotImportedSugar(l: [User]) {
       },
       {
         source: 'dQualifiedModule',
-        targets: [],
-        drops: ['Sources/App/App.swift:9'],
-        why: 'KNOWN GAP: a module-qualified parameter type binds only its qualifier, so nothing types the receiver',
+        targets: ['Function:Sources/Models/Models.swift:Address.save#0'],
+        drops: [],
+        why: '`Coll.Array<User>` names the Coll type, so its own subscript answers (swiftc runs Address.save)',
       },
       {
         source: 'dNotImported',
-        targets: [],
-        drops: ['Sources/Plain/Plain.swift:4'],
-        why: 'without `import Coll` the name is the standard Array; its element is not read off `Array<User>` here, so no Address edge',
+        targets: ['Function:Sources/Models/Models.swift:User.save#0'],
+        drops: [],
+        why: 'without `import Coll` the name is the standard Array, whose written `Array<User>` gives the element (swiftc runs User.save), never the unimported Coll subscript',
       },
       {
         source: 'dNotImportedSugar',
@@ -531,9 +595,9 @@ func dExtendedSugar(l: [User]) {
     rows: [
       {
         source: 'dExtended',
-        targets: [],
-        drops: ['Extension.swift:6'],
-        why: 'an extension adds no type declaration and no element, so the index is never typed as Address',
+        targets: ['Function:Models.swift:User.save#0'],
+        drops: [],
+        why: 'an extension adds no type declaration, and `m[0]` selects the standard subscript, so the written `Array<User>` gives User (swiftc runs User.save), never Address',
       },
       {
         source: 'dExtendedSugar',
@@ -558,8 +622,8 @@ let package = Package(
     ]
 )
 `,
-      'Sources/Models/Models.swift': `public class User { public func save() {} }
-public class Address { public func save() {} }
+      'Sources/Models/Models.swift': `public class User { public init() {}; public func save() {} }
+public class Address { public init() {}; public func save() {} }
 `,
       'Sources/Coll/Array.swift': `import Models
 

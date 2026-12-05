@@ -131,6 +131,30 @@ export function synthesizeSwiftSignatureBindings(fnNode: SyntaxNode): CaptureMat
     : [...synthesizeParameterBindings(fnNode), returnBinding];
 }
 
+/**
+ * The spelling a rebound parameter hands the index step, which names no type: a
+ * body that rebinds the name may hold another value of another type, and without a
+ * spelling the step would fall back to the reduced name (`Array`, `Table`) and read
+ * that type's own subscript. Array sugar keeps its own reading (`[User]` is always
+ * the standard array).
+ */
+const OPAQUE_SPELLING = 'Any';
+
+/**
+ * `p.type` keeps only `Array` of `Array<User>`; the written spelling is what the index
+ * step reads for the element. A rebinding that is not a same-name optional unwrap may
+ * hold another element type, so it leaves the index step nothing to read.
+ */
+function parameterSpelling(
+  rawType: string | null | undefined,
+  type: string,
+  displaced: boolean,
+): string | undefined {
+  if (!rawType) return undefined;
+  if (!displaced) return rawType === type ? undefined : rawType;
+  return rawType.startsWith('[') ? undefined : OPAQUE_SPELLING;
+}
+
 /** Parameter bindings, anchored in the body for Function-scope landing. */
 function synthesizeParameterBindings(fnNode: SyntaxNode): CaptureMatch[] {
   // Bodyless protocol requirements have no Function scope to bind locals into.
@@ -143,11 +167,7 @@ function synthesizeParameterBindings(fnNode: SyntaxNode): CaptureMatch[] {
   const { shadowed, displaced } = collectBodyLocalNames(bodyNode);
   for (const p of params) {
     if (p.type === null || p.name === '') continue;
-    // `p.type` keeps only `Array` of `Array<User>`; the written spelling is what the
-    // index step reads for the element. A rebinding that is not a same-name optional
-    // unwrap may hold another element type, so it leaves the index step nothing to read.
-    const declaredSpelling =
-      p.rawType && p.rawType !== p.type && !displaced.has(p.name) ? p.rawType : undefined;
+    const declaredSpelling = parameterSpelling(p.rawType, p.type, displaced.has(p.name));
     out.push(
       buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, p.type, {
         declaredSpelling,
