@@ -489,7 +489,7 @@ const viewRootsFor = (filePath: string): string[] => {
  * file system reads a run of separators as one, so `layouts//app`,
  * `layouts..app` and `.layouts.app` all name `layouts/app`.
  */
-const viewNameToPath = (name: string): string => name.replace(/[./]+/g, '/').replace(/^\//, '');
+const viewNameToPath = (name: string): string => name.replaceAll(/[./]+/g, '/').replace(/^\//, '');
 
 /** The file extensions Laravel's `FileViewFinder` tries, in its order. */
 const VIEW_EXTENSIONS = ['.blade.php', '.php', '.css', '.html'];
