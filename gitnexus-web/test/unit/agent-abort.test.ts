@@ -122,7 +122,7 @@ describe('streamAgentResponse content blocks', () => {
 
     expect(chunks).toEqual([
       { type: 'reasoning', reasoning: 'Reviewing the repository context.' },
-      { type: 'done', historyMessages: undefined },
+      { type: 'done', historyMessages: undefined, usageIncomplete: true },
     ]);
   });
 });
