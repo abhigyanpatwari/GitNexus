@@ -209,3 +209,215 @@ describe('emitJsScopeCaptures — JSX-as-call-arg arity (#1956 U3)', () => {
     expect(callArity('const x = <Foo />;', 'Foo')).toBeUndefined();
   });
 });
+
+// ---------------------------------------------------------------------------
+// JSDoc @extends / @augments / @implements (#1646)
+// ---------------------------------------------------------------------------
+
+function jsDocInherits(src: string) {
+  return matchesFor(src)
+    .filter((m) => m['@reference.inherits'] !== undefined)
+    .map((m) => ({
+      name: m['@reference.name']?.text,
+      qualifiedName: m['@reference.qualified-name']?.text,
+      kind: m['@reference.heritage-kind']?.text,
+      typeArguments: m['@reference.type-arguments']?.text,
+    }));
+}
+
+describe('emitJsScopeCaptures — JSDoc @extends / @implements (#1646)', () => {
+  it('emits IMPLEMENTS but not EXTENDS when a class has no extends clause', () => {
+    const src = [
+      'class Base {}',
+      'class IFoo {}',
+      '/** @extends {Base} @implements {IFoo} */',
+      'class Child {}',
+    ].join('\n');
+
+    expect(jsDocInherits(src)).toEqual([
+      { name: 'IFoo', qualifiedName: undefined, kind: 'IMPLEMENTS', typeArguments: '' },
+    ]);
+  });
+
+  it('supports unbraced @implements and multiple @implements tags while ignoring standalone @augments', () => {
+    const src = [
+      '/**',
+      ' * @augments Base description text',
+      ' * @implements IFoo',
+      ' * @implements {IBar}',
+      ' */',
+      'class Child {}',
+    ].join('\n');
+
+    expect(jsDocInherits(src)).toEqual([
+      { name: 'IFoo', qualifiedName: undefined, kind: 'IMPLEMENTS', typeArguments: '' },
+      { name: 'IBar', qualifiedName: undefined, kind: 'IMPLEMENTS', typeArguments: '' },
+    ]);
+  });
+
+  it('preserves qualified names and generic type arguments on @implements and matching extends', () => {
+    const src = [
+      '/**',
+      ' * @extends {ns.Base<User>}',
+      ' * @implements {api.IRepo<Item, string>}',
+      ' */',
+      'export class Child {}',
+    ].join('\n');
+
+    expect(jsDocInherits(src)).toEqual([
+      {
+        name: 'api.IRepo',
+        qualifiedName: 'api.IRepo',
+        kind: 'IMPLEMENTS',
+        typeArguments: '<Item, string>',
+      },
+    ]);
+
+    const matchedExtends = [
+      '/**',
+      ' * @extends {Base<User>}',
+      ' * @implements {IFoo}',
+      ' */',
+      'export class TypedChild extends Base {}',
+      '/** @augments ns.Base<Map<string, number>> */',
+      'export class QualifiedTypedChild extends ns.Base {}',
+    ].join('\n');
+
+    expect(jsDocInherits(matchedExtends)).toEqual([
+      {
+        name: 'Base',
+        qualifiedName: undefined,
+        kind: undefined,
+        typeArguments: '<Map<string, number>>',
+      },
+      { name: 'Base', qualifiedName: undefined, kind: undefined, typeArguments: '<User>' },
+      { name: 'IFoo', qualifiedName: undefined, kind: 'IMPLEMENTS', typeArguments: '' },
+    ]);
+  });
+
+  it('keeps only the extends clause base when JSDoc @extends disagrees (TS8023)', () => {
+    const src = ['class A {}', 'class B {}', '/** @extends {B} */', 'class C extends A {}'].join(
+      '\n',
+    );
+
+    expect(jsDocInherits(src)).toEqual([
+      { name: 'A', qualifiedName: undefined, kind: undefined, typeArguments: undefined },
+    ]);
+  });
+
+  it('handles export default class and deduplicates repeated @implements', () => {
+    const src = [
+      '/** @extends {Base} @implements {IFoo} @implements {IFoo} */',
+      'export default class extends Base {}',
+    ].join('\n');
+
+    expect(jsDocInherits(src)).toEqual([
+      { name: 'Base', qualifiedName: undefined, kind: undefined, typeArguments: undefined },
+      { name: 'IFoo', qualifiedName: undefined, kind: 'IMPLEMENTS', typeArguments: '' },
+    ]);
+
+    const jsDocOnly = ['/** @extends {Base} @implements {IFoo} */', 'export default class {}'].join(
+      '\n',
+    );
+
+    expect(jsDocInherits(jsDocOnly)).toEqual([
+      { name: 'IFoo', qualifiedName: undefined, kind: 'IMPLEMENTS', typeArguments: '' },
+    ]);
+  });
+
+  it('ignores unions, inline imports, structural types, unbalanced generics, overlong payloads, and line comments', () => {
+    const tooLong = 'A'.repeat(205);
+    const src = [
+      '/** @extends {A | B} @implements A | B @implements {{ save: Function }} */',
+      'class UnionAndRecord {}',
+      `/** @implements {import('./base').IFoo} @implements {${tooLong}} @implements Base<Unclosed */`,
+      'class InlineImportLongAndUnbalanced {}',
+      `/** @implements {Base<!!>} @implements !Bad @implements ${tooLong} */`,
+      'class InvalidGenericAndUnbraced {}',
+      '/** @implements Base<T>> @implements Base> @implements Base<T><U> */',
+      'class UnbalancedUnbracedGenerics {}',
+      '/** @implements {Base<T>>} @implements {Base<>} */',
+      'class UnbalancedBracedGenerics {}',
+      'class HocChild extends withFoo(Bar) {}',
+      '/** @implements Base<Map<string, number>> description */',
+      'class ValidNestedUnbraced {}',
+      '// @implements {IFoo}',
+      'class LineCommentOnly {}',
+    ].join('\n');
+
+    expect(jsDocInherits(src)).toEqual([
+      {
+        name: 'Base',
+        qualifiedName: undefined,
+        kind: 'IMPLEMENTS',
+        typeArguments: '<Map<string, number>>',
+      },
+    ]);
+    expect(jsDocInherits('class PlainChild extends Base {}')).toEqual([
+      {
+        name: 'Base',
+        qualifiedName: undefined,
+        kind: undefined,
+        typeArguments: undefined,
+      },
+    ]);
+  });
+
+  it('preserves JSDoc parameter, return, variable, and field bindings via findPrecedingJsDoc', () => {
+    const src = [
+      '/** @param {User} u @returns {Repo} */',
+      'function load(u) { return u; }',
+      'class Store {',
+      '  /** @type {Repo} */',
+      '  repo;',
+      '  /** @returns {Repo} */',
+      '  get() { return this.repo; }',
+      '}',
+      '/** @type {Repo} @returns {Repo} */',
+      'const makeRepo = () => new Repo();',
+    ].join('\n');
+
+    const matches = matchesFor(src);
+    const bindings = matches.filter((m) => m['@type-binding.name'] !== undefined);
+    expect(
+      bindings.some(
+        (m) =>
+          m['@type-binding.name']?.text === 'u' &&
+          m['@type-binding.type']?.text === 'User' &&
+          m['@type-binding.parameter'] !== undefined,
+      ),
+    ).toBe(true);
+    expect(
+      bindings.some(
+        (m) =>
+          m['@type-binding.name']?.text === 'load' &&
+          m['@type-binding.type']?.text === 'Repo' &&
+          m['@type-binding.return'] !== undefined,
+      ),
+    ).toBe(true);
+    expect(
+      bindings.some(
+        (m) =>
+          m['@type-binding.name']?.text === 'get' &&
+          m['@type-binding.type']?.text === 'Repo' &&
+          m['@type-binding.return'] !== undefined,
+      ),
+    ).toBe(true);
+    expect(
+      bindings.some(
+        (m) =>
+          m['@type-binding.name']?.text === 'makeRepo' &&
+          m['@type-binding.type']?.text === 'Repo' &&
+          m['@type-binding.annotation'] !== undefined,
+      ),
+    ).toBe(true);
+    expect(
+      bindings.some(
+        (m) =>
+          m['@type-binding.name']?.text === 'repo' &&
+          m['@type-binding.type']?.text === 'Repo' &&
+          m['@type-binding.class-field'] !== undefined,
+      ),
+    ).toBe(true);
+  });
+});

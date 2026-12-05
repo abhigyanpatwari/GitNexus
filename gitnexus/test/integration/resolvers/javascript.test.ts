@@ -1211,3 +1211,128 @@ describe.each(['js', 'ts'])('private class members in a .%s file (#1646)', (ext)
     });
   }
 });
+
+// ---------------------------------------------------------------------------
+// JSDoc @extends / @augments / @implements inheritance (#1646)
+// ---------------------------------------------------------------------------
+
+describe('JavaScript JSDoc @extends and @implements inheritance (#1646)', () => {
+  const result = useFixture('jsdoc-heritage', {
+    'contracts.ts': `
+export interface Printable {
+  render(): string;
+}
+export interface Serializable {
+  serialize(): string;
+}
+`,
+    'base.js': `
+export class BaseService {
+  ping() {
+    return 'pong';
+  }
+  dispose() {
+    return true;
+  }
+}
+export class AltBase {
+  alt() {
+    return 'alt';
+  }
+}
+`,
+    'no-clause.js': `
+import { BaseService } from './base.js';
+import * as baseNs from './base.js';
+
+/** @extends {BaseService} */
+export class OrphanChild {
+  run() {
+    return this.ping();
+  }
+  dispose() {
+    return false;
+  }
+}
+
+/** @augments BaseService */
+export class OrphanAugments {}
+
+/** @extends {baseNs.BaseService} */
+export class OrphanNamespaced {}
+
+/** @param {OrphanChild} child */
+export function invokeOrphan(child) {
+  return child.ping();
+}
+`,
+    'valid-clauses.js': `
+import { Printable, Serializable } from './contracts.js';
+import { BaseService, AltBase } from './base.js';
+
+/**
+ * @extends {AltBase}
+ * @implements {Printable}
+ */
+export class MismatchedChild extends BaseService {
+  run() {
+    return this.ping();
+  }
+  dispose() {
+    return false;
+  }
+  render() {
+    return 'child';
+  }
+}
+
+/**
+ * @implements {Printable}
+ * @implements Serializable
+ */
+export class MultiImpl {
+  render() {
+    return 'ok';
+  }
+  serialize() {
+    return '{}';
+  }
+}
+
+/** @implements {Printable | Serializable} */
+export class AmbiguousUnionImpl {}
+`,
+  });
+
+  it('emits no EXTENDS, inherited CALLS, or METHOD_OVERRIDES when a class lacks an extends clause', () => {
+    const extendsEdges = edgeSet(getRelationships(result(), 'EXTENDS'));
+    expect(extendsEdges).toEqual(['MismatchedChild → BaseService']);
+    expect(extendsEdges.some((e) => e.startsWith('Orphan'))).toBe(false);
+
+    const calls = edgeSet(getRelationships(result(), 'CALLS'));
+    expect(calls).toContain('run → ping');
+    expect(calls).not.toContain('invokeOrphan → ping');
+    const orphanRunCalls = getRelationships(result(), 'CALLS').filter(
+      (e) => e.source === 'run' && e.sourceFilePath === 'no-clause.js',
+    );
+    expect(orphanRunCalls).toEqual([]);
+
+    const overrides = edgeSet(getRelationships(result(), 'METHOD_OVERRIDES'));
+    expect(overrides).toEqual(['MismatchedChild → dispose']);
+  });
+
+  it('emits IMPLEMENTS edges from JSDoc @implements against imported TS interfaces and suppresses unions', () => {
+    const implementsEdges = edgeSet(getRelationships(result(), 'IMPLEMENTS'));
+    expect(implementsEdges).toEqual([
+      'MismatchedChild → Printable',
+      'MultiImpl → Printable',
+      'MultiImpl → Serializable',
+    ]);
+    expect(implementsEdges.some((e) => e.startsWith('AmbiguousUnionImpl'))).toBe(false);
+  });
+
+  it('feeds buildMro for METHOD_IMPLEMENTS from JSDoc @implements', () => {
+    const methodImpls = edgeSet(getRelationships(result(), 'METHOD_IMPLEMENTS'));
+    expect(methodImpls).toEqual(['render → render', 'render → render', 'serialize → serialize']);
+  });
+});

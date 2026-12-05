@@ -274,6 +274,126 @@ function parseJsDocType(text: string): string | null {
   return m ? m[1].trim() : null;
 }
 
+interface JsDocHeritageEntry {
+  readonly heritageKind: 'EXTENDS' | 'IMPLEMENTS';
+  /** Emitted as `@reference.name` (qualified `ns.Base` when present, matching TS). */
+  readonly emitName: string;
+  readonly qualifiedName: string | undefined;
+  readonly typeArguments: string;
+}
+
+const JSDOC_IDENT_PATH_RE = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/;
+const JSDOC_GENERIC_ARGS_RE = /^<[\w$.,<>\s]*>$/;
+const UNBRACED_STOP_TRAILING = new Set(['|', '&', '(', '.', '[', '>', '<']);
+
+function parseSingleJsDocHeritageType(
+  raw: string,
+  heritageKind: 'EXTENDS' | 'IMPLEMENTS',
+): JsDocHeritageEntry | null {
+  const trimmed = raw.trim();
+  if (trimmed === '' || trimmed.length > JSDOC_TYPE_MAX_LENGTH) return null;
+
+  const lt = trimmed.indexOf('<');
+  const fullPath = lt === -1 ? trimmed : trimmed.slice(0, lt).trim();
+  const typeArguments = lt === -1 ? '' : trimmed.slice(lt).trim();
+  if (!JSDOC_IDENT_PATH_RE.test(fullPath)) return null;
+  if (
+    typeArguments !== '' &&
+    (!JSDOC_GENERIC_ARGS_RE.test(typeArguments) ||
+      typeArguments.slice(1, -1).trim() === '' ||
+      scanBalancedGenericsEnd(typeArguments, 0) !== typeArguments.length)
+  ) {
+    return null;
+  }
+
+  return {
+    heritageKind,
+    emitName: fullPath,
+    qualifiedName: fullPath.includes('.') ? fullPath : undefined,
+    typeArguments,
+  };
+}
+
+function scanBalancedGenericsEnd(line: string, start: number): number {
+  let depth = 0;
+  for (let i = start; i < line.length; i++) {
+    const ch = line[i];
+    if (ch === '<') depth++;
+    else if (ch === '>') {
+      depth--;
+      if (depth === 0) return i + 1;
+    }
+  }
+  return -1;
+}
+
+function parseUnbracedJsDocHeritage(
+  rawLine: string,
+  heritageKind: 'EXTENDS' | 'IMPLEMENTS',
+): JsDocHeritageEntry | null {
+  const line = rawLine.trim();
+  if (line === '' || line.length > JSDOC_TYPE_MAX_LENGTH) return null;
+
+  let end = 0;
+  while (end < line.length && /[A-Za-z0-9_$.]/.test(line[end])) end++;
+  if (end === 0) return null;
+
+  let afterWs = end;
+  while (afterWs < line.length && (line[afterWs] === ' ' || line[afterWs] === '\t')) afterWs++;
+  if (line[afterWs] === '<') {
+    const genEnd = scanBalancedGenericsEnd(line, afterWs);
+    if (genEnd === -1) return null;
+    end = genEnd;
+    afterWs = end;
+    while (afterWs < line.length && (line[afterWs] === ' ' || line[afterWs] === '\t')) afterWs++;
+  }
+
+  // Reject unbraced unions/intersections/calls (`A | B`, `A & B`, `import(...)`).
+  if (afterWs < line.length && UNBRACED_STOP_TRAILING.has(line[afterWs])) return null;
+  return parseSingleJsDocHeritageType(line.slice(0, end), heritageKind);
+}
+
+/**
+ * Extract `@extends` / `@augments` and `@implements` references from a JSDoc
+ * comment block (#1646). Supports braced (`@extends {Base}`), unbraced
+ * (`@extends Base`), dotted namespaces (`ns.Base`), and generics (`Base<T>`).
+ * Unions, inline `import(...)`, and structural/record types are declined.
+ */
+function parseJsDocHeritage(text: string): readonly JsDocHeritageEntry[] {
+  const body = text.slice(3, text.endsWith('*/') ? -2 : undefined);
+  const results: JsDocHeritageEntry[] = [];
+  const tagRe = /@(extends|augments|implements)\b[ \t]+(?:\{([^}]*)\}|([^\r\n@{}]+))/g;
+  let m: RegExpExecArray | null;
+  while ((m = tagRe.exec(body)) !== null) {
+    const heritageKind: 'EXTENDS' | 'IMPLEMENTS' = m[1] === 'implements' ? 'IMPLEMENTS' : 'EXTENDS';
+    const entry =
+      m[2] !== undefined
+        ? parseSingleJsDocHeritageType(m[2], heritageKind)
+        : parseUnbracedJsDocHeritage(m[3], heritageKind);
+    if (entry !== null) results.push(entry);
+  }
+  return results;
+}
+
+/** Find the nearest preceding JSDoc block comment for a node,
+ *  optionally walking up to its wrapping `export_statement`. */
+function findPrecedingJsDoc(node: SyntaxNode, checkExportWrapper: boolean): string | null {
+  const findOn = (target: SyntaxNode): string | null => {
+    let sibling = target.previousNamedSibling;
+    while (sibling !== null && sibling.type === 'comment') {
+      if (sibling.text.startsWith('/**')) return sibling.text;
+      sibling = sibling.previousNamedSibling;
+    }
+    return null;
+  };
+  const direct = findOn(node);
+  if (direct !== null) return direct;
+  if (checkExportWrapper && node.parent?.type === 'export_statement') {
+    return findOn(node.parent);
+  }
+  return null;
+}
+
 /**
  * A type REFERENCE, possibly qualified, generic, or unioned:
  * `Repo`, `Repo<User>`, `models.Repo`, `Handler<Req, Res>`, `Repo|null`,
@@ -462,86 +582,71 @@ function synthesizeJsDocBindings(root: SyntaxNode, out: CaptureMatch[]): void {
 
     // For `export function foo() { ... }`, the JSDoc comment precedes the
     // wrapping export_statement, not the inner function_declaration.
-    // Walk up to the export_statement so the preceding-sibling search finds it.
-    const lookupNode =
-      (isFnDecl || isLexDecl) && node.parent?.type === 'export_statement' ? node.parent : node;
+    const text = findPrecedingJsDoc(node, isFnDecl || isLexDecl);
+    if (text === null) continue;
 
-    // Find the preceding sibling comment.
-    let sibling = lookupNode.previousNamedSibling;
-    while (sibling !== null && sibling.type === 'comment') {
-      const text = sibling.text;
-      if (text.startsWith('/**')) {
-        // A field's docblock declares its own type and nothing else — `@param` /
-        // `@returns` on a field name no callable — so this branch does not fall
-        // through to the function-like tags below.
-        if (fieldNameNode !== null) {
-          emitJsDocFieldBinding(text, fieldNameNode, out);
-          break;
-        }
+    // A field's docblock declares its own type and nothing else — `@param` /
+    // `@returns` on a field name no callable — so this branch does not fall
+    // through to the function-like tags below.
+    if (fieldNameNode !== null) {
+      emitJsDocFieldBinding(text, fieldNameNode, out);
+      continue;
+    }
 
-        // Found a JSDoc block.
-        const params = parseJsDocParams(text);
-        const retType = parseJsDocReturn(text);
-        const varType = isLexDecl ? parseJsDocType(text) : null;
+    // Found a JSDoc block.
+    const params = parseJsDocParams(text);
+    const retType = parseJsDocReturn(text);
+    const varType = isLexDecl ? parseJsDocType(text) : null;
 
-        // Determine the anchor node (the function-like node, for hoisting).
-        const anchor = node;
+    // Determine the anchor node (the function-like node, for hoisting).
+    const anchor = node;
 
-        for (const p of params) {
-          out.push({
-            '@type-binding.name': syntheticCapture('@type-binding.name', anchor, p.name),
-            '@type-binding.type': syntheticCapture('@type-binding.type', anchor, p.type),
-            '@type-binding.parameter': syntheticCapture('@type-binding.parameter', anchor, '1'),
-          });
-        }
+    for (const p of params) {
+      out.push({
+        '@type-binding.name': syntheticCapture('@type-binding.name', anchor, p.name),
+        '@type-binding.type': syntheticCapture('@type-binding.type', anchor, p.type),
+        '@type-binding.parameter': syntheticCapture('@type-binding.parameter', anchor, '1'),
+      });
+    }
 
-        if (retType !== null) {
-          // For named functions, use the function name as the binding name so
-          // `hoistTypeBindingsToModule` knows which function's return type this is.
-          let fnName: string | null = null;
-          if (isFnDecl) {
-            fnName = node.childForFieldName('name')?.text ?? null;
-          } else if (isMethodDef) {
-            // method_definition uses `name:` field for the method name
-            const nameNode = node.childForFieldName('name');
-            if (nameNode?.type === 'property_identifier') fnName = nameNode.text;
-          } else if (isLexDecl) {
-            const declarator = node.namedChild(0);
-            const nameNode = declarator?.childForFieldName('name');
-            if (nameNode?.type === 'identifier') fnName = nameNode.text;
-          }
-          if (fnName !== null) {
-            out.push({
-              '@type-binding.name': syntheticCapture('@type-binding.name', anchor, fnName),
-              '@type-binding.type': syntheticCapture('@type-binding.type', anchor, retType),
-              '@type-binding.return': syntheticCapture('@type-binding.return', anchor, '1'),
-            });
-          }
-        }
-
-        // @type {T} on let/const/var: `/** @type {User} */ const u = getUser()`.
-        // Emits annotation-strength binding (source = 'annotation') so it
-        // overrides any weaker constructor/alias inference on the same name.
-        if (varType !== null) {
-          for (const declarator of node.namedChildren) {
-            if (declarator === null || declarator.type !== 'variable_declarator') continue;
-            const nameNode = declarator.childForFieldName('name');
-            if (nameNode === null || nameNode.type !== 'identifier') continue;
-            out.push({
-              '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, nameNode.text),
-              '@type-binding.type': syntheticCapture('@type-binding.type', nameNode, varType),
-              '@type-binding.annotation': syntheticCapture(
-                '@type-binding.annotation',
-                nameNode,
-                '1',
-              ),
-            });
-          }
-        }
-
-        break;
+    if (retType !== null) {
+      // For named functions, use the function name as the binding name so
+      // `hoistTypeBindingsToModule` knows which function's return type this is.
+      let fnName: string | null = null;
+      if (isFnDecl) {
+        fnName = node.childForFieldName('name')?.text ?? null;
+      } else if (isMethodDef) {
+        // method_definition uses `name:` field for the method name
+        const nameNode = node.childForFieldName('name');
+        if (nameNode?.type === 'property_identifier') fnName = nameNode.text;
+      } else if (isLexDecl) {
+        const declarator = node.namedChild(0);
+        const nameNode = declarator?.childForFieldName('name');
+        if (nameNode?.type === 'identifier') fnName = nameNode.text;
       }
-      sibling = sibling.previousNamedSibling;
+      if (fnName !== null) {
+        out.push({
+          '@type-binding.name': syntheticCapture('@type-binding.name', anchor, fnName),
+          '@type-binding.type': syntheticCapture('@type-binding.type', anchor, retType),
+          '@type-binding.return': syntheticCapture('@type-binding.return', anchor, '1'),
+        });
+      }
+    }
+
+    // @type {T} on let/const/var: `/** @type {User} */ const u = getUser()`.
+    // Emits annotation-strength binding (source = 'annotation') so it
+    // overrides any weaker constructor/alias inference on the same name.
+    if (varType !== null) {
+      for (const declarator of node.namedChildren) {
+        if (declarator === null || declarator.type !== 'variable_declarator') continue;
+        const nameNode = declarator.childForFieldName('name');
+        if (nameNode === null || nameNode.type !== 'identifier') continue;
+        out.push({
+          '@type-binding.name': syntheticCapture('@type-binding.name', nameNode, nameNode.text),
+          '@type-binding.type': syntheticCapture('@type-binding.type', nameNode, varType),
+          '@type-binding.annotation': syntheticCapture('@type-binding.annotation', nameNode, '1'),
+        });
+      }
     }
   }
 }
@@ -731,6 +836,85 @@ function synthesizeConstructorFieldBindings(root: SyntaxNode, out: CaptureMatch[
  * `normalizeSupertypeName(base)` (the legacy leg's reduction): `Base` → `Base`,
  * `ns.Base` → `Base`, `a.b.Base` → `Base` — keeping the two legs at parity.
  */
+function es6HeritageBaseSpelling(node: SyntaxNode): string {
+  if (node.type !== 'member_expression') return node.text;
+  const obj = node.childForFieldName('object');
+  const prop = node.childForFieldName('property');
+  return obj !== null && prop !== null ? `${es6HeritageBaseSpelling(obj)}.${prop.text}` : node.text;
+}
+
+function matchingJsDocTypeArguments(
+  entries: readonly JsDocHeritageEntry[],
+  baseSpelling: string,
+): string {
+  for (const entry of entries) {
+    if (entry.heritageKind === 'EXTENDS' && entry.emitName === baseSpelling) {
+      return entry.typeArguments;
+    }
+  }
+  return '';
+}
+
+function emitJsDocImplements(
+  node: SyntaxNode,
+  entries: readonly JsDocHeritageEntry[],
+  out: CaptureMatch[],
+): void {
+  const nameAnchor = node.childForFieldName('name') ?? anonymousDefaultClassKeyword(node) ?? node;
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    if (entry.heritageKind !== 'IMPLEMENTS' || seen.has(entry.emitName)) continue;
+    seen.add(entry.emitName);
+    out.push({
+      '@reference.inherits': nodeToCapture('@reference.inherits', node),
+      // Matches emitTsInheritanceBase so qualified bases resolve via namespace imports.
+      '@reference.name': syntheticCapture('@reference.name', nameAnchor, entry.emitName),
+      ...(entry.qualifiedName !== undefined && {
+        '@reference.qualified-name': syntheticCapture(
+          '@reference.qualified-name',
+          nameAnchor,
+          entry.qualifiedName,
+        ),
+      }),
+      '@reference.heritage-kind': syntheticCapture('@reference.heritage-kind', node, 'IMPLEMENTS'),
+      '@reference.type-arguments': syntheticCapture(
+        '@reference.type-arguments',
+        node,
+        entry.typeArguments,
+      ),
+      '@reference.lookup-purpose': syntheticCapture('@reference.lookup-purpose', node, 'type'),
+    });
+  }
+}
+
+function emitClassHeritageReferences(
+  node: SyntaxNode,
+  entries: readonly JsDocHeritageEntry[],
+  out: CaptureMatch[],
+): void {
+  const heritage = node.namedChildren.find((child) => child?.type === 'class_heritage') ?? null;
+  if (heritage === null) return;
+  // Emit for `(identifier)` and `(member_expression)` bases — matching the
+  // legacy heritage shape descriptor (`call_expression` HOC bases excluded).
+  for (const base of heritage.namedChildren) {
+    if (base === null) continue;
+    const nameNode = terminalJsHeritageNameNode(base);
+    if (nameNode === null) continue;
+    let typeArgs = '';
+    if (entries.length > 0) {
+      const spelling = es6HeritageBaseSpelling(base);
+      typeArgs = matchingJsDocTypeArguments(entries, spelling);
+    }
+    out.push({
+      '@reference.inherits': nodeToCapture('@reference.inherits', base),
+      '@reference.name': nodeToCapture('@reference.name', nameNode),
+      ...(typeArgs !== '' && {
+        '@reference.type-arguments': syntheticCapture('@reference.type-arguments', base, typeArgs),
+      }),
+    });
+  }
+}
+
 function synthesizeJsInheritanceReferences(root: SyntaxNode, out: CaptureMatch[]): void {
   const stack: SyntaxNode[] = [root];
   for (;;) {
@@ -744,27 +928,14 @@ function synthesizeJsInheritanceReferences(root: SyntaxNode, out: CaptureMatch[]
     if (kind !== 'class_declaration' && (kind !== 'class' || !anonymousDefaultClassKeyword(node)))
       continue;
 
-    // Find the `class_heritage` child (holds the single `extends` base).
-    let heritage: SyntaxNode | null = null;
-    for (const child of node.namedChildren) {
-      if (child !== null && child.type === 'class_heritage') {
-        heritage = child;
-        break;
-      }
-    }
-    if (heritage === null) continue;
+    const docComment = findPrecedingJsDoc(node, true);
+    const entries = docComment === null ? [] : parseJsDocHeritage(docComment);
+    emitClassHeritageReferences(node, entries, out);
 
-    // Emit for `(identifier)` and `(member_expression)` bases — matching the
-    // legacy heritage shape descriptor (`call_expression` HOC bases excluded).
-    for (const base of heritage.namedChildren) {
-      if (base === null) continue;
-      const nameNode = terminalJsHeritageNameNode(base);
-      if (nameNode === null) continue;
-      out.push({
-        '@reference.inherits': nodeToCapture('@reference.inherits', base),
-        '@reference.name': nodeToCapture('@reference.name', nameNode),
-      });
-    }
+    // JSDoc `@extends`/`@augments` without a matching `extends` clause does not
+    // establish inheritance in Node or `--checkJs`; only `@implements` creates
+    // standalone heritage edges (#1646).
+    if (entries.length > 0) emitJsDocImplements(node, entries, out);
   }
 }
 
