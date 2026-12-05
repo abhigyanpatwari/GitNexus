@@ -364,6 +364,9 @@ function literalRulesOut(argumentType: string, parameterType: string): boolean {
  *  cannot take the literal (`1.5f` to `decimal`). It only removes overloads
  *  the compiler would also reject. */
 export function csharpConversionRank(argType: string, paramType: string): number {
+  // Whether `null` fits depends on the parameter's nullability, which the
+  // ranked type no longer carries (`int` for `int?`), so it rules nothing out.
+  if (argType === 'null') return 2;
   const parameter = paramType.trim().replace(/\?$/u, '');
   if (argType === parameter) return 0;
   const targets = LITERAL_TARGETS.get(argType);

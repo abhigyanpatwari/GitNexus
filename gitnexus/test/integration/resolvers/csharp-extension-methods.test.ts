@@ -48,6 +48,9 @@ const MODELS = `namespace Shop.Models
         public string Blend(decimal value) { return "decimal"; }
         public string Mix(double value) { return "double"; }
         public string Mix(decimal value) { return "decimal"; }
+        // \`null\` binds Rate(int?), the more specific of the two.
+        public string Rate(int? stars) { return "nullable"; }
+        public string Rate(object any) { return "object"; }
         // Takes \`5\` but not the \`long\` literal \`1000L\`.
         public int Limit(int max) { return max; }
         // \`null\` converts to \`int?\` but not to \`int\`.
@@ -210,6 +213,8 @@ namespace Shop.App
         public string BlendFloat(Order order) => order.Blend(1.5f);
 
         public string MixDecimal(Order order) => order.Mix(1.5m);
+
+        public string RateNull(Order order) => order.Rate(null);
 
         // Integer literals by suffix: \`1000L\` is a \`long\`, which Limit(int) cannot take.
         public long LimitByLong(Order order) => order.Limit(1000L);
@@ -523,6 +528,10 @@ const ROWS: readonly Row[] = [
     member: 'Mix',
     targets: [`Method:${MODELS_FILE}:Order.Mix#1~decimal`],
   },
+  // `null` reaches the ranking without the parameter's nullability (`int` for
+  // `int?`), so it must not rule out Rate(int?) and leave Rate(object), which
+  // the compiler does not pick. Like main, this records no target.
+  { source: 'RateNull', member: 'Rate', targets: [] },
   {
     source: 'ScaleByFloat',
     member: 'Scale',
