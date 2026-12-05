@@ -308,6 +308,19 @@ export interface ExtractedFetchCall {
   enclosingId?: string | null;
 }
 
+/** A call that renders a view by name, e.g. Laravel `view('posts.show')`. */
+export interface ExtractedViewRenderCall {
+  filePath: string;
+  viewName: string;
+  lineNumber: number;
+  /** As for {@link ExtractedFetchCall.enclosingId}. */
+  enclosingId?: string | null;
+  /** Language of the calling file; only its own functions can shadow the helper. */
+  language: SupportedLanguages;
+  /** As for `ViewRenderSite.shadowedBy` in language-provider.ts. */
+  shadowedBy?: string[];
+}
+
 export interface FetchWrapperDef extends FetchWrapperFacts {
   filePath: string;
   functionName: string;
@@ -536,6 +549,8 @@ export interface ParseWorkerResult {
    */
   moduleConstants?: ExtractedModuleConstants[];
   toolDefs: ExtractedToolDef[];
+  /** View-render call sites (optional for cache backward compatibility). */
+  viewRenderCalls?: ExtractedViewRenderCall[];
   ormQueries: ExtractedORMQuery[];
   constructorBindings: FileConstructorBindings[];
   /** All-scope type bindings from TypeEnv for BindingAccumulator (includes function-local). */
@@ -3091,6 +3106,21 @@ const processFileGroupFiles = (
       result.toolDefs.push(
         ...provider.extractToolDefinitions(tree, file.path, lineOffset, callableBindings),
       );
+    }
+
+    if (provider.extractViewRenderCalls) {
+      result.viewRenderCalls ??= [];
+      for (const site of provider.extractViewRenderCalls(tree)) {
+        const call: ExtractedViewRenderCall = {
+          filePath: file.path,
+          viewName: site.viewName,
+          lineNumber: site.lineNumber + lineOffset,
+          enclosingId: requestEnclosingId(site.node),
+          language,
+        };
+        if (site.shadowedBy !== undefined) call.shadowedBy = site.shadowedBy;
+        result.viewRenderCalls.push(call);
+      }
     }
 
     // Extract framework routes via provider detection (e.g., Laravel routes.php)
