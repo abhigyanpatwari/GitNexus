@@ -19,6 +19,7 @@ import type { ExtractedFetchCall } from '../workers/parse-worker.js';
 import { isTemplateRouteCandidate } from '../utils/template-file.js';
 import { nextjsFileToRouteURL, normalizeFetchURL } from '../route-extractors/nextjs.js';
 import { buildFetchWrapperIndex } from '../route-extractors/fetch-wrapper-index.js';
+import { urlBaseLabel, withUrlBasePath } from '../route-extractors/fetch-url-base.js';
 import { expoFileToRouteURL } from '../route-extractors/expo.js';
 import { phpFileToRouteURL } from '../route-extractors/php.js';
 import {
@@ -138,6 +139,56 @@ function markUnverifiedConsumers(
     }
     if (count > 0) route.properties.unverifiedConsumers = count;
   }
+}
+
+/**
+ * The reading of a call under the path its base constant holds:
+ * `${API_BASE}/users` with `API_BASE = '/api'` requests `/api/users`. It is a
+ * second reading, beside the URL as written, where the leading `${…}` is an
+ * origin. Both are kept: a proxy that drops the prefix or a mount this graph
+ * does not join serves the request from the route the written URL reaches.
+ * `underBase` names the base, `<name>=<path>`, for the edge the reading links.
+ */
+function readingUnderBase(
+  call: ExtractedFetchCall,
+): { fetchURL: string; underBase: string } | undefined {
+  if (call.urlBase?.kind !== 'path') return undefined;
+  const fetchURL = withUrlBasePath(call.fetchURL, call.urlBase.path);
+  if (fetchURL === undefined) return undefined;
+  return { fetchURL, underBase: `${urlBaseLabel(call.fetchURL)}=${call.urlBase.path}` };
+}
+
+/**
+ * The requests a wrapper sends for one call, from the URLs it builds for the
+ * argument as written and for the argument under its base path. The wrapper
+ * sends one request per URL it builds, so the two lists pair up: the two
+ * readings of one request share a site, as those of a direct request do. A
+ * URL the base does not change is one reading, and a call without a base has
+ * no second list. Lists of different lengths do not pair: every URL of the
+ * call then shares one site, which never counts more than the routes linked.
+ * A URL only the reading under the base gives carries `base`, as the reading
+ * of a direct request does.
+ */
+function requestsOfWrapperCall(
+  written: readonly string[],
+  underBase: readonly string[],
+  nextSite: () => number,
+  base: string,
+): { fetchURL: string; site?: number; underBase?: string }[] {
+  if (underBase.length === 0) return written.map((fetchURL) => ({ fetchURL }));
+  const based = new Set(underBase.filter((fetchURL) => !written.includes(fetchURL)));
+  // The reading under the base names it, as for a direct request.
+  const reading = (fetchURL: string, site: number) =>
+    based.has(fetchURL) ? { fetchURL, site, underBase: base } : { fetchURL, site };
+  if (underBase.length !== written.length) {
+    const site = nextSite();
+    return [...new Set([...written, ...underBase])].map((fetchURL) => reading(fetchURL, site));
+  }
+  return written.flatMap((fetchURL, index) => {
+    if (underBase[index] === fetchURL) return [{ fetchURL }];
+    const site = nextSite();
+    return [reading(fetchURL, site), reading(underBase[index], site)];
+  });
 }
 
 /** Per-phase memoization for immutable source inputs. Undefined is a cached result too. */
@@ -629,15 +680,39 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
     const configuredWrappers = (ctx.options?.fetchWrappers ?? []).filter(
       (n): n is string => typeof n === 'string' && n.trim().length > 0,
     );
+    // A direct request through a base constant is also read under its base
+    // path. Both readings are one request: they share a site. The reading
+    // under the base names it, `<name>=<path>`, for the edge it links.
+    let sites = 0;
+    if (routeRegistry.size > 0) {
+      const direct = allFetchCalls.length;
+      for (let i = 0; i < direct; i++) {
+        const based = readingUnderBase(allFetchCalls[i]);
+        if (!based) continue;
+        allFetchCalls[i] = { ...allFetchCalls[i], site: sites++ };
+        allFetchCalls.push({ ...allFetchCalls[i], ...based });
+      }
+    }
+
     // The index is only worth building when a candidate call can match a route.
     const wrapperCalls = allFetchWrapperCalls ?? [];
     const unprovenCalls: ExtractedFetchCall[] = [];
     if (routeRegistry.size > 0 && wrapperCalls.length > 0) {
       const wrappers = buildFetchWrapperIndex(allFetchWrapperDefs ?? [], configuredWrappers);
       for (const call of wrapperCalls) {
-        const urls = wrappers.urlsForCall(call);
-        if (urls.length === 0 && !wrappers.isWrapperCall(call)) unprovenCalls.push(call);
-        for (const fetchURL of urls) allFetchCalls.push({ ...call, fetchURL });
+        // A wrapper transforms what it is given, so it is given both readings.
+        const based = readingUnderBase(call);
+        const readings = based ? [call, { ...call, fetchURL: based.fetchURL }] : [call];
+        const [written, underBase = []] = readings.map((reading) => wrappers.urlsForCall(reading));
+        if (written.length + underBase.length === 0 && !wrappers.isWrapperCall(call))
+          unprovenCalls.push(...readings);
+        const requests = requestsOfWrapperCall(
+          written,
+          underBase,
+          () => sites++,
+          based?.underBase ?? '',
+        );
+        for (const reading of requests) allFetchCalls.push({ ...call, ...reading });
       }
     }
 

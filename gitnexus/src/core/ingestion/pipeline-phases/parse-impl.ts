@@ -18,6 +18,7 @@
 import type { LanguageProvider } from '../language-provider.js';
 import type { FetchWrapperCall, FetchWrapperReexport } from '../route-extractors/fetch-wrapper.js';
 import { resolveFetchWrapperTargets } from '../route-extractors/fetch-wrapper-index.js';
+import { resolveFetchUrlBases, type FetchUrlConstant } from '../route-extractors/fetch-url-base.js';
 import {
   BindingAccumulator,
   enrichExportedTypeMap,
@@ -787,10 +788,11 @@ export async function runChunkedParseAndResolve(
   // collect types from the refined graph below, before enriching file-scope bindings.
   const chunkExportedTypes = postParseLanguages.size === 0 ? exportedTypeMap : undefined;
   const bindingAccumulator = new BindingAccumulator();
-  const allFetchCalls: ExtractedFetchCall[] = [];
+  let allFetchCalls: ExtractedFetchCall[] = [];
   let allFetchWrapperDefs: FetchWrapperDef[] = [];
   let allFetchWrapperCalls: FetchWrapperCall[] = [];
   const allFetchWrapperReexports: FetchWrapperReexport[] = [];
+  const allFetchUrlConstants: FetchUrlConstant[] = [];
   const allExtractedRoutes: ExtractedRoute[] = [];
   const allDecoratorRoutes: ExtractedDecoratorRoute[] = [];
   const allRouteFacts: { filePath: string; facts: unknown; routePosition: number }[] = [];
@@ -993,6 +995,7 @@ export async function runChunkedParseAndResolve(
         for (const item of chunkWorkerData.fetchWrapperCalls ?? []) allFetchWrapperCalls.push(item);
         for (const item of chunkWorkerData.fetchWrapperReexports ?? [])
           allFetchWrapperReexports.push(item);
+        for (const item of chunkWorkerData.fetchUrlConstants ?? []) allFetchUrlConstants.push(item);
         if (chunkWorkerData.fetchWrapperDefs?.length) {
           for (const item of chunkWorkerData.fetchWrapperDefs) allFetchWrapperDefs.push(item);
         }
@@ -1523,6 +1526,8 @@ export async function runChunkedParseAndResolve(
     allFetchWrapperDefs,
     allFetchWrapperCalls,
     allFetchWrapperReexports,
+    allFetchUrlConstants,
+    allFetchCalls.filter((call) => call.urlBase !== undefined),
   ] as const)
     for (const { filePath } of facts) resolutionFilePaths.add(filePath);
   for (const filePath of resolutionFilePaths) {
@@ -1567,9 +1572,24 @@ export async function runChunkedParseAndResolve(
     allFetchWrapperCalls,
     resolveRouteModuleTargets,
     allFetchWrapperReexports,
+    allFetchUrlConstants,
   );
   allFetchWrapperDefs = resolvedFetchWrappers.definitions;
-  allFetchWrapperCalls = resolvedFetchWrappers.calls;
+  // A request URL may open with a base another module exports: find its path
+  // through the imports and barrels the wrappers already resolve. A constant
+  // declares no wrapper, and resolves all the same: `resolveImport` ends on the
+  // module that exports the name, the imported module itself when no barrel
+  // forwards it.
+  allFetchCalls = resolveFetchUrlBases(
+    allFetchCalls,
+    allFetchUrlConstants,
+    resolvedFetchWrappers.resolveImport,
+  );
+  allFetchWrapperCalls = resolveFetchUrlBases(
+    resolvedFetchWrappers.calls,
+    allFetchUrlConstants,
+    resolvedFetchWrappers.resolveImport,
+  );
 
   // User route configuration is applied here, on the main thread: workers only
   // emit configuration-free candidates, so a config change never stales the

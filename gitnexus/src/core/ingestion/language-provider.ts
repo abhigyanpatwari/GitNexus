@@ -57,6 +57,7 @@ import type {
   FetchWrapperFacts,
   FetchWrapperReexport,
 } from './route-extractors/fetch-wrapper.js';
+import type { FetchUrlBase, FetchUrlConstant } from './route-extractors/fetch-url-base.js';
 import type { ExtractedDecoratorRoute, ExtractedToolDef } from './workers/parse-worker.js';
 import type { ElementAccessRoute } from './scope-resolution/contract/scope-resolver.js';
 import type { SemanticModel } from './model/semantic-model.js';
@@ -791,6 +792,21 @@ interface LanguageProviderConfig {
     parsedFile: ParsedFile,
     lineOffset: number,
   ) => FetchWrapperReexport[];
+
+  /** What the leading `${name}` of a request URL template names, when it may
+   * hold a path: a base read in this file, or an import resolved after parsing. */
+  readonly extractFetchUrlBase?: (
+    url: Parser.SyntaxNode,
+    parsedFile: ParsedFile,
+    lineOffset: number,
+  ) => FetchUrlBase | undefined;
+
+  /** Exported URL bases that carry a path, so a call importing one finds it. */
+  readonly extractFetchUrlConstants?: (
+    tree: Parser.Tree,
+    parsedFile: ParsedFile,
+    lineOffset: number,
+  ) => FetchUrlConstant[];
 
   /** Scope-aware evidence for every callable declaration, including non-wrappers. */
   readonly extractFetchWrapperFacts?: (

@@ -5003,6 +5003,188 @@ async def standalone():
       expect(consumers[0].symbolUid).toBe('uid-fn-fetch');
     });
 
+    describe('an edge linked under a base path', () => {
+      // The ingestion links `${API_BASE}/orders` to `/api/orders` when the base
+      // holds `/api`, and names the base on the edge: `|base:API_BASE=/api`.
+      const contractsOf = async (
+        name: string,
+        source: string,
+        edges: [routePath: string, reason?: string][],
+        symbols: [uid: string, symbolName: string, startLine: number, endLine: number][],
+      ) => {
+        const dir = path.join(tmpDir, name);
+        fs.mkdirSync(path.join(dir, 'src'), { recursive: true });
+        fs.writeFileSync(path.join(dir, 'src/client.ts'), source);
+        const mockDbExecutor = async (query: string) => {
+          if (query.includes('HANDLES_ROUTE')) return [];
+          if (query.includes('FETCHES'))
+            return edges.map(([routePath, reason]) => ({
+              fileId: 'file-uid-client',
+              filePath: 'src/client.ts',
+              routePath,
+              routeId: `route-uid-${routePath}`,
+              fetchReason: reason,
+            }));
+          if (query.includes('UNION ALL') && String(query).includes('filePath'))
+            return symbols.map(([uid, symbolName, startLine, endLine]) => ({
+              uid,
+              name: symbolName,
+              filePath: 'src/client.ts',
+              startLine,
+              endLine,
+              labels: ['Function'],
+            }));
+          return [];
+        };
+        const contracts = await extractor.extract(mockDbExecutor, dir, makeRepo(dir));
+        return contracts
+          .filter((c) => c.role === 'consumer' && c.meta.extractionStrategy === 'graph_assisted')
+          .map((c) => [c.contractId, c.symbolName])
+          .sort();
+      };
+
+      it('gives the contract the method and the function of its request', async () => {
+        const source = [
+          "import { API_BASE } from './constants';",
+          'export async function createOrder(body: string) {',
+          "  return fetch(`${API_BASE}/orders`, { method: 'POST', body });",
+          '}',
+          'export async function dropHealth() {',
+          "  return fetch('/health', { method: 'DELETE' });",
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-single',
+            source,
+            [
+              ['/api/orders', 'fetch-url-match|via:uid-create|base:API_BASE=/api'],
+              // The URL as written reaches this route: the edge names no base.
+              ['/orders', 'fetch-url-match|via:uid-create'],
+              // No request of the file opens with `API_BASE` and ends on `/health`.
+              ['/api/health', 'fetch-url-match|base:API_BASE=/api'],
+            ],
+            [['uid-create', 'createOrder', 2, 4]],
+          ),
+        ).toEqual([
+          ['http::GET::/api/health', 'fetch'],
+          ['http::POST::/api/orders', 'createOrder'],
+          ['http::POST::/orders', 'createOrder'],
+        ]);
+      });
+
+      it('tells two bases with one written path apart by the name on the edge', async () => {
+        const source = [
+          "import { API, ADMIN } from './constants';",
+          'export async function createOrder(body: string) {',
+          "  return fetch(`${API}/orders`, { method: 'POST', body });",
+          '}',
+          'export async function removeOrders() {',
+          "  return fetch(`${ADMIN}/orders`, { method: 'DELETE' });",
+          '}',
+          'export async function replaceRoot(body: string) {',
+          "  return fetch(`${ API }/`, { method: 'PUT', body });",
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-two-names',
+            source,
+            [
+              ['/api/orders', 'fetch-url-match|base:API=/api'],
+              ['/admin/orders', 'fetch-url-match|base:ADMIN=/admin'],
+              // The route at the base path itself, requested as `${API}/`.
+              ['/api', 'fetch-url-match|base:API=/api'],
+            ],
+            [
+              ['uid-create', 'createOrder', 2, 4],
+              ['uid-remove', 'removeOrders', 5, 7],
+              ['uid-root', 'replaceRoot', 8, 10],
+            ],
+          ),
+        ).toEqual([
+          ['http::DELETE::/admin/orders', 'removeOrders'],
+          ['http::POST::/api/orders', 'createOrder'],
+          ['http::PUT::/api', 'replaceRoot'],
+        ]);
+      });
+
+      it('guesses no method when the edge has two requests', async () => {
+        const source = [
+          'export async function createOrder(body: string) {',
+          "  return fetch('/api/orders', { method: 'POST', body });",
+          '}',
+          'export async function removeOrders(API: string) {',
+          "  return fetch(`${API}/orders`, { method: 'DELETE' });",
+          '}',
+          'export async function patchItems(API: string) {',
+          "  return fetch(`${API}/items`, { method: 'PATCH' });",
+          '}',
+          'export async function dropItems(API: string) {',
+          "  return fetch(`${API}/items`, { method: 'DELETE' });",
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-ambiguous',
+            source,
+            [
+              // One request written in full, one under the base: two candidates.
+              ['/api/orders', 'fetch-url-match|base:API=/api'],
+              // Two requests open with the name the edge gives, in two functions.
+              ['/api/items', 'fetch-url-match|base:API=/api'],
+            ],
+            [
+              ['uid-create', 'createOrder', 1, 3],
+              ['uid-remove', 'removeOrders', 4, 6],
+              ['uid-patch', 'patchItems', 7, 9],
+              ['uid-drop', 'dropItems', 10, 12],
+            ],
+          ),
+        ).toEqual([
+          ['http::GET::/api/items', 'fetch'],
+          ['http::GET::/api/orders', 'fetch'],
+        ]);
+      });
+
+      it('leaves an edge that names no base to the requests written with its path', async () => {
+        // No base path in this file: `CDN` and `HOST` are origins, and the edges
+        // come from the requests written in full, as before.
+        const source = [
+          'export async function submit(CDN: string, HOST: string) {',
+          "  await fetch(`${CDN}/orders`, { method: 'DELETE' });",
+          "  await fetch(`${HOST}/`, { method: 'DELETE' });",
+          "  return fetch('/api/orders', { method: 'POST' });",
+          '}',
+          '',
+        ].join('\n');
+        expect(
+          await contractsOf(
+            'base-none',
+            source,
+            [
+              ['/api/orders', 'fetch-url-match|via:uid-submit'],
+              // An edge of another base does not make `CDN` one.
+              ['/api/items', 'fetch-url-match|base:API=/api'],
+              // Nor does a field of another kind, whatever it holds.
+              ['/cdn/orders', 'fetch-url-match|from:CDN=/cdn'],
+              // An edge without a reason names none.
+              ['/cdn/items'],
+            ],
+            [['uid-submit', 'submit', 1, 5]],
+          ),
+        ).toEqual([
+          ['http::GET::/api/items', 'fetch'],
+          ['http::GET::/cdn/items', 'fetch'],
+          ['http::GET::/cdn/orders', 'fetch'],
+          ['http::POST::/api/orders', 'submit'],
+        ]);
+      });
+    });
+
     it('supplements graph consumers with source-scan consumers from other files', async () => {
       const dir = path.join(tmpDir, 'graph-source-consumer-union');
       fs.mkdirSync(path.join(dir, 'src/api'), { recursive: true });
