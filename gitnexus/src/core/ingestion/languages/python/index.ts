@@ -42,7 +42,8 @@
  *      receiver as `A`. A real union (`Union[A, B]`, `A | B`) never
  *      binds one arm: a member call on it is linked only when every
  *      arm reaches the same declaration of the member (both inherit
- *      it from one base), and stays unresolved otherwise rather than
+ *      it from one base, or one arm declares it and the other inherits
+ *      it), and stays unresolved otherwise rather than
  *      branching into one edge per arm. `List[T]` / `Dict[K, V]` strip
  *      the outer generic for receiver typing (see `interpret.ts`),
  *      except around a union: `list[A | B]` is not read as its
