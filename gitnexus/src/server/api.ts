@@ -755,6 +755,24 @@ const sendSourceUnavailable = (
 };
 
 /**
+ * Parse an optional 0-based `/api/file` line bound. Absent means "not
+ * given"; anything else must be a plain non-negative safe integer. `Number()`
+ * alone let `-2` through, and `Array.prototype.slice` reads a negative end
+ * as an offset from the end of the file. Digit strings past
+ * `Number.MAX_SAFE_INTEGER` are rejected too: they would round, or become
+ * `Infinity` and serialize as `null` in the response metadata.
+ */
+const parseLineParam = (value: unknown, name: 'startLine' | 'endLine'): number | undefined => {
+  if (value === undefined) return undefined;
+  const raw = assertString(value, name).trim();
+  const parsed = /^(0|[1-9]\d*)$/.test(raw) ? Number(raw) : Number.NaN;
+  if (!Number.isSafeInteger(parsed)) {
+    throw new BadRequestError(`Parameter "${name}" must be a non-negative integer`);
+  }
+  return parsed;
+};
+
+/**
  * Handle a GET /api/file request body. Extracted from createServer's route
  * registration so it can be unit-tested without spinning up an HTTP server
  * — calling app.get(...) inside a test triggers CodeQL's
@@ -818,24 +836,29 @@ export const handleFileRequest = async (
       return;
     }
 
+    // Optional line-range support: ?startLine=10&endLine=50 (0-indexed,
+    // inclusive). Validated after the path checks but before readFile, so a
+    // bad range never reads the file's content.
+    const startLine = parseLineParam(req.query.startLine, 'startLine');
+    const endLine = parseLineParam(req.query.endLine, 'endLine');
+    if (startLine !== undefined && endLine !== undefined && endLine < startLine) {
+      throw new BadRequestError('Parameter "endLine" must be greater than or equal to "startLine"');
+    }
+
     const raw = await fs.readFile(realFull, 'utf-8');
 
-    // Optional line-range support: ?startLine=10&endLine=50
-    // Returns only the requested slice (0-indexed), plus metadata.
-    const startLine = req.query.startLine !== undefined ? Number(req.query.startLine) : undefined;
-    const endLine = req.query.endLine !== undefined ? Number(req.query.endLine) : undefined;
-
-    if (startLine !== undefined && Number.isFinite(startLine)) {
+    if (startLine !== undefined || endLine !== undefined) {
       const lines = raw.split('\n');
-      const start = Math.max(0, startLine);
-      const end =
-        endLine !== undefined && Number.isFinite(endLine)
-          ? Math.min(lines.length, endLine + 1)
-          : lines.length;
+      const start = startLine ?? 0;
+      const end = Math.min(lines.length, endLine === undefined ? lines.length : endLine + 1);
+      // The returned [startLine, endLine] is the inclusive range actually
+      // served, so an empty slice (start past the end of the file) reports
+      // endLine = startLine - 1 instead of a contradictory range.
+      const served = Math.max(start, end);
       res.json({
-        content: lines.slice(start, end).join('\n'),
+        content: lines.slice(start, served).join('\n'),
         startLine: start,
-        endLine: end - 1,
+        endLine: served - 1,
         totalLines: lines.length,
       });
     } else {
