@@ -73,6 +73,7 @@ const FULL_ORDER = [
   'routes',
   'tools',
   'orm',
+  'templateLinks',
   'crossFile',
   'scopeResolution',
   'springAutoConfiguration',

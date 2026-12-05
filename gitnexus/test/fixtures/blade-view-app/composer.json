@@ -1,0 +1,11 @@
+{
+    "name": "fixture/blade-view-app",
+    "autoload": {
+        "psr-4": {
+            "App\\": "app/"
+        },
+        "files": [
+            "app/Support/helpers.php"
+        ]
+    }
+}
