@@ -317,14 +317,26 @@ const PREDEFINED_PARAMETER_TYPES: ReadonlySet<string> = new Set([
 
 /** Whether a known literal argument type provably cannot convert to a
  *  built-in parameter type (`7` to `string`). Anything else, including
- *  `object`, interfaces, workspace types and `ref`/`params` slots, is
- *  treated as possibly applicable. */
+ *  `object`, interfaces, workspace types and `ref` slots, is treated as
+ *  possibly applicable. */
 function literalRulesOut(argumentType: string, parameterType: string): boolean {
   const targets = LITERAL_TARGETS.get(argumentType);
   if (targets === undefined) return false;
   // `int?` accepts an `int` argument like `int` does.
   const parameter = parameterType.trim().replace(/\?$/u, '');
   return PREDEFINED_PARAMETER_TYPES.has(parameter) && !targets.has(parameter);
+}
+
+/** The parameter type the argument at `index` is checked against. A
+ *  `params T[]` slot is stored as `T[]` plus a trailing `params` marker; it
+ *  gives its element type `T`, because a literal never converts to an array,
+ *  so only the expanded form can apply (C# §12.6.4.2). */
+function parameterTypeAt(parameters: readonly string[], index: number): string | undefined {
+  if (parameters.at(-1) !== 'params') return parameters[index];
+  const paramsIndex = parameters.length - 2;
+  if (index < paramsIndex) return parameters[index];
+  const arrayType = parameters[paramsIndex];
+  return arrayType?.endsWith('[]') === true ? arrayType.slice(0, -2) : undefined;
 }
 
 /** Whether `member` accepts the call: arity first, then no argument whose
@@ -335,7 +347,7 @@ function acceptsInstanceCall(member: SymbolDefinition, site: ReferenceSite): boo
   const argumentTypes = site.argumentTypes;
   if (parameters === undefined || argumentTypes === undefined) return true;
   return !argumentTypes.some((argumentType, index) => {
-    const parameter = parameters[index];
+    const parameter = parameterTypeAt(parameters, index);
     return parameter !== undefined && literalRulesOut(argumentType, parameter);
   });
 }

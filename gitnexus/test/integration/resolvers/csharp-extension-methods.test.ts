@@ -37,6 +37,8 @@ const MODELS = `namespace Shop.Models
         public string Describe() { return "order"; }
         // Not applicable to an int argument, so it does not hide Tag(this Order, int).
         public string Tag(string label) { return label; }
+        // \`params string[]\` takes an int in neither form, so it does not hide Badge(this Order, int).
+        public string Badge(params string[] labels) { return labels[0]; }
         // Applicable to an int argument (implicit int -> long), so it hides Weigh(this Order, int).
         public decimal Weigh(long grams) { return grams; }
         // Takes a \`decimal\` literal but not a \`double\` or \`float\` one.
@@ -78,6 +80,7 @@ namespace Shop.Extensions
         public static string Pad(this Order order, int width) => "width";
         public static string Pad(this Order order, string pattern) => "pattern";
         public static string Tag(this Order order, int code) => "code";
+        public static string Badge(this Order order, int code) => "code";
         public static decimal Weigh(this Order order, int grams) => grams;
         public static double Scale(this Order order, double factor) => factor;
         public static int Priority(this Order order) => 1;
@@ -167,6 +170,11 @@ namespace Shop.App
         public string TagByCode(Order order) => order.Tag(7);
 
         public string TagByLabel(Order order) => order.Tag("vip");
+
+        // Instance Badge(params string[]) cannot take an int either.
+        public string BadgeByCode(Order order) => order.Badge(7);
+
+        public string BadgeByLabels(Order order) => order.Badge("vip", "new");
 
         // Instance Weigh(long) accepts an int, so it wins over the extension.
         public decimal WeighInstance(Order order) => order.Weigh(5);
@@ -405,9 +413,16 @@ const ROWS: readonly Row[] = [
     targets: [`Method:${ORDER_EXT}:OrderExtensions.Pad#2~Order,string`],
   },
   // An instance member hides an extension only when it accepts the
-  // arguments: Tag(string) does not accept an int literal; Weigh(long) does.
+  // arguments: Tag(string) and Badge(params string[]) do not accept an int
+  // literal; Weigh(long) does.
   { source: 'TagByCode', member: 'Tag', targets: [`Method:${ORDER_EXT}:OrderExtensions.Tag#2`] },
   { source: 'TagByLabel', member: 'Tag', targets: [`Method:${MODELS_FILE}:Order.Tag#1`] },
+  {
+    source: 'BadgeByCode',
+    member: 'Badge',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.Badge#2`],
+  },
+  { source: 'BadgeByLabels', member: 'Badge', targets: [`Method:${MODELS_FILE}:Order.Badge`] },
   {
     source: 'WeighInstance',
     member: 'Weigh',
