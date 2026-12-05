@@ -1245,10 +1245,7 @@ export class AltBase {
 import { BaseService } from './base.js';
 import * as baseNs from './base.js';
 
-/**
- * @extends {BaseService}
- * @implements {import('./contracts').Printable}
- */
+/** @extends {BaseService} */
 export class OrphanChild {
   run() {
     return this.ping();
