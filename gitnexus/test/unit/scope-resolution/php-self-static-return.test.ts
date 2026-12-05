@@ -17,6 +17,12 @@ const makeReturn = (source: string) => {
   return { rawName: ref?.rawName, receiverRelative: ref?.receiverRelative };
 };
 
+/** The scope kind that holds the `make` return binding. */
+const makeScopeKind = (source: string) =>
+  extractParsedFile(phpProvider, `<?php\n${source}`, 'src/m.php')?.scopes.find((scope) =>
+    scope.typeBindings.has('make'),
+  )?.kind;
+
 describe('PHP `self` / `static` method return types', () => {
   it.each([
     ['static', 'class Factory { public function make(): static { return $this; } }'],
@@ -48,6 +54,22 @@ describe('PHP `self` / `static` method return types', () => {
     ['self', 'trait Factory { public function make(): self { return $this; } }'],
   ])('binds %s in a trait to the receiver', (_label, source) => {
     expect(makeReturn(source)).toEqual({ rawName: 'Factory', receiverRelative: true });
+  });
+
+  it.each([
+    ['static', 'class Factory { public function make(): static { return $this; } }'],
+    ['self', 'class Factory { public function make(): self { return $this; } }'],
+    ['static in a trait', 'trait Factory { public function make(): static { return $this; } }'],
+  ])('keeps the %s binding in its class scope, not the shared Module scope', (_label, source) => {
+    expect(makeScopeKind(source)).toBe('Class');
+  });
+
+  it('still hoists a written class return type to the Module scope', () => {
+    expect(
+      makeScopeKind(
+        'class Other {}\nclass Factory { public function make(): Other { return new Other(); } }',
+      ),
+    ).toBe('Module');
   });
 
   it('binds nothing for `static` in an anonymous class', () => {

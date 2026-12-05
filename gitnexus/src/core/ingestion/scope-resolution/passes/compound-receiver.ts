@@ -874,15 +874,15 @@ function typeOfMemberOnClass(
         : undefined;
     if (hoisted === null) return undefined;
     if (hoisted !== undefined) {
-      // Same receiver-relative rule and stripper as the primary branch above.
-      // Omitting either here meant a hoisted binding typed the same member
-      // differently: a decorated declared type (`*Host`) resolved on one
-      // branch and not the other, and PHP's `: static` named the declaring
-      // class instead of the receiver's.
-      const def =
-        invoked && hoisted.receiverRelative === true
-          ? owner
-          : classOfDeclaredType(hoisted, scopes, options, options.stripTypePreservingDecoration);
+      // Same stripper the primary branch above passes. Omitting it here
+      // meant a decorated declared type (`*Host`) resolved on one branch and
+      // not the other, for the same member of the same class.
+      const def = classOfDeclaredType(
+        hoisted,
+        scopes,
+        options,
+        options.stripTypePreservingDecoration,
+      );
       // Identical to the primary branch: a declared type that named no
       // class is still a usable position when the next step unwraps it.
       // Returning `undefined` here made `svc.getMap()['k'].run()` decline

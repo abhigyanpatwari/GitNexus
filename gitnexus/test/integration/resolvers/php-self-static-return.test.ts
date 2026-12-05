@@ -105,6 +105,13 @@ function useTrait()
     $r = new Report();
     $r->tap()->render();
 }
+
+function useSubclassVariable()
+{
+    $q = new AuditedQuery();
+    $narrowed = $q->where('a');
+    $narrowed->run();
+}
 `,
   });
 
@@ -122,8 +129,12 @@ function useTrait()
     ]);
   });
 
-  it('types a variable assigned from a `static` call', () => {
-    expect(calls('useVariable')).toContain('Method:src/Query.php:Query.run#0');
+  it('does not type a variable assigned from a `static` call by method name alone', () => {
+    // The assignment is typed from the method NAME, which cannot tell the
+    // receiver's class from the declaring one: `Query` here would be wrong
+    // for the `AuditedQuery` receiver, and any other class's `where()` could
+    // answer instead.
+    expect(calls('useSubclassVariable')).toEqual(['Method:src/Query.php:Query.where#1']);
   });
 
   it('follows `$this->where()->run()` inside the class', () => {
@@ -142,5 +153,89 @@ function useTrait()
 
   it('types a trait `static` method as the using class', () => {
     expect(calls('useTrait')).toContain('Method:src/Tappable.php:Report.render#0');
+  });
+});
+
+describe('PHP `self` / `static` return types on classes that share a method name', () => {
+  // The Module scope keeps one return binding per method name, so a
+  // `self` / `static` binding kept there would answer for the other class too.
+  const result = useFixture('php-self-static-shared-name', {
+    'src/Same.php': `<?php
+namespace App;
+
+class Other
+{
+    public function run(): string
+    {
+        return '';
+    }
+}
+
+class Plain
+{
+    public function where(): Other
+    {
+        return new Other();
+    }
+
+    public function run(): string
+    {
+        return '';
+    }
+}
+
+class Fluent
+{
+    public function where(): static
+    {
+        return $this;
+    }
+
+    public function copy(): self
+    {
+        return $this;
+    }
+
+    public function run(): string
+    {
+        return '';
+    }
+}
+`,
+    'src/app.php': `<?php
+namespace App;
+
+function useSharedNameFluent()
+{
+    $f = new Fluent();
+    $f->where()->run();
+    $f->copy()->run();
+}
+
+function useSharedNamePlain()
+{
+    $p = new Plain();
+    $p->where()->run();
+}
+`,
+  });
+
+  const calls = (caller: string): string[] =>
+    getRelationships(result(), 'CALLS')
+      .filter((c) => c.source === caller && c.rel.targetId.startsWith('Method:'))
+      .map((c) => c.rel.targetId)
+      .sort();
+
+  it('types each class by its own `self` / `static` method', () => {
+    expect(calls('useSharedNameFluent')).toEqual([
+      'Method:src/Same.php:Fluent.copy#0',
+      'Method:src/Same.php:Fluent.run#0',
+      'Method:src/Same.php:Fluent.run#0',
+      'Method:src/Same.php:Fluent.where#0',
+    ]);
+    expect(calls('useSharedNamePlain')).toEqual([
+      'Method:src/Same.php:Other.run#0',
+      'Method:src/Same.php:Plain.where#0',
+    ]);
   });
 });

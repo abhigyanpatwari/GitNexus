@@ -248,6 +248,12 @@ export function emitPhpScopeCaptures(
           typeNode,
           selfReturn.className,
         );
+        // Read by `phpBindingScopeFor`: keep the binding in its own class scope.
+        grouped['@type-binding.class-scoped'] = syntheticCapture(
+          '@type-binding.class-scoped',
+          typeNode,
+          '',
+        );
         if (selfReturn.receiverRelative) {
           grouped['@type-binding.receiver-relative'] = syntheticCapture(
             '@type-binding.receiver-relative',
