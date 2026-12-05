@@ -432,6 +432,55 @@ func shadow(_ l: [User]) {
     let l = User()
     l.append(User())
 }
+
+enum PatternError: Error { case wrapped(User) }
+
+func swSome(_ l: [User], _ o: User?) {
+    switch o {
+    case .some(let l): l.save()
+    case .none: break
+    }
+}
+
+func swCast(_ l: [User], _ a: Any) {
+    switch a {
+    case let l as User: l.save()
+    default: break
+    }
+}
+
+func swSomeAddr(_ l: [Address], _ o: Address?) {
+    switch o {
+    case .some(let l): l.save()
+    case .none: break
+    }
+}
+
+func ifCaseSome(_ l: [User], _ o: User?) {
+    if case .some(let l) = o { l.save() }
+}
+
+func tupLet(_ l: [User], _ t: (User, Int)) {
+    let (l, _) = t
+    l.save()
+}
+
+func tupFor(_ l: [User], _ ts: [(User, Int)]) {
+    for (l, _) in ts { l.save() }
+}
+
+func catchLet(_ l: [User]) {
+    do { throw PatternError.wrapped(User()) } catch PatternError.wrapped(let l) { l.save() } catch {}
+}
+
+func closureParam(_ l: [User], _ xs: [User]) {
+    xs.forEach { l in l.save() }
+}
+
+func closureTyped(_ l: [User]) {
+    let f = { (l: User) in l.save() }
+    f(User())
+}
 `,
     },
     rows: [
@@ -654,6 +703,69 @@ func shadow(_ l: [User]) {
         source: 'shadow',
         member: 'append',
         targets: ['Function:models.swift:User.append#1'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'swSome',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'swCast',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'swSomeAddr',
+        member: 'save',
+        targets: ['Function:models.swift:Address.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'ifCaseSome',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'tupLet',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'tupFor',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'catchLet',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'closureParam',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'closureTyped',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
         drops: [],
       },
     ],

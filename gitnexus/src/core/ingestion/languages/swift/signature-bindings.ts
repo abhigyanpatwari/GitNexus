@@ -30,6 +30,10 @@ const NAMED_FUNCTION_NODE_TYPES = new Set([
   'protocol_function_declaration',
 ]);
 
+// Nested declarations open their own scope, so their bindings never shadow the
+// enclosing function's parameters. Closures are NOT a boundary: an untyped closure
+// parameter (`{ l in ... }`) has no binding of its own, so a call on it falls back to
+// the enclosing parameter of the same name.
 const SHADOW_BOUNDARY_NODE_TYPES = new Set([
   'function_declaration',
   'protocol_function_declaration',
@@ -37,7 +41,6 @@ const SHADOW_BOUNDARY_NODE_TYPES = new Set([
   'deinit_declaration',
   'class_declaration',
   'protocol_declaration',
-  'lambda_literal',
 ]);
 
 function pushNamedChildren(node: SyntaxNode, stack: SyntaxNode[]): void {
@@ -47,45 +50,30 @@ function pushNamedChildren(node: SyntaxNode, stack: SyntaxNode[]): void {
   }
 }
 
-function collectPatternBoundIdentifiers(node: SyntaxNode, into: Set<string>): void {
-  const stack: SyntaxNode[] = [node];
-  let current: SyntaxNode | undefined;
-  while ((current = stack.pop()) !== undefined) {
-    if (current.type === 'pattern') {
-      const bound = current.childForFieldName('bound_identifier');
-      if (bound !== null && bound.text !== '') into.add(bound.text);
-    }
-    pushNamedChildren(current, stack);
-  }
-}
-
+/**
+ * Names `node` can bind for later references: `let`/`var`, `for`, `if`/`guard`/`while`
+ * `let`, `switch`/`catch`/`if case` patterns (`bound_identifier`), tuple patterns
+ * (bare identifiers inside a `pattern`), and closure parameters and capture lists.
+ * Over-collecting is safe: a name treated as shadowed keeps the unwrapped element
+ * binding it had before #4457.
+ */
 function recordShadowedNames(node: SyntaxNode, names: Set<string>): void {
-  if (node.type === 'property_declaration') {
-    for (const nameNode of node.childrenForFieldName('name')) {
-      collectPatternBoundIdentifiers(nameNode, names);
+  for (const bound of node.childrenForFieldName('bound_identifier')) names.add(bound.text);
+  if (node.type === 'pattern') {
+    for (let i = 0; i < node.namedChildCount; i++) {
+      const child = node.namedChild(i);
+      if (child?.type === 'simple_identifier') names.add(child.text);
     }
-    return;
-  }
-  if (node.type === 'for_statement') {
-    const item = node.childForFieldName('item');
-    if (item !== null) collectPatternBoundIdentifiers(item, names);
-    return;
-  }
-  if (
-    node.type === 'if_statement' ||
-    node.type === 'guard_statement' ||
-    node.type === 'while_statement'
-  ) {
-    for (const bound of node.childrenForFieldName('bound_identifier')) {
-      if (bound.text !== '') names.add(bound.text);
-    }
+  } else if (node.type === 'lambda_parameter' || node.type === 'capture_list_item') {
+    const name = node.childForFieldName('name');
+    if (name !== null) names.add(name.text);
   }
 }
 
 /**
- * Collect local and loop variable names bound inside `bodyNode` (skipping nested
- * functions, types, and closures). Used to keep `#4457` array-sugar preservation
- * off parameters that are shadowed by an un-displaced local/loop variable (#4483).
+ * Collect names bound inside `bodyNode` (skipping nested functions and types). Used to
+ * keep `#4457` array-sugar preservation off parameters that are shadowed by an
+ * un-displaced local, loop, pattern or closure variable (#4483).
  */
 function collectBodyLocalNames(bodyNode: SyntaxNode): Set<string> {
   const names = new Set<string>();
