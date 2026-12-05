@@ -146,6 +146,7 @@ import type { ReceiverOrigin } from '../resolution-outcome.js';
 import { decodeReceiverChain } from '../../utils/receiver-chain-codec.js';
 import type { DecodedReceiverChain } from '../../utils/receiver-chain-codec.js';
 import {
+  canCacheLookupsWith,
   sourceBindingForDefinition,
   type SourceBindingRecorder,
 } from '../source-binding-resolution.js';
@@ -734,7 +735,7 @@ export function emitReceiverBoundCalls(
       options,
     );
   // Either callback may change lookup indexes between receiver sites.
-  return options.onSelectedCall === undefined && options.recordSourceBinding === undefined
+  return options.onSelectedCall === undefined && canCacheLookupsWith(options.recordSourceBinding)
     ? withCachedNameLookups(scopes, run)
     : run();
 }

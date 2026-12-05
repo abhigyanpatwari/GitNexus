@@ -1,9 +1,11 @@
+import { readFileSync } from 'node:fs';
 import { describe, expect, it } from 'vitest';
 import type { ParsedFile } from 'gitnexus-shared';
 import { pythonProvider } from '../../../../src/core/ingestion/languages/python.js';
 import { emitPythonScopeCaptures } from '../../../../src/core/ingestion/languages/python/captures.js';
 import { expandPythonWildcardNames } from '../../../../src/core/ingestion/languages/python/expand-wildcards.js';
 import type { PythonCaptureSideChannel } from '../../../../src/core/ingestion/languages/python/module-accessors.js';
+import { mapCleanupWrites } from '../../../../src/core/ingestion/languages/python/resource-lifetime-mutations.js';
 import { pythonScopeResolver } from '../../../../src/core/ingestion/languages/python/scope-resolver.js';
 import { collectPythonSubtypeDispatchSideChannel } from '../../../../src/core/ingestion/languages/python/subtype-dispatch.js';
 import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
@@ -253,6 +255,95 @@ describe('Python module accessor capture facts', () => {
     pythonScopeResolver.applyCaptureSideChannel!({ filePath: 'accessors.py' } as ParsedFile);
     expect(snapshot('accessors.py')).toBeUndefined();
     expect(collectPythonSubtypeDispatchSideChannel('accessors.py')).toBeUndefined();
+  });
+
+  it('records builtins.next under an alias, a namespace, a copy and a walrus as next', () => {
+    // The fixture runs under python3.13, where every spelling is builtins.next.
+    const source = readFileSync(
+      new URL('../../../fixtures/python-builtin-next-aliases/patches.py', import.meta.url),
+      'utf8',
+    );
+    capture(source, 'patches.py');
+    const nexts = snapshot('patches.py')?.cleanupWrites?.assignments.flatMap(({ value }) =>
+      value.kind === 'next' && value.iterator.kind === 'name'
+        ? [[value.callee.name, value.callee.member, value.iterator.name]]
+        : [],
+    );
+    expect(nexts).toEqual([
+      ['get_next', undefined, 'aliased_generator'],
+      ['b', 'next', 'namespaced_generator'],
+      ['step', undefined, 'copied_generator'],
+      ['advance', undefined, 'walrus_generator'],
+    ]);
+  });
+
+  it('maps a next receiver copied from builtins.next with its callee and iterator call', () => {
+    // CPython 3.13 runs this: `advance is next`, and value is the yielded Box.
+    capture(
+      [
+        'import builtins as b',
+        'class Box:',
+        '    pass',
+        'def make():',
+        '    yield Box()',
+        'advance = b.next',
+        'value = advance(make())',
+        'value.close = None',
+      ].join('\n'),
+      'mapped.py',
+    );
+    const writes = snapshot('mapped.py')?.cleanupWrites;
+    if (!writes) throw new Error('Missing cleanup writes');
+    const shift = <T extends { startLine: number; endLine: number }>(range: T): T => ({
+      ...range,
+      startLine: range.startLine + 10,
+      endLine: range.endLine + 10,
+    });
+    const values = mapCleanupWrites(writes, shift).assignments.map(({ value }) => value);
+    expect(values).toEqual([
+      expect.objectContaining({ kind: 'name', name: 'b', member: 'next' }),
+      expect.objectContaining({
+        kind: 'next',
+        callee: expect.objectContaining({
+          name: 'advance',
+          range: expect.objectContaining({ startLine: 17 }),
+        }),
+        iterator: expect.objectContaining({
+          kind: 'call',
+          range: expect.objectContaining({ startLine: 17 }),
+        }),
+      }),
+    ]);
+  });
+
+  it('round-trips cleanup declarations, generator sites, and writes independently of later captures', () => {
+    const filePath = 'lifetime.py';
+    capture(
+      [
+        'class Resource:',
+        '    def close(self):',
+        '        self.closed = True',
+        'def dependency():',
+        '    resource = Resource()',
+        '    try:',
+        '        yield resource',
+        '    finally:',
+        '        resource.close()',
+        'Resource.close = replacement',
+      ].join('\n'),
+      filePath,
+    );
+    const saved = structuredClone(snapshot(filePath)!);
+    expect(saved.cleanupDeclarations?.length).toBeGreaterThan(0);
+    expect(saved.resourceLifetimes).toHaveLength(1);
+    expect(saved.cleanupWrites?.writes).toHaveLength(1);
+    emitPythonScopeCaptures('', filePath);
+    expect(snapshot(filePath)).toBeUndefined();
+    pythonScopeResolver.applyCaptureSideChannel!({
+      filePath,
+      captureSideChannel: saved,
+    } as ParsedFile);
+    expect(snapshot(filePath)).toEqual(saved);
   });
 
   it.each([

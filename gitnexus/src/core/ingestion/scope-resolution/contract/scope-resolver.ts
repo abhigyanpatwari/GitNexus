@@ -285,7 +285,10 @@
  */
 
 import type { DecorationStripper } from '../scope/walkers.js';
-import type { SourceBindingRecorder } from '../source-binding-resolution.js';
+import type {
+  SourceBindingRecorder,
+  SourceBindingResolution,
+} from '../source-binding-resolution.js';
 import type {
   NameLookupOptions,
   BindingRef,
@@ -2532,8 +2535,13 @@ export interface ScopeResolver {
       /** Observe the source declaration at the provider's actual decision,
        * before runtime target expansion or graph edge deduplication. */
       readonly recordSourceBinding?: SourceBindingRecorder;
+      /** Final declaration selection for the source sites this provider requested. */
+      readonly sourceBindings?: ReadonlyMap<ReferenceSite, SourceBindingResolution>;
     },
   ) => void;
+
+  /** Select exact references whose binding is needed even when graph edges are streamed. */
+  readonly postResolutionBindingSites?: (files: readonly ParsedFile[]) => Iterable<ReferenceSite>;
 
   /**
    * Optional post-resolution pass: emit CALLS edges for member-call sites
