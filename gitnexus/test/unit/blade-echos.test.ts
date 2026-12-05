@@ -20,6 +20,8 @@ const LARAVEL_ROWS: readonly [input: string, compiled: string][] = [
   ['{{\u00a0$a\u00a0$b\u200b }}', "'.e($a\u00a0$b).'"],
   ['{{ \0$x\ufeff }}', "'.e($x).'"],
   ['{!! \u{1d159}$x; !!}', "'.$x.'"],
+  // U+0085 is white space to PCRE's \s under /u, though not to JavaScript's.
+  ['{{ \u0085$x\u0085 }}', "'.e($x).'"],
 ];
 
 describe('compileAttributeEchos', () => {

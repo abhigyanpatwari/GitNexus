@@ -32,11 +32,12 @@ const INVISIBLE_CHARACTERS = new Set(
 /**
  * Whether `Str::trim` strips this character: its `/u` pattern's `\s` (PHP sets
  * UCP with `u`, so Unicode separators and tab, LF, VT, FF, CR: JavaScript's
- * `\s` without U+FEFF, which the invisible list holds anyway), `\0`, and
+ * `\s` without U+FEFF, which the invisible list holds anyway, and with U+0085
+ * added, which PCRE counts as white space and JavaScript does not), `\0`, and
  * `Str::INVISIBLE_CHARACTERS`.
  */
 const isTrimmed = (char: string): boolean =>
-  /^\s$/u.test(char) || char === '\0' || INVISIBLE_CHARACTERS.has(char);
+  /^\s$/u.test(char) || char === '\u0085' || char === '\0' || INVISIBLE_CHARACTERS.has(char);
 
 /** `Str::trim` with no character list, code point by code point. */
 const laravelTrim = (value: string): string => {
