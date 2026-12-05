@@ -3,6 +3,7 @@ import { emitSwiftScopeCaptures } from '../../src/core/ingestion/languages/swift
 import { extractParsedFile } from '../../src/core/ingestion/scope-extractor-bridge.js';
 import { swiftScopeResolver } from '../../src/core/ingestion/languages/swift/scope-resolver.js';
 import { isClassLike } from '../../src/core/ingestion/scope-resolution/scope/walkers.js';
+import { interpretSwiftTypeBinding } from '../../src/core/ingestion/languages/swift/interpret.js';
 
 describe('Swift additive call captures', () => {
   it('captures each free call and its own arity in an additive expression', () => {
@@ -171,5 +172,51 @@ extension Plain {
       parsed?.localDefs.filter((def) => isClassLike(def.type)).map((def) => def.qualifiedName),
     ).toEqual([]);
     expect(parsed?.localDefs.map((def) => def.qualifiedName)).toEqual(['Array.extra']);
+  });
+});
+
+describe('Swift array property bindings', () => {
+  // A `[User]` property or local is a type binding with its written spelling,
+  // which is what the index step reads for the element (SWIFT-05).
+  const typeOf = (declaration: string) =>
+    emitSwiftScopeCaptures(`class Holder {\n    ${declaration}\n}`, 'fields.swift').find(
+      (capture) =>
+        capture['@type-binding.annotation'] !== undefined &&
+        capture['@type-binding.name']?.text === 'users',
+    )?.['@type-binding.type']?.text;
+
+  it.each([
+    ['var users: [User] = []', '[User]'],
+    ['var users: [User]', '[User]'],
+    ['var users: [User]?', '[User]?'],
+    ['let users: [[User]] = []', '[[User]]'],
+    ['var users: [String: User] = [:]', undefined],
+  ])('%s binds %s', (declaration, type) => {
+    expect(typeOf(declaration)).toBe(type);
+  });
+});
+
+describe('Swift array property type names', () => {
+  // `users.append(u)` is `Array.append`: an array-typed property keeps its array
+  // type, so only the index step reads the element and no `User` member matches.
+  const rawTypeOf = (declaration: string) => {
+    const capture = emitSwiftScopeCaptures(
+      `class Holder {\n    ${declaration}\n}`,
+      'fields.swift',
+    ).find(
+      (match) =>
+        match['@type-binding.annotation'] !== undefined &&
+        match['@type-binding.name']?.text === 'users',
+    );
+    return capture && interpretSwiftTypeBinding(capture)?.rawTypeName;
+  };
+
+  it.each([
+    ['var users: [User] = []', '[User]'],
+    ['var users: [User]?', '[User]'],
+    ['var users: User', 'User'],
+    ['var users: User?', 'User'],
+  ])('%s is named %s', (declaration, rawTypeName) => {
+    expect(rawTypeOf(declaration)).toBe(rawTypeName);
   });
 });
