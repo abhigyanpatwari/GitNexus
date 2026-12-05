@@ -108,6 +108,8 @@ export type CaptureMatch = Readonly<Record<string, Capture>>;
  * exports — a provider must never emit it at parse time.
  */
 export type ParsedImport = ParsedImportSyntax & {
+  /** The directive is visible throughout its declaring compilation. */
+  readonly global?: boolean;
   /** Lexical location retained by extraction, independently of execution timing.
    * Absent for legacy or synthesized imports. Binding semantics remain opt-in
    * through FinalizeHooks.importsBindAtLexicalScope. */
@@ -117,6 +119,8 @@ export type ParsedImport = ParsedImportSyntax & {
   readonly bindsAtLexicalScope?: boolean;
   /** An export dependency publishes names without importing them locally. */
   readonly exportsOnly?: boolean;
+  /** Provider-defined module boundary for names published by this import. */
+  readonly restrictedVisibility?: string;
   /** Ordered namespace filters retained from the source declaration. */
   readonly nameFilters?: readonly {
     readonly kind: 'show' | 'hide';
@@ -489,6 +493,8 @@ export interface ParsedTypeBinding {
    */
   readonly declaredSpelling?: string;
   readonly source: TypeRef['source'];
+  /** The namespace in which the source expression identifies its inferred type. */
+  readonly lookupPurpose?: LookupPurpose;
 }
 
 /**
@@ -533,6 +539,10 @@ export interface Callsite {
  * bounded-fixpoint linking (RFC §3.2).
  */
 export interface ImportEdge {
+  /** Namespace subset surviving the import path and its collisions. */
+  readonly bindingNamespaces?: readonly string[];
+  /** Namespaces with competing targets still block an enclosing name. */
+  readonly ambiguousNamespaces?: readonly string[];
   readonly nameFilters?: ParsedImport['nameFilters'];
   readonly atRange?: Range;
   /** How this scope sees the imported name (after alias). */

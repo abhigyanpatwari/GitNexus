@@ -1204,6 +1204,9 @@ export function runScopeResolution(
     ...(provider.groupsImportTargetKinds ?? []),
   ]);
   const moduleItemsNamed = provider.moduleItemsNamed;
+  const { wildcardItems, namedItems, importRestrictionAdmits, importRestrictionKey } = provider;
+  const wildcardCollisionNamespaces = provider.wildcardCollisionNamespaces;
+  const importWorkspace = { parsedFiles, allFilePaths, resolutionConfig };
   const diskScopeSetting = process.env.GITNEXUS_DISK_SCOPE_INDEX?.trim() || undefined;
   const scopeStorePath = input.scopeIndexStorePath?.trim() ? input.scopeIndexStorePath : undefined;
   const forceScopeSpill = parseTruthyEnv(diskScopeSetting);
@@ -1237,17 +1240,44 @@ export function runScopeResolution(
       filterWildcardNames:
         filterWildcardNames === undefined
           ? undefined
-          : (targetModuleScope, names) =>
-              filterWildcardNames(targetModuleScope, names, parsedFiles),
+          : (targetModuleScope, names, _workspace, reexports) =>
+              filterWildcardNames(targetModuleScope, names, parsedFiles, reexports),
       mergeBindings: (existing, incoming, scopeId) =>
         provider.mergeBindings(existing, incoming, scopeId),
       mergeBindingsAreAssociative: provider.mergeBindingsAreAssociative,
       wildcardCollisionIsAmbiguous: provider.exclusiveWildcardReexports === true,
-      wildcardCollisionNamespaces: provider.wildcardCollisionNamespaces,
+      wildcardCollisionNamespaces:
+        wildcardCollisionNamespaces === undefined
+          ? undefined
+          : (def, importingFile, scope, source) =>
+              wildcardCollisionNamespaces(def, importingFile, importWorkspace, scope, source),
+      importRestrictionKey:
+        importRestrictionKey &&
+        ((restriction, file) => importRestrictionKey(restriction, file, importWorkspace)),
+      importRestrictionAdmits:
+        importRestrictionAdmits &&
+        ((restriction, declaringFile, file, scope, source) =>
+          importRestrictionAdmits(
+            restriction,
+            declaringFile,
+            file,
+            importWorkspace,
+            scope,
+            source,
+          )),
+      namedItems:
+        namedItems &&
+        ((source, targetFile, fromFile) =>
+          namedItems(source, targetFile, fromFile, importWorkspace)),
       moduleItemsNamed:
         moduleItemsNamed === undefined
           ? undefined
           : (targetModuleScope, name) => moduleItemsNamed(targetModuleScope, name, parsedFiles),
+      wildcardItems:
+        wildcardItems === undefined
+          ? undefined
+          : (parsedImport, targetFile, importingFile) =>
+              wildcardItems(parsedImport, targetFile, importingFile, parsedFiles, importWorkspace),
       namedImportsBindTopLevelOnly: provider.namedImportsBindTopLevelOnly === true,
       wildcardReexportExcludedNames: provider.wildcardReexportExcludedNames,
     },
@@ -1885,6 +1915,7 @@ export function runScopeResolution(
           allowGlobalFallback: provider.allowGlobalFreeCallFallback === true,
           language: provider.language,
           isGlobalNameFallbackPlausible: provider.isGlobalNameFallbackPlausible,
+          resolveQualifiedConstructor: provider.resolveQualifiedConstructor,
           resolutionConfig,
           sourceTextOf:
             provider.isGlobalNameFallbackPlausible !== undefined

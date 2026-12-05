@@ -26,7 +26,9 @@ const RESUMABLE_ANALYSIS_NATIVE_TESTS = [
 const LBUG_DB_TESTS = [
   ...RESUMABLE_ANALYSIS_NATIVE_TESTS,
   'test/integration/analyze-dirty-snapshot.test.ts',
+  'test/integration/rust-glob-persistence.test.ts',
   'test/integration/dangling-owner-edges.test.ts',
+  'test/integration/resolvers/csharp-qualified-constructor-*.test.ts',
   'test/integration/class-expression-owners.test.ts',
   'test/integration/rename-provider-*.test.ts',
   'test/integration/pdg-explicit-owner.test.ts',

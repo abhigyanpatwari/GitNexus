@@ -210,6 +210,7 @@ import {
   pdgStampForMode,
   resolvePdgBlockAnchor,
   runImpactPDG,
+  validateImpactDirection,
   validateImpactMode,
   pdgBridgeEvidenceForImpact,
   betterBridgeEvidence,
@@ -8093,6 +8094,18 @@ export class LocalBackend {
       };
     }
     const mode = modeResult.mode;
+    // A typo'd direction must not quietly run a partial walk (see
+    // validateImpactDirection): fail before any traversal, like mode.
+    const directionResult = validateImpactDirection(direction);
+    if ('error' in directionResult) {
+      return {
+        error: directionResult.error,
+        target: { name: target },
+        direction,
+        impactedCount: 0,
+        risk: 'UNKNOWN',
+      };
+    }
 
     // #2279: some MCP client/agent adapters serialize an *omitted* optional
     // numeric field as `0` rather than dropping it, so callgraph calls arrive
