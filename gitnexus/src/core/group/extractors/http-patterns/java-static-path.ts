@@ -444,8 +444,8 @@ function fullTypeText(typeNode: Parser.SyntaxNode | null | undefined): string | 
   return typeNode.text;
 }
 
-function unwrapParens(node: Parser.SyntaxNode | null | undefined): Parser.SyntaxNode | null {
-  let cur = node ?? null;
+function unwrapParens(node: Parser.SyntaxNode | null = null): Parser.SyntaxNode | null {
+  let cur = node;
   while (cur?.type === 'parenthesized_expression') {
     cur = cur.namedChildren[0] ?? null;
   }
@@ -716,7 +716,10 @@ export function joinWebClientBaseAndPath(baseUrl: string | null, subPath: string
   if (!baseUrl) return subPath;
   if (/^https?:\/\//i.test(subPath)) return subPath;
   if (!subPath) return baseUrl;
-  return `${baseUrl.replace(/\/+$/, '')}/${subPath.replace(/^\/+/, '')}`;
+  // Trim by index: `/\/+$/` retries from every slash of a long run (quadratic).
+  let end = baseUrl.length;
+  while (end > 0 && baseUrl[end - 1] === '/') end--;
+  return `${baseUrl.slice(0, end)}/${subPath.replace(/^\/+/, '')}`;
 }
 
 /**
