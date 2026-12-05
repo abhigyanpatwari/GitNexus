@@ -43,6 +43,11 @@ const MODELS = `namespace Shop.Models
         public decimal Weigh(long grams) { return grams; }
         // Takes a \`decimal\` literal but not a \`double\` or \`float\` one.
         public decimal Scale(decimal factor) { return factor; }
+        // \`1.5f\` converts to \`double\` but not to \`decimal\`; \`1.5m\` only to \`decimal\`.
+        public string Blend(double value) { return "double"; }
+        public string Blend(decimal value) { return "decimal"; }
+        public string Mix(double value) { return "double"; }
+        public string Mix(decimal value) { return "decimal"; }
         // Takes \`5\` but not the \`long\` literal \`1000L\`.
         public int Limit(int max) { return max; }
         // \`null\` converts to \`int?\` but not to \`int\`.
@@ -200,6 +205,11 @@ namespace Shop.App
         public double ScaleByDouble(Order order) => order.Scale(1.5);
 
         public double ScaleByFloat(Order order) => order.Scale(1.5f);
+
+        // Instance overloads: a float literal reaches the double one only.
+        public string BlendFloat(Order order) => order.Blend(1.5f);
+
+        public string MixDecimal(Order order) => order.Mix(1.5m);
 
         // Integer literals by suffix: \`1000L\` is a \`long\`, which Limit(int) cannot take.
         public long LimitByLong(Order order) => order.Limit(1000L);
@@ -502,6 +512,16 @@ const ROWS: readonly Row[] = [
     source: 'ScaleByDouble',
     member: 'Scale',
     targets: [`Method:${ORDER_EXT}:OrderExtensions.Scale#2`],
+  },
+  {
+    source: 'BlendFloat',
+    member: 'Blend',
+    targets: [`Method:${MODELS_FILE}:Order.Blend#1~double`],
+  },
+  {
+    source: 'MixDecimal',
+    member: 'Mix',
+    targets: [`Method:${MODELS_FILE}:Order.Mix#1~decimal`],
   },
   {
     source: 'ScaleByFloat',

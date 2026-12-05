@@ -357,6 +357,20 @@ function literalRulesOut(argumentType: string, parameterType: string): boolean {
   return PREDEFINED_PARAMETER_TYPES.has(parameter) && !targets.has(parameter);
 }
 
+/** Conversion cost of a known literal argument type to a parameter type, for
+ *  overloads the exact-type filter rejected: 0 identical, 1 implicit numeric
+ *  conversion, 2 any other parameter type (`object`, an interface or a
+ *  workspace type), `Infinity` when a predefined parameter type provably
+ *  cannot take the literal (`1.5f` to `decimal`). It only removes overloads
+ *  the compiler would also reject. */
+export function csharpConversionRank(argType: string, paramType: string): number {
+  const parameter = paramType.trim().replace(/\?$/u, '');
+  if (argType === parameter) return 0;
+  const targets = LITERAL_TARGETS.get(argType);
+  if (targets === undefined || !PREDEFINED_PARAMETER_TYPES.has(parameter)) return 2;
+  return targets.has(parameter) ? 1 : Number.POSITIVE_INFINITY;
+}
+
 /** The parameter type the argument at `index` is checked against. A
  *  `params T[]` slot is stored as `T[]` plus a trailing `params` marker; it
  *  gives its element type `T`, because a literal never converts to an array,

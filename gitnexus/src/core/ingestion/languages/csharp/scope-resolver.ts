@@ -47,7 +47,7 @@ import { populateCsharpNamespaceSiblings } from './namespace-siblings.js';
 import { loadCsharpResolutionConfig, type CsharpResolutionConfig } from './resolution-config.js';
 import { unwrapCsharpElementType } from './accessor-unwrap.js';
 import { emitRazorViewComponentEdges } from './razor-view-components.js';
-import { resolveCsharpExtensionMember } from './extension-methods.js';
+import { csharpConversionRank, resolveCsharpExtensionMember } from './extension-methods.js';
 
 const declarationImports = new WeakMap<
   readonly ParsedFile[],
@@ -156,6 +156,10 @@ const csharpScopeResolver: ScopeResolver = {
   // Also run it for compound receivers (`cart.Current.WithTax(..)`,
   // `cart.Latest().IsLarge()`); the hook declines for `base.` itself.
   receiverMemberLookupCoversAllCalls: true,
+
+  // Overloads the exact-type filter rejects (`1.5f` for `G(double)`): drop the
+  // ones a literal provably cannot convert to instead of keeping every arity match.
+  conversionRankFn: csharpConversionRank,
 
   // The inheritance pre-pass runs before those siblings exist, so a base
   // declared in another file of the SAME named namespace binds here. Exact
