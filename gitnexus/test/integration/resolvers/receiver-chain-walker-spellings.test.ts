@@ -402,6 +402,18 @@ func localArrayMethod() {
     var users: [User] = []
     users.append(User())
 }
+
+func genericDecoyIndexElement(addresses: Array<Address>) {
+    addresses[0].save()
+}
+
+func optionalGenericIndexElement(repos: Array<User>?) {
+    repos?[0].save()
+}
+
+func genericDictionaryValue(byId: Dictionary<Int, User>) {
+    byId[0]?.save()
+}
 `,
     },
     rows: [
@@ -439,13 +451,13 @@ func localArrayMethod() {
         drops: [],
       },
       {
-        // KNOWN GAP. Parameter capture keeps `Array<User>` only as `Array`, so
-        // there is no element for `elementTypeOf` to read.
+        // The parameter keeps its written `Array<User>` as the declared
+        // spelling, so the index step reads the element (SWIFT-04).
         language: 'swift',
         source: 'genericIndexElement',
         member: 'save',
-        targets: [],
-        drops: ['main.swift:18'],
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
       },
       {
         // An optional container is indexed through `?[` / `![`.
@@ -579,6 +591,30 @@ func localArrayMethod() {
         member: 'append',
         targets: [],
         drops: [],
+      },
+      {
+        // The element of `Array<Address>` is `Address`, not any `save`.
+        language: 'swift',
+        source: 'genericDecoyIndexElement',
+        member: 'save',
+        targets: ['Function:models.swift:Address.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'optionalGenericIndexElement',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        // A generic dictionary is keyed even by an integer literal, so it
+        // declines as `[Int: User]` does.
+        language: 'swift',
+        source: 'genericDictionaryValue',
+        member: 'save',
+        targets: [],
+        drops: ['main.swift:103'],
       },
     ],
   },

@@ -113,3 +113,24 @@ describe('Swift array property type names', () => {
     expect(rawTypeOf(declaration)).toBe(rawTypeName);
   });
 });
+
+describe('Swift parameter binding spellings', () => {
+  // The bound type keeps only the generic's name; the written spelling rides
+  // along so the index step can read the element of `Array<User>` (SWIFT-04).
+  const bindingOf = (parameter: string) =>
+    emitSwiftScopeCaptures(`func f(${parameter}) {\n    _ = 0\n}`, 'params.swift').find(
+      (capture) =>
+        capture['@type-binding.parameter'] !== undefined &&
+        capture['@type-binding.name']?.text === 'repos',
+    );
+
+  it.each([
+    ['repos: Array<User>', 'Array', 'Array<User>'],
+    ['repos: Array<User>?', 'Array', 'Array<User>?'],
+    ['repos: User', 'User', undefined],
+  ])('%s binds %s with written spelling %s', (parameter, type, written) => {
+    const binding = bindingOf(parameter);
+    expect(binding?.['@type-binding.type']?.text).toBe(type);
+    expect(binding?.['@type-binding.declared-spelling']?.text).toBe(written);
+  });
+});

@@ -31,38 +31,36 @@ const NAMED_FUNCTION_NODE_TYPES = new Set([
 ]);
 
 export function synthesizeSwiftSignatureBindings(fnNode: SyntaxNode): CaptureMatch[] {
+  const returnBinding = synthesizeReturnBinding(fnNode);
+  return returnBinding === undefined
+    ? synthesizeParameterBindings(fnNode)
+    : [...synthesizeParameterBindings(fnNode), returnBinding];
+}
+
+/** Parameter bindings, anchored in the body for Function-scope landing. */
+function synthesizeParameterBindings(fnNode: SyntaxNode): CaptureMatch[] {
+  // Bodyless protocol requirements have no Function scope to bind locals into.
+  const bodyNode = fnNode.childForFieldName('body');
+  if (bodyNode === null) return [];
   const out: CaptureMatch[] = [];
-
-  // ── Parameter bindings (anchor in the body for Function-scope landing) ──
-  const params = swiftMethodConfig.extractParameters?.(fnNode) ?? [];
-  if (params.length > 0) {
-    const bodyNode = fnNode.childForFieldName('body');
-    // Anchor params inside the body when present; for bodyless protocol
-    // requirements there is no Function scope to bind locals into, so skip.
-    if (bodyNode !== null) {
-      for (const p of params) {
-        if (p.type === null || p.name === '') continue;
-        out.push(buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, p.type));
-      }
-    }
+  for (const p of swiftMethodConfig.extractParameters?.(fnNode) ?? []) {
+    if (p.type === null || p.name === '') continue;
+    // `p.type` keeps only `Array` of `Array<User>`; the written spelling is
+    // what the index step reads for the element.
+    const written = p.rawType && p.rawType !== p.type ? p.rawType : undefined;
+    out.push(buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, p.type, written));
   }
-
-  // ── Return-type binding (function name → return type, hoisted to Module) ──
-  // Only named functions have a name to bind; init/deinit have no return.
-  if (NAMED_FUNCTION_NODE_TYPES.has(fnNode.type)) {
-    const funcName = swiftMethodConfig.extractName?.(fnNode);
-    const returnType = swiftMethodConfig.extractReturnType?.(fnNode);
-    if (
-      funcName !== undefined &&
-      funcName !== '' &&
-      returnType !== undefined &&
-      returnType !== ''
-    ) {
-      out.push(buildBindingMatch(fnNode, '@type-binding.return', funcName, returnType));
-    }
-  }
-
   return out;
+}
+
+/** Function name → return type, hoisted to Module. Only named functions have a
+ *  name to bind; init/deinit have no return. */
+function synthesizeReturnBinding(fnNode: SyntaxNode): CaptureMatch | undefined {
+  if (!NAMED_FUNCTION_NODE_TYPES.has(fnNode.type)) return undefined;
+  const funcName = swiftMethodConfig.extractName?.(fnNode);
+  const returnType = swiftMethodConfig.extractReturnType?.(fnNode);
+  if (!funcName || !returnType) return undefined;
+  return buildBindingMatch(fnNode, '@type-binding.return', funcName, returnType);
 }
 
 function buildBindingMatch(
@@ -70,11 +68,18 @@ function buildBindingMatch(
   sourceTag: '@type-binding.parameter' | '@type-binding.return',
   name: string,
   typeText: string,
+  declaredSpelling?: string,
 ): CaptureMatch {
   const m: Record<string, Capture> = {
     [sourceTag]: nodeToCapture(sourceTag, anchorNode),
     '@type-binding.name': syntheticCapture('@type-binding.name', anchorNode, name),
     '@type-binding.type': syntheticCapture('@type-binding.type', anchorNode, typeText),
   };
+  if (declaredSpelling !== undefined)
+    m['@type-binding.declared-spelling'] = syntheticCapture(
+      '@type-binding.declared-spelling',
+      anchorNode,
+      declaredSpelling,
+    );
   return m;
 }
