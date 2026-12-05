@@ -30,6 +30,76 @@ const NAMED_FUNCTION_NODE_TYPES = new Set([
   'protocol_function_declaration',
 ]);
 
+const SHADOW_BOUNDARY_NODE_TYPES = new Set([
+  'function_declaration',
+  'protocol_function_declaration',
+  'init_declaration',
+  'deinit_declaration',
+  'class_declaration',
+  'protocol_declaration',
+  'lambda_literal',
+]);
+
+function pushNamedChildren(node: SyntaxNode, stack: SyntaxNode[]): void {
+  for (let i = 0; i < node.namedChildCount; i++) {
+    const child = node.namedChild(i);
+    if (child !== null) stack.push(child);
+  }
+}
+
+function collectPatternBoundIdentifiers(node: SyntaxNode, into: Set<string>): void {
+  const stack: SyntaxNode[] = [node];
+  let current: SyntaxNode | undefined;
+  while ((current = stack.pop()) !== undefined) {
+    if (current.type === 'pattern') {
+      const bound = current.childForFieldName('bound_identifier');
+      if (bound !== null && bound.text !== '') into.add(bound.text);
+    }
+    pushNamedChildren(current, stack);
+  }
+}
+
+function recordShadowedNames(node: SyntaxNode, names: Set<string>): void {
+  if (node.type === 'property_declaration') {
+    for (const nameNode of node.childrenForFieldName('name')) {
+      collectPatternBoundIdentifiers(nameNode, names);
+    }
+    return;
+  }
+  if (node.type === 'for_statement') {
+    const item = node.childForFieldName('item');
+    if (item !== null) collectPatternBoundIdentifiers(item, names);
+    return;
+  }
+  if (
+    node.type === 'if_statement' ||
+    node.type === 'guard_statement' ||
+    node.type === 'while_statement'
+  ) {
+    for (const bound of node.childrenForFieldName('bound_identifier')) {
+      if (bound.text !== '') names.add(bound.text);
+    }
+  }
+}
+
+/**
+ * Collect local and loop variable names bound inside `bodyNode` (skipping nested
+ * functions, types, and closures). Used to keep `#4457` array-sugar preservation
+ * off parameters that are shadowed by an un-displaced local/loop variable (#4483).
+ */
+function collectBodyLocalNames(bodyNode: SyntaxNode): Set<string> {
+  const names = new Set<string>();
+  const stack: SyntaxNode[] = [];
+  pushNamedChildren(bodyNode, stack);
+  let node: SyntaxNode | undefined;
+  while ((node = stack.pop()) !== undefined) {
+    if (SHADOW_BOUNDARY_NODE_TYPES.has(node.type)) continue;
+    recordShadowedNames(node, names);
+    pushNamedChildren(node, stack);
+  }
+  return names;
+}
+
 export function synthesizeSwiftSignatureBindings(fnNode: SyntaxNode): CaptureMatch[] {
   const out: CaptureMatch[] = [];
 
@@ -40,9 +110,18 @@ export function synthesizeSwiftSignatureBindings(fnNode: SyntaxNode): CaptureMat
     // Anchor params inside the body when present; for bodyless protocol
     // requirements there is no Function scope to bind locals into, so skip.
     if (bodyNode !== null) {
+      const shadowedNames = collectBodyLocalNames(bodyNode);
       for (const p of params) {
         if (p.type === null || p.name === '') continue;
-        out.push(buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, p.type));
+        out.push(
+          buildBindingMatch(
+            bodyNode,
+            '@type-binding.parameter',
+            p.name,
+            p.type,
+            shadowedNames.has(p.name),
+          ),
+        );
       }
     }
   }
@@ -70,11 +149,15 @@ function buildBindingMatch(
   sourceTag: '@type-binding.parameter' | '@type-binding.return',
   name: string,
   typeText: string,
+  shadowed = false,
 ): CaptureMatch {
   const m: Record<string, Capture> = {
     [sourceTag]: nodeToCapture(sourceTag, anchorNode),
     '@type-binding.name': syntheticCapture('@type-binding.name', anchorNode, name),
     '@type-binding.type': syntheticCapture('@type-binding.type', anchorNode, typeText),
+    ...(shadowed
+      ? { '@type-binding.shadowed': syntheticCapture('@type-binding.shadowed', anchorNode, name) }
+      : {}),
   };
   return m;
 }

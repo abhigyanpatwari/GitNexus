@@ -135,6 +135,8 @@ class Service {
 class Holder {
     var repo: User = User()
     var users: [User] = []
+    var addresses: [Address] = []
+    var pending: [User]?
 }
 `;
 
@@ -375,12 +377,60 @@ func optionalRangeIndexElement(repos: [User]?) {
     repos?[0..<2].first?.save()
 }
 
+func fieldDecoyIndexElement(holder: Holder) {
+    holder.addresses[0].save()
+}
+
+func optionalFieldIndexElement(holder: Holder) {
+    holder.pending?[0].save()
+}
+
+func localIndexElement() {
+    let users: [User] = []
+    users[0].save()
+}
+
+func fieldRangeIndexElement(holder: Holder) {
+    holder.users[0..<2].first?.save()
+}
+
+func fieldArrayMethod(holder: Holder) {
+    holder.users.append(User())
+}
+
+func localArrayMethod() {
+    var users: [User] = []
+    users.append(User())
+}
+
 func arrayParameterAppend(_ l: inout [User]) {
     l.append(User())
 }
 
 func inoutIndexElement(_ l: inout [User]) {
     l[0].save()
+}
+
+func shArr(_ l: [User]) {
+    let l = User()
+    l.save()
+}
+
+func shFor(_ l: [User]) {
+    for l in l {
+        l.save()
+    }
+}
+
+func shForAddr(_ l: [Address]) {
+    for l in l {
+        l.save()
+    }
+}
+
+func shadow(_ l: [User]) {
+    let l = User()
+    l.append(User())
 }
 `,
     },
@@ -410,14 +460,13 @@ func inoutIndexElement(_ l: inout [User]) {
         drops: [],
       },
       {
-        // KNOWN GAP. The chain is `2|holder|fusers|i`, but the field step hands
-        // the index step no written spelling, so `[User]` never reaches
-        // `elementTypeOf`.
+        // A `[User]` property is a type binding with its written spelling, so
+        // the field step hands the index step `[User]` (SWIFT-05).
         language: 'swift',
         source: 'fieldIndexElement',
         member: 'save',
-        targets: [],
-        drops: ['main.swift:14'],
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
       },
       {
         // KNOWN GAP. Parameter capture keeps `Array<User>` only as `Array`, so
@@ -514,6 +563,54 @@ func inoutIndexElement(_ l: inout [User]) {
         drops: ['main.swift:65'],
       },
       {
+        // The element of an `[Address]` field is `Address`, not any `save`.
+        language: 'swift',
+        source: 'fieldDecoyIndexElement',
+        member: 'save',
+        targets: ['Function:models.swift:Address.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'optionalFieldIndexElement',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        // A local `let` is the same property_declaration node as a field.
+        language: 'swift',
+        source: 'localIndexElement',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        // A range on a typed field still selects a slice: no `Address.save`
+        // through `first`, one recorded drop.
+        language: 'swift',
+        source: 'fieldRangeIndexElement',
+        member: 'save',
+        targets: [],
+        drops: ['main.swift:82'],
+      },
+      {
+        // `append` on an array-typed field or local is `Array.append`, never the
+        // `append` of the element class `User`.
+        language: 'swift',
+        source: 'fieldArrayMethod',
+        member: 'append',
+        targets: [],
+        drops: ['main.swift:86'],
+      },
+      {
+        language: 'swift',
+        source: 'localArrayMethod',
+        member: 'append',
+        targets: [],
+        drops: [],
+      },
+      {
         // #4457: an un-subscripted member call on an array parameter binds to
         // `Array.append`, never the element's `User.append`.
         language: 'swift',
@@ -528,6 +625,35 @@ func inoutIndexElement(_ l: inout [User]) {
         source: 'inoutIndexElement',
         member: 'save',
         targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        // Shadowing local / for-loop rebinds keep element resolution (#4483).
+        language: 'swift',
+        source: 'shArr',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'shFor',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'shForAddr',
+        member: 'save',
+        targets: ['Function:models.swift:Address.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'shadow',
+        member: 'append',
+        targets: ['Function:models.swift:User.append#1'],
         drops: [],
       },
     ],
