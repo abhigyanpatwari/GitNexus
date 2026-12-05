@@ -611,6 +611,47 @@ function synthesizePrimaryConstructor(typeNode: SyntaxNode): CaptureMatch | null
 
 type SyntaxNode = ReturnType<ReturnType<typeof getCsharpParser>['parse']>['rootNode'];
 
+/** A real literal's type from its suffix (C# §6.4.5.4): `m` is `decimal`,
+ *  `f` is `float`, and `d` or no suffix is `double`. */
+function realLiteralType(text: string): string {
+  const suffix = text.at(-1)?.toLowerCase();
+  if (suffix === 'm') return 'decimal';
+  if (suffix === 'f') return 'float';
+  return 'double';
+}
+
+const INT_MAX = 2_147_483_647n;
+const UINT_MAX = 4_294_967_295n;
+const LONG_MAX = 9_223_372_036_854_775_807n;
+
+/** The value of an integer literal without its suffix (`0x1F`, `0b101`,
+ *  `1_000`), or `undefined` when it cannot be read. */
+function integerLiteralValue(digits: string): bigint | undefined {
+  try {
+    return BigInt(digits.replaceAll('_', ''));
+  } catch {
+    return undefined;
+  }
+}
+
+/** An integer literal's type (C# §6.4.5.3): the first type its suffix allows
+ *  that can hold its value. No suffix allows `int`, `uint`, `long`, `ulong`;
+ *  `u` allows `uint`, `ulong`; `l` allows `long`, `ulong`; `ul` is `ulong`.
+ *  A value that cannot be read keeps the first of them. */
+function integerLiteralType(text: string): string {
+  // Hex and binary digits never include `u` or `l`.
+  const suffix = text.slice(-2).toLowerCase();
+  const isLong = suffix.includes('l');
+  const isUnsigned = suffix.includes('u');
+  if (isLong && isUnsigned) return 'ulong';
+  const value = integerLiteralValue(isLong || isUnsigned ? text.slice(0, -1) : text) ?? 0n;
+  if (value > LONG_MAX) return 'ulong';
+  if (isLong) return 'long';
+  if (value > UINT_MAX) return isUnsigned ? 'ulong' : 'long';
+  if (isUnsigned) return 'uint';
+  return value > INT_MAX ? 'uint' : 'int';
+}
+
 /** Infer a C# argument's static type from literal / constructor
  *  patterns. Returns `''` when the arg has no statically-derivable
  *  type (e.g. identifier — would require full type inference). */
@@ -620,9 +661,9 @@ function inferArgType(argNode: SyntaxNode): string {
   if (expr === null) return '';
   switch (expr.type) {
     case 'integer_literal':
-      return 'int';
+      return integerLiteralType(expr.text);
     case 'real_literal':
-      return 'double';
+      return realLiteralType(expr.text);
     case 'string_literal':
     case 'verbatim_string_literal':
     case 'interpolated_string_expression':
