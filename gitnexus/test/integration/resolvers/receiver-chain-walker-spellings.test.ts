@@ -124,6 +124,7 @@ class User {
     var address: Address = Address()
     var first: Address = Address()
     func save() {}
+    func append(_ other: User) {}
 }
 
 class Service {
@@ -134,6 +135,8 @@ class Service {
 class Holder {
     var repo: User = User()
     var users: [User] = []
+    var addresses: [Address] = []
+    var pending: [User]?
 }
 `;
 
@@ -373,6 +376,32 @@ func labeledIndexElement(repos: [User]) {
 func optionalRangeIndexElement(repos: [User]?) {
     repos?[0..<2].first?.save()
 }
+
+func fieldDecoyIndexElement(holder: Holder) {
+    holder.addresses[0].save()
+}
+
+func optionalFieldIndexElement(holder: Holder) {
+    holder.pending?[0].save()
+}
+
+func localIndexElement() {
+    let users: [User] = []
+    users[0].save()
+}
+
+func fieldRangeIndexElement(holder: Holder) {
+    holder.users[0..<2].first?.save()
+}
+
+func fieldArrayMethod(holder: Holder) {
+    holder.users.append(User())
+}
+
+func localArrayMethod() {
+    var users: [User] = []
+    users.append(User())
+}
 `,
     },
     rows: [
@@ -401,14 +430,13 @@ func optionalRangeIndexElement(repos: [User]?) {
         drops: [],
       },
       {
-        // KNOWN GAP. The chain is `2|holder|fusers|i`, but the field step hands
-        // the index step no written spelling, so `[User]` never reaches
-        // `elementTypeOf`.
+        // A `[User]` property is a type binding with its written spelling, so
+        // the field step hands the index step `[User]` (SWIFT-05).
         language: 'swift',
         source: 'fieldIndexElement',
         member: 'save',
-        targets: [],
-        drops: ['main.swift:14'],
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
       },
       {
         // KNOWN GAP. Parameter capture keeps `Array<User>` only as `Array`, so
@@ -503,6 +531,54 @@ func optionalRangeIndexElement(repos: [User]?) {
         member: 'save',
         targets: [],
         drops: ['main.swift:65'],
+      },
+      {
+        // The element of an `[Address]` field is `Address`, not any `save`.
+        language: 'swift',
+        source: 'fieldDecoyIndexElement',
+        member: 'save',
+        targets: ['Function:models.swift:Address.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'optionalFieldIndexElement',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        // A local `let` is the same property_declaration node as a field.
+        language: 'swift',
+        source: 'localIndexElement',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        // A range on a typed field still selects a slice: no `Address.save`
+        // through `first`, one recorded drop.
+        language: 'swift',
+        source: 'fieldRangeIndexElement',
+        member: 'save',
+        targets: [],
+        drops: ['main.swift:82'],
+      },
+      {
+        // `append` on an array-typed field or local is `Array.append`, never the
+        // `append` of the element class `User`.
+        language: 'swift',
+        source: 'fieldArrayMethod',
+        member: 'append',
+        targets: [],
+        drops: ['main.swift:86'],
+      },
+      {
+        language: 'swift',
+        source: 'localArrayMethod',
+        member: 'append',
+        targets: [],
+        drops: [],
       },
     ],
   },
