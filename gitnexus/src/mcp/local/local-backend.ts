@@ -5811,7 +5811,7 @@ export class LocalBackend {
       MATCH (caller)-[r:CodeRelation]->${referenceAnchor}
       WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'MEMBER_OF', 'USES', 'DECLARES', 'HAS_METHOD', 'HAS_PROPERTY', 'METHOD_OVERRIDES', 'OVERRIDES', 'METHOD_IMPLEMENTS', 'ACCESSES']
         AND (r.type <> 'MEMBER_OF' OR labels(n) <> 'Community')
-      RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller)[0] AS kind
+      RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
       ORDER BY uid, relType
       LIMIT 30
     `,
@@ -5827,7 +5827,7 @@ export class LocalBackend {
         repo.lbugPath,
         `
       MATCH (caller)-[r:CodeRelation {type: 'ADVISED_BY'}]->${referenceAnchor}
-      RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller)[0] AS kind
+      RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
       ORDER BY uid
       LIMIT 30
     `,
@@ -5883,7 +5883,7 @@ export class LocalBackend {
             WHERE hm.type = 'HAS_METHOD'
             MATCH (caller)-[r:CodeRelation]->(ctor)
             WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'USES', 'ACCESSES']
-            RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller)[0] AS kind
+            RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
             ORDER BY uid, relType
             LIMIT 30
           `,
@@ -5896,7 +5896,7 @@ export class LocalBackend {
             WHERE rel.type = 'DEFINES'
             MATCH (caller)-[r:CodeRelation]->(f)
             WHERE r.type IN ['CALLS', 'IMPORTS']
-            RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller)[0] AS kind
+            RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
             ORDER BY uid, relType
             LIMIT 30
           `,
@@ -5911,7 +5911,7 @@ export class LocalBackend {
                OR p.declaredType CONTAINS $genericArg
             MATCH (caller)-[r:CodeRelation]->(p)
             WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'USES', 'ACCESSES']
-            RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller)[0] AS kind
+            RETURN DISTINCT r.type AS relType, caller.id AS uid, caller.name AS name, caller.filePath AS filePath, labels(caller) AS kind
             ORDER BY uid, relType
             LIMIT 30
           `,
@@ -5928,7 +5928,7 @@ export class LocalBackend {
             WHERE p.declaredType = $name
                OR p.declaredType STARTS WITH $genericPrefix
                OR p.declaredType CONTAINS $genericArg
-            RETURN p.id AS uid, p.name AS name, p.filePath AS filePath, labels(p)[0] AS kind,
+            RETURN p.id AS uid, p.name AS name, p.filePath AS filePath, labels(p) AS kind,
                    p.declaredType AS declaredType
             ORDER BY uid
             LIMIT 30
@@ -5980,7 +5980,7 @@ export class LocalBackend {
       MATCH ${referenceAnchor}-[r:CodeRelation]->(target)
       WHERE r.type IN ['CALLS', 'IMPORTS', 'EXTENDS', 'IMPLEMENTS', 'MEMBER_OF', 'USES', 'DECLARES', 'HAS_METHOD', 'HAS_PROPERTY', 'METHOD_OVERRIDES', 'OVERRIDES', 'METHOD_IMPLEMENTS', 'ACCESSES']
         AND (r.type <> 'MEMBER_OF' OR labels(target) <> 'Community')
-      RETURN DISTINCT r.type AS relType, target.id AS uid, target.name AS name, target.filePath AS filePath, labels(target)[0] AS kind
+      RETURN DISTINCT r.type AS relType, target.id AS uid, target.name AS name, target.filePath AS filePath, labels(target) AS kind
       ORDER BY uid, relType
       LIMIT 30
     `,
@@ -5990,7 +5990,7 @@ export class LocalBackend {
         repo.lbugPath,
         `
       MATCH ${referenceAnchor}-[r:CodeRelation {type: 'ADVISED_BY'}]->(target)
-      RETURN DISTINCT r.type AS relType, target.id AS uid, target.name AS name, target.filePath AS filePath, labels(target)[0] AS kind
+      RETURN DISTINCT r.type AS relType, target.id AS uid, target.name AS name, target.filePath AS filePath, labels(target) AS kind
       ORDER BY uid
       LIMIT 30
     `,
@@ -6986,124 +6986,6 @@ export class LocalBackend {
   }
 
   /**
-   * Legacy explore — kept for backwards compatibility with resources.ts.
-   * Routes cluster/process types to direct graph queries.
-   */
-  private async explore(
-    repo: RepoHandle,
-    params: { name: string; type: 'symbol' | 'cluster' | 'process' },
-  ): Promise<any> {
-    await this.ensureInitialized(repo);
-    const { name, type } = params;
-
-    if (type === 'symbol') {
-      return this.context(repo, { name });
-    }
-
-    if (type === 'cluster') {
-      const clusters = await executeParameterized(
-        repo.lbugPath,
-        `
-        MATCH (c:Community)
-        WHERE c.label = $clusterName OR c.heuristicLabel = $clusterName
-        RETURN c.id AS id, c.label AS label, c.heuristicLabel AS heuristicLabel, c.cohesion AS cohesion, c.symbolCount AS symbolCount
-      `,
-        { clusterName: name },
-      );
-      if (clusters.length === 0) return { error: `Cluster '${name}' not found` };
-
-      const rawClusters = clusters.map((c: any) => ({
-        id: c.id || c[0],
-        label: c.label || c[1],
-        heuristicLabel: c.heuristicLabel || c[2],
-        cohesion: c.cohesion || c[3],
-        symbolCount: c.symbolCount || c[4],
-      }));
-
-      let totalSymbols = 0,
-        weightedCohesion = 0;
-      for (const c of rawClusters) {
-        const s = c.symbolCount || 0;
-        totalSymbols += s;
-        weightedCohesion += (c.cohesion || 0) * s;
-      }
-
-      const members = await executeParameterized(
-        repo.lbugPath,
-        `
-        MATCH (n)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
-        WHERE c.label = $clusterName OR c.heuristicLabel = $clusterName
-        RETURN DISTINCT n.name AS name, labels(n)[0] AS type, n.filePath AS filePath
-        ORDER BY filePath, name, type
-        LIMIT 30
-      `,
-        { clusterName: name },
-      );
-
-      return {
-        cluster: {
-          id: rawClusters[0].id,
-          label: rawClusters[0].heuristicLabel || rawClusters[0].label,
-          heuristicLabel: rawClusters[0].heuristicLabel || rawClusters[0].label,
-          cohesion: totalSymbols > 0 ? weightedCohesion / totalSymbols : 0,
-          symbolCount: totalSymbols,
-          subCommunities: rawClusters.length,
-        },
-        members: members.map((m: any) => ({
-          name: m.name || m[0],
-          type: m.type || m[1],
-          filePath: m.filePath || m[2],
-        })),
-      };
-    }
-
-    if (type === 'process') {
-      const processes = await executeParameterized(
-        repo.lbugPath,
-        `
-        MATCH (p:Process)
-        WHERE p.label = $processName OR p.heuristicLabel = $processName
-        RETURN p.id AS id, p.label AS label, p.heuristicLabel AS heuristicLabel, p.processType AS processType, p.stepCount AS stepCount
-        ORDER BY id
-        LIMIT 1
-      `,
-        { processName: name },
-      );
-      if (processes.length === 0) return { error: `Process '${name}' not found` };
-
-      const proc = processes[0];
-      const procId = proc.id || proc[0];
-      const steps = await executeParameterized(
-        repo.lbugPath,
-        `
-        MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p {id: $procId})
-        RETURN n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, r.step AS step
-        ORDER BY r.step
-      `,
-        { procId },
-      );
-
-      return {
-        process: {
-          id: procId,
-          label: proc.label || proc[1],
-          heuristicLabel: proc.heuristicLabel || proc[2],
-          processType: proc.processType || proc[3],
-          stepCount: proc.stepCount || proc[4],
-        },
-        steps: steps.map((s: any) => ({
-          step: s.step || s[3],
-          name: s.name || s[0],
-          type: s.type || s[1],
-          filePath: s.filePath || s[2],
-        })),
-      };
-    }
-
-    return { error: 'Invalid type. Use: symbol, cluster, or process' };
-  }
-
-  /**
    * Detect changes — git-diff based impact analysis.
    * Maps changed lines to indexed symbols, then finds affected processes.
    */
@@ -7913,7 +7795,7 @@ export class LocalBackend {
         repo.lbugPath,
         `MATCH (n)-[r:CodeRelation]->(m)
          WHERE n.id IN $frontierIds AND r.type IN $edgeTypes
-         RETURN n.id AS sourceId, m.id AS id, m.name AS name, labels(m)[0] AS type,
+         RETURN n.id AS sourceId, m.id AS id, m.name AS name, labels(m) AS type,
                 m.filePath AS filePath, m.startLine AS startLine,
                 r.type AS edgeType, r.confidence AS confidence
          ORDER BY sourceId, id, edgeType
@@ -8832,7 +8714,7 @@ export class LocalBackend {
       repo.lbugPath,
       `MATCH (x)-[r:CodeRelation]->(iface)
        WHERE x.id = $symId AND r.type IN $heritage
-       RETURN DISTINCT iface.id AS id, iface.name AS name, labels(iface)[0] AS label
+       RETURN DISTINCT iface.id AS id, iface.name AS name, labels(iface) AS label
        ORDER BY id
        LIMIT 25`,
       { symId, heritage: HERITAGE_TYPES },
@@ -9159,7 +9041,7 @@ export class LocalBackend {
             `
             MATCH (n)-[hm:CodeRelation]->(c:Constructor)
             WHERE n.id = $symId AND hm.type = 'HAS_METHOD'
-            RETURN c.id AS id, c.name AS name, labels(c)[0] AS type, c.filePath AS filePath
+            RETURN c.id AS id, c.name AS name, labels(c) AS type, c.filePath AS filePath
           `,
             { symId },
           ),
@@ -9170,7 +9052,7 @@ export class LocalBackend {
             `
             MATCH (f:File)-[rel:CodeRelation]->(n:${typeLabel})
             WHERE n.id = $symId AND rel.type = 'DEFINES'
-            RETURN f.id AS id, f.name AS name, labels(f)[0] AS type, f.filePath AS filePath, n.isExported AS isExported,
+            RETURN f.id AS id, f.name AS name, labels(f) AS type, f.filePath AS filePath, n.isExported AS isExported,
                    CASE WHEN n.isExported = false THEN f.content ELSE NULL END AS content
           `,
             { symId },
@@ -9248,7 +9130,7 @@ export class LocalBackend {
           WHERE p.declaredType = $name
              OR p.declaredType STARTS WITH $genericPrefix
              OR p.declaredType CONTAINS $genericArg
-          RETURN p.id AS id, p.name AS name, labels(p)[0] AS type, p.filePath AS filePath
+          RETURN p.id AS id, p.name AS name, labels(p) AS type, p.filePath AS filePath
         `,
           {
             name: sym.name,
@@ -9384,9 +9266,9 @@ export class LocalBackend {
       const query =
         direction === 'upstream'
           ? // determinism: probe — safety ceiling, not a page; rows vary only past the cap, which marks the walk partial.
-            `MATCH (caller)-[r:CodeRelation]->(n) WHERE n.id IN $frontierIds AND r.type IN $relTypes${confidenceFilter} RETURN n.id AS sourceId, caller.id AS id, caller.name AS name, labels(caller)[0] AS type, caller.filePath AS filePath, r.type AS relType, r.confidence AS confidence, r.staticGated AS staticGated, r.reason AS reason LIMIT ${IMPACT_FRONTIER_ROW_CAP + 1}`
+            `MATCH (caller)-[r:CodeRelation]->(n) WHERE n.id IN $frontierIds AND r.type IN $relTypes${confidenceFilter} RETURN n.id AS sourceId, caller.id AS id, caller.name AS name, labels(caller) AS type, caller.filePath AS filePath, r.type AS relType, r.confidence AS confidence, r.staticGated AS staticGated, r.reason AS reason LIMIT ${IMPACT_FRONTIER_ROW_CAP + 1}`
           : // determinism: probe — safety ceiling, not a page; rows vary only past the cap, which marks the walk partial.
-            `MATCH (n)-[r:CodeRelation]->(callee) WHERE n.id IN $frontierIds AND r.type IN $relTypes${confidenceFilter} RETURN n.id AS sourceId, callee.id AS id, callee.name AS name, labels(callee)[0] AS type, callee.filePath AS filePath, r.type AS relType, r.confidence AS confidence, r.staticGated AS staticGated, r.reason AS reason LIMIT ${IMPACT_FRONTIER_ROW_CAP + 1}`;
+            `MATCH (n)-[r:CodeRelation]->(callee) WHERE n.id IN $frontierIds AND r.type IN $relTypes${confidenceFilter} RETURN n.id AS sourceId, callee.id AS id, callee.name AS name, labels(callee) AS type, callee.filePath AS filePath, r.type AS relType, r.confidence AS confidence, r.staticGated AS staticGated, r.reason AS reason LIMIT ${IMPACT_FRONTIER_ROW_CAP + 1}`;
 
       try {
         const queryParams = {
@@ -9704,7 +9586,7 @@ export class LocalBackend {
             OPTIONAL MATCH (ep {id: p.entryPointId})
             RETURN p.id AS pId, p.heuristicLabel AS name, p.processType AS processType,
                    p.entryPointId AS entryPointId, hits, minStep, p.stepCount AS stepCount,
-                   ep.name AS epName, labels(ep)[0] AS epType, ep.filePath AS epFilePath
+                   ep.name AS epName, labels(ep) AS epType, ep.filePath AS epFilePath
                    ${params.riskIds ? ', riskHit' : ''}
             ORDER BY pId
           `,
@@ -10337,7 +10219,7 @@ export class LocalBackend {
       rows = await executeParameterized(
         repo.lbugPath, // pool keyed by the resolved clone's path, not the id
         `MATCH (n) WHERE n.id = $uid
-         RETURN n.id AS id, n.name AS name, n.filePath AS filePath, labels(n)[0] AS type
+         RETURN n.id AS id, n.name AS name, n.filePath AS filePath, labels(n) AS type
          LIMIT 1`,
         { uid },
       );
@@ -11514,7 +11396,7 @@ export class LocalBackend {
       `
       MATCH (n)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
       WHERE c.label = $clusterName OR c.heuristicLabel = $clusterName
-      RETURN DISTINCT n.name AS name, labels(n)[0] AS type, n.filePath AS filePath
+      RETURN DISTINCT n.name AS name, labels(n) AS type, n.filePath AS filePath
       ORDER BY filePath, name, type
       LIMIT 30
     `,
@@ -11565,7 +11447,7 @@ export class LocalBackend {
       repo.lbugPath,
       `
       MATCH (n)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p {id: $procId})
-      RETURN n.name AS name, labels(n)[0] AS type, n.filePath AS filePath, r.step AS step
+      RETURN n.name AS name, labels(n) AS type, n.filePath AS filePath, r.step AS step
       ORDER BY r.step
     `,
       { procId },
