@@ -55,6 +55,42 @@ function typeName(typeNode: SyntaxNode): string | null {
   return typeNode.childForFieldName('name')?.text ?? null;
 }
 
+/** The class a native `self` / `static` method return type names. */
+export interface PhpSelfReturnType {
+  readonly className: string;
+  /** The result is the class the method was called on, not the declaring one. */
+  readonly receiverRelative: boolean;
+}
+
+/**
+ * Resolve a native `: self` / `: static` return type (also `?self` /
+ * `?static`) on a method to the type declaration it names, or `null` when
+ * `writtenType` is neither or the method has no named enclosing type.
+ *
+ * PHP's `self` is the declaring type and `static` is the late-static-bound
+ * class the method was called on, so only `static` is receiver-relative:
+ * `(new Child)->withName()` with `withName(): static` declared on `Base` is a
+ * `Child`. Inside a trait both keywords mean the class that uses the trait,
+ * which only the receiver knows, so both are receiver-relative there.
+ * Anonymous classes have no name to bind and are skipped.
+ */
+export function phpSelfReturnType(
+  fnNode: SyntaxNode,
+  writtenType: string,
+): PhpSelfReturnType | null {
+  const keyword = writtenType.trim().toLowerCase();
+  if (keyword !== 'self' && keyword !== 'static') return null;
+  if (fnNode.type !== 'method_declaration') return null;
+  const enclosingType = findEnclosingTypeDeclaration(fnNode);
+  if (enclosingType === null || enclosingType.type === 'anonymous_class') return null;
+  const className = typeName(enclosingType);
+  if (className === null) return null;
+  return {
+    className,
+    receiverRelative: keyword === 'static' || enclosingType.type === 'trait_declaration',
+  };
+}
+
 /**
  * Return the base class name from a `base_clause` child of the class node.
  * `base_clause` contains a `qualified_name` or `name` child.

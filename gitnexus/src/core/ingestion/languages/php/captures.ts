@@ -45,7 +45,7 @@ import {
 } from '../../utils/ast-helpers.js';
 import { splitNamespaceUseDeclaration } from './import-decomposer.js';
 import { computePhpArityMetadata } from './arity-metadata.js';
-import { synthesizePhpReceiverBinding } from './receiver-binding.js';
+import { phpSelfReturnType, synthesizePhpReceiverBinding } from './receiver-binding.js';
 import { getPhpParser, getPhpScopeQuery } from './query.js';
 import { recordCacheHit, recordCacheMiss } from './cache-stats.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
@@ -227,6 +227,42 @@ export function emitPhpScopeCaptures(
       isDeclinedPhpDocParamLocal(localBindingAnchor, localBindingName, docParamDecisions)
     )
       continue;
+
+    // A native `: self` / `: static` method return type names the enclosing
+    // type, not a primitive: bind it to that class (receiver-relative for
+    // `static`, PHP's late static binding) so a chain through a fluent
+    // method keeps its type. Without this, `interpretPhpTypeBinding` drops
+    // the keyword as a pseudo-type and the result is untyped.
+    if (
+      grouped['@type-binding.return'] !== undefined &&
+      nodeMap['@type-binding.type'] !== undefined
+    ) {
+      const selfReturn = phpSelfReturnType(
+        nodeMap['@type-binding.return'],
+        nodeMap['@type-binding.type'].text,
+      );
+      if (selfReturn !== null) {
+        const typeNode = nodeMap['@type-binding.type'];
+        grouped['@type-binding.type'] = syntheticCapture(
+          '@type-binding.type',
+          typeNode,
+          selfReturn.className,
+        );
+        // Read by `phpBindingScopeFor`: keep the binding in its own class scope.
+        grouped['@type-binding.class-scoped'] = syntheticCapture(
+          '@type-binding.class-scoped',
+          typeNode,
+          '',
+        );
+        if (selfReturn.receiverRelative) {
+          grouped['@type-binding.receiver-relative'] = syntheticCapture(
+            '@type-binding.receiver-relative',
+            typeNode,
+            '',
+          );
+        }
+      }
+    }
 
     // Normalize PHP property declarations: strip leading `$` from
     // `@declaration.name` for @declaration.property matches. PHP stores
