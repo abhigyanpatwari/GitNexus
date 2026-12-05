@@ -376,7 +376,7 @@ export function pythonImplicitSelfReturnClassName(fnNode: SyntaxNode): string | 
   if (fnNode.childForFieldName('return_type') !== null) return null;
   if (fnNode.children.some((child) => child.type === 'async')) return null;
   const receiver = classifyPythonBoundReceiver(fnNode);
-  if (receiver === null || receiver.kind !== 'instance') return null;
+  if (receiver?.kind !== 'instance') return null;
   const body = fnNode.childForFieldName('body');
   if (!body || lastStatement(body)?.type !== 'return_statement') return null;
   return onlyReturnsName(body, receiver.name) ? receiver.className : null;
