@@ -156,6 +156,11 @@ describe('FTS opt-out analysis lifecycle (#3091)', () => {
     const embedder = await import('../../src/mcp/core/embedder.js');
     vi.spyOn(embedder, 'embedQuery').mockResolvedValue(embedding);
     vi.stubEnv('GITNEXUS_SEMANTIC_EXACT_SCAN_LIMIT', '1');
+    // Unproven local legacy vectors are refused before the exact-scan check;
+    // an HTTP provider (never called: embedQuery is mocked) serves them.
+    vi.stubEnv('GITNEXUS_EMBEDDING_URL', 'http://127.0.0.1:9/v1');
+    vi.stubEnv('GITNEXUS_EMBEDDING_MODEL', 'fixture-model');
+    vi.stubEnv('GITNEXUS_EMBEDDING_DIMS', String(EMBEDDING_DIMS));
     const backend = new LocalBackend();
     try {
       expect(await backend.init()).toBe(true);
