@@ -753,6 +753,14 @@ describe('processBladeViewRenders', () => {
       expect(renders(['shared/helpers.php'])).toEqual([]);
     });
 
+    it('reads a run of separators in a rendered view name as the view finder does', () => {
+      // `view('.home')` loads home.blade.php: FileViewFinder turns the dot into
+      // a slash and the file system reads `views//home` as `views/home`.
+      expect(renders([], '.home')).toEqual(
+        [`${admin.controller} -> ${admin.view}`, `${shop.controller} -> ${shop.view}`].sort(),
+      );
+    });
+
     it("never resolves a view outside the caller's own app", () => {
       // Laravel's FileViewFinder for apps/shop looks only in apps/shop/resources/views.
       expect(renders([], 'only-root', ['resources/views/only-root.blade.php'])).toEqual([]);
