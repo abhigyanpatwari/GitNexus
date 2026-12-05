@@ -289,14 +289,24 @@ function populateSwiftExtensionOwners(
   for (const files of filesByTarget.values()) {
     stampSwiftExtensionOwnersInTarget(files);
   }
+  // An extension subscript overloads its type's own wherever the extension is
+  // written, including a target that only imports the type's target (#4461).
+  // Left ownerless it would let the type's body subscript answer an index the
+  // extension's subscript selects, so those are stamped across the workspace.
+  stampSwiftExtensionOwnersInTarget(parsedFiles, true);
 }
 
-function stampSwiftExtensionOwnersInTarget(parsedFiles: readonly ParsedFile[]): void {
+function stampSwiftExtensionOwnersInTarget(
+  parsedFiles: readonly ParsedFile[],
+  subscriptsOnly = false,
+): void {
   const ownersByName = classLikeDefsByQualifiedName(parsedFiles);
   for (const parsed of parsedFiles) {
     const byId = new Map(parsed.scopes.map((scope) => [scope.id, scope]));
     for (const scope of parsed.scopes) {
-      for (const def of extensionMembersOf(scope, byId)) stampExtensionOwner(def, ownersByName);
+      for (const def of extensionMembersOf(scope, byId, subscriptsOnly)) {
+        stampExtensionOwner(def, ownersByName);
+      }
     }
   }
 }
@@ -342,6 +352,7 @@ function stampExtensionOwner(
 function extensionMembersOf(
   scope: Scope,
   byId: ReadonlyMap<ScopeId, Scope>,
+  subscriptsOnly: boolean,
 ): readonly SymbolDefinition[] {
   if (scope.kind === 'Class') {
     if (!isExtensionClassScope(scope)) return [];
@@ -350,7 +361,7 @@ function extensionMembersOf(
         def.type === 'Method' && def.qualifiedName?.endsWith(`.${SWIFT_SUBSCRIPT_MEMBER}`) === true,
     );
   }
-  if (scope.kind !== 'Function') return [];
+  if (subscriptsOnly || scope.kind !== 'Function') return [];
   const parent = scope.parent === null ? undefined : byId.get(scope.parent);
   return parent?.kind === 'Class' && isExtensionClassScope(parent) ? scope.ownedDefs : [];
 }

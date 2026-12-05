@@ -531,6 +531,51 @@ func dExtendedSugar(l: [User]) {
       },
     ],
   },
+  {
+    name: 'extension subscript in another target',
+    files: {
+      'Package.swift': `// swift-tools-version:5.7
+import PackageDescription
+
+let package = Package(
+    name: "Shadow",
+    targets: [
+        .target(name: "Models"),
+        .target(name: "Coll", dependencies: ["Models"]),
+        .target(name: "App", dependencies: ["Models", "Coll"]),
+    ]
+)
+`,
+      'Sources/Models/Models.swift': `public class User { public func save() {} }
+public class Address { public func save() {} }
+`,
+      'Sources/Coll/Array.swift': `import Models
+
+public class Array<T> {
+    public subscript(i: Int8) -> User { User() }
+}
+`,
+      'Sources/App/App.swift': `import Models
+import Coll
+
+extension Array {
+    subscript(_ i: Int) -> Address { Address() }
+}
+
+func dExtension(l: Array<User>) {
+    l[0].save()
+}
+`,
+    },
+    rows: [
+      {
+        source: 'dExtension',
+        targets: [],
+        drops: ['Sources/App/App.swift:9'],
+        why: 'swiftc 6.4.3 picks the extension subscript for the literal 0 (Address.save); an extension in a dependent target must still count as an overload so the body subscript (User) does not answer',
+      },
+    ],
+  },
 ];
 
 function definitionOf(
