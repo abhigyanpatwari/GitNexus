@@ -3481,12 +3481,13 @@ describe('Rust type-qualified calls are not treated as module paths (#2730 revie
     result = await runPipelineFromRepo(path.join(FIXTURES, 'rust-2730-type-qualified'), () => {});
   }, 60000);
 
-  it('does not bind ClientBuilder::new() to the module-level new', () => {
+  it('binds ClientBuilder::new() to the associated fn, not the module-level new', () => {
     const edges = getRelationships(result, 'CALLS').filter(
       (c) => c.source === 'build' && c.target === 'new',
     );
-    const moduleLevel = edges.filter((c) => c.targetLabel === 'Function');
-    expect(moduleLevel).toEqual([]);
+    expect(edges.map((c) => c.rel.targetId)).toEqual([
+      'Function:src/client/mod.rs:ClientBuilder.new#0',
+    ]);
   });
 
   it('still resolves a genuine module qualifier', () => {
