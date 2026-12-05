@@ -134,6 +134,17 @@ interface ResolveCompoundReceiverOptions {
    *  means "not a container" — a step that gets it DECLINES, so a language must
    *  answer that route to get index folding at all. */
   readonly elementTypeOf?: (containerType: string, via: ElementAccessRoute) => string | undefined;
+  /** `ScopeResolver.indexedTypeName`: an index step first checks whether the
+   *  program declares the type a container spelling names (#4461). */
+  readonly indexedTypeName?: ScopeResolver['indexedTypeName'];
+  /** `ScopeResolver.subscriptMemberName`: where a program-declared type's
+   *  subscripts are recorded. */
+  readonly subscriptMemberName?: string;
+  /** Whether a type the workspace-wide unique-name lookup found for an index
+   *  step's container name is one the code at `fromScope` can see, by the
+   *  language's own visibility rule (`ScopeResolver.isGlobalNameFallbackPlausible`).
+   *  Absent ⇒ that lookup is not used, and only a scope binding counts. */
+  readonly indexedTypeVisible?: (fromScope: ScopeId, candidate: SymbolDefinition) => boolean;
   /** Walk up from the class scope to ancestor (Module) scopes when
    *  looking up a method's return-type typeBinding. Only enable for
    *  languages that hoist return-type bindings to Module scope (C#);
@@ -899,6 +910,153 @@ function typeOfMemberOnClass(
   return undefined;
 }
 
+/** What one index step yields: the element type as written, and the scope it
+ *  is looked up from. `fromSubscript` marks an element read off a declared
+ *  subscript, whose scope may be in another file, so the lookup position of
+ *  the indexed position no longer applies to it. */
+export interface IndexedElement {
+  readonly spelling: string;
+  readonly scope: ScopeId;
+  readonly fromSubscript?: true;
+}
+
+/**
+ * The element an index step reads off a position whose declared type is
+ * `declared` (#4461).
+ *
+ * The spelling alone is not evidence. `Array<User>` names `Array`, and a program
+ * may declare its own `Array` whose subscript returns something else entirely;
+ * reading `User` off the type argument then types the element as a class the
+ * program never produces, and the next member lands on the wrong owner. So when
+ * the language names the type a spelling applies (`indexedTypeName`), that name
+ * is looked up where the position was declared first:
+ *
+ * - it binds a type the program declares: the element is that type's subscript
+ *   return type, or nothing at all. The spelling is never consulted;
+ * - it binds nothing: the type is not the program's, and the spelling answers
+ *   as before, unless the name is qualified, which may name a module this
+ *   lookup could not follow, or the program does declare a type of that name
+ *   the file may see but the lookup could not pick one (two modules both
+ *   declare it). Either way the step declines.
+ *
+ * A type the file binds in scope counts as the program's. Otherwise the types
+ * declared under exactly that name are filtered by the language's visibility
+ * rule (`indexedTypeVisible`), which is how a language without per-name imports
+ * (a Swift `import Module`) reaches another module's types: one visible type is
+ * the program's, several decline, and none leaves the standard reading. A type
+ * in a module the file does not import does not shadow the standard one, and a
+ * nested `Outer.Array` is not an `Array`. Without that rule, any declaration of
+ * the name makes the step decline.
+ */
+export function elementOfIndexStep(
+  declared: string,
+  declaredAtScope: ScopeId,
+  position: TypeRef['lookupPosition'],
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  options: Pick<
+    ResolveCompoundReceiverOptions,
+    | 'elementTypeOf'
+    | 'indexedTypeName'
+    | 'subscriptMemberName'
+    | 'lookupOwnedMethods'
+    | 'indexedTypeVisible'
+  >,
+): IndexedElement | undefined {
+  const typeName = options.indexedTypeName?.(declared);
+  if (typeName !== undefined) {
+    const bound = findClassBindingInScope(declaredAtScope, typeName, scopes, undefined, {
+      purpose: 'type',
+      position,
+      uniqueQualifiedNameFallback: false,
+    });
+    if (bound !== undefined) {
+      return reachesNestedType(bound, declaredAtScope, scopes, index)
+        ? subscriptElement(bound, scopes, index, options)
+        : undefined;
+    }
+    if (typeName.includes('.')) return undefined;
+    // Types declared under exactly this name (a nested `Outer.Array` is not an
+    // `Array`) that the language lets this file see.
+    const visible = options.indexedTypeVisible;
+    const declaredTypes = [...scopes.qualifiedNames.get(typeName)]
+      .map((id) => scopes.defs.get(id))
+      .filter(
+        (candidate): candidate is SymbolDefinition =>
+          candidate !== undefined &&
+          isClassLike(candidate.type) &&
+          (visible === undefined || visible(declaredAtScope, candidate)),
+      );
+    const [only] = declaredTypes;
+    if (only !== undefined) {
+      return declaredTypes.length === 1 && visible !== undefined
+        ? subscriptElement(only, scopes, index, options)
+        : undefined;
+    }
+  }
+  const element = options.elementTypeOf?.(declared, { kind: 'index' });
+  return element === undefined ? undefined : { spelling: element, scope: declaredAtScope };
+}
+
+/**
+ * Whether a bare type name used at `fromScope` can mean `type`. A type nested
+ * in another (`Outer.Array`) is named `Array` only inside `Outer`; elsewhere a
+ * bare `Array` is some other type, even when a lookup that over-approximates
+ * visibility binds it.
+ */
+function reachesNestedType(
+  type: SymbolDefinition,
+  fromScope: ScopeId,
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+): boolean {
+  const ownerId = (type as { ownerId?: string }).ownerId;
+  if (ownerId === undefined) return true;
+  const ownerScope = index.classScopeByDefId.get(ownerId)?.id;
+  for (
+    let cur: ScopeId | null = fromScope;
+    cur !== null;
+    cur = scopes.scopeTree.getScope(cur)?.parent ?? null
+  ) {
+    if (cur === ownerScope) return true;
+  }
+  return false;
+}
+
+/**
+ * The element type of a program-declared type's subscript: the one return type
+ * every subscript the type declares or inherits agrees on, looked up from the
+ * nearest class that declares one. Undefined when no subscript is recorded on
+ * the type or its ancestors, when any two disagree (an overload, inherited or
+ * not, is chosen by the operand's type, which this does not know), or when a
+ * declaration has no recorded return type.
+ */
+function subscriptElement(
+  owner: SymbolDefinition,
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  options: Pick<ResolveCompoundReceiverOptions, 'subscriptMemberName' | 'lookupOwnedMethods'>,
+): IndexedElement | undefined {
+  const memberName = options.subscriptMemberName;
+  const lookup = options.lookupOwnedMethods;
+  if (memberName === undefined || lookup === undefined) return undefined;
+  const returnTypes = new Set<string | undefined>();
+  let declaringOwner: string | undefined;
+  for (const ownerId of new Set([owner.nodeId, ...scopes.methodDispatch.mroFor(owner.nodeId)])) {
+    for (const def of lookup(ownerId, memberName)) {
+      if (def.parameterCount !== undefined && def.parameterCount !== 1) continue;
+      returnTypes.add(def.returnType);
+      declaringOwner ??= ownerId;
+    }
+  }
+  const [spelling] = returnTypes;
+  if (declaringOwner === undefined || returnTypes.size !== 1 || spelling === undefined) {
+    return undefined;
+  }
+  const scope = index.classScopeByDefId.get(declaringOwner)?.id;
+  return scope === undefined ? undefined : { spelling, scope, fromSubscript: true };
+}
+
 /**
  * Type a receiver from its decoded structure instead of from its source text.
  *
@@ -1104,11 +1262,28 @@ function foldReceiverChainState(
       // container is answering "not a container", and the only sound move is to
       // decline — a language must therefore answer the `index` route to get
       // index folding at all.
+      //
+      // The spelling is read only after checking that the program does not
+      // declare the type it names; when it does, that type's own subscript
+      // answers instead (#4461, `elementOfIndexStep`).
       const declared = current.declaredType;
-      const element =
-        declared === undefined ? undefined : options.elementTypeOf?.(declared, { kind: 'index' });
-      if (element === undefined) return undefined;
-      const scopeForLookup = current.declaredAtScope ?? inScope;
+      const indexed =
+        declared === undefined
+          ? undefined
+          : elementOfIndexStep(
+              declared,
+              current.declaredAtScope ?? inScope,
+              current.lookupPosition,
+              scopes,
+              index,
+              options,
+            );
+      if (indexed === undefined) return undefined;
+      const element = indexed.spelling;
+      const scopeForLookup = indexed.scope;
+      // A subscript's element is written in its own declaration, which may sit
+      // in another file: the indexed position's lookup point does not apply.
+      const elementPosition = indexed.fromSubscript ? undefined : current.lookupPosition;
       // A dotted element (`Outer.Inner[]` → `Outer.Inner`) is a qualified
       // spelling written where the container was declared, so it takes the
       // provider's qualified route exactly as a declared type of that spelling
@@ -1120,14 +1295,14 @@ function foldReceiverChainState(
               rawName: element,
               declaredSpelling: element,
               declaredAtScope: scopeForLookup,
-              lookupPosition: current.lookupPosition,
+              lookupPosition: elementPosition,
               lookupPurpose: 'type',
               source: 'annotation',
             },
             scopes,
             options.qualifiedTypeLookupSpelling,
             {
-              position: current.lookupPosition,
+              position: elementPosition,
               purpose: 'type',
               onNameFallback: options.onNameFallback,
               qualifiedTypeSpellings: options.qualifiedTypeSpellings,
@@ -1144,7 +1319,7 @@ function foldReceiverChainState(
               options.stripTypePreservingDecoration,
               {
                 onNameFallback: options.onNameFallback,
-                position: current.lookupPosition,
+                position: elementPosition,
                 purpose: 'type',
               },
             )
@@ -1154,7 +1329,7 @@ function foldReceiverChainState(
         def: elementClass,
         declaredType: element,
         declaredAtScope: scopeForLookup,
-        lookupPosition: current.lookupPosition,
+        lookupPosition: elementPosition,
       };
       continue;
     }

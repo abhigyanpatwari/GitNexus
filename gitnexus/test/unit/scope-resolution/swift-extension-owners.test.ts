@@ -50,6 +50,48 @@ extension ScenarioSupport {
     expect(method?.ownerId).toBe(protocol?.nodeId);
   });
 
+  it('stamps an extension subscript onto the extended type, but no other def on the extension scope', () => {
+    // #4461: a subscript is not a function scope; its def sits on the
+    // extension's Class scope. It must reach the type so an index on the type
+    // sees every subscript overload, not only those in the type body.
+    const parsed = parseSwift(
+      `
+class Mixed {
+    subscript(s: String) -> Cell { Cell() }
+}
+extension Mixed {
+    subscript(i: Int) -> Address { Address() }
+    var computed: Int { 0 }
+    struct Inner {}
+}
+`,
+      'Mixed.swift',
+    );
+    const owner = parsed.localDefs.find((d) => d.qualifiedName === 'Mixed' && d.type === 'Class');
+    // The other defs on the extension's Class scope keep whatever owner they had.
+    const others = parsed.localDefs.filter(
+      (d) => d.qualifiedName !== 'Mixed' && d.qualifiedName !== 'Mixed.subscript',
+    );
+    expect(others.map((d) => d.qualifiedName)).toEqual(['computed', 'Inner']);
+    const ownersBefore = others.map((d) => d.ownerId);
+    stamp([parsed]);
+    const subscripts = parsed.localDefs.filter((d) => d.qualifiedName === 'Mixed.subscript');
+    expect(subscripts).toHaveLength(2);
+    expect(subscripts.map((d) => d.ownerId)).toEqual([owner?.nodeId, owner?.nodeId]);
+    expect(others.map((d) => d.ownerId)).toEqual(ownersBefore);
+  });
+
+  it('leaves an extension subscript ownerless when the extended type is not declared', () => {
+    const parsed = parseSwift(
+      'extension Array {\n    subscript(i: Int) -> Int { 0 }\n}\n',
+      'Ext.swift',
+    );
+    stamp([parsed]);
+    const subscript = parsed.localDefs.find((d) => d.qualifiedName === 'Array.subscript');
+    expect(subscript).toBeDefined();
+    expect(subscript?.ownerId).toBeUndefined();
+  });
+
   it('does not stamp a nested local onto the enclosing type', () => {
     const parsed = parseSwift(
       `

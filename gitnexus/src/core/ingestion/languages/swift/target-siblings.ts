@@ -24,6 +24,7 @@
 import type { BindingRef, ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import { isClassLike } from '../../scope-resolution/scope/walkers.js';
+import { SWIFT_TYPE_IDENT } from './identifiers.js';
 import { groupSwiftFilesByModule } from './target-grouping.js';
 
 /** Namespace-channel key of a Swift module. */
@@ -245,7 +246,6 @@ function firstBoundDefinition(scope: Scope): SymbolDefinition | undefined {
  * Owner segments use Unicode identifier characters so `Café.Container`
  * is not truncated to `Caf`.
  */
-const SWIFT_TYPE_IDENT = String.raw`[\p{ID_Start}_][\p{ID_Continue}]*`;
 const EXTENSION_OWNER = new RegExp(
   String.raw`\bextension\s+(${SWIFT_TYPE_IDENT}(?:\s*\.\s*${SWIFT_TYPE_IDENT})*)`,
   'u',

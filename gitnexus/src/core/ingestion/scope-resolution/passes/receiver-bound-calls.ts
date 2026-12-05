@@ -107,11 +107,13 @@ import { constructionSiteReason } from './free-call-fallback.js';
 import { bindQualifiedCalleeResolver } from './imported-return-types.js';
 import type { CalleeIdSink } from '../graph-bridge/callee-id-sink.js';
 import {
+  elementOfIndexStep,
   foldReceiverChainPosition,
   classOfQualifiedTypeSpelling,
   resolveCompoundReceiverClass,
   resolveCompoundReceiverTyped,
   type FoldedReceiverPosition,
+  type IndexedElement,
 } from '../passes/compound-receiver.js';
 import {
   erasedTypeApplication,
@@ -201,20 +203,30 @@ function lastTopLevelDot(text: string): number {
 }
 
 /** The type a selected producer's result has after the receiver chain's
- *  trailing index steps (`make()[0][1]`): one `elementTypeOf` peel per step.
- *  Undefined when a step has no element route. A chain without trailing index
- *  steps returns `returned` unchanged. */
+ *  trailing index steps (`make()[0][1]`): one {@link elementOfIndexStep} per
+ *  step, each read where the previous type was declared. Undefined when a step
+ *  has no element. A chain without trailing index steps returns `returned`
+ *  unchanged, at the scope it was declared in. */
 function elementAfterTrailingIndexSteps(
   returned: string,
+  returnedAt: TypeRef,
   receiverChain: ReferenceSite['receiverChain'],
-  elementTypeOf: ScopeResolver['elementTypeOf'],
-): string | undefined {
+  scopes: ScopeResolutionIndexes,
+  index: WorkspaceResolutionIndex,
+  options: Parameters<typeof elementOfIndexStep>[5],
+): IndexedElement | undefined {
   const steps = decodeReceiverChain(receiverChain)?.steps ?? [];
-  let type: string | undefined = returned;
+  let type: IndexedElement | undefined = { spelling: returned, scope: returnedAt.declaredAtScope };
+  let fromSubscript = false;
   for (let i = steps.length - 1; i >= 0 && steps[i]!.kind === 'index'; i--) {
-    type = type === undefined ? undefined : elementTypeOf?.(type, { kind: 'index' });
+    if (type === undefined) break;
+    // After a subscript, the element type is read in the declaring type's
+    // scope, where the producer's lookup position no longer applies.
+    const position = fromSubscript ? undefined : returnedAt.lookupPosition;
+    type = elementOfIndexStep(type.spelling, type.scope, position, scopes, index, options);
+    fromSubscript ||= type?.fromSubscript === true;
   }
-  return type;
+  return type === undefined || !fromSubscript ? type : { ...type, fromSubscript: true };
 }
 
 type ReceiverBoundProviderSubset = Pick<
@@ -224,6 +236,9 @@ type ReceiverBoundProviderSubset = Pick<
   | 'fieldFallbackOnMethodLookup'
   | 'collapseMemberCallsByCallerTarget'
   | 'elementTypeOf'
+  | 'indexedTypeName'
+  | 'subscriptMemberName'
+  | 'isGlobalNameFallbackPlausible'
   | 'hoistTypeBindingsToModule'
   | 'reportedUnboundReceiverNames'
   | 'hoistedTypeBindingsRequireOwner'
@@ -774,6 +789,9 @@ interface ReceiverBoundOptions {
   readonly externalReceiverNames?: ReadonlySet<string>;
   /** `LanguageProvider.isExternalModuleSpecifier`. Same contract again. */
   readonly isExternalModuleSpecifier?: (specifier: string) => boolean;
+  /** The provider's opaque workspace config, for its visibility rule when an
+   *  index step checks whether the program declares a container's type (#4461). */
+  readonly resolutionConfig?: unknown;
   /** The generic arguments each heritage clause instantiated its base with,
    *  from the passes that emitted those heritage edges — the inheritance
    *  pre-pass, and the language resolvers that emit their own (Rust `impl T
@@ -1122,6 +1140,33 @@ function emitReceiverBoundCallsInPass(
     simpleTypeOwners?.set(ref, owner ?? null);
     return owner;
   };
+  // An index step takes a workspace-wide unique-name match for a container's
+  // type as the program's own type only when the language's visibility rule
+  // says the indexing file can see it (#4461): a Swift `import Module` binds no
+  // names, so another module's `Array` is reached only through that lookup.
+  const isGlobalNameFallbackPlausible = provider.isGlobalNameFallbackPlausible;
+  const parsedFileByPath =
+    provider.indexedTypeName === undefined || isGlobalNameFallbackPlausible === undefined
+      ? undefined
+      : new Map(parsedFiles.map((file) => [file.filePath, file]));
+  const indexedTypeVisible =
+    parsedFileByPath === undefined || isGlobalNameFallbackPlausible === undefined
+      ? undefined
+      : (fromScope: ScopeId, candidate: SymbolDefinition): boolean => {
+          const callerParsed = parsedFileByPath.get(
+            scopes.scopeTree.getScope(fromScope)?.filePath ?? '',
+          );
+          if (callerParsed === undefined) return false;
+          const name = candidate.qualifiedName ?? '';
+          return isGlobalNameFallbackPlausible({
+            scopes,
+            callerParsed,
+            candidate,
+            resolutionConfig: options.resolutionConfig,
+            parsedFileOf: (filePath) => parsedFileByPath.get(filePath),
+            site: { name: name.slice(name.lastIndexOf('.') + 1), inScope: fromScope },
+          });
+        };
   const compoundOpts = {
     fieldFallback,
     declaredReceiverOwners: stableTypeBindings
@@ -1133,6 +1178,9 @@ function emitReceiverBoundCallsInPass(
     namespaceSkipsEnclosingClasses: provider.namespaceSkipsEnclosingClasses,
     hoistTypeBindingsToModule,
     hoistedTypeBindingsRequireOwner: provider.hoistedTypeBindingsRequireOwner === true,
+    indexedTypeName: provider.indexedTypeName,
+    subscriptMemberName: provider.subscriptMemberName,
+    indexedTypeVisible,
     lookupOwnedMethods: (ownerId: string, memberName: string) =>
       model.methods.lookupAllByOwner(ownerId, memberName),
     stripReceiverCastExpressions: provider.stripReceiverCastExpressions === true,
@@ -2211,17 +2259,24 @@ function emitReceiverBoundCallsInPass(
         const returned =
           selected == null ? undefined : index.declaredReturnTypeByCallableId.get(selected.nodeId);
         // Index steps after the producer (`make()[0].m()`) read an element of
-        // its result: one `elementTypeOf` peel per step, or no type at all.
+        // its result: one `elementOfIndexStep` per step, or no type at all.
         const declaredReturn =
           returned === undefined ? undefined : (returned.declaredSpelling ?? returned.rawName);
-        const producedSpelling =
-          declaredReturn === undefined
+        const produced =
+          declaredReturn === undefined || returned === undefined
             ? undefined
             : elementAfterTrailingIndexSteps(
                 declaredReturn,
+                returned,
                 site.receiverChain,
-                provider.elementTypeOf,
+                scopes,
+                index,
+                compoundOpts,
               );
+        const producedSpelling = produced?.spelling;
+        // An element read off a declared subscript is written in that
+        // declaration, so the producer's lookup point no longer applies.
+        const producedPosition = produced?.fromSubscript ? undefined : returned?.lookupPosition;
         // A peeled dotted element (`Outer.Inner[]` → `Outer.Inner`) is a
         // qualified spelling written where the return type was declared, so it
         // takes the provider's qualified route from that declaration, exactly as
@@ -2239,15 +2294,15 @@ function emitReceiverBoundCallsInPass(
                 {
                   rawName: producedSpelling,
                   declaredSpelling: producedSpelling,
-                  declaredAtScope: returned.declaredAtScope,
-                  lookupPosition: returned.lookupPosition,
+                  declaredAtScope: produced?.scope ?? returned.declaredAtScope,
+                  lookupPosition: producedPosition,
                   lookupPurpose: 'type',
                   source: 'annotation',
                 },
                 scopes,
                 provider.qualifiedTypeLookupSpelling,
                 {
-                  position: returned.lookupPosition,
+                  position: producedPosition,
                   purpose: 'type',
                   onNameFallback,
                   qualifiedTypeSpellings: provider.resolveQualifiedTypeSpellings === true,
@@ -2259,13 +2314,13 @@ function emitReceiverBoundCallsInPass(
             ? undefined
             : qualifiedElement === undefined
               ? resolveClassBindingForName(
-                  returned.declaredAtScope,
+                  produced?.scope ?? returned.declaredAtScope,
                   producedSpelling,
                   scopes,
                   provider.stripTypePreservingDecoration,
                   {
                     purpose: 'type',
-                    position: returned.lookupPosition,
+                    position: producedPosition,
                     qualifiedTypeSpellings: provider.resolveQualifiedTypeSpellings === true,
                   },
                 )
