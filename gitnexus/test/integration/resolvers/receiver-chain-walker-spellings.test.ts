@@ -403,6 +403,85 @@ func localArrayMethod() {
     users.append(User())
 }
 
+func arrayParameterAppend(_ l: inout [User]) {
+    l.append(User())
+}
+
+func inoutIndexElement(_ l: inout [User]) {
+    l[0].save()
+}
+
+func shArr(_ l: [User]) {
+    let l = User()
+    l.save()
+}
+
+func shFor(_ l: [User]) {
+    for l in l {
+        l.save()
+    }
+}
+
+func shForAddr(_ l: [Address]) {
+    for l in l {
+        l.save()
+    }
+}
+
+func shadow(_ l: [User]) {
+    let l = User()
+    l.append(User())
+}
+
+enum PatternError: Error { case wrapped(User) }
+
+func swSome(_ l: [User], _ o: User?) {
+    switch o {
+    case .some(let l): l.save()
+    case .none: break
+    }
+}
+
+func swCast(_ l: [User], _ a: Any) {
+    switch a {
+    case let l as User: l.save()
+    default: break
+    }
+}
+
+func swSomeAddr(_ l: [Address], _ o: Address?) {
+    switch o {
+    case .some(let l): l.save()
+    case .none: break
+    }
+}
+
+func ifCaseSome(_ l: [User], _ o: User?) {
+    if case .some(let l) = o { l.save() }
+}
+
+func tupLet(_ l: [User], _ t: (User, Int)) {
+    let (l, _) = t
+    l.save()
+}
+
+func tupFor(_ l: [User], _ ts: [(User, Int)]) {
+    for (l, _) in ts { l.save() }
+}
+
+func catchLet(_ l: [User]) {
+    do { throw PatternError.wrapped(User()) } catch PatternError.wrapped(let l) { l.save() } catch {}
+}
+
+func closureParam(_ l: [User], _ xs: [User]) {
+    xs.forEach { l in l.save() }
+}
+
+func closureTyped(_ l: [User]) {
+    let f = { (l: User) in l.save() }
+    f(User())
+}
+
 func genericDecoyIndexElement(addresses: Array<Address>) {
     addresses[0].save()
 }
@@ -413,6 +492,19 @@ func optionalGenericIndexElement(repos: Array<User>?) {
 
 func genericDictionaryValue(byId: Dictionary<Int, User>) {
     byId[0]?.save()
+}
+
+func genericParameterAppend(_ l: inout Array<User>) {
+    l.append(User())
+}
+
+func inoutGenericIndexElement(_ l: inout Array<User>) {
+    l[0].save()
+}
+
+func guardLetGenericIndex(_ repos: Array<User>?) {
+    guard let repos = repos else { return }
+    repos[0].save()
 }
 `,
     },
@@ -593,6 +685,115 @@ func genericDictionaryValue(byId: Dictionary<Int, User>) {
         drops: [],
       },
       {
+        // #4457: an un-subscripted member call on an array parameter binds to
+        // `Array.append`, never the element's `User.append`.
+        language: 'swift',
+        source: 'arrayParameterAppend',
+        member: 'append',
+        targets: [],
+        drops: [],
+      },
+      {
+        // Subscripting `inout [User]` still reads `User` via `elementTypeOf`.
+        language: 'swift',
+        source: 'inoutIndexElement',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        // Shadowing local / for-loop rebinds keep element resolution (#4483).
+        language: 'swift',
+        source: 'shArr',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'shFor',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'shForAddr',
+        member: 'save',
+        targets: ['Function:models.swift:Address.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'shadow',
+        member: 'append',
+        targets: ['Function:models.swift:User.append#1'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'swSome',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'swCast',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'swSomeAddr',
+        member: 'save',
+        targets: ['Function:models.swift:Address.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'ifCaseSome',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'tupLet',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'tupFor',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'catchLet',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'closureParam',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'closureTyped',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
         // The element of `Array<Address>` is `Address`, not any `save`.
         language: 'swift',
         source: 'genericDecoyIndexElement',
@@ -614,7 +815,32 @@ func genericDictionaryValue(byId: Dictionary<Int, User>) {
         source: 'genericDictionaryValue',
         member: 'save',
         targets: [],
-        drops: ['main.swift:103'],
+        drops: ['main.swift:182'],
+      },
+      {
+        // #4457 and SWIFT-04 together: the written `Array<User>` is neither the
+        // element for a member call nor lost for an index.
+        language: 'swift',
+        source: 'genericParameterAppend',
+        member: 'append',
+        targets: [],
+        drops: ['main.swift:186'],
+      },
+      {
+        language: 'swift',
+        source: 'inoutGenericIndexElement',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        // `guard let repos = repos` rebinds the name; the written spelling
+        // survives, as it does for `[User]` (#4483 displacement is separate).
+        language: 'swift',
+        source: 'guardLetGenericIndex',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
       },
     ],
   },

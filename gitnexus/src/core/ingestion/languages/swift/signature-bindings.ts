@@ -30,6 +30,64 @@ const NAMED_FUNCTION_NODE_TYPES = new Set([
   'protocol_function_declaration',
 ]);
 
+// Nested declarations open their own scope, so their bindings never shadow the
+// enclosing function's parameters. Closures are NOT a boundary: an untyped closure
+// parameter (`{ l in ... }`) has no binding of its own, so a call on it falls back to
+// the enclosing parameter of the same name.
+const SHADOW_BOUNDARY_NODE_TYPES = new Set([
+  'function_declaration',
+  'protocol_function_declaration',
+  'init_declaration',
+  'deinit_declaration',
+  'class_declaration',
+  'protocol_declaration',
+]);
+
+function pushNamedChildren(node: SyntaxNode, stack: SyntaxNode[]): void {
+  for (let i = 0; i < node.namedChildCount; i++) {
+    const child = node.namedChild(i);
+    if (child !== null) stack.push(child);
+  }
+}
+
+/**
+ * Names `node` can bind for later references: `let`/`var`, `for`, `if`/`guard`/`while`
+ * `let`, `switch`/`catch`/`if case` patterns (`bound_identifier`), tuple patterns
+ * (bare identifiers inside a `pattern`), and closure parameters and capture lists.
+ * Over-collecting is safe: a name treated as shadowed keeps the unwrapped element
+ * binding it had before #4457.
+ */
+function recordShadowedNames(node: SyntaxNode, names: Set<string>): void {
+  for (const bound of node.childrenForFieldName('bound_identifier')) names.add(bound.text);
+  if (node.type === 'pattern') {
+    for (let i = 0; i < node.namedChildCount; i++) {
+      const child = node.namedChild(i);
+      if (child?.type === 'simple_identifier') names.add(child.text);
+    }
+  } else if (node.type === 'lambda_parameter' || node.type === 'capture_list_item') {
+    const name = node.childForFieldName('name');
+    if (name !== null) names.add(name.text);
+  }
+}
+
+/**
+ * Collect names bound inside `bodyNode` (skipping nested functions and types). Used to
+ * keep `#4457` array-sugar preservation off parameters that are shadowed by an
+ * un-displaced local, loop, pattern or closure variable (#4483).
+ */
+function collectBodyLocalNames(bodyNode: SyntaxNode): Set<string> {
+  const names = new Set<string>();
+  const stack: SyntaxNode[] = [];
+  pushNamedChildren(bodyNode, stack);
+  let node: SyntaxNode | undefined;
+  while ((node = stack.pop()) !== undefined) {
+    if (SHADOW_BOUNDARY_NODE_TYPES.has(node.type)) continue;
+    recordShadowedNames(node, names);
+    pushNamedChildren(node, stack);
+  }
+  return names;
+}
+
 export function synthesizeSwiftSignatureBindings(fnNode: SyntaxNode): CaptureMatch[] {
   const returnBinding = synthesizeReturnBinding(fnNode);
   return returnBinding === undefined
@@ -42,13 +100,22 @@ function synthesizeParameterBindings(fnNode: SyntaxNode): CaptureMatch[] {
   // Bodyless protocol requirements have no Function scope to bind locals into.
   const bodyNode = fnNode.childForFieldName('body');
   if (bodyNode === null) return [];
+  const params = swiftMethodConfig.extractParameters?.(fnNode) ?? [];
+  if (params.length === 0) return [];
   const out: CaptureMatch[] = [];
-  for (const p of swiftMethodConfig.extractParameters?.(fnNode) ?? []) {
+  // Names rebound in the body keep the unwrapped element binding (`@type-binding.shadowed`).
+  const shadowedNames = collectBodyLocalNames(bodyNode);
+  for (const p of params) {
     if (p.type === null || p.name === '') continue;
     // `p.type` keeps only `Array` of `Array<User>`; the written spelling is
     // what the index step reads for the element.
-    const written = p.rawType && p.rawType !== p.type ? p.rawType : undefined;
-    out.push(buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, p.type, written));
+    const declaredSpelling = p.rawType && p.rawType !== p.type ? p.rawType : undefined;
+    out.push(
+      buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, p.type, {
+        declaredSpelling,
+        shadowed: shadowedNames.has(p.name),
+      }),
+    );
   }
   return out;
 }
@@ -68,12 +135,15 @@ function buildBindingMatch(
   sourceTag: '@type-binding.parameter' | '@type-binding.return',
   name: string,
   typeText: string,
-  declaredSpelling?: string,
+  { declaredSpelling, shadowed = false }: { declaredSpelling?: string; shadowed?: boolean } = {},
 ): CaptureMatch {
   const m: Record<string, Capture> = {
     [sourceTag]: nodeToCapture(sourceTag, anchorNode),
     '@type-binding.name': syntheticCapture('@type-binding.name', anchorNode, name),
     '@type-binding.type': syntheticCapture('@type-binding.type', anchorNode, typeText),
+    ...(shadowed
+      ? { '@type-binding.shadowed': syntheticCapture('@type-binding.shadowed', anchorNode, name) }
+      : {}),
   };
   if (declaredSpelling !== undefined)
     m['@type-binding.declared-spelling'] = syntheticCapture(
