@@ -15,7 +15,6 @@ export const productionPaths = [
 ];
 
 const registries = new Set([
-  'gitnexus/src/core/group/extractors/dubbo-patterns/index.ts',
   'gitnexus-shared/src/languages.ts',
   'gitnexus-shared/src/language-detection.ts',
   'gitnexus-shared/src/scope-resolution/language-classification.ts',
@@ -59,7 +58,7 @@ export function isSharedProductionFile(
   // These directories are per-framework implementations and protocol pattern registries.
   if (/^gitnexus\/src\/core\/ingestion\/(?:frameworks\/spring|cobol)\//.test(file)) return false;
   if (
-    /^gitnexus\/src\/core\/group\/extractors\/(?:grpc|http|topic|thrift)-patterns\/(?:index|node|jvm)\.ts$/.test(
+    /^gitnexus\/src\/core\/group\/extractors\/(?:dubbo|grpc|http|topic|thrift)-patterns\/(?:index|node|jvm)\.ts$/.test(
       file,
     )
   )
