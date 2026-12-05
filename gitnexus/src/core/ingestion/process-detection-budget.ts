@@ -69,6 +69,8 @@ export type ProcessDetectionStamp = {
    * rows. Success writes omit this flag.
    */
   uncertified?: true;
+  /** Counters and effective ceilings certified with one successful Process graph. */
+  coverage?: ProcessDetectionCoverage;
 };
 
 export type ResolvedProcessDetectionBudget = {
@@ -96,6 +98,83 @@ export type ProcessDetectionEffectiveLimits = {
    * still append every trace `traceFromEntryPoint` returns.
    */
   maxProcessTraces: number;
+};
+
+export type ProcessDetectionCoverage = {
+  version: 1;
+  /** Matches RepoMeta.processGraphGeneration and, when present, graphGeneration.id. */
+  generation: string;
+  truncation: ProcessTruncationStats;
+  effectiveLimits: ProcessDetectionEffectiveLimits;
+};
+
+export type ProcessDetectionCoverageStatus =
+  | {
+      status: 'complete' | 'incomplete';
+      generation: string;
+      truncation: ProcessTruncationStats;
+      effectiveLimits: ProcessDetectionEffectiveLimits;
+    }
+  | {
+      status: 'unknown';
+      reason:
+        | 'analysis-in-progress'
+        | 'uncertified'
+        | 'missing'
+        | 'invalid'
+        | 'generation-mismatch';
+    };
+
+export type ProcessDetectionCoverageSource = {
+  processDetection?: ProcessDetectionStamp;
+  processGraphGeneration?: { version: number; id: string };
+  graphGeneration?: { id: string };
+  analysisInProgress?: boolean;
+};
+
+const PROCESS_TRUNCATION_COUNTERS = [
+  'entryPointCandidatesDropped',
+  'entryPointsUnexplored',
+  'walksCutByBudget',
+  'tracesDepthCapped',
+  'calleesDropped',
+  'processesDropped',
+] as const;
+
+const isSafeNonnegativeInteger = (value: unknown): value is number =>
+  Number.isSafeInteger(value) && Number(value) >= 0;
+
+const isSafePositiveInteger = (value: unknown): value is number =>
+  Number.isSafeInteger(value) && Number(value) > 0;
+
+const isProcessDetectionCoverage = (value: unknown): value is ProcessDetectionCoverage => {
+  if (!value || typeof value !== 'object') return false;
+  const coverage = value as Partial<ProcessDetectionCoverage>;
+  if (
+    coverage.version !== 1 ||
+    typeof coverage.generation !== 'string' ||
+    !/^[a-f0-9]{32}$/.test(coverage.generation)
+  )
+    return false;
+
+  const truncation = coverage.truncation;
+  if (!truncation || typeof truncation !== 'object' || typeof truncation.truncated !== 'boolean')
+    return false;
+  if (!PROCESS_TRUNCATION_COUNTERS.every((key) => isSafeNonnegativeInteger(truncation[key])))
+    return false;
+  const hasTruncation = PROCESS_TRUNCATION_COUNTERS.some((key) => truncation[key] > 0);
+  if (truncation.truncated !== hasTruncation) return false;
+
+  const limits = coverage.effectiveLimits;
+  return Boolean(
+    limits &&
+    isSafePositiveInteger(limits.maxProcesses) &&
+    limits.maxProcesses <= Math.floor(Number.MAX_SAFE_INTEGER / 2) &&
+    isSafePositiveInteger(limits.maxProcessBranching) &&
+    isSafePositiveInteger(limits.maxProcessTraceDepth) &&
+    isSafePositiveInteger(limits.maxEntryPointCandidates) &&
+    limits.maxProcessTraces === limits.maxProcesses * 2,
+  );
 };
 
 export type InvalidBudgetHandler = (knob: string, raw: string) => void;
@@ -262,6 +341,44 @@ export const processDetectionEffectiveLimits = (
   maxEntryPointCandidates: resolved.maxEntryPointCandidates,
   maxProcessTraces: maxProcesses * 2,
 });
+
+/** Missing, malformed, dirty, or generation-mismatched metadata is never clean. */
+export const processDetectionCoverageStatus = (
+  source: ProcessDetectionCoverageSource,
+): ProcessDetectionCoverageStatus => {
+  if (source.analysisInProgress) return { status: 'unknown', reason: 'analysis-in-progress' };
+  if (source.processDetection?.uncertified === true)
+    return { status: 'unknown', reason: 'uncertified' };
+  const coverage = source.processDetection?.coverage;
+  if (coverage === undefined) return { status: 'unknown', reason: 'missing' };
+  if (!isProcessDetectionCoverage(coverage)) return { status: 'unknown', reason: 'invalid' };
+
+  const processGeneration = source.processGraphGeneration;
+  if (
+    processGeneration?.version !== 1 ||
+    processGeneration.id !== coverage.generation ||
+    (source.graphGeneration !== undefined && source.graphGeneration.id !== coverage.generation)
+  )
+    return { status: 'unknown', reason: 'generation-mismatch' };
+  const stamp = source.processDetection;
+  const limits = coverage.effectiveLimits;
+  if (
+    !stamp ||
+    !isCompleteStamp(stamp) ||
+    (stamp.maxProcesses !== null && stamp.maxProcesses !== limits.maxProcesses) ||
+    stamp.maxProcessBranching !== limits.maxProcessBranching ||
+    stamp.maxProcessTraceDepth !== limits.maxProcessTraceDepth ||
+    stamp.maxEntryPointCandidates !== limits.maxEntryPointCandidates
+  )
+    return { status: 'unknown', reason: 'invalid' };
+
+  return {
+    status: coverage.truncation.truncated ? 'incomplete' : 'complete',
+    generation: coverage.generation,
+    truncation: coverage.truncation,
+    effectiveLimits: coverage.effectiveLimits,
+  };
+};
 
 export const formatWholeFlowsMissingRemedies = (
   truncation: Pick<

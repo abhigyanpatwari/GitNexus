@@ -117,6 +117,13 @@ function buildPipelineResult(opts: {
     ? {
         processes: opts.processes,
         steps: [],
+        effectiveLimits: {
+          maxProcesses: 20,
+          maxProcessBranching: 4,
+          maxProcessTraceDepth: 10,
+          maxEntryPointCandidates: 200,
+          maxProcessTraces: 40,
+        },
         stats: {
           totalProcesses: opts.processes.length,
           crossCommunityCount: opts.processes.filter((p) => p.processType === 'cross_community')

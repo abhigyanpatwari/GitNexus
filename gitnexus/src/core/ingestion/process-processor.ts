@@ -113,6 +113,13 @@ export interface ProcessTruncationStats {
 export interface ProcessDetectionResult {
   processes: ProcessNode[];
   steps: ProcessStep[];
+  effectiveLimits: {
+    maxProcesses: number;
+    maxProcessBranching: number;
+    maxProcessTraceDepth: number;
+    maxEntryPointCandidates: number;
+    maxProcessTraces: number;
+  };
   stats: {
     totalProcesses: number;
     crossCommunityCount: number;
@@ -424,6 +431,13 @@ export const processProcesses = async (
   return {
     processes,
     steps,
+    effectiveLimits: {
+      maxProcesses: cfg.maxProcesses,
+      maxProcessBranching: cfg.maxBranching,
+      maxProcessTraceDepth: cfg.maxTraceDepth,
+      maxEntryPointCandidates: cfg.maxEntryPointCandidates,
+      maxProcessTraces: cfg.maxProcesses * 2,
+    },
     stats: {
       totalProcesses: processes.length,
       crossCommunityCount,

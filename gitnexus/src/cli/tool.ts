@@ -97,7 +97,7 @@ function output<T>(data: T, render?: (data: T) => string): void {
   // Every tool command routes its result through here, so this is the one place
   // that keeps scripted callers honest — `gitnexus impact … && <edit>` and
   // `gitnexus detect-changes && git commit` must not proceed on a result that
-  // did not complete. Two shapes say so, and both exit non-zero:
+  // Error, partial analysis, and incomplete/unknown process coverage are non-clean results.
   //
   //   • `error` — a backend failure, returned as a payload rather than thrown
   //     (#2469).
@@ -109,18 +109,23 @@ function output<T>(data: T, render?: (data: T) => string): void {
   //     caller set and an under-ranked risk, on the tool AGENTS.md makes a MUST
   //     gate before every edit.
   //
-  // One code for both, because `&&` cannot tell two apart and a "softer" code
-  // for `partial` would invite exempting it again.
-  //
+  // `partial` and process_coverage are non-clean signals; truncated remains listing-only.
+  // Keep coverage separate so neither existing flag changes meaning.
   // NOT here: `truncated`, where only the LISTING is capped while the counts and
   // risk are computed over the full set — the verdict is sound, so failing on it
   // would fire on every large-but-healthy diff. Nor `partialProbe`, a narrower
   // per-candidate flag on ambiguous impact targets.
   if (data && typeof data === 'object') {
-    const payload = data as { error?: unknown; partial?: unknown };
+    const payload = data as {
+      error?: unknown;
+      partial?: unknown;
+      process_coverage?: { status?: unknown };
+    };
     const failed =
       (typeof payload.error === 'string' && payload.error.trim().length > 0) ||
-      payload.partial === true;
+      payload.partial === true ||
+      payload.process_coverage?.status === 'incomplete' ||
+      payload.process_coverage?.status === 'unknown';
     if (failed) process.exitCode = 1;
   }
 }
@@ -429,6 +434,10 @@ export async function detectChangesCommand(options?: {
     repo: options?.repo,
     branch: options?.branch,
   });
+  const coverageStatus = result.process_coverage?.status;
+  if (!['complete', 'incomplete', 'unknown'].includes(coverageStatus)) {
+    result.process_coverage = { status: 'unknown', reason: 'missing' };
+  }
   if (limit !== undefined) {
     if (Array.isArray(result.changed_symbols))
       result.changed_symbols = result.changed_symbols.slice(0, limit);

@@ -137,6 +137,11 @@ export const zhCN = {
     '列表已截断：一个或多个结果列表未完整显示。计数涵盖全部已观测结果。',
   'tool.detectChanges.truncatedDegraded':
     '列表已截断：一个或多个结果列表未完整显示。本次运行不完整，因此计数为下限。',
+  'tool.detectChanges.processCoverageComplete': '流程覆盖：完整（记录的流程检测截断计数均为零）。',
+  'tool.detectChanges.processCoverageIncomplete':
+    '流程覆盖不完整：流程检测触发了一个或多个限制；请检查 process_coverage.truncation 和 effective_limits。',
+  'tool.detectChanges.processCoverageUnknown':
+    '流程覆盖未知：没有与当前图世代匹配的成功流程检测收据；请重建索引后再将检查视为干净。',
   'tool.detectChanges.changesSummary': '变更：{{files}} 个文件，{{symbols}} 个符号',
   'tool.detectChanges.affectedProcesses': '受影响流程：{{count}}',
   'tool.detectChanges.riskLevel': '风险等级：{{risk}}',

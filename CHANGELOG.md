@@ -4,6 +4,10 @@ All notable changes to GitNexus will be documented in this file.
 
 ## [Unreleased]
 
+### Fixed
+
+- **Process-detection coverage receipts** — persist truncation counters and effective limits against the certified graph generation; `detect_changes` reports complete/incomplete/unknown coverage independently of listing truncation and fails the CLI gate on unknown or incomplete coverage.
+
 ## [1.5.3] - 2026-04-01
 
 ### Added

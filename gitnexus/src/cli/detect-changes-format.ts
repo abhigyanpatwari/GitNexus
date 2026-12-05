@@ -33,6 +33,7 @@ type DetectChangesResult = {
   error?: unknown;
   partial?: boolean;
   truncated?: boolean;
+  process_coverage?: { status?: 'complete' | 'incomplete' | 'unknown' };
   summary?: DetectChangesSummary;
   changed_symbols?: ChangedSymbol[];
   affected_processes?: AffectedProcess[];
@@ -53,6 +54,12 @@ export function formatDetectChangesResult(result: unknown): string {
   // LISTING (never the counts), so a short list is not proof of a short diff.
   // Both lead the output — a caveat printed after the summary is read too late.
   const notes: string[] = [];
+  if (payload.process_coverage?.status === 'complete')
+    notes.push(t('tool.detectChanges.processCoverageComplete'));
+  else if (payload.process_coverage?.status === 'incomplete')
+    notes.push(t('tool.detectChanges.processCoverageIncomplete'));
+  else if (payload.process_coverage?.status === 'unknown')
+    notes.push(t('tool.detectChanges.processCoverageUnknown'));
   if (payload.partial)
     notes.push(
       t(

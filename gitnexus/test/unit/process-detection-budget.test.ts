@@ -7,6 +7,7 @@ import {
   parsePositiveIntegerOverride,
   parseProcessDetectionBudgetStrings,
   processDetectionBudgetMismatch,
+  processDetectionCoverageStatus,
   processDetectionEffectiveLimits,
   resolveProcessDetectionBudget,
   toProcessDetectionStamp,
@@ -169,6 +170,116 @@ describe('processDetectionBudgetMismatch (KTD4)', () => {
     expect(recorded.maxProcesses).toBe(null);
     expect(processDetectionBudgetMismatch(recorded, defaults)).toBe(true);
     expect(processDetectionBudgetMismatch(toProcessDetectionStamp(defaults), defaults)).toBe(false);
+  });
+});
+
+describe('processDetectionCoverageStatus', () => {
+  const generation = 'a'.repeat(32);
+  const truncation = {
+    truncated: false,
+    entryPointCandidatesDropped: 0,
+    entryPointsUnexplored: 0,
+    walksCutByBudget: 0,
+    tracesDepthCapped: 0,
+    calleesDropped: 0,
+    processesDropped: 0,
+  };
+  const effectiveLimits = {
+    maxProcesses: 20,
+    maxProcessBranching: 4,
+    maxProcessTraceDepth: 10,
+    maxEntryPointCandidates: 200,
+    maxProcessTraces: 40,
+  };
+  const certified = {
+    processDetection: {
+      maxProcesses: null,
+      maxProcessBranching: 4,
+      maxProcessTraceDepth: 10,
+      maxEntryPointCandidates: 200,
+      coverage: { version: 1 as const, generation, truncation, effectiveLimits },
+    },
+    processGraphGeneration: { version: 1, id: generation },
+    graphGeneration: { id: generation },
+  };
+
+  const legacyStamp = {
+    maxProcesses: null,
+    maxProcessBranching: 4,
+    maxProcessTraceDepth: 10,
+    maxEntryPointCandidates: 200,
+  };
+
+  it.each([
+    'entryPointCandidatesDropped',
+    'entryPointsUnexplored',
+    'walksCutByBudget',
+    'tracesDepthCapped',
+    'calleesDropped',
+    'processesDropped',
+  ] as const)('reports %s as incomplete coverage', (counter) => {
+    const withCounter = { ...truncation, truncated: true, [counter]: 1 };
+    const result = processDetectionCoverageStatus({
+      ...certified,
+      processDetection: {
+        ...certified.processDetection,
+        coverage: { ...certified.processDetection.coverage, truncation: withCounter },
+      },
+    });
+    expect(result).toMatchObject({
+      status: 'incomplete',
+      truncation: withCounter,
+      effectiveLimits,
+    });
+  });
+
+  it('certifies zero counters only when the receipt matches both graph generations', () => {
+    expect(processDetectionCoverageStatus(certified)).toMatchObject({
+      status: 'complete',
+      generation,
+      truncation,
+      effectiveLimits,
+    });
+  });
+
+  it.each([
+    [
+      { ...certified, processGraphGeneration: { version: 1, id: 'b'.repeat(32) } },
+      'generation-mismatch',
+    ],
+    [{ processDetection: legacyStamp }, 'missing'],
+    [{ processDetection: { ...legacyStamp, uncertified: true } }, 'uncertified'],
+    [{ ...certified, analysisInProgress: true }, 'analysis-in-progress'],
+    [{ ...certified, graphGeneration: { id: 'b'.repeat(32) } }, 'generation-mismatch'],
+  ] as const)('treats missing, legacy, dirty or stale metadata as unknown', (source, reason) => {
+    expect(processDetectionCoverageStatus(source)).toEqual({ status: 'unknown', reason });
+  });
+
+  it('rejects malformed counters instead of certifying them as clean', () => {
+    const malformed = JSON.parse(JSON.stringify(certified)) as typeof certified;
+    malformed.processDetection.coverage.truncation = {
+      truncated: false,
+    } as unknown as typeof truncation;
+    expect(processDetectionCoverageStatus(malformed)).toEqual({
+      status: 'unknown',
+      reason: 'invalid',
+    });
+  });
+
+  it('returns to certified status after a failed generation is rebuilt successfully', () => {
+    const failed = processDetectionCoverageStatus({ ...certified, analysisInProgress: true });
+    expect(failed).toEqual({ status: 'unknown', reason: 'analysis-in-progress' });
+
+    const recoveredGeneration = 'c'.repeat(32);
+    const recovered = processDetectionCoverageStatus({
+      processDetection: {
+        ...certified.processDetection,
+        coverage: { ...certified.processDetection.coverage, generation: recoveredGeneration },
+      },
+      processGraphGeneration: { version: 1, id: recoveredGeneration },
+      graphGeneration: { id: recoveredGeneration },
+    });
+    expect(recovered.status).toBe('complete');
   });
 });
 

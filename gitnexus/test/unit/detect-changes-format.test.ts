@@ -175,4 +175,16 @@ describe('formatDetectChangesResult — zero-symbol honesty (#3131)', () => {
     expect(text).not.toContain('未检测到变更。');
     expect(text).not.toContain('No changes detected.');
   });
+  it.each([
+    ['complete', 'Process coverage: complete'],
+    ['incomplete', 'PROCESS COVERAGE INCOMPLETE'],
+    ['unknown', 'PROCESS COVERAGE UNKNOWN'],
+  ] as const)('prints %s process coverage independently from partial/truncated', (status, note) => {
+    const text = formatDetectChangesResult({
+      process_coverage: { status },
+      summary: { changed_count: 0, changed_files: 0, affected_count: 0, risk_level: 'none' },
+    });
+    expect(text).toContain(note);
+    expect(text).not.toContain('PARTIAL RESULT');
+  });
 });

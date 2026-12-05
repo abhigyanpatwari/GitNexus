@@ -41,7 +41,7 @@ Measured on a 5-core host with 3 indexed repos, 5 concurrent clients issuing the
 query: shared `--http` ran the batch in 7.7 s at a flat 517 MB, versus 30.0 s and
 +514 MB (~103 MB per extra client) for per-client stdio — with identical results.
 
-You can also query the graph directly from the terminal — `gitnexus query`, `context`, `impact`, `trace`, `cypher`, `detect-changes`, and `check` mirror the MCP tools of the same names, and `gitnexus doctor` prints runtime platform capabilities.
+You can also query the graph directly from the terminal — `gitnexus query`, `context`, `impact`, `trace`, `cypher`, `detect-changes`, and `check` mirror the MCP tools of the same names, and `gitnexus doctor` prints runtime platform capabilities. `detect-changes` reports process coverage separately from listing truncation and exits nonzero when coverage is unknown or incomplete.
 
 `gitnexus impact <symbol> --max-tokens 1000` budgets compact JSON at four UTF-8 bytes per token. Single-repo callgraph results retain the nearest dependants first. Counts and risk remain complete; `pagination.trimmedForBudget` describes omitted symbols. Group and PDG results must fit intact. If required content cannot fit, the command returns a JSON error and exits nonzero. Extremely small budgets return JSON `null` with the same failure status. Budgeted output is compact even on a terminal; other direct tool output is compact when piped and indented on a terminal.
 
