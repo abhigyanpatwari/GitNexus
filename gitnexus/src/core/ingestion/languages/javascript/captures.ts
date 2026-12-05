@@ -275,8 +275,6 @@ function parseJsDocType(text: string): string | null {
 
 interface JsDocHeritageEntry {
   readonly heritageKind: 'EXTENDS' | 'IMPLEMENTS';
-  /** Trailing identifier used only to deduplicate against ES6 `extends`. */
-  readonly bareName: string;
   /** Emitted as `@reference.name` (qualified `ns.Base` when present, matching TS). */
   readonly emitName: string;
   readonly qualifiedName: string | undefined;
@@ -300,13 +298,10 @@ function parseSingleJsDocHeritageType(
   if (!JSDOC_IDENT_PATH_RE.test(fullPath)) return null;
   if (typeArguments !== '' && !JSDOC_GENERIC_ARGS_RE.test(typeArguments)) return null;
 
-  const dot = fullPath.lastIndexOf('.');
-  const bareName = dot === -1 ? fullPath : fullPath.slice(dot + 1);
   return {
     heritageKind,
-    bareName,
     emitName: fullPath,
-    qualifiedName: dot === -1 ? undefined : fullPath,
+    qualifiedName: fullPath.includes('.') ? fullPath : undefined,
     typeArguments,
   };
 }
@@ -372,7 +367,7 @@ function parseJsDocHeritage(text: string): readonly JsDocHeritageEntry[] {
   return results;
 }
 
-/** Find the nearest preceding `/** ... *​/` JSDoc block comment for a node,
+/** Find the nearest preceding JSDoc block comment for a node,
  *  optionally walking up to its wrapping `export_statement`. */
 function findPrecedingJsDoc(node: SyntaxNode, checkExportWrapper: boolean): string | null {
   const findOn = (target: SyntaxNode): string | null => {
@@ -833,6 +828,85 @@ function synthesizeConstructorFieldBindings(root: SyntaxNode, out: CaptureMatch[
  * `normalizeSupertypeName(base)` (the legacy leg's reduction): `Base` → `Base`,
  * `ns.Base` → `Base`, `a.b.Base` → `Base` — keeping the two legs at parity.
  */
+function es6HeritageBaseSpelling(node: SyntaxNode): string {
+  if (node.type !== 'member_expression') return node.text;
+  const obj = node.childForFieldName('object');
+  const prop = node.childForFieldName('property');
+  return obj !== null && prop !== null ? `${es6HeritageBaseSpelling(obj)}.${prop.text}` : node.text;
+}
+
+function matchingJsDocTypeArguments(
+  entries: readonly JsDocHeritageEntry[],
+  baseSpelling: string,
+): string {
+  for (const entry of entries) {
+    if (entry.heritageKind === 'EXTENDS' && entry.emitName === baseSpelling) {
+      return entry.typeArguments;
+    }
+  }
+  return '';
+}
+
+function emitJsDocImplements(
+  node: SyntaxNode,
+  entries: readonly JsDocHeritageEntry[],
+  out: CaptureMatch[],
+): void {
+  const nameAnchor = node.childForFieldName('name') ?? anonymousDefaultClassKeyword(node) ?? node;
+  const seen = new Set<string>();
+  for (const entry of entries) {
+    if (entry.heritageKind !== 'IMPLEMENTS' || seen.has(entry.emitName)) continue;
+    seen.add(entry.emitName);
+    out.push({
+      '@reference.inherits': nodeToCapture('@reference.inherits', node),
+      // Matches emitTsInheritanceBase so qualified bases resolve via namespace imports.
+      '@reference.name': syntheticCapture('@reference.name', nameAnchor, entry.emitName),
+      ...(entry.qualifiedName !== undefined && {
+        '@reference.qualified-name': syntheticCapture(
+          '@reference.qualified-name',
+          nameAnchor,
+          entry.qualifiedName,
+        ),
+      }),
+      '@reference.heritage-kind': syntheticCapture('@reference.heritage-kind', node, 'IMPLEMENTS'),
+      '@reference.type-arguments': syntheticCapture(
+        '@reference.type-arguments',
+        node,
+        entry.typeArguments,
+      ),
+      '@reference.lookup-purpose': syntheticCapture('@reference.lookup-purpose', node, 'type'),
+    });
+  }
+}
+
+function emitClassHeritageReferences(
+  node: SyntaxNode,
+  entries: readonly JsDocHeritageEntry[],
+  out: CaptureMatch[],
+): void {
+  const heritage = node.namedChildren.find((child) => child?.type === 'class_heritage') ?? null;
+  if (heritage === null) return;
+  // Emit for `(identifier)` and `(member_expression)` bases — matching the
+  // legacy heritage shape descriptor (`call_expression` HOC bases excluded).
+  for (const base of heritage.namedChildren) {
+    if (base === null) continue;
+    const nameNode = terminalJsHeritageNameNode(base);
+    if (nameNode === null) continue;
+    let typeArgs = '';
+    if (entries.length > 0) {
+      const spelling = es6HeritageBaseSpelling(base);
+      typeArgs = matchingJsDocTypeArguments(entries, spelling);
+    }
+    out.push({
+      '@reference.inherits': nodeToCapture('@reference.inherits', base),
+      '@reference.name': nodeToCapture('@reference.name', nameNode),
+      ...(typeArgs !== '' && {
+        '@reference.type-arguments': syntheticCapture('@reference.type-arguments', base, typeArgs),
+      }),
+    });
+  }
+}
+
 function synthesizeJsInheritanceReferences(root: SyntaxNode, out: CaptureMatch[]): void {
   const stack: SyntaxNode[] = [root];
   for (;;) {
@@ -846,70 +920,14 @@ function synthesizeJsInheritanceReferences(root: SyntaxNode, out: CaptureMatch[]
     if (kind !== 'class_declaration' && (kind !== 'class' || !anonymousDefaultClassKeyword(node)))
       continue;
 
-    // Find the `class_heritage` child (holds the single `extends` base).
-    let heritage: SyntaxNode | null = null;
-    for (const child of node.namedChildren) {
-      if (child !== null && child.type === 'class_heritage') {
-        heritage = child;
-        break;
-      }
-    }
-    const emittedExtendsNames = new Set<string>();
-    if (heritage !== null) {
-      // Emit for `(identifier)` and `(member_expression)` bases — matching the
-      // legacy heritage shape descriptor (`call_expression` HOC bases excluded).
-      for (const base of heritage.namedChildren) {
-        if (base === null) continue;
-        const nameNode = terminalJsHeritageNameNode(base);
-        if (nameNode === null) continue;
-        emittedExtendsNames.add(nameNode.text);
-        out.push({
-          '@reference.inherits': nodeToCapture('@reference.inherits', base),
-          '@reference.name': nodeToCapture('@reference.name', nameNode),
-        });
-      }
-    }
-
-    // Synthesize JSDoc `@extends` / `@augments` and `@implements` edges (#1646).
-    // Anchored on `node` (inside the Class scope) so `findEnclosingClassDef`
-    // resolves the child class, with explicit `@reference.type-arguments` so
-    // `heritageTypeArguments` does not scan the class body text.
     const docComment = findPrecedingJsDoc(node, true);
-    if (docComment === null) continue;
-    const entries = parseJsDocHeritage(docComment);
-    if (entries.length === 0) continue;
+    const entries = docComment === null ? [] : parseJsDocHeritage(docComment);
+    emitClassHeritageReferences(node, entries, out);
 
-    const nameAnchor = node.childForFieldName('name') ?? anonymousDefaultClassKeyword(node) ?? node;
-    const seen = new Set<string>();
-    for (const entry of entries) {
-      if (entry.heritageKind === 'EXTENDS' && emittedExtendsNames.has(entry.bareName)) continue;
-      const key = `${entry.heritageKind}:${entry.emitName}`;
-      if (seen.has(key)) continue;
-      seen.add(key);
-      out.push({
-        '@reference.inherits': nodeToCapture('@reference.inherits', node),
-        // Matches emitTsInheritanceBase so qualified bases resolve via namespace imports.
-        '@reference.name': syntheticCapture('@reference.name', nameAnchor, entry.emitName),
-        ...(entry.qualifiedName !== undefined && {
-          '@reference.qualified-name': syntheticCapture(
-            '@reference.qualified-name',
-            nameAnchor,
-            entry.qualifiedName,
-          ),
-        }),
-        '@reference.heritage-kind': syntheticCapture(
-          '@reference.heritage-kind',
-          node,
-          entry.heritageKind,
-        ),
-        '@reference.type-arguments': syntheticCapture(
-          '@reference.type-arguments',
-          node,
-          entry.typeArguments,
-        ),
-        '@reference.lookup-purpose': syntheticCapture('@reference.lookup-purpose', node, 'type'),
-      });
-    }
+    // JSDoc `@extends`/`@augments` without a matching `extends` clause does not
+    // establish inheritance in Node or `--checkJs`; only `@implements` creates
+    // standalone heritage edges (#1646).
+    if (entries.length > 0) emitJsDocImplements(node, entries, out);
   }
 }
 
