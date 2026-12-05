@@ -98,7 +98,7 @@ describe('formatDetectChangesResult — zero-symbol honesty (#3131)', () => {
     expect(text).not.toContain('PARTIAL RESULT');
   });
 
-  it('localizes the untracked-omission note under GITNEXUS_LANG=zh-CN', () => {
+  it('localizes the untracked-omission note when the CLI language is set to zh-CN', () => {
     setCliLanguage('zh-CN');
     const text = formatDetectChangesResult({
       omitted_untracked_sources: ['extra.ts'],

@@ -7134,16 +7134,13 @@ export class LocalBackend {
           untrackedProbeFailed = true;
         } else if (untracked.length > 0) {
           const { isIndexedSourceFile } = await loadQueryProviders();
-          const sources = untracked
-            .filter(isIndexedSourceFile)
-            .sort((a, b) => a.localeCompare(b));
+          const sources = untracked.filter(isIndexedSourceFile).sort((a, b) => a.localeCompare(b));
           if (sources.length > 0) omittedUntrackedSources = sources;
         }
       }
       let emptyDiffMessage = 'No changes detected.';
       if (parseFailed) {
-        emptyDiffMessage =
-          'Could not parse the git diff output — no file headers recognised.';
+        emptyDiffMessage = 'Could not parse the git diff output — no file headers recognised.';
       } else if (untrackedProbeFailed) {
         emptyDiffMessage =
           'No tracked changes vs HEAD. Could not list untracked sources (git status failed).';
