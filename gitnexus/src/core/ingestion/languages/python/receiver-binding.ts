@@ -255,6 +255,104 @@ export function pythonSelfReturnClassName(fnNode: SyntaxNode): string | null {
 /** Nodes whose `return` statements belong to a different callable or scope. */
 const NESTED_RETURN_SCOPES = new Set(['function_definition', 'lambda', 'class_definition']);
 
+/** Pattern and sequence nodes that can hold several assignment targets. */
+const TARGET_CONTAINERS = new Set([
+  'pattern_list',
+  'tuple_pattern',
+  'list_pattern',
+  'list_splat_pattern',
+  'tuple',
+  'list',
+  'parenthesized_expression',
+  'as_pattern_target',
+]);
+
+/** Statements and patterns that bind or unbind a name anywhere inside them. */
+const NAME_BINDING_NODES = new Set([
+  'import_statement',
+  'import_from_statement',
+  'case_pattern',
+  'type_alias_statement',
+  'global_statement',
+  'nonlocal_statement',
+]);
+
+/** Whether `target`, used as a binding target, binds the identifier `name`. */
+function targetBinds(target: SyntaxNode | null, name: string): boolean {
+  if (target === null) return false;
+  if (target.type === 'identifier') return target.text === name;
+  return (
+    TARGET_CONTAINERS.has(target.type) &&
+    target.namedChildren.some((child) => targetBinds(child, name))
+  );
+}
+
+/**
+ * Whether `node` itself rebinds, deletes or redeclares `name` in the
+ * enclosing function: assignment, loop and walrus targets, `with` / `except`
+ * aliases, `del`, `import`, `match` capture patterns, `global` / `nonlocal`,
+ * and a nested `def` or `class` of that name or one that declares it `nonlocal`.
+ */
+function rebindsName(node: SyntaxNode, name: string): boolean {
+  switch (node.type) {
+    case 'assignment':
+    case 'augmented_assignment':
+    case 'for_statement':
+      return targetBinds(node.childForFieldName('left'), name);
+    case 'named_expression':
+      return targetBinds(node.childForFieldName('name'), name);
+    case 'as_pattern_target':
+      return targetBinds(node, name);
+    case 'delete_statement':
+      return node.namedChildren.some((child) => targetBinds(child, name));
+    case 'function_definition':
+    case 'class_definition':
+      // The nested scope's own `return`s are skipped, but its name binds here
+      // and a `nonlocal` declaration lets it rebind the receiver from inside.
+      return (
+        node.childForFieldName('name')?.text === name ||
+        node
+          .descendantsOfType('nonlocal_statement')
+          .some((decl) => decl.namedChildren.some((id) => id.text === name))
+      );
+    default:
+      return (
+        NAME_BINDING_NODES.has(node.type) &&
+        node.descendantsOfType('identifier').some((id) => id.text === name)
+      );
+  }
+}
+
+/** The last named child of `body` that is not a comment. */
+function lastStatement(body: SyntaxNode): SyntaxNode | null {
+  const statements = body.namedChildren.filter((child) => child.type !== 'comment');
+  return statements[statements.length - 1] ?? null;
+}
+
+/** Whether `statement` is `return <name>` with nothing else returned. */
+function returnsName(statement: SyntaxNode, name: string): boolean {
+  const values = statement.namedChildren.filter((child) => child.type !== 'comment');
+  const [value] = values;
+  return values.length === 1 && value?.type === 'identifier' && value.text === name;
+}
+
+/**
+ * Whether `body` returns `name` on every `return` of its own scope, is not a
+ * generator, and never rebinds `name`. Nested callables and classes are
+ * skipped, apart from what `rebindsName` reads off them.
+ */
+function onlyReturnsName(body: SyntaxNode, name: string): boolean {
+  const pending = [...body.namedChildren];
+  for (let node = pending.pop(); node !== undefined; node = pending.pop()) {
+    if (rebindsName(node, name)) return false;
+    if (NESTED_RETURN_SCOPES.has(node.type)) continue;
+    if (node.type === 'yield') return false;
+    if (node.type === 'return_statement' && !returnsName(node, name)) return false;
+    pending.push(...node.namedChildren);
+  }
+  return true;
+}
+
 /**
  * The enclosing class name when `fnNode` is an unannotated instance method
  * that always hands back its own receiver — the fluent-builder shape
@@ -271,7 +369,8 @@ const NESTED_RETURN_SCOPES = new Set(['function_definition', 'lambda', 'class_de
  * - every `return` in the method's own body returns the receiver by name,
  *   and the last top-level statement is such a `return`, so no path falls
  *   through to an implicit `None`;
- * - the receiver name is never rebound in the body.
+ * - the receiver name is never rebound, deleted or redeclared in the body
+ *   (see `rebindsName`).
  */
 export function pythonImplicitSelfReturnClassName(fnNode: SyntaxNode): string | null {
   if (fnNode.childForFieldName('return_type') !== null) return null;
@@ -279,44 +378,8 @@ export function pythonImplicitSelfReturnClassName(fnNode: SyntaxNode): string | 
   const receiver = classifyPythonBoundReceiver(fnNode);
   if (receiver === null || receiver.kind !== 'instance') return null;
   const body = fnNode.childForFieldName('body');
-  const last = body?.namedChildren.filter((child) => child.type !== 'comment').at(-1);
-  if (body === null || body === undefined || last?.type !== 'return_statement') return null;
-
-  const returnsReceiver = (statement: SyntaxNode): boolean => {
-    const values = statement.namedChildren.filter((child) => child.type !== 'comment');
-    return (
-      values.length === 1 && values[0]!.type === 'identifier' && values[0]!.text === receiver.name
-    );
-  };
-  const rebindsReceiver = (target: SyntaxNode | null): boolean =>
-    target !== null &&
-    (target.type === 'identifier'
-      ? target.text === receiver.name
-      : (target.type === 'pattern_list' || target.type === 'tuple_pattern') &&
-        target.namedChildren.some((child) => rebindsReceiver(child)));
-
-  const pending = [...body.namedChildren];
-  while (pending.length > 0) {
-    const node = pending.pop()!;
-    if (NESTED_RETURN_SCOPES.has(node.type)) continue;
-    switch (node.type) {
-      case 'yield':
-        return null;
-      case 'return_statement':
-        if (!returnsReceiver(node)) return null;
-        break;
-      case 'assignment':
-      case 'augmented_assignment':
-      case 'for_statement':
-        if (rebindsReceiver(node.childForFieldName('left'))) return null;
-        break;
-      case 'named_expression':
-        if (rebindsReceiver(node.childForFieldName('name'))) return null;
-        break;
-    }
-    pending.push(...node.namedChildren);
-  }
-  return receiver.className;
+  if (!body || lastStatement(body)?.type !== 'return_statement') return null;
+  return onlyReturnsName(body, receiver.name) ? receiver.className : null;
 }
 
 /**

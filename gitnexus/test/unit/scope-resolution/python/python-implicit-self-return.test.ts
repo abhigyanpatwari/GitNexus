@@ -32,6 +32,14 @@ describe('Python implicit `return self` return bindings', () => {
       '    def make(self):\n        # chainable\n        return self  # fluent\n',
     ],
     [
+      'a with statement that only reads the receiver',
+      '    def make(self):\n        with self.lock as held:\n            held.touch()\n        return self\n',
+    ],
+    [
+      'a nested function that only reads the receiver',
+      '    def make(self):\n        def helper():\n            return self.n\n        helper()\n        return self\n',
+    ],
+    [
       'a nested function returning something else',
       '    def make(self):\n        def helper():\n            return 1\n        return self\n',
     ],
@@ -71,6 +79,47 @@ describe('Python implicit `return self` return bindings', () => {
     [
       'only a nested function returning the receiver',
       '    def make(self):\n        def inner():\n            return self\n        return None\n',
+    ],
+    [
+      'a receiver rebound by a with alias',
+      '    def make(self, cm):\n        with cm as self:\n            pass\n        return self\n',
+    ],
+    [
+      'a receiver rebound by a tuple with alias',
+      '    def make(self, cm):\n        with cm as (self, b):\n            pass\n        return self\n',
+    ],
+    [
+      'a receiver rebound by an except alias',
+      '    def make(self):\n        try:\n            pass\n        except ValueError as self:\n            pass\n        return self\n',
+    ],
+    ['a deleted receiver', '    def make(self):\n        del self\n        return self\n'],
+    [
+      'a deleted receiver in a tuple',
+      '    def make(self, b):\n        del (self, b)\n        return self\n',
+    ],
+    [
+      'a receiver rebound by an import alias',
+      '    def make(self):\n        import os as self\n        return self\n',
+    ],
+    [
+      'a receiver rebound by a match capture',
+      '    def make(self, o):\n        match o:\n            case self:\n                pass\n        return self\n',
+    ],
+    [
+      'a receiver rebound by a list pattern',
+      '    def make(self, z):\n        [self, b] = z\n        return self\n',
+    ],
+    [
+      'a receiver rebound by a starred target',
+      '    def make(self, z):\n        *self, = z\n        return self\n',
+    ],
+    [
+      'a nested function that declares the receiver nonlocal',
+      '    def make(self, o):\n        def swap():\n            nonlocal self\n            self = o\n        swap()\n        return self\n',
+    ],
+    [
+      'a nested function named like the receiver',
+      '    def make(self):\n        def self():\n            return 1\n        return self\n',
     ],
     ['a classmethod', '    @classmethod\n    def make(cls):\n        return cls\n'],
     ['a staticmethod', '    @staticmethod\n    def make(x):\n        return x\n'],

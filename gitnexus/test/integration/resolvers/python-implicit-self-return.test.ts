@@ -52,9 +52,23 @@ class Klass:
 
     def finish(self):
         return 3
+
+
+class Rebound:
+    def alias(self, manager):
+        with manager as self:
+            pass
+        return self
+
+    def gone(self):
+        del self
+        return self
+
+    def finish(self):
+        return 4
 `,
     'app.py': `from query import AuditedQuery, Query
-from negatives import Gen, Klass, Maybe
+from negatives import Gen, Klass, Maybe, Rebound
 
 
 def use_chain():
@@ -74,6 +88,8 @@ def use_negatives():
     Maybe().step(1).finish()
     Gen().step().finish()
     Klass.step().finish()
+    Rebound().alias(Maybe()).finish()
+    Rebound().gone().finish()
 `,
   });
 
