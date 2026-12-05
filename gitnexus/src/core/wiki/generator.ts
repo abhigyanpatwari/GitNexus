@@ -1250,11 +1250,40 @@ export class WikiGenerator {
           (legacyOther ? nodes.find(isLegacyOther) : undefined)
         );
       };
+      /** The number of leading directories two file paths have in common. */
+      const sharedDirs = (a: string, b: string): number => {
+        const left = a.split('/').slice(0, -1);
+        const right = b.split('/').slice(0, -1);
+        let shared = 0;
+        while (shared < left.length && shared < right.length && left[shared] === right[shared]) {
+          shared++;
+        }
+        return shared;
+      };
+      /**
+       * The sub-module of a split catch-all that a new file belongs with: the
+       * one holding a file in the deepest directory it shares with the new
+       * file. With no directory in common, the last sub-module, as before.
+       */
+      const closestChild = (children: ModuleTreeNode[], file: string): ModuleTreeNode => {
+        let best = children.at(-1) ?? children[0];
+        let bestShared = 0;
+        for (const child of children) {
+          for (const existing of child.files) {
+            const shared = sharedDirs(existing, file);
+            if (shared > bestShared) {
+              best = child;
+              bestShared = shared;
+            }
+          }
+        }
+        return best;
+      };
       const addFiles = (
         tree: ModuleTreeNode[],
         files: string[],
         other: ModuleTreeNode | undefined,
-      ): ModuleTreeNode => {
+      ): ModuleTreeNode[] => {
         if (!other) {
           let slug = 'other';
           let suffix = 2;
@@ -1269,17 +1298,30 @@ export class WikiGenerator {
           tree.push(other);
         }
         other.catchAll = true;
-        const leaf = other.children?.at(-1) ?? other;
-        leaf.files.push(...files);
-        return leaf;
+        // A parent page is built from its sub-module pages, so a new file of a
+        // split catch-all goes to the sub-module it is closest to.
+        const children = other.children?.length ? other.children : undefined;
+        if (!children) {
+          other.files.push(...files);
+          return [other];
+        }
+        const leaves = new Set<ModuleTreeNode>();
+        for (const file of files) {
+          const leaf = closestChild(children, file);
+          leaf.files.push(file);
+          leaves.add(leaf);
+        }
+        return [...leaves];
       };
 
       const hadOther = findCatchAll(moduleTree);
-      const leaf = addFiles(moduleTree, newFiles, hadOther);
-      if (!hadOther) newOtherPage = path.join(this.wikiDir, `${leaf.slug}.md`);
-      affectedModules.add(leaf.name);
-      for (const parent of moduleTree) {
-        if (parent.children?.includes(leaf)) affectedModules.add(parent.name);
+      const filled = addFiles(moduleTree, newFiles, hadOther);
+      if (!hadOther) newOtherPage = path.join(this.wikiDir, `${filled[0].slug}.md`);
+      for (const leaf of filled) {
+        affectedModules.add(leaf.name);
+        for (const parent of moduleTree) {
+          if (parent.children?.includes(leaf)) affectedModules.add(parent.name);
+        }
       }
       existingMeta.moduleFiles = this.extractModuleFiles(moduleTree);
 
