@@ -169,6 +169,21 @@ def test_probe_servers_classifies_sandbox_error_causes(monkeypatch, tmp_path):
     with pytest.raises(evaluator.SandboxError, match=r"the CLI session failed: is_error \(invalid tool use\)"):
         evaluator._probe_servers(source, client, tmp_path)
 
+    # The result subtype is session output too: an echoed key is redacted from it
+    monkeypatch.setattr(
+        evaluator,
+        "propose",
+        make_fake_propose(
+            ok=False,
+            error_detail={"returncode": 0, "subtype": f"error_{client.api_key}_sk-ant-secret12345"},
+        ),
+    )
+    with pytest.raises(
+        evaluator.SandboxError, match=r"the CLI session failed: error_\[REDACTED\]_\[REDACTED\]"
+    ) as caught:
+        evaluator._probe_servers(source, client, tmp_path)
+    assert client.api_key not in str(caught.value) and "secret12345" not in str(caught.value)
+
     # Process timeout prefers process_state and detail even with a termination return code
     monkeypatch.setattr(
         evaluator,

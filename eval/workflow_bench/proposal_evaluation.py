@@ -141,7 +141,10 @@ def _probe_servers(source: Source, client: ModelClient, parent: Path) -> None:
                     if err:
                         err = redact_text(str(err), (client.api_key,))
                     rc = detail.get("returncode")
+                    # The final result event's subtype is session output like the tails above.
                     subtype = detail.get("subtype")
+                    if subtype:
+                        subtype = redact_text(str(subtype), (client.api_key,))
                     state = detail.get("process_state")
                     if state and state not in ("ok", "completed", "exited"):
                         err_msg = f": {state} ({err})" if err else f": {state}"
