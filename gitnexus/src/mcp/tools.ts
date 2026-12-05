@@ -123,7 +123,7 @@ const MUTATING_REPO_OMISSION =
 
 /** Always-on identity+freshness field on query/context/impact/cypher object results (#3291). */
 const HOT_READ_STALENESS_NOTE =
-  "Object results include `staleness` even when current. Read `branch`/`lastCommit` for the index and `status` for freshness. Re-analyze only for `behind` or `diverged`; `current` means this clone's HEAD, not necessarily the default branch, and `unknown` means unmeasurable, not stale. Raw-array cypher, error envelopes, and `@group` calls omit it.";
+  "Object results include `staleness` even when current. Read `branch`/`lastCommit` for the index and `status` for freshness. Re-analyze only for `behind` or `diverged`; `current` is this clone's HEAD, not necessarily the default branch, and `unknown` is unmeasurable, not stale. Raw-array cypher, error envelopes, and `@group` calls omit it.";
 
 const RENAME_PROPERTIES: ToolDefinition['inputSchema']['properties'] = {
   symbol_name: { type: 'string', description: 'Current symbol name to rename' },
@@ -364,6 +364,7 @@ COMPLETENESS: epistemic "lower-bound" means incoming is a floor (missed callers/
 INGESTION: graph_integrity reports repository-wide source-reference identity/span checks. "unverified" includes legacy, collapsed or incomplete provenance; DISTINCT output does not prove distinct source sites. "verified" covers ingestion only, not resolution accuracy or completeness.
 - scopeExtractionFiles: files missing scope edges; analyze --force, inspect warnings.
 - receiverTyping: sites with unknown receiver types; corroborate by text search.
+- competingBindings: calls dropped for competing bindings (try/except fallback); corroborate by text search.
 - overloadResolution: unique unresolved overload/implementation sites matched by symbol/declaring owner. Missing/invalid/capped receipts imply lower-bound even at 0; analyze --force.
 - externalBoundary: calls outside indexed code; compatible with "exact", not a defect.
 - dispatchBoundary: DI/interface symbols, not sites. Runtime-proxy gaps may be uncountable (0 with lower-bound).
@@ -569,12 +570,13 @@ COMPLETENESS: epistemic "lower-bound" makes impactedCount a floor (missed caller
 INGESTION: graph_integrity is separate from completeness. "unverified" means source-site distinctness was not fully checked. "verified" covers source-reference identity/span checks at ingestion, not resolution accuracy or completeness.
 - scopeExtractionFiles: files missing scope edges; analyze --force, inspect warnings.
 - receiverTyping: sites with unknown receiver types; corroborate before deletion/rename.
+- competingBindings: calls dropped for competing bindings at any expanded node (test files only with includeTests); corroborate before deletion/rename.
 - overloadResolution: when traversing CALLS, unique unresolved overload/implementation sites in the expanded traversal before pagination. Missing/invalid/capped receipts imply lower-bound even at 0; analyze --force.
 - externalBoundary: calls outside indexed code; compatible with "exact", not a defect.
 - dispatchBoundary: DI/interface symbols, not sites. Runtime-proxy gaps may be uncountable (0 with lower-bound).
 - undecidedSatisfaction: unjudged interface/type pairs without IMPLEMENTS; check dependencies.
 - callableValueReferences counts symbols registering the callable VALUE via USES without a modeled later invocation. Follow registrations/readers; low risk/counts remain floors. Coverage depends on the provider’s captured references; bare callback arguments can be missing. Synthesized property dispatch excludes the whole symbol, so mixed followed/unfollowed registrations can report 0. Zero means no unfollowed registration was proven, not no escapes; a failed probe also reports 0 with lower-bound.
-Older indexes can lack captures/metadata; re-analyze before trusting zero causes or apparently exact coverage from an older analyzer.
+Older indexes can lack captures/metadata; re-analyze before trusting zero causes or apparently exact coverage.
 
 PDG MODE: mode:"pdg" requires analyze --pdg; incompatible with crossDepth/@group. relationTypes/minConfidence filter inter-symbol reach. A statement-anchored slice uses a 1-based line inside the target; omit line for whole-symbol dependence.
 Every PDG result carries pdgResultVersion:3, risk:"UNKNOWN", and target metadata when resolved. Successful results include mode:"pdg", affectedStatements/affectedStatementCount, interproceduralByDepth/pdgInterprocedural, compatibility byDepth/byDepthCounts, and diagnostics. Missing-layer/degraded results keep UNKNOWN plus note/remediation; empty buckets are not safe zeros. truncatedByReasons lists simultaneous bounds while truncatedBy stays scalar.
@@ -1233,8 +1235,8 @@ for (const tool of [...GITNEXUS_TOOLS, REFRESH_INDEX_TOOL]) {
   tool.inputSchema.properties.branch = {
     type: 'string',
     description:
-      'Optional: scope to a pinned branch index (multi-branch repos, #2106). ' +
-      'Omit for the workspace index, which follows the checked-out working tree. ' +
+      'Optional pinned branch index (multi-branch repos). ' +
+      'Omit for the workspace index (follows the working tree). ' +
       'Ignored in group mode.',
   };
 }
