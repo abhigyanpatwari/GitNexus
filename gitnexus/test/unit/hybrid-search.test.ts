@@ -12,7 +12,11 @@
  * Tests: hybridSearch fallback when FTS unavailable (#1489)
  */
 import { describe, it, expect, vi } from 'vitest';
-import { mergeWithRRF, hybridSearch } from '../../src/core/search/hybrid-search.js';
+import {
+  formatHybridResults,
+  mergeWithRRF,
+  hybridSearch,
+} from '../../src/core/search/hybrid-search.js';
 import type { BM25SearchResult } from '../../src/core/search/bm25-index.js';
 import type { SemanticSearchResult } from '../../src/core/embeddings/types.js';
 import { SymbolIdentityError } from '../../src/core/lbug/query-result-integrity.js';
@@ -323,5 +327,38 @@ describe('hybridSearch — FTS failure fallback (#1489)', () => {
     expect(results).toHaveLength(1);
     expect(results[0].filePath).toBe('src/fts-hit.ts');
     expect(results[0].sources).toEqual(['bm25']);
+  });
+});
+
+describe('formatHybridResults', () => {
+  it('returns a message when results are empty', () => {
+    expect(formatHybridResults([])).toBe('No results found.');
+  });
+
+  it('preserves 0-based line 0 ranges and extracts basename from backslash paths', () => {
+    const out = formatHybridResults([
+      {
+        filePath: 'src/top.ts',
+        score: 0.032,
+        rank: 1,
+        sources: ['semantic'],
+        nodeId: 'Function:src/top.ts:init',
+        name: 'init',
+        label: 'Function',
+        startLine: 0,
+        endLine: 15,
+      },
+      {
+        filePath: 'src\\auth\\token.ts',
+        score: 0.016,
+        rank: 2,
+        sources: ['bm25'],
+      },
+    ]);
+
+    expect(out).toContain('[1] Function: init');
+    expect(out).toContain('File: src/top.ts (lines 0-15)');
+    expect(out).toContain('[2] File: token.ts');
+    expect(out).toContain('File: src\\auth\\token.ts');
   });
 });

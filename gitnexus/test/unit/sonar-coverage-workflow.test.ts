@@ -465,8 +465,8 @@ describe('GitHub Actions coverage reports', () => {
     expect(merge['continue-on-error']).toBeUndefined();
     expect(web['continue-on-error']).toBeUndefined();
     for (const name of [
-      'Download Java conformance LCOV',
-      'Download TypeScript conformance LCOV',
+      'Download Java conformance coverage',
+      'Download TypeScript conformance coverage',
       'Add compiler conformance to the CLI LCOV report',
       'Install gitnexus-web dependencies',
       'Run gitnexus-web unit tests',
@@ -474,7 +474,7 @@ describe('GitHub Actions coverage reports', () => {
       expect(step(name).if).toContain('!cancelled()');
     }
     for (const provider of ['Java', 'TypeScript']) {
-      const download = step('Download ' + provider + ' conformance LCOV');
+      const download = step('Download ' + provider + ' conformance coverage');
       expect(download.if).toContain('fromJSON(inputs.plan).run.conformance');
       expect(download.if).toContain("needs.compiler-conformance.result == 'success'");
     }
@@ -519,7 +519,12 @@ describe('GitHub Actions coverage reports', () => {
       const combine = () =>
         spawnSync('bash', ['-e', '-c', script], {
           cwd: temp,
-          env: { ...process.env, RUNNER_TEMP: temp },
+          env: {
+            ...process.env,
+            RUNNER_TEMP: temp,
+            CONFORMANCE_PROVIDERS:
+              readWorkflow('ci-tests').jobs['coverage-merge'].env?.CONFORMANCE_PROVIDERS,
+          },
         });
       expect(combine().status).toBe(1);
       writeFileSync(path.join(coverage, 'lcov.info'), source);
