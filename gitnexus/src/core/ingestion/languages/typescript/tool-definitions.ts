@@ -39,6 +39,7 @@ const BLOCKS = new Set([
 const SDK_MODULES = new Set([
   '@modelcontextprotocol/sdk/server/mcp.js',
   '@modelcontextprotocol/sdk/server/mcp',
+  '@modelcontextprotocol/server',
 ]);
 
 function lookup(scope: Scope, name: string): Binding | undefined {
