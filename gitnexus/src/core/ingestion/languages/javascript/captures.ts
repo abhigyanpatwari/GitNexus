@@ -100,6 +100,7 @@ export const FUNCTION_NODE_TYPES = [
   // The EXPRESSION form (`const g = function* () {}`) — see the matching note
   // in `typescript/captures.ts`.
   'generator_function',
+  'class_static_block',
 ] as const;
 
 /** Nodes whose `statement_block` child is their BODY, not a nested block. */

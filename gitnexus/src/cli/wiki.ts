@@ -27,6 +27,7 @@ import {
   ANTHROPIC_DEFAULT_MODEL,
   MINIMAX_MODEL_IDS,
   MINIMAX_OPENAI_BASE_URLS,
+  OPENAI_WIKI_DEFAULT_MODEL,
   parseLLMAllowedInsecureHttpHosts,
   resolveLLMConfig,
   type LLMProvider,
@@ -586,7 +587,7 @@ const wikiCommandImpl = async (inputPath?: string, options?: WikiCommandOptions)
           provider = 'anthropic';
         } else {
           baseUrl = 'https://api.openai.com/v1';
-          defaultModel = 'gpt-4o-mini';
+          defaultModel = OPENAI_WIKI_DEFAULT_MODEL;
           provider = 'openai';
         }
 

@@ -377,33 +377,36 @@ describe('callLLM — auth header', () => {
 describe('callLLM — reasoning model params', () => {
   afterEach(() => vi.unstubAllGlobals());
 
-  it('uses max_completion_tokens and strips temperature for reasoning models', async () => {
-    const fetchSpy = vi.fn().mockResolvedValue(
-      new Response(JSON.stringify({ choices: [{ message: { content: 'answer' } }], usage: {} }), {
-        status: 200,
-        headers: { 'Content-Type': 'application/json' },
-      }),
-    );
-    vi.stubGlobal('fetch', fetchSpy);
+  it.each(['o3-mini', 'gpt-6-luna'])(
+    'uses max_completion_tokens without temperature for %s',
+    async (model) => {
+      const fetchSpy = vi.fn().mockResolvedValue(
+        new Response(JSON.stringify({ choices: [{ message: { content: 'answer' } }], usage: {} }), {
+          status: 200,
+          headers: { 'Content-Type': 'application/json' },
+        }),
+      );
+      vi.stubGlobal('fetch', fetchSpy);
 
-    const { callLLM } = await import('../../src/core/wiki/llm-client.js');
-    await callLLM('test', {
-      apiKey: 'sk-test',
-      baseUrl: 'https://api.openai.com/v1',
-      model: 'o3-mini',
-      maxTokens: 500,
-      temperature: 0,
-    });
+      const { callLLM } = await import('../../src/core/wiki/llm-client.js');
+      await callLLM('test', {
+        apiKey: 'sk-test',
+        baseUrl: 'https://api.openai.com/v1',
+        model,
+        maxTokens: 500,
+        temperature: 0,
+      });
 
-    const [, init] = fetchSpy.mock.calls[0] as [
-      string,
-      RequestInit & { headers: Record<string, string> },
-    ];
-    const body = JSON.parse(init.body as string);
-    expect(body.max_completion_tokens).toBe(500);
-    expect(body.max_tokens).toBeUndefined();
-    expect(body.temperature).toBeUndefined();
-  });
+      const [, init] = fetchSpy.mock.calls[0] as [
+        string,
+        RequestInit & { headers: Record<string, string> },
+      ];
+      const body = JSON.parse(init.body as string);
+      expect(body.max_completion_tokens).toBe(500);
+      expect(body.max_tokens).toBeUndefined();
+      expect(body.temperature).toBeUndefined();
+    },
+  );
 
   it('uses max_completion_tokens and temperature for non-reasoning models', async () => {
     const fetchSpy = vi.fn().mockResolvedValue(
