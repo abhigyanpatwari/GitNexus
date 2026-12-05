@@ -532,6 +532,12 @@ export function registerGroupCommands(program: Command): void {
             limit,
             subgroup,
           });
+          if (raw && typeof raw === 'object' && 'error' in raw) {
+            logger.error(String((raw as { error: string }).error));
+            process.exitCode = 1;
+            return;
+          }
+
           const merged = raw as {
             results: Array<Record<string, unknown>>;
             per_repo: Array<{ repo: string; count: number }>;

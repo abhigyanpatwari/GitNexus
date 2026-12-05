@@ -11,6 +11,7 @@
  */
 
 import fs from 'fs/promises';
+import { createHash } from 'node:crypto';
 import { statSync } from 'node:fs';
 import path from 'path';
 import { execFileSync } from 'child_process';
@@ -660,15 +661,17 @@ export class WikiGenerator {
 
     // Convert to tree nodes
     const tree: ModuleTreeNode[] = [];
-    // Pages of a split module get names whose slugs no other page uses, the
-    // overview's included. A page's slug is empty only when its module's is,
-    // and the module's slug is in the set.
-    const takenSlugs = new Set([
-      'overview',
-      ...Object.keys(grouping).map((name) => this.slugify(name)),
-    ]);
+    // Every module, not only split children, gets a unique nonempty slug so
+    // later pages are not written to the same .md file as an earlier one.
+    const takenSlugs = new Set(['overview']);
+    const moduleSlugs = new Map(
+      Object.keys(grouping).map((moduleName) => [
+        moduleName,
+        this.allocateSlug(moduleName, takenSlugs),
+      ]),
+    );
     for (const [moduleName, modulePaths] of Object.entries(grouping)) {
-      const slug = this.slugify(moduleName);
+      const slug = moduleSlugs.get(moduleName)!;
       const node: ModuleTreeNode = { name: moduleName, slug, files: modulePaths };
 
       // Token budget check — split if too large
@@ -1250,11 +1253,40 @@ export class WikiGenerator {
           (legacyOther ? nodes.find(isLegacyOther) : undefined)
         );
       };
+      /** The number of leading directories two file paths have in common. */
+      const sharedDirs = (a: string, b: string): number => {
+        const left = a.split('/').slice(0, -1);
+        const right = b.split('/').slice(0, -1);
+        let shared = 0;
+        while (shared < left.length && shared < right.length && left[shared] === right[shared]) {
+          shared++;
+        }
+        return shared;
+      };
+      /**
+       * The sub-module of a split catch-all that a new file belongs with: the
+       * one holding a file in the deepest directory it shares with the new
+       * file. With no directory in common, the last sub-module, as before.
+       */
+      const closestChild = (children: ModuleTreeNode[], file: string): ModuleTreeNode => {
+        let best = children.at(-1) ?? children[0];
+        let bestShared = 0;
+        for (const child of children) {
+          for (const existing of child.files) {
+            const shared = sharedDirs(existing, file);
+            if (shared > bestShared) {
+              best = child;
+              bestShared = shared;
+            }
+          }
+        }
+        return best;
+      };
       const addFiles = (
         tree: ModuleTreeNode[],
         files: string[],
         other: ModuleTreeNode | undefined,
-      ): ModuleTreeNode => {
+      ): ModuleTreeNode[] => {
         if (!other) {
           let slug = 'other';
           let suffix = 2;
@@ -1269,17 +1301,30 @@ export class WikiGenerator {
           tree.push(other);
         }
         other.catchAll = true;
-        const leaf = other.children?.at(-1) ?? other;
-        leaf.files.push(...files);
-        return leaf;
+        // A parent page is built from its sub-module pages, so a new file of a
+        // split catch-all goes to the sub-module it is closest to.
+        const children = other.children?.length ? other.children : undefined;
+        if (!children) {
+          other.files.push(...files);
+          return [other];
+        }
+        const leaves = new Set<ModuleTreeNode>();
+        for (const file of files) {
+          const leaf = closestChild(children, file);
+          leaf.files.push(file);
+          leaves.add(leaf);
+        }
+        return [...leaves];
       };
 
       const hadOther = findCatchAll(moduleTree);
-      const leaf = addFiles(moduleTree, newFiles, hadOther);
-      if (!hadOther) newOtherPage = path.join(this.wikiDir, `${leaf.slug}.md`);
-      affectedModules.add(leaf.name);
-      for (const parent of moduleTree) {
-        if (parent.children?.includes(leaf)) affectedModules.add(parent.name);
+      const filled = addFiles(moduleTree, newFiles, hadOther);
+      if (!hadOther) newOtherPage = path.join(this.wikiDir, `${filled[0].slug}.md`);
+      for (const leaf of filled) {
+        affectedModules.add(leaf.name);
+        for (const parent of moduleTree) {
+          if (parent.children?.includes(leaf)) affectedModules.add(parent.name);
+        }
       }
       existingMeta.moduleFiles = this.extractModuleFiles(moduleTree);
 
@@ -1678,11 +1723,34 @@ export class WikiGenerator {
   }
 
   private slugify(name: string): string {
-    return name
-      .toLowerCase()
-      .replace(/[^a-z0-9]+/g, '-')
-      .replace(/^-+|-+$/g, '')
-      .slice(0, MAX_SLUG_LENGTH);
+    const slug = Array.from(
+      name
+        .normalize('NFC')
+        .toLowerCase()
+        .split(/[^\p{L}\p{N}]/gu)
+        .filter(Boolean)
+        .join('-'),
+    )
+      .slice(0, MAX_SLUG_LENGTH)
+      .join('');
+    if (slug) return slug;
+    return `mod-${createHash('sha1').update(name).digest('hex').slice(0, 8)}`;
+  }
+
+  /**
+   * A unique filesystem-safe slug for `name`. Adds the result to `taken`.
+   */
+  private allocateSlug(name: string, taken: Set<string>): string {
+    const base = this.slugify(name);
+    let slug = base;
+    let n = 2;
+    while (taken.has(slug)) {
+      const suffix = `-${n}`;
+      slug = `${base.slice(0, Math.max(1, MAX_SLUG_LENGTH - suffix.length))}${suffix}`;
+      n += 1;
+    }
+    taken.add(slug);
+    return slug;
   }
 
   /**
