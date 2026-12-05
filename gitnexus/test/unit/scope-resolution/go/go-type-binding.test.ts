@@ -90,6 +90,46 @@ func main() {
     expect(concreteMatch).toBeDefined();
   });
 
+  it('preserves pkg.Type qualifier for var-spec composite literal constructors', () => {
+    const src = `package main
+func main() {
+  var saver api.Saver = store.GoodStore{}
+  _ = saver
+}`;
+    const matches = emitGoScopeCaptures(src, 'main.go');
+    const qMatch = matches.find(
+      (m) =>
+        m['@type-binding.constructor'] !== undefined &&
+        m['@type-binding.name']?.text === 'saver' &&
+        m['@type-binding.type']?.text === 'store.GoodStore',
+    );
+    expect(qMatch).toBeDefined();
+    if (!qMatch) return;
+    expect(interpretGoTypeBinding(qMatch)).toEqual({
+      boundName: 'saver',
+      rawTypeName: 'GoodStore',
+      source: 'constructor-inferred',
+    });
+  });
+
+  it('synthesizes member-access bindings for short var and untyped var selector chains', () => {
+    const src = `package main
+func main() {
+  addr := user.Address
+  var city = user.Address.City
+  _ = addr
+  _ = city
+}`;
+    const matches = emitGoScopeCaptures(src, 'main.go');
+    const memberBindings = matches
+      .filter((m) => m['@type-binding.member-access'] !== undefined)
+      .map((m) => interpretGoTypeBinding(m));
+    expect(memberBindings).toEqual([
+      { boundName: 'city', rawTypeName: 'user.Address.City', source: 'assignment-inferred' },
+      { boundName: 'addr', rawTypeName: 'user.Address', source: 'assignment-inferred' },
+    ]);
+  });
+
   it('supplements generic type constructor: Box[User]{}', () => {
     const src = `package main
 type User struct{}

@@ -22,6 +22,7 @@ jobs:
       fail-fast: false
       matrix:
         include:
+          - { provider: go, label: Go }
           - { provider: java, label: Java }
           - { provider: typescript, label: TypeScript }
     runs-on: ubuntu-latest
@@ -37,6 +38,11 @@ jobs:
           # Coverage evidence is limited to sources changed in the tested merge tree.
           fetch-depth: 2
           persist-credentials: false
+      - uses: actions/setup-go@924ae3a1cded613372ab5595356fb5720e22ba16 # v6.5.0
+        if: matrix.provider == 'go'
+        with:
+          go-version: '1.23'
+          cache: false
       - uses: actions/setup-java@d1374f8ac74474200d16ef8ecee22c7ae7a51880 # v6.3.0
         if: matrix.provider == 'java'
         with:
@@ -560,7 +566,7 @@ jobs:
     env:
       GITNEXUS_REQUIRE_FTS: '1'
       # Mirrors .github/scripts/conformance-providers.cjs; a pin test keeps them equal.
-      CONFORMANCE_PROVIDERS: java typescript
+      CONFORMANCE_PROVIDERS: go java typescript
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -632,6 +638,13 @@ jobs:
         if: ${{ !cancelled() && github.event_name == 'pull_request' && fromJSON(inputs.plan).run.conformance }}
         # Keep Vitest's line and branch inventory separate from the combined Sonar LCOV.
         run: install -D -m 644 gitnexus/coverage/lcov.info "$RUNNER_TEMP/lcov/gitnexus/coverage/vitest-lcov.info"
+      - name: Download Go conformance coverage
+        id: go-lcov-download
+        if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
+        uses: ./.github/actions/download-test-artifact
+        with:
+          name: go-conformance-coverage
+          path: ${{ runner.temp }}/go-conformance-coverage
       - name: Download Java conformance coverage
         id: java-lcov-download
         if: ${{ !cancelled() && fromJSON(inputs.plan).run.conformance && needs.compiler-conformance.result == 'success' }}
@@ -648,7 +661,7 @@ jobs:
           path: ${{ runner.temp }}/typescript-conformance-coverage
       - name: Add compiler conformance to the CLI LCOV report
         id: conformance-lcov
-        if: ${{ !cancelled() && steps.java-lcov-download.outcome == 'success' && steps.typescript-lcov-download.outcome == 'success' }}
+        if: ${{ !cancelled() && steps.go-lcov-download.outcome == 'success' && steps.java-lcov-download.outcome == 'success' && steps.typescript-lcov-download.outcome == 'success' }}
         working-directory: gitnexus
         run: |
           test -s coverage/lcov.info

@@ -244,8 +244,8 @@
     "digest": "5178178770dc01525d5fe29cfc88e5c59fe71f87f235855b1bb5d71dd479fa70"
   },
   "go-method-chain-binding/cmd/main.go": {
-    "captureGroups": 22,
-    "digest": "3b23b286ee2da646434fac5eb98199422fb2701d962a62840bb83961ec134987"
+    "captureGroups": 23,
+    "digest": "beafad58c1d86521213521fdf410dcf5b909cfb552da3af252cd56038a1f0316"
   },
   "go-method-chain-binding/models/user.go": {
     "captureGroups": 24,
@@ -376,8 +376,8 @@
     "digest": "b63d9f87f84b4bdab8bab924fe116502dddaf871b2d1ffb00618a6799abb811b"
   },
   "go-pointer-receiver-field-chain/handlers/handler.go": {
-    "captureGroups": 116,
-    "digest": "254658321a3f168f67e9f9d83887f45413daba82da279a3168f5880acd68aca3"
+    "captureGroups": 117,
+    "digest": "5dc2ceae18486131d43d95f1bf79037fd1d5215d811d57b83b439c18906729c2"
   },
   "go-pointer-receiver-field-chain/repository/repo.go": {
     "captureGroups": 20,
@@ -537,7 +537,7 @@
   },
   "go-structural-interface-cross-package/cmd/main.go": {
     "captureGroups": 33,
-    "digest": "4392284404a0cc21f355ce851bbd481b44dd4fa6bef94bfdc07be423ea433d79"
+    "digest": "339c560aab2b557a4d1212dfb67ccecb849e4d8171c8a52736dae664fdc85b1c"
   },
   "go-structural-interface-cross-package/contracts/read_closer.go": {
     "captureGroups": 6,

@@ -73,6 +73,11 @@ export function interpretGoTypeBinding(captures: CaptureMatch): ParsedTypeBindin
     // Preserve dotted names for cross-package return-type chains.
     source = 'return-annotation';
     normalizedType = normalizeGoReturnType(type);
+  } else if (captures['@type-binding.member-access'] !== undefined) {
+    source = 'assignment-inferred';
+    // Keep the dotted receiver.field chain (`user.Address`) intact so the
+    // compound-receiver resolver can walk each step rather than dropping the base.
+    normalizedType = type.trim();
   } else if (captures['@type-binding.alias'] !== undefined) {
     source = 'assignment-inferred';
     normalizedType = normalizeGoTypeName(type);

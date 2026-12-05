@@ -465,6 +465,7 @@ describe('GitHub Actions coverage reports', () => {
     expect(merge['continue-on-error']).toBeUndefined();
     expect(web['continue-on-error']).toBeUndefined();
     for (const name of [
+      'Download Go conformance coverage',
       'Download Java conformance coverage',
       'Download TypeScript conformance coverage',
       'Add compiler conformance to the CLI LCOV report',
@@ -473,7 +474,7 @@ describe('GitHub Actions coverage reports', () => {
     ]) {
       expect(step(name).if).toContain('!cancelled()');
     }
-    for (const provider of ['Java', 'TypeScript']) {
+    for (const provider of ['Go', 'Java', 'TypeScript']) {
       const download = step('Download ' + provider + ' conformance coverage');
       expect(download.if).toContain('fromJSON(inputs.plan).run.conformance');
       expect(download.if).toContain("needs.compiler-conformance.result == 'success'");
@@ -500,16 +501,20 @@ describe('GitHub Actions coverage reports', () => {
   });
 
   it.skipIf(process.platform === 'win32')(
-    'appends Java and TypeScript hits and requires the CLI report',
+    'appends Go, Java, and TypeScript hits and requires the CLI report',
     () => {
       temp = mkdtempSync(path.join(tmpdir(), 'sonar-conformance-coverage-'));
       const coverage = path.join(temp, 'coverage');
+      const go = path.join(temp, 'go-conformance-coverage');
       const java = path.join(temp, 'java-conformance-coverage');
       mkdirSync(coverage);
+      mkdirSync(go);
       mkdirSync(java);
       const typescript = path.join(temp, 'typescript-conformance-coverage');
       mkdirSync(typescript);
       const source = 'SF:src/index.ts\nDA:1,0\nend_of_record\n';
+      const goSource = 'SF:src/go.ts\nDA:4,1\nend_of_record\n';
+      writeFileSync(path.join(go, 'lcov.info'), goSource);
       const javaSource = 'SF:src/ingestion.ts\nDA:2,1\nend_of_record\n';
       writeFileSync(path.join(java, 'lcov.info'), javaSource);
       const tsSource = 'SF:src/typescript.ts\nDA:3,1\nend_of_record\n';
@@ -530,7 +535,7 @@ describe('GitHub Actions coverage reports', () => {
       writeFileSync(path.join(coverage, 'lcov.info'), source);
       expect(combine().status).toBe(0);
       expect(readFileSync(path.join(coverage, 'lcov.info'), 'utf8')).toBe(
-        source + javaSource + tsSource,
+        source + goSource + javaSource + tsSource,
       );
     },
   );

@@ -1,0 +1,8 @@
+{
+  "diagnosticsOnly": ["go-make-builtin"],
+  "compilerExclusions": {
+    "go-map-range": "Legacy GOPATH layout (`import \"models\"`) without `go.mod` is rejected by the default module toolchain; covered by Go integration tests.",
+    "go-structural-interface-cross-package": "GitNexus statically narrows `var saver api.Saver = store.GoodStore{}` to `store.GoodStore.Save`, whereas `go/types` selects interface method `api.Saver.Save`; covered by Go integration tests.",
+    "go-structural-interface-dispatch": "GitNexus statically narrows `var repo Repository = SqlRepository{}` to `SqlRepository.Save`, whereas `go/types` selects interface method `Repository.Save`; covered by Go integration tests."
+  }
+}

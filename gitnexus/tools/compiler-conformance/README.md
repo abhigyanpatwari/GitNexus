@@ -118,6 +118,12 @@ node tools/compiler-conformance/typescript/compiler-report.mjs path/to/project C
 node tools/compiler-conformance/compare.mjs compiler.json analyzer.json
 ```
 
+## Go fixtures
+
+After `npm run build`, run `node tools/compiler-conformance/go/check.mjs` (or `npm run test:conformance:go`) from `gitnexus/` with Go 1.23+ on `PATH` (or `GO=/path/to/go`). It runs the oracle unit and negative controls (`controls.test.mjs`), then compares every `go-*` project under `test/fixtures/compiler-conformance/` and `test/fixtures/lang-resolution/`. Pass one or more project directories to compare only those fixtures.
+
+See [the Go conformance guide](go/README.md) for report fields, offline stdlib loading, diagnostics pinning (`go/diagnostics.json`), and `diagnosticsOnly` / `compilerExclusions` entries (`go/projects.json`).
+
 ## Coverage credit and adding a provider
 
 On pull requests, each `compiler-conformance` run records which `src/**/*.ts` lines and branches it executed, and the changed-code coverage gate counts them with the Vitest results. A run writes two files to its `<id>-conformance-coverage` artifact. `lcov.info` is appended to the CLI LCOV that SonarCloud reads. `source-coverage.json` comes from `report-source-coverage.mjs`, which maps the run's V8 counters through the `dist` source maps with the mapper Vitest uses. `.github/scripts/conformance-coverage-evidence.cjs` ORs the lines and uniquely matched branch outcomes of every report into the Vitest baseline. Gate runs with no report, or with a listed report that is missing, fail.

@@ -84,6 +84,10 @@ it.each([
   [['gitnexus/test/fixtures/javascript/example.js'], ['quality', 'cli']],
   [['gitnexus/test/fixtures/java/Example.java'], ['quality', 'cli', 'conformance']],
   [
+    ['gitnexus/test/fixtures/lang-resolution/go-calls/cmd/main.go'],
+    ['quality', 'cli', 'conformance'],
+  ],
+  [
     ['gitnexus/tools/compiler-conformance/typescript/compare.mjs'],
     ['quality', 'cli', 'conformance'],
   ],
@@ -512,6 +516,7 @@ describe('release reuse', () => {
   it.each([
     [[], [], []],
     [['quality / typecheck'], [], ['cli', 'conformance']],
+    [['tests / Go compiler conformance'], [], ['cli', 'conformance']],
     [['tests / Java compiler conformance'], [], ['cli', 'conformance']],
     [['tests / TypeScript compiler conformance'], [], ['cli', 'conformance']],
     [[], ['coverage-reports'], ['cli', 'conformance', 'web']],
