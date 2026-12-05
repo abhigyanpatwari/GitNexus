@@ -69,6 +69,7 @@ import type {
   SymbolDefinition,
   TypeRef,
 } from 'gitnexus-shared';
+import { importEdgeFiles, importEdgeNamesFiles } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
@@ -79,8 +80,9 @@ import { createNamespaceTargetCache } from '../scope/namespace-target-cache.js';
 import {
   bindsTypeParameter,
   findClassBindingInScope,
+  qualifiedNameFallbackIds,
   findEnclosingClassDef,
-  isReceiverOwnedButUnbound,
+  inspectOwnedReceiver,
   findExportedDef,
   namespaceImportAllowsMember,
   findExportedDefIncludingImportedNames,
@@ -226,6 +228,7 @@ type ReceiverBoundProviderSubset = Pick<
   | 'reportedUnboundReceiverNames'
   | 'hoistedTypeBindingsRequireOwner'
   | 'stripReceiverCastExpressions'
+  | 'castsAreTypeAssertions'
   | 'constructionSyntax'
   | 'isTypeApplicationCall'
   | 'stripTypePreservingDecoration'
@@ -468,8 +471,11 @@ function namesLibraryType(
  *   unresolved third-party package and an in-program module the resolver
  *   missed look the same here.
  * - `bound` — anything else: a parameter, a local, a resolved import.
+ *
+ * Exported for the reader-parity tests, which compare grouped and per-file
+ * import storage.
  */
-function baseRooting(
+export function baseRooting(
   inScope: ScopeId,
   base: string,
   scopes: ScopeResolutionIndexes,
@@ -480,10 +486,32 @@ function baseRooting(
   const owner = claim.scope;
   if (owner === undefined || claim.bindings.length > 0) return 'bound';
   const edges = claim.imports;
-  if (edges.length === 0 || edges.some((edge) => edge.targetFile !== null)) return 'bound';
+  if (edges.length === 0 || edges.some((edge) => importEdgeNamesFiles(edge))) return 'bound';
   return evidence.importsLibraryModule?.(owner.filePath, base) === true
     ? 'library-import'
     : 'unresolved-import';
+}
+
+/** The files a module scope imports as a namespace under `name`, in
+ * statement order, each once. */
+export function namespaceImportTargets(
+  moduleScope: ScopeId,
+  name: string,
+  scopes: ScopeResolutionIndexes,
+): readonly string[] {
+  // A module import can name hundreds of files: dedupe through a set, not by
+  // scanning the list, while keeping first-seen order.
+  const out: string[] = [];
+  const seen = new Set<string>();
+  for (const edge of scopes.imports.statementsAt(moduleScope) ?? []) {
+    if (edge.kind !== 'namespace' || edge.localName !== name) continue;
+    for (const targetFile of importEdgeFiles(edge, scopes.imports)) {
+      if (seen.has(targetFile)) continue;
+      seen.add(targetFile);
+      out.push(targetFile);
+    }
+  }
+  return out;
 }
 
 /**
@@ -930,14 +958,7 @@ function emitReceiverBoundCallsInPass(
       return namespaceTarget === undefined ? [] : [namespaceTarget];
     }
     const moduleScope = index.moduleScopeByFile.get(file);
-    if (moduleScope === undefined) return [];
-    const out: string[] = [];
-    for (const edge of scopes.imports.edgesAt(moduleScope.id) ?? []) {
-      if (edge.kind !== 'namespace' || edge.localName !== name || edge.targetFile === null)
-        continue;
-      if (!out.includes(edge.targetFile)) out.push(edge.targetFile);
-    }
-    return out;
+    return moduleScope === undefined ? [] : namespaceImportTargets(moduleScope.id, name, scopes);
   };
   type ChainCursor =
     | { readonly files: readonly string[] }
@@ -1115,6 +1136,7 @@ function emitReceiverBoundCallsInPass(
     lookupOwnedMethods: (ownerId: string, memberName: string) =>
       model.methods.lookupAllByOwner(ownerId, memberName),
     stripReceiverCastExpressions: provider.stripReceiverCastExpressions === true,
+    castsAreTypeAssertions: provider.castsAreTypeAssertions === true,
     constructionSyntax: provider.constructionSyntax,
     isTypeApplicationCall: provider.isTypeApplicationCall,
     stripTypePreservingDecoration: provider.stripTypePreservingDecoration,
@@ -1271,6 +1293,24 @@ function emitReceiverBoundCallsInPass(
     ? isUnreachableByInstanceDispatch
     : provider.isStaticOnly;
   const excludeFromClass = (method: SymbolDefinition) => !isUnreachableByInstanceDispatch(method);
+  const findFoldedMember = (
+    ownerId: string,
+    memberName: string,
+    site: ReferenceSite,
+    selected?: SymbolDefinition,
+  ): { member?: SymbolDefinition; ambiguousOwnerId?: string } => {
+    if (selected) return { member: selected };
+    for (const id of [ownerId, ...scopes.methodDispatch.mroFor(ownerId)]) {
+      const member =
+        site.kind === 'call' || separateReceiverKinds
+          ? pickFirstNonStaticOnly(id, memberName, site, model, provider, excludeFromInstance)
+          : findOwnedMember(id, memberName, model);
+      if (member === OVERLOAD_AMBIGUOUS) return { ambiguousOwnerId: id };
+      // An excluded member cannot hide an instance member farther up the MRO.
+      if (member !== undefined && member !== STATIC_ONLY_FILTERED) return { member };
+    }
+    return {};
+  };
 
   const missingReceiverSubtypeDecision = (
     typeRef: TypeRef,
@@ -1363,6 +1403,12 @@ function emitReceiverBoundCallsInPass(
    * edge, and skipped WITHOUT descending, because its own subtypes inherit the
    * mismatch.
    * Every uncertainty keeps the target — see `generic-instantiation.ts`.
+   *
+   * When a collected target is the enclosing caller itself (decorator holding
+   * its own interface-typed delegate, recursive structure walking an
+   * interface-typed child, …), the edge is KEPT and emitted with reason
+   * `interface-dispatch-self` so cycle/impact consumers can filter the
+   * over-approx self-loop without losing a nested-decorator target (#2836).
    */
   const emitInterfaceDispatchFor = (
     ownerDef: SymbolDefinition,
@@ -1825,6 +1871,79 @@ function emitReceiverBoundCallsInPass(
       const receiverName = site.explicitReceiver.name;
       const memberName = site.name;
       const siteKey = `${parsed.filePath}:${site.atRange.startLine}:${site.atRange.startCol}`;
+      // A compound receiver and a local bound to the same chain have the same
+      // member, overload and interface-dispatch semantics (#1756, #2813, #2832).
+      // Fan-out uses the folded receiver type and its primary edge's confidence.
+      const emitFoldedMember = (owner: SymbolDefinition, spelling: string | undefined): boolean => {
+        const languageResolution =
+          provider.receiverMemberLookupCoversAllCalls === true && site.kind === 'call'
+            ? provider.resolveReceiverMember?.(owner, memberName, site, scopes, model)
+            : undefined;
+        if (suppressProviderResult(languageResolution, site, parsed.filePath)) return true;
+        providerSelectedMember = languageResolution?.kind === 'resolved';
+        const { member, ambiguousOwnerId } = findFoldedMember(
+          owner.nodeId,
+          memberName,
+          site,
+          languageResolution?.kind === 'resolved' ? languageResolution.definition : undefined,
+        );
+        if (ambiguousOwnerId !== undefined) {
+          recordReceiverOverloadSuppression(
+            options.recordResolutionOutcome,
+            parsed.filePath,
+            site,
+            ambiguousOwnerId,
+            memberName,
+            model,
+            provider,
+            options.recordSourceBinding,
+            outcomeContext,
+            excludeFromInstance,
+          );
+          handledSites.add(siteKey);
+          return true;
+        }
+        if (member === undefined) return false;
+        if (
+          !suppressDeletedCallTarget(
+            options.recordResolutionOutcome,
+            parsed.filePath,
+            site,
+            member,
+            options.recordSourceBinding,
+          )
+        ) {
+          recordMember(member);
+          if (
+            tryEmitEdge(
+              graph,
+              scopes,
+              nodeLookup,
+              site,
+              member,
+              member.filePath === parsed.filePath ? 'global' : 'import-resolved',
+              seen,
+              0.85,
+              collapse,
+              calleeCapture,
+            )
+          )
+            emitted++;
+          emitted += emitInterfaceDispatchFor(
+            owner,
+            memberName,
+            member,
+            site,
+            0.85,
+            calleeCapture,
+            spelling,
+            parsed.filePath,
+          );
+        }
+        handledSites.add(siteKey);
+        return true;
+      };
+
       // A duplicate capture (or a call's own callee read) repeats the member
       // on the same receiver; an outer call that starts where its inner one
       // does (`a.f().f()`) has the inner call as its receiver.
@@ -1919,15 +2038,7 @@ function emitReceiverBoundCallsInPass(
         }
       }
 
-      // ── owned-but-unbound receiver ───────────────────────────────
-      // The language declared this scope REBINDS the receiver and gave
-      // it no type — a JS/TS ordinary `function`, whose `this` comes
-      // from the call site (#2701). No enclosing type can be its type,
-      // so this is a definitive negative, not a miss: suppress the site
-      // instead of letting the receiver-blind lexical fallback in
-      // `lookupCore` match the enclosing class's member by name.
-      // No-op for every language that leaves `Scope.ownsReceivers` unset.
-      if (isReceiverOwnedButUnbound(site.inScope, baseName, scopes)) {
+      const suppressOwnedButUnbound = (): void => {
         options.recordSourceBinding?.(site, {
           status: 'blocked',
           targetDefIds: [],
@@ -1943,6 +2054,87 @@ function emitReceiverBoundCallsInPass(
           candidateIds: [],
           siteKind: site.kind,
         });
+        handledSites.add(siteKey);
+      };
+
+      // ── owned-but-unbound / class-static owned receiver ──────────
+      // The language declared this scope REBINDS the receiver and gave
+      // it no type — a JS/TS ordinary `function`, whose `this` comes
+      // from the call site (#2701), OR a class-static initializer block
+      // (`ownsClassStaticReceiver`), whose `this` resolves strictly to
+      // static members of its immediate enclosing class (+ MRO).
+      // No-op for every language that leaves `Scope.ownsReceivers` unset.
+      const ownedReceiver =
+        baseName === undefined
+          ? ({ kind: 'none' } as const)
+          : inspectOwnedReceiver(site.inScope, baseName, scopes);
+      if (ownedReceiver.kind === 'unbound') {
+        suppressOwnedButUnbound();
+        continue;
+      }
+
+      if (ownedReceiver.kind === 'class-static' && receiverName === baseName) {
+        const result = resolveClassStaticMember({
+          ownedScopeId: ownedReceiver.scope.id,
+          memberName,
+          site,
+          filePath: parsed.filePath,
+          scopes,
+          model,
+          provider,
+          excludeFromClass,
+          suppressProviderResult,
+        });
+        if (result.kind === 'no-enclosing-class') {
+          suppressOwnedButUnbound();
+          continue;
+        }
+        if (result.kind === 'handled') continue;
+        if (result.kind === 'ambiguous') {
+          recordReceiverOverloadSuppression(
+            options.recordResolutionOutcome,
+            parsed.filePath,
+            site,
+            result.ownerId,
+            memberName,
+            model,
+            provider,
+            options.recordSourceBinding,
+            outcomeContext,
+          );
+          handledSites.add(siteKey);
+          continue;
+        }
+        if (
+          result.memberDef !== undefined &&
+          !suppressDeletedCallTarget(
+            options.recordResolutionOutcome,
+            parsed.filePath,
+            site,
+            result.memberDef,
+            options.recordSourceBinding,
+          )
+        ) {
+          providerSelectedMember = result.providerSelected;
+          const reason = edgeReasonForMember(site.kind, result.memberDef.filePath, parsed.filePath);
+          const confidence = site.kind === 'write' || site.kind === 'read' ? 1.0 : 0.85;
+          recordMember(result.memberDef);
+          const ok = tryEmitEdge(
+            graph,
+            scopes,
+            nodeLookup,
+            site,
+            result.memberDef,
+            reason,
+            seen,
+            confidence,
+            collapse,
+            calleeCapture,
+          );
+          if (ok) emitted++;
+        }
+        // Always mark handled (whether static member resolved or was excluded
+        // as instance-only / outer-class) so lexical fallback cannot leak.
         handledSites.add(siteKey);
         continue;
       }
@@ -2191,142 +2383,21 @@ function emitReceiverBoundCallsInPass(
         }
         const currentClass = resolved?.def;
         compoundReceiverUnresolved = currentClass === undefined;
-        if (resolved !== undefined && currentClass !== undefined) {
-          const languageResolution =
-            provider.receiverMemberLookupCoversAllCalls === true && site.kind === 'call'
-              ? provider.resolveReceiverMember?.(currentClass, memberName, site, scopes, model)
-              : undefined;
-          if (suppressProviderResult(languageResolution, site, parsed.filePath)) continue;
-          providerSelectedMember = languageResolution?.kind === 'resolved';
-          const chain = [currentClass.nodeId, ...scopes.methodDispatch.mroFor(currentClass.nodeId)];
-          let memberDef =
-            languageResolution?.kind === 'resolved' ? languageResolution.definition : undefined;
-          let ambiguousOwnerId: string | undefined;
-          // Static-only filter (#1756 / U3): same shape as Case 4's
-          // overload-aware chain walk (skip-and-walk-on). When
-          // an owner's resolved candidate is static-only (Kotlin
-          // companion-promoted), continue to the next ancestor in
-          // the MRO chain so a legitimate instance member can bind.
-          // If the entire chain is static-only, no edge is emitted —
-          // unlike Case 4, Case 0 does NOT mark the site handled in
-          // that situation because compound receivers (`a.b.c()`)
-          // are not pre-emitted by `emitReferencesViaLookup` (the
-          // reference index has no compound-receiver entry for
-          // shapes like `Logger.create("a")`), so there's no wrong
-          // target to suppress.
-          for (const ownerId of memberDef === undefined ? chain : []) {
-            const picked =
-              site.kind === 'call'
-                ? pickFirstNonStaticOnly(ownerId, memberName, site, model, provider)
-                : findOwnedMember(ownerId, memberName, model);
-            if (picked === OVERLOAD_AMBIGUOUS) {
-              ambiguousOwnerId = ownerId;
-              break;
-            }
-            if (picked === STATIC_ONLY_FILTERED || picked === undefined) {
-              continue;
-            }
-            memberDef = picked;
-            break;
-          }
-          if (ambiguousOwnerId !== undefined) {
-            recordReceiverOverloadSuppression(
-              options.recordResolutionOutcome,
-              parsed.filePath,
-              site,
-              ambiguousOwnerId,
-              memberName,
-              model,
-              provider,
-              options.recordSourceBinding,
-              outcomeContext,
-            );
-            handledSites.add(siteKey);
-            continue;
-          }
-          if (memberDef !== undefined) {
-            if (
-              suppressDeletedCallTarget(
-                options.recordResolutionOutcome,
-                parsed.filePath,
-                site,
-                memberDef,
-                options.recordSourceBinding,
-              )
-            ) {
-              handledSites.add(siteKey);
-              continue;
-            }
-            recordMember(memberDef);
-            const ok = tryEmitEdge(
-              graph,
-              scopes,
-              nodeLookup,
-              site,
-              memberDef,
-              memberDef.filePath !== parsed.filePath ? 'import-resolved' : 'global',
-              seen,
-              0.85,
-              collapse,
-              calleeCapture,
-            );
-            if (ok) emitted++;
-            // Interface dispatch, exactly as Case 4 does it (#2813). When the
-            // folded receiver type is an Interface, the primary edge above
-            // lands on the interface's own method DECLARATION; these secondary
-            // edges are what reach the implementations.
-            //
-            // Case 4 had this and Case 0 did not, which made the gap a property
-            // of receiver SYNTAX rather than of types: a struct-field receiver
-            // (`s.orderRepo`) contains a dot, so it always takes Case 0, while
-            // the same interface reached through a local or parameter is a bare
-            // name and reaches Case 4. Field-held interfaces — dependency
-            // injection, in other words — were the half that silently lost every
-            // implementation edge.
-            //
-            // `currentClass` is the receiver's own folded type, matching what
-            // Case 4 passes. `emitInterfaceDispatchFor` self-gates on
-            // `ownerDef.type !== 'Interface'`, so this is inert for every
-            // concrete receiver and needs no language check of its own — a
-            // member whose owner resolved to a Struct emits nothing extra.
-            //
-            // Confidence mirrors THIS case's own primary emit above — the 0.85
-            // literal — so a site's dispatch edges never claim more certainty
-            // than the edge they hang off.
-            //
-            // Case 4 passes a site.kind-dependent value instead (1.0 for
-            // read/write, `:1399-1405`) because ITS primary varies the same way.
-            // Case 0 does branch on `site.kind` when picking the member
-            // (`:713-716`), it simply does not vary reason/confidence with it,
-            // so there is no 1.0 arm here to mirror. That leaves a read/write
-            // ACCESSES through a compound receiver at 0.85 while the same access
-            // through a bare name is 1.0 — a PRE-EXISTING difference between the
-            // two cases' primaries, not something this fan-out introduces.
-            // Deliberately not "fixed" here: changing Case 0's primary
-            // confidence is a separate behavioural change affecting every
-            // language, and is out of scope for #2813.
-            //
-            // The instantiation the FOLD typed this receiver from — the
-            // declared spelling of `this.repo` / `svc.get().repo`, which the
-            // folded class alone no longer carries (#2912).
-            emitted += emitInterfaceDispatchFor(
-              currentClass,
-              memberName,
-              memberDef,
-              site,
-              0.85,
-              calleeCapture,
-              resolved.declaredSpelling,
-              parsed.filePath,
-            );
-            // Always mark handled when the site was resolved, even
-            // if the edge was deduplicated (collapse mode), so
-            // `emitReferencesViaLookup` doesn't re-emit from the
-            // reference index.
-            handledSites.add(siteKey);
-            continue;
-          }
+        if (
+          resolved !== undefined &&
+          currentClass !== undefined &&
+          emitFoldedMember(currentClass, resolved.declaredSpelling)
+        ) {
+          continue;
         }
+      }
+
+      if (ownedReceiver.kind === 'class-static') {
+        // Unresolved compound chain rooted at a class-static receiver (e.g.
+        // `this.leak().foo()` or unmodeled `this.create().run()`): block
+        // lexical fallback so no spurious edge leaks out of the static block.
+        handledSites.add(siteKey);
+        continue;
       }
 
       // ── Case 0.5: implicit `this` receiver ───────────────────────
@@ -2777,9 +2848,7 @@ function emitReceiverBoundCallsInPass(
         let ambiguousOwnerId: string | undefined;
         for (const ownerId of memberDef ? [] : chain) {
           let picked: ReturnType<typeof pickFirstNonStaticOnly>;
-          if (site.kind !== 'call') {
-            picked = findOwnedMember(ownerId, memberName, model);
-          } else if (separateReceiverKinds) {
+          if (separateReceiverKinds) {
             picked = pickFirstNonStaticOnly(
               ownerId,
               memberName,
@@ -2788,8 +2857,10 @@ function emitReceiverBoundCallsInPass(
               provider,
               excludeFromClass,
             );
-          } else {
+          } else if (site.kind === 'call') {
             picked = pickOverload(ownerId, memberName, site, model, provider);
+          } else {
+            picked = findOwnedMember(ownerId, memberName, model);
           }
           if (picked === STATIC_ONLY_FILTERED) continue;
           if (picked === OVERLOAD_AMBIGUOUS) {
@@ -2824,6 +2895,7 @@ function emitReceiverBoundCallsInPass(
             provider,
             options.recordSourceBinding,
             outcomeContext,
+            separateReceiverKinds ? excludeFromClass : undefined,
           );
           handledSites.add(siteKey);
           continue;
@@ -3070,136 +3142,12 @@ function emitReceiverBoundCallsInPass(
           );
         }
         const ownerDef = resolved?.def;
-        if (resolved !== undefined && ownerDef !== undefined) {
-          const languageResolution =
-            provider.receiverMemberLookupCoversAllCalls === true && site.kind === 'call'
-              ? provider.resolveReceiverMember?.(ownerDef, memberName, site, scopes, model)
-              : undefined;
-          if (suppressProviderResult(languageResolution, site, parsed.filePath)) continue;
-          providerSelectedMember = languageResolution?.kind === 'resolved';
-          const chain = [ownerDef.nodeId, ...scopes.methodDispatch.mroFor(ownerDef.nodeId)];
-          let memberDef =
-            languageResolution?.kind === 'resolved' ? languageResolution.definition : undefined;
-          let ambiguousOwnerId: string | undefined;
-          // Static-only filter (#1756 / U3): mirrors Case 0's
-          // overload-aware chain walk. When
-          // a static-only candidate is found at an ancestor, walk on
-          // so a legitimate instance member can bind. If the entire
-          // chain is static-only, no edge is emitted (Case 3b is fed
-          // by chain-typebinding receivers, not pre-emitted by
-          // `emitReferencesViaLookup` for compound shapes, so no
-          // handled-site marker is needed for chain-only-static).
-          for (const ownerId of memberDef === undefined ? chain : []) {
-            const picked =
-              site.kind === 'call'
-                ? pickFirstNonStaticOnly(ownerId, memberName, site, model, provider)
-                : findOwnedMember(ownerId, memberName, model);
-            if (picked === OVERLOAD_AMBIGUOUS) {
-              ambiguousOwnerId = ownerId;
-              break;
-            }
-            if (picked === STATIC_ONLY_FILTERED || picked === undefined) {
-              continue;
-            }
-            memberDef = picked;
-            break;
-          }
-          if (ambiguousOwnerId !== undefined) {
-            recordReceiverOverloadSuppression(
-              options.recordResolutionOutcome,
-              parsed.filePath,
-              site,
-              ambiguousOwnerId,
-              memberName,
-              model,
-              provider,
-              options.recordSourceBinding,
-              outcomeContext,
-            );
-            handledSites.add(siteKey);
-            continue;
-          }
-          if (memberDef !== undefined) {
-            if (
-              suppressDeletedCallTarget(
-                options.recordResolutionOutcome,
-                parsed.filePath,
-                site,
-                memberDef,
-                options.recordSourceBinding,
-              )
-            ) {
-              handledSites.add(siteKey);
-              continue;
-            }
-            recordMember(memberDef);
-            const ok = tryEmitEdge(
-              graph,
-              scopes,
-              nodeLookup,
-              site,
-              memberDef,
-              memberDef.filePath !== parsed.filePath ? 'import-resolved' : 'global',
-              seen,
-              0.85,
-              collapse,
-              calleeCapture,
-            );
-            if (ok) emitted++;
-            // Interface dispatch, exactly as Cases 0 and 4 do it (#2832). Case
-            // 3b folds a chain to a receiver type through the SAME
-            // `resolveCompoundReceiverClass` call and the same MRO walk Case 0
-            // uses, so when that fold lands on an Interface the primary edge
-            // above names the interface's own bodiless DECLARATION and nothing
-            // reaches the implementations.
-            //
-            // Leaving 3b out made the fan-out a property of how the receiver
-            // was SPELLED rather than of what it resolved to: `d.repo.save()`
-            // took Case 0 and fanned out, while binding the identical field to
-            // a local first (`const r = d.repo; r.save()`) took Case 3b and
-            // did not. #2829 closed that gap for Case 0 and left this half of
-            // it open (#2832).
-            //
-            // `ownerDef` is the receiver's own folded type — matching Case 0's
-            // `currentClass` and Case 4's `ownerDef` — NOT the owner of the
-            // member the MRO walk settled on. That distinction matters: a
-            // receiver that folds to a concrete class merely INHERITING an
-            // interface method must not fan out, because its runtime type is
-            // that class. `emitInterfaceDispatchFor` self-gates on
-            // `ownerDef.type !== 'Interface'`, so this is inert for every
-            // concrete receiver and needs no language check of its own.
-            //
-            // That gate is deliberately narrower than "the primary landed on
-            // something bodiless": a chain folding to an ABSTRACT class also
-            // dead-ends on a declaration-only member and does NOT fan out
-            // here. Widening it to `|| isDeclarationOnly(memberDef)` would
-            // cover that, but it changes Cases 0 and 4 identically and for
-            // every language, so it is not #2832's to make.
-            //
-            // Confidence mirrors THIS case's own primary emit above — the 0.85
-            // literal — so a site's dispatch edges never claim more certainty
-            // than the edge they hang off. Case 4 passes a site.kind-dependent
-            // value instead because ITS primary varies that way; Case 3b's
-            // primary, like Case 0's, does not, so there is no 1.0 arm here to
-            // mirror.
-            // Same fold, same recovered spelling as Case 0.
-            emitted += emitInterfaceDispatchFor(
-              ownerDef,
-              memberName,
-              memberDef,
-              site,
-              0.85,
-              calleeCapture,
-              resolved.declaredSpelling,
-              parsed.filePath,
-            );
-            // Always mark handled when the site was resolved, even
-            // if the edge was deduplicated (collapse mode), so
-            // `emitReferencesViaLookup` doesn't re-emit from the
-            // reference index.
-            handledSites.add(siteKey);
-            continue;
-          }
+        if (
+          resolved !== undefined &&
+          ownerDef !== undefined &&
+          emitFoldedMember(ownerDef, resolved.declaredSpelling)
+        ) {
+          continue;
         }
       }
 
@@ -3259,6 +3207,7 @@ function emitReceiverBoundCallsInPass(
                 typeLookup,
                 namespaceMemberVisible,
               ));
+        let rejectedContextType = false;
         let ownerDef =
           qualifiedOwner === undefined
             ? classBindingOfSimpleType(typeRef, typeApplication ?? typeRef.rawName, typeLookup)
@@ -3278,7 +3227,11 @@ function emitReceiverBoundCallsInPass(
         // have named it at all. The lookup above already answered that case on
         // grounds; re-asking it here without any would undo them.
         if (ownerDef === undefined && qualifiedOwner !== null && typeApplication === undefined) {
-          const qnameIds = scopes.qualifiedNames.get(typeRef.rawName);
+          const qnameIds = qualifiedNameFallbackIds(typeRef.rawName, site.inScope, scopes);
+          // Do not let the final reference emitter reconnect a receiver whose
+          // only name matches belong to context files outside this pass.
+          rejectedContextType =
+            qnameIds.length === 0 && scopes.qualifiedNames.get(typeRef.rawName).length > 0;
           if (qnameIds.length === 1) {
             const qdef = scopes.defs.get(qnameIds[0]!);
             if (qdef !== undefined && isClassLike(qdef.type)) {
@@ -3317,11 +3270,14 @@ function emitReceiverBoundCallsInPass(
             { ...fileCompoundOpts, receiverChain: site.receiverChain },
           );
         }
-        // A qualified type or type application could not resolve to a visible
+        // A context-only or qualified type could not resolve to a visible
         // declaration. Mark the site handled so the fallback reference emitter
         // cannot reconnect it by bare name. Record the unresolved receiver, but
         // omit receiverOrigin because no declaration was established.
-        if (ownerDef === undefined && (qualifiedOwner === null || typeApplication !== undefined)) {
+        if (
+          ownerDef === undefined &&
+          (rejectedContextType || qualifiedOwner === null || typeApplication !== undefined)
+        ) {
           options.recordResolutionOutcome?.({
             kind: 'suppressed',
             reason: 'receiver-unresolved',
@@ -3421,6 +3377,7 @@ function emitReceiverBoundCallsInPass(
               provider,
               options.recordSourceBinding,
               outcomeContext,
+              excludeFromInstance,
             );
             handledSites.add(siteKey);
             continue;
@@ -3971,6 +3928,7 @@ function emitReceiverBoundCallsInPass(
                 provider,
                 options.recordSourceBinding,
                 outcomeContext,
+                provider.isStaticOnly,
               );
               handledSites.add(siteKey);
               continue;
@@ -4282,6 +4240,19 @@ export const OVERLOAD_AMBIGUOUS = Symbol('overload-ambiguous');
  */
 const STATIC_ONLY_FILTERED = Symbol('static-only-filtered');
 
+/** A static method and an instance field (or the reverse) may legally share a name. */
+function pickDataMember(
+  methods: readonly SymbolDefinition[],
+  fields: readonly SymbolDefinition[],
+  exclude: (candidate: SymbolDefinition) => boolean | undefined,
+): SymbolDefinition | typeof STATIC_ONLY_FILTERED | undefined {
+  const field = fields.find((candidate) => !exclude(candidate));
+  if (field) return field;
+  const method = methods.find((candidate) => !exclude(candidate));
+  if (method) return method;
+  return fields.length || methods.length ? STATIC_ONLY_FILTERED : undefined;
+}
+
 /**
  * Looks up a member on one owner and applies `excludeMember` before
  * narrowing overloads. The default predicate excludes static-only members
@@ -4300,16 +4271,30 @@ function pickFirstNonStaticOnly(
   model: SemanticModel,
   provider: ReceiverBoundProviderSubset,
   excludeMember = provider.isStaticOnly,
+  filterFieldsByExclude = false,
 ): SymbolDefinition | typeof OVERLOAD_AMBIGUOUS | typeof STATIC_ONLY_FILTERED | undefined {
   const rawOverloads = model.methods.lookupAllByOwner(ownerId, memberName);
+  if (
+    site.kind !== 'call' &&
+    provider.languageProvider?.separateStaticAndInstanceMethods &&
+    excludeMember
+  ) {
+    return pickDataMember(
+      rawOverloads,
+      model.fields.lookupAllByOwner(ownerId, memberName),
+      excludeMember,
+    );
+  }
   if (rawOverloads.length === 0) {
     const fields = model.fields.lookupAllByOwner(ownerId, memberName);
     if (!fields.length) return undefined;
-    // Only a field on the receiver's side can shadow an inherited method.
+    // Reads and writes are filtered as calls are (#4216): a value of the
+    // owner's type does not carry a static field either, so `c.count` on
+    // `c: C` is not `static count`, and `op.eq` on `op: FilterOp` is not the
+    // enum member (the field extractor marks enum members static).
     if (
-      site.kind === 'call' &&
-      provider.languageProvider?.separateStaticAndInstanceMethods &&
-      excludeMember
+      excludeMember &&
+      (filterFieldsByExclude || provider.languageProvider?.separateStaticAndInstanceMethods)
     )
       return fields.find((field) => !excludeMember(field)) ?? STATIC_ONLY_FILTERED;
     return fields[0];
@@ -4341,6 +4326,130 @@ function pickFirstNonStaticOnly(
   if (isOverloadAmbiguousAfterNormalization(candidates, site.arity)) return OVERLOAD_AMBIGUOUS;
   if (candidates.length > 1) return OVERLOAD_AMBIGUOUS;
   return candidates[0] ?? overloads[0];
+}
+
+type ClassStaticResolution =
+  | { readonly kind: 'handled' }
+  | { readonly kind: 'no-enclosing-class' }
+  | { readonly kind: 'ambiguous'; readonly ownerId: string }
+  | {
+      readonly kind: 'resolved';
+      readonly memberDef: SymbolDefinition | undefined;
+      readonly providerSelected: boolean;
+    };
+
+function edgeReasonForMember(
+  siteKind: ReferenceSite['kind'],
+  memberFilePath: string,
+  callerFilePath: string,
+): 'write' | 'read' | 'import-resolved' | 'global' {
+  if (siteKind === 'write' || siteKind === 'read') return siteKind;
+  return memberFilePath !== callerFilePath ? 'import-resolved' : 'global';
+}
+
+interface ClassStaticMemberParams {
+  readonly ownedScopeId: ScopeId;
+  readonly memberName: string;
+  readonly site: ReferenceSite;
+  readonly filePath: string;
+  readonly scopes: ScopeResolutionIndexes;
+  readonly model: SemanticModel;
+  readonly provider: ReceiverBoundProviderSubset;
+  readonly excludeFromClass: (def: SymbolDefinition) => boolean;
+  readonly suppressProviderResult: (
+    result: ReceiverMemberResolution | undefined,
+    site: ReferenceSite,
+    filePath: string,
+  ) => boolean;
+}
+
+function resolveClassStaticMember(params: ClassStaticMemberParams): ClassStaticResolution {
+  const {
+    ownedScopeId,
+    memberName,
+    site,
+    filePath,
+    scopes,
+    model,
+    provider,
+    excludeFromClass,
+    suppressProviderResult,
+  } = params;
+  const enclosingClass = findEnclosingClassDef(ownedScopeId, scopes, {
+    stopAtUnnamedClass: true,
+  });
+  if (enclosingClass === undefined) return { kind: 'no-enclosing-class' };
+  const languageResolution =
+    site.kind === 'call'
+      ? provider.resolveReceiverMember?.(
+          enclosingClass,
+          memberName,
+          site,
+          scopes,
+          model,
+          excludeFromClass,
+        )
+      : undefined;
+  if (suppressProviderResult(languageResolution, site, filePath)) return { kind: 'handled' };
+  const resolvedByProvider =
+    languageResolution?.kind === 'resolved' && !excludeFromClass(languageResolution.definition)
+      ? languageResolution.definition
+      : undefined;
+  if (resolvedByProvider !== undefined) {
+    return { kind: 'resolved', memberDef: resolvedByProvider, providerSelected: true };
+  }
+  const chain = [enclosingClass.nodeId, ...scopes.methodDispatch.mroFor(enclosingClass.nodeId)];
+  for (const ownerId of chain) {
+    const picked = pickClassStaticMember(
+      ownerId,
+      memberName,
+      site,
+      model,
+      provider,
+      excludeFromClass,
+    );
+    if (picked === OVERLOAD_AMBIGUOUS) return { kind: 'ambiguous', ownerId };
+    if (picked === STATIC_ONLY_FILTERED || picked === undefined) continue;
+    return { kind: 'resolved', memberDef: picked, providerSelected: false };
+  }
+  return { kind: 'resolved', memberDef: undefined, providerSelected: false };
+}
+
+/**
+ * Resolve a static-side member (method or field) owned by `ownerId`, rejecting
+ * all instance members (`excludeMember(def) === true`) across calls, reads,
+ * and writes regardless of `separateStaticAndInstanceMethods`.
+ */
+function pickClassStaticMember(
+  ownerId: string,
+  memberName: string,
+  site: ParsedFile['referenceSites'][number],
+  model: SemanticModel,
+  provider: ReceiverBoundProviderSubset,
+  excludeMember: (def: SymbolDefinition) => boolean,
+): SymbolDefinition | typeof OVERLOAD_AMBIGUOUS | typeof STATIC_ONLY_FILTERED | undefined {
+  if (site.kind !== 'call') {
+    return pickDataMember(
+      model.methods.lookupAllByOwner(ownerId, memberName),
+      model.fields.lookupAllByOwner(ownerId, memberName),
+      excludeMember,
+    );
+  }
+  const pickedMethod = pickFirstNonStaticOnly(
+    ownerId,
+    memberName,
+    site,
+    model,
+    provider,
+    excludeMember,
+    true,
+  );
+  if (pickedMethod !== STATIC_ONLY_FILTERED) return pickedMethod;
+  // A static callable field (`static fn = () => {}`) can coexist with an instance method.
+  const staticField = model.fields
+    .lookupAllByOwner(ownerId, memberName)
+    .find((field) => !excludeMember(field));
+  return staticField ?? STATIC_ONLY_FILTERED;
 }
 
 function suppressDeletedCallTarget(
@@ -4378,9 +4487,13 @@ function recordReceiverOverloadSuppression(
   provider: ReceiverBoundProviderSubset,
   recordSourceBinding: SourceBindingRecorder | undefined,
   identityContext: CallOutcomeContext,
+  // The filter the pick used, so the list matches the side the receiver reaches.
+  excludeMember?: (def: SymbolDefinition) => boolean | undefined,
 ): void {
   if (record === undefined && recordSourceBinding === undefined) return;
-  const overloads = model.methods.lookupAllByOwner(ownerId, memberName);
+  const overloads = model.methods
+    .lookupAllByOwner(ownerId, memberName)
+    .filter((def) => excludeMember?.(def) !== true);
   const candidates = narrowOverloadCandidates(overloads, site.arity, site.argumentTypes, {
     argumentTypeClasses: site.argumentTypeClasses,
     conversionRankFn: provider.conversionRankFn,
