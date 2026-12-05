@@ -701,6 +701,7 @@ jobs:
             ../.claude-plugin/marketplace.json \
             ../gitnexus-claude-plugin/.codex-plugin/plugin.json \
             ../.agents/plugins/marketplace.json \
+            ../gitnexus-claude-plugin/.mcp.json \
             ../gitnexus-factory-plugin/.factory-plugin/plugin.json \
             ../gitnexus-factory-plugin/mcp.json \
             ../.factory-plugin/marketplace.json \
