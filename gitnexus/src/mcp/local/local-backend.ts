@@ -194,6 +194,10 @@ import {
 } from '../../core/ingestion/scope-resolution/unresolved-receivers.js';
 import type { UnresolvedReceiverSummary } from '../../core/ingestion/scope-resolution/unresolved-receivers.js';
 import {
+  probeCompetingBindingBoundaries,
+  type CompetingBindingBoundary,
+} from '../../core/ingestion/scope-resolution/competing-binding-drops.js';
+import {
   probeOverloadBoundaries,
   type OverloadBoundary,
 } from '../../core/ingestion/scope-resolution/unresolved-overloads.js';
@@ -385,6 +389,12 @@ function assertSymbolRowIdentity(row: unknown): void {
     ['type', 2],
     ['filePath', 3],
   ]);
+}
+
+/** A symbol row's name, from its named or positional column. */
+function symbolRowName(row: { name?: unknown; 1?: unknown }): string {
+  const name = row.name ?? row[1];
+  return typeof name === 'string' ? name : '';
 }
 
 function assertContextRefs(rows: unknown[]): void {
@@ -869,6 +879,13 @@ export interface EpistemicCauses {
    */
   readonly receiverTyping: number;
   /**
+   * Call SITES dropped at index time because the invoked name's bindings
+   * compete (e.g. an import with a `try/except ImportError` fallback) and the
+   * provider declined to pick one. Unit: call sites, taken from the index's
+   * `competingBindingDrops` summary — the same number the prose note quotes.
+   */
+  readonly competingBindings: number;
+  /**
    * Unique call sites whose overload or implementation targets were unresolved.
    * Counted once across all queried candidates. A partial/unverified receipt
    * can report zero with a boundary note; zero alone does not prove completeness.
@@ -979,6 +996,7 @@ function mergeOverloadBoundary(
     causes: {
       scopeExtractionFiles: 0,
       receiverTyping: 0,
+      competingBindings: 0,
       dispatchBoundary: 0,
       externalBoundary: 0,
       undecidedSatisfaction: 0,
@@ -989,9 +1007,34 @@ function mergeOverloadBoundary(
   };
 }
 
+/** Fold competing-binding drops found along an impact walk into its result. */
+function mergeCompetingBindingBoundary(
+  existing: EpistemicBoundary,
+  drops: CompetingBindingBoundary,
+): EpistemicBoundary {
+  if (drops.notes.length === 0) return existing;
+  const causes: EpistemicCauses = {
+    scopeExtractionFiles: 0,
+    receiverTyping: 0,
+    competingBindings: 0,
+    dispatchBoundary: 0,
+    externalBoundary: 0,
+    undecidedSatisfaction: 0,
+    callableValueReferences: 0,
+    ...existing.causes,
+  };
+  return {
+    ...existing,
+    epistemic: 'lower-bound',
+    boundaries: [...(existing.boundaries ?? []), ...drops.notes],
+    causes: { ...causes, competingBindings: causes.competingBindings + drops.competing },
+  };
+}
+
 function epistemicFrom(dropped: {
   notes: readonly string[];
   sites: number;
+  competing: number;
   external: number;
   undecided: number;
   dispatch: number;
@@ -1012,6 +1055,7 @@ function epistemicFrom(dropped: {
           causes: {
             scopeExtractionFiles: dropped.scopeExtraction,
             receiverTyping: 0,
+            competingBindings: 0,
             dispatchBoundary: dropped.dispatch,
             externalBoundary: dropped.external,
             undecidedSatisfaction: 0,
@@ -1029,6 +1073,7 @@ function epistemicFrom(dropped: {
         causes: {
           scopeExtractionFiles: dropped.scopeExtraction,
           receiverTyping: dropped.sites,
+          competingBindings: dropped.competing,
           dispatchBoundary: dropped.dispatch,
           externalBoundary: dropped.external,
           undecidedSatisfaction: dropped.undecided,
@@ -8635,7 +8680,7 @@ export class LocalBackend {
     symType: string,
     symName: string,
     direction?: 'upstream' | 'downstream',
-    includeOverloads = true,
+    includeTraversalProbes = true,
   ): Promise<EpistemicBoundary> {
     const HERITAGE_TYPES = EPISTEMIC_HERITAGE_RELATION_TYPES;
     const CONSUMER_TYPES = EPISTEMIC_CONSUMER_RELATION_TYPES;
@@ -8657,6 +8702,16 @@ export class LocalBackend {
       meta = undefined;
     }
     const receiverDrops = unresolvedReceiverBoundaries(meta?.unresolvedReceiverMembers, symName);
+    // Free calls a competing-binding barrier dropped. Upstream only, like the
+    // value-reference probe below: a lost CALLER of this name says nothing
+    // about what this symbol itself reaches. Impact defers this probe, like the
+    // overload probe below, until it knows every node whose callers it
+    // expanded: a drop at an intermediate caller shortens the walk too.
+    // `context()` lists test callers as well, so it reads every drop.
+    const competingDrops: CompetingBindingBoundary =
+      direction === 'downstream' || !includeTraversalProbes
+        ? { notes: [], competing: 0 }
+        : probeCompetingBindingBoundaries(meta?.competingBindingDrops, [symName]);
     // Declined property references affect incoming completeness in BOTH tools.
     // The stable id covers older DBs whose label probe returns an empty string;
     // a same-named callable must not inherit a property's warning.
@@ -8677,7 +8732,7 @@ export class LocalBackend {
           };
     // Context has both incoming and outgoing references. Impact defers this
     // probe until its expanded frontier is known, avoiding root double-counts.
-    const overloadDrops = includeOverloads
+    const overloadDrops = includeTraversalProbes
       ? probeOverloadBoundaries(meta?.unresolvedOverloads, new Set([symId]), direction ?? 'both')
       : { notes: [], sites: 0 };
     const scopeExtractionDrops = scopeExtractionBoundaries(
@@ -8738,12 +8793,14 @@ export class LocalBackend {
       ...receiverDrops,
       notes: [
         ...receiverDrops.notes,
+        ...competingDrops.notes,
         ...scopeExtractionDrops.notes,
         ...undecidedDrops.notes,
         ...valueRefDrops.notes,
         ...(crossLanguageAnchor.unresolved ? [crossLanguageAnchor.unresolved] : []),
         ...(convexDispatch === undefined ? [] : [convexDispatch.boundary]),
       ],
+      competing: competingDrops.competing,
       undecided: undecidedDrops.undecided,
       // Endpoint/probe evidence proves incompleteness but does not expose a
       // count of omitted symbols. Keep the magnitude at zero rather than
@@ -8857,6 +8914,7 @@ export class LocalBackend {
           causes: {
             scopeExtractionFiles: droppedBoundaries.scopeExtraction,
             receiverTyping: droppedBoundaries.sites,
+            competingBindings: droppedBoundaries.competing,
             dispatchBoundary: droppedBoundaries.dispatch + dispatchBoundarySymbols,
             externalBoundary: droppedBoundaries.external,
             undecidedSatisfaction: droppedBoundaries.undecided,
@@ -8984,12 +9042,13 @@ export class LocalBackend {
           false,
         );
     const checkOverloads = !opts.skipEpistemic && relationTypes.includes('CALLS');
+    // Dropped callers matter only to an upstream walk, and only through CALLS.
+    const checkCompetingBindings = checkOverloads && direction === 'upstream';
     // readToolMetadata is request-cached: this shares the existing probe's
     // metadata read and needs no graph queries for individual frontier nodes.
-    const overloadMetadataPromise = checkOverloads
+    const traversalMetadataPromise = checkOverloads
       ? Promise.resolve()
           .then(() => this.readToolMetadata(repo))
-          .then((meta) => meta?.unresolvedOverloads)
           .catch(() => undefined)
       : Promise.resolve(undefined);
     const expandedOverloadIds = new Set<string>();
@@ -9010,6 +9069,10 @@ export class LocalBackend {
     const importTarget = direction === 'upstream' && symType !== 'File' ? symId : undefined;
     const pdgBridgeEvidenceById = new Map<string, PdgBridgeEvidenceInfo>();
     let frontier = [symId];
+    // Structural seeds (constructors, the owning file, typed properties) join
+    // the frontier without entering `impacted`; keep their names so the
+    // competing-binding probe can match drops at them too.
+    const seedNames = new Map<string, string>();
     const typeImportEdges: ImpactFrontierEdge[] = [];
     let typeImportsIncomplete = false;
     const objectCallableFrontier: string[] = [];
@@ -9065,6 +9128,7 @@ export class LocalBackend {
           if (rid && !visited.has(rid)) {
             visited.add(rid);
             frontier.push(rid);
+            seedNames.set(String(rid), symbolRowName(r));
           }
         }
         const queryProviders =
@@ -9120,6 +9184,7 @@ export class LocalBackend {
           if (rid && !visited.has(rid)) {
             visited.add(rid);
             frontier.push(rid);
+            seedNames.set(String(rid), symbolRowName(r));
           }
         }
 
@@ -9145,6 +9210,7 @@ export class LocalBackend {
           if (rid && !visited.has(rid)) {
             visited.add(rid);
             frontier.push(rid);
+            seedNames.set(String(rid), symbolRowName(r));
           }
         }
       } catch (e) {
@@ -9960,25 +10026,57 @@ export class LocalBackend {
 
     // #1858 — await the epistemic boundary probe kicked off alongside the BFS
     // above. Additive: leaves impactedCount and every existing field untouched.
-    const [targetEpistemic, beanMetadata, aopMetadata, overloadSummary] = await Promise.all([
+    const [targetEpistemic, beanMetadata, aopMetadata, traversalMetadata] = await Promise.all([
       epistemicPromise,
       beanMetadataPromise,
       aopMetadataPromise,
-      overloadMetadataPromise,
+      traversalMetadataPromise,
     ]);
-    const epistemic =
-      checkOverloads && targetEpistemic.epistemic !== undefined
-        ? mergeOverloadBoundary(
+    // Every node whose callers this walk asked for: the target, then each
+    // node it expanded. A barrier that dropped a call to any of them hid
+    // callers this result would otherwise contain.
+    const expandedNames = new Set<string>();
+    if (checkCompetingBindings) {
+      const nameById = new Map<string, string>([
+        ...seedNames,
+        [symId, String(sym.name || sym[1] || '')],
+      ]);
+      for (const item of impacted) {
+        const id = String(item.id);
+        if (!nameById.has(id)) nameById.set(id, String(item.name ?? ''));
+      }
+      for (const id of expandedOverloadIds) {
+        const name = nameById.get(id);
+        if (name) expandedNames.add(name);
+      }
+    }
+    const withCompetingBindings =
+      checkCompetingBindings && targetEpistemic.epistemic !== undefined
+        ? mergeCompetingBindingBoundary(
             { ...targetEpistemic, epistemic: targetEpistemic.epistemic },
+            probeCompetingBindingBoundaries(
+              traversalMetadata?.competingBindingDrops,
+              expandedNames,
+              {
+                traversalComplete,
+                includeTests,
+              },
+            ),
+          )
+        : targetEpistemic;
+    const epistemic =
+      checkOverloads && withCompetingBindings.epistemic !== undefined
+        ? mergeOverloadBoundary(
+            { ...withCompetingBindings, epistemic: withCompetingBindings.epistemic },
             probeOverloadBoundaries(
-              overloadSummary,
+              traversalMetadata?.unresolvedOverloads,
               expandedOverloadIds,
               direction,
               (site) => direction !== 'upstream' || includeTests || !isTestFilePath(site.filePath),
               traversalComplete,
             ),
           )
-        : targetEpistemic;
+        : withCompetingBindings;
 
     function unresolvedRiskNote(): string {
       if (typeImportsIncomplete)
