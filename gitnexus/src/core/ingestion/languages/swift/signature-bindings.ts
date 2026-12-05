@@ -50,6 +50,36 @@ function pushNamedChildren(node: SyntaxNode, stack: SyntaxNode[]): void {
   }
 }
 
+const CONDITION_BINDING_NODE_TYPES = new Set([
+  'if_statement',
+  'guard_statement',
+  'while_statement',
+]);
+
+/**
+ * `if let x = x`, `guard var x = x` and the shorthand `if let x` unwrap the same value
+ * under the same name, so an array's element type is unchanged. The condition list is
+ * flat: `bound_identifier`, then `=` and the initializer, or the next `,` / `{` / `else`;
+ * a `: Type` annotation counts as another binding.
+ */
+function isSameNameOptionalBinding(bound: SyntaxNode): boolean {
+  if (bound.parent === null || !CONDITION_BINDING_NODE_TYPES.has(bound.parent.type)) return false;
+  const next = bound.nextSibling;
+  if (next?.type === '=') {
+    const initializer = next.nextSibling;
+    return initializer?.type === 'simple_identifier' && initializer.text === bound.text;
+  }
+  // Shorthand: nothing but `,` / `{` / `else` follows. A typed binding may change the type.
+  return next?.type !== 'type_annotation';
+}
+
+interface BodyBindings {
+  /** Every name the body rebinds. */
+  shadowed: Set<string>;
+  /** Names rebound by something other than a same-name optional binding. */
+  displaced: Set<string>;
+}
+
 /**
  * Names `node` can bind for later references: `let`/`var`, `for`, `if`/`guard`/`while`
  * `let`, `switch`/`catch`/`if case` patterns (`bound_identifier`), tuple patterns
@@ -57,16 +87,22 @@ function pushNamedChildren(node: SyntaxNode, stack: SyntaxNode[]): void {
  * Over-collecting is safe: a name treated as shadowed keeps the unwrapped element
  * binding it had before #4457.
  */
-function recordShadowedNames(node: SyntaxNode, names: Set<string>): void {
-  for (const bound of node.childrenForFieldName('bound_identifier')) names.add(bound.text);
+function recordShadowedNames(node: SyntaxNode, found: BodyBindings): void {
+  const record = (name: string, optionalRebind = false): void => {
+    found.shadowed.add(name);
+    if (!optionalRebind) found.displaced.add(name);
+  };
+  for (const bound of node.childrenForFieldName('bound_identifier')) {
+    record(bound.text, isSameNameOptionalBinding(bound));
+  }
   if (node.type === 'pattern') {
     for (let i = 0; i < node.namedChildCount; i++) {
       const child = node.namedChild(i);
-      if (child?.type === 'simple_identifier') names.add(child.text);
+      if (child?.type === 'simple_identifier') record(child.text);
     }
   } else if (node.type === 'lambda_parameter' || node.type === 'capture_list_item') {
     const name = node.childForFieldName('name');
-    if (name !== null) names.add(name.text);
+    if (name !== null) record(name.text);
   }
 }
 
@@ -75,17 +111,17 @@ function recordShadowedNames(node: SyntaxNode, names: Set<string>): void {
  * keep `#4457` array-sugar preservation off parameters that are shadowed by an
  * un-displaced local, loop, pattern or closure variable (#4483).
  */
-function collectBodyLocalNames(bodyNode: SyntaxNode): Set<string> {
-  const names = new Set<string>();
+function collectBodyLocalNames(bodyNode: SyntaxNode): BodyBindings {
+  const found: BodyBindings = { shadowed: new Set(), displaced: new Set() };
   const stack: SyntaxNode[] = [];
   pushNamedChildren(bodyNode, stack);
   let node: SyntaxNode | undefined;
   while ((node = stack.pop()) !== undefined) {
     if (SHADOW_BOUNDARY_NODE_TYPES.has(node.type)) continue;
-    recordShadowedNames(node, names);
+    recordShadowedNames(node, found);
     pushNamedChildren(node, stack);
   }
-  return names;
+  return found;
 }
 
 export function synthesizeSwiftSignatureBindings(fnNode: SyntaxNode): CaptureMatch[] {
@@ -104,16 +140,18 @@ function synthesizeParameterBindings(fnNode: SyntaxNode): CaptureMatch[] {
   if (params.length === 0) return [];
   const out: CaptureMatch[] = [];
   // Names rebound in the body keep the unwrapped element binding (`@type-binding.shadowed`).
-  const shadowedNames = collectBodyLocalNames(bodyNode);
+  const { shadowed, displaced } = collectBodyLocalNames(bodyNode);
   for (const p of params) {
     if (p.type === null || p.name === '') continue;
-    // `p.type` keeps only `Array` of `Array<User>`; the written spelling is
-    // what the index step reads for the element.
-    const declaredSpelling = p.rawType && p.rawType !== p.type ? p.rawType : undefined;
+    // `p.type` keeps only `Array` of `Array<User>`; the written spelling is what the
+    // index step reads for the element. A rebinding that is not a same-name optional
+    // unwrap may hold another element type, so it leaves the index step nothing to read.
+    const declaredSpelling =
+      p.rawType && p.rawType !== p.type && !displaced.has(p.name) ? p.rawType : undefined;
     out.push(
       buildBindingMatch(bodyNode, '@type-binding.parameter', p.name, p.type, {
         declaredSpelling,
-        shadowed: shadowedNames.has(p.name),
+        shadowed: shadowed.has(p.name),
       }),
     );
   }

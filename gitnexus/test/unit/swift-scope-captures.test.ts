@@ -164,17 +164,45 @@ describe('Swift parameter binding spellings', () => {
 });
 
 describe('Swift parameter binding that is both shadowed and spelled', () => {
-  it('keeps the written Array<User> on the binding the body rebinds', () => {
-    const binding = emitSwiftScopeCaptures(
-      'func f(repos: Array<User>) { for repos in repos { _ = repos } }',
+  const bindingOf = (body: string) =>
+    emitSwiftScopeCaptures(
+      `func f(repos: Array<User>?) { ${body} }`,
       'shadowed-generic.swift',
     ).find((capture) => capture['@type-binding.parameter'] !== undefined);
+
+  // A same-name optional unwrap keeps the element; any other rebinding may not.
+  it.each([
+    ['guard let repos = repos else { return }', true],
+    ['guard var repos = repos else { return }', true],
+    ['if let repos = repos { _ = repos }', true],
+    ['if var repos = repos { _ = repos }', true],
+    ['if let repos { _ = repos }', true],
+    ['guard let repos else { return }', true],
+    ['if let repos = repos, let first = repos.first { _ = first }', true],
+    ['if let repos = repos { do { let repos = [Address()]; _ = repos } }', false],
+    ['let repos = [Address()]', false],
+    ['if let repos = other { _ = repos }', false],
+    ['if let repos: [Address] = other { _ = repos }', false],
+    ['if let repos = repos.map { $0 } { _ = repos }', false],
+    ['for repos in other { _ = repos }', false],
+    ['if case .some(let repos) = other { _ = repos }', false],
+    ['let (repos, _) = pair', false],
+    ['other.forEach { repos in _ = repos }', false],
+    ['do { try g() } catch E.x(let repos) { _ = repos }', false],
+  ])('%s keeps the written spelling: %s', (body, kept) => {
+    const binding = bindingOf(body);
     expect(binding?.['@type-binding.shadowed']).toBeDefined();
     expect(binding && interpretSwiftTypeBinding(binding)).toEqual({
       boundName: 'repos',
       rawTypeName: 'Array',
-      declaredSpelling: 'Array<User>',
+      ...(kept ? { declaredSpelling: 'Array<User>?' } : {}),
       source: 'parameter-annotation',
     });
+  });
+
+  it('keeps the spelling on a parameter the body does not rebind', () => {
+    const binding = bindingOf('_ = repos');
+    expect(binding?.['@type-binding.shadowed']).toBeUndefined();
+    expect(binding?.['@type-binding.declared-spelling']?.text).toBe('Array<User>?');
   });
 });

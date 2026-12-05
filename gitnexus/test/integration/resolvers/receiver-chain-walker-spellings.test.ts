@@ -506,6 +506,54 @@ func guardLetGenericIndex(_ repos: Array<User>?) {
     guard let repos = repos else { return }
     repos[0].save()
 }
+
+func shShadowedGenericIndex(_ l: Array<User>) {
+    let l = [Address()]
+    l[0].save()
+}
+
+func ifLetGenericIndex(_ repos: Array<User>?) {
+    if let repos = repos { repos[0].save() }
+}
+
+func ifLetShorthandGenericIndex(_ repos: Array<User>?) {
+    if let repos { repos[0].save() }
+}
+
+func guardLetShorthandGenericIndex(_ repos: Array<User>?) {
+    guard let repos else { return }
+    repos[0].save()
+}
+
+func guardVarGenericIndex(_ repos: Array<User>?) {
+    guard var repos = repos else { return }
+    repos.append(User())
+    repos[0].save()
+}
+
+func guardThenRebindGenericIndex(_ l: Array<User>?) {
+    guard let l = l else { return }
+    do {
+        let l = [Address()]
+        l[0].save()
+    }
+}
+
+func forRebindGenericIndex(_ l: Array<User>) {
+    for l in [[Address()]] { l[0].save() }
+}
+
+func closureRebindGenericIndex(_ l: Array<User>) {
+    [[Address()]].forEach { l in l[0].save() }
+}
+
+func ifLetOtherInitGenericIndex(_ l: Array<User>?, _ o: [Address]?) {
+    if let l = o { l[0].save() }
+}
+
+func ifLetTypedGenericIndex(_ l: Array<User>?, _ o: [Address]?) {
+    if let l: [Address] = o { l[0].save() }
+}
 `,
     },
     rows: [
@@ -841,6 +889,80 @@ func guardLetGenericIndex(_ repos: Array<User>?) {
         member: 'save',
         targets: ['Function:models.swift:User.save#0'],
         drops: [],
+      },
+      {
+        // Rebound to a `[Address]` local: the written `Array<User>` no longer names the
+        // element, so the index step reads nothing (swiftc binds `Address.save`).
+        language: 'swift',
+        source: 'shShadowedGenericIndex',
+        member: 'save',
+        targets: [],
+        drops: ['main.swift:200'],
+      },
+      {
+        language: 'swift',
+        source: 'ifLetGenericIndex',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'ifLetShorthandGenericIndex',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'guardLetShorthandGenericIndex',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        language: 'swift',
+        source: 'guardVarGenericIndex',
+        member: 'save',
+        targets: ['Function:models.swift:User.save#0'],
+        drops: [],
+      },
+      {
+        // `guard let l = l` keeps the element, but the later `let l = [Address()]` is a
+        // different value: nothing is recorded (swiftc binds `Address.save`).
+        language: 'swift',
+        source: 'guardThenRebindGenericIndex',
+        member: 'save',
+        targets: [],
+        drops: ['main.swift:226'],
+      },
+      {
+        language: 'swift',
+        source: 'forRebindGenericIndex',
+        member: 'save',
+        targets: [],
+        drops: ['main.swift:231'],
+      },
+      {
+        language: 'swift',
+        source: 'closureRebindGenericIndex',
+        member: 'save',
+        targets: [],
+        drops: ['main.swift:235'],
+      },
+      {
+        language: 'swift',
+        source: 'ifLetOtherInitGenericIndex',
+        member: 'save',
+        targets: [],
+        drops: ['main.swift:239'],
+      },
+      {
+        language: 'swift',
+        source: 'ifLetTypedGenericIndex',
+        member: 'save',
+        targets: [],
+        drops: ['main.swift:243'],
       },
     ],
   },
