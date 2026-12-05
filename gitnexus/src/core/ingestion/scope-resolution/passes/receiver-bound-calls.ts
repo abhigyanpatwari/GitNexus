@@ -224,6 +224,7 @@ type ReceiverBoundProviderSubset = Pick<
   | 'fieldFallbackOnMethodLookup'
   | 'collapseMemberCallsByCallerTarget'
   | 'elementTypeOf'
+  | 'unionMembersOf'
   | 'hoistTypeBindingsToModule'
   | 'reportedUnboundReceiverNames'
   | 'hoistedTypeBindingsRequireOwner'
@@ -1105,6 +1106,34 @@ function emitReceiverBoundCallsInPass(
   const simpleTypeOwners = stableTypeBindings
     ? new WeakMap<TypeRef, SymbolDefinition | null>()
     : undefined;
+  const unionReceiverSharingMember = (
+    site: ParsedFile['referenceSites'][number],
+    memberName: string,
+    foldOptions: NonNullable<Parameters<typeof foldReceiverChainPosition>[4]>,
+  ): { def: SymbolDefinition; declaredSpelling: undefined } | undefined => {
+    if (provider.unionMembersOf === undefined) return undefined;
+    const chain = decodeReceiverChain(site.receiverChain);
+    if (chain === undefined) return undefined;
+    const position = foldReceiverChainPosition(chain, site.inScope, scopes, index, foldOptions);
+    const declaredAtScope = position?.declaredAtScope;
+    if (position?.declaredType === undefined || declaredAtScope === undefined) return undefined;
+    const def = sharedMemberOwnerOfUnion(
+      position.declaredType,
+      provider.unionMembersOf,
+      (arm) =>
+        resolveClassBindingForName(declaredAtScope, arm, scopes, undefined, {
+          purpose: 'type',
+          onNameFallback,
+          qualifiedTypeSpellings: provider.resolveQualifiedTypeSpellings === true,
+        }),
+      (ownerId) =>
+        site.kind === 'call'
+          ? pickFirstNonStaticOnly(ownerId, memberName, site, model, provider)
+          : findOwnedMember(ownerId, memberName, model),
+      scopes,
+    );
+    return def === undefined ? undefined : { def, declaredSpelling: undefined };
+  };
   const classBindingOfSimpleType = (
     ref: TypeRef,
     spelling: string,
@@ -2343,7 +2372,7 @@ function emitReceiverBoundCallsInPass(
                   },
                 )
               : (qualifiedElement ?? undefined);
-        const resolved =
+        const typedReceiver =
           producer === undefined
             ? resolveCompoundReceiverTyped(receiverName, site.inScope, scopes, index, {
                 ...fileCompoundOpts,
@@ -2352,6 +2381,18 @@ function emitReceiverBoundCallsInPass(
             : returnedClass === undefined
               ? undefined
               : { def: returnedClass, declaredSpelling: producedSpelling };
+        // The chain folded to a position whose declared type is a union
+        // (`self._server`, a field typed `AsyncServer | SyncServer`). Same rule
+        // as Case 4: no arm is picked, and the receiver is typed as the class
+        // declaring the member only when every arm reaches that declaration.
+        const resolved =
+          typedReceiver ??
+          (producer === undefined
+            ? unionReceiverSharingMember(site, memberName, {
+                ...fileCompoundOpts,
+                receiverChain: site.receiverChain,
+              })
+            : undefined);
         if (producer !== undefined && resolved === undefined) {
           // Defer without claiming the shared start-position key: the inner
           // free call may still need that key during this pass. Finalization
@@ -2982,7 +3023,29 @@ function emitReceiverBoundCallsInPass(
       const typeRef = findReceiverTypeBinding(site.inScope, receiverName, scopes, {
         position: site.atRange,
       });
-      if (typeRef !== undefined && typeRef.rawName.includes('.')) {
+      // A union (`server: AsyncServer | SyncServer`) names no single class, so
+      // none of the cases below can type it and no arm is ever picked. When
+      // every arm reaches one declaration of the member, the receiver is typed
+      // as the class declaring it and takes Case 4 from there; a dotted arm
+      // (`models.A | models.B`, `typing.Union[A, B]`) must not be read as a
+      // namespace chain by Case 3 / 3b first.
+      const unionOwner =
+        typeRef === undefined
+          ? undefined
+          : sharedMemberOwnerOfUnion(
+              typeRef.declaredSpelling ?? typeRef.rawName,
+              provider.unionMembersOf,
+              (arm) =>
+                resolveClassBindingForName(typeRef.declaredAtScope, arm, scopes, undefined, {
+                  position: typeRef.lookupPosition,
+                  purpose: typeRef.lookupPurpose ?? 'type',
+                  onNameFallback,
+                  qualifiedTypeSpellings: provider.resolveQualifiedTypeSpellings === true,
+                }),
+              (ownerId) => pickFirstNonStaticOnly(ownerId, memberName, site, model, provider),
+              scopes,
+            );
+      if (typeRef !== undefined && unionOwner === undefined && typeRef.rawName.includes('.')) {
         sourceBindingGrounded = true;
         const [nsName, ...classNameParts] = typeRef.rawName.split('.');
         const className = classNameParts.join('.');
@@ -3108,7 +3171,7 @@ function emitReceiverBoundCallsInPass(
       // where the rawName includes both `.` and `()` — Ruby's
       // member-call-return captures produce this shape.
       const chainHead =
-        typeRef !== undefined && typeRef.rawName.includes('.')
+        typeRef !== undefined && unionOwner === undefined && typeRef.rawName.includes('.')
           ? (typeRef.rawName.split('.', 1)[0] ?? '')
           : undefined;
       if (typeRef !== undefined && chainHead !== undefined && !namespaceTargets.has(chainHead)) {
@@ -3150,7 +3213,7 @@ function emitReceiverBoundCallsInPass(
       }
 
       // ── Case 4: simple typeBinding (`u: U`) ──────────────────────
-      if (typeRef !== undefined && !typeRef.rawName.includes('.')) {
+      if (typeRef !== undefined && (unionOwner !== undefined || !typeRef.rawName.includes('.'))) {
         sourceBindingGrounded = true;
         // An awaitable WRAPPER spelling (`Future<User>`, kept whole by the
         // language so the un-awaited value is not typed as its result) names
@@ -3207,9 +3270,10 @@ function emitReceiverBoundCallsInPass(
               ));
         let rejectedContextType = false;
         let ownerDef =
-          qualifiedOwner === undefined
+          unionOwner ??
+          (qualifiedOwner === undefined
             ? classBindingOfSimpleType(typeRef, typeApplication ?? typeRef.rawName, typeLookup)
-            : (qualifiedOwner ?? undefined);
+            : (qualifiedOwner ?? undefined));
         // `findClassBindingInScope(..., typeRef.rawName)` only works when
         // rawName is itself a class symbol reachable through scope bindings.
         // For languages with namespace-style imports (Go), imported types
@@ -4322,6 +4386,58 @@ function pickFirstNonStaticOnly(
   if (isOverloadAmbiguousAfterNormalization(candidates, site.arity)) return OVERLOAD_AMBIGUOUS;
   if (candidates.length > 1) return OVERLOAD_AMBIGUOUS;
   return candidates[0] ?? overloads[0];
+}
+
+type UnionArmMember =
+  | SymbolDefinition
+  | typeof OVERLOAD_AMBIGUOUS
+  | typeof STATIC_ONLY_FILTERED
+  | undefined;
+
+/**
+ * The class that declares a member for EVERY arm of a union receiver type.
+ *
+ * Each arm's MRO is walked exactly as Case 4 walks a single owner's. The
+ * answer is the owner of the member when all arms stop at one declaration,
+ * so the caller's own chain walk then finds that declaration on its first
+ * step. `undefined` when an arm names no visible class, when an arm has no
+ * such member or an ambiguous one, or when two arms stop at different
+ * declarations (each overrides it): a union is not a reason to guess.
+ */
+function sharedMemberOwnerOfUnion(
+  typeSpelling: string,
+  unionMembersOf: ScopeResolver['unionMembersOf'],
+  classOfArm: (arm: string) => SymbolDefinition | undefined,
+  memberOnOwner: (ownerId: string) => UnionArmMember,
+  scopes: ScopeResolutionIndexes,
+): SymbolDefinition | undefined {
+  const arms = unionMembersOf?.(typeSpelling, (name) => classOfArm(name) !== undefined);
+  if (arms === undefined || arms.length < 2) return undefined;
+  let shared: { ownerId: string; memberId: string } | undefined;
+  for (const arm of arms) {
+    const armDef = classOfArm(arm);
+    const found =
+      armDef === undefined ? undefined : memberDeclarationOnArm(armDef, memberOnOwner, scopes);
+    if (found === undefined) return undefined;
+    if (shared !== undefined && shared.memberId !== found.memberId) return undefined;
+    shared = found;
+  }
+  return shared === undefined ? undefined : scopes.defs.get(shared.ownerId);
+}
+
+/** The first declaration of the member on one arm's MRO, with its owner. */
+function memberDeclarationOnArm(
+  armDef: SymbolDefinition,
+  memberOnOwner: (ownerId: string) => UnionArmMember,
+  scopes: ScopeResolutionIndexes,
+): { ownerId: string; memberId: string } | undefined {
+  for (const ownerId of [armDef.nodeId, ...scopes.methodDispatch.mroFor(armDef.nodeId)]) {
+    const picked = memberOnOwner(ownerId);
+    if (picked === OVERLOAD_AMBIGUOUS) return undefined;
+    if (picked === STATIC_ONLY_FILTERED || picked === undefined) continue;
+    return { ownerId, memberId: picked.nodeId };
+  }
+  return undefined;
 }
 
 type ClassStaticResolution =

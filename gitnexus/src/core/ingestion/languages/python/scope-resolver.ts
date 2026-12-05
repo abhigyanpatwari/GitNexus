@@ -23,6 +23,7 @@ import type {
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
 import { pythonProvider } from '../python.js';
 import { expandPythonWildcardNames, pythonModuleExports } from './expand-wildcards.js';
+import { pythonUnionMembers } from './interpret.js';
 import {
   isPythonImportedModule,
   pythonNamespaceReceiverPaths,
@@ -167,6 +168,10 @@ const pythonScopeResolver: ScopeResolver = {
   // class itself. Answering the route at all is what keeps `repos[0].save()`
   // resolving.
   elementTypeOf: indexOnlyElementType,
+
+  // `server: AsyncServer | SyncServer` names two classes. The receiver pass
+  // binds a member call on it only when both arms reach the same declaration.
+  unionMembersOf: pythonUnionMembers,
 
   // Python is dynamically typed — field-fallback heuristic on, return-
   // type propagation across imports on. Both default to true; listed

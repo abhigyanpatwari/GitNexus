@@ -3072,6 +3072,66 @@ describe('Python static/classmethod class resolution (issue #289)', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Union receiver: server: AsyncServer | SyncServer; server.enrich()
+// A union names no single class. The call binds only when every arm reaches
+// the same declaration of the member (both inherit ServerBase.enrich).
+// ---------------------------------------------------------------------------
+
+describe('Python union receiver resolution', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(path.join(FIXTURES, 'python-union-receiver'), () => {});
+  }, 60000);
+
+  const callsFrom = (source: string) =>
+    getRelationships(result, 'CALLS').filter((c) => c.source === source);
+
+  it.each([
+    'param_shared',
+    'param_typing_union',
+    'param_qualified_typing_union',
+    'param_nullable_union',
+    'param_qualified_arms',
+    'param_quoted_arms',
+    'param_quoted_union',
+    'field_shared',
+    'field_qualified_arms',
+    'param_optional_union',
+  ])('binds %s to the one declaration both arms inherit', (source) => {
+    const calls = callsFrom(source);
+    expect(calls).toHaveLength(1);
+    expect(calls[0].target).toBe('enrich');
+    expect(calls[0].targetFilePath).toBe('servers.py');
+    expect(calls[0].rel.targetId).toContain('ServerBase.enrich');
+  });
+
+  it.each(['param_overridden', 'field_overridden'])(
+    'leaves %s unbound when each arm declares the member itself',
+    (source) => {
+      expect(callsFrom(source)).toEqual([]);
+    },
+  );
+
+  it('leaves the call unbound when the arms reach different declarations', () => {
+    expect(callsFrom('param_different_owners')).toEqual([]);
+  });
+
+  it('leaves the call unbound when an arm names no class in the program', () => {
+    expect(callsFrom('param_unknown_arm')).toEqual([]);
+  });
+
+  it('leaves a call on a container of the union unbound', () => {
+    expect(callsFrom('container_of_union')).toEqual([]);
+  });
+
+  it('does not read a user generic named Union as typing.Union', () => {
+    const targets = callsFrom('local_generic_named_union').map((c) => c.rel.targetId);
+    expect(targets.filter((id) => id.includes('ServerBase.enrich'))).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Nullable receiver: user: User | None = find_user(); user.save()
 // Python 3.10+ union syntax — stripNullable unwraps `User | None` → `User`
 // ---------------------------------------------------------------------------
