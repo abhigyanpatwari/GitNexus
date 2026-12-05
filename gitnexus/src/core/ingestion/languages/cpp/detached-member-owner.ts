@@ -4,6 +4,7 @@ import {
   isCppAnonymousNamespace,
 } from '../../class-extractors/configs/c-cpp.js';
 import { stripTemplateArguments } from '../../utils/template-arguments.js';
+import { normalizeQualifiedName } from '../../utils/qualified-name.js';
 
 const CPP_OUT_OF_LINE_SCOPE_TYPES = new Set([
   'namespace_definition',
@@ -222,6 +223,20 @@ function repeatedScopeCount(enclosing: readonly string[], qualifier: readonly st
 }
 
 /**
+ * Join owner segments the way the in-class path names them: enclosing scopes
+ * go through the same `normalizeQualifiedName` (`Outer<int, bool>` ->
+ * `Outer<int,bool>`, `Box<N::T>` -> `Box<N.T>`), and the owning class keeps
+ * its own spelling (`Pair<int, bool>`). Otherwise `void Outer<int, bool>::Inner::m() {}`
+ * and the `m` declared in `Inner` get two owners and become two nodes.
+ */
+function joinOwnerSegments(segments: readonly string[]): string {
+  const last = segments.length - 1;
+  return segments
+    .map((segment, i) => (i < last ? normalizeQualifiedName(segment) : segment))
+    .join('.');
+}
+
+/**
  * Derive the normalized qualified owner path (`N.Box`, `N.Box<bool>`, `@anon1.Item`)
  * for an out-of-line C++ method definition (`void N::Box::save() {}`), respecting
  * enclosing namespace blocks while avoiding redundant prefix duplication (`namespace N { void N::Box::save() {} }`)
@@ -234,7 +249,10 @@ export function resolveCppDetachedOwnerName(node: SyntaxNode): string | undefine
   if (!qualified) return undefined;
   const qualifier = qualifierScopes(qualified);
   if (qualifier.length === 0) return undefined;
-  if (qualified.text.trimStart().startsWith('::')) return qualifier.join('.');
+  if (qualified.text.trimStart().startsWith('::')) return joinOwnerSegments(qualifier);
   const enclosing = enclosingScopes(node, qualifier[0]);
-  return [...enclosing, ...qualifier.slice(repeatedScopeCount(enclosing, qualifier))].join('.');
+  return joinOwnerSegments([
+    ...enclosing,
+    ...qualifier.slice(repeatedScopeCount(enclosing, qualifier)),
+  ]);
 }
