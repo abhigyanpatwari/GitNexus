@@ -153,6 +153,7 @@ export type {
   FinalizeInput,
   FinalizeFile,
   FinalizeHooks,
+  ImportItem,
   FinalizeOutput,
   FinalizedScc,
   FinalizeStats,

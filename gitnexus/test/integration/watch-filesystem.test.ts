@@ -37,6 +37,36 @@ afterEach(async () => {
 });
 
 describe('watch filesystem integration', () => {
+  it('watches a newly declared build-module child and ignores neighboring outputs', async () => {
+    const repo = await makeRepo();
+    const owner = path.join(repo, 'src/build.rs');
+    const child = 'src/build/proof.rs';
+    await fs.mkdir(path.join(repo, 'src/build'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'src/main.rs'), 'mod build; fn main() {}\n');
+    await fs.writeFile(owner, '// No modules yet.\n');
+    await fs.writeFile(path.join(repo, child), 'pub fn value() {}\n');
+    await fs.writeFile(path.join(repo, 'src/build/output.rs'), 'mod unrelated {}\n');
+    const batches: string[][] = [];
+    loops.push(
+      await startWatchFileLoop(
+        repo,
+        30,
+        async (paths) => {
+          batches.push([...paths]);
+        },
+        (error) => {
+          throw error;
+        },
+      ),
+    );
+    await fs.writeFile(owner, 'mod proof;\n');
+    await waitFor(() => batches.flat().includes('src/build.rs'));
+    await fs.writeFile(path.join(repo, child), 'pub fn edited() {}\n');
+    await fs.writeFile(path.join(repo, 'src/build/output.rs'), 'mod generated {}\n');
+    await waitFor(() => batches.flat().includes(child));
+    expect(batches.flat()).not.toContain('src/build/output.rs');
+  });
+
   it('fails startup and closes the watcher when the initial analysis fails', async () => {
     const repo = await makeRepo();
     const onError = vi.fn();
@@ -52,6 +82,45 @@ describe('watch filesystem integration', () => {
       ),
     ).rejects.toThrow('initial analysis failed');
     expect(onError).not.toHaveBeenCalled();
+  });
+
+  it('updates declared children when an owner symlink target is edited or replaced', async () => {
+    const repo = await makeRepo();
+    const owner = path.join(repo, 'src/build.rs');
+    const first = 'src/build/first.rs';
+    const second = 'src/build/second.rs';
+    await fs.mkdir(path.join(repo, 'src/build'), { recursive: true });
+    await fs.writeFile(path.join(repo, 'src/main.rs'), 'mod build; fn main() {}\n');
+    await fs.writeFile(path.join(repo, 'decls.rs'), '// Empty module.\n');
+    await fs.writeFile(path.join(repo, 'other.rs'), 'mod second;\n');
+    await fs.symlink('../decls.rs', owner);
+    for (const child of [first, second])
+      await fs.writeFile(path.join(repo, child), 'pub fn value() {}\n');
+    const batches: string[][] = [];
+    loops.push(
+      await startWatchFileLoop(
+        repo,
+        30,
+        async (paths) => {
+          batches.push([...paths]);
+        },
+        (error) => {
+          throw error;
+        },
+      ),
+    );
+    await fs.writeFile(path.join(repo, 'decls.rs'), 'mod first;\n');
+    await waitFor(() => batches.flat().includes('decls.rs'));
+    await fs.writeFile(path.join(repo, first), 'pub fn selected_first() {}\n');
+    await waitFor(() => batches.flat().includes(first));
+    const marker = batches.length;
+    await fs.symlink('../other.rs', owner + '.new');
+    await fs.rename(owner + '.new', owner);
+    await waitFor(() => batches.slice(marker).flat().includes('src/build.rs'));
+    await fs.writeFile(path.join(repo, first), 'pub fn retired() {}\n');
+    await fs.writeFile(path.join(repo, second), 'pub fn selected_second() {}\n');
+    await waitFor(() => batches.slice(marker).flat().includes(second));
+    expect(batches.slice(marker).flat()).not.toContain(first);
   });
 
   it('never enqueues analyzer-owned .gitnexus writes created by the initial refresh', async () => {
