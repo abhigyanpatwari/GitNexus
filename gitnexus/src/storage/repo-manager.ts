@@ -58,6 +58,7 @@ import {
   inspectResolvedStorage,
   inspectRegisteredStorage,
   inspectStoragePath,
+  isRepositoryLocalStoragePath,
   isTransientStorageInspection,
   LIST_STORAGE_REQUIREMENTS,
   requireDeletableStoragePath,
@@ -249,7 +250,7 @@ export const getStoragePaths = (
     storagePath,
     // Private generations also work in branch slots. Only a flat shared-store
     // slot may resolve to an immutable commit graph (#3352).
-    lbugPath: resolveGraphPath(baseDir),
+    lbugPath: resolveGraphPath(baseDir, undefined, { allowLegacyMirror: Boolean(branch) }),
     metaPath: path.join(baseDir, INDEX_METADATA_FILE), // Branch-specific metadata file
   };
 };
@@ -908,6 +909,8 @@ export interface RegisterRepoOptions {
    * summaries name `branches/<slug>` sub-indexes the new location does not hold.
    */
   dropBranches?: boolean;
+  /** `index` registers existing graphs, including the pinned slots on disk. */
+  recoverBranches?: boolean;
 }
 
 /**
@@ -962,6 +965,162 @@ const hasCustomAlias = (entry: RegistryEntry, inferredName: string | null): bool
   // — would break on the third call.
   if (entry.name === path.basename(resolveRepoIdentityRoot(resolved))) return false;
   return true;
+};
+
+const warnUnlessMissing = (err: unknown, dir: string, message: string): void => {
+  if (!isMissingFilesystemError(err)) logger.warn({ dir, err }, message);
+};
+
+/** Names of the pinned-branch directories, sorted so the recovered order never depends on readdir. */
+const listPinnedBranchDirs = async (root: string): Promise<string[]> => {
+  try {
+    if (!(await fs.lstat(root)).isDirectory()) {
+      throw new Error('Pinned branch root must be a directory in the index');
+    }
+    const dirs = await fs.readdir(root, { withFileTypes: true });
+    return dirs
+      .filter((dir) => dir.isDirectory())
+      .map((dir) => dir.name)
+      .sort();
+  } catch (err) {
+    if (!isMissingFilesystemError(err)) {
+      logger.warn({ dir: root, err }, 'Could not list pinned branches; registering the flat index');
+    }
+    return [];
+  }
+};
+
+/** The slot must resolve to itself under the canonical root, never to a link elsewhere. */
+const isOwnedPinnedSlot = async (
+  slot: string,
+  canonicalRoot: string,
+  name: string,
+): Promise<boolean> => {
+  try {
+    const canonicalSlot = stripWindowsLongPathPrefix(await fs.realpath(slot));
+    if (!registryPathEquals(canonicalSlot, path.join(canonicalRoot, name))) {
+      throw new Error('Pinned branch directory is outside its index slot');
+    }
+    return true;
+  } catch (err) {
+    warnUnlessMissing(err, slot, 'Skipping unreadable pinned branch directory');
+    return false;
+  }
+};
+
+const readPinnedMetadata = async (slot: string): Promise<RepoMeta | undefined> => {
+  let receipt = await readReconcileMetadata(slot, INDEX_METADATA_FILE);
+  if (receipt.state === 'absent') {
+    receipt = await readReconcileMetadata(slot, LEGACY_METADATA_FILE);
+  }
+  if (receipt.state === 'invalid') {
+    logger.warn({ dir: slot, err: receipt.error }, 'Skipping unreadable pinned branch metadata');
+  }
+  return receipt.state === 'valid' ? receipt.meta : undefined;
+};
+
+const hasPinnedSummaryFields = (meta: RepoMeta | undefined, name: string): meta is RepoMeta =>
+  Boolean(meta) &&
+  typeof meta?.branch === 'string' &&
+  meta.branch !== '' &&
+  branchSlug(meta.branch) === name &&
+  typeof meta.indexedAt === 'string' &&
+  typeof meta.lastCommit === 'string';
+
+/** Metadata must name this checkout and this store. Unbound legacy metadata is local-only. */
+const bindsToStorage = (meta: RepoMeta, repoPath: string, storagePath: string): boolean => {
+  if (typeof meta.repoPath !== 'string') return false;
+  if (!registryPathEquals(canonicalizePath(meta.repoPath), repoPath)) return false;
+  if (meta.storagePath === undefined) return isRepositoryLocalStoragePath(repoPath, storagePath);
+  return (
+    typeof meta.storagePath === 'string' &&
+    registryPathEquals(canonicalizePath(meta.storagePath), canonicalizePath(storagePath))
+  );
+};
+
+/**
+ * Open the database first, then judge the open descriptor: a path swapped after
+ * a separate stat can never be accepted. Where `O_NOFOLLOW` is missing (Windows),
+ * the path is compared with the descriptor's identity afterwards.
+ */
+const assertPinnedGraphFile = async (graph: string): Promise<void> => {
+  const noFollow = fs.constants.O_NOFOLLOW ?? 0;
+  const file = await fs.open(
+    graph,
+    fs.constants.O_RDONLY | noFollow | (fs.constants.O_NONBLOCK ?? 0),
+  );
+  try {
+    const opened = await file.stat({ bigint: true });
+    if (!opened.isFile()) {
+      throw new Error('Pinned branch database must be a regular file in its slot');
+    }
+    if (noFollow) return;
+    const entry = await fs.lstat(graph, { bigint: true });
+    if (!entry.isFile() || entry.dev !== opened.dev || entry.ino !== opened.ino) {
+      throw new Error('Pinned branch database changed while opening');
+    }
+  } finally {
+    await file.close();
+  }
+};
+
+const hasPinnedGraph = async (slot: string, meta: RepoMeta): Promise<boolean> => {
+  try {
+    await assertPinnedGraphFile(resolveGraphPath(slot, meta));
+    return true;
+  } catch (err) {
+    warnUnlessMissing(err, slot, 'Skipping unreadable pinned branch database');
+    return false;
+  }
+};
+
+type PinnedBranchScan = {
+  root: string;
+  canonicalRoot: string;
+  repoPath: string;
+  storagePath: string;
+  flatBranch: string | undefined;
+};
+
+const recoverPinnedBranch = async (
+  scan: PinnedBranchScan,
+  name: string,
+): Promise<BranchSummary | undefined> => {
+  const slot = path.join(scan.root, name);
+  if (!(await isOwnedPinnedSlot(slot, scan.canonicalRoot, name))) return undefined;
+  const meta = await readPinnedMetadata(slot);
+  if (!hasPinnedSummaryFields(meta, name) || meta.branch === scan.flatBranch) return undefined;
+  if (!bindsToStorage(meta, scan.repoPath, scan.storagePath)) return undefined;
+  if (!(await hasPinnedGraph(slot, meta))) return undefined;
+  const { branch, indexedAt, lastCommit, stats } = meta;
+  return { branch, indexedAt, lastCommit, stats };
+};
+
+// One slot per call: the pinned directories are visited strictly one after
+// another, in name order, so file reads stay bounded and the registry lock is
+// held by a single sequential chain.
+const recoverPinnedBranches = async (
+  scan: PinnedBranchScan,
+  names: readonly string[],
+  index = 0,
+  found: BranchSummary[] = [],
+): Promise<BranchSummary[]> => {
+  if (index >= names.length) return found;
+  const summary = await recoverPinnedBranch(scan, names[index]);
+  if (summary) found.push(summary);
+  return recoverPinnedBranches(scan, names, index + 1, found);
+};
+
+const recoverBranchSummaries = async (
+  storagePath: string,
+  repoPath: string,
+  flatBranch: string | undefined,
+): Promise<BranchSummary[]> => {
+  const root = path.join(storagePath, BRANCHES_DIR);
+  const names = await listPinnedBranchDirs(root);
+  if (names.length === 0) return [];
+  const canonicalRoot = path.join(canonicalizePath(storagePath), BRANCHES_DIR);
+  return recoverPinnedBranches({ root, canonicalRoot, repoPath, storagePath, flatBranch }, names);
 };
 
 type RegisterRepoUnlockedResult = {
@@ -1028,13 +1187,7 @@ const registerRepoUnlocked = async (
         `Refusing to register ${resolved}: metadata belongs to ${meta.repoPath}, not this repository.`,
       );
     }
-    if (
-      meta.storagePath === undefined &&
-      !registryPathEquals(
-        canonicalizePath(storagePath),
-        canonicalizePath(defaultStoragePath(resolved)),
-      )
-    ) {
+    if (meta.storagePath === undefined && !isRepositoryLocalStoragePath(resolved, storagePath)) {
       throw new Error(
         `Refusing to register ${resolved}: external storage metadata must bind storagePath to the selected directory.`,
       );
@@ -1186,6 +1339,12 @@ const registerRepoUnlocked = async (
     merged = { ...entry };
     if (freshExisting?.branches && !opts?.dropBranches) merged.branches = freshExisting.branches;
     else delete merged.branches;
+    if (opts?.recoverBranches) {
+      const recovered = await recoverBranchSummaries(storagePath, canonicalInput, meta.branch);
+      const recorded = new Set(merged.branches?.map((b) => b.branch));
+      const missing = recovered.filter((b) => !recorded.has(b.branch));
+      if (missing.length) merged.branches = [...(merged.branches ?? []), ...missing];
+    }
     if (freshExisting?.shareOptOut) merged.shareOptOut = true;
   }
   if (freshIdx >= 0) {
