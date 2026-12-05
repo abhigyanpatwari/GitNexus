@@ -1,6 +1,7 @@
 import { describe, it, expect } from 'vitest';
 import Parser from 'tree-sitter';
 import JavaScript from 'tree-sitter-javascript';
+import TypeScript from 'tree-sitter-typescript';
 import {
   TYPESCRIPT_QUERIES,
   JAVASCRIPT_QUERIES,
@@ -54,6 +55,29 @@ describe('tree-sitter queries', () => {
     it('captures function declarations', () => {
       expect(TYPESCRIPT_QUERIES).toContain('function_declaration');
       expect(TYPESCRIPT_QUERIES).toContain('@definition.function');
+    });
+
+    it('marks literal enum names while preserving ordinary identifier captures', () => {
+      const parser = new Parser();
+      parser.setLanguage(TypeScript.typescript);
+      const tree = parser.parse(
+        `enum Mode { Plain, Named = 1, "auto-key", "quoted-key" = 2, ["computed-key"] = 3 }`,
+      );
+      const query = new Parser.Query(TypeScript.typescript, TYPESCRIPT_QUERIES);
+      const members = query
+        .matches(tree.rootNode)
+        .filter(({ captures }) => captures.some(({ name }) => name === 'definition.property'))
+        .map(({ captures }) => [
+          captures.find(({ name }) => name === 'name')?.node.text,
+          captures.some(({ name }) => name === 'name.literal'),
+        ]);
+      expect(members).toEqual([
+        ['Plain', false],
+        ['Named', false],
+        ['"auto-key"', true],
+        ['"quoted-key"', true],
+        ['["computed-key"]', true],
+      ]);
     });
 
     it('captures method definitions', () => {
