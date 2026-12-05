@@ -48,6 +48,8 @@ const MODELS = `namespace Shop.Models
         // \`null\` converts to \`int?\` but not to \`int\`.
         public int Rank(int level) { return level; }
         public int Grade(int? level) { return level ?? 0; }
+        // Takes a \`uint\` or \`long\` literal, but not a \`ulong\` one.
+        public long Span(long size) { return size; }
         // Not invocable, so they do not hide Priority() and Caption() below.
         public int Priority;
         public string Caption { get; set; }
@@ -91,6 +93,7 @@ namespace Shop.Extensions
         public static long Limit(this Order order, long max) => max;
         public static string Rank(this Order order, string label) => label;
         public static string Grade(this Order order, string label) => label;
+        public static ulong Span(this Order order, ulong size) => size;
         // A \`float\` converts to \`double\` but not to \`decimal\`.
         public static double Gauge(this Order order, double value) => value;
         public static decimal Gauge(this Order order, decimal value) => value;
@@ -209,6 +212,13 @@ namespace Shop.App
         public string RankByNull(Order order) => order.Rank(null);
 
         public int GradeByNull(Order order) => order.Grade(null);
+
+        // A suffixed literal too large for its suffix's type is a \`ulong\`.
+        public ulong SpanByLargeUnsigned(Order order) => order.Span(4294967296U);
+
+        public ulong SpanByLargeLong(Order order) => order.Span(9223372036854775808L);
+
+        public long SpanByUnsigned(Order order) => order.Span(5U);
 
         // Member lookup for an invocation skips non-invocable members
         // (C# §12.5), so an \`int\` field or \`string\` property does not
@@ -511,6 +521,17 @@ const ROWS: readonly Row[] = [
   },
   { source: 'RankByNull', member: 'Rank', targets: [`Method:${ORDER_EXT}:OrderExtensions.Rank#2`] },
   { source: 'GradeByNull', member: 'Grade', targets: [`Method:${MODELS_FILE}:Order.Grade#1`] },
+  {
+    source: 'SpanByLargeUnsigned',
+    member: 'Span',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.Span#2`],
+  },
+  {
+    source: 'SpanByLargeLong',
+    member: 'Span',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.Span#2`],
+  },
+  { source: 'SpanByUnsigned', member: 'Span', targets: [`Method:${MODELS_FILE}:Order.Span#1`] },
   // Same-named fields: only an invocable (delegate) one hides the extension.
   {
     source: 'PriorityField',

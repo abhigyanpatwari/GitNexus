@@ -620,18 +620,31 @@ function realLiteralType(text: string): string {
   return 'double';
 }
 
-/** An integer literal's type from its suffix (C# §6.4.5.3): `ul` is
- *  `ulong`, `l` is `long`, `u` is `uint`, and no suffix is `int`. The
- *  literal's value can widen it further, which this does not read. */
+const UINT_MAX = 0xffff_ffffn;
+const LONG_MAX = 0x7fff_ffff_ffff_ffffn;
+
+/** The value of an integer literal without its suffix (`0x1F`, `0b101`,
+ *  `1_000`), or `undefined` when it cannot be read. */
+function integerLiteralValue(digits: string): bigint | undefined {
+  try {
+    return BigInt(digits.split('_').join(''));
+  } catch {
+    return undefined;
+  }
+}
+
+/** A suffixed integer literal's type (C# §6.4.5.3): `ul` is `ulong`; `u` is
+ *  `uint` and `l` is `long`, or `ulong` when the value does not fit. An
+ *  unsuffixed literal is typed `int`; its value is not read here. */
 function integerLiteralType(text: string): string {
   // Hex and binary digits never include `u` or `l`.
   const suffix = text.slice(-2).toLowerCase();
   const isLong = suffix.includes('l');
   const isUnsigned = suffix.includes('u');
-  if (isLong && isUnsigned) return 'ulong';
-  if (isLong) return 'long';
-  if (isUnsigned) return 'uint';
-  return 'int';
+  if (isLong === isUnsigned) return isLong ? 'ulong' : 'int';
+  const value = integerLiteralValue(text.slice(0, -1));
+  if (value !== undefined && value > (isLong ? LONG_MAX : UINT_MAX)) return 'ulong';
+  return isLong ? 'long' : 'uint';
 }
 
 /** Infer a C# argument's static type from literal / constructor

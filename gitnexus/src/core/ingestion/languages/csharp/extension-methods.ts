@@ -309,15 +309,15 @@ function acceptsCall(def: SymbolDefinition, arity: number | undefined, shift: nu
  *  implicitly (C# §10.2.3, §10.2.11). An unsuffixed integer literal may be
  *  any integral or real type (constant conversions), so it only rules out
  *  `bool`, `string` and `char`; a `u` or `l` suffix types it `uint`, `long`
- *  or `ulong`, which only widen. Real literals are typed by suffix: `float`
+ *  or `ulong` by suffix and value, which only widen. Real literals are typed by suffix: `float`
  *  widens to `double`, and neither converts to `decimal`. */
 const INTEGER_TARGETS = ['sbyte', 'byte', 'short', 'ushort', 'int', 'uint', 'long', 'ulong'];
 const REAL_TARGETS = ['float', 'double', 'decimal'];
 const LITERAL_TARGETS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ['int', new Set([...INTEGER_TARGETS, 'nint', 'nuint', ...REAL_TARGETS])],
-  // A suffixed literal too large for its suffix's type becomes a `ulong`,
-  // so `uint` and `long` literals keep the `ulong` targets as well.
   ['uint', new Set(['uint', 'long', 'ulong', 'nuint', ...REAL_TARGETS])],
+  // A `long` constant converts to `ulong` when it is not negative (§10.2.11),
+  // which a literal never is.
   ['long', new Set(['long', 'ulong', ...REAL_TARGETS])],
   ['ulong', new Set(['ulong', ...REAL_TARGETS])],
   [
