@@ -150,6 +150,12 @@ public static class GenericMatch
     public static int Pick(List<LogA> logs) => 0;
     public static int Pick(string s) => 1;
 }
+
+public static class Money
+{
+    public static int Take(decimal value) => 0;
+    public static int Take(double value) => 1;
+}
 `;
 
 const ITEMS = `namespace Left { public class Item { } }
@@ -245,6 +251,15 @@ public static class Callers
     // List<LogA> does not convert to List<ListB>; C# picks Pick(object).
     public static int CallGenericMismatch() => Generic.Pick(new List<LogA>());
     public static int CallGenericMatch() => GenericMatch.Pick(new List<LogA>());
+
+    // Compiler-negative (CS0121): decimal and double have no implicit conversion
+    // between them, so neither is the better target of an int. No edge.
+    public static int CallAmbiguousDecimal() => Money.Take(1);
+    public static int CallDecimalLiteral() => Money.Take(1m);
+
+    // Inside the method a ref/in parameter has its declared type.
+    public static int CallRefParameter(ref LogA log) => SameArity.Project(log, 5);
+    public static int CallInParameter(in ListB items) => SameArity.Project(items, 5);
 }
 
 public class Fields
@@ -318,6 +333,14 @@ const ROWS: readonly Row[] = [
     member: 'Pick',
     targets: ['Method:Targets.cs:GenericMatch.Pick#1~List<LogA>'],
   },
+  { source: 'CallAmbiguousDecimal', member: 'Take', targets: [] },
+  {
+    source: 'CallDecimalLiteral',
+    member: 'Take',
+    targets: ['Method:Targets.cs:Money.Take#1~decimal'],
+  },
+  { source: 'CallRefParameter', member: 'Project', targets: [SAME_LOG] },
+  { source: 'CallInParameter', member: 'Project', targets: [SAME_LIST] },
 ];
 
 describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(

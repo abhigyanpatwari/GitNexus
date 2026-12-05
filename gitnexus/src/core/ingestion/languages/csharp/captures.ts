@@ -893,10 +893,8 @@ function singleParameterType(parameter: SyntaxNode, name: string): string | unde
   if (parameter.type !== 'parameter' || parameter.childForFieldName('name')?.text !== name) {
     return undefined;
   }
-  // A `ref`/`out`/`in` parameter is a reference whose spelling carries the
-  // mode; an untyped lambda parameter has no type node.
-  const byReference = parameter.namedChildren.some(
-    (c) => c !== null && c.type === 'modifier' && ARGUMENT_MODES.has(c.text),
-  );
-  return byReference ? '' : variableTypeSpelling(parameter.childForFieldName('type'));
+  // A `ref`/`out`/`in` modifier says how callers pass the argument (`ref x`,
+  // already untyped in `inferArgType`); in the body the parameter has its
+  // declared type. An untyped lambda parameter has no type node.
+  return variableTypeSpelling(parameter.childForFieldName('type'));
 }

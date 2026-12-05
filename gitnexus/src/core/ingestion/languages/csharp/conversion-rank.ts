@@ -15,6 +15,7 @@
  *        conversion; user-defined conversions cannot exist between them
  *   - undefined: anything else (class types, `object`, `null`, arrays,
  *        `nint`/`nuint` (contextual keywords that may name a workspace type),
+ *        `decimal` targets (no better-target order against `float`/`double`),
  *        `ref`/`out`/`params` slots, `int` to a narrower type that depends on
  *        the literal's value)
  *
@@ -53,10 +54,11 @@ const LITERAL_CONSTANT: ReadonlyMap<string, ReadonlySet<string>> = new Map([
 /**
  * Numeric targets in an order consistent with C#'s better-conversion-target
  * rule: T1 precedes T2 when T1 converts implicitly to T2 and not back, or when
- * T1 is the signed and T2 the unsigned integral type of a listed pair. Where
- * C# prefers neither (`decimal` against `float` or `double`) the order may
- * still rank one lower; that can only pick an overload C# rejects as
- * ambiguous, which does not compile, never override the overload C# picks.
+ * T1 is the signed and T2 the unsigned integral type of a listed pair.
+ * `decimal` has no entry: it converts to and from neither `float` nor `double`,
+ * so C# prefers neither against them and no numeric rank can place it. A
+ * conversion to `decimal` is therefore unranked (`undefined`): viable, never
+ * dominating, and dominated only by an exact match.
  */
 const TARGET_RANK: ReadonlyMap<string, number> = new Map([
   ['sbyte', 1],
@@ -68,7 +70,6 @@ const TARGET_RANK: ReadonlyMap<string, number> = new Map([
   ['long', 7],
   ['ulong', 8],
   ['float', 9],
-  ['decimal', 9],
   ['double', 10],
 ]);
 
