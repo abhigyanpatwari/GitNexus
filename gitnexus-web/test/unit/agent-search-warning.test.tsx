@@ -149,4 +149,19 @@ describe('agent search diagnostics', () => {
     );
     await expect(search('authentication')).resolves.toEqual([match]);
   });
+
+  it('surfaces [HIGH/MED/LOW] confidence tags in the agent search tool output when provided', async () => {
+    const calibratedMatch = {
+      ...match,
+      matchType: 'exact_symbol',
+      confidence: 'high' as const,
+    };
+    vi.stubGlobal(
+      'fetch',
+      vi.fn(async () => Response.json({ results: [calibratedMatch] })),
+    );
+    const tool = await initializeTool('search');
+    const output = await tool.invoke({ query: 'authenticate', groupByProcess: false });
+    expect(output).toContain('[HIGH · exact_symbol]');
+  });
 });

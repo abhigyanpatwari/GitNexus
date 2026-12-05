@@ -190,6 +190,51 @@ describe('formatQueryResult', () => {
     const result = formatQueryResult({ processes: [], definitions: defs });
     expect(result).toContain('and 4 more');
   });
+
+  it('surfaces [HIGH], [MED], and [LOW] confidence tags when present', () => {
+    const result = formatQueryResult({
+      processes: [{ id: 'p1', summary: 'Auth', step_count: 2, symbol_count: 2 }],
+      process_symbols: [
+        {
+          process_id: 'p1',
+          type: 'Function',
+          name: 'validateUser',
+          filePath: 'src/auth.ts',
+          startLine: 10,
+          matchType: 'exact_symbol',
+          confidence: 'high',
+        },
+        {
+          process_id: 'p1',
+          type: 'Function',
+          name: 'helper',
+          filePath: 'src/auth.ts',
+          startLine: 30,
+          matchType: 'bm25_keyword',
+          confidence: 'low',
+        },
+      ],
+      definitions: [
+        {
+          type: 'Interface',
+          name: 'SessionConfig',
+          filePath: 'src/types.ts',
+          matchType: 'semantic_vector',
+          confidence: 'medium',
+        },
+        {
+          type: 'TypeAlias',
+          name: 'TokenKind',
+          filePath: 'src/types.ts',
+          confidence: 'high',
+        },
+      ],
+    });
+    expect(result).toContain('validateUser → src/auth.ts:10 [HIGH] exact_symbol');
+    expect(result).toContain('helper → src/auth.ts:30 [LOW] bm25_keyword');
+    expect(result).toContain('[MED] semantic_vector');
+    expect(result).toContain('[HIGH]');
+  });
 });
 
 // ─── formatContextResult ─────────────────────────────────────────────

@@ -20,11 +20,22 @@ import { rethrowSymbolIdentityError } from '../lbug/query-result-integrity.js';
  */
 const RRF_K = 60;
 
+export type MatchType =
+  | 'exact_symbol'
+  | 'file_name'
+  | 'hybrid_consensus'
+  | 'bm25_keyword'
+  | 'semantic_vector';
+
+export type SearchConfidence = 'high' | 'medium' | 'low';
+
 export interface HybridSearchResult {
   filePath: string;
   score: number; // RRF score
   rank: number; // Final rank
   sources: ('bm25' | 'semantic')[]; // Which methods found this
+  matchType?: MatchType;
+  confidence?: SearchConfidence;
 
   // Metadata from semantic search (if available)
   nodeId?: string;
@@ -38,18 +49,195 @@ export interface HybridSearchResult {
   semanticScore?: number;
 }
 
+const BM25_MEDIUM_SCORE_THRESHOLD = 10;
+const SEMANTIC_HIGH_SCORE_THRESHOLD = 0.7;
+const SEMANTIC_MEDIUM_SCORE_THRESHOLD = 0.5;
+const IDENTIFIER_SHAPE_RE = /(?:[a-z][A-Z]|_|\.|::)/;
+
+const LEADING_EDGE_CHARS = new Set(['"', "'", '`', '(', '[', '{']);
+const TRAILING_EDGE_CHARS = new Set([
+  '"',
+  "'",
+  '`',
+  '(',
+  ')',
+  '[',
+  ']',
+  '{',
+  '}',
+  ',',
+  ';',
+  ':',
+  '!',
+  '?',
+]);
+
+const isWhitespaceChar = (ch: string): boolean => ch.trim().length === 0;
+
+/** Trim leading/trailing quote, bracket, punctuation, and whitespace chars in O(n). */
+export const stripQueryTokenEdges = (token: string): string => {
+  let start = 0;
+  let end = token.length;
+  while (start < end && (LEADING_EDGE_CHARS.has(token[start]) || isWhitespaceChar(token[start]))) {
+    start++;
+  }
+  while (
+    end > start &&
+    (TRAILING_EDGE_CHARS.has(token[end - 1]) || isWhitespaceChar(token[end - 1]))
+  ) {
+    end--;
+  }
+  return token.slice(start, end);
+};
+
+const matchesSymbolName = (symbolName: string, candidate: string): boolean => {
+  const sym = symbolName.toLowerCase();
+  const cand = candidate.toLowerCase();
+  if (cand.length < 2) return false;
+  return sym === cand || sym.endsWith(`.${cand}`) || sym.endsWith(`::${cand}`);
+};
+
+const isExactSymbolQueryMatch = (query: string, name?: string, label?: string): boolean => {
+  if (!name || label === 'File') return false;
+  const trimmed = stripQueryTokenEdges(query);
+  if (!trimmed) return false;
+  const tokens = trimmed.split(/\s+/).map(stripQueryTokenEdges).filter(Boolean);
+  if (tokens.length === 1) {
+    return matchesSymbolName(name, tokens[0]);
+  }
+  return tokens.some((tok) => IDENTIFIER_SHAPE_RE.test(tok) && matchesSymbolName(name, tok));
+};
+
+const isFileNameQueryMatch = (query: string, filePath?: string, label?: string): boolean => {
+  if (!filePath) return false;
+  const normalizedPath = filePath.replaceAll('\\', '/').toLowerCase();
+  const basename = normalizedPath.split('/').pop() ?? normalizedPath;
+  const stem = basename.replace(/\.[^.]+$/, '');
+  const isFileResult = !label || label === 'File';
+  const trimmed = stripQueryTokenEdges(query);
+  if (!trimmed) return false;
+  const tokens = trimmed
+    .split(/\s+/)
+    .map(stripQueryTokenEdges)
+    .filter((t) => t.length >= 2);
+  if (tokens.length === 0) return false;
+
+  const trimmedLower = trimmed.toLowerCase();
+  if (
+    trimmedLower.length >= 2 &&
+    (trimmedLower === basename ||
+      (isFileResult && tokens.length === 1 && stem.length >= 2 && trimmedLower === stem) ||
+      (trimmedLower.includes('/') && normalizedPath.endsWith(`/${trimmedLower}`)))
+  ) {
+    return true;
+  }
+  return tokens.some((tok) => {
+    const lower = tok.toLowerCase();
+    return (
+      lower === basename ||
+      (lower.includes('/') && normalizedPath.endsWith(`/${lower}`)) ||
+      (isFileResult && lower.includes('.') && lower === stem)
+    );
+  });
+};
+
+const classifyHybridConsensusConfidence = (
+  bm25Score?: number,
+  semanticScore?: number,
+): SearchConfidence => {
+  const strongSemantic =
+    semanticScore !== undefined && semanticScore >= SEMANTIC_MEDIUM_SCORE_THRESHOLD;
+  const strongBm25 = bm25Score !== undefined && bm25Score > BM25_MEDIUM_SCORE_THRESHOLD;
+  return strongSemantic || strongBm25 ? 'high' : 'medium';
+};
+
+const classifySemanticConfidence = (semanticScore?: number): SearchConfidence => {
+  if (semanticScore === undefined) return 'low';
+  if (semanticScore > SEMANTIC_HIGH_SCORE_THRESHOLD) return 'high';
+  if (semanticScore > SEMANTIC_MEDIUM_SCORE_THRESHOLD) return 'medium';
+  return 'low';
+};
+
+const classifyBm25Confidence = (bm25Score?: number): SearchConfidence =>
+  bm25Score !== undefined && bm25Score > BM25_MEDIUM_SCORE_THRESHOLD ? 'medium' : 'low';
+
+export interface ClassifySearchConfidenceInput {
+  query?: string;
+  filePath: string;
+  sources: readonly ('bm25' | 'semantic')[];
+  name?: string;
+  label?: string;
+  bm25Score?: number;
+  semanticScore?: number;
+}
+
+/**
+ * Derive match provenance (`matchType`) and calibrated trust tier (`confidence`)
+ * from query-to-symbol/file alignment and per-lane retrieval scores.
+ */
+export const classifySearchConfidence = (
+  input: ClassifySearchConfidenceInput,
+): { matchType: MatchType; confidence: SearchConfidence } => {
+  const { query, filePath, sources, name, label, bm25Score, semanticScore } = input;
+  const hasBm25 = sources.includes('bm25');
+  const hasSemantic = sources.includes('semantic');
+
+  if (query && isExactSymbolQueryMatch(query, name, label)) {
+    return { matchType: 'exact_symbol', confidence: 'high' };
+  }
+
+  if (query && isFileNameQueryMatch(query, filePath, label)) {
+    return {
+      matchType: 'file_name',
+      confidence: hasBm25 && hasSemantic ? 'high' : 'medium',
+    };
+  }
+
+  if (hasBm25 && hasSemantic) {
+    return {
+      matchType: 'hybrid_consensus',
+      confidence: classifyHybridConsensusConfidence(bm25Score, semanticScore),
+    };
+  }
+
+  if (hasSemantic) {
+    return {
+      matchType: 'semantic_vector',
+      confidence: classifySemanticConfidence(semanticScore),
+    };
+  }
+
+  return {
+    matchType: 'bm25_keyword',
+    confidence: classifyBm25Confidence(bm25Score),
+  };
+};
+
+export const formatConfidenceTag = (confidence: SearchConfidence): string => {
+  switch (confidence) {
+    case 'high':
+      return '[HIGH]';
+    case 'medium':
+      return '[MED]';
+    case 'low':
+      return '[LOW]';
+  }
+};
+
 /**
  * Perform hybrid search combining BM25 and semantic results
  *
  * @param bm25Results - Results from BM25 keyword search
  * @param semanticResults - Results from semantic/embedding search
  * @param limit - Maximum results to return
+ * @param query - Optional original query string for exact symbol/file calibration
  * @returns Merged and re-ranked results
  */
 export const mergeWithRRF = (
   bm25Results: BM25SearchResult[],
   semanticResults: SemanticSearchResult[],
   limit: number = 10,
+  query?: string,
 ): HybridSearchResult[] => {
   const merged = new Map<string, HybridSearchResult>();
 
@@ -117,9 +305,20 @@ export const mergeWithRRF = (
     .sort((a, b) => b.score - a.score)
     .slice(0, limit);
 
-  // Assign final ranks
+  // Assign final ranks and calibrated confidence metadata
   sorted.forEach((r, i) => {
     r.rank = i + 1;
+    const { matchType, confidence } = classifySearchConfidence({
+      query,
+      filePath: r.filePath,
+      sources: r.sources,
+      name: r.name,
+      label: r.label,
+      bm25Score: r.bm25Score,
+      semanticScore: r.semanticScore,
+    });
+    r.matchType = matchType;
+    r.confidence = confidence;
   });
 
   return sorted;
@@ -149,8 +348,22 @@ export const formatHybridResults = (results: HybridSearchResult[]): string => {
       r.startLine !== undefined ? ` (lines ${r.startLine}-${r.endLine ?? r.startLine})` : '';
     const label = r.label ? `${r.label}: ` : 'File: ';
     const name = r.name || r.filePath.split(/[/\\]/).pop() || r.filePath;
+    const derived =
+      r.confidence && r.matchType
+        ? { confidence: r.confidence, matchType: r.matchType }
+        : classifySearchConfidence({
+            filePath: r.filePath,
+            sources: r.sources,
+            name: r.name,
+            label: r.label,
+            bm25Score: r.bm25Score,
+            semanticScore: r.semanticScore,
+          });
+    const confidence = r.confidence ?? derived.confidence;
+    const matchType = r.matchType ?? derived.matchType;
 
     return `[${i + 1}] ${label}${name}
+    Confidence: ${formatConfidenceTag(confidence)} ${matchType}
     File: ${r.filePath}${location}
     Found by: ${sources}
     Relevance: ${r.score.toFixed(4)}`;
@@ -219,7 +432,7 @@ export const hybridSearch = async (
   if (semantic.status === 'rejected') throw semantic.reason;
   const fts = keyword.value;
   return {
-    results: mergeWithRRF(fts.results, semantic.value, limit),
+    results: mergeWithRRF(fts.results, semantic.value, limit, query),
     ftsAvailable: fts.ftsAvailable,
     ftsQueryErrors: fts.nonBenignErrors ?? [],
     ftsMissingIndexes: fts.missingIndexes ?? [],

@@ -48,6 +48,12 @@ const validLabel = (label: string): boolean => (NODE_TABLES as readonly string[]
 
 const validRelType = (t: string): boolean => (REL_TYPES as readonly string[]).includes(t);
 
+const CONFIDENCE_TAG_LABELS: Record<'high' | 'medium' | 'low', string> = {
+  high: 'HIGH',
+  medium: 'MED',
+  low: 'LOW',
+};
+
 const withSearchWarning = (output: string, warning?: string): string =>
   warning ? `Search warning: ${warning}\nResults may be incomplete.\n\n${output}` : output;
 
@@ -120,6 +126,7 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
         location: string;
         sources: string;
         score: string;
+        confidence: string;
         connections: string;
         clusterLabel: string;
         processes: ProcessInfo[];
@@ -133,6 +140,11 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
         const location = r.startLine ? ` (lines ${r.startLine}-${r.endLine})` : '';
         const sources = r.sources?.join('+') || 'hybrid';
         const score = r.score ? ` [score: ${r.score.toFixed(2)}]` : '';
+        const confTag = r.confidence ? CONFIDENCE_TAG_LABELS[r.confidence] : undefined;
+        let confidence = '';
+        if (confTag) {
+          confidence = r.matchType ? ` [${confTag} · ${r.matchType}]` : ` [${confTag}]`;
+        }
 
         // Format connections from enriched result
         let connections = '';
@@ -167,6 +179,7 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
           location,
           sources,
           score,
+          confidence,
           connections,
           clusterLabel,
           processes,
@@ -177,7 +190,7 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
         const stepLabel = stepInfo?.step
           ? ` (step ${stepInfo.step}/${stepInfo.stepCount ?? '?'})`
           : '';
-        return `[${r.idx}] ${r.label}: ${r.name}${r.score}${stepLabel}\n    ID: ${r.nodeId}\n    File: ${r.filePath}${r.location}\n    Cluster: ${r.clusterLabel}\n    Found by: ${r.sources}${r.connections}`;
+        return `[${r.idx}] ${r.label}: ${r.name}${r.confidence}${r.score}${stepLabel}\n    ID: ${r.nodeId}\n    File: ${r.filePath}${r.location}\n    Cluster: ${r.clusterLabel}\n    Found by: ${r.sources}${r.connections}`;
       };
 
       if (!shouldGroup) {

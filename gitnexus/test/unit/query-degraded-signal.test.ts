@@ -536,3 +536,93 @@ it('reports missing indexes and real errors when every FTS query fails through t
   expect(result.warning).not.toContain('partially failed');
   expect(JSON.stringify(result)).not.toContain('/home/alice');
 });
+
+describe('query: confidence calibration (#551)', () => {
+  beforeEach(() => vi.clearAllMocks());
+
+  it('attaches calibrated matchType and confidence to process_symbols and definitions', async () => {
+    const b = makeBackend(true);
+    (b.backend as any).bm25Search = vi.fn().mockResolvedValue({
+      results: [
+        {
+          nodeId: 'Function:src/auth.ts:validateUser',
+          name: 'validateUser',
+          type: 'Function',
+          filePath: 'src/auth.ts',
+          startLine: 10,
+          endLine: 20,
+          bm25Score: 4,
+        },
+        {
+          nodeId: 'Function:src/session.ts:checkSession',
+          name: 'checkSession',
+          type: 'Function',
+          filePath: 'src/session.ts',
+          startLine: 5,
+          endLine: 12,
+          bm25Score: 3,
+        },
+      ],
+      ftsUsed: true,
+    });
+    (b.backend as any).semanticSearch = vi.fn().mockResolvedValue([
+      {
+        nodeId: 'Function:src/session.ts:checkSession',
+        name: 'checkSession',
+        type: 'Function',
+        filePath: 'src/session.ts',
+        startLine: 5,
+        endLine: 12,
+        distance: 0.35,
+      },
+      {
+        nodeId: 'Function:src/fuzzy.ts:legacyHelper',
+        name: 'legacyHelper',
+        type: 'Function',
+        filePath: 'src/fuzzy.ts',
+        startLine: 1,
+        endLine: 8,
+        distance: 0.55,
+      },
+    ]);
+    executeParameterizedMock.mockImplementation(async (_repo: string, query: string) => {
+      if (query.includes('STEP_IN_PROCESS')) {
+        return [
+          {
+            nodeId: 'Function:src/auth.ts:validateUser',
+            pid: 'Process:auth',
+            label: 'AuthFlow',
+            heuristicLabel: 'Auth flow',
+            processType: 'intra_community',
+            stepCount: 2,
+            step: 0,
+            entryPointId: 'Function:src/auth.ts:validateUser',
+          },
+        ];
+      }
+      return [];
+    });
+
+    const result = await runQuery(b, { search_query: 'validateUser' });
+
+    expect(result.process_symbols[0]).toMatchObject({
+      id: 'Function:src/auth.ts:validateUser',
+      matchType: 'exact_symbol',
+      confidence: 'high',
+    });
+    expect(result.definitions).toEqual(
+      expect.arrayContaining([
+        expect.objectContaining({
+          id: 'Function:src/session.ts:checkSession',
+          matchType: 'hybrid_consensus',
+          confidence: 'high',
+        }),
+        expect.objectContaining({
+          id: 'Function:src/fuzzy.ts:legacyHelper',
+          matchType: 'semantic_vector',
+          confidence: 'low',
+        }),
+      ]),
+    );
+  });
+});
