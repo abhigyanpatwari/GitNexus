@@ -172,12 +172,33 @@ export class IndexLockTimeoutError extends Error {
   readonly holderKnown: boolean;
   /** Present only for acquisition/reclaim guard contention, requiring quiesced recovery. */
   readonly guardPath?: string;
-  constructor(holder: LockRecord, waitedMs: number, holderKnown = true, guardPath?: string) {
+  /**
+   * Whether a live process is proven to hold the lock when the wait times out,
+   * whichever process that is: `holder` may have released it to another. True
+   * on the socket backend, where the bind itself proves a live holder that
+   * cannot be named, and when the lock file then holds a record from this host
+   * whose pid is alive with the start time the record carries (Linux, see
+   * {@link readProcStartTime}). False when it holds a foreign-host record, whose
+   * liveness is unknowable here, or a record whose start time cannot be
+   * compared, where a live pid may be a reused one; when no record or an
+   * unreadable one is there; and for a stuck acquisition guard (the timeout
+   * that carries `guardPath`, when the guard wait itself ran out). A guard wait
+   * cut short by the overall deadline reads the lock file like any timeout.
+   */
+  readonly liveHolder: boolean;
+  constructor(
+    holder: LockRecord,
+    waitedMs: number,
+    holderKnown = true,
+    guardPath?: string,
+    liveHolder = false,
+  ) {
     super(formatIndexLockTimeoutMessage(holder, waitedMs, holderKnown, guardPath));
     this.name = 'IndexLockTimeoutError';
     this.holder = holder;
     this.holderKnown = holderKnown;
     this.guardPath = guardPath;
+    this.liveHolder = liveHolder;
   }
 }
 
@@ -225,8 +246,11 @@ const unverifiedGuardError = (guardPath: string): Error =>
 
 const HOSTNAME = os.hostname();
 
-/** Linux: field 22 of /proc/<pid>/stat (starttime). null elsewhere / on error. */
-export const readProcStartTime = (pid: number): string | null => {
+/**
+ * Linux: fields 3 (state) and 22 (starttime) of /proc/<pid>/stat, either null
+ * when absent. null elsewhere / on error.
+ */
+const readProcStat = (pid: number): { state: string | null; startTime: string | null } | null => {
   if (process.platform !== 'linux') return null;
   try {
     const stat = readFileSync(`/proc/${pid}/stat`, 'utf8');
@@ -237,11 +261,15 @@ export const readProcStartTime = (pid: number): string | null => {
       .trim()
       .split(' ');
     // afterComm[0] is field 3 (state); starttime is field 22 → index 19.
-    return afterComm[19] ?? null;
+    return { state: afterComm[0] ?? null, startTime: afterComm[19] ?? null };
   } catch {
     return null;
   }
 };
+
+/** Linux: field 22 of /proc/<pid>/stat (starttime). null elsewhere / on error. */
+export const readProcStartTime = (pid: number): string | null =>
+  readProcStat(pid)?.startTime ?? null;
 
 const buildRecord = (): LockRecord => ({
   v: LOCK_RECORD_VERSION,
@@ -296,6 +324,36 @@ const isStale = (holder: LockRecord): boolean => {
 };
 
 /**
+ * A record proves a live holder only when its own process is proven alive: a
+ * record from this host whose pid is alive with the start time the record
+ * carries. Where that start time is unavailable (anything but Linux) or was not
+ * recorded, a live pid may be a reused one, so the record proves nothing. A
+ * zombie (Z) or dead (X, `x` on older kernels) process still answers
+ * kill(pid, 0) and keeps its start time, but has exited.
+ */
+const provesLiveHolder = (holder: LockRecord): boolean => {
+  if (holder.hostname !== HOSTNAME || !holder.startTime) return false;
+  if (!isProcessAlive(holder.pid)) return false;
+  const stat = readProcStat(holder.pid);
+  if (stat?.state === 'Z' || stat?.state === 'X' || stat?.state === 'x') return false;
+  return stat?.startTime === holder.startTime;
+};
+
+/**
+ * Whether the lock file, read now, names a holder proven alive, whichever
+ * process that is. The file is read without the guard, so this only labels a
+ * timeout and decides nothing; a missing or unreadable record proves nothing.
+ */
+const lockHeldByLiveProcess = (lockPath: string): boolean => {
+  try {
+    const current = readRecord(lockPath);
+    return current !== null && provesLiveHolder(current);
+  } catch {
+    return false;
+  }
+};
+
+/**
  * Placeholder holder for an {@link IndexLockTimeoutError} thrown while the lock
  * file exists but no valid record can be read (malformed/partial), or it keeps
  * vanishing — there is no real holder to name, but the error still needs one so
@@ -323,6 +381,7 @@ const remainingGuardCreateWaitMs = (args: {
   code: string | undefined;
   err: unknown;
   guardPath: string;
+  lockPath: string;
   lastLiveHolder: LockRecord | null;
 }): number => {
   const workloadDeadline = args.startedAt + args.timeoutMs;
@@ -344,6 +403,8 @@ const remainingGuardCreateWaitMs = (args: {
     remembered,
     args.now - args.startedAt,
     args.lastLiveHolder !== null,
+    undefined,
+    lockHeldByLiveProcess(args.lockPath),
   );
 };
 
@@ -574,6 +635,7 @@ const acquireViaFile = async (
           code,
           err,
           guardPath,
+          lockPath,
           lastLiveHolder,
         });
         await sleep(jitteredDelay(pollMs, remainingMs, 0));
@@ -714,7 +776,16 @@ const acquireViaFile = async (
             `refreshing this index — waiting for it to finish.`,
         );
       }
-      if (waited >= timeoutMs) throw new IndexLockTimeoutError(holder, waited);
+      // The record was read under the guard, which is released by now, so the
+      // lock is read again: it may have been released or taken over since.
+      if (waited >= timeoutMs)
+        throw new IndexLockTimeoutError(
+          holder,
+          waited,
+          true,
+          undefined,
+          lockHeldByLiveProcess(lockPath),
+        );
       if (Date.now() - lastDiagnosticAt >= DIAGNOSTIC_INTERVAL_MS) {
         lastDiagnosticAt = Date.now();
         if (waited >= DIAGNOSTIC_INTERVAL_MS) {
@@ -727,7 +798,15 @@ const acquireViaFile = async (
       continue;
     }
 
-    if (waited >= timeoutMs) throw new IndexLockTimeoutError(unknownHolder(), waited, false);
+    if (waited >= timeoutMs) {
+      throw new IndexLockTimeoutError(
+        unknownHolder(),
+        waited,
+        false,
+        undefined,
+        lockHeldByLiveProcess(lockPath),
+      );
+    }
     const waitCeiling = Math.min(
       timeoutMs,
       permissionWaitSince === null
@@ -870,8 +949,11 @@ const acquireViaSocket = async (
       opts.log?.('Another gitnexus analyze is refreshing this index — waiting for it to finish.');
     }
     const waited = Date.now() - startedAt;
-    // Socket backend exposes no owner metadata → holder identity is unknown (M3).
-    if (waited >= timeoutMs) throw new IndexLockTimeoutError(unknownHolder(), waited, false);
+    // Socket backend exposes no owner metadata → holder identity is unknown (M3),
+    // but EADDRINUSE proves the holder is alive.
+    if (waited >= timeoutMs) {
+      throw new IndexLockTimeoutError(unknownHolder(), waited, false, undefined, true);
+    }
     if (Date.now() - lastDiagnosticAt >= DIAGNOSTIC_INTERVAL_MS) {
       lastDiagnosticAt = Date.now();
       if (waited >= DIAGNOSTIC_INTERVAL_MS) {

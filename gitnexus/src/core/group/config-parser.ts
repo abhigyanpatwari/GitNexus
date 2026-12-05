@@ -1,4 +1,5 @@
 import { createRequire } from 'node:module';
+import { markFault } from '../fault-class.js';
 import type {
   ContractRole,
   GroupConfig,
@@ -137,7 +138,79 @@ export class GroupNotFoundError extends Error {
   constructor(public readonly groupName: string) {
     super(`Group "${groupName}" not found`);
     this.name = 'GroupNotFoundError';
+    markFault(this, 'client');
   }
+}
+
+/** The file-name length limit (NAME_MAX) of common filesystems. */
+const MAX_FILE_NAME_BYTES = 255;
+
+/**
+ * Whether `err` is ENAMETOOLONG because the group name itself is over the
+ * file-name limit. The server builds the rest of a group path; the caller
+ * supplies only the name, which GROUP_NAME_RE restricts to safe characters but
+ * not in length. Only such a name is the caller's; an over-long root is not.
+ */
+export function groupNameTooLong(err: unknown, groupName: string): boolean {
+  return (
+    (err as NodeJS.ErrnoException | null)?.code === 'ENAMETOOLONG' &&
+    Buffer.byteLength(groupName) > MAX_FILE_NAME_BYTES
+  );
+}
+
+/**
+ * Whether the nearest existing level of `groupDir`, walking up to the root of
+ * the filesystem, is not a directory or cannot be inspected.
+ */
+async function groupPathBlocked(
+  fsp: typeof import('node:fs/promises'),
+  path: typeof import('node:path'),
+  groupDir: string,
+): Promise<boolean> {
+  const failure = (err: unknown) => err as NodeJS.ErrnoException;
+  let dir = groupDir;
+  for (;;) {
+    const entry = await fsp.stat(dir).catch(failure);
+    if (!(entry instanceof Error)) return !entry.isDirectory();
+    if (entry.code !== 'ENOENT') return true;
+    const link = await fsp.lstat(dir).catch(failure);
+    if (!(link instanceof Error) || link.code !== 'ENOENT') return true;
+    const parent = path.dirname(dir);
+    if (parent === dir) return false;
+    dir = parent;
+  }
+}
+
+/**
+ * Whether `fileName` is absent from the group at `groupDir` on intact storage:
+ * it is not even a broken link, and the nearest existing level of the group
+ * path is a directory. Windows reports ENOENT, not ENOTDIR, when the group
+ * directory or one of its ancestors is a file, so a read failing with ENOENT
+ * alone does not tell a missing file from broken storage.
+ */
+export async function groupFileMissing(groupDir: string, fileName: string): Promise<boolean> {
+  const fsp = await import('node:fs/promises');
+  const path = await import('node:path');
+  const entry = await fsp
+    .lstat(path.join(groupDir, fileName))
+    .catch((e: unknown) => e as NodeJS.ErrnoException);
+  if (!(entry instanceof Error) || entry.code !== 'ENOENT') return false;
+  return !(await groupPathBlocked(fsp, path, groupDir));
+}
+
+/** The files a group sync writes, in the order it writes them. */
+const GROUP_SYNC_OUTPUTS = ['contracts.json', 'bridge.lbug', 'meta.json'];
+
+/**
+ * Whether the group at `groupDir` was never synced: none of the files a sync
+ * writes is there, on intact storage. Once one of them is, a sync ran, and
+ * another one missing was lost or never written by a failed sync.
+ */
+export async function groupNeverSynced(groupDir: string): Promise<boolean> {
+  const missing = await Promise.all(
+    GROUP_SYNC_OUTPUTS.map((file) => groupFileMissing(groupDir, file)),
+  );
+  return missing.every(Boolean);
 }
 
 export async function loadGroupConfig(groupDir: string): Promise<GroupConfig> {
@@ -149,8 +222,10 @@ export async function loadGroupConfig(groupDir: string): Promise<GroupConfig> {
     content = await fsp.readFile(yamlPath, 'utf-8');
   } catch (err) {
     if ((err as NodeJS.ErrnoException).code === 'ENOENT') {
+      if (!(await groupFileMissing(groupDir, 'group.yaml'))) throw err;
       throw new GroupNotFoundError(path.basename(groupDir));
     }
+    if (groupNameTooLong(err, path.basename(groupDir))) throw markFault(err, 'client');
     throw err;
   }
   return parseGroupConfig(content);
