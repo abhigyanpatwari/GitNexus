@@ -457,6 +457,7 @@ describe('processBlade', () => {
     const home = 'resources/views/home.blade.php';
     const paths = [home, 'resources/views/p/one.blade.php', 'resources/views/p/two.blade.php'];
     paths.push('resources/views/p/three.blade.php', 'resources/views/p/four.blade.php');
+    paths.push('resources/views/p/five.blade.php');
     const content = `@php $y = 1; @endphp@include('p.one')@verbatim x @endverbatim@include('p.two') a@@include('p.three') @@include('p.four') @@@include('p.five')`;
     expect(linksOf(paths, home, content)).toEqual([
       'resources/views/p/one.blade.php',
@@ -830,6 +831,18 @@ const COMPILER_CHECKED: {
     views: ['z.nl'],
     components: [],
     validPhp: false,
+  },
+  {
+    // Compiled PHP passes php -l: `array\u00a0(...)` is a call to the function
+    // `array<U+00A0>`, so PHP 8.6 stops at runtime with "Call to undefined
+    // function array\u00a0()" and nothing renders. A plain `array (` (space,
+    // tab) is the array literal.
+    name: 'array( split from its parenthesis by a no-break space, a space, a tab',
+    template:
+      "@includeFirst(array\u00a0('z.nbsp')) @includeFirst(array ('z.sp')) @includeFirst(array\t('z.tab'))",
+    views: ['z.sp', 'z.tab'],
+    components: [],
+    validPhp: true,
   },
   {
     name: 'unquoted value ending in a backslash before a space',
