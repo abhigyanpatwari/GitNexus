@@ -98,6 +98,34 @@ describe('Spring route extractor parity (ingestion vs group)', () => {
     );
   });
 
+  it('uses the class prefix itself for an empty or omitted provider path', () => {
+    const tree = parse(`
+@RestController
+@RequestMapping("/api/users")
+class UserController {
+    @GetMapping("") public String list() { return "[]"; }
+    @PostMapping public void create() {}
+    @DeleteMapping("/item") public void delete() {}
+}
+
+@RestController
+class RootController {
+    @GetMapping public String root() { return "OK"; }
+}
+`);
+    const expected = ['DELETE /api/users/item', 'GET /', 'GET /api/users', 'POST /api/users'];
+    assert.deepEqual([...ingestionPairs(tree)].sort(compareCodeUnits), expected);
+    // Compare the group path verbatim: normalizing it here strips the extra
+    // trailing slash and would hide the very mismatch this test is guarding.
+    assert.deepEqual(
+      JAVA_HTTP_PLUGIN.scan(tree)
+        .filter((d) => d.role === 'provider')
+        .map((d) => `${d.method} ${d.path}`)
+        .sort(compareCodeUnits),
+      expected,
+    );
+  });
+
   it('agree when there is no class-level prefix', () => {
     const tree = parse(`
 @RestController

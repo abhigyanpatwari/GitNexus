@@ -775,14 +775,8 @@ class OrderController {
   });
 
   it('treats a constant that folds to "" as the class prefix itself', async () => {
-    // `const val ROOT = ""` is Spring's idiom for "the collection root", and
-    // `joinPath` resolves it against the class prefix exactly as it resolves the
-    // literal `@PostMapping("")` beside it. The fold used to collapse `''` into
-    // the skip floor, so the two annotations below — the same path, written two
-    // ways — disagreed: the literal published `POST /api`, the constant
-    // published nothing. Asserting BOTH in one class is the point; a test on the
-    // constant alone would pass against any chosen convention rather than
-    // pinning the two spellings together.
+    // Literal and folded empty paths both map to the controller prefix.
+    // A deliberately explicit slash (unlike an empty path) is preserved.
     expect(
       await providers({
         [CONSTS]: `package com.example.app.api
@@ -803,10 +797,13 @@ class OrderController {
 
     @PostMapping("")
     fun create() {}
+
+    @DeleteMapping("/")
+    fun remove() {}
 }
 `,
       }),
-    ).toEqual(['GET /api/', 'POST /api/']);
+    ).toEqual(['DELETE /api/', 'GET /api', 'POST /api']);
   });
 
   it('serves the same route whichever of two same-named objects is declared first', async () => {

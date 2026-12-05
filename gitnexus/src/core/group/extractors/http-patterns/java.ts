@@ -1,6 +1,7 @@
 import Parser from 'tree-sitter';
 import Java from 'tree-sitter-java';
 import { createTreeReleaser } from '../../../tree-sitter/native-tree-release.js';
+import { normalizeExtractedRoutePath } from '../../../ingestion/route-extractors/route-path.js';
 import {
   compilePatterns,
   runCompiledPatterns,
@@ -1045,7 +1046,10 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
           role: 'provider',
           framework: 'spring',
           method: route.httpMethod,
-          path: joinPath(prefix, route.rawPath),
+          path:
+            route.rawPath === ''
+              ? normalizeExtractedRoutePath('', prefix)
+              : joinPath(prefix, route.rawPath),
           name: route.methodName,
           // Spring providers are named controller methods resolved BY NAME, so
           // `line` is inert — a named provider never falls through to line-span
