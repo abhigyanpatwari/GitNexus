@@ -78,6 +78,12 @@ export interface RouteEntry {
   handlerFilePath?: string;
   /** Range of that handler's declaration in `handlerFilePath`. */
   handlerRange?: Range;
+  /**
+   * The URL the route had before a mount declared in another file moved it
+   * (`ExtractedDecoratorRoute.unmountedPrefix`). Never a Route node of its
+   * own: only a second URL consumers are matched by.
+   */
+  unmountedUrl?: string;
 }
 
 export interface RoutesOutput {
@@ -408,6 +414,9 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
         ...(dr.handlerRange === undefined
           ? {}
           : { handlerFilePath: dr.handlerFilePath ?? dr.filePath, handlerRange: dr.handlerRange }),
+        ...(dr.unmountedPrefix === undefined
+          ? {}
+          : { unmountedUrl: normalizeExtractedRoutePath(dr.routePath, dr.unmountedPrefix) }),
       });
     }
 
@@ -649,6 +658,19 @@ export const routesPhase: PipelinePhase<RoutesOutput> = {
       if (existing) existing.push(routeKey);
       else routeUrlToKeys.set(entry.url, [routeKey]);
     }
+    // A client often holds the mount in its base URL: `${API_URL}/venues` with
+    // `API_URL` ending in `/api` reaches the route served at `/api/venues`, and
+    // only `/venues` is left once the unknown base is stripped. Such a consumer
+    // matches the URL the route had before the mount. A route really served at
+    // that URL keeps it: the alias never competes with a served route.
+    const unmounted = new Map<string, string[]>();
+    for (const [routeKey, entry] of routeRegistry) {
+      if (entry.unmountedUrl === undefined || routeUrlToKeys.has(entry.unmountedUrl)) continue;
+      const sharing = unmounted.get(entry.unmountedUrl);
+      if (sharing) sharing.push(routeKey);
+      else unmounted.set(entry.unmountedUrl, [routeKey]);
+    }
+    for (const [url, routeKeys] of unmounted) routeUrlToKeys.set(url, routeKeys);
     if (unprovenCalls.length > 0) {
       markUnverifiedConsumers(ctx.graph, routeUrlToKeys, allFetchCalls, unprovenCalls);
     }

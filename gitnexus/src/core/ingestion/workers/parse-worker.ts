@@ -355,6 +355,14 @@ export interface ExtractedDecoratorRoute {
    */
   prefix?: string | null;
   /**
+   * The value `prefix` had before a mount declared in another file was joined
+   * to it: a NestJS controller prefix before `app.setGlobalPrefix()`. Present
+   * only on a route such a mount moved. The route is served under `prefix`;
+   * this one records the URL a client reaches it by when its base URL already
+   * holds the mount, so the routes phase can keep matching those clients.
+   */
+  unmountedPrefix?: string | null;
+  /**
    * Name of the handler the route decorator sits on (the decorated
    * method/function — e.g. `create` for `@PostMapping("/orders") Order create()`).
    * Captured at extraction where the decorated definition node is in hand, so
