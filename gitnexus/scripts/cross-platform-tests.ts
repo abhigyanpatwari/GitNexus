@@ -224,6 +224,7 @@ const LBUG_NATIVE = [
   'test/integration/rename-provider-kotlin.test.ts',
   'test/integration/rename-provider-objective-c.test.ts',
   'test/integration/rename-provider-php.test.ts',
+  'test/integration/rename-provider-plsql.test.ts',
   'test/integration/rename-provider-python.test.ts',
   // Only R part 1 is listed; parts 2-5 run on the Linux coverage shards only. Each part is a
   // real indexing run per fixture, and this list is already long. (Historical: the parts were

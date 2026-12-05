@@ -3324,5 +3324,6 @@ export const LANGUAGE_QUERIES: Record<SupportedLanguages, string> = {
   [SupportedLanguages.Vue]: TYPESCRIPT_QUERIES, // Vue <script> blocks are parsed as TypeScript
   [SupportedLanguages.R]: R_QUERIES,
   [SupportedLanguages.Cobol]: '', // Standalone regex processor — no tree-sitter queries
+  [SupportedLanguages.PlSql]: '', // Standalone ANTLR4 processor — no tree-sitter queries
   [SupportedLanguages.Zig]: ZIG_QUERIES,
 };

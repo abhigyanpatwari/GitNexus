@@ -58,6 +58,7 @@ export const PARSE_CACHE_PACKAGE_INPUTS = [
   'glob',
   'minimatch',
   'ignore',
+  'antlr4ng',
 ] as const;
 
 // These extraction-only helpers live beside their provider. flow-source stays
