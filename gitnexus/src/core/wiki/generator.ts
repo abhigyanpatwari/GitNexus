@@ -1786,38 +1786,12 @@ export class WikiGenerator {
 
     const unavailable = new Set([...taken, ...(await this.existingPageSlugs())]);
     for (const node of needsSlug) {
-      node.slug = this.allocateUniqueSlug(node.name, unavailable);
+      node.slug = this.allocateSlug(node.name, unavailable);
     }
 
     await this.renameReallocatedPages(nodes, oldSlugs);
-    await fs.writeFile(
-      path.join(this.wikiDir, sourceFile),
-      JSON.stringify(tree, null, 2),
-      'utf-8',
-    );
+    await fs.writeFile(path.join(this.wikiDir, sourceFile), JSON.stringify(tree, null, 2), 'utf-8');
     return tree;
-  }
-
-  private allocateUniqueSlug(name: string, taken: Set<string>): string {
-    const base = this.slugify(name) || 'module';
-    if (!taken.has(base)) {
-      taken.add(base);
-      return base;
-    }
-    let n = 2;
-    while (true) {
-      const suffix = `-${n}`;
-      let stem = Array.from(base)
-        .slice(0, Math.max(1, MAX_SLUG_LENGTH - suffix.length))
-        .join('');
-      while (stem.endsWith('-')) stem = stem.slice(0, -1);
-      const candidate = `${stem || 'module'}${suffix}`;
-      if (!taken.has(candidate)) {
-        taken.add(candidate);
-        return candidate;
-      }
-      n += 1;
-    }
   }
 
   private async renameReallocatedPages(

@@ -274,11 +274,11 @@ describe('WikiGenerator saved-tree slug repair on resume', () => {
       path.join(tmpWikiDir, 'first_module_tree.json'),
       JSON.stringify([
         { name: '認証', slug: '', files: ['auth.ts'] },
-        { name: '課金', slug: '', files: ['billing.ts'] },
+        { name: '認証!', slug: '', files: ['billing.ts'] },
       ]),
     );
     // Pre-#4455 crash left the second module's page in .md.
-    await fs.writeFile(path.join(tmpWikiDir, '.md'), '# 課金\n\nExisting billing docs.', 'utf-8');
+    await fs.writeFile(path.join(tmpWikiDir, '.md'), '# 認証!\n\nExisting billing docs.', 'utf-8');
 
     const result = await createGenerator().run();
 
@@ -288,14 +288,14 @@ describe('WikiGenerator saved-tree slug repair on resume', () => {
       await fs.readFile(path.join(tmpWikiDir, 'first_module_tree.json'), 'utf-8'),
     );
     expect(repairedSnapshot.map((n) => [n.name, n.slug])).toEqual([
-      ['認証', 'module'],
-      ['課金', 'module-2'],
+      ['認証', '認証'],
+      ['認証!', '認証-2'],
     ]);
 
     await expect(fs.access(path.join(tmpWikiDir, '.md'))).rejects.toMatchObject({ code: 'ENOENT' });
-    expect(await fs.readFile(path.join(tmpWikiDir, 'module.md'), 'utf-8')).toContain('# 認証');
-    expect(await fs.readFile(path.join(tmpWikiDir, 'module-2.md'), 'utf-8')).toBe(
-      '# 課金\n\nExisting billing docs.',
+    expect(await fs.readFile(path.join(tmpWikiDir, '認証.md'), 'utf-8')).toContain('# 認証');
+    expect(await fs.readFile(path.join(tmpWikiDir, '認証-2.md'), 'utf-8')).toBe(
+      '# 認証!\n\nExisting billing docs.',
     );
 
     const requestedModules = callLLMMock.mock.calls.map(
@@ -363,7 +363,7 @@ describe('WikiGenerator saved-tree slug repair on resume', () => {
     const result = await createGenerator({ reviewOnly: true }).run();
 
     expect(result.moduleTree?.map((n) => [n.name, n.slug])).toEqual([
-      ['設定', 'module-2'],
+      ['設定', '設定'],
       ['Module', 'module'],
       ['Overview', 'overview-2'],
       ['Api', 'Api'],
@@ -382,7 +382,7 @@ describe('WikiGenerator saved-tree slug repair on resume', () => {
       path.join(tmpWikiDir, 'first_module_tree.json'),
       JSON.stringify([{ name: '認証', slug: '', files: ['auth.ts'] }]),
     );
-    await fs.writeFile(path.join(tmpWikiDir, 'module.md'), '# Unrelated stale page', 'utf-8');
+    await fs.writeFile(path.join(tmpWikiDir, '認証.md'), '# Unrelated stale page', 'utf-8');
 
     const result = await createGenerator().run();
 
@@ -390,11 +390,11 @@ describe('WikiGenerator saved-tree slug repair on resume', () => {
     const savedTree: ModuleTreeNode[] = JSON.parse(
       await fs.readFile(path.join(tmpWikiDir, 'module_tree.json'), 'utf-8'),
     );
-    expect(savedTree.map((n) => [n.name, n.slug])).toEqual([['認証', 'module-2']]);
-    expect(await fs.readFile(path.join(tmpWikiDir, 'module.md'), 'utf-8')).toBe(
+    expect(savedTree.map((n) => [n.name, n.slug])).toEqual([['認証', '認証-2']]);
+    expect(await fs.readFile(path.join(tmpWikiDir, '認証.md'), 'utf-8')).toBe(
       '# Unrelated stale page',
     );
-    expect(await fs.readFile(path.join(tmpWikiDir, 'module-2.md'), 'utf-8')).toContain('# 認証');
+    expect(await fs.readFile(path.join(tmpWikiDir, '認証-2.md'), 'utf-8')).toContain('# 認証');
   });
 
   it('does not reassign an unowned .md file to an empty-slug module', async () => {
@@ -412,8 +412,8 @@ describe('WikiGenerator saved-tree slug repair on resume', () => {
 
     expect(result).toEqual({ pagesGenerated: 3, mode: 'full', failedModules: [] });
     expect(await fs.readFile(path.join(tmpWikiDir, '.md'), 'utf-8')).toBe('# Unrelated notes');
-    expect(await fs.readFile(path.join(tmpWikiDir, 'module.md'), 'utf-8')).toContain('# 認証');
-    expect(await fs.readFile(path.join(tmpWikiDir, 'module-2.md'), 'utf-8')).toContain('# 課金');
+    expect(await fs.readFile(path.join(tmpWikiDir, '認証.md'), 'utf-8')).toContain('# 認証');
+    expect(await fs.readFile(path.join(tmpWikiDir, '課金.md'), 'utf-8')).toContain('# 課金');
   });
 
   it('repairs empty and duplicate slugs on nested child nodes', async () => {
@@ -437,8 +437,8 @@ describe('WikiGenerator saved-tree slug repair on resume', () => {
     const result = await createGenerator({ reviewOnly: true }).run();
     const children = result.moduleTree?.[0].children ?? [];
     expect(children.map((c) => [c.name, c.slug])).toEqual([
-      ['認証', 'module'],
-      ['課金', 'module-2'],
+      ['認証', '認証'],
+      ['課金', '課金'],
       ['Backend!', 'backend-2'],
     ]);
   });
