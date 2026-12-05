@@ -10,7 +10,9 @@ import { getEditorTargets } from '../../src/cli/editor-targets.js';
 // miss so getMcpEntry uses the npx form. Mirrors the unit-test mocks.
 const execFileMock = vi.fn((...args: any[]) => {
   const callback = args.at(-1);
-  if (typeof callback === 'function') callback(new Error('not available'), '', '');
+  if (typeof callback === 'function') {
+    callback(Object.assign(new Error('editor CLI not found'), { code: 'ENOENT' }), '', '');
+  }
 });
 const execFileSyncMock = vi.fn(() => {
   throw new Error('not found');
