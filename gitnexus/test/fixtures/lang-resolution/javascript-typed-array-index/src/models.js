@@ -10,4 +10,5 @@ class Decoy {
   }
 }
 
-module.exports = { User, Decoy };
+exports.User = User;
+exports.Decoy = Decoy;
