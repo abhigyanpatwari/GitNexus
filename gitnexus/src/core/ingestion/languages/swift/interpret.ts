@@ -53,7 +53,14 @@ export function interpretSwiftTypeBinding(captures: CaptureMatch): ParsedTypeBin
   //   `[User]`                    → User   (array sugar)
   //   `Array<User>` / `Optional<User>` → User (single-arg generic)
   //   `Foundation.URL`            → URL    (qualifier)
-  const rawType = normalizeSwiftTypeName(typeCap.text);
+  // A property annotated with array sugar keeps the array (`[User]`): it is not
+  // its element, so `users.append(u)` is `Array.append`, not `User.append`. Only
+  // the index step reads the element, through `elementTypeOf` (SWIFT-05).
+  const written = stripOptional(typeCap.text.trim());
+  const rawType =
+    captures['@type-binding.annotation'] !== undefined && stripArraySugar(written) !== written
+      ? written
+      : normalizeSwiftTypeName(typeCap.text);
 
   let source: TypeRef['source'] = 'parameter-annotation';
   if (captures['@type-binding.self'] !== undefined) source = 'self';
