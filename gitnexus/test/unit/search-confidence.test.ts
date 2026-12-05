@@ -254,5 +254,27 @@ describe('Search confidence calibration (#551)', () => {
         bm25Score: 3,
       }),
     ).toEqual({ matchType: 'file_name', confidence: 'medium' });
+
+    expect(
+      classifySearchConfidence({
+        query: 'validateUser()',
+        filePath: 'src/auth.ts',
+        sources: ['semantic'],
+        name: 'validateUser',
+        label: 'Function',
+        semanticScore: 0.4,
+      }),
+    ).toEqual({ matchType: 'exact_symbol', confidence: 'high' });
+
+    expect(
+      classifySearchConfidence({
+        query: 'where is validateUser() called?',
+        filePath: 'src/auth.ts',
+        sources: ['bm25'],
+        name: 'validateUser',
+        label: 'Function',
+        bm25Score: 3,
+      }),
+    ).toEqual({ matchType: 'exact_symbol', confidence: 'high' });
   });
 });

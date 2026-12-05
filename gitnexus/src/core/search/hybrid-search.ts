@@ -55,7 +55,22 @@ const SEMANTIC_MEDIUM_SCORE_THRESHOLD = 0.5;
 const IDENTIFIER_SHAPE_RE = /(?:[a-z][A-Z]|_|\.|::)/;
 
 const LEADING_EDGE_CHARS = new Set(['"', "'", '`', '(', '[', '{']);
-const TRAILING_EDGE_CHARS = new Set(['"', "'", '`', ')', ']', '}', ',', ';', ':', '!', '?']);
+const TRAILING_EDGE_CHARS = new Set([
+  '"',
+  "'",
+  '`',
+  '(',
+  ')',
+  '[',
+  ']',
+  '{',
+  '}',
+  ',',
+  ';',
+  ':',
+  '!',
+  '?',
+]);
 
 const isWhitespaceChar = (ch: string): boolean => ch.trim().length === 0;
 
