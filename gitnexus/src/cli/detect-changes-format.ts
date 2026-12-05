@@ -36,6 +36,7 @@ type DetectChangesResult = {
   summary?: DetectChangesSummary;
   changed_symbols?: ChangedSymbol[];
   affected_processes?: AffectedProcess[];
+  affected_route_consumers?: import('../mcp/local/changed-route-consumers.js').ChangedRouteConsumer[];
   unmapped_files?: string[];
   incompatible_calls?: import('../core/ingestion/call-compatibility.js').BrokenKeywordCall[];
   incompatible_call_skips?: { filePath?: string; reason: string }[];
@@ -154,6 +155,18 @@ export function formatDetectChangesResult(result: unknown): string {
     const total = summary.incompatible_call_count ?? payload.incompatible_calls.length;
     if (total > shown.length)
       lines.push(t('tool.detectChanges.overflowMore', { count: total - shown.length }));
+    lines.push('');
+  }
+
+  if (payload.affected_route_consumers?.length) {
+    lines.push(t('tool.detectChanges.routeConsumers'));
+    for (const item of payload.affected_route_consumers) {
+      const files = [item.file, ...item.callers].map(formatPathForTerminal);
+      lines.push(
+        `  ${formatPathForTerminal(item.changedSymbol)} → ${item.method ?? '*'} ${formatPathForTerminal(item.route)} → ${files[0]}`,
+      );
+      for (const caller of files.slice(1)) lines.push(`    ← ${caller}`);
+    }
     lines.push('');
   }
 

@@ -1,3 +1,5 @@
+import { isPlatformRequest, forwardedOptions, optionValue } from './typescript/request-options.js';
+import { appMethodAt, miniProgramFacts, linkMiniProgramCalls } from './typescript/mini-program.js';
 /**
  * TypeScript and JavaScript language providers.
  *
@@ -160,16 +162,19 @@ const extractJsTsRoutes = (...args: Parameters<typeof extractDispatchGuardRoutes
 const resolveJsTsRouteFacts: NonNullable<LanguageProvider['resolveRouteFacts']> = (
   files,
   context,
-) => [
-  ...resolveProjectFrameworkRouteFacts(files, context),
-  ...resolveNestInheritedRoutes(
-    files.flatMap(({ filePath, facts }) => {
-      const nest = (facts as { nest?: NestInheritanceFacts }).nest;
-      return nest === undefined ? [] : [{ filePath, facts: nest }];
-    }),
-    context.resolveImportTargets,
-  ),
-];
+) => {
+  if (context.graph) linkMiniProgramCalls(context.graph, files);
+  return [
+    ...resolveProjectFrameworkRouteFacts(files, context),
+    ...resolveNestInheritedRoutes(
+      files.flatMap(({ filePath, facts }) => {
+        const nest = (facts as { nest?: NestInheritanceFacts }).nest;
+        return nest === undefined ? [] : [{ filePath, facts: nest }];
+      }),
+      context.resolveImportTargets,
+    ),
+  ];
+};
 
 const extractJsTsTextRoutes = (path: string, content: string) =>
   shouldScanForTrpcRoutes(path) ? extractTrpcRoutes(path, content) : [];
@@ -509,7 +514,12 @@ function httpContext(
 ): FetchWrapperContext {
   const cached = httpContexts.get(tree);
   if (cached?.parsedFile === parsedFile && cached.lineOffset === lineOffset) return cached.context;
-  const context = createFetchWrapperContext(tree, parsedFile, lineOffset);
+  const context = createFetchWrapperContext(tree, parsedFile, lineOffset, {
+    isPlatformRequest,
+    forwardedOptions,
+    optionValue,
+    ownerAt: appMethodAt,
+  });
   httpContexts.set(tree, { parsedFile, lineOffset, context });
   return context;
 }
@@ -528,7 +538,9 @@ const httpExtraction = {
       lineOffset,
     );
     // One payload per file, so JS, TS and TSX stay one fact family.
-    return nest === undefined ? facts : { ...facts, nest };
+    const http = httpContext(tree, parsedFile, lineOffset);
+    const mini = miniProgramFacts(http.callSites, http.bindings, http.initializer, lineOffset);
+    return !mini && !nest ? facts : { ...facts, ...(nest && { nest }), ...(mini && { mini }) };
   },
   extractFetchWrapperCalls: (tree: Parser.Tree, parsedFile: ParsedFile, lineOffset: number) =>
     httpContext(tree, parsedFile, lineOffset).calls(),

@@ -255,6 +255,12 @@ export function buildFetchWrapperIndex(
   return {
     isWrapperCall,
     urlsForCall: (call) => {
+      if (call.optionsCall === 'platform') return [call.fetchURL];
+      if (call.optionsCall === 'wrapper') {
+        if (call.target.kind !== 'binding' && call.target.kind !== 'resolved-import') return [];
+        const bound = targetDefinition(call.filePath, call.functionName, call.target);
+        return bound != null && defs[bound].forwardsOptions ? [call.fetchURL] : [];
+      }
       if (!isWrapperCall(call)) return [];
       const index = targetDefinition(call.filePath, call.functionName, call.target);
       // Configuration explicitly establishes an opaque HTTP sink, including

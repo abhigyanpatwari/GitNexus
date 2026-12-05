@@ -297,6 +297,8 @@ export interface ExtractedAssignment {
 }
 
 export interface ExtractedFetchCall {
+  ownerLine?: number;
+  httpMethod?: string;
   filePath: string;
   fetchURL: string;
   lineNumber: number;

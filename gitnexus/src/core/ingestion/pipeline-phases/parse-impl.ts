@@ -1592,6 +1592,7 @@ export async function runChunkedParseAndResolve(
   const resolvedRoutesByFile = new Map<string, ExtractedDecoratorRoute[]>();
   for (const [resolve, files] of routeFactGroups) {
     for (const route of resolve(files, {
+      graph,
       resolveImportTargets: resolveRouteModuleTargets,
       routeHookConfig,
     })) {

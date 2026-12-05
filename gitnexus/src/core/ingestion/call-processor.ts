@@ -842,15 +842,20 @@ const matchSpecificity = (fetchURL: string, routeURL: string): number => {
 export const matchFetchRouteKeys = (
   normalized: string,
   routeUrlToKeys: Map<string, string[]>,
+  httpMethod?: string,
 ): string[] | undefined => {
   let best: string[] | undefined;
   let bestScore = -1;
   let tied = false;
   for (const [routeURL, routeKeys] of routeUrlToKeys) {
     if (!routeMatches(normalized, routeURL)) continue;
+    const candidates = httpMethod
+      ? routeKeys.filter((key) => key.startsWith('/') || key.startsWith(httpMethod + ' '))
+      : routeKeys;
+    if (!candidates.length) continue;
     const score = matchSpecificity(normalized, routeURL);
     tied = score === bestScore || (tied && score < bestScore);
-    if (score > bestScore) [best, bestScore] = [routeKeys, score];
+    if (score > bestScore) [best, bestScore] = [candidates, score];
   }
   return tied ? undefined : best;
 };
@@ -860,7 +865,7 @@ export const matchFetchRouteKeys = (
  * When consumerContents is provided, extracts property access patterns from
  * consumer files and encodes them in the edge reason field.
  *
- * Matching stays URL-only (#2289): a verb-less consumer (a `fetch()` call has
+ * A known HTTP method restricts the eligible route keys. A verb-less consumer (a `fetch()` call has
  * no statically-known HTTP method) matches a route by URL and connects to
  * **every** Route node sharing that URL — i.e. both the `GET /x` and `POST /x`
  * nodes when a URL carries multiple verbs. `routeUrlToKeys` therefore maps each
@@ -882,21 +887,7 @@ export const processNextjsFetchRoutes = (
   routeUrlToKeys: Map<string, string[]>, // routeURL → route node keys at that URL
   consumerContents?: Map<string, string>, // filePath → file content
 ) => {
-  // Pre-count how many route URLs each consumer file matches (for confidence
-  // attribution). Counts once per call that matches any URL — independent of how
-  // many verbs share that URL — so the multi-fetch heuristic is unchanged.
   const routeCountByFile = new Map<string, number>();
-  for (const call of fetchCalls) {
-    const normalized = normalizeFetchURL(call.fetchURL);
-    if (!normalized) continue;
-    for (const routeURL of routeUrlToKeys.keys()) {
-      if (routeMatches(normalized, routeURL)) {
-        routeCountByFile.set(call.filePath, (routeCountByFile.get(call.filePath) ?? 0) + 1);
-        break;
-      }
-    }
-  }
-
   const callables = new EnclosingCallableIndex(graph, new Set(fetchCalls.map((c) => c.filePath)));
 
   // One edge per (consumer file, route node), in first-seen order. Several
@@ -910,8 +901,9 @@ export const processNextjsFetchRoutes = (
     const normalized = normalizeFetchURL(call.fetchURL);
     if (!normalized) continue;
 
-    const routeKeys = matchFetchRouteKeys(normalized, routeUrlToKeys);
+    const routeKeys = matchFetchRouteKeys(normalized, routeUrlToKeys, call.httpMethod);
     if (!routeKeys) continue;
+    routeCountByFile.set(call.filePath, (routeCountByFile.get(call.filePath) ?? 0) + 1);
     const sourceId = generateId('File', call.filePath);
     const callable = callables.of(call);
 
@@ -925,6 +917,9 @@ export const processNextjsFetchRoutes = (
         edges.set(id, edge);
       }
       if (callable !== undefined && !callable.includes('|')) edge.via.add(callable);
+      const owner =
+        call.ownerLine === undefined ? undefined : callables.at(call.filePath, call.ownerLine);
+      if (owner && !owner.includes('|')) edge.via.add(owner);
     }
   }
 

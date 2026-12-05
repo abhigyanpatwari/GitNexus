@@ -32,6 +32,7 @@ export type CalleeTarget =
   | { kind: 'member' };
 
 export interface FetchWrapperCall extends ExtractedFetchCall {
+  optionsCall?: 'platform' | 'wrapper';
   functionName: string;
   target: CalleeTarget;
   /**
@@ -52,6 +53,7 @@ export interface FetchWrapperFacts {
   exportedNames: string[];
   seed: boolean;
   forwardsUrl: boolean;
+  forwardsOptions?: boolean;
   forwardsTo: ForwardedCallee[];
   /** Proven direct URL operations, retained through worker/cache serialization. */
   urlArguments?: FetchUrlArgument[];
@@ -67,8 +69,17 @@ export interface FetchWrapperReexport {
    * and makes a star-exported name ambiguous when another module exports it too. */
   from?: { specifier: string; importedName: string };
 }
+export interface RequestOptionsAdapter {
+  isPlatformRequest(callee: Node | null, bindings: LexicalBindings): boolean | undefined;
+  forwardedOptions(argument: Node | undefined): Node | undefined;
+  optionValue(options: Node, name: string): Node | undefined;
+  ownerAt(call: Node, bindings: LexicalBindings): Node | undefined;
+}
+
 export interface FetchWrapperContext {
   bindings: LexicalBindings;
+  readonly callSites: readonly Node[];
+  initializer(node: Node): Node | undefined;
   facts(definition: Node, nameNode?: Node): FetchWrapperFacts | undefined;
   calls(): FetchWrapperCall[];
   reexports(): FetchWrapperReexport[];
@@ -177,6 +188,7 @@ export function createFetchWrapperContext(
   tree: Parser.Tree,
   parsedFile: ParsedFile,
   lineOffset = 0,
+  adapter?: RequestOptionsAdapter,
 ): FetchWrapperContext {
   const bindings = createLexicalBindings(parsedFile, lineOffset, tree.rootNode);
   const filePath = parsedFile.filePath;
@@ -673,6 +685,7 @@ export function createFetchWrapperContext(
     seed: boolean;
   }
   const directSeeds = new Set<Region>();
+  const optionSinks = new Map<string, Region[]>();
   const parameterCalls = new Map<string, CallEvidence[]>();
   for (const owner of regions)
     for (const call of owner.calls) {
@@ -683,6 +696,15 @@ export function createFetchWrapperContext(
       const alias = callee?.type === 'identifier' ? stableBinding(callee) : undefined;
       const seed = platformFetch(callee) || !!(alias && aliases.has(alias));
       if (seed) directSeeds.add(owner);
+      if (adapter?.isPlatformRequest(callee, bindings)) {
+        const options = adapter.forwardedOptions(argument);
+        const binding = options && stableBinding(options);
+        if (binding && !invalid.has(binding)) {
+          const sinks = optionSinks.get(binding) ?? [];
+          sinks.push(owner);
+          optionSinks.set(binding, sinks);
+        }
+      }
       const evidence = { region: owner, argument, callee, name, seed };
       for (const id of carried(argument)) {
         const bucket = parameterCalls.get(id);
@@ -885,6 +907,7 @@ export function createFetchWrapperContext(
           ...(defaultExport ? ['default'] : []),
         ]),
       ],
+      ...(url && !rebound && optionSinks.get(url)?.some(reaches) && { forwardsOptions: true }),
       seed: seed && !rebound,
       forwardsUrl: forwardsUrl && !rebound,
       forwardsTo: rebound ? [] : [...forwardsTo.values()],
@@ -896,6 +919,11 @@ export function createFetchWrapperContext(
   };
   return {
     bindings,
+    callSites: allCalls,
+    initializer: (node) => {
+      const key = stableBinding(node);
+      return key && !invalid.has(key) ? (bindingValues.get(key) ?? undefined) : undefined;
+    },
     facts,
     reexports: () => {
       const result: FetchWrapperReexport[] = [];
@@ -934,16 +962,26 @@ export function createFetchWrapperContext(
       const calls: FetchWrapperCall[] = [];
       for (const call of allCalls) {
         const argument = firstNamed(call.childForFieldName('arguments'));
-        if (argument?.type !== 'string' && argument?.type !== 'template_string') continue;
-        const fetchURL = argument.text.slice(1, -1);
+        const options = adapter && argument?.type === 'object' ? argument : undefined;
+        const path = options ? adapter?.optionValue(options, 'url') : argument;
+        if (path?.type !== 'string' && path?.type !== 'template_string') continue;
+        const fetchURL = path.text.slice(1, -1);
         if (!stripLeadingTemplatePrefix(fetchURL)?.startsWith('/')) continue;
         const callee = call.childForFieldName('function');
         const functionName = calleeName(callee);
         if (!functionName) continue;
         const target = targetOf(callee, !deferredCalls.has(call));
+        const owner = options && adapter?.ownerAt(call, bindings);
+        const method = options && adapter?.optionValue(options, 'method');
         calls.push({
           filePath,
           functionName,
+          ...(owner && { ownerLine: owner.startPosition.row + lineOffset }),
+          ...(options && {
+            optionsCall: adapter?.isPlatformRequest(callee, bindings) ? 'platform' : 'wrapper',
+            httpMethod:
+              method?.type === 'string' ? method.text.slice(1, -1).toUpperCase() : undefined,
+          }),
           fetchURL,
           lineNumber: call.startPosition.row + lineOffset + 1,
           target,

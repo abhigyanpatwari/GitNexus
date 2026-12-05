@@ -96,17 +96,18 @@ function filesByRouteKey(
   routeUrlToKeys: Map<string, string[]>,
 ): Map<string, Set<string>> {
   const out = new Map<string, Set<string>>();
-  // The match depends only on the URL, and one URL recurs across call sites.
+  // Cache repeated URL and method pairs across call sites.
   const routeKeysByUrl = new Map<string, string[] | undefined>();
   for (const call of calls) {
-    if (!routeKeysByUrl.has(call.fetchURL)) {
+    const key = (call.httpMethod ?? '') + ' ' + call.fetchURL;
+    if (!routeKeysByUrl.has(key)) {
       const normalized = normalizeFetchURL(call.fetchURL);
       routeKeysByUrl.set(
-        call.fetchURL,
-        normalized ? matchFetchRouteKeys(normalized, routeUrlToKeys) : undefined,
+        key,
+        normalized ? matchFetchRouteKeys(normalized, routeUrlToKeys, call.httpMethod) : undefined,
       );
     }
-    for (const routeKey of routeKeysByUrl.get(call.fetchURL) ?? []) {
+    for (const routeKey of routeKeysByUrl.get(key) ?? []) {
       const files = out.get(routeKey) ?? new Set<string>();
       files.add(call.filePath);
       out.set(routeKey, files);
