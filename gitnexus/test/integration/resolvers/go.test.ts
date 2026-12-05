@@ -2652,3 +2652,92 @@ func (l *Ledger) Save() error { return nil }
     },
   );
 });
+
+// #2836 option 3: a decorator that implements an interface and holds its
+// delegate in a field of that interface type. Interface dispatch fans out to
+// every implementation, including the calling method itself. The self-loop is
+// kept (nested middleware is real) and marked `interface-dispatch-self` so
+// consumers can filter it. Option 2 (#4150) failed because a field-shaped
+// recursive child (`n.child.Walk`) is statically identical to a decorator.
+describe('Go interface dispatch from a decorator (#2836)', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'go-interface-decorator-dispatch'),
+      () => {},
+    );
+  }, 120000);
+
+  /** CALLS rows named `Owner.method → Owner.method:reason`. */
+  const ownedCalls = (): string[] =>
+    getRelationships(result, 'CALLS').map(
+      (e) =>
+        `${owningTypeName(result, e.rel.sourceId)}.${e.source} → ` +
+        `${owningTypeName(result, e.rel.targetId)}.${e.target}:${e.rel.reason}`,
+    );
+
+  const selfLoops = () =>
+    getRelationships(result, 'CALLS').filter((e) => e.rel.sourceId === e.rel.targetId);
+
+  it('keeps the decorator self-loop marked as interface-dispatch-self', () => {
+    const decoratorSelf = selfLoops().filter(
+      (e) => owningTypeName(result, e.rel.sourceId) === 'loggingRepo',
+    );
+    expect(
+      decoratorSelf.map((e) => `${e.source}→${e.target}:${e.rel.reason}@${e.rel.confidence}`),
+    ).toEqual(
+      expect.arrayContaining([
+        'DeleteItem→DeleteItem:interface-dispatch-self@0.85',
+        'Count→Count:interface-dispatch-self@0.85',
+      ]),
+    );
+    expect(decoratorSelf.every((e) => e.rel.reason === 'interface-dispatch-self')).toBe(true);
+  });
+
+  it('keeps same-implementation dispatch through a parameter, local, or field, marked', () => {
+    expect(ownedCalls()).toEqual(
+      expect.arrayContaining([
+        'dirNode.Walk → dirNode.Walk:interface-dispatch-self',
+        'dirNode.Walk → leafNode.Walk:interface-dispatch',
+        'dirNode.Walk → linkNode.Walk:interface-dispatch',
+        'dirNode.Walk → treeNode.Walk:interface-dispatch',
+        'linkNode.Walk → linkNode.Walk:interface-dispatch-self',
+        'linkNode.Walk → leafNode.Walk:interface-dispatch',
+        'treeNode.Walk → treeNode.Walk:interface-dispatch-self',
+        'treeNode.Walk → leafNode.Walk:interface-dispatch',
+      ]),
+    );
+    const nodeSelf = selfLoops().filter((e) =>
+      ['dirNode', 'linkNode', 'treeNode'].includes(owningTypeName(result, e.rel.sourceId)),
+    );
+    expect(nodeSelf.length).toBeGreaterThanOrEqual(3);
+    expect(nodeSelf.every((e) => e.rel.reason === 'interface-dispatch-self')).toBe(true);
+    expect(nodeSelf.every((e) => e.rel.confidence === 0.85)).toBe(true);
+  });
+
+  it('still dispatches from the decorator to the other implementation', () => {
+    expect(ownedCalls()).toContain(
+      'loggingRepo.DeleteItem → SqlRepo.DeleteItem:interface-dispatch',
+    );
+    expect(ownedCalls()).toContain('loggingRepo.Count → SqlRepo.Count:interface-dispatch');
+  });
+
+  it("keeps dispatch to the decorator's other methods", () => {
+    expect(ownedCalls()).toContain('loggingRepo.DeleteItem → loggingRepo.Count:interface-dispatch');
+  });
+
+  it('keeps the full fan-out for a caller that is not an implementation', () => {
+    const serviceFanout = ownedCalls()
+      .filter((row) => row.startsWith('Service.Run →') && row.endsWith(':interface-dispatch'))
+      .sort();
+    expect(serviceFanout).toEqual([
+      'Service.Run → SqlRepo.DeleteItem:interface-dispatch',
+      'Service.Run → loggingRepo.DeleteItem:interface-dispatch',
+    ]);
+  });
+
+  it('never leaves an interface-dispatch self-loop unmarked', () => {
+    expect(selfLoops().filter((e) => e.rel.reason === 'interface-dispatch')).toEqual([]);
+  });
+});

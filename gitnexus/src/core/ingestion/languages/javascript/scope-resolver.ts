@@ -42,7 +42,7 @@ import type {
   ScopeResolver,
 } from '../../scope-resolution/contract/scope-resolver.js';
 import { canonicalizeEcmaWorkspaceBindings } from '../typescript/canonicalize-bindings.js';
-import { javascriptProvider } from '../typescript.js';
+import { javascriptProvider, typescriptProvider } from '../typescript.js';
 import { javascriptParseContext } from './parse-context.js';
 import { jsMergeBindings } from './merge-bindings.js';
 import { jsArityCompatibility } from './arity.js';
@@ -59,6 +59,7 @@ import {
   type WorkspacePackageOptions,
 } from '../typescript/workspace-packages.js';
 import { isJsSelfBoundCallableFallbackPlausible } from './callable-visibility.js';
+import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js';
 
 /**
  * `elementTypeOf` for JavaScript: only an array spelling — JSDoc `{User[]}`,
@@ -102,6 +103,22 @@ const javascriptScopeResolver: ScopeResolver = {
 
   resolveImportTarget: makeJsResolveImportTarget(),
   moduleExports: typescriptModuleExports,
+
+  /**
+   * Expand the scope-resolution file universe with TypeScript files
+   * imported from JavaScript files (and transitively from those), so
+   * JS → TS imports resolve to IMPORTS/CALLS edges instead of staying
+   * unresolved (#4252). Same closure as the TypeScript provider's
+   * hook, in the other direction. Mirrors Vue's `.vue` → TS/JS closure.
+   */
+  collectScopeContextPaths: (options) =>
+    collectJsFamilyScopeContextPaths({
+      resolveImportTarget: javascriptScopeResolver.resolveImportTarget,
+      provider: javascriptProvider,
+      siblingProvider: typescriptProvider,
+      siblingLanguage: SupportedLanguages.TypeScript,
+      ...options,
+    }),
 
   // JavaScript resolution reads the same declared inputs TypeScript does —
   // `jsconfig.json` is a tsconfig by another name, and `package.json` is shared
