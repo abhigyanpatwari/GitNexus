@@ -578,10 +578,13 @@ export class GroupService {
         // expects. `SyncOptions.verbose` stays for the CLI, which can see them.
       });
     } catch (err) {
-      reportCaughtFault(err);
+      // Two registry entries share a member's name: the caller fixes it with
+      // `analyze --name`, so it is not an unclassified (server) failure.
       if (err instanceof RegistryAmbiguousTargetError) {
+        reportFault('client');
         return { error: formatGroupSyncAmbiguousError(err) };
       }
+      reportCaughtFault(err);
       // Fails closed (R9): this sync could not be protected against a concurrent
       // one, so it did not run and wrote nothing. Return it through the same
       // error channel a missing group uses — NEVER as a success payload of zeroes,
