@@ -82,6 +82,15 @@ import {
   type PropertyLoopContext,
 } from '../typescript/property-assignment-loop.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
+
+/**
+ * A JavaScript subscript selects an array element only with a numeric-literal
+ * key (`repos[0]`). A string key (`repos['extra']`) reads a named property, and
+ * any other key may hold either, so neither is typed as the element.
+ */
+function jsSubscriptSelectsElement(subscript: SyntaxNode): boolean {
+  return subscript.childForFieldName('index')?.type === 'number';
+}
 import {
   deriveDefaultExportHocName,
   isBlockedDefaultExportHoc,
@@ -1103,7 +1112,12 @@ export function emitJsScopeCaptures(
     // instead of re-parsing the receiver's source text. Self-gating: a
     // non-call match, an absent receiver, or a chain with no nameable base
     // all leave `grouped` untouched.
-    synthesizeReceiverChainCapture(grouped, groupedNodes['@reference.receiver']);
+    synthesizeReceiverChainCapture(
+      grouped,
+      groupedNodes['@reference.receiver'],
+      undefined,
+      jsSubscriptSelectsElement,
+    );
     // Fresh allocations and receiver evidence must precede loop classification.
     capturePropertyOwner(
       grouped,

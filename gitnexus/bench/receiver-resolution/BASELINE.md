@@ -1595,3 +1595,20 @@ The Swift provider now answers `elementTypeOf` for array sugar: `[User]`, or
 `[K: V]` and every other spelling decline. `indexElement`
 (`repos: [User]`, `repos[0].save()`) moves VISIBLE-GAP -> RESOLVES. No fixture
 under `lang-resolution` changed, and the count arm is identical.
+
+### JavaScript indexed element (JAVASCRIPT-01)
+
+The JavaScript provider now answers `elementTypeOf` for array spellings only
+(`{User[]}`, `{Array<User>}`, `{ReadonlyArray<User>}`), so `indexElement`
+(`@param {User[]} repos`, `repos[0].save()`) moves VISIBLE-GAP -> RESOLVES.
+Other generics (`Map<string, User>`, `Promise<User>`) decline, and only a
+numeric-literal key selects an element: `repos['extra']` and `repos[k]` mint
+their chain marked untypeable, so the call is recorded rather than typed. The
+new `javascript-typed-array-index` fixture adds six intended
+`receiver-unresolved` call drops, all `chain-unwrap` in `.js`: a partial index
+of `User[][]`, an untyped receiver, indexed `Map` and `Promise` receivers, a
+string key and a variable key. With that fixture removed the call-drop total is
+unchanged; one existing drop reads `in-program` instead of `unknown`
+(`unknown` 69 -> 68, `in-program` 60 -> 61), and current main measures the
+same reclassification with this change's JavaScript hooks disabled. The
+all-language count moves from 176 to 182 unresolved calls.
