@@ -939,6 +939,87 @@ export function memberPropertiesAtArg(
   return [...props];
 }
 
+/** True when any member-read into this arg continues past its recorded property. */
+function argHasDeeperMemberRead(
+  sites: readonly SiteRecord[],
+  siteIndex: number,
+  argPos: number,
+): boolean {
+  for (const s of sites) {
+    if (s.kind !== 'member-read' || s.deeper !== true) continue;
+    if (s.parent?.[0] === siteIndex && s.parent?.[1] === argPos) return true;
+  }
+  return false;
+}
+
+/**
+ * Bindings that appear as bare identifiers in call `siteIndex` arg `argPos`
+ * (`exec(data)` / `exec(data.host + data)`). Empty when the harvest only saw
+ * the binding as a member-read object (`exec(data.host)`), or when the
+ * provider does not populate {@link SiteRecord.argBare}.
+ */
+export function bareBindingsAtArg(
+  sites: readonly SiteRecord[],
+  siteIndex: number,
+  argPos: number,
+): readonly number[] {
+  const site = sites[siteIndex];
+  if (!site || site.kind === 'member-read') return [];
+  return site.argBare?.[argPos] ?? [];
+}
+
+/**
+ * How a sink argument should match a barrier controller for binding `b`.
+ * Distinguishes plain binding (no member reads) from under-kill cases that
+ * must not fall through as `sinkProperty === undefined` (#4424).
+ */
+export type SinkBarrierArgMatch =
+  | { kind: 'plain' }
+  | { kind: 'property'; property: string }
+  | { kind: 'underKill' };
+
+/**
+ * Classify sink arg `argPos` of `siteIndex` for barrier matching on `bindingIdx`.
+ *
+ * - `plain` — no member reads (`exec(data)`).
+ * - `property` — pure `b.prop` (not deeper, not mixed with bare `b`), only when
+ *   the call site tracks {@link SiteRecord.argBare}.
+ * - `underKill` — mixed / multi-prop / deeper, or member-read without argBare
+ *   metadata (non-TS providers).
+ */
+export function sinkBarrierArgMatch(
+  sites: readonly SiteRecord[],
+  siteIndex: number,
+  argPos: number,
+  bindingIdx: number,
+): SinkBarrierArgMatch {
+  const props = memberPropertiesAtArg(sites, siteIndex, argPos);
+  if (props.length === 0) return { kind: 'plain' };
+  if (props.length > 1) return { kind: 'underKill' };
+  if (argHasDeeperMemberRead(sites, siteIndex, argPos)) return { kind: 'underKill' };
+  const site = sites[siteIndex];
+  // Providers that omit argBare cannot prove the arg is a pure property use
+  // (`data.host + data` looks like a lone `host` member-read without bare meta).
+  if (site?.argBare === undefined) return { kind: 'underKill' };
+  if (bareBindingsAtArg(sites, siteIndex, argPos).includes(bindingIdx))
+    return { kind: 'underKill' };
+  return { kind: 'property', property: props[0] };
+}
+
+/**
+ * @deprecated Prefer {@link sinkBarrierArgMatch} — `undefined` conflated plain
+ * with under-kill. Kept as a thin wrapper for any residual callers.
+ */
+export function sinkPropertyForBarrierArg(
+  sites: readonly SiteRecord[],
+  siteIndex: number,
+  argPos: number,
+  bindingIdx: number,
+): string | undefined {
+  const m = sinkBarrierArgMatch(sites, siteIndex, argPos, bindingIdx);
+  return m.kind === 'property' ? m.property : undefined;
+}
+
 interface CallSiteControllerCtx {
   readonly cfg: FunctionCfg;
   readonly block: FunctionCfg['blocks'][number];
@@ -1356,6 +1437,98 @@ export function subjectBindingAssignedOnValidatedPath(
  * `.body =` on a different object. In the sink block, compares assign vs
  * *this* sink-call position in `block.text` (not the first call).
  */
+/**
+ * Index of the closer that balances `text[open]` (`[`→`]` or `(`→`)`), or -1.
+ * Skips strings/comments/templates. A bare `/` (regex vs division — same as
+ * {@link codeIndices}) aborts as unreadable → -1 so callers under-kill.
+ */
+function balancedCloserIndex(
+  text: string,
+  open: number,
+  openCh: '[' | '(',
+  closeCh: ']' | ')',
+): number {
+  if (text[open] !== openCh) return -1;
+  let depth = 0;
+  for (let i = open; i < text.length; ) {
+    const next = advancePastStringOrComment(text, i);
+    if (next !== i) {
+      i = next;
+      continue;
+    }
+    if (text[i] === '/') return -1; // regex or division — unreadable
+    const ch = text[i];
+    if (ch === openCh) depth += 1;
+    else if (ch === closeCh) {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+/**
+ * Record a `recv[…]` write at `at` when the key is not a lone string literal.
+ * Covers assign/update and destructuring targets (`{…: recv[k]} = …`).
+ */
+function pushComputedMemberWrite(
+  text: string,
+  idxs: number[],
+  at: number,
+  openFrom: number,
+  opts: { requireAssignOrUpdate: boolean },
+): void {
+  const open = text.indexOf('[', openFrom);
+  if (open < 0) return;
+  const close = balancedCloserIndex(text, open, '[', ']');
+  if (close < 0) {
+    // Unreadable key (regex/division) — assume it may name the validated prop.
+    idxs.push(at);
+    return;
+  }
+  const inner = text.slice(open + 1, close);
+  // Lone string key (`["body"]`) is handled by the exact-prop arm.
+  if (/^\s*['"][^'"\]]*['"]\s*$/.test(inner)) return;
+  if (!opts.requireAssignOrUpdate) {
+    idxs.push(at);
+    return;
+  }
+  const after = text.slice(close + 1);
+  if (new RegExp(String.raw`^\s*(?:${ASSIGN_OP}|(?:\+\+|--))`).test(after)) {
+    idxs.push(at);
+    return;
+  }
+  // Destructuring: `{body: req[k]} = …` — `]` followed by `}`/`,` then `}=`.
+  if (/^\s*[},]/.test(after) && /\}\s*=/.test(text.slice(close))) idxs.push(at);
+}
+
+/**
+ * Earliest `recv[…]=` / update whose key is not a lone string literal
+ * (`req[k]`, `req[a[b]]`, `req[a[b[c]]]` — any depth). Under-kill: the key
+ * may evaluate to the validated property name. If brackets cannot be balanced
+ * (e.g. a regex literal inside the key), still count the `recv[` as a write.
+ * Also covers computed destructuring targets (`{…: req[k]} = …`).
+ */
+function computedMemberWriteIndex(text: string, receiver: string): number {
+  const escapedRecv = escapeRegExpLiteral(receiver);
+  const startRe = new RegExp(String.raw`(?<![A-Za-z0-9_$])${escapedRecv}\s*\[`, 'g');
+  const idxs: number[] = [];
+  for (const m of text.matchAll(startRe)) {
+    const recvAt = m.index ?? -1;
+    if (recvAt < 0) continue;
+    pushComputedMemberWrite(text, idxs, recvAt, recvAt, { requireAssignOrUpdate: true });
+  }
+  // Prefix update: `++recv[…]` / `--recv[…]`.
+  const prefixRe = new RegExp(String.raw`(?:\+\+|--)\s*(?<![A-Za-z0-9_$])${escapedRecv}\s*\[`, 'g');
+  for (const m of text.matchAll(prefixRe)) {
+    const at = m.index ?? -1;
+    if (at < 0) continue;
+    pushComputedMemberWrite(text, idxs, at, at, { requireAssignOrUpdate: false });
+  }
+  return idxs.length === 0 ? -1 : Math.min(...idxs);
+}
+
 /** Earliest index of a member assign / update / destructure write in `text`. */
 function memberPropertyWriteIndex(text: string, receiver: string, prop: string): number {
   const escapedProp = escapeRegExpLiteral(prop);
@@ -1363,10 +1536,9 @@ function memberPropertyWriteIndex(text: string, receiver: string, prop: string):
   // Identifier start boundary — not `\b`, which fails before `$`-prefixed
   // names (`$req.body =` has no word boundary before `$`). Include compound
   // assignments (`+=`, `||=`, …) and updates (`req.body++` / `++req.body`).
-  // A computed key other than a lone string literal (`req[k]`, `req[`body`]`)
-  // may name `prop`, so it counts as a write of it too (under-kill).
-  const computedKey = String.raw`\[(?!\s*['"][^'"\]]*['"]\s*\])[^\]]*\]`;
-  const memberAccess = String.raw`(\.${escapedProp}|\[['"]${escapedProp}['"]\]|${computedKey})`;
+  // Computed keys (`req[k]`, nested `req[a[b[c]]]`) use
+  // {@link computedMemberWriteIndex} — balanced brackets, any depth (#4399).
+  const memberAccess = String.raw`(\.${escapedProp}|\[['"]${escapedProp}['"]\])`;
   const member = String.raw`(?<![A-Za-z0-9_$])${escapedRecv}\s*${memberAccess}`;
   const assignRe = new RegExp(String.raw`${member}\s*${ASSIGN_OP}`);
   const updateRe = new RegExp(
@@ -1381,9 +1553,12 @@ function memberPropertyWriteIndex(text: string, receiver: string, prop: string):
       memberAccess +
       String.raw`[^}]*\}\s*=`,
   );
-  const idxs = [text.search(assignRe), text.search(updateRe), text.search(destructureRe)].filter(
-    (i) => i >= 0,
-  );
+  const idxs = [
+    text.search(assignRe),
+    text.search(updateRe),
+    text.search(destructureRe),
+    computedMemberWriteIndex(text, receiver),
+  ].filter((i) => i >= 0);
   return idxs.length === 0 ? -1 : Math.min(...idxs);
 }
 
@@ -1406,6 +1581,358 @@ export function memberPropertyAssignedOnValidatedPath(
     if (block.index === sinkPoint.blockIndex) {
       // Before/inside the sink call, or after it when the block can re-enter.
       if (sameBlockWriteInvalidatesBarrier(cfg, block, sinkPoint, sinkSiteIndex, assignIdx)) {
+        return true;
+      }
+      continue;
+    }
+    if (blockMayPrecedeSink(cfg, block, sinkPoint)) return true;
+  }
+  return false;
+}
+
+/**
+ * How the broad “call mentioning recv” arm treats calls in this block.
+ * - `all` — every matching call counts (non-sink blocks).
+ * - `excludeOpens` — skip listed `(` indices (pinned sink / best-effort last
+ *   same-leaf open when the sink block is unreadable).
+ */
+type CallChannelScan = { kind: 'all' } | { kind: 'excludeOpens'; opens: readonly number[] };
+
+/** Identifier boundary match for `receiver` (works for `$req`, not only `\b`). */
+function receiverNamePattern(receiver: string): RegExp {
+  return new RegExp(`(?<![A-Za-z0-9_$])${escapeRegExpLiteral(receiver)}(?![A-Za-z0-9_$])`);
+}
+
+/**
+ * Best-effort `leaf(` opens even when `/` appears in the block (regex vs
+ * division). Unlike {@link leafCallOpens}, skips a `/` and continues so an
+ * unreadable sink block can still exclude only the last same-leaf call.
+ */
+function roughLeafCallOpens(text: string, leaf: string): number[] {
+  const out: number[] = [];
+  let i = 0;
+  while (i < text.length) {
+    const next = advancePastStringOrComment(text, i);
+    if (next !== i) {
+      i = next;
+      continue;
+    }
+    if (text[i] === '/') {
+      i += 1; // skip; may mis-count — under-approximate opens
+      continue;
+    }
+    if (text.startsWith(leaf, i) && !/[A-Za-z0-9_$]/.test(text[i - 1] ?? '')) {
+      let j = i + leaf.length;
+      while (text[j] === ' ' || text[j] === '\t' || text[j] === '\n') j += 1;
+      if (text[j] === '(') out.push(j);
+    }
+    i += 1;
+  }
+  return out;
+}
+
+/** Skip ASCII whitespace starting at `i`. */
+function skipAsciiWs(text: string, i: number): number {
+  while (text[i] === ' ' || text[i] === '\t' || text[i] === '\n' || text[i] === '\r') i += 1;
+  return i;
+}
+
+/**
+ * `recv[…](` / `recv?.['m'](` call opens — computed callees the dotted call
+ * regex cannot see (#4424).
+ */
+function computedReceiverCallIndices(
+  text: string,
+  receiver: string,
+  excludedOpens: Set<number> | null,
+): number[] {
+  const idxs: number[] = [];
+  const idRe = new RegExp(receiverNamePattern(receiver).source, 'g');
+  for (const m of text.matchAll(idRe)) {
+    const at = m.index ?? -1;
+    if (at < 0) continue;
+    let i = skipAsciiWs(text, at + receiver.length);
+    if (text.startsWith('?.', i)) i = skipAsciiWs(text, i + 2);
+    else if (text[i] === '!') i = skipAsciiWs(text, i + 1);
+    if (text[i] !== '[') continue;
+    const bracketClose = balancedCloserIndex(text, i, '[', ']');
+    if (bracketClose < 0) {
+      idxs.push(at);
+      continue;
+    }
+    const open = skipAsciiWs(text, bracketClose + 1);
+    if (text[open] !== '(') continue;
+    if (excludedOpens?.has(open)) continue;
+    idxs.push(at);
+  }
+  return idxs;
+}
+
+/** Blank `text[from, to)` in `out`, keeping newlines so line structure survives. */
+function blankSpan(out: string[], text: string, from: number, to: number): void {
+  for (let k = from; k < to; k++) if (text[k] !== '\n') out[k] = ' ';
+}
+
+/**
+ * Blank the literal parts of the template at `i`, keeping each `${…}` body
+ * (code). Returns the index past the template.
+ */
+function maskTemplate(text: string, out: string[], i: number): number {
+  const end = advancePastTemplate(text, i);
+  let j = i + 1;
+  while (j < end - 1) {
+    if (text[j] === '$' && text[j + 1] === '{') {
+      j = advancePastTemplateExpression(text, j + 2);
+    } else {
+      const width = text[j] === '\\' ? 2 : 1;
+      blankSpan(out, text, j, j + width);
+      j += width;
+    }
+  }
+  return end;
+}
+
+/**
+ * `text` with comment text and the contents of strings and templates blanked
+ * (quotes and `${…}` code kept, same length), so a mutation named only inside
+ * a literal (`const note = "mutate(req)"`) is not read as code. Text this scan
+ * cannot read (a regex literal or division) is returned as is: under-kill.
+ */
+function maskNonCode(text: string): string {
+  const out = [...text];
+  let i = 0;
+  while (i < text.length) {
+    const next = advancePastStringOrComment(text, i);
+    if (next === i) {
+      if (text[i] === '/') return text;
+      i += 1;
+    } else if (text[i] === '`') {
+      i = maskTemplate(text, out, i);
+    } else {
+      const quoted = text[i] === "'" || text[i] === '"';
+      blankSpan(out, text, quoted ? i + 1 : i, quoted ? next - 1 : next);
+      i = next;
+    }
+  }
+  return out.join('');
+}
+
+/**
+ * Indices of calls that mention `receiver` in the callee or args
+ * (`mutate(req)`, `mutate(makeArg(), req)`, `req.mutate()`, `req[m]()`).
+ * Object.assign is handled separately. Unreadable spans under-kill.
+ */
+function callIndicesMentioningReceiver(
+  text: string,
+  receiver: string,
+  callChannel: CallChannelScan,
+): number[] {
+  const recvRe = receiverNamePattern(receiver);
+  // Fresh `/g` each call — avoid shared lastIndex across invocations.
+  // `?.` / `.` member chains so `req?.mutate(` still starts at `req` (#4424).
+  const callStartRe = /(?<![\w$])(?:[A-Za-z_$][\w$]*(?:\?\.|\.)\s*)*[A-Za-z_$][\w$]*\s*\(/g;
+  const excludedOpens = callChannel.kind === 'excludeOpens' ? new Set(callChannel.opens) : null;
+  const idxs: number[] = [];
+  for (const m of text.matchAll(callStartRe)) {
+    const at = m.index ?? -1;
+    if (at < 0) continue;
+    const open = text.indexOf('(', at);
+    if (open < 0) continue;
+    // Object.assign(recv, …) is the dedicated first-arg arm.
+    if (/Object\s*\.\s*assign\s*$/.test(text.slice(Math.max(0, at - 1), open))) continue;
+    if (excludedOpens?.has(open)) continue;
+    const close = balancedCloserIndex(text, open, '(', ')');
+    if (close < 0) {
+      // Cannot read the call span — assume recv may be involved (under-kill).
+      idxs.push(at);
+      continue;
+    }
+    // Whole call (callee + args): catches `req.mutate()` and `mutate(…, req)`.
+    if (recvRe.test(text.slice(at, close))) idxs.push(at);
+  }
+  idxs.push(...computedReceiverCallIndices(text, receiver, excludedOpens));
+  return idxs;
+}
+
+/**
+ * Earliest index of a post-validation channel that can rewrite the validated
+ * object without a direct `recv.prop =` shape (#4399): `Object.assign(recv,…)`,
+ * `delete recv.prop` / `delete recv[…]`, a call that takes `recv` as an
+ * argument (`mutate(recv)` / `mutate(makeArg(), req)`), or a member write
+ * through a same-block alias (`const r = recv; r.prop = …`).
+ *
+ * Call-channel under-kill is deliberate and broad. The sink’s own call must
+ * not count — see `callChannel`.
+ */
+/** Object.assign / delete / call channels for one name (receiver or alias). */
+function pushNameMutationChannels(
+  text: string,
+  name: string,
+  callChannel: CallChannelScan,
+  idxs: number[],
+): void {
+  const recv = escapeRegExpLiteral(name);
+  const push = (re: RegExp) => {
+    const i = text.search(re);
+    if (i >= 0) idxs.push(i);
+  };
+  // Object.assign(name, …) — first arg is enough (`$req` safe: no leading `\b`).
+  push(new RegExp(String.raw`Object\s*\.\s*assign\s*\(\s*${recv}(?![A-Za-z0-9_$])`));
+  // delete name / delete name.prop / delete name[…]
+  push(new RegExp(String.raw`\bdelete\s+${recv}(?![A-Za-z0-9_$])`));
+  idxs.push(...callIndicesMentioningReceiver(text, name, callChannel));
+}
+
+function otherChannelMutationIndex(
+  text: string,
+  receiver: string,
+  prop: string | undefined,
+  aliasNames: readonly string[],
+  callChannel: CallChannelScan,
+): number {
+  const idxs: number[] = [];
+  // Calls, `Object.assign` and `delete` are read from code only; the member
+  // writes below keep the literal keys they match (`r['body'] =`).
+  const code = maskNonCode(text);
+  pushNameMutationChannels(code, receiver, callChannel, idxs);
+  // Aliases: same call/assign/delete arms, plus member / bare writes (`r.body =`).
+  for (const alias of aliasNames) {
+    if (alias === receiver) continue;
+    pushNameMutationChannels(code, alias, callChannel, idxs);
+    if (prop) {
+      const i = memberPropertyWriteIndex(text, alias, prop);
+      if (i >= 0) idxs.push(i);
+    } else {
+      const i = bareBindingWriteIndex(text, alias);
+      if (i >= 0) idxs.push(i);
+    }
+  }
+  return idxs.length === 0 ? -1 : Math.min(...idxs);
+}
+
+/**
+ * Call-channel scan mode for one validated-path block relative to the sink.
+ *
+ * When the sink `(` cannot be pinned, exclude only the sink's own same-leaf `(`
+ * (its ordinal when the rough count agrees with the sites, else the last) so an
+ * earlier same-leaf mutation still invalidates while the sink does not
+ * self-match (#4424).
+ */
+function callChannelForBlock(
+  block: FunctionCfg['blocks'][number],
+  sinkPoint: ProgramPoint,
+  sinkSiteIndex: number,
+): CallChannelScan {
+  if (block.index !== sinkPoint.blockIndex) return { kind: 'all' };
+  const sinkOpen = sinkCallOpenIndex(block, sinkPoint, sinkSiteIndex);
+  if (sinkOpen >= 0) return { kind: 'excludeOpens', opens: [sinkOpen] };
+  const call = block.statements?.[sinkPoint.stmtIndex]?.sites?.[sinkSiteIndex];
+  if (call?.kind !== 'call' || !call.callee) return { kind: 'all' };
+  const leaf = calleeLeaf(call.callee);
+  const candidates = leafCallOpens(block.text, leaf) ?? roughLeafCallOpens(block.text, leaf);
+  // The sink is the k-th same-leaf open when the count agrees with the sites;
+  // otherwise the last one (a trailing sink is the common shape).
+  const { before, total } = sameLeafCallSites(
+    block.statements ?? [],
+    leaf,
+    sinkPoint,
+    sinkSiteIndex,
+  );
+  const sink = candidates.length === total ? candidates[before] : candidates.at(-1);
+  if (sink === undefined) return { kind: 'all' };
+  return { kind: 'excludeOpens', opens: [sink] };
+}
+
+/**
+ * Locals assigned from `receiver` in `text` (`const r = req`, `r = (req)`).
+ * Optional parentheses around the RHS so parenthesized aliases still count.
+ */
+function aliasNamesOfReceiver(text: string, receiver: string): string[] {
+  const recv = escapeRegExpLiteral(receiver);
+  const out: string[] = [];
+  const re = new RegExp(
+    String.raw`(?:(?:const|let|var)\s+)?([A-Za-z_$][\w$]*)\s*=\s*\(*\s*${recv}(?![A-Za-z0-9_$])\s*\)*`,
+    'g',
+  );
+  for (const m of text.matchAll(re)) {
+    const name = m[1];
+    if (name && name !== receiver && !out.includes(name)) out.push(name);
+  }
+  return out;
+}
+
+/** One BFS step: aliases of `frontier` names found in `texts`. */
+function expandAliasFrontier(
+  texts: readonly string[],
+  frontier: readonly string[],
+  receiver: string,
+  aliases: Set<string>,
+): string[] {
+  const next: string[] = [];
+  for (const text of texts) {
+    for (const name of frontier) {
+      for (const a of aliasNamesOfReceiver(text, name)) {
+        if (a === receiver || aliases.has(a)) continue;
+        aliases.add(a);
+        next.push(a);
+      }
+    }
+  }
+  return next;
+}
+
+/**
+ * Aliases of `receiver` on the validated path, including transitive binds
+ * (`const r = req; const s = r` → both `r` and `s`).
+ */
+function aliasesOnValidatedPath(
+  cfg: FunctionCfg,
+  index: BarrierGuardIndex,
+  controller: BarrierController,
+  receiver: string,
+): string[] {
+  const texts: string[] = [];
+  for (const blockIndex of validatedRegionBlocks(index, controller)) {
+    const text = cfg.blocks[blockIndex]?.text;
+    if (text) texts.push(maskNonCode(text));
+  }
+  const aliases = new Set<string>();
+  let frontier = [receiver];
+  while (frontier.length > 0) {
+    frontier = expandAliasFrontier(texts, frontier, receiver, aliases);
+  }
+  return [...aliases];
+}
+
+/**
+ * True when a non-assign channel can reach the validated object on the
+ * validated path before the sink (#4399 item 2). Under-kills: any of these
+ * may rewrite the value the barrier thought it proved.
+ */
+export function subjectMutatedThroughOtherChannels(
+  cfg: FunctionCfg,
+  index: BarrierGuardIndex,
+  controller: BarrierController,
+  sinkPoint: ProgramPoint,
+  sinkSiteIndex: number,
+): boolean {
+  const receiver = cfg.bindings?.[controller.subjectBinding]?.name;
+  if (!receiver) return false;
+  const prop = controller.subjectProperty;
+  const aliasList = aliasesOnValidatedPath(cfg, index, controller, receiver);
+  for (const blockIndex of validatedRegionBlocks(index, controller)) {
+    const block = cfg.blocks[blockIndex];
+    if (!block?.text) continue;
+    const mutIdx = otherChannelMutationIndex(
+      block.text,
+      receiver,
+      prop,
+      aliasList,
+      callChannelForBlock(block, sinkPoint, sinkSiteIndex),
+    );
+    if (mutIdx < 0) continue;
+    if (block.index === sinkPoint.blockIndex) {
+      if (sameBlockWriteInvalidatesBarrier(cfg, block, sinkPoint, sinkSiteIndex, mutIdx)) {
         return true;
       }
       continue;

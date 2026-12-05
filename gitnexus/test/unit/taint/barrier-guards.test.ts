@@ -22,11 +22,12 @@ import {
   isBarrierGuarded,
   resolveBarrierExclusions,
   resolveVisibleValidators,
+  sinkBarrierArgMatch,
   type BarrierValidator,
   type ProtoGuardRef,
   validatedLabelForCondition,
 } from '../../../src/core/ingestion/taint/barrier-guards.js';
-import type { FunctionCfg } from '../../../src/core/ingestion/cfg/types.js';
+import type { FunctionCfg, SiteRecord } from '../../../src/core/ingestion/cfg/types.js';
 import { isEmitSafeCfg } from '../../../src/core/ingestion/cfg/emit.js';
 import { resolveTsTarget } from '../../../src/core/ingestion/languages/typescript/import-target.js';
 import type { ParsedImport } from 'gitnexus-shared';
@@ -611,13 +612,247 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
   });
 
   it('does not suppress a property-validated local used whole in the same sink argument', () => {
-    // `data` and `data.host` share one argument entry, so a `data.host` check
-    // cannot prove the bare `data` beside it.
+    // Harvest marks bare `data` via argBare so a `data.host` check cannot
+    // prove the mixed `data.host + data` argument (#4399).
     const { flows } = analyze(`
       function f(req: any) {
         const data = req.body;
         if (!isValidHostName(data.host)) return;
         exec(data.host + data);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it('does not suppress when a dynamic index shares the sink argument (#4424)', () => {
+    // `data[key]` is unproven — root is marked bare so the host barrier cannot win.
+    const { flows } = analyze(`
+      function f(req: any, key: string) {
+        const data = req.body;
+        if (!isValidHostName(data.host)) return;
+        exec(data.host + data[key]);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it('suppresses a pure property-validated local at the sink (#4399)', () => {
+    // Restored precision: bare `data.host` (no whole-object use) matches the
+    // `data.host` barrier again.
+    const { flows } = analyze(`
+      function f(req: any) {
+        const data = req.body;
+        if (!isValidHostName(data.host)) return;
+        exec(data.host);
+      }
+    `);
+    expect(flows.findings).toHaveLength(0);
+    expect(flows.kills.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('under-kills property matching when the call site omits argBare (#4424)', () => {
+    // Non-TS providers leave argBare absent; a lone member-read must not look
+    // like a pure property use (mixed `data.host + data` would otherwise suppress).
+    const member: SiteRecord = {
+      kind: 'member-read',
+      object: 0,
+      property: 'host',
+      parent: [0, 0],
+    };
+    const callNoBare: SiteRecord = { kind: 'call', callee: 'exec', args: [[0]] };
+    expect(sinkBarrierArgMatch([callNoBare, member], 0, 0, 0).kind).toBe('underKill');
+    // Presence of argBare (even empty) restores property precision.
+    expect(sinkBarrierArgMatch([{ ...callNoBare, argBare: [] }, member], 0, 0, 0)).toEqual({
+      kind: 'property',
+      property: 'host',
+    });
+  });
+
+  it('does not suppress a deeper read past a property-validated local (#4399)', () => {
+    // `data.host.foo` still records property `host`, but SiteRecord.deeper
+    // means the sink value is past what the barrier proved.
+    const { flows } = analyze(`
+      function f(req: any) {
+        const data = req.body;
+        if (!isValidHostName(data.host)) return;
+        exec(data.host.foo);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it.each([
+    ['Object.assign', 'Object.assign(req, attacker);'],
+    ['Object.assign on member', 'Object.assign(req.body, attacker);'],
+    ['delete', 'delete req.body;'],
+    ['alias write', 'const r = req; r.body = req.query;'],
+    ['parenthesized alias write', 'const r = (req); r.body = req.query;'],
+    ['second-level alias write', 'const r = req; const s = r; s.body = req.query;'],
+    ['mutating call', 'mutate(req);'],
+    ['mutating call via alias', 'const r = req; mutate(r);'],
+    ['mutating call with nested args', 'mutate(makeArg(), req);'],
+    ['computed method call', "req['mutate']();"],
+    ['nested computed key', 'req[a[b]] = req.query;'],
+    ['deeply nested computed key', 'req[a[b[c]]] = req.query;'],
+    ['computed destructuring write', '({x: req[k]} = attacker);'],
+  ])('does not suppress after %s on the validated object (#4399)', (_label, stmt) => {
+    const { flows } = analyze(`
+      function f(req: any, attacker: any, a: any, b: any, c: any, k: any) {
+        if (!isValidHostName(req.body)) return;
+        ${stmt}
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it('does not suppress after a computed write whose key contains a regex (#4424)', () => {
+    // balancedCloser cannot read `/…/`; under-kill the barrier on recv[.
+    const { flows } = analyze(`
+      function f(req: any) {
+        if (!isValidHostName(req.body)) return;
+        req[/[\\]]/.source] = req.query;
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it('keeps the barrier when a mutating call runs after the sink in a non-loop block (#4399)', () => {
+    // Ordering: post-sink mutate must not invalidate unless the block can reenter.
+    const { flows } = analyze(`
+      function f(req: any) {
+        if (!isValidHostName(req.body)) return;
+        exec(req.body);
+        mutate(req);
+      }
+    `);
+    expect(flows.findings).toHaveLength(0);
+    expect(flows.kills.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('does not let an unpinable sink self-invalidate via the call channel (#4399)', () => {
+    // A `/` in the sink block makes leafCallOpens unreadable (regex vs division),
+    // so the sink `(` cannot be pinned. roughLeafCallOpens excludes only the
+    // last same-leaf open so the sink does not self-match.
+    const { flows } = analyze(`
+      function f(req: any, a: number, b: number) {
+        if (!isValidHostName(req.body)) return;
+        const ratio = a / b;
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings).toHaveLength(0);
+    expect(flows.kills.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('still sees mutate(req) in an unreadable sink block (#4424)', () => {
+    const { flows } = analyze(`
+      function f(req: any, a: number, b: number) {
+        if (!isValidHostName(req.body)) return;
+        mutate(req);
+        const ratio = a / b;
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it('still sees an earlier same-callee call in an unreadable sink block (#4424)', () => {
+    // exclude only the last rough `exec(` — a prior exec(req) still mutates.
+    const { flows } = analyze(`
+      function f(req: any, a: number, b: number) {
+        if (!isValidHostName(req.body)) return;
+        exec(req);
+        const ratio = a / b;
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it.each([
+    ['a mutating call named in a string', 'const note = "mutate(req)";'],
+    ['a mutating call named in a template', 'const note = `calls mutate(req) later`;'],
+    ['Object.assign named in a string', "const note = 'Object.assign(req, x)';"],
+    ['delete named in a string', 'const note = "delete req.body";'],
+    ['an alias named in a string', 'const note = "const r = req"; r.body = req.query;'],
+  ])('keeps the barrier when %s is only text (#4424)', (_label, stmt) => {
+    const { flows } = analyze(`
+      function f(req: any, r: any) {
+        if (!isValidHostName(req.body)) return;
+        ${stmt}
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings).toHaveLength(0);
+    expect(flows.kills.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('still sees a mutating call inside a template interpolation (#4424)', () => {
+    const { flows } = analyze(`
+      function f(req: any) {
+        if (!isValidHostName(req.body)) return;
+        const note = \`done: \${mutate(req)}\`;
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it('does not let a sink that is not the last same-callee call self-invalidate (#4424)', () => {
+    // `/` makes the sink block unreadable; the sink is the first `exec(` here,
+    // so excluding only the last one would count the sink as a mutating call.
+    const { flows } = analyze(`
+      function f(req: any, other: any, a: number, b: number) {
+        if (!isValidHostName(req.body)) return;
+        const ratio = a / b;
+        exec(req.body);
+        exec(other);
+      }
+    `);
+    expect(flows.findings).toHaveLength(0);
+    expect(flows.kills.length).toBeGreaterThanOrEqual(1);
+  });
+
+  it('does not suppress after a method call on the validated receiver (#4424)', () => {
+    const { flows } = analyze(`
+      function f(req: any) {
+        if (!isValidHostName(req.body)) return;
+        req.mutate();
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it('does not suppress after an optional-chained method call on the receiver (#4424)', () => {
+    const { flows } = analyze(`
+      function f(req: any) {
+        if (!isValidHostName(req.body)) return;
+        req?.mutate();
+        exec(req.body);
+      }
+    `);
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
+
+  it('does not suppress after mutate($req) for a $prefixed receiver (#4424)', () => {
+    const { flows } = analyze(`
+      function f($req: any) {
+        if (!isValidHostName($req.body)) return;
+        mutate($req);
+        exec($req.body);
       }
     `);
     expect(flows.findings.length).toBeGreaterThanOrEqual(1);
