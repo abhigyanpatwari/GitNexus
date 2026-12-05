@@ -85,6 +85,15 @@ vi.mock('../../src/mcp/core/embedder.js', () => ({
   embedQuery: vi.fn().mockResolvedValue([]),
   getEmbeddingDims: vi.fn().mockReturnValue(384),
 }));
+// Unproven local legacy vectors are refused before any model call; the
+// in-graph legacy reader still serves HTTP providers, so it is pinned under one.
+vi.mock('../../src/core/embeddings/embedding-identity.js', () => ({
+  resolveEmbeddingIdentity: () => ({
+    provider: `http:${'a'.repeat(64)}`,
+    model: 'm',
+    dimensions: 384,
+  }),
+}));
 
 // #2175: lets the @group-forward path be exercised without real group.yaml infra.
 // No existing test in this file uses an @repo, so this mock is inert for them.
@@ -3269,6 +3278,25 @@ describe('LocalBackend impact mode (KTD1/KTD5/KTD12)', () => {
       expect(result.error).toMatch(/Invalid "mode"/);
       expect(result.risk).toBe('UNKNOWN');
       // A typo'd mode must NEVER quietly run callgraph.
+      expect(bfsSpy).not.toHaveBeenCalled();
+    },
+  );
+
+  it.each([['Upstream'], ['sideways'], [''], [0], [null]])(
+    'invalid direction %j → structured {error}, never a partial walk',
+    async (bad) => {
+      resolveSingleTarget();
+      const bfsSpy = vi.spyOn(
+        backend as unknown as { _runImpactBFS: LocalBackend['_runImpactBFS'] },
+        '_runImpactBFS',
+      );
+      const result = await backend.callTool('impact', {
+        target: 'main',
+        direction: bad as any,
+      });
+      expect(result.error).toMatch(/Invalid "direction"/);
+      expect(result.risk).toBe('UNKNOWN');
+      // An unknown direction ran a partial walk and reported its count as real.
       expect(bfsSpy).not.toHaveBeenCalled();
     },
   );

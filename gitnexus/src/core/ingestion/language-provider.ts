@@ -293,6 +293,21 @@ export interface TypeImportAttribution {
   >;
 }
 
+/** Source declarations can identify individual members of a normally ignored directory. */
+export interface DeclaredSourceDirectory {
+  readonly directoryName: string;
+  ownerFile(directory: string): string | undefined;
+  /** Each group lists the alternative file spellings of a single declaration. */
+  fileCandidates(
+    source: string,
+    context: {
+      readonly directory: string;
+      readonly readSource: (relativePath: string) => string | undefined;
+      readonly exists: (relativePath: string) => boolean;
+    },
+  ): readonly (readonly string[])[];
+}
+
 interface LanguageProviderConfig {
   readonly callCompatibility?: CallCompatibilityProvider;
   // ── Identity ──────────────────────────────────────────────────────
