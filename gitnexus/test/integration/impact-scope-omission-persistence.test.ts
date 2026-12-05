@@ -3,6 +3,7 @@ import { LocalBackend } from '../../src/mcp/local/local-backend.js';
 import { listRegisteredRepos, saveMeta } from '../../src/storage/repo-manager.js';
 import { withTestLbugDB } from '../helpers/test-indexed-db.js';
 import { summarizeUnresolvedOverloads } from '../../src/core/ingestion/scope-resolution/unresolved-overloads.js';
+import { summarizeCompetingBindingDrops } from '../../src/core/ingestion/scope-resolution/competing-binding-drops.js';
 
 vi.mock('../../src/storage/repo-manager.js', async (importOriginal) => {
   const actual = await importOriginal<typeof import('../../src/storage/repo-manager.js')>();
@@ -36,6 +37,7 @@ withTestLbugDB(
         indexedAt: new Date(0).toISOString(),
         scopeExtractionReceipt: 1 as const,
         unresolvedOverloads: summarizeUnresolvedOverloads([]),
+        competingBindingDrops: summarizeCompetingBindingDrops([]),
       };
       await saveMeta(handle.tmpHandle.dbPath, {
         ...baseMeta,

@@ -389,10 +389,48 @@ export function isShapeLike(t: string): boolean {
  * them for an owned-but-unbound receiver is how a static method or a
  * detached callback acquires a fabricated one.
  */
+export type OwnedReceiverStatus =
+  | { readonly kind: 'none' }
+  | { readonly kind: 'unbound' }
+  | { readonly kind: 'class-static'; readonly scope: Scope };
+
+/**
+ * Inspect the nearest scope on `startScope`'s chain that determines ownership of
+ * `receiverName` (`Scope.typeBindings` or `Scope.ownsReceivers`):
+ *   - `'none'`: a scope binds `receiverName` in `typeBindings` or no scope owns it.
+ *   - `{ kind: 'class-static', scope }`: the nearest owning scope carries
+ *     `lookupPolicy.ownsClassStaticReceiver === true` (without a type binding),
+ *     meaning `receiverName` denotes the enclosing class's static side.
+ *   - `'unbound'`: the nearest owning scope claims `receiverName` without a type
+ *     binding or class-static policy — definitively unresolvable.
+ */
+export function inspectOwnedReceiver(
+  startScope: ScopeId,
+  receiverName: string,
+  scopes: ScopeResolutionIndexes,
+): OwnedReceiverStatus {
+  let currentId: ScopeId | null = startScope;
+  const visited = new Set<ScopeId>();
+  while (currentId !== null) {
+    if (visited.has(currentId)) return { kind: 'none' };
+    visited.add(currentId);
+    const scope = scopes.scopeTree.getScope(currentId);
+    if (scope === undefined) return { kind: 'none' };
+    if (scope.typeBindings.has(receiverName)) return { kind: 'none' };
+    if (scope.ownsReceivers?.has(receiverName) === true) {
+      return scope.lookupPolicy?.ownsClassStaticReceiver === true
+        ? { kind: 'class-static', scope }
+        : { kind: 'unbound' };
+    }
+    currentId = scope.parent;
+  }
+  return { kind: 'none' };
+}
+
 /**
  * True when `receiverName` is DEFINITIVELY unresolvable at `startScope`:
  * a scope on the chain declares it owns that receiver (`Scope.ownsReceivers`)
- * and carries no type binding for it (#2701).
+ * and carries no type binding (or class-static receiver policy) for it (#2701).
  *
  * This is a stronger statement than `findReceiverTypeBinding` returning
  * `undefined`, which only means "no type found" — an ordinary miss that later
@@ -411,18 +449,7 @@ export function isReceiverOwnedButUnbound(
   receiverName: string,
   scopes: ScopeResolutionIndexes,
 ): boolean {
-  let currentId: ScopeId | null = startScope;
-  const visited = new Set<ScopeId>();
-  while (currentId !== null) {
-    if (visited.has(currentId)) return false;
-    visited.add(currentId);
-    const scope = scopes.scopeTree.getScope(currentId);
-    if (scope === undefined) return false;
-    if (scope.typeBindings.has(receiverName)) return false;
-    if (scope.ownsReceivers?.has(receiverName) === true) return true;
-    currentId = scope.parent;
-  }
-  return false;
+  return inspectOwnedReceiver(startScope, receiverName, scopes).kind === 'unbound';
 }
 
 /**
@@ -2479,6 +2506,7 @@ export function tagNamespacePrefixes(
 export function findEnclosingClassDef(
   startScope: ScopeId,
   scopes: ScopeResolutionIndexes,
+  options?: { readonly stopAtUnnamedClass?: boolean },
 ): SymbolDefinition | undefined {
   let currentId: ScopeId | null = startScope;
   const visited = new Set<ScopeId>();
@@ -2490,6 +2518,7 @@ export function findEnclosingClassDef(
     if (scope.kind === 'Class') {
       const cd = scope.ownedDefs.find((d) => isClassLike(d.type));
       if (cd !== undefined) return cd;
+      if (options?.stopAtUnnamedClass === true) return undefined;
     }
     currentId = scope.parent;
   }
