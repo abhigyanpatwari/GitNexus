@@ -247,8 +247,12 @@ const sendUntilReplyShows = async (
   act(() => {
     sending = hook.result.current.sendChatMessage(text);
   });
+  // `startsWith`: a stream that adds more text within a frame (`moreBeforeWait`)
+  // can go from no reply straight to 'answer for a and more' under load.
   await waitFor(() =>
-    expect(contentsOf(hook.result.current.chatMessages)).toContain('answer for a'),
+    expect(
+      contentsOf(hook.result.current.chatMessages).some((c) => c.startsWith('answer for a')),
+    ).toBe(true),
   );
   return { sending };
 };
