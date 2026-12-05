@@ -19,6 +19,7 @@ import {
 import Parser from 'tree-sitter';
 import { getLanguageGrammar, isLanguageAvailable } from '../../tree-sitter/parser-loader.js';
 import {
+  EdgeConfidence,
   buildPositionIndex,
   getLanguageFromFilename,
   SupportedLanguages,
@@ -2127,7 +2128,7 @@ const processFileGroupFiles = (
               sourceId: fileId,
               targetId: nodeId,
               type: 'DEFINES',
-              confidence: 1.0,
+              confidence: EdgeConfidence.fileDefinition,
               reason: '',
             });
           }
@@ -2138,7 +2139,7 @@ const processFileGroupFiles = (
               sourceId: propEnclosingClassId,
               targetId: nodeId,
               type: 'HAS_PROPERTY',
-              confidence: 1.0,
+              confidence: EdgeConfidence.memberOwnership,
               reason: '',
             });
           }
@@ -3027,7 +3028,7 @@ const processFileGroupFiles = (
           sourceId: fileId,
           targetId: nodeId,
           type: 'DEFINES',
-          confidence: 1.0,
+          confidence: EdgeConfidence.fileDefinition,
           reason: '',
         });
       }
@@ -3041,7 +3042,7 @@ const processFileGroupFiles = (
           sourceId: ownerId,
           targetId: nodeId,
           type: memberEdgeType,
-          confidence: 1.0,
+          confidence: EdgeConfidence.memberOwnership,
           reason: objectLiteralOwnerInfo
             ? 'object literal member belongs to exported object binding'
             : '',
