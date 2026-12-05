@@ -222,11 +222,18 @@ describe('formatQueryResult', () => {
           matchType: 'semantic_vector',
           confidence: 'medium',
         },
+        {
+          type: 'TypeAlias',
+          name: 'TokenKind',
+          filePath: 'src/types.ts',
+          confidence: 'high',
+        },
       ],
     });
     expect(result).toContain('validateUser → src/auth.ts:10 [HIGH] exact_symbol');
     expect(result).toContain('helper → src/auth.ts:30 [LOW] bm25_keyword');
     expect(result).toContain('[MED] semantic_vector');
+    expect(result).toContain('[HIGH]');
   });
 });
 

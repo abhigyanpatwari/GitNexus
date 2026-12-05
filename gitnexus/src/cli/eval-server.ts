@@ -617,10 +617,11 @@ export function formatQueryResult(result: any): string {
   const formatConfidenceSuffix = (row: {
     confidence?: SearchConfidence;
     matchType?: string;
-  }): string =>
-    row.confidence
-      ? ` ${formatConfidenceTag(row.confidence)}${row.matchType ? ` ${row.matchType}` : ''}`
-      : '';
+  }): string => {
+    if (!row.confidence) return '';
+    const tag = formatConfidenceTag(row.confidence);
+    return row.matchType ? ` ${tag} ${row.matchType}` : ` ${tag}`;
+  };
 
   lines.push(`Found ${processes.length} execution flow(s):\n`);
 

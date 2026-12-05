@@ -48,6 +48,12 @@ const validLabel = (label: string): boolean => (NODE_TABLES as readonly string[]
 
 const validRelType = (t: string): boolean => (REL_TYPES as readonly string[]).includes(t);
 
+const CONFIDENCE_TAG_LABELS: Record<'high' | 'medium' | 'low', string> = {
+  high: 'HIGH',
+  medium: 'MED',
+  low: 'LOW',
+};
+
 const withSearchWarning = (output: string, warning?: string): string =>
   warning ? `Search warning: ${warning}\nResults may be incomplete.\n\n${output}` : output;
 
@@ -134,15 +140,11 @@ export const createGraphRAGTools = (backend: GraphRAGBackend) => {
         const location = r.startLine ? ` (lines ${r.startLine}-${r.endLine})` : '';
         const sources = r.sources?.join('+') || 'hybrid';
         const score = r.score ? ` [score: ${r.score.toFixed(2)}]` : '';
-        const confTag =
-          r.confidence === 'high'
-            ? 'HIGH'
-            : r.confidence === 'medium'
-              ? 'MED'
-              : r.confidence === 'low'
-                ? 'LOW'
-                : '';
-        const confidence = confTag ? ` [${confTag}${r.matchType ? ` · ${r.matchType}` : ''}]` : '';
+        const confTag = r.confidence ? CONFIDENCE_TAG_LABELS[r.confidence] : undefined;
+        let confidence = '';
+        if (confTag) {
+          confidence = r.matchType ? ` [${confTag} · ${r.matchType}]` : ` [${confTag}]`;
+        }
 
         // Format connections from enriched result
         let connections = '';

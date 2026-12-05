@@ -215,4 +215,44 @@ describe('Search confidence calibration (#551)', () => {
     expect(results[0]).toMatchObject({ matchType: 'bm25_keyword', confidence: 'medium' });
     expect(results[1]).toMatchObject({ matchType: 'bm25_keyword', confidence: 'low' });
   });
+
+  it('classifies a 100,000-character ;-run query in linear time without backtracking', () => {
+    const query = ';'.repeat(100_000) + 'x';
+    const start = performance.now();
+    const out = classifySearchConfidence({
+      query,
+      filePath: 'src/a.ts',
+      sources: ['bm25'],
+      name: 'helper',
+      label: 'Function',
+      bm25Score: 1,
+    });
+    const elapsedMs = performance.now() - start;
+
+    expect(out).toEqual({ matchType: 'bm25_keyword', confidence: 'low' });
+    expect(elapsedMs).toBeLessThan(250);
+  });
+
+  it('handles undefined scores, punctuation-only queries, and path-qualified file_name queries', () => {
+    expect(
+      classifySearchConfidence({
+        query: '   ;;;   ',
+        filePath: 'src/a.ts',
+        sources: ['semantic'],
+        name: 'fn',
+        label: 'Function',
+      }),
+    ).toEqual({ matchType: 'semantic_vector', confidence: 'low' });
+
+    expect(
+      classifySearchConfidence({
+        query: 'core/search/hybrid-search.ts',
+        filePath: 'gitnexus/src/core/search/hybrid-search.ts',
+        sources: ['bm25'],
+        name: 'mergeWithRRF',
+        label: 'Function',
+        bm25Score: 3,
+      }),
+    ).toEqual({ matchType: 'file_name', confidence: 'medium' });
+  });
 });

@@ -21,7 +21,11 @@ import { rethrowSymbolIdentityError } from '../lbug/query-result-integrity.js';
 const RRF_K = 60;
 
 export type MatchType =
-  'exact_symbol' | 'file_name' | 'hybrid_consensus' | 'bm25_keyword' | 'semantic_vector';
+  | 'exact_symbol'
+  | 'file_name'
+  | 'hybrid_consensus'
+  | 'bm25_keyword'
+  | 'semantic_vector';
 
 export type SearchConfidence = 'high' | 'medium' | 'low';
 
@@ -50,8 +54,26 @@ const SEMANTIC_HIGH_SCORE_THRESHOLD = 0.7;
 const SEMANTIC_MEDIUM_SCORE_THRESHOLD = 0.5;
 const IDENTIFIER_SHAPE_RE = /(?:[a-z][A-Z]|_|\.|::)/;
 
-const stripQueryTokenEdges = (token: string): string =>
-  token.replace(/^[\s"'`([{]+|[\s"'`)\]},;:!?]+$/g, '');
+const LEADING_EDGE_CHARS = new Set(['"', "'", '`', '(', '[', '{']);
+const TRAILING_EDGE_CHARS = new Set(['"', "'", '`', ')', ']', '}', ',', ';', ':', '!', '?']);
+
+const isWhitespaceChar = (ch: string): boolean => ch.trim().length === 0;
+
+/** Trim leading/trailing quote, bracket, punctuation, and whitespace chars in O(n). */
+export const stripQueryTokenEdges = (token: string): string => {
+  let start = 0;
+  let end = token.length;
+  while (start < end && (LEADING_EDGE_CHARS.has(token[start]) || isWhitespaceChar(token[start]))) {
+    start++;
+  }
+  while (
+    end > start &&
+    (TRAILING_EDGE_CHARS.has(token[end - 1]) || isWhitespaceChar(token[end - 1]))
+  ) {
+    end--;
+  }
+  return token.slice(start, end);
+};
 
 const matchesSymbolName = (symbolName: string, candidate: string): boolean => {
   const sym = symbolName.toLowerCase();
@@ -62,7 +84,7 @@ const matchesSymbolName = (symbolName: string, candidate: string): boolean => {
 
 const isExactSymbolQueryMatch = (query: string, name?: string, label?: string): boolean => {
   if (!name || label === 'File') return false;
-  const trimmed = stripQueryTokenEdges(query.trim());
+  const trimmed = stripQueryTokenEdges(query);
   if (!trimmed) return false;
   const tokens = trimmed.split(/\s+/).map(stripQueryTokenEdges).filter(Boolean);
   if (tokens.length === 1) {
@@ -73,18 +95,19 @@ const isExactSymbolQueryMatch = (query: string, name?: string, label?: string): 
 
 const isFileNameQueryMatch = (query: string, filePath?: string, label?: string): boolean => {
   if (!filePath) return false;
-  const normalizedPath = filePath.replace(/\\/g, '/').toLowerCase();
+  const normalizedPath = filePath.replaceAll('\\', '/').toLowerCase();
   const basename = normalizedPath.split('/').pop() ?? normalizedPath;
   const stem = basename.replace(/\.[^.]+$/, '');
   const isFileResult = !label || label === 'File';
-  const tokens = query
-    .trim()
+  const trimmed = stripQueryTokenEdges(query);
+  if (!trimmed) return false;
+  const tokens = trimmed
     .split(/\s+/)
     .map(stripQueryTokenEdges)
     .filter((t) => t.length >= 2);
   if (tokens.length === 0) return false;
 
-  const trimmedLower = stripQueryTokenEdges(query.trim()).toLowerCase();
+  const trimmedLower = trimmed.toLowerCase();
   if (
     trimmedLower.length >= 2 &&
     (trimmedLower === basename ||
@@ -102,6 +125,26 @@ const isFileNameQueryMatch = (query: string, filePath?: string, label?: string):
     );
   });
 };
+
+const classifyHybridConsensusConfidence = (
+  bm25Score?: number,
+  semanticScore?: number,
+): SearchConfidence => {
+  const strongSemantic =
+    semanticScore !== undefined && semanticScore >= SEMANTIC_MEDIUM_SCORE_THRESHOLD;
+  const strongBm25 = bm25Score !== undefined && bm25Score > BM25_MEDIUM_SCORE_THRESHOLD;
+  return strongSemantic || strongBm25 ? 'high' : 'medium';
+};
+
+const classifySemanticConfidence = (semanticScore?: number): SearchConfidence => {
+  if (semanticScore === undefined) return 'low';
+  if (semanticScore > SEMANTIC_HIGH_SCORE_THRESHOLD) return 'high';
+  if (semanticScore > SEMANTIC_MEDIUM_SCORE_THRESHOLD) return 'medium';
+  return 'low';
+};
+
+const classifyBm25Confidence = (bm25Score?: number): SearchConfidence =>
+  bm25Score !== undefined && bm25Score > BM25_MEDIUM_SCORE_THRESHOLD ? 'medium' : 'low';
 
 export interface ClassifySearchConfidenceInput {
   query?: string;
@@ -136,29 +179,22 @@ export const classifySearchConfidence = (
   }
 
   if (hasBm25 && hasSemantic) {
-    const strongSemantic =
-      semanticScore !== undefined && semanticScore >= SEMANTIC_MEDIUM_SCORE_THRESHOLD;
-    const strongBm25 = bm25Score !== undefined && bm25Score > BM25_MEDIUM_SCORE_THRESHOLD;
     return {
       matchType: 'hybrid_consensus',
-      confidence: strongSemantic || strongBm25 ? 'high' : 'medium',
+      confidence: classifyHybridConsensusConfidence(bm25Score, semanticScore),
     };
   }
 
   if (hasSemantic) {
-    const confidence: SearchConfidence =
-      semanticScore !== undefined && semanticScore > SEMANTIC_HIGH_SCORE_THRESHOLD
-        ? 'high'
-        : semanticScore !== undefined && semanticScore > SEMANTIC_MEDIUM_SCORE_THRESHOLD
-          ? 'medium'
-          : 'low';
-    return { matchType: 'semantic_vector', confidence };
+    return {
+      matchType: 'semantic_vector',
+      confidence: classifySemanticConfidence(semanticScore),
+    };
   }
 
   return {
     matchType: 'bm25_keyword',
-    confidence:
-      bm25Score !== undefined && bm25Score > BM25_MEDIUM_SCORE_THRESHOLD ? 'medium' : 'low',
+    confidence: classifyBm25Confidence(bm25Score),
   };
 };
 

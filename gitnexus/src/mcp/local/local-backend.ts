@@ -1679,7 +1679,9 @@ const isMissingRouteOptionalPropertyError = (error: unknown): boolean => {
  * form; any guard failure returns `{ error }`.
  */
 type ApiImpactResult =
-  ApiImpactRoute | { routes: ApiImpactRoute[]; total: number } | { error: string };
+  | ApiImpactRoute
+  | { routes: ApiImpactRoute[]; total: number }
+  | { error: string };
 
 /**
  * One repository entry as returned by {@link LocalBackend.listRepos} and in each
@@ -7491,7 +7493,8 @@ export class LocalBackend {
     }
 
     let keywordCheck:
-      import('../../core/analysis/call-compatibility.js').CallCompatibilityReport | undefined;
+      | import('../../core/analysis/call-compatibility.js').CallCompatibilityReport
+      | undefined;
     if (targetsByChecker.size) {
       try {
         const unavailable = await this.fullSourceUnavailable(repo);
@@ -10524,7 +10527,8 @@ export class LocalBackend {
             'individual indexed repository instead.',
           target: groupRejectTarget,
           direction: (params.direction === 'downstream' ? 'downstream' : 'upstream') as
-            'upstream' | 'downstream',
+            | 'upstream'
+            | 'downstream',
         });
         return pdgErr;
       }

@@ -1587,12 +1587,12 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
             searchResults = await semanticLane(executeQuery, query, limit);
             // Normalize semantic results to HybridSearchResult shape
             searchResults = searchResults.map((r: any, i: number) => {
-              const semanticScore =
-                typeof r.semanticScore === 'number'
-                  ? r.semanticScore
-                  : typeof r.distance === 'number'
-                    ? 1 - r.distance
-                    : r.score;
+              let semanticScore = r.score;
+              if (typeof r.semanticScore === 'number') {
+                semanticScore = r.semanticScore;
+              } else if (typeof r.distance === 'number') {
+                semanticScore = 1 - r.distance;
+              }
               return {
                 ...r,
                 score: r.score ?? 1 - (r.distance ?? 0),
