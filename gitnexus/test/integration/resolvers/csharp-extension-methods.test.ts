@@ -45,6 +45,9 @@ const MODELS = `namespace Shop.Models
         public decimal Scale(decimal factor) { return factor; }
         // Takes \`5\` but not the \`long\` literal \`1000L\`.
         public int Limit(int max) { return max; }
+        // \`null\` converts to \`int?\` but not to \`int\`.
+        public int Rank(int level) { return level; }
+        public int Grade(int? level) { return level ?? 0; }
         // Not invocable, so they do not hide Priority() and Caption() below.
         public int Priority;
         public string Caption { get; set; }
@@ -86,6 +89,8 @@ namespace Shop.Extensions
         public static decimal Weigh(this Order order, int grams) => grams;
         public static double Scale(this Order order, double factor) => factor;
         public static long Limit(this Order order, long max) => max;
+        public static string Rank(this Order order, string label) => label;
+        public static string Grade(this Order order, string label) => label;
         // A \`float\` converts to \`double\` but not to \`decimal\`.
         public static double Gauge(this Order order, double value) => value;
         public static decimal Gauge(this Order order, decimal value) => value;
@@ -199,6 +204,11 @@ namespace Shop.App
         public int LimitByInt(Order order) => order.Limit(5);
 
         public double GaugeByFloat(Order order) => order.Gauge(1.5f);
+
+        // Instance Rank(int) cannot take \`null\`; Grade(int?) can.
+        public string RankByNull(Order order) => order.Rank(null);
+
+        public int GradeByNull(Order order) => order.Grade(null);
 
         // Member lookup for an invocation skips non-invocable members
         // (C# §12.5), so an \`int\` field or \`string\` property does not
@@ -499,6 +509,8 @@ const ROWS: readonly Row[] = [
     member: 'Gauge',
     targets: [`Method:${ORDER_EXT}:OrderExtensions.Gauge#2~Order,double`],
   },
+  { source: 'RankByNull', member: 'Rank', targets: [`Method:${ORDER_EXT}:OrderExtensions.Rank#2`] },
+  { source: 'GradeByNull', member: 'Grade', targets: [`Method:${MODELS_FILE}:Order.Grade#1`] },
   // Same-named fields: only an invocable (delegate) one hides the extension.
   {
     source: 'PriorityField',

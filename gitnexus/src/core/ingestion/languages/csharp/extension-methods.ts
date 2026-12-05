@@ -329,6 +329,8 @@ const LITERAL_TARGETS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ['decimal', new Set(['decimal'])],
   ['bool', new Set(['bool'])],
   ['string', new Set(['string'])],
+  // `null` converts to a reference type or a nullable value type only.
+  ['null', new Set(['string'])],
 ]);
 const PREDEFINED_PARAMETER_TYPES: ReadonlySet<string> = new Set([
   ...INTEGER_TARGETS,
@@ -347,8 +349,11 @@ const PREDEFINED_PARAMETER_TYPES: ReadonlySet<string> = new Set([
 function literalRulesOut(argumentType: string, parameterType: string): boolean {
   const targets = LITERAL_TARGETS.get(argumentType);
   if (targets === undefined) return false;
-  // `int?` accepts an `int` argument like `int` does.
-  const parameter = parameterType.trim().replace(/\?$/u, '');
+  const declared = parameterType.trim();
+  const nullable = declared.endsWith('?');
+  // `int?` accepts what `int` accepts, and `null` as well.
+  if (nullable && argumentType === 'null') return false;
+  const parameter = nullable ? declared.slice(0, -1) : declared;
   return PREDEFINED_PARAMETER_TYPES.has(parameter) && !targets.has(parameter);
 }
 
@@ -368,7 +373,9 @@ function parameterTypeAt(parameters: readonly string[], index: number): string |
  *  `offset` skips the parameters before the first argument: the `this`
  *  parameter of an extension method. */
 function literalsFit(member: SymbolDefinition, site: ReferenceSite, offset: number): boolean {
-  const parameters = member.parameterTypes;
+  // `parameterTypes` drops nullability (`int` for `int?`), which decides
+  // whether `null` fits; the declared spelling keeps it.
+  const parameters = member.declaredParameterTypes ?? member.parameterTypes;
   const argumentTypes = site.argumentTypes;
   if (parameters === undefined || argumentTypes === undefined) return true;
   return !argumentTypes.some((argumentType, index) => {
