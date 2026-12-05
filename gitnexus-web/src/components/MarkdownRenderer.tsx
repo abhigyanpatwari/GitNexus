@@ -113,7 +113,15 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
         // Grounding links (Code refs & Node refs)
         if (hrefStr.startsWith('code-ref:') || hrefStr.startsWith('node-ref:')) {
           const isNodeRef = hrefStr.startsWith('node-ref:');
-          const inner = decodeURIComponent(hrefStr.slice(isNodeRef ? 9 : 9)); // length is same? wait.. code-ref: (9), node-ref: (9). Yes.
+          // `code-ref:` and `node-ref:` are both 9 characters. A link the model
+          // wrote itself may not be valid percent-encoding; show it as written.
+          const target = hrefStr.slice(9);
+          let inner = target;
+          try {
+            inner = decodeURIComponent(target);
+          } catch {
+            // Malformed escape: keep the raw text rather than fail the render.
+          }
 
           // Styles
           const baseParams =
