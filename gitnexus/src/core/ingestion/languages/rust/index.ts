@@ -1,7 +1,7 @@
 /**
  * Rust scope-resolution hooks (RFC #909 Ring 3).
  */
-export { emitRustScopeCaptures } from './captures.js';
+export { emitRustScopeCaptures, collectRustCaptureSideChannel } from './captures.js';
 export { getRustCaptureCacheStats, resetRustCaptureCacheStats } from './cache-stats.js';
 export {
   interpretRustImport,
@@ -16,11 +16,14 @@ export {
   rustBindingScopeFor,
   rustImportOwningScope,
   rustWildcardCollisionNamespaces,
+  rustRestrictionAdmits,
   rustReceiverBinding,
 } from './simple-hooks.js';
 export {
   resolveRustImportTarget,
   rustModuleItemsNamed,
+  rustNamedItems,
+  rustWildcardItems,
   rustWildcardNames,
   type RustResolveContext,
 } from './import-target.js';

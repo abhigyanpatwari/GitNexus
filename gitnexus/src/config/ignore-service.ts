@@ -12,6 +12,7 @@ import fs from 'fs/promises';
 import nodePath from 'path';
 import type { Path } from 'path-scurry';
 import { readRepoControlFile } from './repo-control-file.js';
+import { createDeclaredSourcePaths } from './declared-source-paths.js';
 import { logger } from '../core/logger.js';
 import { getCoreExcludesFilePath, getGitInfoExcludePath } from '../storage/git.js';
 
@@ -477,6 +478,21 @@ export const loadIgnoreRules = async (
   return hasRules ? ig : null;
 };
 
+/** Return the GitNexus-specific override, or defer to the Git rules. */
+const matchWatchNexusRule = (
+  nexusIgnore: Ignore | null,
+  rootRules: Ignore | null,
+  relativePath: string,
+  matchPath: string,
+): boolean | undefined => {
+  if (!nexusIgnore) return undefined;
+  if (hasExplicitUnignore(nexusIgnore, relativePath) && !rootRules?.ignores(matchPath)) {
+    return false;
+  }
+  if (nexusIgnore.ignores(matchPath)) return true;
+  return undefined;
+};
+
 /**
  * Build a synchronous predicate for long-lived filesystem watchers.
  *
@@ -485,30 +501,66 @@ export const loadIgnoreRules = async (
  * precedence deliberately mirrors the scanner: explicit negations win over
  * hardcoded defaults unless a more-specific rule re-ignores the path.
  */
-export const createWatchIgnorePredicate = async (
-  repoPath: string,
-  options?: IgnoreOptions,
-): Promise<(candidatePath: string, isDirectory?: boolean) => boolean> => {
-  const ig = await loadIgnoreRules(repoPath, { ...options, strictRepoControlFiles: true });
+export const createWatchIgnorePredicate = async (repoPath: string, options?: IgnoreOptions) => {
   const repoRoot = nodePath.resolve(repoPath);
-
-  return (candidatePath: string, isDirectory = false): boolean => {
-    const absolute = nodePath.isAbsolute(candidatePath)
-      ? nodePath.resolve(candidatePath)
-      : nodePath.resolve(repoRoot, candidatePath);
+  const policy = await createPathPolicy(repoRoot, { ...options, strictRepoControlFiles: true });
+  const predicate = (candidatePath: string, isDirectory = false): boolean => {
+    const absolute = nodePath.resolve(repoRoot, candidatePath);
     const rel = nodePath.relative(repoRoot, absolute).replace(/\\/g, '/');
     if (!rel) return false;
     if (rel === '..' || rel.startsWith('../') || nodePath.isAbsolute(rel)) return true;
-
-    if (ig && hasExplicitUnignore(ig, rel) && !ig.ignores(isDirectory ? `${rel}/` : rel)) {
-      return false;
-    }
-
-    if (ig && ig.ignores(isDirectory ? `${rel}/` : rel)) return true;
-    if (isDirectory && isHardcodedIgnoredDirectoryAtPath(repoRoot, absolute)) return true;
-    return shouldIgnorePath(rel);
+    return policy.ignored(rel, isDirectory, true);
   };
+  return Object.assign(predicate, {
+    declarationCoverageChanged: policy.declarationCoverageChanged,
+  });
 };
+
+async function createPathPolicy(repoPath: string, options?: IgnoreOptions) {
+  const ig = await loadIgnoreRules(repoPath, options);
+  const skipGitignore = options?.noGitignore ?? !!process.env.GITNEXUS_NO_GITIGNORE;
+  const nestedIgnores = skipGitignore ? null : createNestedGitignoreMatcher(repoPath, ig);
+  const nexusIgnore = nestedIgnores
+    ? await loadIgnoreRules(repoPath, { ...options, noGitignore: true, noGlobalIgnore: true })
+    : null;
+  const userRule = (rel: string, isDirectory: boolean): boolean | undefined => {
+    const matchPath = isDirectory ? rel + '/' : rel;
+    const override = matchWatchNexusRule(nexusIgnore, ig, rel, matchPath);
+    if (override !== undefined) return override;
+    const nested = nestedIgnores?.(rel, isDirectory);
+    if (nested === true) return true;
+    if (ig && hasExplicitUnignore(ig, rel) && !ig.ignores(matchPath)) return false;
+    if (nested !== false && ig?.ignores(matchPath)) return true;
+    return undefined;
+  };
+  const { declaredSourceDirectories } =
+    await import('../core/ingestion/languages/declared-source-directories.js');
+  const declarations = createDeclaredSourcePaths(
+    repoPath,
+    declaredSourceDirectories,
+    (rel, dir) =>
+      userRule(rel, dir) ??
+      (dir
+        ? isHardcodedIgnoredDirectoryAtPath(repoPath, nodePath.join(repoPath, rel))
+        : shouldIgnorePath(rel)),
+    shouldIgnorePath,
+  );
+  return {
+    declarationCoverageChanged: declarations.coverageChanged,
+    ignored(rel: string, directory: boolean, watching = false): boolean {
+      if (!rel) return false;
+      const decision = userRule(rel, directory);
+      if (decision !== undefined) return decision;
+      const pathIgnored = shouldIgnorePath(rel);
+      if (pathIgnored) {
+        const admitted = declarations.allows(rel, directory, watching);
+        if (admitted !== undefined) return !admitted;
+      }
+      if (!directory || (watching && pathIgnored)) return pathIgnored;
+      return isHardcodedIgnoredDirectoryAtPath(repoPath, nodePath.join(repoPath, rel));
+    },
+  };
+}
 
 /**
  * Walk ancestor segments of `rel` and check whether `.gitnexusignore`
@@ -718,94 +770,13 @@ const createNestedGitignoreMatcher = (
  * consulting `ig.ignores(rel)` after `hasExplicitUnignore`.
  */
 export const createIgnoreFilter = async (repoPath: string, options?: IgnoreOptions) => {
-  const ig = await loadIgnoreRules(repoPath, options);
-  const skipGitignore = options?.noGitignore ?? !!process.env.GITNEXUS_NO_GITIGNORE;
-  const nestedIgnores = skipGitignore ? null : createNestedGitignoreMatcher(repoPath, ig);
-  // A nested negation outranks the root .gitignore, as in git, but not the
-  // user's .gitnexusignore, so keep a matcher for that file on its own.
-  const nexusIgnore = nestedIgnores
-    ? await loadIgnoreRules(repoPath, { ...options, noGitignore: true, noGlobalIgnore: true })
-    : null;
-
+  const policy = await createPathPolicy(repoPath, options);
   return {
     ignored(p: Path): boolean {
-      // The `ignore` package expects POSIX separators; path-scurry can surface
-      // native separators on Windows when called through glob.
-      const rel = p.relative().replace(/\\/g, '/');
-      if (!rel) return false;
-      // Nested .gitignore files below the root (#2675). .gitnexusignore
-      // comes first, then the deepest nested .gitignore, which outranks the
-      // root .gitignore as in git. The nested matcher preserves independent
-      // root exclusions; a nested negation never rescues a hardcoded default.
-      // With no nested opinion the original order below applies unchanged.
-      if (nestedIgnores) {
-        if (nexusIgnore) {
-          if (hasExplicitUnignore(nexusIgnore, rel) && !ig?.ignores(rel)) return false;
-          if (nexusIgnore.ignores(rel)) return true;
-        }
-        const nested = nestedIgnores(rel, false);
-        if (nested === true) return true;
-        if (nested === false) {
-          if (ig && hasExplicitUnignore(ig, rel) && !ig.ignores(rel)) return false;
-          return shouldIgnorePath(rel);
-        }
-      }
-      // User's .gitnexusignore negation takes precedence over hardcoded
-      // rules (#771). If any ancestor or the path itself was explicitly
-      // unignored AND no more-specific rule re-ignores this exact path,
-      // allow it through. The `!ig.ignores(rel)` guard matches
-      // .gitignore's last-match-wins semantics: `!__tests__/` followed
-      // by `__tests__/generated/` negates the parent but still blocks
-      // the re-ignored child.
-      if (ig && hasExplicitUnignore(ig, rel) && !ig.ignores(rel)) return false;
-      // Check .gitignore / .gitnexusignore patterns
-      if (ig && ig.ignores(rel)) return true;
-      // Fall back to hardcoded rules
-      return shouldIgnorePath(rel);
+      return policy.ignored(p.relative().replaceAll('\\', '/'), false);
     },
     childrenIgnored(p: Path): boolean {
-      // Note: dot-directories (.git, .vscode, etc.) are primarily excluded by
-      // glob's `dot: false` option in filesystem-walker.ts. The hardcoded
-      // list check below is defense-in-depth — do not remove `dot: false`
-      // assuming this covers it.
-      const rel = p.relative().replace(/\\/g, '/');
-      // Nested .gitignore files below the root (#2675), same precedence as in
-      // `ignored` above.
-      if (nestedIgnores && rel) {
-        if (nexusIgnore) {
-          if (hasExplicitUnignore(nexusIgnore, rel) && !ig?.ignores(rel + '/')) {
-            return false;
-          }
-          if (nexusIgnore.ignores(rel + '/')) return true;
-        }
-        const nested = nestedIgnores(rel, true);
-        if (nested === true) return true;
-        if (nested === false) {
-          if (ig && hasExplicitUnignore(ig, rel) && !ig.ignores(rel + '/')) return false;
-          return isHardcodedIgnoredDirectoryAtPath(repoPath, nodePath.join(repoPath, rel));
-        }
-      }
-      // User's .gitnexusignore negation takes precedence (#771) — if the
-      // user explicitly unignored this directory or any ancestor via a
-      // !pattern rule, allow descent even if the directory name is in
-      // DEFAULT_IGNORE_LIST. The `!ig.ignores(rel + '/')` guard keeps
-      // last-match-wins: `!__tests__/` + `__tests__/generated/` still
-      // blocks descent into `__tests__/generated/`.
-      if (ig && rel && hasExplicitUnignore(ig, rel) && !ig.ignores(rel + '/')) return false;
-      // Hardcoded and path-aware rules prune whole trees before glob walks them.
-      if (rel && isHardcodedIgnoredDirectoryAtPath(repoPath, nodePath.join(repoPath, rel))) {
-        return true;
-      }
-      // Check against .gitignore / .gitnexusignore patterns.
-      // Since childrenIgnored is only called for directories, always test with
-      // a trailing slash. This ensures directory-only negation patterns (e.g.
-      // `!iOS/`) are applied correctly — without the slash, `ig.ignores('iOS')`
-      // treats the path as a file and misses the negation.
-      // Bare-name patterns (e.g. `local`) still match `local/` per gitignore spec:
-      // the `ignore` package normalizes `dir` and `dir/` to match directories.
-      // See: https://github.com/kaelzhang/node-ignore#2-filenames-and-dirnames
-      if (ig && rel && ig.ignores(rel + '/')) return true;
-      return false;
+      return policy.ignored(p.relative().replaceAll('\\', '/'), true);
     },
   };
 };
