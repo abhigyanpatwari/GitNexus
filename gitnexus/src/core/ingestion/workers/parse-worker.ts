@@ -86,6 +86,7 @@ import {
   type SyntaxNode,
 } from '../utils/ast-helpers.js';
 import { climbAncestors } from '../utils/ancestor-climb.js';
+import { definitionEndPosition } from './definition-range.js';
 import { isPositionQualifiedLocalLabel } from '../utils/callable-labels.js';
 import type { MixedChainStep } from '../utils/call-analysis.js';
 import { buildTypeEnv } from '../type-env.js';
@@ -2919,10 +2920,7 @@ const processFileGroupFiles = (
         if (definitionProperties !== undefined) Object.assign(methodProps, definitionProperties);
       }
 
-      const endPosition = definitionNode
-        ? (provider.definitionEndPosition?.(definitionNode, nodeLabel) ??
-          definitionNode.endPosition)
-        : undefined;
+      const endPosition = definitionEndPosition(provider, definitionNode, nodeLabel);
       result.nodes.push({
         id: nodeId,
         label: nodeLabel,
