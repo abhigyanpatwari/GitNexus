@@ -378,6 +378,14 @@ describe('emitJsScopeCaptures — JSDoc @extends / @implements (#1646)', () => {
     expect(
       bindings.some(
         (m) =>
+          m['@type-binding.name']?.text === 'u' &&
+          m['@type-binding.type']?.text === 'User' &&
+          m['@type-binding.parameter'] !== undefined,
+      ),
+    ).toBe(true);
+    expect(
+      bindings.some(
+        (m) =>
           m['@type-binding.name']?.text === 'load' &&
           m['@type-binding.type']?.text === 'Repo' &&
           m['@type-binding.return'] !== undefined,
