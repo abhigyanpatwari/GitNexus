@@ -671,6 +671,12 @@ interface LanguageProviderConfig {
    *  cross the worker boundary and must therefore be structured-clone-safe.
    *  Shared ingestion code treats these properties as opaque. */
   readonly definitionPropertiesExtractor?: DefinitionPropertiesExtractor;
+  /** Extend the stored range when a definition capture anchors only the signature.
+   * The original capture still supplies its identity, start, and metadata. */
+  readonly definitionEndPosition?: (
+    definitionNode: SyntaxNode,
+    nodeLabel: NodeLabel,
+  ) => SyntaxNode['endPosition'] | undefined;
   /** Class/type extractor for deriving canonical qualified names for class-like symbols.
    *  Uses the same provider-driven strategy pattern as method/field extraction so
    *  namespace/package/module rules stay language-specific. */

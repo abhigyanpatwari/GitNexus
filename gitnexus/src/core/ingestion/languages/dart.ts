@@ -46,6 +46,7 @@ import {
   dartArityCompatibility,
 } from './dart/index.js';
 import { DART_BUILT_INS } from './dart/built-ins.js';
+import { findFunctionBody } from './dart/captures.js';
 import { collectDartCaptureSideChannel } from './dart/language-version.js';
 import { assertCloneable } from '../workers/clone-safety.js';
 
@@ -128,6 +129,15 @@ export const dartProvider = defineLanguage({
   callExtractor: createCallExtractor(dartCallConfig),
   fieldExtractor: createFieldExtractor(dartFieldConfig),
   methodExtractor: createMethodExtractor(dartMethodConfig),
+  definitionEndPosition: (node, label) => {
+    if (
+      (label === 'Function' && node.type === 'function_signature') ||
+      (label === 'Method' && node.type === 'method_signature')
+    ) {
+      return findFunctionBody(node)?.endPosition;
+    }
+    return undefined;
+  },
   variableExtractor: createVariableExtractor(dartVariableConfig),
   classExtractor: createClassExtractor(dartClassConfig),
   // ── Dartdoc (`///`) → description (issue #2270) ──

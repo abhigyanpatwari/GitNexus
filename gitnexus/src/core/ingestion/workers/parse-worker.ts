@@ -2919,6 +2919,10 @@ const processFileGroupFiles = (
         if (definitionProperties !== undefined) Object.assign(methodProps, definitionProperties);
       }
 
+      const endPosition = definitionNode
+        ? (provider.definitionEndPosition?.(definitionNode, nodeLabel) ??
+          definitionNode.endPosition)
+        : undefined;
       result.nodes.push({
         id: nodeId,
         label: nodeLabel,
@@ -2929,7 +2933,7 @@ const processFileGroupFiles = (
           ...(shouldObjectOwnerQualifyCallable(nodeLabel) || nodeLabel === 'Property'
             ? { startColumn }
             : {}),
-          endLine: definitionNode ? mapRow(definitionNode.endPosition.row) : startLine,
+          endLine: endPosition ? mapRow(endPosition.row) : startLine,
           language: language,
           isExported,
           ...(qualifiedTypeName !== undefined ? { qualifiedName: qualifiedTypeName } : {}),
