@@ -1,13 +1,18 @@
 import { afterEach, describe, expect, it } from 'vitest';
 import type { ParameterTypeClass, SymbolDefinition } from 'gitnexus-shared';
+import { classifyCppParameterType } from '../../../../src/core/ingestion/languages/cpp/arity-metadata.js';
 import {
   CPP_CONVERSION_ONLY_ARG_TYPE_PREFIXES,
   cppConversionRank,
 } from '../../../../src/core/ingestion/languages/cpp/conversion-rank.js';
 import {
   clearCppUserDefinedConversions,
+  hasCppUserDefinedConversion,
+  populateCppUserDefinedConversions,
   registerCppUserDefinedConversion,
 } from '../../../../src/core/ingestion/languages/cpp/user-defined-conversions.js';
+import { cppProvider } from '../../../../src/core/ingestion/languages/c-cpp.js';
+import { extractParsedFile } from '../../../../src/core/ingestion/scope-extractor-bridge.js';
 import { narrowOverloadCandidates } from '../../../../src/core/ingestion/scope-resolution/passes/overload-narrowing.js';
 
 const value = (base: string): ParameterTypeClass => ({
@@ -17,11 +22,32 @@ const value = (base: string): ParameterTypeClass => ({
   pointerDepth: 0,
 });
 
+const constValue = (base: string): ParameterTypeClass => ({
+  base,
+  cv: 'const',
+  indirection: 'value',
+  pointerDepth: 0,
+});
+
 const pointer = (base: string): ParameterTypeClass => ({
   base,
   cv: 'none',
   indirection: 'pointer',
   pointerDepth: 1,
+});
+
+const constPointer = (base: string): ParameterTypeClass => ({
+  base,
+  cv: 'const',
+  indirection: 'pointer',
+  pointerDepth: 1,
+});
+
+const lvalueRef = (base: string): ParameterTypeClass => ({
+  base,
+  cv: 'none',
+  indirection: 'lvalue-ref',
+  pointerDepth: 0,
 });
 
 const constRef = (base: string): ParameterTypeClass => ({
@@ -306,5 +332,159 @@ describe('narrowOverloadCandidates with C++ template partial ordering (#1635)', 
     );
 
     expect(result.map((d) => d.nodeId)).toEqual(['pick:T*-T', 'pick:T-T*']);
+  });
+});
+
+describe('cppConversionRank cv-qualifier ranking (#1893 A4)', () => {
+  it('scores cv-preserving matches ahead of added const and rejects cv loss', () => {
+    expect(cppConversionRank('int', 'int', lvalueRef('int'), lvalueRef('int'))).toBe(0);
+    expect(cppConversionRank('int', 'int', lvalueRef('int'), constRef('int'))).toBeLessThan(1);
+    expect(cppConversionRank('int', 'int', lvalueRef('int'), constRef('int'))).toBeGreaterThan(0);
+    // Top-level const on a pointer parameter/local (int* const p) is discarded on copy,
+    // while reference-to-const-pointer (int* const& p) preserves the const qualifier.
+    expect(classifyCppParameterType('int', '* const p', 'int* const p')).toEqual(pointer('int'));
+    expect(classifyCppParameterType('int', '* const& p', 'int* const& p')).toEqual(
+      constPointer('int'),
+    );
+    expect(
+      cppConversionRank(
+        'int',
+        'int',
+        classifyCppParameterType('int', '* const p', 'int* const p'),
+        pointer('int'),
+      ),
+    ).toBe(0);
+    expect(cppConversionRank('int', 'int', constValue('int'), lvalueRef('int'))).toBe(Infinity);
+    expect(cppConversionRank('int', 'int', constPointer('int'), pointer('int'))).toBe(Infinity);
+    expect(cppConversionRank('int', 'int', pointer('int'), constPointer('int'))).toBeGreaterThan(0);
+    expect(cppConversionRank('int', 'int', pointer('int'), constPointer('int'))).toBeLessThan(1);
+    // Copying a const value into a by-value parameter does not lose cv on the caller's object.
+    expect(cppConversionRank('int', 'int', constValue('int'), value('int'))).toBe(0);
+    // const T* cannot lose const when converting to void*, only const void*.
+    expect(cppConversionRank('int', 'void', constPointer('int'), pointer('void'))).toBe(Infinity);
+    expect(cppConversionRank('int', 'void', constPointer('int'), constPointer('void'))).toBe(2);
+    // Multi-level pointer cv additions (int** -> const int**) are invalid in C++ [conv.qual],
+    // while identical multi-level cv (const int** -> const int**) remains exact.
+    const dblPtr = classifyCppParameterType('int', '** p', 'int** p');
+    const dblConstPtr = classifyCppParameterType('int', '** p', 'const int** p');
+    expect(cppConversionRank('int', 'int', dblPtr, dblConstPtr)).toBe(Infinity);
+    expect(cppConversionRank('int', 'int', dblConstPtr, dblConstPtr)).toBe(0);
+    expect(cppConversionRank('int', 'void', dblPtr, constPointer('void'))).toBe(2.25);
+  });
+
+  it('selects int& vs const int& and T* vs const T* overloads accurately', () => {
+    const byRef = mkDef('f:ref', ['int'], [lvalueRef('int')]);
+    const byConstRef = mkDef('f:cref', ['int'], [constRef('int')]);
+    const byDouble = mkDef('f:double', ['double'], [value('double')]);
+
+    // Explicitly model an lvalue reference argument (non-const lvalue binds to int&).
+    expect(
+      narrowOverloadCandidates([byRef, byConstRef], 1, ['int'], {
+        argumentTypeClasses: [lvalueRef('int')],
+        conversionRankFn: cppConversionRank,
+      }).map((d) => d.nodeId),
+    ).toEqual(['f:ref']);
+
+    expect(
+      narrowOverloadCandidates([byRef, byConstRef], 1, ['int'], {
+        argumentTypeClasses: [constValue('int')],
+        conversionRankFn: cppConversionRank,
+      }).map((d) => d.nodeId),
+    ).toEqual(['f:cref']);
+
+    // Added const qualification still beats standard conversion (double).
+    expect(
+      narrowOverloadCandidates([byConstRef, byDouble], 1, ['int'], {
+        argumentTypeClasses: [lvalueRef('int')],
+        conversionRankFn: cppConversionRank,
+      }).map((d) => d.nodeId),
+    ).toEqual(['f:cref']);
+
+    // cv loss (const int -> int&) is skipped in favour of arithmetic conversion (double).
+    expect(
+      narrowOverloadCandidates([byRef, byDouble], 1, ['int'], {
+        argumentTypeClasses: [constValue('int')],
+        conversionRankFn: cppConversionRank,
+      }).map((d) => d.nodeId),
+    ).toEqual(['f:double']);
+
+    const byPtr = mkDef('p:ptr', ['int'], [pointer('int')]);
+    const byConstPtr = mkDef('p:cptr', ['int'], [constPointer('int')]);
+    const topConstPtr = classifyCppParameterType('int', '* const p', 'int* const p');
+    expect(
+      narrowOverloadCandidates([byPtr, byConstPtr], 1, ['int'], {
+        argumentTypeClasses: [pointer('int')],
+        conversionRankFn: cppConversionRank,
+      }).map((d) => d.nodeId),
+    ).toEqual(['p:ptr']);
+    expect(
+      narrowOverloadCandidates([byPtr, byConstPtr], 1, ['int'], {
+        argumentTypeClasses: [topConstPtr],
+        conversionRankFn: cppConversionRank,
+      }).map((d) => d.nodeId),
+    ).toEqual(['p:ptr']);
+    expect(
+      narrowOverloadCandidates([byPtr, byConstPtr], 1, ['int'], {
+        argumentTypeClasses: [constPointer('int')],
+        conversionRankFn: cppConversionRank,
+      }).map((d) => d.nodeId),
+    ).toEqual(['p:cptr']);
+  });
+});
+
+describe('conversion operator UDC registration (#1893 A3)', () => {
+  it('registers implicit operator T() conversions and skips explicit or deleted ones', () => {
+    const parsed = extractParsedFile(
+      cppProvider,
+      `
+        struct Celsius {
+          operator double() const { return 1.0; }
+          operator const char*() const { return "c"; }
+          operator int*() const { return nullptr; }
+        };
+        struct ExplicitCelsius {
+          explicit operator double() const { return 2.0; }
+        };
+        struct DeletedCelsius {
+          operator int() const = delete;
+        };
+      `,
+      'conv.cpp',
+    );
+    if (parsed === undefined) throw new Error('expected parsed file');
+    populateCppUserDefinedConversions(parsed);
+
+    expect(hasCppUserDefinedConversion('Celsius', 'double', value('double'))).toBe(true);
+    expect(
+      hasCppUserDefinedConversion('Celsius', 'double', {
+        base: 'double',
+        cv: 'const',
+        indirection: 'lvalue-ref',
+        pointerDepth: 0,
+      }),
+    ).toBe(true);
+    expect(
+      hasCppUserDefinedConversion('Celsius', 'double', {
+        base: 'double',
+        cv: 'none',
+        indirection: 'lvalue-ref',
+        pointerDepth: 0,
+      }),
+    ).toBe(false);
+    expect(cppConversionRank('Celsius', 'double', value('Celsius'), value('double'))).toBe(4);
+    expect(hasCppUserDefinedConversion('Celsius', 'char', constPointer('char'))).toBe(true);
+    expect(hasCppUserDefinedConversion('Celsius', 'char', pointer('char'))).toBe(false);
+    expect(hasCppUserDefinedConversion('Celsius', 'char', value('char'))).toBe(false);
+    expect(hasCppUserDefinedConversion('Celsius', 'int', pointer('int'))).toBe(true);
+    expect(
+      hasCppUserDefinedConversion('Celsius', 'int', {
+        base: 'int',
+        cv: 'none',
+        indirection: 'pointer',
+        pointerDepth: 2,
+      }),
+    ).toBe(false);
+    expect(hasCppUserDefinedConversion('ExplicitCelsius', 'double', value('double'))).toBe(false);
+    expect(hasCppUserDefinedConversion('DeletedCelsius', 'int', value('int'))).toBe(false);
   });
 });

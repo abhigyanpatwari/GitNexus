@@ -666,3 +666,165 @@ describe('written operator positions', () => {
     }
   });
 });
+
+describe('C++ conversion operators and temporary arg types (#1893 A3)', () => {
+  it('captures inline, prototype, out-of-line, explicit, and deleted conversion operators', () => {
+    const matches = emitCppScopeCaptures(
+      `
+        struct Celsius {
+          operator double() const { return 1.0; }
+          operator int() const;
+          explicit operator bool() const;
+          operator long() const = delete;
+        };
+        Celsius::operator int() const { return 1; }
+      `,
+      'ops.cpp',
+    );
+
+    const methods = matches
+      .filter((m) => m['@declaration.method'] !== undefined)
+      .map((m) => ({
+        name: m['@declaration.name']?.text,
+        qualifiedName: m['@declaration.qualified_name']?.text,
+        returnType: m['@declaration.return-type']?.text,
+        explicit: m['@declaration.is-explicit']?.text,
+        deleted: m['@declaration.is-deleted']?.text,
+        paramCount: m['@declaration.parameter-count']?.text,
+      }));
+
+    expect(methods).toContainEqual({
+      name: 'operator double() const',
+      qualifiedName: undefined,
+      returnType: 'double',
+      explicit: undefined,
+      deleted: undefined,
+      paramCount: '0',
+    });
+    expect(methods).toContainEqual({
+      name: 'operator int() const',
+      qualifiedName: undefined,
+      returnType: 'int',
+      explicit: undefined,
+      deleted: undefined,
+      paramCount: '0',
+    });
+    expect(methods).toContainEqual({
+      name: 'operator bool() const',
+      qualifiedName: undefined,
+      returnType: 'bool',
+      explicit: 'true',
+      deleted: undefined,
+      paramCount: '0',
+    });
+    expect(methods).toContainEqual({
+      name: 'operator long() const',
+      qualifiedName: undefined,
+      returnType: 'long',
+      explicit: undefined,
+      deleted: 'true',
+      paramCount: '0',
+    });
+    expect(methods).toContainEqual({
+      name: 'operator int() const',
+      qualifiedName: 'Celsius.operator int() const',
+      returnType: 'int',
+      explicit: undefined,
+      deleted: undefined,
+      paramCount: '0',
+    });
+  });
+
+  it('captures deeply nested out-of-line conversion operators and qualified temporaries', () => {
+    const matches = emitCppScopeCaptures(
+      `
+        namespace a { namespace b { struct Widget { operator double() const; }; } }
+        a::b::Widget::operator double() const { return 1.0; }
+        void log(double);
+        void test() {
+          log(a::b::Widget{});
+          log(a::b::Widget());
+        }
+      `,
+      'temps.cpp',
+    );
+    const qualifiedOutOfLine = matches.find(
+      (m) =>
+        m['@declaration.method'] !== undefined &&
+        m['@declaration.qualified_name']?.text === 'a.b.Widget.operator double() const',
+    );
+    expect(qualifiedOutOfLine).toBeDefined();
+
+    const argTypes = matches
+      .filter(
+        (m) =>
+          m['@reference.call.free'] !== undefined &&
+          m['@reference.name']?.text === 'log' &&
+          m['@reference.parameter-types'] !== undefined,
+      )
+      .map((m) => JSON.parse(m['@reference.parameter-types']?.text ?? '[]'));
+
+    expect(argTypes).toEqual([['a::b::Widget'], ['a::b::Widget']]);
+  });
+
+  it('infers constructed class temporary argument types for braced and paren temporaries', () => {
+    const matches = emitCppScopeCaptures(
+      `
+        struct Celsius {};
+        union TempUnion {};
+        struct Widget {};
+        namespace factory { int Widget(); }
+        void log(double);
+        void test() {
+          log(Celsius{});
+          log(Celsius());
+          log(TempUnion());
+          log(factory::Widget());
+        }
+      `,
+      'temps.cpp',
+    );
+    const argTypes = matches
+      .filter(
+        (m) =>
+          m['@reference.call.free'] !== undefined &&
+          m['@reference.name']?.text === 'log' &&
+          m['@reference.parameter-types'] !== undefined,
+      )
+      .map((m) => JSON.parse(m['@reference.parameter-types']?.text ?? '[]'));
+
+    expect(argTypes).toEqual([['Celsius'], ['Celsius'], ['TempUnion'], ['']]);
+  });
+
+  it('does not type a call to a function as a class temporary when a function hides the class', () => {
+    const matches = emitCppScopeCaptures(
+      `
+        namespace other { struct Widget {}; }
+        int Widget();
+        struct Gadget { Gadget(); };
+        namespace factory { int Sprocket(); }
+        struct Sprocket {};
+        void log(int);
+        void test() {
+          log(Widget());
+          log(Gadget());
+          log(Sprocket());
+        }
+      `,
+      'hidden.cpp',
+    );
+    const argTypes = matches
+      .filter(
+        (m) =>
+          m['@reference.call.free'] !== undefined &&
+          m['@reference.name']?.text === 'log' &&
+          m['@reference.parameter-types'] !== undefined,
+      )
+      .map((m) => JSON.parse(m['@reference.parameter-types']?.text ?? '[]'));
+
+    // `Widget()` calls the global function (the class is in another namespace);
+    // a constructor does not hide its class; a function in another namespace
+    // does not hide a class the call site can see.
+    expect(argTypes).toEqual([[''], ['Gadget'], ['Sprocket']]);
+  });
+});

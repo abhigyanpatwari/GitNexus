@@ -178,6 +178,7 @@ export function constTagForId(
 export function parameterShapeIdTag(
   parameterTypes?: readonly string[],
   parameterTypeClasses?: readonly ParameterTypeClass[],
+  includeConcreteShapes = false,
 ): string {
   if (
     parameterTypes === undefined ||
@@ -205,7 +206,7 @@ export function parameterShapeIdTag(
       `${type}:${typeClass.cv}:${typeClass.indirection}:${typeClass.pointerDepth.toString()}`,
     );
   }
-  if (!hasTemplatePlaceholder || !hasDisambiguatingShape) return '';
+  if (!hasDisambiguatingShape || (!hasTemplatePlaceholder && !includeConcreteShapes)) return '';
   return `~shape:${parts.join('|')}`;
 }
 

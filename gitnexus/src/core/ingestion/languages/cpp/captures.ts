@@ -1,6 +1,5 @@
 import {
-  findCppFunctionDeclarator,
-  findCppQualifiedDeclarator,
+  findCppOutOfLineQualifiedDeclarator,
   resolveCppDetachedOwnerName,
   unwrapCppQualifiedNameNode,
 } from './detached-member-owner.js';
@@ -21,6 +20,8 @@ import {
   classifyCppParameterType,
   computeCppDeclarationArity,
   computeCppCallArity,
+  extractCppOperatorCastTargetType,
+  findCppOperatorCast,
   normalizeCppParamType,
 } from './arity-metadata.js';
 import { markCppAnonymousNamespaceRange, markFileLocal } from './file-local-linkage.js';
@@ -302,8 +303,7 @@ export function emitCppScopeCaptures(
       // name at any depth and keep the entire definition as the owning scope.
       const owner = resolveCppDetachedOwnerName(candidate);
       if (!owner) continue;
-      const funcDeclarator = findCppFunctionDeclarator(candidate);
-      const qualified = funcDeclarator ? findCppQualifiedDeclarator(funcDeclarator) : null;
+      const qualified = findCppOutOfLineQualifiedDeclarator(candidate);
       if (!qualified) continue;
       const name = unwrapCppQualifiedNameNode(qualified);
       if (!name) continue;
@@ -976,6 +976,8 @@ function cppFindDescendantOfType(root: SyntaxNode, type: string): SyntaxNode | n
 }
 
 function extractCppDeclarationReturnType(fnNode: SyntaxNode): string | undefined {
+  const opCast = findCppOperatorCast(fnNode);
+  if (opCast !== null) return extractCppOperatorCastTargetType(opCast);
   const typeNode = fnNode.childForFieldName('type');
   if (typeNode === null) return undefined;
   const funcDeclarator = findFunctionDeclarator(fnNode);
@@ -1397,9 +1399,8 @@ function getTypeIdentifierName(node: SyntaxNode): string {
  * Infer argument types from a call_expression or new_expression node.
  * Used for overload disambiguation by parameter types.
  *
- * Only literal types are inferred — identifiers and complex expressions
- * return empty string (unknown) so narrowOverloadCandidates treats them
- * as any-match.
+ * Infers literals, in-scope declared identifiers, and constructed class
+ * temporaries; other complex expressions return empty string (unknown).
  */
 function inferCppCallArgTypes(node: SyntaxNode): string[] | undefined {
   const argList = node.childForFieldName('arguments');
@@ -1410,15 +1411,7 @@ function inferCppCallArgTypes(node: SyntaxNode): string[] | undefined {
     const child = argList.child(i);
     if (child === null) continue;
     if (child.type === ',' || child.type === '(' || child.type === ')') continue;
-    const litType = inferCppLiteralType(child);
-    if (litType !== '') {
-      types.push(litType);
-    } else if (child.type === 'identifier') {
-      // Variable reference — look up declared type in enclosing scope
-      types.push(lookupDeclaredTypeForIdentifier(child));
-    } else {
-      types.push('');
-    }
+    types.push(inferCppExpressionType(child));
   }
   return types.length > 0 ? types : undefined;
 }
@@ -1432,14 +1425,7 @@ function inferCppCallArgTypeClasses(node: SyntaxNode): ParameterTypeClass[] | un
     const child = argList.child(i);
     if (child === null) continue;
     if (child.type === ',' || child.type === '(' || child.type === ')') continue;
-    const litType = inferCppLiteralType(child);
-    if (litType !== '') {
-      classes.push(valueTypeClass(litType));
-    } else if (child.type === 'identifier') {
-      classes.push(lookupDeclaredTypeClassForIdentifier(child));
-    } else {
-      classes.push(unknownTypeClass('unknown'));
-    }
+    classes.push(inferCppExpressionTypeClass(child));
   }
   return classes.length > 0 ? classes : undefined;
 }
@@ -1493,17 +1479,41 @@ function isBuiltinOperatorType(node: SyntaxNode): boolean {
   );
 }
 
+function inferCppCallTemporaryType(node: SyntaxNode): string {
+  const callee = node.childForFieldName('function');
+  if (callee === null) return '';
+  const candidate = normalizeCppParamType(callee.text);
+  if (candidate === '') return '';
+  if (callee.type === 'qualified_identifier') {
+    return isKnownQualifiedClassName(node, candidate) ? candidate : '';
+  }
+  return isKnownClassName(node, candidate) ? candidate : '';
+}
+
+function inferCppTemporaryConstructedType(node: SyntaxNode): string {
+  if (node.type === 'compound_literal_expression') {
+    const typeNode = node.childForFieldName('type');
+    return typeNode === null ? '' : normalizeCppParamType(typeNode.text);
+  }
+  if (node.type === 'call_expression') {
+    return inferCppCallTemporaryType(node);
+  }
+  return '';
+}
+
 function inferCppExpressionType(node: SyntaxNode): string {
   const litType = inferCppLiteralType(node);
   if (litType !== '') return litType;
   if (node.type === 'identifier') return lookupDeclaredTypeForIdentifier(node);
-  return '';
+  return inferCppTemporaryConstructedType(node);
 }
 
 function inferCppExpressionTypeClass(node: SyntaxNode): ParameterTypeClass {
   const litType = inferCppLiteralType(node);
   if (litType !== '') return valueTypeClass(litType);
   if (node.type === 'identifier') return lookupDeclaredTypeClassForIdentifier(node);
+  const tempType = inferCppTemporaryConstructedType(node);
+  if (tempType !== '') return valueTypeClass(tempType);
   return unknownTypeClass('unknown');
 }
 
@@ -1592,18 +1602,32 @@ function inferCppBracedInitType(node: SyntaxNode): string {
  */
 interface CppFileLookupIndex {
   enumNames: Set<string> | null;
+  classNames: Set<string> | null;
+  qualifiedClassNames: Set<string> | null;
+  /** Free/member function name -> scopes (`ns::Cls`, `''` for global) that declare it. */
+  functionScopes: Map<string, Set<string>> | null;
   scopeDecls: Map<number, Map<string, SyntaxNode>>;
   fnParams: Map<number, Map<string, SyntaxNode> | null>;
 }
 
 let fileLookupIndex: CppFileLookupIndex = {
   enumNames: null,
+  classNames: null,
+  qualifiedClassNames: null,
+  functionScopes: null,
   scopeDecls: new Map(),
   fnParams: new Map(),
 };
 
 function resetCppFileLookupIndex(): void {
-  fileLookupIndex = { enumNames: null, scopeDecls: new Map(), fnParams: new Map() };
+  fileLookupIndex = {
+    enumNames: null,
+    classNames: null,
+    qualifiedClassNames: null,
+    functionScopes: null,
+    scopeDecls: new Map(),
+    fnParams: new Map(),
+  };
 }
 
 /**
@@ -1798,30 +1822,149 @@ function normalizeCppTypeText(text: string): string {
   return t;
 }
 
+function enclosingCppTypeScopeParts(node: SyntaxNode): string[] {
+  const parts: string[] = [];
+  let cur: SyntaxNode | null = node.parent ?? null;
+  while (cur !== null) {
+    if (
+      cur.type === 'namespace_definition' ||
+      cur.type === 'class_specifier' ||
+      cur.type === 'struct_specifier' ||
+      cur.type === 'union_specifier'
+    ) {
+      const nameNode = cur.childForFieldName('name');
+      if (nameNode !== null && nameNode.text !== '') {
+        parts.unshift(normalizeCppParamType(nameNode.text));
+      }
+    }
+    cur = cur.parent;
+  }
+  return parts;
+}
+
+/**
+ * Record the scope a plain-identifier function is declared in. A function hides a
+ * class of the same name in that scope, so `Widget()` there calls the function.
+ * Constructors (`Widget()` inside `struct Widget`) declare no such function.
+ */
+function recordFunctionScope(
+  declarator: SyntaxNode,
+  functionScopes: Map<string, Set<string>>,
+): void {
+  const nameNode = declarator.childForFieldName('declarator');
+  if (nameNode?.type !== 'identifier') return;
+  const scopeParts = enclosingCppTypeScopeParts(declarator);
+  if (scopeParts[scopeParts.length - 1] === nameNode.text) return;
+  const scopes = functionScopes.get(nameNode.text) ?? new Set<string>();
+  scopes.add(scopeParts.join('::'));
+  functionScopes.set(nameNode.text, scopes);
+}
+
+function collectNodeTypeNames(
+  cur: SyntaxNode,
+  enumNames: Set<string>,
+  classNames: Set<string>,
+  qualifiedClassNames: Set<string>,
+  functionScopes: Map<string, Set<string>>,
+): void {
+  if (cur.type === 'function_declarator') {
+    recordFunctionScope(cur, functionScopes);
+    return;
+  }
+  const nameNode = cur.childForFieldName('name');
+  if (nameNode === null) return;
+  if (cur.type === 'enum_specifier') {
+    enumNames.add(nameNode.text);
+  } else if (
+    cur.type === 'class_specifier' ||
+    cur.type === 'struct_specifier' ||
+    cur.type === 'union_specifier'
+  ) {
+    const simpleName = normalizeCppParamType(nameNode.text);
+    classNames.add(simpleName);
+    const scopeParts = enclosingCppTypeScopeParts(cur);
+    qualifiedClassNames.add([...scopeParts, simpleName].join('::'));
+  }
+}
+
+function ensureTypeNamesIndexed(node: SyntaxNode): {
+  enumNames: Set<string>;
+  classNames: Set<string>;
+  qualifiedClassNames: Set<string>;
+  functionScopes: Map<string, Set<string>>;
+} {
+  if (
+    fileLookupIndex.enumNames !== null &&
+    fileLookupIndex.classNames !== null &&
+    fileLookupIndex.qualifiedClassNames !== null &&
+    fileLookupIndex.functionScopes !== null
+  ) {
+    return {
+      enumNames: fileLookupIndex.enumNames,
+      classNames: fileLookupIndex.classNames,
+      qualifiedClassNames: fileLookupIndex.qualifiedClassNames,
+      functionScopes: fileLookupIndex.functionScopes,
+    };
+  }
+  let root: SyntaxNode = node;
+  while (root.parent !== null) root = root.parent;
+  const enumNames = new Set<string>();
+  const classNames = new Set<string>();
+  const qualifiedClassNames = new Set<string>();
+  const functionScopes = new Map<string, Set<string>>();
+  const stack: SyntaxNode[] = [root];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (cur === undefined) continue;
+    collectNodeTypeNames(cur, enumNames, classNames, qualifiedClassNames, functionScopes);
+    for (let i = 0; i < cur.childCount; i++) {
+      const child = cur.child(i);
+      if (child !== null) stack.push(child);
+    }
+  }
+  fileLookupIndex.enumNames = enumNames;
+  fileLookupIndex.classNames = classNames;
+  fileLookupIndex.qualifiedClassNames = qualifiedClassNames;
+  fileLookupIndex.functionScopes = functionScopes;
+  return { enumNames, classNames, qualifiedClassNames, functionScopes };
+}
+
 function isKnownEnumName(node: SyntaxNode, typeName: string): boolean {
   if (typeName === '' || typeName === 'unknown') return false;
   // One full-tree DFS per FILE (lazy), not per identifier argument — the
   // per-identifier walk here was the dominant cost of #2432 (87s of a 151s
   // extraction on a file that parses in 46ms).
-  if (fileLookupIndex.enumNames === null) {
-    let root: SyntaxNode = node;
-    while (root.parent !== null) root = root.parent;
-    const names = new Set<string>();
-    const stack: SyntaxNode[] = [root];
-    while (stack.length > 0) {
-      const cur = stack.pop()!;
-      if (cur.type === 'enum_specifier') {
-        const name = cur.childForFieldName('name');
-        if (name !== null) names.add(name.text);
-      }
-      for (let i = 0; i < cur.childCount; i++) {
-        const child = cur.child(i);
-        if (child !== null) stack.push(child);
-      }
-    }
-    fileLookupIndex.enumNames = names;
+  return ensureTypeNamesIndexed(node).enumNames.has(typeName);
+}
+
+function isKnownClassName(node: SyntaxNode, typeName: string): boolean {
+  if (typeName === '' || typeName === 'unknown') return false;
+  const { classNames, functionScopes } = ensureTypeNamesIndexed(node);
+  if (!classNames.has(typeName)) return false;
+  // A same-named function visible from the call site hides the class: `Widget()`
+  // calls the function, so it is not a temporary of the class.
+  const hidingScopes = functionScopes.get(typeName);
+  if (hidingScopes === undefined) return true;
+  const scopeParts = enclosingCppTypeScopeParts(node);
+  for (let depth = scopeParts.length; depth >= 0; depth--) {
+    if (hidingScopes.has(scopeParts.slice(0, depth).join('::'))) return false;
   }
-  return fileLookupIndex.enumNames.has(typeName);
+  return true;
+}
+
+function isKnownQualifiedClassName(node: SyntaxNode, qualifiedName: string): boolean {
+  const { qualifiedClassNames } = ensureTypeNamesIndexed(node);
+  const trimmed = qualifiedName.replace(/^::/, '');
+  if (trimmed === '') return false;
+  if (qualifiedName.startsWith('::')) return qualifiedClassNames.has(trimmed);
+
+  const scopeParts = enclosingCppTypeScopeParts(node);
+  for (let depth = scopeParts.length; depth >= 0; depth--) {
+    const prefix = scopeParts.slice(0, depth).join('::');
+    const fullName = prefix === '' ? trimmed : `${prefix}::${trimmed}`;
+    if (qualifiedClassNames.has(fullName)) return true;
+  }
+  return false;
 }
 
 /**
@@ -2312,7 +2455,9 @@ function hasExplicitSpecifier(node: SyntaxNode): boolean {
 function hasDeletedMethodClause(node: SyntaxNode, callableName: string | undefined): boolean {
   for (let i = 0; i < node.namedChildCount; i++) {
     const child = node.namedChild(i);
-    if (child?.type === 'delete_method_clause') return true;
+    if (child?.type === 'delete_method_clause' || child?.type === 'delete_expression') {
+      return true;
+    }
     // tree-sitter-cpp 0.23 parses a deleted free-function declaration as
     // `declaration > init_declarator > delete_expression`, while class
     // members use the dedicated `delete_method_clause`.

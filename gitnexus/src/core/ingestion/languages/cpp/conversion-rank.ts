@@ -7,21 +7,26 @@
  * graph IDs, so pointer/nullptr rules must consult `ParameterTypeClass`.
  *
  * Post-normalization ranking:
- *   - rank 0: exact (same normalized type)
+ *   - rank 0: exact (same normalized type, matching shape & qualifiers)
+ *   - rank (0, 1): qualification adjustment (+0.25 per added const/volatile)
  *   - rank 1: integral promotion (char -> int, bool -> int)
- *   - rank 2: standard conversion (arithmetic, nullptr -> T*, T* -> bool,
+ *   - rank 2 (+cv): standard conversion (arithmetic, nullptr -> T*, T* -> bool,
  *             T* -> void*)
  *   - rank 3: nullptr -> bool (kept worse than nullptr -> T*)
  *   - rank 4: user-defined conversion (one-step, conservative)
  *   - rank 5: ellipsis conversion (worst viable)
- *   - Infinity: mismatch (string -> int, user types, unsupported shapes)
+ *   - Infinity: mismatch (cv loss, string -> int, user types, unsupported shapes)
  *
  * This function is intentionally C++-specific. Other languages may define
  * their own `ConversionRankFn` in the future.
  */
 
 import type { ParameterTypeClass } from 'gitnexus-shared';
-import { normalizeCppParamType } from './arity-metadata.js';
+import {
+  cvConversionCost,
+  isCppPointerTypeClass,
+  normalizeCppParamType,
+} from './arity-metadata.js';
 import { hasCppUserDefinedConversion } from './user-defined-conversions.js';
 
 /** Set of normalized arithmetic types that support implicit conversion. */
@@ -59,10 +64,9 @@ interface BracedInitArgType {
 /**
  * Return the conversion rank from `argType` to `paramType`.
  *
- * @returns 0 for exact match, 1 for integral promotion, 2 for standard
- *          conversion, 3 for nullptr -> bool, 4 for user-defined conversion,
- *          5 for ellipsis, Infinity
- *          for mismatch.
+ * @returns 0 for exact match, (0, 1) for added cv-qualification, 1 for
+ *          integral promotion, 2 (+cv) for standard conversion, 3 for nullptr -> bool,
+ *          4 for user-defined conversion, 5 for ellipsis, Infinity for mismatch.
  */
 export function cppConversionRank(
   argType: string,
@@ -85,16 +89,24 @@ export function cppConversionRank(
     return bracedInitConversionRank(paramType, bracedInitType, paramTypeClass);
   }
   if (argType === paramType) {
-    return exactShapeCompatible(argTypeClass, paramTypeClass) ? 0 : Infinity;
+    if (!exactShapeCompatible(argTypeClass, paramTypeClass)) return Infinity;
+    return cvConversionCost(argTypeClass, paramTypeClass);
   }
   if (paramType === '...') return 5;
   if (INTEGRAL_PROMOTION.get(argType) === paramType) return 1;
   if (ARITHMETIC.has(argType) && ARITHMETIC.has(paramType)) return 2;
-  if (argType === 'null' && isPointer(paramTypeClass)) return 2;
+  if (argType === 'null' && isCppPointerTypeClass(paramTypeClass)) return 2;
   if (argType === 'null' && paramType === 'bool') return 3;
-  if (isPointer(argTypeClass) && paramType === 'bool') return 2;
-  if (isPointer(argTypeClass) && isPointer(paramTypeClass) && paramType === 'void') return 2;
-  if (hasCppUserDefinedConversion(argType, paramType)) return 4;
+  if (isCppPointerTypeClass(argTypeClass) && paramType === 'bool') return 2;
+  if (
+    isCppPointerTypeClass(argTypeClass) &&
+    isCppPointerTypeClass(paramTypeClass) &&
+    paramType === 'void'
+  ) {
+    const cvCost = cvConversionCost(argTypeClass, paramTypeClass);
+    return Number.isFinite(cvCost) ? 2 + cvCost : Infinity;
+  }
+  if (hasCppUserDefinedConversion(argType, paramType, paramTypeClass)) return 4;
   return Infinity;
 }
 
@@ -171,10 +183,6 @@ function bracedInitTargetBase(paramType: string): string {
   return normalizeCppParamType(paramType);
 }
 
-function isPointer(typeClass: ParameterTypeClass | undefined): boolean {
-  return typeClass?.indirection === 'pointer' && typeClass.pointerDepth > 0;
-}
-
 function exactShapeCompatible(
   argTypeClass: ParameterTypeClass | undefined,
   paramTypeClass: ParameterTypeClass | undefined,
@@ -183,5 +191,5 @@ function exactShapeCompatible(
   if (argTypeClass.indirection === 'unknown' || paramTypeClass.indirection === 'unknown') {
     return true;
   }
-  return isPointer(argTypeClass) === isPointer(paramTypeClass);
+  return isCppPointerTypeClass(argTypeClass) === isCppPointerTypeClass(paramTypeClass);
 }

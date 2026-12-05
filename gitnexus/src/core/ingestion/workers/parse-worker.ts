@@ -2695,6 +2695,7 @@ const processFileGroupFiles = (
           ? parameterShapeIdTag(
               methodProps.parameterTypes as string[] | undefined,
               methodProps.parameterTypeClasses as ParameterTypeClass[] | undefined,
+              freeFunctionOverloads || arityTag.includes('~'),
             )
           : '';
       const classTemplateArguments =

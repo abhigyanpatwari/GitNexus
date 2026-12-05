@@ -17,7 +17,17 @@ export interface CppArityInfo {
  */
 export function computeCppDeclarationArity(node: SyntaxNode): CppArityInfo {
   const funcDecl = findFuncDeclarator(node);
-  if (funcDecl === null) return {};
+  if (funcDecl === null) {
+    if (findCppOperatorCast(node) !== null) {
+      return {
+        parameterCount: 0,
+        requiredParameterCount: 0,
+        parameterTypes: [],
+        parameterTypeClasses: [],
+      };
+    }
+    return {};
+  }
 
   const paramList = funcDecl.childForFieldName('parameters');
   if (paramList === null) return {};
@@ -167,39 +177,43 @@ export function normalizeCppParamType(raw: string): string {
   return STD_MAP[t] ?? t;
 }
 
+function classifyParameterCv(source: string, pointerDepth: number): ParameterTypeClass['cv'] {
+  const lastStar = pointerDepth > 0 ? source.lastIndexOf('*') : -1;
+  // For pointer parameters passed by value (`int* const p` vs `const int* p`),
+  // C++ discards top-level pointer cv-qualifiers; when a reference follows `*`
+  // (`int* const& p`), the cv-qualifier binds the referenced pointer and stays.
+  const hasRefAfterLastStar =
+    lastStar >= 0 && /&/.test(source.slice(lastStar + 1).split('=', 1)[0] ?? '');
+  const cvSource = lastStar >= 0 && !hasRefAfterLastStar ? source.slice(0, lastStar) : source;
+  const hasConst = /\bconst\b/.test(cvSource);
+  const hasVolatile = /\bvolatile\b/.test(cvSource);
+  if (hasConst && hasVolatile) return 'const volatile';
+  if (hasConst) return 'const';
+  return hasVolatile ? 'volatile' : 'none';
+}
+
+function classifyParameterIndirection(
+  source: string,
+  pointerDepth: number,
+): ParameterTypeClass['indirection'] {
+  if (pointerDepth > 0) return 'pointer';
+  if (/&&/.test(source)) return 'rvalue-ref';
+  return /&/.test(source) ? 'lvalue-ref' : 'value';
+}
+
 export function classifyCppParameterType(
   rawType: string,
   declaratorText?: string,
   fullParameterText?: string,
 ): ParameterTypeClass {
-  const source = fullParameterText ?? `${rawType} ${declaratorText ?? ''}`.trim();
   if (rawType === 'unknown') return unknownTypeClass('unknown');
-
-  const hasConst = /\bconst\b/.test(source);
-  const hasVolatile = /\bvolatile\b/.test(source);
-  const cv: ParameterTypeClass['cv'] =
-    hasConst && hasVolatile
-      ? 'const volatile'
-      : hasConst
-        ? 'const'
-        : hasVolatile
-          ? 'volatile'
-          : 'none';
-
+  const source = fullParameterText ?? `${rawType} ${declaratorText ?? ''}`.trim();
   const pointerDepth = (source.match(/\*/g) ?? []).length;
-  const indirection: ParameterTypeClass['indirection'] =
-    pointerDepth > 0
-      ? 'pointer'
-      : /&&/.test(source)
-        ? 'rvalue-ref'
-        : /&/.test(source)
-          ? 'lvalue-ref'
-          : 'value';
 
   return {
     base: normalizeCppParamType(rawType),
-    cv,
-    indirection,
+    cv: classifyParameterCv(source, pointerDepth),
+    indirection: classifyParameterIndirection(source, pointerDepth),
     pointerDepth,
     ...templateArgumentsFor(`${source} ${rawType} ${declaratorText ?? ''}`),
   };
@@ -277,4 +291,103 @@ function findFuncDeclarator(node: SyntaxNode): SyntaxNode | null {
   }
   if (decl.type === 'function_declarator') return decl;
   return null;
+}
+
+const CV_CONST_BIT = 1;
+const CV_VOLATILE_BIT = 2;
+
+export function isCppPointerTypeClass(typeClass: ParameterTypeClass | undefined): boolean {
+  return typeClass?.indirection === 'pointer' && typeClass.pointerDepth > 0;
+}
+
+function cvQualifierMask(cv: ParameterTypeClass['cv']): number | undefined {
+  switch (cv) {
+    case 'none':
+      return 0;
+    case 'const':
+      return CV_CONST_BIT;
+    case 'volatile':
+      return CV_VOLATILE_BIT;
+    case 'const volatile':
+      return CV_CONST_BIT | CV_VOLATILE_BIT;
+    case 'unknown':
+      return undefined;
+  }
+}
+
+/**
+ * Qualification-adjustment cost when binding `argTypeClass` to an indirect
+ * parameter (`pointer` / `lvalue-ref` / `rvalue-ref`):
+ *   - 0 when cv-qualifiers match or either side is unknown / by-value
+ *   - 0.25 per added cv-qualifier (`int` -> `const int&` = 0.25, strictly `< 1`)
+ *   - Infinity when any cv-qualifier is discarded (`const` -> non-const)
+ */
+export function cvConversionCost(
+  argTypeClass: ParameterTypeClass | undefined,
+  paramTypeClass: ParameterTypeClass | undefined,
+): number {
+  if (argTypeClass === undefined || paramTypeClass === undefined) return 0;
+  if (paramTypeClass.indirection === 'value' || paramTypeClass.indirection === 'unknown') {
+    return 0;
+  }
+  const argMask = cvQualifierMask(argTypeClass.cv);
+  const paramMask = cvQualifierMask(paramTypeClass.cv);
+  if (argMask === undefined || paramMask === undefined) return 0;
+  if ((argMask & ~paramMask) !== 0) return Infinity;
+  const added = paramMask & ~argMask;
+  if (added === 0) return 0;
+  // Adding cv at multi-level pointer depth (e.g. `int**` -> `const int**`)
+  // is invalid in C++ [conv.qual] unless intermediate pointer levels are const.
+  if (
+    paramTypeClass.pointerDepth > 1 &&
+    argTypeClass.pointerDepth === paramTypeClass.pointerDepth
+  ) {
+    return Infinity;
+  }
+  const addedCount =
+    ((added & CV_CONST_BIT) !== 0 ? 1 : 0) + ((added & CV_VOLATILE_BIT) !== 0 ? 1 : 0);
+  return addedCount * 0.25;
+}
+
+/** Locate the inner `operator_cast` declarator on a C++ declaration or definition. */
+export function findCppOperatorCast(node: SyntaxNode): SyntaxNode | null {
+  const decl = node.childForFieldName('declarator');
+  if (decl === null) return null;
+  if (decl.type === 'operator_cast') return decl;
+  let cur: SyntaxNode | null = decl;
+  while (cur?.type === 'qualified_identifier') {
+    const next = cur.childForFieldName('name');
+    if (next === null) break;
+    if (next.type === 'operator_cast') return next;
+    cur = next;
+  }
+  return null;
+}
+
+/**
+ * Extract the written conversion target type from a tree-sitter `operator_cast`
+ * node (e.g. `operator const char*() const` -> `'const char*'`).
+ */
+export function extractCppOperatorCastTargetType(opCastNode: SyntaxNode): string | undefined {
+  let absFnDecl: SyntaxNode | null = null;
+  const stack: SyntaxNode[] = [opCastNode];
+  while (stack.length > 0) {
+    const cur = stack.pop();
+    if (cur === undefined) continue;
+    if (cur.type === 'abstract_function_declarator') {
+      absFnDecl = cur;
+      break;
+    }
+    for (let i = cur.namedChildCount - 1; i >= 0; i--) {
+      const child = cur.namedChild(i);
+      if (child !== null) stack.push(child);
+    }
+  }
+  if (absFnDecl !== null) {
+    const prefix = opCastNode.text.slice(0, absFnDecl.startIndex - opCastNode.startIndex);
+    const extracted = prefix.replace(/^operator\b/, '').trim();
+    if (extracted.length > 0) return extracted;
+  }
+  const typeText = opCastNode.childForFieldName('type')?.text.trim();
+  return typeText !== undefined && typeText.length > 0 ? typeText : undefined;
 }
