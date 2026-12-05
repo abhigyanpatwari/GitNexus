@@ -376,6 +376,27 @@ describe('WikiGenerator saved-tree slug repair on resume', () => {
     );
   });
 
+  it('avoids existing unrelated .md files on disk when re-allocating slugs', async () => {
+    getAllFilesMock.mockResolvedValue(['auth.ts']);
+    await fs.writeFile(
+      path.join(tmpWikiDir, 'first_module_tree.json'),
+      JSON.stringify([{ name: '認証', slug: '', files: ['auth.ts'] }]),
+    );
+    await fs.writeFile(path.join(tmpWikiDir, 'module.md'), '# Unrelated stale page', 'utf-8');
+
+    const result = await createGenerator().run();
+
+    expect(result).toEqual({ pagesGenerated: 2, mode: 'full', failedModules: [] });
+    const savedTree: ModuleTreeNode[] = JSON.parse(
+      await fs.readFile(path.join(tmpWikiDir, 'module_tree.json'), 'utf-8'),
+    );
+    expect(savedTree.map((n) => [n.name, n.slug])).toEqual([['認証', 'module-2']]);
+    expect(await fs.readFile(path.join(tmpWikiDir, 'module.md'), 'utf-8')).toBe(
+      '# Unrelated stale page',
+    );
+    expect(await fs.readFile(path.join(tmpWikiDir, 'module-2.md'), 'utf-8')).toContain('# 認証');
+  });
+
   it('preserves valid custom slugs in edited module_tree.json without rewriting them', async () => {
     getAllFilesMock.mockResolvedValue(['billing.ts']);
     const original = [{ name: 'Billing', slug: 'payments', files: ['billing.ts'] }];
