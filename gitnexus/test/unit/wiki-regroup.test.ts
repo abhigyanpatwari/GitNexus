@@ -725,6 +725,34 @@ describe('wiki runs that group the files again', () => {
     expect(prompts.get('Other')).toContain('--- jobs/next.ts ---');
   });
 
+  it('adds a new file of a split catch-all to the sub-module sharing its directory', async () => {
+    const LIB = ['lib/text/pad.ts'];
+    const TOOLS = ['tools/lint.ts'];
+    await generate([...API, ...LIB, ...TOOLS], { Api: API, Other: [...LIB, ...TOOLS] });
+    const [api, other] = await savedTree();
+    other.files = [];
+    other.children = [
+      { name: 'Lib', slug: 'lib', files: [...LIB] },
+      { name: 'Tools', slug: 'tools', files: [...TOOLS] },
+    ];
+    await fs.writeFile(path.join(wikiPath, 'module_tree.json'), JSON.stringify([api, other]));
+    await run({ force: true });
+
+    await commit('lib/text/trim.ts', 'scripts/release.ts');
+    requests = [];
+    await run();
+
+    const [, saved] = await savedTree();
+    expect(saved.children?.map((child) => child.files)).toEqual([
+      [...LIB, 'lib/text/trim.ts'],
+      // No directory in common with either sub-module: the last one, as before.
+      [...TOOLS, 'scripts/release.ts'],
+    ]);
+    expect(requests.slice(0, 2).sort()).toEqual(['Lib', 'Tools']);
+    expect(requests.slice(2)).toEqual(['Other', 'overview']);
+    expect(prompts.get('Lib')).toContain('--- lib/text/trim.ts ---');
+  });
+
   it('uses the generated pages in the viewer until a reviewed catch-all is applied', async () => {
     await generate([...API, 'misc.ts'], { Api: API, Other: ['misc.ts'] });
     const tree = await savedTree();

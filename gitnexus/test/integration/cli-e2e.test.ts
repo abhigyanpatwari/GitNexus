@@ -935,6 +935,66 @@ describe('CLI end-to-end', () => {
     }, 120000); // 2-min budget (1 × ~60s analyze + 1 × fast remove-refused)
   });
 
+  // ─── an empty name must not pick a default target ────────────────
+  //
+  // `gitnexus clean --branch "$BRANCH" --force` and
+  // `gitnexus remove "$REPO" --force` with an unset variable. Both commands
+  // run with the indexed repository as the working directory: that is the
+  // repository an empty name used to select.
+  describe('an empty name on a command that deletes', () => {
+    it('clean --branch "" and remove "" delete nothing', () => {
+      const gnHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-home-empty-name-'));
+      const repo = makeMiniRepoCopy('keep-me', 'gn-empty-name-');
+      const parent = path.dirname(repo);
+
+      try {
+        // A timed-out subprocess fails this test instead of ending it: with no
+        // index there is nothing left for it to check. The setup is retried
+        // first, as `beforeAll` does, so a loaded runner gets three chances.
+        const analyze = () => runCliWithEnv(['analyze'], repo, { GITNEXUS_HOME: gnHome }, 60000);
+        let analyzed = analyze();
+        for (let attempt = 1; attempt < 3 && analyzed.status !== 0; attempt++) {
+          analyzed = analyze();
+        }
+        expect(
+          analyzed.status,
+          [
+            `analyze exited with ${analyzed.status}`,
+            `stdout: ${analyzed.stdout}`,
+            `stderr: ${analyzed.stderr}`,
+          ].join('\n'),
+        ).toBe(0);
+
+        const registryPath = path.join(gnHome, 'registry.json');
+        const registry = fs.readFileSync(registryPath, 'utf-8');
+        const [entry] = JSON.parse(registry);
+        expect(fs.realpathSync(entry.path)).toBe(fs.realpathSync(repo));
+        expect(fs.existsSync(entry.storagePath)).toBe(true);
+
+        const runs = [
+          { args: ['clean', '--branch', ''], says: /No indexed branch named ""/ },
+          { args: ['clean', '--branch', '', '--force'], says: /No indexed branch named ""/ },
+          { args: ['remove', ''], says: /Nothing to remove/ },
+          { args: ['remove', '', '--force'], says: /Nothing to remove/ },
+        ];
+        for (const { args, says } of runs) {
+          const result = runCliWithEnv(args, repo, { GITNEXUS_HOME: gnHome }, 15000);
+          const label = `gitnexus ${args.map((arg) => arg || '""').join(' ')}`;
+          const output = `${result.stdout}${result.stderr}`;
+          expect(result.status, `${label}\n${output}`).toBe(0);
+          expect(output, label).toMatch(says);
+          // Neither a deletion nor the preview of one.
+          expect(output, label).not.toMatch(/This will delete|Deleted|Removed/);
+          expect(fs.existsSync(entry.storagePath), label).toBe(true);
+          expect(fs.readFileSync(registryPath, 'utf-8'), label).toBe(registry);
+        }
+      } finally {
+        cleanupTempDirSync(gnHome);
+        cleanupTempDirSync(parent);
+      }
+    }, 300000); // 5-min budget (up to 3 × 60s analyze + 4 fast calls)
+  });
+
   // ─── clean --all: same safety guard applies (#1003 review) ───────
   //
   // The `clean --all` path iterates over the registry and calls
