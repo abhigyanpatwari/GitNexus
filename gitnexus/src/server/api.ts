@@ -2206,7 +2206,13 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
           return;
         }
 
-        const job = embedJobManager.createJob({ repoPath: storagePath });
+        let job;
+        try {
+          job = embedJobManager.createJob({ repoPath: storagePath });
+        } catch (err) {
+          releaseRepoLock(repoLockPath);
+          throw err;
+        }
         embedJobManager.updateJob(job.id, {
           repoName: entry.name,
           status: 'analyzing' as any,
