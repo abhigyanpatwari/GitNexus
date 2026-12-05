@@ -1805,13 +1805,10 @@ export class WikiGenerator {
     oldSlugKey: string,
     claimants: ModuleTreeNode[],
   ): string | null {
-    const owner = claimants.find((node) => firstLine === `# ${node.name}`);
-    if (owner) return owner.slug.toLowerCase() === oldSlugKey ? null : owner.slug;
-
-    // Don't move overview.md or an active page unless its heading belongs to a moved module.
     if (oldSlugKey === 'overview') return null;
-    if (claimants.some((node) => node.slug.toLowerCase() === oldSlugKey)) return null;
-    return claimants[0].slug;
+    const owner = claimants.find((node) => firstLine === `# ${node.name}`);
+    if (!owner) return null;
+    return owner.slug.toLowerCase() === oldSlugKey ? null : owner.slug;
   }
 
   private async readFirstLine(filePath: string): Promise<string | null> {

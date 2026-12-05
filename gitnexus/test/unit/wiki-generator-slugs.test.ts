@@ -397,6 +397,52 @@ describe('WikiGenerator saved-tree slug repair on resume', () => {
     expect(await fs.readFile(path.join(tmpWikiDir, 'module-2.md'), 'utf-8')).toContain('# 認証');
   });
 
+  it('does not reassign an unowned .md file to an empty-slug module', async () => {
+    getAllFilesMock.mockResolvedValue(['auth.ts', 'billing.ts']);
+    await fs.writeFile(
+      path.join(tmpWikiDir, 'first_module_tree.json'),
+      JSON.stringify([
+        { name: '認証', slug: '', files: ['auth.ts'] },
+        { name: '課金', slug: '', files: ['billing.ts'] },
+      ]),
+    );
+    await fs.writeFile(path.join(tmpWikiDir, '.md'), '# Unrelated notes', 'utf-8');
+
+    const result = await createGenerator().run();
+
+    expect(result).toEqual({ pagesGenerated: 3, mode: 'full', failedModules: [] });
+    expect(await fs.readFile(path.join(tmpWikiDir, '.md'), 'utf-8')).toBe('# Unrelated notes');
+    expect(await fs.readFile(path.join(tmpWikiDir, 'module.md'), 'utf-8')).toContain('# 認証');
+    expect(await fs.readFile(path.join(tmpWikiDir, 'module-2.md'), 'utf-8')).toContain('# 課金');
+  });
+
+  it('repairs empty and duplicate slugs on nested child nodes', async () => {
+    getAllFilesMock.mockResolvedValue(['a.ts', 'b.ts', 'c.ts']);
+    await fs.writeFile(
+      path.join(tmpWikiDir, 'first_module_tree.json'),
+      JSON.stringify([
+        {
+          name: 'Backend',
+          slug: 'backend',
+          files: [],
+          children: [
+            { name: '認証', slug: '', files: ['a.ts'] },
+            { name: '課金', slug: '', files: ['b.ts'] },
+            { name: 'Backend!', slug: 'backend', files: ['c.ts'] },
+          ],
+        },
+      ]),
+    );
+
+    const result = await createGenerator({ reviewOnly: true }).run();
+    const children = result.moduleTree?.[0].children ?? [];
+    expect(children.map((c) => [c.name, c.slug])).toEqual([
+      ['認証', 'module'],
+      ['課金', 'module-2'],
+      ['Backend!', 'backend-2'],
+    ]);
+  });
+
   it('preserves valid custom slugs in edited module_tree.json without rewriting them', async () => {
     getAllFilesMock.mockResolvedValue(['billing.ts']);
     const original = [{ name: 'Billing', slug: 'payments', files: ['billing.ts'] }];
