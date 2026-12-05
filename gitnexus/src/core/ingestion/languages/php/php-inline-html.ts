@@ -29,10 +29,10 @@ const skipBacktick = (text: string, i: number): number =>
   text[i] === '`' ? skipDelimited(text, i) : -1;
 
 /** A heredoc (`<<<EOT`, `<<<"EOT"`) or nowdoc (`<<<'EOT'`) opener, matched at one position. */
-const HEREDOC_OPEN_RE = /<<<[ \t]*(['"]?)([A-Za-z_\x80-￿][\w\x80-￿]*)\1\r?\n/y;
+const HEREDOC_OPEN_RE = /<<<[ \t]*(['"]?)([A-Za-z_\x80-\uffff][\w\x80-\uffff]*)\1\r?\n/y;
 
 /** A character that can continue a PHP label. */
-const LABEL_CHAR_RE = /[\w\x80-￿]/;
+const LABEL_CHAR_RE = /[\w\x80-\uffff]/;
 
 /**
  * Index just past the first line, from `from` on, that starts (after spaces

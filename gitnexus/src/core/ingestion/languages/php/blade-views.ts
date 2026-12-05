@@ -29,13 +29,16 @@ import { BLADE_VIEW_REFERENCE_REASON, BLADE_VIEW_RENDER_REASON } from './query-p
 const VIEWS_DIR = 'resources/views/';
 
 /**
- * Any directive with an argument list, as Blade's compiler finds them: `@`
- * not preceded by a word character, a name (`@@include` names the escaped,
- * literal `@include`), spaces or tabs, then `(`. Blade compiles each match
- * whole and resumes after its closing `)`, so directive-like text inside any
- * directive's arguments (`@section('t', "@include('x')")`) is never compiled.
+ * Any directive with an argument list, as Blade's compiler finds them
+ * (`\B@(@?\w+…`): `@` not preceded by a word character, a name (`@@include`
+ * names the escaped, literal `@include`), spaces or tabs, then `(`. Another
+ * `@` may precede it, so `@endphp@include('x')` (after the `@php` block's
+ * placeholder, which ends in `@`) and `a@@include('x')` still include `x`.
+ * Blade compiles each match whole and resumes after its closing `)`, so
+ * directive-like text inside any directive's arguments
+ * (`@section('t', "@include('x')")`) is never compiled.
  */
-const DIRECTIVE_RE = /(?<![\w@])@(@?\w+(?:::\w+)?)[ \t]*\(/g;
+const DIRECTIVE_RE = /(?<!\w)@(@?\w+(?:::\w+)?)[ \t]*\(/g;
 /**
  * Which arguments hold view names: every directive Laravel compiles to a view
  * lookup. `@includeWhen` / `@includeUnless` take a condition first. The
@@ -482,8 +485,13 @@ const viewRootsFor = (filePath: string): string[] => {
   return [VIEWS_DIR];
 };
 
-/** `layouts.app` → `layouts/app`. Laravel accepts both separators. */
-const viewNameToPath = (name: string): string => name.replaceAll('.', '/');
+/**
+ * `layouts.app` → `layouts/app`. Laravel turns every `/` of a name into `.`
+ * and every `.` into `/` (`ViewName::normalize`, `FileViewFinder`), and the
+ * file system reads a run of separators as one, so `layouts//app`,
+ * `layouts..app` and `.layouts.app` all name `layouts/app`.
+ */
+const viewNameToPath = (name: string): string => name.replaceAll(/[./]+/g, '/').replace(/^\//, '');
 
 /** The file extensions Laravel's `FileViewFinder` tries, in its order. */
 const VIEW_EXTENSIONS = ['.blade.php', '.php', '.css', '.html'];

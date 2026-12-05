@@ -467,6 +467,34 @@ describe('processBlade', () => {
     ]);
   });
 
+  // Both checked against illuminate/view v13.45.0: Blade's `\B@` finds a directive
+  // after another `@`, and `FileViewFinder` reads a run of separators as one.
+  it('finds a directive right after a stored @php or @verbatim block, or after a word and @@', () => {
+    const home = 'resources/views/home.blade.php';
+    const paths = [home, 'resources/views/p/one.blade.php', 'resources/views/p/two.blade.php'];
+    paths.push('resources/views/p/three.blade.php', 'resources/views/p/four.blade.php');
+    paths.push('resources/views/p/five.blade.php');
+    const content = `@php $y = 1; @endphp@include('p.one')@verbatim x @endverbatim@include('p.two') a@@include('p.three') @@include('p.four') @@@include('p.five')`;
+    expect(linksOf(paths, home, content)).toEqual([
+      'resources/views/p/one.blade.php',
+      'resources/views/p/three.blade.php',
+      'resources/views/p/two.blade.php',
+    ]);
+  });
+
+  it('reads a run of . and / in a view name as one separator, as the view finder does', () => {
+    const home = 'resources/views/home.blade.php';
+    const paths = [home, 'resources/views/p/one.blade.php', 'resources/views/p/two.blade.php'];
+    paths.push('resources/views/layouts/app.blade.php', 'resources/views/x/b.blade.php');
+    const content = `@include('p..one') @include('p//two') @include('.layouts.app') @include('x/b') @include('p/')`;
+    expect(linksOf(paths, home, content)).toEqual([
+      'resources/views/layouts/app.blade.php',
+      'resources/views/p/one.blade.php',
+      'resources/views/p/two.blade.php',
+      'resources/views/x/b.blade.php',
+    ]);
+  });
+
   it('links a template the compiler breaks exactly as it compiles', () => {
     // Compiled PHP fails php -l: the tag breaks `@include('a.outer', …)`, and
     // Blade resumes after the tag, so the quoted include there compiles.
@@ -1002,7 +1030,7 @@ const COMPILER_CHECKED: {
   {
     name: 'arguments padded with characters PHP does not read as whitespace',
     template:
-      "@include( 'z.nbsp') @include('z.ls' ) @include(﻿'z.bom') @includeWhen($c, \v'z.vt') @include(\f'z.ff') @include('z.after')",
+      "@include(\u00a0'z.nbsp') @include('z.ls'\u2028) @include(\ufeff'z.bom') @includeWhen($c, \v'z.vt') @include(\f'z.ff') @include('z.after')",
     views: ['z.after'],
     components: [],
     validPhp: false,
@@ -1023,6 +1051,18 @@ const COMPILER_CHECKED: {
     validPhp: false,
   },
   {
+    // Compiled PHP passes php -l: `array\u00a0(...)` is a call to the function
+    // `array<U+00A0>`, so PHP 8.6 stops at runtime with "Call to undefined
+    // function array\u00a0()" and nothing renders. A plain `array (` (space,
+    // tab) is the array literal.
+    name: 'array( split from its parenthesis by a no-break space, a space, a tab',
+    template:
+      "@includeFirst(array\u00a0('z.nbsp')) @includeFirst(array ('z.sp')) @includeFirst(array\t('z.tab'))",
+    views: ['z.sp', 'z.tab'],
+    components: [],
+    validPhp: true,
+  },
+  {
     name: 'unquoted value ending in a backslash before a space',
     template: "<x-a b=c\\ d /> @include('z.after')",
     views: [],
@@ -1031,7 +1071,7 @@ const COMPILER_CHECKED: {
   },
   {
     name: 'unquoted value with a backslash and a no-break space (one value)',
-    template: "<x-a b=c\\ d /> @include('z.after')",
+    template: "<x-a b=c\\\u00a0d /> @include('z.after')",
     views: ['z.after'],
     components: ['a'],
     validPhp: true,
@@ -1052,7 +1092,7 @@ const COMPILER_CHECKED: {
   },
   {
     name: 'attribute bag opened with a no-break space is an echo too',
-    template: "<x-a b=\"x {{ $attributes ' }}\" /> @include('z.after')",
+    template: "<x-a b=\"x {{\u00a0$attributes ' }}\" /> @include('z.after')",
     views: [],
     components: ['a'],
     validPhp: false,
