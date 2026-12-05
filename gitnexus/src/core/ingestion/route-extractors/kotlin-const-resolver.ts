@@ -1578,15 +1578,16 @@ function qualifyKotlinRefInEnclosingTypes(
  * information can honestly ask.
  *
  * An empty result is a SUCCESS, not a skip. `const val ROOT = ""` folds to `""`,
- * which `joinPath` then resolves against the class-level prefix exactly as it
- * resolves the literal `@GetMapping("")` — both mean "the prefix itself", the
- * Spring idiom for a collection root. Collapsing it into `null` would make a
- * resolved-empty path indistinguishable from an unresolvable one — the skip
- * floor is reserved for "could not fold", and nothing else in the resolver
- * conflates the two: {@link resolveKotlinConstant} returns `''` for an empty
- * constant, and `resolveOperands` in the shared core returns its fold
- * unfiltered. Matches `foldJavaOperands`, so the two JVM bindings do not
- * diverge on the same input.
+ * which each caller's joiner then resolves against the type-level prefix
+ * exactly as it resolves the literal `@GetMapping("")` (`joinPath` on the group
+ * side, `normalizeExtractedRoutePath` on the ingestion side) — both mean "the
+ * prefix itself", the Spring idiom for a collection root. Collapsing it into
+ * `null` would make a resolved-empty path indistinguishable from an
+ * unresolvable one — the skip floor is reserved for "could not fold", and
+ * nothing else in the resolver conflates the two: {@link resolveKotlinConstant}
+ * returns `''` for an empty constant, and `resolveOperands` in the shared core
+ * returns its fold unfiltered. Matches `foldJavaOperands` on an empty-valued
+ * constant, so the two JVM bindings do not diverge on that input.
  */
 export function foldKotlinOperands(
   fileKey: string,

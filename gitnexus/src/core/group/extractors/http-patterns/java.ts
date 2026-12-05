@@ -12,6 +12,10 @@ import {
   intersectSpringHttpMethods,
   isRouteMemberKey,
   findEnclosingClass,
+  findNearestTypeDeclaration,
+  classifyTypeMapping,
+  classifyFeignClientPath,
+  hasTypeLevelPrefix,
   isClassLevelMappingAnnotation,
   joinPath,
   type SharedSpringType,
@@ -176,7 +180,7 @@ const JAVA_ROUTE_ANNOTATION_PATTERNS = compilePatterns({
             (modifiers
               (annotation
                 name: [(identifier) (scoped_identifier)] @ann
-                arguments: (annotation_argument_list [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr])))) @node
+                arguments: (annotation_argument_list [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr (element_value_array_initializer [(identifier) (field_access) (binary_expression)] @value_expr)])))) @node
           (class_declaration
             (modifiers
               (annotation
@@ -184,7 +188,20 @@ const JAVA_ROUTE_ANNOTATION_PATTERNS = compilePatterns({
                 arguments: (annotation_argument_list
                   (element_value_pair
                     key: (identifier) @key
-                    value: [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr]))))) @node
+                    value: [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr (element_value_array_initializer [(identifier) (field_access) (binary_expression)] @value_expr)]))))) @node
+          (interface_declaration
+            (modifiers
+              (annotation
+                name: [(identifier) (scoped_identifier)] @ann
+                arguments: (annotation_argument_list [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr (element_value_array_initializer [(identifier) (field_access) (binary_expression)] @value_expr)])))) @node
+          (interface_declaration
+            (modifiers
+              (annotation
+                name: [(identifier) (scoped_identifier)] @ann
+                arguments: (annotation_argument_list
+                  (element_value_pair
+                    key: (identifier) @key
+                    value: [(identifier) @value_expr (field_access) @value_expr (binary_expression) @value_expr (element_value_array_initializer [(identifier) (field_access) (binary_expression)] @value_expr)]))))) @node
           (method_declaration
             (modifiers
               (annotation
@@ -528,13 +545,24 @@ interface RouteAnnotationScan {
   /** Spring HTTP Interface `@HttpExchange(url|value)` type-level prefixes per class/interface node id. */
   httpExchangePrefixByTypeId: Map<number, string[]>;
   /**
-   * Class node ids whose `@RequestMapping` prefix is a constant reference or
-   * concat rather than a literal. Folding a TYPE-level prefix would need the
-   * repo constant map inside `scanRouteAnnotations`, which has no access to it,
-   * so `scan()` suppresses every method route under such a class instead of
-   * emitting it with the prefix silently dropped (a wrong path, not a missing
-   * one). Ingestion's `extractSpringRoutes` applies the identical rule — R4
-   * parity.
+   * Class and interface node ids whose `@RequestMapping` prefix — or, on a Feign
+   * interface, `@FeignClient(path)` — is a constant reference or concat rather
+   * than a literal. Folding a TYPE-level prefix would need the repo constant map
+   * inside `scanRouteAnnotations`, which has no access to it, so `scan()`
+   * suppresses every Spring-mapping route under such a type, and every
+   * `@RequestLine` route of such an interface, instead of emitting it with the
+   * prefix silently dropped (a wrong path, not a missing one). Ingestion's
+   * `extractSpringRoutes` suppresses every class here too — R4 parity — and
+   * more: it also drops a mixed array's literal arm and any array that spells
+   * several prefixes, because it has no cross-product. It never emits interface
+   * routes directly. `collectSpringTypes` still checks
+   * classes only, so an interface's unknown prefix is not yet seen by the
+   * inheritance view. An array-form `@RequestMapping` lands here only when none
+   * of its elements is a literal: a mixed array keeps its literal elements in
+   * `prefixByTypeId`, because Spring serves those paths, and only the constant's
+   * half is missing. On a Feign interface a literal `@FeignClient(path)` wins
+   * over `@RequestMapping`, so a constant `@RequestMapping` beside it does not
+   * land here.
    */
   typesWithUnfoldablePrefix: Set<number>;
   /** Resolved Spring shortcut/`@RequestMapping` routes — paths × verbs yield one entry each. */
@@ -574,6 +602,13 @@ function scanRouteAnnotations(tree: Parser.Tree): RouteAnnotationScan {
   // Interface `@RequestMapping` prefixes rank below `@FeignClient(path)`;
   // collect them and apply only after the FeignClient pass below.
   const interfaceRequestMappingPrefixes: Array<{ id: number; prefix: string }> = [];
+  // Types whose array-form `@RequestMapping` holds a non-literal element. Such
+  // a prefix is unknown only when no element is a literal; resolved after the
+  // loop, once every literal element has been seen.
+  const typesWithNonLiteralArrayElement = new Set<number>();
+  // Types whose `@RequestMapping` prefix is unknown. Resolved after the loop
+  // too: on a Feign interface a literal `@FeignClient(path)` may still win.
+  const typesWithUnfoldableRequestMapping = new Set<number>();
   // `pushPrefix` (the de-duping accumulator) is shared from
   // spring-consumer-shared.ts so Java and Kotlin build prefix maps identically.
 
@@ -677,8 +712,12 @@ function scanRouteAnnotations(tree: Parser.Tree): RouteAnnotationScan {
     if (isClassLevelMappingAnnotation(ann)) {
       if (!isRouteMemberKey(keyNode)) continue;
       if (!valueNode) {
-        // Constant-valued class prefix — see `typesWithUnfoldablePrefix`.
-        typesWithUnfoldablePrefix.add(node.id);
+        // Constant-valued type prefix — see `typesWithUnfoldablePrefix`.
+        if (valueExprNode?.parent?.type === 'element_value_array_initializer') {
+          typesWithNonLiteralArrayElement.add(node.id);
+        } else {
+          typesWithUnfoldableRequestMapping.add(node.id);
+        }
         continue;
       }
       const prefix = unquoteLiteral(valueNode.text);
@@ -691,7 +730,12 @@ function scanRouteAnnotations(tree: Parser.Tree): RouteAnnotationScan {
     } else if (ann === 'FeignClient' && node.type === 'interface_declaration') {
       // Feign's `name`/`value` identify a service, not a path — only `path` is a prefix.
       if (!keyNode || keyNode.text !== 'path') continue;
-      const prefix = valueNode ? unquoteLiteral(valueNode.text) : null;
+      if (!valueNode) {
+        // Constant-valued `path` — see `typesWithUnfoldablePrefix`.
+        typesWithUnfoldablePrefix.add(node.id);
+        continue;
+      }
+      const prefix = unquoteLiteral(valueNode.text);
       if (prefix !== null) pushPrefix(feignPrefixByInterfaceId, node.id, prefix);
     } else if (ann === 'HttpExchange') {
       // Spring HTTP Interface type-level prefix: the path lives in `url`/`value`
@@ -700,6 +744,21 @@ function scanRouteAnnotations(tree: Parser.Tree): RouteAnnotationScan {
       const prefix = valueNode ? unquoteLiteral(valueNode.text) : null;
       if (prefix !== null) pushPrefix(httpExchangePrefixByTypeId, node.id, prefix);
     }
+  }
+
+  // A mixed array (`{"/a", ApiPaths.V2}`) keeps its literal arm: Spring serves
+  // every method under `/a`, so only the constant's half is missing, the safe
+  // direction. With no literal element at all there is no known prefix.
+  for (const id of typesWithNonLiteralArrayElement) {
+    if (!prefixByTypeId.has(id)) typesWithUnfoldableRequestMapping.add(id);
+  }
+  // Path wins: on a Feign interface a literal `@FeignClient(path)` is the
+  // prefix Feign uses, so an unknown `@RequestMapping` beside it hides nothing.
+  // The reverse pair (constant `path`, literal `@RequestMapping`) is already in
+  // `typesWithUnfoldablePrefix` from the `path` branch above. Deciding here,
+  // after the loop, keeps the result independent of annotation order.
+  for (const id of typesWithUnfoldableRequestMapping) {
+    if (!feignPrefixByInterfaceId.has(id)) typesWithUnfoldablePrefix.add(id);
   }
 
   const classHttpMethodsByTypeId = new Map<number, readonly string[]>();
@@ -797,8 +856,11 @@ function collectSpringTypes(filePath: string, tree: Parser.Tree): SharedSpringTy
   const routesByMethodId = new Map<number, Array<{ method: string; path: string }>>();
   for (const route of methodRoutes) {
     // Constant-valued class prefix: no single prefix string exists here, so the
-    // inheritance view would publish this route unprefixed. Skip — same rule as
-    // scan() and as ingestion (R4 parity).
+    // inheritance view would publish this route unprefixed. Skip. This view
+    // applies the `typesWithUnfoldablePrefix` set only: the type-mapping gate
+    // in scan() and ingestion is not applied to inheritance views (out of
+    // scope), so a prefix no query captures (e.g. parenthesized) still reaches
+    // them as no prefix.
     const owner = findEnclosingClass(route.methodNode);
     if (owner && typesWithUnfoldablePrefix.has(owner.id)) continue;
     // A constant-referencing route still carries `rawPath: ''` here — folding
@@ -854,15 +916,20 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
   name: 'java-http',
   language: Java,
   // routeCoverage intentionally LEFT at the default 'partial' (#2138 Part 2).
-  // The graph provider set is a strict *subset* of this scan()'s provider set —
-  // ingestion does NOT emit a Route node for a method-level array route nested
-  // under a class-level array-form `@RequestMapping` (ingestion suppresses it
-  // rather than drop the prefix; bare/scalar-prefixed array methods ARE now
-  // emitted — see #2280). Interface-inherited Spring routes ARE now emitted by
-  // ingestion (#2288), and same-URL multi-verb routes are now per-`(method,url)`
-  // Route nodes (#2289), so they are no longer coverage gaps. Declaring
-  // 'complete' here would let the parse-skip drop the remaining group-only
-  // providers (the array-prefix gap above). Java flips to 'complete' only once
+  // The graph provider set is a *subset* of this scan()'s provider set, with
+  // one exception: ingestion publishes the routes of a top-level record (or
+  // enum) without a prefix member, which this scan never emits
+  // (`findEnclosingClass` skips records). Ingestion does NOT emit a Route node
+  // for any method route, array-form or scalar, nested under a class-level
+  // array-form `@RequestMapping` that spells more than one prefix or holds a
+  // constant: it suppresses the route rather than drop the prefix, while this
+  // scan emits the literal elements' cross-product. Array methods under no
+  // prefix or a scalar prefix ARE now emitted (#2280). Interface-inherited
+  // Spring routes ARE now emitted by ingestion (#2288), and same-URL
+  // multi-verb routes are now per-`(method,url)` Route nodes (#2289), so they
+  // are no longer coverage gaps. Declaring 'complete' here would let the
+  // parse-skip drop the remaining group-only providers (the array-prefix gap
+  // above). Java flips to 'complete' only once
   // ingestion provider extraction matches this scan — class-level array-form
   // prefix support is the final follow-up tracked in #2280.
   // `hasConsumerSignals` below is kept ready for that flip.
@@ -1001,11 +1068,45 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       return foldConstants;
     };
 
+    // Safe-direction floor, independent of what the query captured; ingestion
+    // has its own copy (`extractSpringRoutes`), which differs where the sets
+    // differ: this side keeps a mixed array's literal arm and applies Feign's
+    // path-wins rule (see `typesWithUnfoldablePrefix`). The prefix maps above are
+    // read from class/interface declarations and a fixed set of value shapes,
+    // so a record or enum carrying a mapping, or a parenthesized or ternary
+    // element, looks like "no prefix" to them. When the method's NEAREST type is
+    // the owner whose prefix is applied, keep the route only if that owner has
+    // no prefix member or its prefix was recorded (a mixed array's literal arm
+    // counts). When the nearest type is another declaration (a record nested
+    // in a controller), keep it only if neither type spells a prefix member.
+    const typeMappingWasRead = (
+      methodNode: Parser.SyntaxNode,
+      owner: Parser.SyntaxNode,
+      prefixes: ReadonlyMap<number, readonly string[]>,
+      feign: boolean,
+    ): boolean => {
+      const nearest = findNearestTypeDeclaration(methodNode);
+      if (nearest?.id !== owner.id) {
+        return (nearest === null || !hasTypeLevelPrefix(nearest)) && !hasTypeLevelPrefix(owner);
+      }
+      // On a Feign interface a literal `@FeignClient(path)` wins; an unread
+      // `path` hides the prefix whatever `@RequestMapping` says.
+      const path = feign ? classifyFeignClientPath(owner) : 'none';
+      if (path === 'unknown' || path === 'mixed') return false;
+      if (path === 'none' && classifyTypeMapping(owner) === 'none') return true;
+      return prefixes.has(owner.id);
+    };
+
     for (const route of methodRoutes) {
-      // A constant-valued CLASS prefix cannot be folded here, so every method
-      // route under such a class is suppressed rather than emitted at a wrong
-      // (unprefixed) path — the same rule `classesWithArrayPrefix` already
-      // encodes for the array form, and the same rule ingestion applies.
+      // A constant-valued TYPE prefix cannot be folded here, so every Spring
+      // mapping under such a class or Feign interface is suppressed rather than
+      // emitted at a wrong (unprefixed) path — ingestion suppresses the same
+      // classes (see `typesWithUnfoldablePrefix`); the `@RequestLine` loop below
+      // checks its interface. Both enclosing types are checked here: the Feign
+      // branch below takes its prefix from the interface, the provider branch
+      // from the class.
+      const ownerInterface = findEnclosingInterface(route.methodNode);
+      if (ownerInterface && typesWithUnfoldablePrefix.has(ownerInterface.id)) continue;
       const owner = findEnclosingClass(route.methodNode);
       if (owner && typesWithUnfoldablePrefix.has(owner.id)) continue;
       // Non-literal route path: fold the operand list against the repo-wide
@@ -1021,6 +1122,11 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       const enclosingInterface = findEnclosingInterface(route.methodNode);
       if (enclosingInterface && hasAnnotation(enclosingInterface, 'FeignClient')) {
         if (!route.feignHttpMethod) continue;
+        if (
+          !typeMappingWasRead(route.methodNode, enclosingInterface, feignPrefixByInterfaceId, true)
+        ) {
+          continue;
+        }
         const prefixes = feignPrefixByInterfaceId.get(enclosingInterface.id) ?? [''];
         for (const prefix of prefixes) {
           out.push({
@@ -1037,6 +1143,7 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
       }
       const enclosingClass = findEnclosingClass(route.methodNode);
       if (!enclosingClass) continue;
+      if (!typeMappingWasRead(route.methodNode, enclosingClass, prefixByTypeId, false)) continue;
       // A multi-element class `@RequestMapping({"/a","/b"})` registers the method
       // under each prefix — emit one provider per (prefix × this route).
       const prefixes = prefixByTypeId.get(enclosingClass.id) ?? [''];
@@ -1068,10 +1175,25 @@ export const JAVA_HTTP_PLUGIN: HttpLanguagePlugin = {
     // would miss the annotation's primary use. The `RequestLine` name is itself
     // a strong, framework-specific signal, so a structural interface check is
     // enough to keep false positives away. A `@FeignClient(path=...)` prefix is
-    // still applied when present (rare, but harmless).
+    // still applied when present (rare, but harmless). A prefix that cannot be
+    // folded suppresses these consumers too. Only the interface is checked: its
+    // prefix is the one applied, and an enclosing class's `@RequestMapping` is
+    // not a prefix of a nested interface (the gate covers a nearest type other
+    // than the interface).
     for (const requestLine of requestLines) {
       const enclosingInterface = findEnclosingInterface(requestLine.methodNode);
       if (!enclosingInterface) continue;
+      if (typesWithUnfoldablePrefix.has(enclosingInterface.id)) continue;
+      if (
+        !typeMappingWasRead(
+          requestLine.methodNode,
+          enclosingInterface,
+          feignPrefixByInterfaceId,
+          true,
+        )
+      ) {
+        continue;
+      }
       const prefixes = feignPrefixByInterfaceId.get(enclosingInterface.id) ?? [''];
       for (const prefix of prefixes) {
         out.push({

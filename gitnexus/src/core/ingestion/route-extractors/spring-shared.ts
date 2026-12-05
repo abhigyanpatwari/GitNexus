@@ -239,6 +239,127 @@ export function findEnclosingType(
   return null;
 }
 
+/** Every Java declaration that owns methods and can carry a type-level mapping. */
+const JAVA_TYPE_DECLARATIONS = new Set([
+  'class_declaration',
+  'interface_declaration',
+  'record_declaration',
+  'enum_declaration',
+  'annotation_type_declaration',
+]);
+
+/**
+ * The nearest enclosing Java type declaration of ANY kind. Unlike
+ * `findEnclosingClass`/`findEnclosingType`, a record or enum is not skipped,
+ * so a method in a record nested in a controller reports the record.
+ */
+export function findNearestTypeDeclaration(node: Parser.SyntaxNode): Parser.SyntaxNode | null {
+  let cur: Parser.SyntaxNode | null = node.parent;
+  while (cur) {
+    if (JAVA_TYPE_DECLARATIONS.has(cur.type)) return cur;
+    cur = cur.parent;
+  }
+  return null;
+}
+
+/**
+ * How a type-level prefix is spelled, read from the AST rather than from the
+ * route queries' capture shapes:
+ * - `none`: no prefix member (no annotation, or one without a positional,
+ *   `value` or `path` argument, or an empty array);
+ * - `literal`: one string literal;
+ * - `literalArray`: an array of string literals only;
+ * - `mixed`: an array with literal and non-literal elements;
+ * - `unknown`: anything else (constant, concat, parenthesized, ternary, …).
+ */
+export type TypePrefixSpelling = 'none' | 'literal' | 'literalArray' | 'mixed' | 'unknown';
+
+function typeAnnotations(typeNode: Parser.SyntaxNode): Parser.SyntaxNode[] {
+  const modifiers = typeNode.namedChildren.find((child) => child.type === 'modifiers');
+  if (!modifiers) return [];
+  return modifiers.namedChildren.filter(
+    (child) => child.type === 'annotation' || child.type === 'marker_annotation',
+  );
+}
+
+function annotationSimpleName(annotation: Parser.SyntaxNode): string {
+  const name = annotation.childForFieldName('name')?.text ?? '';
+  return name.split('.').pop() ?? name;
+}
+
+const isCommentNode = (node: Parser.SyntaxNode): boolean =>
+  node.type === 'line_comment' || node.type === 'block_comment';
+
+/** Argument values of an annotation whose member key passes `isMember`. */
+function annotationMemberValues(
+  annotation: Parser.SyntaxNode,
+  isMember: (key: Parser.SyntaxNode | undefined) => boolean,
+): Parser.SyntaxNode[] {
+  const args = annotation.childForFieldName('arguments');
+  if (!args) return [];
+  const out: Parser.SyntaxNode[] = [];
+  for (const child of args.namedChildren) {
+    if (isCommentNode(child)) continue;
+    if (child.type !== 'element_value_pair') {
+      if (isMember(undefined)) out.push(child);
+      continue;
+    }
+    const value = child.childForFieldName('value');
+    if (value && isMember(child.childForFieldName('key') ?? undefined)) out.push(value);
+  }
+  return out;
+}
+
+const isPrefixLiteral = (node: Parser.SyntaxNode): boolean =>
+  node.type === 'string_literal' && unquoteSpringLiteral(node.text) !== null;
+
+/**
+ * The prefix elements one member value spells: an array's elements (comments
+ * skipped), or the value itself.
+ */
+function prefixElements(value: Parser.SyntaxNode): readonly Parser.SyntaxNode[] {
+  if (value.type !== 'element_value_array_initializer') return [value];
+  return value.namedChildren.filter((element) => !isCommentNode(element));
+}
+
+function spellingFromCounts(literals: number, others: number, array: boolean): TypePrefixSpelling {
+  if (literals === 0 && others === 0) return 'none';
+  if (others === 0) return array || literals > 1 ? 'literalArray' : 'literal';
+  return literals > 0 ? 'mixed' : 'unknown';
+}
+
+function classifyPrefixValues(values: readonly Parser.SyntaxNode[]): TypePrefixSpelling {
+  const elements = values.flatMap(prefixElements);
+  const literals = elements.filter(isPrefixLiteral).length;
+  const array = values.some((value) => value.type === 'element_value_array_initializer');
+  return spellingFromCounts(literals, elements.length - literals, array);
+}
+
+/** How the type's class-level `@RequestMapping` prefix is spelled. */
+export function classifyTypeMapping(typeNode: Parser.SyntaxNode): TypePrefixSpelling {
+  const values = typeAnnotations(typeNode)
+    .filter((annotation) => isClassLevelMappingAnnotation(annotationSimpleName(annotation)))
+    .flatMap((annotation) => annotationMemberValues(annotation, isRouteMemberKey));
+  return classifyPrefixValues(values);
+}
+
+/** How the type's OpenFeign `@FeignClient(path)` prefix is spelled. */
+export function classifyFeignClientPath(typeNode: Parser.SyntaxNode): TypePrefixSpelling {
+  const values = typeAnnotations(typeNode)
+    .filter((annotation) => annotationSimpleName(annotation) === 'FeignClient')
+    .flatMap((annotation) => annotationMemberValues(annotation, (key) => key?.text === 'path'));
+  return classifyPrefixValues(values);
+}
+
+/**
+ * Whether a type spells a prefix member at all: a class-level mapping with a
+ * positional, `value` or `path` argument, or an `@FeignClient(path)`. A mapping
+ * that only sets `produces`, `method`, … is not a prefix.
+ */
+export function hasTypeLevelPrefix(typeNode: Parser.SyntaxNode): boolean {
+  return classifyTypeMapping(typeNode) !== 'none' || classifyFeignClientPath(typeNode) !== 'none';
+}
+
 /**
  * Strip enclosing quotes from a tree-sitter string-literal node's text.
  * Handles single / double / template (backtick) quotes and triple-quoted

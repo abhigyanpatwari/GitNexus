@@ -15,6 +15,21 @@
  *     unprefixed would publish a path the application does not serve;
  *   • without a repo context the group side emits nothing (the documented skip
  *     floor, and the branch that makes the 1-arg guards blind);
+ *   • an empty-valued constant behaves as the literal `""` on each side;
+ *   • a Feign interface whose prefix is a constant (`@RequestMapping` or
+ *     `@FeignClient(path)`) publishes no consumer, `@RequestLine` included,
+ *     unless a literal `@FeignClient(path)` wins over a constant
+ *     `@RequestMapping`;
+ *   • under an array-form class prefix ingestion emits nothing, unless every
+ *     element is a literal spelling the same prefix (`{"", "/"}`); the group
+ *     side emits the cross-product of the LITERAL elements, and nothing only
+ *     when no element is a literal (a mixed array keeps its literal arm, as
+ *     `main` does);
+ *   • constant arrays under non-route members (`produces`, …) change nothing;
+ *   • a type-level mapping the extractors cannot read (a record or enum
+ *     carrying one, a parenthesized or ternary element, `@FeignClient(path =
+ *     (…))`) suppresses the routes under it, and a nested record does not
+ *     borrow the outer controller's prefix;
  *   • literal routes are untouched.
  */
 
@@ -32,6 +47,7 @@ import {
   extractJavaModuleConstants,
   foldJavaOperands,
 } from '../../../../../src/core/ingestion/route-extractors/java-const-resolver.js';
+import { normalizeExtractedRoutePath } from '../../../../../src/core/ingestion/route-extractors/route-path.js';
 
 const parser = new Parser();
 const parseSource = (p: Parser, src: string): Parser.Tree => {
@@ -42,6 +58,18 @@ const parse = (src: string): Parser.Tree => parseSource(parser, src);
 
 /** Group side: prepareRepo + a 3-argument scan over every .java file. */
 async function groupProviders(files: Record<string, string>): Promise<string[]> {
+  return groupRoutes(files, 'provider');
+}
+
+/** Group side, OpenFeign and HTTP-interface consumers instead of providers. */
+async function groupConsumers(files: Record<string, string>): Promise<string[]> {
+  return groupRoutes(files, 'consumer');
+}
+
+async function groupRoutes(
+  files: Record<string, string>,
+  role: HttpDetection['role'],
+): Promise<string[]> {
   const ctx = await JAVA_HTTP_PLUGIN.prepareRepo?.({
     repoPath: '/repo',
     files: Object.keys(files),
@@ -53,13 +81,17 @@ async function groupProviders(files: Record<string, string>): Promise<string[]> 
   for (const rel of Object.keys(files)) {
     const detections: HttpDetection[] = JAVA_HTTP_PLUGIN.scan(parse(files[rel]), ctx, rel);
     for (const d of detections) {
-      if (d.role === 'provider') out.push(`${d.method} ${d.path}`);
+      if (d.role === role) out.push(`${d.method} ${d.path}`);
     }
   }
   return out.sort(compareCodeUnits);
 }
 
-/** Ingestion side: extract routes, then fold operands against the same map. */
+/**
+ * Ingestion side: extract routes, fold operands against the same map, then
+ * join prefix and path with the production `normalizeExtractedRoutePath`, the
+ * helper that builds the Route node identity.
+ */
 function ingestionRoutes(files: Record<string, string>): string[] {
   const repo = new Map<string, ReturnType<typeof extractJavaModuleConstants>>();
   for (const [rel, src] of Object.entries(files)) {
@@ -75,8 +107,7 @@ function ingestionRoutes(files: Record<string, string>): string[] {
         ? foldJavaOperands(rel, route.routePathOperands, repo)
         : route.routePath;
       if (path === null) continue;
-      const routePath = `${route.prefix ?? ''}${path}`.replace(/\/{2,}/g, '/');
-      out.push(`${route.httpMethod} ${routePath}`);
+      out.push(`${route.httpMethod} ${normalizeExtractedRoutePath(path, route.prefix ?? null)}`);
     }
   }
   return out.sort(compareCodeUnits);
@@ -297,5 +328,645 @@ public class OrderController {
     };
     assert.deepEqual(await groupProviders(files), ['POST /api/v1/orders']);
     assert.deepEqual(ingestionRoutes(files), ['POST /api/v1/orders']);
+  });
+});
+
+describe('an empty-valued constant route matches its literal spelling', () => {
+  // Before this fix the two spellings diverged: `@GetMapping("")` was kept and
+  // `@GetMapping(ApiPaths.ROOT)` with `ROOT = ""` was dropped, because the fold
+  // collapsed a resolved-empty result into the skip floor. The parity is
+  // asserted under a class-level prefix, where an empty method path resolves
+  // to the prefix itself, and without one, where it resolves to the root.
+  const ROOT_CONSTS = `package com.example;
+public class ApiPaths {
+  public static final String ROOT = "";
+}`;
+
+  const controller = (mapping: string): string => `package com.example;
+import com.example.ApiPaths;
+@RequestMapping("/api/v1")
+public class RootController {
+  @GetMapping(${mapping})
+  public void root() {}
+}`;
+
+  it('resolves the constant spelling to the same path as the literal one', async () => {
+    const literal = { [CTL]: controller('""') };
+    const constant = { [CONSTS]: ROOT_CONSTS, [CTL]: controller('ApiPaths.ROOT') };
+
+    // Premise: the literal spelling emits the route on each side. Without it,
+    // the comparison below would also pass with both sides empty.
+    assert.deepEqual(await groupProviders(literal), ['GET /api/v1/']);
+    assert.deepEqual(ingestionRoutes(literal), ['GET /api/v1']);
+
+    assert.deepEqual(await groupProviders(constant), await groupProviders(literal));
+    assert.deepEqual(ingestionRoutes(constant), ingestionRoutes(literal));
+  });
+
+  it('emits the route on both sides; pins the pre-existing trailing-slash divergence', async () => {
+    // Deliberately NOT asserting the two sides produce the same string here.
+    // They do not, and they did not before this change either: measured on the
+    // LITERAL spelling, which no part of this change touches, the group side
+    // emits `/api/v1/` (`joinPath` appends `/` before an empty method path)
+    // while ingestion emits `/api/v1`. That trailing-slash divergence is a
+    // separate pre-existing defect; the fix here only makes the constant
+    // spelling reach it too, instead of silently dropping the route. The test
+    // above is what pins the parity that this change is responsible for —
+    // constant behaves as literal, on each side.
+    const files = { [CONSTS]: ROOT_CONSTS, [CTL]: controller('ApiPaths.ROOT') };
+    assert.deepEqual(await groupProviders(files), ['GET /api/v1/']);
+    assert.deepEqual(ingestionRoutes(files), ['GET /api/v1']);
+  });
+
+  it('resolves the constant spelling as the literal one without a class prefix', async () => {
+    // No type-level prefix: the empty method path is the root itself, and both
+    // spellings must still agree on each side.
+    const bare = (mapping: string): string => `package com.example;
+import com.example.ApiPaths;
+public class RootController {
+  @GetMapping(${mapping})
+  public void root() {}
+}`;
+    const literal = { [CTL]: bare('""') };
+    const constant = { [CONSTS]: ROOT_CONSTS, [CTL]: bare('ApiPaths.ROOT') };
+
+    assert.deepEqual(await groupProviders(literal), ['GET /']);
+    assert.deepEqual(ingestionRoutes(literal), ['GET /']);
+
+    assert.deepEqual(await groupProviders(constant), ['GET /']);
+    assert.deepEqual(ingestionRoutes(constant), ['GET /']);
+  });
+
+  it('suppresses the empty constant under a CONSTANT class prefix on both sides', async () => {
+    // `ROOT = ""` resolves to the class prefix itself, and that prefix is a
+    // constant neither side can fold at extraction time, so the route must not
+    // ship as `GET /`.
+    const consts = `package com.example;
+public class ApiPaths {
+  public static final String BASE = "/api/v1";
+  public static final String ROOT = "";
+}`;
+    const controller = (prefix: string): string => `package com.example;
+import com.example.ApiPaths;
+@RequestMapping(${prefix})
+public class RootController {
+  @GetMapping(ApiPaths.ROOT)
+  public void root() {}
+}`;
+    // Premise: under a literal prefix the same route is emitted on each side.
+    const literal = { [CONSTS]: consts, [CTL]: controller('"/api/v1"') };
+    assert.deepEqual(await groupProviders(literal), ['GET /api/v1/']);
+    assert.deepEqual(ingestionRoutes(literal), ['GET /api/v1']);
+
+    const files = { [CONSTS]: consts, [CTL]: controller('ApiPaths.BASE') };
+    assert.deepEqual(await groupProviders(files), []);
+    assert.deepEqual(ingestionRoutes(files), []);
+  });
+});
+
+// The five method shapes every prefix fixture below carries: literal `""`,
+// empty-valued constant, no-argument mapping, literal `/x`, constant `/items`.
+const SHAPES_CONSTS = `package com.example;
+public class ApiPaths {
+  public static final String V1 = "/api/v1";
+  public static final String V2 = "/api/v2";
+  public static final String ROOT = "";
+  public static final String ITEMS = "/items";
+  public static final String JSON = "application/json";
+  public static final String H = "X-Api=1";
+  public static final String P = "v=1";
+}`;
+
+const CLIENT = 'src/main/java/com/example/BooksClient.java';
+
+const feignClient = (annotations: string): string => `package com.example;
+import com.example.ApiPaths;
+${annotations}
+public interface BooksClient {
+  @GetMapping("")
+  String litEmpty();
+  @PostMapping(ApiPaths.ROOT)
+  String constEmpty();
+  @PutMapping
+  String noArg();
+  @DeleteMapping("/x")
+  String litX();
+  @PatchMapping(ApiPaths.ITEMS)
+  String constItems();
+}`;
+
+describe('a Feign interface prefix that cannot be folded suppresses its consumers', () => {
+  // The interface-level prefix exists but is a constant, so the group side
+  // cannot know it. Emitting the consumers anyway publishes them at the
+  // unprefixed path, which the remote service does not serve. Ingestion skips
+  // interfaces entirely, so these rows are group-side only.
+
+  /** Premise for the `[]` rows: the same client without a prefix emits all five. */
+  const assertUnprefixedClientEmits = async (): Promise<void> => {
+    assert.deepEqual(
+      await groupConsumers({
+        [CONSTS]: SHAPES_CONSTS,
+        [CLIENT]: feignClient('@FeignClient(name = "books")'),
+      }),
+      ['DELETE /x', 'GET /', 'PATCH /items', 'POST /', 'PUT /'],
+    );
+  };
+
+  it('emits no consumer under @RequestMapping(ApiPaths.V1)', async () => {
+    await assertUnprefixedClientEmits();
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CLIENT]: feignClient('@FeignClient(name = "books")\n@RequestMapping(ApiPaths.V1)'),
+    };
+    assert.deepEqual(await groupConsumers(files), []);
+  });
+
+  it('emits no consumer under @FeignClient(path = ApiPaths.V1)', async () => {
+    await assertUnprefixedClientEmits();
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CLIENT]: feignClient('@FeignClient(name = "books", path = ApiPaths.V1)'),
+    };
+    assert.deepEqual(await groupConsumers(files), []);
+  });
+
+  it('emits no consumer when a constant @FeignClient(path) overrides a literal @RequestMapping', async () => {
+    // `@FeignClient(path)` wins over `@RequestMapping`, so the literal is not
+    // the prefix Feign uses: the real one is the unknown constant.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CLIENT]: feignClient(
+        '@FeignClient(name = "books", path = ApiPaths.V1)\n@RequestMapping("/lit")',
+      ),
+    };
+    assert.deepEqual(await groupConsumers(files), []);
+  });
+
+  it('emits no consumer for a constant @FeignClient(path) written after a literal @RequestMapping', async () => {
+    // Same pair as above in the other annotation order: the decision must not
+    // depend on which annotation the scan meets first.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CLIENT]: feignClient(
+        '@RequestMapping("/lit")\n@FeignClient(name = "books", path = ApiPaths.V1)',
+      ),
+    };
+    assert.deepEqual(await groupConsumers(files), []);
+  });
+
+  for (const [order, annotations] of [
+    ['path first', '@FeignClient(name = "books", path = "/lit")\n@RequestMapping(ApiPaths.V1)'],
+    ['path last', '@RequestMapping(ApiPaths.V1)\n@FeignClient(name = "books", path = "/lit")'],
+    [
+      'array, path first',
+      '@FeignClient(name = "books", path = "/lit")\n@RequestMapping({ApiPaths.V1})',
+    ],
+  ]) {
+    it(`keeps every consumer under a literal @FeignClient(path) over a constant @RequestMapping (${order})`, async () => {
+      // `@FeignClient(path)` wins over `@RequestMapping`, so the constant is
+      // not the prefix Feign uses and hides nothing: the literal path is known.
+      const files = { [CONSTS]: SHAPES_CONSTS, [CLIENT]: feignClient(annotations) };
+      assert.deepEqual(await groupConsumers(files), [
+        'DELETE /lit/x',
+        'GET /lit/',
+        'PATCH /lit/items',
+        'POST /lit/',
+        'PUT /lit/',
+      ]);
+    });
+  }
+
+  it('keeps every consumer under a literal prefix, the constant spelling included', async () => {
+    // The control: a literal interface prefix stays foldable, and the
+    // empty-valued constant behaves as the literal `""` under it.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CLIENT]: feignClient('@FeignClient(name = "books")\n@RequestMapping("/lit")'),
+    };
+    assert.deepEqual(await groupConsumers(files), [
+      'DELETE /lit/x',
+      'GET /lit/',
+      'PATCH /lit/items',
+      'POST /lit/',
+      'PUT /lit/',
+    ]);
+  });
+
+  it('keeps the literal arm of a mixed literal-and-constant array prefix', async () => {
+    // Spring serves the methods under `/a` as well as under the constant's
+    // value, so the `/a` consumers are real; only the constant half is
+    // unknown. `main` publishes the `/a` arm, and so must this.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CLIENT]: feignClient('@FeignClient(name = "books")\n@RequestMapping({"/a", ApiPaths.V2})'),
+    };
+    assert.deepEqual(await groupConsumers(files), [
+      'DELETE /a/x',
+      'GET /a/',
+      'PATCH /a/items',
+      'POST /a/',
+      'PUT /a/',
+    ]);
+  });
+
+  it('emits no native @RequestLine consumer under @FeignClient(path = ApiPaths.V1)', async () => {
+    // `@RequestLine` routes take the same interface prefix as the Spring
+    // mappings beside them, so an unknown prefix hides both.
+    const client = (feignClientAnnotation: string): string => `package com.example;
+import com.example.ApiPaths;
+${feignClientAnnotation}
+public interface BooksClient {
+  @RequestLine("GET /rl")
+  String rl();
+  @GetMapping("/gm")
+  String gm();
+}`;
+    // Premise: under a literal path both routes are consumers.
+    assert.deepEqual(
+      await groupConsumers({
+        [CONSTS]: SHAPES_CONSTS,
+        [CLIENT]: client('@FeignClient(name = "books", path = "/lit")'),
+      }),
+      ['GET /lit/gm', 'GET /lit/rl'],
+    );
+    assert.deepEqual(
+      await groupConsumers({
+        [CONSTS]: SHAPES_CONSTS,
+        [CLIENT]: client('@FeignClient(name = "books", path = ApiPaths.V1)'),
+      }),
+      [],
+    );
+  });
+
+  it('keeps a @RequestLine consumer of an interface nested in a constant-prefixed class', async () => {
+    // The outer class's `@RequestMapping` is not the nested interface's
+    // prefix: the client calls `GET /rl`, as `main` published. Only the
+    // interface whose prefix is applied may suppress it.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: `package com.example;
+import com.example.ApiPaths;
+@RestController
+@RequestMapping(ApiPaths.V1)
+public class Outer {
+  interface Cl {
+    @feign.RequestLine("GET /rl")
+    void rl();
+  }
+}`,
+    };
+    assert.deepEqual(await groupConsumers(files), ['GET /rl']);
+  });
+});
+
+const shapesController = (annotations: string): string => `package com.example;
+import com.example.ApiPaths;
+${annotations}
+public class BooksController {
+  @GetMapping("")
+  public void litEmpty() {}
+  @PostMapping(ApiPaths.ROOT)
+  public void constEmpty() {}
+  @PutMapping
+  public void noArg() {}
+  @DeleteMapping("/x")
+  public void litX() {}
+  @PatchMapping(ApiPaths.ITEMS)
+  public void constItems() {}
+}`;
+
+describe('an array-form class prefix is not a known single prefix', () => {
+  // `@RequestMapping({...})` registers every method under each element. The
+  // group side emits that cross-product for the literal elements; a constant
+  // element is unknown, so its half is missing, and when every element is a
+  // constant nothing is emitted. Ingestion has no cross-product at all, so it
+  // must not emit the methods unprefixed, whatever the method path shape.
+
+  it('suppresses every route under an array of constants on both sides', async () => {
+    // Premise: the same controller without a prefix emits all five routes.
+    const unprefixed = { [CONSTS]: SHAPES_CONSTS, [CTL]: shapesController('') };
+    assert.equal((await groupProviders(unprefixed)).length, 5);
+    assert.equal(ingestionRoutes(unprefixed).length, 5);
+
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesController('@RequestMapping({ApiPaths.V1, ApiPaths.V2})'),
+    };
+    assert.deepEqual(await groupProviders(files), []);
+    assert.deepEqual(ingestionRoutes(files), []);
+  });
+
+  for (const mapping of [
+    '@RequestMapping({"/a", ApiPaths.V2})',
+    '@RequestMapping({ApiPaths.V2, "/a"})',
+    '@RequestMapping(path = {"/a", ApiPaths.V2})',
+  ]) {
+    it(`keeps the group literal arm of ${mapping}; ingestion emits nothing`, async () => {
+      // Spring serves every method under `/a`, so the group side keeps that
+      // arm, as `main` does; only the constant's half stays missing. Element
+      // order and the named key must not change the answer.
+      const files = { [CONSTS]: SHAPES_CONSTS, [CTL]: shapesController(mapping) };
+      assert.deepEqual(await groupProviders(files), [
+        'DELETE /a/x',
+        'GET /a/',
+        'PATCH /a/items',
+        'POST /a/',
+        'PUT /a/',
+      ]);
+      assert.deepEqual(ingestionRoutes(files), []);
+    });
+  }
+
+  it('ignores constant arrays under the non-route members of the class mapping', async () => {
+    // `produces`, `consumes`, `headers` and `params` are not paths. Their
+    // constant arrays must not make the `/a` prefix look unknown on either side.
+    const literalOnly = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesController('@RequestMapping(path = "/a")'),
+    };
+    const withConstants = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesController(
+        '@RequestMapping(path = "/a", produces = {ApiPaths.JSON}, consumes = {ApiPaths.JSON}, headers = {ApiPaths.H}, params = {ApiPaths.P})',
+      ),
+    };
+    assert.deepEqual(await groupProviders(literalOnly), [
+      'DELETE /a/x',
+      'GET /a/',
+      'PATCH /a/items',
+      'POST /a/',
+      'PUT /a/',
+    ]);
+    assert.deepEqual(ingestionRoutes(literalOnly), [
+      'DELETE /a/x',
+      'GET /a',
+      'PATCH /a/items',
+      'POST /a',
+      'PUT /a',
+    ]);
+    assert.deepEqual(await groupProviders(withConstants), await groupProviders(literalOnly));
+    assert.deepEqual(ingestionRoutes(withConstants), ingestionRoutes(literalOnly));
+  });
+
+  it('keeps the group cross-product under an array of literals; ingestion emits nothing', async () => {
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesController('@RequestMapping({"/a", "/b"})'),
+    };
+    assert.deepEqual(await groupProviders(files), [
+      'DELETE /a/x',
+      'DELETE /b/x',
+      'GET /a/',
+      'GET /b/',
+      'PATCH /a/items',
+      'PATCH /b/items',
+      'POST /a/',
+      'POST /b/',
+      'PUT /a/',
+      'PUT /b/',
+    ]);
+    assert.deepEqual(ingestionRoutes(files), []);
+  });
+
+  for (const mapping of ['@RequestMapping({"", "/"})', '@RequestMapping(value = {"", "/"})']) {
+    it(`reads ${mapping} as the one root prefix it spells on both sides`, async () => {
+      // Every element normalizes to the same prefix, so the array is that
+      // scalar prefix: Spring serves `/x` and `/`, and `main` published them.
+      const files = { [CONSTS]: SHAPES_CONSTS, [CTL]: shapesController(mapping) };
+      const expected = ['DELETE /x', 'GET /', 'PATCH /items', 'POST /', 'PUT /'];
+      assert.deepEqual(ingestionRoutes(files), expected);
+      // The group side emits one copy per element; the set is the same.
+      assert.deepEqual([...new Set(await groupProviders(files))], expected);
+    });
+  }
+
+  it('reads {"/a", "/a/"} as the single prefix /a', async () => {
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesController('@RequestMapping({"/a", "/a/"})'),
+    };
+    assert.deepEqual(ingestionRoutes(files), [
+      'DELETE /a/x',
+      'GET /a',
+      'PATCH /a/items',
+      'POST /a',
+      'PUT /a',
+    ]);
+    // Same routes on the group side, up to the pre-existing trailing slash on
+    // an empty method path (see the empty-constant tests above).
+    assert.deepEqual(
+      [...new Set(await groupProviders(files))],
+      ['DELETE /a/x', 'GET /a/', 'PATCH /a/items', 'POST /a/', 'PUT /a/'],
+    );
+  });
+
+  it('keeps every route without a class prefix, the empty constant as the literal', async () => {
+    // The control: with no type-level prefix nothing is unknown, so nothing is
+    // suppressed, and `POST` (constant `ROOT = ""`) lands where `GET` (literal
+    // `""`) does.
+    const files = { [CONSTS]: SHAPES_CONSTS, [CTL]: shapesController('') };
+    const expected = ['DELETE /x', 'GET /', 'PATCH /items', 'POST /', 'PUT /'];
+    assert.deepEqual(await groupProviders(files), expected);
+    assert.deepEqual(ingestionRoutes(files), expected);
+  });
+});
+
+/** The five shapes in any type declaration: `record R(int x)`, `enum E`, … */
+const shapesType = (annotations: string, declaration: string, firstLine = ''): string =>
+  `package com.example;
+import com.example.ApiPaths;
+${annotations}
+public ${declaration} {${firstLine}
+  @GetMapping("")
+  public void litEmpty() {}
+  @PostMapping(ApiPaths.ROOT)
+  public void constEmpty() {}
+  @PutMapping
+  public void noArg() {}
+  @DeleteMapping("/x")
+  public void litX() {}
+  @PatchMapping(ApiPaths.ITEMS)
+  public void constItems() {}
+}`;
+
+describe('a type-level mapping the extractor cannot read suppresses its routes', () => {
+  // The prefix machinery reads class and interface declarations and a fixed
+  // set of value shapes. Anything else — a record or enum carrying a mapping,
+  // a parenthesized or ternary element — used to look like "no prefix", so
+  // its routes shipped unprefixed. The gate classifies the nearest type's
+  // mapping from the AST and skips when that prefix exists but was not read.
+
+  for (const [name, annotations] of [
+    ['a literal prefix', '@RestController\n@RequestMapping("/api/v1")'],
+    ['a constant prefix', '@RestController\n@RequestMapping(ApiPaths.V1)'],
+    ['an array of constants', '@RestController\n@RequestMapping({ApiPaths.V1, ApiPaths.V2})'],
+  ]) {
+    it(`emits nothing from a record controller under ${name}`, async () => {
+      const files = {
+        [CONSTS]: SHAPES_CONSTS,
+        [CTL]: shapesType(annotations, 'record BooksController(int x)'),
+      };
+      assert.deepEqual(ingestionRoutes(files), []);
+      // The group side emits nothing for a top-level record today, whatever its
+      // mapping: `findEnclosingClass` skips records, so there is no owner.
+      assert.deepEqual(await groupProviders(files), []);
+    });
+  }
+
+  it('keeps a record controller without a mapping, the empty constant as the literal', async () => {
+    // No type-level prefix: nothing is unknown, so the gate keeps whatever
+    // ingestion emits, and `POST` (constant `ROOT = ""`) lands where `GET`
+    // (literal `""`) does.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesType('@RestController', 'record BooksController(int x)'),
+    };
+    const ingestion = ingestionRoutes(files);
+    assert.ok(ingestion.includes('GET /'), `ingestion: ${ingestion.join(', ')}`);
+    assert.equal(ingestion.includes('POST /'), ingestion.includes('GET /'));
+    // The group side emits nothing for a top-level record today, whatever its
+    // mapping: `findEnclosingClass` skips records, so there is no owner.
+    assert.deepEqual(await groupProviders(files), []);
+  });
+
+  it('keeps a record whose mapping has no path member, as one without a mapping', async () => {
+    // `produces` is not a prefix: the routes sit where they would with no
+    // mapping at all, and `main` published them there.
+    const bare = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesType('@RestController', 'record BooksController(int x)'),
+    };
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesType(
+        '@RestController\n@RequestMapping(produces = "application/json")',
+        'record BooksController(int x)',
+      ),
+    };
+    assert.ok(ingestionRoutes(bare).length > 0);
+    assert.deepEqual(ingestionRoutes(files), ingestionRoutes(bare));
+    // The group side emits nothing for a top-level record today, whatever its
+    // mapping: `findEnclosingClass` skips records, so there is no owner.
+    assert.deepEqual(await groupProviders(files), []);
+  });
+
+  it('keeps a nested record when neither type has a prefix member', async () => {
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: `package com.example;
+import com.example.ApiPaths;
+@RestController
+@RequestMapping(produces = {ApiPaths.JSON})
+public class BooksController {
+  @GetMapping("/outer")
+  public void outer() {}
+  public record Inner(int x) {
+    @GetMapping("/inner")
+    public void inner() {}
+  }
+}`,
+    };
+    assert.deepEqual(await groupProviders(files), ['GET /inner', 'GET /outer']);
+    assert.deepEqual(ingestionRoutes(files), ['GET /inner', 'GET /outer']);
+  });
+
+  it('emits nothing from an enum carrying a mapping', async () => {
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesType('@RequestMapping("/e")', 'enum BooksController', '\n  A;'),
+    };
+    assert.deepEqual(ingestionRoutes(files), []);
+    // The group side emits nothing for a top-level enum today, whatever its
+    // mapping: `findEnclosingClass` skips enums, so there is no owner.
+    assert.deepEqual(await groupProviders(files), []);
+  });
+
+  for (const mapping of [
+    '@RequestMapping((ApiPaths.V1))',
+    '@RequestMapping({(ApiPaths.V1)})',
+    '@RequestMapping({ApiPaths.V1 == null ? "/a" : "/b"})',
+  ]) {
+    it(`suppresses every route under ${mapping} on both sides`, async () => {
+      const files = { [CONSTS]: SHAPES_CONSTS, [CTL]: shapesController(mapping) };
+      assert.deepEqual(await groupProviders(files), []);
+      assert.deepEqual(ingestionRoutes(files), []);
+    });
+  }
+
+  it('emits no consumer under @FeignClient(path = (ApiPaths.V1))', async () => {
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CLIENT]: feignClient('@FeignClient(name = "books", path = (ApiPaths.V1))'),
+    };
+    assert.deepEqual(await groupConsumers(files), []);
+  });
+
+  it('does not lend an outer controller prefix to a nested record', async () => {
+    // The nearest type decides: the record's routes are not the controller's,
+    // so they must not ship under `/api/v1`. The outer route is unaffected.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: `package com.example;
+import com.example.ApiPaths;
+@RestController
+@RequestMapping("/api/v1")
+public class BooksController {
+  @GetMapping("/outer")
+  public void outer() {}
+  public record Inner(int x) {
+    @GetMapping("/inner")
+    public void inner() {}
+    @PostMapping(ApiPaths.ROOT)
+    public void innerEmpty() {}
+    @PutMapping
+    public void innerNoArg() {}
+  }
+}`,
+    };
+    assert.deepEqual(await groupProviders(files), ['GET /api/v1/outer']);
+    assert.deepEqual(ingestionRoutes(files), ['GET /api/v1/outer']);
+  });
+
+  it('reads a comment-only array as no prefix on both sides', async () => {
+    // A comment is not an element: `{ /* none */ }` is the empty array, which
+    // Spring reads as no prefix, and `main` published these routes.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesController('@RequestMapping({ /* none */ })'),
+    };
+    const expected = ['DELETE /x', 'GET /', 'PATCH /items', 'POST /', 'PUT /'];
+    assert.deepEqual(await groupProviders(files), expected);
+    assert.deepEqual(ingestionRoutes(files), expected);
+  });
+
+  it('emits no @RequestLine consumer under @FeignClient(path = (ApiPaths.V1))', async () => {
+    // The parenthesized path is captured by no query, so only the type-mapping
+    // gate sees that the prefix exists.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CLIENT]: `package com.example;
+import com.example.ApiPaths;
+@FeignClient(name = "books", path = (ApiPaths.V1))
+public interface BooksClient {
+  @RequestLine("GET /rl")
+  String rl();
+}`,
+    };
+    assert.deepEqual(await groupConsumers(files), []);
+  });
+
+  it('keeps every route when constant arrays sit only under non-route members', async () => {
+    // No `path`: the mapping has no prefix member at all, so neither side may
+    // read the constant `produces`/`consumes`/`headers`/`params` arrays as an
+    // unknown prefix. `main` published these routes unprefixed, which is right.
+    const files = {
+      [CONSTS]: SHAPES_CONSTS,
+      [CTL]: shapesController(
+        '@RequestMapping(produces = {ApiPaths.JSON}, consumes = {ApiPaths.JSON}, headers = {ApiPaths.H}, params = {ApiPaths.P})',
+      ),
+    };
+    const expected = ['DELETE /x', 'GET /', 'PATCH /items', 'POST /', 'PUT /'];
+    assert.deepEqual(await groupProviders(files), expected);
+    assert.deepEqual(ingestionRoutes(files), expected);
   });
 });
