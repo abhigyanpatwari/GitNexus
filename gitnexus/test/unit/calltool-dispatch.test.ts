@@ -3282,6 +3282,25 @@ describe('LocalBackend impact mode (KTD1/KTD5/KTD12)', () => {
     },
   );
 
+  it.each([['Upstream'], ['sideways'], [''], [0], [null]])(
+    'invalid direction %j → structured {error}, never a partial walk',
+    async (bad) => {
+      resolveSingleTarget();
+      const bfsSpy = vi.spyOn(
+        backend as unknown as { _runImpactBFS: LocalBackend['_runImpactBFS'] },
+        '_runImpactBFS',
+      );
+      const result = await backend.callTool('impact', {
+        target: 'main',
+        direction: bad as any,
+      });
+      expect(result.error).toMatch(/Invalid "direction"/);
+      expect(result.risk).toBe('UNKNOWN');
+      // An unknown direction ran a partial walk and reported its count as real.
+      expect(bfsSpy).not.toHaveBeenCalled();
+    },
+  );
+
   it.each([['callgraph'], [undefined]])(
     'line param with mode:%j → structured {error} (line is PDG-only), never a callgraph result',
     async (mode) => {
