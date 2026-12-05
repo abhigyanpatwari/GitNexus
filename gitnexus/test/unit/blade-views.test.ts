@@ -451,6 +451,33 @@ describe('processBlade', () => {
     ]);
   });
 
+  // Both checked against illuminate/view v13.45.0: Blade's `\B@` finds a directive
+  // after another `@`, and `FileViewFinder` reads a run of separators as one.
+  it('finds a directive right after a stored @php or @verbatim block, or after a word and @@', () => {
+    const home = 'resources/views/home.blade.php';
+    const paths = [home, 'resources/views/p/one.blade.php', 'resources/views/p/two.blade.php'];
+    paths.push('resources/views/p/three.blade.php', 'resources/views/p/four.blade.php');
+    const content = `@php $y = 1; @endphp@include('p.one')@verbatim x @endverbatim@include('p.two') a@@include('p.three') @@include('p.four') @@@include('p.five')`;
+    expect(linksOf(paths, home, content)).toEqual([
+      'resources/views/p/one.blade.php',
+      'resources/views/p/three.blade.php',
+      'resources/views/p/two.blade.php',
+    ]);
+  });
+
+  it('reads a run of . and / in a view name as one separator, as the view finder does', () => {
+    const home = 'resources/views/home.blade.php';
+    const paths = [home, 'resources/views/p/one.blade.php', 'resources/views/p/two.blade.php'];
+    paths.push('resources/views/layouts/app.blade.php', 'resources/views/x/b.blade.php');
+    const content = `@include('p..one') @include('p//two') @include('.layouts.app') @include('x/b') @include('p/')`;
+    expect(linksOf(paths, home, content)).toEqual([
+      'resources/views/layouts/app.blade.php',
+      'resources/views/p/one.blade.php',
+      'resources/views/p/two.blade.php',
+      'resources/views/x/b.blade.php',
+    ]);
+  });
+
   it('links a template the compiler breaks exactly as it compiles', () => {
     // Compiled PHP fails php -l: the tag breaks `@include('a.outer', …)`, and
     // Blade resumes after the tag, so the quoted include there compiles.
