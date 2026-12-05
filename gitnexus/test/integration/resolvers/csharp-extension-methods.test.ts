@@ -235,6 +235,13 @@ namespace Shop.App
 
         public long SpanByUnsigned(Order order) => order.Span(5U);
 
+        // An unsuffixed literal takes the first of int, uint, long, ulong that holds it.
+        public long LimitByLargeLiteral(Order order) => order.Limit(2147483648);
+
+        public long SpanByLongLiteral(Order order) => order.Span(4294967296);
+
+        public ulong SpanByHugeLiteral(Order order) => order.Span(9223372036854775808);
+
         // Member lookup for an invocation skips non-invocable members
         // (C# §12.5), so an \`int\` field or \`string\` property does not
         // hide the extension; a delegate field does.
@@ -561,6 +568,18 @@ const ROWS: readonly Row[] = [
     targets: [`Method:${ORDER_EXT}:OrderExtensions.Span#2`],
   },
   { source: 'SpanByUnsigned', member: 'Span', targets: [`Method:${MODELS_FILE}:Order.Span#1`] },
+  // Unsuffixed literals by value: 2147483648 is a `uint`, which Limit(int) cannot take.
+  {
+    source: 'LimitByLargeLiteral',
+    member: 'Limit',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.Limit#2`],
+  },
+  { source: 'SpanByLongLiteral', member: 'Span', targets: [`Method:${MODELS_FILE}:Order.Span#1`] },
+  {
+    source: 'SpanByHugeLiteral',
+    member: 'Span',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.Span#2`],
+  },
   // Same-named fields: only an invocable (delegate) one hides the extension.
   {
     source: 'PriorityField',

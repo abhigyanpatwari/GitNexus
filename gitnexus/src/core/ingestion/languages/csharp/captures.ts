@@ -620,31 +620,36 @@ function realLiteralType(text: string): string {
   return 'double';
 }
 
-const UINT_MAX = 0xffff_ffffn;
-const LONG_MAX = 0x7fff_ffff_ffff_ffffn;
+const INT_MAX = 2_147_483_647n;
+const UINT_MAX = 4_294_967_295n;
+const LONG_MAX = 9_223_372_036_854_775_807n;
 
 /** The value of an integer literal without its suffix (`0x1F`, `0b101`,
  *  `1_000`), or `undefined` when it cannot be read. */
 function integerLiteralValue(digits: string): bigint | undefined {
   try {
-    return BigInt(digits.split('_').join(''));
+    return BigInt(digits.replaceAll('_', ''));
   } catch {
     return undefined;
   }
 }
 
-/** A suffixed integer literal's type (C# §6.4.5.3): `ul` is `ulong`; `u` is
- *  `uint` and `l` is `long`, or `ulong` when the value does not fit. An
- *  unsuffixed literal is typed `int`; its value is not read here. */
+/** An integer literal's type (C# §6.4.5.3): the first type its suffix allows
+ *  that can hold its value. No suffix allows `int`, `uint`, `long`, `ulong`;
+ *  `u` allows `uint`, `ulong`; `l` allows `long`, `ulong`; `ul` is `ulong`.
+ *  A value that cannot be read keeps the first of them. */
 function integerLiteralType(text: string): string {
   // Hex and binary digits never include `u` or `l`.
   const suffix = text.slice(-2).toLowerCase();
   const isLong = suffix.includes('l');
   const isUnsigned = suffix.includes('u');
-  if (isLong === isUnsigned) return isLong ? 'ulong' : 'int';
-  const value = integerLiteralValue(text.slice(0, -1));
-  if (value !== undefined && value > (isLong ? LONG_MAX : UINT_MAX)) return 'ulong';
-  return isLong ? 'long' : 'uint';
+  if (isLong && isUnsigned) return 'ulong';
+  const value = integerLiteralValue(isLong || isUnsigned ? text.slice(0, -1) : text) ?? 0n;
+  if (value > LONG_MAX) return 'ulong';
+  if (isLong) return 'long';
+  if (value > UINT_MAX) return isUnsigned ? 'ulong' : 'long';
+  if (isUnsigned) return 'uint';
+  return value > INT_MAX ? 'uint' : 'int';
 }
 
 /** Infer a C# argument's static type from literal / constructor
