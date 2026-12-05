@@ -1001,7 +1001,8 @@ export function sinkBarrierArgMatch(
   // Providers that omit argBare cannot prove the arg is a pure property use
   // (`data.host + data` looks like a lone `host` member-read without bare meta).
   if (site?.argBare === undefined) return { kind: 'underKill' };
-  if (bareBindingsAtArg(sites, siteIndex, argPos).includes(bindingIdx)) return { kind: 'underKill' };
+  if (bareBindingsAtArg(sites, siteIndex, argPos).includes(bindingIdx))
+    return { kind: 'underKill' };
   return { kind: 'property', property: props[0] };
 }
 
@@ -1441,7 +1442,12 @@ export function subjectBindingAssignedOnValidatedPath(
  * Skips strings/comments/templates. A bare `/` (regex vs division — same as
  * {@link codeIndices}) aborts as unreadable → -1 so callers under-kill.
  */
-function balancedCloserIndex(text: string, open: number, openCh: '[' | '(', closeCh: ']' | ')'): number {
+function balancedCloserIndex(
+  text: string,
+  open: number,
+  openCh: '[' | '(',
+  closeCh: ']' | ')',
+): number {
   if (text[open] !== openCh) return -1;
   let depth = 0;
   for (let i = open; i < text.length; ) {
@@ -1514,10 +1520,7 @@ function computedMemberWriteIndex(text: string, receiver: string): number {
     pushComputedMemberWrite(text, idxs, recvAt, recvAt, { requireAssignOrUpdate: true });
   }
   // Prefix update: `++recv[…]` / `--recv[…]`.
-  const prefixRe = new RegExp(
-    String.raw`(?:\+\+|--)\s*(?<![A-Za-z0-9_$])${escapedRecv}\s*\[`,
-    'g',
-  );
+  const prefixRe = new RegExp(String.raw`(?:\+\+|--)\s*(?<![A-Za-z0-9_$])${escapedRecv}\s*\[`, 'g');
   for (const m of text.matchAll(prefixRe)) {
     const at = m.index ?? -1;
     if (at < 0) continue;
@@ -1665,6 +1668,55 @@ function computedReceiverCallIndices(
   return idxs;
 }
 
+/** Blank `text[from, to)` in `out`, keeping newlines so line structure survives. */
+function blankSpan(out: string[], text: string, from: number, to: number): void {
+  for (let k = from; k < to; k++) if (text[k] !== '\n') out[k] = ' ';
+}
+
+/**
+ * Blank the literal parts of the template at `i`, keeping each `${…}` body
+ * (code). Returns the index past the template.
+ */
+function maskTemplate(text: string, out: string[], i: number): number {
+  const end = advancePastTemplate(text, i);
+  let j = i + 1;
+  while (j < end - 1) {
+    if (text[j] === '$' && text[j + 1] === '{') {
+      j = advancePastTemplateExpression(text, j + 2);
+    } else {
+      const width = text[j] === '\\' ? 2 : 1;
+      blankSpan(out, text, j, j + width);
+      j += width;
+    }
+  }
+  return end;
+}
+
+/**
+ * `text` with comment text and the contents of strings and templates blanked
+ * (quotes and `${…}` code kept, same length), so a mutation named only inside
+ * a literal (`const note = "mutate(req)"`) is not read as code. Text this scan
+ * cannot read (a regex literal or division) is returned as is: under-kill.
+ */
+function maskNonCode(text: string): string {
+  const out = [...text];
+  let i = 0;
+  while (i < text.length) {
+    const next = advancePastStringOrComment(text, i);
+    if (next === i) {
+      if (text[i] === '/') return text;
+      i += 1;
+    } else if (text[i] === '`') {
+      i = maskTemplate(text, out, i);
+    } else {
+      const quoted = text[i] === "'" || text[i] === '"';
+      blankSpan(out, text, quoted ? i + 1 : i, quoted ? next - 1 : next);
+      i = next;
+    }
+  }
+  return out.join('');
+}
+
 /**
  * Indices of calls that mention `receiver` in the callee or args
  * (`mutate(req)`, `mutate(makeArg(), req)`, `req.mutate()`, `req[m]()`).
@@ -1739,11 +1791,14 @@ function otherChannelMutationIndex(
   callChannel: CallChannelScan,
 ): number {
   const idxs: number[] = [];
-  pushNameMutationChannels(text, receiver, callChannel, idxs);
+  // Calls, `Object.assign` and `delete` are read from code only; the member
+  // writes below keep the literal keys they match (`r['body'] =`).
+  const code = maskNonCode(text);
+  pushNameMutationChannels(code, receiver, callChannel, idxs);
   // Aliases: same call/assign/delete arms, plus member / bare writes (`r.body =`).
   for (const alias of aliasNames) {
     if (alias === receiver) continue;
-    pushNameMutationChannels(text, alias, callChannel, idxs);
+    pushNameMutationChannels(code, alias, callChannel, idxs);
     if (prop) {
       const i = memberPropertyWriteIndex(text, alias, prop);
       if (i >= 0) idxs.push(i);
@@ -1758,9 +1813,10 @@ function otherChannelMutationIndex(
 /**
  * Call-channel scan mode for one validated-path block relative to the sink.
  *
- * When the sink `(` cannot be pinned, exclude only the *last* same-leaf `(`
- * (trusted or rough) so an earlier same-leaf mutation still invalidates while
- * the trailing sink does not self-match (#4424).
+ * When the sink `(` cannot be pinned, exclude only the sink's own same-leaf `(`
+ * (its ordinal when the rough count agrees with the sites, else the last) so an
+ * earlier same-leaf mutation still invalidates while the sink does not
+ * self-match (#4424).
  */
 function callChannelForBlock(
   block: FunctionCfg['blocks'][number],
@@ -1773,11 +1829,18 @@ function callChannelForBlock(
   const call = block.statements?.[sinkPoint.stmtIndex]?.sites?.[sinkSiteIndex];
   if (call?.kind !== 'call' || !call.callee) return { kind: 'all' };
   const leaf = calleeLeaf(call.callee);
-  const opens = leafCallOpens(block.text, leaf);
-  const candidates = opens ?? roughLeafCallOpens(block.text, leaf);
-  const last = candidates.at(-1);
-  if (last === undefined) return { kind: 'all' };
-  return { kind: 'excludeOpens', opens: [last] };
+  const candidates = leafCallOpens(block.text, leaf) ?? roughLeafCallOpens(block.text, leaf);
+  // The sink is the k-th same-leaf open when the count agrees with the sites;
+  // otherwise the last one (a trailing sink is the common shape).
+  const { before, total } = sameLeafCallSites(
+    block.statements ?? [],
+    leaf,
+    sinkPoint,
+    sinkSiteIndex,
+  );
+  const sink = candidates.length === total ? candidates[before] : candidates.at(-1);
+  if (sink === undefined) return { kind: 'all' };
+  return { kind: 'excludeOpens', opens: [sink] };
 }
 
 /**
@@ -1831,7 +1894,7 @@ function aliasesOnValidatedPath(
   const texts: string[] = [];
   for (const blockIndex of validatedRegionBlocks(index, controller)) {
     const text = cfg.blocks[blockIndex]?.text;
-    if (text) texts.push(text);
+    if (text) texts.push(maskNonCode(text));
   }
   const aliases = new Set<string>();
   let frontier = [receiver];

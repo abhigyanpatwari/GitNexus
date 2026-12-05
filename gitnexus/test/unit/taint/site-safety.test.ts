@@ -115,13 +115,13 @@ describe('hasTaintSafeSites — malformed indices reject', () => {
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.args = [[[0, 1, 2]]])))).toBe(false);
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.args = [['x']])))).toBe(false);
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.args = [0])))).toBe(false);
-    expect(hasTaintSafeSites(mutateFirstSite((s) => (s.argBare = [42] as unknown as number[][])))).toBe(
-      false,
-    );
+    expect(
+      hasTaintSafeSites(mutateFirstSite((s) => (s.argBare = [42] as unknown as number[][]))),
+    ).toBe(false);
     expect(hasTaintSafeSites(mutateFirstSite((s) => (s.argBare = [[999]])))).toBe(false);
-    expect(hasTaintSafeSites(mutateFirstSite((s) => (s.argBare = [['x'] as unknown as number[]])))).toBe(
-      false,
-    );
+    expect(
+      hasTaintSafeSites(mutateFirstSite((s) => (s.argBare = [['x'] as unknown as number[]]))),
+    ).toBe(false);
   });
 
   it('out-of-range resultDefs / parent / spread / kind / callee', () => {
