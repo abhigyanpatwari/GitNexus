@@ -621,7 +621,7 @@ export class WikiGenerator {
     const edited = groupAgain ? null : await this.readSavedTree('module_tree.json');
     if (edited) {
       this.onProgress('grouping', 25, 'Using edited module tree');
-      return edited;
+      return this.repairSavedTreeSlugs(edited, 'module_tree.json');
     }
 
     // Check for existing immutable snapshot (resumability)
@@ -629,7 +629,7 @@ export class WikiGenerator {
     const snapshot = groupAgain ? null : await this.readSavedTree('first_module_tree.json');
     if (snapshot) {
       this.onProgress('grouping', 25, 'Using existing module tree (resuming)');
-      return snapshot;
+      return this.repairSavedTreeSlugs(snapshot, 'first_module_tree.json');
     }
 
     this.onProgress('grouping', 15, 'Grouping files into modules (LLM)...');
@@ -1683,6 +1683,118 @@ export class WikiGenerator {
       .replace(/[^a-z0-9]+/g, '-')
       .replace(/^-+|-+$/g, '')
       .slice(0, MAX_SLUG_LENGTH);
+  }
+
+  /** Fix missing or duplicate slugs in a loaded tree and move any already-written pages. */
+  private async repairSavedTreeSlugs(
+    tree: ModuleTreeNode[],
+    sourceFile: string,
+  ): Promise<ModuleTreeNode[]> {
+    const nodes: ModuleTreeNode[] = [];
+    const collect = (items: ModuleTreeNode[]) => {
+      for (const node of items) {
+        nodes.push(node);
+        if (node.children?.length) collect(node.children);
+      }
+    };
+    collect(tree);
+
+    const taken = new Set<string>(['overview']);
+    const needsSlug: ModuleTreeNode[] = [];
+    const oldSlugs = new Map<ModuleTreeNode, string>();
+
+    for (const node of nodes) {
+      const raw = typeof node.slug === 'string' ? node.slug : '';
+      oldSlugs.set(node, raw);
+      const key = raw.trim().toLowerCase();
+      if (!key || taken.has(key)) {
+        needsSlug.push(node);
+      } else {
+        taken.add(key);
+      }
+    }
+
+    if (needsSlug.length === 0) return tree;
+
+    for (const node of needsSlug) {
+      node.slug = this.allocateUniqueSlug(node.name, taken);
+    }
+
+    await this.renameReallocatedPages(nodes, oldSlugs);
+    await fs.writeFile(
+      path.join(this.wikiDir, sourceFile),
+      JSON.stringify(tree, null, 2),
+      'utf-8',
+    );
+    return tree;
+  }
+
+  private allocateUniqueSlug(name: string, taken: Set<string>): string {
+    const base = this.slugify(name) || 'module';
+    if (!taken.has(base)) {
+      taken.add(base);
+      return base;
+    }
+    let n = 2;
+    while (true) {
+      const suffix = `-${n}`;
+      let stem = Array.from(base)
+        .slice(0, Math.max(1, MAX_SLUG_LENGTH - suffix.length))
+        .join('');
+      while (stem.endsWith('-')) stem = stem.slice(0, -1);
+      const candidate = `${stem || 'module'}${suffix}`;
+      if (!taken.has(candidate)) {
+        taken.add(candidate);
+        return candidate;
+      }
+      n += 1;
+    }
+  }
+
+  private async renameReallocatedPages(
+    nodes: ModuleTreeNode[],
+    oldSlugs: Map<ModuleTreeNode, string>,
+  ): Promise<void> {
+    const byOldSlugKey = new Map<string, ModuleTreeNode[]>();
+    for (const node of nodes) {
+      const key = (oldSlugs.get(node) ?? '').trim().toLowerCase();
+      const group = byOldSlugKey.get(key) ?? [];
+      group.push(node);
+      byOldSlugKey.set(key, group);
+    }
+
+    for (const [oldSlugKey, claimants] of byOldSlugKey) {
+      if (!claimants.some((node) => node.slug !== oldSlugs.get(node))) continue;
+
+      for (const rawOldSlug of new Set(claimants.map((node) => oldSlugs.get(node) ?? ''))) {
+        const oldPath = path.join(this.wikiDir, `${rawOldSlug}.md`);
+        let firstLine: string;
+        try {
+          const content = await fs.readFile(oldPath, 'utf-8');
+          firstLine = content.split(/\r?\n/, 1)[0];
+        } catch {
+          continue;
+        }
+
+        const owner = claimants.find((node) => firstLine === `# ${node.name}`);
+        if (owner) {
+          if (owner.slug.toLowerCase() === oldSlugKey) continue;
+          await this.movePageIfFree(oldPath, owner.slug);
+          continue;
+        }
+
+        // Don't move overview.md or an active page unless its heading belongs to a moved module.
+        if (oldSlugKey === 'overview') continue;
+        if (claimants.some((node) => node.slug.toLowerCase() === oldSlugKey)) continue;
+        await this.movePageIfFree(oldPath, claimants[0].slug);
+      }
+    }
+  }
+
+  private async movePageIfFree(oldPath: string, newSlug: string): Promise<void> {
+    const newPath = path.join(this.wikiDir, `${newSlug}.md`);
+    if (await this.fileExists(newPath)) return;
+    await fs.rename(oldPath, newPath);
   }
 
   /**
