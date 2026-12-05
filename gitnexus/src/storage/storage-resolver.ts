@@ -926,26 +926,44 @@ const probeExistingDirWritable = async (dir: string): Promise<void> => {
   }
 };
 
+/** `stat` called this path missing; if `lstat` still sees it, it is a dangling symlink and nothing can be created through it. */
+const rejectDanglingSymlink = async (target: string): Promise<void> => {
+  let link: fs.Stats | undefined;
+  try {
+    link = await fsp.lstat(target);
+  } catch (err) {
+    // Gone between the two calls: nothing to reject. Any other failure is real.
+    if (isMissingFilesystemError(err)) return;
+    if (isNonWritableFsError(err)) throw new StorageNotWritableError(target, err);
+    throw err;
+  }
+  if (link?.isSymbolicLink()) {
+    throw new InvalidStoragePathError(
+      `Index storage path crosses a dangling symbolic link: ${target}`,
+    );
+  }
+};
+
+// Climbs one ancestor per call: each step needs the previous step's answer.
 const findNearestExistingDir = async (startDir: string): Promise<string> => {
-  let current = path.resolve(startDir);
-  while (true) {
-    try {
-      const stat = await fsp.stat(current);
-      if (!stat.isDirectory()) {
-        throw new InvalidStoragePathError(`Index storage ancestor is not a directory: ${current}`);
-      }
-      return current;
-    } catch (err) {
-      if (isNonWritableFsError(err)) {
-        throw new StorageNotWritableError(current, err);
-      }
-      if (!isMissingFilesystemError(err)) throw err;
-      const parent = path.dirname(current);
-      if (parent === current) {
-        throw err;
-      }
-      current = parent;
+  const current = path.resolve(startDir);
+  try {
+    const stat = await fsp.stat(current);
+    if (!stat.isDirectory()) {
+      throw new InvalidStoragePathError(`Index storage ancestor is not a directory: ${current}`);
     }
+    return current;
+  } catch (err) {
+    if (isNonWritableFsError(err)) {
+      throw new StorageNotWritableError(current, err);
+    }
+    if (!isMissingFilesystemError(err)) throw err;
+    await rejectDanglingSymlink(current);
+    const parent = path.dirname(current);
+    if (parent === current) {
+      throw err;
+    }
+    return findNearestExistingDir(parent);
   }
 };
 
@@ -955,6 +973,7 @@ const findNearestExistingDir = async (startDir: string): Promise<string> => {
  */
 export const probeStoragePathWritable = async (storagePath: string): Promise<void> => {
   const resolved = validateConfiguredStoragePath(storagePath);
+
   let stat: fs.Stats;
   try {
     stat = await fsp.stat(resolved);
@@ -963,6 +982,7 @@ export const probeStoragePathWritable = async (storagePath: string): Promise<voi
       throw new StorageNotWritableError(resolved, err);
     }
     if (!isMissingFilesystemError(err)) throw err;
+    await rejectDanglingSymlink(resolved);
     const ancestor = await findNearestExistingDir(path.dirname(resolved));
     let tempDir: string | undefined;
     try {
