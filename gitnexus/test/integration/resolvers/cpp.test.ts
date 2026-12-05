@@ -4761,3 +4761,34 @@ void callTopConstPtr() {
     ]);
   });
 });
+
+describe('C++ overload resolution — function call spelled like a class (#4418)', () => {
+  // g++ -std=c++20: `take(Widget())` calls the global function `const char* Widget()`
+  // and picks take(const char*). `other::Widget` is an unrelated class with `operator int()`.
+  const fixture = useFixture('cpp-call-hidden-class-name', {
+    'main.cpp': `#include <cstdio>
+namespace other {
+struct Widget {
+  operator int() const { return 7; }
+};
+}
+
+const char* Widget() { return "s"; }
+
+void take(int) { std::puts("take(int)"); }
+void take(const char*) { std::puts("take(const char*)"); }
+
+void caller() { take(Widget()); }
+
+int main() { caller(); }
+`,
+  });
+
+  it('does not pick take(int) through the unrelated class Widget', () => {
+    const res = fixture();
+    const targets = getRelationships(res, 'CALLS')
+      .filter((c) => c.source === 'caller' && c.target === 'take')
+      .map((c) => res.graph.getNode(c.rel.targetId)?.properties.parameterTypes);
+    expect(targets).not.toContainEqual(['int']);
+  });
+});

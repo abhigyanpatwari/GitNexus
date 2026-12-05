@@ -795,4 +795,36 @@ describe('C++ conversion operators and temporary arg types (#1893 A3)', () => {
 
     expect(argTypes).toEqual([['Celsius'], ['Celsius'], ['TempUnion'], ['']]);
   });
+
+  it('does not type a call to a function as a class temporary when a function hides the class', () => {
+    const matches = emitCppScopeCaptures(
+      `
+        namespace other { struct Widget {}; }
+        int Widget();
+        struct Gadget { Gadget(); };
+        namespace factory { int Sprocket(); }
+        struct Sprocket {};
+        void log(int);
+        void test() {
+          log(Widget());
+          log(Gadget());
+          log(Sprocket());
+        }
+      `,
+      'hidden.cpp',
+    );
+    const argTypes = matches
+      .filter(
+        (m) =>
+          m['@reference.call.free'] !== undefined &&
+          m['@reference.name']?.text === 'log' &&
+          m['@reference.parameter-types'] !== undefined,
+      )
+      .map((m) => JSON.parse(m['@reference.parameter-types']?.text ?? '[]'));
+
+    // `Widget()` calls the global function (the class is in another namespace);
+    // a constructor does not hide its class; a function in another namespace
+    // does not hide a class the call site can see.
+    expect(argTypes).toEqual([[''], ['Gadget'], ['Sprocket']]);
+  });
 });

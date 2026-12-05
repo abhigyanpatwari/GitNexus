@@ -1604,6 +1604,8 @@ interface CppFileLookupIndex {
   enumNames: Set<string> | null;
   classNames: Set<string> | null;
   qualifiedClassNames: Set<string> | null;
+  /** Free/member function name -> scopes (`ns::Cls`, `''` for global) that declare it. */
+  functionScopes: Map<string, Set<string>> | null;
   scopeDecls: Map<number, Map<string, SyntaxNode>>;
   fnParams: Map<number, Map<string, SyntaxNode> | null>;
 }
@@ -1612,6 +1614,7 @@ let fileLookupIndex: CppFileLookupIndex = {
   enumNames: null,
   classNames: null,
   qualifiedClassNames: null,
+  functionScopes: null,
   scopeDecls: new Map(),
   fnParams: new Map(),
 };
@@ -1621,6 +1624,7 @@ function resetCppFileLookupIndex(): void {
     enumNames: null,
     classNames: null,
     qualifiedClassNames: null,
+    functionScopes: null,
     scopeDecls: new Map(),
     fnParams: new Map(),
   };
@@ -1838,12 +1842,35 @@ function enclosingCppTypeScopeParts(node: SyntaxNode): string[] {
   return parts;
 }
 
+/**
+ * Record the scope a plain-identifier function is declared in. A function hides a
+ * class of the same name in that scope, so `Widget()` there calls the function.
+ * Constructors (`Widget()` inside `struct Widget`) declare no such function.
+ */
+function recordFunctionScope(
+  declarator: SyntaxNode,
+  functionScopes: Map<string, Set<string>>,
+): void {
+  const nameNode = declarator.childForFieldName('declarator');
+  if (nameNode?.type !== 'identifier') return;
+  const scopeParts = enclosingCppTypeScopeParts(declarator);
+  if (scopeParts[scopeParts.length - 1] === nameNode.text) return;
+  const scopes = functionScopes.get(nameNode.text) ?? new Set<string>();
+  scopes.add(scopeParts.join('::'));
+  functionScopes.set(nameNode.text, scopes);
+}
+
 function collectNodeTypeNames(
   cur: SyntaxNode,
   enumNames: Set<string>,
   classNames: Set<string>,
   qualifiedClassNames: Set<string>,
+  functionScopes: Map<string, Set<string>>,
 ): void {
+  if (cur.type === 'function_declarator') {
+    recordFunctionScope(cur, functionScopes);
+    return;
+  }
   const nameNode = cur.childForFieldName('name');
   if (nameNode === null) return;
   if (cur.type === 'enum_specifier') {
@@ -1864,16 +1891,19 @@ function ensureTypeNamesIndexed(node: SyntaxNode): {
   enumNames: Set<string>;
   classNames: Set<string>;
   qualifiedClassNames: Set<string>;
+  functionScopes: Map<string, Set<string>>;
 } {
   if (
     fileLookupIndex.enumNames !== null &&
     fileLookupIndex.classNames !== null &&
-    fileLookupIndex.qualifiedClassNames !== null
+    fileLookupIndex.qualifiedClassNames !== null &&
+    fileLookupIndex.functionScopes !== null
   ) {
     return {
       enumNames: fileLookupIndex.enumNames,
       classNames: fileLookupIndex.classNames,
       qualifiedClassNames: fileLookupIndex.qualifiedClassNames,
+      functionScopes: fileLookupIndex.functionScopes,
     };
   }
   let root: SyntaxNode = node;
@@ -1881,11 +1911,12 @@ function ensureTypeNamesIndexed(node: SyntaxNode): {
   const enumNames = new Set<string>();
   const classNames = new Set<string>();
   const qualifiedClassNames = new Set<string>();
+  const functionScopes = new Map<string, Set<string>>();
   const stack: SyntaxNode[] = [root];
   while (stack.length > 0) {
     const cur = stack.pop();
     if (cur === undefined) continue;
-    collectNodeTypeNames(cur, enumNames, classNames, qualifiedClassNames);
+    collectNodeTypeNames(cur, enumNames, classNames, qualifiedClassNames, functionScopes);
     for (let i = 0; i < cur.childCount; i++) {
       const child = cur.child(i);
       if (child !== null) stack.push(child);
@@ -1894,7 +1925,8 @@ function ensureTypeNamesIndexed(node: SyntaxNode): {
   fileLookupIndex.enumNames = enumNames;
   fileLookupIndex.classNames = classNames;
   fileLookupIndex.qualifiedClassNames = qualifiedClassNames;
-  return { enumNames, classNames, qualifiedClassNames };
+  fileLookupIndex.functionScopes = functionScopes;
+  return { enumNames, classNames, qualifiedClassNames, functionScopes };
 }
 
 function isKnownEnumName(node: SyntaxNode, typeName: string): boolean {
@@ -1907,7 +1939,17 @@ function isKnownEnumName(node: SyntaxNode, typeName: string): boolean {
 
 function isKnownClassName(node: SyntaxNode, typeName: string): boolean {
   if (typeName === '' || typeName === 'unknown') return false;
-  return ensureTypeNamesIndexed(node).classNames.has(typeName);
+  const { classNames, functionScopes } = ensureTypeNamesIndexed(node);
+  if (!classNames.has(typeName)) return false;
+  // A same-named function visible from the call site hides the class: `Widget()`
+  // calls the function, so it is not a temporary of the class.
+  const hidingScopes = functionScopes.get(typeName);
+  if (hidingScopes === undefined) return true;
+  const scopeParts = enclosingCppTypeScopeParts(node);
+  for (let depth = scopeParts.length; depth >= 0; depth--) {
+    if (hidingScopes.has(scopeParts.slice(0, depth).join('::'))) return false;
+  }
+  return true;
 }
 
 function isKnownQualifiedClassName(node: SyntaxNode, qualifiedName: string): boolean {
