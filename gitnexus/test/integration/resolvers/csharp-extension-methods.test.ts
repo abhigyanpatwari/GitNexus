@@ -43,6 +43,8 @@ const MODELS = `namespace Shop.Models
         public decimal Weigh(long grams) { return grams; }
         // Takes a \`decimal\` literal but not a \`double\` or \`float\` one.
         public decimal Scale(decimal factor) { return factor; }
+        // Takes \`5\` but not the \`long\` literal \`1000L\`.
+        public int Limit(int max) { return max; }
         // Not invocable, so they do not hide Priority() and Caption() below.
         public int Priority;
         public string Caption { get; set; }
@@ -83,6 +85,10 @@ namespace Shop.Extensions
         public static string Badge(this Order order, int code) => "code";
         public static decimal Weigh(this Order order, int grams) => grams;
         public static double Scale(this Order order, double factor) => factor;
+        public static long Limit(this Order order, long max) => max;
+        // A \`float\` converts to \`double\` but not to \`decimal\`.
+        public static double Gauge(this Order order, double value) => value;
+        public static decimal Gauge(this Order order, decimal value) => value;
         public static int Priority(this Order order) => 1;
         public static string Caption(this Order order) => "caption";
         public static int Score(this Order order) => 0;
@@ -186,6 +192,13 @@ namespace Shop.App
         public double ScaleByDouble(Order order) => order.Scale(1.5);
 
         public double ScaleByFloat(Order order) => order.Scale(1.5f);
+
+        // Integer literals by suffix: \`1000L\` is a \`long\`, which Limit(int) cannot take.
+        public long LimitByLong(Order order) => order.Limit(1000L);
+
+        public int LimitByInt(Order order) => order.Limit(5);
+
+        public double GaugeByFloat(Order order) => order.Gauge(1.5f);
 
         // Member lookup for an invocation skips non-invocable members
         // (C# §12.5), so an \`int\` field or \`string\` property does not
@@ -313,6 +326,36 @@ namespace Shop.Extensions
 }
 `;
 
+// \`global::\` names the root namespace: inside \`Shop.Rooted\`, the
+// \`Shop.Models.Order\` below would bind to \`Shop.Rooted.Shop.Models.Order\`.
+const ROOTED = `namespace Shop.Rooted.Shop.Models
+{
+    public class Order
+    {
+    }
+}
+
+namespace Shop.Rooted
+{
+    public static class RootedExtensions
+    {
+        public static string Pin(this global::Shop.Models.Order order) => "global";
+    }
+}
+`;
+
+const ROOTED_CALLER = `using Shop.Models;
+using Shop.Rooted;
+
+namespace Shop.App
+{
+    public class Pinning
+    {
+        public string PinOrder(Order order) => order.Pin();
+    }
+}
+`;
+
 const DISPATCH = `using Shop.Models;
 using Shop.Extensions;
 
@@ -345,6 +388,7 @@ const ORDER_EXT = 'Extensions/OrderExtensions.cs';
 const OTHER_EXT = 'Other/MoreOrderExtensions.cs';
 const MODELS_FILE = 'Models/Models.cs';
 const QUALIFIED_FILE = 'Extensions/QualifiedExtensions.cs';
+const ROOTED_FILE = 'Rooted/RootedExtensions.cs';
 
 const ROWS: readonly Row[] = [
   {
@@ -444,6 +488,17 @@ const ROWS: readonly Row[] = [
     member: 'Scale',
     targets: [`Method:${ORDER_EXT}:OrderExtensions.Scale#2`],
   },
+  {
+    source: 'LimitByLong',
+    member: 'Limit',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.Limit#2`],
+  },
+  { source: 'LimitByInt', member: 'Limit', targets: [`Method:${MODELS_FILE}:Order.Limit#1`] },
+  {
+    source: 'GaugeByFloat',
+    member: 'Gauge',
+    targets: [`Method:${ORDER_EXT}:OrderExtensions.Gauge#2~Order,double`],
+  },
   // Same-named fields: only an invocable (delegate) one hides the extension.
   {
     source: 'PriorityField',
@@ -507,6 +562,13 @@ const ROWS: readonly Row[] = [
     targets: [`Method:${QUALIFIED_FILE}:QualifiedExtensions.Note#1`],
   },
   { source: 'RetireModelOrder', member: 'Retire', targets: [] },
+  // \`global::Shop.Models.Order\` is the root \`Shop.Models.Order\`, not the
+  // \`Shop.Rooted.Shop.Models.Order\` a relative lookup would find first.
+  {
+    source: 'PinOrder',
+    member: 'Pin',
+    targets: [`Method:${ROOTED_FILE}:RootedExtensions.Pin#1`],
+  },
   // An array \`this\` type does not extend its element type.
   { source: 'CountOne', member: 'Count', targets: [] },
   { source: 'CellsOne', member: 'Cells', targets: [] },
@@ -541,6 +603,8 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.CSharp))(
       'Models/Shipment.Tracking.cs': SHIPMENT_B,
       [QUALIFIED_FILE]: QUALIFIED_EXT,
       'App/Dispatch.cs': DISPATCH,
+      [ROOTED_FILE]: ROOTED,
+      'App/Pinning.cs': ROOTED_CALLER,
     });
 
     it.each(ROWS)('$member called from $source reaches $targets', ({ source, member, targets }) => {

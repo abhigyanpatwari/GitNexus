@@ -80,27 +80,41 @@ function isArrayType(type: string): boolean {
   return withoutNullable.endsWith(']');
 }
 
-/** The `this` parameter's type as written, without `this`, `global::`,
- *  generic arguments or nullability (`Shop.Models.Order` for
- *  `this global::Shop.Models.Order?`). `undefined` when it is not a `this`
- *  parameter, or when it is an array type: `this Order[]` extends `Order[]`,
- *  not `Order`, and an array receiver never resolves to a workspace class. */
+/** Prefix of a type name rooted at the global namespace. */
+const GLOBAL_ALIAS = 'global::';
+
+/** The `this` parameter's type as written, without `this`, generic
+ *  arguments or nullability (`global::Shop.Models.Order` for
+ *  `this global :: Shop.Models.Order?`). A `global::` root is kept, because
+ *  it changes where the name is looked up. `undefined` when it is not a
+ *  `this` parameter, or when it is an array type: `this Order[]` extends
+ *  `Order[]`, not `Order`, and an array receiver never resolves to a
+ *  workspace class. */
 function extensionReceiverTypeSpelling(parameterType: string): string | undefined {
   if (!THIS_PARAMETER.test(parameterType)) return undefined;
   let type = parameterType.replace(THIS_PARAMETER, '').trim();
   if (isArrayType(type)) return undefined;
-  type = type.replace(/^global\s*::\s*/u, '');
+  type = type.replace(/^global\s*::\s*/u, GLOBAL_ALIAS);
   const generic = type.indexOf('<');
   if (generic >= 0) type = type.slice(0, generic);
   type = type.replace(/[?\s]/gu, '');
   return type.length > 0 ? type : undefined;
 }
 
+/** Last name in a type spelling (`Order` for `global::Shop.Models.Order`). */
+function lastTypeSegment(spelling: string): string | undefined {
+  const unrooted = spelling.startsWith(GLOBAL_ALIAS)
+    ? spelling.slice(GLOBAL_ALIAS.length)
+    : spelling;
+  const simple = unrooted.split('.').at(-1);
+  return simple !== undefined && simple.length > 0 ? simple : undefined;
+}
+
 /** Simple type name of a parameter spelling: drops `this`, qualification,
  *  generic arguments and nullability. `undefined` for array types. */
 export function extensionReceiverTypeName(parameterType: string): string | undefined {
-  const simple = extensionReceiverTypeSpelling(parameterType)?.split('.').at(-1);
-  return simple !== undefined && simple.length > 0 ? simple : undefined;
+  const spelling = extensionReceiverTypeSpelling(parameterType);
+  return spelling === undefined ? undefined : lastTypeSegment(spelling);
 }
 
 function simpleName(def: SymbolDefinition): string | undefined {
@@ -155,8 +169,9 @@ function resolveQualifiedTypeKey(
 /** Full name of the class a `this` type spelling names, resolved where the
  *  extension method is declared. A simple name binds through that scope's
  *  usings and enclosing namespaces; a qualified name is matched by namespace,
- *  never by its last segment alone. `undefined` when the type is not declared
- *  in the workspace. */
+ *  never by its last segment alone; a `global::` name is looked up from the
+ *  root namespace only. `undefined` when the type is not declared in the
+ *  workspace. */
 function resolveReceiverTypeKey(
   spelling: string,
   declaringScope: ScopeId,
@@ -164,6 +179,10 @@ function resolveReceiverTypeKey(
   scopes: ScopeResolutionIndexes,
   typeKeys: ReadonlySet<string>,
 ): string | undefined {
+  if (spelling.startsWith(GLOBAL_ALIAS)) {
+    const rooted = spelling.slice(GLOBAL_ALIAS.length);
+    return typeKeys.has(rooted) ? rooted : undefined;
+  }
   if (spelling.includes('.')) {
     return resolveQualifiedTypeKey(spelling, declaringNamespace, typeKeys);
   }
@@ -195,7 +214,7 @@ function toCandidate(
   // `this Shop.Legacy.Order`); the declared spelling keeps the namespace.
   const first = def.declaredParameterTypes?.[0] ?? def.parameterTypes?.[0];
   const spelling = first === undefined ? undefined : extensionReceiverTypeSpelling(first);
-  const receiverType = spelling?.split('.').at(-1);
+  const receiverType = spelling === undefined ? undefined : lastTypeSegment(spelling);
   if (spelling === undefined || receiverType === undefined) return undefined;
   // `this T source` on a generic method binds any receiver; matching `T` by
   // name would invent edges, so generic receivers stay with the shared path.
@@ -287,14 +306,20 @@ function acceptsCall(def: SymbolDefinition, arity: number | undefined, shift: nu
 }
 
 /** Built-in parameter types each literal argument type converts to
- *  implicitly (C# §10.2.3, §10.2.11). An integer literal may be any
- *  integral or real type (constant conversions and suffixes), so it only
- *  rules out `bool`, `string` and `char`. Real literals are typed by
- *  suffix: `float` widens to `double`, and neither converts to `decimal`. */
+ *  implicitly (C# §10.2.3, §10.2.11). An unsuffixed integer literal may be
+ *  any integral or real type (constant conversions), so it only rules out
+ *  `bool`, `string` and `char`; a `u` or `l` suffix types it `uint`, `long`
+ *  or `ulong`, which only widen. Real literals are typed by suffix: `float`
+ *  widens to `double`, and neither converts to `decimal`. */
 const INTEGER_TARGETS = ['sbyte', 'byte', 'short', 'ushort', 'int', 'uint', 'long', 'ulong'];
 const REAL_TARGETS = ['float', 'double', 'decimal'];
 const LITERAL_TARGETS: ReadonlyMap<string, ReadonlySet<string>> = new Map([
   ['int', new Set([...INTEGER_TARGETS, 'nint', 'nuint', ...REAL_TARGETS])],
+  // A suffixed literal too large for its suffix's type becomes a `ulong`,
+  // so `uint` and `long` literals keep the `ulong` targets as well.
+  ['uint', new Set(['uint', 'long', 'ulong', 'nuint', ...REAL_TARGETS])],
+  ['long', new Set(['long', 'ulong', ...REAL_TARGETS])],
+  ['ulong', new Set(['ulong', ...REAL_TARGETS])],
   [
     'char',
     new Set(['char', 'ushort', 'int', 'uint', 'long', 'ulong', 'nint', 'nuint', ...REAL_TARGETS]),
@@ -339,17 +364,23 @@ function parameterTypeAt(parameters: readonly string[], index: number): string |
   return arrayType?.endsWith('[]') === true ? arrayType.slice(0, -2) : undefined;
 }
 
-/** Whether `member` accepts the call: arity first, then no argument whose
- *  literal type rules out its parameter. */
-function acceptsInstanceCall(member: SymbolDefinition, site: ReferenceSite): boolean {
-  if (!acceptsCall(member, site.arity, 0)) return false;
+/** Whether no literal argument's type rules out the parameter it fills.
+ *  `offset` skips the parameters before the first argument: the `this`
+ *  parameter of an extension method. */
+function literalsFit(member: SymbolDefinition, site: ReferenceSite, offset: number): boolean {
   const parameters = member.parameterTypes;
   const argumentTypes = site.argumentTypes;
   if (parameters === undefined || argumentTypes === undefined) return true;
   return !argumentTypes.some((argumentType, index) => {
-    const parameter = parameterTypeAt(parameters, index);
+    const parameter = parameterTypeAt(parameters, index + offset);
     return parameter !== undefined && literalRulesOut(argumentType, parameter);
   });
+}
+
+/** Whether `member` accepts the call: arity first, then no argument whose
+ *  literal type rules out its parameter. */
+function acceptsInstanceCall(member: SymbolDefinition, site: ReferenceSite): boolean {
+  return acceptsCall(member, site.arity, 0) && literalsFit(member, site, 0);
 }
 
 /** Whether `name` is a variable (local, parameter, or a typed field binding)
@@ -457,7 +488,10 @@ function applicableCandidates(
       // A namespace is in scope only when the namespace-sibling hook says so.
       // Without that record only global-namespace extensions are accepted.
       (candidate.namespace === '' || visible?.has(candidate.namespace) === true) &&
-      acceptsCall(candidate.def, site.arity, 1),
+      acceptsCall(candidate.def, site.arity, 1) &&
+      // Without a conversion ranking, the overload narrowing below keeps
+      // `Gauge(this Order, decimal)` for `1.5f`; the literal check drops it.
+      literalsFit(candidate.def, site, 1),
   );
 }
 

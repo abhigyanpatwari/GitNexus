@@ -620,6 +620,20 @@ function realLiteralType(text: string): string {
   return 'double';
 }
 
+/** An integer literal's type from its suffix (C# §6.4.5.3): `ul` is
+ *  `ulong`, `l` is `long`, `u` is `uint`, and no suffix is `int`. The
+ *  literal's value can widen it further, which this does not read. */
+function integerLiteralType(text: string): string {
+  // Hex and binary digits never include `u` or `l`.
+  const suffix = text.slice(-2).toLowerCase();
+  const isLong = suffix.includes('l');
+  const isUnsigned = suffix.includes('u');
+  if (isLong && isUnsigned) return 'ulong';
+  if (isLong) return 'long';
+  if (isUnsigned) return 'uint';
+  return 'int';
+}
+
 /** Infer a C# argument's static type from literal / constructor
  *  patterns. Returns `''` when the arg has no statically-derivable
  *  type (e.g. identifier — would require full type inference). */
@@ -629,7 +643,7 @@ function inferArgType(argNode: SyntaxNode): string {
   if (expr === null) return '';
   switch (expr.type) {
     case 'integer_literal':
-      return 'int';
+      return integerLiteralType(expr.text);
     case 'real_literal':
       return realLiteralType(expr.text);
     case 'string_literal':
