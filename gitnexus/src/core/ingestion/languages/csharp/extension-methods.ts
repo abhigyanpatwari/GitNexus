@@ -359,10 +359,11 @@ function literalRulesOut(argumentType: string, parameterType: string): boolean {
 
 /** Conversion cost of a known literal argument type to a parameter type, for
  *  overloads the exact-type filter rejected: 0 identical, 1 implicit numeric
- *  conversion, 2 any other parameter type (`object`, an interface or a
- *  workspace type), `Infinity` when a predefined parameter type provably
- *  cannot take the literal (`1.5f` to `decimal`). It only removes overloads
- *  the compiler would also reject. */
+ *  conversion that holds for every value, 2 any other possible parameter type
+ *  (`object`, an interface, a workspace type, or a numeric type an `int`
+ *  constant reaches only when its value fits), `Infinity` when a predefined
+ *  parameter type provably cannot take the literal (`1.5f` to `decimal`). It
+ *  only removes overloads the compiler would also reject. */
 export function csharpConversionRank(argType: string, paramType: string): number {
   // Whether `null` fits depends on the parameter's nullability, which the
   // ranked type no longer carries (`int` for `int?`), so it rules nothing out.
@@ -371,7 +372,10 @@ export function csharpConversionRank(argType: string, paramType: string): number
   if (argType === parameter) return 0;
   const targets = LITERAL_TARGETS.get(argType);
   if (targets === undefined || !PREDEFINED_PARAMETER_TYPES.has(parameter)) return 2;
-  return targets.has(parameter) ? 1 : Number.POSITIVE_INFINITY;
+  if (!targets.has(parameter)) return Number.POSITIVE_INFINITY;
+  // Whether an `int` constant fits a narrower type depends on its value, which
+  // is not known here, so it is never ranked above another possible overload.
+  return argType === 'int' ? 2 : 1;
 }
 
 /** The parameter type the argument at `index` is checked against. A

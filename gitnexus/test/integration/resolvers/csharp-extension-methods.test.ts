@@ -51,6 +51,11 @@ const MODELS = `namespace Shop.Models
         // \`null\` binds Rate(int?), the more specific of the two.
         public string Rate(int? stars) { return "nullable"; }
         public string Rate(object any) { return "object"; }
+        // 1000 does not fit a byte, so the compiler picks Pick(object); 1.5f widens to double.
+        public string Pick(byte small) { return "byte"; }
+        public string Pick(object any) { return "object"; }
+        public string Tone(double value) { return "double"; }
+        public string Tone(object any) { return "object"; }
         // Takes \`5\` but not the \`long\` literal \`1000L\`.
         public int Limit(int max) { return max; }
         // \`null\` converts to \`int?\` but not to \`int\`.
@@ -215,6 +220,10 @@ namespace Shop.App
         public string MixDecimal(Order order) => order.Mix(1.5m);
 
         public string RateNull(Order order) => order.Rate(null);
+
+        public string PickLarge(Order order) => order.Pick(1000);
+
+        public string ToneFloat(Order order) => order.Tone(1.5f);
 
         // Integer literals by suffix: \`1000L\` is a \`long\`, which Limit(int) cannot take.
         public long LimitByLong(Order order) => order.Limit(1000L);
@@ -539,6 +548,15 @@ const ROWS: readonly Row[] = [
   // `int?`), so it must not rule out Rate(int?) and leave Rate(object), which
   // the compiler does not pick. Like main, this records no target.
   { source: 'RateNull', member: 'Rate', targets: [] },
+  // Whether an `int` constant fits `byte` depends on its value, so it must not
+  // outrank Pick(object), which the compiler picks for 1000. Like main, no target.
+  { source: 'PickLarge', member: 'Pick', targets: [] },
+  // A conversion that holds for every value still outranks `object`.
+  {
+    source: 'ToneFloat',
+    member: 'Tone',
+    targets: [`Method:${MODELS_FILE}:Order.Tone#1~double`],
+  },
   {
     source: 'ScaleByFloat',
     member: 'Scale',
