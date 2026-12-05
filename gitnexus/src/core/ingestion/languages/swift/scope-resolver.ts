@@ -47,7 +47,7 @@
  *      import` is not a re-export.
  */
 
-import type { ParsedFile, SymbolDefinition } from 'gitnexus-shared';
+import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { loadSwiftWorkspaceConfig } from './workspace-config.js';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
@@ -292,6 +292,18 @@ function populateSwiftExtensionOwners(
 }
 
 function stampSwiftExtensionOwnersInTarget(parsedFiles: readonly ParsedFile[]): void {
+  const ownersByName = classLikeDefsByQualifiedName(parsedFiles);
+  for (const parsed of parsedFiles) {
+    const byId = new Map(parsed.scopes.map((scope) => [scope.id, scope]));
+    for (const scope of parsed.scopes) {
+      for (const def of extensionMembersOf(scope, byId)) stampExtensionOwner(def, ownersByName);
+    }
+  }
+}
+
+function classLikeDefsByQualifiedName(
+  parsedFiles: readonly ParsedFile[],
+): Map<string, SymbolDefinition[]> {
   const ownersByName = new Map<string, SymbolDefinition[]>();
   for (const parsed of parsedFiles) {
     for (const def of parsed.localDefs) {
@@ -301,33 +313,56 @@ function stampSwiftExtensionOwnersInTarget(parsedFiles: readonly ParsedFile[]): 
       else bucket.push(def);
     }
   }
+  return ownersByName;
+}
 
-  // Extension members are Function-owned defs whose parent Class minted no
-  // type def. Nested locals are Function-owned defs whose parent is another
-  // Function — leave those ownerless so they cannot enter implicit-self CALLS.
-  for (const parsed of parsedFiles) {
-    const byId = new Map(parsed.scopes.map((scope) => [scope.id, scope]));
-    for (const scope of parsed.scopes) {
-      if (scope.kind !== 'Function') continue;
-      const parent = scope.parent === null ? undefined : byId.get(scope.parent);
-      if (parent?.kind !== 'Class') continue;
-      // A type-decl Class owns the type that opened it (same start line).
-      // Nested types inside an `extension` are also class-like and live on
-      // that Class scope — they are not the extended type, so they must
-      // not suppress stamping `func added` onto `Foo`.
-      if (parent.ownedDefs.some((d) => isClassLike(d.type) && defDeclaresThisClassScope(parent, d)))
-        continue;
-      for (const def of scope.ownedDefs) {
-        if (def.ownerId !== undefined || def.qualifiedName === undefined) continue;
-        const dot = def.qualifiedName.lastIndexOf('.');
-        if (dot <= 0) continue;
-        const owner = uniqueOwnerForExtensionPrefix(ownersByName, def.qualifiedName.slice(0, dot));
-        if (owner !== undefined) {
-          (def as { ownerId?: string }).ownerId = owner.nodeId;
-        }
-      }
-    }
+/** Give an ownerless extension member the unique type its qualified-name prefix names. */
+function stampExtensionOwner(
+  def: SymbolDefinition,
+  ownersByName: ReadonlyMap<string, readonly SymbolDefinition[]>,
+): void {
+  if (def.ownerId !== undefined || def.qualifiedName === undefined) return;
+  const dot = def.qualifiedName.lastIndexOf('.');
+  if (dot <= 0) return;
+  const owner = uniqueOwnerForExtensionPrefix(ownersByName, def.qualifiedName.slice(0, dot));
+  if (owner !== undefined) {
+    (def as { ownerId?: string }).ownerId = owner.nodeId;
   }
+}
+
+/**
+ * The defs `scope` adds to an extended type. Extension methods are
+ * Function-owned defs whose parent Class minted no type def. Nested locals are
+ * Function-owned defs whose parent is another Function; they stay ownerless so
+ * they cannot enter implicit-self CALLS. An extension subscript (#4461) is not a
+ * function scope: its def sits on the extension's Class scope itself, and it
+ * must reach the extended type so an index on that type sees every subscript
+ * overload, not only those in the type body.
+ */
+function extensionMembersOf(
+  scope: Scope,
+  byId: ReadonlyMap<ScopeId, Scope>,
+): readonly SymbolDefinition[] {
+  if (scope.kind === 'Class') {
+    if (!isExtensionClassScope(scope)) return [];
+    return scope.ownedDefs.filter(
+      (def) =>
+        def.type === 'Method' && def.qualifiedName?.endsWith(`.${SWIFT_SUBSCRIPT_MEMBER}`) === true,
+    );
+  }
+  if (scope.kind !== 'Function') return [];
+  const parent = scope.parent === null ? undefined : byId.get(scope.parent);
+  return parent?.kind === 'Class' && isExtensionClassScope(parent) ? scope.ownedDefs : [];
+}
+
+/**
+ * A type-decl Class owns the type that opened it (same start line). Nested
+ * types inside an `extension` are also class-like and live on that Class
+ * scope; they are not the extended type, so they must not suppress stamping
+ * `func added` onto `Foo`.
+ */
+function isExtensionClassScope(scope: Scope): boolean {
+  return !scope.ownedDefs.some((d) => isClassLike(d.type) && defDeclaresThisClassScope(scope, d));
 }
 
 function defDeclaresThisClassScope(

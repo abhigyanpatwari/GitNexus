@@ -219,17 +219,11 @@ function elementAfterTrailingIndexSteps(
   let type: IndexedElement | undefined = { spelling: returned, scope: returnedAt.declaredAtScope };
   let fromSubscript = false;
   for (let i = steps.length - 1; i >= 0 && steps[i]!.kind === 'index'; i--) {
-    type =
-      type === undefined
-        ? undefined
-        : elementOfIndexStep(
-            type.spelling,
-            type.scope,
-            fromSubscript ? undefined : returnedAt.lookupPosition,
-            scopes,
-            index,
-            options,
-          );
+    if (type === undefined) break;
+    // After a subscript, the element type is read in the declaring type's
+    // scope, where the producer's lookup position no longer applies.
+    const position = fromSubscript ? undefined : returnedAt.lookupPosition;
+    type = elementOfIndexStep(type.spelling, type.scope, position, scopes, index, options);
     fromSubscript ||= type?.fromSubscript === true;
   }
   return type === undefined || !fromSubscript ? type : { ...type, fromSubscript: true };

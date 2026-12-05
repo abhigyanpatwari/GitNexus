@@ -13,6 +13,7 @@
 
 import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'gitnexus-shared';
 import type { ElementAccessRoute } from '../../scope-resolution/contract/scope-resolver.js';
+import { SWIFT_TYPE_IDENT } from './identifiers.js';
 
 // ─── interpretImport ──────────────────────────────────────────────────────
 
@@ -110,17 +111,24 @@ export function swiftElementType(type: string, via: ElementAccessRoute): string 
   return element === container ? undefined : element;
 }
 
+/** A possibly qualified type name, optionally followed by generic arguments. */
+const INDEXED_TYPE_SPELLING = new RegExp(
+  String.raw`^(${SWIFT_TYPE_IDENT}(?:\.${SWIFT_TYPE_IDENT})*)\s*(?:<[\s\S]*>)?$`,
+  'u',
+);
+
 /**
  * `indexedTypeName` for Swift (#4461): the type a container spelling names, so
  * the index step can check whether the program declares that type itself.
  * `Array<User>` (or `Array<User>?`, or a bare `Array`) → `Array`; `Coll.Array<User>`
  * → `Coll.Array`. Undefined for spellings no declaration can take over: array
  * and dictionary sugar (`[User]`, `[String: User]`), and a name qualified by the
- * standard library module (`Swift.Array<User>`).
+ * standard library module (`Swift.Array<User>`). Names use Swift's Unicode
+ * identifier syntax, so `Größe<User>` → `Größe`.
  */
 export function swiftIndexedTypeName(type: string): string | undefined {
   const container = stripOptional(type.trim());
-  const name = /^([A-Za-z_]\w*(?:\.[A-Za-z_]\w*)*)\s*(?:<[\s\S]*>)?$/.exec(container)?.[1];
+  const name = INDEXED_TYPE_SPELLING.exec(container)?.[1];
   if (name === undefined || name.startsWith('Swift.')) return undefined;
   return name;
 }

@@ -120,6 +120,18 @@ class Derived: Table {
 func dInheritedOverload(d: Derived) {
     d[0].save()
 }
+
+class Mixed {
+    subscript(s: String) -> Cell { Cell() }
+}
+
+extension Mixed {
+    subscript(i: Int) -> Address { Address() }
+}
+
+func dExtensionOverload(m: Mixed) {
+    m[0].save()
+}
 `,
     },
     rows: [
@@ -182,6 +194,12 @@ func dInheritedOverload(d: Derived) {
         targets: [],
         drops: ['Indexers.swift:47'],
         why: 'an Int literal selects the inherited Cell subscript, not the subclass String one, so differing inherited overloads decline',
+      },
+      {
+        source: 'dExtensionOverload',
+        targets: [],
+        drops: ['Indexers.swift:59'],
+        why: 'the Int subscript m[0] selects is in an extension and records no element, so the type body String subscript must not answer Cell',
       },
     ],
   },
@@ -312,6 +330,172 @@ func dNestedElsewhere(l: Array<User>) {
         targets: [],
         drops: ['Nested.swift:12'],
         why: 'a top-level `Array` is not `Outer.Array`, so its subscript is never read',
+      },
+    ],
+  },
+  {
+    // The Swift grammar parses struct, enum, actor and extension bodies as a
+    // `class_declaration` too; a protocol is a `protocol_declaration`.
+    name: 'value types, protocols and Unicode names',
+    files: {
+      'Models.swift': MODELS,
+      'ValueTypes.swift': `struct Table {
+    subscript(_ i: Int) -> Cell { Cell() }
+}
+
+enum Rows {
+    case only
+    subscript(_ i: Int) -> Cell { Cell() }
+}
+
+struct Array<T> {
+    subscript(i: Int) -> Address { Address() }
+}
+
+struct Box<T> {
+    subscript(_ i: Int) -> T { fatalError() }
+}
+
+struct Pair {
+    subscript(_ i: Int) -> Cell { Cell() }
+    subscript(_ s: String) -> Address { Address() }
+}
+
+protocol Indexable {
+    subscript(_ i: Int) -> Cell { get }
+}
+
+func dStruct(t: Table) {
+    t[0].save()
+}
+
+func dEnum(r: Rows) {
+    r[0].save()
+}
+
+func dStructShadow(l: Array<User>) {
+    l[0].save()
+}
+
+func dStructShadowSugar(l: [User]) {
+    l[0].save()
+}
+
+func dStructGeneric(b: Box<User>) {
+    b[0].save()
+}
+
+func dStructOverloaded(p: Pair) {
+    p[0].save()
+}
+
+func dProtocol(p: Indexable) {
+    p[0].save()
+}
+
+protocol Defaulted {}
+
+extension Defaulted {
+    subscript(_ i: Int) -> Cell { Cell() }
+}
+
+struct Concrete: Defaulted {
+    subscript(_ i: Int) -> Address { Address() }
+}
+
+func dProtocolDefault(c: Concrete) {
+    c[0].save()
+}
+`,
+      'Unicode.swift': `class Größe<T> {
+    subscript(_ i: Int) -> Address { Address() }
+}
+
+enum Café {
+    struct Zähler {
+        subscript(_ i: Int) -> Cell { Cell() }
+    }
+
+    static func dUnicodeNested(z: Zähler) {
+        z[0].save()
+    }
+}
+
+func dUnicode(l: Größe<User>) {
+    l[0].save()
+}
+
+func dUnicodeOptional(l: Größe<User>?) {
+    l?[0].save()
+}
+`,
+    },
+    rows: [
+      {
+        source: 'dStruct',
+        targets: ['Function:Models.swift:Cell.save#0'],
+        drops: [],
+        why: 'a struct subscript is recorded with its concrete element type',
+      },
+      {
+        source: 'dEnum',
+        targets: ['Function:Models.swift:Cell.save#0'],
+        drops: [],
+        why: 'an enum subscript is recorded with its concrete element type',
+      },
+      {
+        source: 'dStructShadow',
+        targets: ['Function:Models.swift:Address.save#0'],
+        drops: [],
+        why: 'a module-declared struct Array shadows the standard one through its subscript',
+      },
+      {
+        source: 'dStructShadowSugar',
+        targets: ['Function:Models.swift:User.save#0'],
+        drops: [],
+        why: '`[User]` is the standard array even next to a struct Array',
+      },
+      {
+        source: 'dStructGeneric',
+        targets: [],
+        drops: ['ValueTypes.swift:44'],
+        why: 'a struct subscript returning its type parameter is not read off the spelling',
+      },
+      {
+        source: 'dStructOverloaded',
+        targets: [],
+        drops: ['ValueTypes.swift:48'],
+        why: 'struct overloads with different elements decline',
+      },
+      {
+        source: 'dProtocol',
+        targets: [],
+        drops: ['ValueTypes.swift:52'],
+        why: 'a protocol subscript is a requirement, not an implementation, and is not recorded',
+      },
+      {
+        source: 'dProtocolDefault',
+        targets: [],
+        drops: ['ValueTypes.swift:66'],
+        why: 'BOUNDED: a protocol-extension subscript counts as an overload on every conforming type, so the step declines even though Swift picks the concrete Address subscript; overload ranking is not modeled',
+      },
+      {
+        source: 'dUnicode',
+        targets: ['Function:Models.swift:Address.save#0'],
+        drops: [],
+        why: 'a Unicode type name reaches its own subscript',
+      },
+      {
+        source: 'dUnicodeOptional',
+        targets: ['Function:Models.swift:Address.save#0'],
+        drops: [],
+        why: 'an optional Unicode container reaches the same subscript',
+      },
+      {
+        source: 'dUnicodeNested',
+        targets: ['Function:Models.swift:Cell.save#0'],
+        drops: [],
+        why: 'a Unicode struct nested in a Unicode enum is found from inside its owner',
       },
     ],
   },

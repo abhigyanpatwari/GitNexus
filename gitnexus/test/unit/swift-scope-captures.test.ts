@@ -97,6 +97,19 @@ describe('Swift subscript declarations', () => {
     ).toEqual(['Cell?']);
   });
 
+  it('records subscripts in struct, enum and actor bodies, which the grammar parses as class declarations', () => {
+    const recorded = subscripts(`struct Table { subscript(_ i: Int) -> Cell { Cell() } }
+enum Rows { case only; subscript(_ i: Int) -> Cell { Cell() } }
+actor Store { subscript(_ i: Int) -> Cell { Cell() } }
+class Größe<T> { subscript(_ i: Int) -> Zähler { Zähler() } }`);
+    expect(recorded.map((s) => [s.kind, s.qualifiedName, s.returnType])).toEqual([
+      ['method', 'Table.subscript', 'Cell'],
+      ['method', 'Rows.subscript', 'Cell'],
+      ['method', 'Store.subscript', 'Cell'],
+      ['method', 'Größe.subscript', 'Zähler'],
+    ]);
+  });
+
   it('skips subscripts a plain index cannot select', () => {
     expect(
       subscripts(`struct S {

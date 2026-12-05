@@ -157,7 +157,7 @@ function synthesizeSwiftSubscript(node: SyntaxNode): CaptureMatch | null {
   const body = node.parent;
   if (
     typeDecl === null ||
-    typeDecl.type !== 'class_declaration' ||
+    !SUBSCRIPT_OWNER_KINDS.has(swiftDeclarationKind(typeDecl) ?? '') ||
     body === null ||
     body.parent?.startIndex !== typeDecl.startIndex
   ) {
@@ -201,39 +201,77 @@ function isStaticSwiftSubscript(node: SyntaxNode): boolean {
   );
 }
 
+/**
+ * The declaration kinds whose subscripts an index on the type can select. The
+ * Swift grammar parses `class`, `struct`, `enum`, `actor` and `extension` all as
+ * a `class_declaration`, told apart by its `declaration_kind` field. A protocol
+ * is a separate `protocol_declaration`: its subscripts are requirements, not
+ * implementations, so they are never recorded.
+ *
+ * Extension subscripts are recorded without a return type (see
+ * `swiftSubscriptElementType`). The Swift resolver's workspace-owner pass
+ * stamps them onto the extended type, so they count as overloads there and
+ * make the index step decline rather than pick the type body's subscript.
+ */
+const SUBSCRIPT_OWNER_KINDS: ReadonlySet<string> = new Set([
+  'class',
+  'struct',
+  'enum',
+  'actor',
+  'extension',
+]);
+
+function swiftDeclarationKind(typeDecl: SyntaxNode): string | undefined {
+  return typeDecl.childForFieldName('declaration_kind')?.text;
+}
+
 /** The concrete return type of a subscript, or undefined (see `synthesizeSwiftSubscript`). */
 function swiftSubscriptElementType(node: SyntaxNode, typeDecl: SyntaxNode): string | undefined {
-  // An extension's name is a `user_type`; a declaration's is a `type_identifier`.
-  if (typeDecl.childForFieldName('name')?.type !== 'type_identifier') return undefined;
+  // The extended type's generic parameters are not declared in an extension.
+  if (swiftDeclarationKind(typeDecl) === 'extension') return undefined;
   if (node.namedChildren.some((child) => child.type === 'type_parameters')) return undefined;
-  let returnType: SyntaxNode | null = null;
+  const returnType = subscriptReturnType(node);
+  if (returnType === null || mentionsAny(returnType, enclosingGenericNames(node))) return undefined;
+  const text = returnType.text.trim();
+  return text === '' ? undefined : text;
+}
+
+/** The type node after a subscript's `->`, or null. */
+function subscriptReturnType(node: SyntaxNode): SyntaxNode | null {
   let afterArrow = false;
   for (const child of node.children) {
     if (child === null) continue;
-    if (afterArrow && child.isNamed) {
-      returnType = child;
-      break;
-    }
+    if (afterArrow && child.isNamed) return child;
     if (child.type === '->') afterArrow = true;
   }
-  if (returnType === null) return undefined;
-  const generic = new Set<string>(['Self']);
+  return null;
+}
+
+/** `Self` plus the generic parameter names declared by every declaration enclosing `node`. */
+function enclosingGenericNames(node: SyntaxNode): Set<string> {
+  const names = new Set<string>(['Self']);
   for (let cur: SyntaxNode | null = node.parent; cur !== null; cur = cur.parent) {
     for (const child of cur.namedChildren) {
-      if (child.type !== 'type_parameters') continue;
-      for (const parameter of child.namedChildren) {
-        const name = parameter.namedChildren.find((part) => part.type === 'type_identifier');
-        if (name !== undefined) generic.add(name.text);
-      }
+      if (child.type === 'type_parameters') addTypeParameterNames(child, names);
     }
   }
-  const names: string[] = [];
-  walkNamedTree(returnType, (child) => {
-    if (child.type === 'type_identifier') names.push(child.text);
+  return names;
+}
+
+function addTypeParameterNames(typeParameters: SyntaxNode, into: Set<string>): void {
+  for (const parameter of typeParameters.namedChildren) {
+    const name = parameter.namedChildren.find((part) => part.type === 'type_identifier');
+    if (name !== undefined) into.add(name.text);
+  }
+}
+
+/** Whether any type name inside `typeNode` is one of `names`. */
+function mentionsAny(typeNode: SyntaxNode, names: ReadonlySet<string>): boolean {
+  let found = false;
+  walkNamedTree(typeNode, (child) => {
+    if (child.type === 'type_identifier' && names.has(child.text)) found = true;
   });
-  if (names.some((name) => generic.has(name))) return undefined;
-  const text = returnType.text.trim();
-  return text === '' ? undefined : text;
+  return found;
 }
 
 /** Declaration anchors that carry function-like arity metadata. */
