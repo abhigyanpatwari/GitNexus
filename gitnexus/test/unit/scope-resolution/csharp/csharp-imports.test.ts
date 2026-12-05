@@ -62,6 +62,7 @@ describe('interpretCsharpImport — using flavors', () => {
       localName: 'Dict',
       importedName: 'Dictionary',
       alias: 'Dict',
+      writtenTarget: 'System.Collections.Generic.Dictionary<string, int>',
       targetRaw: 'System.Collections.Generic.Dictionary',
     });
   });
@@ -78,6 +79,7 @@ describe('interpretCsharpImport — using flavors', () => {
     expect(imp).toEqual({
       kind: 'namespace',
       localName: 'Math',
+      importsMembers: true,
       importedName: 'System.Math',
       targetRaw: 'System.Math',
     });
@@ -88,18 +90,17 @@ describe('interpretCsharpImport — using flavors', () => {
     expect(imp).toEqual({
       kind: 'namespace',
       localName: 'IO',
+      writtenTarget: 'global::System.IO',
       importedName: 'System.IO',
       targetRaw: 'System.IO',
     });
   });
 
-  it('treats `global using X;` as a file-scoped namespace import', () => {
-    // Plan decision: defer first-class global-using support; treat as
-    // same-file namespace using for this PR. Unit 7 parity gate flags
-    // any regression.
+  it('marks a namespace import visible throughout its compilation', () => {
     const [imp] = importsFor('global using System;\nclass A {}');
     expect(imp?.kind).toBe('namespace');
     expect(imp?.targetRaw).toBe('System');
+    expect(imp?.global).toBe(true);
   });
 
   it('emits exactly one ParsedImport per using directive', () => {

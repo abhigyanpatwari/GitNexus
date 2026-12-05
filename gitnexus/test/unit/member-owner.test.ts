@@ -169,6 +169,28 @@ describe('detachedMemberOwner', () => {
     // The class lookup still matches the owner as written.
     expect(findClassNodeByQualifiedName(def, cpp)?.startPosition.row).toBe(1);
   });
+
+  it.each([
+    ['Outer<int, bool>', 'Outer<int, bool>', 'Outer<int,bool>.Inner'],
+    ['Outer<int, bool>', 'Outer<int,bool>', 'Outer<int,bool>.Inner'],
+    ['Box<N::T>', 'Box<N::T>', 'Box<N.T>.Inner'],
+  ])(
+    'names a member of a type nested in %s like its declaration (defined through %s)',
+    (declared, defined, owner) => {
+      const root = parse(
+        Cpp,
+        [
+          `template <> struct ${declared} { struct Inner { void m(); }; };`,
+          `void ${defined}::Inner::m() { m(); }`,
+        ].join('\n'),
+      );
+      const def = last(root, 'function_definition');
+      // The in-class path names enclosing scopes through normalizeQualifiedName.
+      expect(memberOwnerName(memberInfo(cpp, root, 'field_declaration'))).toBe(owner);
+      expect(detachedMemberOwner(cpp, def)).toBe(owner);
+      expect(memberInfo(cpp, root, 'call_expression')?.className).toBe(owner);
+    },
+  );
 });
 
 describe('memberOwnerName', () => {
