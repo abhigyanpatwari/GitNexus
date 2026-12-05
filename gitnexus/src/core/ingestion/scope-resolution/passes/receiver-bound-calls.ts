@@ -2153,7 +2153,7 @@ function emitReceiverBoundCallsInPass(
         ) {
           providerSelectedMember = result.providerSelected;
           const reason = edgeReasonForMember(site.kind, result.memberDef.filePath, parsed.filePath);
-          const confidence = site.kind === 'write' || site.kind === 'read' ? 1.0 : 0.85;
+          const confidence = receiverAccessConfidence(site.kind);
           recordMember(result.memberDef);
           const ok = tryEmitEdge(
             graph,
