@@ -811,7 +811,7 @@ const COMPILER_CHECKED: {
   {
     name: 'arguments padded with characters PHP does not read as whitespace',
     template:
-      "@include( 'z.nbsp') @include('z.ls' ) @include(﻿'z.bom') @includeWhen($c, \v'z.vt') @include(\f'z.ff') @include('z.after')",
+      "@include(\u00a0'z.nbsp') @include('z.ls'\u2028) @include(\ufeff'z.bom') @includeWhen($c, \v'z.vt') @include(\f'z.ff') @include('z.after')",
     views: ['z.after'],
     components: [],
     validPhp: false,
@@ -840,7 +840,7 @@ const COMPILER_CHECKED: {
   },
   {
     name: 'unquoted value with a backslash and a no-break space (one value)',
-    template: "<x-a b=c\\ d /> @include('z.after')",
+    template: "<x-a b=c\\\u00a0d /> @include('z.after')",
     views: ['z.after'],
     components: ['a'],
     validPhp: true,
@@ -861,7 +861,7 @@ const COMPILER_CHECKED: {
   },
   {
     name: 'attribute bag opened with a no-break space is an echo too',
-    template: "<x-a b=\"x {{ $attributes ' }}\" /> @include('z.after')",
+    template: "<x-a b=\"x {{\u00a0$attributes ' }}\" /> @include('z.after')",
     views: [],
     components: ['a'],
     validPhp: false,
