@@ -77,9 +77,12 @@ export interface FetchWrapperContext {
 const firstNamed = (node: Node | null | undefined): Node | null =>
   node ? transparentInner(node) : null;
 
+const isVoidUnary = (node: Node | null | undefined): boolean =>
+  node?.type === 'unary_expression' && node.childForFieldName('operator')?.text === 'void';
+
 function calleeName(node: Parser.SyntaxNode | null): string | undefined {
-  // The TS grammar puts `await f<T>(...)` inside the call's function field.
-  while (node?.type === 'await_expression') node = firstNamed(node);
+  // The TS grammar puts `await f<T>(...)` and `void f<T>(...)` inside the call's function field.
+  while (node?.type === 'await_expression' || isVoidUnary(node)) node = firstNamed(node);
   // Unlike constant names, configured wrapper names may start with this/super.
   const parts: string[] = [];
   while (node?.type === 'member_expression') {
@@ -933,7 +936,11 @@ export function createFetchWrapperContext(
     calls: () => {
       const calls: FetchWrapperCall[] = [];
       for (const call of allCalls) {
-        const argument = firstNamed(call.childForFieldName('arguments'));
+        let argument = firstNamed(call.childForFieldName('arguments'));
+        if (argument?.type === 'identifier') {
+          const id = stableBinding(argument, !deferredCalls.has(call));
+          if (id && !invalid.has(id)) argument = unwrap(bindingValues.get(id) ?? null);
+        }
         if (argument?.type !== 'string' && argument?.type !== 'template_string') continue;
         const fetchURL = argument.text.slice(1, -1);
         if (!stripLeadingTemplatePrefix(fetchURL)?.startsWith('/')) continue;
