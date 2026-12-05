@@ -284,7 +284,7 @@ interface JsDocHeritageEntry {
 
 const JSDOC_IDENT_PATH_RE = /^[A-Za-z_$][\w$]*(?:\.[A-Za-z_$][\w$]*)*$/;
 const JSDOC_GENERIC_ARGS_RE = /^<[\w$.,<>\s]*>$/;
-const UNBRACED_STOP_TRAILING = new Set(['|', '&', '(', '.', '[']);
+const UNBRACED_STOP_TRAILING = new Set(['|', '&', '(', '.', '[', '>', '<']);
 
 function parseSingleJsDocHeritageType(
   raw: string,
@@ -297,7 +297,14 @@ function parseSingleJsDocHeritageType(
   const fullPath = lt === -1 ? trimmed : trimmed.slice(0, lt).trim();
   const typeArguments = lt === -1 ? '' : trimmed.slice(lt).trim();
   if (!JSDOC_IDENT_PATH_RE.test(fullPath)) return null;
-  if (typeArguments !== '' && !JSDOC_GENERIC_ARGS_RE.test(typeArguments)) return null;
+  if (
+    typeArguments !== '' &&
+    (!JSDOC_GENERIC_ARGS_RE.test(typeArguments) ||
+      typeArguments.slice(1, -1).trim() === '' ||
+      scanBalancedGenericsEnd(typeArguments, 0) !== typeArguments.length)
+  ) {
+    return null;
+  }
 
   return {
     heritageKind,
