@@ -580,17 +580,17 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))(
 
         const definition = definitionOf(result, source);
         const dropped = getResolutionOutcomes(result)
-          .filter(
-            (outcome) =>
-              outcome.kind === 'suppressed' &&
-              outcome.reason === 'receiver-unresolved' &&
-              outcome.siteKind === 'call' &&
-              outcome.name === 'save' &&
-              outcome.filePath === definition.filePath &&
-              outcome.range.startLine >= definition.firstLine &&
-              outcome.range.startLine <= definition.lastLine,
+          .flatMap((outcome) =>
+            outcome.kind === 'suppressed' &&
+            outcome.reason === 'receiver-unresolved' &&
+            outcome.siteKind === 'call' &&
+            outcome.name === 'save' &&
+            outcome.filePath === definition.filePath &&
+            outcome.range.startLine >= definition.firstLine &&
+            outcome.range.startLine <= definition.lastLine
+              ? [`${outcome.filePath}:${outcome.range.startLine}`]
+              : [],
           )
-          .map((outcome) => `${outcome.filePath}:${outcome.range.startLine}`)
           .sort();
         expect(dropped).toEqual(drops);
       });
