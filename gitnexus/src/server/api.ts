@@ -109,6 +109,7 @@ import {
   createServeUpdateController,
 } from './update-controller.js';
 import { buildOpsSnapshot, isGitNexusVercelOrigin, serializeOpsJob } from './ops-snapshot.js';
+import { publicRepoId } from './public-repo-id.js';
 
 export {
   bindServeUpdateControllerLifecycle,
@@ -2132,6 +2133,44 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
     }),
   );
 
+  // GET /api/analyze — jobs holding the analyze slot, so the web UI can badge
+  // the repo being indexed and point a 409 at the job holding the slot (#1584).
+  // Includes a failed/cancelled job whose worker has not exited yet, since it
+  // still blocks new analyses.
+  // Same redacted view as the poll below (no repo URL, path or branch).
+  // `repoId` is set here before completion too: it is an opaque HMAC, and on a
+  // re-analyze it matches the existing `GET /api/repos` entry. `stopping` marks
+  // a job that is ending (terminal, or cancel pending) but still holds the slot.
+  app.get('/api/analyze', createRouteLimiter({ limit: 60 }), (_req, res) => {
+    const jobs = jobManager.listSlotHolders().map((job) => ({
+      ...serializeOpsJob(job, 'analyze'),
+      repoId: job.repoPath ? publicRepoId(job.repoPath) : undefined,
+      stopping: isTerminalJobStatus(job.status) || jobManager.hasPendingCancel(job.id),
+    }));
+    // Each repo's newest finished job, so the UI can follow its latest outcome
+    // even for a job that started and ended between two polls.
+    const latestByRepo = new Map<
+      string,
+      { repoId: string; jobId: string; status: 'complete' | 'failed'; startedAt: number }
+    >();
+    for (const job of jobManager.listJobs()) {
+      if (!job.repoPath || (job.status !== 'complete' && job.status !== 'failed')) continue;
+      const repoId = publicRepoId(job.repoPath);
+      const known = latestByRepo.get(repoId);
+      // `>=`: jobs are listed oldest first, so a later job started in the same
+      // millisecond still wins.
+      if (!known || job.startedAt >= known.startedAt) {
+        latestByRepo.set(repoId, {
+          repoId,
+          jobId: job.id,
+          status: job.status,
+          startedAt: job.startedAt,
+        });
+      }
+    }
+    res.json({ jobs, latest: [...latestByRepo.values()] });
+  });
+
   // GET /api/analyze/:jobId — poll job status
   app.get('/api/analyze/:jobId', (req, res) => {
     const job = jobManager.getJob(req.params.jobId);
@@ -2141,7 +2180,12 @@ export const createServer = async (port: number, host: string = '127.0.0.1') => 
     }
     // Same public serializer as `/api/ops` — job ids on the ops feed must not
     // unlock raw repoUrl/repoPath/userinfo through this pre-existing poll.
-    res.json(serializeOpsJob(job, 'analyze'));
+    // `repoId` is the public hash `GET /api/repos` already exposes, so the
+    // repo switcher can place a job that only gained a path while running.
+    res.json({
+      ...serializeOpsJob(job, 'analyze'),
+      repoId: job.repoPath ? publicRepoId(job.repoPath) : undefined,
+    });
   });
 
   // GET /api/analyze/:jobId/progress — SSE stream (shared helper)
