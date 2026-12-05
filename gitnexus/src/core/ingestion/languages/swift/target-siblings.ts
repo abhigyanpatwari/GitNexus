@@ -251,7 +251,7 @@ const EXTENSION_OWNER = new RegExp(
   'u',
 );
 
-function swiftExtensionOwner(
+export function swiftExtensionOwner(
   source: string,
   scope: Scope,
   lineStarts?: readonly number[],

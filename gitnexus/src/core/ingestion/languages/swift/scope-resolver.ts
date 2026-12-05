@@ -50,6 +50,12 @@
 import type { ParsedFile, Scope, ScopeId, SymbolDefinition } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { loadSwiftWorkspaceConfig } from './workspace-config.js';
+import {
+  swiftTypeVisibility,
+  swiftWrittenOwner,
+  type SwiftWrittenOwner,
+  type TypePlacement,
+} from './extension-owner-visibility.js';
 import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
 import { populateClassOwnedMembers, isClassLike } from '../../scope-resolution/scope/walkers.js';
 import { resolveDefGraphId } from '../../scope-resolution/graph-bridge/ids.js';
@@ -286,55 +292,165 @@ function populateSwiftExtensionOwners(
     ctx?.resolutionConfig,
     { allMemberships: true },
   );
+  const writtenOwner = swiftWrittenOwner(
+    ctx?.fileContents,
+    ctx?.resolutionConfig,
+    typePlacements(parsedFiles),
+  );
   for (const files of filesByTarget.values()) {
-    stampSwiftExtensionOwnersInTarget(files);
+    stampSwiftExtensionOwnersInTarget(files, { writtenOwner });
   }
-  // An extension subscript overloads its type's own wherever the extension is
-  // written, including a target that only imports the type's target (#4461).
-  // Left ownerless it would let the type's body subscript answer an index the
-  // extension's subscript selects, so those are stamped across the workspace.
-  stampSwiftExtensionOwnersInTarget(parsedFiles, true);
+  stampSwiftExtensionSubscriptsFromImports(parsedFiles, ctx?.resolutionConfig, writtenOwner);
+}
+
+type OwnersByName = ReadonlyMap<string, readonly SymbolDefinition[]>;
+
+interface StampOptions {
+  /** Only extension subscripts, not extension methods. */
+  readonly subscriptsOnly?: boolean;
+  /** The owner table for one file; default one table for all `parsedFiles`. */
+  readonly visibleOwners?: (parsed: ParsedFile) => OwnersByName;
+  /** Narrows a subscript's owner by the extension's written name. */
+  readonly writtenOwner?: SwiftWrittenOwner;
 }
 
 function stampSwiftExtensionOwnersInTarget(
   parsedFiles: readonly ParsedFile[],
-  subscriptsOnly = false,
+  options: StampOptions = {},
 ): void {
-  const ownersByName = classLikeDefsByQualifiedName(parsedFiles);
+  const { visibleOwners, writtenOwner } = options;
+  const ownersByName =
+    visibleOwners === undefined ? classLikeDefsByQualifiedName(parsedFiles) : null;
+  for (const parsed of parsedFiles) {
+    const byId = new Map(parsed.scopes.map((scope) => [scope.id, scope]));
+    let owners: OwnersByName | null = ownersByName;
+    for (const scope of parsed.scopes) {
+      const members = extensionMembersOf(scope, byId, options.subscriptsOnly === true).filter(
+        (def) => def.ownerId === undefined,
+      );
+      if (members.length === 0) continue;
+      owners ??= visibleOwners?.(parsed) ?? new Map();
+      const accepts = writtenOwnerFilter(writtenOwner, parsed, scope, owners);
+      for (const def of members) stampExtensionOwner(def, owners, accepts);
+    }
+  }
+}
+
+/**
+ * The candidates an extension's written name can mean, for the members of
+ * its own Class scope (its subscripts); undefined keeps every candidate.
+ */
+function writtenOwnerFilter(
+  writtenOwner: SwiftWrittenOwner | undefined,
+  parsed: ParsedFile,
+  scope: Scope,
+  owners: OwnersByName,
+): ((candidate: SymbolDefinition) => boolean) | undefined {
+  if (writtenOwner === undefined || scope.kind !== 'Class') return undefined;
+  const written = writtenOwner.of(parsed, scope);
+  if (written === undefined) return undefined;
+  return (candidate) => writtenOwner.names(candidate, written, owners);
+}
+
+/**
+ * Where each type def is declared, read from the scope tree: under an
+ * `extension` at any depth, nested in a type, or at the top level. A type
+ * under an extension has a qualified name without the extended type's path
+ * (`Inner.Deep` for `extension Foo { struct Inner { struct Deep {} } }`).
+ */
+function typePlacements(
+  parsedFiles: readonly ParsedFile[],
+): (def: SymbolDefinition) => TypePlacement {
+  const placements = new Map<string, TypePlacement>();
   for (const parsed of parsedFiles) {
     const byId = new Map(parsed.scopes.map((scope) => [scope.id, scope]));
     for (const scope of parsed.scopes) {
-      for (const def of extensionMembersOf(scope, byId, subscriptsOnly)) {
-        stampExtensionOwner(def, ownersByName);
+      for (const def of scope.ownedDefs) {
+        if (!isClassLike(def.type)) continue;
+        // A type's own Class scope is not an enclosing one.
+        const opensScope = scope.kind === 'Class' && defDeclaresThisClassScope(scope, def);
+        placements.set(def.nodeId, placementFrom(opensScope ? scope.parent : scope.id, byId));
       }
     }
   }
+  return (def) => placements.get(def.nodeId) ?? 'top-level';
+}
+
+function placementFrom(start: ScopeId | null, byId: ReadonlyMap<ScopeId, Scope>): TypePlacement {
+  let placement: TypePlacement = 'top-level';
+  for (let scope = start === null ? undefined : byId.get(start); scope !== undefined; ) {
+    if (scope.kind === 'Class') {
+      if (isExtensionClassScope(scope)) return 'in-extension';
+      placement = 'nested';
+    }
+    scope = scope.parent === null ? undefined : byId.get(scope.parent);
+  }
+  return placement;
+}
+
+/**
+ * An extension subscript overloads its type's own wherever the extension is
+ * written, including a target that only imports the type's target (#4461).
+ * Left ownerless it would let the type's body subscript answer an index the
+ * extension's subscript selects. Its owner is the unique type of that name
+ * the extension's file can see (`swiftTypeVisibility`): its own module, which
+ * the per-target pass already tried, and the modules it imports. A type in a
+ * module the file does not import is no candidate, so it neither takes the
+ * extension nor makes the owner ambiguous. Two visible types decline.
+ */
+function stampSwiftExtensionSubscriptsFromImports(
+  parsedFiles: readonly ParsedFile[],
+  resolutionConfig: unknown,
+  writtenOwner: SwiftWrittenOwner,
+): void {
+  const typeDefs = parsedFiles.flatMap((parsed) =>
+    parsed.localDefs.filter((def) => isClassLike(def.type) && def.qualifiedName !== undefined),
+  );
+  if (typeDefs.length === 0) return;
+  const canSee = swiftTypeVisibility(parsedFiles, resolutionConfig);
+  stampSwiftExtensionOwnersInTarget(parsedFiles, {
+    subscriptsOnly: true,
+    visibleOwners: (parsed) => groupByQualifiedName(typeDefs.filter((def) => canSee(parsed, def))),
+    writtenOwner,
+  });
 }
 
 function classLikeDefsByQualifiedName(
   parsedFiles: readonly ParsedFile[],
 ): Map<string, SymbolDefinition[]> {
+  return groupByQualifiedName(
+    parsedFiles.flatMap((parsed) => parsed.localDefs.filter((def) => isClassLike(def.type))),
+  );
+}
+
+function groupByQualifiedName(defs: readonly SymbolDefinition[]): Map<string, SymbolDefinition[]> {
   const ownersByName = new Map<string, SymbolDefinition[]>();
-  for (const parsed of parsedFiles) {
-    for (const def of parsed.localDefs) {
-      if (!isClassLike(def.type) || def.qualifiedName === undefined) continue;
-      const bucket = ownersByName.get(def.qualifiedName);
-      if (bucket === undefined) ownersByName.set(def.qualifiedName, [def]);
-      else bucket.push(def);
-    }
+  for (const def of defs) {
+    if (def.qualifiedName === undefined) continue;
+    const bucket = ownersByName.get(def.qualifiedName);
+    if (bucket === undefined) ownersByName.set(def.qualifiedName, [def]);
+    else bucket.push(def);
   }
   return ownersByName;
 }
 
-/** Give an ownerless extension member the unique type its qualified-name prefix names. */
+/**
+ * Give an ownerless extension member the unique type its qualified-name prefix
+ * names, among the candidates `accepts` keeps.
+ */
 function stampExtensionOwner(
   def: SymbolDefinition,
-  ownersByName: ReadonlyMap<string, readonly SymbolDefinition[]>,
+  ownersByName: OwnersByName,
+  accepts?: (candidate: SymbolDefinition) => boolean,
 ): void {
   if (def.ownerId !== undefined || def.qualifiedName === undefined) return;
   const dot = def.qualifiedName.lastIndexOf('.');
   if (dot <= 0) return;
-  const owner = uniqueOwnerForExtensionPrefix(ownersByName, def.qualifiedName.slice(0, dot));
+  const owner = uniqueOwnerForExtensionPrefix(
+    ownersByName,
+    def.qualifiedName.slice(0, dot),
+    accepts,
+  );
   if (owner !== undefined) {
     (def as { ownerId?: string }).ownerId = owner.nodeId;
   }
@@ -386,15 +502,16 @@ function defDeclaresThisClassScope(
 }
 
 function uniqueOwnerForExtensionPrefix(
-  ownersByName: ReadonlyMap<string, readonly SymbolDefinition[]>,
+  ownersByName: OwnersByName,
   prefix: string,
+  accepts?: (candidate: SymbolDefinition) => boolean,
 ): SymbolDefinition | undefined {
   const seen = new Set<string>();
   const matches: SymbolDefinition[] = [];
   const consider = (defs: readonly SymbolDefinition[] | undefined): void => {
     if (defs === undefined) return;
     for (const def of defs) {
-      if (seen.has(def.nodeId)) continue;
+      if (seen.has(def.nodeId) || accepts?.(def) === false) continue;
       seen.add(def.nodeId);
       matches.push(def);
     }

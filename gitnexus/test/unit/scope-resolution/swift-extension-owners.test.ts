@@ -92,6 +92,170 @@ extension Mixed {
     expect(subscript?.ownerId).toBeUndefined();
   });
 
+  describe('extension subscript in another target', () => {
+    // #4461: the owner is the unique type of that name the extension's file can
+    // see through its own module and its imports, never a workspace-wide name.
+    const targets = {
+      targets: new Map([
+        ['Coll', 'Sources/Coll'],
+        ['Coll2', 'Sources/Coll2'],
+        ['Facade', 'Sources/Facade'],
+        ['App', 'Sources/App'],
+      ]),
+    };
+    const declareArray = (target: string) =>
+      parseSwift('public class Array<T> {}\n', `Sources/${target}/Array.swift`);
+    const extendArray = (imports: string) =>
+      parseSwift(
+        `${imports}\nextension Array {\n    subscript(_ i: Int) -> Int { 0 }\n}\n`,
+        'Sources/App/Ext.swift',
+      );
+    const ownerOf = (files: ReturnType<typeof parseSwift>[]) => {
+      stamp(files, targets);
+      const subscript = files
+        .flatMap((parsed) => parsed.localDefs)
+        .find((d) => d.qualifiedName === 'Array.subscript');
+      expect(subscript).toBeDefined();
+      return subscript?.ownerId;
+    };
+    const arrayIn = (parsed: ReturnType<typeof parseSwift>) =>
+      parsed.localDefs.find((d) => d.qualifiedName === 'Array')?.nodeId;
+
+    it('stamps the imported type, not a namesake in a module the file does not import', () => {
+      const coll = declareArray('Coll');
+      expect(ownerOf([coll, declareArray('Coll2'), extendArray('import Coll')])).toBe(
+        arrayIn(coll),
+      );
+    });
+
+    it('declines when two imported modules declare the type', () => {
+      const files = [
+        declareArray('Coll'),
+        declareArray('Coll2'),
+        extendArray('import Coll\nimport Coll2'),
+      ];
+      expect(ownerOf(files)).toBeUndefined();
+    });
+
+    it('leaves the subscript ownerless when the file imports no module that declares the type', () => {
+      expect(ownerOf([declareArray('Coll'), extendArray('import Foundation')])).toBeUndefined();
+    });
+
+    const withSource = (text: string, filePath: string) => ({
+      parsed: parseSwift(text, filePath),
+      entry: [filePath, text] as [string, string],
+    });
+    const stampWithSource = (files: ReturnType<typeof withSource>[]) => {
+      swiftScopeResolver.populateWorkspaceOwners?.(
+        files.map((f) => f.parsed),
+        { fileContents: new Map(files.map((f) => f.entry)), resolutionConfig: targets },
+      );
+      return files
+        .flatMap((f) => f.parsed.localDefs)
+        .find((d) => d.qualifiedName === 'Array.subscript')?.ownerId;
+    };
+    const qualifiedExtension = (
+      lib: string,
+      coll = withSource('public class Array<T> {}\n', 'Sources/Coll/Array.swift'),
+    ) => [
+      coll,
+      withSource(lib, 'Sources/Facade/Lib.swift'),
+      withSource(
+        'import Coll\nimport Facade\nextension Coll.Array {\n    subscript(_ i: Int) -> Int { 0 }\n}\n',
+        'Sources/App/Ext.swift',
+      ),
+    ];
+
+    it('reads `Coll.Array` as module Coll unless a top-level type named Coll shadows it', () => {
+      const coll = withSource('public class Array<T> {}\n', 'Sources/Coll/Array.swift');
+      const nestedColl = qualifiedExtension(
+        'public struct X {}\nextension X { public struct Coll {} }\n',
+        coll,
+      );
+      expect(stampWithSource(nestedColl)).toBe(
+        coll.parsed.localDefs.find((d) => d.qualifiedName === 'Array')?.nodeId,
+      );
+      expect(stampWithSource(qualifiedExtension('public struct Coll {}\n'))).toBeUndefined();
+    });
+
+    it('sees a type its own module re-exports', () => {
+      const coll = declareArray('Coll');
+      const reexport = parseSwift('@_exported import Coll\n', 'Sources/App/Exports.swift');
+      expect(ownerOf([coll, declareArray('Coll2'), reexport, extendArray('')])).toBe(arrayIn(coll));
+    });
+
+    it('counts a type in a module no import can name as visible', () => {
+      // A one-file module may be a target discovery missed; counting it keeps
+      // the owner from being decided without it.
+      const config = { ...targets, moduleNamesComplete: true };
+      const loose = parseSwift('public class Array<T> {}\n', 'Scripts/Array.swift');
+      const files = [declareArray('Coll'), loose, extendArray('import Coll')];
+      swiftScopeResolver.populateWorkspaceOwners?.(files, {
+        fileContents: new Map(),
+        resolutionConfig: config,
+      });
+      const subscript = files
+        .flatMap((parsed) => parsed.localDefs)
+        .find((d) => d.qualifiedName === 'Array.subscript');
+      expect(subscript?.ownerId).toBeUndefined();
+    });
+
+    it('sees a type an imported module re-exports', () => {
+      const coll = declareArray('Coll');
+      const facade = parseSwift('@_exported import Coll\n', 'Sources/Facade/Facade.swift');
+      const files = [coll, declareArray('Coll2'), facade, extendArray('import Facade')];
+      expect(ownerOf(files)).toBe(arrayIn(coll));
+    });
+  });
+
+  describe('extension subscript beside a nested type of the same name', () => {
+    // #4461: members keep only the trailing owner (`Bar.subscript` for both
+    // `extension Bar` and `extension Foo.Bar`); the written header decides.
+    const source = (header: string) => `struct Bar {}
+enum Foo { struct Bar {} }
+${header} { subscript(_ i: Int) -> Int { 0 } }
+`;
+    const subscriptOwner = (header: string, withSource: boolean) => {
+      const text = source(header);
+      const parsed = parseSwift(text, 'Bar.swift');
+      swiftScopeResolver.populateWorkspaceOwners?.([parsed], {
+        fileContents: new Map(withSource ? [['Bar.swift', text]] : []),
+      });
+      const owner = parsed.localDefs.find((d) => d.qualifiedName === 'Bar.subscript')?.ownerId;
+      return parsed.localDefs.find((d) => d.nodeId === owner)?.qualifiedName ?? 'none';
+    };
+
+    it('stamps `extension Bar` onto the top-level Bar', () => {
+      expect(subscriptOwner('extension Bar', true)).toBe('Bar');
+    });
+
+    it('stamps `extension Foo.Bar` onto the nested Foo.Bar', () => {
+      expect(subscriptOwner('extension Foo.Bar', true)).toBe('Foo.Bar');
+    });
+
+    it('stamps `extension Foo.Inner.Deep` onto a type nested in an extension-nested type', () => {
+      // `Deep` is declared under an extension, so its qualified name is
+      // `Inner.Deep`, without the extended type's path.
+      const text = `struct Foo {}
+extension Foo { struct Inner { struct Deep {} } }
+extension Foo.Inner.Deep { subscript(_ i: Int) -> Int { 0 } }
+`;
+      const parsed = parseSwift(text, 'Deep.swift');
+      swiftScopeResolver.populateWorkspaceOwners?.([parsed], {
+        fileContents: new Map([['Deep.swift', text]]),
+      });
+      const deep = parsed.localDefs.find((d) => d.type !== 'Method' && d.nodeId.endsWith(':Deep'));
+      const subscript = parsed.localDefs.find((d) => d.qualifiedName === 'Deep.subscript');
+      expect(deep?.qualifiedName).toBe('Inner.Deep');
+      expect(subscript?.ownerId).toBe(deep?.nodeId);
+    });
+
+    it('declines without the source text, as before', () => {
+      expect(subscriptOwner('extension Bar', false)).toBe('none');
+      expect(subscriptOwner('extension Foo.Bar', false)).toBe('none');
+    });
+  });
+
   it('does not stamp a nested local onto the enclosing type', () => {
     const parsed = parseSwift(
       `

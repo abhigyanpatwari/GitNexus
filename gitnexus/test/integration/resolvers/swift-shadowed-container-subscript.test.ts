@@ -28,6 +28,18 @@ import {
 import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
 import { SupportedLanguages } from '../../../src/config/supported-languages.js';
 
+const PUBLIC_MODELS = `public class User { public func save() {} }
+public class Address { public func save() {} }
+`;
+
+/** A module-declared Array whose only subscript takes Int8 and returns User. */
+const INT8_ARRAY = `import Models
+
+public class Array<T> {
+    public subscript(i: Int8) -> User { User() }
+}
+`;
+
 interface Row {
   /** Name of the function holding the indexed call. */
   readonly source: string;
@@ -576,7 +588,375 @@ func dExtension(l: Array<User>) {
       },
     ],
   },
+  {
+    // The maintainer's reproduction: a second module that App does not import
+    // also declares Array. Only the imported Array is the extended type.
+    name: 'two modules declare Array, only one is imported',
+    files: {
+      'Package.swift': swiftPackage({
+        Models: [],
+        Coll: ['Models'],
+        Coll2: ['Models'],
+        App: ['Models', 'Coll'],
+      }),
+      'Sources/Models/Models.swift': PUBLIC_MODELS,
+      'Sources/Coll/Array.swift': INT8_ARRAY,
+      'Sources/Coll2/Array.swift': INT8_ARRAY,
+      'Sources/App/App.swift': `import Models
+import Coll
+
+extension Array {
+    subscript(_ i: Int) -> Address { Address() }
+}
+
+func dOnlyImported(l: Array<User>) {
+    l[0].save()
+}
+
+func dOnlyImportedEscaped(l: \`Array\`<User>) {
+    l[0].save()
+}
+`,
+    },
+    rows: [
+      {
+        source: 'dOnlyImported',
+        targets: [],
+        drops: ['Sources/App/App.swift:9'],
+        why: 'swiftc 6.4.3 extends Coll.Array and picks its Int subscript (Address.save); Coll2, which App does not import, must not make the owner ambiguous and let the Int8 body subscript (User) answer',
+      },
+      {
+        source: 'dOnlyImportedEscaped',
+        targets: [],
+        drops: ['Sources/App/App.swift:13'],
+        why: 'swiftc 6.4.3 reads `Array` escaped as the same Coll.Array (Address.save)',
+      },
+    ],
+  },
+  {
+    name: 'module-qualified extension',
+    files: {
+      'Package.swift': swiftPackage({
+        Models: [],
+        Coll: ['Models'],
+        Coll2: ['Models'],
+        App: ['Models', 'Coll'],
+      }),
+      'Sources/Models/Models.swift': PUBLIC_MODELS,
+      'Sources/Coll/Array.swift': INT8_ARRAY,
+      'Sources/Coll2/Array.swift': INT8_ARRAY,
+      'Sources/App/App.swift': `import Models
+import Coll
+
+extension Coll.Array {
+    subscript(_ i: Int) -> Address { Address() }
+}
+
+func dModuleQualified(l: Array<User>) {
+    l[0].save()
+}
+`,
+    },
+    rows: [
+      {
+        source: 'dModuleQualified',
+        targets: [],
+        drops: ['Sources/App/App.swift:9'],
+        why: "swiftc 6.4.3 extends Coll.Array and picks its Int subscript (Address.save); the module qualifier names Coll's Array",
+      },
+    ],
+  },
+  {
+    name: 'extension qualified by the standard module',
+    files: {
+      'Package.swift': swiftPackage({ Models: [], Coll: ['Models'], Lib: ['Models', 'Coll'] }),
+      'Sources/Models/Models.swift': PUBLIC_MODELS,
+      'Sources/Coll/Array.swift': INT8_ARRAY,
+      'Sources/Lib/Lib.swift': `import Models
+import Coll
+
+extension Swift.Array {
+    subscript(_ i: Int) -> Address { Address() }
+}
+
+func dStandardQualified(l: Array<User>) {
+    l[0].save()
+}
+`,
+    },
+    rows: [
+      {
+        source: 'dStandardQualified',
+        targets: ['Function:Sources/Models/Models.swift:User.save#0'],
+        drops: [],
+        why: "swiftc 6.4.3 reads Coll.Array's Int8 subscript (User.save); `extension Swift.Array` extends the standard Array, not Coll's",
+      },
+    ],
+  },
+  {
+    name: 'both modules that declare Array are imported',
+    files: {
+      'Package.swift': swiftPackage({
+        Models: [],
+        Coll: ['Models'],
+        Coll2: ['Models'],
+        App: ['Models', 'Coll', 'Coll2'],
+      }),
+      'Sources/Models/Models.swift': PUBLIC_MODELS,
+      'Sources/Coll/Array.swift': INT8_ARRAY,
+      'Sources/Coll2/Array.swift': INT8_ARRAY,
+      'Sources/App/App.swift': `import Models
+import Coll
+import Coll2
+
+extension Array {
+    subscript(_ i: Int) -> Address { Address() }
+}
+
+func dBothImported(l: Array<User>) {
+    l[0].save()
+}
+`,
+    },
+    rows: [
+      {
+        source: 'dBothImported',
+        targets: [],
+        drops: ['Sources/App/App.swift:10'],
+        why: "swiftc 6.4.3 rejects the file ('Array' is ambiguous for type lookup); with two visible owners nothing may be recorded",
+      },
+    ],
+  },
+  {
+    name: 'extension in the same target as the type, beside an unimported namesake',
+    files: {
+      'Package.swift': swiftPackage({ Models: [], Coll: ['Models'], Coll2: ['Models'] }),
+      'Sources/Models/Models.swift': PUBLIC_MODELS,
+      'Sources/Coll/Array.swift': INT8_ARRAY,
+      'Sources/Coll2/Array.swift': INT8_ARRAY,
+      'Sources/Coll/Ext.swift': `import Models
+
+extension Array {
+    subscript(_ i: Int) -> Address { Address() }
+}
+
+func dSameTarget(l: Array<User>) {
+    l[0].save()
+}
+`,
+    },
+    rows: [
+      {
+        source: 'dSameTarget',
+        targets: [],
+        drops: ['Sources/Coll/Ext.swift:8'],
+        why: "swiftc 6.4.3 picks the same-module extension's Int subscript (Address.save); the extension is an overload of Coll's own Array",
+      },
+    ],
+  },
+  {
+    name: 'extension in a target that cannot see the type',
+    files: {
+      'Package.swift': swiftPackage({
+        Models: [],
+        Coll: ['Models'],
+        App: ['Models'],
+        Lib: ['Models', 'Coll'],
+      }),
+      'Sources/Models/Models.swift': PUBLIC_MODELS,
+      'Sources/Coll/Array.swift': INT8_ARRAY,
+      // App does not import Coll, so this extends the standard Array.
+      'Sources/App/App.swift': `import Models
+
+extension Array {
+    subscript(_ i: Int) -> Address { Address() }
+}
+`,
+      'Sources/Lib/Lib.swift': `import Models
+import Coll
+
+func dUnseenExtension(l: Array<User>) {
+    l[0].save()
+}
+`,
+    },
+    rows: [
+      {
+        source: 'dUnseenExtension',
+        targets: ['Function:Sources/Models/Models.swift:User.save#0'],
+        drops: [],
+        why: "swiftc 6.4.3 reads Coll.Array's Int8 subscript (User.save); App's extension of the standard Array is not an overload of Coll.Array",
+      },
+    ],
+  },
+  {
+    name: 'an unrelated module that extends its own Array',
+    files: {
+      'Package.swift': swiftPackage({
+        Models: [],
+        Coll: ['Models'],
+        Coll2: ['Models'],
+        Ext2: ['Models', 'Coll2'],
+        App: ['Models', 'Coll'],
+      }),
+      'Sources/Models/Models.swift': PUBLIC_MODELS,
+      'Sources/Coll/Array.swift': INT8_ARRAY,
+      'Sources/Coll2/Array.swift': INT8_ARRAY,
+      'Sources/Ext2/Ext.swift': `import Models
+import Coll2
+
+extension Array {
+    subscript(_ i: Int) -> Address { Address() }
+}
+
+func dOtherModule(l: Array<User>) {
+    l[0].save()
+}
+`,
+      'Sources/App/App.swift': `import Models
+import Coll
+
+func dUnrelated(l: Array<User>) {
+    l[0].save()
+}
+`,
+    },
+    rows: [
+      {
+        source: 'dUnrelated',
+        targets: ['Function:Sources/Models/Models.swift:User.save#0'],
+        drops: [],
+        why: "swiftc 6.4.3 reads Coll.Array's Int8 subscript (User.save); Ext2 extends Coll2.Array, which App does not import",
+      },
+      {
+        source: 'dOtherModule',
+        targets: [],
+        drops: ['Sources/Ext2/Ext.swift:9'],
+        why: "swiftc 6.4.3 picks Ext2's extension subscript on Coll2.Array (Address.save)",
+      },
+    ],
+  },
+  {
+    // The extension's nested type starts on the extension's own line, the shape a
+    // line-only check cannot tell from a type declaration.
+    name: 'one-line extension with a nested type',
+    files: {
+      'Models.swift': PUBLIC_MODELS,
+      'Grid.swift': `class Grid<T> { subscript(i: Int8) -> User { User() } }
+extension Grid { struct Inner {}; subscript(_ i: Int) -> Address { Address() } }
+
+func dOneLineSameFile(g: Grid<User>) {
+    g[0].save()
+}
+`,
+      'Table.swift': `class Table<T> { subscript(i: Int8) -> User { User() } }
+`,
+      'Table+Ext.swift': `extension Table { struct Inner {}; subscript(_ i: Int) -> Address { Address() } }
+
+func dOneLineOtherFile(t: Table<User>) {
+    t[0].save()
+}
+`,
+    },
+    rows: [
+      {
+        source: 'dOneLineSameFile',
+        targets: [],
+        drops: ['Grid.swift:5'],
+        why: "swiftc 6.4.3 picks the one-line extension's Int subscript (Address.save); its nested type must not hide that the subscript overloads Grid's",
+      },
+      {
+        source: 'dOneLineOtherFile',
+        targets: [],
+        drops: ['Table+Ext.swift:4'],
+        why: "swiftc 6.4.3 picks the one-line extension's Int subscript (Address.save) from another file",
+      },
+    ],
+  },
+
+  {
+    // Members keep only the trailing owner name, so `extension Bar` and
+    // `extension Foo.Bar` both name their subscript `Bar.subscript`; the written
+    // header decides which Bar is extended.
+    name: 'extension of a type that shares its name with a nested type',
+    files: {
+      'Models.swift': PUBLIC_MODELS,
+      'Top.swift': `struct Bar { subscript(i: Int8) -> User { User() } }
+enum Foo { struct Bar { subscript(i: Int8) -> User { User() } } }
+extension Bar { subscript(_ i: Int) -> Address { Address() } }
+
+func dTopLevel(b: Bar) {
+    b[0].save()
+}
+
+func dNestedUntouched(b: Foo.Bar) {
+    b[0].save()
+}
+`,
+      'Nested.swift': `struct Baz { subscript(i: Int8) -> User { User() } }
+enum Qux { struct Baz { subscript(i: Int8) -> User { User() } } }
+extension Qux.Baz { subscript(_ i: Int) -> Address { Address() } }
+
+func dQualifiedExtension(b: Qux.Baz) {
+    b[0].save()
+}
+`,
+      'Deep.swift': `struct Holder {}
+extension Holder { struct Inner { struct Deep { subscript(i: Int8) -> User { User() } } } }
+extension Holder.Inner.Deep { subscript(_ i: Int) -> Address { Address() } }
+
+func dUnderExtension(d: Holder.Inner.Deep) {
+    d[0].save()
+}
+`,
+    },
+    rows: [
+      {
+        source: 'dTopLevel',
+        targets: [],
+        drops: ['Top.swift:6'],
+        why: 'swiftc 6.4.3 extends the top-level Bar and picks its Int subscript (Address.save); the nested Foo.Bar must not make the owner ambiguous',
+      },
+      {
+        source: 'dNestedUntouched',
+        targets: [],
+        drops: ['Top.swift:10'],
+        why: "BOUNDED: swiftc 6.4.3 reads Foo.Bar's own Int8 subscript (User.save), but a qualified parameter type keeps only its first segment, so the step declines",
+      },
+      {
+        source: 'dQualifiedExtension',
+        targets: [],
+        drops: ['Nested.swift:6'],
+        why: 'swiftc 6.4.3 extends Qux.Baz and picks its Int subscript (Address.save); the top-level Baz must not make the owner ambiguous',
+      },
+      {
+        source: 'dUnderExtension',
+        targets: [],
+        drops: ['Deep.swift:6'],
+        why: 'swiftc 6.4.3 extends Foo.Inner.Deep, declared under an extension, and picks its Int subscript (Address.save)',
+      },
+    ],
+  },
 ];
+
+/** A Package.swift declaring each target with its dependencies. */
+function swiftPackage(targets: Readonly<Record<string, readonly string[]>>): string {
+  const lines = Object.entries(targets).map(([name, deps]) =>
+    deps.length === 0
+      ? `        .target(name: "${name}"),`
+      : `        .target(name: "${name}", dependencies: [${deps.map((d) => `"${d}"`).join(', ')}]),`,
+  );
+  return `// swift-tools-version:5.7
+import PackageDescription
+
+let package = Package(
+    name: "Shadow",
+    targets: [
+${lines.join('\n')}
+    ]
+)
+`;
+}
 
 function definitionOf(
   result: PipelineResult,

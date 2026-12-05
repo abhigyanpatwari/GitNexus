@@ -122,6 +122,23 @@ protocol P { subscript(i: Int) -> Cell { get } }`),
     ).toEqual([]);
   });
 
+  it('keeps static and class subscripts off the instance route, with any other modifiers', () => {
+    // The grammar wraps both keywords in `modifiers > property_modifier`, also
+    // after `public` or `final`; an instance subscript beside them still counts.
+    const recorded = subscripts(`class C {
+    public static subscript(i: Int) -> Cell { Cell() }
+    final class subscript(j: Int) -> Cell { Cell() }
+    static public subscript(k: Int) -> Cell { Cell() }
+    public subscript(m: Int) -> Address { Address() }
+}
+extension C {
+    static subscript(n: Int) -> Cell { Cell() }
+}`);
+    expect(recorded.map((s) => [s.qualifiedName, s.returnType])).toEqual([
+      ['C.subscript', 'Address'],
+    ]);
+  });
+
   it('leaves out an element type that a use site or an extended type supplies', () => {
     const recorded = subscripts(`struct Box<Element> {
     subscript(i: Int) -> Element { fatalError() }
