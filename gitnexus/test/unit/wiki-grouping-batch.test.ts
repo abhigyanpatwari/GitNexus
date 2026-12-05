@@ -324,6 +324,28 @@ describe('mergeGroupings', () => {
     expect(Object.keys(result)).toEqual(['Database Layer']);
     expect(result['Database Layer']).toEqual(['src/db.ts', 'src/pool.ts']);
   });
+
+  it('keeps distinct non-ASCII module names as separate modules', async () => {
+    const { WikiGenerator } = await import('../../src/core/wiki/generator.js');
+
+    const gen = new WikiGenerator('/repo', tmpDir, '/lbug', {
+      apiKey: '',
+      baseUrl: '',
+      model: 'test',
+      maxTokens: 1000,
+      temperature: 0,
+      provider: 'openai',
+    });
+
+    const result = (gen as any).mergeGroupings([
+      { Авторизация: ['src/auth.ts'] },
+      { Документация: ['src/docs.ts'] },
+    ]);
+
+    expect(Object.keys(result).sort()).toEqual(['Авторизация', 'Документация']);
+    expect(result['Авторизация']).toEqual(['src/auth.ts']);
+    expect(result['Документация']).toEqual(['src/docs.ts']);
+  });
 });
 
 // ─── buildModuleTree batched flow ──────────────────────────────────
