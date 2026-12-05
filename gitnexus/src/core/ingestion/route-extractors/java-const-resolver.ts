@@ -670,8 +670,9 @@ function foldOperands(
  * An empty result is a SUCCESS, not a skip. `static final String ROOT = "";`
  * folds to `""`, which each route caller's joiner then resolves against the
  * type-level prefix exactly as it resolves the literal `@GetMapping("")`:
- * `joinPath` on the group side, `normalizeExtractedRoutePath` on the ingestion
- * side. The third caller, the spring-destinations phase
+ * through `normalizeExtractedRoutePath`, on the group side and on the ingestion
+ * side alike (the group side uses `joinPath` only for a non-empty method path).
+ * The third caller, the spring-destinations phase
  * (`pipeline-phases/spring-destinations.ts`, `makeConstantResolver`, through
  * the provider's `foldRoutePathOperands` hook), refuses `''` as
  * `empty-constant-address`: an empty destination addresses nothing, and no

@@ -356,25 +356,18 @@ public class RootController {
 
     // Premise: the literal spelling emits the route on each side. Without it,
     // the comparison below would also pass with both sides empty.
-    assert.deepEqual(await groupProviders(literal), ['GET /api/v1/']);
+    assert.deepEqual(await groupProviders(literal), ['GET /api/v1']);
     assert.deepEqual(ingestionRoutes(literal), ['GET /api/v1']);
 
     assert.deepEqual(await groupProviders(constant), await groupProviders(literal));
     assert.deepEqual(ingestionRoutes(constant), ingestionRoutes(literal));
   });
 
-  it('emits the route on both sides; pins the pre-existing trailing-slash divergence', async () => {
-    // Deliberately NOT asserting the two sides produce the same string here.
-    // They do not, and they did not before this change either: measured on the
-    // LITERAL spelling, which no part of this change touches, the group side
-    // emits `/api/v1/` (`joinPath` appends `/` before an empty method path)
-    // while ingestion emits `/api/v1`. That trailing-slash divergence is a
-    // separate pre-existing defect; the fix here only makes the constant
-    // spelling reach it too, instead of silently dropping the route. The test
-    // above is what pins the parity that this change is responsible for —
-    // constant behaves as literal, on each side.
+  it('emits the same route on both sides', async () => {
+    // Both sides give the class prefix itself for an empty method path, as
+    // Spring serves it. The group side used to append a `/` here (#4476).
     const files = { [CONSTS]: ROOT_CONSTS, [CTL]: controller('ApiPaths.ROOT') };
-    assert.deepEqual(await groupProviders(files), ['GET /api/v1/']);
+    assert.deepEqual(await groupProviders(files), ['GET /api/v1']);
     assert.deepEqual(ingestionRoutes(files), ['GET /api/v1']);
   });
 
@@ -415,7 +408,7 @@ public class RootController {
 }`;
     // Premise: under a literal prefix the same route is emitted on each side.
     const literal = { [CONSTS]: consts, [CTL]: controller('"/api/v1"') };
-    assert.deepEqual(await groupProviders(literal), ['GET /api/v1/']);
+    assert.deepEqual(await groupProviders(literal), ['GET /api/v1']);
     assert.deepEqual(ingestionRoutes(literal), ['GET /api/v1']);
 
     const files = { [CONSTS]: consts, [CTL]: controller('ApiPaths.BASE') };
@@ -668,10 +661,10 @@ describe('an array-form class prefix is not a known single prefix', () => {
       const files = { [CONSTS]: SHAPES_CONSTS, [CTL]: shapesController(mapping) };
       assert.deepEqual(await groupProviders(files), [
         'DELETE /a/x',
-        'GET /a/',
+        'GET /a',
         'PATCH /a/items',
-        'POST /a/',
-        'PUT /a/',
+        'POST /a',
+        'PUT /a',
       ]);
       assert.deepEqual(ingestionRoutes(files), []);
     });
@@ -692,10 +685,10 @@ describe('an array-form class prefix is not a known single prefix', () => {
     };
     assert.deepEqual(await groupProviders(literalOnly), [
       'DELETE /a/x',
-      'GET /a/',
+      'GET /a',
       'PATCH /a/items',
-      'POST /a/',
-      'PUT /a/',
+      'POST /a',
+      'PUT /a',
     ]);
     assert.deepEqual(ingestionRoutes(literalOnly), [
       'DELETE /a/x',
@@ -716,14 +709,14 @@ describe('an array-form class prefix is not a known single prefix', () => {
     assert.deepEqual(await groupProviders(files), [
       'DELETE /a/x',
       'DELETE /b/x',
-      'GET /a/',
-      'GET /b/',
+      'GET /a',
+      'GET /b',
       'PATCH /a/items',
       'PATCH /b/items',
-      'POST /a/',
-      'POST /b/',
-      'PUT /a/',
-      'PUT /b/',
+      'POST /a',
+      'POST /b',
+      'PUT /a',
+      'PUT /b',
     ]);
     assert.deepEqual(ingestionRoutes(files), []);
   });
@@ -752,11 +745,10 @@ describe('an array-form class prefix is not a known single prefix', () => {
       'POST /a',
       'PUT /a',
     ]);
-    // Same routes on the group side, up to the pre-existing trailing slash on
-    // an empty method path (see the empty-constant tests above).
+    // The same routes on the group side.
     assert.deepEqual(
       [...new Set(await groupProviders(files))],
-      ['DELETE /a/x', 'GET /a/', 'PATCH /a/items', 'POST /a/', 'PUT /a/'],
+      ['DELETE /a/x', 'GET /a', 'PATCH /a/items', 'POST /a', 'PUT /a'],
     );
   });
 
