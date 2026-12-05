@@ -53,6 +53,7 @@ import type { ReceiverMemberResolution } from '../../scope-resolution/contract/s
 import { narrowOverloadCandidates } from '../../scope-resolution/passes/overload-narrowing.js';
 import { findClassBindingInScope, isClassLike } from '../../scope-resolution/scope/walkers.js';
 import { csharpArityCompatibility } from './arity.js';
+import { csharpSystemKeyword } from './identifiers.js';
 
 const THIS_PARAMETER = /^this\s+/u;
 
@@ -66,6 +67,9 @@ interface ExtensionCandidate {
   readonly receiverTypeKey: string;
   /** Namespace declaring the extension class; `''` for the global namespace. */
   readonly namespace: string;
+  /** Type arguments of a closed generic `this` type (`['int']` for
+   *  `this Box<int>`); absent when the type is not generic or is open. */
+  readonly receiverTypeArgs?: readonly string[];
 }
 
 type ExtensionTable = ReadonlyMap<string, readonly ExtensionCandidate[]>;
@@ -108,6 +112,43 @@ function lastTypeSegment(spelling: string): string | undefined {
     : spelling;
   const simple = unrooted.split('.').at(-1);
   return simple !== undefined && simple.length > 0 ? simple : undefined;
+}
+
+/** Top-level type arguments of a spelling (`['int', 'List<string>']` for
+ *  `Pair<int, List<string>>`), `undefined` when it has none. */
+function typeArgumentsOf(spelling: string): string[] | undefined {
+  const open = spelling.indexOf('<');
+  if (open < 0) return undefined;
+  const args: string[] = [];
+  let depth = 0;
+  let start = open + 1;
+  for (let i = open; i < spelling.length; i++) {
+    const ch = spelling[i];
+    if (ch === '<') depth++;
+    else if (ch === '>' && --depth === 0) {
+      args.push(spelling.slice(start, i));
+      return args.map(normalizeTypeArgument);
+    } else if (ch === ',' && depth === 1) {
+      args.push(spelling.slice(start, i));
+      start = i + 1;
+    }
+  }
+  return undefined;
+}
+
+// `System.Int32` and `int` are one type; qualification is dropped so a written
+// `Shop.Order` and `Order` compare equal.
+function normalizeTypeArgument(arg: string): string {
+  return arg
+    .replace(/\s+/gu, '')
+    .replace(/global::/gu, '')
+    .replace(
+      /[\p{L}_][\p{L}\p{Nd}_]*(?:\.[\p{L}_][\p{L}\p{Nd}_]*)*/gu,
+      (name) =>
+        (csharpSystemKeyword(name) ?? csharpSystemKeyword('System.' + name) ?? name)
+          .split('.')
+          .at(-1) ?? name,
+    );
 }
 
 /** Simple type name of a parameter spelling: drops `this`, qualification,
@@ -234,7 +275,23 @@ function toCandidate(
     typeKeys,
   );
   if (receiverTypeKey === undefined) return undefined;
-  return { name, candidate: { def, receiverType, receiverTypeKey, namespace } };
+  const typeArgs = typeArgumentsOf((first ?? '').replace(THIS_PARAMETER, ''));
+  const typeParameters = new Set(def.typeParameters?.map((parameter) => parameter.name));
+  const closed =
+    typeArgs !== undefined &&
+    !typeArgs.some((arg) =>
+      arg.split(/[^\p{L}\p{Nd}_]+/u).some((part) => typeParameters.has(part)),
+    );
+  return {
+    name,
+    candidate: {
+      def,
+      receiverType,
+      receiverTypeKey,
+      namespace,
+      ...(closed ? { receiverTypeArgs: typeArgs } : {}),
+    },
+  };
 }
 
 function buildTable(scopes: ScopeResolutionIndexes): ExtensionTable {
@@ -499,6 +556,43 @@ function hasApplicableInstanceMember(
   );
 }
 
+/** Type arguments written on the receiver variable's declared type
+ *  (`['string']` for `Box<string> b`), `undefined` when they are not known. */
+function receiverTypeArgs(
+  site: ReferenceSite,
+  scopes: ScopeResolutionIndexes,
+): string[] | undefined {
+  const name = site.explicitReceiver?.name;
+  if (name === undefined) return undefined;
+  const visited = new Set<ScopeId>();
+  for (let id: ScopeId | null = site.inScope; id !== null && !visited.has(id); ) {
+    visited.add(id);
+    const scope = scopes.scopeTree.getScope(id);
+    const binding = scope?.typeBindings.get(name);
+    if (binding !== undefined) return typeArgumentsOf(binding.declaredSpelling ?? binding.rawName);
+    id = scope?.parent ?? null;
+  }
+  return undefined;
+}
+
+/** A closed `this Box<int>` takes only a receiver declared as that very
+ *  instantiation. Through a base class, or with unknown arguments, it is
+ *  declined rather than guessed. */
+function typeArgumentsFit(
+  candidate: ExtensionCandidate,
+  receiverKey: string | undefined,
+  receiverArgs: readonly string[] | undefined,
+): boolean {
+  const wanted = candidate.receiverTypeArgs;
+  if (wanted === undefined) return true;
+  return (
+    candidate.receiverTypeKey === receiverKey &&
+    receiverArgs !== undefined &&
+    receiverArgs.length === wanted.length &&
+    receiverArgs.every((arg, i) => arg === wanted[i])
+  );
+}
+
 /** Candidates whose `this` type resolves to the receiver's class or a base
  *  class (by declaration, not by name), whose
  *  namespace is visible at the call, and whose arity accepts the call plus
@@ -508,11 +602,16 @@ function applicableCandidates(
   supertypes: ReadonlyMap<string, ReadonlySet<string>>,
   site: ReferenceSite,
   scopes: ScopeResolutionIndexes,
+  receiverKey: string | undefined,
 ): ExtensionCandidate[] {
   const visible = visibleNamespaces(site.inScope, scopes);
+  const receiverArgs = candidates.some((candidate) => candidate.receiverTypeArgs !== undefined)
+    ? receiverTypeArgs(site, scopes)
+    : undefined;
   return candidates.filter(
     (candidate) =>
       supertypes.has(candidate.receiverTypeKey) &&
+      typeArgumentsFit(candidate, receiverKey, receiverArgs) &&
       // A namespace is in scope only when the namespace-sibling hook says so.
       // Without that record only global-namespace extensions are accepted.
       (candidate.namespace === '' || visible?.has(candidate.namespace) === true) &&
@@ -556,10 +655,14 @@ function pickBetterConversion(
   const mostSpecific = types.filter((type) =>
     types.every((other) => other === type || supertypes.get(type)?.has(other) === true),
   );
-  const best =
+  const tied =
     mostSpecific.length === 1
       ? applicable.filter((candidate) => candidate.receiverTypeKey === mostSpecific[0])
       : applicable;
+  // A non-generic method beats a generic one with the same parameters, so a
+  // matched `this Box<int>` wins over `Solo<T>(this Box<T>)` (C# §12.6.4.3).
+  const closed = tied.filter((candidate) => candidate.receiverTypeArgs !== undefined);
+  const best = closed.length > 0 ? closed : tied;
   const [only, ...rest] = best;
   if (only === undefined) return undefined;
   if (rest.length === 0) return { kind: 'resolved', definition: only.def };
@@ -593,8 +696,6 @@ export function resolveCsharpExtensionMember(
     return undefined;
   }
   const supertypes = supertypeKeys(ownerDef, scopes);
-  return pickBetterConversion(
-    narrowByArgumentTypes(applicableCandidates(candidates, supertypes, site, scopes), site),
-    supertypes,
-  );
+  const applicable = applicableCandidates(candidates, supertypes, site, scopes, typeKey(ownerDef));
+  return pickBetterConversion(narrowByArgumentTypes(applicable, site), supertypes);
 }
