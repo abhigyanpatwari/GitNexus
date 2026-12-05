@@ -48,6 +48,16 @@ const OTHER = [
   '',
 ].join('\n');
 
+/** A function spanning several lines, to insert a line inside a symbol. */
+const WIDE = [
+  'export function wide() {',
+  '  const a = 1;',
+  '  const b = 2;',
+  '  return a + b;',
+  '}',
+  '',
+].join('\n');
+
 const fnNode = (file: string, name: string, line: number) =>
   `CREATE (fn:Function {id: 'Function:${file}:${name}', name: '${name}', filePath: '${file}', startLine: ${line}, endLine: ${line}, isExported: true})`;
 
@@ -62,6 +72,7 @@ const SEED = [
   ...NAMES.map((name, line) => fnNode('util.ts', name, line)),
   fnNode('other.ts', 'alpha', 0),
   fnNode('other.ts', 'beta', 1),
+  `CREATE (fn:Function {id: 'Function:wide.ts:wide', name: 'wide', filePath: 'wide.ts', startLine: 0, endLine: 4, isExported: true})`,
   ...processOf('util.ts', 'second'),
   ...processOf('other.ts', 'alpha'),
 ];
@@ -137,6 +148,23 @@ withTestLbugDB(
       ).toEqual([]);
     });
 
+    it('reports the symbol a line is inserted inside', async () => {
+      // In the pre-image a pure insertion is the empty range between two old
+      // lines. It must still match the symbol that spans that gap.
+      const lines = WIDE.split('\n');
+      writeFileSync(
+        path.join(repoDir, 'wide.ts'),
+        [...lines.slice(0, 2), '  const c = 3;', ...lines.slice(2)].join('\n'),
+      );
+      execFileSync('git', ['checkout', '-q', 'HEAD', '--', 'util.ts'], { cwd: repoDir });
+      const result = (await backend.callTool('detect_changes', {
+        scope: 'unstaged',
+      })) as DetectChangesResult;
+      execFileSync('git', ['checkout', '-q', 'HEAD', '--', 'wide.ts'], { cwd: repoDir });
+      expect(result.error).toBeUndefined();
+      expect(result.changed_symbols.map((s) => s.name)).toEqual(['wide']);
+    });
+
     // Last: it commits, so HEAD no longer holds the analyzed bytes afterwards.
     it('maps no symbol of a file whose index holds neither side, and still maps the others', async () => {
       // analyze, commit an edit, edit again and stage: the staged diff's old
@@ -171,6 +199,7 @@ withTestLbugDB(
       const repoDir = tempDirs.dir();
       writeFileSync(path.join(repoDir, 'util.ts'), UTIL);
       writeFileSync(path.join(repoDir, 'other.ts'), OTHER);
+      writeFileSync(path.join(repoDir, 'wide.ts'), WIDE);
       initGitRepo(repoDir);
       // The recorded hash is of LF UTIL; keep checkouts LF on autocrlf hosts.
       execFileSync('git', ['config', 'core.autocrlf', 'false'], { cwd: repoDir });
@@ -178,7 +207,13 @@ withTestLbugDB(
       // What `analyze` records: the SHA-256 of the exact bytes it indexed.
       writeFileSync(
         path.join(handle.tmpHandle.dbPath, INDEX_METADATA_FILE),
-        JSON.stringify({ fileHashes: { 'util.ts': sha256(UTIL), 'other.ts': sha256(OTHER) } }),
+        JSON.stringify({
+          fileHashes: {
+            'util.ts': sha256(UTIL),
+            'other.ts': sha256(OTHER),
+            'wide.ts': sha256(WIDE),
+          },
+        }),
       );
       vi.mocked(listRegisteredRepos).mockResolvedValue([
         {
@@ -187,7 +222,7 @@ withTestLbugDB(
           storagePath: handle.tmpHandle.dbPath,
           indexedAt: new Date().toISOString(),
           lastCommit: 'abc1234',
-          stats: { files: 2, nodes: NAMES.length + 2, communities: 0, processes: 2 },
+          stats: { files: 3, nodes: NAMES.length + 3, communities: 0, processes: 2 },
         },
       ]);
       const backend = new LocalBackend();
