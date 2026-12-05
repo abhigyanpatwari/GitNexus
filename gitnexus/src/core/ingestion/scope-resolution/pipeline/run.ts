@@ -32,6 +32,7 @@ import {
   makeScopeId,
   type CallResultAssignmentSite,
   type ParsedFile,
+  type GroupedImportKind,
   type ReferenceSite,
   type RegistryProviders,
   type Scope,
@@ -114,6 +115,7 @@ import {
   type CalleeIdAccumulator,
 } from '../graph-bridge/callee-id-sink.js';
 import { emitImportEdges } from '../graph-bridge/imports-to-edges.js';
+import { resolvedFilesReader } from '../graph-bridge/on-demand-targets.js';
 import {
   callableFlowSiteKey,
   collectDeferredIndirectCollection,
@@ -1197,7 +1199,14 @@ export function runScopeResolution(
     }
   }
   const filterWildcardNames = provider.filterWildcardNames;
+  const groupedImportKinds = new Set<GroupedImportKind>([
+    ...(provider.groupsWildcardImportTargets === true ? (['wildcard'] as const) : []),
+    ...(provider.groupsImportTargetKinds ?? []),
+  ]);
   const moduleItemsNamed = provider.moduleItemsNamed;
+  const { wildcardItems, namedItems, importRestrictionAdmits, importRestrictionKey } = provider;
+  const wildcardCollisionNamespaces = provider.wildcardCollisionNamespaces;
+  const importWorkspace = { parsedFiles, allFilePaths, resolutionConfig };
   const diskScopeSetting = process.env.GITNEXUS_DISK_SCOPE_INDEX?.trim() || undefined;
   const scopeStorePath = input.scopeIndexStorePath?.trim() ? input.scopeIndexStorePath : undefined;
   const forceScopeSpill = parseTruthyEnv(diskScopeSetting);
@@ -1217,8 +1226,8 @@ export function runScopeResolution(
       // `GITNEXUS_DISABLE_IMPORT_GROUPS=1` restores one edge per imported file,
       // for comparing the two storage forms on the same build.
       groupsWildcardTargets:
-        provider.groupsWildcardImportTargets === true &&
-        !parseTruthyEnv(process.env.GITNEXUS_DISABLE_IMPORT_GROUPS),
+        groupedImportKinds.size > 0 && !parseTruthyEnv(process.env.GITNEXUS_DISABLE_IMPORT_GROUPS),
+      groupedImportKinds,
       resolveImportTarget: (targetRaw, fromFile, _workspaceIndex, parsedImport) =>
         provider.resolveImportTarget(targetRaw, fromFile, allFilePaths, resolutionConfig, {
           parsedFiles,
@@ -1231,17 +1240,44 @@ export function runScopeResolution(
       filterWildcardNames:
         filterWildcardNames === undefined
           ? undefined
-          : (targetModuleScope, names) =>
-              filterWildcardNames(targetModuleScope, names, parsedFiles),
+          : (targetModuleScope, names, _workspace, reexports) =>
+              filterWildcardNames(targetModuleScope, names, parsedFiles, reexports),
       mergeBindings: (existing, incoming, scopeId) =>
         provider.mergeBindings(existing, incoming, scopeId),
       mergeBindingsAreAssociative: provider.mergeBindingsAreAssociative,
       wildcardCollisionIsAmbiguous: provider.exclusiveWildcardReexports === true,
-      wildcardCollisionNamespaces: provider.wildcardCollisionNamespaces,
+      wildcardCollisionNamespaces:
+        wildcardCollisionNamespaces === undefined
+          ? undefined
+          : (def, importingFile, scope, source) =>
+              wildcardCollisionNamespaces(def, importingFile, importWorkspace, scope, source),
+      importRestrictionKey:
+        importRestrictionKey &&
+        ((restriction, file) => importRestrictionKey(restriction, file, importWorkspace)),
+      importRestrictionAdmits:
+        importRestrictionAdmits &&
+        ((restriction, declaringFile, file, scope, source) =>
+          importRestrictionAdmits(
+            restriction,
+            declaringFile,
+            file,
+            importWorkspace,
+            scope,
+            source,
+          )),
+      namedItems:
+        namedItems &&
+        ((source, targetFile, fromFile) =>
+          namedItems(source, targetFile, fromFile, importWorkspace)),
       moduleItemsNamed:
         moduleItemsNamed === undefined
           ? undefined
           : (targetModuleScope, name) => moduleItemsNamed(targetModuleScope, name, parsedFiles),
+      wildcardItems:
+        wildcardItems === undefined
+          ? undefined
+          : (parsedImport, targetFile, importingFile) =>
+              wildcardItems(parsedImport, targetFile, importingFile, parsedFiles, importWorkspace),
       namedImportsBindTopLevelOnly: provider.namedImportsBindTopLevelOnly === true,
       wildcardReexportExcludedNames: provider.wildcardReexportExcludedNames,
     },
@@ -1879,6 +1915,7 @@ export function runScopeResolution(
           allowGlobalFallback: provider.allowGlobalFreeCallFallback === true,
           language: provider.language,
           isGlobalNameFallbackPlausible: provider.isGlobalNameFallbackPlausible,
+          resolveQualifiedConstructor: provider.resolveQualifiedConstructor,
           resolutionConfig,
           sourceTextOf:
             provider.isGlobalNameFallbackPlausible !== undefined
@@ -2218,6 +2255,24 @@ export function runScopeResolution(
     onDemandImportTargets === undefined
       ? undefined
       : new Map(emitParsedFiles.map((parsed) => [parsed.filePath, parsed]));
+  const onDemandKinds =
+    provider.onDemandImportEdgeKinds === undefined
+      ? undefined
+      : new Set(provider.onDemandImportEdgeKinds);
+  const resolvedFilesOf = resolvedFilesReader(graph);
+  const onDemandTargetsOf =
+    onDemandImportTargets === undefined || importSources === undefined
+      ? undefined
+      : (sourceFile: string) => {
+          const parsed = importSources.get(sourceFile);
+          if (parsed === undefined) return undefined;
+          return onDemandImportTargets(
+            parsed,
+            indexes,
+            (file) => importSources.get(file),
+            resolvedFilesOf,
+          );
+        };
   const importsEmitted = callableFlowOnly
     ? 0
     : emitImportEdges(
@@ -2225,12 +2280,8 @@ export function runScopeResolution(
         indexes.imports,
         indexes.scopeTree,
         provider.importEdgeReason,
-        onDemandImportTargets === undefined
-          ? undefined
-          : (sourceFile) => {
-              const parsed = importSources?.get(sourceFile);
-              return parsed === undefined ? undefined : onDemandImportTargets(parsed, indexes);
-            },
+        onDemandTargetsOf,
+        onDemandKinds,
       );
   probeEmit('imports-end', `emitted=${importsEmitted}`);
 
