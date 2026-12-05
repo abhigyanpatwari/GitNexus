@@ -88,6 +88,102 @@ const listHiddenIndexPaths = (repoPath: string): string[] => {
 };
 
 /**
+ * Absolute `git` binary for spawns that Sonar flags when the executable is a
+ * bare PATH name (typescript:S4036). Resolved once via the platform `which` /
+ * `where` absolute path so PATH-installed git still works; `null` means the
+ * probe must fail closed.
+ */
+let resolvedGitExecutable: string | null | undefined;
+const gitExecutableAbsolute = (): string | null => {
+  if (resolvedGitExecutable !== undefined) return resolvedGitExecutable;
+  try {
+    if (process.platform === 'win32') {
+      const whereExe = path.join(process.env.SystemRoot ?? String.raw`C:\Windows`, 'System32', 'where.exe');
+      if (!existsSync(whereExe)) {
+        resolvedGitExecutable = null;
+        return null;
+      }
+      const out = execFileSync(whereExe, ['git'], {
+        encoding: 'utf8',
+        stdio: ['ignore', 'pipe', 'ignore'],
+        windowsHide: true,
+      });
+      const first = out
+        .split(/\r?\n/)
+        .map((line) => line.trim())
+        .find((line) => line.length > 0);
+      resolvedGitExecutable = first && existsSync(first) ? first : null;
+      return resolvedGitExecutable;
+    }
+    let whichBin: string | null = null;
+    if (existsSync('/usr/bin/which')) whichBin = '/usr/bin/which';
+    else if (existsSync('/bin/which')) whichBin = '/bin/which';
+    if (!whichBin) {
+      resolvedGitExecutable = null;
+      return null;
+    }
+    const resolved = execFileSync(whichBin, ['git'], {
+      encoding: 'utf8',
+      stdio: ['ignore', 'pipe', 'ignore'],
+    }).trim();
+    resolvedGitExecutable = resolved && existsSync(resolved) ? resolved : null;
+    return resolvedGitExecutable;
+  } catch {
+    resolvedGitExecutable = null;
+    return null;
+  }
+};
+
+/**
+ * Repo-relative paths that are untracked (and not ignored), using the same
+ * managed-path excludes as {@link isWorkingTreeDirty}. `null` means the status
+ * query failed — callers must not treat that as an empty untracked set.
+ *
+ * Porcelain `??` only: modified/staged tracked paths are out of scope. Used by
+ * `detect_changes` scope `all` so a tracked-vs-HEAD clean result can still name
+ * untracked sources that Git's `diff HEAD` never sees (#4177).
+ *
+ * `repoPath` may be any directory inside the checkout (including a nested path
+ * accepted as `detect_changes.worktree`). Status `-- .` is cwd-relative, so
+ * this always runs from the worktree toplevel from {@link getGitRoot}; otherwise
+ * a root-level untracked source would be invisible from a nested cwd (#4183).
+ *
+ * `--no-optional-locks` keeps this probe read-only: a plain `git status` can
+ * rewrite the index stat cache after a content-identical `touch`, even when
+ * nothing is staged (#4183 review).
+ */
+export const listUntrackedPaths = (repoPath: string): string[] | null => {
+  try {
+    const root = getGitRoot(repoPath);
+    const gitBin = gitExecutableAbsolute();
+    if (!root || !gitBin) return null;
+    const out = execFileSync(
+      gitBin,
+      [
+        '--no-optional-locks',
+        'status',
+        '--porcelain=v1',
+        '-z',
+        '--untracked-files=all',
+        '--',
+        '.',
+        ...GITNEXUS_MANAGED_PATH_EXCLUDES,
+      ],
+      { cwd: root, windowsHide: true, ...gitPathListExec },
+    );
+    const paths = new Set<string>();
+    for (const record of out.split('\0')) {
+      if (record.length < 4 || record.slice(0, 2) !== '??') continue;
+      const rel = record.slice(3);
+      if (!isGitNexusManagedPath(rel)) paths.add(rel);
+    }
+    return [...paths];
+  } catch {
+    return null;
+  }
+};
+
+/**
  * Repo-relative paths `git status` reports as dirty or untracked, using the
  * same managed-path excludes as {@link isWorkingTreeDirty}, plus tracked paths
  * whose assume-unchanged or skip-worktree bits can hide content changes from
