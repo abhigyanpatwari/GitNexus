@@ -1,5 +1,12 @@
 import { execFileSync, execSync, spawnSync } from 'child_process';
-import { statSync, existsSync, lstatSync, realpathSync } from 'fs';
+import {
+  accessSync,
+  constants as fsConstants,
+  statSync,
+  existsSync,
+  lstatSync,
+  realpathSync,
+} from 'fs';
 import path from 'path';
 import os from 'os';
 import { logger } from '../core/logger.js';
@@ -88,50 +95,28 @@ const listHiddenIndexPaths = (repoPath: string): string[] => {
 };
 
 /**
- * Absolute `git` binary for spawns that Sonar flags when the executable is a
- * bare PATH name (typescript:S4036). Resolved once via the platform `which` /
- * `where` absolute path so PATH-installed git still works; `null` means the
- * probe must fail closed.
+ * Absolute `git` path for the untracked probe: Sonar flags spawning a bare PATH
+ * name (typescript:S4036). PATH is scanned in-process rather than asking
+ * `which` / `where.exe`, which some hosts lack (NixOS and Guix have no
+ * `/usr/bin/which`); there the probe failed closed and a clean tree exited 1.
+ * Relative PATH entries are skipped. `null` means no git on PATH and callers
+ * must fail closed.
  */
-let resolvedGitExecutable: string | null | undefined;
 const gitExecutableAbsolute = (): string | null => {
-  if (resolvedGitExecutable !== undefined) return resolvedGitExecutable;
-  try {
-    if (process.platform === 'win32') {
-      const whereExe = path.join(process.env.SystemRoot ?? String.raw`C:\Windows`, 'System32', 'where.exe');
-      if (!existsSync(whereExe)) {
-        resolvedGitExecutable = null;
-        return null;
-      }
-      const out = execFileSync(whereExe, ['git'], {
-        encoding: 'utf8',
-        stdio: ['ignore', 'pipe', 'ignore'],
-        windowsHide: true,
-      });
-      const first = out
-        .split(/\r?\n/)
-        .map((line) => line.trim())
-        .find((line) => line.length > 0);
-      resolvedGitExecutable = first && existsSync(first) ? first : null;
-      return resolvedGitExecutable;
+  const name = process.platform === 'win32' ? 'git.exe' : 'git';
+  for (const entry of (process.env.PATH ?? '').split(path.delimiter)) {
+    const dir = entry.replace(/^"(.*)"$/, '$1');
+    if (!path.isAbsolute(dir)) continue;
+    const candidate = path.join(dir, name);
+    try {
+      if (!statSync(candidate).isFile()) continue;
+      accessSync(candidate, fsConstants.X_OK);
+      return candidate;
+    } catch {
+      // Not in this directory, or not executable: try the next entry.
     }
-    let whichBin: string | null = null;
-    if (existsSync('/usr/bin/which')) whichBin = '/usr/bin/which';
-    else if (existsSync('/bin/which')) whichBin = '/bin/which';
-    if (!whichBin) {
-      resolvedGitExecutable = null;
-      return null;
-    }
-    const resolved = execFileSync(whichBin, ['git'], {
-      encoding: 'utf8',
-      stdio: ['ignore', 'pipe', 'ignore'],
-    }).trim();
-    resolvedGitExecutable = resolved && existsSync(resolved) ? resolved : null;
-    return resolvedGitExecutable;
-  } catch {
-    resolvedGitExecutable = null;
-    return null;
   }
+  return null;
 };
 
 /**
