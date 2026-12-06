@@ -807,7 +807,23 @@ function kotlinLocalBlockExtent(
   const name = '@type-binding.extent';
   for (let node = declaration.parent; node !== null; node = node.parent) {
     if (scopeNodes.has(node.id)) return null;
-    if (node.type === 'control_structure_body') return nodeToCapture(name, node);
+    if (node.type === 'control_structure_body') {
+      // A `do` body's own locals stay in scope through the trailing `while`
+      // condition, which runs after the body. A local of a block nested in
+      // the body already stopped at that block's body.
+      const loop = node.parent;
+      if (loop?.type !== 'do_while_statement') return nodeToCapture(name, node);
+      return {
+        name,
+        range: {
+          startLine: node.startPosition.row + 1,
+          startCol: node.startPosition.column,
+          endLine: loop.endPosition.row + 1,
+          endCol: loop.endPosition.column,
+        },
+        text: loop.text.slice(node.startIndex - loop.startIndex),
+      };
+    }
     // A `try` or `finally` block has no node of its own: span its braces.
     const block = node.parent;
     if (
@@ -1266,7 +1282,21 @@ function synthesizeKotlinLocalAssignmentBindings(
   const classMembers = collectKotlinClassMembers(rootNode);
   for (const fnNode of descendantsOfType(rootNode, 'function_declaration')) {
     const localTypes = new Map<string, string>();
+    // Locals still in `localTypes` that go out of scope before the function
+    // ends, innermost (earliest end) last, with the type each one hid.
+    const expiring: { end: Point; name: string; hidden: string | undefined }[] = [];
     for (const prop of descendantsOfType(fnNode, 'property_declaration')) {
+      // A value reads the declaration in effect where it is written (#4483):
+      // drop locals whose block or scope ended before `prop`, so
+      // `val copy = l` after `if (c) { val l = KUser() }` does not read the
+      // block's `l`; the outer declaration it hid is in effect again.
+      while (expiring.length > 0) {
+        const top = expiring[expiring.length - 1]!;
+        if (comparePoints(top.end, prop.startPosition) > 0) break;
+        expiring.pop();
+        if (top.hidden === undefined) localTypes.delete(top.name);
+        else localTypes.set(top.name, top.hidden);
+      }
       const inferred = inferKotlinPropertyType(prop, localTypes, returnTypes, classMembers);
       if (inferred === null) {
         const qualified = kotlinPackageQualifiedCallBinding(prop);
@@ -1277,6 +1307,9 @@ function synthesizeKotlinLocalAssignmentBindings(
         }
         continue;
       }
+      const end = kotlinLocalScopeEnd(prop, fnNode, scopeNodes);
+      if (end !== undefined)
+        expiring.push({ end, name: inferred.name.text, hidden: localTypes.get(inferred.name.text) });
       localTypes.set(inferred.name.text, inferred.rawType);
       if (inferred.synthetic) {
         const extent = kotlinLocalBlockExtent(prop, scopeNodes);
@@ -1299,6 +1332,31 @@ function synthesizeKotlinLocalAssignmentBindings(
     }
   }
   return out;
+}
+
+type Point = SyntaxNode['startPosition'];
+
+function comparePoints(a: Point, b: Point): number {
+  return a.row - b.row || a.column - b.column;
+}
+
+/**
+ * Where the local `prop` goes out of scope inside `fnNode`: the end of its
+ * block (`kotlinLocalBlockExtent`) or of the nearest scope below the function
+ * (a lambda, catch block or nested function); `undefined` when it stays in
+ * scope to the end of the function.
+ */
+function kotlinLocalScopeEnd(
+  prop: SyntaxNode,
+  fnNode: SyntaxNode,
+  scopeNodes: ReadonlySet<number>,
+): Point | undefined {
+  const extent = kotlinLocalBlockExtent(prop, scopeNodes);
+  if (extent !== null) return { row: extent.range.endLine - 1, column: extent.range.endCol };
+  for (let node = prop.parent; node !== null && node.id !== fnNode.id; node = node.parent) {
+    if (scopeNodes.has(node.id)) return node.endPosition;
+  }
+  return undefined;
 }
 
 /** A package name by Kotlin's naming convention: lower-case first letter. Class

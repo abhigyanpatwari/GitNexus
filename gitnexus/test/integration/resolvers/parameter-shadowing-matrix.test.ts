@@ -363,6 +363,66 @@ fun partial(l: Address, flag: Boolean) {
     }
     l.after()
 }
+
+class KAddressLoop {
+    fun body() {}
+    fun check(): Boolean = false
+    fun after() {}
+}
+
+class KUserLoop {
+    fun body() {}
+    fun check(): Boolean = false
+    fun after() {}
+}
+
+fun doWhileLocal() {
+    do {
+        val local = KUserLoop()
+        local.body()
+    } while (local.check())
+}
+
+fun doWhileShadow(l: KAddressLoop) {
+    do {
+        val l = KUserLoop()
+        l.body()
+    } while (l.check())
+    l.after()
+}
+
+fun doWhileNested(l: KAddressLoop, flag: Boolean) {
+    do {
+        if (flag) {
+            val l = KUserLoop()
+            l.body()
+        }
+    } while (l.check())
+}
+
+fun aliasAfterBlock(l: Address, flag: Boolean) {
+    if (flag) {
+        val l = KUser()
+        val inner = l
+        inner.save()
+    }
+    val copy = l
+    copy.after()
+}
+
+fun aliasControl(l: Address) {
+    val copy = l
+    copy.after()
+}
+
+fun aliasAfterLambda(l: Address) {
+    run {
+        val l = KUser()
+        l.save()
+    }
+    val copy = l
+    copy.after()
+}
 `;
 const ktM = (name: string) => `Method:${KT_FILE}:${name}#0`;
 
@@ -815,6 +875,53 @@ const CASES: readonly LanguageCase[] = [
         callerId: `Function:${KT_FILE}:partial`,
         targets: [ktM('Address.after'), ktM('Address.before'), ktM('KUser.save')],
         status: 'resolves',
+      },
+      {
+        // A `do` body's own local is in scope in the trailing `while` condition.
+        name: 'do-while-condition-sees-body-local',
+        callerId: `Function:${KT_FILE}:doWhileLocal`,
+        targets: [ktM('KUserLoop.body'), ktM('KUserLoop.check')],
+        status: 'resolves',
+      },
+      {
+        // ...but not after the loop, where the parameter owns the name again.
+        name: 'do-while-condition-shadows-param',
+        callerId: `Function:${KT_FILE}:doWhileShadow`,
+        targets: [ktM('KAddressLoop.after'), ktM('KUserLoop.body'), ktM('KUserLoop.check')],
+        status: 'resolves',
+      },
+      {
+        // A local of a block nested in the `do` body ends with that block.
+        name: 'do-while-nested-block-local-stays-in-block',
+        callerId: `Function:${KT_FILE}:doWhileNested`,
+        targets: [ktM('KAddressLoop.check'), ktM('KUserLoop.body')],
+        status: 'resolves',
+      },
+      {
+        // Wants Address.after too. An alias reads the declaration in effect
+        // where it is written: the block's local inside the block, the
+        // parameter after it, so the block's KUser no longer types `copy`.
+        name: 'alias-after-block-reads-param',
+        callerId: `Function:${KT_FILE}:aliasAfterBlock`,
+        targets: [ktM('KUser.save')],
+        status: 'known-gap',
+        reason: 'an alias of a parameter is untyped even without shadowing (alias-control)',
+      },
+      {
+        // Wants Address.after.
+        name: 'alias-control',
+        callerId: `Function:${KT_FILE}:aliasControl`,
+        targets: [],
+        status: 'known-gap',
+        reason: 'an alias of a parameter is untyped even without shadowing',
+      },
+      {
+        // Wants Address.after too. A lambda's local is not in effect after it.
+        name: 'alias-after-lambda-reads-param',
+        callerId: `Function:${KT_FILE}:aliasAfterLambda`,
+        targets: [ktM('KUser.save')],
+        status: 'known-gap',
+        reason: 'an alias of a parameter is untyped even without shadowing (alias-control)',
       },
     ],
   },
