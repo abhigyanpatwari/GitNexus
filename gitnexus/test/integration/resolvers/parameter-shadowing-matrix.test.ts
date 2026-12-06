@@ -65,10 +65,12 @@ interface LanguageCase {
 // statement that joins the arms it continues untyped (the arm may not have
 // run), unless every arm of an `if`/`else` or a `match` ending in a catch-all
 // case that reaches the join ends by assigning the name the same way (see
-// `branch-arms.ts`). An arm ending in `return`/`raise`/`break`/`continue`
-// reaches only where the jump lands. A loop body, which may run zero times,
-// and a `try` body, which a handler or `finally` may follow after only part
-// of it, confine a rebinding the same way.
+// `branch-arms.ts`). An arm ending in `return`/`raise`/`break` reaches only
+// where the jump lands; one ending in `continue` reaches the rest of its loop
+// body untyped. A loop body, which may run zero times, a loop's `else` that a
+// `break` skips, a `try` body, which a handler or `finally` may follow after
+// only part of it, and a `with suppress(...)` body confine a rebinding the
+// same way.
 const PY_FILE = 'app.py';
 const PY_SOURCE = `class Address:
     def before(self): pass
@@ -428,6 +430,104 @@ def try_body_later_arm(l: Address, c: bool):
         return
     else:
         l.after()
+    l.save()
+
+
+def loop_arm_continues(l: Address, xs: list[int], c: bool):
+    for x in xs:
+        if c:
+            l = PUser()
+            continue
+        l.before()
+
+
+def while_arm_continues(l: Address, c: bool, d: bool):
+    while d:
+        if c:
+            l = PUser()
+            continue
+        l.before()
+
+
+def loop_nested_arm_continues(l: Address, xs: list[int], c: bool, d: bool):
+    for x in xs:
+        if c:
+            if d:
+                l = PUser()
+                continue
+            l.before()
+        l.after()
+
+
+def loop_else_arm_continues(l: Address, xs: list[int], c: bool):
+    for x in xs:
+        if c:
+            l.before()
+        else:
+            l = PUser()
+            continue
+        l.after()
+
+
+def loop_try_arm_continues(l: Address, xs: list[int], c: bool):
+    for x in xs:
+        try:
+            if c:
+                l = PUser()
+                continue
+            l.before()
+        except ValueError:
+            pass
+        l.after()
+
+
+def for_else_after_break(l: Address, xs: list[int], c: bool):
+    for x in xs:
+        if c:
+            break
+    else:
+        l = PUser()
+        l.before()
+    l.save()
+
+
+def while_else_after_break(l: Address, c: bool, d: bool):
+    while d:
+        if c:
+            break
+    else:
+        l = PUser()
+    l.save()
+
+
+def for_else_no_break(l: Address, xs: list[int]):
+    for x in xs:
+        l.before()
+    else:
+        l = PUser()
+    l.save()
+
+
+def for_else_inner_break(l: Address, xs: list[int], ys: list[int]):
+    for x in xs:
+        for y in ys:
+            break
+    else:
+        l = PUser()
+    l.save()
+
+
+from contextlib import suppress
+
+
+def risky(): pass
+
+
+def with_suppress_body(l: Address):
+    with suppress(ValueError):
+        risky()
+        l = PUser()
+        l.before()
     l.save()
 `;
 const pyM = (name: string) => `Method:${PY_FILE}:${name}#0`;
@@ -984,6 +1084,73 @@ const CASES: readonly LanguageCase[] = [
         name: 'try-body-later-arm-rebinding-untyped-after-body',
         callerId: `Function:${PY_FILE}:try_body_later_arm`,
         targets: [`Class:${PY_FILE}:Address`, `Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        // A later iteration runs the rest of the body after the `continue`.
+        name: 'continuing-arm-untyped-in-rest-of-loop-body',
+        callerId: `Function:${PY_FILE}:loop_arm_continues`,
+        targets: [`Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        name: 'continuing-arm-untyped-in-rest-of-while-body',
+        callerId: `Function:${PY_FILE}:while_arm_continues`,
+        targets: [`Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        name: 'nested-continuing-arm-untyped-after-each-join',
+        callerId: `Function:${PY_FILE}:loop_nested_arm_continues`,
+        targets: [`Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        name: 'continuing-else-arm-untyped-after-join',
+        callerId: `Function:${PY_FILE}:loop_else_arm_continues`,
+        // should be: [Class PUser] (a later iteration reaches `l.before()` with PUser)
+        targets: [pyM('Address.before'), `Class:${PY_FILE}:PUser`],
+        status: 'known-gap',
+        reason: 'the loop back-edge is not modeled before the rebinding',
+      },
+      {
+        name: 'continuing-arm-in-try-untyped-in-rest-of-body',
+        callerId: `Function:${PY_FILE}:loop_try_arm_continues`,
+        targets: [`Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        // A `break` skips the `else`: past the loop, either value.
+        name: 'for-else-rebinding-untyped-after-breaking-loop',
+        callerId: `Function:${PY_FILE}:for_else_after_break`,
+        targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.before')],
+        status: 'resolves',
+      },
+      {
+        name: 'while-else-rebinding-untyped-after-breaking-loop',
+        callerId: `Function:${PY_FILE}:while_else_after_break`,
+        targets: [`Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        // No `break`: the `else` runs whenever the loop ends.
+        name: 'for-else-rebinding-typed-after-loop-without-break',
+        callerId: `Function:${PY_FILE}:for_else_no_break`,
+        targets: [pyM('Address.before'), `Class:${PY_FILE}:PUser`, pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        // The inner loop's `break` leaves only the inner loop.
+        name: 'for-else-rebinding-typed-after-inner-break',
+        callerId: `Function:${PY_FILE}:for_else_inner_break`,
+        targets: [`Class:${PY_FILE}:PUser`, pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        // `suppress` can swallow an exception raised before the rebinding.
+        name: 'suppress-body-rebinding-untyped-after-with',
+        callerId: `Function:${PY_FILE}:with_suppress_body`,
+        targets: [`Function:${PY_FILE}:risky`, `Class:${PY_FILE}:PUser`, pyM('PUser.before')],
         status: 'resolves',
       },
     ],

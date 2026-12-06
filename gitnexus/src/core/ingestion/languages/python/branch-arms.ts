@@ -11,10 +11,14 @@
  * join, ends by rebinding the name the same way; its name claim
  * (`lexical-bindings.ts`) is hidden from the later arms. A loop body may run
  * zero times, so a rebinding in it, or of the loop's target, continues
- * untyped after the body. A `try` body may stop before its rebinding, so its
- * handlers and `finally` read the name untyped. An arm that ends by jumping
- * (`return`, `raise`, `break`, `continue`) never reaches its join; the
- * rebinding continues only where the jump lands.
+ * untyped after the body; a `break` skips the loop's `else`, so its
+ * rebinding continues untyped after the loop. A `try` body may stop before
+ * its rebinding, so its handlers and `finally` read the name untyped; so may
+ * a `with suppress(...)` body, so the name continues untyped after it. An arm
+ * that ends with `return`, `raise` or `break` never reaches its join; the
+ * rebinding continues only where the jump lands. One that ends with
+ * `continue` reaches the joins inside its loop untyped, through the loop's
+ * later iterations.
  */
 import type Parser from 'tree-sitter';
 import type { SyntaxNode } from '../../utils/ast-helpers.js';
@@ -35,7 +39,9 @@ export interface BranchArm {
    *  two arms need not name the same type. */
   readonly rebinds?: (name: string) => boolean;
   /** The rebinding never reaches the end of `join`: this arm, or one inside
-   *  it, ends with a jump that lands past it. */
+   *  it, ends with a jump that lands past it. A `continue` does not escape
+   *  the joins inside its loop: the loop's later iterations run the rest of
+   *  the body with the rebinding's value, so it reaches them untyped. */
   readonly escapes?: true;
   /** Such a jump lands here (a loop for `break`/`continue`, a `try` or its
    *  `finally`): the name continues untyped after the arm. */
@@ -77,8 +83,10 @@ const JUMPS: ReadonlyMap<string, Jump> = new Map([
  */
 interface Branch {
   /** `loop`: one arm, a loop body that may run zero times or repeat.
-   *  `try`: one arm, a `try` body; `join` is the statement. */
-  readonly kind: 'arms' | 'loop' | 'try';
+   *  `try`: one arm, a `try` body; `join` is the statement.
+   *  `suppress`: one arm, a `with suppress(...)` body that a suppressed
+   *  exception can leave after only part of it ran. */
+  readonly kind: 'arms' | 'loop' | 'try' | 'suppress';
   readonly arms: readonly SyntaxNode[];
   readonly join: SyntaxNode;
   /** Every path through the branch runs one of its arms. */
@@ -267,7 +275,12 @@ export function parameterBranchArms(declaration: SyntaxNode, name: string): Bran
       ...(settledBy === undefined
         ? {}
         : { settledBy, rebinds: (bound: string) => bindsWithin(owner, branch, bound) }),
-      ...(jump === undefined ? {} : lands ? { landed: true } : { escapes: true }),
+      // Never settled (`settledBy` needs no jump), a `continue` joins untyped.
+      ...(lands
+        ? { landed: true }
+        : jump === undefined || jump === 'continue'
+          ? {}
+          : { escapes: true }),
       ...(branch.kind === 'try' ? { tryBody: tryBodyOf(owner, branch, name, declaration) } : {}),
     };
   });
@@ -277,10 +290,11 @@ export function parameterBranchArms(declaration: SyntaxNode, name: string): Bran
  * Does a jump out of an arm of `branch` land inside the branch's statement?
  * A loop catches `break` and `continue`; a `try` body's handlers and
  * `finally` can follow any part of it; a `finally` runs after any jump out
- * of the handlers.
+ * of the handlers; `suppress` may swallow a `raise`.
  */
 function landsIn(branch: Branch, jump: Jump): boolean {
   if (branch.kind === 'loop') return jump === 'break' || jump === 'continue';
+  if (branch.kind === 'suppress') return jump === 'raise';
   return branch.kind === 'try' || branch.final !== undefined;
 }
 
@@ -450,7 +464,8 @@ function tryBodyOf(fn: Region, branch: Branch, name: string, declaration: Syntax
  * The arms of the branches of a statement, each with the node that holds it.
  * An `if` with an `else`, or a `match` whose last case matches anything,
  * always runs one of its arms. A loop body is an arm of its own, which may
- * run zero times. A `try` body is not one of the `except` arms (a handler can
+ * run zero times, and so is the loop's `else` when the body can `break` out
+ * of it; so is a `with suppress(...)` body, which may stop partway. A `try` body is not one of the `except` arms (a handler can
  * run after part of it) but an arm of its own, and the join of `except` arms
  * is the last of them, so a `finally` block follows every arm.
  */
@@ -466,7 +481,16 @@ function branchArmsOf(node: SyntaxNode): Array<readonly [SyntaxNode, HeldArm]> {
   };
   if (node.type === 'for_statement' || node.type === 'while_statement') {
     const body = node.childForFieldName('body');
-    return body === null ? [] : branch([body], body, false, { kind: 'loop' });
+    if (body === null) return [];
+    const held = branch([body], body, false, { kind: 'loop' });
+    // A `break` skips the loop's `else`: an arm that the loop may not run.
+    const orElse = node.childForFieldName('alternative')?.childForFieldName('body') ?? null;
+    if (orElse !== null && breaksOutOf(body)) held.push(...branch([orElse], node));
+    return held;
+  }
+  if (node.type === 'with_statement' && suppressesExceptions(node)) {
+    const body = node.childForFieldName('body');
+    return body === null ? [] : branch([body], body, false, { kind: 'suppress' });
   }
   if (node.type === 'if_statement') {
     const arms: SyntaxNode[] = [];
@@ -530,6 +554,58 @@ function branchArmsOf(node: SyntaxNode): Array<readonly [SyntaxNode, HeldArm]> {
     return held;
   }
   return [];
+}
+
+/** Statements a `break` that leaves the loop around them can sit in. */
+const BREAK_CONTAINERS = new Set([
+  'block',
+  'if_statement',
+  'elif_clause',
+  'else_clause',
+  'with_statement',
+  'try_statement',
+  'except_clause',
+  'except_group_clause',
+  'finally_clause',
+  'match_statement',
+  'case_clause',
+]);
+
+/**
+ * Can a `break` in `body` leave the loop it is the body of? One in a nested
+ * loop's body leaves that loop instead (one in its `else` does not), and a
+ * nested function or class has no loop around it.
+ */
+function breaksOutOf(body: SyntaxNode): boolean {
+  // An explicit stack: statement nesting is input-controlled.
+  const pending: SyntaxNode[] = [body];
+  for (let node = pending.pop(); node !== undefined; node = pending.pop()) {
+    for (const child of node.namedChildren) {
+      if (child.type === 'break_statement') return true;
+      if (child.type === 'for_statement' || child.type === 'while_statement') {
+        const orElse = child.childForFieldName('alternative');
+        if (orElse !== null) pending.push(orElse);
+      } else if (BREAK_CONTAINERS.has(child.type)) pending.push(child);
+    }
+  }
+  return false;
+}
+
+/**
+ * `with suppress(...)` (`contextlib.suppress`): an exception it swallows
+ * leaves the body partway and runs the code after the statement. Any context
+ * manager may swallow one; only this one exists to.
+ */
+function suppressesExceptions(node: SyntaxNode): boolean {
+  const clause = node.namedChildren.find((child) => child.type === 'with_clause');
+  return (clause?.namedChildren ?? []).some((item) => {
+    let value = item.type === 'with_item' ? item.childForFieldName('value') : null;
+    if (value?.type === 'as_pattern') value = value.firstNamedChild;
+    if (value?.type !== 'call') return false;
+    const callee = value.childForFieldName('function');
+    const name = callee?.type === 'attribute' ? callee.childForFieldName('attribute') : callee;
+    return name?.type === 'identifier' && name.text === 'suppress';
+  });
 }
 
 /** `except* E:`; older grammars name the clause, newer ones keep the `*` token. */
