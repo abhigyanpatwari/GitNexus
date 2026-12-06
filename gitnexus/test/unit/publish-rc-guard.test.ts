@@ -26,16 +26,22 @@ function releaseSubjectRegex(): string {
   return match[1];
 }
 
+// Bound every child: a candidate that hangs must not hang the suite.
+const CHILD_TIMEOUT_MS = 10_000;
+
+// A fixed program. The subject and the regex are passed as arguments, never
+// spliced into shell source, so no value can be read as shell syntax.
+const MATCH_PROGRAM = [
+  'set -euo pipefail',
+  'shopt -s nocasematch',
+  '[[ "$1" =~ $2 ]] && echo MATCH || echo NO_MATCH',
+].join('\n');
+
 function subjectMatches(subject: string, regex: string): boolean {
-  const script = [
-    'set -euo pipefail',
-    'shopt -s nocasematch',
-    `SUBJECT=${JSON.stringify(subject)}`,
-    `REGEX=${JSON.stringify(regex)}`,
-    '[[ "$SUBJECT" =~ $REGEX ]] && echo MATCH || echo NO_MATCH',
-    'shopt -u nocasematch',
-  ].join('\n');
-  const out = execFileSync(BASH, ['-c', script], { encoding: 'utf8' }).trim();
+  const out = execFileSync(BASH, ['-c', MATCH_PROGRAM, 'rc-guard', subject, regex], {
+    encoding: 'utf8',
+    timeout: CHILD_TIMEOUT_MS,
+  }).trim();
   return out === 'MATCH';
 }
 
@@ -50,6 +56,7 @@ function probeBash(candidate: string): boolean {
     const out = execFileSync(candidate, ['-c', BASH_PROBE], {
       encoding: 'utf8',
       stdio: ['ignore', 'pipe', 'ignore'],
+      timeout: CHILD_TIMEOUT_MS,
     }).trim();
     return out === 'BASH_OK';
   } catch {
