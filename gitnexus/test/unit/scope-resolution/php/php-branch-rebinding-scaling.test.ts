@@ -6,7 +6,10 @@
  * one class). Answering them again per rebinding scanned each arm once per
  * write: 300 writes per arm took about 13 s on a developer machine, against
  * about 0.15 s with one answer per branch and name. The budget sits far from
- * both, and `fastestWithin` retries a slow run, so machine load cannot flip it.
+ * both, and `fastestWithin` makes up to three runs (a first run and at most
+ * two retries) and passes on the first one within the budget, so a brief load
+ * spike does not fail it; load that slows all three runs past the budget
+ * still can.
  */
 import { describe, expect, it } from 'vitest';
 import type { CaptureMatch } from 'gitnexus-shared';
