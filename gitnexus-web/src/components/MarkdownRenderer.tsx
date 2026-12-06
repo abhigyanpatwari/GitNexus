@@ -7,6 +7,7 @@ import { MermaidDiagram } from './MermaidDiagram';
 import { ToolCallCard } from './ToolCallCard';
 import { useTranslation } from 'react-i18next';
 import { Copy, Check } from '@/lib/lucide-icons';
+import { decodeGroundingTarget } from '@/lib/grounding-patterns';
 
 // Custom syntax theme
 const customTheme = {
@@ -113,15 +114,8 @@ export const MarkdownRenderer: React.FC<MarkdownRendererProps> = ({
         // Grounding links (Code refs & Node refs)
         if (hrefStr.startsWith('code-ref:') || hrefStr.startsWith('node-ref:')) {
           const isNodeRef = hrefStr.startsWith('node-ref:');
-          // `code-ref:` and `node-ref:` are both 9 characters. A link the model
-          // wrote itself may not be valid percent-encoding; show it as written.
-          const target = hrefStr.slice(9);
-          let inner = target;
-          try {
-            inner = decodeURIComponent(target);
-          } catch {
-            // Malformed escape: keep the raw text rather than fail the render.
-          }
+          // `code-ref:` and `node-ref:` are both 9 characters.
+          const inner = decodeGroundingTarget(hrefStr.slice(9));
 
           // Styles
           const baseParams =
