@@ -49,6 +49,11 @@ export interface BranchArm {
   /** The arm is a `try` body, which a handler or `finally` can follow after
    *  only part of it ran; `join` is the `try` statement. */
   readonly tryBody?: TryBody;
+  /** The arm is a loop body that runs again with the rebinding's value (it
+   *  reaches the body's end or a `continue`, and the loop's target does not
+   *  rebind the name): from the end of this node, where each iteration
+   *  starts, to the end of the body, the name may hold either value. */
+  readonly loopsFrom?: SyntaxNode;
 }
 
 /** The clauses after a `try` body that holds a rebinding. */
@@ -96,6 +101,11 @@ interface Branch {
   /** For `try`: the statement's `except` handlers and `else`. */
   readonly handlers?: readonly SyntaxNode[];
   readonly orElse?: SyntaxNode;
+  /** For `loop`: each iteration starts after this node (the `for` iterable,
+   *  the `while` keyword: its condition runs again). */
+  readonly top?: SyntaxNode;
+  /** For a `for` loop: its target, which every iteration binds first. */
+  readonly target?: SyntaxNode;
   // Per-branch results, computed once (#4483 review: they were recomputed per rebinding).
   jumps?: readonly (Jump | undefined)[];
   settled?: Map<string, SyntaxNode[] | null>;
@@ -268,6 +278,10 @@ export function parameterBranchArms(declaration: SyntaxNode, name: string): Bran
       jump === undefined && branch.exhaustive
         ? settlingAssignments(owner, branch, name)
         : undefined;
+    const loopsAgain =
+      branch.top !== undefined &&
+      (jump === undefined || jump === 'continue') &&
+      !bindsTarget(owner, branch, name);
     return {
       arm: branch.arms[index]!,
       join: branch.join,
@@ -282,8 +296,17 @@ export function parameterBranchArms(declaration: SyntaxNode, name: string): Bran
           ? {}
           : { escapes: true }),
       ...(branch.kind === 'try' ? { tryBody: tryBodyOf(owner, branch, name, declaration) } : {}),
+      ...(loopsAgain ? { loopsFrom: branch.top } : {}),
     };
   });
+}
+
+/** Does the target of `branch`'s `for` loop bind `name`? Each iteration starts by binding it. */
+function bindsTarget(fn: Region, branch: Branch, name: string): boolean {
+  return (
+    branch.target !== undefined &&
+    lastBindingWithin(valueBindingsOf(fn, name), branch.target) !== undefined
+  );
 }
 
 /**
@@ -474,7 +497,7 @@ function branchArmsOf(node: SyntaxNode): Array<readonly [SyntaxNode, HeldArm]> {
     arms: readonly SyntaxNode[],
     join: SyntaxNode,
     exhaustive = false,
-    extra: Partial<Pick<Branch, 'kind' | 'final' | 'handlers' | 'orElse'>> = {},
+    extra: Partial<Pick<Branch, 'kind' | 'final' | 'handlers' | 'orElse' | 'top' | 'target'>> = {},
   ) => {
     const held: Branch = { kind: 'arms', arms, join, exhaustive, ...extra };
     return arms.map((arm, index) => [arm, { branch: held, index }] as const);
@@ -482,7 +505,14 @@ function branchArmsOf(node: SyntaxNode): Array<readonly [SyntaxNode, HeldArm]> {
   if (node.type === 'for_statement' || node.type === 'while_statement') {
     const body = node.childForFieldName('body');
     if (body === null) return [];
-    const held = branch([body], body, false, { kind: 'loop' });
+    const isFor = node.type === 'for_statement';
+    const target = isFor ? node.childForFieldName('left') : null;
+    const top = isFor ? node.childForFieldName('right') : node.child(0);
+    const held = branch([body], body, false, {
+      kind: 'loop',
+      ...(top === null ? {} : { top }),
+      ...(target === null ? {} : { target }),
+    });
     // A `break` skips the loop's `else`: an arm that the loop may not run.
     const orElse = node.childForFieldName('alternative')?.childForFieldName('body') ?? null;
     if (orElse !== null && breaksOutOf(body)) held.push(...branch([orElse], node));

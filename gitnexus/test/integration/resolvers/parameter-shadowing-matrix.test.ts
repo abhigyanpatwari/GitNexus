@@ -70,7 +70,8 @@ interface LanguageCase {
 // body untyped. A loop body, which may run zero times, a loop's `else` that a
 // `break` skips, a `try` body, which a handler or `finally` may follow after
 // only part of it, and a `with suppress(...)` body confine a rebinding the
-// same way.
+// same way. A loop body that runs again with the rebinding's value reads the
+// name untyped before the rebinding too.
 const PY_FILE = 'app.py';
 const PY_SOURCE = `class Address:
     def before(self): pass
@@ -529,6 +530,38 @@ def with_suppress_body(l: Address):
         l = PUser()
         l.before()
     l.save()
+
+
+def loop_back_edge(l: Address, xs: list[int]):
+    for x in xs:
+        l.before()
+        l = PUser()
+
+
+def while_condition_back_edge(l: Address):
+    while l.before():
+        l = PUser()
+
+
+def loop_back_edge_earlier(l: Address, xs: list[int]):
+    for x in xs:
+        l = Address()
+        l.before()
+        l = PUser()
+
+
+def loop_back_edge_target(l: Address, users: list[PUser]):
+    for l in users:
+        l.before()
+        l = Address()
+
+
+def loop_back_edge_returns(l: Address, xs: list[int], c: bool):
+    for x in xs:
+        l.before()
+        if c:
+            l = PUser()
+            return l.after()
 `;
 const pyM = (name: string) => `Method:${PY_FILE}:${name}#0`;
 
@@ -1106,12 +1139,11 @@ const CASES: readonly LanguageCase[] = [
         status: 'resolves',
       },
       {
+        // A later iteration reaches `l.before()` too with PUser.
         name: 'continuing-else-arm-untyped-after-join',
         callerId: `Function:${PY_FILE}:loop_else_arm_continues`,
-        // should be: [Class PUser] (a later iteration reaches `l.before()` with PUser)
-        targets: [pyM('Address.before'), `Class:${PY_FILE}:PUser`],
-        status: 'known-gap',
-        reason: 'the loop back-edge is not modeled before the rebinding',
+        targets: [`Class:${PY_FILE}:PUser`],
+        status: 'resolves',
       },
       {
         name: 'continuing-arm-in-try-untyped-in-rest-of-body',
@@ -1151,6 +1183,40 @@ const CASES: readonly LanguageCase[] = [
         name: 'suppress-body-rebinding-untyped-after-with',
         callerId: `Function:${PY_FILE}:with_suppress_body`,
         targets: [`Function:${PY_FILE}:risky`, `Class:${PY_FILE}:PUser`, pyM('PUser.before')],
+        status: 'resolves',
+      },
+      {
+        // The next iteration starts with the rebinding's value.
+        name: 'loop-body-rebinding-untyped-before-it-in-next-iteration',
+        callerId: `Function:${PY_FILE}:loop_back_edge`,
+        targets: [`Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        name: 'while-body-rebinding-untyped-in-condition',
+        callerId: `Function:${PY_FILE}:while_condition_back_edge`,
+        targets: [`Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        // An earlier rebinding in the same iteration still owns the name.
+        name: 'loop-back-edge-keeps-earlier-rebinding',
+        callerId: `Function:${PY_FILE}:loop_back_edge_earlier`,
+        targets: [`Class:${PY_FILE}:Address`, pyM('Address.before'), `Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        // The loop target rebinds the name at every iteration's start.
+        name: 'loop-back-edge-keeps-loop-target',
+        callerId: `Function:${PY_FILE}:loop_back_edge_target`,
+        targets: [`Class:${PY_FILE}:Address`, pyM('PUser.before')],
+        status: 'resolves',
+      },
+      {
+        // The returning arm never reaches the next iteration.
+        name: 'returning-arm-keeps-param-in-next-iteration',
+        callerId: `Function:${PY_FILE}:loop_back_edge_returns`,
+        targets: [pyM('Address.before'), `Class:${PY_FILE}:PUser`, pyM('PUser.after')],
         status: 'resolves',
       },
     ],

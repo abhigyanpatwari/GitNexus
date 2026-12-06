@@ -421,7 +421,8 @@ const NON_LOCAL_BINDING_TAGS = [
  * past the join. An arm that jumps out continues only where the jump lands.
  * A `try` body's handlers and `finally` read the name untyped; its `else`,
  * and the code past the `try` when no handler finishes normally, keep the
- * type.
+ * type. A loop body that runs again with the rebinding's value reads the
+ * name untyped from where each iteration starts (`loopsFrom`).
  */
 function confineBranchRebindings(
   matches: readonly CaptureMatch[],
@@ -515,6 +516,9 @@ function confineBranchRebindings(
       const outer = splits[index + 1]?.arm;
       // A jump took the rebinding past this join.
       if (split.escapes) continue;
+      // The loop runs its body again with this value: the body before the
+      // rebinding (and a `while` condition) reads either value.
+      if (split.loopsFrom !== undefined) resume(split.loopsFrom, false, split.arm);
       // A jump landed here: from now on the name is one of several values.
       if (split.landed) typed = false;
       const body = split.tryBody;
