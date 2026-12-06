@@ -311,11 +311,12 @@ describe('PHP and Ruby rename through the production parsing pipeline', () => {
     const content =
       '<?php\nclass Address { public function save() {} }\nclass HUser { public function save() {} }\nfunction shadow(Address $l) { $l = new HUser(); $l->save(); }\nfunction plain() { $u = new HUser(); $u->save(); }\n';
     const files = { 'app.php': content };
+    // Pick HUser::save by its id, not by line: both classes declare `save`.
     const { root, nodes, symbol } = await fixture(
       files,
       'save',
       'Method',
-      (node) => node.properties.startLine === 2,
+      (node) => node.id === 'Method:app.php:HUser.save#0',
     );
     const preview = await renameSymbol(root, symbol, { new_name: 'persist', dry_run: true }, nodes);
     expect(preview, JSON.stringify(preview)).toMatchObject({

@@ -17,7 +17,10 @@
  *   and Swift, whose blocks are not scopes, mark it with `@type-binding.extent`.
  *   Python and PHP variables are function-scoped, so a local keeps the name
  *   after its block; only a rebinding in one arm of a branch is confined to
- *   that arm, and resumes after the branch (`@type-binding.resume`).
+ *   that arm. After the statement that joins the arms the arm may not have
+ *   run, so the name continues untyped there (`@type-binding.resume` with
+ *   `@type-binding.untyped`); PHP keeps the type when every arm of an
+ *   `if`/`else` constructs the same class.
  * - TypeScript, Rust and C++ give the local its own block scope, so they
  *   resolved correctly before #4483. They are pinned here so the takeover
  *   split cannot regress them — in particular the owner's `partial` shape,
@@ -303,6 +306,14 @@ function branchElseIf(Address $l, bool $c, bool $d) { if ($c) { $l = new HUser()
 function branchLoop(Address $l, array $users, bool $c) { if ($c) { foreach ($users as $l) { $l->save(); } } else { $l->after(); } }
 function branchCatch(Address $l) { try { $l->before(); } catch (HErr $e) { $l = new HUser(); $l->save(); } catch (Exception $e) { $l->after(); } }
 function untypedForeach(Address $l, array $xs) { foreach ($xs as $l) { $l->save(); } }
+function lastCatch(Address $l) { try { $l->before(); } catch (HErr $e) { $l = new HUser(); $l->save(); } $l->after(); }
+function catchFinally(Address $l) { try { $l->before(); } catch (HErr $e) { $l = new HUser(); $l->save(); } catch (Exception $e) { $l->before(); } finally { $l->after(); } }
+function oneArm(Address $l, bool $c) { if ($c) { $l = new HUser(); $l->save(); } $l->after(); }
+function elseArm(Address $l, bool $c) { if ($c) { $l->before(); } else { $l = new HUser(); $l->save(); } $l->after(); }
+function oneArmCall(Address $l, bool $c) { if ($c) { $l = makeErr(); } $l->save(); }
+function joinSameClass(Address $l, bool $c) { if ($c) { $l = new HUser(); } else { $l = new HUser(); } $l->save(); }
+function joinOtherClass(Address $l, bool $c) { if ($c) { $l = new HUser(); } else { $l = new HErr(); } $l->save(); }
+function joinNoElse(Address $l, bool $c, bool $d) { if ($c) { $l = new HUser(); } elseif ($d) { $l = new HUser(); } $l->save(); }
 `;
 const phpM = (name: string) => `Method:${PHP_FILE}:${name}#0`;
 
@@ -645,10 +656,10 @@ const CASES: readonly LanguageCase[] = [
         status: 'resolves',
       },
       {
-        // After the join either arm may have run; the rebinding is kept there.
-        name: 'branch-join-keeps-rebinding',
+        // After the join either arm may have run, so the name has no type.
+        name: 'branch-join-untyped',
         callerId: `Function:${PHP_FILE}:branchJoin`,
-        targets: [phpM('Address.before'), `Class:${PHP_FILE}:HUser`, phpM('HUser.save')],
+        targets: [phpM('Address.before'), `Class:${PHP_FILE}:HUser`],
         status: 'resolves',
       },
       {
@@ -679,6 +690,58 @@ const CASES: readonly LanguageCase[] = [
         name: 'untyped-foreach-hides-param',
         callerId: `Function:${PHP_FILE}:untypedForeach`,
         targets: [],
+        status: 'resolves',
+      },
+      {
+        // The last catch confines its rebinding too; after the try it is untyped.
+        name: 'last-catch-then-after-try-untyped',
+        callerId: `Function:${PHP_FILE}:lastCatch`,
+        targets: [phpM('Address.before'), `Class:${PHP_FILE}:HUser`, phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        // `finally` runs whether or not the catch did: untyped there.
+        name: 'catch-then-finally-untyped',
+        callerId: `Function:${PHP_FILE}:catchFinally`,
+        targets: [phpM('Address.before'), `Class:${PHP_FILE}:HUser`, phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'if-without-else-join-untyped',
+        callerId: `Function:${PHP_FILE}:oneArm`,
+        targets: [`Class:${PHP_FILE}:HUser`, phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'else-arm-join-untyped',
+        callerId: `Function:${PHP_FILE}:elseArm`,
+        targets: [phpM('Address.before'), `Class:${PHP_FILE}:HUser`, phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'call-result-join-untyped',
+        callerId: `Function:${PHP_FILE}:oneArmCall`,
+        targets: [`Function:${PHP_FILE}:makeErr`],
+        status: 'resolves',
+      },
+      {
+        // Every arm of an `if`/`else` constructs the same class: kept after the join.
+        name: 'exhaustive-same-class-join-keeps-type',
+        callerId: `Function:${PHP_FILE}:joinSameClass`,
+        targets: [`Class:${PHP_FILE}:HUser`, phpM('HUser.save')],
+        status: 'resolves',
+      },
+      {
+        name: 'exhaustive-other-class-join-untyped',
+        callerId: `Function:${PHP_FILE}:joinOtherClass`,
+        targets: [`Class:${PHP_FILE}:HErr`, `Class:${PHP_FILE}:HUser`],
+        status: 'resolves',
+      },
+      {
+        // No `else`: the parameter still holds when neither arm runs.
+        name: 'elseif-without-else-join-untyped',
+        callerId: `Function:${PHP_FILE}:joinNoElse`,
+        targets: [`Class:${PHP_FILE}:HUser`],
         status: 'resolves',
       },
     ],
