@@ -464,15 +464,16 @@ function confineBranchRebindings(
   };
   // The same text binds the same type in every arm only while no name it
   // reads is rebound in the branch: `p = u` after `u = A()` in one arm and
-  // `u = B()` in the other binds two types.
+  // `u = B()` in the other binds two types. `parameterBranchArms` sets
+  // `rebinds` with every `settledBy`; with no such check, nothing settles.
   const settles = ({ settledBy, rebinds }: BranchArm): boolean => {
-    if (settledBy === undefined) return false;
+    if (settledBy === undefined || rebinds === undefined) return false;
     const first = boundType(settledBy[0]!);
     if (first === undefined || !settledBy.every((node) => boundType(node) === first)) return false;
     return !first
       .split('\n')
       .flatMap((entry) => entry.slice(entry.indexOf('=') + 1).match(TYPE_NAME_PATTERN) ?? [])
-      .some((name) => rebinds?.(name) !== false);
+      .some((name) => rebinds(name));
   };
 
   const out: CaptureMatch[] = [];
