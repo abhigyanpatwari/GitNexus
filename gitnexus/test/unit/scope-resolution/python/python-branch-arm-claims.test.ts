@@ -63,6 +63,20 @@ describe('Python branch-arm name claims (#4483)', () => {
     expect(claimAt(source, 8, 4)).toBe('rebinding');
   });
 
+  it('shows a returning try body rebinding in its finally, and hides it past the try', () => {
+    const source = `def f(l, c):
+    if c:
+        try:
+            l = 1
+            return
+        finally:
+            l.m()
+    l.m()
+`;
+    expect(claimAt(source, 7, 12)).toBe('rebinding');
+    expect(claimAt(source, 8, 4)).toBe('parameter');
+  });
+
   it('orders nested arms: hidden in each later arm, visible after each join', () => {
     const source = `def f(l, c, d):
     if c:

@@ -383,6 +383,14 @@ export function applyPythonLexicalBindings(
     const availableSpans = [availableFrom];
     let visible = true;
     for (const split of splits) {
+      // A jump out of a `try` body passes its handlers and `finally`: the
+      // rebinding is seen there, and hidden past the `try`.
+      if (split.escapes && split.tryBody !== undefined) {
+        if (!visible) availableSpans.push(end(split.arm));
+        availableSpans.push(end(split.join));
+        visible = false;
+        continue;
+      }
       if (visible && (split.escapes || split.followed)) {
         availableSpans.push(end(split.arm));
         visible = false;

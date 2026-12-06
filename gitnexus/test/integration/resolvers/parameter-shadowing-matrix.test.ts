@@ -356,6 +356,36 @@ def try_body_finally(l: Address):
     l.save()
 
 
+def try_body_returns_finally(l: Address):
+    try:
+        l = PUser()
+        return
+    finally:
+        l.save()
+
+
+def try_body_returns_in_arm(l: Address, c: bool):
+    if c:
+        try:
+            l = PUser()
+            return
+        finally:
+            l.before()
+    l.save()
+
+
+def try_body_breaks_in_arm(l: Address, xs: list[int], c: bool):
+    for x in xs:
+        if c:
+            try:
+                l = PUser()
+                break
+            except ValueError:
+                return
+        l.before()
+    l.after()
+
+
 def loop_zero_trip(l: Address, users: list[PUser]):
     for l in users:
         l.before()
@@ -1194,6 +1224,28 @@ const CASES: readonly LanguageCase[] = [
         name: 'try-body-rebinding-untyped-in-finally',
         callerId: `Function:${PY_FILE}:try_body_finally`,
         targets: [pyM('Address.before'), `Class:${PY_FILE}:PUser`, pyM('PUser.save')],
+        status: 'resolves',
+      },
+      {
+        // `finally` runs after the `return`, and after a body that raised first.
+        name: 'returning-try-body-untyped-in-finally',
+        callerId: `Function:${PY_FILE}:try_body_returns_finally`,
+        targets: [`Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        // The `return` passes the `finally` and leaves the function: past the
+        // `if`, only the parameter.
+        name: 'returning-try-body-keeps-param-after-enclosing-join',
+        callerId: `Function:${PY_FILE}:try_body_returns_in_arm`,
+        targets: [pyM('Address.save'), `Class:${PY_FILE}:PUser`],
+        status: 'resolves',
+      },
+      {
+        // No handler finishes normally: the `break` lands only after the loop.
+        name: 'breaking-try-body-keeps-param-in-loop-body',
+        callerId: `Function:${PY_FILE}:try_body_breaks_in_arm`,
+        targets: [pyM('Address.before'), `Class:${PY_FILE}:PUser`],
         status: 'resolves',
       },
       {
