@@ -140,11 +140,49 @@ export function synthesizeGoTypeBindings(rootNode: SyntaxNode): CaptureMatch[] {
     }
   }
 
+  synthesizeTypeSwitchCaseBindings(rootNode, out);
+
   // Synthesize typeBindings for for-range loop variables and index
   // expressions (sl[0], m["key"]) so member calls on them resolve.
   synthesizeElementAccessBindings(rootNode, out);
 
   return out;
+}
+
+/**
+ * `switch l := x.(type) { case T: ... }` declares `l` anew in every clause:
+ * with the clause's type when it lists exactly one, else with the type of
+ * `x` (Go spec, Type switches). Type the single-type clauses on the clause's
+ * own scope (#4483), so `l` there is `T` rather than whatever an outer `l` is;
+ * the guard `x.(type)` sits outside every clause and still reads the outer
+ * name. A clause listing several types, or `default`, gets no fact and keeps
+ * the outer `l`, which in the common `switch l := l.(type)` form is `x`.
+ *
+ * Anchored on the case's type, which lies inside the clause's scope; the
+ * clause node itself would hoist the fact to the switch.
+ */
+function synthesizeTypeSwitchCaseBindings(rootNode: SyntaxNode, out: CaptureMatch[]): void {
+  for (const node of rootNode.descendantsOfType('type_switch_statement')) {
+    const alias = node.childForFieldName('alias')?.namedChildren ?? [];
+    const name = alias.length === 1 ? alias[0] : undefined;
+    if (name?.type !== 'identifier' || name.text === '_') continue;
+    for (const clause of node.namedChildren) {
+      if (clause.type !== 'type_case') continue;
+      const types = clause.childrenForFieldName('type');
+      if (types.length !== 1) continue;
+      const typeNode = types[0]!;
+      if (typeNode.text === 'nil') continue;
+      out.push({
+        '@type-binding.assertion': syntheticCapture(
+          '@type-binding.assertion',
+          typeNode,
+          typeNode.text,
+        ),
+        '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
+        '@type-binding.type': syntheticCapture('@type-binding.type', typeNode, typeNode.text),
+      });
+    }
+  }
 }
 
 function synthesizeElementAccessBindings(rootNode: SyntaxNode, out: CaptureMatch[]): void {

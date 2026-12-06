@@ -11,6 +11,7 @@ import { computeGoCallArity, computeGoDeclarationArity } from './arity-metadata.
 import { splitGoImportStatement } from './import-decomposer.js';
 import { synthesizeGoReceiverBinding } from './receiver-binding.js';
 import { synthesizeGoTypeBindings, extractSimpleTypeNameText } from './type-binding.js';
+import { collectGoLocalNameClaims } from './local-name-claims.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
@@ -121,6 +122,7 @@ export function emitGoScopeCaptures(
 
   const rawMatches = getGoScopeQuery().matches(tree.rootNode);
   const out: CaptureMatch[] = [];
+  const nameClaims = collectGoLocalNameClaims(tree.rootNode);
 
   for (const m of rawMatches) {
     const grouped: Record<string, Capture> = {};
@@ -139,6 +141,18 @@ export function emitGoScopeCaptures(
       nodeMap[tag] = c.node;
     }
     if (Object.keys(grouped).length === 0) continue;
+
+    // A block's local declarations own their names from the end of their
+    // specs only; see `collectGoLocalNameClaims`.
+    const claimScopeNode = nodeMap['@scope.function'] ?? nodeMap['@scope.block'];
+    const claims = claimScopeNode === undefined ? undefined : nameClaims.get(claimScopeNode.id);
+    if (claimScopeNode !== undefined && claims !== undefined) {
+      grouped['@scope.name-claims'] = syntheticCapture(
+        '@scope.name-claims',
+        claimScopeNode,
+        JSON.stringify(claims),
+      );
+    }
 
     if (grouped['@import.statement'] !== undefined) {
       // The captured node is the `import_spec`; the original code preferred its
@@ -539,11 +553,11 @@ function isRawMultiAssignTypeBinding(nodeMap: Record<string, SyntaxNode>): boole
 
   // These tags are captured directly ON the short_var_declaration, so the
   // captured node IS what the original findNodeAtRange(root, range,
-  // 'short_var_declaration') re-derived. The var_declaration (var-form)
-  // variants — @type-binding.assertion (`var x = e.(T)`) and
-  // @type-binding.call-return (`var x = Func()`) — anchor on a var_declaration
-  // instead; the old range+type lookup found no short_var_declaration at that
-  // range and returned null -> false, which this type guard reproduces exactly.
+  // 'short_var_declaration') re-derived. The var-form variants —
+  // @type-binding.assertion (`var x = e.(T)`) and @type-binding.call-return
+  // (`var x = Func()`) — anchor on a var_spec instead; the old range+type
+  // lookup found no short_var_declaration at that range and returned null ->
+  // false, which this type guard reproduces exactly.
   if (anchor.type !== 'short_var_declaration') return false;
   const node = anchor;
   const lhs = node.childForFieldName('left');

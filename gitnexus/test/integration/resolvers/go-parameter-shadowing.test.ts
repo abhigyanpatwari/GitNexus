@@ -11,8 +11,17 @@
  * overwrote the parameter's type for the whole body: the calls before and after
  * the loop were then typed by the loop's element and lost.
  *
+ * A variable declared in a block is in scope from the end of its ShortVarDecl
+ * or VarSpec to the end of the block (Go spec, Declarations and scope), and one
+ * declared in an if, for or switch header through that whole statement. The
+ * block's fact for the name used to cover the whole block, so the declaration's
+ * own initializer and every earlier call in the block read the new local.
+ *
  * Both types carry every method name, so a leak SWAPS a target (`GAddress.After`
- * becomes `GUser.After`) instead of merely dropping an edge.
+ * becomes `GUser.After`) instead of merely dropping an edge. Both `Arg` methods
+ * return `GAddress`: a local initialized from `recv.Arg()` is typed by the
+ * method's name, not its receiver's type, so a fixture where the two `Arg`s
+ * returned different types would measure that, not scope.
  */
 import { describe, it, expect, beforeAll } from 'vitest';
 import fs from 'node:fs';
@@ -316,6 +325,144 @@ func paramGenericKeyMap(mm map[Box[int]]Val) {
 		v.Save()
 	}
 }
+
+func blockShortDecl(l GUser) {
+	if true {
+		l.Before()
+		l := l.Arg()
+		l.Save()
+	}
+	l.After()
+}
+
+func blockVarDecl(l GUser) {
+	if true {
+		l.Before()
+		var l = l.Arg()
+		l.After()
+	}
+}
+
+func blockTypedVarDecl(l GUser) {
+	if true {
+		l.Before()
+		var l GAddress = l.Arg()
+		l.After()
+	}
+}
+
+func groupedVarDecl(l GUser) {
+	if true {
+		var (
+			l = l.Arg()
+			m = l.Arg()
+		)
+		m.After()
+	}
+}
+
+func groupedVarAlias(l GUser) {
+	if true {
+		var (
+			a = l
+			l = GAddress{}
+			b = l
+		)
+		a.Before()
+		b.After()
+	}
+}
+
+func multiNameShortDecl(l GUser) {
+	if true {
+		l.Before()
+		l, n := l.Arg(), 1
+		l.After()
+		_ = n
+	}
+}
+
+func ifHeaderDecl(l GUser) {
+	if l := l.Arg(); true {
+		l.Save()
+	} else {
+		l.Before()
+	}
+	l.After()
+}
+
+func switchHeaderDecl(l GUser) {
+	switch l := l.Arg(); {
+	case true:
+		l.Save()
+	default:
+		l.Before()
+	}
+	l.After()
+}
+
+func forHeaderDecl(l GUser) {
+	for l := l.Arg(); ; {
+		l.Save()
+		break
+	}
+	l.After()
+}
+
+type Afterer interface{ After() }
+
+func typeSwitchCases(l Afterer) {
+	switch l := l.(type) {
+	case GAddress:
+		l.Save()
+	case *GUser:
+		l.Before()
+	}
+}
+
+func typeSwitchShared(l Afterer) {
+	switch l := l.(type) {
+	case GAddress, GUser:
+		l.After()
+	default:
+		l.After()
+	}
+}
+
+func nestedBlockDecl(l GUser) {
+	if true {
+		l := l.Arg()
+		if true {
+			l.Before()
+			l := GUser{}
+			l.Save()
+		}
+		l.After()
+	}
+}
+
+func closureDecl(l GUser) {
+	inner := func() {
+		l.Before()
+		l := l.Arg()
+		l.After()
+	}
+	inner()
+	l.Save()
+}
+
+func topBlockReuse(l GUser) {
+	l.Before()
+	l, fresh := GUser{}, 0
+	l.After()
+	_ = fresh
+}
+
+func topBlockReuseInterface(l Afterer) {
+	l.After()
+	l, fresh := GAddress{}, 0
+	_, _ = l, fresh
+}
 `;
 
 const method = (name: string) => `Method:${FILE}:${name}#0`;
@@ -469,5 +616,105 @@ describe('Go parameter shadowing by block and range variables (#4483)', () => {
     expect(methodTargets('makeGenericKeyMap')).toEqual([method('Val.Save')]);
     expect(methodTargets('makeArrayKeyMap')).toEqual([method('Val.Save')]);
     expect(methodTargets('paramGenericKeyMap')).toEqual([method('Val.Save')]);
+  });
+
+  /** The caller id of the closure `outer` assigns to `name`: `outer.name@row:col`, 0-based. */
+  function closureCaller(outer: string, name: string): string {
+    const lines = SOURCE.split('\n');
+    const start = lines.findIndex((line) => line.startsWith(`func ${outer}(`));
+    const row = start + lines.slice(start).findIndex((line) => line.includes(`${name} := func(`));
+    return `${outer}.${name}@${row}:${lines[row]!.indexOf(name)}`;
+  }
+
+  it("a block's short declaration owns the name only from its end to the block's end", () => {
+    // The earlier call and the initializer read the parameter; the call after
+    // the block reads it again.
+    expect(methodTargets('blockShortDecl')).toEqual(
+      [
+        method('GAddress.Save'),
+        method('GUser.After'),
+        method('GUser.Arg'),
+        method('GUser.Before'),
+      ].sort(),
+    );
+  });
+
+  it("a block's var declaration owns the name only from the end of its spec", () => {
+    expect(methodTargets('blockVarDecl')).toEqual(
+      [method('GAddress.After'), method('GUser.Arg'), method('GUser.Before')].sort(),
+    );
+    expect(methodTargets('blockTypedVarDecl')).toEqual(
+      [method('GAddress.After'), method('GUser.Arg'), method('GUser.Before')].sort(),
+    );
+  });
+
+  it('a grouped var declaration declares each name at the end of its own spec', () => {
+    // The second spec reads the `l` the first declared, not the parameter.
+    expect(methodTargets('groupedVarDecl')).toEqual(
+      [method('GAddress.After'), method('GAddress.Arg'), method('GUser.Arg')].sort(),
+    );
+    expect(methodTargets('groupedVarAlias')).toEqual(
+      [method('GAddress.After'), method('GUser.Before')].sort(),
+    );
+  });
+
+  it('a multi-name short declaration owns each new name from its end', () => {
+    expect(methodTargets('multiNameShortDecl')).toEqual(
+      [method('GAddress.After'), method('GUser.Arg'), method('GUser.Before')].sort(),
+    );
+  });
+
+  it('an if, switch or for header declaration owns the name through the statement only', () => {
+    // Every branch or case reads the header's `l`; its own initializer and the
+    // call after the statement read the parameter.
+    const branches = [
+      method('GAddress.Before'),
+      method('GAddress.Save'),
+      method('GUser.After'),
+      method('GUser.Arg'),
+    ].sort();
+    expect(methodTargets('ifHeaderDecl')).toEqual(branches);
+    expect(methodTargets('switchHeaderDecl')).toEqual(branches);
+    expect(methodTargets('forHeaderDecl')).toEqual(
+      [method('GAddress.Save'), method('GUser.After'), method('GUser.Arg')].sort(),
+    );
+  });
+
+  it("a type switch binds the name to each single-type clause's type", () => {
+    expect(methodTargets('typeSwitchCases')).toEqual(
+      [method('GAddress.Save'), method('GUser.Before')].sort(),
+    );
+    // A clause with several types, and `default`, keep the guard's type.
+    expect(methodTargets('typeSwitchShared')).toEqual(
+      [method('Afterer.After'), method('GAddress.After'), method('GUser.After')].sort(),
+    );
+  });
+
+  it('a nested block reads the enclosing block declaration until its own', () => {
+    expect(methodTargets('nestedBlockDecl')).toEqual(
+      [
+        method('GAddress.After'),
+        method('GAddress.Before'),
+        method('GUser.Arg'),
+        method('GUser.Save'),
+      ].sort(),
+    );
+  });
+
+  it("a closure body's declaration owns the name only from its end", () => {
+    expect(methodTargets(closureCaller('closureDecl', 'inner'))).toEqual(
+      [method('GAddress.After'), method('GUser.Arg'), method('GUser.Before')].sort(),
+    );
+    expect(methodTargets('closureDecl')).toEqual([method('GUser.Save')]);
+  });
+
+  it('a top-block redeclaration of a parameter takes over only from its end', () => {
+    expect(methodTargets('topBlockReuse')).toEqual(
+      [method('GUser.After'), method('GUser.Before')].sort(),
+    );
+    // Before the redeclaration `l` is still the interface-typed parameter.
+    expect(methodTargets('topBlockReuseInterface')).toEqual(
+      [method('Afterer.After'), method('GAddress.After'), method('GUser.After')].sort(),
+    );
   });
 });
