@@ -127,6 +127,14 @@ function median(samples) {
   return sorted[Math.floor(sorted.length / 2)];
 }
 
+function* sampleOrder(cases) {
+  for (let round = 0; round <= repetitions; round++) {
+    for (let i = 0; i < cases.length; i++) {
+      yield { entry: cases[(round + i) % cases.length], warmup: round === 0 };
+    }
+  }
+}
+
 async function measure(root) {
   const run = await loadPipeline();
   const cases = packageCounts.map((packages) => {
@@ -140,27 +148,36 @@ async function measure(root) {
       callableFlow: [],
     };
   });
-  // Rotate size order. Instrument lookups only in the untimed warmup.
-  for (let round = 0; round <= repetitions; round++) {
-    for (let i = 0; i < cases.length; i++) {
-      const c = cases[(round + i) % cases.length];
-      const sample = await run(c.dir, c.packages, round === 0 ? c.work : undefined);
-      if (round === 0) {
-        assert.ok(c.work.lookups > 0, 'expected ownership lookups during warmup');
-        c.work.iterations = sample.iterations;
-      } else {
-        assert.equal(sample.iterations, c.work.iterations);
-        c.ownership.push(sample.ownership);
-        c.callableFlow.push(sample.callableFlow);
-      }
+  // Array.fromAsync finishes each sample before starting the next timer.
+  await Array.fromAsync(sampleOrder(cases), async ({ entry, warmup }) => {
+    const sample = await run(entry.dir, entry.packages, warmup ? entry.work : undefined);
+    if (warmup) {
+      assert.ok(entry.work.lookups > 0, 'expected ownership lookups during warmup');
+      entry.work.iterations = sample.iterations;
+    } else {
+      assert.equal(sample.iterations, entry.work.iterations);
+      entry.ownership.push(sample.ownership);
+      entry.callableFlow.push(sample.callableFlow);
     }
-  }
+  });
   return cases.map(({ packages, work, ownership, callableFlow }) => ({
     files: packages * 2,
     work,
     medianMs: { ownership: median(ownership), callableFlow: median(callableFlow) },
     samplesMs: { ownership, callableFlow },
   }));
+}
+
+function checkWorkBudget(row, limits, errors) {
+  for (const metric of ['lookups', 'entriesReturned', 'iterations']) {
+    const limit = limits[metric];
+    assert.ok(Number.isFinite(limit) && limit >= 0, `invalid work budget for ${metric}`);
+    const count = row.work[metric];
+    assert.ok(Number.isSafeInteger(count) && count >= 0, `invalid ${metric}`);
+    if (count > row.files * limit) {
+      errors.push(`${row.files} files: ${count} ${metric} exceeds ${row.files * limit}`);
+    }
+  }
 }
 
 function compare(rows, baseline) {
@@ -172,19 +189,7 @@ function compare(rows, baseline) {
   const comparisons = [];
   const errors = [];
   for (const [i, row] of rows.entries()) {
-    for (const metric of ['lookups', 'entriesReturned', 'iterations']) {
-      const limit = baseline.maxWorkPerFile[metric];
-      assert.ok(Number.isFinite(limit) && limit >= 0, `invalid work budget for ${metric}`);
-      assert.ok(
-        Number.isSafeInteger(row.work[metric]) && row.work[metric] >= 0,
-        `invalid ${metric}`,
-      );
-      if (row.work[metric] > row.files * limit) {
-        errors.push(
-          `${row.files} files: ${row.work[metric]} ${metric} exceeds ${row.files * limit}`,
-        );
-      }
-    }
+    checkWorkBudget(row, baseline.maxWorkPerFile, errors);
     // Check adjacent sizes and the full span so a slowdown at one size or
     // repeated smaller slowdowns cannot hide behind an average.
     for (const smaller of rows.slice(0, i)) {
@@ -194,7 +199,7 @@ function compare(rows, baseline) {
         const limit = baseline.maxTimePerFileGrowth[pass];
         assert.ok(Number.isFinite(limit) && limit > 0, `invalid timing budget for ${pass}`);
         timePerFileGrowth[pass] = factor;
-        if (!(factor <= limit)) {
+        if (Number.isNaN(factor) || factor > limit) {
           errors.push(
             `${pass}, ${smaller.files} -> ${row.files} files: time per file grew ${factor.toFixed(2)}x (limit ${limit}x)`,
           );
