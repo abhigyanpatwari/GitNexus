@@ -1,6 +1,6 @@
 /**
- * Capture work for a long run of `for` loops in one Swift body stays linear
- * (#4483).
+ * Capture work for a long run of `for` loops, or of other pattern bindings, in
+ * one Swift body stays linear (#4483).
  *
  * Typing each loop variable looks up the collection's declaration from the
  * loop outward, which asks whether an earlier statement of the block declares
@@ -23,9 +23,33 @@ function source(loops: number): string {
   return `func f(_ xs: [User]) {\n${body}}\n`;
 }
 
-/** Sibling and child reads made while extracting the captures of `source(loops)`. */
-function captureWork(loops: number): { readonly reads: number; readonly loopBindings: number } {
-  const text = source(loops);
+/**
+ * A function whose body holds `rounds` runs of pattern bindings that reuse the
+ * parameter `l`, each after a local: an if-case, a switch case, a closure
+ * parameter, a loop variable of unknown type and a tuple declaration.
+ */
+function patternSource(rounds: number): string {
+  let body = '';
+  for (let i = 0; i < rounds; i++)
+    body +=
+      `  let v${i} = 0\n` +
+      `  if case let l? = o { l.save() }\n` +
+      `  switch o {\n  case .some(let l): l.save()\n  case .none: break\n  }\n` +
+      `  xs.forEach { l in l.save() }\n` +
+      `  for l in r { l.save() }\n` +
+      `  if true { let (l, _) = t; l.save() }\n`;
+  return `func f(_ l: Address, _ o: User?, _ xs: [User], _ r: Repo, _ t: (User, Int)) {\n${body}}\n`;
+}
+
+/**
+ * Sibling and child reads made while extracting the captures of `make(loops)`,
+ * the loop variable bindings, and the bindings of `l` confined to a span.
+ */
+function captureWork(
+  loops: number,
+  make: (n: number) => string = source,
+): { readonly reads: number; readonly loopBindings: number; readonly confinedL: number } {
+  const text = make(loops);
   const tree = getSwiftParser().parse(text);
   let prototype = Object.getPrototypeOf(tree.rootNode) as Parser.SyntaxNode;
   while (!Object.hasOwn(prototype, 'previousNamedSibling'))
@@ -47,6 +71,10 @@ function captureWork(loops: number): { readonly reads: number; readonly loopBind
           match['@type-binding.name'] !== undefined &&
           match['@type-binding.extent']?.text.startsWith('for ') === true,
       ).length,
+      confinedL: matches.filter(
+        (match) =>
+          match['@type-binding.name']?.text === 'l' && match['@type-binding.extent'] !== undefined,
+      ).length,
     };
   } finally {
     vi.restoreAllMocks();
@@ -60,6 +88,14 @@ describe.skipIf(!isLanguageAvailable(SupportedLanguages.Swift))('Swift loop capt
     // Every loop variable is typed, so the work is not skipped.
     expect([small.loopBindings, large.loopBindings]).toEqual([100, 400]);
     // Four times the loops: linear work grows about fourfold, quadratic sixteenfold.
+    expect(large.reads / small.reads).toBeLessThan(5);
+  });
+
+  it('stays linear in the number of pattern bindings that reuse a parameter name', () => {
+    const small = captureWork(100, patternSource);
+    const large = captureWork(400, patternSource);
+    // Five bindings of `l` per round, each confined to its span: none is skipped.
+    expect([small.confinedL, large.confinedL]).toEqual([500, 2000]);
     expect(large.reads / small.reads).toBeLessThan(5);
   });
 });

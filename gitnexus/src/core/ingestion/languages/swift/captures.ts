@@ -280,8 +280,19 @@ export function emitSwiftScopeCaptures(
     // ── Loop variable: `for u in users` binds u to users' element (#4483).
     if (grouped['@loop.binding'] !== undefined) {
       const forNode = nodeIfType(nodeMap['@loop.binding'], 'for_statement');
-      const synth = forNode === null ? null : synthesizeForInBinding(forNode);
-      if (synth !== null) out.push(synth);
+      if (forNode !== null) out.push(...synthesizeForInBindings(forNode));
+      continue;
+    }
+
+    // ── Pattern bindings: a `switch` case, a `catch` clause, a closure's
+    // parameters and captures, a tuple `let`; each owns its names over a span.
+    const patternSite =
+      nodeIfType(nodeMap['@case.binding'], 'switch_entry') ??
+      nodeIfType(nodeMap['@catch.binding'], 'catch_block') ??
+      nodeIfType(nodeMap['@closure.binding'], 'lambda_literal') ??
+      nodeIfType(nodeMap['@tuple.binding'], 'property_declaration');
+    if (patternSite !== null) {
+      out.push(...synthesizePatternSiteBindings(patternSite));
       continue;
     }
 
@@ -577,7 +588,6 @@ function swiftBaseTypeIdentifier(inheritsFrom: SyntaxNode): SyntaxNode | null {
   return swiftQualifiedBaseTail(inheritsFrom);
 }
 
-/** Pre-order walk over named children (mirrors C#'s `visit`). */
 /** Synthesize a type binding for EACH clause of an if-let / guard-let /
  *  while-let optional binding:
  *    `if let u = getUser()` → `@type-binding.constructor` `u: getUser`
@@ -588,17 +598,23 @@ function swiftBaseTypeIdentifier(inheritsFrom: SyntaxNode): SyntaxNode | null {
  *    `if let a = makeA(), let b = a` → `b` also takes a name an earlier
  *      clause typed (`@type-binding.alias`; a guard reuses that clause's own
  *      type source, see below)
+ *    `if case let u? = find()` / `if case .some(let u) = maybe` → each name
+ *      the `case` pattern binds, typed from its value (`bindPattern`)
+ *  A clause whose value has no known type that reuses a name declared around
+ *  the statement (`if let l = repo.first()` with a parameter `l`) still owns
+ *  the name, with no type (`@type-binding.untyped`).
  *
  *  The statement has a FLAT child list (verified, tree-sitter-swift 0.7.1):
  *  each clause is `value_binding_pattern` · `simple_identifier` (the bound
  *  name) · optional `type_annotation` · `=` · value, where value is a
  *  `call_expression` directly, an `await_expression` / `try_expression`
- *  wrapping one, or a name. NOTE: every bound name carries the
- *  `bound_identifier` field, but `childForFieldName` returns only the FIRST —
- *  so we walk the children in order instead.
+ *  wrapping one, or a name. A `case` clause is `case` · the parts of its
+ *  pattern · `=` · value. NOTE: every bound name carries the `bound_identifier` field, but
+ *  `childForFieldName` returns only the FIRST — so we walk the children in
+ *  order instead.
  *
- *  A clause with any other value (a member call, an optional chain) binds
- *  nothing, WITHOUT consuming the following clause's value. `if_statement`,
+ *  A clause with any other value (a member call, an optional chain) binds no
+ *  type, WITHOUT consuming the following clause's value. `if_statement`,
  *  `while_statement` and `guard_statement` share this shape and differ only
  *  in where the bound names are visible (see below). */
 function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
@@ -615,17 +631,15 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
   // The last condition of a guard: a binding followed by more conditions also
   // owns its name from the end of its clause to here.
   const conditionsEnd = isGuard ? guardConditionsEnd(stmtNode) : null;
+  /** Bind `name` after clause value `value`; with `type` undefined, to no known type. */
   const push = (
     tag: string,
     name: SyntaxNode,
-    type: Capture,
+    type: Capture | undefined,
     value: SyntaxNode,
     anchor: Capture,
   ): void => {
-    const binding = {
-      '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
-      '@type-binding.type': type,
-    };
+    const binding = bindingCaptures(name, type);
     out.push({ [tag]: anchor, ...binding, ...confinement });
     if (conditionsEnd !== null && value.endIndex < conditionsEnd.endIndex) {
       out.push({
@@ -635,6 +649,9 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
       });
     }
   };
+  /** A clause bound from the end of its value; a guard's from the end of the guard. */
+  const clauseAnchor = (tag: string, value: SyntaxNode): Capture =>
+    isGuard ? nodeToCapture(tag, stmtNode) : spanCapture(tag, stmtNode, value);
   if (isGuard) {
     attachBlockExtent(confinement, stmtNode);
   } else {
@@ -650,14 +667,21 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
   // right after a `value_binding_pattern` so the next `simple_identifier`
   // is taken as the name (not as a value). `pendingType` is the clause's
   // written type (`let u: User = …`), which binds it whatever its value.
+  // `casePattern` collects the parts of a `case` clause's pattern up to its
+  // `=`; `caseValue` is set at that `=`, so the next node is the value.
   let pendingName: SyntaxNode | null = null;
   let pendingType: SyntaxNode | null = null;
   let awaitingName = false;
+  let casePattern: SyntaxNode[] | null = null;
+  let caseValue = false;
   // Names bound by earlier clauses of this statement, and the binding of
   // those that were typed: a guard alias of one reuses it, since a guard
   // binding starts after the whole guard and cannot read the earlier clause.
   const boundEarlier = new Set<string>();
-  const typedEarlier = new Map<string, { readonly tag: string; readonly type: SyntaxNode }>();
+  const typedEarlier = new Map<
+    string,
+    { readonly tag: string; readonly at: SyntaxNode; readonly text: string }
+  >();
 
   for (let i = 0; i < stmtNode.childCount; i++) {
     const child = stmtNode.child(i);
@@ -665,6 +689,42 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
 
     // The clause list ends at the body / else / statements.
     if (child.type === 'statements' || child.type === '{' || child.text === 'else') break;
+
+    if (casePattern !== null) {
+      if (!caseValue) {
+        if (child.text === '=') caseValue = true;
+        else casePattern.push(child);
+        continue;
+      }
+      // `case let u? = find()`: each name the pattern binds, typed from the
+      // value. A name an earlier clause rebound is not read from outside.
+      const rebound = child.type === 'simple_identifier' && boundEarlier.has(child.text);
+      const bindings: PatternBinding[] = [];
+      bindPattern(casePattern, rebound ? undefined : patternValueOf(child, child), false, bindings);
+      for (const { name, value } of bindings) {
+        const typed = typedPatternValue(value, name);
+        boundEarlier.add(name.text);
+        if (typed === undefined) {
+          typedEarlier.delete(name.text);
+          if (!enclosingDeclares(stmtNode, name.text)) continue;
+        } else {
+          typedEarlier.set(name.text, { tag: typed.tag, at: name, text: typed.type.text });
+        }
+        const tag = typed?.tag ?? '@type-binding.annotation';
+        push(tag, name, typed?.type, child, clauseAnchor(tag, child));
+      }
+      casePattern = null;
+      caseValue = false;
+      continue;
+    }
+
+    if (child.type === 'case') {
+      casePattern = [];
+      pendingName = null;
+      pendingType = null;
+      awaitingName = false;
+      continue;
+    }
 
     if (child.type === 'value_binding_pattern') {
       // A new clause begins; any prior clause whose value never arrived was
@@ -701,37 +761,46 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
       isGuard && child.type === 'simple_identifier' && child.text !== pendingName.text
         ? typedEarlier.get(child.text)
         : undefined;
+    // `let a = a` unwraps one optional layer of a not-yet-rebound parameter
+    // (`a: User??`). The parameter's fact already names the unwrapped type,
+    // so a later `let u = a` may still alias it.
+    const selfUnwrap =
+      pendingType === null &&
+      child.type === 'simple_identifier' &&
+      child.text === pendingName.text &&
+      !boundEarlier.has(child.text) &&
+      isPlainOptionalParameter(stmtNode, child.text);
     if (pendingType !== null) {
       // `if let u: User = find()`: the written type, whatever the value. Like
       // a call clause, the value still reads any outer name it shadows.
       const tag = '@type-binding.annotation';
-      typedEarlier.set(pendingName.text, { tag, type: pendingType });
+      typedEarlier.set(pendingName.text, { tag, at: pendingType, text: pendingType.text });
       push(
         tag,
         pendingName,
         syntheticCapture('@type-binding.type', pendingType, pendingType.text),
         child,
-        isGuard ? nodeToCapture(tag, stmtNode) : spanCapture(tag, stmtNode, child),
+        clauseAnchor(tag, child),
       );
     } else if (earlier !== undefined) {
       // `guard let a = f(), let u = a`: `u` takes `a`'s own type source.
       push(
         earlier.tag,
         pendingName,
-        syntheticCapture('@type-binding.type', earlier.type, earlier.type.text),
+        syntheticCapture('@type-binding.type', earlier.at, earlier.text),
         child,
         nodeToCapture(earlier.tag, stmtNode),
       );
       typedEarlier.set(pendingName.text, earlier);
     } else if (callee !== null) {
       const tag = '@type-binding.constructor';
-      typedEarlier.set(pendingName.text, { tag, type: callee });
+      typedEarlier.set(pendingName.text, { tag, at: callee, text: callee.text });
       push(
         tag,
         pendingName,
         syntheticCapture('@type-binding.type', callee, callee.text),
         child,
-        isGuard ? nodeToCapture(tag, stmtNode) : spanCapture(tag, stmtNode, child),
+        clauseAnchor(tag, child),
       );
     } else if (
       child.type === 'simple_identifier' &&
@@ -750,7 +819,7 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
       // whole guard; a guard alias of an earlier typed clause is handled
       // above, and one of an untyped clause declines.
       const tag = '@type-binding.alias';
-      typedEarlier.set(pendingName.text, { tag, type: child });
+      typedEarlier.set(pendingName.text, { tag, at: child, text: child.text });
       push(
         tag,
         pendingName,
@@ -759,18 +828,14 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
         isGuard ? nodeToCapture(tag, stmtNode) : nodeToCapture(tag, child),
       );
     } else {
-      // An untyped clause hides any earlier typed clause of the same name.
+      // An untyped clause hides any earlier typed clause of the same name,
+      // and any declaration of the name around the statement.
       typedEarlier.delete(pendingName.text);
+      if (!selfUnwrap && enclosingDeclares(stmtNode, pendingName.text)) {
+        const tag = '@type-binding.annotation';
+        push(tag, pendingName, undefined, child, clauseAnchor(tag, child));
+      }
     }
-    // `let a = a` unwraps one optional layer of a not-yet-rebound parameter
-    // (`a: User??`). The parameter's fact already names the unwrapped type,
-    // so a later `let u = a` may still alias it.
-    const selfUnwrap =
-      pendingType === null &&
-      child.type === 'simple_identifier' &&
-      child.text === pendingName.text &&
-      !boundEarlier.has(child.text) &&
-      isPlainOptionalParameter(stmtNode, child.text);
     if (!selfUnwrap) boundEarlier.add(pendingName.text);
     pendingName = null;
     pendingType = null;
@@ -893,14 +958,16 @@ function spanCapture(name: string, first: SyntaxNode, last: SyntaxNode): Capture
 }
 
 /**
- * Synthesize the loop variable binding of `for u in users` (#4483): `u` holds
- * what iterating `users` yields, the element of its written type (`[User]`,
- * `inout [User]` and `Array<User>` yield `User`, `[[User]]` yields `[User]`),
- * or the written type of `for u: User in users`. The binding is that type,
- * never an alias of the collection: the collection's own binding is the
- * collection, and an alias would read it at the loop, where a nearer
- * declaration may hide it. Only a plain `u` / `var u` pattern binds; tuples and
- * `case` patterns decline, as does any other iterable (`loopVariableType`).
+ * Synthesize the loop variable bindings of a `for` loop (#4483). A plain
+ * `for u in users` binds `u` to what iterating `users` yields, the element of
+ * its written type (`[User]`, `inout [User]` and `Array<User>` yield `User`,
+ * `[[User]]` yields `[User]`), or to the written type of `for u: User in
+ * users`. The binding is that type, never an alias of the collection: the
+ * collection's own binding is the collection, and an alias would read it at
+ * the loop, where a nearer declaration may hide it. A tuple or `case` item
+ * (`for (i, u) in xs.enumerated()`, `for case let u? in xs`) binds each of its
+ * names from the element (`bindPattern`). A variable whose type is not known
+ * still owns a name declared around the loop, with no type.
  *
  * The anchor runs from `for` to the end of the collection and the
  * `@type-binding.extent` is the whole loop, so a variable reusing a
@@ -908,23 +975,580 @@ function spanCapture(name: string, first: SyntaxNode, last: SyntaxNode): Capture
  * to the loop's end, and the parameter's type is back after. The collection
  * still reads the outer name: `for users in users` iterates the parameter.
  */
-function synthesizeForInBinding(forNode: SyntaxNode): CaptureMatch | null {
-  const name = plainLoopVariable(forNode);
-  const type = name === null ? undefined : loopVariableType(forNode);
-  if (name === null || type === undefined) return null;
-  const tag = '@type-binding.annotation';
+function synthesizeForInBindings(forNode: SyntaxNode): CaptureMatch[] {
+  const item = forNode.childForFieldName('item');
+  if (item === null) return [];
   const collection = forNode.childForFieldName('collection');
+  const anchor = (tag: string): Capture =>
+    collection === null ? nodeToCapture(tag, forNode) : spanCapture(tag, forNode, collection);
+  const extent = { '@type-binding.extent': nodeToCapture('@type-binding.extent', forNode) };
+  const name = plainLoopVariable(forNode);
+  if (name !== null) {
+    const type = loopVariableType(forNode);
+    if (type === undefined) {
+      if (!enclosingDeclares(forNode, name.text)) return [];
+      const tag = '@type-binding.annotation';
+      return [{ [tag]: anchor(tag), ...bindingCaptures(name, undefined), ...extent }];
+    }
+    const tag = '@type-binding.annotation';
+    return [
+      {
+        [tag]: anchor(tag),
+        '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
+        '@type-binding.type': syntheticCapture(
+          '@type-binding.type',
+          loopAnnotation(forNode) ?? collection ?? forNode,
+          type,
+        ),
+        ...extent,
+      },
+    ];
+  }
+  const bindings: PatternBinding[] = [];
+  const element = loopElement(forNode);
+  // Without `case`, a loop item binds its bare names (`for (i, u) in …`).
+  const implicit = !item.children.some((child) => child.type === 'case');
+  bindPattern(
+    item.children,
+    element === undefined ? undefined : { written: element },
+    implicit,
+    bindings,
+  );
+  return patternBindingMatches(bindings, forNode, anchor, extent);
+}
+
+/**
+ * What a pattern is matched against, as far as typing its names goes: a
+ * written type (`User?`, `(User, Int)`, an enum's name) or a bare call whose
+ * return type a name takes; `undefined` when neither is known.
+ */
+type PatternValue = { readonly written: string } | { readonly callee: SyntaxNode } | undefined;
+
+/** A name a pattern binds, and the value it holds. */
+interface PatternBinding {
+  readonly name: SyntaxNode;
+  readonly value: PatternValue;
+}
+
+/** The value of `value`, read where `context` reads it: a name's written type, or a bare call. */
+function patternValueOf(value: SyntaxNode | null, context: SyntaxNode): PatternValue {
+  if (value === null) return undefined;
+  if (value.type === 'simple_identifier') {
+    const written = writtenTypeAt(context, value.text);
+    return written === undefined ? undefined : { written };
+  }
+  const callee = optionalBindingCallee(value);
+  return callee === null ? undefined : { callee };
+}
+
+/**
+ * Collect the names a pattern binds into `out`, each with the value it holds
+ * when `value` is matched against the pattern. `parts` are a pattern node's
+ * children, or the flat parts of an `if case` clause, whose top-level pattern
+ * the grammar spreads over the statement. A `let` / `var` binds every bare
+ * name after it (`case let (a, b)`), as `implicit` does from the start (a
+ * `for` item, a tuple declaration); otherwise only `bound_identifier`s bind.
+ *
+ *   `let u` / `u`          → the value
+ *   `let u?`, `.some(let u)` → the value with one optional layer unwrapped
+ *   `let u as User`        → `User`
+ *   `(let a, let b)`       → each element of a written tuple type
+ *   `.user(let u)`, `Wrap.user(let u)` → each payload of the case of an enum
+ *                            declared in this file
+ *
+ * A name in any other position holds a value of unknown type.
+ */
+function bindPattern(
+  parts: readonly SyntaxNode[],
+  value: PatternValue,
+  implicit: boolean,
+  out: PatternBinding[],
+): void {
+  let start = 0;
+  for (; start < parts.length; start++) {
+    const part = parts[start];
+    if (part.type === 'value_binding_pattern') implicit = true;
+    else if (part.type !== 'case') break;
+  }
+  const rest = parts.slice(start);
+  if (rest.length === 0) return;
+  const cast = rest.findIndex((part) => part.type === 'as');
+  if (cast >= 0) {
+    const type = rest[cast + 1];
+    bindPattern(
+      rest.slice(0, cast),
+      type === undefined ? undefined : { written: type.text },
+      implicit,
+      out,
+    );
+    return;
+  }
+  if (rest.length === 1 && rest[0].type === 'pattern') {
+    bindPattern(rest[0].children, value, implicit, out);
+    return;
+  }
+  const dot = rest.findIndex(
+    (part, i) => part.type === '.' && rest[i + 1]?.type === 'simple_identifier',
+  );
+  if (dot >= 0) {
+    const caseName = rest[dot + 1].text;
+    const prefix = rest
+      .slice(0, dot)
+      .map((part) => part.text)
+      .join('');
+    const payload = rest.slice(dot + 2).filter((part) => part.type === 'pattern');
+    if (caseName === 'some' && (prefix === '' || /^(?:Swift\.)?Optional(?:<.*>)?$/.test(prefix))) {
+      for (const part of payload) bindPattern([part], unwrapOptional(value), implicit, out);
+      return;
+    }
+    const types = enumPayloadTypes(
+      rest[dot],
+      prefix !== '' ? prefix : enumTypeName(value),
+      caseName,
+    );
+    payload.forEach((part, i) =>
+      bindPattern(
+        [part],
+        types?.length === payload.length ? { written: types[i] } : undefined,
+        implicit,
+        out,
+      ),
+    );
+    return;
+  }
+  if (rest[0].type === '(') {
+    const elements = rest.filter((part) => part.type === 'pattern');
+    const types =
+      value !== undefined && 'written' in value ? tupleElementTypes(value.written) : undefined;
+    elements.forEach((part, i) =>
+      bindPattern(
+        [part],
+        types?.length === elements.length ? { written: types[i] } : undefined,
+        implicit,
+        out,
+      ),
+    );
+    return;
+  }
+  const name = rest.find((part) => part.type === 'simple_identifier' && bindsName(part, implicit));
+  if (name !== undefined) {
+    const unwrap = rest.some((part) => part.type === '?');
+    out.push({ name, value: unwrap ? unwrapOptional(value) : value });
+    return;
+  }
+  for (const part of rest)
+    if (part.type === 'pattern') bindPattern([part], undefined, implicit, out);
+}
+
+/** Does identifier `id` of a pattern bind its name: as a `bound_identifier`, or bare under a `let`? */
+function bindsName(id: SyntaxNode, implicit: boolean): boolean {
+  if (id.parent?.childrenForFieldName('bound_identifier').some((bound) => bound.id === id.id))
+    return true;
+  // `.user` is an enum case, never a name.
+  return implicit && id.previousSibling?.type !== '.';
+}
+
+/** The value inside an optional value (`User?` → `User`); a call's binding unwraps by itself. */
+function unwrapOptional(value: PatternValue): PatternValue {
+  if (value === undefined || !('written' in value)) return value;
+  const text = value.written.trim();
+  if (text.endsWith('?') || text.endsWith('!')) return { written: text.slice(0, -1).trim() };
+  const generic = /^(?:Swift\.)?Optional<(.+)>$/.exec(text);
+  return generic !== null && balanced(generic[1]) ? { written: generic[1].trim() } : undefined;
+}
+
+/** The name of the enum a written type names (`Wrap`, `Models.Wrap?` → `Wrap`). */
+function enumTypeName(value: PatternValue): string | undefined {
+  if (value === undefined || !('written' in value)) return undefined;
+  const text = value.written.trim().replace(/[?!]+$/, '');
+  return /^[A-Za-z_][\w.]*$/.test(text) ? text.slice(text.lastIndexOf('.') + 1) : undefined;
+}
+
+/**
+ * The element types of a written tuple type (`(User, Int)`, `(user: User,
+ * n: Int)` → `User`, `Int`); `undefined` for any other spelling.
+ */
+function tupleElementTypes(written: string): string[] | undefined {
+  const text = written.trim();
+  if (!text.startsWith('(') || !text.endsWith(')')) return undefined;
+  const inner = text.slice(1, -1);
+  if (!balanced(inner)) return undefined;
+  const elements: string[] = [];
+  let depth = 0;
+  let from = 0;
+  for (let i = 0; i < inner.length; i++) {
+    const ch = inner[i];
+    if (ch === '[' || ch === '<' || ch === '(') depth++;
+    else if (ch === ']' || ch === '>' || ch === ')') depth--;
+    else if (ch === ',' && depth === 0) {
+      elements.push(inner.slice(from, i));
+      from = i + 1;
+    }
+  }
+  elements.push(inner.slice(from));
+  if (elements.length < 2) return undefined;
+  return elements.map((element) => element.replace(/^\s*[A-Za-z_]\w*\s*:/, '').trim());
+}
+
+/**
+ * Per tree: each enum this file declares, by name, mapped to the payload types
+ * of each of its cases (`case user(User)` → `user: [User]`). An enum whose name
+ * two declarations share, or a generic one (its payload may name a type
+ * parameter), maps to `null`.
+ */
+const enumCasesByTree = new WeakMap<
+  object,
+  ReadonlyMap<string, ReadonlyMap<string, readonly string[]> | null>
+>();
+
+/** The payload types of case `caseName` of the enum `enumName` this file declares. */
+function enumPayloadTypes(
+  at: SyntaxNode,
+  enumName: string | undefined,
+  caseName: string,
+): readonly string[] | undefined {
+  if (enumName === undefined) return undefined;
+  let byEnum = enumCasesByTree.get(at.tree);
+  if (byEnum === undefined)
+    enumCasesByTree.set(at.tree, (byEnum = indexEnumCases(at.tree.rootNode)));
+  return byEnum.get(enumName.slice(enumName.lastIndexOf('.') + 1))?.get(caseName);
+}
+
+function indexEnumCases(root: SyntaxNode): Map<string, Map<string, string[]> | null> {
+  const byEnum = new Map<string, Map<string, string[]> | null>();
+  for (const decl of root.descendantsOfType('class_declaration')) {
+    if (decl.childForFieldName('declaration_kind')?.text !== 'enum') continue;
+    const name = decl.childForFieldName('name');
+    if (name?.type !== 'type_identifier') continue;
+    if (byEnum.has(name.text) || decl.namedChildren.some((c) => c.type === 'type_parameters')) {
+      byEnum.set(name.text, null);
+      continue;
+    }
+    const cases = new Map<string, string[]>();
+    for (const entry of decl.childForFieldName('body')?.namedChildren ?? []) {
+      if (entry.type !== 'enum_entry') continue;
+      // `case user(User), pair(User, Admin)`: each name, then its payload.
+      let caseName: string | undefined;
+      for (let i = 0; i < entry.childCount; i++) {
+        const field = entry.fieldNameForChild(i);
+        const child = entry.child(i);
+        if (child === null) continue;
+        if (field === 'name') cases.set((caseName = child.text), []);
+        else if (field === 'data_contents' && caseName !== undefined)
+          cases.set(
+            caseName,
+            child.childrenForFieldName('name').map((type) => type.text),
+          );
+      }
+    }
+    byEnum.set(name.text, cases);
+  }
+  return byEnum;
+}
+
+/** The binding tag and type capture for a name holding `value`; `undefined` if it names no type. */
+function typedPatternValue(
+  value: PatternValue,
+  at: SyntaxNode,
+): { readonly tag: string; readonly type: Capture } | undefined {
+  if (value === undefined) return undefined;
+  if ('callee' in value)
+    return {
+      tag: '@type-binding.constructor',
+      type: syntheticCapture('@type-binding.type', value.callee, value.callee.text),
+    };
+  const text = value.written.replace(/^inout\s+/, '').trim();
+  // A tuple or function type names no receiver type.
+  if (text === '' || text.startsWith('(') || text.includes('->') || !balanced(text))
+    return undefined;
   return {
-    [tag]:
-      collection === null ? nodeToCapture(tag, forNode) : spanCapture(tag, forNode, collection),
-    '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
-    '@type-binding.type': syntheticCapture(
-      '@type-binding.type',
-      loopAnnotation(forNode) ?? collection ?? forNode,
-      type,
-    ),
-    '@type-binding.extent': nodeToCapture('@type-binding.extent', forNode),
+    tag: '@type-binding.annotation',
+    type: syntheticCapture('@type-binding.type', at, text),
   };
+}
+
+/** The name and type captures of a binding of `name`; with `type` undefined, to no known type. */
+function bindingCaptures(name: SyntaxNode, type: Capture | undefined): Record<string, Capture> {
+  return {
+    '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
+    '@type-binding.type': type ?? syntheticCapture('@type-binding.type', name, name.text),
+    ...(type === undefined
+      ? { '@type-binding.untyped': syntheticCapture('@type-binding.untyped', name, '') }
+      : {}),
+  };
+}
+
+/**
+ * One binding match per name in `bindings`, anchored by `anchor` and carrying
+ * `extra` (its extent). The alternatives of one `case` bind a name to the same
+ * type, so a typed one is kept. A name of unknown type is bound only where it
+ * hides a name declared around `site` (`enclosingDeclares`).
+ */
+function patternBindingMatches(
+  bindings: readonly PatternBinding[],
+  site: SyntaxNode,
+  anchor: (tag: string) => Capture,
+  extra: Readonly<Record<string, Capture>>,
+): CaptureMatch[] {
+  const byName = new Map<
+    string,
+    { readonly name: SyntaxNode; readonly typed: ReturnType<typeof typedPatternValue> }
+  >();
+  for (const { name, value } of bindings) {
+    const typed = typedPatternValue(value, name);
+    const previous = byName.get(name.text);
+    if (previous === undefined || (previous.typed === undefined && typed !== undefined))
+      byName.set(name.text, { name, typed });
+  }
+  const out: CaptureMatch[] = [];
+  for (const { name, typed } of byName.values()) {
+    if (typed === undefined && !enclosingDeclares(site, name.text)) continue;
+    const tag = typed?.tag ?? '@type-binding.annotation';
+    out.push({ [tag]: anchor(tag), ...bindingCaptures(name, typed?.type), ...extra });
+  }
+  return out;
+}
+
+/** The bindings of a `switch` case, `catch` clause, closure or tuple declaration (#4483). */
+function synthesizePatternSiteBindings(site: SyntaxNode): CaptureMatch[] {
+  switch (site.type) {
+    case 'switch_entry':
+      return switchCaseBindings(site);
+    case 'catch_block':
+      return catchBindings(site);
+    case 'lambda_literal':
+      return closureBindings(site);
+    default:
+      return tupleDeclarationBindings(site);
+  }
+}
+
+/**
+ * A `switch` case binds its pattern's names from the switch's subject, from the
+ * end of its last pattern (its `where` clause on) to the end of the case.
+ */
+function switchCaseBindings(entry: SyntaxNode): CaptureMatch[] {
+  const patterns = entry.namedChildren.filter((child) => child.type === 'switch_pattern');
+  const last = patterns[patterns.length - 1];
+  if (last === undefined) return [];
+  const statement = entry.parent;
+  const subject =
+    statement?.type === 'switch_statement' ? statement.childForFieldName('expr') : null;
+  const value = patternValueOf(subject, statement ?? entry);
+  const bindings: PatternBinding[] = [];
+  for (const pattern of patterns) bindPattern(pattern.namedChildren, value, false, bindings);
+  return patternBindingMatches(bindings, entry, (tag) => spanCapture(tag, entry, last), {
+    '@type-binding.extent': nodeToCapture('@type-binding.extent', entry),
+  });
+}
+
+/**
+ * A `catch` clause binds its pattern's names (`catch Wrap.user(let u)`,
+ * `catch let e as Failure`) over its body; a bare `catch` binds `error`, of no
+ * type known here.
+ */
+function catchBindings(block: SyntaxNode): CaptureMatch[] {
+  const extent = { '@type-binding.extent': nodeToCapture('@type-binding.extent', block) };
+  const error = block.childForFieldName('error');
+  if (error === null) {
+    const keyword = block.firstChild;
+    if (keyword === null || !enclosingDeclares(block, 'error')) return [];
+    const tag = '@type-binding.annotation';
+    return [
+      {
+        [tag]: nodeToCapture(tag, keyword),
+        '@type-binding.name': syntheticCapture('@type-binding.name', keyword, 'error'),
+        '@type-binding.type': syntheticCapture('@type-binding.type', keyword, 'error'),
+        '@type-binding.untyped': syntheticCapture('@type-binding.untyped', keyword, ''),
+        ...extent,
+      },
+    ];
+  }
+  const bindings: PatternBinding[] = [];
+  bindPattern([error], undefined, false, bindings);
+  return patternBindingMatches(bindings, block, (tag) => spanCapture(tag, block, error), extent);
+}
+
+/** Array methods whose closure argument takes one element per call (`xs.forEach { u in }`). */
+const SWIFT_ELEMENT_CLOSURE_METHODS = new Set([
+  'forEach',
+  'map',
+  'compactMap',
+  'flatMap',
+  'filter',
+  'first',
+  'last',
+  'contains',
+  'allSatisfy',
+  'firstIndex',
+  'lastIndex',
+  'drop',
+  'prefix',
+  'removeAll',
+]);
+
+/**
+ * A closure binds its parameters over its body, typed by their written type
+ * (`{ (u: User) in }`), or, as the one parameter of a closure passed to an
+ * element method of an array (`xs.forEach { u in }`), by the array's element.
+ * A capture-list item that rebinds a name (`[u = other]`) holds `other`'s
+ * value, read where the closure is created; the name is bound after the list.
+ */
+function closureBindings(lambda: SyntaxNode): CaptureMatch[] {
+  const extent = { '@type-binding.extent': nodeToCapture('@type-binding.extent', lambda) };
+  const out: CaptureMatch[] = [];
+  const captureList = lambda.childForFieldName('captures');
+  if (captureList !== null) {
+    const bindings: PatternBinding[] = [];
+    for (const item of captureList.namedChildren) {
+      if (item.type !== 'capture_list_item') continue;
+      const name = item.childForFieldName('name');
+      const value = item.childForFieldName('value');
+      // `[u]`, `[weak u]` and `[u = u]` capture the outer value itself.
+      if (name === null || value === null) continue;
+      if (value.type === 'simple_identifier' && value.text === name.text) continue;
+      bindings.push({ name, value: patternValueOf(value, lambda) });
+    }
+    out.push(
+      ...patternBindingMatches(
+        bindings,
+        lambda,
+        (tag) => spanCapture(tag, lambda, captureList),
+        extent,
+      ),
+    );
+  }
+  const signature = lambda.childForFieldName('type');
+  const parameters =
+    signature?.namedChildren
+      .find((child) => child.type === 'lambda_function_type_parameters')
+      ?.namedChildren.filter((child) => child.type === 'lambda_parameter') ?? [];
+  if (signature !== null && parameters.length > 0) {
+    const element = parameters.length === 1 ? higherOrderElement(lambda) : undefined;
+    const bindings: PatternBinding[] = [];
+    for (const parameter of parameters) {
+      const [name, type] = parameter.childrenForFieldName('name');
+      if (name?.type !== 'simple_identifier' || name.text === '_') continue;
+      const written = type?.text ?? element;
+      bindings.push({ name, value: written === undefined ? undefined : { written } });
+    }
+    out.push(
+      ...patternBindingMatches(
+        bindings,
+        lambda,
+        (tag) => spanCapture(tag, lambda, signature),
+        extent,
+      ),
+    );
+  }
+  return out;
+}
+
+/** The element a closure argument of `xs.forEach { … }` and the like takes, from `xs`'s written type. */
+function higherOrderElement(lambda: SyntaxNode): string | undefined {
+  let suffix = lambda.parent;
+  if (suffix?.type === 'value_argument') suffix = suffix.parent?.parent ?? null;
+  const call = suffix?.type === 'call_suffix' ? suffix.parent : null;
+  if (call?.type !== 'call_expression') return undefined;
+  const callee = call.namedChild(0);
+  if (callee?.type !== 'navigation_expression') return undefined;
+  const target = callee.childForFieldName('target');
+  const method = callee.childForFieldName('suffix')?.childForFieldName('suffix');
+  if (
+    target?.type !== 'simple_identifier' ||
+    !SWIFT_ELEMENT_CLOSURE_METHODS.has(method?.text ?? '')
+  )
+    return undefined;
+  return iterationElement(writtenTypeAt(call, target.text));
+}
+
+/**
+ * A tuple declaration (`let (a, b) = t`) binds each name to the element of its
+ * written type, or of the value's (`t: (User, Int)`), from the end of the
+ * declaration; one in a nested block only to the end of that block.
+ */
+function tupleDeclarationBindings(declaration: SyntaxNode): CaptureMatch[] {
+  const pattern = declaration.childForFieldName('name');
+  if (pattern === null) return [];
+  const annotation = declaration.namedChildren
+    .find((child) => child.type === 'type_annotation')
+    ?.childForFieldName('name');
+  const value =
+    annotation != null
+      ? { written: annotation.text }
+      : patternValueOf(declaration.childForFieldName('value'), declaration);
+  const bindings: PatternBinding[] = [];
+  bindPattern([pattern], value, true, bindings);
+  const extent: Record<string, Capture> = {};
+  attachBlockExtent(extent, declaration);
+  return patternBindingMatches(
+    bindings,
+    declaration,
+    (tag) => nodeToCapture(tag, declaration),
+    extent,
+  );
+}
+
+/**
+ * The written type of each element a `for` loop with a tuple or `case` item
+ * iterates: its annotation, or the element of its collection's written type
+ * (`[(User, Int)]` → `(User, Int)`, `[String: User]` → `(String, User)`), or
+ * offset and element for `xs.enumerated()`.
+ */
+function loopElement(forNode: SyntaxNode): string | undefined {
+  const annotation = forNode.namedChildren.find((child) => child.type === 'type_annotation');
+  if (annotation !== undefined)
+    return (annotation.childForFieldName('name') ?? annotation.lastNamedChild)?.text;
+  const collection = forNode.childForFieldName('collection');
+  if (collection === null) return undefined;
+  if (collection.type === 'simple_identifier')
+    return collectionElement(writtenTypeAt(forNode, collection.text));
+  const callee = collection.type === 'call_expression' ? collection.namedChild(0) : null;
+  if (callee?.type !== 'navigation_expression' || countCallArguments(collection) !== 0)
+    return undefined;
+  const target = callee.childForFieldName('target');
+  const method = callee.childForFieldName('suffix')?.childForFieldName('suffix');
+  if (target?.type !== 'simple_identifier' || method?.text !== 'enumerated') return undefined;
+  const element = collectionElement(writtenTypeAt(forNode, target.text));
+  return element === undefined ? undefined : `(Int, ${element})`;
+}
+
+/** What iterating a value of written type `written` yields, a tuple included (`iterationElement`). */
+function collectionElement(written: string | undefined): string | undefined {
+  if (written === undefined) return undefined;
+  const element = arrayElement(written.trim());
+  if (element === undefined) return undefined;
+  let depth = 0;
+  for (let i = 0; i < element.length; i++) {
+    const ch = element[i];
+    if (ch === '[' || ch === '<' || ch === '(') depth++;
+    else if (ch === ']' || ch === '>' || ch === ')') depth--;
+    // `[K: V]` iterates `(key, value)` pairs.
+    else if (ch === ':' && depth === 0)
+      return `(${element.slice(0, i).trim()}, ${element.slice(i + 1).trim()})`;
+  }
+  return element.startsWith('(') ? element : iterationElement(written);
+}
+
+/**
+ * Is `name` declared around `node` in its function: a parameter of an
+ * enclosing function or closure, a capture, or a local, loop or pattern
+ * binding of an enclosing block (`shadowsAt`)? A binding of unknown type that
+ * reuses such a name still hides it; any other name has no fact here to hide.
+ */
+function enclosingDeclares(node: SyntaxNode, name: string): boolean {
+  let child = node;
+  for (let owner = node.parent; owner !== null; child = owner, owner = owner.parent) {
+    if (SWIFT_PARAMETER_OWNERS.has(owner.type)) {
+      if (parameterSpelling(owner, name) !== null) return true;
+      // A nested function sees the declarations around it.
+      if (owner.type !== 'function_declaration') return false;
+      continue;
+    }
+    if (SWIFT_TYPE_DECLARATIONS.has(owner.type)) return false;
+    if (shadowsAt(owner, child, name)) return true;
+  }
+  return false;
 }
 
 /** The variable of a plain `for u` / `for var u` loop; `null` for a tuple or `case` pattern. */

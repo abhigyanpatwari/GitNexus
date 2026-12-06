@@ -5,9 +5,11 @@
  * scope as the parameter `_ l: Address`, and the parameter's type used to win
  * every reference. A redeclaration owns the name from the end of its own
  * declaration; one inside a nested block (`if`, loop, `do`, `switch` case),
- * an if-let binding, or a `for` loop variable owns it only to the end of that
- * block, after which the parameter's type is back. A guard-let owns it to the
- * end of the block that holds the guard.
+ * an if-let or if-case binding, a `for` loop variable, a `switch` / `catch`
+ * pattern or a closure parameter owns it only to the end of that block, after
+ * which the parameter's type is back. A guard-let owns it to the end of the
+ * block that holds the guard. A binding whose type is not known still hides
+ * the parameter.
  *
  * `Address` and `User` declare the same method names, so a row that picks the
  * wrong owner swaps a target instead of dropping it. `Repo` iterates `Admin`,
@@ -114,9 +116,12 @@ class Repo: Sequence {
   func first() -> Admin? { return nil }
   func admin() -> Admin { return Admin() }
   func nestedUser() -> User?? { return nil }
+  func each(_ body: (Admin) -> Void) {}
 }
 extension Array { func save() {} }
 enum Pick { case user(Int) }
+enum Wrap: Error { case user(User), pair(User, Admin), none }
+func work() throws {}
 func loopCustom(_ l: Address, _ repo: Repo) { for l in repo { l.inside() } }
 func loopTuple(_ l: Address, _ xs: [User]) { for (i, l) in xs.enumerated() { l.inside(); _ = i } }
 func loopLocal(_ l: Address) { let arr = [User()]; for l in arr { l.inside() }; l.after() }
@@ -212,6 +217,65 @@ func guardConditionTop(_ item: Address) {
   guard let item = findUserFor(0), item.check() else { item.other(); return }
   item.after()
 }
+func partialDo(_ l: inout [User]) {
+  l.append(User())
+  do { let l = User(); l.save() }
+  l.append(User())
+}
+func partialLoop(_ l: inout [User], _ xs: [User]) { for l in xs { l.save() }; l.append(User()) }
+func appendNoShadow(_ l: inout [User]) { l.append(User()) }
+func caseSome(_ l: Address, _ o: User?) {
+  switch o {
+  case .some(let l): l.inside()
+  case .none: break
+  }
+  l.after()
+}
+func caseCast(_ l: Address, _ v: Any) {
+  switch v {
+  case let l as User: l.inside()
+  default: break
+  }
+  l.after()
+}
+func caseOptional(_ l: Address, _ o: User?) {
+  switch o {
+  case let l?: l.inside()
+  case nil: break
+  }
+}
+func casePayload(_ l: Address, _ w: Wrap) {
+  switch w {
+  case .user(let l): l.inside()
+  case .pair(let u, let l): l.other(); u.save()
+  case .none: break
+  }
+}
+func caseMember(_ l: Address, _ r: Repo) {
+  switch r.first() {
+  case .some(let l): l.inside()
+  case .none: break
+  }
+}
+func ifCaseSome(_ l: Address, _ o: User?) { if case .some(let l) = o { l.inside() }; l.after() }
+func ifCaseCall(_ item: Address) { if case let item? = findUserFor(0), item.check() { item.inside() }; item.after() }
+func guardCaseCall(_ item: Address, _ flag: Bool) {
+  if flag { guard case let item? = findUserFor(0), item.check() else { item.other(); return }; item.inside() }
+  item.after()
+}
+func tupleLet(_ l: Address, _ t: (User, Int)) { l.before(); let (l, _) = t; l.inside() }
+func tupleInBlock(_ l: Address, _ t: (Admin, User), _ flag: Bool) { if flag { let (_, l) = t; l.inside() }; l.after() }
+func tupleLoop(_ l: Address, _ ts: [(User, Int)]) { for (l, _) in ts { l.inside() }; l.after() }
+func forCaseOptional(_ l: Address, _ xs: [User?]) { for case let l? in xs { l.inside() }; l.after() }
+func dictLoop(_ u: Address, _ m: [String: User]) { for (k, u) in m { u.inside(); _ = k }; u.after() }
+func catchPayload(_ l: Address) {
+  do { try work() } catch Wrap.user(let l) { l.inside() } catch {}
+  l.after()
+}
+func closureTyped(_ l: Address) { let g = { (l: User) in l.inside() }; g(User()); l.after() }
+func closureElement(_ l: Address, _ xs: [User]) { xs.forEach { l in l.inside() }; l.after() }
+func closureUnknown(_ l: Address, _ r: Repo) { r.each { l in l.inside() }; l.after() }
+func captureCall(_ l: Address, _ u: User) { let g = { [l = u] in l.inside() }; g(); l.after() }
 `;
 
 interface Row {
@@ -337,39 +401,36 @@ const ROWS: readonly Row[] = [
     gap: 'a Sequence element type is not inferred',
   },
   {
-    // Wants Admin.inside, or no edge.
+    // The loop variable is untyped, never the parameter. Admin.inside would
+    // need the Sequence element type.
     name: 'a loop variable over a non-array iterable hides the parameter it shadows',
     caller: 'loopCustom',
-    targets: ['Address.inside'],
-    gap: 'an untyped loop variable has no fact to take over the name with',
+    targets: [],
   },
   {
-    // Wants User.inside, or no edge.
+    // `enumerated()` yields `(Int, User)` pairs.
     name: 'a tuple loop variable hides the parameter it shadows',
     caller: 'loopTuple',
-    targets: ['Address.inside'],
-    gap: 'an untyped loop variable has no fact to take over the name with',
+    targets: ['User.inside'],
   },
   {
-    // Wants Address.after and User.inside, or Address.after alone.
+    // The loop variable is untyped. User.inside would need the local's
+    // array literal type.
     name: 'a loop variable over a local array hides the parameter it shadows',
     caller: 'loopLocal',
-    targets: ['Address.after', 'Address.inside'],
-    gap: 'an untyped loop variable has no fact to take over the name with',
+    targets: ['Address.after'],
   },
   {
-    // Wants Admin.inside and Repo.first, or Repo.first alone.
+    // The binding is untyped. Admin.inside would need the member call's result type.
     name: 'an if-let of a member call hides the parameter it shadows',
     caller: 'ifLetMember',
-    targets: ['Address.inside', 'Repo.first'],
-    gap: 'an if-let of a member call has no fact to take over the name with',
+    targets: ['Repo.first'],
   },
   {
-    // Wants Repo.inside and Repo.next, or Repo.next alone.
+    // The binding is untyped. Repo.inside would need the member call's result type.
     name: 'a while-let of a member call hides the array parameter it shadows',
     caller: 'whileLetMember',
-    targets: ['Repo.next', 'User.inside'],
-    gap: 'a while-let of a member call has no fact to take over the name with',
+    targets: ['Repo.next'],
   },
   {
     // Wants Admin.inside and Repo.admin.
@@ -681,6 +742,121 @@ const ROWS: readonly Row[] = [
     name: 'a top-level guard-let condition reads the binding, its else branch the parameter',
     caller: 'guardConditionTop',
     targets: ['Address.before', 'Address.other', 'User.after', 'User.check'],
+  },
+  {
+    // The acceptance case's `do { }` form. Wants User.save alone.
+    name: 'an inout array parameter keeps its array type around a do-block shadow',
+    caller: 'partialDo',
+    targets: ['User.append', 'User.save'],
+    gap: 'a parameter binding strips array sugar to its element (#4457)',
+  },
+  {
+    // The acceptance case's loop form. Wants User.save alone.
+    name: 'an inout array parameter keeps its array type after a loop variable shadows it',
+    caller: 'partialLoop',
+    targets: ['User.append', 'User.save'],
+    gap: 'a parameter binding strips array sugar to its element (#4457)',
+  },
+  {
+    // No shadow at all: the false edge comes from the parameter's own binding.
+    // Wants no edge.
+    name: 'an inout array parameter is not typed as its element',
+    caller: 'appendNoShadow',
+    targets: ['User.append'],
+    gap: 'a parameter binding strips array sugar to its element (#4457)',
+  },
+  {
+    name: 'a switch case .some binding owns the name in its case only',
+    caller: 'caseSome',
+    targets: ['Address.after', 'User.inside'],
+  },
+  {
+    name: 'a switch case cast binding takes the cast type in its case only',
+    caller: 'caseCast',
+    targets: ['Address.after', 'User.inside'],
+  },
+  {
+    name: 'a switch case optional pattern unwraps the subject',
+    caller: 'caseOptional',
+    targets: ['User.inside'],
+  },
+  {
+    name: 'a switch case enum payload binding takes the payload type',
+    caller: 'casePayload',
+    targets: ['Admin.other', 'User.inside', 'User.save'],
+  },
+  {
+    // The subject's type is not known: `l` is untyped, never the parameter.
+    // Admin.inside would need the member call's result type.
+    name: 'a switch case binding of an untyped subject hides the parameter',
+    caller: 'caseMember',
+    targets: ['Repo.first'],
+  },
+  {
+    name: 'an if-case binding owns the name in its body only',
+    caller: 'ifCaseSome',
+    targets: ['Address.after', 'User.inside'],
+  },
+  {
+    name: 'an if-case optional binding is visible to later conditions and the body',
+    caller: 'ifCaseCall',
+    targets: ['Address.after', 'User.check', 'User.inside'],
+  },
+  {
+    name: 'a guard-case binding is visible to later conditions and after the guard',
+    caller: 'guardCaseCall',
+    targets: ['Address.after', 'Address.other', 'User.check', 'User.inside'],
+  },
+  {
+    name: 'a tuple declaration takes the element type of the tuple it destructures',
+    caller: 'tupleLet',
+    targets: ['Address.before', 'User.inside'],
+  },
+  {
+    name: 'a tuple declaration in a block owns the name to the end of the block',
+    caller: 'tupleInBlock',
+    targets: ['Address.after', 'User.inside'],
+  },
+  {
+    name: 'a tuple loop item takes the element type for the loop only',
+    caller: 'tupleLoop',
+    targets: ['Address.after', 'User.inside'],
+  },
+  {
+    name: 'a for-case optional pattern unwraps the element for the loop only',
+    caller: 'forCaseOptional',
+    targets: ['Address.after', 'User.inside'],
+  },
+  {
+    name: 'a key-value loop over a dictionary takes the value type for the loop only',
+    caller: 'dictLoop',
+    targets: ['Address.after', 'User.inside'],
+  },
+  {
+    name: 'a catch pattern takes the enum payload type in its body only',
+    caller: 'catchPayload',
+    targets: ['Address.after', 'User.inside'],
+  },
+  {
+    name: 'a typed closure parameter owns the name in the closure only',
+    caller: 'closureTyped',
+    targets: ['Address.after', 'User.inside'],
+  },
+  {
+    name: 'a forEach closure parameter takes the array element type',
+    caller: 'closureElement',
+    targets: ['Address.after', 'User.inside'],
+  },
+  {
+    // Admin.inside would need the closure parameter type of `Repo.each`.
+    name: 'an untyped closure parameter hides the parameter it shadows',
+    caller: 'closureUnknown',
+    targets: ['Address.after', 'Repo.each'],
+  },
+  {
+    name: 'a closure capture that rebinds the name holds the captured value',
+    caller: 'captureCall',
+    targets: ['Address.after', 'User.inside'],
   },
 ];
 

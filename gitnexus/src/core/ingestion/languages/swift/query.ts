@@ -168,19 +168,26 @@ const SWIFT_SCOPE_QUERY = `
 ;; here and synthesize the bindings in captures.ts (synthesizeOptionalBindings)
 ;; by walking the node. (A nonexistent if_let_binding node type would throw
 ;; TSQueryErrorNodeType and break the WHOLE query — do not reintroduce it.)
-(if_statement
-  bound_identifier: (simple_identifier)) @optional.binding
-(guard_statement
-  bound_identifier: (simple_identifier)) @optional.binding
-(while_statement
-  bound_identifier: (simple_identifier)) @optional.binding
+;; Every such statement is anchored: an \`if case .some(let l) = o\` binds its
+;; names inside a \`pattern\`, not through the statement's \`bound_identifier\`.
+(if_statement) @optional.binding
+(guard_statement) @optional.binding
+(while_statement) @optional.binding
 
-;; ── Loop variable anchor: \`for u in users\`. Like the optional bindings
-;; above, the binding is synthesized in captures.ts (synthesizeForInBinding),
-;; which declines tuple and \`case\` patterns and confines it to the loop (#4483).
-(for_statement
-  item: (pattern
-    bound_identifier: (simple_identifier))) @loop.binding
+;; ── Loop variable anchor: \`for u in users\`, \`for (i, u) in …\`, \`for case
+;; let u? in …\`. Like the optional bindings above, the bindings are
+;; synthesized in captures.ts (synthesizeForInBindings) and confined to the
+;; loop (#4483).
+(for_statement) @loop.binding
+
+;; ── Pattern binding anchors (#4483): a \`switch\` case, a \`catch\` clause, a
+;; closure's parameters and capture list, and a tuple \`let (a, b) = t\` each
+;; declare names over a span; captures.ts synthesizes their bindings.
+(switch_entry) @case.binding
+(catch_block) @catch.binding
+(lambda_literal) @closure.binding
+(property_declaration
+  name: (pattern (pattern))) @tuple.binding
 
 ;; NOTE: parameter-type bindings (\`func f(u: User)\`) and function
 ;; return-type bindings (\`func getUser() -> User\`) are NOT matched by
