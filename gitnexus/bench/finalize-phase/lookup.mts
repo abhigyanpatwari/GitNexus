@@ -9,8 +9,10 @@
  * (lookupCore step 6, which runs for dotted names only) can answer: a hit
  * (`big.C0`) and a miss (`big.Missing0`).
  *
- * Each tier runs in a fresh process. Latency is sampled per batch of
- * `BATCH` calls, so p99 describes batch means, not single calls.
+ * Each tier runs in a fresh process. Its 5,120 queries are built and their
+ * answers checked before timing; the timed loop only calls `lookup`. Latency
+ * is sampled per batch of `BATCH` calls, so p99 describes batch means, not
+ * single calls.
  *
  *   node --import tsx bench/finalize-phase/lookup.mts --check
  */
@@ -99,11 +101,24 @@ function buildTier(defs: number) {
 
 type LookupKind = 'class' | 'function' | 'miss' | 'qualified' | 'qualified-miss';
 const KINDS: readonly LookupKind[] = ['class', 'function', 'miss', 'qualified', 'qualified-miss'];
+/** Queries built per tier, cycled through by the timed loop. A multiple of KINDS.length. */
+const POOL_SIZE = 5 * 1024;
 
-/** Deterministic xorshift so every run asks for the same names. */
-function* names(defs: number): Generator<{ kind: LookupKind; name: string }, never> {
+interface Query {
+  readonly kind: LookupKind;
+  readonly name: string;
+  readonly registry: { lookup(name: string, scope: string): readonly unknown[] };
+}
+
+/**
+ * Every query of a tier, built before timing so the timed loop does nothing
+ * but call `lookup`. Names come from a deterministic xorshift, so every run
+ * asks the same questions.
+ */
+function buildQueries(defs: number, registries: ReturnType<typeof buildTier>): Query[] {
+  const queries: Query[] = [];
   let state = 0x9e3779b9;
-  for (let call = 0; ; call++) {
+  for (let i = 0; i < POOL_SIZE; i++) {
     state ^= state << 13;
     state ^= state >>> 17;
     state ^= state << 5;
@@ -112,40 +127,52 @@ function* names(defs: number): Generator<{ kind: LookupKind; name: string }, nev
     // the last index is a class, so step back to the previous function.
     const even = index - (index % 2);
     const odd = even + 1 < defs ? even + 1 : even - 1;
-    const kind = KINDS[call % KINDS.length];
-    const name = {
-      class: `C${even}`,
-      function: `f${odd}`,
-      miss: `Missing${index}`,
-      qualified: `big.C${even}`,
-      'qualified-miss': `big.Missing${index}`,
-    }[kind];
-    yield { kind, name };
+    const kind = KINDS[i % KINDS.length];
+    let name: string;
+    if (kind === 'class') name = `C${even}`;
+    else if (kind === 'function') name = `f${odd}`;
+    else if (kind === 'miss') name = `Missing${index}`;
+    else if (kind === 'qualified') name = `big.C${even}`;
+    else name = `big.Missing${index}`;
+    const registry = kind === 'function' ? registries.methods : registries.classes;
+    queries.push({ kind, name, registry });
+  }
+  return queries;
+}
+
+/** Untimed pass: hits must find a declaration, misses must find nothing. */
+function verifyQueries(queries: readonly Query[]): void {
+  for (const { kind, name, registry } of queries) {
+    const found = registry.lookup(name, 'scope:block').length;
+    const expectMiss = kind === 'miss' || kind === 'qualified-miss';
+    if (expectMiss ? found !== 0 : found === 0) {
+      throw new Error(`lookup ${kind} ${name} returned ${found} results`);
+    }
   }
 }
 
 function sampleTier(defs: number, batches: number) {
-  const { classes, methods } = buildTier(defs);
-  const source = names(defs);
-  const call = () => {
-    const { kind, name } = source.next().value;
-    const found =
-      kind === 'function'
-        ? methods.lookup(name, 'scope:block')
-        : classes.lookup(name, 'scope:block');
-    const expectMiss = kind === 'miss' || kind === 'qualified-miss';
-    if (expectMiss ? found.length !== 0 : found.length === 0) {
-      throw new Error(`lookup ${kind} ${name} returned ${found.length} results`);
+  const queries = buildQueries(defs, buildTier(defs));
+  verifyQueries(queries);
+  // Summed result counts keep the calls observable, so they cannot be
+  // optimized away; reported as `results`.
+  let results = 0;
+  let next = 0;
+  const run = (calls: number) => {
+    for (let i = 0; i < calls; i++) {
+      const query = queries[next];
+      results += query.registry.lookup(query.name, 'scope:block').length;
+      next = next + 1 === POOL_SIZE ? 0 : next + 1;
     }
   };
-  for (let i = 0; i < WARMUP_BATCHES * BATCH; i++) call();
+  run(WARMUP_BATCHES * BATCH);
   const nanos: number[] = [];
   for (let batch = 0; batch < batches; batch++) {
     const started = process.hrtime.bigint();
-    for (let i = 0; i < BATCH; i++) call();
+    run(BATCH);
     nanos.push(Number(process.hrtime.bigint() - started) / BATCH);
   }
-  return summarizeLookupTier(defs, nanos);
+  return { ...summarizeLookupTier(defs, nanos), results };
 }
 
 const args = process.argv.slice(2);

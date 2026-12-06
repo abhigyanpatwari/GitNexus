@@ -65,9 +65,11 @@ block, so it walks the whole lexical chain. Calls rotate through five cases: a
 class hit and a function hit by simple name, a bare miss, and two dotted names
 that only the global qualified-name fallback can answer (step 6 of
 `lookupCore`, which runs for dotted names only): a hit such as `big.C0` and a
-miss such as `big.Missing0`. Each tier checks every answer (hits must find the
-declaration, misses must return nothing) and runs in a fresh process; latency is sampled
-per batch of 1,000 calls, so p99 describes batch means, not single calls.
+miss such as `big.Missing0`. Each tier runs in a fresh process. Its 5,120
+queries are built before timing, and every answer is checked in an untimed pass
+(hits must find the declaration, misses must return nothing), so the timed loop
+only calls `lookup`. Latency is sampled per batch of 1,000 calls, so p99
+describes batch means, not single calls.
 
 `--check` fits `p50 ~ N^k` across the tiers. It fails if `k > 0.25` (log N between
 100 and 100,000 fits about 0.13; a linear scan is 1.0) or if any tier's p99
@@ -106,7 +108,7 @@ compare ratios and shapes, not absolute times, with other machines.
 | #946 criterion | Result | Verdict |
 | --- | --- | --- |
 | Finalize < 20% of parse time on the medium benchmark | 1.72% (385 ms of 22,363 ms) | pass |
-| Per-call lookup latency bounded, no unexpected tail | p50 growth `k = 0.028`; worst p99/p50 = 2.48 | pass |
+| Per-call lookup latency bounded, no unexpected tail | p50 growth `k = 0.044`; worst p99/p50 = 2.81 | pass |
 | SCC fixpoint bounded by its cap in the worst case | every shape terminates, all edges accounted for; time grows as `edges^0.73` to `edges^1.02` | pass |
 
 ### Pipeline (TypeScript corpus, median of 3 fresh processes)
@@ -132,15 +134,21 @@ step.
 
 | Declarations in file | p50 per call | p99 (batch mean) | p99 / p50 |
 | ---: | ---: | ---: | ---: |
-| 100 | 3,492 ns | 7,308 ns | 2.09 |
-| 1,000 | 3,783 ns | 8,547 ns | 2.26 |
-| 10,000 | 4,030 ns | 7,332 ns | 1.82 |
-| 100,000 | 4,247 ns | 10,524 ns | 2.48 |
+| 100 | 3,056 ns | 6,181 ns | 2.02 |
+| 1,000 | 3,215 ns | 6,759 ns | 2.10 |
+| 10,000 | 3,425 ns | 7,181 ns | 2.10 |
+| 100,000 | 4,188 ns | 11,779 ns | 2.81 |
 
-A 1,000× larger file costs 22% more per lookup: `k = 0.028`, below the 0.13 a
+A 1,000× larger file costs 37% more per lookup: `k = 0.044`, below the 0.13 a
 log-N curve would fit over this range. The bindings, definition and
 qualified-name indexes are hash maps, so the remaining growth is consistent
 with cache effects rather than a scan.
+
+Run-to-run variation on this host is large. Three runs of the same build gave
+`k = 0.014`, `0.044` and `0.015`. The first ran while the host was still loaded
+(load average above 6 on 2 cores) and failed the tail check at 1,000
+declarations (p99/p50 = 12.4); both reruns passed, with every tier at or below
+4.5. Run `lookup.mts --check` on an otherwise idle machine.
 
 ### Adversarial cycles (median of 5 runs)
 
