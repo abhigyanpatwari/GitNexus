@@ -569,3 +569,57 @@ describe('C++ qualification conversion through pointer levels ([conv.qual], g++ 
     ).toEqual(['f:bad', 'f:double']);
   });
 });
+
+describe('C++ reference binding by value category (g++ -std=c++20)', () => {
+  const rvalueRef = (base: string, cv: 'none' | 'const' = 'none'): ParameterTypeClass => ({
+    base,
+    cv,
+    indirection: 'rvalue-ref',
+    pointerDepth: 0,
+  });
+  const arg = (category?: 'lvalue' | 'rvalue'): ParameterTypeClass => ({
+    ...value('int'),
+    ...(category !== undefined ? { valueCategory: category } : {}),
+  });
+  const pick = (
+    params: readonly ParameterTypeClass[],
+    argClass: ParameterTypeClass,
+  ): readonly string[] => {
+    const defs = params.map((p, i) => mkDef(`f:${i}`, ['int'], [p]));
+    return narrowOverloadCandidates(defs, 1, ['int'], {
+      argumentTypeClasses: [argClass],
+      conversionRankFn: cppConversionRank,
+    }).map((d) => d.nodeId);
+  };
+
+  it('ranks reference parameters for an lvalue, an rvalue and an unknown argument', () => {
+    expect(cppConversionRank('int', 'int', arg('rvalue'), lvalueRef('int'))).toBe(Infinity);
+    expect(cppConversionRank('int', 'int', arg('lvalue'), lvalueRef('int'))).toBe(0);
+    expect(cppConversionRank('int', 'int', arg(), lvalueRef('int'))).toBe(0.25);
+    expect(cppConversionRank('int', 'int', arg('lvalue'), rvalueRef('int'))).toBe(Infinity);
+    expect(cppConversionRank('int', 'int', arg('rvalue'), rvalueRef('int'))).toBe(0);
+    expect(cppConversionRank('int', 'int', arg(), rvalueRef('int'))).toBe(0.25);
+    expect(
+      cppConversionRank('int', 'int', arg('lvalue'), {
+        ...rvalueRef('int'),
+        forwardingReference: true,
+      }),
+    ).toBe(0);
+    // a named lvalue reference and a call returning one are lvalues
+    expect(cppConversionRank('int', 'int', lvalueRef('int'), lvalueRef('int'))).toBe(0);
+  });
+
+  it('picks the overload g++ picks for r(int&)/r(const int&) and r(int&&)/r(const int&)', () => {
+    expect(pick([lvalueRef('int'), constRef('int')], arg('rvalue'))).toEqual(['f:1']);
+    expect(pick([lvalueRef('int'), constRef('int')], arg('lvalue'))).toEqual(['f:0']);
+    expect(pick([rvalueRef('int'), constRef('int')], arg('rvalue'))).toEqual(['f:0']);
+    expect(pick([rvalueRef('int'), constRef('int')], arg('lvalue'))).toEqual(['f:1']);
+    expect(pick([rvalueRef('int', 'const'), constRef('int')], arg('rvalue'))).toEqual(['f:0']);
+    expect(pick([rvalueRef('int', 'const'), constRef('int')], arg('lvalue'))).toEqual(['f:1']);
+  });
+
+  it('does not guess when the category is unknown', () => {
+    expect(pick([lvalueRef('int'), constRef('int')], arg())).toEqual(['f:0', 'f:1']);
+    expect(pick([rvalueRef('int'), constRef('int')], arg())).toEqual(['f:0', 'f:1']);
+  });
+});

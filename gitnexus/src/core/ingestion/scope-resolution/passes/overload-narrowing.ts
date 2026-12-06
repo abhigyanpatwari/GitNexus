@@ -318,7 +318,26 @@ function exactTypeSlotMatches(
   ) {
     return false;
   }
-  return true;
+  const bound = onlyBindableCategory(paramTypeClass);
+  const category =
+    argTypeClass.valueCategory ??
+    (argTypeClass.indirection === 'lvalue-ref' ? 'lvalue' : undefined);
+  return bound === undefined || category === bound;
+}
+
+/**
+ * The one value category a reference parameter can bind, when it is
+ * restricted: a non-const lvalue reference binds only an lvalue, an rvalue
+ * reference (unless it deduces its own kind) only an rvalue. Such a slot is an
+ * exact match only when the argument class states that category; otherwise
+ * `conversionRankFn` decides.
+ */
+function onlyBindableCategory(paramTypeClass: ParameterTypeClass): 'lvalue' | 'rvalue' | undefined {
+  if (paramTypeClass.indirection === 'rvalue-ref') {
+    return paramTypeClass.forwardingReference === true ? undefined : 'rvalue';
+  }
+  const constQualified = paramTypeClass.cv === 'const' || paramTypeClass.cv === 'const volatile';
+  return paramTypeClass.indirection === 'lvalue-ref' && !constQualified ? 'lvalue' : undefined;
 }
 
 function isPointerShape(typeClass: ParameterTypeClass): boolean {

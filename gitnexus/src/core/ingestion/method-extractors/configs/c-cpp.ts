@@ -9,7 +9,7 @@ import type {
 } from '../../method-types.js';
 import { hasKeyword } from '../../field-extractors/configs/helpers.js';
 import {
-  classifyCppParameterType,
+  classifyCppParameterDeclaration,
   extractCppOperatorCastTargetType,
   findCppOperatorCast,
 } from '../../languages/cpp/arity-metadata.js';
@@ -147,11 +147,7 @@ function extractCppParameters(node: SyntaxNode): ParameterInfo[] {
             ? (extractSimpleTypeName(typeNode) ?? typeNode.text?.trim() ?? null)
             : null,
           rawType: typeNode?.text?.trim() ?? null,
-          typeClass: classifyCppParameterType(
-            typeNode?.text?.trim() ?? 'unknown',
-            declNode?.text,
-            param.text,
-          ),
+          typeClass: classifyCppParameterDeclaration(param, typeNode?.text?.trim() ?? 'unknown'),
           isOptional: false,
           isVariadic: false,
         });
@@ -167,11 +163,7 @@ function extractCppParameters(node: SyntaxNode): ParameterInfo[] {
             ? (extractSimpleTypeName(typeNode) ?? typeNode.text?.trim() ?? null)
             : null,
           rawType: typeNode?.text?.trim() ?? null,
-          typeClass: classifyCppParameterType(
-            typeNode?.text?.trim() ?? 'unknown',
-            declNode?.text,
-            param.text,
-          ),
+          typeClass: classifyCppParameterDeclaration(param, typeNode?.text?.trim() ?? 'unknown'),
           isOptional: true,
           isVariadic: false,
         });
@@ -188,11 +180,7 @@ function extractCppParameters(node: SyntaxNode): ParameterInfo[] {
             ? (extractSimpleTypeName(typeNode) ?? typeNode.text?.trim() ?? null)
             : null,
           rawType: typeNode?.text?.trim() ?? null,
-          typeClass: classifyCppParameterType(
-            typeNode?.text?.trim() ?? 'unknown',
-            declNode?.text,
-            param.text,
-          ),
+          typeClass: classifyCppParameterDeclaration(param, typeNode?.text?.trim() ?? 'unknown'),
           isOptional: false,
           isVariadic: true,
         });

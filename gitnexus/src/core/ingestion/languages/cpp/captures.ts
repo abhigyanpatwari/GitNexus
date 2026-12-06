@@ -17,6 +17,7 @@ import { stripUeMacros } from '../../cpp-ue-preprocessor.js';
 import { normalizeQualifiedName } from '../../utils/qualified-name.js';
 import { splitCppInclude, splitCppUsingDecl } from './import-decomposer.js';
 import {
+  classifyCppParameterDeclaration,
   classifyCppParameterType,
   computeCppDeclarationArity,
   computeCppCallArity,
@@ -885,9 +886,8 @@ function cppFunctionDeclaratorSignature(node: SyntaxNode): CallableCaptureSignat
       continue;
     }
     const rawType = parameter.childForFieldName('type')?.text ?? 'unknown';
-    const declaratorText = parameter.childForFieldName('declarator')?.text;
     parameterTypes.push(normalizeCppParamType(rawType));
-    parameterTypeClasses.push(classifyCppParameterType(rawType, declaratorText, parameter.text));
+    parameterTypeClasses.push(classifyCppParameterDeclaration(parameter, rawType));
   }
   if (hasEllipsis && !parameterTypes.includes('...')) {
     parameterTypes.push('...');
@@ -1510,15 +1510,49 @@ function inferCppExpressionType(node: SyntaxNode): string {
 
 function inferCppExpressionTypeClass(node: SyntaxNode): ParameterTypeClass {
   const litType = inferCppLiteralType(node);
-  if (litType !== '') return valueTypeClass(litType);
-  if (node.type === 'identifier') return lookupDeclaredTypeClassForIdentifier(node);
+  if (litType !== '') return valueTypeClass(litType, literalValueCategory(node));
+  if (node.type === 'identifier') {
+    const declared = lookupDeclaredTypeClassForIdentifier(node);
+    // A plain name that resolved to a declared variable or parameter is an lvalue.
+    return declared.cv === 'unknown' ? declared : { ...declared, valueCategory: 'lvalue' };
+  }
   const tempType = inferCppTemporaryConstructedType(node);
-  if (tempType !== '') return valueTypeClass(tempType);
+  if (tempType !== '') return valueTypeClass(tempType, temporaryValueCategory(node));
   return unknownTypeClass('unknown');
 }
 
-function valueTypeClass(base: string): ParameterTypeClass {
-  return { base, cv: 'none', indirection: 'value', pointerDepth: 0 };
+/**
+ * Literals are prvalues, except string literals (lvalue arrays) and braced
+ * lists (not an expression with a category of their own), which stay unknown.
+ */
+function literalValueCategory(node: SyntaxNode): ParameterTypeClass['valueCategory'] {
+  switch (node.type) {
+    case 'initializer_list':
+    case 'string_literal':
+    case 'raw_string_literal':
+    case 'concatenated_string':
+      return undefined;
+    default:
+      return 'rvalue';
+  }
+}
+
+/** `T()` and `T{}` are prvalues; the GNU `(T){}` compound literal is an lvalue, so it stays unknown. */
+function temporaryValueCategory(node: SyntaxNode): ParameterTypeClass['valueCategory'] {
+  return node.childForFieldName('type')?.type === 'type_descriptor' ? undefined : 'rvalue';
+}
+
+function valueTypeClass(
+  base: string,
+  valueCategory?: ParameterTypeClass['valueCategory'],
+): ParameterTypeClass {
+  return {
+    base,
+    cv: 'none',
+    indirection: 'value',
+    pointerDepth: 0,
+    ...(valueCategory !== undefined ? { valueCategory } : {}),
+  };
 }
 
 function unknownTypeClass(base: string): ParameterTypeClass {

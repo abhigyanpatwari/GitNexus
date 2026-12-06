@@ -828,3 +828,121 @@ describe('C++ conversion operators and temporary arg types (#1893 A3)', () => {
     expect(argTypes).toEqual([[''], ['Gadget'], ['Sprocket']]);
   });
 });
+
+describe('C++ argument value categories and multi-level qualifiers (#4418)', () => {
+  const argClasses = (src: string, callee: string) =>
+    emitCppScopeCaptures(src, 'cat.cpp')
+      .filter(
+        (m) =>
+          m['@reference.call.free'] !== undefined &&
+          m['@reference.name']?.text === callee &&
+          m['@reference.parameter-type-classes'] !== undefined,
+      )
+      .map((m) => JSON.parse(m['@reference.parameter-type-classes']?.text ?? '[]'));
+
+  it('marks literals and class temporaries as rvalues and named variables as lvalues', () => {
+    const classes = argClasses(
+      `
+        struct Widget {};
+        Widget make();
+        void take(int&);
+        void test(int param) {
+          int x = 0;
+          const int cx = 0;
+          take(1);
+          take(2.5);
+          take(x);
+          take(cx);
+          take(param);
+          take(Widget());
+          take(Widget{});
+          take(x + 1);
+          take(make());
+          take(unknown_name);
+        }
+      `,
+      'take',
+    ).map((c) => c[0].valueCategory);
+    expect(classes).toEqual([
+      'rvalue', // 1
+      'rvalue', // 2.5
+      'lvalue', // x
+      'lvalue', // cx
+      'lvalue', // param
+      'rvalue', // Widget()
+      'rvalue', // Widget{}
+      undefined, // x + 1
+      undefined, // make()
+      undefined, // an undeclared name
+    ]);
+  });
+
+  it('leaves string literals, braced lists and GNU compound literals unclassified', () => {
+    const classes = argClasses(
+      `
+        struct Widget { int v; };
+        void take(const char*);
+        void test() {
+          take("text");
+          take({1, 2});
+          take((Widget){1});
+        }
+      `,
+      'take',
+    ).map((c) => c[0].valueCategory);
+    expect(classes).toEqual([undefined, undefined, undefined]);
+  });
+
+  it('records the qualifier of each level of a declared multi-level pointer', () => {
+    const classes = argClasses(
+      `
+        void take(const int* const*);
+        void test() {
+          int* const* a = nullptr;
+          const int** b = nullptr;
+          take(a);
+          take(b);
+        }
+      `,
+      'take',
+    ).map((c) => c[0].cvLevels);
+    expect(classes).toEqual([
+      ['none', 'const'],
+      ['const', 'none'],
+    ]);
+  });
+
+  it('marks only an rvalue reference to a deduced type as a forwarding reference', () => {
+    const matches = emitCppScopeCaptures(
+      `
+        template <class T> void fw(T&&);
+        template <class T> void cfw(const T&&);
+        template <class T> void lref(T&);
+        void plain(int&&);
+        struct Widget {};
+        void cls(Widget&&);
+        void abbreviated(auto&&);
+        template <class T> struct Box { void put(T&&); };
+        template <class U> void other(Widget&&, U&&);
+      `,
+      'fwd.cpp',
+    );
+    const forwarding = (name: string) =>
+      matches
+        .filter(
+          (m) =>
+            m['@declaration.name']?.text === name &&
+            m['@declaration.parameter-type-classes'] !== undefined,
+        )
+        .flatMap((m) => JSON.parse(m['@declaration.parameter-type-classes']?.text ?? '[]'))
+        .map((c: { forwardingReference?: boolean }) => c.forwardingReference === true);
+    expect(forwarding('fw')).toEqual([true]);
+    expect(forwarding('cfw')).toEqual([false]);
+    expect(forwarding('lref')).toEqual([false]);
+    expect(forwarding('plain')).toEqual([false]);
+    expect(forwarding('cls')).toEqual([false]);
+    expect(forwarding('abbreviated')).toEqual([true]);
+    expect(forwarding('put')).toEqual([true]);
+    expect(forwarding('other')).toEqual([false, true]);
+  });
+});

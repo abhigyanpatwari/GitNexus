@@ -2,6 +2,7 @@
  * C++: diamond inheritance + include-based imports + ambiguous #include disambiguation
  */
 import { describe, it, expect, beforeAll } from 'vitest';
+import type { ParameterTypeClass } from 'gitnexus-shared';
 import path from 'path';
 import {
   FIXTURES,
@@ -4790,5 +4791,228 @@ int main() { caller(); }
       .filter((c) => c.source === 'caller' && c.target === 'take')
       .map((c) => res.graph.getNode(c.rel.targetId)?.properties.parameterTypes);
     expect(targets).not.toContainEqual(['int']);
+  });
+});
+
+describe('C++ overload resolution — multi-level qualification and value categories (#4418)', () => {
+  // The fixture is a program g++ -std=c++20 compiles and runs; the expected
+  // overload per caller is the one it printed:
+  //   c_p1 p1(int* const*)   c_p2 p2(const int* const*)   c_p3 p3(int* const* const*)
+  //   c_p4 p4(int** const*)  c_p5 p5(int**)               c_p6 p6(int* const*)
+  //   c_r1_literal r1(const int&)   c_r1_lvalue r1(int&)  c_r1_constlvalue r1(const int&)
+  //   c_r2_literal r2(int&&)  c_r2_lvalue r2(const int&)  c_r3_literal r3(const int&&)
+  //   c_r4_lvalue_converts r4(double&&)  c_fw_generic fw(T&&)  c_m_literal m(const int&)
+  //   c_w1_temp w1(const Widget&)  c_w1_brace w1(const Widget&)  c_w2_lvalue w2(const Widget&)
+  // Calls whose argument category is not known to the index (`x + 1`, `int()`,
+  // `std::move(x)`, a call result) record no edge, as on main.
+  const fixture = useFixture('cpp-overload-qualification-categories', {
+    'main.cpp': `#include <cstdio>
+#include <utility>
+
+// ---- qualification conversions through pointers
+void p1(int* const*) { std::puts("p1(int* const*)"); }
+void p1(double) { std::puts("p1(double)"); }
+void p2(const int* const*) { std::puts("p2(const int* const*)"); }
+void p2(double) { std::puts("p2(double)"); }
+void p3(int* const* const*) { std::puts("p3(int* const* const*)"); }
+void p3(double) { std::puts("p3(double)"); }
+void p4(int** const*) { std::puts("p4(int** const*)"); }
+void p4(double) { std::puts("p4(double)"); }
+void p5(int**) { std::puts("p5(int**)"); }
+void p5(double) { std::puts("p5(double)"); }
+void p6(int* const*) { std::puts("p6(int* const*)"); }
+void p6(const int* const*) { std::puts("p6(const int* const*)"); }
+
+// ---- depth one
+void d1(const int*) { std::puts("d1(const int*)"); }
+void d1(double) { std::puts("d1(double)"); }
+void d2(int*) { std::puts("d2(int*)"); }
+void d2(const int*) { std::puts("d2(const int*)"); }
+
+void c_p1() { int x = 0; int* p = &x; int** pp = &p; p1(pp); }
+void c_p2() { int x = 0; int* p = &x; int** pp = &p; p2(pp); }
+void c_p3() { int x = 0; int* p = &x; int** pp = &p; int*** ppp = &pp; p3(ppp); }
+void c_p4() { int x = 0; int* p = &x; int** pp = &p; int*** ppp = &pp; p4(ppp); }
+void c_p5() { int x = 0; int* p = &x; int** pp = &p; p5(pp); }
+void c_p6() { int x = 0; int* p = &x; int** pp = &p; p6(pp); }
+void c_d1() { int x = 0; int* p = &x; d1(p); }
+void c_d2_nonconst() { int x = 0; int* p = &x; d2(p); }
+void c_d2_const() { const int x = 0; const int* p = &x; d2(p); }
+
+// ---- lvalue references and rvalue categories (int)
+void r1(int&) { std::puts("r1(int&)"); }
+void r1(const int&) { std::puts("r1(const int&)"); }
+void r2(int&&) { std::puts("r2(int&&)"); }
+void r2(const int&) { std::puts("r2(const int&)"); }
+int gi() { return 1; }
+int& gr() { static int s = 0; return s; }
+
+void c_r1_literal() { r1(1); }
+void c_r1_lvalue() { int x = 0; r1(x); }
+void c_r1_constlvalue() { const int cx = 0; r1(cx); }
+void c_r1_arith() { int x = 0; r1(x + 1); }
+void c_r1_tempint() { r1(int()); }
+void c_r1_castint() { int x = 0; r1(int(x)); }
+void c_r1_callval() { r1(gi()); }
+void c_r1_callref() { r1(gr()); }
+void c_r1_param(int a) { r1(a); }
+void c_r2_literal() { r2(1); }
+void c_r2_lvalue() { int x = 0; r2(x); }
+void c_r2_constlvalue() { const int cx = 0; r2(cx); }
+void c_r2_move() { int x = 0; r2(std::move(x)); }
+void c_r2_arith() { int x = 0; r2(x + 1); }
+void c_r2_callval() { r2(gi()); }
+
+// ---- class type
+struct Widget { Widget() {} };
+Widget mk() { return Widget(); }
+void w1(Widget&) { std::puts("w1(Widget&)"); }
+void w1(const Widget&) { std::puts("w1(const Widget&)"); }
+void w2(Widget&&) { std::puts("w2(Widget&&)"); }
+void w2(const Widget&) { std::puts("w2(const Widget&)"); }
+
+void c_w1_temp() { w1(Widget()); }
+void c_w1_brace() { w1(Widget{}); }
+void c_w1_lvalue() { Widget w; w1(w); }
+void c_w1_constlvalue() { const Widget cw; w1(cw); }
+void c_w1_call() { w1(mk()); }
+void c_w2_temp() { w2(Widget()); }
+void c_w2_brace() { w2(Widget{}); }
+void c_w2_lvalue() { Widget w; w2(w); }
+void c_w2_call() { w2(mk()); }
+void c_w2_move() { Widget w; w2(std::move(w)); }
+
+// ---- const rvalue reference, generic forwarding reference, member functions
+void r3(const int&&) { std::puts("r3(const int&&)"); }
+void r3(const int&) { std::puts("r3(const int&)"); }
+void c_r3_literal() { r3(1); }
+void c_r3_lvalue() { int x = 0; r3(x); }
+
+template <class T>
+void fw(T&&) { std::puts("fw(T&&)"); }
+template <class T>
+void fw(const T&) { std::puts("fw(const T&)"); }
+template <class T>
+void c_fw_generic(T& x) { fw(x); }
+
+struct M {
+  void m(int&) { std::puts("m(int&)"); }
+  void m(const int&) { std::puts("m(const int&)"); }
+};
+void c_m_literal() { M o; o.m(1); }
+void c_m_lvalue() { M o; int x = 0; o.m(x); }
+
+void r4(int&&) { std::puts("r4(int&&)"); }
+void r4(double&&) { std::puts("r4(double&&)"); }
+void c_r4_lvalue_converts() { int x = 0; r4(x); }
+`,
+  });
+
+  const spell = (c: ParameterTypeClass): string => {
+    const stars = '*'.repeat(c.pointerDepth);
+    const ref = { 'lvalue-ref': '&', 'rvalue-ref': '&&' }[c.indirection as string] ?? '';
+    if (c.cvLevels !== undefined) {
+      const [base, ...rest] = c.cvLevels;
+      const q = (l: string) => (l === 'none' ? '' : ` ${l}`);
+      const front = base === 'none' ? '' : `${base} `;
+      return `${front}${c.base}${rest.map((l) => `*${q(l)}`).join('')}*`;
+    }
+    return `${c.cv === 'const' ? 'const ' : ''}${c.base}${stars}${ref}`;
+  };
+
+  const bound = (caller: string, callee: string): string[] => {
+    const res = fixture();
+    return getRelationships(res, 'CALLS')
+      .filter((c) => c.source === caller && c.target === callee)
+      .map((c) => {
+        const classes = res.graph.getNode(c.rel.targetId)?.properties.parameterTypeClasses;
+        return (classes as ParameterTypeClass[]).map(spell).join(', ');
+      });
+  };
+
+  it('applies the qualification conversion rule through pointer levels', () => {
+    expect(bound('c_p1', 'p1')).toEqual(['int* const*']);
+    expect(bound('c_p2', 'p2')).toEqual(['const int* const*']);
+    expect(bound('c_p3', 'p3')).toEqual(['int* const* const*']);
+    expect(bound('c_p4', 'p4')).toEqual(['int** const*']);
+    expect(bound('c_p5', 'p5')).toEqual(['int**']);
+    expect(bound('c_p6', 'p6')).toEqual(['int* const*']);
+  });
+
+  it('keeps the single-level pointer qualification cases', () => {
+    expect(bound('c_d1', 'd1')).toEqual(['const int*']);
+    expect(bound('c_d2_nonconst', 'd2')).toEqual(['int*']);
+    expect(bound('c_d2_const', 'd2')).toEqual(['const int*']);
+  });
+
+  it('binds a literal or temporary to a const lvalue reference, not a non-const one', () => {
+    expect(bound('c_r1_literal', 'r1')).toEqual(['const int&']);
+    expect(bound('c_w1_temp', 'w1')).toEqual(['const Widget&']);
+    expect(bound('c_w1_brace', 'w1')).toEqual(['const Widget&']);
+    expect(bound('c_m_literal', 'm')).toEqual(['const int&']);
+  });
+
+  it('binds named lvalues to the non-const lvalue reference, or const when they are const', () => {
+    expect(bound('c_r1_lvalue', 'r1')).toEqual(['int&']);
+    expect(bound('c_r1_param', 'r1')).toEqual(['int&']);
+    expect(bound('c_r1_constlvalue', 'r1')).toEqual(['const int&']);
+    expect(bound('c_w1_lvalue', 'w1')).toEqual(['Widget&']);
+    expect(bound('c_w1_constlvalue', 'w1')).toEqual(['const Widget&']);
+    expect(bound('c_m_lvalue', 'm')).toEqual(['int&']);
+  });
+
+  it('does not bind an lvalue to an rvalue reference, but binds a temporary to one', () => {
+    expect(bound('c_r2_literal', 'r2')).toEqual(['int&&']);
+    expect(bound('c_r2_lvalue', 'r2')).toEqual(['const int&']);
+    expect(bound('c_r2_constlvalue', 'r2')).toEqual(['const int&']);
+    expect(bound('c_w2_temp', 'w2')).toEqual(['Widget&&']);
+    expect(bound('c_w2_brace', 'w2')).toEqual(['Widget&&']);
+    expect(bound('c_w2_lvalue', 'w2')).toEqual(['const Widget&']);
+    expect(bound('c_r3_literal', 'r3')).toEqual(['const int&&']);
+    expect(bound('c_r3_lvalue', 'r3')).toEqual(['const int&']);
+    expect(bound('c_r4_lvalue_converts', 'r4')).toEqual(['double&&']);
+  });
+
+  it('lets a forwarding reference bind an lvalue', () => {
+    expect(bound('c_fw_generic', 'fw')).toEqual(['T&&']);
+  });
+
+  it('records no edge when the argument category is not known', () => {
+    for (const [caller, callee] of [
+      ['c_r1_arith', 'r1'],
+      ['c_r1_tempint', 'r1'],
+      ['c_r1_castint', 'r1'],
+      ['c_r1_callval', 'r1'],
+      ['c_r1_callref', 'r1'],
+      ['c_r2_move', 'r2'],
+      ['c_r2_arith', 'r2'],
+      ['c_r2_callval', 'r2'],
+      ['c_w1_call', 'w1'],
+      ['c_w2_call', 'w2'],
+      ['c_w2_move', 'w2'],
+    ]) {
+      expect(bound(caller, callee)).toEqual([]);
+    }
+  });
+});
+
+describe('C++ overload resolution — compiler-negative qualification calls (#4418)', () => {
+  // g++ -std=c++20 rejects both programs ("invalid conversion from 'int**' to
+  // 'const int**'", and 'const int**' to 'int**'): no overload is viable, and a
+  // pointer never converts to double, so no edge may be recorded.
+  const fixture = useFixture('cpp-overload-qualification-negative', {
+    'down.cpp': `void f(const int**) {}
+void f(double) {}
+void caller() { int x = 0; int* p = &x; int** pp = &p; f(pp); }
+`,
+    'up.cpp': `void f(int**) {}
+void f(double) {}
+void caller() { const int x = 0; const int* p = &x; const int** cpp = &p; f(cpp); }
+`,
+  });
+
+  it('records no call for a pointer that cannot gain const at an inner level or lose it', () => {
+    const calls = getRelationships(fixture(), 'CALLS').filter((c) => c.source === 'caller');
+    expect(calls).toEqual([]);
   });
 });
