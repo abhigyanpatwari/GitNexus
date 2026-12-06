@@ -165,6 +165,13 @@ fun outerParam(l: KUser) {
     l.after()
 }
 
+// A local function's values read the enclosing function's locals.
+fun outerLocal(l: KAddress, flag: Boolean) {
+    val user = KUser()
+    fun innerLocal() { if (flag) { val u = user; u.inside() }; if (flag) { val l = user; l.save() } }
+    l.after()
+}
+
 fun destructuredLocal(l: KAddress, a: KUser, b: KUser) {
     val (l, m) = pairOf(a, b)
     l.save()
@@ -218,6 +225,11 @@ const ROWS: ReadonlyArray<{ name: string; targets: readonly string[] }> = [
   {
     name: `outerParam.innerParam@${SOURCE.split('\n').findIndex((line) => line.includes('fun innerParam'))}:4`,
     targets: [address('save')],
+  },
+  { name: 'outerLocal', targets: [address('after')] },
+  {
+    name: `outerLocal.innerLocal@${SOURCE.split('\n').findIndex((line) => line.includes('fun innerLocal'))}:4`,
+    targets: [user('inside'), user('save')],
   },
   { name: 'destructuredLocal', targets: [`Function:${FILE}:pairOf`] },
   { name: 'typedDestructuredLocal', targets: [`Function:${FILE}:pairOf`, user('save')] },

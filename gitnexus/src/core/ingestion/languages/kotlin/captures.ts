@@ -1336,6 +1336,9 @@ function synthesizeKotlinLocalAssignmentBindings(
   const out: CaptureMatch[] = [];
   const classMembers = collectKotlinClassMembers(rootNode);
   for (const fnNode of descendantsOfType(rootNode, 'function_declaration')) {
+    // The enclosing function's walk covers a local function, whose values can
+    // read the enclosing function's locals (#4483).
+    if (insideKotlinFunction(fnNode)) continue;
     // A value can read a parameter: `val user = user ?: return` takes the
     // parameter's type (#4483).
     const localTypes = new Map<string, string>();
@@ -1389,8 +1392,7 @@ function synthesizeKotlinLocalAssignmentBindings(
         continue;
       }
       if (node.type === 'function_declaration') {
-        // Inside a nested function its own parameters hide outer names; its
-        // own walk then agrees on the type of every local it declares.
+        // Inside a local function its own parameters hide outer names.
         for (const { name, type } of kotlinFunctionParameters(node))
           declare(name, type, node.endPosition);
         continue;
@@ -1450,6 +1452,13 @@ function synthesizeKotlinLocalAssignmentBindings(
     }
   }
   return out;
+}
+
+/** Is `node` inside the body of a function declaration? */
+function insideKotlinFunction(node: SyntaxNode): boolean {
+  for (let parent = node.parent; parent !== null; parent = parent.parent)
+    if (parent.type === 'function_declaration') return true;
+  return false;
 }
 
 type Point = SyntaxNode['startPosition'];
