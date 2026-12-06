@@ -598,6 +598,28 @@ describe('emitTsScopeCaptures — type bindings', () => {
     ]);
     expect(claims('function inner').filter((c) => c.name === 'x')).toHaveLength(1);
   });
+
+  it('drops the type facts of a write to a destructured parameter with a type', () => {
+    // The pattern declares a type no parameter fact reads; a write keeps it (#4483).
+    const src = [
+      'function f({ x }: { x: Base }, { y }: Props, { z }, xs: Sub[]) {',
+      '  var x = new Sub();',
+      '  x = new Sub();',
+      '  for (x of xs) {}',
+      '  if (xs) { y = new Sub(); }',
+      '  { let y = new Sub(); }',
+      '  z = new Sub();',
+      '}',
+    ].join('\n');
+    const facts = emitTsScopeCaptures(src, 'test.ts')
+      .filter((m) => ['x', 'y', 'z'].includes(m['@type-binding.name']?.text ?? ''))
+      .map((m) => [m['@type-binding.name']!.text, m['@type-binding.name']!.range.startLine]);
+    // Kept: the block's own `let y` and the write to the untyped pattern `z`.
+    expect(facts).toEqual([
+      ['y', 6],
+      ['z', 7],
+    ]);
+  });
 });
 
 describe('emitTsScopeCaptures — references', () => {

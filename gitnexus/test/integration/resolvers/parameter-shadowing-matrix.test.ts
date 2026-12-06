@@ -879,6 +879,8 @@ export function control(l: Address): void { l.save(); }
 export function innerBlock(l: Address): void { { const l = new User(); l.save(); } }
 export function forOf(l: Address, users: User[]): void { l.before(); for (const l of users) { l.save(); } l.after(); }
 export function partial(l: Address, flag: boolean): void { l.before(); if (flag) { const l = new User(); l.save(); } l.after(); }
+export function destructuredVar({ l }: { l: Address }): void { var l = new User(); l.save(); }
+export function destructuredWrite({ l }: { l: Address }, flag: boolean): void { l = new User(); l.save(); if (flag) { l = new User(); l.after(); } }
 `;
 const tsM = (name: string) => `Method:${TS_FILE}:${name}#0`;
 
@@ -1999,6 +2001,23 @@ const CASES: readonly LanguageCase[] = [
           tsM('User.save'),
         ],
         status: 'resolves',
+      },
+      // A `var` or a write assigns the destructured parameter, which keeps the
+      // type its pattern declares (tsc: Address.save / Address.after). Neither
+      // may type it with the assigned User.
+      {
+        name: 'destructured-param-var-keeps-declared-type',
+        callerId: `Function:${TS_FILE}:destructuredVar`,
+        targets: [`Class:${TS_FILE}:User`],
+        status: 'known-gap',
+        reason: 'destructured parameter types are not read; should reach Address.save',
+      },
+      {
+        name: 'destructured-param-write-keeps-declared-type',
+        callerId: `Function:${TS_FILE}:destructuredWrite`,
+        targets: [`Class:${TS_FILE}:User`],
+        status: 'known-gap',
+        reason: 'destructured parameter types are not read; should reach Address.save/after',
       },
     ],
   },

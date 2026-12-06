@@ -345,8 +345,33 @@ function markParameterRedeclarations(out: CaptureMatch[], sites: ReadonlySet<str
     const name = match['@type-binding.name'];
     if (name === undefined || match['@type-binding.write'] !== undefined) continue;
     if (!sites.has(sourceRangeKey(name.range))) continue;
-    out[i] = { ...match, '@type-binding.write': { ...name, name: '@type-binding.write', text: '' } };
+    out[i] = {
+      ...match,
+      '@type-binding.write': { ...name, name: '@type-binding.write', text: '' },
+    };
   }
+}
+
+/**
+ * Drop the type facts of every write to a parameter whose declared type is not
+ * read (`function f({ value }: { value: Base }) { value = new Sub(); }`): the
+ * variable keeps the type its pattern declares, so the assigned value must not
+ * type it, and there is no parameter fact for a write to defer to (#4483).
+ * `sites` are the written names' ranges (`synthesizeTsLocalImports`).
+ */
+function dropOpaqueParameterWrites(out: CaptureMatch[], sites: ReadonlySet<string>): void {
+  if (sites.size === 0) return;
+  let kept = 0;
+  for (const match of out) {
+    const name = match['@type-binding.name'];
+    const typeFactOnly =
+      name !== undefined &&
+      Object.keys(match).every(
+        (tag) => tag.startsWith('@type-binding.') || tag.startsWith('@type.'),
+      );
+    if (!typeFactOnly || !sites.has(sourceRangeKey(name.range))) out[kept++] = match;
+  }
+  out.length = kept;
 }
 
 /** The class-field declaration node a field `@type-binding.*` match anchors on
@@ -1355,6 +1380,7 @@ export function emitTsScopeCaptures(
 
   recordConditionalEsmExports(filePath, exportEvidence?.conditionalEsmExports, out);
   const declaredCastSites = synthesizeWrappedConstructorBindings(tree.rootNode, out);
+  dropOpaqueParameterWrites(out, localImports.opaqueParameterWrites);
   markParameterRedeclarations(out, localImports.parameterRedeclarations);
   return preferDeclaredTypesInConstructorCasts(out, declaredCastSites);
 }
