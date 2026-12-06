@@ -78,20 +78,31 @@ export function canonicalizeBindings(
     }
   };
   // Two spellings of one name (`l`, `` `l` ``) can each carry takeovers: keep
-  // both lists, still ordered by `from` (#4483).
+  // both lists, still ordered by `from` (#4483). The extractor gives every
+  // spelling of one variable the same spans; keep each span once.
   const canonicalTakeovers = (
     takeoversByName: NonNullable<Scope['typeBindingTakeovers']>,
   ): Map<string, TypeBindingTakeover[]> => {
     const out = new Map<string, TypeBindingTakeover[]>();
+    const seen = new Map<string, Set<string>>();
     for (const [name, takeovers] of takeoversByName) {
       const key = canonicalName(name);
       const list = out.get(key) ?? [];
-      for (const takeover of takeovers)
+      let spans = seen.get(key);
+      if (spans === undefined) seen.set(key, (spans = new Set()));
+      for (const takeover of takeovers) {
+        const { from, until, declaration: d } = takeover;
+        const span =
+          `${from.startLine}:${from.startCol}-${until?.startLine}:${until?.startCol}` +
+          `@${d.startLine}:${d.startCol}-${d.endLine}:${d.endCol}`;
+        if (spans.has(span)) continue;
+        spans.add(span);
         list.push(
           takeover.type === undefined
             ? takeover
             : { ...takeover, type: canonicalType(takeover.type) },
         );
+      }
       out.set(key, list);
     }
     for (const list of out.values())

@@ -144,6 +144,8 @@ export type ScopeExtractorHooks = Pick<
   | 'interpretTypeBinding'
   | 'classifyCallForm'
   | 'elementTypeOf'
+  // Only `rename.canonicalName`: one name's spellings share its type facts.
+  | 'rename'
 >;
 
 // ─── Public entry point ─────────────────────────────────────────────────────
@@ -1231,8 +1233,11 @@ function pass4CollectTypeBindings(
   const draftById = new Map<ScopeId, ScopeDraft>();
   for (const d of drafts) draftById.set(d.id, d);
   // Every fact written for a name in a scope, in match order, kept only to
-  // split off the declarations that own the name over a span (#4483).
+  // split off the declarations that own the name over a span (#4483). Keyed
+  // by the provider's canonical spelling: two spellings of one name (`x`,
+  // `` `x` ``) are one variable, so their facts are split together.
   const written = new Map<ScopeDraft, Map<string, WrittenTypeBinding[]>>();
+  const canonicalName = provider.rename?.canonicalName;
 
   for (const match of matches) {
     const anchor = anchorCaptureFor(match, '@type-binding.');
@@ -1351,27 +1356,33 @@ function pass4CollectTypeBindings(
     const write = match['@type-binding.write'] !== undefined;
     const entry: WrittenTypeBinding = {
       typeRef,
+      spelling: parsed.boundName,
       ...(extent === undefined ? {} : { extent }),
       ...(resume === undefined ? {} : { resume }),
       ...(untyped ? { untyped: true as const } : {}),
       ...(write ? { write: true as const } : {}),
     };
-    const list = byName.get(parsed.boundName);
-    if (list === undefined) byName.set(parsed.boundName, [entry]);
+    const key = canonicalName === undefined ? parsed.boundName : canonicalName(parsed.boundName);
+    const list = byName.get(key);
+    if (list === undefined) byName.set(key, [entry]);
     else list.push(entry);
   }
 
   for (const [host, byName] of written) {
-    for (const [name, entries] of byName) {
+    for (const entries of byName.values()) {
       if (entries.length < 2 && !isPositional(entries[0]!)) continue;
       const split = splitTypeBindingTakeovers(entries);
       if (split === undefined) continue;
-      // Only block-confined facts: the name has no scope-wide fact at all.
-      if (split.primary === undefined) host.typeBindings.delete(name);
-      else host.typeBindings.set(name, split.primary);
-      // None when the parameter's only later facts are writes.
-      if (split.takeovers.length > 0)
-        (host.typeBindingTakeovers ??= new Map()).set(name, split.takeovers);
+      // Every spelling written gets the same answer, keyed as written; a
+      // provider that canonicalizes its scopes later merges them into one.
+      for (const name of new Set(entries.map((entry) => entry.spelling))) {
+        // Only block-confined facts: the name has no scope-wide fact at all.
+        if (split.primary === undefined) host.typeBindings.delete(name);
+        else host.typeBindings.set(name, split.primary);
+        // None when the parameter's only later facts are writes.
+        if (split.takeovers.length > 0)
+          (host.typeBindingTakeovers ??= new Map()).set(name, [...split.takeovers]);
+      }
     }
   }
 
@@ -1412,6 +1423,8 @@ function pass4CollectTypeBindings(
 /** One type fact pass 4 wrote for a name, with the block it is confined to. */
 interface WrittenTypeBinding {
   readonly typeRef: TypeRef;
+  /** The bound name as written, which keys the scope's maps. */
+  readonly spelling: string;
   /** `@type-binding.extent`: the block that confines the declaration. */
   readonly extent?: Range;
   /** `@type-binding.resume`: the declaration owns the name again from the end

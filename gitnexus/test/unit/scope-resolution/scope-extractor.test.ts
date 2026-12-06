@@ -870,6 +870,33 @@ describe('Pass 4: parameter takeovers', () => {
     expect(fn.typeBindings.get('l')?.rawName).toBe('Address');
     expect('typeBindingTakeovers' in fn).toBe(false);
   });
+
+  it('splits the facts of every spelling of one name together', () => {
+    // `func f(_ l: Address) { let `l` = User() }`: one name, two spellings.
+    const canonicalName = (name: string) => name.replace(/^`(.*)`$/, '$1');
+    const fn = extract(
+      [
+        scopeMatch('module', 1, 0, 100, 0),
+        scopeMatch('function', 5, 0, 20, 0),
+        binding('parameter', 'l:Address:parameter-annotation', PARAM),
+        binding('constructor', '`l`:User:constructor-inferred', LOCAL),
+      ],
+      'a.swift',
+      mockProvider({
+        interpretTypeBinding,
+        // The extractor reads only `canonicalName` from the rename provider.
+        rename: { canonicalName } as unknown as ScopeExtractorHooks['rename'],
+      }),
+    ).scopes.find((s) => s.kind === 'Function')!;
+    // Each spelling keeps the parameter before the local and the local after it.
+    for (const spelling of ['l', '`l`']) {
+      expect(fn.typeBindings.get(spelling)?.rawName).toBe('Address');
+      expect(fn.typeBindingTakeovers?.get(spelling)).toEqual([
+        expect.objectContaining({ from: { startLine: 7, startCol: 20 } }),
+      ]);
+      expect(fn.typeBindingTakeovers?.get(spelling)?.[0]?.type?.rawName).toBe('User');
+    }
+  });
 });
 
 // ─── §Pass 5: reference sites ─────────────────────────────────────────────
