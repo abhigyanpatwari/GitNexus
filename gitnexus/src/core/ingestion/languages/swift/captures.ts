@@ -980,9 +980,9 @@ const SWIFT_TYPE_DECLARATIONS = new Set(['class_declaration', 'protocol_declarat
 
 /**
  * Does a declaration owned by `owner` hide `name` at its child `child`? A
- * closure parameter or capture; an earlier `let` / `var` / `guard let` in the
- * same block; or the binding of the `for`, `if let` (then-branch only),
- * `while let`, `case let` or `catch` whose body `child` is.
+ * closure parameter or a capture of another value; an earlier `let` / `var` /
+ * `guard let` in the same block; or the binding of the `for`, `if let`
+ * (then-branch only), `while let`, `case let` or `catch` whose body `child` is.
  */
 function shadowsAt(owner: SyntaxNode, child: SyntaxNode, name: string): boolean {
   if (owner.type === 'lambda_literal') return closureDeclares(owner, name);
@@ -1089,10 +1089,20 @@ function capturedSource(
   return { node: source, from };
 }
 
-/** Does a declaration of `name` hide it at `node`, on the way up to and including `ancestor`? */
+/**
+ * Does a declaration of `name` hide it at `node`, on the way up to and
+ * including `ancestor`? A capture list never does: its values are evaluated
+ * outside its closure (`[xs = xs]` reads the outer `xs`), and the followed
+ * name is looked up where `node` reads it, which a capture list does not
+ * declare. Closure parameters and earlier body locals still hide it.
+ */
 function hiddenBetween(node: SyntaxNode, ancestor: SyntaxNode, name: string): boolean {
   for (let child = node, owner = node.parent; owner !== null; child = owner, owner = owner.parent) {
-    if (shadowsAt(owner, child, name)) return true;
+    const hides =
+      owner.type === 'lambda_literal'
+        ? closureParameterDeclares(owner, name)
+        : shadowsAt(owner, child, name);
+    if (hides) return true;
     if (owner.id === ancestor.id) return false;
   }
   return false;
@@ -1111,11 +1121,24 @@ function captureRebinding(lambda: SyntaxNode, name: string): SyntaxNode | undefi
 }
 
 /**
- * Does closure `lambda` bind `name` itself: as a parameter (`{ (xs: Repo) in }`,
- * `{ xs in }`) or in its capture list (`{ [xs = other] in }`)?
+ * Does closure `lambda` bind `name` to a new value: as a parameter
+ * (`{ (xs: Repo) in }`, `{ xs in }`) or in its capture list
+ * (`{ [xs = other] in }`)? A capture of the name itself (`[xs = xs]`) keeps
+ * the outer value, so it does not.
  */
 function closureDeclares(lambda: SyntaxNode, name: string): boolean {
-  if (captureRebinding(lambda, name) !== undefined) return true;
+  const item = captureRebinding(lambda, name);
+  if (item !== undefined) {
+    const value = item.namedChildren[item.namedChildCount - 1];
+    const selfCapture =
+      value?.type === 'simple_identifier' && item.namedChildCount > 1 && value.text === name;
+    if (!selfCapture) return true;
+  }
+  return closureParameterDeclares(lambda, name);
+}
+
+/** Is `name` a parameter of closure `lambda` (`{ (xs: Repo) in }`, `{ xs in }`)? */
+function closureParameterDeclares(lambda: SyntaxNode, name: string): boolean {
   const signature = lambda.namedChildren.find((child) => child.type === 'lambda_function_type');
   if (signature === undefined) return false;
   return signature

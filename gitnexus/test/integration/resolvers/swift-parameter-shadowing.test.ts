@@ -130,6 +130,22 @@ func guardElse(_ l: Address) { guard let l = findUserFor(0) else { l.other(); re
 func closureParam(_ xs: [User]) { let g = { (xs: Repo) in for u in xs { u.inside() } }; g(Repo()) }
 func captureRebind(_ xs: [User], _ admins: [Admin]) { let g = { [xs = admins] in for u in xs { u.inside() } }; g() }
 func closureOuter(_ xs: [User]) { let g = { for u in xs { u.save() } }; g() }
+func selfCapture(_ xs: [User]) { let g = { [xs = xs] in for u in xs { u.save() } }; g() }
+func shorthandCapture(_ xs: [User]) { let g = { [xs] in for u in xs { u.save() } }; g() }
+func nestedSelfCapture(_ xs: [User]) {
+  let g = { [xs = xs] in let h = { [xs = xs] in for u in xs { u.save() } }; h() }
+  g()
+}
+func swapCapture(_ xs: [User], _ admins: [Admin]) {
+  let g = { [xs = admins, admins = xs] in for u in xs { u.inside() }; _ = admins }
+  g()
+}
+func recaptureInner(_ xs: [User], _ admins: [Admin]) {
+  let g = { [ys = xs] in let h = { [xs = admins] in for u in ys { u.save() }; _ = xs }; h() }
+  g()
+}
+func selfCaptureIfLet(_ m: User?) { let g = { [m = m] in if let u = m { u.save() } }; g() }
+func captureOtherIfLet(_ m: Address?, _ other: User?) { let g = { [m = other] in if let u = m { u.save() } }; g() }
 func ifChainLocal() { if let user = findNested(0), let alias = user { alias.inside() } }
 func guardChainLocal() { guard let user = findNested(0), let alias = user else { return }; alias.after() }
 func sameNameOptional(_ user: User?) { if let user = user { user.inside() } }
@@ -506,6 +522,47 @@ const ROWS: readonly Row[] = [
     name: 'a closure that does not rebind the name still reads the outer parameter',
     caller: 'closureOuter',
     targets: ['User.save'],
+  },
+  {
+    // A capture's value is read outside its closure: `[xs = xs]` is the parameter.
+    name: 'a closure capture of the name itself iterates the outer value',
+    caller: 'selfCapture',
+    targets: ['User.save'],
+  },
+  {
+    name: 'a shorthand closure capture iterates the outer value',
+    caller: 'shorthandCapture',
+    targets: ['User.save'],
+  },
+  {
+    name: 'nested closures that each capture the name itself iterate the outer value',
+    caller: 'nestedSelfCapture',
+    targets: ['User.save'],
+  },
+  {
+    // `admins = xs` does not hide the outer `admins` that `xs = admins` reads.
+    name: 'a capture value is not hidden by a sibling capture of its name',
+    caller: 'swapCapture',
+    targets: ['Admin.inside'],
+  },
+  {
+    // The inner `[xs = admins]` does not change what the outer `ys = xs` captured.
+    name: 'a capture followed past an inner closure that recaptures its value',
+    caller: 'recaptureInner',
+    targets: ['User.save'],
+  },
+  {
+    name: 'an if-let alias in a closure that captures the name itself reads the parameter',
+    caller: 'selfCaptureIfLet',
+    targets: ['User.save'],
+  },
+  {
+    // `m` is `other` inside the closure, so the alias must not read the
+    // `Address?` parameter; it declines. Wants User.save.
+    name: 'an if-let alias of a name a capture rebinds does not read the parameter',
+    caller: 'captureOtherIfLet',
+    targets: [],
+    gap: 'an if-let alias does not follow a capture rebinding',
   },
   {
     // `list` is the array, not an element: `list.save()` is the `Array`
