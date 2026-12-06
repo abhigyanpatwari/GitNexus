@@ -1,7 +1,8 @@
 /**
  * Regression matrix for #4488: an untyped method override must not fall through
  * to a base method's return type (including `Self` / receiver-relative types)
- * unless the override can be shown to return `self`/`this` or delegate to `super`.
+ * unless the override can be shown to return `self`/`this`, construct the
+ * enclosing class, or delegate to `super`.
  */
 import { describe, it, expect, afterEach } from 'vitest';
 import fs from 'node:fs';
@@ -36,8 +37,38 @@ function targetStartLine(result: PipelineResult, edge: RelEdge | undefined): num
   return result.graph.getNode(edge.rel.targetId)?.properties.startLine ?? -1;
 }
 
+function classMethodLine(result: PipelineResult, className: string, methodName: string): number {
+  for (const node of result.graph.iterNodes()) {
+    if (node.label === 'Class' && node.properties.name === className) {
+      for (const rel of result.graph.iterRelationships()) {
+        if (rel.type === 'HAS_METHOD' && rel.sourceId === node.id) {
+          const target = result.graph.getNode(rel.targetId);
+          if (target?.properties.name === methodName) {
+            return target.properties.startLine ?? -1;
+          }
+        }
+      }
+    }
+  }
+  return -1;
+}
+
+function expectCallsClassMethod(
+  result: PipelineResult,
+  calls: RelEdge[],
+  callerName: string,
+  className: string,
+  methodName: string,
+): void {
+  const edge = calls.find((e) => e.source === callerName && e.target === methodName);
+  expect(edge, `expected ${callerName} -> ${className}.${methodName}`).toBeDefined();
+  const expectedLine = classMethodLine(result, className, methodName);
+  expect(expectedLine).toBeGreaterThanOrEqual(0);
+  expect(targetStartLine(result, edge)).toBe(expectedLine);
+}
+
 describe('untyped override return-type boundary (#4488)', () => {
-  it('Python: stops at untyped override returning Other(), preserves self and super().step()', async () => {
+  it('Python: stops at untyped/rebound/static/async overrides, preserves receiver alias, fresh construction, else-branch, and super().step()', async () => {
     const { result, calls } = await runCase({
       'app.py': `from typing import Self
 
@@ -66,12 +97,67 @@ class SubSelf(Q):
     def run(self):
         return "SubSelf.run"
 
+class SubAlias(Q):
+    def step(self):
+        same = self
+        return same
+
+    def run(self):
+        return "SubAlias.run"
+
+class SubFresh(Q):
+    def step(self):
+        return SubFresh()
+
+    def run(self):
+        return "SubFresh.run"
+
+class SubCustomParam(Q):
+    def step(receiver):
+        return receiver
+
+    def run(self):
+        return "SubCustomParam.run"
+
+class SubBranch(Q):
+    def step(self, flag: bool):
+        if flag:
+            return self
+        else:
+            return self
+
+    def run(self):
+        return "SubBranch.run"
+
 class SubSuper(Q):
     def step(self):
         return super().step()
 
     def run(self):
         return "SubSuper.run"
+
+class SubRebind(Q):
+    def step(self):
+        self = Other()
+        return self
+
+    def run(self):
+        return "SubRebind.run"
+
+class SubStatic(Q):
+    @staticmethod
+    def step(self):
+        return self
+
+    def run(self):
+        return "SubStatic.run"
+
+class SubAsync(Q):
+    async def step(self):
+        return self
+
+    def run(self):
+        return "SubAsync.run"
 
 class BaseUntyped:
     def step(self):
@@ -97,8 +183,29 @@ def use_sub_other():
 def use_sub_self():
     return SubSelf().step().run()
 
+def use_sub_alias():
+    return SubAlias().step().run()
+
+def use_sub_fresh():
+    return SubFresh().step().run()
+
+def use_sub_custom_param():
+    return SubCustomParam().step().run()
+
+def use_sub_branch():
+    return SubBranch().step(True).run()
+
 def use_sub_super():
     return SubSuper().step().run()
+
+def use_sub_rebind():
+    return SubRebind().step().run()
+
+def use_sub_static():
+    return SubStatic().step(Other()).run()
+
+def use_sub_async():
+    return SubAsync().step().run()
 
 def use_untyped_inherit():
     return SubUntypedInherit().step().run()
@@ -108,35 +215,24 @@ def use_untyped_other():
 `,
     });
 
-    // Untyped override returning Other() must NOT fall through to Q.step -> Self -> SubOther.run
     expect(calls.some((e) => e.source === 'use_sub_other' && e.target === 'run')).toBe(false);
-
-    // Untyped override returning self resolves to SubSelf.run (lines 21-26)
-    const subSelfRun = calls.find((e) => e.source === 'use_sub_self' && e.target === 'run');
-    expect(subSelfRun).toBeDefined();
-    expect(targetStartLine(result, subSelfRun)).toBeGreaterThanOrEqual(21);
-    expect(targetStartLine(result, subSelfRun)).toBeLessThanOrEqual(26);
-
-    // Untyped override returning super().step() keeps Q.step's Self -> SubSuper.run (lines 28-34)
-    const subSuperRun = calls.find((e) => e.source === 'use_sub_super' && e.target === 'run');
-    expect(subSuperRun).toBeDefined();
-    expect(targetStartLine(result, subSuperRun)).toBeGreaterThanOrEqual(28);
-    expect(targetStartLine(result, subSuperRun)).toBeLessThanOrEqual(34);
-
-    // Unannotated base returning self: inherited keeps SubUntypedInherit.run, overridden with Other() stops
-    const untypedInheritRun = calls.find(
-      (e) => e.source === 'use_untyped_inherit' && e.target === 'run',
-    );
-    expect(untypedInheritRun).toBeDefined();
-    expect(targetStartLine(result, untypedInheritRun)).toBeGreaterThanOrEqual(42);
-    expect(targetStartLine(result, untypedInheritRun)).toBeLessThanOrEqual(45);
-
+    expectCallsClassMethod(result, calls, 'use_sub_self', 'SubSelf', 'run');
+    expectCallsClassMethod(result, calls, 'use_sub_alias', 'SubAlias', 'run');
+    expectCallsClassMethod(result, calls, 'use_sub_fresh', 'SubFresh', 'run');
+    expectCallsClassMethod(result, calls, 'use_sub_custom_param', 'SubCustomParam', 'run');
+    expectCallsClassMethod(result, calls, 'use_sub_branch', 'SubBranch', 'run');
+    expectCallsClassMethod(result, calls, 'use_sub_super', 'SubSuper', 'run');
+    expect(calls.some((e) => e.source === 'use_sub_rebind' && e.target === 'run')).toBe(false);
+    expect(calls.some((e) => e.source === 'use_sub_static' && e.target === 'run')).toBe(false);
+    expect(calls.some((e) => e.source === 'use_sub_async' && e.target === 'run')).toBe(false);
+    expectCallsClassMethod(result, calls, 'use_untyped_inherit', 'SubUntypedInherit', 'run');
     expect(calls.some((e) => e.source === 'use_untyped_other' && e.target === 'run')).toBe(false);
   });
 
-  it('TypeScript: stops at untyped override returning new Other(), preserves this and super.step()', async () => {
+  it('TypeScript: stops at untyped/async overrides, preserves this, alias, else-branch, and super.step()', async () => {
     const { result, calls } = await runCase({
       'app.ts': `class Other {
+  step(): Q { return new Q(); }
   run() { return "Other.run"; }
 }
 
@@ -155,6 +251,25 @@ class SubSelf extends Q {
   run() { return "SubSelf.run"; }
 }
 
+class SubAlias extends Q {
+  step() {
+    const same = this;
+    return same;
+  }
+  run() { return "SubAlias.run"; }
+}
+
+class SubBranch extends Q {
+  step(flag: boolean = true) {
+    if (flag) {
+      return this;
+    } else {
+      return this;
+    }
+  }
+  run() { return "SubBranch.run"; }
+}
+
 class SubSuper extends Q {
   step() { return super.step(); }
   run() { return "SubSuper.run"; }
@@ -170,6 +285,16 @@ function useSubSelf() {
   return s.step().run();
 }
 
+function useSubAlias() {
+  const s = new SubAlias();
+  return s.step().run();
+}
+
+function useSubBranch() {
+  const s = new SubBranch();
+  return s.step(true).run();
+}
+
 function useSubSuper() {
   const s = new SubSuper();
   return s.step().run();
@@ -178,26 +303,19 @@ function useSubSuper() {
     });
 
     expect(calls.some((e) => e.source === 'useSubOther' && e.target === 'run')).toBe(false);
-
-    const subSelfRun = calls.find((e) => e.source === 'useSubSelf' && e.target === 'run');
-    expect(subSelfRun).toBeDefined();
-    expect(targetStartLine(result, subSelfRun)).toBeGreaterThanOrEqual(15);
-    expect(targetStartLine(result, subSelfRun)).toBeLessThanOrEqual(18);
-
-    const subSuperRun = calls.find((e) => e.source === 'useSubSuper' && e.target === 'run');
-    expect(subSuperRun).toBeDefined();
-    expect(targetStartLine(result, subSuperRun)).toBeGreaterThanOrEqual(5);
-    expect(targetStartLine(result, subSuperRun)).toBeLessThanOrEqual(8);
+    expectCallsClassMethod(result, calls, 'useSubSelf', 'SubSelf', 'run');
+    expectCallsClassMethod(result, calls, 'useSubAlias', 'SubAlias', 'run');
+    expectCallsClassMethod(result, calls, 'useSubBranch', 'SubBranch', 'run');
+    expectCallsClassMethod(result, calls, 'useSubSuper', 'Q', 'run');
   });
 
-  it('JavaScript: stops at untyped override returning new Other(), preserves this and super.step()', async () => {
+  it('JavaScript: stops at untyped/async overrides, preserves this and super.step() -> SubSuper.run', async () => {
     const { result, calls } = await runCase({
       'app.js': `class Other {
   run() { return "Other.run"; }
 }
 
 class Q {
-  /** @returns {Q} */
   step() { return this; }
   run() { return "Q.run"; }
 }
@@ -217,6 +335,11 @@ class SubSuper extends Q {
   run() { return "SubSuper.run"; }
 }
 
+class SubAsync extends Q {
+  async step() { return this; }
+  run() { return "SubAsync.run"; }
+}
+
 function useSubOther() {
   const s = new SubOther();
   return s.step().run();
@@ -231,23 +354,21 @@ function useSubSuper() {
   const s = new SubSuper();
   return s.step().run();
 }
+
+function useSubAsync() {
+  const s = new SubAsync();
+  return s.step().run();
+}
 `,
     });
 
     expect(calls.some((e) => e.source === 'useSubOther' && e.target === 'run')).toBe(false);
-
-    const subSelfRun = calls.find((e) => e.source === 'useSubSelf' && e.target === 'run');
-    expect(subSelfRun).toBeDefined();
-    expect(targetStartLine(result, subSelfRun)).toBeGreaterThanOrEqual(16);
-    expect(targetStartLine(result, subSelfRun)).toBeLessThanOrEqual(19);
-
-    const subSuperRun = calls.find((e) => e.source === 'useSubSuper' && e.target === 'run');
-    expect(subSuperRun).toBeDefined();
-    expect(targetStartLine(result, subSuperRun)).toBeGreaterThanOrEqual(5);
-    expect(targetStartLine(result, subSuperRun)).toBeLessThanOrEqual(9);
+    expectCallsClassMethod(result, calls, 'useSubSelf', 'SubSelf', 'run');
+    expectCallsClassMethod(result, calls, 'useSubSuper', 'SubSuper', 'run');
+    expect(calls.some((e) => e.source === 'useSubAsync' && e.target === 'run')).toBe(false);
   });
 
-  it('Ruby: stops at untyped override returning Other.new, preserves self and super', async () => {
+  it('Ruby: stops at untyped override and block return, preserves self and super -> SubSuper.run', async () => {
     const { result, calls } = await runCase({
       'app.rb': `class Other
   def run
@@ -256,7 +377,6 @@ function useSubSuper() {
 end
 
 class Q
-  # @return [Q]
   def step
     self
   end
@@ -273,6 +393,17 @@ class SubOther < Q
 
   def run
     "SubOther.run"
+  end
+end
+
+class SubBlockReturn < Q
+  def step
+    [1].each { return Other.new }
+    self
+  end
+
+  def run
+    "SubBlockReturn.run"
   end
 end
 
@@ -300,6 +431,10 @@ def use_sub_other
   SubOther.new.step.run
 end
 
+def use_sub_block_return
+  SubBlockReturn.new.step.run
+end
+
 def use_sub_self
   SubSelf.new.step.run
 end
@@ -310,24 +445,19 @@ end
 `,
     });
 
-    // Ruby infers Other.new -> Other, so use_sub_other -> run resolves to Other.run (lines 1-5), NEVER SubOther.run or Q.run
+    // Ruby infers Other.new -> Other, so use_sub_other -> run resolves to Other.run, NEVER SubOther.run or Q.run
     const subOtherRun = calls.find((e) => e.source === 'use_sub_other' && e.target === 'run');
     if (subOtherRun !== undefined) {
-      expect(targetStartLine(result, subOtherRun)).toBeLessThanOrEqual(5);
+      expect(targetStartLine(result, subOtherRun)).toBe(classMethodLine(result, 'Other', 'run'));
     }
-
-    const subSelfRun = calls.find((e) => e.source === 'use_sub_self' && e.target === 'run');
-    expect(subSelfRun).toBeDefined();
-    expect(targetStartLine(result, subSelfRun)).toBeGreaterThanOrEqual(28);
-    expect(targetStartLine(result, subSelfRun)).toBeLessThanOrEqual(36);
-
-    const subSuperRun = calls.find((e) => e.source === 'use_sub_super' && e.target === 'run');
-    expect(subSuperRun).toBeDefined();
-    expect(targetStartLine(result, subSuperRun)).toBeGreaterThanOrEqual(7);
-    expect(targetStartLine(result, subSuperRun)).toBeLessThanOrEqual(16);
+    expect(calls.some((e) => e.source === 'use_sub_block_return' && e.target === 'run')).toBe(
+      false,
+    );
+    expectCallsClassMethod(result, calls, 'use_sub_self', 'SubSelf', 'run');
+    expectCallsClassMethod(result, calls, 'use_sub_super', 'SubSuper', 'run');
   });
 
-  it('PHP: stops at untyped override returning new Other(), preserves $this and parent::step()', async () => {
+  it('PHP: stops at untyped override, ignores unused closure, preserves $this and case-insensitive parent::STEP()', async () => {
     const { result, calls } = await runCase({
       'app.php': `<?php
 class Other {
@@ -335,7 +465,8 @@ class Other {
 }
 
 class Q {
-  public function step(): Q { return $this; }
+  /** @return Q */
+  public function step() { return $this; }
   public function run() { return "Q.run"; }
 }
 
@@ -349,8 +480,16 @@ class SubSelf extends Q {
   public function run() { return "SubSelf.run"; }
 }
 
+class SubClosure extends Q {
+  public function step() {
+    $fn = function () { return new Other(); };
+    return $this;
+  }
+  public function run() { return "SubClosure.run"; }
+}
+
 class SubSuper extends Q {
-  public function step() { return parent::step(); }
+  public function step() { return parent::STEP(); }
   public function run() { return "SubSuper.run"; }
 }
 
@@ -364,6 +503,11 @@ function use_sub_self() {
   return $s->step()->run();
 }
 
+function use_sub_closure() {
+  $s = new SubClosure();
+  return $s->step()->run();
+}
+
 function use_sub_super() {
   $s = new SubSuper();
   return $s->step()->run();
@@ -372,26 +516,20 @@ function use_sub_super() {
     });
 
     expect(calls.some((e) => e.source === 'use_sub_other' && e.target === 'run')).toBe(false);
-
-    const subSelfRun = calls.find((e) => e.source === 'use_sub_self' && e.target === 'run');
-    expect(subSelfRun).toBeDefined();
-    expect(targetStartLine(result, subSelfRun)).toBeGreaterThanOrEqual(16);
-    expect(targetStartLine(result, subSelfRun)).toBeLessThanOrEqual(19);
-
-    const subSuperRun = calls.find((e) => e.source === 'use_sub_super' && e.target === 'run');
-    expect(subSuperRun).toBeDefined();
-    expect(targetStartLine(result, subSuperRun)).toBeGreaterThanOrEqual(6);
-    expect(targetStartLine(result, subSuperRun)).toBeLessThanOrEqual(9);
+    expectCallsClassMethod(result, calls, 'use_sub_self', 'SubSelf', 'run');
+    expectCallsClassMethod(result, calls, 'use_sub_closure', 'SubClosure', 'run');
+    expectCallsClassMethod(result, calls, 'use_sub_super', 'Q', 'run');
   });
 
-  it('Dart: stops at untyped override returning Other(), preserves this and super.step()', async () => {
+  it('Dart: stops at untyped override and super.step().other(), preserves this, arrow and block super.step()', async () => {
     const { result, calls } = await runCase({
       'app.dart': `class Other {
   String run() => 'Other.run';
 }
 
 class Q {
-  Q step() => this;
+  step() => this;
+  Other other() => Other();
   String run() => 'Q.run';
 }
 
@@ -400,18 +538,35 @@ class SubOther extends Q {
   String run() => 'SubOther.run';
 }
 
+class SubSuperChain extends Q {
+  step() => super.step().other();
+  String run() => 'SubSuperChain.run';
+}
+
 class SubSelf extends Q {
   step() => this;
   String run() => 'SubSelf.run';
 }
 
-class SubSuper extends Q {
+class SubSuperArrow extends Q {
   step() => super.step();
-  String run() => 'SubSuper.run';
+  String run() => 'SubSuperArrow.run';
+}
+
+class SubSuperBlock extends Q {
+  step() {
+    return super.step();
+  }
+  String run() => 'SubSuperBlock.run';
 }
 
 void useSubOther() {
   final s = SubOther();
+  s.step().run();
+}
+
+void useSubSuperChain() {
+  final s = SubSuperChain();
   s.step().run();
 }
 
@@ -420,23 +575,22 @@ void useSubSelf() {
   s.step().run();
 }
 
-void useSubSuper() {
-  final s = SubSuper();
+void useSubSuperArrow() {
+  final s = SubSuperArrow();
+  s.step().run();
+}
+
+void useSubSuperBlock() {
+  final s = SubSuperBlock();
   s.step().run();
 }
 `,
     });
 
     expect(calls.some((e) => e.source === 'useSubOther' && e.target === 'run')).toBe(false);
-
-    const subSelfRun = calls.find((e) => e.source === 'useSubSelf' && e.target === 'run');
-    expect(subSelfRun).toBeDefined();
-    expect(targetStartLine(result, subSelfRun)).toBeGreaterThanOrEqual(15);
-    expect(targetStartLine(result, subSelfRun)).toBeLessThanOrEqual(18);
-
-    const subSuperRun = calls.find((e) => e.source === 'useSubSuper' && e.target === 'run');
-    expect(subSuperRun).toBeDefined();
-    expect(targetStartLine(result, subSuperRun)).toBeGreaterThanOrEqual(5);
-    expect(targetStartLine(result, subSuperRun)).toBeLessThanOrEqual(8);
+    expect(calls.some((e) => e.source === 'useSubSuperChain' && e.target === 'run')).toBe(false);
+    expectCallsClassMethod(result, calls, 'useSubSelf', 'SubSelf', 'run');
+    expectCallsClassMethod(result, calls, 'useSubSuperArrow', 'SubSuperArrow', 'run');
+    expectCallsClassMethod(result, calls, 'useSubSuperBlock', 'SubSuperBlock', 'run');
   });
 });

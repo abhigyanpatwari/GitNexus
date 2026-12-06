@@ -24,15 +24,27 @@ const RUBY_NESTED_SCOPE_TYPES = new Set([
   'method',
   'singleton_method',
   'lambda',
-  'block',
-  'do_block',
   'class',
   'module',
   'singleton_class',
 ]);
 
+function rubyEnclosingClassName(fnNode: SyntaxNode): string | null {
+  let cur: SyntaxNode | null = fnNode.parent;
+  while (cur !== null) {
+    if (cur.type === 'class') {
+      const nameNode = cur.childForFieldName('name');
+      return nameNode?.type === 'constant' ? nameNode.text : null;
+    }
+    if (cur.type === 'module' || cur.type === 'singleton_class') return null;
+    cur = cur.parent;
+  }
+  return null;
+}
+
 function classifyRubyUntypedMethodReturn(fnNode: SyntaxNode): 'self' | 'super' | undefined {
   if (fnNode.type !== 'method') return undefined;
+  const className = rubyEnclosingClassName(fnNode);
   const body = fnNode.childForFieldName('body');
   return classifyUntypedMethodReturn(body, {
     nestedScopeTypes: RUBY_NESTED_SCOPE_TYPES,
@@ -47,6 +59,12 @@ function classifyRubyUntypedMethodReturn(fnNode: SyntaxNode): 'self' | 'super' |
       return argList;
     },
     isSelfExpr: (expr) => expr.type === 'self',
+    isSelfConstructionExpr: (expr) =>
+      className !== null &&
+      expr.type === 'call' &&
+      expr.childForFieldName('receiver')?.type === 'constant' &&
+      expr.childForFieldName('receiver')?.text === className &&
+      expr.childForFieldName('method')?.text === 'new',
     isSuperCallExpr: (expr) => {
       if (expr.type === 'super') return true;
       if (expr.type === 'call') {
@@ -54,6 +72,12 @@ function classifyRubyUntypedMethodReturn(fnNode: SyntaxNode): 'self' | 'super' |
         return method?.type === 'super';
       }
       return false;
+    },
+    parseSimpleAssignment: (stmt) => {
+      if (stmt.type !== 'assignment') return null;
+      const left = stmt.childForFieldName('left');
+      if (left?.type !== 'identifier') return null;
+      return { targetName: left.text, valueNode: stmt.childForFieldName('right') };
     },
   });
 }

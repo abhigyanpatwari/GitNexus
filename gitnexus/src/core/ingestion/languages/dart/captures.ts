@@ -237,7 +237,7 @@ const DART_NESTED_SCOPE_TYPES = new Set([
 ]);
 
 function isDartSuperMethodCall(node: SyntaxNode, methodName: string | undefined): boolean {
-  if (methodName === undefined || node.namedChildCount < 3) return false;
+  if (methodName === undefined || node.namedChildCount !== 3) return false;
   const first = node.namedChild(0);
   if (first?.type !== 'super') return false;
   const second = node.namedChild(1);
@@ -246,6 +246,17 @@ function isDartSuperMethodCall(node: SyntaxNode, methodName: string | undefined)
   if (prop.text !== methodName) return false;
   const third = node.namedChild(2);
   return third !== null && third.type === 'selector';
+}
+
+function dartEnclosingClassName(declNode: SyntaxNode): string | null {
+  let cur: SyntaxNode | null = declNode.parent;
+  while (cur !== null) {
+    if (cur.type === 'class_definition') {
+      return cur.childForFieldName('name')?.text ?? null;
+    }
+    cur = cur.parent;
+  }
+  return null;
 }
 
 function classifyDartUntypedMethodReturn(
@@ -257,6 +268,7 @@ function classifyDartUntypedMethodReturn(
   const declared = dartMethodConfig.extractReturnType?.(declNode);
   if (declared !== undefined && declared !== '') return undefined;
 
+  const className = dartEnclosingClassName(declNode);
   const firstChild = bodyNode.namedChild(0);
   if (firstChild === null) return undefined;
   const isBlock = firstChild.type === 'block';
@@ -266,7 +278,19 @@ function classifyDartUntypedMethodReturn(
     isExpressionBody: !isBlock,
     unwrapReturnExpr: (ret) => ret,
     isSelfExpr: (node) => node.namedChildCount === 1 && node.namedChild(0)?.type === 'this',
+    isSelfConstructionExpr: (node) =>
+      className !== null &&
+      node.namedChildCount === 2 &&
+      node.namedChild(0)?.type === 'identifier' &&
+      node.namedChild(0)?.text === className &&
+      node.namedChild(1)?.type === 'selector',
     isSuperCallExpr: (node) => isDartSuperMethodCall(node, methodName),
+    extractExhaustiveBranchArms: (stmt) => {
+      if (stmt.type !== 'if_statement') return null;
+      const consequence = stmt.childForFieldName('consequence');
+      const alternative = stmt.childForFieldName('alternative');
+      return consequence !== null && alternative !== null ? [consequence, alternative] : null;
+    },
   });
 }
 
