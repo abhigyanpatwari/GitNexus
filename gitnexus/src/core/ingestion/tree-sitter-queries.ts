@@ -14,8 +14,19 @@
 import {
   ARRAY_METHOD_NOT_ANY_OF_PREDICATE,
   DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE,
+  JS_INITIALIZER_WRAPPERS,
+  TS_INITIALIZER_WRAPPERS,
+  lexicalHocDefinitionQuery,
+  wrappedCallableDeclarationQueries,
 } from './ts-js-hoc-utils.js';
 import { unboundCallableQuery } from './languages/typescript/unbound-callables.js';
+import { literalPropertyKeyQuery } from './languages/typescript/identifiers.js';
+
+// An anonymous default class takes its ESM export name in both grammars.
+const anonymousDefaultClassQuery = `
+(export_statement "default" @name value: (class !name) @definition.class)
+(parenthesized_expression (class !name) @definition.class)
+`;
 
 // TypeScript queries - works with tree-sitter-typescript
 export const TYPESCRIPT_QUERIES = `
@@ -23,8 +34,9 @@ ${unboundCallableQuery('definition.function')}
 (class_declaration
   name: (type_identifier) @name) @definition.class
 
-; Named class expressions own members just like declarations. Anonymous
-; expressions have no name and deliberately do not match this pattern.
+${anonymousDefaultClassQuery}
+
+; Named class expressions own members just like declarations.
 (class
   name: (type_identifier) @name) @definition.class
 
@@ -33,6 +45,12 @@ ${unboundCallableQuery('definition.function')}
 
 (interface_declaration
   name: (type_identifier) @name) @definition.interface
+
+(enum_declaration name: (identifier) @name) @definition.enum
+(enum_body (property_identifier) @name @definition.property)
+(enum_body (string) @name @name.literal @definition.property)
+(enum_assignment name: [(property_identifier) (private_property_identifier)] @name) @definition.property
+(enum_assignment name: [(string) (number) (computed_property_name ${literalPropertyKeyQuery})] @name @name.literal) @definition.property
 
 ; Type aliases (A4). TypeScript was the only language whose aliases minted no
 ; node: Rust (type_item), Kotlin (type_alias), Swift (typealias_declaration)
@@ -88,6 +106,12 @@ ${unboundCallableQuery('definition.function')}
 (method_definition
   name: (private_property_identifier) @name) @definition.method
 
+; Literal class and interface keys take their name from the provider so that
+; escaped strings and different numeric spellings resolve to the same key.
+[(method_definition name: [(string) (number) (computed_property_name ${literalPropertyKeyQuery})] @name @name.literal)
+ (method_signature name: [(string) (number) (computed_property_name ${literalPropertyKeyQuery})] @name @name.literal)
+ (abstract_method_signature name: [(string) (number) (computed_property_name ${literalPropertyKeyQuery})] @name @name.literal)] @definition.method
+
 ; Abstract method signatures in abstract classes
 (abstract_method_signature
   name: (property_identifier) @name) @definition.method
@@ -99,12 +123,12 @@ ${unboundCallableQuery('definition.function')}
 (lexical_declaration
   (variable_declarator
     name: (identifier) @name
-    value: (arrow_function))) @definition.function
+    value: (arrow_function) @callable)) @definition.function
 
 (lexical_declaration
   (variable_declarator
     name: (identifier) @name
-    value: (function_expression))) @definition.function
+    value: (function_expression) @callable)) @definition.function
 
 ; Generator EXPRESSIONS bound to a name (\`const g = function* () {}\`). Without
 ; these, the binding emitted a \`Const\` node rather than a \`Function\` one, so
@@ -116,25 +140,25 @@ ${unboundCallableQuery('definition.function')}
 (lexical_declaration
   (variable_declarator
     name: (identifier) @name
-    value: (generator_function))) @definition.function
+    value: (generator_function) @callable)) @definition.function
 
 (export_statement
   declaration: (lexical_declaration
     (variable_declarator
       name: (identifier) @name
-      value: (arrow_function)))) @definition.function
+      value: (arrow_function) @callable))) @definition.function
 
 (export_statement
   declaration: (lexical_declaration
     (variable_declarator
       name: (identifier) @name
-      value: (function_expression)))) @definition.function
+      value: (function_expression) @callable))) @definition.function
 
 (export_statement
   declaration: (lexical_declaration
     (variable_declarator
       name: (identifier) @name
-      value: (generator_function)))) @definition.function
+      value: (generator_function) @callable))) @definition.function
 
 ; \`var\` closure bindings (#2693). The lexical rules above cover const/let;
 ; \`var\` is a different grammar node, so \`var f = (x) => x\` kept a Variable
@@ -391,41 +415,7 @@ ${unboundCallableQuery('definition.function')}
 ; being classified as a Function when it's actually a Const holding an array.
 ; Direct identifier calls and member expressions on non-array-methods (like
 ; React.memo) are still matched.
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (call_expression
-      function: (identifier)
-      arguments: (arguments
-        (arrow_function))))) @definition.function
-
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (call_expression
-      function: (identifier)
-      arguments: (arguments
-        (function_expression))))) @definition.function
-
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (call_expression
-      function: (member_expression
-        property: (property_identifier) @callee)
-      arguments: (arguments
-        (arrow_function))))
-  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
-
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (call_expression
-      function: (member_expression
-        property: (property_identifier) @callee)
-      arguments: (arguments
-        (function_expression))))
-  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
+${lexicalHocDefinitionQuery}
 
 (export_statement
   declaration: (lexical_declaration
@@ -505,6 +495,12 @@ ${unboundCallableQuery('definition.function')}
       arguments: (arguments
         (function_expression))))
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
+
+; Wrapped callable initializers (#323): \`const F = (fn)\`, \`fn as T\`,
+; \`fn satisfies T\`, \`((p) => ...) as FC\`, \`forwardRef((p, r) => ...) as FC\`.
+; The shapes of the plain and HOC-wrapped rules above under one wrapper
+; chain (\`TS_INITIALIZER_WRAPPERS\`), with the same anchors.
+${wrappedCallableDeclarationQueries(TS_INITIALIZER_WRAPPERS, { name: '@name', fn: '', definition: ' @definition.function', exportVariants: true })}
 
 ; HOC-wrapped default exports: \`export default defineEventHandler(async (e) => { ... })\`.
 ; The worker rewrites the wrapper-derived @name to a file-derived symbol name
@@ -689,6 +685,14 @@ ${unboundCallableQuery('definition.function')}
   name: (property_identifier) @name
   value: (function_expression)) @definition.method
 
+(public_field_definition
+  name: (private_property_identifier) @name
+  value: (arrow_function)) @definition.method
+
+(public_field_definition
+  name: (private_property_identifier) @name
+  value: (function_expression)) @definition.method
+
 ; CJS property-assignment exports (#2723) — see JAVASCRIPT_QUERIES for the
 ; rationale and for why the receiver is pinned to \`exports\`/\`module.exports\`.
 ; Mirrored here because \`.ts\` files in a CommonJS package use the same form.
@@ -797,6 +801,7 @@ ${unboundCallableQuery('definition.function')}
 // JavaScript queries - works with tree-sitter-javascript
 export const JAVASCRIPT_QUERIES = `
 ${unboundCallableQuery('definition.function')}
+${anonymousDefaultClassQuery}
 (class_declaration
   name: (identifier) @name) @definition.class
 
@@ -812,6 +817,9 @@ ${unboundCallableQuery('definition.function')}
 (method_definition
   name: (property_identifier) @name) @definition.method
 
+(method_definition
+  name: [(string) (number) (computed_property_name ${literalPropertyKeyQuery})] @name @name.literal) @definition.method
+
 ; ES2022 #private methods
 (method_definition
   name: (private_property_identifier) @name) @definition.method
@@ -819,12 +827,12 @@ ${unboundCallableQuery('definition.function')}
 (lexical_declaration
   (variable_declarator
     name: (identifier) @name
-    value: (arrow_function))) @definition.function
+    value: (arrow_function) @callable)) @definition.function
 
 (lexical_declaration
   (variable_declarator
     name: (identifier) @name
-    value: (function_expression))) @definition.function
+    value: (function_expression) @callable)) @definition.function
 
 ; Generator EXPRESSIONS bound to a name (\`const g = function* () {}\`). Without
 ; these, the binding emitted a \`Const\` node rather than a \`Function\` one, so
@@ -1156,41 +1164,7 @@ ${unboundCallableQuery('definition.function')}
 ; are mirrored so JS code that uses \`var\` (or transpiler output) gets the
 ; same attribution as the registry-primary path.
 ; Excludes common array methods (map, filter, reduce, etc.) to avoid false positives.
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (call_expression
-      function: (identifier)
-      arguments: (arguments
-        (arrow_function))))) @definition.function
-
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (call_expression
-      function: (identifier)
-      arguments: (arguments
-        (function_expression))))) @definition.function
-
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (call_expression
-      function: (member_expression
-        property: (property_identifier) @callee)
-      arguments: (arguments
-        (arrow_function))))
-  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
-
-(lexical_declaration
-  (variable_declarator
-    name: (identifier) @name
-    value: (call_expression
-      function: (member_expression
-        property: (property_identifier) @callee)
-      arguments: (arguments
-        (function_expression))))
-  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
+${lexicalHocDefinitionQuery}
 
 (export_statement
   declaration: (lexical_declaration
@@ -1270,6 +1244,12 @@ ${unboundCallableQuery('definition.function')}
         (function_expression))))
   ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function
 
+; Parenthesized callable initializers (#323): \`const F = (fn)\` and
+; \`const F = (forwardRef((p, r) => ...))\`. The shapes of the plain and
+; HOC-wrapped rules above under parentheses (\`JS_INITIALIZER_WRAPPERS\`),
+; with the same anchors.
+${wrappedCallableDeclarationQueries(JS_INITIALIZER_WRAPPERS, { name: '@name', fn: '', definition: ' @definition.function', exportVariants: true })}
+
 ; HOC-wrapped default exports (JS parity with TS patterns above).
  (export_statement
   value: (call_expression
@@ -1334,6 +1314,10 @@ ${unboundCallableQuery('definition.function')}
 ; Class fields — field_definition captures JS class fields (class User { address = ... })
 (field_definition
   property: (property_identifier) @name) @definition.property
+
+; Private class fields: #address = ...
+(field_definition
+  property: (private_property_identifier) @name) @definition.property
 
 ; Object-literal keys of a NAMED object (A1/A5). Idiomatic JS models config as
 ; an object literal, not a class, so without these the fields of an options bag
@@ -1421,6 +1405,14 @@ ${unboundCallableQuery('definition.function')}
 
 (field_definition
   property: (property_identifier) @name
+  value: (function_expression)) @definition.method
+
+(field_definition
+  property: (private_property_identifier) @name
+  value: (arrow_function)) @definition.method
+
+(field_definition
+  property: (private_property_identifier) @name
   value: (function_expression)) @definition.method
 
 ; Write access: obj.field = value
@@ -1837,6 +1829,13 @@ export const CPP_QUERIES = `
 
 ; Destructors (destructor_name is distinct from identifier in tree-sitter-cpp)
 (function_definition declarator: (function_declarator declarator: (qualified_identifier name: (destructor_name) @name))) @definition.method
+
+; Nested qualifiers (void N::Box::save() {}, Outer::Inner::~Inner()): the
+; provider's detached-owner hook derives the owner; the capture names the leaf.
+(function_definition declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: [(identifier) (operator_name) (destructor_name)] @name)))) @definition.method
+(function_definition declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: (qualified_identifier name: [(identifier) (operator_name) (destructor_name)] @name))))) @definition.method
+(function_definition declarator: (pointer_declarator declarator: (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: [(identifier) (operator_name)] @name))))) @definition.method
+(function_definition declarator: (reference_declarator (function_declarator declarator: (qualified_identifier name: (qualified_identifier name: [(identifier) (operator_name)] @name))))) @definition.method
 
 ; Function declarations / prototypes (common in headers)
 (declaration declarator: (function_declarator declarator: (identifier) @name)) @definition.function

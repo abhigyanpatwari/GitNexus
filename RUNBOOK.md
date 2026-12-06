@@ -260,7 +260,8 @@ Orchestrator: `.github/workflows/ci.yml`.
 ## Query memory limit
 
 **Symptom:** a CLI, MCP, or HTTP server process exits with code **70** and
-`GitNexus stopped: process memory reached …` on stderr.
+`GitNexus stopped: process memory (RSS) reached …` or, on macOS,
+`GitNexus stopped: physical footprint reached …` on stderr.
 
 The pooled-read guard detected memory above its process-wide budget. Native
 query allocations are outside both V8's heap limit and LadybugDB's buffer pool.
@@ -269,12 +270,43 @@ release memory. Every request in that process is interrupted; restart the
 CLI/server or reconnect the MCP client. A read-only query does not require a
 reindex after this exit.
 
+The message lists each running query's starting RSS and elapsed time. On an RSS
+breach, it also reports the net change in process RSS since each query started.
+If every query started above half the final RSS, the headline gives the lowest
+starting value, rounded down. Check earlier work such as source parsing as well
+as the running queries. Memory can be freed and allocated again between samples.
+On macOS, a physical-footprint breach reports starting RSS and elapsed time only,
+because RSS and footprint measure different things.
+
 To diagnose a repeat, set `GITNEXUS_QUERY_TRACE=1` in the query/server environment
 and retain stderr. It includes query text but not bound parameters. Review the
 output before sharing it with [issue #3696](https://github.com/abhigyanpatwari/GitNexus/issues/3696).
-Set `GITNEXUS_QUERY_MAX_RSS_MB=<MiB>` to change the limit; `0` disables it. The
-default is max(8 GiB, 25% of available RAM), capped at 75% of available RAM,
-including a reported container/runtime constraint.
+Set `GITNEXUS_QUERY_MAX_RSS_MB=<MiB>` to change the limit. A value of `0`
+disables RSS monitoring. The default budget is max(8 GiB, 25% of available
+RAM), capped at 75% of available RAM, including a reported container/runtime
+constraint.
+
+The default buffer pool of each read-only database is sized from that budget.
+With RSS monitoring disabled, the pool still uses the default budget for
+sizing. A 1 GiB container gets a 384 MiB pool by default. If a large index
+cannot open with the default pool, set `GITNEXUS_LBUG_BUFFER_POOL_SIZE` to a
+larger value within the container's memory limit. Each database has its own
+pool and holds fixed native memory outside it. A small container should serve
+one repository per process. For MCP, including `gitnexus serve`'s `/api/mcp`, set
+[`GITNEXUS_MCP_ALLOWED_REPOS`](docs/mcp-reference.md) to one repository; this
+also disables the group tools. Direct REST graph reads use the same default
+pool without this guard. REST semantic and hybrid searches using the pooled
+vector reader are guarded.
+
+The pool bounds cached database pages. Native query allocations can also use
+memory outside the pool. A read through MCP, the CLI or serve's REST routes
+(not group bridge reads) that fails with "buffer pool is full" names the remedy:
+retry after concurrent reads finish, or raise
+`GITNEXUS_LBUG_BUFFER_POOL_SIZE` and keep it and `GITNEXUS_QUERY_MAX_RSS_MB`
+below the container memory limit.
+Vector search uses a fixed pool reservation that this setting does not change.
+An exhausted writer pool during WAL recovery is identified separately as a
+writable recovery failure.
 
 RSS is checked at query start/end and every 200 ms while reads run. On macOS,
 queries lasting at least one second also sample physical footprint at most
@@ -306,17 +338,28 @@ embedding model, bounded input queue, and headroom. For example:
 npx gitnexus analyze --embeddings --resource-budget 8192 --memory-budget 1024 --workers 2
 ```
 
-Node propagates the main V8 heap flag to parser workers, so each worker reserves
-at least the `--memory-budget` allocation. Explicit settings that do not fit
+Each parser worker reserves its old-space cap plus 128 MiB for the young
+generation and native allocations. Raising `--memory-budget`
+leaves less room for worker heaps or additional workers. Explicit settings that do not fit
 the family budget fail before work starts. Without a family override,
 GitNexus fixes the family ceiling at 75% of effective process/container RAM,
 divided among concurrent auto-sync analyses. Automatic heap, worker and native
 pool allocations must fit that ceiling; it never grows to accommodate them.
 Explicit heap, worker or pool requests that cannot fit are rejected before work.
 Small hosts may need an HTTP embedding provider or more RAM for the local model.
-The budget controls
-admission and queue sizes; it is not an operating-system RSS limit. Watch mode
-accepts the same family budget and drains active work before shutdown.
+Community-detection workers and user preload isolates sit outside these reservations.
+An admission error reports the minimum for the allocations at the rejected budget.
+A larger total can also increase headroom and pool sizes, so it may take more
+than that minimum. Watch mode accepts the same family budget and drains active
+work before shutdown.
+
+When setting the heap manually with `GITNEXUS_MEMORY=off`, parser workers keep
+their caps under `--max-old-space-size`, `--max-semi-space-size`,
+`--max-heap-size` and `--max-old-space-size-percentage`, in every spelling Node
+and V8 accept, and other workers keep the main heap those flags give. If V8's
+flags are frozen (`--freeze-flags-after-init`) or the flags analyze reads do not
+match the heap V8 reports, parser workers keep the main heap and admission
+charges each one for it.
 
 `Unable to allocate memory` / `The buffer pool is full` during graph writes
 refers to LadybugDB's native buffer pool. Increasing `NODE_OPTIONS`,

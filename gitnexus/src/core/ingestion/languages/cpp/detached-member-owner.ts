@@ -1,0 +1,258 @@
+import type { SyntaxNode } from '../../utils/ast-helpers.js';
+import {
+  cppAnonymousNamespaceSegment,
+  isCppAnonymousNamespace,
+} from '../../class-extractors/configs/c-cpp.js';
+import { stripTemplateArguments } from '../../utils/template-arguments.js';
+import { normalizeQualifiedName } from '../../utils/qualified-name.js';
+
+const CPP_OUT_OF_LINE_SCOPE_TYPES = new Set([
+  'namespace_definition',
+  'class_specifier',
+  'struct_specifier',
+  'union_specifier',
+]);
+
+const CPP_TYPE_SPECIFIERS = new Set(['class_specifier', 'struct_specifier', 'union_specifier']);
+
+/** Declarators a definition's own declarator may be, found by type when it has no field. */
+const CPP_TOP_DECLARATOR_TYPES = new Set([
+  'function_declarator',
+  'pointer_declarator',
+  'reference_declarator',
+]);
+/** Return-type wrappers between a definition and its `function_declarator`. */
+const CPP_WRAPPER_DECLARATOR_TYPES = new Set([
+  'pointer_declarator',
+  'reference_declarator',
+  'parenthesized_declarator',
+]);
+const CPP_NESTED_DECLARATOR_TYPES = new Set([
+  'function_declarator',
+  ...CPP_WRAPPER_DECLARATOR_TYPES,
+]);
+const CPP_QUALIFIED_NAME_TYPES = new Set([
+  'qualified_identifier',
+  'identifier',
+  'operator_name',
+  'destructor_name',
+]);
+
+/** Per tree, per parent node id: type name → segment of the unnamed block defining it. */
+const anonTypeOwnerByTree = new WeakMap<object, Map<number, Map<string, string>>>();
+
+/** First direct child whose type is in `types`. */
+function firstChildOfType(node: SyntaxNode, types: ReadonlySet<string>): SyntaxNode | null {
+  for (let i = 0; i < node.childCount; i++) {
+    const c = node.child(i);
+    if (c && types.has(c.type)) return c;
+  }
+  return null;
+}
+
+/** The type a declaration in an unnamed namespace body defines (template arguments stripped). */
+function definedTypeName(declaration: SyntaxNode): string | undefined {
+  const spec =
+    declaration.type === 'template_declaration'
+      ? declaration.namedChildren.find((c) => CPP_TYPE_SPECIFIERS.has(c.type))
+      : declaration;
+  // A forward declaration (`struct Item;`) has no body and owns nothing.
+  if (!spec || !CPP_TYPE_SPECIFIERS.has(spec.type) || !spec.childForFieldName?.('body')) {
+    return undefined;
+  }
+  const name = spec.childForFieldName?.('name');
+  return name ? stripTemplateArguments(name.text) : undefined;
+}
+
+/** Type name → segment of the first unnamed block under `parent` that defines it. */
+function anonymousTypeOwners(parent: SyntaxNode): Map<string, string> {
+  const owners = new Map<string, string>();
+  for (const sibling of parent.namedChildren) {
+    if (!isCppAnonymousNamespace(sibling)) continue;
+    for (const declaration of sibling.childForFieldName?.('body')?.namedChildren ?? []) {
+      const key = definedTypeName(declaration);
+      if (key && !owners.has(key)) owners.set(key, cppAnonymousNamespaceSegment(sibling));
+    }
+  }
+  return owners;
+}
+
+/**
+ * Every unnamed namespace block under one parent is the SAME C++ namespace, so
+ * `void Item::go() {}` may sit in a different block than `struct Item`. Answer
+ * the segment of the sibling block that defines `typeName`, or the definition's
+ * own block when none does. Built once per parent, so a file pays one pass over
+ * its top-level declarations however many out-of-line members it has.
+ */
+function anonymousOwnerSegment(block: SyntaxNode, typeName: string): string {
+  const parent = block.parent;
+  const treeKey = block.tree as object | undefined;
+  if (!parent || !treeKey) return cppAnonymousNamespaceSegment(block);
+  let byParent = anonTypeOwnerByTree.get(treeKey);
+  if (!byParent) {
+    byParent = new Map();
+    anonTypeOwnerByTree.set(treeKey, byParent);
+  }
+  let owners = byParent.get(parent.id);
+  if (!owners) {
+    owners = anonymousTypeOwners(parent);
+    byParent.set(parent.id, owners);
+  }
+  return owners.get(stripTemplateArguments(typeName)) ?? cppAnonymousNamespaceSegment(block);
+}
+
+function splitCppScopeText(raw: string): string[] {
+  const segments: string[] = [];
+  let angleDepth = 0;
+  let parenDepth = 0;
+  let start = 0;
+  for (let i = 0; i < raw.length; i++) {
+    const ch = raw[i];
+    if (ch === '(') {
+      parenDepth += 1;
+    } else if (ch === ')') {
+      parenDepth = Math.max(0, parenDepth - 1);
+    } else if (parenDepth === 0 && ch === '<') {
+      angleDepth += 1;
+    } else if (parenDepth === 0 && ch === '>') {
+      angleDepth = Math.max(0, angleDepth - 1);
+    } else if (angleDepth === 0 && parenDepth === 0 && ch === ':' && raw[i + 1] === ':') {
+      const segment = raw.slice(start, i).trim();
+      if (segment) segments.push(segment);
+      i += 1;
+      start = i + 1;
+    }
+  }
+  const tail = raw.slice(start).trim();
+  if (tail) segments.push(tail);
+  return segments;
+}
+
+/** Find the inner `function_declarator` of a C/C++ function declaration/definition. */
+export function findCppFunctionDeclarator(node: SyntaxNode): SyntaxNode | null {
+  let declarator =
+    node.childForFieldName?.('declarator') ?? firstChildOfType(node, CPP_TOP_DECLARATOR_TYPES);
+  while (declarator && CPP_WRAPPER_DECLARATOR_TYPES.has(declarator.type)) {
+    declarator =
+      declarator.childForFieldName?.('declarator') ??
+      firstChildOfType(declarator, CPP_NESTED_DECLARATOR_TYPES);
+  }
+  return declarator?.type === 'function_declarator' ? declarator : null;
+}
+
+/** Extract the leaf name node from a C++ `qualified_identifier` chain (`N::Box::save` -> `save`). */
+export function unwrapCppQualifiedNameNode(qualNode: SyntaxNode): SyntaxNode | null {
+  let current: SyntaxNode | null = qualNode;
+  while (current?.type === 'qualified_identifier') {
+    current =
+      current.childForFieldName?.('name') ?? firstChildOfType(current, CPP_QUALIFIED_NAME_TYPES);
+  }
+  return current;
+}
+
+/**
+ * The `qualified_identifier` a function declarator names (`N::Box::save`),
+ * looking through one `(...)` wrapper, or null for an unqualified name.
+ */
+export function findCppQualifiedDeclarator(funcDeclarator: SyntaxNode): SyntaxNode | null {
+  const inner = funcDeclarator.childForFieldName?.('declarator');
+  const named =
+    inner?.type === 'parenthesized_declarator'
+      ? inner.namedChildren?.find((c) => c.type === 'qualified_identifier')
+      : inner;
+  return named?.type === 'qualified_identifier' ? named : null;
+}
+
+/** The scope segments a qualified name writes (`N::Box<int>::save` → `N`, `Box<int>`). */
+function qualifierScopes(qualified: SyntaxNode): string[] {
+  const scopes: string[] = [];
+  let cursor: SyntaxNode | null = qualified;
+  while (cursor?.type === 'qualified_identifier') {
+    const scopeText = cursor.childForFieldName?.('scope')?.text;
+    if (scopeText) scopes.push(...splitCppScopeText(scopeText));
+    cursor = cursor.childForFieldName?.('name') ?? null;
+  }
+  return scopes;
+}
+
+/**
+ * The segments one enclosing namespace or type contributes, or undefined when
+ * it contributes none (an unnamed class). Only the innermost scope can hold the
+ * qualified type directly, so only there does an unnamed namespace look for it
+ * in its sibling blocks.
+ */
+function enclosingScopeSegments(
+  scope: SyntaxNode,
+  innermost: boolean,
+  firstQualifier: string,
+): string[] | undefined {
+  if (isCppAnonymousNamespace(scope)) {
+    return [
+      innermost
+        ? anonymousOwnerSegment(scope, firstQualifier)
+        : cppAnonymousNamespaceSegment(scope),
+    ];
+  }
+  const nameText = scope.childForFieldName?.('name')?.text;
+  return nameText ? splitCppScopeText(nameText) : undefined;
+}
+
+/** The scope segments of the namespaces and types enclosing `node`, outermost first. */
+function enclosingScopes(node: SyntaxNode, firstQualifier: string): string[] {
+  const ancestorScopes: string[][] = [];
+  for (let anc = node.parent; anc; anc = anc.parent) {
+    if (!CPP_OUT_OF_LINE_SCOPE_TYPES.has(anc.type)) continue;
+    const segments = enclosingScopeSegments(anc, ancestorScopes.length === 0, firstQualifier);
+    if (segments) ancestorScopes.push(segments);
+  }
+  ancestorScopes.reverse();
+  return ancestorScopes.flat();
+}
+
+/**
+ * How many leading qualifier segments repeat a suffix of the enclosing scopes
+ * (`namespace N { void N::Box::save() {} }` repeats `N`), never counting the
+ * final owning class segment.
+ */
+function repeatedScopeCount(enclosing: readonly string[], qualifier: readonly string[]): number {
+  for (let k = Math.min(enclosing.length, qualifier.length - 1); k >= 1; k--) {
+    const suffix = enclosing.slice(enclosing.length - k);
+    if (suffix.every((segment, i) => segment === qualifier[i])) return k;
+  }
+  return 0;
+}
+
+/**
+ * Join owner segments the way the in-class path names them: enclosing scopes
+ * go through the same `normalizeQualifiedName` (`Outer<int, bool>` ->
+ * `Outer<int,bool>`, `Box<N::T>` -> `Box<N.T>`), and the owning class keeps
+ * its own spelling (`Pair<int, bool>`). Otherwise `void Outer<int, bool>::Inner::m() {}`
+ * and the `m` declared in `Inner` get two owners and become two nodes.
+ */
+function joinOwnerSegments(segments: readonly string[]): string {
+  const last = segments.length - 1;
+  return segments
+    .map((segment, i) => (i < last ? normalizeQualifiedName(segment) : segment))
+    .join('.');
+}
+
+/**
+ * Derive the normalized qualified owner path (`N.Box`, `N.Box<bool>`, `@anon1.Item`)
+ * for an out-of-line C++ method definition (`void N::Box::save() {}`), respecting
+ * enclosing namespace blocks while avoiding redundant prefix duplication (`namespace N { void N::Box::save() {} }`)
+ * and honoring explicit `::` global-root anchoring (`void ::Box::save() {}`).
+ */
+export function resolveCppDetachedOwnerName(node: SyntaxNode): string | undefined {
+  if (node.type !== 'function_definition') return undefined;
+  const funcDeclarator = findCppFunctionDeclarator(node);
+  const qualified = funcDeclarator ? findCppQualifiedDeclarator(funcDeclarator) : null;
+  if (!qualified) return undefined;
+  const qualifier = qualifierScopes(qualified);
+  if (qualifier.length === 0) return undefined;
+  if (qualified.text.trimStart().startsWith('::')) return joinOwnerSegments(qualifier);
+  const enclosing = enclosingScopes(node, qualifier[0]);
+  return joinOwnerSegments([
+    ...enclosing,
+    ...qualifier.slice(repeatedScopeCount(enclosing, qualifier)),
+  ]);
+}

@@ -297,10 +297,9 @@ describe('WikiGenerator module tree for a Gradle module (#1060)', () => {
       getInterModuleEdgesForOverview: vi.fn().mockResolvedValue([]),
     }));
     vi.doMock('child_process', () => ({
-      execSync: vi.fn().mockImplementation(() => {
+      execFileSync: vi.fn().mockImplementation(() => {
         throw new Error('not a git repo');
       }),
-      execFileSync: vi.fn(),
     }));
 
     const llmClient = await import('../../src/core/wiki/llm-client.js');
@@ -341,8 +340,8 @@ describe('WikiGenerator module tree for a Gradle module (#1060)', () => {
     moduleNamed(tree, module).children?.map((child) => child.name);
 
   it('leaves IntelliJ and Gradle metadata out and splits the module at its packages', async () => {
-    const pkg = 'src/main/java/com/linkedin/metadata';
-    const api = 'metadata-io-api/src/main/java/com/linkedin/metadata';
+    const pkg = 'src/main/kotlin/com/linkedin/metadata';
+    const api = 'metadata-io-api/src/main/kotlin/com/linkedin/metadata';
     const files: Record<string, number> = {
       'README.md': 400,
       'build.gradle': 400,
@@ -351,18 +350,18 @@ describe('WikiGenerator module tree for a Gradle module (#1060)', () => {
       'oss-datahub.metadata-io.main-1.iml': 4000,
       'metadata-io-api/build.gradle': 400,
       'metadata-io-api/metadata-io-api.iml': 4000,
-      'src/testFixtures/java/com/linkedin/metadata/F0.java': 400,
-      'src/testFixtures/java/com/linkedin/metadata/F1.java': 400,
+      'src/testFixtures/kotlin/com/linkedin/metadata/F0.kt': 400,
+      'src/testFixtures/kotlin/com/linkedin/metadata/F1.kt': 400,
     };
     for (const i of range(4)) {
       // Over budget, all in one directory: pages packed up to the budget.
       files[`docs/guide${i}.md`] = 800;
       for (const dir of ['entity', 'graph', 'search', 'timeline']) {
-        files[`${pkg}/${dir}/C${i}.java`] = 400;
+        files[`${pkg}/${dir}/C${i}.kt`] = 400;
       }
-      files[`${api}/api/A${i}.java`] = 400;
-      files[`${api}/spi/S${i}.java`] = 400;
-      files[`src/test/java/com/linkedin/metadata/T${i}.java`] = 400;
+      files[`${api}/api/A${i}.kt`] = 400;
+      files[`${api}/spi/S${i}.kt`] = 400;
+      files[`src/test/kotlin/com/linkedin/metadata/T${i}.kt`] = 400;
     }
 
     const { gen, tree, prompts } = await buildTree(files, 500);
@@ -435,9 +434,30 @@ describe('WikiGenerator module tree for a Gradle module (#1060)', () => {
     for (const prompt of pagePrompts) expect(prompt).not.toContain('source truncated');
   });
 
+  it('fits source and all four graph sections into a leaf prompt with oversized references', async () => {
+    const wikiPrompts = await import('../../src/core/wiki/prompts.js');
+    const { estimateTokensSafe, promptTokenBudget } =
+      await import('../../src/core/wiki/prompt-budget.js');
+    const { DEFAULT_CONTEXT_WINDOW } = await import('../../src/core/wiki/llm-client.js');
+    const references = 'reference '.repeat(50_000);
+    vi.spyOn(wikiPrompts, 'formatCallEdges').mockReturnValue(references);
+    vi.spyOn(wikiPrompts, 'formatProcesses').mockReturnValue(references);
+
+    const { prompts } = await buildTree({ 'src/example.ts': 500 }, 500, false);
+    const leaves = prompts.filter((prompt) => prompt.includes('## Source Code'));
+    expect(leaves).toHaveLength(1);
+    const [leaf] = leaves;
+    expect(estimateTokensSafe(leaf)).toBeLessThanOrEqual(
+      promptTokenBudget(DEFAULT_CONTEXT_WINDOW, 1000, wikiPrompts.MODULE_SYSTEM_PROMPT),
+    );
+    expect(leaf).toContain('x'.repeat(500));
+    for (const label of ['Internal calls', 'Outgoing calls', 'Incoming calls', 'Execution flows']) {
+      expect(leaf).toContain(`${label}: reference`);
+    }
+    expect(leaf).toContain('clarifies the architecture');
+  });
+
   it('gives no split page the slug of the overview or the empty slug', async () => {
-    // `資料` has no ASCII letter or digit, so its pages' slugs come from their
-    // directories alone.
     const files: Record<string, number> = {};
     for (const i of range(4)) {
       files[`資料/overview/O${i}.md`] = 400;
@@ -446,11 +466,17 @@ describe('WikiGenerator module tree for a Gradle module (#1060)', () => {
 
     const { tree } = await buildTree(files, 500);
 
-    const children = moduleNamed(tree, '資料').children ?? [];
+    const parent = moduleNamed(tree, '資料');
+    expect(parent.slug).toBe('資料');
+    const children = parent.children ?? [];
     expect(children.map((child) => [child.name, child.slug])).toEqual([
-      ['資料 — overview 2', 'overview-2'],
-      ['資料 — 資料 2', '2'],
+      ['資料 — overview', '資料-overview'],
+      ['資料 — 資料', '資料-資料'],
     ]);
+    const slugs = [parent.slug, ...children.map((child) => child.slug)];
+    expect(slugs.every((slug) => slug.length > 0)).toBe(true);
+    expect(slugs).not.toContain('overview');
+    expect(new Set(slugs).size).toBe(slugs.length);
   });
 
   it('numbers a page whose slug another page already has', async () => {
@@ -475,6 +501,42 @@ describe('WikiGenerator module tree for a Gradle module (#1060)', () => {
       ['svc — api_v1 2', 'svc-api-v1-2'],
       ['svc — core 2', 'svc-core-2'],
     ]);
+  });
+
+  it('gives top-level Cyrillic modules unique nonempty slugs', async () => {
+    const { tree } = await buildTree({ 'авторизация/a.ts': 100, 'документация/b.ts': 100 }, 5000);
+
+    expect(tree.map((node) => node.name).sort()).toEqual(['авторизация', 'документация']);
+    const slugs = tree.map((node) => node.slug);
+    expect(slugs.every((slug) => slug.length > 0)).toBe(true);
+    expect(new Set(slugs).size).toBe(2);
+    expect(slugs).not.toContain('');
+  });
+
+  it('gives top-level modules whose names fold to the same slug distinct page slugs', async () => {
+    const { tree } = await buildTree({ 'foo-bar/a.ts': 100, 'foo_bar/b.ts': 100 }, 5000);
+
+    expect(tree).toHaveLength(2);
+    const slugs = tree.map((node) => node.slug);
+    expect(slugs.every((slug) => slug.length > 0)).toBe(true);
+    expect(new Set(slugs).size).toBe(2);
+  });
+
+  it('writes a page file for each non-ASCII module instead of skipping a duplicate empty slug', async () => {
+    const { tree } = await buildTree(
+      { 'авторизация/a.ts': 100, 'документация/b.ts': 100 },
+      5000,
+      false,
+    );
+
+    const wikiDir = path.join(tmpDir, 'storage', 'wiki');
+    const files = await fs.readdir(wikiDir);
+    expect(files).not.toContain('.md');
+    expect(tree).toHaveLength(2);
+    for (const node of tree) {
+      expect(node.slug.length).toBeGreaterThan(0);
+      expect(files).toContain(`${node.slug}.md`);
+    }
   });
 });
 
@@ -544,9 +606,74 @@ describe('WikiGenerator.uniqueModuleName', () => {
     expect(gen.slugify(name).length).toBeLessThan(60);
   });
 
-  it('numbers a name whose slug is empty', async () => {
+  it('numbers a name whose slug is already taken', async () => {
+    const gen = await generator();
+    const taken = new Set([gen.slugify('資料'), 'overview']);
+    const slug = gen.slugify(gen.uniqueModuleName('資料', '—', taken));
+
+    expect(slug.length).toBeGreaterThan(0);
+    expect(slug).not.toBe('資料');
+    expect(slug).not.toBe('overview');
+  });
+
+  it('numbers a punctuation-only page whose slug would be overview', async () => {
+    const gen = await generator();
+    const taken = new Set(['overview']);
+
+    expect(gen.slugify(gen.uniqueModuleName('!!!', 'overview', taken))).toBe('overview-2');
+  });
+});
+
+describe('WikiGenerator.slugify', () => {
+  async function generator(): Promise<GeneratorInternals> {
+    const { WikiGenerator } = await import('../../src/core/wiki/generator.js');
+    return new WikiGenerator('/repo', '/storage', '/lbug', {
+      apiKey: '',
+      baseUrl: '',
+      model: 'test',
+      maxTokens: 1000,
+      temperature: 0,
+      provider: 'openai',
+    }) as unknown as GeneratorInternals;
+  }
+
+  it('keeps Cyrillic letters so a localized module name is not an empty slug', async () => {
     const gen = await generator();
 
-    expect(gen.slugify(gen.uniqueModuleName('資料', '—', new Set(['', 'overview'])))).toBe('2');
+    expect(gen.slugify('Авторизация')).toBe('авторизация');
+    expect(gen.slugify('Документация')).toBe('документация');
+  });
+
+  it('gives distinct non-ASCII names distinct nonempty slugs', async () => {
+    const gen = await generator();
+    const auth = gen.slugify('Авторизация');
+    const docs = gen.slugify('Документация');
+    const cjk = gen.slugify('資料');
+
+    expect(auth.length).toBeGreaterThan(0);
+    expect(docs.length).toBeGreaterThan(0);
+    expect(cjk.length).toBeGreaterThan(0);
+    expect(new Set([auth, docs, cjk]).size).toBe(3);
+  });
+
+  it('falls back to a nonempty filesystem-safe slug when the name has no letters or digits', async () => {
+    const gen = await generator();
+    const dashes = gen.slugify('---');
+    const bangs = gen.slugify('!!!');
+
+    expect(dashes.length).toBeGreaterThan(0);
+    expect(bangs.length).toBeGreaterThan(0);
+    expect(dashes).toBe(gen.slugify('---'));
+    expect(dashes).not.toBe(bangs);
+    expect(dashes).toMatch(/^[a-z0-9-]+$/);
+    expect(bangs).toMatch(/^[a-z0-9-]+$/);
+  });
+
+  it('keeps ASCII slugs stable', async () => {
+    const gen = await generator();
+
+    expect(gen.slugify('API Routes')).toBe('api-routes');
+    expect(gen.slugify('foo_bar')).toBe('foo-bar');
+    expect(gen.slugify('svc-core')).toBe('svc-core');
   });
 });

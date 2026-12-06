@@ -12,9 +12,11 @@ import path from 'path';
 import os from 'os';
 import { spawn } from 'child_process';
 import v8 from 'v8';
+import { readNodeSizeFlag } from '../lib/node-size-flag.js';
 import cliProgress from 'cli-progress';
 import { formatAnalyzeFtsSkipSummary } from '../core/search/fts-policy.js';
 import { isLbugReady, LbugWipeError } from '../core/lbug/lbug-adapter.js';
+import { isStorageWriteRefusal, preflightAnalyzeStorage } from '../core/analyze-write-preflight.js';
 import { findUndeclaredRelationPairError } from '../core/lbug/rel-pair-routing.js';
 import { causeChain } from '../lib/utils.js';
 import {
@@ -616,8 +618,9 @@ export function usesManualAnalysisHeap(memoryBudget?: string): boolean {
     (process.env.GITNEXUS_ANALYSIS_MANUAL_HEAP === '1' ||
       (process.env.GITNEXUS_ANALYSIS_SUPERVISED !== '1' &&
         (memoryAutopilotDisabled() ||
-          parseMaxOldSpaceMb(process.execArgv.join(' ')) !== null ||
-          (parseMaxOldSpaceMb(process.env.NODE_OPTIONS ?? '') ?? 0) >= RESPAWN_HEAP_MB)))
+          parseMaxOldSpaceMb(process.execArgv) !== null ||
+          (ambientMaxOldSpaceMb(process.execArgv, process.env.NODE_OPTIONS ?? '') ?? 0) >=
+            RESPAWN_HEAP_MB)))
   );
 }
 
@@ -630,8 +633,9 @@ export function usesManualAnalysisHeap(memoryBudget?: string): boolean {
 export function manualHeapAdmission(): { mainHeapMb?: number; mainHeapLimitMb?: number } {
   const limitMb = Math.ceil(v8.getHeapStatistics().heap_size_limit / 1024 ** 2);
   const pinned =
-    parseMaxOldSpaceMb(process.execArgv.join(' ')) !== null ||
-    parseMaxOldSpaceMb(process.env.NODE_OPTIONS ?? '') !== null;
+    (readNodeSizeFlag(process.execArgv, 'max-old-space-size') ??
+      readNodeSizeFlag(process.env.NODE_OPTIONS ?? '', 'max-old-space-size') ??
+      0) > 0;
   return pinned ? { mainHeapMb: limitMb } : { mainHeapLimitMb: limitMb };
 }
 
@@ -640,22 +644,19 @@ export function manualHeapAdmission(): { mainHeapMb?: number; mainHeapLimitMb?: 
  * when absent/unparseable. Last occurrence wins, matching V8's own
  * later-flag-wins semantics when NODE_OPTIONS repeats a flag.
  */
-export function parseMaxOldSpaceMb(nodeOptions: string): number | null {
-  return parseV8SizeFlagMb(nodeOptions, 'max-old-space-size');
+export function parseMaxOldSpaceMb(nodeOptions: string | readonly string[]): number | null {
+  return readNodeSizeFlag(nodeOptions, 'max-old-space-size') || null;
 }
 
 /**
- * Last value (MB) of a V8 `--<name>` size flag in a flag string. V8 accepts
- * `-` and `_` interchangeably in flag names, and Node accepts a
- * space-separated value — honor every spelling instead of silently
- * overriding it (#2649 review).
+ * The NODE_OPTIONS `--max-old-space-size` pin this process runs under: null
+ * when absent or zero, or when the command line sets the flag too (even to 0),
+ * since Node applies the command-line value last.
  */
-function parseV8SizeFlagMb(flags: string, name: string): number | null {
-  const stem = name.split('-').join('[-_]');
-  const matches = [...flags.matchAll(new RegExp(`--${stem}(?:=|\\s+)(\\d+)`, 'g'))];
-  if (matches.length === 0) return null;
-  const mb = Number(matches[matches.length - 1][1]);
-  return Number.isFinite(mb) && mb > 0 ? mb : null;
+function ambientMaxOldSpaceMb(execArgv: readonly string[], nodeOptions: string): number | null {
+  return readNodeSizeFlag(execArgv, 'max-old-space-size') === undefined
+    ? parseMaxOldSpaceMb(nodeOptions)
+    : null;
 }
 
 export function forwardedSignalExitCode(signal: NodeJS.Signals, cleanTermination: boolean): number {
@@ -706,20 +707,22 @@ export interface BudgetHeapDecision {
 /**
  * The `--memory-budget` heap decision (#3137), kept pure so every branch is
  * testable without a process. The effective requested old space is the last
- * `--max-old-space-size` in execArgv, else in NODE_OPTIONS (every spelling
- * `parseMaxOldSpaceMb` accepts). Only the budget-respawned child keeps
- * running; anything else respawns once at the budget. The budget's own flags
- * follow the user's in the child, so the child always resolves to "at the
- * budget".
+ * `--max-old-space-size` in execArgv (an explicit 0 there hides NODE_OPTIONS),
+ * else in NODE_OPTIONS (every spelling `parseMaxOldSpaceMb` accepts). Only the
+ * budget-respawned child keeps running; anything else respawns once at the
+ * budget. The budget's own flags follow the user's in the child, so the child
+ * always resolves to "at the budget".
  */
 export function resolveBudgetHeap(input: BudgetHeapInput): BudgetHeapDecision {
   const { budgetMb, autoCapMb } = input;
   const sizing = budgetHeapSizing(budgetMb);
-  const execFlags = input.execArgv.join(' ');
-  const pinnedMb = parseMaxOldSpaceMb(execFlags) ?? parseMaxOldSpaceMb(input.nodeOptions);
+  const pinnedMb =
+    (readNodeSizeFlag(input.execArgv, 'max-old-space-size') ??
+      readNodeSizeFlag(input.nodeOptions, 'max-old-space-size')) ||
+    null;
   const semiSpaceMb =
-    parseV8SizeFlagMb(execFlags, 'max-semi-space-size') ??
-    parseV8SizeFlagMb(input.nodeOptions, 'max-semi-space-size');
+    readNodeSizeFlag(input.execArgv, 'max-semi-space-size') ??
+    readNodeSizeFlag(input.nodeOptions, 'max-semi-space-size');
   // Only a budget-respawned child carries both the budget's old space and its
   // semi-space, so only it is exactly at the budget. A pin that merely equals
   // the budget leaves V8's young generation on top (a 2000MB pin is a 2048MB
@@ -794,7 +797,7 @@ export async function ensureHeap(
       inheritedSource: 'budget',
     });
     if (!decision.respawn) return false;
-    const ambient = parseMaxOldSpaceMb(nodeOpts);
+    const ambient = ambientMaxOldSpaceMb(process.execArgv, nodeOpts);
     if (ambient !== null && process.env.GITNEXUS_ANALYSIS_SUPERVISED !== '1') {
       cliWarn(
         `  NODE_OPTIONS pins the heap to ${ambient}MB. Re-running analyze with the admitted ${options.admittedHeapMb}MB main heap.\n`,
@@ -857,9 +860,9 @@ export async function ensureHeap(
   // (test harnesses, scripts, supervisors that track a single PID) rely on
   // a quiet, single-process run.
   if (memoryAutopilotDisabled()) return false;
-  if (parseMaxOldSpaceMb(process.execArgv.join(' ')) !== null) return false;
+  if (parseMaxOldSpaceMb(process.execArgv) !== null) return false;
 
-  const ambientHeapMb = parseMaxOldSpaceMb(nodeOpts);
+  const ambientHeapMb = ambientMaxOldSpaceMb(process.execArgv, nodeOpts);
   if (ambientHeapMb !== null) {
     if (ambientHeapMb >= RESPAWN_HEAP_MB) return false;
     cliWarn(
@@ -921,8 +924,10 @@ async function respawnWithHeap(
     GITNEXUS_ANALYSIS_SUPERVISOR_BYTES:
       process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES ?? String(analysisSupervisorReservation()),
   };
-  // glibc reads its arena limit at startup. Apply the default to the graph
-  // writer. The publication/embedding child inherits the caller's policy.
+  // glibc reads its arena limit at startup. Apply the default to the first
+  // analyze child, which runs the parser pool and the graph writer, unless the
+  // operator set an arena policy. The publication/embedding child inherits the
+  // caller's policy.
   const limitWriterArenas =
     options.limitMallocArenas &&
     process.platform === 'linux' &&
@@ -1228,8 +1233,17 @@ const analyzeCommandImpl = async (
     process.env.GITNEXUS_VERBOSE = '1';
   }
 
-  if (options.maxFileSize) {
-    process.env.GITNEXUS_MAX_FILE_SIZE = options.maxFileSize;
+  if (options.maxFileSize !== undefined) {
+    try {
+      process.env.GITNEXUS_MAX_FILE_SIZE = String(
+        parseIntegerOption(options.maxFileSize, '--max-file-size', { minimum: 1 }),
+      );
+    } catch (error) {
+      if (!(error instanceof IntegerOptionError)) throw error;
+      cliError(`  ${error.message}.\n`);
+      process.exitCode = 1;
+      return;
+    }
   }
 
   if (options.workerTimeout) {
@@ -1254,6 +1268,68 @@ const analyzeCommandImpl = async (
     process.env.GITNEXUS_WAL_CHECKPOINT_THRESHOLD = String(parsed);
   }
 
+  const processDetectionFromFlags = parseProcessDetectionBudgetStrings(
+    {
+      maxProcesses: options.maxProcesses,
+      maxProcessBranching: options.maxProcessBranching,
+      maxProcessTraceDepth: options.maxProcessTraceDepth,
+      maxEntryPointCandidates: options.maxEntryPointCandidates,
+    },
+    (flag, raw) => {
+      cliWarn(`  ${formatInvalidProcessDetectionOverride(flag, raw)}\n`);
+    },
+  );
+  // Resolved once: the preflight must compare the index against the budget
+  // this run will use, not the default.
+  const processDetectionBudget = resolveProcessDetectionBudget(processDetectionFromFlags);
+  // The run's publication mode; the preflight judges the index under the same one.
+  const graphPublication = 'auto' as const;
+
+  // Preflight storage writability before heap respawn, globbing, and pipeline
+  // work. A run that may not write skips the probe: on Linux and Windows the
+  // index lock needs no write access, so a read-only up-to-date index still
+  // reaches the `Already up to date` fast path there. The file lock used on
+  // other platforms needs a writable index directory and refuses it.
+  if (process.env.GITNEXUS_ANALYSIS_CONTINUATION !== '1') {
+    try {
+      await preflightAnalyzeStorage(
+        repoPath,
+        {
+          force: options.force,
+          skills: options.skills,
+          useParseCache: options.parseCache !== false,
+          noShare: options.share === false,
+          shareWith: options.shareWith,
+          branch: cliOptions?.branch,
+          repoHasGit,
+        },
+        {
+          options: {
+            force: options.force,
+            skills: options.skills,
+            repairFts: options.repairFts,
+            useParseCache: options.parseCache !== false,
+            dropEmbeddings: options.dropEmbeddings,
+            graphPublication,
+            pdg: options.pdg,
+            routeHookConfig: {
+              routeFrameworkAliases: options.routeFrameworkAliases,
+              routeHandlerWrappers: options.routeHandlerWrappers,
+            },
+            springActuatorPath: options.springActuator,
+            asyncApiSpecPath: options.asyncapiSpec,
+          },
+          processDetectionBudget,
+        },
+      );
+    } catch (err) {
+      if (!isStorageWriteRefusal(err)) throw err;
+      cliError(`  ${err.message}\n`);
+      process.exitCode = 1;
+      return;
+    }
+  }
+
   // `--workers` is threaded through `runFullAnalysis` options → PipelineOptions
   // → createWorkerPool, intentionally bypassing the GITNEXUS_WORKER_POOL_SIZE
   // env channel so this CLI surface never mutates `process.env` for pool size.
@@ -1275,18 +1351,6 @@ const analyzeCommandImpl = async (
       return;
     }
   }
-
-  const processDetectionFromFlags = parseProcessDetectionBudgetStrings(
-    {
-      maxProcesses: options.maxProcesses,
-      maxProcessBranching: options.maxProcessBranching,
-      maxProcessTraceDepth: options.maxProcessTraceDepth,
-      maxEntryPointCandidates: options.maxEntryPointCandidates,
-    },
-    (flag, raw) => {
-      cliWarn(`  ${formatInvalidProcessDetectionOverride(flag, raw)}\n`);
-    },
-  );
 
   // Parse `--embeddings [limit]`: `true` → default cap, string → numeric cap
   // (0 disables the cap entirely). Validated up here so failures match the
@@ -1472,6 +1536,9 @@ const analyzeCommandImpl = async (
     // a nested heap respawn with a slightly different allocation.
     process.env.GITNEXUS_ANALYSIS_MAIN_HEAP_MB = String(resources.mainHeapMb);
     process.env.GITNEXUS_ANALYSIS_SUPERVISOR_BYTES = String(supervisorBytes);
+    // This child runs the parser pool, then the graph writer. Two glibc arenas
+    // keep its peak RSS under the guard, also when admission fits several
+    // parser workers (see isConstrainedPdgBuild).
     limitMallocArenas = isConstrainedPdgBuild(options.pdg, resources);
     if (
       !manualHeap &&
@@ -1531,6 +1598,20 @@ const analyzeCommandImpl = async (
     );
   }
 
+  // Reject invalid flag combinations before the embedding runtime setup below,
+  // which can download and install packages.
+  if (
+    options.repairFts &&
+    (options.force || options.parseCache === false || options.dropEmbeddings)
+  ) {
+    cliError(
+      '  Cannot combine `--repair-fts` with a full rebuild. ' +
+        'Use `--repair-fts` alone for fast FTS-only repair.\n',
+    );
+    process.exitCode = 1;
+    return;
+  }
+
   // Local embeddings: refuse Intel Mac / unloadable prefix before any registry
   // download, then auto-heal a missing stack. Analyze uses a short install
   // timeout so a blackholed proxy cannot stall the index run.
@@ -1579,15 +1660,6 @@ const analyzeCommandImpl = async (
         return;
       }
     }
-  }
-
-  if (options.repairFts && (options.force || options.parseCache === false)) {
-    cliError(
-      '  Cannot combine `--repair-fts` with a full rebuild. ' +
-        'Use `--repair-fts` alone for fast FTS-only repair.\n',
-    );
-    process.exitCode = 1;
-    return;
   }
 
   // `--index-only` is the stronger contract — it suppresses every form of file
@@ -1641,9 +1713,7 @@ const analyzeCommandImpl = async (
   if (maxFileSizeBanner) {
     console.log(`${maxFileSizeBanner}\n`);
   }
-  const processDetectionBanner = formatProcessDetectionBudgetBanner(
-    resolveProcessDetectionBudget(processDetectionFromFlags),
-  );
+  const processDetectionBanner = formatProcessDetectionBudgetBanner(processDetectionBudget);
   if (processDetectionBanner) {
     console.log(`${processDetectionBanner}\n`);
   }
@@ -1764,7 +1834,7 @@ const analyzeCommandImpl = async (
     const skipAgentsMd = skipAll || options.skipAgentsMd;
     const skipSkills = skipAll || options.skipSkills;
     const runOptions = {
-      graphPublication: 'auto' as const,
+      graphPublication,
       resources,
       // The user's own --force only. --skills (skill generation needs a fresh
       // pipelineResult) and --no-parse-cache (bypassing parser output means
@@ -2381,6 +2451,12 @@ const analyzeCommandImpl = async (
       cliError(`  ${msg.replace(/\n/g, '\n  ')}\n`, {
         recoveryHint: 'embedding-dims-invalid',
       });
+      process.exitCode = 1;
+      return;
+    }
+
+    if (isStorageWriteRefusal(err)) {
+      cliError(`  ${err.message}\n`);
       process.exitCode = 1;
       return;
     }

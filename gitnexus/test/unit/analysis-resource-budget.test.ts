@@ -1,6 +1,7 @@
 import { describe, expect, it } from 'vitest';
 import {
   EmbeddingByteBudget,
+  isConstrainedPdgBuild,
   resolveAnalysisResourceBudget,
 } from '../../src/core/analysis-resource-budget.js';
 
@@ -90,15 +91,22 @@ describe('analysis resource admission', () => {
     },
   );
 
-  it.each([undefined, 512, 4096])(
-    'reserves inherited main-heap limits for worker override %s',
-    (workerHeapMb) => {
+  it.each([
+    [undefined, 576, 8],
+    [512, 512, 8],
+    [4096, 4096, 1],
+  ])(
+    'charges each worker its own cap for worker override %s',
+    (workerHeapMb, expectedWorkerHeapMb, expectedWorkers) => {
       const budget = resolveAnalysisResourceBudget({
         ...request,
         preferredWorkers: 16,
         workerHeapMb,
       });
-      expect(budget.parse.workerHeapMb).toBeGreaterThanOrEqual(budget.mainHeapMb);
+      // The pool enforces the worker cap, so the main heap is never charged twice.
+      expect(budget.mainHeapMb).toBe(12308);
+      expect(budget.parse.workerHeapMb).toBe(expectedWorkerHeapMb);
+      expect(budget.parse.workers).toBe(expectedWorkers);
       expect(budget.parse.reservedBytes).toBeLessThanOrEqual(budget.totalBytes);
     },
   );
@@ -169,7 +177,7 @@ describe('analysis resource admission', () => {
   });
 
   it.each([
-    [8192, 1],
+    [8192, 6],
     [1024, 6],
   ])('admits a %s MiB main heap with %s fitting workers', (mainHeapMb, workers) => {
     const budget = resolveAnalysisResourceBudget({
@@ -180,7 +188,6 @@ describe('analysis resource admission', () => {
     });
     expect(budget.mainHeapMb).toBe(mainHeapMb);
     expect(budget.parse.workers).toBe(workers);
-    expect(budget.parse.workerHeapMb).toBeGreaterThanOrEqual(mainHeapMb);
     expect(budget.parse.reservedBytes).toBeLessThanOrEqual(budget.totalBytes);
     expect(budget.automatic).toBe(false);
     expect(Object.isFrozen(budget)).toBe(true);
@@ -276,9 +283,9 @@ describe('analysis resource admission', () => {
   });
 
   it.each([
-    // The limit does not fit beside one worker: admit the largest heap that does.
-    [15_700, 4121],
-    // The limit fits: reserve what the process can actually use.
+    // The limit fits beside the worker reservation: reserve what the process
+    // can actually use.
+    [15_700, 4144],
     [32_768, 4144],
   ])('treats an unpinned heap limit on a %i MiB host as a ceiling', (ramMb, mainHeapMb) => {
     const budget = resolveAnalysisResourceBudget({
@@ -292,23 +299,226 @@ describe('analysis resource admission', () => {
     expect(budget.parse.reservedBytes).toBeLessThanOrEqual(budget.totalBytes);
   });
 
-  it('reports the inherited heap requirement when explicit worker caps cannot constrain it', () => {
+  it('reports the requirement of explicit main and worker reservations that cannot fit', () => {
+    // 8192 main + 1475 headroom + 1024 graph pool + 4 x (1024 + 128) per worker.
     expect(() =>
       resolveAnalysisResourceBudget({
         ...request,
-        totalMb: 24576,
+        totalMb: 12288,
         mainHeapMb: 8192,
-        workers: 2,
+        workers: 4,
         workerHeapMb: 1024,
         graphPoolBytes: 1024 * MIB,
       }),
-    ).toThrow('requires at least 28806 MiB');
+    ).toThrow('requires at least 15299 MiB');
+  });
+
+  // A 4-CPU container with a resident supervisor and no local model.
+  const container = (gib: number, cpus = 4) => ({
+    effectiveMemoryBytes: gib * 1024 * MIB,
+    availableCpus: cpus,
+    preferredWorkers: 16,
+    supervisorBytes: 200 * MIB,
+    modelMemoryMb: 0,
+  });
+
+  it.each([
+    [4, undefined, 1403, 1, 512, 3072 * MIB],
+    [4, 1, 1403, 1, 512, 3072 * MIB],
+    [10, undefined, 4206, 1, 1072, 7680 * MIB],
+    [10, 1, 4206, 1, 1072, 7680 * MIB],
+    [16, undefined, 6850, 3, 512, 12_288 * MIB],
+    [16, 1, 6850, 1, 1792, 12_288 * MIB],
+  ])(
+    'sizes the main heap first in a %i GiB container with workers %s',
+    (gib, workers, mainHeapMb, parseWorkers, workerHeapMb, reservedBytes) => {
+      const budget = resolveAnalysisResourceBudget({ ...container(gib), workers });
+      expect(budget.mainHeapMb).toBe(mainHeapMb);
+      expect(budget.parse.workers).toBe(parseWorkers);
+      expect(budget.parse.workerHeapMb).toBe(workerHeapMb);
+      expect(budget.parse.reservedBytes).toBe(reservedBytes);
+      expect(budget.parse.reservedBytes).toBeLessThanOrEqual(budget.totalBytes);
+    },
+  );
+
+  it('admits the automatic main-heap ceiling as an explicit reservation and rejects one more MiB', () => {
+    expect(resolveAnalysisResourceBudget({ ...container(10), mainHeapMb: 4206 }).mainHeapMb).toBe(
+      4206,
+    );
+    expect(() => resolveAnalysisResourceBudget({ ...container(10), mainHeapMb: 4207 })).toThrow(
+      'requires at least 7681 MiB',
+    );
+  });
+
+  it('admits a 6850 MiB main heap beside three workers in 16 GiB', () => {
+    const budget = resolveAnalysisResourceBudget({ ...container(16), mainHeapMb: 6850 });
+    expect(budget.parse.workers).toBe(3);
+    expect(budget.parse.reservedBytes).toBeLessThanOrEqual(budget.totalBytes);
+  });
+
+  it('fills a large host with capped workers after the main-heap cap', () => {
+    const budget = resolveAnalysisResourceBudget(container(64, 16));
+    expect(budget.mainHeapMb).toBe(16_384);
+    expect(budget.parse.workers).toBe(15);
+    expect(budget.parse.workerHeapMb).toBe(1376);
+  });
+
+  it.each([4, 24])('keeps the measured 6 GiB PDG envelope constrained with %i CPUs', (cpus) => {
+    const budget = resolveAnalysisResourceBudget({ ...container(32, cpus), totalMb: 6144 });
+    expect(budget.parse.workers).toBe(1);
+    expect(isConstrainedPdgBuild(true, budget)).toBe(true);
+  });
+
+  it('keeps the measured --workers 1 PDG envelope constrained', () => {
+    const budget = resolveAnalysisResourceBudget({ ...container(32), totalMb: 6144, workers: 1 });
+    expect(isConstrainedPdgBuild(true, budget)).toBe(true);
+    expect(isConstrainedPdgBuild(false, budget)).toBe(false);
+  });
+
+  it.each([
+    [10, 2639, 2639],
+    [16, 4300, 4300],
+  ])(
+    'charges every worker the main heap when the cap cannot be enforced (%i GiB)',
+    (gib, mainHeapMb, workerHeapMb) => {
+      // Frozen V8 flags: workers inherit the main heap, so admission sizes them
+      // as before workers had their own caps.
+      const budget = resolveAnalysisResourceBudget({
+        ...container(gib),
+        workerHeapCapEnforced: false,
+      });
+      expect(budget.mainHeapMb).toBe(mainHeapMb);
+      expect(budget.parse.workers).toBe(1);
+      expect(budget.parse.workerHeapMb).toBe(workerHeapMb);
+      expect(budget.parse.reservedBytes).toBeLessThanOrEqual(budget.totalBytes);
+    },
+  );
+
+  it('keys the PDG write guard on the requested worker count, not the admitted one', () => {
+    // --pdg --resource-budget 6144 --memory-budget 2048 on 4 CPUs, no --workers:
+    // admission now fits more than one worker, but the graph write that the
+    // guard protects runs after they exit.
+    const automatic = resolveAnalysisResourceBudget({
+      ...container(32),
+      totalMb: 6144,
+      mainHeapMb: 2048,
+    });
+    expect(automatic.parse.workers).toBeGreaterThan(1);
+    expect(automatic.parse.requestedWorkers).toBe(1);
+    expect(isConstrainedPdgBuild(true, automatic)).toBe(true);
+
+    const explicit = resolveAnalysisResourceBudget({
+      ...container(32),
+      totalMb: 6144,
+      mainHeapMb: 2048,
+      workers: 2,
+    });
+    expect(explicit.parse.requestedWorkers).toBe(2);
+    expect(isConstrainedPdgBuild(true, explicit)).toBe(false);
   });
 
   it.each([NaN, Infinity, -1, 0, 1.5, Number.MAX_SAFE_INTEGER + 1])(
     'rejects malformed total budget %s',
     (totalMb) => {
       expect(() => resolveAnalysisResourceBudget({ ...request, totalMb })).toThrow();
+    },
+  );
+});
+
+describe('vector pool budget scaling', () => {
+  const largeHost = {
+    effectiveMemoryBytes: 96_384 * MIB,
+    availableCpus: 24,
+    modelMemoryMb: 0,
+    includeParsing: false,
+  };
+
+  it('keeps the 4 GiB pool at the 32768 MiB boundary', () => {
+    const budget = resolveAnalysisResourceBudget({ ...largeHost, totalMb: 32768 });
+    expect(budget.embedding.vectorPoolBytes).toBe(4096 * MIB);
+  });
+
+  it('grows the vector pool when the budget grows past the boundary', () => {
+    const budget = resolveAnalysisResourceBudget({ ...largeHost, totalMb: 60000 });
+    expect(budget.embedding.vectorPoolBytes).toBe(7500 * MIB);
+    expect(budget.embedding.vectorPoolBytes).toBeGreaterThan(4096 * MIB);
+    expect(budget.embedding.reservedBytes).toBeLessThanOrEqual(budget.totalBytes);
+  });
+
+  it('leaves automatic pool sizing unchanged on a large host', () => {
+    // Automatic admission must not change when no --resource-budget is given:
+    // a 64 GiB host still caps the pool at 4096 MiB, as on the base commit.
+    const host = {
+      effectiveMemoryBytes: 65_536 * MIB,
+      availableCpus: 24,
+      modelMemoryMb: 0,
+      includeParsing: false,
+    };
+    const automatic = resolveAnalysisResourceBudget(host);
+    expect(automatic.automatic).toBe(true);
+    expect(automatic.embedding.vectorPoolBytes).toBe(4096 * MIB);
+  });
+
+  it('admits an explicit budget for a non-embedding run without charging the vector pool', () => {
+    // Reported from a 96,384 MiB host: 60,000 MiB explicit budget with a
+    // 42,000 MiB pinned heap was admitted before the explicit vector pool
+    // landed. A run that never embeds must not reserve pool, model or queue.
+    const input = {
+      effectiveMemoryBytes: 96_384 * MIB,
+      availableCpus: 24,
+      totalMb: 60_000,
+      mainHeapMb: 42_000,
+      modelMemoryMb: 0,
+      includeEmbeddings: false,
+    };
+    const budget = resolveAnalysisResourceBudget(input);
+    expect(budget.mainHeapMb).toBe(42_000);
+    expect(budget.automatic).toBe(false);
+    expect(budget.embedding.vectorPoolBytes).toBe(0);
+    expect(budget.embedding.modelBytes).toBe(0);
+    expect(budget.embedding.queueBytes).toBe(0);
+    expect(budget.embedding.reservedBytes).toBe(0);
+    expect(budget.parse.reservedBytes).toBeLessThanOrEqual(budget.totalBytes);
+    // The same heap is still correctly rejected when the run does embed.
+    expect(() => resolveAnalysisResourceBudget({ ...input, includeEmbeddings: true })).toThrow(
+      'cannot admit',
+    );
+  });
+
+  it.each([
+    ['local', 2048],
+    ['HTTP', 0],
+  ])('keeps the vector pool reservation for %s embeddings', (_name, modelMemoryMb) => {
+    const budget = resolveAnalysisResourceBudget({
+      effectiveMemoryBytes: 96_384 * MIB,
+      availableCpus: 24,
+      totalMb: 60_000,
+      mainHeapMb: 30_000,
+      modelMemoryMb,
+      includeEmbeddings: true,
+    });
+    expect(budget.embedding.vectorPoolBytes).toBe(7_500 * MIB);
+    expect(budget.embedding.modelBytes).toBe(modelMemoryMb * MIB);
+    expect(budget.embedding.reservedBytes).toBeGreaterThan(budget.mainHeapMb * MIB);
+    expect(budget.embedding.reservedBytes).toBeLessThanOrEqual(budget.totalBytes);
+  });
+
+  it.each([true, false])(
+    'admits a pinned 33000 MiB main heap under automatic sizing (includeEmbeddings: %s), as on the base',
+    (includeEmbeddings) => {
+      // The first version of the explicit-scaling fix removed the 4096 MiB pool
+      // ceiling from automatic sizing too, pushing the fixed allocations past
+      // the pinned main heap. A run that may embed keeps that ceiling; one that
+      // cannot embed charges no vector pool at all.
+      const budget = resolveAnalysisResourceBudget({
+        effectiveMemoryBytes: 65_536 * MIB,
+        availableCpus: 24,
+        mainHeapMb: 33000,
+        modelMemoryMb: 0,
+        includeEmbeddings,
+      });
+      expect(budget.mainHeapMb).toBe(33000);
+      expect(budget.embedding.vectorPoolBytes).toBe(includeEmbeddings ? 4096 * MIB : 0);
     },
   );
 });
