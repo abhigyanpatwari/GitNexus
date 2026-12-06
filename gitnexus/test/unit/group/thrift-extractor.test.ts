@@ -236,12 +236,19 @@ service LeakedService {
       });
     });
 
-    it('extracts service from ServiceClient pattern with RpcClient annotation', () => {
-      const result = serviceFromAnnotatedClient('OrderServiceClient', 'OrderRpcClient');
+    it('extracts service from ServiceClient pattern with a Thrift-qualified RpcClient annotation', () => {
+      const result = serviceFromAnnotatedClient(
+        'OrderServiceClient',
+        'com.example.thrift.OrderRpcClient',
+      );
       expect(result).toEqual({
         serviceName: 'OrderService',
         usesGeneratedServiceMember: true,
       });
+    });
+
+    it('rejects an unqualified RpcClient alias', () => {
+      expect(serviceFromAnnotatedClient('OrderServiceClient', 'OrderRpcClient')).toBeNull();
     });
 
     it('extracts service from IClient pattern', () => {
@@ -277,6 +284,23 @@ service LeakedService {
       const result = serviceFromAnnotatedClient('OrderClient', 'NonThriftClient');
       expect(result).toBeNull();
     });
+
+    it.each(['DisabledThriftClient', 'SkippedThriftClient', 'IgnoredThriftClient'])(
+      'returns null for the negating annotation %s',
+      (annotation) => {
+        expect(serviceFromAnnotatedClient('OrderClient', annotation)).toBeNull();
+      },
+    );
+
+    it.each(['NotificationThriftClient', 'NonprofitThriftClient'])(
+      'extracts a service for the positive annotation %s',
+      (annotation) => {
+        expect(serviceFromAnnotatedClient('OrderClient', annotation)).toEqual({
+          serviceName: 'Order',
+          usesGeneratedServiceMember: true,
+        });
+      },
+    );
 
     it('returns null for non-Client type patterns', () => {
       const result = serviceFromAnnotatedClient('OrderService', 'OrderThriftClient');
