@@ -23,10 +23,14 @@ const WORK_HELPER = path.join(
   'scripts',
   'evidence-provenance.mjs',
 );
+// The golden digest covers gitlink commit ids, so a developer's git config
+// (commit.gpgsign adds a signature to every commit) must not reach the fixture.
 const FIXED_GIT_ENV = {
   ...process.env,
   GIT_AUTHOR_DATE: '2026-07-18T00:00:00Z',
   GIT_COMMITTER_DATE: '2026-07-18T00:00:00Z',
+  GIT_CONFIG_GLOBAL: os.devNull,
+  GIT_CONFIG_NOSYSTEM: '1',
 };
 const GENERATED_PLAN_PATH = 'docs/plans/2026-07-18-gitnexus-plan-evidence-fixture-contract.md';
 const NO_EXCLUSION_PLAN_PATH = 'docs/plans/2026-07-18-gitnexus-plan-not-created-plan.md';
