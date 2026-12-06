@@ -2499,11 +2499,12 @@ describe('LocalBackend.callTool', () => {
     ]);
     backend = new LocalBackend();
     await backend.init();
-    mockSymbolRows([
-      { id: 'func:main', name: 'main', type: 'Function', filePath: 'src/index.ts' },
-    ]);
+    mockSymbolRows([{ id: 'func:main', name: 'main', type: 'Function', filePath: 'src/index.ts' }]);
     const bfsSpy = vi
-      .spyOn(backend as unknown as { _runImpactBFS: LocalBackend['_runImpactBFS'] }, '_runImpactBFS')
+      .spyOn(
+        backend as unknown as { _runImpactBFS: LocalBackend['_runImpactBFS'] },
+        '_runImpactBFS',
+      )
       .mockResolvedValue({ byDepth: {} });
 
     await backend.impactByUid('test-project', 'func:main', 'upstream', {
@@ -3191,7 +3192,10 @@ describe('LocalBackend impact mode (KTD1/KTD5/KTD12)', () => {
   it('keeps defaults for an intentionally empty relationship filter', async () => {
     resolveSingleTarget();
     const bfsSpy = vi
-      .spyOn(backend as unknown as { _runImpactBFS: LocalBackend['_runImpactBFS'] }, '_runImpactBFS')
+      .spyOn(
+        backend as unknown as { _runImpactBFS: LocalBackend['_runImpactBFS'] },
+        '_runImpactBFS',
+      )
       .mockResolvedValue({ byDepth: {} });
 
     await backend.callTool('impact', {
