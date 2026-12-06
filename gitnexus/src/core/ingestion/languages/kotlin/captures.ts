@@ -9,30 +9,46 @@ import {
   syntheticCapture,
   type SyntaxNode,
 } from '../../utils/ast-helpers.js';
+import { kotlinClassIdentity } from '../../class-extractors/configs/jvm.js';
 import { getTreeSitterBufferSize } from '../../constants.js';
 import { parseSourceSafe } from '../../../tree-sitter/safe-parse.js';
 import { computeKotlinArityMetadata } from './arity-metadata.js';
 import { splitKotlinImportHeader } from './import-decomposer.js';
 import { recordKotlinCacheHit, recordKotlinCacheMiss } from './cache-stats.js';
-import { normalizeKotlinType } from './interpret.js';
+import { KOTLIN_QUALIFIED_CALLEE_TAG, normalizeKotlinType } from './interpret.js';
 import { synthesizeKotlinReceiverBinding } from './receiver-binding.js';
 import { getKotlinParser, getKotlinScopeQuery } from './query.js';
+import { collectKotlinNameClaims } from './lexical-bindings.js';
 import { markCompanionScope } from './companion-scopes.js';
 import {
   setKotlinClassAnnotationFacts,
   setKotlinSpringAopFacts,
   setKotlinSpringConditionalFacts,
   setKotlinSpringDiFacts,
+  setKotlinSpringDynamicLookupFacts,
+  setKotlinSpringMessageProducerFacts,
+  setKotlinSpringNonHttpHandlerFacts,
+  setKotlinSpringConfigConsumerFacts,
 } from './capture-side-channel.js';
 import { captureKotlinPackageFact } from './package-facts.js';
 import { synthesizeCallableFlowCaptures } from '../../utils/callable-flow-captures.js';
+import { synthesizeLombokAccessorCaptures } from './lombok-synthesizer.js';
 import { captureKotlinSpringDiClassFact, type KotlinSpringDiClassFact } from './spring-di.js';
+import { captureKotlinSpringConfigConsumerFacts } from './spring-config-bindings.js';
+import type { SpringDynamicLookupFact } from '../../frameworks/spring/dynamic-lookups.js';
+import { captureKotlinSpringDynamicLookupFact } from './spring-dynamic-lookup.js';
+import type { SpringMessageProducerFact } from '../../frameworks/spring/message-producers.js';
+import { captureKotlinSpringMessageProducerFact } from './spring-message-producers.js';
 import { synthesizeReceiverChainCapture } from '../../utils/receiver-chain-captures.js';
 import { captureKotlinSpringAopFacts, type KotlinSpringAopFact } from './spring-aop.js';
 import {
   captureKotlinSpringConditionalFacts,
   type KotlinSpringConditionalFact,
 } from './spring-conditionals.js';
+import {
+  captureKotlinSpringNonHttpHandlerFacts,
+  type KotlinSpringNonHttpHandlerFact,
+} from './spring-non-http-handlers.js';
 
 const FUNCTION_DECL_TAGS = ['@declaration.function'] as const;
 
@@ -75,7 +91,47 @@ const KOTLIN_CALLABLE_CAPTURE_OPTIONS = {
     return destination === undefined || source === undefined ? undefined : { destination, source };
   },
   normalizeQualifiedName: (raw: string) => raw.replaceAll('::', '.'),
+  valueAlternatives: (node: SyntaxNode) => kotlinValueAlternatives(node),
 } as const;
+
+const isKotlinComment = (node: SyntaxNode): boolean =>
+  node.type === 'line_comment' || node.type === 'multiline_comment';
+
+const namedNonComments = (node: SyntaxNode): SyntaxNode[] =>
+  node.namedChildren.filter(
+    (child): child is SyntaxNode => child !== null && !isKotlinComment(child),
+  );
+
+/**
+ * Branches of a Kotlin value-selecting expression (#3354). `a ?: b` is a
+ * FIELDLESS `elvis_expression` (positional operands), so the shared
+ * field-based rule never saw it and only the last operand flowed. An
+ * `if_expression` fields its branches as `control_structure_body` wrappers:
+ * a bare branch (`if (c) ::f`) holds the expression directly, a braced one
+ * (`if (c) { ::f }`) nests it one level deeper in a `statements` node. A
+ * branch holding exactly one expression is that expression's value; an
+ * empty or multi-statement block, or an `if` without `else`, keeps the
+ * whole `if` one opaque source.
+ */
+function kotlinValueAlternatives(node: SyntaxNode): readonly SyntaxNode[] | undefined {
+  if (node.type === 'elvis_expression') {
+    const operands = namedNonComments(node);
+    return operands.length === 2 ? operands : undefined;
+  }
+  if (node.type !== 'if_expression') return undefined;
+  const branches: SyntaxNode[] = [];
+  for (const field of ['consequence', 'alternative'] as const) {
+    const body = node.childForFieldName(field);
+    if (body === null) return [node];
+    let values = namedNonComments(body);
+    const [block] = values;
+    if (values.length === 1 && block?.type === 'statements') values = namedNonComments(block);
+    const [value] = values;
+    if (values.length !== 1 || value === undefined) return [node];
+    branches.push(value);
+  }
+  return branches;
+}
 
 export function emitKotlinScopeCaptures(
   sourceText: string,
@@ -99,16 +155,30 @@ export function emitKotlinScopeCaptures(
   const springAopTypeNodeIds = new Set<number>();
   const springConditionalFacts: KotlinSpringConditionalFact[] = [];
   const springDiFacts: KotlinSpringDiClassFact[] = [];
+  const springNonHttpHandlerFacts: KotlinSpringNonHttpHandlerFact[] = [];
+  const springNonHttpHandlerTypeNodeIds = new Set<number>();
   const springDiClassNodeIds = new Set<number>();
+  const springDynamicLookupFacts: SpringDynamicLookupFact[] = [];
+  const springMessageProducerFacts: SpringMessageProducerFact[] = [];
+  const springMemberCallNodeIds = new Set<number>();
   const returnTypes = collectKotlinReturnTypeTexts(tree.rootNode);
   out.push(...synthesizeKotlinLocalAssignmentBindings(tree.rootNode, returnTypes));
-  out.push(...synthesizeKotlinLoopBindings(tree.rootNode, returnTypes));
+  const typedLoopVariables = new Set<number>();
+  out.push(...synthesizeKotlinLoopBindings(tree.rootNode, returnTypes, typedLoopVariables));
   out.push(...synthesizeKotlinSmartCastBindings(tree.rootNode));
   out.push(...synthesizeKotlinLambdaBindings(tree.rootNode, returnTypes));
   out.push(...synthesizeKotlinInheritanceReferences(tree.rootNode));
   out.push(...synthesizeKotlinSecondaryConstructorDeclarations(tree.rootNode));
 
-  for (const match of getKotlinScopeQuery().matches(tree.rootNode)) {
+  const matches = getKotlinScopeQuery().matches(tree.rootNode);
+  const scopeNodes = new Set<number>();
+  for (const match of matches) {
+    for (const capture of match.captures) {
+      if (capture.name.startsWith('scope.')) scopeNodes.add(capture.node.id);
+    }
+  }
+  const nameClaims = collectKotlinNameClaims(tree.rootNode, scopeNodes, typedLoopVariables);
+  for (const match of matches) {
     const grouped: Record<string, Capture> = {};
     // Parallel tag -> captured SyntaxNode map. The query hands us each matched
     // node as capture.node, so anchors resolve via a type-guarded lookup
@@ -122,6 +192,41 @@ export function emitKotlinScopeCaptures(
       groupedNodes[tag] = capture.node;
     }
     if (Object.keys(grouped).length === 0) continue;
+    // Use the structural class ID for same-tail types, including heritage sources.
+    const declaration =
+      groupedNodes['@declaration.class'] ?? groupedNodes['@declaration.interface'];
+    if (declaration !== undefined) {
+      const type = kotlinClassIdentity.resolveContainerTypeOwner(declaration, filePath);
+      if (type) {
+        grouped['@declaration.qualified_name'] = syntheticCapture(
+          '@declaration.qualified_name',
+          declaration,
+          type.name,
+        );
+      }
+    }
+
+    const scopeTag = Object.keys(groupedNodes).find((tag) => tag.startsWith('@scope.'));
+    const scopeNode = scopeTag === undefined ? undefined : groupedNodes[scopeTag];
+    const claims = scopeNode === undefined ? undefined : nameClaims.get(scopeNode.id);
+    if (scopeNode !== undefined && claims !== undefined) {
+      grouped['@scope.name-claims'] = syntheticCapture(
+        '@scope.name-claims',
+        scopeNode,
+        JSON.stringify(claims),
+      );
+    }
+
+    // One visit per member call node: the same invocation can back several
+    // query matches, and both Spring call-shape captures must see it once.
+    const memberCallNode = nodeIfType(groupedNodes['@reference.call.member'], 'call_expression');
+    if (memberCallNode !== null && !springMemberCallNodeIds.has(memberCallNode.id)) {
+      springMemberCallNodeIds.add(memberCallNode.id);
+      const lookupFact = captureKotlinSpringDynamicLookupFact(memberCallNode, filePath);
+      if (lookupFact !== null) springDynamicLookupFacts.push(lookupFact);
+      const producerFact = captureKotlinSpringMessageProducerFact(memberCallNode, filePath);
+      if (producerFact !== null) springMessageProducerFacts.push(producerFact);
+    }
 
     // tree-sitter-kotlin represents both classes and interfaces with
     // `class_declaration`; `object_declaration` is the separate object form.
@@ -130,9 +235,17 @@ export function emitKotlinScopeCaptures(
       nodeIfType(groupedNodes['@scope.class'], 'object_declaration'),
       nodeIfType(groupedNodes['@scope.class'], 'companion_object'),
     ].find((node): node is SyntaxNode => node !== null);
-    if (springAopTypeNode !== undefined && !springAopTypeNodeIds.has(springAopTypeNode.id)) {
-      springAopTypeNodeIds.add(springAopTypeNode.id);
-      springAopFacts.push(...captureKotlinSpringAopFacts(springAopTypeNode, filePath));
+    if (springAopTypeNode !== undefined) {
+      if (!springAopTypeNodeIds.has(springAopTypeNode.id)) {
+        springAopTypeNodeIds.add(springAopTypeNode.id);
+        springAopFacts.push(...captureKotlinSpringAopFacts(springAopTypeNode, filePath));
+      }
+      if (!springNonHttpHandlerTypeNodeIds.has(springAopTypeNode.id)) {
+        springNonHttpHandlerTypeNodeIds.add(springAopTypeNode.id);
+        springNonHttpHandlerFacts.push(
+          ...captureKotlinSpringNonHttpHandlerFacts(springAopTypeNode, filePath),
+        );
+      }
     }
 
     const springDiClassNode = nodeIfType(groupedNodes['@scope.class'], 'class_declaration');
@@ -177,7 +290,13 @@ export function emitKotlinScopeCaptures(
         range: grouped['@scope.companion']!.range,
         kind: 'Class',
       });
-      markCompanionScope(filePath, scopeId);
+      const companion = nodeIfType(groupedNodes['@scope.companion'], 'companion_object');
+      const hasNoSupertypes =
+        companion !== null &&
+        !companion.namedChildren.some(
+          (child) => child?.type === 'delegation_specifier' || child?.type === 'ERROR',
+        );
+      markCompanionScope(filePath, scopeId, hasNoSupertypes);
       continue;
     }
 
@@ -198,13 +317,40 @@ export function emitKotlinScopeCaptures(
     // `@reference.callable`. Rewrite into a call reference so it participates
     // in call-graph resolution: a bare `::member` resolves as a free call;
     // a `Receiver::member` resolves as a member call against the receiver
-    // type. The function/constructor is referenced (not invoked), so no
-    // arity/argument metadata is attached.
+    // type. A free reference's explicit function type can constrain arity;
+    // otherwise there are no invocation arguments to infer it from.
     if (grouped['@reference.callable'] !== undefined) {
       const nameCap = grouped['@reference.name'];
       const callableNode = groupedNodes['@reference.callable'];
       if (nameCap !== undefined && callableNode !== undefined) {
         const receiverCap = grouped['@reference.receiver'];
+        const declaration = callableNode.parent;
+        const variable =
+          declaration?.type === 'property_declaration'
+            ? declaration.namedChildren.find((child) => child.type === 'variable_declaration')
+            : undefined;
+        const expectedType = variable?.namedChildren.find(
+          (child) => child.type === 'function_type',
+        );
+        const expectedParameters = expectedType?.namedChildren.find(
+          (child) => child.type === 'function_type_parameters',
+        );
+        // A typed callable reference carries its expected function arity even
+        // though it has no invocation arguments. Let the existing overload
+        // resolver use that semantic constraint, rather than inventing a call.
+        const arity =
+          receiverCap === undefined &&
+          expectedParameters &&
+          expectedType &&
+          namedNonComments(expectedType)[0]?.id === expectedParameters.id
+            ? {
+                '@reference.arity': syntheticCapture(
+                  '@reference.arity',
+                  callableNode,
+                  String(namedNonComments(expectedParameters).length),
+                ),
+              }
+            : {};
         // The anchor Capture must carry the call-form tag as its `name` —
         // the scope-extractor reads `Capture.name` (not the map key) to
         // classify the reference kind, so re-wrap via nodeToCapture rather
@@ -215,15 +361,43 @@ export function emitKotlinScopeCaptures(
             '@reference.call.member': nodeToCapture('@reference.call.member', callableNode),
             '@reference.name': nameCap,
             '@reference.receiver': receiverCap,
+            ...arity,
           });
         } else {
           out.push({
             '@reference.call.free': nodeToCapture('@reference.call.free', callableNode),
             '@reference.name': nameCap,
+            ...arity,
           });
         }
       }
       continue;
+    }
+
+    if (grouped['@reference.write.member'] !== undefined) {
+      const assignment = groupedNodes['@reference.write.member'];
+      const target = assignment?.firstNamedChild;
+      const receiver = groupedNodes['@reference.receiver'];
+      const name = groupedNodes['@reference.name'];
+      if (target?.type === 'directly_assignable_expression' && receiver && name) {
+        // Assignment chains are flat in this grammar. The query can pair any
+        // preceding child with any suffix; only the base starts a receiver.
+        if (receiver.id !== target.firstNamedChild?.id) continue;
+        const suffix = name.parent;
+        if (!suffix) continue;
+        const prefix = target.text.slice(0, suffix.startIndex - target.startIndex);
+        grouped['@reference.receiver'] = syntheticCapture('@reference.receiver', receiver, prefix);
+        // The original capture names only the base, not this reconstructed
+        // prefix. Do not later encode that shorter AST as the full receiver.
+        delete groupedNodes['@reference.receiver'];
+        if (suffix.id !== target.lastNamedChild?.id) {
+          delete grouped['@reference.write.member'];
+          grouped['@reference.read.member'] = nodeToCapture('@reference.read.member', suffix);
+          // Prefixes are reads, but are not nested navigation_expression nodes.
+          out.push(grouped);
+          continue;
+        }
+      }
     }
 
     if (
@@ -296,6 +470,13 @@ export function emitKotlinScopeCaptures(
             String(arity.requiredParameterCount),
           );
         }
+        if (arity.declaredParameterTypes && fnNode.parent?.type === 'class_body') {
+          grouped['@declaration.declared-parameter-types'] = syntheticCapture(
+            '@declaration.declared-parameter-types',
+            fnNode,
+            JSON.stringify(arity.declaredParameterTypes),
+          );
+        }
         if (arity.parameterTypes !== undefined) {
           grouped['@declaration.parameter-types'] = syntheticCapture(
             '@declaration.parameter-types',
@@ -342,6 +523,14 @@ export function emitKotlinScopeCaptures(
   setKotlinSpringAopFacts(filePath, springAopFacts);
   setKotlinSpringConditionalFacts(filePath, springConditionalFacts);
   setKotlinSpringDiFacts(filePath, springDiFacts);
+  setKotlinSpringDynamicLookupFacts(filePath, springDynamicLookupFacts);
+  setKotlinSpringNonHttpHandlerFacts(filePath, springNonHttpHandlerFacts);
+  setKotlinSpringConfigConsumerFacts(
+    filePath,
+    captureKotlinSpringConfigConsumerFacts(tree.rootNode, filePath),
+  );
+  setKotlinSpringMessageProducerFacts(filePath, springMessageProducerFacts);
+  out.push(...synthesizeLombokAccessorCaptures(tree.rootNode));
   out.push(...synthesizeCallableFlowCaptures(tree.rootNode, KOTLIN_CALLABLE_CAPTURE_OPTIONS));
   return out;
 }
@@ -531,6 +720,7 @@ function kotlinUserTypeNameNode(userType: SyntaxNode): SyntaxNode | null {
 function synthesizeKotlinLoopBindings(
   rootNode: SyntaxNode,
   returnTypes: ReadonlyMap<string, string>,
+  typedVariables: Set<number>,
 ): CaptureMatch[] {
   const out: CaptureMatch[] = [];
   for (const fnNode of descendantsOfType(rootNode, 'function_declaration')) {
@@ -550,6 +740,7 @@ function synthesizeKotlinLoopBindings(
           ? null
           : inferKotlinIterableElementType(iterable, localTypes, returnTypes));
       if (rawType === null || rawType.trim() === '') continue;
+      typedVariables.add(variable.id);
 
       const anchor =
         forNode.namedChildren.find((child) => child.type === 'control_structure_body') ?? forNode;
@@ -999,7 +1190,11 @@ function synthesizeKotlinLocalAssignmentBindings(
     const localTypes = new Map<string, string>();
     for (const prop of descendantsOfType(fnNode, 'property_declaration')) {
       const inferred = inferKotlinPropertyType(prop, localTypes, returnTypes, classMembers);
-      if (inferred === null) continue;
+      if (inferred === null) {
+        const qualified = kotlinPackageQualifiedCallBinding(prop);
+        if (qualified !== null) out.push(qualified);
+        continue;
+      }
       localTypes.set(inferred.name.text, inferred.rawType);
       if (inferred.synthetic) {
         out.push({
@@ -1019,6 +1214,55 @@ function synthesizeKotlinLocalAssignmentBindings(
     }
   }
   return out;
+}
+
+/** A package name by Kotlin's naming convention: lower-case first letter. Class
+ *  and object heads (`Logger.create()`, `Registry.build()`) never match. */
+const KOTLIN_PACKAGE_HEAD_RE = /^\p{Ll}/u;
+
+/**
+ * Capture a dotted, lower-case-headed call as a deferred value. The syntax
+ * alone cannot distinguish a package path from a member call; the semantic
+ * qualified-callee hook owns lexical and implicit-receiver visibility.
+ *
+ * The tag preserves the whole path through interpretation instead of reducing
+ * the function name to a constructor type. Existing typed-local and same-file
+ * class inference runs first, so its resolved values retain their meaning.
+ */
+function kotlinPackageQualifiedCallBinding(prop: SyntaxNode): CaptureMatch | null {
+  const variable = prop.namedChildren.find((child) => child.type === 'variable_declaration');
+  const name = variable?.namedChildren.find((child) => child.type === 'simple_identifier');
+  if (variable === undefined || name === undefined) return null;
+  const value = prop.namedChildren.find(
+    (child) => child.id !== variable.id && child.type !== 'binding_pattern_kind',
+  );
+  if (value?.type !== 'call_expression') return null;
+  const callee = namedNonComments(value)[0];
+  if (callee?.type !== 'navigation_expression') return null;
+  const path = kotlinDottedPath(callee);
+  const head = path?.[0];
+  if (path === null || head === undefined || !KOTLIN_PACKAGE_HEAD_RE.test(head)) return null;
+  return {
+    '@type-binding.constructor': nodeToCapture('@type-binding.constructor', prop),
+    '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
+    '@type-binding.type': syntheticCapture('@type-binding.type', callee, path.join('.')),
+    [KOTLIN_QUALIFIED_CALLEE_TAG]: syntheticCapture(KOTLIN_QUALIFIED_CALLEE_TAG, callee, ''),
+  };
+}
+
+/** `a.b.c` as `['a', 'b', 'c']` when every segment is a plain name joined by
+ *  `.`; `null` for a safe call (`a?.b`), a call or index in the chain, `this`,
+ *  `super`, or anything else that is not a path. */
+function kotlinDottedPath(node: SyntaxNode): string[] | null {
+  if (node.type === 'simple_identifier') return [node.text];
+  if (node.type !== 'navigation_expression') return null;
+  const [receiver, suffix] = namedNonComments(node);
+  if (receiver === undefined || suffix?.type !== 'navigation_suffix') return null;
+  if (suffix.child(0)?.type !== '.') return null;
+  const member = namedNonComments(suffix)[0];
+  if (member?.type !== 'simple_identifier') return null;
+  const head = kotlinDottedPath(receiver);
+  return head === null ? null : [...head, member.text];
 }
 
 interface KotlinClassMembers {
@@ -1113,7 +1357,9 @@ function collectKotlinLocalTypeTexts(
   returnTypes: ReadonlyMap<string, string>,
 ): Map<string, string> {
   const out = new Map<string, string>();
-  for (const node of descendants(fnNode)) {
+  // Preserve declaration order for local inference while skipping expression
+  // nodes that cannot introduce either a parameter or a property binding.
+  for (const node of fnNode.descendantsOfType(['parameter', 'property_declaration'])) {
     if (node.type === 'parameter') {
       const name = descendantsOfType(node, 'simple_identifier')[0];
       const type = node.namedChildren.find((child) => isKotlinTypeNode(child));
@@ -1357,17 +1603,9 @@ function isKotlinTypeNode(node: SyntaxNode): boolean {
 }
 
 function descendantsOfType(node: SyntaxNode, type: string): SyntaxNode[] {
-  return descendants(node).filter((child) => child.type === type);
-}
-
-function descendants(node: SyntaxNode): SyntaxNode[] {
-  const out: SyntaxNode[] = [];
-  for (let i = 0; i < node.namedChildCount; i++) {
-    const child = node.namedChild(i);
-    if (child === null) continue;
-    out.push(child, ...descendants(child));
-  }
-  return out;
+  // Search in native code without materializing every unrelated descendant.
+  // Unlike our descendant-only helper, tree-sitter also returns a matching root.
+  return node.descendantsOfType(type).filter((child) => child.id !== node.id);
 }
 
 function shouldEmitReadMember(navNode: SyntaxNode): boolean {

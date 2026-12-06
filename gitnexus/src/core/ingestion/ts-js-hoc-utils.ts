@@ -1,6 +1,8 @@
 import path from 'node:path';
 
-import type { SyntaxNode } from './utils/ast-helpers.js';
+import type { CaptureMatch } from 'gitnexus-shared';
+import { sourceRangeKey, type SyntaxNode } from './utils/ast-helpers.js';
+import { decodeIdentifierEscapes } from './utils/ecmascript-literals.js';
 
 // Member-expression callees that should never classify a callback-wrapped
 // binding as a top-level Function. This covers callback-taking Array methods
@@ -40,6 +42,10 @@ export const ARRAY_METHOD_HOC_BLOCKLIST = [
   'toReversed',
   'toSpliced',
   'with',
+  'then',
+  'catch',
+  'finally',
+  'from',
 ] as const;
 
 export const ARRAY_METHOD_HOC_BLOCKLIST_SET: ReadonlySet<string> = new Set(
@@ -60,6 +66,82 @@ export const DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST = [
 export const DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST_SET: ReadonlySet<string> = new Set(
   DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST,
 );
+
+export const nodeTimerFunctions: ReadonlySet<string> = new Set([
+  'setTimeout',
+  'setInterval',
+  'setImmediate',
+]);
+const registrationNames = new Set([...DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST, ...nodeTimerFunctions]);
+const nodeGlobalReceivers = new Set(['globalThis', 'global']);
+const globalReceivers = new Set(['globalThis', 'window', 'self', 'global']);
+const registrationHandles = new WeakMap<SyntaxNode['tree'], ReadonlySet<number>>();
+
+/** Which ambient binding would make this direct call a host callback registration? */
+export function registrationGlobal(callee: SyntaxNode | null): string | undefined {
+  if (callee?.type === 'identifier') {
+    const name = decodeIdentifierEscapes(callee.text);
+    if (registrationNames.has(name)) return name;
+  }
+  if (callee?.type !== 'member_expression') return undefined;
+  const property = callee.childForFieldName('property');
+  if (!property) return undefined;
+  const member = decodeIdentifierEscapes(property.text);
+  if (!registrationNames.has(member)) return undefined;
+  const object = callee.childForFieldName('object');
+  if (object?.type !== 'identifier') return undefined;
+  const name = decodeIdentifierEscapes(object.text);
+  const receivers = DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST_SET.has(member)
+    ? globalReceivers
+    : nodeGlobalReceivers;
+  return receivers.has(name) ? name : undefined;
+}
+
+/** Scope extraction may reparse a worker tree whose grammar differs (TS vs TSX). */
+function registrationStructureTree(
+  root: SyntaxNode,
+  cachedTree: unknown,
+): SyntaxNode['tree'] | undefined {
+  if (!cachedTree || root.tree === cachedTree) return undefined;
+  const other = (cachedTree as SyntaxNode['tree']).rootNode;
+  return other?.startIndex === root.startIndex && other.text === root.text ? other.tree : undefined;
+}
+
+export function clearRegistrationHandles(root: SyntaxNode, cachedTree?: unknown): void {
+  registrationHandles.delete(root.tree);
+  if (cachedTree && registrationHandles.has(cachedTree as SyntaxNode['tree'])) {
+    const other = registrationStructureTree(root, cachedTree);
+    if (other) registrationHandles.delete(other);
+  }
+}
+
+/** Drop only the callable capture; the declaration's value and callback scopes remain. */
+export function omitRegistrationFunctions(
+  root: SyntaxNode,
+  handles: ReadonlyMap<number, string>,
+  captures: CaptureMatch[],
+  cachedTree?: unknown,
+): void {
+  const positions = new Set(handles.keys());
+  registrationHandles.set(root.tree, positions);
+  const other = registrationStructureTree(root, cachedTree);
+  if (other) registrationHandles.set(other, positions);
+  const ranges = new Set(handles.values());
+  let kept = 0;
+  for (const match of captures) {
+    const name = match['@declaration.name'];
+    if (match['@declaration.function'] && name && ranges.has(sourceRangeKey(name.range))) continue;
+    captures[kept++] = match;
+  }
+  captures.length = kept;
+}
+
+export function isRegistrationHandle(declarator: SyntaxNode | null | undefined): boolean {
+  return (
+    declarator?.type === 'variable_declarator' &&
+    registrationHandles.get(declarator.tree)?.has(declarator.startIndex) === true
+  );
+}
 
 export const ARRAY_CALLBACK_METHODS: ReadonlySet<string> = new Set([
   'map',
@@ -86,10 +168,109 @@ export const ARRAY_METHOD_NOT_ANY_OF_PREDICATE = buildNotAnyOfPredicate(
   ARRAY_METHOD_HOC_BLOCKLIST,
 );
 
-export const DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE = buildNotAnyOfPredicate(
-  'hoc',
-  DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST,
-);
+// Keep the graph declaration on its binding and the identity on the wrapped callable.
+export const lexicalHocDefinitionQuery = `
+(lexical_declaration
+  (variable_declarator
+    name: (identifier) @name
+    value: (call_expression
+      function: (identifier)
+      arguments: (arguments [(arrow_function) (function_expression)] @callable)))) @definition.function
+
+(lexical_declaration
+  (variable_declarator
+    name: (identifier) @name
+    value: (call_expression
+      function: (member_expression property: (property_identifier) @callee)
+      arguments: (arguments [(arrow_function) (function_expression)] @callable)))
+  ${ARRAY_METHOD_NOT_ANY_OF_PREDICATE}) @definition.function`;
+
+// `#not-any-of?` cannot share a query with another `#not-any-of?` on a
+// different capture: the earlier predicate is ignored. Pair-HOC rules already
+// use `#not-any-of? @callee`, so the identifier blocklist is `#not-eq?`
+// chains on `@hoc` instead. Same names, same capture.
+export const DEFAULT_EXPORT_IDENTIFIER_NOT_ANY_OF_PREDICATE =
+  DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST.map((value) => `(#not-eq? @hoc "${value}")`).join('\n  ');
+
+/**
+ * Wrapper chains (outermost first) a callable initializer may sit under and
+ * still bind the declared name: `const F = (fn)`, and each assertion
+ * (`fn as T`, `fn satisfies T`, `fn!`) bare, around the parenthesized arrow it
+ * needs (`((p) => …) as FC`), inside one more pair of parentheses
+ * (`(fn as T)`), or both (`((() => …)!)`). A query has a fixed depth, so
+ * stacked assertions and further redundant parentheses, which formatters
+ * remove, are not followed: every extra nesting level multiplies the query.
+ * JavaScript has only the parentheses.
+ */
+export const TS_INITIALIZER_WRAPPERS: readonly (readonly string[])[] = [
+  ['parenthesized_expression'],
+  ...['as_expression', 'satisfies_expression', 'non_null_expression'].flatMap((assertion) => [
+    [assertion],
+    [assertion, 'parenthesized_expression'],
+    ['parenthesized_expression', assertion],
+    ['parenthesized_expression', assertion, 'parenthesized_expression'],
+  ]),
+];
+export const JS_INITIALIZER_WRAPPERS: readonly (readonly string[])[] = [
+  ['parenthesized_expression'],
+];
+
+/**
+ * Declaration patterns for a callable initializer under one wrapper chain: a
+ * function / arrow / generator expression, or one HOC call around an inline
+ * function (`forwardRef((p, r) => …) as FC`). The same shapes the plain
+ * `variable_declarator` rules declare as Functions; nested HOCs stay out,
+ * as there. `name` / `fn` / `definition` are the query's own capture names
+ * (`fn` and `definition` may be empty). `exportVariants` adds the
+ * `export_statement` forms the definition queries use so an exported binding's
+ * `@definition.const` twin is claimed by the Function (#2687).
+ */
+export function wrappedCallableDeclarationQueries(
+  chains: readonly (readonly string[])[],
+  captures: {
+    readonly name: string;
+    readonly fn: string;
+    readonly definition: string;
+    readonly exportVariants?: boolean;
+  },
+): string {
+  // Only the first argument: a wrapper's later inline function is a helper
+  // (`memo(Card, (prev, next) => …)`'s comparator), not the value it returns.
+  // Comments are named nodes, so the anchor steps over them explicitly.
+  const fn = `. (comment)* . [(arrow_function) (function_expression)]${captures.fn}`;
+  const values: { value: string; predicate: string }[] = [
+    {
+      value: `[(arrow_function) (function_expression) (generator_function)]${captures.fn}`,
+      predicate: '',
+    },
+    {
+      // Timer callees return a handle, not a component: `setTimeout(() => …)`
+      // is not a Function, so the wrapped form must not become one either.
+      // `#not-eq?` compares the raw spelling; an escaped one is a registration
+      // handle (`registrationGlobal` decodes it), dropped as in the bare form.
+      value: `(call_expression function: (identifier) @wrap.callee arguments: (arguments ${fn}))`,
+      predicate: DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST.map(
+        (name) => `(#not-eq? @wrap.callee "${name}")`,
+      ).join(' '),
+    },
+    {
+      value: `(call_expression function: (member_expression property: (property_identifier) @callee) arguments: (arguments ${fn}))`,
+      predicate: ARRAY_METHOD_NOT_ANY_OF_PREDICATE,
+    },
+  ];
+  const patterns: string[] = [];
+  for (const chain of chains)
+    for (const { value, predicate } of values)
+      for (const declaration of ['lexical_declaration', 'variable_declaration']) {
+        const wrapped = chain.reduceRight((inner, wrapper) => `(${wrapper} ${inner})`, value);
+        const declarator = `(variable_declarator\n    name: (identifier) ${captures.name}\n    value: ${wrapped})`;
+        const pattern = `(${declaration}\n  ${declarator}\n  ${predicate})`;
+        patterns.push(`${pattern}${captures.definition}`);
+        if (captures.exportVariants)
+          patterns.push(`(export_statement\n  declaration: ${pattern})${captures.definition}`);
+      }
+  return patterns.join('\n\n');
+}
 
 export function deriveDefaultExportHocName(filePath: string): string {
   const normalized = filePath.replace(/\\/g, '/');
@@ -125,5 +306,131 @@ export function isBlockedDefaultExportHoc(node: SyntaxNode): boolean {
   if (callExpr === null || callExpr?.type !== 'call_expression') return false;
 
   const callee = callExpr.childForFieldName?.('function');
-  return callee?.type === 'identifier' && DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST_SET.has(callee.text);
+  if (callee?.type === 'identifier' && DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST_SET.has(callee.text))
+    return true;
+  // A component wrapper's first argument is the component; an inline function
+  // after it is a helper (a comparator), not the export: `memo(Card, cmp)`,
+  // `memo((p) => …, cmp)`, `memo(forwardRef((p, r) => …), cmp)`. Other calls
+  // (`hoc(options, () => …)`) keep the inline function as the default.
+  const [first] = callArguments(callExpr) ?? [];
+  return first !== undefined && first.id !== node.id && isComponentWrapperCallee(callee);
+}
+
+/** Expression wrappers that leave the exported value unchanged. */
+const TRANSPARENT_EXPRESSIONS: ReadonlySet<string> = new Set([
+  'parenthesized_expression',
+  'as_expression',
+  'satisfies_expression',
+  'non_null_expression',
+]);
+
+/** `(x)`, `x as T`, `x satisfies T`, `x!` → `x`. */
+export function unwrapTransparentExpression(node: SyntaxNode): SyntaxNode {
+  let current = node;
+  while (TRANSPARENT_EXPRESSIONS.has(current.type) && current.namedChildren[0] !== undefined)
+    current = current.namedChildren[0];
+  return current;
+}
+
+/** Wrappers that return a component standing in for their first argument. */
+const COMPONENT_WRAPPERS: ReadonlySet<string> = new Set(['memo', 'forwardRef', 'observer']);
+/** Factories whose result is such a wrapper: `connect(mapState)(Card)`. */
+const HOC_FACTORIES: ReadonlySet<string> = new Set(['connect', 'compose', 'inject']);
+const HOC_NAME = /^with[A-Z]/;
+
+/** `memo`, `React.memo` → `memo`; anything else has no static name. */
+function calleeName(callee: SyntaxNode | null): string | undefined {
+  const node = callee?.type === 'member_expression' ? callee.childForFieldName('property') : callee;
+  return node?.type === 'identifier' || node?.type === 'property_identifier'
+    ? decodeIdentifierEscapes(node.text)
+    : undefined;
+}
+
+/**
+ * Does this callee return a wrapped version of its first argument? Known
+ * wrappers (`memo`, `React.memo`, `forwardRef`, `observer`), `withX` HOCs, and
+ * the HOC a known factory returns (`connect(m)(Card)`, `withStyles(s)(Card)`).
+ * Any other call may build a value from the argument (`createElement(Card)`,
+ * `createApp(config)(App)`), which is not the argument itself.
+ */
+function isComponentWrapperCallee(callee: SyntaxNode | null): boolean {
+  if (callee?.type === 'call_expression') {
+    const factory = calleeName(callee.childForFieldName('function'));
+    return factory !== undefined && (HOC_FACTORIES.has(factory) || HOC_NAME.test(factory));
+  }
+  const name = calleeName(callee);
+  return name !== undefined && (COMPONENT_WRAPPERS.has(name) || HOC_NAME.test(name));
+}
+
+function callArguments(call: SyntaxNode): SyntaxNode[] | undefined {
+  const args = call.childForFieldName('arguments');
+  if (args?.type !== 'arguments') return undefined;
+  return args.namedChildren.filter((arg) => arg.type !== 'comment');
+}
+
+/**
+ * Follow first arguments through component wrappers and `as` / `satisfies` /
+ * parentheses / `!`: `(memo(forwardRef(x)) as T)` → `x`. Undefined at any
+ * other call, which may build a different value.
+ */
+export function unwrapComponentWrappers(node: SyntaxNode): SyntaxNode | undefined {
+  let current = unwrapTransparentExpression(node);
+  while (current.type === 'call_expression') {
+    if (!isComponentWrapperCallee(current.childForFieldName('function'))) return undefined;
+    const [first] = callArguments(current) ?? [];
+    if (first === undefined) return undefined;
+    current = unwrapTransparentExpression(first);
+  }
+  return current;
+}
+
+// Core check on a call expression: does it register a callback with a built-in
+// that never stores the callback as a named callable? Identifier callees
+// (timers/microtasks) use the export-default blocklist; member callees use the
+// array/promise-method blocklist. Only calls that actually receive a function
+// argument qualify.
+export function isBlockedCallbackRegistrationCall(
+  callExpr: SyntaxNode | null | undefined,
+): boolean {
+  if (callExpr === null || callExpr === undefined || callExpr.type !== 'call_expression') {
+    return false;
+  }
+
+  const callee = callExpr.childForFieldName?.('function');
+  let blocked = false;
+  if (callee?.type === 'identifier') {
+    blocked = DEFAULT_EXPORT_IDENTIFIER_BLOCKLIST_SET.has(callee.text);
+  } else if (callee?.type === 'member_expression') {
+    const property = callee.childForFieldName?.('property');
+    blocked =
+      property?.type === 'property_identifier' && ARRAY_METHOD_HOC_BLOCKLIST_SET.has(property.text);
+  }
+  if (!blocked) return false;
+
+  const args = callExpr.childForFieldName?.('arguments');
+  return (
+    args !== null &&
+    args !== undefined &&
+    args.namedChildren.some(
+      (child) => child.type === 'arrow_function' || child.type === 'function_expression',
+    )
+  );
+}
+
+// Pair-value form: { timer: setTimeout(() => ..., 100) } binds a handle and
+// { visible: items.filter(...) } binds a value - neither is a callable. The
+// capture emitters enforce the blocklists emit-side so the guarantee does not
+// depend on query-predicate sharing behavior in node-tree-sitter 0.21
+// (implicit-global stringValues across compiled queries). node is the
+// arrow/function captured inside the call's arguments; the registration call
+// is two hops up and must sit directly in pair-value position.
+export function isBlockedPairCallbackRegistration(node: SyntaxNode): boolean {
+  const args = node.parent;
+  if (args === null || args.type !== 'arguments') return false;
+
+  const callExpr = args.parent;
+  if (callExpr === null || callExpr.type !== 'call_expression') return false;
+  if (callExpr.parent?.type !== 'pair') return false;
+
+  return isBlockedCallbackRegistrationCall(callExpr);
 }

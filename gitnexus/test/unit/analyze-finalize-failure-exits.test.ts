@@ -32,6 +32,19 @@ import {
   type MockInstance,
 } from 'vitest';
 
+vi.mock('../../src/core/analyze-write-preflight.js', async (importOriginal) => ({
+  ...(await importOriginal<typeof import('../../src/core/analyze-write-preflight.js')>()),
+  preflightAnalyzeStorage: vi.fn(async () => undefined),
+}));
+vi.mock('node:v8', async (importOriginal) => {
+  const actual = await importOriginal<typeof import('node:v8')>();
+  const mocked = {
+    ...actual,
+    getHeapStatistics: () => ({ ...actual.getHeapStatistics(), heap_size_limit: 1024 ** 3 }),
+  };
+  return { ...mocked, default: mocked };
+});
+
 const {
   runFullAnalysisMock,
   assertAnalysisFinalizedMock,
@@ -62,7 +75,12 @@ vi.mock('../../src/core/lbug/lbug-adapter.js', () => ({
   isLbugReady: isLbugReadyMock,
 }));
 vi.mock('../../src/storage/repo-manager.js', () => ({
-  getStoragePaths: vi.fn(() => ({ storagePath: '.gitnexus', lbugPath: '.gitnexus/lbug' })),
+  loadMeta: vi.fn(async () => null),
+  getStoragePaths: vi.fn(() => ({
+    storagePath: '.gitnexus',
+    lbugPath: '.gitnexus/lbug',
+    metaPath: '.gitnexus/gitnexus.json',
+  })),
   getGlobalRegistryPath: vi.fn(() => 'registry.json'),
   RegistryNameCollisionError: class RegistryNameCollisionError extends Error {},
   AnalysisNotFinalizedError,
@@ -79,6 +97,8 @@ vi.mock('../../src/core/ingestion/utils/max-file-size.js', () => ({
 
 // Imported ONCE (not re-imported per test) — see the worker-safety note above.
 import { analyzeCommand } from '../../src/cli/analyze.js';
+import { cliError } from '../../src/cli/cli-message.js';
+import { IndexLockTimeoutError, type LockRecord } from '../../src/storage/index-lock.js';
 
 describe('analyzeCommand — finalize-failure must terminate, not hang (#2264 P1)', () => {
   // Snapshot the fatal-handler listeners present BEFORE this file ran (vitest's
@@ -89,13 +109,6 @@ describe('analyzeCommand — finalize-failure must terminate, not hang (#2264 P1
   let savedNodeOptions: string | undefined;
 
   beforeAll(() => {
-    // analyzeCommand calls ensureHeap(), which RE-EXECS the process — spawning
-    // `node <heap-flags> <argv>` where argv is vitest's, killing the forked
-    // worker — UNLESS NODE_OPTIONS already carries a heap cap (analyze.ts:498).
-    // Locally a high V8 heap-size-limit also short-circuits it (analyze.ts:501),
-    // which is why this only crashed on the memory-constrained CI runner. Pre-set
-    // the cap so ensureHeap returns early — the same workaround cli-e2e uses
-    // (#2264 CI). Restored in afterAll so a reused worker's later files are clean.
     savedNodeOptions = process.env.NODE_OPTIONS;
     process.env.NODE_OPTIONS = `${process.env.NODE_OPTIONS ?? ''} --max-old-space-size=8192`.trim();
     // Mock process.exit for the WHOLE file — a fatal handler firing between tests
@@ -143,6 +156,40 @@ describe('analyzeCommand — finalize-failure must terminate, not hang (#2264 P1
     // Don't leak a non-zero exit code to the forked worker's natural exit.
     process.exitCode = 0;
   });
+
+  it.each([undefined, '/repo/.gitnexus/analyze.lock.guard'])(
+    'renders the correct lock recovery instructions for guard=%s',
+    async (guardPath) => {
+      vi.mocked(cliError).mockClear();
+      const holder: LockRecord = {
+        v: 1,
+        pid: 123,
+        hostname: 'host',
+        startTime: null,
+        token: 'owner',
+        invocationId: 'owner',
+        acquiredAt: '',
+      };
+      const error = new IndexLockTimeoutError(holder, 30000, guardPath === undefined, guardPath);
+      runFullAnalysisMock.mockRejectedValue(error);
+      await analyzeCommand(undefined, {});
+      expect(process.exitCode).toBe(1);
+      if (guardPath) {
+        expect(cliError).toHaveBeenCalledWith(error.message, {
+          recoveryHint: 'index-lock-guard-recovery',
+          guardPath,
+        });
+        expect(error.message).not.toContain('GITNEXUS_INDEX_LOCK_TIMEOUT_MS');
+        expect(error.message).toContain('quiesced recovery');
+      } else {
+        expect(cliError).toHaveBeenCalledWith(
+          expect.stringContaining('GITNEXUS_INDEX_LOCK_TIMEOUT_MS'),
+          { recoveryHint: 'index-lock-timeout', holderPid: 123 },
+        );
+      }
+      expect(assertAnalysisFinalizedMock).not.toHaveBeenCalled();
+    },
+  );
 
   it('force-exits when native handles are still open (isLbugReady true)', async () => {
     isLbugReadyMock.mockReturnValue(true);

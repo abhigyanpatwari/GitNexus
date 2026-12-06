@@ -15,7 +15,24 @@ import type { CaptureMatch, ParsedImport, ParsedTypeBinding, TypeRef } from 'git
 
 // ─── interpretImport ──────────────────────────────────────────────────────
 
-export function interpretCsharpImport(captures: CaptureMatch): ParsedImport | null {
+export type CsharpParsedImport = ParsedImport & {
+  readonly writtenTarget?: string;
+  readonly importsMembers?: boolean;
+  readonly externalAlias?: boolean;
+};
+
+export function interpretCsharpImport(captures: CaptureMatch): CsharpParsedImport | null {
+  const external = captures['@import.external-alias']?.text;
+  if (external) {
+    return {
+      kind: 'alias',
+      localName: external,
+      alias: external,
+      importedName: '*',
+      targetRaw: external + '::',
+      externalAlias: true,
+    };
+  }
   const kindCap = captures['@import.kind'];
   const sourceCap = captures['@import.source'];
   const nameCap = captures['@import.name'];
@@ -23,6 +40,11 @@ export function interpretCsharpImport(captures: CaptureMatch): ParsedImport | nu
 
   const kind = kindCap?.text;
   if (kind === undefined || sourceCap === undefined) return null;
+  const writtenTarget = captures['@import.written-target']?.text;
+  const modifiers = {
+    ...(captures['@import.global'] ? { global: true } : {}),
+    ...(writtenTarget ? { writtenTarget } : {}),
+  };
 
   switch (kind) {
     case 'namespace': {
@@ -34,6 +56,7 @@ export function interpretCsharpImport(captures: CaptureMatch): ParsedImport | nu
         localName: nameCap?.text ?? sourceCap.text.split('.').pop() ?? sourceCap.text,
         importedName: sourceCap.text,
         targetRaw: sourceCap.text,
+        ...modifiers,
       };
     }
     case 'alias': {
@@ -47,6 +70,7 @@ export function interpretCsharpImport(captures: CaptureMatch): ParsedImport | nu
         importedName,
         alias: aliasCap.text,
         targetRaw: sourceCap.text,
+        ...modifiers,
       };
     }
     case 'static': {
@@ -60,9 +84,11 @@ export function interpretCsharpImport(captures: CaptureMatch): ParsedImport | nu
       const lastSegment = sourceCap.text.split('.').pop() ?? sourceCap.text;
       return {
         kind: 'namespace',
+        importsMembers: true,
         localName: lastSegment,
         importedName: sourceCap.text,
         targetRaw: sourceCap.text,
+        ...modifiers,
       };
     }
     default:
@@ -77,10 +103,28 @@ export function interpretCsharpTypeBinding(captures: CaptureMatch): ParsedTypeBi
   const typeCap = captures['@type-binding.type'];
   if (nameCap === undefined || typeCap === undefined) return null;
 
-  // Strip nullable suffix (`User?` → `User`), single-arg generic wrapper
-  // (`List<User>` → `User`), and qualifier (`System.User` → `User`) so
-  // receiver-typed resolution treats these identically.
-  const rawType = stripQualifier(stripGeneric(stripNullable(typeCap.text.trim())));
+  // Other bindings retain their existing nullable, wrapper and qualifier
+  // normalization. Nullable field bindings keep wrappers as receiver types.
+  const withoutNullable = stripNullable(typeCap.text.trim());
+  // Qualified nullable fields need namespace-aware type lookup. The generic
+  // receiver fallback can otherwise borrow an unrelated unique tail name.
+  // Leave these unbound until the provider can establish the written owner.
+  if (captures['@type-binding.nullable-field'] !== undefined) {
+    // Comments can contain punctuation that is not part of the type.
+    const qualificationText = withoutNullable.replace(/\/\*[\s\S]*?\*\/|\/\/[^\r\n]*/g, '');
+    let depth = 0;
+    for (const char of qualificationText) {
+      if (char === '<') depth++;
+      else if (char === '>') depth = Math.max(0, depth - 1);
+      // A qualifier inside a generic argument does not qualify the receiver.
+      else if (char === '.' && depth === 0) return null;
+    }
+  }
+  // A nullable wrapper field is not its element: List<User> is not User.
+  const rawType =
+    captures['@type-binding.nullable-field'] !== undefined
+      ? withoutNullable
+      : stripQualifier(stripGeneric(withoutNullable));
 
   // Anchor captures distinguish the source of the binding. Order
   // matters: more-specific anchors take precedence.

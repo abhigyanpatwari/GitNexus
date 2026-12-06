@@ -9,7 +9,14 @@ import type { LocalBackend } from './local/local-backend.js';
 import { checkStaleness } from './staleness.js';
 import { loadMeta } from '../storage/repo-manager.js';
 import { ANALYZER_RUNNER_IDENTITY_SCHEMA_VERSION } from '../core/analyzer-identity.js';
-import { getIndexIncompleteReasons } from '../core/index-freshness.js';
+import { getIndexIncompleteReasons, getGraphIncompleteReasons } from '../core/index-freshness.js';
+import { readEmbeddingJobProgress } from '../storage/embedding-job-progress.js';
+import { readIndexCapabilities } from '../storage/index-capabilities.js';
+import {
+  checkoutIsDirectory,
+  contentRetentionFromMeta,
+  isFullSourceAvailable,
+} from '../core/content-retention.js';
 
 export interface ResourceDefinition {
   uri: string;
@@ -97,7 +104,26 @@ export function getResourceTemplates(): ResourceTemplate[] {
     {
       uriTemplate: 'gitnexus://group/{name}/status',
       name: 'Group Index Status',
-      description: 'Per-repo index and contract-registry staleness for a repository group',
+      // The payload is a bare serialization, so nothing in it says which of
+      // three states a reader is looking at. Both distinctions below are
+      // additive fields whose meaning is invisible without this: `missing`
+      // alone cannot separate "not registered" from "registry unreadable", and
+      // an omitted `unreadableRepos` key looks exactly like a measured zero.
+      description:
+        'Per-repo index and contract-registry staleness for a repository group. ' +
+        'Every configured repo carries both `missing` and `unresolvable`: a repo genuinely absent ' +
+        'from the global registry is missing:true with unresolvable:false; a repo whose registry ' +
+        'entry could not be read or resolved is unresolvable:true with an unresolvableReason ' +
+        '(missing stays true there too, so a consumer written before the split still sees every ' +
+        'unusable repo); a healthy repo is neither. The group-level unreadableRepos list is ' +
+        'three-state, and an ABSENT key is not an empty one: absent means the last sync never ' +
+        'recorded which repos it could read (provenance unknown — treat cross-repo answers for ' +
+        'this group as a floor), an empty list means the sync measured none, and a populated list ' +
+        'names the repos whose contracts are missing from the registry. suppressedMatchStages is ' +
+        'three-state the same way: absent is a registry predating the field, an empty list means ' +
+        'the sync skipped no matching stage, and a populated list names stages it was ASKED to ' +
+        'skip — those cross-link counts are a lower bound by request, and the remedy is to re-sync ' +
+        'without that flag rather than to repair a repo.',
       mimeType: 'text/yaml',
     },
   ];
@@ -289,20 +315,15 @@ async function getReposResource(backend: LocalBackend): Promise<string> {
       lines.push(`    files: ${repo.stats.files || 0}`);
       lines.push(`    symbols: ${repo.stats.nodes || 0}`);
       lines.push(`    processes: ${repo.stats.processes || 0}`);
-      if (repo.stats.parserCoverage?.unsupportedFiles) {
-        lines.push(`    unsupported_files: ${repo.stats.parserCoverage.unsupportedFiles}`);
-      }
-      if (repo.stats.parserCoverage?.unavailableParserFiles) {
-        lines.push(
-          `    unavailable_parser_files: ${repo.stats.parserCoverage.unavailableParserFiles}`,
-        );
-      }
     }
   }
 
   if (repos.length > 1) {
     lines.push('');
-    lines.push('# Multiple repos indexed. Use repo parameter in tool calls:');
+    lines.push(
+      '# Multiple repos indexed. Read-only tools may omit repo when an MCP default is configured or GitNexus process.cwd() is inside one listed path without crossing an unindexed nested Git checkout.',
+    );
+    lines.push('# Otherwise—and for mutating tools without an MCP default—pass repo explicitly:');
     lines.push(`# query({search_query: "auth", repo: "${repos[0].name}"})`);
   }
 
@@ -332,7 +353,7 @@ async function getContextResource(backend: LocalBackend, repoName?: string): Pro
 
   // Check staleness using the current on-disk lastCommit (not the cached handle)
   const repoPath = repo.repoPath;
-  const lastCommit = freshMeta?.lastCommit ?? repo.lastCommit ?? 'HEAD';
+  const lastCommit = freshMeta?.lastCommit ?? repo.lastCommit ?? '';
   const staleness = repoPath
     ? checkStaleness(repoPath, lastCommit)
     : { isStale: false, commitsBehind: 0 };
@@ -348,11 +369,33 @@ async function getContextResource(backend: LocalBackend, repoName?: string): Pro
   // receipt intact lets agents compare every identity field without parsing a
   // lossy human rendering; null explicitly means legacy/unknown provenance.
   lines.push('');
+  const contentRetention = contentRetentionFromMeta(freshMeta);
+  const sourceAvailable = isFullSourceAvailable(
+    contentRetention,
+    repo.repoPath ? await checkoutIsDirectory(repo.repoPath) : false,
+  );
+
   lines.push('index:');
   lines.push(`  commit: ${JSON.stringify(lastCommit)}`);
   lines.push(`  indexed_at: ${JSON.stringify(freshMeta?.indexedAt ?? null)}`);
+  lines.push(`  storage_path: ${JSON.stringify(repo.storagePath)}`);
+  lines.push(`  content_retention: ${JSON.stringify(contentRetention)}`);
+  lines.push(`  source_available: ${JSON.stringify(sourceAvailable)}`);
   lines.push(`  runner_identity: ${JSON.stringify(freshMeta?.runnerIdentity ?? null)}`);
   lines.push(`  incomplete_reasons: ${JSON.stringify(incompleteReasons)}`);
+  lines.push(`  graph_incomplete_reasons: ${JSON.stringify(getGraphIncompleteReasons(freshMeta))}`);
+  const embeddingProgress = await readEmbeddingJobProgress(repo.storagePath, freshMeta);
+  if (embeddingProgress) lines.push(`  embedding_progress: ${JSON.stringify(embeddingProgress)}`);
+  const capabilities = await readIndexCapabilities(repo.storagePath, freshMeta);
+  if (capabilities) lines.push(`  capabilities: ${JSON.stringify(capabilities)}`);
+  lines.push(`  spring_actuator: ${JSON.stringify(freshMeta?.springActuator ?? null)}`);
+  // Surfaced beside the Actuator flag, and it matters more than that one does:
+  // Actuator only annotates nodes the source pass already found, whereas
+  // document reading MINTS destinations and edges that have no code site at
+  // all. Without this line an agent reading the context sees `Destination`
+  // nodes rooted at `asyncapi:`-prefixed pseudo-files with nothing to say where
+  // they came from.
+  lines.push(`  asyncapi_spec: ${JSON.stringify(freshMeta?.asyncApiSpec ?? null)}`);
   const indexedRunnerSchema = (freshMeta?.runnerIdentity as { schemaVersion?: unknown } | undefined)
     ?.schemaVersion;
   lines.push(
@@ -370,33 +413,6 @@ async function getContextResource(backend: LocalBackend, repoName?: string): Pro
   lines.push(`  files: ${freshStats?.files ?? context.stats.fileCount}`);
   lines.push(`  symbols: ${freshStats?.nodes ?? context.stats.functionCount}`);
   lines.push(`  processes: ${freshStats?.processes ?? context.stats.processCount}`);
-
-  const pc = freshStats?.parserCoverage ?? context.parserCoverage;
-  if (pc && (pc.unsupportedFiles > 0 || pc.unavailableParserFiles > 0)) {
-    lines.push('');
-    lines.push('parser_coverage:');
-    lines.push(`  total_files: ${pc.totalFiles}`);
-    lines.push(`  supported: ${pc.supportedFiles}`);
-    lines.push(`  unsupported: ${pc.unsupportedFiles}`);
-    if (pc.unavailableParserFiles > 0) {
-      lines.push(`  unavailable_parser: ${pc.unavailableParserFiles}`);
-    }
-    if (pc.unsupportedByExtension.length > 0) {
-      lines.push('  unsupported_by_extension:');
-      for (const ext of pc.unsupportedByExtension.slice(0, 10)) {
-        lines.push(`    - extension: "${ext.extension}"`);
-        lines.push(`      count: ${ext.count}`);
-      }
-    }
-    if (pc.unavailableByLanguage.length > 0) {
-      lines.push('  unavailable_by_language:');
-      for (const lang of pc.unavailableByLanguage.slice(0, 10)) {
-        lines.push(`    - language: "${lang.language}"`);
-        lines.push(`      count: ${lang.count}`);
-      }
-    }
-  }
-
   lines.push('');
   lines.push('tools_available:');
   lines.push('  - query: Process-grouped code intelligence (execution flows related to a concept)');
@@ -406,7 +422,9 @@ async function getContextResource(backend: LocalBackend, repoName?: string): Pro
     '  - explain: Persisted taint findings — source→sink data flows with per-hop variables (requires analyze --pdg)',
   );
   lines.push('  - detect_changes: Git-diff impact analysis (what do your changes affect)');
-  lines.push('  - rename: Multi-file coordinated rename with confidence tags');
+  lines.push(
+    '  - rename: Semantic rename; previews by default (dry_run omitted/true), dry_run: false with the preview plan_token applies its exact reviewed edits in the selected project',
+  );
   lines.push('  - cypher: Raw graph queries');
   lines.push('  - list_repos: Discover all indexed repositories');
   lines.push('');
@@ -424,7 +442,12 @@ async function getContextResource(backend: LocalBackend, repoName?: string): Pro
   lines.push(
     '  - gitnexus://group/{name}/contracts: Group contract registry (optional ?type=&repo=&unmatchedOnly=)',
   );
-  lines.push('  - gitnexus://group/{name}/status: Group index / contract staleness');
+  lines.push(
+    '  - gitnexus://group/{name}/status: Group index / contract staleness — separates a repo absent ' +
+      'from the registry (missing, not unresolvable) from one whose entry could not be read ' +
+      '(unresolvable + unresolvableReason), and carries unreadableRepos as absent=never recorded / ' +
+      'empty=measured none / populated=named',
+  );
 
   return lines.join('\n');
 }
@@ -559,7 +582,7 @@ example_queries:
   find_community_members: |
     MATCH (s)-[:CodeRelation {type: 'MEMBER_OF'}]->(c:Community)
     WHERE c.heuristicLabel = "Auth"
-    RETURN s.name, labels(s)[0] AS type
+    RETURN s.name, labels(s) AS type
   
   trace_process: |
     MATCH (s)-[r:CodeRelation {type: 'STEP_IN_PROCESS'}]->(p:Process)
@@ -686,7 +709,7 @@ async function getSetupResource(backend: LocalBackend): Promise<string> {
       '| `context` | 360-degree symbol view — categorized refs, processes it participates in |',
       '| `impact` | Symbol blast radius — what breaks at depth 1/2/3 with confidence |',
       '| `detect_changes` | Git-diff impact — what do your current changes affect |',
-      '| `rename` | Multi-file coordinated rename with confidence-tagged edits |',
+      '| `rename` | Semantic rename: previews by default (dry_run omitted/true), dry_run: false with the preview plan_token applies its exact reviewed edits in the selected project |',
       '| `cypher` | Raw graph queries |',
       '| `list_repos` | Discover indexed repos |',
       '',

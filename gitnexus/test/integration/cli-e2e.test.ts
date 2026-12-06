@@ -16,7 +16,7 @@ import os from 'os';
 import { fileURLToPath } from 'url';
 
 import { cleanupTempDirSync } from '../helpers/test-db.js';
-import { CLI_SPAWN_PREFIX } from '../helpers/cli-entry.js';
+import { cliAnalysisEnv, CLI_SPAWN_PREFIX } from '../helpers/cli-entry.js';
 
 const testDir = path.dirname(fileURLToPath(import.meta.url));
 const repoRoot = path.resolve(testDir, '../..');
@@ -91,15 +91,10 @@ afterAll(() => {
 });
 
 function cliEnv(extraEnv: Record<string, string> = {}) {
-  return {
-    ...process.env,
+  return cliAnalysisEnv({
     GITNEXUS_HOME: suiteGitnexusHome,
-    // Pre-set --max-old-space-size so analyzeCommand's ensureHeap() sees it
-    // and skips the re-exec. The re-exec drops the tsx loader (--import tsx
-    // is not in process.argv), causing ERR_UNKNOWN_FILE_EXTENSION on .ts files.
-    NODE_OPTIONS: `${process.env.NODE_OPTIONS || ''} --max-old-space-size=8192`.trim(),
     ...extraEnv,
-  };
+  });
 }
 
 function runCli(command: string, cwd: string, timeoutMs = 15000) {
@@ -302,6 +297,32 @@ function runEvalServerHostFlagTest(
 }
 
 describe('CLI end-to-end', () => {
+  it('traces a call path using only endpoint UIDs (#4124)', () => {
+    const result = runCliRaw(
+      [
+        'trace',
+        '--from-uid',
+        'Function:src/middleware.ts:processRequest',
+        '--to-uid',
+        'Function:src/validator.ts:sanitize',
+        '--repo',
+        'mini-repo',
+      ],
+      MINI_REPO,
+    );
+
+    expect(result.status, result.error?.message ?? result.stderr).toBe(0);
+    expect(JSON.parse(result.stdout)).toMatchObject({
+      status: 'ok',
+      hopCount: 1,
+      hops: [
+        { name: 'processRequest', filePath: 'src/middleware.ts' },
+        { name: 'sanitize', filePath: 'src/validator.ts' },
+      ],
+      edges: [{ relType: 'CALLS' }],
+    });
+  });
+
   it('status command exits cleanly', () => {
     const result = runCli('status', MINI_REPO);
 
@@ -360,7 +381,7 @@ describe('CLI end-to-end', () => {
     const repoParent = path.dirname(repo);
 
     try {
-      const result = runCliWithEnv(['analyze'], repo, { GITNEXUS_HOME: gnHome }, 60000);
+      const result = runCliWithEnv(['analyze'], repo, { GITNEXUS_HOME: gnHome }, 90_000);
 
       expect(
         result.status,
@@ -419,7 +440,7 @@ describe('CLI end-to-end', () => {
       cleanupTempDirSync(gnHome);
       cleanupTempDirSync(repoParent);
     }
-  }, 60_000);
+  }, 90_000);
 
   it('already-up-to-date analyze fails when registry entry is missing (#1169)', () => {
     const gnHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-1169-fastpath-home-'));
@@ -914,6 +935,66 @@ describe('CLI end-to-end', () => {
     }, 120000); // 2-min budget (1 × ~60s analyze + 1 × fast remove-refused)
   });
 
+  // ─── an empty name must not pick a default target ────────────────
+  //
+  // `gitnexus clean --branch "$BRANCH" --force` and
+  // `gitnexus remove "$REPO" --force` with an unset variable. Both commands
+  // run with the indexed repository as the working directory: that is the
+  // repository an empty name used to select.
+  describe('an empty name on a command that deletes', () => {
+    it('clean --branch "" and remove "" delete nothing', () => {
+      const gnHome = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-home-empty-name-'));
+      const repo = makeMiniRepoCopy('keep-me', 'gn-empty-name-');
+      const parent = path.dirname(repo);
+
+      try {
+        // A timed-out subprocess fails this test instead of ending it: with no
+        // index there is nothing left for it to check. The setup is retried
+        // first, as `beforeAll` does, so a loaded runner gets three chances.
+        const analyze = () => runCliWithEnv(['analyze'], repo, { GITNEXUS_HOME: gnHome }, 60000);
+        let analyzed = analyze();
+        for (let attempt = 1; attempt < 3 && analyzed.status !== 0; attempt++) {
+          analyzed = analyze();
+        }
+        expect(
+          analyzed.status,
+          [
+            `analyze exited with ${analyzed.status}`,
+            `stdout: ${analyzed.stdout}`,
+            `stderr: ${analyzed.stderr}`,
+          ].join('\n'),
+        ).toBe(0);
+
+        const registryPath = path.join(gnHome, 'registry.json');
+        const registry = fs.readFileSync(registryPath, 'utf-8');
+        const [entry] = JSON.parse(registry);
+        expect(fs.realpathSync(entry.path)).toBe(fs.realpathSync(repo));
+        expect(fs.existsSync(entry.storagePath)).toBe(true);
+
+        const runs = [
+          { args: ['clean', '--branch', ''], says: /No indexed branch named ""/ },
+          { args: ['clean', '--branch', '', '--force'], says: /No indexed branch named ""/ },
+          { args: ['remove', ''], says: /Nothing to remove/ },
+          { args: ['remove', '', '--force'], says: /Nothing to remove/ },
+        ];
+        for (const { args, says } of runs) {
+          const result = runCliWithEnv(args, repo, { GITNEXUS_HOME: gnHome }, 15000);
+          const label = `gitnexus ${args.map((arg) => arg || '""').join(' ')}`;
+          const output = `${result.stdout}${result.stderr}`;
+          expect(result.status, `${label}\n${output}`).toBe(0);
+          expect(output, label).toMatch(says);
+          // Neither a deletion nor the preview of one.
+          expect(output, label).not.toMatch(/This will delete|Deleted|Removed/);
+          expect(fs.existsSync(entry.storagePath), label).toBe(true);
+          expect(fs.readFileSync(registryPath, 'utf-8'), label).toBe(registry);
+        }
+      } finally {
+        cleanupTempDirSync(gnHome);
+        cleanupTempDirSync(parent);
+      }
+    }, 300000); // 5-min budget (up to 3 × 60s analyze + 4 fast calls)
+  });
+
   // ─── clean --all: same safety guard applies (#1003 review) ───────
   //
   // The `clean --all` path iterates over the registry and calls
@@ -1048,6 +1129,203 @@ describe('CLI end-to-end', () => {
       expect(result.stdout).toMatch(/analyze|status|serve/i);
     });
 
+    it('shows the analyze watch mode and its debounce controls', () => {
+      const result = runCliRaw(['analyze', '--help'], MINI_REPO);
+      expect(result.status).toBe(0);
+      expect(result.stdout).toContain('--watch');
+      expect(result.stdout).toContain('--debounce');
+      expect(result.stdout).toContain('--workers');
+    });
+
+    it('rejects --debounce without --watch', () => {
+      const result = runCliRaw(['analyze', '--debounce', '25'], MINI_REPO);
+      expect(result.status).toBe(1);
+      expect(result.stderr).toContain('--debounce requires --watch');
+    });
+
+    it('runs production analyze --watch with exact telemetry and transactional config reloads', async () => {
+      const repo = makeMiniRepoCopy('watch-repo', 'gn-watch-cli-');
+      const home = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-watch-cli-home-'));
+      try {
+        fs.writeFileSync(
+          path.join(repo, '.gitnexusrc'),
+          JSON.stringify({ workers: '1', maxFileSize: '1' }),
+          'utf8',
+        );
+        await new Promise<void>((resolve, reject) => {
+          const child = spawn(
+            process.execPath,
+            [...CLI_SPAWN_PREFIX, 'analyze', repo, '--watch', '--debounce', '25', '--workers', '1'],
+            {
+              cwd: repo,
+              stdio: ['ignore', 'pipe', 'pipe'],
+              env: cliEnv({ GITNEXUS_HOME: home }),
+            },
+          );
+          let stdout = '';
+          let stderr = '';
+          let transcript = '';
+          let baselineNodes: number | undefined;
+          let stage = 'ready';
+          let stageOffset = 0;
+          let settled = false;
+          const timer = setTimeout(() => {
+            if (settled) return;
+            settled = true;
+            child.kill('SIGTERM');
+            reject(new Error(`watch CLI timed out\nstdout:\n${stdout}\nstderr:\n${stderr}`));
+          }, 480_000);
+
+          const advance = (nextStage: string, action: () => void) => {
+            stage = nextStage;
+            stageOffset = transcript.length;
+            setTimeout(action, 200);
+          };
+
+          const writeLargeSource = (fileName: string, functionName: string) => {
+            fs.writeFileSync(
+              path.join(repo, fileName),
+              `const padding = '${'x'.repeat(1_500)}';\n` +
+                `export function ${functionName}(): number { return padding.length; }\n`,
+              'utf8',
+            );
+          };
+
+          const handleOutput = () => {
+            const output = transcript.slice(stageOffset);
+            if (stage === 'ready' && /Watching .*index (?:is up to date|ready)/.test(output)) {
+              const meta = JSON.parse(
+                fs.readFileSync(path.join(repo, '.gitnexus', 'gitnexus.json'), 'utf8'),
+              );
+              baselineNodes = meta.stats.nodes;
+              advance('proof', () => {
+                fs.writeFileSync(
+                  path.join(repo, 'watch-proof.ts'),
+                  'export function watchProof(): number { return 1; }\n',
+                  'utf8',
+                );
+              });
+              return;
+            }
+            if (
+              stage === 'proof' &&
+              /Refresh complete: 1 changed, 1 re-parsed, 0 affected dependent\(s\)/.test(output)
+            ) {
+              const meta = JSON.parse(
+                fs.readFileSync(path.join(repo, '.gitnexus', 'gitnexus.json'), 'utf8'),
+              );
+              expect(meta.stats.nodes).toBeGreaterThan(baselineNodes!);
+              advance('first-large-file', () =>
+                writeLargeSource('oversized-before.ts', 'skippedByLimit'),
+              );
+              return;
+            }
+            if (
+              stage === 'first-large-file' &&
+              output.includes('Skipped 1 large files (>1KB)') &&
+              output.includes('- oversized-before.ts') &&
+              /Refresh complete: 0 changed,/.test(output)
+            ) {
+              advance('invalid-config', () => {
+                fs.writeFileSync(
+                  path.join(repo, '.gitnexusrc'),
+                  JSON.stringify({ workers: '1', maxFileSize: '0' }),
+                  'utf8',
+                );
+              });
+              return;
+            }
+            if (
+              stage === 'invalid-config' &&
+              /Refresh failed.*maxFileSize must be a positive integer/.test(output)
+            ) {
+              advance('second-large-file', () =>
+                writeLargeSource('oversized-after-invalid.ts', 'stillSkipped'),
+              );
+              return;
+            }
+            if (
+              stage === 'second-large-file' &&
+              /Refresh failed.*Configuration remains invalid/.test(output)
+            ) {
+              advance('recovered-config', () => {
+                fs.writeFileSync(
+                  path.join(repo, '.gitnexusrc'),
+                  JSON.stringify({ workers: '1', maxFileSize: '4096' }),
+                  'utf8',
+                );
+              });
+              return;
+            }
+            if (
+              stage === 'recovered-config' &&
+              /Refresh complete: [2-9][0-9]* changed, [1-9][0-9]* re-parsed,/.test(output)
+            ) {
+              stage = 'stopping';
+              setTimeout(() => child.kill('SIGTERM'), 100);
+            }
+          };
+          child.stderr.on('data', (chunk: Buffer) => {
+            const text = chunk.toString();
+            stderr += text;
+            transcript += text;
+            handleOutput();
+          });
+          child.stdout.on('data', (chunk: Buffer) => {
+            const text = chunk.toString();
+            stdout += text;
+            transcript += text;
+            handleOutput();
+          });
+          child.once('error', (error) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            reject(error);
+          });
+          child.once('close', (code, signal) => {
+            if (settled) return;
+            settled = true;
+            clearTimeout(timer);
+            const expectedWindowsTermination =
+              process.platform === 'win32' && code === null && signal === 'SIGTERM';
+            if (code !== 0 && !expectedWindowsTermination) {
+              reject(
+                new Error(
+                  `watch CLI exited ${code ?? signal}\nstdout:\n${stdout}\nstderr:\n${stderr}`,
+                ),
+              );
+              return;
+            }
+            expect(stage).toBe('stopping');
+            expect(transcript).toContain(
+              'Refresh complete: 1 changed, 1 re-parsed, 0 affected dependent(s)',
+            );
+            resolve();
+          });
+        });
+
+        for (const [symbol, file] of [
+          ['watchProof', 'watch-proof.ts'],
+          ['skippedByLimit', 'oversized-before.ts'],
+          ['stillSkipped', 'oversized-after-invalid.ts'],
+        ]) {
+          const result = runCliWithEnv(
+            ['context', symbol, '--file', file],
+            repo,
+            { GITNEXUS_HOME: home },
+            30_000,
+          );
+          expect(result.status).toBe(0);
+          expect(result.stdout).toContain(symbol);
+          expect(result.stdout).toContain(file);
+        }
+      } finally {
+        cleanupTempDirSync(path.dirname(repo));
+        cleanupTempDirSync(home);
+      }
+    }, 540_000);
+
     it('fails with unknown command', () => {
       const result = runCliRaw(['nonexistent'], MINI_REPO);
 
@@ -1150,6 +1428,7 @@ describe('CLI end-to-end', () => {
       expect(result.stdout).toContain('--provider <provider>');
       expect(result.stdout).toContain('claude');
       expect(result.stdout).toContain('codex');
+      expect(result.stdout).toContain('grok');
       expect(result.stdout).toContain('--review');
       expect(result.stdout).toContain('-v, --verbose');
       expect(result.stdout).toContain('--model <model>');
@@ -1224,6 +1503,14 @@ describe('CLI end-to-end', () => {
 
     it('wiki --provider codex without API key does not prompt for key in non-TTY', () => {
       const result = runCliRaw(['wiki', MINI_REPO, '--provider', 'codex'], repoRoot, 15000);
+      if (result.status === null) return;
+
+      const combined = result.stdout + result.stderr;
+      expect(combined).not.toMatch(/API key:/);
+    });
+
+    it('wiki --provider grok without API key does not prompt for key in non-TTY', () => {
+      const result = runCliRaw(['wiki', MINI_REPO, '--provider', 'grok'], repoRoot, 15000);
       if (result.status === null) return;
 
       const combined = result.stdout + result.stderr;

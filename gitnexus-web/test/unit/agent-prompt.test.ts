@@ -42,8 +42,8 @@ const FORBIDDEN_TOOL_NAMES = [
  */
 const stubBackend: GraphRAGBackend = {
   executeQuery: async () => [],
-  search: async () => [],
-  grep: async () => [],
+  search: async () => ({ results: [] }),
+  grep: async () => ({ results: [], timedOut: false }),
   readFile: async () => '',
 };
 

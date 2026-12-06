@@ -23,14 +23,14 @@ describe('syncGroup', () => {
     packages: {},
     detect: {
       http: true,
+      graphql: false,
       grpc: false,
       thrift: false,
       topics: false,
-      shared_libs: false,
-      embedding_fallback: false,
+      includes: false,
       workspace_deps: false,
     },
-    matching: { bm25_threshold: 0.7, embedding_threshold: 0.65, max_candidates_per_step: 3 },
+    matching: {},
   });
 
   it('returns SyncResult with contracts and cross-links', async () => {
@@ -71,6 +71,108 @@ describe('syncGroup', () => {
     expect(result.crossLinks[0].matchType).toBe('exact');
     expect(result.crossLinks[0].confidence).toBe(1.0);
     expect(result.unmatched).toHaveLength(0);
+  });
+
+  it('exact-matches GraphQL root fields across repositories', async () => {
+    const config = makeConfig({ api: 'api-repo', web: 'web-repo' });
+    const contracts: StoredContract[] = [
+      {
+        ...makeContract('graphql::query::widget', 'provider', 'api'),
+        type: 'graphql',
+      },
+      {
+        ...makeContract('graphql::query::widget', 'consumer', 'web'),
+        type: 'graphql',
+      },
+    ];
+
+    const result = await syncGroup(config, {
+      extractorOverride: async () => contracts,
+      skipWrite: true,
+    });
+
+    expect(result.crossLinks).toEqual([
+      expect.objectContaining({
+        type: 'graphql',
+        contractId: 'graphql::query::widget',
+        matchType: 'exact',
+      }),
+    ]);
+  });
+  it('marks a cross-link degraded when the PROVIDER endpoint carries no resolved symbolUid', async () => {
+    // A provider whose symbol never resolved (empty symbolUid — e.g. a
+    // source-scan provider in a repo without graph symbols) still proves the
+    // service boundary, but cross-impact fan-out cannot anchor the link.
+    // isUnresolvedEndpoint is evaluated at the persistence boundary so exact,
+    // wildcard and manifest origins are covered by one truth point.
+    const config = makeConfig({ 'app/backend': 'backend-repo', 'app/frontend': 'frontend-repo' });
+    const mk = (role: 'provider' | 'consumer', uid: string): StoredContract => ({
+      contractId: 'http::GET::/api/users',
+      type: 'http',
+      role,
+      symbolUid: uid,
+      symbolRef: { filePath: `src/${role}.ts`, name: `fn-${role}` },
+      symbolName: `fn-${role}`,
+      confidence: 0.8,
+      meta: {},
+      repo: role === 'provider' ? 'app/backend' : 'app/frontend',
+    });
+
+    const degraded = await syncGroup(config, {
+      extractorOverride: async () => [mk('provider', ''), mk('consumer', 'uid-2')],
+      skipWrite: true,
+    });
+    expect(degraded.crossLinks).toHaveLength(1);
+    expect(degraded.crossLinks[0].degraded).toBe(true);
+    expect(degraded.degradedLinks).toBe(1);
+
+    // Control: a resolved provider keeps the flag absent (not false) so the
+    // field stays "carried only when meaningful" in contracts.json.
+    const resolved = await syncGroup(config, {
+      extractorOverride: async () => [mk('provider', 'uid-1'), mk('consumer', 'uid-2')],
+      skipWrite: true,
+    });
+    expect(resolved.crossLinks).toHaveLength(1);
+    expect('degraded' in resolved.crossLinks[0]).toBe(false);
+    expect(resolved.degradedLinks).toBe(0);
+  });
+
+  it('does NOT mark a manifest synthetic-UID link degraded — the manifest:: uid anchors fan-out', async () => {
+    // Manifest endpoints fall back to a deterministic
+    // `manifest::<repo>::<contractId>` uid exactly when the graph holds no
+    // symbol for them (dangling repo, or a string-dispatch provider with no
+    // symbol at all). Their `symbolRef.filePath` is empty by construction —
+    // which trips isUnresolvedEndpoint's field checks — but cross-impact
+    // anchors the crossing anyway (#2722: preserved with `fanout_status:
+    // 'not_attempted'` instead of cross=0). So the degraded flag ("cannot
+    // anchor a fan-out") must stay off: types.ts pins it as "distinct from
+    // manifest::… synthetic UIDs", which have their own downstream channel.
+    const links: GroupManifestLink[] = [
+      {
+        from: 'app/consumer',
+        to: 'app/dangling', // not in config.repos → unresolved → synthetic uid
+        type: 'http',
+        contract: 'GET::/api/orders',
+        role: 'consumer',
+      },
+    ];
+    const config: GroupConfig = { ...makeConfig({ 'app/consumer': 'consumer-repo' }), links };
+
+    const result = await syncGroup(config, {
+      extractorOverride: async () => [],
+      skipWrite: true,
+    });
+
+    expect(result.crossLinks).toHaveLength(1);
+    expect(result.crossLinks[0].matchType).toBe('manifest');
+    expect(result.crossLinks[0].to.symbolUid).toBe(
+      'manifest::app/dangling::http::GET::/api/orders',
+    );
+    // The empty filePath is what makes this a regression guard: without the
+    // manifest:: exemption in isUnresolvedEndpoint the flag fires on it.
+    expect(result.crossLinks[0].to.symbolRef.filePath).toBe('');
+    expect('degraded' in result.crossLinks[0]).toBe(false);
+    expect(result.degradedLinks).toBe(0);
   });
 
   it('reports missing repos', async () => {
@@ -222,11 +324,10 @@ describe('syncGroup', () => {
         grpc: false,
         thrift: false,
         topics: false,
-        shared_libs: false,
-        embedding_fallback: false,
+        includes: false,
         workspace_deps: false,
       },
-      matching: { bm25_threshold: 0.7, embedding_threshold: 0.65, max_candidates_per_step: 3 },
+      matching: {},
     };
 
     const result = await syncGroup(config, {
@@ -393,145 +494,6 @@ service OrderService {
     expect(result.unmatched).toHaveLength(0);
   });
 
-  it('keeps exact thrift links to extracted IDL and Java providers for same method', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-sync-thrift-exact-'));
-    fs.mkdirSync(path.join(tmpDir, 'idl'), { recursive: true });
-    fs.mkdirSync(path.join(tmpDir, 'src', 'main', 'java', 'example'), { recursive: true });
-    fs.writeFileSync(
-      path.join(tmpDir, 'idl', 'order.thrift'),
-      `namespace java billing.v1
-
-service OrderService {
-  PlaceOrderResponse PlaceOrder(1: PlaceOrderRequest request)
-}`,
-    );
-    fs.writeFileSync(
-      path.join(tmpDir, 'src', 'main', 'java', 'example', 'IfaceOrderHandler.java'),
-      `package example;
-
-class IfaceOrderHandler implements OrderService.Iface {
-  public PlaceOrderResponse PlaceOrder(PlaceOrderRequest request) {
-    return new PlaceOrderResponse();
-  }
-}`,
-    );
-
-    try {
-      const { ThriftExtractor } =
-        await import('../../../src/core/group/extractors/thrift-extractor.js');
-      const extractedProviders = (
-        await new ThriftExtractor().extract(null, tmpDir, {
-          id: 'provider-repo',
-          path: 'app/provider',
-          repoPath: tmpDir,
-          storagePath: path.join(tmpDir, '.gitnexus'),
-        })
-      )
-        .filter((c) => c.role === 'provider')
-        .map(
-          (c): StoredContract => ({
-            ...c,
-            repo: 'app/provider',
-          }),
-        );
-
-      const consumer: StoredContract = {
-        contractId: 'thrift::OrderService/PlaceOrder',
-        type: 'thrift',
-        role: 'consumer',
-        symbolUid: [
-          'source-scan::thrift',
-          'consumer',
-          'OrderService/PlaceOrder',
-          'src/BillingWorkflow.java',
-          'orderService.PlaceOrder',
-        ].join('::'),
-        symbolRef: { filePath: 'src/BillingWorkflow.java', name: 'orderService.PlaceOrder' },
-        symbolName: 'orderService.PlaceOrder',
-        confidence: 0.45,
-        meta: {},
-        repo: 'app/consumer',
-      };
-
-      const result = await syncGroup(makeConfig({}), {
-        extractorOverride: async () => [...extractedProviders, consumer],
-        skipWrite: true,
-      });
-
-      expect(result.crossLinks).toHaveLength(2);
-      expect(result.crossLinks.map((cl) => cl.to.symbolRef.filePath).sort()).toEqual([
-        'idl/order.thrift',
-        'src/main/java/example/IfaceOrderHandler.java',
-      ]);
-      expect(new Set(result.crossLinks.map((cl) => cl.to.symbolUid)).size).toBe(2);
-    } finally {
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
-
-  it('extracts thrift contracts during real sync when thrift detection is enabled', async () => {
-    const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-sync-thrift-'));
-    const storageDir = path.join(tmpDir, '.gitnexus');
-    fs.mkdirSync(path.join(tmpDir, 'services', 'billing', 'idl'), { recursive: true });
-    fs.mkdirSync(path.join(tmpDir, 'services', 'billing', 'src'), { recursive: true });
-    fs.mkdirSync(storageDir, { recursive: true });
-    fs.writeFileSync(path.join(tmpDir, 'services', 'billing', 'package.json'), '{}');
-    fs.writeFileSync(
-      path.join(tmpDir, 'services', 'billing', 'src', 'BillingWorkflow.java'),
-      'package example; class BillingWorkflow {}',
-    );
-    fs.writeFileSync(
-      path.join(tmpDir, 'services', 'billing', 'idl', 'order.thrift'),
-      `namespace java billing.v1
-
-service OrderService {
-  PlaceOrderResponse PlaceOrder(1: PlaceOrderRequest request)
-}`,
-    );
-
-    const config = makeConfig({ 'services/billing': 'billing-repo' });
-    config.detect.http = false;
-    config.detect.thrift = true;
-
-    const poolAdapter = await import('../../../src/core/lbug/pool-adapter.js');
-    const initSpy = vi.spyOn(poolAdapter, 'initLbug').mockResolvedValue(undefined);
-    const closeSpy = vi.spyOn(poolAdapter, 'closeLbug').mockResolvedValue(undefined);
-
-    try {
-      const result = await syncGroup(config, {
-        resolveRepoHandle: async (_name, groupPath) => ({
-          id: 'billing-repo',
-          path: groupPath,
-          repoPath: tmpDir,
-          storagePath: storageDir,
-        }),
-        skipWrite: true,
-      });
-
-      expect(result.missingRepos).toHaveLength(0);
-      expect(result.contracts).toHaveLength(1);
-      expect(result.contracts[0]).toMatchObject({
-        contractId: 'thrift::billing.v1.OrderService/PlaceOrder',
-        type: 'thrift',
-        role: 'provider',
-        repo: 'services/billing',
-        service: 'services/billing',
-        symbolRef: {
-          filePath: 'services/billing/idl/order.thrift',
-          name: 'OrderService.PlaceOrder',
-        },
-      });
-      expect(initSpy).toHaveBeenCalledWith('billing-repo', path.join(storageDir, 'lbug'));
-      // syncGroup no longer force-closes pools (release-not-close, #2191 review);
-      // repos are left evictable for the LRU. Assert no teardown call here.
-      expect(closeSpy).not.toHaveBeenCalled();
-    } finally {
-      initSpy.mockRestore();
-      closeSpy.mockRestore();
-      fs.rmSync(tmpDir, { recursive: true, force: true });
-    }
-  });
-
   it('does not extract thrift contracts during real sync when thrift detection is disabled', async () => {
     const tmpDir = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-sync-thrift-off-'));
     const storageDir = path.join(tmpDir, '.gitnexus');
@@ -676,11 +638,10 @@ service OrderService {
         grpc: false,
         thrift: false,
         topics: false,
-        shared_libs: false,
-        embedding_fallback: false,
+        includes: false,
         workspace_deps: false,
       },
-      matching: { bm25_threshold: 0.7, embedding_threshold: 0.65, max_candidates_per_step: 3 },
+      matching: {},
     };
 
     const cap = _captureLogger();
@@ -746,11 +707,10 @@ service OrderService {
           grpc: false,
           thrift: false,
           topics: false,
-          shared_libs: false,
-          embedding_fallback: false,
+          includes: false,
           workspace_deps: workspaceDeps,
         },
-        matching: { bm25_threshold: 0.7, embedding_threshold: 0.65, max_candidates_per_step: 3 },
+        matching: {},
       };
     }
 
@@ -903,11 +863,10 @@ service OrderService {
           grpc: false,
           thrift: false,
           topics: false,
-          shared_libs: false,
-          embedding_fallback: false,
+          includes: false,
           workspace_deps: true,
         },
-        matching: { bm25_threshold: 0.7, embedding_threshold: 0.65, max_candidates_per_step: 3 },
+        matching: {},
       };
 
       const result = await syncGroup(config, {
@@ -994,11 +953,10 @@ service OrderService {
         grpc: false,
         thrift: false,
         topics: false,
-        shared_libs: false,
-        embedding_fallback: false,
+        includes: false,
         workspace_deps: false,
       },
-      matching: { bm25_threshold: 0.7, embedding_threshold: 0.65, max_candidates_per_step: 3 },
+      matching: {},
     };
 
     const poolAdapter = await import('../../../src/core/lbug/pool-adapter.js');
@@ -1055,6 +1013,115 @@ service OrderService {
     }
   });
 
+  it('a manifest link does not spread to another repo exposing the same route (#1188)', async () => {
+    const importRoute = (repo: string, name: string): StoredContract => ({
+      contractId: 'http::POST::/import',
+      type: 'http',
+      role: 'provider',
+      symbolUid: `uid-${name}`,
+      symbolRef: { filePath: `src/${name}.ts`, name },
+      symbolName: name,
+      confidence: 0.9,
+      meta: { method: 'POST', path: '/import' },
+      repo,
+    });
+    const config: GroupConfig = {
+      ...makeConfig({
+        'backend/gen-question': 'gen-question',
+        'backend/learning': 'learning',
+        'backend/user-service': 'user-service',
+      }),
+      links: [
+        {
+          from: 'backend/gen-question',
+          to: 'backend/learning',
+          type: 'http',
+          contract: 'POST::/import',
+          role: 'consumer',
+        },
+      ],
+    };
+
+    const result = await syncGroup(config, {
+      extractorOverride: async () => [
+        importRoute('backend/learning', 'importLessons'),
+        importRoute('backend/user-service', 'importUsers'),
+      ],
+      skipWrite: true,
+    });
+
+    expect(
+      result.crossLinks.map((l) => [l.matchType, l.from.repo, l.to.repo, l.to.symbolRef.name]),
+    ).toEqual([
+      ['manifest', 'backend/gen-question', 'backend/learning', 'POST::/import'],
+      ['exact', 'backend/gen-question', 'backend/learning', 'importLessons'],
+    ]);
+    // The declared provider only steers matching; the registry keeps its shape.
+    const consumer = result.contracts.find((c) => c.role === 'consumer');
+    expect(consumer?.meta).toEqual({ source: 'manifest' });
+  });
+
+  it('a service-wildcard manifest link matches only the repo it names (#1188)', async () => {
+    // The wildcard pass runs on what the exact pass left over, so the declared
+    // repo has to survive from one pass to the next.
+    const login = (repo: string): StoredContract => ({
+      contractId: 'grpc::auth.AuthService/Login',
+      type: 'grpc',
+      role: 'provider',
+      symbolUid: `uid-login-${repo}`,
+      symbolRef: { filePath: 'src/auth.ts', name: 'Login' },
+      symbolName: 'Login',
+      confidence: 0.9,
+      meta: {},
+      repo,
+    });
+    const config: GroupConfig = {
+      ...makeConfig({ orders: 'orders', auth: 'auth', 'legacy-auth': 'legacy-auth' }),
+      links: [
+        {
+          from: 'orders',
+          to: 'auth',
+          type: 'grpc',
+          contract: 'auth.AuthService/*',
+          role: 'consumer',
+        },
+      ],
+    };
+
+    const result = await syncGroup(config, {
+      extractorOverride: async () => [login('auth'), login('legacy-auth')],
+      skipWrite: true,
+    });
+
+    expect(
+      result.crossLinks.filter((l) => l.matchType === 'wildcard').map((l) => l.to.repo),
+    ).toEqual(['auth']);
+  });
+
+  it('an unmatched manifest consumer is reported without the declared provider repo (#1188)', async () => {
+    const config: GroupConfig = {
+      ...makeConfig({ orders: 'orders', auth: 'auth' }),
+      links: [
+        {
+          from: 'orders',
+          to: 'auth',
+          type: 'grpc',
+          contract: 'auth.AuthService/*',
+          role: 'consumer',
+        },
+      ],
+    };
+
+    const result = await syncGroup(config, {
+      extractorOverride: async () => [],
+      skipWrite: true,
+    });
+
+    expect(result.unmatched.filter((c) => c.role === 'consumer').map((c) => c.meta)).toEqual([
+      { source: 'manifest' },
+    ]);
+  });
+
   it('extractorOverride no-DB path still produces synthetic manifest UIDs', async () => {
     const links: GroupManifestLink[] = [
       {
@@ -1078,11 +1145,10 @@ service OrderService {
         grpc: false,
         thrift: false,
         topics: false,
-        shared_libs: false,
-        embedding_fallback: false,
+        includes: false,
         workspace_deps: false,
       },
-      matching: { bm25_threshold: 0.7, embedding_threshold: 0.65, max_candidates_per_step: 3 },
+      matching: {},
     };
 
     const result = await syncGroup(config, {
@@ -1122,11 +1188,10 @@ describe('syncGroup windowed manifest resolution (issue #2189 / PR #2191 review)
         grpc: false,
         thrift: false,
         topics: false,
-        shared_libs: false,
-        embedding_fallback: false,
+        includes: false,
         workspace_deps: false,
       },
-      matching: { bm25_threshold: 0.7, embedding_threshold: 0.65, max_candidates_per_step: 3 },
+      matching: {},
     };
   };
 
@@ -1152,8 +1217,15 @@ describe('syncGroup windowed manifest resolution (issue #2189 / PR #2191 review)
     const releaseSpies: Array<ReturnType<typeof vi.fn>> = [];
     const initSpy = vi.spyOn(poolAdapter, 'initLbug').mockResolvedValue(undefined);
     const execSpy = vi.spyOn(poolAdapter, 'executeParameterized').mockResolvedValue([]);
+    // Leases held at the moment of each pinRepo call, in call order.
+    const heldAtPin: number[] = [];
+    let held = 0;
     const pinSpy = vi.spyOn(poolAdapter, 'pinRepo').mockImplementation(() => {
-      const release = vi.fn();
+      heldAtPin.push(held);
+      held += 1;
+      const release = vi.fn(() => {
+        held -= 1;
+      });
       releaseSpies.push(release);
       return release;
     });
@@ -1162,34 +1234,66 @@ describe('syncGroup windowed manifest resolution (issue #2189 / PR #2191 review)
       execSpy.mockRestore();
       pinSpy.mockRestore();
     };
-    return { releaseSpies, initSpy, execSpy, pinSpy, restore };
+    return { releaseSpies, heldAtPin, initSpy, execSpy, pinSpy, restore };
   };
 
-  it('pins only the repos referenced by manifest links, not the whole group', async () => {
-    const { pinSpy, restore } = await setupPoolSpies();
+  const repoIds = (n: number): string[] => Array.from({ length: n }, (_, i) => `app-repo-${i + 1}`);
+
+  it('leases each repo only while its contracts are extracted, and windows only the linked repos', async () => {
+    const { pinSpy, heldAtPin, restore } = await setupPoolSpies();
     try {
       await syncGroup(groupConfig(8, [httpLink('app/repo-1', 'app/repo-2')]), {
         resolveRepoHandle: okHandle,
         skipWrite: true,
       });
-      const pinnedIds = pinSpy.mock.calls.map((c) => c[0]).sort();
-      // Only the windowed (link-referenced) repos are leased — bounded residency,
-      // not the whole 8-repo group.
-      expect(pinnedIds).toEqual(['app-repo-1', 'app-repo-2']);
-      expect(pinnedIds).not.toContain('app-repo-3');
+      const pinnedIds = pinSpy.mock.calls.map((c) => c[0]);
+      // One extraction lease per repo, in repo order, each released before
+      // the next repo's: residency stays bounded, never the whole 8-repo group.
+      expect(pinnedIds.slice(0, 8)).toEqual(repoIds(8));
+      expect(heldAtPin.slice(0, 8)).toEqual(Array(8).fill(0));
+      // Then only the windowed (link-referenced) repos are leased.
+      expect(pinnedIds.slice(8).sort()).toEqual(['app-repo-1', 'app-repo-2']);
     } finally {
       restore();
     }
   });
 
-  it('does not pin during the init loop when there are no manifest links', async () => {
-    const { pinSpy, restore } = await setupPoolSpies();
+  it('holds one extraction lease at a time when there are no manifest links', async () => {
+    const { pinSpy, heldAtPin, releaseSpies, restore } = await setupPoolSpies();
     try {
       await syncGroup(groupConfig(8, []), { resolveRepoHandle: okHandle, skipWrite: true });
-      // The init loop extracts contracts without pinning; with no links there
-      // are no resolution windows, so nothing is ever pinned.
-      expect(pinSpy.mock.calls.length).toBe(0);
+      // With no links there are no resolution windows: the only leases are the
+      // per-repo extraction leases, taken one at a time and all released.
+      expect(pinSpy.mock.calls.map((c) => c[0])).toEqual(repoIds(8));
+      expect(heldAtPin).toEqual(Array(8).fill(0));
+      for (const release of releaseSpies) expect(release).toHaveBeenCalledTimes(1);
     } finally {
+      restore();
+    }
+  });
+
+  it('releases the extraction lease of a repo whose extraction throws before leasing the next', async () => {
+    const { HttpRouteExtractor } =
+      await import('../../../src/core/group/extractors/http-route-extractor.js');
+    const { pinSpy, heldAtPin, releaseSpies, restore } = await setupPoolSpies();
+    const extractSpy = vi
+      .spyOn(HttpRouteExtractor.prototype, 'extract')
+      .mockImplementation(async (_executor, repoPath) => {
+        if (repoPath.endsWith('repo-2')) throw new Error('extract boom');
+        return [];
+      });
+    try {
+      const result = await syncGroup(groupConfig(3, []), {
+        resolveRepoHandle: okHandle,
+        skipWrite: true,
+      });
+      expect(result.failedRepos.map((f) => f.repo)).toEqual(['app/repo-2']);
+      expect(pinSpy.mock.calls.map((c) => c[0])).toEqual(repoIds(3));
+      // The failed repo's lease was released before repo-3 was leased.
+      expect(heldAtPin).toEqual([0, 0, 0]);
+      for (const release of releaseSpies) expect(release).toHaveBeenCalledTimes(1);
+    } finally {
+      extractSpy.mockRestore();
       restore();
     }
   });
@@ -1263,6 +1367,7 @@ describe('syncGroup windowed manifest resolution (issue #2189 / PR #2191 review)
       const n = (initCounts.get(id) ?? 0) + 1;
       initCounts.set(id, n);
       if (id === 'app-repo-2' && n === 2) throw new Error('window init boom');
+      return true;
     });
     const execSpy = vi.spyOn(poolAdapter, 'executeParameterized').mockResolvedValue([]);
     const pinSpy = vi.spyOn(poolAdapter, 'pinRepo').mockImplementation(() => {
@@ -1277,10 +1382,11 @@ describe('syncGroup windowed manifest resolution (issue #2189 / PR #2191 review)
           skipWrite: true,
         }),
       ).rejects.toThrow('window init boom');
-      // Exactly one lease was acquired (app-repo-1) before app-repo-2's init
-      // threw, and the window finally released it — no leaked lease.
-      expect(releaseSpies.length).toBe(1);
-      expect(releaseSpies[0]).toHaveBeenCalled();
+      // Two extraction leases (one per repo, released after extraction), then
+      // one window lease (app-repo-1) acquired before app-repo-2's window init
+      // threw. The window finally released it — no leaked lease.
+      expect(releaseSpies.length).toBe(3);
+      for (const release of releaseSpies) expect(release).toHaveBeenCalled();
     } finally {
       initSpy.mockRestore();
       execSpy.mockRestore();

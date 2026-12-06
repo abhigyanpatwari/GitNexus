@@ -13,8 +13,19 @@
 import { afterEach, beforeAll, describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs/promises';
 import path from 'node:path';
+import {
+  STORAGE_VERSION_MISMATCH_SUGGESTION,
+  withWritableRecoveryPoolContext,
+} from '../../src/core/lbug/lbug-config.js';
 
 // ─── Helpers ─────────────────────────────────────────────────────────────────
+
+const poolRemedyMocks = {
+  readBufferPoolExhaustionRemedy: () => undefined,
+  withReadBufferPoolRemedy: (err: unknown) => err,
+  keepPoolErrorAsIs: (err: unknown) => err,
+  withWritableRecoveryPoolContext,
+};
 
 const makeOpenMock = () =>
   vi.fn(async () => ({
@@ -37,6 +48,20 @@ const schemaMockFactory = async () => ({
   ...SCHEMA_MOCK,
 });
 
+async function mockLbugConfigForStorageVersion(overrides: Record<string, unknown>) {
+  const actual = await vi.importActual<typeof import('../../src/core/lbug/lbug-config.js')>(
+    '../../src/core/lbug/lbug-config.js',
+  );
+  vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+    ...actual,
+    isDbBusyError: vi.fn(() => false),
+    isOpenRetryExhausted: vi.fn(() => false),
+    isWalCorruptionError: vi.fn(() => false),
+    waitForWindowsHandleRelease: vi.fn(async () => true),
+    ...overrides,
+  }));
+}
+
 function makeFsMock(dbPath: string) {
   const ENOENT = Object.assign(new Error(`ENOENT: ${dbPath}`), { code: 'ENOENT' });
   return {
@@ -52,6 +77,9 @@ function makeFsMock(dbPath: string) {
       mkdir: vi.fn(async () => {}),
       open: makeOpenMock(),
       readdir: vi.fn(async () => []),
+      readFile: vi.fn(async () => {
+        throw ENOENT;
+      }),
     },
   };
 }
@@ -104,6 +132,42 @@ describe('doInitLbug WAL corruption guard — structural', () => {
     expect(warnIdx).toBeGreaterThan(-1);
     expect(walGuardIdx).toBeLessThan(warnIdx);
   });
+
+  it('refuses a read-only FTS crash before preflight', () => {
+    const readOnlyBlock = adapterSource.slice(adapterSource.indexOf('if (readOnly)'));
+    const refuseIdx = readOnlyBlock.indexOf('assertReadOnlyFtsCrashSafe(dbPath)');
+    const preflightIdx = readOnlyBlock.indexOf('preflightLbugSidecars');
+    expect(refuseIdx).toBeGreaterThan(-1);
+    expect(preflightIdx).toBeGreaterThan(refuseIdx);
+  });
+
+  it('writable missing-shadow reopen can pass FTS crash evidence; read-only must not', () => {
+    const evidenceStart = adapterSource.indexOf('const writableFtsCrashWalEvidence');
+    const writableStart = adapterSource.indexOf('const reopenWritableAfterMissingShadow');
+    const readOnlyStart = adapterSource.indexOf('const reopenReadOnlyAfterMissingShadow');
+    expect(evidenceStart).toBeGreaterThan(-1);
+    expect(writableStart).toBeGreaterThan(evidenceStart);
+    expect(readOnlyStart).toBeGreaterThan(-1);
+    expect(adapterSource.slice(evidenceStart, writableStart + 600)).toMatch(
+      /fts-inplace-checkpointed/,
+    );
+    expect(adapterSource.slice(writableStart, writableStart + 600)).toMatch(
+      /writableFtsCrashWalEvidence/,
+    );
+    expect(adapterSource.slice(readOnlyStart, evidenceStart)).not.toMatch(
+      /fts-inplace-checkpointed/,
+    );
+  });
+
+  it('imports throwIfStorageVersionMismatch and uses it in the schema catch', () => {
+    expect(adapterSource).toMatch(/throwIfStorageVersionMismatch/);
+    expect(schemaLoopBody).toMatch(/isStorageVersionMismatchError\(err\)/);
+    expect(schemaLoopBody).toMatch(/throwIfStorageVersionMismatch\(err\)/);
+    const mismatchIdx = schemaLoopBody.indexOf('isStorageVersionMismatchError(err)');
+    const warnIdx = schemaLoopBody.indexOf('Schema creation warning');
+    expect(mismatchIdx).toBeGreaterThan(-1);
+    expect(mismatchIdx).toBeLessThan(warnIdx);
+  });
 });
 
 // ─── Behavioural tests ────────────────────────────────────────────────────────
@@ -136,6 +200,7 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
     vi.doMock('fs/promises', () => makeFsMock(dbPath));
     vi.doMock('../../src/core/lbug/schema.js', schemaMockFactory);
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+      ...poolRemedyMocks,
       openLbugConnection: vi.fn(async () => ({ db, conn })),
       closeLbugConnection: vi.fn(async () => {}),
       isDbBusyError: vi.fn(() => false),
@@ -147,6 +212,9 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
       WAL_RECOVERY_SUGGESTION:
         'WAL corruption detected. Run `gitnexus analyze --force` to rebuild the index.',
       waitForWindowsHandleRelease: vi.fn(async () => true),
+      isStorageVersionMismatchError: vi.fn(() => false),
+      throwIfStorageVersionMismatch: vi.fn(),
+      STORAGE_VERSION_MISMATCH_SUGGESTION: '',
     }));
     vi.doMock('../../src/core/lbug/extension-loader.js', () => ({
       extensionManager: {
@@ -191,6 +259,7 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
     vi.doMock('fs/promises', () => makeFsMock(dbPath));
     vi.doMock('../../src/core/lbug/schema.js', schemaMockFactory);
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+      ...poolRemedyMocks,
       openLbugConnection: vi.fn(async () => ({ db, conn })),
       closeLbugConnection: vi.fn(async () => {}),
       isDbBusyError: vi.fn(() => false),
@@ -199,6 +268,9 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
       WAL_RECOVERY_SUGGESTION:
         'WAL corruption detected. Run `gitnexus analyze --force` to rebuild the index.',
       waitForWindowsHandleRelease: vi.fn(async () => true),
+      isStorageVersionMismatchError: vi.fn(() => false),
+      throwIfStorageVersionMismatch: vi.fn(),
+      STORAGE_VERSION_MISMATCH_SUGGESTION: '',
     }));
     vi.doMock('../../src/core/lbug/extension-loader.js', () => ({
       extensionManager: {
@@ -249,6 +321,7 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
     vi.doMock('fs/promises', () => fsMock);
     vi.doMock('../../src/core/lbug/schema.js', schemaMockFactory);
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+      ...poolRemedyMocks,
       openLbugConnection: openLbugConnectionMock,
       closeLbugConnection: async (handle: { conn: typeof firstConn; db: typeof firstDb }) => {
         await handle.conn.close();
@@ -260,6 +333,9 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
       WAL_RECOVERY_SUGGESTION:
         'WAL corruption detected. Run `gitnexus analyze --force` to rebuild the index.',
       waitForWindowsHandleRelease: vi.fn(async () => true),
+      isStorageVersionMismatchError: vi.fn(() => false),
+      throwIfStorageVersionMismatch: vi.fn(),
+      STORAGE_VERSION_MISMATCH_SUGGESTION: '',
     }));
     vi.doMock('../../src/core/lbug/extension-loader.js', () => ({
       extensionManager: {
@@ -304,6 +380,7 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
     vi.doMock('fs/promises', () => makeFsMock(dbPath));
     vi.doMock('../../src/core/lbug/schema.js', schemaMockFactory);
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+      ...poolRemedyMocks,
       openLbugConnection: openLbugConnectionMock,
       closeLbugConnection: vi.fn(async () => {}),
       isDbBusyError: vi.fn(() => false),
@@ -312,6 +389,9 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
       WAL_RECOVERY_SUGGESTION:
         'WAL corruption detected. Run `gitnexus analyze --force` to rebuild the index.',
       waitForWindowsHandleRelease: vi.fn(async () => true),
+      isStorageVersionMismatchError: vi.fn(() => false),
+      throwIfStorageVersionMismatch: vi.fn(),
+      STORAGE_VERSION_MISMATCH_SUGGESTION: '',
     }));
     vi.doMock('../../src/core/lbug/extension-loader.js', () => ({
       extensionManager: {
@@ -342,7 +422,7 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
     await adapter.closeLbug();
   });
 
-  it('replays dirty shadow pages with a temporary writable open before read-only serving', async () => {
+  it.each(['success', 'open', 'checkpoint'])('handles WAL recovery at %s', async (stage) => {
     vi.resetModules();
 
     const dbPath = '/tmp/gitnexus-lbug-readonly-shadow-replay/lbug';
@@ -350,13 +430,17 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
       "Runtime exception: Couldn't replay shadow pages under read-only mode. Please re-open the database with read-write mode to replay shadow pages.",
     );
     const queryResult = { getAll: vi.fn(async () => []), close: vi.fn() };
+    const writerError = new Error('Buffer pool is full');
     const readOnlyConn1 = {
       query: vi.fn().mockRejectedValueOnce(shadowReplayError),
       close: vi.fn(async () => {}),
     };
     const readOnlyDb1 = { close: vi.fn(async () => {}) };
     const writableConn = {
-      query: vi.fn(async () => queryResult),
+      query: vi.fn(async (query: string) => {
+        if (stage === 'checkpoint' && query === 'CHECKPOINT') throw writerError;
+        return queryResult;
+      }),
       close: vi.fn(async () => {}),
     };
     const writableDb = { close: vi.fn(async () => {}) };
@@ -367,14 +451,19 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
     const readOnlyDb2 = { close: vi.fn(async () => {}) };
     const openLbugConnectionMock = vi
       .fn()
-      .mockResolvedValueOnce({ db: readOnlyDb1, conn: readOnlyConn1 })
-      .mockResolvedValueOnce({ db: writableDb, conn: writableConn })
-      .mockResolvedValueOnce({ db: readOnlyDb2, conn: readOnlyConn2 });
+      .mockResolvedValueOnce({ db: readOnlyDb1, conn: readOnlyConn1 });
+    if (stage === 'open') {
+      openLbugConnectionMock.mockRejectedValueOnce(writerError);
+    } else {
+      openLbugConnectionMock.mockResolvedValueOnce({ db: writableDb, conn: writableConn });
+    }
+    openLbugConnectionMock.mockResolvedValueOnce({ db: readOnlyDb2, conn: readOnlyConn2 });
     const ensureMock = vi.fn(async () => false);
 
     vi.doMock('fs/promises', () => makeFsMock(dbPath));
     vi.doMock('../../src/core/lbug/schema.js', schemaMockFactory);
-    vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+    vi.doMock('../../src/core/lbug/lbug-config.js', async (importOriginal) => ({
+      ...(await importOriginal<typeof import('../../src/core/lbug/lbug-config.js')>()),
       openLbugConnection: openLbugConnectionMock,
       closeLbugConnection: async (handle: {
         conn: typeof readOnlyConn1;
@@ -389,6 +478,9 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
       WAL_RECOVERY_SUGGESTION:
         'WAL corruption detected. Run `gitnexus analyze --force` to rebuild the index.',
       waitForWindowsHandleRelease: vi.fn(async () => true),
+      isStorageVersionMismatchError: vi.fn(() => false),
+      throwIfStorageVersionMismatch: vi.fn(),
+      STORAGE_VERSION_MISMATCH_SUGGESTION: '',
     }));
     vi.doMock('../../src/core/lbug/extension-loader.js', () => ({
       extensionManager: {
@@ -403,9 +495,23 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
 
     const adapter = await import('../../src/core/lbug/lbug-adapter.js');
 
-    await expect(adapter.withLbugDb(dbPath, async () => 'ok', { readOnly: true })).resolves.toBe(
-      'ok',
-    );
+    const operation = vi.fn(async () => 'ok');
+    const read = adapter.withLbugDb(dbPath, operation, { readOnly: true });
+    if (stage !== 'success') {
+      await expect(read).rejects.toMatchObject({
+        message: expect.stringContaining('writer buffer pool'),
+        cause: writerError,
+      });
+      expect(openLbugConnectionMock).toHaveBeenCalledTimes(2);
+      expect(operation).not.toHaveBeenCalled();
+      if (stage === 'checkpoint') {
+        expect(writableConn.query).toHaveBeenLastCalledWith('CHECKPOINT');
+        expect(writableConn.close).toHaveBeenCalled();
+        expect(writableDb.close).toHaveBeenCalled();
+      }
+      return;
+    }
+    await expect(read).resolves.toBe('ok');
 
     expect(openLbugConnectionMock).toHaveBeenNthCalledWith(1, expect.anything(), dbPath, {
       readOnly: true,
@@ -459,6 +565,7 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
     vi.doMock('fs/promises', () => fsMock);
     vi.doMock('../../src/core/lbug/schema.js', schemaMockFactory);
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+      ...poolRemedyMocks,
       openLbugConnection: openLbugConnectionMock,
       closeLbugConnection: async (handle: { conn: typeof readOnlyConn; db: typeof readOnlyDb }) => {
         await handle.conn.close();
@@ -470,6 +577,9 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
       WAL_RECOVERY_SUGGESTION:
         'WAL corruption detected. Run `gitnexus analyze --force` to rebuild the index.',
       waitForWindowsHandleRelease: vi.fn(async () => true),
+      isStorageVersionMismatchError: vi.fn(() => false),
+      throwIfStorageVersionMismatch: vi.fn(),
+      STORAGE_VERSION_MISMATCH_SUGGESTION: '',
     }));
     vi.doMock('../../src/core/lbug/extension-loader.js', () => ({
       extensionManager: {
@@ -513,6 +623,7 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
     vi.doMock('fs/promises', () => makeFsMock(dbPath));
     vi.doMock('../../src/core/lbug/schema.js', schemaMockFactory);
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+      ...poolRemedyMocks,
       openLbugConnection: vi.fn(async () => ({ db, conn })),
       closeLbugConnection: vi.fn(async () => {}),
       isDbBusyError: vi.fn(() => false),
@@ -524,6 +635,9 @@ describe('doInitLbug WAL corruption guard — behavioural', () => {
       WAL_RECOVERY_SUGGESTION:
         'WAL corruption detected. Run `gitnexus analyze --force` to rebuild the index.',
       waitForWindowsHandleRelease: vi.fn(async () => true),
+      isStorageVersionMismatchError: vi.fn(() => false),
+      throwIfStorageVersionMismatch: vi.fn(),
+      STORAGE_VERSION_MISMATCH_SUGGESTION: '',
     }));
     vi.doMock('../../src/core/lbug/extension-loader.js', () => ({
       extensionManager: {
@@ -595,6 +709,9 @@ function makeFsMockWithWalSize(
       mkdir: vi.fn(async () => {}),
       open: makeOpenMock(),
       readdir: vi.fn(async () => []),
+      readFile: vi.fn(async () => {
+        throw ENOENT;
+      }),
     },
   };
 }
@@ -635,6 +752,7 @@ describe('Symmetric WAL-size gate during missing-shadow recovery (PR #1747 D2)',
     vi.doMock('fs/promises', () => fsMock);
     vi.doMock('../../src/core/lbug/schema.js', schemaMockFactory);
     vi.doMock('../../src/core/lbug/lbug-config.js', () => ({
+      ...poolRemedyMocks,
       openLbugConnection: openLbugConnectionMock,
       closeLbugConnection: async (handle: { conn: typeof firstConn; db: typeof firstDb }) => {
         await handle.conn.close();
@@ -646,6 +764,9 @@ describe('Symmetric WAL-size gate during missing-shadow recovery (PR #1747 D2)',
       WAL_RECOVERY_SUGGESTION:
         'WAL corruption detected. Run `gitnexus analyze --force` to rebuild the index.',
       waitForWindowsHandleRelease: vi.fn(async () => true),
+      isStorageVersionMismatchError: vi.fn(() => false),
+      throwIfStorageVersionMismatch: vi.fn(),
+      STORAGE_VERSION_MISMATCH_SUGGESTION: '',
     }));
     vi.doMock('../../src/core/lbug/extension-loader.js', () => ({
       extensionManager: {
@@ -819,5 +940,130 @@ describe('Symmetric WAL-size gate during missing-shadow recovery (PR #1747 D2)',
     expect(warnMock).toHaveBeenCalledWith(
       expect.stringContaining('the .shadow sidecar is present on disk'),
     );
+  });
+});
+
+const NATIVE_STORAGE_VERSION_MISMATCH =
+  'Runtime exception: Trying to read a database file with a different version. Database file version: 43, Current build storage version: 42';
+
+describe('doInitLbug storage-version fail-fast — behavioural', () => {
+  afterEach(() => {
+    vi.doUnmock('fs/promises');
+    vi.doUnmock('../../src/core/lbug/schema.js');
+    vi.doUnmock('../../src/core/lbug/lbug-config.js');
+    vi.doUnmock('../../src/core/lbug/extension-loader.js');
+    vi.doUnmock('../../src/core/logger.js');
+    vi.resetModules();
+    vi.clearAllMocks();
+  });
+
+  it('throws the rebuild hint when a writable schema query raises a storage-version mismatch', async () => {
+    vi.resetModules();
+
+    const dbPath = '/tmp/gitnexus-lbug-storage-version-schema/lbug';
+    const versionError = new Error(NATIVE_STORAGE_VERSION_MISMATCH);
+    const queryResult = { getAll: vi.fn(async () => []), close: vi.fn() };
+    const conn = {
+      query: vi.fn().mockRejectedValueOnce(versionError).mockResolvedValue(queryResult),
+      close: vi.fn(async () => {}),
+    };
+    const db = { close: vi.fn(async () => {}) };
+    const warnMock = vi.fn();
+
+    vi.doMock('fs/promises', () => makeFsMock(dbPath));
+    vi.doMock('../../src/core/lbug/schema.js', schemaMockFactory);
+    await mockLbugConfigForStorageVersion({
+      openLbugConnection: vi.fn(async () => ({ db, conn })),
+      closeLbugConnection: vi.fn(async () => {}),
+    });
+    vi.doMock('../../src/core/lbug/extension-loader.js', () => ({
+      extensionManager: {
+        ensure: vi.fn(async () => true),
+        getCapabilities: vi.fn(() => []),
+        reset: vi.fn(),
+      },
+    }));
+    vi.doMock('../../src/core/logger.js', () => ({
+      logger: { warn: warnMock, info: vi.fn(), error: vi.fn(), debug: vi.fn() },
+    }));
+
+    const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+    const err = await adapter.initLbug(dbPath).catch((e: unknown) => e);
+    expect(err).toBeInstanceOf(Error);
+    expect((err as Error).message).toContain(STORAGE_VERSION_MISMATCH_SUGGESTION);
+    expect((err as Error).message).toMatch(/database file with a different version/i);
+    expect(warnMock).not.toHaveBeenCalledWith(expect.stringContaining('Schema creation warning'));
+    expect(db.close).toHaveBeenCalled();
+    // Schema DDL is not retried. A second query is the CHECKPOINT inside safeClose.
+    expect(conn.query).toHaveBeenNthCalledWith(1, SCHEMA_MOCK.SCHEMA_QUERIES[0]);
+    expect(
+      conn.query.mock.calls.filter((call) => call[0] === SCHEMA_MOCK.SCHEMA_QUERIES[0]),
+    ).toHaveLength(1);
+  });
+
+  it('throws the rebuild hint when writable openLbugConnection raises a storage-version mismatch', async () => {
+    vi.resetModules();
+
+    const dbPath = '/tmp/gitnexus-lbug-storage-version-writable-open/lbug';
+    const versionError = new Error(NATIVE_STORAGE_VERSION_MISMATCH);
+    const openLbugConnection = vi.fn(async () => {
+      throw versionError;
+    });
+    const warnMock = vi.fn();
+
+    vi.doMock('fs/promises', () => makeFsMock(dbPath));
+    vi.doMock('../../src/core/lbug/schema.js', schemaMockFactory);
+    await mockLbugConfigForStorageVersion({
+      openLbugConnection,
+      closeLbugConnection: vi.fn(async () => {}),
+    });
+    vi.doMock('../../src/core/lbug/extension-loader.js', () => ({
+      extensionManager: {
+        ensure: vi.fn(async () => true),
+        getCapabilities: vi.fn(() => []),
+        reset: vi.fn(),
+      },
+    }));
+    vi.doMock('../../src/core/logger.js', () => ({
+      logger: { warn: warnMock, info: vi.fn(), error: vi.fn(), debug: vi.fn() },
+    }));
+
+    const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+    await expect(adapter.initLbug(dbPath)).rejects.toThrow(STORAGE_VERSION_MISMATCH_SUGGESTION);
+    expect(openLbugConnection).toHaveBeenCalledTimes(1);
+    expect(warnMock).not.toHaveBeenCalledWith(expect.stringContaining('Schema creation warning'));
+  });
+
+  it('throws the rebuild hint on a read-only open storage-version mismatch without lock-retrying', async () => {
+    vi.resetModules();
+
+    const dbPath = '/tmp/gitnexus-lbug-storage-version-readonly/lbug';
+    const versionError = new Error(NATIVE_STORAGE_VERSION_MISMATCH);
+    const openLbugConnection = vi.fn(async () => {
+      throw versionError;
+    });
+
+    vi.doMock('fs/promises', () => makeFsMock(dbPath));
+    vi.doMock('../../src/core/lbug/schema.js', schemaMockFactory);
+    await mockLbugConfigForStorageVersion({
+      openLbugConnection,
+      closeLbugConnection: vi.fn(async () => {}),
+    });
+    vi.doMock('../../src/core/lbug/extension-loader.js', () => ({
+      extensionManager: {
+        ensure: vi.fn(async () => true),
+        getCapabilities: vi.fn(() => []),
+        reset: vi.fn(),
+      },
+    }));
+    vi.doMock('../../src/core/logger.js', () => ({
+      logger: { warn: vi.fn(), info: vi.fn(), error: vi.fn(), debug: vi.fn() },
+    }));
+
+    const adapter = await import('../../src/core/lbug/lbug-adapter.js');
+    await expect(
+      adapter.withLbugDb(dbPath, async () => 'unreached', { readOnly: true }),
+    ).rejects.toThrow(STORAGE_VERSION_MISMATCH_SUGGESTION);
+    expect(openLbugConnection).toHaveBeenCalledTimes(1);
   });
 });

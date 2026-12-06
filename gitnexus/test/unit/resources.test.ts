@@ -396,7 +396,10 @@ describe('readResource', () => {
     });
     const result = await readResource('gitnexus://repos', backend);
     expect(result).toContain('Multiple repos indexed');
-    expect(result).toContain('repo parameter');
+    expect(result).toContain('process.cwd()');
+    expect(result).toContain('unindexed nested Git checkout');
+    expect(result).toContain('mutating tools without an MCP default');
+    expect(result).toContain('pass repo explicitly');
     // The example must use a registered tool name, not the unregistered
     // `gitnexus_search` / `gitnexus_*` prefix (#2059).
     // #2175: advertise the renamed param, not the legacy "query" key.
@@ -514,6 +517,9 @@ describe('context resource freshness after out-of-process analyze (#2438)', () =
     );
     expect(result).toContain('index:');
     expect(result).toContain('commit: "0123456789abcdef0123456789abcdef01234567"');
+    expect(result).toContain('storage_path: "/tmp/test-repo/.gitnexus"');
+    expect(result).toContain('content_retention: "full"');
+    expect(result).toMatch(/source_available: (true|false)/);
     expect(result).toContain(`runner_identity: ${JSON.stringify(runnerIdentity)}`);
     expect(result).toContain('runner_identity_schema_status: "current"');
   });
@@ -539,6 +545,7 @@ describe('context resource freshness after out-of-process analyze (#2438)', () =
       lastCommit: 'current-head',
       indexedAt: '2026-07-18T12:00:00.000Z',
       incrementalInProgress: { startedAt: 1, toWriteCount: 2 },
+      scopeExtractionReceipt: 1,
       embeddingCheckpoint: {
         at: '2026-07-18T12:00:00.000Z',
         nodesProcessed: 1,
@@ -556,6 +563,44 @@ describe('context resource freshness after out-of-process analyze (#2438)', () =
     );
     expect(result).toContain(
       'incomplete_reasons: ["incremental-in-progress","embedding-checkpoint-pending"]',
+    );
+  });
+
+  it('separates a complete graph from an unverified pending embedding journal', async () => {
+    loadMetaMock.mockResolvedValue({
+      repoPath: '/tmp/test-repo',
+      lastCommit: 'current-head',
+      indexedAt: '',
+      scopeExtractionReceipt: 1,
+      embeddingJob: { version: 1, identity: 'a'.repeat(64), graphGeneration: 'b'.repeat(32) },
+    });
+    const result = await readResource(
+      'gitnexus://repo/test-project/context',
+      createMockBackend({ context: CONTEXT }),
+    );
+    expect(result).toContain('incomplete_reasons: ["embedding-job-pending"]');
+    expect(result).toContain('graph_incomplete_reasons: []');
+    expect(result).toContain('embedding_progress: {"phase":"unverified"}');
+  });
+
+  it('exposes Spring Actuator index metadata to agents', async () => {
+    loadMetaMock.mockResolvedValue({
+      repoPath: '/tmp/test-repo',
+      lastCommit: 'current-head',
+      indexedAt: '2026-08-31T20:00:00.000Z',
+      springActuator: {
+        enabled: true,
+        repoRelativeInputs: ['runtime-actuator'],
+      },
+    });
+
+    const result = await readResource(
+      'gitnexus://repo/test-project/context',
+      createMockBackend({ context: CONTEXT }),
+    );
+
+    expect(result).toContain(
+      'spring_actuator: {"enabled":true,"repoRelativeInputs":["runtime-actuator"]}',
     );
   });
 

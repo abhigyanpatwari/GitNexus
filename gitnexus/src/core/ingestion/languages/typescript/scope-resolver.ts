@@ -12,35 +12,61 @@
  * ./query.ts (TYPESCRIPT_SCOPE_QUERY constant).
  */
 
+import { indexPublishedNamespaceRoots } from '../../scope-resolution/scope/published-namespace-member.js';
 import type { NodeLabel, ParsedFile, ScopeId } from 'gitnexus-shared';
 import { SupportedLanguages } from 'gitnexus-shared';
+import {
+  bindGlobalDeclarations,
+  projectNameFallback,
+  rememberDeclarationProjects,
+} from './global-declarations.js';
 import { generateId } from '../../../../lib/utils.js';
-import { buildMro, defaultLinearize } from '../../scope-resolution/passes/mro.js';
+import { buildMro } from '../../scope-resolution/passes/mro.js';
+import { depthFirstAncestors } from '../../model/resolve.js';
 import { populateClassOwnedMembers } from '../../scope-resolution/scope/walkers.js';
 import type { ScopeResolver } from '../../scope-resolution/contract/scope-resolver.js';
+import {
+  indexTsCallArguments,
+  resolveTsMemberArguments,
+  tsCallResultAssignmentApplies,
+  tsReceiverCallSite,
+} from './call-arguments.js';
+import { resolveTsFunctionOverload } from './function-overloads.js';
+import { representativeUnionOwner } from './union-receiver.js';
+import { populateTsRangeBindings } from './range-bindings.js';
+import { canonicalizeEcmaWorkspaceBindings } from './canonicalize-bindings.js';
+import { tsQualifiedTypeLookupSpelling } from './interpret.js';
 import { simpleKey } from '../../scope-resolution/graph-bridge/node-lookup.js';
 import type { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
-import { typescriptProvider } from '../typescript.js';
-import { loadTsconfigPaths, type TsconfigPaths } from '../../language-config.js';
-import { buildImportPassCache } from '../../import-resolvers/pass-cache.js';
-import { perFileSet } from '../../import-resolvers/per-file-set.js';
-import { indexOnlyElementType } from '../../type-extractors/shared.js';
+import { typescriptProvider, javascriptProvider } from '../typescript.js';
 import {
-  typescriptArityCompatibility,
-  typescriptMergeBindings,
-  resolveTsTarget,
-  type TsResolveContext,
-} from './index.js';
+  ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
+  bindModuleFormatExports,
+  typescriptModuleExports,
+} from './module-exports.js';
+import { isCommonJsExportAssignment } from './cjs-export-receiver.js';
+import { loadTsconfigIndex, type TsconfigIndex } from './tsconfig.js';
+import {
+  loadNodeWorkspacePackages,
+  type NodeWorkspacePackages,
+  type WorkspacePackageOptions,
+} from './workspace-packages.js';
+import { indexOnlyElementType } from '../../type-extractors/shared.js';
+import { typescriptArityCompatibility, typescriptMergeBindings, resolveTsTarget } from './index.js';
 import {
   getNuxtAutoImportEntry,
   hasNuxtAutoImports,
   loadNuxtAutoImports,
   type NuxtAutoImportConfig,
 } from './nuxt-auto-imports.js';
+import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js';
 
 /** Shape the orchestrator threads in via `RunScopeResolutionInput.resolutionConfig`. */
 interface TypescriptResolutionConfig {
-  readonly tsconfigPaths: TsconfigPaths | null;
+  /** Every tsconfig in the repo, `extends` resolved (#2953). */
+  readonly tsconfigs: TsconfigIndex | null;
+  /** Every in-repo `package.json`, for workspace-package resolution (#2953). */
+  readonly nodeWorkspacePackages: NodeWorkspacePackages | null;
   /** Nuxt/Nitro auto-import map. Null for non-Nuxt projects. */
   readonly nuxtAutoImports: NuxtAutoImportConfig | null;
 }
@@ -56,60 +82,97 @@ const TYPESCRIPT_TYPE_ONLY_BINDING_TYPES = new Set<NodeLabel>([
 ]);
 
 /**
- * Memoized on the `allFilePaths` Set identity, like every other language's
- * import index (`import-resolvers/workspace-file-index.ts` and friends).
+ * Build the `resolveImportTarget` adapter.
  *
- * This used to be a single-slot `let cached` invalidated by
- * `cached.key !== allFilePaths` — correct for one file set and degenerate for
- * two: alternating calls across two sets rebuilt everything every time.
- * Measured here at 4000 files × 400 imports: 12.0 ms for one set, 1438.2 ms
- * alternating between two (120x). A `WeakMap` has no such state to thrash, and
- * it is what lets this adapter carry the standard
- * `expectDistinctFileSetsGetOwnIndex` guard the other languages carry
- * (`test/integration/typescript-import-index-reuse.test.ts`).
- *
- * The Set must be passed THROUGH by the caller, never copied: a defensive
- * `new Set(allFilePaths)` at the adapter boundary hands a fresh key per import
- * and restores the per-import rebuild (PR #1918 review P1).
- */
-const tsPassCacheFor = perFileSet(buildImportPassCache);
-
-/**
- * Build a `resolveImportTarget` adapter that reads the memoized per-file-set
- * state above rather than re-deriving it on every import lookup.
+ * No per-file-set memo any more: the suffix index it existed to amortize is
+ * gone with #2953. Real resolution derives nothing from the file list — every
+ * candidate comes from a config the repo declares, and checking one is a
+ * `Set.has` — so there is nothing left to cache per pass.
  */
 function makeTsResolveImportTarget(): ScopeResolver['resolveImportTarget'] {
   return (targetRaw, fromFile, allFilePaths, resolutionConfig) => {
-    const cached = tsPassCacheFor(allFilePaths);
-
     const cfg = resolutionConfig as TypescriptResolutionConfig | undefined;
-    const ws: TsResolveContext = {
+    return resolveTsTarget(targetRaw, {
       fromFile,
-      allFilePaths: cached.allFilePaths,
-      allFileList: cached.allFileList,
-      normalizedFileList: cached.normalizedFileList,
-      index: cached.index,
-      resolveCache: cached.resolveCache,
-      tsconfigPaths: cfg?.tsconfigPaths ?? null,
-    };
-    return resolveTsTarget(targetRaw, ws);
+      allFilePaths,
+      tsconfigs: cfg?.tsconfigs ?? null,
+      nodeWorkspacePackages: cfg?.nodeWorkspacePackages ?? null,
+    });
+  };
+}
+
+async function loadResolutionConfig(repoPath: string, options?: WorkspacePackageOptions) {
+  return {
+    tsconfigs: await loadTsconfigIndex(repoPath),
+    nodeWorkspacePackages: await loadNodeWorkspacePackages(repoPath, options),
+    nuxtAutoImports: await loadNuxtAutoImports(repoPath),
   };
 }
 
 const typescriptScopeResolver: ScopeResolver = {
+  // Scope hooks, including Nuxt auto-imports, consume the extracted facts.
+  postExtractSourceTextPolicy: 'uncached-files',
+  resolveUnqualifiedCall: resolveTsFunctionOverload,
+  populateWorkspaceReferences(files, context) {
+    canonicalizeEcmaWorkspaceBindings(files);
+    const config = context.resolutionConfig as TypescriptResolutionConfig | undefined;
+    bindModuleFormatExports(
+      files,
+      config?.tsconfigs ?? null,
+      config?.nodeWorkspacePackages ?? null,
+    );
+    rememberDeclarationProjects(files, config);
+  },
+  populateImportNamespaces(files, indexes) {
+    bindGlobalDeclarations(files, indexes);
+    indexPublishedNamespaceRoots(files, indexes);
+    indexTsCallArguments(files, indexes);
+  },
+  isGlobalNameFallbackPlausible: projectNameFallback,
+  selectReceiverTypeOwner: representativeUnionOwner,
+  interfaceMembersAreTypeOnly: true,
+  resolveReceiverMember: resolveTsMemberArguments,
+  receiverMemberLookupCoversAllCalls: true,
+  receiverCallSite: tsReceiverCallSite,
+  callResultAssignmentApplies: tsCallResultAssignmentApplies,
+  populateRangeBindings: populateTsRangeBindings,
   // One hook, both routes. TypeScript exposes collection views as METHOD calls
   // (`.values()`), which the call-expression branch already handles, so the
   // accessor route yields nothing here — but it is now the same hook rather
   // than a second one left undefined.
   elementTypeOf: indexOnlyElementType,
+  qualifiedTypeLookupSpelling: tsQualifiedTypeLookupSpelling,
+  qualifiedTypeMemberKind: (owner) => (owner.type === 'Enum' ? 'Property' : undefined),
 
   // Construction is keyword-prefixed: `new Service(db).doWork()` (#2708).
   constructionSyntax: { keyword: 'new' },
   language: SupportedLanguages.TypeScript,
   languageProvider: typescriptProvider,
   importEdgeReason: 'typescript-scope: import',
+  importsBindAtLexicalScope: true,
+  ownedMembersBindAtModuleScope: false,
 
   resolveImportTarget: makeTsResolveImportTarget(),
+  moduleExports: typescriptModuleExports,
+
+  /**
+   * Expand the scope-resolution file universe with JavaScript files
+   * imported from TypeScript files (and transitively from those), so
+   * TS → JS imports resolve to IMPORTS/CALLS edges instead of staying
+   * unresolved (#4252). Mixed TS/JS codebases (`allowJs`, gradual
+   * migrations, TS apps consuming untyped JS utilities) import across
+   * the boundary constantly, but the phase partitions files by
+   * language, so without this hook the TS pass never sees the `.js`
+   * target. Mirrors Vue's `.vue` → TS/JS closure.
+   */
+  collectScopeContextPaths: (options) =>
+    collectJsFamilyScopeContextPaths({
+      resolveImportTarget: typescriptScopeResolver.resolveImportTarget,
+      provider: typescriptProvider,
+      siblingProvider: javascriptProvider,
+      siblingLanguage: SupportedLanguages.JavaScript,
+      ...options,
+    }),
 
   // Threaded into `resolveImportTarget` so tsconfig path aliases
   // (`@/services/user`, `~/x`, ...) resolve through the same standard
@@ -117,10 +180,10 @@ const typescriptScopeResolver: ScopeResolver = {
   // workspace pass; the orchestrator awaits this once.
   // `nuxtAutoImports` is null for non-Nuxt projects (no .nuxt/imports.d.ts),
   // so this adds zero overhead to ordinary TypeScript repos.
-  loadResolutionConfig: async (repoPath: string) => ({
-    tsconfigPaths: await loadTsconfigPaths(repoPath),
-    nuxtAutoImports: await loadNuxtAutoImports(repoPath),
-  }),
+  loadResolutionConfig,
+  captureResolutionConfig: (repoPath, scanFiles) => loadResolutionConfig(repoPath, { scanFiles }),
+  refreshResolutionConfig: (repoPath, filePaths) =>
+    loadResolutionConfig(repoPath, { fresh: true, filePaths }),
 
   // TypeScript declaration merging + LEGB: local > import > wildcard,
   // separated by declaration space (value / type / namespace). The
@@ -133,7 +196,7 @@ const typescriptScopeResolver: ScopeResolver = {
   arityCompatibility: (callsite, def) => typescriptArityCompatibility(def, callsite),
 
   buildMro: (graph, parsedFiles, nodeLookup) =>
-    buildMro(graph, parsedFiles, nodeLookup, defaultLinearize),
+    buildMro(graph, parsedFiles, nodeLookup, depthFirstAncestors),
 
   populateOwners: (parsed: ParsedFile) => populateClassOwnedMembers(parsed),
 
@@ -144,13 +207,33 @@ const typescriptScopeResolver: ScopeResolver = {
   // contain the substring `super` (e.g. `superman`).
   isSuperReceiver: (text) => /^super(\s*\(|\s*\.|\s*\[|\s*$)/.test(text.trim()),
 
+  isModuleExportAssignment: isCommonJsExportAssignment,
+
   // TypeScript is statically typed — field-fallback heuristic off
   // (the type-binding layer produces precise owner types). Return-
   // type propagation across imports on (matches the legacy DAG's
   // behavior: explicit return-type annotations flow across `export`
   // boundaries and resolve chained member calls).
   fieldFallbackOnMethodLookup: false,
+  // `(x as Svc).run()` reaches the resolver as `(Svc) x`; peel it to the cast type.
+  // A TypeScript cast is a type assertion, so the resolver treats it as one.
+  stripReceiverCastExpressions: true,
+  castsAreTypeAssertions: true,
+  // Untyped reads still contribute inference diagnostics. An enum member is
+  // reached through its enum and cannot explain an unrelated property name.
+  excludeEnumMembersFromNameFallback: true,
   propagatesReturnTypesAcrossImports: true,
+
+  // ECMAScript: `export * from './a'; export * from './b'` with a name declared
+  // in both exports NEITHER — the finalize pass refuses the binding instead of
+  // taking the first-listed source (see `exclusiveWildcardReexports`).
+  exclusiveWildcardReexports: true,
+  // `import { x }` never reaches a class member: named imports and named
+  // re-exports bind to module-level declarations only (a class method sharing
+  // a name with a top-level value must not win the callable preference).
+  namedImportsBindTopLevelOnly: true,
+  // `moduleExports` publishes the default export as `default`; `export *` must not forward it.
+  wildcardReexportExcludedNames: ECMASCRIPT_WILDCARD_REEXPORT_EXCLUDED_NAMES,
 
   // TypeScript uses `.values()` / `.keys()` method-call syntax for collection
   // views -- no property-style accessors like C#'s `Dictionary<K,V>.Values` --
@@ -202,7 +285,8 @@ const typescriptScopeResolver: ScopeResolver = {
     // Pre-build a file -> explicit imported local names index so importing one
     // symbol from a source does not suppress other auto-imported symbols from it.
     const explicitImportNamesByFile = new Map<string, Set<string>>();
-    for (const [scopeId, edges] of indexes.imports) {
+    for (const scopeId of indexes.imports.scopes()) {
+      const edges = indexes.imports.edgesAt(scopeId) ?? [];
       const scope = indexes.scopeTree.getScope(scopeId);
       if (!scope?.filePath) continue;
       let names = explicitImportNamesByFile.get(scope.filePath);
@@ -308,6 +392,8 @@ function hasLocalBindingInScopeChain(
     visited.add(cursor);
     const scope = indexes.scopeTree.getScope(cursor);
     if (!scope) return false;
+    if (scope.nameClaims?.some((claim) => claim.name === name && claim.purpose !== 'type'))
+      return true;
 
     const localBindings = scope.bindings.get(name);
     if (
@@ -328,15 +414,6 @@ function hasLocalBindingInScopeChain(
     // belongs to callable space, so a same-file presence check here cannot
     // over-suppress a legitimate auto-import.
     //
-    // Residual (known limitation): this catches parameters whose annotation the
-    // TS scope query records as a type-binding (`p: Named`, generics, unions,
-    // predefined, arrays). Function-typed params (`p: () => void`), untyped
-    // params, destructured locals (`const { x } = …`), and catch-clause vars
-    // are captured by NEITHER map — the scope query emits no `@declaration` /
-    // `@type-binding` for them — so those shadow forms still leak an edge.
-    // Closing that needs shared TS scope-query/extractor changes that alter call
-    // resolution beyond Nuxt, so it is deferred to a follow-up rather than fixed
-    // here.
     if (scope.filePath === filePath && scope.typeBindings.has(name)) {
       return true;
     }

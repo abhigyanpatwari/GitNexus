@@ -14,12 +14,11 @@ import {
   resolveTsImportTarget,
   type TsResolveContext,
 } from '../../../../src/core/ingestion/languages/typescript/import-target.js';
-import { buildSuffixIndex } from '../../../../src/core/ingestion/import-resolvers/utils.js';
-import * as importResolverUtils from '../../../../src/core/ingestion/import-resolvers/utils.js';
+import * as importResolverUtils from '../../../../src/core/ingestion/utils/suffix-index.js';
+import { canonicalModuleExportName } from '../../../../src/core/ingestion/utils/ecmascript-literals.js';
 import { typescriptScopeResolver } from '../../../../src/core/ingestion/languages/typescript/scope-resolver.js';
 import type { SyntaxNode } from '../../../../src/core/ingestion/utils/ast-helpers.js';
 import type { ParsedImport, WorkspaceIndex } from 'gitnexus-shared';
-import { SupportedLanguages } from 'gitnexus-shared';
 
 function importsFor(src: string): ParsedImport[] {
   const matches = emitTsScopeCaptures(src, 'test.ts');
@@ -51,6 +50,14 @@ function mockNode(
 }
 
 describe('interpretTsImport — static imports', () => {
+  it('rejects malformed and out-of-range escapes in quoted module names', () => {
+    expect([
+      canonicalModuleExportName('"\\u{}"'),
+      canonicalModuleExportName('"\\u{0g}"'),
+      canonicalModuleExportName('"\\u{0110000}"'),
+    ]).toEqual([null, null, null]);
+  });
+
   it('named: `import { X } from "./a"`', () => {
     const [imp, ...rest] = importsFor('import { X } from "./a";');
     expect(rest).toHaveLength(0);
@@ -117,17 +124,17 @@ describe('interpretTsImport — static imports', () => {
     expect(imps).toHaveLength(3);
     expect(imps.map((i) => i.kind)).toEqual(['alias', 'named', 'alias']);
 
-    const def = imps.find((i) => i.localName === 'D');
+    const def = imps.find((i) => 'localName' in i && i.localName === 'D');
     expect(def).toMatchObject({ importedName: 'default', targetRaw: './m' });
 
-    const named = imps.find((i) => i.localName === 'X');
+    const named = imps.find((i) => 'localName' in i && i.localName === 'X');
     expect(named).toMatchObject({
       kind: 'named',
       importedName: 'X',
       targetRaw: './m',
     });
 
-    const aliased = imps.find((i) => i.localName === 'Z');
+    const aliased = imps.find((i) => 'localName' in i && i.localName === 'Z');
     expect(aliased).toMatchObject({
       kind: 'alias',
       importedName: 'Y',
@@ -140,11 +147,11 @@ describe('interpretTsImport — static imports', () => {
     const imps = importsFor('import D, * as N from "./m";');
     expect(imps).toHaveLength(2);
 
-    const def = imps.find((i) => i.localName === 'D');
+    const def = imps.find((i) => 'localName' in i && i.localName === 'D');
     expect(def?.kind).toBe('alias');
     expect((def as { importedName: string }).importedName).toBe('default');
 
-    const ns = imps.find((i) => i.localName === 'N');
+    const ns = imps.find((i) => 'localName' in i && i.localName === 'N');
     expect(ns?.kind).toBe('namespace');
     expect((ns as { importedName: string }).importedName).toBe('./m');
   });
@@ -185,6 +192,7 @@ describe('interpretTsImport — re-exports', () => {
     const [imp] = importsFor('export { X } from "./a";');
     expect(imp).toEqual({
       kind: 'reexport',
+      exportsOnly: true,
       localName: 'X',
       importedName: 'X',
       targetRaw: './a',
@@ -195,6 +203,7 @@ describe('interpretTsImport — re-exports', () => {
     const [imp] = importsFor('export { X as Y } from "./a";');
     expect(imp).toEqual({
       kind: 'reexport',
+      exportsOnly: true,
       localName: 'Y',
       importedName: 'X',
       alias: 'Y',
@@ -204,13 +213,14 @@ describe('interpretTsImport — re-exports', () => {
 
   it('wildcard: `export * from "./a"` emits kind=wildcard', () => {
     const [imp] = importsFor('export * from "./a";');
-    expect(imp).toEqual({ kind: 'wildcard', targetRaw: './a' });
+    expect(imp).toEqual({ kind: 'wildcard', targetRaw: './a', exportsOnly: true });
   });
 
   it('export-namespace: `export * as ns from "./a"` emits namespace', () => {
     const [imp] = importsFor('export * as ns from "./a";');
     expect(imp).toEqual({
       kind: 'namespace',
+      exportsOnly: true,
       localName: 'ns',
       importedName: './a',
       targetRaw: './a',
@@ -221,6 +231,7 @@ describe('interpretTsImport — re-exports', () => {
     const [imp] = importsFor('export type { X } from "./a";');
     expect(imp).toEqual({
       kind: 'reexport',
+      exportsOnly: true,
       localName: 'X',
       importedName: 'X',
       targetRaw: './a',
@@ -371,6 +382,7 @@ describe('interpretTsImport — type-only erasure', () => {
     const [imp] = importsFor('export { type X as Y } from "./a";');
     expect(imp).toEqual({
       kind: 'reexport',
+      exportsOnly: true,
       localName: 'Y',
       importedName: 'X',
       alias: 'Y',
@@ -408,6 +420,7 @@ describe('interpretTsImport — type-only erasure', () => {
     expect(imps).toHaveLength(1);
     expect(imps[0]).toEqual({
       kind: 'reexport',
+      exportsOnly: true,
       localName: 'X',
       importedName: 'X',
       targetRaw: './a',
@@ -477,9 +490,8 @@ describe('resolveTsImportTarget — standard suffix + alias resolution', () => {
     const result = resolveTsImportTarget(
       parsed,
       ctx('src/main.ts', ['src/main.ts', 'src/services/user.ts'], {
-        tsconfigPaths: {
-          baseUrl: '.',
-          aliases: [['@/', 'src/']],
+        tsconfigs: {
+          scopes: [{ dir: '', baseUrl: '', paths: [{ pattern: '@/*', targets: ['src/*'] }] }],
         },
       }),
     );
@@ -525,43 +537,52 @@ describe('resolveTsImportTarget — standard suffix + alias resolution', () => {
     expect(result).toBe(null);
   });
 
-  it('switches extensions when language=JavaScript', () => {
+  it('resolves JavaScript extensions from a JavaScript source file', () => {
     const parsed: ParsedImport = {
       kind: 'named',
       localName: 'X',
       importedName: 'X',
       targetRaw: './a',
     };
-    const result = resolveTsImportTarget(
-      parsed,
-      ctx('src/main.js', ['src/main.js', 'src/a.js'], {
-        language: SupportedLanguages.JavaScript,
-      }),
-    );
+    const result = resolveTsImportTarget(parsed, ctx('src/main.js', ['src/main.js', 'src/a.js']));
     expect(result).toBe('src/a.js');
   });
 
-  it('uses a prebuilt suffix index for package-style imports', () => {
+  it('does not resolve a bare specifier that no config declares (#2953)', () => {
+    // `components/Button` is not relative, names no package, and this workspace
+    // declares no `baseUrl` to make it project-relative. The old resolver
+    // answered `src/components/Button.ts` anyway, by searching the file list for
+    // any path ending in the specifier — the defect in #2953. Nothing declares
+    // that edge, so there is none.
     const parsed: ParsedImport = {
       kind: 'named',
       localName: 'Button',
       importedName: 'Button',
       targetRaw: 'components/Button',
     };
-    const files = ['src/main.ts', 'src/components/Button.ts'];
-    const index = buildSuffixIndex(
-      files.map((f) => f.toLowerCase()),
-      files,
-    );
     const result = resolveTsImportTarget(
       parsed,
-      ctx('src/main.ts', files, {
-        allFileList: files,
-        normalizedFileList: files.map((f) => f.toLowerCase()),
-        index,
+      ctx('src/main.ts', ['src/main.ts', 'src/components/Button.ts']),
+    );
+    expect(result).toBeNull();
+  });
+
+  it('resolves that same specifier once a tsconfig `baseUrl` declares it (#2953)', () => {
+    // The other half of the arm above, and the reason it is not a regression:
+    // the specifier resolves when the project says it should, and to the same
+    // file. What changed is that the answer now has a declared basis.
+    const parsed: ParsedImport = {
+      kind: 'named',
+      localName: 'Button',
+      importedName: 'Button',
+      targetRaw: 'components/Button',
+    };
+    const result = resolveTsImportTarget(
+      parsed,
+      ctx('src/main.ts', ['src/main.ts', 'src/components/Button.ts'], {
+        tsconfigs: { scopes: [{ dir: '', baseUrl: 'src', paths: [] }] },
       }),
     );
-
     expect(result).toBe('src/components/Button.ts');
   });
 });
@@ -571,7 +592,12 @@ describe('typescriptScopeResolver.resolveImportTarget — real wiring', () => {
     vi.restoreAllMocks();
   });
 
-  it('builds suffix index and resolves package-style imports through the production path', () => {
+  it('builds no suffix index, and answers null for an undeclared bare specifier (#2953)', () => {
+    // Both halves matter. The index is not built because nothing asks the
+    // question it answered — "does any file's path end in this specifier?" —
+    // and the specifier does not resolve because nothing in this workspace
+    // declares it. The spy is what keeps the first half honest: an index built
+    // and then ignored would still be per-pass work over the whole file list.
     const spy = vi.spyOn(importResolverUtils, 'buildSuffixIndex');
     const files = new Set(['src/main.ts', 'src/components/Button.ts']);
 
@@ -581,8 +607,8 @@ describe('typescriptScopeResolver.resolveImportTarget — real wiring', () => {
       files,
     );
 
-    expect(result).toBe('src/components/Button.ts');
-    expect(spy).toHaveBeenCalled();
+    expect(result).toBeNull();
+    expect(spy).not.toHaveBeenCalled();
   });
 
   it('returns null for unresolvable package-style imports', () => {

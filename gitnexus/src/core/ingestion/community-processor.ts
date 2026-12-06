@@ -13,12 +13,15 @@
 // We use createRequire to load the CommonJS vendored files in ESM context.
 import Graph from 'graphology';
 import type { AbstractGraph, Attributes } from 'graphology-types';
+import { createHash } from 'node:crypto';
 import { createRequire } from 'node:module';
 import { fileURLToPath } from 'node:url';
 import { dirname, resolve } from 'node:path';
 import { Worker } from 'node:worker_threads';
 import type { GraphNode, NodeLabel } from 'gitnexus-shared';
 import { KnowledgeGraph } from '../graph/types.js';
+import { isHeuristicEdgeReason } from '../graph/edge-reasons.js';
+import { spawnWithInheritedHeap } from './workers/worker-heap-limit.js';
 
 const __filename = fileURLToPath(import.meta.url);
 const __dirname = dirname(__filename);
@@ -28,12 +31,9 @@ const _require = createRequire(import.meta.url);
 /** Graphology Graph instance type (AbstractGraph from graphology-types avoids CJS/ESM interop namespace issue) */
 type GraphInstance = AbstractGraph<Attributes, Attributes, Attributes>;
 
-const leiden: LeidenModule = _require(leidenPath);
-
-/** Vendored Leiden algorithm module shape */
-interface LeidenModule {
-  detailed: (graph: GraphInstance, options: Record<string, unknown>) => LeidenDetailedResult;
-}
+// The Leiden worker loads its own copy; this load keeps a missing vendor/ asset
+// failing at import time and keeps it visible to dockerfile-runtime-asset-parity.
+_require(leidenPath);
 
 /** Result returned by leiden.detailed() */
 interface LeidenDetailedResult {
@@ -109,15 +109,6 @@ interface IcebugWorkerFailure {
  * incremental-indexing equivalence test (incremental ≡ full rebuild).
  */
 const LEIDEN_SEED = 0xc0de;
-function createSeededRng(seed: number): () => number {
-  let s = seed >>> 0;
-  return () => {
-    s = (s + 0x6d2b79f5) >>> 0;
-    let t = Math.imul(s ^ (s >>> 15), 1 | s);
-    t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
-    return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
-  };
-}
 
 const COMMUNITY_ENGINE_ENV = 'GITNEXUS_COMMUNITY_ENGINE';
 /**
@@ -130,6 +121,18 @@ const DEFAULT_COMMUNITY_ENGINE: CommunityEngine = 'graphology';
 const LEIDEN_TIMEOUT_MS = 60_000;
 const ICEBUG_TIMEOUT_MS = 60_000;
 const MIN_CONFIDENCE_LARGE = 0.5;
+
+/**
+ * Whether a large graph's projection may include this edge.
+ *
+ * The confidence floor alone lets every global-name-fallback edge through — it
+ * is emitted at exactly `MIN_CONFIDENCE_LARGE`, so `confidence <` never
+ * excludes it. Clustering on unique-name guesses fuses unrelated areas into one
+ * community, which is precisely the noise the large-graph floor exists to
+ * remove, so the reason is checked too — see `graph/edge-reasons.ts`.
+ */
+const isLargeGraphEligible = (confidence: number, reason: string): boolean =>
+  confidence >= MIN_CONFIDENCE_LARGE && !isHeuristicEdgeReason(reason);
 
 export const resolveCommunityDetectionEngine = (
   raw = process.env[COMMUNITY_ENGINE_ENV],
@@ -163,7 +166,10 @@ export interface CommunityMembership {
 
 export interface CommunityDetectionResult {
   communities: CommunityNode[];
+  /** Assignments to retained communities, safe to emit as MEMBER_OF edges. */
   memberships: CommunityMembership[];
+  /** All Leiden assignments, including filtered singletons. Optional for legacy producers. */
+  rawMemberships?: CommunityMembership[];
   stats: {
     totalCommunities: number;
     modularity: number;
@@ -222,6 +228,7 @@ export const processCommunities = async (
     return {
       communities: [],
       memberships: [],
+      rawMemberships: [],
       stats: {
         totalCommunities: 0,
         modularity: 0,
@@ -245,29 +252,34 @@ export const processCommunities = async (
   onProgress?.(`Found ${details.count} communities...`, 60);
 
   // Step 3: Create community nodes with heuristic labels
+  const communityIds = stableCommunityIds(details.communities);
   const communityNodes = createCommunityNodes(
     details.communities as Record<string, number>,
-    details.count,
+    communityIds,
     graph,
-    knowledgeGraph,
   );
 
   onProgress?.('Creating membership edges...', 80);
 
-  // Step 4: Create membership mappings
+  // Step 4: Preserve all assignments for skill generation, but only emit
+  // memberships for retained communities with a corresponding graph node.
+  const retainedCommunityIds = new Set(communityNodes.map((community) => community.id));
   const memberships: CommunityMembership[] = [];
-  Object.entries(details.communities).forEach(([nodeId, communityNum]) => {
-    memberships.push({
-      nodeId,
-      communityId: `comm_${communityNum}`,
-    });
-  });
+  const rawMemberships: CommunityMembership[] = [];
+  for (const nodeId of Object.keys(details.communities)) {
+    const communityNum = details.communities[nodeId];
+    const communityId = communityIds.get(communityNum)!;
+    const membership = { nodeId, communityId };
+    rawMemberships.push(membership);
+    if (retainedCommunityIds.has(communityId)) memberships.push(membership);
+  }
 
   onProgress?.('Community detection complete!', 100);
 
   return {
     communities: communityNodes,
     memberships,
+    rawMemberships,
     stats: {
       totalCommunities: details.count,
       modularity: details.modularity,
@@ -300,11 +312,16 @@ export const buildCommunityProjection = (knowledgeGraph: KnowledgeGraph): Commun
   const connectedNodes = new Set<string>();
   const nodeDegree = new Map<string, number>();
 
-  // Field-wise scan (#2680): this walks every edge and reads only these four,
+  // Field-wise scan (#2680): this walks every edge and reads only these five,
   // so taking objects would allocate one per edge for nothing.
-  knowledgeGraph.forEachRelationshipFields((sourceId, targetId, type, confidence) => {
+  knowledgeGraph.forEachRelationshipFields((sourceId, targetId, type, confidence, reason) => {
     if (!isClusteringRelationship(type) || sourceId === targetId) return;
-    if (isLarge && confidence < MIN_CONFIDENCE_LARGE) return;
+    // A name-guessed edge must not join two nodes into a community at ANY graph
+    // size — the rationale in `graph/edge-reasons.ts` is about what the edge
+    // claims, not about how many symbols surround it. Process tracing applies
+    // the same reason gate unconditionally (`process-processor.ts`).
+    if (isHeuristicEdgeReason(reason)) return;
+    if (isLarge && !isLargeGraphEligible(confidence, reason)) return;
 
     connectedNodes.add(sourceId);
     connectedNodes.add(targetId);
@@ -340,9 +357,10 @@ export const buildCommunityProjection = (knowledgeGraph: KnowledgeGraph): Commun
   const seenEdges = new Set<string>();
   const edges: Array<readonly [number, number]> = [];
 
-  knowledgeGraph.forEachRelationshipFields((sourceId, targetId, type, confidence) => {
+  knowledgeGraph.forEachRelationshipFields((sourceId, targetId, type, confidence, reason) => {
     if (!isClusteringRelationship(type) || sourceId === targetId) return;
-    if (isLarge && confidence < MIN_CONFIDENCE_LARGE) return;
+    if (isHeuristicEdgeReason(reason)) return;
+    if (isLarge && !isLargeGraphEligible(confidence, reason)) return;
 
     const sourceIndex = nodeIndexById.get(sourceId);
     const targetIndex = nodeIndexById.get(targetId);
@@ -447,28 +465,107 @@ const runCommunityEngine = async (
       35,
     );
     const fallback = await runGraphologyLeiden(graph, projection.isLarge, engineRequested);
-    return { ...fallback, fallbackReason };
+    return {
+      ...fallback,
+      fallbackReason: fallback.fallbackReason
+        ? `${fallbackReason}; ${fallback.fallbackReason}`
+        : fallbackReason,
+    };
   }
 };
 
-const runGraphologyLeiden = async (
+/**
+ * Runs the vendored Leiden in a worker so LEIDEN_TIMEOUT_MS can actually fire.
+ * leiden.detailed is synchronous and, on some graphs, never returns
+ * (graphology/graphology#557); a timer on the main thread cannot interrupt it.
+ * The worker is pure JS, so terminate() is safe (unlike the icebug N-API worker).
+ */
+const GRAPHOLOGY_WORKER_SOURCE = `
+const { parentPort, workerData } = require('node:worker_threads');
+try {
+  const Graph = require(workerData.graphologyPath);
+  const leiden = require(workerData.leidenPath);
+  const graph = Graph.from(workerData.graph);
+  const rng = (() => {
+    let s = workerData.seed >>> 0;
+    return () => {
+      s = (s + 0x6d2b79f5) >>> 0;
+      let t = Math.imul(s ^ (s >>> 15), 1 | s);
+      t = (t + Math.imul(t ^ (t >>> 7), 61 | t)) ^ t;
+      return ((t ^ (t >>> 14)) >>> 0) / 4294967296;
+    };
+  })();
+  const d = leiden.detailed(graph, {
+    resolution: workerData.resolution,
+    maxIterations: workerData.maxIterations,
+    rng,
+  });
+  parentPort.postMessage({
+    ok: true,
+    communities: d.communities,
+    count: d.count,
+    modularity: d.modularity,
+  });
+} catch (error) {
+  parentPort.postMessage({ ok: false, error: error instanceof Error ? error.message : String(error) });
+}
+`;
+
+export const runGraphologyLeiden = async (
   graph: GraphInstance,
   isLarge: boolean,
   engineRequested: CommunityDetectionEngine,
+  timeoutMs: number = LEIDEN_TIMEOUT_MS,
 ): Promise<CommunityEngineResult> => {
   try {
-    const details = await Promise.race([
-      Promise.resolve(
-        leiden.detailed(graph, {
-          resolution: isLarge ? 2.0 : 1.0,
-          maxIterations: isLarge ? 3 : 0,
-          rng: createSeededRng(LEIDEN_SEED),
-        }),
-      ),
-      new Promise<never>((_, reject) =>
-        setTimeout(() => reject(new Error('Leiden timeout')), LEIDEN_TIMEOUT_MS),
-      ),
-    ]);
+    const details = await new Promise<LeidenDetailedResult>((resolve, reject) => {
+      // Keeps the heap the inherited flags give it, and shares the parser
+      // workers' heap lease when one has run (see spawnWithInheritedHeap).
+      const worker = spawnWithInheritedHeap(
+        (resourceLimits) =>
+          new Worker(GRAPHOLOGY_WORKER_SOURCE, {
+            eval: true,
+            resourceLimits,
+            workerData: {
+              graphologyPath: _require.resolve('graphology'),
+              leidenPath,
+              graph: graph.export(),
+              seed: LEIDEN_SEED,
+              resolution: isLarge ? 2.0 : 1.0,
+              maxIterations: isLarge ? 3 : 0,
+            },
+          }),
+      );
+      let settled = false;
+      const timeout = setTimeout(() => {
+        settled = true;
+        void worker.terminate();
+        reject(new Error('Leiden timeout'));
+      }, timeoutMs);
+      worker.once('message', (message) => {
+        settled = true;
+        clearTimeout(timeout);
+        if (message.ok === true) {
+          resolve({
+            communities: message.communities,
+            count: message.count,
+            modularity: message.modularity,
+          });
+        } else {
+          reject(new Error(message.error));
+        }
+      });
+      worker.once('error', (error) => {
+        settled = true;
+        clearTimeout(timeout);
+        reject(error);
+      });
+      worker.once('exit', (code) => {
+        if (settled) return;
+        clearTimeout(timeout);
+        reject(new Error(`Graphology Leiden worker exited with code ${code}`));
+      });
+    });
     return { ...details, engine: 'graphology', engineRequested };
   } catch (e: any) {
     if (e.message !== 'Leiden timeout') {
@@ -538,19 +635,25 @@ const runIcebugWorker = (
     throw new Error('optional icebug engine currently requires randomize=false');
   }
 
-  const worker = new Worker(ICEBUG_WORKER_SOURCE, {
-    eval: true,
-    workerData: {
-      nodeCount,
-      indices: csr.indices,
-      indptr: csr.indptr,
-      threads,
-      seed: options.icebug?.seed ?? LEIDEN_SEED,
-      iterations: options.icebug?.iterations ?? 4,
-      gamma: options.icebug?.gamma ?? 1.0,
-      randomize: options.icebug?.randomize ?? false,
-    },
-  });
+  // Keeps the heap the inherited flags give it, and shares the parser workers'
+  // heap lease when one has run (see spawnWithInheritedHeap).
+  const worker = spawnWithInheritedHeap(
+    (resourceLimits) =>
+      new Worker(ICEBUG_WORKER_SOURCE, {
+        eval: true,
+        resourceLimits,
+        workerData: {
+          nodeCount,
+          indices: csr.indices,
+          indptr: csr.indptr,
+          threads,
+          seed: options.icebug?.seed ?? LEIDEN_SEED,
+          iterations: options.icebug?.iterations ?? 4,
+          gamma: options.icebug?.gamma ?? 1.0,
+          randomize: options.icebug?.randomize ?? false,
+        },
+      }),
+  );
 
   return new Promise((resolve, reject) => {
     let settled = false;
@@ -676,30 +779,48 @@ const normalizePartition = (
 // ============================================================================
 
 /**
- * Create Community nodes with auto-generated labels based on member file paths
+ * Anchor each community to its smallest member, independent of partition numbering.
+ * The ID stays stable while that anchor remains the smallest member. Adding a
+ * smaller member or removing the anchor changes it. Anchor order makes collision
+ * suffixes deterministic even when the engine renumbers or reorders its partition.
+ * The ID follows the anchor if clustering moves it to a different member set.
  */
+export const stableCommunityIds = (communities: Record<string, number>): Map<number, string> => {
+  const smallest = new Map<number, string>();
+  // Avoid allocating an entry tuple for every symbol in the partition.
+  for (const nodeId of Object.keys(communities)) {
+    const communityNum = communities[nodeId];
+    const current = smallest.get(communityNum);
+    if (current === undefined || nodeId < current) smallest.set(communityNum, nodeId);
+  }
+
+  const ids = new Map<number, string>();
+  const used = new Set<string>();
+  const ordered = [...smallest].sort(([, a], [, b]) => (a < b ? -1 : a > b ? 1 : 0));
+  for (const [communityNum, memberId] of ordered) {
+    const base = `comm_${createHash('sha1').update(memberId).digest('hex').slice(0, 12)}`;
+    let id = base;
+    for (let n = 2; used.has(id); n++) id = `${base}_${n}`;
+    used.add(id);
+    ids.set(communityNum, id);
+  }
+  return ids;
+};
+
+/** Create Community nodes with labels based on member file paths. */
 const createCommunityNodes = (
   communities: Record<string, number>,
-  communityCount: number,
+  communityIds: ReadonlyMap<number, string>,
   graph: GraphInstance,
-  knowledgeGraph: KnowledgeGraph,
 ): CommunityNode[] => {
   // Group node IDs by community
   const communityMembers = new Map<number, string[]>();
 
-  Object.entries(communities).forEach(([nodeId, commNum]) => {
-    if (!communityMembers.has(commNum)) {
-      communityMembers.set(commNum, []);
-    }
-    communityMembers.get(commNum)!.push(nodeId);
-  });
-
-  // Build node lookup for file paths
-  const nodePathMap = new Map<string, string>();
-  for (const node of knowledgeGraph.iterNodes()) {
-    if (node.properties.filePath) {
-      nodePathMap.set(node.id, node.properties.filePath);
-    }
+  for (const nodeId of Object.keys(communities)) {
+    const commNum = communities[nodeId];
+    const members = communityMembers.get(commNum);
+    if (members) members.push(nodeId);
+    else communityMembers.set(commNum, [nodeId]);
   }
 
   // Create community nodes - SKIP SINGLETONS (isolated nodes)
@@ -709,13 +830,14 @@ const createCommunityNodes = (
     // Skip singleton communities - they're just isolated nodes
     if (memberIds.length < 2) return;
 
-    const heuristicLabel = generateHeuristicLabel(memberIds, nodePathMap, graph, commNum);
+    const communityId = communityIds.get(commNum)!;
+    const heuristicLabel = generateHeuristicLabel(memberIds, graph, communityId);
 
     communityNodes.push({
-      id: `comm_${commNum}`,
+      id: communityId,
       label: heuristicLabel,
       heuristicLabel,
-      cohesion: calculateCohesion(memberIds, graph),
+      cohesion: calculateCohesion(memberIds, graph, communities, commNum),
       symbolCount: memberIds.length,
     });
   });
@@ -735,15 +857,14 @@ const createCommunityNodes = (
  */
 const generateHeuristicLabel = (
   memberIds: string[],
-  nodePathMap: Map<string, string>,
   graph: GraphInstance,
-  commNum: number,
+  communityId: string,
 ): string => {
   // Collect folder names from file paths
   const folderCounts = new Map<string, number>();
 
   memberIds.forEach((nodeId) => {
-    const filePath = nodePathMap.get(nodeId) || '';
+    const filePath: string = graph.getNodeAttribute(nodeId, 'filePath') || '';
     const parts = filePath.split('/').filter(Boolean);
 
     // Get the most specific folder (parent directory)
@@ -792,7 +913,7 @@ const generateHeuristicLabel = (
   }
 
   // Last resort: generic name with community ID for uniqueness
-  return `Cluster_${commNum}`;
+  return `Cluster_${communityId.slice('comm_'.length)}`;
 };
 
 /**
@@ -821,10 +942,13 @@ const findCommonPrefix = (strings: string[]): string => {
  * Estimate cohesion score (0-1) based on internal edge density.
  * Uses sampling for large communities to avoid O(N^2) cost.
  */
-const calculateCohesion = (memberIds: string[], graph: GraphInstance): number => {
+const calculateCohesion = (
+  memberIds: string[],
+  graph: GraphInstance,
+  communities: Record<string, number>,
+  communityNum: number,
+): number => {
   if (memberIds.length <= 1) return 1.0;
-
-  const memberSet = new Set(memberIds);
 
   // Sample up to 50 members for large communities
   const SAMPLE_SIZE = 50;
@@ -837,7 +961,7 @@ const calculateCohesion = (memberIds: string[], graph: GraphInstance): number =>
     if (!graph.hasNode(nodeId)) continue;
     graph.forEachNeighbor(nodeId, (neighbor: string) => {
       totalEdges++;
-      if (memberSet.has(neighbor)) {
+      if (communities[neighbor] === communityNum) {
         internalEdges++;
       }
     });

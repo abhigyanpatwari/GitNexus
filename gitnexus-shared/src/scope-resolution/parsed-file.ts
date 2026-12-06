@@ -32,11 +32,11 @@
  *
  * ## Compatibility with `FinalizeFile`
  *
- * `FinalizeFile` (defined in `./finalize-algorithm.ts`) is a structural
- * subset of `ParsedFile` — `filePath`, `moduleScope`, `parsedImports`,
- * `localDefs`. A `ParsedFile` is trivially convertible to a `FinalizeFile`
- * by picking those four fields, so the finalize orchestrator threads
- * ParsedFile through to the shared algorithm without shape-shifting.
+ * `FinalizeFile` (defined in `./finalize-algorithm.ts`) is a projection of
+ * `ParsedFile`: `filePath`, `moduleScope`, `parsedImports`, and `localDefs`
+ * copy directly; `moduleBindings` is taken from the module scope's lexical
+ * binding map so flattened nested declarations do not become module bindings
+ * while hoisted top-level declarations remain visible.
  *
  * ## Source-of-truth invariant
  *
@@ -51,11 +51,12 @@
  * for the full list of invariants downstream consumers rely on.
  */
 
-import type { Scope, ScopeId } from './types.js';
+import type { Range, Scope, ScopeId } from './types.js';
 import type { ParsedImport } from './types.js';
 import type { SymbolDefinition } from './symbol-definition.js';
 import type { ReferenceSite } from './reference-site.js';
 import type { CallableFlowSite } from './callable-flow-site.js';
+import type { CallResultAssignmentSite } from './call-result-assignment-site.js';
 
 export interface ParsedFile {
   readonly filePath: string;
@@ -75,12 +76,18 @@ export interface ParsedFile {
    */
   readonly localDefs: readonly SymbolDefinition[];
   readonly referenceSites: readonly ReferenceSite[];
+  /** Unconditional replacements of a local receiver with a new allocation. */
+  readonly propertyOwnerResets?: readonly { declaration: Range; write: Range }[];
+  /** Directly nested loops containing tracked property writes or allocations. */
+  readonly propertyLoopChildren?: readonly { parent: Range; child: Range }[];
   /**
    * Compact, always-on facts for calls through assigned/passed callable
    * values. Optional so hand-built fixtures and providers with no relevant
    * syntax remain source-compatible; consumers normalize absence to `[]`.
    */
   readonly callableFlowSites?: readonly CallableFlowSite[];
+  /** Exact call-expression → assigned local identity for return-type replay. */
+  readonly callResultAssignmentSites?: readonly CallResultAssignmentSite[];
   /**
    * Opaque, language-private serialization of capture-time side-channel
    * state that a provider's `emitScopeCaptures` populates into module-level

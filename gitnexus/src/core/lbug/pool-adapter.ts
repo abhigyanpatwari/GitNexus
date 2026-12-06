@@ -20,16 +20,30 @@ import lbug from '@ladybugdb/core';
 import { isReadOnlyDbError, loadFTSExtension, loadVectorExtension } from './lbug-adapter.js';
 import { closeQueryResults } from './query-result-utils.js';
 import { warnIfQueryTextUnbounded } from './query-batch.js';
+import { queryMemoryGuard } from './query-memory-guard.js';
 import {
   createLbugDatabase,
   isWalCorruptionError,
+  keepPoolErrorAsIs,
+  pooledOpenErrorText,
+  thrownMessage,
+  readBufferPoolExhaustionRemedy,
+  withReadBufferPoolRemedy,
+  withReservedPoolError,
+  withWritableRecoveryPoolContext,
+  isPoolErrorSettled,
+  sleep,
+  throwIfStorageVersionMismatch,
   toNativeSafePath,
   WAL_RECOVERY_SUGGESTION,
 } from './lbug-config.js';
 import {
+  assertReadOnlyFtsCrashSafe,
+  FtsReaderUnrepairableError,
   guardWalQuarantine,
   isMissingFsError,
   isMissingShadowSidecarError,
+  isReadOnlyCheckpointInProgressError,
   isReadOnlyShadowReplayError,
   preflightLbugSidecars,
   quarantineWalForMissingShadow,
@@ -54,6 +68,9 @@ interface PoolEntry {
   }>;
   lastUsed: number;
   dbPath: string;
+  /** Immutable vector hard links share one native pool, independently of the
+   * path each checkout retains. Graph and injected handles remain path-keyed. */
+  dbCacheKey?: string;
   /** Filesystem identity of the on-disk DB at open time. When `analyze`
    *  rebuilds or mutates the index, this diverges from the current file and
    *  initLbug re-opens the pool onto the new file instead of serving the
@@ -62,6 +79,14 @@ interface PoolEntry {
   dbIdentity: DbIdentity | null;
   /** Set to true when the pool entry is closed — checkin will close orphaned connections */
   closed: boolean;
+  artifactOptions?: VectorPoolOptions;
+}
+
+/** Separate vector files never inherit the graph's default native pool. */
+export interface VectorPoolOptions {
+  kind: 'vector';
+  bufferPoolBytes: number;
+  threads: number;
 }
 
 /** Filesystem identity used to detect an index rebuilt/mutated under a live
@@ -94,6 +119,12 @@ export function dbIdentityChanged(prev: DbIdentity | null, next: DbIdentity | nu
 
 const pool = new Map<string, PoolEntry>();
 
+/** Identity of the native database currently serving this pool, not the path's latest file. */
+export function getLbugDbIdentity(repoId: string): DbIdentity | null {
+  const identity = pool.get(repoId)?.dbIdentity;
+  return identity ? { ...identity } : null;
+}
+
 /**
  * Listeners notified when a pool entry is torn down (LRU eviction, idle
  * timeout, explicit close). Used by upper layers (e.g. the BM25 search
@@ -119,9 +150,8 @@ export function addPoolCloseListener(listener: PoolCloseListener): () => void {
 }
 
 /**
- * Shared Database cache keyed by resolved dbPath.
- * Multiple repoIds pointing to the same path share one native Database
- * object to avoid exhausting the buffer manager's mmap budget.
+ * Shared Database cache keyed by graph path or immutable vector file identity.
+ * Sibling hard links must not multiply a sealed artifact's native reservation.
  */
 interface SharedDB {
   db: lbug.Database;
@@ -135,12 +165,17 @@ interface SharedDB {
    *  scan (#2623 follow-up). Optional with `?? false` semantics so the
    *  construction sites stay minimal. */
   vectorLoaded?: boolean;
+  /** In-flight/completed lazy VECTOR probe for this Database lifecycle.
+   *  Retaining a false result prevents every semantic request from retrying
+   *  the same unavailable extension; teardown clears it before a reopen. */
+  vectorLoadPromise?: Promise<boolean>;
   /** File identity at open — used to detect reuse of a shared read-only handle
    *  whose on-disk index was rebuilt/swapped since it opened (only reachable
    *  when a second pool consumer shares this dbPath; #2614 F2). */
   dbIdentity?: DbIdentity | null;
   /** When true, closeOne skips db.close() — the Database is owned externally. */
   external?: boolean;
+  artifactOptions?: VectorPoolOptions;
 }
 const dbCache = new Map<string, SharedDB>();
 
@@ -160,7 +195,7 @@ const MAX_CONNS_PER_REPO = 8;
  * resolution runs, leaving the deferred executor closures pointing at dead pool
  * entries (issue #2189).
  *
- * Pins are REFERENCE-COUNTED: the map holds repoId → active lease count. This
+ * Pins are REFERENCE-COUNTED: the map holds one counter per leased repo. This
  * lets overlapping holders (two windows of one sync, or two concurrent
  * `group sync` calls sharing a repo) coexist safely — the repo stays exempt
  * until the LAST holder releases. A boolean Set could not represent "two
@@ -174,7 +209,7 @@ const MAX_CONNS_PER_REPO = 8;
  * transiently exceed MAX_POOL_SIZE — the same soft-cap behavior that already
  * occurs when every entry is checked out.
  */
-const pinnedRepos = new Map<string, number>();
+const pinnedRepos = new Map<string, { count: number }>();
 
 // Behavior-neutral RSS tracing for the FTS evict→reload memory repro
 // (gitnexus/scripts/bench/fts-evict-reload-rss.mjs). Two invariants keep it safe
@@ -220,7 +255,39 @@ function ensureIdleTimer(): void {
     for (const [repoId, entry] of pool) {
       if (pinnedRepos.has(repoId)) continue;
       if (now - entry.lastUsed > IDLE_TIMEOUT_MS && entry.checkedOut === 0) {
-        closeOne(repoId);
+        // Routed through the same mutex as initLbug (not awaited here — this
+        // sweep is periodic best-effort cleanup with nothing waiting on it).
+        // closeOne now removes the pool entry before its awaited db.close(),
+        // so an unsynchronized idle close racing a concurrent initLbug for
+        // the same repoId would let that init treat the repo as absent and
+        // open a fresh native handle on the same file while the idle close's
+        // checkpoint is still in flight — reopening the exact race this pool
+        // rework exists to close, just via the idle path instead of LRU
+        // eviction (review finding on PR #3187). withPoolLock serializes it
+        // against every initLbug call the same way evictLRU already is.
+        //
+        // This callback can now sit queued behind an in-progress initLbug
+        // before its turn comes, and that init's existing-entry path (or a
+        // concurrent touchRepo()) can refresh lastUsed in the meantime — so
+        // the repo may no longer be idle by the time this actually runs.
+        // Re-check inside the lock, right before closing, instead of trusting
+        // the snapshot taken above (second review finding on PR #3187).
+        // Also re-check pinnedRepos: the outer loop's check above is the
+        // same kind of stale snapshot — pinRepo() can run while this
+        // callback is queued behind an in-progress initLbug, and closing a
+        // repo the caller just pinned would drop that lease entirely
+        // (review finding on PR #3189).
+        withPoolLock(async () => {
+          const current = pool.get(repoId);
+          if (
+            current &&
+            !pinnedRepos.has(repoId) &&
+            Date.now() - current.lastUsed > IDLE_TIMEOUT_MS &&
+            current.checkedOut === 0
+          ) {
+            await closeOne(repoId);
+          }
+        });
       }
     }
   }, 60_000);
@@ -259,12 +326,15 @@ export const touchRepo = (repoId: string): void => {
  * pair explicitly.
  */
 export const pinRepo = (repoId: string): (() => void) => {
-  pinnedRepos.set(repoId, (pinnedRepos.get(repoId) ?? 0) + 1);
+  const pins = pinnedRepos.get(repoId) ?? { count: 0 };
+  pins.count += 1;
+  pinnedRepos.set(repoId, pins);
   let released = false;
   return () => {
     if (released) return;
     released = true;
-    unpinRepo(repoId);
+    // Teardown discards this counter. A reopened repo has its own leases.
+    if (pinnedRepos.get(repoId) === pins) unpinRepo(repoId);
   };
 };
 
@@ -275,13 +345,10 @@ export const pinRepo = (repoId: string): (() => void) => {
  * negative counts). Does NOT close the repo's pool.
  */
 export const unpinRepo = (repoId: string): void => {
-  const count = pinnedRepos.get(repoId);
-  if (count === undefined) return;
-  if (count <= 1) {
-    pinnedRepos.delete(repoId);
-  } else {
-    pinnedRepos.set(repoId, count - 1);
-  }
+  const pins = pinnedRepos.get(repoId);
+  if (!pins) return;
+  pins.count -= 1;
+  if (pins.count === 0) pinnedRepos.delete(repoId);
 };
 
 /**
@@ -300,12 +367,17 @@ export const getMaxResidentRepos = (): number => MAX_POOL_SIZE;
  * entry is pinned, no eviction occurs and the pool transiently exceeds
  * MAX_POOL_SIZE (see the pinnedRepos docstring).
  */
-function evictLRU(): void {
-  if (pool.size < MAX_POOL_SIZE) return;
+async function evictLRU(kind?: 'vector'): Promise<void> {
+  // A vector artifact must not halve the existing graph-cache capacity. Each
+  // lane has its own bounded allowance; vector handles reserve only 64 MiB.
+  let residents = 0;
+  for (const entry of pool.values()) if (entry.artifactOptions?.kind === kind) residents++;
+  if (residents < MAX_POOL_SIZE) return;
 
   let oldestId: string | null = null;
   let oldestTime = Infinity;
   for (const [id, entry] of pool) {
+    if (entry.artifactOptions?.kind !== kind) continue;
     if (pinnedRepos.has(id)) continue;
     if (entry.checkedOut === 0 && entry.lastUsed < oldestTime) {
       oldestTime = entry.lastUsed;
@@ -313,7 +385,12 @@ function evictLRU(): void {
     }
   }
   if (oldestId) {
-    closeOne(oldestId);
+    // Awaited: the caller opens a new connection right after evicting one, and
+    // closeOne's db.close() below triggers a checkpoint. A fire-and-forget close
+    // here let that new open race the still-in-flight checkpoint of the evicted
+    // repo, surfacing as "Cannot open database in read-only mode while checkpoint
+    // is in progress" on the read path.
+    await closeOne(oldestId);
   }
 }
 
@@ -322,7 +399,7 @@ function evictLRU(): void {
  * shared Database ref.  Only closes the Database when no other repoIds
  * reference it (refCount === 0).
  */
-function closeOne(repoId: string): void {
+async function closeOne(repoId: string): Promise<void> {
   const entry = pool.get(repoId);
   if (!entry) return;
 
@@ -354,10 +431,32 @@ function closeOne(repoId: string): void {
   // Checked-out connections can't be closed here — they're in-flight.
   // The checkin() function detects entry.closed and closes them on return.
 
+  // Remove the entry — and clear its pin, and notify listeners — BEFORE the
+  // possible await below. `available` is already empty and `closed` is
+  // already set, so nothing further to lose; but `shared.db.close()` can
+  // suspend, and until this repoId is actually gone from `pool`,
+  // `isLbugReady(repoId)` (a bare `pool.has`) still reports true. A
+  // concurrent same-repo `initLbug`/query during that window would see a
+  // "ready" pool entry with no available connections and no in-flight
+  // open — a zombie that `checkout` can only fail on with a misleading
+  // "pool integrity error" instead of just reopening. Deleting first makes
+  // that window disappear: any concurrent caller instead sees "not
+  // initialized" and takes the normal fresh-open path.
+  pool.delete(repoId);
+  pinnedRepos.delete(repoId);
+  for (const listener of poolCloseListeners) {
+    try {
+      listener(repoId);
+    } catch {
+      // Isolate listener failures — teardown must complete.
+    }
+  }
+
   // Only close the Database when no other repoIds reference it.
   // External databases (injected via initLbugWithDb) are never closed here —
   // the core adapter owns them and handles their lifecycle.
-  const shared = dbCache.get(entry.dbPath);
+  const cacheKey = entry.dbCacheKey ?? entry.dbPath;
+  const shared = dbCache.get(cacheKey);
   if (shared) {
     shared.refCount--;
     if (shared.refCount === 0) {
@@ -368,29 +467,22 @@ function closeOne(repoId: string): void {
         shared.refCount = 0;
         shared.ftsLoaded = false;
         shared.vectorLoaded = false;
+        shared.vectorLoadPromise = undefined;
       } else {
-        shared.db.close().catch(() => {});
-        dbCache.delete(entry.dbPath);
+        // Awaited (unlike the per-connection closes above): this is the shared
+        // Database handle whose close() drives the checkpoint that the caller's
+        // subsequent reopen (evictLRU / the "idle & changed" path below) must not
+        // race. See the awaited call site in evictLRU for the full rationale.
+        await shared.db.close().catch(() => {});
+        dbCache.delete(cacheKey);
       }
     }
   }
 
-  pool.delete(repoId);
-
-  // Clear any eviction pin — the entry is gone, so the pin is meaningless and
-  // would otherwise leak across operations in a long-lived process. Teardown
-  // is authoritative: an explicit close always wins over a pin.
+  // Close yields on native db.close() above. A pinRepo during that await
+  // would otherwise survive teardown and apply to the next init, contradicting
+  // the documented lease contract (pins do not outlive closeOne).
   pinnedRepos.delete(repoId);
-
-  // Notify listeners AFTER the pool entry is gone so any cache-invalidation
-  // they perform is consistent with `isLbugReady(repoId) === false`.
-  for (const listener of poolCloseListeners) {
-    try {
-      listener(repoId);
-    } catch {
-      // Isolate listener failures — teardown must complete.
-    }
-  }
 
   traceRss('close', repoId);
 }
@@ -507,6 +599,9 @@ async function tryQuarantineForMissingShadow(
   // refuseLargeWalQuarantine (issue #2382 review, Finding B). Kept OUTSIDE the
   // try so the actionable recovery message propagates to the MCP caller rather
   // than being re-wrapped as a rename failure.
+  // Never pass crash evidence: the pool is a reader/MCP surface and must
+  // keep today's large-WAL refusal (R9). Analyze parks via the dirty-recovery
+  // family before it opens.
   await guardWalQuarantine(dbPath, opts.reason, opts.err, poolSidecarLogger);
   try {
     const quarantinePath = await quarantineWalForMissingShadow(dbPath, {
@@ -546,39 +641,70 @@ async function probeDatabaseForShadowReplay(db: lbug.Database): Promise<void> {
 
 async function replayShadowPagesWithWritableOpen(dbPath: string): Promise<void> {
   let db: lbug.Database | undefined;
+  // Mirrors the direct adapter's `probeSucceeded` guard: once the probe has
+  // replayed, a MISSING-SHADOW error can only come from the CHECKPOINT itself
+  // — quarantining the WAL then would park a live sidecar on a db whose main
+  // file just changed underneath it. Fail closed instead (review finding:
+  // policy drift vs the serve path).
+  let replaySucceeded = false;
   try {
     db = createLbugDatabase(lbug, toNativeSafePath(dbPath), { throwOnWalReplayFailure: false });
     await db.init();
     await probeDatabaseForShadowReplay(db);
+    replaySucceeded = true;
+    // Load-bearing durability step (engine 0.19.1 matrix, homelab repro
+    // 2026-09-19): the probe replays the WAL in MEMORY only. Without an
+    // explicit CHECKPOINT the engine drops those pages at close and the
+    // follow-up read-only open silently serves the pre-checkpoint state.
+    const conn = createConnection(db);
+    try {
+      const checkpointResult = await conn.query('CHECKPOINT');
+      const result = Array.isArray(checkpointResult) ? checkpointResult[0] : checkpointResult;
+      await result.getAll();
+      // Shared best-effort closer (awaits + swallows) — never roll this loop.
+      await closeQueryResults(result);
+    } finally {
+      await conn.close().catch(() => {});
+    }
   } catch (err) {
-    if (isMissingShadowSidecarError(err)) {
+    if (isMissingShadowSidecarError(err) && !replaySucceeded) {
       await tryQuarantineForMissingShadow(dbPath, {
         reason: 'pool writable replay recovery',
         err,
       });
       return;
     }
-    throw err;
+    throw withWritableRecoveryPoolContext(err);
   } finally {
     if (db) await db.close().catch(() => {});
   }
 }
 
-async function openReadOnlyDatabase(dbPath: string): Promise<lbug.Database> {
+async function openReadOnlyDatabase(
+  dbPath: string,
+  safeDbPath: string = toNativeSafePath(dbPath),
+): Promise<lbug.Database> {
   let db: lbug.Database | undefined;
   silenceStdout();
   try {
+    await assertReadOnlyFtsCrashSafe(dbPath);
     await preflightLbugSidecars(dbPath, {
       mode: 'read-only',
       logger: poolSidecarLogger,
       allowQuarantine: true,
     });
-    db = createLbugDatabase(lbug, toNativeSafePath(dbPath), {
+    db = createLbugDatabase(lbug, safeDbPath, {
       readOnly: true,
       throwOnWalReplayFailure: false,
     });
-    await db.init();
+    // init() is inside the try: an interrupted checkpoint (pod killed
+    // mid-CHECKPOINT leaves `lbug.wal` + `lbug.shadow`) can make the read-only
+    // OPEN itself refuse — "Cannot open database in read-only mode while
+    // checkpoint is in progress" — before any probe runs (homelab repro
+    // 2026-09-19). Both refusal classes recover identically below: one
+    // writable open replays the WAL/completes the checkpoint.
     try {
+      await db.init();
       await probeDatabaseForShadowReplay(db);
     } catch (err) {
       if (isMissingShadowSidecarError(err)) {
@@ -593,7 +719,7 @@ async function openReadOnlyDatabase(dbPath: string): Promise<lbug.Database> {
           logger: poolSidecarLogger,
           allowQuarantine: true,
         });
-        db = createLbugDatabase(lbug, toNativeSafePath(dbPath), {
+        db = createLbugDatabase(lbug, safeDbPath, {
           readOnly: true,
           throwOnWalReplayFailure: false,
         });
@@ -601,13 +727,13 @@ async function openReadOnlyDatabase(dbPath: string): Promise<lbug.Database> {
         await probeDatabaseForShadowReplay(db);
         return db;
       }
-      if (!isReadOnlyShadowReplayError(err)) {
+      if (!isReadOnlyShadowReplayError(err) && !isReadOnlyCheckpointInProgressError(err)) {
         throw err;
       }
       await db.close().catch(() => {});
       db = undefined;
       await replayShadowPagesWithWritableOpen(dbPath);
-      db = createLbugDatabase(lbug, toNativeSafePath(dbPath), {
+      db = createLbugDatabase(lbug, safeDbPath, {
         readOnly: true,
         throwOnWalReplayFailure: false,
       });
@@ -645,24 +771,207 @@ async function tryQuarantineAndReopen(dbPath: string, repoId: string): Promise<l
   return await openReadOnlyDatabase(dbPath);
 }
 
-/** Deduplicates concurrent initLbug calls for the same repoId */
-const initPromises = new Map<string, Promise<void>>();
+// Serializes pool mutations (evict / close / native open / register) across
+// concurrent callers. Awaiting closeOne/evictLRU closes the race within a
+// single call; this mutex makes those mutations mutually exclusive across
+// repos so two inits cannot race each other's checkpoint.
+let poolLock: Promise<unknown> = Promise.resolve();
+function withPoolLock<T>(fn: () => Promise<T>): Promise<T> {
+  const run = poolLock.then(fn, fn);
+  poolLock = run.then(
+    () => undefined,
+    () => undefined,
+  );
+  return run;
+}
+
+type InitLbugAttempt =
+  | { status: 'done'; reopened: boolean }
+  | { status: 'retry'; error: Error; effectiveDbPath?: string };
+
+const NON_ASCII_PATH_RE = /[^\x00-\x7F]/;
+const WINDOWS_CODE_PAGE_ERROR_RE =
+  /no mapping for the unicode character|ERROR_NO_UNICODE_TRANSLATION|target multi-byte code page/i;
+const LOCK_CONTENTION_RE =
+  /could not set lock|could not acquire lock|only one write transaction at a time|database is locked|lock timeout|file is locked|resource busy|being used by another process|another process has locked a portion of the file|lock is held|lock contention|lock conflict|database is busy|already in use by|deadlock detected/i;
+const LOCK_CONTENTION_GLOBAL_RE = new RegExp(LOCK_CONTENTION_RE.source, 'gi');
+const QUOTED_SEGMENT_RE = /"(?:[A-Za-z]:[\\/]|\\\\|\/)[^"]*"|'(?:[A-Za-z]:[\\/]|\\\\|\/)[^']*'/g;
+// The bounded scheme keeps the scan linear: an unbounded one restarts at every
+// letter of a long word. A longer scheme still loses its URL from a later start.
+const URL_RE = /[a-z][a-z0-9+.-]{0,31}:\/\/[^\s"')]+/gi;
+// `)/` starts path text because `)` before a separator is not a prose boundary.
+const PATH_START_RE = /(?:[A-Za-z]:[\\/]|\\\\|(?<=^|[\s"'():])\/(?!\/))/;
+// A parenthesis touching a path separator belongs to a path segment, `\(x)\`.
+const PROSE_BOUNDARY_RE = /(?:\r?\n|[:.;)]\s|(?<![\\/])\(|\)(?![\\/]))/g;
+
+const escapeRegExp = (value: string): string =>
+  value.replace(/[.*+?^${}()|[\]\\]/g, String.raw`\$&`);
+
+const isPathSep = (ch: string | undefined): boolean => ch === '/' || ch === '\\';
+
+const stripDbPathVariants = (
+  message: string,
+  dbPath: string | undefined,
+  platform: NodeJS.Platform,
+): string => {
+  let stripped = message;
+  if (dbPath) {
+    const variants = Array.from(
+      new Set([dbPath, dbPath.replaceAll('\\', '/'), dbPath.replaceAll('\\', '\\\\')]),
+    )
+      .filter((v) => v.length > 0)
+      .sort((a, b) => b.length - a.length);
+    const flags = platform === 'win32' ? 'gi' : 'g';
+    for (const variant of variants) {
+      stripped = stripped.replace(new RegExp(escapeRegExp(variant), flags), ' ');
+    }
+  }
+  return stripped.replace(QUOTED_SEGMENT_RE, ' ').replace(URL_RE, ' ');
+};
+
+const lastProseBoundaryEnd = (text: string, limit: number): number => {
+  const prefix = text.slice(0, limit);
+  PROSE_BOUNDARY_RE.lastIndex = 0;
+  let lastEnd = 0;
+  let match = PROSE_BOUNDARY_RE.exec(prefix);
+  while (match !== null) {
+    lastEnd = match.index + match[0].length;
+    match = PROSE_BOUNDARY_RE.exec(prefix);
+  }
+  return lastEnd;
+};
+
+const nextProseBoundaryStart = (text: string, from: number): number => {
+  PROSE_BOUNDARY_RE.lastIndex = from;
+  const match = PROSE_BOUNDARY_RE.exec(text);
+  return match ? match.index : text.length;
+};
+
+const isMatchInsidePath = (text: string, start: number, end: number): boolean => {
+  if (isPathSep(text[start - 1]) && isPathSep(text[end])) {
+    return true;
+  }
+  const boundaryStart = lastProseBoundaryEnd(text, start);
+  const beforeMatch = text.slice(boundaryStart, start);
+  if (!PATH_START_RE.test(beforeMatch)) {
+    return false;
+  }
+  const boundaryEnd = nextProseBoundaryStart(text, end);
+  const afterMatch = text.slice(end, boundaryEnd);
+  return afterMatch.includes('/') || afterMatch.includes('\\');
+};
+
+export const isLbugLockContentionError = (
+  err: Error | undefined,
+  dbPath?: string,
+  platform: NodeJS.Platform = process.platform,
+): boolean => {
+  if (!err) return false;
+  const candidate = stripDbPathVariants(err.message || '', dbPath, platform);
+  LOCK_CONTENTION_GLOBAL_RE.lastIndex = 0;
+  let match = LOCK_CONTENTION_GLOBAL_RE.exec(candidate);
+  while (match !== null) {
+    const start = match.index;
+    const end = start + match[0].length;
+    if (!isMatchInsidePath(candidate, start, end)) {
+      return true;
+    }
+    match = LOCK_CONTENTION_GLOBAL_RE.exec(candidate);
+  }
+  return false;
+};
+
+export function ladybugUnavailableError(
+  repoId: string,
+  err: Error | undefined,
+  dbPath?: string,
+  platform: NodeJS.Platform = process.platform,
+  originalError: unknown = err,
+  message = err ? thrownMessage(err) : '',
+): Error {
+  // A pool too small to open this index is not a rebuild in progress.
+  // (Opens with an explicit reservation rethrow raw before reaching here.)
+  const remedy = readBufferPoolExhaustionRemedy(message);
+  if (remedy) {
+    if (err && isPoolErrorSettled(err)) return err;
+    return keepPoolErrorAsIs(
+      new Error(`LadybugDB could not open ${repoId}: ${message} ${remedy}`, {
+        cause: originalError,
+      }),
+    );
+  }
+  const innerMessage = err?.message || 'unknown error';
+  if (isLbugLockContentionError(err, dbPath, platform)) {
+    return new Error(
+      `LadybugDB unavailable for ${repoId}. Another process may be rebuilding the index. ` +
+        `Retry later. (${innerMessage})`,
+    );
+  }
+  if (
+    platform === 'win32' &&
+    dbPath !== undefined &&
+    NON_ASCII_PATH_RE.test(dbPath) &&
+    WINDOWS_CODE_PAGE_ERROR_RE.test(innerMessage)
+  ) {
+    return new Error(
+      `LadybugDB unavailable for ${repoId}: ${innerMessage}. ` +
+        'This may be caused by a non-ASCII path under the Windows ANSI code page; ' +
+        'move the repo to an ASCII path or use an ASCII junction.',
+    );
+  }
+  return new Error(`LadybugDB unavailable for ${repoId}: ${innerMessage}`);
+}
 
 /**
  * Initialize (or reuse) a Database + connection pool for a specific repo.
  * Retries on lock errors (e.g., when `gitnexus analyze` is running).
  *
- * Concurrent calls for the same repoId are deduplicated — the second caller
- * awaits the first's in-progress init rather than starting a redundant one.
- */
-/**
+ * Concurrent calls (for the same repoId or different ones) serialize on
+ * poolLock below for evict / close / native open / register, so a second
+ * caller for a repo already being initialized waits its turn and then hits
+ * the "existing" fast path — no separate per-repoId dedup needed. Lock-retry
+ * *sleeps* run outside the mutex so one analyze-locked repo does not block
+ * every other pool init for LOCK_RETRY_DELAY_MS * attempt.
+ *
  * Returns `true` when this call (re)opened a fresh handle onto the current
  * on-disk file, `false` when it reused/served the existing handle (unchanged,
  * or changed-but-a-query-is-in-flight). Callers that gate their own freshness
  * bookkeeping on "did the pool actually roll over" (LocalBackend) use the
  * return value; callers that only need the pool ready can ignore it.
  */
-export const initLbug = async (repoId: string, dbPath: string): Promise<boolean> => {
+export const initLbug = async (
+  repoId: string,
+  dbPath: string,
+  artifactOptions?: VectorPoolOptions,
+): Promise<boolean> => {
+  if (
+    artifactOptions &&
+    (artifactOptions.kind !== 'vector' ||
+      !Number.isSafeInteger(artifactOptions.bufferPoolBytes) ||
+      artifactOptions.bufferPoolBytes < 8 * 1024 * 1024 ||
+      !Number.isSafeInteger(artifactOptions.threads) ||
+      artifactOptions.threads < 1)
+  )
+    throw new Error('Invalid vector reader resource reservation');
+  const reservation = artifactOptions ? Object.freeze({ ...artifactOptions }) : undefined;
+  let lastError: Error | undefined;
+  let lastEffectiveDbPath: string | undefined;
+  for (let attempt = 1; attempt <= LOCK_RETRY_ATTEMPTS; attempt++) {
+    const result = await withPoolLock(() => initLbugInner(repoId, dbPath, reservation));
+    if (result.status === 'done') return result.reopened;
+    lastError = result.error;
+    lastEffectiveDbPath = result.effectiveDbPath;
+    if (attempt === LOCK_RETRY_ATTEMPTS) break;
+    await sleep(LOCK_RETRY_DELAY_MS * attempt);
+  }
+  throw ladybugUnavailableError(repoId, lastError, lastEffectiveDbPath ?? dbPath);
+};
+
+const initLbugInner = async (
+  repoId: string,
+  dbPath: string,
+  artifactOptions?: VectorPoolOptions,
+): Promise<InitLbugAttempt> => {
   const existing = pool.get(repoId);
   if (existing) {
     existing.lastUsed = Date.now();
@@ -671,7 +980,14 @@ export const initLbug = async (repoId: string, dbPath: string): Promise<boolean>
     // unlinked-but-open) inode until LRU/idle eviction — a stale-read window
     // of up to IDLE_TIMEOUT_MS after analyze finishes.
     const current = await statDbIdentity(dbPath);
-    if (!dbIdentityChanged(existing.dbIdentity, current)) return false; // unchanged → reuse
+    if (
+      existing.dbPath === dbPath &&
+      !sameArtifactOptions(existing.artifactOptions, artifactOptions)
+    )
+      throw new Error('An open database has a different resource reservation');
+    if (existing.dbPath === dbPath && !dbIdentityChanged(existing.dbIdentity, current)) {
+      return { status: 'done', reopened: false }; // unchanged → reuse
+    }
     // A query is in flight on this entry; closing its connection (and the
     // shared Database at refCount 0) mid-use is a native use-after-free. Serve
     // the current handle for this dispatch — the next initLbug that finds the
@@ -682,35 +998,93 @@ export const initLbug = async (repoId: string, dbPath: string): Promise<boolean>
     // (a complete older snapshot), just not the newest. Callers that route
     // freshness THROUGH initLbug (rather than calling closeLbug directly) get
     // this guard for free; that is why LocalBackend delegates here (#2614).
-    if (existing.checkedOut > 0) return false;
-    closeOne(repoId); // idle & changed → evict, then fall through to reopen the new file
+    if (existing.checkedOut > 0) return { status: 'done', reopened: false };
+    // For graph paths, closing only this consumer leaves the shared handle alive
+    // and doInitLbug would attach eight new connections to that same old
+    // generation. Keep this pool intact until the other consumers release it;
+    // its opened identity stays divergent so the next init can retry then.
+    const shared = dbCache.get(existing.dbCacheKey ?? existing.dbPath);
+    if (
+      !artifactOptions &&
+      existing.dbPath === dbPath &&
+      shared &&
+      shared.db === existing.db &&
+      shared.refCount > 1
+    ) {
+      return { status: 'done', reopened: false };
+    }
+    // Awaited: see the rationale on the evictLRU call site in doInitLbug below.
+    await closeOne(repoId); // idle & changed → evict, then fall through to reopen the new file
   }
 
-  // Deduplicate concurrent init calls for the same repoId —
-  // prevents double-init race when multiple parallel tool calls
-  // trigger initialization for the same repo simultaneously.
-  const pending = initPromises.get(repoId);
-  if (pending) {
-    await pending;
-    return true;
-  }
-
-  const promise = doInitLbug(repoId, dbPath);
-  initPromises.set(repoId, promise);
-  try {
-    await promise;
-  } finally {
-    initPromises.delete(repoId);
-  }
-  return true;
+  return doInitLbug(repoId, dbPath, artifactOptions);
 };
+
+function sameArtifactOptions(a?: VectorPoolOptions, b?: VectorPoolOptions): boolean {
+  return (
+    a?.kind === b?.kind && a?.bufferPoolBytes === b?.bufferPoolBytes && a?.threads === b?.threads
+  );
+}
+
+/** Validate every retained path before sharing a native handle. No content
+ * hash or copy: sealed files can be pinned by hard links without extra pools.
+ * An unavailable inode identity falls back to the existing path isolation. */
+async function vectorDatabaseKey(dbPath: string): Promise<string> {
+  const stat = await fs.lstat(dbPath, { bigint: true });
+  if (!stat.isFile() || stat.isSymbolicLink())
+    throw new Error('Vector artifact must be a regular file');
+  for (const suffix of ['.wal', '.shadow']) {
+    try {
+      const sidecar = await fs.lstat(dbPath + suffix);
+      if (sidecar.size || !sidecar.isFile() || sidecar.isSymbolicLink())
+        throw new Error('Published vector artifact has unfinished native writes');
+    } catch (error) {
+      if ((error as NodeJS.ErrnoException).code !== 'ENOENT') throw error;
+    }
+  }
+  // NUL cannot occur in a filesystem path, so these keys cannot collide with
+  // the graph cache. ctime changes when another hard link is added; mtime does not.
+  return typeof stat.ino === 'bigint' &&
+    stat.ino > 0n &&
+    typeof stat.dev === 'bigint' &&
+    stat.dev > 0n
+    ? `vector\0${stat.dev}:${stat.ino}:${stat.size}:${stat.mtimeNs}`
+    : `vector\0path\0${dbPath}`;
+}
+
+/** Called after vectorDatabaseKey validates the immutable file and sidecars.
+ * Readers never quarantine, replay, or repair their writer's sidecars. */
+async function openVectorReadOnlyDatabase(
+  dbPath: string,
+  options: VectorPoolOptions,
+): Promise<lbug.Database> {
+  silenceStdout();
+  let db: lbug.Database | undefined;
+  try {
+    db = createLbugDatabase(lbug, toNativeSafePath(dbPath), {
+      readOnly: true,
+      bufferPoolBytes: options.bufferPoolBytes,
+    });
+    await db.init();
+    return db;
+  } catch (error) {
+    if (db) await db.close().catch(() => {});
+    throw error;
+  } finally {
+    restoreStdout();
+  }
+}
 
 /**
  * Internal init — creates DB, pre-warms connections, loads FTS, then registers pool.
  * Pool entry is registered LAST so concurrent executeQuery calls see either
  * "not initialized" (and throw) or a fully ready pool — never a half-built one.
  */
-async function doInitLbug(repoId: string, dbPath: string): Promise<void> {
+async function doInitLbug(
+  repoId: string,
+  dbPath: string,
+  artifactOptions?: VectorPoolOptions,
+): Promise<InitLbugAttempt> {
   // Check if database exists
   try {
     await fs.stat(dbPath);
@@ -718,11 +1092,22 @@ async function doInitLbug(repoId: string, dbPath: string): Promise<void> {
     throw new Error(`LadybugDB not found at ${dbPath}. Run: gitnexus analyze`);
   }
 
-  evictLRU();
+  // Awaited: without this, the connection opened just below could race the
+  // checkpoint from the LRU victim's still-in-flight close (see evictLRU /
+  // closeOne). The caller holds withPoolLock for this attempt, so this await
+  // only covers this call's own evict-then-reopen — not other callers.
+  // Lock-retry re-enters this function after sleeping *outside* the mutex.
+  // evictLRU is a no-op unless the pool is full again (another repo may have
+  // taken the slot we freed on a prior attempt). Skipping it on retry would
+  // let a 6th native open race a still-resident victim's checkpoint.
+  await evictLRU(artifactOptions?.kind);
 
-  // Reuse an existing native Database if another repoId already opened this path.
-  // This prevents buffer manager exhaustion from multiple mmap regions on the same file.
-  let shared = dbCache.get(dbPath);
+  // Immutable vector aliases share the reservation even when their checkout
+  // paths differ. Graph databases retain their existing path-based lifecycle.
+  const cacheKey = artifactOptions ? await vectorDatabaseKey(dbPath) : dbPath;
+  let shared = dbCache.get(cacheKey);
+  if (shared && !sameArtifactOptions(shared.artifactOptions, artifactOptions))
+    throw new Error('A shared database has a different resource reservation');
   if (shared && !shared.external && shared.dbIdentity) {
     // #2614 F2: a cached read-only Database is keyed by dbPath and shared across
     // pool consumers. If the on-disk index was rebuilt/swapped (new inode) while
@@ -743,36 +1128,58 @@ async function doInitLbug(repoId: string, dbPath: string): Promise<void> {
   if (!shared) {
     // Open in read-only mode — MCP server never writes to the database.
     // This allows multiple MCP server instances to read concurrently, and
-    // avoids lock conflicts when `gitnexus analyze` is writing.
-    let lastError: Error | null = null;
-    for (let attempt = 1; attempt <= LOCK_RETRY_ATTEMPTS; attempt++) {
-      try {
-        const db = await openReadOnlyDatabase(dbPath);
-        shared = { db, refCount: 0, ftsLoaded: false, dbIdentity: await statDbIdentity(dbPath) };
-        dbCache.set(dbPath, shared);
-        break;
-      } catch (err: any) {
-        lastError = err instanceof Error ? err : new Error(String(err));
+    // avoids lock conflicts when `gitnexus analyze` is writing. This attempt
+    // is one native open; lock-retry backoff lives in initLbug.
+    const effectiveDbPath = toNativeSafePath(dbPath);
+    try {
+      const db = artifactOptions
+        ? await openVectorReadOnlyDatabase(dbPath, artifactOptions)
+        : await openReadOnlyDatabase(dbPath, effectiveDbPath);
+      shared = {
+        db,
+        refCount: 0,
+        ftsLoaded: false,
+        dbIdentity: await statDbIdentity(dbPath),
+        artifactOptions,
+      };
+      dbCache.set(cacheKey, shared);
+    } catch (err: unknown) {
+      // Marked like reserved-lane query errors: the env knob does not resize
+      // the reservation, so an outer read-only wrapper must not blame it.
+      if (artifactOptions) {
+        const reservedError =
+          err instanceof Error ? err : new Error(thrownMessage(err), { cause: err });
+        throw keepPoolErrorAsIs(reservedError);
+      }
+      const { engine, diagnostic, nativeError } = pooledOpenErrorText(err);
+      const lastError = nativeError ?? new Error(engine, { cause: err });
 
-        if (isWalCorruptionError(lastError)) {
-          try {
-            const db = await tryQuarantineAndReopen(dbPath, repoId);
-            shared = {
-              db,
-              refCount: 0,
-              ftsLoaded: false,
-              dbIdentity: await statDbIdentity(dbPath),
-            };
-            dbCache.set(dbPath, shared);
-            break;
-          } catch (retryErr) {
-            throw new Error(
-              `LadybugDB WAL corruption detected for ${repoId}. ${WAL_RECOVERY_SUGGESTION} ` +
-                `(${retryErr instanceof Error ? retryErr.message : String(retryErr)})`,
-            );
-          }
+      // Not retryable: the on-disk file's storage version doesn't change
+      // on its own. Fail immediately with an actionable message.
+      throwIfStorageVersionMismatch(lastError);
+      if (err instanceof FtsReaderUnrepairableError) {
+        throw err;
+      }
+
+      if (isWalCorruptionError(lastError)) {
+        try {
+          const db = await tryQuarantineAndReopen(dbPath, repoId);
+          shared = {
+            db,
+            refCount: 0,
+            ftsLoaded: false,
+            dbIdentity: await statDbIdentity(dbPath),
+          };
+          dbCache.set(cacheKey, shared);
+        } catch (retryErr) {
+          throw new Error(
+            `LadybugDB WAL corruption detected for ${repoId}. ${WAL_RECOVERY_SUGGESTION} ` +
+              `(${retryErr instanceof Error ? retryErr.message : String(retryErr)})`,
+          );
         }
+      }
 
+      if (!shared) {
         if (
           lastError.message.startsWith('LadybugDB checkpoint sidecar is missing') ||
           lastError.message.startsWith('LadybugDB checkpoint sidecar is present but unreachable') ||
@@ -781,20 +1188,18 @@ async function doInitLbug(repoId: string, dbPath: string): Promise<void> {
         ) {
           throw lastError;
         }
-
-        const isLockError =
-          lastError.message.includes('Could not set lock') ||
-          /\block(\b|ed|ing)/i.test(lastError.message);
-        if (!isLockError || attempt === LOCK_RETRY_ATTEMPTS) break;
-        await new Promise((resolve) => setTimeout(resolve, LOCK_RETRY_DELAY_MS * attempt));
+        if (isLbugLockContentionError(lastError, effectiveDbPath)) {
+          return { status: 'retry', error: lastError, effectiveDbPath };
+        }
+        throw ladybugUnavailableError(
+          repoId,
+          lastError,
+          effectiveDbPath,
+          process.platform,
+          err,
+          diagnostic,
+        );
       }
-    }
-
-    if (!shared) {
-      throw new Error(
-        `LadybugDB unavailable for ${repoId}. Another process may be rebuilding the index. ` +
-          `Retry later. (${lastError?.message || 'unknown error'})`,
-      );
     }
   }
 
@@ -808,8 +1213,18 @@ async function doInitLbug(repoId: string, dbPath: string): Promise<void> {
   const available: lbug.Connection[] = [];
   try {
     for (let i = 0; i < MAX_CONNS_PER_REPO; i++) {
-      available.push(createConnection(db));
+      const connection = createConnection(db);
+      available.push(connection);
+      if (artifactOptions) await connection.setMaxNumThreadForExec(artifactOptions.threads);
     }
+  } catch (error) {
+    await Promise.allSettled(available.map((connection) => connection.close()));
+    shared.refCount--;
+    if (shared.refCount === 0) {
+      dbCache.delete(cacheKey);
+      if (!shared.external) await db.close().catch(() => {});
+    }
+    throw error;
   } finally {
     preWarmActive = false;
   }
@@ -820,23 +1235,15 @@ async function doInitLbug(repoId: string, dbPath: string): Promise<void> {
   // policy: 'load-only' — the read pool must never trigger a network
   // install; analyze owns extension installation. If LOAD fails, search
   // features degrade gracefully and the user-facing query path proceeds.
-  if (!shared.ftsLoaded) {
+  if (!artifactOptions && !shared.ftsLoaded) {
     shared.ftsLoaded = await loadFTSExtension(available[0], { policy: 'load-only' });
   }
-  // VECTOR too — extension load scope is per-Database, so this one load
-  // makes QUERY_VECTOR_INDEX legal on every pooled connection. Same
-  // load-only contract as FTS above; on failure the semantic-query lane
-  // falls back to the exact scan with its own diagnostic (#2623 follow-up).
-  if (!shared.vectorLoaded) {
-    shared.vectorLoaded = await loadVectorExtension(available[0], { policy: 'load-only' });
-  }
-
   // Register pool entry only after all connections are pre-warmed and FTS is
   // loaded.  Concurrent executeQuery calls see either "not initialized"
   // (and throw cleanly) or a fully ready pool — never a half-built one.
-  // Record the on-disk identity so a later initLbug can detect an analyze
-  // rebuild/mutation and re-open onto the new file (pool staleness invalidation).
-  const dbIdentity = await statDbIdentity(dbPath);
+  // Keep the opened SharedDB identity: another consumer may still hold an
+  // older native handle after the file at dbPath has been replaced.
+  const dbIdentity = shared.dbIdentity ?? null;
   pool.set(repoId, {
     db,
     available,
@@ -844,11 +1251,14 @@ async function doInitLbug(repoId: string, dbPath: string): Promise<void> {
     waiters: [],
     lastUsed: Date.now(),
     dbPath,
+    dbCacheKey: cacheKey,
     dbIdentity,
     closed: false,
+    artifactOptions,
   });
   ensureIdleTimer();
   traceRss('init', repoId);
+  return { status: 'done', reopened: true };
 }
 
 /**
@@ -863,6 +1273,14 @@ async function doInitLbug(repoId: string, dbPath: string): Promise<void> {
  * repoId already injected it), the existing entry is reused.
  */
 export async function initLbugWithDb(
+  repoId: string,
+  existingDb: lbug.Database,
+  dbPath: string,
+): Promise<void> {
+  return withPoolLock(() => initLbugWithDbInner(repoId, existingDb, dbPath));
+}
+
+async function initLbugWithDbInner(
   repoId: string,
   existingDb: lbug.Database,
   dbPath: string,
@@ -900,12 +1318,6 @@ export async function initLbugWithDb(
   if (!shared.ftsLoaded) {
     shared.ftsLoaded = await loadFTSExtension(available[0], { policy: 'load-only' });
   }
-  // VECTOR too — same per-Database scope and load-only contract as the
-  // doInitLbug site above (#2623 follow-up).
-  if (!shared.vectorLoaded) {
-    shared.vectorLoaded = await loadVectorExtension(available[0], { policy: 'load-only' });
-  }
-
   pool.set(repoId, {
     db: existingDb,
     available,
@@ -919,6 +1331,143 @@ export async function initLbugWithDb(
   });
   ensureIdleTimer();
   traceRss('init', repoId);
+}
+
+/**
+ * Lazily load VECTOR for a semantic query.
+ *
+ * Exact graph reads never call this function, so opening their read pool does
+ * not probe or warn about an optional extension they do not use. The promise
+ * lives on SharedDB because extension scope is per Database, and also joins
+ * concurrent first semantic requests onto one LOAD attempt.
+ */
+export async function ensureVectorExtension(repoId: string): Promise<boolean> {
+  const entry = pool.get(repoId);
+  if (!entry) {
+    throw new Error(`LadybugDB not initialized for repo "${repoId}". Call initLbug first.`);
+  }
+
+  const shared = dbCache.get(entry.dbCacheKey ?? entry.dbPath);
+  if (!shared) {
+    throw new Error(`LadybugDB shared handle is unavailable for repo "${repoId}".`);
+  }
+  if (shared.vectorLoaded) return true;
+  if (shared.vectorLoadPromise) return shared.vectorLoadPromise;
+
+  const loadAttempt = (async () => {
+    const conn = await checkout(entry);
+    try {
+      const loaded = await loadVectorExtension(conn, { policy: 'load-only' });
+      shared.vectorLoaded = loaded;
+      return loaded;
+    } finally {
+      checkin(entry, conn);
+    }
+  })();
+  const cachedAttempt = loadAttempt.catch((err) => {
+    // A transient checkout/load failure must not poison this Database for the
+    // rest of its lifetime. Keep resolved false cached, but let a later
+    // semantic request retry a rejected attempt.
+    if (shared.vectorLoadPromise === cachedAttempt) {
+      shared.vectorLoadPromise = undefined;
+    }
+    throw err;
+  });
+  shared.vectorLoadPromise = cachedAttempt;
+
+  return shared.vectorLoadPromise;
+}
+
+/**
+ * Detect an actual VECTOR procedure call without treating source text stored in
+ * Cypher literals or comments as executable syntax.
+ */
+function callsVectorIndex(cypher: string): boolean {
+  if (!/QUERY_VECTOR_INDEX/i.test(cypher)) return false;
+
+  let code = '';
+  let state: 'code' | 'single' | 'double' | 'backtick' | 'line-comment' | 'block-comment' = 'code';
+  let backtickIdentifier = '';
+
+  for (let i = 0; i < cypher.length; i++) {
+    const ch = cypher[i];
+    const next = cypher[i + 1];
+
+    if (state === 'code') {
+      if (ch === "'" || ch === '"' || ch === '`') {
+        state = ch === "'" ? 'single' : ch === '"' ? 'double' : 'backtick';
+        if (state === 'backtick') backtickIdentifier = '';
+        code += ' ';
+      } else if (ch === '/' && next === '/') {
+        state = 'line-comment';
+        code += '  ';
+        i++;
+      } else if (ch === '/' && next === '*') {
+        state = 'block-comment';
+        code += '  ';
+        i++;
+      } else {
+        code += ch;
+      }
+      continue;
+    }
+
+    if (state === 'line-comment') {
+      if (ch === '\n' || ch === '\r') {
+        state = 'code';
+        code += ch;
+      } else {
+        code += ' ';
+      }
+      continue;
+    }
+
+    if (state === 'block-comment') {
+      if (ch === '*' && next === '/') {
+        state = 'code';
+        code += '  ';
+        i++;
+      } else {
+        code += ch === '\n' || ch === '\r' ? ch : ' ';
+      }
+      continue;
+    }
+
+    if (state === 'backtick') {
+      if (ch === '`' && next === '`') {
+        backtickIdentifier += '`';
+        code += '  ';
+        i++;
+      } else if (ch === '`') {
+        state = 'code';
+        code +=
+          backtickIdentifier.toUpperCase() === 'QUERY_VECTOR_INDEX' ? 'QUERY_VECTOR_INDEX' : ' ';
+      } else if (ch === '\\' && next !== undefined) {
+        backtickIdentifier += next;
+        code += '  ';
+        i++;
+      } else {
+        backtickIdentifier += ch;
+        code += ch === '\n' || ch === '\r' ? ch : ' ';
+      }
+      continue;
+    }
+
+    if (ch === '\\') {
+      code += ' ';
+      if (next !== undefined) {
+        code += next === '\n' || next === '\r' ? next : ' ';
+        i++;
+      }
+      continue;
+    }
+
+    const closesLiteral = (state === 'single' && ch === "'") || (state === 'double' && ch === '"');
+    if (closesLiteral) state = 'code';
+    code += ch === '\n' || ch === '\r' ? ch : ' ';
+  }
+
+  return /\bCALL\s+QUERY_VECTOR_INDEX\s*\(/i.test(code);
 }
 
 /**
@@ -1028,47 +1577,84 @@ export const executeParameterized = async (
     poolSidecarLogger.warn(message),
   );
 
-  const entry = pool.get(repoId);
+  let entry = pool.get(repoId);
   if (!entry) {
     throw new Error(`LadybugDB not initialized for repo "${repoId}". Call initLbug first.`);
   }
 
-  entry.lastUsed = Date.now();
+  // Exact reads must not pay for VECTOR, but an explicit raw vector procedure
+  // call is a semantic read. Preflight before taking the query connection:
+  // ensureVectorExtension performs its own checkout, so holding one here could
+  // make a saturated pool wait for a connection that every caller is holding.
+  // A load rejection must not replace the query's own diagnostic.
+  if (callsVectorIndex(cypher)) {
+    await ensureVectorExtension(repoId).catch(() => false);
+
+    // The preflight suspends, so close/re-init may replace the pool entry.
+    // Re-read it before checkout to avoid querying through a stale handle.
+    entry = pool.get(repoId);
+    if (!entry) {
+      throw new Error(
+        `LadybugDB connection pool closed for repo "${repoId}" (re-init/teardown); retry the query.`,
+      );
+    }
+  }
 
   const conn = await checkout(entry);
+  entry.lastUsed = Date.now();
   silenceStdout();
   activeQueryCount++;
+  const guardToken = queryMemoryGuard.begin(cypher);
+  let rowCount: number | undefined;
   let queryResult: lbug.QueryResult | lbug.QueryResult[] | undefined;
-  try {
-    const stmt = await withTimeout(conn.prepare(cypher), QUERY_TIMEOUT_MS, 'Prepare');
-    if (!stmt.isSuccess()) {
-      const errMsg = await stmt.getErrorMessage();
-      throw new Error(`Prepare failed: ${errMsg}`);
+  const deadline = performance.now() + QUERY_TIMEOUT_MS;
+  const checkDeadline = () => {
+    if (performance.now() >= deadline) {
+      throw new Error(`Query timed out after ${QUERY_TIMEOUT_MS}ms`);
     }
-    queryResult = await withTimeout(conn.execute(stmt, params), QUERY_TIMEOUT_MS, 'Execute');
-    const result = Array.isArray(queryResult) ? queryResult[0] : queryResult;
-    const rows = await result.getAll();
-    return rows;
-  } catch (err) {
-    if (isReadOnlyDbError(err)) {
-      // Preserve the native error as `cause` so the original frame/message is
-      // not lost behind the friendly read-only message (#2068 follow-up).
-      throw new Error('Write operations are not allowed. The pool adapter is read-only.', {
-        cause: err,
-      });
+  };
+  const nativeQuery = (async () => {
+    try {
+      const stmt = await conn.prepare(cypher);
+      checkDeadline();
+      if (!stmt.isSuccess()) {
+        const errMsg = await stmt.getErrorMessage();
+        throw new Error(`Prepare failed: ${errMsg}`);
+      }
+      queryResult = await conn.execute(stmt, params);
+      checkDeadline();
+      const result = Array.isArray(queryResult) ? queryResult[0] : queryResult;
+      const rows = await result.getAll();
+      rowCount = rows.length;
+      return rows;
+    } catch (err) {
+      if (isReadOnlyDbError(err)) {
+        // Preserve the native error as `cause` so the original frame/message is
+        // not lost behind the friendly read-only message (#2068 follow-up).
+        throw new Error('Write operations are not allowed. The pool adapter is read-only.', {
+          cause: err,
+        });
+      }
+      // An explicit reservation (the vector lane) is not resized by the env
+      // knob the remedy names. Mark its errors so an outer read-only withLbugDb
+      // leaves them alone too.
+      throw entry.artifactOptions ? withReservedPoolError(err) : withReadBufferPoolRemedy(err);
+    } finally {
+      // Close the native QueryResult cursor(s) before returning the connection —
+      // getAll() drains rows but does not release the native cursor, so without
+      // this the cursor leaks for the connection's lifetime (#2068 follow-up).
+      // Best-effort via the shared helper; never masks the query result or a real
+      // error.
+      if (queryResult) await closeQueryResults(queryResult);
+      queryMemoryGuard.end(guardToken, rowCount);
+      activeQueryCount--;
+      restoreStdout();
+      checkin(entry, conn);
     }
-    throw err;
-  } finally {
-    // Close the native QueryResult cursor(s) before returning the connection —
-    // getAll() drains rows but does not release the native cursor, so without
-    // this the cursor leaks for the connection's lifetime (#2068 follow-up).
-    // Best-effort via the shared helper; never masks the query result or a real
-    // error.
-    if (queryResult) await closeQueryResults(queryResult);
-    activeQueryCount--;
-    restoreStdout();
-    checkin(entry, conn);
-  }
+  })();
+  // A JS timeout cannot cancel native work. Keep its guard, cursor and checked-out
+  // connection until that work settles, including results delivered after timeout.
+  return withTimeout(nativeQuery, QUERY_TIMEOUT_MS, 'Query');
 };
 
 /**
@@ -1078,13 +1664,30 @@ export const executeParameterized = async (
  */
 export const closeLbug = async (repoId?: string): Promise<void> => {
   if (repoId) {
-    closeOne(repoId);
+    // Locked: closeOne now deletes the pool entry before its awaited
+    // db.close() finishes, so an unlocked call here could race a concurrent
+    // initLbug(repoId, ...) — that init could acquire the lock right after
+    // the delete, see no cached entry, and start opening a fresh connection
+    // while this close's checkpoint is still in flight, reopening the exact
+    // race withPoolLock exists to close (review finding on PR #3189).
+    // Awaited: closeOne is now async (see evictLRU's rationale); callers of
+    // closeLbug rely on pool.delete() having already run — e.g. isLbugReady()
+    // returning false — by the time this promise resolves.
+    await withPoolLock(() => closeOne(repoId));
     return;
   }
 
-  for (const id of [...pool.keys()]) {
-    closeOne(id);
-  }
+  // Locked for the same reason as the per-repoId branch above, plus: without
+  // this, an initLbug that runs while this loop is mid-await (closeOne
+  // yields during the native close) can register a fresh pool entry after
+  // `pool.keys()` was already snapshotted, so a caller expecting closeLbug()
+  // to mean "pool is now empty" would find that new entry still resident
+  // (review finding on PR #3187).
+  await withPoolLock(async () => {
+    for (const id of [...pool.keys()]) {
+      await closeOne(id);
+    }
+  });
 
   if (idleTimer) {
     clearInterval(idleTimer);

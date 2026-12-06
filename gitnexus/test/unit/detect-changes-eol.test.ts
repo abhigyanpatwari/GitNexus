@@ -8,13 +8,17 @@ import { parseDiffHunks } from '../../src/storage/git.js';
 import { diffArgsFor } from '../helpers/detect-changes-diff-args.js';
 import { commitAll, initGitRepo } from '../helpers/temp-git-repo.js';
 
-/** The five flags every scope carries, ahead of its own ref/staging arguments. */
+/** Flags every scope carries, ahead of its own ref/staging arguments. */
 const GUARD_FLAGS = [
+  '-c',
+  'core.quotePath=false',
   'diff',
   '--ignore-cr-at-eol',
   '--no-ext-diff',
+  '--color=never',
   '--src-prefix=a/',
   '--dst-prefix=b/',
+  '--inter-hunk-context=0',
 ];
 
 describe('detect_changes EOL filtering', () => {
@@ -22,13 +26,36 @@ describe('detect_changes EOL filtering', () => {
     ['unstaged', undefined, [...GUARD_FLAGS, '-U0']],
     ['staged', undefined, [...GUARD_FLAGS, '--staged', '-U0']],
     ['all', undefined, [...GUARD_FLAGS, 'HEAD', '-U0']],
-    ['compare', 'main', [...GUARD_FLAGS, 'main', '-U0']],
+    ['compare', 'main', [...GUARD_FLAGS, '-U0', '--end-of-options', 'main', '--']],
   ])('adds the EOL and prefix guards for %s scope', (scope, baseRef, expected) => {
     expect(buildDetectChangesDiffArgs(scope, baseRef)).toEqual(expected);
   });
 
   it('requires a base ref for compare scope', () => {
     expect(buildDetectChangesDiffArgs('compare')).toBeNull();
+  });
+
+  it('rejects an option-shaped compare base before spawning Git', () => {
+    expect(buildDetectChangesDiffArgs('compare', '--not-a-revision')).toBeNull();
+  });
+
+  it('treats a compare base as a revision even when a tracked file has the same name', () => {
+    const dir = mkdtempSync(path.join(tmpdir(), 'gitnexus-compare-ref-'));
+    try {
+      initGitRepo(dir);
+      writeFileSync(path.join(dir, 'topic'), 'before\n');
+      commitAll(dir, 'base');
+      writeFileSync(path.join(dir, 'topic'), 'after\n');
+      expect(() =>
+        execFileSync('git', diffArgsFor('compare', 'topic'), { cwd: dir, stdio: 'pipe' }),
+      ).toThrow();
+      execFileSync('git', ['branch', 'topic'], { cwd: dir });
+      expect(
+        execFileSync('git', diffArgsFor('compare', 'topic'), { cwd: dir, encoding: 'utf8' }),
+      ).toContain('+after');
+    } finally {
+      rmSync(dir, { recursive: true, force: true });
+    }
   });
 
   it('suppresses CRLF-only changes but retains other whitespace changes', () => {
@@ -58,6 +85,31 @@ describe('detect_changes EOL filtering', () => {
       rmSync(repoDir, { recursive: true, force: true });
     }
   });
+});
+
+it('excludes unchanged lines between edits when diff.interHunkContext is set', () => {
+  const dir = mkdtempSync(path.join(tmpdir(), 'gitnexus-inter-hunk-'));
+  try {
+    initGitRepo(dir);
+    execFileSync('git', ['config', 'diff.interHunkContext', '1'], { cwd: dir });
+    const file = path.join(dir, 'sample.ts');
+    writeFileSync(file, 'const alpha = 1;\nconst beta = 2;\nconst gamma = 3;\n');
+    commitAll(dir, 'initial');
+    writeFileSync(file, 'const alpha = 4;\nconst beta = 2;\nconst gamma = 5;\n');
+
+    const diff = execFileSync('git', diffArgsFor('unstaged'), { cwd: dir, encoding: 'utf8' });
+    expect(parseDiffHunks(diff)).toEqual([
+      {
+        filePath: 'sample.ts',
+        hunks: [
+          { startLine: 1, endLine: 1 },
+          { startLine: 3, endLine: 3 },
+        ],
+      },
+    ]);
+  } finally {
+    rmSync(dir, { recursive: true, force: true });
+  }
 });
 
 /**

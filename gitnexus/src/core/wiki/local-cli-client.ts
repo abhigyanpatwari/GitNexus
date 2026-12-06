@@ -29,11 +29,13 @@ const COMMANDS: Record<LocalAgentProvider, string> = {
   opencode: 'opencode',
 };
 
-interface LocalCommand {
+export interface ResolvedCliCommand {
   displayName: string;
   command: string;
   argsPrefix: string[];
 }
+
+type LocalCommand = ResolvedCliCommand;
 
 function killChildTree(child: import('child_process').ChildProcess): void {
   if (process.platform === 'win32' && child.pid !== undefined) {
@@ -217,13 +219,15 @@ function parseOpenCodeEventStream(output: string): string {
   return content;
 }
 
-function buildChildEnv(provider: LocalAgentProvider): NodeJS.ProcessEnv {
+function buildChildEnv(provider: LocalAgentProvider, workingDirectory: string): NodeJS.ProcessEnv {
   const env: NodeJS.ProcessEnv = {
     ...process.env,
     CI: '1',
   };
 
   if (provider === 'opencode') {
+    // Some OpenCode releases prefer PWD to the subprocess's actual cwd.
+    env.PWD = path.resolve(workingDirectory);
     delete env.OPENCODE_SERVER_PASSWORD;
     delete env.OPENCODE_SERVER_USERNAME;
   }
@@ -244,12 +248,12 @@ export async function callOpenCodeLLM(
     );
   }
 
-  const workingDirectory = config.workingDirectory || process.cwd();
   const fullPrompt = systemPrompt ? `${systemPrompt}\n\n---\n\n${prompt}` : prompt;
   // OpenCode does not expose a Codex-style read-only sandbox / no-tools flag,
   // so we rely on its non-interactive permission model and tolerate any
   // non-JSON stdout warnings in the parser.
-  const args = ['run', '--format', 'json', '--dir', workingDirectory];
+  // OpenCode 2 removed --dir. Both versions accept the subprocess cwd.
+  const args = ['run', '--format', 'json'];
 
   if (config.model) {
     args.push('--model', config.model);
@@ -268,13 +272,14 @@ function runLocalCLI(
   options?: CallLLMOptions,
 ): Promise<LLMResponse> {
   const finalArgs = [...commandInfo.argsPrefix, ...args];
+  const workingDirectory = config.workingDirectory || process.cwd();
   verboseLog(
     provider,
     'Spawning:',
     commandInfo.command,
     maskPromptArgs(provider, finalArgs).join(' '),
   );
-  verboseLog(provider, 'Working directory:', config.workingDirectory || process.cwd());
+  verboseLog(provider, 'Working directory:', workingDirectory);
   if (config.model) {
     verboseLog(provider, 'Model:', config.model);
   } else {
@@ -285,12 +290,15 @@ function runLocalCLI(
 
   return new Promise((resolve, reject) => {
     const child = spawn(commandInfo.command, finalArgs, {
-      cwd: config.workingDirectory || process.cwd(),
+      cwd: workingDirectory,
       stdio: ['pipe', 'pipe', 'pipe'],
       windowsHide: true,
-      env: buildChildEnv(provider),
+      env: buildChildEnv(provider, workingDirectory),
     });
 
+    if (provider === 'opencode' && isVerbose()) {
+      logger.info({ provider, pid: child.pid }, 'OpenCode PWD aligned with subprocess cwd');
+    }
     verboseLog(provider, 'Process spawned with PID:', child.pid);
 
     let stdout = '';
@@ -387,10 +395,33 @@ function getDetectedCommand(provider: LocalAgentProvider): LocalCommand | null {
   return cachedCommands.get(provider) ?? null;
 }
 
+/**
+ * Resolve a PATH command for spawn/execFile without a shell.
+ * On Windows, npm shims are `.cmd` files that Node cannot execFile/spawn
+ * directly — prefer a native `.exe` from `where.exe`, else `cmd.exe /d /s /c`.
+ */
+export function resolveWindowsCliCommand(displayName: string): ResolvedCliCommand {
+  if (process.platform !== 'win32') {
+    return { displayName, command: displayName, argsPrefix: [] };
+  }
+
+  const located = findWindowsCommand(`${displayName}.cmd`) || findWindowsCommand(displayName);
+  if (located && /\.exe$/i.test(located)) {
+    return { displayName, command: located, argsPrefix: [] };
+  }
+
+  // Last-resort fallback for installations that only expose a .cmd shim.
+  return {
+    displayName,
+    command: process.env.ComSpec || 'cmd.exe',
+    argsPrefix: ['/d', '/s', '/c', displayName],
+  };
+}
+
 function resolveLocalCommand(provider: LocalAgentProvider): LocalCommand {
   const displayName = COMMANDS[provider];
   if (process.platform !== 'win32') {
-    return { displayName, command: displayName, argsPrefix: [] };
+    return resolveWindowsCliCommand(displayName);
   }
 
   const npmBin = findWindowsCommand(`${displayName}.cmd`) || findWindowsCommand(displayName);
@@ -418,14 +449,7 @@ function resolveLocalCommand(provider: LocalAgentProvider): LocalCommand {
     }
   }
 
-  // Last-resort fallback for non-npm Windows installations that only expose a
-  // .cmd shim. Prompts are passed via stdin, so repo content is not placed on
-  // the command line.
-  return {
-    displayName,
-    command: process.env.ComSpec || 'cmd.exe',
-    argsPrefix: ['/d', '/s', '/c', displayName],
-  };
+  return resolveWindowsCliCommand(displayName);
 }
 
 function findWindowsCommand(command: string): string | null {

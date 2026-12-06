@@ -12,9 +12,14 @@
  * Tests: hybridSearch fallback when FTS unavailable (#1489)
  */
 import { describe, it, expect, vi } from 'vitest';
-import { mergeWithRRF, hybridSearch } from '../../src/core/search/hybrid-search.js';
+import {
+  formatHybridResults,
+  mergeWithRRF,
+  hybridSearch,
+} from '../../src/core/search/hybrid-search.js';
 import type { BM25SearchResult } from '../../src/core/search/bm25-index.js';
 import type { SemanticSearchResult } from '../../src/core/embeddings/types.js';
+import { SymbolIdentityError } from '../../src/core/lbug/query-result-integrity.js';
 
 vi.mock('../../src/core/search/bm25-index.js', async (importOriginal) => {
   const actual = (await importOriginal()) as any;
@@ -123,6 +128,47 @@ describe('mergeWithRRF', () => {
     expect(result[0].label).toBe('Function');
   });
 
+  it('keeps top-ranked semantic metadata and deduplicates sources when multiple semantic hits share a filePath', () => {
+    const topHit: SemanticSearchResult = {
+      nodeId: 'Function:src/auth.ts:verifyToken',
+      name: 'verifyToken',
+      label: 'Function',
+      filePath: 'src/auth.ts',
+      distance: 0.05,
+      startLine: 10,
+      endLine: 30,
+    };
+    const lowerHit: SemanticSearchResult = {
+      nodeId: 'Function:src/auth.ts:helper',
+      name: 'helper',
+      label: 'Function',
+      filePath: 'src/auth.ts',
+      distance: 0.45,
+      startLine: 80,
+      endLine: 95,
+    };
+
+    // Semantic-only with two symbols in the same file
+    const semanticOnly = mergeWithRRF([], [topHit, lowerHit]);
+    expect(semanticOnly).toHaveLength(1);
+    expect(semanticOnly[0].sources).toEqual(['semantic']);
+    expect(semanticOnly[0].nodeId).toBe('Function:src/auth.ts:verifyToken');
+    expect(semanticOnly[0].name).toBe('verifyToken');
+    expect(semanticOnly[0].startLine).toBe(10);
+    expect(semanticOnly[0].endLine).toBe(30);
+    expect(semanticOnly[0].semanticScore).toBeCloseTo(0.95);
+
+    // Hybrid (BM25 + two semantic hits in the same file)
+    const hybrid = mergeWithRRF([makeBM25('src/auth.ts', 12)], [topHit, lowerHit]);
+    expect(hybrid).toHaveLength(1);
+    expect(hybrid[0].sources).toEqual(['bm25', 'semantic']);
+    expect(hybrid[0].nodeId).toBe('Function:src/auth.ts:verifyToken');
+    expect(hybrid[0].name).toBe('verifyToken');
+    expect(hybrid[0].startLine).toBe(10);
+    expect(hybrid[0].endLine).toBe(30);
+    expect(hybrid[0].semanticScore).toBeCloseTo(0.95);
+  });
+
   it('stores original scores for debugging', () => {
     const bm25: BM25SearchResult[] = [makeBM25('src/a.ts', 15)];
     const semantic: SemanticSearchResult[] = [makeSemantic('src/a.ts', 0.3)];
@@ -158,6 +204,73 @@ describe('mergeWithRRF', () => {
 
 // Regression: #1489 — hybridSearch must not crash when FTS is unavailable
 describe('hybridSearch — FTS failure fallback (#1489)', () => {
+  it.each(['keyword', 'semantic'] as const)(
+    'waits for the sibling lane before rejecting %s identity corruption',
+    async (failingLane) => {
+      const { searchFTSFromLbug } = await import('../../src/core/search/bm25-index.js');
+      const error = new SymbolIdentityError();
+      let release!: () => void;
+      const gate = new Promise<void>((resolve) => {
+        release = resolve;
+      });
+      const semantic = vi.fn(async () => {
+        await gate;
+        return [];
+      });
+      if (failingLane === 'keyword') {
+        vi.mocked(searchFTSFromLbug).mockRejectedValueOnce(error);
+      } else {
+        vi.mocked(searchFTSFromLbug).mockImplementationOnce(async () => {
+          await gate;
+          return { results: [], ftsAvailable: true };
+        });
+        semantic.mockRejectedValueOnce(error);
+      }
+      let settled = false;
+      const outcome = hybridSearch('test query', 10, vi.fn().mockResolvedValue([]), semantic).then(
+        () => {
+          settled = true;
+          return null;
+        },
+        (failure) => {
+          settled = true;
+          return failure;
+        },
+      );
+      try {
+        await new Promise<void>((resolve) => setImmediate(resolve));
+        expect(settled).toBe(false);
+      } finally {
+        release();
+      }
+      expect(await outcome).toBe(error);
+    },
+  );
+  it.each(['keyword', 'semantic'] as const)(
+    'rejects corrupt %s identities even when the other search lane succeeds',
+    async (lane) => {
+      const { searchFTSFromLbug } = await import('../../src/core/search/bm25-index.js');
+      const error = new SymbolIdentityError();
+      const mockExecuteQuery = vi.fn().mockResolvedValue([]);
+      const mockSemanticSearch = vi.fn();
+
+      if (lane === 'keyword') {
+        vi.mocked(searchFTSFromLbug).mockRejectedValueOnce(error);
+        mockSemanticSearch.mockResolvedValue([makeSemantic('src/semantic-hit.ts', 0.15)]);
+      } else {
+        vi.mocked(searchFTSFromLbug).mockResolvedValueOnce({
+          results: [{ filePath: 'src/fts-hit.ts', score: 5, rank: 1 }],
+          ftsAvailable: true,
+        });
+        mockSemanticSearch.mockRejectedValue(error);
+      }
+
+      await expect(
+        hybridSearch('test query', 10, mockExecuteQuery, mockSemanticSearch),
+      ).rejects.toBe(error);
+    },
+  );
+
   it('falls back to semantic-only when searchFTSFromLbug throws', async () => {
     const { searchFTSFromLbug } = await import('../../src/core/search/bm25-index.js');
     vi.mocked(searchFTSFromLbug).mockRejectedValueOnce(new Error('bm25Results is not iterable'));
@@ -167,7 +280,7 @@ describe('hybridSearch — FTS failure fallback (#1489)', () => {
       .fn()
       .mockResolvedValue([makeSemantic('src/semantic-hit.ts', 0.15)]);
 
-    const results = await hybridSearch('test query', 10, mockExecuteQuery, mockSemanticSearch);
+    const { results } = await hybridSearch('test query', 10, mockExecuteQuery, mockSemanticSearch);
     expect(results).toHaveLength(1);
     expect(results[0].filePath).toBe('src/semantic-hit.ts');
     expect(results[0].sources).toEqual(['semantic']);
@@ -180,7 +293,7 @@ describe('hybridSearch — FTS failure fallback (#1489)', () => {
     const mockExecuteQuery = vi.fn().mockResolvedValue([]);
     const mockSemanticSearch = vi.fn().mockResolvedValue([]);
 
-    const results = await hybridSearch('test query', 10, mockExecuteQuery, mockSemanticSearch);
+    const { results } = await hybridSearch('test query', 10, mockExecuteQuery, mockSemanticSearch);
     expect(results).toHaveLength(0);
   });
 
@@ -194,9 +307,58 @@ describe('hybridSearch — FTS failure fallback (#1489)', () => {
     const mockExecuteQuery = vi.fn().mockResolvedValue([]);
     const mockSemanticSearch = vi.fn().mockResolvedValue([]);
 
-    const results = await hybridSearch('test query', 10, mockExecuteQuery, mockSemanticSearch);
+    const { results } = await hybridSearch('test query', 10, mockExecuteQuery, mockSemanticSearch);
     expect(results).toHaveLength(1);
     expect(results[0].filePath).toBe('src/fts-hit.ts');
     expect(results[0].sources).toEqual(['bm25']);
+  });
+
+  it('keeps BM25 results when semantic search throws', async () => {
+    const { searchFTSFromLbug } = await import('../../src/core/search/bm25-index.js');
+    vi.mocked(searchFTSFromLbug).mockResolvedValueOnce({
+      results: [{ filePath: 'src/fts-hit.ts', score: 5, rank: 1 }],
+      ftsAvailable: true,
+    });
+
+    const mockExecuteQuery = vi.fn().mockResolvedValue([]);
+    const mockSemanticSearch = vi.fn().mockRejectedValue(new Error('sidecar aborted'));
+
+    const { results } = await hybridSearch('test query', 10, mockExecuteQuery, mockSemanticSearch);
+    expect(results).toHaveLength(1);
+    expect(results[0].filePath).toBe('src/fts-hit.ts');
+    expect(results[0].sources).toEqual(['bm25']);
+  });
+});
+
+describe('formatHybridResults', () => {
+  it('returns a message when results are empty', () => {
+    expect(formatHybridResults([])).toBe('No results found.');
+  });
+
+  it('preserves 0-based line 0 ranges and extracts basename from backslash paths', () => {
+    const out = formatHybridResults([
+      {
+        filePath: 'src/top.ts',
+        score: 0.032,
+        rank: 1,
+        sources: ['semantic'],
+        nodeId: 'Function:src/top.ts:init',
+        name: 'init',
+        label: 'Function',
+        startLine: 0,
+        endLine: 15,
+      },
+      {
+        filePath: 'src\\auth\\token.ts',
+        score: 0.016,
+        rank: 2,
+        sources: ['bm25'],
+      },
+    ]);
+
+    expect(out).toContain('[1] Function: init');
+    expect(out).toContain('File: src/top.ts (lines 0-15)');
+    expect(out).toContain('[2] File: token.ts');
+    expect(out).toContain('File: src\\auth\\token.ts');
   });
 });

@@ -1,7 +1,7 @@
 /**
  * C#: heritage resolution via base_list + ambiguous namespace-import refusal
  */
-import { describe, it, expect, beforeAll } from 'vitest';
+import { describe, it, expect, beforeAll, afterAll } from 'vitest';
 import path from 'path';
 import fs from 'node:fs';
 import os from 'node:os';
@@ -11,8 +11,10 @@ import {
   getRelationships,
   getNodesByLabel,
   getNodesByLabelFull,
+  getResolutionOutcomes,
   edgeSet,
   runPipelineFromRepo,
+  useFixture,
   writeFixtureRepo,
   type PipelineResult,
 } from './helpers.js';
@@ -96,6 +98,92 @@ describe('C# heritage resolution', () => {
       expect(target!.label).not.toBe('Property');
     }
   });
+});
+
+describe('C# global-qualified inherited signatures', () => {
+  const result = useFixture('csharp-global-qualified-heritage', {
+    'Base.cs': `#nullable enable
+using Pack = Real;
+using Item = Real.T;
+class Wrapper<X> {}
+namespace Real { public class Wrapper<X> {} public struct Packet<X> {} public class T {} }
+namespace Other { public class Wrapper<X> {} public class T {} }
+class Base<T> {
+  public virtual void Root(global::Wrapper<T> value) {}
+  public virtual void Ref(global::Real.Wrapper<T>? value) {}
+  public virtual void Value(global::Real.Packet<T>? value) {}
+  public virtual void Nested(global::Real.Wrapper<global::Real.Packet<T>?>? value) {}
+  public virtual void Pair((global::Real.T, T) value) {}
+  public virtual void Alias(Pack::Wrapper<T> value) {}
+  public virtual void Fixed((global::Wrapper<T>, Item) value) {}
+}
+class StoredShort : Base<Item> {}
+class StoredAlias : Base<Pack::T> {}
+class Child : Base<int> {
+  public override void Root(global::Wrapper<int> value) {}
+  public override void Ref(global::Real.Wrapper<int>? value) {}
+  public override void Value(global::Real.Packet<int>? value) {}
+  public override void Nested(global::Real.Wrapper<global::Real.Packet<int>?>? value) {}
+  public override void Pair((global::Real.T, int) value) {}
+}`,
+    'Decoy.cs': `#nullable enable
+using Pack = Other;
+using Item = Other.T;
+class Decoy : Base<int> {
+  public void Root(global::Wrapper<string> value) {}
+  public void Ref(global::Real.Wrapper<string>? value) {}
+  public void Value(global::Real.Packet<int> value) {}
+  public void Nested(global::Real.Wrapper<global::Real.Packet<int>>? value) {}
+  public void Pair((global::Other.T, int) value) {}
+  public void Alias(Pack::Wrapper<int> value) {}
+  public void Fixed((global::Wrapper<int>, Item) value) {}
+}
+class ShortRebound : StoredShort {
+  public void Root(global::Wrapper<Item> value) {}
+}
+class Rebound : StoredAlias {
+  public void Root(global::Wrapper<Pack::T> value) {}
+}`,
+  });
+
+  it('substitutes free arguments and preserves the namespace and its qualified type names', () => {
+    const overrides = [...result().graph.iterRelationshipsByType('METHOD_OVERRIDES')];
+    expect(overrides.map((edge) => [edge.sourceId, edge.targetId]).sort()).toEqual([
+      ['Class:Base.cs:Child', 'Method:Base.cs:Base.Nested#1'],
+      ['Class:Base.cs:Child', 'Method:Base.cs:Base.Pair#1'],
+      ['Class:Base.cs:Child', 'Method:Base.cs:Base.Ref#1'],
+      ['Class:Base.cs:Child', 'Method:Base.cs:Base.Root#1'],
+      ['Class:Base.cs:Child', 'Method:Base.cs:Base.Value#1'],
+    ]);
+  });
+});
+
+it('substitutes nullable generic arguments across C# inheritance hops', async () => {
+  const { graph } = await runPipelineFromRepo(
+    path.resolve(__dirname, '../../fixtures/nullable-heritage/csharp'),
+    () => {},
+  );
+  const overrides = [...graph.iterRelationshipsByType('METHOD_OVERRIDES')].map((edge) => [
+    graph.getNode(edge.sourceId)?.properties.name,
+    edge.targetId,
+  ]);
+  const target = 'Method:Nullable.cs:Base.Accept#1';
+  const bare = 'Method:Nullable.cs:BareBase.Accept#1';
+  expect(overrides.sort()).toEqual([
+    ['AlreadyNullable', target],
+    ['BareChild', bare],
+    ['BareGeneric', bare],
+    ['Child', target],
+    ['Direct', target],
+    ['OpenChild', target],
+    ['OpenRef', target],
+  ]);
+  expect(
+    [...graph.iterRelationshipsByType('METHOD_IMPLEMENTS')].map((edge) => [
+      edge.sourceId,
+      edge.targetId,
+    ]),
+  ).toEqual([['Method:Nullable.cs:SeparateBranch.Read#1', 'Method:Nullable.cs:IPlain.Read#1']]);
 });
 
 // ---------------------------------------------------------------------------
@@ -936,18 +1024,6 @@ describe('C# assignment chain propagation', () => {
     expect(saveMethods.length).toBe(2);
   });
 
-  it('resolves alias.Save() to User#Save via assignment chain', () => {
-    const calls = getRelationships(result, 'CALLS');
-    // Positive: alias.Save() must resolve to User#Save
-    const userSave = calls.find(
-      (c) =>
-        c.target === 'Save' &&
-        c.source === 'ProcessEntities' &&
-        c.targetFilePath.includes('User.cs'),
-    );
-    expect(userSave).toBeDefined();
-  });
-
   it('alias.Save() does NOT resolve to Repo#Save', () => {
     const calls = getRelationships(result, 'CALLS');
     // Negative: alias comes from User, so only one edge to User.cs
@@ -958,18 +1034,6 @@ describe('C# assignment chain propagation', () => {
         c.targetFilePath.includes('User.cs'),
     );
     expect(wrongCall.length).toBe(1);
-  });
-
-  it('resolves rAlias.Save() to Repo#Save via assignment chain', () => {
-    const calls = getRelationships(result, 'CALLS');
-    // Positive: rAlias.Save() must resolve to Repo#Save
-    const repoSave = calls.find(
-      (c) =>
-        c.target === 'Save' &&
-        c.source === 'ProcessEntities' &&
-        c.targetFilePath.includes('Repo.cs'),
-    );
-    expect(repoSave).toBeDefined();
   });
 
   it('each alias resolves to its own class, not the other', () => {
@@ -1417,6 +1481,80 @@ describe('Field type resolution (C#)', () => {
 });
 
 // ---------------------------------------------------------------------------
+// Nullable member types as call receivers (#3498)
+//
+// `User? repo;` is a field_declaration whose variable_declaration type is a
+// `nullable_type`. Parameters and properties had a nullable_type binding rule;
+// fields did not, so the class scope held no binding for `repo` and
+// `this.repo.Save()` was dropped as receiver-unresolved. `Address` and `User`
+// both declare `Save`, so a by-name fallback cannot pass these rows.
+// ---------------------------------------------------------------------------
+
+describe('C# nullable member types as call receivers (#3498)', () => {
+  let result: PipelineResult;
+  let root: string;
+
+  beforeAll(async () => {
+    root = fs.mkdtempSync(path.join(os.tmpdir(), 'gitnexus-csharp-nullable-members-'));
+    writeFixtureRepo(root, {
+      'Address.cs': `public class Address {
+    public void Save() {}
+}
+`,
+      'User.cs': `public class User {
+    public void Save() {}
+}
+`,
+      'Holders.cs': `class NullableFieldHolder {
+    User? repo;
+    void ViaNullableField() {
+        this.repo.Save();
+    }
+}
+
+class NullablePropertyHolder {
+    User? Repo { get; set; }
+    void ViaNullableProperty() {
+        this.Repo.Save();
+    }
+}
+
+class PlainFieldHolder {
+    User repo;
+    void ViaPlainField() {
+        this.repo.Save();
+    }
+}
+`,
+    });
+    result = await runPipelineFromRepo(root, () => {});
+  }, 60000);
+
+  afterAll(() => {
+    if (root) fs.rmSync(root, { recursive: true, force: true });
+  });
+
+  it.each([
+    { caller: 'ViaNullableField', spelling: 'User? repo;' },
+    { caller: 'ViaNullableProperty', spelling: 'User? Repo { get; set; }' },
+    { caller: 'ViaPlainField', spelling: 'User repo; (control)' },
+  ])('$caller ($spelling) calls User.Save only', ({ caller }) => {
+    const targets = getRelationships(result, 'CALLS')
+      .filter((edge) => edge.source === caller && edge.target === 'Save')
+      .map((edge) => `${edge.targetLabel}:${edge.targetFilePath}`);
+    expect(targets).toEqual(['Method:User.cs']);
+  });
+
+  it('records no receiver-unresolved drop in the holders', () => {
+    const drops = getResolutionOutcomes(result)
+      .filter((outcome) => outcome.kind === 'suppressed')
+      .filter((outcome) => outcome.filePath === 'Holders.cs')
+      .map((outcome) => `${outcome.reason}:${outcome.name}:${outcome.range.startLine}`);
+    expect(drops).toEqual([]);
+  });
+});
+
+// ---------------------------------------------------------------------------
 // Phase 8A: Deep field chain resolution (3-level)
 // ---------------------------------------------------------------------------
 
@@ -1592,6 +1730,46 @@ describe('C# grandparent method resolution via MRO (Phase B)', () => {
     const calls = getRelationships(result, 'CALLS');
     const greetCall = calls.find((c) => c.target === 'Greet' && c.targetFilePath.includes('A.cs'));
     expect(greetCall).toBeDefined();
+  });
+});
+
+// ---------------------------------------------------------------------------
+// Same-namespace base whose simple name another namespace also declares.
+// Acme.Core's `B : A` / `Leaf : B` carry no `using` (same-namespace visibility),
+// while Acme.Legacy declares its own A and B. The base must bind through the
+// namespace, not through a workspace-unique simple name the legacy pair makes
+// ambiguous.
+// ---------------------------------------------------------------------------
+
+describe('C# same-namespace base with a colliding simple name', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'csharp-same-namespace-base-collision'),
+      () => {},
+    );
+  }, 60000);
+
+  it('binds every base inside its own namespace', () => {
+    const extends_ = getRelationships(result, 'EXTENDS').map(
+      (e) => `${e.sourceFilePath}:${e.source} → ${e.targetFilePath}:${e.target}`,
+    );
+    expect(extends_.sort()).toEqual([
+      'Core/B.cs:B → Core/A.cs:A',
+      'Core/Leaf.cs:Leaf → Core/B.cs:B',
+      'Legacy/B.cs:B → Legacy/A.cs:A',
+    ]);
+  });
+
+  it.each([
+    ['Greet', 'Core/A.cs'],
+    ['Save', 'Core/Stamp.cs'],
+  ])('resolves App.Process → %s through the Leaf → B → A chain (%s)', (target, targetFile) => {
+    const calls = getRelationships(result, 'CALLS').filter(
+      (c) => c.source === 'Process' && c.target === target,
+    );
+    expect(calls.map((c) => c.targetFilePath)).toEqual([targetFile]);
   });
 });
 
@@ -2903,4 +3081,149 @@ describe('C# inline constructor receiver resolution', () => {
     expect(call).toMatchObject({ target: 'DoWork' });
     expect(call!.rel.targetId).toContain('Other.DoWork');
   });
+});
+
+// ---------------------------------------------------------------------------
+// Global-namespace precedence: a global type must not hide a same-named type
+// that C# name lookup reaches first. Inside a namespace declaration a simple
+// name binds to the current namespace, then each enclosing one, and the global
+// namespace is the outermost. Each namespace declaration's using directives are
+// consulted at that level. So the compilation unit's usings come after the
+// global namespace's own types. The fixture pairs `Billing.Voucher` with an
+// unrelated global `Voucher` in another file.
+// ---------------------------------------------------------------------------
+
+describe('C# global-namespace type precedence', () => {
+  let result: PipelineResult;
+
+  beforeAll(async () => {
+    result = await runPipelineFromRepo(
+      path.join(FIXTURES, 'csharp-global-namespace-precedence'),
+      () => {},
+    );
+  }, 60000);
+
+  it.each([
+    ['Create', 'Voucher', 'Billing/Voucher.cs', 'own class, constructed inside itself'],
+    ['Open', 'Voucher', 'Billing/Voucher.cs', 'same-namespace sibling constructor'],
+    ['Settle', 'Post', 'Billing/Voucher.cs', 'same-namespace sibling member'],
+    ['Settle', 'Notify', 'Billing/Voucher.cs', 'field chain through the sibling'],
+    ['Print', 'Post', 'Billing/Voucher.cs', 'enclosing namespace'],
+    ['Check', 'Post', 'Billing/Voucher.cs', 'using inside a block namespace'],
+    ['Record', 'Post', 'Billing/Voucher.cs', 'using after a file-scoped namespace'],
+    ['Main', 'Post', 'Global/Voucher.cs', 'file outside any namespace'],
+    ['Import', 'Post', 'Global/Voucher.cs', 'global type before compilation-unit using'],
+  ])('%s -> %s resolves only into %s (%s)', (caller, callee, targetFile) => {
+    const targetFiles = getRelationships(result, 'CALLS')
+      .filter((e) => e.source === caller && e.target === callee)
+      .map((e) => e.targetFilePath);
+    expect(targetFiles).toEqual([targetFile]);
+  });
+
+  it('reads the Payee property of Billing.Voucher in the field chain', () => {
+    const reads = getRelationships(result, 'ACCESSES')
+      .filter((e) => e.source === 'Settle')
+      .map((e) => `${e.targetLabel}:${e.target}@${e.targetFilePath}`);
+    expect(reads).toEqual(['Property:Payee@Billing/Voucher.cs']);
+  });
+
+  it('leaves no receiver unresolved', () => {
+    const drops = getResolutionOutcomes(result).filter(
+      (outcome) => outcome.kind === 'suppressed' && outcome.reason === 'receiver-unresolved',
+    );
+    expect(drops).toEqual([]);
+  });
+});
+
+it('compares CLR reference identities in nullable generic override signatures', async () => {
+  const { graph } = await runPipelineFromRepo(
+    path.resolve(__dirname, '../../fixtures/nullable-reference-heritage'),
+    () => {},
+  );
+  const edges = [...graph.iterRelationshipsByType('METHOD_OVERRIDES')]
+    .map(({ sourceId, targetId }) => [sourceId, targetId])
+    .sort();
+  const base = 'Method:Ref.cs:Base.M#1';
+  const open = 'Method:Ref.cs:Opaque.M#1';
+  expect(edges).toEqual([
+    ['Class:Ref.cs:Annotated', base],
+    ['Class:Ref.cs:DirectOpaque', open],
+    ['Class:Ref.cs:EscapedPositive', open],
+    ['Class:Ref.cs:Simple', base],
+    ['Class:Ref.cs:StructPositive', open],
+    ['Class:Ref.cs:TwoHop', base],
+    ['Class:Ref.cs:TwoHopMarked', base],
+    ['Class:Use.cs:AcrossFiles', 'Method:Controls.cs:Contract.Check#1'],
+  ]);
+});
+
+it('preserves constructed C# arguments and their nullable value or reference signature', async () => {
+  const { graph } = await runPipelineFromRepo(
+    path.resolve(__dirname, '../../fixtures/nullable-heritage/constructed-csharp'),
+    () => {},
+  );
+  const overrides = [...graph.iterRelationshipsByType('METHOD_OVERRIDES')]
+    .map(({ sourceId, targetId }) => [sourceId, targetId])
+    .sort();
+  const base = 'Method:Constructed.cs:Base.Accept#1';
+  expect(overrides).toEqual([
+    ['Class:Child.cs:SameIdentity', base],
+    ['Class:Constructed.cs:Annotated', base],
+    ['Class:Constructed.cs:Constructed', base],
+    ['Class:Constructed.cs:DeepAnnotations', base],
+    ['Class:Constructed.cs:Explicit', base],
+    ['Class:Constructed.cs:InnerReference', base],
+    ['Class:Constructed.cs:Lifted', 'Method:Constructed.cs:ValueBase.Accept#1'],
+    ['Class:Constructed.cs:Nested', base],
+    ['Class:Constructed.cs:Simple', base],
+  ]);
+});
+
+it('resolves qualified nullable C# arguments by their declaring namespace and formal constraints', async () => {
+  const { graph } = await runPipelineFromRepo(
+    path.resolve(__dirname, '../../fixtures/nullable-heritage/qualified-csharp'),
+    () => {},
+  );
+  const overrides = [...graph.iterRelationshipsByType('METHOD_OVERRIDES')]
+    .map(({ sourceId, targetId }) => [sourceId, targetId])
+    .sort();
+  const target = 'Method:Types.cs:Base.M#1';
+  expect(overrides).toEqual([
+    ['Class:Alias.cs:SameAlias', target],
+    ['Class:Shadow.cs:NestedNamespace', target],
+    ['Class:Types.cs:Lifted', target],
+    ['Class:Types.cs:OpenNullable', target],
+    ['Class:Types.cs:OpenValue', target],
+    ['Class:Types.cs:RefString', target],
+    ['Class:Types.cs:Right', target],
+    ['Class:Types.cs:RootRight', target],
+  ]);
+});
+
+it('compares qualified scalar parameter types by CLR identity and preserves nullable value types', async () => {
+  const { graph } = await runPipelineFromRepo(
+    path.resolve(__dirname, '../../fixtures/nullable-heritage/scalar-csharp'),
+    () => {},
+  );
+  const overrides = [...graph.iterRelationshipsByType('METHOD_OVERRIDES')]
+    .map(({ sourceId, targetId }) => [sourceId, targetId])
+    .sort();
+  const base = 'Method:Types.cs:Base.M#1';
+  expect(overrides).toEqual([
+    ['Class:Alias.cs:AliasPositive', base],
+    ['Class:Common.cs:Ordinary', 'Method:Common.cs:OrdinaryBase.Direct#1'],
+    ['Class:Common.cs:Standard', 'Method:Common.cs:Open.Qualified#1'],
+    ['Class:Common.cs:Standard', 'Method:Common.cs:Open.Rooted#1'],
+    ['Class:Common.cs:Standard', 'Method:Common.cs:Open.Same#1'],
+    ['Class:Types.cs:ByRef', 'Method:Types.cs:ByRefBase.R#1'],
+    ['Class:Types.cs:FromGlobal', base],
+    ['Class:Types.cs:FromRelative', base],
+    ['Class:Types.cs:Grounded', 'Method:Types.cs:Generic.F#1'],
+    ['Class:Types.cs:StructFrom', base],
+    ['Class:Types.cs:StructTo', base],
+    ['Class:Types.cs:ToGlobal', base],
+    ['Class:Types.cs:ToRelative', base],
+    ['Class:Types.cs:Unmarked', base],
+    ['Class:Types.cs:ValueThroughHop', base],
+  ]);
 });

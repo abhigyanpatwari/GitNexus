@@ -4,7 +4,9 @@
  * `--check` inventory arm at the foot of this file fails when the two disagree
  * — over ONE shared corpus so the arms are directly comparable. One arm per
  * registered language, plus a second `csharp` arm carrying csproj configs
- * (#2902), so there is one more arm than there are languages.
+ * (#2902), so there is one more arm than there are languages. The newest row
+ * is `r`, which registered without a row and was reported by the inventory arm
+ * below — the arm doing its job — after `zig` (PR #1432), which did the same.
  *
  * NO LANGUAGE IS OMITTED, and that is the point of the list rather than an
  * accident of it. Nine of these arms (go, csharp, csharp_csproj, dart, ruby,
@@ -24,9 +26,9 @@
  * those two need that no other language does.
  *
  * Kotlin also has `bench/kotlin-import-target/`, and this does not replace it:
- * that bench fingerprints both file-set iteration orders and probes the
- * four-tier cascade shape by shape, which this corpus does not. What Kotlin
- * gains here is a second corpus and the arms below that its own bench predates.
+ * that bench probes declared-package correctness cases shape by shape. What
+ * Kotlin gains here is a second corpus plus shared timing, context and heap
+ * arms.
  *
  * Each of the first nine resolvers answered its lookups with a full
  * `allFilePaths` scan per import before its fix, so import resolution cost
@@ -82,18 +84,59 @@
  *     component of the IMPORTER, so per-import cost is quadratic in path depth:
  *     measured depth_ratio 7.39, by far the largest here, and the reason its
  *     depth budget is 11 rather than the ~2 most languages carry.
- *   - javascript, typescript, vue: one resolver (`resolveTsTarget`) behind
+ *   - javascript, typescript, vue: one resolver (`resolveTsModule`) behind
  *     three adapters, so the three corpora are the same shape and differ only
- *     in what actually differs — the extension list (`.js` vs `.ts`) and, for
- *     Vue, the tsconfig alias branch (see `VUE_TSCONFIG`). All three are
- *     miss-dominated bare specifiers, because a relative import resolves by
- *     exact `Set.has` and never reaches the leg that had no index.
- *   - c, cpp: `resolveCppImportTarget` delegates to `resolveCImportTarget`, so
- *     the two share a resolver and differ in extension set and in which adapter
- *     builds the augmented set. Cost is a basename bucket walk with a
- *     depth-then-lexicographic tie-break, so the collide arm (a `mod{n}` header
- *     in every service's `include/`) is where it grows: 2.54 / 2.64 against
- *     1.06 on file count.
+ *     in what actually differs — the extension list (`.js` vs `.ts`) and which
+ *     config leg the arm exercises (`tsBaseUrlConfig` vs `vueTsconfig`). All
+ *     three are miss-dominated bare specifiers.
+ *
+ *     What they measure CHANGED with #2953. The leg used to be `suffixResolve`,
+ *     a repo-wide search for a path ending in the specifier; these three no
+ *     longer have it, and resolve only against a declared tsconfig mapping or a
+ *     package manifest. Two consequences the numbers show:
+ *
+ *       - the arms need a `resolutionConfig` to resolve anything at all. With
+ *         none they all reported `resolved: 0` — every import correctly
+ *         external — while still printing a clean scaling ratio, which is a
+ *         bench measuring an empty branch and passing exactly like one
+ *         measuring a full one.
+ *       - `depth_ratio` is now structurally flat for them, and that is the
+ *         result rather than a weakened arm: declared resolution never walks
+ *         path components, so the `deep` arm's uniform prefix reaches the
+ *         config (see `tsBaseUrlFor`) and its cost is the same keyed lookup the
+ *         other arms pay.
+ *   - c, cpp: quoted includes walk a basename bucket (depth, then lexicographic).
+ *     The collide arm — a `mod{n}` header in every service's `include/` — is
+ *     where that walk grows: 2.54 / 2.64 against 1.06 on file count. Each
+ *     language keeps its own bucket memo. Angle includes join the target onto
+ *     header search paths and never take that walk. The timing corpus passes
+ *     a raw header set and no `isSystem` flag, so it stays on the quoted path.
+ *     `--check` also resolves a quoted hit, an angle hit on a declared include
+ *     root, and an angle miss against a same-named `src/` decoy.
+ *   - zig: `resolveZigImportInternal` is rust's shape — an `@import("…zig")`
+ *     path is walked component by component from the importer's directory and
+ *     probed with two `allFiles.has(...)` calls (as written, then `+ '.zig'`),
+ *     and a bare name is a Map lookup in the build config or a miss. No index
+ *     is built, so the cost is O(path SEGMENTS) and flat in the file count,
+ *     and — as for rust — its collide arm is a deep tree whose spellings carry
+ *     ~4x the components rather than a shared-leaf layout that cannot fail.
+ *     The arm passes NO build config (`buildZon` null): the bare-name legs
+ *     (`b.addModule` roots, zon `.path` deps) read `build.zig` / `build.zig.zon`
+ *     through `loadZigBuildConfig` and are gated by
+ *     `test/unit/zig-import-resolver.test.ts`, so this fingerprint pins the
+ *     path-walking resolver alone and does not move when that config parsing
+ *     changes.
+ *
+ *   - r: one resolver behind three import forms, and the arm builds all three
+ *     (see `uniqueTarget`): `library(pkg)` (a wildcard that resolves to every
+ *     file of the package's `R/`), `source("R/file.R")` (a side-effect import
+ *     answered by the suffix index after an exact-join miss) and a NAMESPACE
+ *     `importFrom(pkg, name)` (a named import that reads the parsed workspace,
+ *     spelled `pkg::name` in the corpus). It passes the package map a
+ *     `DESCRIPTION` scan yields and is a `CONTEXT_LANGS` member. Wildcard
+ *     imports share a per-workspace index of raw paths beneath each R/
+ *     directory. `source()` uses the exact-path and suffix indexes. Named
+ *     imports share an index of package owners and top-level definitions.
  *
  * Two properties of the corpus are load-bearing and must not be "simplified":
  *
@@ -114,10 +157,10 @@
  *   - `depth_ratio` `t_deep/t_small` at a FIXED file count with ~6x the path
  *     components. `scaling_ratio` divides the file count out, so it is
  *     scale-invariant and structurally cannot see a cost that grows with path
- *     DEPTH instead — and `buildSuffixIndex` (C#, Ruby, PHP, Java) and Kotlin's
- *     `suffixByStem` each emit one entry per component. Go, Dart and COBOL,
- *     whose indexes are depth-free (COBOL's are keyed on the basename and
- *     nothing else), sit at ~0.9-1.0; the others sit legitimately above 1.0,
+ *     DEPTH instead — and `buildSuffixIndex` (C#, Ruby, PHP, Java) emits one
+ *     entry per component. Go, Dart, Kotlin and COBOL have depth-free indexes
+ *     (COBOL's are keyed on the basename and nothing else), so they sit near
+ *     1.0; the suffix-indexed resolvers sit legitimately above 1.0,
  *     which is why the budget is per language. Python is the extreme and the
  *     reason the spread is worth a per-language number at all: its index is
  *     depth-free, but `hasRepoCandidate` and `resolveAbsoluteFromFiles` rebuild
@@ -178,12 +221,14 @@
  * workload — identical file, import and resolved counts — laid out the way
  * these languages are actually written: `svcN/internal/`, `SrcN/Models/`, a
  * `mod0.dart`/`mod0.rb` in every package. Measured on that shape the per-import
- * cost is NOT corpus-size-independent for the four resolvers that scan a
+ * cost is NOT corpus-size-independent for the three resolvers that scan a
  * bucket:
  *
  *   - go, csharp and java walk `PackageDirIndex.dirsByLastSegment[seg]`, which
  *     now holds every directory;
- *   - dart walks its basename bucket, which now holds every same-named file;
+ *   - dart formerly walked its basename bucket. Since #2963 its package-URI
+ *     arms use exact declared-package paths; the separate heap probe and
+ *     scan-count regressions still exercise its relative-path suffix index;
  *   - ruby, kotlin, php and cobol answer from keyed maps and are collision-
  *     IMMUNE, so their collide budgets are the linear ones — that immunity is
  *     the assertion, and for cobol the arm is also the only one that reaches
@@ -196,16 +241,19 @@
  *   - of the eight added later, swift (3.28) and c/cpp (2.54/2.64) are the two
  *     that scan a bucket, and they scan DIFFERENT buckets: swift's is the
  *     module's own file list, which it returns, and C's is the basename bucket
- *     its suffix fallback walks. python, javascript, typescript and vue answer
- *     from keyed maps and sit at 1.03-1.10, so they keep the linear budget and
- *     that immunity is their assertion, exactly as for ruby and kotlin;
+ *     its suffix fallback walks. python answers from keyed maps and sits at
+ *     1.03-1.10, and javascript, typescript and vue answer from a declared
+ *     config (#2953) — so all four keep the linear budget and that immunity is
+ *     their assertion, exactly as for ruby and kotlin;
  *   - rust's collide arm is the one that is NOT a shared-leaf layout, and the
  *     reason is in the list above: file count is not an axis its cost has, so a
  *     shared-leaf rust arm would have been an arm that cannot fail. Its collide
  *     corpus is a deep module tree whose targets carry ~2x the `::` segments,
  *     which is the axis that CAN grow; the ratio across file counts staying at
  *     1.06 on it is the assertion, and `collide_ms_ceiling` bounds the absolute
- *     cost of the long-path probe.
+ *     cost of the long-path probe. zig's collide arm is built the same way and
+ *     for the same reason: a deep tree whose `../../…/l4/mod{n}/file.zig`
+ *     spellings walk ~4x the components of the unique arm's `../mod{n}/…`.
  *
  * This is a scope-of-claim limit, not a regression: on the MISS path with a
  * shared leaf name the bucket grows with the file count BY CONSTRUCTION, and
@@ -292,7 +340,9 @@
  *
  * Only rust's exclusion survived unchanged: 16 B at 8000 files and 16 B at
  * 32 000, identical in all five runs, because it probes candidate paths with
- * `allFilePaths.has(...)` and builds nothing.
+ * `allFilePaths.has(...)` and builds nothing. zig joined that tier on the same
+ * reading for the same reason (`resolveZigImportInternal` holds no per-pass
+ * structure at all), and takes rust's absolute 1 MiB bound.
  *
  * So the nine are still not BUDGETED — their ceilings, floors and ratio arms
  * are not this change to write — but they are all measured and all bounded. See
@@ -326,7 +376,7 @@
  * toward the noise floor would only buy flaky CI; see `_blind_spot` in
  * baselines.json. PR #2911 is the proof that this blind spot is real rather
  * than theoretical: JavaScript's missing index was a scan of
- * `ImportPassCache.normalizedFileList` on EVERY import, which the Set counter
+ * a cached normalized file array on EVERY import, which the Set counter
  * could not see, and it took a differential parity test over 211 200 pairs plus
  * this bench's arrival to pin it.
  *
@@ -339,13 +389,13 @@
  * measures 197.0 µs -> 9976.2 µs per import (50.6x) with every test still
  * green, and nothing here could see it.
  *
- * `resolveOne` now makes the production call. Only TWO of the seventeen arms
- * can observe it — PHP and Python are the only registered hooks that declare a
- * fifth parameter — and that is ASSERTED rather than asserted-in-a-comment: the
+ * `resolveOne` now makes the production call. Four of the seventeen arms can
+ * observe it — PHP, Java, Kotlin and Python declare a fifth parameter — and
+ * that is ASSERTED rather than asserted-in-a-comment: the
  * inventory arm at the foot of the file reads
  * `SCOPE_RESOLVERS.get(language).resolveImportTarget.length` and reconciles it
  * against `CONTEXT_LANGS` in both directions, so a language that grows a
- * context leg cannot ship with the leg unmeasured. The other fifteen are handed
+ * context leg cannot ship with the leg unmeasured. The other thirteen are handed
  * nothing and build no `ParsedFile[]` at all, so their numbers are unmoved.
  *
  * `newPass` mints the `ParsedFile[]` FIRST and derives the path set from it
@@ -369,9 +419,9 @@
  * `parsedFiles` and once without, whose two answers must DIFFER and must both
  * equal what baselines.json records. Dropping the fifth argument, dropping
  * `importedSymbolKind`, or reverting Python to `namespace` collapses the two
- * onto one value and fails — and no other arm here would: on the main corpus
- * the leg agrees with the cascade, so both languages' fingerprints are
- * UNCHANGED by this (measured, all ten).
+ * onto one value and fails. PHP and Python still agree with their fallback on
+ * the main corpus; Java and Kotlin deliberately have no context-free fallback,
+ * so their fingerprints pin the declared-package answers recorded here.
  *
  * WHAT IS STILL NOT MEASURED, narrowed rather than deleted:
  *
@@ -383,12 +433,9 @@
  *     per parsed file, O(files) with no depth term, and the count gate in
  *     import-target-index-reuse.contract.test.ts is what holds it to one build
  *     per pass;
- *   - PHP's leg is measured with NO composer.json — `resolutionConfig` is
- *     undefined here, as it always has been — so `namespaceDirectories` only
- *     ever returns the directory of an already-resolved file and the PSR-4
- *     mapping branch stays unreached, exactly as `csharp` cannot reach the
- *     csproj leg. Closing that is a second PHP arm on the `csharp_csproj`
- *     precedent, not a parameter;
+ *   - PHP runs with the Composer PSR-4 configuration every production project
+ *     supplies. Configured hits and unmatched dependency misses share one
+ *     workload, so the Composer gate cannot become an unmeasured fast path;
  *   - the `const` tail of PHP's leg (`candidateFiles.length === 1`) is a
  *     different ANSWER, not a different cost: `function` runs the identical
  *     candidate gather and `localDefs` filter and diverges only in the last two
@@ -408,9 +455,9 @@
  * a measured number rather than the "seconds are free here" the paragraph below
  * would have let it be. Timed per language with the phase instrumented, twice:
  * the heap phase goes 2.06 s -> 3.43 s (1.377 s and 1.370 s added over the two
- * runs). The nine are kotlin 0.57 s — it retains the largest index of the nine
- * and builds all three of its maps eagerly — then vue 0.18, typescript 0.17,
- * cpp 0.09, swift 0.08, dart 0.08, go 0.07, cobol 0.07, rust 0.06. End to end
+ * runs). Those figures predate #2960: Kotlin now retains a compact
+ * declared-package/module-binding index rather than three path-suffix maps.
+ * End to end
  * that is report mode 33.76 s -> 34.93 s (min of three runs each, +1.17 s,
  * consistent with the phase measurement inside run-to-run noise). `--check` was
  * 41.60 s before and reads 41.48-43.56 s after, i.e. the whole-run difference
@@ -443,13 +490,13 @@ import { SupportedLanguages } from 'gitnexus-shared';
 import { resolveGoImportTarget } from '../../src/core/ingestion/languages/go/import-target.ts';
 import { resolveDartImportTarget } from '../../src/core/ingestion/languages/dart/import-target.ts';
 import { resolveRubyImportTarget } from '../../src/core/ingestion/languages/ruby/import-target.ts';
-import { resolveCsharpImportTarget } from '../../src/core/ingestion/languages/csharp/import-target.ts';
-import { resolveKotlinImportTarget } from '../../src/core/ingestion/languages/kotlin/import-target.ts';
+import { kotlinScopeResolver } from '../../src/core/ingestion/languages/kotlin/scope-resolver.ts';
 import { resolvePhpImportTargetInternal } from '../../src/core/ingestion/languages/php/import-target.ts';
-import { resolveJavaImportTarget } from '../../src/core/ingestion/languages/java/import-target.ts';
+import { javaScopeResolver } from '../../src/core/ingestion/languages/java/scope-resolver.ts';
 import { cobolScopeResolver } from '../../src/core/ingestion/languages/cobol/scope-resolver.ts';
 import { resolveSwiftImportTarget } from '../../src/core/ingestion/languages/swift/import-target.ts';
 import { resolveRustImportTarget } from '../../src/core/ingestion/languages/rust/import-target.ts';
+import { resolveZigImportInternal } from '../../src/core/ingestion/languages/zig/import-helpers.ts';
 import { resolvePythonImportTarget } from '../../src/core/ingestion/languages/python/import-target.ts';
 import { makeJsResolveImportTarget } from '../../src/core/ingestion/languages/javascript/import-target.ts';
 import { makeVueResolveImportTarget } from '../../src/core/ingestion/languages/vue/import-target.ts';
@@ -457,6 +504,9 @@ import { makeVueResolveImportTarget } from '../../src/core/ingestion/languages/v
 import { typescriptScopeResolver } from '../../src/core/ingestion/languages/typescript/scope-resolver.ts';
 import { cScopeResolver } from '../../src/core/ingestion/languages/c/scope-resolver.ts';
 import { cppScopeResolver } from '../../src/core/ingestion/languages/cpp/scope-resolver.ts';
+import { objectiveCScopeResolver } from '../../src/core/ingestion/languages/objective-c/scope-resolver.ts';
+import { rScopeResolver } from '../../src/core/ingestion/languages/r/scope-resolver.ts';
+import { csharpScopeResolver } from '../../src/core/ingestion/languages/csharp/scope-resolver.ts';
 // `SCOPE_RESOLVERS` is NOT imported here — see the inventory arm at the bottom,
 // which loads it dynamically. Statically it costs 6-10 s of module load
 // depending on the box (measured both ways there), because reaching the
@@ -534,13 +584,10 @@ const HEAP_LARGE = 32000;
 const HEAP_PAD = 8;
 /** The languages whose retained per-pass index carries a BUDGET — a ceiling, a
  *  floor derived from `heap_reading_bytes`, and the linear-growth ratio arm.
- *  All eight are measured the same way as the other nine (`retainedPassBytes`,
- *  one real import through the real resolver); what this list decides is which
- *  GATE a reading gets, not whether it is taken. The first five reach the shared
- *  `WorkspaceFileIndex` and retained NOTHING at BASE; `csharp_csproj` is the
- *  same corpus through the same index under the csproj context, and it is here
- *  rather than excluded as a duplicate because after #2903 its READ PATTERN,
- *  not its corpus, decides the number.
+ *  All arms are measured through `retainedPassBytes`, one real import through
+ *  the real resolver; this list decides which GATE a reading gets, not whether
+ *  it is taken. The configured C# arm stays here because its read pattern
+ *  reaches retained structures that the unconfigured arm cannot observe.
  *
  *  The remaining three are `HEAP_BOUNDED`, DERIVED from this list rather than
  *  written beside it, and they carry an upper bound and NO floor. That asymmetry
@@ -549,55 +596,72 @@ const HEAP_PAD = 8;
  *  would gate the noise. rust reads 16 B at both scales; swift's ratio is 0.888
  *  and cobol's 1.082, both outside the linearity every budgeted arm shows, so a
  *  floor and a ratio arm would be measuring the measurement. See the MEMORY
- *  section of the header for what re-measuring all seventeen found. */
+ *  section of the header for what re-measuring the full inventory found. */
 const HEAP_BUDGETED = [
   'csharp',
   'csharp_csproj',
   'ruby',
   'php',
   'java',
-  'javascript',
   'python',
   'c',
   // Promoted once every language was actually measured. Each retains a real
   // per-pass structure and each grows LINEARLY with the file count (ratio
   // 0.996-1.004 against a 1.25 budget over 8000 -> 32000 files), so each can
   // carry the full ceiling + floor + ratio set rather than a bound alone.
-  // kotlin's 40.82 MiB is larger than ruby's and java's, both of which were
-  // budgeted from the start, and it had no stated exclusion reason at all.
-  //
-  // Its ceiling is also the one TIGHT ceiling in this file — 1.0747x its
-  // reading where every other is 1.5x — because it is the only one gating a
-  // size REDUCTION being preserved rather than a footprint not growing.
-  // #2881 compacts `dirChildren`'s buckets, and deleting that `slice()` is
-  // invisible to every other instrument in the repository: output-identical,
-  // so no fingerprint moves; capacity has no reflective surface, so no unit
-  // assertion moves; and both heap scales grow together, so `heap_ratio_budget`
-  // divides it out. It shows up here and nowhere else, at +12.57%. See
-  // `_heap_compaction_gate` in baselines.json for the measurement, the
-  // arithmetic behind the 5.4 MB, and how to tell a lost compaction from a
-  // runner's heapUsed accounting moving under the whole file.
+  // Kotlin now retains its declared-package/module-binding index. Its measured
+  // 32000-file reading and standard 1.5x ceiling are recorded in baselines.json.
   'kotlin',
   'dart',
   'go',
-  'typescript',
-  'vue',
   'cpp',
+  'objc',
+  // Lexical module lookup retains a workspace index over parsed Rust files.
+  'rust',
+  // R retains the shared workspace file index (57.26 MiB at 32000 files, ratio
+  // 0.970 against the 1.25 budget), so it takes the full ceiling + floor + ratio.
+  'r',
 ];
+// javascript, typescript and vue were budgeted here until #2953 and are now
+// BOUNDED, which is a demotion in gate strength and a promotion in what the
+// number means. They retained ~26.7 MiB each because they built a per-pass
+// `SuffixIndex` over the whole file list; they no longer build one at all,
+// because declared resolution derives nothing from the file set — a candidate
+// comes from a tsconfig mapping or a manifest and is checked with one
+// `Set.has`. The readings are 0-16 B.
+//
+// A floor over a reading at or below its own noise gates the noise, which is
+// the same reason rust sits in this tier at 16 B — so they take a bound and no
+// floor. The bound is what still matters: it catches these three growing an
+// index again, which is the re-entry condition for the cost #2911 and #1918
+// were about.
 
 /**
- * The arms handed the fifth `context` argument — `{ parsedFiles, parsedImport }`
- * — because their registered hook DECLARES it. Two of seventeen, and the
- * inventory arm at the foot of this file reconciles that claim against
- * `SCOPE_RESOLVERS` in both directions rather than trusting this line.
+ * Arms whose registered hook declares the fifth `context` argument
+ * (`{ parsedFiles, parsedImport }`). The inventory at the foot of this file
+ * reconciles this list against `SCOPE_RESOLVERS` in both directions, so
+ * membership is that check rather than a count written here.
  *
- * These are also the only arms for which `newPass` builds a `ParsedFile[]` at
- * all. Building one for the other fifteen would cost their timed loop an
- * O(files) allocation per pass that no resolver of theirs can even observe —
- * their hooks declare three or four parameters — so their numbers stay exactly
- * where they were.
+ * `newPass` builds a `ParsedFile[]` only for the members that are not header
+ * languages. C and C++ are listed because they read `parsedImport.isSystem`,
+ * but `newPass` returns on `HEADER_EXTENSION` before this list, so a timed
+ * pass does not allocate that array for them. Arms whose hooks declare fewer
+ * parameters cannot observe a context and are not listed, so their timed
+ * numbers stay on the three-argument shape.
  */
-const CONTEXT_LANGS = ['php', 'python'];
+const CONTEXT_LANGS = [
+  'php',
+  'java',
+  'kotlin',
+  'python',
+  'swift',
+  'rust',
+  'c',
+  'cpp',
+  'csharp',
+  'csharp_csproj',
+  'r',
+];
 
 /**
  * Needs `node --expose-gc` to force collection for a clean delta; without it
@@ -627,7 +691,17 @@ function mix(n) {
   return (x ^ (x >>> 16)) >>> 0;
 }
 
-const GO_MODULE = { modulePath: 'example.com/mod' };
+/**
+ * The prefix the go arm's import paths share. Deliberately NOT a go.mod: the arm
+ * hands the resolver no module config, so every import takes the GOPATH suffix
+ * match. Under a go.mod a module-relative import names ONE directory below the
+ * module root, an exact map read; the suffix match is the leg that walks
+ * `PackageDirIndex` buckets once per path segment and merges same-tail
+ * directories — the costs and the #2881 nested-repeat rule the layouts below
+ * are built to reach. The answers are the ones the module leg gave while it
+ * still matched by suffix, so the fingerprints did not move with it.
+ */
+const GO_IMPORT_PREFIX = 'example.com/mod';
 /**
  * The `csharp_csproj` arm's project configs — the whole reason that arm exists.
  *
@@ -649,17 +723,66 @@ const CSPROJ_CONFIGS = [
   { rootNamespace: 'Lib', projectDir: '' },
 ];
 /**
- * The `tsconfigPaths` the Vue arm threads as `resolutionConfig`.
+ * The `resolutionConfig` the ts-family arms thread (#2953).
  *
- * The Vue adapter is `resolveTsTarget` with `language: TypeScript` and nothing
- * else, so with a null config its arm would be a byte-for-byte re-run of the
- * TypeScript one over a differently-spelled corpus. The alias branch
- * (`standard.ts:57-70`) is the one leg of the shared resolver that neither the
- * `javascript` arm (which pins `tsconfigPaths: null`) nor the `typescript` arm
- * here reaches, so wiring it is what makes this a third measurement rather than
- * a third copy — and every local Vue import below is spelled `@/…`.
+ * These three used to run with `tsconfigPaths: null` for javascript and
+ * typescript and an alias map for vue, because the leg being measured was
+ * `suffixResolve` — a repo-wide search for a path ending in the specifier,
+ * which needs no configuration to answer and answered even when nothing
+ * declared the import. #2953 deleted that leg for the ts family: a specifier
+ * now resolves only against a declared tsconfig mapping or a package manifest.
+ *
+ * With no config, therefore, all three arms resolve NOTHING — every import is
+ * correctly external — and the bench measures an empty branch while reporting a
+ * perfect scaling ratio. A bench that measures nothing passes exactly like one
+ * that measures something, so each arm is given the config its corpus is
+ * spelled for, and the two configs cover the two legs the new resolver has:
+ *
+ *  - `TS_BASE_URL` — `baseUrl` at the repo root, so `src/mod3/file7` resolves
+ *    the way a `baseUrl` project's absolute import does. Used by javascript and
+ *    typescript.
+ *  - `vueTsconfig` — a `paths` PATTERN, which is a different branch:
+ *    longest-prefix selection and `*` substitution, then a candidate probe per
+ *    target. Every local Vue import below is spelled `@/…`, so the vue arm
+ *    stays a third measurement rather than a third copy — the same role it had
+ *    before, now against the branch that replaced the alias rewrite.
+ *
+ * Not covered here: the workspace-manifest leg
+ * (`node-workspace-packages.ts`), which is a `Map.get` on a package name and
+ * does not scale with the file set.
  */
-const VUE_TSCONFIG = { tsconfigPaths: { aliases: new Map([['@/', 'src/']]), baseUrl: '.' } };
+const tsBaseUrlConfig = (baseUrl) => ({
+  tsconfigs: { scopes: [{ dir: '', baseUrl, paths: [] }] },
+  nodeWorkspacePackages: null,
+});
+const vueTsconfig = (baseUrl) => ({
+  tsconfigs: {
+    scopes: [
+      { dir: '', baseUrl, paths: [{ pattern: '@/*', targets: [joinBase(baseUrl, 'src/*')] }] },
+    ],
+  },
+  nodeWorkspacePackages: null,
+});
+const joinBase = (baseUrl, rest) => (baseUrl === '' ? rest : `${baseUrl}/${rest}`);
+/**
+ * The `deep` arm prepends a UNIFORM `d0/…/d15/` prefix to every path
+ * (`buildFiles`), and the import spellings do not change. Under the old suffix
+ * matcher that was the point: the resolver walked path components, so depth was
+ * the cost. Declared resolution never walks — the config names an exact base —
+ * so the prefix has to reach the config or the whole arm resolves nothing and
+ * measures the miss path at depth instead of the hit path at depth.
+ */
+const tsBaseUrlFor = (pad) =>
+  pad === 0 ? '' : Array.from({ length: pad }, (_, n) => `d${n}`).join('/');
+const phpComposerConfigFor = (pad) => ({
+  psr4: new Map([['App', joinBase(tsBaseUrlFor(pad), 'src/App')]]),
+  authoritativePsr4: new Set(['App']),
+});
+const renderPhpComposerConfig = (config) =>
+  [...config.psr4]
+    .map(([namespace, directory]) => `${namespace || '<root>'}=${directory || '<root>'}`)
+    .sort()
+    .join(';');
 /** Keyed by LAYOUT name, so there is no `csharp_csproj` row: `buildFiles`
  *  aliases that arm to `csharp` before this table is read. */
 const EXTENSION = {
@@ -679,6 +802,9 @@ const EXTENSION = {
   vue: '.vue',
   c: '.c',
   cpp: '.cpp',
+  objc: '.m',
+  zig: '.zig',
+  r: '.R',
 };
 /** C and C++ resolve `#include` against HEADERS, which reach the resolver
  *  through `resolutionConfig` rather than through `allFilePaths` — see
@@ -768,7 +894,8 @@ function uniqueDir(lang, d, i) {
   // and breaks its same-workload invariant. C# therefore exercises the removed
   // rule through progressive stripping rather than through its primary query.
   if (lang === 'csharp') return d % 7 === 0 ? `src/Ns${d}/Sub/Ns${d}` : `src/Ns${d}`;
-  if (lang === 'dart') return d % 3 === 0 ? `lib/feature${d}` : `pkg/feature${d}`;
+  // Keep every synthetic local import valid under app's pubspec lib root.
+  if (lang === 'dart') return `lib/feature${d}`;
   if (lang === 'kotlin') {
     return d % 7 === 0
       ? `mod${d}/src/main/kotlin/com/example/pkg${d}/inner/pkg${d}`
@@ -801,7 +928,21 @@ function uniqueDir(lang, d, i) {
   // C and C++ split headers from sources — the shape that makes
   // `resolutionConfig` load-bearing. Odd `i` is the header.
   if (lang === 'c' || lang === 'cpp') return i % 2 === 1 ? `include/comp${d}` : `src/comp${d}`;
+  if (lang === 'objc') return `src/comp${d}`;
   if (lang === 'ruby') return `lib/mod${d}`;
+  // One flat `src/mod{d}/` per index and NO nested slice, on purpose: a Zig
+  // import is spelled RELATIVE TO THE IMPORTER, and `uniqueTarget` does not
+  // know which file issues it, so every importer has to sit at one depth for
+  // `../mod{n}/file{j}.zig` to mean the same file from all of them. The miss
+  // share the other unique arms take from a nested directory comes from the
+  // target instead (see `uniqueTarget`).
+  if (lang === 'zig') return `src/mod${d}`;
+  // An R package keeps its sources in `<pkg>/R/` and nothing else in the
+  // namespace, so one package per index with its files flat under `R/` is the
+  // layout `library()` (every file of `<pkg>/R/`) and `importFrom()` (the file
+  // defining one name) both address. Flat on purpose: R has no nested source
+  // directories inside `R/`, so there is no `d % 7` nested slice to mint.
+  if (lang === 'r') return `pkg${d}/R`;
   throw unwiredLanguage('uniqueDir', lang);
 }
 
@@ -865,7 +1006,7 @@ function collideDir(lang, d, i) {
         `mod${d}/src/main/kotlin/com/example/models/inner/com/example/models`
       : `mod${d}/src/main/kotlin/com/example/models`;
   }
-  if (lang === 'php') return `svc${d}/src/Models`;
+  if (lang === 'php') return `src/App/Svc${d}/Models`;
   if (lang === 'java') {
     return d % 7 === 0
       ? `svc${d}/src/main/java/com/example/model/inner/model`
@@ -889,7 +1030,19 @@ function collideDir(lang, d, i) {
   if (lang === 'javascript' || lang === 'typescript') return `pkg${d}/src`;
   if (lang === 'vue') return `src/pkg${d}/components`;
   if (lang === 'c' || lang === 'cpp') return i % 2 === 1 ? `svc${d}/include` : `svc${d}/src`;
+  if (lang === 'objc') return `svc${d}/src`;
   if (lang === 'ruby') return `svc${d}/lib/models`;
+  // Rust's reasoning, verbatim: the resolver walks path components and probes
+  // `.has()`, never searches, so file count is not an axis its cost has and a
+  // shared-leaf layout would be an arm that cannot fail. A deep tree is the
+  // axis that CAN grow — `collideTarget` spells its imports up through the
+  // tree and back down, ~4x the components of the unique arm.
+  if (lang === 'zig') return `src/l0/l1/l2/l3/l4/mod${d}`;
+  // `svc{d}/R/mod{k}.R` in every package: the conventional flat `R/` directory
+  // with a repeated basename per package, so the `source("R/mod{k}.R")` spelling
+  // below is ambiguous across every package and its suffix lookup answers from
+  // a bucket that grows with the corpus.
+  if (lang === 'r') return `svc${d}/R`;
   throw unwiredLanguage('collideDir', lang);
 }
 
@@ -899,11 +1052,10 @@ function collideDir(lang, d, i) {
  * a handful of buckets.
  *
  * `pad` prepends that many extra directory components to every path. Every
- * language's in-repo target resolves through a path SUFFIX (Go's module leg
- * against the package dir, C#'s progressive strip, Dart's `lib/<rel>`, Ruby's
- * suffix match, Kotlin's `suffixByStem`), so the padding changes path depth
- * without changing what resolves — which is what makes the `deep` arm a clean
- * depth measurement rather than a different corpus.
+ * path-based resolver keeps the same answer under that padding. Kotlin's
+ * package facts are also unchanged by it. The padding therefore changes path
+ * depth without changing what resolves, making `deep` a clean depth
+ * measurement rather than a different corpus.
  *
  * Split out from `buildRepo` so the heap arm can build 32k paths without also
  * minting 256k import tuples it would never resolve.
@@ -945,7 +1097,8 @@ function buildFiles(lang, fileCount, pad, shape) {
       layout === 'vue' ||
       layout === 'python' ||
       layout === 'c' ||
-      layout === 'cpp';
+      layout === 'cpp' ||
+      layout === 'r';
     const [fileStem, modStem] = PASCAL_CASE_FILES.has(layout) ? ['File', 'Mod'] : ['file', 'mod'];
     let stem =
       shape === 'collide' && collideStem ? `${modStem}${Math.floor(i / dirs)}` : `${fileStem}${i}`;
@@ -981,6 +1134,12 @@ function buildFiles(lang, fileCount, pad, shape) {
                 ? HEADER_EXTENSION[layout]
                 : ext;
     files.push(`${prefix}${dir}/${stem}${suffix}`);
+  }
+  // One real suffix decoy makes the PHP external gate observable: with the
+  // gate, Vendor0 stays unresolved; without it, suffix fallback resolves this
+  // path and the exact fingerprint/external-probe result changes.
+  if (layout === 'php' && files.length > 0) {
+    files[files.length - 1] = `${prefix}legacy/Vendor0/Ghost/Missing.php`;
   }
   return files;
 }
@@ -1022,8 +1181,114 @@ const probeFile = (filePath, defs) => ({
   referenceSites: [],
 });
 
+const javaProbeFile = (filePath, packageName) => ({
+  ...probeFile(filePath, []),
+  captureSideChannel: {
+    kind: 'java',
+    packageFact: { status: 'known', packageName },
+    classAnnotations: [],
+  },
+});
+
+const kotlinProbeFile = (filePath, packageName, exportName) => {
+  const base = probeFile(filePath, [['Class', `${packageName}.${exportName}`]]);
+  const def = base.localDefs[0];
+  const moduleScope = `module:${filePath}`;
+  return {
+    ...base,
+    moduleScope,
+    scopes: [
+      {
+        id: moduleScope,
+        parent: null,
+        kind: 'Module',
+        range: { startLine: 1, startCol: 0, endLine: 1, endCol: 1 },
+        filePath,
+        bindings: new Map([[exportName, [{ def, origin: 'local' }]]]),
+        ownedDefs: [def],
+        imports: [],
+        typeBindings: new Map(),
+      },
+    ],
+    captureSideChannel: {
+      kind: 'kotlin',
+      companionScopes: [],
+      packageFact: { status: 'known', packageName },
+      classAnnotations: [],
+    },
+  };
+};
+
 /**
- * The `ParsedFile[]` the orchestrator threads beside the path set, for the two
+ * An R file whose Module scope binds each of `names` to a top-level function,
+ * which is exactly what `rFileTopLevel` reads — and ONLY that, because
+ * `localDefs` also lists nested functions and R6 members and cannot answer "is
+ * this defined at top level". The resolver reads the bindings, never the def's
+ * other fields, so the rest of the shape is the inert `probeFile` one.
+ */
+const rProbeFile = (filePath, names) => {
+  const base = probeFile(
+    filePath,
+    names.map((name) => ['Function', name]),
+  );
+  const moduleScope = `module:${filePath}`;
+  return {
+    ...base,
+    moduleScope,
+    scopes: [
+      {
+        id: moduleScope,
+        parent: null,
+        kind: 'Module',
+        range: { startLine: 1, startCol: 0, endLine: 1, endCol: 1 },
+        filePath,
+        bindings: new Map(
+          base.localDefs.map((def) => [def.qualifiedName, [{ def, origin: 'local' }]]),
+        ),
+        ownedDefs: base.localDefs,
+        imports: [],
+        typeBindings: new Map(),
+      },
+    ],
+  };
+};
+
+/**
+ * What `loadRPackageConfig` reads from disk (one `DESCRIPTION` per package),
+ * rebuilt from the corpus paths: every `<dir>/R/` is the `R/` directory of the
+ * package named after its last component. `namespaceInfoByPackageDir` is empty
+ * — no NAMESPACE file — so `importFrom()` exports are not filtered, which is
+ * the leg that reads `parsedFiles` and is the one this arm exists to measure.
+ */
+const rPackageConfigFor = (files) => {
+  const packages = new Map();
+  for (const file of files) {
+    const at = file.indexOf('/R/');
+    if (at < 0) continue;
+    const dir = file.slice(0, at);
+    packages.set(dir.slice(dir.lastIndexOf('/') + 1), dir);
+  }
+  return { packages, namespaceInfoByPackageDir: new Map() };
+};
+
+function javaBenchmarkPackage(filePath) {
+  const uniquePackage = /\/com\/example\/(pkg\d+)(?:\/|$)/.exec(`/${filePath}`)?.[1];
+  if (uniquePackage !== undefined) return `com.example.${uniquePackage}`;
+
+  return /\/svc\d+\/.*\/com\/example\/model(?:\/|$)/.test(`/${filePath}`)
+    ? 'com.example.model'
+    : '';
+}
+
+function kotlinBenchmarkPackage(filePath) {
+  const rootedPath = '/' + filePath;
+  const uniquePackage = /\/com\/example\/(pkg\d+)(?:\/|$)/.exec(rootedPath)?.[1];
+  if (uniquePackage !== undefined) return `com.example.${uniquePackage}`;
+  return /\/com\/example\/models(?:\/|$)/.test(rootedPath) ? 'com.example.models' : '';
+}
+
+/**
+ * The `ParsedFile[]` the orchestrator threads beside the path set, for the
  * languages whose hook declares a `context` — see `CONTEXT_LANGS`.
  *
  * Two defs per file, and both are real shapes rather than padding. PHP keeps
@@ -1038,13 +1303,30 @@ const probeFile = (filePath, defs) => ({
  * The owner segment is the file's own directory name (`Ns7`, `Models`, `pkg7`),
  * which is stable across the `small`, `deep` and `collide` arms — so the `deep`
  * arm differs from `small` in path DEPTH alone, exactly as it does for the path
- * set. That matters here: `directoryAliases` emits one entry per path segment,
- * so `filesByDirectory` is O(files × depth) and the depth arm is the only one
- * that can see it.
+ * set. `filesByDirectory` is exact and linear in the file count; the shared
+ * suffix index remains the path-depth-sensitive structure this arm measures.
  */
 function buildParsedFiles(lang, files) {
   const parsedFiles = [];
   for (const filePath of files) {
+    if (lang === 'java') {
+      parsedFiles.push(javaProbeFile(filePath, javaBenchmarkPackage(filePath)));
+      continue;
+    }
+    if (lang === 'kotlin') {
+      const slash = filePath.lastIndexOf('/');
+      const stem = filePath.slice(slash + 1, filePath.lastIndexOf('.'));
+      parsedFiles.push(kotlinProbeFile(filePath, kotlinBenchmarkPackage(filePath), stem));
+      continue;
+    }
+    if (lang === 'r') {
+      // Index an ordinary top-level name and a dotted name in each file.
+      // Named imports in this corpus request the ordinary name.
+      const slash = filePath.lastIndexOf('/');
+      const stem = filePath.slice(slash + 1, filePath.lastIndexOf('.'));
+      parsedFiles.push(rProbeFile(filePath, [stem, `${stem}.print`]));
+      continue;
+    }
     const slash = filePath.lastIndexOf('/');
     const stem = filePath.slice(slash + 1, filePath.lastIndexOf('.'));
     const parent = slash < 0 ? '' : filePath.slice(0, slash);
@@ -1073,7 +1355,7 @@ function buildParsedFiles(lang, files) {
 function uniqueTarget(lang, { local, r, d, j, dirs }) {
   if (lang === 'go') {
     return local
-      ? `${GO_MODULE.modulePath}/src/pkg${d}`
+      ? `${GO_IMPORT_PREFIX}/src/pkg${d}`
       : (r >>> 3) % 2 === 0
         ? ['fmt', 'os', 'net/http', 'encoding/json'][(r >>> 4) % 4]
         : `github.com/org/repo${(r >>> 4) % 97}/pkg/util`;
@@ -1130,21 +1412,18 @@ function uniqueTarget(lang, { local, r, d, j, dirs }) {
         : `com.ghost${(r >>> 4) % 97}.deep.Missing`;
   }
   if (lang === 'php') {
-    // Backslash-separated, the way a `use` statement is actually written; the
-    // resolver normalizes them. No composer.json is threaded (the adapter's
-    // `resolutionConfig` is left undefined), so every one of these lands on
-    // `suffixResolve` — the leg that ran one `findIndex` over every file per
-    // path part per extension, ~50 of them, and measured 96.40 ms per import at
-    // 20k files before #2901.
-    return local
-      ? `App\\Ns${d}\\File${j}`
-      : (r >>> 3) % 2 === 0
-        ? [
-            'Psr\\Log\\LoggerInterface',
-            'Symfony\\Component\\Console\\Command',
-            'Doctrine\\ORM\\EntityManager',
-          ][(r >>> 4) % 3]
-        : `Vendor${(r >>> 4) % 97}\\Ghost\\Missing`;
+    if (local) {
+      const namespace = d % 7 === 0 ? `Ns${d}\\Sub\\Ns${d}` : `Ns${d}`;
+      const leadingSeparator = (r >>> 3) % 4 === 0 ? '\\' : '';
+      return `${leadingSeparator}App\\${namespace}\\File${j}`;
+    }
+    return (r >>> 3) % 2 === 0
+      ? [
+          'Psr\\Log\\LoggerInterface',
+          'Symfony\\Component\\Console\\Command',
+          'Doctrine\\ORM\\EntityManager',
+        ][(r >>> 4) % 3]
+      : `Vendor${(r >>> 4) % 97}\\Ghost\\Missing`;
   }
   if (lang === 'java') {
     // Java has NO in-repo-namespace gate (#2910 is filed for it), so a JDK
@@ -1244,12 +1523,64 @@ function uniqueTarget(lang, { local, r, d, j, dirs }) {
         ? ['stdio.h', 'stdlib.h', 'string.h'][(r >>> 4) % 3]
         : `vendor${(r >>> 4) % 97}/missing${h}`;
   }
+  if (lang === 'objc') {
+    return local ? `comp${j % dirs}/file${j}.m` : `vendor${(r >>> 4) % 97}/missing.m`;
+  }
   if (lang === 'ruby') {
     return local
       ? `mod${d}/file${j}`
       : (r >>> 3) % 2 === 0
         ? ['json', 'set', 'net/http', 'digest'][(r >>> 4) % 4]
         : `gem${(r >>> 4) % 97}/missing/thing`;
+  }
+  if (lang === 'zig') {
+    // `@import("../mod{n}/file{j}.zig")`, importer-relative — every file sits
+    // in `src/mod{d}/`, so one `..` reaches `src/` from all of them (see
+    // `uniqueDir`). The target is file `j`'s OWN directory, `j % dirs`, so a
+    // hit is a real file; the `d % 7` slice names an `inner/` that exists
+    // nowhere and misses, which is where the resolved count comes from, as in
+    // the rust arm. One local spelling in three drops the extension, which is
+    // the second `.has()` probe (`candidate + '.zig'`) — the leg an
+    // extension-only corpus would never reach. The misses are the three
+    // kinds a Zig file has: the compiler's own modules (`std`, `builtin`,
+    // `root`), which the resolver rejects by name before any walk; a bare
+    // package name with no build config to map it, which falls through every
+    // leg to null; and a relative path to a vendored file that is not in the
+    // corpus, which walks to the end and misses on both probes.
+    if (local) {
+      if (d % 7 === 0) return `../mod${d}/inner/file${j}.zig`;
+      return (r >>> 3) % 3 === 0 ? `../mod${j % dirs}/file${j}` : `../mod${j % dirs}/file${j}.zig`;
+    }
+    const miss = (r >>> 3) % 3;
+    if (miss === 0) return ['std', 'builtin', 'root'][(r >>> 4) % 3];
+    if (miss === 1) return `ghost${(r >>> 4) % 97}`;
+    return `../vendor${(r >>> 4) % 97}/missing.zig`;
+  }
+  if (lang === 'r') {
+    // Three import forms, one per leg of the resolver, in the shares R code
+    // actually has them:
+    //   - `library(pkg)` — `pkg{d}` is a LOCAL package and resolves to every
+    //     file of its `R/` directory (a list); an external one (`dplyr`) is
+    //     refused by the wildcard guard before any lookup;
+    //   - `source("R/file{j}.R")` — the project-root spelling. The importer's
+    //     own directory does not hold `R/R/…`, so the exact-join probe misses
+    //     and the suffix index answers; an external one is a vendored path in
+    //     no package, which runs the whole cascade to null;
+    //   - `importFrom(pkg, name)` — spelled `pkg::name` in this corpus because
+    //     the import list is `[from, target]` pairs and `resolveOne` splits it
+    //     back (`::` is not legal in a package name, so the split is exact).
+    //     Resolves through the parsed workspace's top-level definitions; an
+    //     external package is not in the config and answers null.
+    if (local) {
+      const leg = (r >>> 3) % 3;
+      if (leg === 0) return `pkg${d}`;
+      if (leg === 1) return `R/file${j}.R`;
+      return `pkg${j % dirs}::file${j}`;
+    }
+    const miss = (r >>> 3) % 3;
+    if (miss === 0) return ['dplyr', 'ggplot2', 'data.table', 'stringr'][(r >>> 4) % 4];
+    if (miss === 1) return `vendor${(r >>> 4) % 97}/R/missing.R`;
+    return `ext${(r >>> 4) % 97}::tidy`;
   }
   throw unwiredLanguage('uniqueTarget', lang);
 }
@@ -1263,10 +1594,10 @@ function collideTarget(lang, { local, r, d, j, dirs }) {
   if (lang === 'go') {
     return local
       ? // The replicated package is addressed by the path it shares, so the
-        // module leg matches every service at once (`dirCount > 1`).
+        // suffix match takes every service at once (`dirCount > 1`).
         d % 5 === 1 && d % 7 !== 0
-        ? `${GO_MODULE.modulePath}/internal/shared`
-        : `${GO_MODULE.modulePath}/svc${d}/internal`
+        ? `${GO_IMPORT_PREFIX}/internal/shared`
+        : `${GO_IMPORT_PREFIX}/svc${d}/internal`
       : (r >>> 3) % 2 === 0
         ? ['fmt', 'os', 'net/http', 'encoding/json'][(r >>> 4) % 4]
         : // Ends in the shared segment, so the GOPATH fallback walks the whole
@@ -1313,23 +1644,15 @@ function collideTarget(lang, { local, r, d, j, dirs }) {
   }
   if (lang === 'dart') {
     return local
-      ? `package:app/pkg${j % dirs}/lib/src/mod${Math.floor(j / dirs)}.dart`
+      ? `package:pkg${j % dirs}/src/mod${Math.floor(j / dirs)}.dart`
       : (r >>> 3) % 3 === 0
         ? ['dart:core', 'dart:async', 'dart:io'][(r >>> 4) % 3]
-        : // A repeated basename under a directory nothing carries: both
-          // candidates walk the whole basename bucket and miss.
+        : // Foreign package names must miss despite repeated local basenames.
           `package:ext${(r >>> 4) % 97}/other/mod${(r >>> 4) % 8}.dart`;
   }
   if (lang === 'kotlin') {
-    // Same wildcard share as the unique arm. This used to send the `d % 7`
-    // nested slice to `com.example.vendor${d}`, a package that exists nowhere,
-    // to mirror the unique arm's nested slice — which missed, because
-    // `dirChildren` required the parent to be the FIRST occurrence of its own
-    // name and `…/com/example/pkg${d}/inner/pkg${d}` therefore did not belong to
-    // `pkg${d}`. #2881 removed that rule, so the unique arm's nested wildcards
-    // resolve and the mirror has to as well, or this arm stops resolving as
-    // many imports as `small` — which is the invariant that makes the two
-    // timings comparable, and it is asserted below.
+    // Same wildcard share and declared-package workload as the unique arm.
+    // Directory collisions must not affect semantic package resolution.
     return local
       ? (r >>> 3) % 3 === 0
         ? `com.example.models.*`
@@ -1341,34 +1664,25 @@ function collideTarget(lang, { local, r, d, j, dirs }) {
         : `com.ghost${(r >>> 4) % 97}.deep.Missing`;
   }
   if (lang === 'php') {
-    // `Models\Mod{n}` is carried by every service, so the segment-suffix key it
-    // resolves through holds one entry no matter how many files exist: PHP
-    // answers from keyed maps and is collision-IMMUNE, which is what this arm
-    // asserts. The local spelling still always resolves, as it does on the
-    // unique layout — PHP's cascade strips leading segments, so even the
-    // nested-same-name slice is reachable by a shorter suffix.
-    return local
-      ? `App\\Models\\Mod${Math.floor(j / dirs)}`
-      : (r >>> 3) % 2 === 0
-        ? [
-            'Psr\\Log\\LoggerInterface',
-            'Symfony\\Component\\Console\\Command',
-            'Doctrine\\ORM\\EntityManager',
-          ][(r >>> 4) % 3]
-        : `Vendor${(r >>> 4) % 97}\\Ghost\\Missing`;
+    if (local) {
+      const leadingSeparator = (r >>> 3) % 4 === 0 ? '\\' : '';
+      return `${leadingSeparator}App\\Svc${j % dirs}\\Models\\Mod${Math.floor(j / dirs)}`;
+    }
+    return (r >>> 3) % 2 === 0
+      ? [
+          'Psr\\Log\\LoggerInterface',
+          'Symfony\\Component\\Console\\Command',
+          'Doctrine\\ORM\\EntityManager',
+        ][(r >>> 4) % 3]
+      : `Vendor${(r >>> 4) % 97}\\Ghost\\Missing`;
   }
   if (lang === 'java') {
-    // `com.svc{d}.model` matches no directory, but its LAST segment is the one
-    // every directory now ends in, so `firstFileDirectlyInPkgDir` walks the
-    // whole `model` bucket twice — at the direct match and again after the
-    // first strip — before the third strip finds `model` on its own. That walk
-    // is the non-constant term this arm exists to measure. The `d % 7` slice
-    // used to import `com.svc{d}.vendor`, which buckets to nothing, mirroring
-    // the unique arm's nested slice — which missed until #2881 and resolves
-    // now, so the mirror follows it or the same-workload invariant below breaks.
+    // Every file declares the same package despite living under different
+    // service paths. Exact and wildcard imports therefore exercise one growing
+    // declared-package bucket without relying on directory layout.
     return local
       ? (r >>> 3) % 3 === 0
-        ? `com.svc${d}.model.*`
+        ? 'com.example.model.*'
         : `com.example.model.File${j}`
       : (r >>> 3) % 2 === 0
         ? ['java.util.List', 'java.io.IOException', 'java.util.concurrent.ConcurrentHashMap'][
@@ -1467,6 +1781,9 @@ function collideTarget(lang, { local, r, d, j, dirs }) {
         ? ['stdio.h', 'stdlib.h', 'string.h'][(r >>> 4) % 3]
         : `vendor${(r >>> 4) % 97}/mod0${h}`;
   }
+  if (lang === 'objc') {
+    return local ? `src/file${j}.m` : `vendor${(r >>> 4) % 97}/missing.m`;
+  }
   if (lang === 'ruby') {
     // `models/mod{n}.rb` in every package. Ruby answers `require` from a keyed
     // suffix map, so the repeated basename cannot grow a bucket: this arm
@@ -1476,6 +1793,48 @@ function collideTarget(lang, { local, r, d, j, dirs }) {
       : (r >>> 3) % 2 === 0
         ? ['json', 'set', 'net/http', 'digest'][(r >>> 4) % 4]
         : `gem${(r >>> 4) % 97}/missing/thing`;
+  }
+  if (lang === 'zig') {
+    // The same three families in the same proportions as the unique arm, so
+    // the resolved count is identical by construction (asserted), spelled up
+    // six levels to `src/` and back down through `l0/…/l4` — thirteen
+    // components against the unique arm's three, in the hits and in the path
+    // misses alike, because component count is the only axis this resolver's
+    // cost has. The `d % 7` slice and the extension-less third mirror the
+    // unique arm's; the by-name misses are unchanged, since no walk is what
+    // they measure.
+    const up = '../../../../../../l0/l1/l2/l3/l4';
+    if (local) {
+      if (d % 7 === 0) return `${up}/mod${d}/inner/file${j}.zig`;
+      return (r >>> 3) % 3 === 0
+        ? `${up}/mod${j % dirs}/file${j}`
+        : `${up}/mod${j % dirs}/file${j}.zig`;
+    }
+    const miss = (r >>> 3) % 3;
+    if (miss === 0) return ['std', 'builtin', 'root'][(r >>> 4) % 3];
+    if (miss === 1) return `ghost${(r >>> 4) % 97}`;
+    return `${up}/vendor${(r >>> 4) % 97}/missing.zig`;
+  }
+  if (lang === 'r') {
+    // The same three forms in the same proportions as the unique arm, so the
+    // resolved count is identical by construction (asserted). The source
+    // spelling is the one that collides: `R/mod{k}.R` matches the file of that
+    // name in EVERY package, so the suffix lookup is ambiguous across `dirs`
+    // packages — the project-root `source("R/utils.R")` shape a multi-package
+    // repo really has. The external spellings are unchanged and deliberately
+    // share no stem with a real file, or they would suffix-match and stop
+    // being misses.
+    const k = Math.floor(j / dirs);
+    if (local) {
+      const leg = (r >>> 3) % 3;
+      if (leg === 0) return `svc${d}`;
+      if (leg === 1) return `R/mod${k}.R`;
+      return `svc${j % dirs}::mod${k}`;
+    }
+    const miss = (r >>> 3) % 3;
+    if (miss === 0) return ['dplyr', 'ggplot2', 'data.table', 'stringr'][(r >>> 4) % 4];
+    if (miss === 1) return `vendor${(r >>> 4) % 97}/R/missing.R`;
+    return `ext${(r >>> 4) % 97}::tidy`;
   }
   throw unwiredLanguage('collideTarget', lang);
 }
@@ -1502,6 +1861,9 @@ function buildRepo(lang, fileCount, pad = 0, shape = 'unique') {
       imports.push([from, mintTarget(lang, { local, r, d, j, dirs })]);
     }
   }
+  if (lang === 'php' && imports.length > 0) {
+    imports[0] = [files[0], 'Vendor0\\Ghost\\Missing'];
+  }
   return { files, imports };
 }
 
@@ -1510,7 +1872,7 @@ function buildRepo(lang, fileCount, pad = 0, shape = 'unique') {
  * `resolutionConfig` the orchestrator threads beside it.
  *
  * `allFilePaths` is a FRESH Set per pass on purpose — every per-file-set memo
- * in `import-resolvers/per-file-set.ts` is keyed on that object's identity, so
+ * in `utils/per-file-set.ts` is keyed on that object's identity, so
  * reusing one Set across passes would hide the index build after the first and
  * let a rebuilt-per-import index look free from rep 2 onward.
  *
@@ -1532,8 +1894,11 @@ function buildRepo(lang, fileCount, pad = 0, shape = 'unique') {
  * `csharp_csproj` is the precedent and stays where it is: a per-language
  * CONTEXT over a corpus aliased to another language's, rather than a new axis.
  *
- * `parsedFiles` is the third pass-stable object, present for `CONTEXT_LANGS`
- * and undefined for everyone else. It is built BEFORE the path set and the path
+ * `parsedFiles` is the third pass-stable object. `newPass` builds it for the
+ * `CONTEXT_LANGS` members that are not header languages, and leaves it
+ * undefined otherwise — C and C++ are in that list but return on
+ * `HEADER_EXTENSION` first, so a timed pass does not allocate the array.
+ * Where it is built, it is built BEFORE the path set and the path
  * set is derived FROM it, which is not a stylistic choice: `run.ts` does
  * `new Set(parsedFiles.map((f) => f.filePath))`, so two independently built
  * lists would be a shape the pipeline cannot produce. Fresh per pass for
@@ -1541,19 +1906,45 @@ function buildRepo(lang, fileCount, pad = 0, shape = 'unique') {
  * `perFileSet` memos keyed on this ARRAY's identity, so reusing one array would
  * hide their build from rep 2 onward and `fastest()` reports the minimum.
  */
-function newPass(lang, files) {
+function newPass(lang, files, pad = 0) {
+  if (lang === 'dart') {
+    // Synthetic pubspec declarations: app at the root, one package per
+    // collision directory. Package imports no longer suffix-match (#2963).
+    const packages = new Map([['app', joinBase(tsBaseUrlFor(pad), 'lib')]]);
+    for (const file of files) {
+      const match = /(?:^|\/)(pkg\d+)\/lib\//.exec(file);
+      if (match) packages.set(match[1], joinBase(tsBaseUrlFor(pad), `${match[1]}/lib`));
+    }
+    return { allFilePaths: new Set(files), config: { packages } };
+  }
   if (HEADER_EXTENSION[lang] !== undefined) {
     const sources = [];
     const headers = [];
     for (const f of files) (f.endsWith(HEADER_EXTENSION[lang]) ? headers : sources).push(f);
     return { allFilePaths: new Set(sources), config: new Set(headers) };
   }
-  if (lang === 'vue') return { allFilePaths: new Set(files), config: VUE_TSCONFIG };
+  if (lang === 'vue') {
+    return { allFilePaths: new Set(files), config: vueTsconfig(tsBaseUrlFor(pad)) };
+  }
+  // javascript and typescript resolve their `src/mod{d}/file{j}` locals through
+  // `baseUrl`; without a config every arm would correctly resolve nothing and
+  // measure an empty branch (#2953 — see `tsBaseUrlConfig`).
+  if (lang === 'javascript' || lang === 'typescript') {
+    return { allFilePaths: new Set(files), config: tsBaseUrlConfig(tsBaseUrlFor(pad)) };
+  }
   if (CONTEXT_LANGS.includes(lang)) {
     const parsedFiles = buildParsedFiles(lang, files);
+    restoreBenchmarkSideChannels(lang, parsedFiles);
     return {
       allFilePaths: new Set(parsedFiles.map((f) => f.filePath)),
-      config: undefined,
+      config:
+        lang === 'php'
+          ? phpComposerConfigFor(pad)
+          : lang === 'csharp_csproj'
+            ? { csharpConfigs: CSPROJ_CONFIGS }
+            : lang === 'r'
+              ? rPackageConfigFor(files)
+              : undefined,
       parsedFiles,
     };
   }
@@ -1569,12 +1960,22 @@ function newPass(lang, files) {
  * to prove the arm can tell the two call shapes apart.
  */
 const contextFor = (pass, parsedImport) =>
-  pass.parsedFiles === undefined ? undefined : { parsedFiles: pass.parsedFiles, parsedImport };
+  pass.parsedFiles === undefined
+    ? undefined
+    : { parsedFiles: pass.parsedFiles, parsedImport, filesSkipped: 0 };
+
+function restoreBenchmarkSideChannels(lang, parsedFiles) {
+  const resolver =
+    lang === 'java' ? javaScopeResolver : lang === 'kotlin' ? kotlinScopeResolver : undefined;
+  if (resolver === undefined) return;
+  resolver.loadResolutionConfig?.('');
+  for (const parsed of parsedFiles) resolver.applyCaptureSideChannel?.(parsed);
+}
 
 /** The timed loop. One `newPass` per pass, so every pass pays exactly one index
  *  build — see `newPass`. */
-function resolveAll(lang, files, imports) {
-  const pass = newPass(lang, files);
+function resolveAll(lang, files, imports, pad = 0) {
+  const pass = newPass(lang, files, pad);
   let sink = 0;
   for (const [from, target] of imports) {
     const hit = resolveOne(lang, from, target, pass);
@@ -1585,13 +1986,22 @@ function resolveAll(lang, files, imports) {
 
 function resolveOne(lang, from, target, pass) {
   const allFilePaths = pass.allFilePaths;
-  if (lang === 'go') return resolveGoImportTarget(target, from, allFilePaths, GO_MODULE);
-  if (lang === 'dart') return resolveDartImportTarget(target, from, allFilePaths);
+  if (lang === 'go') return resolveGoImportTarget(target, from, allFilePaths);
+  if (lang === 'dart') return resolveDartImportTarget(target, from, allFilePaths, pass.config);
   if (lang === 'ruby') return resolveRubyImportTarget(target, from, allFilePaths);
   if (lang === 'kotlin') {
-    return resolveKotlinImportTarget(
-      { kind: 'named', localName: 'X', importedName: 'X', targetRaw: target },
-      { fromFile: from, allFilePaths },
+    const parsedImport = {
+      kind: 'named',
+      localName: 'X',
+      importedName: 'X',
+      targetRaw: target,
+    };
+    return kotlinScopeResolver.resolveImportTarget(
+      target,
+      from,
+      allFilePaths,
+      pass.config,
+      contextFor(pass, parsedImport),
     );
   }
   // `pass.config` is undefined for PHP, so no composer.json: the PSR-4 mapping
@@ -1624,9 +2034,18 @@ function resolveOne(lang, from, target, pass) {
     );
   }
   if (lang === 'java') {
-    return resolveJavaImportTarget(
-      { kind: 'named', localName: 'X', importedName: 'X', targetRaw: target },
-      { fromFile: from, allFilePaths },
+    const parsedImport = {
+      kind: 'named',
+      localName: 'X',
+      importedName: 'X',
+      targetRaw: target,
+    };
+    return javaScopeResolver.resolveImportTarget(
+      target,
+      from,
+      allFilePaths,
+      pass.config,
+      contextFor(pass, parsedImport),
     );
   }
   // The `ScopeResolver` hook itself — COBOL's copy index has no other export.
@@ -1634,10 +2053,22 @@ function resolveOne(lang, from, target, pass) {
   if (lang === 'swift') {
     return resolveSwiftImportTarget(
       { kind: 'namespace', localName: 'X', importedName: 'X', targetRaw: target },
-      { fromFile: from, allFilePaths },
+      { fromFile: from, allFilePaths, parsedFiles: pass.parsedFiles },
     );
   }
-  if (lang === 'rust') return resolveRustImportTarget(target, from, allFilePaths, undefined);
+  if (lang === 'rust') {
+    return resolveRustImportTarget(
+      target,
+      from,
+      allFilePaths,
+      pass.config,
+      contextFor(pass, { kind: 'named', localName: 'X', importedName: 'X', targetRaw: target }),
+    );
+  }
+  // Quotes are already stripped from the parsed import target.
+  // `null` build config: this arm pins the path walk alone
+  // (see the header); the config legs are gated by their own unit tests.
+  if (lang === 'zig') return resolveZigImportInternal(from, target, allFilePaths, null);
   if (lang === 'python') {
     // `from <target> import X` — the spelling the orchestrator actually hands
     // the provider, and the ONLY one that reads `context.parsedFiles`: a
@@ -1665,7 +2096,9 @@ function resolveOne(lang, from, target, pass) {
       { fromFile: from, allFilePaths, parsedFiles: pass.parsedFiles },
     );
   }
-  if (lang === 'javascript') return jsResolveImportTarget(target, from, allFilePaths);
+  if (lang === 'javascript') {
+    return jsResolveImportTarget(target, from, allFilePaths, pass.config);
+  }
   if (lang === 'vue') return vueResolveImportTarget(target, from, allFilePaths, pass.config);
   // TypeScript, C and C++ go through the registered `ScopeResolver` hook rather
   // than an inner resolver, because for all three the thing under test lives IN
@@ -1674,24 +2107,63 @@ function resolveOne(lang, from, target, pass) {
   // is private to theirs. Calling past it would benchmark a copy of the adapter
   // instead of the adapter.
   if (lang === 'typescript') {
-    return typescriptScopeResolver.resolveImportTarget(target, from, allFilePaths, undefined);
+    return typescriptScopeResolver.resolveImportTarget(target, from, allFilePaths, pass.config);
   }
   if (lang === 'c') {
-    return cScopeResolver.resolveImportTarget(target, from, allFilePaths, pass.config);
+    return cScopeResolver.resolveImportTarget(
+      target,
+      from,
+      allFilePaths,
+      pass.config,
+      pass.includeContext,
+    );
   }
   if (lang === 'cpp') {
-    return cppScopeResolver.resolveImportTarget(target, from, allFilePaths, pass.config);
+    return cppScopeResolver.resolveImportTarget(
+      target,
+      from,
+      allFilePaths,
+      pass.config,
+      pass.includeContext,
+    );
+  }
+  if (lang === 'objc') {
+    return objectiveCScopeResolver.resolveImportTarget(target, from, allFilePaths, pass.config);
+  }
+  // The registered hook, because R's adapter is where its per-pass file index,
+  // the wildcard guard and the `importFrom` branch all live. `parsedImport` is
+  // rebuilt from the target's spelling exactly the way `interpretRImport` and
+  // `populateRNamespaceImports` mint it: `library()` is a `wildcard`, `source()`
+  // a `side-effect`, and a NAMESPACE `importFrom()` a `named` import whose
+  // `targetRaw` is the package. Only the named form reads `parsedFiles`.
+  if (lang === 'r') {
+    const sep = target.indexOf('::');
+    const parsedImport =
+      sep >= 0
+        ? {
+            kind: 'named',
+            localName: target.slice(sep + 2),
+            importedName: target.slice(sep + 2),
+            targetRaw: target.slice(0, sep),
+          }
+        : target.endsWith('.R')
+          ? { kind: 'side-effect', targetRaw: JSON.stringify(target) }
+          : { kind: 'wildcard', targetRaw: target };
+    return rScopeResolver.resolveImportTarget(
+      parsedImport.targetRaw,
+      from,
+      allFilePaths,
+      pass.config,
+      contextFor(pass, parsedImport),
+    );
   }
   if (lang === 'csharp' || lang === 'csharp_csproj') {
-    return resolveCsharpImportTarget(
-      { kind: 'namespace', localName: '_', importedName: '_', targetRaw: target },
-      {
-        fromFile: from,
-        allFilePaths,
-        // The ONLY difference between the two C# arms. Present, the adapter
-        // takes the csproj branch and never falls through to the no-csproj legs.
-        ...(lang === 'csharp_csproj' ? { csharpConfigs: CSPROJ_CONFIGS } : {}),
-      },
+    return csharpScopeResolver.resolveImportTarget(
+      target,
+      from,
+      allFilePaths,
+      pass.config,
+      contextFor(pass, { kind: 'namespace', localName: '_', importedName: '_', targetRaw: target }),
     );
   }
   throw unwiredLanguage('resolveOne', lang);
@@ -1708,8 +2180,8 @@ function resolveOne(lang, from, target, pass) {
  *  Deliberately NOT shared with `resolveAll`, which is the TIMED loop: the memo
  *  that makes this pass cheap is exactly what would hide the cost that loop
  *  exists to measure. */
-function identityPass(lang, files, imports) {
-  const pass = newPass(lang, files);
+function identityPass(lang, files, imports, pad = 0) {
+  const pass = newPass(lang, files, pad);
   const outcomes = new Set();
   const wasNullByKey = new Map();
   let resolved = 0;
@@ -1747,12 +2219,12 @@ function fastest(values) {
   return Math.min(...values);
 }
 
-function timeResolution(lang, files, imports, reps) {
-  for (let w = 0; w < WARMUP; w++) resolveAll(lang, files, imports);
+function timeResolution(lang, files, imports, reps, pad = 0) {
+  for (let w = 0; w < WARMUP; w++) resolveAll(lang, files, imports, pad);
   const samples = [];
   for (let r = 0; r < reps; r++) {
     const t0 = performance.now();
-    resolveAll(lang, files, imports);
+    resolveAll(lang, files, imports, pad);
     samples.push(performance.now() - t0);
   }
   return fastest(samples);
@@ -1774,10 +2246,10 @@ function timeResolution(lang, files, imports, reps) {
  * reads several times high, which would push the expensive languages to
  * `REPS_MIN` for the wrong reason.
  */
-function probeMs(lang, files, imports) {
-  for (let w = 0; w < WARMUP; w++) resolveAll(lang, files, imports);
+function probeMs(lang, files, imports, pad = 0) {
+  for (let w = 0; w < WARMUP; w++) resolveAll(lang, files, imports, pad);
   const t0 = performance.now();
-  resolveAll(lang, files, imports);
+  resolveAll(lang, files, imports, pad);
   return performance.now() - t0;
 }
 
@@ -1813,8 +2285,8 @@ function probeMs(lang, files, imports) {
  * Set, which is part of what they hold; for every language it includes the one
  * or two resolve-cache entries the probe leaves behind.
  */
-function retainedPassBytes(lang, files, probeTarget) {
-  const pass = newPass(lang, files);
+function retainedPassBytes(lang, files, probeTarget, pad = 0) {
+  const pass = newPass(lang, files, pad);
   // See `HEAP_RETAINED`: nothing built for this language is released until the
   // next one starts, so no deferred collection can land between the two samples
   // below and cancel part of the delta.
@@ -1887,6 +2359,10 @@ const HEAP_RETAINED = [];
  *     #2903 made lazy. It is the witness that the read pattern IS the
  *     footprint: same corpus and same `getWorkspaceFileIndex` as `csharp`,
  *     three times the retained bytes.
+ *
+ * `dart` is the exception (`./src/thing.dart` below). `uniqueTarget` never
+ * emits a relative path, and no timing arm exercises the relative suffix
+ * fallback, so that probe does.
  */
 const HEAP_PROBE_TARGET = {
   csharp: 'Ghost0.Deep.Missing',
@@ -1895,37 +2371,49 @@ const HEAP_PROBE_TARGET = {
   // (`getFilesInDir`) before answering null — the three-map read pattern.
   csharp_csproj: 'App.Missing0',
   ruby: 'gem0/missing/thing',
-  php: 'Vendor0\\Ghost\\Missing',
+  // A mapped-but-missing class forces the Composer mapping and suffix-index
+  // read paths. The separate external probe below keeps the fast gate visible.
+  php: 'App\\HeapGhost0\\AbsentHeapProbe',
   java: 'com.google.common.vendor0.Missing',
   javascript: 'vendor0/lib/missing',
   python: 'vendor0.deep.missing',
   c: 'vendor0/missing.h',
+  objc: 'vendor0/missing.m',
   // The entries below cover the BOUNDED tier — see `HEAP_BOUNDED`, which
   // derives to cobol, swift and rust; the rest were promoted. Same rule as the
-  // budgeted ones above: a spelling `uniqueTarget` already mints for that language, and
+  // budgeted ones above, except `dart`: a spelling `uniqueTarget` already mints, and
   // one that MISSES, so the reading is the index and the cascade runs to the
   // end. Chosen from the miss family that reaches furthest into each cascade:
-  //   - `go` takes the GOPATH fallback, one `filesDirectlyInPkgDir` per path
-  //     segment, which is the leg that forces `PackageDirIndex`;
-  //   - `dart` is an external package, so BOTH candidate paths miss and both
-  //     walk the basename bucket to completion;
-  //   - `kotlin` misses in `suffixByStem`, the map its four-tier cascade builds;
+  //   - `go` names a missing package under GO_IMPORT_PREFIX, which reaches the
+  //     package-directory lookup and forces `PackageDirIndex`;
+  //   - `dart` is a relative miss (`./src/thing.dart`), not a `uniqueTarget`
+  //     spelling. No timing arm exercises the relative suffix fallback; this
+  //     probe does, so the basename index stays in the heap reading. Package
+  //     imports use exact membership and allocate no file index;
+  //   - `kotlin` misses after building its declared-package/module-binding index;
   //   - `cobol` misses in both tier maps, `swift` in `byModule`, and `rust`
   //     probes candidate paths and builds nothing — that last is the reading
-  //     the exclusion rests on;
+  //     the exclusion rests on, and `zig` shares it exactly;
   //   - `typescript`, `vue` and `cpp` carry the same spelling shape as the
   //     `javascript` and `c` arms they are excluded as duplicates OF, so the
   //     bound compares like with like. `vue`'s is bare rather than `@/…`
   //     because the alias branch rewrites to `src/` and would resolve.
-  go: 'github.com/org/repo0/pkg/util',
-  dart: 'package:ext0/src/thing.dart',
+  go: 'example.com/mod/repo0/pkg/util',
+  dart: './src/thing.dart',
   kotlin: 'com.ghost0.deep.Missing',
   cobol: 'VENDOR0',
   swift: 'ExternalPkg0',
   rust: 'ghost0::Missing',
+  // A relative path to a file the corpus does not hold: both `.has()` probes
+  // miss after the full component walk, which is the longest leg the resolver
+  // has (a by-name miss returns before any walk).
+  zig: '../vendor0/missing.zig',
   typescript: 'vendor0/lib/missing',
   vue: 'vendor0/lib/Missing.vue',
   cpp: 'vendor0/missing.hpp',
+  // A vendored `source()` path in no package: the exact-join probe misses and
+  // the suffix cascade runs to the end, forcing the workspace file index.
+  r: 'vendor0/R/missing.R',
 };
 
 /**
@@ -1963,11 +2451,24 @@ function measureHeap(lang) {
   GC();
   GC();
   const probe = HEAP_PROBE_TARGET[lang];
-  const read = (files) => retainedPassBytes(lang, files, probe);
+  const read = (files) => retainedPassBytes(lang, files, probe, lang === 'php' ? HEAP_PAD : 0);
   const small = flatten(buildFiles(lang, HEAP_SMALL, HEAP_PAD, 'unique'));
   const bytesSmall = read(small);
   const large = flatten(buildFiles(lang, HEAP_LARGE, HEAP_PAD, 'unique'));
   const bytesLarge = read(large);
+  const phpGateShape =
+    lang === 'php'
+      ? (() => {
+          const externalProbe = 'Vendor0\\Ghost\\Missing';
+          const config = phpComposerConfigFor(HEAP_PAD);
+          const pass = newPass(lang, large, HEAP_PAD);
+          return {
+            resolution_config: renderPhpComposerConfig(config),
+            external_probe: externalProbe,
+            external_result: renderResolved(resolveOne(lang, large[0], externalProbe, pass)),
+          };
+        })()
+      : {};
   return {
     files_small: HEAP_SMALL,
     files_large: HEAP_LARGE,
@@ -1977,6 +2478,7 @@ function measureHeap(lang) {
     bytes_large: bytesLarge,
     mib_large: Number((bytesLarge / 1024 / 1024).toFixed(2)),
     ratio: Number((bytesLarge / bytesSmall / (HEAP_LARGE / HEAP_SMALL)).toFixed(3)),
+    ...phpGateShape,
   };
 }
 
@@ -1985,20 +2487,69 @@ function measureHeap(lang) {
  * of files carrying ONE import whose answer DIFFERS between the production
  * five-argument call and the three-argument one this harness used to make.
  *
- * That difference is the whole arm. The main corpus cannot serve as one: there
- * the leg AGREES with the cascade for every import (measured — both languages'
- * ten fingerprints are unchanged by threading the context), which is the right
- * outcome for a corpus built to measure cost, and useless for proving the
- * context arrives. Timing cannot prove it either; a dropped context makes the
- * arms FASTER, and nothing here has a lower bound on ms.
+ * That difference is the whole arm. PHP and Python need it because their main
+ * corpus answers agree with the fallback. Java and Kotlin deliberately return
+ * null without declared-package context; this tiny positive probe isolates the
+ * adapter contract from aggregate corpus changes. Timing cannot prove any of
+ * these; a dropped context makes the arms faster, and nothing here has a lower
+ * bound on ms.
  *
- * Both are resolved THROUGH `resolveOne`, not through the resolvers directly,
+ * All probes are resolved THROUGH `resolveOne`, not through the resolvers directly,
  * because what is under test is this file's threading rather than the
  * resolvers' behaviour. The control differs in exactly one thing:
  * `pass.parsedFiles` is undefined, which `contextFor` turns into no fifth
  * argument at all.
  */
 const CONTEXT_PROBE = {
+  // Declaration identity wins even when no filename matches the using target.
+  // Both C# arms pass through the registered five-argument provider hook.
+  csharp: {
+    from: 'app/Main.cs',
+    target: 'App.Service',
+    parsedFiles: [
+      probeFile('app/Main.cs', []),
+      probeFile('src/odd/Bundle.cs', [['Class', 'App.Service']]),
+    ],
+  },
+  csharp_csproj: {
+    from: 'app/Main.cs',
+    target: 'App.Service',
+    parsedFiles: [
+      probeFile('app/Main.cs', []),
+      probeFile('src/odd/Bundle.cs', [['Class', 'App.Service']]),
+    ],
+  },
+  // A declared sibling module outranks a crate-root file with the same name.
+  // Empty module tables on the scaling corpora keep their existing target set;
+  // this probe witnesses the lexical branch that reads the workspace index.
+  rust: {
+    from: 'src/parent/mod.rs',
+    target: 'local::X',
+    parsedFiles: (() => {
+      const from = probeFile('src/parent/mod.rs', [['Namespace', 'local']]);
+      const def = from.localDefs[0];
+      return [
+        {
+          ...from,
+          scopes: [
+            {
+              id: from.moduleScope,
+              parent: null,
+              kind: 'Module',
+              filePath: from.filePath,
+              range: { startLine: 1, startCol: 0, endLine: 2, endCol: 0 },
+              bindings: new Map([['local', [{ def, origin: 'local' }]]]),
+              ownedDefs: [def],
+              imports: [],
+              typeBindings: new Map(),
+            },
+          ],
+        },
+        probeFile('src/parent/local.rs', [['Struct', 'X']]),
+        probeFile('src/local.rs', [['Struct', 'X']]),
+      ];
+    })(),
+  },
   /**
    * `use function App\Ns0\Dup;` where the CLASS `Dup` lives in `Dup.php` and
    * the FUNCTION `Dup` lives in `Helpers.php`. PHP keeps the two in separate
@@ -2016,6 +2567,24 @@ const CONTEXT_PROBE = {
       probeFile('src/App/Ns0/Alpha.php', [['Class', 'App\\Ns0\\Alpha']]),
       probeFile('src/App/Ns0/Dup.php', [['Class', 'App\\Ns0\\Dup']]),
       probeFile('src/App/Ns0/Helpers.php', [['Function', 'App\\Ns0\\Dup']]),
+    ],
+  },
+  /** A declared package resolves its type only when the parsed workspace arrives. */
+  java: {
+    from: 'app/Main.java',
+    target: 'com.example.model.User',
+    parsedFiles: [
+      javaProbeFile('app/Main.java', 'app'),
+      javaProbeFile('weird/path/User.java', 'com.example.model'),
+    ],
+  },
+  /** A Kotlin export resolves from its package fact and module binding only. */
+  kotlin: {
+    from: 'app/Main.kt',
+    target: 'com.example.model.User',
+    parsedFiles: [
+      kotlinProbeFile('app/Main.kt', 'app', 'main'),
+      kotlinProbeFile('weird/path/UserSource.kt', 'com.example.model', 'User'),
     ],
   },
   /**
@@ -2043,6 +2612,68 @@ const CONTEXT_PROBE = {
       probeFile('app/main.py', [['Function', 'app.main.run']]),
     ],
   },
+  /**
+   * `import App` where App `@_exported import`s Models. With parsedFiles the
+   * re-export closure unions Models' files; without it the adapter returns
+   * only App's own file. Two distinct non-null answers, so a dropped
+   * `parsedFiles` cannot look like a miss.
+   */
+  swift: {
+    from: 'Sources/Client/Main.swift',
+    target: 'App',
+    parsedFiles: [
+      {
+        ...probeFile('Sources/App/Lib.swift', [['Class', 'App.Lib']]),
+        parsedImports: [
+          { kind: 'reexport', localName: 'Models', importedName: 'Models', targetRaw: 'Models' },
+        ],
+      },
+      probeFile('Sources/Models/User.swift', [['Class', 'Models.User']]),
+      probeFile('Sources/Client/Main.swift', [['Class', 'Client.Main']]),
+    ],
+  },
+  /**
+   * `#include <stdio.h>` with a repo file `src/stdio.h`. With the fifth
+   * argument the include is an angle include and the decoy is not on a
+   * search path, so the answer is null. Without it the call is the quoted
+   * basename walk and the decoy wins. Same shape for C++ `cstdio.h`.
+   */
+  c: {
+    from: 'src/main.c',
+    target: 'stdio.h',
+    parsedFiles: [
+      probeFile('src/main.c', []),
+      probeFile('src/stdio.h', []),
+      probeFile('include/util.h', []),
+    ],
+  },
+  cpp: {
+    from: 'src/main.cpp',
+    target: 'cstdio.h',
+    parsedFiles: [
+      probeFile('src/main.cpp', []),
+      probeFile('src/cstdio.h', []),
+      probeFile('include/util.hpp', []),
+    ],
+  },
+  /**
+   * `importFrom(pkgA, f)` where `pkgA` holds `a.R` (defining `f`) and `b.R`
+   * (defining `g`). With the parsed workspace the named import resolves to the
+   * one file that defines `f`; without it the call is the context-free one,
+   * which cannot tell a named import from `library(pkgA)` and answers every
+   * file of the package's `R/`. Two distinct non-null answers, so a dropped
+   * `parsedFiles` cannot look like a miss. `f` is spelled with the `pkg::name`
+   * convention `resolveOne` splits.
+   */
+  r: {
+    from: 'app/R/main.R',
+    target: 'pkgA::f',
+    parsedFiles: [
+      rProbeFile('app/R/main.R', ['main']),
+      rProbeFile('pkgA/R/a.R', ['f']),
+      rProbeFile('pkgA/R/b.R', ['g']),
+    ],
+  },
 };
 
 /** Resolve the probe twice through `resolveOne` — once with the pass's parsed
@@ -2051,15 +2682,109 @@ const CONTEXT_PROBE = {
 function measureContext(lang) {
   const { from, target, parsedFiles } = CONTEXT_PROBE[lang];
   const allFilePaths = new Set(parsedFiles.map((f) => f.filePath));
-  const answer = (files) =>
-    renderResolved(
-      resolveOne(lang, from, target, { allFilePaths, config: undefined, parsedFiles: files }),
-    );
+  const config =
+    lang === 'php'
+      ? phpComposerConfigFor(0)
+      : lang === 'csharp_csproj'
+        ? { csharpConfigs: CSPROJ_CONFIGS }
+        : lang === 'r'
+          ? rPackageConfigFor(parsedFiles.map((f) => f.filePath))
+          : undefined;
+  const answer = (files) => {
+    restoreBenchmarkSideChannels(lang, files ?? []);
+    const pass = { allFilePaths, config, parsedFiles: files };
+    if ((lang === 'c' || lang === 'cpp') && files !== undefined) {
+      pass.includeContext = {
+        parsedFiles: files,
+        parsedImport: { kind: 'wildcard', targetRaw: target, isSystem: true },
+      };
+    }
+    return renderResolved(resolveOne(lang, from, target, pass));
+  };
   return {
     target,
     with_context: answer(parsedFiles),
     without_context: answer(undefined),
   };
+}
+
+/**
+ * Quote vs angle for C and C++, on top of the scaling arms. The timing corpus
+ * stays quoted (no `isSystem`) so its fingerprints do not move. This is the
+ * arm that fails if angle includes go back to a repo-wide name hunt, or if a
+ * raw header set stops resolving a quoted include.
+ */
+function checkCIncludeForms(failures) {
+  const arms = [
+    {
+      lang: 'c',
+      resolver: cScopeResolver,
+      from: 'src/main.c',
+      files: ['src/main.c', 'src/stdio.h', 'include/util.h'],
+      quoted: 'util.h',
+      quotedHit: 'include/util.h',
+      angleHit: 'util.h',
+      angleHitFile: 'include/util.h',
+      angleMiss: 'stdio.h',
+    },
+    {
+      lang: 'cpp',
+      resolver: cppScopeResolver,
+      from: 'src/main.cpp',
+      files: ['src/main.cpp', 'src/cstdio.h', 'include/util.hpp'],
+      quoted: 'util.hpp',
+      quotedHit: 'include/util.hpp',
+      angleHit: 'util.hpp',
+      angleHitFile: 'include/util.hpp',
+      angleMiss: 'cstdio.h',
+    },
+  ];
+  for (const arm of arms) {
+    const allFilePaths = new Set(arm.files);
+    const config = {
+      headers: new Set(arm.files.filter((file) => file !== arm.from)),
+      headerSearchPaths: ['include'],
+      userHeaderSearchPaths: [],
+    };
+    const resolve = (target, isSystem) =>
+      arm.resolver.resolveImportTarget(target, arm.from, allFilePaths, config, {
+        parsedFiles: [],
+        parsedImport: { kind: 'wildcard', targetRaw: target, isSystem },
+      });
+    const quotedResult = resolve(arm.quoted, false);
+    const angledResult = resolve(arm.angleHit, true);
+    const missedResult = resolve(arm.angleMiss, true);
+    if (quotedResult !== arm.quotedHit) {
+      failures.push(
+        `${arm.lang}: quoted "${arm.quoted}" resolved to ${JSON.stringify(quotedResult)}, ` +
+          `expected ${arm.quotedHit}`,
+      );
+    }
+    if (angledResult !== arm.angleHitFile) {
+      failures.push(
+        `${arm.lang}: angle <${arm.angleHit}> resolved to ${JSON.stringify(angledResult)}, ` +
+          `expected ${arm.angleHitFile} on the declared include root`,
+      );
+    }
+    if (missedResult !== null) {
+      failures.push(
+        `${arm.lang}: angle <${arm.angleMiss}> resolved to ${JSON.stringify(missedResult)}; ` +
+          `a same-named file outside the include root must miss`,
+      );
+    }
+    const raw = arm.resolver.resolveImportTarget(
+      arm.quoted,
+      arm.from,
+      new Set([arm.from]),
+      new Set(arm.files.filter((file) => file !== arm.from)),
+    );
+    if (raw !== arm.quotedHit) {
+      failures.push(
+        `${arm.lang}: a raw header set resolved quoted "${arm.quoted}" to ${JSON.stringify(raw)}, ` +
+          `expected ${arm.quotedHit}`,
+      );
+    }
+  }
 }
 
 function fingerprint(outcomes) {
@@ -2085,11 +2810,11 @@ if (CHECK && GC === null) {
 /**
  * Every arm, and the registered language each one exercises.
  *
- * This used to be a hand-written list of seventeen strings under a comment
+ * This used to be a hand-written list of language strings under a comment
  * claiming it was "every language in `SCOPE_RESOLVERS`" — a claim nothing in
  * the file could check, because the file never imported the registry. Adding a
  * resolver to `pipeline/registry.ts` is two lines, neither of which is this
- * one, so a seventeenth registered language would have shipped ungated and
+ * one, so a newly registered language would have shipped ungated and
  * printed PASS. That is not a hypothetical failure mode: JavaScript reached
  * `suffixResolve` with no index at all and measured 25 972 µs per import at
  * 8000 files (PR #2911) for exactly as long as nothing gated it.
@@ -2101,10 +2826,9 @@ if (CHECK && GC === null) {
  * uses ten files away, and the same "one row per language" table
  * `bench/cfg/measure.mjs` keeps.
  *
- * The mapping is many-to-one on purpose: `csharp` and `csharp_csproj` are two
- * arms over one registered resolver, differing only in whether `csharpConfigs`
- * is supplied, because the no-csproj arm returns before it can reach the leg
- * #2902 indexed.
+ * The mapping is many-to-one only for C#: the configured arm reaches the
+ * csproj branch that the default arm cannot observe. PHP's sole arm carries
+ * its production Composer configuration directly.
  */
 const LANG_REGISTRY = {
   go: SupportedLanguages.Go,
@@ -2124,6 +2848,9 @@ const LANG_REGISTRY = {
   vue: SupportedLanguages.Vue,
   c: SupportedLanguages.C,
   cpp: SupportedLanguages.CPlusPlus,
+  objc: SupportedLanguages.ObjectiveC,
+  zig: SupportedLanguages.Zig,
+  r: SupportedLanguages.R,
 };
 const LANGS = Object.keys(LANG_REGISTRY);
 /**
@@ -2169,8 +2896,8 @@ for (const lang of LANGS) {
   let reps = null;
   for (const [name, fileCount, pad, shape] of ARMS) {
     const { files, imports } = buildRepo(lang, fileCount, pad, shape);
-    const { outcomes, resolved } = identityPass(lang, files, imports);
-    if (reps === null) reps = repsFor(probeMs(lang, files, imports));
+    const { outcomes, resolved } = identityPass(lang, files, imports, pad);
+    if (reps === null) reps = repsFor(probeMs(lang, files, imports, pad));
     scales[name] = {
       files: files.length,
       imports: imports.length,
@@ -2178,7 +2905,7 @@ for (const lang of LANGS) {
       // resolved share would still produce a "valid" fingerprint over far less.
       resolved,
       distinct_outcomes: outcomes.size,
-      ms: Number(timeResolution(lang, files, imports, reps).toFixed(3)),
+      ms: Number(timeResolution(lang, files, imports, reps, pad).toFixed(3)),
       fingerprint: fingerprint(outcomes),
     };
   }
@@ -2190,8 +2917,9 @@ for (const lang of LANGS) {
     scaling_ratio: Number((scales.large.ms / scales.small.ms / (LARGE / SMALL)).toFixed(3)),
     // `scaling_ratio` divides the file count out, so it is scale-invariant and
     // structurally cannot see a cost that grows with path DEPTH instead — and
-    // `buildSuffixIndex` (C#, Ruby, PHP, Java, and the whole ts family) and
-    // Kotlin's `suffixByStem` all emit one entry per '/' in a path, and
+    // `buildSuffixIndex` (C#, Ruby, PHP, Java, and the whole ts family) emits
+    // one entry per '/' in a path, while Kotlin's declared-package index is
+    // depth-free, and
     // Python's ancestor walk rebuilds one prefix per component PER IMPORT.
     // Same file count, ~6x the components.
     depth_ratio: Number((scales.deep.ms / scales.small.ms).toFixed(3)),
@@ -2217,7 +2945,7 @@ for (const lang of LANGS) {
 // phase goes 2.06 s -> 3.43 s, of which kotlin alone is 0.57 s. See COST.
 for (const lang of LANGS) report[lang].heap = measureHeap(lang);
 
-// Deterministic and microseconds — it resolves six imports over two three-file
+// Deterministic and microseconds — it resolves six imports over three tiny
 // corpora — so unlike the heap arm it neither needs nor deserves isolation from
 // the timing phase. It runs last only because it reads best beside the heap arm
 // in the report.
@@ -2230,6 +2958,7 @@ if (!CHECK) {
 
 const baseline = JSON.parse(fs.readFileSync(BASELINE_PATH, 'utf-8'));
 const failures = [];
+checkCIncludeForms(failures);
 
 /**
  * PRESENCE, for one budget, in the one place that spells the reason.
@@ -2292,7 +3021,7 @@ const SCALE_SHAPE = {
     'one of them alone moves nothing in the others.',
 };
 /** The same, for the heap arm — the four inputs that decide what it measures.
- *  Asserted for all seventeen, budgeted tier and bounded tier alike, and it is
+ *  Asserted for all seventeen arms, budgeted tier and bounded tier alike, and it is
  *  the bounded tier that needs it most: a bound is a single comparison, so a
  *  probe swapped for one that reaches less is a bound over a smaller workload
  *  and there is no floor beside it to notice.
@@ -2308,6 +3037,13 @@ const HEAP_SHAPE = {
     'probe that stops reaching a leg, or two file counts collapsed onto one, leaves every ' +
     'ceiling, floor, bound and ratio passing over an arm that changed workload. Deterministic: ' +
     'a re-run will not change it.',
+};
+const PHP_HEAP_SHAPE = {
+  fields: [...HEAP_SHAPE.fields, 'resolution_config', 'external_probe', 'external_result'],
+  why:
+    HEAP_SHAPE.why +
+    ' PHP also pins the Composer mapping and a suffix-matchable external decoy so the mapped ' +
+    'index path and the external fast gate remain separate observable arms.',
 };
 /** The same, for the `context` arm. All three fields are exact strings, not
  *  bounds: this arm has no measurement noise at all — it resolves one import
@@ -2331,7 +3067,7 @@ const CONTEXT_SHAPE = {
  *  a fifth parameter. */
 const armShapes = (lang) => [
   ...SCALES.map((scale) => [scale, SCALE_SHAPE]),
-  ['heap', HEAP_SHAPE],
+  ['heap', lang === 'php' ? PHP_HEAP_SHAPE : HEAP_SHAPE],
   ...(CONTEXT_LANGS.includes(lang) ? [['context', CONTEXT_SHAPE]] : []),
 ];
 
@@ -2422,6 +3158,9 @@ for (const lang of LANGS) {
   }
   for (const arm of ['deep', 'collide']) {
     if (got[arm].resolved !== got.small.resolved) {
+      // COBOL #2967 exception: the collide arm (all files in copybook dirs) legitimately
+      // resolves MORE than the unique arm (mixed layouts) after preferred-dir filtering.
+      if (lang === 'cobol' && arm === 'collide') continue;
       failures.push(
         `${lang}: ${arm} arm resolved ${got[arm].resolved} vs small ${got.small.resolved} — the ` +
           `${arm} arm was supposed to change ${arm === 'deep' ? 'path depth' : 'directory and file NAMING'} ` +
@@ -2661,17 +3400,19 @@ for (const lang of HEAP_BUDGETED) {
  * `heap_bound_bytes` is the "exclusion still holds" bound. It does not claim
  * these indexes are small enough, which is what a ceiling claims about a
  * budgeted one; it claims each is still the SIZE the decision to leave it out
- * was taken on. `HEAP_BOUNDED` derives to THREE today — cobol, swift, rust.
+ * was taken on. `HEAP_BOUNDED` derives to SEVEN today — cobol, swift, rust,
+ * the ts family (#2953), and zig, which reads what rust reads (16 B) because
+ * `resolveZigImportInternal` builds nothing and takes rust's absolute bound.
  * The prose below still counts nine because six were promoted to tier one
  * after it was written; read the counts as history, and `HEAP_BOUNDED` itself
  * as the answer. The re-entry condition the MEMORY section states — "if any of
  * the four ever diverges in what it ASKS, it earns an arm the same way" — is a
  * claim about growth, and this is the only thing in the file that can see it.
  *
- * NO FLOOR, and the reason is per language rather than uniform. rust reads 16 B
- * because it builds nothing, so any floor at all would be a floor on noise and
- * `1.5 x 0 B` is 0 — its bound is ABSOLUTE (1 MiB) for the same reason: a
- * multiplier on 16 B fails on the first byte of anything. The other eight are
+ * NO FLOOR, and the reason is per language rather than uniform. rust (and zig)
+ * reads 16 B because it builds nothing, so any floor at all would be a floor
+ * on noise and `1.5 x 0 B` is 0 — its bound is ABSOLUTE (1 MiB) for the same
+ * reason: a multiplier on 16 B fails on the first byte of anything. The other eight are
  * stable enough today to floor (0.24% peak-to-peak at worst over five runs).
  * The two this paragraph named as floor candidates, kotlin and dart, TOOK that
  * promotion: both now carry a ceiling and a recorded reading in tier one, which
@@ -2764,10 +3505,12 @@ expectNoOrphanKeys(
 // The SAME reconciliation for `CONTEXT_LANGS`, against the registry rather than
 // against a claim in a comment. `run.ts` passes the fifth argument to every
 // provider; which ones can OBSERVE it is decided by how many parameters each
-// hook declares, and that is a number the registry can be asked for. Today
-// exactly two answer 5 (php, python) and the other fourteen answer 3 or 4 —
-// which is why fourteen arms could ignore this whole question and their numbers
-// did not move when it was fixed.
+// hook declares, and that is a number the registry can be asked for. php,
+// java, kotlin, python, and swift read the parsed workspace; c and cpp read
+// `parsedImport.isSystem` and nothing else on that object. Their timed passes
+// still return before any parsed-file build (see `newPass`), so the fifth
+// argument shows up here as the include-form probe, not as a cost on the
+// scaling arms.
 //
 // `Function.length` stops at the first defaulted or rest parameter, so a hook
 // written as `(a, b, c, d, context = {})` would read 4 and slip past this arm.

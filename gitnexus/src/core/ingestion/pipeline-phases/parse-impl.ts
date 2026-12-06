@@ -2,7 +2,7 @@
  * Parse implementation — chunked parse + resolve loop.
  *
  * This is the core parsing engine of the ingestion pipeline. It reads
- * source files in byte-budget chunks (~20MB each), parses via the worker
+ * source files in stable hash-bucket packs (~2MB each by default), parses via the worker
  * pool (the sole parse path — there is no sequential fallback), and emits
  * route CALLS edges. Import,
  * call, and inheritance resolution are owned by the scope-resolution
@@ -15,28 +15,36 @@
  * @module
  */
 
+import type { LanguageProvider } from '../language-provider.js';
+import type { FetchWrapperCall, FetchWrapperReexport } from '../route-extractors/fetch-wrapper.js';
+import { resolveFetchWrapperTargets } from '../route-extractors/fetch-wrapper-index.js';
 import {
   BindingAccumulator,
   enrichExportedTypeMap,
   type BindingEntry,
 } from '../binding-accumulator.js';
-import { mergeChunkResults, dispatchChunkParse } from '../parsing-processor.js';
+import { mergeChunkResults, dispatchChunkParseRound } from '../parsing-processor.js';
 import {
   fileContentHash,
-  computeChunkHash,
-  loadParseCacheChunk,
-  persistParseCacheChunk,
-  PARSE_CACHE_VERSION,
+  computeFileResultKey,
+  ensureFileParseCache,
+  loadParseCacheFiles,
+  persistParseCacheFiles,
+  markParseCacheChunkStale,
+  packParseCacheChunks,
 } from '../../../storage/parse-cache.js';
 import {
   clearParsedFileStore,
   persistParsedFileChunk,
-  getDurableParsedFileDir,
-  loadDurableParsedFileIndex,
-  prepareDurableParsedFileChunk,
-  restoreDurableParsedFileShard,
+  loadParsedFilesForPaths,
 } from '../../../storage/parsedfile-store.js';
-import type { ParseWorkerResult } from '../workers/parse-worker.js';
+import type { ParseWorkerInput, ParseWorkerResult } from '../workers/parse-worker.js';
+import {
+  decodeFileResultSection,
+  type EncodedFileResult,
+} from '../../../storage/file-result-codec.js';
+import { pinFileResults } from '../../../storage/file-result-store.js';
+import { resolveParseWorkerUrl } from '../workers/worker-entry.js';
 import { DEFAULT_PDG_MAX_FUNCTION_LINES } from '../cfg/collect.js';
 import type { WorkerExtractedData } from '../parsing-processor.js';
 import {
@@ -49,21 +57,33 @@ import { createSemanticModel, type MutableSemanticModel } from '../model/index.j
 import {
   type PipelineProgress,
   getLanguageFromFilename,
+  type ParsedImport,
   SupportedLanguages,
 } from 'gitnexus-shared';
 import { readFileContents } from '../filesystem-walker.js';
 import {
   isLanguageAvailable,
   isGrammarRuntimeSkipped,
+  grammarRebuildPackage,
   createParserForLanguage,
 } from '../../tree-sitter/parser-loader.js';
 import { parseSourceSafe } from '../../tree-sitter/safe-parse.js';
-import { getProvider, providers } from '../languages/index.js';
+import {
+  getProvider,
+  getProviderForFile,
+  needsContentLanguageClassification,
+  providers,
+} from '../languages/index.js';
+import { classifyContentLanguages } from '../content-language-classification.js';
+import { SCOPE_RESOLVERS } from '../scope-resolution/pipeline/registry.js';
+import { DATA_ROUTE_TABLE_SOURCE } from '../route-extractors/data-route-table.js';
 import type Parser from 'tree-sitter';
 import {
   createWorkerPool,
   workerPoolDisabledByEnv,
   resolveAutoPoolSize,
+  envWorkerPoolSize,
+  resolveHostParallelism,
   WorkerPoolInitializationError,
   WorkerPoolDisabledError,
 } from '../workers/worker-pool.js';
@@ -83,23 +103,28 @@ import type {
   ExtractedRouterInclude,
   ExtractedRouterModuleAlias,
 } from '../route-extractors/fastapi-router-bindings.js';
-import { normalizeExtractedRoutePath } from '../route-extractors/route-path.js';
 import {
-  resolveOperands,
-  type ModuleConstants,
-} from '../route-extractors/python-const-resolver.js';
+  mergeMountPrefixes,
+  resolveFastAPIRouterPrefixes,
+} from '../route-extractors/fastapi-router-prefixes.js';
+import { normalizeExtractedRoutePath } from '../route-extractors/route-path.js';
+import { resolveOperands } from '../route-extractors/python-const-resolver.js';
+import type { ModuleConstants } from '../route-extractors/constant-resolver.js';
+import { prepareRouteConstantsByProvider, runPostParseHooks } from '../language-provider.js';
 import {
   resolveInheritedSpringRoutes,
   type SharedSpringType,
 } from '../route-extractors/spring-shared.js';
 import type { KnowledgeGraph } from '../../graph/types.js';
 import type { PipelineOptions } from '../pipeline.js';
-import type { ParserCoverage } from '../../../types/pipeline.js';
 import fs from 'node:fs';
-import { effectiveRamBytes, memoryAutopilotDisabled } from '../utils/effective-ram.js';
+import {
+  formatHeapSize,
+  heapPressureRemedy,
+  memoryAutopilotDisabled,
+} from '../utils/effective-ram.js';
 import path from 'node:path';
 import v8 from 'node:v8';
-import { fileURLToPath, pathToFileURL } from 'node:url';
 
 import { isDev } from '../utils/env.js';
 import { isVerboseIngestionEnabled } from '../utils/verbose.js';
@@ -112,6 +137,7 @@ import {
 import { isDebugHeapEnabled, logHeapProbe } from '../utils/heap-probe.js';
 
 import { logger } from '../../logger.js';
+import { createRoundBudget } from './parse-round-budget.js';
 // ── Constants ──────────────────────────────────────────────────────────────
 
 /**
@@ -162,66 +188,19 @@ export function shouldAbortForHeapPressure(heapUsedBytes: number, heapLimitBytes
   return heapUsedBytes > heapLimitBytes * HEAP_ABORT_FRACTION;
 }
 
-/**
- * The ONE action a user should take when this repository doesn't fit the
- * current heap (#2649). Users hitting memory limits are already frustrated —
- * a menu of env knobs at that moment is noise. Branch on whether the machine
- * itself has more memory to give: if this process's limit sits well below
- * what the RAM-aware auto-sizer would grant (an inherited NODE_OPTIONS pin or
- * explicit flag), the fix is to drop the pin — gitnexus sizes itself.
- * Otherwise the machine is the ceiling and only scope or hardware helps.
- * Escape hatches (GITNEXUS_MEMORY etc.) stay in the README env table.
- */
-export function heapPressureRemedy(heapLimitBytes: number): string {
-  // Effective RAM honors a real cgroup limit — raw os.totalmem() told users
-  // inside an 8GB-limited container on a 64GB host that "this machine has
-  // more memory available", an advice loop with no exit (#2649 review).
-  const autoCapBytes = effectiveRamBytes() * 0.75;
-  if (heapLimitBytes < autoCapBytes * 0.9) {
-    return (
-      `This machine has more memory available: re-run without the --max-old-space-size ` +
-      `pin (NODE_OPTIONS or node flag) — gitnexus sizes its heap to the machine automatically.`
-    );
-  }
-  return (
-    `This machine is at its memory ceiling: exclude generated or vendored directories ` +
-    `via .gitnexusignore, or analyze on a machine with more memory.`
-  );
-}
-
-/** Max bytes of source content to load per parse chunk.
+/** Max bytes of source content to load per parse cache pack.
  *
- * Memory bound for the worker pool dispatch + a granularity knob for
- * the parse cache. A single file change invalidates only its enclosing
- * chunk, so smaller budgets → finer-grained invalidation.
- *
- * Override via GITNEXUS_CHUNK_BYTE_BUDGET (bytes) — the default of 2MB
- * gives a useful invalidation floor (~1/N chunks on a multi-MB repo)
- * while keeping worker dispatch overhead under 5% on cold runs.
- */
-/**
- * Built-in chunk byte budget when neither `PipelineOptions.chunkByteBudget`
- * nor `GITNEXUS_CHUNK_BYTE_BUDGET` is set. Tuned to give a useful
- * cache-invalidation floor (~1/N chunks on a multi-MB repo) while keeping
- * worker dispatch overhead under 5% on cold runs. Resolution happens at
- * call time inside `runChunkedParseAndResolve` (U14 from PR #1693 review)
- * — previously this was a module-load IIFE, which froze the env value at
- * import time and meant per-call option threading silently no-op'd.
+ * Granularity knob for the parse cache: a single file change invalidates only
+ * its enclosing pack. Override via GITNEXUS_CHUNK_BYTE_BUDGET. Resolution
+ * happens at call time (U14 from PR #1693) — not at module load.
  */
 const DEFAULT_CHUNK_BYTE_BUDGET = 2 * 1024 * 1024;
 
 /**
- * Per-worker share of a chunk's byte budget when auto-scaling (#worker-idle).
- *
- * A chunk is a single `WorkerPool.dispatch` unit; the pool fans a chunk's files
- * into sub-batch jobs and assigns them to idle workers (`wakeIdleSlots`). When
- * the chunk budget (2 MB) was far below the 8 MB sub-batch cap, every chunk
- * produced exactly ONE job → ONE busy worker while the other N-1 sat idle. To
- * keep all workers fed, the auto chunk budget now scales as
- * `poolSize × CHUNK_BYTES_PER_WORKER`, so each dispatch carries enough work to
- * fan across the whole pool. Sequential / explicit-budget runs are unaffected.
+ * Byte unit for auto pool sizing (one worker per this much source). Same
+ * magnitude as the default cache pack, but not a membership input (#3088).
  */
-const CHUNK_BYTES_PER_WORKER = 2 * 1024 * 1024;
+const CHUNK_BYTES_PER_WORKER = DEFAULT_CHUNK_BYTE_BUDGET;
 
 /**
  * Target jobs-per-worker per dispatch. More jobs than workers gives the pool's
@@ -233,14 +212,35 @@ const TARGET_JOBS_PER_WORKER = 3;
 /** Floor for a derived sub-batch so jobs don't shrink to per-file IPC churn. */
 const MIN_SUB_BATCH_BYTES = 256 * 1024;
 
-function resolveChunkByteBudget(options?: PipelineOptions, effectivePoolSize = 1): number {
+/**
+ * Source bytes an open round may HOLD — cache hits and misses alike — before
+ * it is dispatched and drained.
+ *
+ * A `dispatch` is a barrier, so one round-trip per cache pack leaves most slots
+ * idle: packs are keyed by `(language, hash(path) % 128)` and routinely land far
+ * under {@link DEFAULT_CHUNK_BYTE_BUDGET} (this repo: 1285 packs where the byte
+ * budget alone needs 16, 549 of them holding a single file). Rounds batch packs
+ * into one `dispatchGroups` call without touching pack identity.
+ *
+ * This is the in-flight cap, the same role Piscina's `maxQueue` plays: bigger
+ * rounds remove more barriers but hold more file content and more un-merged
+ * worker output on the main thread at once. Defaulting to one chunk budget
+ * keeps in-flight source bytes at the magnitude the loop already prefetched
+ * (`parseChunkConcurrency`, 2 chunks ahead). Override via
+ * `GITNEXUS_PARSE_ROUND_BYTES`.
+ */
+function resolveParseRoundByteBudget(options?: PipelineOptions): number {
+  const env = Number(process.env.GITNEXUS_PARSE_ROUND_BYTES);
+  if (Number.isFinite(env) && env > 0) return env;
+  return resolveChunkByteBudget(options);
+}
+
+function resolveChunkByteBudget(options?: PipelineOptions): number {
   const opt = options?.chunkByteBudget;
   if (typeof opt === 'number' && Number.isFinite(opt) && opt > 0) return opt;
   const env = Number(process.env.GITNEXUS_CHUNK_BYTE_BUDGET);
   if (Number.isFinite(env) && env > 0) return env;
-  // Auto: size each chunk so a dispatch can fan across the whole pool. A
-  // single-worker (tiny-repo) run keeps the original 2 MB invalidation floor.
-  return Math.max(DEFAULT_CHUNK_BYTE_BUDGET, effectivePoolSize * CHUNK_BYTES_PER_WORKER);
+  return DEFAULT_CHUNK_BYTE_BUDGET;
 }
 
 // ── Main parse + resolve function ──────────────────────────────────────────
@@ -452,12 +452,16 @@ export async function runChunkedParseAndResolve(
   pipelineStart: number,
   onProgress: ProgressFn,
   options?: PipelineOptions,
+  capturedResolutionConfigs?: ReadonlyMap<SupportedLanguages, unknown>,
+  recordSourceHash?: (filePath: string, hash: string) => void,
 ): Promise<{
   exportedTypeMap: ExportedTypeMap;
   allFetchCalls: ExtractedFetchCall[];
   allFetchWrapperDefs: FetchWrapperDef[];
+  allFetchWrapperCalls: FetchWrapperCall[];
   allExtractedRoutes: ExtractedRoute[];
   allDecoratorRoutes: ExtractedDecoratorRoute[];
+  selectedRoutes: ReadonlySet<ExtractedRoute | ExtractedDecoratorRoute>;
   allToolDefs: ExtractedToolDef[];
   allORMQueries: ExtractedORMQuery[];
   bindingAccumulator: BindingAccumulator;
@@ -474,58 +478,63 @@ export async function runChunkedParseAndResolve(
    *  files. There is no sequential parser — the pool is the sole parse path
    *  whenever a chunk misses the cache. */
   usedWorkerPool: boolean;
+  /** Files dispatched to parser workers after parse-cache lookup. */
+  reparsedFileCount: number;
+  fileParseContexts: ReadonlyMap<string, string>;
+  /** Files restored from parse-cache chunks without parser-worker dispatch. */
+  parseCacheHitFileCount: number;
   /** Worker-produced ParsedFile artifacts aggregated across chunks.
    *  Threaded into scope-resolution as a re-extract cache so the warm-
    *  cache analyze run can skip the dominant `extractParsedFile` cost
    *  (otherwise ~58s on a 1000-file repo). */
   parsedFiles: import('gitnexus-shared').ParsedFile[];
-  /** Parser coverage — which files were parsed vs skipped */
-  parserCoverage: ParserCoverage;
+  /**
+   * Content-derived language decisions for extension-ambiguous files.
+   *
+   * The source text used to classify these paths is released before parsing
+   * begins. Scope resolution consumes this snapshot instead of reading the
+   * same files again just to repeat classification.
+   */
+  contentLanguageByPath: ReadonlyMap<string, SupportedLanguages | null>;
+  /** Repo-wide harvested constants, already prepared per provider. See
+   *  `ParseOutput.moduleConstants` for why this leaves the parse phase. */
+  moduleConstants: ReadonlyMap<string, ModuleConstants>;
+  scopeExtractionFailures: string[];
+  /** Files excluded because their non-standalone language parser was unavailable. */
+  unavailableScopeLanguageFiles: number;
 }> {
   const model = createSemanticModel();
   const symbolTable = model.symbols;
 
+  const contentClassifiedPaths = scannedFiles
+    .map((file) => file.path)
+    .filter(needsContentLanguageClassification);
+  const contentLanguageByPath =
+    contentClassifiedPaths.length > 0
+      ? await classifyContentLanguages(repoPath, contentClassifiedPaths)
+      : new Map<string, SupportedLanguages | null>();
+  const languageForScannedFile = (file: (typeof scannedFiles)[number]) => {
+    return contentLanguageByPath.has(file.path)
+      ? (contentLanguageByPath.get(file.path) ?? null)
+      : getLanguageFromFilename(file.path);
+  };
   const parseableScanned = scannedFiles.filter((f) => {
-    const lang = getLanguageFromFilename(f.path);
+    const lang = languageForScannedFile(f);
     return lang && isLanguageAvailable(lang);
   });
 
-  // ── Parser coverage stats ──────────────────────────────────────────
-  const unsupportedExtCounts = new Map<string, number>();
-  const unavailableLangCounts = new Map<string, number>();
+  // Warn about files skipped due to unavailable parsers
+  const skippedByLang = new Map<string, number>();
+  const postParseLanguages = new Set<SupportedLanguages>();
   for (const f of scannedFiles) {
-    const lang = getLanguageFromFilename(f.path);
-    if (!lang) {
-      const ext = path.extname(f.path).toLowerCase() || '(no extension)';
-      unsupportedExtCounts.set(ext, (unsupportedExtCounts.get(ext) || 0) + 1);
-      continue;
-    }
-    const provider = getProvider(lang);
-    if (provider?.parseStrategy !== 'standalone' && !isLanguageAvailable(lang)) {
-      unavailableLangCounts.set(lang, (unavailableLangCounts.get(lang) || 0) + 1);
+    const lang = languageForScannedFile(f);
+    const provider = lang === null ? undefined : getProvider(lang);
+    if (lang && provider?.postParse && isLanguageAvailable(lang)) postParseLanguages.add(lang);
+    if (lang && provider?.parseStrategy !== 'standalone' && !isLanguageAvailable(lang)) {
+      skippedByLang.set(lang, (skippedByLang.get(lang) || 0) + 1);
     }
   }
-  const unsupportedByExtension = Array.from(unsupportedExtCounts.entries())
-    .map(([extension, count]) => ({ extension, count }))
-    .sort((a, b) => b.count - a.count);
-  const unavailableByLanguage = Array.from(unavailableLangCounts.entries())
-    .map(([language, count]) => ({ language, count }))
-    .sort((a, b) => b.count - a.count);
-  const unsupportedFiles = unsupportedByExtension.reduce((sum, e) => sum + e.count, 0);
-  const unavailableParserFiles = unavailableByLanguage.reduce((sum, e) => sum + e.count, 0);
-  const supportedFiles = parseableScanned.length;
-
-  const parserCoverage = {
-    totalFiles: scannedFiles.length,
-    supportedFiles,
-    unsupportedFiles,
-    unsupportedByExtension,
-    unavailableParserFiles,
-    unavailableByLanguage,
-  };
-
-  // Warn about files skipped due to unavailable parsers
-  for (const [lang, count] of unavailableLangCounts) {
+  for (const [lang, count] of skippedByLang) {
     // Distinguish a deliberate runtime opt-out from a genuinely-missing binding
     // so we don't tell a user who set GITNEXUS_SKIP_OPTIONAL_GRAMMARS to
     // `npm rebuild` a grammar that built fine (#2091/#2093 review).
@@ -535,27 +544,14 @@ export async function runChunkedParseAndResolve(
       );
     } else {
       logger.warn(
-        `Skipping ${count} ${lang} file(s) — ${lang} parser not available (native binding may not have built). Try: npm rebuild tree-sitter-${lang}`,
+        `Skipping ${count} ${lang} file(s) — ${lang} parser not available (native binding may not have built). Try: npm rebuild ${grammarRebuildPackage(lang)}, then analyze --force`,
       );
     }
   }
-
-  // Sort parseableScanned alphabetically for stable chunk membership
-  // across runs (Finding 4). Without this, filesystem-scan order can
-  // shift between runs (notably on macOS APFS where directory entry
-  // order can change after modifications) — different files in the
-  // same chunk → different chunk hash → cache miss even when no file
-  // content changed. The cache also becomes platform-specific: a
-  // Linux-built cache misses on macOS for the same repo.
-  parseableScanned.sort((a, b) => (a.path < b.path ? -1 : a.path > b.path ? 1 : 0));
-
-  // Warn about files with unsupported extensions (no grammar at all)
-  if (unsupportedFiles > 0) {
-    const topExts = unsupportedByExtension.slice(0, 5).map((e) => `${e.extension}: ${e.count}`);
-    logger.warn(
-      `Skipped ${unsupportedFiles} files with unsupported extensions (${topExts.join(', ')}${unsupportedByExtension.length > 5 ? ', ...' : ''})`,
-    );
-  }
+  const unavailableScopeLanguageFiles = [...skippedByLang.values()].reduce(
+    (total, count) => total + count,
+    0,
+  );
 
   const totalParseable = parseableScanned.length;
   const totalBytes = parseableScanned.reduce((sum, f) => sum + f.size, 0);
@@ -603,25 +599,68 @@ export async function runChunkedParseAndResolve(
   // runs. Resolving in the function body restores per-call configurability
   // and matches the pattern used by resolveAutoPoolSize and the U1
   // parseChunkConcurrency resolver.
-  // Effective worker count, computed up-front so the chunk budget can scale to
-  // keep the whole pool busy (#worker-idle). The pool is ALWAYS used (sequential
-  // parsing was removed; the disabled channels threw above). Size it to the
-  // work: an explicit `--workers <N>` pins the size; otherwise the cores-based
-  // auto size is capped by the repo's worth of work (~one worker per
-  // CHUNK_BYTES_PER_WORKER of source) so a tiny repo spawns ~1 worker instead of
-  // a full pool, replacing the job the deleted small-repo threshold used to do.
-  // KTD-3 of the remove-sequential plan; the cap formula is intentionally coarse
-  // (tuning deferred).
-  const explicitPoolSize = options?.workerPoolSize;
+  // Effective worker count: explicit `--workers <N>` pins it; otherwise
+  // cores-based auto size is capped by source bytes / CHUNK_BYTES_PER_WORKER
+  // so a tiny repo does not spawn a full idle pool. Cache pack membership
+  // is independent of this number (#3088).
+  // `--workers <N>` and `GITNEXUS_WORKER_POOL_SIZE` are both deliberate
+  // operator input, so both bypass the work-proportional cap below. Only the
+  // env path used to be clamped by it, which made the documented escape hatch
+  // silently do nothing: on a 30MB repo the cap resolves to 16, so an operator
+  // asking for 24 still got 16 with no warning, while `--workers 24` got 24.
+  const explicitPoolSize = options?.workerPoolSize ?? envWorkerPoolSize();
+  // Cores-based auto size, bounded by source bytes so a tiny repo does not
+  // spawn a full idle pool.
   const workProportionalCap = Math.max(1, Math.ceil(totalBytes / CHUNK_BYTES_PER_WORKER));
-  const effectivePoolSize =
+  // An operator's number is honored, but never exceeds the number of files
+  // there are to parse — `GITNEXUS_WORKER_POOL_SIZE=100000` on a five-file repo
+  // should not become the literal thread count. This bounds `--workers` and the
+  // env var identically, keeping the parity above intact. Note it does NOT
+  // shrink an incremental re-analyze: `totalParseable` counts every parseable
+  // file in the scan, not the changed ones, so a warm run of a large repo still
+  // spawns the full requested pool.
+  const workerResources = options?.workerResources;
+  if (
+    totalParseable > 0 &&
+    workerResources &&
+    (!Number.isSafeInteger(workerResources.workers) ||
+      workerResources.workers < 1 ||
+      !Number.isSafeInteger(workerResources.workerHeapMb) ||
+      workerResources.workerHeapMb < 512 ||
+      (explicitPoolSize !== undefined && explicitPoolSize > workerResources.workers))
+  )
+    throw new Error('Parser worker configuration exceeds its admitted resource budget');
+  const effectivePoolSize = Math.min(
     explicitPoolSize && explicitPoolSize > 0
-      ? explicitPoolSize
-      : Math.min(resolveAutoPoolSize(), workProportionalCap);
-  const chunkByteBudget = resolveChunkByteBudget(options, effectivePoolSize);
-  // Sub-batch size so each chunk fans into ~`TARGET_JOBS_PER_WORKER` jobs per
-  // worker, giving the pool's idle-slot assignment room to load-balance. An
-  // explicit `GITNEXUS_WORKER_SUB_BATCH_MAX_BYTES` operator override wins.
+      ? Math.min(explicitPoolSize, Math.max(1, totalParseable))
+      : Math.min(resolveAutoPoolSize(), workProportionalCap),
+    workerResources?.workers ?? Infinity,
+  );
+  // Deliberate over-subscription is the operator's call, so this warns rather
+  // than caps — silently capping is what the override exists to stop. But an
+  // exported `GITNEXUS_WORKER_POOL_SIZE` applies to EVERY analyze in a
+  // long-lived caller (watch auto-sync, the MCP server), including small
+  // incremental ones, and that is easy to set once and forget.
+  if (explicitPoolSize && explicitPoolSize > 0) {
+    const hostParallelism = resolveHostParallelism();
+    if (effectivePoolSize > hostParallelism) {
+      logger.warn(
+        { requested: explicitPoolSize, spawning: effectivePoolSize, hostParallelism },
+        `Worker pool size ${effectivePoolSize} exceeds this host's ${hostParallelism} usable core(s); ` +
+          `parsing is CPU-bound, so the extra workers add memory pressure without throughput. ` +
+          `This applies to every analyze while the override is set.`,
+      );
+    }
+  }
+  // Cache packs: stable (language, hash(path) mod 128) buckets, then the
+  // per-call byte budget inside each bucket (#3088). Pool size is used only
+  // for worker count and sub-batch fan-out, not membership.
+  const chunkByteBudget = resolveChunkByteBudget(options);
+  // Sub-batch size so a 2 MiB pack fans into ~TARGET_JOBS_PER_WORKER jobs
+  // per worker, floored at MIN_SUB_BATCH_BYTES (256 KiB) so an 8-worker
+  // pool still gets ~8 jobs from one pack instead of one idle-heavy job
+  // (#worker-idle). Do not derive this from pool×2 MiB while dispatching a
+  // 2 MiB pack. An explicit GITNEXUS_WORKER_SUB_BATCH_MAX_BYTES wins.
   const subBatchEnv = Number(process.env.GITNEXUS_WORKER_SUB_BATCH_MAX_BYTES);
   const dispatchSubBatchMaxBytes =
     Number.isFinite(subBatchEnv) && subBatchEnv > 0
@@ -641,24 +680,19 @@ export async function runChunkedParseAndResolve(
   const heapLimitBytes = v8.getHeapStatistics().heap_size_limit;
   if (projectedHeapNeedBytes > heapLimitBytes * PREFLIGHT_WARN_FRACTION) {
     logger.warn(
-      `Large repository: analyzing ${parseableScanned.length} files needs roughly ${Math.round(projectedHeapNeedBytes / 1024 / 1024 / 1024)}GB of memory, ` +
-        `but Node is limited to ${Math.round(heapLimitBytes / 1024 / 1024 / 1024)}GB — analyze may stop early. ${heapPressureRemedy(heapLimitBytes)}`,
+      `Large repository: analyzing ${parseableScanned.length} files needs roughly ${formatHeapSize(projectedHeapNeedBytes)} of memory, ` +
+        `but Node is limited to ${formatHeapSize(heapLimitBytes)} — analyze may stop early. ${heapPressureRemedy(heapLimitBytes)}`,
     );
   }
 
-  const chunks: string[][] = [];
-  let currentChunk: string[] = [];
-  let currentBytes = 0;
-  for (const file of parseableScanned) {
-    if (currentChunk.length > 0 && currentBytes + file.size > chunkByteBudget) {
-      chunks.push(currentChunk);
-      currentChunk = [];
-      currentBytes = 0;
-    }
-    currentChunk.push(file.path);
-    currentBytes += file.size;
-  }
-  if (currentChunk.length > 0) chunks.push(currentChunk);
+  const chunks: string[][] = packParseCacheChunks(
+    parseableScanned.map((file) => ({
+      path: file.path,
+      size: file.size,
+      language: getLanguageFromFilename(file.path) ?? 'unknown',
+    })),
+    chunkByteBudget,
+  );
 
   const numChunks = chunks.length;
 
@@ -696,43 +730,22 @@ export async function runChunkedParseAndResolve(
   const getOrCreateWorkerPool = (): WorkerPool => {
     if (workerPool) return workerPool;
     try {
-      // Test-only injection: integration tests pass a custom worker script URL
-      // via `workerUrlForTest` so they can drive the chunk-loop with
-      // deterministically-misbehaving workers without mocking the module import
-      // graph. When unset, the normal src/ → dist/ resolution runs.
-      let workerUrl =
-        options?.workerUrlForTest ?? new URL('../workers/parse-worker.js', import.meta.url);
-      // When running under vitest, import.meta.url points to src/ where no .js exists.
-      // Fall back to the compiled dist/ worker so the pool can spawn real worker threads.
-      const thisDir = fileURLToPath(new URL('.', import.meta.url));
-      if (!options?.workerUrlForTest && !fs.existsSync(fileURLToPath(workerUrl))) {
-        const distWorker = path.resolve(
-          thisDir,
-          '..',
-          '..',
-          '..',
-          '..',
-          'dist',
-          'core',
-          'ingestion',
-          'workers',
-          'parse-worker.js',
-        );
-        if (fs.existsSync(distWorker)) {
-          workerUrl = pathToFileURL(distWorker);
-        }
-      }
+      // Reuse the exact entry captured before cache lookup. Direct pipeline
+      // callers use the same resolver without loading a worker on cache hits.
+      const workerUrl =
+        options?.parseWorkerUrl ??
+        resolveParseWorkerUrl(import.meta.url, options?.workerUrlForTest);
       // Thread the ParsedFile store path into the pool so workers write their
       // own shards (#1983 parallel serialization). `parsedFileStorePath` is
       // declared below but this closure only runs from inside the chunk loop,
       // after it is initialized; `undefined` drives the worker no-store
       // fallback (return ParsedFiles in the result).
       workerPool = createWorkerPool(workerUrl, effectivePoolSize, {
-        parsedFileStoreStoragePath: parsedFileStorePath,
-        // Durable, content-addressed shard dir for warm-cache reuse (#2038).
-        // Initialized below before the chunk loop (same deferred-init pattern
-        // as `parsedFileStorePath`); this closure only runs from the loop.
-        durableParsedFileStoragePath: durableParsedFileDir,
+        ...(workerResources
+          ? { heapLimitMb: workerResources.workerHeapMb, requireDrain: true }
+          : {}),
+        parsedFileStoreStoragePath: parseCache ? undefined : parsedFileStorePath,
+        fileResults: parseCache !== undefined,
         // CFG/PDG opt-in (#2081 M1) — baked into each worker's workerData so the
         // worker builds + attaches cfgSideChannel. Off by default.
         pdg: options?.pdg === true,
@@ -753,13 +766,34 @@ export async function runChunkedParseAndResolve(
   };
 
   let filesParsedSoFar = 0;
+  let reportedParseFiles = 0;
+  const reportParsingProgress = (current: number, message: string, detail?: string): void => {
+    reportedParseFiles = Math.max(reportedParseFiles, current);
+    onProgress({
+      phase: 'parsing',
+      percent: Math.round(20 + (reportedParseFiles / totalParseable) * 50),
+      message,
+      detail,
+      stats: {
+        filesProcessed: reportedParseFiles,
+        totalFiles: totalParseable,
+        nodesCreated: graph.nodeCount,
+      },
+    });
+  };
 
   const exportedTypeMap: ExportedTypeMap = new Map();
+  // A post-parse hook can change export visibility after chunks have merged. In that case,
+  // collect types from the refined graph below, before enriching file-scope bindings.
+  const chunkExportedTypes = postParseLanguages.size === 0 ? exportedTypeMap : undefined;
   const bindingAccumulator = new BindingAccumulator();
   const allFetchCalls: ExtractedFetchCall[] = [];
-  const allFetchWrapperDefs: FetchWrapperDef[] = [];
+  let allFetchWrapperDefs: FetchWrapperDef[] = [];
+  let allFetchWrapperCalls: FetchWrapperCall[] = [];
+  const allFetchWrapperReexports: FetchWrapperReexport[] = [];
   const allExtractedRoutes: ExtractedRoute[] = [];
   const allDecoratorRoutes: ExtractedDecoratorRoute[] = [];
+  const allRouteFacts: { filePath: string; facts: unknown; routePosition: number }[] = [];
   const allRouterIncludes: ExtractedRouterInclude[] = [];
   const allRouterImports: ExtractedRouterImport[] = [];
   const allRouterConstructorPrefixes: ExtractedRouterConstructorPrefix[] = [];
@@ -776,12 +810,11 @@ export async function runChunkedParseAndResolve(
   // the second-half of the parse-cache speedup since scope-resolution's
   // re-parse otherwise dominates the warm-cache wall-clock time.
   const allParsedFiles: import('gitnexus-shared').ParsedFile[] = [];
+  const scopeExtractionFailures = new Set<string>();
 
-  // Incremental parse cache (Option B): chunk-level content-addressed.
-  // When the chunk's (filePath, content-hash) signature matches a prior
-  // run's, replay the cached ParseWorkerResult[] instead of dispatching
-  // to workers. See gitnexus/src/storage/parse-cache.ts.
+  // Reuse one file's facts independently of scheduling chunks and worker jobs.
   const parseCache = options?.parseCache;
+  if (parseCache) await ensureFileParseCache(parseCache);
   // Disk-backed ParsedFile store (#1983): when a storage path is available we
   // flush worker-produced ParsedFiles to disk per chunk (instead of retaining
   // them in `allParsedFiles`) and scope-resolution streams them back per
@@ -791,23 +824,15 @@ export async function runChunkedParseAndResolve(
   // there is no storage path (tests / direct pipeline calls), we fall back to
   // retaining them in `allParsedFiles` (small-repo path, preserves prior
   // behavior). Cleared up-front so a prior run's shards never leak in.
-  const parsedFileStorePath = parseCache?.storagePath;
+  const parsedFileStorePath = options?.parsedFileStorePath ?? parseCache?.writeStoragePath;
   if (parsedFileStorePath) await clearParsedFileStore(parsedFileStorePath);
-  // Durable, content-addressed ParsedFile store (#2038 warm-cache coverage) —
-  // a sibling of the run-scoped store, NOT cleared per run. Workers write a
-  // shard per chunk hash; on a warm parse-cache hit we restore the chunk's
-  // shards into the run-scoped store so scope-resolution streams them without
-  // re-parsing. `durableHitKeys` is the prior run's index, version-gated by
-  // PARSE_CACHE_VERSION (a mismatch ⇒ empty ⇒ every chunk re-dispatches, which
-  // repopulates the durable store — never the main-thread extract fallback).
-  const durableParsedFileDir =
-    parsedFileStorePath !== undefined ? getDurableParsedFileDir(parsedFileStorePath) : undefined;
-  const durableHitKeys =
-    durableParsedFileDir !== undefined
-      ? await loadDurableParsedFileIndex(durableParsedFileDir, PARSE_CACHE_VERSION)
-      : new Set<string>();
   let chunkCacheHits = 0;
   let chunkCacheMisses = 0;
+  let parseCacheHitFileCount = 0;
+  let reparsedFileCount = 0;
+  const fileParseContexts = new Map<string, string>();
+  let parseFailure: unknown;
+  let parsingFailed = false;
 
   try {
     // U1 — bounded chunk concurrency (B1 from PR #1693 review): pre-fetch
@@ -845,25 +870,77 @@ export async function runChunkedParseAndResolve(
     const verboseThroughputLog = isDev || isVerboseIngestionEnabled();
     const heapProbeEveryN = isDebugHeapEnabled() ? 25 : 0;
 
-    // ── Merge pipelining (#worker-idle) ──────────────────────────────────────
-    // Merging a chunk's worker results into the graph is the only remaining
-    // serial main-thread step (ParsedFile serialization now runs in workers).
-    // To stop the whole pool idling during that merge, we OVERLAP it with the
-    // NEXT chunk's worker parse: a freshly-dispatched worker chunk is parked in
-    // `pendingWorkerChunk`, and we merge+finalize it only AFTER starting the
-    // following chunk's dispatch — so the workers parse chunk N+1 while the
-    // main thread merges chunk N. Chunk ORDER is preserved (N finalized before
-    // N+1), which keeps the deferred aggregation deterministic. Cache-hit
-    // chunks drain any pending chunk first, then finalize inline (no worker
-    // dispatch to overlap).
-    interface PendingWorkerChunk {
-      readonly rawResults: ParseWorkerResult[];
-      readonly chunkIdx: number;
-      readonly chunkHash: string | null;
-      readonly chunkFiles: Array<{ path: string; content: string }>;
-      readonly chunkStartMs: number | null;
-    }
-    let pendingWorkerChunk: PendingWorkerChunk | null = null;
+    // ── Dispatch rounds + merge pipelining (#worker-idle) ────────────────────
+    // Two separate idle sources, handled together here.
+    //
+    // 1. Barrier per chunk. `dispatch` resolves only when every job it created
+    //    has committed, so dispatching one cache pack at a time strands the
+    //    pool whenever a pack is smaller than it — which stable packs usually
+    //    are. Chunks accumulate into a ROUND (bounded by `roundByteBudget` of
+    //    cache-missing source) and go out in one `dispatchGroups` call.
+    // 2. Serial merge. Merging worker results into the graph is the only
+    //    remaining serial main-thread step (ParsedFile serialization now runs
+    //    in workers). A dispatched round is parked in `pendingRound` and
+    //    merged only AFTER the following round's dispatch has started, so the
+    //    workers parse round N+1 while the main thread merges round N.
+    //
+    // Chunk ORDER is preserved throughout — rounds drain in order and entries
+    // inside a round finalize by `chunkIdx` — which keeps deferred aggregation
+    // deterministic regardless of how chunks were batched. Cache hits ride
+    // along as round entries so they observe the same ordering without forcing
+    // a dispatch.
+    /**
+     * One chunk queued into the current round. A `hit` already has its worker
+     * output (from the parse cache); a `miss` gets it from the round's single
+     * `dispatchGroups` call. Both are finalized in `chunkIdx` order when the
+     * round drains, which is what keeps deferred aggregation deterministic
+     * regardless of how chunks were batched.
+     */
+    type RoundEntry =
+      | {
+          readonly kind: 'hit';
+          readonly chunkIdx: number;
+          // A hit never reaches a worker, so it needs the file COUNT (progress,
+          // throughput log) but never the source strings. Holding those would
+          // pin the whole repo's text for a warm run, which is what the
+          // buffered budget below exists to bound.
+          readonly fileCount: number;
+          readonly chunkStartMs: number | null;
+          readonly cachedRaw: ParseWorkerResult[];
+        }
+      | {
+          readonly kind: 'miss';
+          readonly chunkIdx: number;
+          readonly chunkFiles: ParseWorkerInput[];
+          readonly fileCount: number;
+          readonly selection?: Array<{ key: string; path: string }>;
+          readonly hits?: Map<string, ParseWorkerResult>;
+          readonly chunkStartMs: number | null;
+        };
+
+    const roundByteBudget = resolveParseRoundByteBudget(options);
+    let roundEntries: RoundEntry[] = [];
+    /**
+     * Bytes an open round is HOLDING, counting hits as well as misses.
+     *
+     * Counting only the cache-MISSING bytes would bound just what the workers
+     * are asked to do, so a warm run — where nothing misses — would never reach
+     * the close condition and would buffer every chunk's cached output until
+     * the tail drain. That is the #2649 heap failure on a large repo. Counting
+     * both keeps a hits-only run draining at the same cadence as a cold one;
+     * `startRound` already supports a round with no misses.
+     *
+     * Measured in UTF-8 bytes, matching `estimateItemBytes` in the worker pool,
+     * so the cap means the same thing here as it does for a job's payload.
+     */
+    const roundBudget = createRoundBudget(roundByteBudget);
+    /**
+     * Files QUEUED into rounds so far. `filesParsedSoFar` only advances when a
+     * round drains, so it is the right number for the throughput log but would
+     * pin a warm run's progress bar at the phase floor for the whole loop.
+     */
+    let queuedFilesSoFar = 0;
+    let pendingRound: { entries: RoundEntry[]; missResults: ParseWorkerResult[][] } | null = null;
 
     // Apply one chunk's merged worker data: per-chunk aggregation into the
     // run-level accumulators + the throughput log. Shared by the cache-hit
@@ -873,17 +950,23 @@ export async function runChunkedParseAndResolve(
     const applyChunkResults = async (
       chunkWorkerData: WorkerExtractedData | null,
       chunkIdx: number,
-      chunkFiles: Array<{ path: string; content: string }>,
+      fileCount: number,
       chunkStartMs: number | null,
     ): Promise<void> => {
       if (chunkWorkerData) {
+        for (const filePath of chunkWorkerData.scopeExtractionFailures) {
+          scopeExtractionFailures.add(filePath);
+        }
         if (chunkWorkerData.parsedFiles?.length) {
           if (parsedFileStorePath) {
-            await persistParsedFileChunk(
+            const wrote = await persistParsedFileChunk(
               parsedFileStorePath,
               `chunk-${chunkIdx}`,
               chunkWorkerData.parsedFiles,
             );
+            if (!wrote) {
+              for (const item of chunkWorkerData.parsedFiles) allParsedFiles.push(item);
+            }
           } else {
             for (const item of chunkWorkerData.parsedFiles) allParsedFiles.push(item);
           }
@@ -907,12 +990,20 @@ export async function runChunkedParseAndResolve(
         if (chunkWorkerData.fetchCalls?.length) {
           for (const item of chunkWorkerData.fetchCalls) allFetchCalls.push(item);
         }
+        for (const item of chunkWorkerData.fetchWrapperCalls ?? []) allFetchWrapperCalls.push(item);
+        for (const item of chunkWorkerData.fetchWrapperReexports ?? [])
+          allFetchWrapperReexports.push(item);
         if (chunkWorkerData.fetchWrapperDefs?.length) {
           for (const item of chunkWorkerData.fetchWrapperDefs) allFetchWrapperDefs.push(item);
         }
         if (chunkWorkerData.routes?.length) {
           for (const item of chunkWorkerData.routes) allExtractedRoutes.push(item);
         }
+        for (const item of chunkWorkerData.routeFacts ?? [])
+          allRouteFacts.push({
+            ...item,
+            routePosition: item.routePosition + allDecoratorRoutes.length,
+          });
         if (chunkWorkerData.decoratorRoutes?.length) {
           for (const item of chunkWorkerData.decoratorRoutes) allDecoratorRoutes.push(item);
         }
@@ -944,18 +1035,18 @@ export async function runChunkedParseAndResolve(
         }
       }
 
-      filesParsedSoFar += chunkFiles.length;
+      filesParsedSoFar += fileCount;
 
       if (verboseThroughputLog && chunkStartMs !== null) {
         const elapsedMs = Date.now() - chunkStartMs;
-        const filesPerSec = elapsedMs > 0 ? (chunkFiles.length * 1000) / elapsedMs : 0;
+        const filesPerSec = elapsedMs > 0 ? (fileCount * 1000) / elapsedMs : 0;
         const stats = workerPool?.getStats?.();
         const poolFrag = stats
           ? ` pool: ${stats.activeSlots}/${stats.size} active, ` +
             `${stats.quarantined} quarantined${stats.poolBroken ? ', BROKEN' : ''}`
           : ' (cache replay)';
         logger.info(
-          `📊 chunk ${chunkIdx + 1}/${numChunks}: ${chunkFiles.length} files in ${elapsedMs}ms ` +
+          `📊 chunk ${chunkIdx + 1}/${numChunks}: ${fileCount} files in ${elapsedMs}ms ` +
             `(${filesPerSec.toFixed(1)} files/s)${poolFrag}`,
         );
       }
@@ -963,36 +1054,213 @@ export async function runChunkedParseAndResolve(
 
     // Merge + finalize a parked worker chunk: graph merge (the overlapped
     // main-thread step) → parse-cache write-guard → run-level aggregation.
-    const finalizeWorkerChunk = async (p: PendingWorkerChunk): Promise<void> => {
-      const chunkWorkerData = mergeChunkResults(graph, symbolTable, p.rawResults, exportedTypeMap);
-      // Persist raw results for this chunk hash (skipping when any chunk file
-      // was worker-quarantined, so the narrower rawResults isn't cached under
-      // the full-chunk key — see the original inline note / U20.U2).
-      if (parseCache && p.chunkHash && p.rawResults.length > 0) {
-        const quarantineSet = new Set(workerPool?.getQuarantinedPaths?.() ?? []);
-        const chunkHadQuarantine = p.chunkFiles.some((f) => quarantineSet.has(f.path));
-        if (chunkHadQuarantine) {
-          if (isDev) {
-            const quarantinedInChunk = p.chunkFiles.filter((f) => quarantineSet.has(f.path)).length;
-            logger.info(
-              `📦 parse-cache SKIP: chunk ${p.chunkIdx + 1}/${numChunks} ` +
-                `had ${quarantinedInChunk} worker-quarantined file(s); ` +
-                `next run will rediscover (${p.chunkHash.slice(0, 8)})`,
-            );
-          }
-        } else {
-          await persistParseCacheChunk(parseCache, p.chunkHash, p.rawResults);
-          if (isDev) {
-            logger.info(
-              `📦 parse-cache MISS+store: chunk ${p.chunkIdx + 1}/${numChunks} (${p.chunkFiles.length} files, ${p.chunkHash.slice(0, 8)})`,
-            );
+    const finalizeWorkerChunk = async (
+      p: Extract<RoundEntry, { kind: 'miss' }>,
+      rawResults: ParseWorkerResult[],
+    ): Promise<void> => {
+      let ordered = rawResults;
+      if (parseCache && p.selection) {
+        const strings = new Map<string, string>();
+        const resolved = new Map(p.hits);
+        const expected = new Map(p.chunkFiles.map((file) => [file.cacheKey!, file.path]));
+        const fresh = new Map<string, EncodedFileResult>();
+        const quarantined = new Set(workerPool?.getQuarantinedPaths?.() ?? []);
+        for (const result of rawResults) {
+          if (!result.fileResults && result.fileCount > 0)
+            throw new Error('Parser worker omitted per-file results; rebuild the worker');
+          for (const entry of result.fileResults ?? []) {
+            if (expected.get(entry.key) !== entry.path || resolved.has(entry.key))
+              throw new Error('Parser worker returned an unexpected per-file result');
+            if ('raw' in entry) {
+              resolved.set(entry.key, entry.raw);
+              markParseCacheChunkStale(parseCache, entry.key);
+              continue;
+            }
+            const record = entry.encoded;
+            if (record.key !== entry.key || record.path !== entry.path)
+              throw new Error('Parser file-result identity mismatch');
+            // Share repeated strings before merging fresh facts into the graph.
+            // Interning is optional: retain valid output if that traversal fails.
+            const decoded =
+              decodeFileResultSection(record.facts, record.key, record.path, 'facts', strings) ??
+              decodeFileResultSection(record.facts, record.key, record.path, 'facts');
+            if (!decoded) throw new Error(`Invalid encoded parser facts for ${record.path}`);
+            resolved.set(record.key, decoded.value as ParseWorkerResult);
+            fresh.set(record.key, record);
+            if (!record.cacheable || quarantined.has(record.path))
+              markParseCacheChunkStale(parseCache, record.key);
           }
         }
+        await persistParseCacheFiles(parseCache, [...fresh.values()]);
+        const stage = parseCache.fileResults?.stage;
+        let pinned = new Set<string>();
+        if (stage && parsedFileStorePath) {
+          const keys = [...fresh.keys()].filter(
+            (key) => parseCache.stagedKeys?.has(key) && stage.records.has(key),
+          );
+          try {
+            await pinFileResults(stage, keys, parsedFileStorePath);
+            pinned = new Set(keys);
+          } catch {
+            /* Use the existing transient/memory fallback for this run. */
+          }
+        }
+        for (const [key, record] of fresh) {
+          if (pinned.has(key)) continue;
+          const scope = decodeFileResultSection(record.scopes, key, record.path, 'scopes');
+          if (!scope) throw new Error(`Invalid encoded parser scopes for ${record.path}`);
+          resolved.get(key)!.parsedFiles = scope.value as ParseWorkerResult['parsedFiles'];
+        }
+        ordered = [];
+        for (const file of p.selection) {
+          const result = resolved.get(file.key);
+          if (result) ordered.push(result);
+          else markParseCacheChunkStale(parseCache, file.key);
+        }
       }
-      await applyChunkResults(chunkWorkerData, p.chunkIdx, p.chunkFiles, p.chunkStartMs);
+      const data = mergeChunkResults(graph, symbolTable, ordered, chunkExportedTypes);
+      await applyChunkResults(data, p.chunkIdx, p.fileCount, p.chunkStartMs);
+    };
+
+    /**
+     * Dispatch a round's cache misses as ONE pool round. Returns the parked
+     * round; the caller drains it after starting the next one so the workers
+     * parse round N+1 while the main thread merges round N (the same overlap
+     * the per-chunk loop had, at round granularity).
+     */
+    const startRound = async (
+      entries: RoundEntry[],
+    ): Promise<{ entries: RoundEntry[]; results: Promise<ParseWorkerResult[][]> } | null> => {
+      if (entries.length === 0) return null;
+      const misses = entries.filter((entry) => entry.kind === 'miss');
+      if (misses.length === 0) {
+        return { entries, results: Promise.resolve([]) };
+      }
+      const roundFiles = misses.reduce((sum, miss) => sum + miss.chunkFiles.length, 0);
+      const firstIdx = misses[0].chunkIdx;
+      const lastIdx = misses[misses.length - 1].chunkIdx;
+      const progressForRound = (current: number, _total: number, filePath: string) => {
+        // Rounds queued before this one are already counted in
+        // `queuedFilesSoFar`; `current` is this round's own worker progress.
+        const globalCurrent = queuedFilesSoFar - roundFiles + current;
+        reportParsingProgress(
+          globalCurrent,
+          firstIdx === lastIdx
+            ? `Parsing chunk ${firstIdx + 1}/${numChunks}...`
+            : `Parsing chunks ${firstIdx + 1}-${lastIdx + 1}/${numChunks}...`,
+          filePath,
+        );
+      };
+      const activeWorkerPool = getOrCreateWorkerPool();
+      if (verboseThroughputLog) {
+        logger.info(
+          `🚚 round: ${misses.length} chunk(s) ${firstIdx + 1}-${lastIdx + 1}/${numChunks}, ` +
+            `${roundFiles} files in one dispatch`,
+        );
+      }
+      const results = dispatchChunkParseRound(
+        misses.map((miss) => ({
+          items: miss.chunkFiles,
+        })),
+        activeWorkerPool,
+        progressForRound,
+      );
+      // Mark handled so a rejection during the overlap drain below isn't
+      // flagged as unhandled; the `await` in drainRound re-throws it for real
+      // handling.
+      results.catch(() => {});
+      return { entries, results };
+    };
+
+    /**
+     * Merge + finalize every chunk of a parked round, in `chunkIdx` order.
+     * Takes RESOLVED worker output: the round's dispatch must already have
+     * settled before this runs, because the pool allows only one dispatch in
+     * flight at a time (see `closeRound`).
+     */
+    const drainRound = async (round: {
+      entries: RoundEntry[];
+      missResults: ParseWorkerResult[][];
+    }): Promise<void> => {
+      const missResults = round.missResults;
+      const missCount = round.entries.filter((entry) => entry.kind === 'miss').length;
+      // `dispatchGroups` returns one array per input group. If that contract
+      // ever breaks, every later entry in this round would silently merge the
+      // wrong chunk's results and skip its cache write, with a clean exit.
+      if (missResults.length !== missCount) {
+        throw new Error(
+          `Parse round result mismatch: ${missResults.length} result group(s) for ${missCount} dispatched chunk(s).`,
+        );
+      }
+      let missIdx = 0;
+      for (const entry of round.entries) {
+        options?.signal?.throwIfAborted();
+        if (entry.kind === 'hit') {
+          const chunkWorkerData = mergeChunkResults(
+            graph,
+            symbolTable,
+            entry.cachedRaw,
+            chunkExportedTypes,
+          );
+          await applyChunkResults(
+            chunkWorkerData,
+            entry.chunkIdx,
+            entry.fileCount,
+            entry.chunkStartMs,
+          );
+          continue;
+        }
+        await finalizeWorkerChunk(entry, missResults[missIdx++]);
+      }
+    };
+
+    /**
+     * Close the accumulated round.
+     *
+     * `WorkerPool.dispatch`/`dispatchGroups` is NOT reentrant — concurrent
+     * calls race on the shared per-slot busy/in-flight state and wedge the
+     * pool until every worker idle-times out. So exactly one dispatch is in
+     * flight here: start this round, merge the PREVIOUS round (whose results
+     * are already resolved) while these workers run, then await this round and
+     * park it resolved for the next close to merge.
+     */
+    const closeRound = async (): Promise<void> => {
+      options?.signal?.throwIfAborted();
+      const started = await startRound(roundEntries);
+      roundEntries = [];
+      roundBudget.reset();
+      const previous = pendingRound;
+      pendingRound = null;
+      if (previous) {
+        try {
+          await drainRound(previous);
+        } catch (err) {
+          // The round started above is still on the workers. Unwinding now
+          // reaches this function's `finally`, which calls `terminate()` — and
+          // terminate kills busy workers outright, which is the #2432
+          // mid-N-API SIGABRT hazard. Let the in-flight round settle first so
+          // the pool is idle, then propagate the original failure.
+          await started?.results.catch(() => undefined);
+          throw err;
+        }
+      }
+      if (!started) return;
+      let missResults: ParseWorkerResult[][];
+      try {
+        missResults = await started.results;
+      } catch (err) {
+        if (!(err instanceof WorkerPoolInitializationError)) throw err;
+        // Every worker crashed during startup and the pool's bounded self-heal
+        // was exhausted. Fail fast (#1741) — there is no sequential parser to
+        // degrade to. `handleWorkerStartupFailure` always throws, so
+        // `missResults` stays definitely assigned for the parked round below.
+        handleWorkerStartupFailure(err);
+      }
+      pendingRound = { entries: started.entries, missResults };
     };
 
     for (let chunkIdx = 0; chunkIdx < numChunks; chunkIdx++) {
+      options?.signal?.throwIfAborted();
       if (heapProbeEveryN > 0 && chunkIdx > 0 && chunkIdx % heapProbeEveryN === 0) {
         logHeapProbe(
           `parse-chunk-${chunkIdx}`,
@@ -1028,175 +1296,86 @@ export async function runChunkedParseAndResolve(
       const chunkContents = await chunkContentPromise;
       chunkContentPromises[chunkIdx] = undefined; // release the in-memory copy
       startChunkPrefetch(chunkIdx + parseChunkConcurrency);
-      const chunkFiles: Array<{ path: string; content: string }> = [];
+      const chunkFiles: ParseWorkerInput[] = [];
       for (const p of chunkPaths) {
         const content = chunkContents.get(p);
-        if (content !== undefined) chunkFiles.push({ path: p, content });
-      }
-
-      // Compute the chunk's content-hash signature (if cache available).
-      let chunkHash: string | null = null;
-      if (parseCache) {
-        const entries = chunkFiles.map((f) => ({
-          filePath: f.path,
-          contentHash: fileContentHash(f.content),
-        }));
-        chunkHash = computeChunkHash(
-          entries,
-          // Only worker-visible pdg config participates in the key —
-          // pdgMaxEdgesPerFunction is emit-time-only and deliberately
-          // excluded (see PdgCacheKey in parse-cache.ts; #2099 F3). The line
-          // cap is RESOLVED to the worker's default before folding so an
-          // explicit-default run shares the default run's keys (the worker
-          // output is byte-identical either way).
-          options?.pdg === true
-            ? {
-                pdg: true,
-                maxFunctionLines: options?.pdgMaxFunctionLines ?? DEFAULT_PDG_MAX_FUNCTION_LINES,
-              }
-            : false,
+        if (content === undefined) continue;
+        const language = getLanguageFromFilename(p);
+        const context =
+          language &&
+          SCOPE_RESOLVERS.get(language)?.fileParseContext?.(
+            p,
+            content,
+            capturedResolutionConfigs?.get(language),
+          );
+        if (context) fileParseContexts.set(p, context);
+        chunkFiles.push(
+          context ? { path: p, content, parseContext: context } : { path: p, content },
         );
       }
 
-      const cachedRaw =
-        chunkHash && parseCache ? await loadParseCacheChunk(parseCache, chunkHash) : undefined;
-
-      // Track every chunk hash we touched so the orchestrator can
-      // prune stale entries (chunks whose composition no longer
-      // corresponds to a live chunk in the current scan) before saving.
-      if (parseCache && chunkHash) parseCache.usedKeys.add(chunkHash);
-
-      // A parse-cache hit may skip the workers ONLY if the chunk's ParsedFiles
-      // are recoverable without a main-thread re-parse: restored from a durable
-      // shard (store path) or carried in the cached result (no-store path). If a
-      // cached chunk's durable shards are missing — first run after the durable
-      // store was introduced, or a pruned/version-stale shard — fall through to
-      // a worker re-dispatch to repopulate them. NEVER let scope-resolution
-      // re-extract on the main thread (the #1983 OOM the durable store closes).
-      const durableHit =
-        chunkHash !== null && durableParsedFileDir !== undefined && durableHitKeys.has(chunkHash);
-
-      if (cachedRaw && cachedRaw.length > 0 && (durableHit || parsedFileStorePath === undefined)) {
-        // Cache hit: replay cached worker output. Finalize any parked worker
-        // chunk FIRST so deferred aggregation stays in chunk order, then merge
-        // + apply this hit inline (no worker dispatch to overlap).
-        if (pendingWorkerChunk) {
-          await finalizeWorkerChunk(pendingWorkerChunk);
-          pendingWorkerChunk = null;
-        }
-        chunkCacheHits++;
-        const chunkWorkerData = mergeChunkResults(graph, symbolTable, cachedRaw, exportedTypeMap);
-        if (isDev) {
-          logger.info(
-            `📦 parse-cache HIT: chunk ${chunkIdx + 1}/${numChunks} (${chunkFiles.length} files, ${chunkHash?.slice(0, 8) ?? 'unknown'})`,
-          );
-        }
-        // Progress update so UI advances even on a cache hit.
-        const cachedFiles = chunkFiles.length;
-        onProgress({
-          phase: 'parsing',
-          // Parse phase covers 20-70 (50 points). Deferred extraction below
-          // takes 70-95 so the UI advances through the (potentially long)
-          // resolution stages instead of holding at 82 (M2 from PR #1693
-          // review).
-          percent: Math.round(20 + ((filesParsedSoFar + cachedFiles) / totalParseable) * 50),
-          message: `Parsing chunk ${chunkIdx + 1}/${numChunks} (cache)...`,
-          stats: {
-            filesProcessed: filesParsedSoFar + cachedFiles,
-            totalFiles: totalParseable,
-            nodesCreated: graph.nodeCount,
-          },
-        });
-        // Restore the chunk's durable ParsedFile shards into the run-scoped
-        // store so scope-resolution finds full coverage with ZERO main-thread
-        // re-parse. A verbatim byte copy — byte-identical to a cold run.
-        if (durableHit && durableParsedFileDir && parsedFileStorePath && chunkHash) {
-          const restored = await restoreDurableParsedFileShard(
-            durableParsedFileDir,
-            parsedFileStorePath,
-            chunkHash,
-          );
-          if (restored === 0) {
-            logger.warn(
-              `parsedfile-cache: durable shards missing for cached chunk ` +
-                `${chunkHash.slice(0, 8)} — scope-resolution will re-extract these files`,
-            );
-          }
-        }
-        await applyChunkResults(chunkWorkerData, chunkIdx, chunkFiles, chunkStartMs);
-      } else {
-        // Cache miss: dispatch to workers, capture the raw results, store
-        // them under the chunk hash for the next run.
-        chunkCacheMisses++;
-        if (durableParsedFileDir !== undefined && chunkHash !== null) {
-          try {
-            await prepareDurableParsedFileChunk(durableParsedFileDir, chunkHash);
-          } catch (err) {
-            // The durable store is an optimization — degrade like the restore
-            // path does instead of failing the analyze. Workers recreate the
-            // directory on write, so at worst the old generation lingers.
-            logger.warn(
-              { err, chunkHash: chunkHash.slice(0, 8) },
-              'parsedfile-cache: could not reset durable chunk generation; continuing',
-            );
-          }
-        }
-        const progressForChunk = (current: number, _total: number, filePath: string) => {
-          const globalCurrent = filesParsedSoFar + current;
-          // Parse phase covers 20-70 (M2). Deferred extraction handles 70-95.
-          const parsingProgress = 20 + (globalCurrent / totalParseable) * 50;
-          onProgress({
-            phase: 'parsing',
-            percent: Math.round(parsingProgress),
-            message: `Parsing chunk ${chunkIdx + 1}/${numChunks}...`,
-            detail: filePath,
-            stats: {
-              filesProcessed: globalCurrent,
-              totalFiles: totalParseable,
-              nodesCreated: graph.nodeCount,
-            },
-          });
-        };
-        const activeWorkerPool = getOrCreateWorkerPool();
-        // Worker path — PIPELINE: kick off this chunk's dispatch, merge the
-        // PREVIOUS chunk while these workers parse, then park this chunk for
-        // the next iteration to merge (overlapping its parse). The deferred
-        // merge + parse-cache write-guard + aggregation all run in
-        // `finalizeWorkerChunk`, in chunk order. The pool is the sole parse
-        // path — `getOrCreateWorkerPool` returns a pool or throws.
-        const dispatchPromise = dispatchChunkParse(
-          chunkFiles,
-          activeWorkerPool,
-          progressForChunk,
-          undefined,
-          chunkHash ?? undefined,
-        );
-        // Mark handled so a rejection during the overlap drain below isn't
-        // flagged as unhandled; the `await` re-throws it for real handling.
-        dispatchPromise.catch(() => {});
-        if (pendingWorkerChunk) {
-          await finalizeWorkerChunk(pendingWorkerChunk);
-          pendingWorkerChunk = null;
-        }
-        let chunkResults: ParseWorkerResult[];
-        try {
-          chunkResults = await dispatchPromise;
-        } catch (err) {
-          if (!(err instanceof WorkerPoolInitializationError)) throw err;
-          // Every worker crashed during startup and the pool's bounded
-          // self-heal was exhausted. Fail fast (#1741) — there is no sequential
-          // parser to degrade to. `handleWorkerStartupFailure` always throws, so
-          // `chunkResults` stays definitely assigned for the parked chunk below.
-          handleWorkerStartupFailure(err);
-        }
-        pendingWorkerChunk = {
-          rawResults: chunkResults,
+      const selection = chunkFiles.map((file) => {
+        const contentHash = fileContentHash(file.content);
+        recordSourceHash?.(file.path, contentHash);
+        const key = parseCache
+          ? computeFileResultKey(
+              file.path,
+              contentHash,
+              parseCache.identity,
+              options?.pdg === true
+                ? {
+                    pdg: true,
+                    maxFunctionLines:
+                      options?.pdgMaxFunctionLines ?? DEFAULT_PDG_MAX_FUNCTION_LINES,
+                  }
+                : false,
+              file.parseContext,
+            )
+          : '';
+        if (parseCache) parseCache.usedKeys.add(key);
+        return { key, path: file.path };
+      });
+      const hits = parseCache
+        ? await loadParseCacheFiles(parseCache, selection, parsedFileStorePath)
+        : new Map<string, ParseWorkerResult>();
+      const misses: ParseWorkerInput[] = [];
+      for (let i = 0; i < chunkFiles.length; i++) {
+        if (!hits.has(selection[i].key))
+          misses.push({ ...chunkFiles[i], ...(parseCache ? { cacheKey: selection[i].key } : {}) });
+      }
+      parseCacheHitFileCount += hits.size;
+      reparsedFileCount += misses.length;
+      if (hits.size) chunkCacheHits++;
+      if (misses.length) chunkCacheMisses++;
+      if (misses.length === 0) {
+        roundEntries.push({
+          kind: 'hit',
           chunkIdx,
-          chunkHash,
-          chunkFiles,
+          fileCount: chunkFiles.length,
           chunkStartMs,
-        };
+          cachedRaw: selection.map((file) => hits.get(file.key)!),
+        });
+        reportParsingProgress(
+          queuedFilesSoFar + chunkFiles.length,
+          `Parsing chunk ${chunkIdx + 1}/${numChunks} (cache)...`,
+        );
+      } else {
+        roundEntries.push({
+          kind: 'miss',
+          chunkIdx,
+          chunkFiles: misses,
+          fileCount: chunkFiles.length,
+          chunkStartMs,
+          ...(parseCache ? { selection, hits } : {}),
+        });
       }
+      const roundIsFull = roundBudget.addChunk(chunkFiles.map((file) => file.content));
+      queuedFilesSoFar += chunkFiles.length;
+
+      // One cap, on what the main thread is holding. That bounds the worker
+      // round too, since a round's dispatched bytes are a subset of its
+      // buffered bytes.
+      if (roundIsFull) await closeRound();
 
       // (Per-chunk aggregation + parse-cache write + throughput log now run in
       // `applyChunkResults` / `finalizeWorkerChunk` — see the merge-pipelining
@@ -1205,11 +1384,13 @@ export async function runChunkedParseAndResolve(
       // scope-resolution phase, RING4-2 #943.)
     }
 
-    // Drain the final parked worker chunk — the last pipelined chunk has no
-    // successor to overlap its merge with, so merge + finalize it here.
-    if (pendingWorkerChunk) {
-      await finalizeWorkerChunk(pendingWorkerChunk);
-      pendingWorkerChunk = null;
+    // Drain the tail: close the partially-filled round, then drain the round
+    // it parked — the last round has no successor to overlap its merge with.
+    if (roundEntries.length > 0) await closeRound();
+    if (pendingRound) {
+      const last = pendingRound;
+      pendingRound = null;
+      await drainRound(last);
     }
 
     if (isDev && parseCache && (chunkCacheHits > 0 || chunkCacheMisses > 0)) {
@@ -1235,6 +1416,9 @@ export async function runChunkedParseAndResolve(
     const deferredProfile = isDeferredResolutionProfileEnabled();
     if (deferredProfile) {
       logDeferredProfile(`deferred band start: routes=${allExtractedRoutes.length}`);
+    }
+    if (postParseLanguages.size > 0) {
+      await runPostParseHooks(postParseLanguages, getProvider, { graph, model, repoPath });
     }
     // Populate `exportedTypeMap` from the in-progress graph so the post-parse
     // enrichment pass (enrichExportedTypeMap) sees cross-file export types.
@@ -1277,8 +1461,23 @@ export async function runChunkedParseAndResolve(
           `processRoutesFromExtracted: ${ms.toFixed(0)}ms (${allExtractedRoutes.length} routes)`,
       );
     }
+  } catch (error) {
+    parseFailure = error;
+    parsingFailed = true;
+    throw error;
   } finally {
-    await workerPool?.terminate();
+    try {
+      await workerPool?.terminate();
+    } catch (drainError) {
+      if (parsingFailed) {
+        throw new AggregateError(
+          [parseFailure, drainError],
+          `Parsing failed (${parseFailure instanceof Error ? parseFailure.message : String(parseFailure)}) and native workers have not drained`,
+          { cause: parseFailure },
+        );
+      }
+      throw drainError;
+    }
   }
 
   // Fetch calls + ORM queries were already extracted inside each worker
@@ -1316,6 +1515,110 @@ export async function runChunkedParseAndResolve(
     for (const [fp, exports] of graphExports) exportedTypeMap.set(fp, exports);
   }
 
+  const routeFilePaths = new Set(allPaths);
+  const routeResolutionConfigs = new Map<SupportedLanguages, unknown>();
+  const resolutionFilePaths = new Set<string>();
+  for (const facts of [
+    allRouteFacts,
+    allFetchWrapperDefs,
+    allFetchWrapperCalls,
+    allFetchWrapperReexports,
+  ] as const)
+    for (const { filePath } of facts) resolutionFilePaths.add(filePath);
+  for (const filePath of resolutionFilePaths) {
+    const language = getLanguageFromFilename(filePath);
+    if (language === null || routeResolutionConfigs.has(language)) continue;
+    const resolver = SCOPE_RESOLVERS.get(language);
+    routeResolutionConfigs.set(
+      language,
+      capturedResolutionConfigs?.has(language)
+        ? capturedResolutionConfigs.get(language)
+        : resolver?.loadResolutionConfig === undefined
+          ? undefined
+          : await resolver.loadResolutionConfig(repoPath),
+    );
+  }
+  let routeResolutionFiles = allParsedFiles;
+  const resolveRouteModuleTargets = (
+    fromFile: string,
+    moduleSpecifier: string,
+    parsedImport?: ParsedImport,
+  ): readonly string[] => {
+    const language = getLanguageFromFilename(fromFile);
+    if (language === null) return [];
+    const target = SCOPE_RESOLVERS.get(language)?.resolveImportTarget(
+      moduleSpecifier,
+      fromFile,
+      routeFilePaths,
+      routeResolutionConfigs.get(language),
+      { parsedFiles: routeResolutionFiles, ...(parsedImport ? { parsedImport } : {}) },
+    );
+    if (typeof target === 'string') return [target];
+    return target ?? [];
+  };
+  const resolveRouteImportTargets = (
+    parsedImport: ParsedImport,
+    fromFile: string,
+  ): readonly string[] =>
+    resolveRouteModuleTargets(fromFile, parsedImport.targetRaw ?? '', parsedImport);
+
+  const resolvedFetchWrappers = resolveFetchWrapperTargets(
+    allFetchWrapperDefs,
+    allFetchWrapperCalls,
+    resolveRouteModuleTargets,
+    allFetchWrapperReexports,
+  );
+  allFetchWrapperDefs = resolvedFetchWrappers.definitions;
+  allFetchWrapperCalls = resolvedFetchWrappers.calls;
+
+  // User route configuration is applied here, on the main thread: workers only
+  // emit configuration-free candidates, so a config change never stales the
+  // parse cache.
+  const routeHookConfig = options?.routeHookConfig;
+
+  // A resolver's identity defines a fact family, including providers sharing
+  // one language implementation. Shared ingestion never inspects the payload.
+  const routeFactGroups = new Map<
+    NonNullable<LanguageProvider['resolveRouteFacts']>,
+    typeof allRouteFacts
+  >();
+  for (const file of allRouteFacts) {
+    const resolve = getProviderForFile(file.filePath)?.resolveRouteFacts;
+    if (!resolve) continue;
+    const group = routeFactGroups.get(resolve) ?? [];
+    group.push(file);
+    routeFactGroups.set(resolve, group);
+  }
+  const resolvedRoutesByFile = new Map<string, ExtractedDecoratorRoute[]>();
+  for (const [resolve, files] of routeFactGroups) {
+    for (const route of resolve(files, {
+      resolveImportTargets: resolveRouteModuleTargets,
+      routeHookConfig,
+    })) {
+      const routes = resolvedRoutesByFile.get(route.filePath) ?? [];
+      routes.push(route);
+      resolvedRoutesByFile.set(route.filePath, routes);
+    }
+  }
+  // Preserve the capture slot across sub-batch, chunk and cache boundaries.
+  // Insert before path expansion can change the decorator array's positions.
+  const routesAtPosition = new Map<number, ExtractedDecoratorRoute[]>();
+  for (const file of allRouteFacts) {
+    const routes = resolvedRoutesByFile.get(file.filePath);
+    if (!routes) continue;
+    const slot = routesAtPosition.get(file.routePosition) ?? [];
+    for (const route of routes) slot.push(route);
+    routesAtPosition.set(file.routePosition, slot);
+    resolvedRoutesByFile.delete(file.filePath);
+  }
+  const withResolvedRoutes: ExtractedDecoratorRoute[] = [];
+  for (let index = 0; index <= allDecoratorRoutes.length; index++) {
+    for (const route of routesAtPosition.get(index) ?? []) withResolvedRoutes.push(route);
+    if (index < allDecoratorRoutes.length) withResolvedRoutes.push(allDecoratorRoutes[index]);
+  }
+  allDecoratorRoutes.length = 0;
+  for (const route of withResolvedRoutes) allDecoratorRoutes.push(route);
+
   // FastAPI router-prefix resolution (cross-file).
   //
   // #2391: resolve non-literal FastAPI decorator route paths (imported/composed
@@ -1324,11 +1627,27 @@ export async function runChunkedParseAndResolve(
   // carries `routePathExpr`/`routePathOperands` and an empty `routePath`; we fold
   // the operands against the repo-wide, file-path-keyed constant map. On failure
   // we DROP the route (KTD5 skip floor) rather than emit a phantom `POST /`.
+  //
+  // Built (and prepared) UNCONDITIONALLY when anything was harvested, because
+  // the map is also handed to downstream phases on `ParseOutput.moduleConstants`
+  // — `springDestinations` folds broker-address constants against exactly the
+  // same table. Preparation runs exactly once, here, on one map, before either
+  // consumer folds. Deferring it into each consumer instead would need
+  // `prepareRouteConstants` to be safe to call twice — it materializes deferred
+  // wildcard bindings IN PLACE — or would leave whichever consumer ran first
+  // folding against unprepared constants. Neither is worth the coupling; the
+  // cost here is one pass over the harvested constants of a repo that has some.
+  const repoConstants = new Map<string, ModuleConstants>();
+  for (const { filePath, constants } of allModuleConstants) {
+    repoConstants.set(filePath, constants);
+  }
+  if (repoConstants.size > 0) {
+    // Let each language prepare only its own constants slice before folding.
+    // This is where deferred wildcard bindings can be materialized once per
+    // provider without naming a language in the shared parse phase.
+    prepareRouteConstantsByProvider(repoConstants, getProviderForFile);
+  }
   if (allDecoratorRoutes.some((dr) => dr.routePathExpr !== undefined)) {
-    const repoConstants = new Map<string, ModuleConstants>();
-    for (const { filePath, constants } of allModuleConstants) {
-      repoConstants.set(filePath, constants);
-    }
     const resolvedRoutes: ExtractedDecoratorRoute[] = [];
     let skipped = 0;
     for (const dr of allDecoratorRoutes) {
@@ -1336,8 +1655,15 @@ export async function runChunkedParseAndResolve(
         resolvedRoutes.push(dr);
         continue;
       }
+      // Provider-driven fold (#2980): languages with qualified-ref semantics
+      // (Java `ApiPaths.X` / `com.example.ApiPaths.X`) fold through their
+      // provider hook; everything else uses the shared language-agnostic
+      // operand fold. No language names in the shared layer.
+      const fold = getProviderForFile(dr.filePath)?.foldRoutePathOperands;
       const value = dr.routePathOperands
-        ? resolveOperands(dr.filePath, dr.routePathOperands, repoConstants)
+        ? fold
+          ? fold(dr.filePath, dr.routePathOperands, repoConstants)
+          : resolveOperands(dr.filePath, dr.routePathOperands, repoConstants)
         : null;
       if (value === null) {
         skipped++;
@@ -1407,11 +1733,9 @@ export async function runChunkedParseAndResolve(
       m.set(alias.localName, alias.moduleKeyLong);
     }
 
-    // Two parallel maps: long-key (precise) and short-key (basename
-    // fallback). Long-key entries are preferred when the file's own long
-    // key matches; short-key entries match any file with that basename and
-    // remain the fallback when no long key is known (e.g. Shape A includes
-    // without a corresponding import statement).
+    // Exact-file matches handle import-resolved mounts (including nested
+    // routers). These long/short maps preserve the older fallback for mounts
+    // whose import cannot be resolved to one file.
     const prefixesByLongKey = new Map<string, Set<string>>();
     const prefixesByShortKey = new Map<string, Set<string>>();
     // Constructor prefixes are `router`-only (the apply gate below and the
@@ -1419,6 +1743,13 @@ export async function runChunkedParseAndResolve(
     // flat file-key → prefix map suffices — mirrors the group layer's shape.
     const constructorPrefixesByLongKey = new Map<string, string>();
     const constructorPrefixesByShortKey = new Map<string, string>();
+    const { prefixesByFile, resolvedIncludes } = resolveFastAPIRouterPrefixes(
+      allPaths,
+      allRouterIncludes,
+      allRouterImports,
+      allRouterModuleAliases,
+      allRouterConstructorPrefixes,
+    );
 
     const recordPrefix = (target: Map<string, Set<string>>, key: string, prefix: string): void => {
       let set = target.get(key);
@@ -1430,6 +1761,9 @@ export async function runChunkedParseAndResolve(
     };
 
     for (const inc of allRouterIncludes) {
+      // Unprefixed includes only exist as propagation edges; recording `''`
+      // here would shadow a real short-key prefix for the same module.
+      if (resolvedIncludes.has(inc) || !inc.prefix) continue;
       // Shape A: `<module>.router`. The worker emits `routerExpr` already
       // including `.router`, so split it back. We only know a short module
       // key here — the call site doesn't carry the dotted package path. If
@@ -1460,6 +1794,7 @@ export async function runChunkedParseAndResolve(
     }
 
     if (
+      prefixesByFile.size > 0 ||
       prefixesByLongKey.size > 0 ||
       prefixesByShortKey.size > 0 ||
       allRouterConstructorPrefixes.length > 0
@@ -1500,15 +1835,17 @@ export async function runChunkedParseAndResolve(
           expanded.push(dr);
           continue;
         }
-        // Long-key lookup first; only fall back to the short key when no
-        // long-key prefix targets this file. This avoids prefix leakage
-        // between e.g. `api/users.py` and `admin/users.py`.
+        // Exact file matches plus the legacy long/short fallback for mounts
+        // whose import could not be resolved.
         const longKey = fileLongKey(dr.filePath);
         const longPrefixes = longKey ? prefixesByLongKey.get(longKey) : undefined;
         const shortPrefixes = longPrefixes
           ? undefined
           : prefixesByShortKey.get(fileShortKey(dr.filePath));
-        const prefixes = longPrefixes ?? shortPrefixes;
+        const prefixes = mergeMountPrefixes(
+          prefixesByFile.get(dr.filePath.replace(/\\/g, '/')),
+          longPrefixes ?? shortPrefixes,
+        );
         // Constructor prefixes are keyed like include_router prefixes:
         // long-key entries are precise, while short-key entries are only
         // valid for repo-root/single-segment files where `fileLongKey`
@@ -1558,19 +1895,116 @@ export async function runChunkedParseAndResolve(
     'parse-impl-return',
     `exportedTypeMap=${exportedTypeMap.size} parsedFiles=${allParsedFiles.length} nodes=${graph.nodeCount}`,
   );
+  // Route files whose handlers resolve through imports: data route tables, and
+  // routes of a language that resolves its own handlers (`resolveRouteHandler`).
+  // Both need the file's parsed imports and its language's resolution config.
+  const dataRouteFilePaths = new Set(
+    allDecoratorRoutes
+      .filter(
+        (route) =>
+          route.source === DATA_ROUTE_TABLE_SOURCE ||
+          getProviderForFile(route.filePath)?.resolveRouteHandler !== undefined,
+      )
+      .map((route) => route.filePath),
+  );
+  for (const filePath of dataRouteFilePaths) {
+    const language = getLanguageFromFilename(filePath);
+    if (language === null || routeResolutionConfigs.has(language)) continue;
+    const resolver = SCOPE_RESOLVERS.get(language);
+    routeResolutionConfigs.set(
+      language,
+      capturedResolutionConfigs?.has(language)
+        ? capturedResolutionConfigs.get(language)
+        : await resolver?.loadResolutionConfig?.(repoPath),
+    );
+  }
+  const resolveRouteImportTarget = (
+    parsedImport: ParsedImport,
+    fromFile: string,
+  ): string | null => {
+    const targets = resolveRouteImportTargets(parsedImport, fromFile);
+    return targets.length === 1 ? targets[0] : null;
+  };
+  if (parsedFileStorePath !== undefined && dataRouteFilePaths.size > 0) {
+    const byPath = await loadParsedFilesForPaths(parsedFileStorePath, dataRouteFilePaths);
+    for (const parsed of allParsedFiles) {
+      if (dataRouteFilePaths.has(parsed.filePath)) byPath.set(parsed.filePath, parsed);
+    }
+    routeResolutionFiles = [...byPath.values()];
+    const directTargets = new Set<string>();
+    for (const parsed of routeResolutionFiles) {
+      for (const parsedImport of parsed.parsedImports) {
+        const target = resolveRouteImportTarget(parsedImport, parsed.filePath);
+        if (target !== null) directTargets.add(target);
+      }
+    }
+    const importedFiles = await loadParsedFilesForPaths(parsedFileStorePath, directTargets);
+    for (const parsed of importedFiles.values()) byPath.set(parsed.filePath, parsed);
+    routeResolutionFiles = [...byPath.values()];
+  }
   // Part 2 (#2138): resolve each route's handler to a real symbol UID now that
   // the model is fully populated and decorator-route prefixes are finalized.
+  const routeSourceTexts = new Map<string, string | undefined>();
+  const routeSourceTextFor = (filePath: string): string | undefined => {
+    if (!routeSourceTexts.has(filePath)) {
+      try {
+        routeSourceTexts.set(filePath, fs.readFileSync(path.join(repoPath, filePath), 'utf-8'));
+      } catch {
+        routeSourceTexts.set(filePath, undefined);
+      }
+    }
+    return routeSourceTexts.get(filePath);
+  };
+  routeResolutionFiles = routeResolutionFiles.map((parsed) => {
+    if (!dataRouteFilePaths.has(parsed.filePath)) return parsed;
+    const language = getLanguageFromFilename(parsed.filePath);
+    const resolveBinding =
+      language === null ? undefined : SCOPE_RESOLVERS.get(language)?.resolveImportBinding;
+    if (!resolveBinding) return parsed;
+    return {
+      ...parsed,
+      parsedImports: parsed.parsedImports.map((parsedImport) =>
+        resolveBinding(
+          parsedImport,
+          () => resolveRouteImportTargets(parsedImport, parsed.filePath),
+          routeSourceTextFor,
+        ),
+      ),
+    };
+  });
+  const selectedRoutes = new Set<ExtractedRoute | ExtractedDecoratorRoute>();
   const routeHandlerSymbols = resolveRouteHandlerSymbols(
     model,
     allExtractedRoutes,
     allDecoratorRoutes,
+    {
+      files: routeResolutionFiles,
+      resolveImportTarget: resolveRouteImportTarget,
+      resolveImportTargets: resolveRouteImportTargets,
+      providerRouteHandler: (filePath) => getProviderForFile(filePath)?.resolveRouteHandler,
+      routeHookConfig,
+      isExportedSymbol: (nodeId: string) => graph.getNode(nodeId)?.properties.isExported === true,
+      nodeStartLine: (id) => {
+        const n = graph.getNode(id);
+        return typeof n?.properties.startLine === 'number' ? n.properties.startLine : undefined;
+      },
+      // Fresh and cached parse-worker results carry callable start columns in memory.
+      // Routes use them before persisting handlerSymbolId and the HANDLES_ROUTE edge.
+      nodeStartColumn: (id) => {
+        const n = graph.getNode(id);
+        return typeof n?.properties.startColumn === 'number' ? n.properties.startColumn : undefined;
+      },
+    },
+    selectedRoutes,
   );
   return {
     exportedTypeMap,
     allFetchCalls,
     allFetchWrapperDefs,
+    allFetchWrapperCalls,
     allExtractedRoutes,
     allDecoratorRoutes,
+    selectedRoutes,
     allToolDefs,
     allORMQueries,
     bindingAccumulator,
@@ -1580,11 +2014,24 @@ export async function runChunkedParseAndResolve(
     // no pool was needed: a warm all-cache-hit run replays cached worker output
     // without spawning workers, or there were no parseable files.
     usedWorkerPool: workerPool !== undefined,
+    // Exact number of files sent through workers on parse-cache misses. A
+    // changed file can invalidate its whole content-addressed chunk, so this
+    // is intentionally measured at dispatch time rather than inferred from
+    // the git/hash diff.
+    reparsedFileCount,
+    fileParseContexts,
+    parseCacheHitFileCount,
     // Per-file ParsedFile artifacts produced by workers' calls to
     // `extractParsedFile`. Consumed by scope-resolution as a re-extraction
     // cache: when the file's ParsedFile is here, scope-resolution skips its own
     // `extractParsedFile` call.
     parsedFiles: allParsedFiles,
-    parserCoverage,
+    contentLanguageByPath,
+    // Repo-wide, file-path-keyed constants, already through each provider's
+    // `prepareRouteConstants` hook. Empty when no provider harvests constants
+    // for the languages in this repo.
+    moduleConstants: repoConstants,
+    scopeExtractionFailures: [...scopeExtractionFailures].sort(),
+    unavailableScopeLanguageFiles,
   };
 }

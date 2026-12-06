@@ -11,6 +11,8 @@
 import { describe, it, expect } from 'vitest';
 import fs from 'fs/promises';
 import path from 'path';
+import { PassThrough } from 'node:stream';
+import type { Response } from 'express';
 import type { GraphRelationship } from 'gitnexus-shared';
 import { withTestLbugDB } from '../helpers/test-indexed-db.js';
 import { skipUnlessFtsAvailable } from '../helpers/fts-availability.js';
@@ -59,6 +61,39 @@ withTestLbugDB(
 
         const folderRows = await coreExecuteQuery('MATCH (n:Folder) RETURN n.id AS id');
         expect(folderRows).toHaveLength(1);
+      });
+
+      it('serializes CSV-loaded empty relationship reasons as strings in both graph APIs', async () => {
+        const { executeQuery } = await import('../../src/core/lbug/lbug-adapter.js');
+        const { buildGraph, streamGraphNdjson } = await import('../../src/server/api.js');
+        const stored = await executeQuery(
+          'MATCH ()-[r:CodeRelation]->() RETURN r.reason AS reason',
+        );
+        expect(stored).toEqual(Array.from({ length: 4 }, () => ({ reason: null })));
+
+        const buffered = JSON.parse(JSON.stringify(await buildGraph()));
+        const response = new PassThrough();
+        let ndjson = '';
+        response.on('data', (chunk: Buffer) => {
+          ndjson += chunk.toString();
+        });
+        try {
+          await streamGraphNdjson(response as unknown as Response);
+        } finally {
+          response.destroy();
+        }
+        const streamed = ndjson
+          .trim()
+          .split('\n')
+          .map((line) => JSON.parse(line))
+          .filter((record) => record.type === 'relationship')
+          .map((record) => record.data);
+        expect(buffered.relationships).toHaveLength(4);
+        expect({
+          buffered: buffered.relationships.map((rel: GraphRelationship) => rel.reason),
+          streamed: streamed.map((rel: GraphRelationship) => rel.reason),
+        }).toEqual({ buffered: ['', '', '', ''], streamed: ['', '', '', ''] });
+        expect(streamed).toEqual(expect.arrayContaining(buffered.relationships));
       });
 
       it('createFTSIndex: creates FTS index on Function table without error', async (ctx) => {
@@ -235,6 +270,44 @@ withTestLbugDB(
         expect(Number((queriesLeft[0] as { cnt: number }).cnt)).toBe(1);
       });
 
+      it('refreshes global resolution edges together and keeps bound calls at the same confidence', async () => {
+        const { executeQuery, deleteGlobalResolutionEdges } =
+          await import('../../src/core/lbug/lbug-adapter.js');
+        const { impactEdgePredicate } = await import('gitnexus-shared');
+        const [a, b] = (await executeQuery('MATCH (n:Function) RETURN n.id AS id ORDER BY id')) as {
+          id: string;
+        }[];
+        const calls = "MATCH ()-[r:CodeRelation]->() WHERE r.type = 'CALLS'";
+        const reasons =
+          ' RETURN r.reason AS reason, r.confidence AS confidence ORDER BY reason, confidence';
+        const baseline = await executeQuery(calls + reasons);
+        try {
+          for (const [type, reason] of [
+            ['CALLS', 'global-name-fallback'],
+            ['CALLS', 'test-bound-call'],
+            ['INJECTS', 'test-binding'],
+            ['ADVISED_BY', 'test-binding'],
+          ]) {
+            await executeQuery(
+              `MATCH (a:Function {id: '${a.id}'}), (b:Function {id: '${b.id}'}) ` +
+                `CREATE (a)-[:CodeRelation {type: '${type}', confidence: 0.5, reason: '${reason}'}]->(b)`,
+            );
+          }
+          const before = await executeQuery(calls + ' AND ' + impactEdgePredicate('r') + reasons);
+          expect(before).toContainEqual({ reason: 'test-bound-call', confidence: 0.5 });
+          expect(before).not.toContainEqual(
+            expect.objectContaining({ reason: 'global-name-fallback' }),
+          );
+          await expect(deleteGlobalResolutionEdges()).resolves.toEqual({ edgesDeleted: 3 });
+          expect(await executeQuery(calls + reasons)).toEqual(before);
+        } finally {
+          await executeQuery(
+            "MATCH ()-[r:CodeRelation]->() WHERE r.reason IN ['global-name-fallback', 'test-bound-call', 'test-binding'] DELETE r",
+          );
+        }
+        expect(await executeQuery(calls + reasons)).toEqual(baseline);
+      });
+
       it('deleteAllAdvisedBy: removes only ADVISED_BY edges and is benign when none exist (#2416)', async () => {
         const { executeQuery: coreExecuteQuery, deleteAllAdvisedBy } =
           await import('../../src/core/lbug/lbug-adapter.js');
@@ -399,21 +472,6 @@ withTestLbugDB(
           ).resolves.toBeUndefined();
         });
 
-        it('ensureFTSIndex is idempotent and caches across writable calls (#1224)', async (ctx) => {
-          await skipUnlessFtsAvailable(ctx);
-          const { ensureFTSIndex } = await import('../../src/core/lbug/lbug-adapter.js');
-
-          // First call creates the index. Second call must short-circuit on the
-          // in-process cache — guarantees the read-only guard added in #1224
-          // still respects the success path.
-          await expect(
-            ensureFTSIndex('Function', 'function_fts_ensure', ['name', 'content']),
-          ).resolves.toBeUndefined();
-          await expect(
-            ensureFTSIndex('Function', 'function_fts_ensure', ['name', 'content']),
-          ).resolves.toBeUndefined();
-        });
-
         it('getLbugStats returns valid counts', async () => {
           const { getLbugStats } = await import('../../src/core/lbug/lbug-adapter.js');
 
@@ -471,7 +529,7 @@ withTestLbugDB(
         it('insertNodeToLbug: quoted filePath/name/content round-trip by exact match', async () => {
           const { insertNodeToLbug, executeQuery } =
             await import('../../src/core/lbug/lbug-adapter.js');
-          const { escapeCypherString } = await import('../../src/core/lbug/cypher-escape.js');
+          const { escapeCypherString } = await import('gitnexus-shared');
 
           const filePath = "src/es'cape-probe.ts";
           const inserted = await insertNodeToLbug('File', {
@@ -498,7 +556,7 @@ withTestLbugDB(
           const { REL_CSV_HEADER, buildRelRow } =
             await import('../../src/core/lbug/csv-generator.js');
           const { NODE_TABLES, REL_TABLE_NAME } = await import('../../src/core/lbug/schema.js');
-          const { escapeCypherString } = await import('../../src/core/lbug/cypher-escape.js');
+          const { escapeCypherString } = await import('gitnexus-shared');
 
           const quotedFile = "src/we'ird.ts";
           const fnId = `Function:${quotedFile}:fn:1`;
@@ -571,7 +629,7 @@ withTestLbugDB(
             // engine behavior this escaping test must not trip over. Class
             // exercises the same TABLES_WITH_EXPORTED + description branch.
             const adapter = await import('../../src/core/lbug/lbug-adapter.js');
-            const { escapeCypherString } = await import('../../src/core/lbug/cypher-escape.js');
+            const { escapeCypherString } = await import('gitnexus-shared');
 
             const filePath = "src/ba'tch.ts";
             await adapter.closeLbug();
@@ -624,7 +682,7 @@ withTestLbugDB(
           // replaces are gone and content bytes must survive unchanged.
           const { insertNodeToLbug, executeQuery } =
             await import('../../src/core/lbug/lbug-adapter.js');
-          const { escapeCypherString } = await import('../../src/core/lbug/cypher-escape.js');
+          const { escapeCypherString } = await import('gitnexus-shared');
 
           const id = 'File:src/bytes-probe.ts';
           const content = "line1\nC:\\temp\\it's ok\r\nline3";

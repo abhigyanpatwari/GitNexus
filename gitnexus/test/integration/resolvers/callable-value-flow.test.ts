@@ -1,13 +1,18 @@
-import { describe, expect, it } from 'vitest';
+import { runtimeParseIdentity } from '../../helpers/runtime-parse-identity.js';
+import { describe, expect, it, vi } from 'vitest';
 import fs from 'node:fs';
 import os from 'node:os';
 import path from 'node:path';
 import { SupportedLanguages } from 'gitnexus-shared';
 import { providers } from '../../../src/core/ingestion/languages/index.js';
-import { getRelationships, runPipelineFromRepo, type PipelineOptions } from './helpers.js';
+import * as definitionIds from '../../../src/core/ingestion/scope-resolution/utils/definition-id.js';
+import {
+  getRelationships,
+  runPipelineFromRepo,
+  type PipelineOptions,
+} from '../../integration/resolvers/helpers.js';
 import {
   loadParseCache,
-  PARSE_CACHE_VERSION,
   saveParseCache,
   type ParseCache,
 } from '../../../src/storage/parse-cache.js';
@@ -16,11 +21,15 @@ import {
   pruneAndSaveDurableParsedFileStore,
 } from '../../../src/storage/parsedfile-store.js';
 
+const parseIdentity = await runtimeParseIdentity();
+
+type CallableFlowCoverage = 'matrix' | 'dedicated' | 'not-applicable';
+
 const CALLABLE_FLOW_PROVIDER_COVERAGE = {
   [SupportedLanguages.JavaScript]: 'matrix',
   [SupportedLanguages.TypeScript]: 'dedicated',
   [SupportedLanguages.Python]: 'matrix',
-  [SupportedLanguages.Java]: 'matrix',
+  [SupportedLanguages.Java]: 'dedicated',
   [SupportedLanguages.C]: 'dedicated',
   [SupportedLanguages.CPlusPlus]: 'dedicated',
   [SupportedLanguages.CSharp]: 'matrix',
@@ -33,7 +42,14 @@ const CALLABLE_FLOW_PROVIDER_COVERAGE = {
   [SupportedLanguages.Dart]: 'matrix',
   [SupportedLanguages.Vue]: 'matrix',
   [SupportedLanguages.Cobol]: 'matrix',
-} as const satisfies Record<SupportedLanguages, 'matrix' | 'dedicated'>;
+  [SupportedLanguages.Zig]: 'matrix',
+  // Objective-C message sends are resolved by its ScopeResolver. The provider
+  // does not emit callable-value-flow captures in this MVP.
+  [SupportedLanguages.ObjectiveC]: 'not-applicable',
+  // R calls are resolved by its ScopeResolver. The provider does not emit
+  // callable-value-flow captures (no synthesizeCallableFlowCaptures use).
+  [SupportedLanguages.R]: 'not-applicable',
+} as const satisfies Record<SupportedLanguages, CallableFlowCoverage>;
 
 const PROVIDER_FLOW_CASES = [
   {
@@ -64,23 +80,7 @@ second = first
 invoke(second)
 `,
   },
-  {
-    language: SupportedLanguages.Java,
-    extension: 'java',
-    caller: 'invoke',
-    target: 'target',
-    source: `
-class Demo {
-  static void target() {}
-  static void invoke(Runnable callback) { callback.run(); }
-  static void main(String[] args) {
-    Runnable first = Demo::target;
-    Runnable second = first;
-    invoke(second);
-  }
-}
-`,
-  },
+
   {
     language: SupportedLanguages.Kotlin,
     extension: 'kt',
@@ -251,6 +251,21 @@ PROCEDURE DIVISION.
 END PROGRAM TARGET.
 `,
   },
+  {
+    language: SupportedLanguages.Zig,
+    extension: 'zig',
+    caller: 'invoke',
+    target: 'target',
+    source: `
+fn target() void {}
+fn invoke(callback: *const fn () void) void { callback(); }
+pub fn main() void {
+    const first = target;
+    const second = first;
+    invoke(second);
+}
+`,
+  },
 ] as const;
 
 async function runSource(extension: string, source: string, options: PipelineOptions = {}) {
@@ -283,7 +298,13 @@ function callableCallSiteLines(
         edge.target === target &&
         edge.rel.reason === 'callable-value-flow',
     )
-    .map((edge) => Number(edge.rel.id.match(/:(\d+):(\d+)$/)?.[1]))
+    .map((edge) =>
+      Number(
+        edge.rel.id
+          .slice(edge.rel.id.lastIndexOf(edge.rel.targetId) + edge.rel.targetId.length)
+          .match(/^:(\d+):\d+(?::\d+:\d+)?$/)?.[1],
+      ),
+    )
     .sort((left, right) => left - right);
 }
 
@@ -302,7 +323,12 @@ function callableTargetQualifiedNames(
 ): string[] {
   return getRelationships(result, 'CALLS')
     .filter((edge) => edge.source === source && edge.rel.reason === 'callable-value-flow')
-    .map((edge) => result.graph.getNode(edge.rel.targetId)?.properties.qualifiedName ?? edge.target)
+    .map((edge) => {
+      const qualifiedName = result.graph.getNode(edge.rel.targetId)?.properties.qualifiedName;
+      if (qualifiedName == null) return edge.target;
+      if (typeof qualifiedName !== 'string') throw new Error('Expected a string qualified name');
+      return qualifiedName;
+    })
     .sort();
 }
 
@@ -323,6 +349,16 @@ describe('callable value flow', () => {
     );
   });
 
+  it('does not overstate Objective-C callable-value-flow coverage', () => {
+    expect(CALLABLE_FLOW_PROVIDER_COVERAGE[SupportedLanguages.ObjectiveC]).toBe('not-applicable');
+    expect(
+      PROVIDER_FLOW_CASES.some(
+        ({ language }: { language: SupportedLanguages }) =>
+          language === SupportedLanguages.ObjectiveC,
+      ),
+    ).toBe(false);
+  });
+
   it.each(PROVIDER_FLOW_CASES)(
     'resolves assign → copy → argument → invoke for $language',
     async ({ extension, source, caller, target }) => {
@@ -334,6 +370,25 @@ describe('callable value flow', () => {
     },
     90_000,
   );
+
+  it('keeps template-first Vue source coordinates unverified', async () => {
+    const fixture = PROVIDER_FLOW_CASES.find(({ extension }) => extension === 'vue')!;
+    const result = await runSource(
+      'vue',
+      '<template><div>Example</div></template>\n' + fixture.source,
+    );
+    expect(result.relationshipIntegrity?.unverifiedEdges).toBeGreaterThan(0);
+    expect(result.relationshipIntegrity?.checkedSites).toBe(0);
+  }, 90_000);
+
+  it('verifies complete Python call spans in original source coordinates', async () => {
+    const result = await runSource(
+      'py',
+      'class Service:\n    def ping(self):\n        pass\n\ndef caller(service: Service):\n    service.ping()\n',
+    );
+    expect(result.relationshipIntegrity?.checkedSites).toBeGreaterThan(0);
+    expect(result.relationshipIntegrity?.unverifiedEdges).toBe(0);
+  }, 90_000);
 
   it('resolves C function pointers, pointer copies, pointer-to-pointer loads, and two wrappers', async () => {
     const result = await runSource(
@@ -961,6 +1016,45 @@ fn main() {
     ).toEqual([]);
   }, 60_000);
 
+  it('indexes Go method formals by position when receivers share a method name', async () => {
+    const applyDeclarations = Array.from(
+      { length: 64 },
+      (_, index) => `func (Receiver${index}) Apply(callback func()) { callback() }`,
+    );
+    const sourceLines = [
+      'package main',
+      ...applyDeclarations.flatMap((declaration, index) => [
+        `type Receiver${index} struct{}`,
+        declaration,
+        `func target${index}() {}`,
+        `func run${index}() { var receiver Receiver${index}; receiver.Apply(target${index}) }`,
+      ]),
+    ];
+    const positions = vi.spyOn(definitionIds, 'definitionIdPosition');
+    try {
+      const result = await runSource('go', sourceLines.join('\n'));
+      const edges = getRelationships(result, 'CALLS')
+        .filter((edge) => edge.source === 'Apply' && edge.rel.reason === 'callable-value-flow')
+        .map((edge) => {
+          // Go method nodes store zero-based source rows.
+          const startRow = result.graph.getNode(edge.rel.sourceId)?.properties.startLine;
+          const declaration = startRow === undefined ? undefined : sourceLines[startRow];
+          return `${declaration} -> ${edge.target}`;
+        })
+        .sort();
+      expect(edges).toEqual(
+        applyDeclarations.map((declaration, index) => `${declaration} -> target${index}`).sort(),
+      );
+
+      const ownerPositionLookups = positions.mock.calls.filter(([id]) => id?.endsWith(':Apply'));
+      // The lookup is shared by several resolver stages. Allow a constant number of
+      // lookups per method while catching a full scan of the name bucket per formal.
+      expect(ownerPositionLookups.length).toBeLessThanOrEqual(applyDeclarations.length * 16);
+    } finally {
+      positions.mockRestore();
+    }
+  });
+
   it('pairs Go multi-value := positionally instead of cross-wiring (#2522 review)', async () => {
     const result = await runSource(
       'go',
@@ -1307,30 +1401,6 @@ second();
     expect(callableTargetIds(result, 'main.js')).toEqual([]);
   }, 60_000);
 
-  it('does not steal an ordinary Java method whose name matches a callable protocol', async () => {
-    const result = await runSource(
-      'java',
-      `
-class Worker {
-  void run() {}
-}
-class Demo {
-  static void entry() {
-    Worker worker = new Worker();
-    worker.run();
-  }
-}
-`,
-    );
-
-    expect(callsFrom(result, 'entry')).toContainEqual(expect.objectContaining({ target: 'run' }));
-    expect(
-      callsFrom(result, 'entry').some(
-        (edge) => edge.target === 'Worker' && edge.reason === 'callable-value-flow',
-      ),
-    ).toBe(false);
-  }, 60_000);
-
   it('does not treat a callable invocation result as the callable itself', async () => {
     const result = await runSource(
       'ts',
@@ -1362,10 +1432,11 @@ invoke(assigned);
         'utf8',
       );
       const coldCache: ParseCache = {
-        version: PARSE_CACHE_VERSION,
+        identity: parseIdentity,
         entries: new Map(),
         usedKeys: new Set(),
         storagePath: storage,
+        writeStoragePath: storage,
         onDiskKeys: new Set(),
       };
       const cold = await runPipelineFromRepo(root, () => {}, {
@@ -1375,10 +1446,10 @@ invoke(assigned);
       const savedKeys = await saveParseCache(storage, coldCache);
       await pruneAndSaveDurableParsedFileStore(
         getDurableParsedFileDir(storage),
-        PARSE_CACHE_VERSION,
+        parseIdentity.base,
         new Set(savedKeys),
       );
-      const warmCache = await loadParseCache(storage);
+      const warmCache = await loadParseCache(storage, parseIdentity, storage);
       const warm = await runPipelineFromRepo(root, () => {}, {
         skipGraphPhases: true,
         parseCache: warmCache,
@@ -1419,10 +1490,11 @@ invoke(assigned);
         'utf8',
       );
       const coldCache: ParseCache = {
-        version: PARSE_CACHE_VERSION,
+        identity: parseIdentity,
         entries: new Map(),
         usedKeys: new Set(),
         storagePath: storage,
+        writeStoragePath: storage,
         onDiskKeys: new Set(),
       };
       const cold = await runPipelineFromRepo(root, () => {}, {
@@ -1432,10 +1504,10 @@ invoke(assigned);
       const savedKeys = await saveParseCache(storage, coldCache);
       await pruneAndSaveDurableParsedFileStore(
         getDurableParsedFileDir(storage),
-        PARSE_CACHE_VERSION,
+        parseIdentity.base,
         new Set(savedKeys),
       );
-      const warmCache = await loadParseCache(storage);
+      const warmCache = await loadParseCache(storage, parseIdentity, storage);
       const warm = await runPipelineFromRepo(root, () => {}, {
         skipGraphPhases: true,
         parseCache: warmCache,
@@ -1494,4 +1566,86 @@ invoke(assigned);
       ),
     ).toBe(true);
   }, 90_000);
+
+  it('does not read a Zig member call `x.f(arg)` as a direct call named `f` (Zig PR review, F2)', async () => {
+    // tree-sitter-zig spells `field_expression` as `object:`/`member:`. Read as
+    // a direct call, `self.slot.release()` next to the container alias
+    // `pub const release = deinit;` minted a `deinit → deinit` self-loop, and
+    // every `.init(...)` fanned its arguments out to all same-named callables
+    // (4,761 cap warnings on Lightpanda). A receiver-typed member call must
+    // still carry its actual into the formal AFTER the implicit `self`.
+    const result = await runSource(
+      'zig',
+      `
+pub const Slot = struct {
+    n: u32 = 0,
+    pub fn release(self: *Slot) void { self.n = 0; }
+};
+pub const Global = struct {
+    slot: *Slot,
+    pub fn deinit(self: Global) void {
+        self.slot.release();
+    }
+    pub const release = deinit;
+};
+fn target(x: u32) void { _ = x; }
+fn explicitTarget(x: u32) void { _ = x; }
+fn namespaceTarget(x: u32) void { _ = x; }
+pub const Runner = struct {
+    pub fn run(self: *Runner, cb: *const fn (u32) void) void { _ = self; cb(2); }
+    pub fn init(cb: *const fn (u32) void) Runner { cb(3); return .{}; }
+};
+pub const Decoy = struct {
+    pub fn init(cb: *const fn (u32) void) Decoy { cb(4); return .{}; }
+};
+pub const helpers = struct {
+    pub fn apply(cb: *const fn (u32) void) void { cb(5); }
+};
+pub fn main() void {
+    var r: Runner = undefined;
+    r.run(target);
+    Runner.run(&r, explicitTarget);
+    helpers.apply(namespaceTarget);
+    const made: Runner = .init(target);
+    _ = made;
+}
+`,
+    );
+
+    // (i) no self-loop through the alias: `self.slot.release()` is a call on
+    // Slot, not an invoke through Global's `release` name-cell.
+    expect(callsFrom(result, 'deinit')).not.toContainEqual({
+      target: 'deinit',
+      reason: 'callable-value-flow',
+    });
+    // (ii) both spellings of a method call reach formal `cb` (index 1, after
+    // the explicit `self`): the implicit receiver of `r.run(target)` is
+    // prepended as actual 0, the explicit `Runner.run(&r, explicitTarget)`
+    // already carries it. Dropping `self` from the formals instead lined up
+    // only the implicit form (PR #1432 review).
+    expect(callsFrom(result, 'run')).toContainEqual({
+      target: 'target',
+      reason: 'callable-value-flow',
+    });
+    expect(callsFrom(result, 'run')).toContainEqual({
+      target: 'explicitTarget',
+      reason: 'callable-value-flow',
+    });
+    // A namespace receiver passes nothing implicitly: `helpers.apply(cb)` must
+    // not shift its actual off formal `cb@0`.
+    expect(callsFrom(result, 'apply')).toContainEqual({
+      target: 'namespaceTarget',
+      reason: 'callable-value-flow',
+    });
+    // (iii) decl literal `.init(target)` names no callee by simple name — the
+    // unrelated `Decoy.init` must not gain a flow edge to `target`.
+    expect(
+      getRelationships(result, 'CALLS').filter(
+        (edge) =>
+          edge.rel.sourceId.includes('Decoy.init') &&
+          edge.target === 'target' &&
+          edge.rel.reason === 'callable-value-flow',
+      ),
+    ).toEqual([]);
+  }, 60_000);
 });

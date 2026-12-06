@@ -1,0 +1,8 @@
+{
+  "compilerOptions": {
+    "paths": {
+      "@ui/*": ["./src/components/*"],
+      "*": ["./src/*"]
+    }
+  }
+}

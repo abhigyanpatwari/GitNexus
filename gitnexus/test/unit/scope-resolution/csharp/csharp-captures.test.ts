@@ -135,3 +135,46 @@ describe('emitCsharpScopeCaptures — constructor initializers (F38)', () => {
     expect(ctorRefs('class C { public C() {} }').length).toBe(0);
   });
 });
+
+it('captures primitive parameter bindings so they shadow lexical names', () => {
+  const captures = emitCsharpScopeCaptures(
+    'class Model { void use(int first, string second, bool third) {} }',
+    'model.cs',
+  );
+  expect(
+    captures
+      .filter((capture) => capture['@type-binding.parameter'])
+      .map((capture) => [capture['@type-binding.name']?.text, capture['@type-binding.type']?.text]),
+  ).toEqual([
+    ['first', 'int'],
+    ['second', 'string'],
+    ['third', 'bool'],
+  ]);
+});
+
+it('records nullable constraints on their type owner and preserves the separate call signature', () => {
+  const source = `partial class Mid<X, Y> where X : /* value */ unmanaged where Y : class? {
+    void Accept(ref X /* nullable */ ? item, int number, params string[] labels) {}
+  }`;
+  const matches = emitCsharpScopeCaptures(source, 'Mid.cs');
+  const owner = matches.find((m) => m['@declaration.class']);
+  expect(JSON.parse(owner!['@declaration.template-constraints']!.text)).toEqual({
+    partial: true,
+    valueParameters: ['X'],
+    referenceParameters: ['Y'],
+  });
+  const method = matches.find((m) => m['@declaration.method']);
+  expect(method?.['@declaration.template-constraints']).toBeUndefined();
+  expect(JSON.parse(method!['@declaration.parameter-types']!.text)).toEqual([
+    'ref X',
+    'int',
+    'string[]',
+    'params',
+  ]);
+  expect(JSON.parse(method!['@declaration.declared-parameter-types']!.text)).toEqual([
+    'ref X?',
+    'int',
+    'string[]',
+    'params',
+  ]);
+});

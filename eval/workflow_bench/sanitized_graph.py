@@ -6,12 +6,15 @@ import json
 import os
 import shutil
 import stat
+import tempfile
 from collections.abc import Mapping, Sequence
+from contextlib import ExitStack
 from dataclasses import dataclass
 from pathlib import Path, PurePosixPath
 from typing import Any
 
 from .oracle_assets import HIDDEN_HARNESS_PATH, sanitize_clone_for_hidden_oracles
+from .oci_worker import worker_command
 from .process_control import ManagedProcessError, run_managed
 from .proposer_sandbox import (
     SANDBOX_GITNEXUS,
@@ -20,11 +23,12 @@ from .proposer_sandbox import (
     SANDBOX_WORKSPACE,
     ReadOnlyMount,
     SandboxError,
+    SandboxSession,
     build_sandbox_environment,
     prepare_sandbox,
 )
-from .runner_artifacts import make_worktree, remove_clone
-from .task_assets import TaskAssetCache, TaskAssetSnapshot
+from .runner_artifacts import copy_isolated_tree, make_worktree, remove_clone
+from .task_assets import TaskAssetCache, TaskAssetSnapshot, _is_harness_sandbox_copy
 
 GRAPH_ASSET_PATHS = (
     ".gitnexus/gitnexus.json",
@@ -41,6 +45,15 @@ GRAPH_MARKERS = (
 )
 GRAPH_BUILD_TIMEOUT_SECONDS = 3600
 GRAPH_QUERY_TIMEOUT_SECONDS = 300
+# CLI default is 5s. Parse-worker top-of-script init loads every required
+# tree-sitter binding before it can post `{type:'ready'}`; on a loaded WSL
+# host that handshake is >15s, and a GitNexus-sized --pdg analyze can slow it
+# further. Integration tests already stub 60s; graph prep uses 120s so a
+# replacement worker is not classified as deterministic-startup (#2649).
+GRAPH_WORKER_READY_TIMEOUT_MS = 120_000
+# A single parser worker can also spend over 30s in one sub-batch on a
+# CPU-constrained host. The graph build has its own one-hour deadline.
+GRAPH_WORKER_SUB_BATCH_TIMEOUT_MS = 120_000
 MAX_GRAPH_SCRUB_ENTRIES = 250_000
 MAX_GRAPH_SCRUB_FILE_BYTES = 512 * 1024
 MAX_GRAPH_SCRUB_TOTAL_BYTES = 2 * 1024 * 1024 * 1024
@@ -88,7 +101,13 @@ def validate_no_prebuilt_graph_assets(task: Mapping[str, Any]) -> None:
     if not isinstance(sandbox_copy, list):
         raise SandboxError("sandbox_copy must be a list")
     for value in sandbox_copy:
-        if isinstance(value, str) and _is_restricted_path(value):
+        if not isinstance(value, str):
+            continue
+        # Review corpus patches are harness-owned and applied in setup, then
+        # deleted with eval/workflow_bench. They are not a prebuilt graph.
+        if _is_harness_sandbox_copy(PurePosixPath(value)):
+            continue
+        if _is_restricted_path(value):
             raise SandboxError(f"sandbox_copy cannot import prebuilt graph or harness data: {value}")
 
     dependencies = task.get("sandbox_dependencies", [])
@@ -235,6 +254,8 @@ def _graph_environment() -> dict[str, str]:
             "GITNEXUS_NO_GITIGNORE": "1",
             "GITNEXUS_WORKER_POOL_SIZE": "1",
             "GITNEXUS_PARSE_CHUNK_CONCURRENCY": "1",
+            "GITNEXUS_WORKER_READY_TIMEOUT_MS": str(GRAPH_WORKER_READY_TIMEOUT_MS),
+            "GITNEXUS_WORKER_SUB_BATCH_TIMEOUT_MS": str(GRAPH_WORKER_SUB_BATCH_TIMEOUT_MS),
         }
     )
     return env
@@ -244,20 +265,24 @@ def _run_graph_cli(
     prefix: Sequence[str],
     arguments: Sequence[str],
     *,
+    sandbox: SandboxSession | None = None,
+    oci: bool = False,
     timeout: int,
     capture_stdout: bool = False,
 ) -> bytes | None:
+    host_path = sandbox.host_path if sandbox is not None else str
+    host_text = sandbox.host_text if sandbox is not None else str
     command = [
         *prefix,
-        SANDBOX_NODE,
-        SANDBOX_GITNEXUS_ENTRYPOINT,
-        *arguments,
+        "/usr/local/bin/node" if oci else host_path(SANDBOX_NODE),
+        host_path(SANDBOX_GITNEXUS_ENTRYPOINT),
+        *(host_text(argument) for argument in arguments),
     ]
     result = run_managed(
         command,
         timeout=timeout,
-        env=_graph_environment(),
-        require_pid_namespace=True,
+        env={} if oci else {key: host_text(value) for key, value in _graph_environment().items()},
+        require_pid_namespace=not oci and (sandbox.require_pid_namespace if sandbox is not None else True),
         capture_stdout_bytes=(2 * 1024 * 1024 if capture_stdout else None),
     )
     if not result.ok:
@@ -286,12 +311,16 @@ def _parse_empty_query(raw: bytes, *, label: str) -> None:
     raise SandboxError(f"{label} found recoverable benchmark harness references")
 
 
-def _scrub_and_verify_graph(prefix: Sequence[str]) -> None:
+def _scrub_and_verify_graph(prefix: Sequence[str], sandbox: SandboxSession | None = None, *, oci: bool = False) -> None:
     node_predicate = _marker_predicate("n")
     relation_predicate = _marker_predicate("r")
+    sandbox_kwargs = {"sandbox": sandbox} if sandbox is not None else {}
+    if oci:
+        sandbox_kwargs["oci"] = True
     node_result = _run_graph_cli(
         prefix,
         ("cypher", f"MATCH (n) WHERE {node_predicate} RETURN n LIMIT 1", "-r", "benchmark-target", "--limit", "1"),
+        **sandbox_kwargs,
         timeout=GRAPH_QUERY_TIMEOUT_SECONDS,
         capture_stdout=True,
     )
@@ -305,6 +334,7 @@ def _scrub_and_verify_graph(prefix: Sequence[str]) -> None:
             "--limit",
             "1",
         ),
+        **sandbox_kwargs,
         timeout=GRAPH_QUERY_TIMEOUT_SECONDS,
         capture_stdout=True,
     )
@@ -337,26 +367,53 @@ def prepare_sanitized_graph(
     parent: Path,
     cache: TaskAssetCache,
     claude_bin: Path | str,
-    bwrap_bin: Path | str,
+    bwrap_bin: Path | str | None,
     runtime_mounts: Sequence[ReadOnlyMount],
+    sandbox_backend: str = "bwrap",
+    clone_template: Path | None = None,
+    sanitized_head: str | None = None,
 ) -> SanitizedGraphSnapshot:
-    """Sanitize, index offline once, scrub, and freeze graph assets for all arms."""
+    """Sanitize, index offline once, scrub, and freeze graph assets for all arms.
+
+    When ``clone_template`` is an already-sanitized snapshot, this copies it
+    (the copy is scrubbed and indexed) so the template stays a clean cell
+    seed. Callers that already paid for ``make_worktree`` + sanitization
+    should pass that template rather than cloning GitNexus again.
+    """
 
     validate_no_prebuilt_graph_assets(task)
-    seed = make_worktree(repo, resolved_sha, parent)
+    if clone_template is not None:
+        if not isinstance(sanitized_head, str) or not sanitized_head:
+            raise SandboxError("clone template requires the sanitized HEAD")
+        seed = copy_isolated_tree(clone_template, parent)
+    else:
+        seed = make_worktree(repo, resolved_sha, parent)
+        sanitized_head = None
     primary: BaseException | None = None
     try:
-        sanitized_head = sanitize_clone_for_hidden_oracles(seed)
+        if sanitized_head is None:
+            sanitized_head = sanitize_clone_for_hidden_oracles(seed)
         _scrub_source_references(seed)
         _neutralize_target_index_inputs(seed)
-        with prepare_sandbox(
-            clone=seed,
-            claude_bin=claude_bin,
-            bwrap_bin=bwrap_bin,
-            read_only_mounts=runtime_mounts,
-            preflight=False,
-        ) as sandbox:
-            prefix = sandbox.command_prefix_for(unshare_network=True)
+        with ExitStack() as resources:
+            unsafe_sandbox = None
+            options = {}
+            if sandbox_backend == "docker":
+                registry = Path(resources.enter_context(tempfile.TemporaryDirectory(dir=parent)))
+                prefix = resources.enter_context(worker_command(
+                    checkout=seed, readonly=False, mounts=runtime_mounts, environment=_graph_environment(),
+                    writable_mounts=[ReadOnlyMount(registry, SANDBOX_INDEX_REGISTRY)],
+                ))
+                options["oci"] = True
+            else:
+                sandbox = resources.enter_context(prepare_sandbox(
+                    clone=seed, claude_bin=claude_bin, bwrap_bin=bwrap_bin, read_only_mounts=runtime_mounts,
+                    preflight=False, backend=sandbox_backend,
+                ))
+                prefix = sandbox.command_prefix_for(unshare_network=True)
+                if getattr(sandbox, "backend", "bwrap") == "host-unsafe":
+                    unsafe_sandbox = sandbox
+                    options["sandbox"] = sandbox
             _run_graph_cli(
                 prefix,
                 (
@@ -375,9 +432,13 @@ def prepare_sanitized_graph(
                     "--workers",
                     "1",
                 ),
+                **options,
                 timeout=GRAPH_BUILD_TIMEOUT_SECONDS,
             )
-            _scrub_and_verify_graph(prefix)
+            if sandbox_backend == "docker":
+                _scrub_and_verify_graph(prefix, oci=True)
+            else:
+                _scrub_and_verify_graph(prefix, unsafe_sandbox)
         _validate_graph_metadata(seed, sanitized_head)
         assets = cache.prepare(
             {"sandbox_copy": list(GRAPH_ASSET_PATHS)},

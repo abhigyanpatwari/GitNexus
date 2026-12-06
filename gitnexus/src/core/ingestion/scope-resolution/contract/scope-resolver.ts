@@ -18,9 +18,13 @@
  *        - elementTypeOf — container element type, by subscript or accessor
  *        - collapseMemberCallsByCallerTarget — one edge per caller/target
  *        - populateNamespaceSiblings — cross-file implicit visibility
+ *        - populateImportNamespaces — a whole-namespace import published once
+ *          per namespace instead of once per importer and name
  *        - hoistTypeBindingsToModule — enable ONLY when method return
  *          types are stored on the enclosing Module scope; most
  *          languages attach them to the class scope and leave this off
+ *        - hoistedTypeBindingsRequireOwner — with the above, accept a
+ *          hoisted binding only from a member of the receiver's own class
  *   2. Export a thin entry point:
  *      `runYourLangScopeResolution(input) = runScopeResolution(input, yourScopeResolver)`.
  *   3. Register the provider in
@@ -79,16 +83,17 @@
  *     pass running first prevents the wrong edge.
  *
  *   - **I2 — `handledSites` semantics.** A site is added to
- *     `handledSites` IFF a `tryEmitEdge` call returned `true` for it.
- *     Sites a pass touched but couldn't resolve do NOT get marked —
- *     they still get a chance from the shared resolver. Exception:
- *     the free-call fallback marks the site unconditionally after
- *     attempting emission (even on dedup-collapse), because the
- *     per-(caller, target) collapse semantics require multiple call
- *     sites in the same caller body not produce multiple edges.
- *     `preEmitInheritanceEdges` also pre-marks every `inherits` site so
- *     the generic bridge cannot remap class heritage into method-owned
- *     EXTENDS edges via `resolveCallerGraphId`.
+ *     `handledSites` after successful emission or a definitive suppression
+ *     that must prevent receiver-blind fallback. Ordinary unresolved misses
+ *     remain unhandled so the shared resolver can try them. Additionally,
+ *     the free-call fallback marks the site after it decides the site,
+ *     including when it emits no edge — dedup-collapse, a visibility
+ *     veto (`fallback-refused`), or a selected callable that is deleted
+ *     / invisible. The later generic pass must not recreate an edge
+ *     that pass just refused. `preEmitInheritanceEdges` also pre-marks
+ *     every `inherits` site so the generic bridge cannot remap class
+ *     heritage into method-owned EXTENDS edges via
+ *     `resolveCallerGraphId`.
  *
  *   - **I3 — `propagateImportedReturnTypes` mutation timing + ordering.**
  *     The pass mutates `Scope.typeBindings` (a plain `new Map(...)` from
@@ -131,7 +136,8 @@
  *       6. Case 3 dotted typeBinding for namespace prefix
  *       7. Case 3b chain-typebinding (compound resolver + interface-dispatch
  *          fan-out on an Interface fold, #2832)
- *       8. Case 4 simple typeBinding (MRO walk + findOwnedMember)
+ *       8. Case 4 simple typeBinding (MRO walk + findOwnedMember, then an
+ *          opt-in concrete-subtype fan-out when the normal member is missing)
  *     Reordering or merging cases changes resolution semantics. The
  *     numbering is part of the contract — keep the comments.
  *
@@ -165,7 +171,7 @@
  *     unconditionally), and `indexes.namespaceFqnBindings` +
  *     `indexes.namespaceTypeBindings` (per-namespace, consulted only for the
  *     namespaces in `indexes.accessibleNamespacesByScope` for the caller's
- *     module). All but `indexes.bindings` are mutable post-finalize and
+ *     owning scope). All but `indexes.bindings` are mutable post-finalize and
  *     populated by hooks; only `indexes.bindings` is frozen.
  *
  *     `indexes.bindings` is the **finalize-output channel**. After
@@ -248,8 +254,8 @@
  * ## Semantic-model source of truth
  *
  * `ParsedFile` (from `gitnexus-shared/src/scope-resolution/parsed-file.ts`)
- * is the single semantic model consumed by both the legacy DAG and the
- * scope-resolution pipeline. Scope-resolution passes MUST NOT build a
+ * is the single semantic model consumed by the scope-resolution pipeline.
+ * Scope-resolution passes MUST NOT build a
  * parallel parse representation; if a pass needs AST-level facts that
  * `ParsedFile` doesn't expose, it should reuse the orchestrator's
  * `treeCache` (see `RunScopeResolutionInput.treeCache`) rather than
@@ -257,39 +263,45 @@
  *
  * ## Same-graph guarantee
  *
- * Edges emitted by `runScopeResolution` and edges emitted by the legacy
- * DAG are indistinguishable to downstream consumers:
+ * All language resolvers emit edges through `runScopeResolution` using the
+ * shared graph contract:
  *   - Node identity: same `generateId(...)` helper, same qualified-name
  *     keyspace, same File/Folder/Method/Class node labels.
  *   - Edge vocabulary: `'import-resolved' | 'global' | 'local-call' |
- *     'same-file' | 'interface-dispatch' | 'read' | 'write'` — both
- *     paths emit the same reasons (see
- *     `gitnexus/src/core/ingestion/call-processor.ts` for the legacy
- *     emitter and `passes/receiver-bound-calls.ts` /
- *     `passes/free-call-fallback.ts` for the scope-resolution emitters).
- *   - Overload disambiguation: both paths use
+ *     'same-file' | 'interface-dispatch' | 'interface-dispatch-self' |
+ *     'read' | 'write' | 'global-name-fallback'` (see
+ *     `passes/receiver-bound-calls.ts` / `passes/free-call-fallback.ts`
+ *     for the scope-resolution emitters; `interface-dispatch-self` is the
+ *     over-approx self-loop form of interface-dispatch — #2836).
+ *   - Overload disambiguation: resolvers use
  *     `generateId('Method', ...)` suffixed with `parameterTypes` when a
  *     method has overloads — see `graph-bridge/ids.ts`.
  *
- * The CI parity workflow (`.github/workflows/ci-scope-parity.yml`)
- * runs both paths on every migrated language's fixture corpus and
- * fails if the graph outputs diverge.
+ * Resolver fixture coverage lives in `ci-tests.yml` (the separate
+ * `ci-scope-parity.yml` gate was removed in RING4-1 #942).
  *
  * Plan that introduced most of these invariants:
  * `docs/plans/2026-04-20-001-refactor-emit-pipeline-generalization-plan.md`.
  */
 
 import type { DecorationStripper } from '../scope/walkers.js';
+import type { SourceBindingRecorder } from '../source-binding-resolution.js';
 import type {
+  NameLookupOptions,
   BindingRef,
+  CallResultAssignmentSite,
   Callsite,
   ConstraintContext,
+  GroupedImportKind,
+  ImportEdge,
   ParsedFile,
   ParsedImport,
   ReferenceSite,
   ScopeId,
   SupportedLanguages,
   SymbolDefinition,
+  ImportItem,
+  TypeRef,
 } from 'gitnexus-shared';
 import type { KnowledgeGraph } from '../../../graph/types.js';
 import type { GraphNodeLookup } from '../graph-bridge/node-lookup.js';
@@ -297,6 +309,7 @@ import { LanguageProvider } from '../../language-provider.js';
 import { ScopeResolutionIndexes } from '../../model/scope-resolution-indexes.js';
 import type { SemanticModel } from '../../model/semantic-model.js';
 import type { ConversionRankFn } from '../passes/overload-narrowing.js';
+import type { HeritageTypeArgumentSink } from '../utils/generic-instantiation.js';
 import type { WorkspaceResolutionIndex } from '../workspace-index.js';
 
 /** A LinearizeStrategy receives the full ancestor map so C3-style
@@ -314,20 +327,51 @@ export type ArityVerdict = 'compatible' | 'unknown' | 'incompatible';
 
 export type ReceiverMemberResolution =
   | { readonly kind: 'resolved'; readonly definition: SymbolDefinition }
-  | { readonly kind: 'ambiguous'; readonly candidateIds: readonly string[] };
+  | {
+      readonly kind: 'ambiguous' | 'unknown' | 'inapplicable';
+      readonly candidateIds: readonly string[];
+      /** False when candidate enumeration itself could not be completed. */
+      readonly candidateSetComplete?: boolean;
+      readonly detail?: string;
+    };
+
+/** The executable target can be known even when no source signature was selected. */
+export type UnqualifiedCallResolution =
+  | ReceiverMemberResolution
+  | {
+      readonly kind: 'implementation';
+      readonly definition: SymbolDefinition;
+      readonly candidateIds: readonly string[];
+      /** A declaration whose return type every viable signature shares. */
+      readonly commonReturnSource?: SymbolDefinition;
+    };
 
 export interface ImportResolutionContext {
   readonly parsedFiles: readonly ParsedFile[];
   readonly parsedImport?: ParsedImport;
 }
 
+/** What `resolveImportTarget` resolves against: the workspace's files, their
+ *  paths, and the opaque value `loadResolutionConfig` returned. */
+export interface ImportResolutionWorkspace {
+  readonly parsedFiles: readonly ParsedFile[];
+  readonly allFilePaths: ReadonlySet<string>;
+  readonly resolutionConfig: unknown;
+}
+
 /** Re-exported for ScopeResolver consumers — same shape as
  *  `RegistryProviders.constraintCompatibility`'s third parameter. */
 export type { ConstraintContext } from 'gitnexus-shared';
 
-/** How a container's element was reached in the source. */
+/** How a container's element was reached in the source. `await` is the
+ *  value an awaitable wrapper yields — name-free, like `index`; it carries
+ *  `name?: undefined` so a provider that reads `via.name` after ruling out
+ *  `index` keeps type-checking. A provider answers `undefined` for any route
+ *  it does not recognize, which is an answer ("not that kind of container"),
+ *  so a language without an await route keeps the fold's identity behaviour. */
 export type ElementAccessRoute =
   | { readonly kind: 'index' }
+  | { readonly kind: 'await'; readonly name?: undefined }
   | { readonly kind: 'accessor'; readonly name: string };
 
 /** One structurally-detected implementor plus the receiver form in which it
@@ -386,6 +430,88 @@ export interface ScopeResolver {
    *  working. */
   readonly importEdgeReason: string;
 
+  /** Name the files that supply what a source file takes through its on-demand
+   * imports: a wildcard, or a module or package import that makes every file
+   * of the module visible without binding a name per file. Only languages
+   * whose on-demand imports do not execute their targets may opt in. The
+   * finalizer's imports remain intact for lookup; this narrows persisted
+   * File→File edges only.
+   *
+   * The answer governs EVERY import edge of the file whose kind is listed in
+   * `onDemandImportEdgeKinds`, whatever statement produced it: an edge whose
+   * target is absent from the returned set is not persisted, so an empty set
+   * drops them all. A provider that cannot decide one such import must put
+   * that import's targets in the set, and so must it for a target whose own
+   * evidence is missing or incomplete (facts that met a form they do not
+   * model, or failed to gather). Return undefined when the source file's
+   * capture or binding evidence is incomplete; every edge of the file is then
+   * kept.
+   * `parsedFileOf` returns the parsed file of a target in the same pass, so
+   * a provider can read facts the target recorded about itself
+   * (`graph-bridge/on-demand-targets.ts` lists the candidates, one shared
+   * list per group, so a provider can index each list once; a statement
+   * split around files that bind its name yields several lists).
+   *
+   * Facts must survive ParsedFile hydration. The hook receives no source text,
+   * must never reparse a cached file, and must not read `scopes` of any parsed
+   * file: the emit phase may already have released them to disk. */
+  readonly onDemandImportTargets?: (
+    parsed: ParsedFile,
+    indexes: ScopeResolutionIndexes,
+    parsedFileOf: (filePath: string) => ParsedFile | undefined,
+    /** The files the resolved references (CALLS, ACCESSES, EXTENDS,
+     *  IMPLEMENTS) of a file land in: a provider that selects by its own
+     *  facts can keep these too, so a reference resolution proves is never
+     *  left without its import edge. */
+    resolvedFilesOf?: (filePath: string) => ReadonlySet<string>,
+  ) => ReadonlySet<string> | undefined;
+
+  /** Finalized import-edge kinds whose persisted File→File edges
+   * `onDemandImportTargets` governs. Default `['wildcard-expanded']`. A
+   * language whose ordinary import makes every declaration of a multi-file
+   * module or package visible, without binding names per file, lists the kind
+   * its edges carry. Edges of any other kind are always persisted. */
+  readonly onDemandImportEdgeKinds?: readonly ImportEdge['kind'][];
+
+  /** Store a wildcard import that `resolveImportTarget` answers with a list
+   * of files as ONE group over that list, instead of one import edge per
+   * file. Only when finalize creates no per-name bindings for the wildcard
+   * (`expandsWildcardTo` returns no names). Later resolution can still find
+   * names in the reachable files; readers ask about that reachability through
+   * `ImportVisibility` (`reaches`, `membership`, `forEachTarget`).
+   *
+   * Return the same array for every importer of the same package, so the
+   * package is stored once. Finalize falls back to one edge per file for any
+   * statement where its own results could differ; see
+   * `FinalizeHooks.groupsWildcardTargets`. It cannot see the provider's other
+   * hooks: none of them may read wildcard targets from `edgesAt`, which no
+   * longer lists a grouped import. Compare both forms through the pipeline
+   * before opting in. Default: one edge per file. */
+  readonly groupsWildcardImportTargets?: boolean;
+
+  /** `ParsedImport` kinds whose statements finalize may store as groups (only
+   * `namespace` besides `wildcard`), under the rules of
+   * `FinalizeHooks.groupsWildcardTargets`.
+   * A file through which a `namespace` statement binds a definition (one
+   * named after the import) keeps its own per-file edge; the runs of files
+   * between such files are stored as groups. A group is left out of
+   * `ImportVisibility.edgesAt`; readers that select imports by name or kind
+   * read `statementsAt`, which lists each group as one statement edge, and
+   * `importEdgeFiles` / `groupTargets` for its files. A provider hook that
+   * reads namespace targets from `edgesAt` must move to those first. Return
+   * the same array for every importer of the same module, so the module is
+   * stored once; an importer inside the module it imports may get its own
+   * list (the module's files without itself), which is stored apart.
+   *
+   * Comparing the two forms through the pipeline
+   * (`GITNEXUS_DISABLE_IMPORT_GROUPS=1`) is not enough before opting in: a
+   * reader's answer can differ without changing the graph (a claim's status,
+   * for example). Run the reader-parity harness
+   * (`test/integration/resolvers/import-reader-parity.test.ts`) and the rename
+   * parity test (`test/unit/rename-swift-module-import.test.ts`) over the
+   * provider's shapes. Default: none. */
+  readonly groupsImportTargetKinds?: readonly GroupedImportKind[];
+
   // ─── Pipeline hooks ────────────────────────────────────────────────────────
 
   /**
@@ -420,6 +546,16 @@ export interface ScopeResolver {
     context?: ImportResolutionContext,
   ): string | readonly string[] | null;
 
+  /** Resolve names declared by the imported module after its files are known.
+   * Shared by route handlers and ordinary scope bindings. May return the input
+   * unchanged; changed bindings must be copies so extraction output and
+   * parse-cache entries remain unchanged. */
+  readonly resolveImportBinding?: (
+    parsedImport: ParsedImport,
+    resolveTargetFiles: () => readonly string[],
+    sourceTextFor: (filePath: string) => string | undefined,
+  ) => ParsedImport;
+
   /**
    * Optionally reclassify an import as a namespace handle after target
    * resolution proves the imported name is itself a module. Returning false
@@ -439,6 +575,22 @@ export interface ScopeResolver {
   readonly expandsWildcardTo?: (
     targetModuleScope: ScopeId,
     parsedFiles: readonly ParsedFile[],
+  ) => readonly string[];
+
+  /** Exact local module bindings, excluding definitions owned by nested scopes. */
+  readonly moduleExports?: (file: ParsedFile) => ReadonlyMap<string, SymbolDefinition>;
+  /** Use moduleExports as the authoritative namespace surface as well. */
+  readonly namespaceExportsFromModuleExports?: boolean;
+  /** Names whose failed bare-receiver lookup must produce an explicit outcome. */
+  readonly reportedUnboundReceiverNames?: ReadonlySet<string>;
+
+  /** Filter local and transitive export names for wildcard imports. Opting in
+   * applies the filter both to re-export closures and imported bindings. */
+  readonly filterWildcardNames?: (
+    targetModuleScope: ScopeId,
+    availableNames: readonly string[],
+    parsedFiles: readonly ParsedFile[],
+    reexports?: { has(name: string): boolean },
   ) => readonly string[];
 
   /**
@@ -461,6 +613,37 @@ export interface ScopeResolver {
   loadResolutionConfig?(repoPath: string): Promise<unknown> | unknown;
 
   /**
+   * Fresh configuration for a rename preview or capability validation. Providers
+   * with workspace caches bypass them here; shared rename never interprets the
+   * value or discovers language-specific configuration files itself.
+   */
+  refreshResolutionConfig?(
+    repoPath: string,
+    filePaths: readonly string[],
+  ): Promise<unknown> | unknown;
+
+  /**
+   * Capture metadata from the scan's complete, nonignored candidate paths,
+   * before unreadable/large source files are filtered out. Called once for a
+   * language present in the scan. The compact result is shared by every
+   * resolution pass instead of calling loadResolutionConfig again.
+   * Capture failures must throw; consumers must not mutate the result.
+   * This is a stable-workspace input boundary, not an atomic filesystem snapshot.
+   */
+  captureResolutionConfig?(
+    repoPath: string,
+    filePaths: readonly string[],
+  ): Promise<unknown> | unknown;
+
+  /** Optional file-local discriminator for captures that depend on captured
+   * project metadata. The same tag reaches the worker and keys its cached facts. */
+  fileParseContext?(
+    filePath: string,
+    source: string,
+    resolutionConfig: unknown,
+  ): string | undefined;
+
+  /**
    * Per-scope binding-merge precedence. The shared finalize pass
    * collects bindings from multiple sources (local declarations,
    * imports, namespace, wildcard, reexport) and asks the language
@@ -473,6 +656,9 @@ export interface ScopeResolver {
     incoming: readonly BindingRef[],
     scopeId: ScopeId,
   ): BindingRef[];
+  /** `mergeBindings` can merge one complete ordered bucket instead of every
+   * growing prefix, with identical precedence, deduplication and ordering. */
+  readonly mergeBindingsAreAssociative?: boolean;
 
   /**
    * Per-language arity compatibility between a callsite and a
@@ -527,11 +713,9 @@ export interface ScopeResolver {
 
   /**
    * Compute the method-dispatch order for every Class def in the
-   * workspace. Python uses depth-first first-seen via
-   * `pythonLinearize`; future languages may use C3 (Ruby, Python's
-   * real MRO when we go beyond the simplified walk), single-
-   * inheritance only (Java), or empty-map (languages without
-   * inheritance).
+   * workspace. Python passes `c3LinearizeStrategy` (CPython's MRO).
+   * Single-inheritance languages pass `defaultLinearize`. Languages
+   * without inheritance return an empty map.
    */
   buildMro(
     graph: KnowledgeGraph,
@@ -586,6 +770,16 @@ export interface ScopeResolver {
    * shape. Must be idempotent (the orchestrator may call it more than once
    * during re-resolution).
    *
+   * `recordTypeArguments` is the same sink `preEmitInheritanceEdges` writes to:
+   * the generic INSTANTIATION a heritage clause was written with, so
+   * interface-dispatch fan-out can refuse an implementor of an incompatible one
+   * (#2912). An implementation that emits an edge for a generic base
+   * (`impl Validator<String> for V`, `class V implements Validator<String>`)
+   * should call it with the same (source, target) graph ids it just used;
+   * anything not recorded reads as "unknown" and keeps the pre-#2912 fan-out.
+   * Ignoring it entirely is correct for a language whose heritage carries no
+   * type arguments (Ruby `include`).
+   *
    * Default: undefined (no extra heritage edges needed).
    */
   readonly emitHeritageEdges?: (
@@ -593,6 +787,7 @@ export interface ScopeResolver {
     parsedFiles: readonly ParsedFile[],
     nodeLookup: GraphNodeLookup,
     scopes?: ScopeResolutionIndexes,
+    recordTypeArguments?: HeritageTypeArgumentSink,
   ) => void;
 
   /**
@@ -682,7 +877,27 @@ export interface ScopeResolver {
    */
   readonly populateWorkspaceOwners?: (
     parsedFiles: readonly ParsedFile[],
-    ctx: { readonly fileContents: ReadonlyMap<string, string> },
+    ctx: {
+      readonly fileContents: ReadonlyMap<string, string>;
+      readonly resolutionConfig?: unknown;
+    },
+  ) => void;
+
+  /**
+   * Optional workspace-wide enrichment of extracted reference sites and their
+   * lexical name claims. Providers replace affected ParsedFile/scope records
+   * rather than mutating extraction snapshots or finalized indexes. Runs
+   * after all files have been extracted and before reference finalization.
+   * Use this when a per-file capture needs conservative facts from an
+   * imported sibling (for example a compile-time branch constant).
+   */
+  readonly populateWorkspaceReferences?: (
+    parsedFiles: ParsedFile[],
+    ctx: {
+      readonly fileContents: ReadonlyMap<string, string>;
+      readonly treeCache?: { get(filePath: string): unknown };
+      readonly resolutionConfig?: unknown;
+    },
   ) => void;
 
   /**
@@ -734,8 +949,8 @@ export interface ScopeResolver {
   // ─── Optional toggles ──────────────────────────────────────────────────────
 
   /**
-   * Source-text retention policy for post-extraction hooks that receive a
-   * `fileContents` context (`populateWorkspaceOwners`,
+   * Source-text retention policy for scope-context discovery and
+   * post-extraction hooks that receive a `fileContents` context (`populateWorkspaceOwners`,
    * `populateNamespaceSiblings`, `populateRangeBindings`, and
    * `emitPostResolutionEdges`).
    *
@@ -749,12 +964,30 @@ export interface ScopeResolver {
    */
   readonly postExtractSourceTextPolicy?: 'all-files' | 'uncached-files';
 
+  /** Additional cached files whose captures depend on workspace metadata.
+   * Runs before source loading; keep this predicate free of file I/O.
+   *
+   * `preExtracted` is the reused `ParsedFile` the pass already holds for
+   * `filePath`, so a resolver can decide from a capture-time fact it recorded
+   * there (for example on `captureSideChannel`) instead of from the path
+   * alone. It is undefined when the caller cannot supply the record; answer
+   * that case conservatively. */
+  readonly requiresPostExtractSourceText?: (
+    filePath: string,
+    resolutionConfig: unknown,
+    preExtracted: ParsedFile | undefined,
+  ) => boolean;
+
   /**
    * Whether the orchestrator should run `propagateImportedReturnTypes`
    * after finalize. Default `true`. TypeScript with explicit type
    * exports may want a different propagation strategy and opt out.
    */
   readonly propagatesReturnTypesAcrossImports?: boolean;
+
+  /** Follow a simple `receiver.method()` initializer through the receiver's
+   * declared class and unique method, preserving the producer's return scope. */
+  readonly followsInstanceCallResultTypes?: boolean;
 
   /**
    * Whether the compound-receiver resolver should fall back to
@@ -765,6 +998,16 @@ export interface ScopeResolver {
    * check.
    */
   readonly fieldFallbackOnMethodLookup?: boolean;
+
+  /**
+   * Whether the unique-name property fallback skips enum members — `Property`
+   * nodes owned only by an `Enum`. Default `false`. A language whose enum
+   * members are reached only through the enum itself (`Mode.Off`, which the
+   * precise passes resolve) sets `true`: an untyped `x.Off` is then no
+   * evidence of the member, and as a candidate the member would also make a
+   * same-named object key elsewhere ambiguous and drop that key's edge (#4216).
+   */
+  readonly excludeEnumMembersFromNameFallback?: boolean;
 
   /**
    * Element type of a container, reached either by a subscript (`repos[0]`) or
@@ -819,6 +1062,36 @@ export interface ScopeResolver {
   readonly elementTypeOf?: (containerType: string, via: ElementAccessRoute) => string | undefined;
 
   /**
+   * The type of an element reached from a call's result: a call-result
+   * assignment whose `element` names a route this provider emitted (an
+   * iteration variable over a returned container, say). Called only with the
+   * exactly selected callee and its declared return type, so the answer can
+   * depend on what that return type meant where it was written. `undefined`,
+   * or no hook, leaves the name unbound; such sites are skipped when no exact
+   * callee selection exists.
+   */
+  readonly callResultElementType?: (
+    callee: SymbolDefinition,
+    returned: TypeRef,
+    route: string,
+    scopes: ScopeResolutionIndexes,
+  ) => TypeRef | undefined;
+
+  /**
+   * Whether an extracted call-result assignment takes part in this run. A
+   * provider may extract a site that stands only where its own validation
+   * (`populateNamespaceSiblings`, `populateRangeBindings`) removed another
+   * binding it extracted for the same name. Consulted once per site after
+   * those hooks and before any call-result binding is cleared or applied; a
+   * site it refuses neither clears that binding nor holds back a receiver
+   * read through it. No hook: every site takes part.
+   */
+  readonly callResultAssignmentApplies?: (
+    assignment: CallResultAssignmentSite,
+    scopes: ScopeResolutionIndexes,
+  ) => boolean;
+
+  /**
    * Collapse member-call CALLS edges by `(caller, target)` rather
    * than per-site. Default `false` — scope-resolution's contract
    * invariant is per-site dedup.
@@ -838,6 +1111,152 @@ export interface ScopeResolver {
    */
   readonly allowGlobalFreeCallFallback?: boolean;
 
+  /** Opt in to binding imports at their extracted lexical scope, rather than
+   * publishing every file's imports at module scope. */
+  readonly importsBindAtLexicalScope?: boolean;
+
+  /** Whether class-owned definitions also populate the legacy module lookup
+   * bucket. Disable when bare names must follow lexical bindings exclusively.
+   * Defaults to true; synthetic declarations remain available for dispatch. */
+  readonly ownedMembersBindAtModuleScope?: boolean;
+
+  /**
+   * Two `wildcard` re-exports that both DECLARE a name make it AMBIGUOUS in
+   * this language — ECMAScript `export *` semantics, where the module simply
+   * does not export the name and any binding is a guess. Opt-in: for a
+   * language whose wildcard import is `#include`, `require` or a package
+   * fan-out, the same name in two files is an overload set or a redeclaration,
+   * and refusing it would delete real edges (C++ arity-narrowed overloads
+   * across two headers). With unfiltered wildcards, finalize builds the module's
+   * public export surface and uses it for namespace chains and named imports.
+   * Also refuses a name two wildcards in one binding scope supply as different
+   * declarations (Rust glob imports). Forwarded to
+   * `FinalizeHooks.wildcardCollisionIsAmbiguous`.
+   */
+  readonly exclusiveWildcardReexports?: boolean;
+
+  /** Namespaces occupied by a declaration at the importing site. */
+  readonly wildcardCollisionNamespaces?: (
+    def: SymbolDefinition,
+    importingFile: string,
+    workspace: ImportResolutionWorkspace,
+    importingScope?: ScopeId,
+    source?: ParsedImport,
+  ) => readonly string[];
+  /** Stable identity of an equivalent restriction across publication paths. */
+  readonly importRestrictionKey?: (
+    restriction: string,
+    file: string,
+    workspace: ImportResolutionWorkspace,
+  ) => string | undefined;
+  /** Evaluate a boundary introduced by an import along a re-export chain. */
+  readonly importRestrictionAdmits?: (
+    restriction: string,
+    declaringFile: string,
+    importingFile: string,
+    workspace: ImportResolutionWorkspace,
+    importingScope?: ScopeId,
+    source?: ParsedImport,
+  ) => boolean;
+  /** Declarations contributed by the module itself under this name. */
+  readonly moduleItemsNamed?: (
+    targetModuleScope: ScopeId,
+    name: string,
+    parsedFiles: readonly ParsedFile[],
+  ) => readonly SymbolDefinition[];
+  /** An exact selection for a named import into a nested module. */
+  readonly namedItems?: (
+    parsedImport: ParsedImport,
+    targetFile: string,
+    importingFile: string,
+    workspace: ImportResolutionWorkspace,
+  ) => readonly (SymbolDefinition | ImportItem)[] | undefined;
+  /** The named surface of a wildcard's target scope. */
+  readonly wildcardItems?: (
+    parsedImport: ParsedImport,
+    targetFile: string,
+    importingFile: string,
+    parsedFiles: readonly ParsedFile[],
+    workspace: ImportResolutionWorkspace,
+  ) => ReadonlyMap<string, readonly (SymbolDefinition | ImportItem)[]> | undefined;
+
+  /**
+   * A named import or named re-export can only bind to a MODULE-LEVEL
+   * declaration of the target file — ECMAScript semantics, where
+   * `import { x }` never reaches a class member. Opt-in: languages that bind
+   * module-level members by bare name (static members, module functions)
+   * leave it off. Forwarded to `FinalizeHooks.namedImportsBindTopLevelOnly`.
+   */
+  readonly namedImportsBindTopLevelOnly?: boolean;
+
+  /**
+   * Export names `export * from M` never carries into the re-exporting
+   * module, although `M` publishes them through `moduleExports` — ECMAScript's
+   * `default`. Forwarded to `FinalizeHooks.wildcardReexportExcludedNames`.
+   */
+  readonly wildcardReexportExcludedNames?: ReadonlySet<string>;
+
+  /**
+   * Veto for a single `allowGlobalFreeCallFallback` guess.
+   *
+   * The fallback picks a callable because its SIMPLE NAME is unique in the
+   * workspace — it consults no import and no scope chain. For most languages a
+   * large share of those guesses are not merely unlikely but IMPOSSIBLE: Go
+   * cannot call an unexported identifier from another package, ESM cannot see a
+   * name it did not import, Rust cannot reach an item with no `use` path. This
+   * hook is where a language states those rules, so the shared pass can drop
+   * the edge instead of publishing a guess that the language forbids.
+   *
+   * Return `false` to REFUSE (no edge, recorded as `fallback-refused`). Return
+   * `true`, or leave the hook undefined, to emit the labeled
+   * `global-name-fallback` edge. **Only answer `false` when the call is
+   * impossible, not when it is merely unproven** — a wrongly-refused candidate
+   * is a lost real edge, whereas a wrongly-allowed one is at least labeled and
+   * excluded from flows.
+   *
+   * Deliberately NOT folded into `isCallableVisibleFromCaller`: that hook also
+   * gates precise dispatch paths (implicit-this, member calls), so a rule
+   * written for the name-guess tier would silently suppress resolved edges too.
+   *
+   * `parsedFileOf` reaches the CANDIDATE's parse result — a language whose rule
+   * depends on declaration-side facts not carried by `SymbolDefinition` (for
+   * example Rust's `pub` form) needs it. `isExported` is the tri-state export
+   * marker when the language supplies one; this hook still needs the parse for
+   * visibility facts that marker does not represent. It returns `undefined`
+   * for a path outside this pass's file set; treat that as "cannot decide"
+   * and allow.
+   */
+  readonly isGlobalNameFallbackPlausible?: (ctx: {
+    readonly scopes?: ScopeResolutionIndexes;
+    readonly callerParsed: ParsedFile;
+    readonly candidate: SymbolDefinition;
+    /** Opaque workspace metadata from this provider's loadResolutionConfig. */
+    readonly resolutionConfig?: unknown;
+    readonly parsedFileOf: (filePath: string) => ParsedFile | undefined;
+    /**
+     * Raw source of any parsed file, for languages whose visibility rule needs
+     * a declaration the parse does not carry (Go's package clause: a test file's
+     * `package foo_test` is a different package from its directory's `foo`).
+     * Absent when the pipeline has no contents at hand; hooks must then answer
+     * from paths alone and, when undecidable, allow.
+     */
+    readonly sourceTextOf?: (filePath: string) => string | undefined;
+    /**
+     * The call site, so a language can tell a BARE name from a PATH-QUALIFIED
+     * one. Both reach this tier — a qualified call whose qualifier the resolver
+     * could not follow falls through to the bare-name search with only its tail
+     * name — but they are not the same claim. Rust's `User::new(...)` named its
+     * type in source, so refusing it for lacking a `use` of the module would
+     * delete an edge the source spells out.
+     */
+    readonly site: {
+      readonly name: string;
+      readonly rawQualifiedName?: string;
+      /** Lexical call-site scope; absent only for legacy/synthetic hook callers. */
+      readonly inScope?: ScopeId;
+    };
+  }) => boolean;
+
   /**
    * In this language every `Method` belongs to a class instance, so a
    * FREE (receiver-less) call may resolve to a `Method` only when the
@@ -856,6 +1275,11 @@ export interface ScopeResolver {
    */
   readonly freeCallsRequireInstanceOwnership?: boolean;
 
+  /** Whether an unqualified call inside a type may dispatch to an inherited
+   * instance method. Languages such as Swift allow implicit-self lookup,
+   * while Python/JavaScript/PHP require an explicit receiver. */
+  readonly implicitThisWalksMro?: boolean;
+
   /**
    * When true, a constructor-form call `Type(...)` links to the Class def
    * itself rather than its explicit Constructor def. Default
@@ -865,6 +1289,159 @@ export interface ScopeResolver {
    * Swift — opt in.
    */
   readonly constructorCallTargetsClass?: boolean;
+
+  /**
+   * Resolve a written constructor path in the caller's lexical scope and compilation.
+   * Returns one list of declarations per selected type (a type split across files is one
+   * list; a file compiled several times can select a different type in each compilation,
+   * and the call constructs each), an empty list for an unresolved path, or undefined to
+   * defer to the usual lookup.
+   */
+  readonly resolveQualifiedConstructor?: (ctx: {
+    readonly callerParsed: ParsedFile;
+    readonly callerScope?: ScopeId;
+    readonly workspaceParsedFiles: readonly ParsedFile[];
+    readonly rawQualifiedName: string;
+    readonly resolutionConfig?: unknown;
+  }) => readonly (readonly SymbolDefinition[])[] | undefined;
+
+  /**
+   * When true, the CALLS edge emitted for a constructor-form site
+   * (`callForm === 'constructor'`) carries ` (constructor)` appended to its
+   * `reason` — `local-call (constructor)`, `import-resolved (constructor)`,
+   * `scope-resolution: call (constructor)` — so a consumer can tell
+   * "constructs an instance of" apart from "invokes" on the edge alone.
+   *
+   * Opt-in because the unsuffixed strings are a pinned contract: the legacy
+   * DAG vocabulary (`'import-resolved' | 'local-call' | …`, see the
+   * same-graph guarantee above) is asserted verbatim by consumers and by the
+   * per-language resolver suites, constructor sites included. A language
+   * that links a construction site to the TYPE node itself — a struct
+   * literal `T{…}` in Zig, where nothing but the marker distinguishes the
+   * edge from an invocation in the schema (PR #1432 review) — opts in; the
+   * default leaves every existing edge byte-identical.
+   *
+   * The marker rides in `reason` because relationships carry no arbitrary
+   * properties (adding one moves SCHEMA_FINGERPRINT — the IMPLEMENTS
+   * `-pointer` precedent in `pipeline/run.ts`). Applies to the free-call
+   * fallback, the reference bridge and the receiver-bound paths — a
+   * namespace-qualified literal (`mod.T{…}`, Case 1), a type nested in the
+   * receiver's class (`A.Item{}`, Case 2) and a dotted type binding (Case 3)
+   * all go through `constructionSiteReason` — so an opted-in provider sees
+   * one vocabulary whichever path resolved the site.
+   */
+  readonly markConstructionSites?: boolean;
+
+  /**
+   * When true, a namespace's exported member may also be a name the target
+   * module IMPORTED and publishes as its own — the hub-module shape, a file
+   * made only of re-exports (`pub const Terminal = @import("Terminal.zig");`,
+   * `pub const Thing = @import("thing.zig").Thing;`). Such a file owns no
+   * local binding, so the default local-only export lookup
+   * (`findExportedDef`) finds nothing for `terminal.Terminal.init()`,
+   * `t: stdx.Thing`, `var p = stdx.PRNG.from_seed()` or `var a:
+   * stdx.BoundedArrayType(u8, 4)`, and the receiver-bound namespace paths
+   * (Case 1, Case 3, the compound resolver's namespace branch) fall through.
+   * With the flag those paths use `findExportedDefIncludingImportedNames`,
+   * which reads the finalized channel where the published names live.
+   *
+   * Off by default: in most languages a module's imports are not its exports
+   * (TypeScript `import { X }` publishes nothing), and the finalized edge does
+   * not record whether the import was written `pub`. Zig opts in — a hub
+   * member a consumer can name through the hub is public by construction.
+   */
+  readonly namespaceExportsIncludeImportedNames?: boolean;
+
+  /**
+   * Whether `member`, a declaration reached through a namespace-qualified
+   * reference (`ns.member`, `ns.Type`, `x: ns.Type`) written OUTSIDE the
+   * namespace that declares it, is nameable from there.
+   *
+   * The namespace lookups (`findExportedDef` and the receiver-bound / qualified
+   * type paths built on it) read the target module's local bindings and treat
+   * every one as a public member; they carry no notion of a module-private
+   * declaration. A language whose visibility is decidable from the declaration
+   * alone states that rule here, so `ns.hidden` yields no binding instead of a
+   * confident `import-resolved` edge to a declaration the language forbids
+   * reaching. Returning `false` makes the namespace lookups behave as if the
+   * name were not declared.
+   *
+   * Consulted by: the namespace-member lookup (`findExportedDef`) behind the
+   * receiver-bound member / chain / typed-receiver paths and the compound
+   * receiver's construction branch, and the namespace-import branch of
+   * `findClassBindingInScope` (qualified type references, qualified constructor
+   * calls). NOT consulted by the name-guess tiers (that is
+   * `isGlobalNameFallbackPlausible`), by member selectors on a value, or by the
+   * `value-ref` registration lookup.
+   *
+   * A bare name bound through an import or a same-namespace sibling is the
+   * finalized-binding channel's business (it already decides what an import
+   * publishes), and this hook is deliberately not applied there: a sibling
+   * file's private declaration IS visible without qualification.
+   *
+   * **Only answer `false` when the reference is impossible, not when it is
+   * merely unproven** — a wrongly-refused member is a lost real edge. Must be
+   * pure. Undefined (the default) keeps every namespace member visible, which
+   * is the behaviour of every language that does not implement it.
+   */
+  readonly isNamespaceMemberVisible?: (ctx: { readonly member: SymbolDefinition }) => boolean;
+
+  /** Which owned member kind can also name a type when qualified by this declaration. */
+  readonly qualifiedTypeMemberKind?: (
+    owner: SymbolDefinition,
+  ) => SymbolDefinition['type'] | undefined;
+
+  /** Optional compatibility rule for bare class-name receivers. Runs before
+   * namespace precedence selection, so an incompatible declaration cannot
+   * hide a compatible declaration in an enclosing namespace. Value receivers
+   * and declared-type lookups keep their existing rules. */
+  readonly isBareClassReceiverCandidate?: (ctx: {
+    readonly candidate: SymbolDefinition;
+    readonly spelling: string;
+    readonly inScope: ScopeId;
+    readonly scopes: ScopeResolutionIndexes;
+  }) => boolean;
+
+  /**
+   * When true, a qualified receiver is walked SEGMENT BY SEGMENT from its
+   * verified namespace root instead of being split once at the last dot:
+   * `hub.sub.Thing{}` (a namespace republished by a hub — `pub const sub =
+   * @import("sub.zig");`), `mod.Outer.Inner{}` (a type nested in a type),
+   * `opmod.Op.lookup` (an enum variant reached through the module), and the
+   * typed forms `x: mod.Outer.Inner`. Each hop is either a class-like member
+   * of the current module(s) / the current class, or a namespace import
+   * edge the current module's scope binds under that name; a hop that is
+   * ambiguous — two files behind one handle disagree, or a name is both a
+   * type and a republished module — resolves nothing rather than picking a
+   * first match. Providers with an exclusive public export surface also walk
+   * published namespaces. Other providers keep their one-hop lookups unless
+   * they enable this flag, as Zig does for its nested module handles.
+   */
+  readonly resolveNamespaceChains?: boolean;
+
+  /**
+   * When true, a receiver's declared type written as a QUALIFIED name
+   * (`rp::C x`, `void f(a::Config c)`, a factory returning `rp::C`) that binds
+   * nothing through the scope chain is resolved through the same precise route
+   * a qualified inheritance base and a qualified type reference take
+   * (`resolveQualifiedInheritanceBase`): the qualifier must match the
+   * candidate's namespace, and a tie resolves nothing.
+   *
+   * The shared receiver lookups read a qualifier only as a `.` namespace-import
+   * handle, so a language whose qualifier is a namespace PATH with no import
+   * handle behind it typed none of these receivers. File includes
+   * binds no handle and its index keys `rp::C` under `C`. The alternative —
+   * reducing the spelling to its tail at capture — binds the nearest
+   * same-named class, which is the class the qualifier was written to exclude.
+   *
+   * Per-language rather than universal because PHP also keeps qualified
+   * (`\`-separated) declared types and resolves them through its own import
+   * channel; it was not measured under this route. Off ⇒ every receiver
+   * lookup is unchanged. It runs only after every existing lookup missed, and
+   * after the template-argument match, so it can add an edge but never
+   * retarget one.
+   */
+  readonly resolveQualifiedTypeSpellings?: boolean;
 
   /**
    * How this language spells a construction expression, so the compound
@@ -896,10 +1473,13 @@ export interface ScopeResolver {
    * per language — the receiver typing here changed nothing for them),
    * so they stay unwired rather than carrying a redundant declaration.
    *
-   * Only affects receiver TYPING. Which node a construction call links
-   * to is a separate question, owned by `constructorCallTargetsClass`.
-   * Path-syntax constructors (Rust `Foo::new(x)`) are not covered — they
-   * are not member calls and never reach this resolver.
+   * `keyword` and `selector` only affect receiver TYPING. `bare` also links
+   * the call itself: a free call whose name binds exactly one class, and no
+   * callable, emits a CALLS edge to that class (#3950). Which node a
+   * construction call links to is a separate question, owned by
+   * `constructorCallTargetsClass`. Path-syntax constructors (Rust
+   * `Foo::new(x)`) are not covered — they are not member calls and never
+   * reach this resolver.
    */
   readonly constructionSyntax?: {
     /** A free call naming a class constructs it: `Service(db)`. */
@@ -917,6 +1497,29 @@ export interface ScopeResolver {
      *  from the language provider first. */
     readonly selector?: string;
   };
+
+  /**
+   * Optional: does a CALL written as a receiver apply a type constructor —
+   * yield a TYPE — rather than invoke a function? `callee` is the call's
+   * function expression as written (`Stack`, `util.List`).
+   *
+   * A language that spells a generic type as a call (`Stack(u8).init()`
+   * calls `init` on the type `Stack(u8)`) has no return-type binding for the
+   * callee — it returns `type` — and no construction syntax, so the inline
+   * receiver typed nothing even though the bound form (`var t =
+   * Stack(u8).init()`, whose binding drops the type arguments) resolved. When
+   * this answers true, the compound resolver types the receiver as the class
+   * the callee names through a lexical or import binding, including a
+   * namespace-qualified callee. A unique workspace name is insufficient. The
+   * callee's return-type binding is consulted first and still wins.
+   *
+   * A predicate rather than a flag so the language decides WHICH calls are
+   * type applications, for example by its naming convention for types.
+   *
+   * Only affects receiver TYPING.
+   * Default: undefined (no call is a type application).
+   */
+  readonly isTypeApplicationCall?: (callee: string) => boolean;
 
   /**
    * Optional per-slot conversion-rank function for overload resolution.
@@ -1007,6 +1610,25 @@ export interface ScopeResolver {
   readonly isStaticOnly?: (def: SymbolDefinition) => boolean;
 
   /**
+   * Optional canonicalizer for a written GENERIC TYPE ARGUMENT, so two
+   * spellings of one type compare equal during interface-dispatch
+   * instantiation matching (#2912).
+   *
+   * The case it exists for is a language with predefined ALIASES: C# `string`
+   * and `String` are the same type, so `IValidator<string>` must still fan out
+   * to `class V : IValidator<String>`. Without the hook the two spellings look
+   * like two instantiations and the implementor is pruned — a missing edge,
+   * which is the failure direction #2912 is most concerned to avoid.
+   *
+   * Called ONLY on the two sides of one argument comparison, never on a name
+   * used for lookup, so it may map to whatever canonical form the language
+   * prefers (`string` → `String`, or the reverse) as long as it is consistent.
+   * Languages whose types have one spelling each leave it undefined and the
+   * comparison stays exact.
+   */
+  readonly normalizeTypeArgument?: (name: string) => string;
+
+  /**
    * Optional predicate to gate free-call fallback emission by caller-side
    * visibility. When provided, `pickUniqueGlobalCallable` rejects candidates
    * the caller cannot legally reach — e.g., a PHP function in a different
@@ -1024,6 +1646,9 @@ export interface ScopeResolver {
   readonly isCallableVisibleFromCaller?: (ctx: {
     readonly callerParsed: ParsedFile;
     readonly candidate: SymbolDefinition;
+    /** Arity of the actual call, when known. A visibility veto must not
+     *  infer applicability from a name match alone. */
+    readonly callArity?: number;
     /** Caller's enclosing scope id. Languages that gate visibility on
      *  caller scope (e.g. C++ two-phase template lookup) consult it;
      *  others ignore. Optional so existing implementations stay valid. */
@@ -1056,12 +1681,32 @@ export interface ScopeResolver {
       readonly name: string;
       readonly arity?: number;
       readonly argumentTypes?: readonly string[];
-      readonly atRange: { readonly startLine: number; readonly startCol: number };
+      readonly atRange: {
+        readonly startLine: number;
+        readonly startCol: number;
+      };
     },
     callerParsed: ParsedFile,
     scopes: ScopeResolutionIndexes,
     parsedFiles: readonly ParsedFile[],
   ) => readonly SymbolDefinition[] | undefined;
+
+  /**
+   * Ordinary lexical lookup paired with `resolveAdlCandidates`. The provider
+   * preserves shared name-claim selection, then normalizes its declarations
+   * and reports whether the selected tier blocks argument-dependent lookup.
+   * Both hooks must be supplied to enable that additional candidate tier.
+   */
+  readonly resolveOrdinaryCallables?: (
+    startScope: ScopeId,
+    name: string,
+    scopes: ScopeResolutionIndexes,
+    options?: NameLookupOptions,
+  ) => {
+    readonly callables: readonly SymbolDefinition[];
+    readonly nonCallableFound: boolean;
+    readonly blockScopeDeclFound: boolean;
+  };
 
   /**
    * Optional resolver for a module-qualified FREE call — a call written with
@@ -1084,6 +1729,10 @@ export interface ScopeResolver {
    * hook is strictly additive and never removes an edge the prior tiers
    * would have produced.
    *
+   * By default a lexical NAME CLAIM (`lexicalNames`: a parameter or a local of
+   * the same name) still blocks the call before this hook runs. A provider
+   * opts into the stronger ordering with `qualifiedFreeCallOutranksNameClaim`.
+   *
    * Languages whose qualified calls carry a value/type receiver (`x.foo()`,
    * `Type::foo()`) are served by the receiver-bound-calls pass and leave
    * this undefined.
@@ -1101,6 +1750,62 @@ export interface ScopeResolver {
     scopes: ScopeResolutionIndexes,
     workspaceIndex: WorkspaceResolutionIndex,
     allFilePaths: ReadonlySet<string>,
+  ) => SymbolDefinition | undefined;
+
+  /**
+   * Opt-in for providers whose `resolveQualifiedFreeCall` reads a path that
+   * cannot be a local binding (a module-qualified path such as `pkg::fn`). When `true`,
+   * `emitFreeCallFallback` runs the hook BEFORE the lexical name-claim block,
+   * and a defined result for a site with `rawQualifiedName` bypasses that
+   * block: the written path names the module, so a local binding of the bare
+   * tail (a parameter, a `let`, a loop variable) cannot be what it means.
+   * Absent or `false`, the hook runs after the block exactly as before, so a
+   * provider that does not set this sees no change in its graph.
+   */
+  readonly qualifiedFreeCallOutranksNameClaim?: boolean;
+
+  /**
+   * Optional resolver for a qualified CALLEE TEXT whose path syntax only the
+   * language can read — Rust `rp::make` in `let x = rp::make(); x.m()` and in
+   * the inline receiver `rp::make().m()`, where `rp` names a module rather than
+   * a value or a type (#3498); Kotlin `com.acme.mod.make` in
+   * `val x = com.acme.mod.make()`, where the head names a package that no import
+   * binds.
+   *
+   * The shared walkers never split this text. They hand it over verbatim, with
+   * the scope the call sits in, and only after their own lookups found nothing:
+   *   - `followChainPostFinalize`, for an undotted typeBinding rawName no scope
+   *     binds, and for a dotted one no namespace import types (so the
+   *     provider's call-return binding must keep the whole callee path);
+   *   - the compound-receiver call branch, for an undotted callee no scope
+   *     binds, and for a dotted callee (`a.b.f()`) whose object part resolves to
+   *     no class and is no namespace import;
+   *   - the receiver-bound drop recorder, so a receiver bound to an in-program
+   *     callable with no return annotation records a `receiver-unresolved` drop
+   *     instead of passing as an exact miss.
+   *
+   * Return the callable the path names, or `undefined` when the text is not a
+   * qualified path in this language, names nothing in the workspace, or is
+   * ambiguous. The shared side reads that callable's `return-annotation` type
+   * fact by definition identity, so a callable without one types nothing.
+   * Refusal must be cheap: the hook is asked about every name these sites fail
+   * to resolve.
+   *
+   * Return-type chain following may also ask about dotted text before a
+   * compound receiver walk. Providers must refuse a path whose head is visible
+   * as a value or type; call/member resolution owns those paths.
+   *
+   * Languages whose qualified callees are dotted member expressions covered by
+   * namespace imports (`ns.make()`) leave this undefined.
+   */
+  readonly resolveQualifiedCallee?: (
+    calleeText: string,
+    inScope: ScopeId,
+    scopes: ScopeResolutionIndexes,
+    workspaceIndex: WorkspaceResolutionIndex,
+    allFilePaths: ReadonlySet<string>,
+    /** Written arguments when resolving an inline call; absent for stored type facts. */
+    argumentsText?: string,
   ) => SymbolDefinition | undefined;
 
   /**
@@ -1128,6 +1833,36 @@ export interface ScopeResolver {
     parsedFiles: readonly ParsedFile[],
     callsite?: Callsite,
   ) => SymbolDefinition | 'ambiguous' | undefined;
+
+  /**
+   * Split a qualified CALLEE as written (`rp::make`, `a::b::make`) into the
+   * receiver/member pair this language's qualified call captures produce for
+   * the same spelling, or `undefined` when the callee is not qualified.
+   *
+   * A factory call types a receiver in two shapes — bound
+   * (`auto x = rp::make(); x.m()`, whose binding records the callee text) and
+   * inline (`rp::make().m()`) — and both reach the compound receiver resolver
+   * as callee TEXT, while the call itself was resolved from its captured
+   * receiver and member. This hook maps the text back onto that pair so the
+   * resolver can ask `resolveQualifiedReceiverMember` for the callee's
+   * definition and read the return type that definition declares (by
+   * definition identity, never by name). Splitting is the language's job: the
+   * separator and which segment counts as the receiver are grammar facts; a
+   * provider may capture `a::b::make` as `b` / `make`. The caller scope and
+   * indexes let it reject dependent or shadowed qualifiers before splitting.
+   * The optional position keeps later local declarations from hiding the
+   * factory expression; bound receivers pass their producer lookup position.
+   *
+   * Consulted only for a free-call head whose name binds no callable, and only
+   * when `resolveQualifiedReceiverMember` is implemented too. It is asked
+   * without call-site arity, so an `'ambiguous'` answer types nothing.
+   */
+  readonly splitQualifiedCallee?: (
+    callee: string,
+    callerScope?: ScopeId,
+    scopes?: ScopeResolutionIndexes,
+    position?: TypeRef['lookupPosition'],
+  ) => { readonly receiver: string; readonly member: string } | undefined;
 
   /**
    * Every receiver spelling under which a namespace import's target is
@@ -1163,9 +1898,58 @@ export interface ScopeResolver {
       readonly localName: string;
       readonly importPath: string;
       readonly targetFile: string;
+      readonly explicitAlias?: boolean;
     },
     moduleFileExists: (filePath: string) => boolean,
   ) => readonly (readonly [spelling: string, targetFile: string])[] | undefined;
+
+  /** Stable identity of the namespace object bound by an import. Equal identities
+   * allow distinct receiver paths to remain visible across lexical scopes.
+   * Supplying this hook also suppresses same-scope import names with conflicting
+   * or unprovably equal identities; a lone namespace with undefined identity
+   * remains eligible. Without the hook, same-scope multi-target behavior stays. */
+  readonly namespaceBindingIdentity?: (edge: {
+    readonly localName: string;
+    readonly importPath: string;
+    readonly targetFile: string;
+    readonly explicitAlias?: boolean;
+  }) => string | undefined;
+
+  /** Enclosing class bodies are not lexical environments for namespace lookup.
+   * The reference's own class scope remains visible for class-body expressions. */
+  readonly namespaceSkipsEnclosingClasses?: boolean;
+
+  /** Prove namespace-valued receiver expressions using provider capture facts.
+   * Created once per receiver pass so providers can index local facts and memoize
+   * callable results. Targets feed the ordinary namespace-member path; declined
+   * call results retain their origin for final unresolved-call accounting. */
+  readonly createReceiverNamespaceResolver?: (
+    scopes: ScopeResolutionIndexes,
+    index: WorkspaceResolutionIndex,
+  ) => (
+    site: ReferenceSite,
+    parsed: ParsedFile,
+  ) =>
+    | {
+        readonly targetFiles?: readonly string[];
+        readonly callResultOrigin: {
+          readonly name: string;
+          readonly inScope: ScopeId;
+          /** False when this call is only one possible assignment origin. */
+          readonly isDefinite?: boolean;
+        };
+      }
+    | undefined;
+
+  /** Select an owner when a declared receiver describes several possible types.
+   * Return null when the provider recognizes the type but cannot select a declaration. */
+  readonly selectReceiverTypeOwner?: (
+    receiver: TypeRef,
+    site: ReferenceSite,
+    scopes: ScopeResolutionIndexes,
+    model: SemanticModel,
+    isStaticOnly: (member: SymbolDefinition) => boolean,
+  ) => SymbolDefinition | null | undefined;
 
   /**
    * Optional language-specific member-lattice lookup. Runs for a resolved
@@ -1177,10 +1961,92 @@ export interface ScopeResolver {
   readonly resolveReceiverMember?: (
     ownerDef: SymbolDefinition,
     memberName: string,
-    callsite: Callsite,
+    callsite: ReferenceSite,
+    scopes: ScopeResolutionIndexes,
+    model: SemanticModel,
+    /** When the receiver side is known, exclude members on the opposite side. */
+    excludeMember?: (member: SymbolDefinition) => boolean,
+  ) => ReceiverMemberResolution | undefined;
+
+  /** Identify the binary declaration of a call with no workspace receiver
+   * target. Its signature is diagnostic evidence; it has no source graph node. */
+  readonly externalCallTarget?: (
+    filePath: string,
+    name: string,
+    range: ReferenceSite['atRange'],
+    scopes: ScopeResolutionIndexes,
+    model: SemanticModel,
+  ) => string | undefined;
+
+  /** Opt this member lookup into compound, super and chained call receivers.
+   * Existing providers retain their historical simple-receiver paths. */
+  readonly receiverMemberLookupCoversAllCalls?: boolean;
+
+  /** Source identity of a call whose result is this site's immediate receiver.
+   * Captured from the AST, never inferred by comparing expression strings.
+   * Enables typing from the selected compile-time declaration; an unresolved
+   * producer must not fall back to a name-based return-type guess. A producer
+   * returned for a receiver chain that ends in index steps (`make()[0].m()`)
+   * is read through `elementTypeOf`, once per trailing index step. */
+  readonly receiverCallSite?: (
+    callsite: ReferenceSite,
+    scopes: ScopeResolutionIndexes,
+  ) => { readonly name: string; readonly range: ReferenceSite['atRange'] } | undefined;
+
+  /** Resolve an unqualified call before implicit-receiver owner pruning.
+   * Undefined declines handling; every returned result is authoritative and
+   * must not resume first-match or global-name fallback. */
+  readonly resolveUnqualifiedCall?: (
+    callsite: ReferenceSite,
+    scopes: ScopeResolutionIndexes,
+    model: SemanticModel,
+  ) => UnqualifiedCallResolution | undefined;
+
+  /** Select among explicit constructors once the written type has been resolved.
+   * A rejection is authoritative. Undefined keeps the shared arity-based lookup. */
+  readonly resolveConstructorCall?: (
+    owner: SymbolDefinition,
+    constructors: readonly SymbolDefinition[],
+    site: ReferenceSite,
     scopes: ScopeResolutionIndexes,
     model: SemanticModel,
   ) => ReceiverMemberResolution | undefined;
+
+  /** Interface members in this language have no runtime implementation of their own. */
+  readonly interfaceMembersAreTypeOnly?: boolean;
+
+  /** Find an implementation of an already selected compile-time signature.
+   * This is override matching, not overload applicability at a runtime subtype.
+   * Undefined means no matching implementation; unknown retains a boundary. */
+  readonly resolveSelectedMethodImplementation?: (
+    selected: SymbolDefinition,
+    owner: SymbolDefinition,
+    scopes: ScopeResolutionIndexes,
+    model: SemanticModel,
+  ) => ReceiverMemberResolution | undefined;
+
+  /** Suppress all receiver dispatch when a captured type cannot prove its
+   * runtime binding. Runs before compound and simple receiver lookup; the
+   * caller records a receiver-unresolved outcome. */
+  readonly suppressReceiverLookup?: (typeRef: TypeRef) => boolean;
+
+  /**
+   * True when a WRITE site is the language's module-export DECLARATION written
+   * through a qualified receiver — CommonJS `module.exports.name = …` — rather
+   * than a write to a member of some value.
+   *
+   * Instrumentation only. Consulted after the receiver-bound cases have all
+   * failed to type the receiver, to keep the declaration out of the
+   * `receiver-unresolved` drops: the receiver is the module's own export
+   * object, not a value whose type was lost. It neither emits an edge nor marks
+   * the site handled, so whatever the later passes do with the site is
+   * unchanged. Omit to record every such site as a drop.
+   */
+  readonly isModuleExportAssignment?: (
+    site: ReferenceSite,
+    scopes: ScopeResolutionIndexes,
+    parsed: ParsedFile,
+  ) => boolean;
 
   /**
    * Enable the receiver-bound Case 0.5 fallback for explicit `this`
@@ -1195,8 +2061,80 @@ export interface ScopeResolver {
   readonly resolveThisViaEnclosingClass?: boolean;
 
   /**
-   * Optional post-finalize hook to inject cross-file bindings that
-   * aren't modeled via explicit imports. Runs after
+   * Opt a receiver type fact into subtype dispatch when Case 4 resolves the
+   * receiver's declared class but finds no same-named member on that class or
+   * its ancestors. The shared pass walks the concrete subtype closure and
+   * emits up to the shared fan-out cap of unique, arity-compatible
+   * implementations it can prove.
+   *
+   * This is deliberately a predicate rather than a language check in shared
+   * ingestion. Dynamic languages can enable only type facts whose runtime
+   * class may legally supply a member absent from the declared owner (Python's
+   * synthesized instance-receiver binding, for example). A declined receiver
+   * retains the existing owner/MRO behavior byte-for-byte.
+   *
+   * `callerIsStatic` is the existing graph-node fact for the callable that
+   * contains the site. `receiverBindingIsStatic` is the corresponding fact
+   * for the callable where the receiver TypeRef was declared. The latter is
+   * load-bearing for closures that inherit an outer receiver binding. Either
+   * is undefined when its callable cannot be resolved; providers using these
+   * facts to distinguish dispatch kinds should fail closed. `memberName` and
+   * `callArity` are the already-captured site facts; providers may return
+   * `'suppress'` when those facts prove the language cannot safely infer a
+   * subtype target but receiver-blind fallback would be wrong.
+   *
+   * When enabled, a no-target or overload-ambiguous result is a definitive
+   * receiver-bound miss: the pass records a suppression and marks the site
+   * handled so receiver-blind name fallback cannot mint a false exact edge.
+   */
+  readonly resolveMissingReceiverMembersFromSubtypes?: (
+    typeRef: TypeRef,
+    context: {
+      readonly callerIsStatic: boolean | undefined;
+      readonly receiverBindingIsStatic: boolean | undefined;
+      readonly memberName: string;
+      readonly callArity: number | undefined;
+    },
+  ) => boolean | 'suppress';
+
+  /**
+   * Optional language-specific compatibility check for each candidate found by
+   * `resolveMissingReceiverMembersFromSubtypes`. It runs in addition to ordinary
+   * arity filtering. `unknown` suppresses the whole inferred site rather than
+   * publishing a partial subtype fan-out as complete.
+   *
+   * Python uses this with private capture-side-channel facts to prove that an
+   * ordinary positional call fits a target's positional parameter capacity,
+   * without adding argument-kind fields to the public `ReferenceSite` schema.
+   */
+  readonly missingReceiverSubtypeCandidateCompatibility?: (
+    callsite: ReferenceSite,
+    candidate: SymbolDefinition,
+    context: { readonly callerFilePath: string },
+  ) => ArityVerdict;
+
+  /**
+   * Optional hook for a language whose import statement makes a whole
+   * namespace visible. Instead of one binding per importer and name, the
+   * provider publishes each namespace ONCE in `namespaceFqnBindings` and lists
+   * the namespaces an importing scope sees in `accessibleNamespacesByScope`
+   * (with `namespaceLookupTiersByScope` for precedence), so the stored size
+   * does not grow with importers times names.
+   *
+   * Runs immediately after finalize, before the first pass that reads a
+   * binding (inheritance resolution), so every later lookup sees the imported
+   * names. `populateNamespaceSiblings` runs too late for that: heritage edges
+   * and the MRO already exist when it is called. Finalized `indexes.bindings`
+   * stays immutable.
+   */
+  readonly populateImportNamespaces?: (
+    parsedFiles: readonly ParsedFile[],
+    indexes: ScopeResolutionIndexes,
+  ) => void;
+
+  /**
+   * Optional post-finalize hook to complete provider-owned namespace and type
+   * facts that need finalized lexical ownership. Runs after
    * `buildWorkspaceResolutionIndex` and before
    * `propagateImportedReturnTypes`.
    *
@@ -1204,8 +2142,10 @@ export interface ScopeResolver {
    * makes names visible across files without a syntactic import —
    * for example a shared-namespace convention where types declared
    * in the same namespace see each other without a `using` / `import`
-   * statement. Languages that require explicit imports for cross-file
-   * visibility leave this undefined.
+   * statement. The hook may also refine existing scope type bindings before
+   * return propagation, such as distinguishing a qualified constructor from a
+   * namespace factory. Add visible bindings through bindingAugmentations;
+   * finalized indexes.bindings remains immutable.
    */
   readonly populateNamespaceSiblings?: (
     parsedFiles: readonly ParsedFile[],
@@ -1228,6 +2168,64 @@ export interface ScopeResolver {
     },
   ) => void;
 
+  /** Global token pattern for a provider-validated type expression. A match
+   * spans a complete name, including qualifiers, so only free formals bind.
+   * Decline when the argument or expression lacks stable declaration identity. */
+  readonly qualifiedHeritageTypePattern?: (
+    type: string,
+    bindings: ReadonlyMap<string, string | null>,
+    shadowed?: ReadonlySet<string>,
+  ) => RegExp | undefined;
+
+  /** This composite requires the provider’s canonical spelling for heritage comparison. */
+  readonly needsHeritageTypeNormalization?: (type: string) => boolean;
+
+  /** A composite method signature needs the names bound in its own declaration. */
+  readonly needsScopedOverrideType?: (type: string) => boolean;
+  /** Provider-recognized type operand sites when a composite also declares identifiers. */
+  readonly heritageTypeOperands?: (
+    type: string,
+    bindings: ReadonlyMap<string, string | null>,
+    shadowed?: ReadonlySet<string>,
+  ) => Iterable<RegExpExecArray> | undefined;
+
+  /** Specialize an outer nullable formal according to its declaration's constraints. */
+  readonly specializeNullableHeritageFormal?: (
+    owner: SymbolDefinition,
+    formal: string,
+    actual: string,
+  ) => string | null;
+  /** Canonical comparison spelling, or null when a declaration cannot establish its type identity. */
+  readonly normalizeNullableHeritageSignature?: (
+    type: string,
+    declaration?: { scope: ScopeId; indexes: ScopeResolutionIndexes },
+  ) => string | null;
+
+  /**
+   * Optional fallback for an UNQUALIFIED inheritance base that the shared
+   * chain (`resolveInheritanceBaseInScope`) could not bind. Consulted only by
+   * the inheritance pre-pass, which runs before `populateNamespaceSiblings`:
+   * a base visible solely through that implicit rule (`class C extends B`,
+   * `B` declared in another file of the same namespace) otherwise reaches only
+   * the workspace-unique simple-name fallback, which any other namespace
+   * declaring a `B` defeats — no inheritance edge, so an empty MRO.
+   *
+   * The pre-pass skips the hook when the chain bound a base, when the base is
+   * written qualified, or when the site holds an explicit name claim (an
+   * import that shadows the implicit rule), so it can add an edge but never
+   * retarget one. Answer with `resolveSameNamespaceInheritanceBase`
+   * (`scope/walkers.ts`) given the provider's namespace fact, or `undefined`
+   * to decline.
+   */
+  readonly resolveImplicitInheritanceBase?: (
+    baseName: string,
+    derivingClass: SymbolDefinition,
+    scopes: ScopeResolutionIndexes,
+    /** Written base evidence, including generic arity. Providers that require
+     * this evidence must decline when a direct caller omits it. */
+    site?: ReferenceSite,
+  ) => SymbolDefinition | undefined;
+
   /**
    * Whether the compound-receiver resolver should walk up from a
    * class scope to ancestor (Module) scopes when looking up a
@@ -1242,8 +2240,38 @@ export interface ScopeResolver {
    * scope leave this undefined — enabling the walk-up for them would
    * add an unnecessary branch and risk picking up unrelated module-
    * level bindings.
+   *
+   * The hoisted bindings are keyed by bare member name, so on its own the
+   * walk-up accepts whatever binding of that name it meets first — see
+   * `hoistedTypeBindingsRequireOwner` for the guard.
    */
   readonly hoistTypeBindingsToModule?: boolean;
+
+  /**
+   * With `hoistTypeBindingsToModule`, accept a hoisted binding only when a
+   * member of the asked-about class declared it. Default `false`.
+   *
+   * The Module scope holds one hoisted binding per member NAME, so with
+   * `class A { getUser(): User }` and `class B { getUser(): Admin }` in one
+   * file only B's survives, and the plain walk-up types `a.getUser()` as
+   * `Admin`. It does the same with an imported top-level function of that
+   * name, or for a class that has no such member at all. With this toggle,
+   * authoritative owner-scoped method lookup first selects a unique member
+   * and reads its exact declared return fact. When that fact is absent, a
+   * hoisted binding counts only if its `bindingRange` encloses that member's
+   * declaration. A known ambiguous or untyped member stops ancestor fallback.
+   *
+   * Where the provider emits exact declaration return facts, those facts recover
+   * overwritten bindings for both A and B. A provider without them conservatively
+   * declines the overwritten owner.
+   * Multiple declarations sharing one graph ID remain ambiguous. Intermediate
+   * hops decline inherited overloads without a proven zero-argument signature.
+   * Exact-callee assignment replay can retain matching complete captured
+   * parameter metadata, including variadic signatures. Reading a method
+   * reference does not invoke its return type. Languages that rely on the plain
+   * walk-up leave this off; its behaviour is unchanged.
+   */
+  readonly hoistedTypeBindingsRequireOwner?: boolean;
 
   /**
    * Strip ONE layer of type-preserving decoration off a declared type name,
@@ -1277,6 +2305,50 @@ export interface ScopeResolver {
    * TypeScript and C++ need it for field types.
    */
   readonly stripTypePreservingDecoration?: DecorationStripper;
+
+  /**
+   * The QUALIFIED spelling of a declared type whose qualifier capture-time
+   * normalization dropped from `rawName` — `models.User` for a binding written
+   * `*models.User` and stored as `User` — or `undefined` when the written type
+   * names no namespace, or `rawName` still carries it.
+   *
+   * Exists because a bare `rawName` cannot tell two namespaces' same-named
+   * types apart. Its lookup has no qualifier to follow, so a type imported
+   * through a namespace binds only by the workspace-wide unique-name fallback,
+   * which answers only while the name is unique: once a second package declares
+   * a `User`, every receiver typed `models.User` loses its edges, and a package
+   * declaring its own `User` binds `models.User` to THAT one through the scope
+   * chain. The written spelling (`TypeRef.declaredSpelling`) still has the
+   * qualifier; this hook reduces it the way `rawName` was reduced, minus the cut.
+   *
+   * Receiver typing tries the returned spelling FIRST, through exact workspace
+   * qualified bindings or the namespace branch of `findClassBindingInScope` —
+   * namespace candidates only come from the files the
+   * qualifier's import resolves to, filtered by `isNamespaceMemberVisible` —
+   * with the unique-name fallback switched off for that attempt, so a hit is a
+   * namespace decision and never a name guess. A miss (an unresolved import,
+   * no such type, two of them) is final: the bare `rawName` must not bind a type
+   * from another package. Bare lookup remains available when this hook returns
+   * no qualified spelling.
+   *
+   * A string names a file-level import and lookup starts at the enclosing module.
+   * This lets a parameter such as `vault *vault.Vault` share the import's name.
+   * A provider that binds imports lexically can return the scope that owns the
+   * visible namespace along with its spelling.
+   *
+   * The binding itself is deliberately NOT rewritten to keep the qualifier:
+   * `rawName` has many readers, and the compound resolver reads a dotted one as
+   * a `value.member` alias path. Only receiver typing needs the distinction.
+   *
+   * Return a module-visible class spelling (no decoration or type arguments).
+   * Providers may also expand a namespace alias using the binding's declaration
+   * scope and the supplied indexes. Leave undefined when no expansion is needed.
+   * Return null to refuse the written qualified lookup and its fallback.
+   */
+  readonly qualifiedTypeLookupSpelling?: (
+    typeRef: TypeRef,
+    scopes?: ScopeResolutionIndexes,
+  ) => string | { readonly spelling: string; readonly scope: ScopeId } | null | undefined;
 
   /**
    * Whether the compound-receiver resolver should strip C-style cast
@@ -1315,6 +2387,16 @@ export interface ScopeResolver {
    * stripper is structurally inert on those inputs.
    */
   readonly stripReceiverCastExpressions?: boolean;
+
+  /**
+   * Optional: with `stripReceiverCastExpressions`, the cast is a static type assertion
+   * (TypeScript `x as T`): the target is looked up in the type namespace, a receiver
+   * known to be constructed as `A` stays `A`, and a target that names no class
+   * resolves nothing, rather than the operand's own declared type. So does a field or
+   * call-chain operand whose own class differs from the target. A recognized but
+   * unsupported outer cast target stays unresolved regardless. Default `false`.
+   */
+  readonly castsAreTypeAssertions?: boolean;
 
   /**
    * Optional: detect structural (duck-typing) interface implementations.
@@ -1376,6 +2458,8 @@ export interface ScopeResolver {
     parsedFiles: readonly ParsedFile[],
     indexes: ScopeResolutionIndexes,
     ctx: {
+      /** Read-only member lookup for a range expression whose type depends on overload selection. */
+      readonly model?: SemanticModel;
       readonly fileContents: ReadonlyMap<string, string>;
       readonly treeCache?: { get(filePath: string): unknown };
     },
@@ -1385,16 +2469,17 @@ export interface ScopeResolver {
    * Optional hook to expand the set of file paths handed to the scope-
    * resolution run for this language.
    *
-   * Called once per language with:
-   *   - `primaryFilePaths`      — files whose `getLanguageFromFilename` === this
-   *                               resolver's `language` (e.g. all `.vue` files).
-   *   - `preExtractedByPath`    — ParsedFile cache from the parse phase.
-   *   - `entryFileContents`     — raw source text of the primary files.
+   * Called first for the language's primary files, then for each batch of
+   * newly discovered paths until all reachable files have been expanded:
+   *   - `primaryFilePaths`      — the paths to expand in this batch.
+   *   - `preExtractedByPath`    — stored ParsedFiles for this batch.
+   *   - `entryFileContents`     — batch source selected by the resolver's
+   *                               `postExtractSourceTextPolicy`.
    *   - `allScannedPaths`       — complete set of paths in the repository.
    *   - `resolutionConfig`      — language-specific config (tsconfig paths, …).
    *
-   * Return value: the full set of paths to include in the scope-resolution
-   * run.  May be a superset of `primaryFilePaths`.
+   * Return the paths to include. The orchestrator retains previously
+   * discovered paths and loads each new path's inputs before the next call.
    *
    * Vue uses this hook to collect the transitive TS/JS import closure of
    * every `.vue` file so that cross-file imports (`import { fn } from './api'`)
@@ -1444,6 +2529,9 @@ export interface ScopeResolver {
     ctx: {
       readonly fileContents: ReadonlyMap<string, string>;
       readonly resolutionConfig?: unknown;
+      /** Observe the source declaration at the provider's actual decision,
+       * before runtime target expansion or graph edge deduplication. */
+      readonly recordSourceBinding?: SourceBindingRecorder;
     },
   ) => void;
 
