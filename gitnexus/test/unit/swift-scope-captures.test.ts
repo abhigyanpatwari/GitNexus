@@ -228,3 +228,90 @@ it('distinguishes a variadic parameter from its element annotation', () => {
   );
   expect(match && interpretSwiftTypeBinding(match)?.rawTypeName).toBe('[Array<Item>]');
 });
+
+it('binds captured tuple, guard and closure names only within their lexical regions', () => {
+  const source = `struct Item { func marker() { print("item") } }
+func lexical(_ xs: [Item], _ ys: [Item], _ maybe: Item?, _ pair: (Item, Int), _ pairs: [(Item, Int)]) {
+    func inferred() {
+        let xs = pair.0
+        let _: Item = xs
+        func masked() { if let xs = maybe { let _: Item = xs } }
+        masked()
+    }
+    func guarded() {
+        guard let xs = maybe else { return }
+        let _: Item = xs
+        func masked() { let xs = pair.0; let _: Item = xs }
+        masked()
+    }
+    func tuple() {
+        let (xs, _) = pair
+        let _: Item = xs
+    }
+    func loops() {
+        for (xs, _) in pairs {
+            let _: Item = xs; xs.marker()
+            for (xs, _) in pairs { let _: Item = xs }
+        }
+        for (xs, ys) in zip(xs, ys) { let _: (Item, Item) = (xs, ys) }
+    }
+    func choices() {
+        switch pair { case let (xs, _): let _: Item = xs }
+    }
+    func annotated() { let xs: Item = pair.0; let _: Item = xs }
+    func constructed() { let xs = Item(); let _: Item = xs }
+    func shadowed(_ xs: Item) { if let xs = maybe { let _: Item = xs } }
+    func captures() {
+        let kept = { [xs] in let _: [Item] = xs }
+        let changed = { [xs = pair.0] in let _: Item = xs }
+        kept()
+        changed()
+    }
+    func last() { guard let xs = maybe else { return } }
+    struct Local {
+        func own(_ item: Item?) { if let xs = item { let _: Item = xs } }
+    }
+    inferred()
+    guarded()
+    tuple()
+    loops()
+    choices()
+    annotated()
+    constructed()
+    shadowed(pair.0)
+    captures()
+    last()
+}
+lexical([Item()], [Item()], Item(), (Item(), 1), [(Item(), 2)])
+`;
+  const matches = emitSwiftScopeCaptures(source, 'lexical.swift');
+  const blocks = matches.flatMap((m) => {
+    const range = m['@scope.block']?.range;
+    return range ? [[range.startLine, range.endLine]] : [];
+  });
+  const patterns = matches.flatMap((m) => {
+    const binding = m['@type-binding.pattern'];
+    return binding ? [[m['@type-binding.name']?.text, binding.range.startLine]] : [];
+  });
+  // Each pair gives a binder's first and last line. Inner shadowing, typed
+  // locals and the capture that retains xs get their own ordinary lookup.
+  expect(blocks).toEqual([
+    [4, 8],
+    [10, 14],
+    [16, 18],
+    [20, 23],
+    [24, 24],
+    [27, 27],
+    [34, 34],
+  ]);
+  expect(patterns).toEqual([
+    ['xs', 4],
+    ['xs', 10],
+    ['xs', 16],
+    ['xs', 20],
+    ['xs', 24],
+    ['ys', 24],
+    ['xs', 27],
+    ['xs', 34],
+  ]);
+});
