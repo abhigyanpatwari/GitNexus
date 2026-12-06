@@ -1328,6 +1328,9 @@ function pass4CollectTypeBindings(
             lookupPurpose,
             source: parsed.source,
           };
+    // A declaration whose value has no known type (`@type-binding.untyped`)
+    // only hides other facts over its span; it is never the scope's fact.
+    const untyped = match['@type-binding.untyped'] !== undefined;
     // Prefer stronger sources when multiple matches fire for the same
     // bound name in the same scope. Example: `u: User = find()` matches
     // both the annotation and constructor-inferred patterns; the explicit
@@ -1335,15 +1338,22 @@ function pass4CollectTypeBindings(
     // regardless of query-match arrival order.
     const existing = host.typeBindings.get(parsed.boundName);
     if (
-      existing === undefined ||
-      typeBindingStrength(typeRef.source) >= typeBindingStrength(existing.source)
+      !untyped &&
+      (existing === undefined ||
+        typeBindingStrength(typeRef.source) >= typeBindingStrength(existing.source))
     ) {
       host.typeBindings.set(parsed.boundName, typeRef);
     }
     let byName = written.get(host);
     if (byName === undefined) written.set(host, (byName = new Map()));
     const extent = match['@type-binding.extent']?.range;
-    const entry: WrittenTypeBinding = extent === undefined ? { typeRef } : { typeRef, extent };
+    const resume = match['@type-binding.resume']?.range;
+    const entry: WrittenTypeBinding = {
+      typeRef,
+      ...(extent === undefined ? {} : { extent }),
+      ...(resume === undefined ? {} : { resume }),
+      ...(untyped ? { untyped: true as const } : {}),
+    };
     const list = byName.get(parsed.boundName);
     if (list === undefined) byName.set(parsed.boundName, [entry]);
     else list.push(entry);
@@ -1351,7 +1361,7 @@ function pass4CollectTypeBindings(
 
   for (const [host, byName] of written) {
     for (const [name, entries] of byName) {
-      if (entries.length < 2 && entries[0]!.extent === undefined) continue;
+      if (entries.length < 2 && !isPositional(entries[0]!)) continue;
       const split = splitTypeBindingTakeovers(entries);
       if (split === undefined) continue;
       // Only block-confined facts: the name has no scope-wide fact at all.
@@ -1400,6 +1410,16 @@ interface WrittenTypeBinding {
   readonly typeRef: TypeRef;
   /** `@type-binding.extent`: the block that confines the declaration. */
   readonly extent?: Range;
+  /** `@type-binding.resume`: the declaration owns the name again from the end
+   *  of this node (the statement whose arm `extent` confined it to). */
+  readonly resume?: Range;
+  /** `@type-binding.untyped`: the declaration's value has no known type. */
+  readonly untyped?: true;
+}
+
+/** The fact owns the name only over a span: confined, or resumed after a join. */
+function isPositional(entry: WrittenTypeBinding): boolean {
+  return entry.extent !== undefined || entry.resume !== undefined;
 }
 
 /** Sources of a declaration that can take over a name from a position on. */
@@ -1467,10 +1487,15 @@ function splitParameter(
  *
  * So:
  *   - a parameter stays the scope's fact, and each later local declaration of
- *     its name owns the name from the end of its declaration to the end of
+ *     its name owns the name from the end of its declaration (its anchor, so
+ *     a provider ends the anchor where the name becomes bound) to the end of
  *     its block (or of the scope);
  *   - a block-confined declaration never becomes the scope's fact; it owns the
- *     name over its block, and a name with only such facts has no scope fact.
+ *     name over its block, and a name with only such facts has no scope fact;
+ *   - a match with `@type-binding.resume` continues a declaration after the
+ *     statement whose arm confined it: it owns the name from the end of that
+ *     statement, so sibling arms keep the earlier fact;
+ *   - an `@type-binding.untyped` declaration owns its span with no type.
  *
  * Returns `undefined`, leaving the strength rule's answer, when neither
  * applies, or when a confined fact is not a local declaration.
@@ -1478,23 +1503,27 @@ function splitParameter(
 function splitTypeBindingTakeovers(
   entries: readonly WrittenTypeBinding[],
 ): { primary: TypeRef | undefined; takeovers: TypeBindingTakeover[] } | undefined {
-  const open = entries.filter((entry) => entry.extent === undefined);
-  const confined = entries.filter((entry) => entry.extent !== undefined);
+  const open = entries.filter((entry) => !isPositional(entry));
+  const confined = entries.filter(isPositional);
   for (const { typeRef } of confined)
     if (typeRef.bindingRange === undefined || !TAKEOVER_SOURCES.has(typeRef.source))
       return undefined;
 
   const parameterSplit = splitParameter(open);
   if (parameterSplit === undefined && confined.length === 0) return undefined;
+  const typed = open.filter((entry) => entry.untyped !== true);
   const primary =
-    parameterSplit?.parameter ?? (open.length > 0 ? strongestTypeBinding(open) : undefined);
+    parameterSplit?.parameter ?? (typed.length > 0 ? strongestTypeBinding(typed) : undefined);
 
   // Several matches can fire for one declaration; they share its anchor, and
-  // the strength rule picks among them as before (ties: the later match).
+  // the strength rule picks among them as before (ties: the later match). A
+  // continuation after a join is its own span of the same declaration.
   const byDeclaration = new Map<string, WrittenTypeBinding>();
   for (const entry of [...(parameterSplit?.later ?? []), ...confined]) {
     const range = entry.typeRef.bindingRange!;
-    const key = `${range.startLine}:${range.startCol}-${range.endLine}:${range.endCol}`;
+    const resume =
+      entry.resume === undefined ? '' : `@${entry.resume.endLine}:${entry.resume.endCol}`;
+    const key = `${range.startLine}:${range.startCol}-${range.endLine}:${range.endCol}${resume}`;
     const previous = byDeclaration.get(key);
     if (
       previous === undefined ||
@@ -1504,24 +1533,17 @@ function splitTypeBindingTakeovers(
   }
 
   const takeovers: TypeBindingTakeover[] = [];
-  for (const { typeRef, extent } of byDeclaration.values()) {
+  for (const { typeRef, extent, resume, untyped } of byDeclaration.values()) {
     const range = typeRef.bindingRange!;
-    // A binding anchored on the very block it governs (a loop variable on the
-    // loop body) owns the whole block; any other owns the name after itself.
-    const from =
-      extent !== undefined && rangesEqual(extent, range)
-        ? { startLine: range.startLine, startCol: range.startCol }
-        : { startLine: range.endLine, startCol: range.endCol };
-    takeovers.push(
-      extent === undefined
-        ? { from, declaration: range, type: typeRef }
-        : {
-            from,
-            until: { startLine: extent.endLine, startCol: extent.endCol },
-            declaration: range,
-            type: typeRef,
-          },
-    );
+    const start = resume ?? range;
+    takeovers.push({
+      from: { startLine: start.endLine, startCol: start.endCol },
+      ...(extent === undefined
+        ? {}
+        : { until: { startLine: extent.endLine, startCol: extent.endCol } }),
+      declaration: range,
+      ...(untyped === true ? {} : { type: typeRef }),
+    });
   }
   takeovers.sort(
     (a, b) => a.from.startLine - b.from.startLine || a.from.startCol - b.from.startCol,
@@ -2253,6 +2275,10 @@ const KNOWN_SUB_TAGS: ReadonlySet<string> = new Set<string>([
   '@type-binding.awaited',
   // The block that confines a declaration (#4483); usually wider than the anchor.
   '@type-binding.extent',
+  // The statement after which a confined declaration owns its name again, and
+  // the marker for a declaration with no known type (#4483).
+  '@type-binding.resume',
+  '@type-binding.untyped',
   '@reference.name',
   '@reference.caller-scope',
   '@reference.lookup-scope',

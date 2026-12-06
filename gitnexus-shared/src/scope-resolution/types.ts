@@ -742,10 +742,10 @@ export interface TypeRef {
  */
 export interface TypeBindingTakeover {
   /** First position at which the declaration owns the name: the end of its own
-   *  declaration, so its initializer still reads the parameter. A binding
-   *  anchored on the very block it governs (anchor equal to its extent, as a
-   *  Kotlin loop variable on its loop body) owns the whole block, from its
-   *  start. */
+   *  declaration (its anchor, which a provider ends where the name becomes
+   *  bound, as a loop header), so its initializer still reads the parameter.
+   *  A span that resumes after a branch joins starts at the end of the
+   *  branch. */
   readonly from: SourcePosition;
   /** First position at which it no longer owns the name: the end of the block
    *  that declares it, which is exclusive (just past the block). Absent when it

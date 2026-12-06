@@ -212,9 +212,7 @@ export function emitKotlinScopeCaptures(
       'property_declaration',
     );
     const localExtent = localDecl === null ? null : kotlinLocalBlockExtent(localDecl, scopeNodes);
-    if (localExtent !== null) {
-      grouped['@type-binding.extent'] = nodeToCapture('@type-binding.extent', localExtent);
-    }
+    if (localExtent !== null) grouped['@type-binding.extent'] = localExtent;
 
     const scopeTag = Object.keys(groupedNodes).find((tag) => tag.startsWith('@scope.'));
     const scopeNode = scopeTag === undefined ? undefined : groupedNodes[scopeTag];
@@ -753,9 +751,8 @@ function synthesizeKotlinLoopBindings(
       typedVariables.add(variable.id);
 
       const body = forNode.namedChildren.find((child) => child.type === 'control_structure_body');
-      const anchor = body ?? forNode;
       out.push({
-        '@type-binding.annotation': nodeToCapture('@type-binding.annotation', anchor),
+        '@type-binding.annotation': kotlinLoopHeaderCapture(forNode, body),
         '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
         '@type-binding.type': syntheticCapture(
           '@type-binding.type',
@@ -774,19 +771,66 @@ function synthesizeKotlinLoopBindings(
 }
 
 /**
- * The branch or loop body a local `val`/`var` is declared in, when that body
- * is not itself a scope (#4483). The query makes scopes only for smart-cast
- * bodies, lambdas, catch blocks and accessors, so a local in a plain
- * `if`/`else`/`when`/loop body lands in the function scope; the extent keeps
- * it from typing a same-named parameter after the body ends.
+ * A loop variable's anchor: the loop header up to the body (`for (l in xs)`),
+ * where the variable becomes bound (#4483). Its type binding owns the name
+ * from the anchor's end, so the iterable still reads an outer `l`; the body
+ * is the extent. Without a body the whole loop is the anchor.
+ */
+function kotlinLoopHeaderCapture(forNode: SyntaxNode, body: SyntaxNode | undefined): Capture {
+  const name = '@type-binding.annotation';
+  if (body === undefined) return nodeToCapture(name, forNode);
+  const header = body.previousSibling ?? forNode;
+  return {
+    name,
+    range: {
+      startLine: forNode.startPosition.row + 1,
+      startCol: forNode.startPosition.column,
+      endLine: header.endPosition.row + 1,
+      endCol: header.endPosition.column,
+    },
+    text: forNode.text.slice(0, header.endIndex - forNode.startIndex),
+  };
+}
+
+/**
+ * The branch, loop, `try` or `finally` block a local `val`/`var` is declared
+ * in, when that block is not itself a scope (#4483). The query makes scopes
+ * only for smart-cast bodies, lambdas, catch blocks and accessors, so a local
+ * in a plain `if`/`else`/`when`/loop body or `try`/`finally` block lands in
+ * the function scope; the extent keeps it from typing a same-named parameter
+ * after the block ends.
  */
 function kotlinLocalBlockExtent(
   declaration: SyntaxNode,
   scopeNodes: ReadonlySet<number>,
-): SyntaxNode | null {
+): Capture | null {
+  const name = '@type-binding.extent';
   for (let node = declaration.parent; node !== null; node = node.parent) {
     if (scopeNodes.has(node.id)) return null;
-    if (node.type === 'control_structure_body') return node;
+    if (node.type === 'control_structure_body') return nodeToCapture(name, node);
+    // A `try` or `finally` block has no node of its own: span its braces.
+    const block = node.parent;
+    if (
+      node.type === 'statements' &&
+      (block?.type === 'try_expression' || block?.type === 'finally_block')
+    ) {
+      const open = node.previousSibling;
+      const close = node.nextSibling;
+      if (open?.type !== '{' || close?.type !== '}') return nodeToCapture(name, node);
+      return {
+        name,
+        range: {
+          startLine: open.startPosition.row + 1,
+          startCol: open.startPosition.column,
+          endLine: close.endPosition.row + 1,
+          endCol: close.endPosition.column,
+        },
+        text: block.text.slice(
+          open.startIndex - block.startIndex,
+          close.endIndex - block.startIndex,
+        ),
+      };
+    }
   }
   return null;
 }
@@ -1229,14 +1273,7 @@ function synthesizeKotlinLocalAssignmentBindings(
         if (qualified !== null) {
           // Confined like any other local in a nested block (#4483).
           const extent = kotlinLocalBlockExtent(prop, scopeNodes);
-          out.push(
-            extent === null
-              ? qualified
-              : {
-                  ...qualified,
-                  '@type-binding.extent': nodeToCapture('@type-binding.extent', extent),
-                },
-          );
+          out.push(extent === null ? qualified : { ...qualified, '@type-binding.extent': extent });
         }
         continue;
       }
@@ -1256,9 +1293,7 @@ function synthesizeKotlinLocalAssignmentBindings(
             normalizeKotlinType(inferred.rawType),
           ),
           // Same extent as the query's match for this declaration (#4483).
-          ...(extent === null
-            ? {}
-            : { '@type-binding.extent': nodeToCapture('@type-binding.extent', extent) }),
+          ...(extent === null ? {} : { '@type-binding.extent': extent }),
         });
       }
     }

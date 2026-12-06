@@ -25,6 +25,7 @@ class KUser {
     fun before() {}
     fun after() {}
     fun inside() {}
+    fun items(): List<KUser> = emptyList()
 }
 
 class KAddress {
@@ -32,6 +33,7 @@ class KAddress {
     fun before() {}
     fun after() {}
     fun inside() {}
+    fun items(): List<KUser> = emptyList()
 }
 
 fun annotatedLocal(l: KAddress) {
@@ -66,6 +68,36 @@ fun partial(l: KAddress, flag: Boolean) {
     }
     l.after()
 }
+
+fun usersOf(xs: List<KUser>): List<KUser> = xs
+
+fun loopOverParam(l: KAddress) {
+    for (l in usersOf(l.items())) {
+        l.inside()
+    }
+    l.after()
+}
+
+fun tryLeak(l: KAddress) {
+    l.before()
+    try {
+        val l = KUser()
+        l.inside()
+    } finally {
+    }
+    l.after()
+}
+
+fun finallyLeak(l: KAddress) {
+    l.before()
+    try {
+        l.inside()
+    } finally {
+        val l = KUser()
+        l.save()
+    }
+    l.after()
+}
 `;
 
 const user = (method: string) => `Method:${FILE}:KUser.${method}#0`;
@@ -77,6 +109,16 @@ const ROWS: ReadonlyArray<{ name: string; targets: readonly string[] }> = [
   { name: 'callBeforeLocal', targets: [address('before'), user('save')] },
   { name: 'loopLeak', targets: [address('before'), user('inside'), address('after')] },
   { name: 'partial', targets: [address('before'), user('inside'), address('after')] },
+  // The iterable reads the parameter; the loop variable owns only the body.
+  {
+    name: 'loopOverParam',
+    targets: [`Function:${FILE}:usersOf`, address('items'), user('inside'), address('after')],
+  },
+  { name: 'tryLeak', targets: [address('before'), user('inside'), address('after')] },
+  {
+    name: 'finallyLeak',
+    targets: [address('before'), address('inside'), user('save'), address('after')],
+  },
 ];
 
 describe.skipIf(optionalGrammarGate(SupportedLanguages.Kotlin).skip)(

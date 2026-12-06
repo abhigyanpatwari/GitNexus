@@ -639,6 +639,11 @@ describe('Pass 4: type bindings', () => {
 
 describe('Pass 4: parameter takeovers', () => {
   type Span = readonly [number, number, number, number];
+  const SUB_TAGS = new Set([
+    '@type-binding.extent',
+    '@type-binding.resume',
+    '@type-binding.untyped',
+  ]);
   /** One type-binding match; the anchor text spells `name:Type:source`. */
   const binding = (
     tag: string,
@@ -652,7 +657,7 @@ describe('Pass 4: parameter takeovers', () => {
       : { '@type-binding.extent': cap('@type-binding.extent', ...extent) }),
   });
   const interpretTypeBinding = (match: CaptureMatch): ParsedTypeBinding => {
-    const anchor = Object.entries(match).find(([name]) => name !== '@type-binding.extent')![1];
+    const anchor = Object.entries(match).find(([name]) => !SUB_TAGS.has(name))![1];
     const [boundName, rawTypeName, source] = anchor.text.split(':');
     return { boundName, rawTypeName, source: source as ParsedTypeBinding['source'] };
   };
@@ -722,18 +727,68 @@ describe('Pass 4: parameter takeovers', () => {
     ]);
   });
 
-  it('lets a binding anchored on its own extent (a loop body) own the whole block', () => {
-    const body: Span = [8, 20, 11, 3];
+  it('starts a takeover at its anchor end even when the anchor spans its whole extent', () => {
+    // A block holding one statement: the statement's initializer, or a guard's
+    // else branch, still reads the parameter.
+    const sole: Span = [8, 20, 11, 3];
     const fn = fnScope(
       binding('parameter', 'l:Address:parameter-annotation', PARAM),
-      binding('annotation', 'l:User:annotation', body, body),
+      binding('annotation', 'l:User:annotation', sole, sole),
     );
     expect(fn.typeBindingTakeovers?.get('l')).toEqual([
       expect.objectContaining({
-        from: { startLine: 8, startCol: 20 },
+        from: { startLine: 11, startCol: 3 },
         until: { startLine: 11, startCol: 3 },
       }),
     ]);
+  });
+
+  it('resumes a declaration confined to a branch arm after the statement that joins it', () => {
+    const arm: Span = [6, 8, 8, 20];
+    const branch: Span = [6, 4, 10, 20];
+    const resumed: CaptureMatch = {
+      ...binding('constructor', 'l:User:constructor-inferred', LOCAL),
+      '@type-binding.resume': cap('@type-binding.resume', ...branch),
+    };
+    const fn = fnScope(
+      binding('parameter', 'l:Address:parameter-annotation', PARAM),
+      binding('constructor', 'l:User:constructor-inferred', LOCAL, arm),
+      resumed,
+    );
+    expect(fn.typeBindings.get('l')?.rawName).toBe('Address');
+    const takeovers = fn.typeBindingTakeovers?.get('l');
+    expect(takeovers?.map(({ from, until }) => ({ from, until }))).toEqual([
+      { from: { startLine: 7, startCol: 20 }, until: { startLine: 8, startCol: 20 } },
+      { from: { startLine: 10, startCol: 20 }, until: undefined },
+    ]);
+    expect(takeovers?.map((t) => t.declaration)).toEqual([
+      expect.objectContaining({ startLine: 7, startCol: 4 }),
+      expect.objectContaining({ startLine: 7, startCol: 4 }),
+    ]);
+    expect(takeovers?.map((t) => t.type?.rawName)).toEqual(['User', 'User']);
+  });
+
+  it('gives an @type-binding.untyped declaration a takeover with no type', () => {
+    const untyped: CaptureMatch = {
+      ...binding('alias', 'l:Placeholder:assignment-inferred', LOCAL),
+      '@type-binding.untyped': cap('@type-binding.untyped', ...LOCAL),
+    };
+    const fn = fnScope(binding('parameter', 'l:Address:parameter-annotation', PARAM), untyped);
+    expect(fn.typeBindings.get('l')?.rawName).toBe('Address');
+    const takeovers = fn.typeBindingTakeovers?.get('l');
+    expect(takeovers).toHaveLength(1);
+    expect(takeovers![0]!.from).toEqual({ startLine: 7, startCol: 20 });
+    expect('type' in takeovers![0]!).toBe(false);
+  });
+
+  it('never makes an @type-binding.untyped declaration the scope fact', () => {
+    const untyped: CaptureMatch = {
+      ...binding('alias', 'l:Placeholder:assignment-inferred', LOCAL),
+      '@type-binding.untyped': cap('@type-binding.untyped', ...LOCAL),
+    };
+    const fn = fnScope(untyped);
+    expect(fn.typeBindings.has('l')).toBe(false);
+    expect(fn.typeBindingTakeovers).toBeUndefined();
   });
 
   it('orders several takeovers by where they start', () => {

@@ -183,13 +183,12 @@ function setTakeoverCallResultBinding(
   if (takeovers === undefined) return undefined;
   // The innermost declaration holding the call: an if-let or loop anchor can
   // enclose a nested redeclaration of the same name.
-  let index = -1;
-  for (let i = 0; i < takeovers.length; i++) {
-    const declaration = takeovers[i]!.declaration;
+  let innermost: Range | undefined;
+  for (const { declaration } of takeovers) {
     if (!rangeHolds(declaration, callSite)) continue;
-    if (index === -1 || rangeHolds(takeovers[index]!.declaration, declaration)) index = i;
+    if (innermost === undefined || rangeHolds(innermost, declaration)) innermost = declaration;
   }
-  if (index === -1) {
+  if (innermost === undefined) {
     // No declaration holds the call. Inside a takeover's span the scope-wide
     // fact is not what the name means there, so leave it alone rather than
     // let the result leak to the rest of the scope; outside every span the
@@ -197,20 +196,31 @@ function setTakeoverCallResultBinding(
     const at = { startLine: callSite.startLine, startCol: callSite.startCol };
     return typeBindingTakeoverAt(scope, name, at) === undefined ? undefined : false;
   }
-  const takeover = takeovers[index]!;
-  if (
-    binding === undefined
-      ? takeover.type === undefined
-      : sameCallResultBinding(takeover.type, binding)
-  )
-    return false;
-  takeovers[index] = {
-    from: takeover.from,
-    ...(takeover.until ? { until: takeover.until } : {}),
-    declaration: takeover.declaration,
-    ...(binding ? { type: { ...binding, bindingRange: takeover.declaration } } : {}),
-  };
-  return true;
+  // Every span of that declaration takes the result: one confined to a branch
+  // arm also continues after the branch.
+  let changed = false;
+  for (let i = 0; i < takeovers.length; i++) {
+    const takeover = takeovers[i]!;
+    if (
+      !rangeHolds(takeover.declaration, innermost) ||
+      !rangeHolds(innermost, takeover.declaration)
+    )
+      continue;
+    if (
+      binding === undefined
+        ? takeover.type === undefined
+        : sameCallResultBinding(takeover.type, binding)
+    )
+      continue;
+    takeovers[i] = {
+      from: takeover.from,
+      ...(takeover.until ? { until: takeover.until } : {}),
+      declaration: takeover.declaration,
+      ...(binding ? { type: { ...binding, bindingRange: takeover.declaration } } : {}),
+    };
+    changed = true;
+  }
+  return changed;
 }
 
 function setCallResultBinding(
