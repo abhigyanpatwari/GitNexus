@@ -1677,13 +1677,28 @@ const SWIFT_GENERIC_ARRAY = /^(?:Swift\.)?Array<(.+)>$/;
 function iterationElement(written: string | undefined): string | undefined {
   if (written === undefined) return undefined;
   const element = arrayElement(written.trim());
-  if (element === undefined || element.includes(':')) return undefined;
+  // A colon outside brackets makes the collection a dictionary (`[K: V]`); one
+  // inside them belongs to a dictionary element (`[[K: V]]` yields `[K: V]`).
+  if (element === undefined || hasTopLevelColon(element)) return undefined;
   const generic = SWIFT_GENERIC_ARRAY.exec(element);
   if (generic !== null && balanced(generic[1])) return `[${generic[1].trim()}]`;
   if (SWIFT_PLAIN_OPTIONAL.test(element) || arrayElement(element) !== undefined) return element;
   const base = /^([A-Za-z_][\w.]*)<.*>[?!]*$/.exec(element)?.[1];
   if (base === undefined || !balanced(element)) return undefined;
   return SWIFT_STRIPPED_CONTAINERS.has(base.slice(base.lastIndexOf('.') + 1)) ? undefined : element;
+}
+
+/** `text` has a `:` outside any `[]`, `<>` or `()` (the `>` of `->` closes nothing). */
+function hasTopLevelColon(text: string): boolean {
+  let depth = 0;
+  let previous = '';
+  for (const char of text) {
+    if (char === '[' || char === '<' || char === '(') depth++;
+    else if (char === ']' || char === ')' || (char === '>' && previous !== '-')) depth--;
+    else if (char === ':' && depth === 0) return true;
+    previous = char;
+  }
+  return false;
 }
 
 /** The element of an array written as sugar (`[User]`) or as `Array<User>`. */
