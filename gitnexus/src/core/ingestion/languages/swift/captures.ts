@@ -591,10 +591,9 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
   // Where each binding is visible (#4483). An if-let name is bound after its
   // own clause, through the later clauses and the body, never in the `else`
   // branch or after the statement: the anchor runs to the end of the clause
-  // and the extent to the end of the body. A guard-let name is bound after the
-  // guard, to the end of its block.
+  // and the extent to the end of the body. A guard-let name is likewise bound
+  // after its own clause, to the end of the block that holds the guard.
   const isIf = stmtNode.type === 'if_statement';
-  const guardAnchor = nodeToCapture('@type-binding.constructor', stmtNode);
   const confinement: Record<string, Capture> = {};
   if (isIf) {
     const body = stmtNode.namedChildren.find((child) => child.type === 'statements');
@@ -638,16 +637,29 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
     if (child.text === '=' || child.text === ',') continue;
 
     // First non-`=` node after the name is the clause value. Take a binding
-    // only when it's a call; clear pendingName either way so a non-call
-    // clause doesn't steal the next clause's call.
+    // when it's a call (the callee's return type) or an optional parameter of
+    // a plain named type (`if let u = maybe` with `maybe: Address?`); clear
+    // pendingName either way so an untyped clause doesn't steal the next
+    // clause's value.
     const callee = optionalBindingCallee(child);
     if (callee !== null) {
       out.push({
-        '@type-binding.constructor': isIf
-          ? spanCapture('@type-binding.constructor', stmtNode, child)
-          : guardAnchor,
+        '@type-binding.constructor': spanCapture('@type-binding.constructor', stmtNode, child),
         '@type-binding.name': syntheticCapture('@type-binding.name', pendingName, pendingName.text),
         '@type-binding.type': syntheticCapture('@type-binding.type', callee, callee.text),
+        ...confinement,
+      });
+    } else if (
+      child.type === 'simple_identifier' &&
+      child.text !== pendingName.text &&
+      isPlainOptionalParameter(stmtNode, child.text)
+    ) {
+      // Anchored on its own value, so the aliased name is looked up there:
+      // after any earlier clause that rebinds it (`if let a = f(), let u = a`).
+      out.push({
+        '@type-binding.alias': nodeToCapture('@type-binding.alias', child),
+        '@type-binding.name': syntheticCapture('@type-binding.name', pendingName, pendingName.text),
+        '@type-binding.type': syntheticCapture('@type-binding.type', child, child.text),
         ...confinement,
       });
     }
@@ -660,7 +672,7 @@ function synthesizeOptionalBindings(stmtNode: SyntaxNode): CaptureMatch[] {
 /** Resolve an optional-binding clause VALUE node to its call callee
  *  (`simple_identifier`), unwrapping a single `await`/`try` layer. Returns
  *  null when the value isn't a bare-identifier call (e.g. `optionalVar`,
- *  or `obj.method()` — which must NOT bind to `obj`). */
+ *  handled as an alias, or `obj.method()` — which must NOT bind to `obj`). */
 function optionalBindingCallee(value: SyntaxNode): SyntaxNode | null {
   let call: SyntaxNode | null = null;
   if (value.type === 'call_expression') {
@@ -773,8 +785,15 @@ function synthesizeForInBinding(forNode: SyntaxNode): CaptureMatch | null {
     anchorTag = '@type-binding.alias';
     type = collection;
   }
+  // The loop variable is bound after the collection, through any `where`
+  // clause and the body: in `for l: User in l` the collection still reads the
+  // outer `l`. The anchor ends at the collection, the extent at the loop's end.
+  const collection = forNode.childForFieldName('collection');
   return {
-    [anchorTag]: nodeToCapture(anchorTag, forNode),
+    [anchorTag]:
+      collection === null
+        ? nodeToCapture(anchorTag, forNode)
+        : spanCapture(anchorTag, forNode, collection),
     '@type-binding.name': syntheticCapture('@type-binding.name', name, name.text),
     '@type-binding.type': syntheticCapture('@type-binding.type', type, type.text),
     '@type-binding.extent': nodeToCapture('@type-binding.extent', forNode),
@@ -795,19 +814,38 @@ const SWIFT_ARRAY_SPELLING = /^\[[^:[\]]+\]$/;
  * Is `name` a parameter of the function enclosing `node`, written with array
  * sugar (`[User]`)? Only then does the parameter's binding, whose sugar the
  * signature capture strips, hold the type iteration yields (`Array<User>` is
- * captured as `Array`, so it would type the variable as the container). Any other iterable (a custom `Sequence`, a
- * dictionary, a local) declines rather than type the loop variable as the
- * container.
+ * captured as `Array`, so it would type the variable as the container). Any
+ * other iterable (a custom `Sequence`, a dictionary, a local) declines rather
+ * than type the loop variable as the container.
  */
 function isArrayParameter(node: SyntaxNode, name: string): boolean {
+  const written = writtenParameterType(node, name);
+  return written !== undefined && SWIFT_ARRAY_SPELLING.test(written);
+}
+
+/** A plain named type, optionally `?` / `!` (`Address?`, `Models.User!`). */
+const SWIFT_PLAIN_OPTIONAL = /^[A-Za-z_][\w.]*[?!]?$/;
+
+/**
+ * Is `name` a parameter of the function enclosing `node`, written as a plain
+ * named type? Only then is its binding the type an `if let` unwraps to: an
+ * array, dictionary or generic parameter's binding is its stripped element
+ * or base type, never the value's.
+ */
+function isPlainOptionalParameter(node: SyntaxNode, name: string): boolean {
+  const written = writtenParameterType(node, name);
+  return written !== undefined && SWIFT_PLAIN_OPTIONAL.test(written);
+}
+
+/** The written type of parameter `name` of the function enclosing `node`. */
+function writtenParameterType(node: SyntaxNode, name: string): string | undefined {
   let owner = node.parent;
   while (owner !== null && !SWIFT_PARAMETER_OWNERS.has(owner.type)) owner = owner.parent;
-  if (owner === null) return false;
+  if (owner === null) return undefined;
   const parameter = swiftMethodConfig
     .extractParameters?.(owner)
     ?.find((candidate) => candidate.name === name);
-  const written = parameter?.type?.replace(/^inout\s+/, '').trim();
-  return written !== undefined && SWIFT_ARRAY_SPELLING.test(written);
+  return parameter?.type?.replace(/^inout\s+/, '').trim();
 }
 
 /** Is this navigation_expression the callee of a call (`a.b` in `a.b()`)?

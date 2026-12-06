@@ -13,6 +13,8 @@ import path from 'node:path';
 import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from './helpers.js';
 import type { PipelineResult } from './helpers.js';
 import { cleanupTempDirSync } from '../../helpers/test-db.js';
+import { optionalGrammarGate } from '../../helpers/optional-grammar.js';
+import { SupportedLanguages } from 'gitnexus-shared';
 
 const FILE = 'Shadow.kt';
 
@@ -77,44 +79,47 @@ const ROWS: ReadonlyArray<{ name: string; targets: readonly string[] }> = [
   { name: 'partial', targets: [address('before'), user('inside'), address('after')] },
 ];
 
-describe('Kotlin locals that shadow a parameter (#4483)', () => {
-  let dir = '';
-  let result: PipelineResult | undefined;
+describe.skipIf(optionalGrammarGate(SupportedLanguages.Kotlin).skip)(
+  'Kotlin locals that shadow a parameter (#4483)',
+  () => {
+    let dir = '';
+    let result: PipelineResult | undefined;
 
-  beforeAll(async () => {
-    dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-kotlin-param-shadow-'));
-    writeFixtureRepo(dir, { [FILE]: SOURCE });
-    result = await runPipelineFromRepo(dir, () => {}, { skipGraphPhases: true });
-  }, 120000);
+    beforeAll(async () => {
+      dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-kotlin-param-shadow-'));
+      writeFixtureRepo(dir, { [FILE]: SOURCE });
+      result = await runPipelineFromRepo(dir, () => {}, { skipGraphPhases: true });
+    }, 120000);
 
-  afterAll(() => {
-    // Not a bare `rmSync`: a pipeline run can still hold a handle open, which
-    // surfaces as EBUSY/EPERM on Windows.
-    if (dir !== '') cleanupTempDirSync(dir);
-  });
-
-  function callTargets(callerId: string): string[] {
-    if (result === undefined) throw new Error('pipeline did not run');
-    return [
-      ...new Set(
-        getRelationships(result, 'CALLS')
-          .filter((edge) => edge.rel.sourceId === callerId)
-          .map((edge) => edge.rel.targetId),
-      ),
-    ].sort();
-  }
-
-  it('every row has a live caller node', () => {
-    if (result === undefined) throw new Error('pipeline did not run');
-    const graph = result.graph;
-    expect(
-      ROWS.filter((row) => graph.getNode(`Function:${FILE}:${row.name}`) === undefined),
-    ).toEqual([]);
-  });
-
-  for (const row of ROWS) {
-    it(`${row.name}: resolves each call against the binding that owns the name there`, () => {
-      expect(callTargets(`Function:${FILE}:${row.name}`)).toEqual([...row.targets].sort());
+    afterAll(() => {
+      // Not a bare `rmSync`: a pipeline run can still hold a handle open, which
+      // surfaces as EBUSY/EPERM on Windows.
+      if (dir !== '') cleanupTempDirSync(dir);
     });
-  }
-});
+
+    function callTargets(callerId: string): string[] {
+      if (result === undefined) throw new Error('pipeline did not run');
+      return [
+        ...new Set(
+          getRelationships(result, 'CALLS')
+            .filter((edge) => edge.rel.sourceId === callerId)
+            .map((edge) => edge.rel.targetId),
+        ),
+      ].sort();
+    }
+
+    it('every row has a live caller node', () => {
+      if (result === undefined) throw new Error('pipeline did not run');
+      const graph = result.graph;
+      expect(
+        ROWS.filter((row) => graph.getNode(`Function:${FILE}:${row.name}`) === undefined),
+      ).toEqual([]);
+    });
+
+    for (const row of ROWS) {
+      it(`${row.name}: resolves each call against the binding that owns the name there`, () => {
+        expect(callTargets(`Function:${FILE}:${row.name}`)).toEqual([...row.targets].sort());
+      });
+    }
+  },
+);

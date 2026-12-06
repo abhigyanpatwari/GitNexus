@@ -430,8 +430,9 @@ export function lookupLexicalName(
       imports = NO_IMPORTS;
     }
     // A later declaration can take over a parameter's name in the
-    // parameter's own scope from its position on (#4483).
-    const ownType = typeBindingAt(scope, name, options.position);
+    // parameter's own scope from its position on (#4483). Read it at the
+    // lookup's current position, which a redirect or a deferred parent clears.
+    const ownType = typeBindingAt(scope, name, position);
     const typeFactOwnsName =
       ownType !== undefined &&
       !(scope.lookupPolicy?.nameClaimsComplete && isInferredWrite(ownType.source));

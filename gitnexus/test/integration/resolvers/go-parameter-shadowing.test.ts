@@ -69,6 +69,39 @@ func nestedRange(rows [][]Cell) {
 	}
 }
 
+type Other struct{}
+
+func (o Other) Paint() {}
+
+func shadowedRow(rows [][]Cell, ch chan []Other) {
+	for _, row := range rows {
+		row := <-ch
+		for _, cell := range row {
+			cell.Paint()
+		}
+	}
+}
+
+var pkgRow []Cell
+
+func shadowedParam(row []Cell, ch chan []Other) {
+	if true {
+		row := <-ch
+		for _, cell := range row {
+			cell.Paint()
+		}
+	}
+}
+
+func shadowedPackageVar(ch chan []Other) {
+	if true {
+		pkgRow := <-ch
+		for _, cell := range pkgRow {
+			cell.Paint()
+		}
+	}
+}
+
 func plainRange(a GAddress, xs []GUser) {
 	for _, u := range xs {
 		u.Save()
@@ -124,6 +157,16 @@ describe('Go parameter shadowing by block and range variables (#4483)', () => {
 
   it('a nested range reads the enclosing loop variable', () => {
     expect(methodTargets('nestedRange')).toEqual([method('Cell.Paint')]);
+  });
+
+  it('a nested range does not read an outer variable its own block shadows', () => {
+    // `row := <-ch` has no type fact, but it still hides the outer `row`.
+    expect(methodTargets('shadowedRow')).not.toContain(method('Cell.Paint'));
+  });
+
+  it('a block declaration also hides a parameter or package variable from a range', () => {
+    expect(methodTargets('shadowedParam')).not.toContain(method('Cell.Paint'));
+    expect(methodTargets('shadowedPackageVar')).not.toContain(method('Cell.Paint'));
   });
 
   it('a range variable with a fresh name still types its element calls', () => {

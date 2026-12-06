@@ -989,4 +989,20 @@ describe('parameter takeovers in lexical lookup (#4483)', () => {
     expect(lookup(rebound, at(6)).typeBinding).toBe(user);
     expect(lookup(rebound, at(9)).typeBinding).toBeUndefined();
   });
+  it('reads the scope fact once a deferred child has cleared the position', () => {
+    // A closure body runs later, so its lookup drops the position when it
+    // crosses into `fn`; the takeover must not be picked by the stale one.
+    const outer = scope('module', null);
+    const inner = fn();
+    const closure = scope('closure', inner.id, { lookupPolicy: { deferParentActivation: true } });
+    const all = [closure, inner, outer];
+    const sources = { scopes: { getScope: (id: string) => all.find((s) => s.id === id) } };
+    expect(lookupLexicalName(closure.id, 'l', sources, { position: at(6) }).typeBinding).toBe(
+      parameter,
+    );
+    expect(
+      lookupLexicalName(closure.id, 'l', sources, { position: at(6), preservePosition: true })
+        .typeBinding,
+    ).toBe(user);
+  });
 });

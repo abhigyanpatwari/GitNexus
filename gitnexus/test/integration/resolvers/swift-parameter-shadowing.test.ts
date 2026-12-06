@@ -25,13 +25,12 @@ import {
   type PipelineResult,
 } from './helpers.js';
 import { cleanupTempDirSync } from '../../helpers/test-db.js';
-import { isLanguageAvailable } from '../../../src/core/tree-sitter/parser-loader.js';
-import { SupportedLanguages } from '../../../src/config/supported-languages.js';
-
-const swiftAvailable = isLanguageAvailable(SupportedLanguages.Swift);
+import { optionalGrammarGate } from '../../helpers/optional-grammar.js';
+import { SupportedLanguages } from 'gitnexus-shared';
 
 const SOURCE = `
 class Address {
+  func items() -> [User] { return [] }
   func save() {}
   func before() {}
   func after() {}
@@ -84,6 +83,10 @@ func loopThenIfLet(_ users: [User], _ maybe: Address?) {
   for u in users { u.inside() }
   if let u = maybe { u.save() }
 }
+func clauseChain(_ a: Address) { if let a = findUserFor(1), let u = a { u.inside() } }
+func guardChain(_ a: Address) { guard let a = findUserFor(1), let u = a else { return }; u.after() }
+func optionalArray(_ users: [User]?) { if let list = users { list.save() } }
+func loopOverOwnName(_ l: Address) { for l: User in l.items() { l.inside() } }
 func nestedShadow(_ l: Address) {
   if let l = findUserFor(0) {
     l.before()
@@ -159,10 +162,32 @@ const ROWS: ReadonlyArray<{ name: string; caller: string; targets: readonly stri
     targets: ['Address.before', 'User.inside'],
   },
   {
-    // `u` has only the loop's fact; it must not type the untyped `if let u`.
+    // `u` has only the loop's fact; it must not type the later `if let u`,
+    // which unwraps the `Address?` parameter instead.
     name: 'a loop variable with no other fact does not type the name after the loop',
     caller: 'loopThenIfLet',
+    targets: ['Address.save', 'User.inside'],
+  },
+  {
+    name: 'an if-let alias reads the name as an earlier clause rebound it',
+    caller: 'clauseChain',
     targets: ['User.inside'],
+  },
+  {
+    name: 'a guard-let alias reads the name as an earlier clause rebound it',
+    caller: 'guardChain',
+    targets: ['User.after'],
+  },
+  {
+    // `list` is the array, not an element: no element method may be reached.
+    name: 'an if-let alias of an optional array parameter is not typed as its element',
+    caller: 'optionalArray',
+    targets: [],
+  },
+  {
+    name: 'an annotated loop variable is bound after its collection, not in it',
+    caller: 'loopOverOwnName',
+    targets: ['Address.items', 'User.inside'],
   },
   {
     name: 'a redeclaration inside an if-let body owns the name after it',
@@ -171,40 +196,43 @@ const ROWS: ReadonlyArray<{ name: string; caller: string; targets: readonly stri
   },
 ];
 
-describe.skipIf(!swiftAvailable)('Swift parameter shadowing (#4483)', () => {
-  let result: PipelineResult | undefined;
+describe.skipIf(optionalGrammarGate(SupportedLanguages.Swift).skip)(
+  'Swift parameter shadowing (#4483)',
+  () => {
+    let result: PipelineResult | undefined;
 
-  beforeAll(async () => {
-    const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-swift-param-shadow-'));
-    try {
-      writeFixtureRepo(dir, { 'main.swift': SOURCE });
-      result = await runPipelineFromRepo(dir, () => {}, { skipGraphPhases: true });
-    } finally {
-      cleanupTempDirSync(dir);
+    beforeAll(async () => {
+      const dir = fs.mkdtempSync(path.join(os.tmpdir(), 'gn-swift-param-shadow-'));
+      try {
+        writeFixtureRepo(dir, { 'main.swift': SOURCE });
+        result = await runPipelineFromRepo(dir, () => {}, { skipGraphPhases: true });
+      } finally {
+        cleanupTempDirSync(dir);
+      }
+    }, 120000);
+
+    /** Distinct method targets on the fixture's classes called by one function, sorted. */
+    function methodTargets(caller: string): string[] {
+      if (result === undefined) throw new Error('pipeline did not run');
+      const callerId = `Function:main.swift:${caller}`;
+      expect(result.graph.getNode(callerId)).toBeDefined();
+      return [
+        ...new Set(
+          getRelationships(result, 'CALLS')
+            .filter((edge) => edge.rel.sourceId === callerId)
+            .map((edge) =>
+              /^Function:main\.swift:((?:Address|User|Admin|Repo)\.\w+)#0$/.exec(edge.rel.targetId),
+            )
+            .filter((match): match is RegExpExecArray => match !== null)
+            .map((match) => match[1]!),
+        ),
+      ].sort();
     }
-  }, 120000);
 
-  /** Distinct method targets on the fixture's classes called by one function, sorted. */
-  function methodTargets(caller: string): string[] {
-    if (result === undefined) throw new Error('pipeline did not run');
-    const callerId = `Function:main.swift:${caller}`;
-    expect(result.graph.getNode(callerId)).toBeDefined();
-    return [
-      ...new Set(
-        getRelationships(result, 'CALLS')
-          .filter((edge) => edge.rel.sourceId === callerId)
-          .map((edge) =>
-            /^Function:main\.swift:((?:Address|User|Admin|Repo)\.\w+)#0$/.exec(edge.rel.targetId),
-          )
-          .filter((match): match is RegExpExecArray => match !== null)
-          .map((match) => match[1]!),
-      ),
-    ].sort();
-  }
-
-  for (const row of ROWS) {
-    it(`${row.caller}: ${row.name}`, () => {
-      expect(methodTargets(row.caller)).toEqual(row.targets);
-    });
-  }
-});
+    for (const row of ROWS) {
+      it(`${row.caller}: ${row.name}`, () => {
+        expect(methodTargets(row.caller)).toEqual(row.targets);
+      });
+    }
+  },
+);

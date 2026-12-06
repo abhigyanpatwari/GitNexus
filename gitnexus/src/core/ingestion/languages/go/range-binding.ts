@@ -82,14 +82,14 @@ export function populateGoRangeBindings(
 
       if (rangeExpr.type === 'identifier') {
         // The ranged expression is evaluated outside the loop, so read it from
-        // the scopes enclosing the loop: an outer loop's range variable
-        // (`for _, cell := range row`) lives on that loop's scope (#4483).
+        // the scopes enclosing the loop, which run up to the function and the
+        // module: an outer loop's range variable (`for _, cell := range row`)
+        // lives on that loop's scope, and a nearer declaration hides it (#4483).
         const binding =
-          (loopScope === undefined
-            ? undefined
-            : enclosingTypeBinding(loopScope.parent, rangeExpr.text, scopeMap)) ??
-          functionScope?.typeBindings.get(rangeExpr.text) ??
-          moduleScope.typeBindings.get(rangeExpr.text);
+          loopScope === undefined
+            ? (functionScope?.typeBindings.get(rangeExpr.text) ??
+              moduleScope.typeBindings.get(rangeExpr.text))
+            : enclosingTypeBinding(loopScope.parent, rangeExpr.text, scopeMap);
         if (binding !== null && binding !== undefined) {
           elementType = extractElementType(binding);
         }
@@ -126,7 +126,11 @@ export function populateGoRangeBindings(
   }
 }
 
-/** The nearest type fact for `name` from scope `id` outward. */
+/**
+ * The type fact of the declaration of `name` nearest to scope `id`, walking
+ * outward. A scope that declares `name` without a type fact (`row := <-ch`)
+ * still shadows every outer declaration, so the walk stops there.
+ */
 function enclosingTypeBinding(
   id: Scope['parent'],
   name: string,
@@ -135,6 +139,7 @@ function enclosingTypeBinding(
   for (let scope = id === null ? undefined : scopeMap.get(id); scope !== undefined; ) {
     const binding = scope.typeBindings.get(name);
     if (binding !== undefined) return binding;
+    if (scope.bindings.get(name)?.some((ref) => ref.origin === 'local')) return undefined;
     scope = scope.parent === null ? undefined : scopeMap.get(scope.parent);
   }
   return undefined;

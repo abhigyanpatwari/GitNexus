@@ -34,6 +34,8 @@ import os from 'node:os';
 import { getRelationships, runPipelineFromRepo, writeFixtureRepo } from './helpers.js';
 import type { PipelineResult } from './helpers.js';
 import { cleanupTempDirSync } from '../../helpers/test-db.js';
+import { optionalGrammarGate } from '../../helpers/optional-grammar.js';
+import type { SupportedLanguages } from 'gitnexus-shared';
 
 interface Row {
   readonly name: string;
@@ -47,7 +49,7 @@ interface Row {
 }
 
 interface LanguageCase {
-  readonly language: string;
+  readonly language: `${SupportedLanguages}`;
   readonly file: string;
   readonly source: string;
   readonly rows: readonly Row[];
@@ -485,8 +487,13 @@ const CASES: readonly LanguageCase[] = [
 describe('parameter-name shadowing across languages (#4483)', () => {
   const results = new Map<string, PipelineResult>();
 
+  /** Optional grammars (Kotlin, Swift) skip their rows when not installed. */
+  const skipped = (testCase: LanguageCase): boolean =>
+    optionalGrammarGate(testCase.language as SupportedLanguages).skip;
+
   beforeAll(async () => {
     for (const testCase of CASES) {
+      if (skipped(testCase)) continue;
       const dir = fs.mkdtempSync(path.join(os.tmpdir(), `gn-shadow-${testCase.language}-`));
       try {
         writeFixtureRepo(dir, { [testCase.file]: testCase.source });
@@ -514,7 +521,7 @@ describe('parameter-name shadowing across languages (#4483)', () => {
   }
 
   for (const testCase of CASES) {
-    describe(testCase.language, () => {
+    describe.skipIf(skipped(testCase))(testCase.language, () => {
       // A missing caller would turn every row into a vacuous empty comparison.
       it('every row has a live caller node', () => {
         const result = results.get(testCase.language)!;
