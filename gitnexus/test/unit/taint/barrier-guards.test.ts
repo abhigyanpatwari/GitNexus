@@ -29,6 +29,7 @@ import {
 import type { FunctionCfg } from '../../../src/core/ingestion/cfg/types.js';
 import { isEmitSafeCfg } from '../../../src/core/ingestion/cfg/emit.js';
 import { resolveTsTarget } from '../../../src/core/ingestion/languages/typescript/import-target.js';
+import { typescriptScopeResolver } from '../../../src/core/ingestion/languages/typescript/scope-resolver.js';
 import type { ParsedImport } from 'gitnexus-shared';
 
 /** Resolved hostname alphabet — mechanics tests must not rely on name alone. */
@@ -98,6 +99,8 @@ function analyze(
     mech?: SourceSinkSanitizerSpec;
     /** Skip auto-appending a resolved isValidHostName body. */
     omitHostValidator?: boolean;
+    /** Override provider constant string-literal decoder (`null` to test no-decoder fallback). */
+    decodeConstantStringLiteral?: ((rawLiteral: string) => string | null) | null;
   },
 ) {
   // Mechanics tests that call isValidHostName need a proven alphabet body so
@@ -130,11 +133,18 @@ function analyze(
     opts?.excludeBarrierCallees ??
     exclusionsFor(cfgs, imports, repoProto, cfg.filePath, extraPaths);
   const validators = validatorsFor(cfgs, imports, repoValidators, cfg.filePath, extraPaths);
+  const decodeConstantStringLiteral =
+    opts?.decodeConstantStringLiteral === null
+      ? undefined
+      : (opts?.decodeConstantStringLiteral ?? typescriptScopeResolver.decodeConstantStringLiteral);
   const barrierOptions =
-    excludeBarrierCallees.size > 0 || validators.length > 0
+    excludeBarrierCallees.size > 0 ||
+    validators.length > 0 ||
+    decodeConstantStringLiteral !== undefined
       ? {
           ...(excludeBarrierCallees.size > 0 ? { excludeBarrierCallees } : {}),
           ...(validators.length > 0 ? { validators } : {}),
+          ...(decodeConstantStringLiteral !== undefined ? { decodeConstantStringLiteral } : {}),
         }
       : undefined;
   return {
@@ -584,30 +594,66 @@ describe('barrier-guards via computeTaintFlows (#3913)', () => {
     expect(flows.kills).toHaveLength(0);
   });
 
-  it.each(['req[k] = req.query;', 'req[`body`] = req.query;', 'req[k] += req.query;'])(
-    'does not suppress after a computed member write (%s)',
-    (write) => {
-      const { flows } = analyze(`
+  it.each([
+    'req[k] = req.query;',
+    'req[`body`] = req.query;',
+    'req[`${k}`] = req.query;',
+    'req[k] += req.query;',
+    'req["\\x62ody"] = req.query;',
+    "req['\\u0062ody'] = req.query;",
+    'req["\\u{62}ody"] = req.query;',
+    'req["b\\ody"] = req.query;',
+    'req[ "body" ] = req.query;',
+    'req["oth\\x65r"] = req.query;\nreq.body = req.query;',
+    '({ x: req["\\x62ody"] } = req);',
+  ])('does not suppress after a computed or matching escaped member write (%s)', (write) => {
+    const { flows } = analyze(`
       function f(req: any, k: string) {
         if (!isValidHostName(req.body)) return;
         ${write}
         exec(req.body);
       }
     `);
-      expect(flows.findings.length).toBeGreaterThanOrEqual(1);
-      expect(flows.kills).toHaveLength(0);
-    },
-  );
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
+  });
 
-  it('still suppresses after a bracket write to a different literal property', () => {
+  it.each([
+    "req['other'] = req.query;",
+    'req[ "other" ] = req.query;',
+    'req["oth\\x65r"] = req.query;',
+    "req['oth\\u0065r'] = req.query;",
+    'req["oth\\u{65}r"] = req.query;',
+    'req["oth\\er"] = req.query;',
+    'req["oth\\\ner"] = req.query;',
+    'req[`oth\\x65r`] = req.query;',
+    'req["a]b"] = req.query;',
+    '({ x: req["oth\\x65r"] } = req);',
+  ])('still suppresses after a bracket write to a different constant property (%s)', (write) => {
     const { flows } = analyze(`
       function f(req: any) {
         if (!isValidHostName(req.body)) return;
-        req['other'] = req.query;
+        ${write}
         exec(req.body);
       }
     `);
     expect(flows.findings).toHaveLength(0);
+  });
+
+  it('conservatively invalidates escaped keys when no provider literal decoder is wired', () => {
+    const { flows } = analyze(
+      `
+      function f(req: any) {
+        if (!isValidHostName(req.body)) return;
+        req["oth\\x65r"] = req.query;
+        exec(req.body);
+      }
+    `,
+      0,
+      { decodeConstantStringLiteral: null },
+    );
+    expect(flows.findings.length).toBeGreaterThanOrEqual(1);
+    expect(flows.kills).toHaveLength(0);
   });
 
   it('does not suppress a property-validated local used whole in the same sink argument', () => {

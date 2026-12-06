@@ -129,6 +129,7 @@ const vueScopeResolver: ScopeResolver = {
 
   // Return-type propagation mirrors TypeScript.
   propagatesReturnTypesAcrossImports: true,
+  decodeConstantStringLiteral: typescriptScopeResolver.decodeConstantStringLiteral,
   hoistTypeBindingsToModule: true,
 
   // Vue uses explicit imports for all external symbols; no global free-

@@ -46,6 +46,8 @@ export interface BarrierGuardIndex {
   readonly bySubject: ReadonlyMap<number, readonly BarrierController[]>;
   /** CDG edges for this function (empty when CDG is unavailable/empty). */
   readonly cdg: readonly ControlDepEdge[];
+  /** Optional provider constant string-literal key decoder for member-write checks. */
+  readonly decodeConstantStringLiteral?: (rawLiteral: string) => string | null;
 }
 
 /** Resolved validator with a harvested alphabet (#3913 body evidence). */
@@ -76,6 +78,8 @@ export interface BarrierGuardOptions {
   readonly validators?: readonly BarrierValidator[];
   /** Precomputed CDG edges (tests); otherwise computed when needed. */
   readonly cdgEdges?: readonly ControlDepEdge[];
+  /** Provider-supplied constant string-literal decoder for bracket member writes. */
+  readonly decodeConstantStringLiteral?: (rawLiteral: string) => string | null;
 }
 
 /** Safe read of CFG identity fields — throwing getters must not abort discovery. */
@@ -1033,7 +1037,13 @@ export function buildBarrierGuardIndex(
   const cdg =
     options?.cdgEdges ??
     (needsCdg ? computeControlDependence(cfg).edges : ([] as ControlDepEdge[]));
-  return { bySubject, cdg };
+  return {
+    bySubject,
+    cdg,
+    ...(options?.decodeConstantStringLiteral !== undefined
+      ? { decodeConstantStringLiteral: options.decodeConstantStringLiteral }
+      : {}),
+  };
 }
 
 /** True when statement `stmt` defines binding `b`. */
@@ -1349,6 +1359,94 @@ export function subjectBindingAssignedOnValidatedPath(
   return false;
 }
 
+const DOT_IDENT_RE = /^[A-Za-z_$][A-Za-z0-9_$]*/;
+const ASSIGN_PREFIX_RE = new RegExp(String.raw`^\s*${ASSIGN_OP}`);
+const POSTFIX_UPDATE_RE = /^\s*(?:\+\+|--)/;
+const PREFIX_UPDATE_RE = /(\+\+|--)\s*$/;
+
+/** Matching `]` index for `[` at `openIdx`, skipping nested brackets, strings, templates, and comments. */
+function readBracketEnd(text: string, openIdx: number): number {
+  let depth = 0;
+  let i = openIdx;
+  while (i < text.length) {
+    const next = advancePastStringOrComment(text, i);
+    if (next !== i) {
+      i = next;
+      continue;
+    }
+    if (text[i] === '[') depth += 1;
+    else if (text[i] === ']') {
+      depth -= 1;
+      if (depth === 0) return i;
+    }
+    i += 1;
+  }
+  return -1;
+}
+
+function bracketKeyMayWriteProp(
+  rawKey: string,
+  prop: string,
+  decodeConstantStringLiteral?: (rawLiteral: string) => string | null,
+): boolean {
+  if (decodeConstantStringLiteral !== undefined) {
+    const decoded = decodeConstantStringLiteral(rawKey);
+    return decoded === null || decoded === prop;
+  }
+  // Without a provider literal decoder, allow only plain single/double-quoted
+  // literals without escapes; everything else conservatively counts as a write.
+  if (rawKey.length < 2) return true;
+  const quote = rawKey[0];
+  if ((quote !== "'" && quote !== '"') || rawKey[rawKey.length - 1] !== quote) return true;
+  const body = rawKey.slice(1, -1);
+  if (body.includes('\\') || body.includes(quote)) return true;
+  return body === prop;
+}
+
+function readMemberAccessAt(
+  text: string,
+  cursor: number,
+  prop: string,
+  decodeConstantStringLiteral?: (rawLiteral: string) => string | null,
+): { accessEnd: number; writesProp: boolean } | undefined {
+  if (text[cursor] === '.') {
+    const ident = DOT_IDENT_RE.exec(text.slice(cursor + 1));
+    if (ident === null) return undefined;
+    return { accessEnd: cursor + 1 + ident[0].length, writesProp: ident[0] === prop };
+  }
+  if (text[cursor] === '[') {
+    const closeIdx = readBracketEnd(text, cursor);
+    if (closeIdx < 0) return undefined;
+    const rawKey = text.slice(cursor + 1, closeIdx).trim();
+    return {
+      accessEnd: closeIdx + 1,
+      writesProp: bracketKeyMayWriteProp(rawKey, prop, decodeConstantStringLiteral),
+    };
+  }
+  return undefined;
+}
+
+function destructureBraceStart(text: string, matchStart: number, accessEnd: number): number {
+  const brace = text.lastIndexOf('{', matchStart - 1);
+  if (brace < 0 || text.lastIndexOf('}', matchStart - 1) > brace) return -1;
+  const colon = text.lastIndexOf(':', matchStart - 1);
+  if (colon <= brace) return -1;
+  for (let i = colon + 1; i < matchStart; i++) {
+    if (!/\s/.test(text[i])) return -1;
+  }
+  const closeBrace = text.indexOf('}', accessEnd);
+  if (closeBrace < 0) return -1;
+  return /^\s*=/.test(text.slice(closeBrace + 1)) ? brace : -1;
+}
+
+function memberWriteStartIndex(text: string, matchStart: number, accessEnd: number): number {
+  const after = text.slice(accessEnd);
+  if (ASSIGN_PREFIX_RE.test(after) || POSTFIX_UPDATE_RE.test(after)) return matchStart;
+  const prefix = PREFIX_UPDATE_RE.exec(text.slice(0, matchStart));
+  if (prefix !== null) return matchStart - prefix[0].length;
+  return destructureBraceStart(text, matchStart, accessEnd);
+}
+
 /**
  * True when a validated member property is assigned on the controller's
  * validated branch *before* the sink (`req.body = …` then `exec(req.body)`).
@@ -1357,34 +1455,27 @@ export function subjectBindingAssignedOnValidatedPath(
  * *this* sink-call position in `block.text` (not the first call).
  */
 /** Earliest index of a member assign / update / destructure write in `text`. */
-function memberPropertyWriteIndex(text: string, receiver: string, prop: string): number {
-  const escapedProp = escapeRegExpLiteral(prop);
+function memberPropertyWriteIndex(
+  text: string,
+  receiver: string,
+  prop: string,
+  decodeConstantStringLiteral?: (rawLiteral: string) => string | null,
+): number {
   const escapedRecv = escapeRegExpLiteral(receiver);
-  // Identifier start boundary — not `\b`, which fails before `$`-prefixed
-  // names (`$req.body =` has no word boundary before `$`). Include compound
-  // assignments (`+=`, `||=`, …) and updates (`req.body++` / `++req.body`).
-  // A computed key other than a lone string literal (`req[k]`, `req[`body`]`)
-  // may name `prop`, so it counts as a write of it too (under-kill).
-  const computedKey = String.raw`\[(?!\s*['"][^'"\]]*['"]\s*\])[^\]]*\]`;
-  const memberAccess = String.raw`(\.${escapedProp}|\[['"]${escapedProp}['"]\]|${computedKey})`;
-  const member = String.raw`(?<![A-Za-z0-9_$])${escapedRecv}\s*${memberAccess}`;
-  const assignRe = new RegExp(String.raw`${member}\s*${ASSIGN_OP}`);
-  const updateRe = new RegExp(
-    String.raw`(?:\+\+|--)\s*` + member + '|' + member + String.raw`\s*(?:\+\+|--)`,
-  );
-  // Destructuring target: `({body: req.body} = …)` writes `req.body` but the
-  // member is followed by `}` / `,`, not `=`.
-  const destructureRe = new RegExp(
-    String.raw`\{[^}]*:\s*` +
-      escapedRecv +
-      String.raw`\s*` +
-      memberAccess +
-      String.raw`[^}]*\}\s*=`,
-  );
-  const idxs = [text.search(assignRe), text.search(updateRe), text.search(destructureRe)].filter(
-    (i) => i >= 0,
-  );
-  return idxs.length === 0 ? -1 : Math.min(...idxs);
+  const recvRe = new RegExp(String.raw`(?<![A-Za-z0-9_$])${escapedRecv}\s*`, 'g');
+  let earliest = -1;
+  for (const match of text.matchAll(recvRe)) {
+    const access = readMemberAccessAt(
+      text,
+      match.index + match[0].length,
+      prop,
+      decodeConstantStringLiteral,
+    );
+    if (!access?.writesProp) continue;
+    const writeIdx = memberWriteStartIndex(text, match.index, access.accessEnd);
+    if (writeIdx >= 0 && (earliest < 0 || writeIdx < earliest)) earliest = writeIdx;
+  }
+  return earliest;
 }
 
 export function memberPropertyAssignedOnValidatedPath(
@@ -1401,7 +1492,12 @@ export function memberPropertyAssignedOnValidatedPath(
   for (const blockIndex of validatedRegionBlocks(index, controller)) {
     const block = cfg.blocks[blockIndex];
     if (!block?.text) continue;
-    const assignIdx = memberPropertyWriteIndex(block.text, receiver, prop);
+    const assignIdx = memberPropertyWriteIndex(
+      block.text,
+      receiver,
+      prop,
+      index.decodeConstantStringLiteral,
+    );
     if (assignIdx < 0) continue;
     if (block.index === sinkPoint.blockIndex) {
       // Before/inside the sink call, or after it when the block can re-enter.

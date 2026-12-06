@@ -52,6 +52,7 @@ import {
   type WorkspacePackageOptions,
 } from './workspace-packages.js';
 import { indexOnlyElementType } from '../../type-extractors/shared.js';
+import { decodeConstantStringLiteral } from '../../utils/ecmascript-literals.js';
 import { typescriptArityCompatibility, typescriptMergeBindings, resolveTsTarget } from './index.js';
 import {
   getNuxtAutoImportEntry,
@@ -223,6 +224,7 @@ const typescriptScopeResolver: ScopeResolver = {
   // reached through its enum and cannot explain an unrelated property name.
   excludeEnumMembersFromNameFallback: true,
   propagatesReturnTypesAcrossImports: true,
+  decodeConstantStringLiteral,
 
   // ECMAScript: `export * from './a'; export * from './b'` with a name declared
   // in both exports NEITHER — the finalize pass refuses the binding instead of

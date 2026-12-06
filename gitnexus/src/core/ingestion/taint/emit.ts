@@ -189,6 +189,8 @@ export function emitFileTaint(
    * {@link resolveVisibleValidators} (same-file + uniquely imported).
    */
   repoValidators?: readonly BarrierValidator[],
+  /** Provider-supplied constant string-literal key decoder (used by member-write barriers). */
+  decodeConstantStringLiteral?: (rawLiteral: string) => string | null,
 ): TaintEmitResult {
   const result: TaintEmitResult = {
     functionsAnalyzed: 0,
@@ -213,10 +215,11 @@ export function emitFileTaint(
   const excluded = resolveBarrierExclusions(cfgs, parsedImports, repoProtoGuards, resolveImport);
   const validators = resolveVisibleValidators(cfgs, parsedImports, repoValidators, resolveImport);
   const barrierOptions =
-    excluded.size > 0 || validators.length > 0
+    excluded.size > 0 || validators.length > 0 || decodeConstantStringLiteral !== undefined
       ? {
           ...(excluded.size > 0 ? { excludeBarrierCallees: excluded } : {}),
           ...(validators.length > 0 ? { validators } : {}),
+          ...(decodeConstantStringLiteral !== undefined ? { decodeConstantStringLiteral } : {}),
         }
       : undefined;
 

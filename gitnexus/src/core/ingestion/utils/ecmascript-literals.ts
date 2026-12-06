@@ -79,6 +79,25 @@ export function decodeStringLiteral(raw: string): string | null {
   return decoded + body.slice(start);
 }
 
+function hasUnescapedInterpolation(body: string): boolean {
+  for (let i = 0; i < body.length - 1; i++) {
+    if (body[i] === '\\') {
+      i++;
+      continue;
+    }
+    if (body[i] === '$' && body[i + 1] === '{') return true;
+  }
+  return false;
+}
+
+/** Decode a constant quoted or uninterpolated template string literal, or return null. */
+export function decodeConstantStringLiteral(raw: string): string | null {
+  if (raw.startsWith('`') && raw.endsWith('`') && hasUnescapedInterpolation(raw.slice(1, -1))) {
+    return null;
+  }
+  return decodeStringLiteral(raw);
+}
+
 /** Decode ECMAScript identifier escapes without changing written graph identities. */
 export const decodeIdentifierEscapes = (name: string): string =>
   name.replace(

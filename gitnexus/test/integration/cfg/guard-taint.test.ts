@@ -185,4 +185,32 @@ export function handleLiteral(req: any) {
     );
     expect([...new Set(localSourceLines)].sort((a, b) => Number(a) - Number(b))).toEqual([16, 26]);
   }, 120_000);
+
+  it('decodes constant escaped member-write keys via the provider hook in end-to-end PDG analysis (#4518)', async () => {
+    const repo = repos.dir();
+    fs.writeFileSync(
+      path.join(repo, 'escaped-keys.js'),
+      `
+const { execSync } = require('child_process');
+function isValidHostName(h) { return /^[a-z0-9.-]+(?![\\s\\S])/i.test(h); }
+function keepValidatedOnOtherEscaped(req) {
+  if (!isValidHostName(req.body)) return;
+  req["oth\\x65r"] = req.query;
+  execSync(req.body);
+}
+function invalidateOnBodyEscaped(req) {
+  if (!isValidHostName(req.body)) return;
+  req["\\x62ody"] = req.query;
+  execSync(req.body);
+}
+module.exports = { keepValidatedOnOtherEscaped, invalidateOnBodyEscaped };
+`,
+    );
+    const result = await runPipelineFromRepo(repo, () => {}, { pdg: true, workerPoolSize: 1 });
+    const taintedBlockLines = [...result.graph.iterRelationships()]
+      .filter((edge) => edge.type === 'TAINTED')
+      .map((edge) => result.graph.getNode(edge.targetId)?.properties.startLine);
+    expect(taintedBlockLines).not.toContain(6); // keepValidatedOnOtherEscaped fall-through block (lines 6-7)
+    expect(taintedBlockLines).toContain(11); // invalidateOnBodyEscaped fall-through block (lines 11-12)
+  }, 120_000);
 });

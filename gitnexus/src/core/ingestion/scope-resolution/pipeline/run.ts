@@ -2574,6 +2574,7 @@ export function runScopeResolution(
                 { parsedFiles, parsedImport: imp },
               ),
             repoValidators,
+            provider.decodeConstantStringLiteral,
           );
           if (PROF) taintMs += performance.now() - t1;
           taintTotals.analyzed += taint.functionsAnalyzed;

@@ -425,6 +425,11 @@ export interface ScopeResolver {
    *  to keep parsing and emit semantics in sync. */
   readonly languageProvider: LanguageProvider;
 
+  /** Decode a constant string-literal member key (e.g., `'foo'`, `"f\x6fo"`, `` `foo` ``)
+   *  into its runtime property name, or return `null` when dynamic, interpolated,
+   *  or unsupported. Consumed by taint barrier member-write invalidation. */
+  readonly decodeConstantStringLiteral?: (rawLiteral: string) => string | null;
+
   /** Reason text on emitted IMPORTS edges. Mirrors the legacy DAG's
    *  per-language convention so consumers asserting on reason keep
    *  working. */

@@ -57,6 +57,7 @@ import {
 } from '../typescript/workspace-packages.js';
 import { isJsSelfBoundCallableFallbackPlausible } from './callable-visibility.js';
 import { collectJsFamilyScopeContextPaths } from '../js-family-scope-context.js';
+import { decodeConstantStringLiteral } from '../../utils/ecmascript-literals.js';
 
 async function loadResolutionConfig(repoPath: string, options?: WorkspacePackageOptions) {
   return {
@@ -137,6 +138,7 @@ const javascriptScopeResolver: ScopeResolver = {
   // default behavior. JSDoc @returns bindings are hoisted to Module scope
   // and propagated to importers via the standard mechanism.
   propagatesReturnTypesAcrossImports: true,
+  decodeConstantStringLiteral,
 
   // JSDoc @returns bindings are synthesized on the function/method node
   // and hoisted to Module scope by `jsBindingScopeFor` (identical to the
